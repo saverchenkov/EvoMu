@@ -1343,10 +1343,66 @@ fn plan_and_seed_mining_sites_in_db(
     })
 }
 
+fn spawn_npc_entity_ball_in_sink(
+    target: &mut super::pve_content_providers::ActivationBallSink<'_, '_>,
+    sde: &SdeRegistry,
+    entity: &super::combat_crimewatch::ExtendedNpcEntity,
+) {
+    if target.has_ball(entity.ball_id) {
+        return;
+    }
+    let sde_type = sde.types.get(&entity.type_id);
+    let cs = ServerContext::build_type_combat_state_from_sde_seeded(
+        sde,
+        entity.type_id,
+        entity.ball_id.unsigned_abs(),
+    );
+    let fac_owner = if entity.faction_id > 0 {
+        i64::from(entity.faction_id)
+    } else {
+        500_005
+    };
+    let ball = Ball {
+        id: entity.ball_id,
+        type_id: entity.type_id,
+        position: entity.spawn_position,
+        velocity: DVec3::ZERO,
+        max_velocity: sde_type
+            .and_then(|t| t.default_attributes.get(&37).copied())
+            .unwrap_or(350.0),
+        inertia: 1.0,
+        mass: sde_type
+            .map(|t| t.mass)
+            .filter(|&m| m > 0.0)
+            .unwrap_or(2_500_000.0),
+        radius: sde_type
+            .map(|t| t.radius)
+            .filter(|&r| r > 0.0)
+            .unwrap_or(45.0),
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    };
+    let meta = eve_destiny::SlimItemMeta {
+        group_id: sde_type.map(|t| t.group_id).unwrap_or(959),
+        category_id: sde_type.map(|t| t.category_id).unwrap_or(11),
+        owner_id: fac_owner,
+        char_id: None,
+        corp_id: super::combat_crimewatch::combat_npc_ai::resolve_npc_corp_id_for_sde_faction(
+            sde, fac_owner,
+        ),
+        alliance_id: -1,
+        security_status: -1.0,
+        is_cloaked: false,
+        name: sde_type.and_then(|t| (!t.name.is_empty()).then(|| t.name.clone())),
+        ..Default::default()
+    };
+    target.spawn_ball_with_meta(ball, cs, meta);
+}
+
 /// Seeds and rehydrates cosmic ore/gas/WH/Pochven/SovOre/IceBelt/Phased Asteroid Field resources
 /// inside `Cold -> Loading -> Live` activation (`#1542`).
 pub(crate) fn seed_resource_sites_in_activation(
-    seed_ctx: &mut crate::system_actor::SystemContentSeedContext<'_>,
+    target: &mut super::pve_content_providers::ActivationBallSink<'_, '_>,
     sde: &SdeRegistry,
     db: &eve_db::WorldRepository,
     combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<
@@ -1355,15 +1411,58 @@ pub(crate) fn seed_resource_sites_in_activation(
     _mechanic_rng: &crate::rng::MechanicRng,
     phased_fields: &dyn eve_db::lock_rank::AnyRwLock<HashMap<u32, PhasedAsteroidFieldState>>,
 ) {
-    if !seed_ctx.db_read_safe {
+    if !target.db_read_safe() || !sde.solar_systems.contains_key(&target.solar_system_id()) {
         return;
     }
-    let sys_id = seed_ctx.solar_system_id;
+    let sys_id = target.solar_system_id();
+    let now = target.now_unix_secs();
+    let (wh_class, _, is_shattered, _) =
+        crate::services::wormhole_lifecycle_ops::system_wormhole_profile_sde(sde, sys_id);
+    let is_special_wh = (13..=18).contains(&wh_class)
+        || ((1..=6).contains(&wh_class) && is_shattered);
 
-    tick_sov_prospecting_deposit_respawn_in_seed_ctx(seed_ctx, sde, db);
-    super::space_mining_harvest::tick_ice_belt_respawn_in_seed_ctx(seed_ctx, sde, db);
+    if let super::pve_content_providers::ActivationBallSink::SeedCtx(seed_ctx) = target {
+        tick_sov_prospecting_deposit_respawn_in_seed_ctx(seed_ctx, sde, db);
+    }
+    if !is_special_wh {
+        let has_any_ice = db.with_snapshot(|snap| {
+            snap.cosmic_anomalies
+                .get(&sys_id)
+                .is_some_and(|l| l.iter().any(|a| a.anomaly_type == "IceBelt"))
+        });
+        if has_any_ice {
+            if let super::pve_content_providers::ActivationBallSink::SeedCtx(seed_ctx) = target {
+                super::space_mining_harvest::tick_ice_belt_respawn_in_seed_ctx(seed_ctx, sde, db);
+            }
+        } else {
+            let (ice_old_ids, ice_newly_spawned) =
+                super::space_mining_harvest::tick_ice_belt_respawn_core(sde, db, sys_id, now);
+            for old_id in ice_old_ids {
+                target.remove_ball(old_id);
+            }
+            for (aid, tid, units, uvol, rad, pos) in ice_newly_spawned {
+                let (st, ball) =
+                    super::space_mining_harvest::build_ice_belt_asteroid_ball_and_state(
+                        aid, tid, units, uvol, rad, pos, 80_000.0,
+                    );
+                target.spawn_asteroid(st, ball);
+            }
+        }
+        let already_mining_seeded = db.with_snapshot(|snap| {
+            snap.cosmic_anomalies
+                .get(&sys_id)
+                .is_some_and(|l| l.iter().any(|a| a.anomaly_type == "OreAnomaly"))
+                || snap.cosmic_signatures.get(&sys_id).is_some_and(|l| {
+                    l.iter()
+                        .any(|s| matches!(s.sig_group.as_str(), "OreAnomaly" | "Ore" | "Gas"))
+                })
+        });
+        if !already_mining_seeded {
+            let _ = plan_and_seed_mining_sites_in_db(sde, db, _mechanic_rng, sys_id, now);
+        }
+    }
     super::mining_phased_autotarget::rehydrate_phased_asteroid_field_in_seed_ctx(
-        seed_ctx,
+        target,
         sde,
         db,
         phased_fields,
@@ -1384,7 +1483,7 @@ pub(crate) fn seed_resource_sites_in_activation(
             .collect()
     });
     for rec in persisted_non_belt_asteroids {
-        if !seed_ctx.ballpark.balls.contains_key(&rec.asteroid_id) {
+        if !target.has_ball(rec.asteroid_id) {
             let Some(t) = sde.types.get(&rec.type_id) else {
                 continue;
             };
@@ -1405,47 +1504,23 @@ pub(crate) fn seed_resource_sites_in_activation(
                     50_000.0,
                 );
             st.initial_units = rec.initial_quantity.max(rec.quantity).max(0) as u64;
-            seed_ctx.spawn_asteroid(st, ball);
+            target.spawn_asteroid(st, ball);
         }
     }
 
-    super::space_mining_harvest::hydrate_wormhole_ore_guards_in_seed_ctx(seed_ctx, sde, db);
+    super::space_mining_harvest::hydrate_wormhole_ore_guards_in_seed_ctx(target, sde, db);
 
     let is_pochven = sde
         .solar_systems
         .get(&sys_id)
         .is_some_and(|s| s.region_id == 10_000_070);
     if is_pochven {
-        // Prune stale Hypnosian AI entries from a prior evicted actor generation (`F-06`).
-        let has_stale_ai = {
-            let rt = combat_ephemeral.read().unwrap_or_else(|e| e.into_inner());
-            rt.npc_entities.iter().any(|(bid, n)| {
-                n.solar_system_id == sys_id
-                    && n.archetype == "PochvenHypnosianSleeper"
-                    && !seed_ctx.ballpark.balls.contains_key(bid)
-            })
-        };
-        if has_stale_ai {
-            let mut rt = combat_ephemeral.write().unwrap_or_else(|e| e.into_inner());
-            rt.npc_entities.retain(|bid, n| {
-                !(n.solar_system_id == sys_id
-                    && n.archetype == "PochvenHypnosianSleeper"
-                    && !seed_ctx.ballpark.balls.contains_key(bid))
-            });
-        }
-
-        let existing_positions: Vec<DVec3> = {
-            let rt = combat_ephemeral.read().unwrap_or_else(|e| e.into_inner());
-            rt.npc_entities
-                .values()
-                .filter(|n| {
-                    n.solar_system_id == sys_id && n.archetype == "PochvenHypnosianSleeper"
-                })
-                .filter_map(|n| seed_ctx.ballpark.balls.get(&n.ball_id).map(|b| b.position))
-                .collect()
-        };
-        let pochven_sites: Vec<(u32, [f64; 3])> = db.with_snapshot(|snap| {
-            snap.cosmic_anomalies
+        let (pochven_anoms, persisted_ore_ids): (
+            Vec<(u32, [f64; 3])>,
+            std::collections::HashSet<i64>,
+        ) = db.with_snapshot(|snap| {
+            let anoms = snap
+                .cosmic_anomalies
                 .get(&sys_id)
                 .map(|list| {
                     list.iter()
@@ -1458,19 +1533,82 @@ pub(crate) fn seed_resource_sites_in_activation(
                                 .next()?
                                 .parse::<u32>()
                                 .ok()?;
-                            let c = DVec3::from_array(a.position);
-                            let guarded = existing_positions.iter().any(|p| p.distance(c) <= 30_000.0);
-                            (!guarded).then_some((did, a.position))
+                            Some((did, a.position))
                         })
                         .collect()
                 })
-                .unwrap_or_default()
+                .unwrap_or_default();
+            let mut persisted = super::combat_crimewatch::CombatRuntimeState::default();
+            persisted.sync_from_persisted(&snap.combat_crimewatch_state);
+            let ore_ids = persisted
+                .npc_entities
+                .values()
+                .filter(|n| {
+                    n.solar_system_id == sys_id
+                        && n.archetype == "PochvenHypnosianSleeper"
+                        && n.spawn_group_id != 0
+                        && n.spawn_group_id != 9006
+                })
+                .map(|n| n.ball_id)
+                .collect();
+            (anoms, ore_ids)
         });
+
+        let ore_hypnosians: Vec<super::combat_crimewatch::ExtendedNpcEntity> =
+            super::combat_crimewatch::with_combat_runtime_with_locks(db, combat_ephemeral, |rt| {
+                rt.npc_entities
+                    .values()
+                    .filter(|n| {
+                        n.solar_system_id == sys_id
+                            && n.archetype == "PochvenHypnosianSleeper"
+                            && n.spawn_group_id != 0
+                            && n.spawn_group_id != 9006
+                    })
+                    .cloned()
+                    .collect()
+            });
+
+        let mut existing_positions: Vec<DVec3> = Vec::new();
+        let mut stale_ore_ids: Vec<i64> = Vec::new();
+        for ent in &ore_hypnosians {
+            let matches_active_ore = persisted_ore_ids.contains(&ent.ball_id)
+                && pochven_anoms.iter().any(|&(did, pos)| {
+                    ent.spawn_group_id == did
+                        && ent.spawn_position.distance(DVec3::from_array(pos)) <= 30_000.0
+                });
+            if matches_active_ore {
+                spawn_npc_entity_ball_in_sink(target, sde, ent);
+                if target.has_ball(ent.ball_id) {
+                    existing_positions.push(ent.spawn_position);
+                }
+            } else if !target.has_ball(ent.ball_id) {
+                stale_ore_ids.push(ent.ball_id);
+            }
+        }
+        if !stale_ore_ids.is_empty() {
+            super::combat_crimewatch::with_mut_combat_runtime_with_locks(
+                db,
+                combat_ephemeral,
+                |rt| {
+                    for bid in &stale_ore_ids {
+                        rt.npc_entities.remove(bid);
+                    }
+                },
+            );
+        }
+
+        let pochven_sites: Vec<(u32, [f64; 3])> = pochven_anoms
+            .into_iter()
+            .filter(|&(_, pos)| {
+                let c = DVec3::from_array(pos);
+                !existing_positions.iter().any(|p| p.distance(c) <= 30_000.0)
+            })
+            .collect();
         if !pochven_sites.is_empty() {
             let specs = collect_pochven_hypnosian_defender_specs(&pochven_sites);
             if !specs.is_empty() {
                 super::combat_crimewatch::combat_npc_ai::spawn_specialized_npc_batch_in_seed_ctx(
-                    seed_ctx,
+                    target,
                     sde,
                     db,
                     combat_ephemeral,

@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::router::ServerContext;
+use crate::services::pve_exploration::ensure_system_pve_sites_seeded;
 use eve_db::clock::VirtualServerClock;
 use eve_db::WorldRepository;
 use eve_machonet::{service_roles, SessionState};
@@ -190,6 +191,8 @@ async fn dungeon_cache_and_editor_metadata_rpc_handlers() {
         })
         .await;
 
+    // Seed combat anomalies for get_content_data in Track 2b-1 (deferred to Track 2b-2).
+    ensure_system_pve_sites_seeded(&ctx, sys_id).await;
     let agency_list = handle(
         &ctx,
         &mut session,
@@ -996,6 +999,44 @@ async fn unseeded_pochven_and_wormhole_mining_warp_validation() {
     ctx.set_clock(Arc::new(eve_db::VirtualServerClock::with_fixed_base(
         sov_now + dep.respawn_seconds + 10,
     )));
+    // BF-04: even with elapsed SovOre installed, bogus target IDs and scrambled ships produce 0 DB commits in warp_to_content.
+    let (bogus_e, bogus_c) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
+    let err_bogus = handle(
+        &ctx,
+        &mut sess,
+        "custom_agency_provider",
+        "warp_to_content",
+        &[PyRep::Integer(999_888_777)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect_err("bogus target ID must fail closed without respawning SovOre");
+    assert_eq!(err_bogus.code, err_site_not_found);
+    assert_eq!((ctx.db.state_epoch(), ctx.db.tx_commit_count()), (bogus_e, bogus_c));
+
+    let sov_h = ctx.systems.get_handle(sov_sys).expect("live sov_sys");
+    sov_h.set_warp_scramble_strength(ship_id, 2).await.unwrap();
+    let err_scram = handle(
+        &ctx,
+        &mut sess,
+        "custom_agency_provider",
+        "warp_to_content",
+        &[PyRep::keyval([("dungeonID", PyRep::Integer(i64::from(sov_site.dungeon_id)))])],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect_err("scrambled ship must fail closed without respawning SovOre");
+    assert_eq!(err_scram.code, err_site_not_found);
+    assert_eq!((ctx.db.state_epoch(), ctx.db.tx_commit_count()), (bogus_e, bogus_c));
+    sov_h.set_warp_scramble_strength(ship_id, 0).await.unwrap();
+
+    // Maintenance tick (ResourceSitesContentProvider::tick) respawns elapsed SovOre; warp_to_content warps cleanly.
+    assert_eq!(
+        ctx.systems.run_content_maintenance_for_active_systems(ctx.now_unix_secs()),
+        Ok(3)
+    );
     let sov_respawn_warp = handle(
         &ctx,
         &mut sess,
@@ -1006,7 +1047,7 @@ async fn unseeded_pochven_and_wormhole_mining_warp_validation() {
     )
     .await
     .expect("handled")
-    .expect("elapsed cleared SovOre must respawn and warp");
+    .expect("elapsed cleared SovOre must warp after maintenance respawn");
     assert_eq!(sov_respawn_warp, PyRep::None);
     let sov_prefix = format!("DNG-{}-", sov_site.dungeon_id);
     assert!(ctx.db.with_snapshot(|snap| {
@@ -1047,25 +1088,6 @@ async fn agency_get_content_data_and_warp_prechecks_are_fail_closed_and_read_pur
         .keys()
         .next()
         .expect("ore anomaly dungeon for 30000180");
-    let sys_h = ctx.systems.get_or_spawn(ice_sys);
-    sys_h
-        .spawn_ball_with_combat(
-            eve_destiny::Ball {
-                id: ship_id,
-                type_id: 587,
-                position: glam::DVec3::ZERO,
-                velocity: glam::DVec3::ZERO,
-                max_velocity: 350.0,
-                inertia: 0.5,
-                mass: 1_000_000.0,
-                radius: 50.0,
-                speed_fraction: 0.0,
-                mode: eve_destiny::MovementMode::Stop,
-            },
-            ctx.build_ship_combat_state(char_id, ship_id, 587),
-        )
-        .await
-        .expect("spawn ball");
 
     let kw = HashMap::new();
     let mut unauth = SessionState::new(9910);
@@ -1135,11 +1157,27 @@ async fn agency_get_content_data_and_warp_prechecks_are_fail_closed_and_read_pur
         !reg.seeded_systems.get(&ice_sys).copied().unwrap_or(false)
     }));
 
-    // Seed PvE sites in `ice_sys` (mining ore/ice sites in `cosmic_anomalies` remain unseeded!).
+    // Activating `ice_sys` seeds mining/ice providers cleanly; seed combat anomalies for get_content_data until 2b-2.
+    let sys_h = ctx.systems.get_or_spawn(ice_sys);
     ensure_system_pve_sites_seeded(&ctx, ice_sys).await;
-    let pre_mining_anom_count = ctx
-        .db
-        .with_snapshot(|s| s.cosmic_anomalies.get(&ice_sys).map(|v| v.len()).unwrap_or(0));
+    sys_h
+        .spawn_ball_with_combat(
+            eve_destiny::Ball {
+                id: ship_id,
+                type_id: 587,
+                position: glam::DVec3::ZERO,
+                velocity: glam::DVec3::ZERO,
+                max_velocity: 350.0,
+                inertia: 0.5,
+                mass: 1_000_000.0,
+                radius: 50.0,
+                speed_fraction: 0.0,
+                mode: eve_destiny::MovementMode::Stop,
+            },
+            ctx.build_ship_combat_state(char_id, ship_id, 587),
+        )
+        .await
+        .expect("spawn ball");
     let has_ore_anom_seeded = || {
         ctx.db.with_snapshot(|s| {
             s.cosmic_anomalies
@@ -1149,7 +1187,7 @@ async fn agency_get_content_data_and_warp_prechecks_are_fail_closed_and_read_pur
                 .any(|a| matches!(a.anomaly_type.as_str(), "OreAnomaly" | "IceBelt"))
         })
     };
-    assert!(!has_ore_anom_seeded());
+    assert!(has_ore_anom_seeded());
 
     let seeded_pre_warp_content = handle(
         &ctx,
@@ -1284,19 +1322,13 @@ async fn agency_get_content_data_and_warp_prechecks_are_fail_closed_and_read_pur
     taken_ship.ball.mode = eve_destiny::MovementMode::Stop;
     sys_h.restore_ball(taken_ship).await.unwrap();
 
-    // 5. Insufficient capacitor for minimum 150 km warp fails closed before mining DB seeding.
+    // 5. Insufficient capacitor for minimum 150 km warp fails closed with zero DB writes.
     sys_h.set_capacitor(ship_id, 0.0).await.unwrap();
     assert_agency_warp_err_pure(&ctx, &mut sess, &kw, target.clone(), "NotEnoughCapacitor").await;
     assert_agency_warp_err_pure(&ctx, &mut sess, &kw, mining_target.clone(), "NotEnoughCapacitor").await;
     sys_h.set_capacitor(ship_id, 300.0).await.unwrap();
 
-    assert!(!has_ore_anom_seeded());
-    assert_eq!(
-        ctx.db.with_snapshot(|s| s.cosmic_anomalies.get(&ice_sys).map(|v| v.len()).unwrap_or(0)),
-        pre_mining_anom_count
-    );
-
-    // 6. Active immobilizing module (Bastion 33400) fails closed before mining DB seeding.
+    // 6. Active immobilizing module (Bastion 33400) fails closed with zero DB writes.
     let bastion_mod_id = 99_180_334_i64;
     ctx.db.with_mut_snapshot(|snap| {
         snap.items.insert(
@@ -1331,7 +1363,6 @@ async fn agency_get_content_data_and_warp_prechecks_are_fail_closed_and_read_pur
         eve_proto::UserErrorKey::WarpDisrupted.as_str(),
     )
     .await;
-    assert!(!has_ore_anom_seeded());
     ctx.db.with_mut_snapshot(|snap| {
         snap.module_active_states.remove(&bastion_mod_id);
         snap.items.remove(&bastion_mod_id);
@@ -1502,14 +1533,20 @@ async fn dungeon_instance_cache_mgr_docked_and_range_reads_are_read_pure_and_fai
     assert_eq!(ctx.db.tx_commit_count(), commits0);
     assert!(ctx.db.with_snapshot(|s| s.cosmic_anomalies.is_empty()));
 
-    // Undocked counts/instances match the read-only docked view.
+    // Before activation, undocked cold reads stay read-pure and return zero combat sites too.
+    let undocked_cold_combat = call_dungeon_cache(&ctx, &mut undocked, "GetCombatAnomalyInstances", &[]).await;
+    assert!(unpack_system_dungeon_instances(&undocked_cold_combat, ice_sys).is_empty());
+    assert_eq!(ctx.db.state_epoch(), epoch0);
+    assert_eq!(ctx.db.tx_commit_count(), commits0);
+
+    // Activate `ice_sys` via system arrival wake; subsequent undocked & docked reads stay matched and read-pure.
+    ensure_system_pve_sites_seeded(&ctx, ice_sys).await;
     let undocked_combat = call_dungeon_cache(&ctx, &mut undocked, "GetCombatAnomalyInstances", &[]).await;
     let undocked_combat_cnt = call_dungeon_cache(&ctx, &mut undocked, "GetCombatAnomaliesCount", &[]).await;
     let undocked_ore = call_dungeon_cache(&ctx, &mut undocked, "GetOreAnomalyInstances", &[]).await;
     let undocked_ore_cnt = call_dungeon_cache(&ctx, &mut undocked, "GetOreAnomaliesCount", &[]).await;
     let undocked_ice = call_dungeon_cache(&ctx, &mut undocked, "GetIceBeltInstances", &[]).await;
     let undocked_ice_cnt = call_dungeon_cache(&ctx, &mut undocked, "GetIceBeltsCount", &[]).await;
-    // Before undocked seeding, docked combat reads emit zero fabricated PvE sites read-purely (PVE-081).
     assert!(unpack_system_dungeon_instances(&docked_combat, ice_sys).is_empty());
     assert_eq!(unpack_system_counts_dict(&docked_combat_cnt).get(&ice_sys), Some(&0));
     assert!(!unpack_system_dungeon_instances(&undocked_combat, ice_sys).is_empty());
@@ -1883,7 +1920,7 @@ async fn docked_synthetic_ore_and_ice_instance_ids_warp_before_and_after_seeding
             && !s.cosmic_anomalies.contains_key(&30_003_495)
     }));
 
-    async fn setup_space_session(
+    async fn setup_cold_space_session(
         sde: &Arc<SdeRegistry>,
         sys_id: SolarSystemId,
         char_id: i64,
@@ -1907,6 +1944,20 @@ async fn docked_synthetic_ore_and_ice_instance_ids_warp_before_and_after_seeding
             Arc::clone(sde),
             db,
         ));
+        let mut sess = SessionState::new(9950 + (char_id % 1000) as u64);
+        sess.user_id = Some(uid);
+        sess.character_id = Some(char_id);
+        sess.solar_system_id = Some(sys_id);
+        sess.ship_id = Some(ship_id);
+        (ctx, sess, ship_id)
+    }
+
+    async fn spawn_test_ship_in_live_system(
+        ctx: &ServerContext,
+        sys_id: SolarSystemId,
+        char_id: i64,
+        ship_id: i64,
+    ) {
         let sys_h = ctx.systems.get_or_spawn(sys_id);
         sys_h
             .spawn_ball_with_combat(
@@ -1926,11 +1977,16 @@ async fn docked_synthetic_ore_and_ice_instance_ids_warp_before_and_after_seeding
             )
             .await
             .expect("spawn ball");
-        let mut sess = SessionState::new(9950 + (char_id % 1000) as u64);
-        sess.user_id = Some(uid);
-        sess.character_id = Some(char_id);
-        sess.solar_system_id = Some(sys_id);
-        sess.ship_id = Some(ship_id);
+    }
+
+    async fn setup_space_session(
+        sde: &Arc<SdeRegistry>,
+        sys_id: SolarSystemId,
+        char_id: i64,
+        uname: &str,
+    ) -> (Arc<ServerContext>, SessionState, i64) {
+        let (ctx, sess, ship_id) = setup_cold_space_session(sde, sys_id, char_id, uname).await;
+        spawn_test_ship_in_live_system(&ctx, sys_id, char_id, ship_id).await;
         (ctx, sess, ship_id)
     }
 
@@ -2071,8 +2127,9 @@ async fn docked_synthetic_ore_and_ice_instance_ids_warp_before_and_after_seeding
     .into_iter()
     .enumerate()
     {
+        let char_id = 90_099_300 + idx as i64;
         let (ctx, mut sess, ship_id) =
-            setup_space_session(&sde, sys_id, 90_099_300 + idx as i64, &format!("ore_iid_{idx}"))
+            setup_cold_space_session(&sde, sys_id, char_id, &format!("ore_iid_{idx}"))
                 .await;
 
         sess.station_id = Some(60_003_760);
@@ -2097,6 +2154,7 @@ async fn docked_synthetic_ore_and_ice_instance_ids_warp_before_and_after_seeding
             .expect("at least one ore dungeon");
         let synth_iid = ore_iids[0];
         sess.station_id = None;
+        spawn_test_ship_in_live_system(&ctx, sys_id, char_id, ship_id).await;
 
         // Cross-system synthetic ID & mismatched {dungeonID, instanceID} must stay SiteNotFound read-only.
         let e0 = ctx.db.state_epoch();
@@ -2161,8 +2219,9 @@ async fn docked_synthetic_ore_and_ice_instance_ids_warp_before_and_after_seeding
 
     // 2. Designated ice belts before & after seeding via docked synthetic instanceIDs (plus empty non-designated Jita).
     for (idx, (sys_id, use_bare_before)) in [(designated_ice_sys, false), (second_designated_ice_sys, true)].into_iter().enumerate() {
+        let char_id = 90_099_400 + idx as i64;
         let (ctx, mut sess, ship_id) =
-            setup_space_session(&sde, sys_id, 90_099_400 + idx as i64, &format!("ice_iid_{idx}"))
+            setup_cold_space_session(&sde, sys_id, char_id, &format!("ice_iid_{idx}"))
                 .await;
 
         sess.station_id = Some(60_003_760);
@@ -2187,6 +2246,7 @@ async fn docked_synthetic_ore_and_ice_instance_ids_warp_before_and_after_seeding
             .expect("ice belt dungeon");
         let synth_ice_iid = ice_iids[0];
         sess.station_id = None;
+        spawn_test_ship_in_live_system(&ctx, sys_id, char_id, ship_id).await;
 
         let before_arg = if use_bare_before {
             PyRep::Integer(synth_ice_iid)
@@ -2216,7 +2276,12 @@ async fn docked_synthetic_ore_and_ice_instance_ids_warp_before_and_after_seeding
     j_sess.station_id = None;
     let j_ice = unpack_system_dungeon_instances(&handle(&j_ctx, &mut j_sess, "dungeonInstanceCacheMgr", "GetIceBeltInstances", &[], &kw).await.expect("handled").expect("jita ice"), 30_000_142);
     assert!(j_ice.is_empty(), "Jita must not expose any IceBelt instance");
-    assert!(j_ctx.db.with_snapshot(|s| !s.cosmic_anomalies.contains_key(&30_000_142)));
+    assert!(j_ctx.db.with_snapshot(|s| !s
+        .cosmic_anomalies
+        .get(&30_000_142)
+        .into_iter()
+        .flatten()
+        .any(|a| a.anomaly_type == ICE_BELT_ANOMALY_TYPE)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2284,8 +2349,16 @@ async fn get_combat_anomaly_instances_seasonal_cooldown_and_readonly_purity() {
         "docked GetCombatAnomalyInstances must not spawn seasonal sites ({docked_pre:?})"
     );
 
-    // 2. Undocked GetCombatAnomalyInstances seeds one seasonal site at SDE-derived coordinates.
+    // 2. Activating sys_id seeds one seasonal site at SDE-derived coordinates; GetCombatAnomalyInstances reads it cleanly.
     sess.station_id = None;
+    let _ = ctx
+        .systems
+        .wake_for_session_arrival_async(
+            sys_id,
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        )
+        .await
+        .expect("wake sys_id");
     let undocked_spawned = unpack_system_dungeon_instances(
         &handle(
             &ctx,
@@ -2404,10 +2477,15 @@ async fn get_combat_anomaly_instances_seasonal_cooldown_and_readonly_purity() {
         "partial cooldown advance must still block seasonal respawn"
     );
 
-    // 4. After cooldown expires, undocked GetCombatAnomalyInstances respawns at new coordinates.
+    // 4. After cooldown expires, maintenance respawns at new coordinates and GetCombatAnomalyInstances stays read-pure.
     ctx.db.clock().advance_secs(
         crate::services::pve_special_sites_combat::SEASONAL_RESPAWN_COOLDOWN_SECS,
     );
+    ctx.systems
+        .run_content_maintenance_for_active_systems(ctx.now_unix_secs())
+        .expect("seasonal respawn maintenance");
+    let epoch_pre_after = ctx.db.state_epoch();
+    let commits_pre_after = ctx.db.tx_commit_count();
     let after_cooldown = unpack_system_dungeon_instances(
         &handle(
             &ctx,
@@ -2422,6 +2500,8 @@ async fn get_combat_anomaly_instances_seasonal_cooldown_and_readonly_purity() {
         .expect("post-cooldown GetCombatAnomalyInstances"),
         sys_id,
     );
+    assert_eq!(ctx.db.state_epoch(), epoch_pre_after);
+    assert_eq!(ctx.db.tx_commit_count(), commits_pre_after);
     let (site2_iid, site2_did, pos2) = ctx.db.with_snapshot(|snap| {
         let rec = snap.pve_special_sites.seasonal_event_sites[&sys_id]
             .iter()

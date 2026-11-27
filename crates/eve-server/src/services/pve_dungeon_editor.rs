@@ -31,12 +31,13 @@ pub fn set_room_disallow_mwd(ctx: &ServerContext, room_id: i64, disallow: bool) 
     })
 }
 
-pub fn get_dungeon_or_room_mwd_override(
-    ctx: &ServerContext,
+pub(crate) fn get_dungeon_or_room_mwd_override_db(
+    db: &eve_db::WorldRepository,
     dungeon_id: i64,
     room_id_opt: Option<i64>,
 ) -> Option<bool> {
-    with_dungeon_editor_store(ctx, |store| {
+    db.with_snapshot(|snap| {
+        let store = &snap.dungeon_editor;
         if let Some(rid) = room_id_opt {
             if let Some(rooms) = store.rooms_by_dungeon.get(&dungeon_id) {
                 if let Some(r) = rooms.iter().find(|r| r.room_id == rid) {
@@ -48,12 +49,21 @@ pub fn get_dungeon_or_room_mwd_override(
     })
 }
 
-pub fn is_dungeon_or_room_mwd_disallowed(
+pub fn get_dungeon_or_room_mwd_override(
     ctx: &ServerContext,
     dungeon_id: i64,
     room_id_opt: Option<i64>,
+) -> Option<bool> {
+    get_dungeon_or_room_mwd_override_db(&ctx.db, dungeon_id, room_id_opt)
+}
+
+pub(crate) fn is_dungeon_or_room_mwd_disallowed_db(
+    db: &eve_db::WorldRepository,
+    dungeon_id: i64,
+    room_id_opt: Option<i64>,
 ) -> bool {
-    with_dungeon_editor_store(ctx, |store| {
+    db.with_snapshot(|snap| {
+        let store = &snap.dungeon_editor;
         if store.dungeon_disallow_mwd.get(&dungeon_id).copied().unwrap_or(false) {
             return true;
         }
@@ -66,6 +76,14 @@ pub fn is_dungeon_or_room_mwd_disallowed(
         }
         false
     })
+}
+
+pub fn is_dungeon_or_room_mwd_disallowed(
+    ctx: &ServerContext,
+    dungeon_id: i64,
+    room_id_opt: Option<i64>,
+) -> bool {
+    is_dungeon_or_room_mwd_disallowed_db(&ctx.db, dungeon_id, room_id_opt)
 }
 
 /// Seeds default rooms strictly from SDE `dungeon_asteroids` and `dungeon_gas_types` tables.
@@ -146,6 +164,13 @@ pub fn build_default_rooms_for_sde_dungeon(
     Vec::new()
 }
 
+pub fn read_dungeon_editor_store<R>(
+    ctx: &ServerContext,
+    f: impl FnOnce(&DungeonEditorStore) -> R,
+) -> R {
+    ctx.db.with_snapshot(|snap| f(&snap.dungeon_editor))
+}
+
 pub fn with_dungeon_editor_store<R>(
     ctx: &ServerContext,
     f: impl FnOnce(&mut DungeonEditorStore) -> R,
@@ -154,28 +179,55 @@ pub fn with_dungeon_editor_store<R>(
         .with_mut_snapshot(|snap| f(&mut snap.dungeon_editor))
 }
 
-pub fn ensure_dungeon_rooms_seeded(
+pub fn resolve_dungeon_rooms_readonly(
     ctx: &ServerContext,
     d: &eve_sde::DungeonTemplate,
 ) -> Vec<DungeonEditorRoom> {
-    let default_rooms = build_default_rooms_for_sde_dungeon(ctx, d);
-    with_dungeon_editor_store(ctx, |store| {
-        store
-            .rooms_by_dungeon
-            .entry(d.dungeon_id as i64)
-            .or_insert(default_rooms)
-            .clone()
-    })
+    if let Some(existing) = read_dungeon_editor_store(ctx, |store| {
+        store.rooms_by_dungeon.get(&(d.dungeon_id as i64)).cloned()
+    }) {
+        return existing;
+    }
+    build_default_rooms_for_sde_dungeon(ctx, d)
 }
 
-fn ensure_all_mentioned_dungeon_seeded(ctx: &ServerContext, dungeon_id: i64) -> Option<Vec<DungeonEditorRoom>> {
+fn resolve_all_mentioned_dungeon_readonly(
+    ctx: &ServerContext,
+    dungeon_id: i64,
+) -> Option<Vec<DungeonEditorRoom>> {
+    if let Some(existing) = read_dungeon_editor_store(ctx, |store| {
+        store.rooms_by_dungeon.get(&dungeon_id).cloned()
+    }) {
+        return Some(existing);
+    }
     let did = u32::try_from(dungeon_id).ok()?;
     let d = ctx.sde.dungeons.get(&did)?;
-    Some(ensure_dungeon_rooms_seeded(ctx, d))
+    Some(build_default_rooms_for_sde_dungeon(ctx, d))
+}
+
+pub(crate) fn materialize_dungeon_rooms_in_store(
+    ctx: &ServerContext,
+    dungeon_id: i64,
+) -> Option<Vec<DungeonEditorRoom>> {
+    if let Some(existing) = read_dungeon_editor_store(ctx, |store| {
+        store.rooms_by_dungeon.get(&dungeon_id).cloned()
+    }) {
+        return Some(existing);
+    }
+    let did = u32::try_from(dungeon_id).ok()?;
+    let d = ctx.sde.dungeons.get(&did)?;
+    let default_rooms = build_default_rooms_for_sde_dungeon(ctx, d);
+    Some(with_dungeon_editor_store(ctx, |store| {
+        store
+            .rooms_by_dungeon
+            .entry(dungeon_id)
+            .or_insert(default_rooms)
+            .clone()
+    }))
 }
 
 fn find_room_dungeon_id(ctx: &ServerContext, room_id: i64) -> Option<i64> {
-    let from_store = with_dungeon_editor_store(ctx, |store| {
+    let from_store = read_dungeon_editor_store(ctx, |store| {
         store
             .rooms_by_dungeon
             .iter()
@@ -185,17 +237,16 @@ fn find_room_dungeon_id(ctx: &ServerContext, room_id: i64) -> Option<i64> {
         return from_store;
     }
     for (&did, entries) in &ctx.sde.dungeon_asteroids {
-        if entries.iter().any(|e| e.room_id as i64 == room_id) {
-            if let Some(d) = ctx.sde.dungeons.get(&did) {
-                let _ = ensure_dungeon_rooms_seeded(ctx, d);
-                return Some(did as i64);
-            }
+        if entries.iter().any(|e| e.room_id as i64 == room_id)
+            && ctx.sde.dungeons.contains_key(&did)
+        {
+            return Some(did as i64);
         }
     }
     if room_id > 100 {
         let candidate_did = (room_id / 100) as u32;
         if let Some(d) = ctx.sde.dungeons.get(&candidate_did) {
-            let rooms = ensure_dungeon_rooms_seeded(ctx, d);
+            let rooms = resolve_dungeon_rooms_readonly(ctx, d);
             if rooms.iter().any(|r| r.room_id == room_id) {
                 return Some(candidate_did as i64);
             }
@@ -320,13 +371,13 @@ pub async fn handle_gm_dungeon_editor_op(
             ]))
         }
         "GetCurrentlyEditedRoomID" | "GetCurrentRoomID" | "GetEditingRoomID" => {
-            let room_id = with_dungeon_editor_store(ctx, |store| {
+            let room_id = read_dungeon_editor_store(ctx, |store| {
                 store.active_editors.get(&char_id).and_then(|e| e.room_id)
             });
             Ok(room_id.map(PyRep::Integer).unwrap_or(PyRep::None))
         }
         "GetEditingDungeonID" => {
-            let dungeon_id = with_dungeon_editor_store(ctx, |store| {
+            let dungeon_id = read_dungeon_editor_store(ctx, |store| {
                 store.active_editors.get(&char_id).and_then(|e| e.dungeon_id)
             });
             Ok(dungeon_id.map(PyRep::Integer).unwrap_or(PyRep::None))
@@ -336,7 +387,7 @@ pub async fn handle_gm_dungeon_editor_op(
             let dungeon_id = kw_or_arg_i64(args, kwargs, 0, &["dungeonID", "dungeonVID"])
                 .filter(|&id| id > 0)
                 .ok_or_else(|| BridgeRpcError::user_error("DungeonIDRequired"))?;
-            let rooms = ensure_all_mentioned_dungeon_seeded(ctx, dungeon_id)
+            let rooms = resolve_all_mentioned_dungeon_readonly(ctx, dungeon_id)
                 .ok_or_else(|| BridgeRpcError::user_error("DungeonNotFound"))?;
             let requested_room_id = kw_or_arg_i64(args, kwargs, 1, &["roomID"]);
             let room = if let Some(rid) = requested_room_id {
@@ -350,11 +401,12 @@ pub async fn handle_gm_dungeon_editor_op(
                     .next()
                     .ok_or_else(|| BridgeRpcError::user_error("RoomNotFound"))?
             };
+            let _ = materialize_dungeon_rooms_in_store(ctx, dungeon_id);
             let godmode = kwargs
                 .get("godmode")
                 .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n != 0)))
                 .unwrap_or(method == "EditDungeon");
-            let old_balls = with_dungeon_editor_store(ctx, |store| {
+            let old_balls = read_dungeon_editor_store(ctx, |store| {
                 store
                     .active_editors
                     .get(&char_id)
@@ -411,20 +463,17 @@ pub async fn handle_gm_dungeon_editor_op(
                 .ok_or_else(|| BridgeRpcError::user_error("RoomIDRequired"))?;
             let dungeon_id = find_room_dungeon_id(ctx, room_id)
                 .ok_or_else(|| BridgeRpcError::user_error("RoomNotFound"))?;
-            let (room, old_balls) = with_dungeon_editor_store(ctx, |store| {
-                let r = store
-                    .rooms_by_dungeon
-                    .get(&dungeon_id)
-                    .and_then(|rs| rs.iter().find(|r| r.room_id == room_id))
-                    .cloned();
-                let old = store
+            let room = resolve_all_mentioned_dungeon_readonly(ctx, dungeon_id)
+                .and_then(|rs| rs.into_iter().find(|r| r.room_id == room_id))
+                .ok_or_else(|| BridgeRpcError::user_error("RoomNotFound"))?;
+            let _ = materialize_dungeon_rooms_in_store(ctx, dungeon_id);
+            let old_balls = read_dungeon_editor_store(ctx, |store| {
+                store
                     .active_editors
                     .get(&char_id)
                     .map(|e| e.spawned_ball_ids.clone())
-                    .unwrap_or_default();
-                (r, old)
+                    .unwrap_or_default()
             });
-            let room = room.ok_or_else(|| BridgeRpcError::user_error("RoomNotFound"))?;
             let spawned = sync_editor_room_balls(ctx, sys_id, &old_balls, &room).await;
             let room_pos = room
                 .objects
@@ -492,7 +541,7 @@ pub async fn handle_gm_dungeon_editor_op(
         "EditRoom" => {
             let dungeon_id = kw_or_arg_i64(args, kwargs, 0, &["dungeonID"])
                 .ok_or_else(|| BridgeRpcError::user_error("DungeonIDRequired"))?;
-            let _ = ensure_all_mentioned_dungeon_seeded(ctx, dungeon_id)
+            let _ = materialize_dungeon_rooms_in_store(ctx, dungeon_id)
                 .ok_or_else(|| BridgeRpcError::user_error("DungeonNotFound"))?;
             let room_name = kw_or_arg_str(args, kwargs, 1, &["roomName", "name"])
                 .filter(|s| !s.trim().is_empty())
@@ -532,6 +581,7 @@ pub async fn handle_gm_dungeon_editor_op(
                 .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n != 0)));
             let dungeon_id = find_room_dungeon_id(ctx, room_id)
                 .ok_or_else(|| BridgeRpcError::user_error("RoomNotFound"))?;
+            let _ = materialize_dungeon_rooms_in_store(ctx, dungeon_id);
             let updated = with_dungeon_editor_store(ctx, |store| {
                 let rooms = store.rooms_by_dungeon.get_mut(&dungeon_id)?;
                 let r = rooms.iter_mut().find(|r| r.room_id == room_id)?;
@@ -554,6 +604,7 @@ pub async fn handle_gm_dungeon_editor_op(
                 .ok_or_else(|| BridgeRpcError::user_error("RoomIDRequired"))?;
             let dungeon_id = find_room_dungeon_id(ctx, room_id)
                 .ok_or_else(|| BridgeRpcError::user_error("RoomNotFound"))?;
+            let _ = materialize_dungeon_rooms_in_store(ctx, dungeon_id);
             let (removed_objs, active_sys) = with_dungeon_editor_store(ctx, |store| {
                 let rooms = store.rooms_by_dungeon.get_mut(&dungeon_id)?;
                 let idx = rooms.iter().position(|r| r.room_id == room_id)?;
@@ -577,21 +628,17 @@ pub async fn handle_gm_dungeon_editor_op(
         "GetDunObjects" => {
             let room_id = kw_or_arg_i64(args, kwargs, 0, &["roomID"])
                 .or_else(|| {
-                    with_dungeon_editor_store(ctx, |store| {
+                    read_dungeon_editor_store(ctx, |store| {
                         store.active_editors.get(&char_id).and_then(|e| e.room_id)
                     })
                 })
                 .ok_or_else(|| BridgeRpcError::user_error("RoomIDRequired"))?;
             let dungeon_id = find_room_dungeon_id(ctx, room_id)
                 .ok_or_else(|| BridgeRpcError::user_error("RoomNotFound"))?;
-            let objs = with_dungeon_editor_store(ctx, |store| {
-                store
-                    .rooms_by_dungeon
-                    .get(&dungeon_id)
-                    .and_then(|rs| rs.iter().find(|r| r.room_id == room_id))
-                    .map(|r| r.objects.clone())
-            })
-            .ok_or_else(|| BridgeRpcError::user_error("RoomNotFound"))?;
+            let objs = resolve_all_mentioned_dungeon_readonly(ctx, dungeon_id)
+                .and_then(|rs| rs.into_iter().find(|r| r.room_id == room_id))
+                .map(|r| r.objects)
+                .ok_or_else(|| BridgeRpcError::user_error("RoomNotFound"))?;
             let list = objs
                 .iter()
                 .map(|o| room_object_to_pyrep(ctx, dungeon_id, o))
@@ -601,7 +648,7 @@ pub async fn handle_gm_dungeon_editor_op(
         "DropIntoDungeonRoom" => {
             let room_id = kw_or_arg_i64(args, kwargs, 0, &["roomID"])
                 .or_else(|| {
-                    with_dungeon_editor_store(ctx, |store| {
+                    read_dungeon_editor_store(ctx, |store| {
                         store.active_editors.get(&char_id).and_then(|e| e.room_id)
                     })
                 })
@@ -624,6 +671,7 @@ pub async fn handle_gm_dungeon_editor_op(
                 .unwrap_or(1);
             let dungeon_id = find_room_dungeon_id(ctx, room_id)
                 .ok_or_else(|| BridgeRpcError::user_error("RoomNotFound"))?;
+            let _ = materialize_dungeon_rooms_in_store(ctx, dungeon_id);
             let (new_obj, active_sys) = with_dungeon_editor_store(ctx, |store| {
                 let oid = store.next_custom_object_id;
                 store.next_custom_object_id += 1;
@@ -705,7 +753,7 @@ pub async fn handle_gm_dungeon_editor_op(
         "GetObjectPosition" => {
             let object_id = kw_or_arg_i64(args, kwargs, 0, &["objectID"])
                 .ok_or_else(|| BridgeRpcError::user_error("ObjectIDRequired"))?;
-            let pos = with_dungeon_editor_store(ctx, |store| {
+            let pos = read_dungeon_editor_store(ctx, |store| {
                 for rooms in store.rooms_by_dungeon.values() {
                     for r in rooms {
                         if let Some(obj) = r.objects.iter().find(|o| o.object_id == object_id) {

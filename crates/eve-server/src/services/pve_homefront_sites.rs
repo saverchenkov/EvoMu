@@ -37,8 +37,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 // DERIVED: V24 SDE object typeIDs & gate geometry for Homefront Operations.
-const HOMEFRONT_BEACON_TYPE_ID: TypeId = 77_149;
-const HOMEFRONT_ACCEL_GATE_TYPE_ID: TypeId = 17_831;
+pub(crate) const HOMEFRONT_BEACON_TYPE_ID: TypeId = 77_149;
+pub(crate) const HOMEFRONT_ACCEL_GATE_TYPE_ID: TypeId = 17_831;
 const HOMEFRONT_CARGO_CONTAINER_TYPE_ID: TypeId = 23;
 const HOMEFRONT_GATE_ACTIVATION_RANGE_M: f64 = 2_500.0;
 const HOMEFRONT_POCKET_Z_OFFSET_M: f64 = 1_000_000.0;
@@ -869,7 +869,7 @@ fn initial_progress_record(
     }
 }
 
-fn build_runtime_record_in_snap(
+pub(crate) fn build_runtime_record_in_snap(
     snap: &mut WorldStateSnapshot,
     sde: &SdeRegistry,
     site: &HomefrontSiteRecord,
@@ -918,7 +918,7 @@ fn build_runtime_record_in_snap(
     }
 }
 
-fn resolve_runtime_record_in_snap<'a>(
+pub(crate) fn resolve_runtime_record_in_snap<'a>(
     snap: &'a mut WorldStateSnapshot,
     sde: &SdeRegistry,
     instance_id: i64,
@@ -1047,22 +1047,26 @@ pub(crate) fn select_homefront_site_records(
     ]
 }
 
-/// and archetype/faction blueprints.
+/// Legacy system-scoped bridge kept until Track 2c (`#1542`) removes the `pve_special_sites` caller.
 pub fn ensure_homefront_sites_for_system_locked(
     ctx: &ServerContext,
     reg: &mut PveSpecialSitesRegistry,
     sys_id: SolarSystemId,
 ) {
-    if reg.homefront_sites.contains_key(&sys_id) {
-        return;
-    }
-    let records = select_homefront_site_records(&ctx.sde, sys_id);
-    reg.homefront_sites.insert(sys_id, records);
+    crate::services::pve_homefront_lifecycle::seed_homefront_records_for_system_in_reg(
+        &ctx.sde,
+        reg,
+        sys_id,
+    );
 }
 
 pub fn init_homefront_sites(ctx: &ServerContext, reg: &mut PveSpecialSitesRegistry) {
     for &sys_id in HOMEFRONT_SYSTEMS {
-        ensure_homefront_sites_for_system_locked(ctx, reg, sys_id);
+        crate::services::pve_homefront_lifecycle::seed_homefront_records_for_system_in_reg(
+            &ctx.sde,
+            reg,
+            sys_id,
+        );
     }
     let mut exordium_sys_ids: Vec<SolarSystemId> = ctx
         .sde
@@ -1074,86 +1078,43 @@ pub fn init_homefront_sites(ctx: &ServerContext, reg: &mut PveSpecialSitesRegist
     exordium_sys_ids.sort_unstable();
     exordium_sys_ids.dedup();
     for sys_id in exordium_sys_ids {
-        ensure_homefront_sites_for_system_locked(ctx, reg, sys_id);
+        crate::services::pve_homefront_lifecycle::seed_homefront_records_for_system_in_reg(
+            &ctx.sde,
+            reg,
+            sys_id,
+        );
     }
 }
 
 /// Spawns ONLY the outer Homefront beacon (`77149`) and acceleration gate (`17831`) on the warp-in grid.
-pub(super) fn spawn_homefront_outer_entry_with_handle(
-    ctx: &ServerContext,
-    sys_h: &SystemHandle,
-    rec: &HomefrontRuntimeRecord,
-) {
-    let pos = DVec3::from_array(rec.site_position);
-    let tethered_cs = || CombatState {
-        is_tethered: true,
-        shield_hp: 100_000.0,
-        max_shield_hp: 100_000.0,
-        armor_hp: 100_000.0,
-        max_armor_hp: 100_000.0,
-        structure_hp: 100_000.0,
-        max_structure_hp: 100_000.0,
-        ..CombatState::default()
-    };
-    let view = sys_h.view();
-    if !view.balls.contains_key(&rec.outer_beacon_ball_id) {
-        ctx.systems
-            .claim_special_site_ball(rec.solar_system_id, rec.outer_beacon_ball_id);
-        sys_h.try_spawn_ball_with_combat(
-            Ball {
-                id: rec.outer_beacon_ball_id,
-                type_id: HOMEFRONT_BEACON_TYPE_ID,
-                position: pos,
-                velocity: DVec3::ZERO,
-                max_velocity: 0.0,
-                inertia: 1.0,
-                mass: 1_000_000.0,
-                radius: 150.0,
-                speed_fraction: 0.0,
-                mode: MovementMode::Stop,
-            },
-            tethered_cs(),
-        );
-    }
-    if !view.balls.contains_key(&rec.outer_gate_ball_id) {
-        ctx.systems
-            .claim_special_site_ball(rec.solar_system_id, rec.outer_gate_ball_id);
-        sys_h.try_spawn_ball_with_combat(
-            Ball {
-                id: rec.outer_gate_ball_id,
-                type_id: HOMEFRONT_ACCEL_GATE_TYPE_ID,
-                position: pos + DVec3::new(500.0, 0.0, 0.0),
-                velocity: DVec3::ZERO,
-                max_velocity: 0.0,
-                inertia: 1.0,
-                mass: 5_000_000.0,
-                radius: 250.0,
-                speed_fraction: 0.0,
-                mode: MovementMode::Stop,
-            },
-            tethered_cs(),
-        );
-    }
-}
-
 pub fn spawn_homefront_outer_entry_sync(ctx: &ServerContext, rec: &HomefrontRuntimeRecord) {
     let sys_h = ctx.systems.get_or_spawn(rec.solar_system_id);
-    spawn_homefront_outer_entry_with_handle(ctx, &sys_h, rec);
+    crate::services::pve_homefront_lifecycle::spawn_homefront_outer_entry_into_handle(
+        &ctx.systems,
+        &sys_h,
+        rec,
+    );
 }
 
-/// Ensures outer beacon + acceleration gate exist in space for seeded Homefront sites,
-/// without spawning pocket NPCs or objectives directly in space.
+/// Ensures outer beacon + acceleration gate exist in space for already-live Homefront systems,
+/// without waking cold systems or spawning pocket NPCs directly in space (`#1542`), while
+/// non-destructively reconciling already-started pockets (`#1196` RT-36).
 pub fn ensure_homefront_outer_entries_sync(
     ctx: &ServerContext,
     target_sys: Option<SolarSystemId>,
     target_inst: Option<i64>,
 ) {
+    if target_sys.is_some_and(|sys_id| ctx.systems.get_handle(sys_id).is_none()) {
+        return;
+    }
     let candidates: Vec<i64> = ctx.db.with_snapshot(|snap| {
         let mut ids: Vec<i64> = snap
             .pve_special_sites
             .homefront_sites
             .iter()
-            .filter(|(&sid, _)| target_sys.is_none_or(|t| t == sid))
+            .filter(|(&sid, _)| {
+                target_sys.is_none_or(|t| t == sid) && ctx.systems.get_handle(sid).is_some()
+            })
             .flat_map(|(_, list)| list.iter())
             .filter(|s| !s.completed && target_inst.is_none_or(|t| t == s.instance_id))
             .map(|s| s.instance_id)
@@ -1163,6 +1124,7 @@ pub fn ensure_homefront_outer_entries_sync(
                 && !r.failed
                 && target_sys.is_none_or(|t| t == r.solar_system_id)
                 && target_inst.is_none_or(|t| t == r.instance_id)
+                && ctx.systems.get_handle(r.solar_system_id).is_some()
                 && !ids.contains(&r.instance_id)
             {
                 ids.push(r.instance_id);
@@ -1188,16 +1150,21 @@ pub fn ensure_homefront_outer_entries_sync(
     );
     if let Ok(recs) = resolved {
         for rec in recs {
-            if rec.started && rec.pocket_spawned && !rec.completed && !rec.failed {
-                let sys_h = ctx.systems.get_or_spawn(rec.solar_system_id);
-                spawn_or_reconcile_pocket_entities_with_handle(
-                    ctx,
-                    &sys_h,
-                    rec.instance_id,
-                    true,
-                );
-            } else {
-                spawn_homefront_outer_entry_sync(ctx, &rec);
+            if let Some(sys_h) = ctx.systems.get_handle(rec.solar_system_id) {
+                if rec.started && rec.pocket_spawned && !rec.completed && !rec.failed {
+                    spawn_or_reconcile_pocket_entities_with_handle(
+                        ctx,
+                        &sys_h,
+                        rec.instance_id,
+                        true,
+                    );
+                } else {
+                    crate::services::pve_homefront_lifecycle::spawn_homefront_outer_entry_into_handle(
+                        &ctx.systems,
+                        &sys_h,
+                        &rec,
+                    );
+                }
             }
         }
     }
@@ -1253,9 +1220,12 @@ pub fn spawn_homefront_site_for_dungeon(
         sys_id,
         dungeon.difficulty.unwrap_or(2),
     );
-    let now_seed = ctx.now_unix();
     let rec = ctx.db.try_with_mut_snapshot(|snap| -> Result<HomefrontRuntimeRecord, BridgeRpcError> {
-        ensure_homefront_sites_for_system_locked_with_seed(ctx, &mut snap.pve_special_sites, sys_id, now_seed);
+        crate::services::pve_homefront_lifecycle::seed_homefront_records_for_system_in_reg(
+            &ctx.sde,
+            &mut snap.pve_special_sites,
+            sys_id,
+        );
         let list = snap.pve_special_sites.homefront_sites.entry(sys_id).or_default();
         let next_slot = list.len() + 1;
         let instance_id = (sys_id as i64) * 1000 + (next_slot as i64);
@@ -1281,15 +1251,6 @@ pub fn spawn_homefront_site_for_dungeon(
 
     spawn_homefront_outer_entry_sync(ctx, &rec);
     Ok(record_to_runtime_state(&rec))
-}
-
-fn ensure_homefront_sites_for_system_locked_with_seed(
-    ctx: &ServerContext,
-    reg: &mut PveSpecialSitesRegistry,
-    sys_id: SolarSystemId,
-    _seed: u64,
-) {
-    ensure_homefront_sites_for_system_locked(ctx, reg, sys_id);
 }
 
 pub(super) fn register_homefront_npc_entity(
@@ -1533,7 +1494,11 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_handle(
     let mut spawned = vec![rec.outer_beacon_ball_id, rec.outer_gate_ball_id];
     let mut seeded_raid_escape_at: Option<u64> = None;
 
-    spawn_homefront_outer_entry_with_handle(ctx, sys_h, &rec);
+    crate::services::pve_homefront_lifecycle::spawn_homefront_outer_entry_into_handle(
+        &ctx.systems,
+        sys_h,
+        &rec,
+    );
 
     // 1. Dispatch commander NPC inside pocket
     let boss_id = rec.dispatch_boss_ball_id;
@@ -5829,9 +5794,8 @@ pub fn handle_get_homefront_site_instances(
                     entries.push((s.dungeon_id, s.instance_id));
                 }
             }
-        } else if !snap.pve_special_sites.initialized
-            && (HOMEFRONT_SYSTEMS.contains(&sys_id)
-                || is_homefront_exordium_system(&ctx.sde, sys_id))
+        } else if HOMEFRONT_SYSTEMS.contains(&sys_id)
+            || is_homefront_exordium_system(&ctx.sde, sys_id)
         {
             for s in select_homefront_site_records(&ctx.sde, sys_id) {
                 let rt_closed = snap

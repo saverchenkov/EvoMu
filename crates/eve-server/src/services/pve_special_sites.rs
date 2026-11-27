@@ -568,18 +568,18 @@ fn collect_activation_special_site_balls(
 }
 
 pub(crate) fn seed_special_sites_in_activation(
-    seed_ctx: &mut crate::system_actor::SystemContentSeedContext<'_>,
+    target: &mut super::pve_content_providers::ActivationBallSink<'_, '_>,
     sde: &Arc<eve_sde::SdeRegistry>,
     db: &Arc<WorldRepository>,
     combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<
         crate::services::combat_crimewatch::CombatRuntimeState,
     >,
 ) {
-    if !seed_ctx.db_read_safe {
+    if !target.db_read_safe() {
         return;
     }
-    let sys_id = seed_ctx.solar_system_id;
-    let now_sec = seed_ctx.now_unix_secs();
+    let sys_id = target.solar_system_id();
+    let now_sec = target.now_unix_secs();
 
     let is_drifter = (31_000_001..=31_000_005).contains(&sys_id);
     let is_pochven = sde
@@ -629,27 +629,29 @@ pub(crate) fn seed_special_sites_in_activation(
         if bid <= 0 || ball_sys_id != sys_id || destroyed_escorts.contains(&bid) {
             continue;
         }
-        if !seed_ctx.claim_special_site_ball(bid) {
+        if !target.claim_special_site_ball(bid) {
             continue;
         }
-        if seed_ctx.ballpark.balls.contains_key(&bid) {
+        if target.has_ball(bid) {
             continue;
         }
         let ball = make_site_npc_ball(bid, tid, pos);
         if tid == 42_538 {
-            seed_ctx.spawn_ball(ball);
+            target.spawn_ball(ball);
         } else {
             let cs = build_special_site_npc_combat_state(sde, tid);
-            seed_ctx.spawn_ball_with_combat(ball, cs);
+            target.spawn_ball_with_combat(ball, cs);
         }
     }
 
-    crate::services::pve_special_sites_combat::sync_seasonal_event_sites_in_seed_ctx(
-        seed_ctx,
-        sde,
-        db,
-        combat_ephemeral,
-    );
+    if let super::pve_content_providers::ActivationBallSink::SeedCtx(seed_ctx) = target {
+        crate::services::pve_special_sites_combat::sync_seasonal_event_sites_in_seed_ctx(
+            seed_ctx,
+            sde,
+            db,
+            combat_ephemeral,
+        );
+    }
 }
 
 

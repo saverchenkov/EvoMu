@@ -885,6 +885,8 @@ async fn materialize_room_preserves_positive_ball_id_and_increments_next_entity_
     let sys_id: SolarSystemId = 30_000_142;
     let char_id = 90_030_301i64;
     let ctx = make_runtime_ctx(sys_id, char_id);
+    // Pre-activate sys_id so Track 2b-1 Homefront/Resource activation ID allocations precede `base_id`.
+    let _ = ctx.systems.get_or_spawn(sys_id);
     let base_id = ctx
         .db
         .with_snapshot(|snap| snap.next_entity_id)

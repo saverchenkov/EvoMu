@@ -543,6 +543,11 @@ impl SystemContentSeedContext<'_> {
             self.ballpark.mark_ball_non_free(ball_id, false);
         }
         self.ballpark.add_ball(ball);
+        super::celestials::record_spawned_ball_checkpoint_baseline(
+            self.actor_state,
+            self.ballpark,
+            ball_id,
+        );
     }
 
     /// Inserts or replaces a ball with combat state and optional custom slim metadata directly
@@ -553,6 +558,7 @@ impl SystemContentSeedContext<'_> {
         combat_state: eve_destiny::CombatState,
         slim_meta: Option<eve_destiny::SlimItemMeta>,
     ) {
+        let ball_id = ball.id;
         let sde_opt = self.sde.cloned();
         let db_opt = self.db.cloned();
         super::cycles_tackle::spawn_ball_with_combat_in_actor_collecting(
@@ -568,6 +574,11 @@ impl SystemContentSeedContext<'_> {
             combat_state,
             slim_meta,
             self.staged_post_unlock_ops,
+        );
+        super::celestials::record_spawned_ball_checkpoint_baseline(
+            self.actor_state,
+            self.ballpark,
+            ball_id,
         );
     }
 

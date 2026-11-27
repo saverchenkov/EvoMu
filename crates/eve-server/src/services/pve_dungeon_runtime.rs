@@ -1477,6 +1477,195 @@ pub(crate) fn collect_all_room_gate_ids(room: &DungeonRuntimeRoom) -> Vec<i64> {
     out
 }
 
+type DungeonRoomMaterializePlan = (
+    Vec<(i64, [f64; 3], Option<u32>)>,
+    Vec<(i64, u32, [f64; 3], f64, bool)>,
+    Vec<NpcSpawnOrder>,
+    Vec<i64>,
+    Vec<i64>,
+    Option<i64>,
+    bool,
+);
+
+fn plan_materialize_dungeon_room_in_snap(
+    snap: &mut WorldStateSnapshot,
+    sys_id: SolarSystemId,
+    instance_id: i64,
+    room_vec_idx: usize,
+    now_unix: u64,
+) -> Result<DungeonRoomMaterializePlan, BridgeRpcError> {
+    let mut inst = snap
+        .dungeon_runtime
+        .instances
+        .remove(&instance_id)
+        .ok_or_else(|| BridgeRpcError::user_error("DungeonInstanceNotFound"))?;
+    if instance_is_finished(&inst) {
+        snap.dungeon_runtime.instances.insert(instance_id, inst);
+        return Err(BridgeRpcError::user_error("DungeonAlreadyCompleted"));
+    }
+    if inst.rooms.get(room_vec_idx).is_none() {
+        snap.dungeon_runtime.instances.insert(instance_id, inst);
+        return Err(BridgeRpcError::user_error("DungeonRoomNotFound"));
+    }
+    let was_room_spawned = inst.rooms[room_vec_idx].spawned;
+    let total_rooms = inst.rooms.len();
+    let owner_char_id = inst.owner_char_id;
+
+    let mut gate_plans: Vec<(i64, [f64; 3], Option<u32>)> = Vec::new();
+    let mut obj_plans: Vec<(i64, u32, [f64; 3], f64, bool)> = Vec::new();
+    let mut npc_plans: Vec<NpcSpawnOrder> = Vec::new();
+    let mut obj_ids: Vec<i64> = Vec::new();
+    let mut npc_ids: Vec<i64> = Vec::new();
+
+    if room_vec_idx == 0 {
+        if let Some(ep) = inst.entry_gate_pos {
+            let first_eg = inst.entry_gate_ball_id.is_none() || !was_room_spawned;
+            let eg_id = inst
+                .entry_gate_ball_id
+                .unwrap_or_else(|| snap.alloc_entity_id());
+            inst.entry_gate_ball_id = Some(eg_id);
+            if first_eg {
+                gate_plans.push((eg_id, ep, None));
+            }
+        }
+    }
+
+    let obj_len = inst.rooms[room_vec_idx].objects.len();
+    for oi in 0..obj_len {
+        let (skip_obj, needs_cont, bid, tid, pos, radius, destructible, loot_items) = {
+            let obj = &mut inst.rooms[room_vec_idx].objects[oi];
+            if obj.destroyed || (obj.spawn_on_trigger && !obj.spawned) {
+                (true, false, obj.ball_id, 0, [0.0; 3], 0.0, false, Vec::new())
+            } else {
+                if obj.ball_id <= 0 {
+                    obj.ball_id = snap.alloc_entity_id();
+                }
+                let newly_spawned = !obj.spawned;
+                if newly_spawned {
+                    obj.spawned = true;
+                }
+                (
+                    false,
+                    newly_spawned && obj.is_container,
+                    obj.ball_id,
+                    obj.type_id,
+                    obj.position,
+                    obj.radius,
+                    obj.destructible,
+                    if newly_spawned && obj.is_container {
+                        obj.loot_items.clone()
+                    } else {
+                        Vec::new()
+                    },
+                )
+            }
+        };
+        if skip_obj {
+            continue;
+        }
+        obj_ids.push(bid);
+        if needs_cont && !snap.items.contains_key(&bid) {
+            insert_container_and_loot_in_snap(
+                snap,
+                sys_id,
+                bid,
+                tid,
+                pos,
+                &loot_items,
+                owner_char_id,
+            );
+        }
+        if !was_room_spawned || needs_cont {
+            obj_plans.push((bid, tid, pos, radius, destructible));
+        }
+    }
+
+    let has_gate_links = !inst.rooms[room_vec_idx].gate_links.is_empty();
+    if has_gate_links {
+        let gl_len = inst.rooms[room_vec_idx].gate_links.len();
+        for gi in 0..gl_len {
+            let need_id = inst.rooms[room_vec_idx].gate_links[gi]
+                .gate_ball_id
+                .is_none();
+            let allocated = need_id.then(|| snap.alloc_entity_id());
+            let room = &mut inst.rooms[room_vec_idx];
+            let gl = &mut room.gate_links[gi];
+            if let Some(new_gid) = allocated {
+                gl.gate_ball_id = Some(new_gid);
+            }
+            let newly_spawned = !gl.spawned;
+            if newly_spawned {
+                gl.spawned = true;
+            }
+            if room.gate_ball_id.is_none() {
+                room.gate_ball_id = gl.gate_ball_id;
+            }
+            if newly_spawned || !was_room_spawned {
+                if let Some(gid) = gl.gate_ball_id {
+                    gate_plans.push((gid, gl.gate_position, gl.gate_type_id));
+                }
+            }
+        }
+    } else if room_vec_idx + 1 < total_rooms {
+        let need_id = inst.rooms[room_vec_idx].gate_ball_id.is_none();
+        let allocated = need_id.then(|| snap.alloc_entity_id());
+        let room = &mut inst.rooms[room_vec_idx];
+        if let Some(new_gid) = allocated {
+            room.gate_ball_id = Some(new_gid);
+        }
+        if let Some(gid) = room.gate_ball_id {
+            if allocated.is_some() || !was_room_spawned {
+                let gate_pos = [
+                    room.position[0] + 5_000.0,
+                    room.position[1],
+                    room.position[2],
+                ];
+                gate_plans.push((gid, gate_pos, None));
+            }
+        }
+    }
+
+    let grp_len = inst.rooms[room_vec_idx].npc_groups.len();
+    for g_idx in 0..grp_len {
+        let should_spawn = {
+            let g = &inst.rooms[room_vec_idx].npc_groups[g_idx];
+            g.spawn_immediately && !g.spawned && !g.cleared
+        };
+        if should_spawn {
+            plan_npc_group_spawns_in_snap(
+                snap,
+                &mut inst.rooms[room_vec_idx],
+                g_idx,
+                now_unix,
+                &mut npc_plans,
+            );
+        }
+        npc_ids.extend(inst.rooms[room_vec_idx].npc_groups[g_idx].npc_ball_ids.iter().copied());
+    }
+
+    let room = &mut inst.rooms[room_vec_idx];
+    room.spawned = true;
+    let gate_id_opt = room
+        .gate_ball_id
+        .or_else(|| room.gate_links.first().and_then(|gl| gl.gate_ball_id));
+
+    snap.dungeon_runtime.instances.insert(instance_id, inst);
+    crate::services::agents_missions::agents_missions_dungeon::sync_mission_from_dungeon_in_snap(
+        snap,
+        instance_id,
+    );
+
+    Ok((
+        gate_plans,
+        obj_plans,
+        npc_plans,
+        obj_ids,
+        npc_ids,
+        gate_id_opt,
+        was_room_spawned,
+    ))
+}
+
 /// Materializes a room's objects, acceleration gate, and immediate NPC groups into the system ballpark.
 struct PreparedRoomMaterialization {
     gate_plans: Vec<(i64, [f64; 3], Option<u32>)>,
@@ -1497,176 +1686,7 @@ fn prepare_materialize_dungeon_room_entities(
     let now_unix = ctx.now_unix();
     let (gate_plans, obj_plans, npc_plans, obj_ids, npc_ids, gate_id_opt, already_spawned) =
         ctx.db.try_with_mut_snapshot(|snap| {
-            let mut inst = snap
-                .dungeon_runtime
-                .instances
-                .remove(&instance_id)
-                .ok_or_else(|| BridgeRpcError::user_error("DungeonInstanceNotFound"))?;
-            if instance_is_finished(&inst) {
-                snap.dungeon_runtime.instances.insert(instance_id, inst);
-                return Err(BridgeRpcError::user_error("DungeonAlreadyCompleted"));
-            }
-            if inst.rooms.get(room_vec_idx).is_none() {
-                snap.dungeon_runtime.instances.insert(instance_id, inst);
-                return Err(BridgeRpcError::user_error("DungeonRoomNotFound"));
-            }
-            let was_room_spawned = inst.rooms[room_vec_idx].spawned;
-            let total_rooms = inst.rooms.len();
-            let owner_char_id = inst.owner_char_id;
-
-            let mut gate_plans: Vec<(i64, [f64; 3], Option<u32>)> = Vec::new();
-            let mut obj_plans: Vec<(i64, u32, [f64; 3], f64, bool)> = Vec::new();
-            let mut npc_plans: Vec<NpcSpawnOrder> = Vec::new();
-            let mut obj_ids: Vec<i64> = Vec::new();
-            let mut npc_ids: Vec<i64> = Vec::new();
-
-            if room_vec_idx == 0 {
-                if let Some(ep) = inst.entry_gate_pos {
-                    let first_eg = inst.entry_gate_ball_id.is_none() || !was_room_spawned;
-                    let eg_id = inst
-                        .entry_gate_ball_id
-                        .unwrap_or_else(|| snap.alloc_entity_id());
-                    inst.entry_gate_ball_id = Some(eg_id);
-                    if first_eg {
-                        gate_plans.push((eg_id, ep, None));
-                    }
-                }
-            }
-
-            let obj_len = inst.rooms[room_vec_idx].objects.len();
-            for oi in 0..obj_len {
-                let (skip_obj, needs_cont, bid, tid, pos, radius, destructible, loot_items) = {
-                    let obj = &mut inst.rooms[room_vec_idx].objects[oi];
-                    if obj.destroyed || (obj.spawn_on_trigger && !obj.spawned) {
-                        (true, false, obj.ball_id, 0, [0.0; 3], 0.0, false, Vec::new())
-                    } else {
-                        if obj.ball_id <= 0 {
-                            obj.ball_id = snap.alloc_entity_id();
-                        }
-                        let newly_spawned = !obj.spawned;
-                        if newly_spawned {
-                            obj.spawned = true;
-                        }
-                        (
-                            false,
-                            newly_spawned && obj.is_container,
-                            obj.ball_id,
-                            obj.type_id,
-                            obj.position,
-                            obj.radius,
-                            obj.destructible,
-                            if newly_spawned && obj.is_container {
-                                obj.loot_items.clone()
-                            } else {
-                                Vec::new()
-                            },
-                        )
-                    }
-                };
-                if skip_obj {
-                    continue;
-                }
-                obj_ids.push(bid);
-                if needs_cont && !snap.items.contains_key(&bid) {
-                    insert_container_and_loot_in_snap(
-                        snap,
-                        sys_id,
-                        bid,
-                        tid,
-                        pos,
-                        &loot_items,
-                        owner_char_id,
-                    );
-                }
-                if !was_room_spawned || needs_cont {
-                    obj_plans.push((bid, tid, pos, radius, destructible));
-                }
-            }
-
-            let has_gate_links = !inst.rooms[room_vec_idx].gate_links.is_empty();
-            if has_gate_links {
-                let gl_len = inst.rooms[room_vec_idx].gate_links.len();
-                for gi in 0..gl_len {
-                    let need_id = inst.rooms[room_vec_idx].gate_links[gi]
-                        .gate_ball_id
-                        .is_none();
-                    let allocated = need_id.then(|| snap.alloc_entity_id());
-                    let room = &mut inst.rooms[room_vec_idx];
-                    let gl = &mut room.gate_links[gi];
-                    if let Some(new_gid) = allocated {
-                        gl.gate_ball_id = Some(new_gid);
-                    }
-                    let newly_spawned = !gl.spawned;
-                    if newly_spawned {
-                        gl.spawned = true;
-                    }
-                    if room.gate_ball_id.is_none() {
-                        room.gate_ball_id = gl.gate_ball_id;
-                    }
-                    if newly_spawned || !was_room_spawned {
-                        if let Some(gid) = gl.gate_ball_id {
-                            gate_plans.push((gid, gl.gate_position, gl.gate_type_id));
-                        }
-                    }
-                }
-            } else if room_vec_idx + 1 < total_rooms {
-                let need_id = inst.rooms[room_vec_idx].gate_ball_id.is_none();
-                let allocated = need_id.then(|| snap.alloc_entity_id());
-                let room = &mut inst.rooms[room_vec_idx];
-                if let Some(new_gid) = allocated {
-                    room.gate_ball_id = Some(new_gid);
-                }
-                if let Some(gid) = room.gate_ball_id {
-                    if allocated.is_some() || !was_room_spawned {
-                        let gate_pos = [
-                            room.position[0] + 5_000.0,
-                            room.position[1],
-                            room.position[2],
-                        ];
-                        gate_plans.push((gid, gate_pos, None));
-                    }
-                }
-            }
-
-            let grp_len = inst.rooms[room_vec_idx].npc_groups.len();
-            for g_idx in 0..grp_len {
-                let should_spawn = {
-                    let g = &inst.rooms[room_vec_idx].npc_groups[g_idx];
-                    g.spawn_immediately && !g.spawned && !g.cleared
-                };
-                if should_spawn {
-                    plan_npc_group_spawns_in_snap(
-                        snap,
-                        &mut inst.rooms[room_vec_idx],
-                        g_idx,
-                        now_unix,
-                        &mut npc_plans,
-                    );
-                }
-                npc_ids.extend(inst.rooms[room_vec_idx].npc_groups[g_idx].npc_ball_ids.iter().copied());
-            }
-
-            let room = &mut inst.rooms[room_vec_idx];
-            room.spawned = true;
-            let gate_id_opt = room
-                .gate_ball_id
-                .or_else(|| room.gate_links.first().and_then(|gl| gl.gate_ball_id));
-
-            snap.dungeon_runtime.instances.insert(instance_id, inst);
-            crate::services::agents_missions::agents_missions_dungeon::sync_mission_from_dungeon_in_snap(
-                snap,
-                instance_id,
-            );
-
-            Ok((
-                gate_plans,
-                obj_plans,
-                npc_plans,
-                obj_ids,
-                npc_ids,
-                gate_id_opt,
-                was_room_spawned,
-            ))
+            plan_materialize_dungeon_room_in_snap(snap, sys_id, instance_id, room_vec_idx, now_unix)
         })?;
 
     Ok(PreparedRoomMaterialization {
@@ -1767,6 +1787,121 @@ pub async fn on_dungeon_room_entered(
     .await;
 }
 
+fn collect_rematerialize_dungeon_instance_plans(
+    snap: &WorldStateSnapshot,
+    sys_id: SolarSystemId,
+    instance_id: i64,
+    contains_ball: impl Fn(i64) -> bool,
+) -> (
+    Vec<(i64, [f64; 3], Option<u32>)>,
+    Vec<(i64, u32, [f64; 3], f64, bool)>,
+    Vec<NpcSpawnOrder>,
+) {
+    let Some(inst) = snap.dungeon_runtime.instances.get(&instance_id) else {
+        return (Vec::new(), Vec::new(), Vec::new());
+    };
+    if inst.despawned || inst.solar_system_id != sys_id || inst.category == "Flashpoint" {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let mut gates: Vec<(i64, [f64; 3], Option<u32>)> = Vec::new();
+    let mut objs = Vec::new();
+    let mut npcs = Vec::new();
+
+    if !instance_is_finished(inst) {
+        if let (Some(eg_id), Some(eg_pos)) = (inst.entry_gate_ball_id, inst.entry_gate_pos) {
+            if !contains_ball(eg_id) {
+                gates.push((eg_id, eg_pos, None));
+            }
+        }
+    }
+
+    for r in &inst.rooms {
+        if !r.spawned {
+            continue;
+        }
+        if !instance_is_finished(inst) {
+            if !r.gate_links.is_empty() {
+                for gl in &r.gate_links {
+                    if gl.spawned {
+                        if let Some(gid) = gl.gate_ball_id {
+                            if !contains_ball(gid) {
+                                gates.push((gid, gl.gate_position, gl.gate_type_id));
+                            }
+                        }
+                    }
+                }
+            } else if let Some(gid) = r.gate_ball_id {
+                if !contains_ball(gid) {
+                    gates.push((gid, [r.position[0] + 5_000.0, r.position[1], r.position[2]], None));
+                }
+            }
+        }
+
+        for o in &r.objects {
+            let pos = snap.item_positions.get(&o.ball_id).copied().unwrap_or(o.position);
+            let needs_ball = o.spawned
+                && !o.destroyed
+                && o.ball_id > 0
+                && (!instance_is_finished(inst) || o.is_container)
+                && !contains_ball(o.ball_id);
+            if needs_ball {
+                objs.push((o.ball_id, o.type_id, pos, o.radius, o.destructible));
+            }
+        }
+
+        if !instance_is_finished(inst) {
+            for (g_idx, g) in r.npc_groups.iter().enumerate() {
+                if !g.spawned || g.cleared {
+                    continue;
+                }
+                let entries = g.effective_entries();
+                let expanded: Vec<(&DungeonNpcSpawnEntry, usize)> = entries
+                    .iter()
+                    .flat_map(|e| (0..e.count.max(1)).map(move |sub_i| (e, sub_i)))
+                    .collect();
+                for (idx, &npc_id) in g.npc_ball_ids.iter().enumerate() {
+                    if npc_id <= 0 || contains_ball(npc_id) {
+                        continue;
+                    }
+                    let meta_opt = g.npc_ball_meta.get(&npc_id);
+                    let pair = meta_opt
+                        .is_none()
+                        .then(|| expanded.get(idx).or_else(|| expanded.first()).copied())
+                        .flatten();
+                    let type_id = meta_opt
+                        .map(|m| m.type_id)
+                        .or_else(|| pair.map(|(e, _)| e.type_id))
+                        .unwrap_or(16_981);
+                    let (spawn_idx, offset_m, destructible) = if let Some(m) = meta_opt {
+                        (m.spawn_index, m.offset_m, m.destructible)
+                    } else {
+                        (
+                            idx,
+                            pair.and_then(|(e, sub_i)| e.relative_offsets_m.get(sub_i).copied()),
+                            pair.is_none_or(|(e, _)| e.destructible.unwrap_or(true)),
+                        )
+                    };
+                    let pos = npc_spawn_position(r.position, g_idx, spawn_idx, offset_m);
+                    npcs.push(NpcSpawnOrder {
+                        ball_id: npc_id,
+                        type_id,
+                        group_id: g.group_id,
+                        pos,
+                        custom_name: g
+                            .npc_ball_names
+                            .get(&npc_id)
+                            .cloned()
+                            .or_else(|| pair.and_then(|(e, _)| e.custom_name.clone())),
+                        destructible,
+                        bounty_isk_override: g.npc_ball_bounties.get(&npc_id).copied(),
+                    });
+                }
+            }
+        }
+    }
+    (gates, objs, npcs)
+}
+
 pub(crate) fn on_dungeon_room_entered_sync(
     ctx: &ServerContext,
     sys_id: SolarSystemId,
@@ -1812,112 +1947,15 @@ fn prepare_reconcile_dungeon_instance(
 ) -> PreparedDungeonReconcile {
     let view = sys_handle.view();
     ctx.db.with_snapshot(|snap| {
-        let Some(inst) = snap.dungeon_runtime.instances.get(&instance_id) else {
-            return (Vec::new(), Vec::new(), Vec::new());
-        };
-        if inst.despawned || inst.solar_system_id != sys_id || inst.category == "Flashpoint" {
-            return (Vec::new(), Vec::new(), Vec::new());
-        }
-        let mut gates: Vec<(i64, [f64; 3], Option<u32>)> = Vec::new();
-        let mut objs = Vec::new();
-        let mut npcs = Vec::new();
-
-        if !instance_is_finished(inst) {
-            if let (Some(eg_id), Some(eg_pos)) = (inst.entry_gate_ball_id, inst.entry_gate_pos) {
-                if !view.contains_ball(eg_id) {
-                    gates.push((eg_id, eg_pos, None));
-                }
-            }
-        }
-
-        for r in &inst.rooms {
-            if !r.spawned {
-                continue;
-            }
-            if !instance_is_finished(inst) {
-                if !r.gate_links.is_empty() {
-                    for gl in &r.gate_links {
-                        if gl.spawned {
-                            if let Some(gid) = gl.gate_ball_id {
-                                if !view.contains_ball(gid) {
-                                    gates.push((gid, gl.gate_position, gl.gate_type_id));
-                                }
-                            }
-                        }
-                    }
-                } else if let Some(gid) = r.gate_ball_id {
-                    if !view.contains_ball(gid) {
-                        gates.push((gid, [r.position[0] + 5_000.0, r.position[1], r.position[2]], None));
-                    }
-                }
-            }
-
-            for o in &r.objects {
-                let pos = snap.item_positions.get(&o.ball_id).copied().unwrap_or(o.position);
-                let needs_ball = o.spawned
-                    && !o.destroyed
-                    && o.ball_id > 0
-                    && (!instance_is_finished(inst) || o.is_container)
-                    && !view.contains_ball(o.ball_id);
-                if needs_ball {
-                    objs.push((o.ball_id, o.type_id, pos, o.radius, o.destructible));
-                }
-            }
-
-            if !instance_is_finished(inst) {
-                for (g_idx, g) in r.npc_groups.iter().enumerate() {
-                    if !g.spawned || g.cleared {
-                        continue;
-                    }
-                    let entries = g.effective_entries();
-                    let expanded: Vec<(&DungeonNpcSpawnEntry, usize)> = entries
-                        .iter()
-                        .flat_map(|e| (0..e.count.max(1)).map(move |sub_i| (e, sub_i)))
-                        .collect();
-                    for (idx, &npc_id) in g.npc_ball_ids.iter().enumerate() {
-                        if npc_id <= 0 || view.contains_ball(npc_id) {
-                            continue;
-                        }
-                        let meta_opt = g.npc_ball_meta.get(&npc_id);
-                        let pair = meta_opt
-                            .is_none()
-                            .then(|| expanded.get(idx).or_else(|| expanded.first()).copied())
-                            .flatten();
-                        let type_id = meta_opt
-                            .map(|m| m.type_id)
-                            .or_else(|| pair.map(|(e, _)| e.type_id))
-                            .unwrap_or(16_981);
-                        let (spawn_idx, offset_m, destructible) = if let Some(m) = meta_opt {
-                            (m.spawn_index, m.offset_m, m.destructible)
-                        } else {
-                            (
-                                idx,
-                                pair.and_then(|(e, sub_i)| e.relative_offsets_m.get(sub_i).copied()),
-                                pair.is_none_or(|(e, _)| e.destructible.unwrap_or(true)),
-                            )
-                        };
-                        let pos = npc_spawn_position(r.position, g_idx, spawn_idx, offset_m);
-                        npcs.push(NpcSpawnOrder {
-                            ball_id: npc_id,
-                            type_id,
-                            group_id: g.group_id,
-                            pos,
-                            custom_name: g
-                                .npc_ball_names
-                                .get(&npc_id)
-                                .cloned()
-                                .or_else(|| pair.and_then(|(e, _)| e.custom_name.clone())),
-                            destructible,
-                            bounty_isk_override: g.npc_ball_bounties.get(&npc_id).copied(),
-                        });
-                    }
-                }
-            }
-        }
-        (gates, objs, npcs)
+        collect_rematerialize_dungeon_instance_plans(snap, sys_id, instance_id, |id| {
+            view.contains_ball(id)
+        })
     })
 }
 
+/// Reconciles persisted `spawned` state with the live ballpark after restart or unload
+/// and re-materializes missing gates, containers/objects (at persisted `snap.item_positions`),
+/// and live NPCs without duplicating loot (`PVE-210`).
 pub async fn reconcile_and_rematerialize_dungeon_instance(
     ctx: &ServerContext,
     sys_id: SolarSystemId,

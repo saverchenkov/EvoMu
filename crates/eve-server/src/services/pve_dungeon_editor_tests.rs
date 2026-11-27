@@ -51,10 +51,17 @@ fn dungeon_mwd_override_hierarchy_and_default_room_seeding() {
         .expect("SDE has at least one dungeon with seeded rooms");
     let did = template.dungeon_id as i64;
 
-    // Seed default rooms for dungeon
-    let rooms = ensure_dungeon_rooms_seeded(&ctx, &template);
+    // Pure read resolves default rooms with 0 DB writes; materialization populates store on demand
+    let commits_before = ctx.db.tx_commit_count();
+    let rooms = resolve_dungeon_rooms_readonly(&ctx, &template);
+    assert_eq!(ctx.db.tx_commit_count(), commits_before);
     assert!(!rooms.is_empty());
     let first_rid = rooms[0].room_id;
+    assert_eq!(
+        get_dungeon_or_room_mwd_override(&ctx, did, Some(first_rid)),
+        None
+    );
+    let _ = materialize_dungeon_rooms_in_store(&ctx, did);
     let baseline = is_dungeon_or_room_mwd_disallowed(&ctx, did, Some(first_rid));
     assert_eq!(
         get_dungeon_or_room_mwd_override(&ctx, did, Some(first_rid)),

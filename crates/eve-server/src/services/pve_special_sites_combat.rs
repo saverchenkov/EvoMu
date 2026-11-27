@@ -142,12 +142,15 @@ pub(crate) fn mutate_seasonal_exploration_reg_in_snap(
     Ok(())
 }
 
+#[cfg(any(test, feature = "testkit"))]
 const SEASONAL_SYSTEM_LOCKS_SLOT_KEY: &str = "pve_special_sites_seasonal_system_locks";
 
+#[cfg(any(test, feature = "testkit"))]
 struct SeasonalSystemLocksSlot {
     locks: std::sync::Mutex<HashMap<SolarSystemId, Weak<tokio::sync::Mutex<()>>>>,
 }
 
+#[cfg(any(test, feature = "testkit"))]
 impl SeasonalSystemLocksSlot {
     fn new() -> Self {
         Self {
@@ -156,6 +159,7 @@ impl SeasonalSystemLocksSlot {
     }
 }
 
+#[cfg(any(test, feature = "testkit"))]
 pub(crate) fn seasonal_system_lock(
     db: &Arc<WorldRepository>,
     sys_id: SolarSystemId,
@@ -1412,9 +1416,10 @@ pub(crate) fn active_season_in_snapshot(
 }
 
 pub(crate) use crate::services::pve_special_sites_seasonal::{
-    active_seasonal_anomaly_instances_readonly, ensure_seasonal_event_sites_if_live_for_system,
-    sync_seasonal_event_sites_in_seed_ctx,
+    active_seasonal_anomaly_instances_readonly, sync_seasonal_event_sites_in_seed_ctx,
 };
+#[cfg(test)]
+pub(crate) use crate::services::pve_special_sites_seasonal::ensure_seasonal_event_sites_if_live_for_system;
 #[cfg(any(test, feature = "testkit"))]
 pub use crate::services::pve_special_sites_seasonal::ensure_seasonal_event_sites_for_system;
 

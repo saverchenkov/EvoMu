@@ -58,7 +58,11 @@ fn homefront_seeding_security_boundaries_templates_and_idempotency() {
     let ctx0 = ServerContext::with_sde_and_repository(Arc::new(zero_tpl_sde), db0);
     ctx0.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_775_400_000)));
     with_pve_special_reg(&ctx0, |reg| {
-        ensure_homefront_sites_for_system_locked(&ctx0, reg, 30_900_045);
+        crate::services::pve_homefront_lifecycle::seed_homefront_records_for_system_in_reg(
+            &ctx0.sde,
+            reg,
+            30_900_045,
+        );
         assert!(reg.homefront_sites[&30_900_045].is_empty());
     });
 
@@ -67,7 +71,11 @@ fn homefront_seeding_security_boundaries_templates_and_idempotency() {
     let ctx1 = ServerContext::with_sde_and_repository(Arc::new(single_tpl_sde), db1);
     ctx1.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_775_400_000)));
     with_pve_special_reg(&ctx1, |reg| {
-        ensure_homefront_sites_for_system_locked(&ctx1, reg, 30_900_045);
+        crate::services::pve_homefront_lifecycle::seed_homefront_records_for_system_in_reg(
+            &ctx1.sde,
+            reg,
+            30_900_045,
+        );
         let list = &reg.homefront_sites[&30_900_045];
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].dungeon_id, 99_001);
@@ -79,13 +87,25 @@ fn homefront_seeding_security_boundaries_templates_and_idempotency() {
 
         // Calling again is idempotent (early return on contains_key)
         reg.homefront_sites.get_mut(&30_900_045).unwrap()[0].completed = true;
-        ensure_homefront_sites_for_system_locked(&ctx1, reg, 30_900_045);
+        crate::services::pve_homefront_lifecycle::seed_homefront_records_for_system_in_reg(
+            &ctx1.sde,
+            reg,
+            30_900_045,
+        );
         assert!(reg.homefront_sites[&30_900_045][0].completed);
 
         // Lowsec boundary 0.44 and unknown system ID -> empty
-        ensure_homefront_sites_for_system_locked(&ctx1, reg, 30_900_044);
+        crate::services::pve_homefront_lifecycle::seed_homefront_records_for_system_in_reg(
+            &ctx1.sde,
+            reg,
+            30_900_044,
+        );
         assert!(reg.homefront_sites[&30_900_044].is_empty());
-        ensure_homefront_sites_for_system_locked(&ctx1, reg, 30_999_999);
+        crate::services::pve_homefront_lifecycle::seed_homefront_records_for_system_in_reg(
+            &ctx1.sde,
+            reg,
+            30_999_999,
+        );
         assert!(reg.homefront_sites[&30_999_999].is_empty());
 
         // init_homefront_sites seeds all HOMEFRONT_SYSTEMS
@@ -168,7 +188,6 @@ fn homefront_rpc_auth_db_fallback_and_negative_system_errors() {
     );
 
     // Session with solar_system_id = None falls back to character's DB solar_system_id
-    crate::services::pve_special_sites::ensure_special_sites_initialized(&ctx);
     let rep = handle_get_homefront_site_instances(&ctx, &sess, &[]).unwrap();
     let PyRep::Dict(outer) = rep else { panic!("expected dict") };
     assert_eq!(outer[0].0, PyRep::Integer(30_000_142));
