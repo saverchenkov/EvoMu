@@ -3121,6 +3121,9 @@ async fn cold_system_probe_arrivals_scans_recover_and_destroy_keep_system_cold()
     let cold_sys = 30_000_144_u32;
     let char_id = 90_000_001_i64;
     let ship_id = 100_000_001_i64;
+    ctx.db
+        .acquire_online_lock(1, sess.session_id, Some(char_id), true, ctx.now_unix_secs())
+        .expect("online lock");
     let now_unix = ctx.now_unix();
     let kw = HashMap::new();
 
@@ -3130,6 +3133,9 @@ async fn cold_system_probe_arrivals_scans_recover_and_destroy_keep_system_cold()
             ch.station_id = None;
             ch.structure_id = None;
             ch.active_ship_id = ship_id;
+        }
+        if let Some(ship) = snap.items.get_mut(&ship_id) {
+            ship.location_id = i64::from(cold_sys);
         }
         snap.cosmic_signatures.insert(
             cold_sys,
