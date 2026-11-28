@@ -949,9 +949,30 @@ async fn test_p7_destiny_binary_stream_undock_movement_and_stargate_jump() {
     };
     let (_, _, perim_decoded_balls) =
         decode_add_balls(p_state_bytes).expect("decode Perimeter SetState");
-    assert!(
-        perim_decoded_balls.len() >= 35,
-        "Perimeter SetState must contain at least 34 static balls + 1 player ship ball (got {})",
+    let perim_resource_ids: Vec<i64> = ctx.db.with_snapshot(|snap| {
+        assert!(
+            !snap.pve_special_sites.homefront_sites.contains_key(&30_000_144),
+            "Perimeter (30000144) is not in HOMEFRONT_SYSTEMS/exordium and must not seed Homefront sites"
+        );
+        assert!(
+            !snap
+                .dungeon_runtime
+                .homefront_runtimes
+                .values()
+                .any(|r| r.solar_system_id == 30_000_144),
+            "Perimeter (30000144) must not seed Homefront runtimes"
+        );
+        snap.asteroids
+            .values()
+            .filter(|a| a.solar_system_id == 30_000_144 && a.belt_id == 0)
+            .map(|a| a.asteroid_id)
+            .collect()
+    });
+    assert_eq!(
+        perim_decoded_balls.len(),
+        35 + perim_resource_ids.len(),
+        "Perimeter SetState must contain 34 static balls + 1 ship + {} resource asteroids (got {})",
+        perim_resource_ids.len(),
         perim_decoded_balls.len()
     );
     let mut perim_static_ids: Vec<i64> = ctx

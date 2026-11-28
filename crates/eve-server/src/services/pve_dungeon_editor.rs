@@ -93,8 +93,15 @@ pub fn build_default_rooms_for_sde_dungeon(
     ctx: &ServerContext,
     d: &eve_sde::DungeonTemplate,
 ) -> Vec<DungeonEditorRoom> {
+    build_default_rooms_from_sde(&ctx.sde, d)
+}
+
+fn build_default_rooms_from_sde(
+    sde: &eve_sde::SdeRegistry,
+    d: &eve_sde::DungeonTemplate,
+) -> Vec<DungeonEditorRoom> {
     let did = d.dungeon_id;
-    if let Some(entries) = ctx.sde.dungeon_asteroids.get(&did).filter(|e| !e.is_empty()) {
+    if let Some(entries) = sde.dungeon_asteroids.get(&did).filter(|e| !e.is_empty()) {
         let mut by_room: BTreeMap<u32, Vec<&eve_sde::DungeonAsteroidEntry>> = BTreeMap::new();
         for e in entries {
             by_room.entry(e.room_id).or_default().push(e);
@@ -132,7 +139,7 @@ pub fn build_default_rooms_for_sde_dungeon(
             .collect();
     }
 
-    if let Some(gas_types) = ctx.sde.dungeon_gas_types.get(&did).filter(|g| !g.is_empty()) {
+    if let Some(gas_types) = sde.dungeon_gas_types.get(&did).filter(|g| !g.is_empty()) {
         // DERIVED: Single gas room and object offsets derived from SDE dungeon_gas_types entries.
         let room_id = (did as i64) * 100 + 1;
         let objects = gas_types
@@ -162,6 +169,119 @@ pub fn build_default_rooms_for_sde_dungeon(
     }
 
     Vec::new()
+}
+
+fn find_unmaterialized_dungeon_for_object(
+    sde: &eve_sde::SdeRegistry,
+    store: &DungeonEditorStore,
+    object_id: i64,
+) -> Option<i64> {
+    if object_id <= 1_960_000_000 {
+        return None;
+    }
+    for (&did, entries) in &sde.dungeon_asteroids {
+        let did_i64 = did as i64;
+        if store.rooms_by_dungeon.contains_key(&did_i64) || !sde.dungeons.contains_key(&did) {
+            continue;
+        }
+        let mut counts: HashMap<i32, usize> = HashMap::new();
+        for e in entries {
+            *counts.entry(e.room_id).or_default() += 1;
+        }
+        if counts.into_iter().any(|(rid, count)| {
+            let base = 1_960_000_000 + (rid as i64) * 100;
+            object_id > base && object_id <= base + (count as i64)
+        }) {
+            return Some(did_i64);
+        }
+    }
+    for (&did, gas_types) in &sde.dungeon_gas_types {
+        let did_i64 = did as i64;
+        if store.rooms_by_dungeon.contains_key(&did_i64) || !sde.dungeons.contains_key(&did) {
+            continue;
+        }
+        let room_id = did_i64 * 100 + 1;
+        let base = 1_960_000_000 + room_id * 100;
+        if object_id > base && object_id <= base + (gas_types.len() as i64) {
+            return Some(did_i64);
+        }
+    }
+    None
+}
+
+fn materialize_dungeon_if_needed_in_store(
+    sde: &eve_sde::SdeRegistry,
+    store: &mut DungeonEditorStore,
+    dungeon_id: i64,
+) -> bool {
+    if store.rooms_by_dungeon.contains_key(&dungeon_id) {
+        return true;
+    }
+    let Some(d) = u32::try_from(dungeon_id).ok().and_then(|did| sde.dungeons.get(&did)) else {
+        return false;
+    };
+    let default_rooms = build_default_rooms_from_sde(sde, d);
+    store.rooms_by_dungeon.insert(dungeon_id, default_rooms);
+    true
+}
+
+fn read_dungeon_object<R>(
+    ctx: &ServerContext,
+    object_id: i64,
+    map: impl FnOnce(&DungeonRoomObject) -> R,
+) -> Result<R, BridgeRpcError> {
+    read_dungeon_editor_store(ctx, |store| {
+        for rooms in store.rooms_by_dungeon.values() {
+            for r in rooms {
+                if let Some(obj) = r.objects.iter().find(|o| o.object_id == object_id) {
+                    return Some(map(obj));
+                }
+            }
+        }
+        let did = find_unmaterialized_dungeon_for_object(&ctx.sde, store, object_id)?;
+        let tmpl = u32::try_from(did).ok().and_then(|u| ctx.sde.dungeons.get(&u))?;
+        let default_rooms = build_default_rooms_from_sde(&ctx.sde, tmpl);
+        default_rooms
+            .iter()
+            .flat_map(|r| r.objects.iter())
+            .find(|o| o.object_id == object_id)
+            .map(map)
+    })
+    .ok_or_else(|| BridgeRpcError::user_error("ObjectNotFound"))
+}
+
+fn mutate_dungeon_object(
+    ctx: &ServerContext,
+    char_id: i64,
+    sys_id_opt: Option<SolarSystemId>,
+    object_id: i64,
+    mutate: impl FnOnce(&mut DungeonRoomObject),
+) -> Result<(i64, DungeonRoomObject, Option<SolarSystemId>), BridgeRpcError> {
+    with_dungeon_editor_store(ctx, |store| {
+        let active_ed = store.active_editors.get(&char_id).cloned();
+        let has_in_store = store
+            .rooms_by_dungeon
+            .values()
+            .any(|rooms| rooms.iter().any(|r| r.objects.iter().any(|o| o.object_id == object_id)));
+        if !has_in_store {
+            if let Some(did) = find_unmaterialized_dungeon_for_object(&ctx.sde, store, object_id) {
+                let _ = materialize_dungeon_if_needed_in_store(&ctx.sde, store, did);
+            }
+        }
+        for (&did, rooms) in store.rooms_by_dungeon.iter_mut() {
+            for r in rooms.iter_mut() {
+                if let Some(obj) = r.objects.iter_mut().find(|o| o.object_id == object_id) {
+                    mutate(obj);
+                    let active_sys = active_ed
+                        .filter(|ed| ed.room_id == Some(r.room_id))
+                        .and_then(|ed| ed.solar_system_id.or(sys_id_opt));
+                    return Some((did, obj.clone(), active_sys));
+                }
+            }
+        }
+        None
+    })
+    .ok_or_else(|| BridgeRpcError::user_error("ObjectNotFound"))
 }
 
 pub fn read_dungeon_editor_store<R>(
@@ -723,24 +843,12 @@ pub async fn handle_gm_dungeon_editor_op(
                 .ok_or_else(|| BridgeRpcError::user_error("CoordinatesRequired"))?;
             let z = kw_or_arg_f64(args, kwargs, 3, &["z"])
                 .ok_or_else(|| BridgeRpcError::user_error("CoordinatesRequired"))?;
-            let (did, updated, active_sys) = with_dungeon_editor_store(ctx, |store| {
-                let active_ed = store.active_editors.get(&char_id).cloned();
-                for (&did, rooms) in store.rooms_by_dungeon.iter_mut() {
-                    for r in rooms.iter_mut() {
-                        if let Some(obj) = r.objects.iter_mut().find(|o| o.object_id == object_id) {
-                            obj.x = x;
-                            obj.y = y;
-                            obj.z = z;
-                            let active_sys = active_ed
-                                .filter(|ed| ed.room_id == Some(r.room_id))
-                                .and_then(|ed| ed.solar_system_id.or(sys_id_opt));
-                            return Some((did, obj.clone(), active_sys));
-                        }
-                    }
-                }
-                None
-            })
-            .ok_or_else(|| BridgeRpcError::user_error("ObjectNotFound"))?;
+            let (did, updated, active_sys) =
+                mutate_dungeon_object(ctx, char_id, sys_id_opt, object_id, |obj| {
+                    obj.x = x;
+                    obj.y = y;
+                    obj.z = z;
+                })?;
             if let Some(sys_id) = active_sys {
                 let _ = ctx
                     .systems
@@ -753,17 +861,7 @@ pub async fn handle_gm_dungeon_editor_op(
         "GetObjectPosition" => {
             let object_id = kw_or_arg_i64(args, kwargs, 0, &["objectID"])
                 .ok_or_else(|| BridgeRpcError::user_error("ObjectIDRequired"))?;
-            let pos = read_dungeon_editor_store(ctx, |store| {
-                for rooms in store.rooms_by_dungeon.values() {
-                    for r in rooms {
-                        if let Some(obj) = r.objects.iter().find(|o| o.object_id == object_id) {
-                            return Some((obj.x, obj.y, obj.z));
-                        }
-                    }
-                }
-                None
-            })
-            .ok_or_else(|| BridgeRpcError::user_error("ObjectNotFound"))?;
+            let pos = read_dungeon_object(ctx, object_id, |obj| (obj.x, obj.y, obj.z))?;
             Ok(PyRep::Tuple(vec![PyRep::Real(pos.0), PyRep::Real(pos.1), PyRep::Real(pos.2)]))
         }
         "SetObjectRotation" => {
@@ -772,36 +870,18 @@ pub async fn handle_gm_dungeon_editor_op(
             let yaw = kw_or_arg_f64(args, kwargs, 1, &["yaw"]).unwrap_or(0.0);
             let pitch = kw_or_arg_f64(args, kwargs, 2, &["pitch"]).unwrap_or(0.0);
             let roll = kw_or_arg_f64(args, kwargs, 3, &["roll"]).unwrap_or(0.0);
-            let (did, updated) = with_dungeon_editor_store(ctx, |store| {
-                for (&did, rooms) in store.rooms_by_dungeon.iter_mut() {
-                    for r in rooms.iter_mut() {
-                        if let Some(obj) = r.objects.iter_mut().find(|o| o.object_id == object_id) {
-                            obj.yaw = yaw;
-                            obj.pitch = pitch;
-                            obj.roll = roll;
-                            return Some((did, obj.clone()));
-                        }
-                    }
-                }
-                None
-            })
-            .ok_or_else(|| BridgeRpcError::user_error("ObjectNotFound"))?;
+            let (did, updated, _) =
+                mutate_dungeon_object(ctx, char_id, sys_id_opt, object_id, |obj| {
+                    obj.yaw = yaw;
+                    obj.pitch = pitch;
+                    obj.roll = roll;
+                })?;
             Ok(room_object_to_pyrep(ctx, did, &updated))
         }
         "GetObjectRotation" => {
             let object_id = kw_or_arg_i64(args, kwargs, 0, &["objectID"])
                 .ok_or_else(|| BridgeRpcError::user_error("ObjectIDRequired"))?;
-            let rot = with_dungeon_editor_store(ctx, |store| {
-                for rooms in store.rooms_by_dungeon.values() {
-                    for r in rooms {
-                        if let Some(obj) = r.objects.iter().find(|o| o.object_id == object_id) {
-                            return Some((obj.yaw, obj.pitch, obj.roll));
-                        }
-                    }
-                }
-                None
-            })
-            .ok_or_else(|| BridgeRpcError::user_error("ObjectNotFound"))?;
+            let rot = read_dungeon_object(ctx, object_id, |obj| (obj.yaw, obj.pitch, obj.roll))?;
             Ok(PyRep::Tuple(vec![PyRep::Real(rot.0), PyRep::Real(rot.1), PyRep::Real(rot.2)]))
         }
         "SetObjectRadius" => {
@@ -810,22 +890,10 @@ pub async fn handle_gm_dungeon_editor_op(
             let radius = kw_or_arg_f64(args, kwargs, 1, &["radius"])
                 .filter(|&r| r > 0.0)
                 .ok_or_else(|| BridgeRpcError::user_error("InvalidRadius"))?;
-            let (did, updated, active_sys) = with_dungeon_editor_store(ctx, |store| {
-                let active_ed = store.active_editors.get(&char_id).cloned();
-                for (&did, rooms) in store.rooms_by_dungeon.iter_mut() {
-                    for r in rooms.iter_mut() {
-                        if let Some(obj) = r.objects.iter_mut().find(|o| o.object_id == object_id) {
-                            obj.radius = radius;
-                            let active_sys = active_ed
-                                .filter(|ed| ed.room_id == Some(r.room_id))
-                                .and_then(|ed| ed.solar_system_id.or(sys_id_opt));
-                            return Some((did, obj.clone(), active_sys));
-                        }
-                    }
-                }
-                None
-            })
-            .ok_or_else(|| BridgeRpcError::user_error("ObjectNotFound"))?;
+            let (did, updated, active_sys) =
+                mutate_dungeon_object(ctx, char_id, sys_id_opt, object_id, |obj| {
+                    obj.radius = radius;
+                })?;
             if let Some(sys_id) = active_sys {
                 let handle = ctx.systems.get_or_spawn(sys_id);
                 handle.try_remove_ball(object_id);
@@ -842,17 +910,7 @@ pub async fn handle_gm_dungeon_editor_op(
         "GetObjectRadius" => {
             let object_id = kw_or_arg_i64(args, kwargs, 0, &["objectID"])
                 .ok_or_else(|| BridgeRpcError::user_error("ObjectIDRequired"))?;
-            let radius = with_dungeon_editor_store(ctx, |store| {
-                for rooms in store.rooms_by_dungeon.values() {
-                    for r in rooms {
-                        if let Some(obj) = r.objects.iter().find(|o| o.object_id == object_id) {
-                            return Some(obj.radius);
-                        }
-                    }
-                }
-                None
-            })
-            .ok_or_else(|| BridgeRpcError::user_error("ObjectNotFound"))?;
+            let radius = read_dungeon_object(ctx, object_id, |obj| obj.radius)?;
             Ok(PyRep::Real(radius))
         }
         "SetObjectQuantity" => {
@@ -861,34 +919,16 @@ pub async fn handle_gm_dungeon_editor_op(
             let quantity = kw_or_arg_i64(args, kwargs, 1, &["quantity", "value"])
                 .filter(|&q| q > 0)
                 .unwrap_or(1);
-            let (did, updated) = with_dungeon_editor_store(ctx, |store| {
-                for (&did, rooms) in store.rooms_by_dungeon.iter_mut() {
-                    for r in rooms.iter_mut() {
-                        if let Some(obj) = r.objects.iter_mut().find(|o| o.object_id == object_id) {
-                            obj.quantity = quantity;
-                            return Some((did, obj.clone()));
-                        }
-                    }
-                }
-                None
-            })
-            .ok_or_else(|| BridgeRpcError::user_error("ObjectNotFound"))?;
+            let (did, updated, _) =
+                mutate_dungeon_object(ctx, char_id, sys_id_opt, object_id, |obj| {
+                    obj.quantity = quantity;
+                })?;
             Ok(room_object_to_pyrep(ctx, did, &updated))
         }
         "GetObjectQuantity" => {
             let object_id = kw_or_arg_i64(args, kwargs, 0, &["objectID"])
                 .ok_or_else(|| BridgeRpcError::user_error("ObjectIDRequired"))?;
-            let qty = with_dungeon_editor_store(ctx, |store| {
-                for rooms in store.rooms_by_dungeon.values() {
-                    for r in rooms {
-                        if let Some(obj) = r.objects.iter().find(|o| o.object_id == object_id) {
-                            return Some(obj.quantity);
-                        }
-                    }
-                }
-                None
-            })
-            .ok_or_else(|| BridgeRpcError::user_error("ObjectNotFound"))?;
+            let qty = read_dungeon_object(ctx, object_id, |obj| obj.quantity)?;
             Ok(PyRep::Integer(qty))
         }
         "DeleteSelected" | "DeleteGroupObjects" => {
@@ -913,6 +953,20 @@ pub async fn handle_gm_dungeon_editor_op(
                         .unwrap_or_default()
                 };
                 if target_ids.is_empty() {
+                    return (Vec::new(), None);
+                }
+                for &oid in &target_ids {
+                    let exists = store.rooms_by_dungeon.values().any(|rooms| {
+                        rooms.iter().any(|r| r.objects.iter().any(|o| o.object_id == oid))
+                    });
+                    if !exists {
+                        if let Some(did) =
+                            find_unmaterialized_dungeon_for_object(&ctx.sde, store, oid)
+                        {
+                            let _ = materialize_dungeon_if_needed_in_store(&ctx.sde, store, did);
+                        }
+                    }
+                }
                     return (Vec::new(), None);
                 }
                 let mut removed = Vec::new();

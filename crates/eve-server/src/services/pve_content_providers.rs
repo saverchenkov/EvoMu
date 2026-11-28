@@ -22,6 +22,34 @@ pub(crate) const PROVIDER_SPECIAL_SITES: &str = "pve_special_sites";
 pub(crate) const PROVIDER_HOMEFRONT_SITES: &str = "pve_homefront_sites";
 pub(crate) const PROVIDER_RESOURCE_SITES: &str = "resource_sites";
 
+/// Builds default [`SlimItemMeta`] from SDE type metadata for activation/lifecycle static balls
+/// so live `try_spawn_ball_with_meta` calls match seed-context metadata and grid `AddBalls2` visibility.
+pub(crate) fn build_default_slim_meta_from_sde(sde: &SdeRegistry, type_id: u32) -> SlimItemMeta {
+    let (group_id, category_id, name) = sde
+        .types
+        .get(&type_id)
+        .map(|t| {
+            (
+                t.group_id,
+                t.category_id,
+                (!t.name.is_empty()).then(|| t.name.clone()),
+            )
+        })
+        .unwrap_or((0, 0, None));
+    SlimItemMeta {
+        group_id,
+        category_id,
+        owner_id: 1,
+        char_id: None,
+        corp_id: -1,
+        alliance_id: -1,
+        security_status: 0.0,
+        is_cloaked: false,
+        name,
+        ..Default::default()
+    }
+}
+
 /// Abstracts `Cold -> Loading -> Live` activation seeding (`SeedCtx`) vs deferred live-actor
 /// maintenance replay (`LiveHandle`) after `WorldRepository::writer` contention (`#1542`).
 pub(crate) enum ActivationBallSink<'a, 'b> {
@@ -93,38 +121,16 @@ impl<'a, 'b> ActivationBallSink<'a, 'b> {
     }
 
     pub(crate) fn spawn_ball(&mut self, ball: Ball) {
-        match self {
-            Self::SeedCtx(s) => s.spawn_ball(ball),
-            Self::LiveHandle { handle, sde, existing_balls, .. } => {
-                existing_balls.insert(ball.id);
-                let (group_id, category_id, name) = sde
-                    .types
-                    .get(&ball.type_id)
-                    .map(|t| (t.group_id, t.category_id, (!t.name.is_empty()).then(|| t.name.clone())))
-                    .unwrap_or((0, 0, None));
-                let meta = SlimItemMeta {
-                    group_id,
-                    category_id,
-                    owner_id: 1,
-                    char_id: None,
-                    corp_id: -1,
-                    alliance_id: -1,
-                    security_status: 0.0,
-                    is_cloaked: false,
-                    name,
-                    ..Default::default()
-                };
-                handle.try_spawn_ball_with_meta(ball, CombatState::default(), meta);
-            }
-        }
+        self.spawn_ball_with_combat(ball, CombatState::default());
     }
 
     pub(crate) fn spawn_ball_with_combat(&mut self, ball: Ball, cs: CombatState) {
         match self {
             Self::SeedCtx(s) => s.spawn_ball_with_combat(ball, cs),
-            Self::LiveHandle { handle, existing_balls, .. } => {
+            Self::LiveHandle { handle, sde, existing_balls, .. } => {
                 existing_balls.insert(ball.id);
-                handle.try_spawn_ball_with_combat(ball, cs);
+                let meta = build_default_slim_meta_from_sde(sde, ball.type_id);
+                handle.try_spawn_ball_with_meta(ball, cs, meta);
             }
         }
     }

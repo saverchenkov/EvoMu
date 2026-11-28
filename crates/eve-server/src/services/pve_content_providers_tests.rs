@@ -836,10 +836,16 @@ async fn cold_read_purity_all_query_rpcs_and_editor_reads_perform_zero_db_writes
         .sde
         .dungeons
         .iter()
-        .find(|(_, d)| !crate::services::pve_dungeon_editor::resolve_dungeon_rooms_readonly(&ctx, d).is_empty())
-        .expect("SDE dungeon with rooms");
+        .find(|(_, d)| {
+            crate::services::pve_dungeon_editor::resolve_dungeon_rooms_readonly(&ctx, d)
+                .iter()
+                .any(|r| !r.objects.is_empty())
+        })
+        .expect("SDE dungeon with rooms and objects");
     let sample_rooms = crate::services::pve_dungeon_editor::resolve_dungeon_rooms_readonly(&ctx, sample_tmpl);
-    let sample_rid = sample_rooms[0].room_id;
+    let sample_room = sample_rooms.iter().find(|r| !r.objects.is_empty()).expect("room with objects");
+    let sample_rid = sample_room.room_id;
+    let sample_oid = sample_room.objects[0].object_id;
 
     let (e0, c0) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
 
@@ -857,6 +863,10 @@ async fn cold_read_purity_all_query_rpcs_and_editor_reads_perform_zero_db_writes
         ("custom_agency_provider", "get_content_data", Vec::new()),
         ("dungeon", "DEGetRooms", vec![PyRep::Integer(i64::from(sample_did))]),
         ("keeper", "GetDunObjects", vec![PyRep::Integer(sample_rid)]),
+        ("dungeon", "GetObjectPosition", vec![PyRep::Integer(sample_oid)]),
+        ("dungeon", "GetObjectRotation", vec![PyRep::Integer(sample_oid)]),
+        ("dungeon", "GetObjectRadius", vec![PyRep::Integer(sample_oid)]),
+        ("dungeon", "GetObjectQuantity", vec![PyRep::Integer(sample_oid)]),
     ] {
         let rep = ctx
             .dispatch_rpc(&mut sess, service, None, method, &args, &kw, None)
@@ -1122,6 +1132,27 @@ async fn world_writer_contention_defers_seed_without_deadlock_and_drains_on_tick
         "contended activation must defer phased field cache rehydration"
     );
 
+    let hf_obs_id: i64 = 900_888_001;
+    let hf_handle = ctx.systems.get_handle(hf_sys).expect("live hf handle");
+    hf_handle
+        .test_with_ballpark_mut_async(move |bp| {
+            bp.add_ball(eve_destiny::Ball {
+                id: hf_obs_id,
+                type_id: 587,
+                position: glam::DVec3::new(5.0e11, 0.0, 0.0),
+                velocity: glam::DVec3::ZERO,
+                max_velocity: 300.0,
+                inertia: 1.0,
+                mass: 1_000_000.0,
+                radius: 40.0,
+                speed_fraction: 0.0,
+                mode: eve_destiny::MovementMode::Stop,
+            });
+            bp.register_observer(hf_obs_id);
+            let _ = bp.drain_observer_events(hf_obs_id);
+        })
+        .await;
+
     release.store(true, Ordering::Release);
     holder.join().unwrap();
 
@@ -1170,9 +1201,93 @@ async fn world_writer_contention_defers_seed_without_deadlock_and_drains_on_tick
             "deferred Homefront ball {gid} must be MovementMode::Rigid"
         );
     }
+    let (all_static, all_slim, obs_evs) = h
+        .test_with_ballpark_mut_async({
+            let gates = hf_gates.clone();
+            move |bp| {
+                let all_static = gates.iter().all(|gid| bp.static_ball_ids.contains(gid));
+                let all_slim = gates.iter().all(|gid| bp.ball_slim_meta.contains_key(gid));
+                let obs_evs = bp.drain_observer_events(hf_obs_id);
+                (all_static, all_slim, obs_evs)
+            }
+        })
+        .await;
+    assert!(all_static, "deferred Homefront balls must register in static_ball_ids");
+    assert!(all_slim, "deferred Homefront balls must populate SlimItemMeta");
+    for gid in &hf_gates {
+        assert!(
+            obs_evs.iter().any(|ev| matches!(ev, eve_destiny::DestinyEvent::AddBalls2 { balls } if balls.iter().any(|b| b.id == *gid))),
+            "cross-grid observer must receive AddBalls2 for deferred Homefront ball {gid}"
+        );
+    }
     assert_eq!(
         h.dynamic_ball_count.load(Ordering::Relaxed),
         0,
         "deferred Homefront Rigid balls must preserve empty-system hibernation count"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn homefront_provider_skips_non_homefront_systems_such_as_perimeter() {
+    let ctx = new_ctx(1_776_525_000);
+    let perimeter: SolarSystemId = 30_000_144;
+    let handle = ctx.systems.get_or_spawn(perimeter);
+    let view = handle.view();
+    assert!(
+        view.balls.keys().all(|&bid| !(1_897_000_000..1_898_000_000).contains(&bid)),
+        "Perimeter activation must spawn 0 Homefront beacon/gate balls"
+    );
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.pve_special_sites.homefront_sites.contains_key(&perimeter));
+        assert!(
+            !snap
+                .dungeon_runtime
+                .homefront_runtimes
+                .values()
+                .any(|rt| rt.solar_system_id == perimeter)
+        );
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expired_seasonal_site_under_passive_catalog_cleans_up_without_respawning() {
+    let t0: u64 = 1_776_530_000;
+    let ctx = new_ctx(t0);
+    let t0_ft = ctx.now_blueos_filetime_ticks();
+    let jita: SolarSystemId = 30_000_142;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut cfg = crate::services::season_fsd::load_season_config(snap);
+        cfg.season_id = 77_542;
+        cfg.start_time_ft = t0_ft - 3_600 * 10_000_000;
+        cfg.end_time_ft = t0_ft + 3_600 * 10_000_000;
+        snap.seasons_and_campaigns.seasons_catalog.insert(cfg.season_id, cfg);
+        snap.seasons_and_campaigns.season_configuration = None;
+        snap.pve_special_sites
+            .seasonal_event_sites
+            .entry(jita)
+            .or_default()
+            .push(SeasonalEventSiteRecord {
+                instance_id: 1_895_000_777,
+                season_id: 77_542,
+                dungeon_id: 999_542,
+                dungeon_name: "Expired Passive Seasonal Site".into(),
+                solar_system_id: jita,
+                window_start_ft: 1,
+                window_end_ft: t0_ft - 10_000_000,
+                completed: false,
+                ..Default::default()
+            });
+    });
+
+    let _ = ctx.systems.get_or_spawn(jita);
+    ctx.db.with_snapshot(|snap| {
+        assert!(
+            snap.pve_special_sites
+                .seasonal_event_sites
+                .get(&jita)
+                .is_none_or(|l| l.is_empty()),
+            "expired seasonal site under passive seasons_catalog must clean up without spawning replacement"
+        );
+    });
 }

@@ -309,3 +309,109 @@ async fn gm_dungeon_editor_lifecycle_and_object_crud() {
         .await
         .expect("Reset");
 }
+
+#[tokio::test]
+async fn sde_default_object_getters_are_cold_read_pure_and_setters_materialize_once() {
+    let ctx = test_ctx();
+    let mut session = SessionState::new(30_000_142);
+    session.char_id = Some(90_000_001);
+    session.role = 0xFFFF_FFFF_FFFF_FFFF_u64;
+    let empty_kw = HashMap::new();
+
+    let (&did, tmpl) = ctx
+        .sde
+        .dungeons
+        .iter()
+        .find(|(_, d)| {
+            resolve_dungeon_rooms_readonly(&ctx, d)
+                .iter()
+                .any(|r| !r.objects.is_empty())
+        })
+        .expect("SDE dungeon with rooms and default objects");
+    let rooms = resolve_dungeon_rooms_readonly(&ctx, tmpl);
+    let room = rooms.iter().find(|r| !r.objects.is_empty()).expect("room with objects");
+    let obj = &room.objects[0];
+    let oid = obj.object_id;
+
+    let (e0, c0) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
+
+    let listed_rooms = handle_gm_dungeon_editor_op(
+        &ctx,
+        &mut session,
+        "DEGetRooms",
+        &[PyRep::Integer(i64::from(did))],
+        &empty_kw,
+    )
+    .await
+    .expect("DEGetRooms");
+    assert!(matches!(listed_rooms, PyRep::List(ref r) if !r.is_empty()));
+
+    let listed_objs = handle_gm_dungeon_editor_op(
+        &ctx,
+        &mut session,
+        "GetDunObjects",
+        &[PyRep::Integer(room.room_id)],
+        &empty_kw,
+    )
+    .await
+    .expect("GetDunObjects");
+    assert!(matches!(listed_objs, PyRep::List(ref o) if !o.is_empty()));
+
+    let pos = handle_gm_dungeon_editor_op(&ctx, &mut session, "GetObjectPosition", &[PyRep::Integer(oid)], &empty_kw)
+        .await
+        .expect("GetObjectPosition cold default");
+    assert_eq!(pos, PyRep::Tuple(vec![PyRep::Real(obj.x), PyRep::Real(obj.y), PyRep::Real(obj.z)]));
+
+    let rot = handle_gm_dungeon_editor_op(&ctx, &mut session, "GetObjectRotation", &[PyRep::Integer(oid)], &empty_kw)
+        .await
+        .expect("GetObjectRotation cold default");
+    assert_eq!(rot, PyRep::Tuple(vec![PyRep::Real(obj.yaw), PyRep::Real(obj.pitch), PyRep::Real(obj.roll)]));
+
+    let rad = handle_gm_dungeon_editor_op(&ctx, &mut session, "GetObjectRadius", &[PyRep::Integer(oid)], &empty_kw)
+        .await
+        .expect("GetObjectRadius cold default");
+    assert_eq!(rad, PyRep::Real(obj.radius));
+
+    let qty = handle_gm_dungeon_editor_op(&ctx, &mut session, "GetObjectQuantity", &[PyRep::Integer(oid)], &empty_kw)
+        .await
+        .expect("GetObjectQuantity cold default");
+    assert_eq!(qty, PyRep::Integer(obj.quantity));
+
+    assert_eq!(ctx.db.state_epoch(), e0, "editor cold getters must not bump state_epoch");
+    assert_eq!(ctx.db.tx_commit_count(), c0, "editor cold getters must not write DB");
+    read_dungeon_editor_store(&ctx, |store| {
+        assert!(!store.rooms_by_dungeon.contains_key(&i64::from(did)));
+    });
+
+    // Mutating an SDE default object materializes cleanly without ObjectNotFound.
+    handle_gm_dungeon_editor_op(
+        &ctx,
+        &mut session,
+        "SetObjectRotation",
+        &[PyRep::Integer(oid), PyRep::Real(0.5), PyRep::Real(0.25), PyRep::Real(0.1)],
+        &empty_kw,
+    )
+    .await
+    .expect("SetObjectRotation materializes SDE default object");
+    assert_eq!(
+        handle_gm_dungeon_editor_op(&ctx, &mut session, "GetObjectRotation", &[PyRep::Integer(oid)], &empty_kw)
+            .await
+            .expect("GetObjectRotation post-set"),
+        PyRep::Tuple(vec![PyRep::Real(0.5), PyRep::Real(0.25), PyRep::Real(0.1)])
+    );
+
+    // Deleting the materialized object must NOT fall back to the SDE default.
+    handle_gm_dungeon_editor_op(
+        &ctx,
+        &mut session,
+        "DeleteGroupObjects",
+        &[PyRep::List(vec![PyRep::Integer(oid)])],
+        &empty_kw,
+    )
+    .await
+    .expect("DeleteGroupObjects");
+    let deleted_err = handle_gm_dungeon_editor_op(&ctx, &mut session, "GetObjectRadius", &[PyRep::Integer(oid)], &empty_kw)
+        .await
+        .expect_err("deleted materialized object must not resurrect from SDE defaults");
+    assert_eq!(deleted_err.code, "ObjectNotFound");
+}

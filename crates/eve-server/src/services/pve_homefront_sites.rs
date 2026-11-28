@@ -1092,6 +1092,7 @@ pub fn spawn_homefront_outer_entry_sync(ctx: &ServerContext, rec: &HomefrontRunt
     crate::services::pve_homefront_lifecycle::spawn_homefront_outer_entry_into_handle(
         &ctx.systems,
         &sys_h,
+        &ctx.sde,
         rec,
     );
 }
@@ -1162,6 +1163,7 @@ pub fn ensure_homefront_outer_entries_sync(
                     crate::services::pve_homefront_lifecycle::spawn_homefront_outer_entry_into_handle(
                         &ctx.systems,
                         &sys_h,
+                        &ctx.sde,
                         &rec,
                     );
                 }
@@ -1497,6 +1499,7 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_handle(
     crate::services::pve_homefront_lifecycle::spawn_homefront_outer_entry_into_handle(
         &ctx.systems,
         sys_h,
+        &ctx.sde,
         &rec,
     );
 
