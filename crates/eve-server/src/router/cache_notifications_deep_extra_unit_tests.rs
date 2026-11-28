@@ -816,6 +816,7 @@ fn mutants_cov_notification_seq_flag_module_fx_tombstone_and_target_edges() {
             PyRep::Integer(0),
             PyRep::Real(100.0),
             PyRep::Real(90.0),
+            PyRep::None,
         ])])]
     };
     let res_zero = ctx.notify(
@@ -827,6 +828,7 @@ fn mutants_cov_notification_seq_flag_module_fx_tombstone_and_target_edges() {
     assert_eq!(res_zero.len(), 1);
     if let PyRep::List(items) = &res_zero[0].args[0] {
         if let PyRep::Tuple(t) = &items[0] {
+            assert_eq!(t.len(), 8);
             assert_eq!(t[1], PyRep::None);
         } else {
             panic!("expected tuple");
@@ -841,6 +843,7 @@ fn mutants_cov_notification_seq_flag_module_fx_tombstone_and_target_edges() {
     assert_eq!(res_pos.len(), 1);
     if let PyRep::List(items) = &res_pos[0].args[0] {
         if let PyRep::Tuple(t) = &items[0] {
+            assert_eq!(t.len(), 8);
             assert_eq!(t[1], PyRep::Integer(char_id));
             assert_ne!(t[4], PyRep::Integer(0));
         } else {
@@ -848,8 +851,8 @@ fn mutants_cov_notification_seq_flag_module_fx_tombstone_and_target_edges() {
         }
     }
 
-    // 4b. `#1268`: `notify` patches `cid` and `now_ft` when an entry is already `PyRep::List`
-    // and normalizes it into an 8-element `PyRep::Tuple` without fallback mangling.
+    // 4b. `#1268`: `notify` also patches `cid` and `now_ft` when an entry is already a canonical
+    // 8-element `PyRep::List`.
     let attr_change_list_arg = vec![PyRep::List(vec![PyRep::List(vec![
         PyRep::String("OnModuleAttributeChange".into()),
         PyRep::None,
@@ -858,6 +861,7 @@ fn mutants_cov_notification_seq_flag_module_fx_tombstone_and_target_edges() {
         PyRep::Integer(0),
         PyRep::Real(120.0),
         PyRep::Real(90.0),
+        PyRep::None,
     ])])];
     let res_list = ctx.notify(
         NotificationTarget::Character(char_id),
@@ -868,7 +872,7 @@ fn mutants_cov_notification_seq_flag_module_fx_tombstone_and_target_edges() {
     assert_eq!(res_list.len(), 1);
     if let PyRep::List(items) = &res_list[0].args[0] {
         match &items[0] {
-            PyRep::Tuple(t) => {
+            PyRep::List(t) => {
                 assert_eq!(t.len(), 8);
                 assert_eq!(t[0], PyRep::String("OnModuleAttributeChange".into()));
                 assert_eq!(t[1], PyRep::Integer(char_id));
@@ -879,7 +883,7 @@ fn mutants_cov_notification_seq_flag_module_fx_tombstone_and_target_edges() {
                 assert_eq!(t[6], PyRep::Real(90.0));
                 assert_eq!(t[7], PyRep::None);
             }
-            other => panic!("expected normalized PyRep::Tuple entry, got {other:?}"),
+            other => panic!("expected patched PyRep::List entry, got {other:?}"),
         }
     } else {
         panic!("expected OnModuleAttributeChanges List arg");

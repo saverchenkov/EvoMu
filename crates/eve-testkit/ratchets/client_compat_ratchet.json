@@ -25,7 +25,7 @@
       "crates/eve-server/src/router/client_compat_cov_unit_tests.rs": 18,
       "crates/eve-server/src/router/client_compat_extra_tests.rs": 30,
       "crates/eve-server/src/router/notify_registry_tests.rs": 1,
-      "crates/eve-server/src/services/w4_gh758_804_mutant_killers_unit_tests.rs": 2,
+      "crates/eve-server/src/services/w4_gh758_804_mutant_killers_unit_tests.rs": 1,
       "crates/eve-server/tests/it/rpc_client_contracts.rs": 1
     },
     "service_caller_trace_comparisons": {},
