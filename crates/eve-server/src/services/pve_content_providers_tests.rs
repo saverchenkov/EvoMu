@@ -183,16 +183,17 @@ async fn activation_seeds_t2a_providers_deterministically_and_idle_maintenance_s
     let mut sess = provision_space_gm_session(&ctx, "t2a_seed_verify", 90_542_002, jita);
     let kw = HashMap::new();
 
-    // Option B (`#7241308456`): activation keeps ResourceSites cold/unpolluted; explicit live materialization persists mining sites once, and stop -> reactivate stays read-pure (0 DB writes) and rehydrates persisted mining balls cleanly.
-    let (_epoch_pre_jita, commits_pre_jita) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
+    // Option (A2) (`#7246157293`) + Option B (`#7241308456`): unseeded Jita activation performs
+    // 0 DB writes and spawns 0 Homefront/Resource balls; explicit live mining materialization
+    // persists mining sites once, and stop -> reactivate stays read-pure (0 DB writes).
+    let (epoch_pre_jita, commits_pre_jita) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
     let jita_handle = ctx.systems.get_or_spawn(jita);
-    let expected_jita_state = if jita_handle.dynamic_ball_count.load(Ordering::Relaxed) == 0 {
-        SystemLifecycleState::Hibernating
-    } else {
-        SystemLifecycleState::Live
-    };
-    assert_eq!(ctx.systems.system_lifecycle_state(jita), expected_jita_state);
+    assert_eq!(ctx.db.state_epoch(), epoch_pre_jita);
+    assert_eq!(ctx.db.tx_commit_count(), commits_pre_jita);
+    assert_eq!(jita_handle.dynamic_ball_count.load(Ordering::Relaxed), 0);
+    assert_eq!(ctx.systems.system_lifecycle_state(jita), SystemLifecycleState::Hibernating);
     ctx.db.with_snapshot(|snap| {
+        assert!(!snap.pve_special_sites.homefront_sites.contains_key(&jita));
         assert!(
             !snap
                 .cosmic_signatures
@@ -623,11 +624,29 @@ async fn r4_p1_02_homefront_get_instances_then_warp_materializes_outer_entry() {
     read_pve_special_reg(&ctx, |reg| assert!(!reg.homefront_sites.contains_key(&hs_sys)));
     assert!(ctx.systems.get_handle(hs_sys).is_none(), "GetHomefrontSiteInstances must leave cold system unwoken");
 
-    let _ = ctx.systems.wake_for_session_arrival_async(hs_sys, SessionArrivalWakeReason::LoginInSpace).await.expect("wake homefront system");
-    read_pve_special_reg(&ctx, |reg| assert!(reg.homefront_sites.get(&hs_sys).is_some_and(|v| !v.is_empty())));
+    let (ep0, cm0) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
+    let _ = ctx.systems.wake_for_session_arrival_async(hs_sys, SessionArrivalWakeReason::LoginInSpace).await.expect("wake unseeded homefront system");
+    assert_eq!(ctx.db.state_epoch(), ep0, "Option A2: unseeded wake must perform 0 DB writes");
+    assert_eq!(ctx.db.tx_commit_count(), cm0, "Option A2: unseeded wake must perform 0 DB writes");
+    read_pve_special_reg(&ctx, |reg| assert!(!reg.homefront_sites.contains_key(&hs_sys)));
+
+    ctx.db.with_mut_snapshot(|snap| {
+        crate::services::pve_homefront_lifecycle::seed_homefront_records_for_system_in_reg(
+            &ctx.sde,
+            &mut snap.pve_special_sites,
+            hs_sys,
+        );
+    });
+    crate::services::pve_homefront_sites::ensure_homefront_outer_entries_sync(&ctx, Some(hs_sys), Some(inst_id));
     let hf_rt = crate::services::pve_homefront_sites::get_homefront_runtime_record(&ctx, inst_id).expect("homefront runtime");
     let h = ctx.systems.get_handle(hs_sys).expect("live homefront system");
     assert!(h.get_ball_snapshot(hf_rt.outer_gate_ball_id).await.ok().flatten().is_some());
+    assert!(ctx.systems.stop_system(hs_sys).await);
+    let (ep_re, cm_re) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
+    let h_re = ctx.systems.wake_for_session_arrival_async(hs_sys, SessionArrivalWakeReason::LoginInSpace).await.expect("re-wake persisted homefront system");
+    assert_eq!(ctx.db.state_epoch(), ep_re, "persisted Homefront re-wake must perform 0 DB writes");
+    assert_eq!(ctx.db.tx_commit_count(), cm_re, "persisted Homefront re-wake must perform 0 DB writes");
+    assert!(h_re.get_ball_snapshot(hf_rt.outer_gate_ball_id).await.ok().flatten().is_some());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -722,9 +741,8 @@ async fn p1_02_seasonal_maintenance_clock_override_respects_season_boundary() {
 async fn acceptance_t2b1_kspace_homefront_pochven_and_resource_wake_and_rehydrate_cleanly() {
     let ctx = new_ctx(1_776_500_000);
 
-    // 1. K-space Homefront wakes outer gates as Rigid (`0` dynamic balls) with `0` hidden-sig
-    //    asteroid pollution; live mining materialization persists asteroids and stop+re-wake
-    //    rehydrates every ball with `0` DB writes.
+    // 1a. Cold unseeded K-space Homefront wake performs 0 DB writes and spawns 0 Homefront/Resource
+    //     balls (`#7246157293` Option A2 + `#7241308456` Option B), staying Hibernating (`dynamic == 0`).
     let hf_sys = crate::services::pve_homefront_sites::HOMEFRONT_SYSTEMS
         .iter()
         .copied()
@@ -742,7 +760,42 @@ async fn acceptance_t2b1_kspace_homefront_pochven_and_resource_wake_and_rehydrat
     ctx.systems
         .wake_for_session_arrival_async(hf_sys, SessionArrivalWakeReason::LoginInSpace)
         .await
-        .expect("wake K-space Homefront system");
+        .expect("wake unseeded K-space Homefront system");
+    assert_eq!((ctx.db.state_epoch(), ctx.db.tx_commit_count()), (ep_cold, cm_cold), "unseeded wake must perform 0 DB writes");
+    assert_eq!(ctx.systems.system_lifecycle_state(hf_sys), SystemLifecycleState::Hibernating);
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.pve_special_sites.homefront_sites.contains_key(&hf_sys));
+        assert!(!snap.dungeon_runtime.homefront_runtimes.values().any(|rt| rt.solar_system_id == hf_sys));
+        assert!(!snap.asteroids.values().any(|a| a.solar_system_id == hf_sys && a.belt_id == 0));
+    });
+    {
+        let h_unseeded = ctx.systems.get_handle(hf_sys).expect("unseeded live homefront handle");
+        assert_eq!(h_unseeded.dynamic_ball_count.load(Ordering::Relaxed), 0);
+        assert!(
+            h_unseeded
+                .view()
+                .balls
+                .keys()
+                .all(|&bid| !(1_897_000_000..1_898_000_000).contains(&bid)),
+            "unseeded wake must spawn 0 Homefront beacon/gate balls"
+        );
+    }
+
+    // 1b. Pre-seed persisted `homefront_sites`, stop & wake: `HomefrontSitesContentProvider`
+    //     resolves runtimes & materializes Rigid outer gates (`0` dynamic balls), then stop+re-wake
+    //     after mining materialization rehydrates every ball with `0` DB writes.
+    assert!(ctx.systems.stop_system(hf_sys).await);
+    ctx.db.with_mut_snapshot(|snap| {
+        crate::services::pve_homefront_lifecycle::seed_homefront_records_for_system_in_reg(
+            &ctx.sde,
+            &mut snap.pve_special_sites,
+            hf_sys,
+        );
+    });
+    ctx.systems
+        .wake_for_session_arrival_async(hf_sys, SessionArrivalWakeReason::LoginInSpace)
+        .await
+        .expect("wake persisted K-space Homefront system");
     assert!(matches!(
         ctx.systems.system_lifecycle_state(hf_sys),
         SystemLifecycleState::Live | SystemLifecycleState::Hibernating
@@ -1116,6 +1169,11 @@ async fn world_writer_contention_defers_seed_without_deadlock_and_drains_on_tick
 
     let deferred_ast_id: i64 = 200_542_001;
     ctx.db.with_mut_snapshot(|snap| {
+        crate::services::pve_homefront_lifecycle::seed_homefront_records_for_system_in_reg(
+            &ctx.sde,
+            &mut snap.pve_special_sites,
+            hf_sys,
+        );
         snap.mining_and_ess_state.phased_asteroid_fields.insert(
             phased_sys,
             crate::services::space_mining_harvest::PhasedAsteroidFieldState::new(
@@ -1137,6 +1195,13 @@ async fn world_writer_contention_defers_seed_without_deadlock_and_drains_on_tick
             },
         );
     });
+    assert!(
+        ctx.db.with_snapshot(|snap| {
+            snap.pve_special_sites.homefront_sites.get(&hf_sys).is_some_and(|v| !v.is_empty())
+                && !snap.dungeon_runtime.homefront_runtimes.values().any(|rt| rt.solar_system_id == hf_sys)
+        }),
+        "pre-seeded Homefront sites must remain unresolved before activation"
+    );
     assert!(
         !ctx.phased_asteroid_fields
             .read()
@@ -1289,23 +1354,27 @@ async fn world_writer_contention_defers_seed_without_deadlock_and_drains_on_tick
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn homefront_provider_skips_non_homefront_systems_such_as_perimeter() {
     let ctx = new_ctx(1_776_525_000);
-    let perimeter: SolarSystemId = 30_000_144;
-    let handle = ctx.systems.get_or_spawn(perimeter);
-    let view = handle.view();
-    assert!(
-        view.balls.keys().all(|&bid| !(1_897_000_000..1_898_000_000).contains(&bid)),
-        "Perimeter activation must spawn 0 Homefront beacon/gate balls"
-    );
-    ctx.db.with_snapshot(|snap| {
-        assert!(!snap.pve_special_sites.homefront_sites.contains_key(&perimeter));
+    for sys_id in [30_000_144_u32, 30_000_142_u32] {
+        let (ep0, cm0) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
+        let handle = ctx.systems.get_or_spawn(sys_id);
+        assert_eq!(ctx.db.state_epoch(), ep0, "unseeded activation of {sys_id} must perform 0 DB writes");
+        assert_eq!(ctx.db.tx_commit_count(), cm0, "unseeded activation of {sys_id} must perform 0 DB writes");
+        let view = handle.view();
         assert!(
-            !snap
-                .dungeon_runtime
-                .homefront_runtimes
-                .values()
-                .any(|rt| rt.solar_system_id == perimeter)
+            view.balls.keys().all(|&bid| !(1_897_000_000..1_898_000_000).contains(&bid)),
+            "unseeded activation of {sys_id} must spawn 0 Homefront beacon/gate balls"
         );
-    });
+        ctx.db.with_snapshot(|snap| {
+            assert!(!snap.pve_special_sites.homefront_sites.contains_key(&sys_id));
+            assert!(
+                !snap
+                    .dungeon_runtime
+                    .homefront_runtimes
+                    .values()
+                    .any(|rt| rt.solar_system_id == sys_id)
+            );
+        });
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

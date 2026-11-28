@@ -8,15 +8,30 @@ use crate::services::pve_content_providers::{
 };
 use crate::services::pve_homefront_sites::{
     resolve_runtime_record_in_snap, select_homefront_site_records, HOMEFRONT_ACCEL_GATE_TYPE_ID,
-    HOMEFRONT_BEACON_TYPE_ID, HOMEFRONT_SYSTEMS,
+    HOMEFRONT_BEACON_TYPE_ID,
 };
 use crate::services::pve_special_sites::PveSpecialSitesRegistry;
-use crate::services::pve_special_sites_ops::is_homefront_exordium_system;
 use crate::system_actor::{SystemHandle, SystemRegistry};
-use eve_db::{HomefrontRuntimeRecord, WorldRepository};
+use eve_db::{HomefrontRuntimeRecord, WorldRepository, WorldStateSnapshot};
 use eve_destiny::{Ball, CombatState, MovementMode};
 use eve_sde::{SdeRegistry, SolarSystemId};
 use glam::DVec3;
+
+fn append_active_system_runtimes(
+    snap: &WorldStateSnapshot,
+    sys_id: SolarSystemId,
+    recs: &mut Vec<HomefrontRuntimeRecord>,
+) {
+    for rt in snap.dungeon_runtime.homefront_runtimes.values() {
+        if rt.solar_system_id == sys_id
+            && !rt.completed
+            && !rt.failed
+            && !recs.iter().any(|existing| existing.instance_id == rt.instance_id)
+        {
+            recs.push(rt.clone());
+        }
+    }
+}
 
 pub(crate) fn seed_homefront_records_for_system_in_reg(
     sde: &SdeRegistry,
@@ -53,18 +68,7 @@ pub(crate) fn seed_homefront_sites_in_activation(
     }
 
     let sys_id = target.solar_system_id();
-    let eligible_for_new_seed =
-        HOMEFRONT_SYSTEMS.contains(&sys_id) || is_homefront_exordium_system(sde, sys_id);
-    let candidate_records = if eligible_for_new_seed {
-        select_homefront_site_records(sde, sys_id)
-    } else {
-        Vec::new()
-    };
-
-    let (needs_reg_insert, has_unresolved, mut active_recs) = db.with_snapshot(|snap| {
-        let needs_reg_insert = eligible_for_new_seed
-            && !snap.pve_special_sites.homefront_sites.contains_key(&sys_id)
-            && !candidate_records.is_empty();
+    let (has_unresolved, mut active_recs) = db.with_snapshot(|snap| {
         let mut has_unresolved = false;
         let mut recs: Vec<HomefrontRuntimeRecord> = Vec::new();
         if let Some(list) = snap.pve_special_sites.homefront_sites.get(&sys_id) {
@@ -81,27 +85,16 @@ pub(crate) fn seed_homefront_sites_in_activation(
                 }
             }
         }
-        for rt in snap.dungeon_runtime.homefront_runtimes.values() {
-            if rt.solar_system_id == sys_id
-                && !rt.completed
-                && !rt.failed
-                && !recs.iter().any(|existing| existing.instance_id == rt.instance_id)
-            {
-                recs.push(rt.clone());
-            }
-        }
-        (needs_reg_insert, has_unresolved, recs)
+        append_active_system_runtimes(snap, sys_id, &mut recs);
+        (has_unresolved, recs)
     });
 
-    if needs_reg_insert || has_unresolved {
+    if !has_unresolved && active_recs.is_empty() {
+        return;
+    }
+
+    if has_unresolved {
         active_recs = db.with_mut_snapshot(|snap| {
-            if eligible_for_new_seed && !snap.pve_special_sites.homefront_sites.contains_key(&sys_id) {
-                seed_homefront_records_for_system_in_reg(
-                    sde,
-                    &mut snap.pve_special_sites,
-                    sys_id,
-                );
-            }
             let site_ids: Vec<i64> = snap
                 .pve_special_sites
                 .homefront_sites
@@ -121,15 +114,7 @@ pub(crate) fn seed_homefront_sites_in_activation(
                     }
                 }
             }
-            for rt in snap.dungeon_runtime.homefront_runtimes.values() {
-                if rt.solar_system_id == sys_id
-                    && !rt.completed
-                    && !rt.failed
-                    && !recs.iter().any(|existing| existing.instance_id == rt.instance_id)
-                {
-                    recs.push(rt.clone());
-                }
-            }
+            append_active_system_runtimes(snap, sys_id, &mut recs);
             recs
         });
     }

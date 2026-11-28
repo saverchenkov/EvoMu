@@ -1422,12 +1422,54 @@ mod homefront_operations_it {
             "non-hub/non-Exordium Perimeter must remain excluded from HomefrontSitesContentProvider activation seeding"
         );
         let non_jita_hub = eve_server::services::pve_homefront_sites::HOMEFRONT_SYSTEMS[1];
+        let (ep_hub_cold, cm_hub_cold) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
         let _ = ctx.systems.get_or_spawn(non_jita_hub);
+        assert_eq!(ctx.db.state_epoch(), ep_hub_cold, "unseeded Homefront hub wake must perform 0 DB writes");
+        assert_eq!(ctx.db.tx_commit_count(), cm_hub_cold, "unseeded Homefront hub wake must perform 0 DB writes");
+        assert!(with_pve_special_reg(&ctx, |reg| !reg.homefront_sites.contains_key(&non_jita_hub)));
+        assert!(ctx.systems.stop_system(non_jita_hub).await);
+        with_pve_special_reg(&ctx, |reg| {
+            eve_server::services::pve_homefront_sites::ensure_homefront_sites_for_system_locked(
+                &ctx,
+                reg,
+                non_jita_hub,
+            );
+            eve_server::services::pve_homefront_sites::ensure_homefront_sites_for_system_locked(
+                &ctx,
+                reg,
+                exordium_sys,
+            );
+        });
+        let hub_h = ctx.systems.get_or_spawn(non_jita_hub);
         let hub_sites = with_pve_special_reg(&ctx, |reg| reg.homefront_sites.get(&non_jita_hub).cloned().unwrap_or_default());
-        assert_eq!(hub_sites.len(), 2, "HOMEFRONT_SYSTEMS hub must seed 2 sites via HomefrontSitesContentProvider");
-        let _ = ctx.systems.get_or_spawn(exordium_sys);
+        assert_eq!(hub_sites.len(), 2, "persisted HOMEFRONT_SYSTEMS hub must rehydrate 2 sites via HomefrontSitesContentProvider");
+        let hub_gate_ids: Vec<i64> = ctx.db.with_snapshot(|snap| {
+            snap.dungeon_runtime
+                .homefront_runtimes
+                .values()
+                .filter(|rt| rt.solar_system_id == non_jita_hub && !rt.completed && !rt.failed)
+                .map(|rt| rt.outer_gate_ball_id)
+                .collect()
+        });
+        assert_eq!(hub_gate_ids.len(), 2, "HomefrontSitesContentProvider must resolve 2 persisted hub runtimes");
+        for gid in hub_gate_ids {
+            assert!(hub_h.view().balls.contains_key(&gid), "persisted hub gate {gid} must materialize");
+        }
+        let ex_h = ctx.systems.get_or_spawn(exordium_sys);
         let ex_sites = with_pve_special_reg(&ctx, |reg| reg.homefront_sites.get(&exordium_sys).cloned().unwrap_or_default());
-        assert_eq!(ex_sites.len(), 2, "Exordium system must seed 2 sites");
+        assert_eq!(ex_sites.len(), 2, "persisted Exordium system must expose 2 sites");
+        let ex_gate_ids: Vec<i64> = ctx.db.with_snapshot(|snap| {
+            snap.dungeon_runtime
+                .homefront_runtimes
+                .values()
+                .filter(|rt| rt.solar_system_id == exordium_sys && !rt.completed && !rt.failed)
+                .map(|rt| rt.outer_gate_ball_id)
+                .collect()
+        });
+        assert_eq!(ex_gate_ids.len(), 2, "HomefrontSitesContentProvider must resolve 2 persisted Exordium runtimes");
+        for gid in ex_gate_ids {
+            assert!(ex_h.view().balls.contains_key(&gid), "persisted Exordium gate {gid} must materialize");
+        }
         let non_ex_base = eve_server::services::pve_special_sites_ops::resolve_homefront_archetype_blueprint(
             &ctx.sde,
             ex_sites[0].dungeon_id,
