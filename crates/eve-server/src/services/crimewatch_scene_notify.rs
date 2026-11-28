@@ -233,7 +233,7 @@ pub(crate) fn emit_combat_log_and_damage_state(
                     applied_dmg,
                     is_wrecking,
                     hit_quality_code,
-                    "other",
+                    "otherPlayerWeapons",
                 );
                 emit_damage_log_pair(ctx, vic_id, victim_scene, hit_quality, vic_dict);
             }

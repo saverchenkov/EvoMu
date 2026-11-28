@@ -4088,7 +4088,7 @@ define_notifications! {
         fields: { damage_messages_args: PyRep },
         // `system_actor/cycles.rs:2660-2705` & `tactical_modules_superweapon_ops.rs:1304`.
         samples: || vec![vec![PyRep::Dict(vec![
-            (PyRep::String("attackType".into()), PyRep::String("other".into())),
+            (PyRep::String("attackType".into()), PyRep::String("otherPlayerWeapons".into())),
             (PyRep::String("damage".into()), PyRep::Real(42.5)),
             (PyRep::String("source".into()), PyRep::Integer(100_000_001)),
             (PyRep::String("target".into()), PyRep::Integer(100_000_002)),
@@ -4101,7 +4101,7 @@ define_notifications! {
             (PyRep::String("isBanked".into()), PyRep::Bool(false)),
             (
                 PyRep::String("owner".into()),
-                PyRep::Tuple(vec![PyRep::Integer(3), PyRep::Integer(90_000_001)]),
+                PyRep::Tuple(vec![PyRep::Integer(2), PyRep::Integer(90_000_001)]),
             ),
         ])]],
     },
@@ -4110,7 +4110,7 @@ define_notifications! {
         samples: || vec![vec![PyRep::List(vec![PyRep::Tuple(vec![
             PyRep::String("AttackHit".into()),
             PyRep::Dict(vec![
-                (PyRep::String("attackType".into()), PyRep::String("you".into())),
+                (PyRep::String("attackType".into()), PyRep::String("me".into())),
                 (PyRep::String("damage".into()), PyRep::Real(42.5)),
                 (PyRep::String("source".into()), PyRep::Integer(100_000_001)),
                 (PyRep::String("target".into()), PyRep::Integer(100_000_002)),

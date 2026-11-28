@@ -387,7 +387,7 @@ fn emit_cycle_weapon_log_entries(
             owner_cid,
             module_type_id,
             hit_quality,
-            "other",
+            "otherPlayerWeapons",
         );
         if let Some(scene) = ctx.ballpark_scene_for_char(vcid, sys_id) {
             emit_cycle_weapon_log_pair(ctx, vcid, victim_msg_key, vic_dict, scene);
@@ -496,7 +496,7 @@ fn handle_lance_beam_fired_action(
                     victim_id,
                     attacker_char_id,
                     module_type_id,
-                    "other",
+                    "otherPlayerWeapons",
                 );
                 ctx.emit_typed(
                     crate::router::NotificationTarget::Character(victim_char_id),

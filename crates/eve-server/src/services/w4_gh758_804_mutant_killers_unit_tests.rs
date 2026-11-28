@@ -507,7 +507,7 @@ async fn cycle_weapon_damage_flush_and_execute_pending_actions_boundaries() {
         assert_eq!(v_list[0].args.len(), 1);
         assert_eq!(
             v_list[0].args.first().and_then(|d| d.dict_get("attackType")),
-            Some(&PyRep::String("other".into()))
+            Some(&PyRep::String("otherPlayerWeapons".into()))
         );
         assert_eq!(
             v_list[0].args.first().and_then(|d| d.dict_get("isBanked")),

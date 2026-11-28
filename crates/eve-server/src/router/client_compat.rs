@@ -245,74 +245,6 @@ fn normalize_agent_do_action_rep(rep: PyRep) -> PyRep {
     ])
 }
 
-fn normalize_damage_message_dict(rep: PyRep) -> PyRep {
-    let mut entries: Vec<(PyRep, PyRep)> = match rep {
-        PyRep::Dict(e) => e,
-        PyRep::KeyVal(m) => m
-            .into_iter()
-            .map(|(k, v)| (PyRep::String(k), v))
-            .collect(),
-        other => return other,
-    };
-    let get_val = |entries: &[(PyRep, PyRep)], key: &str| -> Option<PyRep> {
-        entries
-            .iter()
-            .find_map(|(k, v)| (k.as_str() == Some(key)).then(|| v.clone()))
-    };
-    let set_val = |entries: &mut Vec<(PyRep, PyRep)>, key: &str, val: PyRep| {
-        if let Some((_, existing)) = entries.iter_mut().find(|(k, _)| k.as_str() == Some(key)) {
-            *existing = val;
-        } else {
-            entries.push((PyRep::String(key.into()), val));
-        }
-    };
-    let raw_attack_type = get_val(&entries, "attackType")
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_else(|| {
-            if get_val(&entries, "target").is_some() {
-                "me".to_string()
-            } else {
-                "otherPlayerWeapons".to_string()
-            }
-        });
-    let attack_type = match raw_attack_type.as_str() {
-        "other" | "otherPlayerWeapons" => "otherPlayerWeapons",
-        "you" | "me" => "me",
-        "otherPlayer" => "otherPlayer",
-        _ => "me",
-    };
-    set_val(&mut entries, "attackType", PyRep::String(attack_type.into()));
-
-    let hit_quality = match get_val(&entries, "hitQuality") {
-        Some(PyRep::Integer(n)) => n.clamp(1, 6),
-        Some(PyRep::String(s)) => match s.as_str() {
-            "Wrecks" => 6,
-            "Smashes" => 5,
-            "Penetrates" => 4,
-            "Hits" => 3,
-            "GlancesOff" => 2,
-            "Grazes" => 1,
-            _ => 3,
-        },
-        _ => 3,
-    };
-    set_val(&mut entries, "hitQuality", PyRep::Integer(hit_quality));
-
-    if get_val(&entries, "isBanked").is_none() {
-        set_val(&mut entries, "isBanked", PyRep::Bool(false));
-    }
-    let dmg = get_val(&entries, "damage")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0);
-    set_val(&mut entries, "damage", PyRep::Real(dmg));
-
-    if matches!(attack_type, "me" | "otherPlayerWeapons") && get_val(&entries, "weapon").is_none() {
-        let w = get_val(&entries, "typeID").unwrap_or(PyRep::Integer(0));
-        set_val(&mut entries, "weapon", w);
-    }
-    PyRep::Dict(entries)
-}
-
 /// Returns `true` when a server notification uses an internal test-only tuple shape that
 /// has no bound MachoNet moniker on the live TCP client wire.
 pub fn should_suppress_macho_notification(event: &str, args: &[PyRep]) -> bool {
@@ -421,42 +353,6 @@ pub fn normalize_macho_notification_with_sde(
         }
         "OnSpecialFX" => normalize_on_special_fx(args),
         "OnGodmaShipEffect" => normalize_on_godma_ship_effect(args, sde),
-        "OnDamageMessage" => {
-            // V24.01 `Logger.OnDamageMessage(self, damageMessagesArgs)` (`loggerSvc.pyj:322`)
-            // takes 1 argument (`damageMessagesArgs: dict`) and passes it to
-            // `AddCombatMessageFromDict(damageMessagesArgs)` (`#952`).
-            let raw_dict = if args.len() >= 2 {
-                args.swap_remove(1)
-            } else if !args.is_empty() {
-                args.swap_remove(0)
-            } else {
-                PyRep::Dict(Vec::new())
-            };
-            vec![normalize_damage_message_dict(raw_dict)]
-        }
-        "OnDamageMessages" => {
-            // V24.01 `Logger.OnDamageMessages(self, dmgmsgs)` (`loggerSvc.pyj:326`) iterates
-            // `for msg in dmgmsgs: self.OnDamageMessage(*msg[1:])`, expecting each element in
-            // `dmgmsgs` to be a 2-tuple `(msg_key, damage_dict)` (`#952`).
-            if let Some(PyRep::List(items)) = args.first_mut() {
-                for item in items.iter_mut() {
-                    let old = std::mem::replace(item, PyRep::None);
-                    *item = match old {
-                        PyRep::Tuple(mut parts) if parts.len() >= 2 => {
-                            let d = std::mem::replace(&mut parts[1], PyRep::None);
-                            parts[1] = normalize_damage_message_dict(d);
-                            PyRep::Tuple(parts)
-                        }
-                        other @ (PyRep::Dict(_) | PyRep::KeyVal(_)) => PyRep::Tuple(vec![
-                            PyRep::String("AttackHit".into()),
-                            normalize_damage_message_dict(other),
-                        ]),
-                        other => other,
-                    };
-                }
-            }
-            args
-        }
         "OnSystemScanStarted" => {
             if let Some(PyRep::List(probe_ids)) = args.get_mut(2) {
                 let dict = probe_ids
@@ -482,57 +378,6 @@ pub fn normalize_macho_notification_with_sde(
                 args[2] = PyRep::Dict(dict);
             }
             args
-        }
-        "OnModuleAttributeChanges" => {
-            let raw_items = if args.len() == 1 {
-                match args.into_iter().next().unwrap() {
-                    PyRep::List(items) => items,
-                    PyRep::Tuple(items)
-                        if items.is_empty()
-                            || (items.len() != 7 && items.len() != 8)
-                            || items
-                                .iter()
-                                .any(|el| matches!(el, PyRep::Tuple(_) | PyRep::List(_))) =>
-                    {
-                        items
-                    }
-                    other => vec![other],
-                }
-            } else {
-                args
-            };
-            let norm_items: Vec<PyRep> = raw_items
-                .into_iter()
-                .map(|el| match el {
-                    PyRep::Tuple(mut t) | PyRep::List(mut t) if t.len() == 8 => {
-                        if t.get(3) == Some(&PyRep::Integer(0)) {
-                            t[3] = PyRep::Integer(2);
-                        }
-                        if matches!(t.get(7), Some(PyRep::Bool(_))) {
-                            t[7] = PyRep::None;
-                        }
-                        PyRep::Tuple(t)
-                    }
-                    PyRep::Tuple(mut t) | PyRep::List(mut t) if t.len() == 7 => {
-                        if t.get(3) == Some(&PyRep::Integer(0)) {
-                            t[3] = PyRep::Integer(2);
-                        }
-                        t.push(PyRep::None);
-                        PyRep::Tuple(t)
-                    }
-                    other => PyRep::Tuple(vec![
-                        PyRep::String("OnModuleAttributeChange".into()),
-                        PyRep::None,
-                        other,
-                        PyRep::Integer(2),
-                        PyRep::Integer(0),
-                        PyRep::Real(0.0),
-                        PyRep::Real(0.0),
-                        PyRep::None,
-                    ]),
-                })
-                .collect();
-            vec![PyRep::List(norm_items)]
         }
         _ => args,
     }
