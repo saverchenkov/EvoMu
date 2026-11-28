@@ -1089,6 +1089,12 @@ async fn scan_mgr_get_signatures_expired_wormhole_runs_lifecycle_cleanup_in_seed
     let kw = HashMap::new();
 
     // 1. Seed system signatures and wormhole balls via GetSignatures.
+    ctx.systems
+        .wake_for_session_arrival(
+            sys_id,
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        )
+        .expect("wake Thera before GetSignatures");
     let seeded_rep = handle_scanning_and_wormholes(&ctx, &mut sess, "scanMgr", "GetSignatures", &[], &kw)
         .await
         .expect("handled")
@@ -1128,6 +1134,12 @@ async fn scan_mgr_get_signatures_expired_wormhole_runs_lifecycle_cleanup_in_seed
         exit_ball_id,
         crate::services::wormhole_lifecycle_ops::wormhole_exit_item_id_for_signature(dest_sys, &orig_sig_id)
     );
+    ctx.systems
+        .wake_for_session_arrival(
+            dest_sys,
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        )
+        .expect("wake dest_sys before snapshot");
     let _ = ensure_system_signatures(&ctx, sys_id).await;
     let dest_handle = ctx.systems.get_or_spawn(dest_sys);
     assert!(
