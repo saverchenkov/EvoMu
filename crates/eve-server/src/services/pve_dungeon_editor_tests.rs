@@ -513,7 +513,7 @@ async fn mutation_failures_rollback_atomically_without_materialization_or_counte
         assert!(!s.rooms_by_dungeon.contains_key(&i64::from(did)));
     });
 
-    // 3. Delete an SDE room, then verify DropIntoDungeonRoom / EditGroupName / DeleteGroup / GetDunObjects
+    // 3. Delete an SDE room, then verify DropIntoDungeonRoom / SaveRoom / DeleteGroup / GetDunObjects
     //    reject the deleted room with RoomNotFound and do NOT increment next_custom_object_id or resurrect it.
     handle_gm_dungeon_editor_op(
         &ctx,
@@ -541,7 +541,7 @@ async fn mutation_failures_rollback_atomically_without_materialization_or_counte
     let err_rename = handle_gm_dungeon_editor_op(
         &ctx,
         &mut session,
-        "EditGroupName",
+        "SaveRoom",
         &[PyRep::Integer(room.room_id), PyRep::String("Ghost".to_string())],
         &empty_kw,
     )
