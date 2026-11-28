@@ -1175,6 +1175,13 @@ async fn probe_scanning_read_purity_and_docked_guards() {
     });
     let ew0 = ctx_wh.db.state_epoch();
     let cw0 = ctx_wh.db.tx_commit_count();
+    ctx_wh
+        .systems
+        .wake_for_session_arrival(
+            30_000_142,
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        )
+        .expect("pre-warm sys for wormhole ball sync");
     assert!(handle_scan_and_wormhole_extras(&ctx_wh, &mut docked_wh, None, "scanMgr", "GetSystemScanMgr", &[], &kw).await.unwrap().is_ok());
     assert_eq!(ctx_wh.db.state_epoch(), ew0);
     assert_eq!(ctx_wh.db.tx_commit_count(), cw0);
@@ -3106,4 +3113,199 @@ async fn rt_109_poisoned_probe_locks_recover_cleanly_on_read_and_write() {
             .map(|p| p.state),
         Some(-1)
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_system_probe_arrivals_scans_recover_and_destroy_keep_system_cold() {
+    let (ctx, mut sess) = make_scan_ctx_and_session();
+    let cold_sys = 30_000_144_u32;
+    let char_id = 90_000_001_i64;
+    let ship_id = 100_000_001_i64;
+    ctx.db
+        .acquire_online_lock(1, sess.session_id, Some(char_id), true, ctx.now_unix_secs())
+        .expect("online lock");
+    let now_unix = ctx.now_unix();
+    let kw = HashMap::new();
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = cold_sys;
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.active_ship_id = ship_id;
+        }
+        if let Some(ship) = snap.items.get_mut(&ship_id) {
+            ship.location_id = i64::from(cold_sys);
+        }
+        snap.cosmic_signatures.insert(
+            cold_sys,
+            vec![
+                CosmicSignatureRecord {
+                    signature_id: "WH-COLD-SCAN".into(),
+                    solar_system_id: cold_sys,
+                    sig_group: "Wormhole".into(),
+                    type_name: "Wormhole B274".into(),
+                    position: [10_000.0, 0.0, 0.0],
+                    signal_strength: 0.0,
+                    wormhole_type_id: Some(26_272),
+                    destination_system_id: Some(30_000_142),
+                    created_unix: now_unix,
+                    lifetime_seconds: 86_400,
+                    max_mass_kg: 2_000_000_000.0,
+                    remaining_mass_kg: 2_000_000_000.0,
+                    max_jump_mass_kg: 300_000_000.0,
+                    collapsed: false,
+                },
+                CosmicSignatureRecord {
+                    signature_id: "REL-COLD-SCAN".into(),
+                    solar_system_id: cold_sys,
+                    sig_group: "Relic Site".into(),
+                    type_name: "Ruined Guristas Monument".into(),
+                    position: [0.0, 0.0, 0.0],
+                    signal_strength: 0.0,
+                    wormhole_type_id: None,
+                    destination_system_id: None,
+                    created_unix: now_unix,
+                    lifetime_seconds: 86_400,
+                    max_mass_kg: 0.0,
+                    remaining_mass_kg: 0.0,
+                    max_jump_mass_kg: 0.0,
+                    collapsed: false,
+                },
+            ],
+        );
+    });
+    sess.solar_system_id = Some(cold_sys);
+    sess.station_id = None;
+    sess.structure_id = None;
+    sess.ship_id = Some(ship_id);
+
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+
+    // 1. GetSystemScanMgr (sync_existing_wormhole_balls) leaves cold_sys unspawned.
+    let scan_mgr = handle_scan_and_wormhole_extras(&ctx, &mut sess, None, "scanMgr", "GetSystemScanMgr", &[], &kw)
+        .await
+        .unwrap()
+        .expect("GetSystemScanMgr on cold system");
+    assert_eq!(scan_mgr.dict_get("solarSystemID"), Some(&PyRep::Integer(cold_sys as i64)));
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+
+    // 2. tick_probe_warp_end / process_due_probe_arrivals keeps cold_sys Cold while still emitting warp-end notifications.
+    let pid_warp = 799_001_i64;
+    let pid_rec = 799_002_i64;
+    let past_ft = ctx.now_blueos_filetime_ticks().saturating_sub(10_000);
+    {
+        let mut map = ctx.active_scanner_probes.write().unwrap();
+        map.insert(
+            pid_warp,
+            ActiveScannerProbe {
+                probe_id: pid_warp,
+                probe_type_id: 30_013,
+                owner_char_id: char_id,
+                ship_id,
+                launcher_module_id: 0,
+                solar_system_id: cold_sys,
+                position: [0.0; 3],
+                destination: [500_000.0, 0.0, 0.0],
+                range_step: 4,
+                scan_range_m: 4.0 * crate::services::space_destiny::AU_IN_METERS,
+                base_sensor_strength: 40.0,
+                max_flight_time_s: 3_600.0,
+                launched_at_unix: now_unix,
+                state: PROBE_STATE_WARPING,
+                warp_end_ft: Some(past_ft),
+            },
+        );
+        map.insert(
+            pid_rec,
+            ActiveScannerProbe {
+                probe_id: pid_rec,
+                probe_type_id: 30_013,
+                owner_char_id: char_id,
+                ship_id,
+                launcher_module_id: 0,
+                solar_system_id: cold_sys,
+                position: [0.0; 3],
+                destination: [0.0; 3],
+                range_step: 4,
+                scan_range_m: 4.0 * crate::services::space_destiny::AU_IN_METERS,
+                base_sensor_strength: 40.0,
+                max_flight_time_s: 3_600.0,
+                launched_at_unix: now_unix,
+                state: PROBE_STATE_IDLE,
+                warp_end_ft: None,
+            },
+        );
+    }
+    let _ = ctx.drain_notifications_for_char(char_id);
+    tick_probe_warp_end(&ctx);
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    {
+        let map = ctx.active_scanner_probes.read().unwrap();
+        assert_eq!(map[&pid_warp].state, PROBE_STATE_SCANNING);
+        assert_eq!(map[&pid_warp].position, [500_000.0, 0.0, 0.0]);
+        assert_eq!(map[&pid_warp].warp_end_ft, None);
+    }
+    let arr_notes = ctx.drain_notifications_for_char(char_id);
+    assert!(arr_notes.iter().any(|n| n.event == "OnProbeWarpEnd" && n.args.first() == Some(&PyRep::Integer(pid_warp))));
+    assert!(arr_notes.iter().any(|n| n.event == "OnProbeStateChanged" && n.args == vec![PyRep::Integer(pid_warp), PyRep::Integer(PROBE_STATE_SCANNING as i64)]));
+
+    // 3. RequestScans (with moved probe coordinates), RecoverProbes, and DestroyProbe all keep cold_sys Cold.
+    let bound = BoundObjectEntry {
+        bound_id: 992,
+        session_id: sess.session_id,
+        user_id: sess.user_id.unwrap_or(1),
+        character_id: char_id,
+        service: "scanMgr".into(),
+        object_id: cold_sys as i64,
+        oid_str: format!("scanMgr:{cold_sys}"),
+        ref_id: 992,
+    };
+    let move_dict = PyRep::Dict(vec![(
+        PyRep::Integer(pid_rec),
+        PyRep::keyval([
+            ("pos", PyRep::Tuple(vec![PyRep::Real(100_000.0), PyRep::Real(0.0), PyRep::Real(0.0)])),
+            ("rangeStep", PyRep::Integer(2)),
+        ]),
+    )]);
+    let scan_res = handle_scan_and_wormhole_extras(&ctx, &mut sess, Some(&bound), "scanMgr", "RequestScans", &[move_dict], &kw)
+        .await
+        .unwrap()
+        .expect("RequestScans on cold system");
+    assert!(matches!(scan_res, PyRep::List(_)));
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+
+    let rec_res = handle_scan_and_wormhole_extras(
+        &ctx,
+        &mut sess,
+        Some(&bound),
+        "scanMgr",
+        "RecoverProbes",
+        &[PyRep::List(vec![PyRep::Integer(pid_rec)])],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .expect("RecoverProbes on cold system");
+    assert_eq!(rec_res, PyRep::List(vec![PyRep::Integer(pid_rec)]));
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let dest_res = handle_scan_and_wormhole_extras(
+        &ctx,
+        &mut sess,
+        Some(&bound),
+        "scanMgr",
+        "DestroyProbe",
+        &[PyRep::Integer(pid_warp)],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .expect("DestroyProbe on cold system");
+    assert_eq!(dest_res.dict_get("destroyedCount"), Some(&PyRep::Integer(1)));
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    let dest_notes = ctx.drain_notifications_for_char(char_id);
+    assert!(dest_notes.iter().any(|n| n.event == "OnRemoveProbe" && n.args.first() == Some(&PyRep::Integer(pid_warp))));
+    assert!(dest_notes.iter().any(|n| n.event == "OnScannerInfoRemoved"));
 }

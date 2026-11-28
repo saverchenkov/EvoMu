@@ -415,6 +415,12 @@ async fn replacement_wormholes_k162_edge_guards_and_drifter_beacon_idempotency()
         .find(|s| s.signature_id.starts_with("DRK-"))
         .expect("DRK static");
     let kspace_dest = drk_sig.destination_system_id.unwrap();
+    ctx.systems
+        .wake_for_session_arrival(
+            kspace_dest,
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        )
+        .expect("pre-warm kspace_dest for Drifter guards");
     let g1 = ensure_drifter_kspace_guards(&ctx, kspace_dest, drk_sig, 961_000, DVec3::ZERO).await;
     let g2 = ensure_drifter_kspace_guards(&ctx, kspace_dest, drk_sig, 961_000, DVec3::ZERO).await;
     assert_eq!(g1.len(), 2);

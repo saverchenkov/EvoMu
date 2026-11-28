@@ -341,97 +341,100 @@ pub async fn ensure_system_signatures_and_anomalies(
     );
 
     for (b_sys, b_id) in expired_balls_to_despawn {
-        let h = ctx.systems.get_or_spawn(b_sys);
-        let _ = h.remove_ball(b_id).await;
+        if let Some(h) = ctx.systems.get_handle(b_sys) {
+            let _ = h.remove_ball(b_id).await;
+        }
     }
 
     let is_pochven_sys =
         ctx.sde.solar_systems.get(&sys_id).map(|s| s.region_id) == Some(10_000_070);
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
-    for sig in &sigs {
-        if sig.sig_group == "Wormhole" && !sig.collapsed {
-            let wh_item_id = wormhole_item_id_for_signature(sys_id, &sig.signature_id);
-            let ball_pos = pochven_wormhole_ball_position(&ctx.sde, sig);
-            let (_, wh_size, _, wh_age, _) = compute_wormhole_stages_with_sde(sig, now_unix, Some(&ctx.sde));
-            let _ = sys_handle
-                .set_ball_wormhole_stages(wh_item_id, wh_age, wh_size)
-                .await;
-            if sys_handle
-                .get_ball_snapshot(wh_item_id)
-                .await
-                .ok()
-                .flatten()
-                .is_none()
-            {
+    if let Some(sys_handle) = ctx.systems.get_handle(sys_id) {
+        for sig in &sigs {
+            if sig.sig_group == "Wormhole" && !sig.collapsed {
+                let wh_item_id = wormhole_item_id_for_signature(sys_id, &sig.signature_id);
+                let ball_pos = pochven_wormhole_ball_position(&ctx.sde, sig);
+                let (_, wh_size, _, wh_age, _) = compute_wormhole_stages_with_sde(sig, now_unix, Some(&ctx.sde));
                 let _ = sys_handle
-                    .spawn_ball(Ball {
-                        id: wh_item_id,
-                        type_id: sig.wormhole_type_id.unwrap_or(26272),
-                        position: ball_pos,
-                        velocity: DVec3::ZERO,
-                        max_velocity: 0.0,
-                        inertia: 1.0,
-                        mass: sig.remaining_mass_kg.max(1.0),
-                        radius: 1500.0,
-                        speed_fraction: 0.0,
-                        mode: MovementMode::Rigid,
-                    })
+                    .set_ball_wormhole_stages(wh_item_id, wh_age, wh_size)
                     .await;
-            }
-            if is_pochven_wormhole(&ctx.sde, sig) {
-                if is_pochven_sys && sig.signal_strength >= 1.0 {
-                    let _ = super::space_pochven_wormholes::open_pochven_wormhole_and_spawn_guards(
-                        ctx,
-                        sys_id,
-                        sig,
-                        wh_item_id,
-                    )
-                    .await;
-                } else {
-                    let _ = super::space_pochven_wormholes::ensure_pochven_side_guards(
-                        ctx,
-                        sys_id,
-                        wh_item_id,
-                        ball_pos,
-                        is_pochven_sys,
-                    )
-                    .await;
+                if sys_handle
+                    .get_ball_snapshot(wh_item_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_none()
+                {
+                    let _ = sys_handle
+                        .spawn_ball(Ball {
+                            id: wh_item_id,
+                            type_id: sig.wormhole_type_id.unwrap_or(26272),
+                            position: ball_pos,
+                            velocity: DVec3::ZERO,
+                            max_velocity: 0.0,
+                            inertia: 1.0,
+                            mass: sig.remaining_mass_kg.max(1.0),
+                            radius: 1500.0,
+                            speed_fraction: 0.0,
+                            mode: MovementMode::Rigid,
+                        })
+                        .await;
                 }
-            }
-            if sys_wh_class == 0 && is_drifter_wormhole(&ctx.sde, sig) {
-                let _ =
-                    ensure_drifter_kspace_guards(ctx, sys_id, sig, wh_item_id, ball_pos).await;
-            }
-            // Destination K162 exit balls materialize once a ship first jumps through,
-            // when remaining lifetime drops below 15h (54,000 s), when a Pochven wormhole
-            // is scanned to 1.0 from Pochven, or for Drifter K-space beacons.
-            if !sig.signature_id.starts_with("K162-") {
-                if let Some(&(exit_pos, exit_type_id)) = materialized_exits.get(&sig.signature_id) {
-                    if let Some(dest_sys) = sig.destination_system_id {
-                        let exit_id =
-                            wormhole_exit_item_id_for_signature(dest_sys, &sig.signature_id);
-                        let dest_handle = ctx.systems.get_or_spawn(dest_sys);
-                        if dest_handle
-                            .get_ball_snapshot(exit_id)
-                            .await
-                            .ok()
-                            .flatten()
-                            .is_none()
-                        {
-                            let _ = dest_handle
-                                .spawn_ball(Ball {
-                                    id: exit_id,
-                                    type_id: exit_type_id,
-                                    position: exit_pos,
-                                    velocity: DVec3::ZERO,
-                                    max_velocity: 0.0,
-                                    inertia: 1.0,
-                                    mass: sig.remaining_mass_kg.max(1.0),
-                                    radius: 1500.0,
-                                    speed_fraction: 0.0,
-                                    mode: MovementMode::Rigid,
-                                })
-                                .await;
+                if is_pochven_wormhole(&ctx.sde, sig) {
+                    if is_pochven_sys && sig.signal_strength >= 1.0 {
+                        let _ = super::space_pochven_wormholes::open_pochven_wormhole_and_spawn_guards(
+                            ctx,
+                            sys_id,
+                            sig,
+                            wh_item_id,
+                        )
+                        .await;
+                    } else {
+                        let _ = super::space_pochven_wormholes::ensure_pochven_side_guards(
+                            ctx,
+                            sys_id,
+                            wh_item_id,
+                            ball_pos,
+                            is_pochven_sys,
+                        )
+                        .await;
+                    }
+                }
+                if sys_wh_class == 0 && is_drifter_wormhole(&ctx.sde, sig) {
+                    let _ =
+                        ensure_drifter_kspace_guards(ctx, sys_id, sig, wh_item_id, ball_pos).await;
+                }
+                // Destination K162 exit balls materialize once a ship first jumps through,
+                // when remaining lifetime drops below 15h (54,000 s), when a Pochven wormhole
+                // is scanned to 1.0 from Pochven, or for Drifter K-space beacons.
+                if !sig.signature_id.starts_with("K162-") {
+                    if let Some(&(exit_pos, exit_type_id)) = materialized_exits.get(&sig.signature_id) {
+                        if let Some(dest_sys) = sig.destination_system_id {
+                            let exit_id =
+                                wormhole_exit_item_id_for_signature(dest_sys, &sig.signature_id);
+                            if let Some(dest_handle) = ctx.systems.get_handle(dest_sys) {
+                                if dest_handle
+                                    .get_ball_snapshot(exit_id)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .is_none()
+                                {
+                                    let _ = dest_handle
+                                        .spawn_ball(Ball {
+                                            id: exit_id,
+                                            type_id: exit_type_id,
+                                            position: exit_pos,
+                                            velocity: DVec3::ZERO,
+                                            max_velocity: 0.0,
+                                            inertia: 1.0,
+                                            mass: sig.remaining_mass_kg.max(1.0),
+                                            radius: 1500.0,
+                                            speed_fraction: 0.0,
+                                            mode: MovementMode::Rigid,
+                                        })
+                                        .await;
+                                }
+                            }
                         }
                     }
                 }
@@ -568,46 +571,49 @@ async fn sweep_expired_wormholes(
         );
     }
     for (b_sys, b_id) in expired_balls_to_despawn {
-        let h = ctx.systems.get_or_spawn(b_sys);
-        let _ = h.remove_ball(b_id).await;
+        if let Some(h) = ctx.systems.get_handle(b_sys) {
+            let _ = h.remove_ball(b_id).await;
+        }
     }
     for (d_sys, k_exit_id, k_rec, k_pos) in k162_to_materialize {
-        let dh = ctx.systems.get_or_spawn(d_sys);
-        if dh.get_ball_snapshot(k_exit_id).await.ok().flatten().is_none() {
-            let _ = dh
+        if let Some(dh) = ctx.systems.get_handle(d_sys) {
+            if dh.get_ball_snapshot(k_exit_id).await.ok().flatten().is_none() {
+                let _ = dh
+                    .spawn_ball(Ball {
+                        id: k_exit_id,
+                        type_id: k_rec.wormhole_type_id.unwrap_or(26_272),
+                        position: k_pos,
+                        velocity: DVec3::ZERO,
+                        max_velocity: 0.0,
+                        inertia: 1.0,
+                        mass: k_rec.remaining_mass_kg.max(1.0),
+                        radius: 1500.0,
+                        speed_fraction: 0.0,
+                        mode: MovementMode::Rigid,
+                    })
+                    .await;
+            }
+        }
+    }
+    for (sys_id, rep) in new_wormholes_to_spawn {
+        if let Some(sys_handle) = ctx.systems.get_handle(sys_id) {
+            let new_wh_id = wormhole_item_id_for_signature(sys_id, &rep.signature_id);
+            let wh_pos = super::space_pochven_wormholes::pochven_wormhole_ball_position(&ctx.sde, &rep);
+            let _ = sys_handle
                 .spawn_ball(Ball {
-                    id: k_exit_id,
-                    type_id: k_rec.wormhole_type_id.unwrap_or(26_272),
-                    position: k_pos,
+                    id: new_wh_id,
+                    type_id: rep.wormhole_type_id.unwrap_or(26272),
+                    position: wh_pos,
                     velocity: DVec3::ZERO,
                     max_velocity: 0.0,
                     inertia: 1.0,
-                    mass: k_rec.remaining_mass_kg.max(1.0),
+                    mass: rep.remaining_mass_kg.max(1.0),
                     radius: 1500.0,
                     speed_fraction: 0.0,
                     mode: MovementMode::Rigid,
                 })
                 .await;
         }
-    }
-    for (sys_id, rep) in new_wormholes_to_spawn {
-        let new_wh_id = wormhole_item_id_for_signature(sys_id, &rep.signature_id);
-        let wh_pos = super::space_pochven_wormholes::pochven_wormhole_ball_position(&ctx.sde, &rep);
-        let sys_handle = ctx.systems.get_or_spawn(sys_id);
-        let _ = sys_handle
-            .spawn_ball(Ball {
-                id: new_wh_id,
-                type_id: rep.wormhole_type_id.unwrap_or(26272),
-                position: wh_pos,
-                velocity: DVec3::ZERO,
-                max_velocity: 0.0,
-                inertia: 1.0,
-                mass: rep.remaining_mass_kg.max(1.0),
-                radius: 1500.0,
-                speed_fraction: 0.0,
-                mode: MovementMode::Rigid,
-            })
-            .await;
     }
 }
 
@@ -641,11 +647,12 @@ pub async fn collapse_expired_wormholes_in_system(
             .unwrap_or_default()
     });
     if !stage_updates.is_empty() {
-        let sys_handle = ctx.systems.get_or_spawn(sys_id);
-        for (ball_id, wh_age, wh_size) in stage_updates {
-            let _ = sys_handle
-                .set_ball_wormhole_stages(ball_id, wh_age, wh_size)
-                .await;
+        if let Some(sys_handle) = ctx.systems.get_handle(sys_id) {
+            for (ball_id, wh_age, wh_size) in stage_updates {
+                let _ = sys_handle
+                    .set_ball_wormhole_stages(ball_id, wh_age, wh_size)
+                    .await;
+            }
         }
     }
 }
@@ -990,12 +997,33 @@ struct CosmicWormholePostTxSummary {
     fallback_exit_pos: Option<DVec3>,
 }
 
+fn system_transition_failed_error(message: impl Into<String>) -> BridgeRpcError {
+    BridgeRpcError {
+        code: "SystemTransitionFailed".into(),
+        message: message.into(),
+        client_error: None,
+    }
+}
+
+fn cancel_wormhole_jump_failed(
+    ctx: &ServerContext,
+    char_id: i64,
+    message: impl Into<String>,
+) -> BridgeRpcError {
+    ctx.emit_typed(
+        crate::router::NotificationTarget::Character(char_id),
+        crate::router::notify_registry::OnWormholeJumpCancel,
+    );
+    system_transition_failed_error(message)
+}
+
 struct CosmicWormholePreparedJump {
     now_unix: u64,
     ship_mass: f64,
     prop_mass_add: f64,
     exit_ball_pos_opt: Option<DVec3>,
-    old_handle: crate::system_actor::SystemHandle,
+    old_handle: Option<crate::system_actor::SystemHandle>,
+    dest_handle: Option<crate::system_actor::SystemHandle>,
     taken_opt: Option<crate::system_actor::TakenBall>,
 }
 
@@ -1042,18 +1070,16 @@ pub(crate) async fn execute_cosmic_wormhole_jump(
 
     match res {
         Ok(WormholeJumpTxOutcome::Collapsed(err)) => {
-            if let Some(taken) = prep.taken_opt.take() {
-                let _ = prep.old_handle.restore_ball(taken).await;
+            if let (Some(taken), Some(old_handle)) = (prep.taken_opt.take(), prep.old_handle.as_ref()) {
+                let _ = old_handle.restore_ball(taken).await;
             }
             Some(Err(err))
         }
         Ok(WormholeJumpTxOutcome::Jumped(info)) => {
             let Some(taken) = prep.taken_opt.take() else {
-                return Some(Err(BridgeRpcError {
-                    code: "SystemTransitionFailed".into(),
-                    message: format!("Ship {ship_id} is no longer in solar system {old_sys}"),
-                    client_error: None,
-                }));
+                return Some(Err(system_transition_failed_error(format!(
+                    "Ship {ship_id} is no longer in solar system {old_sys}"
+                ))));
             };
             complete_cosmic_wormhole_arrival(
                 ctx,
@@ -1063,6 +1089,7 @@ pub(crate) async fn execute_cosmic_wormhole_jump(
                 prep.now_unix,
                 prep.ship_mass,
                 prep.prop_mass_add,
+                prep.dest_handle.take(),
                 taken,
                 info,
                 post_summary,
@@ -1070,8 +1097,8 @@ pub(crate) async fn execute_cosmic_wormhole_jump(
             .await
         }
         Err(e) => {
-            if let Some(taken) = prep.taken_opt.take() {
-                let _ = prep.old_handle.restore_ball(taken).await;
+            if let (Some(taken), Some(old_handle)) = (prep.taken_opt.take(), prep.old_handle.as_ref()) {
+                let _ = old_handle.restore_ball(taken).await;
             }
             ctx.emit_typed(
                 crate::router::NotificationTarget::Character(char_id),
@@ -1153,16 +1180,15 @@ async fn prepare_and_take_cosmic_wormhole_jump(
     }
 
     let (ship_mass, prop_mass_add) = compute_effective_ship_jump_mass(ctx, ship_id, current_ball.mass);
-    let old_handle = ctx.systems.get_or_spawn(old_sys);
-    let exit_ball_pos_opt = if let Some(arg_id) = wh_arg_i64 {
-        old_handle
+    let old_handle = ctx.systems.get_handle(old_sys);
+    let exit_ball_pos_opt = match (wh_arg_i64, old_handle.as_ref()) {
+        (Some(arg_id), Some(h)) => h
             .get_ball_snapshot(arg_id)
             .await
             .ok()
             .flatten()
-            .map(|(_, b)| b.position)
-    } else {
-        None
+            .map(|(_, b)| b.position),
+        _ => None,
     };
 
     let preflight = match ctx.db.with_snapshot(|snap| {
@@ -1190,21 +1216,57 @@ async fn prepare_and_take_cosmic_wormhole_jump(
         }
     };
 
-    let taken_opt = if preflight.already_collapsed.is_none() {
-        let Some(taken) = old_handle.take_ball(ship_id).await else {
-            ctx.emit_typed(
-                crate::router::NotificationTarget::Character(char_id),
-                crate::router::notify_registry::OnWormholeJumpCancel,
-            );
-            return Some(Err(BridgeRpcError {
-                code: "SystemTransitionFailed".into(),
-                message: format!("Ship {ship_id} is no longer in solar system {old_sys}"),
-                client_error: None,
-            }));
+    let (dest_handle, taken_opt) = if preflight.already_collapsed.is_none() {
+        let ship_in_origin = match old_handle.as_ref() {
+            Some(old_h) => old_h
+                .get_ball_snapshot(ship_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some(),
+            None => false,
         };
-        Some(taken)
+        if !ship_in_origin {
+            return Some(Err(cancel_wormhole_jump_failed(
+                ctx,
+                char_id,
+                format!("Ship {ship_id} is no longer in solar system {old_sys}"),
+            )));
+        }
+        let dest_h = match ctx
+            .systems
+            .wake_for_session_arrival_async(
+                preflight.dest_sys,
+                crate::system_actor::SessionArrivalWakeReason::Jump,
+            )
+            .await
+        {
+            Ok(dh) => dh,
+            Err(e) => {
+                return Some(Err(cancel_wormhole_jump_failed(
+                    ctx,
+                    char_id,
+                    format!(
+                        "Failed to activate destination solar system {}: {e}",
+                        preflight.dest_sys
+                    ),
+                )));
+            }
+        };
+        let taken = match old_handle.as_ref() {
+            Some(h) => h.take_ball(ship_id).await,
+            None => None,
+        };
+        let Some(taken) = taken else {
+            return Some(Err(cancel_wormhole_jump_failed(
+                ctx,
+                char_id,
+                format!("Ship {ship_id} is no longer in solar system {old_sys}"),
+            )));
+        };
+        (Some(dest_h), Some(taken))
     } else {
-        None
+        (None, None)
     };
 
     Some(Ok(CosmicWormholePreparedJump {
@@ -1213,6 +1275,7 @@ async fn prepare_and_take_cosmic_wormhole_jump(
         prop_mass_add,
         exit_ball_pos_opt,
         old_handle,
+        dest_handle,
         taken_opt,
     }))
 }
@@ -1458,8 +1521,9 @@ async fn apply_cosmic_wormhole_post_tx_space_updates(
     } = effects;
     if tx_ok {
         for (b_sys, rem_id) in &collapsed_balls_to_remove {
-            let h = ctx.systems.get_or_spawn(*b_sys);
-            let _ = h.remove_ball(*rem_id).await;
+            if let Some(h) = ctx.systems.get_handle(*b_sys) {
+                let _ = h.remove_ball(*rem_id).await;
+            }
         }
         if let Some((host_sys, collapsed_id)) = collapsed_sig_delta {
             let added_vec: Vec<CosmicSignatureRecord> = replacement_to_spawn
@@ -1484,29 +1548,30 @@ async fn apply_cosmic_wormhole_post_tx_space_updates(
             );
         }
         if let Some((d_sys, k_exit_id, k_rec, k_pos)) = k162_to_materialize {
-            let dh = ctx.systems.get_or_spawn(d_sys);
-            if dh.get_ball_snapshot(k_exit_id).await.ok().flatten().is_none() {
-                let _ = dh
-                    .spawn_ball(Ball {
-                        id: k_exit_id,
-                        type_id: 26272,
-                        position: k_pos,
-                        velocity: DVec3::ZERO,
-                        max_velocity: 0.0,
-                        inertia: 1.0,
-                        mass: k_rec.remaining_mass_kg.max(1.0),
-                        radius: 1500.0,
-                        speed_fraction: 0.0,
-                        mode: MovementMode::Rigid,
-                    })
+            if let Some(dh) = ctx.systems.get_handle(d_sys) {
+                if dh.get_ball_snapshot(k_exit_id).await.ok().flatten().is_none() {
+                    let _ = dh
+                        .spawn_ball(Ball {
+                            id: k_exit_id,
+                            type_id: 26272,
+                            position: k_pos,
+                            velocity: DVec3::ZERO,
+                            max_velocity: 0.0,
+                            inertia: 1.0,
+                            mass: k_rec.remaining_mass_kg.max(1.0),
+                            radius: 1500.0,
+                            speed_fraction: 0.0,
+                            mode: MovementMode::Rigid,
+                        })
+                        .await;
+                }
+                if is_pochven_wormhole(&ctx.sde, &k_rec) {
+                    let d_is_poch = ctx.sde.solar_systems.get(&d_sys).map(|s| s.region_id) == Some(10_000_070);
+                    let _ = super::space_pochven_wormholes::ensure_pochven_side_guards(
+                        ctx, d_sys, k_exit_id, k_pos, d_is_poch,
+                    )
                     .await;
-            }
-            if is_pochven_wormhole(&ctx.sde, &k_rec) {
-                let d_is_poch = ctx.sde.solar_systems.get(&d_sys).map(|s| s.region_id) == Some(10_000_070);
-                let _ = super::space_pochven_wormholes::ensure_pochven_side_guards(
-                    ctx, d_sys, k_exit_id, k_pos, d_is_poch,
-                )
-                .await;
+                }
             }
             crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_signature_delta(
                 ctx,
@@ -1516,22 +1581,23 @@ async fn apply_cosmic_wormhole_post_tx_space_updates(
             );
         }
         if let Some((rep_host_sys, rep)) = &replacement_to_spawn {
-            let new_wh_id = wormhole_item_id_for_signature(*rep_host_sys, &rep.signature_id);
-            let rep_handle = ctx.systems.get_or_spawn(*rep_host_sys);
-            let _ = rep_handle
-                .spawn_ball(Ball {
-                    id: new_wh_id,
-                    type_id: rep.wormhole_type_id.unwrap_or(26272),
-                    position: pochven_wormhole_ball_position(&ctx.sde, rep),
-                    velocity: DVec3::ZERO,
-                    max_velocity: 0.0,
-                    inertia: 1.0,
-                    mass: rep.remaining_mass_kg.max(1.0),
-                    radius: 1500.0,
-                    speed_fraction: 0.0,
-                    mode: MovementMode::Rigid,
-                })
-                .await;
+            if let Some(rep_handle) = ctx.systems.get_handle(*rep_host_sys) {
+                let new_wh_id = wormhole_item_id_for_signature(*rep_host_sys, &rep.signature_id);
+                let _ = rep_handle
+                    .spawn_ball(Ball {
+                        id: new_wh_id,
+                        type_id: rep.wormhole_type_id.unwrap_or(26272),
+                        position: pochven_wormhole_ball_position(&ctx.sde, rep),
+                        velocity: DVec3::ZERO,
+                        max_velocity: 0.0,
+                        inertia: 1.0,
+                        mass: rep.remaining_mass_kg.max(1.0),
+                        radius: 1500.0,
+                        speed_fraction: 0.0,
+                        mode: MovementMode::Rigid,
+                    })
+                    .await;
+            }
         }
     }
     let rep_sig_id: Option<String> = replacement_to_spawn.as_ref().map(|(_, rep)| rep.signature_id.clone());
@@ -1551,17 +1617,41 @@ async fn apply_cosmic_wormhole_post_tx_space_updates(
 async fn resolve_cosmic_wormhole_exit_pos(
     ctx: &ServerContext,
     dest_sys_id: SolarSystemId,
+    dest_handle_opt: Option<&crate::system_actor::SystemHandle>,
     exit_wh_id: i64,
     fallback_exit_pos: Option<DVec3>,
 ) -> DVec3 {
-    let _ = ensure_system_signatures_and_anomalies(ctx, dest_sys_id).await;
-    let new_handle = ctx.systems.get_or_spawn(dest_sys_id);
-    new_handle
-        .get_ball_snapshot(exit_wh_id)
-        .await
-        .ok()
-        .flatten()
-        .map(|(_, b)| b.position)
+    let snap_pos = match dest_handle_opt {
+        Some(h) => {
+            let _ = ensure_system_signatures_and_anomalies(ctx, dest_sys_id).await;
+            h.get_ball_snapshot(exit_wh_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|(_, b)| b.position)
+        }
+        None => {
+            if let Ok(new_handle) = ctx
+                .systems
+                .wake_for_session_arrival_async(
+                    dest_sys_id,
+                    crate::system_actor::SessionArrivalWakeReason::Jump,
+                )
+                .await
+            {
+                let _ = ensure_system_signatures_and_anomalies(ctx, dest_sys_id).await;
+                new_handle
+                    .get_ball_snapshot(exit_wh_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|(_, b)| b.position)
+            } else {
+                None
+            }
+        }
+    };
+    snap_pos
         .or(fallback_exit_pos)
         .unwrap_or_else(|| {
             DVec3::from_array(
@@ -1672,15 +1762,37 @@ async fn spawn_arriving_wormhole_ship(
     char_id: i64,
     ship_id: i64,
     dest_sys_id: SolarSystemId,
+    dest_handle_opt: Option<crate::system_actor::SystemHandle>,
     now_unix: u64,
     taken: crate::system_actor::TakenBall,
     exit_wh_pos: DVec3,
     env_effect: &str,
-) {
+) -> Result<(), BridgeRpcError> {
     let (new_ball, combat_state, slim_meta) =
         build_arriving_wormhole_ship_bundle(ctx, char_id, ship_id, dest_sys_id, taken, exit_wh_pos, env_effect);
-    let new_handle = ctx.systems.get_or_spawn(dest_sys_id);
-    let spawn_tick = new_handle.spawn_ball_with_meta(new_ball, combat_state, slim_meta).await.unwrap_or(0);
+    let new_handle = match dest_handle_opt {
+        Some(h) => h,
+        None => ctx
+            .systems
+            .wake_for_session_arrival_async(
+                dest_sys_id,
+                crate::system_actor::SessionArrivalWakeReason::Jump,
+            )
+            .await
+            .map_err(|e| {
+                system_transition_failed_error(format!(
+                    "Failed to activate destination solar system {dest_sys_id}: {e}"
+                ))
+            })?,
+    };
+    let spawn_tick = new_handle
+        .spawn_ball_with_meta(new_ball, combat_state, slim_meta)
+        .await
+        .map_err(|e| {
+            system_transition_failed_error(format!(
+                "Failed to spawn ship {ship_id} in solar system {dest_sys_id}: {e}"
+            ))
+        })?;
     record_session_change_timer(ctx, char_id, now_unix, dest_sys_id, spawn_tick, "wormhole_jump");
     crate::services::combat_crimewatch::schedule_highsec_criminal_concord_if_needed(
         ctx,
@@ -1689,6 +1801,7 @@ async fn spawn_arriving_wormhole_ship(
         dest_sys_id,
         now_unix,
     );
+    Ok(())
 }
 
 #[inline(never)]
@@ -1701,6 +1814,7 @@ async fn complete_cosmic_wormhole_arrival(
     now_unix: u64,
     ship_mass: f64,
     prop_mass_add: f64,
+    dest_handle_opt: Option<crate::system_actor::SystemHandle>,
     taken: crate::system_actor::TakenBall,
     info: CosmicWormholeJumpedInfo,
     post_summary: CosmicWormholePostTxSummary,
@@ -1738,21 +1852,31 @@ async fn complete_cosmic_wormhole_arrival(
     );
     crate::services::map_service::record_solar_system_jump(ctx, char_id, dest_sys_id);
 
-    let exit_wh_pos =
-        resolve_cosmic_wormhole_exit_pos(ctx, dest_sys_id, exit_wh_id, fallback_exit_pos).await;
+    let exit_wh_pos = resolve_cosmic_wormhole_exit_pos(
+        ctx,
+        dest_sys_id,
+        dest_handle_opt.as_ref(),
+        exit_wh_id,
+        fallback_exit_pos,
+    )
+    .await;
     let (dest_wh_class, dest_is_thera, dest_is_shattered, env_effect) =
         system_wormhole_profile_sde(&ctx.sde, dest_sys_id);
-    spawn_arriving_wormhole_ship(
+    if let Err(e) = spawn_arriving_wormhole_ship(
         ctx,
         char_id,
         ship_id,
         dest_sys_id,
+        dest_handle_opt,
         now_unix,
         taken,
         exit_wh_pos,
         env_effect,
     )
-    .await;
+    .await
+    {
+        return Some(Err(e));
+    }
 
     let new_beyonce_id = match ctx.bind_object(session, BEYONCE_SVC, dest_sys_id as i64) {
         Ok(b) => b,

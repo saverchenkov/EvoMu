@@ -293,6 +293,12 @@ async fn pick_destination_static_templates_replacement_k162_and_drifter_guards()
     let non_drifter = make_wh_sig("JMM-1".into(), 30_000_142, "Wormhole C1".into(), [0.0; 3], 30_671, 31_000_010, now, 86_400, 1e9, 3e8);
     assert!(ensure_drifter_kspace_guards(&ctx, 30_000_142, &non_drifter, 880_000_002, DVec3::ZERO).await.is_empty());
 
+    ctx.systems
+        .wake_for_session_arrival(
+            30_000_142,
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        )
+        .expect("pre-warm 30000142 for Drifter guards");
     let drifter_k_beacon = make_wh_sig("K162-DRK-3".into(), 30_000_142, "Unidentified Wormhole".into(), [0.0; 3], 34_494, 31_000_001, now, 86_400, 1e9, 3e8);
     let g1 = ensure_drifter_kspace_guards(&ctx, 30_000_142, &drifter_k_beacon, 880_000_010, DVec3::new(1000.0, 0.0, 0.0)).await;
     let g2 = ensure_drifter_kspace_guards(&ctx, 30_000_142, &drifter_k_beacon, 880_000_010, DVec3::new(1000.0, 0.0, 0.0)).await;

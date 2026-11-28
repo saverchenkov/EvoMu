@@ -516,6 +516,12 @@ async fn test_small_ship_standard_shattered_drifter_and_thera_systems() {
 
     ctx.advance_secs(15);
     let _ = shat_handle.remove_ball(ship_id).await;
+    ctx.systems
+        .wake_for_session_arrival(
+            k_side_sys,
+            eve_server::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        )
+        .expect("pre-warm k_side_sys for Drifter beacon & guards");
     let _ = ensure_system_signatures_and_anomalies(&ctx, k_side_sys).await;
     let drifter_test_ship = 620_000_005_i64;
     let base_bs_shield = ctx.build_ship_combat_state(char_id, drifter_test_ship, 644).max_shield_hp;

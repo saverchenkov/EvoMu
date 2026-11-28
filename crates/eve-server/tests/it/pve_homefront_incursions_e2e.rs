@@ -451,6 +451,12 @@ async fn test_homefront_drifter_triglavian_and_metaliminal_storms_e2e() {
             .min_by_key(|a| a.2)
             .map(|(ksys, sid, _)| (ksys, sid))
     }).expect("materialized K-space entrance into Sentinel Drifter Hive");
+    ctx.systems
+        .wake_for_session_arrival(
+            k_drf_sys,
+            eve_server::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        )
+        .expect("pre-warm k_drf_sys for Drifter entrance & guards");
     let _ = eve_server::services::space_destiny::ensure_system_signatures_and_anomalies(&ctx, k_drf_sys).await;
     tokio::join!(
         fly_stargates_to(&ctx, &mut sess1, k_drf_sys),
