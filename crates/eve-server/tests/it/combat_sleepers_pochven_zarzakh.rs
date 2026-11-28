@@ -1208,6 +1208,7 @@ async fn test_pochven_hypnosian_sleepers_and_60pct_loot_drop() {
         ctx.now_unix(),
     );
     assert!(!static_whs.is_empty(), "Pochven system must resolve static wormholes");
+    let _ = ctx.systems.get_or_spawn(pochven_sys_id);
     let (_, wh_guards) =
         eve_server::services::space_destiny::space_pochven_wormholes::open_pochven_wormhole_and_spawn_guards(
             &ctx,

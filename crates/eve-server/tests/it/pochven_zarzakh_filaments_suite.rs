@@ -306,6 +306,7 @@ async fn test_filaments_and_pochven_navigation_mechanics() {
     assert!((wh_ball_pos.distance(sig_pos) - 30_000.0).abs() < 1.0, "Pochven wormhole ball has ~30km offset from cosmic sig");
 
     let wh_item_id = 100_000_090_i64;
+    let _ = ctx.systems.get_or_spawn(pch_sys_id);
     let (_, guard_ids) = eve_server::services::space_destiny::space_pochven_wormholes::open_pochven_wormhole_and_spawn_guards(&ctx, pch_sys_id, wh_sig, wh_item_id).await;
     assert!(!guard_ids.is_empty(), "Pochven wormhole guards spawned");
 

@@ -457,11 +457,11 @@ async fn test_pochven_mechanics_and_restrictions() {
     assert!(!static_whs.is_empty(), "Pochven system has static wormholes");
     let wh_sig = &static_whs[0];
     let wh_item_id = 100_000_209_i64;
+    let p_handle = ctx.systems.get_or_spawn(pochven_sys);
     let (_wh_pos, guards) = eve_server::services::space_destiny::space_pochven_wormholes::open_pochven_wormhole_and_spawn_guards(
         &ctx, pochven_sys, wh_sig, wh_item_id,
     ).await;
     assert!(!guards.is_empty(), "Pochven wormhole spawns guard NPCs");
-    let p_handle = ctx.systems.get_or_spawn(pochven_sys);
     for gid in guards {
         assert!(p_handle.get_combat_state(gid).await.unwrap().is_some(), "Guard NPC has full CombatState");
         let ai_registered = eve_server::combat::npc_ai::npc_test_helpers::has_npc_entity(&ctx, gid);

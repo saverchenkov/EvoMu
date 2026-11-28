@@ -441,6 +441,7 @@ async fn parity_shard_5_special_wormholes_pochven_drifter_c13_and_shattered() {
 
     let mut sig = sigs_otela[0].clone();
     sig.destination_system_id = Some(JITA_SYSTEM);
+    let _ = ctx.systems.get_or_spawn(otela);
     let (wh_pos, guards) =
         open_pochven_wormhole_and_spawn_guards(&ctx, otela, &sig, 9_710_001).await;
     assert_eq!(guards.len(), 6);
@@ -454,6 +455,7 @@ async fn parity_shard_5_special_wormholes_pochven_drifter_c13_and_shattered() {
         .map(|e| e.bounty_isk)
         .collect::<Vec<_>>();
     assert!(!guard_bounty_check.is_empty());
+    let _ = ctx.systems.get_or_spawn(JITA_SYSTEM);
     let k_guards = ensure_pochven_side_guards(&ctx, JITA_SYSTEM, 9_710_101, DVec3::ZERO, false).await;
     assert_eq!(k_guards.len(), 2);
 

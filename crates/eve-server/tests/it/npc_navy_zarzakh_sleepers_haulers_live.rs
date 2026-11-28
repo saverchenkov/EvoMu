@@ -35,6 +35,7 @@ async fn test_npc_navy_zarzakh_sleepers_haulers_live() {
         .map(|s| s.solar_system_id)
         .unwrap_or(30045339);
 
+    let sys_h = ctx.systems.get_or_spawn(pochven_sys_id);
     let (_, guard_ids) =
         eve_server::services::space_destiny::space_pochven_wormholes::open_pochven_wormhole_and_spawn_guards(
             &ctx,
@@ -44,7 +45,6 @@ async fn test_npc_navy_zarzakh_sleepers_haulers_live() {
         )
         .await;
 
-    let sys_h = ctx.systems.get_or_spawn(pochven_sys_id);
     let mut has_faded = false;
     let mut has_awakened = false;
     let mut has_aroused = false;

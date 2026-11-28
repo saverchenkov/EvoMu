@@ -557,9 +557,9 @@ async fn test_e2e_npc_sleeper_ewar_by_wh_class_and_pochven_hypnosian_sleepers() 
         max_jump_mass_kg: 3.0e8,
         collapsed: false,
     };
+    let pch_h = ctx.systems.get_or_spawn(pochven_sys);
     let (_, guard_ids) =
         open_pochven_wormhole_and_spawn_guards(&ctx, pochven_sys, &sig, 905_000_001).await;
-    let pch_h = ctx.systems.get_or_spawn(pochven_sys);
     let mut spawned_types = Vec::new();
     for gid in &guard_ids {
         if let Some((_, b)) = pch_h.get_ball_snapshot(*gid).await.ok().flatten() {
