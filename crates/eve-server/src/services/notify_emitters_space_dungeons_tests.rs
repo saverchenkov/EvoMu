@@ -237,6 +237,7 @@ async fn godma_ewar_drones_cloak_pvp_deathzone_and_dungeon_trigger_emitters() {
     );
     emit_cloak_module_force_deactivated(&ctx, char_id, "Decloaked", 1200.0);
     emit_component_removed_system_environment(&ctx, sys_id);
+    let expected_dz_start_ft = ctx.now_blueos_filetime_ticks();
     emit_deathzone_state_update(&ctx, char_id, sys_id, ship_id, true, 15_000.0);
     emit_deathzone_state_update(&ctx, char_id, sys_id, ship_id, false, 0.0);
     emit_dungeon_camera_interest(&ctx, char_id, 701, 2.0, 5.0);
@@ -283,6 +284,35 @@ async fn godma_ewar_drones_cloak_pvp_deathzone_and_dungeon_trigger_emitters() {
     assert!(events.contains("OnLeaveTournamentSystem"));
     assert!(events.contains("OnEssReserveBankInventoryFull"));
     assert!(events.contains("OnJumpQueueUpdate"));
+
+    let dz_notifs: Vec<_> = drained
+        .iter()
+        .filter(|n| n.event == "OnDeathzoneStateUpdate")
+        .collect();
+    assert_eq!(dz_notifs.len(), 2);
+    assert_eq!(
+        dz_notifs[0].args,
+        vec![
+            PyRep::Integer(i64::from(sys_id)),
+            PyRep::Integer(ship_id),
+            PyRep::keyval([
+                ("damageStartTimestamp", PyRep::Integer(expected_dz_start_ft)),
+                (
+                    "damageMaxTimestamp",
+                    PyRep::Integer(expected_dz_start_ft + 150_000_000),
+                ),
+                ("dangerLevel", PyRep::Real(1.0)),
+            ]),
+        ]
+    );
+    assert_eq!(
+        dz_notifs[1].args,
+        vec![
+            PyRep::Integer(i64::from(sys_id)),
+            PyRep::Integer(ship_id),
+            PyRep::None,
+        ]
+    );
 
     let effect_info = drained
         .iter()

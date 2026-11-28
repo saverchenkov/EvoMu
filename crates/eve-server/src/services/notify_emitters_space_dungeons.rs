@@ -1079,12 +1079,15 @@ pub fn emit_deathzone_state_update(
     time_remaining_ms: f64,
 ) {
     let tracking_data = if in_danger {
-        PyRep::Dict(vec![
+        let now_ft = ctx.now_blueos_filetime_ticks();
+        let remaining_ft = (time_remaining_ms.max(0.0) * 10_000.0).round() as i64;
+        PyRep::keyval([
+            ("damageStartTimestamp", PyRep::Integer(now_ft)),
             (
-                PyRep::String("timeRemainingMs".into()),
-                PyRep::Real(time_remaining_ms),
+                "damageMaxTimestamp",
+                PyRep::Integer(now_ft.saturating_add(remaining_ft)),
             ),
-            (PyRep::String("dangerLevel".into()), PyRep::Real(1.0)),
+            ("dangerLevel", PyRep::Real(1.0)),
         ])
     } else {
         PyRep::None

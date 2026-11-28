@@ -86,7 +86,7 @@ async fn notify_batch2_fighters_ewar_mutual_wars_strip_and_tracker() {
     assert_eq!((task_args.len(), &task_args[0], &task_args[1], &task_args[4]), (5, &PyRep::Integer(159), &PyRep::String("INSPACE".into()), &PyRep::None));
     assert_eq!(
         find_notif(&launch_notifs, "OnFighterAddedToController"),
-        &[PyRep::Integer(fighter_ball_id), PyRep::Integer(23_057), PyRep::Integer(159), PyRep::Integer(6), PyRep::List(vec![])]
+        &[PyRep::Integer(fighter_ball_id), PyRep::Integer(23_057), PyRep::Integer(159), PyRep::Integer(6), PyRep::Dict(vec![])]
     );
 
     // 4. Ability slot activate (unit + point-targeted bomb) & deactivate

@@ -183,13 +183,23 @@ async fn test_space_progression_and_queue_notifications() {
     assert_eq!(task_notif.args[1], PyRep::Integer(202));
     assert_eq!(task_notif.args[2], widget_state);
 
-    emit_progression_task_widget_update(&ctx, PILOT_A, 102, 203, PyRep::Integer(7));
+    let completed_widget_state = PyRep::Dict(vec![
+        (PyRep::String("counter_value".into()), PyRep::Integer(7)),
+        (PyRep::String("completed".into()), PyRep::Bool(true)),
+    ]);
+    emit_progression_task_widget_update(
+        &ctx,
+        PILOT_A,
+        102,
+        203,
+        completed_widget_state.clone(),
+    );
     let notifs = ctx.drain_notifications_for_char(PILOT_A);
     assert_eq!(notifs.len(), 1);
     assert_eq!(notifs[0].event, "OnProgressionTaskWidgetUpdate");
     assert_eq!(notifs[0].args[0], PyRep::Integer(102));
     assert_eq!(notifs[0].args[1], PyRep::Integer(203));
-    assert_eq!(notifs[0].args[2], PyRep::Integer(7));
+    assert_eq!(notifs[0].args[2], completed_widget_state);
 
     // 6. OnRecommendationsChanged
     emit_recommendations_changed(&ctx, PILOT_A);

@@ -32,17 +32,12 @@ pub(crate) const INCOMPLETE_TRAILING_SLOT_DISCRIMINANTS: &[(&str, &[&[&str]])] =
     ("OnSharedBookmarksFolderUpdated", &[]),
 ];
 
-/// Registered notification events whose `sample_payloads()` hold canonical V24 shapes while an
-/// out-of-budget/overlapping `6b-2` emitter still temporarily sends a transitional payload on ONE
-/// documented slot (`Refs #933`). Non-deferred slots remain strictly recursively validated; deleted
-/// (`-> 0`) in Track `6b-2`.
-pub const DEFERRED_6B2_EMITTER_COMPAT_EVENTS: &[&str] = &[
-    "OnDeathzoneStateUpdate",
-    "OnFighterAddedToController",
-    "OnMissionsUpdated",
-    "OnProgressionTaskWidgetUpdate",
-    "OnTaleData",
-];
+/// Deferred Track `6b-2` emitter-compatibility allowlist (`Refs #933`).
+///
+/// All `5` legacy emitters (`OnDeathzoneStateUpdate`, `OnFighterAddedToController`,
+/// `OnMissionsUpdated`, `OnProgressionTaskWidgetUpdate`, `OnTaleData`) have been canonicalized;
+/// permanently pinned at `0` by `notify_registry_tests::deferred_6b2_emitter_compat_allowlist_ratchet`.
+pub const DEFERRED_6B2_EMITTER_COMPAT_EVENTS: &[&str] = &[];
 
 /// Registered events whose `PyRep::Dict` payloads legitimately use dynamic runtime string keys
 /// (e.g., anomaly/signature IDs, localization formatting kwargs, or node-graph blackboard keys)
@@ -64,10 +59,6 @@ pub const DYNAMIC_STRING_MAP_EVENTS: &[&str] = &[
 /// Returns `true` if `event` is on the shrink-only incomplete-sample allowlist.
 pub fn is_incomplete_sample_event(event: &str) -> bool {
     INCOMPLETE_SAMPLE_EVENTS.contains(&event)
-}
-
-fn is_deferred_6b2_compat_event(event: &str) -> bool {
-    DEFERRED_6B2_EMITTER_COMPAT_EVENTS.contains(&event)
 }
 
 fn is_dynamic_string_map_event(event: &str) -> bool {
@@ -778,170 +769,6 @@ fn check_shared_bookmarks_folder_updated(
     Ok(())
 }
 
-fn check_deferred_6b2_compat(
-    event: &str,
-    samples: &[Vec<PyRep>],
-    args: &[PyRep],
-) -> Result<(), String> {
-    let same_len: Vec<&Vec<PyRep>> = samples.iter().filter(|s| s.len() == args.len()).collect();
-    if same_len.is_empty() {
-        return Err(format!(
-            "Notification shape mismatch for deferred compat event '{event}': unexpected arg count {}; actual={}",
-            args.len(),
-            summarize_args_shape(args)
-        ));
-    }
-    match event {
-        "OnFighterAddedToController" => {
-            for idx in 0..4 {
-                if !same_len.iter().any(|s| {
-                    match_pyrep_recursive(event, &args[idx], &s[idx], &format!("arg[{idx}]"), 0)
-                        .is_ok()
-                }) {
-                    return Err(format!(
-                        "Notification shape mismatch for deferred compat event '{event}' at arg[{idx}]: got {}, expected {}",
-                        summarize_pyrep_shape(&args[idx]),
-                        summarize_pyrep_shape(&same_len[0][idx])
-                    ));
-                }
-            }
-            if matches!(&args[4], PyRep::List(items) if items.is_empty())
-                || same_len
-                    .iter()
-                    .any(|s| match_pyrep_recursive(event, &args[4], &s[4], "arg[4]", 0).is_ok())
-            {
-                return Ok(());
-            }
-            Err(format!(
-                "Notification shape mismatch for deferred compat event '{event}' at arg[4]: expected Dict or transitional empty List, got {}",
-                summarize_pyrep_shape(&args[4])
-            ))
-        }
-        "OnDeathzoneStateUpdate" => {
-            for idx in 0..2 {
-                match_pyrep_recursive(
-                    event,
-                    &args[idx],
-                    &same_len[0][idx],
-                    &format!("arg[{idx}]"),
-                    0,
-                )?;
-            }
-            let legacy_dict = PyRep::Dict(vec![
-                (PyRep::String("timeRemainingMs".into()), PyRep::Real(15_000.0)),
-                (PyRep::String("dangerLevel".into()), PyRep::Real(1.0)),
-            ]);
-            if same_len
-                .iter()
-                .any(|s| match_pyrep_recursive(event, &args[2], &s[2], "arg[2]", 0).is_ok())
-                || match_pyrep_recursive(event, &args[2], &legacy_dict, "arg[2]", 0).is_ok()
-            {
-                return Ok(());
-            }
-            Err(format!(
-                "Notification shape mismatch for deferred compat event '{event}' at arg[2]: expected None, Deathzone KeyVal, or legacy abyssal Dict, got {}",
-                summarize_pyrep_shape(&args[2])
-            ))
-        }
-        "OnTaleData" => {
-            match_pyrep_recursive(event, &args[0], &same_len[0][0], "arg[0]", 0)?;
-            let PyRep::Dict(entries) = &args[1] else {
-                return Err(format!(
-                    "Notification shape mismatch for deferred compat event '{event}' at arg[1]: expected Dict, got {}",
-                    summarize_pyrep_shape(&args[1])
-                ));
-            };
-            let canonical_val = match &same_len[0][1] {
-                PyRep::Dict(pairs) => pairs.first().map(|(_, v)| v.clone()),
-                _ => None,
-            };
-            for (idx, (k, v)) in entries.iter().enumerate() {
-                match_pyrep_recursive(
-                    event,
-                    k,
-                    &PyRep::Integer(701),
-                    &format!("arg[1][key#{idx}]"),
-                    1,
-                )?;
-                let dict_ok = canonical_val.as_ref().is_some_and(|cv| {
-                    match_pyrep_recursive(event, v, cv, &format!("arg[1][val#{idx}]"), 1).is_ok()
-                });
-                let legacy_kv_ok = matches!(
-                    v,
-                    PyRep::KeyVal(kv) if matches!(kv.get("taleID"), Some(PyRep::Integer(_)))
-                );
-                if !dict_ok && !legacy_kv_ok {
-                    return Err(format!(
-                        "Notification shape mismatch for deferred compat event '{event}' at arg[1][val#{idx}]: expected incursion Dict or transitional tale KeyVal with integer taleID, got {}",
-                        summarize_pyrep_shape(v)
-                    ));
-                }
-            }
-            Ok(())
-        }
-        "OnMissionsUpdated" => {
-            let PyRep::List(entries) = &args[0] else {
-                return Err(format!(
-                    "Notification shape mismatch for deferred compat event '{event}' at arg[0]: expected List, got {}",
-                    summarize_pyrep_shape(&args[0])
-                ));
-            };
-            let canonical_dict = match &same_len[0][0] {
-                PyRep::List(items) => items.first().cloned(),
-                _ => None,
-            };
-            let legacy_kv = canonical_dict.as_ref().and_then(|d| match d {
-                PyRep::Dict(pairs) => Some(PyRep::KeyVal(
-                    pairs
-                        .iter()
-                        .filter_map(|(k, v)| k.as_str().map(|ks| (ks.to_string(), v.clone())))
-                        .collect(),
-                )),
-                _ => None,
-            });
-            for (idx, item) in entries.iter().enumerate() {
-                let path = format!("arg[0][{idx}]");
-                let dict_ok = canonical_dict
-                    .as_ref()
-                    .is_some_and(|cd| match_pyrep_recursive(event, item, cd, &path, 1).is_ok());
-                let kv_ok = legacy_kv
-                    .as_ref()
-                    .is_some_and(|lk| match_pyrep_recursive(event, item, lk, &path, 1).is_ok());
-                if !dict_ok && !kv_ok {
-                    return Err(format!(
-                        "Notification shape mismatch for deferred compat event '{event}' at {path}: expected mission Dict or transitional mission KeyVal, got {}",
-                        summarize_pyrep_shape(item)
-                    ));
-                }
-            }
-            Ok(())
-        }
-        "OnProgressionTaskWidgetUpdate" => {
-            for idx in 0..2 {
-                match_pyrep_recursive(
-                    event,
-                    &args[idx],
-                    &same_len[0][idx],
-                    &format!("arg[{idx}]"),
-                    0,
-                )?;
-            }
-            if matches!(args[2], PyRep::Integer(_) | PyRep::String(_))
-                || same_len
-                    .iter()
-                    .any(|s| match_pyrep_recursive(event, &args[2], &s[2], "arg[2]", 0).is_ok())
-            {
-                return Ok(());
-            }
-            Err(format!(
-                "Notification shape mismatch for deferred compat event '{event}' at arg[2]: expected widget_state Dict or transitional Integer/String, got {}",
-                summarize_pyrep_shape(&args[2])
-            ))
-        }
-        _ => unreachable!("unhandled deferred compat event '{event}'"),
-    }
-}
-
 fn check_incomplete_allowlist_top_level(
     event: &str,
     samples: &[Vec<PyRep>],
@@ -1092,9 +919,6 @@ pub fn check_event_shape_against_samples(
     }
     if is_incomplete_sample_event(event) {
         return check_incomplete_allowlist_top_level(event, samples, args);
-    }
-    if is_deferred_6b2_compat_event(event) {
-        return check_deferred_6b2_compat(event, samples, args);
     }
 
     let same_len: Vec<(usize, &Vec<PyRep>)> = samples
@@ -1876,44 +1700,44 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing entry {name}"))
         };
 
-        // 1. OnFighterAddedToController (BF-01): canonical populated/empty Dict & transitional empty List pass; non-empty List & bad Dict fail.
+        // 1. OnFighterAddedToController (BF-01): canonical populated/empty Dict pass; retired empty/non-empty List & bad Dict fail.
         let fighter = entry_for("OnFighterAddedToController");
         let canonical_fighter = &(fighter.sample_payloads)()[0];
         assert!(check_notification_shape(fighter, canonical_fighter).is_ok());
         assert!(check_notification_shape(fighter, &[PyRep::Integer(1), PyRep::Integer(23055), PyRep::Integer(159), PyRep::Integer(9), PyRep::Dict(Vec::new())]).is_ok());
-        assert!(check_notification_shape(fighter, &[PyRep::Integer(1), PyRep::Integer(23055), PyRep::Integer(159), PyRep::Integer(9), PyRep::List(Vec::new())]).is_ok());
+        assert!(check_notification_shape(fighter, &[PyRep::Integer(1), PyRep::Integer(23055), PyRep::Integer(159), PyRep::Integer(9), PyRep::List(Vec::new())]).is_err());
         assert!(check_notification_shape(fighter, &[PyRep::Integer(1), PyRep::Integer(23055), PyRep::Integer(159), PyRep::Integer(9), PyRep::List(vec![PyRep::String("garbage".into())])]).is_err());
         assert!(check_notification_shape(fighter, &[PyRep::Integer(1), PyRep::Integer(23055), PyRep::Integer(159), PyRep::Integer(9), PyRep::Dict(vec![(PyRep::String("bad".into()), PyRep::Integer(1))])]).is_err());
 
-        // 2. OnDeathzoneStateUpdate: None, KeyVal, & legacy abyssal Dict pass; List fails.
+        // 2. OnDeathzoneStateUpdate: None & KeyVal pass; retired legacy abyssal Dict & List fail.
         let dz = entry_for("OnDeathzoneStateUpdate");
         for sample in (dz.sample_payloads)() {
             assert!(check_notification_shape(dz, &sample).is_ok());
         }
-        assert!(check_notification_shape(dz, &[PyRep::Integer(32_000_001), PyRep::Integer(1), PyRep::Dict(vec![(PyRep::String("timeRemainingMs".into()), PyRep::Real(1_000.0)), (PyRep::String("dangerLevel".into()), PyRep::Real(1.0))])]).is_ok());
+        assert!(check_notification_shape(dz, &[PyRep::Integer(32_000_001), PyRep::Integer(1), PyRep::Dict(vec![(PyRep::String("timeRemainingMs".into()), PyRep::Real(1_000.0)), (PyRep::String("dangerLevel".into()), PyRep::Real(1.0))])]).is_err());
         assert!(check_notification_shape(dz, &[PyRep::Integer(32_000_001), PyRep::Integer(1), PyRep::List(Vec::new())]).is_err());
 
-        // 3. OnTaleData: canonical nested Dict & transitional KeyVal({taleID: Int}) pass; wrong KeyVal & scalar fail.
+        // 3. OnTaleData: canonical nested Dict passes; retired KeyVal({taleID: Int}), wrong KeyVal & scalar fail.
         let tale = entry_for("OnTaleData");
         assert!(check_notification_shape(tale, &(tale.sample_payloads)()[0]).is_ok());
-        assert!(check_notification_shape(tale, &[PyRep::Integer(30_000_142), PyRep::Dict(vec![(PyRep::Integer(701), PyRep::keyval([("taleID", PyRep::Integer(701))]))])]).is_ok());
+        assert!(check_notification_shape(tale, &[PyRep::Integer(30_000_142), PyRep::Dict(vec![(PyRep::Integer(701), PyRep::keyval([("taleID", PyRep::Integer(701))]))])]).is_err());
         assert!(check_notification_shape(tale, &[PyRep::Integer(30_000_142), PyRep::Dict(vec![(PyRep::Integer(701), PyRep::keyval([("wrong", PyRep::Integer(701))]))])]).is_err());
 
-        // 4. OnMissionsUpdated: canonical Dict & transitional KeyVal pass; unexpected KeyVal field & String fail.
+        // 4. OnMissionsUpdated: canonical Dict passes; retired legacy KeyVal & String fail.
         let missions = entry_for("OnMissionsUpdated");
         let canonical_mission_sample = (missions.sample_payloads)();
         assert!(check_notification_shape(missions, &canonical_mission_sample[0]).is_ok());
         let PyRep::List(ref items) = canonical_mission_sample[0][0] else { panic!("expected List") };
         let PyRep::Dict(ref pairs) = items[0] else { panic!("expected Dict") };
         let legacy_kv = PyRep::KeyVal(pairs.iter().filter_map(|(k, v)| k.as_str().map(|ks| (ks.to_string(), v.clone()))).collect());
-        assert!(check_notification_shape(missions, &[PyRep::List(vec![legacy_kv])]).is_ok());
+        assert!(check_notification_shape(missions, &[PyRep::List(vec![legacy_kv])]).is_err());
         assert!(check_notification_shape(missions, &[PyRep::List(vec![PyRep::String("bad".into())])]).is_err());
 
-        // 5. OnProgressionTaskWidgetUpdate: canonical Dict & transitional Integer/String pass; List fails.
+        // 5. OnProgressionTaskWidgetUpdate: canonical Dict passes; retired Integer/String & List fail.
         let prog = entry_for("OnProgressionTaskWidgetUpdate");
         assert!(check_notification_shape(prog, &(prog.sample_payloads)()[0]).is_ok());
-        assert!(check_notification_shape(prog, &[PyRep::Integer(9), PyRep::Integer(1), PyRep::Integer(5)]).is_ok());
-        assert!(check_notification_shape(prog, &[PyRep::Integer(9), PyRep::Integer(1), PyRep::String("done".into())]).is_ok());
+        assert!(check_notification_shape(prog, &[PyRep::Integer(9), PyRep::Integer(1), PyRep::Integer(5)]).is_err());
+        assert!(check_notification_shape(prog, &[PyRep::Integer(9), PyRep::Integer(1), PyRep::String("done".into())]).is_err());
         assert!(check_notification_shape(prog, &[PyRep::Integer(9), PyRep::Integer(1), PyRep::List(Vec::new())]).is_err());
     }
 }

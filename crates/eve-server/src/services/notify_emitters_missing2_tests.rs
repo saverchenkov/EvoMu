@@ -57,7 +57,11 @@ fn emit_offer_received_default_and_custom_payloads() {
 fn emit_progression_recommendations_brain_conversation_and_service_mapping() {
     let (ctx, char_id) = make_online_ctx();
 
-    emit_progression_task_widget_update(&ctx, char_id, 10, 20, PyRep::String("active".into()));
+    let widget_state = PyRep::Dict(vec![
+        (PyRep::String("counter_value".into()), PyRep::Integer(1)),
+        (PyRep::String("completed".into()), PyRep::Bool(false)),
+    ]);
+    emit_progression_task_widget_update(&ctx, char_id, 10, 20, widget_state.clone());
     emit_recommendations_changed(&ctx, char_id);
     emit_server_brain_updated(&ctx, char_id, 7);
     emit_start_conversation(&ctx, char_id, 3001, true);
@@ -85,11 +89,7 @@ fn emit_progression_recommendations_brain_conversation_and_service_mapping() {
     assert_eq!(drained[0].event, "OnProgressionTaskWidgetUpdate");
     assert_eq!(
         drained[0].args,
-        vec![
-            PyRep::Integer(10),
-            PyRep::Integer(20),
-            PyRep::String("active".into())
-        ]
+        vec![PyRep::Integer(10), PyRep::Integer(20), widget_state]
     );
 
     assert_eq!(drained[1].event, "OnRecommendationsChanged");

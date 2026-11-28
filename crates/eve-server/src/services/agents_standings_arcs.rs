@@ -2551,16 +2551,37 @@ pub(crate) fn handle_mission_tracker_list(
                             .sum::<i32>()
                             >= req_q
                     });
-                PyRep::keyval([
-                    ("missionID", PyRep::Integer(m.template_id as i64)),
-                    ("agentID", PyRep::Integer(m.agent_id)),
-                    ("solarSystemID", PyRep::Integer(m.solar_system_id as i64)),
-                    ("state", PyRep::String(m.state.as_str().to_owned())),
-                    ("currentRoomID", PyRep::Integer(m.current_room_id as i64)),
-                    ("npcsRemaining", PyRep::Integer(m.npcs_remaining() as i64)),
-                    ("objectivesCompleted", PyRep::Bool(obj_completed)),
+                PyRep::Dict(vec![
                     (
-                        "info",
+                        PyRep::String("missionID".into()),
+                        PyRep::Integer(m.template_id as i64),
+                    ),
+                    (
+                        PyRep::String("agentID".into()),
+                        PyRep::Integer(m.agent_id),
+                    ),
+                    (
+                        PyRep::String("solarSystemID".into()),
+                        PyRep::Integer(m.solar_system_id as i64),
+                    ),
+                    (
+                        PyRep::String("state".into()),
+                        PyRep::String(m.state.as_str().to_owned()),
+                    ),
+                    (
+                        PyRep::String("currentRoomID".into()),
+                        PyRep::Integer(m.current_room_id as i64),
+                    ),
+                    (
+                        PyRep::String("npcsRemaining".into()),
+                        PyRep::Integer(m.npcs_remaining() as i64),
+                    ),
+                    (
+                        PyRep::String("objectivesCompleted".into()),
+                        PyRep::Bool(obj_completed),
+                    ),
+                    (
+                        PyRep::String("info".into()),
                         PyRep::String(format!(
                             "Mission {} for agent {}",
                             m.template_id, m.agent_id
