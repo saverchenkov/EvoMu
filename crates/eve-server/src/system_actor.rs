@@ -2666,6 +2666,27 @@ impl SystemRegistry {
         out
     }
 
+    pub(crate) fn record_handle_sim_time_monotonic(
+        &self,
+        solar_system_id: SolarSystemId,
+        handle: &SystemHandle,
+    ) {
+        if solar_system_id == 0 {
+            return;
+        }
+        let sim_s = handle.sim_elapsed_secs();
+        if sim_s.is_finite() && sim_s > 0.0 {
+            let mut guard = self
+                .persisted_system_sim_times_s
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .entry(solar_system_id)
+                .and_modify(|prev| *prev = prev.max(sim_s))
+                .or_insert(sim_s);
+        }
+    }
+
     pub fn set_persisted_system_sim_time_s(&self, sys_id: SolarSystemId, sim_s: f64) {
         let clean_s = if sim_s.is_finite() && sim_s > 0.0 {
             sim_s

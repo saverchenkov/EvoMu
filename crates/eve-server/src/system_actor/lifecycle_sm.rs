@@ -1195,6 +1195,7 @@ impl SystemRegistry {
             .await
             .is_ok();
         let post_unlock_cleanup = cleanup.handle.take().map(|handle| {
+            self.record_handle_sim_time_monotonic(solar_system_id, &handle);
             self.clear_db_ballpark_for_handle(solar_system_id, &handle);
             let post_unlock_actions = Arc::clone(&handle.post_unlock_actions);
             let fallback = Arc::clone(&handle.post_unlock_fallback);
@@ -1441,6 +1442,7 @@ impl SystemRegistry {
             .slot_for(solar_system_id)
             .begin_stopping(dead_gen);
         persist_gate.inner.lock().unwrap_or_else(|e| e.into_inner()).phase = CooldownGatePhase::Stopping;
+        self.record_handle_sim_time_monotonic(solar_system_id, &handle);
         guard.insert(solar_system_id, SystemLifecycleSlot::Stopping { generation: dead_gen, gate: Arc::clone(&gate) });
         drop(guard);
         self.reclaim_dead_live_stopping_slot(solar_system_id, dead_gen, handle, &gate);
@@ -1836,6 +1838,7 @@ impl SystemRegistry {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .phase = CooldownGatePhase::Stopping;
+        self.record_handle_sim_time_monotonic(solar_system_id, &handle);
         guard.insert(
             solar_system_id,
             SystemLifecycleSlot::Stopping {

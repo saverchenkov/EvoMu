@@ -714,6 +714,7 @@ async fn wubble_debuff_clears_on_take_ball_dock_jump_and_combat_destruction() {
     let ship_killed = 1_910_103_i64;
     let ship_cleared = 1_910_104_i64;
     let orphan_absent = 1_910_105_i64;
+    let ship_zero_cycle = 1_910_106_i64;
     let station_id = 60_003_760_i64;
 
     let spawn_ship = |ship_id: i64, pos: glam::DVec3| Ball {
@@ -729,6 +730,10 @@ async fn wubble_debuff_clears_on_take_ball_dock_jump_and_combat_destruction() {
         mode: MovementMode::Stop,
     };
     let live_cs = CombatState {
+        base_max_velocity: Some(300.0),
+        base_mass: Some(1_000_000.0),
+        base_inertia: Some(1.0),
+        base_signature_radius: Some(50.0),
         shield_hp: 100.0,
         armor_hp: 100.0,
         structure_hp: 100.0,
@@ -739,10 +744,29 @@ async fn wubble_debuff_clears_on_take_ball_dock_jump_and_combat_destruction() {
         (ship_take_jump, glam::DVec3::new(1_000.0, 0.0, 0.0)),
         (ship_killed, glam::DVec3::new(2_000.0, 0.0, 0.0)),
         (ship_cleared, glam::DVec3::new(3_000.0, 0.0, 0.0)),
+        (ship_zero_cycle, glam::DVec3::new(4_000.0, 0.0, 0.0)),
     ] {
         sys.spawn_ball_with_meta(spawn_ship(sid, pos), live_cs.clone(), SlimItemMeta::default())
             .await
             .expect("spawn test ship");
+    }
+
+    // Active MWD cycle on `ship_take_jump` (+500% -> 6.0x) and active cycle on `ship_cleared`
+    // (to exercise spawn_ball_with_combat reconcile when `ship_zero_cycle` has zero own cycles).
+    for (sid, mid, boost) in [
+        (ship_take_jump, 9_900_001_i64, 5.0),
+        (ship_cleared, 9_900_002_i64, 1.0),
+    ] {
+        sys.add_module_cycle(crate::system_actor::ActiveModuleCycle {
+            ship_id: sid,
+            module_id: mid,
+            duration_s: 10.0,
+            repeat: 1,
+            speed_boost_factor: boost,
+            ..Default::default()
+        })
+        .await
+        .expect("add active propulsion cycle");
     }
 
     let debuff = crate::services::tactical_modules::ActiveWubbleDebuff {
@@ -755,6 +779,7 @@ async fn wubble_debuff_clears_on_take_ball_dock_jump_and_combat_destruction() {
         ship_killed,
         ship_cleared,
         orphan_absent,
+        ship_zero_cycle,
     ] {
         sys.insert_active_wubble_debuff_sync(sid, debuff)
             .expect("seed active wubble debuff");
@@ -776,13 +801,26 @@ async fn wubble_debuff_clears_on_take_ball_dock_jump_and_combat_destruction() {
         .await
     );
 
-    // 2. Production stargate jump (`take_ball_preserving_db` -> SystemCommand::TakeBall) +
-    //    `RestoreBallIfAbsent` rollback preserves debuff only while absent.
+    // 2a. Production stargate jump (`take_ball_preserving_db`) with own active MWD cycle:
+    //     snapshot preserves webbed multiplier (`0.70`), and `RestoreBallIfAbsent` restores MWD + web
+    //     kinematics (`300 * 6.0 * 0.70 = 1260.0`) plus `SetMaxSpeed`.
     let taken_jump = sys
         .take_ball_preserving_db(ship_take_jump)
         .await
         .expect("take_ball_preserving_db must return TakenBall");
     assert!(taken_jump.active_wubble_debuff.is_some());
+    assert!(
+        (taken_jump
+            .combat_state
+            .as_ref()
+            .expect("taken combat state")
+            .web_velocity_multiplier
+            - 0.70)
+            .abs()
+            < 1e-6
+    );
+    assert!((taken_jump.ball.max_velocity - 210.0).abs() < 1e-3);
+    assert_eq!(taken_jump.removed_own_cycles.len(), 1);
     assert!(ctx.systems.active_wubble_debuff_for_ship(ship_take_jump).is_none());
     assert!(!sys.view().tactical.active_wubble_debuffs.contains_key(&ship_take_jump));
     assert!(
@@ -792,17 +830,77 @@ async fn wubble_debuff_clears_on_take_ball_dock_jump_and_combat_destruction() {
         .await
     );
 
-    // Rollback via `restore_ball_if_absent` restores the captured wubble debuff cleanly.
+    sys.test_with_ballpark_mut_async(|bp| bp.pending_events.clear())
+        .await;
     sys.restore_ball_if_absent(taken_jump.clone())
         .await
         .expect("restore_ball_if_absent must restore ship");
     assert!(ctx.systems.active_wubble_debuff_for_ship(ship_take_jump).is_some());
-    assert!(
-        sys.test_with_ballpark_async(move |bp| {
-            bp.active_wubble_multipliers.contains_key(&ship_take_jump)
+    let (restored_wubble_mult, restored_web_cs, restored_max_v, set_speed_count) = sys
+        .test_with_ballpark_async(move |bp| {
+            let wm = bp.active_wubble_multipliers.get(&ship_take_jump).copied();
+            let cs_web = bp.combat_states[&ship_take_jump].web_velocity_multiplier;
+            let max_v = bp.balls[&ship_take_jump].max_velocity;
+            let set_speed = bp
+                .pending_events
+                .iter()
+                .filter(|ev| {
+                    matches!(
+                        ev,
+                        eve_destiny::DestinyEvent::SetMaxSpeed { ball_id, max_speed }
+                            if *ball_id == ship_take_jump && (*max_speed - 1260.0).abs() < 1e-3
+                    )
+                })
+                .count();
+            (wm, cs_web, max_v, set_speed)
         })
+        .await;
+    assert_eq!(restored_wubble_mult, Some(0.70));
+    assert!((restored_web_cs - 0.70).abs() < 1e-6);
+    assert!((restored_max_v - 1260.0).abs() < 1e-3);
+    assert_eq!(set_speed_count, 1, "rollback must emit SetMaxSpeed once for restored webbed MWD speed");
+
+    // 2b. Zero own cycles on taken ship while another ship (`ship_cleared`) has active cycles:
+    //     `RestoreBallIfAbsent` keeps `web_velocity_multiplier = 0.70` and `max_velocity = 210.0`
+    //     both for intact snapshots and drifted unwebbed snapshots.
+    let mut taken_zero = sys
+        .take_ball_preserving_db(ship_zero_cycle)
         .await
-    );
+        .expect("take_ball_preserving_db zero-cycle ship");
+    assert!(taken_zero.removed_own_cycles.is_empty());
+    taken_zero.ball.max_velocity = 300.0;
+    taken_zero
+        .combat_state
+        .as_mut()
+        .expect("cs")
+        .web_velocity_multiplier = 1.0;
+    sys.test_with_ballpark_mut_async(|bp| bp.pending_events.clear())
+        .await;
+    sys.restore_ball_if_absent(taken_zero)
+        .await
+        .expect("restore_ball_if_absent zero-cycle ship");
+    let (zero_web, zero_max_v, zero_set_speed) = sys
+        .test_with_ballpark_async(move |bp| {
+            let cs_web = bp.combat_states[&ship_zero_cycle].web_velocity_multiplier;
+            let max_v = bp.balls[&ship_zero_cycle].max_velocity;
+            let set_speed = bp
+                .pending_events
+                .iter()
+                .filter(|ev| {
+                    matches!(
+                        ev,
+                        eve_destiny::DestinyEvent::SetMaxSpeed { ball_id, max_speed }
+                            if *ball_id == ship_zero_cycle && (*max_speed - 210.0).abs() < 1e-3
+                    )
+                })
+                .count();
+            (cs_web, max_v, set_speed)
+        })
+        .await;
+    assert!((zero_web - 0.70).abs() < 1e-6);
+    assert!((zero_max_v - 210.0).abs() < 1e-3);
+    assert_eq!(zero_set_speed, 1);
+
     // Finalize jump out: subsequent stale `restore_ball_if_absent` on already-present ship must not resurrect debuff.
     let taken_jump2 = sys
         .take_ball_preserving_db(ship_take_jump)
@@ -879,6 +977,116 @@ async fn wubble_debuff_clears_on_take_ball_dock_jump_and_combat_destruction() {
         .await
         .expect("clear tactical runtime");
     assert!(sys.view().tactical.is_empty());
+    assert!(
+        sys.test_with_ballpark_async(|bp| bp.active_wubble_multipliers.is_empty())
+            .await
+    );
+}
+
+#[tokio::test]
+async fn step_manual_hazard_kill_clears_tactical_wubble_debuffs_and_probes() {
+    let ctx = test_ctx_with_custom(|sde| {
+        sde.type_lists.remove(&573);
+        sde.types.insert(
+            23,
+            custom_inv_type(sde, 23, 12, 2, 0.0, "Cargo Container", &[]),
+        );
+    });
+    let zarzakh = 30_100_000_u32;
+    let sys = ctx.systems.get_or_spawn(zarzakh);
+    let ship_hazard = 1_920_001_i64;
+    let probe_hazard = 1_920_002_i64;
+    let launcher_mod_id = 1_920_003_i64;
+    let far_pos = glam::DVec3::new(100_000_000.0, 0.0, 0.0);
+    let fragile_cs = CombatState {
+        max_structure_hp: 100.0,
+        structure_hp: 100.0,
+        ..Default::default()
+    };
+
+    for (bid, tid) in [(ship_hazard, 587_u32), (probe_hazard, 23_u32)] {
+        sys.spawn_ball_with_meta(
+            Ball {
+                id: bid,
+                type_id: tid,
+                position: far_pos,
+                velocity: glam::DVec3::ZERO,
+                max_velocity: 300.0,
+                inertia: 1.0,
+                mass: 1_000_000.0,
+                radius: 50.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            fragile_cs.clone(),
+            SlimItemMeta::default(),
+        )
+        .await
+        .expect("spawn hazard ball");
+    }
+
+    sys.insert_active_wubble_debuff_sync(
+        ship_hazard,
+        crate::services::tactical_modules::ActiveWubbleDebuff {
+            remaining_s: 20.0,
+            velocity_multiplier: 0.70,
+        },
+    )
+    .expect("seed ship hazard debuff");
+    sys.record_interdiction_probe_launch(
+        launcher_mod_id,
+        LauncherFireStamp {
+            fired_unix: 10,
+            fired_tick: 0,
+            fired_sim_s: 0.0,
+        },
+        ActiveInterdictionProbe {
+            probe_id: probe_hazard,
+            probe_type_id: 22_778,
+            solar_system_id: zarzakh,
+            remaining_s: 60.0,
+            is_wubble: true,
+        },
+        Some(crate::services::tactical_modules::PendingWubbleProbe {
+            probe_id: probe_hazard,
+            solar_system_id: zarzakh,
+            position: far_pos,
+            radius_m: 15_000.0,
+            remaining_arming_s: 10.0,
+            duration_s: 15.0,
+            velocity_multiplier: 0.70,
+            detonated: false,
+        }),
+    )
+    .await
+    .expect("seed active and pending probe tracking");
+
+    sys.test_with_ballpark_mut_async(move |bp| {
+        for bid in [ship_hazard, probe_hazard] {
+            bp.zarzakh_tracking.insert(
+                bid,
+                eve_destiny::ZarzakhExposureState {
+                    next_damage_tick: 1,
+                    ticks_applied: 2_000,
+                    last_seen_tick: 0,
+                    ui_state: 2,
+                },
+            );
+        }
+    })
+    .await;
+
+    sys.step_manual(1.0)
+        .await
+        .expect("step_manual must execute Zarzakh hazard kill cleanly");
+
+    let view = sys.view();
+    assert!(!view.balls.contains_key(&ship_hazard));
+    assert!(!view.balls.contains_key(&probe_hazard));
+    assert!(ctx.systems.active_wubble_debuff_for_ship(ship_hazard).is_none());
+    assert!(view.tactical.active_wubble_debuffs.is_empty());
+    assert!(view.tactical.active_interdiction_probes.is_empty());
+    assert!(view.tactical.pending_wubble_probes.is_empty());
     assert!(
         sys.test_with_ballpark_async(|bp| bp.active_wubble_multipliers.is_empty())
             .await

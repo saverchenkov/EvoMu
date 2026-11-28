@@ -1519,3 +1519,246 @@ async fn external_active_modules_try_remove_ball_under_leaf_lock_no_rank_inversi
     assert!(!h.is_module_active_sync(ship_id, ext_mod_id));
     assert!(!h.active_module_ships.read().unwrap().contains(&ship_id));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn npc_ai_combat_destruction_clears_tactical_wubble_debuffs_and_probe_tracking() {
+    let sys_id = 30_000_142_u32;
+    let sde = Arc::new(SdeRegistry::with_canonical_seed());
+    let db = Arc::new(eve_db::WorldRepository::with_demo_seed());
+    let reg = Arc::new(SystemRegistry::with_sde_and_db(Arc::clone(&sde), db));
+    let h = reg.get_or_spawn(sys_id);
+
+    let npc_id = 97_100_000_i64;
+    let target_step = 97_100_001_i64;
+    let target_ext = 97_100_002_i64;
+    let cs = CombatState {
+        shield_hp: 0.0,
+        armor_hp: 0.0,
+        max_structure_hp: 10.0,
+        structure_hp: 10.0,
+        ..Default::default()
+    };
+    for (bid, pos) in [
+        (npc_id, DVec3::ZERO),
+        (target_step, DVec3::new(1_000.0, 0.0, 0.0)),
+        (target_ext, DVec3::new(2_000.0, 0.0, 0.0)),
+    ] {
+        h.spawn_ball_with_meta(make_ball(bid, 587, pos), cs.clone(), SlimItemMeta::default())
+            .await
+            .unwrap();
+    }
+
+    let debuff = crate::services::tactical_modules::ActiveWubbleDebuff {
+        remaining_s: 20.0,
+        velocity_multiplier: 0.70,
+    };
+    h.insert_active_wubble_debuff_sync(target_step, debuff)
+        .unwrap();
+    h.insert_active_wubble_debuff_sync(target_ext, debuff)
+        .unwrap();
+    h.record_interdiction_probe_launch(
+        97_100_010,
+        crate::services::tactical_module_mechanics::LauncherFireStamp {
+            fired_unix: 10,
+            fired_tick: 0,
+            fired_sim_s: 0.0,
+        },
+        crate::services::tactical_module_mechanics::ActiveInterdictionProbe {
+            probe_id: target_step,
+            probe_type_id: 22_778,
+            solar_system_id: sys_id,
+            remaining_s: 60.0,
+            is_wubble: true,
+        },
+        Some(crate::services::tactical_modules::PendingWubbleProbe {
+            probe_id: target_step,
+            solar_system_id: sys_id,
+            position: DVec3::new(1_000.0, 0.0, 0.0),
+            radius_m: 15_000.0,
+            remaining_arming_s: 10.0,
+            duration_s: 15.0,
+            velocity_multiplier: 0.70,
+            detonated: false,
+        }),
+    )
+    .await
+    .unwrap();
+
+    // 1. `apply_npc_ai_step_effects_sync` lethal kill clears tactical debuffs & probe tracking.
+    let step_out = h
+        .apply_npc_ai_step_effects_sync(
+            Arc::new(crate::rng::MechanicRng::seeded(1)),
+            HashMap::from([(target_step, 40.0)]),
+            Vec::new(),
+            vec![crate::combat::npc_ai::AiDamageAction::Synthetic {
+                attacker_id: npc_id,
+                npc_type_id: 587,
+                target_id: target_step,
+                dmg: eve_destiny::DamageVector::new(1_000.0, 0.0, 0.0, 0.0),
+            }],
+        )
+        .unwrap();
+    assert_eq!(step_out.destroyed_balls.len(), 1);
+    assert!(reg.active_wubble_debuff_for_ship(target_step).is_none());
+    let v1 = h.view();
+    assert!(!v1.tactical.active_wubble_debuffs.contains_key(&target_step));
+    assert!(!v1.tactical.active_interdiction_probes.contains_key(&target_step));
+    assert!(v1.tactical.pending_wubble_probes.is_empty());
+
+    // 2. `execute_extended_npc_attack_sync` lethal kill clears `target_ext` debuffs cleanly.
+    let ext_out = h
+        .execute_extended_npc_attack_sync(ExtendedNpcAttackActorInput {
+            sde: Arc::clone(&sde),
+            mechanic_rng: Arc::new(crate::rng::MechanicRng::seeded(2)),
+            npc: crate::services::combat_crimewatch::ExtendedNpcEntity {
+                ball_id: npc_id,
+                type_id: 587,
+                faction_id: 500_001,
+                archetype: "Drifter".into(),
+                solar_system_id: sys_id,
+                spawn_group_id: 0,
+                target_id: Some(target_ext),
+                aggression_threat: HashMap::new(),
+                threat_table: HashMap::new(),
+                bounty_isk: 0.0,
+                optimal_range: 10_000.0,
+                orbit_range: 5_000.0,
+                damage_vector: eve_destiny::DamageVector::default(),
+                entropic_cycles: 0,
+                drifter_overshield_hp: 0.0,
+                drifter_doomsday_fired: false,
+                web_speed_factor: 0.0,
+                web_range: 0.0,
+                scram_strength: 0,
+                scram_range: 0.0,
+                neut_amount: 0.0,
+                ecm_jammed: false,
+                remote_shield_rep: 0.0,
+                remote_armor_rep: 0.0,
+                remote_rep_range: 0.0,
+                tag_drop_type_id: None,
+                spawn_position: DVec3::ZERO,
+                sleeper_wh_class: 0,
+                custom_cargo_loot: None,
+            },
+            weapon_rt: crate::combat::npc_ai::ExtendedNpcWeaponRuntime {
+                npc_type_id: 587,
+                profile: crate::combat::npc_ai::NpcCombatProfile {
+                    bounty_isk: 0.0,
+                    max_velocity: 300.0,
+                    cruise_velocity: 150.0,
+                    orbit_range: 5_000.0,
+                    engagement_optimal_range: 10_000.0,
+                    total_nominal_dps: 10.0,
+                    nominal_damage_vector: eve_destiny::DamageVector::default(),
+                    turret: None,
+                    missile: None,
+                    is_synthetic_fallback: true,
+                },
+                uses_synthetic_legacy: true,
+                baseline_damage_vector: eve_destiny::DamageVector::default(),
+                baseline_optimal_range: 10_000.0,
+                turret_cooldown_s: 0.0,
+                missile_cooldown_s: 0.0,
+            },
+            target_id: target_ext,
+            target_radius: 45.0,
+            dist: 2_000.0,
+            target_sig_radii: Arc::new(HashMap::new()),
+            is_capital_target: false,
+            sleeper_sentry_can_fire: false,
+            edencom_meta: None,
+            destroyed_in_call: std::collections::HashSet::new(),
+            target_already_scrammed: false,
+        })
+        .unwrap();
+    assert_eq!(ext_out.destroyed_in_tick.len(), 1);
+    assert!(reg.active_wubble_debuff_for_ship(target_ext).is_none());
+    assert!(h.view().tactical.active_wubble_debuffs.is_empty());
+}
+
+#[tokio::test]
+async fn stopping_system_preserves_sim_elapsed_secs_across_stopping_and_cold() {
+    let sys_stopping = 30_000_142_u32;
+    let sys_dead = 30_002_187_u32;
+    let sde = Arc::new(SdeRegistry::with_canonical_seed());
+    let db = Arc::new(eve_db::WorldRepository::with_demo_seed());
+    let reg = Arc::new(SystemRegistry::with_sde_and_db(sde, db));
+
+    let h = reg.get_or_spawn(sys_stopping);
+    h.step_manual(7.5).await.unwrap();
+    assert!((h.sim_elapsed_secs() - 7.5).abs() < 1e-6);
+    drop(h);
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+    let release_rx = std::sync::Mutex::new(Some(release_rx));
+    reg.set_before_stop_finish_hook_for_test(Some(Arc::new(move |sid, _| {
+        if sid == sys_stopping {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release_rx.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+        }
+    })));
+
+    let reg_stop = Arc::clone(&reg);
+    let stop_task = tokio::spawn(async move { reg_stop.stop_system(sys_stopping).await });
+    tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+        .await
+        .unwrap();
+    reg.set_before_stop_finish_hook_for_test(None);
+
+    // While in `Stopping` (Live slot already swapped out), persisted and snapshot sim time stay intact.
+    assert!(
+        (reg.persisted_system_sim_time_s(sys_stopping) - 7.5).abs() < 1e-6,
+        "Stopping window must keep sim_elapsed_secs visible"
+    );
+    let snap_stopping = reg.snapshot_system_sim_times_s();
+    let mid_sim = snap_stopping
+        .iter()
+        .find(|&&(id, _)| id == sys_stopping)
+        .map(|&(_, s)| s);
+    assert!(
+        mid_sim.is_some_and(|s| (s - 7.5).abs() < 1e-6),
+        "snapshot_system_sim_times_s dropped Stopping sim time: {snap_stopping:?}"
+    );
+
+    release_tx.send(()).unwrap();
+    assert!(stop_task.await.unwrap());
+    assert!((reg.persisted_system_sim_time_s(sys_stopping) - 7.5).abs() < 1e-6);
+    assert!(
+        reg.snapshot_system_sim_times_s()
+            .iter()
+            .find(|&&(id, _)| id == sys_stopping)
+            .is_some_and(|&(_, s)| (s - 7.5).abs() < 1e-6)
+    );
+
+    // Dead-live reclaim must also preserve `handle.sim_elapsed_secs()` before dropping `Live`.
+    let h_dead = reg.get_or_spawn(sys_dead);
+    h_dead.step_manual(9.25).await.unwrap();
+    let (sd_tx, sd_rx) = tokio::sync::oneshot::channel();
+    h_dead
+        .cmd_sender()
+        .send(SystemCommand::ShutdownActor { reply: sd_tx })
+        .await
+        .unwrap();
+    let _ = sd_rx.await;
+    drop(h_dead);
+    for _ in 0..100 {
+        if !reg.dead_live_system_handles().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(!reg.dead_live_system_handles().is_empty());
+    reg.replace_persisted_system_sim_times_s(HashMap::from([(sys_stopping, 7.5)]));
+    assert!(reg.try_reclaim_dead_live_slot_to_cold(sys_dead));
+    assert!(
+        (reg.persisted_system_sim_time_s(sys_dead) - 9.25).abs() < 1e-6,
+        "reclaim_dead_live_under_write_lock must preserve atomic handle sim_elapsed_secs"
+    );
+}
