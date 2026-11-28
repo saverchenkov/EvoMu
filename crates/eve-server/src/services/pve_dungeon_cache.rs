@@ -177,6 +177,38 @@ fn instances_reply(sys_id: SolarSystemId, by_dungeon: BTreeMap<u32, Vec<i64>>) -
 
 const SHATTERED_DEBRIS_DUNGEON_ID: u32 = 3790;
 
+fn is_shattered_debris_dungeon(sde: &SdeRegistry, did: u32) -> bool {
+    did == SHATTERED_DEBRIS_DUNGEON_ID
+        || sde
+            .dungeons
+            .get(&did)
+            .is_some_and(|d| d.name.trim().eq_ignore_ascii_case("Shattered Debris Field"))
+}
+
+fn matches_shattered_debris_target(
+    sde: &SdeRegistry,
+    sys_id: SolarSystemId,
+    site_id: &str,
+    site_iid: i64,
+    target_iid: Option<i64>,
+    target_did: Option<u32>,
+) -> bool {
+    if !target_did.is_none_or(|d| is_shattered_debris_dungeon(sde, d)) {
+        return false;
+    }
+    let Some(req_iid) = target_iid else {
+        return target_did.is_some();
+    };
+    if req_iid == site_iid
+        || req_iid == registry_instance_id(site_id)
+        || req_iid == deterministic_mining_instance_id(SHATTERED_DEBRIS_DUNGEON_ID, sys_id)
+    {
+        return true;
+    }
+    crate::services::mining_sites::find_dungeon_id(sde, "Shattered Debris Field")
+        .is_some_and(|sde_did| req_iid == deterministic_mining_instance_id(sde_did, sys_id))
+}
+
 /// Returns `(has_any_shd_record, active_instance_id_opt)` for `SHD-<sys_id>` across
 /// `PveExplorationRegistry` and `snap.cosmic_anomalies` (`#1542` shattered C1-C6 consistency).
 async fn ensure_live_pve_sites_seeded_bridge(
@@ -250,9 +282,14 @@ fn anomaly_instances(ctx: &ServerContext, sys_id: SolarSystemId, kind: &str) -> 
     });
     if kind == "OreAnomaly" {
         if let (_, Some(shd_iid)) = shattered_debris_instance_in_state(ctx, sys_id) {
-            let entry = out.entry(SHATTERED_DEBRIS_DUNGEON_ID).or_default();
-            if entry.is_empty() {
-                entry.push(shd_iid);
+            if !out
+                .iter()
+                .any(|(&did, ids)| is_shattered_debris_dungeon(&ctx.sde, did) && !ids.is_empty())
+            {
+                let entry = out.entry(SHATTERED_DEBRIS_DUNGEON_ID).or_default();
+                if entry.is_empty() {
+                    entry.push(shd_iid);
+                }
             }
         }
     }
@@ -463,26 +500,18 @@ fn ore_anomaly_instances_readonly(
     let (has_shd, active_shd_iid) = shattered_debris_instance_in_state(ctx, sys_id);
     let mut out: BTreeMap<u32, Vec<i64>> = BTreeMap::new();
     for did in deterministic_unseeded_ore_anomaly_dungeons(&ctx.sde, sys_id) {
-        if did == SHATTERED_DEBRIS_DUNGEON_ID {
-            if has_shd {
-                if let Some(iid) = active_shd_iid {
-                    out.entry(did).or_default().push(iid);
-                }
-                continue;
-            }
+        if has_shd && is_shattered_debris_dungeon(&ctx.sde, did) {
+            continue;
         }
         out.entry(did)
             .or_default()
             .push(deterministic_mining_instance_id(did, sys_id));
     }
     if let Some(iid) = active_shd_iid {
+        out.retain(|&did, _| !is_shattered_debris_dungeon(&ctx.sde, did));
         out.entry(SHATTERED_DEBRIS_DUNGEON_ID)
             .or_default()
-            .retain(|&id| id == iid);
-        let entry = out.entry(SHATTERED_DEBRIS_DUNGEON_ID).or_default();
-        if entry.is_empty() {
-            entry.push(iid);
-        }
+            .push(iid);
     }
     out
 }
@@ -632,7 +661,6 @@ fn resolve_warp_target_readonly(
     target_did: Option<u32>,
 ) -> (Option<glam::DVec3>, bool, bool) {
     let mut unscanned_blocked = false;
-    let synth_shd_iid = deterministic_mining_instance_id(SHATTERED_DEBRIS_DUNGEON_ID, sys_id);
     let mut resolved_pos = read_pve_exploration_reg(ctx, |reg| {
         let now = now_sec(reg);
         for s in reg.sites_by_system.get(&sys_id).into_iter().flatten() {
@@ -641,11 +669,17 @@ fn resolve_warp_target_readonly(
             }
             let iid = reg.exploration_site_id(s).as_i64();
             let is_shd_site = s.site_category == "ShatteredDebris"
-                || (s.dungeon_id == SHATTERED_DEBRIS_DUNGEON_ID && s.site_id.starts_with("SHD-"));
+                || (is_shattered_debris_dungeon(&ctx.sde, s.dungeon_id)
+                    && s.site_id.starts_with("SHD-"));
             let matches_shd_alias = is_shd_site
-                && (target_iid == Some(synth_shd_iid)
-                    || target_iid == Some(registry_instance_id(&s.site_id)))
-                && (target_did.is_none() || target_did == Some(SHATTERED_DEBRIS_DUNGEON_ID));
+                && matches_shattered_debris_target(
+                    &ctx.sde,
+                    sys_id,
+                    &s.site_id,
+                    iid,
+                    target_iid,
+                    target_did,
+                );
             if Some(iid) == target_iid
                 || matches_shd_alias
                 || (target_iid.is_none() && Some(s.dungeon_id) == target_did)
@@ -686,13 +720,14 @@ fn resolve_warp_target_readonly(
                     }
                 } else if a.anomaly_id.starts_with("SHD-") {
                     let shd_iid = registry_instance_id(&a.anomaly_id);
-                    let matches_shd = target_iid == Some(shd_iid)
-                        || (target_iid == Some(synth_shd_iid)
-                            && (target_did.is_none()
-                                || target_did == Some(SHATTERED_DEBRIS_DUNGEON_ID)))
-                        || (target_iid.is_none()
-                            && target_did == Some(SHATTERED_DEBRIS_DUNGEON_ID));
-                    if matches_shd {
+                    if matches_shattered_debris_target(
+                        &ctx.sde,
+                        sys_id,
+                        &a.anomaly_id,
+                        shd_iid,
+                        target_iid,
+                        target_did,
+                    ) {
                         return Some(glam::DVec3::from_array(a.position));
                     }
                 }
@@ -1382,13 +1417,15 @@ pub async fn handle(
                     .get(&sys_id)
                     .is_some_and(|list| list.iter().any(|a| a.anomaly_type == ICE_BELT_ANOMALY_TYPE))
             });
+            let (has_shd, _active_shd_iid) = shattered_debris_instance_in_state(ctx, sys_id);
             let shd_hash_iid = registry_instance_id(&format!("SHD-{sys_id}"));
+            let sde_shd_did =
+                crate::services::mining_sites::find_dungeon_id(&ctx.sde, "Shattered Debris Field");
             let matches_target = |did: u32| {
-                let is_shd_sde = ctx
-                    .sde
-                    .dungeons
-                    .get(&did)
-                    .is_some_and(|d| d.name.trim().eq_ignore_ascii_case("Shattered Debris Field"));
+                let is_shd_sde = is_shattered_debris_dungeon(&ctx.sde, did);
+                if is_shd_sde && has_shd {
+                    return false;
+                }
                 let matches_iid = target_iid.is_none_or(|iid| {
                     iid == deterministic_mining_instance_id(did, sys_id)
                         || (is_shd_sde
@@ -1397,11 +1434,14 @@ pub async fn handle(
                                     SHATTERED_DEBRIS_DUNGEON_ID,
                                     sys_id,
                                 )
+                                || sde_shd_did.is_some_and(|sd| {
+                                    iid == deterministic_mining_instance_id(sd, sys_id)
+                                })
                                 || iid == shd_hash_iid))
                 });
                 matches_iid
                     && target_did.is_none_or(|d| {
-                        d == did || (is_shd_sde && d == SHATTERED_DEBRIS_DUNGEON_ID)
+                        d == did || (is_shd_sde && is_shattered_debris_dungeon(&ctx.sde, d))
                     })
             };
             let matches_cold_ore = !mining_seeded

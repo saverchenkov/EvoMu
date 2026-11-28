@@ -1514,21 +1514,74 @@ async fn shattered_c1_c6_debris_field_c13_exclusion_and_cold_read_purity() {
         .dispatch_rpc(&mut shat_sess, "dungeonInstanceCacheMgr", None, "GetOreAnomalyInstances", &[], &kw, None)
         .await
         .expect("live GetOreAnomalyInstances");
-    let has_3790 = |rep: &PyRep| -> Option<i64> {
-        let PyRep::Dict(outer) = rep else { return None };
-        let (_, PyRep::Dict(inner)) = outer.first()? else { return None };
-        for (k, v) in inner {
+    let has_shd_entries = |rep: &PyRep| -> (usize, Option<i64>, Vec<u32>) {
+        let PyRep::Dict(outer) = rep else { return (0, None, Vec::new()) };
+        let Some((_, PyRep::Dict(inner))) = outer.first() else { return (0, None, Vec::new()) };
+        let keys: Vec<u32> = inner.iter().filter_map(|(k, _)| k.as_i64().and_then(|v| u32::try_from(v).ok())).collect();
+        let iid_3790 = inner.iter().find_map(|(k, v)| {
             if k.as_i64() == Some(3790) {
                 if let PyRep::List(ids) = v {
                     return ids.first().and_then(|x| x.as_i64());
                 }
             }
-        }
-        None
+            None
+        });
+        (inner.len(), iid_3790, keys)
     };
-    assert!(has_3790(&live_combat).is_some(), "live shattered C1-C6 must advertise 3790 in combat instances");
-    let ore_3790_iid = has_3790(&live_ore).expect("live shattered C1-C6 must advertise 3790 in ore instances");
+    let (combat_len, combat_3790_iid, _) = has_shd_entries(&live_combat);
+    assert!(combat_len >= 1 && combat_3790_iid.is_some(), "live shattered C1-C6 must advertise 3790 in combat instances");
+    let (ore_len, ore_3790_iid, ore_keys) = has_shd_entries(&live_ore);
+    assert_eq!(ore_len, 1, "live shattered C1-C6 must advertise exactly 1 Shattered Debris Field entry, got {ore_keys:?}");
+    let ore_3790_iid = ore_3790_iid.expect("live shattered C1-C6 must advertise 3790 in ore instances");
+    let sde_shd_did = crate::services::mining_sites::find_dungeon_id(&ctx.sde, "Shattered Debris Field")
+        .expect("SDE Shattered Debris Field dungeon");
+    assert!(!ore_keys.contains(&sde_shd_did), "must not duplicate 3790 and SDE {sde_shd_did} in live GetOreAnomalyInstances");
 
+    // Warping via SDE 5605 (with deterministic synthetic instanceID) must resolve SHD-<sys> cleanly without double-seeding DNG-5605-*.
+    let synth_sde_shd_iid = {
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        for b in format!("DNG-{sde_shd_did}-{shattered_sys}").as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        (h & 0x7fff_ffff_ffff_ffff) as i64
+    };
+    let warp_5605 = ctx
+        .dispatch_rpc(
+            &mut shat_sess,
+            "custom_agency_provider",
+            None,
+            "warp_to_content",
+            &[PyRep::keyval([
+                ("dungeonID", PyRep::Integer(i64::from(sde_shd_did))),
+                ("instanceID", PyRep::Integer(synth_sde_shd_iid)),
+            ])],
+            &kw,
+            None,
+        )
+        .await
+        .expect("live warp_to_content to Shattered Debris Field via SDE 5605 must resolve SHD-<sys>");
+    assert_eq!(warp_5605, PyRep::None);
+    ctx.db.with_snapshot(|snap| {
+        assert!(
+            !snap
+                .cosmic_anomalies
+                .get(&shattered_sys)
+                .is_some_and(|l| l.iter().any(|a| a.anomaly_type == "OreAnomaly")),
+            "warping via SDE 5605 must resolve active SHD-<sys> without triggering duplicate DNG-5605-* seeding"
+        );
+    });
+
+    // Reposition ship back to origin (stopped) so second warp via 3790 also runs end-to-end.
+    shat_h
+        .test_with_ballpark_mut_async(move |bp| {
+            if let Some(b) = bp.balls.get_mut(&shat_ship) {
+                b.position = glam::DVec3::ZERO;
+                b.velocity = glam::DVec3::ZERO;
+                b.mode = eve_destiny::MovementMode::Stop;
+            }
+        })
+        .await;
     let warp_res = ctx
         .dispatch_rpc(
             &mut shat_sess,
@@ -1545,4 +1598,54 @@ async fn shattered_c1_c6_debris_field_c13_exclusion_and_cold_read_purity() {
         .await
         .expect("live warp_to_content to Shattered Debris Field (3790) must succeed");
     assert_eq!(warp_res, PyRep::None);
+
+    // 3. Clearing SHD-<sys> suppresses both 3790 and SDE 5605 re-advertisement and rejects warp with SiteNotFound.
+    shat_h
+        .test_with_ballpark_mut_async(move |bp| {
+            if let Some(b) = bp.balls.get_mut(&shat_ship) {
+                b.position = glam::DVec3::ZERO;
+                b.velocity = glam::DVec3::ZERO;
+                b.mode = eve_destiny::MovementMode::Stop;
+            }
+        })
+        .await;
+    let shd_site_id = format!("SHD-{shattered_sys}");
+    crate::services::pve_exploration::with_pve_exploration_reg(&ctx, |reg| {
+        if let Some(list) = reg.sites_by_system.get_mut(&shattered_sys) {
+            for s in list.iter_mut() {
+                if s.site_category == "ShatteredDebris" || s.site_id == shd_site_id {
+                    s.cleared = true;
+                }
+            }
+        }
+    });
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(list) = snap.cosmic_anomalies.get_mut(&shattered_sys) {
+            for a in list.iter_mut() {
+                if a.anomaly_id == shd_site_id {
+                    a.cleared = true;
+                }
+            }
+        }
+    });
+    let cleared_ore = ctx
+        .dispatch_rpc(&mut shat_sess, "dungeonInstanceCacheMgr", None, "GetOreAnomalyInstances", &[], &kw, None)
+        .await
+        .expect("cleared GetOreAnomalyInstances");
+    assert_eq!(has_shd_entries(&cleared_ore).0, 0, "cleared SHD-<sys> must suppress 3790 and SDE {sde_shd_did}");
+    for cleared_did in [3790_u32, sde_shd_did] {
+        let err = ctx
+            .dispatch_rpc(
+                &mut shat_sess,
+                "custom_agency_provider",
+                None,
+                "warp_to_content",
+                &[PyRep::keyval([("dungeonID", PyRep::Integer(i64::from(cleared_did)))])],
+                &kw,
+                None,
+            )
+            .await
+            .expect_err("cleared SHD-<sys> warp must reject with SiteNotFound");
+        assert_eq!(err.code, "SiteNotFound");
+    }
 }

@@ -401,8 +401,9 @@ async fn test_p7_destiny_binary_stream_undock_movement_and_stargate_jump() {
     let (pkt_type, _stamp, decoded_balls) =
         decode_add_balls(raw_state_bytes).expect("decode_add_balls on SetState");
     assert_eq!(pkt_type, 0);
-    assert!(
-        decoded_balls.len() >= 68,
+    assert_eq!(
+        decoded_balls.len(),
+        68,
         "SetState must include all 67 Jita static balls + 1 player ship ball (got {})",
         decoded_balls.len()
     );
@@ -444,6 +445,7 @@ async fn test_p7_destiny_binary_stream_undock_movement_and_stargate_jump() {
     let PyRep::List(slims) = &state_kv["slims"] else {
         panic!("Expected PyRep::List under SetState['slims']");
     };
+    assert_eq!(slims.len(), 68);
     assert_eq!(slims.len(), decoded_balls.len());
     let find_slim = |target_id: i64| -> &PyRep {
         slims

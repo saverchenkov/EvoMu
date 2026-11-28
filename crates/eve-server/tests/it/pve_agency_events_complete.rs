@@ -229,20 +229,43 @@ async fn test_dungeon_instance_cache_returns_current_per_system_instances() {
     }
     assert_eq!(combat_after[&HEK], expected_hek_after);
 
-    // --- Ore anomalies: SDE-seeded archetype-27 deposits of this system.
+    // --- Ore anomalies: cold cache advertises SDE archetype-27 deposits read-only; live warp materializes DB rows.
+    let ore_cold = instances(&ctx, &mut hek, "GetOreAnomalyInstances").await;
+    assert_eq!(ore_cold.keys().copied().collect::<Vec<_>>(), vec![HEK]);
+    let hek_ore_cold = ore_cold[&HEK].clone();
+    assert!(!hek_ore_cold.is_empty(), "Hek (0.8) advertises a mid high-sec ore anomaly");
+    assert!(
+        expected_anomalies(&ctx, HEK, "OreAnomaly").is_empty(),
+        "cold GetOreAnomalyInstances must stay read-only without DB writes"
+    );
+    let (ore_did, ore_iid) = {
+        let (d, ids) = hek_ore_cold.iter().next().unwrap();
+        (*d, *ids.iter().next().unwrap())
+    };
+    let ore_piece = PyRep::keyval([
+        ("instanceID", PyRep::Integer(ore_iid)),
+        ("dungeonID", PyRep::Integer(i64::from(ore_did))),
+    ]);
+    ctx.dispatch_rpc(
+        &mut hek,
+        "custom_agency_provider",
+        None,
+        "warp_to_content",
+        &[ore_piece],
+        &HashMap::new(),
+        None,
+    )
+    .await
+    .expect("warp_to_content materializes Hek ore anomalies and hidden resource signatures");
     let ore = instances(&ctx, &mut hek, "GetOreAnomalyInstances").await;
     assert_eq!(ore.keys().copied().collect::<Vec<_>>(), vec![HEK]);
     let hek_ore = ore[&HEK].clone();
-    assert!(!hek_ore.is_empty(), "Hek (0.8) seeds a mid high-sec ore anomaly");
+    assert_eq!(hek_ore, hek_ore_cold);
     assert_eq!(hek_ore, expected_anomalies(&ctx, HEK, "OreAnomaly"));
     for did in hek_ore.keys() {
         assert_eq!(archetype(&ctx, *did), Some(ARCHETYPE_ORE_ANOMALY), "ore dungeon {did}");
     }
     // Depleting the deposit (mining sets `cleared`) removes it from the cache.
-    let (ore_did, ore_iid) = {
-        let (d, ids) = hek_ore.iter().next().unwrap();
-        (*d, *ids.iter().next().unwrap())
-    };
     ctx.db.with_mut_snapshot(|snap| {
         for a in snap.cosmic_anomalies.get_mut(&HEK).unwrap() {
             if parse_dng_site_id(&a.anomaly_id) == Some((ore_did, ore_iid)) {
@@ -296,12 +319,36 @@ async fn test_dungeon_instance_cache_returns_current_per_system_instances() {
         (9614, DODIXIE, 760_000_014),
     ] {
         let mut s = in_space(&ctx, sid, sys, ship).await;
+        let ice_cold = instances(&ctx, &mut s, "GetIceBeltInstances").await;
+        assert_eq!(ice_cold.keys().copied().collect::<Vec<_>>(), vec![sys]);
+        let cold_belts = &ice_cold[&sys];
+        assert_eq!(cold_belts.len(), 1, "one deterministic regional ice belt in designated system {sys}: {cold_belts:?}");
+        assert!(
+            expected_anomalies(&ctx, sys, "IceBelt").is_empty(),
+            "cold GetIceBeltInstances in {sys} must stay read-only without DB writes"
+        );
+        let did = *cold_belts.keys().next().unwrap();
+        let cold_iid = *cold_belts[&did].iter().next().unwrap();
+        let ice_piece = PyRep::keyval([
+            ("instanceID", PyRep::Integer(cold_iid)),
+            ("dungeonID", PyRep::Integer(i64::from(did))),
+        ]);
+        ctx.dispatch_rpc(
+            &mut s,
+            "custom_agency_provider",
+            None,
+            "warp_to_content",
+            &[ice_piece],
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .expect("warp_to_content ice belt materializes regional belt");
         let ice = instances(&ctx, &mut s, "GetIceBeltInstances").await;
         assert_eq!(ice.keys().copied().collect::<Vec<_>>(), vec![sys]);
         let belts = &ice[&sys];
-        assert_eq!(belts.len(), 1, "one seeded regional ice belt in designated system {sys}: {belts:?}");
+        assert_eq!(belts, cold_belts);
         assert_eq!(belts, &expected_anomalies(&ctx, sys, "IceBelt"));
-        let did = *belts.keys().next().unwrap();
         assert_eq!(archetype(&ctx, did), Some(ARCHETYPE_ICE_BELT), "ice dungeon {did}");
         let disp = displayed_security(ctx.sde.solar_systems[&sys].security_status);
         let ceilings: Vec<f64> = ctx.sde.dungeon_asteroids[&did]
