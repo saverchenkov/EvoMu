@@ -1115,6 +1115,7 @@ pub enum SystemCommand {
         sim_s: f64,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    #[cfg(test)]
     InsertActiveWubbleDebuff {
         ship_id: i64,
         debuff: crate::services::tactical_modules::ActiveWubbleDebuff,
@@ -1311,6 +1312,8 @@ impl SystemCommand {
                     Self::TestHelperFighterOp { reply, .. } => Some(park_oneshot(reply)),
                     #[cfg(any(test, feature = "testkit"))]
                     Self::TestAccess { reply, .. } => Some(park_oneshot(reply)),
+                    #[cfg(test)]
+                    Self::InsertActiveWubbleDebuff { reply, .. } => Some(park_oneshot(reply)),
                     $(Self::$variant { reply, .. } => Some(park_oneshot(reply)),)*
                 }
             };
@@ -1523,7 +1526,6 @@ impl SystemCommand {
             RecordInterdictionProbeLaunch,
             ClearTacticalRuntime,
             AdvanceSimElapsedSecs,
-            InsertActiveWubbleDebuff,
         )
     }
 }

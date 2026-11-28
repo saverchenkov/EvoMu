@@ -1067,6 +1067,7 @@ fn handle_remaining_actor_command(
                                     db_opt,
                                     tactical,
                                     sim_elapsed_secs,
+                                    module_cooldowns,
                                     pending_notifications_opt,
                                     notify_tx_opt,
                                     weapon_cycle_start_modules,
@@ -1679,8 +1680,12 @@ fn handle_remaining_actor_command(
                                 defer_reply(deferred_replies, reply, Ok(()));
                             }
                             SystemCommand::AdvanceSimElapsedSecs { sim_s, reply } => {
-                                if sim_s.is_finite() && sim_s > *sim_elapsed_secs {
-                                    *sim_elapsed_secs = sim_s;
+                                if advance_sim_elapsed_secs_parts(
+                                    sim_elapsed_secs,
+                                    module_cooldowns,
+                                    tactical,
+                                    sim_s,
+                                ) {
                                     sim_elapsed_secs_bits_actor.store(
                                         (*sim_elapsed_secs).to_bits(),
                                         std::sync::atomic::Ordering::Release,
@@ -1688,6 +1693,7 @@ fn handle_remaining_actor_command(
                                 }
                                 defer_reply(deferred_replies, reply, Ok(()));
                             }
+                            #[cfg(test)]
                             SystemCommand::InsertActiveWubbleDebuff {
                                 ship_id,
                                 debuff,
@@ -1707,6 +1713,50 @@ fn handle_remaining_actor_command(
                                 );
                             }
     false
+}
+
+pub(in crate::system_actor) fn advance_sim_elapsed_secs_parts(
+    sim_elapsed_secs: &mut f64,
+    module_cooldowns: &mut module_cooldowns::ActorModuleCooldownState,
+    tactical: &mut crate::services::tactical_modules::TacticalSystemRuntime,
+    sim_s: f64,
+) -> bool {
+    if !(sim_s.is_finite() && sim_s > *sim_elapsed_secs) {
+        return false;
+    }
+    let delta = sim_s - *sim_elapsed_secs;
+    *sim_elapsed_secs = sim_s;
+    for entry in module_cooldowns.reactivation_cooldowns.values_mut() {
+        if entry.recorded_sys_sim_s.is_finite() {
+            entry.recorded_sys_sim_s += delta;
+        }
+    }
+    for deadline in module_cooldowns.reload_sim_deadlines.values_mut() {
+        if deadline.sim_start_s.is_finite() {
+            deadline.sim_start_s += delta;
+        }
+        if deadline.sim_deadline_s.is_finite() {
+            deadline.sim_deadline_s += delta;
+        }
+    }
+    for stamp in tactical.launcher_last_fire.values_mut() {
+        if stamp.fired_sim_s.is_finite() {
+            stamp.fired_sim_s += delta;
+        }
+    }
+    true
+}
+
+pub(in crate::system_actor) fn advance_sim_elapsed_secs_in_state(
+    actor_st: &mut SystemActorState,
+    sim_s: f64,
+) -> bool {
+    advance_sim_elapsed_secs_parts(
+        &mut actor_st.sim_elapsed_secs,
+        &mut actor_st.module_cooldowns,
+        &mut actor_st.tactical,
+        sim_s,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2637,7 +2687,9 @@ impl SystemRegistry {
         }
         if clean_s > 0.0 {
             if let Some(handle) = self.get_handle(sys_id) {
-                let _ = handle.advance_sim_elapsed_secs_sync(clean_s);
+                if handle.sim_elapsed_secs() < clean_s {
+                    let _ = handle.advance_sim_elapsed_secs_sync(clean_s);
+                }
             }
         }
     }
@@ -2657,36 +2709,9 @@ impl SystemRegistry {
         if !clean.is_empty() {
             for (sys_id, handle) in self.active_system_handles() {
                 if let Some(&sim_s) = clean.get(&sys_id) {
-                    let _ = handle.advance_sim_elapsed_secs_sync(sim_s);
-                }
-            }
-        }
-    }
-
-    pub fn merge_persisted_system_sim_times_s(&self, entries: HashMap<SolarSystemId, f64>) {
-        if entries.is_empty() {
-            return;
-        }
-        let mut merged_live = HashMap::new();
-        {
-            let mut guard = self
-                .persisted_system_sim_times_s
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            for (sys_id, sim_s) in entries {
-                if sim_s.is_finite() && sim_s > 0.0 {
-                    let updated = guard
-                        .entry(sys_id)
-                        .and_modify(|prev| *prev = prev.max(sim_s))
-                        .or_insert(sim_s);
-                    merged_live.insert(sys_id, *updated);
-                }
-            }
-        }
-        if !merged_live.is_empty() {
-            for (sys_id, handle) in self.active_system_handles() {
-                if let Some(&sim_s) = merged_live.get(&sys_id) {
-                    let _ = handle.advance_sim_elapsed_secs_sync(sim_s);
+                    if handle.sim_elapsed_secs() < sim_s {
+                        let _ = handle.advance_sim_elapsed_secs_sync(sim_s);
+                    }
                 }
             }
         }
@@ -2694,7 +2719,9 @@ impl SystemRegistry {
 
     pub fn clear_all_tactical_runtime_sync(&self) {
         for (_, handle) in self.active_system_handles() {
-            let _ = handle.clear_tactical_runtime_sync();
+            if !handle.view().tactical.is_empty() {
+                let _ = handle.clear_tactical_runtime_sync();
+            }
         }
     }
 
@@ -3561,6 +3588,7 @@ impl SystemRegistry {
 
         struct ActorSimTimeExitGuard {
             solar_system_id: SolarSystemId,
+            published_live: Arc<std::sync::atomic::AtomicBool>,
             sim_elapsed_secs_bits: Arc<std::sync::atomic::AtomicU64>,
             persisted_system_sim_times_s: Arc<RankedRwLock<HashMap<SolarSystemId, f64>, RANK_LEAF>>,
             recorded: bool,
@@ -3572,11 +3600,19 @@ impl SystemRegistry {
                     return;
                 }
                 self.recorded = true;
+                if self.solar_system_id == 0
+                    || !self
+                        .published_live
+                        .load(std::sync::atomic::Ordering::Acquire)
+                    || held_lock_ranks().iter().any(|&r| r >= RANK_LEAF)
+                {
+                    return;
+                }
                 let final_sim_s = f64::from_bits(
                     self.sim_elapsed_secs_bits
                         .load(std::sync::atomic::Ordering::Acquire),
                 );
-                if self.solar_system_id != 0 && final_sim_s.is_finite() && final_sim_s > 0.0 {
+                if final_sim_s.is_finite() && final_sim_s > 0.0 {
                     let mut guard = self
                         .persisted_system_sim_times_s
                         .write()
@@ -3597,6 +3633,7 @@ impl SystemRegistry {
 
         let sim_time_exit_guard = ActorSimTimeExitGuard {
             solar_system_id,
+            published_live: Arc::clone(&published_live_actor),
             sim_elapsed_secs_bits: Arc::clone(&sim_elapsed_secs_bits_actor),
             persisted_system_sim_times_s: persisted_sim_times_actor,
             recorded: false,

@@ -2256,11 +2256,57 @@ impl SystemHandle {
         .await
     }
 
+    fn send_cmd_sync_or_fire_and_forget<P>(
+        &self,
+        label: &'static str,
+        payload: P,
+        make_cmd: impl FnOnce(P, oneshot::Sender<Result<(), String>>) -> SystemCommand,
+        direct_fn: impl FnOnce(&mut super::ball_ops::BallOpsCtx<'_>, P) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let held = eve_db::lock_rank::held_lock_ranks();
+        if held.is_empty() {
+            return super::ball_ops::dispatch_actor_sync_with_deadline(
+                self,
+                label,
+                ACTOR_CMD_TIMEOUT,
+                payload,
+                make_cmd,
+                direct_fn,
+            );
+        }
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        let cmd = make_cmd(payload, reply_tx);
+        match self.try_send_actor_cmd(cmd) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(format!("system {} actor closed", self.solar_system_id))
+            }
+            Err(mpsc::error::TrySendError::Full(cmd)) => {
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    let tx = self.cmd_tx.clone();
+                    rt.spawn(async move {
+                        let _ = tx.send(cmd).await;
+                    });
+                    Ok(())
+                } else if !held.iter().any(|&r| r >= eve_db::lock_rank::RANK_LEAF) {
+                    let handle = self.clone();
+                    self.enqueue_post_unlock_action(Box::new(move || {
+                        let _ = handle.try_send_actor_cmd(cmd);
+                    }));
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "system {} actor mailbox full while holding leaf lock for {label}",
+                        self.solar_system_id
+                    ))
+                }
+            }
+        }
+    }
+
     pub fn clear_tactical_runtime_sync(&self) -> Result<(), String> {
-        super::ball_ops::dispatch_actor_sync_with_deadline(
-            self,
+        self.send_cmd_sync_or_fire_and_forget(
             "ClearTacticalRuntime",
-            ACTOR_CMD_TIMEOUT,
             (),
             |(), reply| SystemCommand::ClearTacticalRuntime { reply },
             |ctx, ()| {
@@ -2271,16 +2317,15 @@ impl SystemHandle {
     }
 
     pub(crate) fn advance_sim_elapsed_secs_sync(&self, sim_s: f64) -> Result<(), String> {
-        super::ball_ops::dispatch_actor_sync_with_deadline(
-            self,
+        if !(sim_s.is_finite() && sim_s > self.sim_elapsed_secs()) {
+            return Ok(());
+        }
+        self.send_cmd_sync_or_fire_and_forget(
             "AdvanceSimElapsedSecs",
-            ACTOR_CMD_TIMEOUT,
             sim_s,
             |sim_s, reply| SystemCommand::AdvanceSimElapsedSecs { sim_s, reply },
             |ctx, sim_s| {
-                if sim_s.is_finite() && sim_s > ctx.actor_st.sim_elapsed_secs {
-                    ctx.actor_st.sim_elapsed_secs = sim_s;
-                }
+                super::advance_sim_elapsed_secs_in_state(ctx.actor_st, sim_s);
                 Ok(())
             },
         )

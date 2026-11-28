@@ -482,7 +482,7 @@ impl PersistedServerRuntimeState {
         }
 
         let (legacy_sim_times, legacy_durable) = self.tactical_state.into_migration_parts();
-        ctx.systems.merge_persisted_system_sim_times_s(legacy_sim_times);
+        ctx.systems.replace_persisted_system_sim_times_s(legacy_sim_times);
         merge_legacy_tactical_durable_into_db(&ctx.db, legacy_durable, can_write_db);
 
         self.fleet_extras_runtime.apply_to_ctx(ctx);
@@ -1838,10 +1838,25 @@ mod tests {
         assert!(json_keys.is_empty());
 
         // 4. Write-lock guard: calling legacy migration / apply_to_ctx while holding
-        //    `with_mut_snapshot` must skip DB writes without deadlocking.
+        //    `with_mut_snapshot` must skip DB writes and clear/advance live actors without
+        //    deadlocking or panicking on `assert_no_locks_held`.
         let ctx_locked = test_ctx();
+        let h_locked = ctx_locked.systems.get_or_spawn(30_000_142);
+        h_locked
+            .insert_active_wubble_debuff_sync(
+                777_001,
+                crate::services::tactical_modules::ActiveWubbleDebuff {
+                    remaining_s: 15.0,
+                    velocity_multiplier: 0.70,
+                },
+            )
+            .expect("seed active wubble debuff before write lock");
+        h_locked
+            .advance_sim_elapsed_secs_sync(12.0)
+            .expect("seed sim clock before write lock");
         let legacy_locked: PersistedServerRuntimeState = serde_json::from_value(serde_json::json!({
             "tactical_state": {
+                "system_sim_time_s": [[[0, 30_000_142], 25.0]],
                 "tsb_self_penalty_until": [[[0, 333], 999]],
                 "lance_caster_lock_until": [[[0, 334], 999]],
                 "lance_victim_debuff_until": [[[0, 335], 999]]
@@ -1874,6 +1889,23 @@ mod tests {
                 .lance_victim_debuff_until
                 .contains_key(&335));
         });
+        for _ in 0..100 {
+            if h_locked.view().tactical.is_empty()
+                && (h_locked.sim_elapsed_secs() - 25.0).abs() < 1e-6
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            h_locked.view().tactical.is_empty(),
+            "deferred tactical clear must drain after write lock release"
+        );
+        assert!(
+            (h_locked.sim_elapsed_secs() - 25.0).abs() < 1e-6,
+            "deferred sim clock advance must apply after write lock release, got {}",
+            h_locked.sim_elapsed_secs()
+        );
     }
 
     #[test]

@@ -177,21 +177,14 @@ pub fn register_launched_wubble_probe(
 pub fn step_wubble_probes_and_debuffs(
     ballpark: &mut Ballpark,
     sde_opt: &Option<Arc<eve_sde::SdeRegistry>>,
+    db_opt: &Option<Arc<eve_db::WorldRepository>>,
     tactical: &mut tactical_modules::TacticalSystemRuntime,
     dt: f64,
 ) {
-    let ship_ids: Vec<i64> = ballpark.balls.keys().copied().collect();
-    for sid in &ship_ids {
-        let expired = if let Some(debuff) = tactical.active_wubble_debuffs.get_mut(sid) {
-            debuff.remaining_s -= dt;
-            debuff.remaining_s <= 1e-6
-        } else {
-            false
-        };
-        if expired {
-            tactical.active_wubble_debuffs.remove(sid);
-        }
-    }
+    tactical.active_wubble_debuffs.retain(|_, debuff| {
+        debuff.remaining_s -= dt;
+        debuff.remaining_s > 1e-6
+    });
 
     let mut dead_or_detonated_ids = Vec::new();
     let pending = std::mem::take(&mut tactical.pending_wubble_probes);
@@ -214,8 +207,12 @@ pub fn step_wubble_probes_and_debuffs(
         probe.remaining_arming_s -= dt;
         if probe.remaining_arming_s <= 1e-6 {
             for (&sid, ball) in &ballpark.balls {
-                if is_combatant_ship_or_entity_ball(sde_opt.as_ref(), None, sid, ball.type_id)
-                    && (ball.position - probe.position).length() <= probe.radius_m
+                if is_combatant_ship_or_entity_ball(
+                    sde_opt.as_ref(),
+                    db_opt.as_ref(),
+                    sid,
+                    ball.type_id,
+                ) && (ball.position - probe.position).length() <= probe.radius_m
                 {
                     tactical.active_wubble_debuffs.insert(
                         sid,
@@ -235,11 +232,11 @@ pub fn step_wubble_probes_and_debuffs(
     tactical.pending_wubble_probes = kept_pending;
 
     ballpark.active_wubble_multipliers.clear();
-    for sid in &ship_ids {
-        if let Some(debuff) = tactical.active_wubble_debuffs.get(sid) {
+    for (&sid, debuff) in &tactical.active_wubble_debuffs {
+        if ballpark.balls.contains_key(&sid) {
             ballpark
                 .active_wubble_multipliers
-                .insert(*sid, debuff.velocity_multiplier);
+                .insert(sid, debuff.velocity_multiplier);
         }
     }
     for pid in dead_or_detonated_ids {

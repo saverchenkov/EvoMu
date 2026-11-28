@@ -958,6 +958,11 @@ fn clear_removed_ball_actor_state(
     ctx.actor_st.asteroids.remove(&ball_id);
     ctx.actor_st.fit_projections.remove(&ball_id);
     ctx.actor_st
+        .tactical
+        .active_wubble_debuffs
+        .remove(&ball_id);
+    ctx.ballpark.active_wubble_multipliers.remove(&ball_id);
+    ctx.actor_st
         .external_active_modules
         .retain(|&(sid, _)| sid != ball_id);
     ctx.actor_st.protection_registry.remove(&ball_id);

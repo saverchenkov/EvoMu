@@ -862,3 +862,83 @@ async fn finalize_post_unlock_ops_flushes_remote_assistance_and_worker_thread_st
         "worker_cb_tx path must fail closed after actor stops"
     );
 }
+
+#[tokio::test]
+async fn advance_sim_elapsed_secs_rebases_live_tidi_cooldowns_reloads_and_launcher_stamps() {
+    let jita = 30_000_142_u32;
+    let key = (550_001_i64, 650_001_i64, 11_370_u32);
+    let reload_mod_id = 650_002_i64;
+    let launcher_mod_id = 650_003_i64;
+    let probe_id = 750_001_i64;
+    let (reg, _db, clock) = test_tidi_reg(1_750_300_000, Some((jita, 0.25)));
+
+    let h = reg.get_or_spawn(jita);
+    step_n(&h, 40).await;
+    assert!((h.sim_elapsed_secs() - 10.0).abs() < 1e-6);
+
+    h.record_module_cooldown(
+        key.0,
+        key.1,
+        key.2,
+        clock.now_unix_secs() as f64,
+        20.0,
+        0.25,
+        true,
+    )
+    .await
+    .unwrap();
+    h.record_module_reload_sim_deadlines_sync(vec![reload_mod_id], 10.0, 18.0)
+        .unwrap();
+    h.record_interdiction_probe_launch(
+        launcher_mod_id,
+        crate::services::tactical_module_mechanics::LauncherFireStamp {
+            fired_unix: clock.now_unix_secs(),
+            fired_tick: 40,
+            fired_sim_s: 10.0,
+        },
+        crate::services::tactical_module_mechanics::ActiveInterdictionProbe {
+            probe_id,
+            probe_type_id: 22_778,
+            solar_system_id: jita,
+            remaining_s: 60.0,
+            is_wubble: false,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    reg.set_persisted_system_sim_time_s(jita, 50.0);
+    assert!((h.sim_elapsed_secs() - 50.0).abs() < 1e-6);
+
+    let cd = h
+        .module_reactivation_cooldown(&key)
+        .expect("live cooldown retained after sim jump");
+    assert!((cd.recorded_sys_sim_s - 50.0).abs() < 1e-6);
+    let rem = remaining_cooldown_secs_with_tidi(
+        &cd,
+        clock.now_unix_secs() as f64,
+        Some(jita),
+        h.sim_elapsed_secs(),
+        0.25,
+        true,
+    );
+    assert!(
+        (rem - 20.0).abs() < 1e-6,
+        "sim jump must preserve remaining TiDi cooldown 20.0s, got {rem}"
+    );
+    let (dl_sys, dl_start, dl_end) = reg
+        .check_module_reload_sim_deadline(reload_mod_id)
+        .expect("reload deadline retained");
+    assert_eq!(dl_sys, jita);
+    assert!((dl_start - 50.0).abs() < 1e-6);
+    assert!((dl_end - 58.0).abs() < 1e-6);
+    let stamp = h
+        .view()
+        .tactical
+        .launcher_last_fire
+        .get(&launcher_mod_id)
+        .copied()
+        .expect("launcher stamp retained");
+    assert!((stamp.fired_sim_s - 50.0).abs() < 1e-6);
+}

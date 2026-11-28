@@ -838,6 +838,8 @@ async fn runtime_persistence_ewar_intern_blobs_notifications_probes_and_tactical
     });
     ctx2.hydrate_server_runtime_from_db();
     assert_eq!(ctx2.ewar_starts_count_for_test(), 0);
+    assert_eq!(ctx2.systems.persisted_system_sim_time_s(30_000_142), 0.0);
+    assert_eq!(ctx2.systems.persisted_system_sim_time_s(30_000_144), 0.0);
 
     // 6. Diff sync of removed scanner probe & clearing empty server_runtime_json + legacy keys
     probe_test_helpers::clear_probes(&ctx2);

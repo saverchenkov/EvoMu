@@ -632,6 +632,7 @@ pub(crate) fn step_cycles_with_reservations_collecting(
     crate::services::tactical_modules::step_wubble_probes_and_debuffs(
         ballpark,
         sde_opt,
+        db_opt,
         tactical,
         dt,
     );

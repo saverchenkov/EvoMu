@@ -600,3 +600,106 @@ async fn interdiction_launcher_cadence_probe_expiry_and_rewake_sim_clock_continu
     assert!((sys_rewoken.sim_elapsed_secs() - 13.0).abs() < 1e-6);
     assert!((ctx.systems.persisted_system_sim_time_s(null_sys) - 13.0).abs() < 1e-6);
 }
+
+#[tokio::test]
+async fn wubble_debuff_clears_on_dock_and_remove_ball_without_leaking_or_reapplying() {
+    let ctx = test_ctx_with_custom(|_| {});
+    let sys_id = 30_000_142_u32;
+    let sys = ctx.systems.get_or_spawn(sys_id);
+    let ship_dock = 1_910_001_i64;
+    let ship_jump = 1_910_002_i64;
+    let station_id = 60_003_760_i64;
+
+    let spawn_ship = |ship_id: i64, pos: glam::DVec3| Ball {
+        id: ship_id,
+        type_id: 587,
+        position: pos,
+        velocity: glam::DVec3::ZERO,
+        max_velocity: 300.0,
+        inertia: 1.0,
+        mass: 1_000_000.0,
+        radius: 50.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    };
+    sys.spawn_ball_with_meta(
+        spawn_ship(ship_dock, glam::DVec3::ZERO),
+        CombatState::default(),
+        SlimItemMeta::default(),
+    )
+    .await
+    .expect("spawn dock ship");
+    sys.spawn_ball_with_meta(
+        spawn_ship(ship_jump, glam::DVec3::new(1_000.0, 0.0, 0.0)),
+        CombatState::default(),
+        SlimItemMeta::default(),
+    )
+    .await
+    .expect("spawn jump ship");
+
+    let debuff = crate::services::tactical_modules::ActiveWubbleDebuff {
+        remaining_s: 15.0,
+        velocity_multiplier: 0.70,
+    };
+    sys.insert_active_wubble_debuff_sync(ship_dock, debuff)
+        .expect("seed dock ship debuff");
+    sys.insert_active_wubble_debuff_sync(ship_jump, debuff)
+        .expect("seed jump ship debuff");
+    sys.step_manual(1.0).await.expect("step 1s");
+
+    assert!(ctx.systems.active_wubble_debuff_for_ship(ship_dock).is_some());
+    assert!(ctx.systems.active_wubble_debuff_for_ship(ship_jump).is_some());
+    assert!(
+        sys.test_with_ballpark_async(|bp| {
+            bp.active_wubble_multipliers.contains_key(&ship_dock)
+                && bp.active_wubble_multipliers.contains_key(&ship_jump)
+        })
+        .await
+    );
+
+    assert!(
+        sys.accept_docking(ship_dock, station_id, glam::DVec3::ZERO)
+            .await
+            .is_some(),
+        "accept_docking must remove ship_dock"
+    );
+    assert!(
+        sys.remove_ball(ship_jump).await.is_some(),
+        "remove_ball must remove ship_jump"
+    );
+
+    assert!(ctx.systems.active_wubble_debuff_for_ship(ship_dock).is_none());
+    assert!(ctx.systems.active_wubble_debuff_for_ship(ship_jump).is_none());
+    assert!(sys.view().tactical.active_wubble_debuffs.is_empty());
+    assert!(
+        sys.test_with_ballpark_async(|bp| bp.active_wubble_multipliers.is_empty())
+            .await
+    );
+
+    // Re-entering space ("undock") must not resurrect a stale debuff.
+    sys.spawn_ball_with_meta(
+        spawn_ship(ship_dock, glam::DVec3::new(500.0, 0.0, 0.0)),
+        CombatState::default(),
+        SlimItemMeta::default(),
+    )
+    .await
+    .expect("respawn undocked ship");
+    sys.step_manual(1.0).await.expect("step after undock");
+    assert!(ctx.systems.active_wubble_debuff_for_ship(ship_dock).is_none());
+    assert!(
+        !sys.test_with_ballpark_async(|bp| bp.active_wubble_multipliers.contains_key(&ship_dock))
+            .await
+    );
+
+    // Defense in depth: any orphan off-grid entry still expires via step_wubble_probes_and_debuffs.
+    sys.insert_active_wubble_debuff_sync(
+        1_910_003,
+        crate::services::tactical_modules::ActiveWubbleDebuff {
+            remaining_s: 2.0,
+            velocity_multiplier: 0.70,
+        },
+    )
+    .expect("seed orphan debuff");
+    sys.step_manual(3.0).await.expect("expire orphan debuff");
+    assert!(sys.view().tactical.active_wubble_debuffs.is_empty());
+}

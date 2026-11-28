@@ -573,12 +573,12 @@ async fn test_tactical_probes_formulas_ball_filters_and_wubble_lifecycle() {
     let sde_some = Some(ctx.sde.clone());
 
     // Step 1.0s: 991_021 dead cleaned, 991_020 still arming (1.0s left), 991_022 wrong system kept
-    step_wubble_probes_and_debuffs(&mut ballpark, &sde_some, &mut tactical, 1.0);
+    step_wubble_probes_and_debuffs(&mut ballpark, &sde_some, &None, &mut tactical, 1.0);
     assert!(!ballpark.balls.contains_key(&991_021));
     assert!(ballpark.balls.contains_key(&991_020));
 
     // Step 1.1s: 991_020 detonates -> 991_010 debuffed (0.70), out-of-range 991_011 & cargo 991_012 untouched
-    step_wubble_probes_and_debuffs(&mut ballpark, &sde_some, &mut tactical, 1.1);
+    step_wubble_probes_and_debuffs(&mut ballpark, &sde_some, &None, &mut tactical, 1.1);
     assert!(!ballpark.balls.contains_key(&991_020));
     let mults = active_wubble_multipliers_for_ballpark(&ballpark);
     assert!((mults.get(&991_010).copied().unwrap_or(0.0) - 0.70).abs() < 1e-6);
@@ -586,7 +586,7 @@ async fn test_tactical_probes_formulas_ball_filters_and_wubble_lifecycle() {
     assert!(!mults.contains_key(&991_012));
 
     // Step 10.5s: debuff expires and clears active_wubble_multipliers + only wrong-sys pending remains
-    step_wubble_probes_and_debuffs(&mut ballpark, &sde_some, &mut tactical, 10.5);
+    step_wubble_probes_and_debuffs(&mut ballpark, &sde_some, &None, &mut tactical, 10.5);
     assert!(active_wubble_multipliers_for_ballpark(&ballpark).is_empty());
     let pending_ids: Vec<i64> = tactical
         .pending_wubble_probes
