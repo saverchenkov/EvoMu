@@ -54,28 +54,6 @@ fn push_char_notification_with_db_missing_char_and_dropped_rx_branches() {
 }
 
 #[test]
-fn combat_message_negative_and_zero_non_wrecking_miss_branches() {
-    let (ctx, char_id) = make_online_ctx();
-
-    emit_combat_message(&ctx, char_id, "MsgNegDamage", 9101, -5.0, 2456, true);
-    emit_combat_message(&ctx, char_id, "MsgZeroNonWreck", 9102, 0.0, 2456, false);
-
-    let drained = ctx.drain_notifications_for_char(char_id);
-    assert_eq!(drained.len(), 2);
-    for notif in drained {
-        assert_eq!(notif.event, "OnCombatMessage");
-        let PyRep::Dict(entries) = &notif.args[1] else {
-            panic!("expected Dict messageArgs");
-        };
-        let hit_quality = entries
-            .iter()
-            .find(|(k, _)| *k == PyRep::String("hitQualityText".into()))
-            .map(|(_, v)| v.clone());
-        assert_eq!(hit_quality, Some(PyRep::String("misses".into())));
-    }
-}
-
-#[test]
 fn char_station_notification_missing_char_and_alliance_war_faction_populated() {
     let (ctx, char_id) = make_online_ctx();
     let station_id = 60_003_760_i64;

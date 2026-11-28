@@ -49,17 +49,11 @@ fn push_char_notification_with_db_and_progression_combat_emitters() {
 
     emit_progression_advanced(&ctx, char_id, 44, 55);
     emit_progression_task_completed(&ctx, char_id, 66);
-    emit_combat_message(&ctx, char_id, "MsgMiss", 9001, 0.0, 2456, true);
-    emit_combat_message(&ctx, char_id, "MsgHit", 9002, 50.0, 2456, false);
-    emit_combat_message(&ctx, char_id, "MsgWreck", 9003, 150.0, 2456, true);
 
     let drained = ctx.drain_notifications_for_char(char_id);
-    assert_eq!(drained.len(), 5);
+    assert_eq!(drained.len(), 2);
     assert_eq!(drained[0].event, "OnProgressionAdvanced");
     assert_eq!(drained[1].event, "OnProgressionTaskCompleted");
-    assert_eq!(drained[2].event, "OnCombatMessage");
-    assert_eq!(drained[3].event, "OnCombatMessage");
-    assert_eq!(drained[4].event, "OnCombatMessage");
 }
 
 #[test]
@@ -258,25 +252,20 @@ fn broadcast_delivery_station_alliance_faction_fields_negative_guards_and_empty_
     emit_char_station_notification(&ctx, 999_888_777, other_station, false);
     assert!(ctx.drain_notifications_for_char(char_id).is_empty());
 
-    // 3. Negative damage with is_wrecking=true still reports "misses"; empty scan payloads & empty flag slices
-    emit_combat_message(&ctx, char_id, "MsgNeg", 9004, -5.0, 2456, true);
+    // 3. Empty scan payloads & empty flag slices
     emit_cargo_scan_complete(&ctx, char_id, 800_002, vec![]);
     emit_ship_scan_completed(&ctx, char_id, 800_002, 0.0, 0.0, vec![]);
     emit_system_criminal_flag_updates(&ctx, sys_id, &[], &[], &[]);
     emit_system_disapproval_flag_updates(&ctx, sys_id, &[], &[]);
 
     let d_neg = ctx.drain_notifications_for_char(char_id);
-    assert_eq!(d_neg.len(), 5);
+    assert_eq!(d_neg.len(), 4);
     assert_eq!(
-        d_neg[0].args[1].dict_get("hitQualityText"),
-        Some(&PyRep::String("misses".into()))
-    );
-    assert_eq!(
-        d_neg[1].args,
+        d_neg[0].args,
         vec![PyRep::Integer(800_002), PyRep::List(vec![])]
     );
     assert_eq!(
-        d_neg[2].args,
+        d_neg[1].args,
         vec![
             PyRep::Integer(800_002),
             PyRep::Real(0.0),
@@ -284,8 +273,8 @@ fn broadcast_delivery_station_alliance_faction_fields_negative_guards_and_empty_
             PyRep::List(vec![]),
         ]
     );
-    assert_eq!(d_neg[3].event, "OnSystemCriminalFlagUpdates");
-    assert_eq!(d_neg[4].event, "OnSystemDisapprovalFlagUpdates");
+    assert_eq!(d_neg[2].event, "OnSystemCriminalFlagUpdates");
+    assert_eq!(d_neg[3].event, "OnSystemDisapprovalFlagUpdates");
 
     // 4. Negative char_id guards on all death/pod emitters
     let _ = ctx.drain_notifications_for_char(other_char);

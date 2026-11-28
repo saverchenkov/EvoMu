@@ -106,9 +106,6 @@ fn grant_all_combat_skills(ctx: &ServerContext, snap: &mut eve_db::WorldStateSna
 
 #[tokio::test]
 async fn test_b36_combat_message_live_weapon_cycle() {
-    // parity: notify:OnCombatMessage
-    eve_testkit::attest(&["notify:OnCombatMessage"]);
-
     let ctx = new_ctx();
     let mut s1 = pilot(&ctx, 914, "demo", "demo-secret", P1).await;
     let _s2 = pilot(&ctx, 915, "other", "other-secret", P2).await;
@@ -339,49 +336,6 @@ async fn test_b36_combat_message_live_weapon_cycle() {
     assert_eq!(vic_missile_dmg[0][0].dict_get("source"), Some(&PyRep::Integer(ship_p1)));
     assert_eq!(vic_missile_dmg[0][0].dict_get("weapon"), Some(&PyRep::Integer(i64::from(light_missile_tid))));
     assert!(!events(&ctx, P2, "OnDamageMessages").is_empty(), "Victim P2 must receive OnDamageMessages when victim_char_opt = None");
-
-    // 3. Valid V24 `OnCombatMessage` via `emit_combat_message` delivers its 2-arg `(messageName, messageArgs)`
-    // payload through the outbound wire without compat suppression.
-    let _ = ctx.drain_notifications_for_char(P1);
-    eve_server::services::notify_emitters_combat_ess_progression::emit_combat_message(
-        &ctx,
-        P1,
-        "Hit",
-        ship_p2,
-        42.5,
-        2961,
-        false,
-    );
-    let mut wire = eve_server::router::client_wire::ClientWireSession::from_session(&ctx, s1);
-    let (wire_frames, _) = wire.drain_pending_frames();
-    let combat_wire_args = wire_frames
-        .iter()
-        .find_map(|frame| match frame {
-            eve_server::outbound_sequencer::OutFrame::Notification { event, args }
-                if event == "OnCombatMessage" =>
-            {
-                Some(args.clone())
-            }
-            _ => None,
-        })
-        .expect("valid V24 OnCombatMessage must pass through wire without suppression");
-    assert_eq!(combat_wire_args.len(), 2);
-    assert_eq!(combat_wire_args[0].as_str(), Some("Hit"));
-    assert_eq!(
-        combat_wire_args[1].dict_get("specialObject"),
-        Some(&PyRep::Integer(ship_p2))
-    );
-    assert_eq!(combat_wire_args[1].dict_get("type"), Some(&PyRep::Integer(2961)));
-    assert_eq!(combat_wire_args[1].dict_get("weapon"), Some(&PyRep::Integer(2961)));
-    assert_eq!(combat_wire_args[1].dict_get("damage"), Some(&PyRep::Real(42.5)));
-    assert_eq!(
-        combat_wire_args[1].dict_get("hitQualityText"),
-        Some(&PyRep::String("hits".into()))
-    );
-    assert_eq!(
-        combat_wire_args[1].dict_get("isWrecking"),
-        Some(&PyRep::Bool(false))
-    );
 }
 
 }

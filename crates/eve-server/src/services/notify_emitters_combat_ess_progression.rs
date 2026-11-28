@@ -1,18 +1,17 @@
 //! `notify_emitters_combat_ess_progression` — Server-side V24 notification emitters for
-//! progression, combat messages, station guest lists, scanner results, ESS banks, and death/pod pipelines.
+//! progression, station guest lists, scanner results, ESS banks, and death/pod pipelines.
 
 #![forbid(unsafe_code)]
 
 use crate::router::cache_notifications::PendingMachoNotification;
 use crate::router::notify_registry::{
     emit_typed_char_with_db, OnCargoScanComplete, OnCharNoLongerInStation, OnCharNowInStation,
-    OnCombatMessage, OnDamageStateChange, OnESSMainBankLinkNotification,
-    OnESSReserveBankLinkNotification, OnKillNotification, OnMainBankPlayerHackSuccess,
-    OnMainBankPlayerLinkDisconnected, OnOreMined, OnPlayerPodDeath, OnPlayerPodRespawn,
-    OnPodDeath, OnPodKilled, OnProgressionAdvanced, OnProgressionTaskCompleted,
-    OnReserveBankPlayerLinkDisconnected, OnReserveBankUnlock, OnSecurityModified, OnShipDeath,
-    OnShipScanCompleted, OnSystemCriminalFlagUpdates, OnSystemDisapprovalFlagUpdates,
-    OnSystemDynamicBountyStateChanged, OnSystemESSDataChanged,
+    OnDamageStateChange, OnESSMainBankLinkNotification, OnESSReserveBankLinkNotification,
+    OnKillNotification, OnMainBankPlayerHackSuccess, OnMainBankPlayerLinkDisconnected, OnOreMined,
+    OnPlayerPodDeath, OnPlayerPodRespawn, OnPodDeath, OnPodKilled, OnProgressionAdvanced,
+    OnProgressionTaskCompleted, OnReserveBankPlayerLinkDisconnected, OnReserveBankUnlock,
+    OnSecurityModified, OnShipDeath, OnShipScanCompleted, OnSystemCriminalFlagUpdates,
+    OnSystemDisapprovalFlagUpdates, OnSystemDynamicBountyStateChanged, OnSystemESSDataChanged,
 };
 use crate::router::{NotificationTarget, ServerContext};
 use eve_db::lock_rank::AnyRwLock;
@@ -82,54 +81,6 @@ pub fn emit_progression_task_completed_with_db(
         notify_tx,
         char_id,
         OnProgressionTaskCompleted { task_id },
-    );
-}
-
-/// Emits `OnCombatMessage(messageName, messageArgs)` (`id_type = "charid"`).
-/// Matches `eve/client/script/parklife/tactical.pyj:TacticalSvc.OnCombatMessage(self, messageName, messageArgs)`
-/// where `messageArgs` contains `"specialObject"`, `"damage"`, `"type"`, `"weapon"`, `"hitQualityText"`, and `"isWrecking"`.
-pub fn emit_combat_message(
-    ctx: &ServerContext,
-    char_id: i64,
-    message_name: &str,
-    special_object_id: i64,
-    damage: f64,
-    weapon_type_id: u32,
-    is_wrecking: bool,
-) {
-    let hit_quality_text = if damage <= 0.0 {
-        "misses"
-    } else if is_wrecking {
-        "wrecks"
-    } else {
-        "hits"
-    };
-    let message_args = PyRep::Dict(vec![
-        (
-            PyRep::String("specialObject".into()),
-            PyRep::Integer(special_object_id),
-        ),
-        (PyRep::String("damage".into()), PyRep::Real(damage)),
-        (
-            PyRep::String("type".into()),
-            PyRep::Integer(i64::from(weapon_type_id)),
-        ),
-        (
-            PyRep::String("weapon".into()),
-            PyRep::Integer(i64::from(weapon_type_id)),
-        ),
-        (
-            PyRep::String("hitQualityText".into()),
-            PyRep::String(hit_quality_text.into()),
-        ),
-        (PyRep::String("isWrecking".into()), PyRep::Bool(is_wrecking)),
-    ]);
-    ctx.emit_typed(
-        NotificationTarget::Character(char_id),
-        OnCombatMessage {
-            message_name: message_name.into(),
-            message_args,
-        },
     );
 }
 

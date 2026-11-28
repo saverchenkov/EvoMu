@@ -1926,16 +1926,13 @@ define_notifications! {
     },
     OnCombatMessage => "OnCombatMessage" ("charid") {
         fields: { message_name: String, message_args: PyRep },
-        // `services/notify_emitters_combat_ess_progression.rs:117` & `notify_emitters_ess_bounties.rs:167`.
+        // Canonical V24 `dogma/combatLogMessages.pyj::SendCombatLogAmountMessage` + `hud/client/healthTracker.pyj`.
         samples: || vec![vec![
-            PyRep::String("Hit".into()),
+            PyRep::String("OnRemoteShieldBoostTarget".into()),
             PyRep::Dict(vec![
                 (PyRep::String("specialObject".into()), PyRep::Integer(100_000_010)),
-                (PyRep::String("damage".into()), PyRep::Real(42.5)),
-                (PyRep::String("type".into()), PyRep::Integer(561)),
-                (PyRep::String("weapon".into()), PyRep::Integer(561)),
-                (PyRep::String("hitQualityText".into()), PyRep::String("Wrecks".into())),
-                (PyRep::String("isWrecking".into()), PyRep::Bool(false)),
+                (PyRep::String("amount".into()), PyRep::Real(250.0)),
+                (PyRep::String("type".into()), PyRep::Integer(3592)),
             ]),
         ]],
     },
