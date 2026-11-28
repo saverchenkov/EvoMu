@@ -359,3 +359,141 @@ fn extract_skills_emptying_queue_removes_key_and_passes_sqlite_pre_roundtrip() {
         .expect("reload snapshot from SQLite after prerequisite extraction");
     assert!(!reloaded_prereq.skill_queues.contains_key(&char_id));
 }
+
+#[tokio::test]
+async fn qa_move_me_to_wakes_cold_destination_with_gm_command_reason() {
+    let ctx = test_ctx();
+    let char_id = 90_000_001_i64;
+    let src_sys = 30_000_142_u32;
+    let dest_sys = 30_000_144_u32;
+    let ship_id = 777_990_144_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = src_sys;
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.active_ship_id = ship_id;
+        }
+        snap.items.insert(
+            ship_id,
+            eve_db::InventoryItemRecord {
+                item_id: ship_id,
+                type_id: 587,
+                owner_id: char_id,
+                location_id: i64::from(src_sys),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+    });
+    let mut sess = auth_session(1, char_id, 98_000_001, src_sys);
+    sess.ship_id = Some(ship_id);
+
+    assert!(ctx.systems.get_handle(dest_sys).is_none());
+    let moved = handle_qa_move_me_to(&ctx, &mut sess, char_id, &[PyRep::Integer(i64::from(dest_sys))])
+        .await
+        .expect("handle_qa_move_me_to wakes cold destination");
+    assert_eq!(moved.dict_get("solarSystemID"), Some(&PyRep::Integer(i64::from(dest_sys))));
+    assert!(ctx.systems.get_handle(dest_sys).is_some());
+    assert_eq!(
+        ctx.systems.last_wake_reason(dest_sys),
+        Some(crate::system_actor::SystemWakeReason::GmCommand(
+            "qa_move_me_to".to_string(),
+        ))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qa_move_me_to_preserves_db_ball_and_session_on_wake_failure() {
+    struct FailDestWakeProvider(u32);
+    impl crate::system_actor::SystemContentProvider for FailDestWakeProvider {
+        fn name(&self) -> &'static str {
+            "test_fail_qa_move_dest_wake"
+        }
+        fn seed(
+            &self,
+            sctx: &mut crate::system_actor::SystemContentSeedContext<'_>,
+        ) -> Result<(), String> {
+            if sctx.solar_system_id == self.0 {
+                return Err("injected destination wake failure".into());
+            }
+            Ok(())
+        }
+    }
+
+    let ctx = test_ctx();
+    let char_id = 90_000_001_i64;
+    let src_sys = 30_000_142_u32;
+    let dest_sys = 30_000_144_u32;
+    let ship_id = 777_990_145_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = src_sys;
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.active_ship_id = ship_id;
+        }
+        snap.items.insert(
+            ship_id,
+            eve_db::InventoryItemRecord {
+                item_id: ship_id,
+                type_id: 587,
+                owner_id: char_id,
+                location_id: i64::from(src_sys),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+    });
+    let src_handle = ctx
+        .systems
+        .wake_for_session_arrival_async(
+            src_sys,
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        )
+        .await
+        .expect("wake source system");
+    let ball = eve_destiny::Ball {
+        id: ship_id,
+        type_id: 587,
+        position: glam::DVec3::new(1_000.0, 0.0, 0.0),
+        velocity: glam::DVec3::ZERO,
+        max_velocity: 300.0,
+        inertia: 0.5,
+        mass: 1_000_000.0,
+        radius: 50.0,
+        speed_fraction: 0.0,
+        mode: eve_destiny::MovementMode::Stop,
+    };
+    let cs = ctx.build_ship_combat_state(char_id, ship_id, 587);
+    let meta = ctx.build_ship_slim_meta(char_id, 587);
+    src_handle
+        .spawn_ball_with_meta(ball, cs, meta)
+        .await
+        .expect("spawn source ball");
+
+    ctx.systems
+        .register_content_provider(std::sync::Arc::new(FailDestWakeProvider(dest_sys)))
+        .expect("register provider");
+
+    let mut sess = auth_session(1, char_id, 98_000_001, src_sys);
+    sess.ship_id = Some(ship_id);
+
+    let err = handle_qa_move_me_to(&ctx, &mut sess, char_id, &[PyRep::Integer(i64::from(dest_sys))])
+        .await
+        .expect_err("qa_move_me_to must fail on destination wake failure");
+    assert_eq!(err.code, "TeleportFailed");
+    assert_eq!(sess.solar_system_id, Some(src_sys));
+    assert!(ctx.systems.get_handle(dest_sys).is_none());
+    assert!(src_handle.get_ball_snapshot(ship_id).await.unwrap().is_some());
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.characters[&char_id].solar_system_id, src_sys);
+        assert_eq!(snap.items[&ship_id].location_id, i64::from(src_sys));
+    });
+}

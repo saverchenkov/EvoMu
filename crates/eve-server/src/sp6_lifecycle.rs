@@ -1840,17 +1840,61 @@ pub fn reconnect_character_in_space_sync(
     ctx: &ServerContext,
     char_id: i64,
 ) -> Option<(u32, i64, DVec3)> {
+    try_reconnect_character_in_space_sync(ctx, char_id)
+        .ok()
+        .flatten()
+}
+
+/// Reconnects a character who logged off or disconnected in space (`plan:SP-6`), propagating
+/// system wake failures before popping `disconnected_ships`/`safe_logoffs` or mutating positions.
+pub fn try_reconnect_character_in_space_sync(
+    ctx: &ServerContext,
+    char_id: i64,
+) -> Result<Option<(u32, i64, DVec3)>, crate::system_actor::SystemActivationError> {
     let now_unix = ctx.now_unix();
     cluster_tick::on_advance_secs(ctx, now_unix, 0);
     cluster_tick::collapse_stranded_abyssal_if_needed_sync(ctx, char_id, now_unix);
 
-    let (sys_id, ship_id, ship_type_id, pos_arr, vel_arr, had_live_disc, pre_warp_pos_opt, disc_warp_dest_opt, corp_id, alliance_id, sec_status) =
-        ctx.db.with_mut_snapshot(|snap| {
+    let mut sys_handle_opt = None;
+    let mut snapshot_out = None;
+    for _ in 0..2 {
+        let Some((is_docked, precheck_sys_id)) = ctx.db.with_snapshot(|snap| {
             let ch = snap.characters.get(&char_id)?;
+            Some((
+                ch.station_id.is_some() || ch.structure_id.is_some(),
+                ch.solar_system_id,
+            ))
+        }) else {
+            return Ok(None);
+        };
+        if is_docked {
+            ctx.db.with_mut_snapshot(|snap| {
+                snap.sp6_lifecycle.disconnected_ships.remove(&char_id);
+                snap.sp6_lifecycle.safe_logoffs.remove(&char_id);
+            });
+            return Ok(None);
+        }
+        let handle = ctx.systems.wake_for_session_arrival(
+            precheck_sys_id,
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        )?;
+
+        enum ReconnectMutOutcome<T> {
+            Docked,
+            SystemChanged,
+            Ready(T),
+        }
+        let outcome = ctx.db.with_mut_snapshot(|snap| {
+            let Some(ch) = snap.characters.get(&char_id) else {
+                return ReconnectMutOutcome::Docked;
+            };
             if ch.station_id.is_some() || ch.structure_id.is_some() {
                 snap.sp6_lifecycle.disconnected_ships.remove(&char_id);
                 snap.sp6_lifecycle.safe_logoffs.remove(&char_id);
-                return None;
+                return ReconnectMutOutcome::Docked;
+            }
+            if ch.solar_system_id != precheck_sys_id {
+                return ReconnectMutOutcome::SystemChanged;
             }
             let sys_id = ch.solar_system_id;
             let ship_id = ch.active_ship_id;
@@ -1948,7 +1992,7 @@ pub fn reconnect_character_in_space_sync(
                 ship_item.location_id = sys_id as i64;
                 ship_item.flag = InventoryFlag::None;
             }
-            Some((
+            ReconnectMutOutcome::Ready((
                 sys_id,
                 ship_id,
                 ship_type_id,
@@ -1961,9 +2005,37 @@ pub fn reconnect_character_in_space_sync(
                 alliance_id,
                 sec_status,
             ))
-        })?;
+        });
+        match outcome {
+            ReconnectMutOutcome::Docked => return Ok(None),
+            ReconnectMutOutcome::SystemChanged => continue,
+            ReconnectMutOutcome::Ready(data) => {
+                sys_handle_opt = Some(handle);
+                snapshot_out = Some(data);
+                break;
+            }
+        }
+    }
 
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let Some(sys_handle) = sys_handle_opt else {
+        return Ok(None);
+    };
+    let Some((
+        sys_id,
+        ship_id,
+        ship_type_id,
+        pos_arr,
+        vel_arr,
+        had_live_disc,
+        pre_warp_pos_opt,
+        disc_warp_dest_opt,
+        corp_id,
+        alliance_id,
+        sec_status,
+    )) = snapshot_out
+    else {
+        return Ok(None);
+    };
     let keep_client_warp =
         pre_warp_pos_opt.is_none() && sys_handle.committed_warp_destination_sync(ship_id).is_some();
     if !keep_client_warp {
@@ -1993,7 +2065,7 @@ pub fn reconnect_character_in_space_sync(
                     .insert(ship_id, [existing_pos.x, existing_pos.y, existing_pos.z]);
                 Ok(())
             });
-            return Some((sys_id, ship_id, existing_pos));
+            return Ok(Some((sys_id, ship_id, existing_pos)));
         }
         Ok(None) => {}
         Err(err) => {
@@ -2004,7 +2076,7 @@ pub fn reconnect_character_in_space_sync(
                 error = %err,
                 "reconnect_character_in_space_sync: ReconnectLiveShipInSpace failed"
             );
-            return None;
+            return Ok(None);
         }
     }
 
@@ -2114,10 +2186,10 @@ pub fn reconnect_character_in_space_sync(
             error = %err,
             "reconnect_character_in_space_sync: SpawnReconnectedShipInSpace failed"
         );
-        return None;
+        return Ok(None);
     }
 
-    Some((sys_id, ship_id, final_pos))
+    Ok(Some((sys_id, ship_id, final_pos)))
 }
 
 /// Reconnects a character who logged off or disconnected in space (`plan:SP-6`).
@@ -2339,6 +2411,27 @@ pub fn clear_abyssal_session(ctx: &ServerContext, char_id: i64) {
     with_mut_sp6_state(&ctx.db, |st| {
         st.abyssal_sessions.remove(&char_id);
     });
+}
+
+#[cfg(test)]
+pub(crate) fn is_disconnected_ship_valid_for_snap(
+    ctx: &ServerContext,
+    snap: &eve_db::WorldStateSnapshot,
+    cid: i64,
+    disc: &DisconnectedShipEntry,
+) -> bool {
+    disconnect_hold::is_disconnected_ship_valid(
+        snap.items.contains_key(&disc.ship_id),
+        snap.characters.get(&cid),
+        &*snap.sessions,
+        None,
+        ctx.prelogoff_hold_session(cid),
+        None,
+        Some(ctx),
+        cid,
+        disc,
+        true,
+    )
 }
 
 #[cfg(test)] #[path = "sp6_lifecycle_unit_tests.rs"] mod sp6_lifecycle_unit_tests;

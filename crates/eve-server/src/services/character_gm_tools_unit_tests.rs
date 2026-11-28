@@ -2861,3 +2861,315 @@ async fn gm_fit_commits_single_tx_and_orders_prime_before_online_effect() {
         on_notifs.iter().map(|n| &n.event).collect::<Vec<_>>()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn select_character_id_reconnect_wake_failure_clears_online_session_and_preserves_state() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FailSelectWakeProvider(u32, Arc<AtomicBool>);
+    impl crate::system_actor::SystemContentProvider for FailSelectWakeProvider {
+        fn name(&self) -> &'static str {
+            "test_fail_select_reconnect_wake"
+        }
+        fn seed(
+            &self,
+            sctx: &mut crate::system_actor::SystemContentSeedContext<'_>,
+        ) -> Result<(), String> {
+            if sctx.solar_system_id == self.0 && self.1.load(Ordering::Relaxed) {
+                return Err("injected select wake failure".into());
+            }
+            Ok(())
+        }
+    }
+
+    let ctx = test_ctx();
+    ctx.set_clock(Arc::new(eve_db::VirtualServerClock::with_fixed_base(
+        1_800_000_000,
+    )));
+    let user_id = 1_u64;
+    let cold_sys = 30_000_142_u32;
+    let char_a = 90_000_001_i64;
+    let ship_a = 100_000_001_i64;
+    let now = ctx.now_unix();
+    let orig_item_pos = [11_000.0, 22_000.0, 33_000.0];
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch_a) = snap.characters.get_mut(&char_a) {
+            ch_a.user_id = user_id;
+            ch_a.solar_system_id = cold_sys;
+            ch_a.station_id = None;
+            ch_a.structure_id = None;
+            ch_a.active_ship_id = ship_a;
+        }
+        if let Some(sh_a) = snap.items.get_mut(&ship_a) {
+            sh_a.owner_id = char_a;
+            sh_a.location_id = i64::from(cold_sys);
+            sh_a.flag = eve_db::InventoryFlag::None;
+        }
+        snap.item_positions.insert(ship_a, orig_item_pos);
+        snap.sp6_lifecycle.disconnected_ships.insert(
+            char_a,
+            crate::sp6_lifecycle::DisconnectedShipEntry {
+                char_id: char_a,
+                ship_id: ship_a,
+                ship_type_id: 587,
+                solar_system_id: cold_sys,
+                disconnected_at_unix: now,
+                remove_at_unix: now + 60,
+                emergency_warp_dest: Some([500_000.0, 0.0, 0.0]),
+                last_position: [15_000.0, 0.0, 0.0],
+                last_velocity: [0.0, 0.0, 0.0],
+                removed_from_space: false,
+                pre_warp_position: Some([12_000.0, 0.0, 0.0]),
+            },
+        );
+        snap.sp6_lifecycle.safe_logoffs.insert(
+            char_a,
+            crate::sp6_lifecycle::SafeLogoffEntry {
+                char_id: char_a,
+                ship_id: ship_a,
+                solar_system_id: cold_sys,
+                started_unix: now,
+                complete_at_unix: now + 30,
+                completed: false,
+            },
+        );
+    });
+
+    let should_fail = Arc::new(AtomicBool::new(true));
+    ctx.systems
+        .register_content_provider(Arc::new(FailSelectWakeProvider(
+            cold_sys,
+            Arc::clone(&should_fail),
+        )))
+        .expect("register provider");
+
+    let mut sess = SessionState::new(71_181);
+    sess.user_id = Some(user_id);
+    ctx.db
+        .acquire_online_lock(user_id, sess.session_id, None, true, ctx.now_unix())
+        .expect("acquire session lock");
+
+    let kw = HashMap::new();
+    let err = handle_char_unbound(
+        &ctx,
+        &mut sess,
+        "charUnboundMgr",
+        "SelectCharacterID",
+        &[PyRep::Integer(char_a)],
+        &kw,
+    )
+    .expect("SelectCharacterID handled")
+    .expect_err("wake failure must reject SelectCharacterID");
+    assert_eq!(err.code, "SystemUnavailable");
+    assert!(err.client_error.is_some());
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    assert!(!ctx.is_character_online(char_a, user_id));
+    assert!(ctx.db.get_online_session(user_id).is_some_and(|os| {
+        os.session_id == sess.session_id && os.character_id.is_none()
+    }));
+    assert!(sess.character_id.is_none());
+    assert!(sess.solar_system_id.is_none());
+    ctx.db.with_snapshot(|snap| {
+        let disc = snap
+            .sp6_lifecycle
+            .disconnected_ships
+            .get(&char_a)
+            .expect("DisconnectedShipEntry must remain preserved on wake failure");
+        assert_eq!(disc.pre_warp_position, Some([12_000.0, 0.0, 0.0]));
+        assert!(snap.sp6_lifecycle.safe_logoffs.contains_key(&char_a));
+        assert_eq!(snap.item_positions.get(&ship_a), Some(&orig_item_pos));
+    });
+
+    should_fail.store(false, Ordering::Relaxed);
+    handle_char_unbound(
+        &ctx,
+        &mut sess,
+        "charUnboundMgr",
+        "SelectCharacterID",
+        &[PyRep::Integer(char_a)],
+        &kw,
+    )
+    .expect("SelectCharacterID retry handled")
+    .expect("SelectCharacterID retry succeeds once wake recovers");
+    assert_eq!(sess.character_id, Some(char_a));
+    assert!(ctx.is_character_online(char_a, user_id));
+    assert!(ctx.systems.get_handle(cold_sys).is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn select_character_id_reconnect_wake_failure_keeps_hold_guard_across_writer_rollback() {
+    use std::sync::mpsc;
+    use std::sync::Mutex;
+
+    struct BlockingRollbackWakeProvider {
+        target_sys: u32,
+        wake_reached_tx: Mutex<Option<mpsc::SyncSender<()>>>,
+        writer_held_rx: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+    impl crate::system_actor::SystemContentProvider for BlockingRollbackWakeProvider {
+        fn name(&self) -> &'static str {
+            "test_blocking_rollback_wake"
+        }
+        fn seed(
+            &self,
+            sctx: &mut crate::system_actor::SystemContentSeedContext<'_>,
+        ) -> Result<(), String> {
+            if sctx.solar_system_id == self.target_sys {
+                if let Some(tx) = self.wake_reached_tx.lock().unwrap().take() {
+                    tx.send(()).expect("signal wake reached");
+                }
+                if let Some(rx) = self.writer_held_rx.lock().unwrap().take() {
+                    rx.recv().expect("wait for concurrent WorldRepository writer");
+                }
+                return Err("injected rollback wake failure".into());
+            }
+            Ok(())
+        }
+    }
+
+    let ctx = Arc::new(test_ctx());
+    ctx.set_clock(Arc::new(eve_db::VirtualServerClock::with_fixed_base(
+        1_800_000_000,
+    )));
+    let user_id = 1_u64;
+    let cold_sys = 30_000_142_u32;
+    let char_a = 90_000_001_i64;
+    let ship_a = 100_000_001_i64;
+    let sess_id = 71_182_u64;
+    let now = ctx.now_unix();
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch_a) = snap.characters.get_mut(&char_a) {
+            ch_a.user_id = user_id;
+            ch_a.solar_system_id = cold_sys;
+            ch_a.station_id = None;
+            ch_a.structure_id = None;
+            ch_a.active_ship_id = ship_a;
+        }
+        if let Some(sh_a) = snap.items.get_mut(&ship_a) {
+            sh_a.owner_id = char_a;
+            sh_a.location_id = i64::from(cold_sys);
+            sh_a.flag = eve_db::InventoryFlag::None;
+        }
+        snap.sp6_lifecycle.disconnected_ships.insert(
+            char_a,
+            crate::sp6_lifecycle::DisconnectedShipEntry {
+                char_id: char_a,
+                ship_id: ship_a,
+                ship_type_id: 587,
+                solar_system_id: cold_sys,
+                disconnected_at_unix: now,
+                remove_at_unix: now + 60,
+                emergency_warp_dest: Some([500_000.0, 0.0, 0.0]),
+                last_position: [15_000.0, 0.0, 0.0],
+                last_velocity: [0.0, 0.0, 0.0],
+                removed_from_space: false,
+                pre_warp_position: Some([12_000.0, 0.0, 0.0]),
+            },
+        );
+    });
+
+    let (wake_reached_tx, wake_reached_rx) = mpsc::sync_channel::<()>(1);
+    let (writer_held_tx, writer_held_rx) = mpsc::sync_channel::<()>(1);
+    ctx.systems
+        .register_content_provider(Arc::new(BlockingRollbackWakeProvider {
+            target_sys: cold_sys,
+            wake_reached_tx: Mutex::new(Some(wake_reached_tx)),
+            writer_held_rx: Mutex::new(Some(writer_held_rx)),
+        }))
+        .expect("register provider");
+
+    let mut sess = SessionState::new(sess_id);
+    sess.user_id = Some(user_id);
+    ctx.db
+        .acquire_online_lock(user_id, sess.session_id, None, true, ctx.now_unix())
+        .expect("acquire session lock");
+
+    let ctx_writer = Arc::clone(&ctx);
+    let writer_thread = std::thread::spawn(move || {
+        wake_reached_rx
+            .recv()
+            .expect("wake reached before acquiring writer");
+        ctx_writer.db.with_mut_snapshot(|snap| {
+            writer_held_tx
+                .send(())
+                .expect("signal writer mutex acquired");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while ctx_writer
+                .db
+                .get_online_session(user_id)
+                .and_then(|os| os.character_id)
+                .is_some()
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "SelectCharacterID must enter OnlineSession rollback and clear runtime character_id while writer is held"
+                );
+                std::thread::yield_now();
+            }
+
+            // Rollback is now blocked on WorldRepository::writer while snap.sessions still shows
+            // char_a online; reconnect_hold_session MUST remain active so cluster_tick preserves disc.
+            assert_eq!(
+                snap.sessions.get(&user_id).and_then(|s| s.character_id),
+                Some(char_a)
+            );
+            assert_eq!(ctx_writer.reconnect_hold_session(char_a), Some(sess_id));
+            let disc = snap
+                .sp6_lifecycle
+                .disconnected_ships
+                .get(&char_a)
+                .expect("disconnected_ships entry present during blocked rollback");
+            assert!(
+                crate::sp6_lifecycle::is_disconnected_ship_valid_for_snap(
+                    &ctx_writer,
+                    snap,
+                    char_a,
+                    disc,
+                ),
+                "is_disconnected_ship_valid must remain true while OnlineSession rollback awaits writer"
+            );
+        });
+    });
+
+    let ctx_select = Arc::clone(&ctx);
+    let rt_handle = tokio::runtime::Handle::current();
+    let (select_res, sess) = tokio::task::spawn_blocking(move || {
+        let _rt_guard = rt_handle.enter();
+        let kw = HashMap::new();
+        let res = handle_char_unbound(
+            &ctx_select,
+            &mut sess,
+            "charUnboundMgr",
+            "SelectCharacterID",
+            &[PyRep::Integer(char_a)],
+            &kw,
+        );
+        (res, sess)
+    })
+    .await
+    .expect("spawn_blocking select task completes");
+
+    writer_thread.join().expect("writer thread completes cleanly");
+
+    let err = select_res
+        .expect("SelectCharacterID handled")
+        .expect_err("wake failure must reject SelectCharacterID");
+    assert_eq!(err.code, "SystemUnavailable");
+    assert!(ctx.reconnect_hold_session(char_a).is_none());
+    assert!(sess.character_id.is_none());
+    ctx.db.with_snapshot(|snap| {
+        assert!(snap
+            .sessions
+            .get(&user_id)
+            .and_then(|s| s.character_id)
+            .is_none());
+        assert!(snap.sp6_lifecycle.disconnected_ships.contains_key(&char_a));
+    });
+
+    crate::sp6_lifecycle::tick_background_cluster_with_step(&ctx, 1).await;
+    ctx.db.with_snapshot(|snap| {
+        assert!(snap.sp6_lifecycle.disconnected_ships.contains_key(&char_a));
+    });
+}

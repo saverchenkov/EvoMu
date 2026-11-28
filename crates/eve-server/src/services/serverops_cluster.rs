@@ -522,6 +522,8 @@ pub fn set_system_tidi_factor(ctx: &ServerContext, solar_system_id: u32, request
         1.0
     };
     let prev_effective_factor = get_system_tidi_factor(ctx, solar_system_id);
+    // Acquire rank-10 handle lookup BEFORE rank-35 `cluster_nodes.write()` (matches `clear_manual_system_tidi_override`).
+    let existing_handle = ctx.systems.get_handle(solar_system_id);
     let now_secs = ctx.now_unix() as f64;
     {
         let mut cn = ctx
@@ -542,8 +544,14 @@ pub fn set_system_tidi_factor(ctx: &ServerContext, solar_system_id: u32, request
             });
         autoscaler.pin_manual(now_secs, factor);
     }
-    let handle = ctx.systems.get_or_spawn(solar_system_id);
-    let old_factor = handle.set_tidi_factor_raw(factor);
+    // Update an already-live SystemHandle if present (re-fetching after releasing `cluster_nodes.write()`
+    // with zero locks held so concurrent cold->live wakes cannot miss the update); cold systems inherit
+    // `manual_tidi_overrides` and persisted TiDi notes when later woken without forcing activation here.
+    let live_handle = existing_handle.or_else(|| ctx.systems.get_handle(solar_system_id));
+    let old_factor = live_handle
+        .as_ref()
+        .map(|h| h.set_tidi_factor_raw(factor))
+        .unwrap_or(prev_effective_factor);
     persist_system_tidi_note(ctx, solar_system_id, factor);
     if (factor - prev_effective_factor).abs()
         >= crate::system_actor::tidi_autoscaler::TIDI_MIN_CHANGE_DELTA

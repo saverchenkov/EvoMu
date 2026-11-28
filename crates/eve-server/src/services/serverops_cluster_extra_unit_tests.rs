@@ -781,3 +781,45 @@ fn apply_system_tidi_from_autoscaler_clamps_without_waking_cold_system() {
     assert!(ctx.systems.get_handle(cold_sys).is_none());
     assert!(ctx.drain_notifications_for_char(char_id).is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_system_tidi_factor_keeps_cold_system_cold_and_applies_on_wake() {
+    let (ctx, _clock) = make_ctx(1_775_000_000);
+    let cold_sys = 30_002_187_u32;
+
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    assert_eq!(
+        ctx.systems.system_lifecycle_state(cold_sys),
+        crate::system_actor::SystemLifecycleState::Cold
+    );
+
+    assert!((set_system_tidi_factor(&ctx, cold_sys, 0.35) - 0.35).abs() < 1e-9);
+    assert!((set_system_tidi_factor(&ctx, cold_sys, 0.01) - 0.10).abs() < 1e-9);
+    assert!((set_system_tidi_factor(&ctx, cold_sys, 0.40) - 0.40).abs() < 1e-9);
+
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    assert_eq!(
+        ctx.systems.system_lifecycle_state(cold_sys),
+        crate::system_actor::SystemLifecycleState::Cold
+    );
+    assert!((get_system_tidi_factor(&ctx, cold_sys) - 0.40).abs() < 1e-9);
+
+    let nid = -(7_500_000_000_000_i64.saturating_add(i64::from(cold_sys)));
+    let persisted = ctx.db.with_snapshot(|snap| {
+        snap.owner_notes
+            .get(&nid)
+            .and_then(|n| serde_json::from_str::<f64>(&n.note).ok())
+    });
+    assert_eq!(persisted, Some(0.40));
+
+    let handle = ctx
+        .systems
+        .wake_for_session_arrival_async(
+            cold_sys,
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        )
+        .await
+        .expect("wake cold_sys");
+    assert!((handle.tidi_factor() - 0.40).abs() < 1e-9);
+    assert!((get_system_tidi_factor(&ctx, cold_sys) - 0.40).abs() < 1e-9);
+}

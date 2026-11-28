@@ -4631,3 +4631,55 @@ fn populate_persisted_space_objects_reconstructs_mid_warp_phases_and_preserves_a
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnected_emergency_warp_cluster_tick_wakes_with_disconnected_ship_reason() {
+    let ctx = ServerContext::with_repository(Arc::new(eve_db::WorldRepository::with_demo_seed()));
+    ctx.set_clock(Arc::new(eve_db::VirtualServerClock::with_fixed_base(
+        1_800_000_000,
+    )));
+    let char_id = 90_000_001_i64;
+    let cold_sys = 30_000_144_u32;
+    let now = ctx.now_unix();
+
+    let ship_id = ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&char_id).unwrap();
+        ch.solar_system_id = cold_sys;
+        ch.station_id = None;
+        ch.structure_id = None;
+        let sh_id = ch.active_ship_id;
+        if let Some(sh) = snap.items.get_mut(&sh_id) {
+            sh.location_id = i64::from(cold_sys);
+            sh.flag = InventoryFlag::None;
+        }
+        sh_id
+    });
+    with_mut_sp6_state(&ctx.db, |st| {
+        st.disconnected_ships.insert(
+            char_id,
+            DisconnectedShipEntry {
+                char_id,
+                ship_id,
+                ship_type_id: 587,
+                solar_system_id: cold_sys,
+                disconnected_at_unix: now,
+                remove_at_unix: now + 60,
+                emergency_warp_dest: Some([500_000.0, 0.0, 0.0]),
+                last_position: [15_000.0, 0.0, 0.0],
+                last_velocity: [0.0, 0.0, 0.0],
+                removed_from_space: false,
+                pre_warp_position: Some([15_000.0, 0.0, 0.0]),
+            },
+        );
+    });
+
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    on_advance_secs_internal(&ctx, now, 2, false, false);
+    assert!(ctx.systems.get_handle(cold_sys).is_some());
+    assert_eq!(
+        ctx.systems.last_wake_reason(cold_sys),
+        Some(crate::system_actor::SystemWakeReason::ClusterTick(
+            crate::system_actor::ClusterTickWakeReason::DisconnectedShip,
+        ))
+    );
+}
+

@@ -152,7 +152,13 @@ async fn issue_366_breacher_dot_respects_tether_and_records_killmail_assist_and_
         );
     });
 
-    let sys = ctx.systems.get_or_spawn(sys_id);
+    let sys = ctx
+        .systems
+        .wake_for_session_arrival(
+            sys_id,
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        )
+        .expect("wake system");
     let _ = sys.spawn_ball(make_ship_ball(victim_ship, 587, DVec3::ZERO)).await;
     let mut cs = CombatState::default();
     cs.is_tethered = true;
@@ -275,7 +281,13 @@ async fn issue_368_wormhole_jump_preserves_combat_state_and_spawns_distinct_exit
         snap.system_states.entry(dest_sys).or_default().wormhole_remaining_mass_kg = 100_000_000.0;
     });
 
-    let old_handle = ctx.systems.get_or_spawn(old_sys);
+    let old_handle = ctx
+        .systems
+        .wake_for_session_arrival(
+            old_sys,
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        )
+        .expect("wake system");
     let _ = old_handle.spawn_ball(make_ship_ball(ship_id, 587, DVec3::new(500.0, 0.0, 0.0))).await;
     let _ = old_handle
         .spawn_ball(Ball {
@@ -324,7 +336,13 @@ async fn issue_368_wormhole_jump_preserves_combat_state_and_spawns_distinct_exit
     };
     assert_ne!(exit_wh_id, entry_wh_id);
 
-    let dest_handle = ctx.systems.get_or_spawn(dest_sys);
+    let dest_handle = ctx
+        .systems
+        .wake_for_session_arrival(
+            dest_sys,
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        )
+        .expect("wake system");
     assert!(dest_handle.get_ball_snapshot(exit_wh_id).await.unwrap().is_some());
 
     let dest_cs = dest_handle.get_combat_state(ship_id).await.unwrap().expect("destination combat state");
@@ -341,7 +359,13 @@ async fn issue_369_sleeper_and_drifter_npcs_are_capacitor_immune_to_neut_and_nos
     let sleeper_npc = 1_100_007_002;
     let drifter_npc = 1_100_007_003;
 
-    let sys = ctx.systems.get_or_spawn(sys_id);
+    let sys = ctx
+        .systems
+        .wake_for_session_arrival(
+            sys_id,
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        )
+        .expect("wake system");
     let _ = sys.spawn_ball(make_ship_ball(attacker_ship, 622, DVec3::ZERO)).await;
     let _ = sys.spawn_ball(make_ship_ball(sleeper_npc, 30_190, DVec3::new(1_000.0, 0.0, 0.0))).await;
     let _ = sys.spawn_ball(make_ship_ball(drifter_npc, 37_472, DVec3::new(1_200.0, 0.0, 0.0))).await;
@@ -417,7 +441,13 @@ async fn arch_585_breacher_dot_respects_invuln_guards_and_preserves_destruction_
         );
     });
 
-    let sys = ctx.systems.get_or_spawn(sys_id);
+    let sys = ctx
+        .systems
+        .wake_for_session_arrival(
+            sys_id,
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        )
+        .expect("wake system");
     let _ = sys.spawn_ball(make_ship_ball(attacker_ship, 587, DVec3::ZERO)).await;
     let _ = sys
         .spawn_ball(make_ship_ball(victim_ship, 587, DVec3::new(500.0, 0.0, 0.0)))

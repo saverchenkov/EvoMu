@@ -1089,6 +1089,12 @@ async fn scan_mgr_get_signatures_expired_wormhole_runs_lifecycle_cleanup_in_seed
     let kw = HashMap::new();
 
     // 1. Seed system signatures and wormhole balls via GetSignatures.
+    ctx.systems
+        .wake_for_session_arrival(
+            sys_id,
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        )
+        .expect("wake Thera before GetSignatures");
     let seeded_rep = handle_scanning_and_wormholes(&ctx, &mut sess, "scanMgr", "GetSignatures", &[], &kw)
         .await
         .expect("handled")
@@ -1128,6 +1134,12 @@ async fn scan_mgr_get_signatures_expired_wormhole_runs_lifecycle_cleanup_in_seed
         exit_ball_id,
         crate::services::wormhole_lifecycle_ops::wormhole_exit_item_id_for_signature(dest_sys, &orig_sig_id)
     );
+    ctx.systems
+        .wake_for_session_arrival(
+            dest_sys,
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        )
+        .expect("wake dest_sys before snapshot");
     let _ = ensure_system_signatures(&ctx, sys_id).await;
     let dest_handle = ctx.systems.get_or_spawn(dest_sys);
     assert!(
@@ -1639,4 +1651,86 @@ async fn bf01_fleet_social_scanning_rejects_active_upwell_structure_control() {
             .unwrap_err();
         assert_eq!(err.code, expected, "scanMgr.{method}");
     }
+}
+
+#[tokio::test]
+async fn cold_system_cone_scan_and_accel_gate_never_wake_actor() {
+    let (ctx, _clock) = test_ctx_and_clock(1_700_000_000);
+    let char_id = 90_000_001_i64;
+    let ship_id = 500_999_001_i64;
+    let cold_sys = 30_000_144_u32;
+    let kw = HashMap::new();
+
+    let mut sess = make_session(char_id, cold_sys);
+    sess.ship_id = Some(ship_id);
+    let now = ctx.now_unix();
+    let user_id = ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = cold_sys;
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.user_id
+        } else {
+            1
+        }
+    });
+    let _ = ctx.db.acquire_online_lock(user_id, 1, Some(char_id), true, now);
+    sess.user_id = Some(user_id);
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    assert_eq!(
+        ctx.systems.system_lifecycle_state(cold_sys),
+        crate::system_actor::SystemLifecycleState::Cold
+    );
+
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let scan_rep = handle_scanning_and_wormholes(
+        &ctx,
+        &mut sess,
+        "scanMgr",
+        "ConeScan",
+        &[PyRep::Real(90.0), PyRep::Real(100_000.0)],
+        &kw,
+    )
+    .await
+    .expect("ConeScan handled")
+    .expect("ConeScan on cold system returns empty rowset");
+    match scan_rep {
+        PyRep::Rowset { columns, rows } => {
+            assert_eq!(columns, vec!["ballID", "typeID", "distance", "x", "y", "z"]);
+            assert!(rows.is_empty());
+        }
+        other => panic!("expected empty PyRep::Rowset from cold ConeScan, got {other:?}"),
+    }
+    let dscan_notifs = ctx.drain_notifications_for_char(char_id);
+    let dscan_done = dscan_notifs
+        .iter()
+        .find(|n| n.event == "OnDirectionalScanComplete")
+        .expect("OnDirectionalScanComplete emitted on cold ConeScan");
+    assert_eq!(
+        dscan_done.args.get(2),
+        Some(&PyRep::Tuple(vec![
+            PyRep::Real(0.0),
+            PyRep::Real(0.0),
+            PyRep::Real(1.0),
+        ]))
+    );
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+
+    let gate_err = handle_scanning_and_wormholes(
+        &ctx,
+        &mut sess,
+        "beyonce",
+        "ActivateAccelerationGate",
+        &[PyRep::Integer(700_999_001)],
+        &kw,
+    )
+    .await
+    .expect("ActivateAccelerationGate handled")
+    .expect_err("ActivateAccelerationGate on cold system must fail closed");
+    assert_eq!(gate_err.code, "ShipNotInSpace");
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    assert_eq!(
+        ctx.systems.system_lifecycle_state(cold_sys),
+        crate::system_actor::SystemLifecycleState::Cold
+    );
 }
