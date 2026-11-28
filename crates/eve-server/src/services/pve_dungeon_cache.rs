@@ -171,6 +171,19 @@ const SHATTERED_DEBRIS_DUNGEON_ID: u32 = 3790;
 
 /// Returns `(has_any_shd_record, active_instance_id_opt)` for `SHD-<sys_id>` across
 /// `PveExplorationRegistry` and `snap.cosmic_anomalies` (`#1542` shattered C1-C6 consistency).
+async fn ensure_live_pve_sites_seeded_bridge(
+    ctx: &ServerContext,
+    session: &SessionState,
+    sys_id: SolarSystemId,
+    require_undocked: bool,
+) {
+    let docked_ok = !require_undocked
+        || (session.station_id.is_none() && session.structure_id.is_none());
+    if docked_ok && ctx.systems.get_handle(sys_id).is_some() {
+        ensure_system_pve_sites_seeded(ctx, sys_id).await;
+    }
+}
+
 fn shattered_debris_instance_in_state(
     ctx: &ServerContext,
     sys_id: SolarSystemId,
@@ -1239,12 +1252,7 @@ pub async fn handle(
                 client_error: None,
             }));
         };
-        if session.station_id.is_none()
-            && session.structure_id.is_none()
-            && ctx.systems.get_handle(sys_id).is_some()
-        {
-            ensure_system_pve_sites_seeded(ctx, sys_id).await;
-        }
+        ensure_live_pve_sites_seeded_bridge(ctx, session, sys_id, true).await;
         let mut content_pieces = Vec::new();
         let sec = sys_info.security_status;
         let anomalies = registry_instances(ctx, sys_id, false);
@@ -1428,9 +1436,7 @@ pub async fn handle(
         }
 
         if resolved_pos.is_none() && deterministic_cold_mining_match {
-            if ctx.systems.get_handle(sys_id).is_some() {
-                ensure_system_pve_sites_seeded(ctx, sys_id).await;
-            }
+            ensure_live_pve_sites_seeded_bridge(ctx, session, sys_id, false).await;
             let (re_pve_pos, re_pve_unscanned, _) =
                 resolve_warp_target_readonly(ctx, char_id, sys_id, target_iid, target_did);
             if re_pve_unscanned {
@@ -1569,19 +1575,14 @@ pub async fn handle(
             client_error: None,
         }));
     };
-    let in_system_undocked = session.station_id.is_none() && session.structure_id.is_none();
     match method {
         "GetCombatAnomalyInstances" => {
-            if in_system_undocked && ctx.systems.get_handle(sys_id).is_some() {
-                ensure_system_pve_sites_seeded(ctx, sys_id).await;
-            }
+            ensure_live_pve_sites_seeded_bridge(ctx, session, sys_id, true).await;
             let by_dungeon = combat_anomaly_instances_readonly(ctx, sys_id, true);
             Some(Ok(instances_reply(sys_id, by_dungeon)))
         }
         "GetCombatAnomaliesCount" => {
-            if in_system_undocked && ctx.systems.get_handle(sys_id).is_some() {
-                ensure_system_pve_sites_seeded(ctx, sys_id).await;
-            }
+            ensure_live_pve_sites_seeded_bridge(ctx, session, sys_id, true).await;
             let instances = combat_anomaly_instances_readonly(ctx, sys_id, false);
             let count: usize = instances.values().map(|v| v.len()).sum();
             Some(Ok(PyRep::Dict(vec![(
@@ -1743,9 +1744,7 @@ pub async fn handle(
         }
         _ => {
             // GetSignatureInstances: probe-only exploration sites plus SDE-seeded ore/gas signatures.
-            if in_system_undocked && ctx.systems.get_handle(sys_id).is_some() {
-                ensure_system_pve_sites_seeded(ctx, sys_id).await;
-            }
+            ensure_live_pve_sites_seeded_bridge(ctx, session, sys_id, true).await;
             let mut out = registry_instances(ctx, sys_id, true);
             let now = ctx.now_unix();
             ctx.db.with_snapshot(|snap| {
