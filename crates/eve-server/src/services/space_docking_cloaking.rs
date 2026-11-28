@@ -997,6 +997,26 @@ struct CosmicWormholePostTxSummary {
     fallback_exit_pos: Option<DVec3>,
 }
 
+fn system_transition_failed_error(message: impl Into<String>) -> BridgeRpcError {
+    BridgeRpcError {
+        code: "SystemTransitionFailed".into(),
+        message: message.into(),
+        client_error: None,
+    }
+}
+
+fn cancel_wormhole_jump_failed(
+    ctx: &ServerContext,
+    char_id: i64,
+    message: impl Into<String>,
+) -> BridgeRpcError {
+    ctx.emit_typed(
+        crate::router::NotificationTarget::Character(char_id),
+        crate::router::notify_registry::OnWormholeJumpCancel,
+    );
+    system_transition_failed_error(message)
+}
+
 struct CosmicWormholePreparedJump {
     now_unix: u64,
     ship_mass: f64,
@@ -1057,11 +1077,9 @@ pub(crate) async fn execute_cosmic_wormhole_jump(
         }
         Ok(WormholeJumpTxOutcome::Jumped(info)) => {
             let Some(taken) = prep.taken_opt.take() else {
-                return Some(Err(BridgeRpcError {
-                    code: "SystemTransitionFailed".into(),
-                    message: format!("Ship {ship_id} is no longer in solar system {old_sys}"),
-                    client_error: None,
-                }));
+                return Some(Err(system_transition_failed_error(format!(
+                    "Ship {ship_id} is no longer in solar system {old_sys}"
+                ))));
             };
             complete_cosmic_wormhole_arrival(
                 ctx,
@@ -1209,15 +1227,11 @@ async fn prepare_and_take_cosmic_wormhole_jump(
             None => false,
         };
         if !ship_in_origin {
-            ctx.emit_typed(
-                crate::router::NotificationTarget::Character(char_id),
-                crate::router::notify_registry::OnWormholeJumpCancel,
-            );
-            return Some(Err(BridgeRpcError {
-                code: "SystemTransitionFailed".into(),
-                message: format!("Ship {ship_id} is no longer in solar system {old_sys}"),
-                client_error: None,
-            }));
+            return Some(Err(cancel_wormhole_jump_failed(
+                ctx,
+                char_id,
+                format!("Ship {ship_id} is no longer in solar system {old_sys}"),
+            )));
         }
         let dest_h = match ctx
             .systems
@@ -1229,18 +1243,14 @@ async fn prepare_and_take_cosmic_wormhole_jump(
         {
             Ok(dh) => dh,
             Err(e) => {
-                ctx.emit_typed(
-                    crate::router::NotificationTarget::Character(char_id),
-                    crate::router::notify_registry::OnWormholeJumpCancel,
-                );
-                return Some(Err(BridgeRpcError {
-                    code: "SystemTransitionFailed".into(),
-                    message: format!(
+                return Some(Err(cancel_wormhole_jump_failed(
+                    ctx,
+                    char_id,
+                    format!(
                         "Failed to activate destination solar system {}: {e}",
                         preflight.dest_sys
                     ),
-                    client_error: None,
-                }));
+                )));
             }
         };
         let taken = match old_handle.as_ref() {
@@ -1248,15 +1258,11 @@ async fn prepare_and_take_cosmic_wormhole_jump(
             None => None,
         };
         let Some(taken) = taken else {
-            ctx.emit_typed(
-                crate::router::NotificationTarget::Character(char_id),
-                crate::router::notify_registry::OnWormholeJumpCancel,
-            );
-            return Some(Err(BridgeRpcError {
-                code: "SystemTransitionFailed".into(),
-                message: format!("Ship {ship_id} is no longer in solar system {old_sys}"),
-                client_error: None,
-            }));
+            return Some(Err(cancel_wormhole_jump_failed(
+                ctx,
+                char_id,
+                format!("Ship {ship_id} is no longer in solar system {old_sys}"),
+            )));
         };
         (Some(dest_h), Some(taken))
     } else {
@@ -1773,19 +1779,19 @@ async fn spawn_arriving_wormhole_ship(
                 crate::system_actor::SessionArrivalWakeReason::Jump,
             )
             .await
-            .map_err(|e| BridgeRpcError {
-                code: "SystemTransitionFailed".into(),
-                message: format!("Failed to activate destination solar system {dest_sys_id}: {e}"),
-                client_error: None,
+            .map_err(|e| {
+                system_transition_failed_error(format!(
+                    "Failed to activate destination solar system {dest_sys_id}: {e}"
+                ))
             })?,
     };
     let spawn_tick = new_handle
         .spawn_ball_with_meta(new_ball, combat_state, slim_meta)
         .await
-        .map_err(|e| BridgeRpcError {
-            code: "SystemTransitionFailed".into(),
-            message: format!("Failed to spawn ship {ship_id} in solar system {dest_sys_id}: {e}"),
-            client_error: None,
+        .map_err(|e| {
+            system_transition_failed_error(format!(
+                "Failed to spawn ship {ship_id} in solar system {dest_sys_id}: {e}"
+            ))
         })?;
     record_session_change_timer(ctx, char_id, now_unix, dest_sys_id, spawn_tick, "wormhole_jump");
     crate::services::combat_crimewatch::schedule_highsec_criminal_concord_if_needed(
