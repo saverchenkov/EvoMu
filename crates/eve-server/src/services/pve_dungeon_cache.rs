@@ -21,7 +21,8 @@ use crate::services::mining_sites::{
     resolve_gas_site, resolve_ore_site, COSMIC_ORE_SITES, GAS_SITES,
 };
 use crate::services::pve_exploration::{
-    is_lifetime_expired, is_site_expired_in_reg, now_sec, read_pve_exploration_reg,
+    ensure_system_pve_sites_seeded, is_lifetime_expired, is_site_expired_in_reg, now_sec,
+    read_pve_exploration_reg,
 };
 use crate::services::pve_dungeon_editor::{
     handle_gm_dungeon_editor_op, resolve_dungeon_rooms_readonly,
@@ -166,6 +167,50 @@ fn instances_reply(sys_id: SolarSystemId, by_dungeon: BTreeMap<u32, Vec<i64>>) -
     PyRep::Dict(vec![(PyRep::Integer(sys_id as i64), PyRep::Dict(inner))])
 }
 
+const SHATTERED_DEBRIS_DUNGEON_ID: u32 = 3790;
+
+/// Returns `(has_any_shd_record, active_instance_id_opt)` for `SHD-<sys_id>` across
+/// `PveExplorationRegistry` and `snap.cosmic_anomalies` (`#1542` shattered C1-C6 consistency).
+fn shattered_debris_instance_in_state(
+    ctx: &ServerContext,
+    sys_id: SolarSystemId,
+) -> (bool, Option<i64>) {
+    let expected_id = format!("SHD-{sys_id}");
+    let (reg_seen, reg_active_iid) = read_pve_exploration_reg(ctx, |reg| {
+        let now = now_sec(reg);
+        let mut seen = false;
+        for s in reg.sites_by_system.get(&sys_id).into_iter().flatten() {
+            if s.site_category == "ShatteredDebris" || s.site_id == expected_id {
+                seen = true;
+                if !s.cleared && !is_site_expired_in_reg(reg, s, now) {
+                    return (true, Some(reg.exploration_site_id(s).as_i64()));
+                }
+            }
+        }
+        (seen, None)
+    });
+    if reg_active_iid.is_some() {
+        return (true, reg_active_iid);
+    }
+    let now = ctx.now_unix();
+    let (anom_seen, anom_active_iid) = ctx.db.with_snapshot(|snap| {
+        let mut seen = false;
+        for a in snap.cosmic_anomalies.get(&sys_id).into_iter().flatten() {
+            if a.anomaly_id == expected_id {
+                seen = true;
+                if !a.cleared && !is_lifetime_expired(a.created_unix, a.lifetime_seconds, now) {
+                    return (true, Some(registry_instance_id(&a.anomaly_id)));
+                }
+            }
+        }
+        (seen, None)
+    });
+    if anom_active_iid.is_some() {
+        return (true, anom_active_iid);
+    }
+    (reg_seen || anom_seen, None)
+}
+
 fn anomaly_instances(ctx: &ServerContext, sys_id: SolarSystemId, kind: &str) -> BTreeMap<u32, Vec<i64>> {
     let mut out: BTreeMap<u32, Vec<i64>> = BTreeMap::new();
     let now = ctx.now_unix();
@@ -182,6 +227,14 @@ fn anomaly_instances(ctx: &ServerContext, sys_id: SolarSystemId, kind: &str) -> 
             out.entry(did).or_default().push(iid);
         }
     });
+    if kind == "OreAnomaly" {
+        if let (_, Some(shd_iid)) = shattered_debris_instance_in_state(ctx, sys_id) {
+            let entry = out.entry(SHATTERED_DEBRIS_DUNGEON_ID).or_default();
+            if entry.is_empty() {
+                entry.push(shd_iid);
+            }
+        }
+    }
     out
 }
 
@@ -328,7 +381,10 @@ fn deterministic_unseeded_ore_anomaly_dungeons(
     let (is_wh, wh_class_opt) = is_wormhole_mining_system(sde, sys_id, sys);
     if is_wh {
         let wh_c = wh_class_opt.unwrap_or(3);
-        let is_shattered = matches!(wh_c, 12..=18)
+        if matches!(wh_c, 13..=18) {
+            return out;
+        }
+        let is_shattered = wh_c == 12
             || sde
                 .celestials_in_system_slice(sys_id)
                 .iter()
@@ -383,11 +439,29 @@ fn ore_anomaly_instances_readonly(
     if already_seeded {
         return anomaly_instances(ctx, sys_id, "OreAnomaly");
     }
+    let (has_shd, active_shd_iid) = shattered_debris_instance_in_state(ctx, sys_id);
     let mut out: BTreeMap<u32, Vec<i64>> = BTreeMap::new();
     for did in deterministic_unseeded_ore_anomaly_dungeons(&ctx.sde, sys_id) {
+        if did == SHATTERED_DEBRIS_DUNGEON_ID {
+            if has_shd {
+                if let Some(iid) = active_shd_iid {
+                    out.entry(did).or_default().push(iid);
+                }
+                continue;
+            }
+        }
         out.entry(did)
             .or_default()
             .push(deterministic_mining_instance_id(did, sys_id));
+    }
+    if let Some(iid) = active_shd_iid {
+        out.entry(SHATTERED_DEBRIS_DUNGEON_ID)
+            .or_default()
+            .retain(|&id| id == iid);
+        let entry = out.entry(SHATTERED_DEBRIS_DUNGEON_ID).or_default();
+        if entry.is_empty() {
+            entry.push(iid);
+        }
     }
     out
 }
@@ -457,6 +531,76 @@ fn is_unscanned_mining_signature(
                 .is_some_and(|(wh_gas_did, _)| wh_gas_did == did))
 }
 
+/// Validates ship-level warpability constraints (pre-warp checks, active warp, movement/tackle/cloak
+/// locks, and minimum 150 km warp capacitor) before lazy site seeding can mutate the database.
+async fn validate_pre_agency_warp(
+    ctx: &ServerContext,
+    sys_handle: &crate::system_actor::SystemHandle,
+    char_id: i64,
+    ship_id: i64,
+    sys_id: SolarSystemId,
+    pre_ball: &eve_destiny::Ball,
+) -> Result<(), BridgeRpcError> {
+    crate::services::nav_warp_interdiction::validate_pre_warp_common(
+        ctx, char_id, ship_id, sys_id, sys_handle,
+    )
+    .await?;
+    crate::services::nav_warp_interdiction::ensure_not_in_active_warp(&pre_ball.mode)?;
+    crate::services::space_destiny::sync_ship_cloak_and_mjfg_from_fitting(
+        ctx, char_id, sys_id, ship_id,
+    )
+    .await;
+    ctx.validate_ship_movement(
+        char_id,
+        ship_id,
+        crate::services::space_nav_movement_guard::MovementIntent::AgencyWarp { sys_id },
+    )
+    .await?;
+
+    let (base_warp_cap_need, sde_max_cap) = ctx
+        .sde
+        .types
+        .get(&pre_ball.type_id)
+        .map(|t| {
+            let wcn = t.default_attributes.get(&153).copied().unwrap_or(1.24e-6);
+            let cap = t.default_attributes.get(&482).copied().unwrap_or(250.0);
+            (wcn, cap)
+        })
+        .unwrap_or((1.24e-6, 250.0));
+    let wdo_lvl = ctx.db.with_snapshot(|snap| {
+        snap.skills
+            .get(&char_id)
+            .and_then(|m| m.get(&3455))
+            .map(|s| s.level.min(5))
+            .unwrap_or(0)
+    });
+    let eff_warp_cap_need = base_warp_cap_need * (1.0 - 0.10 * (wdo_lvl as f64));
+    let cap_per_m = (eff_warp_cap_need * pre_ball.mass) / 149_597_870_700.0;
+    if cap_per_m > 0.0 {
+        if let Ok(Some(mut cs)) = sys_handle.get_combat_state(ship_id).await {
+            if (cs.max_capacitor - 250.0).abs() < 1e-6
+                && (cs.capacitor - 250.0).abs() < 1e-6
+                && sde_max_cap > 250.0
+            {
+                cs.capacitor = sde_max_cap;
+            }
+            if (cs.capacitor / cap_per_m) < 150_000.0 {
+                return Err(BridgeRpcError::not_enough_capacitor(
+                    Some(ship_id),
+                    "warp_150km",
+                    150_000.0 * cap_per_m,
+                    cs.capacitor,
+                    format!(
+                        "Insufficient capacitor ({:.3} GJ) to initiate minimum 150 km warp",
+                        cs.capacitor
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Resolves an already-populated content warp target read-only.
 /// Returns `(resolved_pos, unscanned_blocked, mining_seeded)`.
 fn resolve_warp_target_readonly(
@@ -467,6 +611,7 @@ fn resolve_warp_target_readonly(
     target_did: Option<u32>,
 ) -> (Option<glam::DVec3>, bool, bool) {
     let mut unscanned_blocked = false;
+    let synth_shd_iid = deterministic_mining_instance_id(SHATTERED_DEBRIS_DUNGEON_ID, sys_id);
     let mut resolved_pos = read_pve_exploration_reg(ctx, |reg| {
         let now = now_sec(reg);
         for s in reg.sites_by_system.get(&sys_id).into_iter().flatten() {
@@ -474,7 +619,16 @@ fn resolve_warp_target_readonly(
                 continue;
             }
             let iid = reg.exploration_site_id(s).as_i64();
-            if Some(iid) == target_iid || (target_iid.is_none() && Some(s.dungeon_id) == target_did) {
+            let is_shd_site = s.site_category == "ShatteredDebris"
+                || (s.dungeon_id == SHATTERED_DEBRIS_DUNGEON_ID && s.site_id.starts_with("SHD-"));
+            let matches_shd_alias = is_shd_site
+                && (target_iid == Some(synth_shd_iid)
+                    || target_iid == Some(registry_instance_id(&s.site_id)))
+                && (target_did.is_none() || target_did == Some(SHATTERED_DEBRIS_DUNGEON_ID));
+            if Some(iid) == target_iid
+                || matches_shd_alias
+                || (target_iid.is_none() && Some(s.dungeon_id) == target_did)
+            {
                 if s.probe_required
                     && !is_site_scanned_by_character(ctx, char_id, sys_id, &s.site_id)
                 {
@@ -507,6 +661,17 @@ fn resolve_warp_target_readonly(
                         || matches_synthetic_iid
                         || (target_iid.is_none() && Some(did) == target_did)
                     {
+                        return Some(glam::DVec3::from_array(a.position));
+                    }
+                } else if a.anomaly_id.starts_with("SHD-") {
+                    let shd_iid = registry_instance_id(&a.anomaly_id);
+                    let matches_shd = target_iid == Some(shd_iid)
+                        || (target_iid == Some(synth_shd_iid)
+                            && (target_did.is_none()
+                                || target_did == Some(SHATTERED_DEBRIS_DUNGEON_ID)))
+                        || (target_iid.is_none()
+                            && target_did == Some(SHATTERED_DEBRIS_DUNGEON_ID));
+                    if matches_shd {
                         return Some(glam::DVec3::from_array(a.position));
                     }
                 }
@@ -1074,6 +1239,12 @@ pub async fn handle(
                 client_error: None,
             }));
         };
+        if session.station_id.is_none()
+            && session.structure_id.is_none()
+            && ctx.systems.get_handle(sys_id).is_some()
+        {
+            ensure_system_pve_sites_seeded(ctx, sys_id).await;
+        }
         let mut content_pieces = Vec::new();
         let sec = sys_info.security_status;
         let anomalies = registry_instances(ctx, sys_id, false);
@@ -1171,7 +1342,7 @@ pub async fn handle(
             }
         };
 
-        let (resolved_pos, unscanned_blocked, mining_seeded) =
+        let (mut resolved_pos, unscanned_blocked, mining_seeded) =
             resolve_warp_target_readonly(ctx, char_id, sys_id, target_iid, target_did);
         if unscanned_blocked {
             return Some(Err(BridgeRpcError {
@@ -1190,16 +1361,27 @@ pub async fn handle(
                     client_error: None,
                 }));
             }
-            deterministic_cold_mining_match = !mining_seeded
-                && (target_iid.is_some() || target_did.is_some())
+            let has_any_ice_row = ctx.db.with_snapshot(|snap| {
+                snap.cosmic_anomalies
+                    .get(&sys_id)
+                    .is_some_and(|list| list.iter().any(|a| a.anomaly_type == ICE_BELT_ANOMALY_TYPE))
+            });
+            let shd_hash_iid = registry_instance_id(&format!("SHD-{sys_id}"));
+            let matches_target = |did: u32| {
+                let matches_iid = target_iid.is_none_or(|iid| {
+                    iid == deterministic_mining_instance_id(did, sys_id)
+                        || (did == SHATTERED_DEBRIS_DUNGEON_ID && iid == shd_hash_iid)
+                });
+                matches_iid && target_did.is_none_or(|d| d == did)
+            };
+            let matches_cold_ore = !mining_seeded
                 && deterministic_unseeded_ore_anomaly_dungeons(&ctx.sde, sys_id)
                     .into_iter()
-                    .chain(unseeded_ice_belt_dungeon_for_system(ctx, sys_id))
-                    .any(|did| {
-                        target_iid
-                            .is_none_or(|iid| iid == deterministic_mining_instance_id(did, sys_id))
-                            && target_did.is_none_or(|d| d == did)
-                    });
+                    .any(matches_target);
+            let matches_cold_ice = !has_any_ice_row
+                && unseeded_ice_belt_dungeon_for_system(ctx, sys_id).is_some_and(matches_target);
+            deterministic_cold_mining_match =
+                (target_iid.is_some() || target_did.is_some()) && (matches_cold_ore || matches_cold_ice);
             if !deterministic_cold_mining_match {
                 return Some(Err(rpc_msg_err(
                     "SiteNotFound",
@@ -1209,18 +1391,6 @@ pub async fn handle(
                 )));
             }
         }
-
-        let dest_pos_opt = match resolved_pos {
-            Some(p) if p.is_finite() => Some(p),
-            Some(_) => {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidCoordinates".into(),
-                    message: "Resolved site coordinates are not finite".into(),
-                    client_error: None,
-                }));
-            }
-            None => None,
-        };
 
         let Some(handle) = ctx.systems.get_handle(sys_id) else {
             return Some(Err(BridgeRpcError::ship_not_in_space(
@@ -1244,14 +1414,66 @@ pub async fn handle(
             )));
         };
 
-        let Some(dest_pos) = dest_pos_opt else {
-            let _ = deterministic_cold_mining_match;
-            return Some(Err(rpc_msg_err(
-                "SiteNotFound",
-                format!(
-                    "Target content site ({target_iid:?}, {target_did:?}) not found in system {sys_id}"
-                ),
-            )));
+        if let Err(e) = validate_pre_agency_warp(
+            ctx,
+            &handle,
+            char_id,
+            ship_id,
+            sys_id,
+            &current_ball,
+        )
+        .await
+        {
+            return Some(Err(e));
+        }
+
+        if resolved_pos.is_none() && deterministic_cold_mining_match {
+            if ctx.systems.get_handle(sys_id).is_some() {
+                ensure_system_pve_sites_seeded(ctx, sys_id).await;
+            }
+            let (re_pve_pos, re_pve_unscanned, _) =
+                resolve_warp_target_readonly(ctx, char_id, sys_id, target_iid, target_did);
+            if re_pve_unscanned {
+                return Some(Err(BridgeRpcError {
+                    code: "SignatureNotScanned".into(),
+                    message: "Cosmic signature must be probe-scanned to 100% before warping".into(),
+                    client_error: None,
+                }));
+            }
+            resolved_pos = re_pve_pos;
+            if resolved_pos.is_none() {
+                crate::services::mining_sites::materialize_mining_sites_on_live_warp(ctx, sys_id)
+                    .await;
+                let (re_pos, re_unscanned, _) =
+                    resolve_warp_target_readonly(ctx, char_id, sys_id, target_iid, target_did);
+                if re_unscanned {
+                    return Some(Err(BridgeRpcError {
+                        code: "SignatureNotScanned".into(),
+                        message: "Cosmic signature must be probe-scanned to 100% before warping".into(),
+                        client_error: None,
+                    }));
+                }
+                resolved_pos = re_pos;
+            }
+        }
+
+        let dest_pos = match resolved_pos {
+            Some(p) if p.is_finite() => p,
+            Some(_) => {
+                return Some(Err(BridgeRpcError {
+                    code: "InvalidCoordinates".into(),
+                    message: "Resolved site coordinates are not finite".into(),
+                    client_error: None,
+                }));
+            }
+            None => {
+                return Some(Err(rpc_msg_err(
+                    "SiteNotFound",
+                    format!(
+                        "Target content site ({target_iid:?}, {target_did:?}) not found in system {sys_id}"
+                    ),
+                )));
+            }
         };
 
         let warp_dist = current_ball.position.distance(dest_pos);
@@ -1347,12 +1569,19 @@ pub async fn handle(
             client_error: None,
         }));
     };
+    let in_system_undocked = session.station_id.is_none() && session.structure_id.is_none();
     match method {
         "GetCombatAnomalyInstances" => {
+            if in_system_undocked && ctx.systems.get_handle(sys_id).is_some() {
+                ensure_system_pve_sites_seeded(ctx, sys_id).await;
+            }
             let by_dungeon = combat_anomaly_instances_readonly(ctx, sys_id, true);
             Some(Ok(instances_reply(sys_id, by_dungeon)))
         }
         "GetCombatAnomaliesCount" => {
+            if in_system_undocked && ctx.systems.get_handle(sys_id).is_some() {
+                ensure_system_pve_sites_seeded(ctx, sys_id).await;
+            }
             let instances = combat_anomaly_instances_readonly(ctx, sys_id, false);
             let count: usize = instances.values().map(|v| v.len()).sum();
             Some(Ok(PyRep::Dict(vec![(
@@ -1514,6 +1743,9 @@ pub async fn handle(
         }
         _ => {
             // GetSignatureInstances: probe-only exploration sites plus SDE-seeded ore/gas signatures.
+            if in_system_undocked && ctx.systems.get_handle(sys_id).is_some() {
+                ensure_system_pve_sites_seeded(ctx, sys_id).await;
+            }
             let mut out = registry_instances(ctx, sys_id, true);
             let now = ctx.now_unix();
             ctx.db.with_snapshot(|snap| {

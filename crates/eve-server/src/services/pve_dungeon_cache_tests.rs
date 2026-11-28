@@ -191,8 +191,6 @@ async fn dungeon_cache_and_editor_metadata_rpc_handlers() {
         })
         .await;
 
-    // Seed combat anomalies for get_content_data in Track 2b-1 (deferred to Track 2b-2).
-    ensure_system_pve_sites_seeded(&ctx, sys_id).await;
     let agency_list = handle(
         &ctx,
         &mut session,
@@ -1157,9 +1155,7 @@ async fn agency_get_content_data_and_warp_prechecks_are_fail_closed_and_read_pur
         !reg.seeded_systems.get(&ice_sys).copied().unwrap_or(false)
     }));
 
-    // Activating `ice_sys` seeds mining/ice providers cleanly; seed combat anomalies for get_content_data until 2b-2.
     let sys_h = ctx.systems.get_or_spawn(ice_sys);
-    ensure_system_pve_sites_seeded(&ctx, ice_sys).await;
     sys_h
         .spawn_ball_with_combat(
             eve_destiny::Ball {
@@ -1187,7 +1183,10 @@ async fn agency_get_content_data_and_warp_prechecks_are_fail_closed_and_read_pur
                 .any(|a| matches!(a.anomaly_type.as_str(), "OreAnomaly" | "IceBelt"))
         })
     };
-    assert!(has_ore_anom_seeded());
+    assert!(!has_ore_anom_seeded());
+    let pre_mining_anom_count = ctx
+        .db
+        .with_snapshot(|s| s.cosmic_anomalies.get(&ice_sys).map(|v| v.len()).unwrap_or(0));
 
     let seeded_pre_warp_content = handle(
         &ctx,
@@ -1322,13 +1321,19 @@ async fn agency_get_content_data_and_warp_prechecks_are_fail_closed_and_read_pur
     taken_ship.ball.mode = eve_destiny::MovementMode::Stop;
     sys_h.restore_ball(taken_ship).await.unwrap();
 
-    // 5. Insufficient capacitor for minimum 150 km warp fails closed with zero DB writes.
+    // 5. Insufficient capacitor for minimum 150 km warp fails closed before mining DB seeding.
     sys_h.set_capacitor(ship_id, 0.0).await.unwrap();
     assert_agency_warp_err_pure(&ctx, &mut sess, &kw, target.clone(), "NotEnoughCapacitor").await;
     assert_agency_warp_err_pure(&ctx, &mut sess, &kw, mining_target.clone(), "NotEnoughCapacitor").await;
     sys_h.set_capacitor(ship_id, 300.0).await.unwrap();
 
-    // 6. Active immobilizing module (Bastion 33400) fails closed with zero DB writes.
+    assert!(!has_ore_anom_seeded());
+    assert_eq!(
+        ctx.db.with_snapshot(|s| s.cosmic_anomalies.get(&ice_sys).map(|v| v.len()).unwrap_or(0)),
+        pre_mining_anom_count
+    );
+
+    // 6. Active immobilizing module (Bastion 33400) fails closed before mining DB seeding.
     let bastion_mod_id = 99_180_334_i64;
     ctx.db.with_mut_snapshot(|snap| {
         snap.items.insert(
@@ -1363,6 +1368,7 @@ async fn agency_get_content_data_and_warp_prechecks_are_fail_closed_and_read_pur
         eve_proto::UserErrorKey::WarpDisrupted.as_str(),
     )
     .await;
+    assert!(!has_ore_anom_seeded());
     ctx.db.with_mut_snapshot(|snap| {
         snap.module_active_states.remove(&bastion_mod_id);
         snap.items.remove(&bastion_mod_id);
@@ -1540,7 +1546,7 @@ async fn dungeon_instance_cache_mgr_docked_and_range_reads_are_read_pure_and_fai
     assert_eq!(ctx.db.tx_commit_count(), commits0);
 
     // Activate `ice_sys` via system arrival wake; subsequent undocked & docked reads stay matched and read-pure.
-    ensure_system_pve_sites_seeded(&ctx, ice_sys).await;
+    let _ = ctx.systems.get_or_spawn(ice_sys);
     let undocked_combat = call_dungeon_cache(&ctx, &mut undocked, "GetCombatAnomalyInstances", &[]).await;
     let undocked_combat_cnt = call_dungeon_cache(&ctx, &mut undocked, "GetCombatAnomaliesCount", &[]).await;
     let undocked_ore = call_dungeon_cache(&ctx, &mut undocked, "GetOreAnomalyInstances", &[]).await;

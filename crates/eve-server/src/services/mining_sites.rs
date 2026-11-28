@@ -1415,7 +1415,6 @@ pub(crate) fn seed_resource_sites_in_activation(
         return;
     }
     let sys_id = target.solar_system_id();
-    let now = target.now_unix_secs();
     let (wh_class, _, is_shattered, _) =
         crate::services::wormhole_lifecycle_ops::system_wormhole_profile_sde(sde, sys_id);
     let is_special_wh = (13..=18).contains(&wh_class)
@@ -1423,42 +1422,15 @@ pub(crate) fn seed_resource_sites_in_activation(
 
     if let super::pve_content_providers::ActivationBallSink::SeedCtx(seed_ctx) = target {
         tick_sov_prospecting_deposit_respawn_in_seed_ctx(seed_ctx, sde, db);
-    }
-    if !is_special_wh {
-        let has_any_ice = db.with_snapshot(|snap| {
-            snap.cosmic_anomalies
-                .get(&sys_id)
-                .is_some_and(|l| l.iter().any(|a| a.anomaly_type == "IceBelt"))
-        });
-        if has_any_ice {
-            if let super::pve_content_providers::ActivationBallSink::SeedCtx(seed_ctx) = target {
+        if !is_special_wh {
+            let has_any_ice = db.with_snapshot(|snap| {
+                snap.cosmic_anomalies
+                    .get(&sys_id)
+                    .is_some_and(|l| l.iter().any(|a| a.anomaly_type == "IceBelt"))
+            });
+            if has_any_ice {
                 super::space_mining_harvest::tick_ice_belt_respawn_in_seed_ctx(seed_ctx, sde, db);
             }
-        } else {
-            let (ice_old_ids, ice_newly_spawned) =
-                super::space_mining_harvest::tick_ice_belt_respawn_core(sde, db, sys_id, now);
-            for old_id in ice_old_ids {
-                target.remove_ball(old_id);
-            }
-            for (aid, tid, units, uvol, rad, pos) in ice_newly_spawned {
-                let (st, ball) =
-                    super::space_mining_harvest::build_ice_belt_asteroid_ball_and_state(
-                        aid, tid, units, uvol, rad, pos, 80_000.0,
-                    );
-                target.spawn_asteroid(st, ball);
-            }
-        }
-        let already_mining_seeded = db.with_snapshot(|snap| {
-            snap.cosmic_anomalies
-                .get(&sys_id)
-                .is_some_and(|l| l.iter().any(|a| a.anomaly_type == "OreAnomaly"))
-                || snap.cosmic_signatures.get(&sys_id).is_some_and(|l| {
-                    l.iter()
-                        .any(|s| matches!(s.sig_group.as_str(), "OreAnomaly" | "Ore" | "Gas"))
-                })
-        });
-        if !already_mining_seeded {
-            let _ = plan_and_seed_mining_sites_in_db(sde, db, _mechanic_rng, sys_id, now);
         }
     }
     super::mining_phased_autotarget::rehydrate_phased_asteroid_field_in_seed_ctx(
@@ -1633,6 +1605,18 @@ pub(crate) fn tick_resource_sites_for_system_sync(
 }
 
 /// Seeds the cosmic ore anomaly, hidden ore signature and gas site for `sys_id`, once per system.
+/// Materializes SDE mining/ice sites on demand during live `warp_to_content` (`#1542` Track 2b-1),
+/// failing closed without waking when `sys_id` has no live `SystemHandle`.
+pub(crate) async fn materialize_mining_sites_on_live_warp(
+    ctx: &ServerContext,
+    sys_id: eve_sde::SolarSystemId,
+) {
+    if ctx.systems.get_handle(sys_id).is_none() {
+        return;
+    }
+    seed_system_mining_sites_from_sde(ctx, sys_id).await;
+}
+
 pub async fn seed_system_mining_sites_from_sde(ctx: &ServerContext, sys_id: u32) {
     tick_sov_prospecting_deposit_respawn(ctx, sys_id).await;
     super::space_mining_harvest::tick_ice_belt_respawn_sync(ctx, sys_id);
