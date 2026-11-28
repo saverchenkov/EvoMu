@@ -650,7 +650,7 @@ async fn wubble_debuff_clears_on_dock_and_remove_ball_without_leaking_or_reapply
     assert!(ctx.systems.active_wubble_debuff_for_ship(ship_dock).is_some());
     assert!(ctx.systems.active_wubble_debuff_for_ship(ship_jump).is_some());
     assert!(
-        sys.test_with_ballpark_async(|bp| {
+        sys.test_with_ballpark_async(move |bp| {
             bp.active_wubble_multipliers.contains_key(&ship_dock)
                 && bp.active_wubble_multipliers.contains_key(&ship_jump)
         })
@@ -687,7 +687,7 @@ async fn wubble_debuff_clears_on_dock_and_remove_ball_without_leaking_or_reapply
     sys.step_manual(1.0).await.expect("step after undock");
     assert!(ctx.systems.active_wubble_debuff_for_ship(ship_dock).is_none());
     assert!(
-        !sys.test_with_ballpark_async(|bp| bp.active_wubble_multipliers.contains_key(&ship_dock))
+        !sys.test_with_ballpark_async(move |bp| bp.active_wubble_multipliers.contains_key(&ship_dock))
             .await
     );
 
