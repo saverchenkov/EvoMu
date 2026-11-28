@@ -397,6 +397,34 @@ fn find_room_dungeon_id(ctx: &ServerContext, room_id: i64) -> Option<i64> {
     })
 }
 
+fn ensure_room_in_store(
+    sde: &eve_sde::SdeRegistry,
+    store: &mut DungeonEditorStore,
+    room_id: i64,
+) -> Option<(i64, usize)> {
+    let dungeon_id = find_room_dungeon_id_in_store(sde, store, room_id)?;
+    if !materialize_dungeon_if_needed_in_store(sde, store, dungeon_id) {
+        return None;
+    }
+    let idx = store
+        .rooms_by_dungeon
+        .get(&dungeon_id)?
+        .iter()
+        .position(|r| r.room_id == room_id)?;
+    Some((dungeon_id, idx))
+}
+
+fn with_materialized_room_in_store<R>(
+    sde: &eve_sde::SdeRegistry,
+    store: &mut DungeonEditorStore,
+    room_id: i64,
+    f: impl FnOnce(i64, &mut Vec<DungeonEditorRoom>, usize) -> R,
+) -> Option<R> {
+    let (dungeon_id, idx) = ensure_room_in_store(sde, store, room_id)?;
+    let rooms = store.rooms_by_dungeon.get_mut(&dungeon_id)?;
+    Some(f(dungeon_id, rooms, idx))
+}
+
 fn room_object_to_pyrep(ctx: &ServerContext, dungeon_id: i64, obj: &DungeonRoomObject) -> PyRep {
     let (tname, gid) = ctx
         .sde
@@ -722,24 +750,15 @@ pub async fn handle_gm_dungeon_editor_op(
                 .get("disallowMWD")
                 .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n != 0)));
             let updated = try_with_dungeon_editor_store(ctx, |store| {
-                let dungeon_id = find_room_dungeon_id_in_store(&ctx.sde, store, room_id)
-                    .ok_or_else(|| BridgeRpcError::user_error("RoomNotFound"))?;
-                if !materialize_dungeon_if_needed_in_store(&ctx.sde, store, dungeon_id) {
-                    return Err(BridgeRpcError::user_error("RoomNotFound"));
-                }
-                let rooms = store
-                    .rooms_by_dungeon
-                    .get_mut(&dungeon_id)
-                    .ok_or_else(|| BridgeRpcError::user_error("RoomNotFound"))?;
-                let r = rooms
-                    .iter_mut()
-                    .find(|r| r.room_id == room_id)
-                    .ok_or_else(|| BridgeRpcError::user_error("RoomNotFound"))?;
-                r.room_name = new_name.clone();
-                if let Some(flag) = disallow_mwd_opt {
-                    r.disallow_mwd = flag;
-                }
-                Ok(r.clone())
+                with_materialized_room_in_store(&ctx.sde, store, room_id, |_did, rooms, idx| {
+                    let r = &mut rooms[idx];
+                    r.room_name = new_name.clone();
+                    if let Some(flag) = disallow_mwd_opt {
+                        r.disallow_mwd = flag;
+                    }
+                    r.clone()
+                })
+                .ok_or_else(|| BridgeRpcError::user_error("RoomNotFound"))
             })?;
             Ok(PyRep::keyval([
                 ("roomID", PyRep::Integer(updated.room_id)),
@@ -752,20 +771,13 @@ pub async fn handle_gm_dungeon_editor_op(
             let room_id = kw_or_arg_i64(args, kwargs, 0, &["roomID", "groupID"])
                 .ok_or_else(|| BridgeRpcError::user_error("RoomIDRequired"))?;
             let (removed_objs, active_sys) = try_with_dungeon_editor_store(ctx, |store| {
-                let dungeon_id = find_room_dungeon_id_in_store(&ctx.sde, store, room_id)
-                    .ok_or_else(|| BridgeRpcError::user_error("RoomNotFound"))?;
-                if !materialize_dungeon_if_needed_in_store(&ctx.sde, store, dungeon_id) {
-                    return Err(BridgeRpcError::user_error("RoomNotFound"));
-                }
-                let rooms = store
-                    .rooms_by_dungeon
-                    .get_mut(&dungeon_id)
-                    .ok_or_else(|| BridgeRpcError::user_error("RoomNotFound"))?;
-                let idx = rooms
-                    .iter()
-                    .position(|r| r.room_id == room_id)
-                    .ok_or_else(|| BridgeRpcError::user_error("RoomNotFound"))?;
-                let objs = rooms.remove(idx).objects;
+                let objs = with_materialized_room_in_store(
+                    &ctx.sde,
+                    store,
+                    room_id,
+                    |_did, rooms, idx| rooms.remove(idx).objects,
+                )
+                .ok_or_else(|| BridgeRpcError::user_error("RoomNotFound"))?;
                 let active_sys = store
                     .active_editors
                     .get(&char_id)
@@ -839,18 +851,8 @@ pub async fn handle_gm_dungeon_editor_op(
                 .filter(|&q| q > 0)
                 .unwrap_or(1);
             let (dungeon_id, new_obj, active_sys) = try_with_dungeon_editor_store(ctx, |store| {
-                let dungeon_id = find_room_dungeon_id_in_store(&ctx.sde, store, room_id)
+                let (dungeon_id, idx) = ensure_room_in_store(&ctx.sde, store, room_id)
                     .ok_or_else(|| BridgeRpcError::user_error("RoomNotFound"))?;
-                if !materialize_dungeon_if_needed_in_store(&ctx.sde, store, dungeon_id) {
-                    return Err(BridgeRpcError::user_error("RoomNotFound"));
-                }
-                if !store
-                    .rooms_by_dungeon
-                    .get(&dungeon_id)
-                    .is_some_and(|rooms| rooms.iter().any(|r| r.room_id == room_id))
-                {
-                    return Err(BridgeRpcError::user_error("RoomNotFound"));
-                }
                 let oid = store.next_custom_object_id;
                 store.next_custom_object_id += 1;
                 let obj = DungeonRoomObject {
@@ -866,15 +868,13 @@ pub async fn handle_gm_dungeon_editor_op(
                     pitch,
                     roll,
                 };
-                let rooms = store
+                if let Some(r) = store
                     .rooms_by_dungeon
                     .get_mut(&dungeon_id)
-                    .ok_or_else(|| BridgeRpcError::user_error("RoomNotFound"))?;
-                let r = rooms
-                    .iter_mut()
-                    .find(|r| r.room_id == room_id)
-                    .ok_or_else(|| BridgeRpcError::user_error("RoomNotFound"))?;
-                r.objects.push(obj.clone());
+                    .and_then(|rooms| rooms.get_mut(idx))
+                {
+                    r.objects.push(obj.clone());
+                }
                 let mut active_sys = None;
                 if let Some(ed) = store.active_editors.get_mut(&char_id) {
                     if ed.room_id == Some(room_id) {
@@ -1021,32 +1021,31 @@ pub async fn handle_gm_dungeon_editor_op(
                         .map(|ed| ed.selected_object_ids.clone())
                         .unwrap_or_default()
                 };
-                if target_ids.is_empty() {
-                    return Err(BridgeRpcError::user_error("ObjectNotFound"));
-                }
-                for &oid in &target_ids {
-                    let exists = store.rooms_by_dungeon.values().any(|rooms| {
-                        rooms.iter().any(|r| r.objects.iter().any(|o| o.object_id == oid))
-                    });
-                    if !exists {
-                        if let Some(did) =
-                            find_unmaterialized_dungeon_for_object(&ctx.sde, store, oid)
-                        {
-                            let _ = materialize_dungeon_if_needed_in_store(&ctx.sde, store, did);
+                let mut removed = Vec::new();
+                if !target_ids.is_empty() {
+                    for &oid in &target_ids {
+                        let exists = store.rooms_by_dungeon.values().any(|rooms| {
+                            rooms.iter().any(|r| r.objects.iter().any(|o| o.object_id == oid))
+                        });
+                        if !exists {
+                            if let Some(did) =
+                                find_unmaterialized_dungeon_for_object(&ctx.sde, store, oid)
+                            {
+                                let _ = materialize_dungeon_if_needed_in_store(&ctx.sde, store, did);
+                            }
                         }
                     }
-                }
-                let mut removed = Vec::new();
-                for rooms in store.rooms_by_dungeon.values_mut() {
-                    for r in rooms.iter_mut() {
-                        r.objects.retain(|o| {
-                            if target_ids.contains(&o.object_id) {
-                                removed.push(o.object_id);
-                                false
-                            } else {
-                                true
-                            }
-                        });
+                    for rooms in store.rooms_by_dungeon.values_mut() {
+                        for r in rooms.iter_mut() {
+                            r.objects.retain(|o| {
+                                if target_ids.contains(&o.object_id) {
+                                    removed.push(o.object_id);
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                        }
                     }
                 }
                 if removed.is_empty() {
