@@ -1003,6 +1003,7 @@ struct CosmicWormholePreparedJump {
     prop_mass_add: f64,
     exit_ball_pos_opt: Option<DVec3>,
     old_handle: Option<crate::system_actor::SystemHandle>,
+    dest_handle: Option<crate::system_actor::SystemHandle>,
     taken_opt: Option<crate::system_actor::TakenBall>,
 }
 
@@ -1070,6 +1071,7 @@ pub(crate) async fn execute_cosmic_wormhole_jump(
                 prep.now_unix,
                 prep.ship_mass,
                 prep.prop_mass_add,
+                prep.dest_handle.take(),
                 taken,
                 info,
                 post_summary,
@@ -1196,7 +1198,51 @@ async fn prepare_and_take_cosmic_wormhole_jump(
         }
     };
 
-    let taken_opt = if preflight.already_collapsed.is_none() {
+    let (dest_handle, taken_opt) = if preflight.already_collapsed.is_none() {
+        let ship_in_origin = match old_handle.as_ref() {
+            Some(old_h) => old_h
+                .get_ball_snapshot(ship_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some(),
+            None => false,
+        };
+        if !ship_in_origin {
+            ctx.emit_typed(
+                crate::router::NotificationTarget::Character(char_id),
+                crate::router::notify_registry::OnWormholeJumpCancel,
+            );
+            return Some(Err(BridgeRpcError {
+                code: "SystemTransitionFailed".into(),
+                message: format!("Ship {ship_id} is no longer in solar system {old_sys}"),
+                client_error: None,
+            }));
+        }
+        let dest_h = match ctx
+            .systems
+            .wake_for_session_arrival_async(
+                preflight.dest_sys,
+                crate::system_actor::SessionArrivalWakeReason::Jump,
+            )
+            .await
+        {
+            Ok(dh) => dh,
+            Err(e) => {
+                ctx.emit_typed(
+                    crate::router::NotificationTarget::Character(char_id),
+                    crate::router::notify_registry::OnWormholeJumpCancel,
+                );
+                return Some(Err(BridgeRpcError {
+                    code: "SystemTransitionFailed".into(),
+                    message: format!(
+                        "Failed to activate destination solar system {}: {e}",
+                        preflight.dest_sys
+                    ),
+                    client_error: None,
+                }));
+            }
+        };
         let taken = match old_handle.as_ref() {
             Some(h) => h.take_ball(ship_id).await,
             None => None,
@@ -1212,9 +1258,9 @@ async fn prepare_and_take_cosmic_wormhole_jump(
                 client_error: None,
             }));
         };
-        Some(taken)
+        (Some(dest_h), Some(taken))
     } else {
-        None
+        (None, None)
     };
 
     Some(Ok(CosmicWormholePreparedJump {
@@ -1223,6 +1269,7 @@ async fn prepare_and_take_cosmic_wormhole_jump(
         prop_mass_add,
         exit_ball_pos_opt,
         old_handle,
+        dest_handle,
         taken_opt,
     }))
 }
@@ -1512,13 +1559,13 @@ async fn apply_cosmic_wormhole_post_tx_space_updates(
                         })
                         .await;
                 }
-            }
-            if is_pochven_wormhole(&ctx.sde, &k_rec) {
-                let d_is_poch = ctx.sde.solar_systems.get(&d_sys).map(|s| s.region_id) == Some(10_000_070);
-                let _ = super::space_pochven_wormholes::ensure_pochven_side_guards(
-                    ctx, d_sys, k_exit_id, k_pos, d_is_poch,
-                )
-                .await;
+                if is_pochven_wormhole(&ctx.sde, &k_rec) {
+                    let d_is_poch = ctx.sde.solar_systems.get(&d_sys).map(|s| s.region_id) == Some(10_000_070);
+                    let _ = super::space_pochven_wormholes::ensure_pochven_side_guards(
+                        ctx, d_sys, k_exit_id, k_pos, d_is_poch,
+                    )
+                    .await;
+                }
             }
             crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_signature_delta(
                 ctx,
@@ -1564,26 +1611,39 @@ async fn apply_cosmic_wormhole_post_tx_space_updates(
 async fn resolve_cosmic_wormhole_exit_pos(
     ctx: &ServerContext,
     dest_sys_id: SolarSystemId,
+    dest_handle_opt: Option<&crate::system_actor::SystemHandle>,
     exit_wh_id: i64,
     fallback_exit_pos: Option<DVec3>,
 ) -> DVec3 {
-    let snap_pos = if let Ok(new_handle) = ctx
-        .systems
-        .wake_for_session_arrival_async(
-            dest_sys_id,
-            crate::system_actor::SessionArrivalWakeReason::Jump,
-        )
-        .await
-    {
-        let _ = ensure_system_signatures_and_anomalies(ctx, dest_sys_id).await;
-        new_handle
-            .get_ball_snapshot(exit_wh_id)
-            .await
-            .ok()
-            .flatten()
-            .map(|(_, b)| b.position)
-    } else {
-        None
+    let snap_pos = match dest_handle_opt {
+        Some(h) => {
+            let _ = ensure_system_signatures_and_anomalies(ctx, dest_sys_id).await;
+            h.get_ball_snapshot(exit_wh_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|(_, b)| b.position)
+        }
+        None => {
+            if let Ok(new_handle) = ctx
+                .systems
+                .wake_for_session_arrival_async(
+                    dest_sys_id,
+                    crate::system_actor::SessionArrivalWakeReason::Jump,
+                )
+                .await
+            {
+                let _ = ensure_system_signatures_and_anomalies(ctx, dest_sys_id).await;
+                new_handle
+                    .get_ball_snapshot(exit_wh_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|(_, b)| b.position)
+            } else {
+                None
+            }
+        }
     };
     snap_pos
         .or(fallback_exit_pos)
@@ -1696,24 +1756,37 @@ async fn spawn_arriving_wormhole_ship(
     char_id: i64,
     ship_id: i64,
     dest_sys_id: SolarSystemId,
+    dest_handle_opt: Option<crate::system_actor::SystemHandle>,
     now_unix: u64,
     taken: crate::system_actor::TakenBall,
     exit_wh_pos: DVec3,
     env_effect: &str,
-) {
+) -> Result<(), BridgeRpcError> {
     let (new_ball, combat_state, slim_meta) =
         build_arriving_wormhole_ship_bundle(ctx, char_id, ship_id, dest_sys_id, taken, exit_wh_pos, env_effect);
-    let Ok(new_handle) = ctx
-        .systems
-        .wake_for_session_arrival_async(
-            dest_sys_id,
-            crate::system_actor::SessionArrivalWakeReason::Jump,
-        )
-        .await
-    else {
-        return;
+    let new_handle = match dest_handle_opt {
+        Some(h) => h,
+        None => ctx
+            .systems
+            .wake_for_session_arrival_async(
+                dest_sys_id,
+                crate::system_actor::SessionArrivalWakeReason::Jump,
+            )
+            .await
+            .map_err(|e| BridgeRpcError {
+                code: "SystemTransitionFailed".into(),
+                message: format!("Failed to activate destination solar system {dest_sys_id}: {e}"),
+                client_error: None,
+            })?,
     };
-    let spawn_tick = new_handle.spawn_ball_with_meta(new_ball, combat_state, slim_meta).await.unwrap_or(0);
+    let spawn_tick = new_handle
+        .spawn_ball_with_meta(new_ball, combat_state, slim_meta)
+        .await
+        .map_err(|e| BridgeRpcError {
+            code: "SystemTransitionFailed".into(),
+            message: format!("Failed to spawn ship {ship_id} in solar system {dest_sys_id}: {e}"),
+            client_error: None,
+        })?;
     record_session_change_timer(ctx, char_id, now_unix, dest_sys_id, spawn_tick, "wormhole_jump");
     crate::services::combat_crimewatch::schedule_highsec_criminal_concord_if_needed(
         ctx,
@@ -1722,6 +1795,7 @@ async fn spawn_arriving_wormhole_ship(
         dest_sys_id,
         now_unix,
     );
+    Ok(())
 }
 
 #[inline(never)]
@@ -1734,6 +1808,7 @@ async fn complete_cosmic_wormhole_arrival(
     now_unix: u64,
     ship_mass: f64,
     prop_mass_add: f64,
+    dest_handle_opt: Option<crate::system_actor::SystemHandle>,
     taken: crate::system_actor::TakenBall,
     info: CosmicWormholeJumpedInfo,
     post_summary: CosmicWormholePostTxSummary,
@@ -1771,21 +1846,31 @@ async fn complete_cosmic_wormhole_arrival(
     );
     crate::services::map_service::record_solar_system_jump(ctx, char_id, dest_sys_id);
 
-    let exit_wh_pos =
-        resolve_cosmic_wormhole_exit_pos(ctx, dest_sys_id, exit_wh_id, fallback_exit_pos).await;
+    let exit_wh_pos = resolve_cosmic_wormhole_exit_pos(
+        ctx,
+        dest_sys_id,
+        dest_handle_opt.as_ref(),
+        exit_wh_id,
+        fallback_exit_pos,
+    )
+    .await;
     let (dest_wh_class, dest_is_thera, dest_is_shattered, env_effect) =
         system_wormhole_profile_sde(&ctx.sde, dest_sys_id);
-    spawn_arriving_wormhole_ship(
+    if let Err(e) = spawn_arriving_wormhole_ship(
         ctx,
         char_id,
         ship_id,
         dest_sys_id,
+        dest_handle_opt,
         now_unix,
         taken,
         exit_wh_pos,
         env_effect,
     )
-    .await;
+    .await
+    {
+        return Some(Err(e));
+    }
 
     let new_beyonce_id = match ctx.bind_object(session, BEYONCE_SVC, dest_sys_id as i64) {
         Ok(b) => b,

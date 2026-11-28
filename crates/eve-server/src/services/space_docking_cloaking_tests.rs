@@ -990,3 +990,350 @@ async fn wormhole_jump_wakes_cold_destination_with_jump_reason_and_materializes_
         .expect("arriving ship ball must land in woken destination");
     assert!((arrived_ship.position.distance(exit_ball.position) - 2_200.0).abs() < 1.0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wormhole_jump_destination_wake_failure_preserves_origin_ball_db_and_cycles() {
+    use crate::system_actor::{
+        SessionArrivalWakeReason, SystemContentProvider, SystemContentSeedContext,
+        SystemLifecycleState, SystemWakeReason,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct TestWhWakeFailProvider {
+        target_sys: SolarSystemId,
+        should_fail: Arc<AtomicBool>,
+    }
+
+    impl SystemContentProvider for TestWhWakeFailProvider {
+        fn name(&self) -> &'static str {
+            "test_wh_wake_fail_provider"
+        }
+
+        fn seed(&self, seed_ctx: &mut SystemContentSeedContext<'_>) -> Result<(), String> {
+            if seed_ctx.solar_system_id == self.target_sys && self.should_fail.load(Ordering::Acquire) {
+                return Err(format!("injected destination wake failure for {}", self.target_sys));
+            }
+            Ok(())
+        }
+    }
+
+    let mut ctx = test_ctx();
+    let wh_type_id = 99_718_u32;
+    {
+        let reg = Arc::make_mut(&mut ctx.sde);
+        reg.wormhole_types.insert(
+            wh_type_id,
+            WormholeTypeInfo {
+                type_id: wh_type_id,
+                name: "Wormhole WakeFailTest".into(),
+                target_system_class: 7,
+                max_stable_time_min: 1440.0,
+                max_stable_mass: 20_000_000.0,
+                mass_regeneration: 0.0,
+                max_jump_mass: 20_000_000.0,
+            },
+        );
+    }
+    let ship_tid = 99_719_u32;
+    clone_type_with(&mut ctx.sde, 588, ship_tid, 25, 6, 2500.0, 150.0, 2_000_000.0);
+
+    let host_sys = 30_000_142_u32;
+    let dest_sys = 30_000_144_u32;
+    let char_id = 96_312_i64;
+    let ship_id = 78_312_i64;
+    let mod_id = 78_399_i64;
+    let sig_id = "WHJ-FAIL-1".to_string();
+    let wh_pos = DVec3::new(10_000.0, 0.0, 0.0);
+    let now_u = ctx.now_unix();
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut ch = snap.characters.values().next().cloned().expect("demo char");
+        ch.character_id = char_id;
+        ch.user_id = 1;
+        ch.solar_system_id = host_sys;
+        ch.station_id = None;
+        ch.structure_id = None;
+        ch.active_ship_id = ship_id;
+        snap.characters.insert(char_id, ch);
+        snap.items.insert(
+            ship_id,
+            InventoryItemRecord {
+                item_id: ship_id,
+                type_id: ship_tid,
+                owner_id: char_id,
+                location_id: host_sys as i64,
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            mod_id,
+            InventoryItemRecord {
+                item_id: mod_id,
+                type_id: 597,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::MedSlot0,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.module_active_states.insert(mod_id);
+        snap.cosmic_signatures.insert(
+            host_sys,
+            vec![CosmicSignatureRecord {
+                signature_id: sig_id.clone(),
+                solar_system_id: host_sys,
+                sig_group: "Wormhole".to_string(),
+                type_name: "Wormhole WakeFailTest".to_string(),
+                signal_strength: 1.0,
+                position: [wh_pos.x, wh_pos.y, wh_pos.z],
+                wormhole_type_id: Some(wh_type_id),
+                destination_system_id: Some(dest_sys),
+                created_unix: now_u.saturating_sub(60),
+                lifetime_seconds: 86_400,
+                max_mass_kg: 20_000_000.0,
+                remaining_mass_kg: 20_000_000.0,
+                max_jump_mass_kg: 20_000_000.0,
+                collapsed: false,
+            }],
+        );
+    });
+
+    let should_fail = Arc::new(AtomicBool::new(true));
+    ctx.systems
+        .register_content_provider(Arc::new(TestWhWakeFailProvider {
+            target_sys: dest_sys,
+            should_fail: Arc::clone(&should_fail),
+        }))
+        .expect("register wake fail provider");
+
+    let near_ball = make_ship_ball(ship_id, ship_tid, 2_000_000.0, DVec3::new(11_000.0, 0.0, 0.0));
+    let mut sess = make_session(char_id, 98_000_001, Some(host_sys), Some(ship_id));
+    sess.user_id = Some(1);
+    ctx.db
+        .acquire_online_lock(1, sess.session_id, Some(char_id), true, ctx.now_unix_secs())
+        .expect("online lock");
+
+    let host_h = ctx
+        .systems
+        .wake_for_session_arrival_async(host_sys, SessionArrivalWakeReason::LoginInSpace)
+        .await
+        .expect("wake host_sys");
+    host_h.spawn_ball(near_ball.clone()).await.expect("spawn ship");
+    let _ = ctx.drain_notifications_for_char(char_id);
+
+    let err = execute_cosmic_wormhole_jump(
+        &ctx,
+        &mut sess,
+        char_id,
+        host_sys,
+        ship_id,
+        near_ball.clone(),
+        None,
+        Some(&sig_id),
+    )
+    .await
+    .expect("matched")
+    .expect_err("failed destination wake must return SystemTransitionFailed");
+    assert_eq!(err.code, "SystemTransitionFailed");
+
+    assert!(ctx.systems.get_handle(dest_sys).is_none());
+    assert_eq!(ctx.systems.system_lifecycle_state(dest_sys), SystemLifecycleState::Cold);
+    assert!(
+        host_h.get_ball_snapshot(ship_id).await.unwrap().is_some(),
+        "origin ship ball must remain in origin system when destination wake fails"
+    );
+    assert_eq!(sess.solar_system_id, Some(host_sys));
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.characters[&char_id].solar_system_id, host_sys);
+        assert!(
+            snap.module_active_states.contains(&mod_id),
+            "active module cycle state must not be stripped when destination wake fails"
+        );
+        let sig = snap.cosmic_signatures[&host_sys]
+            .iter()
+            .find(|s| s.signature_id == sig_id)
+            .unwrap();
+        assert!((sig.remaining_mass_kg - 20_000_000.0).abs() < 1e-3);
+        assert!(!sig.collapsed);
+        assert!(snap.wh_polarizations.is_empty());
+    });
+    let notes = ctx.drain_notifications_for_char(char_id);
+    assert!(notes.iter().any(|n| n.event == "OnWormholeJumpCancel"));
+
+    // Once destination wake recovers, retrying the same wormhole jump succeeds cleanly.
+    should_fail.store(false, Ordering::Release);
+    let jump_ok = execute_cosmic_wormhole_jump(
+        &ctx,
+        &mut sess,
+        char_id,
+        host_sys,
+        ship_id,
+        near_ball,
+        None,
+        Some(&sig_id),
+    )
+    .await
+    .expect("matched")
+    .expect("retry after destination wake recovery succeeds");
+    assert_eq!(
+        jump_ok.dict_get("destinationSystemID").and_then(PyRep::as_i64),
+        Some(dest_sys as i64)
+    );
+    assert_eq!(
+        ctx.systems.last_wake_reason(dest_sys),
+        Some(SystemWakeReason::SessionArrival(SessionArrivalWakeReason::Jump))
+    );
+    let dest_h = ctx.systems.get_handle(dest_sys).expect("dest woken on retry");
+    assert!(dest_h.get_ball_snapshot(ship_id).await.unwrap().is_some());
+    assert!(host_h.get_ball_snapshot(ship_id).await.unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pochven_wormhole_jump_wakes_cold_destination_with_jump_reason_not_legacy() {
+    use crate::system_actor::{SessionArrivalWakeReason, SystemLifecycleState, SystemWakeReason};
+
+    let mut ctx = test_ctx();
+    let poch_dest = ctx
+        .sde
+        .solar_systems
+        .values()
+        .find(|s| s.region_id == 10_000_070)
+        .map(|s| s.solar_system_id)
+        .unwrap_or_else(|| {
+            let synth_id = 30_000_192_u32;
+            let reg = Arc::make_mut(&mut ctx.sde);
+            reg.solar_systems.insert(
+                synth_id,
+                eve_sde::SolarSystem {
+                    solar_system_id: synth_id,
+                    constellation_id: 20_000_028,
+                    region_id: 10_000_070,
+                    name: "Sakenta".into(),
+                    security_status: -1.0,
+                    radius: 1.0e12,
+                    galactic_pos_ly: [0.0; 3],
+                    planet_ids: Vec::new(),
+                    stations: Vec::new(),
+                    wormhole_class_id: Some(25),
+                },
+            );
+            synth_id
+        });
+    let poch_wh_tid = 56_535_u32;
+    {
+        let reg = Arc::make_mut(&mut ctx.sde);
+        reg.wormhole_types.insert(
+            poch_wh_tid,
+            WormholeTypeInfo {
+                type_id: poch_wh_tid,
+                name: "Wormhole C729".into(),
+                target_system_class: 25,
+                max_stable_time_min: 1440.0,
+                max_stable_mass: 20_000_000.0,
+                mass_regeneration: 0.0,
+                max_jump_mass: 20_000_000.0,
+            },
+        );
+    }
+    let ship_tid = 99_720_u32;
+    clone_type_with(&mut ctx.sde, 588, ship_tid, 25, 6, 2500.0, 150.0, 2_000_000.0);
+
+    let host_sys = 30_000_142_u32;
+    let char_id = 96_313_i64;
+    let ship_id = 78_313_i64;
+    let sig_id = "POCH-WAKE-1".to_string();
+    let wh_pos = DVec3::new(10_000.0, 0.0, 0.0);
+    let now_u = ctx.now_unix();
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut ch = snap.characters.values().next().cloned().expect("demo char");
+        ch.character_id = char_id;
+        ch.solar_system_id = host_sys;
+        ch.station_id = None;
+        ch.structure_id = None;
+        ch.active_ship_id = ship_id;
+        snap.characters.insert(char_id, ch);
+        snap.items.insert(
+            ship_id,
+            InventoryItemRecord {
+                item_id: ship_id,
+                type_id: ship_tid,
+                owner_id: char_id,
+                location_id: host_sys as i64,
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.cosmic_signatures.insert(
+            host_sys,
+            vec![CosmicSignatureRecord {
+                signature_id: sig_id.clone(),
+                solar_system_id: host_sys,
+                sig_group: "Wormhole".to_string(),
+                type_name: "Wormhole C729".to_string(),
+                signal_strength: 1.0,
+                position: [wh_pos.x, wh_pos.y, wh_pos.z],
+                wormhole_type_id: Some(poch_wh_tid),
+                destination_system_id: Some(poch_dest),
+                created_unix: now_u.saturating_sub(60),
+                lifetime_seconds: 86_400,
+                max_mass_kg: 20_000_000.0,
+                remaining_mass_kg: 20_000_000.0,
+                max_jump_mass_kg: 20_000_000.0,
+                collapsed: false,
+            }],
+        );
+    });
+
+    let near_ball = make_ship_ball(ship_id, ship_tid, 2_000_000.0, DVec3::new(41_000.0, 0.0, 0.0));
+    let mut sess = make_session(char_id, 98_000_001, Some(host_sys), Some(ship_id));
+    let host_h = ctx
+        .systems
+        .wake_for_session_arrival_async(host_sys, SessionArrivalWakeReason::LoginInSpace)
+        .await
+        .expect("wake host_sys");
+    host_h.spawn_ball(near_ball.clone()).await.expect("spawn ship");
+    assert_eq!(ctx.systems.system_lifecycle_state(poch_dest), SystemLifecycleState::Cold);
+
+    let jump_ok = execute_cosmic_wormhole_jump(
+        &ctx,
+        &mut sess,
+        char_id,
+        host_sys,
+        ship_id,
+        near_ball,
+        None,
+        Some(&sig_id),
+    )
+    .await
+    .expect("matched")
+    .expect("Pochven wormhole jump succeeds");
+    assert_eq!(
+        jump_ok.dict_get("destinationSystemID").and_then(PyRep::as_i64),
+        Some(poch_dest as i64)
+    );
+    assert_eq!(
+        ctx.systems.last_wake_reason(poch_dest),
+        Some(SystemWakeReason::SessionArrival(SessionArrivalWakeReason::Jump)),
+        "cold Pochven destination must wake with SessionArrival(Jump), never LegacyGetOrSpawn"
+    );
+    let dest_h = ctx.systems.get_handle(poch_dest).expect("poch_dest handle");
+    let exit_wh_id = wormhole_exit_item_id_for_signature(poch_dest, &sig_id);
+    assert!(dest_h.get_ball_snapshot(exit_wh_id).await.unwrap().is_some());
+    assert!(dest_h.get_ball_snapshot(ship_id).await.unwrap().is_some());
+    assert!(
+        dest_h
+            .get_ball_snapshot(exit_wh_id.saturating_add(10))
+            .await
+            .unwrap()
+            .is_some(),
+        "Pochven destination guards should materialize once destination is woken for jump"
+    );
+}
