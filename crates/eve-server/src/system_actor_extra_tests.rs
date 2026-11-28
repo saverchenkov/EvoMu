@@ -1629,7 +1629,7 @@ async fn npc_ai_combat_destruction_clears_tactical_wubble_debuffs_and_probe_trac
                 drifter_doomsday_fired: false,
                 web_speed_factor: 0.0,
                 web_range: 0.0,
-                scram_strength: 0,
+                scram_strength: 0.0,
                 scram_range: 0.0,
                 neut_amount: 0.0,
                 ecm_jammed: false,
