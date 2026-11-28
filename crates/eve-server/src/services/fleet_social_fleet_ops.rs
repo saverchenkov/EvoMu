@@ -375,17 +375,7 @@ pub(super) async fn handle_fleet_ops(
                 ) {
                     return Some(Err(e));
                 }
-                return Some(Err(BridgeRpcError::ship_not_in_space(
-                    caller_ship_id,
-                    Some(char_id),
-                    if caller_docked { session.solar_system_id } else { Some(sys_id) },
-                    "fleet_warp",
-                    if caller_docked {
-                        "Caller ship is docked and cannot warp"
-                    } else {
-                        "Active ship is not spawned in space"
-                    },
-                )));
+                return Some(Err(warp_target_not_in_space_err()));
             };
             if let Err(e) = crate::services::nav_warp_interdiction::validate_pre_warp_common(
                 ctx,
@@ -408,11 +398,7 @@ pub(super) async fn handle_fleet_ops(
                     .map(|(_, b)| b)
             };
             let Some(target_ball) = target_ball else {
-                return Some(Err(BridgeRpcError {
-                    code: "TargetNotInSpace".into(),
-                    message: "Target fleet member is not in space".into(),
-                    client_error: None,
-                }));
+                return Some(Err(warp_target_not_in_space_err()));
             };
             if caller_docked {
                 return Some(Err(BridgeRpcError::ship_not_in_space(
@@ -1899,6 +1885,14 @@ fn handle_get_broadcast_history(
         })
         .collect();
     Ok(PyRep::List(entries))
+}
+
+fn warp_target_not_in_space_err() -> BridgeRpcError {
+    BridgeRpcError {
+        code: "TargetNotInSpace".into(),
+        message: "Target fleet member is not in space".into(),
+        client_error: None,
+    }
 }
 
 use crate::router::rpc_registry::{rpc_entry, RpcBoxFuture, RpcDispatchHandler, RpcEntry};
