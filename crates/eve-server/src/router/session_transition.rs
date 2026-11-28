@@ -1390,15 +1390,16 @@ impl ServerContext {
 
         let mut removed_ball = None;
         if super::teardown_registry::should_run_departing_ballpark_cleanup(&spec, &departing) {
-            let old_handle = self.systems.get_or_spawn(departing.sys_id);
-            let _ = old_handle.clear_target_locks(departing.ship_id).await;
-            removed_ball = if let Some((dock_id, dock_pos)) = spec.accept_ballpark_dock {
-                old_handle
-                    .accept_docking(departing.ship_id, dock_id, dock_pos)
-                    .await
-            } else {
-                old_handle.remove_ball(departing.ship_id).await
-            };
+            if let Some(old_handle) = self.systems.get_handle(departing.sys_id) {
+                let _ = old_handle.clear_target_locks(departing.ship_id).await;
+                removed_ball = if let Some((dock_id, dock_pos)) = spec.accept_ballpark_dock {
+                    old_handle
+                        .accept_docking(departing.ship_id, dock_id, dock_pos)
+                        .await
+                } else {
+                    old_handle.remove_ball(departing.ship_id).await
+                };
+            }
         }
 
         let updated_ch = apply_transition_db_and_trades(self, &spec)?;

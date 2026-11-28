@@ -390,23 +390,25 @@ pub async fn handle_anchor_skyhook_rpc(
         })?;
     let planet_type_id = celestial.type_id;
 
-    let ship_pos = ctx
-        .systems
-        .get_or_spawn(sys_id)
-        .get_ball_snapshot(ship_id)
-        .await
-        .ok()
-        .flatten()
-        .map(|(_, b)| b.position)
-        .ok_or_else(|| {
-            BridgeRpcError::ship_not_in_space(
-                ship_id,
-                Some(char_id),
-                Some(sys_id),
-                "anchor_skyhook",
-                format!("Active ship {ship_id} is not present in space in system {sys_id}"),
-            )
-        })?;
+    let sys_handle_opt = ctx.systems.get_handle(sys_id);
+    let ship_pos_opt = match sys_handle_opt {
+        Some(ref sys_handle) => sys_handle
+            .get_ball_snapshot(ship_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|(_, b)| b.position),
+        None => None,
+    };
+    let (Some(sys_handle), Some(ship_pos)) = (sys_handle_opt, ship_pos_opt) else {
+        return Err(BridgeRpcError::ship_not_in_space(
+            ship_id,
+            Some(char_id),
+            Some(sys_id),
+            "anchor_skyhook",
+            format!("Active ship {ship_id} is not present in space in system {sys_id}"),
+        ));
+    };
     let planet_anchor_pos = DVec3::new(
         celestial.position.x + 150_000.0,
         celestial.position.y,
@@ -601,9 +603,7 @@ pub async fn handle_anchor_skyhook_rpc(
         Ok(id)
     })?;
 
-    let _ = ctx
-        .systems
-        .get_or_spawn(sys_id)
+    let _ = sys_handle
         .spawn_ball(Ball {
             id: skyhook_id,
             type_id: TYPE_ORBITAL_SKYHOOK,
@@ -1006,21 +1006,20 @@ pub async fn handle_skyhook_component_call(
     comp_method: &str,
     args: &[PyRep],
 ) -> Result<PyRep, BridgeRpcError> {
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
-    let (_, ship_ball) = sys_handle
-        .get_ball_snapshot(ship_id)
-        .await
-        .ok()
-        .flatten()
-        .ok_or_else(|| {
-            BridgeRpcError::ship_not_in_space(
-                ship_id,
-                Some(char_id),
-                Some(sys_id),
-                "skyhook_component_call",
-                format!("Ship {ship_id} is not present in space in system {sys_id}"),
-            )
-        })?;
+    let sys_handle_opt = ctx.systems.get_handle(sys_id);
+    let ship_ball_opt = match sys_handle_opt {
+        Some(ref sys_handle) => sys_handle.get_ball_snapshot(ship_id).await.ok().flatten(),
+        None => None,
+    };
+    let (Some(sys_handle), Some((_, ship_ball))) = (sys_handle_opt, ship_ball_opt) else {
+        return Err(BridgeRpcError::ship_not_in_space(
+            ship_id,
+            Some(char_id),
+            Some(sys_id),
+            "skyhook_component_call",
+            format!("Ship {ship_id} is not present in space in system {sys_id}"),
+        ));
+    };
     let cs = sys_handle
         .get_combat_state(ship_id)
         .await
@@ -1482,7 +1481,12 @@ pub async fn tick_skyhooks(ctx: &ServerContext, now_unix: u64) {
             });
             continue;
         };
-        let sys_handle = ctx.systems.get_or_spawn(sys_id);
+        let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+            ctx.db.with_mut_snapshot(|snap| {
+                snap.sov_runtime.skyhook_silo_links.remove(&skyhook_id);
+            });
+            continue;
+        };
         let skyhook_pos = sys_handle
             .get_ball_snapshot(skyhook_id)
             .await

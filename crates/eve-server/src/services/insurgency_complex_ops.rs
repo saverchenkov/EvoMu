@@ -138,8 +138,8 @@ pub fn active_insurgency_pocket_dbuffs(
     };
     let cur_pos = ctx
         .systems
-        .get_or_spawn(sys_id)
-        .get_ball_position_sync(ship_id)
+        .get_handle(sys_id)
+        .and_then(|h| h.get_ball_position_sync(ship_id))
         .or_else(|| fallback_pos.map(DVec3::from_array));
     if cur_pos.is_some_and(|p| p.distance(pocket) <= OUTPOST_RAID_POCKET_RADIUS_M) {
         vec![eve_dogma::GangBurstEffect {
@@ -546,7 +546,9 @@ async fn remove_space_object(ctx: &ServerContext, sys_id: u32, item_id: i64) {
         snap.items.remove(&item_id);
         snap.item_positions.remove(&item_id);
     });
-    let _ = ctx.systems.get_or_spawn(sys_id).remove_ball(item_id).await;
+    if let Some(h) = ctx.systems.get_handle(sys_id) {
+        let _ = h.remove_ball(item_id).await;
+    }
 }
 
 pub fn is_outpost_raid_gate(snap: &WorldStateSnapshot, gate_id: i64) -> bool {
@@ -605,7 +607,15 @@ pub async fn activate_outpost_raid_gate_in_space(
         });
     }
 
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+        return Err(BridgeRpcError::ship_not_in_space(
+            ship_id,
+            Some(char_id),
+            Some(sys_id),
+            "insurgency_complex_gate",
+            "Active ship ball not found in space",
+        ));
+    };
     let validated = ctx
         .validate_ship_movement(
             char_id,
@@ -900,14 +910,15 @@ async fn remove_npc_balls(ctx: &ServerContext, sys_id: u32, ball_ids: &[i64]) {
     if ball_ids.is_empty() {
         return;
     }
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
     with_mut_combat_ephemeral(ctx, |rt| {
         for bid in ball_ids {
             rt.npc_entities.remove(bid);
         }
     });
-    for &bid in ball_ids {
-        let _ = sys_handle.remove_ball(bid).await;
+    if let Some(sys_handle) = ctx.systems.get_handle(sys_id) {
+        for &bid in ball_ids {
+            let _ = sys_handle.remove_ball(bid).await;
+        }
     }
 }
 
@@ -959,15 +970,16 @@ async fn release_and_warp_off_rorqual(ctx: &ServerContext, sys_id: u32, rorqual_
     with_mut_combat_ephemeral(ctx, |rt| {
         rt.npc_entities.remove(&rorqual_ball_id);
     });
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
-    let _ = sys_handle.set_warp_scramble_strength(rorqual_ball_id, 0).await;
-    if let Some(pos) = sys_handle.view().ball_position(rorqual_ball_id) {
-        let _ = sys_handle
-            .set_movement_mode(
-                rorqual_ball_id,
-                MovementMode::new_warp(pos, pos + DVec3::new(0.0, 0.0, 5_000_000_000.0), 3.0),
-            )
-            .await;
+    if let Some(sys_handle) = ctx.systems.get_handle(sys_id) {
+        let _ = sys_handle.set_warp_scramble_strength(rorqual_ball_id, 0).await;
+        if let Some(pos) = sys_handle.view().ball_position(rorqual_ball_id) {
+            let _ = sys_handle
+                .set_movement_mode(
+                    rorqual_ball_id,
+                    MovementMode::new_warp(pos, pos + DVec3::new(0.0, 0.0, 5_000_000_000.0), 3.0),
+                )
+                .await;
+        }
     }
 }
 
@@ -1020,14 +1032,15 @@ pub async fn on_insurgency_npc_destroyed(
                     w.type_id = TYPE_ORE_RORQUAL_WRECK;
                 }
             });
-            let sys_handle = ctx.systems.get_or_spawn(sys_id);
-            if let Err(err) = sys_handle.set_ball_type_id(wreck_id, TYPE_ORE_RORQUAL_WRECK).await {
-                tracing::warn!(
-                    solar_system_id = sys_id,
-                    ball_id = wreck_id,
-                    error = %err,
-                    "on_insurgency_npc_destroyed: set_ball_type_id failed"
-                );
+            if let Some(sys_handle) = ctx.systems.get_handle(sys_id) {
+                if let Err(err) = sys_handle.set_ball_type_id(wreck_id, TYPE_ORE_RORQUAL_WRECK).await {
+                    tracing::warn!(
+                        solar_system_id = sys_id,
+                        ball_id = wreck_id,
+                        error = %err,
+                        "on_insurgency_npc_destroyed: set_ball_type_id failed"
+                    );
+                }
             }
         }
         let _ = add_system_corruption(ctx, amb.campaign_id, sys_id, MINING_AMBUSH_CORRUPTION_PTS);
@@ -1093,7 +1106,9 @@ pub async fn tick_insurgency_complex_ops(ctx: &ServerContext, now_unix: u64) {
     });
     for mut amb in ambushes {
         let sys_id = amb.solar_system_id;
-        let sys_handle = ctx.systems.get_or_spawn(sys_id);
+        let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+            continue;
+        };
         amb.ore_defender_ids.retain(|&id| sys_handle.get_ball_position_sync(id).is_some());
         amb.pirate_tackler_ids.retain(|&id| sys_handle.get_ball_position_sync(id).is_some());
         let dt = now_unix.saturating_sub(amb.last_step_unix).max(1);
@@ -1143,7 +1158,9 @@ pub async fn tick_insurgency_complex_ops(ctx: &ServerContext, now_unix: u64) {
     });
     for mut raid in raids {
         let sys_id = raid.solar_system_id;
-        let sys_handle = ctx.systems.get_or_spawn(sys_id);
+        let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+            continue;
+        };
         let pocket = raid.size.pocket_position();
         let dt = now_unix.saturating_sub(raid.last_step_unix).max(1);
         raid.last_step_unix = now_unix;

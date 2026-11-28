@@ -265,21 +265,20 @@ pub async fn precheck_entosis_activation(
         return Ok(false);
     };
 
-    let sys_handle = ctx.systems.get_or_spawn(target_sys);
-    let (_, ship_ball) = sys_handle
-        .get_ball_snapshot(ship_id)
-        .await
-        .ok()
-        .flatten()
-        .ok_or_else(|| {
-            BridgeRpcError::ship_not_in_space(
-                ship_id,
-                Some(char_id),
-                Some(target_sys),
-                "entosis_link",
-                format!("Ship {ship_id} is not in space in system {target_sys}"),
-            )
-        })?;
+    let sys_handle_opt = ctx.systems.get_handle(target_sys);
+    let ship_ball_opt = match sys_handle_opt {
+        Some(ref sys_handle) => sys_handle.get_ball_snapshot(ship_id).await.ok().flatten(),
+        None => None,
+    };
+    let (Some(sys_handle), Some((_, ship_ball))) = (sys_handle_opt, ship_ball_opt) else {
+        return Err(BridgeRpcError::ship_not_in_space(
+            ship_id,
+            Some(char_id),
+            Some(target_sys),
+            "entosis_link",
+            format!("Ship {ship_id} is not in space in system {target_sys}"),
+        ));
+    };
     let target_pos = sys_handle
         .get_ball_snapshot(target_id)
         .await
@@ -993,14 +992,17 @@ pub async fn tick_sov_gameplay(ctx: &ServerContext, now_unix: u64) {
     }
 
     for (sys_id, bid) in mto_despawns {
-        let sys_handle = ctx.systems.get_or_spawn(sys_id);
-        let _ = sys_handle.remove_ball(bid).await;
+        if let Some(sys_handle) = ctx.systems.get_handle(sys_id) {
+            let _ = sys_handle.remove_ball(bid).await;
+        }
     }
 
     for (sys_id, despawn_ids) in upg_despawns {
-        let sys_handle = ctx.systems.get_or_spawn(sys_id);
+        let sys_handle_opt = ctx.systems.get_handle(sys_id);
         for bid in despawn_ids {
-            let _ = sys_handle.remove_ball(bid).await;
+            if let Some(ref sys_handle) = sys_handle_opt {
+                let _ = sys_handle.remove_ball(bid).await;
+            }
             crate::services::combat_crimewatch::with_mut_combat_runtime(ctx, |rt| {
                 rt.npc_entities.remove(&bid);
             });

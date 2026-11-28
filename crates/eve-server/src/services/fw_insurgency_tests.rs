@@ -476,6 +476,7 @@ async fn fw_insurgency_scan_results_wh_gas_timing_and_cone_scan_edges() {
     });
 
     let kw = HashMap::new();
+    let _ = ctx.systems.get_or_spawn(wh_first);
     let mut sess_wh = auth_session(char_id as u64, char_id, 98_900_001, wh_first);
     let _ = handle_hub_and_scan(&ctx, &mut sess_wh, "scanSvc", "GetSystemScanMgr", &[], &kw)
         .await
@@ -1017,6 +1018,89 @@ async fn fw_insurgency_sov_hub_save_config_scan_results_and_cone_scan() {
         .unwrap()
         .unwrap();
     assert_eq!(wh_scan.dict_get("solarSystemID"), Some(&PyRep::Integer(wh_sys as i64)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn docked_scan_cone_and_results_leave_cold_systems_unloaded() {
+    let ctx = test_ctx();
+    let cold_sys = 30_000_142_u32;
+    let wh_sys = 31_000_001_u32;
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    assert!(ctx.systems.get_handle(wh_sys).is_none());
+
+    let mut sess = auth_session(1, 90_000_001, 98_000_001, cold_sys);
+    sess.station_id = Some(60_003_760);
+    let kw = HashMap::new();
+
+    let cone = handle_hub_and_scan(
+        &ctx,
+        &mut sess,
+        "scanSvc",
+        "ConeScan",
+        &[PyRep::Real(360.0), PyRep::Real(1.0e12)],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let PyRep::List(cone_items) = cone else {
+        panic!("expected PyRep::List from docked ConeScan");
+    };
+    assert!(cone_items.is_empty());
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+
+    let scan_res = handle_hub_and_scan(&ctx, &mut sess, "scanMgr", "GetScanResults", &[], &kw)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        scan_res.dict_get("solarSystemID"),
+        Some(&PyRep::Integer(i64::from(cold_sys)))
+    );
+    assert_eq!(
+        scan_res.dict_get("gasSiteNpcSpawned"),
+        Some(&PyRep::Bool(false))
+    );
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+
+    // Even in a cold wormhole system with a mature Gas signature, GetScanResults must not wake it.
+    let now = ctx.now_unix();
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.cosmic_signatures
+            .entry(wh_sys)
+            .or_default()
+            .push(CosmicSignatureRecord {
+                signature_id: "COLD-WH-GAS".into(),
+                solar_system_id: wh_sys,
+                sig_group: "Gas".into(),
+                type_name: "Barren Perimeter Reservoir".into(),
+                position: [1_000.0, 2_000.0, 3_000.0],
+                signal_strength: 1.0,
+                wormhole_type_id: None,
+                destination_system_id: None,
+                max_mass_kg: 0.0,
+                remaining_mass_kg: 0.0,
+                max_jump_mass_kg: 0.0,
+                collapsed: false,
+                created_unix: now.saturating_sub(1_200),
+                lifetime_seconds: 86_400,
+            });
+    });
+    sess.solar_system_id = Some(wh_sys);
+    sess.station_id = None;
+    let wh_scan = handle_hub_and_scan(&ctx, &mut sess, "scanMgr", "GetScanResults", &[], &kw)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        wh_scan.dict_get("solarSystemID"),
+        Some(&PyRep::Integer(i64::from(wh_sys)))
+    );
+    assert_eq!(
+        wh_scan.dict_get("gasSiteNpcSpawned"),
+        Some(&PyRep::Bool(false))
+    );
+    assert!(ctx.systems.get_handle(wh_sys).is_none());
 }
 
 #[cfg(test)]

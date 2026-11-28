@@ -627,7 +627,9 @@ pub(crate) async fn regenerate_unattended_command_nodes(ctx: &ServerContext, now
 
     for (hub_id, hub_sys, nodes) in defender_won_hubs {
         for (nid, nsys) in nodes {
-            let _ = ctx.systems.get_or_spawn(nsys).remove_ball(nid).await;
+            if let Some(h) = ctx.systems.get_handle(nsys) {
+                let _ = h.remove_ball(nid).await;
+            }
         }
         crate::services::sov_services::emit_sov_structures_updated(ctx, hub_sys, &[hub_id]);
     }

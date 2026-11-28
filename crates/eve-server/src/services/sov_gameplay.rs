@@ -195,21 +195,20 @@ pub async fn handle_anchor_mercenary_den_rpc(
         message: "Active ship required in space".into(),
         client_error: None,
     })?;
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
-    let (_, ship_ball) = sys_handle
-        .get_ball_snapshot(ship_id)
-        .await
-        .ok()
-        .flatten()
-        .ok_or_else(|| {
-            BridgeRpcError::ship_not_in_space(
-                ship_id,
-                Some(char_id),
-                Some(sys_id),
-                "anchor_mercenary_den",
-                format!("Ship {ship_id} is not present in space"),
-            )
-        })?;
+    let sys_handle_opt = ctx.systems.get_handle(sys_id);
+    let ship_ball_opt = match sys_handle_opt {
+        Some(ref sys_handle) => sys_handle.get_ball_snapshot(ship_id).await.ok().flatten(),
+        None => None,
+    };
+    let (Some(sys_handle), Some((_, ship_ball))) = (sys_handle_opt, ship_ball_opt) else {
+        return Err(BridgeRpcError::ship_not_in_space(
+            ship_id,
+            Some(char_id),
+            Some(sys_id),
+            "anchor_mercenary_den",
+            format!("Ship {ship_id} is not present in space"),
+        ));
+    };
 
     let first_arg = args.first().and_then(|a| a.as_i64()).unwrap_or(0);
     let notify_item_id = ctx.db.with_snapshot(|snap| {
@@ -604,21 +603,20 @@ pub async fn handle_mercden_component_call(
             client_error: None,
         });
     }
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
-    let (_, ship_ball) = sys_handle
-        .get_ball_snapshot(ship_id)
-        .await
-        .ok()
-        .flatten()
-        .ok_or_else(|| {
-            BridgeRpcError::ship_not_in_space(
-                ship_id,
-                Some(char_id),
-                Some(sys_id),
-                "mercden_component_call",
-                format!("Ship {ship_id} is not in space in system {sys_id}"),
-            )
-        })?;
+    let sys_handle_opt = ctx.systems.get_handle(sys_id);
+    let ship_ball_opt = match sys_handle_opt {
+        Some(ref sys_handle) => sys_handle.get_ball_snapshot(ship_id).await.ok().flatten(),
+        None => None,
+    };
+    let (Some(sys_handle), Some((_, ship_ball))) = (sys_handle_opt, ship_ball_opt) else {
+        return Err(BridgeRpcError::ship_not_in_space(
+            ship_id,
+            Some(char_id),
+            Some(sys_id),
+            "mercden_component_call",
+            format!("Ship {ship_id} is not in space in system {sys_id}"),
+        ));
+    };
     let den_pos = ctx
         .db
         .with_snapshot(|s| s.structures.get(&den_id).map(|st| (st.solar_system_id, st.position)))
@@ -1081,25 +1079,26 @@ pub async fn apply_mercenary_den_weapon_damage(
             ("vulnerabilityEndsAt", PyRep::Integer(vuln_end as i64)),
         ])),
         Outcome::Destroyed { sys_id, owner_cid, wreck_id, wreck_type, wreck_pos, dropped_stacks, dropped_qty, removed_mto_balls } => {
-            let sys_handle = ctx.systems.get_or_spawn(sys_id);
-            let _ = sys_handle.remove_ball(den_id).await;
-            for bid in removed_mto_balls {
-                let _ = sys_handle.remove_ball(bid).await;
+            if let Some(sys_handle) = ctx.systems.get_handle(sys_id) {
+                let _ = sys_handle.remove_ball(den_id).await;
+                for bid in removed_mto_balls {
+                    let _ = sys_handle.remove_ball(bid).await;
+                }
+                let _ = sys_handle
+                    .spawn_ball(Ball {
+                        id: wreck_id,
+                        type_id: wreck_type,
+                        position: DVec3::from_array(wreck_pos),
+                        velocity: DVec3::ZERO,
+                        max_velocity: 0.0,
+                        inertia: 0.0,
+                        mass: 50_000.0,
+                        radius: 40.0,
+                        speed_fraction: 0.0,
+                        mode: MovementMode::Rigid,
+                    })
+                    .await;
             }
-            let _ = sys_handle
-                .spawn_ball(Ball {
-                    id: wreck_id,
-                    type_id: wreck_type,
-                    position: DVec3::from_array(wreck_pos),
-                    velocity: DVec3::ZERO,
-                    max_velocity: 0.0,
-                    inertia: 0.0,
-                    mass: 50_000.0,
-                    radius: 40.0,
-                    speed_fraction: 0.0,
-                    mode: MovementMode::Rigid,
-                })
-                .await;
             if owner_cid > 0 {
                 ctx.emit_typed(
                     NotificationTarget::Character(owner_cid),
@@ -1133,21 +1132,20 @@ pub async fn apply_mercenary_den_shield_repair(
     den_id: i64,
     repair_hp: f64,
 ) -> Result<(u8, bool), BridgeRpcError> {
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
-    let (_, ship_ball) = sys_handle
-        .get_ball_snapshot(ship_id)
-        .await
-        .ok()
-        .flatten()
-        .ok_or_else(|| {
-            BridgeRpcError::ship_not_in_space(
-                ship_id,
-                None,
-                Some(sys_id),
-                "mercenary_den_shield_repair",
-                "Ship must be in space to repair Mercenary Den shields",
-            )
-        })?;
+    let sys_handle_opt = ctx.systems.get_handle(sys_id);
+    let ship_ball_opt = match sys_handle_opt {
+        Some(ref sys_handle) => sys_handle.get_ball_snapshot(ship_id).await.ok().flatten(),
+        None => None,
+    };
+    let (Some(sys_handle), Some((_, ship_ball))) = (sys_handle_opt, ship_ball_opt) else {
+        return Err(BridgeRpcError::ship_not_in_space(
+            ship_id,
+            None,
+            Some(sys_id),
+            "mercenary_den_shield_repair",
+            "Ship must be in space to repair Mercenary Den shields",
+        ));
+    };
     let den_pos_opt = ctx
         .db
         .with_snapshot(|s| s.structures.get(&den_id).map(|st| (st.solar_system_id, st.position)));
@@ -1597,8 +1595,27 @@ pub async fn handle_anchor_sov_hub_rpc(
     if !is_claimable_nullsec_system(&ctx.sde, sys_id) {
         return Err(BridgeRpcError { code: "CannotAnchorSovHubOutsideNullSec".into(), message: format!("Sovereignty Hub can only be anchored in claimable null-security space (system {sys_id})"), client_error: None });
     }
-    let (_, ship_ball) = ctx.systems.get_or_spawn(sys_id).get_ball_snapshot(ship_id).await.map_err(|e| BridgeRpcError { code: "DestinyQueryFailed".into(), message: e, client_error: None })?
-        .ok_or_else(|| BridgeRpcError::ship_not_in_space(ship_id, Some(char_id), Some(sys_id), "anchor_sov_hub", format!("Active ship {ship_id} is not spawned in space")))?;
+    let sys_handle_opt = ctx.systems.get_handle(sys_id);
+    let ship_ball_opt = match sys_handle_opt {
+        Some(ref sys_handle) => sys_handle
+            .get_ball_snapshot(ship_id)
+            .await
+            .map_err(|e| BridgeRpcError {
+                code: "DestinyQueryFailed".into(),
+                message: e,
+                client_error: None,
+            })?,
+        None => None,
+    };
+    let (Some(sys_handle), Some((_, ship_ball))) = (sys_handle_opt, ship_ball_opt) else {
+        return Err(BridgeRpcError::ship_not_in_space(
+            ship_id,
+            Some(char_id),
+            Some(sys_id),
+            "anchor_sov_hub",
+            format!("Active ship {ship_id} is not spawned in space"),
+        ));
+    };
     let name = args.iter().filter_map(|a| a.as_str()).map(str::trim).filter(|s| !s.is_empty()).next_back().unwrap_or("Sovereignty Hub").to_string();
     let first_arg = args.first().and_then(|a| a.as_i64()).unwrap_or(0);
     let now = ctx.now_unix();
@@ -1687,7 +1704,7 @@ pub async fn handle_anchor_sov_hub_rpc(
         );
         Ok(id)
     })?;
-    let _ = ctx.systems.get_or_spawn(sys_id).spawn_ball(Ball {
+    let _ = sys_handle.spawn_ball(Ball {
         id: hub_id, type_id: TYPE_SOVEREIGNTY_HUB, position: ship_ball.position, velocity: DVec3::ZERO,
         max_velocity: 0.0, inertia: 1.0, mass: 1.0e9, radius: 3_500.0, speed_fraction: 0.0, mode: MovementMode::Rigid,
     }).await;

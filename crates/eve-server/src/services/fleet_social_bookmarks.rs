@@ -216,9 +216,18 @@ pub(super) async fn handle_bookmarks(
                         Err(e) => return Some(Err(e)),
                     }
                 } else {
-                    let sys_handle = ctx.systems.get_or_spawn(sys_id);
-                    if let Ok(Some((_, ball))) = sys_handle.get_ball_snapshot(ent_id).await {
-                        (ball.position.x, ball.position.y, ball.position.z)
+                    let live_pos = if let Some(sys_handle) = ctx.systems.get_handle(sys_id) {
+                        sys_handle
+                            .get_ball_snapshot(ent_id)
+                            .await
+                            .ok()
+                            .flatten()
+                            .map(|(_, ball)| (ball.position.x, ball.position.y, ball.position.z))
+                    } else {
+                        None
+                    };
+                    if let Some(pos) = live_pos {
+                        pos
                     } else if let Some(st) = ctx
                         .sde
                         .solar_systems
@@ -246,10 +255,17 @@ pub(super) async fn handle_bookmarks(
                     })
                     .unwrap_or((0.0, 0.0, 0.0))
             } else if let Some(ship_id) = session.ship_id {
-                let handle = ctx.systems.get_or_spawn(sys_id);
-                if let Ok(Some((_, ball))) = handle.get_ball_snapshot(ship_id).await {
-                    (ball.position.x, ball.position.y, ball.position.z)
+                let ball_pos = if let Some(handle) = ctx.systems.get_handle(sys_id) {
+                    handle
+                        .get_ball_snapshot(ship_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|(_, ball)| (ball.position.x, ball.position.y, ball.position.z))
                 } else {
+                    None
+                };
+                let Some(pos) = ball_pos else {
                     return Some(Err(BridgeRpcError::ship_not_in_space(
                         ship_id,
                         Some(char_id),
@@ -257,7 +273,8 @@ pub(super) async fn handle_bookmarks(
                         "bookmark_in_space",
                         "Cannot bookmark in-space position when ship ball is absent",
                     )));
-                }
+                };
+                pos
             } else {
                 (0.0, 0.0, 0.0)
             };

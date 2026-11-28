@@ -650,57 +650,63 @@ pub async fn handle_hub_and_scan(
                     client_error: None,
                 }));
             };
-            let handle = ctx.systems.get_or_spawn(sys_id);
+            let handle_opt = ctx.systems.get_handle(sys_id);
             let now = ctx.now_unix();
-            if sys_id >= 31_000_000 {
-                let existing = handle.list_balls().await.unwrap_or_default();
-                let wh_gas_pos_opt = ctx.db.with_snapshot(|snap| {
-                    snap.cosmic_signatures.get(&sys_id).and_then(|list| {
-                        list.iter()
-                            .find(|s| {
-                                !s.collapsed
-                                    && s.sig_group == "Gas"
-                                    && ctx.effective_signature_signal_strength(char_id, sys_id, s) >= 1.0
-                                    && now >= s.created_unix.saturating_add(900)
-                            })
-                            .map(|s| DVec3::from_array(s.position))
-                    })
-                });
-                if let Some(gas_pos) = wh_gas_pos_opt {
-                    let has_sleeper = existing.iter().any(|b| {
-                        ctx.sde.types.get(&b.type_id).is_some_and(|t| t.category_id == 11)
-                            && b.position.distance(gas_pos) <= 50_000.0
+            if let Some(ref handle) = handle_opt {
+                if sys_id >= 31_000_000 {
+                    let existing = handle.list_balls().await.unwrap_or_default();
+                    let wh_gas_pos_opt = ctx.db.with_snapshot(|snap| {
+                        snap.cosmic_signatures.get(&sys_id).and_then(|list| {
+                            list.iter()
+                                .find(|s| {
+                                    !s.collapsed
+                                        && s.sig_group == "Gas"
+                                        && ctx.effective_signature_signal_strength(char_id, sys_id, s) >= 1.0
+                                        && now >= s.created_unix.saturating_add(900)
+                                })
+                                .map(|s| DVec3::from_array(s.position))
+                        })
                     });
-                    if !has_sleeper {
-                        if let Some(wh_def) = crate::services::mining_sites::WORMHOLE_GAS_SITES.first() {
-                            for i in 0..wh_def.guard_npc_count {
-                                let npc_id = ctx.db.with_mut_snapshot(|snap| {
-                                    snap.next_entity_id += 1;
-                                    snap.next_entity_id
-                                });
-                                let _ = handle
-                                    .spawn_ball_with_combat(
-                                        Ball {
-                                            id: npc_id,
-                                            type_id: wh_def.guard_npc_type_id,
-                                            position: gas_pos + DVec3::new(3_000.0 + (i as f64) * 500.0, 0.0, 0.0),
-                                            velocity: DVec3::ZERO,
-                                            max_velocity: 320.0,
-                                            inertia: 2.0,
-                                            mass: 1_200_000.0,
-                                            radius: 40.0,
-                                            speed_fraction: 0.0,
-                                            mode: MovementMode::Stop,
-                                        },
-                                        ctx.build_type_combat_state(wh_def.guard_npc_type_id),
-                                    )
-                                    .await;
+                    if let Some(gas_pos) = wh_gas_pos_opt {
+                        let has_sleeper = existing.iter().any(|b| {
+                            ctx.sde.types.get(&b.type_id).is_some_and(|t| t.category_id == 11)
+                                && b.position.distance(gas_pos) <= 50_000.0
+                        });
+                        if !has_sleeper {
+                            if let Some(wh_def) = crate::services::mining_sites::WORMHOLE_GAS_SITES.first() {
+                                for i in 0..wh_def.guard_npc_count {
+                                    let npc_id = ctx.db.with_mut_snapshot(|snap| {
+                                        snap.next_entity_id += 1;
+                                        snap.next_entity_id
+                                    });
+                                    let _ = handle
+                                        .spawn_ball_with_combat(
+                                            Ball {
+                                                id: npc_id,
+                                                type_id: wh_def.guard_npc_type_id,
+                                                position: gas_pos + DVec3::new(3_000.0 + (i as f64) * 500.0, 0.0, 0.0),
+                                                velocity: DVec3::ZERO,
+                                                max_velocity: 320.0,
+                                                inertia: 2.0,
+                                                mass: 1_200_000.0,
+                                                radius: 40.0,
+                                                speed_fraction: 0.0,
+                                                mode: MovementMode::Stop,
+                                            },
+                                            ctx.build_type_combat_state(wh_def.guard_npc_type_id),
+                                        )
+                                        .await;
+                                }
                             }
                         }
                     }
                 }
             }
-            let live_balls = handle.list_balls().await.unwrap_or_default();
+            let live_balls = if let Some(ref handle) = handle_opt {
+                handle.list_balls().await.unwrap_or_default()
+            } else {
+                Vec::new()
+            };
 
             let (anom_list, sig_list, gas_npc_ball_id) = ctx.db.with_snapshot(|snap| {
                 let mut found_gas_npc_id: Option<i64> = None;
@@ -982,7 +988,9 @@ pub async fn handle_hub_and_scan(
                 None => None,
             };
 
-            let handle = ctx.systems.get_or_spawn(sys_id);
+            let Some(handle) = ctx.systems.get_handle(sys_id) else {
+                return Some(Ok(PyRep::List(Vec::new())));
+            };
             let ship_pos = if let Some(ship_id) = session.ship_id {
                 handle
                     .get_ball_snapshot(ship_id)
