@@ -150,6 +150,7 @@ async fn open_pochven_wormhole_spawns_k162_exit_and_side_guards() {
     let mut sig = statics[0].clone();
     sig.destination_system_id = Some(dest_sys);
 
+    let _ = ctx.systems.get_or_spawn(poch_sys);
     let (wh_pos, guards_poch) =
         open_pochven_wormhole_and_spawn_guards(&ctx, poch_sys, &sig, 880_001).await;
     assert_eq!(guards_poch.len(), 6);
@@ -162,6 +163,7 @@ async fn open_pochven_wormhole_spawns_k162_exit_and_side_guards() {
     });
 
     // K-space side spawns 2 Triglavian guards
+    let _ = ctx.systems.get_or_spawn(dest_sys);
     let k_guards = ensure_pochven_side_guards(&ctx, dest_sys, 890_001, DVec3::ZERO, false).await;
     assert_eq!(k_guards.len(), 2);
 }
@@ -231,4 +233,65 @@ async fn r11_k12_collapsed_pochven_wormhole_skips_spawn_and_guards_have_slim_met
         assert_eq!(category_id, 11);
         assert!(has_name);
     }
+}
+
+#[tokio::test]
+async fn cold_system_skips_pochven_guard_and_k162_ball_spawns_without_waking() {
+    let ctx = test_ctx_with_clock(1_800_000_000);
+    let (border, _, _) = pochven_topology_pools(&ctx.sde);
+    let cold_sys = 30_000_144_u32;
+    let cold_poch_sys = border[0];
+    let warm_poch_sys = border[1];
+    let cold_dest_sys = 30_000_142_u32;
+
+    // 1. Cold `ensure_pochven_side_guards` returns empty and leaves system cold.
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    let cold_side_guards =
+        ensure_pochven_side_guards(&ctx, cold_sys, 895_001, DVec3::ZERO, false).await;
+    assert!(cold_side_guards.is_empty());
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+
+    // 2. Cold `open_pochven_wormhole_and_spawn_guards` returns empty and wakes neither side.
+    let mut cold_sig = pochven_static_wormholes(&ctx.sde, cold_poch_sys, 0, 1_800_000_000)[0].clone();
+    cold_sig.destination_system_id = Some(cold_dest_sys);
+    let (cold_wh_pos, cold_wh_guards) =
+        open_pochven_wormhole_and_spawn_guards(&ctx, cold_poch_sys, &cold_sig, 895_101).await;
+    assert_eq!(cold_wh_pos, pochven_wormhole_ball_position(&ctx.sde, &cold_sig));
+    assert!(cold_wh_guards.is_empty());
+    assert!(ctx.systems.get_handle(cold_poch_sys).is_none());
+    assert!(ctx.systems.get_handle(cold_dest_sys).is_none());
+    ctx.db.with_snapshot(|snap| {
+        let k162_id = format!("K162-{}", cold_sig.signature_id);
+        let has_k162 = snap
+            .cosmic_signatures
+            .get(&cold_dest_sys)
+            .is_some_and(|list| list.iter().any(|s| s.signature_id == k162_id));
+        assert!(!has_k162);
+    });
+
+    // 3. Warm Pochven system + cold destination system spawns 6 guards, persists K162 DB sig,
+    //    and leaves destination system cold.
+    let warm_handle = ctx.systems.get_or_spawn(warm_poch_sys);
+    let mut warm_sig = pochven_static_wormholes(&ctx.sde, warm_poch_sys, 0, 1_800_000_000)[0].clone();
+    warm_sig.destination_system_id = Some(cold_dest_sys);
+    let wh_item_id = 895_201_i64;
+    let (warm_wh_pos, warm_guards) =
+        open_pochven_wormhole_and_spawn_guards(&ctx, warm_poch_sys, &warm_sig, wh_item_id).await;
+    assert_eq!(warm_wh_pos, pochven_wormhole_ball_position(&ctx.sde, &warm_sig));
+    assert_eq!(warm_guards.len(), 6);
+    assert!(warm_handle.get_ball_snapshot(wh_item_id).await.ok().flatten().is_some());
+    assert!(ctx.systems.get_handle(cold_dest_sys).is_none());
+    ctx.db.with_snapshot(|snap| {
+        let list = snap
+            .cosmic_signatures
+            .get(&cold_dest_sys)
+            .expect("persisted destination signatures");
+        let k162_id = format!("K162-{}", warm_sig.signature_id);
+        let k162 = list
+            .iter()
+            .find(|s| s.signature_id == k162_id)
+            .expect("persisted K162 signature for cold destination");
+        assert_eq!(k162.wormhole_type_id, Some(26_272));
+        assert_eq!(k162.destination_system_id, Some(warm_poch_sys));
+    });
 }

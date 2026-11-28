@@ -284,6 +284,8 @@ async fn guard_idempotency_non_pochven_side_and_missing_npc_faction_defaults() {
     sig.destination_system_id = Some(dest_sys);
     sig.remaining_mass_kg = 0.0; // verifies `.max(1.0)` mass clamp
 
+    let _ = ctx.systems.get_or_spawn(poch_sys);
+    let _ = ctx.systems.get_or_spawn(dest_sys);
     let (_, g1) = open_pochven_wormhole_and_spawn_guards(&ctx, poch_sys, &sig, 910_001).await;
     let (_, g2) = open_pochven_wormhole_and_spawn_guards(&ctx, poch_sys, &sig, 910_001).await;
     assert_eq!(g1, g2);
@@ -346,6 +348,7 @@ async fn guard_idempotency_non_pochven_side_and_missing_npc_faction_defaults() {
         Arc::new(synth_sde),
         Arc::new(WorldRepository::with_demo_seed()),
     );
+    let _ = synth_ctx.systems.get_or_spawn(poch_sys);
     let spawned =
         ensure_pochven_side_guards(&synth_ctx, poch_sys, 930_000, DVec3::ZERO, true).await;
     assert_eq!(spawned.len(), 6);

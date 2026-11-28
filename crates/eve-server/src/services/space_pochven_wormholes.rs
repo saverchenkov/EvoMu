@@ -350,7 +350,11 @@ pub async fn ensure_pochven_side_guards(
     wh_pos: DVec3,
     is_pochven_side: bool,
 ) -> Vec<i64> {
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    // Only populate guard NPCs when the target solar system is already active;
+    // cold systems materialize wormholes and guards when a pilot enters.
+    let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+        return Vec::new();
+    };
     let guard_types: &[u32] = if is_pochven_side {
         &[48_087, 47_958, 56_337, 56_328, 56_319, 47_876]
     } else {
@@ -438,7 +442,10 @@ pub async fn open_pochven_wormhole_and_spawn_guards(
         return (wh_pos, Vec::new());
     }
     let is_pochven_side = ctx.sde.solar_systems.get(&sys_id).map(|s| s.region_id) == Some(10_000_070);
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    // Avoid waking unvisited solar systems when probing/opening wormhole geometry.
+    let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+        return (wh_pos, Vec::new());
+    };
     if sys_handle
         .get_ball_snapshot(wh_item_id)
         .await
@@ -499,30 +506,33 @@ pub async fn open_pochven_wormhole_and_spawn_guards(
                 );
             }
             let exit_ball_pos = DVec3::from_array(exit_sig_pos) + DVec3::new(30_000.0, 0.0, 0.0);
-            let dest_handle = ctx.systems.get_or_spawn(dest_sys);
-            if dest_handle
-                .get_ball_snapshot(exit_id)
-                .await
-                .ok()
-                .flatten()
-                .is_none()
-            {
-                let _ = dest_handle
-                    .spawn_ball(Ball {
-                        id: exit_id,
-                        type_id: 26_272,
-                        position: exit_ball_pos,
-                        velocity: DVec3::ZERO,
-                        max_velocity: 0.0,
-                        inertia: 1.0,
-                        mass: sig.remaining_mass_kg.max(1.0),
-                        radius: 1500.0,
-                        speed_fraction: 0.0,
-                        mode: MovementMode::Rigid,
-                    })
-                    .await;
+            // Persist the K162 signature in DB even when `dest_sys` is cold, and only
+            // materialize the exit wormhole ball and K-space guards if `dest_sys` is live.
+            if let Some(dest_handle) = ctx.systems.get_handle(dest_sys) {
+                if dest_handle
+                    .get_ball_snapshot(exit_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_none()
+                {
+                    let _ = dest_handle
+                        .spawn_ball(Ball {
+                            id: exit_id,
+                            type_id: 26_272,
+                            position: exit_ball_pos,
+                            velocity: DVec3::ZERO,
+                            max_velocity: 0.0,
+                            inertia: 1.0,
+                            mass: sig.remaining_mass_kg.max(1.0),
+                            radius: 1500.0,
+                            speed_fraction: 0.0,
+                            mode: MovementMode::Rigid,
+                        })
+                        .await;
+                }
+                let _ = ensure_pochven_side_guards(ctx, dest_sys, exit_id, exit_ball_pos, false).await;
             }
-            let _ = ensure_pochven_side_guards(ctx, dest_sys, exit_id, exit_ball_pos, false).await;
         }
     }
     let guard_ids = ensure_pochven_side_guards(ctx, sys_id, wh_item_id, wh_pos, is_pochven_side).await;
