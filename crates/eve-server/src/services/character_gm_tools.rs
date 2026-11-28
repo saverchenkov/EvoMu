@@ -579,10 +579,39 @@ pub fn handle_char_unbound(
             let now_unix = ctx.now_unix();
             let pre_reconnect_sys = c.solar_system_id;
             if c.station_id.is_none() && c.structure_id.is_none() {
-                let _ = crate::sp6_lifecycle::reconnect_character_in_space_sync(ctx, c.character_id);
+                let reconnect_res =
+                    crate::sp6_lifecycle::try_reconnect_character_in_space_sync(ctx, c.character_id);
                 drop(reconnect_guard);
-                if let Ok(reloaded) = ctx.db.get_character(c.character_id) {
-                    c = reloaded;
+                match reconnect_res {
+                    Ok(_) => {
+                        if let Ok(reloaded) = ctx.db.get_character(c.character_id) {
+                            c = reloaded;
+                        }
+                    }
+                    Err(e) => {
+                        if holds_online_lock
+                            && ctx
+                                .db
+                                .acquire_online_lock(
+                                    user_id,
+                                    session.session_id,
+                                    None,
+                                    false,
+                                    ctx.now_unix(),
+                                )
+                                .is_err()
+                        {
+                            let _ = ctx.db.release_online_lock(user_id, session.session_id);
+                        }
+                        clear_session_selection_state(session);
+                        crate::router::cache_notifications::set_active_dispatch_char(None);
+                        let msg = e.to_string();
+                        return Some(Err(BridgeRpcError::with_client_error(
+                            "SystemUnavailable",
+                            msg.clone(),
+                            eve_proto::ClientError::CustomInfo(msg),
+                        )));
+                    }
                 }
             } else {
                 drop(reconnect_guard);

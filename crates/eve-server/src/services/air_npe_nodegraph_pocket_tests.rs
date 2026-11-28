@@ -304,8 +304,11 @@ fn npe_pocket_helpers_return_cleanly_without_tokio_runtime() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn npe_pocket_leaves_spawned_false_when_wake_fails_under_runtime() {
-    struct FailPocketWakeProvider(u32);
+async fn npe_pocket_fail_closed_and_recovery_when_wake_fails_under_runtime() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    struct FailPocketWakeProvider(u32, Arc<AtomicBool>);
     impl crate::system_actor::SystemContentProvider for FailPocketWakeProvider {
         fn name(&self) -> &'static str {
             "test_fail_npe_pocket_wake"
@@ -314,28 +317,127 @@ async fn npe_pocket_leaves_spawned_false_when_wake_fails_under_runtime() {
             &self,
             sctx: &mut crate::system_actor::SystemContentSeedContext<'_>,
         ) -> Result<(), String> {
-            if sctx.solar_system_id == self.0 {
+            if sctx.solar_system_id == self.0 && self.1.load(Ordering::Relaxed) {
                 return Err("injected pocket wake failure".into());
             }
             Ok(())
         }
     }
 
-    let (ctx, _session, char_id, _ship_id, sys_id) = make_fighter_ctx_and_session();
+    let (ctx, mut session, char_id, ship_id, sys_id) = make_fighter_ctx_and_session();
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = sys_id;
+            ch.station_id = Some(60_003_760);
+            ch.structure_id = None;
+            ch.active_ship_id = ship_id;
+        }
+    });
+    session.solar_system_id = Some(sys_id);
+    session.station_id = Some(60_003_760);
+    session.structure_id = None;
+    let orig_ship_pos = ctx.db.with_snapshot(|snap| snap.item_positions.get(&ship_id).copied());
+    let next_entity_before = ctx.db.with_snapshot(|snap| snap.next_entity_id);
+
+    let should_fail = Arc::new(AtomicBool::new(true));
     ctx.systems
-        .register_content_provider(std::sync::Arc::new(FailPocketWakeProvider(sys_id)))
+        .register_content_provider(Arc::new(FailPocketWakeProvider(
+            sys_id,
+            Arc::clone(&should_fail),
+        )))
         .expect("register provider");
 
-    let (inst_id, obj_ids, npc_ids) =
-        spawn_or_get_npe_pocket(&ctx, char_id, sys_id, NPE_DUNGEON_SCENE_1_ID);
-    assert!(inst_id > 0);
-    assert_eq!(obj_ids.len(), 2);
-    assert_eq!(npc_ids.len(), 1);
+    assert!(try_spawn_or_get_npe_pocket(&ctx, char_id, sys_id, NPE_DUNGEON_SCENE_1_ID).is_err());
     assert!(ctx.systems.get_handle(sys_id).is_none());
-    crate::services::pve_dungeon_runtime::with_dungeon_runtime_store(&ctx, |store| {
-        let inst = &store.instances[&inst_id];
-        assert!(!inst.rooms[0].spawned);
-        assert!(!inst.rooms[0].objects[0].spawned);
-        assert!(!inst.rooms[0].npc_groups[0].spawned);
+    assert!(with_dungeon_runtime_store(&ctx, |store| store.instances.is_empty()));
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.next_entity_id, next_entity_before);
+        let ops = crate::services::operations_manager::load_store(snap);
+        assert!(ops
+            .by_character
+            .get(&char_id)
+            .and_then(|r| r.active_site_id)
+            .is_none());
+    });
+
+    on_start_tutorial(
+        &ctx,
+        &mut session,
+        char_id,
+        crate::services::air_npe_nodegraph_runner::AIR_NPE_STATE_ACTIVE,
+        Some(1),
+    );
+    assert!(with_dungeon_runtime_store(&ctx, |store| store.instances.is_empty()));
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.next_entity_id, next_entity_before);
+        let runner = load_runner_state(snap, char_id).expect("runner created");
+        assert!(runner.pocket_instance_id.is_none());
+        assert!(!runner.moved_into_pocket);
+        let ops = crate::services::operations_manager::load_store(snap);
+        let rec = ops.by_character.get(&char_id).expect("ops record created");
+        assert!(rec.active_dungeon_id.is_none());
+        assert!(rec.active_site_id.is_none());
+        assert!(rec.active_operation_system_id.is_none());
+    });
+
+    let err = crate::services::air_npe_nodegraph_runner::transition_character_into_npe_pocket(
+        &ctx,
+        Some(&mut session),
+        char_id,
+    )
+    .expect_err("wake failure must abort NPE pocket transition");
+    assert_eq!(err.code, "SystemUnavailable");
+    assert!(ctx.systems.get_handle(sys_id).is_none());
+    assert!(with_dungeon_runtime_store(&ctx, |store| store.instances.is_empty()));
+    assert_eq!(session.station_id, Some(60_003_760));
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.next_entity_id, next_entity_before);
+        assert_eq!(snap.characters[&char_id].station_id, Some(60_003_760));
+        assert_eq!(snap.item_positions.get(&ship_id).copied(), orig_ship_pos);
+        let runner = load_runner_state(snap, char_id).expect("runner present");
+        assert!(!runner.moved_into_pocket);
+        assert!(runner.pocket_instance_id.is_none());
+    });
+
+    should_fail.store(false, Ordering::Relaxed);
+    crate::services::air_npe_nodegraph_runner::transition_character_into_npe_pocket(
+        &ctx,
+        Some(&mut session),
+        char_id,
+    )
+    .expect("retry succeeds once system wake succeeds");
+    assert_eq!(session.station_id, None);
+    let sys_handle = ctx
+        .systems
+        .get_handle(sys_id)
+        .expect("system must be live after retry");
+    let pocket_balls = with_dungeon_runtime_store(&ctx, |store| {
+        assert_eq!(store.instances.len(), 1);
+        let inst = store.instances.values().next().expect("pocket instance");
+        assert!(inst.rooms[0].spawned);
+        assert!(inst.rooms[0].objects[0].spawned);
+        assert!(inst.rooms[0].npc_groups[0].spawned);
+        (
+            inst.entry_gate_ball_id.expect("gate ball id"),
+            inst.rooms[0].objects[0].ball_id,
+            inst.rooms[0].npc_groups[0].npc_ball_ids[0],
+        )
+    });
+    let all_balls_live = sys_handle
+        .test_with_ballpark_async(move |bp| {
+            bp.balls.contains_key(&ship_id)
+                && bp.balls.contains_key(&pocket_balls.0)
+                && bp.balls.contains_key(&pocket_balls.1)
+                && bp.balls.contains_key(&pocket_balls.2)
+        })
+        .await;
+    assert!(all_balls_live);
+    ctx.db.with_snapshot(|snap| {
+        let runner = load_runner_state(snap, char_id).expect("runner updated");
+        assert!(runner.moved_into_pocket);
+        assert!(runner.pocket_instance_id.is_some());
+        let ops = crate::services::operations_manager::load_store(snap);
+        let rec = ops.by_character.get(&char_id).expect("ops updated");
+        assert_eq!(rec.active_site_id, runner.pocket_instance_id);
     });
 }

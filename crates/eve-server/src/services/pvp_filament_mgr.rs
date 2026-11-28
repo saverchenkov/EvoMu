@@ -1108,41 +1108,44 @@ pub async fn handle(
                 }
             }
 
-            let queued_candidates: Vec<(i64, i64, u32)> = ctx.db.with_snapshot(|snap| {
-                let store = load_pvp_store(snap);
-                store
-                    .queue
-                    .iter()
-                    .filter_map(|(&cid, qe)| {
-                        if party_origins.iter().any(|&(pcid, _, _)| pcid == cid) {
-                            return None;
-                        }
-                        let opp_ch = snap.characters.get(&cid)?;
-                        if opp_ch.station_id.is_some()
-                            || opp_ch.structure_id.is_some()
-                            || opp_ch.active_ship_id <= 0
-                        {
-                            return None;
-                        }
-                        let opp_sys_id = if qe.solar_system_id > 0 {
-                            qe.solar_system_id
-                        } else {
-                            opp_ch.solar_system_id
-                        };
-                        Some((cid, opp_ch.active_ship_id, opp_sys_id))
+            let collect_ready_opponents = |party: &[(i64, i64, [f64; 3])]| -> HashSet<i64> {
+                let queued_candidates: Vec<(i64, i64, u32)> = ctx.db.with_snapshot(|snap| {
+                    let store = load_pvp_store(snap);
+                    store
+                        .queue
+                        .iter()
+                        .filter_map(|(&cid, qe)| {
+                            if party.iter().any(|&(pcid, _, _)| pcid == cid) {
+                                return None;
+                            }
+                            let opp_ch = snap.characters.get(&cid)?;
+                            if opp_ch.station_id.is_some()
+                                || opp_ch.structure_id.is_some()
+                                || opp_ch.active_ship_id <= 0
+                            {
+                                return None;
+                            }
+                            let opp_sys_id = if qe.solar_system_id > 0 {
+                                qe.solar_system_id
+                            } else {
+                                opp_ch.solar_system_id
+                            };
+                            Some((cid, opp_ch.active_ship_id, opp_sys_id))
+                        })
+                        .collect()
+                });
+                queued_candidates
+                    .into_iter()
+                    .filter(|&(cid, ship_id, sys_id)| {
+                        crate::sp6_lifecycle::require_ship_ready_for_filament_jump(
+                            ctx, cid, ship_id, sys_id,
+                        )
+                        .is_ok()
                     })
+                    .map(|(cid, _, _)| cid)
                     .collect()
-            });
-            let ready_opponents: HashSet<i64> = queued_candidates
-                .into_iter()
-                .filter(|&(cid, ship_id, sys_id)| {
-                    crate::sp6_lifecycle::require_ship_ready_for_filament_jump(
-                        ctx, cid, ship_id, sys_id,
-                    )
-                    .is_ok()
-                })
-                .map(|(cid, _, _)| cid)
-                .collect();
+            };
+            let initial_ready_opponents = collect_ready_opponents(&party_origins);
 
             let pre_will_form = match ctx.db.with_snapshot(|snap| {
                 inspect_pvp_queue_join(
@@ -1155,7 +1158,7 @@ pub async fn handle(
                     type_id,
                     now_unix,
                     &party_origins,
-                    &ready_opponents,
+                    &initial_ready_opponents,
                 )
                 .map(|plan| plan.will_form_match)
             }) {
@@ -1204,6 +1207,7 @@ pub async fn handle(
 
             let mut final_res: Option<Result<PyRep, BridgeRpcError>> = None;
             for _attempt in 0..2 {
+                let ready_opponents = collect_ready_opponents(&party_origins);
                 let has_pre_woken_arena = pre_woken_arena.is_some();
                 let res = ctx.db.try_with_mut_snapshot(|snap| -> Result<JoinTxOutcome, BridgeRpcError> {
                     let JoinQueuePlan {

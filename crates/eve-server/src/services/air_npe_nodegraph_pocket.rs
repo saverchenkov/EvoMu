@@ -30,24 +30,166 @@ const NPE_WRECKAGE_BEACON_TYPE_ID: u32 = 12_242;
 const NPE_HOSTILE_DRONE_TYPE_ID: u32 = 11_747;
 const NPE_ACCEL_GATE_TYPE_ID: u32 = 17_831;
 
+fn spawn_npe_pocket_balls(
+    ctx: &ServerContext,
+    sys_handle: &crate::system_actor::SystemHandle,
+    beacon_id: i64,
+    beacon_pos: [f64; 3],
+    npc_id: i64,
+    npc_pos: [f64; 3],
+    gate_id: i64,
+    gate_pos: [f64; 3],
+) {
+    let beacon_ball = make_site_npc_ball(
+        beacon_id,
+        NPE_WRECKAGE_BEACON_TYPE_ID,
+        DVec3::from_array(beacon_pos),
+    );
+    let beacon_cs = build_type_combat_state_from_sde(&ctx.sde, NPE_WRECKAGE_BEACON_TYPE_ID);
+    let beacon_meta = ctx.build_ship_slim_meta(500_021, NPE_WRECKAGE_BEACON_TYPE_ID);
+    sys_handle.try_spawn_ball_with_meta(beacon_ball, beacon_cs, beacon_meta);
+
+    let npc_ball = make_site_npc_ball(npc_id, NPE_HOSTILE_DRONE_TYPE_ID, DVec3::from_array(npc_pos));
+    let npc_cs = build_type_combat_state_from_sde(&ctx.sde, NPE_HOSTILE_DRONE_TYPE_ID);
+    let npc_meta = ctx.build_ship_slim_meta(500_021, NPE_HOSTILE_DRONE_TYPE_ID);
+    sys_handle.try_spawn_ball_with_meta(npc_ball, npc_cs, npc_meta);
+
+    let gate_ball = make_site_npc_ball(gate_id, NPE_ACCEL_GATE_TYPE_ID, DVec3::from_array(gate_pos));
+    let gate_cs = build_type_combat_state_from_sde(&ctx.sde, NPE_ACCEL_GATE_TYPE_ID);
+    let gate_meta = ctx.build_ship_slim_meta(500_021, NPE_ACCEL_GATE_TYPE_ID);
+    sys_handle.try_spawn_ball_with_meta(gate_ball, gate_cs, gate_meta);
+}
+
+#[cfg(test)]
 pub(crate) fn spawn_or_get_npe_pocket(
     ctx: &ServerContext,
     char_id: i64,
     sys_id: u32,
     dungeon_id: u32,
 ) -> (i64, Vec<i64>, Vec<i64>) {
+    try_spawn_or_get_npe_pocket(ctx, char_id, sys_id, dungeon_id)
+        .unwrap_or_else(|_| (0, Vec::new(), Vec::new()))
+}
+
+pub(crate) fn try_spawn_or_get_npe_pocket(
+    ctx: &ServerContext,
+    char_id: i64,
+    sys_id: u32,
+    dungeon_id: u32,
+) -> Result<(i64, Vec<i64>, Vec<i64>), crate::system_actor::SystemActivationError> {
+    enum ExistingPocket {
+        Spawned(i64),
+        NeedsSpawn {
+            inst_id: i64,
+            beacon_id: i64,
+            beacon_pos: [f64; 3],
+            npc_id: i64,
+            npc_pos: [f64; 3],
+            gate_id: i64,
+            gate_pos: [f64; 3],
+        },
+    }
+
     let existing = with_dungeon_runtime_store(ctx, |store| {
         store.instances.values().find_map(|inst| {
             (!instance_is_finished(inst)
                 && inst.owner_char_id == char_id
                 && inst.solar_system_id == sys_id
                 && inst.dungeon_id == dungeon_id)
-                .then_some(inst.instance_id)
+                .then(|| {
+                    let is_spawned = inst.rooms.first().is_some_and(|r| r.spawned);
+                    if is_spawned {
+                        ExistingPocket::Spawned(inst.instance_id)
+                    } else {
+                        let room = inst.rooms.first();
+                        let beacon = room.and_then(|r| r.objects.first());
+                        let npc_id = room
+                            .and_then(|r| r.npc_groups.first())
+                            .and_then(|g| g.npc_ball_ids.first().copied())
+                            .unwrap_or(0);
+                        ExistingPocket::NeedsSpawn {
+                            inst_id: inst.instance_id,
+                            beacon_id: beacon.map(|o| o.ball_id).unwrap_or(0),
+                            beacon_pos: beacon.map(|o| o.position).unwrap_or([
+                                NPE_POCKET_ANCHOR_POS[0] + 12_000.0,
+                                NPE_POCKET_ANCHOR_POS[1],
+                                NPE_POCKET_ANCHOR_POS[2] + 8_000.0,
+                            ]),
+                            npc_id,
+                            npc_pos: [
+                                NPE_POCKET_ANCHOR_POS[0] + 18_000.0,
+                                NPE_POCKET_ANCHOR_POS[1] + 1_200.0,
+                                NPE_POCKET_ANCHOR_POS[2] + 10_000.0,
+                            ],
+                            gate_id: inst.entry_gate_ball_id.unwrap_or(0),
+                            gate_pos: inst.entry_gate_pos.unwrap_or([
+                                NPE_POCKET_ANCHOR_POS[0] + 25_000.0,
+                                NPE_POCKET_ANCHOR_POS[1],
+                                NPE_POCKET_ANCHOR_POS[2] - 10_000.0,
+                            ]),
+                        }
+                    }
+                })
         })
     });
-    if let Some(inst_id) = existing {
-        return (inst_id, Vec::new(), Vec::new());
+    match existing {
+        Some(ExistingPocket::Spawned(inst_id)) => return Ok((inst_id, Vec::new(), Vec::new())),
+        Some(ExistingPocket::NeedsSpawn {
+            inst_id,
+            beacon_id,
+            beacon_pos,
+            npc_id,
+            npc_pos,
+            gate_id,
+            gate_pos,
+        }) => {
+            let wake_opt = ctx.systems.try_wake_if_runtime(
+                sys_id,
+                crate::system_actor::SystemWakeReason::SessionArrival(
+                    crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+                ),
+            )?;
+            let spawned_obj_ids = if let Some(sys_handle) = wake_opt {
+                spawn_npe_pocket_balls(
+                    ctx,
+                    &sys_handle,
+                    beacon_id,
+                    beacon_pos,
+                    npc_id,
+                    npc_pos,
+                    gate_id,
+                    gate_pos,
+                );
+                (vec![beacon_id, gate_id], vec![npc_id])
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            with_dungeon_runtime_store(ctx, |store| {
+                if let Some(inst) = store.instances.get_mut(&inst_id) {
+                    for r in &mut inst.rooms {
+                        r.spawned = true;
+                        for o in &mut r.objects {
+                            o.spawned = true;
+                        }
+                        for g in &mut r.npc_groups {
+                            g.spawned = true;
+                        }
+                    }
+                }
+            });
+            return Ok((inst_id, spawned_obj_ids.0, spawned_obj_ids.1));
+        }
+        None => {}
     }
+
+    // Wake BEFORE allocating entity IDs, inserting a DungeonRuntimeInstance, or updating
+    // `operations_manager` so runtime wake failures never persist ghost pocket records.
+    let wake_opt = ctx.systems.try_wake_if_runtime(
+        sys_id,
+        crate::system_actor::SystemWakeReason::SessionArrival(
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        ),
+    )?;
 
     let now = ctx.now_unix();
     let dungeon_name = ctx
@@ -56,17 +198,6 @@ pub(crate) fn spawn_or_get_npe_pocket(
         .get(&dungeon_id)
         .map(|d| d.name.trim().to_string())
         .unwrap_or_else(|| format!("AIR NPE Pocket {dungeon_id}"));
-
-    // Wake outside DB snapshot locks so Systems -> DB Snapshot lock hierarchy holds and
-    // we only mark `spawned: true` when `try_wake_if_runtime` succeeds (or returns `Ok(None)`
-    // in no-runtime sync unit tests).
-    let wake_result = ctx.systems.try_wake_if_runtime(
-        sys_id,
-        crate::system_actor::SystemWakeReason::SessionArrival(
-            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
-        ),
-    );
-    let spawned_flag = wake_result.is_ok();
 
     let (beacon_id, npc_id, gate_id) = ctx.db.with_mut_snapshot(|snap| {
         snap.next_entity_id += 3;
@@ -100,7 +231,7 @@ pub(crate) fn spawn_or_get_npe_pocket(
         npc_specs: vec![(NPE_HOSTILE_DRONE_TYPE_ID, 1)],
         npc_ball_ids: vec![npc_id],
         spawn_immediately: true,
-        spawned: spawned_flag,
+        spawned: true,
         cleared: false,
         ..Default::default()
     };
@@ -112,7 +243,7 @@ pub(crate) fn spawn_or_get_npe_pocket(
         radius: 1_500.0,
         is_container: false,
         loot_items: Vec::new(),
-        spawned: spawned_flag,
+        spawned: true,
         ..Default::default()
     };
     let trigger = DungeonTrigger {
@@ -142,7 +273,7 @@ pub(crate) fn spawn_or_get_npe_pocket(
         objects: vec![room_obj],
         npc_groups: vec![npc_group],
         triggers: vec![trigger],
-        spawned: spawned_flag,
+        spawned: true,
         cleared: false,
         entered: true,
         entered_unix: Some(now),
@@ -181,25 +312,17 @@ pub(crate) fn spawn_or_get_npe_pocket(
         id
     });
 
-    if let Ok(Some(sys_handle)) = wake_result {
-        let beacon_ball = make_site_npc_ball(
+    if let Some(sys_handle) = wake_opt {
+        spawn_npe_pocket_balls(
+            ctx,
+            &sys_handle,
             beacon_id,
-            NPE_WRECKAGE_BEACON_TYPE_ID,
-            DVec3::from_array(beacon_pos),
+            beacon_pos,
+            npc_id,
+            npc_pos,
+            gate_id,
+            gate_pos,
         );
-        let beacon_cs = build_type_combat_state_from_sde(&ctx.sde, NPE_WRECKAGE_BEACON_TYPE_ID);
-        let beacon_meta = ctx.build_ship_slim_meta(500_021, NPE_WRECKAGE_BEACON_TYPE_ID);
-        sys_handle.try_spawn_ball_with_meta(beacon_ball, beacon_cs, beacon_meta);
-
-        let npc_ball = make_site_npc_ball(npc_id, NPE_HOSTILE_DRONE_TYPE_ID, DVec3::from_array(npc_pos));
-        let npc_cs = build_type_combat_state_from_sde(&ctx.sde, NPE_HOSTILE_DRONE_TYPE_ID);
-        let npc_meta = ctx.build_ship_slim_meta(500_021, NPE_HOSTILE_DRONE_TYPE_ID);
-        sys_handle.try_spawn_ball_with_meta(npc_ball, npc_cs, npc_meta);
-
-        let gate_ball = make_site_npc_ball(gate_id, NPE_ACCEL_GATE_TYPE_ID, DVec3::from_array(gate_pos));
-        let gate_cs = build_type_combat_state_from_sde(&ctx.sde, NPE_ACCEL_GATE_TYPE_ID);
-        let gate_meta = ctx.build_ship_slim_meta(500_021, NPE_ACCEL_GATE_TYPE_ID);
-        sys_handle.try_spawn_ball_with_meta(gate_ball, gate_cs, gate_meta);
     }
 
     ctx.db.with_mut_snapshot(|snap| {
@@ -211,9 +334,10 @@ pub(crate) fn spawn_or_get_npe_pocket(
         save_store(snap, &store, now);
     });
 
-    (inst_id, vec![beacon_id, gate_id], vec![npc_id])
+    Ok((inst_id, vec![beacon_id, gate_id], vec![npc_id]))
 }
 
+#[cfg(test)]
 pub(crate) fn spawn_or_move_ship_in_pocket(
     ctx: &ServerContext,
     char_id: i64,
@@ -221,6 +345,16 @@ pub(crate) fn spawn_or_move_ship_in_pocket(
     ship_id: i64,
     ship_type_id: u32,
 ) {
+    let _ = try_spawn_or_move_ship_in_pocket(ctx, char_id, sys_id, ship_id, ship_type_id);
+}
+
+pub(crate) fn try_spawn_or_move_ship_in_pocket(
+    ctx: &ServerContext,
+    char_id: i64,
+    sys_id: u32,
+    ship_id: i64,
+    ship_type_id: u32,
+) -> Result<(), crate::system_actor::SystemActivationError> {
     let ship_type = ctx.sde.types.get(&ship_type_id);
     let max_vel = ctx
         .get_or_rebuild_ship_fitting(char_id, ship_id)
@@ -252,15 +386,16 @@ pub(crate) fn spawn_or_move_ship_in_pocket(
     };
     let combat_state = ctx.build_ship_combat_state(char_id, ship_id, ship_type_id);
     let slim_meta = ctx.build_ship_slim_meta(char_id, ship_type_id);
-    if let Ok(Some(sys_handle)) = ctx.systems.try_wake_if_runtime(
+    if let Some(sys_handle) = ctx.systems.try_wake_if_runtime(
         sys_id,
         crate::system_actor::SystemWakeReason::SessionArrival(
             crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
         ),
-    ) {
+    )? {
         sys_handle.try_spawn_ball_with_meta(ball, combat_state, slim_meta);
         sys_handle.try_set_ball_position(ship_id, spawn_pos);
     }
+    Ok(())
 }
 
 pub fn is_starter_or_school_solar_system(ctx: &ServerContext, sys_id: u32) -> bool {

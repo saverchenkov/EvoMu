@@ -1289,6 +1289,9 @@ async fn reconnect_in_space_preserves_disconnect_and_logoff_state_on_wake_failur
         .expect("register provider");
 
     assert!(reconnect_character_in_space_sync(&ctx, char_id).is_none());
+    let err = try_reconnect_character_in_space_sync(&ctx, char_id)
+        .expect_err("try_reconnect_character_in_space_sync must propagate wake failure");
+    assert!(!err.to_string().is_empty());
     assert!(ctx.systems.get_handle(cold_sys).is_none());
 
     ctx.db.with_snapshot(|snap| {

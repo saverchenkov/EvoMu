@@ -22,8 +22,9 @@
 use crate::router::{NotificationTarget, ServerContext};
 use crate::services::air_npe_nodegraph_pocket::{
     check_npe_live_combat_or_scramble, check_npe_snapshot_combat_timers,
-    is_starter_or_school_solar_system, spawn_or_get_npe_pocket, spawn_or_move_ship_in_pocket,
-    try_cleanup_npe_pocket_and_restore_ui, validate_npe_start_or_entry, NPE_POCKET_ANCHOR_POS,
+    is_starter_or_school_solar_system, try_cleanup_npe_pocket_and_restore_ui,
+    try_spawn_or_get_npe_pocket, try_spawn_or_move_ship_in_pocket, validate_npe_start_or_entry,
+    NPE_POCKET_ANCHOR_POS,
 };
 use crate::services::notify_emitters_space_dungeons::emit_dungeon_progression_notifications;
 use crate::services::notify_emitters_operations_nodegraph::{
@@ -511,8 +512,10 @@ pub fn on_start_tutorial(
         (ch_sys, ch_station, in_space)
     });
 
-    let (pocket_inst_id, _, _) =
-        spawn_or_get_npe_pocket(ctx, char_id, sys_id, NPE_DUNGEON_SCENE_1_ID);
+    let pocket_inst_id =
+        try_spawn_or_get_npe_pocket(ctx, char_id, sys_id, NPE_DUNGEON_SCENE_1_ID)
+            .ok()
+            .map(|(id, _, _)| id);
 
     let mut bb = BTreeMap::new();
     bb.insert("act".to_string(), "1".to_string());
@@ -526,7 +529,9 @@ pub fn on_start_tutorial(
         "dungeon_id".to_string(),
         NPE_DUNGEON_SCENE_1_ID.to_string(),
     );
-    bb.insert("pocket_instance_id".to_string(), pocket_inst_id.to_string());
+    if let Some(id) = pocket_inst_id {
+        bb.insert("pocket_instance_id".to_string(), id.to_string());
+    }
 
     let master_inst_id = start_client_node_graph_instance(
         ctx,
@@ -567,7 +572,7 @@ pub fn on_start_tutorial(
         act_client_instance_id: act1_inst_id,
         scene_client_graph_id: Some(725),
         scene_client_instance_id: scene_1_1_inst_id,
-        pocket_instance_id: Some(pocket_inst_id),
+        pocket_instance_id: pocket_inst_id,
         pocket_dungeon_id: Some(NPE_DUNGEON_SCENE_1_ID),
         pocket_solar_system_id: Some(sys_id),
         origin_station_id: station_id,
@@ -591,6 +596,15 @@ pub fn on_start_tutorial(
     crate::services::notify_emitters_operations_nodegraph::on_tutorial_started(ctx, char_id, state_id);
 }
 
+fn system_unavailable_rpc_error(err: crate::system_actor::SystemActivationError) -> BridgeRpcError {
+    let msg = err.to_string();
+    BridgeRpcError::with_client_error(
+        "SystemUnavailable",
+        msg.clone(),
+        eve_proto::ClientError::CustomInfo(msg),
+    )
+}
+
 /// Executes SDE server graph `103` (`[AIR NPE] Move New Character to Target Dungeon`):
 /// transitions/moves the starter ship out of the station hangar into the NPE tutorial pocket
 /// after the `"New Eden."` intro cinematic.
@@ -600,18 +614,42 @@ pub fn transition_character_into_npe_pocket(
     char_id: i64,
 ) -> Result<(), BridgeRpcError> {
     let now = ctx.now_unix();
-    let live_info = ctx.db.with_snapshot(|snap| {
-        snap.characters.get(&char_id).map(|c| {
-            (
-                c.solar_system_id,
-                c.active_ship_id,
-                c.station_id.is_none() && c.structure_id.is_none(),
-            )
-        })
-    });
-    if let Some((sys_id, ship_id, in_space)) = live_info {
-        check_npe_live_combat_or_scramble(ctx, char_id, sys_id, ship_id, in_space, now)?;
-    }
+    let (pre_sys_id, pre_ship_id, in_space) = ctx.db.with_snapshot(|snap| {
+        let Some(ch) = snap.characters.get(&char_id) else {
+            return Err(BridgeRpcError::user_error("CharacterNotFound"));
+        };
+        if !can_character_play_tutorial(snap, char_id) {
+            return Err(BridgeRpcError::user_error("TutorialNotActive"));
+        }
+        if !is_starter_or_school_solar_system(ctx, ch.solar_system_id) {
+            return Err(BridgeRpcError::user_error("NpeStarterSystemRequired"));
+        }
+        check_npe_snapshot_combat_timers(snap, char_id, now)?;
+        if ch.active_ship_id <= 0 {
+            return Err(BridgeRpcError::user_error("NoActiveShip"));
+        }
+        Ok((
+            ch.solar_system_id,
+            ch.active_ship_id,
+            ch.station_id.is_none() && ch.structure_id.is_none(),
+        ))
+    })?;
+    check_npe_live_combat_or_scramble(ctx, char_id, pre_sys_id, pre_ship_id, in_space, now)?;
+
+    let _ = ctx
+        .systems
+        .try_wake_if_runtime(
+            pre_sys_id,
+            crate::system_actor::SystemWakeReason::SessionArrival(
+                crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+            ),
+        )
+        .map_err(system_unavailable_rpc_error)?;
+
+    let (pocket_inst_id, _, _) =
+        try_spawn_or_get_npe_pocket(ctx, char_id, pre_sys_id, NPE_DUNGEON_SCENE_1_ID)
+            .map_err(system_unavailable_rpc_error)?;
+
     let (sys_id, old_station_id, ship_id, ship_type_id, sess_info) =
         ctx.db.try_with_mut_snapshot(|snap| {
             let Some(ch) = snap.characters.get(&char_id) else {
@@ -620,7 +658,9 @@ pub fn transition_character_into_npe_pocket(
             if !can_character_play_tutorial(snap, char_id) {
                 return Err(BridgeRpcError::user_error("TutorialNotActive"));
             }
-            if !is_starter_or_school_solar_system(ctx, ch.solar_system_id) {
+            if !is_starter_or_school_solar_system(ctx, ch.solar_system_id)
+                || ch.solar_system_id != pre_sys_id
+            {
                 return Err(BridgeRpcError::user_error("NpeStarterSystemRequired"));
             }
             let s_id = ch.solar_system_id;
@@ -662,9 +702,8 @@ pub fn transition_character_into_npe_pocket(
             Ok((s_id, prev_st, active_ship, stype, s_tuple))
         })?;
 
-    let (pocket_inst_id, _, _) =
-        spawn_or_get_npe_pocket(ctx, char_id, sys_id, NPE_DUNGEON_SCENE_1_ID);
-    spawn_or_move_ship_in_pocket(ctx, char_id, sys_id, ship_id, ship_type_id);
+    try_spawn_or_move_ship_in_pocket(ctx, char_id, sys_id, ship_id, ship_type_id)
+        .map_err(system_unavailable_rpc_error)?;
 
     if let Some(sess) = session.as_deref_mut() {
         let _ = ctx.execute_session_transition_sync(
