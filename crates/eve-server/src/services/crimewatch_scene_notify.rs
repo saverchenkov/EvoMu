@@ -6,7 +6,6 @@ use crate::router::notify_registry::{BallparkScene, OnDamageMessage, OnDamageMes
 use crate::router::{NotificationTarget, ServerContext};
 use crate::services::fleet_social::stream_fleet_watchlist_damage;
 use crate::services::notify_emitters_combat_ess_progression::emit_damage_state_change_in_scene;
-use crate::services::notify_emitters_ess_bounties::emit_combat_message_in_scene;
 use eve_proto::PyRep;
 
 #[allow(clippy::too_many_arguments)]
@@ -166,16 +165,6 @@ pub(crate) fn emit_combat_log_and_damage_state(
                 hull_ratio,
                 attacker_scene,
             );
-            emit_combat_message_in_scene(
-                ctx,
-                attacker_char_id,
-                if applied_dmg > 0.0 { "AttackHit" } else { "AttackMiss" },
-                target_ball_id,
-                applied_dmg,
-                weapon_type_id,
-                is_wrecking,
-                attacker_scene,
-            );
         }
     }
     // Resolve active craft owner/pilot (`#1565`) only when the victim is currently undocked in
@@ -236,16 +225,6 @@ pub(crate) fn emit_combat_log_and_damage_state(
         }
         if vic_id != attacker_char_id {
             if let Some(victim_scene) = victim_scene_opt {
-                emit_combat_message_in_scene(
-                    ctx,
-                    vic_id,
-                    if applied_dmg > 0.0 { "AttackedBy" } else { "AttackMissBy" },
-                    attacker_ship_id,
-                    applied_dmg,
-                    weapon_type_id,
-                    is_wrecking,
-                    victim_scene,
-                );
                 let vic_dict = build_damage_log_dict(
                     attacker_char_id,
                     attacker_ship_id,

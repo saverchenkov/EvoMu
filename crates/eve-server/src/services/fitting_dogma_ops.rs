@@ -543,7 +543,7 @@ pub(crate) async fn handle_dogma_ops(
                     ctx.emit_typed(
                         NotificationTarget::Character(char_id),
                         crate::router::notify_registry::OnTargetClear {
-                            targets_to_skip: None,
+                            targets_to_skip: Vec::new(),
                         },
                     );
                 }

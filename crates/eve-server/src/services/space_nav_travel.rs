@@ -1010,37 +1010,41 @@ pub(crate) async fn handle_cmd_stop(
     // via `macho_listener` / `main` draining `observer_events` into a single `DoDestinyUpdate`.
     if session.address.is_empty() && !was_stationary_stop {
         let pre_stop_vel = current_ball.velocity;
+        let stop_updates = vec![
+            PyRep::Tuple(vec![
+                PyRep::Integer(tick as i64),
+                PyRep::Tuple(vec![
+                    PyRep::String("SetSpeedFraction".into()),
+                    PyRep::Tuple(vec![PyRep::Integer(ship_id), PyRep::Real(0.0)]),
+                ]),
+            ]),
+            PyRep::Tuple(vec![
+                PyRep::Integer(tick as i64),
+                PyRep::Tuple(vec![
+                    PyRep::String("Stop".into()),
+                    PyRep::Tuple(vec![PyRep::Integer(ship_id)]),
+                ]),
+            ]),
+            PyRep::Tuple(vec![
+                PyRep::Integer(tick as i64),
+                PyRep::Tuple(vec![
+                    PyRep::String("SetBallVelocity".into()),
+                    PyRep::Tuple(vec![
+                        PyRep::Integer(ship_id),
+                        PyRep::Real(pre_stop_vel.x),
+                        PyRep::Real(pre_stop_vel.y),
+                        PyRep::Real(pre_stop_vel.z),
+                    ]),
+                ]),
+            ]),
+        ];
         crate::services::notify_emitters_space_dungeons::emit_destiny_updates(
             ctx,
             char_id,
-            vec![
-                PyRep::Tuple(vec![
-                    PyRep::Integer(tick as i64),
-                    PyRep::Tuple(vec![
-                        PyRep::String("SetSpeedFraction".into()),
-                        PyRep::Tuple(vec![PyRep::Integer(ship_id), PyRep::Real(0.0)]),
-                    ]),
-                ]),
-                PyRep::Tuple(vec![
-                    PyRep::Integer(tick as i64),
-                    PyRep::Tuple(vec![
-                        PyRep::String("Stop".into()),
-                        PyRep::Tuple(vec![PyRep::Integer(ship_id)]),
-                    ]),
-                ]),
-                PyRep::Tuple(vec![
-                    PyRep::Integer(tick as i64),
-                    PyRep::Tuple(vec![
-                        PyRep::String("SetBallVelocity".into()),
-                        PyRep::Tuple(vec![
-                            PyRep::Integer(ship_id),
-                            PyRep::Real(pre_stop_vel.x),
-                            PyRep::Real(pre_stop_vel.y),
-                            PyRep::Real(pre_stop_vel.z),
-                        ]),
-                    ]),
-                ]),
-            ],
+            vec![PyRep::Tuple(vec![
+                PyRep::List(stop_updates),
+                PyRep::Bool(false),
+            ])],
         );
     }
     let res = PyRep::Integer(tick as i64);

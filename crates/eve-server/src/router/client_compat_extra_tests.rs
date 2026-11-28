@@ -156,20 +156,6 @@ fn destiny_and_notification_normalizers_and_suppression_branches() {
         vec![PyRep::Integer(1), PyRep::String("OnSkillTrained".into())]
     );
 
-    // DoDestinyUpdates
-    let ddu = normalize_macho_notification(
-        "DoDestinyUpdates",
-        vec![
-            PyRep::List(vec![
-                PyRep::Tuple(vec![PyRep::List(vec![mk_ev("Orbit")]), PyRep::Bool(true)]),
-                mk_ev("Stop"),
-            ]),
-            PyRep::Integer(7),
-        ],
-    );
-    assert_eq!(ddu.len(), 2);
-    assert_eq!(ddu[1], PyRep::Integer(7));
-
     // OnSpecialFX
     let sfx_list = normalize_macho_notification("OnSpecialFX", vec![PyRep::List(vec![PyRep::Integer(1)])]);
     assert_eq!(sfx_list.len(), 14);
@@ -209,13 +195,6 @@ fn destiny_and_notification_normalizers_and_suppression_branches() {
     );
     assert_eq!(godma_10_short_env.len(), 11);
     assert!(matches!(&godma_10_short_env[5], PyRep::Tuple(t) if t.len() == 7 && t[6] == PyRep::Integer(20)));
-
-    // OnGodmaPrimeItem
-    let prime_out = normalize_macho_notification(
-        "OnGodmaPrimeItem",
-        vec![PyRep::Integer(1), PyRep::keyval([("time", PyRep::Integer(777))])],
-    );
-    assert_eq!(prime_out[1].dict_get("wallclockTime"), Some(&PyRep::Integer(777)));
 
     // OnItemChange
     let item_chg = normalize_macho_notification(
@@ -726,9 +705,6 @@ fn w4_mutant_killers_all_remaining_notifications() {
         vec![PyRep::Integer(1), PyRep::Integer(2)]
     );
 
-    assert_eq!(normalize_macho_notification("OnTargetClear", Vec::new()), vec![PyRep::List(Vec::new())]);
-    assert_eq!(normalize_macho_notification("OnTargetClear", vec![PyRep::List(vec![PyRep::Integer(1)])]), vec![PyRep::List(vec![PyRep::Integer(1)])]);
-
     assert_eq!(normalize_macho_notification("OnHeatAdded", vec![PyRep::Integer(1175), PyRep::Integer(55)]), vec![PyRep::Integer(1175), PyRep::Integer(55)]);
     assert_eq!(normalize_macho_notification("OnHeatRemoved", vec![PyRep::Integer(1176), PyRep::Integer(55)]), vec![PyRep::Integer(1176), PyRep::Integer(55)]);
 
@@ -736,15 +712,6 @@ fn w4_mutant_killers_all_remaining_notifications() {
         normalize_macho_notification("OnRemoteMessage", vec![PyRep::String("k".into()), PyRep::Dict(Vec::new())]),
         vec![PyRep::String("k".into()), PyRep::Dict(Vec::new()), PyRep::None]
     );
-
-    let proc_inv = normalize_macho_notification(
-        "ProcessInventoryChange",
-        vec![PyRep::Integer(501), PyRep::Integer(60_003_760), PyRep::Integer(4)],
-    );
-    assert_eq!(proc_inv.len(), 4);
-    let PyRep::List(proc_items) = &proc_inv[0] else { panic!() };
-    assert_eq!(proc_items[0].dict_get("itemID"), Some(&PyRep::Integer(501)));
-    assert_eq!(proc_inv[2], PyRep::Bool(true));
 
     for (raw_w, exp_w) in [
         ("locked", "add"),

@@ -1198,7 +1198,7 @@ async fn activate_aoe_or_defender_module_with_cap_inner(
                                 ctx.emit_typed(
                                     NotificationTarget::Character(vcid),
                                     crate::router::notify_registry::OnTargetClear {
-                                        targets_to_skip: None,
+                                        targets_to_skip: Vec::new(),
                                     },
                                 );
                             }

@@ -2076,7 +2076,7 @@ pub(crate) async fn handle_dogma_im(
             ctx.emit_typed(
                 crate::router::NotificationTarget::Character(char_id),
                 crate::router::notify_registry::OnTargetClear {
-                    targets_to_skip: None,
+                    targets_to_skip: Vec::new(),
                 },
             );
             Some(Ok(PyRep::None))

@@ -5,14 +5,14 @@
       "crates/eve-server/src/router/client_compat.rs": 4
     },
     "suppress_rules": {
-      "crates/eve-server/src/router/client_compat.rs": 5
+      "crates/eve-server/src/router/client_compat.rs": 4
     },
     "notify_arms": {
-      "crates/eve-server/src/router/client_compat.rs": 18
+      "crates/eve-server/src/router/client_compat.rs": 14
     },
     "destiny_rewrites": {},
     "production_lines": {
-      "crates/eve-server/src/router/client_compat.rs": 1035
+      "crates/eve-server/src/router/client_compat.rs": 888
     },
     "sequencer_set_state_rewrites": {
       "crates/eve-server/src/outbound_sequencer.rs": 18
@@ -23,8 +23,8 @@
     },
     "direct_layer_test_calls": {
       "crates/eve-server/src/macho_listener_deep_extra_unit_tests.rs": 2,
-      "crates/eve-server/src/router/client_compat_cov_unit_tests.rs": 22,
-      "crates/eve-server/src/router/client_compat_extra_tests.rs": 45,
+      "crates/eve-server/src/router/client_compat_cov_unit_tests.rs": 20,
+      "crates/eve-server/src/router/client_compat_extra_tests.rs": 40,
       "crates/eve-server/src/router/notify_registry_tests.rs": 1,
       "crates/eve-server/src/services/w4_gh758_804_mutant_killers_unit_tests.rs": 2,
       "crates/eve-server/tests/it/rpc_client_contracts.rs": 1
@@ -34,10 +34,8 @@
   },
   "max_transport_differing_replies": 20,
   "known_rules": [
-    "notify:DoDestinyUpdates",
     "notify:OnDamageMessage",
     "notify:OnDamageMessages",
-    "notify:OnGodmaPrimeItem",
     "notify:OnGodmaShipEffect",
     "notify:OnItemChange",
     "notify:OnModuleAttributeChanges",
@@ -49,9 +47,7 @@
     "notify:OnSpecialFX",
     "notify:OnSystemScanStarted",
     "notify:OnTarget",
-    "notify:OnTargetClear",
     "notify:OnWarpFinished",
-    "notify:ProcessInventoryChange",
     "rpc:agentMgr.DoAction",
     "rpc:agentMgr.GetOffer",
     "rpc:dungeonInstanceCacheMgr.GetCombatAnomalyInstances",
@@ -61,7 +57,6 @@
     "rpc:dungeonInstanceCacheMgr.GetOreAnomalyInstances",
     "rpc:dungeonInstanceCacheMgr.GetSignatureInstances",
     "suppress:DoDestinyUpdate",
-    "suppress:OnCombatMessage",
     "suppress:OnDamageStateChange",
     "suppress:OnProgressionRoomJoined",
     "suppress:OnSessionChanged",

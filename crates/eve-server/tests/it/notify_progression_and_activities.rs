@@ -2243,7 +2243,16 @@ async fn batch10_destiny_clock_esi_map_industry_energy_and_discovery() {
     let du_args = find_notif(&dest_notifs, "DoDestinyUpdates");
     assert_eq!(du_args.len(), 1);
     match &du_args[0] {
-        PyRep::List(updates) => {
+        PyRep::List(batches) => {
+            assert_eq!(batches.len(), 1);
+            let PyRep::Tuple(batch_pair) = &batches[0] else {
+                panic!("expected (updates_list, wait_for_bubble) tuple, got {:?}", batches[0]);
+            };
+            assert_eq!(batch_pair.len(), 2);
+            assert_eq!(batch_pair[1], PyRep::Bool(false));
+            let PyRep::List(updates) = &batch_pair[0] else {
+                panic!("expected updates_list List, got {:?}", batch_pair[0]);
+            };
             assert_eq!(updates.len(), 3);
             let mut stamps = Vec::new();
             let mut names = Vec::new();
