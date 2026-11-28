@@ -3177,6 +3177,14 @@ impl SystemRegistry {
                 }
             }
         }
+        let initial_sim_s = self
+            .persisted_system_sim_times_s
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&solar_system_id)
+            .copied()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
         let (initial_tidi, mut has_tidi_history) =
             self.resolve_effective_tidi_mode(solar_system_id, db_read_safe);
         let persist_gate = self.cooldown_persist_gate(solar_system_id);
@@ -3191,7 +3199,7 @@ impl SystemRegistry {
             let boot_loaded_opt = if db_read_safe {
                 db_opt.as_ref().and_then(|db| {
                     ewar_cooldowns::load_active_system_module_cooldowns_for_boot_nonblocking(
-                        db, solar_system_id, initial_tidi, has_tidi_history, 0.0, 0.0,
+                        db, solar_system_id, initial_tidi, has_tidi_history, 0.0, initial_sim_s,
                     )
                 })
             } else {
@@ -3205,14 +3213,6 @@ impl SystemRegistry {
             }
             (persist_epoch, boot_loaded_opt.map(|(a, _)| a).unwrap_or_default(), loaded_cleanly)
         };
-        let initial_sim_s = self
-            .persisted_system_sim_times_s
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&solar_system_id)
-            .copied()
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(0.0);
         let mut initial_actor_state = SystemActorState {
             asteroids: initial_asteroids,
             asteroid_templates: initial_asteroid_templates,

@@ -162,8 +162,10 @@ async fn tidi_boot_hydration_and_eviction_reactivation_rebase_sim_clock() {
 
     clock.advance_secs(20);
     let h2 = reg.get_or_spawn(jita);
+    assert!((h2.sim_elapsed_secs() - 55.0).abs() < 1e-6);
     let booted = h2.module_reactivation_cooldown(&key).expect("cooldown hydrated at TiDi boot");
-    assert!((booted.recorded_sys_sim_s - 0.0).abs() < 1e-6 && (booted.delay_s - 20.0).abs() < 1e-6);
+    // Re-woken actor continues `sim_elapsed_secs` from `55.0`, so hydrated cooldowns anchor at `55.0`.
+    assert!((booted.recorded_sys_sim_s - 55.0).abs() < 1e-6 && (booted.delay_s - 20.0).abs() < 1e-6);
 
     step_n(&h2, 16).await;
     let rem = remaining_cooldown_secs_with_tidi(
