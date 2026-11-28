@@ -1435,10 +1435,13 @@ pub(crate) async fn handle_qa_move_me_to(
             .systems
             .wake_for_gm_command_async(dest_sys_id, "qa_move_me_to")
             .await
-            .map_err(|e| BridgeRpcError {
-                code: "TeleportFailed".into(),
-                message: e.to_string(),
-                client_error: None,
+            .map_err(|e| {
+                let msg = e.to_string();
+                BridgeRpcError::with_client_error(
+                    "TeleportFailed",
+                    msg.clone(),
+                    eve_proto::ClientError::CustomInfo(msg),
+                )
             })?;
         let ship_tid = ctx
             .db

@@ -1508,10 +1508,13 @@ pub async fn handle_pvp_end_gate_activation(
             crate::system_actor::SessionArrivalWakeReason::Jump,
         )
         .await
-        .map_err(|e| BridgeRpcError {
-            code: "SystemUnavailable".into(),
-            message: e.to_string(),
-            client_error: None,
+        .map_err(|e| {
+            let msg = e.to_string();
+            BridgeRpcError::with_client_error(
+                "SystemUnavailable",
+                msg.clone(),
+                eve_proto::ClientError::CustomInfo(msg),
+            )
         })?;
     let ship_type = ctx
         .db

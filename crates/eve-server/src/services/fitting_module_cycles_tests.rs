@@ -5660,6 +5660,7 @@ async fn cold_system_module_activate_and_overload_fail_closed_without_waking() {
         crate::system_actor::SystemLifecycleState::Cold
     );
 
+    let expected_ship_not_in_space = "ShipNotInSpace";
     let mut sess = SessionState::new(char_id as u64);
     sess.user_id = Some(char_id as u64);
     sess.character_id = Some(char_id);
@@ -5701,7 +5702,7 @@ async fn cold_system_module_activate_and_overload_fail_closed_without_waking() {
             .await
             .unwrap()
             .unwrap_err();
-        assert_eq!(err.code, "ShipNotInSpace", "{method} on cold system");
+        assert_eq!(err.code, expected_ship_not_in_space, "{method} on cold system");
         assert_eq!(
             err.rejection_facts(),
             Some(&eve_proto::RejectionFacts::ShipNotInSpace {
