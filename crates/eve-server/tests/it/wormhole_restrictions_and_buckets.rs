@@ -595,6 +595,7 @@ async fn test_wormhole_expired_static_jump_commits_collapse_and_replacement_ball
     sess.structure_id = None;
 
     // Seed C5 static wormhole and spawn its ball via GetSystemScanMgr
+    let _ = ctx.systems.wake_for_session_arrival(c5_sys, eve_server::system_actor::SessionArrivalWakeReason::LoginInSpace).expect("wake c5_sys");
     let _ = ctx
         .dispatch_rpc(&mut sess, "scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(c5_sys as i64)], &kw, None)
         .await
