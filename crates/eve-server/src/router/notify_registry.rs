@@ -7337,11 +7337,8 @@ define_notifications! {
         samples: || vec![vec![PyRep::Integer(100_000_001), PyRep::Integer(1)]],
     },
     OnRemoteMessage => "OnRemoteMessage" ("charid") {
-        fields: { msg_id: String },
-        optional: { dict: Option<PyRep>, kw: Option<PyRep> },
-        // `combat_wrecks_killmails.rs:716`, `combat_npc_police.rs:515`, `character_gm_helpers.rs:146`,
-        // `fitting_module_cycles_pending_actions.rs:850`, and `system_actor/cycles.rs:2933`
-        // emit 2-arg `[msgID, dict]` when `kw: None`.
+        fields: { msg_id: String, dict: PyRep, kw: PyRep },
+        // Canonical V24 3-arg `[msgID, dict, kw]` (`GameUI.OnRemoteMessage(msgID, dict=None, kw=None)`).
         samples: || {
             let sample_dict = PyRep::Dict(vec![
                 (PyRep::String("notify".into()), PyRep::String("Notice".into())),
@@ -7364,14 +7361,11 @@ define_notifications! {
                 (PyRep::String("timeRemaining".into()), PyRep::Integer(1_200_000_000)),
                 (PyRep::String("timeLeft".into()), PyRep::Integer(1_200_000_000)),
             ]);
-            vec![
-                vec![PyRep::String("ParamCustomsNotification".into()), sample_dict.clone()],
-                vec![
-                    PyRep::String("ParamCustomsNotification".into()),
-                    sample_dict,
-                    PyRep::None,
-                ],
-            ]
+            vec![vec![
+                PyRep::String("ParamCustomsNotification".into()),
+                sample_dict,
+                PyRep::None,
+            ]]
         },
     },
     OnSafeLogoffAborted => "OnSafeLogoffAborted" ("charid") {

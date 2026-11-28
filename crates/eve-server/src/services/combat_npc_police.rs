@@ -516,13 +516,13 @@ pub fn scan_and_enforce_highsec_contraband(
                 crate::router::NotificationTarget::Character(char_id),
                 crate::router::notify_registry::OnRemoteMessage {
                     msg_id: "ParamCustomsNotification".into(),
-                    dict: Some(eve_proto::PyRep::Dict(vec![
+                    dict: eve_proto::PyRep::Dict(vec![
                         (eve_proto::PyRep::String("typeID".into()), eve_proto::PyRep::Integer(pre_item.type_id as i64)),
                         (eve_proto::PyRep::String("quantity".into()), eve_proto::PyRep::Integer(pre_item.quantity as i64)),
                         (eve_proto::PyRep::String("fineISK".into()), eve_proto::PyRep::Real(fine_isk)),
                         (eve_proto::PyRep::String("factionID".into()), eve_proto::PyRep::Integer(sys_faction as i64)),
-                    ])),
-                    kw: None,
+                    ]),
+                    kw: eve_proto::PyRep::None,
                 },
             );
         }

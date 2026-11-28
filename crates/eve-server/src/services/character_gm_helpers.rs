@@ -122,11 +122,11 @@ pub(crate) async fn execute_gm_heal_parsed(
             NotificationTarget::Character(healed.character_id),
             OnRemoteMessage {
                 msg_id: "CustomNotify".into(),
-                dict: Some(PyRep::Dict(vec![(
+                dict: PyRep::Dict(vec![(
                     PyRep::String("notify".into()),
                     PyRep::String("Ship healed".into()),
-                )])),
-                kw: None,
+                )]),
+                kw: PyRep::None,
             },
         );
     }

@@ -698,7 +698,7 @@ fn self_destruct_what_arg(ship_type_id: u32) -> PyRep {
     }
 }
 
-/// Emits a typed `OnRemoteMessage` notification (`msg_id`, `dict`) to `target_char_id`.
+/// Emits a typed `OnRemoteMessage` notification (`msg_id`, `dict`, `None`) to `target_char_id`.
 fn emit_self_destruct_remote_notice(
     ctx: &ServerContext,
     target_char_id: i64,
@@ -715,8 +715,8 @@ fn emit_self_destruct_remote_notice(
         crate::router::cache_notifications::NotificationTarget::Character(target_char_id),
         crate::router::notify_registry::OnRemoteMessage {
             msg_id: msg_id.to_string(),
-            dict: Some(dict),
-            kw: None,
+            dict,
+            kw: PyRep::None,
         },
     );
 }

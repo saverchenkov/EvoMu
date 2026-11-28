@@ -1083,11 +1083,12 @@ async fn self_destruct_and_abort_emit_v24_remote_messages_to_pilot_and_observers
         .collect();
     assert_eq!(pilot_start.len(), 1);
     assert_eq!(pilot_start[0].id_type, "charid");
-    assert_eq!(pilot_start[0].args.len(), 2);
+    assert_eq!(pilot_start[0].args.len(), 3);
     assert_eq!(
         pilot_start[0].args[0],
         PyRep::String("SelfDestructInitiated".into())
     );
+    assert_eq!(pilot_start[0].args[2], PyRep::None);
     assert_eq!(
         pilot_start[0].args[1].dict_get("what"),
         Some(&PyRep::Tuple(vec![
@@ -1107,11 +1108,12 @@ async fn self_destruct_and_abort_emit_v24_remote_messages_to_pilot_and_observers
         .collect();
     assert_eq!(obs_start.len(), 1);
     assert_eq!(obs_start[0].id_type, "charid");
-    assert_eq!(obs_start[0].args.len(), 2);
+    assert_eq!(obs_start[0].args.len(), 3);
     assert_eq!(
         obs_start[0].args[0],
         PyRep::String("SelfDestructInitiatedOther".into())
     );
+    assert_eq!(obs_start[0].args[2], PyRep::None);
     assert_eq!(
         obs_start[0].args[1].dict_get("charID"),
         Some(&PyRep::Integer(char_id))
