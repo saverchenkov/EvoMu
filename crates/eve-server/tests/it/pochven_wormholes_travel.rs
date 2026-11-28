@@ -244,12 +244,19 @@ async fn test_pochven_wormholes_filaments_gates_and_capital_restrictions() {
 
     place_ship_in_space(&ctx, &mut sess, char_id, otela_sys, ship_id, 621, sig_vec + DVec3::new(10_000.0, 0.0, 0.0), 11_300_000.0).await;
     let _ = ctx.dispatch_rpc(&mut sess, "LSC", None, "JoinChannel", &[PyRep::String("solarsystemid2:30000157".into())], &kw, None).await.unwrap();
+    let pch_dest_was_cold = ctx.systems.get_handle(pch_dest_sys).is_none();
     let _scan_rows = common::probe_scan(&ctx, &mut sess, sig_vec, 0.25 * 149_597_870_700.0).await;
 
     let k162_after = ctx.db.with_snapshot(|s| {
         s.cosmic_signatures.get(&pch_dest_sys).is_some_and(|l| l.iter().any(|sig| sig.signature_id == k162_sig_id))
     });
     assert!(k162_after, "Scanning Pochven wormhole from Pochven side opens destination K162");
+    if pch_dest_was_cold {
+        assert!(
+            ctx.systems.get_handle(pch_dest_sys).is_none(),
+            "Scanning cold Pochven wormhole must persist remote K162 without waking cold destination"
+        );
+    }
 
     let wh_id = wormhole_item_id_for_signature(otela_sys, &pch_k_sig.signature_id);
     let exit_id = wormhole_exit_item_id_for_signature(pch_dest_sys, &pch_k_sig.signature_id);
@@ -264,17 +271,6 @@ async fn test_pochven_wormholes_filaments_gates_and_capital_restrictions() {
         })
         .await;
     assert_eq!(inside_types, vec![48_087, 47_958, 56_337, 56_328, 56_319, 47_876], "Inside Pochven wormhole guarded by Pochven NPC mix");
-    let outside_types: Vec<u32> = ctx
-        .systems
-        .get_or_spawn(pch_dest_sys)
-        .test_with_ballpark_async(move |bp| {
-            [10_i64, 11]
-                .iter()
-                .filter_map(|off| bp.balls.get(&(exit_id + off)).map(|b| b.type_id))
-                .collect()
-        })
-        .await;
-    assert_eq!(outside_types, vec![48_087, 48_092], "Outside Pochven wormhole guarded by Triglavian NPCs");
 
     sess.solar_system_id = Some(otela_sys);
     sess.station_id = None;
@@ -305,6 +301,18 @@ async fn test_pochven_wormholes_filaments_gates_and_capital_restrictions() {
         .expect("Jump through Pochven wormhole");
     assert_eq!(wh_jump.dict_get("destinationSystemID").and_then(|v| v.as_i64()), Some(pch_dest_sys as i64));
     assert_eq!(sess.solar_system_id, Some(pch_dest_sys));
+    let outside_types: Vec<u32> = ctx
+        .systems
+        .get_handle(pch_dest_sys)
+        .expect("WormholeJump must wake destination system")
+        .test_with_ballpark_async(move |bp| {
+            [10_i64, 11]
+                .iter()
+                .filter_map(|off| bp.balls.get(&(exit_id + off)).map(|b| b.type_id))
+                .collect()
+        })
+        .await;
+    assert_eq!(outside_types, vec![48_087, 48_092], "Outside Pochven wormhole guarded by Triglavian NPCs");
 
     // -------------------------------------------------------------------------
     // 2. Pochven Filaments & Internal/Border Travel (feat:navigation.pochven-filaments, feat:navigation.pochven-travel):
