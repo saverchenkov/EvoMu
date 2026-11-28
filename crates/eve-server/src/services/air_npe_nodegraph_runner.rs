@@ -605,6 +605,36 @@ fn system_unavailable_rpc_error(err: crate::system_actor::SystemActivationError)
     )
 }
 
+fn validate_npe_pocket_entry_in_snap(
+    ctx: &ServerContext,
+    snap: &WorldStateSnapshot,
+    char_id: i64,
+    now: i64,
+    expected_sys_id: Option<u32>,
+) -> Result<(u32, i64, bool, Option<i64>), BridgeRpcError> {
+    let Some(ch) = snap.characters.get(&char_id) else {
+        return Err(BridgeRpcError::user_error("CharacterNotFound"));
+    };
+    if !can_character_play_tutorial(snap, char_id) {
+        return Err(BridgeRpcError::user_error("TutorialNotActive"));
+    }
+    if !is_starter_or_school_solar_system(ctx, ch.solar_system_id)
+        || expected_sys_id.is_some_and(|exp| ch.solar_system_id != exp)
+    {
+        return Err(BridgeRpcError::user_error("NpeStarterSystemRequired"));
+    }
+    check_npe_snapshot_combat_timers(snap, char_id, now)?;
+    if ch.active_ship_id <= 0 {
+        return Err(BridgeRpcError::user_error("NoActiveShip"));
+    }
+    Ok((
+        ch.solar_system_id,
+        ch.active_ship_id,
+        ch.station_id.is_none() && ch.structure_id.is_none(),
+        ch.station_id.or(ch.structure_id),
+    ))
+}
+
 /// Executes SDE server graph `103` (`[AIR NPE] Move New Character to Target Dungeon`):
 /// transitions/moves the starter ship out of the station hangar into the NPE tutorial pocket
 /// after the `"New Eden."` intro cinematic.
@@ -614,26 +644,9 @@ pub fn transition_character_into_npe_pocket(
     char_id: i64,
 ) -> Result<(), BridgeRpcError> {
     let now = ctx.now_unix();
-    let (pre_sys_id, pre_ship_id, in_space) = ctx.db.with_snapshot(|snap| {
-        let Some(ch) = snap.characters.get(&char_id) else {
-            return Err(BridgeRpcError::user_error("CharacterNotFound"));
-        };
-        if !can_character_play_tutorial(snap, char_id) {
-            return Err(BridgeRpcError::user_error("TutorialNotActive"));
-        }
-        if !is_starter_or_school_solar_system(ctx, ch.solar_system_id) {
-            return Err(BridgeRpcError::user_error("NpeStarterSystemRequired"));
-        }
-        check_npe_snapshot_combat_timers(snap, char_id, now)?;
-        if ch.active_ship_id <= 0 {
-            return Err(BridgeRpcError::user_error("NoActiveShip"));
-        }
-        Ok((
-            ch.solar_system_id,
-            ch.active_ship_id,
-            ch.station_id.is_none() && ch.structure_id.is_none(),
-        ))
-    })?;
+    let (pre_sys_id, pre_ship_id, in_space, _) = ctx
+        .db
+        .with_snapshot(|snap| validate_npe_pocket_entry_in_snap(ctx, snap, char_id, now, None))?;
     check_npe_live_combat_or_scramble(ctx, char_id, pre_sys_id, pre_ship_id, in_space, now)?;
 
     let _ = ctx
@@ -652,24 +665,8 @@ pub fn transition_character_into_npe_pocket(
 
     let (sys_id, old_station_id, ship_id, ship_type_id, sess_info) =
         ctx.db.try_with_mut_snapshot(|snap| {
-            let Some(ch) = snap.characters.get(&char_id) else {
-                return Err(BridgeRpcError::user_error("CharacterNotFound"));
-            };
-            if !can_character_play_tutorial(snap, char_id) {
-                return Err(BridgeRpcError::user_error("TutorialNotActive"));
-            }
-            if !is_starter_or_school_solar_system(ctx, ch.solar_system_id)
-                || ch.solar_system_id != pre_sys_id
-            {
-                return Err(BridgeRpcError::user_error("NpeStarterSystemRequired"));
-            }
-            let s_id = ch.solar_system_id;
-            let prev_st = ch.station_id.or(ch.structure_id);
-            let active_ship = ch.active_ship_id;
-            check_npe_snapshot_combat_timers(snap, char_id, now)?;
-            if active_ship <= 0 {
-                return Err(BridgeRpcError::user_error("NoActiveShip"));
-            }
+            let (s_id, active_ship, _, prev_st) =
+                validate_npe_pocket_entry_in_snap(ctx, snap, char_id, now, Some(pre_sys_id))?;
             let _ = crate::router::apply_character_transition_in_snap(
                 snap,
                 &ctx.sde,
