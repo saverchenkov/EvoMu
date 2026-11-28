@@ -600,6 +600,11 @@ pub fn handle_char_unbound(
                                     ctx.now_unix(),
                                 )
                                 .is_err()
+                            && session.session_id != 0
+                            && ctx
+                                .db
+                                .get_online_session(user_id)
+                                .is_some_and(|os| os.session_id == session.session_id)
                         {
                             let _ = ctx.db.release_online_lock(user_id, session.session_id);
                         }

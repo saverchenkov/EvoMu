@@ -301,14 +301,20 @@ fn npe_pocket_helpers_return_cleanly_without_tokio_runtime() {
 
     spawn_or_move_ship_in_pocket(&ctx, char_id, sys_id, ship_id, 596);
     assert!(ctx.systems.get_handle(sys_id).is_none());
+    with_dungeon_runtime_store(&ctx, |store| {
+        let inst = &store.instances[&inst_id];
+        assert!(!inst.rooms[0].spawned);
+        assert!(!inst.rooms[0].objects[0].spawned);
+        assert!(!inst.rooms[0].npc_groups[0].spawned);
+    });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn npe_pocket_fail_closed_and_recovery_when_wake_fails_under_runtime() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    struct FailPocketWakeProvider(u32, Arc<AtomicBool>);
+    struct FailPocketWakeProvider(u32, Arc<AtomicBool>, Arc<AtomicUsize>);
     impl crate::system_actor::SystemContentProvider for FailPocketWakeProvider {
         fn name(&self) -> &'static str {
             "test_fail_npe_pocket_wake"
@@ -317,8 +323,11 @@ async fn npe_pocket_fail_closed_and_recovery_when_wake_fails_under_runtime() {
             &self,
             sctx: &mut crate::system_actor::SystemContentSeedContext<'_>,
         ) -> Result<(), String> {
-            if sctx.solar_system_id == self.0 && self.1.load(Ordering::Relaxed) {
-                return Err("injected pocket wake failure".into());
+            if sctx.solar_system_id == self.0 {
+                if self.1.load(Ordering::Relaxed) {
+                    return Err("injected pocket wake failure".into());
+                }
+                self.2.fetch_add(1, Ordering::Relaxed);
             }
             Ok(())
         }
@@ -340,10 +349,12 @@ async fn npe_pocket_fail_closed_and_recovery_when_wake_fails_under_runtime() {
     let next_entity_before = ctx.db.with_snapshot(|snap| snap.next_entity_id);
 
     let should_fail = Arc::new(AtomicBool::new(true));
+    let seed_calls = Arc::new(AtomicUsize::new(0));
     ctx.systems
         .register_content_provider(Arc::new(FailPocketWakeProvider(
             sys_id,
             Arc::clone(&should_fail),
+            Arc::clone(&seed_calls),
         )))
         .expect("register provider");
 
@@ -432,6 +443,7 @@ async fn npe_pocket_fail_closed_and_recovery_when_wake_fails_under_runtime() {
         })
         .await;
     assert!(all_balls_live);
+    assert_eq!(seed_calls.load(Ordering::Relaxed), 1);
     ctx.db.with_snapshot(|snap| {
         let runner = load_runner_state(snap, char_id).expect("runner updated");
         assert!(runner.moved_into_pocket);
@@ -440,4 +452,148 @@ async fn npe_pocket_fail_closed_and_recovery_when_wake_fails_under_runtime() {
         let rec = ops.by_character.get(&char_id).expect("ops updated");
         assert_eq!(rec.active_site_id, runner.pocket_instance_id);
     });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn npe_pocket_transition_toctou_rejection_leaks_zero_state_and_wakes_once() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct ToctouWakeProvider {
+        target_sys: u32,
+        char_id: i64,
+        db: Arc<eve_db::WorldRepository>,
+        mutate_toctou: Arc<AtomicBool>,
+        seed_calls: Arc<AtomicUsize>,
+    }
+    impl crate::system_actor::SystemContentProvider for ToctouWakeProvider {
+        fn name(&self) -> &'static str {
+            "test_npe_pocket_toctou_wake"
+        }
+        fn seed(
+            &self,
+            sctx: &mut crate::system_actor::SystemContentSeedContext<'_>,
+        ) -> Result<(), String> {
+            if sctx.solar_system_id == self.target_sys {
+                self.seed_calls.fetch_add(1, Ordering::Relaxed);
+                if self.mutate_toctou.swap(false, Ordering::Relaxed) {
+                    self.db.with_mut_snapshot(|snap| {
+                        if let Some(ch) = snap.characters.get_mut(&self.char_id) {
+                            ch.active_ship_id = 0;
+                        }
+                    });
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let (ctx, mut session, char_id, ship_id, sys_id) = make_fighter_ctx_and_session();
+    let now = ctx.now_unix();
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = sys_id;
+            ch.station_id = Some(60_003_760);
+            ch.structure_id = None;
+            ch.active_ship_id = ship_id;
+        }
+        snap.npe_progress.remove(&char_id);
+        let mut store = crate::services::operations_manager::load_store(snap);
+        let rec = store.by_character.entry(char_id).or_default();
+        rec.tutorial_finished = Some(false);
+        rec.tutorial_skipped = false;
+        rec.tutorial_state = 1;
+        rec.active_dungeon_id = None;
+        rec.active_site_id = None;
+        rec.active_operation_system_id = None;
+        crate::services::operations_manager::save_store(snap, &store, now);
+    });
+    session.solar_system_id = Some(sys_id);
+    session.station_id = Some(60_003_760);
+    session.structure_id = None;
+    let orig_ship_pos = ctx.db.with_snapshot(|snap| snap.item_positions.get(&ship_id).copied());
+    let next_entity_before = ctx.db.with_snapshot(|snap| snap.next_entity_id);
+
+    let mutate_toctou = Arc::new(AtomicBool::new(true));
+    let seed_calls = Arc::new(AtomicUsize::new(0));
+    ctx.systems
+        .register_content_provider(Arc::new(ToctouWakeProvider {
+            target_sys: sys_id,
+            char_id,
+            db: Arc::clone(&ctx.db),
+            mutate_toctou: Arc::clone(&mutate_toctou),
+            seed_calls: Arc::clone(&seed_calls),
+        }))
+        .expect("register TOCTOU provider");
+
+    let err = crate::services::air_npe_nodegraph_runner::transition_character_into_npe_pocket(
+        &ctx,
+        Some(&mut session),
+        char_id,
+    )
+    .expect_err("TOCTOU ship removal during wake must reject transition");
+    assert_eq!(err.code, "NoActiveShip");
+    assert_eq!(seed_calls.load(Ordering::Relaxed), 1);
+    assert!(with_dungeon_runtime_store(&ctx, |store| store.instances.is_empty()));
+    assert_eq!(session.station_id, Some(60_003_760));
+
+    let sys_handle = ctx
+        .systems
+        .get_handle(sys_id)
+        .expect("pre-wake spawned system actor");
+    let no_leaked_pocket_balls = sys_handle
+        .test_with_ballpark_async(move |bp| {
+            !bp.balls.contains_key(&ship_id)
+                && bp.balls.values().all(|b| {
+                    b.type_id != NPE_WRECKAGE_BEACON_TYPE_ID
+                        && b.type_id != NPE_HOSTILE_DRONE_TYPE_ID
+                        && b.type_id != NPE_ACCEL_GATE_TYPE_ID
+                })
+        })
+        .await;
+    assert!(no_leaked_pocket_balls);
+
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.next_entity_id, next_entity_before);
+        assert_eq!(snap.characters[&char_id].station_id, Some(60_003_760));
+        assert_eq!(snap.item_positions.get(&ship_id).copied(), orig_ship_pos);
+        let ops = crate::services::operations_manager::load_store(snap);
+        let rec = ops.by_character.get(&char_id).expect("ops record present");
+        assert!(rec.active_dungeon_id.is_none());
+        assert!(rec.active_site_id.is_none());
+        assert!(rec.active_operation_system_id.is_none());
+    });
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.active_ship_id = ship_id;
+        }
+    });
+    crate::services::air_npe_nodegraph_runner::transition_character_into_npe_pocket(
+        &ctx,
+        Some(&mut session),
+        char_id,
+    )
+    .expect("retry succeeds cleanly after TOCTOU state restored");
+    assert_eq!(seed_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(session.station_id, None);
+    let pocket_balls = with_dungeon_runtime_store(&ctx, |store| {
+        assert_eq!(store.instances.len(), 1);
+        let inst = store.instances.values().next().expect("pocket instance");
+        assert!(inst.rooms[0].spawned);
+        (
+            inst.entry_gate_ball_id.expect("gate ball id"),
+            inst.rooms[0].objects[0].ball_id,
+            inst.rooms[0].npc_groups[0].npc_ball_ids[0],
+        )
+    });
+    let all_balls_live = sys_handle
+        .test_with_ballpark_async(move |bp| {
+            bp.balls.contains_key(&ship_id)
+                && bp.balls.contains_key(&pocket_balls.0)
+                && bp.balls.contains_key(&pocket_balls.1)
+                && bp.balls.contains_key(&pocket_balls.2)
+        })
+        .await;
+    assert!(all_balls_live);
 }

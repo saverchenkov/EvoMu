@@ -22,9 +22,9 @@
 use crate::router::{NotificationTarget, ServerContext};
 use crate::services::air_npe_nodegraph_pocket::{
     check_npe_live_combat_or_scramble, check_npe_snapshot_combat_timers,
-    is_starter_or_school_solar_system, try_cleanup_npe_pocket_and_restore_ui,
-    try_spawn_or_get_npe_pocket, try_spawn_or_move_ship_in_pocket, validate_npe_start_or_entry,
-    NPE_POCKET_ANCHOR_POS,
+    is_starter_or_school_solar_system, spawn_or_get_npe_pocket_with_handle,
+    spawn_or_move_ship_in_pocket_with_handle, try_cleanup_npe_pocket_and_restore_ui,
+    try_spawn_or_get_npe_pocket, validate_npe_start_or_entry, NPE_POCKET_ANCHOR_POS,
 };
 use crate::services::notify_emitters_space_dungeons::emit_dungeon_progression_notifications;
 use crate::services::notify_emitters_operations_nodegraph::{
@@ -578,13 +578,13 @@ pub fn on_start_tutorial(
         origin_station_id: station_id,
         origin_solar_system_id: Some(sys_id),
         intro_cinematic_completed: already_in_space,
-        moved_into_pocket: already_in_space,
+        moved_into_pocket: already_in_space && pocket_inst_id.is_some(),
         completed: false,
         skipped: false,
         blackboard: bb,
     };
 
-    if already_in_space {
+    if already_in_space && pocket_inst_id.is_some() {
         record_server_graph_executed(&mut runner, SERVER_NPE_MOVE_CHAR_TO_DUNGEON_GRAPH_ID);
         record_server_graph_executed(&mut runner, 685);
     }
@@ -649,7 +649,7 @@ pub fn transition_character_into_npe_pocket(
         .with_snapshot(|snap| validate_npe_pocket_entry_in_snap(ctx, snap, char_id, now, None))?;
     check_npe_live_combat_or_scramble(ctx, char_id, pre_sys_id, pre_ship_id, in_space, now)?;
 
-    let _ = ctx
+    let pre_wake_handle = ctx
         .systems
         .try_wake_if_runtime(
             pre_sys_id,
@@ -658,10 +658,6 @@ pub fn transition_character_into_npe_pocket(
             ),
         )
         .map_err(system_unavailable_rpc_error)?;
-
-    let (pocket_inst_id, _, _) =
-        try_spawn_or_get_npe_pocket(ctx, char_id, pre_sys_id, NPE_DUNGEON_SCENE_1_ID)
-            .map_err(system_unavailable_rpc_error)?;
 
     let (sys_id, old_station_id, ship_id, ship_type_id, sess_info) =
         ctx.db.try_with_mut_snapshot(|snap| {
@@ -699,8 +695,21 @@ pub fn transition_character_into_npe_pocket(
             Ok((s_id, prev_st, active_ship, stype, s_tuple))
         })?;
 
-    try_spawn_or_move_ship_in_pocket(ctx, char_id, sys_id, ship_id, ship_type_id)
-        .map_err(system_unavailable_rpc_error)?;
+    let (pocket_inst_id, _, _) = spawn_or_get_npe_pocket_with_handle(
+        ctx,
+        char_id,
+        sys_id,
+        NPE_DUNGEON_SCENE_1_ID,
+        pre_wake_handle.as_ref(),
+    );
+    spawn_or_move_ship_in_pocket_with_handle(
+        ctx,
+        char_id,
+        sys_id,
+        ship_id,
+        ship_type_id,
+        pre_wake_handle.as_ref(),
+    );
 
     if let Some(sess) = session.as_deref_mut() {
         let _ = ctx.execute_session_transition_sync(
