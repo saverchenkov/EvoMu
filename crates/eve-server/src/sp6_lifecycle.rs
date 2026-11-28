@@ -1844,13 +1844,47 @@ pub fn reconnect_character_in_space_sync(
     cluster_tick::on_advance_secs(ctx, now_unix, 0);
     cluster_tick::collapse_stranded_abyssal_if_needed_sync(ctx, char_id, now_unix);
 
-    let (sys_id, ship_id, ship_type_id, pos_arr, vel_arr, had_live_disc, pre_warp_pos_opt, disc_warp_dest_opt, corp_id, alliance_id, sec_status) =
-        ctx.db.with_mut_snapshot(|snap| {
+    let mut sys_handle_opt = None;
+    let mut snapshot_out = None;
+    for _ in 0..2 {
+        let (is_docked, precheck_sys_id) = ctx.db.with_snapshot(|snap| {
             let ch = snap.characters.get(&char_id)?;
+            Some((
+                ch.station_id.is_some() || ch.structure_id.is_some(),
+                ch.solar_system_id,
+            ))
+        })?;
+        if is_docked {
+            ctx.db.with_mut_snapshot(|snap| {
+                snap.sp6_lifecycle.disconnected_ships.remove(&char_id);
+                snap.sp6_lifecycle.safe_logoffs.remove(&char_id);
+            });
+            return None;
+        }
+        let handle = ctx
+            .systems
+            .wake_for_session_arrival(
+                precheck_sys_id,
+                crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+            )
+            .ok()?;
+
+        enum ReconnectMutOutcome<T> {
+            Docked,
+            SystemChanged,
+            Ready(T),
+        }
+        let outcome = ctx.db.with_mut_snapshot(|snap| {
+            let Some(ch) = snap.characters.get(&char_id) else {
+                return ReconnectMutOutcome::Docked;
+            };
             if ch.station_id.is_some() || ch.structure_id.is_some() {
                 snap.sp6_lifecycle.disconnected_ships.remove(&char_id);
                 snap.sp6_lifecycle.safe_logoffs.remove(&char_id);
-                return None;
+                return ReconnectMutOutcome::Docked;
+            }
+            if ch.solar_system_id != precheck_sys_id {
+                return ReconnectMutOutcome::SystemChanged;
             }
             let sys_id = ch.solar_system_id;
             let ship_id = ch.active_ship_id;
@@ -1948,7 +1982,7 @@ pub fn reconnect_character_in_space_sync(
                 ship_item.location_id = sys_id as i64;
                 ship_item.flag = InventoryFlag::None;
             }
-            Some((
+            ReconnectMutOutcome::Ready((
                 sys_id,
                 ship_id,
                 ship_type_id,
@@ -1961,15 +1995,21 @@ pub fn reconnect_character_in_space_sync(
                 alliance_id,
                 sec_status,
             ))
-        })?;
+        });
+        match outcome {
+            ReconnectMutOutcome::Docked => return None,
+            ReconnectMutOutcome::SystemChanged => continue,
+            ReconnectMutOutcome::Ready(data) => {
+                sys_handle_opt = Some(handle);
+                snapshot_out = Some(data);
+                break;
+            }
+        }
+    }
 
-    let sys_handle = ctx
-        .systems
-        .wake_for_session_arrival(
-            sys_id,
-            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
-        )
-        .ok()?;
+    let sys_handle = sys_handle_opt?;
+    let (sys_id, ship_id, ship_type_id, pos_arr, vel_arr, had_live_disc, pre_warp_pos_opt, disc_warp_dest_opt, corp_id, alliance_id, sec_status) =
+        snapshot_out?;
     let keep_client_warp =
         pre_warp_pos_opt.is_none() && sys_handle.committed_warp_destination_sync(ship_id).is_some();
     if !keep_client_warp {

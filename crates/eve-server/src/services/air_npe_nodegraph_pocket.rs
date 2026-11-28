@@ -57,6 +57,17 @@ pub(crate) fn spawn_or_get_npe_pocket(
         .map(|d| d.name.trim().to_string())
         .unwrap_or_else(|| format!("AIR NPE Pocket {dungeon_id}"));
 
+    // Wake outside DB snapshot locks so Systems -> DB Snapshot lock hierarchy holds and
+    // we only mark `spawned: true` when `try_wake_if_runtime` succeeds (or returns `Ok(None)`
+    // in no-runtime sync unit tests).
+    let wake_result = ctx.systems.try_wake_if_runtime(
+        sys_id,
+        crate::system_actor::SystemWakeReason::SessionArrival(
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        ),
+    );
+    let spawned_flag = wake_result.is_ok();
+
     let (beacon_id, npc_id, gate_id) = ctx.db.with_mut_snapshot(|snap| {
         snap.next_entity_id += 3;
         (
@@ -89,7 +100,7 @@ pub(crate) fn spawn_or_get_npe_pocket(
         npc_specs: vec![(NPE_HOSTILE_DRONE_TYPE_ID, 1)],
         npc_ball_ids: vec![npc_id],
         spawn_immediately: true,
-        spawned: true,
+        spawned: spawned_flag,
         cleared: false,
         ..Default::default()
     };
@@ -101,7 +112,7 @@ pub(crate) fn spawn_or_get_npe_pocket(
         radius: 1_500.0,
         is_container: false,
         loot_items: Vec::new(),
-        spawned: true,
+        spawned: spawned_flag,
         ..Default::default()
     };
     let trigger = DungeonTrigger {
@@ -131,7 +142,7 @@ pub(crate) fn spawn_or_get_npe_pocket(
         objects: vec![room_obj],
         npc_groups: vec![npc_group],
         triggers: vec![trigger],
-        spawned: true,
+        spawned: spawned_flag,
         cleared: false,
         entered: true,
         entered_unix: Some(now),
@@ -170,12 +181,7 @@ pub(crate) fn spawn_or_get_npe_pocket(
         id
     });
 
-    if let Ok(Some(sys_handle)) = ctx.systems.try_wake_if_runtime(
-        sys_id,
-        crate::system_actor::SystemWakeReason::SessionArrival(
-            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
-        ),
-    ) {
+    if let Ok(Some(sys_handle)) = wake_result {
         let beacon_ball = make_site_npc_ball(
             beacon_id,
             NPE_WRECKAGE_BEACON_TYPE_ID,

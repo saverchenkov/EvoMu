@@ -1149,6 +1149,46 @@ pub async fn spawn_matched_arena_instance(
     arena_offset: [f64; 3],
     teams: Vec<Vec<i64>>,
     participants: Vec<(i64, i64, u32)>,
+) -> Result<(), BridgeRpcError> {
+    let arena = ctx
+        .systems
+        .wake_for_session_arrival_async(
+            32_000_001,
+            crate::system_actor::SessionArrivalWakeReason::Jump,
+        )
+        .await
+        .map_err(|e| {
+            let msg = e.to_string();
+            BridgeRpcError::with_client_error(
+                "SystemUnavailable",
+                msg.clone(),
+                eve_proto::ClientError::CustomInfo(msg),
+            )
+        })?;
+    spawn_matched_arena_instance_with_handle(
+        ctx,
+        session,
+        arena,
+        mid,
+        end_gate_id,
+        arena_offset,
+        teams,
+        participants,
+    )
+    .await;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub async fn spawn_matched_arena_instance_with_handle(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    arena: crate::system_actor::SystemHandle,
+    mid: i64,
+    end_gate_id: i64,
+    arena_offset: [f64; 3],
+    teams: Vec<Vec<i64>>,
+    participants: Vec<(i64, i64, u32)>,
 ) {
     let cid = session.character_id.unwrap_or(0);
     let _ = ctx.execute_session_transition_sync(
@@ -1172,16 +1212,6 @@ pub async fn spawn_matched_arena_instance(
         session.station_id = None;
         session.structure_id = None;
     }
-    let Ok(arena) = ctx
-        .systems
-        .wake_for_session_arrival_async(
-            32_000_001,
-            crate::system_actor::SessionArrivalWakeReason::Jump,
-        )
-        .await
-    else {
-        return;
-    };
     let center = DVec3::from_array(arena_offset);
     if arena.get_ball_snapshot(end_gate_id).await.ok().flatten().is_none() {
         let gate_ball = Ball {
@@ -1324,6 +1354,7 @@ pub async fn handle_pvp_end_gate_activation(
 
     let match_precheck = ctx.db.with_snapshot(|snap| {
         let store = load_pvp_store(snap);
+        let fallback_sys = resolve_character_home_station_and_system(snap, &ctx.sde, char_id).1;
         store
             .active_matches
             .values()
@@ -1347,17 +1378,21 @@ pub async fn handle_pvp_end_gate_activation(
                         .find(|t| t.contains(&wcid))
                         .map_or(wcid == char_id, |t| t.contains(&char_id))
                 });
+                let osys = m.origin_systems.get(&char_id).copied().unwrap_or(fallback_sys);
                 (
                     m.match_id,
                     m.end_gate_id,
                     m.winner_char_id,
                     on_winning_side,
                     m.started_unix,
+                    osys,
                 )
             })
     });
 
-    let Some((mid, end_gate_id, winner_char_id, on_winning_side, m_started_unix)) = match_precheck else {
+    let Some((mid, end_gate_id, winner_char_id, on_winning_side, m_started_unix, precheck_osys)) =
+        match_precheck
+    else {
         return Err(BridgeRpcError::user_error("NoActiveMatch"));
     };
 
@@ -1402,7 +1437,23 @@ pub async fn handle_pvp_end_gate_activation(
         return Err(BridgeRpcError::user_error("TooFarFromGate"));
     }
 
-    let match_info = ctx.db.with_mut_snapshot(|snap| {
+    let origin_sys_handle = ctx
+        .systems
+        .wake_for_session_arrival_async(
+            precheck_osys,
+            crate::system_actor::SessionArrivalWakeReason::Jump,
+        )
+        .await
+        .map_err(|e| {
+            let msg = e.to_string();
+            BridgeRpcError::with_client_error(
+                "SystemUnavailable",
+                msg.clone(),
+                eve_proto::ClientError::CustomInfo(msg),
+            )
+        })?;
+
+    let match_info = ctx.db.try_with_mut_snapshot(|snap| -> Result<_, BridgeRpcError> {
         let mut store = load_pvp_store(snap);
         store.queue.remove(&char_id);
         let fallback_sys = resolve_character_home_station_and_system(snap, &ctx.sde, char_id).1;
@@ -1423,6 +1474,15 @@ pub async fn handle_pvp_end_gate_activation(
         if let Some(m) = store.active_matches.get_mut(&mid) {
             if !m.exited_pilots.contains(&char_id) {
                 let osys = m.origin_systems.get(&char_id).copied().unwrap_or(fallback_sys);
+                if osys != precheck_osys {
+                    return Err(BridgeRpcError::with_client_error(
+                        "SystemUnavailable",
+                        "Origin solar system changed before exit".to_string(),
+                        eve_proto::ClientError::CustomInfo(
+                            "Origin solar system changed before exit".to_string(),
+                        ),
+                    ));
+                }
                 m.exited_pilots.insert(char_id);
                 let all_done = teams
                     .iter()
@@ -1440,7 +1500,7 @@ pub async fn handle_pvp_end_gate_activation(
         }
         let Some((mid, osys, opos)) = matched_entry else {
             save_pvp_store(snap, &store);
-            return None;
+            return Ok(None);
         };
         let active_ship_id = snap
             .characters
@@ -1460,8 +1520,8 @@ pub async fn handle_pvp_end_gate_activation(
             snap.item_positions.insert(sid, opos);
         }
         save_pvp_store(snap, &store);
-        Some((mid, osys, opos, active_ship_id, cleanup_gate_id))
-    });
+        Ok(Some((mid, osys, opos, active_ship_id, cleanup_gate_id)))
+    })?;
 
     let Some((_mid, osys, opos, active_ship_id, cleanup_gate_id)) = match_info else {
         return Err(BridgeRpcError::user_error("NoActiveMatch"));
@@ -1500,22 +1560,6 @@ pub async fn handle_pvp_end_gate_activation(
         st.pvp_timers_until.remove(&char_id);
         st.weapon_timers_until.remove(&char_id);
     });
-
-    let origin_sys_handle = ctx
-        .systems
-        .wake_for_session_arrival_async(
-            osys,
-            crate::system_actor::SessionArrivalWakeReason::Jump,
-        )
-        .await
-        .map_err(|e| {
-            let msg = e.to_string();
-            BridgeRpcError::with_client_error(
-                "SystemUnavailable",
-                msg.clone(),
-                eve_proto::ClientError::CustomInfo(msg),
-            )
-        })?;
     let ship_type = ctx
         .db
         .with_snapshot(|s| s.items.get(&cur_ship).map(|i| i.type_id).unwrap_or(621));

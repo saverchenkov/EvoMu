@@ -544,9 +544,11 @@ pub fn set_system_tidi_factor(ctx: &ServerContext, solar_system_id: u32, request
             });
         autoscaler.pin_manual(now_secs, factor);
     }
-    // Update an already-live SystemHandle if present; cold systems inherit `manual_tidi_overrides`
-    // and persisted TiDi notes when later woken without forcing activation here.
-    let old_factor = existing_handle
+    // Update an already-live SystemHandle if present (re-fetching after releasing `cluster_nodes.write()`
+    // with zero locks held so concurrent cold->live wakes cannot miss the update); cold systems inherit
+    // `manual_tidi_overrides` and persisted TiDi notes when later woken without forcing activation here.
+    let live_handle = existing_handle.or_else(|| ctx.systems.get_handle(solar_system_id));
+    let old_factor = live_handle
         .as_ref()
         .map(|h| h.set_tidi_factor_raw(factor))
         .unwrap_or(prev_effective_factor);

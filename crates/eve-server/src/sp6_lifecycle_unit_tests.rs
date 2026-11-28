@@ -1218,4 +1218,91 @@ async fn reconnect_in_space_wakes_cold_system_with_login_in_space_reason() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_in_space_preserves_disconnect_and_logoff_state_on_wake_failure() {
+    struct FailReconnectWakeProvider(u32);
+    impl crate::system_actor::SystemContentProvider for FailReconnectWakeProvider {
+        fn name(&self) -> &'static str {
+            "test_fail_reconnect_wake"
+        }
+        fn seed(
+            &self,
+            sctx: &mut crate::system_actor::SystemContentSeedContext<'_>,
+        ) -> Result<(), String> {
+            if sctx.solar_system_id == self.0 {
+                return Err("injected reconnect wake failure".into());
+            }
+            Ok(())
+        }
+    }
+
+    let ctx = test_ctx();
+    let char_id = 90_000_001_i64;
+    let ship_id = 890_992_i64;
+    let cold_sys = 30_000_144_u32;
+    let now = ctx.now_unix();
+    let orig_item_pos = [11_000.0, 22_000.0, 33_000.0];
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.active_ship_id = ship_id;
+            ch.solar_system_id = cold_sys;
+            ch.station_id = None;
+            ch.structure_id = None;
+        }
+        snap.items.insert(
+            ship_id,
+            make_item(ship_id, 606, char_id, 60_003_760, InventoryFlag::Hangar, 1),
+        );
+        snap.item_positions.insert(ship_id, orig_item_pos);
+        snap.sp6_lifecycle.disconnected_ships.insert(
+            char_id,
+            DisconnectedShipEntry {
+                char_id,
+                ship_id,
+                ship_type_id: 606,
+                solar_system_id: cold_sys,
+                disconnected_at_unix: now,
+                remove_at_unix: now + 60,
+                emergency_warp_dest: Some([500_000.0, 0.0, 0.0]),
+                last_position: [15_000.0, 0.0, 0.0],
+                last_velocity: [0.0, 0.0, 0.0],
+                removed_from_space: false,
+                pre_warp_position: Some([12_000.0, 0.0, 0.0]),
+            },
+        );
+        snap.sp6_lifecycle.safe_logoffs.insert(
+            char_id,
+            SafeLogoffEntry {
+                char_id,
+                ship_id,
+                solar_system_id: cold_sys,
+                started_unix: now,
+                complete_at_unix: now + 30,
+                completed: false,
+            },
+        );
+    });
+
+    ctx.systems
+        .register_content_provider(Arc::new(FailReconnectWakeProvider(cold_sys)))
+        .expect("register provider");
+
+    assert!(reconnect_character_in_space_sync(&ctx, char_id).is_none());
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+
+    ctx.db.with_snapshot(|snap| {
+        let disc = snap
+            .sp6_lifecycle
+            .disconnected_ships
+            .get(&char_id)
+            .expect("DisconnectedShipEntry must remain preserved on wake failure");
+        assert_eq!(disc.pre_warp_position, Some([12_000.0, 0.0, 0.0]));
+        assert_eq!(disc.emergency_warp_dest, Some([500_000.0, 0.0, 0.0]));
+        assert!(snap.sp6_lifecycle.safe_logoffs.contains_key(&char_id));
+        assert_eq!(snap.item_positions.get(&ship_id), Some(&orig_item_pos));
+        assert_eq!(snap.items[&ship_id].location_id, 60_003_760);
+    });
+}
+
 

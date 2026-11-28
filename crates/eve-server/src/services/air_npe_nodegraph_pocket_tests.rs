@@ -302,3 +302,40 @@ fn npe_pocket_helpers_return_cleanly_without_tokio_runtime() {
     spawn_or_move_ship_in_pocket(&ctx, char_id, sys_id, ship_id, 596);
     assert!(ctx.systems.get_handle(sys_id).is_none());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn npe_pocket_leaves_spawned_false_when_wake_fails_under_runtime() {
+    struct FailPocketWakeProvider(u32);
+    impl crate::system_actor::SystemContentProvider for FailPocketWakeProvider {
+        fn name(&self) -> &'static str {
+            "test_fail_npe_pocket_wake"
+        }
+        fn seed(
+            &self,
+            sctx: &mut crate::system_actor::SystemContentSeedContext<'_>,
+        ) -> Result<(), String> {
+            if sctx.solar_system_id == self.0 {
+                return Err("injected pocket wake failure".into());
+            }
+            Ok(())
+        }
+    }
+
+    let (ctx, _session, char_id, _ship_id, sys_id) = make_fighter_ctx_and_session();
+    ctx.systems
+        .register_content_provider(std::sync::Arc::new(FailPocketWakeProvider(sys_id)))
+        .expect("register provider");
+
+    let (inst_id, obj_ids, npc_ids) =
+        spawn_or_get_npe_pocket(&ctx, char_id, sys_id, NPE_DUNGEON_SCENE_1_ID);
+    assert!(inst_id > 0);
+    assert_eq!(obj_ids.len(), 2);
+    assert_eq!(npc_ids.len(), 1);
+    assert!(ctx.systems.get_handle(sys_id).is_none());
+    crate::services::pve_dungeon_runtime::with_dungeon_runtime_store(&ctx, |store| {
+        let inst = &store.instances[&inst_id];
+        assert!(!inst.rooms[0].spawned);
+        assert!(!inst.rooms[0].objects[0].spawned);
+        assert!(!inst.rooms[0].npc_groups[0].spawned);
+    });
+}

@@ -15,7 +15,7 @@ use crate::services::pve_abyssal_hazards::{
 use crate::services::pvp_filament_arena::{
     are_opposing_in_match, handle_pvp_end_gate_activation, match_contains_char,
     notify_pvp_stats_for_pilots, record_proving_grounds_combat_result_in_snap,
-    spawn_matched_arena_instance, PROVING_ARENA_DURATION_SECS,
+    spawn_matched_arena_instance_with_handle, PROVING_ARENA_DURATION_SECS,
 };
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
@@ -669,6 +669,250 @@ pub const RPCS: &[RpcEntry] = &[
     rpc_entry("pvpFilamentMgr", "AbyssalPVPEndGateActivation", RpcDispatchHandler::Async(dispatch_rpc)),
 ];
 
+struct JoinQueuePlan {
+    store: PvpFilamentStore,
+    active_ship_id: i64,
+    it_type_id: u32,
+    it_location_id: i64,
+    it_flag: u16,
+    active_event_id: i64,
+    match_spec: PvpFilamentMatchSpec,
+    total_required_pilots: usize,
+    needed_fleets: usize,
+    valid_tickets: Vec<(u64, i64, Vec<(i64, u32, i64, u64)>)>,
+    will_form_match: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_pvp_queue_join(
+    ctx: &ServerContext,
+    snap: &eve_db::WorldStateSnapshot,
+    char_id: i64,
+    session_ship_id: Option<i64>,
+    cur_sys_for_check: u32,
+    item_id: i64,
+    type_id: i64,
+    now_unix: u64,
+    party_origins: &[(i64, i64, [f64; 3])],
+    ready_opponents: &HashSet<i64>,
+) -> Result<JoinQueuePlan, BridgeRpcError> {
+    let mut store = load_pvp_store(snap);
+    for &(pcid, _, _) in party_origins {
+        if store.queue.contains_key(&pcid) {
+            return Err(BridgeRpcError {
+                code: "AlreadyInPvpQueue".into(),
+                message: "Character or fleet member is already queued for a PvP filament event"
+                    .into(),
+                client_error: None,
+            });
+        }
+        if cur_sys_for_check == 32_000_001
+            || store.active_matches.values().any(|m| {
+                m.active
+                    && match_contains_char(&store, m, pcid)
+                    && !m.exited_pilots.contains(&pcid)
+            })
+        {
+            return Err(BridgeRpcError {
+                code: "AlreadyInPvpMatch".into(),
+                message: "Character or fleet member is already inside an active Proving Grounds arena"
+                    .into(),
+                client_error: None,
+            });
+        }
+    }
+    let active_ship_id = session_ship_id.ok_or_else(|| BridgeRpcError::user_error("MustBeInSpace"))?;
+    if let Some(ch) = snap.characters.get(&char_id) {
+        if ch.station_id.is_some()
+            || ch.structure_id.is_some()
+            || ch.solar_system_id != cur_sys_for_check
+            || ch.active_ship_id != active_ship_id
+        {
+            return Err(BridgeRpcError::user_error("MustBeInSpace"));
+        }
+    }
+    let Some(it) = snap.items.get(&item_id) else {
+        return Err(BridgeRpcError {
+            code: "ItemNotFound".into(),
+            message: "Filament item not found in inventory".into(),
+            client_error: None,
+        });
+    };
+    if it.owner_id != char_id
+        || it.location_id != active_ship_id
+        || it.flag != eve_db::InventoryFlag::Cargo
+        || it.quantity < 1
+    {
+        return Err(BridgeRpcError {
+            code: "ItemNotFound".into(),
+            message: "Filament item is not available in active ship cargo".into(),
+            client_error: None,
+        });
+    }
+    if type_id > 0 && it.type_id != type_id as u32 {
+        return Err(BridgeRpcError {
+            code: "InvalidFilamentType".into(),
+            message: "Item type mismatch".into(),
+            client_error: None,
+        });
+    }
+    let it_type_id = it.type_id;
+    let it_location_id = it.location_id;
+    let it_flag = it.flag as u16;
+
+    let now_i64 = now_unix as i64;
+    ensure_events_from_sde(&ctx.sde, &mut store);
+    let active_event = store.events.iter().find(|ev| {
+        ev.start_unix <= now_i64 && now_i64 <= ev.end_unix && ev.type_ids.contains(&i64::from(it_type_id))
+    });
+    let in_active_event = active_event.is_some();
+    let any_event_currently_active = store
+        .events
+        .iter()
+        .any(|ev| ev.start_unix <= now_i64 && now_i64 <= ev.end_unix);
+    let active_event_id = active_event
+        .map(|e| e.event_id)
+        .or_else(|| {
+            store
+                .events
+                .iter()
+                .filter(|ev| ev.type_ids.contains(&i64::from(it_type_id)))
+                .max_by_key(|ev| (ev.end_unix, ev.event_id))
+                .map(|ev| ev.event_id)
+        })
+        .unwrap_or(171);
+
+    let in_inactive_only = any_event_currently_active
+        && store.events.iter().any(|ev| {
+            (ev.end_unix < now_i64 || ev.start_unix > now_i64)
+                && ev.type_ids.contains(&i64::from(it_type_id))
+        })
+        && !in_active_event;
+    let is_sde_pvp_filament = ctx
+        .sde
+        .types
+        .get(&it_type_id)
+        .map(|t| (t.group_id == 4050 || t.group_id == 4743) && !t.name.starts_with("Expired"))
+        .unwrap_or(false);
+    if !is_sde_pvp_filament {
+        return Err(BridgeRpcError {
+            code: "InvalidFilamentType".into(),
+            message: format!("Item type {it_type_id} is not a valid PvP filament"),
+            client_error: None,
+        });
+    }
+    if in_inactive_only {
+        return Err(BridgeRpcError {
+            code: "EventNotActive".into(),
+            message: format!(
+                "Proving Grounds event for filament type {it_type_id} is not currently active"
+            ),
+            client_error: None,
+        });
+    }
+    let match_spec = get_pvp_filament_match_spec(&ctx.sde, it_type_id);
+    if party_origins.len() < match_spec.fleet_size {
+        return Err(BridgeRpcError {
+            code: "FleetTooSmallForFilament".into(),
+            message: format!(
+                "Fleet size {} is smaller than required Proving Grounds team size {}",
+                party_origins.len(),
+                match_spec.fleet_size
+            ),
+            client_error: None,
+        });
+    }
+    if party_origins.len() > match_spec.fleet_size {
+        return Err(BridgeRpcError {
+            code: "FleetTooLargeForFilament".into(),
+            message: format!(
+                "Fleet size {} exceeds Proving Grounds filament limit {}",
+                party_origins.len(),
+                match_spec.fleet_size
+            ),
+            client_error: None,
+        });
+    }
+    for &(pcid, pship, _) in party_origins {
+        validate_pilot_ship_modules_and_implants(
+            &ctx.sde,
+            snap,
+            pcid,
+            pship,
+            it_type_id,
+            &match_spec,
+        )?;
+    }
+
+    let total_required_pilots = (match_spec.fleet_size * match_spec.number_of_fleets).max(2);
+    let needed_fleets = match_spec.number_of_fleets.max(2).saturating_sub(1);
+
+    let mut ticket_groups: HashMap<i64, Vec<(i64, u32, i64, u64)>> = HashMap::new();
+    for (&cid, qe) in &store.queue {
+        if party_origins.iter().any(|&(pcid, _, _)| pcid == cid) || qe.type_id != it_type_id {
+            continue;
+        }
+        let ticket_id = store.ticket_id_for_entry(cid, qe);
+        ticket_groups.entry(ticket_id).or_default().push((
+            cid,
+            qe.solar_system_id,
+            qe.location_id,
+            qe.joined_unix,
+        ));
+    }
+    let mut valid_tickets: Vec<(u64, i64, Vec<(i64, u32, i64, u64)>)> = ticket_groups
+        .into_iter()
+        .filter_map(|(ticket_id, mut members)| {
+            if members.len() != match_spec.fleet_size {
+                return None;
+            }
+            let all_ready = members.iter().all(|&(cid, _, _, _)| {
+                let Some(opp_ch) = snap.characters.get(&cid) else {
+                    return false;
+                };
+                if opp_ch.station_id.is_some()
+                    || opp_ch.structure_id.is_some()
+                    || opp_ch.active_ship_id <= 0
+                    || !ready_opponents.contains(&cid)
+                {
+                    return false;
+                }
+                validate_pilot_ship_modules_and_implants(
+                    &ctx.sde,
+                    snap,
+                    cid,
+                    opp_ch.active_ship_id,
+                    it_type_id,
+                    &match_spec,
+                )
+                .is_ok()
+            });
+            if !all_ready {
+                return None;
+            }
+            members.sort_by_key(|&(cid, _, _, joined)| (joined, cid));
+            let min_joined = members.first().map_or(0, |m| m.3);
+            Some((min_joined, ticket_id, members))
+        })
+        .collect();
+    valid_tickets.sort_by_key(|&(joined, tid, _)| (joined, tid));
+    let will_form_match = valid_tickets.len() >= needed_fleets;
+
+    Ok(JoinQueuePlan {
+        store,
+        active_ship_id,
+        it_type_id,
+        it_location_id,
+        it_flag,
+        active_event_id,
+        match_spec,
+        total_required_pilots,
+        needed_fleets,
+        valid_tickets,
+        will_form_match,
+    })
+}
+
 pub async fn handle(
     ctx: &ServerContext,
     session: &mut SessionState,
@@ -900,374 +1144,334 @@ pub async fn handle(
                 .map(|(cid, _, _)| cid)
                 .collect();
 
-            let res = ctx.db.try_with_mut_snapshot(|snap| {
-                let mut store = load_pvp_store(snap);
-                for &(pcid, _, _) in &party_origins {
-                    if store.queue.contains_key(&pcid) {
-                        return Err(BridgeRpcError {
-                            code: "AlreadyInPvpQueue".into(),
-                            message: "Character or fleet member is already queued for a PvP filament event".into(),
-                            client_error: None,
-                        });
-                    }
-                    if cur_sys_for_check == 32_000_001
-                        || store.active_matches.values().any(|m| {
-                            m.active
-                                && match_contains_char(&store, m, pcid)
-                                && !m.exited_pilots.contains(&pcid)
-                        })
-                    {
-                        return Err(BridgeRpcError {
-                            code: "AlreadyInPvpMatch".into(),
-                            message: "Character or fleet member is already inside an active Proving Grounds arena".into(),
-                            client_error: None,
-                        });
-                    }
-                }
-                let _active_ship_id = session
-                    .ship_id
-                    .ok_or_else(|| BridgeRpcError::user_error("MustBeInSpace"))?;
-                if let Some(ch) = snap.characters.get(&char_id) {
-                    if ch.station_id.is_some()
-                        || ch.structure_id.is_some()
-                        || ch.solar_system_id != cur_sys_for_check
-                        || ch.active_ship_id != _active_ship_id
-                    {
-                        return Err(BridgeRpcError::user_error("MustBeInSpace"));
-                    }
-                }
-                let Some(it) = snap.items.get(&item_id) else {
-                    return Err(BridgeRpcError {
-                        code: "ItemNotFound".into(),
-                        message: "Filament item not found in inventory".into(),
-                        client_error: None,
-                    });
-                };
-                if it.owner_id != char_id
-                    || it.location_id != _active_ship_id
-                    || it.flag != eve_db::InventoryFlag::Cargo
-                    || it.quantity < 1
-                {
-                    return Err(BridgeRpcError {
-                        code: "ItemNotFound".into(),
-                        message: "Filament item is not available in active ship cargo".into(),
-                        client_error: None,
-                    });
-                }
-                if type_id > 0 && it.type_id != type_id as u32 {
-                    return Err(BridgeRpcError {
-                        code: "InvalidFilamentType".into(),
-                        message: "Item type mismatch".into(),
-                        client_error: None,
-                    });
-                }
-                let it_type_id = it.type_id;
-                let it_location_id = it.location_id;
-                let it_flag = it.flag as u16;
-
-                let now_i64 = now_unix as i64;
-                ensure_events_from_sde(&ctx.sde, &mut store);
-                let active_event = store.events.iter().find(|ev| {
-                    ev.start_unix <= now_i64
-                        && now_i64 <= ev.end_unix
-                        && ev.type_ids.contains(&i64::from(it_type_id))
-                });
-                let in_active_event = active_event.is_some();
-                let any_event_currently_active = store
-                    .events
-                    .iter()
-                    .any(|ev| ev.start_unix <= now_i64 && now_i64 <= ev.end_unix);
-                let active_event_id = active_event
-                    .map(|e| e.event_id)
-                    .or_else(|| {
-                        store
-                            .events
-                            .iter()
-                            .filter(|ev| ev.type_ids.contains(&i64::from(it_type_id)))
-                            .max_by_key(|ev| (ev.end_unix, ev.event_id))
-                            .map(|ev| ev.event_id)
-                    })
-                    .unwrap_or(171);
-
-                let in_inactive_only = any_event_currently_active
-                    && store.events.iter().any(|ev| {
-                        (ev.end_unix < now_i64 || ev.start_unix > now_i64)
-                            && ev.type_ids.contains(&i64::from(it_type_id))
-                    })
-                    && !in_active_event;
-                let is_sde_pvp_filament = ctx
-                    .sde
-                    .types
-                    .get(&it_type_id)
-                    .map(|t| (t.group_id == 4050 || t.group_id == 4743) && !t.name.starts_with("Expired"))
-                    .unwrap_or(false);
-                if !is_sde_pvp_filament {
-                    return Err(BridgeRpcError {
-                        code: "InvalidFilamentType".into(),
-                        message: format!("Item type {it_type_id} is not a valid PvP filament"),
-                        client_error: None,
-                    });
-                }
-                if in_inactive_only {
-                    return Err(BridgeRpcError {
-                        code: "EventNotActive".into(),
-                        message: format!(
-                            "Proving Grounds event for filament type {it_type_id} is not currently active"
-                        ),
-                        client_error: None,
-                    });
-                }
-                let match_spec = get_pvp_filament_match_spec(&ctx.sde, it_type_id);
-                if party_origins.len() < match_spec.fleet_size {
-                    return Err(BridgeRpcError {
-                        code: "FleetTooSmallForFilament".into(),
-                        message: format!(
-                            "Fleet size {} is smaller than required Proving Grounds team size {}",
-                            party_origins.len(),
-                            match_spec.fleet_size
-                        ),
-                        client_error: None,
-                    });
-                }
-                if party_origins.len() > match_spec.fleet_size {
-                    return Err(BridgeRpcError {
-                        code: "FleetTooLargeForFilament".into(),
-                        message: format!(
-                            "Fleet size {} exceeds Proving Grounds filament limit {}",
-                            party_origins.len(),
-                            match_spec.fleet_size
-                        ),
-                        client_error: None,
-                    });
-                }
-                for &(pcid, pship, _) in &party_origins {
-                    validate_pilot_ship_modules_and_implants(
-                        &ctx.sde,
-                        snap,
-                        pcid,
-                        pship,
-                        it_type_id,
-                        &match_spec,
-                    )?;
-                }
-
-                let total_required_pilots = (match_spec.fleet_size * match_spec.number_of_fleets).max(2);
-                let needed_fleets = match_spec.number_of_fleets.max(2).saturating_sub(1);
-
-                if let Some(fil_owner) = snap.items.get(&item_id).map(|i| i.owner_id) {
-                    snap.consume_exact_item_quantity(
-                        item_id,
-                        1,
-                        eve_db::ConsumeExactOptions {
-                            reject_blueprint_copy: true,
-                            active_ship_id: Some(_active_ship_id),
-                            ..eve_db::ConsumeExactOptions::for_owner_exact(
-                                Some(char_id),
-                                fil_owner,
-                                eve_db::ItemClassPolicy::ExactBlueprintOrSingleton,
-                            )
-                        },
-                    )
-                    .map_err(|e| BridgeRpcError {
-                        code: "FilamentLocked".into(),
-                        message: e.to_string(),
-                        client_error: None,
-                    })?;
-                }
-
-                let mut ticket_groups: HashMap<i64, Vec<(i64, u32, i64, u64)>> = HashMap::new();
-                for (&cid, qe) in &store.queue {
-                    if party_origins.iter().any(|&(pcid, _, _)| pcid == cid) || qe.type_id != it_type_id {
-                        continue;
-                    }
-                    let ticket_id = store.ticket_id_for_entry(cid, qe);
-                    ticket_groups.entry(ticket_id).or_default().push((
-                        cid,
-                        qe.solar_system_id,
-                        qe.location_id,
-                        qe.joined_unix,
-                    ));
-                }
-                let mut valid_tickets: Vec<(u64, i64, Vec<(i64, u32, i64, u64)>)> = ticket_groups
-                    .into_iter()
-                    .filter_map(|(ticket_id, mut members)| {
-                        if members.len() != match_spec.fleet_size {
-                            return None;
-                        }
-                        let all_ready = members.iter().all(|&(cid, _, _, _)| {
-                            let Some(opp_ch) = snap.characters.get(&cid) else {
-                                return false;
-                            };
-                            if opp_ch.station_id.is_some()
-                                || opp_ch.structure_id.is_some()
-                                || opp_ch.active_ship_id <= 0
-                                || !ready_opponents.contains(&cid)
-                            {
-                                return false;
-                            }
-                            validate_pilot_ship_modules_and_implants(
-                                &ctx.sde,
-                                snap,
-                                cid,
-                                opp_ch.active_ship_id,
-                                it_type_id,
-                                &match_spec,
-                            )
-                            .is_ok()
-                        });
-                        if !all_ready {
-                            return None;
-                        }
-                        members.sort_by_key(|&(cid, _, _, joined)| (joined, cid));
-                        let min_joined = members.first().map_or(0, |m| m.3);
-                        Some((min_joined, ticket_id, members))
-                    })
-                    .collect();
-                valid_tickets.sort_by_key(|&(joined, tid, _)| (joined, tid));
-
-                for &(pcid, _, ppos) in &party_origins {
-                    store.origin_positions.insert(pcid, ppos);
-                    store.stats.entry(pcid).or_insert((0, 0, 0, 0, 0.0));
-                }
-                let match_data = if valid_tickets.len() >= needed_fleets {
-                    valid_tickets.truncate(needed_fleets);
-                    let mut matched_opponents: Vec<(i64, u32, i64, u64)> =
-                        Vec::with_capacity(needed_fleets * match_spec.fleet_size);
-                    for (_, ticket_id, members) in valid_tickets {
-                        store.queue_refund_targets.remove(&ticket_id);
-                        for m in members {
-                            store.queue.remove(&m.0);
-                            store.queue_tickets.remove(&m.0);
-                            matched_opponents.push(m);
-                        }
-                    }
-                    store.next_match_id += 1;
-                    let mid = store.next_match_id;
-                    let end_gate_id = 70_000 + mid;
-
-                    let used_slots: HashSet<i64> = store
-                        .match_arena_offsets
-                        .values()
-                        .map(|off| {
-                            ((off[0] - PROVING_ARENA_MIN_X_M) / PROVING_ARENA_SLOT_STRIDE_M).round()
-                                as i64
-                        })
-                        .collect();
-                    let slot = (0_i64..10_000).find(|s| !used_slots.contains(s)).unwrap_or(0);
-                    let arena_offset = [
-                        PROVING_ARENA_MIN_X_M + (slot as f64) * PROVING_ARENA_SLOT_STRIDE_M,
-                        0.0,
-                        0.0,
-                    ];
-
-                    let mut origin_systems = HashMap::new();
-                    let mut participants: Vec<(i64, i64, u32)> =
-                        Vec::with_capacity(total_required_pilots);
-                    for &(opp_id, opp_sys, opp_loc, _) in &matched_opponents {
-                        let opp_origin_sys = if opp_sys > 0 {
-                            opp_sys
-                        } else {
-                            resolve_character_home_station_and_system(snap, &ctx.sde, opp_id).1
-                        };
-                        origin_systems.insert(opp_id, opp_origin_sys);
-                        let opp_ship_id = snap
-                            .characters
-                            .get(&opp_id)
-                            .map(|c| c.active_ship_id)
-                            .filter(|&s| s > 0)
-                            .unwrap_or(opp_loc);
-                        participants.push((opp_id, opp_ship_id, opp_origin_sys));
-                    }
-                    for &(pcid, pship, _) in &party_origins {
-                        origin_systems.insert(pcid, cur_sys_for_check);
-                        participants.push((pcid, pship, cur_sys_for_check));
-                    }
-
-                    let teams: Vec<Vec<i64>> = participants
-                        .chunks(match_spec.fleet_size.max(1))
-                        .map(|chunk| chunk.iter().map(|p| p.0).collect())
-                        .collect();
-                    let team_a = teams.first().cloned().unwrap_or_default();
-                    let team_b: Vec<i64> = teams.iter().skip(1).flatten().copied().collect();
-
-                    let match_inst = PvpArenaMatchInstance {
-                        match_id: mid,
-                        event_id: active_event_id,
-                        arena_solar_system_id: 32_000_001,
-                        team_a,
-                        team_b,
-                        origin_systems,
-                        started_unix: now_unix,
-                        active: true,
-                        winner_char_id: None,
-                        exited_pilots: HashSet::new(),
-                        end_gate_id,
-                    };
-                    store.active_matches.insert(mid, match_inst);
-                    store.match_teams.insert(mid, teams.clone());
-                    store.match_eliminated.insert(mid, HashSet::new());
-                    store.match_arena_offsets.insert(mid, arena_offset);
-                    store.match_filament_types.insert(mid, it_type_id);
-
-                    for &(pid, p_ship_id, _) in &participants {
-                        let _ = crate::router::apply_character_transition_in_snap(
-                            snap,
-                            &ctx.sde,
-                            pid,
-                            crate::router::TransitionLocation::Space { solar_system_id: 32_000_001 },
-                            Some(p_ship_id),
-                            true,
-                            false,
-                        );
-                    }
-
-                    Some((mid, end_gate_id, arena_offset, teams, participants))
-                } else {
-                    store.next_ticket_id += 1;
-                    let ticket_id = store.next_ticket_id;
-                    store
-                        .queue_refund_targets
-                        .insert(ticket_id, (char_id, it_location_id));
-                    for &(pcid, pship, _) in &party_origins {
-                        store.queue_tickets.insert(pcid, ticket_id);
-                        store.queue.insert(
-                            pcid,
-                            PvpQueueCharacterEntry {
-                                item_id,
-                                type_id: it_type_id,
-                                location_id: if pcid == char_id { it_location_id } else { pship },
-                                flag: it_flag,
-                                solar_system_id: cur_sys_for_check,
-                                joined_unix: now_unix,
-                            },
-                        );
-                    }
-                    None
-                };
-
-                save_pvp_store(snap, &store);
-                Ok(match_data)
-            });
-
-            match res {
-                Ok(Some((mid, end_gate_id, arena_offset, teams, participants))) => {
-                    let char_ids: Vec<i64> = participants.iter().map(|(c, _, _)| *c).collect();
-                    for &cid in &char_ids {
-                        crate::services::notify_emitters_space_dungeons::emit_pvp_match_found_and_expiry(
-                            ctx,
-                            cid,
-                            ctx.now_unix().saturating_add(PROVING_ARENA_DURATION_SECS),
-                        );
-                    }
-                    spawn_matched_arena_instance(ctx, session, mid, end_gate_id, arena_offset, teams, participants).await;
-                    Some(Ok(PyRep::Integer(5)))
-                }
-                Ok(None) => Some(Ok(PyRep::Integer(30))),
+            let pre_will_form = match ctx.db.with_snapshot(|snap| {
+                inspect_pvp_queue_join(
+                    ctx,
+                    snap,
+                    char_id,
+                    session.ship_id,
+                    cur_sys_for_check,
+                    item_id,
+                    type_id,
+                    now_unix,
+                    &party_origins,
+                    &ready_opponents,
+                )
+                .map(|plan| plan.will_form_match)
+            }) {
+                Ok(v) => v,
                 Err(e) => {
-                    crate::services::notify_emitters_space_dungeons::emit_pvp_matchmaking_failure(ctx, char_id, 1);
-                    Some(Err(e))
+                    crate::services::notify_emitters_space_dungeons::emit_pvp_matchmaking_failure(
+                        ctx, char_id, 1,
+                    );
+                    return Some(Err(e));
+                }
+            };
+
+            let wake_arena_err = |e: crate::system_actor::SystemActivationError| {
+                let msg = e.to_string();
+                crate::services::notify_emitters_space_dungeons::emit_pvp_matchmaking_failure(
+                    ctx, char_id, 1,
+                );
+                BridgeRpcError::with_client_error(
+                    "SystemUnavailable",
+                    msg.clone(),
+                    eve_proto::ClientError::CustomInfo(msg),
+                )
+            };
+
+            let mut pre_woken_arena = if pre_will_form {
+                match ctx
+                    .systems
+                    .wake_for_session_arrival_async(
+                        32_000_001,
+                        crate::system_actor::SessionArrivalWakeReason::Jump,
+                    )
+                    .await
+                {
+                    Ok(h) => Some(h),
+                    Err(e) => return Some(Err(wake_arena_err(e))),
+                }
+            } else {
+                None
+            };
+
+            enum JoinTxOutcome {
+                NeedArenaWake,
+                Queued,
+                Matched((i64, i64, [f64; 3], Vec<Vec<i64>>, Vec<(i64, i64, u32)>)),
+            }
+
+            let mut final_res: Option<Result<PyRep, BridgeRpcError>> = None;
+            for _attempt in 0..2 {
+                let has_pre_woken_arena = pre_woken_arena.is_some();
+                let res = ctx.db.try_with_mut_snapshot(|snap| -> Result<JoinTxOutcome, BridgeRpcError> {
+                    let JoinQueuePlan {
+                        mut store,
+                        active_ship_id,
+                        it_type_id,
+                        it_location_id,
+                        it_flag,
+                        active_event_id,
+                        match_spec,
+                        total_required_pilots,
+                        needed_fleets,
+                        mut valid_tickets,
+                        will_form_match,
+                    } = inspect_pvp_queue_join(
+                        ctx,
+                        snap,
+                        char_id,
+                        session.ship_id,
+                        cur_sys_for_check,
+                        item_id,
+                        type_id,
+                        now_unix,
+                        &party_origins,
+                        &ready_opponents,
+                    )?;
+
+                    // Never consume the filament or mutate PvP store until 32_000_001 is live.
+                    if will_form_match && !has_pre_woken_arena {
+                        return Ok(JoinTxOutcome::NeedArenaWake);
+                    }
+
+                    if let Some(fil_owner) = snap.items.get(&item_id).map(|i| i.owner_id) {
+                        snap.consume_exact_item_quantity(
+                            item_id,
+                            1,
+                            eve_db::ConsumeExactOptions {
+                                reject_blueprint_copy: true,
+                                active_ship_id: Some(active_ship_id),
+                                ..eve_db::ConsumeExactOptions::for_owner_exact(
+                                    Some(char_id),
+                                    fil_owner,
+                                    eve_db::ItemClassPolicy::ExactBlueprintOrSingleton,
+                                )
+                            },
+                        )
+                        .map_err(|e| BridgeRpcError {
+                            code: "FilamentLocked".into(),
+                            message: e.to_string(),
+                            client_error: None,
+                        })?;
+                    }
+
+                    for &(pcid, _, ppos) in &party_origins {
+                        store.origin_positions.insert(pcid, ppos);
+                        store.stats.entry(pcid).or_insert((0, 0, 0, 0, 0.0));
+                    }
+                    let outcome = if will_form_match {
+                        valid_tickets.truncate(needed_fleets);
+                        let mut matched_opponents: Vec<(i64, u32, i64, u64)> =
+                            Vec::with_capacity(needed_fleets * match_spec.fleet_size);
+                        for (_, ticket_id, members) in valid_tickets {
+                            store.queue_refund_targets.remove(&ticket_id);
+                            for m in members {
+                                store.queue.remove(&m.0);
+                                store.queue_tickets.remove(&m.0);
+                                matched_opponents.push(m);
+                            }
+                        }
+                        store.next_match_id += 1;
+                        let mid = store.next_match_id;
+                        let end_gate_id = 70_000 + mid;
+
+                        let used_slots: HashSet<i64> = store
+                            .match_arena_offsets
+                            .values()
+                            .map(|off| {
+                                ((off[0] - PROVING_ARENA_MIN_X_M) / PROVING_ARENA_SLOT_STRIDE_M)
+                                    .round() as i64
+                            })
+                            .collect();
+                        let slot = (0_i64..10_000).find(|s| !used_slots.contains(s)).unwrap_or(0);
+                        let arena_offset = [
+                            PROVING_ARENA_MIN_X_M + (slot as f64) * PROVING_ARENA_SLOT_STRIDE_M,
+                            0.0,
+                            0.0,
+                        ];
+
+                        let mut origin_systems = HashMap::new();
+                        let mut participants: Vec<(i64, i64, u32)> =
+                            Vec::with_capacity(total_required_pilots);
+                        for &(opp_id, opp_sys, opp_loc, _) in &matched_opponents {
+                            let opp_origin_sys = if opp_sys > 0 {
+                                opp_sys
+                            } else {
+                                resolve_character_home_station_and_system(snap, &ctx.sde, opp_id).1
+                            };
+                            origin_systems.insert(opp_id, opp_origin_sys);
+                            let opp_ship_id = snap
+                                .characters
+                                .get(&opp_id)
+                                .map(|c| c.active_ship_id)
+                                .filter(|&s| s > 0)
+                                .unwrap_or(opp_loc);
+                            participants.push((opp_id, opp_ship_id, opp_origin_sys));
+                        }
+                        for &(pcid, pship, _) in &party_origins {
+                            origin_systems.insert(pcid, cur_sys_for_check);
+                            participants.push((pcid, pship, cur_sys_for_check));
+                        }
+
+                        let teams: Vec<Vec<i64>> = participants
+                            .chunks(match_spec.fleet_size.max(1))
+                            .map(|chunk| chunk.iter().map(|p| p.0).collect())
+                            .collect();
+                        let team_a = teams.first().cloned().unwrap_or_default();
+                        let team_b: Vec<i64> = teams.iter().skip(1).flatten().copied().collect();
+
+                        let match_inst = PvpArenaMatchInstance {
+                            match_id: mid,
+                            event_id: active_event_id,
+                            arena_solar_system_id: 32_000_001,
+                            team_a,
+                            team_b,
+                            origin_systems,
+                            started_unix: now_unix,
+                            active: true,
+                            winner_char_id: None,
+                            exited_pilots: HashSet::new(),
+                            end_gate_id,
+                        };
+                        store.active_matches.insert(mid, match_inst);
+                        store.match_teams.insert(mid, teams.clone());
+                        store.match_eliminated.insert(mid, HashSet::new());
+                        store.match_arena_offsets.insert(mid, arena_offset);
+                        store.match_filament_types.insert(mid, it_type_id);
+
+                        for &(pid, p_ship_id, _) in &participants {
+                            let _ = crate::router::apply_character_transition_in_snap(
+                                snap,
+                                &ctx.sde,
+                                pid,
+                                crate::router::TransitionLocation::Space {
+                                    solar_system_id: 32_000_001,
+                                },
+                                Some(p_ship_id),
+                                true,
+                                false,
+                            );
+                        }
+
+                        JoinTxOutcome::Matched((mid, end_gate_id, arena_offset, teams, participants))
+                    } else {
+                        store.next_ticket_id += 1;
+                        let ticket_id = store.next_ticket_id;
+                        store
+                            .queue_refund_targets
+                            .insert(ticket_id, (char_id, it_location_id));
+                        for &(pcid, pship, _) in &party_origins {
+                            store.queue_tickets.insert(pcid, ticket_id);
+                            store.queue.insert(
+                                pcid,
+                                PvpQueueCharacterEntry {
+                                    item_id,
+                                    type_id: it_type_id,
+                                    location_id: if pcid == char_id { it_location_id } else { pship },
+                                    flag: it_flag,
+                                    solar_system_id: cur_sys_for_check,
+                                    joined_unix: now_unix,
+                                },
+                            );
+                        }
+                        JoinTxOutcome::Queued
+                    };
+
+                    save_pvp_store(snap, &store);
+                    Ok(outcome)
+                });
+
+                match res {
+                    Ok(JoinTxOutcome::NeedArenaWake) => {
+                        match ctx
+                            .systems
+                            .wake_for_session_arrival_async(
+                                32_000_001,
+                                crate::system_actor::SessionArrivalWakeReason::Jump,
+                            )
+                            .await
+                        {
+                            Ok(h) => {
+                                pre_woken_arena = Some(h);
+                                continue;
+                            }
+                            Err(e) => {
+                                final_res = Some(Err(wake_arena_err(e)));
+                                break;
+                            }
+                        }
+                    }
+                    Ok(JoinTxOutcome::Matched((
+                        mid,
+                        end_gate_id,
+                        arena_offset,
+                        teams,
+                        participants,
+                    ))) => {
+                        let arena_handle = match pre_woken_arena.take() {
+                            Some(h) => h,
+                            None => match ctx
+                                .systems
+                                .wake_for_session_arrival_async(
+                                    32_000_001,
+                                    crate::system_actor::SessionArrivalWakeReason::Jump,
+                                )
+                                .await
+                            {
+                                Ok(h) => h,
+                                Err(e) => {
+                                    final_res = Some(Err(wake_arena_err(e)));
+                                    break;
+                                }
+                            },
+                        };
+                        let char_ids: Vec<i64> = participants.iter().map(|(c, _, _)| *c).collect();
+                        for &cid in &char_ids {
+                            crate::services::notify_emitters_space_dungeons::emit_pvp_match_found_and_expiry(
+                                ctx,
+                                cid,
+                                ctx.now_unix().saturating_add(PROVING_ARENA_DURATION_SECS),
+                            );
+                        }
+                        spawn_matched_arena_instance_with_handle(
+                            ctx,
+                            session,
+                            arena_handle,
+                            mid,
+                            end_gate_id,
+                            arena_offset,
+                            teams,
+                            participants,
+                        )
+                        .await;
+                        final_res = Some(Ok(PyRep::Integer(5)));
+                        break;
+                    }
+                    Ok(JoinTxOutcome::Queued) => {
+                        final_res = Some(Ok(PyRep::Integer(30)));
+                        break;
+                    }
+                    Err(e) => {
+                        crate::services::notify_emitters_space_dungeons::emit_pvp_matchmaking_failure(
+                            ctx, char_id, 1,
+                        );
+                        final_res = Some(Err(e));
+                        break;
+                    }
                 }
             }
+            Some(final_res.unwrap_or_else(|| {
+                crate::services::notify_emitters_space_dungeons::emit_pvp_matchmaking_failure(
+                    ctx, char_id, 1,
+                );
+                Err(BridgeRpcError::with_client_error(
+                    "SystemUnavailable",
+                    "Arena system unavailable".to_string(),
+                    eve_proto::ClientError::CustomInfo("Arena system unavailable".to_string()),
+                ))
+            }))
         }
         ("pvpFilamentMgr", "LeavePVPQueue") => {
             let item_id_arg = args.first().and_then(|a| a.as_i64());

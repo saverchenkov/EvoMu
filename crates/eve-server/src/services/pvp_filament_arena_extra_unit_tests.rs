@@ -251,7 +251,8 @@ async fn hazard_tick_recovery_pod_destruction_ffa_spawn_and_end_gate_errors() {
             (c3, ship3, 30_000_142),
         ],
     )
-    .await;
+    .await
+    .expect("spawn_matched_arena_instance");
 
     // 1. Step arena hazards in ballpark:
     // - ship1 is inside 75 km sphere -> clears its hazard_ticks!

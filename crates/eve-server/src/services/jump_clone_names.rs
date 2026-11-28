@@ -1401,6 +1401,23 @@ pub(crate) async fn handle_qa_move_me_to(
             })
         })
         .unwrap_or_else(|| (session.solar_system_id.unwrap_or(0), session.ship_id.unwrap_or(0)));
+    let new_handle_opt = if old_sys_id > 0 && old_sys_id != dest_sys_id && ship_id > 0 {
+        let handle = ctx
+            .systems
+            .wake_for_gm_command_async(dest_sys_id, "qa_move_me_to")
+            .await
+            .map_err(|e| {
+                let msg = e.to_string();
+                BridgeRpcError::with_client_error(
+                    "TeleportFailed",
+                    msg.clone(),
+                    eve_proto::ClientError::CustomInfo(msg),
+                )
+            })?;
+        Some(handle)
+    } else {
+        None
+    };
     let updated_ch = match ctx
         .db
         .set_character_solar_system(cid, dest_sys_id, &ctx.sde)
@@ -1414,7 +1431,7 @@ pub(crate) async fn handle_qa_move_me_to(
             })
         }
     };
-    if old_sys_id > 0 && old_sys_id != dest_sys_id && ship_id > 0 {
+    if let Some(new_handle) = new_handle_opt {
         let taken = match ctx.systems.get_handle(old_sys_id) {
             Some(old_handle) => old_handle.take_ball(ship_id).await,
             None => None,
@@ -1431,18 +1448,6 @@ pub(crate) async fn handle_qa_move_me_to(
             });
         }
         let existing_ball = taken.map(|t| t.ball);
-        let new_handle = ctx
-            .systems
-            .wake_for_gm_command_async(dest_sys_id, "qa_move_me_to")
-            .await
-            .map_err(|e| {
-                let msg = e.to_string();
-                BridgeRpcError::with_client_error(
-                    "TeleportFailed",
-                    msg.clone(),
-                    eve_proto::ClientError::CustomInfo(msg),
-                )
-            })?;
         let ship_tid = ctx
             .db
             .with_snapshot(|snap| snap.items.get(&ship_id).map(|i| i.type_id))

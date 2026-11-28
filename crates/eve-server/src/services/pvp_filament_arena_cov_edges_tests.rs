@@ -822,7 +822,8 @@ async fn mutants_cov_for_tick_pod_death_killmail_combat_and_end_gate_edges() {
             vec![vec![c1], vec![c2]],
             vec![(c1, ship1, 587)],
         )
-        .await;
+        .await
+        .expect("spawn_matched_arena_instance");
         assert_eq!(spawn_sess.solar_system_id, Some(32_000_001));
         assert!(spawn_sess.station_id.is_none());
         assert!(spawn_sess.structure_id.is_none());

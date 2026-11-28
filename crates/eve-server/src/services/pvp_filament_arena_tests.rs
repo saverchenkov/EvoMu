@@ -100,7 +100,8 @@ async fn test_pvp_filament_arena_rewards_combat_hazards_and_end_gate() {
         vec![vec![cid_a], vec![cid_b]],
         vec![(cid_a, ship_a, 30_000_142), (cid_b, ship_b, 30_000_142)],
     )
-    .await;
+    .await
+    .expect("spawn_matched_arena_instance");
     assert_eq!(sess_a.solar_system_id, Some(32_000_001));
 
     // Match not concluded yet -> handle_pvp_end_gate_activation returns MatchNotConcluded
@@ -623,7 +624,8 @@ async fn pvp_arena_entry_and_exit_wake_cold_systems_with_jump_reason() {
         vec![vec![cid_a], vec![cid_b]],
         vec![(cid_a, ship_a, origin_sys), (cid_b, ship_b, origin_sys)],
     )
-    .await;
+    .await
+    .expect("spawn_matched_arena_instance");
     assert!(ctx.systems.get_handle(32_000_001).is_some());
     assert_eq!(
         ctx.systems.last_wake_reason(32_000_001),
@@ -649,4 +651,194 @@ async fn pvp_arena_entry_and_exit_wake_cold_systems_with_jump_reason() {
             crate::system_actor::SessionArrivalWakeReason::Jump,
         ))
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawn_matched_arena_instance_preserves_session_on_wake_failure() {
+    struct FailArenaWakeProvider;
+    impl crate::system_actor::SystemContentProvider for FailArenaWakeProvider {
+        fn name(&self) -> &'static str {
+            "test_fail_arena_spawn_wake"
+        }
+        fn seed(
+            &self,
+            sctx: &mut crate::system_actor::SystemContentSeedContext<'_>,
+        ) -> Result<(), String> {
+            if sctx.solar_system_id == 32_000_001 {
+                return Err("injected arena wake failure".into());
+            }
+            Ok(())
+        }
+    }
+
+    let ctx = test_ctx();
+    ctx.systems
+        .register_content_provider(std::sync::Arc::new(FailArenaWakeProvider))
+        .expect("register provider");
+
+    let origin_sys = 30_000_144_u32;
+    let cid_a = 90_000_001_i64;
+    let mut sess = auth_session(1, cid_a, 98_000_001, origin_sys);
+    sess.ship_id = Some(890_001);
+
+    let err = spawn_matched_arena_instance(
+        &ctx,
+        &mut sess,
+        5100,
+        70_600,
+        [0.0, 0.0, 0.0],
+        vec![vec![cid_a], vec![90_000_002]],
+        vec![(cid_a, 890_001, origin_sys), (90_000_002, 890_002, origin_sys)],
+    )
+    .await
+    .expect_err("spawn_matched_arena_instance must fail when arena wake fails");
+    assert_eq!(err.code, "SystemUnavailable");
+    assert_eq!(sess.solar_system_id, Some(origin_sys));
+    assert!(ctx.systems.get_handle(32_000_001).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pvp_end_gate_activation_preserves_match_balls_and_timers_on_wake_failure() {
+    struct FailOriginExitProvider(u32);
+    impl crate::system_actor::SystemContentProvider for FailOriginExitProvider {
+        fn name(&self) -> &'static str {
+            "test_fail_pvp_exit_origin_wake"
+        }
+        fn seed(
+            &self,
+            sctx: &mut crate::system_actor::SystemContentSeedContext<'_>,
+        ) -> Result<(), String> {
+            if sctx.solar_system_id == self.0 {
+                return Err("injected origin exit wake failure".into());
+            }
+            Ok(())
+        }
+    }
+
+    let ctx = test_ctx();
+    let origin_sys = 30_000_144_u32;
+    let cid_a = 90_000_001_i64;
+    let cid_b = 90_000_002_i64;
+    let mut sess_a = auth_session(1, cid_a, 98_000_001, origin_sys);
+
+    let (ship_a, ship_b) = ctx.db.with_mut_snapshot(|snap| {
+        snap.next_entity_id += 2;
+        let sa = snap.next_entity_id - 1;
+        let sb = snap.next_entity_id;
+        for (sid, cid) in [(sa, cid_a), (sb, cid_b)] {
+            snap.items.insert(
+                sid,
+                eve_db::InventoryItemRecord {
+                    item_id: sid,
+                    type_id: 587,
+                    owner_id: cid,
+                    location_id: i64::from(origin_sys),
+                    flag: eve_db::InventoryFlag::None,
+                    quantity: 1,
+                    singleton: true,
+                    ..Default::default()
+                },
+            );
+            if let Some(ch) = snap.characters.get_mut(&cid) {
+                ch.active_ship_id = sid;
+                ch.solar_system_id = origin_sys;
+                ch.station_id = None;
+                ch.structure_id = None;
+            }
+        }
+        (sa, sb)
+    });
+    sess_a.ship_id = Some(ship_a);
+
+    let mid = 5101;
+    let gate_id = 70_601;
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut store = load_pvp_store(snap);
+        store.active_matches.insert(
+            mid,
+            PvpArenaMatchInstance {
+                match_id: mid,
+                event_id: 171,
+                arena_solar_system_id: 32_000_001,
+                end_gate_id: gate_id,
+                team_a: vec![cid_a],
+                team_b: vec![cid_b],
+                origin_systems: HashMap::from([(cid_a, origin_sys), (cid_b, origin_sys)]),
+                exited_pilots: HashSet::new(),
+                winner_char_id: None,
+                active: true,
+                started_unix: 1_000,
+            },
+        );
+        store.match_arena_offsets.insert(mid, [0.0, 0.0, 0.0]);
+        save_pvp_store(snap, &store);
+    });
+
+    spawn_matched_arena_instance(
+        &ctx,
+        &mut sess_a,
+        mid,
+        gate_id,
+        [0.0, 0.0, 0.0],
+        vec![vec![cid_a], vec![cid_b]],
+        vec![(cid_a, ship_a, origin_sys), (cid_b, ship_b, origin_sys)],
+    )
+    .await
+    .expect("spawn_matched_arena_instance");
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(c) = snap.characters.get_mut(&cid_a) {
+            c.solar_system_id = 32_000_001;
+        }
+    });
+
+    ctx.db
+        .try_with_mut_snapshot(|snap| {
+            record_proving_grounds_combat_result_in_snap(snap, Some(&ctx.sde), cid_a, cid_b, 2500.0, 1_020)
+        })
+        .unwrap();
+    {
+        let mut cw = ctx.crimewatch.write().unwrap_or_else(|e| e.into_inner());
+        let st = cw.get_or_create(cid_a);
+        st.pvp_timer_until_unix = 2_000;
+        st.weapon_timer_until_unix = 1_500;
+    }
+    crate::sp6_lifecycle::with_mut_sp6_state(&ctx.db, |st| {
+        st.pvp_timers_until.insert(cid_a, 2_000);
+        st.weapon_timers_until.insert(cid_a, 1_500);
+    });
+
+    ctx.systems
+        .register_content_provider(std::sync::Arc::new(FailOriginExitProvider(origin_sys)))
+        .expect("register provider");
+    assert!(ctx.systems.get_handle(origin_sys).is_none());
+
+    let err = handle_pvp_end_gate_activation(&ctx, &mut sess_a, cid_a, &[PyRep::Integer(gate_id)], 1_030)
+        .await
+        .expect_err("end gate must fail closed when origin wake fails");
+    assert_eq!(err.code, "SystemUnavailable");
+    assert!(ctx.systems.get_handle(origin_sys).is_none());
+    assert_eq!(sess_a.solar_system_id, Some(32_000_001));
+
+    let arena = ctx.systems.get_handle(32_000_001).expect("arena remains live");
+    assert!(arena.get_ball_snapshot(ship_a).await.unwrap().is_some());
+    assert!(arena.get_ball_snapshot(gate_id).await.unwrap().is_some());
+
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.characters[&cid_a].solar_system_id, 32_000_001);
+        let store = load_pvp_store(snap);
+        let m = &store.active_matches[&mid];
+        assert_eq!(m.winner_char_id, Some(cid_a));
+        assert!(!m.exited_pilots.contains(&cid_a));
+        assert!(store.match_arena_offsets.contains_key(&mid));
+    });
+    {
+        let cw = ctx.crimewatch.read().unwrap_or_else(|e| e.into_inner());
+        let st = cw.states.get(&cid_a).expect("crimewatch preserved");
+        assert_eq!(st.pvp_timer_until_unix, 2_000);
+        assert_eq!(st.weapon_timer_until_unix, 1_500);
+    }
+    crate::sp6_lifecycle::with_sp6_state(&ctx.db, |st| {
+        assert_eq!(st.pvp_timers_until.get(&cid_a), Some(&2_000));
+        assert_eq!(st.weapon_timers_until.get(&cid_a), Some(&1_500));
+    });
 }

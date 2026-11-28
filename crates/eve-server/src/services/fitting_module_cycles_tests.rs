@@ -5719,7 +5719,7 @@ async fn cold_system_module_activate_and_overload_fail_closed_without_waking() {
         );
     }
 
-    // Docked non-"online" Activate returns ShipDocked before checking system residency.
+    // Docked non-"online" Activate returns ShipDocked in the cold-system branch without waking.
     sess.station_id = Some(60_003_760);
     let docked_err = handle_module_cycles(
         &ctx,

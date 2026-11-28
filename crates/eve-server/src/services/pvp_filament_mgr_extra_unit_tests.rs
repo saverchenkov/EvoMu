@@ -1212,3 +1212,137 @@ async fn mutants_cov_pvp_store_and_join_queue_char_item_guards() {
     .expect("valid JoinPVPQueue with qty=1");
     assert_eq!(ok_rep, PyRep::Integer(30));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn join_pvp_queue_preserves_state_and_filament_on_arena_wake_failure() {
+    struct FailArenaWakeProvider;
+    impl crate::system_actor::SystemContentProvider for FailArenaWakeProvider {
+        fn name(&self) -> &'static str {
+            "test_fail_join_pvp_queue_arena_wake"
+        }
+        fn seed(
+            &self,
+            sctx: &mut crate::system_actor::SystemContentSeedContext<'_>,
+        ) -> Result<(), String> {
+            if sctx.solar_system_id == 32_000_001 {
+                return Err("injected arena wake failure".into());
+            }
+            Ok(())
+        }
+    }
+
+    let ctx = make_pvp_ctx();
+    let pilot_a = 961_001_i64;
+    let pilot_b = 961_002_i64;
+    let ship_a = 89_100_001_i64;
+    let ship_b = 89_100_002_i64;
+    let fil_a = 89_100_011_i64;
+    let fil_b = 89_100_012_i64;
+    let now = ctx.now_unix() as i64;
+    let kw = HashMap::new();
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let base_ch = snap.characters.values().next().unwrap().clone();
+        for (cid, sid, name) in [(pilot_a, ship_a, "FailDuelA"), (pilot_b, ship_b, "FailDuelB")] {
+            let mut ch = base_ch.clone();
+            ch.character_id = cid;
+            ch.name = name.into();
+            ch.solar_system_id = 30_000_142;
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.active_ship_id = sid;
+            snap.characters.insert(cid, ch);
+
+            snap.items.insert(
+                sid,
+                InventoryItemRecord {
+                    item_id: sid,
+                    type_id: 587,
+                    owner_id: cid,
+                    location_id: 30_000_142,
+                    flag: InventoryFlag::Hangar,
+                    quantity: 1,
+                    singleton: true,
+                    ..Default::default()
+                },
+            );
+        }
+        for (fid, cid, sid) in [(fil_a, pilot_a, ship_a), (fil_b, pilot_b, ship_b)] {
+            snap.items.insert(
+                fid,
+                InventoryItemRecord {
+                    item_id: fid,
+                    type_id: 990_004,
+                    owner_id: cid,
+                    location_id: sid,
+                    flag: InventoryFlag::Cargo,
+                    quantity: 1,
+                    singleton: false,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut st = load_pvp_store(snap);
+        st.seeded_default_events = true;
+        st.events = vec![PvpEventSchedule {
+            event_id: 301,
+            schedule_id: 1,
+            event_name: "Active 1v1 Frigate".into(),
+            description: "1v1 T1 Frigate".into(),
+            match_type_id: 10,
+            start_unix: now - 3_600,
+            end_unix: now + 3_600,
+            type_ids: vec![990_004],
+        }];
+        save_pvp_store(snap, &st);
+    });
+
+    let _ = ctx
+        .systems
+        .wake_for_session_arrival_async(
+            30_000_142,
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        )
+        .await
+        .expect("wake origin system");
+
+    let mut sess_a = SessionState::default();
+    sess_a.user_id = Some(1);
+    sess_a.character_id = Some(pilot_a);
+    sess_a.ship_id = Some(ship_a);
+    sess_a.solar_system_id = Some(30_000_142);
+
+    let join_a = handle(&ctx, &mut sess_a, "pvpFilamentMgr", "JoinPVPQueue", &[PyRep::Integer(fil_a)], &kw)
+        .await
+        .unwrap()
+        .expect("Pilot A queues cleanly without waking arena");
+    assert_eq!(join_a, PyRep::Integer(30));
+    assert!(ctx.systems.get_handle(32_000_001).is_none());
+
+    ctx.systems
+        .register_content_provider(Arc::new(FailArenaWakeProvider))
+        .expect("register provider");
+
+    let mut sess_b = SessionState::default();
+    sess_b.user_id = Some(2);
+    sess_b.character_id = Some(pilot_b);
+    sess_b.ship_id = Some(ship_b);
+    sess_b.solar_system_id = Some(30_000_142);
+
+    let err = handle(&ctx, &mut sess_b, "pvpFilamentMgr", "JoinPVPQueue", &[PyRep::Integer(fil_b)], &kw)
+        .await
+        .unwrap()
+        .expect_err("Pilot B matchmaking must fail cleanly when arena wake fails");
+    assert_eq!(err.code, "SystemUnavailable");
+    assert_eq!(sess_b.solar_system_id, Some(30_000_142));
+    assert!(ctx.systems.get_handle(32_000_001).is_none());
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.items[&fil_b].quantity, 1);
+        assert_eq!(snap.characters[&pilot_a].solar_system_id, 30_000_142);
+        assert_eq!(snap.characters[&pilot_b].solar_system_id, 30_000_142);
+        let st = load_pvp_store(snap);
+        assert!(st.queue.contains_key(&pilot_a));
+        assert!(!st.queue.contains_key(&pilot_b));
+        assert!(st.active_matches.is_empty());
+    });
+}
