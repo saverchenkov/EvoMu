@@ -731,6 +731,7 @@ fn system_command_all_variants_construct_and_match() {
                 cycles_cleared: 0,
                 removed_own_cycles: Vec::new(),
                 pre_cleanup_combat_flags: None,
+                active_wubble_debuff: None,
             },
             reply: oneshot::channel().0,
         },

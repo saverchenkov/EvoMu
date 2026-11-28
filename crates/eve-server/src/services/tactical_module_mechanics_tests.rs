@@ -703,3 +703,184 @@ async fn wubble_debuff_clears_on_dock_and_remove_ball_without_leaking_or_reapply
     sys.step_manual(3.0).await.expect("expire orphan debuff");
     assert!(sys.view().tactical.active_wubble_debuffs.is_empty());
 }
+
+#[tokio::test]
+async fn wubble_debuff_clears_on_take_ball_dock_jump_and_combat_destruction() {
+    let ctx = test_ctx_with_custom(|_| {});
+    let sys_id = 30_000_142_u32;
+    let sys = ctx.systems.get_or_spawn(sys_id);
+    let ship_take_dock = 1_910_101_i64;
+    let ship_take_jump = 1_910_102_i64;
+    let ship_killed = 1_910_103_i64;
+    let ship_cleared = 1_910_104_i64;
+    let orphan_absent = 1_910_105_i64;
+    let station_id = 60_003_760_i64;
+
+    let spawn_ship = |ship_id: i64, pos: glam::DVec3| Ball {
+        id: ship_id,
+        type_id: 587,
+        position: pos,
+        velocity: glam::DVec3::ZERO,
+        max_velocity: 300.0,
+        inertia: 1.0,
+        mass: 1_000_000.0,
+        radius: 50.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    };
+    let live_cs = CombatState {
+        shield_hp: 100.0,
+        armor_hp: 100.0,
+        structure_hp: 100.0,
+        ..Default::default()
+    };
+    for (sid, pos) in [
+        (ship_take_dock, glam::DVec3::ZERO),
+        (ship_take_jump, glam::DVec3::new(1_000.0, 0.0, 0.0)),
+        (ship_killed, glam::DVec3::new(2_000.0, 0.0, 0.0)),
+        (ship_cleared, glam::DVec3::new(3_000.0, 0.0, 0.0)),
+    ] {
+        sys.spawn_ball_with_meta(spawn_ship(sid, pos), live_cs.clone(), SlimItemMeta::default())
+            .await
+            .expect("spawn test ship");
+    }
+
+    let debuff = crate::services::tactical_modules::ActiveWubbleDebuff {
+        remaining_s: 15.0,
+        velocity_multiplier: 0.70,
+    };
+    for sid in [
+        ship_take_dock,
+        ship_take_jump,
+        ship_killed,
+        ship_cleared,
+        orphan_absent,
+    ] {
+        sys.insert_active_wubble_debuff_sync(sid, debuff)
+            .expect("seed active wubble debuff");
+    }
+    sys.step_manual(1.0).await.expect("populate active_wubble_multipliers");
+
+    // 1. Production docking (`take_ball_for_docking` -> SystemCommand::TakeBall).
+    assert!(
+        sys.take_ball_for_docking(ship_take_dock, station_id, glam::DVec3::ZERO)
+            .await
+            .is_some()
+    );
+    assert!(ctx.systems.active_wubble_debuff_for_ship(ship_take_dock).is_none());
+    assert!(!sys.view().tactical.active_wubble_debuffs.contains_key(&ship_take_dock));
+    assert!(
+        !sys.test_with_ballpark_async(move |bp| {
+            bp.active_wubble_multipliers.contains_key(&ship_take_dock)
+        })
+        .await
+    );
+
+    // 2. Production stargate jump (`take_ball_preserving_db` -> SystemCommand::TakeBall) +
+    //    `RestoreBallIfAbsent` rollback preserves debuff only while absent.
+    let taken_jump = sys
+        .take_ball_preserving_db(ship_take_jump)
+        .await
+        .expect("take_ball_preserving_db must return TakenBall");
+    assert!(taken_jump.active_wubble_debuff.is_some());
+    assert!(ctx.systems.active_wubble_debuff_for_ship(ship_take_jump).is_none());
+    assert!(!sys.view().tactical.active_wubble_debuffs.contains_key(&ship_take_jump));
+    assert!(
+        !sys.test_with_ballpark_async(move |bp| {
+            bp.active_wubble_multipliers.contains_key(&ship_take_jump)
+        })
+        .await
+    );
+
+    // Rollback via `restore_ball_if_absent` restores the captured wubble debuff cleanly.
+    sys.restore_ball_if_absent(taken_jump.clone())
+        .await
+        .expect("restore_ball_if_absent must restore ship");
+    assert!(ctx.systems.active_wubble_debuff_for_ship(ship_take_jump).is_some());
+    assert!(
+        sys.test_with_ballpark_async(move |bp| {
+            bp.active_wubble_multipliers.contains_key(&ship_take_jump)
+        })
+        .await
+    );
+    // Finalize jump out: subsequent stale `restore_ball_if_absent` on already-present ship must not resurrect debuff.
+    let taken_jump2 = sys
+        .take_ball_preserving_db(ship_take_jump)
+        .await
+        .expect("second take_ball_preserving_db");
+    assert!(ctx.systems.active_wubble_debuff_for_ship(ship_take_jump).is_none());
+    sys.spawn_ball_with_meta(
+        spawn_ship(ship_take_jump, glam::DVec3::new(1_200.0, 0.0, 0.0)),
+        live_cs.clone(),
+        SlimItemMeta::default(),
+    )
+    .await
+    .expect("respawn ship before stale restore_ball_if_absent");
+    sys.restore_ball_if_absent(taken_jump2)
+        .await
+        .expect("stale restore_ball_if_absent no-op");
+    assert!(ctx.systems.active_wubble_debuff_for_ship(ship_take_jump).is_none());
+    assert!(
+        !sys.test_with_ballpark_async(move |bp| {
+            bp.active_wubble_multipliers.contains_key(&ship_take_jump)
+        })
+        .await
+    );
+
+    // 3. `TakeBall` absent-ball early return must still clear any orphaned wubble debuff.
+    assert!(sys.take_ball(orphan_absent).await.is_none());
+    assert!(ctx.systems.active_wubble_debuff_for_ship(orphan_absent).is_none());
+    assert!(!sys.view().tactical.active_wubble_debuffs.contains_key(&orphan_absent));
+
+    // 4. Combat destruction (`ApplyDamage` -> `finish_ball_damage_command`).
+    let dmg_res = sys
+        .apply_damage_with_attacker(
+            ship_killed,
+            eve_destiny::DamageVector::new(100_000.0, 0.0, 0.0, 0.0),
+            None,
+        )
+        .await
+        .expect("apply lethal damage");
+    assert!(matches!(dmg_res, Some((_, true, _))));
+    assert!(ctx.systems.active_wubble_debuff_for_ship(ship_killed).is_none());
+    assert!(!sys.view().tactical.active_wubble_debuffs.contains_key(&ship_killed));
+    assert!(
+        !sys.test_with_ballpark_async(move |bp| {
+            bp.active_wubble_multipliers.contains_key(&ship_killed)
+        })
+        .await
+    );
+
+    // Respawning previously docked/jumped ship and stepping must not resurrect stale debuffs.
+    sys.spawn_ball_with_meta(
+        spawn_ship(ship_take_dock, glam::DVec3::new(500.0, 0.0, 0.0)),
+        live_cs,
+        SlimItemMeta::default(),
+    )
+    .await
+    .expect("respawn undocked ship");
+    sys.step_manual(1.0).await.expect("step after respawn");
+    assert!(ctx.systems.active_wubble_debuff_for_ship(ship_take_dock).is_none());
+    assert!(
+        !sys.test_with_ballpark_async(move |bp| {
+            bp.active_wubble_multipliers.contains_key(&ship_take_dock)
+        })
+        .await
+    );
+
+    // 5. ClearTacticalRuntime clears both `tactical` and `ballpark.active_wubble_multipliers` immediately.
+    assert!(
+        sys.test_with_ballpark_async(move |bp| {
+            bp.active_wubble_multipliers.contains_key(&ship_cleared)
+        })
+        .await
+    );
+    sys.clear_tactical_runtime()
+        .await
+        .expect("clear tactical runtime");
+    assert!(sys.view().tactical.is_empty());
+    assert!(
+        sys.test_with_ballpark_async(|bp| bp.active_wubble_multipliers.is_empty())
+            .await
+    );
+}

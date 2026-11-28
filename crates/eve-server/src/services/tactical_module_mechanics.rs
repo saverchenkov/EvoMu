@@ -646,17 +646,20 @@ pub async fn is_untargetable_interdiction_probe(
     false
 }
 
-/// Cleans up warp bubble and probe tracking when `probe_id` is destroyed or removed from `ballpark`.
+/// Cleans up warp-bubble, probe, and active wubble-debuff tracking when `ball_id` leaves
+/// `ballpark` (probe expiry/destruction, ship dock/jump/removal, or combat destruction).
 pub fn on_probe_ball_removed_in_actor(
     ballpark: &mut Ballpark,
     tactical: &mut TacticalSystemRuntime,
-    probe_id: BallId,
+    ball_id: BallId,
 ) {
-    ballpark.remove_warp_bubble(probe_id);
-    tactical.active_interdiction_probes.remove(&probe_id);
+    ballpark.remove_warp_bubble(ball_id);
+    ballpark.active_wubble_multipliers.remove(&ball_id);
+    tactical.active_wubble_debuffs.remove(&ball_id);
+    tactical.active_interdiction_probes.remove(&ball_id);
     tactical
         .pending_wubble_probes
-        .retain(|p| p.probe_id != probe_id);
+        .retain(|p| p.probe_id != ball_id);
 }
 
 /// Advances lifetimes of active interdiction probes in `ballpark` and despawns expired probes & bubbles.

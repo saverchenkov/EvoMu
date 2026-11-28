@@ -775,6 +775,11 @@ pub(in crate::system_actor) fn handle_protection_or_lifecycle_command(
                         exec_ctx.post_unlock_ops,
                     );
                 }
+                crate::services::tactical_module_mechanics::on_probe_ball_removed_in_actor(
+                    exec_ctx.ballpark,
+                    &mut exec_ctx.actor_st.tactical,
+                    ball_id,
+                );
                 let _ = exec_ctx.ballpark.remove_ball(ball_id);
                 exec_ctx.actor_st.protection_registry.remove(&ball_id);
                 super::drones::clear_drone_runtime_in_state(exec_ctx.actor_st, ball_id);
@@ -784,6 +789,12 @@ pub(in crate::system_actor) fn handle_protection_or_lifecycle_command(
             }
             let tick = exec_ctx.ballpark.current_tick;
             let before_cycles = exec_ctx.actor_st.active_module_cycles.len();
+            let active_wubble_debuff = exec_ctx
+                .actor_st
+                .tactical
+                .active_wubble_debuffs
+                .get(&ball_id)
+                .copied();
             crate::services::tactical_module_mechanics::on_probe_ball_removed_in_actor(
                 exec_ctx.ballpark,
                 &mut exec_ctx.actor_st.tactical,
@@ -892,6 +903,7 @@ pub(in crate::system_actor) fn handle_protection_or_lifecycle_command(
                     cycles_cleared,
                     removed_own_cycles,
                     pre_cleanup_combat_flags,
+                    active_wubble_debuff,
                 }),
             );
             None
@@ -910,6 +922,7 @@ pub(in crate::system_actor) fn handle_protection_or_lifecycle_command(
             }
             let removed_own_cycles = std::mem::take(&mut taken.removed_own_cycles);
             let pre_cleanup_combat_flags = taken.pre_cleanup_combat_flags.take();
+            let restored_wubble_debuff = taken.active_wubble_debuff.take();
             exec_ctx.ball_spawn_tokens.remove(&ball_id);
             let deact_guard = read_deact_hook(exec_ctx);
             let tick = cycles_tackle::spawn_ball_with_combat_in_actor_collecting(
@@ -951,6 +964,17 @@ pub(in crate::system_actor) fn handle_protection_or_lifecycle_command(
                 exec_ctx.post_unlock_ops,
             );
             *exec_ctx.spawned_checkpoint_ball = Some(ball_id);
+            if let Some(debuff) = restored_wubble_debuff {
+                exec_ctx
+                    .actor_st
+                    .tactical
+                    .active_wubble_debuffs
+                    .insert(ball_id, debuff);
+                exec_ctx
+                    .ballpark
+                    .active_wubble_multipliers
+                    .insert(ball_id, debuff.velocity_multiplier);
+            }
             sync_ball_protection_in_actor(exec_ctx.ballpark, exec_ctx.actor_st, ball_id);
             sync_positions_and_active_ships(exec_ctx);
             defer_barrier_cmd_reply(exec_ctx, reply, Ok(tick));

@@ -986,6 +986,7 @@ pub struct TakenBall {
     pub cycles_cleared: usize,
     pub removed_own_cycles: Vec<ActiveModuleCycle>,
     pub pre_cleanup_combat_flags: Option<TakenBallPreCleanupCombatFlags>,
+    pub active_wubble_debuff: Option<crate::services::tactical_modules::ActiveWubbleDebuff>,
 }
 
 /// Result of non-blocking [`SystemHandle::try_repair_combat_state_sync`] (`#1167`).

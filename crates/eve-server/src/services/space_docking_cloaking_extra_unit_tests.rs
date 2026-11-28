@@ -816,6 +816,7 @@ async fn mutant_kill_wormhole_jump_phenomena_multipliers_and_fallback_branches()
             cycles_cleared: 0,
             removed_own_cycles: Vec::new(),
             pre_cleanup_combat_flags: None,
+            active_wubble_debuff: None,
         };
         let (_, cs, _) = super::super::build_arriving_wormhole_ship_bundle(
             &fb_ctx,

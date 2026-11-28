@@ -1677,6 +1677,7 @@ fn handle_remaining_actor_command(
                             }
                             SystemCommand::ClearTacticalRuntime { reply } => {
                                 tactical.clear();
+                                ballpark.active_wubble_multipliers.clear();
                                 defer_reply(deferred_replies, reply, Ok(()));
                             }
                             SystemCommand::AdvanceSimElapsedSecs { sim_s, reply } => {

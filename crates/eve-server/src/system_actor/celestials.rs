@@ -2282,16 +2282,26 @@ impl SystemHandle {
                 Err(format!("system {} actor closed", self.solar_system_id))
             }
             Err(mpsc::error::TrySendError::Full(cmd)) => {
-                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                if let Some(rt) = self
+                    .actor_rt_handle
+                    .clone()
+                    .or_else(|| tokio::runtime::Handle::try_current().ok())
+                {
                     let tx = self.cmd_tx.clone();
                     rt.spawn(async move {
                         let _ = tx.send(cmd).await;
                     });
                     Ok(())
                 } else if !held.iter().any(|&r| r >= eve_db::lock_rank::RANK_LEAF) {
-                    let handle = self.clone();
+                    let tx = self.cmd_tx.clone();
                     self.enqueue_post_unlock_action(Box::new(move || {
-                        let _ = handle.try_send_actor_cmd(cmd);
+                        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                            rt.spawn(async move {
+                                let _ = tx.send(cmd).await;
+                            });
+                        } else {
+                            let _ = tx.blocking_send(cmd);
+                        }
                     }));
                     Ok(())
                 } else {
@@ -2311,6 +2321,7 @@ impl SystemHandle {
             |(), reply| SystemCommand::ClearTacticalRuntime { reply },
             |ctx, ()| {
                 ctx.actor_st.tactical.clear();
+                ctx.ballpark.active_wubble_multipliers.clear();
                 Ok(())
             },
         )
