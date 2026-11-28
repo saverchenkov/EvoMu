@@ -1416,10 +1416,15 @@ mod homefront_operations_it {
             .dispatch_rpc(&mut perim_sess, "dungeonInstanceCacheMgr", None, "GetHomefrontSiteInstances", &[PyRep::Integer(i64::from(perim))], &kw, None)
             .await
             .expect("GetHomefrontSiteInstances Perimeter after space activation");
-        assert!(
-            count_nested_instances(&seeded_perim, perim) >= 1,
-            "activating Perimeter must seed Homefront sites via HomefrontSitesContentProvider"
+        assert_eq!(
+            count_nested_instances(&seeded_perim, perim),
+            0,
+            "non-hub/non-Exordium Perimeter must remain excluded from HomefrontSitesContentProvider activation seeding"
         );
+        let non_jita_hub = eve_server::services::pve_homefront_sites::HOMEFRONT_SYSTEMS[1];
+        let _ = ctx.systems.get_or_spawn(non_jita_hub);
+        let hub_sites = with_pve_special_reg(&ctx, |reg| reg.homefront_sites.get(&non_jita_hub).cloned().unwrap_or_default());
+        assert_eq!(hub_sites.len(), 2, "HOMEFRONT_SYSTEMS hub must seed 2 sites via HomefrontSitesContentProvider");
         let _ = ctx.systems.get_or_spawn(exordium_sys);
         let ex_sites = with_pve_special_reg(&ctx, |reg| reg.homefront_sites.get(&exordium_sys).cloned().unwrap_or_default());
         assert_eq!(ex_sites.len(), 2, "Exordium system must seed 2 sites");

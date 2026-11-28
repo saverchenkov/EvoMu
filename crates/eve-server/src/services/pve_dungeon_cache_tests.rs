@@ -542,7 +542,7 @@ async fn unseeded_pochven_and_wormhole_mining_warp_validation() {
             (5..=6).contains(&c) && !shat
         })
         .expect("SDE contains non-shattered C5-C6 wormhole");
-    let shat_wh_sys = sde
+    let c13_wh_sys = sde
         .solar_systems
         .keys()
         .copied()
@@ -551,6 +551,15 @@ async fn unseeded_pochven_and_wormhole_mining_warp_validation() {
             c == 13
         })
         .expect("SDE contains C13 shattered wormhole");
+    let shat_wh_sys = sde
+        .solar_systems
+        .keys()
+        .copied()
+        .find(|&sid| {
+            let (c, _, shat, _) = crate::services::wormhole_lifecycle_ops::system_wormhole_profile_sde(&sde, sid);
+            (1..=6).contains(&c) && shat
+        })
+        .expect("SDE contains shattered C1-C6 wormhole");
 
     let db = Arc::new(WorldRepository::new_empty());
     db.provision_gm_account("dng_poch_wh", "pw", char_id, "DngPochWh");
@@ -664,7 +673,7 @@ async fn unseeded_pochven_and_wormhole_mining_warp_validation() {
     .expect_err("unseeded C5/C6 WH ore must reject with SiteNotFound without mutating DB");
     assert_eq!(err_c56_ore.code, err_site_not_found);
 
-    // Shattered WH guarantees Shattered Debris Field deterministically while rejecting non-guaranteed draws.
+    // Shattered C1-C6 guarantees Shattered Debris Field deterministically while C13/non-debris reject with SiteNotFound read-only.
     sess.solar_system_id = Some(shat_wh_sys);
     let shat_defs = crate::services::mining_sites::wormhole_ore_sites_for_class(13);
     let debris_did = shat_defs
@@ -691,6 +700,20 @@ async fn unseeded_pochven_and_wormhole_mining_warp_validation() {
     .expect("handled")
     .expect_err("deterministic Shattered Debris Field must reach ShipNotInSpace");
     assert_eq!(err_debris.code, err_ship_not_in_space);
+    sess.solar_system_id = Some(c13_wh_sys);
+    let err_c13_debris = handle(
+        &ctx,
+        &mut sess,
+        "custom_agency_provider",
+        "warp_to_content",
+        &[PyRep::keyval([("dungeonID", PyRep::Integer(i64::from(debris_did)))])],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect_err("C13 unseeded Shattered Debris Field must reject with SiteNotFound in 2b-1");
+    assert_eq!(err_c13_debris.code, err_site_not_found);
+    sess.solar_system_id = Some(shat_wh_sys);
     let err_non_debris = handle(
         &ctx,
         &mut sess,
@@ -1184,9 +1207,6 @@ async fn agency_get_content_data_and_warp_prechecks_are_fail_closed_and_read_pur
         })
     };
     assert!(!has_ore_anom_seeded());
-    let pre_mining_anom_count = ctx
-        .db
-        .with_snapshot(|s| s.cosmic_anomalies.get(&ice_sys).map(|v| v.len()).unwrap_or(0));
 
     let seeded_pre_warp_content = handle(
         &ctx,
@@ -1199,6 +1219,10 @@ async fn agency_get_content_data_and_warp_prechecks_are_fail_closed_and_read_pur
     .await
     .expect("handled")
     .expect("seeded get_content_data before warp");
+    assert!(!has_ore_anom_seeded());
+    let pre_mining_anom_count = ctx
+        .db
+        .with_snapshot(|s| s.cosmic_anomalies.get(&ice_sys).map(|v| v.len()).unwrap_or(0));
     let PyRep::List(seeded_items) = &seeded_pre_warp_content else {
         panic!("expected content list");
     };
@@ -1684,13 +1708,23 @@ async fn docked_pochven_and_wormhole_ore_anomaly_reads_match_seeded_counts_witho
         })
         .min()
         .expect("SDE contains non-shattered C5-C6 wormhole");
-    let shat_wh_sys = sde
+    let c13_wh_sys = sde
         .solar_systems
         .keys()
         .copied()
         .filter(|&sid| system_wormhole_profile_sde(&sde, sid).0 == 13)
         .min()
         .expect("SDE contains C13 shattered wormhole");
+    let shat_wh_sys = sde
+        .solar_systems
+        .keys()
+        .copied()
+        .filter(|&sid| {
+            let (c, _, shat, _) = system_wormhole_profile_sde(&sde, sid);
+            (1..=6).contains(&c) && shat
+        })
+        .min()
+        .expect("SDE contains shattered C1-C6 wormhole");
 
     let db = Arc::new(WorldRepository::new_empty());
     let ctx = Arc::new(ServerContext::with_sde_and_repository(
@@ -1807,7 +1841,7 @@ async fn docked_pochven_and_wormhole_ore_anomaly_reads_match_seeded_counts_witho
     assert_eq!(wh_docked_cnt.get(&wh_sys).copied(), Some(4));
     assert_eq!(wh_range_cnt.get(&wh_sys).copied(), Some(4));
 
-    // 3. Shattered C13 WH exposes deterministic Shattered Debris Field; C5/C6 random draw stays 0 unseeded.
+    // 3. Shattered C1-C6 WH exposes deterministic Shattered Debris Field; C13 & C5/C6 random draw stay 0 unseeded.
     docked.solar_system_id = Some(shat_wh_sys);
     let shat_docked_map = unpack_system_dungeon_instances(
         &handle(
@@ -1820,10 +1854,33 @@ async fn docked_pochven_and_wormhole_ore_anomaly_reads_match_seeded_counts_witho
         )
         .await
         .expect("handled")
-        .expect("docked C13 GetOreAnomalyInstances"),
+        .expect("docked shattered C1-C6 GetOreAnomalyInstances"),
         shat_wh_sys,
     );
+    let shat_debris_did = crate::services::mining_sites::wormhole_ore_sites_for_class(13)
+        .iter()
+        .find(|d| d.dungeon_name == "Shattered Debris Field")
+        .and_then(|d| crate::services::mining_sites::resolve_wormhole_ore_site_with_dungeon(&sde, d).ok())
+        .map(|(did, _)| did)
+        .expect("Shattered Debris Field dungeon");
     assert_eq!(shat_docked_map.len(), 1);
+    assert!(shat_docked_map.contains_key(&shat_debris_did));
+    docked.solar_system_id = Some(c13_wh_sys);
+    let c13_docked_map = unpack_system_dungeon_instances(
+        &handle(
+            &ctx,
+            &mut docked,
+            "dungeonInstanceCacheMgr",
+            "GetOreAnomalyInstances",
+            &[],
+            &kw,
+        )
+        .await
+        .expect("handled")
+        .expect("docked C13 GetOreAnomalyInstances"),
+        c13_wh_sys,
+    );
+    assert!(c13_docked_map.is_empty());
     docked.solar_system_id = Some(c56_wh_sys);
     let c56_docked_cnt = unpack_system_counts_dict(
         &handle(

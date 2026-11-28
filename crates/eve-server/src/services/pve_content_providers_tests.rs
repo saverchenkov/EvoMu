@@ -183,16 +183,33 @@ async fn activation_seeds_t2a_providers_deterministically_and_idle_maintenance_s
     let mut sess = provision_space_gm_session(&ctx, "t2a_seed_verify", 90_542_002, jita);
     let kw = HashMap::new();
 
-    // Activating Jita seeds resource providers once; stop -> reactivate stays read-pure (0 DB writes) and rehydrates persisted mining balls cleanly.
+    // Option B (`#7241308456`): activation keeps ResourceSites cold/unpolluted; explicit live materialization persists mining sites once, and stop -> reactivate stays read-pure (0 DB writes) and rehydrates persisted mining balls cleanly.
     let (_epoch_pre_jita, commits_pre_jita) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
     let jita_handle = ctx.systems.get_or_spawn(jita);
-    assert!(ctx.db.tx_commit_count() > commits_pre_jita);
     let expected_jita_state = if jita_handle.dynamic_ball_count.load(Ordering::Relaxed) == 0 {
         SystemLifecycleState::Hibernating
     } else {
         SystemLifecycleState::Live
     };
     assert_eq!(ctx.systems.system_lifecycle_state(jita), expected_jita_state);
+    ctx.db.with_snapshot(|snap| {
+        assert!(
+            !snap
+                .cosmic_signatures
+                .get(&jita)
+                .is_some_and(|v| v.iter().any(|s| s.sig_group == "Ore")),
+            "cold get_or_spawn must not eagerly seed hidden Ore cosmic signatures on Jita"
+        );
+        assert!(
+            !snap
+                .asteroids
+                .values()
+                .any(|a| a.solar_system_id == jita && a.belt_id == 0),
+            "cold get_or_spawn must not eagerly seed non-belt asteroids on Jita"
+        );
+    });
+    crate::services::mining_sites::materialize_mining_sites_on_live_warp(&ctx, jita).await;
+    assert!(ctx.db.tx_commit_count() > commits_pre_jita);
 
     let persisted_ast_id: i64 = ctx.db.with_snapshot(|snap| {
         assert!(
@@ -1181,7 +1198,7 @@ async fn world_writer_contention_defers_seed_without_deadlock_and_drains_on_tick
                 mass: 1_000_000.0,
                 radius: 40.0,
                 speed_fraction: 0.0,
-                mode: eve_destiny::MovementMode::Stop,
+                mode: eve_destiny::MovementMode::Rigid,
             });
             bp.register_observer(hf_obs_id);
             let _ = bp.drain_observer_events(hf_obs_id);
@@ -1355,6 +1372,8 @@ async fn shattered_c1_c6_debris_field_c13_exclusion_and_cold_read_purity() {
 
     // 1. Cold read purity + C13 exclusion across dungeonInstanceCacheMgr & agency RPCs.
     let mut sess = provision_space_gm_session(&ctx, "t2b_shat_c13", 90_542_301, c13_sys);
+    let mut shat_cold_sess =
+        provision_space_gm_session(&ctx, "t2b_shat_cold", 90_542_303, shattered_sys);
     let (e0, c0) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
 
     let c13_ore = ctx
@@ -1369,19 +1388,18 @@ async fn shattered_c1_c6_debris_field_c13_exclusion_and_cold_read_purity() {
         );
     }
 
-    sess.solar_system_id = Some(shattered_sys);
     for (svc, method, args) in [
         ("dungeonInstanceCacheMgr", "GetCombatAnomalyInstances", Vec::new()),
         ("dungeonInstanceCacheMgr", "GetOreAnomalyInstances", Vec::new()),
         ("dungeonInstanceCacheMgr", "GetSignatureInstances", Vec::new()),
         ("custom_agency_provider", "get_content_data", Vec::new()),
     ] {
-        let rep = ctx.dispatch_rpc(&mut sess, svc, None, method, &args, &kw, None).await;
+        let rep = ctx.dispatch_rpc(&mut shat_cold_sess, svc, None, method, &args, &kw, None).await;
         assert!(rep.is_ok(), "cold {svc}.{method} failed: {:?}", rep.err());
     }
     let cold_warp_err = ctx
         .dispatch_rpc(
-            &mut sess,
+            &mut shat_cold_sess,
             "custom_agency_provider",
             None,
             "warp_to_content",

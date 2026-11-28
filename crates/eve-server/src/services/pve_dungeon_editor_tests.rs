@@ -332,25 +332,29 @@ async fn sde_default_object_getters_are_cold_read_pure_and_setters_materialize_o
 
     let (e0, c0) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
 
-    let listed_rooms = handle_gm_dungeon_editor_op(
+    let listed_rooms = crate::services::pve_dungeon_cache::handle(
         &ctx,
         &mut session,
+        "dungeon",
         "DEGetRooms",
         &[PyRep::Integer(i64::from(did))],
         &empty_kw,
     )
     .await
+    .expect("handled DEGetRooms")
     .expect("DEGetRooms");
-    assert!(matches!(listed_rooms, PyRep::List(ref r) if !r.is_empty()));
+    assert!(matches!(listed_rooms, PyRep::Rowset { ref rows, .. } if !rows.is_empty()));
 
-    let listed_objs = handle_gm_dungeon_editor_op(
+    let listed_objs = crate::services::pve_dungeon_cache::handle(
         &ctx,
         &mut session,
+        "keeper",
         "GetDunObjects",
         &[PyRep::Integer(room.room_id)],
         &empty_kw,
     )
     .await
+    .expect("handled GetDunObjects")
     .expect("GetDunObjects");
     assert!(matches!(listed_objs, PyRep::List(ref o) if !o.is_empty()));
 

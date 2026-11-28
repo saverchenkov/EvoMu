@@ -48,6 +48,14 @@ fn rpc_msg_err(code: &str, message: impl Into<String>) -> BridgeRpcError {
     )
 }
 
+fn invalid_coordinates_error() -> BridgeRpcError {
+    BridgeRpcError {
+        code: "InvalidCoordinates".into(),
+        message: "Resolved site coordinates are not finite".into(),
+        client_error: None,
+    }
+}
+
 /// Parses the security ceiling an ice type advertises in its SDE description
 /// ("Available in <color=…>0.4</color> security status solar systems or lower.").
 ///
@@ -1376,11 +1384,25 @@ pub async fn handle(
             });
             let shd_hash_iid = registry_instance_id(&format!("SHD-{sys_id}"));
             let matches_target = |did: u32| {
+                let is_shd_sde = ctx
+                    .sde
+                    .dungeons
+                    .get(&did)
+                    .is_some_and(|d| d.name.trim().eq_ignore_ascii_case("Shattered Debris Field"));
                 let matches_iid = target_iid.is_none_or(|iid| {
                     iid == deterministic_mining_instance_id(did, sys_id)
-                        || (did == SHATTERED_DEBRIS_DUNGEON_ID && iid == shd_hash_iid)
+                        || (is_shd_sde
+                            && (iid
+                                == deterministic_mining_instance_id(
+                                    SHATTERED_DEBRIS_DUNGEON_ID,
+                                    sys_id,
+                                )
+                                || iid == shd_hash_iid))
                 });
-                matches_iid && target_did.is_none_or(|d| d == did)
+                matches_iid
+                    && target_did.is_none_or(|d| {
+                        d == did || (is_shd_sde && d == SHATTERED_DEBRIS_DUNGEON_ID)
+                    })
             };
             let matches_cold_ore = !mining_seeded
                 && deterministic_unseeded_ore_anomaly_dungeons(&ctx.sde, sys_id)
@@ -1398,6 +1420,10 @@ pub async fn handle(
                     ),
                 )));
             }
+        }
+
+        if resolved_pos.is_some_and(|p| !p.is_finite()) {
+            return Some(Err(invalid_coordinates_error()));
         }
 
         let Some(handle) = ctx.systems.get_handle(sys_id) else {
@@ -1466,11 +1492,7 @@ pub async fn handle(
         let dest_pos = match resolved_pos {
             Some(p) if p.is_finite() => p,
             Some(_) => {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidCoordinates".into(),
-                    message: "Resolved site coordinates are not finite".into(),
-                    client_error: None,
-                }));
+                return Some(Err(invalid_coordinates_error()));
             }
             None => {
                 return Some(Err(rpc_msg_err(
