@@ -19,8 +19,8 @@
       "description": "Process-global registries looking up live objects by context ID, database ID, or pointer address (#1583 Group B)."
     },
     "C_counters": {
-      "zero_required": false,
-      "max_count": 1,
+      "zero_required": true,
+      "max_count": 0,
       "rationale_required": false,
       "description": "Process-global monotonic ID/sequence counters whose values reach game state or wire messages (#1583 Group C)."
     },
@@ -397,14 +397,6 @@
       "group": "set_once_infra",
       "max_count": 1,
       "rationale": "Immutable OnceLock empty HashMap returned when an RPC omits trailing kwargs."
-    },
-    {
-      "crate_name": "eve-server",
-      "rel_file": "services/space_probe_scanning.rs",
-      "symbol": "NEXT_PROBE_RES_ID",
-      "kind": "static_sync",
-      "group": "C_counters",
-      "max_count": 1
     },
     {
       "crate_name": "eve-server",

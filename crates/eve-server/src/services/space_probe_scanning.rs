@@ -416,7 +416,6 @@ pub async fn activate_scan_probe_launcher(
 
     let ship_pos = sys.get_ball_snapshot(ship_id).await.ok().flatten().map(|(_, b)| b.position).unwrap_or(DVec3::ZERO);
 
-    static NEXT_PROBE_RES_ID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-100_000);
     let requested_count = kwargs.get("probeCount").and_then(|v| v.as_i64()).unwrap_or(loaded_qty as i64) as i32;
     let reservation_ids: Vec<i64> = {
         let mut probes = ctx.active_scanner_probes.write().unwrap_or_else(|e| e.into_inner());
@@ -435,7 +434,7 @@ pub async fn activate_scan_probe_launcher(
         let to_reserve = requested_count.clamp(1, max_can_launch).min(loaded_qty);
         let mut res_ids = Vec::with_capacity(to_reserve as usize);
         for _ in 0..to_reserve {
-            let rid = NEXT_PROBE_RES_ID.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            let rid = ctx.next_probe_reservation_id();
             probes.insert(
                 rid,
                 crate::router::ActiveScannerProbe {
