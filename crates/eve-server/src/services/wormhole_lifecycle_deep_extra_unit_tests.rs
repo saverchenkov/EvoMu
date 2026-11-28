@@ -173,10 +173,22 @@ async fn k162_materialization_mirror_sync_drifter_kspace_beacons_and_guards() {
     });
 
     // ensure_drifter_kspace_guards spawns 1x 34561 + 1x 34495 Drifter guards in K-space, and no-ops in W-space
+    ctx.systems
+        .wake_for_session_arrival(
+            w_sys,
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        )
+        .expect("pre-warm w_sys");
     ensure_drifter_kspace_guards(&ctx, w_sys, &parent_sig, exit_id, DVec3::ZERO).await;
     let w_balls = ctx.systems.get_or_spawn(w_sys).list_balls().await.unwrap();
     assert!(!w_balls.iter().any(|b| b.type_id == 34_495));
 
+    ctx.systems
+        .wake_for_session_arrival(
+            k_sys,
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        )
+        .expect("pre-warm k_sys for Drifter guards");
     ensure_drifter_kspace_guards(&ctx, k_sys, &parent_sig, exit_id, DVec3::new(5000.0, 0.0, 0.0)).await;
     let k_balls = ctx.systems.get_or_spawn(k_sys).list_balls().await.unwrap();
     assert_eq!(k_balls.iter().filter(|b| b.type_id == 34_561).count(), 1);

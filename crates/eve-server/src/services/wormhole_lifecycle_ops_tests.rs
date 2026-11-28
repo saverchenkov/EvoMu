@@ -103,6 +103,12 @@ async fn test_wormhole_lifecycle_profiles_mass_statics_and_k162() {
     assert!(rep.is_some());
 
     // Test ensure_drifter_kspace_guards
+    ctx.systems
+        .wake_for_session_arrival(
+            sys_id,
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        )
+        .expect("pre-warm sys_id for Drifter guards");
     let drk_sig = drifter_tpl.iter().find(|s| s.signature_id.starts_with("DRK-")).unwrap();
     let guards = ensure_drifter_kspace_guards(&ctx, sys_id, drk_sig, 950_000, DVec3::ZERO).await;
     assert_eq!(guards.len(), 2);
@@ -130,5 +136,25 @@ async fn test_wormhole_lifecycle_profiles_mass_statics_and_k162() {
         system_wormhole_profile_sde(&custom_sde, 31_000_007).0,
         6,
         "synthetic SdeRegistry with <= 100 systems must not be shadowed by WORMHOLE_PROFILES_CACHE"
+    );
+}
+
+#[tokio::test]
+async fn ensure_drifter_kspace_guards_on_cold_system_returns_empty_and_stays_cold() {
+    let (ctx, _session, _char_id, _ship_id, _sys_id) = make_fighter_ctx_and_session();
+    let cold_k_sys = 30_000_144_u32;
+    assert!(ctx.systems.get_handle(cold_k_sys).is_none());
+
+    let drifter_tpl = static_wormhole_template(&ctx, 31_000_001, 1_700_000_000, 0);
+    let drk_sig = drifter_tpl
+        .iter()
+        .find(|s| s.signature_id.starts_with("DRK-"))
+        .expect("DRK static");
+    let guards = ensure_drifter_kspace_guards(&ctx, cold_k_sys, drk_sig, 950_001, DVec3::ZERO).await;
+    assert!(guards.is_empty());
+    assert!(ctx.systems.get_handle(cold_k_sys).is_none());
+    assert_eq!(
+        ctx.systems.system_lifecycle_state(cold_k_sys),
+        crate::system_actor::SystemLifecycleState::Cold
     );
 }

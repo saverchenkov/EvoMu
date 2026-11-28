@@ -271,7 +271,9 @@ async fn sync_existing_wormhole_balls(
     if !has_active_wh {
         return;
     }
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+        return;
+    };
     for sig in sigs {
         if sig.sig_group == "Wormhole" && is_signature_active(sig, now_unix) {
             let wh_item_id = wormhole_item_id_for_signature(sys_id, &sig.signature_id);
@@ -1706,7 +1708,7 @@ async fn handle_request_scans(
             }
         }
     }
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let sys_handle_opt = ctx.systems.get_handle(sys_id);
 
     let scan_ship_id_for_move = session.ship_id.or_else(|| {
         ctx.active_scanner_probes
@@ -1722,82 +1724,84 @@ async fn handle_request_scans(
 
     let (warp_ft, wall_warp_ft) = (ctx.now_system_sim_filetime(Some(sys_id)), ctx.now_blueos_filetime_ticks());
     let mut max_warp_ms: i64 = 0;
-    for (pid, new_pos) in moved_balls {
-        if let Ok(Some((_, b))) = sys_handle.get_ball_snapshot(pid).await {
-            let old_pos = b.position;
-            let dist = (old_pos - new_pos).length();
-            if dist > 1.0 {
-                let p_tid = ctx.active_scanner_probes.read().unwrap_or_else(|e| e.into_inner()).get(&pid).map(|p| p.probe_type_id).unwrap_or(30_013);
-                let p_sde = ctx.sde.types.get(&p_tid);
-                let p_dogma = evaluate_probe_dogma_state(move_fit_opt.as_ref(), pid, p_tid, &ctx.sde);
-                let warp_au: f64 = p_dogma
-                    .as_ref()
-                    .and_then(|ps| {
-                        let w600 = ps.get_attribute(600, &ctx.sde);
-                        let w1281 = Some(ps.get_attribute(1281, &ctx.sde)).filter(|&m| m > 0.0).unwrap_or(1.0);
-                        (w600 > 0.0).then_some(w600 * w1281)
-                    })
-                    .or_else(|| {
-                        p_sde.map(|t| {
-                            t.default_attributes.get(&600).copied().unwrap_or(15.0)
-                                * t.default_attributes.get(&1281).copied().unwrap_or(1.0)
+    if let Some(ref sys_handle) = sys_handle_opt {
+        for (pid, new_pos) in moved_balls {
+            if let Ok(Some((_, b))) = sys_handle.get_ball_snapshot(pid).await {
+                let old_pos = b.position;
+                let dist = (old_pos - new_pos).length();
+                if dist > 1.0 {
+                    let p_tid = ctx.active_scanner_probes.read().unwrap_or_else(|e| e.into_inner()).get(&pid).map(|p| p.probe_type_id).unwrap_or(30_013);
+                    let p_sde = ctx.sde.types.get(&p_tid);
+                    let p_dogma = evaluate_probe_dogma_state(move_fit_opt.as_ref(), pid, p_tid, &ctx.sde);
+                    let warp_au: f64 = p_dogma
+                        .as_ref()
+                        .and_then(|ps| {
+                            let w600 = ps.get_attribute(600, &ctx.sde);
+                            let w1281 = Some(ps.get_attribute(1281, &ctx.sde)).filter(|&m| m > 0.0).unwrap_or(1.0);
+                            (w600 > 0.0).then_some(w600 * w1281)
                         })
-                    })
-                    .unwrap_or(15.0)
-                    .max(1.0);
-                let max_vel = p_dogma
-                    .as_ref()
-                    .map(|ps| ps.get_attribute(37, &ctx.sde))
-                    .filter(|&v| v > 0.0)
-                    .or_else(|| p_sde.and_then(|t| t.default_attributes.get(&37).copied()))
-                    .unwrap_or(3_000.0)
-                    .max(500.0);
-                if dist <= 150_000.0 {
-                    let move_ms = ((dist / max_vel) * 1000.0).round().clamp(200.0, 5_000.0) as i64;
-                    let p_end_ft = wall_warp_ft + move_ms * 10_000;
-                    max_warp_ms = max_warp_ms.max(move_ms);
-                    let _ = sys_handle.set_movement_mode(pid, eve_destiny::MovementMode::GotoDirection { direction: (new_pos - old_pos).normalize_or_zero() }).await;
-                    let _ = sys_handle.set_speed_fraction(pid, 1.0).await;
-                    let _ = ctx.emit_typed(
-                        crate::router::NotificationTarget::Character(char_id),
-                        crate::router::notify_registry::OnProbeStateChanged {
-                            probe_id: pid,
-                            probe_state: PROBE_STATE_MOVING as i64,
-                        },
-                    );
-                    {
-                        let mut probe_map = ctx.active_scanner_probes.write().unwrap_or_else(|e| e.into_inner());
-                        if let Some(p) = probe_map.get_mut(&pid) { p.warp_end_ft = Some(p_end_ft); p.state = PROBE_STATE_MOVING; }
-                    }
-                } else {
-                    let accel_ms = 50.0 * (dist / 1_000.0).max(1.0).ln();
-                    let cruise_ms = (dist / (warp_au * AU_IN_METERS)) * 1000.0;
-                    let warp_ms = (accel_ms + cruise_ms).round().clamp(500.0, 30_000.0) as i64;
-                    let p_end_ft = wall_warp_ft + warp_ms * 10_000;
-                    max_warp_ms = max_warp_ms.max(warp_ms);
-                    let _ = sys_handle.set_movement_mode(pid, eve_destiny::MovementMode::new_warp(old_pos, new_pos, warp_au)).await;
-                    let from_t = PyRep::Tuple(vec![PyRep::Real(old_pos.x), PyRep::Real(old_pos.y), PyRep::Real(old_pos.z)]);
-                    let to_t = PyRep::Tuple(vec![PyRep::Real(new_pos.x), PyRep::Real(new_pos.y), PyRep::Real(new_pos.z)]);
-                    let _ = ctx.emit_typed(
-                        crate::router::NotificationTarget::Character(char_id),
-                        crate::router::notify_registry::OnProbeStateChanged {
-                            probe_id: pid,
-                            probe_state: PROBE_STATE_WARPING as i64,
-                        },
-                    );
-                    let _ = ctx.emit_typed(
-                        crate::router::NotificationTarget::Character(char_id),
-                        crate::router::notify_registry::OnProbeWarpStart {
-                            probe_id: pid,
-                            from_pos: from_t,
-                            to_pos: to_t,
-                            start_time: warp_ft,
-                            duration: warp_ms,
-                        },
-                    );
-                    {
-                        let mut probe_map = ctx.active_scanner_probes.write().unwrap_or_else(|e| e.into_inner());
-                        if let Some(p) = probe_map.get_mut(&pid) { p.warp_end_ft = Some(p_end_ft); p.state = PROBE_STATE_WARPING; }
+                        .or_else(|| {
+                            p_sde.map(|t| {
+                                t.default_attributes.get(&600).copied().unwrap_or(15.0)
+                                    * t.default_attributes.get(&1281).copied().unwrap_or(1.0)
+                            })
+                        })
+                        .unwrap_or(15.0)
+                        .max(1.0);
+                    let max_vel = p_dogma
+                        .as_ref()
+                        .map(|ps| ps.get_attribute(37, &ctx.sde))
+                        .filter(|&v| v > 0.0)
+                        .or_else(|| p_sde.and_then(|t| t.default_attributes.get(&37).copied()))
+                        .unwrap_or(3_000.0)
+                        .max(500.0);
+                    if dist <= 150_000.0 {
+                        let move_ms = ((dist / max_vel) * 1000.0).round().clamp(200.0, 5_000.0) as i64;
+                        let p_end_ft = wall_warp_ft + move_ms * 10_000;
+                        max_warp_ms = max_warp_ms.max(move_ms);
+                        let _ = sys_handle.set_movement_mode(pid, eve_destiny::MovementMode::GotoDirection { direction: (new_pos - old_pos).normalize_or_zero() }).await;
+                        let _ = sys_handle.set_speed_fraction(pid, 1.0).await;
+                        let _ = ctx.emit_typed(
+                            crate::router::NotificationTarget::Character(char_id),
+                            crate::router::notify_registry::OnProbeStateChanged {
+                                probe_id: pid,
+                                probe_state: PROBE_STATE_MOVING as i64,
+                            },
+                        );
+                        {
+                            let mut probe_map = ctx.active_scanner_probes.write().unwrap_or_else(|e| e.into_inner());
+                            if let Some(p) = probe_map.get_mut(&pid) { p.warp_end_ft = Some(p_end_ft); p.state = PROBE_STATE_MOVING; }
+                        }
+                    } else {
+                        let accel_ms = 50.0 * (dist / 1_000.0).max(1.0).ln();
+                        let cruise_ms = (dist / (warp_au * AU_IN_METERS)) * 1000.0;
+                        let warp_ms = (accel_ms + cruise_ms).round().clamp(500.0, 30_000.0) as i64;
+                        let p_end_ft = wall_warp_ft + warp_ms * 10_000;
+                        max_warp_ms = max_warp_ms.max(warp_ms);
+                        let _ = sys_handle.set_movement_mode(pid, eve_destiny::MovementMode::new_warp(old_pos, new_pos, warp_au)).await;
+                        let from_t = PyRep::Tuple(vec![PyRep::Real(old_pos.x), PyRep::Real(old_pos.y), PyRep::Real(old_pos.z)]);
+                        let to_t = PyRep::Tuple(vec![PyRep::Real(new_pos.x), PyRep::Real(new_pos.y), PyRep::Real(new_pos.z)]);
+                        let _ = ctx.emit_typed(
+                            crate::router::NotificationTarget::Character(char_id),
+                            crate::router::notify_registry::OnProbeStateChanged {
+                                probe_id: pid,
+                                probe_state: PROBE_STATE_WARPING as i64,
+                            },
+                        );
+                        let _ = ctx.emit_typed(
+                            crate::router::NotificationTarget::Character(char_id),
+                            crate::router::notify_registry::OnProbeWarpStart {
+                                probe_id: pid,
+                                from_pos: from_t,
+                                to_pos: to_t,
+                                start_time: warp_ft,
+                                duration: warp_ms,
+                            },
+                        );
+                        {
+                            let mut probe_map = ctx.active_scanner_probes.write().unwrap_or_else(|e| e.into_inner());
+                            if let Some(p) = probe_map.get_mut(&pid) { p.warp_end_ft = Some(p_end_ft); p.state = PROBE_STATE_WARPING; }
+                        }
                     }
                 }
             }
@@ -1818,7 +1822,10 @@ async fn handle_request_scans(
     if read_system_signatures_and_anomalies_ready(ctx, sys_id, now_unix).is_none() {
         let _ = ensure_system_signatures_and_anomalies(ctx, sys_id).await;
     }
-    let balls = sys_handle.list_balls().await.unwrap_or_default();
+    let balls = match sys_handle_opt.as_ref() {
+        Some(sys_handle) => sys_handle.list_balls().await.unwrap_or_default(),
+        None => Vec::new(),
+    };
     let inhibitor_positions = crate::services::space_destiny::space_cyno_filaments::active_scan_inhibitor_positions(ctx, sys_id, &balls);
     let caller_ship_id = session.ship_id.or_else(|| active_probes.first().map(|p| p.ship_id));
     if let Some(cb) = caller_ship_id.and_then(|csid| balls.iter().find(|b| b.id == csid)) {
@@ -2127,7 +2134,7 @@ async fn handle_request_scans(
     crate::services::mobile_deployables_ext::sync_system_deployables(ctx, sys_id).await;
     let scan_inhibitors = crate::services::mobile_deployables_ext::active_scan_inhibitor_positions(ctx, sys_id);
     if !scan_inhibitors.is_empty() && session.station_id.is_none() && session.structure_id.is_none() {
-        if let Some(sid) = session.ship_id {
+        if let (Some(sid), Some(sys_handle)) = (session.ship_id, sys_handle_opt.as_ref()) {
             if let Some(cpos) = sys_handle.get_ball_position_sync(sid) {
                 if crate::services::mobile_deployables_ext::is_pos_scan_inhibited(&scan_inhibitors, cpos) {
                     sync_scanner_probes_to_db(ctx);
@@ -2174,9 +2181,11 @@ async fn handle_request_scans(
             {
                 continue;
             }
-            if let Ok(Some(cs)) = sys_handle.get_combat_state(ball.id).await {
-                if cs.is_cloaked {
-                    continue;
+            if let Some(sys_handle) = sys_handle_opt.as_ref() {
+                if let Ok(Some(cs)) = sys_handle.get_combat_state(ball.id).await {
+                    if cs.is_cloaked {
+                        continue;
+                    }
                 }
             }
             let target_class = if category_id == 6 {
@@ -2587,9 +2596,10 @@ async fn handle_recover_probes(
         prune_probe_ids_from_pending_scans(ctx, char_id, &recovered_ids);
         sync_scanner_probes_to_db(ctx);
     }
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
-    for p in &recovered_probes {
-        let _ = sys_handle.remove_ball(p.probe_id).await;
+    if let Some(sys_handle) = ctx.systems.get_handle(sys_id) {
+        for p in &recovered_probes {
+            let _ = sys_handle.remove_ball(p.probe_id).await;
+        }
     }
 
     let rec_ids: Vec<PyRep> = recovered_probes.iter().map(|p| PyRep::Integer(p.probe_id)).collect();
@@ -2890,9 +2900,11 @@ async fn handle_destroy_probe(
         ids.into_iter().filter_map(|id| map.remove(&id)).collect()
     };
     if !destroyed_probes.is_empty() {
-        let sys_handle = ctx.systems.get_or_spawn(sys_id);
+        let sys_handle_opt = ctx.systems.get_handle(sys_id);
         for p in &destroyed_probes {
-            let _ = sys_handle.remove_ball(p.probe_id).await;
+            if let Some(ref sys_handle) = sys_handle_opt {
+                let _ = sys_handle.remove_ball(p.probe_id).await;
+            }
             let _ = ctx.emit_typed(
                 crate::router::NotificationTarget::Character(char_id),
                 crate::router::notify_registry::OnRemoveProbe { probe_id: p.probe_id },
@@ -3231,9 +3243,10 @@ fn process_due_probe_arrivals(ctx: &ServerContext, now_ft: i64) -> bool {
     }
 
     for (char_id, sys_id, pid, dest, was_warping) in due_arrivals {
-        let sys_h = ctx.systems.get_or_spawn(sys_id);
-        sys_h.try_set_ball_position(pid, DVec3::from_array(dest));
-        sys_h.try_stop_ball(pid);
+        if let Some(sys_h) = ctx.systems.get_handle(sys_id) {
+            sys_h.try_set_ball_position(pid, DVec3::from_array(dest));
+            sys_h.try_stop_ball(pid);
+        }
         if was_warping {
             crate::services::notify_emitters_tournaments_anomalies::emit_probe_warp_end(
                 ctx, char_id, pid,

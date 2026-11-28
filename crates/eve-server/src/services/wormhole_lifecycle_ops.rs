@@ -1341,7 +1341,9 @@ pub async fn ensure_drifter_kspace_guards(
     if system_wormhole_profile_sde(&ctx.sde, sys_id).0 != 0 || !is_drifter_wormhole(&ctx.sde, sig) {
         return Vec::new();
     }
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+        return Vec::new();
+    };
     let mut guard_ids = Vec::with_capacity(2);
     for (idx, npc_tid) in [34_495_u32, 34_561_u32].into_iter().enumerate() {
         let gid = wh_ball_id.saturating_add(10 + idx as i64);
