@@ -62,6 +62,7 @@ pub struct ServerContext {
     pub bound_objects: Arc<RankedRwLock<HashMap<u64, BoundObjectEntry>, RANK_LEAF>>,
     pub(crate) next_bound_id: Arc<AtomicU64>,
     pub(crate) next_fighter_res_id: Arc<AtomicI64>,
+    pub(crate) next_probe_res_id: Arc<AtomicI64>,
     pub(crate) next_stargate_spawn_token: Arc<AtomicU64>,
     pub next_transport_session_id: Arc<AtomicU64>,
     pub(crate) transition_grace_store: Arc<
@@ -159,6 +160,7 @@ pub(crate) struct ServerContextWeak {
     bound_objects: std::sync::Weak<RankedRwLock<HashMap<u64, BoundObjectEntry>, RANK_LEAF>>,
     next_bound_id: std::sync::Weak<AtomicU64>,
     next_fighter_res_id: std::sync::Weak<AtomicI64>,
+    next_probe_res_id: std::sync::Weak<AtomicI64>,
     next_stargate_spawn_token: std::sync::Weak<AtomicU64>,
     next_transport_session_id: std::sync::Weak<AtomicU64>,
     transition_grace_store: std::sync::Weak<
@@ -239,6 +241,7 @@ impl ServerContextWeak {
             bound_objects: self.bound_objects.upgrade()?,
             next_bound_id: self.next_bound_id.upgrade()?,
             next_fighter_res_id: self.next_fighter_res_id.upgrade()?,
+            next_probe_res_id: self.next_probe_res_id.upgrade()?,
             next_stargate_spawn_token: self.next_stargate_spawn_token.upgrade()?,
             next_transport_session_id: self.next_transport_session_id.upgrade()?,
             transition_grace_store: self.transition_grace_store.upgrade()?,
@@ -408,6 +411,11 @@ impl ServerContext {
     }
 
     #[inline]
+    pub(crate) fn next_probe_reservation_id(&self) -> i64 {
+        self.next_probe_res_id.fetch_sub(1, Ordering::Relaxed)
+    }
+
+    #[inline]
     pub(crate) fn next_stargate_spawn_token(&self) -> u64 {
         self.next_stargate_spawn_token
             .fetch_add(1, Ordering::Relaxed)
@@ -444,6 +452,7 @@ impl ServerContext {
             bound_objects: Arc::downgrade(&self.bound_objects),
             next_bound_id: Arc::downgrade(&self.next_bound_id),
             next_fighter_res_id: Arc::downgrade(&self.next_fighter_res_id),
+            next_probe_res_id: Arc::downgrade(&self.next_probe_res_id),
             next_stargate_spawn_token: Arc::downgrade(&self.next_stargate_spawn_token),
             next_transport_session_id: Arc::downgrade(&self.next_transport_session_id),
             transition_grace_store: Arc::downgrade(&self.transition_grace_store),
@@ -621,6 +630,7 @@ impl ServerContext {
             bound_objects: Arc::new(RankedRwLock::new(HashMap::new())),
             next_bound_id: Arc::new(AtomicU64::new(10_000)),
             next_fighter_res_id: Arc::new(AtomicI64::new(-300_000)),
+            next_probe_res_id: Arc::new(AtomicI64::new(-100_000)),
             next_stargate_spawn_token: Arc::new(AtomicU64::new(1)),
             next_transport_session_id: Arc::new(AtomicU64::new(10_000)),
             transition_grace_store: Arc::new(RankedRwLock::new(

@@ -3309,3 +3309,109 @@ async fn cold_system_probe_arrivals_scans_recover_and_destroy_keep_system_cold()
     assert!(dest_notes.iter().any(|n| n.event == "OnRemoveProbe" && n.args.first() == Some(&PyRep::Integer(pid_warp))));
     assert!(dest_notes.iter().any(|n| n.event == "OnScannerInfoRemoved"));
 }
+
+#[tokio::test]
+async fn probe_reservation_ids_are_isolated_per_server_context() {
+    let (ctx_a, sess_a) = make_scan_ctx_and_session();
+    let (ctx_b, sess_b) = make_scan_ctx_and_session();
+    let ctx_a_clone = (*ctx_a).clone();
+    let ctx_a_upgraded = ctx_a
+        .downgrade()
+        .upgrade()
+        .expect("live ServerContext weak upgrade");
+
+    // 1. Probe reservation IDs start at -100_000 per ServerContext and share sequences across clones and weak upgrades.
+    assert_eq!(ctx_a.next_probe_reservation_id(), -100_000);
+    assert_eq!(ctx_a_clone.next_probe_reservation_id(), -100_001);
+    assert_eq!(ctx_a_upgraded.next_probe_reservation_id(), -100_002);
+    assert_eq!(ctx_b.next_probe_reservation_id(), -100_000);
+    assert_eq!(ctx_b.next_probe_reservation_id(), -100_001);
+    assert_eq!(ctx_a.next_probe_reservation_id(), -100_003);
+
+    // 2. Launching probes via activate_scan_probe_launcher advances only the owning context's counter.
+    let char_id = 90_000_001;
+    let ship_id = 100_000_001;
+    let sys_id = 30_000_142;
+    let launcher_id = 710_901;
+    let charge_id = 710_902;
+    for ctx in [&ctx_a, &ctx_b] {
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.items.insert(
+                launcher_id,
+                InventoryItemRecord {
+                    item_id: launcher_id,
+                    type_id: 17_938, // Core Probe Launcher I
+                    owner_id: char_id,
+                    location_id: ship_id,
+                    flag: InventoryFlag::HiSlot0,
+                    quantity: 1,
+                    singleton: true,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+            snap.items.insert(
+                charge_id,
+                InventoryItemRecord {
+                    item_id: charge_id,
+                    type_id: 30_013, // Core Scanner Probe I
+                    owner_id: char_id,
+                    location_id: ship_id,
+                    flag: InventoryFlag::HiSlot0,
+                    quantity: 8,
+                    singleton: false,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        });
+    }
+
+    let sys_a = ctx_a.systems.get_or_spawn(sys_id);
+    let mut launch_kw = HashMap::new();
+    launch_kw.insert("probeCount".into(), PyRep::Integer(2));
+    let launch_a = activate_scan_probe_launcher(
+        &ctx_a,
+        &sess_a,
+        &sys_a,
+        char_id,
+        ship_id,
+        sys_id,
+        launcher_id,
+        17_938,
+        InventoryFlag::HiSlot0 as u16,
+        "useMissiles",
+        None,
+        &launch_kw,
+    )
+    .await
+    .expect("launch 2 core probes on ctx_a");
+    assert_eq!(launch_a.dict_get("launchedCount"), Some(&PyRep::Integer(2)));
+
+    // ctx_a consumed -100_004 and -100_005 during activation; ctx_b remained untouched at -100_002.
+    assert_eq!(ctx_a.next_probe_reservation_id(), -100_006);
+    assert_eq!(ctx_b.next_probe_reservation_id(), -100_002);
+
+    let sys_b = ctx_b.systems.get_or_spawn(sys_id);
+    launch_kw.insert("probeCount".into(), PyRep::Integer(1));
+    let launch_b = activate_scan_probe_launcher(
+        &ctx_b,
+        &sess_b,
+        &sys_b,
+        char_id,
+        ship_id,
+        sys_id,
+        launcher_id,
+        17_938,
+        InventoryFlag::HiSlot0 as u16,
+        "useMissiles",
+        None,
+        &launch_kw,
+    )
+    .await
+    .expect("launch 1 core probe on ctx_b");
+    assert_eq!(launch_b.dict_get("launchedCount"), Some(&PyRep::Integer(1)));
+
+    assert_eq!(ctx_b.next_probe_reservation_id(), -100_004);
+    assert_eq!(ctx_a.next_probe_reservation_id(), -100_007);
+}
