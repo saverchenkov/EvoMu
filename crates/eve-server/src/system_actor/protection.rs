@@ -786,8 +786,7 @@ pub(in crate::system_actor) fn handle_protection_or_lifecycle_command(
             let before_cycles = exec_ctx.actor_st.active_module_cycles.len();
             crate::services::tactical_module_mechanics::on_probe_ball_removed_in_actor(
                 exec_ctx.ballpark,
-                &exec_ctx.actor_st.db_opt,
-                exec_ctx.actor_st.tactical_state.as_ref(),
+                &mut exec_ctx.actor_st.tactical,
                 ball_id,
             );
             let deact_guard = read_deact_hook(exec_ctx);

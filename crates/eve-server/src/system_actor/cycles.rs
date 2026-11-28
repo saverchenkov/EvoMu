@@ -569,7 +569,7 @@ pub(crate) fn step_cycles_and_capacitor_with_missiles_and_tidi_collecting(
     weapon_cycle_start_modules: &mut std::collections::HashSet<(BallId, i64)>,
     pending_missile_launches: &mut Vec<super::PendingMissileLaunch>,
     mechanic_rng_opt: &Option<Arc<crate::rng::MechanicRng>>,
-    tactical_state: &dyn AnyRwLock<crate::services::tactical_modules::TacticalModulesState>,
+    tactical: &mut crate::services::tactical_modules::TacticalSystemRuntime,
     pending_cycle_actions: &mut Vec<PendingCycleAction>,
     sim_elapsed_secs: f64,
     dt: f64,
@@ -583,7 +583,7 @@ pub(crate) fn step_cycles_and_capacitor_with_missiles_and_tidi_collecting(
         solar_system_id, ballpark, active_module_cycles, pending_anchoring_disruptors,
         active_nanite_repairs, ship_rack_heat, rah_incoming_damage, base_scramble_strengths,
         base_core_strengths, sde_opt, db_opt, ball_space_entry_epochs, fit_projections,
-        weapon_cycle_start_modules, pending_missile_launches, mechanic_rng_opt, tactical_state,
+        weapon_cycle_start_modules, pending_missile_launches, mechanic_rng_opt, tactical,
         pending_cycle_actions, sim_elapsed_secs, dt, tidi_factor, reload_sim_remaining,
         deactivation_hook, pending_destroyed_outbox, db_opt.as_deref().map(|db| db.published_snapshot_arc()),
         HashMap::new(), HashMap::new(), None, post_unlock,
@@ -608,7 +608,7 @@ pub(crate) fn step_cycles_with_reservations_collecting(
     weapon_cycle_start_modules: &mut std::collections::HashSet<(BallId, i64)>,
     pending_missile_launches: &mut Vec<super::PendingMissileLaunch>,
     mechanic_rng_opt: &Option<Arc<crate::rng::MechanicRng>>,
-    tactical_state: &dyn AnyRwLock<crate::services::tactical_modules::TacticalModulesState>,
+    tactical: &mut crate::services::tactical_modules::TacticalSystemRuntime,
     pending_cycle_actions: &mut Vec<PendingCycleAction>,
     sim_elapsed_secs: f64,
     dt: f64,
@@ -632,14 +632,12 @@ pub(crate) fn step_cycles_with_reservations_collecting(
     crate::services::tactical_modules::step_wubble_probes_and_debuffs(
         ballpark,
         sde_opt,
-        db_opt,
-        tactical_state,
+        tactical,
         dt,
     );
     crate::services::tactical_module_mechanics::step_interdiction_probes_lifetime(
         ballpark,
-        db_opt,
-        tactical_state,
+        tactical,
         dt,
     );
 
@@ -1548,7 +1546,7 @@ pub(crate) fn step_cycles_with_reservations_collecting(
         if is_lance && finished.elapsed_s >= finished.duration_s {
             let prev_len = destroyed_balls.len();
             crate::services::tactical_modules::fire_lance_warmup_in_ballpark(
-                ballpark, &finished, sde_opt, db_opt, tactical_state, pending_cycle_actions, &mut destroyed_balls,
+                ballpark, &finished, sde_opt, db_opt, pending_cycle_actions, &mut destroyed_balls,
             );
             if let Some(outbox) = pending_destroyed_outbox {
                 outbox.record_batch(&destroyed_balls[prev_len..]);
@@ -3006,7 +3004,7 @@ mod remote_cap_transfer_tests {
     use eve_sde::SdeRegistry;
     use glam::DVec3;
     use std::collections::HashMap;
-    use std::sync::{Arc, RwLock};
+    use std::sync::Arc;
 
     #[test]
     fn remote_cap_transfer_rollover_emits_career_progress_event() {
@@ -3106,7 +3104,7 @@ mod remote_cap_transfer_tests {
             &sde_opt,
             &db_opt,
             &rng_opt,
-            &Arc::new(RwLock::new(Default::default())),
+            &mut crate::services::tactical_modules::TacticalSystemRuntime::default(),
             &mut pending_actions,
             1.0,
             None,

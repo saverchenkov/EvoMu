@@ -6,7 +6,7 @@ use eve_destiny::{Ball, Ballpark, CombatState, MovementMode};
 use eve_sde::{InvType, SdeRegistry};
 use glam::DVec3;
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 fn make_cycle_ball(id: BallId, type_id: u32, pos: DVec3) -> Ball {
     Ball {
@@ -425,7 +425,7 @@ fn step_cycles_covers_tether_nanite_disruptors_rah_ehe_asb_aar_cap_booster_and_r
         &sde_opt,
         &db_opt,
         &None,
-        &Arc::new(RwLock::new(Default::default())),
+        &mut crate::services::tactical_modules::TacticalSystemRuntime::default(),
         &mut pending_actions,
         5.0,
         None,

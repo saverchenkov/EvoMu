@@ -433,11 +433,10 @@ async fn runtime_persistence_ewar_intern_blobs_notifications_probes_and_tactical
     use crate::router::context_runtime_persistence::SERVER_RUNTIME_STATE_BLOB_KEY;
     use crate::services::tactical_modules::tactical_test_helpers::{
         ctx_db_keys_differ, get_lance_caster_lock_until_for_scope,
-        get_lance_victim_debuff_until_for_scope, get_system_sim_time_for_scope,
-        get_tsb_self_penalty_until, has_active_entosis_link,
-        has_any_entosis_target_cycles, insert_active_entosis_link, set_entosis_target_cycles,
-        set_lance_caster_lock_until_for_scope, set_lance_victim_debuff_until_for_scope,
-        set_system_sim_time_for_scope, set_tsb_self_penalty_until, TacticalKeyScope,
+        get_lance_victim_debuff_until_for_scope, get_tsb_self_penalty_until,
+        has_active_entosis_link, has_any_entosis_target_cycles, insert_active_entosis_link,
+        set_entosis_target_cycles, set_lance_caster_lock_until_for_scope,
+        set_lance_victim_debuff_until_for_scope, set_tsb_self_penalty_until, TacticalKeyScope,
     };
     use crate::services::tactical_modules::ActiveEntosisLinkState;
 
@@ -465,7 +464,7 @@ async fn runtime_persistence_ewar_intern_blobs_notifications_probes_and_tactical
         assert!(snap.cluster_and_runtime.server_runtime_json.is_none());
     });
 
-    // 2. Populate tactical_state with both instance_id-keyed (tag 1) and db_ptr_key-keyed (tag 0) entries
+    // 2. Populate durable lance/TSB + persisted system sim times and crash-lost entosis
     set_lance_caster_lock_until_for_scope(&ctx1, TacticalKeyScope::Instance, ship_a, 1_001);
     set_lance_victim_debuff_until_for_scope(&ctx1, TacticalKeyScope::Instance, ship_a, 2_001);
     set_tsb_self_penalty_until(&ctx1, ship_a, 3_001);
@@ -486,8 +485,8 @@ async fn runtime_persistence_ewar_intern_blobs_notifications_probes_and_tactical
         },
     );
     set_entosis_target_cycles(&ctx1, 99, ship_a, 4);
-    set_system_sim_time_for_scope(&ctx1, TacticalKeyScope::Instance, 30_000_142, 12.5);
-    set_system_sim_time_for_scope(&ctx1, TacticalKeyScope::Db, 30_000_144, 25.0);
+    ctx1.systems.set_persisted_system_sim_time_s(30_000_142, 12.5);
+    ctx1.systems.set_persisted_system_sim_time_s(30_000_144, 25.0);
 
     // Populate scanners + negative probe (filtered on hydrate) and Persist.
     let make_probe = |probe_id: i64, state: i32| ActiveScannerProbe {
@@ -798,14 +797,8 @@ async fn runtime_persistence_ewar_intern_blobs_notifications_probes_and_tactical
     assert!(!has_any_entosis_target_cycles(&ctx2));
     assert!(has_active_entosis_link(&ctx1, ship_a));
     assert!(has_any_entosis_target_cycles(&ctx1));
-    assert_eq!(
-        get_system_sim_time_for_scope(&ctx2, TacticalKeyScope::Instance, 30_000_142),
-        Some(12.5)
-    );
-    assert_eq!(
-        get_system_sim_time_for_scope(&ctx2, TacticalKeyScope::Db, 30_000_144),
-        Some(25.0)
-    );
+    assert_eq!(ctx2.systems.persisted_system_sim_time_s(30_000_142), 12.5);
+    assert_eq!(ctx2.systems.persisted_system_sim_time_s(30_000_144), 25.0);
 
     // 4. Dirty in-memory mutations are discarded cleanly on `rehydrate_runtime_from_db()`,
     //    while DB-owned `mark_signature_scanned` persists directly through `WorldRepository`.

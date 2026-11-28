@@ -90,7 +90,6 @@ pub struct ServerContext {
     pub phased_asteroid_fields: Arc<RankedRwLock<HashMap<u32, crate::services::space_mining_harvest::PhasedAsteroidFieldState>, RANK_LEAF>>,
     pub crimewatch: Arc<crate::combat::crimewatch::CrimeWatchLock>,
     pub(crate) combat_ephemeral: Arc<RankedRwLock<crate::services::combat_crimewatch::CombatRuntimeState, RANK_LEAF>>,
-    pub tactical_state: Arc<RankedRwLock<crate::services::tactical_modules::TacticalModulesState, RANK_LEAF>>,
     pub(crate) active_fuel_reserves: Arc<crate::services::tactical_modules::ActiveFuelReserveTracker>,
     pub feature_flags: Arc<RwLock<crate::config::FeatureFlagsConfig>>,
     pub esi_port: Arc<AtomicU16>,
@@ -186,7 +185,6 @@ pub(crate) struct ServerContextWeak {
     phased_asteroid_fields: std::sync::Weak<RankedRwLock<HashMap<u32, crate::services::space_mining_harvest::PhasedAsteroidFieldState>, RANK_LEAF>>,
     crimewatch: std::sync::Weak<crate::combat::crimewatch::CrimeWatchLock>,
     combat_ephemeral: std::sync::Weak<RankedRwLock<crate::services::combat_crimewatch::CombatRuntimeState, RANK_LEAF>>,
-    tactical_state: std::sync::Weak<RankedRwLock<crate::services::tactical_modules::TacticalModulesState, RANK_LEAF>>,
     active_fuel_reserves: std::sync::Weak<crate::services::tactical_modules::ActiveFuelReserveTracker>,
     feature_flags: std::sync::Weak<RwLock<crate::config::FeatureFlagsConfig>>,
     esi_port: std::sync::Weak<AtomicU16>,
@@ -262,7 +260,6 @@ impl ServerContextWeak {
             phased_asteroid_fields: self.phased_asteroid_fields.upgrade()?,
             crimewatch: self.crimewatch.upgrade()?,
             combat_ephemeral: self.combat_ephemeral.upgrade()?,
-            tactical_state: self.tactical_state.upgrade()?,
             active_fuel_reserves: self.active_fuel_reserves.upgrade()?,
             feature_flags: self.feature_flags.upgrade()?,
             esi_port: self.esi_port.upgrade()?,
@@ -468,7 +465,6 @@ impl ServerContext {
             phased_asteroid_fields: Arc::downgrade(&self.phased_asteroid_fields),
             crimewatch: Arc::downgrade(&self.crimewatch),
             combat_ephemeral: Arc::downgrade(&self.combat_ephemeral),
-            tactical_state: Arc::downgrade(&self.tactical_state),
             active_fuel_reserves: Arc::downgrade(&self.active_fuel_reserves),
             feature_flags: Arc::downgrade(&self.feature_flags),
             esi_port: Arc::downgrade(&self.esi_port),
@@ -549,16 +545,12 @@ impl ServerContext {
         let ship_fit_revs = Arc::new(RankedRwLock::new(HashMap::new()));
         let invention_roll_override = Arc::new(RankedRwLock::new(None));
         let mechanic_rng = Arc::new(crate::rng::MechanicRng::os());
-        let tactical_state = Arc::new(RankedRwLock::new(
-            crate::services::tactical_modules::TacticalModulesState::default(),
-        ));
         let active_fuel_reserves = Arc::new(
             crate::services::tactical_modules::ActiveFuelReserveTracker::default(),
         );
         let systems = Arc::new(
             SystemRegistry::with_sde_and_db(sde.clone(), Arc::clone(&db))
                 .with_mechanic_rng(Arc::clone(&mechanic_rng))
-                .with_tactical_state(Arc::clone(&tactical_state))
                 .with_notifications(Arc::clone(&pending_notifications), notify_tx.clone())
                 .with_unrebased_clock_offset_secs(Arc::clone(&unrebased_clock_offset_secs)),
         );
@@ -652,7 +644,6 @@ impl ServerContext {
             phased_asteroid_fields: Arc::new(RankedRwLock::new(HashMap::new())),
             crimewatch,
             combat_ephemeral,
-            tactical_state,
             active_fuel_reserves,
             feature_flags: Arc::new(RwLock::new(crate::config::FeatureFlagsConfig::default())),
             esi_port,

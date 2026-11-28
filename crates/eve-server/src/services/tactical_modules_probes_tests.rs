@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use super::*;
+use crate::router::ServerContext;
 use eve_db::{InventoryFlag, InventoryItemRecord, VirtualServerClock, WorldRepository};
 use eve_destiny::{Ball, Ballpark, CombatState, MovementMode};
 use eve_sde::{InvType, SdeRegistry};
@@ -168,27 +169,25 @@ fn wubble_probe_registration_detonation_debuff_application_and_expiry() {
         mode: MovementMode::Stop,
     });
 
-    register_launched_wubble_probe(&ctx, probe_id, 56748, sys_id, DVec3::ZERO, 10_000.0);
+    let mut tactical = crate::services::tactical_modules::TacticalSystemRuntime::default();
+    register_launched_wubble_probe(&ctx.sde, &mut tactical, probe_id, 56748, sys_id, DVec3::ZERO, 10_000.0);
     let sde_opt = Some(Arc::clone(&ctx.sde));
-    let db_opt = Some(Arc::clone(&ctx.db));
 
     // Step 1.0s (< 2.0s arming): probe still arming, no debuffs applied yet
-    crate::services::tactical_modules::tactical_test_helpers::step_wubble_probes_and_debuffs_for_ctx(
-        &ctx,
+    step_wubble_probes_and_debuffs(
         &mut ballpark,
         &sde_opt,
-        &db_opt,
+        &mut tactical,
         1.0,
     );
     assert!(active_wubble_multipliers_for_ballpark(&ballpark).is_empty());
     assert!(ballpark.balls.contains_key(&probe_id));
 
     // Step another 1.5s: probe detonates, applies 0.70 velocity multiplier to victim within 15km, despawns probe ball
-    crate::services::tactical_modules::tactical_test_helpers::step_wubble_probes_and_debuffs_for_ctx(
-        &ctx,
+    step_wubble_probes_and_debuffs(
         &mut ballpark,
         &sde_opt,
-        &db_opt,
+        &mut tactical,
         1.5,
     );
     let mults = active_wubble_multipliers_for_ballpark(&ballpark);
@@ -197,11 +196,10 @@ fn wubble_probe_registration_detonation_debuff_application_and_expiry() {
     assert!(!ballpark.balls.contains_key(&probe_id));
 
     // Step 11.0s (> 10.0s debuff duration): debuff expires cleanly
-    crate::services::tactical_modules::tactical_test_helpers::step_wubble_probes_and_debuffs_for_ctx(
-        &ctx,
+    step_wubble_probes_and_debuffs(
         &mut ballpark,
         &sde_opt,
-        &db_opt,
+        &mut tactical,
         11.0,
     );
     assert!(active_wubble_multipliers_for_ballpark(&ballpark).is_empty());

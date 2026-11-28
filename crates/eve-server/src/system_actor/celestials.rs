@@ -5,6 +5,7 @@
 use super::{
     ActiveModuleCycle, ActiveNaniteRepair, AsteroidState, CharacterId,
     MiningExtractionResult, ProtectionBreakEvents, SystemCommand, TickBroadcast,
+    ACTOR_CMD_TIMEOUT,
 };
 use eve_db::lock_rank::{
     assert_no_locks_held, RankedMutex, RankedRwLock, RANK_ACTOR_STATE, RANK_BALLPARK, RANK_LEAF,
@@ -2208,6 +2209,107 @@ impl SystemHandle {
             c.ship_id == ship_id
                 && matches!(c.module_type_id, 28583 | 42890 | 58945 | 58950 | 62590 | 62591)
         })
+    }
+
+    pub async fn get_interdiction_launcher_last_fire(
+        &self,
+        module_id: i64,
+    ) -> Result<Option<crate::services::tactical_module_mechanics::LauncherFireStamp>, String> {
+        super::ball_ops::call_actor_result_with_deadline(
+            self,
+            "GetInterdictionLauncherLastFire",
+            ACTOR_CMD_TIMEOUT,
+            |reply| SystemCommand::GetInterdictionLauncherLastFire { module_id, reply },
+        )
+        .await
+    }
+
+    pub async fn record_interdiction_probe_launch(
+        &self,
+        module_id: i64,
+        stamp: crate::services::tactical_module_mechanics::LauncherFireStamp,
+        probe: crate::services::tactical_module_mechanics::ActiveInterdictionProbe,
+        pending_wubble: Option<crate::services::tactical_modules::PendingWubbleProbe>,
+    ) -> Result<(), String> {
+        super::ball_ops::call_actor_result_with_deadline(
+            self,
+            "RecordInterdictionProbeLaunch",
+            ACTOR_CMD_TIMEOUT,
+            move |reply| SystemCommand::RecordInterdictionProbeLaunch {
+                module_id,
+                stamp,
+                probe,
+                pending_wubble,
+                reply,
+            },
+        )
+        .await
+    }
+
+    pub async fn clear_tactical_runtime(&self) -> Result<(), String> {
+        super::ball_ops::call_actor_result_with_deadline(
+            self,
+            "ClearTacticalRuntime",
+            ACTOR_CMD_TIMEOUT,
+            |reply| SystemCommand::ClearTacticalRuntime { reply },
+        )
+        .await
+    }
+
+    pub fn clear_tactical_runtime_sync(&self) -> Result<(), String> {
+        super::ball_ops::dispatch_actor_sync_with_deadline(
+            self,
+            "ClearTacticalRuntime",
+            ACTOR_CMD_TIMEOUT,
+            (),
+            |(), reply| SystemCommand::ClearTacticalRuntime { reply },
+            |ctx, ()| {
+                ctx.actor_st.tactical.clear();
+                Ok(())
+            },
+        )
+    }
+
+    pub(crate) fn advance_sim_elapsed_secs_sync(&self, sim_s: f64) -> Result<(), String> {
+        super::ball_ops::dispatch_actor_sync_with_deadline(
+            self,
+            "AdvanceSimElapsedSecs",
+            ACTOR_CMD_TIMEOUT,
+            sim_s,
+            |sim_s, reply| SystemCommand::AdvanceSimElapsedSecs { sim_s, reply },
+            |ctx, sim_s| {
+                if sim_s.is_finite() && sim_s > ctx.actor_st.sim_elapsed_secs {
+                    ctx.actor_st.sim_elapsed_secs = sim_s;
+                }
+                Ok(())
+            },
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_active_wubble_debuff_sync(
+        &self,
+        ship_id: i64,
+        debuff: crate::services::tactical_modules::ActiveWubbleDebuff,
+    ) -> Result<(), String> {
+        super::ball_ops::dispatch_actor_sync_with_deadline(
+            self,
+            "InsertActiveWubbleDebuff",
+            ACTOR_CMD_TIMEOUT,
+            (ship_id, debuff),
+            |(ship_id, debuff), reply| SystemCommand::InsertActiveWubbleDebuff {
+                ship_id,
+                debuff,
+                reply,
+            },
+            |ctx, (ship_id, debuff)| {
+                ctx.actor_st
+                    .tactical
+                    .active_wubble_debuffs
+                    .insert(ship_id, debuff);
+                Ok(())
+            },
+        )
     }
 
     pub async fn record_incoming_armor_damage(

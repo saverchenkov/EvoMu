@@ -92,12 +92,10 @@ async fn test_system_registry_multi_system_sync_queries_tidi_and_hooks() {
     let sde = Arc::new(SdeRegistry::with_canonical_seed());
     let (notif_tx, _) = tokio::sync::broadcast::channel(16);
     let pending_notifs = Arc::new(eve_db::lock_rank::RankedRwLock::new(HashMap::new()));
-    let tactical = Arc::new(eve_db::lock_rank::RankedRwLock::new(Default::default()));
     let rng = Arc::new(crate::rng::MechanicRng::seeded(42));
 
     let reg = SystemRegistry::with_sde_and_db(sde, db)
         .with_notifications(pending_notifs, notif_tx)
-        .with_tactical_state(tactical)
         .with_mechanic_rng(rng);
 
     // Configure manual TiDi override = 0.5 for Jita before spawning

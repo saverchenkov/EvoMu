@@ -623,7 +623,7 @@ pub(in crate::system_actor) fn step_full_tick_in_ctx(
         active_module_cycles, pending_anchoring_disruptors, active_nanite_repairs, ship_rack_heat,
         rah_incoming_damage, base_scramble_strengths, base_core_strengths, asteroids,
         asteroid_templates, sde_opt, db_opt, mechanic_rng_opt, sim_elapsed_secs,
-        pending_cycle_actions, tactical_state, pending_notifications_opt, notify_tx_opt,
+        pending_cycle_actions, tactical, pending_notifications_opt, notify_tx_opt,
         ball_space_entry_epochs, fit_projections, weapon_cycle_start_modules, module_cooldowns,
         module_reload_sim_remaining, pending_missile_launches, pending_missile_deploy_fx,
         active_guided_missiles, next_missile_ball_id, warp_state, external_active_modules,
@@ -712,7 +712,7 @@ pub(in crate::system_actor) fn step_full_tick_in_ctx(
         active_nanite_repairs, ship_rack_heat, rah_incoming_damage, base_scramble_strengths,
         base_core_strengths, sde_opt, db_opt, ball_space_entry_epochs, fit_projections,
         weapon_cycle_start_modules, pending_missile_launches, mechanic_rng_opt,
-        tactical_state.as_ref(), pending_cycle_actions, *sim_elapsed_secs, dt, env.tidi,
+        tactical, pending_cycle_actions, *sim_elapsed_secs, dt, env.tidi,
         Some(module_reload_sim_remaining), deact_hook_guard.as_ref(), Some(&pending_destroyed),
         tick_snap_opt, virtual_item_deltas, virtual_crystal_dmg_deltas,
         Some((post_unlock_shadows, next_pu_seq)), post_unlock_ops,
@@ -754,7 +754,7 @@ pub(in crate::system_actor) fn step_full_tick_in_ctx(
     );
     for &(target_ball_id, _) in &destroyed {
         crate::services::tactical_module_mechanics::on_probe_ball_removed_in_actor(
-            bp, db_opt, tactical_state.as_ref(), target_ball_id,
+            bp, tactical, target_ball_id,
         );
         if let Some(db) = db_opt.as_ref() {
             crate::services::pve_special_sites_abyssal::on_abyssal_room_npc_destroyed_in_ballpark_collecting(

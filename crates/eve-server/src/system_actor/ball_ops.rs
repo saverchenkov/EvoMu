@@ -1014,8 +1014,7 @@ pub(in crate::system_actor) fn remove_ball_in_actor(
 ) -> Option<Ball> {
     crate::services::tactical_module_mechanics::on_probe_ball_removed_in_actor(
         ctx.ballpark,
-        &ctx.actor_st.db_opt,
-        ctx.actor_st.tactical_state.as_ref(),
+        &mut ctx.actor_st.tactical,
         ball_id,
     );
     clear_removed_ball_actor_state(ctx, ball_id, preserve_own_db);

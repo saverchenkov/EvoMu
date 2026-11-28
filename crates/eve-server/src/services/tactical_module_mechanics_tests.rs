@@ -309,9 +309,8 @@ async fn interdiction_probe_untargetable_check_and_ballpark_lifetime_despawn() {
     }
 
     // Track probe lifetime in Ballpark and verify expiration despawns ball & bubble
-    let db_opt = Some(Arc::clone(&ctx.db));
-    tactical_modules::tactical_test_helpers::insert_active_interdiction_probe(
-        &ctx,
+    let mut tactical = tactical_modules::TacticalSystemRuntime::default();
+    tactical.active_interdiction_probes.insert(
         probe_id,
         ActiveInterdictionProbe {
             probe_id,
@@ -338,18 +337,266 @@ async fn interdiction_probe_untargetable_check_and_ballpark_lifetime_despawn() {
         },
     );
     bp.add_warp_bubble(probe_id, DVec3::ZERO, 20_000.0);
-    tactical_modules::tactical_test_helpers::step_interdiction_probes_lifetime_for_ctx(
-        &ctx,
-        &mut bp,
-        &db_opt,
-        5.0,
-    );
+    step_interdiction_probes_lifetime(&mut bp, &mut tactical, 5.0);
     assert!(bp.balls.contains_key(&probe_id));
-    tactical_modules::tactical_test_helpers::step_interdiction_probes_lifetime_for_ctx(
-        &ctx,
-        &mut bp,
-        &db_opt,
-        6.0,
-    );
+    assert!(tactical.active_interdiction_probes.contains_key(&probe_id));
+    step_interdiction_probes_lifetime(&mut bp, &mut tactical, 6.0);
     assert!(!bp.balls.contains_key(&probe_id));
+    assert!(!tactical.active_interdiction_probes.contains_key(&probe_id));
+}
+
+#[tokio::test]
+async fn interdiction_launcher_cadence_probe_expiry_and_rewake_sim_clock_continuity() {
+    let null_sys = 30_004_759_u32;
+    let dictor_ship_tid = 22_456_u32;
+    let launcher_tid = 22_782_u32;
+    let disrupt_probe_tid = 22_778_u32;
+
+    let ctx = test_ctx_with_custom(|sde| {
+        sde.solar_systems.insert(
+            null_sys,
+            eve_sde::SolarSystem {
+                solar_system_id: null_sys,
+                region_id: 10_000_060,
+                constellation_id: 20_000_700,
+                name: "Delve Actor Test".into(),
+                security_status: -0.5,
+                radius: 1e12,
+                galactic_pos_ly: [0.0; 3],
+                planet_ids: vec![],
+                stations: vec![],
+                wormhole_class_id: None,
+            },
+        );
+        sde.types.insert(
+            dictor_ship_tid,
+            custom_inv_type(sde, dictor_ship_tid, 541, 6, 100.0, "Sabre", &[]),
+        );
+        sde.types.insert(
+            launcher_tid,
+            custom_inv_type(
+                sde,
+                launcher_tid,
+                589,
+                7,
+                15.0,
+                "Interdiction Sphere Launcher I",
+                &[(51, 5_000.0), (1795, 60_000.0)],
+            ),
+        );
+        let mut probe_t = custom_inv_type(
+            sde,
+            disrupt_probe_tid,
+            548,
+            8,
+            0.0,
+            "Warp Disrupt Probe",
+            &[(281, 10_000.0), (103, 20_000.0), (9, 800.0)],
+        );
+        probe_t.volume = 5.0;
+        sde.types.insert(disrupt_probe_tid, probe_t);
+    });
+    // Freeze wallclock so firing cadence is exercised strictly by actor `sim_elapsed_secs` advances.
+    ctx.set_clock(Arc::new(eve_db::VirtualServerClock::with_fixed_base(
+        1_800_000_000,
+    )));
+
+    let char_id = 90_000_001_i64;
+    let ship_id = 1_900_001_i64;
+    let mod_id = 1_900_002_i64;
+    let charge_id = 1_900_003_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = null_sys;
+            ch.active_ship_id = ship_id;
+        }
+        snap.items.insert(
+            ship_id,
+            InventoryItemRecord {
+                item_id: ship_id,
+                type_id: dictor_ship_tid,
+                owner_id: char_id,
+                location_id: null_sys as i64,
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            mod_id,
+            InventoryItemRecord {
+                item_id: mod_id,
+                type_id: launcher_tid,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            charge_id,
+            InventoryItemRecord {
+                item_id: charge_id,
+                type_id: disrupt_probe_tid,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 3,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+    });
+
+    let mod_type = ctx.sde.types.get(&launcher_tid).expect("launcher SDE").clone();
+    let fitted_mod = eve_dogma::FittedModule {
+        item_id: mod_id,
+        type_id: launcher_tid,
+        flag_id: InventoryFlag::HiSlot0 as u16,
+        state: eve_dogma::ModuleState::Online,
+        charge_type_id: Some(disrupt_probe_tid),
+        charge_quantity: 3,
+        damage_hp: 0.0,
+        max_hp: 40.0,
+        dynamic_attribute_overrides: HashMap::new(),
+    };
+
+    let sys = ctx.systems.get_or_spawn(null_sys);
+    sys.spawn_ball_with_meta(
+        Ball {
+            id: ship_id,
+            type_id: dictor_ship_tid,
+            position: DVec3::new(1_000.0, 0.0, 0.0),
+            velocity: DVec3::ZERO,
+            max_velocity: 300.0,
+            inertia: 1.0,
+            mass: 1_500_000.0,
+            radius: 60.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Stop,
+        },
+        CombatState::default(),
+        SlimItemMeta::default(),
+    )
+    .await
+    .expect("spawn interdictor");
+
+    // 1. First launch succeeds at sim_elapsed_secs = 0.0.
+    let res1 = activate_interdiction_sphere_launcher(
+        &ctx,
+        &sys,
+        null_sys,
+        char_id,
+        ship_id,
+        dictor_ship_tid,
+        mod_id,
+        &fitted_mod,
+        &mod_type,
+        "useMissiles",
+        None,
+    )
+    .await
+    .expect("first probe launch");
+    let probe1_id = res1
+        .dict_get("probeID")
+        .and_then(|v| v.as_i64())
+        .expect("probe1 id");
+    {
+        let view = sys.view();
+        assert!(view.balls.contains_key(&probe1_id));
+        assert!(view.tactical.active_interdiction_probes.contains_key(&probe1_id));
+        assert!(view.tactical.launcher_last_fire.contains_key(&mod_id));
+        assert!(view.warp_bubble_mgr.bubbles.contains_key(&probe1_id));
+    }
+
+    // 2. Step +2.0s (< 5.0s cadence): launch rejects with ModuleReactivationDelay while probe1 remains active.
+    sys.step_manual(2.0).await.expect("step 2s");
+    assert!((sys.sim_elapsed_secs() - 2.0).abs() < 1e-6);
+    let err = activate_interdiction_sphere_launcher(
+        &ctx,
+        &sys,
+        null_sys,
+        char_id,
+        ship_id,
+        dictor_ship_tid,
+        mod_id,
+        &fitted_mod,
+        &mod_type,
+        "useMissiles",
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, "ModuleReactivationDelay");
+    assert!(sys
+        .view()
+        .tactical
+        .active_interdiction_probes
+        .contains_key(&probe1_id));
+
+    // 3. Step +4.0s (total 6.0s >= 5.0s cadence): second launch succeeds cleanly.
+    sys.step_manual(4.0).await.expect("step 4s");
+    assert!((sys.sim_elapsed_secs() - 6.0).abs() < 1e-6);
+    let res2 = activate_interdiction_sphere_launcher(
+        &ctx,
+        &sys,
+        null_sys,
+        char_id,
+        ship_id,
+        dictor_ship_tid,
+        mod_id,
+        &fitted_mod,
+        &mod_type,
+        "useMissiles",
+        None,
+    )
+    .await
+    .expect("second probe launch after 6s sim advance");
+    let probe2_id = res2
+        .dict_get("probeID")
+        .and_then(|v| v.as_i64())
+        .expect("probe2 id");
+    assert_ne!(probe1_id, probe2_id);
+    {
+        let view = sys.view();
+        assert!(view.tactical.active_interdiction_probes.contains_key(&probe1_id));
+        assert!(view.tactical.active_interdiction_probes.contains_key(&probe2_id));
+        let stamp = view
+            .tactical
+            .launcher_last_fire
+            .get(&mod_id)
+            .expect("updated launcher stamp");
+        assert!((stamp.fired_sim_s - 6.0).abs() < 1e-6);
+    }
+
+    // 4. Step +5.0s (total 11.0s > 10.0s lifetime for probe1, 5.0s remaining for probe2):
+    //    probe1 expires and despawns its ball & warp bubble, while probe2 stays live.
+    sys.step_manual(5.0).await.expect("step 5s");
+    assert!((sys.sim_elapsed_secs() - 11.0).abs() < 1e-6);
+    {
+        let view = sys.view();
+        assert!(!view.balls.contains_key(&probe1_id));
+        assert!(!view.warp_bubble_mgr.bubbles.contains_key(&probe1_id));
+        assert!(!view.tactical.active_interdiction_probes.contains_key(&probe1_id));
+        assert!(view.balls.contains_key(&probe2_id));
+        assert!(view.warp_bubble_mgr.bubbles.contains_key(&probe2_id));
+        assert!(view.tactical.active_interdiction_probes.contains_key(&probe2_id));
+    }
+
+    // 5. Stop system actor and re-wake: sim_elapsed_secs continues cleanly from 11.0s while crash-lost tactical runtime resets.
+    drop(sys);
+    assert!(ctx.systems.stop_system(null_sys).await);
+    assert!((ctx.systems.persisted_system_sim_time_s(null_sys) - 11.0).abs() < 1e-6);
+
+    let sys_rewoken = ctx.systems.get_or_spawn(null_sys);
+    assert!((sys_rewoken.sim_elapsed_secs() - 11.0).abs() < 1e-6);
+    assert!((sys_rewoken.view().sim_elapsed_secs - 11.0).abs() < 1e-6);
+    assert!(sys_rewoken.view().tactical.is_empty());
+
+    sys_rewoken.step_manual(2.0).await.expect("step rewoken 2s");
+    assert!((sys_rewoken.sim_elapsed_secs() - 13.0).abs() < 1e-6);
+    assert!((ctx.systems.persisted_system_sim_time_s(null_sys) - 13.0).abs() < 1e-6);
 }

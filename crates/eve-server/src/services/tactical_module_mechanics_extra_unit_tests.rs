@@ -401,19 +401,40 @@ async fn activate_interdiction_sphere_launcher_guards_excess_return_auto_reload_
     assert!(is_untargetable_interdiction_probe(&ctx, &sys_null, wubble_pid).await);
     assert!(!is_untargetable_interdiction_probe(&ctx, &sys_null, 999_999_999).await);
 
+    assert!(sys_null
+        .view()
+        .tactical
+        .active_interdiction_probes
+        .contains_key(&wubble_pid));
+    let removed = sys_null
+        .remove_ball(wubble_pid)
+        .await
+        .expect("remove probe ball");
+    assert_eq!(removed.id, wubble_pid);
+    assert!(!sys_null
+        .view()
+        .tactical
+        .active_interdiction_probes
+        .contains_key(&wubble_pid));
+
     let mut bp = Ballpark::new(null_sys);
     bp.add_warp_bubble(wubble_pid, DVec3::ZERO, 15_000.0);
-    let db_opt = Some(Arc::clone(&ctx.db));
-    tactical_modules::tactical_test_helpers::on_probe_ball_removed_in_actor_for_ctx(
-        &ctx,
-        &mut bp,
-        &db_opt,
+    let mut local_tactical = tactical_modules::TacticalSystemRuntime::default();
+    local_tactical.active_interdiction_probes.insert(
         wubble_pid,
+        ActiveInterdictionProbe {
+            probe_id: wubble_pid,
+            probe_type_id: wubble_probe_tid,
+            solar_system_id: null_sys,
+            remaining_s: 30.0,
+            is_wubble: true,
+        },
     );
-    assert!(!tactical_modules::tactical_test_helpers::has_active_interdiction_probe(
-        &ctx,
-        wubble_pid,
-    ));
+    on_probe_ball_removed_in_actor(&mut bp, &mut local_tactical, wubble_pid);
+    assert!(!local_tactical
+        .active_interdiction_probes
+        .contains_key(&wubble_pid));
+    assert!(bp.warp_bubble_mgr.bubbles.is_empty());
 }
 
 #[test]

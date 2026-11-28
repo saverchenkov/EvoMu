@@ -482,7 +482,7 @@ async fn prevalidate_shipcaster_jump_and_proximity_cover_blocking_conditions() {
     assert!(prevalidate_shipcaster_jump(&ctx, cid, ship_id, sys_id).await.is_err());
     crate::router::session_transition::clear_session_change_timer(&ctx, cid);
 
-    // 5. Navigation lock (tactical_state.lance_caster_lock_until)
+    // 5. Navigation lock (combat_crimewatch_state.lance_caster_lock_until)
     set_lance_caster_lock_until(&ctx, ship_id, now + 60);
     assert!(prevalidate_shipcaster_jump(&ctx, cid, ship_id, sys_id).await.is_err());
     clear_lance_caster_lock(&ctx, ship_id);

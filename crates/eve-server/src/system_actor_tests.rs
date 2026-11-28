@@ -275,16 +275,12 @@ async fn system_registry_builders_sync_queries_hooks_and_nanite_refunds() {
     let pending_notifs = Arc::new(eve_db::lock_rank::RankedRwLock::new(
         std::collections::HashMap::new(),
     ));
-    let tactical = Arc::new(eve_db::lock_rank::RankedRwLock::new(
-        crate::services::tactical_modules::TacticalModulesState::default(),
-    ));
     let rng = Arc::new(crate::rng::MechanicRng::seeded(
         crate::rng::TEST_MODE_DEFAULT_SEED,
     ));
 
     let reg = SystemRegistry::with_sde_and_db(sde, db.clone())
         .with_notifications(pending_notifs, notify_tx)
-        .with_tactical_state(tactical)
         .with_mechanic_rng(rng);
 
     let default_reg = SystemRegistry::new();

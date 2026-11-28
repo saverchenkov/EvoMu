@@ -222,13 +222,31 @@ impl Drop for ActiveFuelReserveGuard {
     }
 }
 
-#[derive(Default)]
-pub struct TacticalModulesState {
-    pub pending_wubble_probes: Vec<(usize, PendingWubbleProbe)>,
-    pub active_wubble_debuffs: HashMap<(usize, i64), ActiveWubbleDebuff>,
-    pub active_interdiction_probes: HashMap<(usize, i64), super::tactical_module_mechanics::ActiveInterdictionProbe>,
-    pub launcher_last_fire: HashMap<(usize, i64), super::tactical_module_mechanics::LauncherFireStamp>,
-    pub system_sim_time_s: HashMap<(usize, u32), f64>,
+/// Per-system runtime state for launched interdiction and Stasis Webification probes plus
+/// launcher firing cadence stamps, owned directly inside [`crate::system_actor::SystemActorState`].
+#[derive(Debug, Clone, Default)]
+pub struct TacticalSystemRuntime {
+    pub pending_wubble_probes: Vec<PendingWubbleProbe>,
+    pub active_wubble_debuffs: HashMap<i64, ActiveWubbleDebuff>,
+    pub active_interdiction_probes:
+        HashMap<i64, super::tactical_module_mechanics::ActiveInterdictionProbe>,
+    pub launcher_last_fire: HashMap<i64, super::tactical_module_mechanics::LauncherFireStamp>,
+}
+
+impl TacticalSystemRuntime {
+    pub fn clear(&mut self) {
+        self.pending_wubble_probes.clear();
+        self.active_wubble_debuffs.clear();
+        self.active_interdiction_probes.clear();
+        self.launcher_last_fire.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pending_wubble_probes.is_empty()
+            && self.active_wubble_debuffs.is_empty()
+            && self.active_interdiction_probes.is_empty()
+            && self.launcher_last_fire.is_empty()
+    }
 }
 
 /// Returns `true` if `ship_id` has an active Clone Vat Bay cycle at `now_unix` recorded in `WorldStateSnapshot`.
@@ -712,14 +730,7 @@ pub fn apply_tactical_module_ship_attributes(ctx: &ServerContext, ship_id: i64, 
         }
     }
 
-    let db_key = db_key_of(ctx);
-    let ptr_key = db_ptr_key(&ctx.db);
-    let st_guard = ctx.tactical_state.read().unwrap_or_else(|e| e.into_inner());
-    if let Some(debuff) = st_guard
-        .active_wubble_debuffs
-        .get(&(db_key, ship_id))
-        .or_else(|| st_guard.active_wubble_debuffs.get(&(ptr_key, ship_id)))
-    {
+    if let Some(debuff) = ctx.systems.active_wubble_debuff_for_ship(ship_id) {
         if debuff.remaining_s > 0.0 {
             if let Some(v) = attrs.get_mut(&37) {
                 *v *= debuff.velocity_multiplier;
@@ -1472,14 +1483,6 @@ pub mod tactical_test_helpers {
         Db,
     }
 
-    #[cfg(test)]
-    fn scope_key(ctx: &ServerContext, scope: TacticalKeyScope) -> usize {
-        match scope {
-            TacticalKeyScope::Instance => ctx.instance_id as usize,
-            TacticalKeyScope::Db => db_key_of(ctx),
-        }
-    }
-
     /// Returns `true` when two contexts have distinct database identity keys (`db_ptr_key`).
     #[cfg(test)]
     pub(crate) fn ctx_db_keys_differ(a: &ServerContext, b: &ServerContext) -> bool {
@@ -1606,38 +1609,6 @@ pub mod tactical_test_helpers {
                 .get(&ship_id)
                 .copied()
         })
-    }
-
-    /// Sets the simulation time for `sys_id` under `scope`.
-    #[cfg(test)]
-    pub(crate) fn set_system_sim_time_for_scope(
-        ctx: &ServerContext,
-        scope: TacticalKeyScope,
-        sys_id: u32,
-        sim_time_s: f64,
-    ) {
-        let key = scope_key(ctx, scope);
-        ctx.tactical_state
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .system_sim_time_s
-            .insert((key, sys_id), sim_time_s);
-    }
-
-    /// Returns the stored simulation time for `sys_id` under `scope`.
-    #[cfg(test)]
-    pub(crate) fn get_system_sim_time_for_scope(
-        ctx: &ServerContext,
-        scope: TacticalKeyScope,
-        sys_id: u32,
-    ) -> Option<f64> {
-        let key = scope_key(ctx, scope);
-        ctx.tactical_state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .system_sim_time_s
-            .get(&(key, sys_id))
-            .copied()
     }
 
     /// Replaces the projected remote assistance list for `ship_id`.
@@ -1768,98 +1739,26 @@ pub mod tactical_test_helpers {
         ship_id: i64,
         debuff: ActiveWubbleDebuff,
     ) {
-        let db_key = db_key_of(ctx);
-        ctx.tactical_state
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .active_wubble_debuffs
-            .insert((db_key, ship_id), debuff);
+        let handle = ctx.systems.find_ship_live_handle(ship_id).unwrap_or_else(|| {
+            let sys_id = ctx
+                .resolve_ship_system_opt(ship_id)
+                .or_else(|| {
+                    ctx.db.with_snapshot(|snap| {
+                        snap.items.get(&ship_id).and_then(|it| {
+                            snap.characters
+                                .get(&it.owner_id)
+                                .map(|c| c.solar_system_id)
+                                .filter(|&sid| sid > 0)
+                        })
+                    })
+                })
+                .unwrap_or(30_000_142);
+            ctx.systems.get_or_spawn(sys_id)
+        });
+        let _ = handle.insert_active_wubble_debuff_sync(ship_id, debuff);
     }
 
-    /// Returns the probe IDs of all pending Stasis Webification Probes tracked for `ctx`.
-    #[cfg(test)]
-    pub(crate) fn pending_wubble_probe_ids(ctx: &ServerContext) -> Vec<i64> {
-        let db_key = db_key_of(ctx);
-        ctx.tactical_state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .pending_wubble_probes
-            .iter()
-            .filter_map(|(k, p)| (*k == db_key).then_some(p.probe_id))
-            .collect()
-    }
-
-    /// Steps pending wubble probes and debuffs in `ballpark` using `ctx` tactical state.
-    #[cfg(test)]
-    pub(crate) fn step_wubble_probes_and_debuffs_for_ctx(
-        ctx: &ServerContext,
-        ballpark: &mut eve_destiny::Ballpark,
-        sde_opt: &Option<Arc<eve_sde::SdeRegistry>>,
-        db_opt: &Option<Arc<eve_db::WorldRepository>>,
-        dt: f64,
-    ) {
-        step_wubble_probes_and_debuffs(ballpark, sde_opt, db_opt, &ctx.tactical_state, dt);
-    }
-
-    /// Inserts an active interdiction probe record for `probe_id`.
-    #[cfg(test)]
-    pub(crate) fn insert_active_interdiction_probe(
-        ctx: &ServerContext,
-        probe_id: i64,
-        probe: crate::services::tactical_module_mechanics::ActiveInterdictionProbe,
-    ) {
-        let db_key = db_key_of(ctx);
-        ctx.tactical_state
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .active_interdiction_probes
-            .insert((db_key, probe_id), probe);
-    }
-
-    /// Returns `true` if `probe_id` is tracked as an active interdiction probe.
-    #[cfg(test)]
-    pub(crate) fn has_active_interdiction_probe(ctx: &ServerContext, probe_id: i64) -> bool {
-        let db_key = db_key_of(ctx);
-        ctx.tactical_state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .active_interdiction_probes
-            .contains_key(&(db_key, probe_id))
-    }
-
-    /// Cleans up warp bubble and probe tracking in `ballpark` using `ctx` tactical state.
-    #[cfg(test)]
-    pub(crate) fn on_probe_ball_removed_in_actor_for_ctx(
-        ctx: &ServerContext,
-        ballpark: &mut eve_destiny::Ballpark,
-        db_opt: &Option<Arc<eve_db::WorldRepository>>,
-        probe_id: eve_destiny::BallId,
-    ) {
-        crate::services::tactical_module_mechanics::on_probe_ball_removed_in_actor(
-            ballpark,
-            db_opt,
-            &ctx.tactical_state,
-            probe_id,
-        );
-    }
-
-    /// Advances interdiction probe lifetimes in `ballpark` using `ctx` tactical state.
-    #[cfg(test)]
-    pub(crate) fn step_interdiction_probes_lifetime_for_ctx(
-        ctx: &ServerContext,
-        ballpark: &mut eve_destiny::Ballpark,
-        db_opt: &Option<Arc<eve_db::WorldRepository>>,
-        dt: f64,
-    ) {
-        crate::services::tactical_module_mechanics::step_interdiction_probes_lifetime(
-            ballpark,
-            db_opt,
-            &ctx.tactical_state,
-            dt,
-        );
-    }
-
-    /// Executes Disruptive Lance warmup beam damage in `ballpark` using `ctx` tactical state.
+    /// Executes Disruptive Lance warmup beam damage in `ballpark`.
     #[cfg(test)]
     pub(crate) fn fire_lance_warmup_in_ballpark_for_ctx(
         ctx: &ServerContext,
@@ -1870,12 +1769,12 @@ pub mod tactical_test_helpers {
         pending_cycle_actions: &mut Vec<crate::system_actor::PendingCycleAction>,
         destroyed_balls: &mut Vec<(i64, Option<i64>)>,
     ) {
+        let _ = ctx;
         fire_lance_warmup_in_ballpark(
             ballpark,
             cycle,
             sde_opt,
             db_opt,
-            &ctx.tactical_state,
             pending_cycle_actions,
             destroyed_balls,
         );
