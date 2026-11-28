@@ -1418,9 +1418,10 @@ fn count_notify_registry_pyrep_fields(src: &str) -> (usize, usize) {
 
 #[test]
 fn notify_registry_pyrep_field_count_respects_monotonic_ratchet() {
-    // Track 7b monotonic tightening: eliminated `arg1: PyRep` and `optional: arg2: Option<PyRep>`
-    // on `OnTradeOffer`/`OnTradeMoneyOffer` (191 PyRep + 22 Option<PyRep> = 213 <= 217 <= 237).
-    const PYREP_FIELD_BASELINE: usize = 213;
+    // Track 7e monotonic tightening: `OnWarpFinished` drops `x_or_type_id: PyRep` (-1) while
+    // `OnItemChange` moves `location: Option<PyRep>` -> `location: PyRep` (net 0)
+    // (192 PyRep + 20 Option<PyRep> = 212 <= 213 <= 237).
+    const PYREP_FIELD_BASELINE: usize = 212;
     const _: () = assert!(PYREP_FIELD_BASELINE <= 237);
 
     let src = include_str!("notify_registry.rs");

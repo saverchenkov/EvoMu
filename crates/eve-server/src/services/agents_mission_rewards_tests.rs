@@ -264,11 +264,12 @@ fn mint_and_notify_distinguish_ships_stacks_missing_rewards_and_unknown_sde_type
     assert_eq!(notes.len(), 4);
     for note in &item_changes {
         assert_eq!(note.id_type, "charid");
-        assert_eq!(note.args.len(), 2);
+        assert_eq!(note.args.len(), 3);
         assert_eq!(
             note.args[1],
             PyRep::Dict(vec![(PyRep::Integer(3), PyRep::Integer(0))])
         );
+        assert_eq!(note.args[2], PyRep::None);
     }
 
     let kv_stack = extract_item_fields(&item_changes[0].args[0]);

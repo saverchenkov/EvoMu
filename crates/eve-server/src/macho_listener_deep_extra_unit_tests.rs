@@ -930,58 +930,6 @@ async fn wire_invbroker_capacity_overflow_returns_typed_user_error_with_volume_a
     assert!((avail - 5000.0).abs() < 1e-6, "available={avail}");
 }
 
-#[test]
-fn on_item_change_and_multiple_item_change_resolve_sde_and_singleton_qty() {
-    let ctx = ServerContext::new();
-    let ship_type = ctx.sde.types.get(&587).expect("Rifter 587 in SDE");
-    let kv = PyRep::keyval([
-        ("itemID", PyRep::Integer(700_001)),
-        ("typeID", PyRep::Integer(587)),
-        ("ownerID", PyRep::Integer(90_000_001)),
-        ("locationID", PyRep::Integer(60_003_760)),
-        ("flag", PyRep::Integer(4)),
-        ("quantity", PyRep::Integer(1)),
-        ("singleton", PyRep::Bool(true)),
-    ]);
-
-    let single = crate::router::client_compat::normalize_macho_notification_with_sde(
-        "OnItemChange",
-        vec![kv.clone(), PyRep::Dict(Vec::new())],
-        Some(&ctx.sde),
-    );
-    assert_eq!(single.len(), 3);
-    assert_eq!(single[2], PyRep::None);
-    let PyRep::DBRow { columns, .. } = &single[0] else {
-        panic!("expected DBRow from OnItemChange");
-    };
-    let col = |cols: &[(String, PyRep)], name: &str| -> Option<i64> {
-        cols.iter().find(|(k, _)| k == name).and_then(|(_, v)| v.as_i64())
-    };
-    assert_eq!(col(columns, "itemID"), Some(700_001));
-    assert_eq!(col(columns, "typeID"), Some(587));
-    assert_eq!(col(columns, "ownerID"), Some(90_000_001));
-    assert_eq!(col(columns, "locationID"), Some(60_003_760));
-    assert_eq!(col(columns, "flagID"), Some(4));
-    assert_eq!(col(columns, "quantity"), Some(-1));
-    assert_eq!(col(columns, "groupID"), Some(i64::from(ship_type.group_id)));
-    assert_eq!(col(columns, "categoryID"), Some(i64::from(ship_type.category_id)));
-
-    let multi = crate::router::client_compat::normalize_macho_notification_with_sde(
-        "OnMultipleItemChange",
-        vec![PyRep::List(vec![kv]), PyRep::Dict(Vec::new())],
-        Some(&ctx.sde),
-    );
-    let PyRep::List(rows) = &multi[0] else {
-        panic!("expected List in OnMultipleItemChange");
-    };
-    let PyRep::DBRow { columns: m_cols, .. } = &rows[0] else {
-        panic!("expected DBRow element in OnMultipleItemChange");
-    };
-    assert_eq!(col(m_cols, "quantity"), Some(-1));
-    assert_eq!(col(m_cols, "groupID"), Some(i64::from(ship_type.group_id)));
-    assert_eq!(col(m_cols, "categoryID"), Some(i64::from(ship_type.category_id)));
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn market_max_open_orders_maps_to_v24_market_exceeded_order_count_user_error_713() {
     let ctx = Arc::new(ServerContext::new());

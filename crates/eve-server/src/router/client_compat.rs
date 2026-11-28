@@ -1,81 +1,4 @@
-use std::collections::HashMap;
-use eve_proto::{BridgeRpcError, DBRowDescriptor, PyRep};
-
-fn kv_int(entries: &HashMap<String, PyRep>, key: &str, default: i64) -> i64 {
-    match entries.get(key) {
-        Some(PyRep::Integer(v)) => *v,
-        Some(PyRep::Real(v)) => *v as i64,
-        Some(PyRep::Bool(v)) => i64::from(*v),
-        _ => default,
-    }
-}
-
-fn kv_str(entries: &HashMap<String, PyRep>, key: &str) -> String {
-    match entries.get(key) {
-        Some(PyRep::String(s)) => s.clone(),
-        _ => String::new(),
-    }
-}
-
-fn inv_keyval_to_dbrow_with_sde(rep: PyRep, sde: Option<&eve_sde::SdeRegistry>) -> PyRep {
-    let PyRep::KeyVal(entries) = rep else {
-        return rep;
-    };
-    let type_id = kv_int(&entries, "typeID", 0);
-    let sde_type = u32::try_from(type_id)
-        .ok()
-        .and_then(|tid| sde.and_then(|s| s.types.get(&tid)));
-    let raw_group = kv_int(&entries, "groupID", 0);
-    let raw_cat = kv_int(&entries, "categoryID", 0);
-    let group_id = if raw_group > 0 {
-        raw_group
-    } else {
-        sde_type.map(|t| i64::from(t.group_id)).unwrap_or(0)
-    };
-    let category_id = if raw_cat > 0 {
-        raw_cat
-    } else {
-        sde_type.map(|t| i64::from(t.category_id)).unwrap_or(0)
-    };
-    let flag_id = if entries.contains_key("flagID") {
-        kv_int(&entries, "flagID", 0)
-    } else {
-        kv_int(&entries, "flag", 0)
-    };
-    let singleton = matches!(entries.get("singleton"), Some(PyRep::Bool(true)))
-        || matches!(entries.get("singleton"), Some(PyRep::Integer(n)) if *n != 0);
-    let raw_qty = if entries.contains_key("quantity") {
-        kv_int(&entries, "quantity", 0)
-    } else {
-        kv_int(&entries, "stacksize", 0)
-    };
-    let quantity = if singleton && raw_qty >= 0 { -1 } else { raw_qty };
-    let cells = vec![
-        PyRep::Integer(kv_int(&entries, "itemID", 0)),
-        PyRep::Integer(type_id),
-        PyRep::Integer(kv_int(&entries, "ownerID", 0)),
-        PyRep::Integer(kv_int(&entries, "locationID", 0)),
-        PyRep::Integer(flag_id),
-        PyRep::Integer(quantity),
-        PyRep::Integer(group_id),
-        PyRep::Integer(category_id),
-        entries
-            .get("customInfo")
-            .cloned()
-            .unwrap_or_else(|| PyRep::String(kv_str(&entries, "customInfo"))),
-    ];
-    DBRowDescriptor::inv_item_header().build_dbrow(cells)
-}
-
-fn ensure_anomaly_dungeon_id(rep: PyRep) -> PyRep {
-    let PyRep::KeyVal(mut entries) = rep else {
-        return rep;
-    };
-    if matches!(entries.get("dungeonID"), None | Some(PyRep::None)) {
-        entries.insert("dungeonID".to_string(), PyRep::Integer(1001));
-    }
-    PyRep::KeyVal(entries)
-}
+use eve_proto::{BridgeRpcError, PyRep};
 
 pub(crate) fn keyval_to_dict_recursive(rep: PyRep) -> PyRep {
     match rep {
@@ -464,12 +387,6 @@ pub fn normalize_macho_notification_with_sde(
             }
             args
         }
-        "OnRemoteMessage" => {
-            if args.len() == 2 {
-                args.push(PyRep::None);
-            }
-            args
-        }
         "OnTarget" => {
             if args.len() == 2 {
                 let (what, tid) = match (&args[0], &args[1]) {
@@ -488,14 +405,6 @@ pub fn normalize_macho_notification_with_sde(
                     (w, id) => (w.clone(), id.clone()),
                 };
                 vec![what, tid, PyRep::None]
-            } else {
-                args
-            }
-        }
-        "OnWarpFinished" => {
-            if args.len() > 2 {
-                let first = args.into_iter().next().unwrap_or(PyRep::Integer(0));
-                vec![first, PyRep::Integer(0)]
             } else {
                 args
             }
@@ -548,32 +457,6 @@ pub fn normalize_macho_notification_with_sde(
             }
             args
         }
-        "OnItemChange" => {
-            if let Some(first) = args.first_mut() {
-                let old = std::mem::replace(first, PyRep::None);
-                *first = inv_keyval_to_dbrow_with_sde(old, sde);
-            }
-            if args.len() == 2 {
-                args.push(PyRep::None);
-            }
-            args
-        }
-        "OnMultipleItemChange" => {
-            if let Some(PyRep::List(items)) = args.first_mut() {
-                for entry in items.iter_mut() {
-                    if let PyRep::Tuple(pair) = entry {
-                        if let Some(first) = pair.first_mut() {
-                            let old = std::mem::replace(first, PyRep::None);
-                            *first = inv_keyval_to_dbrow_with_sde(old, sde);
-                        }
-                    } else {
-                        let old = std::mem::replace(entry, PyRep::None);
-                        *entry = inv_keyval_to_dbrow_with_sde(old, sde);
-                    }
-                }
-            }
-            args
-        }
         "OnSystemScanStarted" => {
             if let Some(PyRep::List(probe_ids)) = args.get_mut(2) {
                 let dict = probe_ids
@@ -597,16 +480,6 @@ pub fn normalize_macho_notification_with_sde(
                     })
                     .collect();
                 args[2] = PyRep::Dict(dict);
-            }
-            args
-        }
-        "OnSignalTrackerAnomalyUpdate" => {
-            if let Some(PyRep::Dict(entries)) = args.get_mut(1) {
-                let updated = std::mem::take(entries)
-                    .into_iter()
-                    .map(|(k, v)| (k, ensure_anomaly_dungeon_id(v)))
-                    .collect();
-                *entries = updated;
             }
             args
         }

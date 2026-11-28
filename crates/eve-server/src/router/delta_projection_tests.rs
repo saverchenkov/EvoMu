@@ -120,7 +120,8 @@ fn item_insert_move_quantity_singleton_and_delete_converge_shadow_client() {
     ));
     let item_notifs: Vec<_> = n1.iter().filter(|n| n.event == "OnItemChange").collect();
     assert_eq!(item_notifs.len(), 1);
-    assert_eq!(item_notifs[0].args.len(), 2);
+    assert_eq!(item_notifs[0].args.len(), 3);
+    assert_eq!(item_notifs[0].args[2], PyRep::None);
     assert_eq!(
         item_notifs[0].args[1],
         PyRep::Dict(vec![(PyRep::Integer(3), PyRep::Integer(0))]),
@@ -150,7 +151,8 @@ fn item_insert_move_quantity_singleton_and_delete_converge_shadow_client() {
         .iter()
         .find(|n| n.event == "OnItemChange")
         .expect("move/qty mutation must emit OnItemChange");
-    assert_eq!(n2_item.args.len(), 2);
+    assert_eq!(n2_item.args.len(), 3);
+    assert_eq!(n2_item.args[2], PyRep::None);
     let PyRep::Dict(ref delta_dict) = n2_item.args[1] else {
         panic!("expected OnItemChange delta dict");
     };
@@ -182,7 +184,8 @@ fn item_insert_move_quantity_singleton_and_delete_converge_shadow_client() {
         .iter()
         .find(|n| n.event == "OnItemChange")
         .expect("item deletion must emit tombstone OnItemChange");
-    assert_eq!(n3_item.args.len(), 2);
+    assert_eq!(n3_item.args.len(), 3);
+    assert_eq!(n3_item.args[2], PyRep::None);
     assert_eq!(
         n3_item.args[0].dbrow_get("locationID"),
         Some(&PyRep::Integer(6))
@@ -930,13 +933,15 @@ fn recipient_resolution_filters_offline_sessions_and_materializes_macho_packets(
                     PyRep::String(String::new()),
                 ]),
                 PyRep::Dict(vec![(PyRep::Integer(3), PyRep::Integer(0))]),
+                PyRep::None,
             ],
         }],
         unix_to_filetime(1_700_000_000),
         || db.next_notification_seq_id(),
     );
     assert_eq!(item_pending.len(), 1);
-    assert_eq!(item_pending[0].args.len(), 2);
+    assert_eq!(item_pending[0].args.len(), 3);
+    assert_eq!(item_pending[0].args[2], PyRep::None);
 
     // Passing explicit online set covering both p1 and p2 resolves both, sorted & deduplicated.
     let both_online = BTreeSet::from([p1, p2]);
@@ -1517,8 +1522,8 @@ fn push_item_diffs_tx_effects_notifies_both_targets_on_owner_and_corp_hangar_tra
             .notifications
             .iter()
             .filter(|n| n.event == "OnItemChange")
-            .all(|n| n.args.len() == 2),
-        "push_item_diffs_tx_effects OnItemChange must emit 2 positional args"
+            .all(|n| n.args.len() == 3 && n.args[2] == PyRep::None),
+        "push_item_diffs_tx_effects OnItemChange must emit 3 positional args"
     );
 
     let bp_targets: BTreeSet<i64> = effects
