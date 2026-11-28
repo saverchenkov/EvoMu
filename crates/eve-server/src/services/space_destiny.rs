@@ -925,9 +925,7 @@ async fn handle_update_state_request_inner(
                 crate::router::NotificationTarget::Character(char_id),
                 OnWarpFinished {
                     item_id: ship_id,
-                    x_or_type_id: PyRep::Real(ship_ball.position.x),
-                    y: Some(ship_ball.position.y),
-                    z: Some(ship_ball.position.z),
+                    type_id: i64::from(ship_ball.type_id),
                 },
             );
             crate::services::pve_dungeon_runtime::on_warp_landed_at_dungeon_pocket_if_present(

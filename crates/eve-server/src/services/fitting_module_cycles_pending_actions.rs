@@ -821,14 +821,14 @@ fn handle_no_charges_deactivated_action(
             crate::router::NotificationTarget::Character(char_id),
             crate::router::notify_registry::OnRemoteMessage {
                 msg_id: "NoCharges".into(),
-                dict: Some(PyRep::Dict(vec![(
+                dict: PyRep::Dict(vec![(
                     PyRep::String("type".into()),
                     PyRep::Tuple(vec![
                         PyRep::Integer(4),
                         PyRep::Integer(i64::from(module_type_id)),
                     ]),
-                )])),
-                kw: None,
+                )]),
+                kw: PyRep::None,
             },
         );
     }

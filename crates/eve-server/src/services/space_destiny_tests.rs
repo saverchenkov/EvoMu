@@ -950,7 +950,11 @@ async fn update_state_request_respects_warp_provenance_and_clears_landed_or_canc
     .unwrap()
     .unwrap();
     let fin_notes = ctx.drain_notifications_for_char(9422);
-    assert!(fin_notes.iter().any(|n| n.event == "OnWarpFinished"));
+    let warp_fin = fin_notes
+        .iter()
+        .find(|n| n.event == "OnWarpFinished")
+        .expect("OnWarpFinished must be delivered on landing");
+    assert_eq!(warp_fin.args, vec![PyRep::Integer(88702), PyRep::Integer(588)]);
     assert!(!sys_h.is_pending_warp_finished(88702));
 
     handle(

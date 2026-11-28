@@ -515,16 +515,17 @@ async fn notify_mining_probes_scanners_and_space_emission() {
     assert_eq!(find_notif(&drain_all(&ctx, &mut sess_a, PILOT_A), "OnWormholeJumpCancel"), &[]);
     assert!(ctx.db.with_snapshot(|s| s.characters.contains_key(&PILOT_A)));
 
-    // 13. OnRemoteMessage (2-arg) via GM /heal slash command
+    // 13. OnRemoteMessage (3-arg) via GM /heal slash command
     sess_a.role = eve_machonet::service_roles::ROLE_GM_DEFAULT;
     rpc(&ctx, &mut sess_a, "slash", "SlashCmd", &[PyRep::String("/heal".into())])
         .await
         .expect("GM /heal");
     let heal_notifs = drain_all(&ctx, &mut sess_a, PILOT_A);
     let remote_args = find_notif(&heal_notifs, "OnRemoteMessage");
-    assert_eq!(remote_args.len(), 2);
+    assert_eq!(remote_args.len(), 3);
     assert_eq!(remote_args[0], PyRep::String("CustomNotify".into()));
     assert!(remote_args[1].dict_get("notify").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty()));
+    assert_eq!(remote_args[2], PyRep::None);
 }
 
 // parity: notify:OnMoonScanComplete, notify:OnNewMoonProbe, notify:OnRemoveMoonProbe

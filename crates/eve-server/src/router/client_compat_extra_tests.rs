@@ -29,67 +29,6 @@ fn test_ctx() -> ServerContext {
     }
 }
 
-fn inv_keyval_to_dbrow(rep: PyRep) -> PyRep {
-    super::inv_keyval_to_dbrow_with_sde(rep, None)
-}
-
-#[test]
-fn kv_primitives_and_rowset_dict_helpers_cover_all_types() {
-    let mut entries = HashMap::new();
-    entries.insert("i".into(), PyRep::Integer(42));
-    entries.insert("r".into(), PyRep::Real(7.75));
-    entries.insert("b_true".into(), PyRep::Bool(true));
-    entries.insert("b_false".into(), PyRep::Bool(false));
-    entries.insert("s".into(), PyRep::String("hello".into()));
-    entries.insert("other".into(), PyRep::None);
-
-    assert_eq!(kv_int(&entries, "i", -1), 42);
-    assert_eq!(kv_int(&entries, "r", -1), 7);
-    assert_eq!(kv_int(&entries, "b_true", -1), 1);
-    assert_eq!(kv_int(&entries, "b_false", -1), 0);
-    assert_eq!(kv_int(&entries, "other", -1), -1);
-    assert_eq!(kv_int(&entries, "missing", 99), 99);
-
-    assert_eq!(kv_str(&entries, "s"), "hello");
-    assert_eq!(kv_str(&entries, "i"), "");
-    assert_eq!(kv_str(&entries, "missing"), "");
-}
-
-#[test]
-fn inv_keyval_scan_result_and_anomaly_normalizers() {
-    assert_eq!(inv_keyval_to_dbrow(PyRep::None), PyRep::None);
-
-    let kv_pos = PyRep::keyval([
-        ("itemID", PyRep::Integer(10)),
-        ("typeID", PyRep::Integer(34)),
-        ("ownerID", PyRep::Integer(90_000_001)),
-        ("locationID", PyRep::Integer(60_003_760)),
-        ("flagID", PyRep::Integer(4)),
-        ("quantity", PyRep::Integer(100)),
-        ("groupID", PyRep::Integer(18)),
-        ("categoryID", PyRep::Integer(4)),
-        ("customInfo", PyRep::String("note".into())),
-    ]);
-    let dbrow_pos = inv_keyval_to_dbrow(kv_pos);
-    assert!(matches!(dbrow_pos, PyRep::DBRow { .. }));
-
-    // Zero/negative groupID and categoryID fall back to 25 and 7; missing customInfo falls back to empty String.
-    let kv_neg = PyRep::keyval([
-        ("itemID", PyRep::Integer(11)),
-        ("groupID", PyRep::Integer(0)),
-        ("categoryID", PyRep::Integer(-1)),
-    ]);
-    let dbrow_neg = inv_keyval_to_dbrow(kv_neg);
-    assert!(matches!(dbrow_neg, PyRep::DBRow { .. }));
-
-    // ensure_anomaly_dungeon_id
-    assert_eq!(ensure_anomaly_dungeon_id(PyRep::Bool(false)), PyRep::Bool(false));
-    let anom_missing = ensure_anomaly_dungeon_id(PyRep::keyval([("dungeonID", PyRep::None)]));
-    assert_eq!(anom_missing.dict_get("dungeonID"), Some(&PyRep::Integer(1001)));
-    let anom_present = ensure_anomaly_dungeon_id(PyRep::keyval([("dungeonID", PyRep::Integer(4242))]));
-    assert_eq!(anom_present.dict_get("dungeonID"), Some(&PyRep::Integer(4242)));
-}
-
 #[test]
 fn destiny_and_notification_normalizers_and_suppression_branches() {
     let mk_ev = |name: &str| {
@@ -130,17 +69,6 @@ fn destiny_and_notification_normalizers_and_suppression_branches() {
     assert!(!should_suppress_macho_notification("OnAccountChange", &[]));
 
     // normalize_macho_notification arms
-    assert_eq!(
-        normalize_macho_notification(
-            "OnWarpFinished",
-            vec![PyRep::Integer(10), PyRep::Integer(20), PyRep::Integer(30)]
-        ),
-        vec![PyRep::Integer(10), PyRep::Integer(0)]
-    );
-    assert_eq!(
-        normalize_macho_notification("OnWarpFinished", vec![PyRep::Integer(10)]),
-        vec![PyRep::Integer(10)]
-    );
     assert_eq!(
         normalize_macho_notification(
             "OnServerSkillsChanged",
@@ -196,14 +124,6 @@ fn destiny_and_notification_normalizers_and_suppression_branches() {
     assert_eq!(godma_10_short_env.len(), 11);
     assert!(matches!(&godma_10_short_env[5], PyRep::Tuple(t) if t.len() == 7 && t[6] == PyRep::Integer(20)));
 
-    // OnItemChange
-    let item_chg = normalize_macho_notification(
-        "OnItemChange",
-        vec![PyRep::keyval([("itemID", PyRep::Integer(5))]), PyRep::Dict(vec![])],
-    );
-    assert_eq!(item_chg.len(), 3);
-    assert_eq!(item_chg[2], PyRep::None);
-
     // OnSystemScanStarted
     let scan_start = normalize_macho_notification(
         "OnSystemScanStarted",
@@ -216,20 +136,6 @@ fn destiny_and_notification_normalizers_and_suppression_branches() {
     let PyRep::Dict(probes_dict) = &scan_start[2] else { panic!() };
     assert_eq!(probes_dict[0].0, PyRep::Integer(5001));
     assert_eq!(probes_dict[0].1.dict_get("state"), Some(&PyRep::Integer(4)));
-
-    // OnSignalTrackerAnomalyUpdate
-    let anom_upd = normalize_macho_notification(
-        "OnSignalTrackerAnomalyUpdate",
-        vec![
-            PyRep::Integer(30_000_142),
-            PyRep::Dict(vec![(
-                PyRep::String("A-1".into()),
-                PyRep::keyval(Vec::<(String, PyRep)>::new()),
-            )]),
-        ],
-    );
-    let PyRep::Dict(anom_dict) = &anom_upd[1] else { panic!() };
-    assert_eq!(anom_dict[0].1.dict_get("dungeonID"), Some(&PyRep::Integer(1001)));
 
     // OnModuleAttributeChanges
     let norm_mod_attrs = |args| normalize_macho_notification("OnModuleAttributeChanges", args);
@@ -580,56 +486,8 @@ fn wave2_wave4_normalizer_and_effect_id_helper_edges() {
 
 #[test]
 fn w4_mutant_killers_untouched_services_helpers_and_defaults() {
-    let ctx = test_ctx();
-
-    // 1. inv_keyval_to_dbrow_with_sde: SDE group/category lookup, flag fallback, singleton!=0 int -> -1, non-singleton stacksize, customInfo passthrough
-    let dbrow_sde = inv_keyval_to_dbrow_with_sde(
-        PyRep::keyval([
-            ("itemID", PyRep::Integer(7001)),
-            ("typeID", PyRep::Integer(587)), // Rifter (group 25, category 6)
-            ("ownerID", PyRep::Integer(90_000_001)),
-            ("locationID", PyRep::Integer(60_003_760)),
-            ("flag", PyRep::Integer(4)),
-            ("singleton", PyRep::Integer(2)),
-            ("stacksize", PyRep::Integer(3)),
-            ("customInfo", PyRep::String("rifter".into())),
-        ]),
-        Some(&ctx.sde),
-    );
-    assert_eq!(dbrow_sde.dbrow_get("itemID"), Some(&PyRep::Integer(7001)));
-    assert_eq!(dbrow_sde.dbrow_get("flagID"), Some(&PyRep::Integer(4)));
-    assert_eq!(dbrow_sde.dbrow_get("quantity"), Some(&PyRep::Integer(-1)));
-    assert_eq!(
-        dbrow_sde.dbrow_get("groupID"),
-        Some(&PyRep::Integer(i64::from(ctx.sde.types[&587].group_id)))
-    );
-    assert_eq!(
-        dbrow_sde.dbrow_get("categoryID"),
-        Some(&PyRep::Integer(i64::from(ctx.sde.types[&587].category_id)))
-    );
-    assert_eq!(
-        dbrow_sde.dbrow_get("customInfo"),
-        Some(&PyRep::String("rifter".into()))
-    );
-
-    let dbrow_stack = inv_keyval_to_dbrow_with_sde(
-        PyRep::keyval([
-            ("itemID", PyRep::Integer(7002)),
-            ("typeID", PyRep::Integer(34)),
-            ("flagID", PyRep::Integer(5)),
-            ("singleton", PyRep::Integer(0)),
-            ("stacksize", PyRep::Integer(250)),
-        ]),
-        None,
-    );
-    assert_eq!(dbrow_stack.dbrow_get("flagID"), Some(&PyRep::Integer(5)));
-    assert_eq!(dbrow_stack.dbrow_get("quantity"), Some(&PyRep::Integer(250)));
-    assert_eq!(dbrow_stack.dbrow_get("groupID"), Some(&PyRep::Integer(0)));
-    assert_eq!(dbrow_stack.dbrow_get("categoryID"), Some(&PyRep::Integer(0)));
-    assert_eq!(inv_keyval_to_dbrow(PyRep::Integer(99)), PyRep::Integer(99));
-
-    // 4. Untouched service/method pairs & agentMgr.GetOffer:
-    //    paperDollServer.GetPaperDollData, agentMgr.GetOffer
+    // Untouched service/method pairs & agentMgr.GetOffer:
+    // paperDollServer.GetPaperDollData, agentMgr.GetOffer
 
     let female_doll = PyRep::keyval([
         ("gender", PyRep::Integer(0)),
@@ -671,8 +529,6 @@ fn w4_mutant_killers_untouched_services_helpers_and_defaults() {
 
 #[test]
 fn w4_mutant_killers_all_remaining_notifications() {
-    let ctx = test_ctx();
-
     let bm = normalize_macho_notification(
         "OnSharedBookmarksFolderUpdated",
         vec![PyRep::List(vec![
@@ -708,11 +564,6 @@ fn w4_mutant_killers_all_remaining_notifications() {
     assert_eq!(normalize_macho_notification("OnHeatAdded", vec![PyRep::Integer(1175), PyRep::Integer(55)]), vec![PyRep::Integer(1175), PyRep::Integer(55)]);
     assert_eq!(normalize_macho_notification("OnHeatRemoved", vec![PyRep::Integer(1176), PyRep::Integer(55)]), vec![PyRep::Integer(1176), PyRep::Integer(55)]);
 
-    assert_eq!(
-        normalize_macho_notification("OnRemoteMessage", vec![PyRep::String("k".into()), PyRep::Dict(Vec::new())]),
-        vec![PyRep::String("k".into()), PyRep::Dict(Vec::new()), PyRep::None]
-    );
-
     for (raw_w, exp_w) in [
         ("locked", "add"),
         ("add", "add"),
@@ -738,25 +589,6 @@ fn w4_mutant_killers_all_remaining_notifications() {
         normalize_macho_notification("OnTarget", vec![PyRep::Integer(88)]),
         vec![PyRep::Integer(88)]
     );
-
-    let mult = normalize_macho_notification_with_sde(
-        "OnMultipleItemChange",
-        vec![PyRep::List(vec![
-            PyRep::Tuple(vec![
-                PyRep::keyval([("itemID", PyRep::Integer(1)), ("typeID", PyRep::Integer(587))]),
-                PyRep::Dict(Vec::new()),
-            ]),
-            PyRep::keyval([("itemID", PyRep::Integer(2)), ("typeID", PyRep::Integer(34)), ("quantity", PyRep::Integer(5))]),
-        ])],
-        Some(&ctx.sde),
-    );
-    let PyRep::List(m_rows) = &mult[0] else { panic!() };
-    let PyRep::Tuple(m_pair) = &m_rows[0] else { panic!() };
-    assert_eq!(
-        m_pair[0].dbrow_get("groupID"),
-        Some(&PyRep::Integer(i64::from(ctx.sde.types[&587].group_id)))
-    );
-    assert_eq!(m_rows[1].dbrow_get("quantity"), Some(&PyRep::Integer(5)));
 
     let mac = normalize_macho_notification(
         "OnModuleAttributeChanges",

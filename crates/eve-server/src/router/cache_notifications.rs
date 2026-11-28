@@ -1445,7 +1445,7 @@ impl ServerContext {
         }
     }
 
-    /// Emits an `OnRemoteMessage` notification (`msg_key`, `dict`).
+    /// Emits an `OnRemoteMessage` notification (`msg_key`, `dict`, `None`).
     pub fn notify_remote_message(
         &self,
         target: NotificationTarget,
@@ -1462,7 +1462,7 @@ impl ServerContext {
             target,
             "OnRemoteMessage",
             "charid",
-            vec![PyRep::String(msg_key.into()), dict],
+            vec![PyRep::String(msg_key.into()), dict, PyRep::None],
         )
     }
 

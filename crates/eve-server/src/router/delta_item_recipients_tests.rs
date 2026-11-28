@@ -964,7 +964,16 @@ async fn commit_bpc_tombstone_effects_suppression_and_generalized_char_shadow_co
     let exp_item = mk_item(exp_id, 34, pilot_id, station_id, InventoryFlag::Hangar, 60, false);
     ctx.db.tx("outside_explicit_effect", |tx| -> Result<(), eve_db::TxError> {
         tx.snap.items.insert(exp_id, exp_item.clone());
-        tx.effects.notify_character(pilot_id, "OnItemChange", "charid", vec![super::delta_projection::build_inv_item_dbrow(&exp_item, &ctx.sde, ""), PyRep::Dict(vec![])]);
+        tx.effects.notify_character(
+            pilot_id,
+            "OnItemChange",
+            "charid",
+            vec![
+                super::delta_projection::build_inv_item_dbrow(&exp_item, &ctx.sde, ""),
+                PyRep::Dict(vec![]),
+                PyRep::None,
+            ],
+        );
         Ok(())
     }).expect("explicit");
     assert_eq!(ev_cnt(&ctx.drain_notifications_for_char(pilot_id), "OnItemChange"), 1);

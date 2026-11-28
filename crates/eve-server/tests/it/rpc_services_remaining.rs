@@ -1801,7 +1801,8 @@ async fn test_z2_systematic_notification_emission_pipelines_and_scope_multicast(
     assert_eq!(notifs2.len(), 1);
     assert_eq!(notifs2[0].event, "OnItemChange");
     assert_eq!(notifs2[0].id_type, "charid");
-    assert_eq!(notifs2[0].args.len(), 2);
+    assert_eq!(notifs2[0].args.len(), 3);
+    assert_eq!(notifs2[0].args[2], PyRep::None);
     assert_eq!(
         notifs2[0].args[0].dbrow_get("itemID"),
         Some(&PyRep::Integer(995_931_101))

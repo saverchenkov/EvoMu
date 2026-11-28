@@ -2468,10 +2468,9 @@ define_notifications! {
         samples: || vec![vec![PyRep::List(vec![PyRep::Integer(60_003_760)])]],
     },
     OnItemChange => "OnItemChange" ("charid") {
-        fields: { item: PyRep, change: PyRep },
-        optional: { location: Option<PyRep> },
-        // `delta_projection` emits 2-arg `[DBRow, change_dict]` (`ixOwnerID=2, ixLocationID=3, ixFlag=4,
-        // ixStackSize=9, ixSingleton=10`), padded on wire by `client_compat` (`location` may also be `None|KeyVal`).
+        fields: { item: PyRep, change: PyRep, location: PyRep },
+        // Canonical V24 3-arg `[DBRow, change_dict, None]` (`ixOwnerID=2, ixLocationID=3,
+        // ixFlag=4, ixStackSize=9, ixSingleton=10`).
         samples: || {
             let change_all = || {
                 PyRep::Dict(vec![
@@ -2482,12 +2481,7 @@ define_notifications! {
                     (PyRep::Integer(10), PyRep::Integer(0)),
                 ])
             };
-            vec![
-                vec![sample_dbrow_item(), change_all()],
-                vec![sample_dbrow_item(), change_all(), PyRep::None],
-                vec![sample_keyval_item(), change_all(), PyRep::None],
-                vec![sample_keyval_item(), change_all()],
-            ]
+            vec![vec![sample_dbrow_item(), change_all(), PyRep::None]]
         },
     },
     OnKillNotification => "OnKillNotification" ("charid") {
@@ -7154,14 +7148,8 @@ define_notifications! {
         ])]],
     },
     OnWarpFinished => "OnWarpFinished" ("charid") {
-        fields: { item_id: i64, x_or_type_id: PyRep },
-        optional: { y: Option<f64>, z: Option<f64> },
-        samples: || vec![vec![
-            PyRep::Integer(100_000_010),
-            PyRep::Real(1000.0),
-            PyRep::Real(0.0),
-            PyRep::Real(0.0),
-        ]],
+        fields: { item_id: i64, type_id: i64 },
+        samples: || vec![vec![PyRep::Integer(100_000_010), PyRep::Integer(587)]],
     },
     OnWeaponBanksChanged => "OnWeaponBanksChanged" ("charid") {
         fields: { ship_id: i64, info: PyRep },
@@ -7349,11 +7337,8 @@ define_notifications! {
         samples: || vec![vec![PyRep::Integer(100_000_001), PyRep::Integer(1)]],
     },
     OnRemoteMessage => "OnRemoteMessage" ("charid") {
-        fields: { msg_id: String },
-        optional: { dict: Option<PyRep>, kw: Option<PyRep> },
-        // `combat_wrecks_killmails.rs:716`, `combat_npc_police.rs:515`, `character_gm_helpers.rs:146`,
-        // `fitting_module_cycles_pending_actions.rs:850`, and `system_actor/cycles.rs:2933`
-        // emit 2-arg `[msgID, dict]` when `kw: None`.
+        fields: { msg_id: String, dict: PyRep, kw: PyRep },
+        // Canonical V24 3-arg `[msgID, dict, kw]` (`GameUI.OnRemoteMessage(msgID, dict=None, kw=None)`).
         samples: || {
             let sample_dict = PyRep::Dict(vec![
                 (PyRep::String("notify".into()), PyRep::String("Notice".into())),
@@ -7376,14 +7361,11 @@ define_notifications! {
                 (PyRep::String("timeRemaining".into()), PyRep::Integer(1_200_000_000)),
                 (PyRep::String("timeLeft".into()), PyRep::Integer(1_200_000_000)),
             ]);
-            vec![
-                vec![PyRep::String("ParamCustomsNotification".into()), sample_dict.clone()],
-                vec![
-                    PyRep::String("ParamCustomsNotification".into()),
-                    sample_dict,
-                    PyRep::None,
-                ],
-            ]
+            vec![vec![
+                PyRep::String("ParamCustomsNotification".into()),
+                sample_dict,
+                PyRep::None,
+            ]]
         },
     },
     OnSafeLogoffAborted => "OnSafeLogoffAborted" ("charid") {
@@ -7521,8 +7503,8 @@ define_notifications! {
     },
     OnMultipleItemChange => "OnMultipleItemChange" ("charid") {
         fields: { items: Vec<PyRep>, change: PyRep },
-        // `delta_item_corp.rs:450`, `character_skill_ops.rs`, and `fitting_saved_*` emit `DBRow`
-        // or `KeyVal` item entries and `ix*` integer column keys (`2, 3, 4, 9, 10`).
+        // `delta_item_corp.rs` and item mutation paths emit canonical `DBRow` item entries and
+        // `ix*` integer column keys (`2, 3, 4, 9, 10`).
         samples: || {
             let change_all = || {
                 PyRep::Dict(vec![
@@ -7533,10 +7515,7 @@ define_notifications! {
                     (PyRep::Integer(10), PyRep::Integer(0)),
                 ])
             };
-            vec![
-                vec![PyRep::List(vec![sample_dbrow_item()]), change_all()],
-                vec![PyRep::List(vec![sample_keyval_item()]), change_all()],
-            ]
+            vec![vec![PyRep::List(vec![sample_dbrow_item()]), change_all()]]
         },
     },
     OnNewMoonProbe => "OnNewMoonProbe" ("charid") {

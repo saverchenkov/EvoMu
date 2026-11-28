@@ -726,9 +726,9 @@ pub fn build_item_tombstone(old: &InventoryItemRecord) -> (InventoryItemRecord, 
     (tomb, changes)
 }
 
-/// Builds canonical V24 `OnItemChange` payload arguments `[item_dbrow, change_dict]`
+/// Builds canonical V24 `OnItemChange` payload arguments `[item_dbrow, change_dict, None]`
 /// for a single committed `items` [`RowChange`], returning `None` when an in-place update has no
-/// wire-visible `ix*` delta (`#931` Track 3B). TCP `client_compat` pads trailing `None` on the wire.
+/// wire-visible `ix*` delta (`#931` Track 3B).
 pub(crate) fn build_projected_item_change_args(
     change: &RowChange<i64, InventoryItemRecord>,
     changes: &ChangeSet,
@@ -742,12 +742,10 @@ pub(crate) fn build_projected_item_change_args(
                 .get(&change.key)
                 .map(String::as_str)
                 .unwrap_or("");
-            Some(on_item_change_two_args(build_on_item_change(
-                item,
-                vec![(3, PyRep::Integer(0))],
-                sde,
-                custom_name,
-            )))
+            Some(
+                build_on_item_change(item, vec![(3, PyRep::Integer(0))], sde, custom_name)
+                    .into_args(),
+            )
         }
         (Some(old), None) => {
             let custom_name = changes
@@ -759,12 +757,7 @@ pub(crate) fn build_projected_item_change_args(
                 .map(String::as_str)
                 .unwrap_or("");
             let (tomb, tomb_changes) = build_item_tombstone(old);
-            Some(on_item_change_two_args(build_on_item_change(
-                &tomb,
-                tomb_changes,
-                sde,
-                custom_name,
-            )))
+            Some(build_on_item_change(&tomb, tomb_changes, sde, custom_name).into_args())
         }
         (Some(old), Some(new)) => {
             let item_changes = compute_item_change_entries(old, new);
@@ -776,24 +769,14 @@ pub(crate) fn build_projected_item_change_args(
                 .get(&change.key)
                 .map(String::as_str)
                 .unwrap_or("");
-            Some(on_item_change_two_args(build_on_item_change(
-                new,
-                item_changes,
-                sde,
-                custom_name,
-            )))
+            Some(build_on_item_change(new, item_changes, sde, custom_name).into_args())
         }
         (None, None) => None,
     }
 }
 
-#[inline]
-fn on_item_change_two_args(notif: OnItemChange) -> Vec<PyRep> {
-    vec![notif.item, notif.change]
-}
-
 fn projected_item_change(target: ProjectedTarget, notif: OnItemChange) -> ProjectedNotification {
-    let args = on_item_change_two_args(notif);
+    let args = notif.into_args();
     #[cfg(any(test, feature = "testkit"))]
     crate::router::notify_registry::assert_registered_event_shape_if_registered(
         OnItemChange::EVENT,
@@ -823,7 +806,7 @@ fn build_on_item_change(
     OnItemChange {
         item: row,
         change: change_dict,
-        location: None,
+        location: PyRep::None,
     }
 }
 
@@ -1865,19 +1848,6 @@ pub fn materialize_pending_notifications(
                 &notif.event,
                 &notif.args,
             );
-            // Canonical internal `OnItemChange` uses 2 positional args `(row, change_dict)`
-            // matching `cache_notifications.rs` (`client_compat` pads trailing `None` on TCP wire).
-            if notif.event == OnItemChange::EVENT && notif.args.len() == 2 {
-                return Some(crate::router::cache_notifications::assemble_pending_notification(
-                    seq_alloc(),
-                    notif.recipient_char_id,
-                    notif.recipient_user_id,
-                    notif.event,
-                    notif.id_type,
-                    notif.args,
-                    now_filetime,
-                ));
-            }
             build_pending_registered_notification(
                 seq_alloc(),
                 notif.recipient_char_id,
@@ -1906,7 +1876,7 @@ pub(crate) fn push_item_diffs_tx_effects(
             ProjectedTarget::Character(_) => OnItemChange::DEFAULT_ID_TYPE,
             ProjectedTarget::Corporation(_) => "corpid",
         };
-        let args = on_item_change_two_args(notif);
+        let args = notif.into_args();
         match target {
             ProjectedTarget::Character(cid) => {
                 effects.notify_character(cid, OnItemChange::EVENT, id_type, args);

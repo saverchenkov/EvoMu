@@ -1433,6 +1433,7 @@ pub(crate) fn build_fitted_item_trashed_args(
             (PyRep::Integer(3), PyRep::Integer(old_location_id)),
             (PyRep::Integer(4), PyRep::Integer(old_flag)),
         ]),
+        PyRep::None,
     ]
 }
 
@@ -1617,6 +1618,7 @@ mod t3c2_tests {
         vec![
             row,
             super::PyRep::Dict(vec![(super::PyRep::Integer(9), super::PyRep::Integer(old_qty))]),
+            super::PyRep::None,
         ]
     }
 

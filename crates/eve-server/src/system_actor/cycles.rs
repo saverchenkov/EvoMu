@@ -2936,8 +2936,8 @@ fn flush_pending_cycle_damage_notifications_in_scene(
                 *char_id,
                 OnRemoteMessage {
                     msg_id: "NoCharges".into(),
-                    dict: Some(dict),
-                    kw: None,
+                    dict,
+                    kw: eve_proto::PyRep::None,
                 },
             );
             continue;
