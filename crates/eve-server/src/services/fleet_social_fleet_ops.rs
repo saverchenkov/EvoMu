@@ -375,20 +375,7 @@ pub(super) async fn handle_fleet_ops(
                 ) {
                     return Some(Err(e));
                 }
-                if target_docked {
-                    return Some(Err(warp_target_not_in_space_err()));
-                }
-                return Some(Err(BridgeRpcError::ship_not_in_space(
-                    caller_ship_id,
-                    Some(char_id),
-                    if caller_docked { session.solar_system_id } else { Some(sys_id) },
-                    "fleet_warp",
-                    if caller_docked {
-                        "Caller ship is docked and cannot warp"
-                    } else {
-                        "Active ship is not spawned in space"
-                    },
-                )));
+                return Some(Err(warp_target_not_in_space_err()));
             };
             if let Err(e) = crate::services::nav_warp_interdiction::validate_pre_warp_common(
                 ctx,

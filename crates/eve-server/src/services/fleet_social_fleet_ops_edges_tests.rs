@@ -386,32 +386,30 @@ async fn fleet_warp_bookmark_restrictions_opt_out_and_distance_skips() {
         .any(|n| n.event == "OnFleetMoveFailed"));
 }
 
-#[tokio::test]
-async fn warp_to_member_cold_system_docked_target_precedes_ship_not_in_space() {
-    let (ctx, _) = test_ctx_and_clock(1_700_000_000);
-    let sys_id = 30_000_142_u32;
-    let station_id = 60_003_760_i64;
+#[allow(clippy::too_many_arguments)]
+fn seed_cold_fleet_for_warp_to_member(
+    ctx: &ServerContext,
+    sys_id: u32,
+    station_id: i64,
+    fleet_id: i64,
+    caller_id: i64,
+    caller_ship_id: i64,
+    caller_docked: bool,
+    target_id: i64,
+    target_ship_id: i64,
+    target_docked: bool,
+) -> SessionState {
     let corp_id = 98_000_001_i64;
-    let fleet_id = 700_991_i64;
-    let wing_id = 710_991_i64;
-    let squad_id = 720_991_i64;
-    let caller_id = 90_009_001_i64;
-    let target_id = 90_009_002_i64;
-    let caller_ship_id = 100_009_001_i64;
-    let target_ship_id = 100_009_002_i64;
-
-    assert!(
-        ctx.systems.get_handle(sys_id).is_none(),
-        "solar system must start cold before WarpToMember"
-    );
+    let wing_id = fleet_id + 10_000;
+    let squad_id = fleet_id + 20_000;
 
     ctx.db.with_mut_snapshot(|snap| {
-        for (cid, name, ship_id) in [
-            (caller_id, "Cold Docked Caller", caller_ship_id),
-            (target_id, "Cold Docked Target", target_ship_id),
+        for (cid, name, ship_id, docked) in [
+            (caller_id, "Cold Caller", caller_ship_id, caller_docked),
+            (target_id, "Cold Target", target_ship_id, target_docked),
         ] {
             let mut ch = clone_char_with(snap, cid, name, corp_id, sys_id, ship_id);
-            ch.station_id = Some(station_id);
+            ch.station_id = docked.then_some(station_id);
             ch.structure_id = None;
             snap.characters.insert(cid, ch);
             snap.items.insert(
@@ -420,8 +418,12 @@ async fn warp_to_member_cold_system_docked_target_precedes_ship_not_in_space() {
                     item_id: ship_id,
                     type_id: 587,
                     owner_id: cid,
-                    location_id: station_id,
-                    flag: InventoryFlag::Hangar,
+                    location_id: if docked { station_id } else { i64::from(sys_id) },
+                    flag: if docked {
+                        InventoryFlag::Hangar
+                    } else {
+                        InventoryFlag::None
+                    },
                     quantity: 1,
                     singleton: true,
                     version: 1,
@@ -501,7 +503,35 @@ async fn warp_to_member_cold_system_docked_target_precedes_ship_not_in_space() {
     });
 
     let mut caller_sess = make_member_session(caller_id, fleet_id, sys_id, caller_ship_id);
-    caller_sess.station_id = Some(station_id);
+    caller_sess.station_id = caller_docked.then_some(station_id);
+    caller_sess
+}
+
+#[tokio::test]
+async fn warp_to_member_cold_system_docked_target_precedes_ship_not_in_space() {
+    let (ctx, _) = test_ctx_and_clock(1_700_000_000);
+    let sys_id = 30_000_142_u32;
+    let station_id = 60_003_760_i64;
+    let caller_id = 90_009_001_i64;
+    let target_id = 90_009_002_i64;
+
+    assert!(
+        ctx.systems.get_handle(sys_id).is_none(),
+        "solar system must start cold before WarpToMember"
+    );
+
+    let mut caller_sess = seed_cold_fleet_for_warp_to_member(
+        &ctx,
+        sys_id,
+        station_id,
+        700_991,
+        caller_id,
+        100_009_001,
+        true,
+        target_id,
+        100_009_002,
+        true,
+    );
     let kw = HashMap::new();
     let err = handle_fleet_ops(
         &ctx,
@@ -519,4 +549,55 @@ async fn warp_to_member_cold_system_docked_target_precedes_ship_not_in_space() {
         ctx.systems.get_handle(sys_id).is_none(),
         "WarpToMember in cold system must keep solar system cold"
     );
+}
+
+#[tokio::test]
+async fn warp_to_member_cold_system_unspawned_target_returns_target_not_in_space() {
+    let sys_id = 30_000_142_u32;
+    let station_id = 60_003_760_i64;
+    let kw = HashMap::new();
+
+    for (idx, caller_docked) in [true, false].into_iter().enumerate() {
+        let (ctx, _) = test_ctx_and_clock(1_700_000_000);
+        let offset = (idx as i64) * 10;
+        let caller_id = 90_009_101 + offset;
+        let target_id = 90_009_102 + offset;
+
+        assert!(
+            ctx.systems.get_handle(sys_id).is_none(),
+            "solar system must start cold before WarpToMember (caller_docked={caller_docked})"
+        );
+
+        let mut caller_sess = seed_cold_fleet_for_warp_to_member(
+            &ctx,
+            sys_id,
+            station_id,
+            700_992 + offset,
+            caller_id,
+            100_009_101 + offset,
+            caller_docked,
+            target_id,
+            100_009_102 + offset,
+            false,
+        );
+        let err = handle_fleet_ops(
+            &ctx,
+            &mut caller_sess,
+            "fleetObjectHandler",
+            "WarpToMember",
+            &[PyRep::Integer(target_id)],
+            &kw,
+        )
+        .await
+        .expect("handled")
+        .expect_err("unspawned target in cold system must fail with TargetNotInSpace");
+        assert_eq!(
+            err.code, "TargetNotInSpace",
+            "cold system must match warm empty-ballpark TargetNotInSpace precedence when target_docked=false (caller_docked={caller_docked})"
+        );
+        assert!(
+            ctx.systems.get_handle(sys_id).is_none(),
+            "WarpToMember with target_docked=false must keep solar system cold (caller_docked={caller_docked})"
+        );
+    }
 }

@@ -507,14 +507,14 @@ async fn corp_station_mgr_standing_check_accepts_service_id_and_bitmask_695() {
     }
 }
 
-#[tokio::test]
-async fn structure_undock_spawn_failure_rolls_back_structure_id_and_control() {
-    let ctx = test_ctx_with_clock(1_800_000_000);
-    let jita_sys = 30_000_142_u32;
-    let struct_id = 1_000_000_970_001_i64;
-    let char_id = 910_701_i64;
-    let corp_id = 98_600_701_i64;
-    let ship_id = 910_702_i64;
+async fn seed_controlled_structure_undock_fixture(
+    ctx: &ServerContext,
+    jita_sys: u32,
+    struct_id: i64,
+    char_id: i64,
+    corp_id: i64,
+    ship_id: i64,
+) -> SessionState {
     let ship_type_id = ctx
         .sde
         .types
@@ -582,34 +582,23 @@ async fn structure_undock_spawn_failure_rolls_back_structure_id_and_control() {
     session.ship_id = Some(ship_id);
 
     crate::services::structure_control_ops::handle_take_control(
-        &ctx,
+        ctx,
         &mut session,
         &[PyRep::Integer(struct_id)],
     )
     .await
     .expect("take structure control before undock");
     assert_eq!(session.ship_id, Some(struct_id));
+    session
+}
 
-    let sys_handle = ctx.systems.get_or_spawn(jita_sys);
-    // Drain startup stargate commands, then arm countdown=2 to skip `CancelShipNaniteRepairsSync`
-    // (#1, forwarded via `CtActorDriver` in 4D-4), failing `spawn_ball_with_meta` (#2)
-    // before `apply_fit_projection` runs.
-    let _ = sys_handle.get_ball_snapshot(0).await;
-    sys_handle
-        .panic_on_command_countdown_for_test
-        .store(2, std::sync::atomic::Ordering::SeqCst);
-
-    let kw = HashMap::new();
-    let err = handle(&ctx, &mut session, "structureDocking", "Undock", &[], &kw)
-        .await
-        .expect("handled")
-        .expect_err("spawn_ball_with_meta failure must reject Undock");
-    assert_eq!(err.code, "SystemActorError");
-    assert!(
-        sys_handle.latest_fit_projection(ship_id).is_none(),
-        "failed undock spawn_ball_with_meta must not install a stray FitProjection"
-    );
-
+fn assert_controlled_structure_undock_rolled_back(
+    ctx: &ServerContext,
+    session: &SessionState,
+    struct_id: i64,
+    char_id: i64,
+    ship_id: i64,
+) {
     ctx.db.with_snapshot(|snap| {
         let ch = &snap.characters[&char_id];
         assert_eq!(
@@ -636,6 +625,42 @@ async fn structure_undock_spawn_failure_rolls_back_structure_id_and_control() {
     assert_eq!(session.structure_id, Some(struct_id));
     assert_eq!(session.station_id, None);
     assert_eq!(session.ship_id, Some(struct_id));
+}
+
+#[tokio::test]
+async fn structure_undock_spawn_failure_rolls_back_structure_id_and_control() {
+    let ctx = test_ctx_with_clock(1_800_000_000);
+    let jita_sys = 30_000_142_u32;
+    let struct_id = 1_000_000_970_001_i64;
+    let char_id = 910_701_i64;
+    let corp_id = 98_600_701_i64;
+    let ship_id = 910_702_i64;
+    let mut session = seed_controlled_structure_undock_fixture(
+        &ctx, jita_sys, struct_id, char_id, corp_id, ship_id,
+    )
+    .await;
+
+    let sys_handle = ctx.systems.get_or_spawn(jita_sys);
+    // Drain startup stargate commands, then arm countdown=2 to skip `CancelShipNaniteRepairsSync`
+    // (#1, forwarded via `CtActorDriver` in 4D-4), failing `spawn_ball_with_meta` (#2)
+    // before `apply_fit_projection` runs.
+    let _ = sys_handle.get_ball_snapshot(0).await;
+    sys_handle
+        .panic_on_command_countdown_for_test
+        .store(2, std::sync::atomic::Ordering::SeqCst);
+
+    let kw = HashMap::new();
+    let err = handle(&ctx, &mut session, "structureDocking", "Undock", &[], &kw)
+        .await
+        .expect("handled")
+        .expect_err("spawn_ball_with_meta failure must reject Undock");
+    assert_eq!(err.code, "SystemActorError");
+    assert!(
+        sys_handle.latest_fit_projection(ship_id).is_none(),
+        "failed undock spawn_ball_with_meta must not install a stray FitProjection"
+    );
+
+    assert_controlled_structure_undock_rolled_back(&ctx, &session, struct_id, char_id, ship_id);
 
     // Subsequent undock once actor recovers must succeed cleanly.
     handle(&ctx, &mut session, "structureDocking", "Undock", &[], &kw)
@@ -645,6 +670,84 @@ async fn structure_undock_spawn_failure_rolls_back_structure_id_and_control() {
     assert_eq!(session.structure_id, None);
     assert_eq!(session.station_id, None);
     assert_eq!(session.ship_id, Some(ship_id));
+}
+
+#[tokio::test]
+async fn structure_undock_wake_failure_rolls_back_structure_id_and_control() {
+    struct FailingWakeProvider {
+        target_sys: u32,
+        should_fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl crate::system_actor::SystemContentProvider for FailingWakeProvider {
+        fn name(&self) -> &'static str {
+            "structure_undock_wake_fail_provider"
+        }
+
+        fn seed(
+            &self,
+            seed_ctx: &mut crate::system_actor::SystemContentSeedContext<'_>,
+        ) -> Result<(), String> {
+            if seed_ctx.solar_system_id == self.target_sys
+                && self.should_fail.load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err("simulated undock wake failure".to_string());
+            }
+            Ok(())
+        }
+    }
+
+    let ctx = test_ctx_with_clock(1_800_000_000);
+    let jita_sys = 30_000_142_u32;
+    let struct_id = 1_000_000_970_011_i64;
+    let char_id = 910_721_i64;
+    let corp_id = 98_600_721_i64;
+    let ship_id = 910_722_i64;
+    let mut session = seed_controlled_structure_undock_fixture(
+        &ctx, jita_sys, struct_id, char_id, corp_id, ship_id,
+    )
+    .await;
+    assert!(
+        ctx.systems.get_handle(jita_sys).is_none(),
+        "solar system must remain cold after taking docked structure control"
+    );
+
+    let should_fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    ctx.systems
+        .register_content_provider(std::sync::Arc::new(FailingWakeProvider {
+            target_sys: jita_sys,
+            should_fail: std::sync::Arc::clone(&should_fail),
+        }))
+        .expect("register failing wake provider");
+
+    let kw = HashMap::new();
+    let err = handle(&ctx, &mut session, "structureDocking", "Undock", &[], &kw)
+        .await
+        .expect("handled")
+        .expect_err("wake_for_session_arrival_async failure must reject Undock");
+    assert_eq!(err.code, "SystemActorError");
+    assert!(
+        ctx.systems.get_handle(jita_sys).is_none(),
+        "failed undock wake must keep solar system cold"
+    );
+    assert_controlled_structure_undock_rolled_back(&ctx, &session, struct_id, char_id, ship_id);
+
+    // Subsequent undock once wake succeeds must complete cleanly and populate FitProjection.
+    should_fail.store(false, std::sync::atomic::Ordering::Release);
+    handle(&ctx, &mut session, "structureDocking", "Undock", &[], &kw)
+        .await
+        .expect("handled")
+        .expect("structure undock must succeed once system wake recovers");
+    assert_eq!(session.structure_id, None);
+    assert_eq!(session.station_id, None);
+    assert_eq!(session.ship_id, Some(ship_id));
+    assert!(
+        ctx.systems
+            .get_handle(jita_sys)
+            .expect("woken solar system")
+            .latest_fit_projection(ship_id)
+            .is_some(),
+        "recovered cold-system structure undock must populate FitProjection"
+    );
 }
 
 #[tokio::test]
