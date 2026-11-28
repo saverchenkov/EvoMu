@@ -1651,6 +1651,19 @@ async fn cold_system_cone_scan_and_accel_gate_never_wake_actor() {
 
     let mut sess = make_session(char_id, cold_sys);
     sess.ship_id = Some(ship_id);
+    let now = ctx.now_unix();
+    let user_id = ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = cold_sys;
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.user_id
+        } else {
+            1
+        }
+    });
+    let _ = ctx.db.acquire_online_lock(user_id, 1, Some(char_id), true, now);
+    sess.user_id = Some(user_id);
     assert!(ctx.systems.get_handle(cold_sys).is_none());
     assert_eq!(
         ctx.systems.system_lifecycle_state(cold_sys),
