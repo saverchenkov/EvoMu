@@ -466,7 +466,9 @@ impl PersistedServerRuntimeState {
             ctx.now_unix_secs() as f64,
             self.module_reactivation_cooldowns,
         );
-        ctx.systems.rehydrate_active_system_cooldowns_from_db();
+        if can_write_db && eve_db::lock_rank::held_lock_ranks().is_empty() {
+            ctx.systems.rehydrate_active_system_cooldowns_from_db();
+        }
         *ctx.phased_asteroid_fields
             .write()
             .unwrap_or_else(|e| e.into_inner()) = self.phased_asteroid_fields;
