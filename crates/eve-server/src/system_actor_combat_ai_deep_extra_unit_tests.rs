@@ -440,7 +440,7 @@ fn overload_cloak_web_shuttle_nullification_hic_and_lance_spool_cycles() {
         &sde_opt,
         &db_opt,
         &None,
-        &state.tactical_state,
+        &mut state.tactical,
         &mut state.pending_cycle_actions,
         1.0,
         None,

@@ -3,8 +3,6 @@
 #![forbid(unsafe_code)]
 
 use super::*;
-use crate::router::ServerContext;
-use eve_db::lock_rank::AnyRwLock;
 use eve_destiny::{Ballpark, DVec3};
 use std::sync::Arc;
 
@@ -94,7 +92,7 @@ pub struct PendingWubbleProbe {
     pub detonated: bool,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct ActiveWubbleDebuff {
     pub remaining_s: f64,
     pub velocity_multiplier: f64,
@@ -113,15 +111,17 @@ pub fn active_wubble_multipliers_for_ballpark(
 
 /// Registers a newly launched Stasis Webification Probe (`56748`) using SDE `speedFactor` (`20`),
 /// `doomsdayWarningDuration` (`2262`), `doomsdayAOERange` (`2279`), and `doomsdayAOEDuration` (`2280`).
-pub fn register_launched_wubble_probe(
-    ctx: &ServerContext,
+/// Builds a [`PendingWubbleProbe`] entry using SDE `speedFactor` (`20`),
+/// `doomsdayWarningDuration` (`2262`), `doomsdayAOERange` (`2279`), and `doomsdayAOEDuration` (`2280`).
+pub fn build_pending_wubble_probe(
+    sde: &eve_sde::SdeRegistry,
     probe_id: i64,
     probe_type_id: u32,
     solar_system_id: u32,
     position: DVec3,
     fallback_radius_m: f64,
-) {
-    let probe_sde = ctx.sde.types.get(&probe_type_id);
+) -> PendingWubbleProbe {
+    let probe_sde = sde.types.get(&probe_type_id);
     let radius_m = probe_sde
         .and_then(|t| t.default_attributes.get(&2279).copied())
         .filter(|&v| v > 0.0)
@@ -139,24 +139,37 @@ pub fn register_launched_wubble_probe(
         .map(|sf| (1.0 + sf / 100.0).clamp(0.05, 1.0))
         .unwrap_or(0.80);
 
-    let db_key = tactical_modules::db_ptr_key(&ctx.db);
-    ctx.tactical_state
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .pending_wubble_probes
-        .push((
-            db_key,
-            PendingWubbleProbe {
-                probe_id,
-                solar_system_id,
-                position,
-                radius_m,
-                remaining_arming_s: arming_s,
-                duration_s,
-                velocity_multiplier,
-                detonated: false,
-            },
-        ));
+    PendingWubbleProbe {
+        probe_id,
+        solar_system_id,
+        position,
+        radius_m,
+        remaining_arming_s: arming_s,
+        duration_s,
+        velocity_multiplier,
+        detonated: false,
+    }
+}
+
+/// Registers a newly launched Stasis Webification Probe (`56748`) into `tactical`.
+pub fn register_launched_wubble_probe(
+    sde: &eve_sde::SdeRegistry,
+    tactical: &mut tactical_modules::TacticalSystemRuntime,
+    probe_id: i64,
+    probe_type_id: u32,
+    solar_system_id: u32,
+    position: DVec3,
+    fallback_radius_m: f64,
+) {
+    let probe = build_pending_wubble_probe(
+        sde,
+        probe_id,
+        probe_type_id,
+        solar_system_id,
+        position,
+        fallback_radius_m,
+    );
+    tactical.pending_wubble_probes.push(probe);
 }
 
 /// Advances pending Stasis Webification Probes and active non-stacking wubble debuffs without
@@ -165,34 +178,20 @@ pub fn step_wubble_probes_and_debuffs(
     ballpark: &mut Ballpark,
     sde_opt: &Option<Arc<eve_sde::SdeRegistry>>,
     db_opt: &Option<Arc<eve_db::WorldRepository>>,
-    tactical_state: &dyn AnyRwLock<tactical_modules::TacticalModulesState>,
+    tactical: &mut tactical_modules::TacticalSystemRuntime,
     dt: f64,
 ) {
-    let Some(db_ref) = db_opt else {
-        return;
-    };
-    let db_key = tactical_modules::db_ptr_key(db_ref);
-    let mut st = tactical_state.write().unwrap_or_else(|e| e.into_inner());
-
-    let ship_ids: Vec<i64> = ballpark.balls.keys().copied().collect();
-    for sid in &ship_ids {
-        let expired = if let Some(debuff) = st.active_wubble_debuffs.get_mut(&(db_key, *sid)) {
-            debuff.remaining_s -= dt;
-            debuff.remaining_s <= 1e-6
-        } else {
-            false
-        };
-        if expired {
-            st.active_wubble_debuffs.remove(&(db_key, *sid));
-        }
-    }
+    tactical.active_wubble_debuffs.retain(|_, debuff| {
+        debuff.remaining_s -= dt;
+        debuff.remaining_s > 1e-6
+    });
 
     let mut dead_or_detonated_ids = Vec::new();
-    let pending = std::mem::take(&mut st.pending_wubble_probes);
+    let pending = std::mem::take(&mut tactical.pending_wubble_probes);
     let mut kept_pending = Vec::with_capacity(pending.len());
-    for (k, mut probe) in pending {
-        if k != db_key || probe.solar_system_id != ballpark.solar_system_id {
-            kept_pending.push((k, probe));
+    for mut probe in pending {
+        if probe.solar_system_id != ballpark.solar_system_id {
+            kept_pending.push(probe);
             continue;
         }
         let probe_alive = ballpark.balls.contains_key(&probe.probe_id)
@@ -201,19 +200,22 @@ pub fn step_wubble_probes_and_debuffs(
                 .get(&probe.probe_id)
                 .is_none_or(|cs| cs.structure_hp > 0.0);
         if !probe_alive {
-            st.active_interdiction_probes
-                .remove(&(db_key, probe.probe_id));
+            tactical.active_interdiction_probes.remove(&probe.probe_id);
             dead_or_detonated_ids.push(probe.probe_id);
             continue;
         }
         probe.remaining_arming_s -= dt;
         if probe.remaining_arming_s <= 1e-6 {
             for (&sid, ball) in &ballpark.balls {
-                if is_combatant_ship_or_entity_ball(sde_opt.as_ref(), db_opt.as_ref(), sid, ball.type_id)
-                    && (ball.position - probe.position).length() <= probe.radius_m
+                if is_combatant_ship_or_entity_ball(
+                    sde_opt.as_ref(),
+                    db_opt.as_ref(),
+                    sid,
+                    ball.type_id,
+                ) && (ball.position - probe.position).length() <= probe.radius_m
                 {
-                    st.active_wubble_debuffs.insert(
-                        (db_key, sid),
+                    tactical.active_wubble_debuffs.insert(
+                        sid,
                         ActiveWubbleDebuff {
                             remaining_s: probe.duration_s,
                             velocity_multiplier: probe.velocity_multiplier,
@@ -221,24 +223,22 @@ pub fn step_wubble_probes_and_debuffs(
                     );
                 }
             }
-            st.active_interdiction_probes
-                .remove(&(db_key, probe.probe_id));
+            tactical.active_interdiction_probes.remove(&probe.probe_id);
             dead_or_detonated_ids.push(probe.probe_id);
         } else {
-            kept_pending.push((k, probe));
+            kept_pending.push(probe);
         }
     }
-    st.pending_wubble_probes = kept_pending;
+    tactical.pending_wubble_probes = kept_pending;
 
     ballpark.active_wubble_multipliers.clear();
-    for sid in &ship_ids {
-        if let Some(debuff) = st.active_wubble_debuffs.get(&(db_key, *sid)) {
+    for (&sid, debuff) in &tactical.active_wubble_debuffs {
+        if ballpark.balls.contains_key(&sid) {
             ballpark
                 .active_wubble_multipliers
-                .insert(*sid, debuff.velocity_multiplier);
+                .insert(sid, debuff.velocity_multiplier);
         }
     }
-    drop(st);
     for pid in dead_or_detonated_ids {
         ballpark.remove_warp_bubble(pid);
         let _ = ballpark.remove_ball(pid);

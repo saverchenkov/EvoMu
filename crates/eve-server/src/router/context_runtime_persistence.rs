@@ -21,9 +21,7 @@ use crate::services::fleet_social::fleet_social_persistence::{
 };
 use crate::services::space_mining_harvest::PhasedAsteroidFieldState;
 use crate::services::tactical_module_mechanics::{ActiveInterdictionProbe, LauncherFireStamp};
-use crate::services::tactical_modules::{
-    db_ptr_key, ProjectedRemoteAssistance, TacticalModulesState,
-};
+use crate::services::tactical_modules::ProjectedRemoteAssistance;
 use crate::services::tactical_modules_probes::{ActiveWubbleDebuff, PendingWubbleProbe};
 use eve_db::sqlite_store::domain_rows::{from_checked_domain_json, to_checked_domain_json};
 use eve_db::sqlite_store::system_checkpoint::{
@@ -72,64 +70,6 @@ struct PersistedTacticalModulesPayload {
 
 impl PersistedTacticalModulesPayload {
     #[cfg(test)]
-    fn from_state(st: &TacticalModulesState, cur_inst_key: usize) -> Self {
-        Self::from_state_for_keys(st, None, cur_inst_key)
-    }
-
-    #[cfg(test)]
-    fn from_state_for_keys(
-        st: &TacticalModulesState,
-        cur_db_key: Option<usize>,
-        cur_inst_key: usize,
-    ) -> Self {
-        let keep_key = |k: usize| -> bool {
-            cur_db_key.is_none_or(|db_key| k == db_key || k == cur_inst_key)
-        };
-        let tag_of = |k: usize| -> u8 { u8::from(k == cur_inst_key) };
-        let mut payload = Self {
-            remote_assistance: Vec::new(),
-            lance_caster_lock_until: Vec::new(),
-            lance_victim_debuff_until: Vec::new(),
-            pending_wubble_probes: st
-                .pending_wubble_probes
-                .iter()
-                .filter(|(k, _)| keep_key(*k))
-                .map(|(k, v)| (tag_of(*k), v.clone()))
-                .collect(),
-            active_wubble_debuffs: st
-                .active_wubble_debuffs
-                .iter()
-                .filter(|(&(k, _), _)| keep_key(k))
-                .map(|(&(k, sid), v)| ((tag_of(k), sid), v.clone()))
-                .collect(),
-            tsb_self_penalty_until: Vec::new(),
-            active_interdiction_probes: st
-                .active_interdiction_probes
-                .iter()
-                .filter(|(&(k, _), _)| keep_key(k))
-                .map(|(&(k, pid), v)| ((tag_of(k), pid), v.clone()))
-                .collect(),
-            launcher_last_fire: st
-                .launcher_last_fire
-                .iter()
-                .filter(|(&(k, _), _)| keep_key(k))
-                .map(|(&(k, mid), &v)| ((tag_of(k), mid), v))
-                .collect(),
-            system_sim_time_s: st
-                .system_sim_time_s
-                .iter()
-                .filter(|(&(k, _), _)| keep_key(k))
-                .map(|(&(k, sys), &v)| ((tag_of(k), sys), v))
-                .collect(),
-        };
-        payload.active_wubble_debuffs.sort_by_key(|(k, _)| *k);
-        payload.active_interdiction_probes.sort_by_key(|(k, _)| *k);
-        payload.launcher_last_fire.sort_by_key(|(k, _)| *k);
-        payload.system_sim_time_s.sort_by_key(|(k, _)| *k);
-        payload
-    }
-
-    #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.remote_assistance.is_empty()
             && self.lance_caster_lock_until.is_empty()
@@ -142,39 +82,25 @@ impl PersistedTacticalModulesPayload {
             && self.system_sim_time_s.is_empty()
     }
 
-    fn apply_to_state(
-        self,
-        st: &mut TacticalModulesState,
-        cur_db_key: usize,
-        cur_inst_key: usize,
-    ) -> LegacyTacticalDurableEntries {
-        let untag = |tag: u8| -> usize { if tag == 1 { cur_inst_key } else { cur_db_key } };
-        let _ = self.remote_assistance;
-        st.pending_wubble_probes = self
-            .pending_wubble_probes
-            .into_iter()
-            .map(|(tag, v)| (untag(tag), v))
-            .collect();
-        st.active_wubble_debuffs = self
-            .active_wubble_debuffs
-            .into_iter()
-            .map(|((tag, sid), v)| ((untag(tag), sid), v))
-            .collect();
-        st.active_interdiction_probes = self
-            .active_interdiction_probes
-            .into_iter()
-            .map(|((tag, pid), v)| ((untag(tag), pid), v))
-            .collect();
-        st.launcher_last_fire = self
-            .launcher_last_fire
-            .into_iter()
-            .map(|((tag, mid), v)| ((untag(tag), mid), v))
-            .collect();
-        st.system_sim_time_s = self
-            .system_sim_time_s
-            .into_iter()
-            .map(|((tag, sys), v)| ((untag(tag), sys), v))
-            .collect();
+    /// Consumes a legacy monolith tactical payload, discarding crash-lost fields while
+    /// collapsing `system_sim_time_s` (tag-agnostic `f64::max`) and durable cooldowns.
+    fn into_migration_parts(self) -> (HashMap<u32, f64>, LegacyTacticalDurableEntries) {
+        let _ = (
+            self.remote_assistance,
+            self.pending_wubble_probes,
+            self.active_wubble_debuffs,
+            self.active_interdiction_probes,
+            self.launcher_last_fire,
+        );
+        let mut legacy_sim_times: HashMap<u32, f64> = HashMap::new();
+        for ((_, sys), sim_s) in self.system_sim_time_s {
+            if sim_s.is_finite() && sim_s > 0.0 {
+                legacy_sim_times
+                    .entry(sys)
+                    .and_modify(|prev| *prev = prev.max(sim_s))
+                    .or_insert(sim_s);
+            }
+        }
         let mut legacy = LegacyTacticalDurableEntries::default();
         for ((_, sid), v) in self.lance_caster_lock_until {
             collect_max_u64(&mut legacy.lance_caster_lock_until, sid, v);
@@ -185,7 +111,7 @@ impl PersistedTacticalModulesPayload {
         for ((_, sid), v) in self.tsb_self_penalty_until {
             collect_max_u64(&mut legacy.tsb_self_penalty_until, sid, v);
         }
-        legacy
+        (legacy_sim_times, legacy)
     }
 }
 
@@ -228,8 +154,8 @@ fn merge_max_u64_map(dst: &mut HashMap<i64, u64>, src: HashMap<i64, u64>) {
 
 /// One-way legacy migration (`#1541` Track G2b-3/G2b-4): merges legacy durable tactical rows
 /// (`lcl|...`, `lvd|...`, `tsb|...`) and legacy payload entries into `WorldStateSnapshot.combat_crimewatch_state`
-/// via `max(existing, v)`, strictly outside any `ctx.tactical_state` lock (`RANK_WORLD_INNER` 40 < `RANK_LEAF` 60)
-/// and performing zero DB writes when empty or already dominated.
+/// via `max(existing, v)`, strictly outside any `SystemRegistry::persisted_system_sim_times_s` lock
+/// (`RANK_WORLD_INNER` 40 < `RANK_LEAF` 60) and performing zero DB writes when empty or already dominated.
 fn merge_legacy_tactical_durable_into_db(
     db: &eve_db::WorldRepository,
     entries: LegacyTacticalDurableEntries,
@@ -454,11 +380,14 @@ struct PersistedServerRuntimeState {
 impl PersistedServerRuntimeState {
     #[cfg(test)]
     fn from_ctx(ctx: &ServerContext) -> Self {
-        let cur_db_key = db_ptr_key(&ctx.db);
-        let cur_inst_key = ctx.instance_id as usize;
-        let tactical_state = {
-            let tac = ctx.tactical_state.read().unwrap_or_else(|e| e.into_inner());
-            PersistedTacticalModulesPayload::from_state_for_keys(&tac, Some(cur_db_key), cur_inst_key)
+        let tactical_state = PersistedTacticalModulesPayload {
+            system_sim_time_s: ctx
+                .systems
+                .snapshot_system_sim_times_s()
+                .into_iter()
+                .map(|(sys_id, sim_s)| ((0_u8, sys_id), sim_s))
+                .collect(),
+            ..Default::default()
         };
         let fleet_extras_runtime = PersistedFleetExtrasPayload::from_ctx(ctx);
         let social_extras_runtime = PersistedSocialExtrasRuntimePayload::from_ctx(ctx);
@@ -537,7 +466,9 @@ impl PersistedServerRuntimeState {
             ctx.now_unix_secs() as f64,
             self.module_reactivation_cooldowns,
         );
-        ctx.systems.rehydrate_active_system_cooldowns_from_db();
+        if can_write_db && eve_db::lock_rank::held_lock_ranks().is_empty() {
+            ctx.systems.rehydrate_active_system_cooldowns_from_db();
+        }
         *ctx.phased_asteroid_fields
             .write()
             .unwrap_or_else(|e| e.into_inner()) = self.phased_asteroid_fields;
@@ -552,13 +483,8 @@ impl PersistedServerRuntimeState {
             });
         }
 
-        let cur_db_key = db_ptr_key(&ctx.db);
-        let cur_inst_key = ctx.instance_id as usize;
-        let legacy_durable = {
-            let mut tac = ctx.tactical_state.write().unwrap_or_else(|e| e.into_inner());
-            self.tactical_state
-                .apply_to_state(&mut tac, cur_db_key, cur_inst_key)
-        };
+        let (legacy_sim_times, legacy_durable) = self.tactical_state.into_migration_parts();
+        ctx.systems.replace_persisted_system_sim_times_s(legacy_sim_times);
         merge_legacy_tactical_durable_into_db(&ctx.db, legacy_durable, can_write_db);
 
         self.fleet_extras_runtime.apply_to_ctx(ctx);
@@ -573,13 +499,7 @@ fn clear_crash_lost_runtime_maps(ctx: &ServerContext) {
         .unwrap_or_else(|e| e.into_inner())
         .clear();
     ctx.systems.clear_all_ewar_state_sync();
-    {
-        let mut tac = ctx.tactical_state.write().unwrap_or_else(|e| e.into_inner());
-        tac.pending_wubble_probes.clear();
-        tac.active_wubble_debuffs.clear();
-        tac.active_interdiction_probes.clear();
-        tac.launcher_last_fire.clear();
-    }
+    ctx.systems.clear_all_tactical_runtime_sync();
     ctx.systems.clear_all_external_active_modules();
     if ctx.db.with_snapshot(|snap| {
         !snap.sov_runtime.entosis_active_links.is_empty()
@@ -593,11 +513,6 @@ fn clear_crash_lost_runtime_maps(ctx: &ServerContext) {
 }
 
 fn collect_checkpoint_batch_from_ctx(ctx: &ServerContext) -> Vec<(&'static str, Vec<(u32, String, String)>)> {
-    let cur_db_key = db_ptr_key(&ctx.db);
-    let cur_inst_key = ctx.instance_id as usize;
-    let keep_tac_key = |k: usize| k == cur_db_key || k == cur_inst_key;
-    let tac_tag = |k: usize| u8::from(k == cur_inst_key);
-
     let moon_probes_raw = ctx
         .active_moon_probes
         .read()
@@ -608,14 +523,7 @@ fn collect_checkpoint_batch_from_ctx(ctx: &ServerContext) -> Vec<(&'static str, 
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    let sim_times_raw = {
-        let tac = ctx.tactical_state.read().unwrap_or_else(|e| e.into_inner());
-        tac.system_sim_time_s
-            .iter()
-            .filter(|(&(k, _), _)| keep_tac_key(k))
-            .map(|(&(k, sys), &val)| ((tac_tag(k), sys), val))
-            .collect::<Vec<_>>()
-    };
+    let sim_times_raw = ctx.systems.snapshot_system_sim_times_s();
     let fleet_extras = PersistedFleetExtrasPayload::from_ctx(ctx);
     let social_extras = PersistedSocialExtrasRuntimePayload::from_ctx(ctx);
 
@@ -635,8 +543,8 @@ fn collect_checkpoint_batch_from_ctx(ctx: &ServerContext) -> Vec<(&'static str, 
     }
 
     let mut sim_rows = Vec::with_capacity(sim_times_raw.len());
-    for ((tag, sys_id), sim_s) in &sim_times_raw {
-        push_checked_row(&mut sim_rows, *sys_id, tag.to_string(), &((*tag, *sys_id), *sim_s));
+    for (sys_id, sim_s) in &sim_times_raw {
+        push_checked_row(&mut sim_rows, *sys_id, "0".to_string(), &((0_u8, *sys_id), *sim_s));
     }
 
     let durable_tac_rows = Vec::new();
@@ -765,15 +673,6 @@ fn load_checkpoints_into_ctx(ctx: &ServerContext, can_write_db: bool) -> Checkpo
         .write()
         .unwrap_or_else(|e| e.into_inner()) = phased.into_iter().map(|(sys, _, v)| (sys, v)).collect();
 
-    let cur_db_key = db_ptr_key(&ctx.db);
-    let cur_inst_key = ctx.instance_id as usize;
-    let untag = |tag: u8| -> usize {
-        if tag == 1 {
-            cur_inst_key
-        } else {
-            cur_db_key
-        }
-    };
     let mut legacy_durable = LegacyTacticalDurableEntries::default();
     for (_, _, entry) in durable_tac {
         match entry {
@@ -788,13 +687,17 @@ fn load_checkpoints_into_ctx(ctx: &ServerContext, can_write_db: bool) -> Checkpo
             }
         }
     }
-    {
-        let mut tac = ctx.tactical_state.write().unwrap_or_else(|e| e.into_inner());
-        tac.system_sim_time_s.clear();
-        for (_, _, ((tag, sys), sim_s)) in sim_times {
-            tac.system_sim_time_s.insert((untag(tag), sys), sim_s);
+    let mut restored_sim_times: HashMap<u32, f64> = HashMap::new();
+    for (_, _, ((_tag, sys), sim_s)) in sim_times {
+        if sim_s.is_finite() && sim_s > 0.0 {
+            restored_sim_times
+                .entry(sys)
+                .and_modify(|prev| *prev = prev.max(sim_s))
+                .or_insert(sim_s);
         }
     }
+    ctx.systems
+        .replace_persisted_system_sim_times_s(restored_sim_times);
     merge_legacy_tactical_durable_into_db(&ctx.db, legacy_durable, can_write_db);
 
     if let Some((_, _, payload)) = fleet_extras.into_iter().next() {
@@ -1076,69 +979,68 @@ mod tests {
     }
 
     #[test]
-    fn persisted_tactical_payload_tagging_remapping_sorting_and_is_empty() {
-        let mut st = TacticalModulesState::default();
-        let db_k = 1_111_usize;
-        let inst_k = 2_222_usize;
+    fn persisted_tactical_payload_legacy_migration_and_is_empty() {
+        assert!(PersistedTacticalModulesPayload::default().is_empty());
 
-        assert!(PersistedTacticalModulesPayload::from_state(&st, inst_k).is_empty());
-
-        // Populate entries keyed by both `db_k` (tag 0) and `inst_k` (tag 1) in reverse order to test sorting.
-        st.pending_wubble_probes.push((
-            inst_k,
-            PendingWubbleProbe {
-                probe_id: 90,
-                solar_system_id: 30_000_142,
-                position: DVec3::ZERO,
-                radius_m: 10_000.0,
-                remaining_arming_s: 3.0,
-                duration_s: 30.0,
-                velocity_multiplier: 0.5,
-                detonated: false,
-            },
-        ));
-        st.active_wubble_debuffs.insert(
-            (db_k, 100),
-            ActiveWubbleDebuff {
-                remaining_s: 15.0,
-                velocity_multiplier: 0.5,
-            },
-        );
-        st.active_interdiction_probes.insert(
-            (db_k, 130),
-            ActiveInterdictionProbe {
-                probe_id: 130,
-                probe_type_id: 22_778,
-                solar_system_id: 30_000_142,
-                remaining_s: 60.0,
-                is_wubble: false,
-            },
-        );
-        st.launcher_last_fire.insert(
-            (inst_k, 140),
-            LauncherFireStamp {
-                fired_unix: 500,
-                fired_tick: 12,
-                fired_sim_s: 12.0,
-            },
-        );
-        st.system_sim_time_s.insert((db_k, 30_000_142), 42.5);
-
-        let payload = PersistedTacticalModulesPayload::from_state(&st, inst_k);
+        // Populate legacy entries carrying both tag `0` and `1` (plus invalid non-positive sim time).
+        let payload = PersistedTacticalModulesPayload {
+            remote_assistance: Vec::new(),
+            lance_caster_lock_until: vec![((0, 500), 1_000), ((1, 500), 1_200)],
+            lance_victim_debuff_until: vec![((0, 600), 2_000)],
+            pending_wubble_probes: vec![(
+                1,
+                PendingWubbleProbe {
+                    probe_id: 90,
+                    solar_system_id: 30_000_142,
+                    position: DVec3::ZERO,
+                    radius_m: 10_000.0,
+                    remaining_arming_s: 3.0,
+                    duration_s: 30.0,
+                    velocity_multiplier: 0.5,
+                    detonated: false,
+                },
+            )],
+            active_wubble_debuffs: vec![(
+                (0, 100),
+                ActiveWubbleDebuff {
+                    remaining_s: 15.0,
+                    velocity_multiplier: 0.5,
+                },
+            )],
+            tsb_self_penalty_until: vec![((1, 700), 3_000)],
+            active_interdiction_probes: vec![(
+                (0, 130),
+                ActiveInterdictionProbe {
+                    probe_id: 130,
+                    probe_type_id: 22_778,
+                    solar_system_id: 30_000_142,
+                    remaining_s: 60.0,
+                    is_wubble: false,
+                },
+            )],
+            launcher_last_fire: vec![(
+                (1, 140),
+                LauncherFireStamp {
+                    fired_unix: 500,
+                    fired_tick: 12,
+                    fired_sim_s: 12.0,
+                },
+            )],
+            system_sim_time_s: vec![
+                ((0, 30_000_142), 42.5),
+                ((1, 30_000_142), 30.0),
+                ((0, 30_000_144), 0.0),
+                ((1, 30_000_145), -5.0),
+            ],
+        };
         assert!(!payload.is_empty());
-        assert!(payload.remote_assistance.is_empty());
 
-        // Remap into a fresh `new_db_k` and `new_inst_k`
-        let new_db_k = 8_888_usize;
-        let new_inst_k = 9_999_usize;
-        let mut restored = TacticalModulesState::default();
-        let legacy_durable = payload.apply_to_state(&mut restored, new_db_k, new_inst_k);
-        assert!(legacy_durable.is_empty());
-        assert_eq!(restored.pending_wubble_probes[0].0, new_inst_k);
-        assert!(restored.active_wubble_debuffs.contains_key(&(new_db_k, 100)));
-        assert!(restored.active_interdiction_probes.contains_key(&(new_db_k, 130)));
-        assert_eq!(restored.launcher_last_fire[&(new_inst_k, 140)].fired_unix, 500);
-        assert_eq!(restored.system_sim_time_s[&(new_db_k, 30_000_142)], 42.5);
+        let (sim_times, legacy_durable) = payload.into_migration_parts();
+        assert_eq!(sim_times.len(), 1);
+        assert_eq!(sim_times.get(&30_000_142).copied(), Some(42.5));
+        assert_eq!(legacy_durable.lance_caster_lock_until.get(&500), Some(&1_200));
+        assert_eq!(legacy_durable.lance_victim_debuff_until.get(&600), Some(&2_000));
+        assert_eq!(legacy_durable.tsb_self_penalty_until.get(&700), Some(&3_000));
 
         // Legacy checkpoint JSON carrying `remote_assistance` deserializes cleanly and stays crash-lost.
         let legacy_ra_json = serde_json::json!({
@@ -1157,10 +1059,9 @@ mod tests {
         let parsed_legacy_ra: PersistedTacticalModulesPayload =
             serde_json::from_value(legacy_ra_json).expect("legacy remote_assistance json");
         assert_eq!(parsed_legacy_ra.remote_assistance.len(), 1);
-        let mut legacy_restored = TacticalModulesState::default();
-        assert!(parsed_legacy_ra
-            .apply_to_state(&mut legacy_restored, new_db_k, new_inst_k)
-            .is_empty());
+        let (ra_sim, ra_durable) = parsed_legacy_ra.into_migration_parts();
+        assert!(ra_sim.is_empty());
+        assert!(ra_durable.is_empty());
     }
 
     #[test]
@@ -1366,21 +1267,24 @@ mod tests {
         }
         assert_eq!(intern_ewar_kind("unknown_ewar"), "electronic");
 
-        // PersistedTacticalModulesPayload::is_empty and tag/untag round-trip across db_key vs inst_key
-        let mut st = TacticalModulesState::default();
-        let empty_p = PersistedTacticalModulesPayload::from_state(&st, 200);
+        // PersistedTacticalModulesPayload::is_empty and legacy system_sim_time_s max-collapse
+        let empty_p = PersistedTacticalModulesPayload::default();
         assert!(empty_p.is_empty());
 
-        st.system_sim_time_s.insert((100, 30_000_142), 99.0);
-        st.system_sim_time_s.insert((200, 30_000_144), 88.0);
-        let non_empty_p = PersistedTacticalModulesPayload::from_state(&st, 200);
+        let non_empty_p = PersistedTacticalModulesPayload {
+            system_sim_time_s: vec![
+                ((0, 30_000_142), 99.0),
+                ((1, 30_000_142), 105.0),
+                ((1, 30_000_144), 88.0),
+            ],
+            ..Default::default()
+        };
         assert!(!non_empty_p.is_empty());
 
-        let mut restored = TacticalModulesState::default();
-        let legacy_durable = non_empty_p.apply_to_state(&mut restored, 300, 400);
+        let (restored_sim, legacy_durable) = non_empty_p.into_migration_parts();
         assert!(legacy_durable.is_empty());
-        assert_eq!(restored.system_sim_time_s.get(&(300, 30_000_142)), Some(&99.0));
-        assert_eq!(restored.system_sim_time_s.get(&(400, 30_000_144)), Some(&88.0));
+        assert_eq!(restored_sim.get(&30_000_142), Some(&105.0));
+        assert_eq!(restored_sim.get(&30_000_144), Some(&88.0));
 
         // session_transition helpers: clear_session_character_state, apply_session_from_character, build_session_state_keyval, spec builders
         let ctx = ServerContext::new();
@@ -1497,9 +1401,18 @@ mod tests {
         let sys_id = 30_000_142_u32;
         let sys_h = ctx.systems.get_or_spawn(sys_id);
 
-        // 1. Direct `clear_crash_lost_runtime_maps` must drop `tactical_state` before
-        //    acquiring `SystemActorState` (`RANK_ACTOR_STATE < RANK_LEAF`), clearing both
-        //    `sov_runtime` entosis maps and actor-owned external active modules + cached views.
+        // 1. Direct `clear_crash_lost_runtime_maps` clears `sov_runtime` entosis maps,
+        //    actor-owned tactical runtime, and external active modules + cached views, while
+        //    preserving durable `persisted_system_sim_times_s`.
+        ctx.systems.set_persisted_system_sim_time_s(sys_id, 42.0);
+        let _ = sys_h.insert_active_wubble_debuff_sync(
+            700_001,
+            ActiveWubbleDebuff {
+                remaining_s: 10.0,
+                velocity_multiplier: 0.5,
+            },
+        );
+        assert!(sys_h.view().tactical.active_wubble_debuffs.contains_key(&700_001));
         ctx.systems.register_external_active_module(sys_id, 700_001, 800_001);
         assert!(ctx.systems.is_module_active_sync(sys_id, 700_001, 800_001));
         assert!(sys_h.active_module_ships.read().unwrap().contains(&700_001));
@@ -1531,6 +1444,8 @@ mod tests {
         assert!(!ctx.systems.is_module_active_sync(sys_id, 700_001, 800_001));
         assert!(!sys_h.active_module_ships.read().unwrap().contains(&700_001));
         assert!(!sys_h.view().has_active_module(700_001));
+        assert!(sys_h.view().tactical.is_empty());
+        assert_eq!(ctx.systems.persisted_system_sim_time_s(sys_id), 42.0);
 
         // 2. Full `hydrate_server_runtime_from_db()` path clears seeded `sov_runtime` entosis maps
         //    and actor external active modules cleanly.
@@ -1729,7 +1644,7 @@ mod tests {
     #[test]
     fn legacy_tsb_and_lance_checkpoints_and_payload_migrate_with_max_and_clean_hydrate_is_zero_write() {
         // 1. Legacy `tsb|...`, `lcl|...`, and `lvd|...` checkpoint rows migrate via `max(existing, v)`
-        //    into `combat_crimewatch_state`, strictly outside any `tactical_state` lock.
+        //    into `combat_crimewatch_state`, strictly outside any `ServerContext` tactical lock.
         let ctx = test_ctx();
         ctx.db.with_mut_snapshot(|snap| {
             let cw = snap.combat_crimewatch_state.as_inner_mut();
@@ -1961,6 +1876,57 @@ mod tests {
                 .lance_victim_debuff_until
                 .contains_key(&335));
         });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn apply_to_ctx_under_write_lock_with_live_actor_clears_and_advances_without_panic() {
+        let ctx_locked = test_ctx();
+        let h_locked = ctx_locked.systems.get_or_spawn(30_000_142);
+        h_locked
+            .insert_active_wubble_debuff_sync(
+                777_001,
+                crate::services::tactical_modules::ActiveWubbleDebuff {
+                    remaining_s: 15.0,
+                    velocity_multiplier: 0.70,
+                },
+            )
+            .expect("seed active wubble debuff before write lock");
+        h_locked
+            .advance_sim_elapsed_secs_sync(12.0)
+            .expect("seed sim clock before write lock");
+        let legacy_locked: PersistedServerRuntimeState = serde_json::from_value(serde_json::json!({
+            "tactical_state": {
+                "system_sim_time_s": [[[0, 30_000_142], 25.0]],
+                "tsb_self_penalty_until": [[[0, 333], 999]]
+            }
+        }))
+        .expect("parse legacy locked payload");
+        ctx_locked.db.with_mut_snapshot(|snap| {
+            let can_write = !ctx_locked.db.is_write_locked_by_current_thread();
+            assert!(!can_write);
+            legacy_locked.apply_to_ctx(&ctx_locked, can_write);
+            assert!(!snap
+                .combat_crimewatch_state
+                .tsb_self_penalty_until
+                .contains_key(&333));
+        });
+        for _ in 0..100 {
+            if h_locked.view().tactical.is_empty()
+                && (h_locked.sim_elapsed_secs() - 25.0).abs() < 1e-6
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            h_locked.view().tactical.is_empty(),
+            "deferred tactical clear must drain after write lock release"
+        );
+        assert!(
+            (h_locked.sim_elapsed_secs() - 25.0).abs() < 1e-6,
+            "deferred sim clock advance must apply after write lock release, got {}",
+            h_locked.sim_elapsed_secs()
+        );
     }
 
     #[test]

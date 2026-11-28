@@ -775,6 +775,11 @@ pub(in crate::system_actor) fn handle_protection_or_lifecycle_command(
                         exec_ctx.post_unlock_ops,
                     );
                 }
+                crate::services::tactical_module_mechanics::on_probe_ball_removed_in_actor(
+                    exec_ctx.ballpark,
+                    &mut exec_ctx.actor_st.tactical,
+                    ball_id,
+                );
                 let _ = exec_ctx.ballpark.remove_ball(ball_id);
                 exec_ctx.actor_st.protection_registry.remove(&ball_id);
                 super::drones::clear_drone_runtime_in_state(exec_ctx.actor_st, ball_id);
@@ -784,12 +789,12 @@ pub(in crate::system_actor) fn handle_protection_or_lifecycle_command(
             }
             let tick = exec_ctx.ballpark.current_tick;
             let before_cycles = exec_ctx.actor_st.active_module_cycles.len();
-            crate::services::tactical_module_mechanics::on_probe_ball_removed_in_actor(
-                exec_ctx.ballpark,
-                &exec_ctx.actor_st.db_opt,
-                exec_ctx.actor_st.tactical_state.as_ref(),
-                ball_id,
-            );
+            let active_wubble_debuff = exec_ctx
+                .actor_st
+                .tactical
+                .active_wubble_debuffs
+                .get(&ball_id)
+                .copied();
             let deact_guard = read_deact_hook(exec_ctx);
             if accept_docking_target.is_some() {
                 emit_propulsion_stop_fx_before_detach(
@@ -862,6 +867,11 @@ pub(in crate::system_actor) fn handle_protection_or_lifecycle_command(
             *exec_ctx.removed_checkpoint_ball = Some(ball_id);
             let combat_state = exec_ctx.ballpark.combat_states.get(&ball_id).cloned();
             let slim_meta = exec_ctx.ballpark.ball_slim_meta.get(&ball_id).cloned();
+            crate::services::tactical_module_mechanics::on_probe_ball_removed_in_actor(
+                exec_ctx.ballpark,
+                &mut exec_ctx.actor_st.tactical,
+                ball_id,
+            );
             let removed = if let Some((station_id, station_pos)) = accept_docking_target {
                 if exec_ctx.ballpark.balls.contains_key(&station_id) {
                     exec_ctx.ballpark.accept_docking(ball_id, station_id)
@@ -893,6 +903,7 @@ pub(in crate::system_actor) fn handle_protection_or_lifecycle_command(
                     cycles_cleared,
                     removed_own_cycles,
                     pre_cleanup_combat_flags,
+                    active_wubble_debuff,
                 }),
             );
             None
@@ -911,7 +922,19 @@ pub(in crate::system_actor) fn handle_protection_or_lifecycle_command(
             }
             let removed_own_cycles = std::mem::take(&mut taken.removed_own_cycles);
             let pre_cleanup_combat_flags = taken.pre_cleanup_combat_flags.take();
+            let restored_wubble_debuff = taken.active_wubble_debuff.take();
             exec_ctx.ball_spawn_tokens.remove(&ball_id);
+            if let Some(debuff) = restored_wubble_debuff {
+                exec_ctx
+                    .actor_st
+                    .tactical
+                    .active_wubble_debuffs
+                    .insert(ball_id, debuff);
+                exec_ctx
+                    .ballpark
+                    .active_wubble_multipliers
+                    .insert(ball_id, debuff.velocity_multiplier);
+            }
             let deact_guard = read_deact_hook(exec_ctx);
             let tick = cycles_tackle::spawn_ball_with_combat_in_actor_collecting(
                 exec_ctx.solar_system_id,
@@ -952,6 +975,16 @@ pub(in crate::system_actor) fn handle_protection_or_lifecycle_command(
                 exec_ctx.post_unlock_ops,
             );
             *exec_ctx.spawned_checkpoint_ball = Some(ball_id);
+            if let Some(debuff) = restored_wubble_debuff {
+                let wubble_mults =
+                    std::collections::HashMap::from([(ball_id, debuff.velocity_multiplier)]);
+                cycles_tackle::reconcile_velocity_for_ship(
+                    exec_ctx.ballpark,
+                    ball_id,
+                    &exec_ctx.actor_st.active_module_cycles,
+                    &wubble_mults,
+                );
+            }
             sync_ball_protection_in_actor(exec_ctx.ballpark, exec_ctx.actor_st, ball_id);
             sync_positions_and_active_ships(exec_ctx);
             defer_barrier_cmd_reply(exec_ctx, reply, Ok(tick));

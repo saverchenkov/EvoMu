@@ -607,6 +607,13 @@ fn system_command_all_variants_construct_and_match() {
             SystemCommand::FlushDirtyConditionCheckpointSync { .. } => "FlushDirtyConditionCheckpointSync",
             SystemCommand::StepFullTick { .. } => "StepFullTick",
             SystemCommand::TryRemoveModuleCycle { .. } => "TryRemoveModuleCycle",
+            SystemCommand::GetInterdictionLauncherLastFire { .. } => {
+                "GetInterdictionLauncherLastFire"
+            }
+            SystemCommand::RecordInterdictionProbeLaunch { .. } => "RecordInterdictionProbeLaunch",
+            SystemCommand::ClearTacticalRuntime { .. } => "ClearTacticalRuntime",
+            SystemCommand::AdvanceSimElapsedSecs { .. } => "AdvanceSimElapsedSecs",
+            SystemCommand::InsertActiveWubbleDebuff { .. } => "InsertActiveWubbleDebuff",
             #[cfg(any(test, feature = "testkit"))]
             SystemCommand::TestAccess { .. } => "TestAccess",
         }
@@ -724,6 +731,7 @@ fn system_command_all_variants_construct_and_match() {
                 cycles_cleared: 0,
                 removed_own_cycles: Vec::new(),
                 pre_cleanup_combat_flags: None,
+                active_wubble_debuff: None,
             },
             reply: oneshot::channel().0,
         },
@@ -1503,6 +1511,42 @@ fn system_command_all_variants_construct_and_match() {
             wait_for_post_unlock: false,
             reply: oneshot::channel().0,
         },
+        SystemCommand::GetInterdictionLauncherLastFire {
+            module_id: 2,
+            reply: oneshot::channel().0,
+        },
+        SystemCommand::RecordInterdictionProbeLaunch {
+            module_id: 2,
+            stamp: crate::services::tactical_module_mechanics::LauncherFireStamp {
+                fired_unix: 10,
+                fired_tick: 1,
+                fired_sim_s: 1.0,
+            },
+            probe: crate::services::tactical_module_mechanics::ActiveInterdictionProbe {
+                probe_id: 3,
+                probe_type_id: 22_778,
+                solar_system_id: 30_000_142,
+                remaining_s: 60.0,
+                is_wubble: false,
+            },
+            pending_wubble: None,
+            reply: oneshot::channel().0,
+        },
+        SystemCommand::ClearTacticalRuntime {
+            reply: oneshot::channel().0,
+        },
+        SystemCommand::AdvanceSimElapsedSecs {
+            sim_s: 1.0,
+            reply: oneshot::channel().0,
+        },
+        SystemCommand::InsertActiveWubbleDebuff {
+            ship_id: 1,
+            debuff: crate::services::tactical_modules::ActiveWubbleDebuff {
+                remaining_s: 5.0,
+                velocity_multiplier: 0.7,
+            },
+            reply: oneshot::channel().0,
+        },
         #[cfg(any(test, feature = "testkit"))]
         SystemCommand::TestAccess {
             op: TestAccessOp::new(|_, _| {}),
@@ -1512,9 +1556,9 @@ fn system_command_all_variants_construct_and_match() {
     ];
     let tags: Vec<&'static str> = cmds.into_iter().map(tag_of).collect();
     if cfg!(any(test, feature = "testkit")) {
-        assert_eq!(tags.len(), 195);
+        assert_eq!(tags.len(), 200);
     } else {
-        assert_eq!(tags.len(), 194);
+        assert_eq!(tags.len(), 199);
     }
     assert_eq!(tags[0], "SpawnBall");
     assert_eq!(tags[69], "FlushPeerObserverUpdates");
@@ -1569,8 +1613,13 @@ fn system_command_all_variants_construct_and_match() {
     assert_eq!(tags[164], "RefreshStargateActivationStates");
     assert_eq!(tags[192], "StepFullTick");
     assert_eq!(tags[193], "TryRemoveModuleCycle");
+    assert_eq!(tags[194], "GetInterdictionLauncherLastFire");
+    assert_eq!(tags[195], "RecordInterdictionProbeLaunch");
+    assert_eq!(tags[196], "ClearTacticalRuntime");
+    assert_eq!(tags[197], "AdvanceSimElapsedSecs");
+    assert_eq!(tags[198], "InsertActiveWubbleDebuff");
     #[cfg(any(test, feature = "testkit"))]
-    assert_eq!(tags[194], "TestAccess");
+    assert_eq!(tags[199], "TestAccess");
 }
 
 #[test]
@@ -1612,6 +1661,47 @@ fn system_command_may_mutate_system_view_classifies_reads_vs_writes() {
     }
     .may_mutate_system_view());
     assert!(!SystemCommand::FlushFighterCheckpoint {
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(!SystemCommand::GetInterdictionLauncherLastFire {
+        module_id: 2,
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::RecordInterdictionProbeLaunch {
+        module_id: 2,
+        stamp: crate::services::tactical_module_mechanics::LauncherFireStamp {
+            fired_unix: 10,
+            fired_tick: 1,
+            fired_sim_s: 1.0,
+        },
+        probe: crate::services::tactical_module_mechanics::ActiveInterdictionProbe {
+            probe_id: 3,
+            probe_type_id: 22_778,
+            solar_system_id: 30_000_142,
+            remaining_s: 60.0,
+            is_wubble: false,
+        },
+        pending_wubble: None,
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::ClearTacticalRuntime {
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::AdvanceSimElapsedSecs {
+        sim_s: 1.0,
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::InsertActiveWubbleDebuff {
+        ship_id: 1,
+        debuff: crate::services::tactical_modules::ActiveWubbleDebuff {
+            remaining_s: 5.0,
+            velocity_multiplier: 0.7,
+        },
         reply: oneshot::channel().0,
     }
     .may_mutate_system_view());

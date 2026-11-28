@@ -3605,8 +3605,7 @@ fn drone_web_cycle_parsing_range_orphan_pruning_and_parent_unlock() {
 
 #[test]
 fn minion_cycle_deactivation_suppressed_on_physics_step_and_remove_ball() {
-    use crate::services::tactical_modules::TacticalModulesState;
-    use std::sync::RwLock;
+    use crate::services::tactical_modules::TacticalSystemRuntime;
 
     let sde_opt = Some(make_tackle_sde());
     let base_scram = HashMap::new();
@@ -3688,7 +3687,7 @@ fn minion_cycle_deactivation_suppressed_on_physics_step_and_remove_ball() {
             ..ActiveModuleCycle::default()
         },
     ];
-    let tactical_state = RwLock::new(TacticalModulesState::default());
+    let mut tactical_rt = TacticalSystemRuntime::default();
     let mut pending_actions = Vec::new();
     let mut pending_launches = Vec::new();
     let mut rack_heat = HashMap::new();
@@ -3715,7 +3714,7 @@ fn minion_cycle_deactivation_suppressed_on_physics_step_and_remove_ball() {
         &mut weapon_starts,
         &mut pending_launches,
         &None,
-        &tactical_state,
+        &mut tactical_rt,
         &mut pending_actions,
         0.0,
         1.0,

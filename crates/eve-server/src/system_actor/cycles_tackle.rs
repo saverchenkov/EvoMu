@@ -1625,8 +1625,7 @@ fn finish_ball_damage_command(
         );
         crate::services::tactical_module_mechanics::on_probe_ball_removed_in_actor(
             exec_ctx.ballpark,
-            &exec_ctx.actor_st.db_opt,
-            exec_ctx.actor_st.tactical_state.as_ref(),
+            &mut exec_ctx.actor_st.tactical,
             ball_id,
         );
         exec_ctx.actor_st.external_active_modules.retain(|&(sid, _)| sid != ball_id);
@@ -2143,7 +2142,7 @@ pub(in crate::system_actor) fn execute_pending_step_in_actor(
         &mut exec_ctx.actor_st.weapon_cycle_start_modules,
         &mut exec_ctx.actor_st.pending_missile_launches,
         &exec_ctx.actor_st.mechanic_rng_opt,
-        exec_ctx.actor_st.tactical_state.as_ref(),
+        &mut exec_ctx.actor_st.tactical,
         &mut exec_ctx.actor_st.pending_cycle_actions,
         exec_ctx.actor_st.sim_elapsed_secs,
         dt_sim,
@@ -2206,14 +2205,8 @@ pub(in crate::system_actor) fn execute_pending_step_in_actor(
         &mut exec_ctx.actor_st.pending_cycle_actions,
     );
     let cycle_actions = exec_ctx.actor_st.pending_cycle_actions.clone();
-    if let Some(db) = exec_ctx.actor_st.db_opt.as_ref() {
-        for &(target_ball_id, _) in &destroyed_balls {
-            crate::services::tactical_module_mechanics::on_probe_ball_removed_in_actor(
-                exec_ctx.ballpark,
-                &exec_ctx.actor_st.db_opt,
-                exec_ctx.actor_st.tactical_state.as_ref(),
-                target_ball_id,
-            );
+    for &(target_ball_id, _) in &destroyed_balls {
+        if let Some(db) = exec_ctx.actor_st.db_opt.as_ref() {
             crate::services::pve_special_sites_abyssal::on_abyssal_room_npc_destroyed_in_ballpark_collecting(
                 exec_ctx.ballpark,
                 db,
@@ -2315,6 +2308,11 @@ pub(in crate::system_actor) fn execute_pending_step_in_actor(
                 .external_active_modules
                 .retain(|(sid, _)| !dead_ids.contains(sid));
             for &did in &dead_ids {
+                crate::services::tactical_module_mechanics::on_probe_ball_removed_in_actor(
+                    exec_ctx.ballpark,
+                    &mut exec_ctx.actor_st.tactical,
+                    did,
+                );
                 exec_ctx.actor_st.active_drone_miners.remove(&did);
                 exec_ctx.actor_st.drone_next_ready_unix.remove(&did);
                 super::weapon_effects::clear_removed_ball_weapon_effects_in_state(exec_ctx.actor_st, did);

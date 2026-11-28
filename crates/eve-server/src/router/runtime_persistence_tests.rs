@@ -933,7 +933,8 @@ async fn w4_mutant_killers_context_runtime_is_empty_ewar_probes_legacy_and_sync(
         ctx.combat_rng_seq.store(0, Ordering::Relaxed);
         ctx.cluster_tick_last_unix.store(0, Ordering::Relaxed);
         ctx.cluster_tick_persisted_unix.store(0, Ordering::Relaxed);
-        *ctx.tactical_state.write().unwrap() = Default::default();
+        ctx.systems.replace_persisted_system_sim_times_s(HashMap::new());
+        ctx.systems.clear_all_tactical_runtime_sync();
         *ctx.fleet_extras.lock().unwrap() = Default::default();
         *ctx.social_extras.lock().unwrap() = Default::default();
         *ctx.cluster_misc_state.lock().unwrap() = Default::default();
@@ -967,30 +968,20 @@ async fn w4_mutant_killers_context_runtime_is_empty_ewar_probes_legacy_and_sync(
         assert_eq!(ctx.ewar_starts_count_for_test(), 0);
     }
 
-    // 2. Durable vs Crash-lost fields of `TacticalModulesState` (foreign tag ignore + roundtrip)
+    // 2. Durable `persisted_system_sim_times_s` vs Crash-lost `TacticalSystemRuntime` fields
     {
         let (db, ctx) = fresh_ctx("tactical_fields.sqlite");
-        let dk = crate::services::tactical_modules::db_ptr_key(&ctx.db);
-        let inst = ctx.instance_id as usize;
-        // Foreign tag must be ignored
-        ctx.tactical_state
-            .write()
-            .unwrap()
-            .system_sim_time_s
-            .insert((999_888_777, 30_000_142), 100.0);
+        // Non-positive sim times are ignored and must not emit checkpoint rows.
+        ctx.systems.set_persisted_system_sim_time_s(30_000_142, 0.0);
         ctx.persist_server_runtime_to_db();
         assert!(
             !db.with_sqlite_conn(|conn| eve_db::sqlite_store::system_checkpoint::has_any_system_checkpoints(conn))
                 .expect("check checkpoints"),
-            "foreign tag must not persist"
+            "non-positive sim time must not persist"
         );
-        ctx.tactical_state.write().unwrap().system_sim_time_s.clear();
 
-        let assert_tac_persists = |label: &str, set: &dyn Fn(&mut crate::services::tactical_modules::TacticalModulesState, usize)| {
-            {
-                let mut ts = ctx.tactical_state.write().unwrap();
-                set(&mut ts, dk);
-            }
+        let assert_tac_persists = |label: &str, sys_id: u32, sim_s: f64| {
+            ctx.systems.set_persisted_system_sim_time_s(sys_id, sim_s);
             ctx.persist_server_runtime_to_db();
             assert!(
                 db.with_sqlite_conn(|conn| eve_db::sqlite_store::system_checkpoint::has_any_system_checkpoints(conn))
@@ -999,7 +990,8 @@ async fn w4_mutant_killers_context_runtime_is_empty_ewar_probes_legacy_and_sync(
             );
             let ctx2 = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db));
             ctx2.hydrate_server_runtime_from_db();
-            *ctx.tactical_state.write().unwrap() = Default::default();
+            assert_eq!(ctx2.systems.persisted_system_sim_time_s(sys_id), sim_s);
+            ctx.systems.replace_persisted_system_sim_times_s(HashMap::new());
             ctx.persist_server_runtime_to_db();
             assert!(
                 !db.with_sqlite_conn(|conn| eve_db::sqlite_store::system_checkpoint::has_any_system_checkpoints(conn))
@@ -1008,12 +1000,8 @@ async fn w4_mutant_killers_context_runtime_is_empty_ewar_probes_legacy_and_sync(
             );
         };
 
-        assert_tac_persists("system_sim_time_s", &|ts, k| {
-            ts.system_sim_time_s.insert((k, 30_000_142), 12.5);
-        });
-        assert_tac_persists("system_sim_time_s_inst", &|ts, _| {
-            ts.system_sim_time_s.insert((inst, 30_000_143), 15.0);
-        });
+        assert_tac_persists("system_sim_time_s", 30_000_142, 12.5);
+        assert_tac_persists("system_sim_time_s_alt", 30_000_143, 15.0);
         {
             use crate::services::tactical_modules::tactical_test_helpers::{
                 get_lance_caster_lock_until_for_scope, get_lance_victim_debuff_until_for_scope,
@@ -1050,19 +1038,6 @@ async fn w4_mutant_killers_context_runtime_is_empty_ewar_probes_legacy_and_sync(
             });
         }
 
-        let assert_tac_crash_lost = |label: &str, set: &dyn Fn(&mut crate::services::tactical_modules::TacticalModulesState, usize)| {
-            {
-                let mut ts = ctx.tactical_state.write().unwrap();
-                set(&mut ts, dk);
-            }
-            ctx.persist_server_runtime_to_db();
-            assert!(
-                !db.with_sqlite_conn(|conn| eve_db::sqlite_store::system_checkpoint::has_any_system_checkpoints(conn))
-                    .expect("check checkpoints"),
-                "crash-lost tactical field `{label}` must NOT persist into system_checkpoint"
-            );
-            *ctx.tactical_state.write().unwrap() = Default::default();
-        };
         {
             let _ = ctx.systems.get_or_spawn(30_000_142);
             crate::services::tactical_modules::tactical_test_helpers::set_projected_remote_assistance(
@@ -1127,10 +1102,23 @@ async fn w4_mutant_killers_context_runtime_is_empty_ewar_probes_legacy_and_sync(
             assert!(!has_active_entosis_link(&ctx, 13));
             assert!(!has_any_entosis_target_cycles(&ctx));
         }
-        assert_tac_crash_lost("pending_wubble_probes", &|ts, k| {
-            ts.pending_wubble_probes.push((
-                k,
-                PendingWubbleProbe {
+        let sys_tac = ctx.systems.get_or_spawn(30_000_142);
+        sys_tac
+            .record_interdiction_probe_launch(
+                21,
+                LauncherFireStamp {
+                    fired_unix: 100,
+                    fired_tick: 5,
+                    fired_sim_s: 5.0,
+                },
+                ActiveInterdictionProbe {
+                    probe_id: 20,
+                    probe_type_id: 22778,
+                    solar_system_id: 30_000_142,
+                    remaining_s: 60.0,
+                    is_wubble: false,
+                },
+                Some(PendingWubbleProbe {
                     probe_id: 16,
                     solar_system_id: 30_000_142,
                     position: DVec3::ZERO,
@@ -1139,40 +1127,31 @@ async fn w4_mutant_killers_context_runtime_is_empty_ewar_probes_legacy_and_sync(
                     duration_s: 30.0,
                     velocity_multiplier: 0.7,
                     detonated: false,
-                },
-            ));
-        });
-        assert_tac_crash_lost("active_wubble_debuffs", &|ts, k| {
-            ts.active_wubble_debuffs.insert(
-                (k, 17),
+                }),
+            )
+            .await
+            .expect("record interdiction probe launch");
+        sys_tac
+            .insert_active_wubble_debuff_sync(
+                17,
                 ActiveWubbleDebuff {
                     remaining_s: 12.0,
                     velocity_multiplier: 0.7,
                 },
-            );
-        });
-        assert_tac_crash_lost("active_interdiction_probes", &|ts, k| {
-            ts.active_interdiction_probes.insert(
-                (k, 20),
-                ActiveInterdictionProbe {
-                    probe_id: 20,
-                    probe_type_id: 22778,
-                    solar_system_id: 30_000_142,
-                    remaining_s: 60.0,
-                    is_wubble: false,
-                },
-            );
-        });
-        assert_tac_crash_lost("launcher_last_fire", &|ts, k| {
-            ts.launcher_last_fire.insert(
-                (k, 21),
-                LauncherFireStamp {
-                    fired_unix: 100,
-                    fired_tick: 5,
-                    fired_sim_s: 5.0,
-                },
-            );
-        });
+            )
+            .expect("insert active wubble debuff");
+        assert!(!sys_tac.view().tactical.is_empty());
+        ctx.persist_server_runtime_to_db();
+        assert!(
+            !db.with_sqlite_conn(|conn| eve_db::sqlite_store::system_checkpoint::has_any_system_checkpoints(conn))
+                .expect("check checkpoints"),
+            "crash-lost TacticalSystemRuntime fields must NOT persist into system_checkpoint"
+        );
+        sys_tac
+            .clear_tactical_runtime()
+            .await
+            .expect("clear tactical runtime");
+        assert!(sys_tac.view().tactical.is_empty());
     }
 
     // 3. Every Checkpointed vs CrashLost field in `collect_checkpoint_batch_from_ctx`

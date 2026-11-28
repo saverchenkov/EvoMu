@@ -5,6 +5,7 @@
 use super::{
     ActiveModuleCycle, ActiveNaniteRepair, AsteroidState, CharacterId,
     MiningExtractionResult, ProtectionBreakEvents, SystemCommand, TickBroadcast,
+    ACTOR_CMD_TIMEOUT,
 };
 use eve_db::lock_rank::{
     assert_no_locks_held, RankedMutex, RankedRwLock, RANK_ACTOR_STATE, RANK_BALLPARK, RANK_LEAF,
@@ -2208,6 +2209,163 @@ impl SystemHandle {
             c.ship_id == ship_id
                 && matches!(c.module_type_id, 28583 | 42890 | 58945 | 58950 | 62590 | 62591)
         })
+    }
+
+    pub async fn get_interdiction_launcher_last_fire(
+        &self,
+        module_id: i64,
+    ) -> Result<Option<crate::services::tactical_module_mechanics::LauncherFireStamp>, String> {
+        super::ball_ops::call_actor_result_with_deadline(
+            self,
+            "GetInterdictionLauncherLastFire",
+            ACTOR_CMD_TIMEOUT,
+            |reply| SystemCommand::GetInterdictionLauncherLastFire { module_id, reply },
+        )
+        .await
+    }
+
+    pub async fn record_interdiction_probe_launch(
+        &self,
+        module_id: i64,
+        stamp: crate::services::tactical_module_mechanics::LauncherFireStamp,
+        probe: crate::services::tactical_module_mechanics::ActiveInterdictionProbe,
+        pending_wubble: Option<crate::services::tactical_modules::PendingWubbleProbe>,
+    ) -> Result<(), String> {
+        super::ball_ops::call_actor_result_with_deadline(
+            self,
+            "RecordInterdictionProbeLaunch",
+            ACTOR_CMD_TIMEOUT,
+            move |reply| SystemCommand::RecordInterdictionProbeLaunch {
+                module_id,
+                stamp,
+                probe,
+                pending_wubble,
+                reply,
+            },
+        )
+        .await
+    }
+
+    pub async fn clear_tactical_runtime(&self) -> Result<(), String> {
+        super::ball_ops::call_actor_result_with_deadline(
+            self,
+            "ClearTacticalRuntime",
+            ACTOR_CMD_TIMEOUT,
+            |reply| SystemCommand::ClearTacticalRuntime { reply },
+        )
+        .await
+    }
+
+    fn send_cmd_sync_or_fire_and_forget<P>(
+        &self,
+        label: &'static str,
+        payload: P,
+        make_cmd: impl FnOnce(P, oneshot::Sender<Result<(), String>>) -> SystemCommand,
+        direct_fn: impl FnOnce(&mut super::ball_ops::BallOpsCtx<'_>, P) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let held = eve_db::lock_rank::held_lock_ranks();
+        if held.is_empty() {
+            return super::ball_ops::dispatch_actor_sync_with_deadline(
+                self,
+                label,
+                ACTOR_CMD_TIMEOUT,
+                payload,
+                make_cmd,
+                direct_fn,
+            );
+        }
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        let cmd = make_cmd(payload, reply_tx);
+        match self.try_send_actor_cmd(cmd) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(format!("system {} actor closed", self.solar_system_id))
+            }
+            Err(mpsc::error::TrySendError::Full(cmd)) => {
+                if let Some(rt) = self
+                    .actor_rt_handle
+                    .clone()
+                    .or_else(|| tokio::runtime::Handle::try_current().ok())
+                {
+                    let tx = self.cmd_tx.clone();
+                    rt.spawn(async move {
+                        let _ = tx.send(cmd).await;
+                    });
+                    Ok(())
+                } else if !held.iter().any(|&r| r >= eve_db::lock_rank::RANK_LEAF) {
+                    let tx = self.cmd_tx.clone();
+                    self.enqueue_post_unlock_action(Box::new(move || {
+                        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                            rt.spawn(async move {
+                                let _ = tx.send(cmd).await;
+                            });
+                        } else {
+                            let _ = tx.blocking_send(cmd);
+                        }
+                    }));
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "system {} actor mailbox full while holding leaf lock for {label}",
+                        self.solar_system_id
+                    ))
+                }
+            }
+        }
+    }
+
+    pub fn clear_tactical_runtime_sync(&self) -> Result<(), String> {
+        self.send_cmd_sync_or_fire_and_forget(
+            "ClearTacticalRuntime",
+            (),
+            |(), reply| SystemCommand::ClearTacticalRuntime { reply },
+            |ctx, ()| {
+                ctx.actor_st.tactical.clear();
+                ctx.ballpark.active_wubble_multipliers.clear();
+                Ok(())
+            },
+        )
+    }
+
+    pub(crate) fn advance_sim_elapsed_secs_sync(&self, sim_s: f64) -> Result<(), String> {
+        if !(sim_s.is_finite() && sim_s > self.sim_elapsed_secs()) {
+            return Ok(());
+        }
+        self.send_cmd_sync_or_fire_and_forget(
+            "AdvanceSimElapsedSecs",
+            sim_s,
+            |sim_s, reply| SystemCommand::AdvanceSimElapsedSecs { sim_s, reply },
+            |ctx, sim_s| {
+                super::advance_sim_elapsed_secs_in_state(ctx.actor_st, sim_s);
+                Ok(())
+            },
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_active_wubble_debuff_sync(
+        &self,
+        ship_id: i64,
+        debuff: crate::services::tactical_modules::ActiveWubbleDebuff,
+    ) -> Result<(), String> {
+        super::ball_ops::dispatch_actor_sync_with_deadline(
+            self,
+            "InsertActiveWubbleDebuff",
+            ACTOR_CMD_TIMEOUT,
+            (ship_id, debuff),
+            |(ship_id, debuff), reply| SystemCommand::InsertActiveWubbleDebuff {
+                ship_id,
+                debuff,
+                reply,
+            },
+            |ctx, (ship_id, debuff)| {
+                ctx.actor_st
+                    .tactical
+                    .active_wubble_debuffs
+                    .insert(ship_id, debuff);
+                Ok(())
+            },
+        )
     }
 
     pub async fn record_incoming_armor_damage(

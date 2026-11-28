@@ -443,11 +443,7 @@ fn test_issue_874_rehydrate_preserves_live_runtime_maps_on_checkpoint_sql_error(
             arrival_unix_secs: 1_800_000_060,
         });
     assert!(ctx.mark_signature_scanned(90_000_001, 30_000_142, 874));
-    ctx.tactical_state
-        .write()
-        .unwrap()
-        .system_sim_time_s
-        .insert((0, 30_000_142), 123.5);
+    ctx.systems.set_persisted_system_sim_time_s(30_000_142, 123.5);
     crate::router::session_transition::seed_session_change_timer(
         &ctx,
         98_874,
@@ -482,14 +478,9 @@ fn test_issue_874_rehydrate_preserves_live_runtime_maps_on_checkpoint_sql_error(
         "checkpoint read error must not wipe DB-owned scanned_signatures (#874)"
     );
     assert_eq!(
-        ctx.tactical_state
-            .read()
-            .unwrap()
-            .system_sim_time_s
-            .get(&(0, 30_000_142))
-            .copied(),
-        Some(123.5),
-        "checkpoint read error must not reset tactical_state (#874)"
+        ctx.systems.persisted_system_sim_time_s(30_000_142),
+        123.5,
+        "checkpoint read error must not reset persisted_system_sim_times_s (#874)"
     );
     assert!(
         crate::router::session_transition::get_session_change_timer(&ctx, 98_874).is_some(),

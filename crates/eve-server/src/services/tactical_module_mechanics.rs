@@ -5,12 +5,11 @@
 
 use crate::router::ServerContext;
 use crate::services::inventory_fitting::fitting_module_cycles::set_modules_reload_until;
-use crate::services::tactical_modules::{self, TacticalModulesState};
+use crate::services::tactical_modules::{self, TacticalSystemRuntime};
 use crate::system_actor::post_unlock::{
     execute_post_unlock_ops_for_standalone, PostUnlockIntent, PostUnlockOps,
 };
 use crate::system_actor::{ActiveModuleCycle, SystemHandle};
-use eve_db::lock_rank::AnyRwLock;
 use eve_db::{InventoryFlag, InventoryItemRecord, WorldRepository, WorldStateSnapshot};
 use eve_destiny::{Ball, BallId, Ballpark, CombatState, MovementMode, SlimItemMeta};
 use eve_dogma::{FittedModule, ShipFittingEngine};
@@ -113,6 +112,27 @@ pub fn validate_module_fitting_constraints(
     Ok(())
 }
 
+fn system_actor_rpc_err(message: String) -> BridgeRpcError {
+    BridgeRpcError {
+        code: "SystemActorError".into(),
+        message,
+        client_error: None,
+    }
+}
+
+fn restore_ship_items_backup(
+    ctx: &ServerContext,
+    ship_id: i64,
+    backup: Vec<(i64, InventoryItemRecord)>,
+) {
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.retain(|_, it| it.location_id != ship_id);
+        for (k, v) in backup {
+            snap.items.insert(k, v);
+        }
+    });
+}
+
 /// Validates and launches an Interdiction Sphere Launcher (`group 589`) probe (`22778` Warp Disrupt Probe,
 /// `34260` Surgical Warp Disrupt Probe, `41402` Phobetor Warp Disrupt Probe, `56748` Stasis Webification Probe),
 /// enforcing firing cadence (`5 s`), launcher capacity (`15 m3`), `60 s` reload when empty, spawning the
@@ -182,23 +202,23 @@ pub async fn activate_interdiction_sphere_launcher(
         .copied()
         .unwrap_or(5_000.0)
         / 1000.0;
-    let db_key = tactical_modules::db_ptr_key(&ctx.db);
+    let current_sim_s = sys.sim_elapsed_secs();
+    if let Some(stamp) = sys
+        .get_interdiction_launcher_last_fire(module_id)
+        .await
+        .map_err(system_actor_rpc_err)?
     {
-        let st = ctx.tactical_state.read().unwrap_or_else(|e| e.into_inner());
-        let current_sim_s = st.system_sim_time_s.get(&(db_key, sys_id)).copied().unwrap_or(0.0);
-        if let Some(&stamp) = st.launcher_last_fire.get(&(db_key, module_id)) {
-            let elapsed_unix = now_unix.saturating_sub(stamp.fired_unix) as f64;
-            let elapsed_ticks = current_tick.saturating_sub(stamp.fired_tick) as f64;
-            let elapsed_sim = (current_sim_s - stamp.fired_sim_s).max(0.0);
-            if elapsed_unix.max(elapsed_ticks).max(elapsed_sim) + 1e-6 < cadence_s {
-                return Err(BridgeRpcError {
-                    code: "ModuleReactivationDelay".into(),
-                    message: format!(
-                        "Interdiction Sphere Launcher firing cadence ({cadence_s:.0}s) has not elapsed"
-                    ),
-                    client_error: None,
-                });
-            }
+        let elapsed_unix = now_unix.saturating_sub(stamp.fired_unix) as f64;
+        let elapsed_ticks = current_tick.saturating_sub(stamp.fired_tick) as f64;
+        let elapsed_sim = (current_sim_s - stamp.fired_sim_s).max(0.0);
+        if elapsed_unix.max(elapsed_ticks).max(elapsed_sim) + 1e-6 < cadence_s {
+            return Err(BridgeRpcError {
+                code: "ModuleReactivationDelay".into(),
+                message: format!(
+                    "Interdiction Sphere Launcher firing cadence ({cadence_s:.0}s) has not elapsed"
+                ),
+                client_error: None,
+            });
         }
     }
 
@@ -522,44 +542,50 @@ pub async fn activate_interdiction_sphere_launcher(
         )
         .await
     {
-        ctx.db.with_mut_snapshot(|snap| {
-            snap.items.retain(|_, it| it.location_id != ship_id);
-            for (k, v) in ship_items_backup {
-                snap.items.insert(k, v);
-            }
-        });
-        return Err(BridgeRpcError {
-            code: "SystemActorError".into(),
-            message: e,
-            client_error: None,
-        });
+        restore_ship_items_backup(ctx, ship_id, ship_items_backup);
+        return Err(system_actor_rpc_err(e));
     }
     if !is_wubble_probe {
         if let Err(e) = sys.add_interdiction_sphere(probe_id, ship_pos, bubble_radius).await {
             let _ = sys.remove_ball(probe_id).await;
-            ctx.db.with_mut_snapshot(|snap| {
-                snap.items.retain(|_, it| it.location_id != ship_id);
-                for (k, v) in ship_items_backup {
-                    snap.items.insert(k, v);
-                }
-            });
-            return Err(BridgeRpcError {
-                code: "SystemActorError".into(),
-                message: e,
-                client_error: None,
-            });
+            restore_ship_items_backup(ctx, ship_id, ship_items_backup);
+            return Err(system_actor_rpc_err(e));
         }
     }
 
-    if is_wubble_probe {
-        tactical_modules::register_launched_wubble_probe(
-            ctx,
+    let pending_wubble = is_wubble_probe.then(|| {
+        tactical_modules::build_pending_wubble_probe(
+            &ctx.sde,
             probe_id,
             probe_type_id,
             sys_id,
             ship_pos,
             bubble_radius,
-        );
+        )
+    });
+
+    if let Err(e) = sys
+        .record_interdiction_probe_launch(
+            module_id,
+            LauncherFireStamp {
+                fired_unix: now_unix,
+                fired_tick: current_tick,
+                fired_sim_s: sys.sim_elapsed_secs(),
+            },
+            ActiveInterdictionProbe {
+                probe_id,
+                probe_type_id,
+                solar_system_id: sys_id,
+                remaining_s: lifetime_s,
+                is_wubble: is_wubble_probe,
+            },
+            pending_wubble,
+        )
+        .await
+    {
+        let _ = sys.remove_ball(probe_id).await;
+        restore_ship_items_backup(ctx, ship_id, ship_items_backup);
+        return Err(system_actor_rpc_err(e));
     }
 
     if auto_reloaded > 0 {
@@ -577,29 +603,6 @@ pub async fn activate_interdiction_sphere_launcher(
     }
     if remaining_in_launcher == 0 || auto_reloaded > 0 {
         ctx.invalidate_ship_fitting(ship_id);
-    }
-
-    {
-        let mut st = ctx.tactical_state.write().unwrap_or_else(|e| e.into_inner());
-        let current_sim_s = st.system_sim_time_s.get(&(db_key, sys_id)).copied().unwrap_or(0.0);
-        st.launcher_last_fire.insert(
-            (db_key, module_id),
-            LauncherFireStamp {
-                fired_unix: now_unix,
-                fired_tick: current_tick,
-                fired_sim_s: current_sim_s,
-            },
-        );
-        st.active_interdiction_probes.insert(
-            (db_key, probe_id),
-            ActiveInterdictionProbe {
-                probe_id,
-                probe_type_id,
-                solar_system_id: sys_id,
-                remaining_s: lifetime_s,
-                is_wubble: is_wubble_probe,
-            },
-        );
     }
 
     if let Some(scene) = crate::router::notify_registry::BallparkScene::try_solar_system(sys_id) {
@@ -643,53 +646,40 @@ pub async fn is_untargetable_interdiction_probe(
     false
 }
 
-/// Cleans up warp bubble and probe tracking when `probe_id` is destroyed or removed from `ballpark`.
+/// Cleans up warp-bubble, probe, and active wubble-debuff tracking when `ball_id` leaves
+/// `ballpark` (probe expiry/destruction, ship dock/jump/removal, or combat destruction).
 pub fn on_probe_ball_removed_in_actor(
     ballpark: &mut Ballpark,
-    db_opt: &Option<Arc<WorldRepository>>,
-    tactical_state: &dyn AnyRwLock<TacticalModulesState>,
-    probe_id: BallId,
+    tactical: &mut TacticalSystemRuntime,
+    ball_id: BallId,
 ) {
-    ballpark.remove_warp_bubble(probe_id);
-    if let Some(db_ref) = db_opt {
-        let db_key = tactical_modules::db_ptr_key(db_ref);
-        let mut st = tactical_state.write().unwrap_or_else(|e| e.into_inner());
-        st.active_interdiction_probes.remove(&(db_key, probe_id));
-        st.pending_wubble_probes
-            .retain(|&(k, ref p)| !(k == db_key && p.probe_id == probe_id));
-    }
+    ballpark.remove_warp_bubble(ball_id);
+    ballpark.active_wubble_multipliers.remove(&ball_id);
+    tactical.active_wubble_debuffs.remove(&ball_id);
+    tactical.active_interdiction_probes.remove(&ball_id);
+    tactical
+        .pending_wubble_probes
+        .retain(|p| p.probe_id != ball_id);
 }
 
 /// Advances lifetimes of active interdiction probes in `ballpark` and despawns expired probes & bubbles.
 pub fn step_interdiction_probes_lifetime(
     ballpark: &mut Ballpark,
-    db_opt: &Option<Arc<WorldRepository>>,
-    tactical_state: &dyn AnyRwLock<TacticalModulesState>,
+    tactical: &mut TacticalSystemRuntime,
     dt: f64,
 ) {
-    let Some(db_ref) = db_opt else {
-        return;
-    };
-    let db_key = tactical_modules::db_ptr_key(db_ref);
     let mut expired_ids = Vec::new();
-    {
-        let mut st = tactical_state.write().unwrap_or_else(|e| e.into_inner());
-        *st.system_sim_time_s
-            .entry((db_key, ballpark.solar_system_id))
-            .or_insert(0.0) += dt;
-        for (&(k, pid), probe) in st.active_interdiction_probes.iter_mut() {
-            if k == db_key && probe.solar_system_id == ballpark.solar_system_id {
-                probe.remaining_s -= dt;
-                if probe.remaining_s <= 1e-6 {
-                    expired_ids.push(pid);
-                }
+    for (&pid, probe) in tactical.active_interdiction_probes.iter_mut() {
+        if probe.solar_system_id == ballpark.solar_system_id {
+            probe.remaining_s -= dt;
+            if probe.remaining_s <= 1e-6 {
+                expired_ids.push(pid);
             }
         }
-        for &pid in &expired_ids {
-            st.active_interdiction_probes.remove(&(db_key, pid));
-            st.pending_wubble_probes
-                .retain(|&(k, ref p)| !(k == db_key && p.probe_id == pid));
-        }
+    }
+    for &pid in &expired_ids {
+        tactical.active_interdiction_probes.remove(&pid);
+        tactical.pending_wubble_probes.retain(|p| p.probe_id != pid);
     }
     for pid in expired_ids {
         ballpark.remove_warp_bubble(pid);
@@ -1693,12 +1683,10 @@ mod r6_probe_policy_tests {
         ctx.db.with_mut_snapshot(|snap| {
             snap.items.remove(&valid_loaded_id);
         });
-        let db_key = tactical_modules::db_ptr_key(&ctx.db);
-        ctx.tactical_state
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .launcher_last_fire
-            .remove(&(db_key, mod_id));
+        sys_null
+            .clear_tactical_runtime()
+            .await
+            .expect("clear tactical runtime");
         let err = activate_interdiction_sphere_launcher(
             &ctx,
             &sys_null,

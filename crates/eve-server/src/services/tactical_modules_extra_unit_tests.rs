@@ -259,8 +259,8 @@ async fn test_projected_remote_assistance_falloff_crimewatch_and_removal() {
     assert!((mod_attrs2[&54] - 10_000.0).abs() < 1e-3);
 }
 
-#[test]
-fn test_apply_tactical_module_ship_attributes_rig_entosis_cehe_tsb_siege_triage_wubble() {
+#[tokio::test]
+async fn test_apply_tactical_module_ship_attributes_rig_entosis_cehe_tsb_siege_triage_wubble() {
     let ctx = test_ctx_with_custom_types(|sde| {
         sde.types.insert(990_782, custom_inv_type(sde, 990_782, 782, 7, "Cargohold Optimization I", &[]));
         sde.types.insert(991_313, custom_inv_type(sde, 991_313, 1313, 7, "Entosis Link I", &[]));
@@ -565,23 +565,20 @@ async fn test_tactical_probes_formulas_ball_filters_and_wubble_lifecycle() {
     ballpark.add_warp_bubble(991_020, DVec3::ZERO, 20_000.0);
     ballpark.add_warp_bubble(991_021, DVec3::ZERO, 20_000.0);
 
-    register_launched_wubble_probe(&ctx, 991_020, 56_748, 30_000_142, DVec3::ZERO, 15_000.0);
-    register_launched_wubble_probe(&ctx, 991_021, 56_748, 30_000_142, DVec3::ZERO, 15_000.0);
-    register_launched_wubble_probe(&ctx, 991_022, 999_777, 30_000_144, DVec3::ZERO, 15_000.0);
+    let mut tactical = TacticalSystemRuntime::default();
+    register_launched_wubble_probe(&ctx.sde, &mut tactical, 991_020, 56_748, 30_000_142, DVec3::ZERO, 15_000.0);
+    register_launched_wubble_probe(&ctx.sde, &mut tactical, 991_021, 56_748, 30_000_142, DVec3::ZERO, 15_000.0);
+    register_launched_wubble_probe(&ctx.sde, &mut tactical, 991_022, 999_777, 30_000_144, DVec3::ZERO, 15_000.0);
 
     let sde_some = Some(ctx.sde.clone());
-    let db_some = Some(ctx.db.clone());
-    // db_opt == None no-op
-    tactical_test_helpers::step_wubble_probes_and_debuffs_for_ctx(&ctx, &mut ballpark, &sde_some, &None, 1.0);
-    assert!(ballpark.balls.contains_key(&991_020));
 
     // Step 1.0s: 991_021 dead cleaned, 991_020 still arming (1.0s left), 991_022 wrong system kept
-    tactical_test_helpers::step_wubble_probes_and_debuffs_for_ctx(&ctx, &mut ballpark, &sde_some, &db_some, 1.0);
+    step_wubble_probes_and_debuffs(&mut ballpark, &sde_some, &None, &mut tactical, 1.0);
     assert!(!ballpark.balls.contains_key(&991_021));
     assert!(ballpark.balls.contains_key(&991_020));
 
     // Step 1.1s: 991_020 detonates -> 991_010 debuffed (0.70), out-of-range 991_011 & cargo 991_012 untouched
-    tactical_test_helpers::step_wubble_probes_and_debuffs_for_ctx(&ctx, &mut ballpark, &sde_some, &db_some, 1.1);
+    step_wubble_probes_and_debuffs(&mut ballpark, &sde_some, &None, &mut tactical, 1.1);
     assert!(!ballpark.balls.contains_key(&991_020));
     let mults = active_wubble_multipliers_for_ballpark(&ballpark);
     assert!((mults.get(&991_010).copied().unwrap_or(0.0) - 0.70).abs() < 1e-6);
@@ -589,9 +586,13 @@ async fn test_tactical_probes_formulas_ball_filters_and_wubble_lifecycle() {
     assert!(!mults.contains_key(&991_012));
 
     // Step 10.5s: debuff expires and clears active_wubble_multipliers + only wrong-sys pending remains
-    tactical_test_helpers::step_wubble_probes_and_debuffs_for_ctx(&ctx, &mut ballpark, &sde_some, &db_some, 10.5);
+    step_wubble_probes_and_debuffs(&mut ballpark, &sde_some, &None, &mut tactical, 10.5);
     assert!(active_wubble_multipliers_for_ballpark(&ballpark).is_empty());
-    let pending_ids = tactical_test_helpers::pending_wubble_probe_ids(&ctx);
+    let pending_ids: Vec<i64> = tactical
+        .pending_wubble_probes
+        .iter()
+        .map(|p| p.probe_id)
+        .collect();
     assert_eq!(pending_ids, vec![991_022]);
 }
 

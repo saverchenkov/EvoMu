@@ -873,7 +873,7 @@ pub(crate) struct SystemActorState {
     pub mechanic_rng_opt: Option<Arc<crate::rng::MechanicRng>>,
     pub sim_elapsed_secs: f64,
     pub pending_cycle_actions: Vec<PendingCycleAction>,
-    pub tactical_state: Arc<RankedRwLock<crate::services::tactical_modules::TacticalModulesState, RANK_LEAF>>,
+    pub tactical: crate::services::tactical_modules::TacticalSystemRuntime,
     pub ewar_state: super::ActorEwarState,
     pub module_cooldowns: super::ActorModuleCooldownState,
     pub module_cooldown_checkpoint_dirty: bool,
@@ -986,6 +986,7 @@ pub struct TakenBall {
     pub cycles_cleared: usize,
     pub removed_own_cycles: Vec<ActiveModuleCycle>,
     pub pre_cleanup_combat_flags: Option<TakenBallPreCleanupCombatFlags>,
+    pub active_wubble_debuff: Option<crate::services::tactical_modules::ActiveWubbleDebuff>,
 }
 
 /// Result of non-blocking [`SystemHandle::try_repair_combat_state_sync`] (`#1167`).

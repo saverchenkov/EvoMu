@@ -452,6 +452,11 @@ fn apply_npc_ai_step_effects_in_actor(
         dmg_actions,
     );
     for &(_, dead_id, _) in &out.destroyed_balls {
+        crate::services::tactical_module_mechanics::on_probe_ball_removed_in_actor(
+            ctx.ballpark,
+            &mut ctx.actor_st.tactical,
+            dead_id,
+        );
         super::drones::clear_drone_runtime_in_state(ctx.actor_st, dead_id);
     }
     let deact_guard = ctx.read_deact_hook();
@@ -608,6 +613,11 @@ fn execute_extended_npc_attack_in_actor(
             &mut homefront_damage_events,
         );
     for &(_, dead_id, _) in &destroyed_in_tick {
+        crate::services::tactical_module_mechanics::on_probe_ball_removed_in_actor(
+            ctx.ballpark,
+            &mut ctx.actor_st.tactical,
+            dead_id,
+        );
         super::drones::clear_drone_runtime_in_state(ctx.actor_st, dead_id);
     }
     super::sync_ball_positions(ctx.ballpark, ctx.ball_positions, ctx.scrambled_balls);
@@ -958,6 +968,11 @@ fn clear_removed_ball_actor_state(
     ctx.actor_st.asteroids.remove(&ball_id);
     ctx.actor_st.fit_projections.remove(&ball_id);
     ctx.actor_st
+        .tactical
+        .active_wubble_debuffs
+        .remove(&ball_id);
+    ctx.ballpark.active_wubble_multipliers.remove(&ball_id);
+    ctx.actor_st
         .external_active_modules
         .retain(|&(sid, _)| sid != ball_id);
     ctx.actor_st.protection_registry.remove(&ball_id);
@@ -1014,8 +1029,7 @@ pub(in crate::system_actor) fn remove_ball_in_actor(
 ) -> Option<Ball> {
     crate::services::tactical_module_mechanics::on_probe_ball_removed_in_actor(
         ctx.ballpark,
-        &ctx.actor_st.db_opt,
-        ctx.actor_st.tactical_state.as_ref(),
+        &mut ctx.actor_st.tactical,
         ball_id,
     );
     clear_removed_ball_actor_state(ctx, ball_id, preserve_own_db);

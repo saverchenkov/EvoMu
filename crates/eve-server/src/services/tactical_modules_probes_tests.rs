@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use super::*;
+use crate::router::ServerContext;
 use eve_db::{InventoryFlag, InventoryItemRecord, VirtualServerClock, WorldRepository};
 use eve_destiny::{Ball, Ballpark, CombatState, MovementMode};
 use eve_sde::{InvType, SdeRegistry};
@@ -168,27 +169,27 @@ fn wubble_probe_registration_detonation_debuff_application_and_expiry() {
         mode: MovementMode::Stop,
     });
 
-    register_launched_wubble_probe(&ctx, probe_id, 56748, sys_id, DVec3::ZERO, 10_000.0);
+    let mut tactical = crate::services::tactical_modules::TacticalSystemRuntime::default();
+    register_launched_wubble_probe(&ctx.sde, &mut tactical, probe_id, 56748, sys_id, DVec3::ZERO, 10_000.0);
     let sde_opt = Some(Arc::clone(&ctx.sde));
-    let db_opt = Some(Arc::clone(&ctx.db));
 
     // Step 1.0s (< 2.0s arming): probe still arming, no debuffs applied yet
-    crate::services::tactical_modules::tactical_test_helpers::step_wubble_probes_and_debuffs_for_ctx(
-        &ctx,
+    step_wubble_probes_and_debuffs(
         &mut ballpark,
         &sde_opt,
-        &db_opt,
+        &None,
+        &mut tactical,
         1.0,
     );
     assert!(active_wubble_multipliers_for_ballpark(&ballpark).is_empty());
     assert!(ballpark.balls.contains_key(&probe_id));
 
     // Step another 1.5s: probe detonates, applies 0.70 velocity multiplier to victim within 15km, despawns probe ball
-    crate::services::tactical_modules::tactical_test_helpers::step_wubble_probes_and_debuffs_for_ctx(
-        &ctx,
+    step_wubble_probes_and_debuffs(
         &mut ballpark,
         &sde_opt,
-        &db_opt,
+        &None,
+        &mut tactical,
         1.5,
     );
     let mults = active_wubble_multipliers_for_ballpark(&ballpark);
@@ -197,12 +198,111 @@ fn wubble_probe_registration_detonation_debuff_application_and_expiry() {
     assert!(!ballpark.balls.contains_key(&probe_id));
 
     // Step 11.0s (> 10.0s debuff duration): debuff expires cleanly
-    crate::services::tactical_modules::tactical_test_helpers::step_wubble_probes_and_debuffs_for_ctx(
-        &ctx,
+    step_wubble_probes_and_debuffs(
         &mut ballpark,
         &sde_opt,
-        &db_opt,
+        &None,
+        &mut tactical,
         11.0,
     );
     assert!(active_wubble_multipliers_for_ballpark(&ballpark).is_empty());
+}
+
+#[test]
+fn step_wubble_probes_skips_zero_type_ball_resolved_as_non_combatant_via_db() {
+    let ctx = test_ctx_with_custom(|sde| {
+        sde.types.insert(
+            56748,
+            custom_inv_type(
+                sde,
+                56748,
+                548,
+                8,
+                "Stasis Webification Probe",
+                &[(20, -30.0), (2262, 2_000.0), (2279, 15_000.0), (2280, 10_000.0)],
+            ),
+        );
+        sde.types.insert(23, custom_inv_type(sde, 23, 12, 2, "Cargo Container", &[]));
+    });
+
+    let sys_id = 30_002_506u32;
+    let probe_id = 1_000_952_201;
+    let ship_id = 1_000_952_202;
+    let container_ball_id = 1_000_952_203;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            container_ball_id,
+            InventoryItemRecord {
+                item_id: container_ball_id,
+                type_id: 23,
+                owner_id: 90_000_001,
+                location_id: sys_id as i64,
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+    });
+
+    let mut ballpark = Ballpark::new(sys_id);
+    ballpark.add_ball(Ball {
+        id: probe_id,
+        type_id: 56748,
+        position: DVec3::ZERO,
+        velocity: DVec3::ZERO,
+        max_velocity: 0.0,
+        inertia: 1.0,
+        mass: 100.0,
+        radius: 50.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    });
+    ballpark.combat_states.insert(probe_id, CombatState::default());
+    ballpark.add_ball(Ball {
+        id: ship_id,
+        type_id: 587,
+        position: DVec3::new(1_000.0, 0.0, 0.0),
+        velocity: DVec3::ZERO,
+        max_velocity: 300.0,
+        inertia: 1.0,
+        mass: 1_000_000.0,
+        radius: 50.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    });
+    ballpark.add_ball(Ball {
+        id: container_ball_id,
+        type_id: 0,
+        position: DVec3::new(1_000.0, 0.0, 0.0),
+        velocity: DVec3::ZERO,
+        max_velocity: 0.0,
+        inertia: 1.0,
+        mass: 100.0,
+        radius: 50.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    });
+
+    let mut tactical = crate::services::tactical_modules::TacticalSystemRuntime::default();
+    register_launched_wubble_probe(
+        &ctx.sde,
+        &mut tactical,
+        probe_id,
+        56748,
+        sys_id,
+        DVec3::ZERO,
+        10_000.0,
+    );
+    let sde_opt = Some(Arc::clone(&ctx.sde));
+    let db_opt = Some(Arc::clone(&ctx.db));
+    step_wubble_probes_and_debuffs(&mut ballpark, &sde_opt, &db_opt, &mut tactical, 2.5);
+
+    let mults = active_wubble_multipliers_for_ballpark(&ballpark);
+    assert!((mults.get(&ship_id).copied().unwrap_or(0.0) - 0.70).abs() < 1e-6);
+    assert!(
+        !mults.contains_key(&container_ball_id),
+        "ball with type_id == 0 whose DB item is a cargo container must not receive wubble debuff"
+    );
+    assert!(!tactical.active_wubble_debuffs.contains_key(&container_ball_id));
 }

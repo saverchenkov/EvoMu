@@ -1095,6 +1095,32 @@ pub enum SystemCommand {
         wait_for_post_unlock: bool,
         reply: oneshot::Sender<()>,
     },
+    GetInterdictionLauncherLastFire {
+        module_id: i64,
+        reply: oneshot::Sender<
+            Result<Option<crate::services::tactical_module_mechanics::LauncherFireStamp>, String>,
+        >,
+    },
+    RecordInterdictionProbeLaunch {
+        module_id: i64,
+        stamp: crate::services::tactical_module_mechanics::LauncherFireStamp,
+        probe: crate::services::tactical_module_mechanics::ActiveInterdictionProbe,
+        pending_wubble: Option<crate::services::tactical_modules::PendingWubbleProbe>,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    ClearTacticalRuntime {
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    AdvanceSimElapsedSecs {
+        sim_s: f64,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    #[cfg(test)]
+    InsertActiveWubbleDebuff {
+        ship_id: i64,
+        debuff: crate::services::tactical_modules::ActiveWubbleDebuff,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     /// Test-only exclusive access to actor `Ballpark` and `SystemActorState` through the mailbox (`#1342`).
     #[cfg(any(test, feature = "testkit"))]
     TestAccess {
@@ -1218,6 +1244,7 @@ impl SystemCommand {
                 | Self::TakePendingCycleActions { .. }
                 | Self::FlushDirtyConditionCheckpointSync { .. }
                 | Self::ShutdownActor { .. }
+                | Self::GetInterdictionLauncherLastFire { .. }
         )
     }
 
@@ -1285,6 +1312,8 @@ impl SystemCommand {
                     Self::TestHelperFighterOp { reply, .. } => Some(park_oneshot(reply)),
                     #[cfg(any(test, feature = "testkit"))]
                     Self::TestAccess { reply, .. } => Some(park_oneshot(reply)),
+                    #[cfg(test)]
+                    Self::InsertActiveWubbleDebuff { reply, .. } => Some(park_oneshot(reply)),
                     $(Self::$variant { reply, .. } => Some(park_oneshot(reply)),)*
                 }
             };
@@ -1493,6 +1522,10 @@ impl SystemCommand {
             FlushDirtyConditionCheckpointSync,
             StepFullTick,
             TryRemoveModuleCycle,
+            GetInterdictionLauncherLastFire,
+            RecordInterdictionProbeLaunch,
+            ClearTacticalRuntime,
+            AdvanceSimElapsedSecs,
         )
     }
 }

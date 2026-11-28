@@ -779,11 +779,12 @@ async fn system_actor_cycles_tackle_celestials_and_disruptors_comprehensive() {
     let mut rack_heat = HashMap::new();
     let mut rah_inc = HashMap::from([(ship_a, [10.0, 20.0, 30.0, 40.0])]);
     let mut pending_actions = Vec::new();
+    let mut tactical = crate::services::tactical_modules::TacticalSystemRuntime::default();
     let _ = step_cycles_and_capacitor(
         bp.solar_system_id,
         &mut bp, &mut cycles, &mut pending_disruptors, &mut nanites,
         &mut rack_heat, &mut rah_inc, &base_scram, &base_core,
-        &sde_opt, &db_opt, &Some(Arc::clone(&ctx.mechanic_rng)), &ctx.systems.tactical_state,
+        &sde_opt, &db_opt, &Some(Arc::clone(&ctx.mechanic_rng)), &mut tactical,
         &mut pending_actions, 1.0, None,
     );
     assert!(!pending_actions.is_empty());
@@ -792,7 +793,7 @@ async fn system_actor_cycles_tackle_celestials_and_disruptors_comprehensive() {
         bp.solar_system_id,
         &mut bp, &mut cycles, &mut pending_disruptors, &mut nanites,
         &mut rack_heat, &mut rah_inc, &base_scram, &base_core,
-        &sde_opt, &db_opt, &Some(Arc::clone(&ctx.mechanic_rng)), &ctx.systems.tactical_state,
+        &sde_opt, &db_opt, &Some(Arc::clone(&ctx.mechanic_rng)), &mut tactical,
         &mut pending_actions, 1.0, None,
     );
 

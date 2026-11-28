@@ -441,7 +441,8 @@ pub struct SystemRegistry {
     /// Wormhole ore anomalies (system, anomaly_id) whose initial Sleeper guard wave has been hydrated
     /// in this registry's ballparks, preventing player scan RPCs from respawning killed guards.
     hydrated_wh_ore_anomalies: RankedMutex<std::collections::HashSet<(SolarSystemId, String)>, RANK_LEAF>,
-    pub tactical_state: Arc<RankedRwLock<crate::services::tactical_modules::TacticalModulesState, RANK_LEAF>>,
+    /// Durable per-solar-system simulation time snapshots (`KIND_SYSTEM_SIM_TIME`, `#1541`).
+    pub(crate) persisted_system_sim_times_s: Arc<RankedRwLock<HashMap<SolarSystemId, f64>, RANK_LEAF>>,
     pending_notifications_opt: Option<Arc<RankedRwLock<HashMap<i64, Vec<crate::router::PendingMachoNotification>>, RANK_LEAF>>>,
     notify_tx_opt: Option<broadcast::Sender<(i64, crate::router::PendingMachoNotification)>>,
     pub cluster_nodes: Arc<RankedRwLock<ClusterNodeRegistry, RANK_SERVICE_STATE>>,
@@ -1053,6 +1054,7 @@ fn handle_remaining_actor_command(
                                 let event_tx_actor = exec_ctx.event_tx_actor;
                                 let pending_destroyed_actor = exec_ctx.pending_destroyed_actor;
                                 let mechanic_rng = exec_ctx.mechanic_rng;
+                                let sim_elapsed_secs_bits_actor = exec_ctx.sim_elapsed_secs_bits_actor;
                                 let SystemActorState {
                                     active_module_cycles,
                                     active_nanite_repairs,
@@ -1063,7 +1065,9 @@ fn handle_remaining_actor_command(
                                     asteroid_templates,
                                     sde_opt,
                                     db_opt,
-                                    tactical_state,
+                                    tactical,
+                                    sim_elapsed_secs,
+                                    module_cooldowns,
                                     pending_notifications_opt,
                                     notify_tx_opt,
                                     weapon_cycle_start_modules,
@@ -1502,14 +1506,13 @@ fn handle_remaining_actor_command(
                                             _ => true,
                                         });
                                     }
-                                    if let Some(db) = db_opt.as_ref() {
-                                        for &(target_ball_id, _) in &volley_destroyed {
-                                            crate::services::tactical_module_mechanics::on_probe_ball_removed_in_actor(
-                                                ballpark,
-                                                db_opt,
-                                                tactical_state.as_ref(),
-                                                target_ball_id,
-                                            );
+                                    for &(target_ball_id, _) in &volley_destroyed {
+                                        crate::services::tactical_module_mechanics::on_probe_ball_removed_in_actor(
+                                            ballpark,
+                                            tactical,
+                                            target_ball_id,
+                                        );
+                                        if let Some(db) = db_opt.as_ref() {
                                             crate::services::pve_special_sites_abyssal::on_abyssal_room_npc_destroyed_in_ballpark_collecting(
                                                 ballpark, db, solar_system_id, target_ball_id, &mut *post_unlock_ops,
                                             );
@@ -1648,6 +1651,58 @@ fn handle_remaining_actor_command(
                                 }
                                 defer_reply(deferred_replies, reply, flushed);
                             }
+                            SystemCommand::GetInterdictionLauncherLastFire { module_id, reply } => {
+                                defer_reply(
+                                    deferred_replies,
+                                    reply,
+                                    Ok(tactical.launcher_last_fire.get(&module_id).copied()),
+                                );
+                            }
+                            SystemCommand::RecordInterdictionProbeLaunch {
+                                module_id,
+                                mut stamp,
+                                probe,
+                                pending_wubble,
+                                reply,
+                            } => {
+                                stamp.fired_sim_s = stamp.fired_sim_s.max(*sim_elapsed_secs);
+                                tactical.launcher_last_fire.insert(module_id, stamp);
+                                tactical
+                                    .active_interdiction_probes
+                                    .insert(probe.probe_id, probe);
+                                if let Some(wp) = pending_wubble {
+                                    tactical.pending_wubble_probes.push(wp);
+                                }
+                                defer_reply(deferred_replies, reply, Ok(()));
+                            }
+                            SystemCommand::ClearTacticalRuntime { reply } => {
+                                tactical.clear();
+                                ballpark.active_wubble_multipliers.clear();
+                                defer_reply(deferred_replies, reply, Ok(()));
+                            }
+                            SystemCommand::AdvanceSimElapsedSecs { sim_s, reply } => {
+                                if advance_sim_elapsed_secs_parts(
+                                    sim_elapsed_secs,
+                                    module_cooldowns,
+                                    tactical,
+                                    sim_s,
+                                ) {
+                                    sim_elapsed_secs_bits_actor.store(
+                                        (*sim_elapsed_secs).to_bits(),
+                                        std::sync::atomic::Ordering::Release,
+                                    );
+                                }
+                                defer_reply(deferred_replies, reply, Ok(()));
+                            }
+                            #[cfg(test)]
+                            SystemCommand::InsertActiveWubbleDebuff {
+                                ship_id,
+                                debuff,
+                                reply,
+                            } => {
+                                tactical.active_wubble_debuffs.insert(ship_id, debuff);
+                                defer_reply(deferred_replies, reply, Ok(()));
+                            }
                             _ => unreachable!("handled by system_actor command submodules"),
                                 }
                             }
@@ -1659,6 +1714,50 @@ fn handle_remaining_actor_command(
                                 );
                             }
     false
+}
+
+pub(in crate::system_actor) fn advance_sim_elapsed_secs_parts(
+    sim_elapsed_secs: &mut f64,
+    module_cooldowns: &mut module_cooldowns::ActorModuleCooldownState,
+    tactical: &mut crate::services::tactical_modules::TacticalSystemRuntime,
+    sim_s: f64,
+) -> bool {
+    if !(sim_s.is_finite() && sim_s > *sim_elapsed_secs) {
+        return false;
+    }
+    let delta = sim_s - *sim_elapsed_secs;
+    *sim_elapsed_secs = sim_s;
+    for entry in module_cooldowns.reactivation_cooldowns.values_mut() {
+        if entry.recorded_sys_sim_s.is_finite() {
+            entry.recorded_sys_sim_s += delta;
+        }
+    }
+    for deadline in module_cooldowns.reload_sim_deadlines.values_mut() {
+        if deadline.sim_start_s.is_finite() {
+            deadline.sim_start_s += delta;
+        }
+        if deadline.sim_deadline_s.is_finite() {
+            deadline.sim_deadline_s += delta;
+        }
+    }
+    for stamp in tactical.launcher_last_fire.values_mut() {
+        if stamp.fired_sim_s.is_finite() {
+            stamp.fired_sim_s += delta;
+        }
+    }
+    true
+}
+
+pub(in crate::system_actor) fn advance_sim_elapsed_secs_in_state(
+    actor_st: &mut SystemActorState,
+    sim_s: f64,
+) -> bool {
+    advance_sim_elapsed_secs_parts(
+        &mut actor_st.sim_elapsed_secs,
+        &mut actor_st.module_cooldowns,
+        &mut actor_st.tactical,
+        sim_s,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2280,7 +2379,7 @@ impl SystemRegistry {
             cooldown_persist_gates: RankedRwLock::new(HashMap::new()),
             special_site_spawned_balls: Arc::new(RankedMutex::new(HashMap::new())),
             hydrated_wh_ore_anomalies: RankedMutex::new(std::collections::HashSet::new()),
-            tactical_state: Arc::new(RankedRwLock::new(Default::default())),
+            persisted_system_sim_times_s: Arc::new(RankedRwLock::new(HashMap::new())),
             pending_notifications_opt: None,
             notify_tx_opt: None,
             cluster_nodes: Arc::new(RankedRwLock::new(ClusterNodeRegistry::default())),
@@ -2522,12 +2621,145 @@ impl SystemRegistry {
         self
     }
 
-    pub fn with_tactical_state(
-        mut self,
-        tactical_state: Arc<RankedRwLock<crate::services::tactical_modules::TacticalModulesState, RANK_LEAF>>,
-    ) -> Self {
-        self.tactical_state = tactical_state;
-        self
+    pub fn persisted_system_sim_time_s(&self, sys_id: SolarSystemId) -> f64 {
+        let live_s = self
+            .get_handle(sys_id)
+            .map(|h| h.sim_elapsed_secs())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
+        let persisted_s = self
+            .persisted_system_sim_times_s
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&sys_id)
+            .copied()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
+        live_s.max(persisted_s)
+    }
+
+    pub fn snapshot_system_sim_times_s(&self) -> Vec<(SolarSystemId, f64)> {
+        let handles = self.active_system_handles();
+        let mut merged: HashMap<SolarSystemId, f64> = {
+            let guard = self
+                .persisted_system_sim_times_s
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .iter()
+                .filter_map(|(&sys_id, &sim_s)| {
+                    (sim_s.is_finite() && sim_s > 0.0).then_some((sys_id, sim_s))
+                })
+                .collect()
+        };
+        for (sys_id, handle) in handles {
+            let sim_s = handle.sim_elapsed_secs();
+            if sim_s.is_finite() && sim_s > 0.0 {
+                merged
+                    .entry(sys_id)
+                    .and_modify(|prev| *prev = prev.max(sim_s))
+                    .or_insert(sim_s);
+            }
+        }
+        let mut out: Vec<(SolarSystemId, f64)> = merged.into_iter().collect();
+        out.sort_unstable_by_key(|&(sys_id, _)| sys_id);
+        out
+    }
+
+    pub(crate) fn record_handle_sim_time_monotonic(
+        &self,
+        solar_system_id: SolarSystemId,
+        handle: &SystemHandle,
+    ) {
+        if solar_system_id == 0 {
+            return;
+        }
+        let sim_s = handle.sim_elapsed_secs();
+        if sim_s.is_finite() && sim_s > 0.0 {
+            let mut guard = self
+                .persisted_system_sim_times_s
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .entry(solar_system_id)
+                .and_modify(|prev| *prev = prev.max(sim_s))
+                .or_insert(sim_s);
+        }
+    }
+
+    pub fn set_persisted_system_sim_time_s(&self, sys_id: SolarSystemId, sim_s: f64) {
+        let clean_s = if sim_s.is_finite() && sim_s > 0.0 {
+            sim_s
+        } else {
+            0.0
+        };
+        {
+            let mut guard = self
+                .persisted_system_sim_times_s
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if clean_s > 0.0 {
+                guard
+                    .entry(sys_id)
+                    .and_modify(|prev| *prev = prev.max(clean_s))
+                    .or_insert(clean_s);
+            } else {
+                guard.remove(&sys_id);
+            }
+        }
+        if clean_s > 0.0 {
+            if let Some(handle) = self.get_handle(sys_id) {
+                if handle.sim_elapsed_secs() < clean_s {
+                    let _ = handle.advance_sim_elapsed_secs_sync(clean_s);
+                }
+            }
+        }
+    }
+
+    pub fn replace_persisted_system_sim_times_s(&self, entries: HashMap<SolarSystemId, f64>) {
+        let clean: HashMap<SolarSystemId, f64> = entries
+            .into_iter()
+            .filter(|&(_, s)| s.is_finite() && s > 0.0)
+            .collect();
+        {
+            let mut guard = self
+                .persisted_system_sim_times_s
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = clean.clone();
+        }
+        if !clean.is_empty() {
+            for (sys_id, handle) in self.active_system_handles() {
+                if let Some(&sim_s) = clean.get(&sys_id) {
+                    if handle.sim_elapsed_secs() < sim_s {
+                        let _ = handle.advance_sim_elapsed_secs_sync(sim_s);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn clear_all_tactical_runtime_sync(&self) {
+        for (_, handle) in self.active_system_handles() {
+            if !handle.view().tactical.is_empty() {
+                let _ = handle.clear_tactical_runtime_sync();
+            }
+        }
+    }
+
+    pub fn active_wubble_debuff_for_ship(
+        &self,
+        ship_id: i64,
+    ) -> Option<crate::services::tactical_modules::ActiveWubbleDebuff> {
+        if let Some(handle) = self.find_ship_live_handle(ship_id) {
+            return handle.view().tactical.active_wubble_debuffs.get(&ship_id).copied();
+        }
+        for (_, handle) in self.active_system_handles() {
+            if let Some(&debuff) = handle.view().tactical.active_wubble_debuffs.get(&ship_id) {
+                return Some(debuff);
+            }
+        }
+        None
     }
 
     pub fn set_npc_death_hook(&self, hook: NpcDeathHook) {
@@ -2994,6 +3226,14 @@ impl SystemRegistry {
                 }
             }
         }
+        let initial_sim_s = self
+            .persisted_system_sim_times_s
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&solar_system_id)
+            .copied()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0);
         let (initial_tidi, mut has_tidi_history) =
             self.resolve_effective_tidi_mode(solar_system_id, db_read_safe);
         let persist_gate = self.cooldown_persist_gate(solar_system_id);
@@ -3008,7 +3248,7 @@ impl SystemRegistry {
             let boot_loaded_opt = if db_read_safe {
                 db_opt.as_ref().and_then(|db| {
                     ewar_cooldowns::load_active_system_module_cooldowns_for_boot_nonblocking(
-                        db, solar_system_id, initial_tidi, has_tidi_history, 0.0, 0.0,
+                        db, solar_system_id, initial_tidi, has_tidi_history, 0.0, initial_sim_s,
                     )
                 })
             } else {
@@ -3029,7 +3269,7 @@ impl SystemRegistry {
             sde_opt,
             db_opt: db_opt.clone(),
             mechanic_rng_opt: Some(mechanic_rng.clone()),
-            tactical_state: self.tactical_state.clone(),
+            sim_elapsed_secs: initial_sim_s,
             module_cooldowns: ActorModuleCooldownState {
                 reactivation_cooldowns: initial_cooldowns,
                 boot_db_pending_merge: db_opt.is_some() && !loaded_cooldowns_cleanly,
@@ -3196,6 +3436,7 @@ impl SystemRegistry {
         let post_unlock_actions_for_handle = Arc::clone(&post_unlock_actions_actor);
         let published_live = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let published_live_actor = Arc::clone(&published_live);
+        let persisted_sim_times_actor = Arc::clone(&self.persisted_system_sim_times_s);
         let cluster_nodes_actor = Arc::clone(&self.cluster_nodes);
         let cooldown_persist_gate_for_handle = Arc::clone(&cooldown_persist_gate_actor);
         let ball_positions_actor = ball_positions.clone();
@@ -3208,7 +3449,9 @@ impl SystemRegistry {
         let ballpark_actor = ballpark_shared.clone();
         let actor_state_actor = actor_state_shared.clone();
         let last_auto_stepped_unix = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let sim_elapsed_secs_bits = Arc::new(std::sync::atomic::AtomicU64::new(0.0_f64.to_bits()));
+        let sim_elapsed_secs_bits = Arc::new(std::sync::atomic::AtomicU64::new(
+            view_rx.borrow().sim_elapsed_secs.to_bits(),
+        ));
         let sim_elapsed_secs_bits_actor = sim_elapsed_secs_bits.clone();
         let last_visible_stamp = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let last_visible_stamp_actor = last_visible_stamp.clone();
@@ -3365,6 +3608,58 @@ impl SystemRegistry {
             }
         }
 
+        struct ActorSimTimeExitGuard {
+            solar_system_id: SolarSystemId,
+            published_live: Arc<std::sync::atomic::AtomicBool>,
+            sim_elapsed_secs_bits: Arc<std::sync::atomic::AtomicU64>,
+            persisted_system_sim_times_s: Arc<RankedRwLock<HashMap<SolarSystemId, f64>, RANK_LEAF>>,
+            recorded: bool,
+        }
+
+        impl ActorSimTimeExitGuard {
+            fn record_now(&mut self) {
+                if self.recorded {
+                    return;
+                }
+                self.recorded = true;
+                if self.solar_system_id == 0
+                    || !self
+                        .published_live
+                        .load(std::sync::atomic::Ordering::Acquire)
+                    || held_lock_ranks().iter().any(|&r| r >= RANK_LEAF)
+                {
+                    return;
+                }
+                let final_sim_s = f64::from_bits(
+                    self.sim_elapsed_secs_bits
+                        .load(std::sync::atomic::Ordering::Acquire),
+                );
+                if final_sim_s.is_finite() && final_sim_s > 0.0 {
+                    let mut guard = self
+                        .persisted_system_sim_times_s
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard
+                        .entry(self.solar_system_id)
+                        .and_modify(|prev| *prev = prev.max(final_sim_s))
+                        .or_insert(final_sim_s);
+                }
+            }
+        }
+
+        impl Drop for ActorSimTimeExitGuard {
+            fn drop(&mut self) {
+                self.record_now();
+            }
+        }
+
+        let sim_time_exit_guard = ActorSimTimeExitGuard {
+            solar_system_id,
+            published_live: Arc::clone(&published_live_actor),
+            sim_elapsed_secs_bits: Arc::clone(&sim_elapsed_secs_bits_actor),
+            persisted_system_sim_times_s: persisted_sim_times_actor,
+            recorded: false,
+        };
         let shutdown_cooldown_guard = ActorShutdownCooldownGuard(Some(ActorShutdownCooldownInner {
             solar_system_id,
             published_live: published_live_actor,
@@ -3381,6 +3676,7 @@ impl SystemRegistry {
             let mut post_unlock_tx_opt = post_unlock_shutdown;
             let mut shutdown_reply = ShutdownReplyGuard(None);
             let mut cmd_rx = cmd_rx;
+            let mut sim_time_exit_guard = sim_time_exit_guard;
             let mut shutdown_cooldown_guard = shutdown_cooldown_guard;
             let (ballpark_actor, actor_state_actor, view_tx_actor, ball_positions_actor, scrambled_balls_actor, warp_stopped_at_actor, active_module_ships_actor, pending_destroyed_actor, event_tx_actor) =
                 (ballpark_actor, actor_state_actor, view_tx_actor, ball_positions_actor, scrambled_balls_actor, warp_stopped_at_actor, active_module_ships_actor, pending_destroyed_actor, event_tx_actor);
@@ -3629,6 +3925,7 @@ impl SystemRegistry {
             };
             drop(leftover_post_unlock_actions);
             drop((ballpark_actor, actor_state_actor, view_tx_actor, ball_positions_actor, scrambled_balls_actor, warp_stopped_at_actor, active_module_ships_actor, pending_destroyed_actor, event_tx_actor));
+            sim_time_exit_guard.record_now();
             cmd_rx.close();
             drop((cmd_rx, shutdown_reply));
         });
