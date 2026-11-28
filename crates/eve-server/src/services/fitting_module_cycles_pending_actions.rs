@@ -471,20 +471,6 @@ fn handle_lance_beam_fired_action(
                     damage_messages_args: dmg_dict.clone(),
                 },
             );
-            crate::services::notify_emitters_ess_bounties::emit_combat_message_in_scene(
-                ctx,
-                attacker_char_id,
-                if applied_dmg > 0.0 {
-                    "AttackHit"
-                } else {
-                    "AttackMiss"
-                },
-                victim_id,
-                applied_dmg,
-                module_type_id,
-                false,
-                attacker_scene,
-            );
         }
         msg_tuples.push(PyRep::Tuple(vec![
             PyRep::String("AttackHit".into()),
@@ -504,20 +490,6 @@ fn handle_lance_beam_fired_action(
         });
         if let Some(victim_char_id) = victim_char_opt {
             if let Some(victim_scene) = ctx.ballpark_scene_for_char(victim_char_id, sys_id) {
-                crate::services::notify_emitters_ess_bounties::emit_combat_message_in_scene(
-                    ctx,
-                    victim_char_id,
-                    if applied_dmg > 0.0 {
-                        "AttackedBy"
-                    } else {
-                        "AttackMissBy"
-                    },
-                    attacker_ship_id,
-                    applied_dmg,
-                    module_type_id,
-                    false,
-                    victim_scene,
-                );
                 let vic_dict = build_lance_beam_damage_dict(
                     applied_dmg,
                     attacker_ship_id,

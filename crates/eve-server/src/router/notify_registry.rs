@@ -318,7 +318,7 @@ pub(crate) fn emit_process_inventory_change(
             arg0: PyRep::List(vec![item_kv]),
             arg1: change_dict,
             arg2: PyRep::Bool(true),
-            arg3: Some(PyRep::None),
+            arg3: PyRep::None,
         },
     );
 }
@@ -6275,8 +6275,7 @@ define_notifications! {
         samples: || vec![vec![]],
     },
     ProcessInventoryChange => "ProcessInventoryChange" ("charid") {
-        fields: { arg0: PyRep, arg1: PyRep, arg2: PyRep },
-        optional: { arg3: Option<PyRep> },
+        fields: { arg0: PyRep, arg1: PyRep, arg2: PyRep, arg3: PyRep },
         samples: || vec![vec![
             PyRep::List(vec![sample_keyval_item()]),
             PyRep::Dict(vec![(
@@ -6290,8 +6289,6 @@ define_notifications! {
     // Batch 4 (#932) registrations
     DoDestinyUpdates => "DoDestinyUpdates" ("charid") {
         fields: { updates: Vec<PyRep> },
-        // Accepts V24 `(updates_list, wait_for_bubble)` pairs plus pre-`client_compat`
-        // `(stamp, (action, args))` tuples (`space_nav_travel.rs:974`, `client_compat.rs:596`).
         samples: || vec![
             vec![PyRep::List(vec![PyRep::Tuple(vec![
                 PyRep::List(vec![
@@ -6324,34 +6321,6 @@ define_notifications! {
                 ]),
                 PyRep::Bool(false),
             ])])],
-            vec![PyRep::List(vec![
-                PyRep::Tuple(vec![
-                    PyRep::Integer(1),
-                    PyRep::Tuple(vec![
-                        PyRep::String("SetMaxSpeed".into()),
-                        PyRep::Tuple(vec![PyRep::Integer(100_000_001), PyRep::Real(1.0)]),
-                    ]),
-                ]),
-                PyRep::Tuple(vec![
-                    PyRep::Integer(1),
-                    PyRep::Tuple(vec![
-                        PyRep::String("Stop".into()),
-                        PyRep::Tuple(vec![PyRep::Integer(100_000_001)]),
-                    ]),
-                ]),
-                PyRep::Tuple(vec![
-                    PyRep::Integer(1),
-                    PyRep::Tuple(vec![
-                        PyRep::String("SetBallVelocity".into()),
-                        PyRep::Tuple(vec![
-                            PyRep::Integer(100_000_001),
-                            PyRep::Real(0.0),
-                            PyRep::Real(0.0),
-                            PyRep::Real(0.0),
-                        ]),
-                    ]),
-                ]),
-            ])],
         ],
     },
     OnAbyssalLocationEntered => "OnAbyssalLocationEntered" ("charid") {
@@ -6888,7 +6857,7 @@ define_notifications! {
                     PyRep::Integer(100_000_010),
                     PyRep::keyval([
                         ("itemID", PyRep::Integer(100_000_020)),
-                        ("invItem", sample_keyval_item()),
+                        ("invItem", sample_dbrow_item()),
                         (
                             "attributes",
                             PyRep::Dict(vec![(PyRep::Integer(2), PyRep::Real(1.0))]),
@@ -6930,7 +6899,10 @@ define_notifications! {
                         ("invItem", PyRep::None),
                         (
                             "attributes",
-                            PyRep::Dict(vec![(PyRep::Integer(2), PyRep::Real(1.0))]),
+                            PyRep::Dict(vec![
+                                (PyRep::Integer(805), PyRep::Real(8.0)),
+                                (PyRep::Integer(2), PyRep::Real(1.0)),
+                            ]),
                         ),
                         ("activeEffects", PyRep::Dict(Vec::new())),
                         ("time", PyRep::Integer(1_335_000_000_000_000_00)),
@@ -7678,9 +7650,9 @@ define_notifications! {
         samples: || vec![vec![PyRep::Integer(30_000_142)]],
     },
     OnTargetClear => "OnTargetClear" ("charid") {
-        optional: { targets_to_skip: Option<Vec<i64>> },
+        fields: { targets_to_skip: Vec<i64> },
         samples: || vec![
-            vec![],
+            vec![PyRep::List(Vec::new())],
             vec![PyRep::List(vec![PyRep::Integer(100_000_010)])],
         ],
     },

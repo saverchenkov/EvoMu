@@ -621,8 +621,21 @@ async fn cmd_stop_omits_duplicate_do_destiny_updates_on_live_tcp_session_only() 
         .iter()
         .find(|n| n.event == "DoDestinyUpdates")
         .expect("direct session while moving emits DoDestinyUpdates");
-    let Some(PyRep::List(entries)) = stop_notif.args.first() else {
+    let Some(PyRep::List(batches)) = stop_notif.args.first() else {
         panic!("DoDestinyUpdates args[0] must be List: {:?}", stop_notif.args);
+    };
+    assert_eq!(
+        batches.len(),
+        1,
+        "expected single (updates_list, wait_for_bubble) batch, got {batches:?}"
+    );
+    let PyRep::Tuple(batch_pair) = &batches[0] else {
+        panic!("expected (updates_list, wait_for_bubble) tuple, got {:?}", batches[0]);
+    };
+    assert_eq!(batch_pair.len(), 2);
+    assert_eq!(batch_pair[1], PyRep::Bool(false));
+    let PyRep::List(entries) = &batch_pair[0] else {
+        panic!("expected updates_list List, got {:?}", batch_pair[0]);
     };
     assert_eq!(
         entries.len(),

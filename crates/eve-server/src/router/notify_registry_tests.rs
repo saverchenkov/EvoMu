@@ -470,14 +470,18 @@ fn typed_notification_into_args_preserves_registered_arity() {
         .len(),
         1
     );
-    assert_eq!(OnTargetClear { targets_to_skip: None }.into_args().len(), 0);
+    let clear_empty = OnTargetClear {
+        targets_to_skip: Vec::new(),
+    }
+    .into_args();
+    assert_eq!(clear_empty.len(), 1);
+    assert_eq!(clear_empty[0], PyRep::List(Vec::new()));
     assert_eq!(
         OnTargetClear {
-            targets_to_skip: Some(vec![100_000_010]),
+            targets_to_skip: vec![100_000_010],
         }
-        .into_args()
-        .len(),
-        1
+        .into_args(),
+        vec![PyRep::List(vec![PyRep::Integer(100_000_010)])]
     );
 
     use super::notify_registry::{

@@ -136,6 +136,7 @@ pub(crate) fn emit_combat_message(
 }
 
 /// Scene-scoped variant of [`emit_combat_message`] attaching [`crate::router::notify_registry::BallparkScene`].
+#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_combat_message_in_scene(
     ctx: &ServerContext,

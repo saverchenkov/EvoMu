@@ -278,31 +278,39 @@ async fn test_b36_combat_message_live_weapon_cycle() {
         let _ = sys_h.tick().await;
     }
 
-    // 1. Live turret cycle -> TacticalSvc.OnCombatMessage(messageName, messageArgs) on P1 and P2
+    // 1. Live turret cycle emits canonical V24 OnDamageMessage + OnDamageMessages (zero synthetic OnCombatMessage)
     ctx.dispatch_rpc(&mut s1, "dogmaIM", None, "Activate", &[PyRep::Integer(gun_p1), PyRep::Integer(ship_p2)], &kw, None)
         .await
         .expect("Activate weapon on locked ship_p2");
     let _ = sys_h.tick().await;
 
-    let atk_ev = events(&ctx, P1, "OnCombatMessage");
-    assert!(!atk_ev.is_empty(), "Attacker P1 must receive OnCombatMessage from live weapon cycle");
-    assert_eq!(atk_ev[0].len(), 2);
-    assert!(matches!(atk_ev[0][0].as_str(), Some("AttackHit" | "AttackMiss")));
-    assert_eq!(atk_ev[0][1].dict_get("specialObject"), Some(&PyRep::Integer(ship_p2)));
-    assert_eq!(atk_ev[0][1].dict_get("type"), Some(&PyRep::Integer(2961)));
-    assert_eq!(atk_ev[0][1].dict_get("weapon"), Some(&PyRep::Integer(2961)));
-    assert!(atk_ev[0][1].dict_get("damage").is_some());
-    assert!(atk_ev[0][1].dict_get("hitQualityText").and_then(|v| v.as_str()).is_some());
+    assert!(
+        events(&ctx, P1, "OnCombatMessage").is_empty(),
+        "Attacker P1 must receive zero synthetic OnCombatMessage notices"
+    );
+    assert!(
+        events(&ctx, P2, "OnCombatMessage").is_empty(),
+        "Victim P2 must receive zero synthetic OnCombatMessage notices"
+    );
 
-    let vic_ev = events(&ctx, P2, "OnCombatMessage");
-    assert!(!vic_ev.is_empty(), "Victim P2 must receive OnCombatMessage from live weapon cycle");
-    assert_eq!(vic_ev[0].len(), 2);
-    assert!(matches!(vic_ev[0][0].as_str(), Some("AttackedBy" | "AttackMissBy")));
-    assert_eq!(vic_ev[0][1].dict_get("specialObject"), Some(&PyRep::Integer(ship_p1)));
-    assert_eq!(vic_ev[0][1].dict_get("type"), Some(&PyRep::Integer(2961)));
+    let atk_dmg = events(&ctx, P1, "OnDamageMessage");
+    assert!(!atk_dmg.is_empty(), "Attacker P1 must receive OnDamageMessage from live weapon cycle");
+    assert_eq!(atk_dmg[0].len(), 1);
+    assert_eq!(atk_dmg[0][0].dict_get("target"), Some(&PyRep::Integer(ship_p2)));
+    assert_eq!(atk_dmg[0][0].dict_get("weapon"), Some(&PyRep::Integer(2961)));
+    assert_eq!(atk_dmg[0][0].dict_get("attackType"), Some(&PyRep::String("me".into())));
+    assert!(atk_dmg[0][0].dict_get("damage").is_some());
+    assert!(!events(&ctx, P1, "OnDamageMessages").is_empty(), "Attacker P1 must receive OnDamageMessages from live weapon cycle");
+
+    let vic_dmg = events(&ctx, P2, "OnDamageMessage");
+    assert!(!vic_dmg.is_empty(), "Victim P2 must receive OnDamageMessage from live weapon cycle");
+    assert_eq!(vic_dmg[0].len(), 1);
+    assert_eq!(vic_dmg[0][0].dict_get("source"), Some(&PyRep::Integer(ship_p1)));
+    assert_eq!(vic_dmg[0][0].dict_get("weapon"), Some(&PyRep::Integer(2961)));
+    assert!(!events(&ctx, P2, "OnDamageMessages").is_empty(), "Victim P2 must receive OnDamageMessages from live weapon cycle");
 
     // 2. `F-01` regression: live missile launcher impact (`combat_missiles_aoe.rs` passes `victim_char_opt = None`!)
-    // Verify `resolved_victim` delivers `OnCombatMessage`, `OnDamageMessage`, and `OnDamageMessages` to victim P2!
+    // Verify `resolved_victim` delivers canonical `OnDamageMessage` and `OnDamageMessages` to attacker/victim with zero synthetic `OnCombatMessage`!
     let _ = ctx.drain_notifications_for_char(P1);
     let _ = ctx.drain_notifications_for_char(P2);
 
@@ -312,13 +320,68 @@ async fn test_b36_combat_message_live_weapon_cycle() {
         .expect("Activate Light Missile Launcher II on locked ship_p2");
     assert_eq!(m_res.dict_get("impacted"), Some(&PyRep::Bool(true)), "In-flight missile must impact ship_p2");
 
-    let vic_missile_combat = events(&ctx, P2, "OnCombatMessage");
-    assert_eq!(vic_missile_combat.len(), 1, "Victim P2 must receive OnCombatMessage when caller passes victim_char_opt = None");
-    assert_eq!(vic_missile_combat[0][0].as_str(), Some("AttackedBy"));
-    assert_eq!(vic_missile_combat[0][1].dict_get("specialObject"), Some(&PyRep::Integer(ship_p1)));
-    assert_eq!(vic_missile_combat[0][1].dict_get("type"), Some(&PyRep::Integer(i64::from(light_missile_tid))));
-    assert!(!events(&ctx, P2, "OnDamageMessage").is_empty(), "Victim P2 must receive OnDamageMessage when victim_char_opt = None");
+    assert!(
+        events(&ctx, P1, "OnCombatMessage").is_empty(),
+        "Attacker P1 must receive zero synthetic OnCombatMessage on missile impact"
+    );
+    assert!(
+        events(&ctx, P2, "OnCombatMessage").is_empty(),
+        "Victim P2 must receive zero synthetic OnCombatMessage when caller passes victim_char_opt = None"
+    );
+    let atk_missile_dmg = events(&ctx, P1, "OnDamageMessage");
+    assert!(!atk_missile_dmg.is_empty(), "Attacker P1 must receive OnDamageMessage on missile impact");
+    assert_eq!(atk_missile_dmg[0][0].dict_get("target"), Some(&PyRep::Integer(ship_p2)));
+    assert_eq!(atk_missile_dmg[0][0].dict_get("weapon"), Some(&PyRep::Integer(i64::from(light_missile_tid))));
+    assert!(!events(&ctx, P1, "OnDamageMessages").is_empty(), "Attacker P1 must receive OnDamageMessages on missile impact");
+
+    let vic_missile_dmg = events(&ctx, P2, "OnDamageMessage");
+    assert!(!vic_missile_dmg.is_empty(), "Victim P2 must receive OnDamageMessage when victim_char_opt = None");
+    assert_eq!(vic_missile_dmg[0][0].dict_get("source"), Some(&PyRep::Integer(ship_p1)));
+    assert_eq!(vic_missile_dmg[0][0].dict_get("weapon"), Some(&PyRep::Integer(i64::from(light_missile_tid))));
     assert!(!events(&ctx, P2, "OnDamageMessages").is_empty(), "Victim P2 must receive OnDamageMessages when victim_char_opt = None");
+
+    // 3. Valid V24 `OnCombatMessage` via `emit_combat_message` delivers its 2-arg `(messageName, messageArgs)`
+    // payload through the outbound wire without compat suppression.
+    let _ = ctx.drain_notifications_for_char(P1);
+    eve_server::services::notify_emitters_combat_ess_progression::emit_combat_message(
+        &ctx,
+        P1,
+        "Hit",
+        ship_p2,
+        42.5,
+        2961,
+        false,
+    );
+    let mut wire = eve_server::router::client_wire::ClientWireSession::from_session(&ctx, s1);
+    let (wire_frames, _) = wire.drain_pending_frames();
+    let combat_wire_args = wire_frames
+        .iter()
+        .find_map(|frame| match frame {
+            eve_server::outbound_sequencer::OutFrame::Notification { event, args }
+                if event == "OnCombatMessage" =>
+            {
+                Some(args.clone())
+            }
+            _ => None,
+        })
+        .expect("valid V24 OnCombatMessage must pass through wire without suppression");
+    assert_eq!(combat_wire_args.len(), 2);
+    assert_eq!(combat_wire_args[0].as_str(), Some("Hit"));
+    assert_eq!(
+        combat_wire_args[1].dict_get("specialObject"),
+        Some(&PyRep::Integer(ship_p2))
+    );
+    assert_eq!(combat_wire_args[1].dict_get("type"), Some(&PyRep::Integer(2961)));
+    assert_eq!(combat_wire_args[1].dict_get("weapon"), Some(&PyRep::Integer(2961)));
+    assert_eq!(combat_wire_args[1].dict_get("damage"), Some(&PyRep::Real(42.5)));
+    assert_eq!(
+        combat_wire_args[1].dict_get("hitQualityText"),
+        Some(&PyRep::String("hits".into()))
+    );
+    assert_eq!(
+        combat_wire_args[1].dict_get("isWrecking"),
+        Some(&PyRep::Bool(false))
+    );
 }
 
 }

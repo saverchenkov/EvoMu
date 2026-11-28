@@ -1982,11 +1982,22 @@ pub fn validate_notification_contract_with_metrics(
     }
 
     if let Some(reads) = nspec["reads"].as_array() {
+        let is_godma_prime_sublocation = event == "OnGodmaPrimeItem"
+            && nargs.get(1).is_some_and(|row| {
+                matches!(row.dict_get("itemID"), Some(PyRep::Tuple(t)) if t.len() == 3)
+            });
         let mut arg_shapes: HashMap<usize, serde_json::Map<String, Value>> = HashMap::new();
         for r in reads.iter().filter_map(|x| x.as_str()) {
             // `SpaceMgr.OnDamageStateChange(shipID, damageState)` receives a 3-tuple from the server;
             // `HealthWidget.OnDamageStateChange` is a client-internal scatter event with a 5-tuple.
             if event == "OnDamageStateChange" && r.contains("unpack:5") {
+                continue;
+            }
+            // V24 `Godma.OnGodmaPrimeItem` / `StateManager.UpdateItem` branch on
+            // `stateMgr.IsSubLocation(row.itemID)` first and never access `row.invItem` for
+            // 3-tuple `(locationID, flagID, typeID)` sublocations. Keep `invItem` checks strict
+            // for scalar `itemID` rows.
+            if is_godma_prime_sublocation && r.starts_with("arg1(row).invItem") {
                 continue;
             }
             let Some(rest) = r.strip_prefix("arg") else {
@@ -3049,5 +3060,70 @@ mod tests {
         );
         assert!(subloc_outcome.violations.is_empty());
         assert!(!subloc_outcome.had_unexercised_collection_elements);
+    }
+
+    #[test]
+    fn on_godma_prime_item_allows_sublocation_none_inv_item_and_rejects_scalar_none_inv_item() {
+        let contracts = ClientContractRatchet::load_default_cached();
+        let notify_map = contracts.expectations["notify"]
+            .as_object()
+            .expect("notify map");
+
+        let subloc_args = vec![
+            PyRep::Integer(100_000_010),
+            PyRep::keyval([
+                (
+                    "itemID",
+                    PyRep::Tuple(vec![
+                        PyRep::Integer(100_000_010),
+                        PyRep::Integer(27),
+                        PyRep::Integer(185),
+                    ]),
+                ),
+                ("invItem", PyRep::None),
+                (
+                    "attributes",
+                    PyRep::Dict(vec![(PyRep::Integer(805), PyRep::Real(8.0))]),
+                ),
+                ("activeEffects", PyRep::Dict(Vec::new())),
+                ("time", PyRep::Integer(1_335_000_000_000_000_00)),
+                ("wallclockTime", PyRep::Integer(1_335_000_000_000_000_00)),
+            ]),
+        ];
+        let subloc_violations =
+            validate_notification_contract(None, notify_map, "OnGodmaPrimeItem", &subloc_args);
+        assert!(
+            subloc_violations.is_empty(),
+            "sublocation 3-tuple itemID with invItem=None must pass V24 contract: {subloc_violations:?}"
+        );
+
+        let scalar_none_args = vec![
+            PyRep::Integer(100_000_010),
+            PyRep::keyval([
+                ("itemID", PyRep::Integer(100_000_020)),
+                ("invItem", PyRep::None),
+                (
+                    "attributes",
+                    PyRep::Dict(vec![(PyRep::Integer(2), PyRep::Real(1.0))]),
+                ),
+                ("activeEffects", PyRep::Dict(Vec::new())),
+                ("time", PyRep::Integer(1_335_000_000_000_000_00)),
+                ("wallclockTime", PyRep::Integer(1_335_000_000_000_000_00)),
+            ]),
+        ];
+        let scalar_violations = validate_notification_contract(
+            None,
+            notify_map,
+            "OnGodmaPrimeItem",
+            &scalar_none_args,
+        );
+        assert!(
+            !scalar_violations.is_empty(),
+            "scalar integer itemID with invItem=None must fail closed"
+        );
+        assert!(
+            scalar_violations.iter().any(|v| v.contains(".invItem")),
+            "expected .invItem violation for scalar itemID with invItem=None: {scalar_violations:?}"
+        );
     }
 }

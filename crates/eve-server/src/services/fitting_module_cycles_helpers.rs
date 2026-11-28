@@ -1857,7 +1857,7 @@ pub(crate) async fn apply_burst_jammer_plan(
             ctx.emit_typed(
                 crate::router::NotificationTarget::Character(j_char),
                 crate::router::notify_registry::OnTargetClear {
-                    targets_to_skip: None,
+                    targets_to_skip: Vec::new(),
                 },
             );
         }

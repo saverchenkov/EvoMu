@@ -423,18 +423,6 @@ pub fn should_suppress_macho_notification(event: &str, args: &[PyRep]) -> bool {
             }
         }
     }
-    // `combat/mod.rs` emits both `OnDamageMessage` and legacy `OnCombatMessage` with synthetic
-    // keys `"AttackHit"`, `"AttackMiss"`, `"AttackedBy"`, `"AttackMissBy"` that do not exist in
-    // V24.01 `eveMessages` (`#960`), causing raw dict text on the HUD. Suppress those duplicate
-    // synthetic `OnCombatMessage` notices on `:26000` while keeping valid V24 `OnCombatMessage` keys.
-    if event == "OnCombatMessage"
-        && matches!(
-            args.first().and_then(PyRep::as_str),
-            Some("AttackHit" | "AttackMiss" | "AttackedBy" | "AttackMissBy")
-        )
-    {
-        return true;
-    }
     false
 }
 
@@ -476,54 +464,11 @@ pub fn normalize_macho_notification_with_sde(
             }
             args
         }
-        "OnTargetClear" => {
-            if args.is_empty() {
-                vec![PyRep::List(Vec::new())]
-            } else {
-                args
-            }
-        }
         "OnRemoteMessage" => {
             if args.len() == 2 {
                 args.push(PyRep::None);
             }
             args
-        }
-        "ProcessInventoryChange" => {
-            if args.len() == 3 && !matches!(args[0], PyRep::List(_)) {
-                let item_id = args[0].clone();
-                let loc_id = args[1].clone();
-                let flag_id = args[2].clone();
-                let item_kv = PyRep::keyval([
-                    ("itemID", item_id),
-                    ("typeID", PyRep::Integer(0)),
-                    ("ownerID", PyRep::None),
-                    ("locationID", loc_id.clone()),
-                    ("flagID", flag_id.clone()),
-                    ("categoryID", PyRep::Integer(0)),
-                    ("groupID", PyRep::Integer(0)),
-                    ("singleton", PyRep::Integer(1)),
-                    ("quantity", PyRep::Integer(1)),
-                ]);
-                let change_dict = PyRep::Dict(vec![
-                    (
-                        PyRep::Integer(3),
-                        PyRep::Tuple(vec![loc_id.clone(), loc_id]),
-                    ),
-                    (
-                        PyRep::Integer(4),
-                        PyRep::Tuple(vec![flag_id.clone(), flag_id]),
-                    ),
-                ]);
-                vec![
-                    PyRep::List(vec![item_kv]),
-                    change_dict,
-                    PyRep::Bool(true),
-                    PyRep::None,
-                ]
-            } else {
-                args
-            }
         }
         "OnTarget" => {
             if args.len() == 2 {
@@ -565,27 +510,6 @@ pub fn normalize_macho_notification_with_sde(
             }
             args
         }
-        "DoDestinyUpdates" => args
-            .into_iter()
-            .map(|arg| match arg {
-                PyRep::List(entries) => PyRep::List(
-                    entries
-                        .into_iter()
-                        .map(|entry| match &entry {
-                            PyRep::Tuple(pair)
-                                if pair.len() == 2
-                                    && matches!(pair.first(), Some(PyRep::List(_)))
-                                    && matches!(pair.get(1), Some(PyRep::Bool(_))) =>
-                            {
-                                entry
-                            }
-                            _ => PyRep::Tuple(vec![PyRep::List(vec![entry]), PyRep::Bool(false)]),
-                        })
-                        .collect(),
-                ),
-                other => other,
-            })
-            .collect(),
         "OnSpecialFX" => normalize_on_special_fx(args),
         "OnGodmaShipEffect" => normalize_on_godma_ship_effect(args, sde),
         "OnDamageMessage" => {
@@ -620,77 +544,6 @@ pub fn normalize_macho_notification_with_sde(
                         ]),
                         other => other,
                     };
-                }
-            }
-            args
-        }
-        "OnGodmaPrimeItem" => {
-            let first_arg = args.first().cloned().unwrap_or(PyRep::Integer(0));
-            if let Some(PyRep::KeyVal(entries)) = args.get_mut(1) {
-                if !entries.contains_key("wallclockTime") {
-                    let wt = entries
-                        .get("time")
-                        .cloned()
-                        .unwrap_or(PyRep::Integer(0));
-                    entries.insert("wallclockTime".to_string(), wt);
-                }
-                if matches!(entries.get("invItem"), Some(PyRep::KeyVal(_))) {
-                    if let Some(old_inv) = entries.remove("invItem") {
-                        entries.insert(
-                            "invItem".to_string(),
-                            inv_keyval_to_dbrow_with_sde(old_inv, sde),
-                        );
-                    }
-                } else if matches!(entries.get("invItem"), None | Some(PyRep::None)) {
-                    let mut fallback = HashMap::new();
-                    match entries.get("itemID") {
-                        Some(PyRep::Tuple(t)) if t.len() == 3 => {
-                            fallback.insert("itemID".to_string(), t[0].clone());
-                            fallback.insert("locationID".to_string(), t[0].clone());
-                            fallback.insert("flagID".to_string(), t[1].clone());
-                            fallback.insert("typeID".to_string(), t[2].clone());
-                            fallback.insert("singleton".to_string(), PyRep::Bool(false));
-                            fallback.insert("quantity".to_string(), PyRep::Integer(1));
-                        }
-                        Some(id_rep) => {
-                            fallback.insert("itemID".to_string(), id_rep.clone());
-                            fallback.insert(
-                                "locationID".to_string(),
-                                entries
-                                    .get("locationID")
-                                    .cloned()
-                                    .unwrap_or_else(|| first_arg.clone()),
-                            );
-                            fallback.insert(
-                                "typeID".to_string(),
-                                entries.get("typeID").cloned().unwrap_or(PyRep::Integer(0)),
-                            );
-                            fallback.insert("singleton".to_string(), PyRep::Bool(true));
-                            fallback.insert("quantity".to_string(), PyRep::Integer(-1));
-                        }
-                        None => {}
-                    }
-                    entries.insert(
-                        "invItem".to_string(),
-                        inv_keyval_to_dbrow_with_sde(PyRep::KeyVal(fallback), sde),
-                    );
-                }
-                let is_subloc = matches!(
-                    entries.get("itemID"),
-                    Some(PyRep::Tuple(t)) if t.len() == 3
-                );
-                if is_subloc {
-                    if let Some(PyRep::Dict(attrs)) = entries.get_mut("attributes") {
-                        let has_805 = attrs.iter().any(|(k, _)| k.as_i64() == Some(805));
-                        if !has_805 {
-                            let qty_val = attrs
-                                .iter()
-                                .find_map(|(k, v)| (k.as_i64() == Some(80)).then(|| v.clone()))
-                                .unwrap_or(PyRep::Real(1.0));
-                            attrs.retain(|(k, _)| k.as_i64() != Some(80));
-                            attrs.push((PyRep::Integer(805), qty_val));
-                        }
-                    }
                 }
             }
             args

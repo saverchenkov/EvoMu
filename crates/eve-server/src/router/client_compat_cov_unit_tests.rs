@@ -143,14 +143,7 @@ fn issue_776_reprocess_list_and_fw_battlefield_compat() {
     assert_eq!(sys_bfs[0].dict_get("dungeonID"), Some(&PyRep::Integer(10_485)));
     assert_eq!(sys_bfs[0].dict_get("dungeonNameID"), Some(&PyRep::Integer(0)));
 
-    // #952, #960, #963: OnDamageMessage, OnDamageMessages, OnCombatMessage, and OnGodmaPrimeItem sublocation 805
-    for key in ["AttackHit", "AttackedBy"] {
-        assert!(should_suppress_macho_notification(
-            "OnCombatMessage",
-            &[PyRep::String(key.into()), PyRep::Dict(Vec::new())]
-        ));
-    }
-
+    // #952: OnDamageMessage and OnDamageMessages
     let dmg_norm = normalize_macho_notification(
         "OnDamageMessage",
         vec![
@@ -188,35 +181,6 @@ fn issue_776_reprocess_list_and_fw_battlefield_compat() {
         dmg_pair[1].dict_get("attackType"),
         Some(&PyRep::String("me".into()))
     );
-
-    let subloc_prime = normalize_macho_notification(
-        "OnGodmaPrimeItem",
-        vec![
-            PyRep::Integer(200_001),
-            PyRep::keyval([
-                (
-                    "itemID",
-                    PyRep::Tuple(vec![
-                        PyRep::Integer(200_001),
-                        PyRep::Integer(27),
-                        PyRep::Integer(222),
-                    ]),
-                ),
-                ("invItem", PyRep::None),
-                (
-                    "attributes",
-                    PyRep::Dict(vec![(PyRep::Integer(80), PyRep::Real(120.0))]),
-                ),
-                ("time", PyRep::Integer(1_000)),
-            ]),
-        ],
-    );
-    let Some(PyRep::Dict(subloc_attrs)) = subloc_prime[1].dict_get("attributes") else {
-        panic!("expected sublocation attributes dict");
-    };
-    assert!(subloc_attrs
-        .iter()
-        .any(|(k, v)| k.as_i64() == Some(805) && v.as_f64() == Some(120.0)));
 
     // (#1188: DoDestinyUpdate filter for OnDroneActivityChange removed; server emits notify only).
     let destiny_norm = normalize_macho_notification(
