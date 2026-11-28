@@ -637,7 +637,7 @@ async fn r4_p1_02_homefront_get_instances_then_warp_materializes_outer_entry() {
             hs_sys,
         );
     });
-    crate::services::pve_homefront_sites::ensure_homefront_outer_entries_sync(&ctx, Some(hs_sys), Some(inst_id));
+    crate::services::pve_homefront_sites::ensure_homefront_outer_entries_sync(&ctx, Some(hs_sys), None);
     let hf_rt = crate::services::pve_homefront_sites::get_homefront_runtime_record(&ctx, inst_id).expect("homefront runtime");
     let h = ctx.systems.get_handle(hs_sys).expect("live homefront system");
     assert!(h.get_ball_snapshot(hf_rt.outer_gate_ball_id).await.ok().flatten().is_some());
