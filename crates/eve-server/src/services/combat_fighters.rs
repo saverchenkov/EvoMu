@@ -1275,7 +1275,7 @@ async fn handle_launch_fighters_from_tubes(
                 fighter_type_id: item_type_id as i64,
                 tube_flag_id: tube_flag,
                 squadron_size: launched_units as i64,
-                ability_slot_states: PyRep::List(vec![]),
+                ability_slot_states: PyRep::Dict(vec![]),
             },
         );
         launched_ball_ids.push(PyRep::Integer(ball_id));

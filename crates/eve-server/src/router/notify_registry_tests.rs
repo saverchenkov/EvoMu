@@ -1534,25 +1534,8 @@ fn incomplete_sample_events_allowlist_ratchet() {
 #[test]
 fn deferred_6b2_emitter_compat_allowlist_ratchet() {
     let deferred = super::notify_shape_check::DEFERRED_6B2_EMITTER_COMPAT_EVENTS;
-    assert_eq!(
-        deferred,
-        &[
-            "OnDeathzoneStateUpdate",
-            "OnFighterAddedToController",
-            "OnMissionsUpdated",
-            "OnProgressionTaskWidgetUpdate",
-            "OnTaleData",
-        ],
-        "DEFERRED_6B2_EMITTER_COMPAT_EVENTS must remain pinned at these exact 5 deferred emitters (or shrink toward 0 in 6b-2); observed: {deferred:?}"
+    assert!(
+        deferred.is_empty(),
+        "DEFERRED_6B2_EMITTER_COMPAT_EVENTS is permanently pinned at 0 after Track 6b-2; observed: {deferred:?}"
     );
-    let registered: HashSet<&'static str> = all_registered_notifications()
-        .iter()
-        .map(|e| e.event)
-        .collect();
-    for &event in deferred {
-        assert!(
-            registered.contains(event),
-            "deferred compat entry '{event}' missing from all_registered_notifications()"
-        );
-    }
 }
