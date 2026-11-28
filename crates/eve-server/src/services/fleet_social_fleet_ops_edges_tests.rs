@@ -1,10 +1,13 @@
 //! Edge-case behavioral tests for `fleet_social_fleet_ops`.
 
-use super::fleet_social_fleet_ops_tests::{seed_multi_member_fleet, test_ctx_and_clock};
+use super::fleet_social_fleet_ops_tests::{clone_char_with, seed_multi_member_fleet, test_ctx_and_clock};
 use super::*;
-use eve_db::{BookmarkRecord, ServerClock};
+use eve_db::{
+    BookmarkRecord, FleetMemberRecord, FleetRecord, FleetRole, FleetSquadRecord, FleetWingRecord,
+    InventoryFlag, InventoryItemRecord, ServerClock,
+};
 use eve_machonet::SessionState;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 fn make_member_session(char_id: i64, fleet_id: i64, sys_id: u32, ship_id: i64) -> SessionState {
     let mut s = SessionState::new(char_id as u64);
@@ -381,4 +384,139 @@ async fn fleet_warp_bookmark_restrictions_opt_out_and_distance_skips() {
         .drain_notifications_for_char(90_000_001)
         .iter()
         .any(|n| n.event == "OnFleetMoveFailed"));
+}
+
+#[tokio::test]
+async fn warp_to_member_cold_system_docked_target_precedes_ship_not_in_space() {
+    let (ctx, _) = test_ctx_and_clock(1_700_000_000);
+    let sys_id = 30_000_142_u32;
+    let station_id = 60_003_760_i64;
+    let corp_id = 98_000_001_i64;
+    let fleet_id = 700_991_i64;
+    let wing_id = 710_991_i64;
+    let squad_id = 720_991_i64;
+    let caller_id = 90_009_001_i64;
+    let target_id = 90_009_002_i64;
+    let caller_ship_id = 100_009_001_i64;
+    let target_ship_id = 100_009_002_i64;
+
+    assert!(
+        ctx.systems.get_handle(sys_id).is_none(),
+        "solar system must start cold before WarpToMember"
+    );
+
+    ctx.db.with_mut_snapshot(|snap| {
+        for (cid, name, ship_id) in [
+            (caller_id, "Cold Docked Caller", caller_ship_id),
+            (target_id, "Cold Docked Target", target_ship_id),
+        ] {
+            let mut ch = clone_char_with(snap, cid, name, corp_id, sys_id, ship_id);
+            ch.station_id = Some(station_id);
+            ch.structure_id = None;
+            snap.characters.insert(cid, ch);
+            snap.items.insert(
+                ship_id,
+                InventoryItemRecord {
+                    item_id: ship_id,
+                    type_id: 587,
+                    owner_id: cid,
+                    location_id: station_id,
+                    flag: InventoryFlag::Hangar,
+                    quantity: 1,
+                    singleton: true,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let mut member_details = HashMap::new();
+        member_details.insert(
+            caller_id,
+            FleetMemberRecord {
+                character_id: caller_id,
+                role: FleetRole::FleetCommander,
+                wing_id: Some(wing_id),
+                squad_id: Some(squad_id),
+                takes_fleet_warp: true,
+                accepts_regroup: true,
+                accepts_conduit_jumps: true,
+                job: notify::FLEET_JOB_CREATOR,
+                role_name: "Fleet Commander".into(),
+                join_time_unix: 1_700_000_000,
+            },
+        );
+        member_details.insert(
+            target_id,
+            FleetMemberRecord {
+                character_id: target_id,
+                role: FleetRole::SquadMember,
+                wing_id: Some(wing_id),
+                squad_id: Some(squad_id),
+                takes_fleet_warp: true,
+                accepts_regroup: true,
+                accepts_conduit_jumps: true,
+                job: 0,
+                role_name: "Squad Member".into(),
+                join_time_unix: 1_700_000_000,
+            },
+        );
+        let mut wing_details = HashMap::new();
+        wing_details.insert(
+            wing_id,
+            FleetWingRecord {
+                wing_id,
+                name: "Wing 1".into(),
+                commander_id: None,
+                squad_ids: vec![squad_id],
+            },
+        );
+        let mut squad_details = HashMap::new();
+        squad_details.insert(
+            squad_id,
+            FleetSquadRecord {
+                squad_id,
+                wing_id,
+                name: "Squad 1".into(),
+                commander_id: None,
+            },
+        );
+        snap.fleets.insert(
+            fleet_id,
+            FleetRecord {
+                fleet_id,
+                boss_id: caller_id,
+                members: vec![caller_id, target_id],
+                wings: vec![wing_id],
+                squads: vec![squad_id],
+                free_move: false,
+                is_registered: false,
+                wing_details,
+                squad_details,
+                member_details,
+                invites: HashSet::new(),
+                motd: String::new(),
+            },
+        );
+    });
+
+    let mut caller_sess = make_member_session(caller_id, fleet_id, sys_id, caller_ship_id);
+    caller_sess.station_id = Some(station_id);
+    let kw = HashMap::new();
+    let err = handle_fleet_ops(
+        &ctx,
+        &mut caller_sess,
+        "fleetObjectHandler",
+        "WarpToMember",
+        &[PyRep::Integer(target_id)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect_err("docked target in cold system must fail with TargetNotInSpace");
+    assert_eq!(err.code, "TargetNotInSpace");
+    assert!(
+        ctx.systems.get_handle(sys_id).is_none(),
+        "WarpToMember in cold system must keep solar system cold"
+    );
 }

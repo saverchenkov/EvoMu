@@ -591,13 +591,13 @@ async fn structure_undock_spawn_failure_rolls_back_structure_id_and_control() {
     assert_eq!(session.ship_id, Some(struct_id));
 
     let sys_handle = ctx.systems.get_or_spawn(jita_sys);
-    // Drain startup stargate commands, then arm countdown=3 to skip `CancelShipNaniteRepairsSync`
-    // (#1, forwarded via `CtActorDriver` in 4D-4) and `invalidate_ship_fitting`'s
-    // `ApplyFitProjection` (#2), failing `spawn_ball_with_meta` (#3).
+    // Drain startup stargate commands, then arm countdown=2 to skip `CancelShipNaniteRepairsSync`
+    // (#1, forwarded via `CtActorDriver` in 4D-4), failing `spawn_ball_with_meta` (#2)
+    // before `apply_fit_projection` runs.
     let _ = sys_handle.get_ball_snapshot(0).await;
     sys_handle
         .panic_on_command_countdown_for_test
-        .store(3, std::sync::atomic::Ordering::SeqCst);
+        .store(2, std::sync::atomic::Ordering::SeqCst);
 
     let kw = HashMap::new();
     let err = handle(&ctx, &mut session, "structureDocking", "Undock", &[], &kw)
@@ -605,6 +605,10 @@ async fn structure_undock_spawn_failure_rolls_back_structure_id_and_control() {
         .expect("handled")
         .expect_err("spawn_ball_with_meta failure must reject Undock");
     assert_eq!(err.code, "SystemActorError");
+    assert!(
+        sys_handle.latest_fit_projection(ship_id).is_none(),
+        "failed undock spawn_ball_with_meta must not install a stray FitProjection"
+    );
 
     ctx.db.with_snapshot(|snap| {
         let ch = &snap.characters[&char_id];
@@ -641,4 +645,80 @@ async fn structure_undock_spawn_failure_rolls_back_structure_id_and_control() {
     assert_eq!(session.structure_id, None);
     assert_eq!(session.station_id, None);
     assert_eq!(session.ship_id, Some(ship_id));
+}
+
+#[tokio::test]
+async fn cold_system_undock_wakes_actor_and_populates_fit_projection() {
+    let ctx = test_ctx_with_clock(1_800_000_000);
+    let jita_station = 60_003_760_i64;
+    let jita_sys = 30_000_142_u32;
+    let char_id = 910_711_i64;
+    let corp_id = 98_600_711_i64;
+    let ship_id = 910_712_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut ch = clone_char_with(snap, char_id, "Cold Undock Pilot", corp_id, jita_sys, ship_id);
+        ch.station_id = Some(jita_station);
+        ch.structure_id = None;
+        ch.active_ship_id = ship_id;
+        snap.characters.insert(char_id, ch);
+        snap.items.insert(
+            ship_id,
+            InventoryItemRecord {
+                item_id: ship_id,
+                type_id: 587,
+                owner_id: char_id,
+                location_id: jita_station,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+
+    // Docked fitting invalidation must keep the cold solar system cold (#1542, #1667).
+    ctx.invalidate_ship_fitting(ship_id);
+    assert!(
+        ctx.systems.get_handle(jita_sys).is_none(),
+        "solar system must remain cold before Undock"
+    );
+
+    let mut session = SessionState::new(72);
+    session.user_id = Some(char_id as u64);
+    session.character_id = Some(char_id);
+    session.corporation_id = Some(corp_id);
+    session.solar_system_id = Some(jita_sys);
+    session.station_id = Some(jita_station);
+    session.ship_id = Some(ship_id);
+
+    let kw = HashMap::new();
+    let PyRep::KeyVal(undock_kv) = handle(&ctx, &mut session, "stationSvc", "Undock", &[], &kw)
+        .await
+        .expect("handled")
+        .expect("cold-system Undock must succeed")
+    else {
+        panic!("expected undock keyval");
+    };
+    assert_eq!(undock_kv.get("shipID").and_then(|v| v.as_i64()), Some(ship_id));
+    assert_eq!(session.station_id, None);
+
+    let sys_handle = ctx
+        .systems
+        .get_handle(jita_sys)
+        .expect("Undock must wake cold solar system");
+    let proj = sys_handle
+        .latest_fit_projection(ship_id)
+        .expect("cold-system Undock must populate SystemActor fit_projections immediately");
+    assert_eq!(proj.ship_id, ship_id);
+    assert_eq!(proj.ship_type_id, 587);
+    assert_eq!(proj.rev, ctx.current_fit_rev(ship_id));
+    assert!(proj.baseline.max_velocity > 0.0);
+    let cs = sys_handle
+        .get_combat_state(ship_id)
+        .await
+        .expect("query combat state")
+        .expect("undocked ship combat state must exist");
+    assert_eq!(cs.undock_invulnerable_remaining_ticks, 30);
 }

@@ -375,6 +375,9 @@ pub(super) async fn handle_fleet_ops(
                 ) {
                     return Some(Err(e));
                 }
+                if target_docked {
+                    return Some(Err(warp_target_not_in_space_err()));
+                }
                 return Some(Err(BridgeRpcError::ship_not_in_space(
                     caller_ship_id,
                     Some(char_id),
@@ -408,11 +411,7 @@ pub(super) async fn handle_fleet_ops(
                     .map(|(_, b)| b)
             };
             let Some(target_ball) = target_ball else {
-                return Some(Err(BridgeRpcError {
-                    code: "TargetNotInSpace".into(),
-                    message: "Target fleet member is not in space".into(),
-                    client_error: None,
-                }));
+                return Some(Err(warp_target_not_in_space_err()));
             };
             if caller_docked {
                 return Some(Err(BridgeRpcError::ship_not_in_space(
@@ -1899,6 +1898,14 @@ fn handle_get_broadcast_history(
         })
         .collect();
     Ok(PyRep::List(entries))
+}
+
+fn warp_target_not_in_space_err() -> BridgeRpcError {
+    BridgeRpcError {
+        code: "TargetNotInSpace".into(),
+        message: "Target fleet member is not in space".into(),
+        client_error: None,
+    }
 }
 
 use crate::router::rpc_registry::{rpc_entry, RpcBoxFuture, RpcDispatchHandler, RpcEntry};

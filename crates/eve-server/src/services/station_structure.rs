@@ -445,7 +445,7 @@ pub async fn handle(
                     }
                 });
             }
-            ctx.invalidate_ship_fitting(ship.item_id);
+            ctx.invalidate_ship_fitting_cache_only(ship.item_id);
             let Some(ship_type) = ctx.sde.types.get(&ship.type_id) else {
                 ctx.db
                     .rollback_undock_at(char_id, station_id, ship.item_id, is_structure);
@@ -569,7 +569,30 @@ pub async fn handle(
             };
 
             let slim_meta = ctx.build_ship_slim_meta(char_id, ship.type_id);
-            let sys_handle = ctx.systems.get_or_spawn(ch.solar_system_id);
+            let sys_handle = match ctx
+                .systems
+                .wake_for_session_arrival_async(
+                    ch.solar_system_id,
+                    crate::system_actor::SessionArrivalWakeReason::Undock,
+                )
+                .await
+            {
+                Ok(h) => h,
+                Err(e) => {
+                    ctx.db
+                        .rollback_undock_at(char_id, station_id, ship.item_id, is_structure);
+                    if let Some(sid) = controlled_sid {
+                        crate::services::structure_control_ops::rollback_ship_after_failed_undock(
+                            ctx, sid, char_id,
+                        );
+                    }
+                    return Some(Err(BridgeRpcError {
+                        code: "SystemActorError".into(),
+                        message: e.to_string(),
+                        client_error: None,
+                    }));
+                }
+            };
             let prev_item_pos = ctx.db.with_mut_snapshot(|snap| {
                 let prev = snap
                     .item_positions
@@ -611,6 +634,11 @@ pub async fn handle(
                     }));
                 }
             };
+            if let Some(proj) =
+                ctx.build_fit_projection(char_id, ship.item_id, ctx.bump_fit_rev(ship.item_id))
+            {
+                let _ = sys_handle.apply_fit_projection(ship.item_id, proj).await;
+            }
             if let Some(sid) = controlled_sid {
                 crate::services::structure_control_ops::release_structure_control_on_undock(
                     ctx, session, sid, char_id,
