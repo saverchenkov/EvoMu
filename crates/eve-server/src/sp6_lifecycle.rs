@@ -2413,6 +2413,27 @@ pub fn clear_abyssal_session(ctx: &ServerContext, char_id: i64) {
     });
 }
 
+#[cfg(test)]
+pub(crate) fn is_disconnected_ship_valid_for_snap(
+    ctx: &ServerContext,
+    snap: &eve_db::WorldStateSnapshot,
+    cid: i64,
+    disc: &DisconnectedShipEntry,
+) -> bool {
+    disconnect_hold::is_disconnected_ship_valid(
+        snap.items.contains_key(&disc.ship_id),
+        snap.characters.get(&cid),
+        &*snap.sessions,
+        None,
+        ctx.prelogoff_hold_session(cid),
+        None,
+        Some(ctx),
+        cid,
+        disc,
+        true,
+    )
+}
+
 #[cfg(test)] #[path = "sp6_lifecycle_unit_tests.rs"] mod sp6_lifecycle_unit_tests;
 #[cfg(test)] mod drone_return_extra_unit_tests;
 #[cfg(test)] mod cluster_tick_downtime_extra_unit_tests;

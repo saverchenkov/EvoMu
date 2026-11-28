@@ -581,9 +581,9 @@ pub fn handle_char_unbound(
             if c.station_id.is_none() && c.structure_id.is_none() {
                 let reconnect_res =
                     crate::sp6_lifecycle::try_reconnect_character_in_space_sync(ctx, c.character_id);
-                drop(reconnect_guard);
                 match reconnect_res {
                     Ok(_) => {
+                        drop(reconnect_guard);
                         if let Ok(reloaded) = ctx.db.get_character(c.character_id) {
                             c = reloaded;
                         }
@@ -608,6 +608,7 @@ pub fn handle_char_unbound(
                         {
                             let _ = ctx.db.release_online_lock(user_id, session.session_id);
                         }
+                        drop(reconnect_guard);
                         clear_session_selection_state(session);
                         crate::router::cache_notifications::set_active_dispatch_char(None);
                         let msg = e.to_string();
