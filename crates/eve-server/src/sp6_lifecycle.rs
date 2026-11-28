@@ -1963,7 +1963,13 @@ pub fn reconnect_character_in_space_sync(
             ))
         })?;
 
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let sys_handle = ctx
+        .systems
+        .wake_for_session_arrival(
+            sys_id,
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        )
+        .ok()?;
     let keep_client_warp =
         pre_warp_pos_opt.is_none() && sys_handle.committed_warp_destination_sync(ship_id).is_some();
     if !keep_client_warp {

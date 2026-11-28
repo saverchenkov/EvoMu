@@ -1184,4 +1184,38 @@ async fn cold_system_filament_ready_and_safe_logoff_do_not_spawn_actor() {
     assert!(ctx.systems.get_handle(cold_sys).is_none());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_in_space_wakes_cold_system_with_login_in_space_reason() {
+    let ctx = test_ctx();
+    let char_id = 90_000_001_i64;
+    let ship_id = 890_991_i64;
+    let cold_sys = 30_000_144_u32;
+
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.active_ship_id = ship_id;
+            ch.solar_system_id = cold_sys;
+            ch.station_id = None;
+            ch.structure_id = None;
+        }
+        snap.items.insert(
+            ship_id,
+            make_item(ship_id, 606, char_id, i64::from(cold_sys), InventoryFlag::None, 1),
+        );
+    });
+
+    let (rec_sys, rec_ship, _pos) =
+        reconnect_character_in_space_sync(&ctx, char_id).expect("reconnect wakes cold system");
+    assert_eq!(rec_sys, cold_sys);
+    assert_eq!(rec_ship, ship_id);
+    assert!(ctx.systems.get_handle(cold_sys).is_some());
+    assert_eq!(
+        ctx.systems.last_wake_reason(cold_sys),
+        Some(crate::system_actor::SystemWakeReason::SessionArrival(
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        ))
+    );
+}
+
 

@@ -541,6 +541,13 @@ async fn handle_module_cycles_cloak_and_mwd_warp_scramble_guards() {
 
     let kw = HashMap::new();
     // 1. Cloak disallowed in Abyssal Deadspace (32_000_001)
+    let _ = ctx
+        .systems
+        .wake_for_session_arrival(
+            32_000_001,
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        )
+        .expect("wake abyssal system");
     let mut abyss_sess = SessionState {
         user_id: Some(char_id as u64),
         character_id: Some(char_id),
@@ -5592,6 +5599,145 @@ async fn bf4_charge_skill_prerequisite_clears_projected_ewar_and_tp_sig_multipli
     assert_eq!(att_after.undock_invulnerable_remaining_ticks, 15);
     assert!(!sys.has_module_cycle(ship_id, tp_id).await);
     assert!(!ctx.drain_notifications_for_char(char_id).iter().any(|n| n.event == "OnJumpCloakCancelled" || n.event == "OnInvulnCancelled"));
+}
+
+#[tokio::test]
+async fn cold_system_module_activate_and_overload_fail_closed_without_waking() {
+    const SYN_AB_COLD: u32 = 996_901;
+    const SYN_STRUCT_COLD: u32 = 996_902;
+
+    let ctx = test_ctx_with_custom(|sde| {
+        if let Some(rifter) = sde.types.get_mut(&587) {
+            rifter.default_attributes.insert(eve_sde::attr_ids::HI_SLOTS, 4.0);
+            rifter.default_attributes.insert(eve_sde::attr_ids::MED_SLOTS, 4.0);
+        }
+        let ab = custom_inv_type(
+            sde,
+            SYN_AB_COLD,
+            46,
+            7,
+            5.0,
+            0.0,
+            "Cold Test Afterburner",
+            &[(73, 10_000.0), (6, 10.0)],
+        );
+        sde.types.insert(SYN_AB_COLD, ab);
+
+        let st_mod = custom_inv_type(
+            sde,
+            SYN_STRUCT_COLD,
+            1327,
+            7,
+            5.0,
+            0.0,
+            "Cold Test Structure Module",
+            &[(73, 10_000.0)],
+        );
+        sde.types.insert(SYN_STRUCT_COLD, st_mod);
+    });
+
+    let cold_sys = 30_000_144_u32;
+    let char_id = 919_001_i64;
+    let ship_id = 919_101_i64;
+    let online_ab_id = 919_201_i64;
+    let offline_ab_id = 919_202_i64;
+    let struct_mod_id = 919_203_i64;
+    let missing_mod_id = 919_999_i64;
+
+    ensure_char(&ctx, char_id, 1_000_009, cold_sys, ship_id);
+    insert_item(&ctx, ship_id, 587, char_id, cold_sys as i64, InventoryFlag::None, 1, true);
+    insert_item(&ctx, online_ab_id, SYN_AB_COLD, char_id, ship_id, InventoryFlag::MedSlot0, 1, true);
+    insert_item(&ctx, offline_ab_id, SYN_AB_COLD, char_id, ship_id, InventoryFlag::MedSlot1, 1, true);
+    insert_item(&ctx, struct_mod_id, SYN_STRUCT_COLD, char_id, ship_id, InventoryFlag::HiSlot0, 1, true);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.module_online_states.insert(offline_ab_id, false);
+    });
+    ctx.invalidate_ship_fitting(ship_id);
+
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    assert_eq!(
+        ctx.systems.system_lifecycle_state(cold_sys),
+        crate::system_actor::SystemLifecycleState::Cold
+    );
+
+    let mut sess = SessionState::new(char_id as u64);
+    sess.user_id = Some(char_id as u64);
+    sess.character_id = Some(char_id);
+    sess.corporation_id = Some(1_000_009);
+    sess.solar_system_id = Some(cold_sys);
+    sess.ship_id = Some(ship_id);
+    let kw = HashMap::new();
+
+    // Pure-DB validation errors take precedence over the cold-system check and never wake.
+    for (method, args, expected_code) in [
+        (
+            "Activate",
+            vec![PyRep::Integer(missing_mod_id), PyRep::String("defaultEffect".into())],
+            "ModuleNotFound",
+        ),
+        ("Overload", vec![PyRep::Integer(missing_mod_id)], "ModuleNotFound"),
+        (
+            "Activate",
+            vec![PyRep::Integer(offline_ab_id), PyRep::String("defaultEffect".into())],
+            "ModuleOffline",
+        ),
+        ("Overload", vec![PyRep::Integer(offline_ab_id)], "ModuleOffline"),
+        ("Overload", vec![PyRep::Integer(struct_mod_id)], "CannotOverloadStructureModule"),
+    ] {
+        let err = handle_module_cycles(&ctx, &mut sess, None, "dogmaIM", method, &args, &kw)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, expected_code, "{method} pure-DB precedence on cold system");
+        assert!(ctx.systems.get_handle(cold_sys).is_none());
+    }
+
+    // Undocked cold-system Activate and Overload fail closed with ShipNotInSpace.
+    for (method, args) in [
+        ("Activate", vec![PyRep::Integer(online_ab_id), PyRep::String("defaultEffect".into())]),
+        ("Overload", vec![PyRep::Integer(online_ab_id)]),
+    ] {
+        let err = handle_module_cycles(&ctx, &mut sess, None, "dogmaIM", method, &args, &kw)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, "ShipNotInSpace", "{method} on cold system");
+        assert_eq!(
+            err.rejection_facts(),
+            Some(&eve_proto::RejectionFacts::ShipNotInSpace {
+                ship_id,
+                char_id: Some(char_id),
+                solar_system_id: Some(cold_sys),
+                action: method.into(),
+            })
+        );
+        assert!(ctx.systems.get_handle(cold_sys).is_none());
+        assert_eq!(
+            ctx.systems.system_lifecycle_state(cold_sys),
+            crate::system_actor::SystemLifecycleState::Cold
+        );
+    }
+
+    // Docked non-"online" Activate returns ShipDocked before checking system residency.
+    sess.station_id = Some(60_003_760);
+    let docked_err = handle_module_cycles(
+        &ctx,
+        &mut sess,
+        None,
+        "dogmaIM",
+        "Activate",
+        &[PyRep::Integer(online_ab_id), PyRep::String("defaultEffect".into())],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(docked_err.code, "ShipDocked");
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    assert_eq!(
+        ctx.systems.system_lifecycle_state(cold_sys),
+        crate::system_actor::SystemLifecycleState::Cold
+    );
 }
 
 

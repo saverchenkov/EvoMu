@@ -260,3 +260,45 @@ async fn test_air_npe_pocket_security_combat_timers_structure_dock_and_errors() 
         assert_eq!(snap.characters[&char_id].structure_id, Some(struct_id));
     });
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn npe_pocket_helpers_wake_cold_system_with_login_in_space_reason() {
+    let (ctx, _session, char_id, ship_id, sys_id) = make_fighter_ctx_and_session();
+    assert!(ctx.systems.get_handle(sys_id).is_none());
+
+    let (inst_id, obj_ids, npc_ids) =
+        spawn_or_get_npe_pocket(&ctx, char_id, sys_id, NPE_DUNGEON_SCENE_1_ID);
+    assert!(inst_id > 0);
+    assert_eq!(obj_ids.len(), 2);
+    assert_eq!(npc_ids.len(), 1);
+    assert!(ctx.systems.get_handle(sys_id).is_some());
+    assert_eq!(
+        ctx.systems.last_wake_reason(sys_id),
+        Some(crate::system_actor::SystemWakeReason::SessionArrival(
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        ))
+    );
+
+    spawn_or_move_ship_in_pocket(&ctx, char_id, sys_id, ship_id, 596);
+    let sys_handle = ctx.systems.get_handle(sys_id).expect("sys_id live");
+    let has_ship_ball = sys_handle
+        .test_with_ballpark_async(move |bp| bp.balls.contains_key(&ship_id))
+        .await;
+    assert!(has_ship_ball);
+}
+
+#[test]
+fn npe_pocket_helpers_return_cleanly_without_tokio_runtime() {
+    let (ctx, _session, char_id, ship_id, sys_id) = make_fighter_ctx_and_session();
+    assert!(ctx.systems.get_handle(sys_id).is_none());
+
+    let (inst_id, obj_ids, npc_ids) =
+        spawn_or_get_npe_pocket(&ctx, char_id, sys_id, NPE_DUNGEON_SCENE_1_ID);
+    assert!(inst_id > 0);
+    assert_eq!(obj_ids.len(), 2);
+    assert_eq!(npc_ids.len(), 1);
+    assert!(ctx.systems.get_handle(sys_id).is_none());
+
+    spawn_or_move_ship_in_pocket(&ctx, char_id, sys_id, ship_id, 596);
+    assert!(ctx.systems.get_handle(sys_id).is_none());
+}

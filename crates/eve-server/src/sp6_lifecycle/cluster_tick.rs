@@ -1541,10 +1541,19 @@ pub fn on_advance_secs_internal(
     if step_iters > 0 {
         active_systems = ctx.systems.active_system_handles().into_iter().collect();
         for disc in &active_warping_disconnected {
-            let handle = disconnected_systems
-                .entry(disc.solar_system_id)
-                .or_insert_with(|| ctx.systems.get_or_spawn(disc.solar_system_id))
-                .clone();
+            let handle = if let Some(h) = disconnected_systems.get(&disc.solar_system_id) {
+                h.clone()
+            } else if let Ok(Some(h)) = ctx.systems.try_wake_if_runtime(
+                disc.solar_system_id,
+                crate::system_actor::SystemWakeReason::ClusterTick(
+                    crate::system_actor::ClusterTickWakeReason::DisconnectedShip,
+                ),
+            ) {
+                disconnected_systems.insert(disc.solar_system_id, h.clone());
+                h
+            } else {
+                continue;
+            };
             let Some(dest_arr) = disc.emergency_warp_dest else {
                 continue;
             };
@@ -1636,7 +1645,13 @@ pub fn on_advance_secs_internal(
         if !active_warping_disconnected.is_empty() {
             let mut warp_updates: Vec<(i64, i64, [f64; 3], bool)> = Vec::new();
             for disc in active_warping_disconnected {
-                let handle = ctx.systems.get_or_spawn(disc.solar_system_id);
+                let Some(handle) = disconnected_systems
+                    .get(&disc.solar_system_id)
+                    .cloned()
+                    .or_else(|| ctx.systems.get_handle(disc.solar_system_id))
+                else {
+                    continue;
+                };
                 let cur_pos = handle
                     .get_ball_position_sync(disc.ship_id)
                     .unwrap_or_else(|| DVec3::from_array(disc.last_position));

@@ -245,7 +245,6 @@ async fn try_start_or_resolve_cycle<'a>(
     let Some(sys_id) = session.solar_system_id else {
         return std::ops::ControlFlow::Break(Some(Err(BridgeRpcError { code: "NoSolarSystem".into(), message: "Cannot activate modules outside of space".into(), client_error: None })));
     };
-    let sys = ctx.systems.get_or_spawn(sys_id);
     let fit = match ctx.fit(char_id, ship_id) {
         Ok(f) => f,
         Err(e) => return std::ops::ControlFlow::Break(Some(Err(e))),
@@ -264,7 +263,12 @@ async fn try_start_or_resolve_cycle<'a>(
     if let Err(e) = check_module_reloading(ctx, ship_id, module_id) {
         return std::ops::ControlFlow::Break(Some(Err(e)));
     }
-    if sys.has_active_nanite_repair_sync(ship_id, module_id) {
+    // Only live loaded solar systems can have an active nanite repair on the ship.
+    if ctx
+        .systems
+        .get_handle(sys_id)
+        .is_some_and(|h| h.has_active_nanite_repair_sync(ship_id, module_id))
+    {
         return std::ops::ControlFlow::Break(Some(Err(BridgeRpcError { code: "ModuleBeingRepaired".into(), message: format!("Module {module_id} cannot be activated or overloaded while undergoing nanite repair"), client_error: None })));
     }
     if let Err(e) = crate::services::fitting_cycles_overheat::check_module_or_bank_not_burned_out(ctx, ship_id, module_id, &m) {
@@ -280,6 +284,21 @@ async fn try_start_or_resolve_cycle<'a>(
     if method == "Overload" && matches!(mod_type.group_id, 1327 | 1328 | 1330 | 1331 | 1333 | 1562) {
         return std::ops::ControlFlow::Break(Some(Err(crate::services::structure_weapons_ops::cannot_overload_structure_module_error())));
     }
+    // Module activation/overload must never wake a cold solar system; pure-DB checks above run first.
+    let Some(sys) = ctx.systems.get_handle(sys_id) else {
+        if is_docked {
+            return std::ops::ControlFlow::Break(Some(Err(ship_docked_rpc_error(
+                "Cannot activate modules while docked",
+            ))));
+        }
+        return std::ops::ControlFlow::Break(Some(Err(BridgeRpcError::ship_not_in_space(
+            ship_id,
+            Some(char_id),
+            Some(sys_id),
+            method,
+            "Solar system is not active",
+        ))));
+    };
     if let Err(e) = crate::services::fitting_cycles_overheat::check_nanite_repair_overheat_lockout(&sys, ship_id, module_id, method, m.state) {
         return std::ops::ControlFlow::Break(Some(Err(e)));
     }

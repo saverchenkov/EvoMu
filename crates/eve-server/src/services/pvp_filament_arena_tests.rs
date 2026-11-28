@@ -549,3 +549,104 @@ async fn arena_hazard_scales_with_simulated_ticks_per_step_manual() {
         "losses: {two_sec_losses:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pvp_arena_entry_and_exit_wake_cold_systems_with_jump_reason() {
+    let ctx = test_ctx();
+    let origin_sys = 30_000_144_u32;
+    let cid_a = 90_000_001_i64;
+    let cid_b = 90_000_002_i64;
+    let mut sess_a = auth_session(1, cid_a, 98_000_001, origin_sys);
+
+    let (ship_a, ship_b) = ctx.db.with_mut_snapshot(|snap| {
+        snap.next_entity_id += 2;
+        let sa = snap.next_entity_id - 1;
+        let sb = snap.next_entity_id;
+        for (sid, cid) in [(sa, cid_a), (sb, cid_b)] {
+            snap.items.insert(
+                sid,
+                eve_db::InventoryItemRecord {
+                    item_id: sid,
+                    type_id: 587,
+                    owner_id: cid,
+                    location_id: i64::from(origin_sys),
+                    flag: eve_db::InventoryFlag::None,
+                    quantity: 1,
+                    singleton: true,
+                    ..Default::default()
+                },
+            );
+            if let Some(ch) = snap.characters.get_mut(&cid) {
+                ch.active_ship_id = sid;
+                ch.solar_system_id = origin_sys;
+                ch.station_id = None;
+                ch.structure_id = None;
+            }
+        }
+        (sa, sb)
+    });
+    sess_a.ship_id = Some(ship_a);
+
+    let mid = 5099;
+    let gate_id = 70_599;
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut store = load_pvp_store(snap);
+        store.active_matches.insert(
+            mid,
+            PvpArenaMatchInstance {
+                match_id: mid,
+                event_id: 171,
+                arena_solar_system_id: 32_000_001,
+                end_gate_id: gate_id,
+                team_a: vec![cid_a],
+                team_b: vec![cid_b],
+                origin_systems: HashMap::from([(cid_a, origin_sys), (cid_b, origin_sys)]),
+                exited_pilots: HashSet::new(),
+                winner_char_id: None,
+                active: true,
+                started_unix: 1_000,
+            },
+        );
+        store.match_arena_offsets.insert(mid, [0.0, 0.0, 0.0]);
+        save_pvp_store(snap, &store);
+    });
+
+    assert!(ctx.systems.get_handle(32_000_001).is_none());
+    assert!(ctx.systems.get_handle(origin_sys).is_none());
+
+    spawn_matched_arena_instance(
+        &ctx,
+        &mut sess_a,
+        mid,
+        gate_id,
+        [0.0, 0.0, 0.0],
+        vec![vec![cid_a], vec![cid_b]],
+        vec![(cid_a, ship_a, origin_sys), (cid_b, ship_b, origin_sys)],
+    )
+    .await;
+    assert!(ctx.systems.get_handle(32_000_001).is_some());
+    assert_eq!(
+        ctx.systems.last_wake_reason(32_000_001),
+        Some(crate::system_actor::SystemWakeReason::SessionArrival(
+            crate::system_actor::SessionArrivalWakeReason::Jump,
+        ))
+    );
+    assert!(ctx.systems.get_handle(origin_sys).is_none());
+
+    ctx.db
+        .try_with_mut_snapshot(|snap| {
+            record_proving_grounds_combat_result_in_snap(snap, Some(&ctx.sde), cid_a, cid_b, 2500.0, 1_020)
+        })
+        .unwrap();
+    let gate_res = handle_pvp_end_gate_activation(&ctx, &mut sess_a, cid_a, &[PyRep::Integer(gate_id)], 1_030)
+        .await
+        .expect("end gate activation wakes origin system");
+    assert_eq!(gate_res.dict_get("activated"), Some(&PyRep::Bool(true)));
+    assert!(ctx.systems.get_handle(origin_sys).is_some());
+    assert_eq!(
+        ctx.systems.last_wake_reason(origin_sys),
+        Some(crate::system_actor::SystemWakeReason::SessionArrival(
+            crate::system_actor::SessionArrivalWakeReason::Jump,
+        ))
+    );
+}

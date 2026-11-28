@@ -1640,3 +1640,72 @@ async fn bf01_fleet_social_scanning_rejects_active_upwell_structure_control() {
         assert_eq!(err.code, expected, "scanMgr.{method}");
     }
 }
+
+#[tokio::test]
+async fn cold_system_cone_scan_and_accel_gate_never_wake_actor() {
+    let (ctx, _clock) = test_ctx_and_clock(1_700_000_000);
+    let char_id = 90_000_001_i64;
+    let ship_id = 500_999_001_i64;
+    let cold_sys = 30_000_144_u32;
+    let kw = HashMap::new();
+
+    let mut sess = make_session(char_id, cold_sys);
+    sess.ship_id = Some(ship_id);
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    assert_eq!(
+        ctx.systems.system_lifecycle_state(cold_sys),
+        crate::system_actor::SystemLifecycleState::Cold
+    );
+
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let scan_rep = handle_scanning_and_wormholes(
+        &ctx,
+        &mut sess,
+        "scanMgr",
+        "ConeScan",
+        &[PyRep::Real(90.0), PyRep::Real(100_000.0)],
+        &kw,
+    )
+    .await
+    .expect("ConeScan handled")
+    .expect("ConeScan on cold system returns empty rowset");
+    match scan_rep {
+        PyRep::Rowset { columns, rows } => {
+            assert_eq!(columns, vec!["ballID", "typeID", "distance", "x", "y", "z"]);
+            assert!(rows.is_empty());
+        }
+        other => panic!("expected empty PyRep::Rowset from cold ConeScan, got {other:?}"),
+    }
+    let dscan_notifs = ctx.drain_notifications_for_char(char_id);
+    let dscan_done = dscan_notifs
+        .iter()
+        .find(|n| n.event == "OnDirectionalScanComplete")
+        .expect("OnDirectionalScanComplete emitted on cold ConeScan");
+    assert_eq!(
+        dscan_done.args.get(2),
+        Some(&PyRep::Tuple(vec![
+            PyRep::Real(0.0),
+            PyRep::Real(0.0),
+            PyRep::Real(1.0),
+        ]))
+    );
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+
+    let gate_err = handle_scanning_and_wormholes(
+        &ctx,
+        &mut sess,
+        "beyonce",
+        "ActivateAccelerationGate",
+        &[PyRep::Integer(700_999_001)],
+        &kw,
+    )
+    .await
+    .expect("ActivateAccelerationGate handled")
+    .expect_err("ActivateAccelerationGate on cold system must fail closed");
+    assert_eq!(gate_err.code, "ShipNotInSpace");
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    assert_eq!(
+        ctx.systems.system_lifecycle_state(cold_sys),
+        crate::system_actor::SystemLifecycleState::Cold
+    );
+}

@@ -1431,7 +1431,15 @@ pub(crate) async fn handle_qa_move_me_to(
             });
         }
         let existing_ball = taken.map(|t| t.ball);
-        let new_handle = ctx.systems.get_or_spawn(dest_sys_id);
+        let new_handle = ctx
+            .systems
+            .wake_for_gm_command_async(dest_sys_id, "qa_move_me_to")
+            .await
+            .map_err(|e| BridgeRpcError {
+                code: "TeleportFailed".into(),
+                message: e.to_string(),
+                client_error: None,
+            })?;
         let ship_tid = ctx
             .db
             .with_snapshot(|snap| snap.items.get(&ship_id).map(|i| i.type_id))

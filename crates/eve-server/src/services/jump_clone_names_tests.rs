@@ -359,3 +359,49 @@ fn extract_skills_emptying_queue_removes_key_and_passes_sqlite_pre_roundtrip() {
         .expect("reload snapshot from SQLite after prerequisite extraction");
     assert!(!reloaded_prereq.skill_queues.contains_key(&char_id));
 }
+
+#[tokio::test]
+async fn qa_move_me_to_wakes_cold_destination_with_gm_command_reason() {
+    let ctx = test_ctx();
+    let char_id = 90_000_001_i64;
+    let src_sys = 30_000_142_u32;
+    let dest_sys = 30_000_144_u32;
+    let ship_id = 777_990_144_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = src_sys;
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.active_ship_id = ship_id;
+        }
+        snap.items.insert(
+            ship_id,
+            eve_db::InventoryItemRecord {
+                item_id: ship_id,
+                type_id: 587,
+                owner_id: char_id,
+                location_id: i64::from(src_sys),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+    });
+    let mut sess = auth_session(1, char_id, 98_000_001, src_sys);
+    sess.ship_id = Some(ship_id);
+
+    assert!(ctx.systems.get_handle(dest_sys).is_none());
+    let moved = handle_qa_move_me_to(&ctx, &mut sess, char_id, &[PyRep::Integer(i64::from(dest_sys))])
+        .await
+        .expect("handle_qa_move_me_to wakes cold destination");
+    assert_eq!(moved.dict_get("solarSystemID"), Some(&PyRep::Integer(i64::from(dest_sys))));
+    assert!(ctx.systems.get_handle(dest_sys).is_some());
+    assert_eq!(
+        ctx.systems.last_wake_reason(dest_sys),
+        Some(crate::system_actor::SystemWakeReason::GmCommand(
+            "qa_move_me_to".to_string(),
+        ))
+    );
+}

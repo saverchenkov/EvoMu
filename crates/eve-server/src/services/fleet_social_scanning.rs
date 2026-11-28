@@ -857,62 +857,67 @@ pub(crate) async fn handle_scanning_and_wormholes(
                 }
             }
 
-            let sys_handle = ctx.systems.get_or_spawn(sys_id);
-            let caller_ship = session.ship_id;
-            let caller_ball = if let Some(sid) = caller_ship {
-                sys_handle.get_ball_snapshot(sid).await.ok().flatten().map(|(_, b)| b)
-            } else {
-                None
-            };
-            let caller_pos = caller_ball.as_ref().map(|b| b.position).unwrap_or(DVec3::ZERO);
-            let caller_dir = caller_ball
-                .as_ref()
-                .map(|b| {
-                    if b.velocity.length_squared() > 0.001 {
-                        b.velocity.normalize()
-                    } else {
-                        DVec3::new(0.0, 0.0, 1.0)
-                    }
-                })
-                .unwrap_or(DVec3::new(0.0, 0.0, 1.0));
+            let (caller_dir, rows) = if let Some(sys_handle) = ctx.systems.get_handle(sys_id) {
+                let caller_ship = session.ship_id;
+                let caller_ball = if let Some(sid) = caller_ship {
+                    sys_handle.get_ball_snapshot(sid).await.ok().flatten().map(|(_, b)| b)
+                } else {
+                    None
+                };
+                let caller_pos = caller_ball.as_ref().map(|b| b.position).unwrap_or(DVec3::ZERO);
+                let caller_dir = caller_ball
+                    .as_ref()
+                    .map(|b| {
+                        if b.velocity.length_squared() > 0.001 {
+                            b.velocity.normalize()
+                        } else {
+                            DVec3::new(0.0, 0.0, 1.0)
+                        }
+                    })
+                    .unwrap_or(DVec3::new(0.0, 0.0, 1.0));
 
-            let cos_half_angle = (scan_angle.to_radians() * 0.5).cos();
-            let caller_bubble = if let Some(sid) = caller_ship {
-                sys_handle.get_bubble_id_for_ball(sid).await.ok().flatten()
+                let cos_half_angle = (scan_angle.to_radians() * 0.5).cos();
+                let caller_bubble = if let Some(sid) = caller_ship {
+                    sys_handle.get_bubble_id_for_ball(sid).await.ok().flatten()
+                } else {
+                    None
+                };
+                let balls = sys_handle.list_balls().await.unwrap_or_default();
+                let mut rows = Vec::new();
+                for ball in balls {
+                    if Some(ball.id) == caller_ship {
+                        continue;
+                    }
+                    if crate::services::inventory_fitting::fitting_cyno_portal::is_covert_beacon_type(ball.type_id) {
+                        let b_bub = sys_handle.get_bubble_id_for_ball(ball.id).await.ok().flatten();
+                        if caller_bubble.is_none() || b_bub != caller_bubble {
+                            continue;
+                        }
+                    }
+                    let dist = ball.position.distance(caller_pos);
+                    if dist > scan_range {
+                        continue;
+                    }
+                    if scan_angle < 360.0 {
+                        let to_target = (ball.position - caller_pos).normalize_or_zero();
+                        if to_target.dot(caller_dir) < cos_half_angle {
+                            continue;
+                        }
+                    }
+                    rows.push(vec![
+                        PyRep::Integer(ball.id),
+                        PyRep::Integer(ball.type_id as i64),
+                        PyRep::Real(dist),
+                        PyRep::Real(ball.position.x),
+                        PyRep::Real(ball.position.y),
+                        PyRep::Real(ball.position.z),
+                    ]);
+                }
+                (caller_dir, rows)
             } else {
-                None
+                // Cold solar system has no active balls in memory; return an empty scan without waking it.
+                (DVec3::new(0.0, 0.0, 1.0), Vec::new())
             };
-            let balls = sys_handle.list_balls().await.unwrap_or_default();
-            let mut rows = Vec::new();
-            for ball in balls {
-                if Some(ball.id) == caller_ship {
-                    continue;
-                }
-                if crate::services::inventory_fitting::fitting_cyno_portal::is_covert_beacon_type(ball.type_id) {
-                    let b_bub = sys_handle.get_bubble_id_for_ball(ball.id).await.ok().flatten();
-                    if caller_bubble.is_none() || b_bub != caller_bubble {
-                        continue;
-                    }
-                }
-                let dist = ball.position.distance(caller_pos);
-                if dist > scan_range {
-                    continue;
-                }
-                if scan_angle < 360.0 {
-                    let to_target = (ball.position - caller_pos).normalize_or_zero();
-                    if to_target.dot(caller_dir) < cos_half_angle {
-                        continue;
-                    }
-                }
-                rows.push(vec![
-                    PyRep::Integer(ball.id),
-                    PyRep::Integer(ball.type_id as i64),
-                    PyRep::Real(dist),
-                    PyRep::Real(ball.position.x),
-                    PyRep::Real(ball.position.y),
-                    PyRep::Real(ball.position.z),
-                ]);
-            }
             let result_rowset = PyRep::rowset(
                 vec!["ballID", "typeID", "distance", "x", "y", "z"],
                 rows,
@@ -1350,7 +1355,15 @@ pub(crate) async fn handle_scanning_and_wormholes(
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            let sys_handle = ctx.systems.get_or_spawn(sys_id);
+            let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+                return Some(Err(BridgeRpcError::ship_not_in_space(
+                    ship_id,
+                    Some(char_id),
+                    session.solar_system_id,
+                    "activate_acceleration_gate",
+                    "Ship is not in space",
+                )));
+            };
             let Some(ship_ball) = validated_gate.ball else {
                 return Some(Err(BridgeRpcError::ship_not_in_space(
                     ship_id,

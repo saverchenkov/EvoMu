@@ -170,25 +170,31 @@ pub(crate) fn spawn_or_get_npe_pocket(
         id
     });
 
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
-    let beacon_ball = make_site_npc_ball(
-        beacon_id,
-        NPE_WRECKAGE_BEACON_TYPE_ID,
-        DVec3::from_array(beacon_pos),
-    );
-    let beacon_cs = build_type_combat_state_from_sde(&ctx.sde, NPE_WRECKAGE_BEACON_TYPE_ID);
-    let beacon_meta = ctx.build_ship_slim_meta(500_021, NPE_WRECKAGE_BEACON_TYPE_ID);
-    sys_handle.try_spawn_ball_with_meta(beacon_ball, beacon_cs, beacon_meta);
+    if let Ok(Some(sys_handle)) = ctx.systems.try_wake_if_runtime(
+        sys_id,
+        crate::system_actor::SystemWakeReason::SessionArrival(
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        ),
+    ) {
+        let beacon_ball = make_site_npc_ball(
+            beacon_id,
+            NPE_WRECKAGE_BEACON_TYPE_ID,
+            DVec3::from_array(beacon_pos),
+        );
+        let beacon_cs = build_type_combat_state_from_sde(&ctx.sde, NPE_WRECKAGE_BEACON_TYPE_ID);
+        let beacon_meta = ctx.build_ship_slim_meta(500_021, NPE_WRECKAGE_BEACON_TYPE_ID);
+        sys_handle.try_spawn_ball_with_meta(beacon_ball, beacon_cs, beacon_meta);
 
-    let npc_ball = make_site_npc_ball(npc_id, NPE_HOSTILE_DRONE_TYPE_ID, DVec3::from_array(npc_pos));
-    let npc_cs = build_type_combat_state_from_sde(&ctx.sde, NPE_HOSTILE_DRONE_TYPE_ID);
-    let npc_meta = ctx.build_ship_slim_meta(500_021, NPE_HOSTILE_DRONE_TYPE_ID);
-    sys_handle.try_spawn_ball_with_meta(npc_ball, npc_cs, npc_meta);
+        let npc_ball = make_site_npc_ball(npc_id, NPE_HOSTILE_DRONE_TYPE_ID, DVec3::from_array(npc_pos));
+        let npc_cs = build_type_combat_state_from_sde(&ctx.sde, NPE_HOSTILE_DRONE_TYPE_ID);
+        let npc_meta = ctx.build_ship_slim_meta(500_021, NPE_HOSTILE_DRONE_TYPE_ID);
+        sys_handle.try_spawn_ball_with_meta(npc_ball, npc_cs, npc_meta);
 
-    let gate_ball = make_site_npc_ball(gate_id, NPE_ACCEL_GATE_TYPE_ID, DVec3::from_array(gate_pos));
-    let gate_cs = build_type_combat_state_from_sde(&ctx.sde, NPE_ACCEL_GATE_TYPE_ID);
-    let gate_meta = ctx.build_ship_slim_meta(500_021, NPE_ACCEL_GATE_TYPE_ID);
-    sys_handle.try_spawn_ball_with_meta(gate_ball, gate_cs, gate_meta);
+        let gate_ball = make_site_npc_ball(gate_id, NPE_ACCEL_GATE_TYPE_ID, DVec3::from_array(gate_pos));
+        let gate_cs = build_type_combat_state_from_sde(&ctx.sde, NPE_ACCEL_GATE_TYPE_ID);
+        let gate_meta = ctx.build_ship_slim_meta(500_021, NPE_ACCEL_GATE_TYPE_ID);
+        sys_handle.try_spawn_ball_with_meta(gate_ball, gate_cs, gate_meta);
+    }
 
     ctx.db.with_mut_snapshot(|snap| {
         let mut store = load_store(snap);
@@ -240,9 +246,15 @@ pub(crate) fn spawn_or_move_ship_in_pocket(
     };
     let combat_state = ctx.build_ship_combat_state(char_id, ship_id, ship_type_id);
     let slim_meta = ctx.build_ship_slim_meta(char_id, ship_type_id);
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
-    sys_handle.try_spawn_ball_with_meta(ball, combat_state, slim_meta);
-    sys_handle.try_set_ball_position(ship_id, spawn_pos);
+    if let Ok(Some(sys_handle)) = ctx.systems.try_wake_if_runtime(
+        sys_id,
+        crate::system_actor::SystemWakeReason::SessionArrival(
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        ),
+    ) {
+        sys_handle.try_spawn_ball_with_meta(ball, combat_state, slim_meta);
+        sys_handle.try_set_ball_position(ship_id, spawn_pos);
+    }
 }
 
 pub fn is_starter_or_school_solar_system(ctx: &ServerContext, sys_id: u32) -> bool {

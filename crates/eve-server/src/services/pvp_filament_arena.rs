@@ -1172,7 +1172,16 @@ pub async fn spawn_matched_arena_instance(
         session.station_id = None;
         session.structure_id = None;
     }
-    let arena = ctx.systems.get_or_spawn(32_000_001);
+    let Ok(arena) = ctx
+        .systems
+        .wake_for_session_arrival_async(
+            32_000_001,
+            crate::system_actor::SessionArrivalWakeReason::Jump,
+        )
+        .await
+    else {
+        return;
+    };
     let center = DVec3::from_array(arena_offset);
     if arena.get_ball_snapshot(end_gate_id).await.ok().flatten().is_none() {
         let gate_ball = Ball {
@@ -1492,7 +1501,18 @@ pub async fn handle_pvp_end_gate_activation(
         st.weapon_timers_until.remove(&char_id);
     });
 
-    let origin_sys_handle = ctx.systems.get_or_spawn(osys);
+    let origin_sys_handle = ctx
+        .systems
+        .wake_for_session_arrival_async(
+            osys,
+            crate::system_actor::SessionArrivalWakeReason::Jump,
+        )
+        .await
+        .map_err(|e| BridgeRpcError {
+            code: "SystemUnavailable".into(),
+            message: e.to_string(),
+            client_error: None,
+        })?;
     let ship_type = ctx
         .db
         .with_snapshot(|s| s.items.get(&cur_ship).map(|i| i.type_id).unwrap_or(621));
