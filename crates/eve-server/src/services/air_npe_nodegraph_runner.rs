@@ -609,7 +609,7 @@ fn validate_npe_pocket_entry_in_snap(
     ctx: &ServerContext,
     snap: &WorldStateSnapshot,
     char_id: i64,
-    now: i64,
+    now: u64,
     expected_sys_id: Option<u32>,
 ) -> Result<(u32, i64, bool, Option<i64>), BridgeRpcError> {
     let Some(ch) = snap.characters.get(&char_id) else {
