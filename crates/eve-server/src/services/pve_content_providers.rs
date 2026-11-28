@@ -108,20 +108,11 @@ impl<'a, 'b> ActivationBallSink<'a, 'b> {
         }
     }
 
-    pub(crate) fn remove_ball(&mut self, bid: i64) {
-        match self {
-            Self::SeedCtx(s) => {
-                let _ = s.ballpark.remove_ball(bid);
-            }
-            Self::LiveHandle { handle, existing_balls, .. } => {
-                existing_balls.remove(&bid);
-                handle.try_remove_ball(bid);
-            }
-        }
-    }
-
     pub(crate) fn spawn_ball(&mut self, ball: Ball) {
-        self.spawn_ball_with_combat(ball, CombatState::default());
+        match self {
+            Self::SeedCtx(s) => s.spawn_ball(ball),
+            Self::LiveHandle { .. } => self.spawn_ball_with_combat(ball, CombatState::default()),
+        }
     }
 
     pub(crate) fn spawn_ball_with_combat(&mut self, ball: Ball, cs: CombatState) {

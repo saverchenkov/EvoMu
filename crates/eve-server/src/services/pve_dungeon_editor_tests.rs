@@ -310,12 +310,9 @@ async fn gm_dungeon_editor_lifecycle_and_object_crud() {
         .expect("Reset");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sde_default_object_getters_are_cold_read_pure_and_setters_materialize_once() {
-    let ctx = test_ctx();
-    let mut session = SessionState::new(30_000_142);
-    session.char_id = Some(90_000_001);
-    session.role = 0xFFFF_FFFF_FFFF_FFFF_u64;
+    let (ctx, mut session) = setup_gm_editor_ctx(30_000_142, 90_040_003, true);
     let empty_kw = HashMap::new();
 
     let (&did, tmpl) = ctx

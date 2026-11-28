@@ -184,7 +184,7 @@ fn find_unmaterialized_dungeon_for_object(
         if store.rooms_by_dungeon.contains_key(&did_i64) || !sde.dungeons.contains_key(&did) {
             continue;
         }
-        let mut counts: HashMap<i32, usize> = HashMap::new();
+        let mut counts: HashMap<u32, usize> = HashMap::new();
         for e in entries {
             *counts.entry(e.room_id).or_default() += 1;
         }
@@ -966,8 +966,6 @@ pub async fn handle_gm_dungeon_editor_op(
                             let _ = materialize_dungeon_if_needed_in_store(&ctx.sde, store, did);
                         }
                     }
-                }
-                    return (Vec::new(), None);
                 }
                 let mut removed = Vec::new();
                 for rooms in store.rooms_by_dungeon.values_mut() {
