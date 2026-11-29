@@ -1176,6 +1176,23 @@ impl ServerContext {
                         client_error: None,
                     });
                 };
+                if crate::services::inventory_bound::is_locked_space_container_item(container) {
+                    return Err(crate::services::inventory_bound::locked_space_container_err(
+                        container_id,
+                    ));
+                }
+                if container.flag == eve_db::InventoryFlag::Locked
+                    || snap.is_item_or_ancestor_locked_or_impounded(container_id)
+                {
+                    let msg = format!(
+                        "Container {container_id} is locked or impounded and cannot be viewed"
+                    );
+                    return Err(BridgeRpcError::with_client_error(
+                        "ContainerLocked",
+                        msg.clone(),
+                        eve_proto::ClientError::CustomInfo(msg),
+                    ));
+                }
                 let (grp, cat) = self
                     .sde
                     .types

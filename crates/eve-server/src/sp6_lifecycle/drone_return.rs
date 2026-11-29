@@ -1314,6 +1314,19 @@ pub async fn step_repeating_drone_mining(ctx: &ServerContext, now_unix: u64) {
                 crate::services::mining_cycle::clear_emptied_sites(ctx, m.solar_system_id, ast_pos);
             }
         }
+        let dungeon_removed_units = extraction.mined_units.saturating_add(extraction.wasted_units);
+        if dungeon_removed_units > 0 || extraction.depleted {
+            crate::services::pve_dungeon_runtime::on_dungeon_asteroid_mined(
+                ctx,
+                m.owner_char_id,
+                m.solar_system_id,
+                m.asteroid_id,
+                extraction.ore_type_id,
+                dungeon_removed_units,
+                extraction.depleted,
+            )
+            .await;
+        }
 
         if extraction.mined_units > 0 {
             let ast_pos_arr = ast_pos_opt.map(|p| [p.x, p.y, p.z]);

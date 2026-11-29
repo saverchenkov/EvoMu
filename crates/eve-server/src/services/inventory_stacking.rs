@@ -1534,6 +1534,15 @@ fn handle_list_impl(
             client_error: None,
         });
     }
+    if ctx.db.with_snapshot(|snap| {
+        snap.items
+            .get(&bound_loc_id)
+            .is_some_and(crate::services::inventory_bound::is_locked_space_container_item)
+    }) {
+        return Err(crate::services::inventory_bound::locked_space_container_err(
+            bound_loc_id,
+        ));
+    }
     let mut corp_flags: Vec<i64> = Vec::new();
     if let Some(flags) = flags_filter {
         for &f in flags {

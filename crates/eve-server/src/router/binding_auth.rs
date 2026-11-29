@@ -588,6 +588,9 @@ fn authorize_invbroker_item_in_snap(
     foreign_ship_pos_pair: Option<(glam::DVec3, glam::DVec3)>,
     verify_only: bool,
 ) -> bool {
+    if crate::services::inventory_bound::is_locked_space_container_item(it) {
+        return false;
+    }
     if docked.is_none()
         && it.type_id == 23
         && it.owner_id == 0
@@ -857,6 +860,13 @@ fn authorize_invbroker_binding(
     let hangar_loc_id = docked
         .or_else(|| session.solar_system_id.map(i64::from))
         .unwrap_or(0);
+    if ctx.db.with_snapshot(|snap| {
+        snap.items
+            .get(&object_id)
+            .is_some_and(crate::services::inventory_bound::is_locked_space_container_item)
+    }) {
+        return false;
+    }
     if docked.is_none() && is_authorized_shipping_storage_in_space(ctx, session, char_id, object_id)
     {
         return true;

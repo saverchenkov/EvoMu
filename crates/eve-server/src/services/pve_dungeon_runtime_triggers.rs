@@ -16,7 +16,8 @@ use super::{
 };
 use crate::services::combat_crimewatch::with_combat_runtime_with_locks;
 use eve_db::service_domains::pve_sites::{
-    DungeonRuntimeInstance, DungeonRuntimeRoom, DungeonTriggerAction, DungeonTriggerKind,
+    DungeonRuntimeInstance, DungeonRuntimeObject, DungeonRuntimeRoom, DungeonTriggerAction,
+    DungeonTriggerKind,
 };
 use eve_db::WorldStateSnapshot;
 use eve_sde::{SolarSystemId, TypeId};
@@ -64,6 +65,19 @@ pub(crate) enum DungeonEvent<'a> {
         object_index: usize,
         object_tag: Option<&'a str>,
         object_type_id: TypeId,
+    },
+    CanHacked {
+        container_ball_id: i64,
+        object_index: usize,
+        object_tag: Option<&'a str>,
+    },
+    OreDepleted {
+        asteroid_ball_id: i64,
+        object_index: usize,
+        object_tag: Option<&'a str>,
+        ore_type_id: TypeId,
+        cumulative_mined: u64,
+        depleted: bool,
     },
     TimerTick,
 }
@@ -505,6 +519,7 @@ fn eval_leaf_outcome(
         DungeonTriggerKind::OnCargoDelivered {
             container_ball_id,
             target_object_index,
+            target_object_tag,
             item_type_id,
             required_quantity,
         } => {
@@ -519,6 +534,10 @@ fn eval_leaf_outcome(
             if *cont_id <= 0 || item_type_id.is_some_and(|et| et != *ev_tid) {
                 return LeafOccurrence::Irrelevant;
             }
+            let want_tag = target_object_tag
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let resolved_cont = if let Some(cid) = *container_ball_id {
                 if cid <= 0
                     || room
@@ -541,11 +560,19 @@ fn eval_leaf_outcome(
                 None
             };
             let cont_ok = resolved_cont.is_none_or(|cid| cid == *cont_id);
-            let room_has_cont = room
-                .objects
-                .iter()
-                .any(|o| o.ball_id == *cont_id && o.spawned && !o.destroyed && o.is_container);
-            if !(cont_ok && (resolved_cont.is_some() || room_has_cont)) {
+            let matching_room_obj = room.objects.iter().find(|o| {
+                o.ball_id == *cont_id
+                    && o.spawned
+                    && !o.destroyed
+                    && (o.is_container || o.is_hackable)
+                    && !crate::services::pve_dungeon_runtime_hooks::is_dungeon_asteroid_obj(o)
+            });
+            let tag_ok = want_tag.is_none_or(|want| {
+                matching_room_obj
+                    .and_then(|o| o.tag.as_deref())
+                    .is_some_and(|have| have.trim().eq_ignore_ascii_case(want))
+            });
+            if !(cont_ok && tag_ok && (resolved_cont.is_some() || matching_room_obj.is_some())) {
                 return LeafOccurrence::Irrelevant;
             }
             let net_delivered: i64 = if let Some(tid) = *item_type_id {
@@ -578,6 +605,185 @@ fn eval_leaf_outcome(
                 LeafOccurrence::Inactive {
                     subject,
                     sticky: false,
+                }
+            }
+        }
+        DungeonTriggerKind::OnCanHacked {
+            target_object_index,
+            target_object_tag,
+            container_ball_id,
+        } => {
+            let DungeonEvent::CanHacked {
+                container_ball_id: ev_cid,
+                object_index: ev_oi,
+                object_tag: ev_tag,
+            } = event
+            else {
+                return LeafOccurrence::Irrelevant;
+            };
+            if *ev_cid <= 0 {
+                return LeafOccurrence::Irrelevant;
+            }
+            let cid_ok = container_ball_id.is_none_or(|cid| cid == *ev_cid);
+            let idx_ok = target_object_index.is_none_or(|oi| {
+                oi == *ev_oi || room.objects.get(oi).is_some_and(|o| o.ball_id == *ev_cid)
+            });
+            let tag_ok = target_object_tag
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none_or(|want| {
+                    ev_tag.is_some_and(|have| have.trim().eq_ignore_ascii_case(want))
+                        || room
+                            .objects
+                            .get(*ev_oi)
+                            .and_then(|o| o.tag.as_deref())
+                            .is_some_and(|have| have.trim().eq_ignore_ascii_case(want))
+                });
+            let room_has = room
+                .objects
+                .get(*ev_oi)
+                .is_some_and(|o| o.ball_id == *ev_cid && o.spawned && !o.destroyed && o.is_hackable);
+            if cid_ok && idx_ok && tag_ok && room_has {
+                LeafOccurrence::Active {
+                    subject: format!("hack:{ev_cid}"),
+                    discrete_event: true,
+                }
+            } else {
+                LeafOccurrence::Irrelevant
+            }
+        }
+        DungeonTriggerKind::OnOreDepleted {
+            target_object_index,
+            target_object_tag,
+            asteroid_ball_id,
+            ore_type_id,
+            required_units,
+            require_full_depletion,
+        } => {
+            let DungeonEvent::OreDepleted {
+                asteroid_ball_id: ev_aid,
+                object_index: ev_oi,
+                object_tag: ev_tag,
+                ore_type_id: ev_tid,
+                cumulative_mined,
+                depleted: ev_depleted,
+            } = event
+            else {
+                return LeafOccurrence::Irrelevant;
+            };
+            if *ev_aid <= 0 {
+                return LeafOccurrence::Irrelevant;
+            }
+            let want_tag = target_object_tag
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let aid_ok = asteroid_ball_id.is_none_or(|bid| bid == *ev_aid);
+            let idx_ok = target_object_index.is_none_or(|oi| {
+                oi == *ev_oi || room.objects.get(oi).is_some_and(|o| o.ball_id == *ev_aid)
+            });
+            let tag_ok = want_tag.is_none_or(|want| {
+                ev_tag.is_some_and(|have| have.trim().eq_ignore_ascii_case(want))
+                    || room
+                        .objects
+                        .get(*ev_oi)
+                        .and_then(|o| o.tag.as_deref())
+                        .is_some_and(|have| have.trim().eq_ignore_ascii_case(want))
+            });
+            let tid_ok = ore_type_id.is_none_or(|tid| tid == *ev_tid);
+            let Some(ev_obj) = room
+                .objects
+                .get(*ev_oi)
+                .filter(|o| o.ball_id == *ev_aid && o.spawned)
+            else {
+                return LeafOccurrence::Irrelevant;
+            };
+            if !(aid_ok && idx_ok && tag_ok && tid_ok) {
+                return LeafOccurrence::Irrelevant;
+            }
+
+            let is_single_rock = asteroid_ball_id.is_some() || target_object_index.is_some();
+            if is_single_rock {
+                let (init_u, _) = crate::services::pve_dungeon_runtime_hooks::resolve_dungeon_asteroid_units(ev_obj);
+                let total = ev_obj.ore_mined_total.max(*cumulative_mined);
+                let depleted_now = *ev_depleted || ev_obj.destroyed || total >= init_u;
+                let units_ok = required_units.is_none_or(|req| total >= req);
+                let dep_ok = !*require_full_depletion || depleted_now;
+                let any_ok =
+                    required_units.is_some() || *require_full_depletion || total > 0 || depleted_now;
+                let subject = format!("ore:obj:{ev_aid}");
+                if units_ok && dep_ok && any_ok {
+                    LeafOccurrence::Active {
+                        subject,
+                        discrete_event: false,
+                    }
+                } else {
+                    LeafOccurrence::Inactive {
+                        subject,
+                        sticky: false,
+                    }
+                }
+            } else {
+                let matching: Vec<&DungeonRuntimeObject> = room
+                    .objects
+                    .iter()
+                    .filter(|o| {
+                        o.spawned
+                            && crate::services::pve_dungeon_runtime_hooks::is_dungeon_asteroid_obj(o)
+                            && want_tag.is_none_or(|want| {
+                                o.tag
+                                    .as_deref()
+                                    .is_some_and(|have| have.trim().eq_ignore_ascii_case(want))
+                            })
+                            && ore_type_id.is_none_or(|tid| {
+                                let eff_tid = if o.type_id > 0 { o.type_id } else { 1230 };
+                                eff_tid == tid
+                            })
+                    })
+                    .collect();
+                if matching.is_empty() {
+                    return LeafOccurrence::Irrelevant;
+                }
+                let total_mined: u64 = matching
+                    .iter()
+                    .map(|o| {
+                        if o.ball_id == *ev_aid {
+                            o.ore_mined_total.max(*cumulative_mined)
+                        } else {
+                            o.ore_mined_total
+                        }
+                    })
+                    .fold(0u64, u64::saturating_add);
+                let all_depleted = matching.iter().all(|o| {
+                    let (init_u, _) = crate::services::pve_dungeon_runtime_hooks::resolve_dungeon_asteroid_units(o);
+                    let mined = if o.ball_id == *ev_aid {
+                        o.ore_mined_total.max(*cumulative_mined)
+                    } else {
+                        o.ore_mined_total
+                    };
+                    o.destroyed || (o.ball_id == *ev_aid && *ev_depleted) || mined >= init_u
+                });
+                let units_ok = required_units.is_none_or(|req| total_mined >= req);
+                let dep_ok = !*require_full_depletion || all_depleted;
+                let any_ok =
+                    required_units.is_some() || *require_full_depletion || total_mined > 0 || all_depleted;
+                let subject = format!(
+                    "ore:pool:{}:{}:{}",
+                    want_tag.unwrap_or(""),
+                    ore_type_id.unwrap_or(0),
+                    required_units.unwrap_or(0)
+                );
+                if units_ok && dep_ok && any_ok {
+                    LeafOccurrence::Active {
+                        subject,
+                        discrete_event: false,
+                    }
+                } else {
+                    LeafOccurrence::Inactive {
+                        subject,
+                        sticky: false,
+                    }
                 }
             }
         }
@@ -677,6 +883,7 @@ fn cargo_delivered_clause_satisfied_in_room(
     let DungeonTriggerKind::OnCargoDelivered {
         container_ball_id,
         target_object_index,
+        target_object_tag,
         item_type_id,
         required_quantity,
     } = kind
@@ -684,12 +891,33 @@ fn cargo_delivered_clause_satisfied_in_room(
         return false;
     };
     let req = i64::from((*required_quantity).max(1));
+    let want_tag = target_object_tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let obj_tag_ok = |o: &DungeonRuntimeObject| {
+        want_tag.is_none_or(|want| {
+            o.tag
+                .as_deref()
+                .is_some_and(|have| have.trim().eq_ignore_ascii_case(want))
+        })
+    };
     let matching_containers: Vec<i64> = if let Some(cid) = *container_ball_id {
         if cid > 0
             && !room
                 .objects
                 .iter()
                 .any(|o| o.ball_id == cid && (!o.spawned || o.destroyed))
+            && want_tag.is_none_or(|want| {
+                room.objects.iter().any(|o| {
+                    o.ball_id == cid
+                        && o.spawned
+                        && !o.destroyed
+                        && o.tag
+                            .as_deref()
+                            .is_some_and(|have| have.trim().eq_ignore_ascii_case(want))
+                })
+            })
         {
             vec![cid]
         } else {
@@ -698,13 +926,20 @@ fn cargo_delivered_clause_satisfied_in_room(
     } else if let Some(idx) = *target_object_index {
         room.objects
             .get(idx)
-            .filter(|o| o.spawned && !o.destroyed && o.ball_id > 0)
+            .filter(|o| o.spawned && !o.destroyed && o.ball_id > 0 && obj_tag_ok(o))
             .map(|o| vec![o.ball_id])
             .unwrap_or_default()
     } else {
         room.objects
             .iter()
-            .filter(|o| o.is_container && o.spawned && !o.destroyed && o.ball_id > 0)
+            .filter(|o| {
+                (o.is_container || o.is_hackable)
+                    && !crate::services::pve_dungeon_runtime_hooks::is_dungeon_asteroid_obj(o)
+                    && o.spawned
+                    && !o.destroyed
+                    && o.ball_id > 0
+                    && obj_tag_ok(o)
+            })
             .map(|o| o.ball_id)
             .collect()
     };
@@ -851,6 +1086,8 @@ fn evaluate_trigger_with_occurrence_latch(
                         | DungeonTriggerKind::OnRoomEntered { .. }
                         | DungeonTriggerKind::OnLoot { .. }
                         | DungeonTriggerKind::OnStructureDestroyed { .. }
+                        | DungeonTriggerKind::OnCanHacked { .. }
+                        | DungeonTriggerKind::OnOreDepleted { .. }
                 ) {
                     return true;
                 }
@@ -1186,7 +1423,7 @@ fn prepare_on_dungeon_room_entered_in_snap(
             snap.dungeon_runtime.instances.insert(instance_id, inst);
             return;
         }
-        let Some((was_ent, has_prior_kills, pre_kills, pre_struct_destroys)) = inst.rooms.get_mut(room_vec_idx).map(|r| {
+        let Some((was_ent, has_prior_kills, pre_kills, pre_struct_destroys, pre_ore_mines)) = inst.rooms.get_mut(room_vec_idx).map(|r| {
             let was = r.entered;
             r.entered = true;
             r.entered_unix.get_or_insert(now_unix);
@@ -1222,7 +1459,21 @@ fn prepare_on_dungeon_room_entered_in_snap(
                 }
             }
             pre_sd.sort_by_key(|e| (e.0, e.1));
-            (was, !was && prior, recorded, pre_sd)
+            let oprefix = format!("__pre_ore_mined:{room_vec_idx}:");
+            let mut pre_ore = Vec::new();
+            let okeys: Vec<String> = r.armed_timers.keys().filter(|k| k.starts_with(&oprefix)).cloned().collect();
+            for k in okeys {
+                r.armed_timers.remove(&k);
+                let parts: Vec<&str> = k.splitn(6, ':').collect();
+                if parts.len() == 6 {
+                    if let (Ok(oi), Ok(bid), Ok(tid)) = (parts[2].parse::<usize>(), parts[3].parse::<i64>(), parts[4].parse::<u32>()) {
+                        let (cum_mined, dep) = r.objects.get(oi).map(|o| (o.ore_mined_total, o.destroyed)).unwrap_or((0, false));
+                        pre_ore.push((oi, bid, tid, (!parts[5].is_empty()).then(|| parts[5].to_string()), cum_mined, dep));
+                    }
+                }
+            }
+            pre_ore.sort_by_key(|e| (e.0, e.1));
+            (was, !was && prior, recorded, pre_sd, pre_ore)
         }) else {
             snap.dungeon_runtime.instances.insert(instance_id, inst);
             return;
@@ -1276,6 +1527,22 @@ fn prepare_on_dungeon_room_entered_in_snap(
                     object_index: obj_idx,
                     object_tag: tag_opt.as_deref(),
                     object_type_id,
+                };
+                let _ = evaluate_room_triggers_in_inst(
+                    snap, sys_id, &mut inst, deps.sde, room_vec_idx, &ev, char_id, now_unix, false, false, &mut effects,
+                );
+            }
+            for (obj_idx, asteroid_ball_id, ore_type_id, tag_opt, cumulative_mined, depleted) in pre_ore_mines {
+                if effects.fail_reason.is_some() || effects.complete_now {
+                    break;
+                }
+                let ev = DungeonEvent::OreDepleted {
+                    asteroid_ball_id,
+                    object_index: obj_idx,
+                    object_tag: tag_opt.as_deref(),
+                    ore_type_id,
+                    cumulative_mined,
+                    depleted,
                 };
                 let _ = evaluate_room_triggers_in_inst(
                     snap, sys_id, &mut inst, deps.sde, room_vec_idx, &ev, char_id, now_unix, false, false, &mut effects,
@@ -1452,7 +1719,13 @@ pub(crate) async fn on_dungeon_item_looted_impl(
                 && !inst.despawned
                 && inst.loot_grace_until_unix.or(inst.despawn_after_unix).is_some()
                 && inst.rooms.iter().any(|r| {
-                    r.objects.iter().any(|o| o.is_container && o.spawned && !o.destroyed && o.ball_id == container_ball_id)
+                    r.objects.iter().any(|o| {
+                        (o.is_container || o.is_hackable)
+                            && (!o.is_hackable || o.hacked)
+                            && o.spawned
+                            && !o.destroyed
+                            && o.ball_id == container_ball_id
+                    })
                 })
                 && !has_unlooted_containers_in_snap(snap, inst)
             {

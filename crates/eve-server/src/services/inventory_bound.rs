@@ -38,6 +38,21 @@ const CONTAINER_CAPSULEER_DELIVERIES: i64 = 10_015;
 /// Error code for calls that arrive without the location-bound moniker.
 const ERR_NOT_BOUND: &str = "InvalidBoundObject";
 
+pub(crate) fn is_locked_space_container_item(it: &eve_db::InventoryItemRecord) -> bool {
+    it.flag == InventoryFlag::Locked && (30_000_000..=39_999_999).contains(&it.location_id)
+}
+
+pub(crate) fn locked_space_container_err(item_id: i64) -> BridgeRpcError {
+    let msg = format!(
+        "Container {item_id} is locked and must be unlocked or hacked before viewing contents"
+    );
+    BridgeRpcError::with_client_error(
+        "ContainerLocked",
+        msg.clone(),
+        eve_proto::ClientError::CustomInfo(msg),
+    )
+}
+
 fn err(code: &str, message: String) -> Option<Result<PyRep, BridgeRpcError>> {
     Some(Err(BridgeRpcError { code: code.into(), message, client_error: None }))
 }
@@ -240,6 +255,13 @@ pub fn handle(
             if !item_exists {
                 return Some(Err(BridgeRpcError::user_error("FakeItemNotFound")));
             }
+            if ctx.db.with_snapshot(|snap| {
+                snap.items
+                    .get(&item_id)
+                    .is_some_and(is_locked_space_container_item)
+            }) {
+                return Some(Err(locked_space_container_err(item_id)));
+            }
             let crab_allowed = match crate::services::pve_crab_beacons::check_crab_loot_access(
                 ctx,
                 item_id,
@@ -293,6 +315,9 @@ pub fn handle(
                         return docked_here || corp_in_sys;
                     }
                     snap.items.get(&item_id).is_some_and(|it| {
+                        if is_locked_space_container_item(it) {
+                            return false;
+                        }
                         let t_opt = ctx.sde.types.get(&it.type_id);
                         let has_inventory = crab_allowed
                             || it.type_id == 27

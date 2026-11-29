@@ -404,7 +404,7 @@ fn parse_dungeon_trigger_action(spec: &PyRep, fallback: &PyRep) -> DungeonTrigge
     }
 }
 
-fn parse_rooms_and_objectives_from_pyrep(
+pub(crate) fn parse_rooms_and_objectives_from_pyrep(
     ctx: &ServerContext,
     sys_id: u32,
     dungeon_id: u32,
@@ -479,6 +479,24 @@ fn parse_rooms_and_objectives_from_pyrep(
                             }
                         }
                     }
+                    let is_hackable = o_rep
+                        .dict_get("isHackable")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let hack_is_relic = o_rep
+                        .dict_get("hackIsRelic")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let ore_initial_quantity = o_rep
+                        .dict_get("oreInitialQuantity")
+                        .and_then(|v| v.as_i64())
+                        .and_then(|v| u64::try_from(v).ok())
+                        .unwrap_or(0);
+                    let is_asteroid = o_rep
+                        .dict_get("isAsteroid")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                        || ore_initial_quantity > 0;
                     objects.push(DungeonRuntimeObject {
                         ball_id: 0,
                         type_id: tid,
@@ -489,17 +507,22 @@ fn parse_rooms_and_objectives_from_pyrep(
                             room_pos[2] + offset[2],
                         ],
                         radius,
-                        is_container,
+                        is_container: (is_container || is_hackable) && !is_asteroid,
+                        is_hackable: is_hackable && !is_asteroid,
+                        hack_is_relic: is_hackable && !is_asteroid && hack_is_relic,
+                        is_asteroid,
+                        ore_initial_quantity,
                         loot_items,
                         spawned: false,
                         spawn_on_trigger: o_rep
                             .dict_get("spawnOnTrigger")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false),
-                        destructible: o_rep
-                            .dict_get("destructible")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false),
+                        destructible: !is_asteroid
+                            && o_rep
+                                .dict_get("destructible")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
                         tag: o_rep
                             .dict_get("tag")
                             .and_then(|v| v.as_str())
@@ -882,6 +905,8 @@ fn append_sde_dungeon_environmental_objects(
                     ],
                     radius: 350.0,
                     is_container: false,
+                    is_asteroid: true,
+                    ore_initial_quantity: 5_000,
                     loot_items: Vec::new(),
                     spawned: false,
                     ..Default::default()
@@ -1561,9 +1586,27 @@ pub(crate) fn parse_dungeon_trigger_kind(
         "cargo_delivered" | "oncargodelivered" | "on_cargo_delivered" | "deliver_cargo" => DungeonTriggerKind::OnCargoDelivered {
             container_ball_id: None,
             target_object_index: t_rep.dict_get("targetObjectIndex").and_then(|v| v.as_i64()).and_then(|v| usize::try_from(v).ok()),
+            target_object_tag: t_rep.dict_get("targetTag").or_else(|| t_rep.dict_get("targetObjectTag")).or_else(|| t_rep.dict_get("tag")).and_then(|v| v.as_str()).map(str::to_string),
             item_type_id: t_rep.dict_get("itemTypeID").or_else(|| t_rep.dict_get("itemTypeId")).and_then(|v| v.as_i64()).and_then(|v| u32::try_from(v).ok()).filter(|&id| id > 0),
             required_quantity: t_rep.dict_get("requiredQuantity").and_then(|v| v.as_i64()).and_then(|v| u32::try_from(v).ok()).unwrap_or(1).max(1),
         },
+        "can_hacked" | "oncanhacked" | "on_can_hacked" | "hack_can" | "container_hacked" => DungeonTriggerKind::OnCanHacked {
+            target_object_index: t_rep.dict_get("targetObjectIndex").and_then(|v| v.as_i64()).and_then(|v| usize::try_from(v).ok()),
+            target_object_tag: t_rep.dict_get("targetTag").or_else(|| t_rep.dict_get("targetObjectTag")).or_else(|| t_rep.dict_get("tag")).and_then(|v| v.as_str()).map(str::to_string),
+            container_ball_id: t_rep.dict_get("containerBallID").or_else(|| t_rep.dict_get("containerBallId")).and_then(|v| v.as_i64()).filter(|&id| id > 0),
+        },
+        "ore_depleted" | "onoredepleted" | "on_ore_depleted" | "mine_ore" | "asteroid_depleted" | "mining_complete" => {
+            let required_units = t_rep.dict_get("requiredUnits").and_then(|v| v.as_i64()).and_then(|v| u64::try_from(v).ok()).filter(|&u| u > 0);
+            let require_full_depletion = t_rep.dict_get("requireFullDepletion").and_then(|v| v.as_bool()).unwrap_or_else(|| required_units.is_none());
+            DungeonTriggerKind::OnOreDepleted {
+                target_object_index: t_rep.dict_get("targetObjectIndex").and_then(|v| v.as_i64()).and_then(|v| usize::try_from(v).ok()),
+                target_object_tag: t_rep.dict_get("targetTag").or_else(|| t_rep.dict_get("targetObjectTag")).or_else(|| t_rep.dict_get("tag")).and_then(|v| v.as_str()).map(str::to_string),
+                asteroid_ball_id: t_rep.dict_get("asteroidBallID").or_else(|| t_rep.dict_get("asteroidBallId")).and_then(|v| v.as_i64()).filter(|&id| id > 0),
+                ore_type_id: t_rep.dict_get("oreTypeID").or_else(|| t_rep.dict_get("oreTypeId")).and_then(|v| v.as_i64()).and_then(|v| u32::try_from(v).ok()).filter(|&id| id > 0),
+                required_units,
+                require_full_depletion,
+            }
+        }
         "structure_destroyed" | "onstructuredestroyed" | "on_structure_destroyed" | "destroy_structure" | "object_destroyed" => DungeonTriggerKind::OnStructureDestroyed {
             target_ball_id: None,
             target_object_index: t_rep.dict_get("targetObjectIndex").and_then(|v| v.as_i64()).and_then(|v| usize::try_from(v).ok()),

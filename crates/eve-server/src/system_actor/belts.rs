@@ -1120,7 +1120,9 @@ pub(super) fn reconcile_spawned_belt_asteroids_collecting(
     let mut populated = Vec::new();
     for mut ast in spawned {
         if let Some(ball) = ballpark.balls.get(&ast.asteroid_id).cloned() {
-            asteroid_templates.insert(ast.asteroid_id, (ast.clone(), ball.clone()));
+            if ast.belt_id > 0 {
+                asteroid_templates.insert(ast.asteroid_id, (ast.clone(), ball.clone()));
+            }
             if db_opt.is_some() {
                 let belt_action = belt_actions.get(&ast.belt_id).copied();
                 if matches!(belt_action, Some(ReconcileBeltAction::RespawnNow)) {
@@ -1301,8 +1303,11 @@ pub(crate) fn respawn_depleted_belts_on_downtime_inner_collecting(
         }
     }
 
-    // Ice belts (`group_id == 465`) respawn depleted ice blocks at downtime
+    // Ice belts (`group_id == 465`) respawn depleted ice blocks at downtime (excluding non-belt dungeon/anomaly rocks with `belt_id <= 0`)
     for (&id, (orig_ast, _)) in asteroid_templates {
+        if orig_ast.belt_id <= 0 {
+            continue;
+        }
         let is_ice = sde_opt
             .as_ref()
             .and_then(|s| s.types.get(&orig_ast.type_id))

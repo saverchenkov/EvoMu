@@ -14,12 +14,16 @@ use crate::services::pve_dungeon_runtime::triggers::{
     evaluate_room_triggers_in_inst, DungeonEvent,
 };
 use crate::services::pve_dungeon_runtime::{
-    has_dungeon_runtime_store, instance_is_finished, room_is_entered, DEFAULT_CONTAINER_TYPE_ID,
+    has_dungeon_runtime_store, instance_is_finished, record_room_actor, room_is_entered,
+    DEFAULT_CONTAINER_TYPE_ID,
 };
 use crate::services::pve_exploration_seeding::build_type_combat_state_from_sde;
-use eve_db::WorldStateSnapshot;
-use eve_destiny::CombatState;
+use crate::services::pve_special_sites::make_site_npc_ball;
+use eve_db::{AsteroidRecord, DungeonRuntimeObject, WorldStateSnapshot};
+use eve_destiny::{Ball, CombatState};
+use eve_proto::BridgeRpcError;
 use eve_sde::{SolarSystemId, TypeId};
+use glam::DVec3;
 use std::collections::HashMap;
 
 pub(crate) fn build_destructible_object_combat_state(
@@ -61,7 +65,7 @@ fn has_live_destructible_dungeon_object_in_snap(
             && sys_id_opt.is_none_or(|sid| inst.solar_system_id == sid)
             && inst.rooms.iter().any(|r| {
                 r.objects.iter().any(|o| {
-                    (!instance_is_finished(inst) || o.is_container)
+                    (!instance_is_finished(inst) || o.is_container || o.is_hackable)
                         && o.ball_id == ball_id
                         && o.spawned
                         && !o.destroyed
@@ -118,7 +122,10 @@ fn is_owned_dungeon_object_matching_in_snap(
                         && if require_destructible {
                             o.destructible
                         } else {
-                            o.is_container || o.destructible
+                            o.is_container
+                                || o.is_hackable
+                                || o.destructible
+                                || is_dungeon_asteroid_obj(o)
                         }
                 })
             })
@@ -194,12 +201,14 @@ pub fn is_dungeon_object_ball(ctx: &ServerContext, sys_id: SolarSystemId, ball_i
                 && inst.solar_system_id == sys_id
                 && inst.rooms.iter().any(|r| {
                     r.objects.iter().any(|o| {
-                        (!instance_is_finished(inst) || o.is_container)
+                        (!instance_is_finished(inst) || o.is_container || o.is_hackable)
                             && o.ball_id == ball_id
                             && o.spawned
                             && !o.destroyed
                             && (o.destructible
                                 || o.is_container
+                                || o.is_hackable
+                                || is_dungeon_asteroid_obj(o)
                                 || !ctx
                                     .sde
                                     .types
@@ -209,6 +218,109 @@ pub fn is_dungeon_object_ball(ctx: &ServerContext, sys_id: SolarSystemId, ball_i
                 })
         })
     })
+}
+
+pub fn is_active_dungeon_object_in_snap(snap: &WorldStateSnapshot, ball_id: i64) -> bool {
+    ball_id > 0
+        && snap.dungeon_runtime.instances.values().any(|inst| {
+            !inst.despawned
+                && inst.rooms.iter().any(|r| {
+                    r.objects.iter().any(|o| {
+                        (!instance_is_finished(inst) || o.is_container || o.is_hackable)
+                            && o.ball_id == ball_id
+                            && o.spawned
+                            && !o.destroyed
+                    })
+                })
+        })
+}
+
+pub(crate) fn is_dungeon_asteroid_obj(obj: &DungeonRuntimeObject) -> bool {
+    obj.is_asteroid || obj.ore_initial_quantity > 0
+}
+
+pub(crate) fn resolve_dungeon_asteroid_units(obj: &DungeonRuntimeObject) -> (u64, u64) {
+    let init_units = if obj.ore_initial_quantity > 0 {
+        obj.ore_initial_quantity
+    } else {
+        5_000
+    };
+    let rem_units = if obj.destroyed {
+        0
+    } else {
+        init_units.saturating_sub(obj.ore_mined_total)
+    };
+    (init_units, rem_units)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn insert_dungeon_asteroid_in_snap(
+    snap: &mut WorldStateSnapshot,
+    sys_id: SolarSystemId,
+    asteroid_id: i64,
+    type_id: u32,
+    pos: [f64; 3],
+    radius: f64,
+    initial_units: u64,
+    remaining_units: u64,
+) {
+    let tid = if type_id > 0 { type_id } else { 1230 };
+    snap.item_positions.insert(asteroid_id, pos);
+    snap.asteroids.insert(
+        asteroid_id,
+        AsteroidRecord {
+            asteroid_id,
+            belt_id: 0,
+            type_id: tid,
+            solar_system_id: sys_id,
+            position: (pos[0], pos[1], pos[2]),
+            quantity: i64::try_from(remaining_units).unwrap_or(i64::MAX),
+            initial_quantity: i64::try_from(initial_units).unwrap_or(i64::MAX),
+            radius: if radius > 0.0 { radius } else { 350.0 },
+        },
+    );
+}
+
+pub(crate) fn build_dungeon_asteroid_ball_and_state(
+    sde: &eve_sde::SdeRegistry,
+    ball_id: i64,
+    type_id: u32,
+    pos: [f64; 3],
+    radius: f64,
+    initial_units: u64,
+    remaining_units: u64,
+) -> (crate::system_actor::AsteroidState, Ball) {
+    let tid = if type_id > 0 { type_id } else { 1230 };
+    let eff_radius = if radius > 0.0 {
+        radius
+    } else {
+        sde.types
+            .get(&tid)
+            .map(|t| t.radius)
+            .filter(|&r| r > 0.0)
+            .unwrap_or(350.0)
+    };
+    let mut ball = make_site_npc_ball(ball_id, tid, DVec3::from_array(pos));
+    ball.radius = eff_radius.max(100.0);
+    let unit_volume = sde
+        .types
+        .get(&tid)
+        .map(|t| t.volume)
+        .filter(|&v| v > 0.0)
+        .unwrap_or(0.1);
+    let init_u = initial_units.max(1);
+    let rem_u = remaining_units.min(init_u);
+    let state = crate::system_actor::AsteroidState {
+        asteroid_id: ball_id,
+        belt_id: 0,
+        type_id: tid,
+        initial_units: init_u,
+        remaining_units: rem_u,
+        unit_volume,
+        depleted: rem_u == 0,
+        respawn_at_tick: None,
+    };
+    (state, ball)
 }
 
 /// Tracks net cargo additions/withdrawals in dungeon containers for `OnCargoDelivered` (`R3-P1-2`).
@@ -240,7 +352,8 @@ pub async fn on_dungeon_container_cargo_changed(
             let hits = inst.rooms.iter().any(|r| {
                 room_is_entered(r)
                     && r.objects.iter().any(|o| {
-                        o.is_container
+                        (o.is_container || o.is_hackable)
+                            && !is_dungeon_asteroid_obj(o)
                             && o.spawned
                             && !o.destroyed
                             && o.ball_id > 0
@@ -286,7 +399,11 @@ pub async fn on_dungeon_container_cargo_changed(
                         continue;
                     }
                     if !inst.rooms[r_idx].objects.iter().any(|o| {
-                        o.is_container && o.spawned && !o.destroyed && o.ball_id == cont_ball_id
+                        (o.is_container || o.is_hackable)
+                            && !is_dungeon_asteroid_obj(o)
+                            && o.spawned
+                            && !o.destroyed
+                            && o.ball_id == cont_ball_id
                     }) {
                         continue;
                     }
@@ -384,7 +501,7 @@ pub(crate) fn on_dungeon_structure_destroyed_with_optional_actor_sync(
                     && inst.solar_system_id == sys_id
                     && inst.rooms.iter().any(|r| {
                         r.objects.iter().any(|o| {
-                            (!instance_is_finished(inst) || o.is_container)
+                            (!instance_is_finished(inst) || o.is_container || o.is_hackable)
                                 && o.ball_id == ball_id
                                 && o.spawned
                                 && !o.destroyed
@@ -414,7 +531,7 @@ pub(crate) fn on_dungeon_structure_destroyed_with_optional_actor_sync(
                     break;
                 }
                 let Some(obj_idx) = inst.rooms[r_idx].objects.iter().position(|o| {
-                    (!inst_finished || o.is_container)
+                    (!inst_finished || o.is_container || o.is_hackable)
                         && o.ball_id == ball_id
                         && o.spawned
                         && !o.destroyed
@@ -423,14 +540,22 @@ pub(crate) fn on_dungeon_structure_destroyed_with_optional_actor_sync(
                     continue;
                 };
                 handled_any = true;
-                let (obj_tag, obj_type_id) = {
+                let (obj_tag, obj_type_id, obj_was_hackable) = {
                     let obj = &mut inst.rooms[r_idx].objects[obj_idx];
                     obj.destroyed = true;
                     if inst_finished {
                         obj.spawned = false;
                     }
-                    (obj.tag.clone(), obj.type_id)
+                    (obj.tag.clone(), obj.type_id, obj.is_hackable)
                 };
+                if obj_was_hackable {
+                    crate::services::pve_hacking_sites::purge_dungeon_hacking_games_in_snap(
+                        snap,
+                        None,
+                        &[ball_id],
+                        now_unix,
+                    );
+                }
                 crate::combat::death_pipeline::cleanup_destroyed_item_tree_in_snap(
                     snap, ball_id, false, now_unix,
                 );
@@ -493,6 +618,317 @@ pub(crate) fn on_dungeon_structure_destroyed_with_optional_actor_sync(
         let _ = sys_handle.remove_ball_sync(ball_id);
     }
     flush_trigger_effects_sync(DungeonRuntimeDeps::from_ctx(ctx), sys_id, effects);
+    true
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DungeonHackTarget {
+    pub instance_id: i64,
+    pub room_vec_idx: usize,
+    pub object_index: usize,
+    pub hack_is_relic: bool,
+    pub already_hacked: bool,
+    pub room_entered: bool,
+    pub position: [f64; 3],
+}
+
+pub fn find_hackable_dungeon_object_in_snap(
+    snap: &WorldStateSnapshot,
+    sys_id: SolarSystemId,
+    container_id: i64,
+) -> Option<DungeonHackTarget> {
+    if container_id <= 0 {
+        return None;
+    }
+    for inst in snap.dungeon_runtime.instances.values() {
+        if instance_is_finished(inst) || inst.solar_system_id != sys_id {
+            continue;
+        }
+        for (r_idx, room) in inst.rooms.iter().enumerate() {
+            for (o_idx, obj) in room.objects.iter().enumerate() {
+                if obj.is_hackable && obj.spawned && !obj.destroyed && obj.ball_id == container_id {
+                    let position = snap
+                        .item_positions
+                        .get(&container_id)
+                        .copied()
+                        .unwrap_or(obj.position);
+                    return Some(DungeonHackTarget {
+                        instance_id: inst.instance_id,
+                        room_vec_idx: r_idx,
+                        object_index: o_idx,
+                        hack_is_relic: obj.hack_is_relic,
+                        already_hacked: obj.hacked,
+                        room_entered: room_is_entered(room),
+                        position,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn find_hackable_dungeon_object(
+    ctx: &ServerContext,
+    sys_id: SolarSystemId,
+    container_id: i64,
+) -> Option<DungeonHackTarget> {
+    if container_id <= 0 || !has_dungeon_runtime_store(ctx) {
+        return None;
+    }
+    ctx.db
+        .with_snapshot(|snap| find_hackable_dungeon_object_in_snap(snap, sys_id, container_id))
+}
+
+/// Atomically unlocks the hacked dungeon container (`Locked -> Hangar`), records `obj.hacked = true`,
+/// evaluates `OnCanHacked` triggers + actions in the same DB transaction (`PVE-201`), and returns
+/// post-transaction ballpark/notification effects to flush after releasing the DB lock.
+/// Returns `Ok(None)` when the instance is finished (`I2`), room is not entered (`I1`), or the can
+/// was already hacked (`I3`).
+pub(crate) fn on_dungeon_can_hacked_in_snap(
+    snap: &mut WorldStateSnapshot,
+    sde: &eve_sde::SdeRegistry,
+    char_id: i64,
+    sys_id: SolarSystemId,
+    container_id: i64,
+    now_unix: u64,
+) -> Result<Option<TriggerTxEffects>, BridgeRpcError> {
+    if container_id <= 0 || snap.dungeon_runtime.instances.is_empty() {
+        return Ok(None);
+    }
+    let Some((inst_id, r_idx, o_idx, obj_tag)) = snap
+        .dungeon_runtime
+        .instances
+        .values()
+        .find_map(|inst| {
+            if instance_is_finished(inst) || inst.solar_system_id != sys_id {
+                return None;
+            }
+            for (r_idx, r) in inst.rooms.iter().enumerate() {
+                if !room_is_entered(r) {
+                    continue;
+                }
+                for (o_idx, o) in r.objects.iter().enumerate() {
+                    if o.is_hackable
+                        && !o.hacked
+                        && o.spawned
+                        && !o.destroyed
+                        && o.ball_id == container_id
+                    {
+                        return Some((inst.instance_id, r_idx, o_idx, o.tag.clone()));
+                    }
+                }
+            }
+            None
+        })
+    else {
+        return Ok(None);
+    };
+
+    crate::services::inventory_fitting::fitting_scanners_superweapons::unlock_hacking_container_state_in_snap(
+        snap,
+        char_id,
+        container_id,
+        now_unix,
+    )?;
+    let Some(mut inst) = snap.dungeon_runtime.instances.remove(&inst_id) else {
+        return Ok(None);
+    };
+    if let Some(obj) = inst.rooms.get_mut(r_idx).and_then(|r| r.objects.get_mut(o_idx)) {
+        obj.hacked = true;
+    }
+    record_room_actor(&mut inst, r_idx, char_id);
+
+    let mut effects = TriggerTxEffects::default();
+    let ev = DungeonEvent::CanHacked {
+        container_ball_id: container_id,
+        object_index: o_idx,
+        object_tag: obj_tag.as_deref(),
+    };
+    let _ = evaluate_room_triggers_in_inst(
+        snap,
+        sys_id,
+        &mut inst,
+        Some(sde),
+        r_idx,
+        &ev,
+        char_id,
+        now_unix,
+        false,
+        false,
+        &mut effects,
+    );
+    finalize_terminal_in_snap(snap, inst, char_id, now_unix, &mut effects);
+    effects.cancel_dead_spawns();
+    queue_pending_escalations_in_snap(snap, sys_id, &mut effects.escalation_requests);
+    Ok(Some(effects))
+}
+
+pub(crate) async fn flush_dungeon_trigger_effects(
+    ctx: &ServerContext,
+    sys_id: SolarSystemId,
+    effects: TriggerTxEffects,
+) {
+    flush_trigger_effects(DungeonRuntimeDeps::from_ctx(ctx), sys_id, effects).await;
+}
+
+pub async fn on_dungeon_can_hacked(
+    ctx: &ServerContext,
+    char_id: i64,
+    sys_id: SolarSystemId,
+    container_id: i64,
+) -> Result<bool, BridgeRpcError> {
+    if container_id <= 0 || !has_dungeon_runtime_store(ctx) {
+        return Ok(false);
+    }
+    let now_unix = ctx.db.clock().now_unix_secs();
+    let effects_opt = ctx.db.try_with_mut_snapshot(|snap| {
+        on_dungeon_can_hacked_in_snap(snap, &ctx.sde, char_id, sys_id, container_id, now_unix)
+    })?;
+    let Some(effects) = effects_opt else {
+        return Ok(false);
+    };
+    flush_dungeon_trigger_effects(ctx, sys_id, effects).await;
+    Ok(true)
+}
+
+/// Tracks mined/wasted units on dungeon asteroids (`is_asteroid`) across turret, direct, and
+/// drone mining paths, evaluating `OnOreDepleted` atomically in DB and enforcing `I1`/`I2`/`I3`.
+pub async fn on_dungeon_asteroid_mined(
+    ctx: &ServerContext,
+    char_id: i64,
+    sys_id: SolarSystemId,
+    asteroid_id: i64,
+    ore_type_id: TypeId,
+    mined_units: u64,
+    depleted: bool,
+) -> bool {
+    if asteroid_id <= 0 || (mined_units == 0 && !depleted) || !has_dungeon_runtime_store(ctx) {
+        return false;
+    }
+    let matched_ids: Vec<i64> = ctx.db.with_snapshot(|snap| {
+        snap.dungeon_runtime
+            .instances
+            .values()
+            .filter(|inst| {
+                !instance_is_finished(inst)
+                    && inst.solar_system_id == sys_id
+                    && inst.rooms.iter().any(|r| {
+                        r.objects.iter().any(|o| {
+                            is_dungeon_asteroid_obj(o)
+                                && o.spawned
+                                && !o.destroyed
+                                && o.ball_id == asteroid_id
+                        })
+                    })
+            })
+            .map(|inst| inst.instance_id)
+            .collect()
+    });
+    if matched_ids.is_empty() {
+        return false;
+    }
+
+    let now_unix = ctx.db.clock().now_unix_secs();
+    let total_effects = ctx.db.with_mut_snapshot(|snap| {
+        let mut total = TriggerTxEffects::default();
+        let mut handled_any = false;
+        for inst_id in matched_ids {
+            let Some(mut inst) = snap.dungeon_runtime.instances.remove(&inst_id) else {
+                continue;
+            };
+            if instance_is_finished(&inst) || inst.solar_system_id != sys_id {
+                snap.dungeon_runtime.instances.insert(inst_id, inst);
+                continue;
+            }
+            let mut ie = TriggerTxEffects::default();
+            for r_idx in 0..inst.rooms.len() {
+                if ie.fail_reason.is_some() || ie.complete_now {
+                    break;
+                }
+                let Some(o_idx) = inst.rooms[r_idx].objects.iter().position(|o| {
+                    is_dungeon_asteroid_obj(o)
+                        && o.spawned
+                        && !o.destroyed
+                        && o.ball_id == asteroid_id
+                }) else {
+                    continue;
+                };
+                handled_any = true;
+                let (obj_tag, eff_tid, cumulative, eff_depleted, rem_u) = {
+                    let obj = &mut inst.rooms[r_idx].objects[o_idx];
+                    let (init_u, _) = resolve_dungeon_asteroid_units(obj);
+                    obj.ore_initial_quantity = init_u;
+                    obj.ore_mined_total = obj.ore_mined_total.saturating_add(mined_units);
+                    let eff_dep = depleted || obj.ore_mined_total >= init_u;
+                    let rem = if eff_dep {
+                        obj.destroyed = true;
+                        0
+                    } else {
+                        init_u.saturating_sub(obj.ore_mined_total)
+                    };
+                    let tid = if ore_type_id > 0 {
+                        ore_type_id
+                    } else if obj.type_id > 0 {
+                        obj.type_id
+                    } else {
+                        1230
+                    };
+                    (obj.tag.clone(), tid, obj.ore_mined_total, eff_dep, rem)
+                };
+                if eff_depleted {
+                    snap.asteroids.remove(&asteroid_id);
+                    snap.item_positions.remove(&asteroid_id);
+                    ie.despawn_other_balls.push(asteroid_id);
+                } else if let Some(ast_rec) = snap.asteroids.get_mut(&asteroid_id) {
+                    ast_rec.quantity = i64::try_from(rem_u).unwrap_or(i64::MAX);
+                }
+
+                if room_is_entered(&inst.rooms[r_idx]) {
+                    record_room_actor(&mut inst, r_idx, char_id);
+                    let ev = DungeonEvent::OreDepleted {
+                        asteroid_ball_id: asteroid_id,
+                        object_index: o_idx,
+                        object_tag: obj_tag.as_deref(),
+                        ore_type_id: eff_tid,
+                        cumulative_mined: cumulative,
+                        depleted: eff_depleted,
+                    };
+                    let _ = evaluate_room_triggers_in_inst(
+                        snap,
+                        sys_id,
+                        &mut inst,
+                        Some(&ctx.sde),
+                        r_idx,
+                        &ev,
+                        char_id,
+                        now_unix,
+                        false,
+                        false,
+                        &mut ie,
+                    );
+                } else {
+                    let tag_str = obj_tag.as_deref().unwrap_or("");
+                    inst.rooms[r_idx].armed_timers.insert(
+                        format!("__pre_ore_mined:{r_idx}:{o_idx}:{asteroid_id}:{eff_tid}:{tag_str}"),
+                        now_unix,
+                    );
+                }
+            }
+            finalize_terminal_in_snap(snap, inst, char_id, now_unix, &mut ie);
+            merge_effects(&mut total, ie);
+        }
+        if !handled_any {
+            return None;
+        }
+        total.cancel_dead_spawns();
+        queue_pending_escalations_in_snap(snap, sys_id, &mut total.escalation_requests);
+        Some(total)
+    });
+    let Some(effects) = total_effects else {
+        return false;
+    };
+    flush_trigger_effects(DungeonRuntimeDeps::from_ctx(ctx), sys_id, effects).await;
     true
 }
 

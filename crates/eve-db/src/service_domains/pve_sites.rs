@@ -603,9 +603,33 @@ pub enum DungeonTriggerKind {
         #[serde(default)]
         target_object_index: Option<usize>,
         #[serde(default)]
+        target_object_tag: Option<String>,
+        #[serde(default)]
         item_type_id: Option<u32>,
         #[serde(default)]
         required_quantity: u32,
+    },
+    OnCanHacked {
+        #[serde(default)]
+        target_object_index: Option<usize>,
+        #[serde(default)]
+        target_object_tag: Option<String>,
+        #[serde(default)]
+        container_ball_id: Option<i64>,
+    },
+    OnOreDepleted {
+        #[serde(default)]
+        target_object_index: Option<usize>,
+        #[serde(default)]
+        target_object_tag: Option<String>,
+        #[serde(default)]
+        asteroid_ball_id: Option<i64>,
+        #[serde(default)]
+        ore_type_id: Option<u32>,
+        #[serde(default)]
+        required_units: Option<u64>,
+        #[serde(default)]
+        require_full_depletion: bool,
     },
     OnStructureDestroyed {
         #[serde(default)]
@@ -818,6 +842,18 @@ pub struct DungeonRuntimeObject {
     pub radius: f64,
     #[serde(default)]
     pub is_container: bool,
+    #[serde(default)]
+    pub is_hackable: bool,
+    #[serde(default)]
+    pub hack_is_relic: bool,
+    #[serde(default)]
+    pub hacked: bool,
+    #[serde(default)]
+    pub is_asteroid: bool,
+    #[serde(default)]
+    pub ore_initial_quantity: u64,
+    #[serde(default)]
+    pub ore_mined_total: u64,
     #[serde(default)]
     pub loot_items: Vec<(u32, i32)>,
     #[serde(default)]

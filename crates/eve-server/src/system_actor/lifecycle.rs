@@ -636,9 +636,11 @@ impl SystemContentSeedContext<'_> {
                 ),
             );
         }
-        self.actor_state
-            .asteroid_templates
-            .insert(ball_id, (asteroid.clone(), ast_ball));
+        if asteroid.belt_id > 0 {
+            self.actor_state
+                .asteroid_templates
+                .insert(ball_id, (asteroid.clone(), ast_ball));
+        }
         self.actor_state.asteroids.insert(ball_id, asteroid);
     }
 }

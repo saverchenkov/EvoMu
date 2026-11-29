@@ -5,8 +5,9 @@
 
 use super::{
     insert_container_and_loot_in_snap, instance_is_finished, plan_npc_group_spawns_in_snap,
-    resolve_room_recipient, spawn_gate_ball, spawn_gate_ball_sync, spawn_object_ball,
-    spawn_object_ball_sync, wake_dungeon_system_handle, NpcSpawnOrder, DEFAULT_CONTAINER_TYPE_ID,
+    resolve_room_recipient, spawn_dungeon_object_order, spawn_dungeon_object_order_sync,
+    spawn_gate_ball, spawn_gate_ball_sync, wake_dungeon_system_handle, NpcSpawnOrder,
+    DEFAULT_CONTAINER_TYPE_ID,
 };
 use crate::router::ServerContext;
 use crate::services::combat_crimewatch::combat_npc_ai::build_specialized_npc_spawn_item;
@@ -27,13 +28,16 @@ use glam::DVec3;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct ObjectSpawnOrder {
     pub(crate) ball_id: i64,
     pub(crate) type_id: u32,
     pub(crate) position: [f64; 3],
     pub(crate) radius: f64,
     pub(crate) destructible: bool,
+    pub(crate) is_asteroid: bool,
+    pub(crate) ore_initial_quantity: u64,
+    pub(crate) ore_remaining_units: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -316,9 +320,11 @@ fn grant_loot_in_snap(
     let Some(room) = inst.rooms.get_mut(r_idx) else { return };
     // R5 P2-4: reject loot injection into unspawned or destroyed containers.
     let target = if let Some(oi) = target_obj {
-        room.objects.get_mut(oi).filter(|o| o.is_container && o.spawned && !o.destroyed && o.ball_id > 0)
+        room.objects
+            .get_mut(oi)
+            .filter(|o| (o.is_container || o.is_hackable) && !crate::services::pve_dungeon_runtime_hooks::is_dungeon_asteroid_obj(o) && o.spawned && !o.destroyed && o.ball_id > 0)
             .map(|o| { o.loot_items.extend(valid.iter().copied()); (o.ball_id, o.type_id, o.position) })
-    } else if let Some(o) = room.objects.iter_mut().find(|o| o.is_container && o.spawned && !o.destroyed && o.ball_id > 0) {
+    } else if let Some(o) = room.objects.iter_mut().find(|o| (o.is_container || o.is_hackable) && !crate::services::pve_dungeon_runtime_hooks::is_dungeon_asteroid_obj(o) && o.spawned && !o.destroyed && o.ball_id > 0) {
         o.loot_items.extend(valid.iter().copied());
         Some((o.ball_id, o.type_id, o.position))
     } else {
@@ -328,10 +334,10 @@ fn grant_loot_in_snap(
             ball_id: cid, type_id: DEFAULT_CONTAINER_TYPE_ID, name: "Dungeon Reward Cache".into(),
             position: pos, radius: 150.0, is_container: true, loot_items: valid.clone(), spawned: true, ..Default::default()
         });
-        effects.spawn_objects.push(ObjectSpawnOrder { ball_id: cid, type_id: DEFAULT_CONTAINER_TYPE_ID, position: pos, radius: 150.0, destructible: false });
+        effects.spawn_objects.push(ObjectSpawnOrder { ball_id: cid, type_id: DEFAULT_CONTAINER_TYPE_ID, position: pos, radius: 150.0, destructible: false, ..Default::default() });
         Some((cid, DEFAULT_CONTAINER_TYPE_ID, pos))
     };
-    if let Some((bid, tid, pos)) = target { insert_container_and_loot_in_snap(snap, sys_id, bid, tid, pos, &valid, owner); }
+    if let Some((bid, tid, pos)) = target { insert_container_and_loot_in_snap(snap, sys_id, bid, tid, pos, &valid, owner, false); }
 }
 
 fn apply_set_objective_in_inst(
@@ -427,15 +433,80 @@ pub(crate) fn apply_single_action_in_inst(
             room_id * 10 + i64::from(*gid)
         }
         DungeonTriggerAction::SpawnObject { object_index } => {
-            let cont = inst.rooms.get_mut(r_idx).and_then(|r| r.objects.get_mut(*object_index)).and_then(|o| {
-                if o.destroyed || o.spawned { return None; }
-                if o.ball_id <= 0 { o.ball_id = snap.alloc_entity_id(); }
-                o.spawned = true;
-                effects.spawn_objects.push(ObjectSpawnOrder { ball_id: o.ball_id, type_id: o.type_id, position: o.position, radius: o.radius, destructible: o.destructible });
-                (o.is_container && !snap.items.contains_key(&o.ball_id)).then(|| (o.ball_id, o.type_id, o.position, o.loot_items.clone()))
-            });
-            if let Some((bid, tid, pos, items)) = cont {
-                insert_container_and_loot_in_snap(snap, sys_id, bid, tid, pos, &items, if recip > 0 { recip } else { inst.owner_char_id });
+            let spawn_info = inst
+                .rooms
+                .get_mut(r_idx)
+                .and_then(|r| r.objects.get_mut(*object_index))
+                .and_then(|o| {
+                    let is_ast = crate::services::pve_dungeon_runtime_hooks::is_dungeon_asteroid_obj(o);
+                    if o.destroyed || o.spawned {
+                        return None;
+                    }
+                    if o.ball_id <= 0 {
+                        o.ball_id = snap.alloc_entity_id();
+                    }
+                    if is_ast {
+                        let (init_u, rem_u) = crate::services::pve_dungeon_runtime_hooks::resolve_dungeon_asteroid_units(o);
+                        if rem_u == 0 {
+                            o.destroyed = true;
+                            return None;
+                        }
+                        o.ore_initial_quantity = init_u;
+                        o.spawned = true;
+                        effects.spawn_objects.push(ObjectSpawnOrder {
+                            ball_id: o.ball_id,
+                            type_id: o.type_id,
+                            position: o.position,
+                            radius: o.radius,
+                            destructible: false,
+                            is_asteroid: true,
+                            ore_initial_quantity: init_u,
+                            ore_remaining_units: rem_u,
+                        });
+                        Some((true, o.ball_id, o.type_id, o.position, o.radius, init_u, rem_u, false, Vec::new()))
+                    } else {
+                        o.spawned = true;
+                        effects.spawn_objects.push(ObjectSpawnOrder {
+                            ball_id: o.ball_id,
+                            type_id: o.type_id,
+                            position: o.position,
+                            radius: o.radius,
+                            destructible: o.destructible,
+                            ..Default::default()
+                        });
+                        let is_cont = o.is_container || o.is_hackable;
+                        (is_cont && !snap.items.contains_key(&o.ball_id)).then(|| {
+                            (
+                                false,
+                                o.ball_id,
+                                o.type_id,
+                                o.position,
+                                o.radius,
+                                0,
+                                0,
+                                o.is_hackable && !o.hacked,
+                                o.loot_items.clone(),
+                            )
+                        })
+                    }
+                });
+            if let Some((is_ast, bid, tid, pos, radius, init_u, rem_u, locked, items)) = spawn_info {
+                if is_ast {
+                    crate::services::pve_dungeon_runtime_hooks::insert_dungeon_asteroid_in_snap(
+                        snap, sys_id, bid, tid, pos, radius, init_u, rem_u,
+                    );
+                } else {
+                    insert_container_and_loot_in_snap(
+                        snap,
+                        sys_id,
+                        bid,
+                        tid,
+                        pos,
+                        &items,
+                        if recip > 0 { recip } else { inst.owner_char_id },
+                        locked,
+                    );
+                }
             }
             default_oid
         }
@@ -712,7 +783,7 @@ pub(crate) fn flush_trigger_effects_sync(deps: DungeonRuntimeDeps<'_>, sys_id: S
         let sh = wake_dungeon_system_handle(deps.systems, sys_id);
         for (gid, gpos, tid) in effects.spawn_gates { spawn_gate_ball_sync(&sh, gid, gpos, tid); }
         if let Some(sde) = deps.sde {
-            for obj in effects.spawn_objects { spawn_object_ball_sync(&sh, sde, obj.ball_id, obj.type_id, obj.position, obj.radius, obj.destructible); }
+            for obj in &effects.spawn_objects { spawn_dungeon_object_order_sync(&sh, sde, obj); }
         }
         if !effects.spawn_npcs.is_empty() { spawn_dungeon_npc_orders_sync(deps, sys_id, &sh, effects.spawn_npcs); }
     }
@@ -730,7 +801,7 @@ pub(crate) async fn flush_trigger_effects(deps: DungeonRuntimeDeps<'_>, sys_id: 
         let sh = wake_dungeon_system_handle(deps.systems, sys_id);
         for (gid, gpos, tid) in effects.spawn_gates { spawn_gate_ball(&sh, gid, gpos, tid).await; }
         if let Some(sde) = deps.sde {
-            for obj in effects.spawn_objects { spawn_object_ball(&sh, sde, obj.ball_id, obj.type_id, obj.position, obj.radius, obj.destructible).await; }
+            for obj in &effects.spawn_objects { spawn_dungeon_object_order(&sh, sde, obj).await; }
         }
         if !effects.spawn_npcs.is_empty() { spawn_dungeon_npc_orders(deps, sys_id, &sh, effects.spawn_npcs).await; }
     }
