@@ -1010,8 +1010,18 @@ fn issue_874_tx_error_hooks_poison_short_circuit_and_next_entity_id_monotonicity
     let scoped_b = repo.with_dispatch_scope(std::sync::Arc::clone(&scope_b) as _);
 
     // PostCommitListener receives explicit Some(scope) vs None without ambient task_locals.
-    let _: () = scoped.tx("scoped_noop_tx", |_ctx| Ok::<_, DbError>(())).unwrap();
-    let _: () = repo.tx("unscoped_noop_tx", |_ctx| Ok::<_, DbError>(())).unwrap();
+    let _: () = scoped
+        .tx("scoped_listener_tx", |ctx| {
+            ctx.snap.char_notes.insert((90_000_001, 100), "scoped".into());
+            Ok::<_, DbError>(())
+        })
+        .unwrap();
+    let _: () = repo
+        .tx("unscoped_listener_tx", |ctx| {
+            ctx.snap.char_notes.insert((90_000_001, 101), "unscoped".into());
+            Ok::<_, DbError>(())
+        })
+        .unwrap();
     assert_eq!(
         *seen_listener_tags.lock().unwrap(),
         vec![Some("rpc_a"), None]

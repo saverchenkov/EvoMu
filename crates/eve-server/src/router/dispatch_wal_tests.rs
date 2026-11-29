@@ -167,9 +167,16 @@ async fn test_issue_874_ignored_try_with_mut_snapshot_failure_poisons_rpc_withou
     );
 
     // Also verify ignored `try_with_mut_snapshot` errors inside a dispatch scope poison subsequent writes.
-    let poison_res: Result<eve_proto::PyRep, eve_proto::BridgeRpcError> =
-        super::maybe_with_dispatch_tx_error(true, async {
-            let _ = ctx.db.try_with_mut_snapshot(|s| -> Result<(), eve_proto::BridgeRpcError> {
+    let scope_874 = std::sync::Arc::new(crate::router::cache_notifications::DispatchScope::new(
+        Some(char_id),
+        &*ctx.pending_notifications,
+        &ctx.notify_tx,
+    ));
+    let scoped_ctx = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope_874));
+    let poison_res: Result<eve_proto::PyRep, eve_proto::BridgeRpcError> = {
+        let _ = scoped_ctx
+            .db
+            .try_with_mut_snapshot(|s| -> Result<(), eve_proto::BridgeRpcError> {
                 s.fleet_and_social_ops
                     .corp_recruitment_ads
                     .push(eve_db::CorpRecruitmentAd {
@@ -187,27 +194,27 @@ async fn test_issue_874_ignored_try_with_mut_snapshot_failure_poisons_rpc_withou
                     });
                 Ok(())
             });
-            let second_res = ctx.db.try_with_mut_snapshot(
-                |s| -> Result<(), eve_proto::BridgeRpcError> {
-                    s.service_state_blobs
-                        .insert("poison_874_second_write".into(), "should_skip".into());
-                    Ok(())
-                },
-            );
-            assert!(
-                second_res.is_err(),
-                "second write after ignored tx failure must be aborted by poison"
-            );
-            if let Some(msg) = super::dispatch_check_tx_poison() {
-                return Err(eve_proto::BridgeRpcError {
-                    code: "PersistenceFailure".into(),
-                    message: msg,
-                    client_error: None,
-                });
-            }
+        let second_res = scoped_ctx.db.try_with_mut_snapshot(
+            |s| -> Result<(), eve_proto::BridgeRpcError> {
+                s.service_state_blobs
+                    .insert("poison_874_second_write".into(), "should_skip".into());
+                Ok(())
+            },
+        );
+        assert!(
+            second_res.is_err(),
+            "second write after ignored tx failure must be aborted by poison"
+        );
+        if let Some(msg) = eve_db::DispatchTxScope::check_tx_poisoned(scope_874.as_ref()) {
+            Err(eve_proto::BridgeRpcError {
+                code: "PersistenceFailure".into(),
+                message: msg,
+                client_error: None,
+            })
+        } else {
             Ok(eve_proto::PyRep::None)
-        })
-        .await;
+        }
+    };
     let poison_err = poison_res.expect_err("ignored try_with_mut_snapshot failure must poison RPC scope");
     assert_eq!(poison_err.code, "PersistenceFailure");
     assert!(poison_err.message.contains("abort_874_corp_ad_fee"));
@@ -725,10 +732,16 @@ async fn test_issue_1583_nested_dispatch_rpc_reuses_outer_scope_without_early_fl
             s.char_notes.insert((char_id, 15830), "poison_nested".into());
             Ok(())
         });
-    scoped_poison
+    let inner_err = scoped_poison
         .dispatch_rpc(&mut sess, "petitioner", None, "MayPetition", &[], &kw, None)
         .await
-        .expect("inner read-only nested call completes while outer poison stays intact");
+        .expect_err("nested dispatch_rpc reusing poisoned outer scope must abort writes");
+    assert!(
+        inner_err
+            .message
+            .contains("dispatch transaction aborted due to earlier persistence failure"),
+        "expected outer tx poison error, got: {inner_err:?}"
+    );
     assert!(
         eve_db::DispatchTxScope::check_tx_poisoned(scope_poison.as_ref()).is_some(),
         "nested dispatch_rpc must preserve outer tx poison for outer frame handling"

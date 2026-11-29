@@ -311,10 +311,19 @@ impl ServerContext {
         let initial_active_char_id = session.character_id;
         let pre_dispatch_user_id = session.user_id;
         let pre_dispatch_was_docked = session.station_id.is_some() || session.structure_id.is_some();
-        let mut owned_scope: Option<
-            std::sync::Arc<crate::router::cache_notifications::DispatchScope>,
-        > = None;
-        let mut scoped_ctx_owned: Option<ServerContext> = None;
+        let keepalive = if existing_scope.is_none() {
+            let scope = std::sync::Arc::new(
+                crate::router::cache_notifications::DispatchScope::new(
+                    initial_active_char_id,
+                    &*self.pending_notifications,
+                    &self.notify_tx,
+                ),
+            );
+            let scoped = self.with_dispatch_scope(std::sync::Arc::clone(&scope));
+            Some((scope, scoped))
+        } else {
+            None
+        };
         let (active_ctx, active_scope): (
             &ServerContext,
             &crate::router::cache_notifications::DispatchScope,
@@ -324,20 +333,8 @@ impl ServerContext {
             }
             (self, outer_scope)
         } else {
-            let scope = std::sync::Arc::new(
-                crate::router::cache_notifications::DispatchScope::new(
-                    initial_active_char_id,
-                    &*self.pending_notifications,
-                    &self.notify_tx,
-                ),
-            );
-            let scoped = self.with_dispatch_scope(std::sync::Arc::clone(&scope));
-            owned_scope = Some(scope);
-            scoped_ctx_owned = Some(scoped);
-            (
-                scoped_ctx_owned.as_ref().expect("scoped_ctx"),
-                owned_scope.as_deref().expect("owned_scope"),
-            )
+            let (s, c) = keepalive.as_ref().expect("keepalive");
+            (c, s.as_ref())
         };
         let start_time = std::time::Instant::now();
         let (mut res, tx_poisoned) = Box::pin(async {
