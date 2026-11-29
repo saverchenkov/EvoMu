@@ -111,17 +111,7 @@ initial_balance_isk = 5000000
 
 #[test]
 fn server_config_load_from_toml_and_env_overrides() {
-    let _lock = crate::lock_test_env_write();
-    let _guard = EnvVarGuard::capture(&[
-        "EVOMU_CONFIG_PATH",
-        "EVOMU_DB_PATH",
-        "EVOMU_SNAPSHOT_PATH",
-        "EVOMU_ACCOUNTS",
-        "EVOMU_GM_ACCOUNT",
-        "EVOMU_QUASAR_GRPC_PORT",
-        "EVOMU_XMPP_PORT",
-        "EVEMU_XMPP_PORT",
-    ]);
+    let mut env: std::collections::HashMap<String, String> = std::collections::HashMap::new();
 
     let tmp_dir = std::env::temp_dir().join(format!("evomu_cfg_test_{}", std::process::id()));
     std::fs::create_dir_all(&tmp_dir).unwrap();
@@ -137,14 +127,21 @@ fn server_config_load_from_toml_and_env_overrides() {
     assert!(missing_err.contains("Failed to read config file"));
 
     // Load via EVOMU_CONFIG_PATH + EVOMU_DB_PATH + accounts + GM + gRPC port.
-    std::env::set_var("EVOMU_CONFIG_PATH", cfg_file.to_str().unwrap());
-    std::env::set_var("EVOMU_DB_PATH", "/custom/world.sqlite");
-    std::env::set_var("EVOMU_SNAPSHOT_PATH", "/ignored/snap.sqlite");
-    std::env::set_var("EVOMU_ACCOUNTS", "alice:pw_a, alice:, :pw_only, , invalid_entry, bob:pw_b");
-    std::env::set_var("EVOMU_GM_ACCOUNT", "gm_user:gm_pw");
-    std::env::set_var("EVOMU_QUASAR_GRPC_PORT", "27005");
+    env.insert(
+        "EVOMU_CONFIG_PATH".into(),
+        cfg_file.to_str().unwrap().into(),
+    );
+    env.insert("EVOMU_DB_PATH".into(), "/custom/world.sqlite".into());
+    env.insert("EVOMU_SNAPSHOT_PATH".into(), "/ignored/snap.sqlite".into());
+    env.insert(
+        "EVOMU_ACCOUNTS".into(),
+        "alice:pw_a, alice:, :pw_only, , invalid_entry, bob:pw_b".into(),
+    );
+    env.insert("EVOMU_GM_ACCOUNT".into(), "gm_user:gm_pw".into());
+    env.insert("EVOMU_QUASAR_GRPC_PORT".into(), "27005".into());
 
-    let cfg = ServerConfig::load_default_or_env().expect("load_default_or_env");
+    let cfg = ServerConfig::load_with_env_lookup(|k| env.get(k).cloned())
+        .expect("load_default_or_env");
     assert_eq!(cfg.bind_address, "0.0.0.0");
     assert_eq!(cfg.macho_port, 26_100);
     assert_eq!(cfg.world_db_path, "/custom/world.sqlite");
@@ -157,23 +154,24 @@ fn server_config_load_from_toml_and_env_overrides() {
     assert_eq!(cfg.admin_accounts[0].character_id, 90_000_003);
 
     // EVOMU_SNAPSHOT_PATH applies when EVOMU_DB_PATH is unset, and blank EVOMU_CONFIG_PATH uses defaults.
-    std::env::set_var("EVOMU_CONFIG_PATH", "   ");
-    std::env::remove_var("EVOMU_DB_PATH");
-    std::env::set_var("EVOMU_SNAPSHOT_PATH", "/custom/snapshot.sqlite");
-    std::env::remove_var("EVOMU_ACCOUNTS");
-    std::env::remove_var("EVOMU_GM_ACCOUNT");
-    std::env::set_var("EVOMU_QUASAR_GRPC_PORT", "");
+    env.insert("EVOMU_CONFIG_PATH".into(), "   ".into());
+    env.remove("EVOMU_DB_PATH");
+    env.insert("EVOMU_SNAPSHOT_PATH".into(), "/custom/snapshot.sqlite".into());
+    env.remove("EVOMU_ACCOUNTS");
+    env.remove("EVOMU_GM_ACCOUNT");
+    env.insert("EVOMU_QUASAR_GRPC_PORT".into(), "".into());
 
-    let cfg2 = ServerConfig::load_default_or_env().expect("load_default_or_env fallback");
+    let cfg2 = ServerConfig::load_with_env_lookup(|k| env.get(k).cloned())
+        .expect("load_default_or_env fallback");
     assert_eq!(cfg2.bind_address, "127.0.0.1");
     assert_eq!(cfg2.world_db_path, "/custom/snapshot.sqlite");
     assert_eq!(cfg2.quasar_grpc_port, 26_005);
 
     // Invalid EVOMU_QUASAR_GRPC_PORT fails with descriptive error.
-    std::env::set_var("EVOMU_QUASAR_GRPC_PORT", "not_a_u16");
-    let port_err = ServerConfig::load_default_or_env().unwrap_err();
+    env.insert("EVOMU_QUASAR_GRPC_PORT".into(), "not_a_u16".into());
+    let port_err = ServerConfig::load_with_env_lookup(|k| env.get(k).cloned()).unwrap_err();
     assert!(port_err.contains("Invalid EVOMU_QUASAR_GRPC_PORT"));
-    std::env::remove_var("EVOMU_QUASAR_GRPC_PORT");
+    env.remove("EVOMU_QUASAR_GRPC_PORT");
 
     // TOML xmpp_port = 0 (OS ephemeral) and xmpp_port = 25232 deserialize cleanly.
     assert_eq!(
@@ -186,21 +184,36 @@ fn server_config_load_from_toml_and_env_overrides() {
     );
 
     // EVOMU_XMPP_PORT ("0" and "25232") and EVEMU_XMPP_PORT fallback override TOML/default.
-    std::env::set_var("EVOMU_XMPP_PORT", "0");
-    assert_eq!(ServerConfig::load_default_or_env().expect("xmpp 0").xmpp_port, 0);
-    std::env::set_var("EVOMU_XMPP_PORT", "25232");
-    assert_eq!(ServerConfig::load_default_or_env().expect("xmpp 25232").xmpp_port, 25_232);
-    std::env::set_var("EVOMU_XMPP_PORT", "   ");
-    std::env::set_var("EVEMU_XMPP_PORT", "25233");
-    assert_eq!(ServerConfig::load_default_or_env().expect("evemu xmpp fallback").xmpp_port, 25_233);
-    std::env::set_var("EVOMU_XMPP_PORT", "not_a_u16");
+    env.insert("EVOMU_XMPP_PORT".into(), "0".into());
+    assert_eq!(
+        ServerConfig::load_with_env_lookup(|k| env.get(k).cloned())
+            .expect("xmpp 0")
+            .xmpp_port,
+        0
+    );
+    env.insert("EVOMU_XMPP_PORT".into(), "25232".into());
+    assert_eq!(
+        ServerConfig::load_with_env_lookup(|k| env.get(k).cloned())
+            .expect("xmpp 25232")
+            .xmpp_port,
+        25_232
+    );
+    env.insert("EVOMU_XMPP_PORT".into(), "   ".into());
+    env.insert("EVEMU_XMPP_PORT".into(), "25233".into());
+    assert_eq!(
+        ServerConfig::load_with_env_lookup(|k| env.get(k).cloned())
+            .expect("evemu xmpp fallback")
+            .xmpp_port,
+        25_233
+    );
+    env.insert("EVOMU_XMPP_PORT".into(), "not_a_u16".into());
     assert!(
-        ServerConfig::load_default_or_env()
+        ServerConfig::load_with_env_lookup(|k| env.get(k).cloned())
             .unwrap_err()
             .contains("Invalid EVOMU_XMPP_PORT")
     );
-    std::env::remove_var("EVOMU_XMPP_PORT");
-    std::env::remove_var("EVEMU_XMPP_PORT");
+    env.remove("EVOMU_XMPP_PORT");
+    env.remove("EVEMU_XMPP_PORT");
 
     // CLI --xmpp-port parser supports both `--xmpp-port <N>` and `--xmpp-port=<N>` and rejects invalid values.
     assert_eq!(ServerConfig::parse_cli_xmpp_port(Vec::<&str>::new()).unwrap(), None);
@@ -220,14 +233,6 @@ fn server_config_load_from_toml_and_env_overrides() {
 
 #[test]
 fn storage_backend_validation_and_server_context_initialization_877_907() {
-    let _lock = crate::lock_test_env_write();
-    let _guard = EnvVarGuard::capture(&[
-        "EVOMU_CONFIG_PATH",
-        "EVOMU_DB_PATH",
-        "EVOMU_SNAPSHOT_PATH",
-        "EVOMU_STORAGE_BACKEND",
-    ]);
-
     // Default storage backend is "sqlite" with `.sqlite` path.
     let def = ServerConfig::default();
     assert_eq!(def.storage.backend, "sqlite");
@@ -273,14 +278,14 @@ fn storage_backend_validation_and_server_context_initialization_877_907() {
     assert!(bad_sqlite.is_err());
 
     // `EVOMU_STORAGE_BACKEND` env var overrides `[storage] backend`.
-    std::env::remove_var("EVOMU_CONFIG_PATH");
-    std::env::set_var("EVOMU_STORAGE_BACKEND", "memory");
-    let env_mem = ServerConfig::load_default_or_env().expect("env memory backend");
+    let mut env: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    env.insert("EVOMU_STORAGE_BACKEND".into(), "memory".into());
+    let env_mem = ServerConfig::load_with_env_lookup(|k| env.get(k).cloned())
+        .expect("env memory backend");
     assert_eq!(env_mem.storage.backend, "memory");
 
-    std::env::set_var("EVOMU_STORAGE_BACKEND", "invalid_backend");
-    assert!(ServerConfig::load_default_or_env().is_err());
-    std::env::remove_var("EVOMU_STORAGE_BACKEND");
+    env.insert("EVOMU_STORAGE_BACKEND".into(), "invalid_backend".into());
+    assert!(ServerConfig::load_with_env_lookup(|k| env.get(k).cloned()).is_err());
 }
 
 #[test]
@@ -310,14 +315,6 @@ fn static_data_override_cli_and_env_flags() {
 
 #[test]
 fn rate_multipliers_parse_defaults_aliases_env_overrides_and_validation() {
-    let _lock = crate::lock_test_env_write();
-    let _guard = EnvVarGuard::capture(&[
-        "EVOMU_CONFIG_PATH",
-        "EVOMU_SKILL_TRAINING_MULTIPLIER",
-        "EVOMU_MINING_YIELD_MULTIPLIER",
-        "EVOMU_STORAGE_BACKEND",
-    ]);
-
     let def = ServerConfig::default();
     assert_eq!(def.skill_training_multiplier(), 1.0);
     assert_eq!(def.mining_yield_multiplier(), 1.0);
@@ -427,33 +424,39 @@ fn rate_multipliers_parse_defaults_aliases_env_overrides_and_validation() {
         "[storage]\nbackend = \"memory\"\n[rates]\nskill_training_multiplier = 4.0\nmining_yield_multiplier = 2.0\n",
     )
     .unwrap();
-    std::env::set_var("EVOMU_CONFIG_PATH", &cfg_path);
-    std::env::set_var("EVOMU_SKILL_TRAINING_MULTIPLIER", "");
-    std::env::set_var("EVOMU_MINING_YIELD_MULTIPLIER", "   ");
-    let kept = ServerConfig::load_default_or_env().expect("empty rate env keeps TOML");
+    let mut env: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    env.insert(
+        "EVOMU_CONFIG_PATH".into(),
+        cfg_path.to_str().unwrap().into(),
+    );
+    env.insert("EVOMU_SKILL_TRAINING_MULTIPLIER".into(), "".into());
+    env.insert("EVOMU_MINING_YIELD_MULTIPLIER".into(), "   ".into());
+    let kept = ServerConfig::load_with_env_lookup(|k| env.get(k).cloned())
+        .expect("empty rate env keeps TOML");
     assert_eq!(kept.skill_training_multiplier(), 4.0);
     assert_eq!(kept.mining_yield_multiplier(), 2.0);
 
-    std::env::set_var("EVOMU_SKILL_TRAINING_MULTIPLIER", "100");
-    std::env::set_var("EVOMU_MINING_YIELD_MULTIPLIER", "7.5");
-    let overridden = ServerConfig::load_default_or_env().expect("valid rate env overrides");
+    env.insert("EVOMU_SKILL_TRAINING_MULTIPLIER".into(), "100".into());
+    env.insert("EVOMU_MINING_YIELD_MULTIPLIER".into(), "7.5".into());
+    let overridden = ServerConfig::load_with_env_lookup(|k| env.get(k).cloned())
+        .expect("valid rate env overrides");
     assert_eq!(overridden.skill_training_multiplier(), 100.0);
     assert_eq!(overridden.mining_yield_multiplier(), 7.5);
 
     for bad_env in ["0", "-2.0", "NaN", "inf", "abc"] {
-        std::env::set_var("EVOMU_SKILL_TRAINING_MULTIPLIER", bad_env);
+        env.insert("EVOMU_SKILL_TRAINING_MULTIPLIER".into(), bad_env.into());
         assert!(
-            ServerConfig::load_default_or_env().is_err(),
+            ServerConfig::load_with_env_lookup(|k| env.get(k).cloned()).is_err(),
             "EVOMU_SKILL_TRAINING_MULTIPLIER={bad_env} must fail"
         );
-        std::env::remove_var("EVOMU_SKILL_TRAINING_MULTIPLIER");
+        env.remove("EVOMU_SKILL_TRAINING_MULTIPLIER");
 
-        std::env::set_var("EVOMU_MINING_YIELD_MULTIPLIER", bad_env);
+        env.insert("EVOMU_MINING_YIELD_MULTIPLIER".into(), bad_env.into());
         assert!(
-            ServerConfig::load_default_or_env().is_err(),
+            ServerConfig::load_with_env_lookup(|k| env.get(k).cloned()).is_err(),
             "EVOMU_MINING_YIELD_MULTIPLIER={bad_env} must fail"
         );
-        std::env::remove_var("EVOMU_MINING_YIELD_MULTIPLIER");
+        env.remove("EVOMU_MINING_YIELD_MULTIPLIER");
     }
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -461,13 +464,6 @@ fn rate_multipliers_parse_defaults_aliases_env_overrides_and_validation() {
 
 #[test]
 fn scheduled_downtime_enabled_parses_env_overrides_and_propagates_to_context() {
-    let _lock = crate::lock_test_env_write();
-    let _guard = EnvVarGuard::capture(&[
-        "EVOMU_CONFIG_PATH",
-        "EVOMU_SCHEDULED_DOWNTIME_ENABLED",
-        "EVOMU_STORAGE_BACKEND",
-    ]);
-
     let default_cfg = ServerConfig::from_toml_str(
         "world_db_path = \"ephemeral\"\n[storage]\nbackend = \"memory\"\n",
     )
@@ -506,24 +502,28 @@ fn scheduled_downtime_enabled_parses_env_overrides_and_propagates_to_context() {
         "scheduled_downtime_enabled = true\n[storage]\nbackend = \"memory\"\n",
     )
     .unwrap();
-    std::env::set_var("EVOMU_CONFIG_PATH", &cfg_path);
+    let mut env: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    env.insert(
+        "EVOMU_CONFIG_PATH".into(),
+        cfg_path.to_str().unwrap().into(),
+    );
 
     // Unrecognized or empty env override keeps TOML value; falsy/truthy overrides apply.
-    std::env::set_var("EVOMU_SCHEDULED_DOWNTIME_ENABLED", "maybe");
+    env.insert("EVOMU_SCHEDULED_DOWNTIME_ENABLED".into(), "maybe".into());
     assert!(
-        ServerConfig::load_default_or_env()
+        ServerConfig::load_with_env_lookup(|k| env.get(k).cloned())
             .expect("invalid bool keeps TOML")
             .scheduled_downtime_enabled
     );
-    std::env::set_var("EVOMU_SCHEDULED_DOWNTIME_ENABLED", "false");
+    env.insert("EVOMU_SCHEDULED_DOWNTIME_ENABLED".into(), "false".into());
     assert!(
-        !ServerConfig::load_default_or_env()
+        !ServerConfig::load_with_env_lookup(|k| env.get(k).cloned())
             .expect("false env disables")
             .scheduled_downtime_enabled
     );
-    std::env::set_var("EVOMU_SCHEDULED_DOWNTIME_ENABLED", "1");
+    env.insert("EVOMU_SCHEDULED_DOWNTIME_ENABLED".into(), "1".into());
     assert!(
-        ServerConfig::load_default_or_env()
+        ServerConfig::load_with_env_lookup(|k| env.get(k).cloned())
             .expect("1 env enables")
             .scheduled_downtime_enabled
     );

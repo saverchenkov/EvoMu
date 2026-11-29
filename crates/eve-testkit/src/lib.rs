@@ -21,10 +21,12 @@ pub mod scenario;
 pub mod shadow_client;
 pub mod slash_domain_guard;
 pub mod system_lifecycle_ratchet;
+pub mod test_env;
 pub mod test_fixture_ratchet;
 pub mod test_sde;
 pub mod unmapped_custom_info_ratchet;
 
+pub use test_env::{lock_test_env_read, lock_test_env_write, TestEnvReadGuard, TestEnvWriteGuard};
 pub use test_sde::TestSde;
 
 use std::fs::OpenOptions;

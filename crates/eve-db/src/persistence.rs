@@ -1152,6 +1152,7 @@ impl WorldRepository {
     /// prior to loading `EVOMU_DB_PATH` (`R22-P1-5`, `R23-P0-1`, `R24-P1-1`, `D-3`).
     pub fn new_empty() -> Self {
         let db_path = {
+            #[cfg(test)]
             let _env_guard = crate::lock_test_env_read();
             std::env::var("EVOMU_DB_PATH")
                 .ok()

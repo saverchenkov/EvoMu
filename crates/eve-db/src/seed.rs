@@ -602,6 +602,7 @@ impl WorldRepository {
         {
             let mut repo = repo;
             let snapshot_path = {
+                #[cfg(test)]
                 let _env_guard = crate::lock_test_env_read();
                 std::env::var("EVOMU_SNAPSHOT_PATH")
                     .ok()
