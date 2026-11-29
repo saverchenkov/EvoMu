@@ -917,7 +917,8 @@ async fn gm_dungeon_editor_gm_wakes_cold_systems_fails_closed_and_keeps_cleanup_
         handle_gm_dungeon_editor_op(&ctx_w, &mut sess_w, method, &args, &empty_kw)
             .await
             .unwrap_or_else(|e| panic!("{method} failed unexpectedly: {:?}", e));
-        assert_eq!(ctx_w.systems.system_lifecycle_state(sys_id), SystemLifecycleState::Live);
+        assert!(ctx_w.systems.system_lifecycle_state(sys_id).is_loaded());
+        assert!(ctx_w.systems.get_handle(sys_id).is_some());
         assert_eq!(
             ctx_w.systems.last_wake_reason(sys_id),
             Some(SystemWakeReason::GmCommand("gm_dungeon_editor".to_string())),

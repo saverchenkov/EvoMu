@@ -2120,6 +2120,19 @@ mod multi_role_unit_tests {
                     ..Default::default()
                 },
             );
+            snap.items.insert(
+                sid * 100 + 1,
+                InventoryItemRecord {
+                    item_id: sid * 100 + 1,
+                    type_id: 483,
+                    owner_id: cid,
+                    location_id: sid,
+                    flag: eve_db::InventoryFlag::HiSlot0,
+                    quantity: 1,
+                    singleton: true,
+                    ..Default::default()
+                },
+            );
         });
         ctx.db
             .acquire_online_lock(uid, uid, Some(cid), false, ctx.now_unix())
