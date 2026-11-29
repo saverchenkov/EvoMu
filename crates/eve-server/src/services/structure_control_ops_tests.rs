@@ -790,6 +790,50 @@ async fn get_structure_pilot_enforces_db_authz_and_is_read_pure_before_due_profi
     );
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn cold_system_release_all_structure_control_restores_saved_ship_without_capsule_or_wake() {
+    let mut ctx = test_ctx();
+    let cold_sys = 30_000_142_u32;
+    let st_tid = 930_099_u32;
+    let ship_tid = 587_u32;
+    clone_type_with(&mut ctx.sde, 35832, st_tid, 1657, 65, &[]);
+    clone_type_with(&mut ctx.sde, 587, ship_tid, 25, 6, &[]);
+
+    let char_id = 5_901_i64;
+    let corp_id = 98_590_i64;
+    let saved_ship_id = 69_001_i64;
+    let sid = 10_000_990_001_i64;
+    seed_pilot_and_structure(&ctx, char_id, corp_id, cold_sys, saved_ship_id, sid, st_tid, true);
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.structure_id = None;
+            ch.station_id = None;
+            ch.active_ship_id = sid;
+        }
+        if let Some(ship) = snap.items.get_mut(&saved_ship_id) {
+            ship.type_id = ship_tid;
+            ship.location_id = i64::from(cold_sys);
+            ship.flag = InventoryFlag::None;
+        }
+        let mut ext = load_ext_state(snap);
+        ext.active_pilot_by_structure.insert(sid, char_id);
+        ext.previous_ship_by_structure.insert(sid, saved_ship_id);
+        save_ext_state(snap, &ext);
+    });
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+
+    let released = release_all_structure_control_for_character(&ctx, None, char_id);
+    assert_eq!(released, vec![(sid, cold_sys, saved_ship_id)]);
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.characters[&char_id].active_ship_id, saved_ship_id);
+        assert!(!snap.items.values().any(|i| i.owner_id == char_id && i.type_id == 670));
+        let ext = load_ext_state(snap);
+        assert!(!ext.active_pilot_by_structure.contains_key(&sid));
+        assert!(!ext.previous_ship_by_structure.contains_key(&sid));
+    });
+}
+
 #[cfg(test)]
 #[path = "structure_control_ops_extra_unit_tests.rs"]
 mod extra_unit_tests;

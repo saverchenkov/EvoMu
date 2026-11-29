@@ -511,6 +511,10 @@ async fn fw_insurgency_scan_results_wh_gas_timing_and_cone_scan_edges() {
     }
 
     // Flat 3-scalar zero direction vector skips angle filtering cleanly
+    let _ = ctx
+        .systems
+        .wake_for_gm_command_async(30_000_142, "test_setup")
+        .await;
     let mut s_dir = auth_session(char_id as u64, char_id, 98_900_001, 30_000_142);
     let zero_dir_res = handle_hub_and_scan(
         &ctx,

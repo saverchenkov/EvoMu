@@ -411,10 +411,38 @@ async fn cold_system_bookmark_location_docked_and_in_space_do_not_wake_system() 
     let char_id = 90_000_901_i64;
     let corp_id = 98_000_001_i64;
     let ship_id = 100_000_901_i64;
+    let struct_id = 1_090_000_999_i64;
+    let struct_pos = [12_345.0, -6_789.0, 98_765.0];
+    let jump = ctx
+        .sde
+        .jumps
+        .values()
+        .find(|j| j.from_solar_system_id == cold_sys && j.position.length_squared() > 0.0)
+        .expect("Jita must have stargates with non-zero coordinates")
+        .clone();
+    let cel = ctx
+        .sde
+        .celestials_in_system(cold_sys)
+        .into_iter()
+        .find(|c| c.position.length_squared() > 0.0)
+        .expect("Jita must have celestials with non-zero coordinates");
     ctx.db.with_mut_snapshot(|snap| {
         let mut ch = clone_char_with(snap, char_id, "ColdBookmarkPilot", corp_id, cold_sys, ship_id);
         ch.station_id = Some(st.station_id);
         snap.characters.insert(char_id, ch);
+        snap.structures.insert(
+            struct_id,
+            UpwellStructureRecord {
+                structure_id: struct_id,
+                type_id: 35_832,
+                owner_corp_id: corp_id,
+                solar_system_id: cold_sys,
+                name: "Cold Structure".into(),
+                state: "ShieldVulnerable".into(),
+                position: struct_pos,
+                ..Default::default()
+            },
+        );
     });
 
     let kw = HashMap::new();
@@ -426,30 +454,38 @@ async fn cold_system_bookmark_location_docked_and_in_space_do_not_wake_system() 
     docked_sess.station_id = Some(st.station_id);
     docked_sess.ship_id = Some(ship_id);
 
-    let docked_bm = handle_bookmarks(
-        &ctx,
-        &mut docked_sess,
-        "bookmark",
-        "BookmarkLocation",
-        &[
-            PyRep::String("Cold Station Spot".into()),
-            PyRep::Integer(st.station_id),
-            PyRep::String("docked station".into()),
-        ],
-        &kw,
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let PyRep::KeyVal(docked_kv) = docked_bm else {
-        panic!("expected KeyVal from docked BookmarkLocation");
-    };
-    assert_eq!(
-        docked_kv.get("label"),
-        Some(&PyRep::String("Cold Station Spot".into()))
-    );
-    assert!((docked_kv.get("x").and_then(|v| v.as_f64()).unwrap() - st.position.x).abs() < 1e-3);
-    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    for (label, ent_id, exp) in [
+        ("Cold Station Spot", st.station_id, (st.position.x, st.position.y, st.position.z)),
+        ("Cold Stargate Spot", jump.stargate_id, (jump.position.x, jump.position.y, jump.position.z)),
+        ("Cold Celestial Spot", cel.celestial_id, (cel.position.x, cel.position.y, cel.position.z)),
+        ("Cold Structure Spot", struct_id, (struct_pos[0], struct_pos[1], struct_pos[2])),
+    ] {
+        let bm = handle_bookmarks(
+            &ctx,
+            &mut docked_sess,
+            "bookmark",
+            "BookmarkLocation",
+            &[
+                PyRep::String(label.into()),
+                PyRep::Integer(ent_id),
+                PyRep::String("cold static".into()),
+            ],
+            &kw,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let PyRep::KeyVal(kv) = bm else {
+            panic!("expected KeyVal from docked BookmarkLocation for {label}");
+        };
+        assert_eq!(kv.get("label"), Some(&PyRep::String(label.into())));
+        let bx = kv.get("x").and_then(|v| v.as_f64()).unwrap();
+        let by = kv.get("y").and_then(|v| v.as_f64()).unwrap();
+        let bz = kv.get("z").and_then(|v| v.as_f64()).unwrap();
+        assert!((bx - exp.0).abs() < 1e-3 && (by - exp.1).abs() < 1e-3 && (bz - exp.2).abs() < 1e-3);
+        assert!(bx != 0.0 || by != 0.0 || bz != 0.0);
+        assert!(ctx.systems.get_handle(cold_sys).is_none());
+    }
 
     let mut space_sess = SessionState::new(11);
     space_sess.user_id = Some(char_id as u64);
@@ -469,6 +505,18 @@ async fn cold_system_bookmark_location_docked_and_in_space_do_not_wake_system() 
     .unwrap()
     .unwrap_err();
     assert_eq!(space_err.code, "ShipNotInSpace");
+    let explicit_ship_err = handle_bookmarks(
+        &ctx,
+        &mut space_sess,
+        "bookmark",
+        "BookmarkLocation",
+        &[PyRep::String("Cold Explicit Ship".into()), PyRep::Integer(ship_id)],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(explicit_ship_err.code, "ShipNotInSpace");
     assert!(ctx.systems.get_handle(cold_sys).is_none());
 }
 

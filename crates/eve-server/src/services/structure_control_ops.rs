@@ -404,10 +404,10 @@ fn precheck_saved_in_space_ball(ctx: &ServerContext, explicit_structure_id: Opti
         let saved_prev = ext.previous_ship_by_structure.get(&sid).copied().unwrap_or(0);
         (sys_id > 0 && saved_prev > 0).then_some((sys_id, saved_prev))
     });
-    query.map(|(sys_id, saved_prev)| {
+    query.and_then(|(sys_id, saved_prev)| {
         ctx.systems
             .get_handle(sys_id)
-            .is_some_and(|h| h.get_ball_position_sync(saved_prev).is_some())
+            .map(|h| h.get_ball_position_sync(saved_prev).is_some())
     })
 }
 

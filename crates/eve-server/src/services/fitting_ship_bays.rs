@@ -15,6 +15,21 @@ fn is_ship_bay_flag(flag: u16) -> bool {
 /// the same range `ship.Board` uses for boarding in space.
 const BAY_ACCESS_RANGE_M: f64 = 2_500.0;
 
+async fn resolve_ship_pos_or_zero(
+    ctx: &ServerContext,
+    sys_opt: Option<&crate::system_actor::SystemHandle>,
+    ship_id: i64,
+) -> DVec3 {
+    if let Some(sys) = sys_opt {
+        if let Some((_, b)) = sys.get_ball_snapshot(ship_id).await.ok().flatten() {
+            return b.position;
+        }
+    }
+    ctx.db
+        .with_snapshot(|s| s.item_positions.get(&ship_id).copied().map(DVec3::from_array))
+        .unwrap_or(DVec3::ZERO)
+}
+
 fn err(code: &str, message: impl Into<String>) -> BridgeRpcError {
     BridgeRpcError { code: code.into(), message: message.into(), client_error: None }
 }
@@ -616,16 +631,7 @@ pub(crate) async fn ship_jettison(
         Ok(jid)
     })?;
     let sys_opt = ctx.systems.get_handle(sys_id);
-    let ship_pos = match &sys_opt {
-        Some(sys) => sys
-            .get_ball_snapshot(ship_id)
-            .await
-            .ok()
-            .flatten()
-            .map(|(_, b)| b.position)
-            .unwrap_or(DVec3::ZERO),
-        None => DVec3::ZERO,
-    };
+    let ship_pos = resolve_ship_pos_or_zero(ctx, sys_opt.as_ref(), ship_id).await;
     let jetcan_pos = ship_pos + DVec3::new(500.0, 0.0, 0.0);
     ctx.db.with_mut_snapshot(|snap| {
         snap.item_positions.insert(jetcan_id, [jetcan_pos.x, jetcan_pos.y, jetcan_pos.z]);
@@ -705,16 +711,7 @@ pub(crate) async fn ship_drop(
         return Err(err("UserError", "Cannot drop item with foreign owner"));
     }
     let sys_opt = ctx.systems.get_handle(sys_id);
-    let ship_pos = match &sys_opt {
-        Some(sys) => sys
-            .get_ball_snapshot(ship_id)
-            .await
-            .ok()
-            .flatten()
-            .map(|(_, b)| b.position)
-            .unwrap_or(DVec3::ZERO),
-        None => DVec3::ZERO,
-    };
+    let ship_pos = resolve_ship_pos_or_zero(ctx, sys_opt.as_ref(), ship_id).await;
     let mut ctor_map: HashMap<i64, Vec<PyRep>> = HashMap::new();
     if let Ok(comps) = ctx.sde.shipcaster_sde_components() {
         let ctor_ids: Vec<(i64, Option<i32>)> = ctx.db.with_snapshot(|snap| {

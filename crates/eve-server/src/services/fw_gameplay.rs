@@ -861,6 +861,10 @@ pub async fn tick_fw_gameplay(ctx: &ServerContext, now_unix: u64) {
     for (gid, sys_id, tier, occ_fac, occupants) in active_complexes {
         let pocket = pocket_pos_for_complex(gid);
         let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+            ctx.fw_idle_last_step_unix
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(gid, now_unix);
             continue;
         };
         let guard_id = gid + 500_000_000;
@@ -981,6 +985,12 @@ pub async fn tick_fw_gameplay(ctx: &ServerContext, now_unix: u64) {
                 false
             }
         });
+        if mem_last.is_some() {
+            ctx.fw_idle_last_step_unix
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&gid);
+        }
         crate::services::notify_emitters_space_dungeons::emit_fw_capture_changed(
             ctx,
             sys_id,
@@ -1165,6 +1175,10 @@ pub async fn tick_fw_gameplay(ctx: &ServerContext, now_unix: u64) {
             continue;
         }
         let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+            ctx.fw_idle_last_step_unix
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(bf_id, now_unix);
             continue;
         };
         let sys_zones = battlefield_zone_centers_for_system(ctx, sys_id);
@@ -1280,6 +1294,12 @@ pub async fn tick_fw_gameplay(ctx: &ServerContext, now_unix: u64) {
                 snap.fw_runtime.battlefield_zones.insert(bf_id, zones);
                 snap.fw_runtime.complex_last_step_unix.insert(bf_id, now_unix);
             });
+            if mem_last.is_some() {
+                ctx.fw_idle_last_step_unix
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&bf_id);
+            }
             continue;
         }
         let (lead_fac, net_held) = if enemy_held > occ_held {
@@ -1353,6 +1373,12 @@ pub async fn tick_fw_gameplay(ctx: &ServerContext, now_unix: u64) {
                 false
             }
         });
+        if mem_last.is_some() {
+            ctx.fw_idle_last_step_unix
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&bf_id);
+        }
         if done_bf {
             let n = winning_pilots.len().max(1);
             let raw_per_pilot_lp = if n <= BATTLEFIELD_MAX_FULL_PAYOUT_PILOTS {

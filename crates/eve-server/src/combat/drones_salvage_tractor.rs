@@ -198,7 +198,7 @@ pub(crate) fn commit_salvaged_wreck_inventory_and_notify(
 #[allow(clippy::too_many_arguments)]
 async fn finalize_salvaged_wreck_ball(
     ctx: &ServerContext,
-    sys_handle: &crate::system_actor::SystemHandle,
+    sys_handle_opt: Option<&crate::system_actor::SystemHandle>,
     sys_id: u32,
     char_id: i64,
     ship_id: i64,
@@ -217,182 +217,189 @@ async fn finalize_salvaged_wreck_ball(
             ctx.now_unix(),
             false,
         );
-        let _ = sys_handle
-            .spawn_ball_with_meta(
-                Ball {
-                    id: can_id,
-                    type_id: 23,
-                    position: DVec3::from_array(wreck_pos),
-                    velocity: DVec3::ZERO,
-                    max_velocity: 0.0,
-                    inertia: 1.0,
-                    mass: 1_000.0,
-                    radius: 20.0,
-                    speed_fraction: 0.0,
-                    mode: MovementMode::Stop,
-                },
-                eve_destiny::CombatState::default(),
-                eve_destiny::SlimItemMeta {
-                    group_id: 12,
-                    category_id: 2,
-                    owner_id: wreck_owner,
-                    char_id: None,
-                    corp_id: -1,
-                    alliance_id: -1,
-                    security_status: 0.0,
-                    is_cloaked: false,
-                    name: ctx.sde.types.get(&23).map(|t| t.name.clone()),
-                    ..Default::default()
-                },
-            )
-            .await;
+        if let Some(sys_handle) = sys_handle_opt {
+            let _ = sys_handle
+                .spawn_ball_with_meta(
+                    Ball {
+                        id: can_id,
+                        type_id: 23,
+                        position: DVec3::from_array(wreck_pos),
+                        velocity: DVec3::ZERO,
+                        max_velocity: 0.0,
+                        inertia: 1.0,
+                        mass: 1_000.0,
+                        radius: 20.0,
+                        speed_fraction: 0.0,
+                        mode: MovementMode::Stop,
+                    },
+                    eve_destiny::CombatState::default(),
+                    eve_destiny::SlimItemMeta {
+                        group_id: 12,
+                        category_id: 2,
+                        owner_id: wreck_owner,
+                        char_id: None,
+                        corp_id: -1,
+                        alliance_id: -1,
+                        security_status: 0.0,
+                        is_cloaked: false,
+                        name: ctx.sde.types.get(&23).map(|t| t.name.clone()),
+                        ..Default::default()
+                    },
+                )
+                .await;
+        }
     }
 
     crate::services::combat_crimewatch::with_mut_combat_runtime(ctx, |rt| {
         rt.container_lifetimes.remove(&wreck_id);
     });
 
-    let view = sys_handle.view();
-    let affected_locks: Vec<(i64, bool)> = view
-        .target_locks
-        .iter()
-        .filter_map(|(&src_id, locks)| {
-            let matching: Vec<bool> = locks
-                .iter()
-                .filter(|l| l.target_id == wreck_id)
-                .map(|l| l.locked)
-                .collect();
-            if matching.is_empty() {
-                None
-            } else {
-                Some((src_id, matching.into_iter().any(|b| b)))
+    let pre_removed_cycle = if let Some(sys_handle) = sys_handle_opt {
+        let view = sys_handle.view();
+        let affected_locks: Vec<(i64, bool)> = view
+            .target_locks
+            .iter()
+            .filter_map(|(&src_id, locks)| {
+                let matching: Vec<bool> = locks
+                    .iter()
+                    .filter(|l| l.target_id == wreck_id)
+                    .map(|l| l.locked)
+                    .collect();
+                if matching.is_empty() {
+                    None
+                } else {
+                    Some((src_id, matching.into_iter().any(|b| b)))
+                }
+            })
+            .collect();
+
+        let pre_removed_cycle = if let Some(module_id) = active_module_id_opt {
+            sys_handle
+                .remove_module_cycle(ship_id, module_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+        } else {
+            false
+        };
+
+        let sibling_candidates: Vec<crate::system_actor::ActiveModuleCycle> = sys_handle
+            .active_cycles_referencing_ball(
+                wreck_id,
+                active_module_id_opt.map(|mid| (ship_id, mid)),
+            );
+        let mut deferred_sibling_cycles = Vec::with_capacity(sibling_candidates.len());
+        for cycle in sibling_candidates {
+            if sys_handle
+                .remove_module_cycle(cycle.ship_id, cycle.module_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                deferred_sibling_cycles.push(cycle);
             }
-        })
-        .collect();
-
-    let pre_removed_cycle = if let Some(module_id) = active_module_id_opt {
-        sys_handle
-            .remove_module_cycle(ship_id, module_id)
-            .await
-            .ok()
-            .flatten()
-            .is_some()
-    } else {
-        false
-    };
-
-    let sibling_candidates: Vec<crate::system_actor::ActiveModuleCycle> = sys_handle
-        .active_cycles_referencing_ball(
-            wreck_id,
-            active_module_id_opt.map(|mid| (ship_id, mid)),
-        );
-    let mut deferred_sibling_cycles = Vec::with_capacity(sibling_candidates.len());
-    for cycle in sibling_candidates {
-        if sys_handle
-            .remove_module_cycle(cycle.ship_id, cycle.module_id)
-            .await
-            .ok()
-            .flatten()
-            .is_some()
-        {
-            deferred_sibling_cycles.push(cycle);
         }
-    }
 
-    let _ = sys_handle.remove_ball(wreck_id).await;
+        let _ = sys_handle.remove_ball(wreck_id).await;
 
-    if !affected_locks.is_empty() {
-        let pilot_ids: Vec<(i64, bool)> = ctx.db.with_snapshot(|s| {
-            affected_locks
-                .iter()
-                .filter_map(|&(src_id, was_locked)| {
-                    let cid = s
-                        .characters
-                        .values()
-                        .find(|c| c.active_ship_id == src_id)
-                        .map(|c| c.character_id)
-                        .or_else(|| {
-                            s.items
-                                .get(&src_id)
-                                .map(|i| i.owner_id)
-                                .filter(|oid| s.characters.contains_key(oid))
-                        })
-                        .filter(|&c| c > 0)?;
-                    Some((cid, was_locked))
-                })
-                .collect()
-        });
-        for (cid, was_locked) in pilot_ids {
-            if was_locked {
-                if let Some(scene) = crate::router::notify_registry::BallparkScene::try_solar_system(sys_id) {
+        if !affected_locks.is_empty() {
+            let pilot_ids: Vec<(i64, bool)> = ctx.db.with_snapshot(|s| {
+                affected_locks
+                    .iter()
+                    .filter_map(|&(src_id, was_locked)| {
+                        let cid = s
+                            .characters
+                            .values()
+                            .find(|c| c.active_ship_id == src_id)
+                            .map(|c| c.character_id)
+                            .or_else(|| {
+                                s.items
+                                    .get(&src_id)
+                                    .map(|i| i.owner_id)
+                                    .filter(|oid| s.characters.contains_key(oid))
+                            })
+                            .filter(|&c| c > 0)?;
+                        Some((cid, was_locked))
+                    })
+                    .collect()
+            });
+            for (cid, was_locked) in pilot_ids {
+                if was_locked {
+                    if let Some(scene) = crate::router::notify_registry::BallparkScene::try_solar_system(sys_id) {
+                        ctx.emit_typed(
+                            crate::router::NotificationTarget::Character(cid),
+                            crate::router::notify_registry::OnTarget {
+                                scene,
+                                arg0: eve_proto::PyRep::Integer(wreck_id),
+                                arg1: eve_proto::PyRep::String("lost".into()),
+                                reason: None,
+                            },
+                        );
+                    }
                     ctx.emit_typed(
                         crate::router::NotificationTarget::Character(cid),
-                        crate::router::notify_registry::OnTarget {
-                            scene,
-                            arg0: eve_proto::PyRep::Integer(wreck_id),
-                            arg1: eve_proto::PyRep::String("lost".into()),
-                            reason: None,
+                        crate::router::notify_registry::OnMultiEvent {
+                            events: vec![eve_proto::PyRep::Tuple(vec![
+                                eve_proto::PyRep::Tuple(vec![
+                                    eve_proto::PyRep::String("OnTarget".into()),
+                                    eve_proto::PyRep::String("lost".into()),
+                                    eve_proto::PyRep::Integer(wreck_id),
+                                    eve_proto::PyRep::String(String::new()),
+                                ]),
+                                eve_proto::PyRep::Integer(0),
+                            ])],
+                        },
+                    );
+                } else {
+                    ctx.emit_typed(
+                        crate::router::NotificationTarget::Character(cid),
+                        crate::router::notify_registry::FailLockTarget {
+                            target_id: wreck_id,
                         },
                     );
                 }
-                ctx.emit_typed(
-                    crate::router::NotificationTarget::Character(cid),
-                    crate::router::notify_registry::OnMultiEvent {
-                        events: vec![eve_proto::PyRep::Tuple(vec![
-                            eve_proto::PyRep::Tuple(vec![
-                                eve_proto::PyRep::String("OnTarget".into()),
-                                eve_proto::PyRep::String("lost".into()),
-                                eve_proto::PyRep::Integer(wreck_id),
-                                eve_proto::PyRep::String(String::new()),
-                            ]),
-                            eve_proto::PyRep::Integer(0),
-                        ])],
-                    },
-                );
-            } else {
-                ctx.emit_typed(
-                    crate::router::NotificationTarget::Character(cid),
-                    crate::router::notify_registry::FailLockTarget {
-                        target_id: wreck_id,
-                    },
-                );
             }
         }
-    }
 
-    let _ = sys_handle.flush_peer_observer_updates(None).await;
-    if !deferred_sibling_cycles.is_empty() {
-        tokio::task::yield_now().await;
-        let deact_hook = sys_handle
-            .module_deactivation_hook
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(hook) = deact_hook {
-            for cycle in &deferred_sibling_cycles {
-                let owner_char_id = cycle
-                    .owner_char_id
-                    .or_else(|| view.ball_slim_meta.get(&cycle.ship_id).and_then(|m| m.char_id))
-                    .or_else(|| {
-                        ctx.db.with_snapshot(|s| {
-                            s.characters
-                                .values()
-                                .find(|c| c.active_ship_id == cycle.ship_id)
-                                .map(|c| c.character_id)
-                                .or_else(|| s.items.get(&cycle.ship_id).map(|it| it.owner_id))
+        let _ = sys_handle.flush_peer_observer_updates(None).await;
+        if !deferred_sibling_cycles.is_empty() {
+            tokio::task::yield_now().await;
+            let deact_hook = sys_handle
+                .module_deactivation_hook
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(hook) = deact_hook {
+                for cycle in &deferred_sibling_cycles {
+                    let owner_char_id = cycle
+                        .owner_char_id
+                        .or_else(|| view.ball_slim_meta.get(&cycle.ship_id).and_then(|m| m.char_id))
+                        .or_else(|| {
+                            ctx.db.with_snapshot(|s| {
+                                s.characters
+                                    .values()
+                                    .find(|c| c.active_ship_id == cycle.ship_id)
+                                    .map(|c| c.character_id)
+                                    .or_else(|| s.items.get(&cycle.ship_id).map(|it| it.owner_id))
+                            })
                         })
-                    })
-                    .or_else(|| {
-                        view.ball_slim_meta
-                            .get(&cycle.ship_id)
-                            .and_then(|m| (m.owner_id > 0).then_some(m.owner_id))
-                    });
-                if let Some(cid) = owner_char_id {
-                    hook(sys_id, cid, cycle);
+                        .or_else(|| {
+                            view.ball_slim_meta
+                                .get(&cycle.ship_id)
+                                .and_then(|m| (m.owner_id > 0).then_some(m.owner_id))
+                        });
+                    if let Some(cid) = owner_char_id {
+                        hook(sys_id, cid, cycle);
+                    }
                 }
             }
         }
-    }
+        pre_removed_cycle
+    } else {
+        false
+    };
     record_wreck_salvage_progression(ctx, sys_id, char_id);
     pre_removed_cycle
 }
@@ -519,7 +526,7 @@ pub async fn attempt_salvage_wreck(
 
         let _ = finalize_salvaged_wreck_ball(
             ctx,
-            &sys_handle,
+            Some(&sys_handle),
             sys_id,
             char_id,
             ship_id,
@@ -964,22 +971,18 @@ pub(crate) async fn execute_wreck_salvage_cycle_for_module(
         }
     })?;
 
-    let cycle_pre_removed = if let Some(ref sys_handle) = sys_handle_opt {
-        finalize_salvaged_wreck_ball(
-            ctx,
-            sys_handle,
-            sys_id,
-            char_id,
-            ship_id,
-            wreck_id,
-            wreck_pos,
-            spawned_can_opt,
-            active_module_id_opt,
-        )
-        .await
-    } else {
-        false
-    };
+    let cycle_pre_removed = finalize_salvaged_wreck_ball(
+        ctx,
+        sys_handle_opt.as_ref(),
+        sys_id,
+        char_id,
+        ship_id,
+        wreck_id,
+        wreck_pos,
+        spawned_can_opt,
+        active_module_id_opt,
+    )
+    .await;
 
     let _ = crate::services::pve_homefront_sites::on_homefront_wreck_salvaged(
         ctx, char_id, sys_id, wreck_id,

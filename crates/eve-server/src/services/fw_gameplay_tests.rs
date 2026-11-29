@@ -539,3 +539,116 @@ fn fw_complex_completion_and_tick_progression() {
     rt.block_on(on_fw_complex_guard_destroyed(&ctx.systems, &ctx.db, sys_id, guard_ball_id));
     assert!(ctx.db.with_snapshot(|s| s.fw_runtime.complex_guards_cleared.get(&gate_id).copied() == Some(true)));
 }
+
+#[test]
+fn cold_complex_and_battlefield_ticks_do_not_credit_offline_time_on_wake() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    let ctx = test_ctx();
+    let sys_cpx = 30002505_u32;
+    let sys_bf = 30002507_u32;
+    let char_cpx = 910_091_i64;
+    let char_bf = 910_092_i64;
+    let ship_cpx = seed_warzone_and_pilot(&ctx, sys_cpx, char_cpx, 500_001, 500_004);
+    let ship_bf = seed_warzone_and_pilot(&ctx, sys_bf, char_bf, 500_001, 500_004);
+    let gate_id = 77_000_901_i64;
+    let bf_id = 77_000_902_i64;
+    let t0 = ctx.now_unix();
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.fw_runtime
+            .fw_complexes
+            .insert(gate_id, (sys_cpx, "Novice".into(), 500_004_i64, 0.0_f64, false));
+        snap.fw_runtime.complex_guards_cleared.insert(gate_id, true);
+        snap.fw_runtime
+            .complex_occupants
+            .insert(gate_id, vec![(char_cpx, ship_cpx)]);
+        snap.fw_runtime.complex_last_step_unix.insert(gate_id, t0);
+
+        snap.fw_runtime
+            .battlefield_instances
+            .push(eve_db::d6_types::PersistedBattlefieldRecord {
+                instance_id: bf_id,
+                solar_system_id: sys_bf,
+                faction_id: 500_004,
+                name: "Cold BF".into(),
+                capture_progress: 0.0,
+                completed: false,
+            });
+        snap.fw_runtime.complex_last_step_unix.insert(bf_id, t0);
+        snap.fw_runtime
+            .battlefield_npc_waves
+            .insert(bf_id, vec![1, 2, 3, 4, 5, 6]);
+    });
+    assert!(ctx.systems.get_handle(sys_cpx).is_none());
+    assert!(ctx.systems.get_handle(sys_bf).is_none());
+
+    for ts in [t0 + 100, t0 + 3_600] {
+        rt.block_on(tick_fw_gameplay(&ctx, ts));
+        assert!(ctx.systems.get_handle(sys_cpx).is_none());
+        assert!(ctx.systems.get_handle(sys_bf).is_none());
+    }
+    ctx.db.with_snapshot(|snap| {
+        let (_, _, _, pct, done) = snap.fw_runtime.fw_complexes[&gate_id];
+        assert_eq!(pct, 0.0);
+        assert!(!done);
+        let bf = snap
+            .fw_runtime
+            .battlefield_instances
+            .iter()
+            .find(|b| b.instance_id == bf_id)
+            .unwrap();
+        assert_eq!(bf.capture_progress, 0.0);
+        assert!(!bf.completed);
+    });
+
+    let cpx_handle = ctx.systems.get_or_spawn(sys_cpx);
+    rt.block_on(cpx_handle.spawn_ball(Ball {
+        id: ship_cpx,
+        type_id: 587,
+        position: pocket_pos_for_complex(gate_id),
+        velocity: DVec3::ZERO,
+        max_velocity: 350.0,
+        inertia: 1.0,
+        mass: 1.0e6,
+        radius: 40.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Rigid,
+    }))
+    .unwrap();
+    let bf_zones = battlefield_zone_centers_for_system(&ctx, sys_bf);
+    let bf_handle = ctx.systems.get_or_spawn(sys_bf);
+    rt.block_on(bf_handle.spawn_ball(Ball {
+        id: ship_bf,
+        type_id: 587,
+        position: DVec3::from_array(bf_zones[0]),
+        velocity: DVec3::ZERO,
+        max_velocity: 350.0,
+        inertia: 1.0,
+        mass: 1.0e6,
+        radius: 40.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Rigid,
+    }))
+    .unwrap();
+
+    rt.block_on(tick_fw_gameplay(&ctx, t0 + 3_601));
+    ctx.db.with_snapshot(|snap| {
+        let (_, _, _, pct, done) = snap.fw_runtime.fw_complexes[&gate_id];
+        assert!(pct > 0.0 && pct < 5.0, "expected single-second capture tick, got {pct}");
+        assert!(!done);
+        let bf = snap
+            .fw_runtime
+            .battlefield_instances
+            .iter()
+            .find(|b| b.instance_id == bf_id)
+            .unwrap();
+        assert!(
+            bf.capture_progress > 0.0 && bf.capture_progress < 5.0,
+            "expected single-second BF capture tick, got {}",
+            bf.capture_progress
+        );
+        assert!(!bf.completed);
+        assert_eq!(snap.fw_runtime.battlefield_pilot_seconds[&bf_id][&char_bf], 1);
+    });
+}
