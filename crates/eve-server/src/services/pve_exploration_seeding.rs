@@ -682,7 +682,7 @@ fn commit_kspace_or_wh_exploration_db(
                 mass: 100_000_000.0,
                 radius: 200.0,
                 speed_fraction: 0.0,
-                mode: MovementMode::Rigid,
+                mode: MovementMode::Stop,
             });
         }
         let ded_npc_ids: Vec<i64> = ded_room1_npcs.iter().map(|b| b.id).collect();
@@ -943,16 +943,9 @@ pub async fn ensure_system_pve_sites_seeded(ctx: &ServerContext, solar_system_id
                 let tid = gate_type_id
                     .filter(|&id| id > 0)
                     .unwrap_or(crate::services::pve_dungeon_runtime::ACCELERATION_GATE_TYPE_ID);
-                let mut ball = crate::services::pve_special_sites::make_site_npc_ball(
-                    ball_id,
-                    tid,
-                    DVec3::from_array(pos),
-                );
-                ball.max_velocity = 0.0;
-                ball.speed_fraction = 0.0;
-                ball.mode = MovementMode::Rigid;
-                ball.radius = 1_500.0;
-                let _ = sys_handle.spawn_ball(ball).await;
+                let (ball, cs, meta) =
+                    build_dungeon_prop_ball_meta(&ctx.sde, ball_id, tid, pos, 1_500.0, false);
+                let _ = sys_handle.spawn_ball_with_meta(ball, cs, meta).await;
             }
         }
         for (ball_id, type_id, pos, radius, destructible) in committed.dsg_objs {
@@ -968,24 +961,15 @@ pub async fn ensure_system_pve_sites_seeded(ctx: &ServerContext, solar_system_id
                 } else {
                     crate::services::pve_dungeon_runtime::DEFAULT_CONTAINER_TYPE_ID
                 };
-                let mut ball = crate::services::pve_special_sites::make_site_npc_ball(
+                let (ball, cs, meta) = build_dungeon_prop_ball_meta(
+                    &ctx.sde,
                     ball_id,
                     tid,
-                    DVec3::from_array(pos),
+                    pos,
+                    radius.max(100.0),
+                    destructible,
                 );
-                ball.max_velocity = 0.0;
-                ball.speed_fraction = 0.0;
-                ball.mode = MovementMode::Rigid;
-                ball.radius = radius.max(100.0);
-                if destructible {
-                    let cs =
-                        crate::services::pve_dungeon_runtime_hooks::build_destructible_object_combat_state(
-                            &ctx.sde, tid,
-                        );
-                    let _ = sys_handle.spawn_ball_with_combat(ball, cs).await;
-                } else {
-                    let _ = sys_handle.spawn_ball(ball).await;
-                }
+                let _ = sys_handle.spawn_ball_with_meta(ball, cs, meta).await;
             }
         }
         if !committed.dsg_npcs.is_empty() {
@@ -1071,6 +1055,28 @@ fn dsg_deadspace_dungeon_spec(sde: &SdeRegistry, solar_system_id: SolarSystemId)
     (dsg_did, dsg_name)
 }
 
+fn build_dungeon_prop_ball_meta(
+    sde: &SdeRegistry,
+    ball_id: i64,
+    tid: u32,
+    pos: [f64; 3],
+    radius: f64,
+    destructible: bool,
+) -> (Ball, CombatState, SlimItemMeta) {
+    let mut ball =
+        crate::services::pve_special_sites::make_site_npc_ball(ball_id, tid, DVec3::from_array(pos));
+    ball.max_velocity = 0.0;
+    ball.speed_fraction = 0.0;
+    ball.mode = MovementMode::Stop;
+    ball.radius = radius;
+    let cs = if destructible {
+        crate::services::pve_dungeon_runtime_hooks::build_destructible_object_combat_state(sde, tid)
+    } else {
+        CombatState::default()
+    };
+    (ball, cs, build_default_slim_meta_from_sde(sde, tid))
+}
+
 fn spawn_dungeon_gate_and_object_balls(
     target: &mut ActivationBallSink<'_, '_>,
     sde: &SdeRegistry,
@@ -1084,16 +1090,8 @@ fn spawn_dungeon_gate_and_object_balls(
         let tid = gate_type_id
             .filter(|&id| id > 0)
             .unwrap_or(crate::services::pve_dungeon_runtime::ACCELERATION_GATE_TYPE_ID);
-        let mut ball = crate::services::pve_special_sites::make_site_npc_ball(
-            ball_id,
-            tid,
-            DVec3::from_array(pos),
-        );
-        ball.max_velocity = 0.0;
-        ball.speed_fraction = 0.0;
-        ball.mode = MovementMode::Rigid;
-        ball.radius = 1_500.0;
-        target.spawn_ball(ball);
+        let (ball, cs, meta) = build_dungeon_prop_ball_meta(sde, ball_id, tid, pos, 1_500.0, false);
+        target.spawn_ball_with_meta(ball, cs, meta);
     }
     for (ball_id, type_id, pos, radius, destructible) in objs {
         if target.has_ball(ball_id) {
@@ -1104,23 +1102,9 @@ fn spawn_dungeon_gate_and_object_balls(
         } else {
             crate::services::pve_dungeon_runtime::DEFAULT_CONTAINER_TYPE_ID
         };
-        let mut ball = crate::services::pve_special_sites::make_site_npc_ball(
-            ball_id,
-            tid,
-            DVec3::from_array(pos),
-        );
-        ball.max_velocity = 0.0;
-        ball.speed_fraction = 0.0;
-        ball.mode = MovementMode::Rigid;
-        ball.radius = radius.max(100.0);
-        if destructible {
-            let cs = crate::services::pve_dungeon_runtime_hooks::build_destructible_object_combat_state(
-                sde, tid,
-            );
-            target.spawn_ball_with_combat(ball, cs);
-        } else {
-            target.spawn_ball(ball);
-        }
+        let (ball, cs, meta) =
+            build_dungeon_prop_ball_meta(sde, ball_id, tid, pos, radius.max(100.0), destructible);
+        target.spawn_ball_with_meta(ball, cs, meta);
     }
 }
 
@@ -1883,7 +1867,7 @@ pub(crate) fn rehydrate_exploration_sites_in_activation(
                         mass: 100_000_000.0,
                         radius: 200.0,
                         speed_fraction: 0.0,
-                        mode: MovementMode::Rigid,
+                        mode: MovementMode::Stop,
                     },
                     cs,
                     meta,
@@ -1904,7 +1888,7 @@ pub(crate) fn rehydrate_exploration_sites_in_activation(
                     mass: 50_000.0,
                     radius: 30.0,
                     speed_fraction: 0.0,
-                    mode: MovementMode::Rigid,
+                    mode: MovementMode::Stop,
                 },
                 CombatState::default(),
                 build_default_slim_meta_from_sde(sde, tid),
@@ -2054,7 +2038,7 @@ pub(crate) fn rehydrate_exploration_sites_in_activation(
                         mass: 2_500_000.0,
                         radius: 180.0,
                         speed_fraction: 0.0,
-                        mode: MovementMode::Rigid,
+                        mode: MovementMode::Stop,
                     },
                     cs,
                     meta,

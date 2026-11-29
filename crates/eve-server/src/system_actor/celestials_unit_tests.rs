@@ -3748,14 +3748,18 @@ async fn idle_stationary_ambient_npc_allows_hibernation_while_active_entities_bl
     let _ = sys.step_manual(1.0).await;
     assert!(sys.is_hibernated());
 
-    // 5. Player ship, wreck/jetcan, and drones always block hibernation even when stationary.
-    for (bid, tid, cat, grp) in [
-        (790_010_i64, 587_u32, 6_u32, 25_u32),
-        (790_011_i64, 26_519_u32, 2_u32, 186_u32),
-        (790_012_i64, 2_454_u32, 18_u32, 100_u32),
+    // 5. Player ship, wreck/jetcan, drone, deployable, and player container always block hibernation.
+    for (bid, tid, cat, grp, max_vel) in [
+        (790_010_i64, 587_u32, 6_u32, 25_u32, 350.0),
+        (790_011_i64, 26_519_u32, 2_u32, 186_u32, 0.0),
+        (790_012_i64, 2_454_u32, 18_u32, 100_u32, 350.0),
+        (790_013_i64, 33_474_u32, 22_u32, 1_246_u32, 0.0),
+        (790_014_i64, 23_u32, 2_u32, 12_u32, 0.0),
     ] {
+        let mut b = stop_ball(bid, tid, DVec3::new(110_000.0, 0.0, 0.0));
+        b.max_velocity = max_vel;
         sys.try_spawn_ball_with_meta(
-            stop_ball(bid, tid, DVec3::new(110_000.0, 0.0, 0.0)),
+            b,
             make_combat_state(500.0, 500.0, 500.0, 100.0),
             SlimItemMeta {
                 category_id: cat,
@@ -3765,7 +3769,7 @@ async fn idle_stationary_ambient_npc_allows_hibernation_while_active_entities_bl
             },
         );
         let _ = sys.step_manual(1.0).await;
-        assert!(sys.view().is_hibernation_blocking_ball(bid), "category {cat} must block hibernation");
+        assert!(sys.view().is_hibernation_blocking_ball(bid), "cat={cat} grp={grp} must block hibernation");
         assert!(!sys.is_hibernated());
         let _ = sys.remove_ball(bid).await;
     }
@@ -3777,12 +3781,36 @@ async fn idle_stationary_ambient_npc_allows_hibernation_while_active_entities_bl
     sys.try_spawn_ball_with_meta(
         rigid_can,
         CombatState::default(),
-        SlimItemMeta {
-            category_id: 2,
-            group_id: 366,
-            ..Default::default()
-        },
+        SlimItemMeta { category_id: 2, group_id: 366, ..Default::default() },
     );
     let _ = sys.step_manual(1.0).await;
     assert!(sys.is_hibernated(), "rigid site geometry and idle ambient NPCs must allow hibernation");
+
+    // 7. Grid-local Stop PvE props (gate cat=2,grp=366; hackable can cat=8,grp=85; owner=1) allow hibernation and stay hidden cross-grid.
+    for (bid, tid, cat, grp) in [
+        (790_030_i64, 17_831_u32, 2_u32, 366_u32),
+        (790_031_i64, 21_740_u32, 8_u32, 85_u32),
+    ] {
+        let mut prop = stop_ball(bid, tid, DVec3::new(150_000.0, 0.0, 0.0));
+        prop.max_velocity = 0.0;
+        sys.try_spawn_ball_with_meta(
+            prop,
+            CombatState::default(),
+            SlimItemMeta { category_id: cat, group_id: grp, owner_id: 1, ..Default::default() },
+        );
+        let _ = sys.step_manual(1.0).await;
+        assert!(!sys.view().is_static_ball(bid), "site prop {bid} must remain grid-local, not static");
+        assert!(!sys.view().is_hibernation_blocking_ball(bid), "site prop {bid} must allow hibernation");
+    }
+    assert!(sys.is_hibernated(), "grid-local Stop PvE site props must allow hibernation");
+
+    let remote_obs = 790_099_i64;
+    sys.try_spawn_ball_with_meta(
+        stop_ball(remote_obs, 587, DVec3::new(5.0e11, 0.0, 0.0)),
+        make_combat_state(500.0, 500.0, 500.0, 100.0),
+        SlimItemMeta { category_id: 6, group_id: 25, owner_id: 90_000_001, char_id: Some(90_000_001), ..Default::default() },
+    );
+    let _ = sys.step_manual(1.0).await;
+    let visible_ids: Vec<i64> = sys.view().visible_balls_for_observer(remote_obs).into_iter().map(|b| b.id).collect();
+    assert!(!visible_ids.contains(&790_030) && !visible_ids.contains(&790_031), "remote grid observer must not see hidden Stop props");
 }

@@ -1990,4 +1990,95 @@ async fn production_from_config_seeds_special_site_globals_and_supports_homefron
     assert!(moved_count >= 4, "expected >=4 moved storms, got {moved_count}");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rehydrated_pirate_guards_stay_navigable_stop_and_probe_sites_stay_grid_local() {
+    let (t0, null_sys) = (1_776_700_000_u64, 30_002_904_u32);
+    let ctx = new_ctx(t0);
+    let h1 = ctx.systems.wake_for_session_arrival_async(null_sys, SessionArrivalWakeReason::LoginInSpace).await.expect("wake");
+    let sub1 = h1.event_tx.subscribe();
+    assert_eq!(ctx.systems.run_content_maintenance_for_active_systems(t0 + 1), Ok(1));
+
+    let (ded_gate_id, dsg_inst_id, can_ids, npc_ids) = crate::services::pve_exploration::read_pve_exploration_reg(&ctx, |reg| {
+        let sites = &reg.sites_by_system[&null_sys];
+        let ded_g = sites.iter().find(|s| s.site_category == "DED").and_then(|s| s.gate_ball_id).expect("DED gate");
+        let dsg_i = sites.iter().find(|s| s.site_category == "Deadspace").and_then(|s| s.expedition_instance_id).expect("DSG inst");
+        let cans: Vec<i64> = sites.iter().flat_map(|s| s.hackable_can_ids.iter().copied()).collect();
+        let npcs: Vec<i64> = sites.iter().filter(|s| s.wormhole_class.is_none()).flat_map(|s| s.active_npc_ball_ids.iter().copied()).collect();
+        (ded_g, dsg_i, cans, npcs)
+    });
+    assert!(!can_ids.is_empty() && !npc_ids.is_empty());
+    let (dsg_gate_ids, dsg_obj_ids): (Vec<i64>, Vec<i64>) = ctx.db.with_snapshot(|snap| {
+        let inst = &snap.dungeon_runtime.instances[&dsg_inst_id];
+        let mut gids: Vec<i64> = inst.entry_gate_ball_id.into_iter().collect();
+        let mut oids = Vec::new();
+        for r in &inst.rooms {
+            if r.spawned {
+                gids.extend(r.gate_links.iter().filter_map(|g| g.spawned.then_some(g.gate_ball_id).flatten()));
+                gids.extend(r.gate_ball_id);
+                oids.extend(r.objects.iter().filter(|o| o.spawned && !o.destroyed && o.ball_id > 0).map(|o| o.ball_id));
+            }
+        }
+        (gids, oids)
+    });
+    wait_ball(&h1, ded_gate_id).await;
+    drop(sub1);
+    assert!(ctx.systems.stop_system(null_sys).await);
+
+    let h2 = ctx.systems.wake_for_session_arrival_async(null_sys, SessionArrivalWakeReason::Jump).await.expect("rewake");
+    assert_eq!(h2.dynamic_ball_count.load(Ordering::Relaxed), 0, "idle Stop site entities keep empty system hibernatable");
+
+    let pirate_npc = npc_ids[0];
+    let prop_ids: Vec<i64> = [ded_gate_id].into_iter().chain(dsg_gate_ids).chain(dsg_obj_ids).chain(can_ids).collect();
+    let remote_obs = 900_777_001_i64;
+    let target_id = 900_777_002_i64;
+    let (all_stop, pirate_nav_ok, remote_sees_hidden) = h2.test_with_ballpark_mut_async(move |bp| {
+        bp.add_ball(test_ship_ball(remote_obs, glam::DVec3::new(5.0e11, 0.0, 0.0), eve_destiny::MovementMode::Stop));
+        let all_ok = prop_ids.iter().chain([pirate_npc].iter()).all(|id| {
+            bp.balls.get(id).is_some_and(|b| b.mode == eve_destiny::MovementMode::Stop) && !bp.is_static_ball(*id)
+        });
+        let npc_ball = &bp.balls[&pirate_npc];
+        assert!(npc_ball.max_velocity > 0.0, "pirate NPC max_velocity must stay > 0");
+        let npc_pos = npc_ball.position;
+        bp.add_ball(test_ship_ball(target_id, npc_pos + glam::DVec3::new(5_000.0, 0.0, 0.0), eve_destiny::MovementMode::Stop));
+        let nav_ok = bp.goto_point(pirate_npc, npc_pos + glam::DVec3::new(10_000.0, 0.0, 0.0)).is_ok()
+            && bp.set_mode(pirate_npc, eve_destiny::MovementMode::Orbit { target_id, range: 5_000.0 }).is_ok();
+        let vis: Vec<i64> = bp.visible_balls_for_observer(remote_obs).into_iter().map(|b| b.id).collect();
+        let leaked = prop_ids.iter().chain([pirate_npc].iter()).any(|id| vis.contains(id));
+        (all_ok, nav_ok, leaked)
+    }).await;
+    assert!(all_stop, "all probe gates, DSG props, hackable cans, and pirate NPCs must use non-static MovementMode::Stop");
+    assert!(pirate_nav_ok, "rehydrated pirate NPC must navigate via goto_point and Orbit without StructureCannotNavigate");
+    assert!(!remote_sees_hidden, "unscanned exploration gates, cans, DSG objects, and NPCs must stay grid-local");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_metaliminal_storm_core_anomaly_does_not_suppress_live_mining_seeding() {
+    let t0 = 1_775_100_000_u64;
+    let ctx = new_ctx(t0);
+    crate::router::startup_seeds::seed_special_site_globals_if_needed(&ctx);
+
+    let storm_core = ctx.db.with_snapshot(|snap| snap.pve_special_sites.roaming_storms[0].strong_core_systems[0]);
+    ctx.db.with_snapshot(|snap| {
+        assert!(snap.cosmic_anomalies.get(&storm_core).is_some_and(|l| l.iter().any(|a| a.anomaly_id.starts_with("DNG-9042-") && a.anomaly_type == "OreAnomaly")));
+        assert!(!snap.asteroids.values().any(|a| a.solar_system_id == storm_core && a.belt_id == 0));
+        assert!(!snap.mining_and_ess_state.phased_asteroid_fields.contains_key(&storm_core));
+    });
+
+    let (_sess, _ship_id, h) = spawn_ship_and_subscribe(&ctx, "storm_miner", 90_777_101, storm_core).await;
+    ctx.set_mechanic_rng_seed(Some(2));
+    assert_eq!(ctx.systems.run_content_maintenance_for_active_systems(t0 + 1), Ok(1));
+
+    let (has_normal_ore_anom, has_ore_or_gas_sig, has_phased, first_ast) = ctx.db.with_snapshot(|snap| (
+        snap.cosmic_anomalies.get(&storm_core).is_some_and(|l| l.iter().any(|a| a.anomaly_type == "OreAnomaly" && !a.anomaly_id.starts_with("DNG-9042-"))),
+        snap.cosmic_signatures.get(&storm_core).is_some_and(|l| l.iter().any(|s| matches!(s.sig_group.as_str(), "OreAnomaly" | "Ore" | "Gas"))),
+        snap.mining_and_ess_state.phased_asteroid_fields.contains_key(&storm_core),
+        snap.asteroids.values().find(|a| a.solar_system_id == storm_core && a.belt_id == 0 && a.quantity > 0).map(|a| a.asteroid_id),
+    ));
+    assert!(has_normal_ore_anom, "storm core system {storm_core} must still seed regular OreAnomaly");
+    assert!(has_ore_or_gas_sig, "storm core system {storm_core} must still seed Ore/Gas signatures");
+    assert!(has_phased, "storm core system {storm_core} must still seed Phased Asteroid Field");
+    let ast_id = first_ast.expect("storm core system must seed mining asteroids");
+    wait_ball(&h, ast_id).await;
+}
+
 

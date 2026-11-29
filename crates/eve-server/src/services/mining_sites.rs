@@ -1038,7 +1038,7 @@ fn plan_and_seed_mining_sites_in_db(
     let already_seeded_ro = db.with_snapshot(|snap| {
         snap.cosmic_anomalies
             .get(&sys_id)
-            .is_some_and(|l| l.iter().any(|a| a.anomaly_type == "OreAnomaly"))
+            .is_some_and(|l| l.iter().any(|a| a.anomaly_type == "OreAnomaly" && !a.anomaly_id.starts_with("DNG-9042-")))
             || snap.cosmic_signatures.get(&sys_id).is_some_and(|l| {
                 l.iter()
                     .any(|s| matches!(s.sig_group.as_str(), "OreAnomaly" | "Ore" | "Gas"))
@@ -1178,7 +1178,7 @@ fn plan_and_seed_mining_sites_in_db(
             let already_seeded = snap
                 .cosmic_anomalies
                 .get(&sys_id)
-                .is_some_and(|l| l.iter().any(|a| a.anomaly_type == "OreAnomaly"))
+                .is_some_and(|l| l.iter().any(|a| a.anomaly_type == "OreAnomaly" && !a.anomaly_id.starts_with("DNG-9042-")))
                 || snap
                     .cosmic_signatures
                     .get(&sys_id)

@@ -23,8 +23,10 @@ fn default_constellation_id() -> u32 {
 }
 
 /// Shared hibernation-blocking predicate (`HP-10`): returns `true` when a ball prevents
-/// LOD 0 hibernation. Excludes static balls and idle stationary ambient NPCs (`category_id == 11`,
-/// `MovementMode::Stop`, ~0 velocity, unscrambled, empty outgoing `target_locks`).
+/// LOD 0 hibernation. Excludes static balls, idle stationary ambient NPCs (`category_id == 11`,
+/// `MovementMode::Stop`, ~0 velocity, unscrambled, empty outgoing `target_locks`), and stationary
+/// non-player grid-local PvE site props (`max_velocity <= 0.0`, `char_id.is_none()`,
+/// `owner_id < 90_000_000`, non-ship/drone/deployable/fighter/wreck).
 pub fn is_hibernation_blocking_ball_components(
     is_static: bool,
     ball: Option<&Ball>,
@@ -38,12 +40,28 @@ pub fn is_hibernation_blocking_ball_components(
     let Some(ball) = ball else {
         return false;
     };
-    let is_idle_stationary_npc = slim_meta.is_some_and(|m| m.category_id == 11)
-        && matches!(ball.mode, MovementMode::Stop)
-        && ball.velocity.length_squared() <= 1e-6
-        && !is_scrambled
-        && !has_target_locks;
-    !is_idle_stationary_npc
+    if !matches!(ball.mode, MovementMode::Stop)
+        || ball.velocity.length_squared() > 1e-6
+        || is_scrambled
+        || has_target_locks
+    {
+        return true;
+    }
+    // Idle stationary ambient NPCs (`category_id == 11`).
+    if slim_meta.is_some_and(|m| m.category_id == 11) {
+        return false;
+    }
+    // Stationary grid-local non-player PvE site props (DED/DSG acceleration gates,
+    // dungeon room props, unowned hackable cans): `max_velocity <= 0.0`, no pilot,
+    // system/NPC-owned (`owner_id < 90_000_000`), never a ship/drone/fighter/deployable/wreck.
+    let is_stationary_site_prop = ball.max_velocity <= 0.0
+        && slim_meta.is_some_and(|m| {
+            m.char_id.is_none()
+                && m.owner_id < 90_000_000
+                && !matches!(m.category_id, 6 | 18 | 22 | 87)
+                && m.group_id != 186
+        });
+    !is_stationary_site_prop
 }
 
 fn capital_ship_catalog_fallback_or_default_db() -> std::sync::Arc<CapitalShipCatalog> {
@@ -364,8 +382,9 @@ impl Ballpark {
 
     /// Returns `true` when `ball_id` prevents LOD 0 solar-system hibernation (`HP-10`).
     ///
-    /// Excludes static geometry and idle stationary ambient NPCs (`category_id == 11`,
-    /// `MovementMode::Stop`, ~0 velocity, not warp-scrambled, empty outgoing `target_locks`).
+    /// Excludes static geometry, idle stationary ambient NPCs (`category_id == 11`,
+    /// `MovementMode::Stop`, ~0 velocity, unscrambled, empty outgoing `target_locks`),
+    /// and stationary non-player grid-local PvE site props (`max_velocity <= 0.0`).
     pub fn is_hibernation_blocking_ball(&self, ball_id: BallId) -> bool {
         is_hibernation_blocking_ball_components(
             self.is_static_ball(ball_id),
