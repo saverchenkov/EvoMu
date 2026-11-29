@@ -299,8 +299,8 @@ async fn test_wormhole_sentries_capital_escalations_cap_drifter_downtime_e2e() {
         ctx.advance_secs(86_400 * 45);
         let skills_rep = rpc_ok(&ctx, &mut cyno_sess, "skillMgr2", "GetSkills", &[]).await;
         assert!(
-            skills_rep.row_count().unwrap_or(0) > 0,
-            "cyno GetSkills must return trained skills: {skills_rep:?}"
+            matches!(&skills_rep, PyRep::Dict(entries) if !entries.is_empty()),
+            "cyno GetSkills must return trained skills Dict: {skills_rep:?}"
         );
     }
 

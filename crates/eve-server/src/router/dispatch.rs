@@ -752,34 +752,12 @@ impl ServerContext {
                     }
                 }
             }
-            if effective_service == "skillMgr2"
-                && matches!(method, "GetSkills")
-                && matches!(&res, Ok(PyRep::Rowset { .. }))
-            {
-                res = res.map(|rep| services::character_skills::skills_rowset_to_dict(self, rep));
-            }
             res = crate::router::client_compat::normalize_macho_rpc_reply_at(
                 &effective_service,
                 method,
                 res,
                 Some(self.now_unix()),
             );
-            if effective_service == "agentMgr"
-                && matches!(method, "GetMessagesForEpicArcMissions")
-            {
-                if let Ok(rep) = res {
-                    let already_cached = matches!(
-                        &rep,
-                        PyRep::Object { type_name, .. }
-                            if type_name == eve_proto::marshal::V24_CACHED_METHOD_CALL_RESULT_CLASS
-                    );
-                    res = Ok(if already_cached {
-                        rep
-                    } else {
-                        self.cache_method_call_result("agentMgr", method, rep, "never", None)
-                    });
-                }
-            }
         }
 
         let after_call_ms = after_call_start.elapsed().as_millis() as u64;

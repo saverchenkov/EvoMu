@@ -657,12 +657,12 @@ async fn track_2g_after_lookup_arms_and_rule3_rejections() {
     sess.solar_system_id = Some(30_000_142);
     sess.ship_id = Some(active_ship_id);
 
-    // 1. skillMgr2.GetSkills returns Rowset normally, Dict for machoNet:26000 or bound calls.
-    let rowset_skills = ctx
+    // 1. skillMgr2.GetSkills returns identical V24 Dict for unbound, machoNet:26000, and bound calls.
+    let unbound_skills = ctx
         .dispatch_rpc(&mut sess, "skillMgr2", None, "GetSkills", &[], &kw, None)
         .await
-        .expect("skillMgr2.GetSkills Rowset");
-    assert!(matches!(rowset_skills, PyRep::Rowset { .. }));
+        .expect("skillMgr2.GetSkills Dict");
+    assert!(matches!(unbound_skills, PyRep::Dict(_)));
 
     let trace_skills = ctx
         .dispatch_rpc(
@@ -694,6 +694,8 @@ async fn track_2g_after_lookup_arms_and_rule3_rejections() {
         .await
         .expect("bound skillMgr2.GetSkills Dict");
     assert!(matches!(bound_skills, PyRep::Dict(_)));
+    assert_eq!(unbound_skills, trace_skills);
+    assert_eq!(unbound_skills, bound_skills);
 
     // 2. beyonce.GetFormations bootstraps unbootstrapped undocked ballpark observer state.
     assert!(active_ship_id > 0, "demo seed character must have an active ship");

@@ -1081,8 +1081,11 @@ pub(crate) mod milestone_logon_browser_lockdown_policy {
         let unproc_after = rpc(&ctx, &mut sess, "notificationMgr", "GetUnprocessed", &[]).await.unwrap();
         assert!(!format!("{unproc_after:?}").contains(&notif_id.to_string()));
 
-        let skills_rows = extract_rowset_lines(&rpc(&ctx, &mut sess, "skillMgr2", "GetSkills", &[]).await.unwrap());
-        assert!(!skills_rows.is_empty());
+        let skills_rep = rpc(&ctx, &mut sess, "skillMgr2", "GetSkills", &[]).await.unwrap();
+        let PyRep::Dict(skills_entries) = skills_rep else {
+            panic!("expected Dict from skillMgr2.GetSkills, got {skills_rep:?}");
+        };
+        assert!(!skills_entries.is_empty());
         let PyRep::Tuple(queue_and_free) = rpc(&ctx, &mut sess, "skillMgr2", "GetSkillQueueAndFreePoints", &[])
             .await
             .unwrap()

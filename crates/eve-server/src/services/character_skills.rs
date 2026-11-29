@@ -451,7 +451,7 @@ pub fn handle(
             });
             Some(Ok(PyRep::Dict(entries)))
         }
-        ("skillMgr2", "GetSkills") => Some(get_skills_rowset(ctx, session)),
+        ("skillMgr2", "GetSkills") => Some(get_skills_dict(ctx, session)),
 
         ("skillMgr2", "GetSkillQueue") => {
             let (_, char_id) = match ServerContext::require_character(session) {
@@ -1345,7 +1345,10 @@ fn get_skills_rowset(
         snap.skills
             .get(&char_id)
             .map(|m| {
-                m.values()
+                let mut skills: Vec<_> = m.values().collect();
+                skills.sort_by_key(|s| s.type_id);
+                skills
+                    .into_iter()
                     .map(|s| {
                         let active_lvl = if clone_grade <= 1 {
                             s.level.min(alpha_skill_cap_for_character(
@@ -1371,7 +1374,7 @@ fn get_skills_rowset(
     ))
 }
 
-pub(crate) fn skills_rowset_to_dict(ctx: &ServerContext, rowset: PyRep) -> PyRep {
+fn skills_rowset_to_dict(ctx: &ServerContext, rowset: PyRep) -> PyRep {
     let PyRep::Rowset { rows, .. } = rowset else {
         return rowset;
     };
@@ -1411,21 +1414,23 @@ pub(crate) fn skills_rowset_to_dict(ctx: &ServerContext, rowset: PyRep) -> PyRep
     PyRep::Dict(entries)
 }
 
+fn get_skills_dict(
+    ctx: &ServerContext,
+    session: &SessionState,
+) -> Result<PyRep, BridgeRpcError> {
+    get_skills_rowset(ctx, session).map(|rep| skills_rowset_to_dict(ctx, rep))
+}
+
 fn dispatch_get_skills<'a>(
     ctx: &'a ServerContext,
     session: &'a mut SessionState,
-    bound_entry: Option<&'a crate::router::BoundObjectEntry>,
+    _bound_entry: Option<&'a crate::router::BoundObjectEntry>,
     _service: &'a str,
     _method: &'a str,
     _args: &'a [PyRep],
     _kwargs: &'a HashMap<String, PyRep>,
 ) -> crate::router::rpc_registry::RpcBoxFuture<'a> {
-    let res = get_skills_rowset(ctx, session);
-    let out = if bound_entry.is_some() {
-        res.map(|rep| skills_rowset_to_dict(ctx, rep))
-    } else {
-        res
-    };
+    let out = get_skills_dict(ctx, session);
     Box::pin(async move { Some(out) })
 }
 

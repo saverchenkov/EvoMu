@@ -608,8 +608,12 @@ async fn epic_arc_messages_cover_all_v24_arcs_and_chapters_for_unstarted_charact
     .unwrap()
     .unwrap();
 
-    let PyRep::Dict(top) = rep else {
-        panic!("GetMessagesForEpicArcMissions must return Dict");
+    let PyRep::Object { type_name: ref env_type, .. } = rep else {
+        panic!("GetMessagesForEpicArcMissions must return CachedMethodCallResult");
+    };
+    assert_eq!(env_type, eve_proto::marshal::V24_CACHED_METHOD_CALL_RESULT_CLASS);
+    let PyRep::Dict(top) = eve_testkit::client_contract::unwrap_envelope(&rep, false) else {
+        panic!("GetMessagesForEpicArcMissions unwrapped payload must be Dict");
     };
     let (_, PyRep::Dict(chapter_titles)) = top
         .iter()
@@ -1034,13 +1038,46 @@ async fn get_my_epic_arc_status_isolates_regular_missions_coalesces_legacy_ids_a
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn epic_arc_messages_return_never_cached_result_over_machonet_26000() {
+async fn epic_arc_messages_return_never_cached_result_regardless_of_caller_trace() {
     let ctx = make_test_context();
     let mut session = char_session(90_000_001, 98_000_001);
     let kw = HashMap::new();
 
-    // Direct/non-V24 dispatch preserves raw Dict for internal callers and IT parity tests.
-    let raw = ctx
+    let assert_never_cached_envelope = |rep: &PyRep| -> PyRep {
+        let PyRep::Object { type_name, args } = rep else {
+            panic!("expected CachedMethodCallResult object wrapper for GetMessagesForEpicArcMissions");
+        };
+        assert_eq!(type_name, eve_proto::marshal::V24_CACHED_METHOD_CALL_RESULT_CLASS);
+        let PyRep::Tuple(items) = args.as_ref() else {
+            panic!("expected 3-tuple args in CachedMethodCallResult");
+        };
+        assert_eq!(items.len(), 3);
+        let PyRep::Dict(entries) = &items[0] else {
+            panic!("expected details Dict in CachedMethodCallResult[0]");
+        };
+        let vc = entries
+            .iter()
+            .find(|(k, _)| k.as_str() == Some("versionCheck"))
+            .map(|(_, v)| v);
+        assert_eq!(
+            vc,
+            Some(&PyRep::Tuple(vec![
+                PyRep::String("never".into()),
+                PyRep::None,
+                PyRep::None,
+            ]))
+        );
+        let PyRep::SubStream(inner) = &items[1] else {
+            panic!("expected SubStream payload in CachedMethodCallResult[1]");
+        };
+        assert!(matches!(inner.as_ref(), PyRep::Dict(_)));
+        inner.as_ref().clone()
+    };
+
+    // Both caller_trace=None and live V24 client (machoNet:26000) receive CachedMethodCallResult
+    // with versionCheck=("never", None, None) so ServiceCallGPCS/objectCaching serves repeated
+    // epicArcController lookups locally instead of 825+ RPCs.
+    let direct = ctx
         .dispatch_rpc(
             &mut session,
             "agentMgr",
@@ -1052,10 +1089,8 @@ async fn epic_arc_messages_return_never_cached_result_over_machonet_26000() {
         )
         .await
         .expect("direct GetMessagesForEpicArcMissions");
-    assert!(matches!(raw, PyRep::Dict(_)));
+    let direct_inner = assert_never_cached_envelope(&direct);
 
-    // Live V24 client (machoNet:26000) receives CachedMethodCallResult with versionCheck=("never", None, None)
-    // so ServiceCallGPCS/objectCaching serves repeated epicArcController lookups locally instead of 825+ RPCs.
     let cached = ctx
         .dispatch_rpc(
             &mut session,
@@ -1068,33 +1103,8 @@ async fn epic_arc_messages_return_never_cached_result_over_machonet_26000() {
         )
         .await
         .expect("machoNet:26000 GetMessagesForEpicArcMissions");
-    let PyRep::Object { type_name, args } = cached else {
-        panic!("expected CachedMethodCallResult object wrapper for GetMessagesForEpicArcMissions");
-    };
-    assert_eq!(type_name, eve_proto::marshal::V24_CACHED_METHOD_CALL_RESULT_CLASS);
-    let PyRep::Tuple(items) = *args else {
-        panic!("expected 3-tuple args in CachedMethodCallResult");
-    };
-    assert_eq!(items.len(), 3);
-    let PyRep::Dict(entries) = &items[0] else {
-        panic!("expected details Dict in CachedMethodCallResult[0]");
-    };
-    let vc = entries
-        .iter()
-        .find(|(k, _)| k.as_str() == Some("versionCheck"))
-        .map(|(_, v)| v);
-    assert_eq!(
-        vc,
-        Some(&PyRep::Tuple(vec![
-            PyRep::String("never".into()),
-            PyRep::None,
-            PyRep::None,
-        ]))
-    );
-    let PyRep::SubStream(inner) = &items[1] else {
-        panic!("expected SubStream payload in CachedMethodCallResult[1]");
-    };
-    assert_eq!(inner.as_ref(), &raw);
+    let cached_inner = assert_never_cached_envelope(&cached);
+    assert_eq!(direct_inner, cached_inner);
 }
 
 #[test]
@@ -1800,6 +1810,125 @@ fn npc_kill_faction_standings_verified_against_real_sqlite_sde() {
             st[&500_027]
         );
     });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_messages_for_epic_arc_missions_emits_identical_v24_cached_envelope_with_and_without_caller_trace() {
+    use eve_testkit::client_contract::{
+        unwrap_envelope, validate_reply_shape_with_metrics, validate_rpc_reply_for_call,
+        ClientContractRatchet,
+    };
+
+    let char_id = 90_000_001_i64;
+    let kw = HashMap::new();
+    let fixed_unix = 1_750_000_000_u64;
+
+    let setup_ctx = |sess_id: u64| {
+        let ctx = make_test_context();
+        ctx.set_clock(Arc::new(eve_db::VirtualServerClock::with_fixed_base(fixed_unix)));
+        ctx.db
+            .acquire_online_lock(1, sess_id, Some(char_id), true, fixed_unix)
+            .unwrap();
+        let mut sess = char_session(char_id, 98_000_001);
+        sess.session_id = sess_id;
+        (ctx, sess)
+    };
+
+    let (ctx_none, mut sess_none) = setup_ctx(78_401);
+    let (ctx_wire, mut sess_wire) = setup_ctx(78_402);
+
+    let rep_none = ctx_none
+        .dispatch_rpc(
+            &mut sess_none,
+            "agentMgr",
+            None,
+            "GetMessagesForEpicArcMissions",
+            &[],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetMessagesForEpicArcMissions caller_trace=None");
+    let rep_wire = ctx_wire
+        .dispatch_rpc(
+            &mut sess_wire,
+            "agentMgr",
+            None,
+            "GetMessagesForEpicArcMissions",
+            &[],
+            &kw,
+            Some("machoNet:26000"),
+        )
+        .await
+        .expect("GetMessagesForEpicArcMissions caller_trace=machoNet:26000");
+
+    assert_eq!(
+        rep_none, rep_wire,
+        "GetMessagesForEpicArcMissions must emit identical V24 CachedMethodCallResult regardless of caller_trace"
+    );
+
+    let PyRep::Object { ref type_name, args: ref env_args } = rep_none else {
+        panic!("expected V24 CachedMethodCallResult object, got {rep_none:?}");
+    };
+    assert_eq!(type_name, eve_proto::marshal::V24_CACHED_METHOD_CALL_RESULT_CLASS);
+    let PyRep::Tuple(ref items) = **env_args else {
+        panic!("expected 3-tuple args in CachedMethodCallResult");
+    };
+    assert_eq!(items.len(), 3);
+    assert_eq!(
+        items[0].dict_get("versionCheck"),
+        Some(&PyRep::Tuple(vec![
+            PyRep::String("never".into()),
+            PyRep::None,
+            PyRep::None,
+        ]))
+    );
+    assert!(matches!(items[1], PyRep::SubStream(_)));
+
+    let PyRep::Dict(top) = unwrap_envelope(&rep_none, false) else {
+        panic!("unwrapped GetMessagesForEpicArcMissions must be Dict");
+    };
+    assert_eq!(top.len(), 3);
+
+    let contracts = ClientContractRatchet::load_default_cached();
+    let outcome = validate_rpc_reply_for_call(
+        None,
+        &contracts.expectations,
+        "agentMgr",
+        "GetMessagesForEpicArcMissions",
+        &[],
+        &rep_none,
+    );
+    assert!(
+        outcome.violations.is_empty(),
+        "GetMessagesForEpicArcMissions contract violations: {:#?}",
+        outcome.violations
+    );
+    assert!(
+        outcome.paths_checked > 0,
+        "GetMessagesForEpicArcMissions validation must be non-vacuous"
+    );
+    assert!(
+        !outcome.had_unexercised_collection_elements,
+        "GetMessagesForEpicArcMissions validation must exercise collection elements"
+    );
+    let msg_shape = contracts.expectations["rpc"]["agentMgr.GetMessagesForEpicArcMissions"]
+        ["reply_shape"]
+        .as_object()
+        .expect("agentMgr.GetMessagesForEpicArcMissions reply_shape");
+    let shape_outcome = validate_reply_shape_with_metrics(
+        None,
+        "agentMgr.GetMessagesForEpicArcMissions",
+        &rep_none,
+        msg_shape,
+    );
+    assert!(
+        shape_outcome.violations.is_empty(),
+        "GetMessagesForEpicArcMissions direct reply_shape violations: {:#?}",
+        shape_outcome.violations
+    );
+    assert!(shape_outcome.paths_checked > 0);
+    assert!(!shape_outcome.had_unexercised_collection_elements);
 }
 
 #[cfg(test)]

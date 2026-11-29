@@ -2483,12 +2483,19 @@ pub(crate) fn handle_get_my_epic_arc_status(
 }
 
 pub(crate) fn handle_get_messages_for_epic_arc_missions(
+    ctx: &ServerContext,
     session: &SessionState,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
     if let Err(e) = ServerContext::require_character(session) {
         return Some(Err(e));
     }
-    Some(Ok(build_epic_arc_messages_rep()))
+    Some(Ok(ctx.cache_method_call_result(
+        "agentMgr",
+        "GetMessagesForEpicArcMissions",
+        build_epic_arc_messages_rep(),
+        "never",
+        None,
+    )))
 }
 
 pub(crate) fn handle_agent_has_epic_missions_for_character(

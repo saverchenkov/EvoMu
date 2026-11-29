@@ -145,12 +145,12 @@ async fn track_2e_dispatch_routes_and_preserves_hooks_and_rejects_unregistered()
     sess.role = ServerContext::ROLE_GM_CANONICAL_MASK;
     let kw = HashMap::new();
 
-    // `skillMgr2.GetSkills` preserves raw Rowset vs `machoNet:26000` Dict conversion hook.
+    // `skillMgr2.GetSkills` emits identical V24 Dict with and without `machoNet:26000` trace.
     let raw_skills = ctx
         .dispatch_rpc(&mut sess, "skillMgr2", None, "GetSkills", &[], &kw, None)
         .await
         .expect("skillMgr2.GetSkills succeeds");
-    assert!(matches!(raw_skills, PyRep::Rowset { .. }));
+    assert!(matches!(raw_skills, PyRep::Dict(_)));
     let dict_skills = ctx
         .dispatch_rpc(
             &mut sess,
@@ -164,6 +164,7 @@ async fn track_2e_dispatch_routes_and_preserves_hooks_and_rejects_unregistered()
         .await
         .expect("skillMgr2.GetSkills with machoNet:26000 trace succeeds");
     assert!(matches!(dict_skills, PyRep::Dict(_)));
+    assert_eq!(raw_skills, dict_skills);
 
     // `charUnboundMgr.SelectCharacterID` fallback + secondary login hooks remain active.
     assert!(ctx

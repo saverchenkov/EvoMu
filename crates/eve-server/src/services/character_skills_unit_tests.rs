@@ -287,10 +287,14 @@ fn skill_queue_save_inject_and_query_handlers_enforce_all_constraints() {
         .unwrap();
     assert!(matches!(all_sk, PyRep::Dict(_)));
 
-    let sk_rows = handle(&ctx, &mut sess, "skillMgr2", "GetSkills", &[], &kw)
+    let sk_dict = handle(&ctx, &mut sess, "skillMgr2", "GetSkills", &[], &kw)
         .unwrap()
         .unwrap();
-    assert!(rowset_len(&sk_rows) > 0);
+    let PyRep::Dict(sk_entries) = sk_dict else {
+        panic!("expected Dict from GetSkills");
+    };
+    assert!(!sk_entries.is_empty());
+    assert!(sk_entries[0].1.dict_get("skillRank").is_some());
 
     let hist = handle(&ctx, &mut sess, "skillMgr2", "GetSkillHistory", &[], &kw)
         .unwrap()
@@ -755,4 +759,131 @@ fn skill_training_multiplier_scales_queue_save_display_catch_up_tick_free_sp_and
         .db
         .with_snapshot(|s| s.skill_queues[&char_id][0].duration_seconds);
     assert!((started_dur - dur2_1x / 100.0).abs() < 1e-2);
+}
+
+#[tokio::test]
+async fn get_skills_emits_identical_v24_dict_with_and_without_caller_trace() {
+    use eve_testkit::client_contract::{
+        validate_reply_shape_with_metrics, validate_rpc_reply_for_call, ClientContractRatchet,
+    };
+
+    let char_id = 90_000_001_i64;
+    let kw = HashMap::new();
+    let fixed_unix = 1_750_000_000_u64;
+
+    let setup_ctx = |sess_id: u64| {
+        let ctx = test_ctx();
+        ctx.set_clock(Arc::new(eve_db::VirtualServerClock::with_fixed_base(fixed_unix)));
+        ctx.db.with_mut_snapshot(|snap| {
+            if let Some(ch) = snap.characters.get_mut(&char_id) {
+                ch.clone_grade = 2;
+            }
+            snap.skill_queues.remove(&char_id);
+            snap.paused_skill_queues.remove(&char_id);
+            let sk_map = snap.skills.entry(char_id).or_default();
+            sk_map.clear();
+            sk_map.insert(
+                3300,
+                TrainedSkillRecord {
+                    type_id: 3300,
+                    level: 4,
+                    skill_points: 45_255.0,
+                },
+            );
+            sk_map.insert(
+                3402,
+                TrainedSkillRecord {
+                    type_id: 3402,
+                    level: 3,
+                    skill_points: 8_000.0,
+                },
+            );
+        });
+        ctx.db
+            .acquire_online_lock(1, sess_id, Some(char_id), true, fixed_unix)
+            .unwrap();
+        let mut sess = char_session(char_id, 60_003_760);
+        sess.session_id = sess_id;
+        (ctx, sess)
+    };
+
+    let (ctx_none, mut sess_none) = setup_ctx(78_301);
+    let (ctx_wire, mut sess_wire) = setup_ctx(78_302);
+
+    let rep_none = ctx_none
+        .dispatch_rpc(&mut sess_none, "skillMgr2", None, "GetSkills", &[], &kw, None)
+        .await
+        .expect("GetSkills caller_trace=None");
+    let rep_wire = ctx_wire
+        .dispatch_rpc(
+            &mut sess_wire,
+            "skillMgr2",
+            None,
+            "GetSkills",
+            &[],
+            &kw,
+            Some("machoNet:26000"),
+        )
+        .await
+        .expect("GetSkills caller_trace=machoNet:26000");
+
+    assert_eq!(
+        rep_none, rep_wire,
+        "skillMgr2.GetSkills must emit identical V24 Dict regardless of caller_trace"
+    );
+
+    let PyRep::Dict(ref entries) = rep_none else {
+        panic!("expected PyRep::Dict from skillMgr2.GetSkills, got {rep_none:?}");
+    };
+    assert_eq!(entries.len(), 2);
+    let gunnery = entries
+        .iter()
+        .find(|(k, _)| k.as_i64() == Some(3300))
+        .map(|(_, v)| v)
+        .expect("seeded skill 3300 present");
+    assert_eq!(gunnery.dict_get("typeID"), Some(&PyRep::Integer(3300)));
+    assert_eq!(gunnery.dict_get("skillLevel"), Some(&PyRep::Integer(4)));
+    assert_eq!(gunnery.dict_get("trainedSkillLevel"), Some(&PyRep::Integer(4)));
+    assert_eq!(gunnery.dict_get("effectiveSkillLevel"), Some(&PyRep::Integer(4)));
+    assert_eq!(gunnery.dict_get("activeSkillLevel"), Some(&PyRep::Integer(4)));
+    assert_eq!(gunnery.dict_get("virtualSkillLevel"), Some(&PyRep::Integer(4)));
+    assert_eq!(gunnery.dict_get("skillPoints"), Some(&PyRep::Real(45_255.0)));
+    assert_eq!(gunnery.dict_get("trainedSkillPoints"), Some(&PyRep::Real(45_255.0)));
+    assert!(gunnery.dict_get("skillRank").and_then(|v| v.as_f64()).is_some());
+
+    let contracts = ClientContractRatchet::load_default_cached();
+    let outcome = validate_rpc_reply_for_call(
+        None,
+        &contracts.expectations,
+        "skillMgr2",
+        "GetSkills",
+        &[],
+        &rep_none,
+    );
+    assert!(
+        outcome.violations.is_empty(),
+        "GetSkills contract violations: {:#?}",
+        outcome.violations
+    );
+    assert!(outcome.paths_checked > 0, "GetSkills validation must be non-vacuous");
+    assert!(
+        !outcome.had_unexercised_collection_elements,
+        "GetSkills validation must exercise collection elements"
+    );
+    let skills_shape = contracts.expectations["rpc"]["skillMgr2.GetSkills"]["reply_shape"]
+        .as_object()
+        .expect("skillMgr2.GetSkills reply_shape");
+    let shape_outcome = validate_reply_shape_with_metrics(
+        None,
+        "skillMgr2.GetSkills",
+        &rep_none,
+        skills_shape,
+    );
+    assert!(
+        shape_outcome.violations.is_empty(),
+        "GetSkills direct reply_shape violations: {:#?}",
+        shape_outcome.violations
+    );
+    assert!(shape_outcome.paths_checked > 0);
+    assert!(!shape_outcome.had_unexercised_collection_elements);
 }

@@ -127,7 +127,7 @@ pub(crate) async fn handle_extended_with_bound(
         }
         ("agentMgr", "GetMyEpicArcStatus") => asa::handle_get_my_epic_arc_status(ctx, session),
         ("agentMgr", "GetMessagesForEpicArcMissions") => {
-            asa::handle_get_messages_for_epic_arc_missions(session)
+            asa::handle_get_messages_for_epic_arc_missions(ctx, session)
         }
         ("epicArcStatus", "AgentHasEpicMissionsForCharacter") => {
             asa::handle_agent_has_epic_missions_for_character(ctx, session, args)
