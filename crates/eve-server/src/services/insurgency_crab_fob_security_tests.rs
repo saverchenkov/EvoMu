@@ -269,6 +269,11 @@ async fn r7_tc_p1_451_observatory_site_despawns_on_boss_kill_with_under_3_fleet(
 
     let solo_cid = 91_451_001_i64;
     let solo_sid = 92_451_001_i64;
+    let _ = ctx
+        .systems
+        .wake_for_gm_command_async(pochven_sys, "test_setup")
+        .await
+        .unwrap();
     spawn_observatory_flashpoint(&ctx, pochven_sys).await.unwrap();
     let obs = get_observatory_site_state(&ctx, pochven_sys).unwrap();
     let site_id = obs.site_id;
@@ -323,6 +328,11 @@ async fn r7_tc_p1_451_observatory_site_despawns_on_boss_kill_with_under_3_fleet(
 async fn r7_tc_p1_452_pirate_fob_loot_container_item_and_combat_payout_filtering() {
     let ctx = ServerContext::new();
     let sys_id = 30_000_142_u32;
+    let _ = ctx
+        .systems
+        .wake_for_gm_command_async(sys_id, "test_setup")
+        .await
+        .unwrap();
     let spawn_res = spawn_pirate_fob(&ctx, sys_id, FACTION_GURISTAS).await.unwrap();
     let fob_id = spawn_res.dict_get("fobID").and_then(|v| v.as_i64()).unwrap();
 

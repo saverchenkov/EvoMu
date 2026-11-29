@@ -258,6 +258,11 @@ async fn observatory_flashpoint_caps_gate_errors_standings_and_payout_caps() {
         "ObservatoryRegionCapReached"
     );
     let sys_id = pochven_systems[0];
+    let _ = ctx
+        .systems
+        .wake_for_gm_command_async(sys_id, "test_setup")
+        .await
+        .unwrap();
     assert!(spawn_observatory_flashpoint(&ctx, sys_id).await.is_ok());
 
     let obs = get_observatory_site_state(&ctx, sys_id).unwrap();

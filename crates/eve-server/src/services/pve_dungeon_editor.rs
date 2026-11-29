@@ -228,29 +228,57 @@ fn materialize_dungeon_if_needed_in_store(
     true
 }
 
+fn find_dungeon_object_in_store_or_sde(
+    sde: &eve_sde::SdeRegistry,
+    store: &DungeonEditorStore,
+    object_id: i64,
+) -> Option<(i64, i64, DungeonRoomObject)> {
+    for (&did, rooms) in &store.rooms_by_dungeon {
+        for r in rooms {
+            if let Some(obj) = r.objects.iter().find(|o| o.object_id == object_id) {
+                return Some((did, r.room_id, obj.clone()));
+            }
+        }
+    }
+    let did = find_unmaterialized_dungeon_for_object(sde, store, object_id)?;
+    let tmpl = u32::try_from(did).ok().and_then(|u| sde.dungeons.get(&u))?;
+    let default_rooms = build_default_rooms_from_sde(sde, tmpl);
+    default_rooms.into_iter().find_map(|r| {
+        let rid = r.room_id;
+        r.objects
+            .into_iter()
+            .find(|o| o.object_id == object_id)
+            .map(|obj| (did, rid, obj))
+    })
+}
+
 fn read_dungeon_object<R>(
     ctx: &ServerContext,
     object_id: i64,
     map: impl FnOnce(&DungeonRoomObject) -> R,
 ) -> Result<R, BridgeRpcError> {
     read_dungeon_editor_store(ctx, |store| {
-        for rooms in store.rooms_by_dungeon.values() {
-            for r in rooms {
-                if let Some(obj) = r.objects.iter().find(|o| o.object_id == object_id) {
-                    return Some(map(obj));
-                }
-            }
-        }
-        let did = find_unmaterialized_dungeon_for_object(&ctx.sde, store, object_id)?;
-        let tmpl = u32::try_from(did).ok().and_then(|u| ctx.sde.dungeons.get(&u))?;
-        let default_rooms = build_default_rooms_from_sde(&ctx.sde, tmpl);
-        default_rooms
-            .iter()
-            .flat_map(|r| r.objects.iter())
-            .find(|o| o.object_id == object_id)
-            .map(map)
+        find_dungeon_object_in_store_or_sde(&ctx.sde, store, object_id)
+            .map(|(_, _, obj)| map(&obj))
     })
     .ok_or_else(|| BridgeRpcError::user_error("ObjectNotFound"))
+}
+
+fn preview_dungeon_object_active_sys(
+    ctx: &ServerContext,
+    char_id: i64,
+    sys_id_opt: Option<SolarSystemId>,
+    object_id: i64,
+) -> Result<Option<SolarSystemId>, BridgeRpcError> {
+    read_dungeon_editor_store(ctx, |store| {
+        let (_, rid, _) = find_dungeon_object_in_store_or_sde(&ctx.sde, store, object_id)
+            .ok_or_else(|| BridgeRpcError::user_error("ObjectNotFound"))?;
+        Ok(store
+            .active_editors
+            .get(&char_id)
+            .filter(|ed| ed.room_id == Some(rid))
+            .and_then(|ed| ed.solar_system_id.or(sys_id_opt)))
+    })
 }
 
 fn mutate_dungeon_object(
@@ -450,13 +478,30 @@ fn room_object_to_pyrep(ctx: &ServerContext, dungeon_id: i64, obj: &DungeonRoomO
     ])
 }
 
+async fn wake_editor_system(
+    ctx: &ServerContext,
+    sys_id: SolarSystemId,
+) -> Result<crate::system_actor::SystemHandle, BridgeRpcError> {
+    ctx.systems
+        .wake_for_gm_command_async(sys_id, "gm_dungeon_editor")
+        .await
+        .map_err(|err| {
+            let msg = err.to_string();
+            BridgeRpcError::with_client_error(
+                "SystemUnavailable",
+                msg.clone(),
+                eve_proto::ClientError::CustomInfo(msg),
+            )
+        })
+}
+
 async fn sync_editor_room_balls(
     ctx: &ServerContext,
     sys_id: SolarSystemId,
     old_balls: &[i64],
     room: &DungeonEditorRoom,
-) -> Vec<i64> {
-    let handle = ctx.systems.get_or_spawn(sys_id);
+) -> Result<Vec<i64>, BridgeRpcError> {
+    let handle = wake_editor_system(ctx, sys_id).await?;
     for &bid in old_balls {
         handle.try_remove_ball(bid);
     }
@@ -471,7 +516,7 @@ async fn sync_editor_room_balls(
         let _ = handle.spawn_ball(ball).await;
         spawned.push(obj.object_id);
     }
-    spawned
+    Ok(spawned)
 }
 
 fn kw_or_arg_i64(args: &[PyRep], kwargs: &HashMap<String, PyRep>, idx: usize, keys: &[&str]) -> Option<i64> {
@@ -571,7 +616,6 @@ pub async fn handle_gm_dungeon_editor_op(
                     .next()
                     .ok_or_else(|| BridgeRpcError::user_error("RoomNotFound"))?
             };
-            let _ = materialize_dungeon_rooms_in_store(ctx, dungeon_id);
             let godmode = kwargs
                 .get("godmode")
                 .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n != 0)))
@@ -583,15 +627,15 @@ pub async fn handle_gm_dungeon_editor_op(
                     .map(|e| e.spawned_ball_ids.clone())
                     .unwrap_or_default()
             });
-            let spawned = sync_editor_room_balls(ctx, sys_id, &old_balls, &room).await;
+            let spawned = sync_editor_room_balls(ctx, sys_id, &old_balls, &room).await?;
             if let Some(ship_id) = session.ship_id {
                 let first_z = room.objects.first().map(|o| o.z).unwrap_or(0.0);
-                let _ = ctx
-                    .systems
-                    .get_or_spawn(sys_id)
+                let handle = wake_editor_system(ctx, sys_id).await?;
+                let _ = handle
                     .set_ball_position(ship_id, DVec3::new(0.0, 0.0, first_z - 2_500.0))
                     .await;
             }
+            let _ = materialize_dungeon_rooms_in_store(ctx, dungeon_id);
             let room_pos = room
                 .objects
                 .first()
@@ -636,7 +680,6 @@ pub async fn handle_gm_dungeon_editor_op(
             let room = resolve_all_mentioned_dungeon_readonly(ctx, dungeon_id)
                 .and_then(|rs| rs.into_iter().find(|r| r.room_id == room_id))
                 .ok_or_else(|| BridgeRpcError::user_error("RoomNotFound"))?;
-            let _ = materialize_dungeon_rooms_in_store(ctx, dungeon_id);
             let old_balls = read_dungeon_editor_store(ctx, |store| {
                 store
                     .active_editors
@@ -644,7 +687,8 @@ pub async fn handle_gm_dungeon_editor_op(
                     .map(|e| e.spawned_ball_ids.clone())
                     .unwrap_or_default()
             });
-            let spawned = sync_editor_room_balls(ctx, sys_id, &old_balls, &room).await;
+            let spawned = sync_editor_room_balls(ctx, sys_id, &old_balls, &room).await?;
+            let _ = materialize_dungeon_rooms_in_store(ctx, dungeon_id);
             let room_pos = room
                 .objects
                 .first()
@@ -698,9 +742,10 @@ pub async fn handle_gm_dungeon_editor_op(
             });
             if let Some(st) = old {
                 if let Some(sys_id) = st.solar_system_id.or(sys_id_opt) {
-                    let handle = ctx.systems.get_or_spawn(sys_id);
-                    for bid in st.spawned_ball_ids {
-                        handle.try_remove_ball(bid);
+                    if let Some(handle) = ctx.systems.get_handle(sys_id) {
+                        for bid in st.spawned_ball_ids {
+                            handle.try_remove_ball(bid);
+                        }
                     }
                 }
             }
@@ -786,9 +831,10 @@ pub async fn handle_gm_dungeon_editor_op(
                 Ok((objs, active_sys))
             })?;
             if let Some(sys_id) = active_sys {
-                let handle = ctx.systems.get_or_spawn(sys_id);
-                for obj in removed_objs {
-                    handle.try_remove_ball(obj.object_id);
+                if let Some(handle) = ctx.systems.get_handle(sys_id) {
+                    for obj in removed_objs {
+                        handle.try_remove_ball(obj.object_id);
+                    }
                 }
             }
             Ok(PyRep::Bool(true))
@@ -850,6 +896,21 @@ pub async fn handle_gm_dungeon_editor_op(
             let quantity = kw_or_arg_i64(args, kwargs, 9, &["quantity"])
                 .filter(|&q| q > 0)
                 .unwrap_or(1);
+            let pre_active_sys = read_dungeon_editor_store(ctx, |store| {
+                if find_room_dungeon_id_in_store(&ctx.sde, store, room_id).is_none() {
+                    return Err(BridgeRpcError::user_error("RoomNotFound"));
+                }
+                Ok(store
+                    .active_editors
+                    .get(&char_id)
+                    .filter(|ed| ed.room_id == Some(room_id))
+                    .and_then(|ed| ed.solar_system_id.or(sys_id_opt)))
+            })?;
+            let pre_handle = if let Some(sys_id) = pre_active_sys {
+                Some(wake_editor_system(ctx, sys_id).await?)
+            } else {
+                None
+            };
             let (dungeon_id, new_obj, active_sys) = try_with_dungeon_editor_store(ctx, |store| {
                 let (dungeon_id, idx) = ensure_room_in_store(&ctx.sde, store, room_id)
                     .ok_or_else(|| BridgeRpcError::user_error("RoomNotFound"))?;
@@ -886,7 +947,10 @@ pub async fn handle_gm_dungeon_editor_op(
             })?;
 
             if let Some(sys_id) = active_sys {
-                let handle = ctx.systems.get_or_spawn(sys_id);
+                let handle = match pre_handle {
+                    Some(h) if pre_active_sys == Some(sys_id) => h,
+                    _ => wake_editor_system(ctx, sys_id).await?,
+                };
                 let mut ball = crate::services::pve_special_sites::make_site_npc_ball(
                     new_obj.object_id,
                     new_obj.type_id,
@@ -909,6 +973,13 @@ pub async fn handle_gm_dungeon_editor_op(
             if !x.is_finite() || !y.is_finite() || !z.is_finite() {
                 return Err(BridgeRpcError::user_error("InvalidCoordinates"));
             }
+            let pre_active_sys =
+                preview_dungeon_object_active_sys(ctx, char_id, sys_id_opt, object_id)?;
+            let pre_handle = if let Some(sys_id) = pre_active_sys {
+                Some(wake_editor_system(ctx, sys_id).await?)
+            } else {
+                None
+            };
             let (did, updated, active_sys) =
                 mutate_dungeon_object(ctx, char_id, sys_id_opt, object_id, |obj| {
                     obj.x = x;
@@ -916,9 +987,11 @@ pub async fn handle_gm_dungeon_editor_op(
                     obj.z = z;
                 })?;
             if let Some(sys_id) = active_sys {
-                let _ = ctx
-                    .systems
-                    .get_or_spawn(sys_id)
+                let handle = match pre_handle {
+                    Some(h) if pre_active_sys == Some(sys_id) => h,
+                    _ => wake_editor_system(ctx, sys_id).await?,
+                };
+                let _ = handle
                     .set_ball_position(object_id, DVec3::new(x, y, z))
                     .await;
             }
@@ -959,12 +1032,22 @@ pub async fn handle_gm_dungeon_editor_op(
             let radius = kw_or_arg_f64(args, kwargs, 1, &["radius"])
                 .filter(|&r| r.is_finite() && r > 0.0)
                 .ok_or_else(|| BridgeRpcError::user_error("InvalidRadius"))?;
+            let pre_active_sys =
+                preview_dungeon_object_active_sys(ctx, char_id, sys_id_opt, object_id)?;
+            let pre_handle = if let Some(sys_id) = pre_active_sys {
+                Some(wake_editor_system(ctx, sys_id).await?)
+            } else {
+                None
+            };
             let (did, updated, active_sys) =
                 mutate_dungeon_object(ctx, char_id, sys_id_opt, object_id, |obj| {
                     obj.radius = radius;
                 })?;
             if let Some(sys_id) = active_sys {
-                let handle = ctx.systems.get_or_spawn(sys_id);
+                let handle = match pre_handle {
+                    Some(h) if pre_active_sys == Some(sys_id) => h,
+                    _ => wake_editor_system(ctx, sys_id).await?,
+                };
                 handle.try_remove_ball(object_id);
                 let mut ball = crate::services::pve_special_sites::make_site_npc_ball(
                     updated.object_id,
@@ -1060,9 +1143,10 @@ pub async fn handle_gm_dungeon_editor_op(
                 Ok((removed, active_sys))
             })?;
             if let Some(sys_id) = active_sys {
-                let handle = ctx.systems.get_or_spawn(sys_id);
-                for oid in removed_ids {
-                    handle.try_remove_ball(oid);
+                if let Some(handle) = ctx.systems.get_handle(sys_id) {
+                    for oid in removed_ids {
+                        handle.try_remove_ball(oid);
+                    }
                 }
             }
             Ok(PyRep::Bool(true))

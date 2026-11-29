@@ -1088,7 +1088,9 @@ pub fn init_homefront_sites(ctx: &ServerContext, reg: &mut PveSpecialSitesRegist
 
 /// Spawns ONLY the outer Homefront beacon (`77149`) and acceleration gate (`17831`) on the warp-in grid.
 pub fn spawn_homefront_outer_entry_sync(ctx: &ServerContext, rec: &HomefrontRuntimeRecord) {
-    let sys_h = ctx.systems.get_or_spawn(rec.solar_system_id);
+    let Some(sys_h) = ctx.systems.get_handle(rec.solar_system_id) else {
+        return;
+    };
     crate::services::pve_homefront_lifecycle::spawn_homefront_outer_entry_into_handle(
         &ctx.systems,
         &sys_h,
@@ -2552,7 +2554,15 @@ pub async fn activate_homefront_acceleration_gate(
         ));
     }
 
-    let sys_h = ctx.systems.get_or_spawn(sys_id);
+    let Some(sys_h) = ctx.systems.get_handle(sys_id) else {
+        return Err(BridgeRpcError::ship_not_in_space(
+            ship_id,
+            Some(char_id),
+            Some(sys_id),
+            "homefront_site",
+            format!("Ship {ship_id} is not present in solar system {sys_id}"),
+        ));
+    };
     let (_, sb) = sys_h
         .get_ball_snapshot(ship_id)
         .await
@@ -2722,7 +2732,15 @@ pub async fn activate_homefront_gate_by_ball_id(
         Some(sid) => sid,
         None => return Some(Err(hf_err("NoActiveShip", "Pilot has no active ship"))),
     };
-    let sys_h = ctx.systems.get_or_spawn(sys_id);
+    let Some(sys_h) = ctx.systems.get_handle(sys_id) else {
+        return Some(Err(BridgeRpcError::ship_not_in_space(
+            ship_id,
+            session.character_id,
+            Some(sys_id),
+            "homefront_site",
+            "Active ship is not in space",
+        )));
+    };
     if sys_h.get_ball_snapshot(ship_id).await.ok().flatten().is_none() {
         return Some(Err(BridgeRpcError::ship_not_in_space(ship_id, session.character_id, Some(sys_id), "homefront_site", "Active ship is not in space")));
     }
@@ -3567,15 +3585,16 @@ pub async fn abyssal_clear_wave(
         emit_payout_notifications(ctx, &emitted);
     }
     if sys_id_out > 0 {
-        let sys_h = ctx.systems.get_or_spawn(sys_id_out);
-        let bubble_id = 1_897_800_000 + instance_id.saturating_mul(100) + 9;
-        if disperse_bubble {
-            let _ = sys_h.remove_warp_bubble(bubble_id).await;
-        }
-        if respawn_bubble {
-            let _ = sys_h
-                .add_warp_bubble(bubble_id, site_pos_out, 150_000.0)
-                .await;
+        if let Some(sys_h) = ctx.systems.get_handle(sys_id_out) {
+            let bubble_id = 1_897_800_000 + instance_id.saturating_mul(100) + 9;
+            if disperse_bubble {
+                let _ = sys_h.remove_warp_bubble(bubble_id).await;
+            }
+            if respawn_bubble {
+                let _ = sys_h
+                    .add_warp_bubble(bubble_id, site_pos_out, 150_000.0)
+                    .await;
+            }
         }
     }
     Ok(state)
@@ -4310,49 +4329,50 @@ fn spawn_next_aar_wave_db_with_despawns(
     let mut despawned_balls = Vec::new();
     let mut spawned_escorts = Vec::new();
     if let Ok(Some((sys_id, pos, esc_tids, esc_ids, prev_balls))) = info {
-        let sys_h = systems.get_or_spawn(sys_id);
-        for pid in &prev_balls {
-            sys_h.try_remove_ball(*pid);
-        }
-        despawned_balls = prev_balls;
-        let bubble_id = 1_897_800_000 + instance_id.saturating_mul(100) + 9;
-        sys_h.try_add_mobile_warp_disruptor(bubble_id, pos, 150_000.0);
-        for (idx, rock_id) in allocated_ids.into_iter().enumerate() {
-            let angle = (idx as f64) * std::f64::consts::TAU
-                / (HOMEFRONT_AAR_ROCKS_PER_WAVE as f64);
-            spawn_asteroid_db_with_record(
-                systems,
-                db,
-                &sys_h,
-                sys_id,
-                rock_id,
-                HOMEFRONT_AAR_MUTANITE_TYPE_ID,
-                HOMEFRONT_AAR_UNITS_PER_ROCK,
-                pos + DVec3::new(angle.cos() * 7_500.0, 0.0, angle.sin() * 7_500.0),
-                120.0,
-            );
-        }
-        for (idx, (eid, etid)) in esc_ids.into_iter().zip(esc_tids).enumerate() {
-            let epos = pos + DVec3::new(3_500.0 + (idx as f64) * 1_200.0, -2_000.0, 0.0);
-            spawn_ball_db_with_claim(
-                systems,
-                &sys_h,
-                sys_id,
-                Ball {
-                    id: eid,
-                    type_id: etid,
-                    position: epos,
-                    velocity: DVec3::ZERO,
-                    max_velocity: 260.0,
-                    inertia: 0.5,
-                    mass: 2_000_000.0,
-                    radius: 120.0,
-                    speed_fraction: 0.0,
-                    mode: MovementMode::Stop,
-                },
-                build_type_combat_state_from_sde(sde, etid),
-            );
-            spawned_escorts.push((sys_id, eid, etid, epos));
+        despawned_balls = prev_balls.clone();
+        if let Some(sys_h) = systems.get_handle(sys_id) {
+            for pid in &prev_balls {
+                sys_h.try_remove_ball(*pid);
+            }
+            let bubble_id = 1_897_800_000 + instance_id.saturating_mul(100) + 9;
+            sys_h.try_add_mobile_warp_disruptor(bubble_id, pos, 150_000.0);
+            for (idx, rock_id) in allocated_ids.into_iter().enumerate() {
+                let angle = (idx as f64) * std::f64::consts::TAU
+                    / (HOMEFRONT_AAR_ROCKS_PER_WAVE as f64);
+                spawn_asteroid_db_with_record(
+                    systems,
+                    db,
+                    &sys_h,
+                    sys_id,
+                    rock_id,
+                    HOMEFRONT_AAR_MUTANITE_TYPE_ID,
+                    HOMEFRONT_AAR_UNITS_PER_ROCK,
+                    pos + DVec3::new(angle.cos() * 7_500.0, 0.0, angle.sin() * 7_500.0),
+                    120.0,
+                );
+            }
+            for (idx, (eid, etid)) in esc_ids.into_iter().zip(esc_tids).enumerate() {
+                let epos = pos + DVec3::new(3_500.0 + (idx as f64) * 1_200.0, -2_000.0, 0.0);
+                spawn_ball_db_with_claim(
+                    systems,
+                    &sys_h,
+                    sys_id,
+                    Ball {
+                        id: eid,
+                        type_id: etid,
+                        position: epos,
+                        velocity: DVec3::ZERO,
+                        max_velocity: 260.0,
+                        inertia: 0.5,
+                        mass: 2_000_000.0,
+                        radius: 120.0,
+                        speed_fraction: 0.0,
+                        mode: MovementMode::Stop,
+                    },
+                    build_type_combat_state_from_sde(sde, etid),
+                );
+                spawned_escorts.push((sys_id, eid, etid, epos));
+            }
         }
     }
     (despawned_balls, spawned_escorts)
@@ -4960,7 +4980,7 @@ pub async fn on_homefront_entity_destroyed_core(
     let Ok(Some(post)) = action_res else {
         return None;
     };
-    let sys_h = systems.get_or_spawn(sys_id);
+    let sys_h_opt = systems.get_handle(sys_id);
     let mut account_changes = Vec::new();
     match post {
         PostKillAction::None => {}
@@ -4969,49 +4989,53 @@ pub async fn on_homefront_entity_destroyed_core(
             hauler_tid,
             hauler_pos,
         } => {
-            spawn_ball_db_with_claim(
-                systems,
-                &sys_h,
-                sys_id,
-                raid_hauler_ball(hauler_id, hauler_tid, hauler_pos),
-                build_type_combat_state_from_sde(sde, hauler_tid),
-            );
+            if let Some(ref sys_h) = sys_h_opt {
+                spawn_ball_db_with_claim(
+                    systems,
+                    sys_h,
+                    sys_id,
+                    raid_hauler_ball(hauler_id, hauler_tid, hauler_pos),
+                    build_type_combat_state_from_sde(sde, hauler_tid),
+                );
+            }
         }
         PostKillAction::DropRaidCrate {
             crate_id,
             crate_pos,
             next_hauler_opt,
         } => {
-            spawn_ball_db_with_claim(
-                systems,
-                &sys_h,
-                sys_id,
-                Ball {
-                    id: crate_id,
-                    type_id: HOMEFRONT_CARGO_CONTAINER_TYPE_ID,
-                    position: crate_pos,
-                    velocity: DVec3::ZERO,
-                    max_velocity: 0.0,
-                    inertia: 1.0,
-                    mass: 2_000.0,
-                    radius: 40.0,
-                    speed_fraction: 0.0,
-                    mode: MovementMode::Stop,
-                },
-                CombatState {
-                    structure_hp: 1_500.0,
-                    max_structure_hp: 1_500.0,
-                    ..CombatState::default()
-                },
-            );
-            if let Some((nh_id, nh_tid, nh_pos)) = next_hauler_opt {
+            if let Some(ref sys_h) = sys_h_opt {
                 spawn_ball_db_with_claim(
                     systems,
-                    &sys_h,
+                    sys_h,
                     sys_id,
-                    raid_hauler_ball(nh_id, nh_tid, nh_pos),
-                    build_type_combat_state_from_sde(sde, nh_tid),
+                    Ball {
+                        id: crate_id,
+                        type_id: HOMEFRONT_CARGO_CONTAINER_TYPE_ID,
+                        position: crate_pos,
+                        velocity: DVec3::ZERO,
+                        max_velocity: 0.0,
+                        inertia: 1.0,
+                        mass: 2_000.0,
+                        radius: 40.0,
+                        speed_fraction: 0.0,
+                        mode: MovementMode::Stop,
+                    },
+                    CombatState {
+                        structure_hp: 1_500.0,
+                        max_structure_hp: 1_500.0,
+                        ..CombatState::default()
+                    },
                 );
+                if let Some((nh_id, nh_tid, nh_pos)) = next_hauler_opt {
+                    spawn_ball_db_with_claim(
+                        systems,
+                        sys_h,
+                        sys_id,
+                        raid_hauler_ball(nh_id, nh_tid, nh_pos),
+                        build_type_combat_state_from_sde(sde, nh_tid),
+                    );
+                }
             }
         }
         PostKillAction::SettleComplete(inst_id) => {
@@ -5032,28 +5056,30 @@ pub async fn on_homefront_entity_destroyed_core(
             let _ = spawn_next_aar_wave_db(systems, db, sde, inst_id, next_w);
         }
         PostKillAction::DropAarCacheWreck(wreck_id, wpos) => {
-            spawn_ball_db_with_claim(
-                systems,
-                &sys_h,
-                sys_id,
-                Ball {
-                    id: wreck_id,
-                    type_id: HOMEFRONT_AAR_CACHE_WRECK_TYPE_ID,
-                    position: wpos,
-                    velocity: DVec3::ZERO,
-                    max_velocity: 0.0,
-                    inertia: 1.0,
-                    mass: 5_000.0,
-                    radius: 50.0,
-                    speed_fraction: 0.0,
-                    mode: MovementMode::Stop,
-                },
-                CombatState {
-                    structure_hp: 1_500.0,
-                    max_structure_hp: 1_500.0,
-                    ..CombatState::default()
-                },
-            );
+            if let Some(ref sys_h) = sys_h_opt {
+                spawn_ball_db_with_claim(
+                    systems,
+                    sys_h,
+                    sys_id,
+                    Ball {
+                        id: wreck_id,
+                        type_id: HOMEFRONT_AAR_CACHE_WRECK_TYPE_ID,
+                        position: wpos,
+                        velocity: DVec3::ZERO,
+                        max_velocity: 0.0,
+                        inertia: 1.0,
+                        mass: 5_000.0,
+                        radius: 50.0,
+                        speed_fraction: 0.0,
+                        mode: MovementMode::Stop,
+                    },
+                    CombatState {
+                        structure_hp: 1_500.0,
+                        max_structure_hp: 1_500.0,
+                        ..CombatState::default()
+                    },
+                );
+            }
         }
     }
     Some(account_changes)
@@ -5156,10 +5182,11 @@ pub async fn on_homefront_ore_mined(
 
     if let Some((inst_id, wnum, bubble_was)) = wave_to_pay {
         if bubble_was {
-            let sys_h = ctx.systems.get_or_spawn(sys_id);
-            let _ = sys_h
-                .remove_warp_bubble(1_897_800_000 + inst_id.saturating_mul(100) + 9)
-                .await;
+            if let Some(sys_h) = ctx.systems.get_handle(sys_id) {
+                let _ = sys_h
+                    .remove_warp_bubble(1_897_800_000 + inst_id.saturating_mul(100) + 9)
+                    .await;
+            }
         }
         pay_aar_wave_live_if_needed(ctx, inst_id, wnum);
     }

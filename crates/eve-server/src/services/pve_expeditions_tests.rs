@@ -264,6 +264,12 @@ async fn escalation_expiry_and_step_advance_despawn_site_npc_balls_and_ignore_cl
     let (ctx, _session) = setup_expedition_ctx(origin_sys, char_id, ship_id);
     let clock = Arc::new(VirtualServerClock::with_fixed_base(1_775_450_000));
     ctx.set_clock(clock.clone());
+    let dest_sys = find_escalation_destination_system(&ctx, origin_sys);
+    let _ = ctx
+        .systems
+        .wake_for_gm_command_async(dest_sys, "test_setup")
+        .await
+        .unwrap();
 
     let entry = create_escalation_expedition(
         &ctx,
@@ -507,6 +513,15 @@ async fn expired_unpruned_escalation_cannot_resurrect_or_drop_final_loot_via_ste
     let (ctx, _session) = setup_expedition_ctx(origin_sys, char_id, ship_id);
     let clock = Arc::new(VirtualServerClock::with_fixed_base(1_775_600_000));
     ctx.set_clock(clock.clone());
+    let mut chain_sys = origin_sys;
+    for _ in 0..8 {
+        chain_sys = find_escalation_destination_system(&ctx, chain_sys);
+        let _ = ctx
+            .systems
+            .wake_for_gm_command_async(chain_sys, "test_setup")
+            .await
+            .unwrap();
+    }
 
     // 1. Intermediate expired-but-unpruned step must NOT resurrect (+86_400s) on advance_expedition_step.
     let entry1 = create_escalation_expedition(
@@ -754,4 +769,42 @@ async fn expired_unpruned_escalation_cannot_resurrect_or_drop_final_loot_via_ste
         .expect("timeless advance")
         .expect("timeless step 2");
     assert_eq!(timeless_adv.step_index, 2);
+}
+
+#[tokio::test]
+async fn spawn_expedition_site_instance_core_persists_site_without_waking_cold_dest() {
+    use crate::system_actor::SystemLifecycleState;
+
+    let origin_sys: SolarSystemId = 30_000_142;
+    let char_id: i64 = 90_041_901;
+    let ship_id: i64 = 1_041_901_001;
+    let (ctx, _session) = setup_expedition_ctx(origin_sys, char_id, ship_id);
+    let dest_sys = find_escalation_destination_system(&ctx, origin_sys);
+    assert_ne!(dest_sys, origin_sys);
+    assert_eq!(ctx.systems.system_lifecycle_state(dest_sys), SystemLifecycleState::Cold);
+
+    let entry = create_escalation_expedition(
+        &ctx,
+        char_id,
+        origin_sys,
+        1420,
+        "Guristas Scout Outpost",
+        [0.0; 3],
+    )
+    .await
+    .expect("create_escalation_expedition on cold destination system");
+    assert_eq!(entry.destination_solar_system_id, dest_sys);
+    assert_eq!(ctx.systems.system_lifecycle_state(dest_sys), SystemLifecycleState::Cold);
+    assert!(ctx.systems.get_handle(dest_sys).is_none());
+
+    let site_id = format!("EXP-{}-{}", entry.instance_id, entry.step_index);
+    crate::services::pve_exploration::read_pve_exploration_reg(&ctx, |reg| {
+        let site = reg
+            .sites_by_system
+            .get(&dest_sys)
+            .and_then(|sites| sites.iter().find(|s| s.site_id == site_id))
+            .expect("EXP site persisted for lazy wake hydration");
+        assert!(!site.npc_guards_spawned);
+        assert!(site.active_npc_ball_ids.is_empty());
+    });
 }

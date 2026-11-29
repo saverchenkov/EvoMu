@@ -781,23 +781,26 @@ pub async fn process_incursion_site_completion_and_payout_core(
     }
 
     if let Some((ms_sys, ms_bid, ms_tid, ms_pos, ms_escorts)) = ms_to_spawn {
-        let ms_handle = systems.get_or_spawn(ms_sys);
-        systems.claim_special_site_ball(ms_sys, ms_bid);
-        let _ = ms_handle
-            .spawn_ball_with_combat(
-                make_site_npc_ball(ms_bid, ms_tid, ms_pos),
-                super::pve_incursion_lifecycle::build_incursion_npc_combat_state(sde, ms_tid),
-            )
-            .await;
-        for (esc_bid, esc_tid, esc_offset) in ms_escorts {
-            systems.claim_special_site_ball(ms_sys, esc_bid);
-            let esc_pos = ms_pos + DVec3::new(esc_offset[0], esc_offset[1], esc_offset[2]);
+        // HQ system `ms_sys` may be Cold when a Vanguard/Assault site completes elsewhere in the
+        // constellation; leave it Cold without pre-claiming balls so wake hydrates cleanly (#1542).
+        if let Some(ms_handle) = systems.get_handle(ms_sys) {
+            systems.claim_special_site_ball(ms_sys, ms_bid);
             let _ = ms_handle
                 .spawn_ball_with_combat(
-                    make_site_npc_ball(esc_bid, esc_tid, esc_pos),
-                    super::pve_incursion_lifecycle::build_incursion_npc_combat_state(sde, esc_tid),
+                    make_site_npc_ball(ms_bid, ms_tid, ms_pos),
+                    super::pve_incursion_lifecycle::build_incursion_npc_combat_state(sde, ms_tid),
                 )
                 .await;
+            for (esc_bid, esc_tid, esc_offset) in ms_escorts {
+                systems.claim_special_site_ball(ms_sys, esc_bid);
+                let esc_pos = ms_pos + DVec3::new(esc_offset[0], esc_offset[1], esc_offset[2]);
+                let _ = ms_handle
+                    .spawn_ball_with_combat(
+                        make_site_npc_ball(esc_bid, esc_tid, esc_pos),
+                        super::pve_incursion_lifecycle::build_incursion_npc_combat_state(sde, esc_tid),
+                    )
+                    .await;
+            }
         }
     }
 

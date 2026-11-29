@@ -678,3 +678,106 @@ async fn incursion_update_lp_log_validates_args_and_avoids_spurious_writes() {
 #[cfg(test)]
 #[path = "pve_incursion_sites_extra_unit_tests.rs"]
 mod pve_incursion_sites_extra_unit_tests;
+
+#[tokio::test]
+async fn incursion_mothership_unlock_leaves_cold_hq_system_cold_without_preclaiming_balls() {
+    use crate::system_actor::SystemLifecycleState;
+
+    let ctx = build_test_ctx();
+    let cid = eligible_incursion_constellations(&ctx)[0].0;
+    let (vg_site, cold_ms_sys, ms_boss_id) = with_pve_special_reg(&ctx, |reg| {
+        reg.initialized = true;
+        seed_incursion_for_constellation(&ctx, reg, cid);
+        let inc = reg.incursions.get_mut(&cid).expect("seeded incursion");
+        inc.influence = 0.03;
+        let vg_sys = inc
+            .sites
+            .iter()
+            .find(|s| s.tier == "Vanguard")
+            .unwrap()
+            .solar_system_id;
+        let cold_ms_sys = inc
+            .solar_system_ids
+            .iter()
+            .copied()
+            .find(|&id| id != vg_sys)
+            .unwrap_or(30_000_144);
+        let vg_site_id = inc
+            .sites
+            .iter()
+            .find(|s| s.tier == "Vanguard")
+            .unwrap()
+            .site_id
+            .clone();
+        let ms_boss_id = {
+            let ms = inc
+                .sites
+                .iter_mut()
+                .find(|s| s.tier == "Mothership")
+                .expect("Mothership site");
+            ms.solar_system_id = cold_ms_sys;
+            ms.boss_npc_ball_id
+        };
+        let vg = inc
+            .sites
+            .iter_mut()
+            .find(|s| s.site_id == vg_site_id)
+            .expect("Vanguard site");
+        for e in &mut vg.escort_spawns {
+            e.destroyed = true;
+        }
+        vg.boss_destroyed = true;
+        let vg_clone = vg.clone();
+        reg.incursion_site_waves
+            .get_mut(&vg_clone.site_id)
+            .unwrap()
+            .current_wave = 3;
+        (vg_clone, cold_ms_sys, ms_boss_id)
+    });
+
+    let fleet_id = 888_i64;
+    let _ship_id = insert_in_space_pilot(
+        &ctx,
+        92_900_001,
+        vg_site.solar_system_id,
+        Some(fleet_id),
+        DVec3::from_array(vg_site.position),
+        0.0,
+    );
+    assert_eq!(
+        ctx.systems.system_lifecycle_state(cold_ms_sys),
+        SystemLifecycleState::Cold
+    );
+    assert!(ctx.systems.get_handle(cold_ms_sys).is_none());
+
+    let unlock_res = process_incursion_site_completion_and_payout_core(
+        &ctx.systems,
+        &ctx.db,
+        &ctx.sde,
+        Some(92_900_001),
+        Some(fleet_id),
+        vg_site.solar_system_id,
+        &vg_site.site_id,
+        Some(&[92_900_001]),
+    )
+    .await
+    .expect("Vanguard completion unlocks Mothership");
+    assert!(unlock_res.mothership_spawned);
+    assert_eq!(
+        ctx.systems.system_lifecycle_state(cold_ms_sys),
+        SystemLifecycleState::Cold,
+        "unlocking Mothership must leave cold HQ solar system Cold"
+    );
+    assert!(ctx.systems.get_handle(cold_ms_sys).is_none());
+
+    let ms_handle = ctx
+        .systems
+        .wake_for_gm_command_async(cold_ms_sys, "test_verify_unclaimed")
+        .await
+        .expect("wake cold HQ system");
+    assert_eq!(ms_handle.get_ball_snapshot(ms_boss_id).await.unwrap(), None);
+    assert!(
+        ms_handle.claim_special_site_ball(ms_boss_id).await.unwrap(),
+        "mothership boss ball must NOT be pre-claimed while HQ system was Cold"
+    );
+}

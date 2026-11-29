@@ -348,14 +348,19 @@ pub async fn spawn_expedition_site_instance_core(
         15_000_000.0,
         30_000_000.0,
     ];
-    let initial_balls = build_wave_npc_balls(sde, db, dest_sys, 1, pos, None);
     let mut spawned_ids = Vec::new();
-    let sys_handle = systems.get_or_spawn(dest_sys);
-    for b in initial_balls {
-        spawned_ids.push(b.id);
-        let cs = crate::services::pve_exploration_seeding::build_type_combat_state_from_sde(sde, b.type_id);
-        let _ = sys_handle.spawn_ball_with_combat(b, cs).await;
+    // Remote expedition destinations may be Cold; persist the site and let system
+    // activation/warp hydrate NPCs later instead of eagerly waking a cold system (#1542).
+    if let Some(sys_handle) = systems.get_handle(dest_sys) {
+        let initial_balls = build_wave_npc_balls(sde, db, dest_sys, 1, pos, None);
+        for b in initial_balls {
+            spawned_ids.push(b.id);
+            let cs = crate::services::pve_exploration_seeding::build_type_combat_state_from_sde(sde, b.type_id);
+            let _ = sys_handle.spawn_ball_with_combat(b, cs).await;
+        }
     }
+
+    let has_guards = !spawned_ids.is_empty();
 
     with_pve_exploration_reg_snap_db(db, db.clock().now_unix_secs(), |reg, snap| {
         let exp_site_inst_id = ExplorationSiteId::new(snap.alloc_entity_id());
@@ -382,7 +387,7 @@ pub async fn spawn_expedition_site_instance_core(
             total_waves: 2,
             active_npc_ball_ids: spawned_ids,
             hackable_can_ids: Vec::new(),
-            npc_guards_spawned: true,
+            npc_guards_spawned: has_guards,
             ghost_timer_started_at: None,
             ghost_detonate_after_sec: 0,
             ghost_detonated: false,

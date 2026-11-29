@@ -571,10 +571,14 @@ async fn observatory_gate_guards_exact_range_boundary_and_world_ark_auto_clear()
     let clock = Arc::new(VirtualServerClock::with_fixed_base(1_776_100_000));
     ctx.set_clock(clock.clone());
 
+    let sys_handle = ctx
+        .systems
+        .wake_for_gm_command_async(sys_id, "test_setup")
+        .await
+        .unwrap();
     spawn_observatory_flashpoint(&ctx, sys_id).await.unwrap();
     let obs = get_observatory_site_state(&ctx, sys_id).unwrap();
     let gate_pos = DVec3::from_array(obs.gate_pos);
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
 
     for sid in [s2, s3] {
         sys_handle
@@ -697,4 +701,47 @@ async fn observatory_gate_guards_exact_range_boundary_and_world_ark_auto_clear()
     clock.advance_secs(14_401);
     step_living_world_fob_and_observatory_spawns(&ctx).await;
     assert!(get_observatory_site_state(&ctx, sys_id).is_some());
+}
+
+#[tokio::test]
+async fn cold_fob_and_observatory_spawns_persist_db_without_waking_systems() {
+    use crate::system_actor::SystemLifecycleState;
+
+    let ctx = ServerContext::with_sde_and_repository(
+        shared_sde(),
+        Arc::new(WorldRepository::new_empty()),
+    );
+
+    let fob_sys: u32 = 30_000_142;
+    assert_eq!(ctx.systems.system_lifecycle_state(fob_sys), SystemLifecycleState::Cold);
+    let fob_res = spawn_pirate_fob(&ctx, fob_sys, FACTION_GURISTAS)
+        .await
+        .expect("spawn_pirate_fob on cold system persists DB state");
+    let fob_id = fob_res.dict_get("fobID").and_then(|v| v.as_i64()).expect("fobID");
+    assert_eq!(ctx.systems.system_lifecycle_state(fob_sys), SystemLifecycleState::Cold);
+    assert!(ctx.systems.get_handle(fob_sys).is_none());
+    ctx.db.with_snapshot(|snap| {
+        assert!(snap.structures.contains_key(&fob_id));
+        assert_eq!(
+            snap.fob_observatory_state.fob_factions.get(&fob_id),
+            Some(&FACTION_GURISTAS)
+        );
+    });
+
+    let obs_sys = ctx
+        .sde
+        .solar_systems
+        .iter()
+        .find(|(_, s)| s.region_id == 10_000_070)
+        .map(|(&id, _)| id)
+        .expect("Pochven solar system in SDE");
+    assert_eq!(ctx.systems.system_lifecycle_state(obs_sys), SystemLifecycleState::Cold);
+    let obs_res = spawn_observatory_flashpoint(&ctx, obs_sys)
+        .await
+        .expect("spawn_observatory_flashpoint on cold system persists DB state");
+    assert!(obs_res.dict_get("siteID").and_then(|v| v.as_i64()).is_some());
+    assert_eq!(ctx.systems.system_lifecycle_state(obs_sys), SystemLifecycleState::Cold);
+    assert!(ctx.systems.get_handle(obs_sys).is_none());
+    let obs = get_observatory_site_state(&ctx, obs_sys).expect("observatory persisted");
+    assert!(!obs.defense_wave_ids.is_empty());
 }

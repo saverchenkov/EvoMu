@@ -161,39 +161,42 @@ pub async fn spawn_pirate_fob(
             .remove(&fob_id);
     });
 
-    let sys = ctx.systems.get_or_spawn(sys_id);
-    let mut fob_ball = make_site_npc_ball(fob_id, fob_type_id, fob_vec);
-    fob_ball.radius = 2_500.0;
-    fob_ball.max_velocity = 0.0;
-    fob_ball.mode = BallMode::Rigid;
-    let mut fob_cs = CombatState::default();
-    fob_cs.shield_hp = 500_000.0;
-    fob_cs.max_shield_hp = 500_000.0;
-    fob_cs.armor_hp = 500_000.0;
-    fob_cs.max_armor_hp = 500_000.0;
-    fob_cs.structure_hp = 500_000.0;
-    fob_cs.max_structure_hp = 500_000.0;
-    let _ = sys.spawn_ball_with_combat(fob_ball, fob_cs).await;
-
-    let raider_type_id = if pirate_faction_id == FACTION_BLOOD_RAIDER {
-        24_000 // Corpatis Bishop
-    } else {
-        16_980 // Pithum Silencer
-    };
     let mut raiding_ids = Vec::with_capacity(3);
-    for idx in 1..=3_i64 {
-        let raider_id = fob_id + idx;
-        let _ = sys
-            .spawn_ball_with_combat(
-                make_site_npc_ball(
-                    raider_id,
-                    raider_type_id,
-                    fob_vec + DVec3::new((idx as f64) * 3_000.0, 0.0, 0.0),
-                ),
-                ctx.build_type_combat_state(raider_type_id),
-            )
-            .await;
-        raiding_ids.push(raider_id);
+    // Persist the FOB structure in DB above; materialize balls immediately only when the system is
+    // already live so cold systems remain Cold until player/cluster wake (#1542).
+    if let Some(sys) = ctx.systems.get_handle(sys_id) {
+        let mut fob_ball = make_site_npc_ball(fob_id, fob_type_id, fob_vec);
+        fob_ball.radius = 2_500.0;
+        fob_ball.max_velocity = 0.0;
+        fob_ball.mode = BallMode::Rigid;
+        let mut fob_cs = CombatState::default();
+        fob_cs.shield_hp = 500_000.0;
+        fob_cs.max_shield_hp = 500_000.0;
+        fob_cs.armor_hp = 500_000.0;
+        fob_cs.max_armor_hp = 500_000.0;
+        fob_cs.structure_hp = 500_000.0;
+        fob_cs.max_structure_hp = 500_000.0;
+        let _ = sys.spawn_ball_with_combat(fob_ball, fob_cs).await;
+
+        let raider_type_id = if pirate_faction_id == FACTION_BLOOD_RAIDER {
+            24_000 // Corpatis Bishop
+        } else {
+            16_980 // Pithum Silencer
+        };
+        for idx in 1..=3_i64 {
+            let raider_id = fob_id + idx;
+            let _ = sys
+                .spawn_ball_with_combat(
+                    make_site_npc_ball(
+                        raider_id,
+                        raider_type_id,
+                        fob_vec + DVec3::new((idx as f64) * 3_000.0, 0.0, 0.0),
+                    ),
+                    ctx.build_type_combat_state(raider_type_id),
+                )
+                .await;
+            raiding_ids.push(raider_id);
+        }
     }
 
     Ok(PyRep::keyval([
@@ -522,26 +525,30 @@ pub async fn spawn_observatory_flashpoint(
     let gate_vec = site_vec + DVec3::new(-250_000.0, 0.0, 0.0);
     let gate_id = site_id + 2;
     let world_ark_id = site_id + 1;
-    let sys = ctx.systems.get_or_spawn(sys_id);
+    // Persist the Observatory state and DungeonRuntimeInstance in DB; materialize space balls only
+    // when the target Pochven system is already live so cold systems remain Cold (#1542).
+    let sys_opt = ctx.systems.get_handle(sys_id);
 
-    let mut gate_ball = make_site_npc_ball(gate_id, 17_831, gate_vec);
-    gate_ball.max_velocity = 0.0;
-    gate_ball.mode = BallMode::Rigid;
-    let _ = sys.spawn_ball(gate_ball).await;
+    if let Some(ref sys) = sys_opt {
+        let mut gate_ball = make_site_npc_ball(gate_id, 17_831, gate_vec);
+        gate_ball.max_velocity = 0.0;
+        gate_ball.mode = BallMode::Rigid;
+        let _ = sys.spawn_ball(gate_ball).await;
 
-    let mut boss_cs = CombatState::default();
-    boss_cs.shield_hp = 200_000.0;
-    boss_cs.max_shield_hp = 200_000.0;
-    boss_cs.armor_hp = 400_000.0;
-    boss_cs.max_armor_hp = 400_000.0;
-    boss_cs.structure_hp = 200_000.0;
-    boss_cs.max_structure_hp = 200_000.0;
-    let _ = sys
-        .spawn_ball_with_combat(
-            make_site_npc_ball(world_ark_id, WORLD_ARK_BOSS_TYPE_ID, site_vec),
-            boss_cs,
-        )
-        .await;
+        let mut boss_cs = CombatState::default();
+        boss_cs.shield_hp = 200_000.0;
+        boss_cs.max_shield_hp = 200_000.0;
+        boss_cs.armor_hp = 400_000.0;
+        boss_cs.max_armor_hp = 400_000.0;
+        boss_cs.structure_hp = 200_000.0;
+        boss_cs.max_structure_hp = 200_000.0;
+        let _ = sys
+            .spawn_ball_with_combat(
+                make_site_npc_ball(world_ark_id, WORLD_ARK_BOSS_TYPE_ID, site_vec),
+                boss_cs,
+            )
+            .await;
+    }
 
     let wave_types = [52_338_u32, 52_184_u32, 52_187_u32];
     let mut defense_wave_ids = Vec::with_capacity(wave_types.len());
@@ -553,18 +560,20 @@ pub async fn spawn_observatory_flashpoint(
         radius: 5_000.0,
         is_container: false,
         loot_items: Vec::new(),
-        spawned: true,
+        spawned: sys_opt.is_some(),
         ..Default::default()
     }];
     for (idx, &wtid) in wave_types.iter().enumerate() {
         let wid = site_id + 10 + (idx as i64);
         let wpos = site_vec + DVec3::new(((idx as f64) + 1.0) * 4_000.0, 1_500.0, 0.0);
-        let _ = sys
-            .spawn_ball_with_combat(
-                make_site_npc_ball(wid, wtid, wpos),
-                ctx.build_type_combat_state(wtid),
-            )
-            .await;
+        if let Some(ref sys) = sys_opt {
+            let _ = sys
+                .spawn_ball_with_combat(
+                    make_site_npc_ball(wid, wtid, wpos),
+                    ctx.build_type_combat_state(wtid),
+                )
+                .await;
+        }
         defense_wave_ids.push(wid);
         room_objects.push(DungeonRuntimeObject {
             ball_id: wid,
@@ -574,7 +583,7 @@ pub async fn spawn_observatory_flashpoint(
             radius: 300.0,
             is_container: false,
             loot_items: Vec::new(),
-            spawned: true,
+            spawned: sys_opt.is_some(),
             ..Default::default()
         });
     }
