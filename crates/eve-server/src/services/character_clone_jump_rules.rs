@@ -219,7 +219,7 @@ pub fn handle_clone_jump(
         if sys_id == 0 {
             return None;
         }
-        let sys_handle = ctx.systems.get_or_spawn(sys_id);
+        let sys_handle = ctx.systems.get_handle(sys_id)?;
         let view = sys_handle.view();
         let b = view.balls.get(&ship_id)?;
         let cloaked = view.is_ball_cloaked(ship_id);

@@ -1553,7 +1553,9 @@ pub fn handle_pi_orbitals(
                         crate::router::notify_registry::OnPILaunchesChange,
                     );
                     if let Some(sys_id) = sys_id_opt {
-                        ctx.systems.get_or_spawn(sys_id).try_remove_ball(launch_id);
+                        if let Some(h) = ctx.systems.get_handle(sys_id) {
+                            h.try_remove_ball(launch_id);
+                        }
                     }
                     Some(Ok(PyRep::Bool(true)))
                 }

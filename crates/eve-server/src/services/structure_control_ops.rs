@@ -210,13 +210,17 @@ async fn engage_structure_control(
                 format!("Must be in solar system {sys_id} to control FLEX structure {structure_id}"),
             ));
         }
-        let sys_handle = ctx.systems.get_or_spawn(sys_id);
-        let struct_ball_radius = sys_handle
-            .get_ball_snapshot(structure_id)
-            .await
-            .ok()
-            .flatten()
-            .map(|(_, b)| b.radius);
+        let sys_handle_opt = ctx.systems.get_handle(sys_id);
+        let struct_ball_radius = if let Some(ref sys_handle) = sys_handle_opt {
+            sys_handle
+                .get_ball_snapshot(structure_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|(_, b)| b.radius)
+        } else {
+            None
+        };
         let (struct_radius, _) = crate::services::space_warp_jump::resolve_physical_radius(
             ctx,
             Some(struct_type_id),
@@ -226,11 +230,15 @@ async fn engage_structure_control(
                 ..Default::default()
             },
         );
-        let (ship_pos, ship_radius) = if let Some((_, sb)) = sys_handle
-            .get_ball_snapshot(ship_id)
-            .await
-            .map_err(|e| err("DestinyQueryFailed", e))?
-        {
+        let live_ship_ball = if let Some(ref sys_handle) = sys_handle_opt {
+            sys_handle
+                .get_ball_snapshot(ship_id)
+                .await
+                .map_err(|e| err("DestinyQueryFailed", e))?
+        } else {
+            None
+        };
+        let (ship_pos, ship_radius) = if let Some((_, sb)) = live_ship_ball {
             let eff = crate::services::space_warp_jump::resolve_ship_ball_for_perimeter(ctx, &sb);
             (eff.position, eff.radius)
         } else if let Some((pos, ship_tid)) = ctx.db.with_snapshot(|snap| {
@@ -396,10 +404,10 @@ fn precheck_saved_in_space_ball(ctx: &ServerContext, explicit_structure_id: Opti
         let saved_prev = ext.previous_ship_by_structure.get(&sid).copied().unwrap_or(0);
         (sys_id > 0 && saved_prev > 0).then_some((sys_id, saved_prev))
     });
-    query.map(|(sys_id, saved_prev)| {
+    query.and_then(|(sys_id, saved_prev)| {
         ctx.systems
-            .get_or_spawn_if_runtime(sys_id)
-            .is_some_and(|h| h.get_ball_position_sync(saved_prev).is_some())
+            .get_handle(sys_id)
+            .map(|h| h.get_ball_position_sync(saved_prev).is_some())
     })
 }
 
@@ -1425,7 +1433,9 @@ pub async fn step_structure_auto_defense(ctx: &ServerContext, sys_id: u32, dt: f
     if dt <= 0.0 {
         return;
     }
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+        return;
+    };
     let Ok(balls) = sys_handle.list_balls().await else {
         return;
     };

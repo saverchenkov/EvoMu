@@ -15,6 +15,21 @@ fn is_ship_bay_flag(flag: u16) -> bool {
 /// the same range `ship.Board` uses for boarding in space.
 const BAY_ACCESS_RANGE_M: f64 = 2_500.0;
 
+async fn resolve_ship_pos_or_zero(
+    ctx: &ServerContext,
+    sys_opt: Option<&crate::system_actor::SystemHandle>,
+    ship_id: i64,
+) -> DVec3 {
+    if let Some(sys) = sys_opt {
+        if let Some((_, b)) = sys.get_ball_snapshot(ship_id).await.ok().flatten() {
+            return b.position;
+        }
+    }
+    ctx.db
+        .with_snapshot(|s| s.item_positions.get(&ship_id).copied().map(DVec3::from_array))
+        .unwrap_or(DVec3::ZERO)
+}
+
 fn err(code: &str, message: impl Into<String>) -> BridgeRpcError {
     BridgeRpcError { code: code.into(), message: message.into(), client_error: None }
 }
@@ -185,22 +200,24 @@ pub(crate) async fn board_stored_ship(
             if has_wpn {
                 return Err(err("CannotStoreShipActiveWeaponsTimer", "UserError: Cannot board or store ships in space while Weapons Timer is active"));
             }
-            let sys = ctx.systems.get_or_spawn(sys_id);
-            if let Ok(Some((_, cb))) = sys.get_ball_snapshot(cur).await {
-                if let eve_destiny::MovementMode::Warp { phase, .. } = cb.mode {
-                    let kind = crate::services::nav_warp_interdiction::warp_phase_kind(phase);
-                    if kind.blocks_warp_restricted_actions() {
-                        return Err(BridgeRpcError::ship_in_warp_for_restricted_phase(
-                            Some(cur),
-                            "BoardShipFromBay",
-                            kind,
-                            "Cannot board stored ship while in warp",
-                        ));
+            let sys_opt = ctx.systems.get_handle(sys_id);
+            if let Some(ref sys) = sys_opt {
+                if let Ok(Some((_, cb))) = sys.get_ball_snapshot(cur).await {
+                    if let eve_destiny::MovementMode::Warp { phase, .. } = cb.mode {
+                        let kind = crate::services::nav_warp_interdiction::warp_phase_kind(phase);
+                        if kind.blocks_warp_restricted_actions() {
+                            return Err(BridgeRpcError::ship_in_warp_for_restricted_phase(
+                                Some(cur),
+                                "BoardShipFromBay",
+                                kind,
+                                "Cannot board stored ship while in warp",
+                            ));
+                        }
                     }
                 }
-            }
-            if sys.is_ball_scrambled(cur).await.unwrap_or(false) {
-                return Err(err("WarpScrambled", "Cannot board stored ship while warp scrambled or inside a warp disruption bubble"));
+                if sys.is_ball_scrambled(cur).await.unwrap_or(false) {
+                    return Err(err("WarpScrambled", "Cannot board stored ship while warp scrambled or inside a warp disruption bubble"));
+                }
             }
             crate::services::pve_ess_reserve_banks::check_ess_intrusion_bubble_restriction(
                 ctx, sys_id, cur, "board ship",
@@ -210,9 +227,17 @@ pub(crate) async fn board_stored_ship(
             crate::services::space_navigation_advanced::check_immobilizing_module_active(
                 ctx, cur, "board ship",
             )?;
-            let cur_pos = sys.get_ball_snapshot(cur).await.ok().flatten().map(|(_, cb)| cb.position)
-                .or_else(|| ctx.db.with_snapshot(|s| s.item_positions.get(&cur).map(|p| DVec3::new(p[0], p[1], p[2]))));
-            let host_snap = sys.get_ball_snapshot(host_id).await.ok().flatten().map(|(_, hb)| (hb.position, hb.radius))
+            let cur_pos = if let Some(ref sys) = sys_opt {
+                sys.get_ball_snapshot(cur).await.ok().flatten().map(|(_, cb)| cb.position)
+            } else {
+                None
+            }
+            .or_else(|| ctx.db.with_snapshot(|s| s.item_positions.get(&cur).map(|p| DVec3::new(p[0], p[1], p[2]))));
+            let host_snap = if let Some(ref sys) = sys_opt {
+                sys.get_ball_snapshot(host_id).await.ok().flatten().map(|(_, hb)| (hb.position, hb.radius))
+            } else {
+                None
+            }
                 .or_else(|| ctx.db.with_snapshot(|s| {
                     let in_space = s.items.get(&host_id).is_some_and(|i| i.location_id == sys_id as i64)
                         || s.structures.get(&host_id).is_some_and(|st| st.solar_system_id == sys_id);
@@ -364,38 +389,39 @@ pub(crate) async fn board_stored_ship(
         ctx.db.with_mut_snapshot(|snap| {
             snap.item_positions.insert(stored_id, [pos.x, pos.y, pos.z]);
         });
-        let sys = ctx.systems.get_or_spawn(sys_id);
-        if let Some(cap) = removed_capsule_id {
-            store_ops::cleanup_ship_leaving_space(ctx, sys_id, &sys, char_id, cap).await;
-            let _ = sys.remove_ball(cap).await;
-        } else if let Some(old_id) = prev_ship_id {
-            if !prev_is_capsule {
-                store_ops::cleanup_ship_leaving_space(ctx, sys_id, &sys, char_id, old_id).await;
-                if let Some(mut meta) = sys.view().slim_meta(old_id).cloned() {
-                    meta.char_id = None;
-                    let _ = sys.change_slim_item(old_id, meta).await;
+        if let Some(sys) = ctx.systems.get_handle(sys_id) {
+            if let Some(cap) = removed_capsule_id {
+                store_ops::cleanup_ship_leaving_space(ctx, sys_id, &sys, char_id, cap).await;
+                let _ = sys.remove_ball(cap).await;
+            } else if let Some(old_id) = prev_ship_id {
+                if !prev_is_capsule {
+                    store_ops::cleanup_ship_leaving_space(ctx, sys_id, &sys, char_id, old_id).await;
+                    if let Some(mut meta) = sys.view().slim_meta(old_id).cloned() {
+                        meta.char_id = None;
+                        let _ = sys.change_slim_item(old_id, meta).await;
+                    }
+                    let slim_ev = eve_destiny::DestinyEvent::OnSlimItemChange { ball_id: old_id };
+                    let _ = sys.emit_destiny_event(stored_id, slim_ev).await;
                 }
-                let slim_ev = eve_destiny::DestinyEvent::OnSlimItemChange { ball_id: old_id };
-                let _ = sys.emit_destiny_event(stored_id, slim_ev).await;
             }
+            let (max_velocity, inertia, mass, radius) =
+                store_ops::compute_ship_ball_kinematics(ctx, char_id, stored_id, stored.type_id);
+            let ball = eve_destiny::Ball {
+                id: stored_id,
+                type_id: stored.type_id,
+                position: pos,
+                velocity: DVec3::ZERO,
+                max_velocity,
+                inertia,
+                mass,
+                radius,
+                speed_fraction: 0.0,
+                mode: eve_destiny::MovementMode::Stop,
+            };
+            let cs = ctx.build_ship_combat_state(char_id, stored_id, stored.type_id);
+            let meta = ctx.build_ship_slim_meta(char_id, stored.type_id);
+            let _ = sys.spawn_ball_with_meta(ball, cs, meta).await;
         }
-        let (max_velocity, inertia, mass, radius) =
-            store_ops::compute_ship_ball_kinematics(ctx, char_id, stored_id, stored.type_id);
-        let ball = eve_destiny::Ball {
-            id: stored_id,
-            type_id: stored.type_id,
-            position: pos,
-            velocity: DVec3::ZERO,
-            max_velocity,
-            inertia,
-            mass,
-            radius,
-            speed_fraction: 0.0,
-            mode: eve_destiny::MovementMode::Stop,
-        };
-        let cs = ctx.build_ship_combat_state(char_id, stored_id, stored.type_id);
-        let meta = ctx.build_ship_slim_meta(char_id, stored.type_id);
-        let _ = sys.spawn_ball_with_meta(ball, cs, meta).await;
     }
     let old_ship = prev_ship_id.unwrap_or(0);
     let _ = ctx.execute_session_transition_sync(
@@ -604,26 +630,28 @@ pub(crate) async fn ship_jettison(
         );
         Ok(jid)
     })?;
-    let sys = ctx.systems.get_or_spawn(sys_id);
-    let ship_pos = sys.get_ball_snapshot(ship_id).await.ok().flatten().map(|(_, b)| b.position).unwrap_or(DVec3::ZERO);
+    let sys_opt = ctx.systems.get_handle(sys_id);
+    let ship_pos = resolve_ship_pos_or_zero(ctx, sys_opt.as_ref(), ship_id).await;
     let jetcan_pos = ship_pos + DVec3::new(500.0, 0.0, 0.0);
     ctx.db.with_mut_snapshot(|snap| {
         snap.item_positions.insert(jetcan_id, [jetcan_pos.x, jetcan_pos.y, jetcan_pos.z]);
     });
     crate::services::combat_crimewatch::register_container_lifetime(ctx, jetcan_id, sys_id, 23, char_id, now_unix, is_crim);
-    let _ = sys.spawn_ball_with_meta(
-        eve_destiny::Ball {
-            id: jetcan_id, type_id: 23, position: jetcan_pos, velocity: DVec3::ZERO,
-            max_velocity: 0.0, inertia: 1.0, mass: 500.0, radius: 15.0,
-            speed_fraction: 0.0, mode: eve_destiny::MovementMode::Stop,
-        },
-        eve_destiny::CombatState::default(),
-        eve_destiny::SlimItemMeta {
-            group_id: 12, category_id: 2, owner_id: char_id, char_id: None,
-            corp_id: session.corporation_id.unwrap_or(-1), alliance_id: session.alliance_id.unwrap_or(-1),
-            security_status: 0.0, is_cloaked: false, ..Default::default()
-        },
-    ).await;
+    if let Some(sys) = sys_opt {
+        let _ = sys.spawn_ball_with_meta(
+            eve_destiny::Ball {
+                id: jetcan_id, type_id: 23, position: jetcan_pos, velocity: DVec3::ZERO,
+                max_velocity: 0.0, inertia: 1.0, mass: 500.0, radius: 15.0,
+                speed_fraction: 0.0, mode: eve_destiny::MovementMode::Stop,
+            },
+            eve_destiny::CombatState::default(),
+            eve_destiny::SlimItemMeta {
+                group_id: 12, category_id: 2, owner_id: char_id, char_id: None,
+                corp_id: session.corporation_id.unwrap_or(-1), alliance_id: session.alliance_id.unwrap_or(-1),
+                security_status: 0.0, is_cloaked: false, ..Default::default()
+            },
+        ).await;
+    }
     Ok(PyRep::Tuple(vec![
         PyRep::List(vec![PyRep::Integer(jetcan_id)]),
         PyRep::List(item_ids.into_iter().map(PyRep::Integer).collect()),
@@ -682,8 +710,8 @@ pub(crate) async fn ship_drop(
     if drop_owner != char_id && (session_corp == 0 || drop_owner != session_corp) {
         return Err(err("UserError", "Cannot drop item with foreign owner"));
     }
-    let sys = ctx.systems.get_or_spawn(sys_id);
-    let ship_pos = sys.get_ball_snapshot(ship_id).await.ok().flatten().map(|(_, b)| b.position).unwrap_or(DVec3::ZERO);
+    let sys_opt = ctx.systems.get_handle(sys_id);
+    let ship_pos = resolve_ship_pos_or_zero(ctx, sys_opt.as_ref(), ship_id).await;
     let mut ctor_map: HashMap<i64, Vec<PyRep>> = HashMap::new();
     if let Ok(comps) = ctx.sde.shipcaster_sde_components() {
         let ctor_ids: Vec<(i64, Option<i32>)> = ctx.db.with_snapshot(|snap| {
@@ -694,13 +722,15 @@ pub(crate) async fn ship_drop(
                 .collect()
         });
         if !ctor_ids.is_empty() {
-            if let Some((_, ship_ball)) = sys.get_ball_snapshot(ship_id).await.ok().flatten() {
-                if matches!(ship_ball.mode, eve_destiny::MovementMode::Warp { .. }) {
-                    return Err(err("CannotLaunchWhileWarping", "Cannot deploy beacon constructor while in warp"));
+            if let Some(ref sys) = sys_opt {
+                if let Some((_, ship_ball)) = sys.get_ball_snapshot(ship_id).await.ok().flatten() {
+                    if matches!(ship_ball.mode, eve_destiny::MovementMode::Warp { .. }) {
+                        return Err(err("CannotLaunchWhileWarping", "Cannot deploy beacon constructor while in warp"));
+                    }
                 }
-            }
-            if sys.get_combat_state(ship_id).await.ok().flatten().is_some_and(|cs| cs.is_cloaked) {
-                return Err(err("CannotLaunchWhileCloaked", "Cannot deploy beacon constructor while cloaked"));
+                if sys.get_combat_state(ship_id).await.ok().flatten().is_some_and(|cs| cs.is_cloaked) {
+                    return Err(err("CannotLaunchWhileCloaked", "Cannot deploy beacon constructor while cloaked"));
+                }
             }
             for (idx, (iid, qty_opt)) in ctor_ids.iter().copied().enumerate() {
                 if qty_opt.is_some_and(|q| q <= 0) {
@@ -836,34 +866,36 @@ pub(crate) async fn ship_drop(
         Ok(dropped_items)
     })?;
     for &(_orig_id, launched_id, tid, spawn_pos) in &dropped_items {
-        let t = ctx.sde.types.get(&tid);
-        let _ = sys
-            .spawn_ball_with_meta(
-                eve_destiny::Ball {
-                    id: launched_id,
-                    type_id: tid,
-                    position: spawn_pos,
-                    velocity: DVec3::ZERO,
-                    max_velocity: 0.0,
-                    inertia: 1.0,
-                    mass: t.map(|t| t.mass.max(100.0)).unwrap_or(10_000.0),
-                    radius: t.map(|t| t.radius.max(10.0)).unwrap_or(30.0),
-                    speed_fraction: 0.0,
-                    mode: eve_destiny::MovementMode::Stop,
-                },
-                eve_destiny::CombatState::default(),
-                eve_destiny::SlimItemMeta {
-                    group_id: t.map(|t| t.group_id).unwrap_or(1246),
-                    category_id: t.map(|t| t.category_id).unwrap_or(22),
-                    owner_id: drop_owner,
-                    char_id: None,
-                    corp_id: session.corporation_id.unwrap_or(-1),
-                    alliance_id: session.alliance_id.unwrap_or(-1),
-                    security_status: 0.0,
-                    is_cloaked: false, ..Default::default()
-                },
-            )
-            .await;
+        if let Some(ref sys) = sys_opt {
+            let t = ctx.sde.types.get(&tid);
+            let _ = sys
+                .spawn_ball_with_meta(
+                    eve_destiny::Ball {
+                        id: launched_id,
+                        type_id: tid,
+                        position: spawn_pos,
+                        velocity: DVec3::ZERO,
+                        max_velocity: 0.0,
+                        inertia: 1.0,
+                        mass: t.map(|t| t.mass.max(100.0)).unwrap_or(10_000.0),
+                        radius: t.map(|t| t.radius.max(10.0)).unwrap_or(30.0),
+                        speed_fraction: 0.0,
+                        mode: eve_destiny::MovementMode::Stop,
+                    },
+                    eve_destiny::CombatState::default(),
+                    eve_destiny::SlimItemMeta {
+                        group_id: t.map(|t| t.group_id).unwrap_or(1246),
+                        category_id: t.map(|t| t.category_id).unwrap_or(22),
+                        owner_id: drop_owner,
+                        char_id: None,
+                        corp_id: session.corporation_id.unwrap_or(-1),
+                        alliance_id: session.alliance_id.unwrap_or(-1),
+                        security_status: 0.0,
+                        is_cloaked: false, ..Default::default()
+                    },
+                )
+                .await;
+        }
         if tid == crate::services::mining_phased_autotarget::TYPE_MOBILE_PHASE_ANCHOR {
             crate::services::mining_phased_autotarget::on_mobile_phase_anchor_deployed(ctx, sys_id, launched_id).await;
         }
@@ -905,10 +937,16 @@ pub(crate) async fn ship_scoop_and_store(
     if item_id <= 0 {
         return Err(err("InvalidArgument", "Valid itemID required for Scoop"));
     }
-    let sys = ctx.systems.get_or_spawn(sys_id);
-    let host_pos = sys.get_ball_snapshot(host_ship_id).await.ok().flatten().map(|(_, b)| b.position);
-    let item_pos = sys.get_ball_snapshot(item_id).await.ok().flatten().map(|(_, b)| b.position);
-    let (Some(hp), Some(ip)) = (host_pos, item_pos) else {
+    let sys_opt = ctx.systems.get_handle(sys_id);
+    let (host_pos, item_pos) = if let Some(ref sys) = sys_opt {
+        (
+            sys.get_ball_snapshot(host_ship_id).await.ok().flatten().map(|(_, b)| b.position),
+            sys.get_ball_snapshot(item_id).await.ok().flatten().map(|(_, b)| b.position),
+        )
+    } else {
+        (None, None)
+    };
+    let (Some(sys), Some(hp), Some(ip)) = (sys_opt, host_pos, item_pos) else {
         return Err(err("ObjectNotInSpace", format!("Item {item_id} or active ship {host_ship_id} is not in space")));
     };
     let dist = hp.distance(ip);

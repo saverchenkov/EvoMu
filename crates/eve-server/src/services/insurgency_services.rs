@@ -1009,20 +1009,21 @@ pub async fn on_insurgency_stronghold_destroyed_with_sde(
         ))
     });
     let (info, res_effects, wreck_id, pos) = destruction_info?;
-    let sys_handle = systems.get_or_spawn(solar_system_id);
-    let wreck_ball = eve_destiny::Ball {
-        id: wreck_id,
-        type_id: PIRATE_STRONGHOLD_WRECK_TYPE,
-        position: glam::DVec3::new(pos[0], pos[1], pos[2]),
-        velocity: glam::DVec3::ZERO,
-        max_velocity: 0.0,
-        inertia: 1.0,
-        mass: 10_000_000.0,
-        radius: 500.0,
-        speed_fraction: 0.0,
-        mode: eve_destiny::MovementMode::Stop,
-    };
-    let _ = sys_handle.spawn_ball(wreck_ball).await;
+    if let Some(sys_handle) = systems.get_handle(solar_system_id) {
+        let wreck_ball = eve_destiny::Ball {
+            id: wreck_id,
+            type_id: PIRATE_STRONGHOLD_WRECK_TYPE,
+            position: glam::DVec3::new(pos[0], pos[1], pos[2]),
+            velocity: glam::DVec3::ZERO,
+            max_velocity: 0.0,
+            inertia: 1.0,
+            mass: 10_000_000.0,
+            radius: 500.0,
+            speed_fraction: 0.0,
+            mode: eve_destiny::MovementMode::Stop,
+        };
+        let _ = sys_handle.spawn_ball(wreck_ball).await;
+    }
     Some((info, res_effects))
 }
 
@@ -1106,7 +1107,9 @@ async fn evaluate_system_fw_complex_tick(
     }
 
     let beacon = glam::DVec3::from_array(beacon_arr);
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+        return false;
+    };
     let mut on_grid: Vec<(Option<i64>, i64, i64, u64)> = Vec::new();
     for (pilot_cid, cand_ship_id, cand_fid) in candidates {
         let Ok(Some((tick, ball))) = sys_handle.get_ball_snapshot(cand_ship_id).await else { continue; };

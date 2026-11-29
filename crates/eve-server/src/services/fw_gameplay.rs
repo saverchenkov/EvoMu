@@ -454,21 +454,20 @@ pub async fn activate_fw_complex_gate_in_space(
     sys_id: u32,
     gate_id: i64,
 ) -> Result<PyRep, BridgeRpcError> {
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
-    let (_, ship_ball) = sys_handle
-        .get_ball_snapshot(ship_id)
-        .await
-        .ok()
-        .flatten()
-        .ok_or_else(|| {
-            BridgeRpcError::ship_not_in_space(
-                ship_id,
-                Some(char_id),
-                Some(sys_id),
-                "fw_complex_gate",
-                format!("Active ship {ship_id} is not spawned in space in system {sys_id}"),
-            )
-        })?;
+    let sys_handle_opt = ctx.systems.get_handle(sys_id);
+    let ship_ball_opt = match sys_handle_opt {
+        Some(ref sys_handle) => sys_handle.get_ball_snapshot(ship_id).await.ok().flatten(),
+        None => None,
+    };
+    let (Some(sys_handle), Some((_, ship_ball))) = (sys_handle_opt, ship_ball_opt) else {
+        return Err(BridgeRpcError::ship_not_in_space(
+            ship_id,
+            Some(char_id),
+            Some(sys_id),
+            "fw_complex_gate",
+            format!("Active ship {ship_id} is not spawned in space in system {sys_id}"),
+        ));
+    };
 
     let (complex_sys, tier, completed, persisted_gate_pos) = ctx
         .db
@@ -861,7 +860,13 @@ pub async fn tick_fw_gameplay(ctx: &ServerContext, now_unix: u64) {
     });
     for (gid, sys_id, tier, occ_fac, occupants) in active_complexes {
         let pocket = pocket_pos_for_complex(gid);
-        let sys_handle = ctx.systems.get_or_spawn(sys_id);
+        let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+            ctx.fw_idle_last_step_unix
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(gid, now_unix);
+            continue;
+        };
         let guard_id = gid + 500_000_000;
         let mut present: Vec<(i64, i64)> = Vec::new();
         for (cid, shid) in occupants {
@@ -980,6 +985,12 @@ pub async fn tick_fw_gameplay(ctx: &ServerContext, now_unix: u64) {
                 false
             }
         });
+        if mem_last.is_some() {
+            ctx.fw_idle_last_step_unix
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&gid);
+        }
         crate::services::notify_emitters_space_dungeons::emit_fw_capture_changed(
             ctx,
             sys_id,
@@ -1090,7 +1101,9 @@ pub async fn tick_fw_gameplay(ctx: &ServerContext, now_unix: u64) {
         }).collect()
     });
     for (sid, sys_id, site_kind, site_fac) in active_supply_sites {
-        let sys_handle = ctx.systems.get_or_spawn(sys_id);
+        let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+            continue;
+        };
         let site_pos = ctx.db.with_snapshot(|s| s.structures.get(&sid).map(|st| DVec3::from_array(st.position)));
         let Some(pos) = site_pos else { continue; };
         let balls = sys_handle.list_balls().await.unwrap_or_default();
@@ -1161,7 +1174,13 @@ pub async fn tick_fw_gameplay(ctx: &ServerContext, now_unix: u64) {
         if !has_pilots {
             continue;
         }
-        let sys_handle = ctx.systems.get_or_spawn(sys_id);
+        let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+            ctx.fw_idle_last_step_unix
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(bf_id, now_unix);
+            continue;
+        };
         let sys_zones = battlefield_zone_centers_for_system(ctx, sys_id);
         let bf_center = DVec3::from_array(sys_zones[1]);
         // Spawn real combat-capable friendly and enemy NPC wave ships at the 3 capture zones.
@@ -1275,6 +1294,12 @@ pub async fn tick_fw_gameplay(ctx: &ServerContext, now_unix: u64) {
                 snap.fw_runtime.battlefield_zones.insert(bf_id, zones);
                 snap.fw_runtime.complex_last_step_unix.insert(bf_id, now_unix);
             });
+            if mem_last.is_some() {
+                ctx.fw_idle_last_step_unix
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&bf_id);
+            }
             continue;
         }
         let (lead_fac, net_held) = if enemy_held > occ_held {
@@ -1348,6 +1373,12 @@ pub async fn tick_fw_gameplay(ctx: &ServerContext, now_unix: u64) {
                 false
             }
         });
+        if mem_last.is_some() {
+            ctx.fw_idle_last_step_unix
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&bf_id);
+        }
         if done_bf {
             let n = winning_pilots.len().max(1);
             let raw_per_pilot_lp = if n <= BATTLEFIELD_MAX_FULL_PAYOUT_PILOTS {
@@ -1468,7 +1499,9 @@ pub async fn on_fw_complex_guard_destroyed(
         ok
     });
     if is_guard {
-        let _ = systems.get_or_spawn(solar_system_id).remove_ball(npc_id).await;
+        if let Some(h) = systems.get_handle(solar_system_id) {
+            let _ = h.remove_ball(npc_id).await;
+        }
     }
 }
 

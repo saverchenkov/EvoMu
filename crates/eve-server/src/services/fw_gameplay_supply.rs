@@ -238,22 +238,23 @@ pub(crate) async fn apply_supply_site_damage(
     })?;
     let (destroyed, s_hp, a_hp, h_hp, pos, att_fac, can_id, dropped_ids) = outcome;
     if destroyed {
-        let sys_handle = ctx.systems.get_or_spawn(sys_id);
-        let _ = sys_handle.remove_ball(structure_id).await;
-        let _ = sys_handle
-            .spawn_ball(Ball {
-                id: can_id,
-                type_id: 23,
-                position: DVec3::from_array(pos),
-                velocity: DVec3::ZERO,
-                max_velocity: 0.0,
-                inertia: 0.0,
-                mass: 2_500.0,
-                radius: 25.0,
-                speed_fraction: 0.0,
-                mode: MovementMode::Rigid,
-            })
-            .await;
+        if let Some(sys_handle) = ctx.systems.get_handle(sys_id) {
+            let _ = sys_handle.remove_ball(structure_id).await;
+            let _ = sys_handle
+                .spawn_ball(Ball {
+                    id: can_id,
+                    type_id: 23,
+                    position: DVec3::from_array(pos),
+                    velocity: DVec3::ZERO,
+                    max_velocity: 0.0,
+                    inertia: 0.0,
+                    mass: 2_500.0,
+                    radius: 25.0,
+                    speed_fraction: 0.0,
+                    mode: MovementMode::Rigid,
+                })
+                .await;
+        }
         let adv_delta = match site_kind.as_str() {
             "SupplyDepot" | "ListeningPost" => 5.0,
             "Propaganda" => 4.0,

@@ -448,3 +448,138 @@ async fn sync_facilities_ambush_ransom_empire_raid_capture_and_moderate_bc_lifec
         assert!(!ops.mining_ambushes.contains_key(&sys_angel));
     });
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_insurgency_ambush_and_raid_ticks_do_not_credit_offline_time_on_wake() {
+    use eve_db::{InventoryFlag, InventoryItemRecord, MiningAmbushInstance, OutpostRaidInstance};
+    use eve_destiny::{Ball, MovementMode};
+    use glam::DVec3;
+
+    let mut ctx = test_ctx();
+    let frig_tid = 941_091_u32;
+    ensure_sde_type(&mut ctx.sde, frig_tid, 25, None);
+    let sys_angel = 30_002_540_u32;
+    let t0 = ctx.now_unix();
+    let pir_char = 95_901_i64;
+    let pir_char_raid = 95_911_i64;
+    let pir_ship_amb = 95_902_i64;
+    let pir_ship_raid = 95_903_i64;
+    let tackler_id = 95_904_i64;
+    let rorq_id = 95_905_i64;
+    let raid_gid = 1_893_100_000 + i64::from(sys_angel) * 10 + OutpostRaidSize::Small.slot_index();
+
+    ctx.db.with_mut_snapshot(|snap| {
+        for (cid, shid) in [(pir_char, pir_ship_amb), (pir_char_raid, pir_ship_raid)] {
+            let mut ch = snap.characters.values().next().cloned().expect("demo char");
+            ch.character_id = cid;
+            ch.solar_system_id = sys_angel;
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.active_ship_id = shid;
+            ch.war_faction_id = Some(FACTION_ANGEL_CARTEL);
+            ch.loyalty_points.clear();
+            snap.characters.insert(cid, ch);
+            snap.items.insert(
+                shid,
+                InventoryItemRecord {
+                    item_id: shid,
+                    type_id: frig_tid,
+                    owner_id: cid,
+                    location_id: i64::from(sys_angel),
+                    flag: InventoryFlag::None,
+                    quantity: 1,
+                    singleton: true,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut ops = load_ops_state(snap);
+        ops.mining_ambushes.insert(
+            sys_angel,
+            MiningAmbushInstance {
+                campaign_id: 81,
+                solar_system_id: sys_angel,
+                pirate_faction_id: FACTION_ANGEL_CARTEL,
+                target_faction_id: 500_003,
+                beacon_id: 95_906,
+                rorqual_ball_id: rorq_id,
+                pirate_tackler_ids: vec![tackler_id],
+                ore_defender_ids: Vec::new(),
+                ransom_elapsed_secs: 0,
+                last_step_unix: t0,
+                resolved: false,
+                rorqual_warping_off_until: None,
+                cooldown_until_unix: 0,
+            },
+        );
+        ops.outpost_raids.insert(
+            raid_gid,
+            OutpostRaidInstance {
+                gate_id: raid_gid,
+                beacon_id: raid_gid + 1_000_000,
+                campaign_id: 81,
+                solar_system_id: sys_angel,
+                pirate_faction_id: FACTION_ANGEL_CARTEL,
+                target_faction_id: 500_003,
+                size: OutpostRaidSize::Small,
+                is_static: false,
+                occupants: vec![(pir_char_raid, pir_ship_raid)],
+                mordus_defender_ball_id: None,
+                pirate_defender_ball_id: None,
+                mordus_defender_cleared: true,
+                pirate_defender_cleared: true,
+                weighted_elapsed_secs: 0.0,
+                last_step_unix: t0,
+                completed_on_cooldown: false,
+                respawn_at_unix: 0,
+            },
+        );
+        save_ops_state(snap, &ops);
+    });
+    assert!(ctx.systems.get_handle(sys_angel).is_none());
+
+    for ts in [t0 + 100, t0 + 3_600] {
+        tick_insurgency_complex_ops(&ctx, ts).await;
+        assert!(ctx.systems.get_handle(sys_angel).is_none());
+    }
+    ctx.db.with_snapshot(|snap| {
+        let ops = load_ops_state(snap);
+        assert_eq!(ops.mining_ambushes[&sys_angel].ransom_elapsed_secs, 0);
+        assert!(!ops.mining_ambushes[&sys_angel].resolved);
+        assert_eq!(ops.outpost_raids[&raid_gid].weighted_elapsed_secs, 0.0);
+        assert!(!ops.outpost_raids[&raid_gid].completed_on_cooldown);
+    });
+
+    let sys_h = ctx.systems.get_or_spawn(sys_angel);
+    let amb_grid = DVec3::new(1_350_000.0, 0.0, -150_000.0);
+    for (bid, pos) in [
+        (tackler_id, amb_grid + DVec3::new(1_000.0, 0.0, 0.0)),
+        (pir_ship_amb, amb_grid + DVec3::new(500.0, 0.0, 0.0)),
+        (pir_ship_raid, OutpostRaidSize::Small.pocket_position()),
+    ] {
+        let _ = sys_h
+            .spawn_ball(Ball {
+                id: bid,
+                type_id: frig_tid,
+                position: pos,
+                velocity: DVec3::ZERO,
+                max_velocity: 300.0,
+                inertia: 1.0,
+                mass: 1_000_000.0,
+                radius: 50.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            })
+            .await;
+    }
+
+    tick_insurgency_complex_ops(&ctx, t0 + 3_601).await;
+    ctx.db.with_snapshot(|snap| {
+        let ops = load_ops_state(snap);
+        assert_eq!(ops.mining_ambushes[&sys_angel].ransom_elapsed_secs, 1);
+        assert!(!ops.mining_ambushes[&sys_angel].resolved);
+        assert!((ops.outpost_raids[&raid_gid].weighted_elapsed_secs - 1.0).abs() < 1e-6);
+        assert!(!ops.outpost_raids[&raid_gid].completed_on_cooldown);
+    });
+}

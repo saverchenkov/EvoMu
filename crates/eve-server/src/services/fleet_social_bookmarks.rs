@@ -216,9 +216,29 @@ pub(super) async fn handle_bookmarks(
                         Err(e) => return Some(Err(e)),
                     }
                 } else {
-                    let sys_handle = ctx.systems.get_or_spawn(sys_id);
-                    if let Ok(Some((_, ball))) = sys_handle.get_ball_snapshot(ent_id).await {
-                        (ball.position.x, ball.position.y, ball.position.z)
+                    let live_pos = if let Some(sys_handle) = ctx.systems.get_handle(sys_id) {
+                        sys_handle
+                            .get_ball_snapshot(ent_id)
+                            .await
+                            .ok()
+                            .flatten()
+                            .map(|(_, ball)| (ball.position.x, ball.position.y, ball.position.z))
+                    } else {
+                        None
+                    };
+                    if let Some(pos) = live_pos {
+                        pos
+                    } else if Some(ent_id) == session.ship_id
+                        && session.station_id.is_none()
+                        && session.structure_id.is_none()
+                    {
+                        return Some(Err(BridgeRpcError::ship_not_in_space(
+                            ent_id,
+                            Some(char_id),
+                            Some(sys_id),
+                            "bookmark_in_space",
+                            "Cannot bookmark in-space position when ship ball is absent",
+                        )));
                     } else if let Some(st) = ctx
                         .sde
                         .solar_systems
@@ -226,6 +246,34 @@ pub(super) async fn handle_bookmarks(
                         .and_then(|s| s.stations.iter().find(|st| st.station_id == ent_id))
                     {
                         (st.position.x, st.position.y, st.position.z)
+                    } else if let Some(st) = ctx
+                        .sde
+                        .stations
+                        .get(&ent_id)
+                        .filter(|st| st.solar_system_id == sys_id)
+                    {
+                        (st.position.x, st.position.y, st.position.z)
+                    } else if let Some(jump) = ctx
+                        .sde
+                        .jumps
+                        .get(&ent_id)
+                        .filter(|j| j.from_solar_system_id == sys_id)
+                    {
+                        (jump.position.x, jump.position.y, jump.position.z)
+                    } else if let Some(c) = ctx
+                        .sde
+                        .celestials_in_system(sys_id)
+                        .into_iter()
+                        .find(|c| c.celestial_id == ent_id)
+                    {
+                        (c.position.x, c.position.y, c.position.z)
+                    } else if let Some(pos) = ctx.db.with_snapshot(|s| {
+                        s.structures
+                            .get(&ent_id)
+                            .filter(|st| st.solar_system_id == sys_id)
+                            .map(|st| (st.position[0], st.position[1], st.position[2]))
+                    }) {
+                        pos
                     } else {
                         (0.0, 0.0, 0.0)
                     }
@@ -246,10 +294,17 @@ pub(super) async fn handle_bookmarks(
                     })
                     .unwrap_or((0.0, 0.0, 0.0))
             } else if let Some(ship_id) = session.ship_id {
-                let handle = ctx.systems.get_or_spawn(sys_id);
-                if let Ok(Some((_, ball))) = handle.get_ball_snapshot(ship_id).await {
-                    (ball.position.x, ball.position.y, ball.position.z)
+                let ball_pos = if let Some(handle) = ctx.systems.get_handle(sys_id) {
+                    handle
+                        .get_ball_snapshot(ship_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|(_, ball)| (ball.position.x, ball.position.y, ball.position.z))
                 } else {
+                    None
+                };
+                let Some(pos) = ball_pos else {
                     return Some(Err(BridgeRpcError::ship_not_in_space(
                         ship_id,
                         Some(char_id),
@@ -257,7 +312,8 @@ pub(super) async fn handle_bookmarks(
                         "bookmark_in_space",
                         "Cannot bookmark in-space position when ship ball is absent",
                     )));
-                }
+                };
+                pos
             } else {
                 (0.0, 0.0, 0.0)
             };

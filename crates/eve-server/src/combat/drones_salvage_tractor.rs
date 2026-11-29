@@ -198,7 +198,7 @@ pub(crate) fn commit_salvaged_wreck_inventory_and_notify(
 #[allow(clippy::too_many_arguments)]
 async fn finalize_salvaged_wreck_ball(
     ctx: &ServerContext,
-    sys_handle: &crate::system_actor::SystemHandle,
+    sys_handle_opt: Option<&crate::system_actor::SystemHandle>,
     sys_id: u32,
     char_id: i64,
     ship_id: i64,
@@ -217,182 +217,189 @@ async fn finalize_salvaged_wreck_ball(
             ctx.now_unix(),
             false,
         );
-        let _ = sys_handle
-            .spawn_ball_with_meta(
-                Ball {
-                    id: can_id,
-                    type_id: 23,
-                    position: DVec3::from_array(wreck_pos),
-                    velocity: DVec3::ZERO,
-                    max_velocity: 0.0,
-                    inertia: 1.0,
-                    mass: 1_000.0,
-                    radius: 20.0,
-                    speed_fraction: 0.0,
-                    mode: MovementMode::Stop,
-                },
-                eve_destiny::CombatState::default(),
-                eve_destiny::SlimItemMeta {
-                    group_id: 12,
-                    category_id: 2,
-                    owner_id: wreck_owner,
-                    char_id: None,
-                    corp_id: -1,
-                    alliance_id: -1,
-                    security_status: 0.0,
-                    is_cloaked: false,
-                    name: ctx.sde.types.get(&23).map(|t| t.name.clone()),
-                    ..Default::default()
-                },
-            )
-            .await;
+        if let Some(sys_handle) = sys_handle_opt {
+            let _ = sys_handle
+                .spawn_ball_with_meta(
+                    Ball {
+                        id: can_id,
+                        type_id: 23,
+                        position: DVec3::from_array(wreck_pos),
+                        velocity: DVec3::ZERO,
+                        max_velocity: 0.0,
+                        inertia: 1.0,
+                        mass: 1_000.0,
+                        radius: 20.0,
+                        speed_fraction: 0.0,
+                        mode: MovementMode::Stop,
+                    },
+                    eve_destiny::CombatState::default(),
+                    eve_destiny::SlimItemMeta {
+                        group_id: 12,
+                        category_id: 2,
+                        owner_id: wreck_owner,
+                        char_id: None,
+                        corp_id: -1,
+                        alliance_id: -1,
+                        security_status: 0.0,
+                        is_cloaked: false,
+                        name: ctx.sde.types.get(&23).map(|t| t.name.clone()),
+                        ..Default::default()
+                    },
+                )
+                .await;
+        }
     }
 
     crate::services::combat_crimewatch::with_mut_combat_runtime(ctx, |rt| {
         rt.container_lifetimes.remove(&wreck_id);
     });
 
-    let view = sys_handle.view();
-    let affected_locks: Vec<(i64, bool)> = view
-        .target_locks
-        .iter()
-        .filter_map(|(&src_id, locks)| {
-            let matching: Vec<bool> = locks
-                .iter()
-                .filter(|l| l.target_id == wreck_id)
-                .map(|l| l.locked)
-                .collect();
-            if matching.is_empty() {
-                None
-            } else {
-                Some((src_id, matching.into_iter().any(|b| b)))
+    let pre_removed_cycle = if let Some(sys_handle) = sys_handle_opt {
+        let view = sys_handle.view();
+        let affected_locks: Vec<(i64, bool)> = view
+            .target_locks
+            .iter()
+            .filter_map(|(&src_id, locks)| {
+                let matching: Vec<bool> = locks
+                    .iter()
+                    .filter(|l| l.target_id == wreck_id)
+                    .map(|l| l.locked)
+                    .collect();
+                if matching.is_empty() {
+                    None
+                } else {
+                    Some((src_id, matching.into_iter().any(|b| b)))
+                }
+            })
+            .collect();
+
+        let pre_removed_cycle = if let Some(module_id) = active_module_id_opt {
+            sys_handle
+                .remove_module_cycle(ship_id, module_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+        } else {
+            false
+        };
+
+        let sibling_candidates: Vec<crate::system_actor::ActiveModuleCycle> = sys_handle
+            .active_cycles_referencing_ball(
+                wreck_id,
+                active_module_id_opt.map(|mid| (ship_id, mid)),
+            );
+        let mut deferred_sibling_cycles = Vec::with_capacity(sibling_candidates.len());
+        for cycle in sibling_candidates {
+            if sys_handle
+                .remove_module_cycle(cycle.ship_id, cycle.module_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                deferred_sibling_cycles.push(cycle);
             }
-        })
-        .collect();
-
-    let pre_removed_cycle = if let Some(module_id) = active_module_id_opt {
-        sys_handle
-            .remove_module_cycle(ship_id, module_id)
-            .await
-            .ok()
-            .flatten()
-            .is_some()
-    } else {
-        false
-    };
-
-    let sibling_candidates: Vec<crate::system_actor::ActiveModuleCycle> = sys_handle
-        .active_cycles_referencing_ball(
-            wreck_id,
-            active_module_id_opt.map(|mid| (ship_id, mid)),
-        );
-    let mut deferred_sibling_cycles = Vec::with_capacity(sibling_candidates.len());
-    for cycle in sibling_candidates {
-        if sys_handle
-            .remove_module_cycle(cycle.ship_id, cycle.module_id)
-            .await
-            .ok()
-            .flatten()
-            .is_some()
-        {
-            deferred_sibling_cycles.push(cycle);
         }
-    }
 
-    let _ = sys_handle.remove_ball(wreck_id).await;
+        let _ = sys_handle.remove_ball(wreck_id).await;
 
-    if !affected_locks.is_empty() {
-        let pilot_ids: Vec<(i64, bool)> = ctx.db.with_snapshot(|s| {
-            affected_locks
-                .iter()
-                .filter_map(|&(src_id, was_locked)| {
-                    let cid = s
-                        .characters
-                        .values()
-                        .find(|c| c.active_ship_id == src_id)
-                        .map(|c| c.character_id)
-                        .or_else(|| {
-                            s.items
-                                .get(&src_id)
-                                .map(|i| i.owner_id)
-                                .filter(|oid| s.characters.contains_key(oid))
-                        })
-                        .filter(|&c| c > 0)?;
-                    Some((cid, was_locked))
-                })
-                .collect()
-        });
-        for (cid, was_locked) in pilot_ids {
-            if was_locked {
-                if let Some(scene) = crate::router::notify_registry::BallparkScene::try_solar_system(sys_id) {
+        if !affected_locks.is_empty() {
+            let pilot_ids: Vec<(i64, bool)> = ctx.db.with_snapshot(|s| {
+                affected_locks
+                    .iter()
+                    .filter_map(|&(src_id, was_locked)| {
+                        let cid = s
+                            .characters
+                            .values()
+                            .find(|c| c.active_ship_id == src_id)
+                            .map(|c| c.character_id)
+                            .or_else(|| {
+                                s.items
+                                    .get(&src_id)
+                                    .map(|i| i.owner_id)
+                                    .filter(|oid| s.characters.contains_key(oid))
+                            })
+                            .filter(|&c| c > 0)?;
+                        Some((cid, was_locked))
+                    })
+                    .collect()
+            });
+            for (cid, was_locked) in pilot_ids {
+                if was_locked {
+                    if let Some(scene) = crate::router::notify_registry::BallparkScene::try_solar_system(sys_id) {
+                        ctx.emit_typed(
+                            crate::router::NotificationTarget::Character(cid),
+                            crate::router::notify_registry::OnTarget {
+                                scene,
+                                arg0: eve_proto::PyRep::Integer(wreck_id),
+                                arg1: eve_proto::PyRep::String("lost".into()),
+                                reason: None,
+                            },
+                        );
+                    }
                     ctx.emit_typed(
                         crate::router::NotificationTarget::Character(cid),
-                        crate::router::notify_registry::OnTarget {
-                            scene,
-                            arg0: eve_proto::PyRep::Integer(wreck_id),
-                            arg1: eve_proto::PyRep::String("lost".into()),
-                            reason: None,
+                        crate::router::notify_registry::OnMultiEvent {
+                            events: vec![eve_proto::PyRep::Tuple(vec![
+                                eve_proto::PyRep::Tuple(vec![
+                                    eve_proto::PyRep::String("OnTarget".into()),
+                                    eve_proto::PyRep::String("lost".into()),
+                                    eve_proto::PyRep::Integer(wreck_id),
+                                    eve_proto::PyRep::String(String::new()),
+                                ]),
+                                eve_proto::PyRep::Integer(0),
+                            ])],
+                        },
+                    );
+                } else {
+                    ctx.emit_typed(
+                        crate::router::NotificationTarget::Character(cid),
+                        crate::router::notify_registry::FailLockTarget {
+                            target_id: wreck_id,
                         },
                     );
                 }
-                ctx.emit_typed(
-                    crate::router::NotificationTarget::Character(cid),
-                    crate::router::notify_registry::OnMultiEvent {
-                        events: vec![eve_proto::PyRep::Tuple(vec![
-                            eve_proto::PyRep::Tuple(vec![
-                                eve_proto::PyRep::String("OnTarget".into()),
-                                eve_proto::PyRep::String("lost".into()),
-                                eve_proto::PyRep::Integer(wreck_id),
-                                eve_proto::PyRep::String(String::new()),
-                            ]),
-                            eve_proto::PyRep::Integer(0),
-                        ])],
-                    },
-                );
-            } else {
-                ctx.emit_typed(
-                    crate::router::NotificationTarget::Character(cid),
-                    crate::router::notify_registry::FailLockTarget {
-                        target_id: wreck_id,
-                    },
-                );
             }
         }
-    }
 
-    let _ = sys_handle.flush_peer_observer_updates(None).await;
-    if !deferred_sibling_cycles.is_empty() {
-        tokio::task::yield_now().await;
-        let deact_hook = sys_handle
-            .module_deactivation_hook
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(hook) = deact_hook {
-            for cycle in &deferred_sibling_cycles {
-                let owner_char_id = cycle
-                    .owner_char_id
-                    .or_else(|| view.ball_slim_meta.get(&cycle.ship_id).and_then(|m| m.char_id))
-                    .or_else(|| {
-                        ctx.db.with_snapshot(|s| {
-                            s.characters
-                                .values()
-                                .find(|c| c.active_ship_id == cycle.ship_id)
-                                .map(|c| c.character_id)
-                                .or_else(|| s.items.get(&cycle.ship_id).map(|it| it.owner_id))
+        let _ = sys_handle.flush_peer_observer_updates(None).await;
+        if !deferred_sibling_cycles.is_empty() {
+            tokio::task::yield_now().await;
+            let deact_hook = sys_handle
+                .module_deactivation_hook
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(hook) = deact_hook {
+                for cycle in &deferred_sibling_cycles {
+                    let owner_char_id = cycle
+                        .owner_char_id
+                        .or_else(|| view.ball_slim_meta.get(&cycle.ship_id).and_then(|m| m.char_id))
+                        .or_else(|| {
+                            ctx.db.with_snapshot(|s| {
+                                s.characters
+                                    .values()
+                                    .find(|c| c.active_ship_id == cycle.ship_id)
+                                    .map(|c| c.character_id)
+                                    .or_else(|| s.items.get(&cycle.ship_id).map(|it| it.owner_id))
+                            })
                         })
-                    })
-                    .or_else(|| {
-                        view.ball_slim_meta
-                            .get(&cycle.ship_id)
-                            .and_then(|m| (m.owner_id > 0).then_some(m.owner_id))
-                    });
-                if let Some(cid) = owner_char_id {
-                    hook(sys_id, cid, cycle);
+                        .or_else(|| {
+                            view.ball_slim_meta
+                                .get(&cycle.ship_id)
+                                .and_then(|m| (m.owner_id > 0).then_some(m.owner_id))
+                        });
+                    if let Some(cid) = owner_char_id {
+                        hook(sys_id, cid, cycle);
+                    }
                 }
             }
         }
-    }
+        pre_removed_cycle
+    } else {
+        false
+    };
     record_wreck_salvage_progression(ctx, sys_id, char_id);
     pre_removed_cycle
 }
@@ -410,7 +417,9 @@ pub async fn attempt_salvage_wreck(
     salvager_access_bonus: f64,
     roll_u: f64,
 ) -> Result<SalvageOutcome, String> {
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+        return Err(format!("Ship {ship_id} not found in space"));
+    };
 
     // Verify distance between ship and wreck is within salvager range (5,000 m)
     let ship_ball = sys_handle
@@ -517,7 +526,7 @@ pub async fn attempt_salvage_wreck(
 
         let _ = finalize_salvaged_wreck_ball(
             ctx,
-            &sys_handle,
+            Some(&sys_handle),
             sys_id,
             char_id,
             ship_id,
@@ -571,8 +580,16 @@ pub async fn validate_wreck_salvage_target(
     salvager_type_id_opt: Option<u32>,
 ) -> Result<(u32, Option<Ball>), eve_proto::BridgeRpcError> {
     use eve_proto::BridgeRpcError;
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
-    let wreck_ball_opt = sys_handle.get_ball_snapshot(wreck_id).await.ok().flatten().map(|(_, b)| b);
+    let sys_handle_opt = ctx.systems.get_handle(sys_id);
+    let wreck_ball_opt = if let Some(ref h) = sys_handle_opt {
+        h.get_ball_snapshot(wreck_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|(_, b)| b)
+    } else {
+        None
+    };
     let (wreck_type_id, loot_volume) = ctx.db.with_snapshot(|snap| {
         let Some(it) = snap.items.get(&wreck_id) else {
             return Err(target_not_in_space_error(format!(
@@ -643,40 +660,42 @@ pub async fn validate_wreck_salvage_target(
     }
 
     if let Some(salvager_tid) = salvager_type_id_opt {
-        if let (Some((_, sb)), Some(ref wb)) = (
-            sys_handle.get_ball_snapshot(ship_id).await.ok().flatten(),
-            &wreck_ball_opt,
-        ) {
-            let eval_mod_range = ctx
-                .get_or_rebuild_ship_fitting(char_id, ship_id)
-                .ok()
-                .and_then(|fit| {
-                    fit.evaluated_modules
-                        .values()
-                        .filter(|ms| ms.type_id == salvager_tid)
-                        .map(|ms| ms.get_attribute(54, &ctx.sde))
-                        .fold(None, |acc: Option<f64>, r| Some(acc.map_or(r, |a| a.max(r))))
-                })
-                .filter(|&v| v > 0.0);
-            let max_mod_range = eval_mod_range
-                .or_else(|| {
-                    ctx.sde
-                        .types
-                        .get(&salvager_tid)
-                        .and_then(|t| t.default_attributes.get(&54).copied())
-                })
-                .unwrap_or(6_000.0)
-                .max(6_000.0);
-            let dist = (sb.position.distance(wb.position) - sb.radius - wb.radius).max(0.0);
-            if dist > max_mod_range {
-                return Err(eve_proto::BridgeRpcError::target_out_of_range(
-                    crate::services::inventory_fitting::resolve_target_display_name(ctx, wreck_id),
-                    salvager_tid as i64,
-                    dist,
-                    format!(
-                        "Wreck {wreck_id} is {dist:.1} m away (exceeds salvager module range {max_mod_range:.1} m)"
-                    ),
-                ));
+        if let Some(ref sys_handle) = sys_handle_opt {
+            if let (Some((_, sb)), Some(ref wb)) = (
+                sys_handle.get_ball_snapshot(ship_id).await.ok().flatten(),
+                &wreck_ball_opt,
+            ) {
+                let eval_mod_range = ctx
+                    .get_or_rebuild_ship_fitting(char_id, ship_id)
+                    .ok()
+                    .and_then(|fit| {
+                        fit.evaluated_modules
+                            .values()
+                            .filter(|ms| ms.type_id == salvager_tid)
+                            .map(|ms| ms.get_attribute(54, &ctx.sde))
+                            .fold(None, |acc: Option<f64>, r| Some(acc.map_or(r, |a| a.max(r))))
+                    })
+                    .filter(|&v| v > 0.0);
+                let max_mod_range = eval_mod_range
+                    .or_else(|| {
+                        ctx.sde
+                            .types
+                            .get(&salvager_tid)
+                            .and_then(|t| t.default_attributes.get(&54).copied())
+                    })
+                    .unwrap_or(6_000.0)
+                    .max(6_000.0);
+                let dist = (sb.position.distance(wb.position) - sb.radius - wb.radius).max(0.0);
+                if dist > max_mod_range {
+                    return Err(eve_proto::BridgeRpcError::target_out_of_range(
+                        crate::services::inventory_fitting::resolve_target_display_name(ctx, wreck_id),
+                        salvager_tid as i64,
+                        dist,
+                        format!(
+                            "Wreck {wreck_id} is {dist:.1} m away (exceeds salvager module range {max_mod_range:.1} m)"
+                        ),
+                    ));
+                }
             }
         }
     } else {
@@ -685,19 +704,21 @@ pub async fn validate_wreck_salvage_target(
                 "Target wreck {wreck_id} is not in space in solar system {sys_id}"
             )));
         };
-        if let Some((_, sb)) = sys_handle.get_ball_snapshot(ship_id).await.ok().flatten() {
-            let max_drone_range =
-                crate::services::combat_crimewatch::compute_drone_control_range(ctx, char_id, ship_id).max(60_000.0);
-            let dist = sb.position.distance(wb.position);
-            if dist > max_drone_range {
-                return Err(eve_proto::BridgeRpcError::target_out_of_range(
-                    crate::services::inventory_fitting::resolve_target_display_name(ctx, wreck_id),
-                    0,
-                    dist,
-                    format!(
-                        "Wreck {wreck_id} is {dist:.1} m away (exceeds salvage drone range {max_drone_range:.1} m)"
-                    ),
-                ));
+        if let Some(ref sys_handle) = sys_handle_opt {
+            if let Some((_, sb)) = sys_handle.get_ball_snapshot(ship_id).await.ok().flatten() {
+                let max_drone_range =
+                    crate::services::combat_crimewatch::compute_drone_control_range(ctx, char_id, ship_id).max(60_000.0);
+                let dist = sb.position.distance(wb.position);
+                if dist > max_drone_range {
+                    return Err(eve_proto::BridgeRpcError::target_out_of_range(
+                        crate::services::inventory_fitting::resolve_target_display_name(ctx, wreck_id),
+                        0,
+                        dist,
+                        format!(
+                            "Wreck {wreck_id} is {dist:.1} m away (exceeds salvage drone range {max_drone_range:.1} m)"
+                        ),
+                    ));
+                }
             }
         }
     }
@@ -740,7 +761,7 @@ pub(crate) async fn execute_wreck_salvage_cycle_for_module(
     active_module_id_opt: Option<i64>,
 ) -> Result<(eve_proto::PyRep, bool), eve_proto::BridgeRpcError> {
     use eve_proto::PyRep;
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let sys_handle_opt = ctx.systems.get_handle(sys_id);
     let (wreck_type_id, wreck_ball_opt) = validate_wreck_salvage_target(
         ctx,
         sys_id,
@@ -952,7 +973,7 @@ pub(crate) async fn execute_wreck_salvage_cycle_for_module(
 
     let cycle_pre_removed = finalize_salvaged_wreck_ball(
         ctx,
-        &sys_handle,
+        sys_handle_opt.as_ref(),
         sys_id,
         char_id,
         ship_id,
@@ -1027,7 +1048,7 @@ pub async fn execute_wreck_salvage_cycle_scheduled(
     salvager_type_id_opt: Option<u32>,
     schedule_repeat_on_fail: bool,
 ) -> Result<eve_proto::PyRep, eve_proto::BridgeRpcError> {
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let sys_handle_opt = ctx.systems.get_handle(sys_id);
     let mod_type_id = salvager_type_id_opt.unwrap_or(32787);
     let mod_sde = ctx.sde.types.get(&mod_type_id);
     let eval_state_opt = ctx
@@ -1079,22 +1100,24 @@ pub async fn execute_wreck_salvage_cycle_scheduled(
         .max(1.0);
 
     if cap_cost > 0.0 {
-        if let Ok(Some(cs)) = sys_handle.get_combat_state(ship_id).await {
-            if cs.capacitor + 1e-6 < cap_cost {
-                return Err(eve_proto::BridgeRpcError::not_enough_capacitor(
-                    Some(ship_id),
-                    mod_sde.map_or("Salvager", |t| t.name.as_str()),
-                    cap_cost,
-                    cs.capacitor,
-                    format!(
-                        "Ship {ship_id} lacks capacitor ({:.1}/{:.1} GJ) to cycle salvager",
-                        cs.capacitor, cap_cost
-                    ),
-                ));
+        if let Some(ref sys_handle) = sys_handle_opt {
+            if let Ok(Some(cs)) = sys_handle.get_combat_state(ship_id).await {
+                if cs.capacitor + 1e-6 < cap_cost {
+                    return Err(eve_proto::BridgeRpcError::not_enough_capacitor(
+                        Some(ship_id),
+                        mod_sde.map_or("Salvager", |t| t.name.as_str()),
+                        cap_cost,
+                        cs.capacitor,
+                        format!(
+                            "Ship {ship_id} lacks capacitor ({:.1}/{:.1} GJ) to cycle salvager",
+                            cs.capacitor, cap_cost
+                        ),
+                    ));
+                }
+                let _ = sys_handle
+                    .set_capacitor(ship_id, (cs.capacitor - cap_cost).max(0.0))
+                    .await;
             }
-            let _ = sys_handle
-                .set_capacitor(ship_id, (cs.capacitor - cap_cost).max(0.0))
-                .await;
         }
     }
 
@@ -1105,23 +1128,25 @@ pub async fn execute_wreck_salvage_cycle_scheduled(
     let is_roll_failed = rep.dict_get("salvaged").and_then(|v| v.as_bool()) == Some(false)
         && rep.dict_get("reason").and_then(|v| v.as_str()) == Some("CycleRollFailed");
     if schedule_repeat_on_fail && is_roll_failed {
-        let resolved_mod_id = module_item_id_opt.unwrap_or(wreck_id);
-        if !sys_handle.has_active_module_cycle_sync(ship_id, resolved_mod_id) {
-            let _ = sys_handle
-                .add_module_cycle(crate::system_actor::ActiveModuleCycle {
-                    ship_id,
-                    module_id: resolved_mod_id,
-                    module_type_id: mod_type_id,
-                    owner_char_id: Some(char_id),
-                    effect_name: "effectSalvaging".to_string(),
-                    target_id: Some(wreck_id),
-                    repeat: 1000,
-                    duration_s,
-                    elapsed_s: 0.0,
-                    cap_need_per_cycle: cap_cost,
-                    ..Default::default()
-                })
-                .await;
+        if let Some(ref sys_handle) = sys_handle_opt {
+            let resolved_mod_id = module_item_id_opt.unwrap_or(wreck_id);
+            if !sys_handle.has_active_module_cycle_sync(ship_id, resolved_mod_id) {
+                let _ = sys_handle
+                    .add_module_cycle(crate::system_actor::ActiveModuleCycle {
+                        ship_id,
+                        module_id: resolved_mod_id,
+                        module_type_id: mod_type_id,
+                        owner_char_id: Some(char_id),
+                        effect_name: "effectSalvaging".to_string(),
+                        target_id: Some(wreck_id),
+                        repeat: 1000,
+                        duration_s,
+                        elapsed_s: 0.0,
+                        cap_need_per_cycle: cap_cost,
+                        ..Default::default()
+                    })
+                    .await;
+            }
         }
     }
 
@@ -1284,7 +1309,10 @@ impl DroneController {
         ship_id: i64,
         drone_item_ids: &[i64],
     ) -> Result<Vec<i64>, String> {
-        let sys_handle = ctx.systems.get_or_spawn(sys_id);
+        let sys_handle = ctx
+            .systems
+            .get_handle(sys_id)
+            .ok_or_else(|| format!("System {sys_id} is not active"))?;
         let ship_pos = sys_handle
             .get_ball_snapshot(ship_id)
             .await
@@ -1420,7 +1448,9 @@ impl DroneController {
         sys_id: u32,
         target_ball_id: i64,
     ) -> Result<usize, String> {
-        let sys_handle = ctx.systems.get_or_spawn(sys_id);
+        let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+            return Ok(0);
+        };
         let mut count = 0;
 
         for drone in self.active_drones.values_mut() {
@@ -1457,7 +1487,7 @@ impl DroneController {
         sys_id: u32,
         ship_id: i64,
     ) -> Result<Vec<i64>, String> {
-        let sys_handle = ctx.systems.get_or_spawn(sys_id);
+        let sys_handle_opt = ctx.systems.get_handle(sys_id);
         let mut recalled = Vec::new();
 
         let drone_entries: Vec<ActiveDrone> = self
@@ -1469,7 +1499,9 @@ impl DroneController {
 
         for drone in drone_entries {
             self.active_drones.remove(&drone.ball_id);
-            let _ = sys_handle.remove_ball(drone.ball_id).await;
+            if let Some(ref sys_handle) = sys_handle_opt {
+                let _ = sys_handle.remove_ball(drone.ball_id).await;
+            }
 
             ctx.db.with_mut_snapshot(|snap| {
                 if let Some(item) = snap.items.get_mut(&drone.drone_item_id) {
@@ -1492,22 +1524,24 @@ impl DroneController {
         sys_id: u32,
         ship_id: i64,
     ) -> Result<usize, String> {
-        let sys_handle = ctx.systems.get_or_spawn(sys_id);
+        let sys_handle_opt = ctx.systems.get_handle(sys_id);
         let mut count = 0;
 
         for drone in self.active_drones.values_mut() {
             if drone.parent_ship_id == ship_id {
-                drone.target_id = None;
-                let _ = sys_handle
-                    .set_movement_mode(
-                        drone.ball_id,
-                        MovementMode::Orbit {
-                            target_id: ship_id,
-                            range: 1_000.0,
-                        },
-                    )
-                    .await;
-                count += 1;
+                if let Some(ref sys_handle) = sys_handle_opt {
+                    drone.target_id = None;
+                    let _ = sys_handle
+                        .set_movement_mode(
+                            drone.ball_id,
+                            MovementMode::Orbit {
+                                target_id: ship_id,
+                                range: 1_000.0,
+                            },
+                        )
+                        .await;
+                    count += 1;
+                }
             }
         }
 

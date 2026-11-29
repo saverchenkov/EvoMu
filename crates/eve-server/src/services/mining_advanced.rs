@@ -375,9 +375,10 @@ pub async fn tick_all_moon_extractions(ctx: &ServerContext) {
     });
 
     for (sys_id, ids) in decayed_balls {
-        let handle = ctx.systems.get_or_spawn(sys_id);
-        for aid in ids {
-            let _ = handle.remove_ball(aid).await;
+        if let Some(handle) = ctx.systems.get_handle(sys_id) {
+            for aid in ids {
+                let _ = handle.remove_ball(aid).await;
+            }
         }
     }
     for (structure_id, sys_id, owner_corp, update_rep, spawned_specs) in auto_fractures {
