@@ -4556,3 +4556,168 @@ async fn update_state_request_cold_system_gates_spoofed_and_records_login_in_spa
         ))
     );
 }
+
+#[tokio::test]
+async fn update_state_request_off_system_ship_keeps_cold_and_spoofed_skips_rebase() {
+    let ctx = test_ctx();
+    let kw = HashMap::new();
+    let corp_id = 98_000_001_i64;
+    let sys_cold = 30_000_144_u32;
+    let sys_warm = 30_000_145_u32;
+    let char_cold = 955_821_i64;
+    let ship_cold = 955_822_i64;
+    let char_warm = 955_823_i64;
+    let ship_warm = 955_824_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let base_ch = snap.characters.values().next().expect("demo char").clone();
+
+        let mut ch_cold = base_ch.clone();
+        ch_cold.character_id = char_cold;
+        ch_cold.user_id = char_cold as u64;
+        ch_cold.corporation_id = corp_id;
+        ch_cold.solar_system_id = sys_cold;
+        ch_cold.station_id = Some(60_003_760);
+        ch_cold.structure_id = None;
+        ch_cold.active_ship_id = ship_cold;
+        snap.characters.insert(char_cold, ch_cold);
+
+        let mut ch_warm = base_ch;
+        ch_warm.character_id = char_warm;
+        ch_warm.user_id = char_warm as u64;
+        ch_warm.corporation_id = corp_id;
+        ch_warm.solar_system_id = sys_warm;
+        ch_warm.station_id = Some(60_003_760);
+        ch_warm.structure_id = None;
+        ch_warm.active_ship_id = ship_warm;
+        snap.characters.insert(char_warm, ch_warm);
+    });
+    {
+        let mut cn = ctx
+            .systems
+            .cluster_nodes
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        cn.manual_tidi_overrides.insert(sys_cold, 0.5);
+        cn.manual_tidi_overrides.insert(sys_warm, 0.5);
+    }
+    let _ = ctx
+        .systems
+        .wake_for_gm_command_async(sys_warm, "test_setup")
+        .await
+        .expect("wake sys_warm");
+    let _ = ctx.drain_notifications_for_char(char_cold);
+    let _ = ctx.drain_notifications_for_char(char_warm);
+
+    // 1. Spoofed docked UpdateStateRequest on cold dilated system: no wake and no DoSimClockRebase.
+    let mut sess_cold = make_session(char_cold, corp_id, Some(sys_cold), Some(ship_cold), 0);
+    sess_cold.session_id = 721;
+    assert_eq!(
+        handle(&ctx, &mut sess_cold, None, "beyonce", "UpdateStateRequest", &[], &kw)
+            .await
+            .unwrap()
+            .unwrap(),
+        PyRep::None
+    );
+    assert!(ctx.systems.get_handle(sys_cold).is_none());
+    assert!(
+        !ctx.drain_notifications_for_char(char_cold)
+            .iter()
+            .any(|n| n.event == "DoSimClockRebase"),
+        "spoofed docked UpdateStateRequest on cold system must not emit DoSimClockRebase"
+    );
+    assert!(
+        !ctx.systems
+            .cluster_nodes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .char_rebased_system_gen
+            .contains_key(&char_cold)
+    );
+
+    // 2. Spoofed docked UpdateStateRequest on warm dilated system: no ball spawn and no DoSimClockRebase.
+    let mut sess_warm = make_session(char_warm, corp_id, Some(sys_warm), Some(ship_warm), 0);
+    sess_warm.session_id = 722;
+    assert_eq!(
+        handle(&ctx, &mut sess_warm, None, "beyonce", "UpdateStateRequest", &[], &kw)
+            .await
+            .unwrap()
+            .unwrap(),
+        PyRep::None
+    );
+    assert!(
+        !ctx.drain_notifications_for_char(char_warm)
+            .iter()
+            .any(|n| n.event == "DoSimClockRebase"),
+        "spoofed docked UpdateStateRequest on warm system must not emit DoSimClockRebase"
+    );
+
+    // 3. DB in-space pilot with missing ship item leaves cold system cold and skips DoSimClockRebase.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_cold).unwrap().station_id = None;
+    });
+    assert_eq!(
+        handle(&ctx, &mut sess_cold, None, "beyonce", "UpdateStateRequest", &[], &kw)
+            .await
+            .unwrap()
+            .unwrap(),
+        PyRep::None
+    );
+    assert!(ctx.systems.get_handle(sys_cold).is_none());
+    assert!(
+        !ctx.drain_notifications_for_char(char_cold)
+            .iter()
+            .any(|n| n.event == "DoSimClockRebase"),
+        "missing ship item must not wake cold system or emit DoSimClockRebase"
+    );
+
+    // 4. DB in-space pilot with off-system ship item leaves cold system cold and skips DoSimClockRebase.
+    ctx.db.with_mut_snapshot(|snap| {
+        put_item(
+            snap,
+            Some(ship_cold),
+            587,
+            char_cold,
+            60_003_760,
+            InventoryFlag::Hangar,
+            1,
+            true,
+        );
+    });
+    assert_eq!(
+        handle(&ctx, &mut sess_cold, None, "beyonce", "UpdateStateRequest", &[], &kw)
+            .await
+            .unwrap()
+            .unwrap(),
+        PyRep::None
+    );
+    assert!(ctx.systems.get_handle(sys_cold).is_none());
+    assert!(
+        !ctx.drain_notifications_for_char(char_cold)
+            .iter()
+            .any(|n| n.event == "DoSimClockRebase"),
+        "off-system ship item must not wake cold system or emit DoSimClockRebase"
+    );
+
+    // 5. Moving ship item into sys_cold wakes, spawns ball, and emits DoSimClockRebase post-wake.
+    ctx.db.with_mut_snapshot(|snap| {
+        let item = snap.items.get_mut(&ship_cold).unwrap();
+        item.location_id = i64::from(sys_cold);
+        item.flag = InventoryFlag::None;
+    });
+    assert_eq!(
+        handle(&ctx, &mut sess_cold, None, "beyonce", "UpdateStateRequest", &[], &kw)
+            .await
+            .unwrap()
+            .unwrap(),
+        PyRep::None
+    );
+    let h = ctx.systems.get_handle(sys_cold).expect("valid login wakes cold system");
+    assert!(h.get_ball_snapshot(ship_cold).await.unwrap().is_some());
+    assert!(
+        ctx.drain_notifications_for_char(char_cold)
+            .iter()
+            .any(|n| n.event == "DoSimClockRebase"),
+        "valid cold-system in-space login into dilated system must emit DoSimClockRebase after wake & ball spawn"
+    );
+}

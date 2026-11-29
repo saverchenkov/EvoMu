@@ -832,16 +832,6 @@ async fn handle_update_state_request_inner(
     let Some(ship_id) = session.ship_id else {
         return Ok(PyRep::None);
     };
-    // #1081 Req 3: Emit DoSimClockRebase once on space entry (login/undock/jump) into a lagged
-    // or dilated system; never on beyonce bind and never repeatedly on normal ticks.
-    let _ = crate::services::serverops_cluster::emit_sim_clock_rebase_on_entry_if_needed(
-        ctx, char_id, sys_id,
-    );
-    sync_ship_cloak_and_mjfg_from_fitting(ctx, char_id, sys_id, ship_id).await;
-    let _ = crate::services::pve_dungeon_runtime::on_dungeon_approach(
-        ctx, char_id, sys_id, ship_id, None,
-    )
-    .await;
     let handle = match ctx.systems.get_handle(sys_id) {
         Some(h) => h,
         None => {
@@ -853,6 +843,10 @@ async fn handle_update_state_request_inner(
                     && ch.structure_id.is_none()
                     && ch.solar_system_id == sys_id
                     && ch.active_ship_id == ship_id
+                    && snap
+                        .items
+                        .get(&ship_id)
+                        .is_some_and(|item| item.location_id == sys_id as i64)
             });
             if !verified_in_space {
                 return Ok(PyRep::None);
@@ -959,6 +953,16 @@ async fn handle_update_state_request_inner(
             ball
         }
     };
+    // #1081 Req 3: Emit DoSimClockRebase once on space entry (login/undock/jump) into a lagged
+    // or dilated system; never on beyonce bind and never repeatedly on normal ticks.
+    let _ = crate::services::serverops_cluster::emit_sim_clock_rebase_on_entry_if_needed(
+        ctx, char_id, sys_id,
+    );
+    sync_ship_cloak_and_mjfg_from_fitting(ctx, char_id, sys_id, ship_id).await;
+    let _ = crate::services::pve_dungeon_runtime::on_dungeon_approach(
+        ctx, char_id, sys_id, ship_id, None,
+    )
+    .await;
     let mut did_warp_finish = false;
     if matches!(ship_ball.mode, MovementMode::Stop) {
         if handle.consume_warp_finished(ship_id) {

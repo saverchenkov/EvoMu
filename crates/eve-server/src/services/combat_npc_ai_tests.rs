@@ -2621,14 +2621,50 @@ async fn cold_system_npc_ai_spawners_step_destroy_and_zarzakh_leave_system_cold(
     assert!(ctx.systems.get_handle(cold_sys).is_none());
     assert!(ctx.systems.get_handle(30_100_000).is_none());
 
-    // 1. Spawners return 0 / empty and do not wake cold systems
+    // 1. Spawners return 0 / empty, preserve next_entity_id, and do not wake cold systems
+    let next_id_before = ctx.db.with_snapshot(|s| s.next_entity_id);
     assert_eq!(
         spawn_specialized_npc_entity(&ctx, cold_sys, 10_035, "Pirate", 1, DVec3::ZERO).await,
         0
     );
+    assert!(
+        spawn_specialized_npc_batch(&ctx, cold_sys, &[(10_035, "Pirate", 1, DVec3::ZERO)], |_| {})
+            .await
+            .is_empty()
+    );
     assert_eq!(
         spawn_npc_entity_from_sde(&ctx, cold_sys, 10_035, 1, DVec3::ZERO).await,
         0
+    );
+    assert_eq!(
+        ctx.db.with_snapshot(|s| s.next_entity_id),
+        next_id_before,
+        "cold specialized NPC spawners must not advance snap.next_entity_id"
+    );
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+
+    // 1b. Encounter site & Empire Navy patrol steppers do not advance next_entity_id or corrupt runtime on cold systems
+    let cold_enc_id = 991_542_u32;
+    assert!(
+        create_custom_encounter_site(&ctx, cold_enc_id, cold_sys, vec![vec![10_035, 10_035]], DVec3::ZERO)
+            .await
+            .is_empty()
+    );
+    assert!(
+        crate::services::combat_crimewatch::with_combat_runtime(&ctx, |rt| {
+            !rt.encounter_waves.contains_key(&cold_enc_id)
+        }),
+        "cold create_custom_encounter_site must not insert EncounterWaveDirector"
+    );
+    assert!(
+        crate::services::combat_npc_police::step_empire_navy_patrols(&ctx, cold_sys)
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        ctx.db.with_snapshot(|s| s.next_entity_id),
+        next_id_before,
+        "cold encounter site and navy patrol steppers must not advance snap.next_entity_id"
     );
     assert!(ctx.systems.get_handle(cold_sys).is_none());
 

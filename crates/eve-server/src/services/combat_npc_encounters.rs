@@ -73,7 +73,7 @@ pub async fn create_custom_encounter_site(
     waves: Vec<Vec<u32>>,
     pos: DVec3,
 ) -> Vec<i64> {
-    if waves.is_empty() {
+    if waves.is_empty() || ctx.systems.get_handle(solar_system_id).is_none() {
         return Vec::new();
     }
     let max_waves = waves.len() as u32;
@@ -91,7 +91,12 @@ pub async fn create_custom_encounter_site(
             pos + offset,
         )
         .await;
-        wave1_balls.push(bid);
+        if bid > 0 {
+            wave1_balls.push(bid);
+        }
+    }
+    if wave1_balls.is_empty() {
+        return Vec::new();
     }
 
     let trigger_ball_id = wave1_balls.first().copied().unwrap_or(0);

@@ -445,6 +445,9 @@ where
     if specs.is_empty() {
         return Vec::new();
     }
+    if ctx.systems.get_handle(solar_system_id).is_none() {
+        return Vec::new();
+    }
     let count = specs.len() as i64;
     let start_ball_id = ctx.db.with_mut_snapshot(|snap| {
         let start = snap.next_entity_id + 1;
@@ -461,11 +464,13 @@ where
         &mut built,
     )
     .await;
-    with_mut_combat_ephemeral(ctx, |rt| {
-        for (ball_id, entity) in built {
-            rt.npc_entities.insert(ball_id, entity);
-        }
-    });
+    if !built.is_empty() {
+        with_mut_combat_ephemeral(ctx, |rt| {
+            for (ball_id, entity) in built {
+                rt.npc_entities.insert(ball_id, entity);
+            }
+        });
+    }
     spawned_ids
 }
 
