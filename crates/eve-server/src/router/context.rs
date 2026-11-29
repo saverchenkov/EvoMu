@@ -1046,6 +1046,7 @@ impl ServerContext {
                 crate::services::quasar_payment_store::ensure_store_catalog_seeded(snap, &ctx.sde);
             });
         }
+        crate::router::startup_seeds::seed_special_site_globals_if_needed(&ctx);
         Ok(ctx)
     }
 

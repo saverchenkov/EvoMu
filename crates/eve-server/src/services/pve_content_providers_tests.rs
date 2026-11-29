@@ -2097,3 +2097,266 @@ async fn resource_sites_unoccupied_tick_performs_zero_db_writes_and_live_occupie
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_from_config_seeds_special_site_globals_and_supports_homefront_incursion_and_storm_progression()
+{
+    let _env_guard = crate::lock_test_env_read();
+    let mut prod_cfg = crate::config::ServerConfig::default();
+    prod_cfg.storage.backend = "memory".into();
+    prod_cfg.feature_flags.seed_demo = false;
+
+    let ctx = ServerContext::from_config(&prod_cfg).expect("from_config prod");
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_775_000_000)));
+
+    let hf_sys = crate::services::pve_homefront_sites::HOMEFRONT_SYSTEMS[0];
+    assert!(
+        ctx.systems.get_handle(hf_sys).is_none(),
+        "production boot seeding must not wake cold Homefront system {hf_sys}"
+    );
+
+    // (a) Boot with seed_demo=false populates special-site globals (no fixture call), leaves
+    // per-system Drifter/Triglavian activation-only sites unseeded, and re-running is 0-write.
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.pve_special_sites.edencom_fortress_systems.is_empty());
+        assert_eq!(snap.pve_special_sites.incursions.len(), 3);
+        assert_eq!(snap.pve_special_sites.roaming_storms.len(), 8);
+        assert!(snap.pve_special_sites.homefront_sites.contains_key(&hf_sys));
+        assert!(snap.pve_special_sites.drifter_hives.is_empty());
+        assert!(snap.pve_special_sites.triglavian_sites.is_empty());
+    });
+    let (e_boot, c_boot) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
+    crate::router::startup_seeds::seed_special_site_globals_if_needed(&ctx);
+    assert_eq!(
+        ctx.db.state_epoch(),
+        e_boot,
+        "re-running seed_special_site_globals_if_needed must perform 0 state writes"
+    );
+    assert_eq!(
+        ctx.db.tx_commit_count(),
+        c_boot,
+        "re-running seed_special_site_globals_if_needed must perform 0 DB commits"
+    );
+
+    // (b) Homefront warp + outer beacon/gate + activate_homefront_acceleration_gate
+    let hf_char_id: i64 = 90_990_001;
+    let hf_sess = provision_space_gm_session(&ctx, "hf_prod_pilot", hf_char_id, hf_sys);
+    let hf_ship_id = hf_sess.ship_id.expect("hf ship_id");
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.get_mut(&hf_ship_id).expect("hf ship item").type_id = 587;
+    });
+    let hf_handle = ctx.systems.get_or_spawn(hf_sys);
+    let hf_inst_id = ctx.db.with_snapshot(|snap| {
+        snap.pve_special_sites
+            .homefront_sites
+            .get(&hf_sys)
+            .and_then(|sites| sites.first())
+            .expect("seeded homefront site record")
+            .instance_id
+    });
+    crate::services::pve_special_sites::on_warp_to_homefront_site(&ctx, hf_sys, hf_inst_id).await;
+    let (beacon_id, gate_id) = ctx.db.with_snapshot(|snap| {
+        let rt = snap
+            .dungeon_runtime
+            .homefront_runtimes
+            .get(&hf_inst_id)
+            .expect("homefront runtime record");
+        (rt.outer_beacon_ball_id, rt.outer_gate_ball_id)
+    });
+    assert!(
+        hf_handle
+            .get_ball_snapshot(beacon_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some(),
+        "Homefront warp must materialize outer beacon {beacon_id}"
+    );
+    let (_, gate_ball) = hf_handle
+        .get_ball_snapshot(gate_id)
+        .await
+        .ok()
+        .flatten()
+        .expect("Homefront warp must materialize outer acceleration gate");
+    let _ = hf_handle
+        .spawn_ball_with_combat(
+            eve_destiny::Ball {
+                id: hf_ship_id,
+                type_id: 587,
+                position: gate_ball.position + glam::DVec3::new(100.0, 0.0, 0.0),
+                velocity: glam::DVec3::ZERO,
+                max_velocity: 350.0,
+                inertia: 0.5,
+                mass: 1_000_000.0,
+                radius: 50.0,
+                speed_fraction: 0.0,
+                mode: eve_destiny::MovementMode::Stop,
+            },
+            ctx.build_ship_combat_state(hf_char_id, hf_ship_id, 587),
+        )
+        .await;
+    let hf_elig = crate::services::pve_homefront_sites::activate_homefront_acceleration_gate(
+        &ctx,
+        &hf_sess,
+        hf_inst_id,
+    )
+    .await
+    .expect("Homefront acceleration gate admits T1 Frigate");
+    assert_eq!(hf_elig.ship_type_id, 587);
+    let (_, moved_ship) = hf_handle
+        .get_ball_snapshot(hf_ship_id)
+        .await
+        .ok()
+        .flatten()
+        .expect("ship remains in ballpark after Homefront gate activation");
+    assert!(
+        moved_ship.position.distance(gate_ball.position) > 10_000.0,
+        "activating Homefront gate must move ship into inner pocket"
+    );
+
+    // (c) Incursion ActivateAccelerationGate + clock progression
+    let (inc_cid, inc_sys, inc_site_id, first_inc_npc_ball) = read_pve_special_reg(&ctx, |reg| {
+        let (&cid, inc) = reg.incursions.iter().next().expect("seeded incursion");
+        let site = inc
+            .sites
+            .iter()
+            .find(|s| !s.locked_until_low_influence && s.solar_system_id != hf_sys)
+            .expect("unlocked incursion site in cold system");
+        let first_ball = site
+            .escort_spawns
+            .first()
+            .map(|e| e.npc_ball_id)
+            .unwrap_or(site.boss_npc_ball_id);
+        (cid, site.solar_system_id, site.site_id.clone(), first_ball)
+    });
+    assert!(
+        ctx.systems.get_handle(inc_sys).is_none(),
+        "production boot seeding must not wake cold Incursion system {inc_sys}"
+    );
+    let inc_char_id: i64 = 90_990_002;
+    let mut inc_sess = provision_space_gm_session(&ctx, "inc_prod_pilot", inc_char_id, inc_sys);
+    let inc_ship_id = inc_sess.ship_id.expect("inc ship_id");
+    let inc_handle = ctx.systems.get_or_spawn(inc_sys);
+    let _ = inc_handle
+        .spawn_ball_with_combat(
+            eve_destiny::Ball {
+                id: inc_ship_id,
+                type_id: 587,
+                position: glam::DVec3::ZERO,
+                velocity: glam::DVec3::ZERO,
+                max_velocity: 350.0,
+                inertia: 0.5,
+                mass: 1_000_000.0,
+                radius: 50.0,
+                speed_fraction: 0.0,
+                mode: eve_destiny::MovementMode::Stop,
+            },
+            ctx.build_ship_combat_state(inc_char_id, inc_ship_id, 587),
+        )
+        .await;
+    let kw = HashMap::new();
+    let inc_gate_err = crate::services::pve_exploration::handle_pve_exploration(
+        &ctx,
+        &mut inc_sess,
+        "keeper",
+        "ActivateAccelerationGate",
+        &[PyRep::String(inc_site_id.clone())],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect_err("active INC-* gate rejects with IncursionSiteNpcsRemaining while NPCs live");
+    assert_eq!(inc_gate_err.code, "IncursionSiteNpcsRemaining");
+    assert!(
+        inc_handle
+            .get_ball_snapshot(first_inc_npc_ball)
+            .await
+            .ok()
+            .flatten()
+            .is_some(),
+        "ActivateAccelerationGate on INC-* must have live NPC ball {first_inc_npc_ball}"
+    );
+
+    for _ in 0..64 {
+        let next_esc = read_pve_special_reg(&ctx, |reg| {
+            reg.incursions[&inc_cid]
+                .sites
+                .iter()
+                .find(|s| s.site_id == inc_site_id)
+                .and_then(|s| s.escort_spawns.iter().find(|e| !e.destroyed))
+                .map(|e| e.npc_ball_id)
+        });
+        let Some(esc_bid) = next_esc else {
+            break;
+        };
+        let _ = inc_handle.remove_ball(esc_bid).await;
+        let _ = crate::services::pve_incursion_sites::on_incursion_boss_destroyed(
+            &ctx,
+            inc_sys,
+            esc_bid,
+            Some(inc_char_id),
+        )
+        .await;
+    }
+    let boss_bid = read_pve_special_reg(&ctx, |reg| {
+        reg.incursions[&inc_cid]
+            .sites
+            .iter()
+            .find(|s| s.site_id == inc_site_id)
+            .expect("incursion site")
+            .boss_npc_ball_id
+    });
+    let _ = inc_handle.remove_ball(boss_bid).await;
+    let inc_comp = crate::services::pve_incursion_sites::on_incursion_boss_destroyed(
+        &ctx,
+        inc_sys,
+        boss_bid,
+        Some(inc_char_id),
+    )
+    .await
+    .expect("site completion triggered")
+    .expect("site completion succeeds");
+    assert!(
+        inc_comp.influence < 1.0,
+        "completing incursion site must drop influence below 1.0"
+    );
+
+    // Record roaming storms before advancing the special-site clock.
+    let storms_before: Vec<(u32, SolarSystemId, u32)> = read_pve_special_reg(&ctx, |reg| {
+        reg.roaming_storms
+            .iter()
+            .map(|s| (s.storm_id, s.center_solar_system_id, s.step_count))
+            .collect()
+    });
+    assert_eq!(storms_before.len(), 8);
+
+    crate::services::pve_special_sites::advance_pve_special_clock(&ctx, 3_600);
+    let inf_after_1h = read_pve_special_reg(&ctx, |reg| reg.incursions[&inc_cid].influence);
+    assert!(
+        inf_after_1h > inc_comp.influence,
+        "advancing special clock must regenerate Sansha incursion influence ({} -> {inf_after_1h})",
+        inc_comp.influence
+    );
+
+    // (d) Metaliminal Storm movement across null-sec stargate graph
+    crate::services::pve_special_sites::advance_pve_special_clock(
+        &ctx,
+        crate::services::pve_metaliminal_storms::STORM_MOVE_MAX_SECS,
+    );
+    let storms_after: Vec<(u32, SolarSystemId, u32)> = read_pve_special_reg(&ctx, |reg| {
+        reg.roaming_storms
+            .iter()
+            .map(|s| (s.storm_id, s.center_solar_system_id, s.step_count))
+            .collect()
+    });
+    let moved_count = storms_after
+        .iter()
+        .zip(&storms_before)
+        .filter(|(a, b)| a.2 > b.2 && a.1 != b.1)
+        .count();
+    assert!(
+        moved_count >= 4,
+        "advancing clock across STORM_MOVE_MAX_SECS must advance roaming storm centers (moved={moved_count}, before={storms_before:?}, after={storms_after:?})"
+    );
+}
+
+
