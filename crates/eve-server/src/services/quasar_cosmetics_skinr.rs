@@ -1389,7 +1389,7 @@ pub fn register(router: &PublicGatewayRouter, state: Arc<SkinrCosmeticsState>) {
         ($name:expr, $closure:expr) => {{
             let s_base = Arc::clone(&state);
             router.register_db_handler($name, Arc::new(move |ctx, db, any, dyn_msg| {
-                let s = s_base.with_db(Arc::clone(db));
+                let s = Arc::new(s_base.with_db(Arc::clone(db)));
                 ($closure)(&s, ctx, any, dyn_msg)
             }));
         }};
@@ -1399,7 +1399,7 @@ pub fn register(router: &PublicGatewayRouter, state: Arc<SkinrCosmeticsState>) {
             let s_base = Arc::clone(&state);
             let q = Arc::clone(&router.queued_notices);
             router.register_db_handler($name, Arc::new(move |ctx, db, any, dyn_msg| {
-                let s = s_base.with_db(Arc::clone(db));
+                let s = Arc::new(s_base.with_db(Arc::clone(db)));
                 ($closure)(&s, &q, ctx, any, dyn_msg)
             }));
         }};

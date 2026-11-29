@@ -17,8 +17,8 @@ use crate::quasar_gateway::{
 use eve_db::WorldRepository;
 use eve_proto::pb;
 use eve_proto::quasar::{
-    AuthoritativeContext, DynamicQuasarMessage, DynamicValue, GoogleAny, WireField, WireMessage,
-    WireValue, TYPE_GOOGLEAPIS_PREFIX,
+    AuthoritativeContext, DynamicValue, GoogleAny, WireField, WireMessage, WireValue,
+    TYPE_GOOGLEAPIS_PREFIX,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};

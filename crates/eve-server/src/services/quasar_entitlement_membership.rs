@@ -62,7 +62,7 @@ pub fn encode_logo_identifier(char_id: u64, ship_type_id: u64) -> Vec<u8> {
         })
 }
 
-pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
+pub fn register_handlers(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
     // 1. eve_public.entitlement.user.api.GetRequest -> eve_public.entitlement.user.api.GetResponse
     router.register_db_handler(
         "eve_public.entitlement.user.api.GetRequest",

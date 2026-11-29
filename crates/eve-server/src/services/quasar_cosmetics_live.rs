@@ -20,8 +20,8 @@
 
 use super::quasar_auth_user::read_identity_store;
 use crate::quasar_gateway::{
-    emit_macho_notification_with_db, require_admin_role, MachoNotifyDbSink, MachoNotifySink,
-    NoticeScope, PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_NOT_FOUND,
+    require_admin_role, MachoNotifyDbSink, MachoNotifySink, NoticeScope, PublicGatewayRouter,
+    STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_NOT_FOUND,
 };
 use crate::router::NotificationTarget;
 use eve_db::lock_rank::{AnyRwLock, RankedRwLock, RANK_LEAF};

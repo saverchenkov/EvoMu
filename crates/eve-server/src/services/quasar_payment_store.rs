@@ -815,7 +815,7 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
 
 fn register_payment_token_and_purchase_handlers(
     router: &PublicGatewayRouter,
-    _db: Arc<WorldRepository>,
+    db: Arc<WorldRepository>,
 ) {
     // 11. eve_public.payment.token.api.GetQuickPayRequest -> GetQuickPayResponse
     router.register_db_handler(

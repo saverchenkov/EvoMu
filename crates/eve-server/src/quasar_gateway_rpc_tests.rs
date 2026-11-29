@@ -803,7 +803,7 @@ fn with_db_routes_per_request_db_across_handlers_progression_cosmetics_and_sinks
     let probe_rsp = alt_router.handle_public_request(
         &sess_char,
         &make_pub_req("eve_public.test.PerRequestDbProbeRequest", Vec::new(), None),
-        Some("t16a-idem-1"),
+        Some(b"t16a-idem-1".to_vec()),
         false,
         now,
     );
@@ -821,7 +821,7 @@ fn with_db_routes_per_request_db_across_handlers_progression_cosmetics_and_sinks
     let cached_rsp = router.handle_public_request(
         &sess_char,
         &make_pub_req("eve_public.test.PerRequestDbProbeRequest", Vec::new(), None),
-        Some("t16a-idem-1"),
+        Some(b"t16a-idem-1".to_vec()),
         false,
         now,
     );
