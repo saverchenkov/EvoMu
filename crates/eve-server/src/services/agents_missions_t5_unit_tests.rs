@@ -235,7 +235,7 @@ async fn pve_001_022_two_pilots_same_mission_have_distinct_sites_and_allocated_a
     assert_ne!(ast_a, legacy_formula_id);
     assert_ne!(ast_b, legacy_formula_id);
     assert_eq!(agent_action_info(&acc_a).dict_get("spawnedNpcBallID"), Some(&PyRep::None));
-    assert_eq!(acc_b.dict_get("spawnedNpcBallID"), Some(&PyRep::None));
+    assert_eq!(agent_action_info(&acc_b).dict_get("spawnedNpcBallID"), Some(&PyRep::None));
 
     let base_station_pos = ctx
         .sde

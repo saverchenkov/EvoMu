@@ -346,13 +346,19 @@ async fn test_phase_1_d1_to_d5_sde_sqlite_persistence_auth_sso_and_config() {
     });
     sess1.solar_system_id = Some(30_000_142);
     sess1.station_id = Some(60_015_169);
-    let no_standing_mid = *ctx
+    let no_standing_mid = ctx
         .sde
         .missions
         .values()
-        .find(|m| !m.has_standing_rewards)
-        .map(|m| &m.mission_id)
-        .expect("SDE mission with has_standing_rewards == false");
+        .filter(|m| {
+            !m.has_standing_rewards
+                && !m.is_courier
+                && eve_db::decide_mission_kind(Some(m), ctx.sde.agents.get(&3_020_034))
+                    == eve_db::MissionKind::Encounter
+        })
+        .min_by_key(|m| m.mission_id)
+        .map(|m| m.mission_id)
+        .expect("non-delivery SDE mission with has_standing_rewards == false");
     ctx.db.with_mut_snapshot(|snap| {
         eve_server::services::mission_fixture::insert(
             snap,
