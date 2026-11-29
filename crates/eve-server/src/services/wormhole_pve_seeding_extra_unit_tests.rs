@@ -636,3 +636,41 @@ fn gh1391_sleeper_clone_soldier_and_explicit_sde_ewar_preserved() {
         );
     }
 }
+
+#[tokio::test]
+async fn cold_system_drop_loot_and_special_wh_seeding_do_not_wake_system() {
+    let (ctx, _, char_id, _, _) = make_fighter_ctx_and_session();
+    let cold_shat_sys = ctx
+        .sde
+        .solar_systems
+        .keys()
+        .copied()
+        .find(|&sid| {
+            let (cls, _, shat, _) =
+                crate::services::wormhole_lifecycle_ops::system_wormhole_profile_sde(&ctx.sde, sid);
+            (1..=6).contains(&cls) && shat
+        })
+        .unwrap_or(31_002_510);
+    assert!(ctx.systems.get_handle(cold_shat_sys).is_none());
+
+    let loot_iid = drop_site_loot_into_space(
+        &ctx,
+        cold_shat_sys,
+        char_id,
+        [100.0, 200.0, 300.0],
+        34,
+        10,
+    )
+    .await;
+    assert!(loot_iid > 0);
+    assert!(ctx.systems.get_handle(cold_shat_sys).is_none());
+    assert!(ctx.db.with_snapshot(|snap| snap.items.contains_key(&loot_iid)));
+
+    assert!(seed_special_wormhole_pve_sites(&ctx, cold_shat_sys).await);
+    assert!(ctx.systems.get_handle(cold_shat_sys).is_none());
+    assert!(ctx.db.with_snapshot(|snap| {
+        snap.cosmic_anomalies
+            .get(&cold_shat_sys)
+            .is_some_and(|l| l.iter().any(|a| a.name == "Shattered Debris Field"))
+    }));
+}

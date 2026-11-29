@@ -1139,9 +1139,6 @@ async fn handle_get_combat_anomaly_instances(
         reg.seeded_systems.get(&sys_id).copied().unwrap_or(false)
             || reg.sites_by_system.get(&sys_id).is_some_and(|s| !s.is_empty())
     });
-    if !is_seeded && sys_id == caller_sys {
-        ensure_system_pve_sites_seeded(ctx, sys_id).await;
-    }
 
     let list = if is_seeded || sys_id == caller_sys {
         read_pve_exploration_reg(ctx, |reg| {

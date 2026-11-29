@@ -204,7 +204,12 @@ async fn signal_tracker_register_seeds_offgrid_anoms_warp_works_and_cleared_site
     };
     let kw = std::collections::HashMap::new();
 
-    // SignalTrackerRegister triggers seeding for the active system (#730)
+    // Active subscriber + content maintenance tick seeds the live system cleanly without lazy RPC seeding.
+    let _tick_rx = sys_handle.event_tx.subscribe();
+    ctx.systems
+        .run_content_maintenance_for_active_systems(ctx.now_unix())
+        .expect("run content maintenance");
+
     let _ = crate::services::fleet_social::handle(
         &ctx,
         &mut sess,

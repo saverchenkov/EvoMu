@@ -11,13 +11,18 @@
 #![forbid(unsafe_code)]
 
 use glam::DVec3;
-use eve_db::CosmicSignatureRecord;
-use eve_destiny::{Ball, MovementMode, SlimItemMeta};
+use eve_db::lock_rank::AnyRwLock;
+use eve_db::{CosmicSignatureRecord, WorldRepository};
+use eve_destiny::{Ball, CombatState, MovementMode, SlimItemMeta};
 use eve_proto::BridgeRpcError;
 use crate::router::ServerContext;
+use crate::services::combat_crimewatch::{CombatRuntimeState, ExtendedNpcEntity};
+use crate::services::pve_content_providers::ActivationBallSink;
+use crate::services::space_destiny::wormhole_item_id_for_signature;
 use super::space_docking_cloaking::{make_wh_sig, pick_system_celestial_position, wormhole_exit_item_id_for_signature};
-use eve_sde::SolarSystemId;
+use eve_sde::{SdeRegistry, SolarSystemId};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 pub const POCHVEN_REGION_ID: u32 = 10_000_070;
 
@@ -343,6 +348,158 @@ fn pochven_celestial_offset_position(
     [8.0 * angle.cos(), 1.5, 8.0 * angle.sin()]
 }
 
+fn build_pochven_guard_spawn(
+    sde: &SdeRegistry,
+    sys_id: SolarSystemId,
+    gid: i64,
+    npc_tid: u32,
+    g_pos: DVec3,
+    rng_seed: u64,
+) -> (Ball, CombatState, SlimItemMeta, ExtendedNpcEntity) {
+    let archetype =
+        crate::services::combat_crimewatch::combat_npc_ai::derive_npc_archetype_from_sde(
+            sde,
+            npc_tid,
+        );
+    let (mut ball, cs, mut entity) =
+        crate::combat::npc_ai_weapons_loot::build_specialized_npc_components_for_sde(
+            sde, sys_id, gid, npc_tid, archetype, 0, g_pos, rng_seed,
+        );
+    let sde_t = sde.types.get(&npc_tid);
+    if let Some(sde_t) = sde_t {
+        if sde_t.mass > 0.0 {
+            ball.mass = sde_t.mass;
+        }
+        if sde_t.radius > 0.0 {
+            ball.radius = sde_t.radius;
+        }
+        if sde_t.faction_id.is_none() {
+            entity.faction_id = match npc_tid {
+                48_087 | 48_092 => 500_026,
+                47_876 => 500_025,
+                48_245 => 500_005,
+                _ => 500_024,
+            };
+        }
+    }
+    let fac_owner: i64 = if entity.faction_id > 0 {
+        entity.faction_id as i64
+    } else {
+        500_024
+    };
+    let guard_meta = SlimItemMeta {
+        group_id: sde_t.map(|t| t.group_id).unwrap_or(0),
+        category_id: sde_t.map(|t| t.category_id).unwrap_or(11),
+        owner_id: fac_owner,
+        char_id: None,
+        corp_id: crate::services::combat_crimewatch::combat_npc_ai::resolve_npc_corp_id_for_sde_faction(
+            sde,
+            fac_owner,
+        ),
+        alliance_id: -1,
+        security_status: -1.0,
+        is_cloaked: false,
+        name: sde_t.map(|t| t.name.clone()).filter(|n| !n.is_empty()),
+        ..Default::default()
+    };
+    (ball, cs, guard_meta, entity)
+}
+
+pub(crate) fn hydrate_pochven_wormholes_in_activation(
+    target: &mut ActivationBallSink<'_, '_>,
+    sde: &Arc<SdeRegistry>,
+    db: &Arc<WorldRepository>,
+    combat_ephemeral: &dyn AnyRwLock<CombatRuntimeState>,
+) {
+    if !target.db_read_safe() {
+        return;
+    }
+    let sys_id = target.solar_system_id();
+    let now = target.now_unix_secs();
+    let is_pochven_sys = sde
+        .solar_systems
+        .get(&sys_id)
+        .is_some_and(|s| s.region_id == POCHVEN_REGION_ID);
+    let sigs: Vec<CosmicSignatureRecord> = db.with_snapshot(|snap| {
+        snap.cosmic_signatures
+            .get(&sys_id)
+            .into_iter()
+            .flatten()
+            .filter(|s| {
+                !s.collapsed
+                    && (s.lifetime_seconds == 0
+                        || now < s.created_unix.saturating_add(s.lifetime_seconds))
+                    && s.sig_group == "Wormhole"
+                    && (is_pochven_sys
+                        || (s.signature_id.starts_with("K162-")
+                            && (is_pochven_wormhole(sde, s)
+                                || s.signature_id.starts_with("K162-PCH-")
+                                || s.signature_id.starts_with("K162-PCW-"))))
+            })
+            .cloned()
+            .collect()
+    });
+    if sigs.is_empty() {
+        return;
+    }
+    let mut candidate_entities: Vec<(i64, ExtendedNpcEntity)> = Vec::new();
+    for s in &sigs {
+        let is_pochven_side = !s.signature_id.starts_with("K162-") && is_pochven_sys;
+        let (anchor_id, wh_type_id) = if s.signature_id.starts_with("K162-") {
+            (
+                wormhole_exit_item_id_for_signature(
+                    sys_id,
+                    s.signature_id.trim_start_matches("K162-"),
+                ),
+                s.wormhole_type_id.unwrap_or(26_272),
+            )
+        } else {
+            (
+                wormhole_item_id_for_signature(sys_id, &s.signature_id),
+                s.wormhole_type_id.unwrap_or(56_026),
+            )
+        };
+        let wh_pos = pochven_wormhole_ball_position(sde, s);
+        if !target.has_ball(anchor_id) {
+            target.spawn_ball(Ball {
+                id: anchor_id,
+                type_id: wh_type_id,
+                position: wh_pos,
+                velocity: DVec3::ZERO,
+                max_velocity: 0.0,
+                inertia: 1.0,
+                mass: s.remaining_mass_kg.max(1.0),
+                radius: 1500.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Rigid,
+            });
+        }
+        let guard_types: &[u32] = if is_pochven_side {
+            &[48_087, 47_958, 56_337, 56_328, 56_319, 47_876]
+        } else {
+            &[48_087, 48_092]
+        };
+        for (idx, &npc_tid) in guard_types.iter().enumerate() {
+            let gid = anchor_id.saturating_add(10 + idx as i64);
+            let g_pos = wh_pos + DVec3::new(2_000.0 + (idx as f64) * 1_500.0, 0.0, 0.0);
+            let rng_seed = gid.unsigned_abs() ^ (u64::from(npc_tid) << 32);
+            let (ball, cs, guard_meta, entity) =
+                build_pochven_guard_spawn(sde, sys_id, gid, npc_tid, g_pos, rng_seed);
+            if !target.has_ball(gid) {
+                target.spawn_ball_with_meta(ball, cs, guard_meta);
+            }
+            candidate_entities.push((gid, entity));
+        }
+    }
+    if candidate_entities.is_empty() {
+        return;
+    }
+    let mut rt = combat_ephemeral.write().unwrap_or_else(|e| e.into_inner());
+    for (gid, entity) in candidate_entities {
+        rt.npc_entities.entry(gid).or_insert(entity);
+    }
+}
+
 pub async fn ensure_pochven_side_guards(
     ctx: &ServerContext,
     sys_id: SolarSystemId,
@@ -374,55 +531,12 @@ pub async fn ensure_pochven_side_guards(
             continue;
         }
         let g_pos = wh_pos + DVec3::new(2_000.0 + (idx as f64) * 1_500.0, 0.0, 0.0);
-        let archetype =
-            crate::services::combat_crimewatch::combat_npc_ai::derive_npc_archetype(ctx, npc_tid);
-        let (mut ball, cs, mut entity) =
-            crate::services::wormhole_pve_seeding::build_specialized_npc_components(
-                ctx,
-                sys_id,
-                gid,
-                npc_tid,
-                archetype,
-                0,
-                g_pos,
-            );
-        let sde_t = ctx.sde.types.get(&npc_tid);
-        if let Some(sde_t) = sde_t {
-            if sde_t.mass > 0.0 {
-                ball.mass = sde_t.mass;
-            }
-            if sde_t.radius > 0.0 {
-                ball.radius = sde_t.radius;
-            }
-            if sde_t.faction_id.is_none() {
-                entity.faction_id = match npc_tid {
-                    48_087 | 48_092 => 500_026,
-                    47_876 => 500_025,
-                    48_245 => 500_005,
-                    _ => 500_024,
-                };
-            }
-        }
-        let fac_owner: i64 = if entity.faction_id > 0 {
-            entity.faction_id as i64
-        } else {
-            500_024
-        };
-        let guard_meta = SlimItemMeta {
-            group_id: sde_t.map(|t| t.group_id).unwrap_or(0),
-            category_id: sde_t.map(|t| t.category_id).unwrap_or(11),
-            owner_id: fac_owner,
-            char_id: None,
-            corp_id: crate::services::combat_crimewatch::combat_npc_ai::resolve_npc_corp_id_for_sde_faction(
-                &ctx.sde,
-                fac_owner,
-            ),
-            alliance_id: -1,
-            security_status: -1.0,
-            is_cloaked: false,
-            name: sde_t.map(|t| t.name.clone()).filter(|n| !n.is_empty()),
-            ..Default::default()
-        };
+        let rng_seed = ctx
+            .combat_rng_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ^ (u64::from(npc_tid) << 32);
+        let (ball, cs, guard_meta, entity) =
+            build_pochven_guard_spawn(&ctx.sde, sys_id, gid, npc_tid, g_pos, rng_seed);
         let _ = sys_handle.spawn_ball_with_meta(ball, cs, guard_meta).await;
         crate::services::combat_crimewatch::with_mut_combat_runtime(ctx, |rt| {
             rt.npc_entities.insert(gid, entity);

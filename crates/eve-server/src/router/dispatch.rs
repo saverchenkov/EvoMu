@@ -1490,17 +1490,6 @@ impl ServerContext {
                             self, sys_id,
                         )
                         .await;
-                        if self
-                            .sde
-                            .solar_systems
-                            .get(&sys_id)
-                            .is_some_and(|s| s.region_id == 10_000_070)
-                        {
-                            crate::services::pve_exploration::ensure_system_pve_sites_seeded(
-                                self, sys_id,
-                            )
-                            .await;
-                        }
                     }
                 }
                 let has_piggybacked_update_state = matches!(

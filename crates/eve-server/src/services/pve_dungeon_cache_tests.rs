@@ -191,6 +191,7 @@ async fn dungeon_cache_and_editor_metadata_rpc_handlers() {
         })
         .await;
 
+    ensure_system_pve_sites_seeded(&ctx, sys_id).await;
     let agency_list = handle(
         &ctx,
         &mut session,
@@ -1207,6 +1208,7 @@ async fn agency_get_content_data_and_warp_prechecks_are_fail_closed_and_read_pur
         })
     };
     assert!(!has_ore_anom_seeded());
+    ensure_system_pve_sites_seeded(&ctx, ice_sys).await;
 
     let seeded_pre_warp_content = handle(
         &ctx,
@@ -1571,6 +1573,7 @@ async fn dungeon_instance_cache_mgr_docked_and_range_reads_are_read_pure_and_fai
 
     // Activate `ice_sys` via system arrival wake; subsequent undocked & docked reads stay matched and read-pure.
     let _ = ctx.systems.get_or_spawn(ice_sys);
+    ensure_system_pve_sites_seeded(&ctx, ice_sys).await;
     let undocked_combat = call_dungeon_cache(&ctx, &mut undocked, "GetCombatAnomalyInstances", &[]).await;
     let undocked_combat_cnt = call_dungeon_cache(&ctx, &mut undocked, "GetCombatAnomaliesCount", &[]).await;
     let undocked_ore = call_dungeon_cache(&ctx, &mut undocked, "GetOreAnomalyInstances", &[]).await;

@@ -295,3 +295,43 @@ async fn cold_system_skips_pochven_guard_and_k162_ball_spawns_without_waking() {
         assert_eq!(k162.destination_system_id, Some(warm_poch_sys));
     });
 }
+
+#[tokio::test]
+async fn kspace_non_wormhole_wake_hydrates_persisted_k162_pochven_wormhole_and_guards() {
+    let ctx = test_ctx_with_clock(1_800_000_000);
+    let (border, _, _) = pochven_topology_pools(&ctx.sde);
+    let warm_poch_sys = border[1];
+    let cold_dest_sys = 30_000_142_u32;
+
+    let _warm_handle = ctx.systems.get_or_spawn(warm_poch_sys);
+    let mut warm_sig = pochven_static_wormholes(&ctx.sde, warm_poch_sys, 0, 1_800_000_000)[0].clone();
+    warm_sig.destination_system_id = Some(cold_dest_sys);
+    let wh_item_id = 895_301_i64;
+    let _ = open_pochven_wormhole_and_spawn_guards(&ctx, warm_poch_sys, &warm_sig, wh_item_id).await;
+    assert!(ctx.systems.get_handle(cold_dest_sys).is_none());
+
+    let dest_handle = ctx
+        .systems
+        .wake_for_session_arrival_async(
+            cold_dest_sys,
+            crate::system_actor::SessionArrivalWakeReason::StargateJump,
+        )
+        .await
+        .expect("wake K-space destination on non-wormhole arrival");
+    let expected_exit_id = wormhole_exit_item_id_for_signature(cold_dest_sys, &warm_sig.signature_id);
+    assert!(
+        dest_handle.get_ball_snapshot(expected_exit_id).await.ok().flatten().is_some(),
+        "WormholeContentProvider must hydrate persisted K162 exit wormhole ball on arrival"
+    );
+    for (idx, &expected_tid) in [48_087_u32, 48_092_u32].iter().enumerate() {
+        let gid = expected_exit_id.saturating_add(10 + idx as i64);
+        let (_, guard_ball) = dest_handle
+            .get_ball_snapshot(gid)
+            .await
+            .ok()
+            .flatten()
+            .expect("K162 Triglavian guard ball must spawn on arrival");
+        assert_eq!(guard_ball.type_id, expected_tid);
+        assert!(get_npc_entity(&ctx, gid).is_some(), "K162 guard NPC entity must register");
+    }
+}

@@ -214,6 +214,7 @@ async fn ded_wreck_bands_sleeper_rep_attributes_and_empty_sde_fallbacks() {
     custom_sde.types.insert(30215, rep_sleeper);
 
     let custom_sde_arc = Arc::new(custom_sde);
+    let _ = ctx_empty.systems.get_or_spawn(sys_id);
     let spawned = spawn_sleeper_wave_with_sde_for_ctx(
         &ctx_empty,
         &custom_sde_arc,

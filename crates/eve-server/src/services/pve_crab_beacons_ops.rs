@@ -172,7 +172,6 @@ pub(super) fn apply_interference_activity(
     activity_delta: f64,
     decay_window_secs: f64,
 ) -> Option<(f64, u8)> {
-    crate::services::pve_special_sites::ensure_special_sites_initialized(ctx);
     let delta = activity_delta.clamp(0.0, 1.0);
     let now_sec = ctx.now_unix();
     let (prev_level, level, old_band, new_band) =

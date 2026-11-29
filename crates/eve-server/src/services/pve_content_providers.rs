@@ -5,21 +5,84 @@
 #![forbid(unsafe_code)]
 
 use crate::rng::MechanicRng;
-use crate::services::combat_crimewatch::CombatRuntimeState;
+use crate::router::ServerContext;
+use crate::services::combat_crimewatch::{CombatRuntimeState, ExtendedNpcEntity};
 use crate::system_actor::{
     AsteroidState, SystemActivationError, SystemContentMaintenanceContext, SystemContentProvider,
     SystemContentProviderMetadata, SystemContentSeedContext, SystemHandle, SystemRegistry,
 };
-use eve_db::lock_rank::{RankedRwLock, RANK_LEAF};
+use eve_db::lock_rank::{AnyRwLock, RankedRwLock, RANK_LEAF};
 use eve_db::WorldRepository;
-use eve_destiny::{Ball, CombatState, SlimItemMeta};
+use eve_destiny::{Ball, CombatState, MovementMode, SlimItemMeta};
 use eve_sde::{SdeRegistry, SolarSystemId};
+use glam::DVec3;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 pub(crate) const PROVIDER_SPECIAL_SITES: &str = "pve_special_sites";
 pub(crate) const PROVIDER_HOMEFRONT_SITES: &str = "pve_homefront_sites";
 pub(crate) const PROVIDER_RESOURCE_SITES: &str = "resource_sites";
+pub(crate) const PROVIDER_EXPLORATION_SITES: &str = "exploration_sites";
+pub(crate) const PROVIDER_WORMHOLE_SITES: &str = "wormhole_sites";
+
+/// Rehydrates a persisted [`ExtendedNpcEntity`] ball into [`ActivationBallSink`] with zero DB writes (`#1542`).
+pub(crate) fn spawn_npc_entity_ball_in_sink(
+    target: &mut ActivationBallSink<'_, '_>,
+    sde: &SdeRegistry,
+    entity: &ExtendedNpcEntity,
+) {
+    if target.has_ball(entity.ball_id) {
+        return;
+    }
+    let sde_type = sde.types.get(&entity.type_id);
+    let cs = ServerContext::build_type_combat_state_from_sde_seeded(
+        sde,
+        entity.type_id,
+        entity.ball_id.unsigned_abs(),
+    );
+    let fac_owner = if entity.faction_id > 0 {
+        i64::from(entity.faction_id)
+    } else {
+        500_005
+    };
+    let ball = Ball {
+        id: entity.ball_id,
+        type_id: entity.type_id,
+        position: entity.spawn_position,
+        velocity: DVec3::ZERO,
+        max_velocity: sde_type
+            .and_then(|t| t.default_attributes.get(&37).copied())
+            .unwrap_or(350.0),
+        inertia: 1.0,
+        mass: sde_type
+            .map(|t| t.mass)
+            .filter(|&m| m > 0.0)
+            .unwrap_or(2_500_000.0),
+        radius: sde_type
+            .map(|t| t.radius)
+            .filter(|&r| r > 0.0)
+            .unwrap_or(45.0),
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    };
+    let meta = SlimItemMeta {
+        group_id: sde_type.map(|t| t.group_id).unwrap_or(959),
+        category_id: sde_type.map(|t| t.category_id).unwrap_or(11),
+        owner_id: fac_owner,
+        char_id: None,
+        corp_id: super::combat_crimewatch::combat_npc_ai::resolve_npc_corp_id_for_sde_faction(
+            sde, fac_owner,
+        ),
+        alliance_id: -1,
+        security_status: -1.0,
+        is_cloaked: false,
+        name: sde_type
+            .map(|t| t.name.clone())
+            .filter(|n| !n.is_empty()),
+        ..Default::default()
+    };
+    target.spawn_ball_with_meta(ball, cs, meta);
+}
 
 /// Builds default [`SlimItemMeta`] from SDE type metadata for activation/lifecycle static balls
 /// so live `try_spawn_ball_with_meta` calls match seed-context metadata and grid `AddBalls2` visibility.
@@ -402,8 +465,169 @@ impl SystemContentProvider for HomefrontSitesContentProvider {
     }
 }
 
-/// Registers default PvE, Homefront, and resource [`SystemContentProvider`] hooks on
-/// `registry` in deterministic activation order (`#1542`). Safe to invoke idempotently.
+fn seed_or_rehydrate_exploration_on_activation(
+    sink: &mut ActivationBallSink<'_, '_>,
+    sde: &Arc<SdeRegistry>,
+    db: &Arc<WorldRepository>,
+    combat_ephemeral: &dyn AnyRwLock<CombatRuntimeState>,
+) {
+    let sys_id = sink.solar_system_id();
+    let is_pochven = sde
+        .solar_systems
+        .get(&sys_id)
+        .is_some_and(|s| s.region_id == super::space_pochven_wormholes::POCHVEN_REGION_ID);
+    let already_seeded = super::pve_exploration::read_pve_exploration_reg_db(
+        db,
+        sink.now_unix_secs(),
+        |reg| reg.seeded_systems.get(&sys_id).copied().unwrap_or(false),
+    );
+    if is_pochven && !already_seeded {
+        super::pve_exploration_seeding::seed_pochven_hypnosian_sites_in_activation(
+            sink,
+            sde,
+            db,
+            combat_ephemeral,
+        );
+    } else {
+        super::pve_exploration_seeding::rehydrate_exploration_sites_in_activation(
+            sink,
+            sde.as_ref(),
+            db,
+            combat_ephemeral,
+        );
+    }
+}
+
+struct ExplorationSitesContentProvider {
+    sde: Arc<SdeRegistry>,
+    db: Arc<WorldRepository>,
+    combat_ephemeral: Arc<RankedRwLock<CombatRuntimeState, RANK_LEAF>>,
+    mechanic_rng: Arc<MechanicRng>,
+    deferred_seed_systems: Mutex<HashSet<SolarSystemId>>,
+}
+
+impl SystemContentProvider for ExplorationSitesContentProvider {
+    fn name(&self) -> &'static str {
+        PROVIDER_EXPLORATION_SITES
+    }
+
+    fn metadata(&self) -> SystemContentProviderMetadata {
+        SystemContentProviderMetadata {
+            name: self.name(),
+            has_tick: true,
+            has_expire: false,
+        }
+    }
+
+    fn seed(&self, ctx: &mut SystemContentSeedContext<'_>) -> Result<(), String> {
+        let sde = ctx.sde.cloned().unwrap_or_else(|| Arc::clone(&self.sde));
+        let db = ctx.db.cloned().unwrap_or_else(|| Arc::clone(&self.db));
+        let sys_id = ctx.solar_system_id;
+        run_or_defer_seed(&self.deferred_seed_systems, &db, sys_id, || {
+            let mut sink = ActivationBallSink::SeedCtx(ctx);
+            seed_or_rehydrate_exploration_on_activation(
+                &mut sink,
+                &sde,
+                &db,
+                &*self.combat_ephemeral,
+            );
+        });
+        Ok(())
+    }
+
+    fn tick(&self, ctx: &SystemContentMaintenanceContext<'_>) -> Result<(), String> {
+        let sde = ctx.sde.cloned().unwrap_or_else(|| Arc::clone(&self.sde));
+        let db = ctx.db.cloned().unwrap_or_else(|| Arc::clone(&self.db));
+        if take_deferred_if_uncontended(&self.deferred_seed_systems, &db, ctx.solar_system_id) {
+            let mut sink = ActivationBallSink::from_live_handle(ctx, &sde);
+            seed_or_rehydrate_exploration_on_activation(
+                &mut sink,
+                &sde,
+                &db,
+                &*self.combat_ephemeral,
+            );
+        }
+        if !is_db_writer_uncontended(&db) || ctx.handle.event_tx.receiver_count() == 0 {
+            return Ok(());
+        }
+        let already_seeded = super::pve_exploration::read_pve_exploration_reg_db(
+            &db,
+            ctx.now_unix_secs,
+            |reg| {
+                reg.seeded_systems
+                    .get(&ctx.solar_system_id)
+                    .copied()
+                    .unwrap_or(false)
+            },
+        );
+        if !already_seeded {
+            let mut sink = ActivationBallSink::from_live_handle(ctx, &sde);
+            super::pve_exploration_seeding::seed_exploration_sites_in_activation(
+                &mut sink,
+                &sde,
+                &db,
+                &*self.combat_ephemeral,
+                &self.mechanic_rng,
+            );
+        }
+        Ok(())
+    }
+}
+
+struct WormholeContentProvider {
+    sde: Arc<SdeRegistry>,
+    db: Arc<WorldRepository>,
+    combat_ephemeral: Arc<RankedRwLock<CombatRuntimeState, RANK_LEAF>>,
+    deferred_seed_systems: Mutex<HashSet<SolarSystemId>>,
+}
+
+impl SystemContentProvider for WormholeContentProvider {
+    fn name(&self) -> &'static str {
+        PROVIDER_WORMHOLE_SITES
+    }
+
+    fn metadata(&self) -> SystemContentProviderMetadata {
+        SystemContentProviderMetadata {
+            name: self.name(),
+            has_tick: true,
+            has_expire: false,
+        }
+    }
+
+    fn seed(&self, ctx: &mut SystemContentSeedContext<'_>) -> Result<(), String> {
+        let sde = ctx.sde.cloned().unwrap_or_else(|| Arc::clone(&self.sde));
+        let db = ctx.db.cloned().unwrap_or_else(|| Arc::clone(&self.db));
+        let sys_id = ctx.solar_system_id;
+        run_or_defer_seed(&self.deferred_seed_systems, &db, sys_id, || {
+            let mut sink = ActivationBallSink::SeedCtx(ctx);
+            super::space_pochven_wormholes::hydrate_pochven_wormholes_in_activation(
+                &mut sink,
+                &sde,
+                &db,
+                &*self.combat_ephemeral,
+            );
+        });
+        Ok(())
+    }
+
+    fn tick(&self, ctx: &SystemContentMaintenanceContext<'_>) -> Result<(), String> {
+        let db = ctx.db.cloned().unwrap_or_else(|| Arc::clone(&self.db));
+        if take_deferred_if_uncontended(&self.deferred_seed_systems, &db, ctx.solar_system_id) {
+            let sde = ctx.sde.cloned().unwrap_or_else(|| Arc::clone(&self.sde));
+            let mut sink = ActivationBallSink::from_live_handle(ctx, &sde);
+            super::space_pochven_wormholes::hydrate_pochven_wormholes_in_activation(
+                &mut sink,
+                &sde,
+                &db,
+                &*self.combat_ephemeral,
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Registers default PvE, Homefront, resource, exploration, and wormhole [`SystemContentProvider`]
+/// hooks on `registry` in deterministic activation order (`#1542`). Safe to invoke idempotently.
 pub(crate) fn register_default_pve_content_providers(
     registry: &SystemRegistry,
     sde: Arc<SdeRegistry>,
@@ -411,11 +635,18 @@ pub(crate) fn register_default_pve_content_providers(
     combat_ephemeral: Arc<RankedRwLock<CombatRuntimeState, RANK_LEAF>>,
     mechanic_rng: Arc<MechanicRng>,
 ) -> Result<(), SystemActivationError> {
-    let providers: [Arc<dyn SystemContentProvider>; 3] = [
+    let providers: [Arc<dyn SystemContentProvider>; 5] = [
         Arc::new(SpecialSitesContentProvider {
             sde: Arc::clone(&sde),
             db: Arc::clone(&db),
             combat_ephemeral: Arc::clone(&combat_ephemeral),
+            deferred_seed_systems: Mutex::new(HashSet::new()),
+        }),
+        Arc::new(ResourceSitesContentProvider {
+            sde: Arc::clone(&sde),
+            db: Arc::clone(&db),
+            combat_ephemeral: Arc::clone(&combat_ephemeral),
+            mechanic_rng: Arc::clone(&mechanic_rng),
             deferred_seed_systems: Mutex::new(HashSet::new()),
         }),
         Arc::new(HomefrontSitesContentProvider {
@@ -423,11 +654,17 @@ pub(crate) fn register_default_pve_content_providers(
             db: Arc::clone(&db),
             deferred_seed_systems: Mutex::new(HashSet::new()),
         }),
-        Arc::new(ResourceSitesContentProvider {
+        Arc::new(ExplorationSitesContentProvider {
+            sde: Arc::clone(&sde),
+            db: Arc::clone(&db),
+            combat_ephemeral: Arc::clone(&combat_ephemeral),
+            mechanic_rng,
+            deferred_seed_systems: Mutex::new(HashSet::new()),
+        }),
+        Arc::new(WormholeContentProvider {
             sde,
             db,
             combat_ephemeral,
-            mechanic_rng,
             deferred_seed_systems: Mutex::new(HashSet::new()),
         }),
     ];

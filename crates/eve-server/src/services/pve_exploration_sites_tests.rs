@@ -143,6 +143,7 @@ async fn test_spewed_cans_ded_wrecks_and_sleeper_waves() {
     // Second ServerContext starts before w1/w2 so its combat_ephemeral is cold behind &ctx.db.
     let ctx_rehydrated =
         ServerContext::with_sde_and_repository(Arc::clone(&ctx.sde), Arc::clone(&ctx.db));
+    let _ = ctx.systems.get_or_spawn(sys_id);
     let w1_balls = spawn_sleeper_wave_in_system(&ctx, sys_id, 3, 1, DVec3::ZERO).await;
     let w2_balls = spawn_sleeper_wave_in_system(&ctx, sys_id, 3, 2, DVec3::new(1000.0, 0.0, 0.0)).await;
     assert_eq!(w1_balls.len(), 4);
@@ -2180,4 +2181,92 @@ async fn concurrent_npc_destruction_and_gate_advance_preserve_wave_next_balls() 
             .expect_err("wave 2 live NPCs must prevent advancing/clearing site");
         assert_eq!(skip_err.code, "WaveNpcsRemaining");
     }
+}
+
+#[tokio::test]
+async fn exploration_sites_cold_system_operations_fail_closed_without_waking() {
+    let sde = shared_sde();
+    let db = Arc::new(WorldRepository::new_empty());
+    db.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_776_100_000)));
+    let ctx = ServerContext::with_sde_and_repository(sde.clone(), db);
+    let cold_sys: SolarSystemId = 31_000_007;
+    let char_id: i64 = 90_100_999;
+
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+
+    let wave_ids = spawn_sleeper_wave_in_system(&ctx, cold_sys, 3, 1, DVec3::ZERO).await;
+    assert!(wave_ids.is_empty());
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+
+    let cans = vec![SpewedLootCan {
+        can_item_id: 1_900_999,
+        parent_container_id: 1_800_999,
+        solar_system_id: cold_sys,
+        position: [1_000.0, 2_000.0, -500.0],
+        loot_type_id: 34,
+        loot_quantity: 50,
+        spawned_at_sec: 1_776_100_000,
+        despawn_at_sec: 1_776_103_600,
+        scooped: false,
+    }];
+    materialize_spewed_cans_core(&ctx.db, &ctx.systems, char_id, &cans).await;
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    assert!(ctx.db.with_snapshot(|snap| snap.items.contains_key(&1_900_999)));
+
+    let wreck_id = drop_sleeper_wreck_core(
+        &ctx.db,
+        &ctx.systems,
+        &ctx.sde,
+        cold_sys,
+        char_id,
+        DVec3::ZERO,
+        3,
+    )
+    .await;
+    assert!(wreck_id > 0);
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+
+    let (overseer_wid, _) = spawn_ded_overseer_wreck_core(
+        &ctx.db,
+        &ctx.systems,
+        &ctx.sde,
+        cold_sys,
+        char_id,
+        DVec3::ZERO,
+        3,
+    )
+    .await;
+    assert!(overseer_wid > 0);
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+
+    let unreg_bid = 9_991_234_i64;
+    let _ = cleanup_unclaimed_wave_balls(&ctx.systems, &ctx.db, &ctx.combat_ephemeral, cold_sys, &[unreg_bid], true).await;
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+
+    with_pve_exploration_reg(&ctx, |reg| {
+        reg.sites_by_system.entry(cold_sys).or_default().push(PveSiteInstance {
+            site_id: "COLD-SITE-1".into(),
+            dungeon_id: 3707,
+            dungeon_name: "Cold Site".into(),
+            solar_system_id: cold_sys,
+            site_category: "WormholeCombat".into(),
+            position: [10_000.0, 0.0, 0.0],
+            current_room: 1,
+            total_rooms: 1,
+            current_wave: 1,
+            total_waves: 2,
+            active_npc_ball_ids: vec![7_770_001],
+            created_unix: 1_776_100_000,
+            lifetime_seconds: 86_400,
+            ..Default::default()
+        });
+    });
+    let mut sess = SessionState::new(909);
+    sess.character_id = Some(char_id);
+    sess.solar_system_id = Some(cold_sys);
+    let err = advance_site_wave_or_complete(&ctx, &mut sess, cold_sys, "COLD-SITE-1")
+        .await
+        .expect_err("cold system with active wave NPCs must reject without waking");
+    assert_eq!(err.code, "SystemNotActive");
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
 }

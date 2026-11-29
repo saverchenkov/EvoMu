@@ -26,8 +26,8 @@ use crate::services::pve_exploration::{
     SpewedLootCan, PVE_EXPLORATION_NOTE_ID,
 };
 use crate::services::pve_exploration_seeding::{
-    build_type_combat_state_from_sde, build_wave_npc_balls_in_snap, ensure_system_pve_sites_seeded,
-    pirate_faction_for_system, PirateFaction,
+    build_type_combat_state_from_sde, build_wave_npc_balls_in_snap, pirate_faction_for_system,
+    PirateFaction,
 };
 use crate::system_actor::SystemRegistry;
 
@@ -166,21 +166,22 @@ pub async fn materialize_spewed_cans_core(
         }
     });
     for can in cans {
-        let _ = systems
-            .get_or_spawn(can.solar_system_id)
-            .spawn_ball(Ball {
-                id: can.can_item_id,
-                type_id: can_type_id,
-                position: DVec3::from_array(can.position),
-                velocity: DVec3::ZERO,
-                max_velocity: 0.0,
-                inertia: 1.0,
-                mass: 10_000.0,
-                radius: 15.0,
-                speed_fraction: 0.0,
-                mode: MovementMode::Stop,
-            })
-            .await;
+        if let Some(sys_handle) = systems.get_handle(can.solar_system_id) {
+            let _ = sys_handle
+                .spawn_ball(Ball {
+                    id: can.can_item_id,
+                    type_id: can_type_id,
+                    position: DVec3::from_array(can.position),
+                    velocity: DVec3::ZERO,
+                    max_velocity: 0.0,
+                    inertia: 1.0,
+                    mass: 10_000.0,
+                    radius: 15.0,
+                    speed_fraction: 0.0,
+                    mode: MovementMode::Stop,
+                })
+                .await;
+        }
     }
 }
 
@@ -310,21 +311,22 @@ pub async fn spawn_ded_overseer_wreck_core(
         }
         wid
     });
-    let _ = systems
-        .get_or_spawn(solar_system_id)
-        .spawn_ball(Ball {
-            id: wreck_id,
-            type_id: wreck_type_id,
-            position: pos,
-            velocity: DVec3::ZERO,
-            max_velocity: 0.0,
-            inertia: 1.0,
-            mass: 50_000_000.0,
-            radius: 120.0,
-            speed_fraction: 0.0,
-            mode: MovementMode::Stop,
-        })
-        .await;
+    if let Some(sys_handle) = systems.get_handle(solar_system_id) {
+        let _ = sys_handle
+            .spawn_ball(Ball {
+                id: wreck_id,
+                type_id: wreck_type_id,
+                position: pos,
+                velocity: DVec3::ZERO,
+                max_velocity: 0.0,
+                inertia: 1.0,
+                mass: 50_000_000.0,
+                radius: 120.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            })
+            .await;
+    }
     (wreck_id, loot_items)
 }
 
@@ -358,6 +360,116 @@ pub fn sleeper_blue_loot_for_class(sde: &SdeRegistry, wh_class: u8) -> Option<(T
     Some((comps[idx], (wh_class.max(1) as i64) * 2))
 }
 
+fn build_sleeper_npc_ball_and_entity(
+    sde: &SdeRegistry,
+    solar_system_id: SolarSystemId,
+    bid: i64,
+    tid: TypeId,
+    pos: DVec3,
+    wh_class: u8,
+    blue_loot: Option<(TypeId, i64)>,
+) -> (Ball, eve_destiny::CombatState, ExtendedNpcEntity) {
+    let ball = Ball {
+        id: bid,
+        type_id: tid,
+        position: pos,
+        velocity: DVec3::ZERO,
+        max_velocity: 350.0,
+        inertia: 0.8,
+        mass: 5_000_000.0,
+        radius: 45.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    };
+    let cs = build_type_combat_state_from_sde(sde, tid);
+    let sde_attr = |aid: u16| sde.types.get(&tid).and_then(|t| t.default_attributes.get(&aid).copied());
+    let entity = ExtendedNpcEntity {
+        ball_id: bid,
+        type_id: tid,
+        faction_id: 500_005, // Sleepers
+        archetype: "Sleeper".into(),
+        solar_system_id,
+        spawn_group_id: 0,
+        target_id: None,
+        aggression_threat: HashMap::new(),
+        threat_table: HashMap::new(),
+        bounty_isk: 0.0, // CONCORD pays no bounty for Sleepers
+        optimal_range: 20_000.0,
+        orbit_range: 15_000.0,
+        damage_vector: eve_destiny::DamageVector { em: 80.0, thermal: 80.0, kinetic: 80.0, explosive: 80.0 },
+        entropic_cycles: 0,
+        drifter_overshield_hp: 0.0,
+        drifter_doomsday_fired: false,
+        web_speed_factor: sde_attr(20).filter(|&v| v < 0.0).unwrap_or(-50.0),
+        web_range: 15_000.0,
+        scram_strength: 2.0,
+        scram_range: 12_000.0,
+        neut_amount: 120.0,
+        ecm_jammed: false,
+        // Sleeper logistics: remote shield / armor amounts from SDE `shieldBonus` (68) /
+        // `armorDamageAmount` (84) on the Sleeper type; 0 when the type carries no rep module.
+        remote_shield_rep: sde_attr(68).unwrap_or(0.0),
+        remote_armor_rep: sde_attr(84).unwrap_or(0.0),
+        remote_rep_range: if sde_attr(68).or(sde_attr(84)).unwrap_or(0.0) > 0.0 { 25_000.0 } else { 0.0 },
+        tag_drop_type_id: None,
+        spawn_position: pos,
+        sleeper_wh_class: wh_class,
+        custom_cargo_loot: blue_loot,
+    };
+    (ball, cs, entity)
+}
+
+/// Synchronous activation/tick variant of [`spawn_sleeper_wave_core`] spawning directly into
+/// [`ActivationBallSink`] with zero `get_or_spawn` (`#1542`).
+pub(crate) fn spawn_sleeper_wave_in_activation(
+    target: &mut super::pve_content_providers::ActivationBallSink<'_, '_>,
+    db: &Arc<WorldRepository>,
+    sde: &Arc<SdeRegistry>,
+    combat_ephemeral: &dyn AnyRwLock<CombatRuntimeState>,
+    wh_class: u8,
+    wave: u8,
+    center: DVec3,
+) -> Vec<i64> {
+    if !target.db_read_safe() {
+        return Vec::new();
+    }
+    let solar_system_id = target.solar_system_id();
+    let (trigger_tid, other_tids) = sleeper_npc_types_for_class_and_wave(wh_class, wave);
+    let blue_loot = sleeper_blue_loot_for_class(sde, wh_class);
+    let mut ball_ids = Vec::with_capacity(1 + other_tids.len() + usize::from(wave == 1));
+    let mut entities = Vec::with_capacity(1 + other_tids.len());
+    for (idx, tid) in std::iter::once(trigger_tid).chain(other_tids).enumerate() {
+        let bid = db.with_mut_snapshot(|snap| snap.alloc_entity_id());
+        let pos = center
+            + DVec3::new(((idx as f64) - 1.0) * 2_500.0, ((idx % 2) as f64) * 1_500.0, ((idx / 2) as f64) * 2_000.0);
+        let (ball, cs, entity) =
+            build_sleeper_npc_ball_and_entity(sde, solar_system_id, bid, tid, pos, wh_class, blue_loot);
+        target.spawn_ball_with_combat(ball, cs);
+        entities.push(entity);
+        ball_ids.push(bid);
+    }
+    if !entities.is_empty() {
+        with_mut_combat_runtime_with_locks(db, combat_ephemeral, |rt| {
+            for entity in entities {
+                rt.npc_entities.insert(entity.ball_id, entity);
+            }
+        });
+    }
+    if wave == 1 {
+        let sentry_bid =
+            crate::services::wormhole_pve_seeding::spawn_sleeper_sentry_tower_in_activation(
+                target,
+                db,
+                sde,
+                combat_ephemeral,
+                wh_class,
+                center,
+            );
+        ball_ids.push(sentry_bid);
+    }
+    ball_ids
+}
+
 /// Spawns one wave of Sleeper NPCs (trigger NPC first) into the ballpark and registers them with the
 /// combat runtime with zero CONCORD bounty (`feat:pve.wormhole-sites`). Returns the spawned ball IDs.
 #[allow(clippy::too_many_arguments)]
@@ -371,67 +483,21 @@ pub async fn spawn_sleeper_wave_core(
     wave: u8,
     center: DVec3,
 ) -> Vec<i64> {
+    let Some(sys_handle) = systems.get_handle(solar_system_id) else {
+        return Vec::new();
+    };
     let (trigger_tid, other_tids) = sleeper_npc_types_for_class_and_wave(wh_class, wave);
     let blue_loot = sleeper_blue_loot_for_class(sde, wh_class);
-    let sys_handle = systems.get_or_spawn(solar_system_id);
     let mut ball_ids = Vec::with_capacity(1 + other_tids.len());
     let mut entities = Vec::with_capacity(1 + other_tids.len());
     for (idx, tid) in std::iter::once(trigger_tid).chain(other_tids).enumerate() {
         let bid = db.with_mut_snapshot(|snap| snap.alloc_entity_id());
         let pos = center
             + DVec3::new(((idx as f64) - 1.0) * 2_500.0, ((idx % 2) as f64) * 1_500.0, ((idx / 2) as f64) * 2_000.0);
-        let ball = Ball {
-            id: bid,
-            type_id: tid,
-            position: pos,
-            velocity: DVec3::ZERO,
-            max_velocity: 350.0,
-            inertia: 0.8,
-            mass: 5_000_000.0,
-            radius: 45.0,
-            speed_fraction: 0.0,
-            mode: MovementMode::Stop,
-        };
-        let _ = sys_handle.spawn_ball_with_combat(ball, build_type_combat_state_from_sde(sde, tid)).await;
-        let sde_attr = |aid: u16| sde.types.get(&tid).and_then(|t| t.default_attributes.get(&aid).copied());
-        entities.push(ExtendedNpcEntity {
-                ball_id: bid,
-                type_id: tid,
-                faction_id: 500_005, // Sleepers
-                archetype: "Sleeper".into(),
-                solar_system_id,
-                spawn_group_id: 0,
-                target_id: None,
-                aggression_threat: HashMap::new(),
-                threat_table: HashMap::new(),
-                bounty_isk: 0.0, // CONCORD pays no bounty for Sleepers
-                optimal_range: 20_000.0,
-                orbit_range: 15_000.0,
-                damage_vector: eve_destiny::DamageVector { em: 80.0, thermal: 80.0, kinetic: 80.0, explosive: 80.0 },
-                entropic_cycles: 0,
-                drifter_overshield_hp: 0.0,
-                drifter_doomsday_fired: false,
-                web_speed_factor: sde
-                    .types
-                    .get(&tid)
-                    .and_then(|t| t.default_attributes.get(&20).copied())
-                    .filter(|&v| v < 0.0)
-                    .unwrap_or(-50.0),
-                web_range: 15_000.0,
-                scram_strength: 2.0,
-                scram_range: 12_000.0,
-                neut_amount: 120.0,
-                ecm_jammed: false,
-                // Sleeper logistics: remote shield / armor amounts from SDE `shieldBonus` (68) /
-                // `armorDamageAmount` (84) on the Sleeper type; 0 when the type carries no rep module.
-                remote_shield_rep: sde_attr(68).unwrap_or(0.0),
-                remote_armor_rep: sde_attr(84).unwrap_or(0.0),
-                remote_rep_range: if sde_attr(68).or(sde_attr(84)).unwrap_or(0.0) > 0.0 { 25_000.0 } else { 0.0 },
-                tag_drop_type_id: None,
-                spawn_position: pos,
-                sleeper_wh_class: wh_class,
-                custom_cargo_loot: blue_loot,
-            });
+        let (ball, cs, entity) =
+            build_sleeper_npc_ball_and_entity(sde, solar_system_id, bid, tid, pos, wh_class, blue_loot);
+        let _ = sys_handle.spawn_ball_with_combat(ball, cs).await;
+        entities.push(entity);
         ball_ids.push(bid);
     }
     if !entities.is_empty() {
@@ -519,21 +585,22 @@ pub async fn drop_sleeper_wreck_core(
         }
         wid
     });
-    let _ = systems
-        .get_or_spawn(solar_system_id)
-        .spawn_ball(Ball {
-            id: wreck_id,
-            type_id: wreck_type_id,
-            position: pos,
-            velocity: DVec3::ZERO,
-            max_velocity: 0.0,
-            inertia: 1.0,
-            mass: 50_000.0,
-            radius: 30.0,
-            speed_fraction: 0.0,
-            mode: MovementMode::Stop,
-        })
-        .await;
+    if let Some(sys_handle) = systems.get_handle(solar_system_id) {
+        let _ = sys_handle
+            .spawn_ball(Ball {
+                id: wreck_id,
+                type_id: wreck_type_id,
+                position: pos,
+                velocity: DVec3::ZERO,
+                max_velocity: 0.0,
+                inertia: 1.0,
+                mass: 50_000.0,
+                radius: 30.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            })
+            .await;
+    }
     wreck_id
 }
 
@@ -677,9 +744,10 @@ async fn cleanup_unclaimed_wave_balls(
     if balls.is_empty() {
         return;
     }
-    let sys_handle = systems.get_or_spawn(solar_system_id);
-    for &bid in balls {
-        let _ = sys_handle.remove_ball(bid).await;
+    if let Some(sys_handle) = systems.get_handle(solar_system_id) {
+        for &bid in balls {
+            let _ = sys_handle.remove_ball(bid).await;
+        }
     }
     if remove_from_combat_rt {
         with_mut_combat_runtime_with_locks(db, combat_ephemeral, |rt| {
@@ -930,8 +998,6 @@ async fn handle_pve_site_npc_destruction_core_inner(
         return (None, None, None);
     }
 
-    let sys_handle = systems.get_or_spawn(solar_system_id);
-
     if current_wave < total_waves {
         if let Some(wh) = sleeper_class {
             let next_wave = current_wave + 1;
@@ -954,9 +1020,11 @@ async fn handle_pve_site_npc_destruction_core_inner(
             }
             drop(spawn_guard);
         } else {
-            for b in normal_wave_balls {
-                let cs = build_type_combat_state_from_sde(sde, b.type_id);
-                let _ = sys_handle.spawn_ball_with_combat(b, cs).await;
+            if let Some(sys_handle) = systems.get_handle(solar_system_id) {
+                for b in normal_wave_balls {
+                    let cs = build_type_combat_state_from_sde(sde, b.type_id);
+                    let _ = sys_handle.spawn_ball_with_combat(b, cs).await;
+                }
             }
             drop(spawn_guard);
         }
@@ -1334,7 +1402,6 @@ where
             client_error: None,
         });
     }
-    ensure_system_pve_sites_seeded(ctx, solar_system_id).await;
 
     enum AdvancePrecheck {
         WaitingForSpawn(tokio::sync::watch::Receiver<bool>),
@@ -1428,16 +1495,23 @@ where
         }
     };
 
-    let sys_handle = ctx.systems.get_or_spawn(solar_system_id);
     if !is_sleeper_cache_stabilized {
-        for &bid in &current_balls {
-            if sys_handle.get_ball_snapshot(bid).await.ok().flatten().is_some() {
-                return Err(BridgeRpcError {
-                    code: "WaveNpcsRemaining".into(),
-                    message: format!("Cannot advance site {canonical_site_id}: wave NPC ball {bid} has not been destroyed"),
-                    client_error: None,
-                });
+        if let Some(sys_handle) = ctx.systems.get_handle(solar_system_id) {
+            for &bid in &current_balls {
+                if sys_handle.get_ball_snapshot(bid).await.ok().flatten().is_some() {
+                    return Err(BridgeRpcError {
+                        code: "WaveNpcsRemaining".into(),
+                        message: format!("Cannot advance site {canonical_site_id}: wave NPC ball {bid} has not been destroyed"),
+                        client_error: None,
+                    });
+                }
             }
+        } else if !current_balls.is_empty() {
+            return Err(BridgeRpcError {
+                code: "SystemNotActive".into(),
+                message: format!("Solar system {solar_system_id} is not active"),
+                client_error: None,
+            });
         }
     }
     after_ball_snapshot_await().await;
@@ -1651,17 +1725,22 @@ where
         ),
     };
 
-    for bid in old_balls {
-        let _ = sys_handle.remove_ball(bid).await;
+    let sys_handle_opt = ctx.systems.get_handle(solar_system_id);
+    if let Some(sys_handle) = sys_handle_opt.as_ref() {
+        for bid in old_balls {
+            let _ = sys_handle.remove_ball(bid).await;
+        }
     }
 
     let mut dropped_loot_items = Vec::new();
     let mut escalation_created: Option<EscalatingPathEntry> = None;
 
     if !completed_now {
-        for b in next_balls {
-            let cs = build_type_combat_state_from_sde(&ctx.sde, b.type_id);
-            let _ = sys_handle.spawn_ball_with_combat(b, cs).await;
+        if let Some(sys_handle) = sys_handle_opt.as_ref() {
+            for b in next_balls {
+                let cs = build_type_combat_state_from_sde(&ctx.sde, b.type_id);
+                let _ = sys_handle.spawn_ball_with_combat(b, cs).await;
+            }
         }
         drop(spawn_guard);
     } else {

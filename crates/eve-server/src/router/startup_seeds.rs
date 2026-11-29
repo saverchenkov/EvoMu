@@ -75,6 +75,25 @@ pub(crate) fn run_startup_global_seeds(ctx: &ServerContext) {
     crate::services::cosmetics_ui_ops::ensure_rookie_overview_seeded(ctx);
 }
 
+/// Test/fixture initialization seam replacing legacy `services/` lazy seeding (`#1542`).
+#[cfg(any(test, feature = "testkit"))]
+pub(crate) fn initialize_special_sites_fixture(
+    ctx: &ServerContext,
+    filter_sys: Option<eve_sde::SolarSystemId>,
+) {
+    crate::services::pve_special_sites::ensure_special_sites_initialized(ctx);
+    if let Some(sys_id) = filter_sys {
+        crate::services::pve_special_sites::with_pve_special_reg(ctx, |reg| {
+            crate::services::pve_homefront_sites::ensure_homefront_sites_for_system_locked(
+                ctx, reg, sys_id,
+            );
+            crate::services::pve_special_sites::persist_triglavian_sites_for_system_sde(
+                &ctx.sde, reg, sys_id,
+            );
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

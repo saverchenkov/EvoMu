@@ -102,12 +102,22 @@ fn bare_registry_starts_empty_and_server_context_registers_t2a_providers_in_orde
             has_expire: true,
         },
         SystemContentProviderMetadata {
+            name: PROVIDER_RESOURCE_SITES,
+            has_tick: true,
+            has_expire: false,
+        },
+        SystemContentProviderMetadata {
             name: PROVIDER_HOMEFRONT_SITES,
             has_tick: true,
             has_expire: false,
         },
         SystemContentProviderMetadata {
-            name: PROVIDER_RESOURCE_SITES,
+            name: PROVIDER_EXPLORATION_SITES,
+            has_tick: true,
+            has_expire: false,
+        },
+        SystemContentProviderMetadata {
+            name: PROVIDER_WORMHOLE_SITES,
             has_tick: true,
             has_expire: false,
         },
@@ -1095,11 +1105,13 @@ fn no_hidden_lazy_seed_calls_in_production_router_or_services() {
     collect_non_test_rs_files(&src_root.join("router"), &mut files);
     collect_non_test_rs_files(&src_root.join("services"), &mut files);
 
-    // Deferred to Track 2b-2 / 2c (`ensure_special_sites_initialized`, `ensure_system_pve_sites_seeded`,
-    // `ensure_zarzakh_patrols_and_gate_guns`, exploration signatures/anomalies).
+    // Deferred to Track 2c (`ensure_zarzakh_patrols_and_gate_guns` and remaining content families).
     const LEGACY_HELPERS: &[&str] = &[
+        "ensure_special_sites_initialized",
+        "ensure_system_pve_sites_seeded",
         "ensure_dungeon_rooms_seeded",
         "ensure_all_mentioned_dungeon_seeded",
+        "ensure_homefront_sites_for_system_locked",
         "ensure_homefront_sites_for_system_locked_with_seed",
         "ensure_store_catalog_seeded",
         "ensure_social_extras_mailing_lists_seeded",
@@ -1498,6 +1510,10 @@ async fn shattered_c1_c6_debris_field_c13_exclusion_and_cold_read_purity() {
         )
         .await
         .expect("spawn shattered ship ball");
+    let _shat_sub = shat_h.event_tx.subscribe();
+    ctx.systems
+        .run_content_maintenance_for_active_systems(ctx.now_unix_secs())
+        .expect("seed shattered_sys via subscribed ExplorationSitesContentProvider tick");
 
     let live_combat = ctx
         .dispatch_rpc(&mut shat_sess, "dungeonInstanceCacheMgr", None, "GetCombatAnomalyInstances", &[], &kw, None)
@@ -1637,3 +1653,309 @@ async fn shattered_c1_c6_debris_field_c13_exclusion_and_cold_read_purity() {
         assert_eq!(err.code, "SiteNotFound");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exploration_cold_unseeded_kspace_wake_zero_subscribers_performs_zero_db_writes() {
+    let ctx = new_ctx(1_776_600_000);
+    let jita: SolarSystemId = 30_000_142;
+    assert_eq!(ctx.systems.system_lifecycle_state(jita), SystemLifecycleState::Cold);
+
+    let (e0, c0) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
+    let handle = ctx
+        .systems
+        .wake_for_session_arrival_async(jita, SessionArrivalWakeReason::LoginInSpace)
+        .await
+        .expect("cold Jita wake succeeds");
+
+    assert_eq!(
+        handle.event_tx.receiver_count(),
+        0,
+        "test arrival wake without session subscription must have 0 event subscribers"
+    );
+    assert_eq!(ctx.db.state_epoch(), e0, "unseeded K-space wake must perform 0 DB writes");
+    assert_eq!(ctx.db.tx_commit_count(), c0, "unseeded K-space wake must perform 0 DB commits");
+    assert_eq!(
+        handle.dynamic_ball_count.load(Ordering::Relaxed),
+        0,
+        "unseeded K-space wake with 0 subscribers must spawn 0 exploration/dynamic balls"
+    );
+
+    assert_eq!(
+        ctx.systems.run_content_maintenance_for_active_systems(1_776_600_010),
+        Ok(1)
+    );
+    assert_eq!(
+        ctx.db.state_epoch(),
+        e0,
+        "maintenance tick on unsubscribed live system must perform 0 DB writes"
+    );
+    assert_eq!(
+        ctx.db.tx_commit_count(),
+        c0,
+        "maintenance tick on unsubscribed live system must perform 0 DB commits"
+    );
+    assert!(
+        crate::services::pve_exploration::read_pve_exploration_reg(&ctx, |reg| {
+            !reg.seeded_systems.get(&jita).copied().unwrap_or(false)
+                && reg.sites_by_system.get(&jita).is_none_or(|v| v.is_empty())
+        }),
+        "unsubscribed system must remain unseeded by ExplorationSitesContentProvider"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exploration_stop_and_reactivate_rehydrates_persisted_sites_with_zero_db_writes() {
+    let t0: u64 = 1_776_610_000;
+    let ctx = new_ctx(t0);
+    let k_sys: SolarSystemId = 30_000_144;
+
+    let h1 = ctx
+        .systems
+        .wake_for_session_arrival_async(k_sys, SessionArrivalWakeReason::LoginInSpace)
+        .await
+        .expect("initial K-space wake");
+    let sub1 = h1.event_tx.subscribe();
+    assert_eq!(
+        ctx.systems.run_content_maintenance_for_active_systems(t0 + 1),
+        Ok(1)
+    );
+
+    let (expected_ball_ids, expected_can_ids) =
+        crate::services::pve_exploration::read_pve_exploration_reg(&ctx, |reg| {
+            assert_eq!(reg.seeded_systems.get(&k_sys), Some(&true));
+            let sites = reg.sites_by_system.get(&k_sys).expect("seeded exploration sites");
+            assert!(!sites.is_empty());
+            let mut balls: Vec<i64> = Vec::new();
+            let mut cans: Vec<i64> = Vec::new();
+            for s in sites {
+                if let Some(gid) = s.gate_ball_id {
+                    balls.push(gid);
+                }
+                balls.extend(s.hackable_can_ids.iter().copied());
+                cans.extend(s.hackable_can_ids.iter().copied());
+                balls.extend(s.active_npc_ball_ids.iter().copied());
+            }
+            (balls, cans)
+        });
+    assert!(!expected_ball_ids.is_empty(), "seeded exploration sites must have space balls");
+    assert!(!expected_can_ids.is_empty(), "seeded exploration sites must have hackable cans");
+
+    for _ in 0..50 {
+        let view = h1.view();
+        if expected_ball_ids.iter().all(|bid| view.balls.contains_key(bid)) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    drop(sub1);
+    assert!(ctx.systems.stop_system(k_sys).await, "stop_system succeeds");
+    assert_eq!(ctx.systems.system_lifecycle_state(k_sys), SystemLifecycleState::Cold);
+
+    let (e_re, c_re) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
+    let h2 = ctx
+        .systems
+        .wake_for_session_arrival_async(k_sys, SessionArrivalWakeReason::Jump)
+        .await
+        .expect("reactivate K-space exploration system");
+
+    assert_eq!(ctx.db.state_epoch(), e_re, "reactivation rehydrate must perform 0 DB writes");
+    assert_eq!(ctx.db.tx_commit_count(), c_re, "reactivation rehydrate must perform 0 DB commits");
+    let view2 = h2.view();
+    for bid in &expected_ball_ids {
+        assert!(
+            view2.balls.contains_key(bid),
+            "persisted exploration ball {bid} must rehydrate on reactivation"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exploration_active_subscriber_tick_seeds_once_and_subsequent_ticks_write_zero_db() {
+    let t0: u64 = 1_776_620_000;
+    let ctx = new_ctx(t0);
+    let k_sys: SolarSystemId = 30_000_142;
+
+    let h = ctx
+        .systems
+        .wake_for_session_arrival_async(k_sys, SessionArrivalWakeReason::LoginInSpace)
+        .await
+        .expect("wake Jita");
+    let _sub = h.event_tx.subscribe();
+    assert!(
+        crate::services::pve_exploration::read_pve_exploration_reg(&ctx, |reg| {
+            !reg.seeded_systems.get(&k_sys).copied().unwrap_or(false)
+        }),
+        "must remain unseeded before subscribed maintenance tick"
+    );
+
+    assert_eq!(
+        ctx.systems.run_content_maintenance_for_active_systems(t0 + 1),
+        Ok(1)
+    );
+    let first_ball = crate::services::pve_exploration::read_pve_exploration_reg(&ctx, |reg| {
+        assert_eq!(reg.seeded_systems.get(&k_sys), Some(&true));
+        let sites = reg.sites_by_system.get(&k_sys).expect("seeded Jita sites");
+        assert!(!sites.is_empty());
+        sites
+            .iter()
+            .flat_map(|s| {
+                s.gate_ball_id
+                    .into_iter()
+                    .chain(s.hackable_can_ids.iter().copied())
+                    .chain(s.active_npc_ball_ids.iter().copied())
+            })
+            .next()
+            .expect("at least one seeded exploration ball id")
+    });
+    for _ in 0..50 {
+        if h.view().balls.contains_key(&first_ball) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        h.view().balls.contains_key(&first_ball),
+        "subscribed ExplorationSitesContentProvider::tick must materialize seeded exploration ball"
+    );
+
+    let (e_post, c_post) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
+    assert_eq!(
+        ctx.systems.run_content_maintenance_for_active_systems(t0 + 2),
+        Ok(1)
+    );
+    assert_eq!(
+        ctx.db.state_epoch(),
+        e_post,
+        "subsequent subscribed maintenance ticks must perform 0 DB writes"
+    );
+    assert_eq!(
+        ctx.db.tx_commit_count(),
+        c_post,
+        "subsequent subscribed maintenance ticks must perform 0 DB commits"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exploration_pochven_activation_seeds_hypnosian_sleepers_and_hive_without_dispatch_hook() {
+    let t0: u64 = 1_776_630_000;
+    let ctx = new_ctx(t0);
+    let pochven_sys = first_pochven_system(&ctx.sde);
+    assert_eq!(ctx.systems.system_lifecycle_state(pochven_sys), SystemLifecycleState::Cold);
+
+    let h = ctx
+        .systems
+        .wake_for_session_arrival_async(pochven_sys, SessionArrivalWakeReason::Jump)
+        .await
+        .expect("wake Pochven via ExplorationSitesContentProvider");
+
+    let expected_hive_site_id = format!("PVE-POCHVEN-HIVE-{pochven_sys}");
+    let hive_npcs = crate::services::pve_exploration::read_pve_exploration_reg(&ctx, |reg| {
+        assert_eq!(reg.seeded_systems.get(&pochven_sys), Some(&true));
+        let hive = reg
+            .sites_by_system
+            .get(&pochven_sys)
+            .and_then(|v| v.iter().find(|s| s.site_id == expected_hive_site_id))
+            .expect("Torpid Sleeper Hive site must be persisted on Pochven activation");
+        assert!(!hive.active_npc_ball_ids.is_empty());
+        hive.active_npc_ball_ids.clone()
+    });
+    let (celestial_ids, hive_ids): (Vec<i64>, Vec<i64>) = {
+        let rt = ctx.combat_ephemeral.read().unwrap_or_else(|e| e.into_inner());
+        let celestial = rt
+            .npc_entities
+            .iter()
+            .filter(|(_, n)| {
+                n.solar_system_id == pochven_sys
+                    && n.archetype == "PochvenHypnosianSleeper"
+                    && n.spawn_group_id == 0
+            })
+            .map(|(&bid, _)| bid)
+            .collect();
+        let hive = rt
+            .npc_entities
+            .iter()
+            .filter(|(_, n)| {
+                n.solar_system_id == pochven_sys
+                    && n.archetype == "PochvenHypnosianSleeper"
+                    && n.spawn_group_id == 9006
+            })
+            .map(|(&bid, _)| bid)
+            .collect();
+        (celestial, hive)
+    };
+    assert!(!celestial_ids.is_empty(), "Pochven celestial Hypnosian defenders missing");
+    assert_eq!(hive_ids.len(), hive_npcs.len(), "Torpid Sleeper Hive defenders missing");
+    let balls = &h.view().balls;
+    for bid in celestial_ids.iter().chain(hive_ids.iter()) {
+        assert!(balls.contains_key(bid), "Pochven Hypnosian ball {bid} must exist in ballpark");
+    }
+
+    assert!(ctx.systems.stop_system(pochven_sys).await);
+    let (e_re, c_re) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
+    let h2 = ctx
+        .systems
+        .wake_for_session_arrival_async(pochven_sys, SessionArrivalWakeReason::LoginInSpace)
+        .await
+        .expect("re-wake Pochven");
+    assert_eq!(ctx.db.state_epoch(), e_re, "Pochven re-wake must perform 0 DB writes");
+    assert_eq!(ctx.db.tx_commit_count(), c_re, "Pochven re-wake must perform 0 DB commits");
+    for bid in &hive_ids {
+        assert!(h2.view().balls.contains_key(bid), "Hive Hypnosian {bid} must rehydrate");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wormhole_provider_cold_kspace_wake_hydrates_k162_pochven_wormhole_and_guards() {
+    let t0: u64 = 1_776_640_000;
+    let ctx = new_ctx(t0);
+    let k_sys: SolarSystemId = 30_000_144;
+    let poch_sys = first_pochven_system(&ctx.sde);
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.cosmic_signatures
+            .entry(k_sys)
+            .or_default()
+            .push(eve_db::CosmicSignatureRecord {
+                signature_id: "K162-PCH-901".into(),
+                solar_system_id: k_sys,
+                sig_group: "Wormhole".into(),
+                type_name: "Unstable Wormhole (K162)".into(),
+                position: [20_000_000.0, 0.0, 0.0],
+                signal_strength: 0.0,
+                wormhole_type_id: Some(26_272),
+                destination_system_id: Some(poch_sys),
+                created_unix: t0,
+                lifetime_seconds: 86_400,
+                max_mass_kg: 1_000_000_000.0,
+                remaining_mass_kg: 1_000_000_000.0,
+                max_jump_mass_kg: 410_000_000.0,
+                collapsed: false,
+            });
+    });
+
+    let (e0, c0) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
+    let h = ctx
+        .systems
+        .wake_for_session_arrival_async(k_sys, SessionArrivalWakeReason::LoginInSpace)
+        .await
+        .expect("wake K-space with persisted K162- Pochven wormhole");
+
+    assert_eq!(ctx.db.state_epoch(), e0, "WormholeContentProvider K162 hydration performs 0 DB writes");
+    assert_eq!(ctx.db.tx_commit_count(), c0, "WormholeContentProvider K162 hydration performs 0 DB commits");
+
+    let anchor_id = crate::services::wormhole_lifecycle_ops::wormhole_exit_item_id_for_signature(
+        k_sys,
+        "PCH-901",
+    );
+    let g0 = anchor_id.saturating_add(10);
+    let g1 = anchor_id.saturating_add(11);
+    let balls = &h.view().balls;
+    assert_eq!(balls.get(&anchor_id).map(|b| b.type_id), Some(26_272));
+    assert_eq!(balls.get(&g0).map(|b| b.type_id), Some(48_087));
+    assert_eq!(balls.get(&g1).map(|b| b.type_id), Some(48_092));
+
+    let rt = ctx.combat_ephemeral.read().unwrap_or_else(|e| e.into_inner());
+    assert!(rt.npc_entities.contains_key(&g0), "guard 48087 must have combat AI");
+    assert!(rt.npc_entities.contains_key(&g1), "guard 48092 must have combat AI");
+}
+

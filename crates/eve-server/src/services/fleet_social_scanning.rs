@@ -215,12 +215,6 @@ pub(crate) async fn handle_scanning_and_wormholes(
                         .unwrap_or_default()
                 })
             } else {
-                if !crate::services::pve_exploration::read_pve_exploration_reg(ctx, |reg| {
-                    reg.seeded_systems.get(&sys_id).copied().unwrap_or(false)
-                }) {
-                    crate::services::pve_exploration::ensure_system_pve_sites_seeded(ctx, sys_id)
-                        .await;
-                }
                 match read_system_signatures_ready(ctx, sys_id, now_unix) {
                     Some((ready_sigs, _)) => ready_sigs,
                     _ => ensure_system_signatures(ctx, sys_id).await,
