@@ -75,7 +75,9 @@ fn initial_wire_tick_subscription(
             .solar_system_id
             .filter(|&s| s > 0 && ctx.sde.solar_systems.contains_key(&s))
         {
-            return (Some(sid), ctx.systems.get_or_spawn(sid).subscribe());
+            if let Some(handle) = ctx.systems.get_handle(sid) {
+                return (Some(sid), handle.subscribe());
+            }
         }
     }
     // Pre-character, unauthenticated, and docked sessions without View Outside hold a closed
@@ -540,5 +542,32 @@ mod tests {
             bind_out.out_frames
         );
         assert!(matches!(wire.wire_state.destiny, DestinyStream::Live { .. }));
+    }
+
+    #[tokio::test]
+    async fn in_space_session_on_cold_system_does_not_wake_on_wire_init() {
+        let ctx = ServerContext::new();
+        let sys_id = 30_000_142_u32;
+        assert!(ctx.systems.get_handle(sys_id).is_none());
+
+        let mut space_sess = SessionState::new(91_542_099);
+        space_sess.user_id = Some(91_542);
+        space_sess.character_id = Some(91_542_001);
+        space_sess.solar_system_id = Some(sys_id);
+        space_sess.station_id = None;
+        space_sess.structure_id = None;
+        space_sess.ship_id = Some(101_542_001);
+
+        let mut wire = ClientWireSession::from_session(&ctx, space_sess);
+        assert!(wire.subscribed_sys_id.is_none());
+        assert!(ctx.systems.get_handle(sys_id).is_none());
+        assert_eq!(
+            ctx.systems.system_lifecycle_state(sys_id),
+            SystemLifecycleState::Cold
+        );
+        let (frames, pkts) = wire.drain_pending_frames();
+        assert!(frames.is_empty());
+        assert!(pkts.is_empty());
+        assert!(ctx.systems.get_handle(sys_id).is_none());
     }
 }

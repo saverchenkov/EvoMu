@@ -342,6 +342,12 @@ async fn mutant_kill_tourney_arena_teleport_db_ship_and_notifications() {
             .unwrap(),
         PyRep::Bool(true)
     );
+    assert_eq!(
+        ctx.systems.last_wake_reason(30_000_144),
+        Some(crate::system_actor::SystemWakeReason::SessionArrival(
+            crate::system_actor::SessionArrivalWakeReason::Jump,
+        ))
+    );
     ctx.db.with_snapshot(|snap| {
         let ch = &snap.characters[&char_id];
         assert_eq!(ch.solar_system_id, 30_000_144);
@@ -372,4 +378,72 @@ async fn mutant_kill_tourney_arena_teleport_db_ship_and_notifications() {
     let leave_notes = ctx.drain_notifications_for_char(char_id);
     assert!(leave_notes.iter().any(|n| n.event == "OnSessionChanged"));
     assert!(leave_notes.iter().any(|n| n.event == "OnLeaveTournamentSystem"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tourney_arena_teleport_to_arena_activation_failure_fails_closed() {
+    let ctx = test_ctx();
+    let char_id = 90_000_001_i64;
+    let mut sess = auth_session(1, char_id, 98_000_001, 30_000_142);
+    let kw = HashMap::new();
+    let arena_sys = 30_000_144_u32;
+    let _ = register_tourney_setup(
+        &ctx,
+        23,
+        "AT Fail-Closed Verify",
+        arena_sys as i64,
+        TourneyArenaSystem {
+            combat_beacons: vec![9103],
+            warp_bubbles: vec![9104],
+        },
+    )
+    .unwrap();
+
+    let now = ctx.now_unix();
+    let ship_id = 880_700_099_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut store = load_store(&*snap);
+        let mut m = TourneyMatch::new(702, 23, arena_sys as i64, 100, 600, 300, 1);
+        m.referees.push(char_id);
+        store.matches.insert(702, m);
+        store.active_match_id = Some(702);
+        save_store(snap, &store, now);
+
+        snap.items.insert(
+            ship_id,
+            eve_db::InventoryItemRecord {
+                item_id: ship_id,
+                type_id: 587,
+                owner_id: char_id,
+                location_id: 60_003_760,
+                flag: eve_db::InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.active_ship_id = ship_id;
+            ch.home_station_id = 60_003_760;
+        }
+    });
+
+    assert!(ctx.systems.get_handle(arena_sys).is_none());
+    ctx.systems.set_force_publish_wouldblock_for_test(true);
+    let err = handle(&ctx, &mut sess, "tourneyMgr", "TeleportToArena", &[PyRep::Integer(702)], &kw)
+        .await
+        .unwrap()
+        .unwrap_err();
+    ctx.systems.set_force_publish_wouldblock_for_test(false);
+    assert_eq!(err.code, "SystemUnavailable");
+    assert!(err.client_error.is_some());
+    assert!(ctx.systems.get_handle(arena_sys).is_none());
+    ctx.db.with_snapshot(|snap| {
+        let ch = &snap.characters[&char_id];
+        assert_eq!(ch.solar_system_id, 30_000_142);
+        assert_eq!(ch.station_id, Some(60_003_760));
+        let sh = &snap.items[&ship_id];
+        assert_eq!(sh.location_id, 60_003_760);
+        assert_eq!(sh.flag, eve_db::InventoryFlag::Hangar);
+    });
 }

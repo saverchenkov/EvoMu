@@ -327,6 +327,112 @@ async fn structure_defense_volley_target_locking_weapon_activation_and_auto_defe
     assert!(sys_handle.get_target_locks(st_id).await.unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn cold_system_structure_add_target_and_module_activate_reject_without_waking() {
+    let ctx = test_ctx_with_clock(1_800_000_000);
+    let cold_sys = ctx
+        .sde
+        .solar_systems
+        .values()
+        .find(|s| s.security_status < -0.2 && s.solar_system_id < 31_000_000)
+        .map(|s| s.solar_system_id)
+        .unwrap();
+    let (launcher_tid, _) = ctx
+        .sde
+        .types
+        .values()
+        .find_map(|t| matches!(t.group_id, 1327 | 1562).then_some((t.type_id, t.group_id)))
+        .unwrap();
+
+    let gunner_id = 910_951_i64;
+    let corp_id = 98_900_951_i64;
+    let st_id = 1_000_000_990_951_i64;
+    let mod_id = 910_953_i64;
+    let target_ship = 910_955_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let g_ch = clone_char_with(snap, gunner_id, "ColdGunner", corp_id, cold_sys, st_id);
+        snap.characters.insert(gunner_id, g_ch);
+        snap.corporations.insert(
+            corp_id,
+            CorporationRecord {
+                corporation_id: corp_id,
+                ceo_id: gunner_id,
+                ..Default::default()
+            },
+        );
+        snap.structures.insert(
+            st_id,
+            UpwellStructureRecord {
+                structure_id: st_id,
+                type_id: 35_834,
+                owner_corp_id: corp_id,
+                solar_system_id: cold_sys,
+                name: "Cold Keepstar".into(),
+                position: [0.0, 0.0, 0.0],
+                state: "ShieldVulnerable".into(),
+                quantum_core_installed: true,
+                fuel_blocks: 1_000,
+                shield_hp: 1_000_000.0,
+                armor_hp: 1_000_000.0,
+                hull_hp: 1_000_000.0,
+                reinforced_until_unix: 0,
+                last_damage_tick: 0,
+                last_damage_unix: 0,
+                self_destruct_at_unix: None,
+            },
+        );
+        snap.items.insert(
+            mod_id,
+            InventoryItemRecord {
+                item_id: mod_id,
+                type_id: launcher_tid,
+                owner_id: corp_id,
+                location_id: st_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.module_online_states.insert(mod_id, true);
+        let mut ext = load_ext_state(snap);
+        ext.active_pilot_by_structure.insert(st_id, gunner_id);
+        save_ext_state(snap, &ext);
+    });
+
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    let mut sess = SessionState::new(1);
+    sess.user_id = Some(gunner_id as u64);
+    sess.character_id = Some(gunner_id);
+    sess.corporation_id = Some(corp_id);
+    sess.solar_system_id = Some(cold_sys);
+    sess.ship_id = Some(st_id);
+
+    let add_err = handle_structure_add_target(&ctx, &sess, gunner_id, st_id, target_ship)
+        .await
+        .unwrap_err();
+    assert_eq!(add_err.code, "TargetingFailed");
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+
+    let act_err = handle_structure_module_activate(
+        &ctx,
+        &mut sess,
+        gunner_id,
+        st_id,
+        mod_id,
+        "fx",
+        Some(target_ship),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(act_err.code, "StructureNotInSpace");
+    assert!(act_err.client_error.is_some());
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+}
+
 #[cfg(test)]
 #[path = "structure_weapons_ops_extra_unit_tests.rs"]
 mod extra_unit_tests;

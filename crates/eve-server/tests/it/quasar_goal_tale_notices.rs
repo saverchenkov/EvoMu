@@ -69,6 +69,11 @@ pub(crate) fn seq(field: u32, id: u64, out: &mut Vec<u8>) {
 }
 
 async fn kill_rat(ctx: &ServerContext, killer: i64) {
+    let _ = ctx
+        .systems
+        .wake_for_gm_command_async(30_000_142, "test_setup")
+        .await
+        .expect("wake Jita");
     let npc = spawn_specialized_npc_entity(ctx, 30_000_142, 10035, "BeltRat", 1, Default::default()).await;
     destroy_specialized_npc_and_queue_bounty(ctx, 30_000_142, npc, killer).await;
 }

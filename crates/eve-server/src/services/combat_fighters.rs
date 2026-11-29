@@ -37,20 +37,8 @@ pub async fn apply_damage_to_fighter_squadron(
     fighter_ball_id: i64,
     damage: DamageVector,
 ) -> (u32, u32, bool) {
-    let sys_handle = match ctx.systems.get_handle(solar_system_id) {
-        Some(h) => h,
-        None => {
-            if ctx
-                .systems
-                .snapshot_fighters_for_system(solar_system_id)
-                .active_fighters
-                .contains_key(&fighter_ball_id)
-            {
-                ctx.systems.get_or_spawn(solar_system_id)
-            } else {
-                return (0, 0, false);
-            }
-        }
+    let Some(sys_handle) = ctx.systems.get_handle(solar_system_id) else {
+        return (0, 0, false);
     };
     if let Err(e) = ctx
         .systems

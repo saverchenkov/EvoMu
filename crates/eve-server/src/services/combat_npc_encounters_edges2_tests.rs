@@ -73,6 +73,11 @@ async fn handle_destroyed_dedup_wh_zero_bounty_and_wave_advancement_without_npc(
     let ctx = test_ctx();
     let cid = 90_000_001_i64;
     let sys_id = 30_000_142_u32;
+    let _ = ctx
+        .systems
+        .wake_for_gm_command_async(sys_id, "test_setup")
+        .await
+        .expect("wake sys_id");
 
     // 1. Missing NPC entity entry still steps encounter waves without panicking
     let spawned_balls = create_custom_encounter_site(

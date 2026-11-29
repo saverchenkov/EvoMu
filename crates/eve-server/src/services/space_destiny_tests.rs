@@ -4411,3 +4411,148 @@ async fn cold_system_ticks_cleanups_and_tourney_return_do_not_spawn() {
         assert_eq!(snap.items[&gm_ship].location_id, home_st_id);
     });
 }
+
+#[tokio::test]
+async fn update_state_request_cold_system_gates_spoofed_and_records_login_in_space() {
+    let ctx = test_ctx();
+    let kw = HashMap::new();
+    let corp_id = 98_000_001_i64;
+    let sys_space = 30_000_144_u32;
+    let sys_struct = 30_000_145_u32;
+    let char_space = 955_801_i64;
+    let ship_space = 955_802_i64;
+    let char_struct = 955_803_i64;
+    let st_id = 1_000_000_955_804_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let base_ch = snap.characters.values().next().expect("demo char").clone();
+
+        let mut ch_space = base_ch.clone();
+        ch_space.character_id = char_space;
+        ch_space.user_id = char_space as u64;
+        ch_space.corporation_id = corp_id;
+        ch_space.solar_system_id = sys_space;
+        ch_space.station_id = Some(60_003_760);
+        ch_space.structure_id = None;
+        ch_space.active_ship_id = ship_space;
+        snap.characters.insert(char_space, ch_space);
+
+        let mut ch_st = base_ch;
+        ch_st.character_id = char_struct;
+        ch_st.user_id = char_struct as u64;
+        ch_st.corporation_id = corp_id;
+        ch_st.solar_system_id = sys_struct;
+        ch_st.station_id = None;
+        ch_st.structure_id = Some(st_id);
+        ch_st.active_ship_id = ship_space + 10;
+        snap.characters.insert(char_struct, ch_st);
+
+        snap.structures.insert(
+            st_id,
+            eve_db::UpwellStructureRecord {
+                structure_id: st_id,
+                type_id: 35_832,
+                owner_corp_id: corp_id,
+                solar_system_id: sys_struct,
+                name: "Cold View Outside Citadel".into(),
+                position: [0.0, 0.0, 0.0],
+                state: "ShieldVulnerable".into(),
+                quantum_core_installed: true,
+                fuel_blocks: 500,
+                shield_hp: 100_000.0,
+                armor_hp: 100_000.0,
+                hull_hp: 100_000.0,
+                reinforced_until_unix: 0,
+                last_damage_tick: 0,
+                last_damage_unix: 0,
+                self_destruct_at_unix: None,
+            },
+        );
+    });
+
+    assert!(ctx.systems.get_handle(sys_space).is_none());
+    assert!(ctx.systems.get_handle(sys_struct).is_none());
+
+    // 1. Spoofed in-space session for a DB-docked pilot must leave cold system cold.
+    let mut spoof_sess = make_session(char_space, corp_id, Some(sys_space), Some(ship_space), 0);
+    assert_eq!(
+        handle(&ctx, &mut spoof_sess, None, "beyonce", "UpdateStateRequest", &[], &kw)
+            .await
+            .unwrap()
+            .unwrap(),
+        PyRep::None
+    );
+    assert!(ctx.systems.get_handle(sys_space).is_none());
+
+    // 2. Spoofed wrong active_ship_id must leave cold system cold.
+    ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&char_space).unwrap();
+        ch.station_id = None;
+        ch.active_ship_id = ship_space + 1;
+        put_item(
+            snap,
+            Some(ship_space),
+            587,
+            char_space,
+            i64::from(sys_space),
+            InventoryFlag::None,
+            1,
+            true,
+        );
+    });
+    assert_eq!(
+        handle(&ctx, &mut spoof_sess, None, "beyonce", "UpdateStateRequest", &[], &kw)
+            .await
+            .unwrap()
+            .unwrap(),
+        PyRep::None
+    );
+    assert!(ctx.systems.get_handle(sys_space).is_none());
+
+    // 3. Valid in-space pilot surfaces SystemUnavailable when wake fails.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_space).unwrap().active_ship_id = ship_space;
+    });
+    ctx.systems.set_force_publish_wouldblock_for_test(true);
+    let err = handle(&ctx, &mut spoof_sess, None, "beyonce", "UpdateStateRequest", &[], &kw)
+        .await
+        .unwrap()
+        .unwrap_err();
+    ctx.systems.set_force_publish_wouldblock_for_test(false);
+    assert_eq!(err.code, "SystemUnavailable");
+    assert!(err.client_error.is_some());
+    assert!(ctx.systems.get_handle(sys_space).is_none());
+
+    // 4. Valid in-space pilot wakes cold system with SessionArrival(LoginInSpace).
+    assert_eq!(
+        handle(&ctx, &mut spoof_sess, None, "beyonce", "UpdateStateRequest", &[], &kw)
+            .await
+            .unwrap()
+            .unwrap(),
+        PyRep::None
+    );
+    assert_eq!(
+        ctx.systems.last_wake_reason(sys_space),
+        Some(crate::system_actor::SystemWakeReason::SessionArrival(
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        ))
+    );
+
+    // 5. Valid docked-structure View Outside wakes cold system with SessionArrival(LoginInSpace).
+    let mut struct_sess = make_session(char_struct, corp_id, Some(sys_struct), None, 0);
+    struct_sess.session_id = 711;
+    struct_sess.structure_id = Some(st_id);
+    assert_eq!(
+        handle(&ctx, &mut struct_sess, None, "beyonce", "UpdateStateRequest", &[], &kw)
+            .await
+            .unwrap()
+            .unwrap(),
+        PyRep::None
+    );
+    assert_eq!(
+        ctx.systems.last_wake_reason(sys_struct),
+        Some(crate::system_actor::SystemWakeReason::SessionArrival(
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        ))
+    );
+}

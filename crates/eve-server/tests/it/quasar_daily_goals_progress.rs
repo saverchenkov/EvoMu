@@ -364,6 +364,11 @@ async fn test_pve_and_quasar_daily_goals_sde_seeding_and_gameplay_progression() 
     let _ = drain_notices(&mut rx);
 
     // (c) DestroyNPC (1 NPC kill -> partial progress 1/25)
+    let _ = ctx
+        .systems
+        .wake_for_gm_command_async(30_000_142, "test_setup")
+        .await
+        .expect("wake Jita");
     let npc_ball = eve_server::services::combat_crimewatch::combat_npc_ai::spawn_specialized_npc_entity(
         &ctx,
         30_000_142,

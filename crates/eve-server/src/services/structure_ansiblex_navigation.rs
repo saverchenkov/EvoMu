@@ -15,6 +15,44 @@ fn err(code: &str, message: impl Into<String>) -> BridgeRpcError {
     }
 }
 
+fn collect_structure_ozone_stacks(
+    snap: &eve_db::WorldStateSnapshot,
+    structure_id: i64,
+) -> (Vec<i64>, i64) {
+    let mut stack_ids: Vec<i64> = snap
+        .items
+        .values()
+        .filter(|i| {
+            i.location_id == structure_id
+                && matches!(
+                    i.flag,
+                    InventoryFlag::StructureFuel | InventoryFlag::SpecializedFuelBay
+                )
+                && i.type_id == LIQUID_OZONE_TYPE_ID
+                && i.quantity > 0
+        })
+        .map(|i| i.item_id)
+        .collect();
+    stack_ids.sort_unstable();
+    let total_ozone: i64 = stack_ids
+        .iter()
+        .filter_map(|sid| snap.items.get(sid))
+        .map(|i| i64::from(i.quantity))
+        .sum();
+    (stack_ids, total_ozone)
+}
+
+fn insufficient_liquid_ozone_error(ozone_cost: i64) -> BridgeRpcError {
+    let msg = format!(
+        "Ansiblex gate requires at least {ozone_cost} units of Liquid Ozone in StructureFuel bay"
+    );
+    BridgeRpcError::with_client_error(
+        "InsufficientLiquidOzone",
+        msg.clone(),
+        eve_proto::ClientError::CustomInfo(msg),
+    )
+}
+
 pub const ANSIBLEX_TYPE_ID: u32 = 35841;
 pub const LIQUID_OZONE_TYPE_ID: u32 = 16273;
 pub const ANSIBLEX_MAX_MASS_KG: f64 = 1_480_000_000.0;
@@ -320,6 +358,28 @@ pub(crate) async fn handle_cmd_jump_through_structure_stargate(ctx: &ServerConte
     let _dest_sys_info = ctx.sde.solar_systems.get(&dest_sys_id).ok_or_else(|| err("InvalidDestination", format!("Destination system {dest_sys_id} not in SDE")))?;
     let dist_ly = crate::services::space_destiny::space_nav_travel::distance_ly(ctx, sys_id, dest_sys_id).max(0.01);
     let ozone_cost = ((ship_ball.mass * dist_ly * 0.000003 + 50.0).round() as i64).max(50);
+    let has_enough_ozone = ctx.db.with_snapshot(|snap| {
+        let (_, total_ozone) = collect_structure_ozone_stacks(snap, structure_id);
+        total_ozone >= ozone_cost
+    });
+    if !has_enough_ozone {
+        return Err(insufficient_liquid_ozone_error(ozone_cost));
+    }
+    let new_handle = ctx
+        .systems
+        .wake_for_session_arrival_async(
+            dest_sys_id,
+            crate::system_actor::SessionArrivalWakeReason::Jump,
+        )
+        .await
+        .map_err(|e| {
+            let msg = e.to_string();
+            BridgeRpcError::with_client_error(
+                "SystemUnavailable",
+                msg.clone(),
+                eve_proto::ClientError::CustomInfo(msg),
+            )
+        })?;
     let Some(taken) = old_handle.take_ball(ship_id).await else {
         return Err(err(
             "SystemTransitionFailed",
@@ -328,24 +388,9 @@ pub(crate) async fn handle_cmd_jump_through_structure_stargate(ctx: &ServerConte
     };
     let prev_combat_state = taken.combat_state.clone();
     let committed_res = ctx.db.try_with_mut_snapshot(|snap| {
-        let mut stack_ids: Vec<i64> = snap
-            .items
-            .values()
-            .filter(|i| {
-                i.location_id == structure_id
-                    && matches!(i.flag, InventoryFlag::StructureFuel | InventoryFlag::SpecializedFuelBay)
-                    && i.type_id == LIQUID_OZONE_TYPE_ID
-                    && i.quantity > 0
-            })
-            .map(|i| i.item_id)
-            .collect();
-        let total_ozone: i64 = stack_ids
-            .iter()
-            .filter_map(|sid| snap.items.get(sid))
-            .map(|i| i64::from(i.quantity))
-            .sum();
+        let (stack_ids, total_ozone) = collect_structure_ozone_stacks(snap, structure_id);
         if total_ozone < ozone_cost {
-            return Err(err("InsufficientLiquidOzone", format!("Ansiblex gate requires at least {ozone_cost} units of Liquid Ozone in StructureFuel bay")));
+            return Err(insufficient_liquid_ozone_error(ozone_cost));
         }
         {
             let ch = snap.characters.get(&char_id).ok_or_else(|| {
@@ -362,7 +407,6 @@ pub(crate) async fn handle_cmd_jump_through_structure_stargate(ctx: &ServerConte
                 ));
             }
         }
-        stack_ids.sort_unstable();
         let mut remaining = ozone_cost;
         for sid in stack_ids {
             if remaining <= 0 {
@@ -383,7 +427,7 @@ pub(crate) async fn handle_cmd_jump_through_structure_stargate(ctx: &ServerConte
             }
         }
         if remaining > 0 {
-            return Err(err("InsufficientLiquidOzone", format!("Ansiblex gate requires at least {ozone_cost} units of Liquid Ozone in StructureFuel bay")));
+            return Err(insufficient_liquid_ozone_error(ozone_cost));
         }
         let updated_ch = crate::router::apply_character_transition_in_snap(
             snap,
@@ -415,7 +459,6 @@ pub(crate) async fn handle_cmd_jump_through_structure_stargate(ctx: &ServerConte
     crate::sp6_lifecycle::abort_self_destruct_for_ship(ctx, ship_id);
     crate::services::space_destiny::space_warp_jump::deactivate_ship_modules_on_leave_space(ctx, char_id, ship_id);
     ctx.sync_character_local_chat(char_id, Some(sys_id), dest_sys_id);
-    let new_handle = ctx.systems.get_or_spawn(dest_sys_id);
     let mut new_ball = taken.ball;
     new_ball.position = dest_st_pos + glam::DVec3::new(1_500.0, 0.0, 0.0);
     new_ball.velocity = glam::DVec3::ZERO;

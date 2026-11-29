@@ -499,11 +499,19 @@ pub async fn handle_structure_add_target(
         Ok((st.solar_system_id, st.type_id))
     })?;
 
+    let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+        return Err(BridgeRpcError::targeting_failed(
+            Some(structure_id),
+            Some(target_id),
+            eve_proto::UserErrorKey::CantShipNotPresent,
+            "structure_not_in_space",
+            "Structure ball not in space",
+        ));
+    };
     ensure_structure_ball_in_space(ctx, sys_id, structure_id).await;
     if ctx.db.with_snapshot(|s| s.structures.contains_key(&target_id)) {
         ensure_structure_ball_in_space(ctx, sys_id, target_id).await;
     }
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
     let Some((_, st_ball)) = sys_handle.get_ball_snapshot(structure_id).await.unwrap_or(None) else {
         return Err(BridgeRpcError::targeting_failed(
             Some(structure_id),
@@ -834,8 +842,15 @@ pub async fn handle_structure_module_activate(
         ));
     }
 
+    let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+        let msg = "Structure ball not in space".to_string();
+        return Err(BridgeRpcError::with_client_error(
+            "StructureNotInSpace",
+            msg.clone(),
+            eve_proto::ClientError::CustomInfo(msg),
+        ));
+    };
     ensure_structure_ball_in_space(ctx, sys_id, structure_id).await;
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
     let st_pos = DVec3::from_array(st.position);
     let st_radius = ctx
         .sde

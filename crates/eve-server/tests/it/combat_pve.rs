@@ -2096,8 +2096,18 @@ async fn test_feat_corporation_corp_project_contribution_methods_e2e() {
 
     // 1. Kill NPCs: matching system advances, non-matching system does not
     let npc_type_id = ctx.sde.types.iter().find(|(_, t)| t.category_id == 11 && t.published).map(|(&id, _)| id).unwrap_or(10_000_001);
+    let _ = ctx
+        .systems
+        .wake_for_gm_command_async(jita_sys, "test_setup")
+        .await
+        .expect("wake jita_sys");
     let npc_jita = spawn_specialized_npc_entity(&ctx, jita_sys, npc_type_id, "Pirate", 4001, DVec3::new(1_000.0, 0.0, 0.0)).await;
     let _ = destroy_specialized_npc_and_queue_bounty(&ctx, jita_sys, npc_jita, PILOT_2).await;
+    let _ = ctx
+        .systems
+        .wake_for_gm_command_async(30_000_144, "test_setup")
+        .await
+        .expect("wake 30_000_144");
     let npc_other = spawn_specialized_npc_entity(&ctx, 30_000_144, npc_type_id, "Pirate", 4001, DVec3::new(1_000.0, 0.0, 0.0)).await;
     let _ = destroy_specialized_npc_and_queue_bounty(&ctx, 30_000_144, npc_other, PILOT_2).await;
 

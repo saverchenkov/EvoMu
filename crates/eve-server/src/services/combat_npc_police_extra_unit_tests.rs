@@ -450,6 +450,13 @@ async fn mutant_killers_sec_threshold_contraband_table_blockade_runner_navy_only
     assert!(step_empire_navy_patrols(&ctx, nullsec_id).await.is_empty());
 
     let empty_highsec = 30_000_144_u32; // Perimeter (Caldari highsec, no piloted ship spawned)
+    assert!(step_empire_navy_patrols(&ctx, empty_highsec).await.is_empty());
+    assert!(ctx.systems.get_handle(empty_highsec).is_none());
+    let _ = ctx
+        .systems
+        .wake_for_gm_command_async(empty_highsec, "test_setup")
+        .await
+        .expect("wake empty_highsec");
     let patrol = step_empire_navy_patrols(&ctx, empty_highsec).await;
     assert_eq!(patrol.len(), 2);
     assert!(step_empire_navy_patrols(&ctx, empty_highsec).await.is_empty());

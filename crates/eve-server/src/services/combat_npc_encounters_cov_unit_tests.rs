@@ -61,6 +61,11 @@ async fn wave_creation_spawn_groups_trigger_and_empty_wave_advancement_and_space
         },
     );
     ctx.sde = Arc::new(sde);
+    let _ = ctx
+        .systems
+        .wake_for_gm_command_async(sys_id, "test_setup")
+        .await
+        .expect("wake sys_id");
 
     // 1. Empty custom site & max_waves=0 clamping + 3-wave SDE spawn group derivation
     assert!(create_custom_encounter_site(&ctx, 1, sys_id, vec![], DVec3::ZERO).await.is_empty());

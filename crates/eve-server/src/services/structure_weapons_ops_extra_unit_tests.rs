@@ -104,6 +104,12 @@ async fn target_locking_error_branches_structure_vs_structure_and_max_locked_tar
         snap.structures.get_mut(&st_id).unwrap().state = "ShieldVulnerable".into();
     });
 
+    let _ = ctx
+        .systems
+        .wake_for_gm_command_async(null_sys, "test_setup")
+        .await
+        .expect("wake null_sys");
+
     // 3. Target ball not on grid -> TargetingFailed
     assert_eq!(
         handle_structure_add_target(&ctx, &sess, gunner_id, st_id, ship_id)
@@ -389,6 +395,12 @@ async fn standup_weapon_highsec_superweapon_charge_capacitor_and_burst_projector
     ctx.db.with_mut_snapshot(|snap| {
         snap.module_online_states.insert(mod_launch, true);
     });
+
+    let _ = ctx
+        .systems
+        .wake_for_gm_command_async(null_sys, "test_setup")
+        .await
+        .expect("wake null_sys");
 
     // 4. TargetRequired & TargetNotLocked
     assert_eq!(

@@ -321,6 +321,11 @@ async fn test_live_corp_project_contribution_methods() {
 
     // Spawn and destroy live NPC in non-matching system (30_000_142)
     let npc_type_id = ctx.sde.types.iter().find(|(_, t)| t.category_id == 11 && t.published).map(|(&id, _)| id).unwrap_or(10_000_001);
+    let _ = ctx
+        .systems
+        .wake_for_gm_command_async(30_000_142, "test_setup")
+        .await
+        .expect("wake Jita");
     let npc_other = eve_server::services::combat_crimewatch::combat_npc_ai::spawn_specialized_npc_entity(
         &ctx, 30_000_142, npc_type_id, "Pirate", 4001, DVec3::new(1_000.0, 0.0, 0.0)
     ).await;
@@ -335,6 +340,11 @@ async fn test_live_corp_project_contribution_methods() {
     );
 
     // Spawn and destroy live NPC in matching system (HIGHSEC 30_000_144)
+    let _ = ctx
+        .systems
+        .wake_for_gm_command_async(HIGHSEC, "test_setup")
+        .await
+        .expect("wake HIGHSEC");
     let npc_matching = eve_server::services::combat_crimewatch::combat_npc_ai::spawn_specialized_npc_entity(
         &ctx, HIGHSEC, npc_type_id, "Pirate", 4001, DVec3::new(1_000.0, 0.0, 0.0)
     ).await;

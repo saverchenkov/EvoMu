@@ -203,13 +203,19 @@ async fn destroy_npc_cache_fallback_custom_loot_tag_bounty_dedup_and_threat_noop
     assert_eq!(bounty2, 0.0);
 
     // 4. Spawn NPC with missing SDE type ID -> safely inserts default fallback without panicking
+    let _ = ctx
+        .systems
+        .wake_for_gm_command_async(sys_id, "test_setup")
+        .await
+        .unwrap();
     let missing_sde_npc =
         spawn_npc_entity_from_sde(&ctx, sys_id, 999_444_333, 2, DVec3::new(500.0, 0.0, 0.0)).await;
     assert!(missing_sde_npc > 0);
     assert!(has_npc_entity(&ctx, missing_sde_npc));
 
-    // 5. Missing solar system step_extended_npc_ai returns cleanly
+    // 5. Missing solar system step_extended_npc_ai returns cleanly without waking
     step_extended_npc_ai(&ctx, 30_999_888).await;
+    assert!(ctx.systems.get_handle(30_999_888).is_none());
 }
 
 #[tokio::test]
