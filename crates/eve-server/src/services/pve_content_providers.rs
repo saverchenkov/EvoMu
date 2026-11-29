@@ -155,19 +155,35 @@ pub(crate) enum ActivationBallSink<'a, 'b> {
 }
 
 impl<'a, 'b> ActivationBallSink<'a, 'b> {
+    pub(crate) fn from_live_handle_parts(
+        solar_system_id: SolarSystemId,
+        registry: &'a SystemRegistry,
+        handle: &'a SystemHandle,
+        sde: &'a Arc<SdeRegistry>,
+        now_unix: u64,
+    ) -> Self {
+        let existing_balls = handle.view().balls.keys().copied().collect();
+        Self::LiveHandle {
+            solar_system_id,
+            registry,
+            handle,
+            sde,
+            now_unix,
+            existing_balls,
+        }
+    }
+
     pub(crate) fn from_live_handle(
         ctx: &'a SystemContentMaintenanceContext<'_>,
         sde: &'a Arc<SdeRegistry>,
     ) -> Self {
-        let existing_balls = ctx.handle.view().balls.keys().copied().collect();
-        Self::LiveHandle {
-            solar_system_id: ctx.solar_system_id,
-            registry: ctx.registry,
-            handle: ctx.handle,
+        Self::from_live_handle_parts(
+            ctx.solar_system_id,
+            ctx.registry,
+            ctx.handle,
             sde,
-            now_unix: ctx.now_unix_secs,
-            existing_balls,
-        }
+            ctx.now_unix_secs,
+        )
     }
 
     pub(crate) fn solar_system_id(&self) -> SolarSystemId {
@@ -205,6 +221,16 @@ impl<'a, 'b> ActivationBallSink<'a, 'b> {
         match self {
             Self::SeedCtx(s) => s.stage_post_commit(cb),
             Self::LiveHandle { .. } => cb(),
+        }
+    }
+
+    pub(crate) fn stage_post_commit_with_handle<F>(&mut self, cb: F)
+    where
+        F: FnOnce(&SystemHandle, &SystemRegistry) + Send + 'static,
+    {
+        match self {
+            Self::SeedCtx(s) => s.stage_post_commit_with_handle(cb),
+            Self::LiveHandle { handle, registry, .. } => cb(handle, registry),
         }
     }
 
@@ -619,29 +645,43 @@ fn seed_or_rehydrate_exploration_on_activation(
     combat_ephemeral: &Arc<RankedRwLock<CombatRuntimeState, RANK_LEAF>>,
 ) {
     let sys_id = sink.solar_system_id();
+    let now = sink.now_unix_secs();
+    super::pve_exploration_seeding::rehydrate_exploration_sites_in_activation(
+        sink,
+        sde.as_ref(),
+        db,
+        combat_ephemeral,
+    );
     let is_pochven = sde
         .solar_systems
         .get(&sys_id)
         .is_some_and(|s| s.region_id == super::space_destiny::space_pochven_wormholes::POCHVEN_REGION_ID);
-    let already_seeded = super::pve_exploration::read_pve_exploration_reg_db(
-        db,
-        sink.now_unix_secs(),
-        |reg| reg.seeded_systems.get(&sys_id).copied().unwrap_or(false),
-    );
-        if is_pochven && !already_seeded {
-        super::pve_exploration_seeding::seed_pochven_hypnosian_sites_in_activation(
-            sink,
-            sde,
+    if is_pochven {
+        let already_seeded = super::pve_exploration::read_pve_exploration_reg_db(
             db,
-            &*combat_ephemeral,
+            now,
+            |reg| reg.seeded_systems.get(&sys_id).copied().unwrap_or(false),
         );
-    } else {
-        super::pve_exploration_seeding::rehydrate_exploration_sites_in_activation(
-            sink,
-            sde.as_ref(),
-            db,
-            combat_ephemeral,
-        );
+        if !already_seeded {
+            let sde_cl = Arc::clone(sde);
+            let db_cl = Arc::clone(db);
+            let combat_cl = Arc::clone(combat_ephemeral);
+            sink.stage_post_commit_with_handle(move |handle, registry| {
+                let mut live_sink = ActivationBallSink::from_live_handle_parts(
+                    sys_id,
+                    registry,
+                    handle,
+                    &sde_cl,
+                    now,
+                );
+                super::pve_exploration_seeding::seed_pochven_hypnosian_sites_in_activation(
+                    &mut live_sink,
+                    &sde_cl,
+                    &db_cl,
+                    &*combat_cl,
+                );
+            });
+        }
     }
 }
 

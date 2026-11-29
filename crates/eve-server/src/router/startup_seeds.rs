@@ -80,35 +80,66 @@ pub(crate) fn run_startup_global_seeds(ctx: &ServerContext) {
 /// static system classification lists (`edencom_*`, `triglavian_*`), up to 3 eligible Sansha Incursions,
 /// 8 Metaliminal Roaming Storms, and Homefront operational records.
 ///
-/// Leaves `reg.initialized` untouched so per-system Drifter Hives and Triglavian minor victory sites
-/// remain activation-seeded (`SpecialSitesContentProvider::seed`) and explicit fixture helpers still
-/// function, while performing zero DB writes when special-site globals are already present and waking
-/// zero cold solar systems (`0` `get_or_spawn`).
+/// Marks `reg.initialized = true` (after seeding or recovering global tables/lists) while leaving
+/// per-system Drifter Hives and Triglavian minor victory sites activation-seeded
+/// (`SpecialSitesContentProvider::seed`), publishing tale notices for newly seeded incursions,
+/// synchronizing incursion/storm effect beacons & anomalies in DB, and waking zero cold solar
+/// systems (`0` `get_or_spawn`). Repeat calls when already initialized perform zero DB writes.
 pub(crate) fn seed_special_site_globals_if_needed(ctx: &ServerContext) {
-    let needs_special_globals = ctx
-        .db
-        .with_snapshot(|snap| snap.pve_special_sites.edencom_fortress_systems.is_empty());
+    let needs_special_globals = ctx.db.with_snapshot(|snap| {
+        let reg = &snap.pve_special_sites;
+        !reg.initialized
+            || reg.edencom_fortress_systems.is_empty()
+            || reg.edencom_minor_victory_systems.is_empty()
+            || reg.triglavian_minor_victory_systems.is_empty()
+            || reg.incursions.is_empty()
+            || reg.roaming_storms.is_empty()
+            || reg.homefront_sites.is_empty()
+    });
     if !needs_special_globals {
         return;
     }
-    crate::services::pve_special_sites::with_pve_special_reg(ctx, |reg| {
-        crate::services::pve_special_sites::populate_special_sites_static_system_lists(reg);
-        if reg.incursions.is_empty() {
-            let eligible =
-                crate::services::pve_incursion_lifecycle::eligible_incursion_constellations(ctx);
-            for &(cid, _) in eligible.iter().take(3) {
-                crate::services::pve_incursion_sites::seed_incursion_for_constellation(
-                    ctx, reg, cid,
-                );
+    let started_tales: Vec<(i64, eve_sde::SolarSystemId)> =
+        crate::services::pve_special_sites::with_pve_special_reg(ctx, |reg| {
+            let mut newly_seeded_tales = Vec::new();
+            reg.initialized = true;
+            crate::services::pve_special_sites::populate_special_sites_static_system_lists(reg);
+            if reg.incursions.is_empty() {
+                let eligible =
+                    crate::services::pve_incursion_lifecycle::eligible_incursion_constellations(
+                        ctx,
+                    );
+                for &(cid, _) in eligible.iter().take(3) {
+                    crate::services::pve_incursion_sites::seed_incursion_for_constellation(
+                        ctx, reg, cid,
+                    );
+                }
+                newly_seeded_tales = reg
+                    .incursions
+                    .values()
+                    .filter(|inc| inc.state != "Ended")
+                    .map(|inc| (inc.tale_id, inc.staging_solar_system_id))
+                    .collect();
             }
-        }
-        if reg.roaming_storms.is_empty() {
-            crate::services::pve_special_sites_ops::ensure_full_roaming_storm_set(ctx, reg);
-        }
-        if reg.homefront_sites.is_empty() {
-            crate::services::pve_homefront_sites::init_homefront_sites(ctx, reg);
-        }
-    });
+            if reg.roaming_storms.is_empty() {
+                crate::services::pve_special_sites_ops::ensure_full_roaming_storm_set(ctx, reg);
+            }
+            if reg.homefront_sites.is_empty() {
+                crate::services::pve_homefront_sites::init_homefront_sites(ctx, reg);
+            }
+            newly_seeded_tales
+        });
+    for (tale_id, staging) in started_tales {
+        crate::services::pve_incursion_sites::publish_incursion_tale_notice(
+            ctx.quasar_gateway.as_ref(),
+            true,
+            tale_id,
+            staging,
+            ctx.now_unix(),
+        );
+    }
+    crate::services::pve_incursion_lifecycle::sync_incursion_system_effect_beacons(ctx);
+    crate::services::pve_metaliminal_storms::sync_metaliminal_storm_effects_and_sites(ctx);
 }
 
 /// Test/fixture initialization seam replacing legacy `services/` lazy seeding (`#1542`).

@@ -46,7 +46,9 @@ async fn test_wormhole_pve_seeding_sentries_loot_and_special_systems() {
     // and standard shattered system (31_002_510), plus non-special K-space system (false)
     assert!(!seed_special_wormhole_pve_sites(&ctx, sys_id).await);
     assert!(seed_special_wormhole_pve_sites(&ctx, 31_000_001).await);
+    let _ = ctx.systems.get_or_spawn(31_002_585);
     assert!(seed_special_wormhole_pve_sites(&ctx, 31_002_585).await);
+    let _ = ctx.systems.get_or_spawn(31_002_510);
     assert!(seed_special_wormhole_pve_sites(&ctx, 31_002_510).await);
 
     // Verify Shattered Debris Field and Shattered Ice Field were seeded in 31_002_510

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use eve_db::lock_rank::AnyRwLock;
 use glam::DVec3;
 use eve_db::{InventoryFlag, InventoryItemRecord, SolarSystemId, TypeId, WorldRepository};
-use eve_destiny::{Ball, MovementMode};
+use eve_destiny::{Ball, CombatState, MovementMode, SlimItemMeta};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, ItemQty, PyRep};
 use eve_sde::{InvType, SdeRegistry};
@@ -442,55 +442,124 @@ pub(crate) fn build_sleeper_npc_ball_and_entity(
     (ball, cs, entity)
 }
 
-/// Synchronous activation/tick variant of [`spawn_sleeper_wave_core`] spawning directly into
-/// [`ActivationBallSink`] with zero `get_or_spawn` (`#1542`).
-pub(crate) fn spawn_sleeper_wave_in_activation(
-    target: &mut super::pve_content_providers::ActivationBallSink<'_, '_>,
-    db: &Arc<WorldRepository>,
-    sde: &Arc<SdeRegistry>,
-    combat_ephemeral: &dyn AnyRwLock<CombatRuntimeState>,
+/// Pre-allocated Sleeper wave + optional wave-1 sentry ready for post-commit spawn (`BF-06`).
+pub(crate) struct PreparedSleeperWavePlan {
+    pub(crate) npc_ids: Vec<i64>,
+    pub(crate) balls: Vec<(Ball, CombatState, Option<SlimItemMeta>)>,
+    pub(crate) entities: Vec<ExtendedNpcEntity>,
+}
+
+/// Allocates and builds one Sleeper wave (plus wave-1 sentry tower) inside an open
+/// `WorldStateSnapshot` transaction without touching `Ballpark` or `CombatRuntimeState`.
+pub(crate) fn plan_sleeper_wave_in_snap(
+    sde: &SdeRegistry,
+    snap: &mut eve_db::WorldStateSnapshot,
+    solar_system_id: SolarSystemId,
     wh_class: u8,
     wave: u8,
     center: DVec3,
-) -> Vec<i64> {
-    if !target.db_read_safe() {
-        return Vec::new();
-    }
-    let solar_system_id = target.solar_system_id();
+) -> PreparedSleeperWavePlan {
     let (trigger_tid, other_tids) = sleeper_npc_types_for_class_and_wave(wh_class, wave);
     let blue_loot = sleeper_blue_loot_for_class(sde, wh_class);
-    let mut ball_ids = Vec::with_capacity(1 + other_tids.len() + usize::from(wave == 1));
-    let mut entities = Vec::with_capacity(1 + other_tids.len());
+    let extra = usize::from(wave == 1);
+    let mut npc_ids = Vec::with_capacity(1 + other_tids.len() + extra);
+    let mut balls = Vec::with_capacity(1 + other_tids.len() + extra);
+    let mut entities = Vec::with_capacity(1 + other_tids.len() + extra);
     for (idx, tid) in std::iter::once(trigger_tid).chain(other_tids).enumerate() {
-        let bid = db.with_mut_snapshot(|snap| snap.alloc_entity_id());
+        let bid = snap.alloc_entity_id();
         let pos = center
-            + DVec3::new(((idx as f64) - 1.0) * 2_500.0, ((idx % 2) as f64) * 1_500.0, ((idx / 2) as f64) * 2_000.0);
+            + DVec3::new(
+                ((idx as f64) - 1.0) * 2_500.0,
+                ((idx % 2) as f64) * 1_500.0,
+                ((idx / 2) as f64) * 2_000.0,
+            );
         let (ball, cs, entity) =
             build_sleeper_npc_ball_and_entity(sde, solar_system_id, bid, tid, pos, wh_class, blue_loot);
-        target.spawn_ball_with_combat(ball, cs);
+        npc_ids.push(bid);
+        balls.push((ball, cs, None));
         entities.push(entity);
-        ball_ids.push(bid);
     }
-    if !entities.is_empty() {
+    if wave == 1 {
+        let sentry_bid = snap.alloc_entity_id();
+        let (ball, cs, sentry_meta, entity) =
+            crate::services::wormhole_pve_seeding::build_sleeper_sentry_spawn(
+                sde,
+                solar_system_id,
+                sentry_bid,
+                wh_class,
+                center,
+            );
+        npc_ids.push(sentry_bid);
+        balls.push((ball, cs, Some(sentry_meta)));
+        entities.push(entity);
+    }
+    PreparedSleeperWavePlan {
+        npc_ids,
+        balls,
+        entities,
+    }
+}
+
+/// Materializes prepared Sleeper wave balls into `target` and registers combat entities (`BF-06`).
+pub(crate) fn spawn_prepared_sleeper_waves_in_activation(
+    target: &mut super::pve_content_providers::ActivationBallSink<'_, '_>,
+    db: &Arc<WorldRepository>,
+    combat_ephemeral: &dyn AnyRwLock<CombatRuntimeState>,
+    waves: Vec<PreparedSleeperWavePlan>,
+) {
+    if waves.is_empty() {
+        return;
+    }
+    let mut all_entities = Vec::new();
+    for plan in waves {
+        for (ball, cs, meta_opt) in plan.balls {
+            if let Some(meta) = meta_opt {
+                target.spawn_ball_with_meta(ball, cs, meta);
+            } else {
+                target.spawn_ball_with_combat(ball, cs);
+            }
+        }
+        all_entities.extend(plan.entities);
+    }
+    if !all_entities.is_empty() {
         with_mut_combat_runtime_with_locks(db, combat_ephemeral, |rt| {
-            for entity in entities {
+            for entity in all_entities {
                 rt.npc_entities.insert(entity.ball_id, entity);
             }
         });
     }
-    if wave == 1 {
-        let sentry_bid =
-            crate::services::wormhole_pve_seeding::spawn_sleeper_sentry_tower_in_activation(
-                target,
-                db,
-                sde,
-                combat_ephemeral,
-                wh_class,
-                center,
-            );
-        ball_ids.push(sentry_bid);
+}
+
+/// Async counterpart to [`spawn_prepared_sleeper_waves_in_activation`] (`BF-06`).
+pub(crate) async fn spawn_prepared_sleeper_waves_in_system(
+    ctx: &ServerContext,
+    solar_system_id: SolarSystemId,
+    waves: Vec<PreparedSleeperWavePlan>,
+) {
+    if waves.is_empty() {
+        return;
     }
-    ball_ids
+    let Some(sys_handle) = ctx.systems.get_handle(solar_system_id) else {
+        return;
+    };
+    let mut all_entities = Vec::new();
+    for plan in waves {
+        for (ball, cs, meta_opt) in plan.balls {
+            if let Some(meta) = meta_opt {
+                let _ = sys_handle.spawn_ball_with_meta(ball, cs, meta).await;
+            } else {
+                let _ = sys_handle.spawn_ball_with_combat(ball, cs).await;
+            }
+        }
+        all_entities.extend(plan.entities);
+    }
+    if !all_entities.is_empty() {
+        with_mut_combat_runtime_with_locks(&ctx.db, &*ctx.combat_ephemeral, |rt| {
+            for entity in all_entities {
+                rt.npc_entities.insert(entity.ball_id, entity);
+            }
+        });
+    }
 }
 
 /// Spawns one wave of Sleeper NPCs (trigger NPC first) into the ballpark and registers them with the

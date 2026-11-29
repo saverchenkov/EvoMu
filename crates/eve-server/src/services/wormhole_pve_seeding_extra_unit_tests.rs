@@ -89,6 +89,7 @@ async fn sentry_cooldown_loot_drop_and_special_wormhole_seeding_matrix() {
     });
 
     // 2. C13 small-ship shattered system (31_002_586 -> class 13): 5 combat + 4 data/relic = 9 sites, 14_400s lifetime, no debris/ice
+    let _ = ctx.systems.get_or_spawn(31_002_586);
     assert!(seed_special_wormhole_pve_sites(&ctx, 31_002_586).await);
     with_pve_exploration_reg(&ctx, |reg| {
         let sites = &reg.sites_by_system[&31_002_586];
@@ -109,6 +110,7 @@ async fn sentry_cooldown_loot_drop_and_special_wormhole_seeding_matrix() {
             (4..=6).contains(&cls) && is_shat
         })
         .unwrap_or(31_002_510);
+    let _ = ctx.systems.get_or_spawn(high_shattered_sys);
     assert!(seed_special_wormhole_pve_sites(&ctx, high_shattered_sys).await);
     // Second call is idempotent on cosmic_anomalies and cosmic_signatures
     let (anom_cnt_1, sig_cnt_1) = ctx.db.with_snapshot(|snap| {
@@ -262,6 +264,7 @@ async fn shattered_resource_fields_dungeon_variants_and_sde_npc_attribute_branch
         }
     }
     for shat_sys in [c2_shat, c5_shat, c6_shat].into_iter().flatten() {
+        let _ = ctx.systems.get_or_spawn(shat_sys);
         assert!(seed_special_wormhole_pve_sites(&ctx, shat_sys).await);
         with_pve_exploration_reg(&ctx, |reg| {
             let sites = &reg.sites_by_system[&shat_sys];
@@ -637,7 +640,7 @@ fn gh1391_sleeper_clone_soldier_and_explicit_sde_ewar_preserved() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cold_system_drop_loot_and_special_wh_seeding_do_not_wake_system() {
     let (ctx, _, char_id, _, _) = make_fighter_ctx_and_session();
     let cold_shat_sys = ctx
@@ -651,7 +654,17 @@ async fn cold_system_drop_loot_and_special_wh_seeding_do_not_wake_system() {
             (1..=6).contains(&cls) && shat
         })
         .unwrap_or(31_002_510);
+    let std_wh_sys = 31_000_005_u32;
+    let cold_poch_sys = ctx
+        .sde
+        .solar_systems
+        .values()
+        .find(|s| s.region_id == 10_000_070)
+        .map(|s| s.solar_system_id)
+        .expect("SDE contains Pochven system");
     assert!(ctx.systems.get_handle(cold_shat_sys).is_none());
+    assert!(ctx.systems.get_handle(std_wh_sys).is_none());
+    assert!(ctx.systems.get_handle(cold_poch_sys).is_none());
 
     let loot_iid = drop_site_loot_into_space(
         &ctx,
@@ -666,11 +679,113 @@ async fn cold_system_drop_loot_and_special_wh_seeding_do_not_wake_system() {
     assert!(ctx.systems.get_handle(cold_shat_sys).is_none());
     assert!(ctx.db.with_snapshot(|snap| snap.items.contains_key(&loot_iid)));
 
+    // Cold special WH, standard WH, and Pochven seeding must fail closed without waking or
+    // committing `seeded_systems = true` with empty NPCs (`OWN-04`).
+    assert!(!seed_special_wormhole_pve_sites(&ctx, cold_shat_sys).await);
+    crate::services::pve_exploration::ensure_system_pve_sites_seeded(&ctx, std_wh_sys).await;
+    crate::services::pve_exploration::ensure_system_pve_sites_seeded(&ctx, cold_poch_sys).await;
+
+    for cold_sys in [cold_shat_sys, std_wh_sys, cold_poch_sys] {
+        assert!(ctx.systems.get_handle(cold_sys).is_none());
+        assert!(ctx.db.with_snapshot(|snap| snap.cosmic_anomalies.get(&cold_sys).is_none()));
+        with_pve_exploration_reg(&ctx, |reg| {
+            assert!(!reg.seeded_systems.get(&cold_sys).copied().unwrap_or(false));
+        });
+    }
+
+    // Once woken live, all three seed cleanly with live NPCs.
+    let _ = ctx.systems.get_or_spawn(cold_shat_sys);
     assert!(seed_special_wormhole_pve_sites(&ctx, cold_shat_sys).await);
-    assert!(ctx.systems.get_handle(cold_shat_sys).is_none());
     assert!(ctx.db.with_snapshot(|snap| {
         snap.cosmic_anomalies
             .get(&cold_shat_sys)
             .is_some_and(|l| l.iter().any(|a| a.name == "Shattered Debris Field"))
     }));
+
+    let _ = ctx.systems.get_or_spawn(std_wh_sys);
+    crate::services::pve_exploration::ensure_system_pve_sites_seeded(&ctx, std_wh_sys).await;
+    with_pve_exploration_reg(&ctx, |reg| {
+        assert_eq!(reg.seeded_systems.get(&std_wh_sys), Some(&true));
+        let sites = &reg.sites_by_system[&std_wh_sys];
+        assert!(sites.iter().any(|s| !s.active_npc_ball_ids.is_empty()));
+    });
+
+    let _ = ctx
+        .systems
+        .wake_for_session_arrival_async(
+            cold_poch_sys,
+            crate::system_actor::SessionArrivalWakeReason::Jump,
+        )
+        .await
+        .expect("wake Pochven");
+    with_pve_exploration_reg(&ctx, |reg| {
+        assert_eq!(reg.seeded_systems.get(&cold_poch_sys), Some(&true));
+        let sites = &reg.sites_by_system[&cold_poch_sys];
+        assert!(sites.iter().any(|s| !s.active_npc_ball_ids.is_empty()));
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shattered_asteroid_states_preserve_db_quantities_for_ice_500_and_debris_20000() {
+    let (ctx, _, _, _, _) = make_fighter_ctx_and_session();
+    let shat_systems: Vec<u32> = ctx
+        .sde
+        .solar_systems
+        .keys()
+        .copied()
+        .filter(|&sid| {
+            let (cls, _, shat, _) =
+                crate::services::wormhole_lifecycle_ops::system_wormhole_profile_sde(&ctx.sde, sid);
+            (1..=6).contains(&cls) && shat
+        })
+        .take(2)
+        .collect();
+    assert_eq!(shat_systems.len(), 2, "SDE must have at least 2 standard shattered systems");
+
+    // 1. Live seed via `seed_special_wormhole_pve_sites`
+    let shat_async = shat_systems[0];
+    let h_async = ctx.systems.get_or_spawn(shat_async);
+    assert!(seed_special_wormhole_pve_sites(&ctx, shat_async).await);
+
+    // 2. Activation seed via `seed_special_wormhole_pve_sites_in_activation` (Maintenance tick/seed)
+    let shat_act = shat_systems[1];
+    let h_act = ctx.systems.get_or_spawn(shat_act);
+    let _sub = h_act.subscribe();
+    let _ = ctx
+        .systems
+        .run_content_maintenance_for_active_systems(ctx.now_unix());
+    with_pve_exploration_reg(&ctx, |reg| {
+        assert_eq!(reg.seeded_systems.get(&shat_act), Some(&true));
+    });
+
+    for (sys_id, handle) in [(shat_async, &h_async), (shat_act, &h_act)] {
+        let asts: Vec<(i64, u32, i64)> = ctx.db.with_snapshot(|snap| {
+            snap.asteroids
+                .values()
+                .filter(|a| a.solar_system_id == sys_id)
+                .map(|a| (a.asteroid_id, a.type_id, a.quantity))
+                .collect()
+        });
+        let ice_cnt = asts.iter().filter(|a| SHATTERED_ICE_TYPES.contains(&a.1)).count();
+        let ore_cnt = asts.iter().filter(|a| SHATTERED_DEBRIS_ORE_TYPES.contains(&a.1)).count();
+        assert_eq!(ice_cnt, SHATTERED_ICE_TYPES.len());
+        assert_eq!(ore_cnt, SHATTERED_DEBRIS_ORE_TYPES.len());
+
+        for (aid, tid, db_qty) in asts {
+            let state = handle
+                .get_asteroid_state(aid)
+                .await
+                .expect("asteroid state query")
+                .expect("spawned asteroid state in ballpark");
+            if SHATTERED_ICE_TYPES.contains(&tid) {
+                assert_eq!(db_qty, 500);
+                assert_eq!(state.initial_units, 500, "Shattered Ice must initialize to 500 units");
+                assert_eq!(state.remaining_units, 500, "Shattered Ice must have 500 remaining units");
+            } else if SHATTERED_DEBRIS_ORE_TYPES.contains(&tid) {
+                assert_eq!(db_qty, 20_000);
+                assert_eq!(state.initial_units, 20_000, "Shattered Debris must initialize to 20_000 units");
+                assert_eq!(state.remaining_units, 20_000, "Shattered Debris must have 20_000 remaining units");
+            }
+        }
+    }
 }

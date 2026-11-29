@@ -419,6 +419,8 @@ async fn test_wormhole_c5_c6_capital_escalations_and_cap() {
     let c5_sys = 31_002_001u32; // C5 wormhole system
     let c6_sys = 31_002_450u32; // C6 wormhole system
 
+    let _ = ctx.systems.get_or_spawn(c5_sys);
+    let _ = ctx.systems.get_or_spawn(c6_sys);
     ensure_system_pve_sites_seeded(&ctx, c5_sys).await;
     ensure_system_pve_sites_seeded(&ctx, c6_sys).await;
 

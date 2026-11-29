@@ -70,7 +70,8 @@ pub(crate) struct PreparedSystemActivation {
     pub(in crate::system_actor) fighters_dirty_stamp: Arc<std::sync::atomic::AtomicU64>,
     pub(in crate::system_actor) initial_post_unlock_ops: super::post_unlock::PostUnlockOps,
     pub(in crate::system_actor) staged_claims: StagedSeedClaims,
-    pub(in crate::system_actor) staged_post_commit_callbacks: Vec<Box<dyn FnOnce() + Send>>,
+    pub(in crate::system_actor) staged_post_commit_callbacks:
+        Vec<super::lifecycle::StagedPostCommitCallback>,
 }
 
 #[cfg(test)]
@@ -171,6 +172,7 @@ pub(crate) struct LifecycleGate {
     state: Mutex<GateResolution>,
     cvar: Condvar,
     async_notify: tokio::sync::Notify,
+    needs_handle_flush: AtomicBool,
 }
 
 impl LifecycleGate {
@@ -182,6 +184,7 @@ impl LifecycleGate {
             state: Mutex::new(GateResolution::Pending),
             cvar: Condvar::new(),
             async_notify: tokio::sync::Notify::new(),
+            needs_handle_flush: AtomicBool::new(false),
         }
     }
 
@@ -191,7 +194,16 @@ impl LifecycleGate {
             state: Mutex::new(GateResolution::Pending),
             cvar: Condvar::new(),
             async_notify: tokio::sync::Notify::new(),
+            needs_handle_flush: AtomicBool::new(false),
         }
+    }
+
+    fn mark_needs_handle_flush(&self) {
+        self.needs_handle_flush.store(true, Ordering::Release);
+    }
+
+    fn needs_handle_flush(&self) -> bool {
+        self.needs_handle_flush.load(Ordering::Acquire)
     }
 
     fn current_resolution(&self) -> GateResolution {
@@ -898,21 +910,54 @@ impl SystemRegistry {
                             solar_system_id,
                         });
                     }
+                    if gate.needs_handle_flush() {
+                        if let Some(handle) = self.get_handle(solar_system_id) {
+                            self.maybe_flush_handle_post_commit_sync(&handle, None);
+                            return Ok(handle);
+                        }
+                    }
                 }
                 SlotStep::ClaimedLoading {
                     generation,
                     gate,
                     rt_handle,
                 } => {
-                    return self.finish_loading_slot(
+                    let (handle, needs_flush) = self.finish_loading_slot_core(
                         solar_system_id,
                         generation,
                         gate,
-                        rt_handle,
+                        rt_handle.clone(),
                         wake_reason,
-                    );
+                    )?;
+                    if needs_flush {
+                        self.maybe_flush_handle_post_commit_sync(&handle, Some(&rt_handle));
+                    }
+                    return Ok(handle);
                 }
             }
+        }
+    }
+
+    fn maybe_flush_handle_post_commit_sync(
+        &self,
+        handle: &SystemHandle,
+        fallback_rt: Option<&tokio::runtime::Handle>,
+    ) {
+        if !held_lock_ranks().is_empty() {
+            return;
+        }
+        match tokio::runtime::Handle::try_current() {
+            Ok(cur) if cur.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| {
+                    let _ = cur.block_on(handle.get_ball_snapshot(0));
+                });
+            }
+            Err(_) => {
+                if let Some(rt) = fallback_rt {
+                    let _ = rt.block_on(handle.get_ball_snapshot(0));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -941,19 +986,29 @@ impl SystemRegistry {
                             solar_system_id,
                         });
                     }
+                    if gate.needs_handle_flush() {
+                        if let Some(handle) = self.get_handle(solar_system_id) {
+                            let _ = handle.get_ball_snapshot(0).await;
+                            return Ok(handle);
+                        }
+                    }
                 }
                 SlotStep::ClaimedLoading {
                     generation,
                     gate,
                     rt_handle,
                 } => {
-                    return self.finish_loading_slot(
+                    let (handle, needs_flush) = self.finish_loading_slot_core(
                         solar_system_id,
                         generation,
                         gate,
                         rt_handle,
                         wake_reason,
-                    );
+                    )?;
+                    if needs_flush {
+                        let _ = handle.get_ball_snapshot(0).await;
+                    }
+                    return Ok(handle);
                 }
             }
         }
@@ -1582,14 +1637,14 @@ impl SystemRegistry {
         })
     }
 
-    fn finish_loading_slot(
+    fn finish_loading_slot_core(
         &self,
         solar_system_id: SolarSystemId,
         generation: u64,
         gate: Arc<LifecycleGate>,
         rt_handle: tokio::runtime::Handle,
         wake_reason: SystemWakeReason,
-    ) -> Result<SystemHandle, SystemActivationError> {
+    ) -> Result<(SystemHandle, bool), SystemActivationError> {
         let persist_gate = self.cooldown_persist_gate(solar_system_id);
         let mut loading_guard = LoadingSlotGuard::new(
             self,
@@ -1616,7 +1671,7 @@ impl SystemRegistry {
         let handle = handle_guard
             .take()
             .expect("unregistered handle guard must still own handle before publish");
-        let published = self.publish_loading_slot(
+        let (published, needs_handle_flush) = self.publish_loading_slot(
             solar_system_id,
             generation,
             &gate,
@@ -1630,7 +1685,7 @@ impl SystemRegistry {
         if lazy_gates && !held_lock_ranks().iter().any(|&r| r >= RANK_SYSTEM_REGISTRY) {
             self.on_system_loaded_refresh_stargates(solar_system_id, self.current_wallclock_ms());
         }
-        Ok(published)
+        Ok((published, needs_handle_flush))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1642,9 +1697,9 @@ impl SystemRegistry {
         handle: SystemHandle,
         wake_reason: &SystemWakeReason,
         staged_claims: StagedSeedClaims,
-        staged_post_commit_callbacks: Vec<Box<dyn FnOnce() + Send>>,
+        staged_post_commit_callbacks: Vec<super::lifecycle::StagedPostCommitCallback>,
         loading_guard: &mut LoadingSlotGuard<'_>,
-    ) -> Result<SystemHandle, SystemActivationError> {
+    ) -> Result<(SystemHandle, bool), SystemActivationError> {
         #[cfg(test)]
         if self
             .lifecycle_test_hooks
@@ -1753,11 +1808,21 @@ impl SystemRegistry {
                 let _ = handle.persist_cooldown_payload(payload);
             }
         }
+        let mut ran_handle_post_commit = false;
         for cb in staged_post_commit_callbacks {
-            cb();
+            match cb {
+                super::lifecycle::StagedPostCommitCallback::Plain(f) => f(),
+                super::lifecycle::StagedPostCommitCallback::WithHandle(f) => {
+                    ran_handle_post_commit = true;
+                    f(&handle, self);
+                }
+            }
+        }
+        if ran_handle_post_commit {
+            gate.mark_needs_handle_flush();
         }
         gate.resolve(GateResolution::Ready);
-        Ok(handle)
+        Ok((handle, ran_handle_post_commit))
     }
 
     fn abort_publish_handle(
@@ -1766,7 +1831,7 @@ impl SystemRegistry {
         gate: &Arc<LifecycleGate>,
         handle: SystemHandle,
         loading_guard: &mut LoadingSlotGuard<'_>,
-    ) -> Result<SystemHandle, SystemActivationError> {
+    ) -> Result<(SystemHandle, bool), SystemActivationError> {
         loading_guard.disarm();
         gate.resolve(GateResolution::Aborted);
         self.shutdown_unregistered_handle(handle);

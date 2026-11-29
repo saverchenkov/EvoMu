@@ -8,6 +8,45 @@ use crate::services::fleet_social::fleet_social_fleet_ops::fleet_social_fleet_op
     clone_char_with, test_ctx_with_clock,
 };
 
+fn wh_sig(
+    sig_id: &str,
+    sys_id: u32,
+    dest: u32,
+    tid: Option<u32>,
+    type_name: &str,
+    pos: [f64; 3],
+    created_unix: u64,
+    lifetime_seconds: u64,
+) -> CosmicSignatureRecord {
+    CosmicSignatureRecord {
+        signature_id: sig_id.into(),
+        solar_system_id: sys_id,
+        sig_group: "Wormhole".into(),
+        type_name: type_name.into(),
+        position: pos,
+        signal_strength: 1.0,
+        wormhole_type_id: tid,
+        destination_system_id: Some(dest),
+        created_unix,
+        lifetime_seconds,
+        max_mass_kg: 1e9,
+        remaining_mass_kg: 1e9,
+        max_jump_mass_kg: 1e8,
+        collapsed: false,
+    }
+}
+
+async fn wake_jump(ctx: &ServerContext, sys_id: u32) -> crate::system_actor::SystemHandle {
+    ctx.systems
+        .wake_for_session_arrival_async(sys_id, crate::system_actor::SessionArrivalWakeReason::Jump)
+        .await
+        .expect("wake system")
+}
+
+async fn has_ball(h: &crate::system_actor::SystemHandle, id: i64) -> bool {
+    h.get_ball_snapshot(id).await.ok().flatten().is_some()
+}
+
 #[test]
 fn pochven_wormhole_detection_position_and_neighbor_topology() {
     let ctx = test_ctx_with_clock(1_800_000_000);
@@ -21,22 +60,7 @@ fn pochven_wormhole_detection_position_and_neighbor_topology() {
     }
 
     let poch_sys = border[0];
-    let mut sig = CosmicSignatureRecord {
-        signature_id: "PCH-101".into(),
-        solar_system_id: 30_000_142,
-        sig_group: "Wormhole".into(),
-        type_name: "Wormhole".into(),
-        position: [1_000.0, 2_000.0, 3_000.0],
-        signal_strength: 1.0,
-        wormhole_type_id: Some(26_272),
-        destination_system_id: Some(30_000_144),
-        created_unix: 100,
-        lifetime_seconds: 3600,
-        max_mass_kg: 1e9,
-        remaining_mass_kg: 1e9,
-        max_jump_mass_kg: 1e8,
-        collapsed: false,
-    };
+    let mut sig = wh_sig("PCH-101", 30_000_142, 30_000_144, Some(26_272), "Wormhole", [1_000.0, 2_000.0, 3_000.0], 100, 3600);
     assert!(!is_pochven_wormhole(&ctx.sde, &sig));
     assert_eq!(
         pochven_wormhole_ball_position(&ctx.sde, &sig),
@@ -300,38 +324,21 @@ async fn cold_system_skips_pochven_guard_and_k162_ball_spawns_without_waking() {
 async fn kspace_non_wormhole_wake_hydrates_persisted_k162_pochven_wormhole_and_guards() {
     let ctx = test_ctx_with_clock(1_800_000_000);
     let (border, _, _) = pochven_topology_pools(&ctx.sde);
-    let warm_poch_sys = border[1];
-    let cold_dest_sys = 30_000_142_u32;
+    let (warm_poch_sys, cold_dest_sys) = (border[1], 30_000_142_u32);
 
-    let _warm_handle = ctx.systems.get_or_spawn(warm_poch_sys);
+    let _ = ctx.systems.get_or_spawn(warm_poch_sys);
     let mut warm_sig = pochven_static_wormholes(&ctx.sde, warm_poch_sys, 0, 1_800_000_000)[0].clone();
     warm_sig.destination_system_id = Some(cold_dest_sys);
-    let wh_item_id = 895_301_i64;
-    let _ = open_pochven_wormhole_and_spawn_guards(&ctx, warm_poch_sys, &warm_sig, wh_item_id).await;
+    let _ = open_pochven_wormhole_and_spawn_guards(&ctx, warm_poch_sys, &warm_sig, 895_301).await;
     assert!(ctx.systems.get_handle(cold_dest_sys).is_none());
 
-    let dest_handle = ctx
-        .systems
-        .wake_for_session_arrival_async(
-            cold_dest_sys,
-            crate::system_actor::SessionArrivalWakeReason::Jump,
-        )
-        .await
-        .expect("wake K-space destination on non-wormhole arrival");
-    let expected_exit_id = wormhole_exit_item_id_for_signature(cold_dest_sys, &warm_sig.signature_id);
-    assert!(
-        dest_handle.get_ball_snapshot(expected_exit_id).await.ok().flatten().is_some(),
-        "WormholeContentProvider must hydrate persisted K162 exit wormhole ball on arrival"
-    );
+    let dest_handle = wake_jump(&ctx, cold_dest_sys).await;
+    let exit_id = wormhole_exit_item_id_for_signature(cold_dest_sys, &warm_sig.signature_id);
+    assert!(has_ball(&dest_handle, exit_id).await, "WormholeContentProvider must hydrate persisted K162 ball on arrival");
     for (idx, &expected_tid) in [48_087_u32, 48_092_u32].iter().enumerate() {
-        let gid = expected_exit_id.saturating_add(10 + idx as i64);
-        let (_, guard_ball) = dest_handle
-            .get_ball_snapshot(gid)
-            .await
-            .ok()
-            .flatten()
-            .expect("K162 Triglavian guard ball must spawn on arrival");
-        assert_eq!(guard_ball.type_id, expected_tid);
+        let gid = exit_id.saturating_add(10 + idx as i64);
+        let (_, b) = dest_handle.get_ball_snapshot(gid).await.ok().flatten().expect("K162 Triglavian guard ball");
+        assert_eq!(b.type_id, expected_tid);
         assert!(get_npc_entity(&ctx, gid).is_some(), "K162 guard NPC entity must register");
     }
 }
@@ -341,36 +348,20 @@ async fn pochven_wh_destroyed_guard_persists_across_stop_rewake_and_prunes_on_co
     let base_t = 1_800_000_000_u64;
     let ctx = test_ctx_with_clock(base_t);
     let (border, _, _) = pochven_topology_pools(&ctx.sde);
-    let warm_poch_sys = border[1];
-    let cold_dest_sys = 30_000_142_u32;
+    let (warm_poch_sys, cold_dest_sys) = (border[1], 30_000_142_u32);
 
-    let _warm_handle = ctx.systems.get_or_spawn(warm_poch_sys);
+    let _ = ctx.systems.get_or_spawn(warm_poch_sys);
     let mut warm_sig = pochven_static_wormholes(&ctx.sde, warm_poch_sys, 0, base_t)[0].clone();
     warm_sig.destination_system_id = Some(cold_dest_sys);
     warm_sig.lifetime_seconds = 600;
-    let wh_item_id = 895_401_i64;
-    let _ = open_pochven_wormhole_and_spawn_guards(&ctx, warm_poch_sys, &warm_sig, wh_item_id).await;
+    let _ = open_pochven_wormhole_and_spawn_guards(&ctx, warm_poch_sys, &warm_sig, 895_401).await;
 
-    let dest_handle = ctx
-        .systems
-        .wake_for_session_arrival_async(
-            cold_dest_sys,
-            crate::system_actor::SessionArrivalWakeReason::Jump,
-        )
-        .await
-        .expect("wake K-space destination");
-    let expected_exit_id = wormhole_exit_item_id_for_signature(cold_dest_sys, &warm_sig.signature_id);
-    let killed_gid = expected_exit_id.saturating_add(10);
-    let surviving_gid = expected_exit_id.saturating_add(11);
-    assert!(dest_handle.get_ball_snapshot(killed_gid).await.ok().flatten().is_some());
-    assert!(dest_handle.get_ball_snapshot(surviving_gid).await.ok().flatten().is_some());
+    let dest_handle = wake_jump(&ctx, cold_dest_sys).await;
+    let exit_id = wormhole_exit_item_id_for_signature(cold_dest_sys, &warm_sig.signature_id);
+    let (killed_gid, surviving_gid) = (exit_id.saturating_add(10), exit_id.saturating_add(11));
+    assert!(has_ball(&dest_handle, killed_gid).await && has_ball(&dest_handle, surviving_gid).await);
 
-    assert!(on_pochven_wormhole_guard_destroyed_core(
-        &ctx.db,
-        &ctx.sde,
-        cold_dest_sys,
-        killed_gid,
-    ));
+    assert!(on_pochven_wormhole_guard_destroyed_core(&ctx.db, &ctx.sde, cold_dest_sys, killed_gid));
     let _ = dest_handle.remove_ball(killed_gid).await;
     assert!(ctx.systems.stop_system(cold_dest_sys).await);
     crate::services::combat_crimewatch::with_mut_combat_runtime(&ctx, |rt| {
@@ -378,40 +369,16 @@ async fn pochven_wh_destroyed_guard_persists_across_stop_rewake_and_prunes_on_co
         rt.npc_entities.remove(&surviving_gid);
     });
 
-    let rewoken = ctx
-        .systems
-        .wake_for_session_arrival_async(
-            cold_dest_sys,
-            crate::system_actor::SessionArrivalWakeReason::Jump,
-        )
-        .await
-        .expect("re-wake K-space destination");
-    assert!(
-        rewoken.get_ball_snapshot(killed_gid).await.ok().flatten().is_none(),
-        "destroyed Pochven WH guard must not respawn across stop/re-wake"
-    );
+    let rewoken = wake_jump(&ctx, cold_dest_sys).await;
+    assert!(!has_ball(&rewoken, killed_gid).await, "destroyed guard must not respawn across stop/re-wake");
     assert!(get_npc_entity(&ctx, killed_gid).is_none());
-    assert!(
-        rewoken.get_ball_snapshot(surviving_gid).await.ok().flatten().is_some(),
-        "surviving Pochven WH guard must rehydrate cleanly"
-    );
+    assert!(has_ball(&rewoken, surviving_gid).await, "surviving guard must rehydrate");
     assert!(get_npc_entity(&ctx, surviving_gid).is_some());
 
-    // Pruned once wormhole expires / collapses
     ctx.advance_secs(601);
-    crate::services::space_destiny::space_docking_cloaking::collapse_expired_wormholes_in_system(
-        &ctx,
-        cold_dest_sys,
-        ctx.now_unix(),
-    )
-    .await;
+    crate::services::space_destiny::space_docking_cloaking::collapse_expired_wormholes_in_system(&ctx, cold_dest_sys, ctx.now_unix()).await;
     ctx.db.with_snapshot(|snap| {
-        assert!(
-            load_pochven_wh_destroyed_guards(snap)
-                .get(&expected_exit_id)
-                .is_none(),
-            "collapsed Pochven wormhole must prune its destroyed-guard tracking entry"
-        );
+        assert!(load_pochven_wh_destroyed_guards(snap).get(&exit_id).is_none(), "collapsed WH must prune destroyed guards");
     });
 }
 
@@ -420,35 +387,64 @@ async fn pochven_wh_aborted_wake_drops_staged_guard_entities_cleanly() {
     let base_t = 1_800_000_000_u64;
     let ctx = test_ctx_with_clock(base_t);
     let (border, _, _) = pochven_topology_pools(&ctx.sde);
-    let warm_poch_sys = border[2];
-    let cold_dest_sys = 30_000_144_u32;
+    let (warm_poch_sys, cold_dest_sys) = (border[2], 30_000_144_u32);
 
-    let _warm_handle = ctx.systems.get_or_spawn(warm_poch_sys);
+    let _ = ctx.systems.get_or_spawn(warm_poch_sys);
     let mut warm_sig = pochven_static_wormholes(&ctx.sde, warm_poch_sys, 0, base_t)[0].clone();
     warm_sig.destination_system_id = Some(cold_dest_sys);
-    let _ = open_pochven_wormhole_and_spawn_guards(&ctx, warm_poch_sys, &warm_sig, 895_501_i64).await;
-    let expected_exit_id = wormhole_exit_item_id_for_signature(cold_dest_sys, &warm_sig.signature_id);
-    let gid_0 = expected_exit_id.saturating_add(10);
-    let gid_1 = expected_exit_id.saturating_add(11);
+    let _ = open_pochven_wormhole_and_spawn_guards(&ctx, warm_poch_sys, &warm_sig, 895_501).await;
+    let exit_id = wormhole_exit_item_id_for_signature(cold_dest_sys, &warm_sig.signature_id);
+    let (gid_0, gid_1) = (exit_id.saturating_add(10), exit_id.saturating_add(11));
     assert!(get_npc_entity(&ctx, gid_0).is_none());
 
     ctx.systems.arm_force_publish_wouldblock_for_test();
-    let wake_err = ctx
-        .systems
-        .wake_for_session_arrival_async(
-            cold_dest_sys,
-            crate::system_actor::SessionArrivalWakeReason::Jump,
-        )
-        .await
-        .err()
-        .expect("forced publish abort must fail closed");
-    assert!(matches!(
-        wake_err,
-        crate::system_actor::SystemActivationError::ConcurrentActivationAborted { .. }
-    ));
+    let wake_err = ctx.systems
+        .wake_for_session_arrival_async(cold_dest_sys, crate::system_actor::SessionArrivalWakeReason::Jump)
+        .await.err().expect("forced publish abort must fail closed");
+    assert!(matches!(wake_err, crate::system_actor::SystemActivationError::ConcurrentActivationAborted { .. }));
     assert!(ctx.systems.get_handle(cold_dest_sys).is_none());
-    assert!(
-        get_npc_entity(&ctx, gid_0).is_none() && get_npc_entity(&ctx, gid_1).is_none(),
-        "aborted activation must drop staged guard NPC entity registrations without mutating combat_ephemeral"
-    );
+    assert!(get_npc_entity(&ctx, gid_0).is_none() && get_npc_entity(&ctx, gid_1).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kspace_pkw_parent_and_pochven_inbound_k162_hydrate_and_persist_guard_kills() {
+    let base_t = 1_800_000_000_u64;
+    let ctx = test_ctx_with_clock(base_t);
+    let (_, internal, _) = pochven_topology_pools(&ctx.sde);
+    let (poch_sys, kspace_sys, pkw_sig_id) = (internal[0], 30_000_142_u32, "PKW-901");
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.cosmic_signatures.insert(
+            kspace_sys,
+            vec![wh_sig(pkw_sig_id, kspace_sys, poch_sys, Some(56_026), "Wormhole", [120_000.0, 0.0, 40_000.0], base_t, 3_600)],
+        );
+        snap.cosmic_signatures.insert(
+            poch_sys,
+            vec![wh_sig(&format!("K162-{pkw_sig_id}"), poch_sys, kspace_sys, Some(26_272), "Unstable Wormhole (K162)", [-80_000.0, 0.0, 60_000.0], base_t, 3_600)],
+        );
+    });
+
+    // (1) K-space parent PKW-* hydrates 2 guards and persists guard death across stop/rewake.
+    let k_handle = wake_jump(&ctx, kspace_sys).await;
+    let pkw_anchor = wormhole_item_id_for_signature(kspace_sys, pkw_sig_id);
+    let (k_killed, k_kept) = (pkw_anchor.saturating_add(10), pkw_anchor.saturating_add(11));
+    assert!(has_ball(&k_handle, pkw_anchor).await && has_ball(&k_handle, k_killed).await && has_ball(&k_handle, k_kept).await);
+    assert!(!has_ball(&k_handle, pkw_anchor.saturating_add(12)).await);
+    assert!(on_pochven_wormhole_guard_destroyed_core(&ctx.db, &ctx.sde, kspace_sys, k_killed));
+    assert!(ctx.systems.stop_system(kspace_sys).await);
+    let k_rewoken = wake_jump(&ctx, kspace_sys).await;
+    assert!(!has_ball(&k_rewoken, k_killed).await && has_ball(&k_rewoken, k_kept).await);
+
+    // (2) Pochven inbound K162-PKW-* spawns 6 guards and persists kill of guard idx >= 2.
+    let p_handle = wake_jump(&ctx, poch_sys).await;
+    let p_exit_anchor = wormhole_exit_item_id_for_signature(poch_sys, pkw_sig_id);
+    for idx in 0..6_i64 {
+        assert!(has_ball(&p_handle, p_exit_anchor.saturating_add(10 + idx)).await, "missing idx={idx}");
+    }
+    let (p_killed_high, p_kept_last) = (p_exit_anchor.saturating_add(14), p_exit_anchor.saturating_add(15));
+    assert!(on_pochven_wormhole_guard_destroyed_core(&ctx.db, &ctx.sde, poch_sys, p_killed_high));
+    assert!(ctx.systems.stop_system(poch_sys).await);
+    let p_rewoken = wake_jump(&ctx, poch_sys).await;
+    assert!(!has_ball(&p_rewoken, p_killed_high).await, "killed guard idx 4 must stay dead");
+    assert!(has_ball(&p_rewoken, p_kept_last).await, "surviving guard idx 5 must rehydrate");
 }

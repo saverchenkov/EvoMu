@@ -49,22 +49,28 @@ pub(crate) fn save_pochven_wh_destroyed_guards(
     );
 }
 
+fn is_pochven_wh_signature_match(
+    sde: &SdeRegistry,
+    is_pochven_sys: bool,
+    sig: &CosmicSignatureRecord,
+) -> bool {
+    sig.sig_group == "Wormhole"
+        && (is_pochven_sys
+            || is_pochven_wormhole(sde, sig)
+            || sig.signature_id.starts_with("K162-PCH-")
+            || sig.signature_id.starts_with("K162-PCW-"))
+}
+
 fn pochven_wh_anchor_and_guard_count(
     sde: &SdeRegistry,
     sys_id: SolarSystemId,
     is_pochven_sys: bool,
     sig: &CosmicSignatureRecord,
 ) -> Option<(i64, usize)> {
-    let matches_wh = sig.sig_group == "Wormhole"
-        && (is_pochven_sys
-            || (sig.signature_id.starts_with("K162-")
-                && (is_pochven_wormhole(sde, sig)
-                    || sig.signature_id.starts_with("K162-PCH-")
-                    || sig.signature_id.starts_with("K162-PCW-"))));
-    if !matches_wh {
+    if !is_pochven_wh_signature_match(sde, is_pochven_sys, sig) {
         return None;
     }
-    let is_pochven_side = !sig.signature_id.starts_with("K162-") && is_pochven_sys;
+    let is_pochven_side = is_pochven_sys;
     let anchor_id = if sig.signature_id.starts_with("K162-") {
         wormhole_exit_item_id_for_signature(sys_id, sig.signature_id.trim_start_matches("K162-"))
     } else {
@@ -554,12 +560,7 @@ pub(crate) fn hydrate_pochven_wormholes_in_activation(
                     !s.collapsed
                         && (s.lifetime_seconds == 0
                             || now < s.created_unix.saturating_add(s.lifetime_seconds))
-                        && s.sig_group == "Wormhole"
-                        && (is_pochven_sys
-                            || (s.signature_id.starts_with("K162-")
-                                && (is_pochven_wormhole(sde, s)
-                                    || s.signature_id.starts_with("K162-PCH-")
-                                    || s.signature_id.starts_with("K162-PCW-"))))
+                        && is_pochven_wh_signature_match(sde, is_pochven_sys, s)
                 })
                 .cloned()
                 .collect();
@@ -571,7 +572,7 @@ pub(crate) fn hydrate_pochven_wormholes_in_activation(
     }
     let mut candidate_entities: Vec<(i64, ExtendedNpcEntity)> = Vec::new();
     for s in &sigs {
-        let is_pochven_side = !s.signature_id.starts_with("K162-") && is_pochven_sys;
+        let is_pochven_side = is_pochven_sys;
         let (anchor_id, wh_type_id) = if s.signature_id.starts_with("K162-") {
             (
                 wormhole_exit_item_id_for_signature(

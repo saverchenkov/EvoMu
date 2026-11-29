@@ -225,22 +225,14 @@ fn clamp_space_loot_stack_qty(qty: i64) -> i32 {
         .unwrap_or(i32::MAX)
 }
 
-/// Synchronous activation/tick variant of [`spawn_sleeper_sentry_tower_for_class`] that spawns
-/// into [`ActivationBallSink`] without calling `get_or_spawn` (`#1542`).
-pub(crate) fn spawn_sleeper_sentry_tower_in_activation(
-    target: &mut crate::services::pve_content_providers::ActivationBallSink<'_, '_>,
-    db: &Arc<WorldRepository>,
-    sde: &Arc<SdeRegistry>,
-    combat_ephemeral: &dyn AnyRwLock<CombatRuntimeState>,
+pub(crate) fn build_sleeper_sentry_spawn(
+    sde: &SdeRegistry,
+    solar_system_id: SolarSystemId,
+    bid: i64,
     wh_class: u8,
     center: DVec3,
-) -> i64 {
-    let solar_system_id = target.solar_system_id();
+) -> (Ball, CombatState, eve_destiny::SlimItemMeta, ExtendedNpcEntity) {
     let tid = sleeper_sentry_type_for_class(wh_class);
-    let bid = db.with_mut_snapshot(|snap| {
-        snap.next_entity_id += 1;
-        snap.next_entity_id
-    });
     let pos = center + DVec3::new(3_000.0, 0.0, 2_500.0);
     let (ball, cs, entity) =
         build_sleeper_sentry_entity(sde, solar_system_id, bid, tid, pos, wh_class);
@@ -265,11 +257,7 @@ pub(crate) fn spawn_sleeper_sentry_tower_in_activation(
         name: sde_t.map(|t| t.name.clone()).filter(|n| !n.is_empty()),
         ..Default::default()
     };
-    target.spawn_ball_with_meta(ball, cs, sentry_meta);
-    with_mut_combat_runtime_with_locks(db, combat_ephemeral, |rt| {
-        rt.npc_entities.insert(bid, entity);
-    });
-    bid
+    (ball, cs, sentry_meta, entity)
 }
 
 pub async fn drop_site_loot_into_space_core(
@@ -656,11 +644,12 @@ fn prepare_special_wh_plan(sde: &SdeRegistry, solar_system_id: SolarSystemId, no
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn commit_special_wh_plan_db(
     db: &Arc<WorldRepository>,
+    sde: &SdeRegistry,
     solar_system_id: SolarSystemId,
     now: u64,
     lifetime: u64,
-    combat_specs_with_npcs: Vec<(SpecialWhCombatSpec, Vec<i64>)>,
-    sig_specs_with_npcs: Vec<(SpecialWhSigSpec, Vec<i64>)>,
+    combat_specs: Vec<SpecialWhCombatSpec>,
+    sig_specs: Vec<SpecialWhSigSpec>,
     resource_asteroids: Vec<(u32, i64, [f64; 3], f64)>,
     pre_built_anoms: Vec<CosmicAnomalyRecord>,
     pre_built_sites: Vec<PveSiteInstance>,
@@ -668,7 +657,8 @@ fn commit_special_wh_plan_db(
 ) -> Option<(
     Vec<CosmicAnomalyRecord>,
     Vec<CosmicSignatureRecord>,
-    Vec<(i64, TypeId, [f64; 3], f64)>,
+    Vec<(i64, TypeId, i64, [f64; 3], f64)>,
+    Vec<crate::services::pve_exploration_sites::PreparedSleeperWavePlan>,
 )> {
     with_pve_exploration_reg_snap_db(db, now, |reg, snap| {
         if reg.seeded_systems.get(&solar_system_id).copied().unwrap_or(false) {
@@ -681,9 +671,20 @@ fn commit_special_wh_plan_db(
         let mut new_anoms = pre_built_anoms;
         let mut new_sigs = Vec::new();
         let mut cans_to_insert = Vec::new();
+        let mut sleeper_waves = Vec::with_capacity(combat_specs.len() + sig_specs.len());
 
-        for (spec, npc_ids) in combat_specs_with_npcs {
+        for spec in combat_specs {
             let sid = ExplorationSiteId::new(snap.alloc_entity_id());
+            let wave_plan = crate::services::pve_exploration_sites::plan_sleeper_wave_in_snap(
+                sde,
+                snap,
+                solar_system_id,
+                spec.site_class,
+                1,
+                DVec3::from_array(spec.pos),
+            );
+            let npc_ids = wave_plan.npc_ids.clone();
+            sleeper_waves.push(wave_plan);
             new_anoms.push(CosmicAnomalyRecord {
                 anomaly_id: spec.site_id.clone(),
                 solar_system_id,
@@ -720,8 +721,18 @@ fn commit_special_wh_plan_db(
             });
         }
 
-        for (spec, guard_ids) in sig_specs_with_npcs {
+        for spec in sig_specs {
             let sid = ExplorationSiteId::new(snap.alloc_entity_id());
+            let wave_plan = crate::services::pve_exploration_sites::plan_sleeper_wave_in_snap(
+                sde,
+                snap,
+                solar_system_id,
+                spec.site_class,
+                1,
+                DVec3::from_array(spec.pos),
+            );
+            let guard_ids = wave_plan.npc_ids.clone();
+            sleeper_waves.push(wave_plan);
             let can_ids: Vec<i64> = (0..3).map(|_| snap.alloc_entity_id()).collect();
             for &cid in &can_ids {
                 cans_to_insert.push(InventoryItemRecord {
@@ -808,7 +819,7 @@ fn commit_special_wh_plan_db(
                     radius: rad,
                 },
             );
-            ast_balls.push((aid, tid, apos, rad));
+            ast_balls.push((aid, tid, qty, apos, rad));
         }
 
         let existing = reg.sites_by_system.entry(solar_system_id).or_default();
@@ -821,7 +832,7 @@ fn commit_special_wh_plan_db(
             reg.site_instance_ids.entry(sid).or_insert(inst_id);
         }
 
-        Some((added_a, added_s, ast_balls))
+        Some((added_a, added_s, ast_balls, sleeper_waves))
     })
 }
 
@@ -829,6 +840,7 @@ fn build_shattered_asteroid_ball_and_state(
     sde: &SdeRegistry,
     aid: i64,
     tid: TypeId,
+    qty: i64,
     apos: [f64; 3],
     rad: f64,
 ) -> (crate::system_actor::AsteroidState, Ball) {
@@ -837,15 +849,16 @@ fn build_shattered_asteroid_ball_and_state(
         .get(&tid)
         .map(|t| t.volume.max(0.1))
         .unwrap_or(1.0);
+    let units = qty.max(0) as u64;
     (
         crate::system_actor::AsteroidState {
             asteroid_id: aid,
             belt_id: 0,
             type_id: tid,
-            initial_units: 25_000,
-            remaining_units: 25_000,
+            initial_units: units,
+            remaining_units: units,
             unit_volume: uvol,
-            depleted: false,
+            depleted: units == 0,
             respawn_at_tick: None,
         },
         Ball {
@@ -863,8 +876,8 @@ fn build_shattered_asteroid_ball_and_state(
     )
 }
 
-/// Synchronous activation/tick variant of [`seed_special_wormhole_pve_sites`] (`#1542`).
-pub(crate) fn seed_special_wormhole_pve_sites_in_activation(
+/// Caller must already hold the unified exploration seed claim for `target.solar_system_id()`.
+pub(crate) fn seed_special_wormhole_pve_sites_in_activation_locked(
     target: &mut crate::services::pve_content_providers::ActivationBallSink<'_, '_>,
     sde: &Arc<SdeRegistry>,
     db: &Arc<WorldRepository>,
@@ -903,53 +916,32 @@ pub(crate) fn seed_special_wormhole_pve_sites_in_activation(
         return true;
     }
 
-    let combat_specs_with_npcs = combat_specs
-        .into_iter()
-        .map(|spec| {
-            let npc_ids = super::pve_exploration_sites::spawn_sleeper_wave_in_activation(
-                target,
-                db,
-                sde,
-                combat_ephemeral,
-                spec.site_class,
-                1,
-                DVec3::from_array(spec.pos),
-            );
-            (spec, npc_ids)
-        })
-        .collect();
-    let sig_specs_with_npcs = sig_specs
-        .into_iter()
-        .map(|spec| {
-            let guard_ids = super::pve_exploration_sites::spawn_sleeper_wave_in_activation(
-                target,
-                db,
-                sde,
-                combat_ephemeral,
-                spec.site_class,
-                1,
-                DVec3::from_array(spec.pos),
-            );
-            (spec, guard_ids)
-        })
-        .collect();
-
-    if let Some((added_anoms, added_sigs, spawned_ast_balls)) = commit_special_wh_plan_db(
-        db,
-        solar_system_id,
-        now,
-        lifetime,
-        combat_specs_with_npcs,
-        sig_specs_with_npcs,
-        resource_asteroids,
-        pre_built_anoms,
-        pre_built_sites,
-        pre_built_site_id_keys,
-    ) {
-        for (aid, tid, apos, rad) in spawned_ast_balls {
-            let (ast, ball) = build_shattered_asteroid_ball_and_state(sde, aid, tid, apos, rad);
+    if let Some((added_anoms, added_sigs, spawned_ast_balls, sleeper_waves)) =
+        commit_special_wh_plan_db(
+            db,
+            sde.as_ref(),
+            solar_system_id,
+            now,
+            lifetime,
+            combat_specs,
+            sig_specs,
+            resource_asteroids,
+            pre_built_anoms,
+            pre_built_sites,
+            pre_built_site_id_keys,
+        )
+    {
+        for (aid, tid, qty, apos, rad) in spawned_ast_balls {
+            let (ast, ball) =
+                build_shattered_asteroid_ball_and_state(sde, aid, tid, qty, apos, rad);
             target.spawn_asteroid(ast, ball);
         }
+        crate::services::pve_exploration_sites::spawn_prepared_sleeper_waves_in_activation(
+            target,
+            db,
+            combat_ephemeral,
+            sleeper_waves,
+        );
         target.emit_signal_tracker_deltas(
             db.as_ref(),
             sde.as_ref(),
@@ -962,13 +954,8 @@ pub(crate) fn seed_special_wormhole_pve_sites_in_activation(
     true
 }
 
-/// Seeds special wormhole PvE sites for:
-/// - Drifter systems (`14..=18`): zero PvE anomalies/signatures (all signatures are wormholes).
-/// - C13 small-ship shattered systems (`13`, 25 `J000xxx`): higher-count C1-C3 sites with faster 4h respawn.
-/// - Standard shattered systems (`1..=6` with `is_shattered`): sites of class `+/- 1`, plus one
-///   `Shattered Debris Field` (all 15 ore types) and one `Shattered Ice Field` (all 8 ice types,
-///   the only ice in J-space), each guarded by a single delayed Sleeper wave.
-pub async fn seed_special_wormhole_pve_sites(
+/// Caller must already hold the unified exploration seed claim for `solar_system_id`.
+pub(crate) async fn seed_special_wormhole_pve_sites_locked(
     ctx: &ServerContext,
     solar_system_id: SolarSystemId,
 ) -> bool {
@@ -993,51 +980,43 @@ pub async fn seed_special_wormhole_pve_sites(
         });
         return true;
     };
-
-    let mut combat_specs_with_npcs = Vec::with_capacity(combat_specs.len());
-    for spec in combat_specs {
-        let npc_ids = crate::services::pve_exploration_sites::spawn_sleeper_wave_in_system(
-            ctx,
-            solar_system_id,
-            spec.site_class,
-            1,
-            DVec3::from_array(spec.pos),
-        )
-        .await;
-        combat_specs_with_npcs.push((spec, npc_ids));
+    if ctx.systems.get_handle(solar_system_id).is_none() {
+        return false;
     }
-    let mut sig_specs_with_npcs = Vec::with_capacity(sig_specs.len());
-    for spec in sig_specs {
-        let guard_ids = crate::services::pve_exploration_sites::spawn_sleeper_wave_in_system(
-            ctx,
-            solar_system_id,
-            spec.site_class,
-            1,
-            DVec3::from_array(spec.pos),
-        )
-        .await;
-        sig_specs_with_npcs.push((spec, guard_ids));
+    if read_pve_exploration_reg_db(&ctx.db, now, |reg| {
+        reg.seeded_systems.get(&solar_system_id).copied().unwrap_or(false)
+    }) {
+        return true;
     }
 
-    if let Some((added_anoms, added_sigs, spawned_ast_balls)) = commit_special_wh_plan_db(
-        &ctx.db,
-        solar_system_id,
-        now,
-        lifetime,
-        combat_specs_with_npcs,
-        sig_specs_with_npcs,
-        resource_asteroids,
-        pre_built_anoms,
-        pre_built_sites,
-        pre_built_site_id_keys,
-    ) {
+    if let Some((added_anoms, added_sigs, spawned_ast_balls, sleeper_waves)) =
+        commit_special_wh_plan_db(
+            &ctx.db,
+            &ctx.sde,
+            solar_system_id,
+            now,
+            lifetime,
+            combat_specs,
+            sig_specs,
+            resource_asteroids,
+            pre_built_anoms,
+            pre_built_sites,
+            pre_built_site_id_keys,
+        )
+    {
         if let Some(sys_handle) = ctx.systems.get_handle(solar_system_id) {
-            for (aid, tid, apos, rad) in spawned_ast_balls {
+            for (aid, tid, qty, apos, rad) in spawned_ast_balls {
                 let (ast, ball) =
-                    build_shattered_asteroid_ball_and_state(&ctx.sde, aid, tid, apos, rad);
+                    build_shattered_asteroid_ball_and_state(&ctx.sde, aid, tid, qty, apos, rad);
                 let _ = sys_handle.spawn_asteroid(ast, ball).await;
             }
         }
+        crate::services::pve_exploration_sites::spawn_prepared_sleeper_waves_in_system(
+            ctx,
+            solar_system_id,
+            sleeper_waves,
+        )
+        .await;
 
         crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_anomaly_delta(
             ctx,
@@ -1053,6 +1032,36 @@ pub async fn seed_special_wormhole_pve_sites(
         );
     }
     true
+}
+
+/// Seeds special wormhole PvE sites for:
+/// - Drifter systems (`14..=18`): zero PvE anomalies/signatures (all signatures are wormholes).
+/// - C13 small-ship shattered systems (`13`, 25 `J000xxx`): higher-count C1-C3 sites with faster 4h respawn.
+/// - Standard shattered systems (`1..=6` with `is_shattered`): sites of class `+/- 1`, plus one
+///   `Shattered Debris Field` (all 15 ore types) and one `Shattered Ice Field` (all 8 ice types,
+///   the only ice in J-space), each guarded by a single delayed Sleeper wave.
+///
+/// Cold `SpecialWhPlan::Standard` systems (`ctx.systems.get_handle(solar_system_id).is_none()`)
+/// return `false` without setting `reg.seeded_systems = true` so later wake materializes live NPCs (`OWN-04`).
+pub async fn seed_special_wormhole_pve_sites(
+    ctx: &ServerContext,
+    solar_system_id: SolarSystemId,
+) -> bool {
+    let now = ctx.now_unix();
+    let Some(plan) = prepare_special_wh_plan(&ctx.sde, solar_system_id, now) else {
+        return false;
+    };
+    if matches!(plan, SpecialWhPlan::Standard { .. })
+        && ctx.systems.get_handle(solar_system_id).is_none()
+    {
+        return false;
+    }
+    let _claim = crate::services::pve_exploration_seeding::acquire_exploration_seed_async(
+        &ctx.db,
+        solar_system_id,
+    )
+    .await;
+    seed_special_wormhole_pve_sites_locked(ctx, solar_system_id).await
 }
 
 fn is_empire_sentry_faction(faction_id: u32) -> bool {

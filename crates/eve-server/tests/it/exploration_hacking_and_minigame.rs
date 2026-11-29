@@ -1899,6 +1899,13 @@ async fn clear_site_wave_npcs(ctx: &ServerContext, solar_system_id: u32, site_id
 async fn traverse_and_win_hack(ctx: &ServerContext, sess: &mut SessionState, can_id: i64) -> PyRep {
     let kw = HashMap::new();
     let char_id = sess.character_id.expect("char_id");
+    with_pve_exploration_reg(ctx, |reg| {
+        if let Some(game) = reg.hacking_games.get_mut(&(char_id, can_id)) {
+            game.base_virus_strength = 200;
+            game.virus_coherence = 2000;
+            game.max_virus_coherence = 2000;
+        }
+    });
     let core_idx = with_pve_exploration_reg(ctx, |reg| {
         reg.hacking_games[&(char_id, can_id)].tiles.iter().find(|t| format!("{:?}", t.kind) == "SystemCore").unwrap().tile_index
     });
@@ -1911,7 +1918,10 @@ async fn traverse_and_win_hack(ctx: &ServerContext, sess: &mut SessionState, can
             let won = r.dict_get("status").and_then(|v| v.as_str()) == Some("Won");
             let destroyed = r.dict_get("nodeCoherence").and_then(|v| v.as_i64()).unwrap_or(0) <= 0;
             last_rep = r;
-            if won || destroyed {
+            if won {
+                return last_rep;
+            }
+            if destroyed {
                 break;
             }
         }
@@ -1944,6 +1954,7 @@ async fn test_pve_data_relic_hacking_minigame_and_loot_spew() {
 
     // 1. Data Site (DAT-30000142) and Relic Site (REL-30000142) hackable containers from the seeded sites
     ensure_system_pve_sites_seeded(&ctx, 30_000_142).await;
+    let _ = ctx.systems.get_or_spawn(31_000_007);
     ensure_system_pve_sites_seeded(&ctx, 31_000_007).await;
     let site_cans = |sys: u32, sid: &str| with_pve_exploration_reg(&ctx, |reg| {
         reg.sites_by_system[&sys].iter().find(|s| s.site_id == sid).map(|s| s.hackable_can_ids.clone()).unwrap()
@@ -2296,7 +2307,9 @@ async fn test_pve_ghost_sites_sleeper_caches_and_wormhole_sites() {
             ch.solar_system_id = 31_001_883;
         }
     });
+    let _ = ctx.systems.get_or_spawn(31_001_883).get_ball_snapshot(0).await;
     sess.solar_system_id = Some(31_001_883);
+    ensure_system_pve_sites_seeded(&ctx, 31_001_883).await;
     let wh_anoms = ctx
         .dispatch_rpc(
             &mut sess,

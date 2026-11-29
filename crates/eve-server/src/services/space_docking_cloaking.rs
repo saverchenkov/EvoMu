@@ -145,6 +145,27 @@ pub fn derive_wormhole_buckets_for_type(
 
 pub use super::space_pochven_wormholes::{is_pochven_wormhole, pochven_wormhole_ball_position};
 
+/// Returns `true` when `sig_id` originates from a cross-system mirror (`K162-*`),
+/// special site (`DNG-*`), or lazy wake exploration seeding (`DSG-*`, `GHO-*`, `SLC-*`,
+/// `DAT-<sys_id>`, `REL-<sys_id>`) rather than `ensure_system_signatures_and_anomalies`.
+pub(crate) fn is_non_scan_mgr_signature(sig_id: &str, sys_id: SolarSystemId) -> bool {
+    sig_id.starts_with("K162-")
+        || sig_id.starts_with("DNG-")
+        || sig_id.starts_with("DED-")
+        || sig_id.starts_with("DSG-")
+        || sig_id.starts_with("GHO-")
+        || sig_id.starts_with("SLC-")
+        || sig_id
+            .strip_prefix("DAT-")
+            .or_else(|| sig_id.strip_prefix("REL-"))
+            .is_some_and(|rest| {
+                rest.split('-')
+                    .next()
+                    .and_then(|head| head.parse::<SolarSystemId>().ok())
+                    == Some(sys_id)
+            })
+}
+
 pub async fn ensure_system_signatures_and_anomalies(
     ctx: &ServerContext,
     sys_id: SolarSystemId,
@@ -169,10 +190,9 @@ pub async fn ensure_system_signatures_and_anomalies(
                 None => true,
                 Some(existing) => {
                     existing.is_empty()
-                        || existing.iter().all(|s| {
-                            s.signature_id.starts_with("K162-")
-                                || s.signature_id.starts_with("DNG-")
-                        })
+                        || existing
+                            .iter()
+                            .all(|s| is_non_scan_mgr_signature(&s.signature_id, sys_id))
                 }
             };
             let list = snap.cosmic_signatures.entry(sys_id).or_default();

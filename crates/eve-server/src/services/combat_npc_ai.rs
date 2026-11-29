@@ -327,23 +327,18 @@ where
 }
 
 /// Synchronous activation-time spawner for specialized NPCs inside [`crate::system_actor::SystemContentSeedContext`] (`#1542`).
-pub(crate) fn spawn_specialized_npc_batch_in_seed_ctx(
+pub(crate) fn spawn_specialized_npc_batch_in_seed_ctx_with_start_id(
     target: &mut crate::services::pve_content_providers::ActivationBallSink<'_, '_>,
     sde: &eve_sde::SdeRegistry,
     db: &eve_db::WorldRepository,
     combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<CombatRuntimeState>,
     specs: &[(u32, &str, u32, DVec3)],
+    start_ball_id: i64,
 ) -> Vec<i64> {
     if specs.is_empty() {
         return Vec::new();
     }
     let solar_system_id = target.solar_system_id();
-    let count = specs.len() as i64;
-    let start_ball_id = db.with_mut_snapshot(|snap| {
-        let start = snap.next_entity_id + 1;
-        snap.next_entity_id += count;
-        start
-    });
     let mut spawned_ids = Vec::with_capacity(specs.len());
     let mut built = Vec::with_capacity(specs.len());
     let base_seed = target.now_unix_secs() ^ (u64::from(solar_system_id) << 32);
@@ -380,6 +375,33 @@ pub(crate) fn spawn_specialized_npc_batch_in_seed_ctx(
         },
     );
     spawned_ids
+}
+
+/// Synchronous activation-time spawner for specialized NPCs inside [`crate::system_actor::SystemContentSeedContext`] (`#1542`).
+pub(crate) fn spawn_specialized_npc_batch_in_seed_ctx(
+    target: &mut crate::services::pve_content_providers::ActivationBallSink<'_, '_>,
+    sde: &eve_sde::SdeRegistry,
+    db: &eve_db::WorldRepository,
+    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<CombatRuntimeState>,
+    specs: &[(u32, &str, u32, DVec3)],
+) -> Vec<i64> {
+    if specs.is_empty() {
+        return Vec::new();
+    }
+    let count = specs.len() as i64;
+    let start_ball_id = db.with_mut_snapshot(|snap| {
+        let start = snap.next_entity_id + 1;
+        snap.next_entity_id += count;
+        start
+    });
+    spawn_specialized_npc_batch_in_seed_ctx_with_start_id(
+        target,
+        sde,
+        db,
+        combat_ephemeral,
+        specs,
+        start_ball_id,
+    )
 }
 
 /// Spawns multiple specialized NPC combat entities using a caller-supplied starting ball ID,

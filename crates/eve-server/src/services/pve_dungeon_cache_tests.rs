@@ -382,6 +382,7 @@ async fn unseeded_wh_alignment_and_signature_warp_purity() {
             Arc::clone(&sde),
             Arc::new(WorldRepository::new_empty()),
         ));
+        let _ = seeded_ctx.systems.get_or_spawn(wh_sys);
         ensure_system_pve_sites_seeded(&seeded_ctx, wh_sys).await;
         let se0 = seeded_ctx.db.state_epoch();
         let sc0 = seeded_ctx.db.tx_commit_count();
