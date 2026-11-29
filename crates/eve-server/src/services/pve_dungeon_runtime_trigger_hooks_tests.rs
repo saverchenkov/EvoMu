@@ -4637,7 +4637,7 @@ async fn track_2c2_can_hacked_lifecycle_locks_concurrency_failure_and_invariants
     let can0 = mat.object_ids[0];
     ctx.db.with_snapshot(|s| assert_eq!(s.items[&can0].flag, InventoryFlag::Locked));
 
-    // Locked container rejects GetContainerContents, GetInventoryFromId, MachoBindObject("invbroker"), List, ValidateItemCanBeOpened, and LootAll.
+    // Locked container rejects GetContainerContents, GetInventoryFromId, MachoBindObject(invbroker), List, ValidateItemCanBeOpened, and LootAll.
     let err_gcc = ctx.get_container_contents(&sess_a, None, char_a, can0).await.unwrap_err();
     assert_eq!(err_gcc.code, "ContainerLocked");
     assert!(err_gcc.client_error.is_some());
@@ -4652,7 +4652,7 @@ async fn track_2c2_can_hacked_lifecycle_locks_concurrency_failure_and_invariants
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(err_gifi.code, "ContainerLocked");
+    assert_eq!(err_gifi.code, err_gcc.code);
     assert!(err_gifi.client_error.is_some());
     assert_eq!(
         ctx.dispatch_rpc(
@@ -4682,7 +4682,7 @@ async fn track_2c2_can_hacked_lifecycle_locks_concurrency_failure_and_invariants
     .await
     .unwrap()
     .unwrap_err();
-    assert_eq!(err_list.code, "ContainerLocked");
+    assert_eq!(err_list.code, err_gcc.code);
     assert!(err_list.client_error.is_some());
     let err_open = ctx
         .dispatch_rpc(
@@ -4696,7 +4696,7 @@ async fn track_2c2_can_hacked_lifecycle_locks_concurrency_failure_and_invariants
         )
         .await
         .unwrap_err();
-    assert_eq!(err_open.code, "ContainerLocked");
+    assert_eq!(err_open.code, err_gcc.code);
     assert!(err_open.client_error.is_some());
     assert_eq!(
         crate::services::combat_crimewatch::combat_wrecks_killmails::handle_wrecks_killmails(
