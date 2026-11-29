@@ -348,8 +348,8 @@ async fn test_shard5_fleet_handover_formations_tags_corp_lookup_and_standings() 
         undock_at(&ctx, &mut fc, HIGHSEC, DVec3::new(0.0, 0.0, 0.0)).await;
         undock_at(&ctx, &mut p2, HIGHSEC, DVec3::new(1_000.0, 0.0, 0.0)).await;
         undock_at(&ctx, &mut p3, HIGHSEC, DVec3::new(2_000.0, 0.0, 0.0)).await;
-        ctx.advance_secs(12);
-        for _ in 0..12 {
+        ctx.advance_secs(31);
+        for _ in 0..31 {
             let _ = ctx.systems.get_or_spawn(HIGHSEC).step_manual(1.0).await;
         }
 
