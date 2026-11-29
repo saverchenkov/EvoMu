@@ -161,7 +161,12 @@ pub fn registry_instance_id(site_id: &str) -> i64 {
 }
 
 fn resolve_dungeon_faction_id(sde: &SdeRegistry, dungeon_id: u32) -> i64 {
-    if let Some(fid) = sde.dungeons.get(&dungeon_id).and_then(|d| d.faction_id) {
+    if let Some(fid) = sde
+        .dungeons
+        .get(&dungeon_id)
+        .and_then(|d| d.faction_id)
+        .filter(|&fid| fid > 0)
+    {
         return i64::from(fid);
     }
     match dungeon_id {

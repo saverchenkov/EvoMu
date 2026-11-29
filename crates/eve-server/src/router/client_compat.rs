@@ -9,8 +9,8 @@ pub fn normalize_macho_rpc_reply(
     normalize_macho_rpc_reply_at(service, method, rpc_res, None)
 }
 
-/// MachoNet wire-compatibility adjustments with optional server Unix timestamp for
-/// time-dependent normalization (e.g. promoting elapsed industry jobs to `STATUS_READY`).
+/// MachoNet wire-compatibility pass-through for RPC replies (all legacy per-service rewrites retired under `#933`).
+/// Retains the `_now_unix` signature parameter for caller compatibility.
 pub fn normalize_macho_rpc_reply_at(
     _service: &str,
     _method: &str,
