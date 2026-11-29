@@ -90,8 +90,8 @@ fn make_public_req(type_name: &str, value: Vec<u8>) -> EvePublicRequest {
     }
 }
 
-#[test]
-fn sqlite_restart_preserves_server_context_combat_and_quasar_runtime_state() {
+#[tokio::test]
+async fn sqlite_restart_preserves_server_context_combat_and_quasar_runtime_state() {
     let dir = TempTestDir::new("restart_592");
     let db_path = dir.path().join("world_restart_592.sqlite");
     let sde = shared_sde();

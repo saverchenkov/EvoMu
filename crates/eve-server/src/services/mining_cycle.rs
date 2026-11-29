@@ -1064,11 +1064,10 @@ pub async fn activate(
         }
     }
     let Some(sys) = ctx.systems.get_handle(solar_system_id) else {
-        return Err(BridgeRpcError {
-            code: "NotInSpace".into(),
-            message: format!("Solar system {solar_system_id} is not active"),
-            client_error: None,
-        });
+        return Err(err(
+            MiningStopReason::NotInSpace,
+            format!("Solar system {solar_system_id} is not active"),
+        ));
     };
     let (fit, _) = cycle_fit(ctx, char_id, ship_id, module_id, target_type_of(ctx, target_id))?;
     let duration_ms = module_attr(ctx, &fit, ship_id, module_id, attr::DURATION).max(1.0) as u64;
@@ -1093,11 +1092,10 @@ pub async fn activate(
             });
         }
         Err(_) => {
-            return Err(BridgeRpcError {
-                code: "NotInSpace".into(),
-                message: format!("Solar system {solar_system_id} is not active"),
-                client_error: None,
-            });
+            return Err(err(
+                MiningStopReason::NotInSpace,
+                format!("Solar system {solar_system_id} is not active"),
+            ));
         }
     }
     let env = match check_requirements(ctx, &cycle).await {
