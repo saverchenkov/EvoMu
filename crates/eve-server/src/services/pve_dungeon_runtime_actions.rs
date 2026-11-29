@@ -322,9 +322,9 @@ fn grant_loot_in_snap(
     let target = if let Some(oi) = target_obj {
         room.objects
             .get_mut(oi)
-            .filter(|o| (o.is_container || o.is_hackable) && !o.is_asteroid && o.spawned && !o.destroyed && o.ball_id > 0)
+            .filter(|o| (o.is_container || o.is_hackable) && !crate::services::pve_dungeon_runtime_hooks::is_dungeon_asteroid_obj(o) && o.spawned && !o.destroyed && o.ball_id > 0)
             .map(|o| { o.loot_items.extend(valid.iter().copied()); (o.ball_id, o.type_id, o.position) })
-    } else if let Some(o) = room.objects.iter_mut().find(|o| (o.is_container || o.is_hackable) && !o.is_asteroid && o.spawned && !o.destroyed && o.ball_id > 0) {
+    } else if let Some(o) = room.objects.iter_mut().find(|o| (o.is_container || o.is_hackable) && !crate::services::pve_dungeon_runtime_hooks::is_dungeon_asteroid_obj(o) && o.spawned && !o.destroyed && o.ball_id > 0) {
         o.loot_items.extend(valid.iter().copied());
         Some((o.ball_id, o.type_id, o.position))
     } else {

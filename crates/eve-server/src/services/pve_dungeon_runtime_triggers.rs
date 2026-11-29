@@ -565,7 +565,7 @@ fn eval_leaf_outcome(
                     && o.spawned
                     && !o.destroyed
                     && (o.is_container || o.is_hackable)
-                    && !o.is_asteroid
+                    && !crate::services::pve_dungeon_runtime_hooks::is_dungeon_asteroid_obj(o)
             });
             let tag_ok = want_tag.is_none_or(|want| {
                 matching_room_obj
@@ -736,7 +736,10 @@ fn eval_leaf_outcome(
                                     .as_deref()
                                     .is_some_and(|have| have.trim().eq_ignore_ascii_case(want))
                             })
-                            && ore_type_id.is_none_or(|tid| o.type_id == tid)
+                            && ore_type_id.is_none_or(|tid| {
+                                let eff_tid = if o.type_id > 0 { o.type_id } else { 1230 };
+                                eff_tid == tid
+                            })
                     })
                     .collect();
                 if matching.is_empty() {
@@ -931,7 +934,7 @@ fn cargo_delivered_clause_satisfied_in_room(
             .iter()
             .filter(|o| {
                 (o.is_container || o.is_hackable)
-                    && !o.is_asteroid
+                    && !crate::services::pve_dungeon_runtime_hooks::is_dungeon_asteroid_obj(o)
                     && o.spawned
                     && !o.destroyed
                     && o.ball_id > 0

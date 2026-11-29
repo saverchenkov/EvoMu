@@ -4637,10 +4637,12 @@ async fn track_2c2_can_hacked_lifecycle_locks_concurrency_failure_and_invariants
     let can0 = mat.object_ids[0];
     ctx.db.with_snapshot(|s| assert_eq!(s.items[&can0].flag, InventoryFlag::Locked));
 
-    // Locked container rejects GetContainerContents, GetInventoryFromId, and LootAll.
-    assert_eq!(ctx.get_container_contents(&sess_a, None, char_a, can0).await.unwrap_err().code, "ContainerLocked");
+    // Locked container rejects GetContainerContents, GetInventoryFromId, MachoBindObject("invbroker"), List, ValidateItemCanBeOpened, and LootAll.
+    let err_gcc = ctx.get_container_contents(&sess_a, None, char_a, can0).await.unwrap_err();
+    assert_eq!(err_gcc.code, "ContainerLocked");
+    assert!(err_gcc.client_error.is_some());
     let sys_bound = bound_invbroker(char_a, i64::from(sys_id));
-    assert!(crate::services::inventory_bound::handle(
+    let err_gifi = crate::services::inventory_bound::handle(
         &ctx,
         &sess_a,
         Some(&sys_bound),
@@ -4649,7 +4651,53 @@ async fn track_2c2_can_hacked_lifecycle_locks_concurrency_failure_and_invariants
         &[PyRep::Integer(can0), PyRep::Integer(0)],
     )
     .unwrap()
-    .is_err());
+    .unwrap_err();
+    assert_eq!(err_gifi.code, "ContainerLocked");
+    assert!(err_gifi.client_error.is_some());
+    assert_eq!(
+        ctx.dispatch_rpc(
+            &mut sess_a,
+            "invbroker",
+            None,
+            "MachoBindObject",
+            &[PyRep::Integer(can0), PyRep::None],
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "BindAuthorizationDenied"
+    );
+    let can_bound = bound_invbroker(char_a, can0);
+    let err_list = crate::services::inventory_fitting::handle(
+        &ctx,
+        &mut sess_a,
+        Some(&can_bound),
+        "invbroker",
+        "List",
+        &[],
+        &HashMap::new(),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(err_list.code, "ContainerLocked");
+    assert!(err_list.client_error.is_some());
+    let err_open = ctx
+        .dispatch_rpc(
+            &mut sess_a,
+            "invbroker",
+            None,
+            "ValidateItemCanBeOpened",
+            &[PyRep::Integer(can0)],
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_open.code, "ContainerLocked");
+    assert!(err_open.client_error.is_some());
     assert_eq!(
         crate::services::combat_crimewatch::combat_wrecks_killmails::handle_wrecks_killmails(
             &ctx,
@@ -4777,7 +4825,7 @@ async fn track_2c2_can_hacked_lifecycle_locks_concurrency_failure_and_invariants
     );
     assert!(!on_dungeon_can_hacked(&ctx, char_a, sys_id, can0).await.unwrap());
 
-    // Unlocked can now permits GetContainerContents, GetInventoryFromId, and LootAll.
+    // Unlocked can now permits GetContainerContents, GetInventoryFromId, MachoBindObject+List, ValidateItemCanBeOpened, and LootAll.
     assert!(ctx.get_container_contents(&sess_a, None, char_a, can0).await.is_ok());
     assert!(crate::services::inventory_bound::handle(
         &ctx,
@@ -4789,6 +4837,46 @@ async fn track_2c2_can_hacked_lifecycle_locks_concurrency_failure_and_invariants
     )
     .unwrap()
     .is_ok());
+    let PyRep::Tuple(can_bind_rep) = ctx
+        .dispatch_rpc(
+            &mut sess_a,
+            "invbroker",
+            None,
+            "MachoBindObject",
+            &[PyRep::Integer(can0), PyRep::None],
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .expect("MachoBindObject(can0) succeeds after unlock")
+    else {
+        panic!("expected tuple from MachoBindObject");
+    };
+    let can_bid = can_bind_rep[0].as_i64().unwrap() as u64;
+    assert!(ctx
+        .dispatch_rpc(
+            &mut sess_a,
+            "invbroker",
+            Some(can_bid),
+            "List",
+            &[],
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .is_ok());
+    assert!(ctx
+        .dispatch_rpc(
+            &mut sess_a,
+            "invbroker",
+            None,
+            "ValidateItemCanBeOpened",
+            &[PyRep::Integer(can0)],
+            &HashMap::new(),
+            None,
+        )
+        .await
+        .is_ok());
     crate::services::combat_crimewatch::combat_wrecks_killmails::handle_wrecks_killmails(
         &ctx,
         &mut sess_a,
@@ -5449,4 +5537,337 @@ async fn track_2c2_cargo_delivered_target_tag_and_runtime_rpcs() {
         let inst = &s.instances[&inst_id];
         assert!(inst.completed && inst.rooms[0].triggers[0].fired);
     });
+}
+
+#[tokio::test]
+async fn track_2c2_bf_regressions_midhack_i2_loot_grace_and_runtime_normalization() {
+    use crate::services::pve_dungeon_runtime::{
+        apply_finish_dungeon_instance_snap, has_unlooted_containers_in_snap,
+    };
+    use crate::services::pve_dungeon_runtime_rpc::parse_rooms_and_objectives_from_pyrep;
+    use crate::services::pve_exploration::{HackingGameSession, HackingNodeKind, HackingTileState};
+    use crate::services::pve_hacking_sites::{
+        are_hacking_tiles_adjacent, handle_pve_hacking, is_valid_hackable_target_readonly,
+    };
+
+    let mut sde = build_hooks_test_sde();
+    {
+        let sde_mut = Arc::get_mut(&mut sde).unwrap();
+        sde_mut.types.insert(
+            22_586,
+            mk_inv_type(
+                22_586,
+                538,
+                7,
+                "Data Analyzer I",
+                5.0,
+                0.0,
+                None,
+                &[(1909, 60.0), (1910, 30.0), (1911, 3.0), (54, 15_000.0)],
+            ),
+        );
+        sde_mut.types.insert(1230, mk_inv_type(1230, 462, 25, "Veldspar", 0.1, 0.0, None, &[]));
+    }
+
+    let (sys_id, char_id) = (30_000_142u32, 95_500_001i64);
+    let r_pos = [95_000.0, 0.0, 0.0];
+    let (ctx, _clock, mut sess, ship_id) =
+        make_space_pilot_ctx(sde, sys_id, char_id, "bf_reg", 587, DVec3::new(r_pos[0] + 100.0, 0.0, 0.0)).await;
+    insert_ship_item(&ctx, char_id, ship_id, 95_500_101, 22_586, InventoryFlag::MedSlot0, 1, true);
+    let sys_h = ctx.systems.get_handle(sys_id).unwrap();
+
+    // 1. BF-T2C2-01: mid-hack dungeon finish purges reg.hacking_games; stale game fails closed in readonly & ClickedOnTile.
+    let inst_fin = 9_500_001i64;
+    let mut r_fin = make_room(
+        0,
+        9_501,
+        r_pos,
+        vec![DungeonRuntimeObject {
+            type_id: DEFAULT_CONTAINER_TYPE_ID,
+            name: "Midhack Vault".into(),
+            position: [r_pos[0] + 200.0, 0.0, 0.0],
+            radius: 150.0,
+            is_container: true,
+            is_hackable: true,
+            loot_items: vec![(34, 20)],
+            ..Default::default()
+        }],
+        Vec::new(),
+    );
+    r_fin.entered = true;
+    r_fin.entered_unix = Some(1_785_100_000);
+    with_dungeon_runtime_store(&ctx, |s| {
+        s.instances.insert(
+            inst_fin,
+            DungeonRuntimeInstance {
+                instance_id: inst_fin,
+                dungeon_id: 1,
+                solar_system_id: sys_id,
+                owner_char_id: char_id,
+                base_position: r_pos,
+                rooms: vec![r_fin],
+                created_unix: 1_785_100_000,
+                ..Default::default()
+            },
+        );
+    });
+    let can_fin = materialize_dungeon_room_entities(&ctx, sys_id, inst_fin, 0).await.unwrap().object_ids[0];
+    handle_pve_hacking(&ctx, &mut sess, "hackingMgr", "StartNewGameInstance", &[PyRep::Integer(can_fin)], &HashMap::new())
+        .await
+        .unwrap()
+        .expect("start hack before finish");
+    assert!(is_valid_hackable_target_readonly(&ctx, &sess, char_id, sys_id, can_fin));
+
+    ctx.db.with_mut_snapshot(|s| {
+        apply_finish_dungeon_instance_snap(s, inst_fin, char_id, false, false, 1_785_100_100);
+    });
+    read_pve_exploration_reg(&ctx, |reg| assert!(!reg.hacking_games.contains_key(&(char_id, can_fin))));
+    assert!(!is_valid_hackable_target_readonly(&ctx, &sess, char_id, sys_id, can_fin));
+
+    // Inject stale InProgress entry pointing at finished instance: readonly still rejects, ClickedOnTile aborts fail-closed.
+    let stale_adj = with_pve_exploration_reg(&ctx, |reg| {
+        let mut tiles = vec![
+            HackingTileState { tile_index: 0, revealed: true, blocked_by_defensive: false, kind: HackingNodeKind::Empty, coherence: 0, strength: 0, utility_drop: None },
+            HackingTileState { tile_index: 1, revealed: false, blocked_by_defensive: false, kind: HackingNodeKind::SystemCore, coherence: 10, strength: 0, utility_drop: None },
+        ];
+        let adj = (0..tiles.len()).position(|i| are_hacking_tiles_adjacent(0, i as u32) && i != 0).unwrap_or(1);
+        tiles[adj].kind = HackingNodeKind::SystemCore;
+        tiles[adj].coherence = 10;
+        reg.hacking_games.insert(
+            (char_id, can_fin),
+            HackingGameSession {
+                game_id: 9_999,
+                character_id: char_id,
+                solar_system_id: sys_id,
+                container_id: can_fin,
+                site_id: format!("DUNGEON_{inst_fin}_{can_fin}"),
+                is_relic: false,
+                is_ghost_site: false,
+                is_sleeper_cache_puzzle: false,
+                virus_coherence: 100,
+                max_virus_coherence: 100,
+                base_virus_strength: 50,
+                polymorphic_shield_charges: 0,
+                secondary_vector_target: None,
+                utilities: vec![None; 2],
+                tiles,
+                status: "InProgress".into(),
+            },
+        );
+        adj as i64
+    });
+    assert!(!is_valid_hackable_target_readonly(&ctx, &sess, char_id, sys_id, can_fin));
+    let click_err = handle_pve_hacking(
+        &ctx,
+        &mut sess,
+        "hackingMgr",
+        "ClickedOnTile",
+        &[PyRep::Integer(can_fin), PyRep::Integer(stale_adj)],
+        &HashMap::new(),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(click_err.code, "TargetNotFound");
+    read_pve_exploration_reg(&ctx, |reg| assert!(!reg.hacking_games.contains_key(&(char_id, can_fin))));
+
+    // 2. BF-T2C2-01 + BF-T2C2-04: destructible hackable (is_container: false) destroyed mid-hack aborts hack,
+    // and already-hacked hackable kept in loot grace settles via on_dungeon_structure_destroyed_sync post-finish.
+    let inst_dest = 9_500_002i64;
+    let mut r_dest = make_room(
+        0,
+        9_502,
+        r_pos,
+        vec![
+            DungeonRuntimeObject {
+                type_id: DEFAULT_CONTAINER_TYPE_ID,
+                name: "Fragile Hack Node".into(),
+                position: [r_pos[0] + 210.0, 0.0, 0.0],
+                radius: 150.0,
+                is_container: false,
+                is_hackable: true,
+                destructible: true,
+                ..Default::default()
+            },
+            DungeonRuntimeObject {
+                type_id: DEFAULT_CONTAINER_TYPE_ID,
+                name: "Hacked Grace Node".into(),
+                position: [r_pos[0] + 220.0, 0.0, 0.0],
+                radius: 150.0,
+                is_container: false,
+                is_hackable: true,
+                hacked: true,
+                destructible: true,
+                loot_items: vec![(34, 15)],
+                ..Default::default()
+            },
+        ],
+        Vec::new(),
+    );
+    r_dest.entered = true;
+    r_dest.entered_unix = Some(1_785_100_000);
+    with_dungeon_runtime_store(&ctx, |s| {
+        s.instances.insert(
+            inst_dest,
+            DungeonRuntimeInstance {
+                instance_id: inst_dest,
+                dungeon_id: 1,
+                solar_system_id: sys_id,
+                owner_char_id: char_id,
+                base_position: r_pos,
+                rooms: vec![r_dest],
+                created_unix: 1_785_100_000,
+                ..Default::default()
+            },
+        );
+    });
+    let mat_d = materialize_dungeon_room_entities(&ctx, sys_id, inst_dest, 0).await.unwrap();
+    let (can_d1, can_d2) = (mat_d.object_ids[0], mat_d.object_ids[1]);
+    handle_pve_hacking(&ctx, &mut sess, "hackingMgr", "StartNewGameInstance", &[PyRep::Integer(can_d1)], &HashMap::new())
+        .await
+        .unwrap()
+        .expect("start hack on fragile can_d1");
+    assert!(on_dungeon_structure_destroyed_sync(&ctx, &sys_h, sys_id, can_d1, char_id));
+    assert!(!is_valid_hackable_target_readonly(&ctx, &sess, char_id, sys_id, can_d1));
+    read_pve_exploration_reg(&ctx, |reg| assert!(!reg.hacking_games.contains_key(&(char_id, can_d1))));
+
+    ctx.db.with_mut_snapshot(|s| {
+        apply_finish_dungeon_instance_snap(s, inst_dest, char_id, false, false, 1_785_100_200);
+    });
+    read_dungeon_runtime_store(&ctx, |s| assert!(!s.instances[&inst_dest].despawned));
+    assert!(on_dungeon_structure_destroyed_sync(&ctx, &sys_h, sys_id, can_d2, char_id));
+    read_dungeon_runtime_store(&ctx, |s| assert!(s.instances[&inst_dest].rooms[0].objects[1].destroyed));
+
+    // 3. BF-T2C2-03: unhacked locked can excluded from loot grace & despawned asteroids clean up snap.item_positions.
+    let inst_grace = 9_500_003i64;
+    let mut r_grace = make_room(
+        0,
+        9_503,
+        r_pos,
+        vec![
+            DungeonRuntimeObject {
+                type_id: DEFAULT_CONTAINER_TYPE_ID,
+                name: "Unhacked Loot Can".into(),
+                position: [r_pos[0] + 240.0, 0.0, 0.0],
+                radius: 150.0,
+                is_container: true,
+                is_hackable: true,
+                hacked: false,
+                loot_items: vec![(34, 25)],
+                ..Default::default()
+            },
+            DungeonRuntimeObject {
+                type_id: 1230,
+                name: "Cleanup Ast".into(),
+                position: [r_pos[0] + 260.0, 0.0, 0.0],
+                radius: 150.0,
+                is_asteroid: true,
+                ore_initial_quantity: 500,
+                ..Default::default()
+            },
+        ],
+        Vec::new(),
+    );
+    r_grace.entered = true;
+    r_grace.entered_unix = Some(1_785_100_000);
+    with_dungeon_runtime_store(&ctx, |s| {
+        s.instances.insert(
+            inst_grace,
+            DungeonRuntimeInstance {
+                instance_id: inst_grace,
+                dungeon_id: 1,
+                solar_system_id: sys_id,
+                owner_char_id: char_id,
+                base_position: r_pos,
+                rooms: vec![r_grace],
+                created_unix: 1_785_100_000,
+                ..Default::default()
+            },
+        );
+    });
+    let mat_g = materialize_dungeon_room_entities(&ctx, sys_id, inst_grace, 0).await.unwrap();
+    let (locked_can, ast_pos_id) = (mat_g.object_ids[0], mat_g.object_ids[1]);
+    ctx.db.with_snapshot(|s| {
+        assert!(!has_unlooted_containers_in_snap(s, &s.dungeon_runtime.instances[&inst_grace]));
+        assert!(s.item_positions.contains_key(&ast_pos_id));
+    });
+    ctx.db.with_mut_snapshot(|s| {
+        apply_finish_dungeon_instance_snap(s, inst_grace, char_id, false, false, 1_785_100_300);
+    });
+    read_dungeon_runtime_store(&ctx, |s| assert!(s.instances[&inst_grace].despawned));
+    ctx.db.with_snapshot(|s| {
+        assert!(!s.items.contains_key(&locked_can));
+        assert!(!s.asteroids.contains_key(&ast_pos_id));
+        assert!(!s.item_positions.contains_key(&ast_pos_id));
+    });
+
+    // 4. BF-T2C2-04: RPC normalization, OnOreDepleted type_id 0 -> 1230 pool match, and RemoveBallSync asteroids cleanup.
+    let rpc_rooms = PyRep::List(vec![PyRep::keyval([(
+        "objects",
+        PyRep::List(vec![PyRep::keyval([
+            ("typeID", PyRep::Integer(1230)),
+            ("isContainer", PyRep::Bool(true)),
+            ("isHackable", PyRep::Bool(true)),
+            ("isAsteroid", PyRep::Bool(false)),
+            ("oreInitialQuantity", PyRep::Integer(600)),
+        ])]),
+    )])];
+    let (parsed_rooms, _) = parse_rooms_and_objectives_from_pyrep(&ctx, sys_id, 9_504, "Norm", r_pos, false, Some(&rpc_rooms));
+    let norm_obj = &parsed_rooms[0].objects[0];
+    assert!(norm_obj.is_asteroid && !norm_obj.is_container && !norm_obj.is_hackable && norm_obj.ore_initial_quantity == 600);
+
+    let inst_ore = 9_500_004i64;
+    let mut r_ore = make_room(
+        0,
+        9_504,
+        r_pos,
+        vec![DungeonRuntimeObject {
+            type_id: 0,
+            name: "Default Type Ore".into(),
+            position: [r_pos[0] + 280.0, 0.0, 0.0],
+            radius: 150.0,
+            is_asteroid: true,
+            ore_initial_quantity: 200,
+            ..Default::default()
+        }],
+        vec![make_trig(
+            1,
+            DungeonTriggerKind::OnOreDepleted {
+                target_object_index: None,
+                target_object_tag: None,
+                asteroid_ball_id: None,
+                ore_type_id: Some(1230),
+                required_units: Some(100),
+                require_full_depletion: false,
+            },
+            DungeonTriggerAction::UnlockGate,
+            false,
+        )],
+    );
+    r_ore.entered = true;
+    r_ore.entered_unix = Some(1_785_100_000);
+    with_dungeon_runtime_store(&ctx, |s| {
+        s.instances.insert(
+            inst_ore,
+            DungeonRuntimeInstance {
+                instance_id: inst_ore,
+                dungeon_id: 1,
+                solar_system_id: sys_id,
+                owner_char_id: char_id,
+                base_position: r_pos,
+                rooms: vec![r_ore],
+                created_unix: 1_785_100_000,
+                ..Default::default()
+            },
+        );
+    });
+    let ast_zero = materialize_dungeon_room_entities(&ctx, sys_id, inst_ore, 0).await.unwrap().object_ids[0];
+    assert!(on_dungeon_asteroid_mined(&ctx, char_id, sys_id, ast_zero, 1230, 120, false).await);
+    read_dungeon_runtime_store(&ctx, |s| {
+        let r = &s.instances[&inst_ore].rooms[0];
+        assert!(!r.gate_locked && r.triggers[0].fired);
+    });
+    assert!(sys_h.get_asteroid_state(ast_zero).await.unwrap().is_some());
+    sys_h.try_remove_ball(ast_zero);
+    assert!(sys_h.get_asteroid_state(ast_zero).await.unwrap().is_none());
 }

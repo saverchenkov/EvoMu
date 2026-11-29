@@ -1179,13 +1179,8 @@ impl ServerContext {
                 if container.flag == eve_db::InventoryFlag::Locked
                     || snap.is_item_or_ancestor_locked_or_impounded(container_id)
                 {
-                    let msg = format!(
-                        "Container {container_id} is locked and must be unlocked or hacked before viewing contents"
-                    );
-                    return Err(BridgeRpcError::with_client_error(
-                        "ContainerLocked",
-                        msg.clone(),
-                        eve_proto::ClientError::CustomInfo(msg),
+                    return Err(crate::services::inventory_bound::locked_space_container_err(
+                        container_id,
                     ));
                 }
                 let (grp, cat) = self

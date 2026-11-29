@@ -353,7 +353,7 @@ pub async fn on_dungeon_container_cargo_changed(
                 room_is_entered(r)
                     && r.objects.iter().any(|o| {
                         (o.is_container || o.is_hackable)
-                            && !o.is_asteroid
+                            && !is_dungeon_asteroid_obj(o)
                             && o.spawned
                             && !o.destroyed
                             && o.ball_id > 0
@@ -400,7 +400,7 @@ pub async fn on_dungeon_container_cargo_changed(
                     }
                     if !inst.rooms[r_idx].objects.iter().any(|o| {
                         (o.is_container || o.is_hackable)
-                            && !o.is_asteroid
+                            && !is_dungeon_asteroid_obj(o)
                             && o.spawned
                             && !o.destroyed
                             && o.ball_id == cont_ball_id
@@ -501,7 +501,7 @@ pub(crate) fn on_dungeon_structure_destroyed_with_optional_actor_sync(
                     && inst.solar_system_id == sys_id
                     && inst.rooms.iter().any(|r| {
                         r.objects.iter().any(|o| {
-                            (!instance_is_finished(inst) || o.is_container)
+                            (!instance_is_finished(inst) || o.is_container || o.is_hackable)
                                 && o.ball_id == ball_id
                                 && o.spawned
                                 && !o.destroyed
@@ -531,7 +531,7 @@ pub(crate) fn on_dungeon_structure_destroyed_with_optional_actor_sync(
                     break;
                 }
                 let Some(obj_idx) = inst.rooms[r_idx].objects.iter().position(|o| {
-                    (!inst_finished || o.is_container)
+                    (!inst_finished || o.is_container || o.is_hackable)
                         && o.ball_id == ball_id
                         && o.spawned
                         && !o.destroyed
@@ -540,14 +540,22 @@ pub(crate) fn on_dungeon_structure_destroyed_with_optional_actor_sync(
                     continue;
                 };
                 handled_any = true;
-                let (obj_tag, obj_type_id) = {
+                let (obj_tag, obj_type_id, obj_was_hackable) = {
                     let obj = &mut inst.rooms[r_idx].objects[obj_idx];
                     obj.destroyed = true;
                     if inst_finished {
                         obj.spawned = false;
                     }
-                    (obj.tag.clone(), obj.type_id)
+                    (obj.tag.clone(), obj.type_id, obj.is_hackable)
                 };
+                if obj_was_hackable {
+                    crate::services::pve_hacking_sites::purge_dungeon_hacking_games_in_snap(
+                        snap,
+                        None,
+                        &[ball_id],
+                        now_unix,
+                    );
+                }
                 crate::combat::death_pipeline::cleanup_destroyed_item_tree_in_snap(
                     snap, ball_id, false, now_unix,
                 );

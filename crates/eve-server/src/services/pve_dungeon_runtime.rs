@@ -1519,7 +1519,12 @@ pub(crate) fn has_unlooted_containers_in_snap(
         .iter()
         .flat_map(|r| r.objects.iter())
         .filter(|o| {
-            (o.is_container || o.is_hackable) && !o.is_asteroid && o.spawned && !o.destroyed && o.ball_id > 0
+            (o.is_container || o.is_hackable)
+                && (!o.is_hackable || o.hacked)
+                && !crate::services::pve_dungeon_runtime_hooks::is_dungeon_asteroid_obj(o)
+                && o.spawned
+                && !o.destroyed
+                && o.ball_id > 0
         })
         .map(|o| o.ball_id)
         .collect();

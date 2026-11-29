@@ -404,7 +404,7 @@ fn parse_dungeon_trigger_action(spec: &PyRep, fallback: &PyRep) -> DungeonTrigge
     }
 }
 
-fn parse_rooms_and_objectives_from_pyrep(
+pub(crate) fn parse_rooms_and_objectives_from_pyrep(
     ctx: &ServerContext,
     sys_id: u32,
     dungeon_id: u32,
@@ -487,15 +487,16 @@ fn parse_rooms_and_objectives_from_pyrep(
                         .dict_get("hackIsRelic")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    let is_asteroid = o_rep
-                        .dict_get("isAsteroid")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
                     let ore_initial_quantity = o_rep
                         .dict_get("oreInitialQuantity")
                         .and_then(|v| v.as_i64())
                         .and_then(|v| u64::try_from(v).ok())
                         .unwrap_or(0);
+                    let is_asteroid = o_rep
+                        .dict_get("isAsteroid")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                        || ore_initial_quantity > 0;
                     objects.push(DungeonRuntimeObject {
                         ball_id: 0,
                         type_id: tid,

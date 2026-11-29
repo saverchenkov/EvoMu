@@ -271,6 +271,7 @@ pub(in crate::system_actor) fn remove_ball_sync_in_ctx(
     ctx.actor_st.base_scramble_strengths.remove(&ball_id);
     ctx.actor_st.base_core_strengths.remove(&ball_id);
     ctx.actor_st.protection_registry.remove(&ball_id);
+    ctx.actor_st.asteroids.remove(&ball_id);
     crate::services::tactical_module_mechanics::on_probe_ball_removed_in_actor(
         ctx.ballpark,
         &mut ctx.actor_st.tactical,

@@ -1446,13 +1446,19 @@ pub async fn validate_single_item_can_be_opened(
     if item_id <= 0 {
         return Err(BridgeRpcError { code: "InvalidArgument".into(), message: "Valid itemID required".into(), client_error: None });
     }
-    let (item_type_id, owner_id, location_id, singleton) = ctx.db.with_snapshot(|snap| {
+    let (item_type_id, owner_id, location_id, singleton, is_locked_space) = ctx.db.with_snapshot(|snap| {
         let it = snap.items.get(&item_id).ok_or_else(|| BridgeRpcError {
             code: "ItemNotFound".into(),
             message: format!("Container item {item_id} not found"),
             client_error: None,
         })?;
-        Ok::<_, BridgeRpcError>((it.type_id, it.owner_id, it.location_id, it.singleton))
+        Ok::<_, BridgeRpcError>((
+            it.type_id,
+            it.owner_id,
+            it.location_id,
+            it.singleton,
+            crate::services::inventory_bound::is_locked_space_container_item(it),
+        ))
     })?;
     if !singleton {
         return Err(BridgeRpcError {
@@ -1460,6 +1466,11 @@ pub async fn validate_single_item_can_be_opened(
             message: format!("Item {item_id} is packaged and cannot be opened. Assemble it first."),
             client_error: None,
         });
+    }
+    if is_locked_space {
+        return Err(crate::services::inventory_bound::locked_space_container_err(
+            item_id,
+        ));
     }
     let grp = ctx.sde.types.get(&item_type_id).map(|t| t.group_id).unwrap_or(0);
     let cat = ctx.sde.types.get(&item_type_id).map(|t| t.category_id).unwrap_or(0);

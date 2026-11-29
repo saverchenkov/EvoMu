@@ -5235,6 +5235,13 @@ async fn track_2c2_can_hacked_ore_depleted_and_cargo_delivered_target_tag_builde
               "count": {{"min": 2, "max": 2}},
               "resolution": {{"status": "resolved_exact", "type_ids": [1230]}},
               "trigger": {{ "kind": "ore_depleted", "action": {{"kind": "trigger_message", "message_type": 1, "message_id": 704}} }}
+            }},
+            {{
+              "raw_class": "",
+              "raw_name": "Explicit Ore Anomaly",
+              "ore_initial_quantity": 3200,
+              "count": {{"min": 1, "max": 1}},
+              "resolution": {{"status": "resolved_exact", "type_ids": [23]}}
             }}
           ]
         }},
@@ -5297,6 +5304,8 @@ async fn track_2c2_can_hacked_ore_depleted_and_cargo_delivered_target_tag_builde
 
     let ice = r.objects.iter().find(|o| o.name == "Ice Deposit").expect("ice object");
     assert!(ice.is_asteroid && !ice.is_container && ice.ore_initial_quantity == 2_500);
+    let anom = r.objects.iter().find(|o| o.name == "Explicit Ore Anomaly").expect("explicit ore object");
+    assert!(anom.is_asteroid && !anom.is_container && anom.ore_initial_quantity == 3_200);
     assert!(r.triggers.iter().any(|t| matches!(
         &t.kind,
         DungeonTriggerKind::OnOreDepleted {

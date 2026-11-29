@@ -952,6 +952,7 @@ pub(super) fn classify_dungeon_object_spawn(
     let is_asteroid_cls = matches!(cls.as_str(), "asteroid" | "astroids" | "ore" | "ice");
     let is_asteroid = is_asteroid_cls
         || sp.is_asteroid == Some(true)
+        || sp.ore_initial_quantity.is_some_and(|q| q > 0)
         || concrete_tid
             .and_then(|t| sde.types.get(&t))
             .is_some_and(|t| t.category_id == 25)

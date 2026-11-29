@@ -178,6 +178,48 @@ fn resolve_hacking_space_context(
     Ok((char_id, sys_id, resolved_ship_id))
 }
 
+pub(crate) fn purge_dungeon_hacking_games_in_snap(
+    snap: &mut eve_db::WorldStateSnapshot,
+    instance_id: Option<i64>,
+    container_ids: &[i64],
+    now_unix: u64,
+) {
+    let Some(note) = snap
+        .owner_notes
+        .get_mut(&crate::services::pve_exploration::PVE_EXPLORATION_NOTE_ID)
+    else {
+        return;
+    };
+    let Ok(mut reg) =
+        serde_json::from_str::<crate::services::pve_exploration::PveExplorationRegistry>(&note.note)
+    else {
+        return;
+    };
+    let inst_pfx = instance_id.map(|iid| format!("DUNGEON_{iid}_"));
+    let doomed: Vec<(i64, i64)> = reg
+        .hacking_games
+        .iter()
+        .filter_map(|(&k, g)| {
+            let match_inst = inst_pfx
+                .as_deref()
+                .is_some_and(|pfx| g.site_id.starts_with(pfx));
+            let match_can = g.site_id.starts_with("DUNGEON_") && container_ids.contains(&k.1);
+            (match_inst || match_can).then_some(k)
+        })
+        .collect();
+    if doomed.is_empty() {
+        return;
+    }
+    for k in doomed {
+        reg.hacking_games.remove(&k);
+        reg.self_repair_turns.remove(&k);
+    }
+    if let Ok(updated) = serde_json::to_string(&reg) {
+        note.note = updated;
+        note.timestamp_unix = note.timestamp_unix.max(now_unix);
+    }
+}
+
 pub(crate) fn is_valid_hackable_target_readonly(
     ctx: &ServerContext,
     session: &SessionState,
@@ -191,7 +233,11 @@ pub(crate) fn is_valid_hackable_target_readonly(
     let in_exploration_site = read_pve_exploration_reg(ctx, |reg| {
         reg.hacking_games
             .get(&(char_id, container_id))
-            .is_some_and(|g| g.solar_system_id == sys_id && g.status == "InProgress")
+            .is_some_and(|g| {
+                g.solar_system_id == sys_id
+                    && g.status == "InProgress"
+                    && !g.site_id.starts_with("DUNGEON_")
+            })
             || reg.sites_by_system.get(&sys_id).is_some_and(|sites| {
                 sites
                     .iter()
@@ -468,21 +514,37 @@ async fn validate_active_hacking_ship_and_range(
     let (_, _, ship_id) = resolve_hacking_space_context(ctx, session)?;
     let game_meta = read_pve_exploration_reg(ctx, |reg| {
         reg.hacking_games.get(&(char_id, container_id)).map(|g| {
+            let is_dungeon = g.site_id.starts_with("DUNGEON_");
             let spos = reg
                 .sites_by_system
                 .get(&g.solar_system_id)
                 .and_then(|l| l.iter().find(|s| s.site_id == g.site_id))
                 .map(|s| s.position)
                 .unwrap_or([0.0, 0.0, 0.0]);
-            (g.solar_system_id, g.is_relic, spos)
+            (g.solar_system_id, g.is_relic, is_dungeon, spos)
         })
     });
-    if let Some((g_sys_id, g_is_relic, site_pos)) = game_meta {
+    if let Some((g_sys_id, g_is_relic, is_dungeon, mut site_pos)) = game_meta {
         if session.solar_system_id != Some(g_sys_id) {
             return Err(hacking_client_err(
                 "NotInSiteSystem",
                 "Cannot continue hacking minigame from another solar system",
             ));
+        }
+        if is_dungeon {
+            let Some(dh) = crate::services::pve_dungeon_runtime::find_hackable_dungeon_object(
+                ctx,
+                g_sys_id,
+                container_id,
+            )
+            .filter(|dh| dh.room_entered && !dh.already_hacked) else {
+                crate::services::pve_exploration::with_pve_exploration_reg(ctx, |reg| {
+                    reg.hacking_games.remove(&(char_id, container_id));
+                    reg.self_repair_turns.remove(&(char_id, container_id));
+                });
+                return Err(dungeon_hacking_err(DungeonHackingErr::TargetNotFound));
+            };
+            site_pos = dh.position;
         }
         let _ = check_ship_in_space_uncloaked_and_range(
             ctx,
@@ -938,13 +1000,27 @@ pub async fn handle_pve_hacking(
             let now_unix = ctx.now_unix();
             let step_res = try_with_pve_exploration_reg_snap(ctx, |reg, snap| {
                 let _now = now_sec(reg);
-                validate_clicked_tile_in_reg(session, reg, char_id, container_id, tile_idx)?;
-                let mut game = reg.hacking_games.remove(&(char_id, container_id)).ok_or_else(|| {
-                    hacking_client_err(
+                if let Err(e) = validate_clicked_tile_in_reg(session, reg, char_id, container_id, tile_idx) {
+                    return Ok(Err(e));
+                }
+                let Some(mut game) = reg.hacking_games.remove(&(char_id, container_id)) else {
+                    return Ok(Err(hacking_client_err(
                         "NoActiveHackingGame",
                         format!("No active hacking game on container {container_id}"),
+                    )));
+                };
+                let is_dungeon = game.site_id.starts_with("DUNGEON_");
+                if is_dungeon
+                    && !crate::services::pve_dungeon_runtime::find_hackable_dungeon_object_in_snap(
+                        snap,
+                        game.solar_system_id,
+                        container_id,
                     )
-                })?;
+                    .is_some_and(|dh| dh.room_entered && !dh.already_hacked)
+                {
+                    reg.self_repair_turns.remove(&(char_id, container_id));
+                    return Ok(Err(dungeon_hacking_err(DungeonHackingErr::TargetNotFound)));
+                }
                 let mut timer_expired = false;
                 if game.is_ghost_site {
                     timer_expired = crate::services::pve_sleeper_caches::is_ghost_site_timer_expired(
@@ -981,7 +1057,6 @@ pub async fn handle_pve_hacking(
                 } else {
                     (revealed_count as f64 / game.tiles.len().max(1) as f64).clamp(0.0, 1.0)
                 };
-                let is_dungeon = game.site_id.starts_with("DUNGEON_");
                 if timer_expired || game.virus_coherence <= 0 {
                     game.status = "Failed".into();
                 } else if core_destroyed {
@@ -1036,7 +1111,7 @@ pub async fn handle_pve_hacking(
                         reg.hacked_containers.insert((game.solar_system_id, container_id));
                     }
                     if is_dungeon {
-                        dungeon_effects =
+                        let Some(eff) =
                             crate::services::pve_dungeon_runtime::on_dungeon_can_hacked_in_snap(
                                 snap,
                                 &ctx.sde,
@@ -1044,7 +1119,11 @@ pub async fn handle_pve_hacking(
                                 game.solar_system_id,
                                 container_id,
                                 now_unix,
-                            )?;
+                            )?
+                        else {
+                            return Ok(Err(dungeon_hacking_err(DungeonHackingErr::TargetNotFound)));
+                        };
+                        dungeon_effects = Some(eff);
                     } else {
                         crate::services::inventory_fitting::fitting_scanners_superweapons::unlock_hacking_container_state_in_snap(
                             snap,
@@ -1077,7 +1156,7 @@ pub async fn handle_pve_hacking(
                     dungeon_effects,
                 );
                 reg.hacking_games.insert((char_id, container_id), game);
-                Ok(out_tuple)
+                Ok(Ok(out_tuple))
             });
 
             let (
@@ -1086,8 +1165,8 @@ pub async fn handle_pve_hacking(
                 trigger_second_fail_explosion, sleeper_puzzle_solved, already_hacked, hack_prog,
                 dungeon_effects,
             ) = match step_res {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) | Err(e) => return Some(Err(e)),
             };
             crate::services::notify_emitters_space_dungeons::emit_local_hack_progress_updated(
                 ctx,
