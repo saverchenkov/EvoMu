@@ -31,6 +31,29 @@ use crate::services::pve_exploration_seeding::{
 };
 use crate::system_actor::SystemRegistry;
 
+/// Typed RPC error codes emitted by `pve_exploration_sites` operations (`#1195`, `#1538`).
+#[derive(Clone, Copy)]
+enum ExplorationSiteRpcErrorCode {
+    SystemNotActive,
+}
+
+impl ExplorationSiteRpcErrorCode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::SystemNotActive => "SystemNotActive",
+        }
+    }
+
+    fn build(self, message: impl Into<String>) -> BridgeRpcError {
+        let msg = message.into();
+        BridgeRpcError::with_client_error(
+            self.as_str(),
+            msg.clone(),
+            eve_proto::ClientError::CustomInfo(msg),
+        )
+    }
+}
+
 /// Narrows an internal site-loot `i64` count into a valid `1..=i32::MAX` stack quantity without wrapping.
 fn clamp_loot_stack_qty(qty: i64) -> i32 {
     ItemQty::try_from_i64(qty.max(1))
@@ -1507,11 +1530,9 @@ where
                 }
             }
         } else if !current_balls.is_empty() {
-            return Err(BridgeRpcError {
-                code: "SystemNotActive".into(),
-                message: format!("Solar system {solar_system_id} is not active"),
-                client_error: None,
-            });
+            return Err(ExplorationSiteRpcErrorCode::SystemNotActive.build(format!(
+                "Solar system {solar_system_id} is not active"
+            )));
         }
     }
     after_ball_snapshot_await().await;
