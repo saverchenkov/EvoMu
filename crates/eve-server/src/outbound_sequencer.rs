@@ -26,7 +26,7 @@ pub use crate::outbound_scene_scope::{
 };
 use crate::outbound_scene_scope::{
     drain_ready_held_frames_into, gate_and_push_typed_notifications, HeldSceneFrame,
-    SceneNormalizationView, SceneScopeDecision,
+    SceneScopeDecision,
 };
 use crate::sequencer_invariants::{InvariantValidatorMode, SequencerGuardState};
 use eve_destiny::BallId;
@@ -86,7 +86,6 @@ pub struct SessionWireState {
     pub materialized: HashSet<BallId>,
     flight_recorder: Option<Arc<FlightRecorder>>,
     guard: SequencerGuardState,
-    synthetic_remove_floor: Option<(u32, u32)>,
     last_wire_epoch_and_stamp: Option<(u32, u32)>,
     awaiting_tick_set_state_resync: bool,
     pub(crate) held_frames: VecDeque<HeldSceneFrame>,
@@ -108,7 +107,6 @@ impl SessionWireState {
             materialized: HashSet::new(),
             flight_recorder: None,
             guard: SequencerGuardState::default(),
-            synthetic_remove_floor: None,
             last_wire_epoch_and_stamp: None,
             awaiting_tick_set_state_resync: false,
             held_frames: VecDeque::new(),
@@ -220,6 +218,32 @@ impl SessionWireState {
         self.destiny.epoch().unwrap_or(0)
     }
 
+    /// Returns the highest destiny stamp already emitted on the wire in `epoch`, if any (`#933`).
+    ///
+    /// Resync and session drain call sites pass this floor to the system actor so `SetState`
+    /// snapshots and observer updates are encoded at `max(ballpark.current_tick, floor)` without
+    /// modifying `Ballpark::current_tick` (`#1169`).
+    pub fn wire_stamp_floor(&self, epoch: u32) -> Option<u32> {
+        let mut floor = self
+            .last_wire_epoch_and_stamp
+            .filter(|&(ep, _)| ep == epoch)
+            .map(|(_, st)| st);
+        if let DestinyStream::Live {
+            epoch: live_ep,
+            set_state_stamp,
+            last_stamp,
+        } = self.destiny
+        {
+            if live_ep == epoch {
+                let live_floor = set_state_stamp.max(last_stamp);
+                if live_floor > 0 || floor.is_some() {
+                    floor = Some(floor.map_or(live_floor, |f| f.max(live_floor)));
+                }
+            }
+        }
+        floor
+    }
+
     pub(crate) fn set_scene_solar_system(&mut self, solar_system_id: Option<u32>) {
         self.solar_system_id = solar_system_id;
     }
@@ -233,7 +257,6 @@ impl SessionWireState {
         self.scene_entered = false;
         self.materialized.clear();
         self.guard.reset_epoch_state();
-        self.synthetic_remove_floor = None;
         self.last_wire_epoch_and_stamp = None;
         self.awaiting_tick_set_state_resync = false;
         self.destiny = DestinyStream::AwaitingSetState { epoch: ep };
@@ -272,7 +295,6 @@ impl SessionWireState {
         self.scene_entered = true;
         self.materialized.clear();
         self.guard.reset_epoch_state();
-        self.synthetic_remove_floor = None;
         self.last_wire_epoch_and_stamp = None;
         self.awaiting_tick_set_state_resync = false;
         self.destiny = DestinyStream::Detached;
@@ -386,7 +408,7 @@ impl SessionWireState {
     /// `#845`, `#1077 §A`), enforcing strict per-epoch stamp monotonicity for non-`SetState` batches.
     pub fn accept_destiny_batch_with_reason(
         &mut self,
-        mut batch: DestinyBatch,
+        batch: DestinyBatch,
     ) -> AcceptDestinyOutcome {
         if batch.is_empty() {
             return AcceptDestinyOutcome::Empty;
@@ -410,11 +432,6 @@ impl SessionWireState {
         }
         let batch_epoch = batch.epoch;
         let batch_stamp = batch.stamp;
-        let prev_wire_stamp = self
-            .last_wire_epoch_and_stamp
-            .filter(|&(ep, _)| ep == batch_epoch)
-            .map(|(_, st)| st)
-            .unwrap_or(0);
         match self.destiny {
             DestinyStream::Detached => AcceptDestinyOutcome::Dropped {
                 epoch: batch_epoch,
@@ -437,24 +454,25 @@ impl SessionWireState {
                         reason: "awaiting_set_state".to_string(),
                     };
                 }
-                // Issue #1169: SetState must remain stamped at Ballpark::current_tick globally; if
-                // this single session's wire already emitted a higher stamp in this epoch (e.g. an
-                // FX-floored delta before broadcast lag resync), clamp only this session's wire
-                // SetState up to `prev_wire_stamp` so client monotonicity (`INV_MONOTONIC_STAMP`)
-                // holds without inflating `Ballpark::current_tick`.
-                let wire_stamp = if batch_stamp < prev_wire_stamp {
-                    restamp_batch_entries(&mut batch, prev_wire_stamp);
-                    prev_wire_stamp
-                } else {
-                    batch_stamp
-                };
+                if let Some(wire_floor) = self.wire_stamp_floor(epoch) {
+                    if batch_stamp < wire_floor {
+                        self.awaiting_tick_set_state_resync = true;
+                        return AcceptDestinyOutcome::Dropped {
+                            epoch: batch_epoch,
+                            stamp: batch_stamp,
+                            reason: format!(
+                                "set_state_below_wire_floor:{batch_stamp}<{wire_floor}"
+                            ),
+                        };
+                    }
+                }
                 self.destiny = DestinyStream::Live {
                     epoch,
-                    set_state_stamp: wire_stamp,
-                    last_stamp: wire_stamp,
+                    set_state_stamp: batch_stamp,
+                    last_stamp: batch_stamp,
                 };
                 self.scene_entered = true;
-                self.last_wire_epoch_and_stamp = Some((epoch, wire_stamp));
+                self.last_wire_epoch_and_stamp = Some((epoch, batch_stamp));
                 self.awaiting_tick_set_state_resync = false;
                 AcceptDestinyOutcome::Accepted(batch)
             }
@@ -471,19 +489,26 @@ impl SessionWireState {
                     };
                 }
                 if batch.has_set_state {
-                    let wire_floor = prev_wire_stamp.max(last_stamp).max(set_state_stamp);
-                    let wire_stamp = if batch_stamp < wire_floor {
-                        restamp_batch_entries(&mut batch, wire_floor);
-                        wire_floor
-                    } else {
-                        batch_stamp
-                    };
+                    if let Some(wire_floor) = self.wire_stamp_floor(epoch) {
+                        if batch_stamp < wire_floor {
+                            self.scene_entered = false;
+                            self.awaiting_tick_set_state_resync = true;
+                            self.destiny = DestinyStream::AwaitingSetState { epoch };
+                            return AcceptDestinyOutcome::Dropped {
+                                epoch: batch_epoch,
+                                stamp: batch_stamp,
+                                reason: format!(
+                                    "set_state_below_wire_floor:{batch_stamp}<{wire_floor}"
+                                ),
+                            };
+                        }
+                    }
                     self.destiny = DestinyStream::Live {
                         epoch,
-                        set_state_stamp: wire_stamp,
-                        last_stamp: wire_stamp,
+                        set_state_stamp: batch_stamp,
+                        last_stamp: batch_stamp,
                     };
-                    self.last_wire_epoch_and_stamp = Some((epoch, wire_stamp));
+                    self.last_wire_epoch_and_stamp = Some((epoch, batch_stamp));
                     self.awaiting_tick_set_state_resync = false;
                     AcceptDestinyOutcome::Accepted(batch)
                 } else {
@@ -603,41 +628,6 @@ impl DestinyDrain {
     fn is_attach(&self) -> bool {
         matches!(self, Self::Attach { .. } | Self::AttachSequence { .. })
     }
-
-    fn from_updates_batches(mut batches: Vec<DestinyBatch>) -> Self {
-        match batches.len() {
-            0 => Self::None,
-            1 => Self::Updates(batches.swap_remove(0)),
-            _ => Self::UpdatesSequence(batches),
-        }
-    }
-
-    fn from_attach_batches(epoch: u32, mut batches: Vec<DestinyBatch>) -> Self {
-        if batches.is_empty() {
-            Self::None
-        } else {
-            let set_state = batches.remove(0);
-            if batches.is_empty() {
-                Self::Attach { epoch, set_state }
-            } else {
-                Self::AttachSequence {
-                    epoch,
-                    set_state,
-                    followups: batches,
-                }
-            }
-        }
-    }
-
-    fn from_detach_batches(mut batches: Vec<DestinyBatch>) -> Self {
-        match batches.len() {
-            0 => Self::Detach { pre_detach: None },
-            1 => Self::Detach {
-                pre_detach: Some(batches.swap_remove(0)),
-            },
-            _ => Self::DetachSequence(batches),
-        }
-    }
 }
 
 /// A typed notification queued for delivery after the RPC response (`C-3`).
@@ -745,7 +735,10 @@ pub(crate) fn push_or_coalesce_destiny_frame(
         wait_for_bubble,
     }) = out.last_mut()
     {
-        if *epoch == in_epoch && *stamp == in_stamp {
+        // Never coalesce an incoming `SetState` behind a prior `DoDestinyUpdate` frame: V24
+        // `michelle.pyj` (`Park.FlushState`/`RealFlushState`) requires `SetState` at index `0` and
+        // skips any `'SetState'` entry at index `>= 1`.
+        if *epoch == in_epoch && *stamp == in_stamp && !in_has_set_state {
             *has_set_state |= in_has_set_state;
             *wait_for_bubble |= in_wait_for_bubble;
             let merged_entries = merge_destiny_updates_pyrep(updates, in_updates);
@@ -1002,7 +995,6 @@ fn sequence_with_events_in_scene(
                 state.scene_entered = false;
                 state.materialized.clear();
                 state.guard.reset_epoch_state();
-                state.synthetic_remove_floor = None;
                 state.destiny = DestinyStream::AwaitingSetState { epoch };
             }
             eval_and_push_destiny_batch(state, set_state, &mut out, &mut events);
@@ -1017,7 +1009,6 @@ fn sequence_with_events_in_scene(
                 state.scene_entered = false;
                 state.materialized.clear();
                 state.guard.reset_epoch_state();
-                state.synthetic_remove_floor = None;
                 state.destiny = DestinyStream::AwaitingSetState { epoch };
             }
             eval_and_push_destiny_batch(state, set_state, &mut out, &mut events);
@@ -1058,533 +1049,7 @@ fn sequence_with_events_in_scene(
     }
 }
 
-struct PendingNormalizeChunk {
-    has_set_state: bool,
-    wait_for_bubble: bool,
-    entries: Vec<PyRep>,
-}
-
-impl PendingNormalizeChunk {
-    fn followup() -> Self {
-        Self {
-            has_set_state: false,
-            wait_for_bubble: false,
-            entries: Vec::new(),
-        }
-    }
-}
-
-struct ServerDestinyNormalizer {
-    stream: DestinyStream,
-    sim_materialized: HashSet<BallId>,
-    active_add_stamps: std::collections::HashMap<BallId, u32>,
-    removed_tombstone_stamps: std::collections::HashMap<BallId, u32>,
-    synthetic_remove_floor: Option<(u32, u32)>,
-    scene: SceneNormalizationView,
-}
-
-impl ServerDestinyNormalizer {
-    fn from_state(state: &SessionWireState) -> Self {
-        Self::from_state_with_scene(state, None)
-    }
-
-    fn from_state_with_scene(
-        state: &SessionWireState,
-        post_rpc_scene: Option<OutboundSceneSync>,
-    ) -> Self {
-        Self {
-            stream: state.destiny,
-            sim_materialized: state.materialized.clone(),
-            active_add_stamps: state.guard.last_addballs_stamp.clone(),
-            removed_tombstone_stamps: state.guard.removed_tombstone_stamps.clone(),
-            synthetic_remove_floor: state.synthetic_remove_floor,
-            scene: SceneNormalizationView::from_wire(state, post_rpc_scene),
-        }
-    }
-
-    fn normalize_batch(
-        &mut self,
-        mut batch: DestinyBatch,
-        allow_attach_from_detached: bool,
-    ) -> Vec<DestinyBatch> {
-        if batch.is_empty() {
-            return Vec::new();
-        }
-        if let Some(scope) = batch.scene_scope {
-            if self.scene.should_pass_raw_to_accept(
-                scope,
-                batch.has_set_state,
-                allow_attach_from_detached,
-                matches!(self.stream, DestinyStream::Detached),
-            ) {
-                return vec![batch];
-            }
-        }
-        if allow_attach_from_detached && matches!(self.stream, DestinyStream::Detached) {
-            self.stream = DestinyStream::AwaitingSetState { epoch: batch.epoch };
-            self.scene.in_space = true;
-            self.scene.scene_entered = false;
-            self.sim_materialized.clear();
-            self.active_add_stamps.clear();
-            self.removed_tombstone_stamps.clear();
-            self.synthetic_remove_floor = None;
-        }
-
-        let original_stamp = batch.stamp;
-        let mut clamped = false;
-        match self.stream {
-            DestinyStream::Detached => return vec![batch],
-            DestinyStream::AwaitingSetState { epoch } => {
-                if batch.epoch != epoch || !batch.has_set_state {
-                    return vec![batch];
-                }
-            }
-            DestinyStream::Live {
-                epoch,
-                set_state_stamp,
-                last_stamp,
-            } => {
-                if batch.epoch != epoch {
-                    return vec![batch];
-                }
-                if let Some((source_stamp, floor_stamp)) = self.synthetic_remove_floor {
-                    if original_stamp >= floor_stamp {
-                        self.synthetic_remove_floor = None;
-                    } else if original_stamp >= source_stamp {
-                        restamp_batch_entries(&mut batch, floor_stamp);
-                        clamped = true;
-                    }
-                }
-                if !batch.has_set_state
-                    && (batch.stamp < set_state_stamp || batch.stamp < last_stamp)
-                {
-                    return vec![batch];
-                }
-            }
-        }
-
-        let entries = match batch.updates {
-            PyRep::List(items) | PyRep::Tuple(items) => items,
-            other => {
-                batch.updates = other;
-                return vec![batch];
-            }
-        };
-
-        let initial_stamp = batch.stamp;
-        let mut pending: std::collections::BTreeMap<u32, PendingNormalizeChunk> =
-            std::collections::BTreeMap::new();
-        pending.insert(
-            initial_stamp,
-            PendingNormalizeChunk {
-                has_set_state: batch.has_set_state,
-                wait_for_bubble: batch.wait_for_bubble,
-                entries,
-            },
-        );
-
-        let mut emitted = Vec::new();
-        let mut max_deferred_stamp: Option<u32> = None;
-
-        while let Some((cur_stamp, mut chunk)) = pending.pop_first() {
-            let mut deferred_seen: HashSet<(u32, BallId)> = HashSet::new();
-            let mut idx = 0usize;
-            while idx < chunk.entries.len() {
-                let parsed = {
-                    let entry = &chunk.entries[idx];
-                    crate::sequencer_invariants::parse_destiny_entry(entry).map(
-                        |(st, act, args)| {
-                            (st, act.to_string(), args.cloned())
-                        },
-                    )
-                };
-                let Some((entry_stamp, action, args_opt)) = parsed else {
-                    idx += 1;
-                    continue;
-                };
-                let eff_stamp = entry_stamp.unwrap_or(cur_stamp);
-
-                if action == "SetState" {
-                    self.active_add_stamps.clear();
-                    self.sim_materialized.clear();
-                    self.removed_tombstone_stamps.clear();
-                    if let Some(ref args) = args_opt {
-                        let mut added = Vec::new();
-                        crate::sequencer_invariants::extract_set_state_entities(args, &mut added);
-                        for id in added {
-                            self.sim_materialized.insert(id);
-                        }
-                    }
-                    idx += 1;
-                    continue;
-                }
-
-                if matches!(action.as_str(), "AddBalls2" | "AddBalls" | "AddBall") {
-                    if let Some(ref args) = args_opt {
-                        let mut added = Vec::new();
-                        crate::sequencer_invariants::extract_add_balls_entities(
-                            &action,
-                            args,
-                            &mut added,
-                        );
-                        for id in added {
-                            if self
-                                .removed_tombstone_stamps
-                                .get(&id)
-                                .is_some_and(|&tomb| eff_stamp <= tomb)
-                            {
-                                continue;
-                            }
-                            self.removed_tombstone_stamps.remove(&id);
-                            self.active_add_stamps.insert(id, eff_stamp);
-                            self.sim_materialized.insert(id);
-                        }
-                    }
-                    idx += 1;
-                    continue;
-                }
-
-                if matches!(action.as_str(), "RemoveBalls" | "RemoveBall") {
-                    let Some(ref args) = args_opt else {
-                        idx += 1;
-                        continue;
-                    };
-                    let mut removed = Vec::new();
-                    crate::sequencer_invariants::extract_remove_balls_entities(args, &mut removed);
-                    let mut stay_ids = Vec::new();
-                    let mut defer_pairs: Vec<(BallId, u32)> = Vec::new();
-                    for id in removed {
-                        if let Some(&add_stamp) = self.active_add_stamps.get(&id) {
-                            if eff_stamp <= add_stamp {
-                                let target = add_stamp
-                                    .saturating_add(1)
-                                    .max(cur_stamp.saturating_add(1));
-                                defer_pairs.push((id, target));
-                                continue;
-                            }
-                        }
-                        stay_ids.push(id);
-                    }
-                    if defer_pairs.is_empty() {
-                        for &id in &stay_ids {
-                            if !self.sim_materialized.remove(&id) {
-                                self.removed_tombstone_stamps
-                                    .entry(id)
-                                    .and_modify(|t| *t = (*t).max(eff_stamp))
-                                    .or_insert(eff_stamp);
-                            }
-                        }
-                        idx += 1;
-                        continue;
-                    }
-
-                    let later_adds = collect_later_added_ids(&chunk.entries[(idx + 1)..]);
-                    let has_readd_conflict =
-                        defer_pairs.iter().any(|(id, _)| later_adds.contains(id));
-
-                    if has_readd_conflict {
-                        let mut tail = chunk.entries.split_off(idx);
-                        let tail_added = collect_later_added_ids(&tail);
-                        let mut kept = Vec::with_capacity(chunk.entries.len());
-                        let mut promoted = Vec::new();
-                        for kept_entry in chunk.entries.drain(..) {
-                            let promote =
-                                crate::sequencer_invariants::extract_dependent_destiny_target_from_entry(
-                                    &kept_entry,
-                                )
-                                .is_some_and(|(_, target)| {
-                                    !self.sim_materialized.contains(&target)
-                                        && tail_added.contains(&target)
-                                });
-                            if promote {
-                                promoted.push(kept_entry);
-                            } else {
-                                kept.push(kept_entry);
-                            }
-                        }
-                        chunk.entries = kept;
-                        promoted.extend(tail);
-                        tail = promoted;
-
-                        let split_target = defer_pairs
-                            .iter()
-                            .map(|&(_, ts)| ts)
-                            .max()
-                            .unwrap_or_else(|| cur_stamp.saturating_add(1));
-                        max_deferred_stamp = Some(
-                            max_deferred_stamp.map_or(split_target, |prev| prev.max(split_target)),
-                        );
-                        for e in &mut tail {
-                            restamp_entry_stamp(e, split_target);
-                        }
-                        pending
-                            .entry(split_target)
-                            .or_insert_with(PendingNormalizeChunk::followup)
-                            .entries
-                            .extend(tail);
-                        break;
-                    }
-
-                    for &id in &stay_ids {
-                        if !self.sim_materialized.remove(&id) {
-                            self.removed_tombstone_stamps
-                                .entry(id)
-                                .and_modify(|t| *t = (*t).max(eff_stamp))
-                                .or_insert(eff_stamp);
-                        }
-                    }
-                    let mut grouped: std::collections::BTreeMap<u32, Vec<BallId>> =
-                        std::collections::BTreeMap::new();
-                    for (id, target) in defer_pairs {
-                        if deferred_seen.insert((target, id)) {
-                            grouped.entry(target).or_default().push(id);
-                        }
-                    }
-
-                    if stay_ids.is_empty() && grouped.len() == 1 {
-                        let (&target_stamp, ids) = grouped.iter().next().unwrap();
-                        let mut removed_entry = chunk.entries.remove(idx);
-                        max_deferred_stamp = Some(
-                            max_deferred_stamp.map_or(target_stamp, |prev| prev.max(target_stamp)),
-                        );
-                        if ids.is_empty() {
-                            continue;
-                        }
-                        let deferred_entry = if action == "RemoveBalls" {
-                            restamp_entry_stamp(&mut removed_entry, target_stamp);
-                            removed_entry
-                        } else {
-                            make_remove_balls_entry(target_stamp, ids)
-                        };
-                        pending
-                            .entry(target_stamp)
-                            .or_insert_with(PendingNormalizeChunk::followup)
-                            .entries
-                            .push(deferred_entry);
-                        continue;
-                    }
-
-                    if stay_ids.is_empty() {
-                        chunk.entries.remove(idx);
-                    } else {
-                        chunk.entries[idx] = make_remove_balls_entry(cur_stamp, &stay_ids);
-                        idx += 1;
-                    }
-
-                    for (target_stamp, ids) in grouped {
-                        if ids.is_empty() {
-                            continue;
-                        }
-                        max_deferred_stamp = Some(
-                            max_deferred_stamp.map_or(target_stamp, |prev| prev.max(target_stamp)),
-                        );
-                        pending
-                            .entry(target_stamp)
-                            .or_insert_with(PendingNormalizeChunk::followup)
-                            .entries
-                            .push(make_remove_balls_entry(target_stamp, &ids));
-                    }
-                    continue;
-                }
-
-                idx += 1;
-            }
-
-            if !chunk.entries.is_empty() {
-                match self.stream {
-                    DestinyStream::AwaitingSetState { epoch } => {
-                        self.stream = DestinyStream::Live {
-                            epoch,
-                            set_state_stamp: cur_stamp,
-                            last_stamp: cur_stamp,
-                        };
-                        self.scene.scene_entered = true;
-                    }
-                    DestinyStream::Live {
-                        epoch,
-                        set_state_stamp,
-                        last_stamp,
-                    } => {
-                        let new_set_state = if chunk.has_set_state {
-                            cur_stamp
-                        } else {
-                            set_state_stamp
-                        };
-                        if chunk.has_set_state {
-                            self.scene.scene_entered = true;
-                        }
-                        self.stream = DestinyStream::Live {
-                            epoch,
-                            set_state_stamp: new_set_state,
-                            last_stamp: if chunk.has_set_state {
-                                last_stamp.max(cur_stamp)
-                            } else {
-                                cur_stamp
-                            },
-                        };
-                    }
-                    DestinyStream::Detached => {}
-                }
-                emitted.push(DestinyBatch {
-                    epoch: batch.epoch,
-                    stamp: cur_stamp,
-                    has_set_state: chunk.has_set_state,
-                    updates: PyRep::List(chunk.entries),
-                    wait_for_bubble: chunk.wait_for_bubble,
-                    scene_scope: batch.scene_scope,
-                });
-            }
-        }
-
-        if let Some(floor) = max_deferred_stamp {
-            let new_src = match self.synthetic_remove_floor {
-                Some((prev_src, _)) => prev_src.min(original_stamp),
-                None => original_stamp,
-            };
-            let new_floor = match self.synthetic_remove_floor {
-                Some((_, prev_floor)) => prev_floor.max(floor),
-                None => floor,
-            };
-            self.synthetic_remove_floor = Some((new_src, new_floor));
-        } else if clamped && emitted.is_empty() {
-            // Preserve floor if nothing emitted.
-        }
-
-        emitted
-    }
-}
-
-fn restamp_damage_state_map(rep: &mut PyRep, new_stamp: u32) {
-    let stamp_rep = PyRep::Integer(i64::from(new_stamp));
-    let patch_entry = |val: &mut PyRep| {
-        if let PyRep::Tuple(outer) | PyRep::List(outer) = val {
-            if let Some(PyRep::Tuple(shield_tuple) | PyRep::List(shield_tuple)) =
-                outer.first_mut()
-            {
-                if shield_tuple.len() >= 3 && shield_tuple[2].as_i64().is_some() {
-                    shield_tuple[2] = stamp_rep.clone();
-                }
-            }
-        }
-    };
-    match rep {
-        PyRep::Dict(entries) => {
-            for (_, val) in entries.iter_mut() {
-                patch_entry(val);
-            }
-        }
-        PyRep::List(entries) | PyRep::Tuple(entries) => {
-            for item in entries.iter_mut() {
-                if let PyRep::Tuple(kv) | PyRep::List(kv) = item {
-                    if kv.len() >= 2 {
-                        patch_entry(&mut kv[1]);
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn restamp_state_binary_header(rep: &mut PyRep, new_stamp: u32) {
-    match rep {
-        PyRep::Bytes(bytes) | PyRep::Buffer(bytes) if bytes.len() >= 5 => {
-            bytes[1..5].copy_from_slice(&new_stamp.to_le_bytes());
-        }
-        _ => {}
-    }
-}
-
-fn restamp_set_state_args(args: &mut PyRep, new_stamp: u32) {
-    match args {
-        PyRep::KeyVal(map) => {
-            if let Some(v) = map.get_mut("stamp") {
-                if v.as_i64().is_some() {
-                    *v = PyRep::Integer(i64::from(new_stamp));
-                }
-            }
-            if let Some(v) = map.get_mut("state") {
-                restamp_state_binary_header(v, new_stamp);
-            }
-            if let Some(v) = map.get_mut("damageState") {
-                restamp_damage_state_map(v, new_stamp);
-            }
-        }
-        PyRep::Dict(entries) => {
-            for (k, v) in entries.iter_mut() {
-                match k.as_str() {
-                    Some("stamp") if v.as_i64().is_some() => {
-                        *v = PyRep::Integer(i64::from(new_stamp));
-                    }
-                    Some("state") => {
-                        restamp_state_binary_header(v, new_stamp);
-                    }
-                    Some("damageState") => {
-                        restamp_damage_state_map(v, new_stamp);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        PyRep::Tuple(items) | PyRep::List(items) => {
-            for item in items {
-                restamp_set_state_args(item, new_stamp);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn restamp_entry_stamp(entry: &mut PyRep, new_stamp: u32) {
-    let outer = match entry {
-        PyRep::Tuple(items) | PyRep::List(items) if items.len() >= 2 => items,
-        _ => return,
-    };
-    if outer[0].as_i64().is_some() {
-        outer[0] = PyRep::Integer(i64::from(new_stamp));
-    }
-    if let PyRep::Tuple(action_pair) | PyRep::List(action_pair) = &mut outer[1] {
-        if action_pair.first().and_then(PyRep::as_str) == Some("SetState") {
-            if let Some(args) = action_pair.get_mut(1) {
-                restamp_set_state_args(args, new_stamp);
-            }
-        }
-    }
-}
-
-fn restamp_batch_entries(batch: &mut DestinyBatch, new_stamp: u32) {
-    let prev_stamp = batch.stamp;
-    batch.stamp = new_stamp;
-    if let PyRep::List(items) | PyRep::Tuple(items) = &mut batch.updates {
-        for entry in items {
-            let matches_batch = crate::sequencer_invariants::parse_destiny_entry(entry)
-                .is_some_and(|(st, _, _)| st.is_none_or(|s| s == prev_stamp || s < new_stamp));
-            if matches_batch {
-                restamp_entry_stamp(entry, new_stamp);
-            }
-        }
-    }
-}
-
-fn collect_later_added_ids(entries: &[PyRep]) -> HashSet<BallId> {
-    let mut ids = HashSet::new();
-    let mut tmp = Vec::new();
-    for entry in entries {
-        let Some((_, action, Some(args))) = crate::sequencer_invariants::parse_destiny_entry(entry)
-        else {
-            continue;
-        };
-        tmp.clear();
-        if action == "SetState" {
-            crate::sequencer_invariants::extract_set_state_entities(args, &mut tmp);
-        } else if matches!(action, "AddBalls2" | "AddBalls" | "AddBall") {
-            crate::sequencer_invariants::extract_add_balls_entities(action, args, &mut tmp);
-        }
-        ids.extend(tmp.iter().copied());
-    }
-    ids
-}
-
+#[cfg(test)]
 pub(crate) fn make_remove_balls_entry(stamp: u32, ball_ids: &[BallId]) -> PyRep {
     PyRep::Tuple(vec![
         PyRep::Integer(i64::from(stamp)),
@@ -1597,24 +1062,21 @@ pub(crate) fn make_remove_balls_entry(stamp: u32, ball_ids: &[BallId]) -> PyRep 
     ])
 }
 
-/// Normalizes a server-generated tick `DestinyBatch` for live emission, deferring any
-/// `RemoveBall` / `RemoveBalls` whose `stamp <= last_addballs_stamp` into `stamp + 1`
-/// and clamping subsequent same-server-tick updates cleanly up to the deferred stamp floor.
+/// Passes non-empty server-generated tick `DestinyBatch` through without mutating encoded `PyRep`
+/// stamps (`#933`: producers own wire stamps and same-tick `AddBalls2`+`RemoveBalls` deferral).
 pub fn normalize_server_destiny_batch(
-    state: &mut SessionWireState,
+    _state: &mut SessionWireState,
     batch: DestinyBatch,
 ) -> Vec<DestinyBatch> {
-    let mut norm = ServerDestinyNormalizer::from_state(state);
-    let out = norm.normalize_batch(batch, false);
-    if !out.is_empty() {
-        state.synthetic_remove_floor = norm.synthetic_remove_floor;
+    if batch.is_empty() {
+        Vec::new()
+    } else {
+        vec![batch]
     }
-    out
 }
 
-/// Normalizes a server-generated `RpcCompletion`'s destiny batches (`pending_tick_batches` +
-/// `destiny_drain`) so `INV_REMOVE_AFTER_ADDBALLS` and stamp monotonicity hold across same-tick
-/// lifecycle sequences, then runs [`sequence_with_events`].
+/// Sequences a server-generated `RpcCompletion` (`pending_tick_batches` + `destiny_drain`)
+/// directly through [`sequence_with_events`] without post-producer stamp rewriting (`#933`).
 pub fn sequence_server_rpc_with_events(
     state: &mut SessionWireState,
     done: RpcCompletion,
@@ -1622,71 +1084,14 @@ pub fn sequence_server_rpc_with_events(
     sequence_server_rpc_in_scene_with_events(state, done, None)
 }
 
-/// Normalizes a server-generated `RpcCompletion`'s destiny batches, synchronizes post-RPC scene
-/// transition state `(scene_epoch, solar_system_id, in_space)` after any pre-detach step, and runs
-/// [`sequence_with_events_in_scene`] (`#1190` RB3).
+/// Sequences a server-generated `RpcCompletion`, synchronizes post-RPC scene transition state
+/// `(scene_epoch, solar_system_id, in_space)` after any pre-detach step, and runs
+/// [`sequence_with_events_in_scene`] without post-producer stamp rewriting (`#1190` RB3, `#933`).
 pub fn sequence_server_rpc_in_scene_with_events(
     state: &mut SessionWireState,
-    mut done: RpcCompletion,
+    done: RpcCompletion,
     post_rpc_scene: Option<OutboundSceneSync>,
 ) -> SequenceOutcome {
-    let is_detach = done.destiny_drain.is_detach();
-    let mut norm =
-        ServerDestinyNormalizer::from_state_with_scene(state, post_rpc_scene.filter(|_| !is_detach));
-
-    let mut normalized_ticks = Vec::with_capacity(done.pending_tick_batches.len());
-    for tick_batch in std::mem::take(&mut done.pending_tick_batches) {
-        normalized_ticks.extend(norm.normalize_batch(tick_batch, false));
-    }
-    done.pending_tick_batches = normalized_ticks;
-
-    done.destiny_drain = match std::mem::take(&mut done.destiny_drain) {
-        DestinyDrain::None => DestinyDrain::None,
-        DestinyDrain::Updates(batch) => {
-            DestinyDrain::from_updates_batches(norm.normalize_batch(batch, false))
-        }
-        DestinyDrain::UpdatesSequence(batches) => {
-            let mut out = Vec::new();
-            for b in batches {
-                out.extend(norm.normalize_batch(b, false));
-            }
-            DestinyDrain::from_updates_batches(out)
-        }
-        DestinyDrain::Attach { epoch, set_state } => {
-            DestinyDrain::from_attach_batches(epoch, norm.normalize_batch(set_state, true))
-        }
-        DestinyDrain::AttachSequence {
-            epoch,
-            set_state,
-            followups,
-        } => {
-            let mut out = norm.normalize_batch(set_state, true);
-            for b in followups {
-                out.extend(norm.normalize_batch(b, false));
-            }
-            DestinyDrain::from_attach_batches(epoch, out)
-        }
-        DestinyDrain::Detach { pre_detach } => {
-            let out = match pre_detach {
-                Some(b) => norm.normalize_batch(b, false),
-                None => Vec::new(),
-            };
-            DestinyDrain::from_detach_batches(out)
-        }
-        DestinyDrain::DetachSequence(batches) => {
-            let out_batches = batches;
-            let mut out = Vec::new();
-            for b in out_batches {
-                out.extend(norm.normalize_batch(b, false));
-            }
-            DestinyDrain::from_detach_batches(out)
-        }
-    };
-
-    if !is_detach {
-        state.synthetic_remove_floor = norm.synthetic_remove_floor;
-    }
-
     sequence_with_events_in_scene(state, done, post_rpc_scene)
 }
 

@@ -410,7 +410,7 @@ impl Ballpark {
     /// Removes empty queue entries for balls no longer present in `self.balls` (`#868`).
     pub fn drain_observer_events(&mut self, observer_ball_id: BallId) -> Vec<DestinyEvent> {
         self.pending_handoff_observers.remove(&observer_ball_id);
-        if self.balls.contains_key(&observer_ball_id) {
+        let drained = if self.balls.contains_key(&observer_ball_id) {
             self.observer_events
                 .get_mut(&observer_ball_id)
                 .map(std::mem::take)
@@ -419,7 +419,11 @@ impl Ballpark {
             self.observer_events
                 .remove(&observer_ball_id)
                 .unwrap_or_default()
+        };
+        if !drained.is_empty() && self.balls.contains_key(&observer_ball_id) {
+            self.record_observer_add_stamps(observer_ball_id, self.current_tick, &drained);
         }
+        drained
     }
 
     /// Drains and returns the map of `observer_ball_id -> Vec<DestinyEvent>` for all dynamic observers.
@@ -435,6 +439,12 @@ impl Ballpark {
         let balls = &self.balls;
         self.observer_events
             .retain(|id, events| !events.is_empty() || balls.contains_key(id));
+        let current_tick = self.current_tick;
+        for (&id, events) in &out {
+            if self.balls.contains_key(&id) {
+                self.record_observer_add_stamps(id, current_tick, events);
+            }
+        }
         out
     }
 

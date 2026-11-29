@@ -1766,9 +1766,21 @@ async fn test_1172_step_n_tick_broadcast_delivers_before_peer_set_state_n_plus_1
     assert!(rpc2.rpc_result.is_ok(), "CmdSetSpeedFraction(0.25): {:?}", rpc2.rpc_result);
     assert!(rpc2.marshal_errors.is_empty(), "marshal errors: {:?}", rpc2.marshal_errors);
 
+    // Same-tick remove_ball(Y) after TickBroadcast(N2) AddBalls2(Y) must defer RemoveBalls([Y])
+    // past tick N2 so rpc2 delivers AddBalls2(Y) at stamp N2 without same-stamp removal, and the
+    // next tick N2 + 1 emits RemoveBalls([Y]) cleanly at stamp N2 + 1.
+    let step_n3 = sys_handle.step_manual(1.0).await.unwrap();
+    assert_eq!(step_n3.tick, step_n2.tick + 1);
+    let (tick_n3_frames, _) = ego_wire.drain_pending_frames();
+
     let mut add_y_pos: Option<(usize, usize)> = None;
     let mut rem_y_pos: Option<(usize, usize)> = None;
-    for (f_idx, frame) in rpc2.out_frames.iter().enumerate() {
+    for (f_idx, frame) in rpc2
+        .out_frames
+        .iter()
+        .chain(tick_n3_frames.iter())
+        .enumerate()
+    {
         if let OutFrame::DoDestinyUpdate { updates, .. } = frame {
             if let PyRep::List(entries) = updates {
                 for (e_idx, entry) in entries.iter().enumerate() {
@@ -1782,7 +1794,7 @@ async fn test_1172_step_n_tick_broadcast_delivers_before_peer_set_state_n_plus_1
                         } else if action == "RemoveBalls" || action == "RemoveBall" {
                             let mut ids = Vec::new();
                             extract_remove_balls_entities(args, &mut ids);
-                            if ids.contains(&entity_y) {
+                            if ids.contains(&entity_y) && entry_stamp == Some(step_n3.tick as u32) {
                                 rem_y_pos = Some((f_idx, e_idx));
                             }
                         }
@@ -2753,6 +2765,7 @@ fn test_1531_canonical_ballpark_and_sequencer_emit_remove_balls() {
     bp.add_ball(make_ball(scout_id, 600.0));
     bp.queue_set_state(observer_ship_id);
     bp.drain_all_observer_events();
+    bp.step(1.0);
 
     bp.emit_event(
         Some(npc_id),
@@ -2779,7 +2792,7 @@ fn test_1531_canonical_ballpark_and_sequencer_emit_remove_balls() {
     assert!(bp.remove_ball(scout_id).is_some());
 
     let obs_evs = bp.drain_observer_events(observer_ship_id);
-    let bridge_pyrep = encode_destiny_updates(100, &obs_evs, Some(&bp));
+    let bridge_pyrep = encode_destiny_updates(bp.current_tick as u32, &obs_evs, Some(&bp));
     let bridge_actions = collect_destiny_actions_from_list(&bridge_pyrep);
     assert_eq!(
         bridge_actions.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
@@ -2796,7 +2809,7 @@ fn test_1531_canonical_ballpark_and_sequencer_emit_remove_balls() {
     let batch = build_destiny_batch(
         &ctx,
         1,
-        100,
+        bp.current_tick,
         &obs_evs,
         bridge_pyrep,
         &[observer_ship_id],
@@ -2837,7 +2850,12 @@ fn test_1531_canonical_ballpark_and_sequencer_emit_remove_balls() {
         )]
     );
 
-    // 3. `OutboundSequencer` deferred removal always emits `RemoveBalls([id])`, never `RemoveBall`.
+    // 3. Producer-deferred same-tick removal always emits `RemoveBalls([id])`, never `RemoveBall`.
+    let mut bp3 = Ballpark::new(30_000_142);
+    bp3.current_tick = 10;
+    bp3.add_ball(make_ball(observer_ship_id, 0.0));
+    bp3.queue_set_state(observer_ship_id);
+    let ev_set_state = bp3.drain_observer_events(observer_ship_id);
     let mut wire = SessionWireState::new(98_153_101, 9101);
     let ep = wire.enter_space(Some(30_000_142));
     assert!(sequence_tick(
@@ -2846,55 +2864,53 @@ fn test_1531_canonical_ballpark_and_sequencer_emit_remove_balls() {
             ep,
             10,
             true,
-            PyRep::List(vec![PyRep::Tuple(vec![
-                PyRep::Integer(10),
-                PyRep::Tuple(vec![
-                    PyRep::String("SetState".into()),
-                    PyRep::Tuple(vec![PyRep::keyval([("ego", PyRep::Integer(observer_ship_id))])]),
-                ]),
-            ])]),
+            encode_destiny_updates(10, &ev_set_state, Some(&bp3)),
         ),
     )
     .is_some());
-    let deferred = normalize_server_destiny_batch(
+
+    bp3.step(1.0);
+    assert_eq!(bp3.current_tick, 11);
+    bp3.add_ball(make_ball(scout_id, 600.0));
+    assert!(bp3.remove_ball(scout_id).is_some());
+    let ev_tick11 = bp3.drain_observer_events(observer_ship_id);
+    let pass_tick11 = normalize_server_destiny_batch(
         &mut wire,
         DestinyBatch::new(
             ep,
             11,
             false,
-            PyRep::List(vec![
-                PyRep::Tuple(vec![
-                    PyRep::Integer(11),
-                    PyRep::Tuple(vec![
-                        PyRep::String("AddBalls2".into()),
-                        PyRep::Tuple(vec![PyRep::Integer(scout_id)]),
-                    ]),
-                ]),
-                PyRep::Tuple(vec![
-                    PyRep::Integer(11),
-                    PyRep::Tuple(vec![
-                        PyRep::String("RemoveBalls".into()),
-                        PyRep::Tuple(vec![PyRep::List(vec![PyRep::Integer(scout_id)])]),
-                    ]),
-                ]),
-            ]),
+            encode_destiny_updates(11, &ev_tick11, Some(&bp3)),
         ),
     );
-    assert_eq!(deferred.len(), 2);
-    assert_eq!(deferred[1].stamp, 12);
+    assert_eq!(pass_tick11.len(), 1);
+    assert!(matches!(
+        sequence_tick(&mut wire, pass_tick11.into_iter().next().unwrap()),
+        Some(OutFrame::DoDestinyUpdate { stamp: 11, .. })
+    ));
+
+    bp3.step(1.0);
+    assert_eq!(bp3.current_tick, 12);
+    let ev_tick12 = bp3.drain_observer_events(observer_ship_id);
+    let deferred = normalize_server_destiny_batch(
+        &mut wire,
+        DestinyBatch::new(
+            ep,
+            12,
+            false,
+            encode_destiny_updates(12, &ev_tick12, Some(&bp3)),
+        ),
+    );
+    assert_eq!(deferred.len(), 1);
+    assert_eq!(deferred[0].stamp, 12);
     assert_eq!(
-        collect_destiny_actions_from_list(&deferred[1].updates),
+        collect_destiny_actions_from_list(&deferred[0].updates),
         vec![(
             "RemoveBalls".into(),
             vec![PyRep::List(vec![PyRep::Integer(scout_id)])],
         )]
     );
-    let mut deferred_iter = deferred.into_iter();
-    assert!(matches!(
-        sequence_tick(&mut wire, deferred_iter.next().unwrap()),
-        Some(OutFrame::DoDestinyUpdate { stamp: 11, .. })
-    ));
-    let out = sequence_tick(&mut wire, deferred_iter.next().unwrap());
+    let out = sequence_tick(&mut wire, deferred.into_iter().next().unwrap());
     match out {
         Some(OutFrame::DoDestinyUpdate { stamp: 12, updates, .. }) => {
             assert_eq!(
@@ -3459,5 +3475,393 @@ async fn bf03_detach_structure_view_outside_and_rejected_resync_preserve_gunner_
             "BF-03: rejected structure resync emitted_combat={emitted_combat} vs expected is_gunner={is_gunner}"
         );
     }
+}
+
+#[tokio::test]
+async fn test_933_buffered_fx_floored_tick_broadcast_floors_ship_swap_resync_set_state() {
+    use crate::outbound_sequencer::{
+        sequence_tick_with_events, AcceptDestinyOutcome, DestinyStream, OutFrame, SessionWireState,
+    };
+    use crate::sequencer_invariants::parse_destiny_entry;
+    use crate::system_actor::TickBroadcast;
+    use eve_destiny::{Ball, CombatState, MovementMode, SlimItemMeta};
+    use glam::DVec3;
+    use std::collections::BTreeMap;
+
+    let ctx = Arc::new(ServerContext::new());
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
+    let sys_id = 30_000_142_u32;
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let mut sys_rx = sys_handle.subscribe();
+
+    let old_ship = 895_421_i64;
+    let new_pod = 895_422_i64;
+    let peer_fx_ball = 895_423_i64;
+    let base_pos = DVec3::new(100_000.0, 0.0, 0.0);
+    let mk_ball = |id: i64, type_id: u32, offset_x: f64| Ball {
+        id,
+        type_id,
+        position: base_pos + DVec3::new(offset_x, 0.0, 0.0),
+        velocity: DVec3::ZERO,
+        max_velocity: 350.0,
+        inertia: 2.0,
+        mass: 1_100_000.0,
+        radius: 40.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    };
+    let meta = SlimItemMeta {
+        group_id: 25,
+        category_id: 6,
+        owner_id: 90_933_001,
+        ..Default::default()
+    };
+    sys_handle
+        .spawn_ball_with_meta(mk_ball(old_ship, 649, 0.0), CombatState::default(), meta.clone())
+        .await
+        .expect("spawn old ship");
+    sys_handle
+        .spawn_ball_with_meta(mk_ball(new_pod, 670, 500.0), CombatState::default(), meta.clone())
+        .await
+        .expect("spawn new pod");
+    sys_handle
+        .spawn_ball_with_meta(mk_ball(peer_fx_ball, 587, 900.0), CombatState::default(), meta)
+        .await
+        .expect("spawn peer_fx_ball");
+
+    let mut sess = SessionState::new(933_701);
+    sess.user_id = Some(933_701);
+    sess.character_id = Some(90_933_001);
+    sess.solar_system_id = Some(sys_id);
+    sess.ship_id = Some(old_ship);
+    sess.live_notify_listener = true;
+    ctx.sync_session(&mut sess);
+
+    // Advance one actor tick so `watermark_seq >= 1` while `ballpark.current_tick` stays well below `fx_stamp`.
+    sys_handle.step_manual(1.0).await.expect("step tick");
+    while sys_rx.try_recv().is_ok() {}
+    let tick0 = sys_handle.query_current_tick().await.expect("tick0");
+    let fx_stamp = (tick0 as u32).saturating_add(10);
+
+    let mut wire_state = SessionWireState::new(933_701, 933_701);
+    let ep = wire_state.enter_space(Some(sys_id));
+    let (init_tick, _init_kv, init_updates, init_watermark_seq) = sys_handle
+        .get_set_state_with_seq_at(old_ship, None)
+        .await
+        .expect("initial set state");
+    assert_eq!(init_tick, tick0);
+    let init_batch = crate::outbound_sequencer::DestinyBatch::new(
+        ep,
+        init_tick as u32,
+        true,
+        init_updates,
+    );
+    let (init_frame, _) = sequence_tick_with_events(&mut wire_state, init_batch);
+    assert!(
+        matches!(init_frame, Some(OutFrame::DoDestinyUpdate { has_set_state: true, .. })),
+        "initial SetState must emit"
+    );
+    assert!(matches!(wire_state.destiny, DestinyStream::Live { .. }));
+    assert_eq!(wire_state.wire_stamp_floor(ep), Some(tick0 as u32));
+
+    // Queue SetState for `new_pod` (matching ship-swap / eject production ordering) and inject a
+    // pre-watermark TickBroadcast stamped at `fx_stamp` (> tick0, > wire_stamp_floor(ep)) on `sys_rx`.
+    sys_handle
+        .push_set_state(new_pod)
+        .await
+        .expect("push_set_state on new_pod");
+    let fx_entry = PyRep::Tuple(vec![
+        PyRep::Integer(i64::from(fx_stamp)),
+        PyRep::Tuple(vec![
+            PyRep::ascii_bytes("OnSpecialFX"),
+            PyRep::Tuple(vec![
+                PyRep::Integer(peer_fx_ball),
+                PyRep::None,
+                PyRep::None,
+                PyRep::None,
+                PyRep::None,
+                PyRep::ascii_bytes("effects.WarpOut"),
+                PyRep::Bool(false),
+                PyRep::Bool(true),
+                PyRep::Bool(true),
+                PyRep::Integer(0),
+                PyRep::None,
+            ]),
+        ]),
+    ]);
+    let mut updates_map = BTreeMap::new();
+    updates_map.insert(old_ship, PyRep::List(vec![fx_entry.clone()]));
+    updates_map.insert(new_pod, PyRep::List(vec![fx_entry]));
+    sys_handle
+        .event_tx
+        .send(TickBroadcast {
+            solar_system_id: sys_id,
+            tick: u64::from(fx_stamp),
+            broadcast_seq: init_watermark_seq,
+            events: vec![eve_destiny::DestinyEvent::GotoDirection {
+                ball_id: peer_fx_ball,
+                direction: [1.0, 0.0, 0.0],
+            }],
+            observer_events: BTreeMap::new(),
+            observer_updates_pyrep: updates_map,
+        })
+        .expect("send buffered fx TickBroadcast");
+
+    let sync = sync_in_space_ship_swap_destiny(
+        &ctx,
+        &sys_handle,
+        &mut sys_rx,
+        &mut wire_state,
+        933_701,
+        sys_id,
+        new_pod,
+        Some(old_ship),
+        true,
+    )
+    .await
+    .expect("sync_in_space_ship_swap_destiny");
+
+    let direct_batch = sync
+        .direct_batch
+        .expect("re-snapshotted direct SetState batch must be present");
+    assert!(
+        direct_batch.has_set_state && direct_batch.stamp >= fx_stamp,
+        "re-snapshotted SetState must honor buffered fx_stamp={fx_stamp}, got stamp={}",
+        direct_batch.stamp
+    );
+
+    for pre in sync.pre_batches {
+        assert!(
+            matches!(wire_state.accept_destiny_batch_with_reason(pre), AcceptDestinyOutcome::Accepted(_)),
+            "pre_batch must emit cleanly"
+        );
+    }
+    assert!(
+        matches!(
+            wire_state.accept_destiny_batch_with_reason(direct_batch),
+            AcceptDestinyOutcome::Accepted(ref b)
+                if b.has_set_state
+                    && b.stamp >= fx_stamp
+                    && matches!(&b.updates, PyRep::List(items) if items.iter().any(|it| matches!(parse_destiny_entry(it), Some((Some(s), "SetState", _)) if s >= fx_stamp)))
+        ),
+        "wire_state must accept re-snapshotted SetState without set_state_below_wire_floor drop"
+    );
+    for post in sync.post_batches {
+        assert!(
+            matches!(wire_state.accept_destiny_batch_with_reason(post), AcceptDestinyOutcome::Accepted(_)),
+            "post_batch must emit cleanly"
+        );
+    }
+    assert!(
+        matches!(wire_state.destiny, DestinyStream::Live { epoch, .. } if epoch == ep),
+        "wire_state must remain Live at epoch {ep}"
+    );
+    assert!(
+        wire_state.wire_stamp_floor(ep) >= Some(fx_stamp),
+        "wire_stamp_floor must advance >= {fx_stamp}"
+    );
+    assert_eq!(
+        sys_handle.query_current_tick().await.expect("tick after resync"),
+        tick0,
+        "resync floor must never mutate ballpark.current_tick"
+    );
+}
+
+#[tokio::test]
+async fn test_933_execute_call_req_wire_buffered_pre_batch_resyncs_set_state_at_index_zero() {
+    use crate::outbound_sequencer::{DestinyStream, OutFrame};
+    use crate::router::client_wire::ClientWireSession;
+    use crate::sequencer_invariants::{parse_destiny_entry, InvariantValidatorMode};
+    use crate::system_actor::TickBroadcast;
+    use eve_destiny::{Ball, CombatState, DestinyEvent, MovementMode, SlimItemMeta};
+    use glam::DVec3;
+    use std::collections::{BTreeMap, HashMap};
+
+    let ctx = Arc::new(ServerContext::new());
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
+    let sys_id = 30_000_142_u32;
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+
+    let ego_char_id = 90_000_001_i64;
+    let ego_ship = 895_451_i64;
+    let peer_fx_ball = 895_452_i64;
+    let base_pos = DVec3::new(100_000.0, 0.0, 0.0);
+    let mk_ball = |id: i64, type_id: u32, offset_x: f64| Ball {
+        id,
+        type_id,
+        position: base_pos + DVec3::new(offset_x, 0.0, 0.0),
+        velocity: DVec3::ZERO,
+        max_velocity: 350.0,
+        inertia: 2.0,
+        mass: 1_100_000.0,
+        radius: 40.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    };
+    let corp_id = ctx.db.with_mut_snapshot(|snap| {
+        let corp_id = snap
+            .characters
+            .get_mut(&ego_char_id)
+            .map(|ch| {
+                ch.solar_system_id = sys_id;
+                ch.station_id = None;
+                ch.structure_id = None;
+                ch.active_ship_id = ego_ship;
+                ch.corporation_id
+            })
+            .expect("seeded character");
+        snap.items.insert(
+            ego_ship,
+            eve_db::InventoryItemRecord {
+                item_id: ego_ship,
+                type_id: 649,
+                owner_id: ego_char_id,
+                location_id: i64::from(sys_id),
+                flag: eve_db::InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        corp_id
+    });
+    let meta = SlimItemMeta {
+        group_id: 25,
+        category_id: 6,
+        owner_id: ego_char_id,
+        ..Default::default()
+    };
+    sys_handle
+        .spawn_ball_with_meta(mk_ball(ego_ship, 649, 0.0), CombatState::default(), meta.clone())
+        .await
+        .expect("spawn ego ship");
+    sys_handle
+        .spawn_ball_with_meta(mk_ball(peer_fx_ball, 587, 900.0), CombatState::default(), meta)
+        .await
+        .expect("spawn peer fx ball");
+
+    let mut sess = SessionState::new(933_801);
+    sess.user_id = Some(1);
+    sess.character_id = Some(ego_char_id);
+    sess.corporation_id = Some(corp_id);
+    sess.solar_system_id = Some(sys_id);
+    sess.ship_id = Some(ego_ship);
+    sess.live_notify_listener = true;
+    ctx.db
+        .acquire_online_lock(1, sess.session_id, Some(ego_char_id), true, ctx.now_unix_secs())
+        .unwrap();
+    ctx.sync_session(&mut sess);
+
+    let mut ego_wire = ClientWireSession::from_session(&ctx, sess);
+    ego_wire
+        .wire_state
+        .set_invariant_validator_mode(InvariantValidatorMode::StrictPanic);
+    sys_handle.step_manual(1.0).await.expect("step initial tick");
+    while ego_wire.sys_rx.try_recv().is_ok() {}
+    let tick0 = sys_handle.query_current_tick().await.expect("tick0");
+    let fx_stamp = (tick0 as u32).saturating_add(10);
+
+    // Bring session wire Live at tick0, then push pending SetState and buffer an FX-floored
+    // pre-watermark TickBroadcast at `fx_stamp` (`> tick0`) on `sys_rx`.
+    let ep = ego_wire.wire_state.current_epoch();
+    let (_, _, init_updates, watermark_seq) = sys_handle
+        .get_set_state_with_seq_at(ego_ship, None)
+        .await
+        .expect("initial set state");
+    let init_batch = crate::outbound_sequencer::DestinyBatch::new(
+        ep,
+        tick0 as u32,
+        true,
+        init_updates,
+    );
+    let _ = crate::outbound_sequencer::sequence_tick_with_events(&mut ego_wire.wire_state, init_batch);
+    assert!(matches!(ego_wire.wire_state.destiny, DestinyStream::Live { .. }));
+
+    let beyonce_bid = ctx
+        .bind_object(&ego_wire.session, "beyonce", i64::from(sys_id))
+        .expect("bind beyonce");
+    sys_handle
+        .push_set_state(ego_ship)
+        .await
+        .expect("push_set_state");
+
+    let fx_entry = PyRep::Tuple(vec![
+        PyRep::Integer(i64::from(fx_stamp)),
+        PyRep::Tuple(vec![
+            PyRep::ascii_bytes("OnSpecialFX"),
+            PyRep::Tuple(vec![
+                PyRep::Integer(peer_fx_ball),
+                PyRep::None,
+                PyRep::None,
+                PyRep::None,
+                PyRep::None,
+                PyRep::ascii_bytes("effects.WarpOut"),
+                PyRep::Bool(false),
+                PyRep::Bool(true),
+                PyRep::Bool(true),
+                PyRep::Integer(0),
+                PyRep::None,
+            ]),
+        ]),
+    ]);
+    let mut updates_map = BTreeMap::new();
+    updates_map.insert(ego_ship, PyRep::List(vec![fx_entry]));
+    sys_handle
+        .event_tx
+        .send(TickBroadcast {
+            solar_system_id: sys_id,
+            tick: u64::from(fx_stamp),
+            broadcast_seq: watermark_seq,
+            events: vec![DestinyEvent::GotoDirection {
+                ball_id: peer_fx_ball,
+                direction: [1.0, 0.0, 0.0],
+            }],
+            observer_events: BTreeMap::new(),
+            observer_updates_pyrep: updates_map,
+        })
+        .expect("send buffered fx TickBroadcast");
+
+    let empty_kw = HashMap::new();
+    let rpc = ego_wire
+        .call_wire(
+            "beyonce",
+            Some(beyonce_bid),
+            "CmdSetSpeedFraction",
+            &[PyRep::Real(0.5)],
+            &empty_kw,
+        )
+        .await;
+    assert!(rpc.rpc_result.is_ok(), "RPC failed: {:?}", rpc.rpc_result);
+    assert!(rpc.marshal_errors.is_empty(), "marshal errors: {:?}", rpc.marshal_errors);
+
+    let set_state_frames: Vec<_> = rpc
+        .out_frames
+        .iter()
+        .filter_map(|f| match f {
+            OutFrame::DoDestinyUpdate {
+                stamp,
+                has_set_state: true,
+                updates,
+                ..
+            } => Some((*stamp, updates)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(set_state_frames.len(), 1, "expected exactly 1 SetState frame: {:?}", rpc.out_frames);
+    let (resync_stamp, resync_updates) = set_state_frames[0];
+    assert!(
+        resync_stamp >= fx_stamp,
+        "re-snapshotted SetState must honor fx_stamp={fx_stamp}, got {resync_stamp}"
+    );
+    let PyRep::List(entries) = resync_updates else {
+        panic!("expected DoDestinyUpdate List");
+    };
+    assert!(
+        matches!(parse_destiny_entry(&entries[0]), Some((Some(s), "SetState", _)) if s >= fx_stamp),
+        "SetState MUST sit at index 0 of its DoDestinyUpdate frame, got {entries:?}"
+    );
+    assert!(matches!(ego_wire.wire_state.destiny, DestinyStream::Live { epoch, .. } if epoch == ep));
+    assert_eq!(ego_wire.wire_state.sequencer_counters().invariant_violations, 0);
+    assert_eq!(sys_handle.query_current_tick().await.expect("tick unchanged"), tick0);
 }
 

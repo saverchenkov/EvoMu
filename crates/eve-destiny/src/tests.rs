@@ -232,6 +232,7 @@ fn test_spatial_bubbles_10000km_isolation_and_warp_transitions() {
     );
 
     let _ = park.drain_all_observer_events();
+    park.step(1.0);
 
     park.remove_ball(100_000_004);
     let ev_a_rem = park.drain_observer_events(100_000_001);

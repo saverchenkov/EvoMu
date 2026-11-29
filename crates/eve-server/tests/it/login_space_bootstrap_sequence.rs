@@ -674,6 +674,7 @@ async fn space_boarding_consumes_pod_and_keeps_ballpark() {
     assert_eq!(extract_set_state_keyvals(&eject_out).len(), 0);
 
     ctx.advance_secs(11);
+    let _ = sys_handle.step_manual(1.0).await;
     let board_from_pod = borrow_wire_harness(&ctx, &mut p.sess)
         .call_exchange("ship", None, "Board", &[PyRep::Integer(tristan_id)], &kw)
         .await;

@@ -597,7 +597,16 @@ fn damage_state_wire(shield: f64, tau_ms: f64, armor: f64, structure: f64, stamp
 /// Builds the `SetState` `util.KeyVal` payload for `observer_ball_id` in `park`,
 /// including the binary `PyRep::Bytes` `state` buffer (`encode_add_balls_with_park`), `slims`, `damageState`, `ego`, and `stamp`.
 pub fn encode_set_state_payload(park: &Ballpark, observer_ball_id: BallId) -> PyRep {
-    let stamp = park.current_tick as u32;
+    encode_set_state_payload_at(park, observer_ball_id, park.current_tick as u32)
+}
+
+/// Like [`encode_set_state_payload`], using caller-supplied wire `stamp` (`#933`) across
+/// `"stamp"`, the packed binary `"state"` header, and `"damageState"` shield timestamps.
+pub fn encode_set_state_payload_at(
+    park: &Ballpark,
+    observer_ball_id: BallId,
+    stamp: u32,
+) -> PyRep {
     let visible = park.visible_balls_for_observer(observer_ball_id);
     let state_bytes = encode_add_balls_with_park(0, stamp, &visible, Some(park));
 
@@ -686,10 +695,18 @@ pub fn encode_set_state_payload(park: &Ballpark, observer_ball_id: BallId) -> Py
 
 /// Wraps [`encode_set_state_payload`] into a `(stamp, ("SetState", (keyval,)))` `DoDestinyUpdate` entry.
 pub fn encode_set_state_update(park: &Ballpark, observer_ball_id: BallId) -> PyRep {
-    let stamp = park.current_tick as i64;
-    let payload = encode_set_state_payload(park, observer_ball_id);
+    encode_set_state_update_at(park, observer_ball_id, park.current_tick as u32)
+}
+
+/// Like [`encode_set_state_update`], using caller-supplied wire `stamp` (`#933`).
+pub fn encode_set_state_update_at(
+    park: &Ballpark,
+    observer_ball_id: BallId,
+    stamp: u32,
+) -> PyRep {
+    let payload = encode_set_state_payload_at(park, observer_ball_id, stamp);
     PyRep::Tuple(vec![
-        PyRep::Integer(stamp),
+        PyRep::Integer(stamp as i64),
         PyRep::Tuple(vec![
             PyRep::String("SetState".into()),
             PyRep::Tuple(vec![payload]),
@@ -784,7 +801,7 @@ pub fn encode_destiny_event(stamp: u32, event: &DestinyEvent, park: Option<&Ball
     let action_tuple = match event {
         DestinyEvent::SetState { observer_ball_id } => {
             if let Some(p) = park {
-                return encode_set_state_update(p, *observer_ball_id);
+                return encode_set_state_update_at(p, *observer_ball_id, stamp);
             }
             PyRep::Tuple(vec![
                 PyRep::String("SetState".into()),

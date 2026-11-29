@@ -1812,12 +1812,15 @@ async fn execute_call_req_wire_inner(
                         let _ = drain_sys_rx_discarding_lag(sys_rx);
                     }
                 } else if let Some(old_handle) = ctx.systems.get_handle(old_sys_id) {
+                    let min_stamp = wire
+                        .wire_state
+                        .wire_stamp_floor(wire.wire_state.current_epoch());
                     match bounded_actor_ask(
                         wire.wire_state,
                         "drain_observer_updates_with_seq",
                         "cross_system_pre_detach",
                         ask_timeout,
-                        old_handle.drain_observer_updates_with_seq(old_obs_id),
+                        old_handle.drain_observer_updates_with_seq_at(old_obs_id, min_stamp),
                     )
                     .await
                     {
@@ -2197,12 +2200,15 @@ async fn execute_call_req_wire_inner(
                     }
                 }
             } else {
+                let min_stamp = wire
+                    .wire_state
+                    .wire_stamp_floor(wire.wire_state.current_epoch());
                 match bounded_actor_ask(
                     wire.wire_state,
                     "drain_observer_updates_with_seq",
                     "post_rpc",
                     ask_timeout,
-                    sys_handle.drain_observer_updates_with_seq(observer_id),
+                    sys_handle.drain_observer_updates_with_seq_at(observer_id, min_stamp),
                 )
                 .await
                 {
@@ -2269,6 +2275,15 @@ async fn execute_call_req_wire_inner(
                             }
                         }
 
+                        let pre_max_stamp = pending_tick_batches
+                            .iter()
+                            .filter(|b| b.epoch == ep)
+                            .map(|b| b.stamp)
+                            .max();
+                        let stale_set_state_against_pre = has_set_state
+                            && !post_lagged
+                            && pre_max_stamp.is_some_and(|pre_st| (tick as u32) < pre_st);
+
                         let mut blocked_invalid_structure_view = false;
                         if ((!effective_was_live
                             || (ship_changed_in_space
@@ -2276,12 +2291,14 @@ async fn execute_call_req_wire_inner(
                                 && !has_incremental_ship_handoff))
                             && !has_set_state)
                             || post_lagged
+                            || stale_set_state_against_pre
                         {
                             // Either this is a ballpark-init RPC, an in-space ship switch
                             // (e.g. pod ejection `#970`), a `Lagged` resync (`ORD-5`), or a
                             // concurrent 1Hz tick drained `SetState` between `MachoBindObject` and
-                            // this post-bind drain (`#845`): synthesize `SetState` so the stream
-                            // transitions cleanly into `Live`.
+                            // this post-bind drain (`#845`), or buffered pre-watermark ticks
+                            // outstamped the drained `SetState` snapshot (`#933`): synthesize
+                            // `SetState` cleanly at the highest pre-batch/wire stamp floor.
                             // Do not synthesize a View Outside SetState if `space_destiny` rejected the
                             // structure (not bootstrapped in DB / missing or destroyed structure).
                             let allow_structure_resync = !is_structure_docked
@@ -2299,7 +2316,7 @@ async fn execute_call_req_wire_inner(
                                 updates_pyrep = PyRep::None;
                                 effective_was_live = false;
                             } else if let Some(sys_rx) = wire.sys_rx.as_mut() {
-                                match resync_set_state_with_sys_rx_with_mode_bounded(
+                                match resync_set_state_with_sys_rx_with_floor_bounded(
                                     ctx,
                                     &sys_handle,
                                     sys_rx,
@@ -2308,11 +2325,19 @@ async fn execute_call_req_wire_inner(
                                     lookup_ids,
                                     wire.wire_state,
                                     false,
+                                    if stale_set_state_against_pre {
+                                        pre_max_stamp
+                                    } else {
+                                        None
+                                    },
                                     ask_timeout,
                                 )
                                 .await
                                 {
                                     Ok(Some(resynced)) => {
+                                        if stale_set_state_against_pre || post_lagged {
+                                            pending_tick_batches.clear();
+                                        }
                                         tick = resynced.tick;
                                         obs_evs = resynced.events;
                                         updates_pyrep = resynced.updates_pyrep;

@@ -1038,13 +1038,13 @@ impl Ballpark {
                         }
                         DestinyEvent::AddBalls2 { balls: entered }
                     };
-                    self.observer_events.entry(obs_id).or_default().push(ev);
+                    self.push_observer_event(obs_id, ev);
                 }
                 if !left.is_empty() {
-                    self.observer_events
-                        .entry(obs_id)
-                        .or_default()
-                        .push(DestinyEvent::RemoveBalls { ball_ids: left });
+                    self.push_observer_event(
+                        obs_id,
+                        DestinyEvent::RemoveBalls { ball_ids: left },
+                    );
                 }
             }
         }
@@ -1784,6 +1784,11 @@ impl Ballpark {
     ) -> Option<Ball> {
         let was_registered = self.is_registered_observer(ball_id);
         let saved_obs = self.observer_events.remove(&ball_id).unwrap_or_default();
+        let saved_same_tick = if was_registered {
+            self.observer_last_add_tick.remove(&ball_id)
+        } else {
+            None
+        };
         let saved_sched: Vec<_> = if was_registered {
             self.scheduled_observer_events
                 .iter()
@@ -1799,6 +1804,9 @@ impl Ballpark {
                 .entry(ball_id)
                 .or_default()
                 .extend(saved_obs);
+        }
+        if let Some(same_tick) = saved_same_tick {
+            self.observer_last_add_tick.insert(ball_id, same_tick);
         }
         if was_registered && !saved_sched.is_empty() {
             self.scheduled_observer_events.extend(saved_sched);

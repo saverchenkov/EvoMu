@@ -831,7 +831,7 @@ pub(super) fn encode_destiny_updates_with_fx_floor(
         .iter()
         .any(|ev| matches!(ev, DestinyEvent::SetState { .. }));
     let batch_stamp = if has_set_state {
-        ballpark.map(|p| p.current_tick as u32).unwrap_or(stamp)
+        stamp
     } else {
         stamp.max(fx_floor_stamp)
     };
@@ -969,6 +969,20 @@ pub(super) fn build_tick_broadcast_with_fx_floor(
             .or_default()
             .push((obs_evs.as_slice(), list_rep.clone()));
         observer_updates_pyrep.insert(obs_id, list_rep);
+    }
+    for (&obs_id, obs_evs) in &observer_events {
+        if !ballpark.balls.contains_key(&obs_id) {
+            continue;
+        }
+        let obs_has_set_state = obs_evs
+            .iter()
+            .any(|ev| matches!(ev, DestinyEvent::SetState { .. }));
+        let obs_stamp = if obs_has_set_state {
+            stamp
+        } else {
+            effective_fx_floor
+        };
+        ballpark.record_observer_add_stamps(obs_id, u64::from(obs_stamp), obs_evs);
     }
     TickBroadcast {
         solar_system_id,

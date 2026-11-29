@@ -749,6 +749,7 @@ fn system_command_all_variants_construct_and_match() {
         },
         SystemCommand::GetSetStateWithSeq {
             observer_ball_id: 1,
+            min_stamp: None,
             reply: oneshot::channel().0,
         },
         SystemCommand::AddTargetLockBreakingProtection {
@@ -2383,4 +2384,543 @@ async fn get_set_state_with_seq_returns_snapshot_and_watermark_without_draining_
         .expect("get_set_state_with_seq 2");
     assert_eq!(tick2, bcast2.tick);
     assert_eq!(seq2, bcast2.broadcast_seq);
+}
+
+#[tokio::test]
+async fn set_state_producer_respects_wire_stamp_floor_without_mutating_ballpark_tick() {
+    use crate::outbound_sequencer::SessionWireState;
+    use eve_destiny::{Ball, CombatState, MovementMode, SlimItemMeta};
+    use eve_proto::PyRep;
+
+    let ctx = crate::router::ServerContext::new();
+    let sys = ctx.systems.get_or_spawn(30_000_142);
+    let obs_id = 5_001_i64;
+    let peer_id = 5_002_i64;
+    let meta = SlimItemMeta {
+        group_id: 25,
+        category_id: 6,
+        owner_id: 90_000_001,
+        char_id: Some(90_000_001),
+        ..Default::default()
+    };
+    let mk_ball = |id: i64, x: f64| Ball {
+        id,
+        type_id: 587,
+        position: DVec3::new(x, 0.0, 0.0),
+        velocity: DVec3::ZERO,
+        max_velocity: 300.0,
+        inertia: 2.5,
+        mass: 1_000_000.0,
+        radius: 40.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    };
+    let combat = CombatState {
+        shield_hp: 120.0,
+        max_shield_hp: 200.0,
+        ..Default::default()
+    };
+    sys.spawn_ball_with_meta(mk_ball(obs_id, 50_000.0), combat, meta.clone())
+        .await
+        .expect("spawn obs");
+    sys.spawn_ball_with_meta(mk_ball(peer_id, 55_000.0), CombatState::default(), meta)
+        .await
+        .expect("spawn peer");
+
+    let bcast1 = sys.step_manual(1.0).await.expect("step 1");
+    let tick0 = sys.query_current_tick().await.expect("query tick0");
+    assert_eq!(tick0, bcast1.tick);
+
+    // Session A wire already emitted an FX-floored update at tick0 + 5 while ballpark stays at tick0.
+    let mut wire_a = SessionWireState::new(933_001, 933_001);
+    let ep_a = wire_a.enter_space(Some(30_000_142));
+    let floor_stamp = (tick0 + 5) as u32;
+    assert!(crate::outbound_sequencer::sequence_tick(
+        &mut wire_a,
+        crate::outbound_sequencer::DestinyBatch::new(
+            ep_a,
+            tick0 as u32,
+            true,
+            PyRep::List(vec![eve_destiny::wire::encode_destiny_event(
+                tick0 as u32,
+                &eve_destiny::DestinyEvent::SetState {
+                    observer_ball_id: obs_id,
+                },
+                None,
+            )]),
+        ),
+    )
+    .is_some());
+    assert!(crate::outbound_sequencer::sequence_tick(
+        &mut wire_a,
+        crate::outbound_sequencer::DestinyBatch::new(
+            ep_a,
+            floor_stamp,
+            false,
+            PyRep::List(vec![eve_destiny::wire::encode_destiny_event(
+                floor_stamp,
+                &eve_destiny::DestinyEvent::OnSpecialFX {
+                    ball_id: obs_id,
+                    module_id: Some(9001),
+                    guid: "effects.DoomsdayBeam".to_string(),
+                    is_active: true,
+                },
+                None,
+            )]),
+        ),
+    )
+    .is_some());
+    assert_eq!(wire_a.wire_stamp_floor(ep_a), Some(floor_stamp));
+
+    let assert_set_state_stamped_at = |updates: &PyRep, expected_stamp: i64| {
+        let PyRep::List(entries) = updates else {
+            panic!("expected List of updates");
+        };
+        let PyRep::Tuple(outer) = &entries[0] else {
+            panic!("expected update tuple");
+        };
+        assert_eq!(outer[0], PyRep::Integer(expected_stamp));
+        let PyRep::Tuple(action_pair) = &outer[1] else {
+            panic!("expected action pair");
+        };
+        assert_eq!(action_pair[0].as_str(), Some("SetState"));
+        let PyRep::Tuple(args) = &action_pair[1] else {
+            panic!("expected args tuple");
+        };
+        let PyRep::KeyVal(kv) = &args[0] else {
+            panic!("expected SetState KeyVal");
+        };
+        assert_eq!(kv.get("stamp"), Some(&PyRep::Integer(expected_stamp)));
+        let Some(PyRep::Bytes(state_bytes)) = kv.get("state") else {
+            panic!("expected binary state");
+        };
+        let (_, header_stamp, decoded) =
+            eve_destiny::wire::decode_add_balls(state_bytes).expect("decode state binary");
+        assert_eq!(header_stamp, expected_stamp as u32);
+        assert!(!decoded.is_empty());
+        let Some(PyRep::Dict(dmg)) = kv.get("damageState") else {
+            panic!("expected damageState");
+        };
+        assert!(!dmg.is_empty());
+        for (_, val) in dmg {
+            let PyRep::Tuple(dmg_outer) = val else {
+                panic!("expected damage outer tuple");
+            };
+            let PyRep::Tuple(shield_tuple) = &dmg_outer[0] else {
+                panic!("expected shield inner tuple");
+            };
+            assert_eq!(shield_tuple[2], PyRep::Integer(expected_stamp));
+        }
+    };
+
+    // 1. Direct snapshot path (`get_set_state_with_seq_at`) stamps at wire floor without advancing ballpark.
+    let (resync_tick, _kv, resync_updates, _seq) = sys
+        .get_set_state_with_seq_at(obs_id, wire_a.wire_stamp_floor(ep_a))
+        .await
+        .expect("get_set_state_with_seq_at");
+    assert_eq!(resync_tick, u64::from(floor_stamp));
+    assert_set_state_stamped_at(&resync_updates, i64::from(floor_stamp));
+    assert_eq!(
+        sys.query_current_tick().await.expect("tick unchanged"),
+        tick0,
+        "#1169: wire_stamp_floor must never mutate Ballpark::current_tick"
+    );
+
+    // Unrelated Session B without elevated floor still receives snapshot at ballpark.current_tick.
+    let (plain_tick, _plain_kv, plain_updates, _) = sys
+        .get_set_state_with_seq_at(obs_id, None)
+        .await
+        .expect("plain get_set_state_with_seq_at");
+    assert_eq!(plain_tick, tick0);
+    assert_set_state_stamped_at(&plain_updates, tick0 as i64);
+
+    // 2. Observer drain path (`push_set_state` + `drain_observer_updates_with_seq_at`) honors floor too.
+    assert_eq!(
+        sys.push_set_state(obs_id).await.expect("push_set_state"),
+        tick0
+    );
+    let (drain_tick, _evs, drain_updates, _) = sys
+        .drain_observer_updates_with_seq_at(obs_id, wire_a.wire_stamp_floor(ep_a))
+        .await
+        .expect("drain_observer_updates_with_seq_at");
+    assert_eq!(drain_tick, u64::from(floor_stamp));
+    assert_set_state_stamped_at(&drain_updates, i64::from(floor_stamp));
+    assert_eq!(
+        sys.query_current_tick().await.expect("tick unchanged after drain"),
+        tick0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fx_floored_flush_peer_and_co_batched_set_state_add_balls2_defer_next_tick_removal() {
+    use crate::sequencer_invariants::parse_destiny_entry;
+    use eve_destiny::{Ball, CombatState, MovementMode, SlimItemMeta};
+    use std::sync::atomic::Ordering;
+
+    let ctx = crate::router::ServerContext::new();
+    let sys = ctx.systems.get_or_spawn(30_000_142);
+    let mut rx = sys.subscribe();
+
+    let obs_id = 704_951_i64;
+    let peer_a = 704_952_i64;
+    let peer_b = 704_953_i64;
+    let mk_ball = |id: i64, x: f64| Ball {
+        id,
+        type_id: 606,
+        position: DVec3::new(x, 0.0, 0.0),
+        velocity: DVec3::ZERO,
+        max_velocity: 300.0,
+        inertia: 2.0,
+        mass: 1_000_000.0,
+        radius: 40.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    };
+    let meta = SlimItemMeta {
+        group_id: 25,
+        category_id: 6,
+        owner_id: 90_000_002,
+        ..Default::default()
+    };
+
+    sys.spawn_ball_with_meta(mk_ball(obs_id, 50_000.0), CombatState::default(), meta.clone())
+        .await
+        .expect("spawn obs");
+    sys.test_with_ballpark_mut_async(move |bp| {
+        bp.register_observer(obs_id);
+    })
+    .await;
+    sys.step_manual(1.0).await.expect("step initial tick");
+    while rx.try_recv().is_ok() {}
+    let tick0 = sys.query_current_tick().await.expect("tick0");
+
+    // Part 1: FlushPeerObserverUpdates at elevated FX floor records observer AddBalls2 stamp so
+    // same-tick removal defers until `fx_floor + 1`.
+    let fx_floor = tick0 + 4;
+    sys.last_fx_stamp.fetch_max(fx_floor, Ordering::AcqRel);
+    sys.spawn_ball_with_meta(mk_ball(peer_a, 55_000.0), CombatState::default(), meta.clone())
+        .await
+        .expect("spawn peer_a");
+    sys.flush_peer_observer_updates(None)
+        .await
+        .expect("flush_peer_observer_updates");
+    while rx.try_recv().is_ok() {}
+
+    // Removing peer_a at tick0 (< fx_floor) must defer past fx_floor.
+    let _ = sys.remove_ball(peer_a).await.expect("remove peer_a");
+    let (_, _, early_updates, _) = sys
+        .drain_observer_updates_with_seq_at(obs_id, None)
+        .await
+        .expect("drain after remove peer_a");
+    if let eve_proto::PyRep::List(entries) = &early_updates {
+        assert!(
+            !entries.iter().any(|e| matches!(parse_destiny_entry(e), Some((_, "RemoveBalls", _)))),
+            "RemoveBalls(peer_a) must NOT emit immediately at tick0={tick0} (< fx_floor={fx_floor})"
+        );
+    }
+
+    let collect_remove_stamps = |rx: &mut tokio::sync::broadcast::Receiver<TickBroadcast>| -> Vec<u32> {
+        let mut stamps = Vec::new();
+        while let Ok(bcast) = rx.try_recv() {
+            if let Some(eve_proto::PyRep::List(entries)) = bcast.observer_updates_pyrep.get(&obs_id) {
+                for entry in entries {
+                    if let Some((Some(stamp), "RemoveBalls", _)) = parse_destiny_entry(entry) {
+                        stamps.push(stamp);
+                    }
+                }
+            }
+        }
+        stamps
+    };
+
+    // Step ticks up to fx_floor: RemoveBalls(peer_a) must NOT fire at <= fx_floor.
+    let mut seen_a = Vec::new();
+    while sys.query_current_tick().await.expect("tick check") < fx_floor {
+        sys.step_manual(1.0).await.expect("step toward fx_floor");
+        seen_a.extend(collect_remove_stamps(&mut rx));
+    }
+    assert!(
+        seen_a.is_empty(),
+        "RemoveBalls(peer_a) fired prematurely at stamps {seen_a:?} <= fx_floor={fx_floor}"
+    );
+    // Next tick hits fx_floor + 1: deferred RemoveBalls(peer_a) must fire now.
+    sys.step_manual(1.0).await.expect("step fx_floor + 1");
+    seen_a.extend(collect_remove_stamps(&mut rx));
+    assert!(
+        seen_a.iter().any(|&s| s == (fx_floor + 1) as u32),
+        "RemoveBalls(peer_a) must fire at fx_floor + 1 = {}, got {seen_a:?}",
+        fx_floor + 1
+    );
+
+    // Part 2: [SetState, AddBalls2] co-batch drained with `min_stamp > tick_stamp` records
+    // `effective_stamp` for peer_b so immediate removal defers past `effective_stamp`.
+    let tick1 = sys.query_current_tick().await.expect("tick1");
+    let elevated_floor = (tick1 as u32).saturating_add(3);
+    assert_eq!(sys.push_set_state(obs_id).await.expect("push_set_state"), tick1);
+    sys.spawn_ball_with_meta(mk_ball(peer_b, 56_000.0), CombatState::default(), meta)
+        .await
+        .expect("spawn peer_b");
+    let (drain_tick, _, cobatch_updates, _) = sys
+        .drain_observer_updates_with_seq_at(obs_id, Some(elevated_floor))
+        .await
+        .expect("drain co-batched SetState + AddBalls2");
+    assert_eq!(drain_tick, u64::from(elevated_floor));
+    let mut actions = Vec::new();
+    if let eve_proto::PyRep::List(entries) = &cobatch_updates {
+        for entry in entries {
+            if let Some((Some(s), action, _)) = parse_destiny_entry(entry) {
+                assert_eq!(s, elevated_floor);
+                actions.push(action.to_string());
+            }
+        }
+    }
+    assert!(actions.iter().any(|a| a == "SetState"), "expected SetState in {actions:?}");
+    assert!(actions.iter().any(|a| a == "AddBalls2"), "expected AddBalls2 in {actions:?}");
+
+    let _ = sys.remove_ball(peer_b).await.expect("remove peer_b");
+    while rx.try_recv().is_ok() {}
+    let mut seen_b = Vec::new();
+    while sys.query_current_tick().await.expect("tick check b") < u64::from(elevated_floor) {
+        sys.step_manual(1.0).await.expect("step toward elevated_floor");
+        seen_b.extend(collect_remove_stamps(&mut rx));
+    }
+    assert!(
+        seen_b.is_empty(),
+        "RemoveBalls(peer_b) fired prematurely at stamps {seen_b:?} <= elevated_floor={elevated_floor}"
+    );
+    sys.step_manual(1.0).await.expect("step elevated_floor + 1");
+    seen_b.extend(collect_remove_stamps(&mut rx));
+    assert!(
+        seen_b.iter().any(|&s| s == elevated_floor + 1),
+        "RemoveBalls(peer_b) must fire at elevated_floor + 1 = {}, got {seen_b:?}",
+        elevated_floor + 1
+    );
+}
+
+#[test]
+fn undrained_add_balls_with_build_tick_broadcast_and_handoff_never_trip_inv_remove_after_addballs() {
+    use crate::outbound_sequencer::{
+        sequence_tick_with_events, DestinyBatch, OutFrame, SessionWireState,
+    };
+    use crate::sequencer_invariants::InvariantValidatorMode;
+    use eve_destiny::{Ball, Ballpark, MovementMode};
+
+    let mut bp = Ballpark::new(30_000_142);
+    bp.current_tick = 100;
+    let mk_ball = |id: i64, x: f64| Ball {
+        id,
+        type_id: 606,
+        position: DVec3::new(x, 0.0, 0.0),
+        velocity: DVec3::ZERO,
+        max_velocity: 300.0,
+        inertia: 2.0,
+        mass: 1_000_000.0,
+        radius: 40.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    };
+    let obs = 900_001_i64;
+    bp.add_ball(mk_ball(obs, 0.0));
+    bp.register_observer(obs);
+
+    let mut wire = SessionWireState::new(933_803, 933_803);
+    wire.set_invariant_validator_mode(InvariantValidatorMode::StrictPanic);
+    let ep = wire.enter_space(Some(30_000_142));
+    let _ = bp.drain_observer_events(obs);
+    let init_ss = DestinyBatch::new(
+        ep,
+        100,
+        true,
+        eve_proto::PyRep::List(vec![eve_destiny::wire::encode_set_state_update_at(&bp, obs, 100)]),
+    );
+    let _ = sequence_tick_with_events(&mut wire, init_ss);
+
+    let seq_tick = |bp: &mut Ballpark, wire: &mut SessionWireState| {
+        let bcast = crate::system_actor::belts::build_tick_broadcast_with_fx_floor(
+            30_000_142,
+            bp,
+            Vec::new(),
+            0,
+            None,
+            None,
+        );
+        if let Some(updates) = bcast.observer_updates_pyrep.get(&obs) {
+            let batch = DestinyBatch::new(ep, bcast.tick as u32, false, updates.clone());
+            let (frame, _) = sequence_tick_with_events(wire, batch);
+            assert!(
+                matches!(frame, None | Some(OutFrame::DoDestinyUpdate { .. })),
+                "StrictPanic must pass cleanly"
+            );
+        }
+    };
+
+    // Case 1: Same-tick add_ball(900_101) + remove_ball(900_101) WITHOUT pre-step drain -> step(1.0)
+    //         -> build_tick_broadcast_with_fx_floor -> sequence_tick_with_events (StrictPanic).
+    bp.add_ball(mk_ball(900_101, 500.0));
+    assert!(bp.remove_ball(900_101).is_some());
+    bp.step(1.0); // 101
+    seq_tick(&mut bp, &mut wire);
+    bp.step(1.0); // 102
+    seq_tick(&mut bp, &mut wire);
+
+    // Case 2: Spawn at tick 102, step(1.0) to 103 WITHOUT draining, then remove during tick 103
+    //         before build_tick_broadcast_with_fx_floor -> sequence_tick_with_events (StrictPanic).
+    bp.add_ball(mk_ball(900_102, 700.0));
+    bp.step(1.0); // 103
+    assert!(bp.remove_ball(900_102).is_some());
+    seq_tick(&mut bp, &mut wire);
+    bp.step(1.0); // 104
+    seq_tick(&mut bp, &mut wire);
+
+    // Case 3: Held observer (`pending_handoff_observers`) across step boundary, then released and
+    //         ball removed in the same tick before draining.
+    bp.pending_handoff_observers.insert(obs);
+    bp.add_ball(mk_ball(900_103, 900.0));
+    bp.step(1.0); // 105 (observer held, AddBalls2 stays un-drained across step)
+    seq_tick(&mut bp, &mut wire);
+    bp.pending_handoff_observers.remove(&obs);
+    assert!(bp.remove_ball(900_103).is_some());
+    seq_tick(&mut bp, &mut wire);
+    bp.step(1.0); // 106
+    seq_tick(&mut bp, &mut wire);
+
+    assert_eq!(wire.sequencer_counters().invariant_violations, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn elevated_min_stamp_with_special_fx_does_not_leak_into_last_fx_stamp_or_other_sessions() {
+    use crate::sequencer_invariants::parse_destiny_entry;
+    use eve_destiny::{Ball, CombatState, DestinyEvent, MovementMode, SlimItemMeta};
+    use std::sync::atomic::Ordering;
+
+    let ctx = crate::router::ServerContext::new();
+    let sys = ctx.systems.get_or_spawn(30_000_142);
+    let _rx = sys.subscribe();
+
+    let obs_a = 704_961_i64;
+    let obs_b = 704_962_i64;
+    let mk_ball = |id: i64, x: f64| Ball {
+        id,
+        type_id: 606,
+        position: DVec3::new(x, 0.0, 0.0),
+        velocity: DVec3::ZERO,
+        max_velocity: 300.0,
+        inertia: 2.0,
+        mass: 1_000_000.0,
+        radius: 40.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    };
+    let meta = SlimItemMeta {
+        group_id: 25,
+        category_id: 6,
+        owner_id: 90_000_003,
+        ..Default::default()
+    };
+    sys.spawn_ball_with_meta(mk_ball(obs_a, 50_000.0), CombatState::default(), meta.clone())
+        .await
+        .expect("spawn obs_a");
+    sys.spawn_ball_with_meta(mk_ball(obs_b, 51_000.0), CombatState::default(), meta)
+        .await
+        .expect("spawn obs_b");
+    sys.test_with_ballpark_mut_async(move |bp| {
+        bp.register_observer(obs_a);
+        bp.register_observer(obs_b);
+    })
+    .await;
+    sys.step_manual(1.0).await.expect("step initial tick");
+    let _ = sys.drain_observer_updates_with_seq_at(obs_a, None).await.unwrap();
+    let _ = sys.drain_observer_updates_with_seq_at(obs_b, None).await.unwrap();
+
+    let tick0 = sys.query_current_tick().await.expect("tick0");
+    let elevated = (tick0 as u32).saturating_add(10);
+
+    // 1. Drain [SetState, OnSpecialFX] for obs_a with elevated min_stamp.
+    assert_eq!(sys.push_set_state(obs_a).await.expect("push_set_state"), tick0);
+    sys.test_with_ballpark_mut_async(move |bp| {
+        bp.push_observer_event(
+            obs_a,
+            DestinyEvent::OnSpecialFX {
+                ball_id: obs_a,
+                module_id: None,
+                guid: "effects.WarpOut".to_string(),
+                is_active: true,
+            },
+        );
+    })
+    .await;
+    let (ss_tick, _, ss_updates, _) = sys
+        .drain_observer_updates_with_seq_at(obs_a, Some(elevated))
+        .await
+        .expect("drain SetState+OnSpecialFX with elevated min_stamp");
+    assert_eq!(ss_tick, u64::from(elevated));
+    if let eve_proto::PyRep::List(entries) = &ss_updates {
+        for entry in entries {
+            let Some((Some(s), _, _)) = parse_destiny_entry(entry) else {
+                panic!("expected stamped entry in {ss_updates:?}");
+            };
+            assert_eq!(s, elevated);
+        }
+    }
+    assert!(
+        sys.last_fx_stamp.load(Ordering::Acquire) <= tick0,
+        "elevated min_stamp on [SetState, OnSpecialFX] must NOT leak into shared last_fx_stamp"
+    );
+
+    // 2. Drain standalone [OnSpecialFX] (without SetState) for obs_a with elevated min_stamp.
+    sys.test_with_ballpark_mut_async(move |bp| {
+        bp.push_observer_event(
+            obs_a,
+            DestinyEvent::OnSpecialFX {
+                ball_id: obs_a,
+                module_id: None,
+                guid: "effects.WarpIn".to_string(),
+                is_active: true,
+            },
+        );
+    })
+    .await;
+    let (fx_tick, _, fx_updates, _) = sys
+        .drain_observer_updates_with_seq_at(obs_a, Some(elevated))
+        .await
+        .expect("drain standalone OnSpecialFX with elevated min_stamp");
+    assert_eq!(fx_tick, u64::from(elevated));
+    if let eve_proto::PyRep::List(entries) = &fx_updates {
+        assert!(!entries.is_empty());
+        for entry in entries {
+            assert!(matches!(parse_destiny_entry(entry), Some((Some(s), "OnSpecialFX", _)) if s == elevated));
+        }
+    }
+    assert!(
+        sys.last_fx_stamp.load(Ordering::Acquire) <= tick0,
+        "elevated min_stamp on standalone [OnSpecialFX] must NOT leak into shared last_fx_stamp"
+    );
+
+    // 3. Unrelated session obs_b drains at un-floored tick0 (never elevated).
+    sys.test_with_ballpark_mut_async(move |bp| {
+        bp.push_observer_event(
+            obs_b,
+            DestinyEvent::OnSpecialFX {
+                ball_id: obs_b,
+                module_id: None,
+                guid: "effects.JumpIn".to_string(),
+                is_active: true,
+            },
+        );
+    })
+    .await;
+    let (b_tick, _, b_updates, _) = sys
+        .drain_observer_updates_with_seq_at(obs_b, None)
+        .await
+        .expect("drain obs_b with None");
+    assert_eq!(b_tick, tick0);
+    if let eve_proto::PyRep::List(entries) = &b_updates {
+        assert!(!entries.is_empty());
+        for entry in entries {
+            assert!(
+                matches!(parse_destiny_entry(entry), Some((Some(s), "OnSpecialFX", _)) if u64::from(s) == tick0),
+                "unrelated obs_b must stay at tick0={tick0}, got {entries:?}"
+            );
+        }
+    }
 }
