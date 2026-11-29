@@ -88,6 +88,111 @@ pub fn record_fob_combat_participant(ctx: &ServerContext, fob_id: i64, attacker_
     });
 }
 
+fn fob_raider_type_id(is_blood_raider: bool) -> u32 {
+    if is_blood_raider {
+        24_000 // Corpatis Bishop
+    } else {
+        16_980 // Pithum Silencer
+    }
+}
+
+fn world_ark_boss_combat_state() -> CombatState {
+    let mut boss_cs = CombatState::default();
+    boss_cs.shield_hp = 200_000.0;
+    boss_cs.max_shield_hp = 200_000.0;
+    boss_cs.armor_hp = 400_000.0;
+    boss_cs.max_armor_hp = 400_000.0;
+    boss_cs.structure_hp = 200_000.0;
+    boss_cs.max_structure_hp = 200_000.0;
+    boss_cs
+}
+
+/// Pure read-only collection of persisted Observatory Flashpoint balls (`gate_ball`, `world_ark_id`,
+/// and surviving `defense_wave_ids`) and un-triggered Pirate FOB initial raiding ships (`fob_id + 1..=3`)
+/// in `solar_system_id` for Cold -> Live activation hydration (`#1542`).
+pub(crate) fn collect_activation_fob_and_observatory_balls(
+    snap: &eve_db::WorldStateSnapshot,
+    sde: &eve_sde::SdeRegistry,
+    solar_system_id: u32,
+) -> (Vec<eve_destiny::Ball>, Vec<(eve_destiny::Ball, CombatState)>) {
+    let mut static_balls = Vec::new();
+    let mut combat_balls = Vec::new();
+
+    for obs in snap.fob_observatory_state.observatory_sites.values() {
+        if obs.solar_system_id != solar_system_id {
+            continue;
+        }
+        let inst_opt = snap.dungeon_runtime.instances.get(&obs.dungeon_instance_id);
+        if inst_opt.is_some_and(|inst| inst.completed || inst.despawned) {
+            continue;
+        }
+        let mut gate_ball = make_site_npc_ball(obs.gate_id, 17_831, DVec3::from_array(obs.gate_pos));
+        gate_ball.max_velocity = 0.0;
+        gate_ball.mode = BallMode::Rigid;
+        static_balls.push(gate_ball);
+
+        let room1_objs = inst_opt
+            .and_then(|inst| inst.rooms.get(1))
+            .map(|r| r.objects.as_slice());
+        let ark_obj =
+            room1_objs.and_then(|objs| objs.iter().find(|o| o.ball_id == obs.world_ark_id));
+        if !ark_obj.is_some_and(|o| o.destroyed) {
+            let ark_pos = DVec3::from_array(ark_obj.map(|o| o.position).unwrap_or(obs.site_pos));
+            combat_balls.push((
+                make_site_npc_ball(obs.world_ark_id, WORLD_ARK_BOSS_TYPE_ID, ark_pos),
+                world_ark_boss_combat_state(),
+            ));
+        }
+
+        let fallback_types = [52_338_u32, 52_184_u32, 52_187_u32];
+        for (idx, &wid) in obs.defense_wave_ids.iter().enumerate() {
+            let obj_opt = room1_objs.and_then(|objs| objs.iter().find(|o| o.ball_id == wid));
+            if obj_opt.is_some_and(|o| o.destroyed) {
+                continue;
+            }
+            let (wtid, wpos) = match obj_opt {
+                Some(o) => (o.type_id, DVec3::from_array(o.position)),
+                None => (
+                    fallback_types[idx % fallback_types.len()],
+                    DVec3::from_array(obs.site_pos)
+                        + DVec3::new(((idx as f64) + 1.0) * 4_000.0, 1_500.0, 0.0),
+                ),
+            };
+            let cs = crate::services::pve_exploration_seeding::build_type_combat_state_from_sde(
+                sde,
+                wtid,
+            );
+            combat_balls.push((make_site_npc_ball(wid, wtid, wpos), cs));
+        }
+    }
+
+    for st in snap.structures.values() {
+        if st.solar_system_id != solar_system_id
+            || st.state == "Destroyed"
+            || !matches!(st.type_id, FOB_GURISTAS_TYPE_ID | FOB_BLOOD_RAIDER_TYPE_ID)
+            || snap
+                .fob_observatory_state
+                .fob_defense_triggered
+                .contains(&st.structure_id)
+        {
+            continue;
+        }
+        let raider_type_id = fob_raider_type_id(st.type_id == FOB_BLOOD_RAIDER_TYPE_ID);
+        let fob_vec = DVec3::from_array(st.position);
+        for idx in 1..=3_i64 {
+            let raider_id = st.structure_id + idx;
+            let pos = fob_vec + DVec3::new((idx as f64) * 3_000.0, 0.0, 0.0);
+            let cs = crate::services::pve_exploration_seeding::build_type_combat_state_from_sde(
+                sde,
+                raider_type_id,
+            );
+            combat_balls.push((make_site_npc_ball(raider_id, raider_type_id, pos), cs));
+        }
+    }
+
+    (static_balls, combat_balls)
+}
+
 /// Spawns a Blood Raider (`500012`) or Guristas (`500010`) Forward Operating Base in a high/low-sec system
 /// and launches an initial raiding fleet.
 pub async fn spawn_pirate_fob(
@@ -161,39 +266,37 @@ pub async fn spawn_pirate_fob(
             .remove(&fob_id);
     });
 
-    let sys = ctx.systems.get_or_spawn(sys_id);
-    let mut fob_ball = make_site_npc_ball(fob_id, fob_type_id, fob_vec);
-    fob_ball.radius = 2_500.0;
-    fob_ball.max_velocity = 0.0;
-    fob_ball.mode = BallMode::Rigid;
-    let mut fob_cs = CombatState::default();
-    fob_cs.shield_hp = 500_000.0;
-    fob_cs.max_shield_hp = 500_000.0;
-    fob_cs.armor_hp = 500_000.0;
-    fob_cs.max_armor_hp = 500_000.0;
-    fob_cs.structure_hp = 500_000.0;
-    fob_cs.max_structure_hp = 500_000.0;
-    let _ = sys.spawn_ball_with_combat(fob_ball, fob_cs).await;
+    let raiding_ids: Vec<i64> = (1..=3_i64).map(|idx| fob_id + idx).collect();
+    // Persist the FOB structure in DB above; materialize balls immediately only when the system is
+    // already live so cold systems remain Cold until player/cluster wake (#1542).
+    if let Some(sys) = ctx.systems.get_handle(sys_id) {
+        let mut fob_ball = make_site_npc_ball(fob_id, fob_type_id, fob_vec);
+        fob_ball.radius = 2_500.0;
+        fob_ball.max_velocity = 0.0;
+        fob_ball.mode = BallMode::Rigid;
+        let mut fob_cs = CombatState::default();
+        fob_cs.shield_hp = 500_000.0;
+        fob_cs.max_shield_hp = 500_000.0;
+        fob_cs.armor_hp = 500_000.0;
+        fob_cs.max_armor_hp = 500_000.0;
+        fob_cs.structure_hp = 500_000.0;
+        fob_cs.max_structure_hp = 500_000.0;
+        let _ = sys.spawn_ball_with_combat(fob_ball, fob_cs).await;
 
-    let raider_type_id = if pirate_faction_id == FACTION_BLOOD_RAIDER {
-        24_000 // Corpatis Bishop
-    } else {
-        16_980 // Pithum Silencer
-    };
-    let mut raiding_ids = Vec::with_capacity(3);
-    for idx in 1..=3_i64 {
-        let raider_id = fob_id + idx;
-        let _ = sys
-            .spawn_ball_with_combat(
-                make_site_npc_ball(
-                    raider_id,
-                    raider_type_id,
-                    fob_vec + DVec3::new((idx as f64) * 3_000.0, 0.0, 0.0),
-                ),
-                ctx.build_type_combat_state(raider_type_id),
-            )
-            .await;
-        raiding_ids.push(raider_id);
+        let raider_type_id = fob_raider_type_id(pirate_faction_id == FACTION_BLOOD_RAIDER);
+        for (idx, &raider_id) in raiding_ids.iter().enumerate() {
+            let offset = (idx as f64) + 1.0;
+            let _ = sys
+                .spawn_ball_with_combat(
+                    make_site_npc_ball(
+                        raider_id,
+                        raider_type_id,
+                        fob_vec + DVec3::new(offset * 3_000.0, 0.0, 0.0),
+                    ),
+                    ctx.build_type_combat_state(raider_type_id),
+                )
+                .await;
+        }
     }
 
     Ok(PyRep::keyval([
@@ -522,26 +625,23 @@ pub async fn spawn_observatory_flashpoint(
     let gate_vec = site_vec + DVec3::new(-250_000.0, 0.0, 0.0);
     let gate_id = site_id + 2;
     let world_ark_id = site_id + 1;
-    let sys = ctx.systems.get_or_spawn(sys_id);
+    // Persist the Observatory state and DungeonRuntimeInstance in DB; materialize space balls only
+    // when the target Pochven system is already live so cold systems remain Cold (#1542).
+    let sys_opt = ctx.systems.get_handle(sys_id);
 
-    let mut gate_ball = make_site_npc_ball(gate_id, 17_831, gate_vec);
-    gate_ball.max_velocity = 0.0;
-    gate_ball.mode = BallMode::Rigid;
-    let _ = sys.spawn_ball(gate_ball).await;
+    if let Some(ref sys) = sys_opt {
+        let mut gate_ball = make_site_npc_ball(gate_id, 17_831, gate_vec);
+        gate_ball.max_velocity = 0.0;
+        gate_ball.mode = BallMode::Rigid;
+        let _ = sys.spawn_ball(gate_ball).await;
 
-    let mut boss_cs = CombatState::default();
-    boss_cs.shield_hp = 200_000.0;
-    boss_cs.max_shield_hp = 200_000.0;
-    boss_cs.armor_hp = 400_000.0;
-    boss_cs.max_armor_hp = 400_000.0;
-    boss_cs.structure_hp = 200_000.0;
-    boss_cs.max_structure_hp = 200_000.0;
-    let _ = sys
-        .spawn_ball_with_combat(
-            make_site_npc_ball(world_ark_id, WORLD_ARK_BOSS_TYPE_ID, site_vec),
-            boss_cs,
-        )
-        .await;
+        let _ = sys
+            .spawn_ball_with_combat(
+                make_site_npc_ball(world_ark_id, WORLD_ARK_BOSS_TYPE_ID, site_vec),
+                world_ark_boss_combat_state(),
+            )
+            .await;
+    }
 
     let wave_types = [52_338_u32, 52_184_u32, 52_187_u32];
     let mut defense_wave_ids = Vec::with_capacity(wave_types.len());
@@ -559,12 +659,14 @@ pub async fn spawn_observatory_flashpoint(
     for (idx, &wtid) in wave_types.iter().enumerate() {
         let wid = site_id + 10 + (idx as i64);
         let wpos = site_vec + DVec3::new(((idx as f64) + 1.0) * 4_000.0, 1_500.0, 0.0);
-        let _ = sys
-            .spawn_ball_with_combat(
-                make_site_npc_ball(wid, wtid, wpos),
-                ctx.build_type_combat_state(wtid),
-            )
-            .await;
+        if let Some(ref sys) = sys_opt {
+            let _ = sys
+                .spawn_ball_with_combat(
+                    make_site_npc_ball(wid, wtid, wpos),
+                    ctx.build_type_combat_state(wtid),
+                )
+                .await;
+        }
         defense_wave_ids.push(wid);
         room_objects.push(DungeonRuntimeObject {
             ball_id: wid,

@@ -2056,4 +2056,261 @@ mod multi_role_unit_tests {
         drop(ctx2);
         let _ = std::fs::remove_file(&tmp_db);
     }
+
+    #[tokio::test]
+    async fn homefront_cold_systems_stay_cold_across_all_retired_paths() {
+        use crate::services::pve_homefront_sites::{
+            abyssal_clear_wave, activate_homefront_acceleration_gate,
+            activate_homefront_gate_by_ball_id, get_homefront_runtime_record,
+            get_homefront_runtime_state, on_homefront_entity_destroyed_core,
+            on_homefront_ore_mined, spawn_homefront_outer_entry_sync,
+            spawn_homefront_site_for_dungeon,
+        };
+        use crate::system_actor::SystemLifecycleState;
+        use eve_db::{HomefrontProgressRecord, HomefrontShipEligibilityRecord};
+
+        let ctx = fresh_homefront_ctx();
+        let sys_id = 30_000_142_u32;
+
+        // 1. spawn_homefront_outer_entry_sync keeps cold system Cold.
+        let aar = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_346).expect("spawn AAR cold");
+        assert_eq!(ctx.systems.system_lifecycle_state(sys_id), SystemLifecycleState::Cold);
+        let rec = get_homefront_runtime_record(&ctx, aar.instance_id).expect("AAR record");
+        spawn_homefront_outer_entry_sync(&ctx, &rec);
+        assert_eq!(ctx.systems.system_lifecycle_state(sys_id), SystemLifecycleState::Cold);
+        assert!(ctx.systems.get_handle(sys_id).is_none());
+
+        // 2. Gate activations on a cold system reject ShipNotInSpace and keep system Cold
+        // without calling seed_hf_pilot (which itself eagerly spawns sys_id).
+        let uid = 7901_u64;
+        let cid = 990_001_i64;
+        let sid = 890_001_i64;
+        ctx.db.with_mut_snapshot(|snap| {
+            let mut ch = snap.characters[&90_000_001].clone();
+            snap.accounts.insert(
+                format!("hf_cold_{uid}"),
+                eve_db::AccountRecord {
+                    user_id: uid,
+                    username: format!("hf_cold_{uid}"),
+                    password_token: String::new(),
+                    role: 0,
+                    banned_until_unix: None,
+                    ban_reason: None,
+                },
+            );
+            ch.character_id = cid;
+            ch.user_id = uid;
+            ch.name = format!("HF Cold {cid}");
+            ch.solar_system_id = sys_id;
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.active_ship_id = sid;
+            ch.balance = IskCents::from_isk(1_000_000);
+            ch.standings.clear();
+            snap.characters.insert(cid, ch);
+            snap.items.insert(
+                sid,
+                InventoryItemRecord {
+                    item_id: sid,
+                    type_id: 32_880,
+                    owner_id: cid,
+                    location_id: cid,
+                    quantity: 1,
+                    singleton: true,
+                    ..Default::default()
+                },
+            );
+            snap.items.insert(
+                sid * 100 + 1,
+                InventoryItemRecord {
+                    item_id: sid * 100 + 1,
+                    type_id: 483,
+                    owner_id: cid,
+                    location_id: sid,
+                    flag: eve_db::InventoryFlag::HiSlot0,
+                    quantity: 1,
+                    singleton: true,
+                    ..Default::default()
+                },
+            );
+        });
+        ctx.db
+            .acquire_online_lock(uid, uid, Some(cid), false, ctx.now_unix())
+            .expect("register online lock without waking cold system");
+        let mut sess = SessionState::new(uid);
+        sess.user_id = Some(uid);
+        sess.character_id = Some(cid);
+        sess.solar_system_id = Some(sys_id);
+        sess.ship_id = Some(sid);
+        assert_eq!(ctx.systems.system_lifecycle_state(sys_id), SystemLifecycleState::Cold);
+
+        let err_gate = activate_homefront_acceleration_gate(&ctx, &sess, aar.instance_id)
+            .await
+            .expect_err("cold gate activation must reject ShipNotInSpace");
+        assert_eq!(err_gate.code, "ShipNotInSpace");
+        assert_eq!(ctx.systems.system_lifecycle_state(sys_id), SystemLifecycleState::Cold);
+
+        let err_ball_gate =
+            activate_homefront_gate_by_ball_id(&ctx, &mut sess, sys_id, aar.outer_gate_ball_id)
+                .await
+                .expect("matching gate ball returns Some(Err)")
+                .expect_err("cold gate activation by ball must reject ShipNotInSpace");
+        assert_eq!(err_ball_gate.code, "ShipNotInSpace");
+        assert_eq!(ctx.systems.system_lifecycle_state(sys_id), SystemLifecycleState::Cold);
+
+        // 3. abyssal_clear_wave, spawn_next_aar_wave_db_with_despawns, and on_homefront_ore_mined
+        // update DB progress and payouts while leaving the cold system Cold.
+        let rock_id = 77_700_001_i64;
+        ctx.db.with_mut_snapshot(|snap| {
+            let r = snap
+                .dungeon_runtime
+                .homefront_runtimes
+                .get_mut(&aar.instance_id)
+                .expect("AAR runtime");
+            r.started = true;
+            r.entered_pilots.insert(
+                990_001,
+                HomefrontShipEligibilityRecord {
+                    ship_type_id: 32_880,
+                    ship_group_id: 25,
+                    hull_class: "Frigate".into(),
+                    role_hints: Vec::new(),
+                },
+            );
+            if let HomefrontProgressRecord::AbyssalArtifactRecovery {
+                rock_ball_ids,
+                mutanite_units_remaining,
+                warp_bubble_active,
+                ..
+            } = &mut r.progress
+            {
+                if rock_ball_ids.is_empty() {
+                    rock_ball_ids.push(rock_id);
+                }
+                *mutanite_units_remaining = 5_000;
+                *warp_bubble_active = true;
+            }
+        });
+        let cleared = abyssal_clear_wave(&ctx, &sess, aar.instance_id, 1_500, 100.0, false)
+            .await
+            .expect("abyssal_clear_wave on cold system succeeds in DB");
+        assert!(!cleared.failed);
+        assert_eq!(ctx.systems.system_lifecycle_state(sys_id), SystemLifecycleState::Cold);
+
+        super::super::spawn_next_aar_wave_in_space(&ctx, aar.instance_id, 2);
+        let st_wave2 = get_homefront_runtime_state(&ctx, aar.instance_id).expect("state");
+        assert_eq!(
+            match st_wave2.progress {
+                super::super::HomefrontArchetypeProgress::AbyssalArtifactRecovery {
+                    current_wave,
+                    ..
+                } => current_wave,
+                _ => unreachable!(),
+            },
+            2
+        );
+        assert_eq!(ctx.systems.system_lifecycle_state(sys_id), SystemLifecycleState::Cold);
+
+        let wave2_rock_id = ctx.db.with_mut_snapshot(|snap| {
+            let r = snap
+                .dungeon_runtime
+                .homefront_runtimes
+                .get_mut(&aar.instance_id)
+                .expect("AAR runtime");
+            match &mut r.progress {
+                HomefrontProgressRecord::AbyssalArtifactRecovery {
+                    rock_ball_ids,
+                    mutanite_units_remaining,
+                    warp_bubble_active,
+                    ..
+                } => {
+                    if rock_ball_ids.is_empty() {
+                        rock_ball_ids.push(rock_id + 1);
+                    }
+                    *mutanite_units_remaining = 5_000;
+                    *warp_bubble_active = true;
+                    rock_ball_ids[0]
+                }
+                _ => unreachable!(),
+            }
+        });
+        let bal_before = ctx.db.with_snapshot(|snap| snap.characters[&990_001].balance);
+        on_homefront_ore_mined(
+            &ctx,
+            990_001,
+            890_001,
+            sys_id,
+            wave2_rock_id,
+            77_524,
+            5_000,
+            0,
+            0,
+        )
+        .await;
+        let bal_after = ctx.db.with_snapshot(|snap| snap.characters[&990_001].balance);
+        assert!(bal_after > bal_before, "cold AAR ore wave completion still pays out");
+        assert_eq!(ctx.systems.system_lifecycle_state(sys_id), SystemLifecycleState::Cold);
+
+        // 4. on_homefront_entity_destroyed_core settles completion and pays out on a cold system.
+        let sig_sys = 30_000_144_u32;
+        let sig = spawn_homefront_site_for_dungeon(&ctx, sig_sys, 10_309)
+            .expect("spawn Suspicious Signal cold");
+        let relay_id = ctx.db.with_mut_snapshot(|snap| {
+            if let Some(ch) = snap.characters.get_mut(&990_001) {
+                ch.solar_system_id = sig_sys;
+            }
+            let r = snap
+                .dungeon_runtime
+                .homefront_runtimes
+                .get_mut(&sig.instance_id)
+                .expect("Suspicious Signal runtime");
+            r.started = true;
+            r.pocket_spawned = true;
+            r.entered_pilots.insert(
+                990_001,
+                HomefrontShipEligibilityRecord {
+                    ship_type_id: 32_880,
+                    ship_group_id: 25,
+                    hull_class: "Frigate".into(),
+                    role_hints: Vec::new(),
+                },
+            );
+            let relay_id = match &mut r.progress {
+                HomefrontProgressRecord::SuspiciousSignal {
+                    relay_ball_id,
+                    arrays_hacked,
+                    ..
+                } => {
+                    for hacked in arrays_hacked.iter_mut() {
+                        *hacked = true;
+                    }
+                    *relay_ball_id
+                }
+                _ => unreachable!(),
+            };
+            if !r.spawned_ball_ids.contains(&relay_id) {
+                r.spawned_ball_ids.push(relay_id);
+            }
+            relay_id
+        });
+        assert_eq!(ctx.systems.system_lifecycle_state(sig_sys), SystemLifecycleState::Cold);
+        let acct_changes = on_homefront_entity_destroyed_core(
+            &ctx.systems,
+            &ctx.db,
+            &ctx.sde,
+            sig_sys,
+            relay_id,
+            Some(990_001),
+        )
+        .await
+        .expect("Suspicious Signal relay destruction settles cold site");
+        assert!(!acct_changes.is_empty());
+        assert!(
+            get_homefront_runtime_state(&ctx, sig.instance_id)
+                .expect("completed state")
+                .completed
+        );
+        assert_eq!(ctx.systems.system_lifecycle_state(sig_sys), SystemLifecycleState::Cold);
+        assert!(ctx.systems.get_handle(sig_sys).is_none());
+    }
 }

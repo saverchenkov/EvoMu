@@ -264,6 +264,12 @@ async fn escalation_expiry_and_step_advance_despawn_site_npc_balls_and_ignore_cl
     let (ctx, _session) = setup_expedition_ctx(origin_sys, char_id, ship_id);
     let clock = Arc::new(VirtualServerClock::with_fixed_base(1_775_450_000));
     ctx.set_clock(clock.clone());
+    let dest_sys = find_escalation_destination_system(&ctx, origin_sys);
+    let _ = ctx
+        .systems
+        .wake_for_gm_command_async(dest_sys, "test_setup")
+        .await
+        .unwrap();
 
     let entry = create_escalation_expedition(
         &ctx,
@@ -507,6 +513,15 @@ async fn expired_unpruned_escalation_cannot_resurrect_or_drop_final_loot_via_ste
     let (ctx, _session) = setup_expedition_ctx(origin_sys, char_id, ship_id);
     let clock = Arc::new(VirtualServerClock::with_fixed_base(1_775_600_000));
     ctx.set_clock(clock.clone());
+    let mut chain_sys = origin_sys;
+    for _ in 0..8 {
+        chain_sys = find_escalation_destination_system(&ctx, chain_sys);
+        let _ = ctx
+            .systems
+            .wake_for_gm_command_async(chain_sys, "test_setup")
+            .await
+            .unwrap();
+    }
 
     // 1. Intermediate expired-but-unpruned step must NOT resurrect (+86_400s) on advance_expedition_step.
     let entry1 = create_escalation_expedition(
@@ -754,4 +769,88 @@ async fn expired_unpruned_escalation_cannot_resurrect_or_drop_final_loot_via_ste
         .expect("timeless advance")
         .expect("timeless step 2");
     assert_eq!(timeless_adv.step_index, 2);
+}
+
+#[tokio::test]
+async fn spawn_expedition_site_instance_core_persists_site_without_waking_cold_dest() {
+    use crate::system_actor::SystemLifecycleState;
+    use eve_destiny::{Ball, MovementMode};
+    use glam::DVec3;
+
+    let origin_sys: SolarSystemId = 30_000_142;
+    let char_id: i64 = 90_041_901;
+    let ship_id: i64 = 1_041_901_001;
+    let (ctx, mut session) = setup_expedition_ctx(origin_sys, char_id, ship_id);
+    let dest_sys = find_escalation_destination_system(&ctx, origin_sys);
+    assert_ne!(dest_sys, origin_sys);
+    assert_eq!(ctx.systems.system_lifecycle_state(dest_sys), SystemLifecycleState::Cold);
+
+    let entry = create_escalation_expedition_core(
+        &ctx.db,
+        &ctx.sde,
+        &ctx.systems,
+        char_id,
+        origin_sys,
+        1420,
+        "Guristas Scout Outpost",
+        [0.0; 3],
+    )
+    .await
+    .expect("create_escalation_expedition_core on cold destination system");
+    assert_eq!(entry.destination_solar_system_id, dest_sys);
+    assert_eq!(ctx.systems.system_lifecycle_state(dest_sys), SystemLifecycleState::Cold);
+    assert!(ctx.systems.get_handle(dest_sys).is_none());
+
+    let site_id = format!("EXP-{}-{}", entry.instance_id, entry.step_index);
+    let (site_pos, npc_ids) = crate::services::pve_exploration::read_pve_exploration_reg(&ctx, |reg| {
+        let site = reg
+            .sites_by_system
+            .get(&dest_sys)
+            .and_then(|sites| sites.iter().find(|s| s.site_id == site_id))
+            .expect("EXP site persisted for lazy wake hydration");
+        assert!(site.npc_guards_spawned);
+        assert!(!site.active_npc_ball_ids.is_empty());
+        (site.position, site.active_npc_ball_ids.clone())
+    });
+
+    // Waking the Cold destination system hydrates all Wave-1 NPC balls into its ballpark
+    // and blocks Wave-1 skip/advancement with WaveNpcsRemaining prior to kills.
+    let dest_handle = ctx
+        .systems
+        .wake_for_gm_command_async(dest_sys, "test_wake_expedition")
+        .await
+        .expect("wake cold expedition destination");
+    for &bid in &npc_ids {
+        assert!(
+            dest_handle.get_ball_snapshot(bid).await.unwrap().is_some(),
+            "Wave-1 expedition NPC ball {bid} must hydrate on destination wake"
+        );
+    }
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = dest_sys;
+            ch.station_id = None;
+            ch.structure_id = None;
+        }
+    });
+    session.solar_system_id = Some(dest_sys);
+    let _ = dest_handle
+        .spawn_ball(Ball {
+            id: ship_id,
+            type_id: 587,
+            position: DVec3::from_array(site_pos),
+            velocity: DVec3::ZERO,
+            max_velocity: 400.0,
+            inertia: 2.0,
+            mass: 1_000_000.0,
+            radius: 40.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Stop,
+        })
+        .await;
+    let err_skip = validate_and_advance_pve_site_room(&ctx, &mut session, dest_sys, &site_id)
+        .await
+        .expect_err("cannot advance past Wave 1 before hydrated expedition NPCs are destroyed");
+    assert_eq!(err_skip.code, "WaveNpcsRemaining");
 }

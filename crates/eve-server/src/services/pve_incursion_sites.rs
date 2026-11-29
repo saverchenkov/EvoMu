@@ -781,23 +781,27 @@ pub async fn process_incursion_site_completion_and_payout_core(
     }
 
     if let Some((ms_sys, ms_bid, ms_tid, ms_pos, ms_escorts)) = ms_to_spawn {
-        let ms_handle = systems.get_or_spawn(ms_sys);
-        systems.claim_special_site_ball(ms_sys, ms_bid);
-        let _ = ms_handle
-            .spawn_ball_with_combat(
-                make_site_npc_ball(ms_bid, ms_tid, ms_pos),
-                super::pve_incursion_lifecycle::build_incursion_npc_combat_state(sde, ms_tid),
-            )
-            .await;
-        for (esc_bid, esc_tid, esc_offset) in ms_escorts {
-            systems.claim_special_site_ball(ms_sys, esc_bid);
-            let esc_pos = ms_pos + DVec3::new(esc_offset[0], esc_offset[1], esc_offset[2]);
+        // HQ system `ms_sys` may be Cold when a Vanguard/Assault site completes elsewhere in the
+        // constellation; leave it Cold without pre-claiming balls so `collect_activation_incursion_balls`
+        // hydrates the Mothership and its escorts on HQ wake (#1542).
+        if let Some(ms_handle) = systems.get_handle(ms_sys) {
+            systems.claim_special_site_ball(ms_sys, ms_bid);
             let _ = ms_handle
                 .spawn_ball_with_combat(
-                    make_site_npc_ball(esc_bid, esc_tid, esc_pos),
-                    super::pve_incursion_lifecycle::build_incursion_npc_combat_state(sde, esc_tid),
+                    make_site_npc_ball(ms_bid, ms_tid, ms_pos),
+                    super::pve_incursion_lifecycle::build_incursion_npc_combat_state(sde, ms_tid),
                 )
                 .await;
+            for (esc_bid, esc_tid, esc_offset) in ms_escorts {
+                systems.claim_special_site_ball(ms_sys, esc_bid);
+                let esc_pos = ms_pos + DVec3::new(esc_offset[0], esc_offset[1], esc_offset[2]);
+                let _ = ms_handle
+                    .spawn_ball_with_combat(
+                        make_site_npc_ball(esc_bid, esc_tid, esc_pos),
+                        super::pve_incursion_lifecycle::build_incursion_npc_combat_state(sde, esc_tid),
+                    )
+                    .await;
+            }
         }
     }
 
@@ -933,6 +937,59 @@ pub async fn process_incursion_site_completion_and_payout_core(
         mothership_spawned: mothership_unlocked,
         incursion_ended,
     })
+}
+
+/// Pure read-only collection of active/unlocked Incursion boss and escort balls in
+/// `solar_system_id` so waking a Cold HQ or constellation system materializes live NPCs (`#1542`).
+pub(crate) fn collect_activation_incursion_balls(
+    snap: &eve_db::WorldStateSnapshot,
+    sde: &SdeRegistry,
+    solar_system_id: SolarSystemId,
+) -> Vec<(Ball, eve_destiny::CombatState)> {
+    let mut out = Vec::new();
+    for inc in snap.pve_special_sites.incursions.values() {
+        if inc.state == "Ended" || inc.state == "Withdrawing" {
+            continue;
+        }
+        for s in &inc.sites {
+            if s.solar_system_id != solar_system_id {
+                continue;
+            }
+            if s.locked_until_low_influence && (!inc.mothership_spawned || inc.influence > 0.10) {
+                continue;
+            }
+            let on_final_wave = snap
+                .pve_special_sites
+                .incursion_site_waves
+                .get(&s.site_id)
+                .is_none_or(|w| w.current_wave >= w.total_waves);
+            if on_final_wave && !s.boss_destroyed && s.boss_npc_ball_id > 0 {
+                let ball = make_site_npc_ball(
+                    s.boss_npc_ball_id,
+                    s.boss_type_id,
+                    DVec3::from_array(s.position),
+                );
+                let cs = super::pve_incursion_lifecycle::build_incursion_npc_combat_state(
+                    sde,
+                    s.boss_type_id,
+                );
+                out.push((ball, cs));
+            }
+            for esc in &s.escort_spawns {
+                if !esc.destroyed && esc.npc_ball_id > 0 {
+                    let esc_pos = DVec3::from_array(s.position)
+                        + DVec3::new(esc.offset[0], esc.offset[1], esc.offset[2]);
+                    let ball = make_site_npc_ball(esc.npc_ball_id, esc.type_id, esc_pos);
+                    let cs = super::pve_incursion_lifecycle::build_incursion_npc_combat_state(
+                        sde,
+                        esc.type_id,
+                    );
+                    out.push((ball, cs));
+                }
+            }
+        }
+    }
+    out
 }
 
 pub async fn process_incursion_site_completion_and_payout(

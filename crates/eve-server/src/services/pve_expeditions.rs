@@ -15,7 +15,7 @@ use crate::router::ServerContext;
 use eve_db::lock_rank::AnyRwLock;
 use eve_machonet::SessionState;
 use crate::services::pve_exploration::{
-    build_wave_npc_balls, next_pve_seq, now_sec, with_pve_exploration_reg_snap_db,
+    build_wave_npc_balls_in_snap, next_pve_seq, now_sec, with_pve_exploration_reg_snap_db,
     ExplorationSiteId, PveExplorationRegistry, PveSiteInstance,
 };
 use eve_proto::{BridgeRpcError, PyRep};
@@ -348,16 +348,13 @@ pub async fn spawn_expedition_site_instance_core(
         15_000_000.0,
         30_000_000.0,
     ];
-    let initial_balls = build_wave_npc_balls(sde, db, dest_sys, 1, pos, None);
-    let mut spawned_ids = Vec::new();
-    let sys_handle = systems.get_or_spawn(dest_sys);
-    for b in initial_balls {
-        spawned_ids.push(b.id);
-        let cs = crate::services::pve_exploration_seeding::build_type_combat_state_from_sde(sde, b.type_id);
-        let _ = sys_handle.spawn_ball_with_combat(b, cs).await;
-    }
-
-    with_pve_exploration_reg_snap_db(db, db.clock().now_unix_secs(), |reg, snap| {
+    // Always allocate and persist Wave-1 NPC ball IDs inside DB snapshot without touching `systems`
+    // so remote Cold destination systems stay Cold until activation, when
+    // `collect_activation_expedition_balls` materializes surviving wave NPCs into the ballpark (#1542).
+    let initial_balls = with_pve_exploration_reg_snap_db(db, db.clock().now_unix_secs(), |reg, snap| {
+        let initial_balls = build_wave_npc_balls_in_snap(sde, snap, dest_sys, 1, pos, None);
+        let spawned_ids: Vec<i64> = initial_balls.iter().map(|b| b.id).collect();
+        let has_guards = !spawned_ids.is_empty();
         let exp_site_inst_id = ExplorationSiteId::new(snap.alloc_entity_id());
         reg.assign_site_instance_id(&site_id, exp_site_inst_id);
         let sites = reg.sites_by_system.entry(dest_sys).or_default();
@@ -382,7 +379,7 @@ pub async fn spawn_expedition_site_instance_core(
             total_waves: 2,
             active_npc_ball_ids: spawned_ids,
             hackable_can_ids: Vec::new(),
-            npc_guards_spawned: true,
+            npc_guards_spawned: has_guards,
             ghost_timer_started_at: None,
             ghost_detonate_after_sec: 0,
             ghost_detonated: false,
@@ -396,7 +393,76 @@ pub async fn spawn_expedition_site_instance_core(
             gate_ball_id: None,
             ..Default::default()
         });
+        initial_balls
     });
+
+    if let Some(sys_handle) = systems.get_handle(dest_sys) {
+        for b in initial_balls {
+            let cs = crate::services::pve_exploration_seeding::build_type_combat_state_from_sde(
+                sde,
+                b.type_id,
+            );
+            let _ = sys_handle.spawn_ball_with_combat(b, cs).await;
+        }
+    }
+}
+
+/// Pure read-only collection of active wave NPC balls for non-cleared, non-expired `"Expedition"`
+/// sites in `solar_system_id` so system activation hydrates Cold destination systems (`#1542`).
+pub(crate) fn collect_activation_expedition_balls(
+    snap: &eve_db::WorldStateSnapshot,
+    sde: &eve_sde::SdeRegistry,
+    solar_system_id: SolarSystemId,
+    now_unix: u64,
+) -> Vec<(eve_destiny::Ball, eve_destiny::CombatState)> {
+    let Some(note) = snap
+        .owner_notes
+        .get(&crate::services::pve_exploration::PVE_EXPLORATION_NOTE_ID)
+    else {
+        return Vec::new();
+    };
+    let Ok(reg) = serde_json::from_str::<PveExplorationRegistry>(&note.note) else {
+        return Vec::new();
+    };
+    let Some(sites) = reg.sites_by_system.get(&solar_system_id) else {
+        return Vec::new();
+    };
+    let npc_type_id =
+        crate::services::pve_exploration_seeding::pirate_npc_type_for_system(sde, solar_system_id);
+    let mut out = Vec::new();
+    for site in sites {
+        if site.site_category != "Expedition"
+            || site.cleared
+            || site.active_npc_ball_ids.is_empty()
+            || crate::services::pve_exploration::is_site_expired_in_reg(&reg, site, now_unix)
+        {
+            continue;
+        }
+        for (i, &bid) in site.active_npc_ball_ids.iter().enumerate() {
+            let ball = eve_destiny::Ball {
+                id: bid,
+                type_id: npc_type_id,
+                position: glam::DVec3::new(
+                    site.position[0] + (i as f64) * 2_500.0,
+                    site.position[1] + (site.current_wave as f64) * 1_500.0,
+                    site.position[2],
+                ),
+                velocity: glam::DVec3::ZERO,
+                max_velocity: 420.0,
+                inertia: 1.0,
+                mass: 2_500_000.0,
+                radius: 180.0,
+                speed_fraction: 0.75,
+                mode: eve_destiny::MovementMode::Stop,
+            };
+            let cs = crate::services::pve_exploration_seeding::build_type_combat_state_from_sde(
+                sde,
+                npc_type_id,
+            );
+            out.push((ball, cs));
+        }
+    }
+    out
 }
 
 pub async fn spawn_expedition_site_instance(

@@ -571,10 +571,14 @@ async fn observatory_gate_guards_exact_range_boundary_and_world_ark_auto_clear()
     let clock = Arc::new(VirtualServerClock::with_fixed_base(1_776_100_000));
     ctx.set_clock(clock.clone());
 
+    let sys_handle = ctx
+        .systems
+        .wake_for_gm_command_async(sys_id, "test_setup")
+        .await
+        .unwrap();
     spawn_observatory_flashpoint(&ctx, sys_id).await.unwrap();
     let obs = get_observatory_site_state(&ctx, sys_id).unwrap();
     let gate_pos = DVec3::from_array(obs.gate_pos);
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
 
     for sid in [s2, s3] {
         sys_handle
@@ -697,4 +701,147 @@ async fn observatory_gate_guards_exact_range_boundary_and_world_ark_auto_clear()
     clock.advance_secs(14_401);
     step_living_world_fob_and_observatory_spawns(&ctx).await;
     assert!(get_observatory_site_state(&ctx, sys_id).is_some());
+}
+
+#[tokio::test]
+async fn cold_fob_and_observatory_spawns_persist_db_without_waking_systems() {
+    use crate::system_actor::SystemLifecycleState;
+
+    let ctx = ServerContext::with_sde_and_repository(
+        shared_sde(),
+        Arc::new(WorldRepository::new_empty()),
+    );
+
+    let fob_sys: u32 = 30_000_142;
+    assert_eq!(ctx.systems.system_lifecycle_state(fob_sys), SystemLifecycleState::Cold);
+    let fob_res = spawn_pirate_fob(&ctx, fob_sys, FACTION_GURISTAS)
+        .await
+        .expect("spawn_pirate_fob on cold system persists DB state");
+    let fob_id = fob_res.dict_get("fobID").and_then(|v| v.as_i64()).expect("fobID");
+    let raider_ids: Vec<i64> = fob_res
+        .dict_get("raidingFleetIDs")
+        .and_then(|v| match v {
+            eve_proto::PyRep::List(items) | eve_proto::PyRep::Tuple(items) => {
+                Some(items.iter().filter_map(|x| x.as_i64()).collect())
+            }
+            _ => None,
+        })
+        .expect("raidingFleetIDs");
+    assert_eq!(raider_ids, vec![fob_id + 1, fob_id + 2, fob_id + 3]);
+    assert_eq!(ctx.systems.system_lifecycle_state(fob_sys), SystemLifecycleState::Cold);
+    assert!(ctx.systems.get_handle(fob_sys).is_none());
+    ctx.db.with_snapshot(|snap| {
+        assert!(snap.structures.contains_key(&fob_id));
+        assert_eq!(
+            snap.fob_observatory_state.fob_factions.get(&fob_id),
+            Some(&FACTION_GURISTAS)
+        );
+    });
+
+    // Waking the Cold FOB system must hydrate both the FOB structure and all 3 initial raiders.
+    let fob_handle = ctx
+        .systems
+        .wake_for_gm_command_async(fob_sys, "test_wake_fob")
+        .await
+        .expect("wake cold FOB system");
+    assert!(
+        fob_handle.get_ball_snapshot(fob_id).await.unwrap().is_some(),
+        "FOB structure ball must hydrate on wake"
+    );
+    for &rid in &raider_ids {
+        assert!(
+            fob_handle.get_ball_snapshot(rid).await.unwrap().is_some(),
+            "FOB initial raider ball {rid} must hydrate on wake"
+        );
+    }
+
+    let obs_sys = ctx
+        .sde
+        .solar_systems
+        .iter()
+        .find(|(_, s)| s.region_id == 10_000_070)
+        .map(|(&id, _)| id)
+        .expect("Pochven solar system in SDE");
+    assert_eq!(ctx.systems.system_lifecycle_state(obs_sys), SystemLifecycleState::Cold);
+    let obs_res = spawn_observatory_flashpoint(&ctx, obs_sys)
+        .await
+        .expect("spawn_observatory_flashpoint on cold system persists DB state");
+    assert!(obs_res.dict_get("siteID").and_then(|v| v.as_i64()).is_some());
+    assert_eq!(ctx.systems.system_lifecycle_state(obs_sys), SystemLifecycleState::Cold);
+    assert!(ctx.systems.get_handle(obs_sys).is_none());
+    let obs = get_observatory_site_state(&ctx, obs_sys).expect("observatory persisted");
+    assert_eq!(obs.defense_wave_ids.len(), 3);
+
+    // Waking the Cold Observatory system must hydrate gate, World Ark boss, and all 3 defenders,
+    // and gate activation must locate the gate ball (never GateNotInSpace).
+    let obs_handle = ctx
+        .systems
+        .wake_for_gm_command_async(obs_sys, "test_wake_obs")
+        .await
+        .expect("wake cold Observatory system");
+    assert!(
+        obs_handle.get_ball_snapshot(obs.gate_id).await.unwrap().is_some(),
+        "Observatory gate ball must hydrate on wake"
+    );
+    assert!(
+        obs_handle.get_ball_snapshot(obs.world_ark_id).await.unwrap().is_some(),
+        "Observatory World Ark boss must hydrate on wake"
+    );
+    for &wid in &obs.defense_wave_ids {
+        assert!(
+            obs_handle.get_ball_snapshot(wid).await.unwrap().is_some(),
+            "Observatory defense wave ball {wid} must hydrate on wake"
+        );
+    }
+
+    let gate_cid = 91_777_001_i64;
+    let gate_sid = 92_777_001_i64;
+    ctx.db.provision_gm_account("obs_cold_wake", "pw", gate_cid, "ObsWakeTester");
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&gate_cid) {
+            ch.solar_system_id = obs_sys;
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.active_ship_id = gate_sid;
+        }
+        snap.items.insert(
+            gate_sid,
+            InventoryItem {
+                item_id: gate_sid,
+                type_id: 587,
+                owner_id: gate_cid,
+                location_id: i64::from(obs_sys),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+    let mut sess = SessionState::new(91_777);
+    sess.user_id = Some(91_777);
+    sess.character_id = Some(gate_cid);
+    sess.solar_system_id = Some(obs_sys);
+    sess.ship_id = Some(gate_sid);
+    let _ = obs_handle
+        .spawn_ball(Ball {
+            id: gate_sid,
+            type_id: 587,
+            position: DVec3::from_array(obs.gate_pos),
+            velocity: DVec3::ZERO,
+            max_velocity: 200.0,
+            inertia: 1.0,
+            mass: 1_000_000.0,
+            radius: 30.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Stop,
+        })
+        .await;
+    let gate_err = try_activate_observatory_gate(&ctx, &sess, obs_sys, obs.gate_id)
+        .await
+        .expect("Observatory gate handler handles hydrated system")
+        .expect_err("solo pilot fails fleet composition, never GateNotInSpace");
+    assert_ne!(gate_err.code, "GateNotInSpace");
+    assert_eq!(gate_err.code, "InsufficientFleetComposition");
 }

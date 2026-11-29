@@ -112,7 +112,9 @@ pub async fn spawn_upgraded_avengers_core(
         return Vec::new();
     };
     let attr = |aid: u16| -> Option<f64> { sde_type.default_attributes.get(&aid).copied() };
-    let sys_handle = systems.get_or_spawn(solar_system_id);
+    let Some(sys_handle) = systems.get_handle(solar_system_id) else {
+        return Vec::new();
+    };
     let mut ids = Vec::with_capacity(count);
     let mut entities = Vec::with_capacity(count);
     for i in 0..count {
@@ -204,6 +206,11 @@ pub async fn spawn_decloaked_transmission_relay_core(
     site_id: &str,
     pos: [f64; 3],
 ) -> Option<i64> {
+    // Guard before flipping `site.relay_spawned` so cold wormhole systems remain Cold without
+    // losing their future relay trigger (#1542).
+    let Some(sys_handle) = systems.get_handle(solar_system_id) else {
+        return None;
+    };
     let now_unix = db.clock().now_unix_secs();
     let should_spawn = with_pve_exploration_reg_db(db, now_unix, |reg| {
         let Some(site) = reg
@@ -228,7 +235,6 @@ pub async fn spawn_decloaked_transmission_relay_core(
         return None;
     }
 
-    let sys_handle = systems.get_or_spawn(solar_system_id);
     let site_vec = DVec3::from_array(pos);
     let on_grid_ship_types: Vec<u32> = {
         let view = sys_handle.view();
@@ -331,6 +337,11 @@ pub fn on_decloaked_relay_attacked_sync(
     solar_system_id: SolarSystemId,
     relay_ball_id: i64,
 ) -> Option<(i64, TypeId)> {
+    // Check live system handle before marking `info.triggered` or inserting combat state so
+    // cold systems remain Cold and untriggered (#1542).
+    let Some(sys_handle) = ctx.systems.get_handle(solar_system_id) else {
+        return None;
+    };
     let relay_info = with_pve_exploration_reg(ctx, |reg| {
         let info = reg.active_relays.get_mut(&relay_ball_id)?;
         if info.triggered {
@@ -363,7 +374,6 @@ pub fn on_decloaked_relay_attacked_sync(
         speed_fraction: 0.0,
         mode: MovementMode::Stop,
     };
-    let sys_handle = ctx.systems.get_or_spawn(solar_system_id);
     let drifter_meta = build_wh_npc_slim_meta(&ctx.sde, drifter_tid, 500_024, sde_type.group_id);
     if let Err(err) = sys_handle.spawn_ball_with_meta_sync(ball, cs, drifter_meta) {
         tracing::warn!(
@@ -852,6 +862,11 @@ pub fn on_asteroid_mined_in_system(
     if !(31_000_000..32_000_000).contains(&solar_system_id) {
         return;
     }
+    // Cold systems cannot have active miners on grid and must remain pure no-ops without
+    // flipping `delayed_wave_triggered` or waking the system (#1542).
+    let Some(sys_handle) = ctx.systems.get_handle(solar_system_id) else {
+        return;
+    };
     let to_trigger: Vec<(String, u8, [f64; 3])> = with_pve_exploration_reg(ctx, |reg| {
         let dt_counter = reg.downtime_counter;
         let Some(sites) = reg.sites_by_system.get_mut(&solar_system_id) else {
@@ -875,7 +890,6 @@ pub fn on_asteroid_mined_in_system(
     if to_trigger.is_empty() {
         return;
     }
-    let sys_handle = ctx.systems.get_or_spawn(solar_system_id);
     for (site_id, wh_c, site_pos) in to_trigger {
         let (trigger_tid, other_tids) =
             crate::services::pve_exploration_sites::sleeper_npc_types_for_class_and_wave(wh_c, 1);

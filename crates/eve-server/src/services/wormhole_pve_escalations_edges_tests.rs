@@ -487,6 +487,12 @@ async fn on_asteroid_mined_noops_and_downtime_preserves_non_wh_and_distant_aster
     // No sites registered -> no-op
     on_asteroid_mined_in_system(&ctx, wh_sys, char_id);
 
+    let _ = ctx
+        .systems
+        .wake_for_gm_command_async(wh_sys, "test_setup")
+        .await
+        .unwrap();
+
     let avengers = spawn_upgraded_avengers_for_ctx(&ctx, wh_sys, 5, DVec3::ZERO, 0).await;
 
     with_pve_exploration_reg(&ctx, |reg| {

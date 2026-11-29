@@ -704,3 +704,270 @@ async fn non_finite_coordinates_and_radius_are_rejected_without_state_change() {
         assert!(!s.rooms_by_dungeon.contains_key(&i64::from(did)));
     });
 }
+
+#[tokio::test]
+async fn gm_dungeon_editor_gm_wakes_cold_systems_fails_closed_and_keeps_cleanup_cold() {
+    use crate::system_actor::{
+        SystemContentProvider, SystemContentSeedContext, SystemLifecycleState, SystemWakeReason,
+    };
+    use eve_db::GmActiveEditorState;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FailEditorWakeProvider(SolarSystemId, Arc<AtomicBool>);
+    impl SystemContentProvider for FailEditorWakeProvider {
+        fn name(&self) -> &'static str {
+            "test_fail_editor_wake"
+        }
+
+        fn seed(&self, sctx: &mut SystemContentSeedContext<'_>) -> Result<(), String> {
+            if sctx.solar_system_id == self.0 && self.1.load(Ordering::Acquire) {
+                return Err("injected dungeon editor wake failure".into());
+            }
+            Ok(())
+        }
+    }
+
+    let sys_id: SolarSystemId = 30_000_142;
+    let empty_kw: HashMap<String, PyRep> = HashMap::new();
+    let (template_ctx, _) = setup_gm_editor_ctx(sys_id, 90_040_900, true);
+    let mut template_ids: Vec<u32> = template_ctx.sde.dungeons.keys().copied().collect();
+    template_ids.sort_unstable();
+    let (did, room_id, oid, valid_type_id, sample_obj) = template_ids
+        .into_iter()
+        .filter_map(|id| template_ctx.sde.dungeons.get(&id))
+        .find_map(|d| {
+            let rooms = resolve_dungeon_rooms_readonly(&template_ctx, d);
+            let r = rooms.first()?;
+            let o = r.objects.first()?;
+            Some((
+                d.dungeon_id as i64,
+                r.room_id,
+                o.object_id,
+                i64::from(o.type_id),
+                o.clone(),
+            ))
+        })
+        .expect("SDE must contain a dungeon room with at least one object");
+
+    // 1. Wake failures fail closed with SystemUnavailable and zero DB mutations.
+    let fail_char_id = 90_040_901;
+    let (ctx_fail, mut sess_fail) = setup_gm_editor_ctx(sys_id, fail_char_id, true);
+    let next_oid_0 = read_dungeon_editor_store(&ctx_fail, |s| s.next_custom_object_id);
+    ctx_fail
+        .systems
+        .register_content_provider(Arc::new(FailEditorWakeProvider(
+            sys_id,
+            Arc::new(AtomicBool::new(true)),
+        )))
+        .expect("register fail wake provider");
+
+    for (method, args) in [
+        ("EditDungeon", vec![PyRep::Integer(did), PyRep::Integer(room_id)]),
+        ("PlayDungeon", vec![PyRep::Integer(did), PyRep::Integer(room_id)]),
+        ("GotoRoom", vec![PyRep::Integer(room_id)]),
+    ] {
+        let err = handle_gm_dungeon_editor_op(&ctx_fail, &mut sess_fail, method, &args, &empty_kw)
+            .await
+            .expect_err("failed GM wake must fail closed");
+        assert_eq!(err.code, "SystemUnavailable", "{method} must fail with SystemUnavailable");
+        assert_eq!(ctx_fail.systems.system_lifecycle_state(sys_id), SystemLifecycleState::Cold);
+        assert!(ctx_fail.systems.get_handle(sys_id).is_none());
+        read_dungeon_editor_store(&ctx_fail, |s| {
+            assert!(!s.rooms_by_dungeon.contains_key(&did));
+            assert!(!s.active_editors.contains_key(&fail_char_id));
+            assert_eq!(s.next_custom_object_id, next_oid_0);
+        });
+    }
+
+    // Materialize metadata and simulate an active editor whose target system is cold/unavailable:
+    // DropIntoDungeonRoom, SetObjectPosition, and SetObjectRadius must fail closed BEFORE
+    // allocating custom objects or mutating object coordinates/radius.
+    let _ = materialize_dungeon_rooms_in_store(&ctx_fail, did);
+    with_dungeon_editor_store(&ctx_fail, |s| {
+        s.active_editors.insert(
+            fail_char_id,
+            GmActiveEditorState {
+                dungeon_id: Some(did),
+                room_id: Some(room_id),
+                godmode: true,
+                selected_object_ids: Vec::new(),
+                spawned_ball_ids: Vec::new(),
+                solar_system_id: Some(sys_id),
+            },
+        );
+    });
+    let orig_obj_count = read_dungeon_editor_store(&ctx_fail, |s| {
+        s.rooms_by_dungeon[&did]
+            .iter()
+            .find(|r| r.room_id == room_id)
+            .unwrap()
+            .objects
+            .len()
+    });
+    let orig_pos = (sample_obj.x, sample_obj.y, sample_obj.z, sample_obj.radius);
+
+    let err_drop = handle_gm_dungeon_editor_op(
+        &ctx_fail,
+        &mut sess_fail,
+        "DropIntoDungeonRoom",
+        &[
+            PyRep::Integer(room_id),
+            PyRep::Integer(valid_type_id),
+            PyRep::Real(100.0),
+            PyRep::Real(200.0),
+            PyRep::Real(300.0),
+        ],
+        &empty_kw,
+    )
+    .await
+    .expect_err("DropIntoDungeonRoom must fail closed when wake fails");
+    assert_eq!(err_drop.code, "SystemUnavailable");
+
+    let err_pos = handle_gm_dungeon_editor_op(
+        &ctx_fail,
+        &mut sess_fail,
+        "SetObjectPosition",
+        &[
+            PyRep::Integer(oid),
+            PyRep::Real(9_999.0),
+            PyRep::Real(8_888.0),
+            PyRep::Real(7_777.0),
+        ],
+        &empty_kw,
+    )
+    .await
+    .expect_err("SetObjectPosition must fail closed when wake fails");
+    assert_eq!(err_pos.code, "SystemUnavailable");
+
+    let err_rad = handle_gm_dungeon_editor_op(
+        &ctx_fail,
+        &mut sess_fail,
+        "SetObjectRadius",
+        &[PyRep::Integer(oid), PyRep::Real(12_345.0)],
+        &empty_kw,
+    )
+    .await
+    .expect_err("SetObjectRadius must fail closed when wake fails");
+    assert_eq!(err_rad.code, "SystemUnavailable");
+
+    assert_eq!(ctx_fail.systems.system_lifecycle_state(sys_id), SystemLifecycleState::Cold);
+    read_dungeon_editor_store(&ctx_fail, |s| {
+        assert_eq!(s.next_custom_object_id, next_oid_0);
+        let r = s
+            .rooms_by_dungeon
+            .get(&did)
+            .and_then(|rs| rs.iter().find(|r| r.room_id == room_id))
+            .expect("room remains in store");
+        assert_eq!(r.objects.len(), orig_obj_count);
+        let obj = r
+            .objects
+            .iter()
+            .find(|o| o.object_id == oid)
+            .expect("object remains in store");
+        assert_eq!((obj.x, obj.y, obj.z, obj.radius), orig_pos);
+    });
+
+    // 2. Each waking GM editor operation wakes a fresh Cold system with GmCommand("gm_dungeon_editor").
+    let wake_cases: [(&str, Vec<PyRep>, bool); 6] = [
+        ("EditDungeon", vec![PyRep::Integer(did), PyRep::Integer(room_id)], false),
+        ("PlayDungeon", vec![PyRep::Integer(did), PyRep::Integer(room_id)], false),
+        ("GotoRoom", vec![PyRep::Integer(room_id)], false),
+        (
+            "DropIntoDungeonRoom",
+            vec![
+                PyRep::Integer(room_id),
+                PyRep::Integer(valid_type_id),
+                PyRep::Real(100.0),
+                PyRep::Real(200.0),
+                PyRep::Real(300.0),
+            ],
+            true,
+        ),
+        (
+            "SetObjectPosition",
+            vec![
+                PyRep::Integer(oid),
+                PyRep::Real(11.0),
+                PyRep::Real(22.0),
+                PyRep::Real(33.0),
+            ],
+            true,
+        ),
+        ("SetObjectRadius", vec![PyRep::Integer(oid), PyRep::Real(750.0)], true),
+    ];
+    for (idx, (method, args, needs_active_editor)) in wake_cases.into_iter().enumerate() {
+        let cid = 90_040_910 + i64::try_from(idx).unwrap();
+        let (ctx_w, mut sess_w) = setup_gm_editor_ctx(sys_id, cid, true);
+        assert_eq!(ctx_w.systems.system_lifecycle_state(sys_id), SystemLifecycleState::Cold);
+        if needs_active_editor {
+            with_dungeon_editor_store(&ctx_w, |s| {
+                s.active_editors.insert(
+                    cid,
+                    GmActiveEditorState {
+                        dungeon_id: Some(did),
+                        room_id: Some(room_id),
+                        godmode: true,
+                        selected_object_ids: Vec::new(),
+                        spawned_ball_ids: Vec::new(),
+                        solar_system_id: Some(sys_id),
+                    },
+                );
+            });
+        }
+        handle_gm_dungeon_editor_op(&ctx_w, &mut sess_w, method, &args, &empty_kw)
+            .await
+            .unwrap_or_else(|e| panic!("{method} failed unexpectedly: {:?}", e));
+        assert!(ctx_w.systems.system_lifecycle_state(sys_id).is_loaded());
+        assert!(ctx_w.systems.get_handle(sys_id).is_some());
+        assert_eq!(
+            ctx_w.systems.last_wake_reason(sys_id),
+            Some(SystemWakeReason::GmCommand("gm_dungeon_editor".to_string())),
+            "{method} must record GmCommand(gm_dungeon_editor) wake reason"
+        );
+    }
+
+    // 3. Cleanup operations on a Cold system never wake it.
+    let clean_cid = 90_040_920;
+    let (ctx_c, mut sess_c) = setup_gm_editor_ctx(sys_id, clean_cid, true);
+    let _ = materialize_dungeon_rooms_in_store(&ctx_c, did);
+    let extra_oid = 9_888_002_i64;
+    with_dungeon_editor_store(&ctx_c, |s| {
+        if let Some(rooms) = s.rooms_by_dungeon.get_mut(&did) {
+            if let Some(r) = rooms.iter_mut().find(|r| r.room_id == room_id) {
+                let mut cloned = sample_obj.clone();
+                cloned.object_id = extra_oid;
+                r.objects.push(cloned);
+            }
+        }
+        s.active_editors.insert(
+            clean_cid,
+            GmActiveEditorState {
+                dungeon_id: Some(did),
+                room_id: Some(room_id),
+                godmode: true,
+                selected_object_ids: vec![oid],
+                spawned_ball_ids: vec![oid, extra_oid],
+                solar_system_id: Some(sys_id),
+            },
+        );
+    });
+    assert_eq!(ctx_c.systems.system_lifecycle_state(sys_id), SystemLifecycleState::Cold);
+
+    for (method, args) in [
+        ("DeleteSelected", vec![PyRep::List(vec![PyRep::Integer(oid)])]),
+        ("DeleteGroupObjects", vec![PyRep::Integer(extra_oid)]),
+        ("DeleteGroup", vec![PyRep::Integer(room_id)]),
+        ("ResetDungeon", vec![PyRep::Integer(did)]),
+        ("Reset", Vec::new()),
+    ] {
+        handle_gm_dungeon_editor_op(&ctx_c, &mut sess_c, method, &args, &empty_kw)
+            .await
+            .unwrap_or_else(|e| panic!("cold {method} failed: {:?}", e));
+        assert_eq!(
+            ctx_c.systems.system_lifecycle_state(sys_id),
+            SystemLifecycleState::Cold,
+            "{method} must keep cold system Cold"
+        );
+        assert!(ctx_c.systems.get_handle(sys_id).is_none());
+    }
+}

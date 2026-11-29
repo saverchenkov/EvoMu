@@ -116,6 +116,12 @@ async fn relay_qualification_capital_detection_arithmos_vs_hyleus_and_roaming_wa
         .is_none());
     }
 
+    let _ = ctx
+        .systems
+        .wake_for_gm_command_async(wh_sys, "test_setup")
+        .await
+        .unwrap();
+
     let subcap_relay = spawn_decloaked_transmission_relay_for_ctx(
         &ctx,
         wh_sys,

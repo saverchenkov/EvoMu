@@ -678,3 +678,136 @@ async fn incursion_update_lp_log_validates_args_and_avoids_spurious_writes() {
 #[cfg(test)]
 #[path = "pve_incursion_sites_extra_unit_tests.rs"]
 mod pve_incursion_sites_extra_unit_tests;
+
+#[tokio::test]
+async fn incursion_mothership_unlock_leaves_cold_hq_system_cold_without_preclaiming_balls() {
+    use crate::system_actor::SystemLifecycleState;
+
+    let ctx = build_test_ctx();
+    let cid = eligible_incursion_constellations(&ctx)[0].0;
+    let (vg_site, cold_ms_sys, ms_boss_id, ms_escort_ids) = with_pve_special_reg(&ctx, |reg| {
+        reg.initialized = true;
+        seed_incursion_for_constellation(&ctx, reg, cid);
+        let inc = reg.incursions.get_mut(&cid).expect("seeded incursion");
+        inc.influence = 0.03;
+        let vg_sys = inc
+            .sites
+            .iter()
+            .find(|s| s.tier == "Vanguard")
+            .unwrap()
+            .solar_system_id;
+        let cold_ms_sys = if inc.hq_solar_system_id != vg_sys {
+            inc.hq_solar_system_id
+        } else {
+            inc.assault_solar_system_ids
+                .iter()
+                .chain(inc.vanguard_solar_system_ids.iter())
+                .copied()
+                .find(|&id| id != vg_sys)
+                .unwrap_or(30_000_144)
+        };
+        inc.hq_solar_system_id = cold_ms_sys;
+        let vg_site_id = inc
+            .sites
+            .iter()
+            .find(|s| s.tier == "Vanguard")
+            .unwrap()
+            .site_id
+            .clone();
+        let (ms_boss_id, ms_escort_ids) = {
+            let ms = inc
+                .sites
+                .iter_mut()
+                .find(|s| s.tier == "Mothership")
+                .expect("Mothership site");
+            ms.solar_system_id = cold_ms_sys;
+            let esc_ids: Vec<i64> = ms.escort_spawns.iter().map(|e| e.npc_ball_id).collect();
+            (ms.boss_npc_ball_id, esc_ids)
+        };
+        let vg = inc
+            .sites
+            .iter_mut()
+            .find(|s| s.site_id == vg_site_id)
+            .expect("Vanguard site");
+        for e in &mut vg.escort_spawns {
+            e.destroyed = true;
+        }
+        vg.boss_destroyed = true;
+        let vg_clone = vg.clone();
+        reg.incursion_site_waves
+            .get_mut(&vg_clone.site_id)
+            .unwrap()
+            .current_wave = 3;
+        (vg_clone, cold_ms_sys, ms_boss_id, ms_escort_ids)
+    });
+    assert_eq!(ms_escort_ids.len(), 9, "Mothership site must seed 9 escorts");
+
+    let fleet_id = 888_i64;
+    let _ship_id = insert_in_space_pilot(
+        &ctx,
+        92_900_001,
+        vg_site.solar_system_id,
+        Some(fleet_id),
+        DVec3::from_array(vg_site.position),
+        0.0,
+    );
+    assert_ne!(cold_ms_sys, vg_site.solar_system_id);
+    let vg_handle = ctx
+        .systems
+        .wake_for_gm_command_async(vg_site.solar_system_id, "test_setup")
+        .await
+        .expect("wake Vanguard system");
+    let _ = vg_handle.remove_ball(vg_site.boss_npc_ball_id).await;
+    assert_eq!(
+        ctx.systems.system_lifecycle_state(cold_ms_sys),
+        SystemLifecycleState::Cold
+    );
+    assert!(ctx.systems.get_handle(cold_ms_sys).is_none());
+
+    let unlock_res = process_incursion_site_completion_and_payout_core(
+        &ctx.systems,
+        &ctx.db,
+        &ctx.sde,
+        Some(92_900_001),
+        Some(fleet_id),
+        vg_site.solar_system_id,
+        &vg_site.site_id,
+        Some(&[92_900_001]),
+    )
+    .await
+    .expect("Vanguard completion unlocks Mothership");
+    assert!(unlock_res.mothership_spawned);
+    assert_eq!(
+        ctx.systems.system_lifecycle_state(cold_ms_sys),
+        SystemLifecycleState::Cold,
+        "unlocking Mothership must leave cold HQ solar system Cold"
+    );
+    assert!(ctx.systems.get_handle(cold_ms_sys).is_none());
+    assert!(
+        !ctx.systems.is_special_site_ball_spawned(cold_ms_sys, ms_boss_id),
+        "mothership boss ball must NOT be pre-claimed while HQ system was Cold"
+    );
+    for &esc_id in &ms_escort_ids {
+        assert!(
+            !ctx.systems.is_special_site_ball_spawned(cold_ms_sys, esc_id),
+            "mothership escort {esc_id} must NOT be pre-claimed while HQ system was Cold"
+        );
+    }
+
+    // Waking the Cold HQ system must materialize Kundalini Manifest boss + all 9 escorts.
+    let ms_handle = ctx
+        .systems
+        .wake_for_gm_command_async(cold_ms_sys, "test_wake_hq")
+        .await
+        .expect("wake cold HQ system");
+    assert!(
+        ms_handle.get_ball_snapshot(ms_boss_id).await.unwrap().is_some(),
+        "Mothership boss ball must hydrate into HQ ballpark on wake"
+    );
+    for &esc_id in &ms_escort_ids {
+        assert!(
+            ms_handle.get_ball_snapshot(esc_id).await.unwrap().is_some(),
+            "Mothership escort ball {esc_id} must hydrate into HQ ballpark on wake"
+        );
+    }
+}
