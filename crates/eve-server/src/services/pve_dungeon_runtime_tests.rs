@@ -2612,6 +2612,35 @@ async fn cold_system_dungeon_runtime_paths_fail_closed_and_materialize_lazily_on
         assert!(!rt.rooms[0].entered);
     });
 
+    let gated_cold_id = spawn_sde_dungeon_runtime_instance(
+        &ctx,
+        char_id,
+        cold_sys,
+        safe_did,
+        "Deadspace",
+        [115_000_000.0, 0.0, 0.0],
+        true,
+    )
+    .await
+    .expect("cold entry-gated spawn succeeds");
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    let gated_room0_pos = read_dungeon_runtime_store(&ctx, |store| {
+        let rt = &store.instances[&gated_cold_id];
+        assert!(rt.entry_gate_ball_id.is_none());
+        assert!(rt.entry_gate_pos.is_some());
+        assert!(rt.rooms[0].gated);
+        assert!(!rt.rooms[0].spawned);
+        rt.rooms[0].position
+    });
+    let gated_warp_err = crate::services::pve_dungeon_runtime_rpc::check_warp_target_blocked_by_gated_dungeon_room(
+        &ctx,
+        cold_sys,
+        glam::DVec3::from_array(gated_room0_pos),
+        None,
+    )
+    .expect_err("cold-spawned entry-gated Room 0 must block direct warp before lazy materialization");
+    assert_eq!(gated_warp_err.code, "WarpBlockedByDeadspacePocket");
+
     // Wake destination system -> lazy arrival / materialization populates Room 0 cleanly.
     let cold_handle = ctx.systems.get_or_spawn(cold_sys);
     on_warp_landed_at_dungeon_pocket_if_present(&ctx, char_id, cold_sys, esc_pos).await;

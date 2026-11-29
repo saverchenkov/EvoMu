@@ -1836,7 +1836,6 @@ fn prepare_materialize_dungeon_room_entities(
     })
 }
 
-/// Leaves `room.entered = false` (`I1`) until `on_dungeon_room_entered` marks pilot arrival.
 fn system_not_loaded_err(sys_id: SolarSystemId) -> BridgeRpcError {
     let msg = format!("Solar system {sys_id} is not loaded");
     BridgeRpcError::with_client_error(
@@ -1846,6 +1845,7 @@ fn system_not_loaded_err(sys_id: SolarSystemId) -> BridgeRpcError {
     )
 }
 
+/// Leaves `room.entered = false` (`I1`) until `on_dungeon_room_entered` marks pilot arrival.
 pub(crate) async fn materialize_dungeon_room_entities(
     ctx: &ServerContext,
     sys_id: SolarSystemId,

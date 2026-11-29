@@ -1823,7 +1823,10 @@ pub fn check_warp_target_blocked_by_gated_dungeon_room(
                 continue;
             }
             for (r_idx, room) in inst.rooms.iter().enumerate() {
-                let is_gated = r_idx > 0 || inst.entry_gate_ball_id.is_some();
+                let is_gated = r_idx > 0
+                    || room.gated
+                    || inst.entry_gate_pos.is_some()
+                    || inst.entry_gate_ball_id.is_some();
                 if !is_gated {
                     continue;
                 }

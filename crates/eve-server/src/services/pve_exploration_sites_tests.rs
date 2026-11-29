@@ -460,6 +460,7 @@ async fn activate_acceleration_gate_read_pure_on_invalid_calls_in_seeded_system(
     let kw = HashMap::new();
 
     // Seed two k-space systems + multi-entry collections so `BTreeMap`/`BTreeSet` round-trips cleanly.
+    let _ = ctx.systems.get_or_spawn(sys_id);
     ensure_system_pve_sites_seeded(&ctx, sys_id).await;
     let sys_id_2 = ctx
         .sde
