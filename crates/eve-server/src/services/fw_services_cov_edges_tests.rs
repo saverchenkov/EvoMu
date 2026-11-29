@@ -145,9 +145,15 @@ async fn fw_battlefield_filtering_kill_lp_guards_and_stat_event_edge_cases() {
     .await
     .unwrap()
     .unwrap();
-    let PyRep::List(list_a) = res_a else { panic!("expected List"); };
+    let PyRep::Dict(dict_a) = res_a else { panic!("expected Dict"); };
+    assert_eq!(dict_a.len(), 1);
+    assert_eq!(dict_a[0].0, PyRep::Integer(i64::from(sys_a)));
+    let PyRep::List(ref list_a) = dict_a[0].1 else { panic!("expected List"); };
     assert_eq!(list_a.len(), 1);
     assert_eq!(kv_field(&list_a[0], "instanceID").and_then(|v| v.as_i64()), Some(id_a));
+    assert!(kv_field(&list_a[0], "dungeonID").and_then(|v| v.as_i64()).is_some_and(|d| d > 0));
+    assert_eq!(kv_field(&list_a[0], "dungeonNameID").and_then(|v| v.as_i64()), Some(0));
+    assert_eq!(kv_field(&list_a[0], "factionID").and_then(|v| v.as_i64()), Some(FACTION_CALDARI));
 
     let mut sess_b = SessionState {
         solar_system_id: Some(sys_b),
@@ -164,9 +170,15 @@ async fn fw_battlefield_filtering_kill_lp_guards_and_stat_event_edge_cases() {
     .await
     .unwrap()
     .unwrap();
-    let PyRep::List(list_b) = res_b else { panic!("expected List"); };
+    let PyRep::Dict(dict_b) = res_b else { panic!("expected Dict"); };
+    assert_eq!(dict_b.len(), 1);
+    assert_eq!(dict_b[0].0, PyRep::Integer(i64::from(sys_b)));
+    let PyRep::List(ref list_b) = dict_b[0].1 else { panic!("expected List"); };
     assert_eq!(list_b.len(), 1);
     assert_eq!(kv_field(&list_b[0], "instanceID").and_then(|v| v.as_i64()), Some(id_b));
+    assert!(kv_field(&list_b[0], "dungeonID").and_then(|v| v.as_i64()).is_some_and(|d| d > 0));
+    assert_eq!(kv_field(&list_b[0], "dungeonNameID").and_then(|v| v.as_i64()), Some(0));
+    assert_eq!(kv_field(&list_b[0], "factionID").and_then(|v| v.as_i64()), Some(FACTION_GALLENTE));
 
     sess_b.solar_system_id = None;
     let res_all = handle(
@@ -180,7 +192,15 @@ async fn fw_battlefield_filtering_kill_lp_guards_and_stat_event_edge_cases() {
     .await
     .unwrap()
     .unwrap();
-    let PyRep::List(list_all) = res_all else { panic!("expected List"); };
+    let PyRep::Dict(dict_all) = res_all else { panic!("expected Dict"); };
+    let list_all: Vec<&PyRep> = dict_all
+        .iter()
+        .filter_map(|(_, v)| match v {
+            PyRep::List(items) => Some(items.iter()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
     assert!(list_all.len() >= 2);
     assert!(!list_all.iter().any(|x| kv_field(x, "instanceID").and_then(|v| v.as_i64()) == Some(id_a_done)));
 

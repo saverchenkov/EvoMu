@@ -499,7 +499,14 @@ async fn test_d6_pve_progress_and_abyssal_restart_durable_across_sqlite_restart(
             .expect("surviving Guristas Watch anomaly row");
         assert_eq!([combat_row[4].as_f64().unwrap(), combat_row[5].as_f64().unwrap(), combat_row[6].as_f64().unwrap()], [30_000_000_000.0, 12_000_000_000.0, -8_000_000_000.0]);
         let anoms_cache = call(&ctx, &mut sess_p1, "dungeonInstanceCacheMgr", "GetCombatAnomalyInstances", &[]).await.expect("GetCombatAnomalyInstances after restart");
-        assert!(!format!("{anoms_cache:?}").contains("2134") && format!("{anoms_cache:?}").contains("1215"));
+        let PyRep::Dict(anoms_by_sys) = &anoms_cache else {
+            panic!("Expected Dict from GetCombatAnomalyInstances, got {anoms_cache:?}");
+        };
+        let Some((_, PyRep::List(anom_items))) = anoms_by_sys.iter().find(|(k, _)| k.as_i64() == Some(i64::from(JITA_SYSTEM_ID))) else {
+            panic!("Expected Jita KeyVal list in GetCombatAnomalyInstances, got {anoms_cache:?}");
+        };
+        assert!(!anom_items.iter().any(|it| it.dict_get("dungeonID").and_then(PyRep::as_i64) == Some(2134)));
+        assert!(anom_items.iter().any(|it| it.dict_get("dungeonID").and_then(PyRep::as_i64) == Some(1215)));
 
         let esc_list = call(&ctx, &mut sess_p1, "dungeonExplorationMgr", "GetMyEscalatingPathDetails", &[]).await.expect("GetMyEscalatingPathDetails");
         let PyRep::Rowset { columns: esc_cols, rows: esc_rows } = &esc_list else { panic!("Expected Rowset, got {esc_list:?}") };

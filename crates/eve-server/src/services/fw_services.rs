@@ -9,7 +9,7 @@ pub use eve_db::{
 };
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// SDE Solar System IDs for the 4 Empire Militia War HQs:
 /// - Mehatoor (30002974) - 24th Imperial Crusade (Amarr)
@@ -1061,6 +1061,26 @@ fn handle_get_all_warzones(_ctx: &ServerContext) -> Option<Result<PyRep, BridgeR
     ])))
 }
 
+fn resolve_battlefield_dungeon_id(sde: &eve_sde::SdeRegistry, faction_id: i64) -> i64 {
+    let fac_u32 = u32::try_from(faction_id).ok();
+    fac_u32
+        .and_then(|fid| {
+            sde.dungeons
+                .values()
+                .filter(|d| d.archetype_id == Some(68) && d.faction_id == Some(fid))
+                .map(|d| i64::from(d.dungeon_id))
+                .min()
+        })
+        .or_else(|| {
+            sde.dungeons
+                .values()
+                .filter(|d| d.archetype_id == Some(68) && d.faction_id.is_none())
+                .map(|d| i64::from(d.dungeon_id))
+                .min()
+        })
+        .unwrap_or(10_485)
+}
+
 pub(crate) fn handle_get_fw_battlefield_instances(
     ctx: &ServerContext,
     session: &SessionState,
@@ -1071,23 +1091,38 @@ pub(crate) fn handle_get_fw_battlefield_instances(
         .and_then(|a| a.as_i64())
         .and_then(|v| u32::try_from(v).ok())
         .or(session.solar_system_id);
-    let instances = read_fw_runtime(ctx, |rt| {
-        rt.battlefield_instances
-            .iter()
-            .filter(|b| !b.completed && sys_id.map(|s| b.solar_system_id == s).unwrap_or(true))
-            .map(|b| {
-                PyRep::keyval([
+    let by_sys: BTreeMap<i64, Vec<PyRep>> = read_fw_runtime(ctx, |rt| {
+        let mut grouped: BTreeMap<i64, Vec<PyRep>> = BTreeMap::new();
+        for b in &rt.battlefield_instances {
+            if b.completed
+                || b.solar_system_id == 0
+                || !sys_id.map(|s| b.solar_system_id == s).unwrap_or(true)
+            {
+                continue;
+            }
+            let faction_id = if b.faction_id > 0 { b.faction_id } else { 500_001 };
+            let dungeon_id = resolve_battlefield_dungeon_id(&ctx.sde, faction_id);
+            grouped
+                .entry(i64::from(b.solar_system_id))
+                .or_default()
+                .push(PyRep::keyval([
                     ("instanceID", PyRep::Integer(b.instance_id)),
                     ("solarSystemID", PyRep::Integer(i64::from(b.solar_system_id))),
-                    ("factionID", PyRep::Integer(b.faction_id)),
+                    ("dungeonID", PyRep::Integer(dungeon_id)),
+                    ("dungeonNameID", PyRep::Integer(0)),
+                    ("factionID", PyRep::Integer(faction_id)),
                     ("name", PyRep::String(b.name.clone())),
                     ("captureProgress", PyRep::Real(b.capture_progress)),
                     ("completed", PyRep::Bool(b.completed)),
-                ])
-            })
-            .collect::<Vec<PyRep>>()
+                ]));
+        }
+        grouped
     });
-    Some(Ok(PyRep::List(instances)))
+    let out = by_sys
+        .into_iter()
+        .map(|(sid, list)| (PyRep::Integer(sid), PyRep::List(list)))
+        .collect();
+    Some(Ok(PyRep::Dict(out)))
 }
 
 use crate::router::rpc_registry::{rpc_entry, RpcBoxFuture, RpcDispatchHandler, RpcEntry};

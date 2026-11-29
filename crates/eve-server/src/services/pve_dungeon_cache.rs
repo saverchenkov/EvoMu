@@ -3,9 +3,9 @@
 //! The V24 client (`evedungeons/client/anomalyTracker.pyj`) calls
 //! `sm.RemoteSvc('dungeonInstanceCacheMgr').GetCombatAnomalyInstances()` /
 //! `GetOreAnomalyInstances()` / `GetIceBeltInstances()` and the agency/map signature providers call
-//! `GetSignatureInstances()`. The tracker unpacks the reply as
-//! `{solar_system_id: {dungeon_id: [instance_id, ...]}}` and filters each dungeon by its own
-//! `dungeons.fsdbinary` archetype, so every dungeon ID returned here is a real SDE dungeon ID.
+//! `GetSignatureInstances()`. Each anomaly/ice/FW endpoint returns
+//! `{solar_system_id: [KeyVal(dungeonID, instanceID, solarSystemID, factionID), ...]}` and
+//! `GetSignatureInstances()` returns `{solar_system_id: signature_count}`.
 //!
 //! Instances come from the live per-system state, never from a fixed list:
 //! * combat anomalies / combat-data-relic-ghost-sleeper signatures: the PvE exploration registry
@@ -160,18 +160,47 @@ pub fn registry_instance_id(site_id: &str) -> i64 {
     (h & 0x001f_ffff_ffff_ffff) as i64
 }
 
-fn instances_reply(sys_id: SolarSystemId, by_dungeon: BTreeMap<u32, Vec<i64>>) -> PyRep {
-    let inner: Vec<(PyRep, PyRep)> = by_dungeon
-        .into_iter()
-        .map(|(did, mut ids)| {
-            ids.sort_unstable();
-            (
-                PyRep::Integer(did as i64),
-                PyRep::List(ids.into_iter().map(PyRep::Integer).collect()),
-            )
-        })
-        .collect();
-    PyRep::Dict(vec![(PyRep::Integer(sys_id as i64), PyRep::Dict(inner))])
+fn resolve_dungeon_faction_id(sde: &SdeRegistry, dungeon_id: u32) -> i64 {
+    if let Some(fid) = sde.dungeons.get(&dungeon_id).and_then(|d| d.faction_id) {
+        return i64::from(fid);
+    }
+    match dungeon_id {
+        2894 | 2900 | 2908 | 2911 | 9892 | 9909 => 500_002,
+        2774 | 2789 | 2799 | 2805 | 9578 | 9736 => 500_003,
+        2868 | 2879 | 2893 | 2903 | 9893 | 9911 => 500_004,
+        10485 => 500_011,
+        _ => 500_001,
+    }
+}
+
+fn dungeon_instance_keyval(
+    sys_id: SolarSystemId,
+    did: u32,
+    iid: i64,
+    faction_id: i64,
+) -> PyRep {
+    PyRep::keyval([
+        ("dungeonID", PyRep::Integer(i64::from(did))),
+        ("instanceID", PyRep::Integer(iid)),
+        ("solarSystemID", PyRep::Integer(i64::from(sys_id))),
+        ("factionID", PyRep::Integer(faction_id)),
+    ])
+}
+
+fn instances_reply(
+    sde: &SdeRegistry,
+    sys_id: SolarSystemId,
+    by_dungeon: BTreeMap<u32, Vec<i64>>,
+) -> PyRep {
+    let mut list = Vec::new();
+    for (did, mut ids) in by_dungeon {
+        ids.sort_unstable();
+        let faction_id = resolve_dungeon_faction_id(sde, did);
+        for iid in ids {
+            list.push(dungeon_instance_keyval(sys_id, did, iid, faction_id));
+        }
+    }
+    PyRep::Dict(vec![(PyRep::Integer(i64::from(sys_id)), PyRep::List(list))])
 }
 
 const SHATTERED_DEBRIS_DUNGEON_ID: u32 = 3790;
@@ -1612,7 +1641,7 @@ pub async fn handle(
     match method {
         "GetCombatAnomalyInstances" => {
             let by_dungeon = combat_anomaly_instances_readonly(ctx, sys_id, true);
-            Some(Ok(instances_reply(sys_id, by_dungeon)))
+            Some(Ok(instances_reply(&ctx.sde, sys_id, by_dungeon)))
         }
         "GetCombatAnomaliesCount" => {
             let instances = combat_anomaly_instances_readonly(ctx, sys_id, false);
@@ -1624,7 +1653,7 @@ pub async fn handle(
         }
         "GetOreAnomalyInstances" => {
             let by_dungeon = ore_anomaly_instances_readonly(ctx, sys_id);
-            Some(Ok(instances_reply(sys_id, by_dungeon)))
+            Some(Ok(instances_reply(&ctx.sde, sys_id, by_dungeon)))
         }
         "GetOreAnomaliesCount" => {
             let instances = ore_anomaly_instances_readonly(ctx, sys_id);
@@ -1657,7 +1686,7 @@ pub async fn handle(
         }
         "GetIceBeltInstances" => {
             let by_dungeon = ice_belt_instances_readonly(ctx, sys_id);
-            Some(Ok(instances_reply(sys_id, by_dungeon)))
+            Some(Ok(instances_reply(&ctx.sde, sys_id, by_dungeon)))
         }
         "GetIceBeltsCount" => {
             let instances = ice_belt_instances_readonly(ctx, sys_id);
@@ -1700,8 +1729,8 @@ pub async fn handle(
             if session.station_id.is_none() && session.structure_id.is_none() {
                 crate::services::fw_gameplay::ensure_warzone_sites_spawned(ctx, sys_id).await;
             }
-            let by_dng: BTreeMap<u32, Vec<i64>> = ctx.db.with_snapshot(|snap| {
-                let mut out: BTreeMap<u32, Vec<i64>> = BTreeMap::new();
+            let mut entries: Vec<(u32, i64, i64)> = ctx.db.with_snapshot(|snap| {
+                let mut out: Vec<(u32, i64, i64)> = Vec::new();
                 for (&cid, (csys, tier, fac, _, completed)) in &snap.fw_runtime.fw_complexes {
                     if *csys == sys_id && !*completed {
                         let arch_id: u32 = match tier.as_str() {
@@ -1722,7 +1751,12 @@ pub async fn handle(
                             .map(|d| d.dungeon_id)
                             .min()
                             .unwrap_or(arch_id);
-                        out.entry(did).or_default().push(cid);
+                        let faction_id = if *fac > 0 {
+                            *fac
+                        } else {
+                            resolve_dungeon_faction_id(&ctx.sde, did)
+                        };
+                        out.push((did, cid, faction_id));
                     }
                 }
                 for bf in &snap.fw_runtime.battlefield_instances {
@@ -1747,7 +1781,12 @@ pub async fn handle(
                                     .min()
                             });
                         if let Some(did) = bf_did {
-                            out.entry(did).or_default().push(bf.instance_id);
+                            let faction_id = if bf.faction_id > 0 {
+                                bf.faction_id
+                            } else {
+                                resolve_dungeon_faction_id(&ctx.sde, did)
+                            };
+                            out.push((did, bf.instance_id, faction_id));
                         }
                     }
                 }
@@ -1760,14 +1799,25 @@ pub async fn handle(
                                 .get(&did)
                                 .is_some_and(|d| matches!(d.archetype_id, Some(32..=36 | 67 | 68)))
                             {
-                                out.entry(did).or_default().push(iid);
+                                let faction_id = resolve_dungeon_faction_id(&ctx.sde, did);
+                                out.push((did, iid, faction_id));
                             }
                         }
                     }
                 }
                 out
             });
-            Some(Ok(instances_reply(sys_id, by_dng)))
+            entries.sort_unstable();
+            let list = entries
+                .into_iter()
+                .map(|(did, iid, faction_id)| {
+                    dungeon_instance_keyval(sys_id, did, iid, faction_id)
+                })
+                .collect();
+            Some(Ok(PyRep::Dict(vec![(
+                PyRep::Integer(i64::from(sys_id)),
+                PyRep::List(list),
+            )])))
         }
         "GetHomefrontSiteInstances" => {
             Some(crate::services::pve_homefront_sites::handle_get_homefront_site_instances(
@@ -1791,7 +1841,11 @@ pub async fn handle(
                     }
                 }
             });
-            Some(Ok(instances_reply(sys_id, out)))
+            let count: usize = out.values().map(Vec::len).sum();
+            Some(Ok(PyRep::Dict(vec![(
+                PyRep::Integer(i64::from(sys_id)),
+                PyRep::Integer(count as i64),
+            )])))
         }
     }
 }

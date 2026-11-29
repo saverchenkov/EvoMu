@@ -97,7 +97,7 @@ async fn in_space(ctx: &ServerContext, session_id: u64, sys: u32, ship_id: i64) 
 }
 
 /// Calls a `dungeonInstanceCacheMgr` method with no arguments (as the client does) and unpacks the
-/// `{solarSystemID: {dungeonID: [instanceID]}}` reply.
+/// `{solarSystemID: [KeyVal(dungeonID, instanceID, solarSystemID, factionID), ...]}` reply.
 async fn instances(
     ctx: &ServerContext,
     sess: &mut SessionState,
@@ -113,20 +113,56 @@ async fn instances(
     let mut out = BTreeMap::new();
     for (k, v) in outer {
         let sys = k.as_i64().expect("solarSystemID key") as u32;
-        let PyRep::Dict(inner) = v else {
-            panic!("{method}: per-system value must be a dict keyed by dungeonID");
+        let PyRep::List(items) = v else {
+            panic!("{method}: per-system value must be a list of KeyVals, got {v:?}");
         };
-        let mut per = BTreeMap::new();
-        for (dk, dv) in inner {
-            let did = dk.as_i64().expect("dungeonID key") as u32;
-            let PyRep::List(ids) = dv else {
-                panic!("{method}: instance list expected");
-            };
-            let set: BTreeSet<i64> = ids.iter().map(|i| i.as_i64().expect("instanceID")).collect();
-            assert_eq!(set.len(), ids.len(), "{method}: duplicate instance IDs");
-            per.insert(did, set);
+        let mut per: BTreeMap<u32, BTreeSet<i64>> = BTreeMap::new();
+        for item in items {
+            let did = item
+                .dict_get("dungeonID")
+                .and_then(PyRep::as_i64)
+                .expect("dungeonID") as u32;
+            let iid = item
+                .dict_get("instanceID")
+                .and_then(PyRep::as_i64)
+                .expect("instanceID");
+            assert_eq!(
+                item.dict_get("solarSystemID").and_then(PyRep::as_i64),
+                Some(i64::from(sys)),
+                "{method}: solarSystemID mismatch"
+            );
+            assert!(
+                item.dict_get("factionID")
+                    .and_then(PyRep::as_i64)
+                    .is_some_and(|f| f > 0),
+                "{method}: missing factionID"
+            );
+            assert!(
+                per.entry(did).or_default().insert(iid),
+                "{method}: duplicate instance ID {iid} for dungeon {did}"
+            );
         }
         out.insert(sys, per);
+    }
+    out
+}
+
+async fn signature_count(
+    ctx: &ServerContext,
+    sess: &mut SessionState,
+) -> BTreeMap<u32, i64> {
+    let rep = ctx
+        .dispatch_rpc(sess, "dungeonInstanceCacheMgr", None, "GetSignatureInstances", &[], &HashMap::new(), None)
+        .await
+        .unwrap_or_else(|e| panic!("GetSignatureInstances: {e:?}"));
+    let PyRep::Dict(outer) = rep else {
+        panic!("GetSignatureInstances must return a dict keyed by solarSystemID, got {rep:?}");
+    };
+    let mut out = BTreeMap::new();
+    for (k, v) in outer {
+        let sys = k.as_i64().expect("solarSystemID key") as u32;
+        let cnt = v.as_i64().expect("signature count integer");
+        out.insert(sys, cnt);
     }
     out
 }
@@ -289,7 +325,7 @@ async fn test_dungeon_instance_cache_returns_current_per_system_instances() {
     assert!(!ore_after[&HEK].get(&ore_did).is_some_and(|ids| ids.contains(&ore_iid)));
 
     // --- Signatures: probe-only exploration sites plus SDE-seeded ore/gas signatures.
-    let sigs = instances(&ctx, &mut hek, "GetSignatureInstances").await;
+    let sigs = signature_count(&ctx, &mut hek).await;
     assert_eq!(sigs.keys().copied().collect::<Vec<_>>(), vec![HEK]);
     let mut expected_sigs = expected_registry(&ctx, HEK, true);
     assert!(!expected_sigs.is_empty(), "Hek has probe-only exploration signatures");
@@ -301,14 +337,15 @@ async fn test_dungeon_instance_cache_returns_current_per_system_instances() {
             }
         }
     });
-    assert_eq!(sigs[&HEK], expected_sigs);
     assert!(
-        sigs[&HEK].keys().any(|d| archetype(&ctx, *d) == Some(81)),
-        "hidden ore signature (SDE archetype 81) is listed with the exploration signatures"
+        expected_sigs.keys().any(|d| archetype(&ctx, *d) == Some(81)),
+        "hidden ore signature (SDE archetype 81) is seeded in Hek"
     );
-    for did in sigs[&HEK].keys() {
+    for did in expected_sigs.keys() {
         assert!(ctx.sde.dungeons.contains_key(did));
     }
+    let expected_sig_count: i64 = expected_sigs.values().map(|s| s.len() as i64).sum();
+    assert_eq!(sigs[&HEK], expected_sig_count);
 
     // --- Ice belts: non-designated systems expose zero placeholder belts; designated ice systems
     // seed one asteroid-backed regional archetype-28 dungeon whose every ice type matches its band.

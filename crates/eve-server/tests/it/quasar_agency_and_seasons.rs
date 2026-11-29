@@ -481,8 +481,10 @@ async fn test_ui_agency_photo_mode_and_info_panels() {
         panic!("expected Dict from GetCombatAnomalyInstances");
     };
     assert!(
-        combat_dict.iter().any(|(k, _)| k.as_i64() == Some(JITA as i64)),
-        "GetCombatAnomalyInstances must include Jita"
+        combat_dict
+            .iter()
+            .any(|(k, v)| k.as_i64() == Some(JITA as i64) && matches!(v, PyRep::List(_))),
+        "GetCombatAnomalyInstances must include Jita KeyVal list"
     );
     for method in [
         "GetOreAnomalyInstances",
@@ -494,7 +496,20 @@ async fn test_ui_agency_photo_mode_and_info_panels() {
         let res = rpc(&ctx, &mut sess, "dungeonInstanceCacheMgr", method, &[])
             .await
             .unwrap_or_else(|e| panic!("dungeonInstanceCacheMgr.{method} failed: {e:?}"));
-        assert!(matches!(res, PyRep::Dict(_)));
+        let PyRep::Dict(ref entries) = res else {
+            panic!("expected Dict from {method}, got {res:?}");
+        };
+        if method == "GetSignatureInstances" {
+            assert!(
+                entries.iter().any(|(k, v)| k.as_i64() == Some(JITA as i64) && matches!(v, PyRep::Integer(_))),
+                "GetSignatureInstances must map Jita to integer count"
+            );
+        } else {
+            assert!(
+                entries.iter().any(|(k, v)| k.as_i64() == Some(JITA as i64) && matches!(v, PyRep::List(_))),
+                "{method} must map Jita to KeyVal list"
+            );
+        }
     }
     let agency_content = rpc(&ctx, &mut sess, "custom_agency_provider", "get_content_data", &[])
         .await

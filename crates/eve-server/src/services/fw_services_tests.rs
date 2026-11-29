@@ -178,7 +178,23 @@ async fn fw_services_helpers_and_rpc_mutations() {
     .await
     .unwrap()
     .unwrap();
-    assert!(!bfs.as_list().unwrap().is_empty());
+    let PyRep::Dict(bf_by_sys) = bfs else {
+        panic!("expected Dict from GetFactionWarfareBattlefieldInstances");
+    };
+    let (_, PyRep::List(sys_bfs)) = bf_by_sys
+        .iter()
+        .find(|(k, _)| k.as_i64() == Some(i64::from(wz_sys_id)))
+        .expect("wz_sys_id battlefield entry")
+    else {
+        panic!("expected List of battlefield KeyVals");
+    };
+    assert!(!sys_bfs.is_empty());
+    assert!(sys_bfs.iter().any(|kv| {
+        kv.dict_get("instanceID") == Some(&PyRep::Integer(bf_id))
+            && kv.dict_get("dungeonID").is_some()
+            && kv.dict_get("dungeonNameID") == Some(&PyRep::Integer(0))
+            && kv.dict_get("factionID") == Some(&PyRep::Integer(FACTION_CALDARI))
+    }));
 
     // Capsule kill pays 0 LP
     assert_eq!(award_fw_kill_lp_split(&ctx, &[90_000_001], 90_000_002, wz_sys_id, 670, 50_000_000.0), 0);

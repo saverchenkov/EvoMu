@@ -671,7 +671,7 @@ async fn rpc_handlers_triglavian_signatures_and_drifter_hive_progression() {
     let (ctx, mut session, _, _) = make_ctx_and_pilot(hive_sys, true);
     let kw = HashMap::new();
 
-    // GetSignatureInstances in Drifter wormhole returns hive dungeon dict
+    // GetSignatureInstances in Drifter wormhole returns canonical {sys_id: 1}
     let sig_res = handle_pve_special_sites(
         &ctx,
         &mut session,
@@ -683,7 +683,10 @@ async fn rpc_handlers_triglavian_signatures_and_drifter_hive_progression() {
     .await
     .expect("handled in drifter sys")
     .expect("ok sigs");
-    assert!(matches!(sig_res, PyRep::Dict(_)));
+    assert_eq!(
+        sig_res,
+        PyRep::Dict(vec![(PyRep::Integer(i64::from(hive_sys)), PyRep::Integer(1))])
+    );
 
     // GetTriglavianSiteInstances invalid arg errors
     let bad_arg = handle_pve_special_sites(

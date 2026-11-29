@@ -120,29 +120,7 @@ fn normalize_map_paperdoll_peacetreaty_petitioner_planet_pos_raffle_reprocess_sc
 }
 
 #[test]
-fn issue_776_reprocess_list_and_fw_battlefield_compat() {
-    // #955: dungeonInstanceCacheMgr.GetFactionWarfareBattlefieldInstances converts List -> Dict by solarSystemID
-    let fw_bf = normalize_macho_rpc_reply(
-        "dungeonInstanceCacheMgr",
-        "GetFactionWarfareBattlefieldInstances",
-        Ok(PyRep::List(vec![PyRep::keyval([
-            ("instanceID", PyRep::Integer(7001)),
-            ("solarSystemID", PyRep::Integer(30_002_537)),
-            ("factionID", PyRep::Integer(500_003)),
-        ])])),
-    )
-    .expect("normalize GetFactionWarfareBattlefieldInstances");
-    let PyRep::Dict(bf_entries) = fw_bf else {
-        panic!("expected Dict from GetFactionWarfareBattlefieldInstances");
-    };
-    assert_eq!(bf_entries.len(), 1);
-    assert_eq!(bf_entries[0].0, PyRep::Integer(30_002_537));
-    let PyRep::List(ref sys_bfs) = bf_entries[0].1 else {
-        panic!("expected List of battlefield KeyVals");
-    };
-    assert_eq!(sys_bfs[0].dict_get("dungeonID"), Some(&PyRep::Integer(10_485)));
-    assert_eq!(sys_bfs[0].dict_get("dungeonNameID"), Some(&PyRep::Integer(0)));
-
+fn issue_776_reprocess_list_and_destiny_passthrough() {
     // (#1188: DoDestinyUpdate filter for OnDroneActivityChange removed; server emits notify only).
     let destiny_norm = normalize_macho_notification(
         "DoDestinyUpdate",
@@ -451,132 +429,6 @@ fn wrapped_named_user_error_body_emits_unmacho_destination_for_moniker_retry() {
         panic!("expected UserError args tuple");
     };
     assert_eq!(u_args[0].as_str(), Some("UnMachoDestination"));
-}
-
-#[test]
-fn signature_instances_normalize_nested_dungeon_map_to_system_counts() {
-    let input = PyRep::Dict(vec![
-        (
-            PyRep::Integer(30_000_142),
-            PyRep::Dict(vec![
-                (
-                    PyRep::Integer(100),
-                    PyRep::List(vec![PyRep::Integer(1), PyRep::Integer(2)]),
-                ),
-                (PyRep::Integer(101), PyRep::List(vec![PyRep::Integer(3)])),
-            ]),
-        ),
-        (PyRep::Integer(30_002_187), PyRep::Dict(Vec::new())),
-    ]);
-    let res = normalize_macho_rpc_reply(
-        "dungeonInstanceCacheMgr",
-        "GetSignatureInstances",
-        Ok(input),
-    )
-    .unwrap();
-    let PyRep::Dict(entries) = res else {
-        panic!("expected Dict");
-    };
-    let by_sys: HashMap<i64, i64> = entries
-        .into_iter()
-        .filter_map(|(k, v)| Some((k.as_i64()?, v.as_i64()?)))
-        .collect();
-    assert_eq!(by_sys.get(&30_000_142), Some(&3));
-    assert_eq!(by_sys.get(&30_002_187), Some(&0));
-
-    // #806: GetIceBeltInstances / GetCombatAnomalyInstances / GetOreAnomalyInstances /
-    // GetFactionWarfareInstances must normalize `{sys_id: {did: [iid, ...]}}` into
-    // `{sys_id: [KeyVal(dungeonID=..., instanceID=..., solarSystemID=..., factionID=...), ...]}`.
-    for method in [
-        "GetIceBeltInstances",
-        "GetCombatAnomalyInstances",
-        "GetOreAnomalyInstances",
-        "GetFactionWarfareInstances",
-    ] {
-        let raw = PyRep::Dict(vec![(
-            PyRep::Integer(30_000_142),
-            PyRep::Dict(vec![(
-                PyRep::Integer(2868),
-                PyRep::List(vec![PyRep::Integer(9001), PyRep::Integer(9002)]),
-            )]),
-        )]);
-        let norm =
-            normalize_macho_rpc_reply("dungeonInstanceCacheMgr", method, Ok(raw)).unwrap();
-        let PyRep::Dict(sys_entries) = norm else {
-            panic!("expected Dict from {method}");
-        };
-        assert_eq!(sys_entries[0].0, PyRep::Integer(30_000_142));
-        let (_, PyRep::List(dng_list)) = &sys_entries[0] else {
-            panic!("expected List of KeyVals per solarSystemID from {method}");
-        };
-        assert_eq!(dng_list.len(), 2);
-        assert_eq!(
-            dng_list[0].dict_get("dungeonID"),
-            Some(&PyRep::Integer(2868))
-        );
-        assert_eq!(
-            dng_list[0].dict_get("instanceID"),
-            Some(&PyRep::Integer(9001))
-        );
-        assert_eq!(
-            dng_list[0].dict_get("solarSystemID"),
-            Some(&PyRep::Integer(30_000_142))
-        );
-        assert_eq!(
-            dng_list[0].dict_get("factionID"),
-            Some(&PyRep::Integer(500_004))
-        );
-    }
-
-    // Verify every FW faction_id mapping arm in GetFactionWarfareInstances normalization.
-    for &(did, expected_fac) in &[
-        (2894_i64, 500_002_i64),
-        (2900, 500_002),
-        (2908, 500_002),
-        (2911, 500_002),
-        (9892, 500_002),
-        (9909, 500_002),
-        (2774, 500_003),
-        (2789, 500_003),
-        (2799, 500_003),
-        (2805, 500_003),
-        (9578, 500_003),
-        (9736, 500_003),
-        (2868, 500_004),
-        (2879, 500_004),
-        (2893, 500_004),
-        (2903, 500_004),
-        (9893, 500_004),
-        (9911, 500_004),
-        (10485, 500_011),
-        (2869, 500_001),
-        (100, 500_001),
-    ] {
-        let raw = PyRep::Dict(vec![(
-            PyRep::Integer(30_002_813),
-            PyRep::Dict(vec![(
-                PyRep::Integer(did),
-                PyRep::List(vec![PyRep::Integer(1)]),
-            )]),
-        )]);
-        let norm = normalize_macho_rpc_reply(
-            "dungeonInstanceCacheMgr",
-            "GetFactionWarfareInstances",
-            Ok(raw),
-        )
-        .unwrap();
-        let PyRep::Dict(entries) = norm else {
-            panic!("expected Dict");
-        };
-        let (_, PyRep::List(items)) = &entries[0] else {
-            panic!("expected List");
-        };
-        assert_eq!(
-            items[0].dict_get("factionID"),
-            Some(&PyRep::Integer(expected_fac)),
-            "did {did} must map to faction {expected_fac}"
-        );
-    }
 }
 
 #[test]
@@ -1795,4 +1647,244 @@ async fn arch_933_t7ja_agent_do_action_and_get_offer_direct_equals_wire() {
     assert_eq!(spec_d, spec_w, "DoAction(17) special dialogue direct must equal wire");
     assert_canonical_v24(&spec_d, "DoAction(17)");
     assert_eq!(agent_action_info(&spec_d).dict_get("locateRejected"), Some(&PyRep::Bool(true)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn arch_933_t7jc_dungeon_instance_cache_emits_native_v24_without_compat() {
+    use eve_db::durable_domain_types::PersistedBattlefieldRecord;
+    use eve_db::{FwSystemOccupationRecord, VirtualServerClock};
+    use eve_machonet::service_roles;
+
+    let jita_sys = 30_000_142_u32;
+    let ice_sys = 30_000_180_u32;
+    let fw_sys = 30_002_537_u32;
+    let drifter_sys = 31_000_001_u32;
+    let char_id = 90_000_001_i64;
+    let corp_id = 98_000_001_i64;
+    let now_unix = 1_800_000_000_u64;
+
+    let setup_world = || -> (ServerContext, SessionState) {
+        let ctx = test_ctx();
+        ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(now_unix)));
+        ctx.db.with_mut_snapshot(|snap| {
+            if let Some(ch) = snap.characters.get_mut(&char_id) {
+                ch.corporation_id = corp_id;
+                ch.station_id = Some(60_003_760);
+                ch.structure_id = None;
+                ch.solar_system_id = jita_sys;
+            }
+            snap.fw_system_occupations.insert(
+                fw_sys,
+                FwSystemOccupationRecord {
+                    solar_system_id: fw_sys,
+                    owner_faction_id: 500_003,
+                    occupier_faction_id: 500_003,
+                    victory_points: 100,
+                    victory_points_threshold: 3_000,
+                },
+            );
+            snap.fw_runtime.fw_complexes.insert(
+                9_330_701,
+                (fw_sys, "Novice".into(), 500_003, 0.0, false),
+            );
+            snap.fw_runtime.fw_complexes.insert(
+                9_330_702,
+                (fw_sys, "Small".into(), 500_002, 0.0, false),
+            );
+            snap.fw_runtime.battlefield_instances.push(PersistedBattlefieldRecord {
+                instance_id: 9_330_801,
+                solar_system_id: fw_sys,
+                faction_id: 500_003,
+                name: "Amarr Battlefield".into(),
+                capture_progress: 0.25,
+                completed: false,
+            });
+            snap.fw_runtime.battlefield_instances.push(PersistedBattlefieldRecord {
+                instance_id: 9_330_802,
+                solar_system_id: fw_sys,
+                faction_id: 500_003,
+                name: "Completed Battlefield".into(),
+                capture_progress: 1.0,
+                completed: true,
+            });
+            snap.fw_runtime.battlefield_instances.push(PersistedBattlefieldRecord {
+                instance_id: 9_330_803,
+                solar_system_id: 0,
+                faction_id: 500_003,
+                name: "Invalid Zero System".into(),
+                capture_progress: 0.0,
+                completed: false,
+            });
+        });
+        let mut sess = SessionState::new(77_934);
+        sess.user_id = Some(1);
+        sess.character_id = Some(char_id);
+        sess.corporation_id = Some(corp_id);
+        sess.solar_system_id = Some(jita_sys);
+        sess.station_id = Some(60_003_760);
+        sess.role = service_roles::ROLE_PLAYER;
+        (ctx, sess)
+    };
+
+    let (ctx_d, mut sess_d) = setup_world();
+    let (ctx_w, mut sess_w) = setup_world();
+    crate::services::pve_exploration::ensure_system_pve_sites_seeded(&ctx_d, jita_sys).await;
+    crate::services::pve_exploration::ensure_system_pve_sites_seeded(&ctx_w, jita_sys).await;
+    let kw = HashMap::new();
+
+    let assert_instance_keyvals = |rep: &PyRep, expected_sys: u32, method: &str| -> Vec<PyRep> {
+        let PyRep::Dict(entries) = rep else {
+            panic!("{method}: expected Dict, got {rep:?}");
+        };
+        assert_eq!(entries.len(), 1, "{method}: expected single system entry");
+        assert_eq!(entries[0].0, PyRep::Integer(i64::from(expected_sys)));
+        let PyRep::List(ref items) = entries[0].1 else {
+            panic!("{method}: expected List of KeyVals, got {:?}", entries[0].1);
+        };
+        assert!(!items.is_empty(), "{method}: expected non-empty instances");
+        for item in items {
+            assert!(matches!(item, PyRep::KeyVal(_)), "{method}: expected KeyVal");
+            assert!(item.dict_get("dungeonID").and_then(PyRep::as_i64).is_some_and(|v| v > 0));
+            assert!(item.dict_get("instanceID").and_then(PyRep::as_i64).is_some_and(|v| v > 0));
+            assert_eq!(
+                item.dict_get("solarSystemID").and_then(PyRep::as_i64),
+                Some(i64::from(expected_sys))
+            );
+            assert!(item.dict_get("factionID").and_then(PyRep::as_i64).is_some_and(|v| v > 0));
+        }
+        items.clone()
+    };
+
+    // 1. Combat anomalies + Signatures in Jita: direct == wire
+    let combat_d = ctx_d
+        .dispatch_rpc(&mut sess_d, "dungeonInstanceCacheMgr", None, "GetCombatAnomalyInstances", &[], &kw, None)
+        .await
+        .expect("direct GetCombatAnomalyInstances");
+    let combat_w = ctx_w
+        .dispatch_rpc(&mut sess_w, "dungeonInstanceCacheMgr", None, "GetCombatAnomalyInstances", &[], &kw, Some("machoNet:26000"))
+        .await
+        .expect("wire GetCombatAnomalyInstances");
+    assert_eq!(combat_d, combat_w);
+    let _ = assert_instance_keyvals(&combat_d, jita_sys, "GetCombatAnomalyInstances");
+
+    let sig_d = ctx_d
+        .dispatch_rpc(&mut sess_d, "dungeonInstanceCacheMgr", None, "GetSignatureInstances", &[], &kw, None)
+        .await
+        .expect("direct GetSignatureInstances");
+    let sig_w = ctx_w
+        .dispatch_rpc(&mut sess_w, "dungeonInstanceCacheMgr", None, "GetSignatureInstances", &[], &kw, Some("machoNet:26000"))
+        .await
+        .expect("wire GetSignatureInstances");
+    assert_eq!(sig_d, sig_w);
+    let PyRep::Dict(ref sig_entries) = sig_d else {
+        panic!("GetSignatureInstances must return Dict");
+    };
+    assert_eq!(sig_entries.len(), 1);
+    assert_eq!(sig_entries[0].0, PyRep::Integer(i64::from(jita_sys)));
+    assert!(sig_entries[0].1.as_i64().is_some_and(|c| c > 0));
+
+    // 2. Ore anomalies + Ice belts in designated ice system (Osmon): direct == wire
+    sess_d.solar_system_id = Some(ice_sys);
+    sess_w.solar_system_id = Some(ice_sys);
+    for method in ["GetOreAnomalyInstances", "GetIceBeltInstances"] {
+        let d = ctx_d
+            .dispatch_rpc(&mut sess_d, "dungeonInstanceCacheMgr", None, method, &[], &kw, None)
+            .await
+            .unwrap_or_else(|e| panic!("direct {method}: {e:?}"));
+        let w = ctx_w
+            .dispatch_rpc(&mut sess_w, "dungeonInstanceCacheMgr", None, method, &[], &kw, Some("machoNet:26000"))
+            .await
+            .unwrap_or_else(|e| panic!("wire {method}: {e:?}"));
+        assert_eq!(d, w, "{method} direct must equal wire");
+        let _ = assert_instance_keyvals(&d, ice_sys, method);
+    }
+
+    // 3. Faction Warfare instances & Battlefields: direct == wire, explicit faction preserved, completed/zero skipped
+    sess_d.solar_system_id = Some(fw_sys);
+    sess_w.solar_system_id = Some(fw_sys);
+    let fw_d = ctx_d
+        .dispatch_rpc(&mut sess_d, "dungeonInstanceCacheMgr", None, "GetFactionWarfareInstances", &[], &kw, None)
+        .await
+        .expect("direct GetFactionWarfareInstances");
+    let fw_w = ctx_w
+        .dispatch_rpc(&mut sess_w, "dungeonInstanceCacheMgr", None, "GetFactionWarfareInstances", &[], &kw, Some("machoNet:26000"))
+        .await
+        .expect("wire GetFactionWarfareInstances");
+    assert_eq!(fw_d, fw_w);
+    let fw_items = assert_instance_keyvals(&fw_d, fw_sys, "GetFactionWarfareInstances");
+    assert!(fw_items.iter().any(|it| {
+        it.dict_get("instanceID") == Some(&PyRep::Integer(9_330_701))
+            && it.dict_get("factionID") == Some(&PyRep::Integer(500_003))
+    }));
+    assert!(fw_items.iter().any(|it| {
+        it.dict_get("instanceID") == Some(&PyRep::Integer(9_330_702))
+            && it.dict_get("factionID") == Some(&PyRep::Integer(500_002))
+    }));
+    assert!(fw_items.iter().any(|it| {
+        it.dict_get("instanceID") == Some(&PyRep::Integer(9_330_801))
+            && it.dict_get("factionID") == Some(&PyRep::Integer(500_003))
+    }));
+    assert!(!fw_items.iter().any(|it| it.dict_get("instanceID") == Some(&PyRep::Integer(9_330_802))));
+
+    let bf_d = ctx_d
+        .dispatch_rpc(&mut sess_d, "dungeonInstanceCacheMgr", None, "GetFactionWarfareBattlefieldInstances", &[], &kw, None)
+        .await
+        .expect("direct GetFactionWarfareBattlefieldInstances");
+    let bf_w = ctx_w
+        .dispatch_rpc(&mut sess_w, "dungeonInstanceCacheMgr", None, "GetFactionWarfareBattlefieldInstances", &[], &kw, Some("machoNet:26000"))
+        .await
+        .expect("wire GetFactionWarfareBattlefieldInstances");
+    assert_eq!(bf_d, bf_w);
+    let PyRep::Dict(ref bf_by_sys) = bf_d else {
+        panic!("GetFactionWarfareBattlefieldInstances must return Dict");
+    };
+    assert_eq!(bf_by_sys.len(), 1);
+    assert_eq!(bf_by_sys[0].0, PyRep::Integer(i64::from(fw_sys)));
+    let PyRep::List(ref bf_items) = bf_by_sys[0].1 else {
+        panic!("expected List of battlefield KeyVals");
+    };
+    assert_eq!(bf_items.len(), 1);
+    assert_eq!(bf_items[0].dict_get("instanceID"), Some(&PyRep::Integer(9_330_801)));
+    assert_eq!(bf_items[0].dict_get("solarSystemID"), Some(&PyRep::Integer(i64::from(fw_sys))));
+    assert!(bf_items[0].dict_get("dungeonID").and_then(PyRep::as_i64).is_some_and(|v| v > 0));
+    assert_eq!(bf_items[0].dict_get("dungeonNameID"), Some(&PyRep::Integer(0)));
+    assert_eq!(bf_items[0].dict_get("factionID"), Some(&PyRep::Integer(500_003)));
+    assert_eq!(bf_items[0].dict_get("name"), Some(&PyRep::String("Amarr Battlefield".into())));
+    assert_eq!(bf_items[0].dict_get("captureProgress"), Some(&PyRep::Real(0.25)));
+    assert_eq!(bf_items[0].dict_get("completed"), Some(&PyRep::Bool(false)));
+
+    let bf_empty_d = ctx_d
+        .dispatch_rpc(&mut sess_d, "dungeonInstanceCacheMgr", None, "GetFactionWarfareBattlefieldInstances", &[PyRep::Integer(i64::from(jita_sys))], &kw, None)
+        .await
+        .expect("empty battlefield query");
+    assert_eq!(bf_empty_d, PyRep::Dict(Vec::new()));
+
+    // 4. Drifter Hive GetSignatureInstances: empty cold {}, {drifter_sys: 1} when active
+    let drifter_arg = [PyRep::Integer(i64::from(drifter_sys))];
+    let cold_drifter_d = ctx_d
+        .dispatch_rpc(&mut sess_d, "dungeonInstanceCacheMgr", None, "GetSignatureInstances", &drifter_arg, &kw, None)
+        .await
+        .expect("cold Drifter GetSignatureInstances");
+    let cold_drifter_w = ctx_w
+        .dispatch_rpc(&mut sess_w, "dungeonInstanceCacheMgr", None, "GetSignatureInstances", &drifter_arg, &kw, Some("machoNet:26000"))
+        .await
+        .expect("wire cold Drifter GetSignatureInstances");
+    assert_eq!(cold_drifter_d, PyRep::Dict(Vec::new()));
+    assert_eq!(cold_drifter_d, cold_drifter_w);
+
+    let _ = ctx_d.systems.get_or_spawn(drifter_sys);
+    let _ = ctx_w.systems.get_or_spawn(drifter_sys);
+    let live_drifter_d = ctx_d
+        .dispatch_rpc(&mut sess_d, "dungeonInstanceCacheMgr", None, "GetSignatureInstances", &drifter_arg, &kw, None)
+        .await
+        .expect("live Drifter GetSignatureInstances");
+    let live_drifter_w = ctx_w
+        .dispatch_rpc(&mut sess_w, "dungeonInstanceCacheMgr", None, "GetSignatureInstances", &drifter_arg, &kw, Some("machoNet:26000"))
+        .await
+        .expect("wire live Drifter GetSignatureInstances");
+    assert_eq!(
+        live_drifter_d,
+        PyRep::Dict(vec![(PyRep::Integer(i64::from(drifter_sys)), PyRep::Integer(1))])
+    );
+    assert_eq!(live_drifter_d, live_drifter_w);
 }

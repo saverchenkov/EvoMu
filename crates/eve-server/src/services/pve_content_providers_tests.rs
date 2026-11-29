@@ -1446,9 +1446,11 @@ async fn shattered_c1_c6_debris_field_c13_exclusion_and_cold_read_purity() {
         .await
         .expect("C13 GetOreAnomalyInstances");
     let PyRep::Dict(c13_outer) = c13_ore else { panic!("expected Dict") };
-    if let Some((_, PyRep::Dict(c13_dungs))) = c13_outer.first() {
+    if let Some((_, PyRep::List(c13_dungs))) = c13_outer.first() {
         assert!(
-            !c13_dungs.iter().any(|(k, _)| k.as_i64() == Some(3790)),
+            !c13_dungs
+                .iter()
+                .any(|item| item.dict_get("dungeonID").and_then(PyRep::as_i64) == Some(3790)),
             "C13 must not advertise an unwarpable Shattered Debris Field (3790)"
         );
     }
@@ -1494,17 +1496,23 @@ async fn shattered_c1_c6_debris_field_c13_exclusion_and_cold_read_purity() {
         .expect("live GetOreAnomalyInstances");
     let has_shd_entries = |rep: &PyRep| -> (usize, Option<i64>, Vec<u32>) {
         let PyRep::Dict(outer) = rep else { return (0, None, Vec::new()) };
-        let Some((_, PyRep::Dict(inner))) = outer.first() else { return (0, None, Vec::new()) };
-        let keys: Vec<u32> = inner.iter().filter_map(|(k, _)| k.as_i64().and_then(|v| u32::try_from(v).ok())).collect();
-        let iid_3790 = inner.iter().find_map(|(k, v)| {
-            if k.as_i64() == Some(3790) {
-                if let PyRep::List(ids) = v {
-                    return ids.first().and_then(|x| x.as_i64());
-                }
+        let Some((_, PyRep::List(items))) = outer.first() else { return (0, None, Vec::new()) };
+        let keys: Vec<u32> = items
+            .iter()
+            .filter_map(|item| {
+                item.dict_get("dungeonID")
+                    .and_then(PyRep::as_i64)
+                    .and_then(|v| u32::try_from(v).ok())
+            })
+            .collect();
+        let iid_3790 = items.iter().find_map(|item| {
+            if item.dict_get("dungeonID").and_then(PyRep::as_i64) == Some(3790) {
+                item.dict_get("instanceID").and_then(PyRep::as_i64)
+            } else {
+                None
             }
-            None
         });
-        (inner.len(), iid_3790, keys)
+        (items.len(), iid_3790, keys)
     };
     let (combat_len, combat_3790_iid, _) = has_shd_entries(&live_combat);
     assert!(combat_len >= 1 && combat_3790_iid.is_some(), "live shattered C1-C6 must advertise 3790 in combat instances");

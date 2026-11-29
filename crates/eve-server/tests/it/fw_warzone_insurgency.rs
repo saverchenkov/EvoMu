@@ -356,7 +356,7 @@ async fn test_fw_frontlines_hull_gating_supply_advantage_plexes_battlefields_and
     let c_bfs = rpc_call(&ctx, &mut s_gal, "dungeonInstanceCacheMgr", "GetFactionWarfareBattlefieldInstances", &[]).await.unwrap();
     let c_tiers = tiers_in(&ctx, cmd_sys);
     assert!(c_tiers.iter().any(|t| t == "Medium") && !c_tiers.iter().any(|t| t == "Large" || t == "Open"));
-    assert_eq!(c_bfs, PyRep::List(Vec::new()));
+    assert_eq!(c_bfs, PyRep::Dict(Vec::new()));
 
     set_pilot_location(&ctx, &mut s_gal, front_sys, None);
     let f_sites = rpc_call(&ctx, &mut s_gal, "dungeonInstanceCacheMgr", "GetFactionWarfareInstances", &[]).await.unwrap();
@@ -364,11 +364,24 @@ async fn test_fw_frontlines_hull_gating_supply_advantage_plexes_battlefields_and
     let f_tiers = tiers_in(&ctx, front_sys);
     assert!(f_tiers.iter().any(|t| t == "Large") && f_tiers.iter().any(|t| t == "Open"));
     let site_count = |rep: &PyRep| match rep {
-        PyRep::Dict(m) => m.first().and_then(|(_, v)| match v { PyRep::Dict(inner) => Some(inner.len()), _ => None }).unwrap_or(m.len()),
+        PyRep::Dict(m) => m
+            .first()
+            .and_then(|(_, v)| match v {
+                PyRep::List(items) => Some(items.len()),
+                _ => None,
+            })
+            .unwrap_or(0),
         _ => 0,
     };
     assert!(site_count(&r_sites) < site_count(&c_sites) && site_count(&c_sites) < site_count(&f_sites));
-    assert!(matches!(f_bfs, PyRep::List(ref v) if !v.is_empty()));
+    assert!(matches!(
+        f_bfs,
+        PyRep::Dict(ref m)
+            if m.iter().any(|(k, v)| {
+                k.as_i64() == Some(i64::from(front_sys))
+                    && matches!(v, PyRep::List(items) if !items.is_empty())
+            })
+    ));
 
     let gates: Vec<(i64, String, DVec3)> = ctx.db.with_snapshot(|s| {
         let mut v: Vec<_> = s.fw_runtime.fw_complexes.iter()
@@ -692,7 +705,9 @@ async fn test_fw_frontlines_hull_gating_supply_advantage_plexes_battlefields_and
 
     crate::fw_warzone_insurgency::fw_fast_forward_secs(&ctx, BATTLEFIELD_RESPAWN_COOLDOWN_SECS + 10);
     let respawned_bfs = rpc_call(&ctx, &mut s_gal, "dungeonInstanceCacheMgr", "GetFactionWarfareBattlefieldInstances", &[]).await.unwrap();
-    let PyRep::List(resp_list) = &respawned_bfs else { panic!("expected List") };
+    let PyRep::Dict(resp_map) = &respawned_bfs else { panic!("expected Dict") };
+    assert_eq!(resp_map.len(), 1);
+    let PyRep::List(resp_list) = &resp_map[0].1 else { panic!("expected List") };
     assert_eq!(resp_list.len(), 1, "new Frontline Battlefield spawns after 4h cooldown expires");
 
     ctx.db.with_mut_snapshot(|s| {
@@ -734,7 +749,7 @@ async fn test_fw_frontlines_hull_gating_supply_advantage_plexes_battlefields_and
     let bf_cd = ctx.db.with_snapshot(|s| s.fw_runtime.battlefield_respawn_unix[&front_sys]);
     assert_eq!(bf_cd - ctx.now_unix(), BATTLEFIELD_RESPAWN_COOLDOWN_SECS);
     let bfs_on_cd = rpc_call(&ctx, &mut s_gal, "dungeonInstanceCacheMgr", "GetFactionWarfareBattlefieldInstances", &[]).await.unwrap();
-    assert_eq!(bfs_on_cd, PyRep::List(Vec::new()), "4h cooldown blocks immediate Battlefield respawn");
+    assert_eq!(bfs_on_cd, PyRep::Dict(Vec::new()), "4h cooldown blocks immediate Battlefield respawn");
 
     drop(ctx);
     let ctx_restarted = crate::fw_warzone_insurgency::fw_fast_sqlite_ctx(&db_path, false);

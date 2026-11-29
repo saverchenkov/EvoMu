@@ -471,14 +471,21 @@ async fn track_2e_fw_battlefield_instances_preserves_require_character_and_lazy_
         )
         .await
         .expect("undocked GetFactionWarfareBattlefieldInstances succeeds");
-    let PyRep::List(entries) = res else {
-        panic!("expected List from GetFactionWarfareBattlefieldInstances, got {res:?}");
+    let PyRep::Dict(by_sys) = res else {
+        panic!("expected Dict from GetFactionWarfareBattlefieldInstances, got {res:?}");
     };
     assert_eq!(
-        entries.len(),
+        by_sys.len(),
         1,
-        "lazy spawn must return the newly spawned frontline battlefield without enemy systems"
+        "lazy spawn must return only the newly spawned frontline system without enemy systems"
     );
+    assert_eq!(by_sys[0].0, PyRep::Integer(i64::from(fw_sys)));
+    let PyRep::List(ref entries) = by_sys[0].1 else {
+        panic!("expected List of battlefield KeyVals, got {:?}", by_sys[0].1);
+    };
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].dict_get("dungeonID").is_some());
+    assert_eq!(entries[0].dict_get("dungeonNameID"), Some(&PyRep::Integer(0)));
     assert!(ctx.db.with_snapshot(|s| {
         s.fw_runtime
             .fw_complexes
