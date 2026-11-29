@@ -236,7 +236,10 @@ async fn navigation_superweapon_corp_fitting_and_contacts_reject_unchecked_defau
         .await
         .expect("MachoBindObject for beyonce must succeed");
     let bound_beyonce = match bind {
-        PyRep::Tuple(parts) => parts[0].as_i64().expect("bound object id") as u64,
+        PyRep::Tuple(parts) => {
+            eve_testkit::client_harness::extract_bound_id_from_wire_rep(&parts[0])
+                .expect("bound object id")
+        }
         _ => panic!("expected MachoBindObject tuple"),
     };
     let err_spd = ctx

@@ -331,13 +331,14 @@ fn station_direct_trade_lifecycle_and_validation() {
     )
     .unwrap()
     .unwrap();
-    let trade_bid = init.as_i64().unwrap();
+    let trade_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&init)
+        .expect("InitiateTrade bound id");
     let trade_id = handle(
         &ctx,
         &mut sess_a,
         "trademgr",
         "List",
-        &[PyRep::Integer(trade_bid)],
+        &[PyRep::Integer(trade_bid as i64)],
         &HashMap::new(),
     )
     .unwrap()
@@ -516,8 +517,9 @@ fn station_direct_trade_completes_when_current_trade_item_is_escrowed_and_emits_
         )
         .unwrap()
         .unwrap();
-        let bid = init.as_i64().unwrap();
-        handle(&ctx, sess, "trademgr", "List", &[PyRep::Integer(bid)], &HashMap::new())
+        let bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&init)
+            .expect("InitiateTrade bound id");
+        handle(&ctx, sess, "trademgr", "List", &[PyRep::Integer(bid as i64)], &HashMap::new())
             .unwrap()
             .unwrap()
             .dict_get("tradeContainerID")
@@ -704,7 +706,7 @@ fn station_direct_trade_rejects_offline_duplicate_and_blocked_and_cleans_bounds(
     // 3. Successful trade emits OnTradeInitiate ONLY to partner, and blocks duplicates for both parties
     let _ = ctx.drain_notifications_for_char(char_a);
     let _ = ctx.drain_notifications_for_char(char_b);
-    let bid_a = handle(
+    let init_a = handle(
         &ctx,
         &mut sess_a,
         "trademgr",
@@ -713,9 +715,9 @@ fn station_direct_trade_rejects_offline_duplicate_and_blocked_and_cleans_bounds(
         &HashMap::new(),
     )
     .unwrap()
-    .unwrap()
-    .as_i64()
     .unwrap();
+    let bid_a = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&init_a)
+        .expect("InitiateTrade bound id");
     assert!(
         !ctx.drain_notifications_for_char(char_a)
             .iter()
@@ -760,7 +762,7 @@ fn station_direct_trade_rejects_offline_duplicate_and_blocked_and_cleans_bounds(
         &mut sess_a,
         "trademgr",
         "Abort",
-        &[PyRep::Integer(bid_a)],
+        &[PyRep::Integer(bid_a as i64)],
         &HashMap::new(),
     )
     .unwrap()

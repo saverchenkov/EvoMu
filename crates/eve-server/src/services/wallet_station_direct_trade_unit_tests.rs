@@ -141,13 +141,14 @@ fn station_direct_trade_edge_cases_abort_corrupt_singleton_and_reverse_isk() {
     )
     .unwrap()
     .unwrap();
-    let tid1_bid = init1.as_i64().unwrap();
+    let tid1_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&init1)
+        .expect("InitiateTrade bound id");
     let tid1 = call_wallet_ext(
         &ctx,
         &mut sess_a,
         "trademgr",
         "List",
-        &[PyRep::Integer(tid1_bid)],
+        &[PyRep::Integer(tid1_bid as i64)],
         &kw,
     )
     .unwrap()
@@ -193,13 +194,14 @@ fn station_direct_trade_edge_cases_abort_corrupt_singleton_and_reverse_isk() {
     )
     .unwrap()
     .unwrap();
-    let tid2_bid = init2.as_i64().unwrap();
+    let tid2_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&init2)
+        .expect("InitiateTrade bound id");
     let tid2 = call_wallet_ext(
         &ctx,
         &mut sess_a,
         "trademgr",
         "List",
-        &[PyRep::Integer(tid2_bid)],
+        &[PyRep::Integer(tid2_bid as i64)],
         &kw,
     )
     .unwrap()

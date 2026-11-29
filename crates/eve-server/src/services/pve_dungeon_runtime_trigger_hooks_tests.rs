@@ -4852,7 +4852,8 @@ async fn track_2c2_can_hacked_lifecycle_locks_concurrency_failure_and_invariants
     else {
         panic!("expected tuple from MachoBindObject");
     };
-    let can_bid = can_bind_rep[0].as_i64().unwrap() as u64;
+    let can_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&can_bind_rep[0])
+        .expect("can0 bound id");
     assert!(ctx
         .dispatch_rpc(
             &mut sess_a,
