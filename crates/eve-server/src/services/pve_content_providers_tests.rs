@@ -2213,5 +2213,48 @@ async fn with_handle_post_commit_flushes_on_current_thread_runtime() {
     assert!(flag_async.load(Ordering::Acquire) && h_async.view().balls.contains_key(&90_777_402));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dsg_dungeon_asteroids_seed_mineable_and_rehydrate_skipping_depleted() {
+    let t0 = 1_775_100_400_u64;
+    let mut sde = (*shared_sde()).clone();
+    sde.dungeon_asteroids.insert(98, vec![eve_sde::DungeonAsteroidEntry { room_id: 1, type_id: 1230, asteroid_count: 2 }]);
+    let ctx = ServerContext::with_sde_and_repository(Arc::new(sde), Arc::new(WorldRepository::new_empty()));
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(t0)));
+
+    let sys_id = 30_000_142_u32;
+    let (sess, _ship_id, h1) = spawn_ship_and_subscribe(&ctx, "dsg_ast", 90_777_501, sys_id).await;
+    assert_eq!(ctx.systems.run_content_maintenance_for_active_systems(t0 + 1), Ok(1));
+
+    let ast_ids: Vec<i64> = ctx.db.with_snapshot(|snap| {
+        let inst = snap.dungeon_runtime.instances.values()
+            .find(|i| i.solar_system_id == sys_id && i.dungeon_id == 98)
+            .expect("DSG dungeon 98 persisted");
+        let ids: Vec<i64> = inst.rooms[0].objects.iter().filter(|o| o.is_asteroid).map(|o| o.ball_id).collect();
+        assert_eq!(ids.len(), 2, "expected 2 DSG dungeon asteroids");
+        for &aid in &ids {
+            let rec = snap.asteroids.get(&aid).expect("AsteroidRecord persisted in snap.asteroids");
+            assert!(rec.quantity > 0 && rec.type_id == 1230);
+        }
+        ids
+    });
+    for &aid in &ast_ids {
+        wait_ball(&h1, aid).await;
+        assert!(h1.get_asteroid_state(aid).await.ok().flatten().is_some_and(|a| a.remaining_units > 0));
+    }
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.asteroids.get_mut(&ast_ids[0]).unwrap().quantity = 0;
+        snap.asteroids.get_mut(&ast_ids[1]).unwrap().quantity = 400;
+    });
+    drop((sess, h1));
+    assert!(ctx.systems.stop_system(sys_id).await);
+
+    let h2 = ctx.systems.wake_for_session_arrival_async(sys_id, SessionArrivalWakeReason::LoginInSpace).await.unwrap();
+    let v2 = h2.view();
+    assert!(!v2.balls.contains_key(&ast_ids[0]) && !v2.asteroids.contains_key(&ast_ids[0]));
+    assert!(v2.balls.contains_key(&ast_ids[1]));
+    assert_eq!(v2.asteroids.get(&ast_ids[1]).map(|a| a.remaining_units), Some(400));
+}
+
 
 

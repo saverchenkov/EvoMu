@@ -297,12 +297,19 @@ pub async fn ensure_system_signatures_and_anomalies(
             if !collapsed_parents.is_empty() {
                 let mut prune_anchors = Vec::with_capacity(collapsed_parents.len() * 2);
                 for parent in &collapsed_parents {
-                    prune_anchors.push(wormhole_item_id_for_signature(sys_id, &parent.signature_id));
-                    if let Some(dest_sys) = parent.destination_system_id {
-                        prune_anchors.push(wormhole_exit_item_id_for_signature(
-                            dest_sys,
-                            &parent.signature_id,
-                        ));
+                    if let Some(orig_id) = parent.signature_id.strip_prefix("K162-") {
+                        prune_anchors.push(wormhole_exit_item_id_for_signature(sys_id, orig_id));
+                        if let Some(dest_sys) = parent.destination_system_id {
+                            prune_anchors.push(wormhole_item_id_for_signature(dest_sys, orig_id));
+                        }
+                    } else {
+                        prune_anchors.push(wormhole_item_id_for_signature(sys_id, &parent.signature_id));
+                        if let Some(dest_sys) = parent.destination_system_id {
+                            prune_anchors.push(wormhole_exit_item_id_for_signature(
+                                dest_sys,
+                                &parent.signature_id,
+                            ));
+                        }
                     }
                 }
                 super::space_pochven_wormholes::prune_pochven_wh_destroyed_guards_in_snap(

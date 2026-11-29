@@ -1545,7 +1545,7 @@ pub(crate) fn collect_all_room_gate_ids(room: &DungeonRuntimeRoom) -> Vec<i64> {
     out
 }
 
-type DungeonRoomMaterializePlan = (
+pub(crate) type DungeonRoomMaterializePlan = (
     Vec<(i64, [f64; 3], Option<u32>)>,
     Vec<actions::ObjectSpawnOrder>,
     Vec<NpcSpawnOrder>,
@@ -1555,7 +1555,7 @@ type DungeonRoomMaterializePlan = (
     bool,
 );
 
-fn plan_materialize_dungeon_room_in_snap(
+pub(crate) fn plan_materialize_dungeon_room_in_snap(
     snap: &mut WorldStateSnapshot,
     sys_id: SolarSystemId,
     instance_id: i64,
