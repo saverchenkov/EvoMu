@@ -749,6 +749,13 @@ async fn incursion_mothership_unlock_leaves_cold_hq_system_cold_without_preclaim
         DVec3::from_array(vg_site.position),
         0.0,
     );
+    assert_ne!(cold_ms_sys, vg_site.solar_system_id);
+    let vg_handle = ctx
+        .systems
+        .wake_for_gm_command_async(vg_site.solar_system_id, "test_setup")
+        .await
+        .expect("wake Vanguard system");
+    let _ = vg_handle.remove_ball(vg_site.boss_npc_ball_id).await;
     assert_eq!(
         ctx.systems.system_lifecycle_state(cold_ms_sys),
         SystemLifecycleState::Cold

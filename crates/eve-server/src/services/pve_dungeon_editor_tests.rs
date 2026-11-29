@@ -765,16 +765,6 @@ async fn gm_dungeon_editor_gm_wakes_cold_systems_fails_closed_and_keeps_cleanup_
         ("EditDungeon", vec![PyRep::Integer(did), PyRep::Integer(room_id)]),
         ("PlayDungeon", vec![PyRep::Integer(did), PyRep::Integer(room_id)]),
         ("GotoRoom", vec![PyRep::Integer(room_id)]),
-        (
-            "DropIntoDungeonRoom",
-            vec![
-                PyRep::Integer(room_id),
-                PyRep::Integer(valid_type_id),
-                PyRep::Real(100.0),
-                PyRep::Real(200.0),
-                PyRep::Real(300.0),
-            ],
-        ),
     ] {
         let err = handle_gm_dungeon_editor_op(&ctx_fail, &mut sess_fail, method, &args, &empty_kw)
             .await
@@ -790,7 +780,8 @@ async fn gm_dungeon_editor_gm_wakes_cold_systems_fails_closed_and_keeps_cleanup_
     }
 
     // Materialize metadata and simulate an active editor whose target system is cold/unavailable:
-    // SetObjectPosition and SetObjectRadius must fail closed BEFORE mutating object coordinates/radius.
+    // DropIntoDungeonRoom, SetObjectPosition, and SetObjectRadius must fail closed BEFORE
+    // allocating custom objects or mutating object coordinates/radius.
     let _ = materialize_dungeon_rooms_in_store(&ctx_fail, did);
     with_dungeon_editor_store(&ctx_fail, |s| {
         s.active_editors.insert(
@@ -805,7 +796,32 @@ async fn gm_dungeon_editor_gm_wakes_cold_systems_fails_closed_and_keeps_cleanup_
             },
         );
     });
+    let orig_obj_count = read_dungeon_editor_store(&ctx_fail, |s| {
+        s.rooms_by_dungeon[&did]
+            .iter()
+            .find(|r| r.room_id == room_id)
+            .unwrap()
+            .objects
+            .len()
+    });
     let orig_pos = (sample_obj.x, sample_obj.y, sample_obj.z, sample_obj.radius);
+
+    let err_drop = handle_gm_dungeon_editor_op(
+        &ctx_fail,
+        &mut sess_fail,
+        "DropIntoDungeonRoom",
+        &[
+            PyRep::Integer(room_id),
+            PyRep::Integer(valid_type_id),
+            PyRep::Real(100.0),
+            PyRep::Real(200.0),
+            PyRep::Real(300.0),
+        ],
+        &empty_kw,
+    )
+    .await
+    .expect_err("DropIntoDungeonRoom must fail closed when wake fails");
+    assert_eq!(err_drop.code, "SystemUnavailable");
 
     let err_pos = handle_gm_dungeon_editor_op(
         &ctx_fail,
@@ -836,11 +852,17 @@ async fn gm_dungeon_editor_gm_wakes_cold_systems_fails_closed_and_keeps_cleanup_
 
     assert_eq!(ctx_fail.systems.system_lifecycle_state(sys_id), SystemLifecycleState::Cold);
     read_dungeon_editor_store(&ctx_fail, |s| {
-        let obj = s
+        assert_eq!(s.next_custom_object_id, next_oid_0);
+        let r = s
             .rooms_by_dungeon
             .get(&did)
             .and_then(|rs| rs.iter().find(|r| r.room_id == room_id))
-            .and_then(|r| r.objects.iter().find(|o| o.object_id == oid))
+            .expect("room remains in store");
+        assert_eq!(r.objects.len(), orig_obj_count);
+        let obj = r
+            .objects
+            .iter()
+            .find(|o| o.object_id == oid)
             .expect("object remains in store");
         assert_eq!((obj.x, obj.y, obj.z, obj.radius), orig_pos);
     });
@@ -859,7 +881,7 @@ async fn gm_dungeon_editor_gm_wakes_cold_systems_fails_closed_and_keeps_cleanup_
                 PyRep::Real(200.0),
                 PyRep::Real(300.0),
             ],
-            false,
+            true,
         ),
         (
             "SetObjectPosition",

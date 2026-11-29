@@ -2080,8 +2080,55 @@ mod multi_role_unit_tests {
         assert_eq!(ctx.systems.system_lifecycle_state(sys_id), SystemLifecycleState::Cold);
         assert!(ctx.systems.get_handle(sys_id).is_none());
 
-        // 2. Gate activations on a cold system reject ShipNotInSpace and keep system Cold.
-        let mut sess = seed_hf_pilot(&ctx, 7901, 990_001, 890_001, 32_880, sys_id, &[483]).await;
+        // 2. Gate activations on a cold system reject ShipNotInSpace and keep system Cold
+        // without calling seed_hf_pilot (which itself eagerly spawns sys_id).
+        let uid = 7901_u64;
+        let cid = 990_001_i64;
+        let sid = 890_001_i64;
+        ctx.db.with_mut_snapshot(|snap| {
+            let mut ch = snap.characters[&90_000_001].clone();
+            snap.accounts.insert(
+                format!("hf_cold_{uid}"),
+                eve_db::AccountRecord {
+                    user_id: uid,
+                    username: format!("hf_cold_{uid}"),
+                    password_token: String::new(),
+                    role: 0,
+                    banned_until_unix: None,
+                    ban_reason: None,
+                },
+            );
+            ch.character_id = cid;
+            ch.user_id = uid;
+            ch.name = format!("HF Cold {cid}");
+            ch.solar_system_id = sys_id;
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.active_ship_id = sid;
+            ch.balance = IskCents::from_isk(1_000_000);
+            ch.standings.clear();
+            snap.characters.insert(cid, ch);
+            snap.items.insert(
+                sid,
+                InventoryItemRecord {
+                    item_id: sid,
+                    type_id: 32_880,
+                    owner_id: cid,
+                    location_id: cid,
+                    quantity: 1,
+                    singleton: true,
+                    ..Default::default()
+                },
+            );
+        });
+        ctx.db
+            .acquire_online_lock(uid, uid, Some(cid), false, ctx.now_unix())
+            .expect("register online lock without waking cold system");
+        let mut sess = SessionState::new(uid);
+        sess.user_id = Some(uid);
+        sess.character_id = Some(cid);
+        sess.solar_system_id = Some(sys_id);
+        sess.ship_id = Some(sid);
         assert_eq!(ctx.systems.system_lifecycle_state(sys_id), SystemLifecycleState::Cold);
 
         let err_gate = activate_homefront_acceleration_gate(&ctx, &sess, aar.instance_id)

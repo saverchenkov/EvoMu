@@ -783,8 +783,10 @@ async fn spawn_expedition_site_instance_core_persists_site_without_waking_cold_d
     assert_ne!(dest_sys, origin_sys);
     assert_eq!(ctx.systems.system_lifecycle_state(dest_sys), SystemLifecycleState::Cold);
 
-    let entry = create_escalation_expedition(
-        &ctx,
+    let entry = create_escalation_expedition_core(
+        &ctx.db,
+        &ctx.sde,
+        &ctx.systems,
         char_id,
         origin_sys,
         1420,
@@ -792,7 +794,7 @@ async fn spawn_expedition_site_instance_core_persists_site_without_waking_cold_d
         [0.0; 3],
     )
     .await
-    .expect("create_escalation_expedition on cold destination system");
+    .expect("create_escalation_expedition_core on cold destination system");
     assert_eq!(entry.destination_solar_system_id, dest_sys);
     assert_eq!(ctx.systems.system_lifecycle_state(dest_sys), SystemLifecycleState::Cold);
     assert!(ctx.systems.get_handle(dest_sys).is_none());
