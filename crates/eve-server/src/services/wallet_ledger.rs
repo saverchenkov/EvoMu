@@ -895,7 +895,7 @@ mod wallet_ledger_cov_unit_tests;
 mod t3c2_tests {
     use super::*;
     use crate::router::cache_notifications::{
-        flush_staged_dispatch_notifications, with_staged_dispatch_notifications,
+        flush_staged_dispatch_notifications, DispatchScope,
     };
     use crate::router::ServerContext;
     use eve_db::{InventoryFlag, InventoryItemRecord};
@@ -940,32 +940,62 @@ mod t3c2_tests {
 
         // Personal deposit, corp CorpSAG1 deposit, and withdraw each emit 1 OnItemChange (0 duplicate)
         // exclusively via always-on commit-time projection.
-        with_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx, async {
-            handle(&ctx, &mut sess, "invbroker", "DepositPlexToVault",
+        {
+            let scope = std::sync::Arc::new(DispatchScope::new(
+                None,
+                &*ctx.pending_notifications,
+                &ctx.notify_tx,
+            ));
+            let scoped = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope));
+            handle(&scoped, &mut sess, "invbroker", "DepositPlexToVault",
                 &[PyRep::Integer(station_id), PyRep::Integer(70_991), PyRep::Integer(5)], &kw)
                 .unwrap().unwrap();
-            flush_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx);
-        }).await;
+            flush_staged_dispatch_notifications(
+                Some(scope.as_ref()),
+                &*scoped.pending_notifications,
+                &scoped.notify_tx,
+            );
+        }
         let dep_enabled = ctx.drain_notifications_for_char(char_id);
         assert_eq!(dep_enabled.iter().filter(|n| n.event == "OnItemChange").count(), 1);
 
-        with_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx, async {
-            handle(&ctx, &mut sess, "invbroker", "DepositPlexToVault",
+        {
+            let scope = std::sync::Arc::new(DispatchScope::new(
+                None,
+                &*ctx.pending_notifications,
+                &ctx.notify_tx,
+            ));
+            let scoped = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope));
+            handle(&scoped, &mut sess, "invbroker", "DepositPlexToVault",
                 &[PyRep::Integer(station_id), PyRep::Integer(70_992), PyRep::Integer(15)], &kw)
                 .unwrap().unwrap();
-            flush_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx);
-        }).await;
+            flush_staged_dispatch_notifications(
+                Some(scope.as_ref()),
+                &*scoped.pending_notifications,
+                &scoped.notify_tx,
+            );
+        }
         let dep_corp = ctx.drain_notifications_for_char(char_id);
         let corp_item_changes: Vec<_> = dep_corp.iter().filter(|n| n.event == "OnItemChange").collect();
         assert_eq!(corp_item_changes.len(), 1);
         assert_eq!(corp_item_changes[0].id_type, "corpid");
 
-        with_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx, async {
-            handle(&ctx, &mut sess, "invbroker", "WithdrawPlexFromVault",
+        {
+            let scope = std::sync::Arc::new(DispatchScope::new(
+                None,
+                &*ctx.pending_notifications,
+                &ctx.notify_tx,
+            ));
+            let scoped = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope));
+            handle(&scoped, &mut sess, "invbroker", "WithdrawPlexFromVault",
                 &[PyRep::Integer(5), PyRep::Integer(station_id)], &kw)
                 .unwrap().unwrap();
-            flush_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx);
-        }).await;
+            flush_staged_dispatch_notifications(
+                Some(scope.as_ref()),
+                &*scoped.pending_notifications,
+                &scoped.notify_tx,
+            );
+        }
         let wd_enabled = ctx.drain_notifications_for_char(char_id);
         assert_eq!(wd_enabled.iter().filter(|n| n.event == "OnItemChange").count(), 1);
     }

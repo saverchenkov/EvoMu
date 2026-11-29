@@ -487,7 +487,7 @@ impl WorldRepository {
         }
         let key = sha256_bytes(raw_secret);
         self.with_auth_sqlite_conn(|conn| sqlite_store::save_jwt_secret(conn, &key))?;
-        let mut rt = self.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
+        let mut rt = self.inner.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
         rt.jwt_signing_secret = key;
         Ok(())
     }
@@ -684,6 +684,7 @@ impl WorldRepository {
             Ok((acc.user_id, prev_until, prev_reason))
         })?;
         let was_kicked = self
+            .inner
             .auth_runtime
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -702,7 +703,7 @@ impl WorldRepository {
                 });
                 return Err(DbError::PersistenceFailure(e));
             }
-            let mut rt = self.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
+            let mut rt = self.inner.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
             rt.kicked_users.remove(&user_id);
         }
         Ok(user_id)
@@ -728,6 +729,7 @@ impl WorldRepository {
             Ok((acc.user_id, acc.username.clone(), prev_until, prev_reason))
         })?;
         let was_kicked = self
+            .inner
             .auth_runtime
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -746,7 +748,7 @@ impl WorldRepository {
                 });
                 return Err(DbError::PersistenceFailure(e));
             }
-            let mut rt = self.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
+            let mut rt = self.inner.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
             rt.kicked_users.remove(&user_id);
         }
         Ok((user_id, username))
@@ -883,6 +885,7 @@ impl WorldRepository {
         session_id: u64,
     ) -> Result<(), DbError> {
         let was_kicked = self
+            .inner
             .auth_runtime
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -894,7 +897,7 @@ impl WorldRepository {
             })
             .map_err(DbError::PersistenceFailure)?;
         }
-        let mut rt = self.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
+        let mut rt = self.inner.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
         rt.kicked_users.remove(&user_id);
         rt.displaced_sessions.remove(&session_id);
         Ok(())
@@ -949,7 +952,7 @@ impl WorldRepository {
             acc.check_active_restriction(now_unix)?;
             acc.username.clone()
         };
-        let mut rt = self.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
+        let mut rt = self.inner.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
         if let Some(reason) = rt.displaced_sessions.get(&session_id) {
             return Err(DbError::ValidationError(format!(
                 "Session kicked: {reason}"
@@ -1057,7 +1060,7 @@ impl WorldRepository {
             return is_user_alpha(user_id);
         }
         let other_users: Vec<u64> = {
-            let rt = self.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
+            let rt = self.inner.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
             rt.online_sessions
                 .values()
                 .filter(|s| {
@@ -1081,7 +1084,7 @@ impl WorldRepository {
     pub fn release_online_lock(&self, user_id: u64, session_id: u64) -> bool {
         let mut logged_out_char_id = None;
         let released = {
-            let mut rt = self.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
+            let mut rt = self.inner.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
             rt.displaced_sessions.remove(&session_id);
             if let Some(existing) = rt.online_sessions.get(&user_id) {
                 if session_id == 0 || existing.session_id == session_id {
@@ -1111,19 +1114,19 @@ impl WorldRepository {
 
     /// Returns the currently active online session for `user_id`, if any (`D-4`).
     pub fn get_online_session(&self, user_id: u64) -> Option<OnlineSessionRecord> {
-        let rt = self.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
+        let rt = self.inner.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
         rt.online_sessions.get(&user_id).cloned()
     }
 
     /// Returns the total number of currently active online sessions across the cluster (`P-6`).
     pub fn online_session_count(&self) -> u32 {
-        let rt = self.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
+        let rt = self.inner.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
         rt.online_sessions.len() as u32
     }
 
     /// Returns `(user_id, session_id)` for all currently active online sessions (`feat:serverops.downtime`).
     pub fn online_sessions_snapshot(&self) -> Vec<(u64, u64)> {
-        let rt = self.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
+        let rt = self.inner.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
         rt.online_sessions
             .iter()
             .map(|(&uid, rec)| (uid, rec.session_id))
@@ -1169,7 +1172,7 @@ impl WorldRepository {
                 }
             }
         }
-        let rt = self.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
+        let rt = self.inner.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
         if let Some(reason) = rt.displaced_sessions.get(&session_id) {
             return Some(("SessionKicked".to_string(), reason.clone()));
         }
@@ -1208,7 +1211,7 @@ impl WorldRepository {
             }
         }
         let (revoked_token_hashes, jtis_to_revoke, last_auth_now_unix) = {
-            let rt = self.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
+            let rt = self.inner.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
             let cutoff = rt.last_auth_now_unix.max(now_unix);
             let mut hashes = Vec::new();
             let mut jtis = Vec::new();
@@ -1242,7 +1245,7 @@ impl WorldRepository {
         .map_err(DbError::PersistenceFailure)?;
 
         let removed = {
-            let mut rt = self.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
+            let mut rt = self.inner.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
             sqlite_store::prune_auth_runtime_locked(&mut rt, now_unix);
             rt.kicked_users
                 .insert(user_id, (now_unix, reason.to_string()));
@@ -1286,7 +1289,7 @@ impl WorldRepository {
 
     /// Returns the kick reason if `user_id` was kicked and has not yet re-authenticated.
     pub fn kicked_reason(&self, user_id: u64) -> Option<String> {
-        let rt = self.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
+        let rt = self.inner.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
         rt.kicked_users.get(&user_id).map(|(_, r)| r.clone())
     }
 
@@ -1305,7 +1308,7 @@ impl WorldRepository {
             return;
         };
         let norm_ip = crate::gateway_tokens::normalize_peer_ip(raw_ip);
-        let mut rt = self.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
+        let mut rt = self.inner.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
         if rt
             .online_sessions
             .get(&user_id)

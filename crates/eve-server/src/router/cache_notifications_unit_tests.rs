@@ -746,8 +746,15 @@ async fn staged_dispatch_tx_effects_dedup_and_legacy_same_epoch_ordering() {
 
     // 2. Staged dispatch scope holds commit OnAccountChange until flushed, and drops on un-flushed abort.
     let mut rx = ctx.notify_tx.subscribe();
-    with_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx, async {
-        ctx.db
+    {
+        let scope = std::sync::Arc::new(DispatchScope::new(
+            None,
+            &*ctx.pending_notifications,
+            &ctx.notify_tx,
+        ));
+        let scoped = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope));
+        scoped
+            .db
             .try_with_mut_snapshot(|snap| -> Result<(), String> {
                 if let Some(ch) = snap.characters.get_mut(&pilot_id) {
                     ch.balance = eve_db::IskCents::from_isk(60_000);
@@ -757,14 +764,17 @@ async fn staged_dispatch_tx_effects_dedup_and_legacy_same_epoch_ordering() {
             .expect("staged commit");
         // Not delivered before flush; same-epoch duplicate manual notify deduplicates,
         // while pre-settlement intermediate balance is inserted ahead of final committed balance.
-        assert!(ctx.drain_notifications_for_char(pilot_id).is_empty());
-        let dup = ctx.notify_account_change(pilot_id, "cash", pilot_id, 60_000.0);
+        assert!(scoped.drain_notifications_for_char(pilot_id).is_empty());
+        let dup = scoped.notify_account_change(pilot_id, "cash", pilot_id, 60_000.0);
         assert_eq!(dup.len(), 1);
-        let pre = ctx.notify_account_change(pilot_id, "cash", pilot_id, 58_000.0);
+        let pre = scoped.notify_account_change(pilot_id, "cash", pilot_id, 58_000.0);
         assert_eq!(pre.len(), 1);
-        flush_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx);
-    })
-    .await;
+        flush_staged_dispatch_notifications(
+            Some(scope.as_ref()),
+            &*scoped.pending_notifications,
+            &scoped.notify_tx,
+        );
+    }
 
     let flushed_raw = ctx.drain_notifications_for_char(pilot_id);
     let flushed: Vec<_> = flushed_raw.iter().filter_map(account_change_summary).collect();
@@ -784,8 +794,14 @@ async fn staged_dispatch_tx_effects_dedup_and_legacy_same_epoch_ordering() {
     assert_eq!(rx_bals, vec![58_000.0, 60_000.0]);
 
     // Unflushed staged rollback (failed RPC after a prior balance write would abort) delivers 0 on exit.
-    with_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx, async {
-        let _ = ctx
+    {
+        let scope = std::sync::Arc::new(DispatchScope::new(
+            None,
+            &*ctx.pending_notifications,
+            &ctx.notify_tx,
+        ));
+        let scoped = ctx.with_dispatch_scope(scope);
+        let _ = scoped
             .db
             .try_with_mut_snapshot(|snap| -> Result<(), String> {
                 if let Some(ch) = snap.characters.get_mut(&pilot_id) {
@@ -793,8 +809,7 @@ async fn staged_dispatch_tx_effects_dedup_and_legacy_same_epoch_ordering() {
                 }
                 Err("aborted".into())
             });
-    })
-    .await;
+    }
     assert!(ctx.drain_notifications_for_char(pilot_id).is_empty());
     assert!(rx.try_recv().is_err());
 
@@ -1067,20 +1082,36 @@ async fn commit_listener_regression_bf01_bf02_bf03_bf04_matrix() {
     // BF-03(2): Concurrent Task A unflushed staged commit must NOT suppress Task B's staged notify.
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-    let task_a = with_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx, async {
-        ctx.db.with_mut_snapshot(|snap| {
+    let scope_a = std::sync::Arc::new(DispatchScope::new(
+        None,
+        &*ctx.pending_notifications,
+        &ctx.notify_tx,
+    ));
+    let ctx_a = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope_a));
+    let scope_b = std::sync::Arc::new(DispatchScope::new(
+        None,
+        &*ctx.pending_notifications,
+        &ctx.notify_tx,
+    ));
+    let ctx_b = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope_b));
+    let task_a = async {
+        ctx_a.db.with_mut_snapshot(|snap| {
             snap.characters.get_mut(&pilot_id).expect("pilot").balance =
                 eve_db::IskCents::from_isk(95_000);
         });
         let _ = ready_tx.send(());
         let _ = release_rx.await;
-    });
-    let task_b = with_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx, async {
+    };
+    let task_b = async {
         let _ = ready_rx.await;
-        let _ = ctx.notify_account_change(pilot_id, "cash", pilot_id, 95_000.0);
-        flush_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx);
+        let _ = ctx_b.notify_account_change(pilot_id, "cash", pilot_id, 95_000.0);
+        flush_staged_dispatch_notifications(
+            Some(scope_b.as_ref()),
+            &*ctx_b.pending_notifications,
+            &ctx_b.notify_tx,
+        );
         let _ = release_tx.send(());
-    });
+    };
     tokio::join!(task_a, task_b);
     let task_b_raw = ctx.drain_notifications_for_char(pilot_id);
     let task_b_out: Vec<_> = task_b_raw.iter().filter_map(account_change_summary).collect();
@@ -1141,21 +1172,30 @@ async fn commit_listener_regression_bf01_bf02_bf03_bf04_matrix() {
 
     // Staged two-commit scope [B1, B2] + legacy emits for B1 and B2 must flush 1 copy each.
     while rx.try_recv().is_ok() {}
-    with_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx, async {
-        ctx.db.with_mut_snapshot(|snap| {
+    {
+        let scope = std::sync::Arc::new(DispatchScope::new(
+            None,
+            &*ctx.pending_notifications,
+            &ctx.notify_tx,
+        ));
+        let scoped = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope));
+        scoped.db.with_mut_snapshot(|snap| {
             snap.characters.get_mut(&pilot_id).expect("pilot").balance =
                 eve_db::IskCents::from_isk(101_000);
         });
-        ctx.db.with_mut_snapshot(|snap| {
+        scoped.db.with_mut_snapshot(|snap| {
             snap.characters.get_mut(&pilot_id).expect("pilot").balance =
                 eve_db::IskCents::from_isk(102_000);
         });
-        let _ = ctx.notify_account_change(pilot_id, "cash", pilot_id, 101_000.0);
-        let _ = ctx.notify_account_change(pilot_id, "cash", pilot_id, 102_000.0);
+        let _ = scoped.notify_account_change(pilot_id, "cash", pilot_id, 101_000.0);
+        let _ = scoped.notify_account_change(pilot_id, "cash", pilot_id, 102_000.0);
         assert!(rx.try_recv().is_err(), "staged emits stay buffered until flush");
-        flush_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx);
-    })
-    .await;
+        flush_staged_dispatch_notifications(
+            Some(scope.as_ref()),
+            &*scoped.pending_notifications,
+            &scoped.notify_tx,
+        );
+    }
     assert_eq!(
         drain_owned_changes(&ctx, pilot_id),
         vec![
@@ -1215,16 +1255,25 @@ async fn intermediate_insertion_preserves_monotonic_seq_ids_and_prevents_rpc_rep
     let kw = HashMap::new();
 
     // 1. Staged intermediate insertions (`B_mid_1`, `B_mid_2` ahead of committed `B_final`).
-    with_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx, async {
-        ctx.db.with_mut_snapshot(|snap| {
+    {
+        let scope = std::sync::Arc::new(DispatchScope::new(
+            None,
+            &*ctx.pending_notifications,
+            &ctx.notify_tx,
+        ));
+        let scoped = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope));
+        scoped.db.with_mut_snapshot(|snap| {
             snap.characters.get_mut(&pilot_id).expect("pilot").balance =
                 eve_db::IskCents::from_isk(110_000);
         });
-        let _ = ctx.notify_account_change(pilot_id, "cash", pilot_id, 108_000.0);
-        let _ = ctx.notify_account_change(pilot_id, "cash", pilot_id, 109_000.0);
-        flush_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx);
-    })
-    .await;
+        let _ = scoped.notify_account_change(pilot_id, "cash", pilot_id, 108_000.0);
+        let _ = scoped.notify_account_change(pilot_id, "cash", pilot_id, 109_000.0);
+        flush_staged_dispatch_notifications(
+            Some(scope.as_ref()),
+            &*scoped.pending_notifications,
+            &scoped.notify_tx,
+        );
+    }
 
     let staged_snapshot: Vec<(u64, f64)> = {
         let queues = ctx.pending_notifications.read().expect("read pending");
@@ -1313,7 +1362,7 @@ async fn intermediate_insertion_preserves_monotonic_seq_ids_and_prevents_rpc_rep
             vec![],
             0,
         );
-        push_pending_notification_capped(queues.entry(pilot_id).or_default(), n);
+        push_pending_notification_capped(None, queues.entry(pilot_id).or_default(), n);
     }
     let _ = ctx.notify_account_change(pilot_id, "cash", pilot_id, 118_500.0);
     let max_seq = {

@@ -313,53 +313,47 @@ async fn test_issue_874_staged_notifications_discarded_for_caller_and_bystander_
     ctx.db
         .set_fault_plan_for_test(eve_db::TxFaultPlan::FailAtCommit);
 
-    super::ensure_dispatch_tx_hooks_installed(&ctx.db);
-    let fail_outcome: Result<(), eve_proto::BridgeRpcError> = super::maybe_with_dispatch_tx_error(
-        true,
-        super::maybe_with_staged_dispatch_notifications(
-            true,
-            &*ctx.pending_notifications,
-            &ctx.notify_tx,
-            crate::router::cache_notifications::with_active_dispatch_char(Some(char_a), async {
-                ctx.notify(
-                    crate::router::NotificationTarget::Character(char_a),
-                    "ShouldDropCaller",
-                    "charid",
-                    vec![],
-                );
-                ctx.notify(
-                    crate::router::NotificationTarget::Character(char_b),
-                    "ShouldDropBystander",
-                    "charid",
-                    vec![],
-                );
-                crate::router::notify_registry::emit_typed_char_with_db(
-                    &ctx.db,
-                    Some(&*ctx.pending_notifications),
-                    Some(&ctx.notify_tx),
-                    char_b,
-                    crate::router::notify_registry::OnContactLoggedOn { char_id: char_a },
-                );
-                let _ = ctx.db.try_with_mut_snapshot(|s| -> Result<(), String> {
-                    s.char_notes.insert((char_a, 874), "rolled back".into());
-                    Ok(())
-                });
-                if let Some((code, msg)) = super::DISPATCH_TX_ERROR
-                    .try_with(|c| c.borrow_mut().take())
-                    .ok()
-                    .flatten()
-                {
-                    return Err(eve_proto::BridgeRpcError {
-                        code,
-                        message: msg,
-                        client_error: None,
-                    });
-                }
-                Ok(())
-            }),
-        ),
-    )
-    .await;
+    let scope_fail = std::sync::Arc::new(crate::router::cache_notifications::DispatchScope::new(
+        Some(char_a),
+        &*ctx.pending_notifications,
+        &ctx.notify_tx,
+    ));
+    let scoped_fail = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope_fail));
+    let fail_outcome: Result<(), eve_proto::BridgeRpcError> = {
+        scoped_fail.notify(
+            crate::router::NotificationTarget::Character(char_a),
+            "ShouldDropCaller",
+            "charid",
+            vec![],
+        );
+        scoped_fail.notify(
+            crate::router::NotificationTarget::Character(char_b),
+            "ShouldDropBystander",
+            "charid",
+            vec![],
+        );
+        crate::router::notify_registry::emit_typed_char_with_db(
+            &scoped_fail.db,
+            Some(&*scoped_fail.pending_notifications),
+            Some(&scoped_fail.notify_tx),
+            char_b,
+            crate::router::notify_registry::OnContactLoggedOn { char_id: char_a },
+        );
+        let _ = scoped_fail.db.try_with_mut_snapshot(|s| -> Result<(), String> {
+            s.char_notes.insert((char_a, 874), "rolled back".into());
+            Ok(())
+        });
+        if let Some((code, msg)) = scope_fail.take_tx_error() {
+            scope_fail.discard_staged_notifications();
+            Err(eve_proto::BridgeRpcError {
+                code,
+                message: msg,
+                client_error: None,
+            })
+        } else {
+            Ok(())
+        }
+    };
     assert_eq!(fail_outcome.unwrap_err().code, "PersistenceFailure");
     assert!(
         notify_rx.try_recv().is_err(),
@@ -373,33 +367,31 @@ async fn test_issue_874_staged_notifications_discarded_for_caller_and_bystander_
     }
 
     // Fault plan is single-use and was consumed by the failed commit; confirm a succeeding dispatch scope flushes caller + bystander notifications.
-    let ok_outcome: Result<(), eve_proto::BridgeRpcError> = super::maybe_with_dispatch_tx_error(
-        true,
-        super::maybe_with_staged_dispatch_notifications(
-            true,
-            &*ctx.pending_notifications,
-            &ctx.notify_tx,
-            crate::router::cache_notifications::with_active_dispatch_char(Some(char_a), async {
-                ctx.notify(
-                    crate::router::NotificationTarget::Character(char_b),
-                    "CommittedBystander",
-                    "charid",
-                    vec![],
-                );
-                ctx.db.with_mut_snapshot(|s| {
-                    s.char_notes.insert((char_a, 875), "committed".into());
-                });
-                if super::dispatch_check_tx_poison().is_none() {
-                    crate::router::cache_notifications::flush_staged_dispatch_notifications(
-                        &*ctx.pending_notifications,
-                        &ctx.notify_tx,
-                    );
-                }
-                Ok(())
-            }),
-        ),
-    )
-    .await;
+    let scope_ok = std::sync::Arc::new(crate::router::cache_notifications::DispatchScope::new(
+        Some(char_a),
+        &*ctx.pending_notifications,
+        &ctx.notify_tx,
+    ));
+    let scoped_ok = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope_ok));
+    let ok_outcome: Result<(), eve_proto::BridgeRpcError> = {
+        scoped_ok.notify(
+            crate::router::NotificationTarget::Character(char_b),
+            "CommittedBystander",
+            "charid",
+            vec![],
+        );
+        scoped_ok.db.with_mut_snapshot(|s| {
+            s.char_notes.insert((char_a, 875), "committed".into());
+        });
+        if eve_db::DispatchTxScope::check_tx_poisoned(scope_ok.as_ref()).is_none() {
+            crate::router::cache_notifications::flush_staged_dispatch_notifications(
+                Some(scope_ok.as_ref()),
+                &*scoped_ok.pending_notifications,
+                &scoped_ok.notify_tx,
+            );
+        }
+        Ok(())
+    };
     assert!(ok_outcome.is_ok());
     let (rx_cid, rx_notif) = notify_rx.try_recv().expect("live notify_tx on commit");
     assert_eq!(rx_cid, char_b);
@@ -489,4 +481,260 @@ fn test_issue_874_rehydrate_preserves_live_runtime_maps_on_checkpoint_sql_error(
 
     drop(ctx);
     let _ = std::fs::remove_file(&db_path);
+}
+
+#[tokio::test]
+async fn test_issue_1583_concurrent_dispatch_scopes_isolate_tx_poison_and_staging() {
+    let sqlite_path = std::env::temp_dir().join(format!(
+        "evomu_1583_concurrent_scopes_{}.sqlite",
+        std::process::id()
+    ));
+    let sqlite_wal = std::path::PathBuf::from(format!("{}-wal", sqlite_path.display()));
+    let sqlite_shm = std::path::PathBuf::from(format!("{}-shm", sqlite_path.display()));
+    let _ = std::fs::remove_file(&sqlite_path);
+    let _ = std::fs::remove_file(&sqlite_wal);
+    let _ = std::fs::remove_file(&sqlite_shm);
+
+    let seed = eve_db::WorldRepository::with_demo_seed();
+    let char_a = 90_000_001i64;
+    let char_b = 90_001_583i64;
+    let ch_a = seed.get_character(char_a).expect("demo char");
+    let uid_a = ch_a.user_id;
+    let uid_b = uid_a + 11_583;
+    let corp_id = ch_a.corporation_id;
+    let mut ch_b = ch_a.clone();
+    ch_b.character_id = char_b;
+    ch_b.user_id = uid_b;
+    ch_b.name = "Concurrent1583".into();
+    let acct_a = seed
+        .with_snapshot(|s| s.accounts.values().find(|a| a.user_id == uid_a).cloned())
+        .expect("acct_a");
+    let mut acct_b = acct_a.clone();
+    acct_b.user_id = uid_b;
+    acct_b.username = "concurrent1583".into();
+
+    let repo = eve_db::WorldRepository::open_sqlite(&sqlite_path).expect("sqlite repo");
+    let ctx = crate::router::ServerContext::with_repository(std::sync::Arc::new(repo));
+    ctx.db.with_mut_snapshot(|s| {
+        s.accounts.insert(acct_a.username.clone(), acct_a);
+        s.accounts.insert(acct_b.username.clone(), acct_b);
+        s.characters.insert(char_a, ch_a);
+        s.characters.insert(char_b, ch_b);
+    });
+    ctx.db
+        .acquire_online_lock(uid_a, 98_001, Some(char_a), true, ctx.now_unix())
+        .expect("lock a");
+    ctx.db
+        .acquire_online_lock(uid_b, 98_002, Some(char_b), true, ctx.now_unix())
+        .expect("lock b");
+    let _ = ctx.drain_notifications_for_char(char_a);
+    let _ = ctx.drain_notifications_for_char(char_b);
+
+    let mut notify_rx = ctx.notify_tx.subscribe();
+    let scope_a = std::sync::Arc::new(crate::router::cache_notifications::DispatchScope::new(
+        Some(char_a),
+        &*ctx.pending_notifications,
+        &ctx.notify_tx,
+    ));
+    let scoped_a = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope_a));
+    let scope_b = std::sync::Arc::new(crate::router::cache_notifications::DispatchScope::new(
+        Some(char_b),
+        &*ctx.pending_notifications,
+        &ctx.notify_tx,
+    ));
+    let scoped_b = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope_b));
+
+    let (a_poisoned_tx, a_poisoned_rx) = tokio::sync::oneshot::channel::<()>();
+    let (b_committed_tx, b_committed_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let task_a = async {
+        scoped_a.notify(
+            crate::router::NotificationTarget::Character(char_a),
+            "TaskAStaged",
+            "charid",
+            vec![],
+        );
+        scoped_a
+            .db
+            .set_fault_plan_for_test(eve_db::TxFaultPlan::FailAtCommit);
+        let res_a = scoped_a.db.try_with_mut_snapshot(|s| -> Result<(), String> {
+            s.char_notes.insert((char_a, 1583), "a_rolled_back".into());
+            Ok(())
+        });
+        assert!(res_a.is_err());
+        assert!(eve_db::DispatchTxScope::check_tx_poisoned(scope_a.as_ref()).is_some());
+        let _ = a_poisoned_tx.send(());
+        let _ = b_committed_rx.await;
+        scope_a.discard_staged_notifications();
+        let _ = scope_a.take_tx_error();
+    };
+
+    let task_b = async {
+        let _ = a_poisoned_rx.await;
+        assert!(eve_db::DispatchTxScope::check_tx_poisoned(scope_b.as_ref()).is_none());
+        assert!(ctx.dispatch_scope().is_none());
+        for i in 0..140_i64 {
+            scoped_b.notify(
+                crate::router::NotificationTarget::Character(char_b),
+                "TaskBStaged",
+                "charid",
+                vec![eve_proto::PyRep::Integer(i)],
+            );
+        }
+        scoped_b
+            .db
+            .try_with_mut_snapshot(|s| -> Result<(), String> {
+                s.char_notes.insert((char_b, 1583), "b_committed".into());
+                Ok(())
+            })
+            .expect("sibling DispatchScope must commit cleanly while peer scope is poisoned");
+        crate::router::cache_notifications::flush_staged_dispatch_notifications(
+            Some(scope_b.as_ref()),
+            &*scoped_b.pending_notifications,
+            &scoped_b.notify_tx,
+        );
+        let _ = b_committed_tx.send(());
+    };
+
+    tokio::join!(task_a, task_b);
+
+    ctx.db.with_snapshot(|s| {
+        assert!(!s.char_notes.contains_key(&(char_a, 1583)));
+        assert_eq!(
+            s.char_notes.get(&(char_b, 1583)).map(String::as_str),
+            Some("b_committed")
+        );
+    });
+    assert!(ctx.drain_notifications_for_char(char_a).is_empty());
+    let b_notifs = ctx.drain_notifications_for_char(char_b);
+    assert_eq!(
+        b_notifs.len(),
+        140,
+        "sibling active DispatchScope must retain 140 notifications above default 128 cap"
+    );
+    let mut rx_a = 0usize;
+    let mut rx_b = 0usize;
+    while let Ok((cid, notif)) = notify_rx.try_recv() {
+        if cid == char_a && notif.event == "TaskAStaged" {
+            rx_a += 1;
+        }
+        if cid == char_b && notif.event == "TaskBStaged" {
+            rx_b += 1;
+        }
+    }
+    assert_eq!(rx_a, 0);
+    assert_eq!(rx_b, 140);
+
+    // Concurrent real `dispatch_rpc` calls on shared `ServerContext` complete cleanly and leave `ctx` unscoped.
+    let mut sess_a = issue_874_make_session(98_001, uid_a, char_a, corp_id);
+    sess_a.role = eve_machonet::service_roles::ROLE_PLAYER;
+    ctx.sync_session(&mut sess_a);
+    let mut sess_b = issue_874_make_session(98_002, uid_b, char_b, corp_id);
+    sess_b.role = eve_machonet::service_roles::ROLE_PLAYER;
+    ctx.sync_session(&mut sess_b);
+    let kw = std::collections::HashMap::new();
+    let (rpc_a, rpc_b) = tokio::join!(
+        ctx.dispatch_rpc(&mut sess_a, "petitioner", None, "MayPetition", &[], &kw, None),
+        ctx.dispatch_rpc(&mut sess_b, "petitioner", None, "MayPetition", &[], &kw, None),
+    );
+    assert!(rpc_a.is_ok(), "concurrent dispatch_rpc A ok: {rpc_a:?}");
+    assert!(rpc_b.is_ok(), "concurrent dispatch_rpc B ok: {rpc_b:?}");
+    assert!(ctx.dispatch_scope().is_none());
+
+    drop(ctx);
+    let _ = std::fs::remove_file(&sqlite_path);
+    let _ = std::fs::remove_file(&sqlite_wal);
+    let _ = std::fs::remove_file(&sqlite_shm);
+}
+
+#[tokio::test]
+async fn test_issue_1583_nested_dispatch_rpc_reuses_outer_scope_without_early_flush() {
+    let ctx = crate::router::ServerContext::new();
+    let char_id = 90_000_001_i64;
+    let ch = ctx.db.get_character(char_id).expect("demo char");
+    ctx.db
+        .acquire_online_lock(ch.user_id, 98_101, Some(char_id), true, ctx.now_unix())
+        .expect("online lock");
+    let _ = ctx.drain_notifications_for_char(char_id);
+
+    let mut sess = issue_874_make_session(98_101, ch.user_id, char_id, ch.corporation_id);
+    sess.role = eve_machonet::service_roles::ROLE_PLAYER;
+    ctx.sync_session(&mut sess);
+    let kw = std::collections::HashMap::new();
+
+    // 1. Nested `dispatch_rpc` inside an outer `DispatchScope` reuses outer scope (`is_outer_scope == false`)
+    //    and defers notification flush until the outer scope completes.
+    let scope_outer = std::sync::Arc::new(crate::router::cache_notifications::DispatchScope::new(
+        Some(char_id),
+        &*ctx.pending_notifications,
+        &ctx.notify_tx,
+    ));
+    let scoped_ctx = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope_outer));
+    scoped_ctx.notify(
+        crate::router::NotificationTarget::Character(char_id),
+        "OuterStagedBeforeNested",
+        "charid",
+        vec![],
+    );
+    scoped_ctx
+        .dispatch_rpc(&mut sess, "petitioner", None, "MayPetition", &[], &kw, None)
+        .await
+        .expect("nested MayPetition succeeds inside outer DispatchScope");
+    assert_eq!(
+        scoped_ctx
+            .dispatch_scope()
+            .map(crate::router::cache_notifications::DispatchScope::scope_id),
+        Some(scope_outer.scope_id())
+    );
+    assert!(
+        ctx.drain_notifications_for_char(char_id).is_empty(),
+        "nested dispatch_rpc must NOT flush outer staged notifications prematurely"
+    );
+    crate::router::cache_notifications::flush_staged_dispatch_notifications(
+        Some(scope_outer.as_ref()),
+        &*scoped_ctx.pending_notifications,
+        &scoped_ctx.notify_tx,
+    );
+    let flushed: Vec<String> = ctx
+        .drain_notifications_for_char(char_id)
+        .into_iter()
+        .map(|n| n.event)
+        .collect();
+    assert_eq!(flushed, vec!["OuterStagedBeforeNested".to_string()]);
+
+    // 2. When outer `DispatchScope` is already tx-poisoned, nested `dispatch_rpc` preserves the
+    //    poison error for the outer frame and does not flush or clear it early.
+    let scope_poison = std::sync::Arc::new(crate::router::cache_notifications::DispatchScope::new(
+        Some(char_id),
+        &*ctx.pending_notifications,
+        &ctx.notify_tx,
+    ));
+    let scoped_poison = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope_poison));
+    scoped_poison.notify(
+        crate::router::NotificationTarget::Character(char_id),
+        "PoisonedStagedShouldDiscard",
+        "charid",
+        vec![],
+    );
+    scoped_poison
+        .db
+        .set_fault_plan_for_test(eve_db::TxFaultPlan::FailAtCommit);
+    let _ = scoped_poison
+        .db
+        .try_with_mut_snapshot(|s| -> Result<(), String> {
+            s.char_notes.insert((char_id, 15830), "poison_nested".into());
+            Ok(())
+        });
+    scoped_poison
+        .dispatch_rpc(&mut sess, "petitioner", None, "MayPetition", &[], &kw, None)
+        .await
+        .expect("inner read-only nested call completes while outer poison stays intact");
+    assert!(
+        eve_db::DispatchTxScope::check_tx_poisoned(scope_poison.as_ref()).is_some(),
+        "nested dispatch_rpc must preserve outer tx poison for outer frame handling"
+    );
+    assert!(ctx.drain_notifications_for_char(char_id).is_empty());
+    let _ = scope_poison.take_tx_error();
+    scope_poison.discard_staged_notifications();
+    assert!(ctx.dispatch_scope().is_none());
 }

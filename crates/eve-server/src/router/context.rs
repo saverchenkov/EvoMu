@@ -145,7 +145,7 @@ pub struct ServerContext {
 pub(crate) struct ServerContextWeak {
     instance_id: u64,
     sde: std::sync::Weak<SdeRegistry>,
-    db: std::sync::Weak<WorldRepository>,
+    db: eve_db::WeakWorldRepository,
     clock: std::sync::Weak<RankedRwLock<Arc<dyn eve_db::ServerClock>, RANK_CLOCK>>,
     systems: std::sync::Weak<SystemRegistry>,
     living_world: std::sync::Weak<LivingWorldDirector>,
@@ -427,13 +427,39 @@ impl ServerContext {
         self.db.next_notification_seq_id()
     }
 
+    /// Returns a cloned [`ServerContext`] handle bound to an explicit per-RPC [`DispatchScope`]
+    /// (`#1583`).
+    pub fn with_dispatch_scope(
+        &self,
+        scope: Arc<crate::router::cache_notifications::DispatchScope>,
+    ) -> Self {
+        let mut cloned = self.clone();
+        cloned.db = Arc::new(
+            self.db
+                .with_dispatch_scope(scope as Arc<dyn eve_db::DispatchTxScope>),
+        );
+        cloned
+    }
+
+    /// Returns the active per-RPC [`DispatchScope`] bound to this [`ServerContext`], if any.
+    pub fn dispatch_scope(&self) -> Option<&crate::router::cache_notifications::DispatchScope> {
+        crate::router::cache_notifications::dispatch_scope_from_db(&self.db)
+    }
+
+    /// Updates the active character ID inside the bound [`DispatchScope`], if one is active.
+    pub fn set_active_dispatch_char(&self, char_id: Option<i64>) {
+        if let Some(scope) = self.dispatch_scope() {
+            scope.set_active_char_id(char_id);
+        }
+    }
+
     /// Creates a non-owning weak handle referencing all shared runtime state on this `ServerContext`
     /// (`RFC-1 E-4`, `#839`, `#919`).
     pub(crate) fn downgrade(&self) -> ServerContextWeak {
         ServerContextWeak {
             instance_id: self.instance_id,
             sde: Arc::downgrade(&self.sde),
-            db: Arc::downgrade(&self.db),
+            db: self.db.downgrade(),
             clock: Arc::downgrade(&self.clock),
             systems: Arc::downgrade(&self.systems),
             living_world: Arc::downgrade(&self.living_world),
@@ -535,7 +561,7 @@ impl ServerContext {
         let (notify_tx, _) = tokio::sync::broadcast::channel(256);
         let instance_id = loop {
             let id = eve_db::generate_non_zero_u64_id();
-            if id as usize != Arc::as_ptr(&db) as usize {
+            if id as usize != db.identity_ptr() {
                 break id;
             }
         };
@@ -886,7 +912,6 @@ impl ServerContext {
         super::startup_seeds::run_startup_global_seeds(&ctx);
         ctx.install_tx_post_commit_listener();
         ctx.wire_module_deactivation_hook();
-        crate::router::dispatch::ensure_dispatch_tx_hooks_installed(&ctx.db);
         ctx
     }
 

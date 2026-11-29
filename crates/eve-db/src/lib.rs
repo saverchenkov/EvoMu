@@ -75,12 +75,12 @@ pub use inventory::{ConsumeExactOptions, ItemClassPolicy, MintItemSpec, Transfer
 pub use ledger::{JournalEntryInput, JournalMeta};
 pub use persistence::{
     generate_non_zero_u64_id, persist_failures_total, tx_panics_total, SessionOfflineListener,
-    WorldRepository,
+    WeakWorldRepository, WorldRepository,
 };
 pub use tx_engine::{
-    ChangeSet, ColdDomainDiff, Effects, EntityIdAllocator, FromTxError, PostCommitListener,
-    RowChange, TxError, TxFaultPlan, TxNotificationEffect, TxNotificationTarget, WorldTx,
-    DEFAULT_MAX_ROW_JSON_BYTES, ENTITY_ID_BLOCK_SIZE,
+    ChangeSet, ColdDomainDiff, DispatchTxScope, Effects, EntityIdAllocator, FromTxError,
+    PostCommitListener, RowChange, TxError, TxFaultPlan, TxNotificationEffect,
+    TxNotificationTarget, WorldTx, DEFAULT_MAX_ROW_JSON_BYTES, ENTITY_ID_BLOCK_SIZE,
 };
 pub use sqlite_store::{
     clear_quarantine_unreadable_override, default_quarantine_unreadable, list_quarantined_rows,

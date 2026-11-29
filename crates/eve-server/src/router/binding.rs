@@ -1838,6 +1838,7 @@ impl ServerContext {
                 PyRep::Integer(effect_id),
             ]);
             emit_typed_target_to_char_capped(
+                None,
                 db.next_notification_seq_id(),
                 Some(&**pending),
                 Some(notify_tx),
@@ -1920,6 +1921,7 @@ impl ServerContext {
                                 let mut notif = sfx_notif.clone();
                                 notif.scene = recip_scene;
                                 emit_typed_target_to_char_capped(
+                                    None,
                                     db.next_notification_seq_id(),
                                     Some(&**pending),
                                     Some(notify_tx),
@@ -1953,6 +1955,7 @@ impl ServerContext {
             });
             if let Some((mod_ids, charge_tid, reload_ms)) = auto_reload_ev {
                 emit_typed_target_to_char_capped(
+                    None,
                     db.next_notification_seq_id(),
                     Some(&**pending),
                     Some(notify_tx),
@@ -1985,7 +1988,7 @@ impl ServerContext {
         self.systems
             .set_module_deactivation_post_unlock_hook((raw_hook, post_unlock_hook));
 
-        let db_lock = Arc::downgrade(&self.db);
+        let db_lock = self.db.downgrade();
         let pending_lock = Arc::downgrade(&self.pending_notifications);
         let notify_tx_lock = self.notify_tx.clone();
         self.systems.set_target_lock_completed_hook(Arc::new(move |char_id, target_id| {
@@ -1995,6 +1998,7 @@ impl ServerContext {
             let now = db_lock.clock().now_blueos_filetime_ticks();
             let enqueue_target_ev = |rcpt_char: i64, rcpt_user: Option<u64>, sub_ev: &str, item_id: i64| {
                 emit_typed_target_to_char_capped(
+                    None,
                     db_lock.next_notification_seq_id(),
                     Some(&*pending_lock),
                     Some(&notify_tx_lock),

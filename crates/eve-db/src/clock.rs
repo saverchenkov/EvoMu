@@ -1172,7 +1172,7 @@ impl crate::WorldRepository {
     /// Reloads the persisted [`crate::WorldStateSnapshot`] directly from the attached SQLite
     /// connection without mutating in-memory state (`P2-0g`, `#908`).
     pub fn reload_snapshot_from_sqlite(&self) -> Result<crate::WorldStateSnapshot, String> {
-        let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let writer = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
         crate::sqlite_store::load_snapshot_from_sqlite(&writer.conn)
     }
 
@@ -1183,9 +1183,9 @@ impl crate::WorldRepository {
     where
         F: FnOnce(&mut crate::WorldStateSnapshot),
     {
-        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let mut writer = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut writer.working);
-        *self.published.write().unwrap_or_else(|e| e.into_inner()) =
+        *self.inner.published.write().unwrap_or_else(|e| e.into_inner()) =
             std::sync::Arc::new(writer.working.clone());
     }
 }

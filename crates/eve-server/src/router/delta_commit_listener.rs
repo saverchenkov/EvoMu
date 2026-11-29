@@ -9,11 +9,13 @@
 
 use crate::router::cache_notifications::{
     assemble_pending_notification, current_dispatch_staging_scope_id,
-    current_dispatch_staging_scope_liveness, enqueue_or_stage_pending_batch,
-    find_staged_notification_by_seq, insert_before_staged_seq_or_stage, is_active_dispatch_char,
-    pending_notifications_ptr, push_pending_notification_capped, try_stage_dispatch_notification,
-    with_matching_dispatch_transitioned_chars, NotificationTarget, PendingMachoNotification,
-    MAX_ACTIVE_RPC_NOTIFICATIONS_PER_CHAR, MAX_PENDING_NOTIFICATIONS_PER_CHAR,
+    current_dispatch_staging_scope_liveness, dispatch_scope_from_trait,
+    enqueue_or_stage_pending_batch, find_staged_notification_by_seq,
+    insert_before_staged_seq_or_stage, is_active_dispatch_char, pending_notifications_ptr,
+    push_pending_notification_capped, try_stage_dispatch_notification,
+    with_matching_dispatch_transitioned_chars, DispatchScope, NotificationTarget,
+    PendingMachoNotification, MAX_ACTIVE_RPC_NOTIFICATIONS_PER_CHAR,
+    MAX_PENDING_NOTIFICATIONS_PER_CHAR,
 };
 use crate::router::context::ServerContext;
 use crate::router::delta_projection::{
@@ -419,7 +421,9 @@ fn resolve_tx_effect_recipients(
     recipients
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_tx_effects(
+    scope: Option<&DispatchScope>,
     db: &WorldRepository,
     pend: &dyn eve_db::lock_rank::AnyRwLock<HashMap<i64, Vec<PendingMachoNotification>>>,
     notify_tx: &tokio::sync::broadcast::Sender<(i64, PendingMachoNotification)>,
@@ -490,7 +494,7 @@ fn dispatch_tx_effects(
     }
 
     if !built.is_empty() {
-        enqueue_or_stage_pending_batch(pend, notify_tx, &built);
+        enqueue_or_stage_pending_batch(scope, pend, notify_tx, &built);
     }
     (emitted_effects, records)
 }
@@ -547,7 +551,7 @@ pub(crate) fn install_tx_post_commit_listener(ctx: &ServerContext) {
     let cache = Arc::new(DeltaStateCache::new());
     ctx.db.with_snapshot(|snap| cache.seed_from_snapshot(snap));
 
-    let db_hook_w = Arc::downgrade(&ctx.db);
+    let db_hook_w = ctx.db.downgrade();
     let mut projector = DefaultDeltaProjection::wallets_only();
     projector.add_hook(Box::new(PlexAccountChangeHook {
         resolve_user_char: Box::new(move |user_id| {
@@ -558,7 +562,7 @@ pub(crate) fn install_tx_post_commit_listener(ctx: &ServerContext) {
         }),
     }));
 
-    let db_w = Arc::downgrade(&ctx.db);
+    let db_w = ctx.db.downgrade();
     let pend_w = Arc::downgrade(&ctx.pending_notifications);
     let notify_tx = ctx.notify_tx.clone();
     let sde = Arc::clone(&ctx.sde);
@@ -575,21 +579,23 @@ pub(crate) fn install_tx_post_commit_listener(ctx: &ServerContext) {
         }));
 
     ctx.db.register_post_commit_listener(Arc::new(
-        move |snap, changes, effects| {
+        move |snap, changes, effects, tx_scope| {
             let (Some(db), Some(pend)) = (db_w.upgrade(), pend_w.upgrade()) else {
                 return;
             };
+            let scope = dispatch_scope_from_trait(tx_scope);
             let now_ft = db.clock().now_blueos_filetime_ticks();
             let now_unix = db.now_unix_secs();
             // Assigned per `(owner_id, account_key)` inside `EpochLedger::record_batch`.
             let commit_epoch = 0u64;
             let staging_scope_id =
-                current_dispatch_staging_scope_id(Some(&*pend), Some(&notify_tx));
+                current_dispatch_staging_scope_id(scope, Some(&*pend), Some(&notify_tx));
 
             let (emitted_effects, mut committed_records) = if effects.notifications.is_empty() {
                 (EmittedEffectKeys::default(), Vec::new())
             } else {
                 dispatch_tx_effects(
+                    scope,
                     &db,
                     &*pend,
                     &notify_tx,
@@ -639,7 +645,7 @@ pub(crate) fn install_tx_post_commit_listener(ctx: &ServerContext) {
                     || db.next_notification_seq_id(),
                 );
                 if !materialized.is_empty() {
-                    enqueue_or_stage_pending_batch(&*pend, &notify_tx, &materialized);
+                    enqueue_or_stage_pending_batch(scope, &*pend, &notify_tx, &materialized);
                     for notif in materialized {
                         if let Some((account_key, owner_id, balance)) =
                             extract_account_change_fields(&notif.args)
@@ -660,7 +666,7 @@ pub(crate) fn install_tx_post_commit_listener(ctx: &ServerContext) {
 
             if !changes.items.is_empty() || !changes.characters.is_empty() {
                 let dispatch_scope =
-                    current_dispatch_staging_scope_liveness(Some(&*pend), Some(&notify_tx));
+                    current_dispatch_staging_scope_liveness(scope, Some(&*pend), Some(&notify_tx));
                 let in_dispatch = dispatch_scope.is_some();
                 let touched_types = collect_touched_monitor_types(changes);
                 let newly_transitioned: Vec<i64> = if !changes.characters.is_empty() {
@@ -687,6 +693,7 @@ pub(crate) fn install_tx_post_commit_listener(ctx: &ServerContext) {
 
                 let prior_transitioned = if in_dispatch {
                     with_matching_dispatch_transitioned_chars(
+                        scope,
                         Some(&*pend),
                         Some(&notify_tx),
                         |chars| chars.clone(),
@@ -697,6 +704,7 @@ pub(crate) fn install_tx_post_commit_listener(ctx: &ServerContext) {
                 };
                 let batch =
                     crate::router::delta_item_switch::collect_switched_char_same_scene_item_specs(
+                        scope,
                         in_dispatch,
                         &prior_transitioned,
                         effects.acting_char_id,
@@ -710,6 +718,7 @@ pub(crate) fn install_tx_post_commit_listener(ctx: &ServerContext) {
                     );
                 if in_dispatch && !newly_transitioned.is_empty() {
                     with_matching_dispatch_transitioned_chars(
+                        scope,
                         Some(&*pend),
                         Some(&notify_tx),
                         |chars| chars.extend(newly_transitioned.iter().copied()),
@@ -746,7 +755,7 @@ pub(crate) fn install_tx_post_commit_listener(ctx: &ServerContext) {
                         }
                     }
                     if !built.notifs.is_empty() {
-                        enqueue_or_stage_pending_batch(&*pend, &notify_tx, &built.notifs);
+                        enqueue_or_stage_pending_batch(scope, &*pend, &notify_tx, &built.notifs);
                     }
                 }
             }
@@ -778,7 +787,7 @@ where
     db.with_snapshot(|snap| cache.seed_from_snapshot(snap));
 
     let user_char_fallback: Arc<Mutex<BTreeMap<u64, i64>>> = Arc::new(Mutex::new(BTreeMap::new()));
-    let db_hook_w = Arc::downgrade(db);
+    let db_hook_w = db.downgrade();
     let fallback_map = Arc::clone(&user_char_fallback);
     let mut projector = DefaultDeltaProjection::wallets_only();
     projector.add_hook(Box::new(PlexAccountChangeHook {
@@ -801,10 +810,10 @@ where
         }),
     }));
 
-    let db_w = Arc::downgrade(db);
+    let db_w = db.downgrade();
     let sde = Arc::clone(sde);
     let fallback_writer = Arc::clone(&user_char_fallback);
-    db.register_post_commit_listener(Arc::new(move |snap, changes, _effects| {
+    db.register_post_commit_listener(Arc::new(move |snap, changes, _effects, _tx_scope| {
         if changes.is_empty() {
             return;
         }
@@ -851,11 +860,12 @@ where
 }
 
 fn insert_before_pos_with_cap(
+    scope: Option<&DispatchScope>,
     queue: &mut Vec<PendingMachoNotification>,
     mut pos: usize,
     notif: PendingMachoNotification,
 ) {
-    let cap = if is_active_dispatch_char(notif.recipient_char_id) {
+    let cap = if is_active_dispatch_char(scope, notif.recipient_char_id) {
         MAX_ACTIVE_RPC_NOTIFICATIONS_PER_CHAR
     } else {
         MAX_PENDING_NOTIFICATIONS_PER_CHAR
@@ -922,8 +932,9 @@ pub(crate) fn try_handle_legacy_account_change_emit(
     let Some(bridge) = lookup_commit_bridge(ctx) else {
         return None;
     };
+    let scope = ctx.dispatch_scope();
     let staging_scope_id =
-        current_dispatch_staging_scope_id(Some(&*ctx.pending_notifications), Some(&ctx.notify_tx));
+        current_dispatch_staging_scope_id(scope, Some(&*ctx.pending_notifications), Some(&ctx.notify_tx));
     let matching: Vec<ProjectedAccountRecord> = {
         let ledger = bridge.recent_epoch.lock().unwrap_or_else(|e| e.into_inner());
         let current_wallet_epoch = ledger.wallet_epoch(owner_id, &account_key);
@@ -1001,7 +1012,7 @@ pub(crate) fn try_handle_legacy_account_change_emit(
                     let new_tail_seq = ctx.next_notification_seq_id();
                     notif.seq_id = latest.seq_id;
                     queue[pos].seq_id = new_tail_seq;
-                    insert_before_pos_with_cap(queue, pos, notif.clone());
+                    insert_before_pos_with_cap(scope, queue, pos, notif.clone());
                     seq_updates.push((cid, latest.seq_id, new_tail_seq));
                     // Do not re-broadcast stale pre-settlement balance on `notify_tx`
                     // after `latest.seq_id` (`B_final`) was already sent at commit time.
@@ -1014,14 +1025,14 @@ pub(crate) fn try_handle_legacy_account_change_emit(
             }
             (None, Some(queues)) => {
                 let notif = make_notif();
-                push_pending_notification_capped(queues.entry(cid).or_default(), notif.clone());
+                push_pending_notification_capped(scope, queues.entry(cid).or_default(), notif.clone());
                 let _ = ctx.notify_tx.send((cid, notif.clone()));
                 emitted.push(notif);
             }
             (Some(latest), None) => {
                 if let Some(existing) = cid_records.iter().rev().find_map(|r| {
                     if (r.balance - manual_bal).abs() < 1e-6 {
-                        find_staged_notification_by_seq(&*ctx.pending_notifications, r.seq_id)
+                        find_staged_notification_by_seq(scope, &*ctx.pending_notifications, r.seq_id)
                     } else {
                         None
                     }
@@ -1030,11 +1041,12 @@ pub(crate) fn try_handle_legacy_account_change_emit(
                 } else if exact_idx_opt.is_some() {
                     // Exact balance for this staged scope was already flushed or drained.
                     emitted.push(make_notif());
-                } else if find_staged_notification_by_seq(&*ctx.pending_notifications, latest.seq_id)
+                } else if find_staged_notification_by_seq(scope, &*ctx.pending_notifications, latest.seq_id)
                     .is_some()
                 {
                     let mut notif = make_notif();
                     if let Some(new_tail_seq) = insert_before_staged_seq_or_stage(
+                        scope,
                         &ctx.db,
                         &*ctx.pending_notifications,
                         &ctx.notify_tx,
@@ -1051,6 +1063,7 @@ pub(crate) fn try_handle_legacy_account_change_emit(
             (None, None) => {
                 let notif = make_notif();
                 let _ = try_stage_dispatch_notification(
+                    scope,
                     Some(&*ctx.pending_notifications),
                     Some(&ctx.notify_tx),
                     &notif,
@@ -1372,6 +1385,7 @@ pub(crate) fn is_industry_monitor_covered(
         return false;
     }
     let scope_id = current_dispatch_staging_scope_id(
+        ctx.dispatch_scope(),
         Some(&*ctx.pending_notifications),
         Some(&ctx.notify_tx),
     );
@@ -1440,7 +1454,7 @@ pub(crate) fn build_fitted_item_trashed_args(
 #[cfg(test)]
 mod t3c2_tests {
     use super::super::cache_notifications::{
-        flush_staged_dispatch_notifications, with_staged_dispatch_notifications,
+        flush_staged_dispatch_notifications, DispatchScope,
     };
     use super::ServerContext;
     use eve_db::IskCents;
@@ -1510,8 +1524,14 @@ mod t3c2_tests {
         ctx.db.acquire_online_lock(uid, 93_203, Some(pilot_id), true, 1_700_000_500).expect("lock");
         let _ = ctx.drain_notifications_for_char(pilot_id);
 
-        with_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx, async {
-            let new_bal = ctx
+        {
+            let scope = std::sync::Arc::new(DispatchScope::new(
+                None,
+                &*ctx.pending_notifications,
+                &ctx.notify_tx,
+            ));
+            let scoped = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope));
+            let new_bal = scoped
                 .db
                 .tx("wallet_delta_t3c2", |tx| -> Result<f64, eve_db::TxError> {
                     let ch = tx.snap.characters.get_mut(&pilot_id).expect("pilot");
@@ -1520,11 +1540,14 @@ mod t3c2_tests {
                 })
                 .expect("tx");
             // Matching account delta token is deduplicated; non-matching owner passes through.
-            ctx.notify_account_change(pilot_id, "cash", pilot_id, new_bal);
-            ctx.notify_account_change(pilot_id, "cash", other_id, new_bal);
-            flush_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx);
-        })
-        .await;
+            scoped.notify_account_change(pilot_id, "cash", pilot_id, new_bal);
+            scoped.notify_account_change(pilot_id, "cash", other_id, new_bal);
+            flush_staged_dispatch_notifications(
+                Some(scope.as_ref()),
+                &*scoped.pending_notifications,
+                &scoped.notify_tx,
+            );
+        }
 
         let notifs: Vec<_> = ctx
             .drain_notifications_for_char(pilot_id)
@@ -1689,16 +1712,24 @@ mod t3c2_tests {
 
         // 1. Multi-commit dispatch: Commit 1 covers monitor; suppressed Commit 2 invalidates it so
         //    follow-up emit_industry_materials_consumed fires cleanly inside the same dispatch.
-        with_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx, async {
-            ctx.db
+        {
+            let scope = std::sync::Arc::new(DispatchScope::new(
+                None,
+                &*ctx.pending_notifications,
+                &ctx.notify_tx,
+            ));
+            let scoped = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope));
+            scoped
+                .db
                 .tx("dispatch_cover", |tx| {
                     tx.snap.items.get_mut(&trit_id).expect("trit").quantity = 400;
                     Ok::<_, eve_db::TxError>(())
                 })
                 .expect("dispatch_cover");
-            assert!(super::is_industry_monitor_covered(&ctx, mon_id, &[34]));
+            assert!(super::is_industry_monitor_covered(&scoped, mon_id, &[34]));
 
-            ctx.db
+            scoped
+                .db
                 .tx("dispatch_suppressed", |tx| {
                     tx.snap.items.get_mut(&trit_id).expect("trit").quantity = 125;
                     tx.effects.notify_character(
@@ -1710,10 +1741,10 @@ mod t3c2_tests {
                     Ok::<_, eve_db::TxError>(())
                 })
                 .expect("dispatch_suppressed");
-            assert!(!super::is_industry_monitor_covered(&ctx, mon_id, &[34]));
+            assert!(!super::is_industry_monitor_covered(&scoped, mon_id, &[34]));
 
             crate::services::notify_emitters_character_services::emit_industry_materials_consumed(
-                &ctx,
+                &scoped,
                 char_id,
                 mon_id,
                 station_id,
@@ -1724,9 +1755,12 @@ mod t3c2_tests {
                 None,
                 &[(34, 275)],
             );
-            flush_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx);
-        })
-        .await;
+            flush_staged_dispatch_notifications(
+                Some(scope.as_ref()),
+                &*scoped.pending_notifications,
+                &scoped.notify_tx,
+            );
+        }
 
         let mats: Vec<_> = ctx
             .drain_notifications_for_char(char_id)
@@ -1740,24 +1774,31 @@ mod t3c2_tests {
         );
 
         // 2. Multi-commit dispatch: Commit 2 transitions subscriber character -> purges monitor coverage.
-        with_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx, async {
-            ctx.db
+        {
+            let scope = std::sync::Arc::new(DispatchScope::new(
+                None,
+                &*ctx.pending_notifications,
+                &ctx.notify_tx,
+            ));
+            let scoped = ctx.with_dispatch_scope(scope);
+            scoped
+                .db
                 .tx("dispatch_cover_before_transition", |tx| {
                     tx.snap.items.get_mut(&trit_id).expect("trit").quantity = 100;
                     Ok::<_, eve_db::TxError>(())
                 })
                 .expect("dispatch_cover_before_transition");
-            assert!(super::is_industry_monitor_covered(&ctx, mon_id, &[34]));
+            assert!(super::is_industry_monitor_covered(&scoped, mon_id, &[34]));
 
-            ctx.db
+            scoped
+                .db
                 .tx("dispatch_undock_transition", |tx| {
                     tx.snap.characters.get_mut(&char_id).expect("char").station_id = None;
                     Ok::<_, eve_db::TxError>(())
                 })
                 .expect("dispatch_undock_transition");
-            assert!(!super::is_industry_monitor_covered(&ctx, mon_id, &[34]));
-        })
-        .await;
+            assert!(!super::is_industry_monitor_covered(&scoped, mon_id, &[34]));
+        }
     }
 
     #[tokio::test]
@@ -1835,18 +1876,24 @@ mod t3c2_tests {
                 &monitors,
             );
         });
-        with_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx, async {
-            ctx.db
+        {
+            let scope = std::sync::Arc::new(DispatchScope::new(
+                None,
+                &*ctx.pending_notifications,
+                &ctx.notify_tx,
+            ));
+            let scoped = ctx.with_dispatch_scope(scope);
+            scoped
+                .db
                 .tx("cover_in_dispatch_clear", |tx| {
                     tx.snap.items.get_mut(&trit_id).expect("trit").quantity = 350;
                     Ok::<_, eve_db::TxError>(())
                 })
                 .expect("cover_in_dispatch_clear");
-            assert!(super::is_industry_monitor_covered(&ctx, mon_a, &[34]));
-            ctx.clear_notifications_for_char(char_id);
-            assert!(!super::is_industry_monitor_covered(&ctx, mon_a, &[34]));
-        })
-        .await;
+            assert!(super::is_industry_monitor_covered(&scoped, mon_a, &[34]));
+            scoped.clear_notifications_for_char(char_id);
+            assert!(!super::is_industry_monitor_covered(&scoped, mon_a, &[34]));
+        }
     }
 
     #[test]

@@ -113,28 +113,25 @@ impl TestContext {
     }
 }
 
-/// Runs `f` inside staged dispatch notification + active acting-character scope and flushes staged
-/// notifications, enabling IT coverage of raw multi-row DB commits under a real RPC scope.
-pub async fn run_staged_dispatch_commit<F: FnOnce()>(
+/// Runs `f` inside an explicit staged dispatch notification + active acting-character scope and
+/// flushes staged notifications, enabling IT coverage of raw multi-row DB commits under a real RPC scope.
+pub async fn run_staged_dispatch_commit<F: FnOnce(&ServerContext)>(
     ctx: &ServerContext,
     acting_char_id: i64,
     f: F,
 ) {
-    super::dispatch_active_char::with_active_dispatch_char(Some(acting_char_id), async {
-        super::cache_notifications::with_staged_dispatch_notifications(
-            &*ctx.pending_notifications,
-            &ctx.notify_tx,
-            async {
-                f();
-                super::cache_notifications::flush_staged_dispatch_notifications(
-                    &*ctx.pending_notifications,
-                    &ctx.notify_tx,
-                );
-            },
-        )
-        .await;
-    })
-    .await;
+    let scope = std::sync::Arc::new(super::cache_notifications::DispatchScope::new(
+        Some(acting_char_id),
+        &*ctx.pending_notifications,
+        &ctx.notify_tx,
+    ));
+    let scoped_ctx = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope));
+    f(&scoped_ctx);
+    super::cache_notifications::flush_staged_dispatch_notifications(
+        Some(&*scope),
+        &*ctx.pending_notifications,
+        &ctx.notify_tx,
+    );
 }
 
 impl Default for TestContext {

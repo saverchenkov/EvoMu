@@ -117,7 +117,7 @@ fn clock_and_open_sqlite_and_auth_runtime_edges() {
 
     // Populate AuthRuntimeState & prune_expired_auth_runtime + save_to_sqlite
     {
-        let mut st = repo.auth_runtime.write().unwrap();
+        let mut st = repo.inner.auth_runtime.write().unwrap();
         st.revoked_jtis.insert("jti-expired".into());
         st.revoked_jti_expiries.insert("jti-expired".into(), 1_700_000_100);
         st.revoked_jtis.insert("jti-active".into());
@@ -157,7 +157,7 @@ fn clock_and_open_sqlite_and_auth_runtime_edges() {
     repo.save_to_sqlite(&exported_db).unwrap();
     repo.prune_expired_auth_runtime(1_700_000_500);
     {
-        let st = repo.auth_runtime.read().unwrap();
+        let st = repo.inner.auth_runtime.read().unwrap();
         assert!(!st.revoked_jtis.contains("jti-expired"));
         assert!(st.revoked_jtis.contains("jti-active"));
         assert!(!st.refresh_tokens.contains_key("tok-expired"));
@@ -168,7 +168,7 @@ fn clock_and_open_sqlite_and_auth_runtime_edges() {
     // Reopen exported db and verify AuthRuntimeState persisted
     let repo2 = WorldRepository::open_sqlite(&exported_db).unwrap();
     {
-        let st = repo2.auth_runtime.read().unwrap();
+        let st = repo2.inner.auth_runtime.read().unwrap();
         assert!(st.revoked_jtis.contains("jti-active"));
         assert!(st.kicked_users.contains_key(&20));
     }
@@ -228,7 +228,7 @@ fn snapshot_path_extensions_errors_wal_tail_and_drop_checkpoint() {
         repo.with_mut_snapshot(|s| {
             s.next_entity_id += 1;
         });
-        assert!(repo.pending_wal_records.load(Ordering::Relaxed) > 0);
+        assert!(repo.inner.pending_wal_records.load(Ordering::Relaxed) > 0);
         // Drop triggers checkpoint because pending_wal_records > 0
     }
     // Reloading after Drop has updated snapshot
@@ -337,7 +337,7 @@ fn try_with_snapshot_and_try_with_mut_snapshot_rollback_edges() {
     });
     assert_eq!(repo.with_snapshot(|s| s.next_entity_id), pre_id + 5);
     {
-        let _p = repo.published.write().unwrap();
+        let _p = repo.inner.published.write().unwrap();
         assert!(repo.try_with_snapshot(|s| s.next_entity_id).is_none());
     }
     assert!(repo.try_with_snapshot(|s| s.next_entity_id).is_some());

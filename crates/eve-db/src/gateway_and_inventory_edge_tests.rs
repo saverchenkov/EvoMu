@@ -292,17 +292,17 @@ fn test_verify_quasar_bearer_jwt_and_dev_token_validations() {
 
     // set_online_session_peer_ip verifies os.session_id == session_id
     repo.set_online_session_peer_ip(uid, session_id + 1, "127.0.0.1");
-    let rt = repo.auth_runtime.read().unwrap();
+    let rt = repo.inner.auth_runtime.read().unwrap();
     assert_eq!(rt.online_session_ips.get(&uid), None);
     drop(rt);
 
     repo.set_online_session_peer_ip(uid, session_id, "127.0.0.1");
-    let rt = repo.auth_runtime.read().unwrap();
+    let rt = repo.inner.auth_runtime.read().unwrap();
     assert!(rt.online_session_ips.get(&uid).is_some());
     drop(rt);
 
     // 1. Quasar SSO token with character_id == 0 and user_id > 0 returns user token
-    let sso_secret = repo.auth_runtime.read().unwrap().jwt_signing_secret;
+    let sso_secret = repo.inner.auth_runtime.read().unwrap().jwt_signing_secret;
     let claims_user = SsoTokenClaims {
         sub: format!("USER:EVE:{uid}"),
         name: "dev_user".into(),
@@ -614,6 +614,7 @@ fn test_auth_runtime_state_persists_and_prunes_across_sqlite_restart() {
         .unwrap();
     assert!(repo.revoke_sso_refresh_token(&bundle_expired.access_token));
     let expired_jti = repo
+        .inner
         .auth_runtime
         .read()
         .unwrap()
@@ -665,6 +666,7 @@ fn test_auth_runtime_state_persists_and_prunes_across_sqlite_restart() {
         // Expired revoked JTI was pruned on mint/kick/reload (`exp <= now + 10`), while active revoked JTI stays!
         assert!(
             !reloaded
+                .inner
                 .auth_runtime
                 .read()
                 .unwrap()

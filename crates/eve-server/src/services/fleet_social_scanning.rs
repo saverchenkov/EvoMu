@@ -1917,6 +1917,7 @@ pub(crate) fn emit_signal_tracker_deltas_with_db(
         };
         for &(cid, uid) in &recips {
             crate::router::notify_registry::emit_typed_target_to_char_with_id_type(
+                crate::router::cache_notifications::dispatch_scope_from_db(db),
                 db.next_notification_seq_id(),
                 pending_notifications,
                 notify_tx,
@@ -1956,6 +1957,7 @@ pub(crate) fn emit_signal_tracker_deltas_with_db(
             };
             for &(cid, uid) in &recips {
                 crate::router::notify_registry::emit_typed_target_to_char_with_id_type(
+                    crate::router::cache_notifications::dispatch_scope_from_db(db),
                     db.next_notification_seq_id(),
                     pending_notifications,
                     notify_tx,
@@ -2142,6 +2144,7 @@ pub(crate) fn emit_signal_tracker_site_removed_with_db(
         };
         for &(cid, uid) in &recips {
             crate::router::notify_registry::emit_typed_target_to_char_with_id_type(
+                crate::router::cache_notifications::dispatch_scope_from_db(db),
                 db.next_notification_seq_id(),
                 Some(pending_notifications),
                 Some(notify_tx),
@@ -2161,6 +2164,7 @@ pub(crate) fn emit_signal_tracker_site_removed_with_db(
         };
         for &(cid, uid) in &recips {
             crate::router::notify_registry::emit_typed_target_to_char_with_id_type(
+                crate::router::cache_notifications::dispatch_scope_from_db(db),
                 db.next_notification_seq_id(),
                 Some(pending_notifications),
                 Some(notify_tx),

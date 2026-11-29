@@ -1183,7 +1183,7 @@ async fn macho_bind_error_mappings_lagged_broadcasts_and_multilogin_displacement
 async fn wave5b_b4_session_wire_bound_objects_notifications_logoff_and_warp_regressions() {
     use crate::router::binding::MAX_BOUND_OBJECTS_PER_SESSION;
     use crate::router::cache_notifications::{
-        with_active_dispatch_char, MAX_PENDING_NOTIFICATIONS_PER_CHAR,
+        flush_staged_dispatch_notifications, DispatchScope, MAX_PENDING_NOTIFICATIONS_PER_CHAR,
     };
 
     let ctx = Arc::new(ServerContext::new().with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED));
@@ -1349,17 +1349,27 @@ async fn wave5b_b4_session_wire_bound_objects_notifications_logoff_and_warp_regr
             .unwrap();
         ctx.clear_notifications_for_char(char_id);
 
-        with_active_dispatch_char(Some(char_id), async {
+        {
+            let scope = std::sync::Arc::new(DispatchScope::new(
+                Some(char_id),
+                &*ctx.pending_notifications,
+                &ctx.notify_tx,
+            ));
+            let scoped = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope));
             for i in 0..250 {
-                ctx.notify(
+                scoped.notify(
                     crate::router::NotificationTarget::Character(char_id),
                     "OnItemChange",
                     "charid",
                     vec![PyRep::Integer(i)],
                 );
             }
-        })
-        .await;
+            flush_staged_dispatch_notifications(
+                Some(scope.as_ref()),
+                &*scoped.pending_notifications,
+                &scoped.notify_tx,
+            );
+        }
         let drained = ctx.drain_notifications_for_char(char_id);
         assert_eq!(
             drained.len(),

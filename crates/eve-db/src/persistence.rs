@@ -11,8 +11,9 @@ use crate::lock_rank::{
 };
 use crate::sqlite_store;
 use crate::tx_engine::{
-    apply_changeset_to_sqlite, validate_changeset, ChangeSet, Effects, EntityIdAllocator,
-    PostCommitListener, TxError, TxFaultPlan, TxSqlExecutor, WorldTx, DEFAULT_MAX_ROW_JSON_BYTES,
+    apply_changeset_to_sqlite, validate_changeset, ChangeSet, DispatchTxScope, Effects,
+    EntityIdAllocator, PostCommitListener, TxError, TxFaultPlan, TxSqlExecutor, WorldTx,
+    DEFAULT_MAX_ROW_JSON_BYTES,
 };
 use crate::types::AuthRuntimeState;
 use crate::types::*;
@@ -545,8 +546,8 @@ pub(crate) struct WorldWriter {
 /// Callback invoked after a committed transaction terminates or replaces a character session.
 pub type SessionOfflineListener = std::sync::Arc<dyn Fn(&[i64]) + Send + Sync>;
 
-/// Encapsulated transactional world repository backed by SQLite (`D-3`, `D-4`, `RFC-2 §3.2`).
-pub struct WorldRepository {
+/// Shared transactional state owned by [`WorldRepository`] (`#1583`).
+pub(crate) struct WorldRepositoryInner {
     pub(crate) instance_id: u64,
     pub(crate) published: std::sync::RwLock<std::sync::Arc<WorldStateSnapshot>>,
     pub(crate) writer: RankedMutex<WorldWriter, RANK_WORLD_INNER>,
@@ -578,14 +579,41 @@ pub struct WorldRepository {
         HashMap<&'static str, Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>>,
         RANK_LEAF,
     >,
-    /// Per-repository callback invoked when `WorldRepository::tx` aborts on an infra/TxError.
-    pub(crate) tx_error_hook: std::sync::RwLock<Option<fn(&TxError)>>,
-    /// Per-repository callback queried on `WorldRepository::tx` entry for scope poisoning.
-    pub(crate) tx_poison_check_hook: std::sync::RwLock<Option<fn() -> Option<String>>>,
 }
 
 #[cfg(any(test, feature = "legacy-json-snapshot"))]
-impl Drop for WorldRepository {
+impl WorldRepositoryInner {
+    pub(crate) fn wal_path_for(path: &Path) -> std::path::PathBuf {
+        path.with_extension("json.wal")
+    }
+
+    fn save_snapshot_locked(&self, target: &Path, snap: &WorldStateSnapshot) -> Result<(), String> {
+        use std::io::Write as _;
+        let bytes = serde_json::to_vec(snap).map_err(|e| e.to_string())?;
+        let tmp_path = target.with_extension("json.tmp");
+        {
+            let mut tmp_file = std::fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
+            tmp_file.write_all(&bytes).map_err(|e| e.to_string())?;
+            tmp_file.sync_all().map_err(|e| e.to_string())?;
+        }
+        std::fs::rename(&tmp_path, target).map_err(|e| e.to_string())?;
+        let wal_path = Self::wal_path_for(target);
+        if wal_path.exists() {
+            let wal_tmp = target.with_extension("json.wal.tmp");
+            if let Ok(empty_wal) = std::fs::File::create(&wal_tmp) {
+                let _ = empty_wal.sync_all();
+                let _ = std::fs::rename(&wal_tmp, &wal_path);
+            }
+            let _ = std::fs::remove_file(&wal_path);
+        }
+        self.pending_wal_records
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[cfg(any(test, feature = "legacy-json-snapshot"))]
+impl Drop for WorldRepositoryInner {
     fn drop(&mut self) {
         if let Some(ref p) = self.snapshot_path {
             if self
@@ -600,6 +628,33 @@ impl Drop for WorldRepository {
             }
         }
     }
+}
+
+/// Non-owning weak handle to a [`WorldRepository`]'s shared backing store (`#1583`).
+///
+/// Downgrades the shared `Arc<WorldRepositoryInner>` rather than a per-RPC scoped
+/// `Arc<WorldRepository>`, and upgrades to an unscoped `WorldRepository` (`dispatch_scope: None`).
+#[derive(Clone, Default)]
+pub struct WeakWorldRepository {
+    inner: std::sync::Weak<WorldRepositoryInner>,
+}
+
+impl WeakWorldRepository {
+    /// Upgrades to an unscoped [`WorldRepository`] if the shared backing repository is still alive.
+    pub fn upgrade(&self) -> Option<std::sync::Arc<WorldRepository>> {
+        self.inner.upgrade().map(|inner| {
+            std::sync::Arc::new(WorldRepository {
+                inner,
+                dispatch_scope: None,
+            })
+        })
+    }
+}
+
+/// Encapsulated transactional world repository backed by SQLite (`D-3`, `D-4`, `RFC-2 §3.2`).
+pub struct WorldRepository {
+    pub(crate) inner: std::sync::Arc<WorldRepositoryInner>,
+    dispatch_scope: Option<std::sync::Arc<dyn DispatchTxScope>>,
 }
 
 impl Default for WorldRepository {
@@ -622,111 +677,89 @@ impl WorldRepository {
         entity_ids.replace_referenced_ids(working.collect_referenced_entity_ids());
         let published = std::sync::Arc::new(working.clone());
         Self {
-            instance_id: Self::next_instance_id(),
-            published: std::sync::RwLock::new(published),
-            writer: RankedMutex::new(WorldWriter {
-                working,
-                conn,
-                seq: initial_seq,
+            inner: std::sync::Arc::new(WorldRepositoryInner {
+                instance_id: Self::next_instance_id(),
+                published: std::sync::RwLock::new(published),
+                writer: RankedMutex::new(WorldWriter {
+                    working,
+                    conn,
+                    seq: initial_seq,
+                }),
+                entity_ids,
+                sqlite_path,
+                auth_runtime: RankedRwLock::new(auth_runtime),
+                session_scene_epochs: RankedRwLock::new(HashMap::new()),
+                clock: RankedRwLock::new(std::sync::Arc::new(
+                    crate::clock::VirtualServerClock::new(),
+                )),
+                #[cfg(any(test, feature = "legacy-json-snapshot"))]
+                wal_lock: RankedMutex::new(()),
+                #[cfg(any(test, feature = "legacy-json-snapshot"))]
+                snapshot_path: None,
+                #[cfg(any(test, feature = "legacy-json-snapshot"))]
+                pending_wal_records: std::sync::atomic::AtomicUsize::new(0),
+                state_epoch: std::sync::atomic::AtomicU64::new(1),
+                combat_state_epoch: std::sync::atomic::AtomicU64::new(1),
+                combat_runtime_epoch: std::sync::atomic::AtomicU64::new(1),
+                tx_commit_count: std::sync::atomic::AtomicU64::new(0),
+                post_commit_listeners: std::sync::Mutex::new(Vec::new()),
+                session_offline_listeners: std::sync::Mutex::new(Vec::new()),
+                next_listener_id: std::sync::atomic::AtomicU64::new(1),
+                fault_plan: std::sync::atomic::AtomicU64::new(0),
+                next_system_lifecycle_generation: std::sync::atomic::AtomicU64::new(1),
+                next_notification_seq_id: std::sync::atomic::AtomicU64::new(1),
+                host_wiki_pve_catalog_autoload: std::sync::atomic::AtomicBool::new(false),
+                transient_runtime_slots: RankedRwLock::new(HashMap::new()),
             }),
-            entity_ids,
-            sqlite_path,
-            auth_runtime: RankedRwLock::new(auth_runtime),
-            session_scene_epochs: RankedRwLock::new(HashMap::new()),
-            clock: RankedRwLock::new(std::sync::Arc::new(
-                crate::clock::VirtualServerClock::new(),
-            )),
-            #[cfg(any(test, feature = "legacy-json-snapshot"))]
-            wal_lock: RankedMutex::new(()),
-            #[cfg(any(test, feature = "legacy-json-snapshot"))]
-            snapshot_path: None,
-            #[cfg(any(test, feature = "legacy-json-snapshot"))]
-            pending_wal_records: std::sync::atomic::AtomicUsize::new(0),
-            state_epoch: std::sync::atomic::AtomicU64::new(1),
-            combat_state_epoch: std::sync::atomic::AtomicU64::new(1),
-            combat_runtime_epoch: std::sync::atomic::AtomicU64::new(1),
-            tx_commit_count: std::sync::atomic::AtomicU64::new(0),
-            post_commit_listeners: std::sync::Mutex::new(Vec::new()),
-            session_offline_listeners: std::sync::Mutex::new(Vec::new()),
-            next_listener_id: std::sync::atomic::AtomicU64::new(1),
-            fault_plan: std::sync::atomic::AtomicU64::new(0),
-            next_system_lifecycle_generation: std::sync::atomic::AtomicU64::new(1),
-            next_notification_seq_id: std::sync::atomic::AtomicU64::new(1),
-            host_wiki_pve_catalog_autoload: std::sync::atomic::AtomicBool::new(false),
-            transient_runtime_slots: RankedRwLock::new(HashMap::new()),
-            tx_error_hook: std::sync::RwLock::new(None),
-            tx_poison_check_hook: std::sync::RwLock::new(None),
+            dispatch_scope: None,
         }
     }
 
-    /// Registers a per-repository callback invoked whenever `self.tx` aborts due to an
-    /// infrastructure/transaction error (`TxError::Persist`, `TxError::Panicked`,
-    /// `TxError::NonFinite`, `TxError::RowLimit`). User closure business errors do not trigger it.
-    pub fn set_tx_error_hook(&self, hook: Option<fn(&TxError)>) {
-        *self.tx_error_hook.write().unwrap_or_else(|e| e.into_inner()) = hook;
-    }
-
-    /// Returns whether a transaction error hook is currently installed on this repository.
-    pub fn has_tx_error_hook(&self) -> bool {
-        self.tx_error_hook
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
-    }
-
-    /// Registers a per-repository callback queried at the start of `self.tx` to detect whether
-    /// the active dispatch transaction scope is already poisoned by an earlier transaction failure.
-    pub fn set_tx_poison_check_hook(&self, hook: Option<fn() -> Option<String>>) {
-        *self
-            .tx_poison_check_hook
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = hook;
-    }
-
-    /// Returns whether a transaction poison-check hook is currently installed on this repository.
-    pub fn has_tx_poison_check_hook(&self) -> bool {
-        self.tx_poison_check_hook
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
-    }
-
-    /// Atomically installs both transaction hooks only when their slots are empty, avoiding
-    /// read-then-write double-locking while preserving any pre-installed custom hook.
-    pub fn install_tx_hooks_if_unset(
-        &self,
-        error_hook: fn(&TxError),
-        poison_hook: fn() -> Option<String>,
-    ) {
-        let mut err_slot = self.tx_error_hook.write().unwrap_or_else(|e| e.into_inner());
-        if err_slot.is_none() {
-            *err_slot = Some(error_hook);
+    /// Returns a scoped [`WorldRepository`] handle sharing `self.inner` with `scope` attached (`#1583`).
+    pub fn with_dispatch_scope(&self, scope: std::sync::Arc<dyn DispatchTxScope>) -> Self {
+        Self {
+            inner: std::sync::Arc::clone(&self.inner),
+            dispatch_scope: Some(scope),
         }
-        drop(err_slot);
-        let mut poison_slot = self
-            .tx_poison_check_hook
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        if poison_slot.is_none() {
-            *poison_slot = Some(poison_hook);
+    }
+
+    /// Returns the attached [`DispatchTxScope`], if this handle is scoped to an active dispatch (`#1583`).
+    pub fn dispatch_scope(&self) -> Option<&std::sync::Arc<dyn DispatchTxScope>> {
+        self.dispatch_scope.as_ref()
+    }
+
+    /// Downgrades the shared backing store into an unscoped [`WeakWorldRepository`] (`#1583`).
+    pub fn downgrade(&self) -> WeakWorldRepository {
+        WeakWorldRepository {
+            inner: std::sync::Arc::downgrade(&self.inner),
         }
+    }
+
+    /// Returns a stable process-local identity key for the backing repository across unscoped and
+    /// per-RPC scoped handles (`#1583`).
+    pub fn identity_ptr(&self) -> usize {
+        std::sync::Arc::as_ptr(&self.inner) as usize
+    }
+
+    #[cfg(any(test, feature = "legacy-json-snapshot"))]
+    pub(crate) fn set_snapshot_path_on_init(&mut self, snapshot_path: Option<std::path::PathBuf>) {
+        std::sync::Arc::get_mut(&mut self.inner)
+            .expect("unique WorldRepositoryInner during initialization")
+            .snapshot_path = snapshot_path;
     }
 
     #[inline]
     pub(crate) fn record_tx_error(&self, err: &TxError) {
-        let hook = *self.tx_error_hook.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(hook) = hook {
-            hook(err);
+        if let Some(scope) = self.dispatch_scope.as_deref() {
+            scope.record_tx_error(err);
         }
     }
 
     #[inline]
     pub(crate) fn check_tx_poison(&self) -> Option<String> {
-        let hook = *self
-            .tx_poison_check_hook
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        hook.and_then(|f| f())
+        self.dispatch_scope
+            .as_deref()
+            .and_then(|scope| scope.check_tx_poisoned())
     }
 
     pub(crate) fn next_instance_id() -> u64 {
@@ -735,7 +768,7 @@ impl WorldRepository {
 
     /// Returns the non-zero random instance ID of this [`WorldRepository`].
     pub fn instance_id(&self) -> u64 {
-        self.instance_id
+        self.inner.instance_id
     }
 
     /// Updates the cached live scene epoch for `session_id` (`#1190`).
@@ -744,6 +777,7 @@ impl WorldRepository {
             return;
         }
         let mut epochs = self
+            .inner
             .session_scene_epochs
             .write()
             .unwrap_or_else(|e| e.into_inner());
@@ -759,6 +793,7 @@ impl WorldRepository {
             return;
         }
         let mut epochs = self
+            .inner
             .session_scene_epochs
             .write()
             .unwrap_or_else(|e| e.into_inner());
@@ -771,6 +806,7 @@ impl WorldRepository {
             return 0;
         }
         let epochs = self
+            .inner
             .session_scene_epochs
             .read()
             .unwrap_or_else(|e| e.into_inner());
@@ -786,13 +822,15 @@ impl WorldRepository {
 
     /// Returns whether this repository may lazily load host-local wiki PvE content files (`#1583`).
     pub fn host_wiki_pve_catalog_autoload(&self) -> bool {
-        self.host_wiki_pve_catalog_autoload
+        self.inner
+            .host_wiki_pve_catalog_autoload
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Enables or disables lazy host-local wiki PvE content loading scoped to this repository (`#1583`).
     pub fn set_host_wiki_pve_catalog_autoload(&self, enabled: bool) {
-        self.host_wiki_pve_catalog_autoload
+        self.inner
+            .host_wiki_pve_catalog_autoload
             .store(enabled, std::sync::atomic::Ordering::Release);
     }
 
@@ -803,6 +841,7 @@ impl WorldRepository {
         key: &'static str,
     ) -> Option<Option<std::sync::Arc<T>>> {
         let guard = self
+            .inner
             .transient_runtime_slots
             .read()
             .unwrap_or_else(|e| e.into_inner());
@@ -830,6 +869,7 @@ impl WorldRepository {
     ) {
         let boxed = val.map(|arc| -> std::sync::Arc<dyn std::any::Any + Send + Sync> { arc });
         let mut guard = self
+            .inner
             .transient_runtime_slots
             .write()
             .unwrap_or_else(|e| e.into_inner());
@@ -839,6 +879,7 @@ impl WorldRepository {
     /// Clears an ephemeral per-repository runtime slot back to unset.
     pub fn clear_transient_runtime_slot(&self, key: &'static str) {
         let mut guard = self
+            .inner
             .transient_runtime_slots
             .write()
             .unwrap_or_else(|e| e.into_inner());
@@ -858,6 +899,7 @@ impl WorldRepository {
         let any_arc: std::sync::Arc<dyn std::any::Any + Send + Sync> =
             std::sync::Arc::clone(&candidate) as std::sync::Arc<dyn std::any::Any + Send + Sync>;
         let mut guard = self
+            .inner
             .transient_runtime_slots
             .write()
             .unwrap_or_else(|e| e.into_inner());
@@ -878,51 +920,64 @@ impl WorldRepository {
 
     /// Allocates a monotonically increasing, non-zero lifecycle generation scoped to this repository.
     pub fn allocate_system_lifecycle_generation(&self) -> u64 {
-        self.next_system_lifecycle_generation
+        self.inner
+            .next_system_lifecycle_generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Returns a monotonically increasing sequence ID for `PendingMachoNotification` scoped to this repository (`#1583`).
     pub fn next_notification_seq_id(&self) -> u64 {
-        self.next_notification_seq_id
+        self.inner
+            .next_notification_seq_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Returns a monotonic state epoch incremented on every snapshot commit or load (`#592`).
     pub fn state_epoch(&self) -> u64 {
-        self.state_epoch.load(std::sync::atomic::Ordering::Acquire)
+        self.inner
+            .state_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Returns a monotonic epoch incremented whenever persisted crimewatch/combat runtime state
     /// changes on commit or when a snapshot load replaces state (`#592`).
     pub fn combat_state_epoch(&self) -> u64 {
-        self.combat_state_epoch.load(std::sync::atomic::Ordering::Acquire)
+        self.inner
+            .combat_state_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Returns a monotonic epoch incremented only when `combat_crimewatch_state` itself changes
     /// on commit or when a snapshot load/restore replaces state (`#1238`).
     pub fn combat_runtime_epoch(&self) -> u64 {
-        self.combat_runtime_epoch.load(std::sync::atomic::Ordering::Acquire)
+        self.inner
+            .combat_runtime_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Returns the total number of non-empty transactions committed by [`Self::tx`].
     pub fn tx_commit_count(&self) -> u64 {
-        self.tx_commit_count.load(std::sync::atomic::Ordering::Acquire)
+        self.inner
+            .tx_commit_count
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Returns the number of uncompacted WAL delta records pending snapshot checkpoint.
     #[cfg(any(test, feature = "legacy-json-snapshot"))]
     pub fn pending_wal_records_count(&self) -> usize {
-        self.pending_wal_records
+        self.inner
+            .pending_wal_records
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Registers a post-commit listener invoked inside the writer critical section in commit order.
     pub fn register_post_commit_listener(&self, listener: PostCommitListener) -> u64 {
         let id = self
+            .inner
             .next_listener_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut guard = self
+            .inner
             .post_commit_listeners
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -933,6 +988,7 @@ impl WorldRepository {
     /// Unregisters a previously registered post-commit listener.
     pub fn remove_post_commit_listener(&self, id: u64) {
         let mut guard = self
+            .inner
             .post_commit_listeners
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -942,9 +998,11 @@ impl WorldRepository {
     /// Registers a listener notified when a committed transaction removes or replaces a character session.
     pub fn register_session_offline_listener(&self, listener: SessionOfflineListener) -> u64 {
         let id = self
+            .inner
             .next_listener_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut guard = self
+            .inner
             .session_offline_listeners
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -955,6 +1013,7 @@ impl WorldRepository {
     /// Unregisters a previously registered session-offline listener.
     pub fn remove_session_offline_listener(&self, id: u64) {
         let mut guard = self
+            .inner
             .session_offline_listeners
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -963,12 +1022,12 @@ impl WorldRepository {
 
     /// Returns a reference to the external block-persisted [`EntityIdAllocator`].
     pub fn entity_id_allocator(&self) -> &EntityIdAllocator {
-        &self.entity_ids
+        &self.inner.entity_ids
     }
 
     /// Runs `f` with a shared reference to the backing SQLite connection if the writer mutex is uncontended.
     pub fn try_with_sqlite_conn<R>(&self, f: impl FnOnce(&rusqlite::Connection) -> R) -> Option<R> {
-        self.writer.try_lock().ok().map(|w| f(&w.conn))
+        self.inner.writer.try_lock().ok().map(|w| f(&w.conn))
     }
 
     /// Runs `f` with exclusive access to the backing SQLite connection if the writer mutex is uncontended.
@@ -976,37 +1035,41 @@ impl WorldRepository {
         &self,
         f: impl FnOnce(&mut rusqlite::Connection) -> R,
     ) -> Option<R> {
-        self.writer.try_lock().ok().map(|mut w| f(&mut w.conn))
+        self.inner.writer.try_lock().ok().map(|mut w| f(&mut w.conn))
     }
 
     /// Runs `f` with exclusive access to the backing SQLite connection under the writer lock.
     pub fn with_sqlite_conn<R>(&self, f: impl FnOnce(&mut rusqlite::Connection) -> R) -> R {
-        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let mut writer = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut writer.conn)
     }
 
     /// Configures a single-use [`TxFaultPlan`] injected on the next non-empty commit (`#915`).
     #[doc(hidden)]
     pub fn set_fault_plan_for_test(&self, plan: TxFaultPlan) {
-        self.fault_plan
+        self.inner
+            .fault_plan
             .store(plan.encode(), std::sync::atomic::Ordering::SeqCst);
     }
 
     #[inline]
     pub(crate) fn bump_state_epoch(&self) {
-        self.state_epoch
+        self.inner
+            .state_epoch
             .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     #[inline]
     pub(crate) fn bump_combat_state_epoch(&self) {
-        self.combat_state_epoch
+        self.inner
+            .combat_state_epoch
             .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     #[inline]
     pub(crate) fn bump_combat_runtime_epoch(&self) {
-        self.combat_runtime_epoch
+        self.inner
+            .combat_runtime_epoch
             .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
@@ -1014,17 +1077,18 @@ impl WorldRepository {
     pub fn is_ephemeral_in_memory(&self) -> bool {
         #[cfg(any(test, feature = "legacy-json-snapshot"))]
         {
-            self.sqlite_path.is_none() && self.snapshot_path.is_none()
+            self.inner.sqlite_path.is_none() && self.inner.snapshot_path.is_none()
         }
         #[cfg(not(any(test, feature = "legacy-json-snapshot")))]
         {
-            self.sqlite_path.is_none()
+            self.inner.sqlite_path.is_none()
         }
     }
 
     /// Returns the shared [`crate::clock::ServerClock`] for this repository (`T-7`).
     pub fn clock(&self) -> std::sync::Arc<dyn crate::clock::ServerClock> {
-        self.clock
+        self.inner
+            .clock
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -1032,7 +1096,7 @@ impl WorldRepository {
 
     /// Replaces the [`crate::clock::ServerClock`] used by this repository (`T-7`).
     pub fn set_clock(&self, clock: std::sync::Arc<dyn crate::clock::ServerClock>) {
-        *self.clock.write().unwrap_or_else(|e| e.into_inner()) = clock;
+        *self.inner.clock.write().unwrap_or_else(|e| e.into_inner()) = clock;
     }
 
     /// Returns the current server Unix timestamp in seconds from the injected [`crate::clock::ServerClock`] (`T-7`).
@@ -1042,7 +1106,7 @@ impl WorldRepository {
 
     #[cfg(any(test, feature = "legacy-json-snapshot"))]
     pub(crate) fn wal_path_for(path: &Path) -> std::path::PathBuf {
-        path.with_extension("json.wal")
+        WorldRepositoryInner::wal_path_for(path)
     }
 
     #[cfg(any(test, feature = "legacy-json-snapshot"))]
@@ -1098,13 +1162,13 @@ impl WorldRepository {
 
     /// Returns all rows quarantined into `quarantine_rows` in the backing SQLite database (`#906`).
     pub fn quarantined_rows(&self) -> Result<Vec<sqlite_store::QuarantinedRow>, String> {
-        let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let writer = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
         sqlite_store::list_quarantined_rows(&writer.conn)
     }
 
     /// Returns the file path of the backing SQLite database if opened via [`Self::open_sqlite`].
     pub fn sqlite_path(&self) -> Option<&Path> {
-        self.sqlite_path.as_deref()
+        self.inner.sqlite_path.as_deref()
     }
 
     /// Returns the persisted `world_meta.unrebased_clock_offset_secs` from the backing SQLite database (`#1061`).
@@ -1122,8 +1186,13 @@ impl WorldRepository {
         let snap = self.read_state();
         let offset_secs = self.clock().offset_secs();
         let unrebased_offset_secs = self.persisted_unrebased_clock_offset_secs()?;
-        let auth_rt = self.auth_runtime.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let mut writer = repo.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let auth_rt = self
+            .inner
+            .auth_runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut writer = repo.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
         sqlite_store::replace_sqlite_from_snapshot(&mut writer.conn, &snap)?;
         sqlite_store::system_checkpoint::persist_clock_offset_secs(&writer.conn, offset_secs)?;
         sqlite_store::system_checkpoint::persist_unrebased_clock_offset_secs(
@@ -1139,11 +1208,15 @@ impl WorldRepository {
     /// `AuthRuntimeState` and SQLite storage relative to `now_unix` (`#540`).
     pub fn prune_expired_auth_runtime(&self, now_unix: u64) -> usize {
         let (mem_pruned, cutoff) = {
-            let mut rt = self.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
+            let mut rt = self
+                .inner
+                .auth_runtime
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             let mem_pruned = sqlite_store::prune_auth_runtime_locked(&mut rt, now_unix);
             (mem_pruned, rt.last_auth_now_unix)
         };
-        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let mut writer = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
         let _ = sqlite_store::persist_prune_expired(&mut writer.conn, cutoff);
         mem_pruned
     }
@@ -1283,34 +1356,14 @@ impl WorldRepository {
             } else {
                 repo.save_snapshot_to_file(p)?;
             }
-            repo.snapshot_path = snapshot_path;
+            repo.set_snapshot_path_on_init(snapshot_path);
         }
         Ok(repo)
     }
     /// Serializes and atomically flushes the in-memory world snapshot to disk.
     #[cfg(any(test, feature = "legacy-json-snapshot"))]
     fn save_snapshot_locked(&self, target: &Path, snap: &WorldStateSnapshot) -> Result<(), String> {
-        use std::io::Write as _;
-        let bytes = serde_json::to_vec(snap).map_err(|e| e.to_string())?;
-        let tmp_path = target.with_extension("json.tmp");
-        {
-            let mut tmp_file = std::fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
-            tmp_file.write_all(&bytes).map_err(|e| e.to_string())?;
-            tmp_file.sync_all().map_err(|e| e.to_string())?;
-        }
-        std::fs::rename(&tmp_path, target).map_err(|e| e.to_string())?;
-        let wal_path = Self::wal_path_for(target);
-        if wal_path.exists() {
-            let wal_tmp = target.with_extension("json.wal.tmp");
-            if let Ok(empty_wal) = std::fs::File::create(&wal_tmp) {
-                let _ = empty_wal.sync_all();
-                let _ = std::fs::rename(&wal_tmp, &wal_path);
-            }
-            let _ = std::fs::remove_file(&wal_path);
-        }
-        self.pending_wal_records
-            .store(0, std::sync::atomic::Ordering::SeqCst);
-        Ok(())
+        self.inner.save_snapshot_locked(target, snap)
     }
 
     /// Saves a compact checkpoint of the complete transactional world state to a JSON snapshot file
@@ -1318,8 +1371,8 @@ impl WorldRepository {
     /// rename and atomic `.json.wal` checkpoint rotation (`R21-P1-5`).
     #[cfg(any(test, feature = "legacy-json-snapshot"))]
     pub fn save_snapshot_to_file(&self, path: impl AsRef<Path>) -> Result<(), String> {
-        let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        let _wal_guard = self.wal_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let writer = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let _wal_guard = self.inner.wal_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.save_snapshot_locked(path.as_ref(), &writer.working)
     }
 
@@ -1382,6 +1435,7 @@ impl WorldRepository {
         }
 
         let count = self
+            .inner
             .pending_wal_records
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
@@ -1400,8 +1454,8 @@ impl WorldRepository {
     #[cfg(any(test, feature = "legacy-json-snapshot"))]
     pub fn load_snapshot_from_file(&self, path: impl AsRef<Path>) -> Result<(), String> {
         use std::io::Write as _;
-        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-        let _wal_guard = self.wal_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut writer = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let _wal_guard = self.inner.wal_lock.lock().unwrap_or_else(|e| e.into_inner());
         let target = path.as_ref();
         let json = std::fs::read_to_string(target).map_err(|e| e.to_string())?;
         let mut snap: WorldStateSnapshot =
@@ -1461,7 +1515,8 @@ impl WorldRepository {
                 }
                 delta.apply_to(&mut snap);
             }
-            self.pending_wal_records
+            self.inner
+                .pending_wal_records
                 .store(valid_count, std::sync::atomic::Ordering::SeqCst);
         }
         snap.fold_legacy_plex_balances();
@@ -1479,13 +1534,15 @@ impl WorldRepository {
                 rusqlite::params![snap.next_entity_id.max(200_000_000)],
             )
             .map_err(|e| e.to_string())?;
-        self.entity_ids
+        self.inner
+            .entity_ids
             .reset_from_load(snap.next_entity_id, snap.next_entity_id);
-        self.entity_ids
+        self.inner
+            .entity_ids
             .replace_referenced_ids(snap.collect_referenced_entity_ids());
         writer.seq = snap.wal_seq;
         writer.working = snap;
-        *self.published.write().unwrap_or_else(|e| e.into_inner()) =
+        *self.inner.published.write().unwrap_or_else(|e| e.into_inner()) =
             std::sync::Arc::new(writer.working.clone());
         self.bump_state_epoch();
         self.bump_combat_state_epoch();
@@ -1498,7 +1555,7 @@ impl WorldRepository {
         if !self.is_write_locked_by_current_thread() {
             crate::lock_rank::assert_locks_below(RANK_WORLD_INNER);
         }
-        std::sync::Arc::clone(&self.published.read().unwrap_or_else(|e| e.into_inner()))
+        std::sync::Arc::clone(&self.inner.published.read().unwrap_or_else(|e| e.into_inner()))
     }
 
     #[track_caller]
@@ -1506,7 +1563,8 @@ impl WorldRepository {
         if !self.is_write_locked_by_current_thread() {
             crate::lock_rank::assert_locks_below(RANK_WORLD_INNER);
         }
-        self.published
+        self.inner
+            .published
             .try_read()
             .ok()
             .map(|g| std::sync::Arc::clone(&g))
@@ -1541,12 +1599,12 @@ impl WorldRepository {
             ))));
         }
 
-        let mut writer_guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let mut writer_guard = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
         let writer: &mut WorldWriter = &mut *writer_guard;
         let _write_depth_guard = DbWriteLockDepthGuard::enter();
 
         writer.working.next_entity_id =
-            writer.working.next_entity_id.max(self.entity_ids.current());
+            writer.working.next_entity_id.max(self.inner.entity_ids.current());
         let before = writer.working.clone();
         let pre_alloc_snap_id = writer.working.next_entity_id;
 
@@ -1555,7 +1613,7 @@ impl WorldRepository {
             let mut wtx = WorldTx {
                 snap: &mut writer.working,
                 effects: &mut effects,
-                entity_ids: &self.entity_ids,
+                entity_ids: &self.inner.entity_ids,
                 conn: &writer.conn,
                 clock_offset_secs: None,
                 unrebased_clock_offset_secs: None,
@@ -1576,12 +1634,13 @@ impl WorldRepository {
                 tracing::error!("WorldRepository::tx `{label}` panicked (restoring pre-tx snapshot): {msg}");
                     if writer.working.next_entity_id > pre_alloc_snap_id {
                         let _ = self
+                            .inner
                             .entity_ids
                             .advance_to(&writer.conn, writer.working.next_entity_id);
                     }
                     writer.working = before;
                     writer.working.next_entity_id =
-                        writer.working.next_entity_id.max(self.entity_ids.current());
+                        writer.working.next_entity_id.max(self.inner.entity_ids.current());
                     drop(effects);
                     let tx_err = TxError::Panicked { label, msg };
                     self.record_tx_error(&tx_err);
@@ -1590,12 +1649,13 @@ impl WorldRepository {
                 Ok(Err(err)) => {
                     if writer.working.next_entity_id > pre_alloc_snap_id {
                         let _ = self
+                            .inner
                             .entity_ids
                             .advance_to(&writer.conn, writer.working.next_entity_id);
                     }
                     writer.working = before;
                     writer.working.next_entity_id =
-                        writer.working.next_entity_id.max(self.entity_ids.current());
+                        writer.working.next_entity_id.max(self.inner.entity_ids.current());
                     drop(effects);
                     return Err(err);
                 }
@@ -1604,13 +1664,14 @@ impl WorldRepository {
 
             if writer.working.next_entity_id > pre_alloc_snap_id {
                 if let Err(err) = self
+                    .inner
                     .entity_ids
                     .advance_to(&writer.conn, writer.working.next_entity_id)
                 {
                     PERSIST_FAILURES_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     writer.working = before;
                     writer.working.next_entity_id =
-                        writer.working.next_entity_id.max(self.entity_ids.current());
+                        writer.working.next_entity_id.max(self.inner.entity_ids.current());
                     drop(effects);
                     let tx_err = TxError::Persist(err);
                     self.record_tx_error(&tx_err);
@@ -1653,7 +1714,7 @@ impl WorldRepository {
                 {
                     writer.working = before;
                     writer.working.next_entity_id =
-                        writer.working.next_entity_id.max(self.entity_ids.current());
+                        writer.working.next_entity_id.max(self.inner.entity_ids.current());
                     drop(effects);
                     self.record_tx_error(&val_err);
                     return Err(E::from_tx_error(val_err));
@@ -1668,7 +1729,8 @@ impl WorldRepository {
 
                 #[cfg(any(test, feature = "legacy-json-snapshot"))]
                 {
-                    need_wal_delta = self.snapshot_path.is_some() && self.sqlite_path.is_none();
+                    need_wal_delta =
+                        self.inner.snapshot_path.is_some() && self.inner.sqlite_path.is_none();
                 }
 
                 // Cold domains are synced directly via `ChangeSet::cold_domains` in `apply_changeset_to_sqlite`
@@ -1678,8 +1740,11 @@ impl WorldRepository {
                     THREAD_COLD_DOMAIN_SYNCS.with(|c| c.set(c.get().saturating_add(1)));
                 }
             }
-            let fault_plan =
-                TxFaultPlan::decode(self.fault_plan.swap(0, std::sync::atomic::Ordering::SeqCst));
+            let fault_plan = TxFaultPlan::decode(
+                self.inner
+                    .fault_plan
+                    .swap(0, std::sync::atomic::Ordering::SeqCst),
+            );
 
             let persist_res = (|| -> Result<(), TxError> {
                 let WorldWriter {
@@ -1710,8 +1775,9 @@ impl WorldRepository {
                     exec.check_commit_fault()?;
                     #[cfg(any(test, feature = "legacy-json-snapshot"))]
                     if need_wal_delta {
-                        if let Some(ref p) = self.snapshot_path {
-                            let _wal_guard = self.wal_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(ref p) = self.inner.snapshot_path {
+                            let _wal_guard =
+                                self.inner.wal_lock.lock().unwrap_or_else(|e| e.into_inner());
                             delta.seq = working.wal_seq;
                             self.append_wal_delta_locked(p, working, &delta)
                                 .map_err(TxError::Persist)?;
@@ -1733,9 +1799,10 @@ impl WorldRepository {
                 Ok(()) => {
                     if did_mutate {
                         writer.seq = changes.seq;
-                        *self.published.write().unwrap_or_else(|e| e.into_inner()) =
+                        *self.inner.published.write().unwrap_or_else(|e| e.into_inner()) =
                             std::sync::Arc::new(writer.working.clone());
-                        self.tx_commit_count
+                        self.inner
+                            .tx_commit_count
                             .fetch_add(1, std::sync::atomic::Ordering::Release);
                         self.bump_state_epoch();
                         if changes.cold_domains.crimewatch_changed {
@@ -1746,11 +1813,12 @@ impl WorldRepository {
                         }
                         if !changes.characters.is_empty() || changes.cold_domains.part1_cold {
                             let _ = self
+                                .inner
                                 .entity_ids
                                 .commit_counter_sync(&writer.conn, writer.working.next_entity_id);
                         }
                     } else if ephemeral_changed {
-                        *self.published.write().unwrap_or_else(|e| e.into_inner()) =
+                        *self.inner.published.write().unwrap_or_else(|e| e.into_inner()) =
                             std::sync::Arc::new(writer.working.clone());
                     }
                 }
@@ -1761,27 +1829,29 @@ impl WorldRepository {
                     );
                     writer.working = before;
                     writer.working.next_entity_id =
-                        writer.working.next_entity_id.max(self.entity_ids.current());
+                        writer.working.next_entity_id.max(self.inner.entity_ids.current());
                     drop(effects);
                     self.record_tx_error(&persist_err);
                     return Err(E::from_tx_error(persist_err));
                 }
             }
         } else if ephemeral_changed {
-            *self.published.write().unwrap_or_else(|e| e.into_inner()) =
+            *self.inner.published.write().unwrap_or_else(|e| e.into_inner()) =
                 std::sync::Arc::new(writer.working.clone());
         }
 
         if did_mutate || !effects.is_empty() {
             let listeners: Vec<PostCommitListener> = self
+                .inner
                 .post_commit_listeners
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .iter()
                 .map(|(_, l)| std::sync::Arc::clone(l))
                 .collect();
+            let scope_opt = self.dispatch_scope.as_deref();
             for listener in listeners {
-                listener(&writer.working, &changes, &effects);
+                listener(&writer.working, &changes, &effects, scope_opt);
             }
             if !effects.is_empty() {
                 effects.run_callbacks(&changes);
@@ -1802,6 +1872,7 @@ impl WorldRepository {
                 .collect();
             if !offline_chars.is_empty() {
                 let listeners: Vec<SessionOfflineListener> = self
+                    .inner
                     .session_offline_listeners
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1876,9 +1947,9 @@ impl WorldRepository {
     where
         F: FnOnce(&mut WorldStateSnapshot) -> R,
     {
-        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let mut writer = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
         let out = f(&mut writer.working);
-        *self.published.write().unwrap_or_else(|e| e.into_inner()) =
+        *self.inner.published.write().unwrap_or_else(|e| e.into_inner()) =
             std::sync::Arc::new(writer.working.clone());
         out
     }
@@ -1893,13 +1964,13 @@ impl WorldRepository {
     /// Synchronously commits the current entity ID counter and block high-water mark to SQLite
     /// `world_meta` (`#1087`).
     pub fn commit_entity_counter_sync(&self) -> Result<i64, String> {
-        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let mut writer = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
         let floor = writer
             .working
             .next_entity_id
-            .max(self.entity_ids.current())
+            .max(self.inner.entity_ids.current())
             .max(200_000_000);
-        let committed = self.entity_ids.commit_counter_sync(&writer.conn, floor)?;
+        let committed = self.inner.entity_ids.commit_counter_sync(&writer.conn, floor)?;
         writer.working.next_entity_id = writer.working.next_entity_id.max(committed);
         Ok(committed)
     }
@@ -1956,6 +2027,7 @@ impl WorldRepository {
     pub fn snapshot_tables(&self) -> WorldTablesSnapshot {
         let snapshot = self.with_snapshot(|s| s.clone());
         let tx_commit_count = self
+            .inner
             .tx_commit_count
             .load(std::sync::atomic::Ordering::SeqCst);
         WorldTablesSnapshot {
@@ -1968,16 +2040,18 @@ impl WorldRepository {
     /// tables back to a previously captured [`WorldTablesSnapshot`].
     #[cfg(any(test, feature = "testkit"))]
     pub fn restore(&self, saved: &WorldTablesSnapshot) -> Result<(), String> {
-        let mut writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let mut writer = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
         sqlite_store::replace_sqlite_from_snapshot(&mut writer.conn, &saved.snapshot)?;
         writer.working = saved.snapshot.clone();
         writer.seq = saved.snapshot.wal_seq;
-        *self.published.write().unwrap_or_else(|e| e.into_inner()) =
+        *self.inner.published.write().unwrap_or_else(|e| e.into_inner()) =
             std::sync::Arc::new(saved.snapshot.clone());
-        self.tx_commit_count
+        self.inner
+            .tx_commit_count
             .store(saved.tx_commit_count, std::sync::atomic::Ordering::SeqCst);
         #[cfg(any(test, feature = "legacy-json-snapshot"))]
-        self.pending_wal_records
+        self.inner
+            .pending_wal_records
             .store(0, std::sync::atomic::Ordering::SeqCst);
         self.bump_state_epoch();
         self.bump_combat_state_epoch();
@@ -1990,7 +2064,7 @@ impl WorldRepository {
     pub fn hold_published_write_for_test(
         &self,
     ) -> std::sync::RwLockWriteGuard<'_, std::sync::Arc<WorldStateSnapshot>> {
-        self.published.write().unwrap_or_else(|e| e.into_inner())
+        self.inner.published.write().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -2113,7 +2187,7 @@ mod r4_persistence_tests {
         assert_eq!(repo.prune_expired_auth_runtime(1_000), 0);
         assert!(crate::lock_rank::held_lock_ranks().is_empty());
 
-        let _leaf = repo.auth_runtime.read().unwrap();
+        let _leaf = repo.inner.auth_runtime.read().unwrap();
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             repo.with_snapshot(|_| ());
         }));

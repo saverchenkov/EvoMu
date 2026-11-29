@@ -199,60 +199,36 @@ pub const MAX_PENDING_NOTIFICATIONS_PER_CHAR: usize = 128;
 pub const MAX_ACTIVE_RPC_NOTIFICATIONS_PER_CHAR: usize = 4_096;
 
 pub use super::dispatch_active_char::{
-    active_dispatch_char, is_active_dispatch_char, set_active_dispatch_char,
-    with_active_dispatch_char,
+    active_dispatch_char, dispatch_scope_from_db, dispatch_scope_from_trait,
+    is_active_dispatch_char, DispatchScope,
 };
-
-#[derive(Debug, Clone)]
-struct StagedDispatchNotification {
-    write_queue: bool,
-    send_tx: bool,
-    notif: PendingMachoNotification,
-    explicit_queue_cap: Option<usize>,
-}
-
-struct DispatchNotificationStage {
-    scope_id: u64,
-    scope_liveness: std::sync::Arc<()>,
-    target_pend_ptr: usize,
-    target_notify_tx: tokio::sync::broadcast::Sender<(i64, PendingMachoNotification)>,
-    staged: Vec<StagedDispatchNotification>,
-    transitioned_chars: HashSet<i64>,
-}
+use super::dispatch_active_char::StagedDispatchNotification;
 
 pub(crate) fn current_dispatch_staging_scope_liveness(
+    scope: Option<&DispatchScope>,
     pend: Option<&dyn eve_db::lock_rank::AnyRwLock<HashMap<i64, Vec<PendingMachoNotification>>>>,
     notify_tx: Option<&tokio::sync::broadcast::Sender<(i64, PendingMachoNotification)>>,
 ) -> Option<(u64, std::sync::Weak<()>)> {
+    let scope = scope?;
     let pend_ptr = pend.map(pending_notifications_ptr);
-    DISPATCH_STAGED_NOTIFICATIONS
-        .try_with(|cell| {
-            let stage = cell.borrow();
-            stage_matches_target(&stage, pend_ptr, notify_tx)
-                .then(|| (stage.scope_id, std::sync::Arc::downgrade(&stage.scope_liveness)))
-        })
-        .ok()
-        .flatten()
+    let stage = scope.stage.lock().unwrap_or_else(|e| e.into_inner());
+    stage
+        .matches_target(pend_ptr, notify_tx)
+        .then(|| (stage.scope_id, std::sync::Arc::downgrade(&stage.scope_liveness)))
 }
 
 pub(crate) fn with_matching_dispatch_transitioned_chars<R>(
+    scope: Option<&DispatchScope>,
     pend: Option<&dyn eve_db::lock_rank::AnyRwLock<HashMap<i64, Vec<PendingMachoNotification>>>>,
     notify_tx: Option<&tokio::sync::broadcast::Sender<(i64, PendingMachoNotification)>>,
     f: impl FnOnce(&mut HashSet<i64>) -> R,
 ) -> Option<R> {
+    let scope = scope?;
     let pend_ptr = pend.map(pending_notifications_ptr);
-    DISPATCH_STAGED_NOTIFICATIONS
-        .try_with(|cell| {
-            let mut stage = cell.borrow_mut();
-            stage_matches_target(&stage, pend_ptr, notify_tx)
-                .then(|| f(&mut stage.transitioned_chars))
-        })
-        .ok()
-        .flatten()
-}
-
-tokio::task_local! {
-    static DISPATCH_STAGED_NOTIFICATIONS: std::cell::RefCell<DispatchNotificationStage>;
+    let mut stage = scope.stage.lock().unwrap_or_else(|e| e.into_inner());
+    stage
+        .matches_target(pend_ptr, notify_tx)
+        .then(|| f(&mut stage.transitioned_chars))
 }
 
 #[inline]
@@ -263,119 +239,85 @@ pub(crate) fn pending_notifications_ptr(
         as *const () as usize
 }
 
-#[inline]
-fn stage_matches_target(
-    stage: &DispatchNotificationStage,
-    pend_ptr: Option<usize>,
-    notify_tx: Option<&tokio::sync::broadcast::Sender<(i64, PendingMachoNotification)>>,
-) -> bool {
-    match (pend_ptr, notify_tx) {
-        (Some(p), _) => p == stage.target_pend_ptr,
-        (None, Some(tx)) => tx.same_channel(&stage.target_notify_tx),
-        (None, None) => false,
-    }
-}
-
-pub(crate) fn has_staged_dispatch_notifications_scope() -> bool {
-    DISPATCH_STAGED_NOTIFICATIONS.try_with(|_| ()).is_ok()
-}
-
-pub(crate) async fn with_staged_dispatch_notifications<F, R>(
-    pend: &dyn eve_db::lock_rank::AnyRwLock<HashMap<i64, Vec<PendingMachoNotification>>>,
-    notify_tx: &tokio::sync::broadcast::Sender<(i64, PendingMachoNotification)>,
-    fut: F,
-) -> R
-where
-    F: std::future::Future<Output = R>,
-{
-    let stage = DispatchNotificationStage {
-        scope_id: eve_db::generate_non_zero_u64_id(),
-        scope_liveness: std::sync::Arc::new(()),
-        target_pend_ptr: pending_notifications_ptr(pend),
-        target_notify_tx: notify_tx.clone(),
-        staged: Vec::new(),
-        transitioned_chars: HashSet::new(),
-    };
-    DISPATCH_STAGED_NOTIFICATIONS
-        .scope(std::cell::RefCell::new(stage), fut)
-        .await
-}
-
 pub(crate) fn current_dispatch_staging_scope_id(
+    scope: Option<&DispatchScope>,
     pend: Option<&dyn eve_db::lock_rank::AnyRwLock<HashMap<i64, Vec<PendingMachoNotification>>>>,
     notify_tx: Option<&tokio::sync::broadcast::Sender<(i64, PendingMachoNotification)>>,
 ) -> Option<u64> {
+    let scope = scope?;
     let pend_ptr = pend.map(pending_notifications_ptr);
-    DISPATCH_STAGED_NOTIFICATIONS
-        .try_with(|cell| {
-            let stage = cell.borrow();
-            stage_matches_target(&stage, pend_ptr, notify_tx).then_some(stage.scope_id)
-        })
-        .ok()
-        .flatten()
+    let stage = scope.stage.lock().unwrap_or_else(|e| e.into_inner());
+    stage.matches_target(pend_ptr, notify_tx).then_some(stage.scope_id)
 }
 
 pub(crate) fn is_staging_dispatch_notifications(
+    scope: Option<&DispatchScope>,
     pend: Option<&dyn eve_db::lock_rank::AnyRwLock<HashMap<i64, Vec<PendingMachoNotification>>>>,
     notify_tx: Option<&tokio::sync::broadcast::Sender<(i64, PendingMachoNotification)>>,
 ) -> bool {
-    current_dispatch_staging_scope_id(pend, notify_tx).is_some()
+    current_dispatch_staging_scope_id(scope, pend, notify_tx).is_some()
 }
 
 pub(crate) fn try_stage_dispatch_notification(
+    scope: Option<&DispatchScope>,
     pend: Option<&dyn eve_db::lock_rank::AnyRwLock<HashMap<i64, Vec<PendingMachoNotification>>>>,
     notify_tx: Option<&tokio::sync::broadcast::Sender<(i64, PendingMachoNotification)>>,
     notif: &PendingMachoNotification,
     explicit_queue_cap: Option<usize>,
 ) -> bool {
+    let Some(scope) = scope else {
+        return false;
+    };
     let pend_ptr = pend.map(pending_notifications_ptr);
-    DISPATCH_STAGED_NOTIFICATIONS
-        .try_with(|cell| {
-            let mut stage = cell.borrow_mut();
-            if !stage_matches_target(&stage, pend_ptr, notify_tx) {
-                return false;
-            }
-            stage.staged.push(StagedDispatchNotification {
-                write_queue: pend.is_some(),
-                send_tx: notify_tx.is_some(),
-                notif: notif.clone(),
-                explicit_queue_cap,
-            });
-            true
-        })
-        .unwrap_or(false)
+    let mut stage = scope.stage.lock().unwrap_or_else(|e| e.into_inner());
+    if !stage.matches_target(pend_ptr, notify_tx) {
+        return false;
+    }
+    stage.staged.push(StagedDispatchNotification {
+        write_queue: pend.is_some(),
+        send_tx: notify_tx.is_some(),
+        notif: notif.clone(),
+        explicit_queue_cap,
+    });
+    true
 }
 
 pub(crate) fn clear_staged_notifications_for_char(
+    scope: Option<&DispatchScope>,
     pend: &dyn eve_db::lock_rank::AnyRwLock<HashMap<i64, Vec<PendingMachoNotification>>>,
     char_id: i64,
 ) {
+    let Some(scope) = scope else {
+        return;
+    };
     let pend_ptr = pending_notifications_ptr(pend);
-    let _ = DISPATCH_STAGED_NOTIFICATIONS.try_with(|cell| {
-        let mut stage = cell.borrow_mut();
-        if stage.target_pend_ptr == pend_ptr {
-            stage.staged.retain(|item| item.notif.recipient_char_id != char_id);
-        }
-    });
+    let mut stage = scope.stage.lock().unwrap_or_else(|e| e.into_inner());
+    if stage.target_pend_ptr == pend_ptr {
+        stage.staged.retain(|item| item.notif.recipient_char_id != char_id);
+    }
 }
 
 pub(crate) fn find_staged_notification_by_seq(
+    scope: Option<&DispatchScope>,
     pend: &dyn eve_db::lock_rank::AnyRwLock<HashMap<i64, Vec<PendingMachoNotification>>>,
     seq_id: u64,
 ) -> Option<PendingMachoNotification> {
+    let scope = scope?;
     let pend_ptr = pending_notifications_ptr(pend);
-    DISPATCH_STAGED_NOTIFICATIONS
-        .try_with(|cell| {
-            let stage = cell.borrow();
-            (stage.target_pend_ptr == pend_ptr).then(|| {
-                stage.staged.iter().find(|item| item.notif.seq_id == seq_id).map(|i| i.notif.clone())
-            }).flatten()
+    let stage = scope.stage.lock().unwrap_or_else(|e| e.into_inner());
+    (stage.target_pend_ptr == pend_ptr)
+        .then(|| {
+            stage
+                .staged
+                .iter()
+                .find(|item| item.notif.seq_id == seq_id)
+                .map(|i| i.notif.clone())
         })
-        .ok()
         .flatten()
 }
 
 pub(crate) fn insert_before_staged_seq_or_stage(
+    scope: Option<&DispatchScope>,
     db: &eve_db::WorldRepository,
     pend: &dyn eve_db::lock_rank::AnyRwLock<HashMap<i64, Vec<PendingMachoNotification>>>,
     notify_tx: &tokio::sync::broadcast::Sender<(i64, PendingMachoNotification)>,
@@ -383,28 +325,28 @@ pub(crate) fn insert_before_staged_seq_or_stage(
     notif: &mut PendingMachoNotification,
 ) -> Option<u64> {
     let pend_ptr = pending_notifications_ptr(pend);
-    let new_tail_seq = DISPATCH_STAGED_NOTIFICATIONS
-        .try_with(|cell| {
-            let mut stage = cell.borrow_mut();
-            if stage.target_pend_ptr != pend_ptr {
-                return None;
-            }
-            let pos = stage.staged.iter().position(|i| i.notif.seq_id == seq_id)?;
-            let tail_seq = db.next_notification_seq_id();
-            notif.seq_id = seq_id;
-            stage.staged[pos].notif.seq_id = tail_seq;
-            stage.staged.insert(pos, StagedDispatchNotification {
+    let new_tail_seq = scope.and_then(|s| {
+        let mut stage = s.stage.lock().unwrap_or_else(|e| e.into_inner());
+        if stage.target_pend_ptr != pend_ptr {
+            return None;
+        }
+        let pos = stage.staged.iter().position(|i| i.notif.seq_id == seq_id)?;
+        let tail_seq = db.next_notification_seq_id();
+        notif.seq_id = seq_id;
+        stage.staged[pos].notif.seq_id = tail_seq;
+        stage.staged.insert(
+            pos,
+            StagedDispatchNotification {
                 write_queue: true,
                 send_tx: true,
                 notif: notif.clone(),
                 explicit_queue_cap: None,
-            });
-            Some(tail_seq)
-        })
-        .ok()
-        .flatten();
+            },
+        );
+        Some(tail_seq)
+    });
     if new_tail_seq.is_none() {
-        let _ = try_stage_dispatch_notification(Some(pend), Some(notify_tx), notif, None);
+        let _ = try_stage_dispatch_notification(scope, Some(pend), Some(notify_tx), notif, None);
     }
     new_tail_seq
 }
@@ -424,9 +366,13 @@ pub(crate) fn assemble_pending_notification(
 }
 
 #[inline]
-fn pending_queue_cap_for_char(char_id: i64, explicit_queue_cap: Option<usize>) -> usize {
+fn pending_queue_cap_for_char(
+    scope: Option<&DispatchScope>,
+    char_id: i64,
+    explicit_queue_cap: Option<usize>,
+) -> usize {
     explicit_queue_cap.unwrap_or_else(|| {
-        if is_active_dispatch_char(char_id) {
+        if is_active_dispatch_char(scope, char_id) {
             MAX_ACTIVE_RPC_NOTIFICATIONS_PER_CHAR
         } else {
             MAX_PENDING_NOTIFICATIONS_PER_CHAR
@@ -468,6 +414,7 @@ fn append_pending_batch_for_char<'a>(
 }
 
 pub(crate) fn enqueue_or_stage_pending_batch(
+    scope: Option<&DispatchScope>,
     pend: &dyn eve_db::lock_rank::AnyRwLock<HashMap<i64, Vec<PendingMachoNotification>>>,
     notify_tx: &tokio::sync::broadcast::Sender<(i64, PendingMachoNotification)>,
     notifs: &[PendingMachoNotification],
@@ -476,24 +423,22 @@ pub(crate) fn enqueue_or_stage_pending_batch(
         return;
     }
     let pend_ptr = pending_notifications_ptr(pend);
-    let staged = DISPATCH_STAGED_NOTIFICATIONS
-        .try_with(|cell| {
-            let mut stage = cell.borrow_mut();
-            if !stage_matches_target(&stage, Some(pend_ptr), Some(notify_tx)) {
-                return false;
-            }
-            stage.staged.reserve(notifs.len());
-            for notif in notifs {
-                stage.staged.push(StagedDispatchNotification {
-                    write_queue: true,
-                    send_tx: true,
-                    notif: notif.clone(),
-                    explicit_queue_cap: None,
-                });
-            }
-            true
-        })
-        .unwrap_or(false);
+    let staged = scope.is_some_and(|s| {
+        let mut stage = s.stage.lock().unwrap_or_else(|e| e.into_inner());
+        if !stage.matches_target(Some(pend_ptr), Some(notify_tx)) {
+            return false;
+        }
+        stage.staged.reserve(notifs.len());
+        for notif in notifs {
+            stage.staged.push(StagedDispatchNotification {
+                write_queue: true,
+                send_tx: true,
+                notif: notif.clone(),
+                explicit_queue_cap: None,
+            });
+        }
+        true
+    });
     if staged {
         return;
     }
@@ -501,6 +446,7 @@ pub(crate) fn enqueue_or_stage_pending_batch(
     if notifs.len() == 1 {
         let notif = &notifs[0];
         push_pending_notification_capped(
+            scope,
             queues.entry(notif.recipient_char_id).or_default(),
             notif.clone(),
         );
@@ -510,7 +456,7 @@ pub(crate) fn enqueue_or_stage_pending_batch(
     let mut by_char: HashMap<i64, Vec<(usize, usize)>> = HashMap::new();
     for (idx, notif) in notifs.iter().enumerate() {
         let cid = notif.recipient_char_id;
-        let cap = pending_queue_cap_for_char(cid, None);
+        let cap = pending_queue_cap_for_char(scope, cid, None);
         by_char.entry(cid).or_default().push((idx, cap));
     }
     for (cid, indices) in by_char {
@@ -523,40 +469,42 @@ pub(crate) fn enqueue_or_stage_pending_batch(
 }
 
 fn has_staged_notification_for_char_and_id(
+    scope: Option<&DispatchScope>,
     pend: &dyn eve_db::lock_rank::AnyRwLock<HashMap<i64, Vec<PendingMachoNotification>>>,
     char_id: i64,
     event: &str,
     notification_id: i64,
 ) -> bool {
+    let Some(scope) = scope else {
+        return false;
+    };
     let pend_ptr = pending_notifications_ptr(pend);
-    DISPATCH_STAGED_NOTIFICATIONS
-        .try_with(|cell| {
-            let stage = cell.borrow();
-            stage.target_pend_ptr == pend_ptr
-                && stage.staged.iter().any(|item| {
-                    item.notif.recipient_char_id == char_id
-                        && item.notif.event == event
-                        && item.notif.args.first() == Some(&PyRep::Integer(notification_id))
-                })
+    let stage = scope.stage.lock().unwrap_or_else(|e| e.into_inner());
+    stage.target_pend_ptr == pend_ptr
+        && stage.staged.iter().any(|item| {
+            item.notif.recipient_char_id == char_id
+                && item.notif.event == event
+                && item.notif.args.first() == Some(&PyRep::Integer(notification_id))
         })
-        .unwrap_or(false)
 }
 
 pub(crate) fn flush_staged_dispatch_notifications(
+    scope: Option<&DispatchScope>,
     pend: &dyn eve_db::lock_rank::AnyRwLock<HashMap<i64, Vec<PendingMachoNotification>>>,
     notify_tx: &tokio::sync::broadcast::Sender<(i64, PendingMachoNotification)>,
 ) {
+    let Some(scope_ref) = scope else {
+        return;
+    };
     let pend_ptr = pending_notifications_ptr(pend);
-    let items = DISPATCH_STAGED_NOTIFICATIONS
-        .try_with(|cell| {
-            let mut stage = cell.borrow_mut();
-            if stage.target_pend_ptr == pend_ptr {
-                std::mem::take(&mut stage.staged)
-            } else {
-                Vec::new()
-            }
-        })
-        .unwrap_or_default();
+    let items = {
+        let mut stage = scope_ref.stage.lock().unwrap_or_else(|e| e.into_inner());
+        if stage.target_pend_ptr == pend_ptr {
+            std::mem::take(&mut stage.staged)
+        } else {
+            Vec::new()
+        }
+    };
     if items.is_empty() {
         return;
     }
@@ -567,6 +515,7 @@ pub(crate) fn flush_staged_dispatch_notifications(
             let item = &items[0];
             let queue = queues.entry(item.notif.recipient_char_id).or_default();
             push_pending_notification_with_cap(
+                scope,
                 queue,
                 item.notif.clone(),
                 item.explicit_queue_cap,
@@ -576,7 +525,7 @@ pub(crate) fn flush_staged_dispatch_notifications(
             for (idx, item) in items.iter().enumerate() {
                 if item.write_queue {
                     let cid = item.notif.recipient_char_id;
-                    let cap = pending_queue_cap_for_char(cid, item.explicit_queue_cap);
+                    let cap = pending_queue_cap_for_char(scope, cid, item.explicit_queue_cap);
                     by_char.entry(cid).or_default().push((idx, cap));
                 }
             }
@@ -615,6 +564,7 @@ pub(crate) fn assign_fallback_seq_id_if_zero(
 }
 
 fn push_pending_notification_with_cap(
+    scope: Option<&DispatchScope>,
     queue: &mut Vec<PendingMachoNotification>,
     mut notif: PendingMachoNotification,
     explicit_queue_cap: Option<usize>,
@@ -628,17 +578,18 @@ fn push_pending_notification_with_cap(
         }
         queue.push(notif);
     } else {
-        push_pending_notification_capped(queue, notif);
+        push_pending_notification_capped(scope, queue, notif);
     }
 }
 
 pub(crate) fn push_or_stage_pending_notification(
+    scope: Option<&DispatchScope>,
     pend: Option<&dyn eve_db::lock_rank::AnyRwLock<HashMap<i64, Vec<PendingMachoNotification>>>>,
     notify_tx: Option<&tokio::sync::broadcast::Sender<(i64, PendingMachoNotification)>>,
     mut notif: PendingMachoNotification,
     explicit_queue_cap: Option<usize>,
 ) {
-    if try_stage_dispatch_notification(pend, notify_tx, &notif, explicit_queue_cap) {
+    if try_stage_dispatch_notification(scope, pend, notify_tx, &notif, explicit_queue_cap) {
         return;
     }
     let cid = notif.recipient_char_id;
@@ -646,7 +597,7 @@ pub(crate) fn push_or_stage_pending_notification(
         let mut queues = pend.write().unwrap_or_else(|e| e.into_inner());
         let queue = queues.entry(cid).or_default();
         assign_fallback_seq_id_if_zero(queue, &mut notif);
-        push_pending_notification_with_cap(queue, notif.clone(), explicit_queue_cap);
+        push_pending_notification_with_cap(scope, queue, notif.clone(), explicit_queue_cap);
     }
     if let Some(tx) = notify_tx {
         let _ = tx.send((cid, notif));
@@ -657,11 +608,12 @@ pub(crate) fn push_or_stage_pending_notification(
 /// When `notif.recipient_char_id` is the active `dispatch_rpc` caller (`#850`), all notifications emitted
 /// by the in-flight RPC are preserved up to [`MAX_ACTIVE_RPC_NOTIFICATIONS_PER_CHAR`] until the post-RPC drain.
 pub fn push_pending_notification_capped(
+    scope: Option<&DispatchScope>,
     queue: &mut Vec<PendingMachoNotification>,
     mut notif: PendingMachoNotification,
 ) {
     assign_fallback_seq_id_if_zero(queue, &mut notif);
-    let cap = if is_active_dispatch_char(notif.recipient_char_id) {
+    let cap = if is_active_dispatch_char(scope, notif.recipient_char_id) {
         MAX_ACTIVE_RPC_NOTIFICATIONS_PER_CHAR
     } else {
         MAX_PENDING_NOTIFICATIONS_PER_CHAR
@@ -1379,14 +1331,15 @@ impl ServerContext {
             );
         }
         if !emitted.is_empty() {
-            if is_staging_dispatch_notifications(Some(&*self.pending_notifications), Some(&self.notify_tx)) {
+            let scope = self.dispatch_scope();
+            if is_staging_dispatch_notifications(scope, Some(&*self.pending_notifications), Some(&self.notify_tx)) {
                 for n in &emitted {
-                    let _ = try_stage_dispatch_notification(Some(&*self.pending_notifications), Some(&self.notify_tx), n, None);
+                    let _ = try_stage_dispatch_notification(scope, Some(&*self.pending_notifications), Some(&self.notify_tx), n, None);
                 }
             } else {
                 let mut queues = self.pending_notifications.write().unwrap_or_else(|e| e.into_inner());
                 for n in &emitted {
-                    push_pending_notification_capped(queues.entry(n.recipient_char_id).or_default(), n.clone());
+                    push_pending_notification_capped(scope, queues.entry(n.recipient_char_id).or_default(), n.clone());
                     let _ = self.notify_tx.send((n.recipient_char_id, n.clone()));
                 }
             }
@@ -1419,7 +1372,7 @@ impl ServerContext {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&char_id);
-        clear_staged_notifications_for_char(&*self.pending_notifications, char_id);
+        clear_staged_notifications_for_char(self.dispatch_scope(), &*self.pending_notifications, char_id);
         super::delta_commit_listener::clear_covered_monitors_for_char(self, char_id);
     }
 
@@ -1428,6 +1381,7 @@ impl ServerContext {
         if notifs.is_empty() {
             return;
         }
+        let scope = self.dispatch_scope();
         let mut queues = self
             .pending_notifications
             .write()
@@ -1435,7 +1389,7 @@ impl ServerContext {
         for notif in notifs {
             let q = queues.entry(notif.recipient_char_id).or_default();
             if notif.seq_id == 0 || !q.iter().any(|existing| existing.seq_id == notif.seq_id) {
-                push_pending_notification_capped(q, notif);
+                push_pending_notification_capped(scope, q, notif);
             }
         }
     }
@@ -1566,7 +1520,9 @@ impl ServerContext {
             .iter().filter(|r| r.receiver_id == char_id && !r.deleted && !r.processed).cloned().collect();
         if unprocessed.is_empty() { return; }
         let now_ft = self.now_blueos_filetime_ticks();
+        let scope = self.dispatch_scope();
         let stage_in_dispatch = is_staging_dispatch_notifications(
+            scope,
             Some(&*self.pending_notifications),
             Some(&self.notify_tx),
         );
@@ -1595,6 +1551,7 @@ impl ServerContext {
                         })
                     })
                     || has_staged_notification_for_char_and_id(
+                        scope,
                         &*self.pending_notifications,
                         char_id,
                         "OnNotificationReceived",
@@ -1621,10 +1578,11 @@ impl ServerContext {
             );
             if let Some(queues) = queues.as_mut() {
                 let q = queues.entry(char_id).or_default();
-                push_pending_notification_capped(q, notif.clone());
+                push_pending_notification_capped(scope, q, notif.clone());
                 let _ = self.notify_tx.send((char_id, notif));
             } else {
                 let _ = try_stage_dispatch_notification(
+                    scope,
                     Some(&*self.pending_notifications),
                     Some(&self.notify_tx),
                     &notif,

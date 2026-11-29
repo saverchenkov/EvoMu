@@ -509,28 +509,30 @@ async fn create_newbie_ship_from_active_ship_with_args_spawns_starter_fit_and_no
     let kw = HashMap::new();
 
     // V24 client sends CreateNewbieShip(shipID, locationID) directly from Rifter
-    let res = crate::router::cache_notifications::with_staged_dispatch_notifications(
-        &*ctx.pending_notifications,
-        &ctx.notify_tx,
-        async {
-            let out = handle_ships_mastery_and_fitting_ext(
-                &ctx,
-                &mut sess,
-                None,
-                "dogmaIM",
-                "CreateNewbieShip",
-                &[PyRep::Integer(rifter_id), PyRep::Integer(station_id)],
-                &kw,
-            )
-            .await;
-            crate::router::cache_notifications::flush_staged_dispatch_notifications(
-                &*ctx.pending_notifications,
-                &ctx.notify_tx,
-            );
-            out
-        },
-    )
-    .await
+    let res = {
+        let scope = std::sync::Arc::new(crate::router::cache_notifications::DispatchScope::new(
+            None,
+            &*ctx.pending_notifications,
+            &ctx.notify_tx,
+        ));
+        let scoped = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope));
+        let out = handle_ships_mastery_and_fitting_ext(
+            &scoped,
+            &mut sess,
+            None,
+            "dogmaIM",
+            "CreateNewbieShip",
+            &[PyRep::Integer(rifter_id), PyRep::Integer(station_id)],
+            &kw,
+        )
+        .await;
+        crate::router::cache_notifications::flush_staged_dispatch_notifications(
+            Some(scope.as_ref()),
+            &*scoped.pending_notifications,
+            &scoped.notify_tx,
+        );
+        out
+    }
     .expect("handled")
     .expect("CreateNewbieShip ok from active Rifter");
     let new_id = res.dict_get("shipID").and_then(PyRep::as_i64).unwrap();
@@ -1017,20 +1019,23 @@ async fn ships_mastery_board_eject_launch_killmark_repair_kill_all_mutants() {
     let _ = ctx.db.acquire_online_lock(uid, 10, Some(char_id), true, 0);
     let _ = ctx.drain_notifications_for_char(char_id);
     clear_session_change_timer(&ctx, char_id);
-    let _ = crate::router::cache_notifications::with_staged_dispatch_notifications(
-        &*ctx.pending_notifications,
-        &ctx.notify_tx,
-        async {
-            let out = handle_ships_mastery_and_fitting_ext(
-                &ctx, &mut dock_sess, None, "ship", "Board", &[PyRep::Integer(ship_a)], &HashMap::new(),
-            ).await;
-            crate::router::cache_notifications::flush_staged_dispatch_notifications(
-                &*ctx.pending_notifications,
-                &ctx.notify_tx,
-            );
-            out
-        },
-    ).await.unwrap().expect("docked Board from capsule ok");
+    let _ = {
+        let scope = std::sync::Arc::new(crate::router::cache_notifications::DispatchScope::new(
+            None,
+            &*ctx.pending_notifications,
+            &ctx.notify_tx,
+        ));
+        let scoped = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope));
+        let out = handle_ships_mastery_and_fitting_ext(
+            &scoped, &mut dock_sess, None, "ship", "Board", &[PyRep::Integer(ship_a)], &HashMap::new(),
+        ).await;
+        crate::router::cache_notifications::flush_staged_dispatch_notifications(
+            Some(scope.as_ref()),
+            &*scoped.pending_notifications,
+            &scoped.notify_tx,
+        );
+        out
+    }.unwrap().expect("docked Board from capsule ok");
     assert_eq!(dock_sess.ship_id, Some(ship_a));
     ctx.db.with_snapshot(|snap| {
         assert!(!snap.items.contains_key(&docked_cap_id), "docked capsule must be removed on Board (#1070)");

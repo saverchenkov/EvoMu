@@ -413,7 +413,7 @@ fn online_locks_alpha_conflict_revocation_kick_and_peer_ip_edges() {
     repo.set_online_session_peer_ip(uid3, 30, "10.0.0.1:26000"); // offline uid3
     repo.set_online_session_peer_ip(uid1, 14, "[::ffff:127.0.0.2]:26000");
     {
-        let rt = repo.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
+        let rt = repo.inner.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
         assert_eq!(
             rt.online_session_ips.get(&uid1),
             Some(&(14, IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))))
@@ -421,7 +421,7 @@ fn online_locks_alpha_conflict_revocation_kick_and_peer_ip_edges() {
     }
     repo.set_online_session_peer_ip(uid1, 14, "192.168.1.55");
     {
-        let rt = repo.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
+        let rt = repo.inner.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
         assert_eq!(
             rt.online_session_ips.get(&uid1),
             Some(&(14, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 55))))
@@ -430,7 +430,7 @@ fn online_locks_alpha_conflict_revocation_kick_and_peer_ip_edges() {
 
     // kick_user revokes refresh tokens (both with and without last_access_token_jti) and blocks acquire/check_session_revoked.
     {
-        let mut rt = repo.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
+        let mut rt = repo.inner.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
         rt.refresh_tokens.insert(
             "tok-with-jti".to_string(),
             SsoRefreshTokenRecord {
@@ -473,7 +473,7 @@ fn online_locks_alpha_conflict_revocation_kick_and_peer_ip_edges() {
         Err(DbError::ValidationError(_))
     ));
     {
-        let rt = repo.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
+        let rt = repo.inner.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
         assert!(rt.revoked_jtis.contains("jti-revoke-me"));
         assert!(rt.refresh_tokens.get("tok-with-jti").expect("tok1").revoked);
         assert!(rt.refresh_tokens.get("tok-no-jti").expect("tok2").revoked);

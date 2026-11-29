@@ -552,7 +552,7 @@ pub fn handle_char_unbound(
             ctx.clear_pending_displaced_logoffs_for_char(user_id, c.character_id);
             ctx.release_session_bindings(session.session_id);
             ctx.clear_notifications_for_char(c.character_id);
-            crate::router::cache_notifications::set_active_dispatch_char(Some(c.character_id));
+            ctx.set_active_dispatch_char(Some(c.character_id));
             let eff_sys = crate::services::pve_special_sites::reconcile_abyssal_login(
                 ctx, c.character_id, c.solar_system_id, c.active_ship_id,
             );
@@ -610,7 +610,7 @@ pub fn handle_char_unbound(
                         }
                         drop(reconnect_guard);
                         clear_session_selection_state(session);
-                        crate::router::cache_notifications::set_active_dispatch_char(None);
+                        ctx.set_active_dispatch_char(None);
                         let msg = e.to_string();
                         return Some(Err(BridgeRpcError::with_client_error(
                             "SystemUnavailable",
