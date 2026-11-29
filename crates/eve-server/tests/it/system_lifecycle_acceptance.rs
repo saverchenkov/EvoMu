@@ -305,7 +305,7 @@ async fn jump_woken_cold_destination_has_gates_belts_and_sites_before_first_set_
             .wake_for_gm_command_async(dest_sys, "test_seed_dest")
             .await
             .expect("seed dest_sys");
-        let sub = dest_seed_h.event_tx.subscribe();
+        let sub = dest_seed_h.subscribe();
         let belts = dest_seed_h
             .populate_asteroid_belt_entities()
             .await
@@ -316,6 +316,8 @@ async fn jump_woken_cold_destination_has_gates_belts_and_sites_before_first_set_
             .systems
             .run_content_maintenance_for_active_systems(ctx.now_unix());
 
+        let seed_ball_ids: std::collections::HashSet<i64> =
+            dest_seed_h.view().balls.keys().copied().collect();
         let (anom_cnt, sig_cnt, site_balls) = ctx.db.with_snapshot(|snap| {
             let anoms = snap.cosmic_anomalies.get(&dest_sys).cloned().unwrap_or_default();
             let sigs = snap.cosmic_signatures.get(&dest_sys).cloned().unwrap_or_default();
@@ -341,10 +343,82 @@ async fn jump_woken_cold_destination_has_gates_belts_and_sites_before_first_set_
                         s.site_id
                     );
                     if let Some(gid) = s.gate_ball_id {
+                        assert!(
+                            seed_ball_ids.contains(&gid),
+                            "seeded exploration gate ball {gid} missing from dest_seed_h"
+                        );
                         ids.push(gid);
                     }
-                    ids.extend(s.hackable_can_ids.iter().copied());
-                    ids.extend(s.active_npc_ball_ids.iter().copied());
+                    for &nid in &s.active_npc_ball_ids {
+                        assert!(
+                            seed_ball_ids.contains(&nid),
+                            "seeded exploration NPC ball {nid} missing from dest_seed_h"
+                        );
+                        ids.push(nid);
+                    }
+                    for &cid in &s.hackable_can_ids {
+                        if seed_ball_ids.contains(&cid) {
+                            ids.push(cid);
+                        }
+                    }
+                    if let Some(inst_id) = s.expedition_instance_id {
+                        if let Some(inst) = snap.dungeon_runtime.instances.get(&inst_id) {
+                            if let Some(eg_id) = inst.entry_gate_ball_id {
+                                assert!(
+                                    seed_ball_ids.contains(&eg_id),
+                                    "seeded DSG entry gate {eg_id} missing from dest_seed_h"
+                                );
+                                ids.push(eg_id);
+                            }
+                            for r in &inst.rooms {
+                                if !r.spawned {
+                                    continue;
+                                }
+                                if !r.gate_links.is_empty() {
+                                    for gl in &r.gate_links {
+                                        if gl.spawned {
+                                            if let Some(gid) = gl.gate_ball_id {
+                                                assert!(
+                                                    seed_ball_ids.contains(&gid),
+                                                    "seeded DSG gate link {gid} missing from dest_seed_h"
+                                                );
+                                                ids.push(gid);
+                                            }
+                                        }
+                                    }
+                                } else if let Some(gid) = r.gate_ball_id {
+                                    assert!(
+                                        seed_ball_ids.contains(&gid),
+                                        "seeded DSG room gate {gid} missing from dest_seed_h"
+                                    );
+                                    ids.push(gid);
+                                }
+                                for o in &r.objects {
+                                    if o.spawned && !o.destroyed && o.ball_id > 0 {
+                                        assert!(
+                                            seed_ball_ids.contains(&o.ball_id),
+                                            "seeded DSG object {} missing from dest_seed_h",
+                                            o.ball_id
+                                        );
+                                        ids.push(o.ball_id);
+                                    }
+                                }
+                                for g in &r.npc_groups {
+                                    if g.spawned && !g.cleared {
+                                        for &npc_id in &g.npc_ball_ids {
+                                            if npc_id > 0 {
+                                                assert!(
+                                                    seed_ball_ids.contains(&npc_id),
+                                                    "seeded DSG NPC {npc_id} missing from dest_seed_h"
+                                                );
+                                                ids.push(npc_id);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 ids
             });
@@ -408,6 +482,7 @@ async fn jump_woken_cold_destination_has_gates_belts_and_sites_before_first_set_
         .await
         .expect("spawn source ship ball");
     ctx.db.with_mut_snapshot(|snap| {
+        snap.fold_legacy_plex_balances();
         snap.item_positions.insert(ship_id, start_pos.to_array());
     });
 
@@ -604,6 +679,7 @@ async fn jump_woken_cold_destination_has_gates_belts_and_sites_before_first_set_
             common::space_pilot_session(&poch_ctx, 90_154_203, p_char, None, p_src, Some(587), false);
         let p_ship = p_sess.ship_id.expect("poch ship_id");
         poch_ctx.db.with_mut_snapshot(|snap| {
+            snap.fold_legacy_plex_balances();
             snap.characters
                 .get_mut(&p_char)
                 .expect("poch char")
