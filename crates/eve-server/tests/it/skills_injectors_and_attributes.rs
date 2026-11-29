@@ -110,11 +110,17 @@ async fn test_starter_skills_all_empires_and_validation() {
         assert_eq!(info.dict_get("corporationID"), Some(&PyRep::Integer(exp_corp)));
         assert_eq!(info.dict_get("raceID"), Some(&PyRep::Integer(race_id as i64)));
 
-        let PyRep::Rowset { rows, .. } = rpc(&ctx, &mut sess, "skillMgr2", "GetSkills", &[]).await.expect("GetSkills") else {
-            panic!("Expected Rowset from GetSkills");
+        let PyRep::Dict(skill_entries) = rpc(&ctx, &mut sess, "skillMgr2", "GetSkills", &[]).await.expect("GetSkills") else {
+            panic!("Expected Dict from GetSkills");
         };
-        let returned_skills: HashMap<u32, (u8, f64)> = rows.iter().map(|r| {
-            (r[0].as_i64().unwrap() as u32, (r[1].as_i64().unwrap() as u8, r[2].as_f64().unwrap()))
+        let returned_skills: HashMap<u32, (u8, f64)> = skill_entries.iter().map(|(k, v)| {
+            (
+                k.as_i64().unwrap() as u32,
+                (
+                    v.dict_get("skillLevel").and_then(|x| x.as_i64()).unwrap() as u8,
+                    v.dict_get("skillPoints").and_then(|x| x.as_f64()).unwrap(),
+                ),
+            )
         }).collect();
 
         let expected_sde_skills = &ctx.sde.races[&race_id].starter_skills;

@@ -33,7 +33,7 @@ async fn test_plan_ch2_skill_queue_and_brain_injection() {
 
     // 1. GetSkills, GetSkillQueueAndFreePoints, and SaveSkillQueue (replacing old queue with new ordered list)
     let skills_rep = ctx.dispatch_rpc(&mut sess, "skillMgr2", None, "GetSkills", &[], &kw, None).await.expect("GetSkills");
-    assert!(matches!(skills_rep, PyRep::Rowset { .. }));
+    assert!(matches!(skills_rep, PyRep::Dict(_)));
 
     ctx.db.with_mut_snapshot(|snap| {
         let smap = snap.skills.entry(char_id).or_default();

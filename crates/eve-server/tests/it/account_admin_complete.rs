@@ -239,21 +239,24 @@ async fn test_account_alpha_omega_switch_and_subscription_time() {
     assert_eq!(skill_levels(&renewed_rows, skill_id), (5, 5), "active level V restored without relog");
 }
 
-async fn skills_rows(ctx: &ServerContext, sess: &mut SessionState) -> Vec<Vec<PyRep>> {
+async fn skills_rows(ctx: &ServerContext, sess: &mut SessionState) -> Vec<(PyRep, PyRep)> {
     let rep = ctx
         .dispatch_rpc(sess, "skillMgr2", None, "GetSkills", &[], &HashMap::new(), None)
         .await
         .expect("GetSkills");
-    let PyRep::Rowset { rows, .. } = rep else { panic!("expected rowset") };
-    rows
+    let PyRep::Dict(entries) = rep else { panic!("expected Dict from GetSkills") };
+    entries
 }
 
-fn skill_levels(rows: &[Vec<PyRep>], skill_id: u32) -> (i64, i64) {
-    let row = rows
+fn skill_levels(entries: &[(PyRep, PyRep)], skill_id: u32) -> (i64, i64) {
+    let (_, info) = entries
         .iter()
-        .find(|cols| cols.first().and_then(|c| c.as_i64()) == Some(skill_id as i64))
-        .expect("skill row present");
-    (row[1].as_i64().unwrap(), row[3].as_i64().unwrap())
+        .find(|(k, _)| k.as_i64() == Some(skill_id as i64))
+        .expect("skill entry present");
+    (
+        info.dict_get("skillLevel").and_then(|v| v.as_i64()).unwrap(),
+        info.dict_get("activeSkillLevel").and_then(|v| v.as_i64()).unwrap(),
+    )
 }
 
 #[tokio::test]

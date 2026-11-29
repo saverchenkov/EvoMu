@@ -10,9 +10,7 @@
     "production_lines": {
       "crates/eve-server/src/router/client_compat.rs": 70
     },
-    "sequencer_set_state_rewrites": {
-      "crates/eve-server/src/outbound_sequencer.rs": 18
-    },
+    "sequencer_set_state_rewrites": {},
     "transport_conditionals": {
       "crates/eve-server/src/router/binding.rs": 1,
       "crates/eve-server/src/router/dispatch.rs": 1

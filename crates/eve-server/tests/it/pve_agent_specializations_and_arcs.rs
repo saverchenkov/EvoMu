@@ -775,7 +775,18 @@ async fn test_pve_research_locator_and_epic_arcs() {
     assert_eq!(arc1.dict_get("chosenBranch").and_then(|v| v.as_str()), Some("HyasyodaBranch"));
 
     let msgs_rep = ctx.dispatch_rpc(&mut sess, "agentMgr", None, "GetMessagesForEpicArcMissions", &[], &kw, None).await.expect("GetMessages");
-    let PyRep::Dict(msgs) = msgs_rep else { panic!() };
+    let PyRep::Object { type_name: ref msgs_type, args: ref msgs_args } = msgs_rep else {
+        panic!("Expected CachedMethodCallResult from GetMessagesForEpicArcMissions");
+    };
+    assert_eq!(msgs_type, eve_proto::marshal::V24_CACHED_METHOD_CALL_RESULT_CLASS);
+    let PyRep::Tuple(ref msgs_items) = **msgs_args else { panic!("Expected 3-tuple CachedMethodCallResult args") };
+    assert_eq!(msgs_items.len(), 3);
+    assert_eq!(
+        msgs_items[0].dict_get("versionCheck"),
+        Some(&PyRep::Tuple(vec![PyRep::String("never".into()), PyRep::None, PyRep::None]))
+    );
+    let msgs_unwrapped = eve_testkit::client_contract::unwrap_envelope(&msgs_rep, false);
+    let PyRep::Dict(ref msgs) = msgs_unwrapped else { panic!() };
     let find_msg_dict = |key: &str| -> &[(PyRep, PyRep)] {
         let (_, PyRep::Dict(entries)) = msgs
             .iter()
@@ -818,8 +829,9 @@ async fn test_pve_research_locator_and_epic_arcs() {
         assert_eq!(lookup_msg(completed, mid), Some(exp_comp), "mission {mid} completedMessage mismatch (#1114)");
     }
 
-    // Over V24 wire (machoNet:26000), GetMessagesForEpicArcMissions wraps the 3-key Dict in
-    // CachedMethodCallResult with versionCheck=("never", None, None) to prevent Epic Arc polling storms (#1204).
+    // Both caller_trace=None and machoNet:26000 emit CachedMethodCallResult with
+    // versionCheck=("never", None, None) so ServiceCallGPCS/objectCaching serves repeated
+    // epicArcController lookups locally instead of 825+ RPCs (#1204).
     let cached_msg_rep = ctx
         .dispatch_rpc(&mut sess, "agentMgr", None, "GetMessagesForEpicArcMissions", &[], &kw, Some("machoNet:26000"))
         .await
@@ -836,6 +848,7 @@ async fn test_pve_research_locator_and_epic_arcs() {
         Some(&PyRep::Tuple(vec![PyRep::String("never".into()), PyRep::None, PyRep::None]))
     );
     let PyRep::SubStream(inner_msgs) = &cached_items[1] else { panic!("Expected SubStream payload") };
+    assert_eq!(inner_msgs.as_ref(), &msgs_unwrapped);
     let PyRep::Dict(inner_top) = inner_msgs.as_ref() else { panic!("Expected 3-key Dict inside SubStream") };
     assert!(inner_top.iter().any(|(k, _)| k.as_str() == Some("messages.epicMission.journalText.chapterTitle")));
     assert!(inner_top.iter().any(|(k, _)| k.as_str() == Some("messages.epicMission.journalText.inProgressMessage")));

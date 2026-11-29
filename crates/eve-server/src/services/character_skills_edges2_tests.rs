@@ -370,18 +370,25 @@ fn skill_queries_save_shapes_and_end_of_training_edge_cases() {
         } else {
             panic!("expected Dict");
         }
-        let row_sk = handle(&ctx, &mut sess, "skillMgr2", "GetSkills", &[], &kw)
+        let dict_sk = handle(&ctx, &mut sess, "skillMgr2", "GetSkills", &[], &kw)
             .unwrap()
             .unwrap();
-        if let PyRep::Rowset { rows, .. } = row_sk {
-            let r = rows
+        if let PyRep::Dict(entries) = dict_sk {
+            let (_, val) = entries
                 .into_iter()
-                .find(|r| r.first().and_then(|v| v.as_i64()) == Some(i64::from(capped_tid)))
+                .find(|(k, _)| k.as_i64() == Some(i64::from(capped_tid)))
                 .unwrap();
-            assert_eq!(r[1].as_i64(), Some(5));
-            assert_eq!(r[3].as_i64(), Some(i64::from(cap)));
+            assert_eq!(val.dict_get("skillLevel").and_then(|v| v.as_i64()), Some(5));
+            assert_eq!(
+                val.dict_get("activeSkillLevel").and_then(|v| v.as_i64()),
+                Some(i64::from(cap))
+            );
+            assert_eq!(
+                val.dict_get("effectiveSkillLevel").and_then(|v| v.as_i64()),
+                Some(i64::from(cap))
+            );
         } else {
-            panic!("expected Rowset");
+            panic!("expected Dict");
         }
     }
 
