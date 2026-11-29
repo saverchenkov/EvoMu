@@ -26,7 +26,7 @@
     "service_caller_trace_comparisons": {},
     "service_caller_trace_params": {}
   },
-  "max_transport_differing_replies": 17,
+  "max_transport_differing_replies": 11,
   "known_rules": [
     "suppress:OnDamageStateChange",
     "suppress:OnSessionChanged"
