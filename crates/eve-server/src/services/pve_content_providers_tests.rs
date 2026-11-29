@@ -2015,7 +2015,17 @@ async fn rehydrated_pirate_guards_stay_navigable_stop_and_probe_sites_stay_grid_
             if r.spawned {
                 gids.extend(r.gate_links.iter().filter_map(|g| g.spawned.then_some(g.gate_ball_id).flatten()));
                 gids.extend(r.gate_ball_id);
-                oids.extend(r.objects.iter().filter(|o| o.spawned && !o.destroyed && o.ball_id > 0).map(|o| o.ball_id));
+                oids.extend(
+                    r.objects
+                        .iter()
+                        .filter(|o| {
+                            o.spawned
+                                && !o.destroyed
+                                && o.ball_id > 0
+                                && !crate::services::pve_dungeon_runtime_hooks::is_dungeon_asteroid_obj(o)
+                        })
+                        .map(|o| o.ball_id),
+                );
             }
         }
         (gids, oids)
