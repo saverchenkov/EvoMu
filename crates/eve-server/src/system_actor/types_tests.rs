@@ -2786,3 +2786,141 @@ fn undrained_add_balls_with_build_tick_broadcast_and_handoff_never_trip_inv_remo
 
     assert_eq!(wire.sequencer_counters().invariant_violations, 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn elevated_min_stamp_with_special_fx_does_not_leak_into_last_fx_stamp_or_other_sessions() {
+    use crate::sequencer_invariants::parse_destiny_entry;
+    use eve_destiny::{Ball, CombatState, DestinyEvent, MovementMode, SlimItemMeta};
+    use std::sync::atomic::Ordering;
+
+    let ctx = crate::router::ServerContext::new();
+    let sys = ctx.systems.get_or_spawn(30_000_142);
+    let _rx = sys.subscribe();
+
+    let obs_a = 704_961_i64;
+    let obs_b = 704_962_i64;
+    let mk_ball = |id: i64, x: f64| Ball {
+        id,
+        type_id: 606,
+        position: DVec3::new(x, 0.0, 0.0),
+        velocity: DVec3::ZERO,
+        max_velocity: 300.0,
+        inertia: 2.0,
+        mass: 1_000_000.0,
+        radius: 40.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    };
+    let meta = SlimItemMeta {
+        group_id: 25,
+        category_id: 6,
+        owner_id: 90_000_003,
+        ..Default::default()
+    };
+    sys.spawn_ball_with_meta(mk_ball(obs_a, 50_000.0), CombatState::default(), meta.clone())
+        .await
+        .expect("spawn obs_a");
+    sys.spawn_ball_with_meta(mk_ball(obs_b, 51_000.0), CombatState::default(), meta)
+        .await
+        .expect("spawn obs_b");
+    sys.test_with_ballpark_mut_async(move |bp| {
+        bp.register_observer(obs_a);
+        bp.register_observer(obs_b);
+    })
+    .await;
+    sys.step_manual(1.0).await.expect("step initial tick");
+    let _ = sys.drain_observer_updates_with_seq_at(obs_a, None).await.unwrap();
+    let _ = sys.drain_observer_updates_with_seq_at(obs_b, None).await.unwrap();
+
+    let tick0 = sys.query_current_tick().await.expect("tick0");
+    let elevated = (tick0 as u32).saturating_add(10);
+
+    // 1. Drain [SetState, OnSpecialFX] for obs_a with elevated min_stamp.
+    assert_eq!(sys.push_set_state(obs_a).await.expect("push_set_state"), tick0);
+    sys.test_with_ballpark_mut_async(move |bp| {
+        bp.push_observer_event(
+            obs_a,
+            DestinyEvent::OnSpecialFX {
+                ball_id: obs_a,
+                module_id: None,
+                guid: "effects.WarpOut".to_string(),
+                is_active: true,
+            },
+        );
+    })
+    .await;
+    let (ss_tick, _, ss_updates, _) = sys
+        .drain_observer_updates_with_seq_at(obs_a, Some(elevated))
+        .await
+        .expect("drain SetState+OnSpecialFX with elevated min_stamp");
+    assert_eq!(ss_tick, u64::from(elevated));
+    if let eve_proto::PyRep::List(entries) = &ss_updates {
+        for entry in entries {
+            let Some((Some(s), _, _)) = parse_destiny_entry(entry) else {
+                panic!("expected stamped entry in {ss_updates:?}");
+            };
+            assert_eq!(s, elevated);
+        }
+    }
+    assert!(
+        sys.last_fx_stamp.load(Ordering::Acquire) <= tick0,
+        "elevated min_stamp on [SetState, OnSpecialFX] must NOT leak into shared last_fx_stamp"
+    );
+
+    // 2. Drain standalone [OnSpecialFX] (without SetState) for obs_a with elevated min_stamp.
+    sys.test_with_ballpark_mut_async(move |bp| {
+        bp.push_observer_event(
+            obs_a,
+            DestinyEvent::OnSpecialFX {
+                ball_id: obs_a,
+                module_id: None,
+                guid: "effects.WarpIn".to_string(),
+                is_active: true,
+            },
+        );
+    })
+    .await;
+    let (fx_tick, _, fx_updates, _) = sys
+        .drain_observer_updates_with_seq_at(obs_a, Some(elevated))
+        .await
+        .expect("drain standalone OnSpecialFX with elevated min_stamp");
+    assert_eq!(fx_tick, u64::from(elevated));
+    if let eve_proto::PyRep::List(entries) = &fx_updates {
+        assert!(!entries.is_empty());
+        for entry in entries {
+            assert!(matches!(parse_destiny_entry(entry), Some((Some(s), "OnSpecialFX", _)) if s == elevated));
+        }
+    }
+    assert!(
+        sys.last_fx_stamp.load(Ordering::Acquire) <= tick0,
+        "elevated min_stamp on standalone [OnSpecialFX] must NOT leak into shared last_fx_stamp"
+    );
+
+    // 3. Unrelated session obs_b drains at un-floored tick0 (never elevated).
+    sys.test_with_ballpark_mut_async(move |bp| {
+        bp.push_observer_event(
+            obs_b,
+            DestinyEvent::OnSpecialFX {
+                ball_id: obs_b,
+                module_id: None,
+                guid: "effects.JumpIn".to_string(),
+                is_active: true,
+            },
+        );
+    })
+    .await;
+    let (b_tick, _, b_updates, _) = sys
+        .drain_observer_updates_with_seq_at(obs_b, None)
+        .await
+        .expect("drain obs_b with None");
+    assert_eq!(b_tick, tick0);
+    if let eve_proto::PyRep::List(entries) = &b_updates {
+        assert!(!entries.is_empty());
+        for entry in entries {
+            assert!(
+                matches!(parse_destiny_entry(entry), Some((Some(s), "OnSpecialFX", _)) if u64::from(s) == tick0),
+                "unrelated obs_b must stay at tick0={tick0}, got {entries:?}"
+            );
+        }
+    }
+}

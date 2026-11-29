@@ -1547,3 +1547,97 @@ fn push_or_coalesce_never_merges_set_state_behind_same_stamp_pre_batch() {
     );
     assert_eq!(wire.sequencer_counters().invariant_violations, 0);
 }
+
+#[test]
+fn queue_set_state_remove_ball_drain_and_same_tick_readd_produce_zero_ghost_remove_tombstones() {
+    use crate::sequencer_invariants::{parse_destiny_entry, InvariantValidatorMode};
+    use glam::DVec3;
+
+    let mut bp = eve_destiny::Ballpark::new(30_000_142);
+    bp.current_tick = 50;
+    let mk_ball = |id: i64, x: f64| eve_destiny::Ball {
+        id,
+        type_id: 606,
+        position: DVec3::new(x, 0.0, 0.0),
+        velocity: DVec3::ZERO,
+        max_velocity: 300.0,
+        inertia: 2.0,
+        mass: 1_000_000.0,
+        radius: 40.0,
+        speed_fraction: 0.0,
+        mode: eve_destiny::MovementMode::Stop,
+    };
+    bp.add_ball(mk_ball(5001, 0.0));
+    bp.add_ball(mk_ball(5002, 500.0));
+    bp.register_observer(5001);
+    let _ = bp.drain_observer_events(5001);
+    bp.step(1.0); // tick 51
+
+    let mut wire = SessionWireState::new(933_804, 933_804);
+    wire.set_invariant_validator_mode(InvariantValidatorMode::StrictPanic);
+    let ep = wire.enter_space(Some(30_000_142));
+
+    // Queue SetState, remove 5002 BEFORE drain, then drain SetState at tick 51.
+    assert!(bp.queue_set_state(5001));
+    assert!(bp.remove_ball(5002).is_some());
+    let ss_evs = bp.drain_observer_events(5001);
+    let ss_updates = eve_destiny::wire::encode_destiny_updates(51, &ss_evs, Some(&bp));
+    let ss_outcome = sequence_server_rpc_in_scene_with_events(
+        &mut wire,
+        RpcCompletion {
+            call_id: 1,
+            response_frame: PyRep::None,
+            session_change_frame: None,
+            pending_tick_batches: Vec::new(),
+            destiny_drain: DestinyDrain::Updates(DestinyBatch::new(ep, 51, true, ss_updates)),
+            notifications: Vec::new(),
+            item_change_before_session_change: false,
+        },
+        None,
+    );
+    assert!(
+        !ss_outcome
+            .events
+            .iter()
+            .any(|ev| ev.reason.contains("ghost-remove-tombstoned")),
+        "SetState after remove_ball must emit zero ghost-remove-tombstoned drops: {:?}",
+        ss_outcome.events
+    );
+
+    // Same-tick re-add of 5002 at tick 51 must materialize cleanly (not dropped as tombstoned-addballs).
+    assert!(bp.add_ball(mk_ball(5002, 600.0)));
+    let readd_evs = bp.drain_observer_events(5001);
+    let readd_updates = eve_destiny::wire::encode_destiny_updates(51, &readd_evs, Some(&bp));
+    let readd_outcome = sequence_server_rpc_in_scene_with_events(
+        &mut wire,
+        RpcCompletion {
+            call_id: 2,
+            response_frame: PyRep::None,
+            session_change_frame: None,
+            pending_tick_batches: Vec::new(),
+            destiny_drain: DestinyDrain::Updates(DestinyBatch::new(ep, 51, false, readd_updates)),
+            notifications: Vec::new(),
+            item_change_before_session_change: false,
+        },
+        None,
+    );
+    assert!(
+        !readd_outcome
+            .events
+            .iter()
+            .any(|ev| ev.reason.contains("tombstoned-addballs")),
+        "same-tick re-add of 5002 must not be dropped as tombstoned-addballs: {:?}",
+        readd_outcome.events
+    );
+    let saw_add_5002 = readd_outcome.frames.iter().any(|f| match f {
+        OutFrame::DoDestinyUpdate {
+            updates: PyRep::List(entries),
+            ..
+        } => entries
+            .iter()
+            .any(|e| matches!(parse_destiny_entry(e), Some((Some(51), "AddBalls2", _)))),
+        _ => false,
+    });
+    assert!(saw_add_5002, "expected AddBalls2(5002) @ 51 in {:?}", readd_outcome.frames);
+    assert_eq!(wire.sequencer_counters().invariant_violations, 0);
+}

@@ -100,7 +100,9 @@ fn drain_observer_updates_in_actor(
         fx_floor,
         &events,
         Some(ballpark),
-        Some(last_fx_stamp_actor),
+        // Never leak per-session `min_stamp` into shared `last_fx_stamp_actor`; update below
+        // using the un-floored system stamp only.
+        None,
     );
     let has_set_state = events
         .iter()
@@ -111,11 +113,27 @@ fn drain_observer_updates_in_actor(
         stamp.max(fx_floor)
     };
     if !events.is_empty() {
-        ballpark.record_observer_add_stamps(
-            observer_ball_id,
-            u64::from(effective_stamp),
-            &events,
-        );
+        if ballpark.balls.contains_key(&observer_ball_id) {
+            ballpark.record_observer_add_stamps(
+                observer_ball_id,
+                u64::from(effective_stamp),
+                &events,
+            );
+        }
+        if events
+            .iter()
+            .any(|ev| matches!(ev, DestinyEvent::OnSpecialFX { .. }))
+        {
+            let system_fx_stamp = if has_set_state {
+                tick_stamp
+            } else {
+                tick_stamp.max(fx_floor)
+            };
+            last_fx_stamp_actor.fetch_max(
+                u64::from(system_fx_stamp),
+                std::sync::atomic::Ordering::AcqRel,
+            );
+        }
         if !has_set_state {
             last_visible_stamp_actor.fetch_max(
                 u64::from(tick_stamp.max(fx_floor)),
@@ -1638,11 +1656,13 @@ fn handle_remaining_actor_command(
                                                     .max(last_fx_stamp_actor.load(std::sync::atomic::Ordering::Acquire))
                                                     as u32;
                                                 let effective_stamp = stamp.max(fx_floor);
-                                                ballpark.record_observer_add_stamps(
-                                                    obs_id,
-                                                    u64::from(effective_stamp),
-                                                    &obs_evs,
-                                                );
+                                                if ballpark.balls.contains_key(&obs_id) {
+                                                    ballpark.record_observer_add_stamps(
+                                                        obs_id,
+                                                        u64::from(effective_stamp),
+                                                        &obs_evs,
+                                                    );
+                                                }
                                                 flushed_max_stamp =
                                                     flushed_max_stamp.max(u64::from(effective_stamp));
                                                 observer_updates_pyrep.insert(

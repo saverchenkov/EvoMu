@@ -1841,16 +1841,30 @@ fn undrained_add_balls_across_step_and_queue_set_state_preserve_next_tick_remove
         "deferred 202 RemoveBalls must emit on tick 203: {ev_203:?}"
     );
 
-    // 3. queue_set_state supersedes un-drained AddBalls2(203) cleanly so subsequent remove(203)
-    //    never emits [SetState, AddBalls2(203), RemoveBalls(203)] on the same tick.
+    // 3. queue_set_state supersedes un-drained AddBalls2(203) cleanly, and subsequent
+    //    remove_ball(203) / RemoveBall(204) before drain are suppressed instead of emitting
+    //    orphaned RemoveBalls behind drain-time SetState.
     bp.add_ball(make_ship(203, DVec3::new(700.0, 0.0, 0.0)));
+    bp.add_ball(make_ship(204, DVec3::new(750.0, 0.0, 0.0)));
+    let _ = bp.drain_observer_events(1);
     assert!(bp.queue_set_state(1));
     assert!(bp.remove_ball(203).is_some());
+    bp.push_observer_event(1, DestinyEvent::RemoveBall { ball_id: 204 });
     let ev_set_state = bp.drain_observer_events(1);
     assert!(matches!(ev_set_state.first(), Some(DestinyEvent::SetState { observer_ball_id: 1 })));
     assert!(
-        !ev_set_state.iter().any(|e| matches!(e, DestinyEvent::AddBalls2 { balls } if balls.iter().any(|b| b.id == 203))),
+        !ev_set_state.iter().any(|e| matches!(
+            e,
+            DestinyEvent::AddBalls2 { balls } if balls.iter().any(|b| b.id == 203)
+        )),
         "queue_set_state must supersede stale pre-SetState AddBalls2(203): {ev_set_state:?}"
+    );
+    assert!(
+        !ev_set_state.iter().any(|e| matches!(
+            e,
+            DestinyEvent::RemoveBall { .. } | DestinyEvent::RemoveBalls { .. }
+        )),
+        "remove_ball while SetState is queued must be suppressed rather than orphaned behind SetState: {ev_set_state:?}"
     );
 }
 

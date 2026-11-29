@@ -633,6 +633,71 @@ impl Ballpark {
         Self::collect_add_ids(self.observer_events.get(&observer_ball_id))
     }
 
+    fn observer_has_pending_set_state(&self, observer_ball_id: BallId) -> bool {
+        self.observer_events
+            .get(&observer_ball_id)
+            .is_some_and(|evs| evs.iter().any(|e| matches!(e, DestinyEvent::SetState { .. })))
+    }
+
+    fn push_remove_ball_ids<I: IntoIterator<Item = BallId>>(
+        &mut self,
+        observer_ball_id: BallId,
+        ids: I,
+        single_remove: bool,
+    ) {
+        let current_tick = self.current_tick;
+        let undrained_adds = self.undrained_add_ids_for_observer(observer_ball_id);
+        let has_pending_set_state = self.observer_has_pending_set_state(observer_ball_id);
+        let mut immediate = Vec::new();
+        let mut deferred_by_tick: BTreeMap<u64, Vec<BallId>> = BTreeMap::new();
+        let add_map_opt = self.observer_last_add_tick.get(&observer_ball_id);
+        for id in ids {
+            let add_tick_floor = add_map_opt
+                .and_then(|add_map| add_map.get(&id).copied())
+                .filter(|&add_tick| current_tick <= add_tick);
+            if let Some(add_tick) = add_tick_floor {
+                deferred_by_tick
+                    .entry(add_tick.saturating_add(1))
+                    .or_default()
+                    .push(id);
+            } else if undrained_adds.contains(&id) {
+                deferred_by_tick
+                    .entry(current_tick.saturating_add(1))
+                    .or_default()
+                    .push(id);
+            } else if has_pending_set_state {
+                // `SetState` encodes `visible_balls_for_observer` lazily at drain time, so any
+                // non-readded ball removed while `SetState` is queued is already absent from the
+                // snapshot; emitting `RemoveBalls` behind `SetState` would produce a ghost remove.
+                continue;
+            } else {
+                immediate.push(id);
+            }
+        }
+        if !immediate.is_empty() {
+            let ev = if single_remove && immediate.len() == 1 {
+                DestinyEvent::RemoveBall {
+                    ball_id: immediate[0],
+                }
+            } else {
+                DestinyEvent::RemoveBalls {
+                    ball_ids: immediate,
+                }
+            };
+            self.observer_events
+                .entry(observer_ball_id)
+                .or_default()
+                .push(ev);
+        }
+        for (deliver_tick, deferred) in deferred_by_tick {
+            self.scheduled_observer_events.push((
+                deliver_tick,
+                observer_ball_id,
+                DestinyEvent::RemoveBalls { ball_ids: deferred },
+            ));
+        }
+    }
+
     /// Records `AddBalls`/`AddBalls2` target IDs at `emit_tick` (and clears prior state on
     /// `SetState`) for `observer_ball_id`, ensuring subsequent `RemoveBalls` never fire at or
     /// below the wire stamp that materialized them (`#933`).
@@ -671,17 +736,6 @@ impl Ballpark {
                 _ => {}
             }
         }
-    }
-
-    /// Transfers active `AddBalls`/`AddBalls2` stamp tracking and retargets pending
-    /// `scheduled_observer_events` when an in-space pilot observer swaps between `from_ball_id`
-    /// and `to_ball_id` without resetting via `SetState` (`#933`).
-    pub fn handoff_observer_same_tick_adds(&mut self, from_ball_id: BallId, to_ball_id: BallId) {
-        if from_ball_id == to_ball_id {
-            return;
-        }
-        self.migrate_observer_add_ticks(from_ball_id, to_ball_id);
-        self.retarget_scheduled_observer_events(from_ball_id, to_ball_id);
     }
 
     /// Migrates `observer_events`, `observer_last_add_tick`, and `scheduled_observer_events` from
@@ -780,73 +834,10 @@ impl Ballpark {
                     .push(event);
             }
             DestinyEvent::RemoveBall { ball_id } => {
-                let undrained_adds = self.undrained_add_ids_for_observer(observer_ball_id);
-                let add_tick_floor = self
-                    .observer_last_add_tick
-                    .get(&observer_ball_id)
-                    .and_then(|add_map| add_map.get(&ball_id).copied())
-                    .filter(|&add_tick| current_tick <= add_tick);
-                if let Some(add_tick) = add_tick_floor {
-                    self.scheduled_observer_events.push((
-                        add_tick.saturating_add(1),
-                        observer_ball_id,
-                        DestinyEvent::RemoveBalls {
-                            ball_ids: vec![ball_id],
-                        },
-                    ));
-                } else if undrained_adds.contains(&ball_id) {
-                    self.scheduled_observer_events.push((
-                        current_tick.saturating_add(1),
-                        observer_ball_id,
-                        DestinyEvent::RemoveBalls {
-                            ball_ids: vec![ball_id],
-                        },
-                    ));
-                } else {
-                    self.observer_events
-                        .entry(observer_ball_id)
-                        .or_default()
-                        .push(DestinyEvent::RemoveBall { ball_id });
-                }
+                self.push_remove_ball_ids(observer_ball_id, std::iter::once(ball_id), true);
             }
             DestinyEvent::RemoveBalls { ball_ids } => {
-                let undrained_adds = self.undrained_add_ids_for_observer(observer_ball_id);
-                let mut immediate = Vec::new();
-                let mut deferred_by_tick: BTreeMap<u64, Vec<BallId>> = BTreeMap::new();
-                let add_map_opt = self.observer_last_add_tick.get(&observer_ball_id);
-                for id in ball_ids {
-                    let add_tick_floor = add_map_opt
-                        .and_then(|add_map| add_map.get(&id).copied())
-                        .filter(|&add_tick| current_tick <= add_tick);
-                    if let Some(add_tick) = add_tick_floor {
-                        deferred_by_tick
-                            .entry(add_tick.saturating_add(1))
-                            .or_default()
-                            .push(id);
-                    } else if undrained_adds.contains(&id) {
-                        deferred_by_tick
-                            .entry(current_tick.saturating_add(1))
-                            .or_default()
-                            .push(id);
-                    } else {
-                        immediate.push(id);
-                    }
-                }
-                if !immediate.is_empty() {
-                    self.observer_events
-                        .entry(observer_ball_id)
-                        .or_default()
-                        .push(DestinyEvent::RemoveBalls {
-                            ball_ids: immediate,
-                        });
-                }
-                for (deliver_tick, deferred) in deferred_by_tick {
-                    self.scheduled_observer_events.push((
-                        deliver_tick,
-                        observer_ball_id,
-                        DestinyEvent::RemoveBalls { ball_ids: deferred },
-                    ));
-                }
+                self.push_remove_ball_ids(observer_ball_id, ball_ids, false);
             }
             other => {
                 self.observer_events

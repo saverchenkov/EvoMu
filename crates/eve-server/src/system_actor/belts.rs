@@ -971,6 +971,9 @@ pub(super) fn build_tick_broadcast_with_fx_floor(
         observer_updates_pyrep.insert(obs_id, list_rep);
     }
     for (&obs_id, obs_evs) in &observer_events {
+        if !ballpark.balls.contains_key(&obs_id) {
+            continue;
+        }
         let obs_has_set_state = obs_evs
             .iter()
             .any(|ev| matches!(ev, DestinyEvent::SetState { .. }));
