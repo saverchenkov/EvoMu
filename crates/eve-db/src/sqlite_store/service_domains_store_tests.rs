@@ -2516,7 +2516,8 @@ fn dungeon_runtime_legacy_object_and_cargo_delivered_json_defaults_on_sqlite_loa
             .and_then(|t| t["kind"].as_object_mut())
         {
             if let Some(inner) = kind_obj
-                .get_mut("OnCargoDelivered")
+                .values_mut()
+                .next()
                 .and_then(|v| v.as_object_mut())
             {
                 inner.remove("target_object_tag");
