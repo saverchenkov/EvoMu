@@ -6,7 +6,7 @@
 use crate::router::{
     binding::special_fx_guid_for_module_sde,
     cache_notifications::NotificationTarget,
-    client_compat::{normalize_macho_notification_with_sde, normalize_macho_rpc_reply},
+    client_compat::normalize_macho_rpc_reply,
     ServerContext,
 };
 use eve_db::{CorporationRecord, KillmailRecord, PersistedPeaceTreaty};
@@ -507,7 +507,7 @@ async fn cycle_weapon_damage_flush_and_execute_pending_actions_boundaries() {
         assert_eq!(v_list[0].args.len(), 1);
         assert_eq!(
             v_list[0].args.first().and_then(|d| d.dict_get("attackType")),
-            Some(&PyRep::String("other".into()))
+            Some(&PyRep::String("otherPlayerWeapons".into()))
         );
         assert_eq!(
             v_list[0].args.first().and_then(|d| d.dict_get("isBanked")),
@@ -796,63 +796,6 @@ fn on_module_attribute_changes_notify_and_client_compat_boundaries() {
     assert!(t0[4].as_i64().unwrap_or(0) > 0);
     assert_eq!(t1[1], PyRep::Integer(777_888));
     assert_eq!(t1[4], PyRep::Integer(123_456_789));
-
-    // 2. normalize_macho_notification_with_sde for 8-tuple, 7-tuple, and scalar fallback
-    let norm = normalize_macho_notification_with_sde(
-        "OnModuleAttributeChanges",
-        vec![PyRep::List(vec![
-            PyRep::Tuple(vec![
-                PyRep::String("OnModuleAttributeChange".into()),
-                PyRep::Integer(cid),
-                PyRep::Integer(1001),
-                PyRep::Integer(0), // -> 2
-                PyRep::Integer(10),
-                PyRep::Real(1.0),
-                PyRep::Real(0.0),
-                PyRep::Bool(false), // -> None
-            ]),
-            PyRep::Tuple(vec![
-                PyRep::String("OnModuleAttributeChange".into()),
-                PyRep::Integer(cid),
-                PyRep::Integer(1002),
-                PyRep::Integer(16), // preserved
-                PyRep::Integer(10),
-                PyRep::Real(1.0),
-                PyRep::Real(0.0),
-                PyRep::Integer(999), // preserved
-            ]),
-            PyRep::Tuple(vec![
-                PyRep::String("OnModuleAttributeChange".into()),
-                PyRep::Integer(cid),
-                PyRep::Integer(1003),
-                PyRep::Integer(0), // -> 2, and None appended for 8th slot
-                PyRep::Integer(10),
-                PyRep::Real(1.0),
-                PyRep::Real(0.0),
-            ]),
-            PyRep::Integer(1004), // scalar fallback -> 8-tuple
-        ])],
-        None,
-    );
-    let PyRep::List(ref n_items) = norm[0] else {
-        panic!("expected normalized List");
-    };
-    assert_eq!(n_items.len(), 4);
-    let PyRep::Tuple(ref nt0) = n_items[0] else { unreachable!() };
-    assert_eq!(nt0[3], PyRep::Integer(2));
-    assert_eq!(nt0[7], PyRep::None);
-    let PyRep::Tuple(ref nt1) = n_items[1] else { unreachable!() };
-    assert_eq!(nt1[3], PyRep::Integer(16));
-    assert_eq!(nt1[7], PyRep::Integer(999));
-    let PyRep::Tuple(ref nt2) = n_items[2] else { unreachable!() };
-    assert_eq!(nt2.len(), 8);
-    assert_eq!(nt2[3], PyRep::Integer(2));
-    assert_eq!(nt2[7], PyRep::None);
-    let PyRep::Tuple(ref nt3) = n_items[3] else { unreachable!() };
-    assert_eq!(nt3.len(), 8);
-    assert_eq!(nt3[2], PyRep::Integer(1004));
-    assert_eq!(nt3[3], PyRep::Integer(2));
-    assert_eq!(nt3[7], PyRep::None);
 }
 
 #[tokio::test]

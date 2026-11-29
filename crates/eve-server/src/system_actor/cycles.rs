@@ -2796,7 +2796,7 @@ fn flush_cycle_weapon_log_entries(
             owner_cid,
             module_type_id,
             hit_quality,
-            "other",
+            "otherPlayerWeapons",
         );
         enqueue_cycle_weapon_log_pair(sink, scene, vcid, victim_msg_key, vic_dict);
     }

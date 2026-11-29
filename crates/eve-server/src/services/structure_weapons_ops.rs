@@ -414,10 +414,13 @@ pub async fn trigger_structure_auto_defense_on_grid(
                                     (PyRep::String("target_ID".into()), PyRep::Integer(ship_id)),
                                     (PyRep::String("weapon".into()), PyRep::Integer(35_894)),
                                     (PyRep::String("hitQuality".into()), PyRep::Integer(3)),
-                                    (PyRep::String("attackType".into()), PyRep::String("other".into())),
+                                    (PyRep::String("attackType".into()), PyRep::String("otherPlayerWeapons".into())),
                                     (PyRep::String("isWrecking".into()), PyRep::Bool(false)),
                                     (PyRep::String("isBanked".into()), PyRep::Bool(false)),
-                                ]),
+                                ].into_iter().chain(pilot_opt.filter(|&c| c > 0).map(|gunner_char| (
+                                    PyRep::String("owner".into()),
+                                    PyRep::Tuple(vec![PyRep::Integer(2), PyRep::Integer(gunner_char)]),
+                                ))).collect()),
                             },
                         );
                     }

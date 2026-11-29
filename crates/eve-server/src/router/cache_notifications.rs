@@ -1363,11 +1363,6 @@ impl ServerContext {
                         }
                     }
                 }
-                recipient_args = crate::router::client_compat::normalize_macho_notification_with_sde(
-                    event,
-                    recipient_args,
-                    Some(&self.sde),
-                );
             }
             let recipient_scope = self.bind_recipient_scene_scope(scene_scope, cid, uid);
             emitted.push(

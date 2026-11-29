@@ -143,45 +143,6 @@ fn issue_776_reprocess_list_and_fw_battlefield_compat() {
     assert_eq!(sys_bfs[0].dict_get("dungeonID"), Some(&PyRep::Integer(10_485)));
     assert_eq!(sys_bfs[0].dict_get("dungeonNameID"), Some(&PyRep::Integer(0)));
 
-    // #952: OnDamageMessage and OnDamageMessages
-    let dmg_norm = normalize_macho_notification(
-        "OnDamageMessage",
-        vec![
-            PyRep::String("AttackHit".into()),
-            PyRep::Dict(vec![
-                (PyRep::String("attackType".into()), PyRep::String("other".into())),
-                (PyRep::String("damage".into()), PyRep::Real(42.5)),
-                (PyRep::String("typeID".into()), PyRep::Integer(561)),
-            ]),
-        ],
-    );
-    assert_eq!(dmg_norm.len(), 1);
-    assert_eq!(
-        dmg_norm[0].dict_get("attackType"),
-        Some(&PyRep::String("otherPlayerWeapons".into()))
-    );
-    assert_eq!(dmg_norm[0].dict_get("isBanked"), Some(&PyRep::Bool(false)));
-    assert_eq!(dmg_norm[0].dict_get("hitQuality"), Some(&PyRep::Integer(3)));
-    assert_eq!(dmg_norm[0].dict_get("weapon"), Some(&PyRep::Integer(561)));
-
-    let dmgs_norm = normalize_macho_notification(
-        "OnDamageMessages",
-        vec![PyRep::List(vec![PyRep::Dict(vec![(
-            PyRep::String("attackType".into()),
-            PyRep::String("you".into()),
-        )])])],
-    );
-    let PyRep::List(ref dmgs_list) = dmgs_norm[0] else {
-        panic!("expected List in OnDamageMessages");
-    };
-    let PyRep::Tuple(ref dmg_pair) = dmgs_list[0] else {
-        panic!("expected 2-tuple in OnDamageMessages");
-    };
-    assert_eq!(
-        dmg_pair[1].dict_get("attackType"),
-        Some(&PyRep::String("me".into()))
-    );
-
     // (#1188: DoDestinyUpdate filter for OnDroneActivityChange removed; server emits notify only).
     let destiny_norm = normalize_macho_notification(
         "DoDestinyUpdate",

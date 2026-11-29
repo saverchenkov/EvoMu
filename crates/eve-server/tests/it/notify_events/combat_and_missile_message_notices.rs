@@ -304,6 +304,7 @@ async fn test_b36_combat_message_live_weapon_cycle() {
     assert_eq!(vic_dmg[0].len(), 1);
     assert_eq!(vic_dmg[0][0].dict_get("source"), Some(&PyRep::Integer(ship_p1)));
     assert_eq!(vic_dmg[0][0].dict_get("weapon"), Some(&PyRep::Integer(2961)));
+    assert_eq!(vic_dmg[0][0].dict_get("attackType"), Some(&PyRep::String("otherPlayerWeapons".into())));
     assert!(!events(&ctx, P2, "OnDamageMessages").is_empty(), "Victim P2 must receive OnDamageMessages from live weapon cycle");
 
     // 2. `F-01` regression: live missile launcher impact (`combat_missiles_aoe.rs` passes `victim_char_opt = None`!)
