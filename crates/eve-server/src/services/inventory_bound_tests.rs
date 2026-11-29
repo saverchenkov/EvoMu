@@ -1470,7 +1470,7 @@ async fn issue_1021_1022_capsuleer_deliveries_get_inventory_list_and_rbacs() {
     )
     .expect("GetInventory(10015) handled")
     .expect("GetInventory(10015) succeeds");
-    assert!(inv_rep.as_i64().is_some());
+    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&inv_rep).is_some());
 
     // 2. Bound List(flag=187) returns own corp's CapsuleerDeliveries items and excludes other corp's items.
     let mut kw = HashMap::new();
@@ -1921,7 +1921,8 @@ async fn invbroker_upwell_structure_bound_on_solar_system_supports_structure_con
     )
     .expect("handled")
     .expect("GetInventoryFromId(struct_id) must succeed when docked there");
-    let struct_sub_bid = struct_inv_rep.as_i64().expect("bound sub-object id") as u64;
+    let struct_sub_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&struct_inv_rep)
+        .expect("bound sub-object id");
     let struct_sub_entry = ctx.verify_bound_object(&sess, struct_sub_bid).expect("verify struct sub-object");
     assert_eq!(struct_sub_entry.object_id, struct_id);
 
@@ -1948,7 +1949,7 @@ async fn invbroker_upwell_structure_bound_on_solar_system_supports_structure_con
     )
     .expect("handled")
     .expect("GetInventoryFromId(hangar_ship_id) must succeed");
-    assert!(hangar_ship_rep.as_i64().is_some());
+    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&hangar_ship_rep).is_some());
 
     // 3. GetInventory(10014, None) (`containerStructure`) binds sub-object to `struct_id` and lists hangar items.
     let container_rep = handle(
@@ -1961,7 +1962,8 @@ async fn invbroker_upwell_structure_bound_on_solar_system_supports_structure_con
     )
     .expect("handled")
     .expect("GetInventory(10014) must succeed while docked in structure");
-    let container_bid = container_rep.as_i64().expect("container sub-object id") as u64;
+    let container_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&container_rep)
+        .expect("container sub-object id");
     let container_entry = ctx.verify_bound_object(&sess, container_bid).expect("verify container sub-object");
     assert_eq!(container_entry.object_id, struct_id);
 
@@ -2150,7 +2152,8 @@ fn get_inventory_from_id_accepts_item_descriptors_and_rejects_malformed_args() {
         )
         .unwrap()
         .unwrap_or_else(|e| panic!("{label} must succeed, got {e:?}"));
-        let bid = rep.as_i64().expect("bound id") as u64;
+        let bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&rep)
+            .expect("bound id");
         let bound = ctx.verify_bound_object(&sess, bid).expect("verified sub-object");
         assert_eq!(bound.service, "invbroker", "{label}");
         assert_eq!(bound.object_id, assembled_shuttle_id, "{label}");
@@ -2844,7 +2847,8 @@ async fn gh_1307_get_inventory_from_id_supports_docked_station_and_current_solar
     )
     .expect("GetInventoryFromId handled")
     .expect("docked GetInventoryFromId(station_id, 0) succeeds");
-    let st_bid = st_inv_rep.as_i64().expect("sub-object bound id") as u64;
+    let st_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&st_inv_rep)
+        .expect("sub-object bound id");
     let st_entry = ctx
         .verify_bound_object(&docked_sess, st_bid)
         .expect("station sub-object verifies for caller session");
@@ -2905,8 +2909,10 @@ async fn gh_1307_get_inventory_from_id_supports_docked_station_and_current_solar
     )
     .unwrap()
     .expect("GetInventoryFromId(venture_id, 0) succeeds");
+    let v_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&v_rep)
+        .expect("venture sub-object bound id");
     let v_entry = ctx
-        .verify_bound_object(&docked_sess, v_rep.as_i64().unwrap() as u64)
+        .verify_bound_object(&docked_sess, v_bid)
         .expect("venture sub-object verifies");
     let mut kw_ore = HashMap::new();
     kw_ore.insert("flag".to_string(), PyRep::Integer(134));
@@ -2970,8 +2976,10 @@ async fn gh_1307_get_inventory_from_id_supports_docked_station_and_current_solar
     )
     .unwrap()
     .expect("space GetInventoryFromId(current_solar_system_id, 0) succeeds");
+    let sys_space_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&sys_space_rep)
+        .expect("space solar system sub-object bound id");
     let sys_space_entry = ctx
-        .verify_bound_object(&space_sess, sys_space_rep.as_i64().unwrap() as u64)
+        .verify_bound_object(&space_sess, sys_space_bid)
         .expect("space solar system sub-object verifies");
     let sys_self = handle(&ctx, &space_sess, Some(&sys_space_entry), "invbroker", "GetSelfInvItem", &[])
         .unwrap()
@@ -3276,10 +3284,9 @@ async fn issue_1371_removed_starter_ship_inventory_stub_and_guards() {
     )
     .expect("GetInventoryFromId handled")
     .expect("docked GetInventoryFromId(100_000_001, 0) must not fail with FakeItemNotFound");
-    let stub_bid = docked_inv_rep
-        .as_i64()
+    let stub_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&docked_inv_rep)
         .filter(|&bid| bid > 0)
-        .expect("stub bound id") as u64;
+        .expect("stub bound id");
     let verified_entry = ctx
         .verify_bound_object(&docked_sess, stub_bid)
         .expect("docked stub sub-object must pass authorize_invbroker_binding");
@@ -3736,7 +3743,8 @@ fn get_inventory_from_id_allows_corp_office_for_ceo_and_member_and_rejects_non_m
         )
         .expect("handled")
         .unwrap_or_else(|e| panic!("{label} GetInventoryFromId(office_id) must succeed: {e:?}"));
-        let sub_bid = office_rep.as_i64().expect("bound office sub-object id") as u64;
+        let sub_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&office_rep)
+            .expect("bound office sub-object id");
         let sub_entry = ctx
             .verify_bound_object(&sess, sub_bid)
             .expect("verify office sub-object");

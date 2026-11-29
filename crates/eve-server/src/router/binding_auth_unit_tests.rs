@@ -1774,10 +1774,11 @@ async fn dispatch_rpc_invbroker_bound_handles_subobjects_end_to_end() {
     else {
         panic!("expected tuple from MachoBindObject");
     };
-    let st_mgr_bid = st_bind[0].as_i64().unwrap() as u64;
+    let st_mgr_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&st_bind[0])
+        .expect("station invbroker bound id");
 
     for target_id in [fleet_ship_id, nested_fh_can_id, nested_office_can_id] {
-        let sub_bid = ctx
+        let sub_rep = ctx
             .dispatch_rpc(
                 &mut guest_sess,
                 "invbroker",
@@ -1788,9 +1789,9 @@ async fn dispatch_rpc_invbroker_bound_handles_subobjects_end_to_end() {
                 None,
             )
             .await
-            .unwrap_or_else(|e| panic!("GetInventoryFromId({target_id}) failed: {e:?}"))
-            .as_i64()
-            .unwrap() as u64;
+            .unwrap_or_else(|e| panic!("GetInventoryFromId({target_id}) failed: {e:?}"));
+        let sub_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&sub_rep)
+            .unwrap_or_else(|| panic!("GetInventoryFromId({target_id}) bound id"));
         ctx.dispatch_rpc(
             &mut guest_sess,
             "invbroker",
@@ -1865,7 +1866,8 @@ async fn dispatch_rpc_invbroker_bound_handles_subobjects_end_to_end() {
     else {
         panic!("expected tuple from MachoBindObject");
     };
-    let sys_mgr_bid = sys_bind[0].as_i64().unwrap() as u64;
+    let sys_mgr_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&sys_bind[0])
+        .expect("system invbroker bound id");
 
     for space_target in [jetcan_id, crab_beacon_id, storage_unit_id] {
         let before_space = (space_target == crab_beacon_id).then(|| ctx.db.snapshot_tables());
@@ -1874,7 +1876,7 @@ async fn dispatch_rpc_invbroker_bound_handles_subobjects_end_to_end() {
         if let Some(before) = before_space {
             assert_eq!(ctx.db.snapshot_tables(), before, "CRAB auth check must stay read-pure");
         }
-        let sub_bid = ctx
+        let sub_rep = ctx
             .dispatch_rpc(
                 &mut guest_sess,
                 "invbroker",
@@ -1885,9 +1887,9 @@ async fn dispatch_rpc_invbroker_bound_handles_subobjects_end_to_end() {
                 None,
             )
             .await
-            .unwrap_or_else(|e| panic!("GetInventoryFromId({space_target}) failed: {e:?}"))
-            .as_i64()
-            .unwrap() as u64;
+            .unwrap_or_else(|e| panic!("GetInventoryFromId({space_target}) failed: {e:?}"));
+        let sub_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&sub_rep)
+            .unwrap_or_else(|| panic!("GetInventoryFromId({space_target}) bound id"));
         ctx.dispatch_rpc(
             &mut guest_sess,
             "invbroker",

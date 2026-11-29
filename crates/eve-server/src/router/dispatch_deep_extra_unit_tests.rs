@@ -393,7 +393,9 @@ async fn macho_resolve_and_bind_object_argument_shapes_beyonce_and_piggybacked_s
             panic!("Expected (oid, call_result) tuple");
         };
         assert_eq!(items.len(), 2);
-        assert!(items[0].as_i64().unwrap_or(0) > 0);
+        let bound_id = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&items[0])
+            .expect("MachoBindObject valid SDE agent bound id");
+        assert!(bound_id > 0);
         assert_eq!(items[1], PyRep::None);
     }
 

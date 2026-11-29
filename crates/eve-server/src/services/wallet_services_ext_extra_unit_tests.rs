@@ -472,13 +472,14 @@ fn store_handlers_inventory_fields_and_direct_trade_partial_and_full_item_versio
     )
     .unwrap()
     .unwrap();
-    let trade_bid = trade.as_i64().unwrap();
+    let trade_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&trade)
+        .expect("InitiateTrade bound id");
     let trade_id = call_wallet_ext(
         &ctx,
         &mut sess_a,
         "trademgr",
         "List",
-        &[PyRep::Integer(trade_bid)],
+        &[PyRep::Integer(trade_bid as i64)],
         &kw,
     )
     .unwrap()
