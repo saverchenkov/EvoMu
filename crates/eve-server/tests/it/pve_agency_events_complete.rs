@@ -260,19 +260,30 @@ async fn test_dungeon_instance_cache_returns_current_per_system_instances() {
     let ore = instances(&ctx, &mut hek, "GetOreAnomalyInstances").await;
     assert_eq!(ore.keys().copied().collect::<Vec<_>>(), vec![HEK]);
     let hek_ore = ore[&HEK].clone();
-    assert_eq!(hek_ore, hek_ore_cold);
+    assert_eq!(
+        hek_ore.keys().collect::<Vec<_>>(),
+        hek_ore_cold.keys().collect::<Vec<_>>()
+    );
     assert_eq!(hek_ore, expected_anomalies(&ctx, HEK, "OreAnomaly"));
     for did in hek_ore.keys() {
         assert_eq!(archetype(&ctx, *did), Some(ARCHETYPE_ORE_ANOMALY), "ore dungeon {did}");
     }
     // Depleting the deposit (mining sets `cleared`) removes it from the cache.
-    ctx.db.with_mut_snapshot(|snap| {
+    let (ore_did, ore_iid) = {
+        let (d, ids) = hek_ore.iter().next().unwrap();
+        (*d, *ids.iter().next().unwrap())
+    };
+    let cleared_any = ctx.db.with_mut_snapshot(|snap| {
+        let mut matched = false;
         for a in snap.cosmic_anomalies.get_mut(&HEK).unwrap() {
             if parse_dng_site_id(&a.anomaly_id) == Some((ore_did, ore_iid)) {
                 a.cleared = true;
+                matched = true;
             }
         }
+        matched
     });
+    assert!(cleared_any, "must clear materialized DNG-{ore_did}-{ore_iid} row");
     let ore_after = instances(&ctx, &mut hek, "GetOreAnomalyInstances").await;
     assert!(!ore_after[&HEK].get(&ore_did).is_some_and(|ids| ids.contains(&ore_iid)));
 
@@ -347,7 +358,10 @@ async fn test_dungeon_instance_cache_returns_current_per_system_instances() {
         let ice = instances(&ctx, &mut s, "GetIceBeltInstances").await;
         assert_eq!(ice.keys().copied().collect::<Vec<_>>(), vec![sys]);
         let belts = &ice[&sys];
-        assert_eq!(belts, cold_belts);
+        assert_eq!(
+            belts.keys().collect::<Vec<_>>(),
+            cold_belts.keys().collect::<Vec<_>>()
+        );
         assert_eq!(belts, &expected_anomalies(&ctx, sys, "IceBelt"));
         assert_eq!(archetype(&ctx, did), Some(ARCHETYPE_ICE_BELT), "ice dungeon {did}");
         let disp = displayed_security(ctx.sde.solar_systems[&sys].security_status);

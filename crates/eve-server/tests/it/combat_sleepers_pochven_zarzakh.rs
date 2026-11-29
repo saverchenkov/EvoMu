@@ -1197,6 +1197,14 @@ async fn test_pochven_hypnosian_sleepers_and_60pct_loot_drop() {
                         _ => None,
                     }
                 }),
+                PyRep::List(items) => items.into_iter().find_map(|item| {
+                    let did = item.dict_get("dungeonID").and_then(|v| v.as_i64())?;
+                    if did != 8974 && !(8987..=8991).contains(&did) {
+                        return None;
+                    }
+                    let iid = item.dict_get("instanceID").and_then(|v| v.as_i64())?;
+                    Some((did, iid))
+                }),
                 _ => None,
             })
             .expect("Pochven GetOreAnomalyInstances must advertise SDE 8974 / 8987..=8991"),
