@@ -158,7 +158,7 @@ pub fn spawn_phased_asteroid_field(
     )
 }
 
-fn build_phased_asteroid_ball_and_state(
+pub(crate) fn build_phased_asteroid_ball_and_state(
     sde: &SdeRegistry,
     ast_id: i64,
     pos: (f64, f64, f64),
@@ -194,7 +194,7 @@ fn build_phased_asteroid_ball_and_state(
     )
 }
 
-fn reserve_maybe_phased_asteroid_field(
+pub(crate) fn reserve_maybe_phased_asteroid_field(
     sde: &SdeRegistry,
     db: &eve_db::WorldRepository,
     mechanic_rng: &crate::rng::MechanicRng,

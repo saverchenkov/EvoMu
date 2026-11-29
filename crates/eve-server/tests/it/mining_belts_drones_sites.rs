@@ -196,6 +196,7 @@ async fn test_mn15_mining_sites_gas_anomalies_signatures_sov() {
     // ------------------------------------------------------------------------
     // 1. Ore Anomalies via V24 scanSvc (feat:mining.ore-anomalies)
     // ------------------------------------------------------------------------
+    eve_server::sp6_lifecycle::tick_background_cluster(&ctx).await;
     let scan_mgr_res = ctx
         .dispatch_rpc(
             &mut sess,

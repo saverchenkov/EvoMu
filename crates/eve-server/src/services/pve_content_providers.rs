@@ -208,6 +208,18 @@ impl<'a, 'b> ActivationBallSink<'a, 'b> {
         }
     }
 
+    pub(crate) fn remove_ball(&mut self, bid: i64) {
+        match self {
+            Self::SeedCtx(s) => {
+                let _ = s.ballpark.remove_ball(bid);
+            }
+            Self::LiveHandle { handle, existing_balls, .. } => {
+                existing_balls.remove(&bid);
+                handle.try_remove_ball(bid);
+            }
+        }
+    }
+
     pub(crate) fn claim_special_site_ball(&mut self, bid: i64) -> bool {
         match self {
             Self::SeedCtx(s) => s.claim_special_site_ball(bid),
@@ -236,6 +248,26 @@ impl<'a, 'b> ActivationBallSink<'a, 'b> {
 
 fn is_db_writer_uncontended(db: &WorldRepository) -> bool {
     db.try_with_sqlite_conn(|_| ()).is_some()
+}
+
+fn has_live_player_presence(
+    db: &WorldRepository,
+    handle: &SystemHandle,
+    sys_id: SolarSystemId,
+) -> bool {
+    if handle.event_tx.receiver_count() > 0 {
+        return true;
+    }
+    let view = handle.view();
+    db.with_snapshot(|snap| {
+        snap.characters.values().any(|ch| {
+            ch.solar_system_id == sys_id
+                && ch.station_id.is_none()
+                && ch.structure_id.is_none()
+                && ch.active_ship_id > 0
+                && view.balls.contains_key(&ch.active_ship_id)
+        })
+    })
 }
 
 fn run_or_defer_seed(
@@ -405,6 +437,16 @@ impl SystemContentProvider for ResourceSitesContentProvider {
         if !is_db_writer_uncontended(&db) {
             return Ok(());
         }
+        if has_live_player_presence(&db, ctx.handle, ctx.solar_system_id) {
+            let mut sink = ActivationBallSink::from_live_handle(ctx, &sde);
+            super::mining_sites::seed_unseeded_resource_sites_for_live_system_sync(
+                &mut sink,
+                sde.as_ref(),
+                db.as_ref(),
+                &*self.combat_ephemeral,
+                &self.mechanic_rng,
+            );
+        }
         super::mining_sites::tick_resource_sites_for_system_sync(
             sde.as_ref(),
             db.as_ref(),
@@ -547,7 +589,9 @@ impl SystemContentProvider for ExplorationSitesContentProvider {
                 &*self.combat_ephemeral,
             );
         }
-        if !is_db_writer_uncontended(&db) || ctx.handle.event_tx.receiver_count() == 0 {
+        if !is_db_writer_uncontended(&db)
+            || !has_live_player_presence(&db, ctx.handle, ctx.solar_system_id)
+        {
             return Ok(());
         }
         let already_seeded = super::pve_exploration::read_pve_exploration_reg_db(

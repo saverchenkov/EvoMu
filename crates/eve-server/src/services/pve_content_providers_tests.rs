@@ -1687,19 +1687,19 @@ async fn exploration_cold_unseeded_kspace_wake_zero_subscribers_performs_zero_db
     assert_eq!(
         ctx.db.state_epoch(),
         e0,
-        "maintenance tick on unsubscribed live system must perform 0 DB writes"
+        "maintenance tick on unoccupied/unsubscribed live system must perform 0 DB writes"
     );
     assert_eq!(
         ctx.db.tx_commit_count(),
         c0,
-        "maintenance tick on unsubscribed live system must perform 0 DB commits"
+        "maintenance tick on unoccupied/unsubscribed live system must perform 0 DB commits"
     );
     assert!(
         crate::services::pve_exploration::read_pve_exploration_reg(&ctx, |reg| {
             !reg.seeded_systems.get(&jita).copied().unwrap_or(false)
                 && reg.sites_by_system.get(&jita).is_none_or(|v| v.is_empty())
         }),
-        "unsubscribed system must remain unseeded by ExplorationSitesContentProvider"
+        "unoccupied system without subscribers or player ships must remain unseeded by ExplorationSitesContentProvider"
     );
 }
 
@@ -1957,5 +1957,138 @@ async fn wormhole_provider_cold_kspace_wake_hydrates_k162_pochven_wormhole_and_g
     let rt = ctx.combat_ephemeral.read().unwrap_or_else(|e| e.into_inner());
     assert!(rt.npc_entities.contains_key(&g0), "guard 48087 must have combat AI");
     assert!(rt.npc_entities.contains_key(&g1), "guard 48092 must have combat AI");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resource_sites_unoccupied_tick_performs_zero_db_writes_and_live_occupied_seeds_mining_and_phased_once() {
+    let t0: u64 = 1_776_650_000;
+    let ctx = new_ctx(t0);
+    let null_sys: SolarSystemId = if ctx.sde.solar_systems.contains_key(&30_004_759) {
+        30_004_759
+    } else {
+        ctx.sde
+            .solar_systems
+            .keys()
+            .copied()
+            .find(|&s| crate::services::mining_phased_autotarget::is_low_or_null_kspace(&ctx, s))
+            .expect("low/null kspace system in SDE")
+    };
+
+    // (a) Unoccupied system wake & maintenance tick perform 0 DB writes.
+    let (e0, c0) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
+    let h = ctx
+        .systems
+        .wake_for_session_arrival_async(null_sys, SessionArrivalWakeReason::LoginInSpace)
+        .await
+        .expect("wake unoccupied null_sys");
+    assert_eq!(ctx.db.state_epoch(), e0, "unseeded null_sys wake performs 0 DB writes");
+    assert_eq!(ctx.db.tx_commit_count(), c0, "unseeded null_sys wake performs 0 DB commits");
+    assert_eq!(
+        ctx.systems.run_content_maintenance_for_active_systems(t0 + 1),
+        Ok(1)
+    );
+    assert_eq!(
+        ctx.db.state_epoch(),
+        e0,
+        "unoccupied ResourceSitesContentProvider::tick performs 0 DB writes"
+    );
+    assert_eq!(
+        ctx.db.tx_commit_count(),
+        c0,
+        "unoccupied ResourceSitesContentProvider::tick performs 0 DB commits"
+    );
+    ctx.db.with_snapshot(|snap| {
+        assert!(snap.cosmic_anomalies.get(&null_sys).is_none_or(|l| l.is_empty()));
+        assert!(!snap.mining_and_ess_state.phased_asteroid_fields.contains_key(&null_sys));
+    });
+
+    // (b) Live-occupied pilot ship in space (even with 0 event_tx subscribers) seeds mining
+    // sites + Phased Asteroid Field once, then subsequent ticks perform 0 DB writes.
+    let sess = provision_space_gm_session(&ctx, "t2b2_live_miner", 90_542_401, null_sys);
+    let ship_id = sess.ship_id.expect("ship_id");
+    h.spawn_ball_with_combat(
+        eve_destiny::Ball {
+            id: ship_id,
+            type_id: 587,
+            position: glam::DVec3::ZERO,
+            velocity: glam::DVec3::ZERO,
+            max_velocity: 350.0,
+            inertia: 0.5,
+            mass: 1_000_000.0,
+            radius: 50.0,
+            speed_fraction: 0.0,
+            mode: eve_destiny::MovementMode::Stop,
+        },
+        ctx.build_ship_combat_state(90_542_401, ship_id, 587),
+    )
+    .await
+    .expect("spawn undocked pilot ship ball");
+    ctx.set_mechanic_rng_seed(Some(2));
+
+    let (e_pre, c_pre) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
+    assert_eq!(
+        ctx.systems.run_content_maintenance_for_active_systems(t0 + 2),
+        Ok(1)
+    );
+    assert!(ctx.db.state_epoch() > e_pre && ctx.db.tx_commit_count() > c_pre);
+
+    let (ast_ids, has_ore_anom, has_phased_field, has_prismaticite) =
+        ctx.db.with_snapshot(|snap| {
+            let ids: Vec<i64> = snap
+                .asteroids
+                .values()
+                .filter(|a| a.solar_system_id == null_sys && a.belt_id == 0 && a.quantity > 0)
+                .map(|a| a.asteroid_id)
+                .collect();
+            let ore_anom = snap
+                .cosmic_anomalies
+                .get(&null_sys)
+                .is_some_and(|l| l.iter().any(|a| a.anomaly_type == "OreAnomaly"));
+            let phased = snap
+                .mining_and_ess_state
+                .phased_asteroid_fields
+                .contains_key(&null_sys);
+            let pris = snap
+                .asteroids
+                .values()
+                .any(|a| a.solar_system_id == null_sys && a.type_id == 90_041 && a.quantity > 0);
+            (ids, ore_anom, phased, pris)
+        });
+    assert!(has_ore_anom, "occupied maintenance tick must seed OreAnomaly");
+    assert!(has_phased_field, "occupied maintenance tick must seed Phased Asteroid Field");
+    assert!(has_prismaticite, "occupied maintenance tick must persist Prismaticite asteroid");
+    assert!(!ast_ids.is_empty());
+
+    for _ in 0..50 {
+        let view = h.view();
+        if ast_ids.iter().all(|id| view.balls.contains_key(id)) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let view = h.view();
+    for id in &ast_ids {
+        assert!(view.balls.contains_key(id), "resource asteroid {id} must exist in ballpark");
+    }
+
+    let (e_post, c_post) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
+    assert_eq!(
+        ctx.systems.run_content_maintenance_for_active_systems(t0 + 3),
+        Ok(1)
+    );
+    assert_eq!(
+        ctx.systems.run_content_maintenance_for_active_systems(t0 + 4),
+        Ok(1)
+    );
+    assert_eq!(
+        ctx.db.state_epoch(),
+        e_post,
+        "subsequent maintenance ticks after seeding must perform 0 DB writes"
+    );
+    assert_eq!(
+        ctx.db.tx_commit_count(),
+        c_post,
+        "subsequent maintenance ticks after seeding must perform 0 DB commits"
+    );
 }
 
