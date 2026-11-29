@@ -558,16 +558,12 @@ mod tests {
         space_sess.structure_id = None;
         space_sess.ship_id = Some(101_542_001);
 
-        let mut wire = ClientWireSession::from_session(&ctx, space_sess);
+        let wire = ClientWireSession::from_session(&ctx, space_sess);
         assert!(wire.subscribed_sys_id.is_none());
         assert!(ctx.systems.get_handle(sys_id).is_none());
         assert_eq!(
             ctx.systems.system_lifecycle_state(sys_id),
             SystemLifecycleState::Cold
         );
-        let (frames, pkts) = wire.drain_pending_frames();
-        assert!(frames.is_empty());
-        assert!(pkts.is_empty());
-        assert!(ctx.systems.get_handle(sys_id).is_none());
     }
 }

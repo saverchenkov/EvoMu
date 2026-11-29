@@ -2241,36 +2241,38 @@ async fn destroy_specialized_npc_with_hint_inner(
         )
     });
 
-    let wreck_sde = ctx.sde.types.get(&wreck_type_id);
-    let _ = sys_handle
-        .spawn_ball_with_meta(
-            Ball {
-                id: wreck_id,
-                type_id: wreck_type_id,
-                position: pos,
-                velocity: DVec3::ZERO,
-                max_velocity: 0.0,
-                inertia: 1.0,
-                mass: 50_000.0,
-                radius: 30.0,
-                speed_fraction: 0.0,
-                mode: MovementMode::Stop,
-            },
-            ctx.build_type_combat_state(wreck_type_id),
-            eve_destiny::SlimItemMeta {
-                group_id: wreck_sde.map(|t| t.group_id).unwrap_or(186),
-                category_id: wreck_sde.map(|t| t.category_id).unwrap_or(2),
-                owner_id: killer_char_id,
-                char_id: None,
-                corp_id: -1,
-                alliance_id: -1,
-                security_status: 0.0,
-                is_cloaked: false,
-                name: wreck_sde.map(|t| t.name.clone()).filter(|n| !n.is_empty()),
-                ..Default::default()
-            },
-        )
-        .await;
+    if let Some(ref sys_handle) = sys_handle_opt {
+        let wreck_sde = ctx.sde.types.get(&wreck_type_id);
+        let _ = sys_handle
+            .spawn_ball_with_meta(
+                Ball {
+                    id: wreck_id,
+                    type_id: wreck_type_id,
+                    position: pos,
+                    velocity: DVec3::ZERO,
+                    max_velocity: 0.0,
+                    inertia: 1.0,
+                    mass: 50_000.0,
+                    radius: 30.0,
+                    speed_fraction: 0.0,
+                    mode: MovementMode::Stop,
+                },
+                ctx.build_type_combat_state(wreck_type_id),
+                eve_destiny::SlimItemMeta {
+                    group_id: wreck_sde.map(|t| t.group_id).unwrap_or(186),
+                    category_id: wreck_sde.map(|t| t.category_id).unwrap_or(2),
+                    owner_id: killer_char_id,
+                    char_id: None,
+                    corp_id: -1,
+                    alliance_id: -1,
+                    security_status: 0.0,
+                    is_cloaked: false,
+                    name: wreck_sde.map(|t| t.name.clone()).filter(|n| !n.is_empty()),
+                    ..Default::default()
+                },
+            )
+            .await;
+    }
     crate::services::combat_crimewatch::combat_wrecks_killmails::register_container_lifetime(
         ctx,
         wreck_id,

@@ -355,10 +355,11 @@ async fn cold_system_structure_add_target_and_module_activate_reject_without_wak
         snap.characters.insert(gunner_id, g_ch);
         snap.corporations.insert(
             corp_id,
-            CorporationRecord {
-                corporation_id: corp_id,
-                ceo_id: gunner_id,
-                ..Default::default()
+            {
+                let mut corp = CorporationRecord::default();
+                corp.corporation_id = corp_id;
+                corp.ceo_id = gunner_id;
+                corp
             },
         );
         snap.structures.insert(

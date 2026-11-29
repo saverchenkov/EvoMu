@@ -59,6 +59,7 @@ async fn combat_fighters_all_commands_error_guards_and_squadron_damage() {
         eve_destiny::DamageVector { em: 250.0, thermal: 0.0, kinetic: 0.0, explosive: 0.0 },
     ).await;
     assert_eq!(zero_hit, (0, 0, false));
+    let _ = ctx.systems.wake_for_gm_command_async(sys_id, "test_setup").await;
     fighter_test_helpers::insert_active_fighter(
         &ctx,
         950_001,
