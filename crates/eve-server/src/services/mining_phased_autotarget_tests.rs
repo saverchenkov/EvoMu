@@ -286,11 +286,13 @@ async fn test_connect_ics_and_tick_phased_asteroid_fields() {
     let now = ctx.now_unix_secs();
     tick_phased_asteroid_fields(&ctx, now + 7_200).await;
     let state = ctx
-        .phased_asteroid_fields
-        .read()
-        .unwrap()
-        .get(&low_sec)
-        .cloned()
+        .db
+        .with_snapshot(|s| {
+            s.mining_and_ess_state
+                .phased_asteroid_fields
+                .get(&low_sec)
+                .cloned()
+        })
         .unwrap();
     assert!(state.beacon_spawned);
     assert!(state.phased_in);

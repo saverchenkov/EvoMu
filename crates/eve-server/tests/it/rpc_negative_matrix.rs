@@ -1520,10 +1520,8 @@ fn current_ephemeral_counts(ctx: &ServerContext) -> [usize; 7] {
     let c1 = ctx.active_scanner_probes.read().expect("probes").len();
     let c2 = ctx.active_moon_probes.read().expect("moon_probes").len();
     let c3 = ctx
-        .phased_asteroid_fields
-        .read()
-        .expect("phased_fields")
-        .len();
+        .db
+        .with_snapshot(|s| s.mining_and_ess_state.phased_asteroid_fields.len());
     let handles = ctx.systems.active_system_handles();
     let c4: usize = handles
         .iter()
@@ -1779,11 +1777,15 @@ async fn restore_world_state(
         .write()
         .expect("moon_probes")
         .clear();
-    fix.ctx
-        .phased_asteroid_fields
-        .write()
-        .expect("phased_fields")
-        .clear();
+    if fix
+        .ctx
+        .db
+        .with_snapshot(|s| !s.mining_and_ess_state.phased_asteroid_fields.is_empty())
+    {
+        fix.ctx.db.with_mut_snapshot(|s| {
+            s.mining_and_ess_state.phased_asteroid_fields.clear();
+        });
+    }
     fix.ctx.systems.clear_all_ewar_state_sync();
     fix.ctx
         .pending_notifications

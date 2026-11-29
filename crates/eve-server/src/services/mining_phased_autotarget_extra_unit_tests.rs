@@ -281,10 +281,10 @@ async fn maybe_spawn_connect_ics_rejection_branches_and_collapse_cleanup() {
         snap.mining_and_ess_state.phased_field_last_tick_unix = base_now;
     });
     tick_phased_asteroid_fields(&ctx, base_now).await;
-    assert!(!ctx.phased_asteroid_fields.read().unwrap()[&low_sec].collapsed);
+    assert!(!ctx.db.with_snapshot(|s| s.mining_and_ess_state.phased_asteroid_fields[&low_sec].collapsed));
 
     tick_phased_asteroid_fields(&ctx, base_now + 14_400).await;
-    assert!(ctx.phased_asteroid_fields.read().unwrap()[&low_sec].collapsed);
+    assert!(ctx.db.with_snapshot(|s| s.mining_and_ess_state.phased_asteroid_fields[&low_sec].collapsed));
     assert_eq!(
         ctx.db.with_snapshot(|s| s.asteroids[&6101].quantity),
         0
@@ -680,7 +680,7 @@ async fn maybe_spawn_phased_field_fleet_ics_tether_and_sde_fallback_autotarget()
 
     let tick_ts = ctx.now_unix_secs() + 10;
     tick_phased_asteroid_fields(&ctx, tick_ts).await;
-    let fields = ctx.phased_asteroid_fields.read().unwrap().clone();
+    let fields = ctx.db.with_snapshot(|s| s.mining_and_ess_state.phased_asteroid_fields.clone());
     let f = fields.get(&sys_id).expect("phased field present");
     assert!(f.phased_in);
     assert!(f.connected_ship_ids.contains(&orca_ship));

@@ -6,7 +6,6 @@
 
 use crate::rng::MechanicRng;
 use crate::services::combat_crimewatch::CombatRuntimeState;
-use crate::services::space_mining_harvest::PhasedAsteroidFieldState;
 use crate::system_actor::{
     AsteroidState, SystemActivationError, SystemContentMaintenanceContext, SystemContentProvider,
     SystemContentProviderMetadata, SystemContentSeedContext, SystemHandle, SystemRegistry,
@@ -15,7 +14,7 @@ use eve_db::lock_rank::{RankedRwLock, RANK_LEAF};
 use eve_db::WorldRepository;
 use eve_destiny::{Ball, CombatState, SlimItemMeta};
 use eve_sde::{SdeRegistry, SolarSystemId};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 pub(crate) const PROVIDER_SPECIAL_SITES: &str = "pve_special_sites";
@@ -294,7 +293,6 @@ struct ResourceSitesContentProvider {
     db: Arc<WorldRepository>,
     combat_ephemeral: Arc<RankedRwLock<CombatRuntimeState, RANK_LEAF>>,
     mechanic_rng: Arc<MechanicRng>,
-    phased_fields: Arc<RankedRwLock<HashMap<u32, PhasedAsteroidFieldState>, RANK_LEAF>>,
     deferred_seed_systems: Mutex<HashSet<SolarSystemId>>,
 }
 
@@ -323,7 +321,6 @@ impl SystemContentProvider for ResourceSitesContentProvider {
                 db.as_ref(),
                 &*self.combat_ephemeral,
                 &self.mechanic_rng,
-                &*self.phased_fields,
             );
         });
         Ok(())
@@ -340,7 +337,6 @@ impl SystemContentProvider for ResourceSitesContentProvider {
                 db.as_ref(),
                 &*self.combat_ephemeral,
                 &self.mechanic_rng,
-                &*self.phased_fields,
             );
         }
         if !is_db_writer_uncontended(&db) {
@@ -414,7 +410,6 @@ pub(crate) fn register_default_pve_content_providers(
     db: Arc<WorldRepository>,
     combat_ephemeral: Arc<RankedRwLock<CombatRuntimeState, RANK_LEAF>>,
     mechanic_rng: Arc<MechanicRng>,
-    phased_fields: Arc<RankedRwLock<HashMap<u32, PhasedAsteroidFieldState>, RANK_LEAF>>,
 ) -> Result<(), SystemActivationError> {
     let providers: [Arc<dyn SystemContentProvider>; 3] = [
         Arc::new(SpecialSitesContentProvider {
@@ -433,7 +428,6 @@ pub(crate) fn register_default_pve_content_providers(
             db,
             combat_ephemeral,
             mechanic_rng,
-            phased_fields,
             deferred_seed_systems: Mutex::new(HashSet::new()),
         }),
     ];
