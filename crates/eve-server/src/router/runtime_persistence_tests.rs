@@ -925,7 +925,6 @@ async fn w4_mutant_killers_context_runtime_is_empty_ewar_probes_legacy_and_sync(
         fighter_test_helpers::clear_all_fighter_tubes(&ctx);
         ctx.clear_all_reactivation_delays();
         ctx.mining_cycles.write().unwrap().clear();
-        ctx.phased_asteroid_fields.write().unwrap().clear();
         crate::router::session_transition::clear_all_session_change_timers(&ctx);
         ctx.systems.clear_all_ewar_state_sync();
         ctx.global_config_values.write().unwrap().clear();
@@ -1236,15 +1235,23 @@ async fn w4_mutant_killers_context_runtime_is_empty_ewar_probes_legacy_and_sync(
             },
             &|c| c.mining_cycles.write().unwrap().clear(),
         );
-        check_one(
+        // `phased_asteroid_fields` now persists via `DOMAIN_MINING_AND_ESS` (`domain_rows`),
+        // NOT via `system_checkpoint` / `persist_server_runtime_to_db`.
+        check_crash_lost(
             "phased_asteroid_fields",
             &|c| {
-                c.phased_asteroid_fields.write().unwrap().insert(
-                    30_000_142,
-                    PhasedAsteroidFieldState::new("PH-1".into(), 30_000_142),
-                );
+                c.db.with_mut_snapshot(|s| {
+                    s.mining_and_ess_state.phased_asteroid_fields.insert(
+                        30_000_142,
+                        PhasedAsteroidFieldState::new("PH-1".into(), 30_000_142),
+                    );
+                });
             },
-            &|c| c.phased_asteroid_fields.write().unwrap().clear(),
+            &|c| {
+                c.db.with_mut_snapshot(|s| {
+                    s.mining_and_ess_state.phased_asteroid_fields.clear();
+                });
+            },
         );
         // `session_change_timers` now persists via `DOMAIN_SP6_LIFECYCLE` (`domain_rows`),
         // NOT via `system_checkpoint` / `persist_server_runtime_to_db`.
@@ -1734,6 +1741,229 @@ fn legacy_runtime_snapshot_with_location_change_invuln_fields_loads_cleanly() {
         assert_eq!(reloaded.system_id, 30_000_142);
         assert_eq!(reloaded.started_tick, 21);
         assert_eq!(reloaded.reason, "stargate_jump");
+    }
+}
+
+#[test]
+fn legacy_phased_asteroid_fields_checkpoints_and_monolith_migrate_preserving_db() {
+    use crate::services::space_mining_harvest::PhasedAsteroidFieldState;
+    use eve_db::sqlite_store::system_checkpoint::KIND_PHASED_ASTEROID_FIELDS;
+
+    let dir = TempTestDir::new("legacy_phased_fields");
+    let sde = shared_sde();
+    let sys_existing = 30_002_537_u32;
+    let sys_cp_migrated = 30_002_538_u32;
+    let sys_mono_migrated = 30_002_539_u32;
+
+    // 1. Legacy SQLite `system_checkpoint` rows (`KIND_PHASED_ASTEROID_FIELDS`) migrate into
+    //    `snap.mining_and_ess_state.phased_asteroid_fields` without overwriting authoritative DB rows,
+    //    purge from `system_checkpoint`, and perform zero DB writes on subsequent hydrations.
+    {
+        let db_path = dir.path().join("legacy_phased_cp.sqlite");
+        {
+            let db = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open cp sqlite"));
+            let mut db_field = PhasedAsteroidFieldState::new("PHS-DB-WINS".into(), sys_existing);
+            db_field.advance_fracture(0.65);
+            db_field.connect_industrial_command_ship(700_101, 100);
+            db.with_mut_snapshot(|snap| {
+                snap.mining_and_ess_state
+                    .phased_asteroid_fields
+                    .insert(sys_existing, db_field);
+            });
+
+            let mut stale_cp_field =
+                PhasedAsteroidFieldState::new("PHS-STALE-CP".into(), sys_existing);
+            stale_cp_field.advance_fracture(0.05);
+            let mut new_cp_field =
+                PhasedAsteroidFieldState::new("PHS-FROM-CP".into(), sys_cp_migrated);
+            new_cp_field.advance_fracture(0.30);
+
+            db.with_sqlite_conn(|conn| {
+                eve_db::sqlite_store::system_checkpoint::upsert_system_checkpoint(
+                    conn,
+                    sys_existing,
+                    KIND_PHASED_ASTEROID_FIELDS,
+                    "field",
+                    &stale_cp_field,
+                    1_800_000_000,
+                )?;
+                eve_db::sqlite_store::system_checkpoint::upsert_system_checkpoint(
+                    conn,
+                    sys_cp_migrated,
+                    KIND_PHASED_ASTEROID_FIELDS,
+                    "field",
+                    &new_cp_field,
+                    1_800_000_000,
+                )
+            })
+            .expect("seed legacy phased field checkpoints");
+        }
+
+        let db = Arc::new(WorldRepository::open_sqlite(&db_path).expect("reopen cp sqlite"));
+        let ctx = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db));
+        ctx.hydrate_server_runtime_from_db();
+
+        db.with_snapshot(|snap| {
+            let winner = snap
+                .mining_and_ess_state
+                .phased_asteroid_fields
+                .get(&sys_existing)
+                .expect("authoritative DB phased field preserved");
+            assert_eq!(winner.signature_id, "PHS-DB-WINS");
+            assert!(winner.phased_in);
+            assert!((winner.progress - 0.75).abs() < 1e-9);
+
+            let migrated = snap
+                .mining_and_ess_state
+                .phased_asteroid_fields
+                .get(&sys_cp_migrated)
+                .expect("legacy checkpoint phased field migrated into DB");
+            assert_eq!(migrated.signature_id, "PHS-FROM-CP");
+            assert!((migrated.progress - 0.40).abs() < 1e-9);
+        });
+
+        let remaining_cp: i64 = db
+            .with_sqlite_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM system_checkpoint WHERE kind = ?1",
+                    rusqlite::params![KIND_PHASED_ASTEROID_FIELDS],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())
+            })
+            .expect("count remaining KIND_PHASED_ASTEROID_FIELDS checkpoints");
+        assert_eq!(remaining_cp, 0);
+
+        // Second hydrate performs zero DB writes.
+        let tx_before = db.tx_commit_count();
+        let epoch_before = db.state_epoch();
+        ctx.hydrate_server_runtime_from_db();
+        assert_eq!(db.tx_commit_count(), tx_before);
+        assert_eq!(db.state_epoch(), epoch_before);
+
+        // Persisting runtime state never re-emits KIND_PHASED_ASTEROID_FIELDS rows, and both fields
+        // survive full DB reopen via DOMAIN_MINING_AND_ESS.
+        ctx.persist_server_runtime_to_db();
+        drop(ctx);
+        drop(db);
+
+        let db2 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("reopen after persist"));
+        db2.with_snapshot(|snap| {
+            assert_eq!(
+                snap.mining_and_ess_state
+                    .phased_asteroid_fields
+                    .get(&sys_existing)
+                    .map(|f| f.signature_id.as_str()),
+                Some("PHS-DB-WINS")
+            );
+            assert_eq!(
+                snap.mining_and_ess_state
+                    .phased_asteroid_fields
+                    .get(&sys_cp_migrated)
+                    .map(|f| f.signature_id.as_str()),
+                Some("PHS-FROM-CP")
+            );
+        });
+        let remaining_after_persist: i64 = db2
+            .with_sqlite_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM system_checkpoint WHERE kind = ?1",
+                    rusqlite::params![KIND_PHASED_ASTEROID_FIELDS],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())
+            })
+            .expect("count KIND_PHASED_ASTEROID_FIELDS after persist");
+        assert_eq!(remaining_after_persist, 0);
+    }
+
+    // 2. Legacy `server_runtime_json` monolith carrying `phased_asteroid_fields` migrates missing
+    //    systems without overwriting existing DB entries and writes zero `system_checkpoint` rows.
+    {
+        let db_path = dir.path().join("legacy_phased_monolith.sqlite");
+        let db = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open mono sqlite"));
+        let db_winner = PhasedAsteroidFieldState::new("PHS-MONO-DB-WINS".into(), sys_existing);
+        let stale_mono = PhasedAsteroidFieldState::new("PHS-MONO-STALE".into(), sys_existing);
+        let new_mono = PhasedAsteroidFieldState::new("PHS-FROM-MONO".into(), sys_mono_migrated);
+        let legacy_json = serde_json::json!({
+            "phased_asteroid_fields": std::collections::HashMap::from([
+                (sys_existing, stale_mono),
+                (sys_mono_migrated, new_mono),
+            ])
+        });
+        db.with_mut_snapshot(|snap| {
+            snap.mining_and_ess_state
+                .phased_asteroid_fields
+                .insert(sys_existing, db_winner);
+            snap.cluster_and_runtime.server_runtime_json = Some(legacy_json.to_string());
+        });
+
+        let ctx = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db));
+        ctx.hydrate_server_runtime_from_db();
+
+        db.with_snapshot(|snap| {
+            assert_eq!(
+                snap.mining_and_ess_state
+                    .phased_asteroid_fields
+                    .get(&sys_existing)
+                    .map(|f| f.signature_id.as_str()),
+                Some("PHS-MONO-DB-WINS")
+            );
+            assert_eq!(
+                snap.mining_and_ess_state
+                    .phased_asteroid_fields
+                    .get(&sys_mono_migrated)
+                    .map(|f| f.signature_id.as_str()),
+                Some("PHS-FROM-MONO")
+            );
+            assert!(snap.cluster_and_runtime.server_runtime_json.is_none());
+        });
+        let has_cp = db
+            .with_sqlite_conn(|conn| {
+                eve_db::sqlite_store::system_checkpoint::has_any_system_checkpoints(conn)
+            })
+            .expect("check system_checkpoint empty after monolith migration");
+        assert!(!has_cp);
+    }
+
+    // 3. Direct DB-owned `phased_asteroid_fields` state survives full SQLite reopen via
+    //    `DOMAIN_MINING_AND_ESS` without calling `persist_server_runtime_to_db` and writes zero
+    //    `system_checkpoint` rows.
+    {
+        let db_path = dir.path().join("domain_rows_phased_no_persist_runtime.sqlite");
+        {
+            let db = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open domain sqlite"));
+            let mut field = PhasedAsteroidFieldState::new("PHS-DOMAIN".into(), sys_existing);
+            field.advance_fracture(0.5);
+            db.with_mut_snapshot(|snap| {
+                snap.mining_and_ess_state
+                    .phased_asteroid_fields
+                    .insert(sys_existing, field);
+            });
+            let has_cp = db
+                .with_sqlite_conn(|conn| {
+                    eve_db::sqlite_store::system_checkpoint::has_any_system_checkpoints(conn)
+                })
+                .expect("check system_checkpoint empty");
+            assert!(
+                !has_cp,
+                "DB-owned phased_asteroid_fields must NOT write to system_checkpoint"
+            );
+        }
+
+        let db2 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("reopen domain sqlite"));
+        let ctx2 = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db2));
+        ctx2.hydrate_server_runtime_from_db();
+        db2.with_snapshot(|snap| {
+            let reloaded = snap
+                .mining_and_ess_state
+                .phased_asteroid_fields
+                .get(&sys_existing)
+                .expect("phased_asteroid_fields must survive full DB reload via domain_rows");
+            assert_eq!(reloaded.signature_id, "PHS-DOMAIN");
+            assert!(reloaded.beacon_spawned);
+            assert!((reloaded.progress - 0.6).abs() < 1e-9);
+        });
     }
 }
 

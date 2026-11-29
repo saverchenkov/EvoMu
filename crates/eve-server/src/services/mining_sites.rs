@@ -1409,7 +1409,6 @@ pub(crate) fn seed_resource_sites_in_activation(
         crate::services::combat_crimewatch::CombatRuntimeState,
     >,
     _mechanic_rng: &crate::rng::MechanicRng,
-    phased_fields: &dyn eve_db::lock_rank::AnyRwLock<HashMap<u32, PhasedAsteroidFieldState>>,
 ) {
     if !target.db_read_safe() || !sde.solar_systems.contains_key(&target.solar_system_id()) {
         return;
@@ -1433,12 +1432,6 @@ pub(crate) fn seed_resource_sites_in_activation(
             }
         }
     }
-    super::mining_phased_autotarget::rehydrate_phased_asteroid_field_in_seed_ctx(
-        target,
-        sde,
-        db,
-        phased_fields,
-    );
 
     let persisted_non_belt_asteroids: Vec<AsteroidRecord> = db.with_snapshot(|snap| {
         let mission_ast_ids: std::collections::HashSet<i64> =

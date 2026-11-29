@@ -78,23 +78,9 @@ fn persist_phased_fields(
     snap.mining_and_ess_state.phased_asteroid_fields = fields.clone();
 }
 
-fn sync_phased_fields_lock(
-    phased_fields: &dyn eve_db::lock_rank::AnyRwLock<HashMap<u32, PhasedAsteroidFieldState>>,
-    fields: HashMap<u32, PhasedAsteroidFieldState>,
-) {
-    *phased_fields
-        .write()
-        .unwrap_or_else(|e| e.into_inner()) = fields;
-}
-
-fn sync_ctx_phased_fields(ctx: &ServerContext, fields: HashMap<u32, PhasedAsteroidFieldState>) {
-    sync_phased_fields_lock(&*ctx.phased_asteroid_fields, fields);
-}
-
 fn persist_phased_asteroid_field_core(
     sde: &SdeRegistry,
     db: &eve_db::WorldRepository,
-    phased_fields: &dyn eve_db::lock_rank::AnyRwLock<HashMap<u32, PhasedAsteroidFieldState>>,
     solar_system_id: u32,
     signature_id: &str,
     asteroid_id: i64,
@@ -107,7 +93,7 @@ fn persist_phased_asteroid_field_core(
     }
     let mut state = PhasedAsteroidFieldState::new(signature_id.to_string(), solar_system_id);
     state.asteroid_ids.push(asteroid_id);
-    let snapshot_clone = db.with_mut_snapshot(|snap| {
+    db.with_mut_snapshot(|snap| {
         let mut fields = load_phased_fields(snap);
         if fields.is_empty() {
             snap.mining_and_ess_state.phased_field_last_tick_unix = now;
@@ -145,9 +131,7 @@ fn persist_phased_asteroid_field_core(
                 radius: 250.0,
             },
         );
-        fields
     });
-    sync_phased_fields_lock(phased_fields, snapshot_clone);
     Some(state)
 }
 
@@ -165,7 +149,6 @@ pub fn spawn_phased_asteroid_field(
     persist_phased_asteroid_field_core(
         &ctx.sde,
         &ctx.db,
-        &*ctx.phased_asteroid_fields,
         solar_system_id,
         signature_id,
         asteroid_id,
@@ -215,7 +198,6 @@ fn reserve_maybe_phased_asteroid_field(
     sde: &SdeRegistry,
     db: &eve_db::WorldRepository,
     mechanic_rng: &crate::rng::MechanicRng,
-    phased_fields: &dyn eve_db::lock_rank::AnyRwLock<HashMap<u32, PhasedAsteroidFieldState>>,
     solar_system_id: u32,
     now: u64,
 ) -> Option<(PhasedAsteroidFieldState, i64, (f64, f64, f64))> {
@@ -246,7 +228,6 @@ fn reserve_maybe_phased_asteroid_field(
     let state = persist_phased_asteroid_field_core(
         sde,
         db,
-        phased_fields,
         solar_system_id,
         &format!("PHS-{sig_seq}"),
         ast_id,
@@ -255,29 +236,6 @@ fn reserve_maybe_phased_asteroid_field(
         now,
     )?;
     Some((state, ast_id, pos))
-}
-
-/// Rehydrates an already-persisted Phased Asteroid Field memory cache during activation without
-/// rolling or persisting any new field (`#1542`).
-pub(crate) fn rehydrate_phased_asteroid_field_in_seed_ctx(
-    target: &crate::services::pve_content_providers::ActivationBallSink<'_, '_>,
-    sde: &SdeRegistry,
-    db: &eve_db::WorldRepository,
-    phased_fields: &dyn eve_db::lock_rank::AnyRwLock<HashMap<u32, PhasedAsteroidFieldState>>,
-) {
-    if !target.db_read_safe() {
-        return;
-    }
-    let sys_id = target.solar_system_id();
-    let fields_opt = db.with_snapshot(|snap| {
-        let fields = load_phased_fields(snap);
-        let active = fields.get(&sys_id).filter(|f| !f.collapsed).cloned();
-        active.map(|f| (f, fields))
-    });
-    if let Some((_field, fields)) = fields_opt {
-        let _ = sde;
-        sync_phased_fields_lock(phased_fields, fields);
-    }
 }
 
 /// Live spawner hook called when a low-sec or null-sec K-space system is seeded.
@@ -291,7 +249,6 @@ pub async fn maybe_spawn_phased_asteroid_field(
         &ctx.sde,
         &ctx.db,
         &ctx.mechanic_rng,
-        &*ctx.phased_asteroid_fields,
         solar_system_id,
         ctx.now_unix_secs(),
     )?;
@@ -313,11 +270,9 @@ pub fn advance_phased_asteroid_field(
     delta_progress: f64,
 ) -> Option<PhasedAsteroidFieldState> {
     let now = ctx.now_unix_secs();
-    let (updated, snapshot_clone) = ctx.db.with_mut_snapshot(|snap| {
+    ctx.db.with_mut_snapshot(|snap| {
         let mut fields = load_phased_fields(snap);
-        let Some(field) = fields.get_mut(&solar_system_id) else {
-            return (None, fields);
-        };
+        let field = fields.get_mut(&solar_system_id)?;
         field.advance_fracture(delta_progress);
         let updated = field.clone();
         persist_phased_fields(snap, &fields);
@@ -382,10 +337,8 @@ pub fn advance_phased_asteroid_field(
                 }
             }
         }
-        (Some(updated), fields)
-    });
-    sync_ctx_phased_fields(ctx, snapshot_clone);
-    updated
+        Some(updated)
+    })
 }
 
 /// Connects an Industrial Command Ship (`ship_id`) to a deployed Mobile Phase Anchor in
@@ -459,17 +412,13 @@ pub async fn connect_ics_to_phase_anchor(
         return None;
     }
 
-    let (phased_in, snapshot_clone) = ctx.db.with_mut_snapshot(|snap| {
+    ctx.db.with_mut_snapshot(|snap| {
         let mut fields = load_phased_fields(snap);
-        let Some(field) = fields.get_mut(&solar_system_id) else {
-            return (None, fields);
-        };
+        let field = fields.get_mut(&solar_system_id)?;
         let phased = field.connect_industrial_command_ship(ship_id, energy);
         persist_phased_fields(snap, &fields);
-        (Some(phased), fields)
-    });
-    sync_ctx_phased_fields(ctx, snapshot_clone);
-    phased_in
+        Some(phased)
+    })
 }
 
 /// Evaluates deployed Mobile Phase Anchor (`90037`) and active fleet/owner Industrial Command
@@ -594,7 +543,7 @@ async fn reconcile_phased_field_connections(ctx: &ServerContext, solar_system_id
         }
     }
 
-    let snapshot_clone = ctx.db.with_mut_snapshot(|snap| {
+    ctx.db.with_mut_snapshot(|snap| {
         let mut fields = load_phased_fields(snap);
         if let Some(field) = fields.get_mut(&solar_system_id) {
             field.connected_ship_ids = connected_ships;
@@ -602,9 +551,7 @@ async fn reconcile_phased_field_connections(ctx: &ServerContext, solar_system_id
             field.phased_in = !field.collapsed && total_energy >= 100;
             persist_phased_fields(snap, &fields);
         }
-        fields
     });
-    sync_ctx_phased_fields(ctx, snapshot_clone);
 }
 
 /// Periodic cluster tick for active Phased Asteroid Fields (`MN-08`).

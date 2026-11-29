@@ -221,6 +221,36 @@ fn merge_legacy_scan_state_into_db(
     });
 }
 
+/// One-way legacy migration (`#1541` Track G3p): merges legacy `phased_asteroid_fields`
+/// checkpoint/monolith entries into `WorldStateSnapshot.mining_and_ess_state`
+/// (`DOMAIN_MINING_AND_ESS`) so authoritative DB entries win on collision while performing
+/// zero DB writes when empty or already present.
+fn merge_legacy_phased_fields_into_db(
+    db: &eve_db::WorldRepository,
+    entries: HashMap<u32, PhasedAsteroidFieldState>,
+    can_write_db: bool,
+) {
+    if !can_write_db || entries.is_empty() {
+        return;
+    }
+    let needs_write = db.with_snapshot(|snap| {
+        entries
+            .keys()
+            .any(|sys_id| !snap.mining_and_ess_state.phased_asteroid_fields.contains_key(sys_id))
+    });
+    if !needs_write {
+        return;
+    }
+    db.with_mut_snapshot(|snap| {
+        for (sys_id, st) in entries {
+            snap.mining_and_ess_state
+                .phased_asteroid_fields
+                .entry(sys_id)
+                .or_insert(st);
+        }
+    });
+}
+
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct PersistedFleetExtrasPayload {
@@ -397,11 +427,6 @@ impl PersistedServerRuntimeState {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let phased_asteroid_fields = ctx
-            .phased_asteroid_fields
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
 
         Self {
             active_moon_probes,
@@ -412,7 +437,7 @@ impl PersistedServerRuntimeState {
             fighter_charge_state: Vec::new(),
             fighter_tube_loads: Vec::new(),
             module_reactivation_cooldowns: Vec::new(),
-            phased_asteroid_fields,
+            phased_asteroid_fields: HashMap::new(),
             session_change_timers: HashMap::new(),
             tactical_state,
             fleet_extras_runtime,
@@ -469,9 +494,7 @@ impl PersistedServerRuntimeState {
         if can_write_db && eve_db::lock_rank::held_lock_ranks().is_empty() {
             ctx.systems.rehydrate_active_system_cooldowns_from_db();
         }
-        *ctx.phased_asteroid_fields
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = self.phased_asteroid_fields;
+        merge_legacy_phased_fields_into_db(&ctx.db, self.phased_asteroid_fields, can_write_db);
         if !self.session_change_timers.is_empty() {
             ctx.db.with_mut_snapshot(|s| {
                 for (cid, rec) in self.session_change_timers {
@@ -518,11 +541,6 @@ fn collect_checkpoint_batch_from_ctx(ctx: &ServerContext) -> Vec<(&'static str, 
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    let phased_fields_raw = ctx
-        .phased_asteroid_fields
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
     let sim_times_raw = ctx.systems.snapshot_system_sim_times_s();
     let fleet_extras = PersistedFleetExtrasPayload::from_ctx(ctx);
     let social_extras = PersistedSocialExtrasRuntimePayload::from_ctx(ctx);
@@ -535,11 +553,6 @@ fn collect_checkpoint_batch_from_ctx(ctx: &ServerContext) -> Vec<(&'static str, 
             probe.probe_id.to_string(),
             probe,
         );
-    }
-
-    let mut phased_rows = Vec::with_capacity(phased_fields_raw.len());
-    for (&sys_id, st) in &phased_fields_raw {
-        push_checked_row(&mut phased_rows, sys_id, "field".to_string(), st);
     }
 
     let mut sim_rows = Vec::with_capacity(sim_times_raw.len());
@@ -571,7 +584,6 @@ fn collect_checkpoint_batch_from_ctx(ctx: &ServerContext) -> Vec<(&'static str, 
 
     vec![
         (KIND_MOON_PROBES, moon_rows),
-        (KIND_PHASED_ASTEROID_FIELDS, phased_rows),
         (KIND_SYSTEM_SIM_TIME, sim_rows),
         (KIND_TACTICAL_DURABLE, durable_tac_rows),
         (KIND_FLEET_EXTRAS, fleet_rows),
@@ -669,9 +681,22 @@ fn load_checkpoints_into_ctx(ctx: &ServerContext, can_write_db: bool) -> Checkpo
             });
         }
     }
-    *ctx.phased_asteroid_fields
-        .write()
-        .unwrap_or_else(|e| e.into_inner()) = phased.into_iter().map(|(sys, _, v)| (sys, v)).collect();
+    if !phased.is_empty() {
+        merge_legacy_phased_fields_into_db(
+            &ctx.db,
+            phased.into_iter().map(|(sys, _, v)| (sys, v)).collect(),
+            can_write_db,
+        );
+        if can_write_db {
+            let _ = ctx.db.with_sqlite_conn(|conn| {
+                conn.execute(
+                    "DELETE FROM system_checkpoint WHERE kind = ?1",
+                    rusqlite::params![KIND_PHASED_ASTEROID_FIELDS],
+                )
+                .map_err(|e| e.to_string())
+            });
+        }
+    }
 
     let mut legacy_durable = LegacyTacticalDurableEntries::default();
     for (_, _, entry) in durable_tac {
@@ -2033,6 +2058,27 @@ mod tests {
             assert!(!snap
                 .character_scan_progress
                 .contains_key(&(90_000_001, 30_000_142, "SIG-LOCK".into())));
+        });
+    }
+
+    #[test]
+    fn legacy_phased_field_write_lock_guard_skips_db_writes() {
+        let ctx_locked = test_ctx();
+        ctx_locked.db.with_mut_snapshot(|snap| {
+            let can_write = !ctx_locked.db.is_write_locked_by_current_thread();
+            assert!(!can_write);
+            merge_legacy_phased_fields_into_db(
+                &ctx_locked.db,
+                HashMap::from([(
+                    30_002_537,
+                    PhasedAsteroidFieldState::new("PHS-LOCK".into(), 30_002_537),
+                )]),
+                can_write,
+            );
+            assert!(!snap
+                .mining_and_ess_state
+                .phased_asteroid_fields
+                .contains_key(&30_002_537));
         });
     }
 }

@@ -124,7 +124,6 @@ fn bare_registry_starts_empty_and_server_context_registers_t2a_providers_in_orde
         Arc::clone(&ctx.db),
         Arc::clone(&ctx.combat_ephemeral),
         Arc::clone(&ctx.mechanic_rng),
-        Arc::clone(&ctx.phased_asteroid_fields),
     )
     .expect("idempotent default provider registration");
     assert_eq!(ctx.systems.registered_content_providers(), Ok(expected));
@@ -1202,13 +1201,6 @@ async fn world_writer_contention_defers_seed_without_deadlock_and_drains_on_tick
         }),
         "pre-seeded Homefront sites must remain unresolved before activation"
     );
-    assert!(
-        !ctx.phased_asteroid_fields
-            .read()
-            .unwrap()
-            .contains_key(&phased_sys),
-        "phased cache must start empty before activation"
-    );
 
     let (e0, c0) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
     let (held_tx, held_rx) = std::sync::mpsc::channel();
@@ -1241,13 +1233,6 @@ async fn world_writer_contention_defers_seed_without_deadlock_and_drains_on_tick
     }
     assert_eq!(ctx.db.state_epoch(), e0, "contended seed must skip DB writes");
     assert_eq!(ctx.db.tx_commit_count(), c0, "contended seed must defer without DB commits");
-    assert!(
-        !ctx.phased_asteroid_fields
-            .read()
-            .unwrap()
-            .contains_key(&phased_sys),
-        "contended activation must defer phased field cache rehydration"
-    );
 
     let hf_obs_id: i64 = 900_888_001;
     let hf_handle = ctx.systems.get_handle(hf_sys).expect("live hf handle");
@@ -1299,12 +1284,13 @@ async fn world_writer_contention_defers_seed_without_deadlock_and_drains_on_tick
         "deferred persisted resource asteroid must rehydrate on tick"
     );
     assert!(
-        ctx.phased_asteroid_fields
-            .read()
-            .unwrap()
-            .get(&phased_sys)
-            .is_some_and(|f| f.signature_id == "PHS-T2B1-901"),
-        "deferred LiveHandle replay must rehydrate persisted Phased Asteroid Field cache"
+        ctx.db.with_snapshot(|snap| {
+            snap.mining_and_ess_state
+                .phased_asteroid_fields
+                .get(&phased_sys)
+                .is_some_and(|f| f.signature_id == "PHS-T2B1-901")
+        }),
+        "authoritative DB Phased Asteroid Field state must remain intact after deferred replay"
     );
     let h = ctx.systems.get_handle(hf_sys).expect("live system handle");
     for _ in 0..50 {

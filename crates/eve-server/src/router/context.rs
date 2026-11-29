@@ -87,8 +87,6 @@ pub struct ServerContext {
     pub mechanic_rng: Arc<crate::rng::MechanicRng>, // seeded test RNG: shared with `systems`; OS CSPRNG unless seeded
     /// Repeating mining-module cycles keyed by module item ID (`MN-04`).
     pub mining_cycles: Arc<RankedRwLock<HashMap<i64, crate::services::mining_cycle::ActiveMiningCycle>, RANK_LEAF>>,
-    /// Active Phased Asteroid Fields keyed by solar system ID (`MN-08`).
-    pub phased_asteroid_fields: Arc<RankedRwLock<HashMap<u32, crate::services::space_mining_harvest::PhasedAsteroidFieldState>, RANK_LEAF>>,
     pub crimewatch: Arc<crate::combat::crimewatch::CrimeWatchLock>,
     pub(crate) combat_ephemeral: Arc<RankedRwLock<crate::services::combat_crimewatch::CombatRuntimeState, RANK_LEAF>>,
     pub(crate) active_fuel_reserves: Arc<crate::services::tactical_modules::ActiveFuelReserveTracker>,
@@ -184,7 +182,6 @@ pub(crate) struct ServerContextWeak {
     invention_roll_override: std::sync::Weak<RankedRwLock<Option<f64>, RANK_LEAF>>,
     mechanic_rng: std::sync::Weak<crate::rng::MechanicRng>,
     mining_cycles: std::sync::Weak<RankedRwLock<HashMap<i64, crate::services::mining_cycle::ActiveMiningCycle>, RANK_LEAF>>,
-    phased_asteroid_fields: std::sync::Weak<RankedRwLock<HashMap<u32, crate::services::space_mining_harvest::PhasedAsteroidFieldState>, RANK_LEAF>>,
     crimewatch: std::sync::Weak<crate::combat::crimewatch::CrimeWatchLock>,
     combat_ephemeral: std::sync::Weak<RankedRwLock<crate::services::combat_crimewatch::CombatRuntimeState, RANK_LEAF>>,
     active_fuel_reserves: std::sync::Weak<crate::services::tactical_modules::ActiveFuelReserveTracker>,
@@ -260,7 +257,6 @@ impl ServerContextWeak {
             invention_roll_override: self.invention_roll_override.upgrade()?,
             mechanic_rng: self.mechanic_rng.upgrade()?,
             mining_cycles: self.mining_cycles.upgrade()?,
-            phased_asteroid_fields: self.phased_asteroid_fields.upgrade()?,
             crimewatch: self.crimewatch.upgrade()?,
             combat_ephemeral: self.combat_ephemeral.upgrade()?,
             active_fuel_reserves: self.active_fuel_reserves.upgrade()?,
@@ -471,7 +467,6 @@ impl ServerContext {
             invention_roll_override: Arc::downgrade(&self.invention_roll_override),
             mechanic_rng: Arc::downgrade(&self.mechanic_rng),
             mining_cycles: Arc::downgrade(&self.mining_cycles),
-            phased_asteroid_fields: Arc::downgrade(&self.phased_asteroid_fields),
             crimewatch: Arc::downgrade(&self.crimewatch),
             combat_ephemeral: Arc::downgrade(&self.combat_ephemeral),
             active_fuel_reserves: Arc::downgrade(&self.active_fuel_reserves),
@@ -651,7 +646,6 @@ impl ServerContext {
             invention_roll_override,
             mechanic_rng,
             mining_cycles: Arc::new(RankedRwLock::new(HashMap::new())),
-            phased_asteroid_fields: Arc::new(RankedRwLock::new(HashMap::new())),
             crimewatch,
             combat_ephemeral,
             active_fuel_reserves,
@@ -695,7 +689,6 @@ impl ServerContext {
             Arc::clone(&ctx.db),
             Arc::clone(&ctx.combat_ephemeral),
             Arc::clone(&ctx.mechanic_rng),
-            Arc::clone(&ctx.phased_asteroid_fields),
         ) {
             tracing::warn!(error = %err, "Failed to register default Track-2 content providers");
         }
