@@ -619,10 +619,17 @@ pub fn handle(
                 (sells, buys)
             });
             let hdr = market_order_descriptor();
-            Some(Ok(PyRep::Tuple(vec![
+            let payload = PyRep::Tuple(vec![
                 hdr.build_crowset(sell_rows),
                 hdr.build_crowset(buy_rows),
-            ])))
+            ]);
+            Some(Ok(ctx.cache_method_call_result(
+                "marketProxy",
+                "GetOrders",
+                payload,
+                "always",
+                None,
+            )))
         }
 
         "GetStationAsks" => {

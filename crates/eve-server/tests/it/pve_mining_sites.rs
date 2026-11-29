@@ -261,7 +261,9 @@ async fn test_mn18_mining_missions_market_and_goals() {
         .await
         .expect("marketProxy.GetOrders for Veldspar");
 
-    let PyRep::Tuple(tuple_orders) = orders_res else {
+    let PyRep::Tuple(tuple_orders) =
+        eve_testkit::client_contract::unwrap_envelope(&orders_res, false)
+    else {
         panic!("Expected (sells, buys) Tuple from GetOrders");
     };
     assert!(tuple_orders[0].is_crowset());

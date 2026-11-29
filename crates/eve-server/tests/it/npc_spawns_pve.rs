@@ -586,7 +586,8 @@ use eve_server::sp6_lifecycle::tick_background_cluster;
 use std::collections::HashMap;
 
 fn sum_sell_order_volume(orders_rep: &PyRep) -> f64 {
-    let PyRep::Tuple(tup) = orders_rep else {
+    let unwrapped = eve_testkit::client_contract::unwrap_envelope(orders_rep, false);
+    let PyRep::Tuple(tup) = unwrapped else {
         panic!("expected Tuple from marketProxy.GetOrders");
     };
     tup[0]

@@ -755,7 +755,8 @@ pub(crate) mod market_orders_limit_escrow_queries {
             .await
             .expect("GetOrders");
 
-        let PyRep::Tuple(ref books) = orders_rep else {
+        let orders_unwrapped = eve_testkit::client_contract::unwrap_envelope(&orders_rep, false);
+        let PyRep::Tuple(ref books) = orders_unwrapped else {
             panic!("Expected Tuple from GetOrders");
         };
         assert_eq!(books.len(), 2);
@@ -907,7 +908,9 @@ pub(crate) mod market_orders_limit_escrow_queries {
             .dispatch_rpc(&mut s1, "marketProxy", None, "GetOrders", &[PyRep::Integer(TRITANIUM_TYPE_ID as i64)], &kw, None)
             .await
             .expect("GetOrders after sell");
-        let PyRep::Tuple(ref books2) = orders_after_sell else { panic!("Expected Tuple") };
+        let orders_after_sell_unwrapped =
+            eve_testkit::client_contract::unwrap_envelope(&orders_after_sell, false);
+        let PyRep::Tuple(ref books2) = orders_after_sell_unwrapped else { panic!("Expected Tuple") };
         let PyRep::ObjectEx { list: ref ask_rows, .. } = books2[0] else { panic!("Expected CRowset") };
         let sell_row_cols = ask_rows
             .iter()

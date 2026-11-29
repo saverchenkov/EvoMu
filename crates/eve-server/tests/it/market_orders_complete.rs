@@ -398,7 +398,9 @@ async fn test_tick_size_relist_fee_broker_minimum_scc_surcharge_and_durations() 
     )
     .await
     .expect("GetOrders for NPC skillbook");
-    let PyRep::Tuple(mut order_sets) = npc_orders else {
+    let PyRep::Tuple(mut order_sets) =
+        eve_testkit::client_contract::unwrap_envelope(&npc_orders, false)
+    else {
         panic!("Expected Tuple");
     };
     let sells_crowset = order_sets.remove(0);
@@ -1383,7 +1385,8 @@ async fn get_orders_dbrow_descriptor_types() {
     let decoded = marshal::decode(&wire).expect("GetOrders marshal round-trip");
     assert_eq!(decoded, orders_rep);
 
-    let PyRep::Tuple(books) = decoded else {
+    let PyRep::Tuple(books) = eve_testkit::client_contract::unwrap_envelope(&decoded, false)
+    else {
         panic!("Expected (sells, buys) Tuple from GetOrders");
     };
     assert_eq!(books.len(), 2);
@@ -1511,7 +1514,9 @@ async fn get_orders_dbrow_descriptor_types() {
     let empty_wire = marshal::encode(&empty_orders);
     let empty_decoded = marshal::decode(&empty_wire).expect("empty GetOrders marshal round-trip");
     assert_eq!(empty_decoded, empty_orders);
-    let PyRep::Tuple(empty_books) = empty_decoded else {
+    let PyRep::Tuple(empty_books) =
+        eve_testkit::client_contract::unwrap_envelope(&empty_decoded, false)
+    else {
         panic!("Expected Tuple for empty GetOrders");
     };
     assert_eq!(empty_books.len(), 2);

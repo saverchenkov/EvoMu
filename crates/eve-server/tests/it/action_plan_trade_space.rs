@@ -218,8 +218,9 @@ async fn test_action_plan_t_trade_market_escrow_codecs_time() {
         .dispatch_rpc(&mut sess, "marketProxy", None, "GetOrders", &[PyRep::Integer(34)], &empty_kw, None)
         .await
         .expect("GetOrders");
+    let orders_unwrapped = eve_testkit::client_contract::unwrap_envelope(&orders_rep, false);
     assert!(
-        matches!(orders_rep, PyRep::Tuple(ref t) if t.len() == 2),
+        matches!(orders_unwrapped, PyRep::Tuple(ref t) if t.len() == 2),
         "GetOrders returns (sells, buys) tuple"
     );
 

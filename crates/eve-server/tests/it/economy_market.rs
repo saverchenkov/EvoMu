@@ -274,7 +274,10 @@ async fn test_e2_market_order_matching_queries_and_cancellation() {
     )
     .await
     .expect("GetOrders");
-    assert!(matches!(orders_rep, PyRep::Tuple(_)));
+    assert!(matches!(
+        eve_testkit::client_contract::unwrap_envelope(&orders_rep, false),
+        PyRep::Tuple(_)
+    ));
 
     let asks_rep = rpc(&ctx, &mut s1, "marketProxy", "GetStationAsks", &[])
         .await
@@ -1115,7 +1118,7 @@ pub(crate) mod market_modify_relist_tick_size {
             let orders_book = rpc(&ctx, &mut s1, "marketProxy", "GetOrders", &[PyRep::Integer(tid as i64)])
                 .await
                 .expect("GetOrders for Sleeper loot");
-            let PyRep::Tuple(book_parts) = orders_book else {
+            let PyRep::Tuple(book_parts) = eve_testkit::client_contract::unwrap_envelope(&orders_book, false) else {
                 panic!("Expected Tuple from GetOrders");
             };
             let buy_rows = book_parts[1].crowset_rows().expect("buy crowset rows");
@@ -1551,7 +1554,7 @@ pub(crate) mod market_modify_relist_tick_size {
         let plex_orders = rpc(&ctx, &mut s2, "marketProxy", "GetPlexOrders", &[])
             .await
             .expect("GetPlexOrders");
-        let PyRep::Tuple(po_parts) = plex_orders else {
+        let PyRep::Tuple(po_parts) = eve_testkit::client_contract::unwrap_envelope(&plex_orders, false) else {
             panic!("Expected Tuple from GetPlexOrders");
         };
         let po_sells = po_parts[0].crowset_rows().expect("GetPlexOrders sell rows");
@@ -1623,7 +1626,11 @@ pub(crate) mod market_modify_relist_tick_size {
         let plex_orders_with_bid = rpc(&ctx, &mut s1, "marketProxy", "GetPlexOrders", &[])
             .await
             .expect("GetPlexOrders with cross-region bid");
-        let PyRep::Tuple(pwb_parts) = plex_orders_with_bid else { panic!("Expected Tuple"); };
+        let PyRep::Tuple(pwb_parts) =
+            eve_testkit::client_contract::unwrap_envelope(&plex_orders_with_bid, false)
+        else {
+            panic!("Expected Tuple");
+        };
         let bid_rows = pwb_parts[1].crowset_rows().expect("PLEX bid rows");
         assert_eq!(bid_rows.len(), 1);
         assert_eq!(bid_rows[0].dbrow_get("price"), Some(&PyRep::Real(5_000_000.0)));
@@ -2824,7 +2831,8 @@ async fn test_e2_structure_market_service_and_order_expiry() {
     let buy_fee = struct_buy_rep.dict_get("brokerFeeISK").and_then(|v| v.as_f64()).expect("brokerFeeISK");
     assert!((buy_fee - 250.0).abs() < 0.02, "Profile 2.0% + 0.5% SCC = 2.5% on 10,000 ISK = 250 ISK (got {buy_fee})");
     let jita_orders = rpc(&ctx, &mut sess, "marketProxy", "GetOrders", &[PyRep::Integer(34)]).await.expect("GetOrders in Jita");
-    let jita_orders_str = format!("{jita_orders:?}");
+    let jita_orders_unwrapped = eve_testkit::client_contract::unwrap_envelope(&jita_orders, false);
+    let jita_orders_str = format!("{jita_orders_unwrapped:?}");
     assert!(jita_orders_str.contains(&struct_oid.to_string()) && jita_orders_str.contains(&struct_id.to_string()));
 
     // 2. Order expiry lifecycle at non-Jita station (Amarr 60_008_494):
@@ -2885,7 +2893,8 @@ async fn test_e2_structure_market_service_and_order_expiry() {
     for tid in [35i64, 36i64] {
         seed_p2_expired(&ctx);
         let orders_rep = rpc(&ctx, &mut sess_amarr, "marketProxy", "GetOrders", &[PyRep::Integer(tid)]).await.expect("GetOrders");
-        let s = format!("{orders_rep:?}");
+        let orders_unwrapped = eve_testkit::client_contract::unwrap_envelope(&orders_rep, false);
+        let s = format!("{orders_unwrapped:?}");
         for oid in [buy_order_id, sell_order_id, corp_order_id, p2_exp_bid_id, p2_exp_ask_id] {
             assert!(!s.contains(&oid.to_string()), "GetOrders must not return expired order {oid}");
         }

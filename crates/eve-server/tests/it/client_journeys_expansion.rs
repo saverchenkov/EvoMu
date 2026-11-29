@@ -367,7 +367,8 @@ async fn test_journey_market_trade() {
     });
 
     let orders_rep = call_rpc(&ctx, &mut sess, "marketProxy", "GetOrders", &[PyRep::Integer(item_type_id as i64)]).await.expect("GetOrders");
-    let PyRep::Tuple(ref books) = orders_rep else { panic!("GetOrders must return (sells, buys) Tuple"); };
+    let orders_unwrapped = eve_testkit::client_contract::unwrap_envelope(&orders_rep, false);
+    let PyRep::Tuple(ref books) = orders_unwrapped else { panic!("GetOrders must return (sells, buys) Tuple"); };
     assert_eq!(books.len(), 2);
     let sell_rows = books[0].crowset_rows().expect("GetOrders sells CRowset");
     let found_order = sell_rows.iter().find(|o| o.dbrow_get("orderID") == Some(&PyRep::Integer(order_id)));
@@ -767,7 +768,7 @@ async fn test_v24_client_market_ui_every_tab_and_click_flow() {
     let orders_rep = call_rpc(&ctx, &mut sess, "marketProxy", "GetOrders", &[PyRep::Integer(trit_type_id as i64)])
         .await
         .expect("GetOrders");
-    let PyRep::Tuple(books) = orders_rep else {
+    let PyRep::Tuple(books) = eve_testkit::client_contract::unwrap_envelope(&orders_rep, false) else {
         panic!("GetOrders must return (asks, bids) Tuple");
     };
     assert_eq!(books.len(), 2);
@@ -1021,7 +1022,7 @@ async fn test_v24_client_market_ui_every_tab_and_click_flow() {
     let dc2_orders = call_rpc(&ctx, &mut sess, "marketProxy", "GetOrders", &[PyRep::Integer(2048)])
         .await
         .expect("GetOrders for Damage Control II (2048)");
-    let PyRep::Tuple(dc2_pair) = dc2_orders else {
+    let PyRep::Tuple(dc2_pair) = eve_testkit::client_contract::unwrap_envelope(&dc2_orders, false) else {
         panic!("GetOrders(2048) must return 2-tuple");
     };
     let dc2_asks = dc2_pair[0].crowset_rows().expect("DC2 asks CRowset");

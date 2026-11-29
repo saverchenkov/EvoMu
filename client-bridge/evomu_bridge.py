@@ -127,13 +127,25 @@ def from_pyrep_json(node):
         type_name = val.get("type_name") if isinstance(val, dict) else None
         args_py = from_pyrep_json(val.get("args")) if isinstance(val, dict) else None
         if (
-            type_name == "objectCaching.CachedMethodCallResult"
+            type_name
+            in (
+                "objectCaching.CachedMethodCallResult",
+                "carbon.common.script.net.objectCaching.CachedMethodCallResult",
+                "util.CachedMethodCallResult",
+                "utillib.CachedMethodCallResult",
+            )
             and isinstance(args_py, tuple)
             and len(args_py) >= 2
         ):
             return args_py[1]
         if (
-            type_name == "objectCaching.CachedObject"
+            type_name
+            in (
+                "objectCaching.CachedObject",
+                "carbon.common.script.net.objectCaching.CachedObject",
+                "carbon.common.script.net.cachedObject.CachedObject",
+                "util.CachedObject",
+            )
             and isinstance(args_py, tuple)
             and len(args_py) >= 7
         ):
@@ -557,6 +569,35 @@ def _run_self_tests():
         },
     })
     assert isinstance(ts, LocalTupleSet) and ts[0] == ["stationID"]
+
+    for cmcr_cls in (
+        "objectCaching.CachedMethodCallResult",
+        "carbon.common.script.net.objectCaching.CachedMethodCallResult",
+    ):
+        cmcr_val = from_pyrep_json({
+            "$py": "Object",
+            "val": {
+                "type_name": cmcr_cls,
+                "args": {
+                    "$py": "Tuple",
+                    "val": [
+                        {"$py": "Dict", "val": []},
+                        {
+                            "$py": "SubStream",
+                            "val": {
+                                "$py": "Tuple",
+                                "val": [
+                                    {"$py": "List", "val": [{"$py": "Integer", "val": 101}]},
+                                    {"$py": "List", "val": [{"$py": "Integer", "val": 202}]},
+                                ],
+                            },
+                        },
+                        {"$py": "List", "val": [{"$py": "Integer", "val": 1}, {"$py": "Integer", "val": 2}]},
+                    ],
+                },
+            },
+        })
+        assert cmcr_val == ([101], [202]), "unexpected unwrap for %s: %r" % (cmcr_cls, cmcr_val)
 
     # 2. Verify frame demultiplexer separates ServerEvent from RpcResponse
     events = []

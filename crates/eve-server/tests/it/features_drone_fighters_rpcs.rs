@@ -894,7 +894,8 @@ async fn test_b30_market_order_expiry_and_lp_durability() {
         assert!(!format!("{rep:?}").contains(&sell_oid.to_string()));
     }
     let ord_rep = rpc(&ctx, &mut s1, "marketProxy", "GetOrders", &[PyRep::Integer(36)]).await.unwrap();
-    assert!(!format!("{ord_rep:?}").contains(&p2_bid.to_string()));
+    let ord_unwrapped = eve_testkit::client_contract::unwrap_envelope(&ord_rep, false);
+    assert!(!format!("{ord_unwrapped:?}").contains(&p2_bid.to_string()));
 
     // Refunded escrow + returned 50 units of type 35 to AMARR_STATION_ID hangar + OnMarketItemReceived
     let bal_after_exp = ctx.db.get_character(P1).unwrap().balance.0;

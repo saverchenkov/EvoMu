@@ -1190,7 +1190,17 @@ pub fn handle(
                     (sells, buys)
                 });
                 let hdr = market_order_descriptor();
-                return Some(Ok(PyRep::Tuple(vec![hdr.build_crowset(sell_rows), hdr.build_crowset(buy_rows),])));
+                let payload = PyRep::Tuple(vec![
+                    hdr.build_crowset(sell_rows),
+                    hdr.build_crowset(buy_rows),
+                ]);
+                return Some(Ok(ctx.cache_method_call_result(
+                    "marketProxy",
+                    "GetPlexOrders",
+                    payload,
+                    "always",
+                    None,
+                )));
             }
 
             "GetPlexHistory" => {
