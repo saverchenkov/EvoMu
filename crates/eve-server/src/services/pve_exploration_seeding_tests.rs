@@ -538,7 +538,7 @@ async fn seeding_preserves_expeditions_emits_tracker_deltas_and_handles_special_
 fn setup_live_pilot_repo_sys(
     sde: &Arc<SdeRegistry>,
     t0: u64,
-    conn_id: i64,
+    conn_id: u64,
     sys_id: SolarSystemId,
     char_id: i64,
     ship_id: i64,
