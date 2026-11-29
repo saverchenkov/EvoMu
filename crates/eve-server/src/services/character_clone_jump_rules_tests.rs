@@ -627,6 +627,16 @@ async fn clone_vat_bay_activation_and_in_space_ship_clone_jump() {
         .expect("vat bay jump ok");
     assert!(matches!(space_jump, PyRep::KeyVal(_)));
     assert!(jumper_sess.station_id.is_none());
+    let jumped_cap_id = jumper_sess.ship_id.expect("capsule ship id");
+    assert!(
+        sys_h
+            .get_ball_snapshot(jumped_cap_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some(),
+        "in-space vat bay clone jump must spawn capsule ball in destination system"
+    );
 }
 
 #[test]
@@ -774,6 +784,10 @@ fn clone_bay_rejects_empty_slots_offline_and_non_operational_structures() {
         .unwrap()
         .expect("clone jump with operational structures and online 35894 modules must succeed");
     assert_eq!(ok.dict_get("locationID"), Some(&PyRep::Integer(struct_dest)));
+    assert!(
+        ctx.systems.get_handle(30_000_142).is_none(),
+        "structure clone jump must keep cold solar system Cold"
+    );
 }
 
 #[test]

@@ -2904,7 +2904,8 @@ async fn test_insurgency_roamers_dynamic_sde_movement_targeting_and_despawn() {
         "Roamer must not teleport instantaneously across celestials on warp initiation (moved {} m)",
         ball_warping.position.distance(pos_before)
     );
-    for _ in 0..4 {
+    // Allow up to 60 s for regular 3.0 AU/s roamers (not only named commanders) to finish align + intra-system warp.
+    for _ in 0..6 {
         let _ = sys_h.step_manual(10.0).await.unwrap();
     }
     let (_, ball_after_roam) = sys_h.get_ball_snapshot(pir_bid).await.unwrap().unwrap();

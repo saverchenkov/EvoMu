@@ -1795,6 +1795,12 @@ async fn test_skyhook_harvest_gating_anarchy_and_persisted_npc_durability() {
         "sov_upgrade_combat_npcs survives SQLite reopen"
     );
     eve_server::sp6_lifecycle::tick_background_cluster(&reloaded).await;
+    assert!(
+        reloaded.systems.get_handle(null_sys).is_none(),
+        "background cluster tick after reopen must keep cold null_sys Cold"
+    );
+    let _ = reloaded.systems.get_or_spawn(null_sys);
+    eve_server::sp6_lifecycle::tick_background_cluster(&reloaded).await;
     let npc_pos = reloaded.systems.get_or_spawn(null_sys).get_ball_snapshot(tracked_nid).await.unwrap().unwrap().1.position;
     let mut s_rel = register_online_pilot(
         &reloaded, 88_002, "demo", "demo-secret", PILOT, CORP, Some(ALLIANCE),

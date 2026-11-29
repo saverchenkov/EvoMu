@@ -899,8 +899,10 @@ async fn sync_mining_ambush_outpost_ticks_subpoints_and_orphan_cleanup_full_life
         ops_seed_pilot(snap, 91_002, 910_002, 90_587, Some(500_001), sys_gur);
     });
 
-    // 1. At c_st == 0, sync spawns Outpost Raids across sizes without Mining Ambush
+    // 1. At c_st == 0, sync spawns Outpost Raids across sizes without Mining Ambush or waking Cold systems
     sync_insurgency_complex_sites_and_facilities(&ctx, now).await;
+    assert!(ctx.systems.get_handle(sys_gur).is_none());
+    assert!(ctx.systems.get_handle(sys_ang).is_none());
     ctx.db.with_snapshot(|snap| {
         let st = load_ops_state(snap);
         assert!(st.mining_ambushes.is_empty());
@@ -908,9 +910,11 @@ async fn sync_mining_ambush_outpost_ticks_subpoints_and_orphan_cleanup_full_life
         assert!(st.outpost_raids.values().any(|r| r.solar_system_id == sys_ang));
     });
 
-    // Raise Guristas campaign sys corruption to Stage 1 -> sync spawns Mining Ambush!
+    // Wake Guristas system and raise corruption to Stage 1 -> sync spawns Mining Ambush while sys_ang stays Cold!
+    let sys_gur_h = ctx.systems.get_or_spawn(sys_gur);
     let _ = add_system_corruption(&ctx, 301, sys_gur, 10_000);
     sync_insurgency_complex_sites_and_facilities(&ctx, now).await;
+    assert!(ctx.systems.get_handle(sys_ang).is_none());
     let amb1 = ctx.db.with_snapshot(|s| load_ops_state(s).mining_ambushes[&sys_gur].clone());
     assert!(!amb1.pirate_tackler_ids.is_empty());
     assert!(!amb1.ore_defender_ids.is_empty());
@@ -936,7 +940,6 @@ async fn sync_mining_ambush_outpost_ticks_subpoints_and_orphan_cleanup_full_life
             },
         );
     });
-    let sys_gur_h = ctx.systems.get_or_spawn(sys_gur);
     sys_gur_h
         .spawn_ball(ops_ball(wreck_id, TYPE_ORE_RORQUAL, glam::DVec3::ZERO, 100.0))
         .await

@@ -1009,7 +1009,9 @@ pub async fn tick_sov_gameplay(ctx: &ServerContext, now_unix: u64) {
         }
     }
     for (sys_id, base_id, arch, ores, pos, unit_cnt, combat_nids) in upg_spawns {
-        let sys_handle = ctx.systems.get_or_spawn(sys_id);
+        let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+            continue;
+        };
         let p0 = DVec3::from_array(pos);
         if arch == "Ore" && !ores.is_empty() {
             for idx in 0..unit_cnt {
@@ -1077,7 +1079,9 @@ pub async fn tick_sov_gameplay(ctx: &ServerContext, now_unix: u64) {
     }
 
     for (sys_id, bid, pos) in mto_balls {
-        let sys_handle = ctx.systems.get_or_spawn(sys_id);
+        let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+            continue;
+        };
         let needs_spawn = sys_handle.get_ball_snapshot(bid).await.ok().flatten().is_none();
         let needs_vulnerable_cs = sys_handle
             .get_combat_state(bid)

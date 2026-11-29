@@ -748,33 +748,53 @@ pub fn handle_clone_jump(
                         (-1, -1, 0.0)
                     }
                 });
-                let sys_handle = ctx.systems.get_or_spawn(dest_sys_id);
-                let cap_sde = ctx.sde.types.get(&670);
-                sys_handle.try_spawn_ball_with_meta(
-                    eve_destiny::Ball {
-                        id: capsule_id,
-                        type_id: 670,
-                        position: glam::DVec3::from_array(spawn_pos),
-                        velocity: glam::DVec3::ZERO,
-                        max_velocity: cap_sde.and_then(|t| t.default_attributes.get(&37).copied()).unwrap_or(335.0),
-                        inertia: cap_sde.and_then(|t| t.default_attributes.get(&70).copied()).unwrap_or(0.25),
-                        mass: cap_sde.map(|t| t.mass.max(1_000.0)).unwrap_or(16_000.0),
-                        radius: cap_sde.map(|t| t.radius.max(15.0)).unwrap_or(15.0),
-                        speed_fraction: 0.0,
-                        mode: eve_destiny::MovementMode::Stop,
-                    },
-                    ctx.build_ship_combat_state(char_id, capsule_id, 670),
-                    eve_destiny::SlimItemMeta {
-                        group_id: cap_sde.map(|t| t.group_id).unwrap_or(29),
-                        category_id: 6,
-                        owner_id: char_id,
-                        char_id: Some(char_id),
-                        corp_id: ch_corp_id,
-                        alliance_id: ch_alliance_id,
-                        security_status: ch_sec_status,
-                        is_cloaked: false, ..Default::default()
-                    },
-                );
+                match ctx.systems.wake_for_session_arrival(
+                    dest_sys_id,
+                    crate::system_actor::SessionArrivalWakeReason::CloneJump,
+                ) {
+                    Ok(sys_handle) => {
+                        let cap_sde = ctx.sde.types.get(&670);
+                        sys_handle.try_spawn_ball_with_meta(
+                            eve_destiny::Ball {
+                                id: capsule_id,
+                                type_id: 670,
+                                position: glam::DVec3::from_array(spawn_pos),
+                                velocity: glam::DVec3::ZERO,
+                                max_velocity: cap_sde
+                                    .and_then(|t| t.default_attributes.get(&37).copied())
+                                    .unwrap_or(335.0),
+                                inertia: cap_sde
+                                    .and_then(|t| t.default_attributes.get(&70).copied())
+                                    .unwrap_or(0.25),
+                                mass: cap_sde.map(|t| t.mass.max(1_000.0)).unwrap_or(16_000.0),
+                                radius: cap_sde.map(|t| t.radius.max(15.0)).unwrap_or(15.0),
+                                speed_fraction: 0.0,
+                                mode: eve_destiny::MovementMode::Stop,
+                            },
+                            ctx.build_ship_combat_state(char_id, capsule_id, 670),
+                            eve_destiny::SlimItemMeta {
+                                group_id: cap_sde.map(|t| t.group_id).unwrap_or(29),
+                                category_id: 6,
+                                owner_id: char_id,
+                                char_id: Some(char_id),
+                                corp_id: ch_corp_id,
+                                alliance_id: ch_alliance_id,
+                                security_status: ch_sec_status,
+                                is_cloaked: false,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            solar_system_id = dest_sys_id,
+                            char_id,
+                            capsule_id,
+                            error = %err,
+                            "failed to wake destination system for ship clone jump capsule spawn"
+                        );
+                    }
+                }
             }
             let clone_dock = if ship_clone_spawn_pos.is_some() {
                 None

@@ -1331,7 +1331,39 @@ async fn spawn_destination_ball_if_needed(
     ball.mode = MovementMode::Stop;
     let combat_state = ctx.build_ship_combat_state(spec.char_id, ship_id, type_id);
     let slim_meta = ctx.build_ship_slim_meta(spec.char_id, type_id);
-    let dest_handle = ctx.systems.get_or_spawn(ch.solar_system_id);
+    let wake_reason = match spec.kind {
+        TransitionKind::CharacterLogin { .. } => {
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace
+        }
+        TransitionKind::JumpSystem { .. } | TransitionKind::Teleport { .. } => {
+            crate::system_actor::SessionArrivalWakeReason::Jump
+        }
+        TransitionKind::CloneJump { .. } | TransitionKind::DeathRespawn { .. } => {
+            crate::system_actor::SessionArrivalWakeReason::CloneJump
+        }
+        TransitionKind::Undock { .. }
+        | TransitionKind::BoardShip { .. }
+        | TransitionKind::EjectToPod { .. }
+        | TransitionKind::Dock { .. }
+        | TransitionKind::Logout => crate::system_actor::SessionArrivalWakeReason::Undock,
+    };
+    let dest_handle = match ctx
+        .systems
+        .wake_for_session_arrival_async(ch.solar_system_id, wake_reason)
+        .await
+    {
+        Ok(handle) => handle,
+        Err(err) => {
+            tracing::warn!(
+                solar_system_id = ch.solar_system_id,
+                char_id = spec.char_id,
+                transition = spec.kind.label(),
+                error = %err,
+                "failed to wake destination system before spawning session ball"
+            );
+            return None;
+        }
+    };
     let arrival_tick = dest_handle
         .spawn_ball_with_meta(ball, combat_state, slim_meta)
         .await
@@ -1830,7 +1862,8 @@ mod tests {
             .expect("bind stationSvc");
         assert!(ctx.verify_bound_object(&session, station_bid).is_ok());
 
-        // 1. Undock in Jita -> spawns ball, clears station_id, sets ship in space, evicts station bound object
+        // 1. Undock in Jita -> wakes Cold system as Undock, spawns ball, clears station_id, sets ship in space
+        assert!(ctx.systems.get_handle(jita_sys).is_none());
         let undock_res = ctx
             .execute_session_transition(
                 Some(&mut session),
@@ -1849,6 +1882,12 @@ mod tests {
         assert!(undock_res.diff.contains_key("solarsystemid"));
         assert!(undock_res.diff.contains_key("locationid"));
         assert!(undock_res.arrival_tick.is_some());
+        assert_eq!(
+            ctx.systems.last_wake_reason(jita_sys),
+            Some(crate::system_actor::SystemWakeReason::SessionArrival(
+                crate::system_actor::SessionArrivalWakeReason::Undock,
+            ))
+        );
         assert_eq!(session.station_id, None);
         assert_eq!(session.solar_system_id, Some(jita_sys));
         assert!(ctx.verify_bound_object(&session, station_bid).is_err());
@@ -1862,7 +1901,8 @@ mod tests {
             .bind_object(&session, "beyonce", jita_sys as i64)
             .expect("bind jita beyonce");
 
-        // 2. Cross-region jump Jita -> Amarr: updates solar_system_id, constellation_id, region_id, moves ball & item
+        // 2. Cross-region jump Jita -> Amarr: wakes Cold destination as Jump, updates location & ball
+        assert!(ctx.systems.get_handle(amarr_sys).is_none());
         let jump_res = ctx
             .execute_session_transition(
                 Some(&mut session),
@@ -1878,6 +1918,12 @@ mod tests {
             .await
             .expect("jump succeeds");
         assert!(jump_res.removed_departing_ball.is_some());
+        assert_eq!(
+            ctx.systems.last_wake_reason(amarr_sys),
+            Some(crate::system_actor::SystemWakeReason::SessionArrival(
+                crate::system_actor::SessionArrivalWakeReason::Jump,
+            ))
+        );
         assert!(jump_res.diff.contains_key("solarsystemid2"));
         assert!(jump_res.diff.contains_key("constellationid"));
         assert!(jump_res.diff.contains_key("regionid"));

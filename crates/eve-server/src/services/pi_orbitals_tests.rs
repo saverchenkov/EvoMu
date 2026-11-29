@@ -144,6 +144,10 @@ async fn test_pi_orbitals_flush_launch_import_and_program_rpcs() {
         last_launch_time.as_i64().unwrap_or(0) > 0,
         "V24 UserLaunchCommodities must return scalar Blue FileTime lastLaunchTime, got {last_launch_time:?}"
     );
+    assert!(
+        ctx.systems.get_handle(sys_id).is_none(),
+        "PI orbital launch must keep Cold system Cold"
+    );
     let cd_err = handle_pi_orbitals(
         &ctx,
         &mut session,

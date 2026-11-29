@@ -1433,14 +1433,22 @@ pub(crate) fn seed_resource_sites_in_activation(
         }
     }
 
+    let now_unix = db.clock().now_unix_secs();
     let persisted_non_belt_asteroids: Vec<AsteroidRecord> = db.with_snapshot(|snap| {
         let mission_ast_ids: std::collections::HashSet<i64> =
             snap.missions.asteroid_entity_ids().collect();
+        let active_moon_ast_ids: std::collections::HashSet<i64> = snap
+            .mining_and_ess_state
+            .moon_fractured_fields
+            .iter()
+            .filter(|(_, f_sys, decay_unix, _)| *f_sys == sys_id && now_unix < *decay_unix)
+            .flat_map(|(_, _, _, ids)| ids.iter().copied())
+            .collect();
         snap.asteroids
             .values()
             .filter(|a| {
                 a.solar_system_id == sys_id
-                    && a.belt_id == 0
+                    && (a.belt_id == 0 || active_moon_ast_ids.contains(&a.asteroid_id))
                     && a.quantity > 0
                     && !mission_ast_ids.contains(&a.asteroid_id)
             })
@@ -1468,6 +1476,8 @@ pub(crate) fn seed_resource_sites_in_activation(
                     DVec3::new(rec.position.0, rec.position.1, rec.position.2),
                     50_000.0,
                 );
+            // Keep `st.belt_id = 0` so finite moon ore never enrolls in SDE belt downtime respawn;
+            // SQLite `snap.asteroids[id].belt_id` retains `structure_id` for moon mining observer attribution.
             st.initial_units = rec.initial_quantity.max(rec.quantity).max(0) as u64;
             target.spawn_asteroid(st, ball);
         }

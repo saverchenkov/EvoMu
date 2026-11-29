@@ -258,8 +258,15 @@ async fn sync_facilities_ambush_ransom_empire_raid_capture_and_moderate_bc_lifec
         save_ops_state(snap, &ops);
     });
 
-    // 1) sync_insurgency_complex_sites_and_facilities spawns Laundering, HQ Hubs, 4 Outpost Raids, and Mining Ambush in sys_angel
+    // 1) sync_insurgency_complex_sites_and_facilities keeps Cold systems Cold while persisting static
+    //    DB entries (Laundering, HQ Hubs, Outpost Raids), then wakes/hydrates Mining Ambush in live sys_angel.
     sync_insurgency_complex_sites_and_facilities(&ctx, now).await;
+    for cold_sys in [sys_angel, sys_gur, HQ_SYSTEM_AMO, HQ_SYSTEM_INTAKI, HQ_SYSTEM_MEHATOOR, HQ_SYSTEM_ONNAMON] {
+        assert!(
+            ctx.systems.get_handle(cold_sys).is_none(),
+            "sync_insurgency_complex_sites_and_facilities must keep Cold system {cold_sys} Cold"
+        );
+    }
     ctx.db.with_snapshot(|snap| {
         assert_eq!(snap.items[&1_891_100_081].type_id, TYPE_ANGEL_LAUNDERING_FACILITY);
         assert_eq!(snap.items[&1_891_100_082].type_id, TYPE_GURISTAS_LAUNDERING_FACILITY);
@@ -268,14 +275,56 @@ async fn sync_facilities_ambush_ransom_empire_raid_capture_and_moderate_bc_lifec
         assert!(snap.items.contains_key(&1_891_200_003));
         assert!(snap.items.contains_key(&1_891_200_004));
         let ops = load_ops_state(snap);
-        assert!(ops.mining_ambushes.contains_key(&sys_angel));
+        assert!(!ops.mining_ambushes.contains_key(&sys_angel));
         assert!(!ops.mining_ambushes.contains_key(&sys_gur));
+        let ambush_beacon_angel = 1_892_100_000 + i64::from(sys_angel);
+        assert!(
+            !snap.items.contains_key(&ambush_beacon_angel),
+            "Cold sync must not persist orphan Mining Ambush beacon item"
+        );
+        assert!(
+            !snap.item_positions.contains_key(&ambush_beacon_angel),
+            "Cold sync must not persist orphan Mining Ambush beacon position"
+        );
         for s in OutpostRaidSize::ALL {
             let gid = 1_893_100_000 + i64::from(sys_angel) * 10 + s.slot_index();
             assert!(is_outpost_raid_gate(snap, gid));
         }
     });
-    let _ = (HQ_SYSTEM_AMO, HQ_SYSTEM_INTAKI, HQ_SYSTEM_MEHATOOR, HQ_SYSTEM_ONNAMON);
+    // Also verify despawn_mining_ambush_in_system cleans up an orphan beacon when ops.mining_ambushes has no entry.
+    let orphan_beacon_id = 1_892_100_000 + i64::from(sys_gur);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            orphan_beacon_id,
+            InventoryItemRecord {
+                item_id: orphan_beacon_id,
+                type_id: TYPE_MINING_AMBUSH_BEACON,
+                owner_id: 1_000_129,
+                location_id: i64::from(sys_gur),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.item_positions.insert(orphan_beacon_id, [1_350_000.0, 0.0, -150_000.0]);
+    });
+    despawn_mining_ambush_in_system(&ctx, sys_gur).await;
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.items.contains_key(&orphan_beacon_id));
+        assert!(!snap.item_positions.contains_key(&orphan_beacon_id));
+    });
+    let sys_h = ctx.systems.get_or_spawn(sys_angel);
+    sync_insurgency_complex_sites_and_facilities(&ctx, now).await;
+    ctx.db.with_snapshot(|snap| {
+        let ops = load_ops_state(snap);
+        assert!(ops.mining_ambushes.contains_key(&sys_angel));
+        assert!(!ops.mining_ambushes.contains_key(&sys_gur));
+    });
+    for cold_sys in [sys_gur, HQ_SYSTEM_AMO, HQ_SYSTEM_INTAKI, HQ_SYSTEM_MEHATOOR, HQ_SYSTEM_ONNAMON] {
+        assert!(ctx.systems.get_handle(cold_sys).is_none());
+    }
 
     // 2) Roamer destruction clears named_roamer_rolls latch
     on_insurgency_npc_destroyed(&ctx, sys_angel, 777_777, roamer_tid, 0, emp_char).await;
@@ -285,7 +334,6 @@ async fn sync_facilities_ambush_ransom_empire_raid_capture_and_moderate_bc_lifec
 
     // 3) Mining Ambush ransom completion by pirate pilot after ORE defenders are destroyed
     let amb = ctx.db.with_snapshot(|snap| load_ops_state(snap).mining_ambushes[&sys_angel].clone());
-    let sys_h = ctx.systems.get_or_spawn(sys_angel);
     for &def_id in &amb.ore_defender_ids {
         let _ = sys_h.remove_ball(def_id).await;
         on_insurgency_npc_destroyed(&ctx, sys_angel, def_id, 79_592, 0, pir_char).await;
@@ -582,4 +630,213 @@ async fn cold_insurgency_ambush_and_raid_ticks_do_not_credit_offline_time_on_wak
         assert!((ops.outpost_raids[&raid_gid].weighted_elapsed_secs - 1.0).abs() < 1e-6);
         assert!(!ops.outpost_raids[&raid_gid].completed_on_cooldown);
     });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_to_live_wake_hydrates_insurgency_static_objects_rigid_and_warpable() {
+    use crate::services::account_services::account_services_tests::auth_session;
+    use crate::services::fw_services::{
+        HQ_SYSTEM_AMO, HQ_SYSTEM_INTAKI, HQ_SYSTEM_MEHATOOR, HQ_SYSTEM_ONNAMON,
+    };
+    use crate::services::insurgency_services::InsurgencyCampaign;
+    use eve_db::{InventoryFlag, InventoryItemRecord, SystemDynamicState};
+    use eve_destiny::{Ball, CombatState, MovementMode};
+    use eve_proto::PyRep;
+    use glam::DVec3;
+    use std::collections::HashMap;
+
+    let mut ctx = test_ctx();
+    let set_static_sde = |sde: &mut std::sync::Arc<eve_sde::SdeRegistry>, tid: u32, group_id: u32, radius: f64| {
+        let reg = std::sync::Arc::make_mut(sde);
+        let mut rec = reg.types.values().next().cloned().expect("base type");
+        rec.type_id = tid;
+        rec.group_id = group_id;
+        rec.category_id = 2;
+        rec.radius = radius;
+        rec.mass = 100.0;
+        reg.types.insert(tid, rec);
+    };
+    set_static_sde(&mut ctx.sde, TYPE_ANGEL_LAUNDERING_FACILITY, 226, 20_000.0);
+    set_static_sde(&mut ctx.sde, TYPE_FEDERATION_CI_OUTPOST_HUB, 226, 20_000.0);
+    set_static_sde(&mut ctx.sde, TYPE_OUTPOST_RAID_GATE, 366, 12_706.0);
+    set_static_sde(&mut ctx.sde, TYPE_OUTPOST_BEACON_SMALL, 310, 30_000.0);
+    set_static_sde(&mut ctx.sde, TYPE_MINING_AMBUSH_BEACON, 310, 30_000.0);
+
+    let fob_sys = 30_002_540_u32;
+    let raid_sys = 30_002_541_u32;
+    let ambush_sys = 30_002_542_u32;
+    let now = ctx.now_unix();
+    let pilot_char = 96_101_i64;
+    let pilot_uid = 96_101_u64;
+    let pilot_corp = 98_961_001_i64;
+    let pilot_ship = 1_961_000_100_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut ch = snap.characters.values().next().cloned().expect("demo char");
+        ch.character_id = pilot_char;
+        ch.user_id = pilot_uid;
+        ch.corporation_id = pilot_corp;
+        ch.solar_system_id = fob_sys;
+        ch.station_id = None;
+        ch.structure_id = None;
+        ch.active_ship_id = pilot_ship;
+        snap.characters.insert(pilot_char, ch);
+        snap.items.insert(
+            pilot_ship,
+            InventoryItemRecord {
+                item_id: pilot_ship,
+                type_id: 587,
+                owner_id: pilot_char,
+                location_id: i64::from(fob_sys),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.system_states.insert(
+            raid_sys,
+            SystemDynamicState {
+                solar_system_id: raid_sys,
+                insurgency_corruption_stage: 1,
+                ..Default::default()
+            },
+        );
+        snap.insurgency_runtime.campaigns.insert(
+            91,
+            InsurgencyCampaign {
+                campaign_id: 91,
+                pirate_faction_id: FACTION_ANGEL_CARTEL,
+                target_faction_id: 500_003,
+                fob_solar_system_id: fob_sys,
+                systems: vec![raid_sys],
+                created_at_unix: now.saturating_sub(3_600),
+                forecasting_end_unix: now.saturating_sub(1_800),
+                active_end_unix: now + 86_400,
+                winddown_end_unix: now + 172_800,
+                corruption_points: HashMap::from([(raid_sys, 0)]),
+                suppression_points: HashMap::from([(raid_sys, 0)]),
+            },
+        );
+        snap.insurgency_runtime.campaigns.insert(
+            92,
+            InsurgencyCampaign {
+                campaign_id: 92,
+                pirate_faction_id: FACTION_GURISTAS,
+                target_faction_id: 500_001,
+                fob_solar_system_id: 30_002_543,
+                systems: vec![30_002_543],
+                created_at_unix: now.saturating_sub(3_600),
+                forecasting_end_unix: now.saturating_sub(1_800),
+                active_end_unix: now + 86_400,
+                winddown_end_unix: now + 172_800,
+                corruption_points: HashMap::from([(30_002_543, 0)]),
+                suppression_points: HashMap::from([(30_002_543, 0)]),
+            },
+        );
+    });
+
+    // Persist Insurgency static space objects while systems are Cold, plus a persisted Mining Ambush beacon.
+    sync_insurgency_complex_sites_and_facilities(&ctx, now).await;
+    let ambush_beacon_id = 1_892_100_000 + i64::from(ambush_sys);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            ambush_beacon_id,
+            InventoryItemRecord {
+                item_id: ambush_beacon_id,
+                type_id: TYPE_MINING_AMBUSH_BEACON,
+                owner_id: 1_000_129,
+                location_id: i64::from(ambush_sys),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.item_positions
+            .insert(ambush_beacon_id, [1_350_000.0, 0.0, -150_000.0]);
+    });
+    for sys in [fob_sys, raid_sys, ambush_sys, HQ_SYSTEM_INTAKI, HQ_SYSTEM_ONNAMON, HQ_SYSTEM_MEHATOOR, HQ_SYSTEM_AMO] {
+        assert!(ctx.systems.get_handle(sys).is_none(), "system {sys} must stay Cold before wake");
+    }
+
+    let lf_id = 1_891_100_091_i64;
+    let hub_id = 1_891_200_001_i64;
+    let gate_id = 1_893_100_000 + i64::from(raid_sys) * 10 + OutpostRaidSize::Small.slot_index();
+    let raid_beacon_id = gate_id + 1_000_000;
+
+    let mut session = auth_session(pilot_uid, pilot_char, pilot_corp, fob_sys);
+    session.ship_id = Some(pilot_ship);
+    let kw = HashMap::new();
+
+    // Wake each Cold system and assert immediate MovementMode::Rigid, exact mass/inertia/radius, and CmdWarpToStuff BEFORE any post-wake tick.
+    for (sys, item_id, expected_radius, label) in [
+        (fob_sys, lf_id, 20_000.0, "Laundering Facility"),
+        (HQ_SYSTEM_INTAKI, hub_id, 20_000.0, "War HQ Outpost Hub"),
+        (raid_sys, gate_id, 12_706.0, "Outpost Raid Gate"),
+        (raid_sys, raid_beacon_id, 250.0, "Outpost Raid Beacon"),
+        (ambush_sys, ambush_beacon_id, 250.0, "Mining Ambush Beacon"),
+    ] {
+        ctx.db.with_mut_snapshot(|snap| {
+            if let Some(ch) = snap.characters.get_mut(&pilot_char) {
+                ch.solar_system_id = sys;
+            }
+            if let Some(sh) = snap.items.get_mut(&pilot_ship) {
+                sh.location_id = i64::from(sys);
+            }
+        });
+        session.solar_system_id = Some(sys);
+
+        let sys_h = ctx.systems.get_or_spawn(sys);
+        let (_, ball) = sys_h
+            .get_ball_snapshot(item_id)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("{label} must hydrate immediately on Cold-to-Live wake"));
+        assert_eq!(ball.mode, MovementMode::Rigid, "{label} must hydrate as Rigid");
+        assert_eq!(ball.inertia, 0.0, "{label} must hydrate with 0 inertia");
+        assert!((ball.mass - 1.0e8).abs() < 1.0, "{label} must hydrate with 1e8 mass");
+        assert!(
+            (ball.radius - expected_radius).abs() < 1e-3,
+            "{label} expected radius {expected_radius}, got {}",
+            ball.radius
+        );
+
+        let _ = sys_h.try_spawn_ball_with_combat(
+            Ball {
+                id: pilot_ship,
+                type_id: 587,
+                position: DVec3::ZERO,
+                velocity: DVec3::ZERO,
+                max_velocity: 300.0,
+                inertia: 1.0,
+                mass: 1_000_000.0,
+                radius: 40.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            CombatState {
+                capacitor: 500.0,
+                max_capacitor: 500.0,
+                ..Default::default()
+            },
+        );
+        ctx.dispatch_rpc(
+            &mut session,
+            "beyonce",
+            None,
+            "CmdWarpToStuff",
+            &[
+                PyRep::String("item".into()),
+                PyRep::Integer(item_id),
+                PyRep::Real(0.0),
+            ],
+            &kw,
+            None,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("CmdWarpToStuff to {label} ({item_id}) on Cold-to-Live wake must succeed without post-wake tick: {e:?}"));
+    }
 }

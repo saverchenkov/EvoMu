@@ -171,7 +171,12 @@ fn warzone_site_spawning_frontline_rules_and_gate_validation() {
     assert_eq!(mult, 1.0);
     assert!(allowed_tiers.contains(&"Battlefield"));
 
+    assert!(ctx.systems.get_handle(sys_id).is_none());
     rt.block_on(ensure_warzone_sites_spawned(&ctx, sys_id));
+    assert!(
+        ctx.systems.get_handle(sys_id).is_none(),
+        "ensure_warzone_sites_spawned must keep Cold system Cold while seeding DB sites"
+    );
     let (gate_ids, supply_ids, has_ihub) = ctx.db.with_snapshot(|snap| {
         let gids: Vec<i64> = snap
             .fw_runtime
@@ -220,6 +225,7 @@ fn warzone_site_spawning_frontline_rules_and_gate_validation() {
 
     // Ship too far away -> OutsideGateActivationRange
     let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    rt.block_on(ensure_warzone_sites_spawned(&ctx, sys_id));
     let gate_pos = rt
         .block_on(sys_handle.get_ball_snapshot(novice_gate_id))
         .unwrap()

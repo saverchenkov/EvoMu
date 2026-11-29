@@ -403,8 +403,8 @@ async fn test_pochven_existing_structures_survive_and_remain_operational() {
     assert!(struct_after.quantum_core_installed);
 
     // 3. Ensure structure ball is materialized and active in space
-    eve_server::services::station_structure::structure_lifecycle_rpc::ensure_structure_ball_in_space(&ctx, POCHVEN_SYS_ID, existing_struct_id).await;
     let p_handle = ctx.systems.get_or_spawn(POCHVEN_SYS_ID);
+    eve_server::services::station_structure::structure_lifecycle_rpc::ensure_structure_ball_in_space(&ctx, POCHVEN_SYS_ID, existing_struct_id).await;
     let ball_snap = p_handle
         .get_ball_snapshot(existing_struct_id)
         .await

@@ -529,6 +529,7 @@ pub(crate) fn decay_sov_dev_indices_in_snap(
 
 /// Regenerates unattended Sovereignty Command Nodes in the defender's favour up to 98 minutes (`5_880s`).
 pub(crate) async fn regenerate_unattended_command_nodes(ctx: &ServerContext, now_unix: u64) {
+    hydrate_live_command_node_balls(ctx).await;
     // Guard with a read-only snapshot check so idle 1 Hz cluster ticks without active
     // Command Node campaigns never acquire a write snapshot or bump SQLite `wal_seq`.
     let has_regen_candidates = ctx.db.with_snapshot(|snap| {
@@ -723,24 +724,59 @@ pub(crate) fn constellation_systems_for_hub(ctx: &ServerContext, hub_sys_id: u32
     }
 }
 
+/// Materializes `Ballpark` balls for persisted Sovereignty Command Nodes in already-live solar
+/// systems (`#1542`), leaving `Cold` constellation systems untouched.
+pub async fn hydrate_live_command_node_balls(ctx: &ServerContext) {
+    let live_nodes: Vec<(i64, u32, [f64; 3])> = ctx.db.with_snapshot(|snap| {
+        if snap.sov_runtime.command_nodes.is_empty() {
+            return Vec::new();
+        }
+        snap.sov_runtime
+            .command_nodes
+            .iter()
+            .filter_map(|(&node_id, &(_, n_sys, _))| {
+                ctx.systems.get_handle(n_sys)?;
+                let pos = snap.item_positions.get(&node_id).copied()?;
+                Some((node_id, n_sys, pos))
+            })
+            .collect()
+    });
+    if !live_nodes.is_empty() {
+        spawn_command_node_balls(ctx, live_nodes).await;
+    }
+}
+
 pub(crate) async fn spawn_command_node_balls(ctx: &ServerContext, spawned: Vec<(i64, u32, [f64; 3])>) {
     for (node_id, n_sys, pos) in spawned {
-        let _ = ctx
-            .systems
-            .get_or_spawn(n_sys)
-            .spawn_ball(eve_destiny::Ball {
-                id: node_id,
-                type_id: crate::services::sov_gameplay::TYPE_STRUCTURE_COMMAND_NODE,
-                position: glam::DVec3::from_array(pos),
-                velocity: glam::DVec3::ZERO,
-                max_velocity: 0.0,
-                inertia: 0.0,
-                mass: 5.0e7,
-                radius: 250.0,
-                speed_fraction: 0.0,
-                mode: eve_destiny::MovementMode::Rigid,
-            })
-            .await;
+        let Some(sys_handle) = ctx.systems.get_handle(n_sys) else {
+            continue;
+        };
+        match sys_handle.get_ball_snapshot(node_id).await.ok().flatten() {
+            None => {
+                let _ = sys_handle
+                    .spawn_ball(eve_destiny::Ball {
+                        id: node_id,
+                        type_id: crate::services::sov_gameplay::TYPE_STRUCTURE_COMMAND_NODE,
+                        position: glam::DVec3::from_array(pos),
+                        velocity: glam::DVec3::ZERO,
+                        max_velocity: 0.0,
+                        inertia: 0.0,
+                        mass: 5.0e7,
+                        radius: 250.0,
+                        speed_fraction: 0.0,
+                        mode: eve_destiny::MovementMode::Rigid,
+                    })
+                    .await;
+            }
+            Some((_, existing))
+                if !matches!(existing.mode, eve_destiny::MovementMode::Rigid) =>
+            {
+                let _ = sys_handle
+                    .convert_ball_to_rigid_at(node_id, glam::DVec3::from_array(pos))
+                    .await;
+            }
+            Some(_) => {}
+        }
     }
 }
 
