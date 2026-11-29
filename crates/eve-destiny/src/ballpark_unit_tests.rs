@@ -551,6 +551,7 @@ fn coverage_and_mutants_ballpark_grids_damage_cloak_and_navigation() {
     assert!(!nav.combat_states[&202].is_cloaked);
     assert!(nav.pending_events.iter().any(|e| matches!(e, DestinyEvent::Follow { ball_id: 202, target_id: 201, .. })));
 
+    let _ = nav.drain_all_observer_events();
     nav.step(1.0);
     let _ = nav.drain_all_observer_events();
     nav.add_ball(make_ship(203, DVec3::new(50_000_000.0, 0.0, 0.0)));
@@ -1733,8 +1734,8 @@ fn same_tick_add_and_remove_balls_defers_remove_to_next_tick_and_handles_readd()
     bp.current_tick = 100;
     bp.add_ball(make_ship(1, DVec3::ZERO));
     bp.add_ball(make_ship(101, DVec3::new(500.0, 0.0, 0.0)));
-    bp.step(1.0); // tick 101: 101 materialized on an earlier tick than 202
     let _ = bp.drain_all_observer_events();
+    bp.step(1.0); // tick 101: 101 materialized on tick 100 < 101
 
     // Same-tick batch partitioning: 202 added at 101 -> remove_balls_batch(&[101, 202]) emits
     // RemoveBalls([101]) immediately at 101 and defers RemoveBalls([202]) to 102.

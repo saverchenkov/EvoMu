@@ -970,6 +970,20 @@ pub(super) fn build_tick_broadcast_with_fx_floor(
             .push((obs_evs.as_slice(), list_rep.clone()));
         observer_updates_pyrep.insert(obs_id, list_rep);
     }
+    if effective_fx_floor > stamp {
+        for (&obs_id, obs_evs) in &observer_events {
+            if !obs_evs
+                .iter()
+                .any(|ev| matches!(ev, DestinyEvent::SetState { .. }))
+            {
+                ballpark.record_observer_add_stamps(
+                    obs_id,
+                    u64::from(effective_fx_floor),
+                    obs_evs,
+                );
+            }
+        }
+    }
     TickBroadcast {
         solar_system_id,
         tick: ballpark.current_tick,

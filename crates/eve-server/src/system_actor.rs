@@ -106,6 +106,14 @@ fn drain_observer_updates_in_actor(
         .iter()
         .any(|ev| matches!(ev, DestinyEvent::SetState { .. }));
     if !events.is_empty() && !has_set_state {
+        let effective_stamp = stamp.max(fx_floor);
+        if effective_stamp > tick_stamp {
+            ballpark.record_observer_add_stamps(
+                observer_ball_id,
+                u64::from(effective_stamp),
+                &events,
+            );
+        }
         last_visible_stamp_actor.fetch_max(
             u64::from(tick_stamp.max(fx_floor)),
             std::sync::atomic::Ordering::AcqRel,

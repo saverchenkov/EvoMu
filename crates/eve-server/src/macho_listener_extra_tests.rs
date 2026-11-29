@@ -1766,9 +1766,21 @@ async fn test_1172_step_n_tick_broadcast_delivers_before_peer_set_state_n_plus_1
     assert!(rpc2.rpc_result.is_ok(), "CmdSetSpeedFraction(0.25): {:?}", rpc2.rpc_result);
     assert!(rpc2.marshal_errors.is_empty(), "marshal errors: {:?}", rpc2.marshal_errors);
 
+    // Same-tick remove_ball(Y) after TickBroadcast(N2) AddBalls2(Y) must defer RemoveBalls([Y])
+    // past tick N2 so rpc2 delivers AddBalls2(Y) at stamp N2 without same-stamp removal, and the
+    // next tick N2 + 1 emits RemoveBalls([Y]) cleanly at stamp N2 + 1.
+    let step_n3 = sys_handle.step_manual(1.0).await.unwrap();
+    assert_eq!(step_n3.tick, step_n2.tick + 1);
+    let (tick_n3_frames, _) = ego_wire.drain_pending_frames();
+
     let mut add_y_pos: Option<(usize, usize)> = None;
     let mut rem_y_pos: Option<(usize, usize)> = None;
-    for (f_idx, frame) in rpc2.out_frames.iter().enumerate() {
+    for (f_idx, frame) in rpc2
+        .out_frames
+        .iter()
+        .chain(tick_n3_frames.iter())
+        .enumerate()
+    {
         if let OutFrame::DoDestinyUpdate { updates, .. } = frame {
             if let PyRep::List(entries) = updates {
                 for (e_idx, entry) in entries.iter().enumerate() {
@@ -1782,7 +1794,7 @@ async fn test_1172_step_n_tick_broadcast_delivers_before_peer_set_state_n_plus_1
                         } else if action == "RemoveBalls" || action == "RemoveBall" {
                             let mut ids = Vec::new();
                             extract_remove_balls_entities(args, &mut ids);
-                            if ids.contains(&entity_y) {
+                            if ids.contains(&entity_y) && entry_stamp == Some(step_n3.tick as u32) {
                                 rem_y_pos = Some((f_idx, e_idx));
                             }
                         }
@@ -2753,6 +2765,7 @@ fn test_1531_canonical_ballpark_and_sequencer_emit_remove_balls() {
     bp.add_ball(make_ball(scout_id, 600.0));
     bp.queue_set_state(observer_ship_id);
     bp.drain_all_observer_events();
+    bp.step(1.0);
 
     bp.emit_event(
         Some(npc_id),
@@ -2779,7 +2792,7 @@ fn test_1531_canonical_ballpark_and_sequencer_emit_remove_balls() {
     assert!(bp.remove_ball(scout_id).is_some());
 
     let obs_evs = bp.drain_observer_events(observer_ship_id);
-    let bridge_pyrep = encode_destiny_updates(100, &obs_evs, Some(&bp));
+    let bridge_pyrep = encode_destiny_updates(bp.current_tick as u32, &obs_evs, Some(&bp));
     let bridge_actions = collect_destiny_actions_from_list(&bridge_pyrep);
     assert_eq!(
         bridge_actions.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
@@ -2796,7 +2809,7 @@ fn test_1531_canonical_ballpark_and_sequencer_emit_remove_balls() {
     let batch = build_destiny_batch(
         &ctx,
         1,
-        100,
+        bp.current_tick,
         &obs_evs,
         bridge_pyrep,
         &[observer_ship_id],

@@ -1785,7 +1785,7 @@ impl Ballpark {
         let was_registered = self.is_registered_observer(ball_id);
         let saved_obs = self.observer_events.remove(&ball_id).unwrap_or_default();
         let saved_same_tick = if was_registered {
-            self.observer_same_tick_adds.remove(&ball_id)
+            self.observer_last_add_tick.remove(&ball_id)
         } else {
             None
         };
@@ -1806,7 +1806,7 @@ impl Ballpark {
                 .extend(saved_obs);
         }
         if let Some(same_tick) = saved_same_tick {
-            self.observer_same_tick_adds.insert(ball_id, same_tick);
+            self.observer_last_add_tick.insert(ball_id, same_tick);
         }
         if was_registered && !saved_sched.is_empty() {
             self.scheduled_observer_events.extend(saved_sched);

@@ -2535,7 +2535,10 @@ async fn set_state_producer_respects_wire_stamp_floor_without_mutating_ballpark_
     assert_set_state_stamped_at(&plain_updates, tick0 as i64);
 
     // 2. Observer drain path (`push_set_state` + `drain_observer_updates_with_seq_at`) honors floor too.
-    assert!(sys.push_set_state(obs_id).await.expect("push_set_state"));
+    assert_eq!(
+        sys.push_set_state(obs_id).await.expect("push_set_state"),
+        tick0
+    );
     let (drain_tick, _evs, drain_updates, _) = sys
         .drain_observer_updates_with_seq_at(obs_id, wire_a.wire_stamp_floor(ep_a))
         .await

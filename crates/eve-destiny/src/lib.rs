@@ -1585,10 +1585,11 @@ pub struct Ballpark {
     /// Per-observer events deferred until `deliver_tick <= self.current_tick` (`#1018`).
     #[serde(default)]
     pub scheduled_observer_events: Vec<(u64, BallId, DestinyEvent)>,
-    /// Per-observer ball IDs added on `current_tick` via `AddBalls`/`AddBalls2`, so any
-    /// same-tick `RemoveBalls` for those balls is deferred to `current_tick + 1` (`#933`).
+    /// Per-observer map of `target_ball_id -> last_add_tick` covering `AddBalls`/`AddBalls2`
+    /// events queued or drained, so any `RemoveBalls` at `current_tick <= add_tick` is deferred
+    /// past `add_tick` (`#933`).
     #[serde(skip, default)]
-    pub(crate) observer_same_tick_adds: BTreeMap<BallId, (u64, BTreeSet<BallId>)>,
+    pub(crate) observer_last_add_tick: BTreeMap<BallId, BTreeMap<BallId, u64>>,
     /// Observer ball IDs currently completing an in-space ship handoff whose incremental
     /// queue (`AddBalls2`) must be held for explicit `drain_observer_updates` rather than
     /// drained prematurely by background ticks or peer flushes (`#1018`, `H-2`).

@@ -556,6 +556,8 @@ async fn test_damage_state_change_and_destruction_effect() {
     // parity: destiny:OnDamageStateChange, destiny:TerminalPlayDestructionEffect
     eve_testkit::attest(&["destiny:OnDamageStateChange", "destiny:TerminalPlayDestructionEffect"]);
     let mut park = two_ship_park();
+    park.step(1.0);
+    let _ = park.drain_all_observer_events();
     let tick = park.current_tick as i64;
 
     // 90 EM on 450 shield -> ratio 0.8. Client `Park.OnDamageStateChange(shipID, damageState)`
