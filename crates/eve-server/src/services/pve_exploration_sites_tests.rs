@@ -2262,6 +2262,7 @@ async fn exploration_sites_cold_system_operations_fail_closed_without_waking() {
         });
     });
     let mut sess = SessionState::new(909);
+    sess.user_id = Some(1);
     sess.character_id = Some(char_id);
     sess.solar_system_id = Some(cold_sys);
     let err = advance_site_wave_or_complete(&ctx, &mut sess, cold_sys, "COLD-SITE-1")

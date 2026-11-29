@@ -10,8 +10,8 @@ use crate::services::pve_content_providers::{
 };
 use crate::services::pve_exploration::{
     is_site_expired_in_reg, read_pve_exploration_reg, read_pve_exploration_reg_db,
-    with_pve_exploration_reg, with_pve_exploration_reg_db, wormhole_class_for_system,
-    ExplorationSiteId, ItemId, PveSiteInstance,
+    with_pve_exploration_reg_db, wormhole_class_for_system, ExplorationSiteId, ItemId,
+    PveSiteInstance,
 };
 use eve_db::lock_rank::AnyRwLock;
 use eve_db::{

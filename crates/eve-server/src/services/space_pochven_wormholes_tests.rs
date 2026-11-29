@@ -314,7 +314,7 @@ async fn kspace_non_wormhole_wake_hydrates_persisted_k162_pochven_wormhole_and_g
         .systems
         .wake_for_session_arrival_async(
             cold_dest_sys,
-            crate::system_actor::SessionArrivalWakeReason::StargateJump,
+            crate::system_actor::SessionArrivalWakeReason::Jump,
         )
         .await
         .expect("wake K-space destination on non-wormhole arrival");

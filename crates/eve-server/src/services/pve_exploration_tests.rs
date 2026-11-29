@@ -82,7 +82,9 @@ async fn exploration_rpc_anomalies_ship_restrictions_gates_info_and_escalations(
         .await
         .is_none());
 
-    // GetCombatAnomalyInstances seeds and lists non-probe anomalies
+    // Explicitly seed exploration sites before querying read-pure GetCombatAnomalyInstances (`#1542`).
+    let _ = ctx.systems.get_or_spawn(sys_id);
+    ensure_system_pve_sites_seeded(&ctx, sys_id).await;
     let anomalies = handle_pve_exploration(
         &ctx,
         &mut session,

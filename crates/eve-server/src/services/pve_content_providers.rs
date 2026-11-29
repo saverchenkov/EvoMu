@@ -517,7 +517,7 @@ fn seed_or_rehydrate_exploration_on_activation(
     let is_pochven = sde
         .solar_systems
         .get(&sys_id)
-        .is_some_and(|s| s.region_id == super::space_pochven_wormholes::POCHVEN_REGION_ID);
+        .is_some_and(|s| s.region_id == super::space_destiny::space_pochven_wormholes::POCHVEN_REGION_ID);
     let already_seeded = super::pve_exploration::read_pve_exploration_reg_db(
         db,
         sink.now_unix_secs(),
@@ -644,7 +644,7 @@ impl SystemContentProvider for WormholeContentProvider {
         let sys_id = ctx.solar_system_id;
         run_or_defer_seed(&self.deferred_seed_systems, &db, sys_id, || {
             let mut sink = ActivationBallSink::SeedCtx(ctx);
-            super::space_pochven_wormholes::hydrate_pochven_wormholes_in_activation(
+            super::space_destiny::space_pochven_wormholes::hydrate_pochven_wormholes_in_activation(
                 &mut sink,
                 &sde,
                 &db,
@@ -659,7 +659,7 @@ impl SystemContentProvider for WormholeContentProvider {
         if take_deferred_if_uncontended(&self.deferred_seed_systems, &db, ctx.solar_system_id) {
             let sde = ctx.sde.cloned().unwrap_or_else(|| Arc::clone(&self.sde));
             let mut sink = ActivationBallSink::from_live_handle(ctx, &sde);
-            super::space_pochven_wormholes::hydrate_pochven_wormholes_in_activation(
+            super::space_destiny::space_pochven_wormholes::hydrate_pochven_wormholes_in_activation(
                 &mut sink,
                 &sde,
                 &db,

@@ -433,8 +433,6 @@ struct SpecialWhSigSpec {
 enum SpecialWhPlan {
     EmptyDrifter,
     Standard {
-        is_c13: bool,
-        wh_class: u8,
         lifetime: u64,
         combat_specs: Vec<SpecialWhCombatSpec>,
         sig_specs: Vec<SpecialWhSigSpec>,
@@ -642,8 +640,6 @@ fn prepare_special_wh_plan(sde: &SdeRegistry, solar_system_id: SolarSystemId, no
     }
 
     Some(SpecialWhPlan::Standard {
-        is_c13,
-        wh_class,
         lifetime,
         combat_specs,
         sig_specs,
@@ -723,7 +719,7 @@ fn commit_special_wh_plan_db(
 
     for (spec, guard_ids) in sig_specs_with_npcs {
         let sid = ExplorationSiteId::new(alloc_iter.next().expect("allocated sig site id"));
-        let can_ids: Vec<ItemId> = (0..3).map(|_| alloc_iter.next().expect("allocated can id")).collect();
+        let can_ids: Vec<i64> = (0..3).map(|_| alloc_iter.next().expect("allocated can id")).collect();
         for &cid in &can_ids {
             cans_to_insert.push(InventoryItemRecord {
                 item_id: cid,

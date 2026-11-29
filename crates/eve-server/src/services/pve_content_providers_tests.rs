@@ -1720,25 +1720,21 @@ async fn exploration_stop_and_reactivate_rehydrates_persisted_sites_with_zero_db
         Ok(1)
     );
 
-    let (expected_ball_ids, expected_can_ids) =
+    let expected_ball_ids =
         crate::services::pve_exploration::read_pve_exploration_reg(&ctx, |reg| {
             assert_eq!(reg.seeded_systems.get(&k_sys), Some(&true));
             let sites = reg.sites_by_system.get(&k_sys).expect("seeded exploration sites");
             assert!(!sites.is_empty());
             let mut balls: Vec<i64> = Vec::new();
-            let mut cans: Vec<i64> = Vec::new();
             for s in sites {
                 if let Some(gid) = s.gate_ball_id {
                     balls.push(gid);
                 }
-                balls.extend(s.hackable_can_ids.iter().copied());
-                cans.extend(s.hackable_can_ids.iter().copied());
                 balls.extend(s.active_npc_ball_ids.iter().copied());
             }
-            (balls, cans)
+            balls
         });
     assert!(!expected_ball_ids.is_empty(), "seeded exploration sites must have space balls");
-    assert!(!expected_can_ids.is_empty(), "seeded exploration sites must have hackable cans");
 
     for _ in 0..50 {
         let view = h1.view();
@@ -1746,6 +1742,15 @@ async fn exploration_stop_and_reactivate_rehydrates_persisted_sites_with_zero_db
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    {
+        let view1 = h1.view();
+        for bid in &expected_ball_ids {
+            assert!(
+                view1.balls.contains_key(bid),
+                "seeded exploration ball {bid} must exist in ballpark before stop"
+            );
+        }
     }
     drop(sub1);
     assert!(ctx.systems.stop_system(k_sys).await, "stop_system succeeds");

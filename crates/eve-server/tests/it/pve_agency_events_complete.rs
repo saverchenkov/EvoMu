@@ -183,6 +183,7 @@ async fn test_dungeon_instance_cache_returns_current_per_system_instances() {
 
     // --- Combat anomalies: current, uncleared, overview-visible exploration sites of this system.
     let mut hek = in_space(&ctx, 9601, HEK, 760_000_001).await;
+    eve_server::services::pve_exploration::ensure_system_pve_sites_seeded(&ctx, HEK).await;
     let combat = instances(&ctx, &mut hek, "GetCombatAnomalyInstances").await;
     assert_eq!(combat.keys().copied().collect::<Vec<_>>(), vec![HEK], "only the session system");
     let hek_combat = combat[&HEK].clone();
@@ -380,6 +381,7 @@ async fn test_dungeon_instance_cache_returns_current_per_system_instances() {
 
     // Per-system: a Tama session sees Tama's instances, not Hek's.
     let mut tama = in_space(&ctx, 9605, TAMA, 760_000_005).await;
+    eve_server::services::pve_exploration::ensure_system_pve_sites_seeded(&ctx, TAMA).await;
     let tama_combat = instances(&ctx, &mut tama, "GetCombatAnomalyInstances").await;
     assert_eq!(tama_combat.keys().copied().collect::<Vec<_>>(), vec![TAMA]);
     let mut expected_tama_combat = expected_registry(&ctx, TAMA, false);

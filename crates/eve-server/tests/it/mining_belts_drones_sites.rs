@@ -493,16 +493,19 @@ async fn test_mn15_mining_sites_gas_anomalies_signatures_sov() {
         ]),
     )
     .await;
+    ctx.clock().advance_secs(1);
+    eve_server::sp6_lifecycle::tick_background_cluster(&ctx).await;
 
     let (ls_anoms, ls_sigs) = ctx.db.with_snapshot(|snap| {
         (
             snap.cosmic_anomalies[&lowsec_sys_id]
                 .iter()
+                .filter(|a| a.anomaly_type == "OreAnomaly")
                 .map(|a| a.name.clone())
                 .collect::<Vec<_>>(),
             snap.cosmic_signatures[&lowsec_sys_id]
                 .iter()
-                .filter(|s| s.sig_group != "OreAnomaly")
+                .filter(|s| matches!(s.sig_group.as_str(), "Ore" | "Gas"))
                 .map(|s| (s.sig_group.clone(), s.type_name.clone()))
                 .collect::<Vec<_>>(),
         )
@@ -628,12 +631,14 @@ async fn test_mn15_mining_sites_gas_anomalies_signatures_sov() {
             },
             "test_enter_wh_31000007",
         )
-        .with_arrive_ball_pos(DVec3::new(100_000.0, 0.0, 0.0)),
+        .with_arrive_ball_pos(DVec3::new(10_000_000.0, 0.0, 0.0)),
     )
     .await
     .expect("transition pilot and ship to W-space 31_000_007");
     let _wh_beyonce_oid =
         bind_service_oid(&ctx, &mut sess, "beyonce", PyRep::Integer(wh_sys_id as i64)).await;
+    ctx.clock().advance_secs(1);
+    eve_server::sp6_lifecycle::tick_background_cluster(&ctx).await;
     let wh_wide_rows = crate::common::probe_scan(&ctx, &mut sess, DVec3::ZERO, 12.0 * au).await;
     assert!(!wh_wide_rows.is_empty(), "W-space wide scan returns signatures");
     let (wh_gas_sig_id, wh_gas_pos) = ctx.db.with_snapshot(|s| s.cosmic_signatures[&wh_sys_id].iter().find(|g| g.sig_group == "Gas").map(|g| (g.signature_id.clone(), DVec3::from_array(g.position))).unwrap());

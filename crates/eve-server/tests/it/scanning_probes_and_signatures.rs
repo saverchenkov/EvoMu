@@ -979,7 +979,7 @@ async fn test_gh1034_mining_anomaly_not_duplicated_in_signal_tracker_or_probe_sc
         )
         .await
         .expect("wake 30000119");
-    eve_server::services::mining_sites::materialize_mining_sites_on_live_warp(&ctx, sys_id).await;
+    eve_server::services::mining_sites::seed_system_mining_sites_from_sde(&ctx, sys_id).await;
     harness
         .call_ok("dungeonInstanceCacheMgr", None, "GetOreAnomalyInstances", &[], &kw)
         .await;
