@@ -326,7 +326,7 @@ async fn test_live_e2e_mining_belts_ore_distribution_and_mn02() {
         .await
         .expect("Undock");
     common::slash_cmd(&ctx, &mut miner_sess, &format!("/tr {PERIMETER_SYS}")).await;
-    let PyRep::Tuple(bound_b) = rpc(
+    let bound_b = rpc(
         &ctx,
         &mut miner_sess,
         "beyonce",
@@ -334,11 +334,9 @@ async fn test_live_e2e_mining_belts_ore_distribution_and_mn02() {
         &[PyRep::Integer(i64::from(PERIMETER_SYS)), PyRep::None],
     )
     .await
-    .expect("bind beyonce")
-    else {
-        panic!("bind tuple");
-    };
-    let beyonce_oid = bound_b[0].as_i64().unwrap() as u64;
+    .expect("bind beyonce");
+    let beyonce_oid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bound_b)
+        .expect("beyonce bound id");
     let mut pilot = common::LivePilot {
         sess: miner_sess,
         char_id: 90_000_460,

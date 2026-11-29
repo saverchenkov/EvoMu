@@ -159,14 +159,14 @@ async fn test_batch2_sim_clock_rebase_disapproval_and_cache_invalidation() {
         &ctx, &mut sess_st, "invbroker", "MachoBindObject",
         &[PyRep::Tuple(vec![PyRep::Integer(STATION_JITA), PyRep::Integer(15)]), PyRep::None],
     ).await.expect("MachoBindObject");
-    let mgr_oid = match &bind {
-        PyRep::Tuple(parts) => parts[0].as_i64().expect("mgr_oid") as u64,
-        _ => panic!("expected tuple"),
-    };
-    let cont_oid = ctx.dispatch_rpc(
+    let mgr_oid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bind)
+        .expect("mgr_oid");
+    let cont_rep = ctx.dispatch_rpc(
         &mut sess_st, "invbroker", Some(mgr_oid), "GetInventoryFromId",
         &[PyRep::Integer(container_id), PyRep::Integer(0)], &HashMap::new(), None,
-    ).await.expect("GetInventoryFromId").as_i64().expect("cont_oid") as u64;
+    ).await.expect("GetInventoryFromId");
+    let cont_oid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&cont_rep)
+        .expect("cont_oid");
     let _ = ctx.drain_notifications_for_char(PILOT_A);
 
     ctx.dispatch_rpc(

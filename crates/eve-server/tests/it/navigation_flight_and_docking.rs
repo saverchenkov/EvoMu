@@ -3970,8 +3970,8 @@ async fn test_pve_incursion_payout_and_homefront_ops() {
         snap.module_online_states.insert(miner_id, true);
     });
     ctx.invalidate_ship_fitting(venture_id);
-    let PyRep::Tuple(bound_jita) = rpc(&ctx, &mut sess1, "beyonce", "MachoBindObject", &[PyRep::Integer(JITA_SYS as i64), PyRep::None]).await.unwrap() else { panic!("bind beyonce") };
-    let jita_beyonce = bound_jita[0].as_i64().unwrap() as u64;
+    let bound_jita = rpc(&ctx, &mut sess1, "beyonce", "MachoBindObject", &[PyRep::Integer(JITA_SYS as i64), PyRep::None]).await.unwrap();
+    let jita_beyonce = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bound_jita).expect("bind beyonce");
     rpc_bound(&ctx, &mut sess1, jita_beyonce, "ActivateAccelerationGate", &[PyRep::Integer(hf_st.outer_gate_ball_id)]).await.unwrap();
 
     let rock_id = match eve_server::services::pve_homefront_sites::get_homefront_runtime_state(&ctx, hf_st.instance_id).unwrap().progress {

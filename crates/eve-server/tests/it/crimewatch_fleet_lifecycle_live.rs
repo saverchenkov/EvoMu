@@ -30,8 +30,8 @@ async fn bind_oid(ctx: &ServerContext, p: &mut LivePilot, service: &str, arg: Py
     let rep = rpc(ctx, p, service, "MachoBindObject", &[arg, PyRep::None])
         .await
         .expect("MachoBindObject");
-    let PyRep::Tuple(parts) = rep else { panic!("expected bound tuple") };
-    parts[0].as_i64().expect("oid") as u64
+    eve_testkit::client_harness::extract_bound_id_from_wire_rep(&rep)
+        .unwrap_or_else(|| panic!("expected bound tuple or wire rep, got {rep:?}"))
 }
 
 fn drain(ctx: &ServerContext, p: &mut LivePilot) -> Vec<(String, Vec<PyRep>)> {

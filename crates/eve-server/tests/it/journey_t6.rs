@@ -33,10 +33,8 @@ async fn rpc(
 }
 
 fn bound_id(rep: &PyRep) -> u64 {
-    match rep {
-        PyRep::Tuple(t) => t[0].as_i64().unwrap_or(0) as u64,
-        other => other.as_i64().unwrap_or(0) as u64,
-    }
+    eve_testkit::client_harness::extract_bound_id_from_wire_rep(rep)
+        .unwrap_or_else(|| panic!("expected bound id, got {rep:?}"))
 }
 
 #[tokio::test]
@@ -431,7 +429,10 @@ async fn test_journey_07_multiplayer_presence() {
     let trade = rpc(&ctx, &mut s1, "trademgr", "InitiateTrade", &[PyRep::Integer(90_000_002)])
         .await
         .expect("InitiateTrade");
-    assert!(matches!(trade, PyRep::KeyVal(_) | PyRep::Dict(_) | PyRep::Integer(_)));
+    assert!(
+        eve_testkit::client_harness::extract_bound_id_from_wire_rep(&trade).is_some(),
+        "expected bound id from InitiateTrade, got {trade:?}"
+    );
 }
 
 #[tokio::test]
@@ -707,10 +708,8 @@ async fn rpc(
 }
 
 fn bound_id(rep: &PyRep) -> u64 {
-    match rep {
-        PyRep::Tuple(t) => t[0].as_i64().unwrap_or(0) as u64,
-        other => other.as_i64().unwrap_or(0) as u64,
-    }
+    eve_testkit::client_harness::extract_bound_id_from_wire_rep(rep)
+        .unwrap_or_else(|| panic!("expected bound id, got {rep:?}"))
 }
 
 #[tokio::test]

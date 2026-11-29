@@ -922,10 +922,9 @@ async fn corp_medals_bulletins_votes_offices_and_hangars_errors() {
     )
     .await
     .expect("MachoBindObject invbroker");
-    let inv_oid = match &bind_inv {
-        PyRep::Tuple(parts) => parts[0].as_i64().unwrap(),
-        _ => panic!("expected invbroker MachoBindObject tuple: {bind_inv:?}"),
-    };
+    let inv_oid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bind_inv)
+        .unwrap_or_else(|| panic!("expected invbroker MachoBindObject bound id: {bind_inv:?}"))
+        as i64;
     let err = rpc_bound(&ctx, &mut s2, "invbroker", inv_oid, "List", &[PyRep::Integer(116)])
         .await
         .unwrap_err();

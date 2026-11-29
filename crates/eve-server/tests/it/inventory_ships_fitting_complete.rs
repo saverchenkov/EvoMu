@@ -3829,12 +3829,10 @@ async fn test_v24_invbroker_fit_fitting_seven_arg_contract_and_guards() {
         )
         .await
         .expect("MachoBindObject invbroker");
-    let PyRep::Tuple(bind_parts) = bind_mgr else {
-        panic!("expected tuple from MachoBindObject");
-    };
-    let inv_mgr_oid = bind_parts[0].as_i64().expect("invbroker mgr oid") as u64;
+    let inv_mgr_oid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bind_mgr)
+        .unwrap_or_else(|| panic!("expected bound id from MachoBindObject, got {bind_mgr:?}"));
 
-    let ship_inv_oid = ctx
+    let ship_inv_rep = ctx
         .dispatch_rpc(
             &mut sess,
             "invbroker",
@@ -3845,11 +3843,11 @@ async fn test_v24_invbroker_fit_fitting_seven_arg_contract_and_guards() {
             None,
         )
         .await
-        .expect("GetInventoryFromId ship")
-        .as_i64()
-        .expect("ship_inv_oid") as u64;
+        .expect("GetInventoryFromId ship");
+    let ship_inv_oid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&ship_inv_rep)
+        .expect("ship_inv_oid");
 
-    let cont_inv_oid = ctx
+    let cont_inv_rep = ctx
         .dispatch_rpc(
             &mut sess,
             "invbroker",
@@ -3860,9 +3858,9 @@ async fn test_v24_invbroker_fit_fitting_seven_arg_contract_and_guards() {
             None,
         )
         .await
-        .expect("GetInventoryFromId container")
-        .as_i64()
-        .expect("cont_inv_oid") as u64;
+        .expect("GetInventoryFromId container");
+    let cont_inv_oid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&cont_inv_rep)
+        .expect("cont_inv_oid");
 
     let v24_kv = PyRep::Object {
         type_name: "utillib.KeyVal".into(),

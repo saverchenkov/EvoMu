@@ -3790,11 +3790,10 @@ async fn test_wallet_bills_lp_trade_market_and_industry_notifications() {
     // 4. Direct Player Trade: InitiateTrade, AddItem, OfferMoney, MakeOffer, Abort
     let trade_item_id = 930_001i64;
     seed_item(&ctx, trade_item_id, 34, P1, STATION_JITA, InventoryFlag::Hangar, 50, false);
-    let init_bid = call(&ctx, &mut s1, "trademgr", "InitiateTrade", &[PyRep::Integer(P2)])
-        .await
-        .as_i64()
+    let init_rep = call(&ctx, &mut s1, "trademgr", "InitiateTrade", &[PyRep::Integer(P2)]).await;
+    let init_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&init_rep)
         .expect("bound trade id");
-    let trade_id = call(&ctx, &mut s1, "trademgr", "List", &[PyRep::Integer(init_bid)])
+    let trade_id = call(&ctx, &mut s1, "trademgr", "List", &[PyRep::Integer(init_bid as i64)])
         .await
         .dict_get("tradeContainerID")
         .and_then(|v| v.as_i64())
@@ -3813,7 +3812,7 @@ async fn test_wallet_bills_lp_trade_market_and_industry_notifications() {
     assert_eq!(ti2[0][2], PyRep::List(vec![]));
     let oid2 = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&ti2[0][1])
         .expect("partner bound tradeSession rep");
-    assert_ne!(init_bid as u64, oid2);
+    assert_ne!(init_bid, oid2);
 
     call(&ctx, &mut s1, "trademgr", "AddItem", &[PyRep::Integer(trade_id), PyRep::Integer(trade_item_id)]).await;
     let n_to1 = ctx.drain_notifications_for_char(P1);
@@ -3867,11 +3866,10 @@ async fn test_wallet_bills_lp_trade_market_and_industry_notifications() {
     assert!(matches!(&tc1[0][1], PyRep::List(items) if !items.is_empty()));
     assert_eq!(tc2, tc1);
 
-    let init2_bid = call(&ctx, &mut s1, "trademgr", "InitiateTrade", &[PyRep::Integer(P2)])
-        .await
-        .as_i64()
+    let init2_rep = call(&ctx, &mut s1, "trademgr", "InitiateTrade", &[PyRep::Integer(P2)]).await;
+    let init2_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&init2_rep)
         .expect("bound trade id 2");
-    let trade_id2 = call(&ctx, &mut s1, "trademgr", "List", &[PyRep::Integer(init2_bid)])
+    let trade_id2 = call(&ctx, &mut s1, "trademgr", "List", &[PyRep::Integer(init2_bid as i64)])
         .await
         .dict_get("tradeContainerID")
         .and_then(|v| v.as_i64())

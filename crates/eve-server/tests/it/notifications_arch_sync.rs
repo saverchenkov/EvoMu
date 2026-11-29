@@ -451,14 +451,14 @@ async fn arch_737_751_item_wallet_and_market_notification_parity() {
             },
         );
     });
-    let init_bid = ctx
+    let init_rep = ctx
         .dispatch_rpc(&mut sess_a, "trademgr", None, "InitiateTrade", &[PyRep::Integer(PILOT_B)], &kw, None)
         .await
-        .expect("InitiateTrade")
-        .as_i64()
-        .unwrap();
+        .expect("InitiateTrade");
+    let init_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&init_rep)
+        .expect("InitiateTrade bound id");
     let trade_id = ctx
-        .dispatch_rpc(&mut sess_a, "trademgr", None, "List", &[PyRep::Integer(init_bid)], &kw, None)
+        .dispatch_rpc(&mut sess_a, "trademgr", None, "List", &[PyRep::Integer(init_bid as i64)], &kw, None)
         .await
         .expect("List")
         .dict_get("tradeContainerID")

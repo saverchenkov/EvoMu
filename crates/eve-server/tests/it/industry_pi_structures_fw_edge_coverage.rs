@@ -169,10 +169,8 @@ async fn bind_planet_mgr(ctx: &ServerContext, sess: &mut SessionState, planet_id
     )
     .await
     .expect("planetMgr.MachoBindObject");
-    match bound {
-        PyRep::Tuple(parts) => parts[0].as_i64().expect("bound planetMgr id") as u64,
-        other => panic!("expected MachoBindObject tuple, got {other:?}"),
-    }
+    eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bound)
+        .unwrap_or_else(|| panic!("expected MachoBindObject bound id, got {bound:?}"))
 }
 
 fn find_deterministic_system(ctx: &ServerContext, pred: impl Fn(&eve_sde::SolarSystem) -> bool) -> u32 {

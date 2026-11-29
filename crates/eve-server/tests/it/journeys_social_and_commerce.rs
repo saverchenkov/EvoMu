@@ -41,10 +41,8 @@ async fn call_bound_rpc(
 }
 
 fn bound_id_from_tuple(rep: &PyRep) -> u64 {
-    match rep {
-        PyRep::Tuple(t) if !t.is_empty() => t[0].as_i64().unwrap_or(1) as u64,
-        other => other.as_i64().unwrap_or(1) as u64,
-    }
+    eve_testkit::client_harness::extract_bound_id_from_wire_rep(rep)
+        .unwrap_or_else(|| panic!("expected bound id, got {rep:?}"))
 }
 
 #[tokio::test]
@@ -223,12 +221,12 @@ async fn test_journey_multiplayer_presence() {
     call_bound_rpc(&ctx, &mut sess2, "beyonce", bey2, "CmdDock", &[PyRep::Integer(60_003_760)]).await.expect("CmdDock 2");
 
     let trade_item_id = ctx.db.add_or_stack_item(90_000_001, 60_003_760, InventoryFlag::Hangar, 34, 100).unwrap().item_id;
-    let trade_bid = call_rpc(&ctx, &mut sess1, "trademgr", "InitiateTrade", &[PyRep::Integer(90_000_002)])
+    let trade_rep = call_rpc(&ctx, &mut sess1, "trademgr", "InitiateTrade", &[PyRep::Integer(90_000_002)])
         .await
-        .expect("InitiateTrade")
-        .as_i64()
+        .expect("InitiateTrade");
+    let trade_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&trade_rep)
         .expect("bound trade id");
-    let trade_id = call_rpc(&ctx, &mut sess1, "trademgr", "List", &[PyRep::Integer(trade_bid)])
+    let trade_id = call_rpc(&ctx, &mut sess1, "trademgr", "List", &[PyRep::Integer(trade_bid as i64)])
         .await
         .expect("List trade")
         .dict_get("tradeContainerID")

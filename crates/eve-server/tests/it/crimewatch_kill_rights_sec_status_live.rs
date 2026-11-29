@@ -81,11 +81,11 @@ async fn apply_tags(
 }
 
 async fn bind_oid(ctx: &ServerContext, sess: &mut SessionState, svc: &str, param: PyRep) -> u64 {
-    match rpc(ctx, sess, svc, "MachoBindObject", &[param, PyRep::None]).await.expect("MachoBindObject") {
-        PyRep::Tuple(outer) => outer[0].as_i64().expect("bound_id") as u64,
-        PyRep::Integer(oid) => oid as u64,
-        other => panic!("unexpected MachoBindObject response: {other:?}"),
-    }
+    let rep = rpc(ctx, sess, svc, "MachoBindObject", &[param, PyRep::None])
+        .await
+        .expect("MachoBindObject");
+    eve_testkit::client_harness::extract_bound_id_from_wire_rep(&rep)
+        .unwrap_or_else(|| panic!("unexpected MachoBindObject response: {rep:?}"))
 }
 
 async fn setup_gm_session(ctx: &ServerContext, sess_id: u64) -> SessionState {

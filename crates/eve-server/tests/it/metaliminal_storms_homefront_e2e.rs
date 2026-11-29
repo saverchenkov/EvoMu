@@ -262,14 +262,12 @@ async fn test_homefront_site_instances_v24_registry_and_completion() {
             ctx.build_ship_combat_state(90_000_002, ship_id, 32_880),
         )
         .await;
-    let PyRep::Tuple(bound_jita) = ctx
+    let bound_jita = ctx
         .dispatch_rpc(&mut sess, "beyonce", None, "MachoBindObject", &[PyRep::Integer(jita as i64), PyRep::None], &kw, None)
         .await
-        .expect("bind beyonce")
-    else {
-        panic!("expected tuple from MachoBindObject");
-    };
-    let jita_beyonce = bound_jita[0].as_i64().unwrap() as u64;
+        .expect("bind beyonce");
+    let jita_beyonce = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bound_jita)
+        .unwrap_or_else(|| panic!("expected bound id from MachoBindObject, got {bound_jita:?}"));
 
     ctx.dispatch_rpc(
         &mut sess,
