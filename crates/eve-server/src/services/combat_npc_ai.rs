@@ -1972,8 +1972,11 @@ async fn destroy_specialized_npc_with_hint_inner(
     }
     if archetype == "CloneSoldier" {
         let until = ctx.now_unix().saturating_add(1_200);
-        with_mut_combat_ephemeral(ctx, |rt| {
-            rt.clone_soldier_cooldown_until.insert(solar_system_id, until);
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.combat_crimewatch_state
+                .as_inner_mut()
+                .clone_soldier_cooldown_until
+                .insert(solar_system_id, until);
         });
     }
 

@@ -1309,7 +1309,6 @@ async fn legacy_activate_runtime_npc_with_bounty_and_nullsec_ess_credits_once_no
     use crate::formulas::compute_dbs_and_ess_bounty_split;
     use crate::services::combat_crimewatch::combat_npc_ai::combat_npc_ai_tests::make_test_npc_entity;
     use crate::services::combat_crimewatch::combat_npc_encounters::flush_npc_bounty_tick;
-    use crate::services::combat_crimewatch::with_combat_runtime;
     use eve_db::IskCents;
 
     let (ctx, mut session, char_id, ship_id, sys_id) = make_standings_test_ctx_and_session(|sde| {
@@ -1445,8 +1444,11 @@ async fn legacy_activate_runtime_npc_with_bounty_and_nullsec_ess_credits_once_no
                 < 1e-6
         );
     });
-    with_combat_runtime(&ctx, |rt| {
-        assert!(rt.bounty_credited_balls.contains(&runtime_npc_id));
+    ctx.db.with_snapshot(|snap| {
+        assert!(snap
+            .combat_crimewatch_state
+            .bounty_credited_balls
+            .contains(&runtime_npc_id));
     });
 
     // After 20m flush: total pilot wallet + ESS Main/Reserve banks equal exactly 1x bounty split.

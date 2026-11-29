@@ -954,6 +954,22 @@ fn corp_crimewatch_all_substruct_fields_survive_tx_commit_and_sqlite_reopen() {
         tsb_self_penalty_until: HashMap::from([(80_001, 1_700_009_500)]),
         lance_caster_lock_until: HashMap::from([(80_002, 1_700_009_600)]),
         lance_victim_debuff_until: HashMap::from([(80_003, 1_700_009_700)]),
+        aggression_assist_log: HashMap::from([(
+            80_004,
+            vec![PersistedAssistLogEntry {
+                attacker_char_id: 90_000_002,
+                corporation_id: 98_000_002,
+                alliance_id: Some(99_000_002),
+                ship_type_id: 587,
+                weapon_type_id: 486,
+                damage_done: 412.5,
+                is_ewar: true,
+                last_action_unix: 1_700_009_800,
+            }],
+        )]),
+        clone_soldier_cooldown_until: HashMap::from([(30_000_142, 1_700_009_900)]),
+        bounty_credited_balls: HashSet::from([700_001, 700_002]),
+        ci_sentry_deployed_systems: HashSet::from([30_000_142, 30_000_144]),
         recently_destroyed_item_ids: VecDeque::from([1_897_080_352, 1_897_080_353]),
         extended_runtime_json: "{\"bounty_flush\":1}".to_string(),
     };
@@ -1243,7 +1259,37 @@ fn corp_crimewatch_all_substruct_fields_survive_tx_commit_and_sqlite_reopen() {
         assert_eq!(snap.war_state.ally_expires_unix, expected_war.ally_expires_unix);
     });
 
+    // Incremental diff mutations (insert/remove) on G3s-1 maps and sets survive reopen.
+    reopened_after_reset
+        .tx("diff_g3s1_combat_crimewatch_fields", |wtx| -> Result<(), TxError> {
+            let cw = wtx.snap.combat_crimewatch_state.as_inner_mut();
+            cw.aggression_assist_log.remove(&80_004);
+            cw.clone_soldier_cooldown_until.insert(30_000_142, 1_800_000_123);
+            cw.clone_soldier_cooldown_until.insert(30_000_143, 1_800_000_456);
+            cw.bounty_credited_balls.remove(&700_001);
+            cw.bounty_credited_balls.insert(700_003);
+            cw.ci_sentry_deployed_systems.remove(&30_000_142);
+            cw.ci_sentry_deployed_systems.insert(30_000_145);
+            Ok(())
+        })
+        .expect("commit g3s1 diff mutations");
     drop(reopened_after_reset);
+
+    let reopened_after_diff = WorldRepository::open_sqlite(&path).expect("reopen after g3s1 diff");
+    reopened_after_diff.with_snapshot(|snap| {
+        let cw = &snap.combat_crimewatch_state;
+        assert!(cw.aggression_assist_log.is_empty());
+        assert_eq!(cw.clone_soldier_cooldown_until.get(&30_000_142), Some(&1_800_000_123));
+        assert_eq!(cw.clone_soldier_cooldown_until.get(&30_000_143), Some(&1_800_000_456));
+        assert!(!cw.bounty_credited_balls.contains(&700_001));
+        assert!(cw.bounty_credited_balls.contains(&700_002));
+        assert!(cw.bounty_credited_balls.contains(&700_003));
+        assert!(!cw.ci_sentry_deployed_systems.contains(&30_000_142));
+        assert!(cw.ci_sentry_deployed_systems.contains(&30_000_144));
+        assert!(cw.ci_sentry_deployed_systems.contains(&30_000_145));
+    });
+
+    drop(reopened_after_diff);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -1815,6 +1861,213 @@ fn corp_crimewatch_legacy_extended_runtime_json_hydrates_crimewatch_timers_and_s
                 .get(&(90_000_002, -2)),
             Some(&(1_700_001_500, 75_000.0))
         );
+        assert!(s.combat_crimewatch_state.extended_runtime_json.is_empty());
+    });
+    drop(reopened);
+    let _ = std::fs::remove_file(&db_path);
+}
+
+#[test]
+fn corp_crimewatch_legacy_extended_runtime_json_hydrates_assist_log_cooldowns_bounty_balls_and_ci_sentries() {
+    use crate::durable_domain_types::PersistedAssistLogEntry;
+    use crate::persistence::WorldRepository;
+    use crate::sqlite_store::quarantine::LoadContext;
+
+    let legacy_ext_json = serde_json::json!({
+        "aggression_assist_log": {
+            "80004": [{
+                "attacker_char_id": 90_000_002i64,
+                "corporation_id": 98_000_002i64,
+                "alliance_id": 99_000_002i64,
+                "ship_type_id": 587u32,
+                "weapon_type_id": 486u32,
+                "damage_done": 412.5f64,
+                "is_ewar": true,
+                "last_action_unix": 1_700_009_800u64
+            }]
+        },
+        "clone_soldier_cooldown_until": { "30000142": 1_700_009_900u64 },
+        "bounty_credited_balls": [700_001i64, 700_002i64],
+        "ci_sentry_deployed_systems": [30_000_142u32, 30_000_144u32],
+        "bounty_flush": 13
+    })
+    .to_string();
+
+    // 1. SQLite `domain_rows` one-way load fallback populates typed fields & strips promoted keys.
+    let mut conn = Connection::open_in_memory().unwrap();
+    apply_migrations(&conn).unwrap();
+    let encoded_scalar = serde_json::to_string(&legacy_ext_json).unwrap();
+    conn.execute(
+        "INSERT INTO domain_rows (domain, key, value) VALUES (?1, 'combat_crimewatch_state.extended_runtime_json', ?2)",
+        params![DOMAIN_CRIMEWATCH, encoded_scalar],
+    )
+    .unwrap();
+
+    let mut snap = WorldStateSnapshot::default();
+    assert!(
+        load_corp_crimewatch_domain_rows(&conn, &mut snap, &mut LoadContext::new(false)).unwrap(),
+        "loading legacy promoted G3s-1 keys from extended_runtime_json should report had_legacy=true"
+    );
+    assert_eq!(
+        snap.combat_crimewatch_state
+            .aggression_assist_log
+            .get(&80_004),
+        Some(&vec![PersistedAssistLogEntry {
+            attacker_char_id: 90_000_002,
+            corporation_id: 98_000_002,
+            alliance_id: Some(99_000_002),
+            ship_type_id: 587,
+            weapon_type_id: 486,
+            damage_done: 412.5,
+            is_ewar: true,
+            last_action_unix: 1_700_009_800,
+        }])
+    );
+    assert_eq!(
+        snap.combat_crimewatch_state
+            .clone_soldier_cooldown_until
+            .get(&30_000_142),
+        Some(&1_700_009_900)
+    );
+    assert!(snap.combat_crimewatch_state.bounty_credited_balls.contains(&700_001));
+    assert!(snap.combat_crimewatch_state.bounty_credited_balls.contains(&700_002));
+    assert!(snap.combat_crimewatch_state.ci_sentry_deployed_systems.contains(&30_000_142));
+    assert!(snap.combat_crimewatch_state.ci_sentry_deployed_systems.contains(&30_000_144));
+    let rem_ext: serde_json::Value =
+        serde_json::from_str(&snap.combat_crimewatch_state.extended_runtime_json).unwrap();
+    assert_eq!(rem_ext.get("bounty_flush"), Some(&serde_json::json!(13)));
+    assert!(rem_ext.get("aggression_assist_log").is_none());
+    assert!(rem_ext.get("clone_soldier_cooldown_until").is_none());
+    assert!(rem_ext.get("bounty_credited_balls").is_none());
+    assert!(rem_ext.get("ci_sentry_deployed_systems").is_none());
+
+    // Saving writes canonical decomposed `domain_rows` and keeps promoted keys stripped.
+    {
+        let tx = conn.transaction().unwrap();
+        assert!(sync_corp_crimewatch_domain_rows(&tx, &snap).unwrap());
+        tx.commit().unwrap();
+    }
+    let stored_cooldown_raw: String = conn
+        .query_row(
+            "SELECT value FROM domain_rows WHERE domain = ?1 AND key = 'combat_crimewatch_state.clone_soldier_cooldown_until/30000142'",
+            params![DOMAIN_CRIMEWATCH],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(serde_json::from_str::<u64>(&stored_cooldown_raw).unwrap(), 1_700_009_900);
+    let stored_bounty_ball_raw: String = conn
+        .query_row(
+            "SELECT value FROM domain_rows WHERE domain = ?1 AND key = 'combat_crimewatch_state.bounty_credited_balls/700001'",
+            params![DOMAIN_CRIMEWATCH],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_bounty_ball_raw, "true");
+    let stored_ext_raw: String = conn
+        .query_row(
+            "SELECT value FROM domain_rows WHERE domain = ?1 AND key = 'combat_crimewatch_state.extended_runtime_json'",
+            params![DOMAIN_CRIMEWATCH],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let stored_ext_str: String = serde_json::from_str(&stored_ext_raw).unwrap();
+    assert!(!stored_ext_str.contains("aggression_assist_log"));
+    assert!(!stored_ext_str.contains("clone_soldier_cooldown_until"));
+    assert!(!stored_ext_str.contains("bounty_credited_balls"));
+    assert!(!stored_ext_str.contains("ci_sentry_deployed_systems"));
+
+    let mut clean_reload = WorldStateSnapshot::default();
+    assert!(
+        !load_corp_crimewatch_domain_rows(&conn, &mut clean_reload, &mut LoadContext::new(false))
+            .unwrap()
+    );
+    assert_eq!(clean_reload.combat_crimewatch_state, snap.combat_crimewatch_state);
+
+    // 2. Non-empty typed fields take precedence over stale `extended_runtime_json` while stripping legacy keys.
+    let mut prec_state = PersistedCombatCrimewatchState::default();
+    prec_state.clone_soldier_cooldown_until.insert(30_000_142, 1_800_000_000);
+    prec_state.bounty_credited_balls.insert(700_999);
+    prec_state.extended_runtime_json = legacy_ext_json;
+    assert!(hydrate_legacy_combat_extended_fields(&mut prec_state));
+    assert_eq!(
+        prec_state.clone_soldier_cooldown_until.get(&30_000_142),
+        Some(&1_800_000_000)
+    );
+    assert!(prec_state.bounty_credited_balls.contains(&700_999));
+    assert!(!prec_state.bounty_credited_balls.contains(&700_001));
+    assert!(prec_state.aggression_assist_log.contains_key(&80_004));
+    assert!(prec_state.ci_sentry_deployed_systems.contains(&30_000_142));
+    assert!(!prec_state.extended_runtime_json.contains("aggression_assist_log"));
+    assert!(!prec_state.extended_runtime_json.contains("clone_soldier_cooldown_until"));
+    assert!(!prec_state.extended_runtime_json.contains("bounty_credited_balls"));
+    assert!(!prec_state.extended_runtime_json.contains("ci_sentry_deployed_systems"));
+
+    // 3. Old JSON snapshot fallback (`migrate_legacy_service_state`) + empty clear + SQLite reopen.
+    let only_promoted_json = serde_json::json!({
+        "aggression_assist_log": {
+            "80005": [{
+                "attacker_char_id": 90_000_003i64,
+                "corporation_id": 98_000_003i64,
+                "alliance_id": null,
+                "ship_type_id": 588u32,
+                "weapon_type_id": 487u32,
+                "damage_done": 150.0f64,
+                "is_ewar": false,
+                "last_action_unix": 1_700_010_000u64
+            }]
+        },
+        "clone_soldier_cooldown_until": { "30000145": 1_700_010_500u64 },
+        "bounty_credited_balls": [700_100i64],
+        "ci_sentry_deployed_systems": [30_000_145u32]
+    })
+    .to_string();
+    let mut json_snap = WorldStateSnapshot::default();
+    json_snap.combat_crimewatch_state.extended_runtime_json = only_promoted_json.clone();
+    json_snap.migrate_legacy_service_state();
+    assert!(json_snap.combat_crimewatch_state.aggression_assist_log.contains_key(&80_005));
+    assert_eq!(
+        json_snap.combat_crimewatch_state.clone_soldier_cooldown_until.get(&30_000_145),
+        Some(&1_700_010_500)
+    );
+    assert!(json_snap.combat_crimewatch_state.bounty_credited_balls.contains(&700_100));
+    assert!(json_snap.combat_crimewatch_state.ci_sentry_deployed_systems.contains(&30_000_145));
+    assert!(json_snap.combat_crimewatch_state.extended_runtime_json.is_empty());
+
+    let db_path = temp_corp_crimewatch_db_path("legacy_g3s1_ext_runtime_migration_reopen");
+    let _ = std::fs::remove_file(&db_path);
+    {
+        let raw_conn = Connection::open(&db_path).unwrap();
+        apply_migrations(&raw_conn).unwrap();
+        let raw_scalar = serde_json::to_string(&only_promoted_json).unwrap();
+        raw_conn
+            .execute(
+                "INSERT INTO domain_rows (domain, key, value) VALUES (?1, 'combat_crimewatch_state.extended_runtime_json', ?2)",
+                params![DOMAIN_CRIMEWATCH, raw_scalar],
+            )
+            .unwrap();
+    }
+    {
+        let repo = WorldRepository::open_sqlite(&db_path).expect("open_sqlite migrate G3s-1");
+        repo.with_snapshot(|s| {
+            assert!(s.combat_crimewatch_state.aggression_assist_log.contains_key(&80_005));
+            assert_eq!(
+                s.combat_crimewatch_state.clone_soldier_cooldown_until.get(&30_000_145),
+                Some(&1_700_010_500)
+            );
+            assert!(s.combat_crimewatch_state.bounty_credited_balls.contains(&700_100));
+            assert!(s.combat_crimewatch_state.ci_sentry_deployed_systems.contains(&30_000_145));
+            assert!(s.combat_crimewatch_state.extended_runtime_json.is_empty());
+        });
+    }
+    let reopened = WorldRepository::open_sqlite(&db_path).expect("reopen clean G3s-1");
+    reopened.with_snapshot(|s| {
+        assert!(s.combat_crimewatch_state.aggression_assist_log.contains_key(&80_005));
+        assert_eq!(
+            s.combat_crimewatch_state.clone_soldier_cooldown_until.get(&30_000_145),
+            Some(&1_700_010_500)
+        );
+        assert!(s.combat_crimewatch_state.bounty_credited_balls.contains(&700_100));
+        assert!(s.combat_crimewatch_state.ci_sentry_deployed_systems.contains(&30_000_145));
         assert!(s.combat_crimewatch_state.extended_runtime_json.is_empty());
     });
     drop(reopened);

@@ -1123,7 +1123,6 @@ fn two_sde_registries_with_equal_type_counts_isolate_clone_soldier_catalog() {
 #[test]
 fn cold_system_npc_ai_step_preserves_tracked_npcs_and_records_no_cooldowns() {
     use crate::services::combat_crimewatch::combat_npc_ai::derive_npc_archetype;
-    use crate::services::combat_crimewatch::with_combat_ephemeral;
     use crate::system_actor::SystemLifecycleState;
 
     let mut ctx = test_ctx();
@@ -1175,8 +1174,11 @@ fn cold_system_npc_ai_step_preserves_tracked_npcs_and_records_no_cooldowns() {
     assert!(mgr.belt_slot_respawn_timers.is_empty());
     assert!(mgr.respawn_timers.is_empty());
     assert!(mgr.clone_soldier_respawn_timers.is_empty());
-    assert!(with_combat_ephemeral(&ctx, |rt| {
-        rt.clone_soldier_cooldown_until.get(&cold_sys).is_none()
+    assert!(ctx.db.with_snapshot(|s| {
+        s.combat_crimewatch_state
+            .clone_soldier_cooldown_until
+            .get(&cold_sys)
+            .is_none()
     }));
     assert_eq!(ctx.systems.system_lifecycle_state(cold_sys), SystemLifecycleState::Cold);
     assert!(!ctx.systems.is_system_loaded(cold_sys));
@@ -1195,8 +1197,11 @@ fn cold_system_npc_ai_step_preserves_tracked_npcs_and_records_no_cooldowns() {
     assert!(stored.belt_slot_respawn_timers.is_empty());
     assert!(stored.respawn_timers.is_empty());
     assert!(stored.clone_soldier_respawn_timers.is_empty());
-    assert!(with_combat_ephemeral(&ctx, |rt| {
-        rt.clone_soldier_cooldown_until.get(&cold_sys).is_none()
+    assert!(ctx.db.with_snapshot(|s| {
+        s.combat_crimewatch_state
+            .clone_soldier_cooldown_until
+            .get(&cold_sys)
+            .is_none()
     }));
     assert_eq!(ctx.systems.system_lifecycle_state(cold_sys), SystemLifecycleState::Cold);
     assert!(!ctx.systems.is_system_loaded(cold_sys));

@@ -1079,16 +1079,15 @@ pub async fn on_world_ark_boss_killed(ctx: &ServerContext, sys_id: u32, killer_c
         .map(|b| b.id)
         .collect();
 
-    let mut combat_attackers: BTreeSet<i64> =
-        crate::services::combat_crimewatch::with_combat_runtime(ctx, |rt| {
-            rt.aggression_assist_log
-                .get(&obs_state.world_ark_id)
-                .map(|list| list.iter().map(|a| a.attacker_char_id).collect())
-                .unwrap_or_default()
-        });
-    combat_attackers.insert(killer_char_id);
-
     let fleet_member_ids: Vec<i64> = ctx.db.with_snapshot(|snap| {
+        let mut combat_attackers: BTreeSet<i64> = snap
+            .combat_crimewatch_state
+            .aggression_assist_log
+            .get(&obs_state.world_ark_id)
+            .map(|list| list.iter().map(|a| a.attacker_char_id).collect())
+            .unwrap_or_default();
+        combat_attackers.insert(killer_char_id);
+
         let Some(fleet) = snap
             .fleets
             .values()

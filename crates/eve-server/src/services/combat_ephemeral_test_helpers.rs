@@ -17,15 +17,20 @@ use super::{GmDeadwarpState, GmLogiSoakState};
 
 /// Replaces the recorded aggression assist log entries for `ship_id`.
 pub fn seed_assist_log(ctx: &ServerContext, ship_id: i64, entries: Vec<AssistLogEntry>) {
-    with_mut_combat_runtime(ctx, |rt| {
-        rt.aggression_assist_log.insert(ship_id, entries);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .as_inner_mut()
+            .aggression_assist_log
+            .insert(ship_id, entries);
     });
 }
 
 /// Appends a single aggression assist log entry for `ship_id`.
 pub fn push_assist_log(ctx: &ServerContext, ship_id: i64, entry: AssistLogEntry) {
-    with_mut_combat_runtime(ctx, |rt| {
-        rt.aggression_assist_log
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .as_inner_mut()
+            .aggression_assist_log
             .entry(ship_id)
             .or_default()
             .push(entry);
@@ -34,8 +39,9 @@ pub fn push_assist_log(ctx: &ServerContext, ship_id: i64, entry: AssistLogEntry)
 
 /// Returns a cloned snapshot of aggression assist log entries recorded for `ship_id`.
 pub fn assist_log_for_ship(ctx: &ServerContext, ship_id: i64) -> Vec<AssistLogEntry> {
-    with_combat_runtime(ctx, |rt| {
-        rt.aggression_assist_log
+    ctx.db.with_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .aggression_assist_log
             .get(&ship_id)
             .cloned()
             .unwrap_or_default()

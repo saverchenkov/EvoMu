@@ -1344,8 +1344,12 @@ async fn seasonal_restart_rematerializes_relay_preserves_faction_and_live_ball_s
             !rt.npc_entities.contains_key(&site.escort_ball_ids[0]),
             "defeated escort must be cleared from persisted combat runtime"
         );
+    });
+    restarted.db.with_snapshot(|snap| {
         assert!(
-            rt.bounty_credited_balls.contains(&site.escort_ball_ids[0]),
+            snap.combat_crimewatch_state
+                .bounty_credited_balls
+                .contains(&site.escort_ball_ids[0]),
             "defeated seasonal escort must mark bounty_credited_balls to block SDE double-bounty"
         );
     });
@@ -1985,9 +1989,12 @@ async fn seasonal_expired_and_out_of_window_npc_kills_prune_without_rewards_or_c
         assert!(snap
             .combat_crimewatch_state
             .is_recently_destroyed_item_id(site_1.boss_npc_ball_id));
+        assert!(snap
+            .combat_crimewatch_state
+            .bounty_credited_balls
+            .contains(&site_1.boss_npc_ball_id));
     });
     crate::services::combat_crimewatch::with_combat_ephemeral(&ctx, |rt| {
-        assert!(rt.bounty_credited_balls.contains(&site_1.boss_npc_ball_id));
         assert!(!rt.npc_entities.contains_key(&site_1.escort_ball_ids[0]));
     });
     let exp_pruned = crate::services::pve_exploration::read_pve_exploration_reg(&ctx, |reg| {

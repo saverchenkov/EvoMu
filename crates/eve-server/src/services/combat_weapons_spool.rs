@@ -768,8 +768,8 @@ pub async fn handle_ship_or_npc_destruction(
                 &*ctx.combat_ephemeral,
                 |snap, rt| {
                     let _ = rt.destroyed_npc_cache.remove(&target_ball_id);
-                    if attacker_char_id > 0 && rt.bounty_credited_balls.insert(target_ball_id) {
-                        let cw = &mut snap.combat_crimewatch_state;
+                    let cw = snap.combat_crimewatch_state.as_inner_mut();
+                    if attacker_char_id > 0 && cw.bounty_credited_balls.insert(target_ball_id) {
                         cw.pending_bounty_tick_started_unix
                             .entry((sys_id, attacker_char_id))
                             .or_insert(now_unix);
@@ -835,7 +835,12 @@ pub async fn handle_ship_or_npc_destruction(
         };
         let mut out = Vec::new();
         for key in assist_keys {
-            if let Some(list) = rt.aggression_assist_log.remove(&key) {
+            if let Some(list) = snap
+                .combat_crimewatch_state
+                .as_inner_mut()
+                .aggression_assist_log
+                .remove(&key)
+            {
                 for e in list {
                     if now_unix.saturating_sub(e.last_action_unix) <= crate::services::combat_crimewatch::KILLMAIL_ASSIST_WINDOW_SECS
                         && !out.iter().any(|x: &crate::services::combat_crimewatch::AssistLogEntry| x.attacker_char_id == e.attacker_char_id)

@@ -474,7 +474,11 @@ async fn drops_convoys_spawn_groups_cycle_finalize_and_kill_progression_all_bran
         );
         assert!(d.len() >= 2);
     }
-    assert!(with_combat_runtime(&ctx, |rt| rt.clone_soldier_cooldown_until.contains_key(&sys_id)));
+    assert!(ctx.db.with_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .clone_soldier_cooldown_until
+            .contains_key(&sys_id)
+    }));
 
     // 4. finalize_cycle_destroyed_npcs: empty no-op, Abyssal 32_000_001, and K-space killer resolution
     //    (char_id, ship_id -> owner_id, target_id, unknown -> 0) + SDE/Drifter/Sleeper/default wreck types!

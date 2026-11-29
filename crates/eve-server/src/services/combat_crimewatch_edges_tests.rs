@@ -1448,12 +1448,13 @@ fn combat_runtime_flush_and_preserving_do_not_clobber_db_owned_sys_security_or_e
     // Runtime mutations via `with_mut_combat_runtime`, `with_mut_combat_runtime_in_snap`,
     // and `flush_combat_runtime_to_db` must preserve all 4 DB-owned B2 fields and keep them out of `extended_runtime_json`.
     with_mut_combat_runtime(&ctx, |rt| {
-        rt.clone_soldier_cooldown_until.insert(sys_id, 1_700_003_000);
+        rt.self_destruct_generations
+            .insert(i64::from(sys_id), 1_700_003_000);
     });
     ctx.db.with_mut_snapshot(|snap| {
         with_mut_combat_runtime_in_snap(snap, |rt| {
-            rt.clone_soldier_cooldown_until
-                .insert(other_sys, 1_700_004_000);
+            rt.self_destruct_generations
+                .insert(i64::from(other_sys), 1_700_004_000);
         });
     });
     flush_combat_runtime_to_db(&ctx);

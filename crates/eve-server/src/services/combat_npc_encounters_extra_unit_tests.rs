@@ -259,8 +259,11 @@ async fn test_officer_fallback_faction_prefixes_archetypes_and_abyssal_finalize(
         assert_eq!(ret_arch, arch);
         assert!(!dropped.is_empty());
     }
-    with_combat_runtime(&ctx, |rt| {
-        assert!(rt.clone_soldier_cooldown_until.contains_key(&sys_id));
+    ctx.db.with_snapshot(|snap| {
+        assert!(snap
+            .combat_crimewatch_state
+            .clone_soldier_cooldown_until
+            .contains_key(&sys_id));
     });
 
     // Test finalize_cycle_destroyed_npcs:

@@ -236,7 +236,7 @@ async fn legacy_extended_runtime_json_migrates_once_and_never_rewrites() {
     let ctx = ServerContext::with_sde_and_repository(sde, Arc::clone(&db));
     sync_combat_runtime_from_db(&ctx);
     let persisted_empty = with_mut_combat_runtime(&ctx, |rt| {
-        rt.bounty_credited_balls.insert(55_555);
+        rt.behavior_debugging_active.insert(55_555);
         rt.to_persisted()
     });
     assert!(

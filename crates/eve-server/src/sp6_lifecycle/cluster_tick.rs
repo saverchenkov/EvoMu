@@ -2495,13 +2495,17 @@ async fn tick_background_cluster_with_step_inner(ctx: &ServerContext, explicit_s
         let _ = crate::services::combat_npc_police::check_and_spawn_faction_police(ctx, sys_id).await;
     }
     if !active_handles.is_empty() {
+        let cs_cooldowns = ctx.db.with_snapshot(|snap| {
+            snap.combat_crimewatch_state
+                .clone_soldier_cooldown_until
+                .clone()
+        });
         let (
             navy_present,
             drifter_present,
             cs_alive_set,
             mordu_alive_set,
             officer_alive_set,
-            cs_cooldowns,
         ) = crate::services::combat_crimewatch::with_combat_runtime(ctx, |rt| {
             let mut navy_present = std::collections::HashSet::new();
             let mut drifter_present = std::collections::HashSet::new();
@@ -2535,7 +2539,6 @@ async fn tick_background_cluster_with_step_inner(ctx: &ServerContext, explicit_s
                 cs_alive,
                 mordu_alive,
                 officer_alive,
-                rt.clone_soldier_cooldown_until.clone(),
             )
         });
         let mut navy_plans = Vec::new();

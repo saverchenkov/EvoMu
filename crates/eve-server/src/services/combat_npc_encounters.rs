@@ -426,7 +426,11 @@ async fn handle_npc_destroyed_in_space_inner(
             // Acquire db snapshot BEFORE combat_ephemeral to match lock hierarchy and persist
             // pending bounty ticks atomically even when killer sec status is already >= 5.0.
             with_mut_combat_runtime_tx_locks(db, combat_ephemeral, |snap, rt| {
-                let credited = rt.bounty_credited_balls.insert(killed_ball_id);
+                let credited = snap
+                    .combat_crimewatch_state
+                    .as_inner_mut()
+                    .bounty_credited_balls
+                    .insert(killed_ball_id);
                 if credited {
                     let clock_now = db.clock().now_unix_secs();
                     let cw = &mut snap.combat_crimewatch_state;
@@ -964,8 +968,11 @@ pub async fn populate_npc_wreck_on_turret_kill(
         });
     if archetype == "CloneSoldier" {
         let until = ctx.now_unix().saturating_add(1_200);
-        with_mut_combat_runtime(ctx, |rt| {
-            rt.clone_soldier_cooldown_until.insert(solar_system_id, until);
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.combat_crimewatch_state
+                .as_inner_mut()
+                .clone_soldier_cooldown_until
+                .insert(solar_system_id, until);
         });
     }
 

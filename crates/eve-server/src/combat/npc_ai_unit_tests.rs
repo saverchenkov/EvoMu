@@ -625,8 +625,11 @@ async fn npc_ai_spawn_belt_rats_drifters_mordu_commanders_officers_and_small_sde
 
     // Low-sec bands: 0.35 (Mordu grp 1285), 0.20 (1286), 0.10 (1287) + gate + Clone Soldier + cooldown sync
     let now = ctx.now_unix();
-    crate::services::combat_crimewatch::with_mut_combat_runtime(&ctx, |rt| {
-        rt.clone_soldier_cooldown_until.insert(lowsec_sys_035, now + 600);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .as_inner_mut()
+            .clone_soldier_cooldown_until
+            .insert(lowsec_sys_035, now + 600);
     });
     for sid in [lowsec_sys_035, lowsec_sys_020, lowsec_sys_010] {
         ctx.systems

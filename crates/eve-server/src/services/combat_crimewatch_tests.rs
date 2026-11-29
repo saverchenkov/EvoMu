@@ -59,8 +59,24 @@ fn combat_runtime_state_timers_and_persistence_roundtrip() {
     assert!(is_disapproval_flag_active(&ctx, char_id, now + 179));
     assert!(!is_disapproval_flag_active(&ctx, char_id, now + 180));
 
-    state.clone_soldier_cooldown_until.insert(30_000_142, now + 180);
+    state.self_destruct_generations.insert(30_000_142, now + 180);
     let mut current_db = PersistedCombatCrimewatchState::default();
+    current_db.aggression_assist_log.insert(
+        505,
+        vec![AssistLogEntry {
+            attacker_char_id: 101,
+            corporation_id: 98_000_001,
+            alliance_id: None,
+            ship_type_id: 587,
+            weapon_type_id: 486,
+            damage_done: 150.0,
+            is_ewar: false,
+            last_action_unix: now,
+        }],
+    );
+    current_db.clone_soldier_cooldown_until.insert(30_000_142, now + 180);
+    current_db.bounty_credited_balls.insert(700_555);
+    current_db.ci_sentry_deployed_systems.insert(30_000_142);
     current_db.safety_levels.insert(1, 0);
     current_db.safety_levels.insert(2, 1);
     current_db.safety_levels.insert(3, 2);
@@ -138,11 +154,19 @@ fn combat_runtime_state_timers_and_persistence_roundtrip() {
     assert_eq!(persisted.duel_challenges.get(&(101, 202)), Some(&(now + 60)));
     assert_eq!(persisted.player_bounty_pool.get(&202), Some(&5_000_000.0));
     assert_eq!(persisted.kill_right_restricted_to.get(&77), Some(&303));
+    assert_eq!(persisted.aggression_assist_log.get(&505).map(Vec::len), Some(1));
+    assert_eq!(persisted.clone_soldier_cooldown_until.get(&30_000_142), Some(&(now + 180)));
+    assert!(persisted.bounty_credited_balls.contains(&700_555));
+    assert!(persisted.ci_sentry_deployed_systems.contains(&30_000_142));
+    assert!(!persisted.extended_runtime_json.contains("aggression_assist_log"));
+    assert!(!persisted.extended_runtime_json.contains("clone_soldier_cooldown_until"));
+    assert!(!persisted.extended_runtime_json.contains("bounty_credited_balls"));
+    assert!(!persisted.extended_runtime_json.contains("ci_sentry_deployed_systems"));
 
     let mut restored = CombatRuntimeState::default();
     restored.sync_from_persisted(&persisted);
     assert_eq!(
-        restored.clone_soldier_cooldown_until.get(&30_000_142),
+        restored.self_destruct_generations.get(&30_000_142),
         Some(&(now + 180))
     );
 }
@@ -754,13 +778,30 @@ fn with_mut_combat_runtime_preserves_db_owned_migrated_fields_no_clobber() {
             .insert((sys_id, char_id), 1_700_009_200);
         cw.pending_bounty_tick_started_unix
             .insert((sys_id, char_id), 1_700_008_000);
+        cw.aggression_assist_log.insert(
+            ship_id,
+            vec![AssistLogEntry {
+                attacker_char_id: other_id,
+                corporation_id: 98_000_002,
+                alliance_id: None,
+                ship_type_id: 587,
+                weapon_type_id: 486,
+                damage_done: 225.0,
+                is_ewar: true,
+                last_action_unix: 1_700_008_100,
+            }],
+        );
+        cw.clone_soldier_cooldown_until
+            .insert(sys_id, 1_800_000_999);
+        cw.bounty_credited_balls.insert(700_888);
+        cw.ci_sentry_deployed_systems.insert(sys_id);
         cw.record_destroyed_item_id(1_897_080_999);
     });
 
     // Mutate remaining runtime fields via `with_mut_combat_runtime`, `with_mut_combat_runtime_in_snap`,
     // `flush_combat_runtime_to_db`, and `sync_runtime_to_db`; none may clobber DB-owned fields.
     with_mut_combat_runtime(&ctx, |rt| {
-        rt.clone_soldier_cooldown_until.insert(sys_id, 1_800_000_999);
+        rt.self_destruct_generations.insert(ship_id, 1_800_000_999);
     });
     crate::services::drone_test_helpers::seed_active_drone(
         &ctx,
@@ -794,7 +835,7 @@ fn with_mut_combat_runtime_preserves_db_owned_migrated_fields_no_clobber() {
     );
     ctx.db.with_mut_snapshot(|snap| {
         with_mut_combat_runtime_in_snap(snap, |rt| {
-            rt.ci_sentry_deployed_systems.insert(sys_id);
+            rt.behavior_debugging_active.insert(char_id);
         });
     });
     flush_combat_runtime_to_db(&ctx);
@@ -875,9 +916,20 @@ fn with_mut_combat_runtime_preserves_db_owned_migrated_fields_no_clobber() {
         assert_eq!(char_safety_level_in_snap(snap, other_id), Some(SafetyLevel::Yellow));
         assert_eq!(cw.disapproval_flags.get(&char_id), Some(&1_900_000_400));
         assert_eq!(cw.sec_status_transactions.get(&char_id).map(Vec::len), Some(1));
+        assert_eq!(cw.aggression_assist_log.get(&ship_id).map(Vec::len), Some(1));
+        assert_eq!(
+            cw.clone_soldier_cooldown_until.get(&sys_id),
+            Some(&1_800_000_999)
+        );
+        assert!(cw.bounty_credited_balls.contains(&700_888));
+        assert!(cw.ci_sentry_deployed_systems.contains(&sys_id));
+        assert!(!cw.extended_runtime_json.contains("aggression_assist_log"));
+        assert!(!cw.extended_runtime_json.contains("clone_soldier_cooldown_until"));
+        assert!(!cw.extended_runtime_json.contains("bounty_credited_balls"));
+        assert!(!cw.extended_runtime_json.contains("ci_sentry_deployed_systems"));
     });
     assert!(crate::services::drone_test_helpers::has_active_drone(&ctx, 77_001));
-    assert!(with_combat_runtime(&ctx, |rt| rt.ci_sentry_deployed_systems.contains(&sys_id)));
+    assert!(with_combat_runtime(&ctx, |rt| rt.behavior_debugging_active.contains(&char_id)));
 
     // Direct 3-way merge no-clobber: DB always wins for all retired fields even when base != ram.
     let db_tx = SecStatusTransaction {
@@ -913,6 +965,22 @@ fn with_mut_combat_runtime_preserves_db_owned_migrated_fields_no_clobber() {
     db.tsb_self_penalty_until.insert(88_001, 1_700_009_500);
     db.lance_caster_lock_until.insert(88_002, 1_700_009_600);
     db.lance_victim_debuff_until.insert(88_003, 1_700_009_700);
+    db.aggression_assist_log.insert(
+        ship_id,
+        vec![AssistLogEntry {
+            attacker_char_id: other_id,
+            corporation_id: 98_000_002,
+            alliance_id: None,
+            ship_type_id: 587,
+            weapon_type_id: 486,
+            damage_done: 100.0,
+            is_ewar: false,
+            last_action_unix: 1_900_000_300,
+        }],
+    );
+    db.clone_soldier_cooldown_until.insert(sys_id, 1_900_000_400);
+    db.bounty_credited_balls.insert(700_111);
+    db.ci_sentry_deployed_systems.insert(sys_id);
 
     let mut ram = PersistedCombatCrimewatchState::default();
     ram.drone_settings.insert(other_id, (false, false));
@@ -923,6 +991,9 @@ fn with_mut_combat_runtime_preserves_db_owned_migrated_fields_no_clobber() {
     ram.crimewatch_timer_states.insert(other_id, (102, 200, 400, 300, 500));
     ram.crimewatch_timer_triggered_at.insert(other_id, [5; 5]);
     ram.npc_sec_gain_intervals.insert((other_id, 1), (50, 5.0));
+    ram.clone_soldier_cooldown_until.insert(sys_id + 1, 1_900_000_999);
+    ram.bounty_credited_balls.insert(700_222);
+    ram.ci_sentry_deployed_systems.insert(sys_id + 1);
 
     let merged = merge_persisted_3way(&base, &db, &ram);
     assert_eq!(merged.drone_settings, db.drone_settings);
@@ -936,6 +1007,10 @@ fn with_mut_combat_runtime_preserves_db_owned_migrated_fields_no_clobber() {
     assert_eq!(merged.tsb_self_penalty_until, db.tsb_self_penalty_until);
     assert_eq!(merged.lance_caster_lock_until, db.lance_caster_lock_until);
     assert_eq!(merged.lance_victim_debuff_until, db.lance_victim_debuff_until);
+    assert_eq!(merged.aggression_assist_log, db.aggression_assist_log);
+    assert_eq!(merged.clone_soldier_cooldown_until, db.clone_soldier_cooldown_until);
+    assert_eq!(merged.bounty_credited_balls, db.bounty_credited_balls);
+    assert_eq!(merged.ci_sentry_deployed_systems, db.ci_sentry_deployed_systems);
 }
 
 #[test]
@@ -970,6 +1045,10 @@ fn combat_runtime_state_drops_limited_engagements_and_duel_challenges_and_helper
         "npc_sec_gain_intervals",
         "sec_status_transactions",
         "disapproval_flags",
+        "aggression_assist_log",
+        "clone_soldier_cooldown_until",
+        "bounty_credited_balls",
+        "ci_sentry_deployed_systems",
         "trigger_npc_timer",
         "is_npc_timer_active",
     ] {
@@ -1134,7 +1213,8 @@ fn flush_does_not_overwrite_db_written_sec_status_transactions_or_disapproval_fl
         cw.disapproval_flags.insert(char_id, 1_800_000_900);
     });
     with_mut_combat_runtime(&ctx, |rt| {
-        rt.clone_soldier_cooldown_until.insert(sys_id, 1_800_000_111);
+        rt.self_destruct_generations
+            .insert(i64::from(sys_id), 1_800_000_111);
     });
     flush_combat_runtime_to_db(&ctx);
 
@@ -1163,8 +1243,8 @@ fn flush_does_not_overwrite_db_written_sec_status_transactions_or_disapproval_fl
     {
         let mut guard = ctx.combat_ephemeral.write().unwrap();
         guard
-            .clone_soldier_cooldown_until
-            .insert(sys_id + 1, 1_800_000_222);
+            .self_destruct_generations
+            .insert(i64::from(sys_id + 1), 1_800_000_222);
     }
     let mut injected = false;
     flush_combat_runtime_to_db_with_hooks(
@@ -1195,7 +1275,10 @@ fn flush_does_not_overwrite_db_written_sec_status_transactions_or_disapproval_fl
         assert_eq!(cw.disapproval_flags.get(&char_id), Some(&1_800_001_500));
     });
     assert_eq!(
-        with_combat_runtime(&ctx, |rt| rt.clone_soldier_cooldown_until.get(&(sys_id + 1)).copied()),
+        with_combat_runtime(&ctx, |rt| rt
+            .self_destruct_generations
+            .get(&i64::from(sys_id + 1))
+            .copied()),
         Some(1_800_000_222)
     );
 }
