@@ -918,7 +918,7 @@ pub(crate) fn update_system_hibernation_flag(
     let dyn_balls = ballpark
         .balls
         .keys()
-        .filter(|&&bid| !ballpark.is_static_ball(bid))
+        .filter(|&&bid| ballpark.is_hibernation_blocking_ball(bid))
         .count();
     state.dynamic_ball_count.store(dyn_balls, Ordering::Relaxed);
     let has_active_work = dyn_balls > 0

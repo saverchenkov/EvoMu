@@ -89,6 +89,8 @@ async fn test_pve_combat_anomalies_waves_and_escalations() {
             let unseeded_rep = ctx.dispatch_rpc(&mut sess, "scanSvc", None, "GetCombatAnomalyInstances", &[PyRep::Integer(sys as i64)], &kw, None).await.expect("GetCombatAnomalyInstances unseeded remote");
             assert!(matches!(unseeded_rep, PyRep::List(ref l) if l.is_empty()), "Unseeded remote system {sys} must return empty anomalies");
             eve_server::services::pve_exploration::ensure_system_pve_sites_seeded(&ctx, sys).await;
+        } else {
+            eve_server::services::pve_exploration::ensure_system_pve_sites_seeded(&ctx, sys).await;
         }
         let rep = ctx.dispatch_rpc(&mut sess, "scanSvc", None, "GetCombatAnomalyInstances", &[PyRep::Integer(sys as i64)], &kw, None).await.expect("GetCombatAnomalyInstances");
         let PyRep::List(list) = &rep else { panic!("Expected List") };

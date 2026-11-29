@@ -4,6 +4,7 @@
 //! `RANK_SYSTEM_REGISTRY`:
 //! - Absent entry => [`SystemLifecycleState::Cold`]
 //! - [`SystemLifecycleSlot::Loading`] => single-flight activation in progress with monotonic `generation`
+//! - [`SystemLifecycleSlot::Publishing`] => post-commit callbacks and handle flushes running before revealing `Live`
 //! - [`SystemLifecycleSlot::Live`] => live actor handle (hibernation queried live from the actor)
 //! - [`SystemLifecycleSlot::Stopping`] => single-flight teardown/eviction in progress before `Cold`
 
@@ -70,6 +71,8 @@ pub(crate) struct PreparedSystemActivation {
     pub(in crate::system_actor) fighters_dirty_stamp: Arc<std::sync::atomic::AtomicU64>,
     pub(in crate::system_actor) initial_post_unlock_ops: super::post_unlock::PostUnlockOps,
     pub(in crate::system_actor) staged_claims: StagedSeedClaims,
+    pub(in crate::system_actor) staged_post_commit_callbacks:
+        Vec<super::lifecycle::StagedPostCommitCallback>,
 }
 
 #[cfg(test)]
@@ -113,6 +116,10 @@ pub(crate) enum SystemLifecycleSlot {
         generation: u64,
         gate: Arc<LifecycleGate>,
     },
+    Publishing {
+        generation: u64,
+        gate: Arc<LifecycleGate>,
+    },
     Live {
         generation: u64,
         handle: Arc<SystemHandle>,
@@ -127,6 +134,7 @@ impl SystemLifecycleSlot {
     pub(crate) fn generation(&self) -> u64 {
         match self {
             Self::Loading { generation, .. }
+            | Self::Publishing { generation, .. }
             | Self::Live { generation, .. }
             | Self::Stopping { generation, .. } => *generation,
         }
@@ -170,6 +178,7 @@ pub(crate) struct LifecycleGate {
     state: Mutex<GateResolution>,
     cvar: Condvar,
     async_notify: tokio::sync::Notify,
+    needs_handle_flush: AtomicBool,
 }
 
 impl LifecycleGate {
@@ -181,6 +190,7 @@ impl LifecycleGate {
             state: Mutex::new(GateResolution::Pending),
             cvar: Condvar::new(),
             async_notify: tokio::sync::Notify::new(),
+            needs_handle_flush: AtomicBool::new(false),
         }
     }
 
@@ -190,7 +200,16 @@ impl LifecycleGate {
             state: Mutex::new(GateResolution::Pending),
             cvar: Condvar::new(),
             async_notify: tokio::sync::Notify::new(),
+            needs_handle_flush: AtomicBool::new(false),
         }
+    }
+
+    fn mark_needs_handle_flush(&self) {
+        self.needs_handle_flush.store(true, Ordering::Release);
+    }
+
+    fn needs_handle_flush(&self) -> bool {
+        self.needs_handle_flush.load(Ordering::Acquire)
     }
 
     fn current_resolution(&self) -> GateResolution {
@@ -540,6 +559,7 @@ struct LoadingSlotGuard<'a> {
     generation: u64,
     gate: Arc<LifecycleGate>,
     persist_gate: Arc<CooldownPersistGate>,
+    publishing_handle: Option<SystemHandle>,
     armed: bool,
 }
 
@@ -551,14 +571,19 @@ impl<'a> LoadingSlotGuard<'a> {
         gate: Arc<LifecycleGate>,
         persist_gate: Arc<CooldownPersistGate>,
     ) -> Self {
-        Self {
-            registry,
-            solar_system_id,
-            generation,
-            gate,
-            persist_gate,
-            armed: true,
-        }
+        Self { registry, solar_system_id, generation, gate, persist_gate, publishing_handle: None, armed: true }
+    }
+
+    fn enter_publishing(&mut self, handle: SystemHandle) {
+        self.publishing_handle = Some(handle);
+    }
+
+    fn publishing_handle(&self) -> Option<&SystemHandle> {
+        self.publishing_handle.as_ref()
+    }
+
+    fn take_publishing_handle(&mut self) -> Option<SystemHandle> {
+        self.publishing_handle.take()
     }
 
     fn disarm(&mut self) {
@@ -571,6 +596,11 @@ impl Drop for LoadingSlotGuard<'_> {
         if !self.armed {
             return;
         }
+        let detail = if self.publishing_handle.is_some() {
+            "publishing_aborted_rollback"
+        } else {
+            "loading_aborted_rollback"
+        };
         let ranks = held_lock_ranks();
         let can_touch_reg = !ranks.iter().any(|&r| r >= RANK_SYSTEM_REGISTRY);
         let can_touch_gate = !ranks.iter().any(|&r| r >= super::module_cooldowns::RANK_COOLDOWN_PERSIST);
@@ -584,24 +614,19 @@ impl Drop for LoadingSlotGuard<'_> {
         if can_touch_gate {
             if let Some(mut guard) = try_write_systems_in_drop(&self.registry.systems) {
                 cleared = self.registry.abort_loading_slot_to_cold_under_locks(
-                    &mut guard,
-                    self.solar_system_id,
-                    self.generation,
-                    &self.persist_gate,
-                    tidi,
-                    hist,
-                    "loading_aborted_rollback",
+                    &mut guard, self.solar_system_id, self.generation, &self.persist_gate, tidi, hist, detail,
                 );
             }
         }
-        self.registry
-            .fighter_persist
-            .slot_for(self.solar_system_id)
-            .retire_if_loading_gen(self.generation);
+        self.registry.fighter_persist.slot_for(self.solar_system_id).retire_if_loading_gen(self.generation);
         if !cleared {
             let _ = with_telemetry_write_safe(&self.registry.lifecycle_telemetry, |telem| {
                 telem.mark_retired_floor(self.solar_system_id, self.generation);
             });
+        }
+        if let Some(handle) = self.publishing_handle.take() {
+            self.registry.clear_db_ballpark_for_handle(self.solar_system_id, &handle);
+            self.registry.shutdown_unregistered_handle(handle);
         }
         self.gate.resolve(GateResolution::Aborted);
     }
@@ -722,9 +747,20 @@ enum SlotStep {
     },
 }
 
+fn slot_state_snapshot(slot: Option<&SystemLifecycleSlot>) -> SystemLifecycleState {
+    match slot {
+        None => SystemLifecycleState::Cold,
+        Some(SystemLifecycleSlot::Loading { .. })
+        | Some(SystemLifecycleSlot::Publishing { .. }) => SystemLifecycleState::Loading,
+        Some(SystemLifecycleSlot::Live { .. }) => SystemLifecycleState::Live,
+        Some(SystemLifecycleSlot::Stopping { .. }) => SystemLifecycleState::Stopping,
+    }
+}
+
 enum StopBeginAction {
     AlreadyCold,
     PreemptedLoading,
+    WaitPublishingThenRetry { gate: Arc<LifecycleGate> },
     WaitOnStopping { gate: Arc<LifecycleGate> },
     WaitDeadLive { gate: Arc<LifecycleGate> },
 }
@@ -897,19 +933,68 @@ impl SystemRegistry {
                             solar_system_id,
                         });
                     }
+                    if gate.needs_handle_flush() {
+                        if let Some(handle) = self.get_handle(solar_system_id) {
+                            let fallback_rt = self.runtime_handle();
+                            self.maybe_flush_handle_post_commit_sync(&handle, fallback_rt.as_ref());
+                            return Ok(handle);
+                        }
+                    }
                 }
                 SlotStep::ClaimedLoading {
                     generation,
                     gate,
                     rt_handle,
                 } => {
-                    return self.finish_loading_slot(
+                    let (handle, needs_flush) = self.finish_loading_slot_core(
                         solar_system_id,
                         generation,
                         gate,
-                        rt_handle,
+                        rt_handle.clone(),
                         wake_reason,
-                    );
+                    )?;
+                    if needs_flush {
+                        let fallback_rt = self.runtime_handle();
+                        self.maybe_flush_handle_post_commit_sync(
+                            &handle,
+                            fallback_rt.as_ref().or(Some(&rt_handle)),
+                        );
+                    }
+                    return Ok(handle);
+                }
+            }
+        }
+    }
+
+    fn maybe_flush_handle_post_commit_sync(
+        &self,
+        handle: &SystemHandle,
+        fallback_rt: Option<&tokio::runtime::Handle>,
+    ) {
+        if !held_lock_ranks().is_empty() {
+            return;
+        }
+        let spawn_and_wait = |rt: &tokio::runtime::Handle| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let h = handle.clone();
+            rt.spawn(async move {
+                let _ = h.get_ball_snapshot(0).await;
+                let _ = tx.send(());
+            });
+            let _ = rx.recv_timeout(self.gate_wait_timeout());
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(cur) if cur.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| spawn_and_wait(&cur));
+            }
+            Ok(cur) => {
+                if let Some(rt) = fallback_rt.filter(|rt| rt.id() != cur.id()) {
+                    spawn_and_wait(rt);
+                }
+            }
+            Err(_) => {
+                if let Some(rt) = fallback_rt {
+                    spawn_and_wait(rt);
                 }
             }
         }
@@ -940,19 +1025,29 @@ impl SystemRegistry {
                             solar_system_id,
                         });
                     }
+                    if gate.needs_handle_flush() {
+                        if let Some(handle) = self.get_handle(solar_system_id) {
+                            let _ = handle.get_ball_snapshot(0).await;
+                            return Ok(handle);
+                        }
+                    }
                 }
                 SlotStep::ClaimedLoading {
                     generation,
                     gate,
                     rt_handle,
                 } => {
-                    return self.finish_loading_slot(
+                    let (handle, needs_flush) = self.finish_loading_slot_core(
                         solar_system_id,
                         generation,
                         gate,
                         rt_handle,
                         wake_reason,
-                    );
+                    )?;
+                    if needs_flush {
+                        let _ = handle.get_ball_snapshot(0).await;
+                    }
+                    return Ok(handle);
                 }
             }
         }
@@ -1009,7 +1104,8 @@ impl SystemRegistry {
             let guard = self.read_systems_slot_map();
             match guard.get(&solar_system_id) {
                 None => Snapshot::Cold,
-                Some(SystemLifecycleSlot::Loading { .. }) => Snapshot::Loading,
+                Some(SystemLifecycleSlot::Loading { .. })
+                | Some(SystemLifecycleSlot::Publishing { .. }) => Snapshot::Loading,
                 Some(SystemLifecycleSlot::Stopping { .. }) => Snapshot::Stopping,
                 Some(SystemLifecycleSlot::Live { handle, .. }) => Snapshot::Live((**handle).clone()),
             }
@@ -1127,16 +1223,21 @@ impl SystemRegistry {
     /// to `Cold` via `Stopping` (`#1541`, `#1542`). Once `Live -> Stopping` begins, a spawned
     /// registry task drives shutdown to `Cold`; dropping this caller future does not cancel it.
     pub async fn stop_system(self: &Arc<Self>, solar_system_id: SolarSystemId) -> bool {
-        match self.begin_stop_slot(solar_system_id) {
-            StopBeginAction::AlreadyCold => false,
-            StopBeginAction::PreemptedLoading => true,
-            StopBeginAction::WaitOnStopping { gate } => {
-                let _ = gate.wait_async_until_settled().await;
-                true
-            }
-            StopBeginAction::WaitDeadLive { gate } => {
-                let _ = gate.wait_async_until_settled().await;
-                false
+        loop {
+            match self.begin_stop_slot(solar_system_id) {
+                StopBeginAction::AlreadyCold => return false,
+                StopBeginAction::PreemptedLoading => return true,
+                StopBeginAction::WaitPublishingThenRetry { gate } => {
+                    let _ = gate.wait_async_until_settled().await;
+                }
+                StopBeginAction::WaitOnStopping { gate } => {
+                    let _ = gate.wait_async_until_settled().await;
+                    return true;
+                }
+                StopBeginAction::WaitDeadLive { gate } => {
+                    let _ = gate.wait_async_until_settled().await;
+                    return false;
+                }
             }
         }
     }
@@ -1354,7 +1455,8 @@ impl SystemRegistry {
                     SystemLifecycleSlot::Live { handle, .. } if !handle.cmd_tx.is_closed() => {
                         return Ok(SlotStep::Live((**handle).clone()));
                     }
-                    SystemLifecycleSlot::Loading { gate, .. } => {
+                    SystemLifecycleSlot::Loading { gate, .. }
+                    | SystemLifecycleSlot::Publishing { gate, .. } => {
                         if any_lock_held {
                             return Err(SystemActivationError::WaitRejectedWhileHoldingLocks {
                                 solar_system_id,
@@ -1463,6 +1565,7 @@ impl SystemRegistry {
                 return Ok(SlotStep::Live((**handle).clone()));
             }
             Some(SystemLifecycleSlot::Loading { gate, .. })
+            | Some(SystemLifecycleSlot::Publishing { gate, .. })
                 if matches!(gate.current_resolution(), GateResolution::Pending) =>
             {
                 if any_lock_held {
@@ -1473,6 +1576,10 @@ impl SystemRegistry {
                 return Ok(SlotStep::Wait(Arc::clone(gate)));
             }
             Some(SystemLifecycleSlot::Loading {
+                generation: stale_gen,
+                ..
+            })
+            | Some(SystemLifecycleSlot::Publishing {
                 generation: stale_gen,
                 ..
             }) => {
@@ -1581,14 +1688,14 @@ impl SystemRegistry {
         })
     }
 
-    fn finish_loading_slot(
+    fn finish_loading_slot_core(
         &self,
         solar_system_id: SolarSystemId,
         generation: u64,
         gate: Arc<LifecycleGate>,
         rt_handle: tokio::runtime::Handle,
         wake_reason: SystemWakeReason,
-    ) -> Result<SystemHandle, SystemActivationError> {
+    ) -> Result<(SystemHandle, bool), SystemActivationError> {
         let persist_gate = self.cooldown_persist_gate(solar_system_id);
         let mut loading_guard = LoadingSlotGuard::new(
             self,
@@ -1604,6 +1711,8 @@ impl SystemRegistry {
         let mut prepared =
             self.prepare_system_activation(solar_system_id, generation, &wake_reason)?;
         let staged_claims = std::mem::take(&mut prepared.staged_claims);
+        let staged_post_commit_callbacks =
+            std::mem::take(&mut prepared.staged_post_commit_callbacks);
         let (handle, lazy_gates) = self.spawn_prepared_system_actor(&rt_handle, prepared);
         let mut handle_guard = UnregisteredHandleGuard::new(self, handle);
 
@@ -1613,22 +1722,24 @@ impl SystemRegistry {
         let handle = handle_guard
             .take()
             .expect("unregistered handle guard must still own handle before publish");
-        let published = self.publish_loading_slot(
+        let (published, needs_handle_flush) = self.publish_loading_slot(
             solar_system_id,
             generation,
             &gate,
             handle,
             &wake_reason,
             staged_claims,
+            staged_post_commit_callbacks,
             &mut loading_guard,
         )?;
 
         if lazy_gates && !held_lock_ranks().iter().any(|&r| r >= RANK_SYSTEM_REGISTRY) {
             self.on_system_loaded_refresh_stargates(solar_system_id, self.current_wallclock_ms());
         }
-        Ok(published)
+        Ok((published, needs_handle_flush))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn publish_loading_slot(
         &self,
         solar_system_id: SolarSystemId,
@@ -1637,8 +1748,9 @@ impl SystemRegistry {
         handle: SystemHandle,
         wake_reason: &SystemWakeReason,
         staged_claims: StagedSeedClaims,
+        staged_post_commit_callbacks: Vec<super::lifecycle::StagedPostCommitCallback>,
         loading_guard: &mut LoadingSlotGuard<'_>,
-    ) -> Result<SystemHandle, SystemActivationError> {
+    ) -> Result<(SystemHandle, bool), SystemActivationError> {
         #[cfg(test)]
         if self
             .lifecycle_test_hooks
@@ -1650,91 +1762,124 @@ impl SystemRegistry {
         }
 
         let mut persist_payload_opt = None;
-        let handle = loop {
+        let mut ran_handle_post_commit = false;
+        let mut handle_opt = Some(handle);
+        let mut callbacks_opt = Some(staged_post_commit_callbacks);
+
+        let published_handle = loop {
             let db_read_safe = !held_lock_ranks().iter().any(|&r| r >= eve_db::lock_rank::RANK_WORLD_INNER);
-            let (abort_tidi, abort_hist) = self.resolve_effective_tidi_mode(solar_system_id, db_read_safe);
             let mut guard = match self.write_systems_for_publish(solar_system_id) {
                 Ok(g) => g,
                 Err(err) => {
-                    self.shutdown_unregistered_handle(handle);
+                    if let Some(h) = handle_opt.take() { self.shutdown_unregistered_handle(h); }
                     return Err(err);
                 }
             };
+            let in_publishing = loading_guard.publishing_handle().is_some();
             let slot_matches = matches!(
-                guard.get(&solar_system_id),
-                Some(SystemLifecycleSlot::Loading { generation: slot_gen, .. }) if *slot_gen == generation
+                (in_publishing, guard.get(&solar_system_id)),
+                (false, Some(SystemLifecycleSlot::Loading { generation: g, .. }))
+                | (true, Some(SystemLifecycleSlot::Publishing { generation: g, .. }))
+                    if *g == generation
             );
             if !slot_matches {
-                let observed_state = match guard.get(&solar_system_id) {
-                    None => SystemLifecycleState::Cold,
-                    Some(SystemLifecycleSlot::Loading { .. }) => SystemLifecycleState::Loading,
-                    Some(SystemLifecycleSlot::Live { .. }) => SystemLifecycleState::Live,
-                    Some(SystemLifecycleSlot::Stopping { .. }) => SystemLifecycleState::Stopping,
-                };
-                self.discarded_stale_completions.fetch_add(1, Ordering::Relaxed);
-                if let Ok(mut telem) = self.lifecycle_telemetry.write() {
-                    telem.record_discard_stale(solar_system_id, generation, observed_state, wake_reason);
-                }
-                self.fighter_persist
-                    .slot_for(solar_system_id)
-                    .retire_if_loading_gen(generation);
+                let observed_state = slot_state_snapshot(guard.get(&solar_system_id));
                 drop(guard);
-                return self.abort_publish_handle(solar_system_id, gate, handle, loading_guard);
+                loading_guard.disarm();
+                let handle = loading_guard
+                    .take_publishing_handle()
+                    .or_else(|| handle_opt.take())
+                    .expect("handle present on stale discard");
+                return self.discard_stale_publish_handle(
+                    solar_system_id, generation, observed_state, wake_reason, gate, handle,
+                );
             }
-            let mut cg = handle.cooldown_persist_gate.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let handle_ref = loading_guard
+                .publishing_handle()
+                .or(handle_opt.as_ref())
+                .expect("handle present before publish");
+            let mut cg = handle_ref.cooldown_persist_gate.inner.lock().unwrap_or_else(|e| e.into_inner());
             let drained = std::mem::take(&mut cg.pending_transitions);
             if !drained.is_empty() {
                 cg.in_flight_loading_transitions.extend(drained.iter().cloned());
                 drop(cg);
                 drop(guard);
-                let tidi = handle.tidi_factor();
-                let eff_hist = handle.cooldown_persist_gate.has_tidi_history() || tidi < 0.999_999;
-                match handle.apply_loading_cooldown_transitions_sync(tidi, eff_hist, drained) {
+                let tidi = handle_ref.tidi_factor();
+                let eff_hist = handle_ref.cooldown_persist_gate.has_tidi_history() || tidi < 0.999_999;
+                match handle_ref.apply_loading_cooldown_transitions_sync(tidi, eff_hist, drained) {
                     Ok((_applied, payload_opt)) => {
                         if let Some(p) = payload_opt { persist_payload_opt = Some(p); }
-                        #[cfg(test)]
-                        self.run_after_loading_apply_hook_for_test(solar_system_id, generation);
+                        if !in_publishing {
+                            #[cfg(test)]
+                            self.run_after_loading_apply_hook_for_test(solar_system_id, generation);
+                        }
                         continue;
                     }
                     Err(_) => {
-                        let (t2, h2) = self.resolve_effective_tidi_mode(solar_system_id, db_read_safe);
-                        if let Ok(mut g) = self.systems.write() {
-                            let _ = self.abort_loading_slot_to_cold_under_locks(&mut g, solar_system_id, generation, &handle.cooldown_persist_gate, t2, h2, "loading_aborted_rollback");
-                        }
-                        self.fighter_persist
-                            .slot_for(solar_system_id)
-                            .retire_if_loading_gen(generation);
-                        return self.abort_publish_handle(solar_system_id, gate, handle, loading_guard);
+                        loading_guard.disarm();
+                        let detail = if in_publishing { "publishing_aborted_rollback" } else { "loading_aborted_rollback" };
+                        let handle = loading_guard
+                            .take_publishing_handle()
+                            .or_else(|| handle_opt.take())
+                            .expect("handle present on cooldown error");
+                        return self.rollback_aborted_loading_or_publishing(
+                            None, solar_system_id, generation, gate, handle, db_read_safe, detail,
+                        );
                     }
                 }
             }
-
-            let telem_ok = self.lifecycle_telemetry.write().map(|mut t| t.record_publish_live(solar_system_id, generation, wake_reason)).unwrap_or(false);
+            if !in_publishing {
+                drop(cg);
+                guard.insert(
+                    solar_system_id,
+                    SystemLifecycleSlot::Publishing { generation, gate: Arc::clone(gate) },
+                );
+                drop(guard);
+                loading_guard.enter_publishing(handle_opt.take().expect("loading handle present"));
+                let h_ref = loading_guard.publishing_handle().expect("publishing handle present");
+                for cb in callbacks_opt.take().unwrap_or_default() {
+                    match cb {
+                        super::lifecycle::StagedPostCommitCallback::Plain(f) => f(),
+                        super::lifecycle::StagedPostCommitCallback::WithHandle(f) => {
+                            ran_handle_post_commit = true;
+                            f(h_ref, self);
+                        }
+                    }
+                }
+                if ran_handle_post_commit {
+                    gate.mark_needs_handle_flush();
+                    let fallback_rt = self.runtime_handle();
+                    self.maybe_flush_handle_post_commit_sync(h_ref, fallback_rt.as_ref());
+                }
+                continue;
+            }
+            let telem_ok = self
+                .lifecycle_telemetry
+                .write()
+                .map(|mut t| t.record_publish_live(solar_system_id, generation, wake_reason))
+                .unwrap_or(false);
             if !telem_ok {
                 drop(cg);
-                let _ = self.abort_loading_slot_to_cold_under_locks(&mut guard, solar_system_id, generation, &handle.cooldown_persist_gate, abort_tidi, abort_hist, "loading_aborted_rollback");
-                self.fighter_persist
-                    .slot_for(solar_system_id)
-                    .retire_if_loading_gen(generation);
+                loading_guard.disarm();
+                let handle = loading_guard.take_publishing_handle().expect("publishing handle present");
+                let res = self.rollback_aborted_loading_or_publishing(
+                    Some(&mut guard), solar_system_id, generation, gate, handle, db_read_safe, "publishing_aborted_rollback",
+                );
                 drop(guard);
-                return self.abort_publish_handle(solar_system_id, gate, handle, loading_guard);
+                return res;
             }
             cg.in_flight_loading_transitions.clear();
-            handle.cooldown_persist_gate.clear_pending_transitions_flag();
+            handle_ref.cooldown_persist_gate.clear_pending_transitions_flag();
             cg.phase = CooldownGatePhase::Live;
-            handle
-                .published_live
-                .store(true, std::sync::atomic::Ordering::Release);
+            handle_ref.published_live.store(true, std::sync::atomic::Ordering::Release);
             drop(cg);
 
-            let handle_arc = Arc::new(handle);
+            let handle_arc = Arc::new(loading_guard.take_publishing_handle().expect("publishing handle present"));
             if let Some(ref db) = self.db {
                 register_db_system_ballpark_arc(db, solar_system_id, &handle_arc);
             }
             self.commit_staged_seed_claims(solar_system_id, staged_claims);
-            self.fighter_persist
-                .slot_for(solar_system_id)
-                .mark_live(generation);
+            self.fighter_persist.slot_for(solar_system_id).mark_live(generation);
             let published_handle = (*handle_arc).clone();
             guard.insert(solar_system_id, SystemLifecycleSlot::Live { generation, handle: handle_arc });
             loading_guard.disarm();
@@ -1744,27 +1889,64 @@ impl SystemRegistry {
 
         if let Some(payload) = persist_payload_opt {
             if !held_lock_ranks().iter().any(|&r| r >= eve_db::lock_rank::RANK_WORLD_INNER) {
-                let _ = handle.persist_cooldown_payload(payload);
+                let _ = published_handle.persist_cooldown_payload(payload);
             }
         }
         gate.resolve(GateResolution::Ready);
-        Ok(handle)
+        Ok((published_handle, ran_handle_post_commit))
     }
 
-    fn abort_publish_handle(
+    fn discard_stale_publish_handle(
         &self,
         solar_system_id: SolarSystemId,
+        generation: u64,
+        observed_state: SystemLifecycleState,
+        wake_reason: &SystemWakeReason,
         gate: &Arc<LifecycleGate>,
         handle: SystemHandle,
-        loading_guard: &mut LoadingSlotGuard<'_>,
-    ) -> Result<SystemHandle, SystemActivationError> {
-        loading_guard.disarm();
+    ) -> Result<(SystemHandle, bool), SystemActivationError> {
+        self.discarded_stale_completions.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut telem) = self.lifecycle_telemetry.write() {
+            telem.record_discard_stale(solar_system_id, generation, observed_state, wake_reason);
+        }
+        self.fighter_persist
+            .slot_for(solar_system_id)
+            .retire_if_loading_gen(generation);
         gate.resolve(GateResolution::Aborted);
         self.shutdown_unregistered_handle(handle);
         Err(SystemActivationError::ConcurrentActivationAborted { solar_system_id })
     }
 
-    /// Atomically removes a matching `Loading` slot and flushes any in-flight + gate-queued
+    #[allow(clippy::too_many_arguments)]
+    fn rollback_aborted_loading_or_publishing(
+        &self,
+        guard_opt: Option<&mut RankedRwLockWriteGuard<'_, HashMap<SolarSystemId, SystemLifecycleSlot>, { RANK_SYSTEM_REGISTRY }>>,
+        solar_system_id: SolarSystemId,
+        generation: u64,
+        gate: &Arc<LifecycleGate>,
+        handle: SystemHandle,
+        db_read_safe: bool,
+        detail: &'static str,
+    ) -> Result<(SystemHandle, bool), SystemActivationError> {
+        let (t2, h2) = self.resolve_effective_tidi_mode(solar_system_id, db_read_safe);
+        if let Some(guard) = guard_opt {
+            let _ = self.abort_loading_slot_to_cold_under_locks(
+                guard, solar_system_id, generation, &handle.cooldown_persist_gate, t2, h2, detail,
+            );
+        } else if let Ok(mut guard) = self.systems.write() {
+            let _ = self.abort_loading_slot_to_cold_under_locks(
+                &mut guard, solar_system_id, generation, &handle.cooldown_persist_gate, t2, h2, detail,
+            );
+        }
+        self.fighter_persist
+            .slot_for(solar_system_id)
+            .retire_if_loading_gen(generation);
+        gate.resolve(GateResolution::Aborted);
+        self.shutdown_unregistered_handle(handle);
+        Err(SystemActivationError::ConcurrentActivationAborted { solar_system_id })
+    }
+
+    /// Atomically removes a matching `Loading` or `Publishing` slot and flushes any in-flight + gate-queued
     /// transitions to SQLite while holding `self.systems` write lock and `persist_gate` (`G1A-R9-P1-01`).
     fn abort_loading_slot_to_cold_under_locks(
         &self,
@@ -1778,7 +1960,9 @@ impl SystemRegistry {
     ) -> bool {
         let matches_gen = matches!(
             guard.get(&solar_system_id),
-            Some(SystemLifecycleSlot::Loading { generation: slot_gen, .. }) if *slot_gen == generation
+            Some(SystemLifecycleSlot::Loading { generation: slot_gen, .. })
+            | Some(SystemLifecycleSlot::Publishing { generation: slot_gen, .. })
+                if *slot_gen == generation
         );
         if !matches_gen {
             return false;
@@ -1868,6 +2052,25 @@ impl SystemRegistry {
             Some(SystemLifecycleSlot::Stopping { gate, .. }) => StopBeginAction::WaitOnStopping {
                 gate: Arc::clone(gate),
             },
+            Some(SystemLifecycleSlot::Publishing { generation, gate }) => {
+                if matches!(gate.current_resolution(), GateResolution::Pending) {
+                    StopBeginAction::WaitPublishingThenRetry {
+                        gate: Arc::clone(gate),
+                    }
+                } else {
+                    let (generation, gate) = (*generation, Arc::clone(gate));
+                    let _ = self.abort_loading_slot_to_cold_under_locks(
+                        &mut guard, solar_system_id, generation, &persist_gate,
+                        tidi, hist, "stop_preempted_aborted_publishing",
+                    );
+                    self.fighter_persist
+                        .slot_for(solar_system_id)
+                        .retire_to_cold(generation);
+                    drop(guard);
+                    gate.resolve(GateResolution::Aborted);
+                    StopBeginAction::PreemptedLoading
+                }
+            }
             Some(SystemLifecycleSlot::Loading { generation, gate }) => {
                 let (generation, gate) = (*generation, Arc::clone(gate));
                 let _ = self.abort_loading_slot_to_cold_under_locks(
@@ -2066,6 +2269,7 @@ impl SystemRegistry {
                 Ok(FighterColdProbe::ColdReady)
             }
             Some(SystemLifecycleSlot::Loading { gate, .. })
+            | Some(SystemLifecycleSlot::Publishing { gate, .. })
             | Some(SystemLifecycleSlot::Stopping { gate, .. })
                 if matches!(gate.current_resolution(), GateResolution::Pending) =>
             {
@@ -2073,7 +2277,8 @@ impl SystemRegistry {
                 drop(sys_guard);
                 Ok(FighterColdProbe::WaitGate(gate))
             }
-            Some(SystemLifecycleSlot::Loading { generation, .. }) => {
+            Some(SystemLifecycleSlot::Loading { generation, .. })
+            | Some(SystemLifecycleSlot::Publishing { generation, .. }) => {
                 let g = *generation;
                 drop(sys_guard);
                 self.fighter_persist

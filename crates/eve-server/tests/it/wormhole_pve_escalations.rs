@@ -190,6 +190,7 @@ fn setup_pilot_session_in_space<'a>(
         .await;
     let mut sess = crate::common::session_for_character(ctx, sess_id, char_id);
     crate::common::assert_it_legal_fixture(ctx, "wormhole_pilot_in_space", &sess, false, 0);
+    eve_server::services::pve_exploration::ensure_system_pve_sites_seeded(ctx, sys_id).await;
     let anoms_rep = boxed_rpc(ctx, &mut sess, "scanSvc", None, "GetCombatAnomalyInstances", &[])
         .await
         .expect("scanSvc.GetCombatAnomalyInstances");

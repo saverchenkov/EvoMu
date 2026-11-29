@@ -87,12 +87,28 @@ fn persist_phased_asteroid_field_core(
     quantity: i64,
     position: (f64, f64, f64),
     now: u64,
-) -> Option<PhasedAsteroidFieldState> {
+) -> Option<(PhasedAsteroidFieldState, CosmicSignatureRecord)> {
     if !is_low_or_null_kspace_sde(sde, solar_system_id) {
         return None;
     }
     let mut state = PhasedAsteroidFieldState::new(signature_id.to_string(), solar_system_id);
     state.asteroid_ids.push(asteroid_id);
+    let sig_record = CosmicSignatureRecord {
+        signature_id: signature_id.to_string(),
+        solar_system_id,
+        sig_group: "Ore".to_string(),
+        type_name: "Phased Asteroid Field".to_string(),
+        position: [position.0, position.1, position.2],
+        signal_strength: 0.25,
+        wormhole_type_id: None,
+        destination_system_id: None,
+        created_unix: now,
+        lifetime_seconds: 14_400,
+        max_mass_kg: 0.0,
+        remaining_mass_kg: 0.0,
+        max_jump_mass_kg: 0.0,
+        collapsed: false,
+    };
     db.with_mut_snapshot(|snap| {
         let mut fields = load_phased_fields(snap);
         if fields.is_empty() {
@@ -102,22 +118,7 @@ fn persist_phased_asteroid_field_core(
         persist_phased_fields(snap, &fields);
         let sigs = snap.cosmic_signatures.entry(solar_system_id).or_default();
         sigs.retain(|s| s.signature_id != signature_id);
-        sigs.push(CosmicSignatureRecord {
-            signature_id: signature_id.to_string(),
-            solar_system_id,
-            sig_group: "Ore".to_string(),
-            type_name: "Phased Asteroid Field".to_string(),
-            position: [position.0, position.1, position.2],
-            signal_strength: 0.25,
-            wormhole_type_id: None,
-            destination_system_id: None,
-            created_unix: now,
-            lifetime_seconds: 14_400,
-            max_mass_kg: 0.0,
-            remaining_mass_kg: 0.0,
-            max_jump_mass_kg: 0.0,
-            collapsed: false,
-        });
+        sigs.push(sig_record.clone());
         snap.asteroids.insert(
             asteroid_id,
             AsteroidRecord {
@@ -132,7 +133,7 @@ fn persist_phased_asteroid_field_core(
             },
         );
     });
-    Some(state)
+    Some((state, sig_record))
 }
 
 /// Spawns a Phased Asteroid Field in a low-sec or null-sec `solar_system_id` as a probeable
@@ -156,9 +157,10 @@ pub fn spawn_phased_asteroid_field(
         position,
         ctx.now_unix_secs(),
     )
+    .map(|(state, _)| state)
 }
 
-fn build_phased_asteroid_ball_and_state(
+pub(crate) fn build_phased_asteroid_ball_and_state(
     sde: &SdeRegistry,
     ast_id: i64,
     pos: (f64, f64, f64),
@@ -194,13 +196,13 @@ fn build_phased_asteroid_ball_and_state(
     )
 }
 
-fn reserve_maybe_phased_asteroid_field(
+pub(crate) fn reserve_maybe_phased_asteroid_field_with_sig(
     sde: &SdeRegistry,
     db: &eve_db::WorldRepository,
     mechanic_rng: &crate::rng::MechanicRng,
     solar_system_id: u32,
     now: u64,
-) -> Option<(PhasedAsteroidFieldState, i64, (f64, f64, f64))> {
+) -> Option<(PhasedAsteroidFieldState, i64, (f64, f64, f64), CosmicSignatureRecord)> {
     if !is_low_or_null_kspace_sde(sde, solar_system_id) {
         return None;
     }
@@ -225,7 +227,7 @@ fn reserve_maybe_phased_asteroid_field(
     let angle = f64::from(solar_system_id % 360).to_radians();
     let dist = 220_000.0 + f64::from(solar_system_id % 50) * 1_000.0;
     let pos = (dist * angle.cos(), 15_000.0, dist * angle.sin());
-    let state = persist_phased_asteroid_field_core(
+    let (state, sig) = persist_phased_asteroid_field_core(
         sde,
         db,
         solar_system_id,
@@ -235,7 +237,18 @@ fn reserve_maybe_phased_asteroid_field(
         pos,
         now,
     )?;
-    Some((state, ast_id, pos))
+    Some((state, ast_id, pos, sig))
+}
+
+pub(crate) fn reserve_maybe_phased_asteroid_field(
+    sde: &SdeRegistry,
+    db: &eve_db::WorldRepository,
+    mechanic_rng: &crate::rng::MechanicRng,
+    solar_system_id: u32,
+    now: u64,
+) -> Option<(PhasedAsteroidFieldState, i64, (f64, f64, f64))> {
+    reserve_maybe_phased_asteroid_field_with_sig(sde, db, mechanic_rng, solar_system_id, now)
+        .map(|(state, ast_id, pos, _)| (state, ast_id, pos))
 }
 
 /// Live spawner hook called when a low-sec or null-sec K-space system is seeded.

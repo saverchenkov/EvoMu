@@ -296,6 +296,7 @@ fn content_provider_trait_defaults_registration_order_and_duplicate_rejection() 
         staged_special_site_balls: std::collections::HashSet::new(),
         staged_wh_ore_anomalies: std::collections::HashSet::new(),
         staged_post_unlock_ops: &mut seed_post_unlock_ops,
+        staged_post_commit_callbacks: Vec::new(),
     };
     assert_eq!(snapshot[0].seed(&mut seed_ctx), Ok(()));
     assert_eq!(*calls.lock().unwrap(), vec!["alpha"]);

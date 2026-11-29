@@ -2606,6 +2606,25 @@ impl SystemRegistry {
         self
     }
 
+    pub(crate) fn pending_notifications_opt(
+        &self,
+    ) -> Option<&Arc<RankedRwLock<HashMap<i64, Vec<crate::router::PendingMachoNotification>>, RANK_LEAF>>> {
+        self.pending_notifications_opt.as_ref()
+    }
+
+    pub(crate) fn notify_tx_opt(
+        &self,
+    ) -> Option<&broadcast::Sender<(i64, crate::router::PendingMachoNotification)>> {
+        self.notify_tx_opt.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_force_publish_wouldblock_for_test(&self) {
+        self.lifecycle_test_hooks
+            .force_publish_wouldblock
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     pub fn persisted_system_sim_time_s(&self, sys_id: SolarSystemId) -> f64 {
         let live_s = self
             .get_handle(sys_id)
@@ -3283,7 +3302,7 @@ impl SystemRegistry {
                 celestials::record_spawned_ball_checkpoint_baseline(&mut initial_actor_state, &initial_ballpark, bid);
             }
         }
-        let staged_claims = {
+        let (staged_claims, staged_post_commit_callbacks) = {
             let mut seed_ctx = SystemContentSeedContext {
                 solar_system_id,
                 wake_reason,
@@ -3301,12 +3320,16 @@ impl SystemRegistry {
                 staged_special_site_balls: std::collections::HashSet::new(),
                 staged_wh_ore_anomalies: std::collections::HashSet::new(),
                 staged_post_unlock_ops: &mut initial_post_unlock_ops,
+                staged_post_commit_callbacks: Vec::new(),
             };
             self.content_providers.seed_all(&mut seed_ctx)?;
-            lifecycle_sm::StagedSeedClaims {
-                special_site_balls: seed_ctx.staged_special_site_balls,
-                wh_ore_anomalies: seed_ctx.staged_wh_ore_anomalies,
-            }
+            (
+                lifecycle_sm::StagedSeedClaims {
+                    special_site_balls: seed_ctx.staged_special_site_balls,
+                    wh_ore_anomalies: seed_ctx.staged_wh_ore_anomalies,
+                },
+                seed_ctx.staged_post_commit_callbacks,
+            )
         };
         sync_ball_positions(&initial_ballpark, &ball_positions, &scrambled_balls);
         celestials::update_system_hibernation_flag(&initial_actor_state, &initial_ballpark, 0);
@@ -3346,6 +3369,7 @@ impl SystemRegistry {
             fighters_dirty_stamp,
             initial_post_unlock_ops,
             staged_claims,
+            staged_post_commit_callbacks,
         })
     }
 
@@ -3362,6 +3386,7 @@ impl SystemRegistry {
             ballpark, actor_state,
             fighters_needs_sqlite_hydration, fighters_dirty_stamp,
             initial_post_unlock_ops, staged_claims: _,
+            staged_post_commit_callbacks: _,
         } = prepared;
         let (ct_driver, actor_rt_handle, ct_sentinel) = match rt_handle.runtime_flavor() {
             tokio::runtime::RuntimeFlavor::CurrentThread => {

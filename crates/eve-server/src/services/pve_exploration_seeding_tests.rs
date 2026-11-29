@@ -130,6 +130,9 @@ async fn test_ensure_system_pve_sites_seeded_highsec_lowsec_nullsec_and_wh() {
 
     let test_systems: Vec<SolarSystemId> = vec![30_000_142, lowsec_sys, nullsec_sys, 31_000_005];
     for sys in &test_systems {
+        if *sys == 31_000_005 {
+            let _ = ctx.systems.get_or_spawn(*sys);
+        }
         ensure_system_pve_sites_seeded(&ctx, *sys).await;
         // Calling a second time is idempotent
         ensure_system_pve_sites_seeded(&ctx, *sys).await;
@@ -204,7 +207,12 @@ async fn signal_tracker_register_seeds_offgrid_anoms_warp_works_and_cleared_site
     };
     let kw = std::collections::HashMap::new();
 
-    // SignalTrackerRegister triggers seeding for the active system (#730)
+    // Active subscriber + content maintenance tick seeds the live system cleanly without lazy RPC seeding.
+    let _tick_rx = sys_handle.event_tx.subscribe();
+    ctx.systems
+        .run_content_maintenance_for_active_systems(ctx.now_unix())
+        .expect("run content maintenance");
+
     let _ = crate::services::fleet_social::handle(
         &ctx,
         &mut sess,
@@ -519,9 +527,220 @@ async fn seeding_preserves_expeditions_emits_tracker_deltas_and_handles_special_
         .copied()
         .find(|&sid| (31_000_000..32_000_000).contains(&sid) && sid >= 31_002_600)
     {
+        let _ = ctx.systems.get_or_spawn(c14_sys);
         ensure_system_pve_sites_seeded(&ctx, c14_sys).await;
         with_pve_exploration_reg(&ctx, |reg| {
             assert!(reg.seeded_systems.get(&c14_sys).copied().unwrap_or(false));
         });
     }
+}
+
+fn setup_live_pilot_repo_sys(
+    sde: &Arc<SdeRegistry>,
+    t0: u64,
+    conn_id: u64,
+    sys_id: SolarSystemId,
+    char_id: i64,
+    ship_id: i64,
+) -> (Arc<WorldRepository>, ServerContext) {
+    let db = Arc::new(WorldRepository::with_demo_seed());
+    db.set_clock(Arc::new(VirtualServerClock::with_fixed_base(t0)));
+    db.acquire_online_lock(1, conn_id, Some(char_id), true, t0).expect("online lock");
+    let ctx = ServerContext::with_sde_and_repository(Arc::clone(sde), Arc::clone(&db));
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(c) = snap.characters.get_mut(&char_id) {
+            (c.solar_system_id, c.station_id, c.structure_id, c.active_ship_id) =
+                (sys_id, None, None, ship_id);
+        }
+        snap.cosmic_anomalies.remove(&sys_id);
+        snap.cosmic_signatures.remove(&sys_id);
+    });
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    sys_handle.try_spawn_ball_with_meta(
+        Ball {
+            id: ship_id,
+            type_id: 587,
+            position: DVec3::ZERO,
+            velocity: DVec3::ZERO,
+            max_velocity: 350.0,
+            inertia: 2.0,
+            mass: 1_100_000.0,
+            radius: 40.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Stop,
+        },
+        ctx.build_ship_combat_state(char_id, ship_id, 587),
+        ctx.build_ship_slim_meta(char_id, 587),
+    );
+    (db, ctx)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signal_tracker_register_before_tick_receives_live_anomaly_and_signature_deltas() {
+    let sde = shared_sde();
+    let (t0, kw) = (1_776_210_000_u64, std::collections::HashMap::new());
+    let (char_id, ship_id) = (90_000_001_i64, 100_000_001_i64);
+
+    for sys_id in [30_000_142_u32, 31_002_538_u32] {
+        let (_db, ctx) = setup_live_pilot_repo_sys(&sde, t0, 702, sys_id, char_id, ship_id);
+        let mut sess = eve_machonet::SessionState {
+            user_id: Some(1),
+            character_id: Some(char_id),
+            solar_system_id: Some(sys_id),
+            ship_id: Some(ship_id),
+            ..Default::default()
+        };
+        let _ = crate::services::fleet_social::handle(&ctx, &mut sess, "scanMgr", "SignalTrackerRegister", &[], &kw)
+            .await.unwrap().expect("SignalTrackerRegister");
+        let _ = ctx.drain_notifications_for_char(char_id);
+        ctx.systems.run_content_maintenance_for_active_systems(t0 + 1).expect("tick maintenance");
+
+        let notifs = ctx.drain_notifications_for_char(char_id);
+        assert!(notifs.iter().any(|n| n.event == "OnSignalTrackerAnomalyUpdate"), "missing anomaly delta in {sys_id}");
+        assert!(notifs.iter().any(|n| n.event == "OnSignalTrackerSignatureUpdate"), "missing signature delta in {sys_id}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_sync_seeding_serializes_per_system_without_duplicates() {
+    let (sde, t0, sys_id) = (shared_sde(), 1_776_220_000_u64, 30_000_142_u32);
+    let (_db, ctx) = setup_live_pilot_repo_sys(&sde, t0, 703, sys_id, 90_000_001, 100_000_001);
+
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                barrier.wait();
+                ctx.systems.run_content_maintenance_for_active_systems(t0 + 2).expect("concurrent sync maintenance");
+            });
+        }
+    });
+
+    with_pve_exploration_reg(&ctx, |reg| {
+        assert_eq!(reg.seeded_systems.get(&sys_id).copied(), Some(true));
+        let sites = &reg.sites_by_system[&sys_id];
+        let mut unique_ids = std::collections::HashSet::new();
+        for s in sites {
+            assert!(unique_ids.insert(s.site_id.clone()), "duplicate site_id {}", s.site_id);
+        }
+        assert_eq!(sites.iter().filter(|s| s.site_category == "Deadspace").count(), 1);
+    });
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(
+            snap.dungeon_runtime.instances.values().filter(|i| i.solar_system_id == sys_id).count(),
+            1,
+            "concurrent sync seeding must create exactly one DSG DungeonRuntimeInstance"
+        );
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_rehydration_syncs_combat_runtime_persists_dsg_and_rebuilds_ai_entities() {
+    let (sde, t0, sys_id) = (shared_sde(), 1_776_230_000_u64, 30_000_142_u32);
+    let (db, dsg_npc_ids, fallback_k_npc_id, fallback_wh_npc_id) = {
+        let (db, ctx1) = setup_live_pilot_repo_sys(&sde, t0, 704, sys_id, 90_000_001, 100_000_001);
+        ctx1.systems.run_content_maintenance_for_active_systems(t0 + 2).expect("seed exploration & DSG dungeon");
+
+        let dsg_npcs: Vec<i64> = ctx1.db.with_snapshot(|snap| {
+            snap.dungeon_runtime.instances.values()
+                .filter(|i| i.solar_system_id == sys_id)
+                .flat_map(|i| i.rooms.iter())
+                .flat_map(|r| r.npc_groups.iter())
+                .flat_map(|g| g.npc_ball_ids.iter().copied())
+                .collect()
+        });
+        assert!(!dsg_npcs.is_empty(), "DSG must persist NPC ball IDs");
+        crate::services::combat_crimewatch::with_combat_runtime_with_locks(
+            ctx1.db.as_ref(),
+            ctx1.combat_ephemeral.as_ref(),
+            |rt| {
+                for &bid in &dsg_npcs {
+                    assert!(rt.npc_entities.contains_key(&bid), "DSG NPC {bid} must register in combat runtime");
+                }
+            },
+        );
+        let (fb_k, fb_wh) = (889_100_001_i64, 889_100_002_i64);
+        with_pve_exploration_reg(&ctx1, |reg| {
+            let sites = reg.sites_by_system.entry(sys_id).or_default();
+            sites.push(PveSiteInstance {
+                site_id: "REHYDRATE-FB-K".into(), solar_system_id: sys_id, site_category: "Combat".into(),
+                position: [12_000_000.0, 0.0, 0.0], current_wave: 1, active_npc_ball_ids: vec![fb_k],
+                npc_guards_spawned: true, created_unix: t0, lifetime_seconds: 86_400, ..Default::default()
+            });
+            sites.push(PveSiteInstance {
+                site_id: "REHYDRATE-FB-WH".into(), solar_system_id: sys_id, site_category: "WormholeCombat".into(),
+                wormhole_class: Some(3), position: [-12_000_000.0, 0.0, 0.0], current_wave: 1,
+                active_npc_ball_ids: vec![fb_wh], npc_guards_spawned: true, created_unix: t0,
+                lifetime_seconds: 86_400, ..Default::default()
+            });
+        });
+        assert!(ctx1.systems.stop_system(sys_id).await);
+        (db, dsg_npcs, fb_k, fb_wh)
+    };
+
+    // Restart sharing persisted WorldRepository: DSG NPCs hydrate from DB; fallback WH NPC stays absent until wake.
+    let ctx2 = ServerContext::with_sde_and_repository(sde, Arc::clone(&db));
+    {
+        let rt = ctx2.combat_ephemeral.read().unwrap();
+        for &bid in &dsg_npc_ids {
+            assert!(rt.npc_entities.contains_key(&bid), "persisted DSG NPC {bid} must survive restart");
+        }
+        assert!(!rt.npc_entities.contains_key(&fallback_k_npc_id) && !rt.npc_entities.contains_key(&fallback_wh_npc_id));
+    }
+
+    ctx2.systems.arm_force_publish_wouldblock_for_test();
+    assert!(
+        ctx2.systems.wake_for_session_arrival_async(sys_id, crate::system_actor::SessionArrivalWakeReason::Jump).await.is_err(),
+        "aborted wake must return Err"
+    );
+    assert!(!ctx2.combat_ephemeral.read().unwrap().npc_entities.contains_key(&fallback_wh_npc_id));
+
+    let (e_restart, c_restart) = (ctx2.db.state_epoch(), ctx2.db.tx_commit_count());
+    let rehydrated = ctx2.systems
+        .wake_for_session_arrival_async(sys_id, crate::system_actor::SessionArrivalWakeReason::Jump)
+        .await.expect("restart rehydration wake");
+    assert_eq!((ctx2.db.state_epoch(), ctx2.db.tx_commit_count()), (e_restart, c_restart), "rehydrate must perform 0 DB writes");
+    {
+        let rt = ctx2.combat_ephemeral.read().unwrap();
+        assert!(rt.is_synced_with_db(ctx2.db.combat_state_epoch(), ctx2.db.combat_runtime_epoch()));
+        for &bid in &dsg_npc_ids {
+            assert!(rt.npc_entities.contains_key(&bid) && rehydrated.view().balls.contains_key(&bid));
+        }
+        assert!(!rt.npc_entities.contains_key(&fallback_k_npc_id), "non-WH fallback spawns passive ball without AI");
+        assert!(rt.npc_entities.contains_key(&fallback_wh_npc_id));
+    }
+    assert!(rehydrated.view().balls.contains_key(&fallback_k_npc_id));
+    assert!(rehydrated.view().balls.contains_key(&fallback_wh_npc_id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bf06_unified_claim_serializes_async_and_sync_seeders_and_live_reentrant_wh() {
+    let ctx = ServerContext::with_sde_and_repository(shared_sde(), Arc::new(WorldRepository::new_empty()));
+    let (sys_a, sys_b): (SolarSystemId, SolarSystemId) = (30_000_142, 30_000_144);
+
+    let guard_a = try_claim_exploration_seed(&ctx.db, sys_a).expect("initial sync claim");
+    assert!(try_claim_exploration_seed(&ctx.db, sys_a).is_none());
+    let guard_b = try_claim_exploration_seed(&ctx.db, sys_b).expect("distinct system claim");
+    drop(guard_b);
+
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let db_cl = Arc::clone(&ctx.db);
+    let waiter = tokio::spawn(async move {
+        let _async_guard = acquire_exploration_seed_async(&db_cl, sys_a).await;
+        let _ = tx.send(());
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    assert!(rx.try_recv().is_err(), "async waiter must stay blocked while sync claim held");
+    drop(guard_a);
+    tokio::time::timeout(std::time::Duration::from_secs(2), rx).await.expect("wakes").expect("tx");
+    waiter.await.expect("waiter task join");
+
+    let shat_sys = ctx.sde.solar_systems.keys().copied().find(|&sid| {
+        let (cls, _, shat, _) = crate::services::wormhole_lifecycle_ops::system_wormhole_profile_sde(&ctx.sde, sid);
+        (1..=6).contains(&cls) && shat
+    }).unwrap_or(31_002_510);
+    let _ = ctx.systems.get_or_spawn(shat_sys);
+    tokio::time::timeout(std::time::Duration::from_secs(5), ensure_system_pve_sites_seeded(&ctx, shat_sys))
+        .await.expect("must not self-deadlock on special WH");
+    with_pve_exploration_reg(&ctx, |reg| assert_eq!(reg.seeded_systems.get(&shat_sys), Some(&true)));
 }

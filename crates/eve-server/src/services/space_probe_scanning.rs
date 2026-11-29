@@ -227,7 +227,10 @@ fn read_system_signatures_and_anomalies_ready(
     ctx.db.with_snapshot(|snap| {
         let sigs = snap.cosmic_signatures.get(&sys_id)?;
         let has_native_sigs = sigs.iter().any(|s| {
-            !s.signature_id.starts_with("K162-") && !s.signature_id.starts_with("DNG-")
+            !crate::services::space_destiny::space_docking_cloaking::is_non_scan_mgr_signature(
+                &s.signature_id,
+                sys_id,
+            )
         });
         if !has_native_sigs {
             return None;

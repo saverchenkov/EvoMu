@@ -184,6 +184,7 @@ async fn test_small_ship_standard_shattered_drifter_and_thera_systems() {
     assert!(c13_shattered);
     assert_eq!(c13_eff, "Wolf-Rayet", "C13 systems apply C6 Wolf-Rayet effects");
 
+    let _ = ctx.systems.get_or_spawn(c13_sys);
     let _ = ensure_system_signatures_and_anomalies(&ctx, c13_sys).await;
     let _ = ensure_system_pve_sites_seeded(&ctx, c13_sys).await;
     let c13_wh = ctx
@@ -210,6 +211,7 @@ async fn test_small_ship_standard_shattered_drifter_and_thera_systems() {
     let normal_c2 = 31_000_500_u32;
     let (normal_c2_cls, _, normal_c2_shattered, _) = system_wormhole_profile_sde(&ctx.sde, normal_c2);
     assert!((1..=3).contains(&normal_c2_cls) && !normal_c2_shattered);
+    let _ = ctx.systems.get_or_spawn(normal_c2);
     let _ = ensure_system_signatures_and_anomalies(&ctx, normal_c2).await;
     let _ = ensure_system_pve_sites_seeded(&ctx, normal_c2).await;
     let normal_site_count = with_pve_exploration_reg(&ctx, |reg| {
@@ -356,7 +358,10 @@ async fn test_small_ship_standard_shattered_drifter_and_thera_systems() {
     assert_eq!(shat_statics.len(), 3, "Standard shattered C4 must have 2 C4 W-space statics + 1 K-space static");
     assert_eq!(shat_statics[2].1, "D845", "C4 shattered system uses C3-type K-space static D845");
 
-    // Seed sites via live scanSvc.GetCombatAnomalyInstances RPC
+    // Seed sites via tick-based content maintenance then read via scanSvc.GetCombatAnomalyInstances
+    let _ = ctx
+        .systems
+        .run_content_maintenance_for_active_systems(ctx.now_unix());
     let _ = ctx
         .dispatch_rpc(&mut sess, "scanSvc", None, "GetCombatAnomalyInstances", &[], &kw, None)
         .await
@@ -395,6 +400,7 @@ async fn test_small_ship_standard_shattered_drifter_and_thera_systems() {
     assert_eq!(ice_types_found, 8, "Shattered Ice Field must contain all 8 ice types");
 
     let normal_wh = 31_001_500_u32;
+    let _ = ctx.systems.get_or_spawn(normal_wh);
     let _ = ensure_system_pve_sites_seeded(&ctx, normal_wh).await;
     let normal_wh_ice = ctx.db.with_snapshot(|snap| {
         snap.asteroids
@@ -869,6 +875,9 @@ async fn test_plan_so5_exploration_anomalies_probes_dscan_and_dungeons() {
         1_000_000.0,
     )
     .await;
+    let _ = ctx
+        .systems
+        .run_content_maintenance_for_active_systems(ctx.now_unix());
     let anomalies = ctx
         .dispatch_rpc(
             &mut authed,

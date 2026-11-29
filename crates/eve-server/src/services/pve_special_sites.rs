@@ -287,7 +287,6 @@ pub(crate) fn spec_now_sec(reg: &PveSpecialSitesRegistry) -> u64 {
 }
 
 pub fn advance_pve_special_clock(ctx: &ServerContext, delta_sec: u64) {
-    ensure_special_sites_initialized(ctx);
     let band_changes: Vec<(SolarSystemId, f64, u8, u64)> = with_pve_special_reg(ctx, |reg| {
         if reg.sim_clock_sec == 0 {
             reg.sim_clock_sec = 1_775_000_000;
@@ -459,7 +458,7 @@ pub fn ensure_triglavian_sites_for_system(reg: &mut PveSpecialSitesRegistry, sys
     reg.triglavian_sites.insert(sys_id, sites);
 }
 
-fn populate_special_sites_static_system_lists(reg: &mut PveSpecialSitesRegistry) {
+pub(crate) fn populate_special_sites_static_system_lists(reg: &mut PveSpecialSitesRegistry) {
     if reg.edencom_fortress_systems.is_empty() {
         reg.edencom_fortress_systems = edencom_fortress_systems();
     }
@@ -829,6 +828,7 @@ pub(crate) fn deposit_loot_into_ship_or_container_in_snapshot(
 
 #[cfg(any(test, feature = "testkit"))]
 pub async fn ensure_special_sites_spawned(ctx: &ServerContext) {
+    crate::router::startup_seeds::initialize_special_sites_fixture(ctx, None);
     if let Err(err) = ensure_special_sites_spawned_for_systems(ctx, None, true).await {
         tracing::warn!(error = %err.message, code = %err.code, "Failed spawning special sites");
     }
@@ -841,6 +841,7 @@ pub async fn ensure_special_sites_spawned_for_system(
     ctx: &ServerContext,
     sys_id: SolarSystemId,
 ) {
+    crate::router::startup_seeds::initialize_special_sites_fixture(ctx, Some(sys_id));
     if let Err(err) = ensure_special_sites_spawned_for_systems(ctx, Some(sys_id), true).await {
         tracing::warn!(system_id = sys_id, error = %err.message, code = %err.code, "Failed spawning special sites for system");
     }
@@ -935,15 +936,6 @@ async fn ensure_special_sites_spawned_for_systems(
                 return Ok(());
             }
         }
-    }
-    ensure_special_sites_initialized(ctx);
-    if let Some(sys_id) = filter_sys {
-        with_pve_special_reg(ctx, |reg| {
-            crate::services::pve_homefront_sites::ensure_homefront_sites_for_system_locked(
-                ctx, reg, sys_id,
-            );
-            persist_triglavian_sites_for_system_sde(&ctx.sde, reg, sys_id);
-        });
     }
     let want_sys = |sid: SolarSystemId| filter_sys.is_none_or(|target| target == sid);
     let (general_to_spawn, hf_to_spawn, trig_to_spawn) = read_pve_special_reg(ctx, |reg| {
@@ -1051,7 +1043,6 @@ pub async fn on_warp_to_homefront_site(
     solar_system_id: SolarSystemId,
     instance_id: i64,
 ) {
-    ensure_special_sites_initialized(ctx);
     crate::services::pve_homefront_sites::ensure_homefront_outer_entries_sync(
         ctx,
         Some(solar_system_id),

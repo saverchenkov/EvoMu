@@ -275,6 +275,7 @@ async fn ensure_seeded_covers_all_factions_special_wh_unknown_sys_and_preexistin
         .find(|s| matches!(wormhole_class_for_system(s.solar_system_id), Some(13..=18)))
         .map(|s| s.solar_system_id)
     {
+        let _ = ctx.systems.get_or_spawn(special_wh);
         ensure_system_pve_sites_seeded(&ctx, special_wh).await;
         with_pve_exploration_reg(&ctx, |reg| {
             assert!(reg.seeded_systems.get(&special_wh).copied().unwrap_or(false));
@@ -297,39 +298,49 @@ fn system_seeding_lock_isolated_per_repository_and_freed_on_drop() {
     });
     let sys_id: SolarSystemId = 30_000_142;
 
-    let left_lock = system_seeding_lock(pair.left(), sys_id);
-    let right_lock = system_seeding_lock(pair.right(), sys_id);
-    assert!(!Arc::ptr_eq(&left_lock, &right_lock));
+    let left_slot = pair
+        .left()
+        .db
+        .get_or_init_transient_runtime_slot(
+            EXPLORATION_SEED_INFLIGHT_SLOT_KEY,
+            ExplorationSeedInflightSlot::new,
+        );
+    let right_slot = pair
+        .right()
+        .db
+        .get_or_init_transient_runtime_slot(
+            EXPLORATION_SEED_INFLIGHT_SLOT_KEY,
+            ExplorationSeedInflightSlot::new,
+        );
+    assert!(!Arc::ptr_eq(&left_slot, &right_slot));
 
-    let left_guard = left_lock.try_lock().expect("left seeding lock unlocked");
+    let left_guard = try_claim_exploration_seed(&pair.left().db, sys_id)
+        .expect("left seeding claim unlocked");
     assert!(
-        left_lock.try_lock().is_err(),
-        "same repo + solar system lock must serialize callers"
+        try_claim_exploration_seed(&pair.left().db, sys_id).is_none(),
+        "same repo + solar system claim must serialize callers"
     );
-    assert!(Arc::ptr_eq(
-        &system_seeding_lock(pair.left(), sys_id),
-        &left_lock
-    ));
-    let right_guard = right_lock
-        .try_lock()
-        .expect("left seeding lock must not block independent repository");
+    let right_guard = try_claim_exploration_seed(&pair.right().db, sys_id)
+        .expect("left seeding claim must not block independent repository");
 
     drop(left_guard);
     drop(right_guard);
-    drop(left_lock);
-    drop(right_lock);
+    drop(left_slot);
+    drop(right_slot);
 
     let weak_slot = pair
         .left()
         .db
-        .get_transient_runtime_slot::<SystemSeedingLocksSlot>(SYSTEM_SEEDING_LOCKS_SLOT_KEY)
+        .get_transient_runtime_slot::<ExplorationSeedInflightSlot>(
+            EXPLORATION_SEED_INFLIGHT_SLOT_KEY,
+        )
         .flatten()
         .map(|slot| Arc::downgrade(&slot))
-        .expect("SystemSeedingLocksSlot initialized");
+        .expect("ExplorationSeedInflightSlot initialized");
     assert!(weak_slot.upgrade().is_some());
     drop(pair);
     assert!(
         weak_slot.upgrade().is_none(),
-        "dropping WorldRepository must free SystemSeedingLocksSlot"
+        "dropping WorldRepository must free ExplorationSeedInflightSlot"
     );
 }

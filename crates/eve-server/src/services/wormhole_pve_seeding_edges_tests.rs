@@ -94,6 +94,7 @@ async fn sleeper_sentry_helpers_cooldowns_loot_drop_and_special_wh_seeding() {
             assert!(ctx.db.with_snapshot(|s| s.cosmic_anomalies.get(&sid).is_none()));
             tested_drifter = true;
         } else if cls == 13 && !tested_c13 {
+            let _ = ctx.systems.get_or_spawn(sid);
             assert!(seed_special_wormhole_pve_sites(&ctx, sid).await);
             assert!(ctx.db.with_snapshot(|s| {
                 s.cosmic_signatures.get(&sid).is_some_and(|l| l.len() == 4)
@@ -101,6 +102,7 @@ async fn sleeper_sentry_helpers_cooldowns_loot_drop_and_special_wh_seeding() {
             }));
             tested_c13 = true;
         } else if (1..=6).contains(&cls) && is_shattered && !tested_shattered_classes.contains(&cls) {
+            let _ = ctx.systems.get_or_spawn(sid);
             assert!(seed_special_wormhole_pve_sites(&ctx, sid).await);
             // Re-seeding is idempotent wrt cosmic_anomalies/cosmic_signatures deduplication
             assert!(seed_special_wormhole_pve_sites(&ctx, sid).await);

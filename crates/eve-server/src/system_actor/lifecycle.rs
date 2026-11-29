@@ -162,6 +162,11 @@ impl fmt::Display for SystemActivationError {
 impl std::error::Error for SystemActivationError {}
 
 /// Context passed to [`SystemContentProvider::seed`] during the `Cold -> Loading -> Live`
+pub(in crate::system_actor) enum StagedPostCommitCallback {
+    Plain(Box<dyn FnOnce() + Send>),
+    WithHandle(Box<dyn FnOnce(&super::SystemHandle, &super::SystemRegistry) + Send>),
+}
+
 /// activation pipeline after static celestials/gates and persisted space objects have been populated.
 pub struct SystemContentSeedContext<'a> {
     pub solar_system_id: SolarSystemId,
@@ -179,6 +184,7 @@ pub struct SystemContentSeedContext<'a> {
     pub(in crate::system_actor) staged_special_site_balls: HashSet<i64>,
     pub(in crate::system_actor) staged_wh_ore_anomalies: HashSet<String>,
     pub(in crate::system_actor) staged_post_unlock_ops: &'a mut super::post_unlock::PostUnlockOps,
+    pub(in crate::system_actor) staged_post_commit_callbacks: Vec<StagedPostCommitCallback>,
 }
 
 /// Context passed to [`SystemContentProvider::tick`] and [`SystemContentProvider::expire`]
@@ -513,6 +519,27 @@ impl SystemContentSeedContext<'_> {
             return false;
         }
         self.staged_wh_ore_anomalies.insert(anomaly_id.to_string())
+    }
+
+    /// Defers a closure until after `Loading -> Live` activation commits (`BF-05`).
+    ///
+    /// Dropped without executing if activation aborts or rolls back prior to publishing live.
+    pub(crate) fn stage_post_commit<F>(&mut self, cb: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.staged_post_commit_callbacks
+            .push(StagedPostCommitCallback::Plain(Box::new(cb)));
+    }
+
+    /// Defers a closure taking the newly published [`super::SystemHandle`] and
+    /// [`super::SystemRegistry`] until after `Loading -> Live` commits (`BF-05`).
+    pub(crate) fn stage_post_commit_with_handle<F>(&mut self, cb: F)
+    where
+        F: FnOnce(&super::SystemHandle, &super::SystemRegistry) + Send + 'static,
+    {
+        self.staged_post_commit_callbacks
+            .push(StagedPostCommitCallback::WithHandle(Box::new(cb)));
     }
 
     /// Inserts or replaces a non-combat ball directly inside the activating `Ballpark` (`#1542`).

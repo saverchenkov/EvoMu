@@ -347,7 +347,7 @@ pub(in crate::system_actor) fn sync_asteroid_quantity_in_ctx(
 fn finish_spawn_ball_accounting(ctx: &mut BallOpsCtx<'_>, ball_id: BallId) {
     ctx.sync_positions();
     protection::sync_ball_protection_in_actor(ctx.ballpark, ctx.actor_st, ball_id);
-    let dyn_count = ctx.ballpark.balls.keys().filter(|&&bid| !ctx.ballpark.is_static_ball(bid)).count();
+    let dyn_count = ctx.ballpark.balls.keys().filter(|&&bid| ctx.ballpark.is_hibernation_blocking_ball(bid)).count();
     ctx.actor_st.dynamic_ball_count.store(dyn_count, Ordering::Relaxed);
     if dyn_count > 0 {
         ctx.actor_st.hibernated.store(false, Ordering::Relaxed);
@@ -406,16 +406,67 @@ pub(in crate::system_actor) fn update_combat_state_in_ctx(
     ball_id: BallId,
     recompute_attrs: bool,
     mutator: Box<dyn FnOnce(&mut CombatState) + Send>,
+    event_rx_count: usize,
 ) -> bool {
-    let Some(cs) = ctx.ballpark.combat_states.get_mut(&ball_id) else {
-        return false;
+    let (prev_scram, prev_core, updated_scram, updated_core) = {
+        let Some(cs) = ctx.ballpark.combat_states.get_mut(&ball_id) else {
+            return false;
+        };
+        let prev_scram = cs.warp_scramble_strength;
+        let prev_core = cs.warp_core_strength;
+        mutator(cs);
+        (prev_scram, prev_core, cs.warp_scramble_strength, cs.warp_core_strength)
     };
-    mutator(cs);
+    if updated_scram != prev_scram || updated_core != prev_core {
+        let (active_scram_delta, active_core_delta) = ctx
+            .ballpark
+            .combat_states
+            .get(&ball_id)
+            .map(|cs| {
+                cycles_tackle::active_tackle_and_core_deltas(
+                    ball_id,
+                    cs,
+                    &ctx.actor_st.active_module_cycles,
+                )
+            })
+            .unwrap_or((0, 0));
+        if updated_scram != prev_scram {
+            let base = ctx
+                .actor_st
+                .base_scramble_strengths
+                .entry(ball_id)
+                .or_insert_with(|| (prev_scram - active_scram_delta).max(0));
+            *base = (*base + (updated_scram - prev_scram)).max(0);
+            if let Some(entry) = ctx
+                .last_active_totals
+                .as_deref_mut()
+                .and_then(|totals| totals.get_mut(&ball_id))
+            {
+                entry.0 = None;
+            }
+        }
+        if updated_core != prev_core {
+            let base = ctx
+                .actor_st
+                .base_core_strengths
+                .entry(ball_id)
+                .or_insert_with(|| prev_core - active_core_delta);
+            *base += updated_core - prev_core;
+            if let Some(entry) = ctx
+                .last_active_totals
+                .as_deref_mut()
+                .and_then(|totals| totals.get_mut(&ball_id))
+            {
+                entry.1 = None;
+            }
+        }
+    }
     if recompute_attrs {
         ctx.ballpark.recompute_ball_attributes(ball_id);
     }
     ctx.sync_positions();
     protection::sync_ball_protection_in_actor(ctx.ballpark, ctx.actor_st, ball_id);
+    super::update_system_hibernation_flag(ctx.actor_st, ctx.ballpark, event_rx_count);
     true
 }
 
@@ -948,8 +999,15 @@ pub(in crate::system_actor) fn handle_sync_handle_command(
             None
         }
         SystemCommand::UpdateCombatState { ball_id, recompute_attrs, mutator, reply } => {
+            let rx_count = exec_ctx.event_tx_actor.receiver_count();
             let mut ctx = BallOpsCtx::from_exec_ctx(exec_ctx);
-            let applied = update_combat_state_in_ctx(&mut ctx, ball_id, recompute_attrs, mutator);
+            let applied = update_combat_state_in_ctx(
+                &mut ctx,
+                ball_id,
+                recompute_attrs,
+                mutator,
+                rx_count,
+            );
             defer_reply(exec_ctx.deferred_replies, reply, applied);
             None
         }
@@ -1457,6 +1515,7 @@ impl SystemHandle {
         recompute_attrs: bool,
         mutator: Box<dyn FnOnce(&mut CombatState) + Send>,
     ) -> bool {
+        let rx_count = self.event_tx.receiver_count();
         self.dispatch_fire_or_sync_bool(
             "UpdateCombatState",
             (ball_id, recompute_attrs, mutator),
@@ -1466,8 +1525,8 @@ impl SystemHandle {
                 mutator,
                 reply,
             },
-            |ctx, (ball_id, recompute_attrs, mutator)| {
-                update_combat_state_in_ctx(ctx, ball_id, recompute_attrs, mutator)
+            move |ctx, (ball_id, recompute_attrs, mutator)| {
+                update_combat_state_in_ctx(ctx, ball_id, recompute_attrs, mutator, rx_count)
             },
         )
     }

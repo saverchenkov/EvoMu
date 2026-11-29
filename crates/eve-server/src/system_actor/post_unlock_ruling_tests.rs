@@ -381,7 +381,7 @@ async fn bf_1170_seed_asteroid_enqueues_post_unlock_without_db_write() {
         let mut seed_ctx = SystemContentSeedContext {
             solar_system_id: sys_id, wake_reason: &SystemWakeReason::LegacyGetOrSpawn, registry: &ctx.systems, ballpark: &mut bp, actor_state: &mut st, sde: Some(&ctx.sde),
             db: Some(&ctx.db), db_read_safe: true, belt_respawn_interval_secs: 3600, downtime_utc_secs_of_day: 39_600, mechanic_rng: &ctx.mechanic_rng,
-            staged_special_site_balls: Default::default(), staged_wh_ore_anomalies: Default::default(), staged_post_unlock_ops: &mut seed_ops,
+            staged_special_site_balls: Default::default(), staged_wh_ore_anomalies: Default::default(), staged_post_unlock_ops: &mut seed_ops, staged_post_commit_callbacks: Vec::new(),
         };
         seed_ctx.spawn_asteroid(make_ast(ast_a), make_ball(ast_a, 1230, DVec3::ZERO));
     }

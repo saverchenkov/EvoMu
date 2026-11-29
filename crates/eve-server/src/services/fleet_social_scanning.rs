@@ -215,12 +215,6 @@ pub(crate) async fn handle_scanning_and_wormholes(
                         .unwrap_or_default()
                 })
             } else {
-                if !crate::services::pve_exploration::read_pve_exploration_reg(ctx, |reg| {
-                    reg.seeded_systems.get(&sys_id).copied().unwrap_or(false)
-                }) {
-                    crate::services::pve_exploration::ensure_system_pve_sites_seeded(ctx, sys_id)
-                        .await;
-                }
                 match read_system_signatures_ready(ctx, sys_id, now_unix) {
                     Some((ready_sigs, _)) => ready_sigs,
                     _ => ensure_system_signatures(ctx, sys_id).await,
@@ -1853,55 +1847,146 @@ pub(crate) fn is_anomaly_colliding_signature(
         || anom_ids.contains(sig.signature_id.as_str())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_signal_tracker_deltas_with_db(
+    db: &eve_db::WorldRepository,
+    sde: &eve_sde::SdeRegistry,
+    pending_notifications: Option<
+        &dyn AnyRwLock<HashMap<i64, Vec<crate::router::cache_notifications::PendingMachoNotification>>>,
+    >,
+    notify_tx: Option<
+        &tokio::sync::broadcast::Sender<(
+            i64,
+            crate::router::cache_notifications::PendingMachoNotification,
+        )>,
+    >,
+    sys_id: u32,
+    added_anoms: &[eve_db::CosmicAnomalyRecord],
+    removed_anom_ids: &[String],
+    added_sigs: &[CosmicSignatureRecord],
+    removed_sig_ids: &[String],
+) {
+    if (added_anoms.is_empty()
+        && removed_anom_ids.is_empty()
+        && added_sigs.is_empty()
+        && removed_sig_ids.is_empty())
+        || (pending_notifications.is_none() && notify_tx.is_none())
+    {
+        return;
+    }
+    let (recips, anom_ids): (Vec<(i64, Option<u64>)>, std::collections::HashSet<String>) =
+        db.with_snapshot(|snap| {
+            let subs = signal_tracker_subscribers_in_snap(snap, sys_id);
+            let recips = subs
+                .into_iter()
+                .map(|cid| (cid, snap.characters.get(&cid).map(|c| c.user_id)))
+                .collect();
+            let mut anom_ids: std::collections::HashSet<String> = snap
+                .cosmic_anomalies
+                .get(&sys_id)
+                .map(|list| list.iter().map(|a| a.anomaly_id.clone()).collect())
+                .unwrap_or_default();
+            for anom in added_anoms {
+                anom_ids.insert(anom.anomaly_id.clone());
+            }
+            (recips, anom_ids)
+        });
+    if recips.is_empty() {
+        return;
+    }
+    let now_ft = db.clock().now_blueos_filetime_ticks();
+
+    if !added_anoms.is_empty() || !removed_anom_ids.is_empty() {
+        let added_dict = PyRep::Dict(
+            added_anoms
+                .iter()
+                .map(|anom| {
+                    (
+                        PyRep::String(anom.anomaly_id.clone()),
+                        build_signal_tracker_anomaly_kv(sde, anom),
+                    )
+                })
+                .collect(),
+        );
+        let removed_list =
+            PyRep::List(removed_anom_ids.iter().cloned().map(PyRep::String).collect());
+        let notif = crate::router::notify_registry::OnSignalTrackerAnomalyUpdate {
+            solar_system_id: i64::from(sys_id),
+            added_anomalies: added_dict,
+            removed_anomalies: removed_list,
+        };
+        for &(cid, uid) in &recips {
+            crate::router::notify_registry::emit_typed_target_to_char_with_id_type(
+                db.next_notification_seq_id(),
+                pending_notifications,
+                notify_tx,
+                cid,
+                uid,
+                "charid",
+                now_ft,
+                notif.clone(),
+            );
+        }
+    }
+
+    if !added_sigs.is_empty() || !removed_sig_ids.is_empty() {
+        let anom_id_refs: std::collections::HashSet<&str> =
+            anom_ids.iter().map(String::as_str).collect();
+        let added_dict = PyRep::Dict(
+            added_sigs
+                .iter()
+                .filter(|sig| !sig.collapsed && !is_anomaly_colliding_signature(sig, &anom_id_refs))
+                .map(|sig| {
+                    (
+                        PyRep::String(sig.signature_id.clone()),
+                        build_signal_tracker_signature_kv(sde, sig),
+                    )
+                })
+                .collect(),
+        );
+        if !matches!(&added_dict, PyRep::Dict(entries) if entries.is_empty())
+            || !removed_sig_ids.is_empty()
+        {
+            let removed_list =
+                PyRep::List(removed_sig_ids.iter().cloned().map(PyRep::String).collect());
+            let notif = crate::router::notify_registry::OnSignalTrackerSignatureUpdate {
+                solar_system_id: i64::from(sys_id),
+                added_signatures: added_dict,
+                removed_signatures: removed_list,
+            };
+            for &(cid, uid) in &recips {
+                crate::router::notify_registry::emit_typed_target_to_char_with_id_type(
+                    db.next_notification_seq_id(),
+                    pending_notifications,
+                    notify_tx,
+                    cid,
+                    uid,
+                    "charid",
+                    now_ft,
+                    notif.clone(),
+                );
+            }
+        }
+    }
+}
+
 pub(crate) fn emit_signal_tracker_signature_delta(
     ctx: &ServerContext,
     sys_id: u32,
     added: &[CosmicSignatureRecord],
     removed_ids: &[String],
 ) {
-    if added.is_empty() && removed_ids.is_empty() {
-        return;
-    }
-    let (subs, anom_ids) = ctx.db.with_snapshot(|snap| {
-        let subs = signal_tracker_subscribers_in_snap(snap, sys_id);
-        let anom_ids: std::collections::HashSet<String> = snap
-            .cosmic_anomalies
-            .get(&sys_id)
-            .map(|list| list.iter().map(|a| a.anomaly_id.clone()).collect())
-            .unwrap_or_default();
-        (subs, anom_ids)
-    });
-    if subs.is_empty() {
-        return;
-    }
-    let anom_id_refs: std::collections::HashSet<&str> =
-        anom_ids.iter().map(String::as_str).collect();
-    let added_dict = PyRep::Dict(
-        added
-            .iter()
-            .filter(|sig| !sig.collapsed && !is_anomaly_colliding_signature(sig, &anom_id_refs))
-            .map(|sig| {
-                (
-                    PyRep::String(sig.signature_id.clone()),
-                    build_signal_tracker_signature_kv(&ctx.sde, sig),
-                )
-            })
-            .collect(),
+    emit_signal_tracker_deltas_with_db(
+        &ctx.db,
+        &ctx.sde,
+        Some(&*ctx.pending_notifications as &dyn AnyRwLock<_>),
+        Some(&ctx.notify_tx),
+        sys_id,
+        &[],
+        &[],
+        added,
+        removed_ids,
     );
-    if matches!(&added_dict, PyRep::Dict(entries) if entries.is_empty()) && removed_ids.is_empty() {
-        return;
-    }
-    let removed_list = PyRep::List(removed_ids.iter().cloned().map(PyRep::String).collect());
-    for cid in subs {
-        ctx.emit_typed(
-            NotificationTarget::Character(cid),
-            crate::router::notify_registry::OnSignalTrackerSignatureUpdate {
-                solar_system_id: i64::from(sys_id),
-                added_signatures: added_dict.clone(),
-                removed_signatures: removed_list.clone(),
-            },
-        );
-    }
 }
 
 pub(crate) fn emit_signal_tracker_anomaly_delta(
@@ -1910,35 +1995,17 @@ pub(crate) fn emit_signal_tracker_anomaly_delta(
     added: &[eve_db::CosmicAnomalyRecord],
     removed_ids: &[String],
 ) {
-    if added.is_empty() && removed_ids.is_empty() {
-        return;
-    }
-    let subs = ctx.db.with_snapshot(|snap| signal_tracker_subscribers_in_snap(snap, sys_id));
-    if subs.is_empty() {
-        return;
-    }
-    let added_dict = PyRep::Dict(
-        added
-            .iter()
-            .map(|anom| {
-                (
-                    PyRep::String(anom.anomaly_id.clone()),
-                    build_signal_tracker_anomaly_kv(&ctx.sde, anom),
-                )
-            })
-            .collect(),
+    emit_signal_tracker_deltas_with_db(
+        &ctx.db,
+        &ctx.sde,
+        Some(&*ctx.pending_notifications as &dyn AnyRwLock<_>),
+        Some(&ctx.notify_tx),
+        sys_id,
+        added,
+        removed_ids,
+        &[],
+        &[],
     );
-    let removed_list = PyRep::List(removed_ids.iter().cloned().map(PyRep::String).collect());
-    for cid in subs {
-        ctx.emit_typed(
-            NotificationTarget::Character(cid),
-            crate::router::notify_registry::OnSignalTrackerAnomalyUpdate {
-                solar_system_id: i64::from(sys_id),
-                added_anomalies: added_dict.clone(),
-                removed_anomalies: removed_list.clone(),
-            },
-        );
-    }
 }
 
 pub(crate) fn emit_signal_tracker_structure_delta(

@@ -741,23 +741,6 @@ async fn handle_cmd_warp_to_stuff(
         .await?;
     let is_covert_cloaked = validated.is_covert_cloaked;
 
-    let needs_pve_seed = matches!(
-        stuff_type,
-        "epinstance" | "ep_instance" | "site" | "anomaly" | "dungeon" | "location"
-    ) || target_str_opt.is_some_and(|s| {
-        s.starts_with("PVE-ANOM-")
-            || s.starts_with("EXP-")
-            || s.starts_with("DED-")
-            || s.starts_with("DSG-")
-            || s.starts_with("DAT-")
-            || s.starts_with("REL-")
-            || s.starts_with("GHO-")
-            || s.starts_with("SLC-")
-    });
-    if needs_pve_seed {
-        crate::services::pve_exploration::ensure_system_pve_sites_seeded(ctx, sys_id).await;
-    }
-
     let mut resolved_pos: Option<DVec3> = None;
     let mut fleet_ship_ball_id: Option<i64> = None;
     match stuff_type {

@@ -972,6 +972,14 @@ async fn test_gh1034_mining_anomaly_not_duplicated_in_signal_tracker_or_probe_sc
 
     // Trigger real SDE mining-site seeding on sys 30000119 (the #1034 system),
     // which inserts DNG-* OreAnomaly records into both cosmic_anomalies and cosmic_signatures.
+    ctx.systems
+        .wake_for_session_arrival_async(
+            sys_id,
+            eve_server::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        )
+        .await
+        .expect("wake 30000119");
+    eve_server::services::mining_sites::seed_system_mining_sites_from_sde(&ctx, sys_id).await;
     harness
         .call_ok("dungeonInstanceCacheMgr", None, "GetOreAnomalyInstances", &[], &kw)
         .await;

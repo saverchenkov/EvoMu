@@ -82,7 +82,9 @@ async fn exploration_rpc_anomalies_ship_restrictions_gates_info_and_escalations(
         .await
         .is_none());
 
-    // GetCombatAnomalyInstances seeds and lists non-probe anomalies
+    // Explicitly seed exploration sites before querying read-pure GetCombatAnomalyInstances (`#1542`).
+    let _ = ctx.systems.get_or_spawn(sys_id);
+    ensure_system_pve_sites_seeded(&ctx, sys_id).await;
     let anomalies = handle_pve_exploration(
         &ctx,
         &mut session,
@@ -1070,6 +1072,7 @@ async fn unseeded_shattered_wh_site_activation_and_bogus_site_id_read_purity() {
     assert_eq!(ctx.db.state_epoch(), e0);
     assert_eq!(ctx.db.tx_commit_count(), c0);
 
+    let _ = ctx.systems.get_or_spawn(shattered_sys);
     crate::services::pve_exploration::ensure_system_pve_sites_seeded(&ctx, shattered_sys).await;
     for shat_anom in [format!("SHD-{shattered_sys}"), format!("SHI-{shattered_sys}")] {
         let rep = handle_pve_exploration(
@@ -1086,6 +1089,7 @@ async fn unseeded_shattered_wh_site_activation_and_bogus_site_id_read_purity() {
         assert_eq!(rep.dict_get("siteID"), Some(&PyRep::String(shat_anom)));
     }
 
+    let _ = ctx.systems.get_or_spawn(c13_sys);
     crate::services::pve_exploration::ensure_system_pve_sites_seeded(&ctx, c13_sys).await;
     let c13_dat_id = format!("DAT-{c13_sys}-1");
     let dat1_pos = read_pve_exploration_reg(&ctx, |reg| {

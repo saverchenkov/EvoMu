@@ -361,6 +361,15 @@ pub(crate) type IceBeltRespawnDelta = (
     Vec<(i64, eve_sde::TypeId, u64, f64, f64, glam::DVec3)>,
 );
 
+pub(crate) type IceBeltRespawnFullDelta = (
+    Vec<i64>,
+    Vec<(i64, eve_sde::TypeId, u64, f64, f64, glam::DVec3)>,
+    Vec<eve_db::CosmicAnomalyRecord>,
+    Vec<String>,
+    Vec<eve_db::CosmicSignatureRecord>,
+    Vec<String>,
+);
+
 pub(crate) fn tick_ice_belt_respawn_core(
     sde: &eve_sde::SdeRegistry,
     db: &eve_db::WorldRepository,
@@ -377,23 +386,35 @@ pub(crate) fn tick_ice_belt_respawn_core_with_mode(
     now: u64,
     seed_if_missing: bool,
 ) -> IceBeltRespawnDelta {
+    let (old_ids, spawned, _, _, _, _) =
+        tick_ice_belt_respawn_core_with_deltas(sde, db, sys_id, now, seed_if_missing);
+    (old_ids, spawned)
+}
+
+pub(crate) fn tick_ice_belt_respawn_core_with_deltas(
+    sde: &eve_sde::SdeRegistry,
+    db: &eve_db::WorldRepository,
+    sys_id: u32,
+    now: u64,
+    seed_if_missing: bool,
+) -> IceBeltRespawnFullDelta {
     if !crate::services::mining_sites::is_designated_ice_system(sys_id) {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     }
     let Some(Ok(site)) = crate::services::mining_sites::resolve_regional_ice_belt(sde, sys_id)
     else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     };
     if !site
         .asteroids
         .iter()
         .all(|a| sde.types.contains_key(&a.type_id))
     {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     }
     if !db.with_snapshot(|snap| ice_belt_needs_clear_or_respawn(snap, sys_id, now, seed_if_missing))
     {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     }
     let type_vol_rad = |tid: u32| -> (f64, f64) {
         sde.types
@@ -438,7 +459,14 @@ pub(crate) fn tick_ice_belt_respawn_core_with_mode(
         if (!has_any_ice && !seed_if_missing)
             || (has_any_ice && !ice_belt_ready_for_respawn(anoms, now))
         {
-            return (Vec::new(), Vec::new());
+            return (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                newly_cleared_ids.clone(),
+                Vec::new(),
+                newly_cleared_ids,
+            );
         }
 
         let mut old_ids = Vec::new();
@@ -453,11 +481,25 @@ pub(crate) fn tick_ice_belt_respawn_core_with_mode(
             }
             !remove
         });
+        let mut removed_anom_ids = newly_cleared_ids.clone();
         if let Some(anoms) = snap.cosmic_anomalies.get_mut(&sys_id) {
-            anoms.retain(|a| a.anomaly_type != "IceBelt");
+            anoms.retain(|a| {
+                let drop_rec = a.anomaly_type == "IceBelt";
+                if drop_rec && !removed_anom_ids.contains(&a.anomaly_id) {
+                    removed_anom_ids.push(a.anomaly_id.clone());
+                }
+                !drop_rec
+            });
         }
+        let mut removed_sig_ids = newly_cleared_ids;
         if let Some(sigs) = snap.cosmic_signatures.get_mut(&sys_id) {
-            sigs.retain(|s| s.sig_group != "IceBelt");
+            sigs.retain(|s| {
+                let drop_rec = s.sig_group == "IceBelt";
+                if drop_rec && !removed_sig_ids.contains(&s.signature_id) {
+                    removed_sig_ids.push(s.signature_id.clone());
+                }
+                !drop_rec
+            });
         }
 
         snap.next_entity_id += 1;
@@ -493,42 +535,51 @@ pub(crate) fn tick_ice_belt_respawn_core_with_mode(
                 glam::DVec3::from_array(pos),
             ));
         }
+        let anom_rec = eve_db::CosmicAnomalyRecord {
+            anomaly_id: anom_id.clone(),
+            solar_system_id: sys_id,
+            name: site.name.clone(),
+            anomaly_type: "IceBelt".into(),
+            position: ice_pos,
+            signal_strength: 1.0,
+            ore_types: site.ore_types(),
+            remaining_volume: volume,
+            created_unix: now,
+            lifetime_seconds: crate::services::mining_sites::ICE_BELT_RESPAWN_DELAY_SECS,
+            cleared: false,
+        };
+        let sig_rec = eve_db::CosmicSignatureRecord {
+            signature_id: anom_id,
+            solar_system_id: sys_id,
+            sig_group: "IceBelt".into(),
+            type_name: site.name.clone(),
+            signal_strength: 1.0,
+            position: ice_pos,
+            wormhole_type_id: None,
+            destination_system_id: None,
+            created_unix: now,
+            lifetime_seconds: crate::services::mining_sites::ICE_BELT_RESPAWN_DELAY_SECS,
+            max_mass_kg: 0.0,
+            remaining_mass_kg: 0.0,
+            max_jump_mass_kg: 0.0,
+            collapsed: false,
+        };
         snap.cosmic_anomalies
             .entry(sys_id)
             .or_default()
-            .push(eve_db::CosmicAnomalyRecord {
-                anomaly_id: anom_id.clone(),
-                solar_system_id: sys_id,
-                name: site.name.clone(),
-                anomaly_type: "IceBelt".into(),
-                position: ice_pos,
-                signal_strength: 1.0,
-                ore_types: site.ore_types(),
-                remaining_volume: volume,
-                created_unix: now,
-                lifetime_seconds: crate::services::mining_sites::ICE_BELT_RESPAWN_DELAY_SECS,
-                cleared: false,
-            });
+            .push(anom_rec.clone());
         snap.cosmic_signatures
             .entry(sys_id)
             .or_default()
-            .push(eve_db::CosmicSignatureRecord {
-                signature_id: anom_id,
-                solar_system_id: sys_id,
-                sig_group: "IceBelt".into(),
-                type_name: site.name.clone(),
-                signal_strength: 1.0,
-                position: ice_pos,
-                wormhole_type_id: None,
-                destination_system_id: None,
-                created_unix: now,
-                lifetime_seconds: crate::services::mining_sites::ICE_BELT_RESPAWN_DELAY_SECS,
-                max_mass_kg: 0.0,
-                remaining_mass_kg: 0.0,
-                max_jump_mass_kg: 0.0,
-                collapsed: false,
-            });
-        (old_ids, spawned)
+            .push(sig_rec.clone());
+        (
+            old_ids,
+            spawned,
+            vec![anom_rec],
+            removed_anom_ids,
+            vec![sig_rec],
+            removed_sig_ids,
+        )
     })
 }
 

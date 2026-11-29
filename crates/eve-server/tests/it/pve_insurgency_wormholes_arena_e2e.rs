@@ -382,8 +382,8 @@ async fn test_wormhole_sentries_capital_escalations_cap_drifter_downtime_e2e() {
         let _ = ctx.systems.get_or_spawn(k_entry_sys).step_manual(1.0).await;
     }
 
-    ensure_system_pve_sites_seeded(&ctx, wh_c5_sys).await;
     let wh_sys = ctx.systems.get_or_spawn(wh_c5_sys);
+    ensure_system_pve_sites_seeded(&ctx, wh_c5_sys).await;
 
     jump_through_wormhole_to(&ctx, &mut sess1, dread_id, k_entry_sys, &k_sig_id, wh_c5_sys).await;
     jump_through_wormhole_to(&ctx, &mut sess2, carrier_id, k_entry_sys, &k_sig_id, wh_c5_sys).await;

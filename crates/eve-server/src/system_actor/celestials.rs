@@ -258,7 +258,7 @@ impl SystemHandle {
             return false;
         }
         let view = self.view();
-        if view.balls.keys().any(|&bid| !view.is_static_ball(bid)) {
+        if view.balls.keys().any(|&bid| view.is_hibernation_blocking_ball(bid)) {
             return false;
         }
         true

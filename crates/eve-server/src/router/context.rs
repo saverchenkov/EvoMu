@@ -727,6 +727,7 @@ impl ServerContext {
                     );
                 }
                 let _ = crate::services::pve_special_sites::on_special_site_npc_destroyed_core(sys, db, sde, sys_id, npc_id, killer_opt).await;
+                let _ = crate::services::space_destiny::space_pochven_wormholes::on_pochven_wormhole_guard_destroyed_core(db, sde, sys_id, npc_id);
                 let _ = crate::services::pve_special_sites_abyssal::on_abyssal_room_npc_destroyed_core(sys, db, sys_id, npc_id).await;
                 crate::services::pve_special_sites_abyssal::on_abyssal_cache_destroyed_core(sys, db, sys_id, npc_id, killer_opt).await;
                 crate::services::agents_missions::on_mission_npc_destroyed_core(db, sys_id, npc_id, killer_opt);
@@ -1045,6 +1046,7 @@ impl ServerContext {
                 crate::services::quasar_payment_store::ensure_store_catalog_seeded(snap, &ctx.sde);
             });
         }
+        crate::router::startup_seeds::seed_special_site_globals_if_needed(&ctx);
         Ok(ctx)
     }
 
