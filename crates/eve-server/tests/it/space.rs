@@ -404,8 +404,38 @@ async fn test_p7_destiny_binary_stream_undock_movement_and_stargate_jump() {
     assert_eq!(
         decoded_balls.len(),
         68,
-        "SetState must include all 67 Jita static balls + 1 player ship ball"
+        "SetState must include all 67 Jita static balls + 1 player ship ball (got {})",
+        decoded_balls.len()
     );
+    let mut jita_static_ids: Vec<i64> = ctx
+        .sde
+        .celestials_in_system_slice(30_000_142)
+        .iter()
+        .map(|c| c.celestial_id)
+        .chain(
+            ctx.sde
+                .stargates()
+                .values()
+                .filter(|g| g.from_solar_system_id == 30_000_142)
+                .map(|g| g.stargate_id),
+        )
+        .chain(
+            ctx.sde
+                .stations
+                .values()
+                .filter(|s| s.solar_system_id == 30_000_142)
+                .map(|s| s.station_id),
+        )
+        .collect();
+    jita_static_ids.sort_unstable();
+    jita_static_ids.dedup();
+    assert_eq!(jita_static_ids.len(), 67, "Jita SDE must define 67 static balls");
+    for static_id in &jita_static_ids {
+        assert!(
+            decoded_balls.iter().any(|b| b.id == *static_id),
+            "SetState missing Jita static ball {static_id}"
+        );
+    }
     assert!(decoded_balls.iter().any(|b| b.id == 40_009_076));
     assert!(decoded_balls.iter().any(|b| b.id == 50_001_248));
     assert!(decoded_balls.iter().any(|b| b.id == 60_003_760));
@@ -416,6 +446,7 @@ async fn test_p7_destiny_binary_stream_undock_movement_and_stargate_jump() {
         panic!("Expected PyRep::List under SetState['slims']");
     };
     assert_eq!(slims.len(), 68);
+    assert_eq!(slims.len(), decoded_balls.len());
     let find_slim = |target_id: i64| -> &PyRep {
         slims
             .iter()
@@ -920,11 +951,67 @@ async fn test_p7_destiny_binary_stream_undock_movement_and_stargate_jump() {
     };
     let (_, _, perim_decoded_balls) =
         decode_add_balls(p_state_bytes).expect("decode Perimeter SetState");
+    ctx.db.with_snapshot(|snap| {
+        assert!(
+            !snap.pve_special_sites.homefront_sites.contains_key(&30_000_144),
+            "Perimeter (30000144) is not in HOMEFRONT_SYSTEMS/exordium and must not seed Homefront sites"
+        );
+        assert!(
+            !snap
+                .dungeon_runtime
+                .homefront_runtimes
+                .values()
+                .any(|r| r.solar_system_id == 30_000_144),
+            "Perimeter (30000144) must not seed Homefront runtimes"
+        );
+    });
     assert_eq!(
         perim_decoded_balls.len(),
         35,
-        "Perimeter SetState must contain 34 static balls + 1 player ship ball"
+        "Perimeter SetState must contain exactly 34 static balls + 1 player ship ball (got {})",
+        perim_decoded_balls.len()
     );
+    let mut perim_static_ids: Vec<i64> = ctx
+        .sde
+        .celestials_in_system_slice(30_000_144)
+        .iter()
+        .map(|c| c.celestial_id)
+        .chain(
+            ctx.sde
+                .stargates()
+                .values()
+                .filter(|g| g.from_solar_system_id == 30_000_144)
+                .map(|g| g.stargate_id),
+        )
+        .chain(
+            ctx.sde
+                .stations
+                .values()
+                .filter(|s| s.solar_system_id == 30_000_144)
+                .map(|s| s.station_id),
+        )
+        .collect();
+    perim_static_ids.sort_unstable();
+    perim_static_ids.dedup();
+    assert_eq!(
+        perim_static_ids.len(),
+        34,
+        "Perimeter SDE must define 34 static balls"
+    );
+    for static_id in &perim_static_ids {
+        assert!(
+            perim_decoded_balls.iter().any(|b| b.id == *static_id),
+            "Perimeter SetState missing static ball {static_id}"
+        );
+    }
+    assert!(
+        perim_decoded_balls.iter().any(|b| b.id == ship_id),
+        "Perimeter SetState missing jumping ship ball {ship_id}"
+    );
+    let PyRep::List(perim_slims) = &p_kv["slims"] else {
+        panic!("Expected PyRep::List under Perimeter SetState['slims']");
+    };
+    assert_eq!(perim_slims.len(), perim_decoded_balls.len());
 }
 
 #[tokio::test]

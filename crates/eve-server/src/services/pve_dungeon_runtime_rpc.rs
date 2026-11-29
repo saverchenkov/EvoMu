@@ -9,11 +9,11 @@ use crate::services::pve_dungeon_runtime::{
     actions::DungeonRuntimeDeps, instance_is_finished, materialize_dungeon_room_entities,
     on_dungeon_room_entered, prune_stale_despawned_instances_in_snap, read_dungeon_runtime_store,
     record_dungeon_actor, resolve_runtime_gate_in_snap, triggers, unix_to_filetime_ticks,
-    with_dungeon_runtime_store, DungeonGateLink, DungeonInstanceId, DungeonNpcGroup,
-    DungeonNpcSpawnEntry, DungeonObjective, DungeonObjectiveStatus, DungeonRuntimeInstance,
-    DungeonRuntimeObject, DungeonRuntimeRoom, DungeonTemplateId, DungeonTrigger,
-    DungeonTriggerAction, DungeonTriggerKind, MaterializedDungeonRoomEntities, RuntimeGateMatch,
-    DEFAULT_CONTAINER_TYPE_ID, GATE_ACTIVATION_RANGE_M,
+    with_dungeon_runtime_store, DungeonGateLink, DungeonInstanceId, DungeonNpcGroup, DungeonNpcSpawnEntry, DungeonObjective,
+    DungeonObjectiveStatus, DungeonRuntimeInstance, DungeonRuntimeObject, DungeonRuntimeRoom,
+    DungeonTemplateId, DungeonTrigger, DungeonTriggerAction, DungeonTriggerKind,
+    MaterializedDungeonRoomEntities, RuntimeGateMatch, DEFAULT_CONTAINER_TYPE_ID,
+    GATE_ACTIVATION_RANGE_M,
 };
 use eve_db::lock_rank::AnyRwLock;
 use eve_destiny::MovementMode;
@@ -706,18 +706,22 @@ fn parse_rooms_and_objectives_from_pyrep(
 }
 
 /// Resolves dungeon rooms and authored objectives from loaded wiki PvE runtime content first
-/// (`pve_dungeon_content`), falling back cleanly to `build_sde_deadspace_rooms` with empty
+/// (`pve_dungeon_content`), falling back cleanly to `build_sde_deadspace_rooms_db` with empty
 /// objectives when no authored wiki entry exists.
-pub(crate) fn resolve_rooms_and_objectives_with_content_fallback(
-    ctx: &ServerContext,
+pub(crate) fn resolve_rooms_and_objectives_with_content_fallback_db(
+    sde: &eve_sde::SdeRegistry,
+    db: &eve_db::WorldRepository,
+    mechanic_rng: &crate::rng::MechanicRng,
     sys_id: u32,
     dungeon_id: u32,
     dungeon_name: &str,
     base_pos: [f64; 3],
     has_entry_gate: bool,
 ) -> (Vec<DungeonRuntimeRoom>, Vec<DungeonObjective>) {
-    if let Some(built) = crate::services::pve_dungeon_content::build_wiki_deadspace_rooms(
-        ctx,
+    if let Some(built) = crate::services::pve_dungeon_content::build_wiki_deadspace_rooms_db(
+        sde,
+        db,
+        mechanic_rng,
         sys_id,
         DungeonTemplateId::new(dungeon_id),
         dungeon_name,
@@ -733,8 +737,31 @@ pub(crate) fn resolve_rooms_and_objectives_with_content_fallback(
         "Using synthetic SDE 2-room deadspace dungeon template"
     );
     (
-        build_sde_deadspace_rooms(ctx, sys_id, dungeon_id, dungeon_name, base_pos, has_entry_gate),
+        build_sde_deadspace_rooms_db(sde, db, sys_id, dungeon_id, dungeon_name, base_pos, has_entry_gate),
         Vec::new(),
+    )
+}
+
+/// Resolves dungeon rooms and authored objectives from loaded wiki PvE runtime content first
+/// (`pve_dungeon_content`), falling back cleanly to `build_sde_deadspace_rooms` with empty
+/// objectives when no authored wiki entry exists.
+pub(crate) fn resolve_rooms_and_objectives_with_content_fallback(
+    ctx: &ServerContext,
+    sys_id: u32,
+    dungeon_id: u32,
+    dungeon_name: &str,
+    base_pos: [f64; 3],
+    has_entry_gate: bool,
+) -> (Vec<DungeonRuntimeRoom>, Vec<DungeonObjective>) {
+    resolve_rooms_and_objectives_with_content_fallback_db(
+        &ctx.sde,
+        &ctx.db,
+        &ctx.mechanic_rng,
+        sys_id,
+        dungeon_id,
+        dungeon_name,
+        base_pos,
+        has_entry_gate,
     )
 }
 
@@ -895,8 +922,9 @@ fn append_sde_dungeon_environmental_objects(
 // (`name`, `archetype_id`, `faction_id`, `difficulty`), `sde_dungeon_asteroid_counts`,
 // `sde_dungeon_gas_types`, and `sde.npc_spawn_groups` (`62..=86`), since CCP Tranquility FSD
 // omits server-authored room trigger graphs and wave scripts.
-pub(crate) fn build_sde_deadspace_rooms(
-    ctx: &ServerContext,
+pub(crate) fn build_sde_deadspace_rooms_db(
+    sde: &eve_sde::SdeRegistry,
+    db: &eve_db::WorldRepository,
     sys_id: u32,
     dungeon_id: u32,
     dungeon_name: &str,
@@ -904,19 +932,19 @@ pub(crate) fn build_sde_deadspace_rooms(
     has_entry_gate: bool,
 ) -> Vec<DungeonRuntimeRoom> {
     let (frig_tid, cruiser_tid, boss_tid) =
-        resolve_dungeon_faction_npc_types(&ctx.sde, sys_id, dungeon_id);
+        resolve_dungeon_faction_npc_types(sde, sys_id, dungeon_id);
     let (loot_tid, _) = if sys_id > 0 {
-        crate::services::pve_exploration_seeding::pirate_commander_loot_for_system(&ctx.sde, sys_id)
+        crate::services::pve_exploration_seeding::pirate_commander_loot_for_system(sde, sys_id)
     } else {
         (19_419, "Overseer's Personal Effects")
     };
-    let r1_mwd_override = crate::services::pve_dungeon_editor::get_dungeon_or_room_mwd_override(
-        ctx,
+    let r1_mwd_override = crate::services::pve_dungeon_editor::get_dungeon_or_room_mwd_override_db(
+        db,
         i64::from(dungeon_id),
         Some(i64::from(dungeon_id) * 100 + 1),
     );
-    let r2_mwd_override = crate::services::pve_dungeon_editor::get_dungeon_or_room_mwd_override(
-        ctx,
+    let r2_mwd_override = crate::services::pve_dungeon_editor::get_dungeon_or_room_mwd_override_db(
+        db,
         i64::from(dungeon_id),
         Some(i64::from(dungeon_id) * 100 + 2),
     );
@@ -951,7 +979,7 @@ pub(crate) fn build_sde_deadspace_rooms(
         ..Default::default()
     }];
     append_sde_dungeon_environmental_objects(
-        &ctx.sde,
+        sde,
         dungeon_id,
         r1_pos,
         r2_pos,
@@ -1081,6 +1109,18 @@ pub(crate) fn build_sde_deadspace_rooms(
             ..Default::default()
         },
     ]
+}
+
+#[cfg(test)]
+pub(crate) fn build_sde_deadspace_rooms(
+    ctx: &ServerContext,
+    sys_id: u32,
+    dungeon_id: u32,
+    dungeon_name: &str,
+    base_pos: [f64; 3],
+    has_entry_gate: bool,
+) -> Vec<DungeonRuntimeRoom> {
+    build_sde_deadspace_rooms_db(&ctx.sde, &ctx.db, sys_id, dungeon_id, dungeon_name, base_pos, has_entry_gate)
 }
 
 fn sde_dungeon_archetype_label(sde_dungeon: Option<&eve_sde::DungeonTemplate>) -> String {

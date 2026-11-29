@@ -328,7 +328,7 @@ where
 
 /// Synchronous activation-time spawner for specialized NPCs inside [`crate::system_actor::SystemContentSeedContext`] (`#1542`).
 pub(crate) fn spawn_specialized_npc_batch_in_seed_ctx(
-    seed_ctx: &mut crate::system_actor::SystemContentSeedContext<'_>,
+    target: &mut crate::services::pve_content_providers::ActivationBallSink<'_, '_>,
     sde: &eve_sde::SdeRegistry,
     db: &eve_db::WorldRepository,
     combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<CombatRuntimeState>,
@@ -337,7 +337,7 @@ pub(crate) fn spawn_specialized_npc_batch_in_seed_ctx(
     if specs.is_empty() {
         return Vec::new();
     }
-    let solar_system_id = seed_ctx.solar_system_id;
+    let solar_system_id = target.solar_system_id();
     let count = specs.len() as i64;
     let start_ball_id = db.with_mut_snapshot(|snap| {
         let start = snap.next_entity_id + 1;
@@ -346,7 +346,7 @@ pub(crate) fn spawn_specialized_npc_batch_in_seed_ctx(
     });
     let mut spawned_ids = Vec::with_capacity(specs.len());
     let mut built = Vec::with_capacity(specs.len());
-    let base_seed = seed_ctx.now_unix_secs() ^ (u64::from(solar_system_id) << 32);
+    let base_seed = target.now_unix_secs() ^ (u64::from(solar_system_id) << 32);
     for (idx, &(npc_type_id, archetype_hint, spawn_group_id, pos)) in specs.iter().enumerate() {
         let ball_id = start_ball_id + idx as i64;
         let rng_seed = base_seed.wrapping_add(idx as u64);
@@ -361,7 +361,7 @@ pub(crate) fn spawn_specialized_npc_batch_in_seed_ctx(
             rng_seed,
             &mut |_| {},
         );
-        seed_ctx.spawn_ball_with_meta(ball, cs, npc_meta);
+        target.spawn_ball_with_meta(ball, cs, npc_meta);
         built.push((ball_id, entity));
         spawned_ids.push(ball_id);
     }

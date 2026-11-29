@@ -7,7 +7,7 @@
 
 use super::{
     bind_spawn_object_indices_if_omitted, classify_dungeon_object_spawn,
-    get_active_wiki_pve_catalog, has_omitted_object_trigger, inline_spawn_object_trigger_hint,
+    get_active_wiki_pve_catalog_db, has_omitted_object_trigger, inline_spawn_object_trigger_hint,
     is_non_empty_object_or_structure_class, rebind_auto_object_targets,
     select_entry_index_for_dungeon, trigger_target_object_hint, wiki_faction_name_to_id,
     ObjectTriggerHint, WikiBuildStats, WikiDungeonBuild, WikiLootItemSpec, WikiObjective,
@@ -1047,7 +1047,7 @@ pub(crate) fn is_valid_combat_npc_type(sde: &eve_sde::SdeRegistry, tid: u32) -> 
 }
 
 fn resolve_standin_npc_type(
-    ctx: &ServerContext,
+    sde: &eve_sde::SdeRegistry,
     entry: &WikiPveEntry,
     sys_id: u32,
     dungeon_id: DungeonTemplateId,
@@ -1058,11 +1058,9 @@ fn resolve_standin_npc_type(
         .factions
         .iter()
         .find_map(|f| wiki_faction_name_to_id(f))
-        .or_else(|| ctx.sde.dungeons.get(&dungeon_id.as_u32()).and_then(|d| d.faction_id))
+        .or_else(|| sde.dungeons.get(&dungeon_id.as_u32()).and_then(|d| d.faction_id))
         .unwrap_or_else(|| {
-            match crate::services::pve_exploration_seeding::pirate_faction_for_system(
-                &ctx.sde, sys_id,
-            ) {
+            match crate::services::pve_exploration_seeding::pirate_faction_for_system(sde, sys_id) {
                 crate::services::pve_exploration_seeding::PirateFaction::AngelCartel => 500_011,
                 crate::services::pve_exploration_seeding::PirateFaction::BloodRaiders => 500_012,
                 crate::services::pve_exploration_seeding::PirateFaction::Sansha => 500_019,
@@ -1076,7 +1074,7 @@ fn resolve_standin_npc_type(
             .iter()
             .any(|f| matches!(f.trim(), "Drifters" | "Sleepers"));
 
-    ctx.sde
+    sde
         .npc_spawn_groups
         .values()
         .filter(|sg| {
@@ -1104,7 +1102,7 @@ fn is_zero_spawn_count(min_count: Option<usize>, max_count: Option<usize>) -> bo
 }
 
 fn pick_spawn_count(
-    ctx: &ServerContext,
+    mechanic_rng: &crate::rng::MechanicRng,
     min_count: Option<usize>,
     max_count: Option<usize>,
 ) -> usize {
@@ -1127,8 +1125,7 @@ fn pick_spawn_count(
         return lo;
     }
     let span = hi - lo + 1;
-    let offset = ctx
-        .mechanic_rng
+    let offset = mechanic_rng
         .try_next_u64()
         .map(|v| (v as usize) % span)
         .unwrap_or(0);
@@ -1164,19 +1161,20 @@ fn spawn_has_valid_combat_npc_type(sde: &eve_sde::SdeRegistry, sp: &WikiSpawn) -
 }
 
 fn resolve_spawn_entry(
-    ctx: &ServerContext,
+    sde: &eve_sde::SdeRegistry,
+    mechanic_rng: &crate::rng::MechanicRng,
     entry: &WikiPveEntry,
     sys_id: u32,
     dungeon_id: DungeonTemplateId,
     sp: &WikiSpawn,
     trigger_hint: ObjectTriggerHint,
 ) -> ResolvedSpawn {
-    let count = pick_spawn_count(ctx, sp.count.min, sp.count.max);
+    let count = pick_spawn_count(mechanic_rng, sp.count.min, sp.count.max);
     if count == 0 {
         return ResolvedSpawn::Skipped;
     }
 
-    let has_valid_combat_npc_type = spawn_has_valid_combat_npc_type(&ctx.sde, sp);
+    let has_valid_combat_npc_type = spawn_has_valid_combat_npc_type(sde, sp);
     let force_object_for_npc =
         trigger_hint.requires_destructible || trigger_hint.requires_container;
 
@@ -1211,11 +1209,11 @@ fn resolve_spawn_entry(
         .type_ids
         .iter()
         .copied()
-        .filter(|&tid| is_valid_combat_npc_type(&ctx.sde, tid))
+        .filter(|&tid| is_valid_combat_npc_type(sde, tid))
         .collect();
     if !concrete_tids.is_empty() {
         let pick_idx = if concrete_tids.len() > 1 {
-            ctx.mechanic_rng
+            mechanic_rng
                 .try_next_u64()
                 .map(|v| (v as usize) % concrete_tids.len())
                 .unwrap_or(0)
@@ -1234,11 +1232,11 @@ fn resolve_spawn_entry(
         .candidate_type_ids
         .iter()
         .copied()
-        .filter(|&tid| is_valid_combat_npc_type(&ctx.sde, tid))
+        .filter(|&tid| is_valid_combat_npc_type(sde, tid))
         .collect();
     if !candidate_tids.is_empty() {
         let pick_idx = if candidate_tids.len() > 1 {
-            ctx.mechanic_rng
+            mechanic_rng
                 .try_next_u64()
                 .map(|v| (v as usize) % candidate_tids.len())
                 .unwrap_or(0)
@@ -1253,7 +1251,7 @@ fn resolve_spawn_entry(
     }
 
     if let Some(standin_tid) =
-        resolve_standin_npc_type(ctx, entry, sys_id, dungeon_id, &sp.raw_class)
+        resolve_standin_npc_type(sde, entry, sys_id, dungeon_id, &sp.raw_class)
     {
         return ResolvedSpawn::CombatNpc {
             type_id: standin_tid,
@@ -1646,17 +1644,19 @@ fn push_translated_wiki_trigger(
 /// Resolves authored deadspace dungeon rooms from the loaded EVE University Wiki (`CC BY-SA 4.0`)
 /// content catalog for `(dungeon_id, dungeon_name)`. Returns `None` when no matching wiki entry
 /// exists or when any trigger fails strict validation so callers fall back cleanly.
-pub(crate) fn build_wiki_deadspace_rooms(
-    ctx: &ServerContext,
+pub(crate) fn build_wiki_deadspace_rooms_db(
+    sde: &eve_sde::SdeRegistry,
+    db: &eve_db::WorldRepository,
+    mechanic_rng: &crate::rng::MechanicRng,
     sys_id: u32,
     dungeon_id: DungeonTemplateId,
     dungeon_name: &str,
     base_pos: [f64; 3],
     has_entry_gate: bool,
 ) -> Option<WikiDungeonBuild> {
-    let catalog = get_active_wiki_pve_catalog(ctx)?;
+    let catalog = get_active_wiki_pve_catalog_db(db)?;
     let entry_idx =
-        select_entry_index_for_dungeon(&catalog, &ctx.sde, sys_id, dungeon_id, dungeon_name)?;
+        select_entry_index_for_dungeon(&catalog, sde, sys_id, dungeon_id, dungeon_name)?;
     let entry = &catalog.entries[entry_idx];
     if entry.rooms.is_empty() {
         return None;
@@ -1703,8 +1703,8 @@ pub(crate) fn build_wiki_deadspace_rooms(
         } else {
             wroom.room_name.trim().to_string()
         };
-        let disallow_mwd = crate::services::pve_dungeon_editor::get_dungeon_or_room_mwd_override(
-            ctx,
+        let disallow_mwd = crate::services::pve_dungeon_editor::get_dungeon_or_room_mwd_override_db(
+            db,
             i64::from(dungeon_id.as_u32()),
             Some(room_id),
         );
@@ -1735,8 +1735,7 @@ pub(crate) fn build_wiki_deadspace_rooms(
                 continue;
             }
             if spawn_chance_bps < 10_000 {
-                let rolled = ctx
-                    .mechanic_rng
+                let rolled = mechanic_rng
                     .try_next_u64()
                     .map(|v| (v % 10_000) as u16)
                     .unwrap_or(0);
@@ -1764,7 +1763,7 @@ pub(crate) fn build_wiki_deadspace_rooms(
                     .copied()
                     .filter(|&tid| tid > 0)
                     .collect();
-                let has_valid_combat_npc_type = spawn_has_valid_combat_npc_type(&ctx.sde, sp);
+                let has_valid_combat_npc_type = spawn_has_valid_combat_npc_type(sde, sp);
                 let is_non_npc_struct_cls = is_non_empty_object_or_structure_class(&sp.raw_class)
                     && !has_valid_combat_npc_type;
                 let mut trigger_hint = sp
@@ -1804,7 +1803,15 @@ pub(crate) fn build_wiki_deadspace_rooms(
                     }
                 }
 
-                match resolve_spawn_entry(ctx, entry, sys_id, dungeon_id, sp, trigger_hint) {
+                match resolve_spawn_entry(
+                    sde,
+                    mechanic_rng,
+                    entry,
+                    sys_id,
+                    dungeon_id,
+                    sp,
+                    trigger_hint,
+                ) {
                     ResolvedSpawn::CombatNpc {
                         type_id,
                         count,
@@ -2275,4 +2282,24 @@ pub(crate) fn build_wiki_deadspace_rooms(
         objectives,
         stats,
     })
+}
+
+pub(crate) fn build_wiki_deadspace_rooms(
+    ctx: &ServerContext,
+    sys_id: u32,
+    dungeon_id: DungeonTemplateId,
+    dungeon_name: &str,
+    base_pos: [f64; 3],
+    has_entry_gate: bool,
+) -> Option<WikiDungeonBuild> {
+    build_wiki_deadspace_rooms_db(
+        &ctx.sde,
+        &ctx.db,
+        &ctx.mechanic_rng,
+        sys_id,
+        dungeon_id,
+        dungeon_name,
+        base_pos,
+        has_entry_gate,
+    )
 }

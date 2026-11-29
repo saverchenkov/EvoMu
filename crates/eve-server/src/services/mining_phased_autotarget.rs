@@ -260,15 +260,15 @@ fn reserve_maybe_phased_asteroid_field(
 /// Rehydrates an already-persisted Phased Asteroid Field memory cache during activation without
 /// rolling or persisting any new field (`#1542`).
 pub(crate) fn rehydrate_phased_asteroid_field_in_seed_ctx(
-    seed_ctx: &mut crate::system_actor::SystemContentSeedContext<'_>,
+    target: &crate::services::pve_content_providers::ActivationBallSink<'_, '_>,
     sde: &SdeRegistry,
     db: &eve_db::WorldRepository,
     phased_fields: &dyn eve_db::lock_rank::AnyRwLock<HashMap<u32, PhasedAsteroidFieldState>>,
 ) {
-    if !seed_ctx.db_read_safe {
+    if !target.db_read_safe() {
         return;
     }
-    let sys_id = seed_ctx.solar_system_id;
+    let sys_id = target.solar_system_id();
     let fields_opt = db.with_snapshot(|snap| {
         let fields = load_phased_fields(snap);
         let active = fields.get(&sys_id).filter(|f| !f.collapsed).cloned();

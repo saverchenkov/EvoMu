@@ -1318,9 +1318,7 @@ mod homefront_operations_it {
         use eve_server::services::pve_homefront_sites::{
             tick_homefront_operations_sync, HOMEFRONT_SALVAGE_DATA_TYPE_ID,
         };
-        use eve_server::services::pve_special_sites::{
-            ensure_special_sites_spawned_for_system, with_pve_special_reg,
-        };
+        use eve_server::services::pve_special_sites::{read_pve_special_reg, with_pve_special_reg};
         use eve_server::services::pve_special_sites_combat::on_special_site_npc_destroyed_core;
 
         fn count_nested_instances(rep: &PyRep, expected_sys: u32) -> usize {
@@ -1341,10 +1339,9 @@ mod homefront_operations_it {
         let jita = 30_000_142_u32;
         let perim = 30_000_144_u32;
 
-        // 1. Non-hub Perimeter (30_000_144), hub Jita (30_000_142), and Exordium career-agent system:
-        // cold GetHomefrontSiteInstances must remain strictly read-only (`!initialized`, 0 DB writes, 0 actors),
-        // returning 2 for Jita & Exordium and 0 for Perimeter; then ensure_special_sites_spawned_for_system
-        // seeds Perimeter and Exordium (with halved Exordium payouts).
+        // 1. Non-hub Perimeter (30_000_144), hub Jita (30_000_142), cold non-hub high-sec, and Exordium:
+        // cold GetHomefrontSiteInstances must remain strictly read-only (0 DB writes, 0 system wakes),
+        // returning 2 for Jita & Exordium and 0 for unwoken non-hub systems; waking Perimeter seeds its sites.
         let exordium_sys = ctx
             .sde
             .schools
@@ -1357,14 +1354,35 @@ mod homefront_operations_it {
             })
             .map(|sc| sc.solar_system_id)
             .expect("Exordium career-agent system in SDE");
+        let cold_non_hub_hs = ctx
+            .sde
+            .solar_systems
+            .values()
+            .filter(|s| {
+                s.security_status >= 0.45
+                    && s.solar_system_id < 31_000_000
+                    && s.solar_system_id != perim
+                    && !eve_server::services::pve_homefront_sites::HOMEFRONT_SYSTEMS
+                        .contains(&s.solar_system_id)
+                    && !eve_server::services::pve_special_sites_ops::is_homefront_exordium_system(
+                        &ctx.sde,
+                        s.solar_system_id,
+                    )
+            })
+            .min_by_key(|s| s.solar_system_id)
+            .map(|s| s.solar_system_id)
+            .expect("non-hub highsec system in SDE");
         let mut perim_sess = setup_pilot_in_space(&ctx, 893_100, 940_010, 743_200_010, 620, perim, DVec3::ZERO).await;
-        let (hf_keys_before, init_before, rt_len_before, sim_clk_before) = (
-            with_pve_special_reg(&ctx, |reg| reg.homefront_sites.keys().copied().collect::<Vec<_>>()),
-            with_pve_special_reg(&ctx, |reg| reg.initialized),
+        let _ = ctx.systems.get_or_spawn(perim).step_manual(0.0).await;
+        let (epoch_before, commits_before, hf_keys_before, init_before, rt_len_before, sim_clk_before) = (
+            ctx.db.state_epoch(),
+            ctx.db.tx_commit_count(),
+            read_pve_special_reg(&ctx, |reg| reg.homefront_sites.keys().copied().collect::<Vec<_>>()),
+            read_pve_special_reg(&ctx, |reg| reg.initialized),
             ctx.db.with_snapshot(|s| s.dungeon_runtime.homefront_runtimes.len()),
-            with_pve_special_reg(&ctx, |reg| reg.sim_clock_sec),
+            read_pve_special_reg(&ctx, |reg| reg.sim_clock_sec),
         );
-        assert!(!init_before, "fresh test context must start uninitialized");
+        assert!(!init_before, "fresh test context must start uninitialized until Track 2c startup_seeds");
         let cold_jita = ctx
             .dispatch_rpc(&mut perim_sess, "dungeonInstanceCacheMgr", None, "GetHomefrontSiteInstances", &[PyRep::Integer(i64::from(jita))], &kw, None)
             .await
@@ -1375,36 +1393,83 @@ mod homefront_operations_it {
             .await
             .expect("GetHomefrontSiteInstances Exordium");
         assert_eq!(count_nested_instances(&cold_exordium, exordium_sys), 2);
-        let cold_perim = ctx
-            .dispatch_rpc(&mut perim_sess, "dungeonInstanceCacheMgr", None, "GetHomefrontSiteInstances", &[PyRep::Integer(i64::from(perim))], &kw, None)
+        let cold_hs = ctx
+            .dispatch_rpc(&mut perim_sess, "dungeonInstanceCacheMgr", None, "GetHomefrontSiteInstances", &[PyRep::Integer(i64::from(cold_non_hub_hs))], &kw, None)
             .await
-            .expect("cold GetHomefrontSiteInstances Perimeter");
-        assert_eq!(count_nested_instances(&cold_perim, perim), 0);
+            .expect("cold GetHomefrontSiteInstances non-hub");
+        assert_eq!(count_nested_instances(&cold_hs, cold_non_hub_hs), 0);
 
-        let (hf_keys_after_cold, init_after_cold, rt_len_after_cold, sim_clk_after_cold) = (
-            with_pve_special_reg(&ctx, |reg| reg.homefront_sites.keys().copied().collect::<Vec<_>>()),
-            with_pve_special_reg(&ctx, |reg| reg.initialized),
+        let (hf_keys_after_cold, rt_len_after_cold, sim_clk_after_cold) = (
+            read_pve_special_reg(&ctx, |reg| reg.homefront_sites.keys().copied().collect::<Vec<_>>()),
             ctx.db.with_snapshot(|s| s.dungeon_runtime.homefront_runtimes.len()),
-            with_pve_special_reg(&ctx, |reg| reg.sim_clock_sec),
+            read_pve_special_reg(&ctx, |reg| reg.sim_clock_sec),
         );
-        assert!(!init_after_cold, "cold GetHomefrontSiteInstances must not flip reg.initialized");
+        assert_eq!(ctx.db.state_epoch(), epoch_before, "GetHomefrontSiteInstances must not bump state_epoch");
+        assert_eq!(ctx.db.tx_commit_count(), commits_before, "GetHomefrontSiteInstances must perform 0 DB writes");
         assert_eq!(hf_keys_after_cold, hf_keys_before, "GetHomefrontSiteInstances must not write homefront_sites");
         assert_eq!(rt_len_after_cold, rt_len_before, "GetHomefrontSiteInstances must not create runtimes");
         assert_eq!(sim_clk_after_cold, sim_clk_before, "GetHomefrontSiteInstances must not mutate registry clock");
         assert!(ctx.systems.get_handle(exordium_sys).is_none(), "cold Exordium query must not spawn system actors");
+        assert!(ctx.systems.get_handle(cold_non_hub_hs).is_none(), "cold non-hub query must not spawn system actors");
 
-        ensure_special_sites_spawned_for_system(&ctx, perim).await;
         let seeded_perim = ctx
             .dispatch_rpc(&mut perim_sess, "dungeonInstanceCacheMgr", None, "GetHomefrontSiteInstances", &[PyRep::Integer(i64::from(perim))], &kw, None)
             .await
-            .expect("warm GetHomefrontSiteInstances Perimeter after ensure_special_sites_spawned_for_system");
-        assert!(
-            count_nested_instances(&seeded_perim, perim) >= 1,
-            "ensure_special_sites_spawned_for_system must seed sovereign Homefront sites in Perimeter"
+            .expect("GetHomefrontSiteInstances Perimeter after space activation");
+        assert_eq!(
+            count_nested_instances(&seeded_perim, perim),
+            0,
+            "non-hub/non-Exordium Perimeter must remain excluded from HomefrontSitesContentProvider activation seeding"
         );
-        ensure_special_sites_spawned_for_system(&ctx, exordium_sys).await;
+        let non_jita_hub = eve_server::services::pve_homefront_sites::HOMEFRONT_SYSTEMS[1];
+        let (ep_hub_cold, cm_hub_cold) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
+        let _ = ctx.systems.get_or_spawn(non_jita_hub);
+        assert_eq!(ctx.db.state_epoch(), ep_hub_cold, "unseeded Homefront hub wake must perform 0 DB writes");
+        assert_eq!(ctx.db.tx_commit_count(), cm_hub_cold, "unseeded Homefront hub wake must perform 0 DB writes");
+        assert!(with_pve_special_reg(&ctx, |reg| !reg.homefront_sites.contains_key(&non_jita_hub)));
+        assert!(ctx.systems.stop_system(non_jita_hub).await);
+        with_pve_special_reg(&ctx, |reg| {
+            eve_server::services::pve_homefront_sites::ensure_homefront_sites_for_system_locked(
+                &ctx,
+                reg,
+                non_jita_hub,
+            );
+            eve_server::services::pve_homefront_sites::ensure_homefront_sites_for_system_locked(
+                &ctx,
+                reg,
+                exordium_sys,
+            );
+        });
+        let hub_h = ctx.systems.get_or_spawn(non_jita_hub);
+        let hub_sites = with_pve_special_reg(&ctx, |reg| reg.homefront_sites.get(&non_jita_hub).cloned().unwrap_or_default());
+        assert_eq!(hub_sites.len(), 2, "persisted HOMEFRONT_SYSTEMS hub must rehydrate 2 sites via HomefrontSitesContentProvider");
+        let hub_gate_ids: Vec<i64> = ctx.db.with_snapshot(|snap| {
+            snap.dungeon_runtime
+                .homefront_runtimes
+                .values()
+                .filter(|rt| rt.solar_system_id == non_jita_hub && !rt.completed && !rt.failed)
+                .map(|rt| rt.outer_gate_ball_id)
+                .collect()
+        });
+        assert_eq!(hub_gate_ids.len(), 2, "HomefrontSitesContentProvider must resolve 2 persisted hub runtimes");
+        for gid in hub_gate_ids {
+            assert!(hub_h.view().balls.contains_key(&gid), "persisted hub gate {gid} must materialize");
+        }
+        let ex_h = ctx.systems.get_or_spawn(exordium_sys);
         let ex_sites = with_pve_special_reg(&ctx, |reg| reg.homefront_sites.get(&exordium_sys).cloned().unwrap_or_default());
-        assert_eq!(ex_sites.len(), 2, "Exordium system must seed 2 sites");
+        assert_eq!(ex_sites.len(), 2, "persisted Exordium system must expose 2 sites");
+        let ex_gate_ids: Vec<i64> = ctx.db.with_snapshot(|snap| {
+            snap.dungeon_runtime
+                .homefront_runtimes
+                .values()
+                .filter(|rt| rt.solar_system_id == exordium_sys && !rt.completed && !rt.failed)
+                .map(|rt| rt.outer_gate_ball_id)
+                .collect()
+        });
+        assert_eq!(ex_gate_ids.len(), 2, "HomefrontSitesContentProvider must resolve 2 persisted Exordium runtimes");
+        for gid in ex_gate_ids {
+            assert!(ex_h.view().balls.contains_key(&gid), "persisted Exordium gate {gid} must materialize");
+        }
         let non_ex_base = eve_server::services::pve_special_sites_ops::resolve_homefront_archetype_blueprint(
             &ctx.sde,
             ex_sites[0].dungeon_id,

@@ -102,6 +102,11 @@ fn bare_registry_starts_empty_and_server_context_registers_t2a_providers_in_orde
             has_expire: true,
         },
         SystemContentProviderMetadata {
+            name: PROVIDER_HOMEFRONT_SITES,
+            has_tick: true,
+            has_expire: false,
+        },
+        SystemContentProviderMetadata {
             name: PROVIDER_RESOURCE_SITES,
             has_tick: true,
             has_expire: false,
@@ -178,19 +183,40 @@ async fn activation_seeds_t2a_providers_deterministically_and_idle_maintenance_s
     let mut sess = provision_space_gm_session(&ctx, "t2a_seed_verify", 90_542_002, jita);
     let kw = HashMap::new();
 
-    // Activating Jita stays read-pure; stop -> reactivate rehydrates persisted non-belt asteroids.
+    // Option (A2) (`#7246157293`) + Option B (`#7241308456`): unseeded Jita activation performs
+    // 0 DB writes and spawns 0 Homefront/Resource balls; explicit live mining materialization
+    // persists mining sites once, and stop -> reactivate stays read-pure (0 DB writes).
     let (epoch_pre_jita, commits_pre_jita) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
     let jita_handle = ctx.systems.get_or_spawn(jita);
     assert_eq!(ctx.db.state_epoch(), epoch_pre_jita);
     assert_eq!(ctx.db.tx_commit_count(), commits_pre_jita);
     assert_eq!(jita_handle.dynamic_ball_count.load(Ordering::Relaxed), 0);
     assert_eq!(ctx.systems.system_lifecycle_state(jita), SystemLifecycleState::Hibernating);
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.pve_special_sites.homefront_sites.contains_key(&jita));
+        assert!(
+            !snap
+                .cosmic_signatures
+                .get(&jita)
+                .is_some_and(|v| v.iter().any(|s| s.sig_group == "Ore")),
+            "cold get_or_spawn must not eagerly seed hidden Ore cosmic signatures on Jita"
+        );
+        assert!(
+            !snap
+                .asteroids
+                .values()
+                .any(|a| a.solar_system_id == jita && a.belt_id == 0),
+            "cold get_or_spawn must not eagerly seed non-belt asteroids on Jita"
+        );
+    });
+    crate::services::mining_sites::materialize_mining_sites_on_live_warp(&ctx, jita).await;
+    assert!(ctx.db.tx_commit_count() > commits_pre_jita);
 
-    crate::services::mining_sites::seed_system_mining_sites_from_sde(&ctx, jita).await;
     let persisted_ast_id: i64 = ctx.db.with_snapshot(|snap| {
         assert!(
-            snap.cosmic_anomalies.get(&jita).is_some_and(|v| v.iter().any(|a| a.anomaly_type == "OreAnomaly"))
-                || snap.cosmic_signatures.get(&jita).is_some_and(|v| !v.is_empty())
+            snap.cosmic_signatures
+                .get(&jita)
+                .is_some_and(|v| v.iter().any(|s| s.sig_group == "Ore"))
         );
         snap.asteroids
             .values()
@@ -497,9 +523,26 @@ async fn bf03_cold_pochven_mining_seed_stays_cold_and_spawns_single_hypnosian_wa
     assert!(ore_site_count > 0);
     let h = ctx.systems.get_or_spawn(pochven_sys);
     let rt = ctx.combat_ephemeral.read().unwrap_or_else(|e| e.into_inner());
-    let hyp: Vec<i64> = rt.npc_entities.iter().filter(|(_, n)| n.solar_system_id == pochven_sys && n.archetype == "PochvenHypnosianSleeper").map(|(&b, _)| b).collect();
-    assert_eq!(hyp.len(), ore_site_count * 3);
-    for bid in hyp { assert!(h.view().balls.contains_key(&bid)); }
+    let ore_hyp: Vec<i64> = rt
+        .npc_entities
+        .iter()
+        .filter(|(_, n)| {
+            n.solar_system_id == pochven_sys
+                && n.archetype == "PochvenHypnosianSleeper"
+                && n.spawn_group_id != 9006
+                && n.spawn_group_id != 0
+        })
+        .map(|(&b, _)| b)
+        .collect();
+    assert_eq!(ore_hyp.len(), ore_site_count * 3);
+    for bid in rt
+        .npc_entities
+        .iter()
+        .filter(|(_, n)| n.solar_system_id == pochven_sys && n.archetype == "PochvenHypnosianSleeper")
+        .map(|(&b, _)| b)
+    {
+        assert!(h.view().balls.contains_key(&bid));
+    }
 }
 
 async fn setup_abyssal_cruiser(ctx: &ServerContext, acct: &str, char_id: i64, item_id: i64, item_tid: u32, qty: i32) -> (SessionState, SolarSystemId) {
@@ -578,12 +621,32 @@ async fn r4_p1_02_homefront_get_instances_then_warp_materializes_outer_entry() {
     let PyRep::Dict(outer) = res else { panic!("expected dict"); };
     let PyRep::List(entries) = &outer[0].1 else { panic!("expected list"); };
     let inst_id = entries[0].dict_get("instanceID").and_then(|v| v.as_i64()).expect("instanceID");
-    read_pve_special_reg(&ctx, |reg| assert!(!reg.initialized && reg.homefront_sites.is_empty()));
+    read_pve_special_reg(&ctx, |reg| assert!(!reg.homefront_sites.contains_key(&hs_sys)));
+    assert!(ctx.systems.get_handle(hs_sys).is_none(), "GetHomefrontSiteInstances must leave cold system unwoken");
 
-    crate::services::pve_special_sites::on_warp_to_homefront_site(&ctx, hs_sys, inst_id).await;
+    let (ep0, cm0) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
+    let _ = ctx.systems.wake_for_session_arrival_async(hs_sys, SessionArrivalWakeReason::LoginInSpace).await.expect("wake unseeded homefront system");
+    assert_eq!(ctx.db.state_epoch(), ep0, "Option A2: unseeded wake must perform 0 DB writes");
+    assert_eq!(ctx.db.tx_commit_count(), cm0, "Option A2: unseeded wake must perform 0 DB writes");
+    read_pve_special_reg(&ctx, |reg| assert!(!reg.homefront_sites.contains_key(&hs_sys)));
+
+    ctx.db.with_mut_snapshot(|snap| {
+        crate::services::pve_homefront_lifecycle::seed_homefront_records_for_system_in_reg(
+            &ctx.sde,
+            &mut snap.pve_special_sites,
+            hs_sys,
+        );
+    });
+    crate::services::pve_homefront_sites::ensure_homefront_outer_entries_sync(&ctx, Some(hs_sys), None);
     let hf_rt = crate::services::pve_homefront_sites::get_homefront_runtime_record(&ctx, inst_id).expect("homefront runtime");
     let h = ctx.systems.get_handle(hs_sys).expect("live homefront system");
     assert!(h.get_ball_snapshot(hf_rt.outer_gate_ball_id).await.ok().flatten().is_some());
+    assert!(ctx.systems.stop_system(hs_sys).await);
+    let (ep_re, cm_re) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
+    let h_re = ctx.systems.wake_for_session_arrival_async(hs_sys, SessionArrivalWakeReason::LoginInSpace).await.expect("re-wake persisted homefront system");
+    assert_eq!(ctx.db.state_epoch(), ep_re, "persisted Homefront re-wake must perform 0 DB writes");
+    assert_eq!(ctx.db.tx_commit_count(), cm_re, "persisted Homefront re-wake must perform 0 DB writes");
+    assert!(h_re.get_ball_snapshot(hf_rt.outer_gate_ball_id).await.ok().flatten().is_some());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -641,4 +704,950 @@ async fn p1_02_seasonal_maintenance_clock_override_respects_season_boundary() {
     assert_eq!(ctx.systems.run_content_maintenance_for_active_systems(t0 + 60), Ok(1));
     assert!(handle.view().balls.contains_key(&boss_bid), "P1-02: post-spawn reconcile must use maintenance timestamp");
     assert!(ctx.combat_ephemeral.read().unwrap_or_else(|e| e.into_inner()).npc_entities.contains_key(&boss_bid));
+
+    // Advance maintenance override past season end -> expires active site cleanly even when db.clock() stays inside window;
+    // then test cooldown-block and respawn boundaries under maintenance override when db.clock() disagrees.
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(t0 + 60)));
+    assert_eq!(ctx.systems.run_content_maintenance_for_active_systems(t0 + 1_200), Ok(1));
+    assert!(ctx.db.with_snapshot(|snap| snap.pve_special_sites.seasonal_event_sites.get(&jita).is_none_or(|l| l.is_empty())));
+    assert!(!handle.view().balls.contains_key(&boss_bid));
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut cfg = crate::services::season_fsd::load_season_config(snap);
+        cfg.start_time_ft = crate::sp6_lifecycle::unix_to_filetime(t0 + 1_500);
+        cfg.end_time_ft = crate::sp6_lifecycle::unix_to_filetime(t0 + 3_600);
+        snap.seasons_and_campaigns.season_configuration = Some(cfg);
+        let mut cooldowns = crate::services::pve_special_sites_combat::load_seasonal_cooldown_store(snap);
+        cooldowns.until_by_system.insert(jita, t0 + 2_500);
+        crate::services::pve_special_sites_combat::save_seasonal_cooldown_store(snap, &cooldowns);
+    });
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(t0 + 3_000)));
+    assert_eq!(ctx.systems.run_content_maintenance_for_active_systems(t0 + 2_000), Ok(1));
+    assert!(
+        ctx.db.with_snapshot(|snap| snap.pve_special_sites.seasonal_event_sites.get(&jita).is_none_or(|l| l.is_empty())),
+        "BF-06: maintenance override before cooldown expiry must stay blocked even if db.clock() elapsed"
+    );
+
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(t0 + 60)));
+    assert_eq!(ctx.systems.run_content_maintenance_for_active_systems(t0 + 3_000), Ok(1));
+    let spawned_under_override = ctx.db.with_snapshot(|snap| {
+        snap.pve_special_sites.seasonal_event_sites.get(&jita).cloned().unwrap_or_default()
+    });
+    assert_eq!(spawned_under_override.len(), 1, "BF-06: reserve_seasonal_site_in_snap must honor maintenance timestamp override");
+    assert!(handle.view().balls.contains_key(&spawned_under_override[0].boss_npc_ball_id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acceptance_t2b1_kspace_homefront_pochven_and_resource_wake_and_rehydrate_cleanly() {
+    let ctx = new_ctx(1_776_500_000);
+
+    // 1a. Cold unseeded K-space Homefront wake performs 0 DB writes and spawns 0 Homefront/Resource
+    //     balls (`#7246157293` Option A2 + `#7241308456` Option B), staying Hibernating (`dynamic == 0`).
+    let hf_sys = crate::services::pve_homefront_sites::HOMEFRONT_SYSTEMS
+        .iter()
+        .copied()
+        .find(|s| ctx.sde.solar_systems.contains_key(s))
+        .expect("homefront system in SDE");
+    assert_eq!(ctx.systems.system_lifecycle_state(hf_sys), SystemLifecycleState::Cold);
+    assert!(read_pve_special_reg(&ctx, |reg| !reg.homefront_sites.contains_key(&hf_sys)));
+
+    // Cold `materialize_mining_sites_on_live_warp` fails closed without waking or writing DB.
+    let (ep_cold, cm_cold) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
+    crate::services::mining_sites::materialize_mining_sites_on_live_warp(&ctx, hf_sys).await;
+    assert_eq!(ctx.systems.system_lifecycle_state(hf_sys), SystemLifecycleState::Cold);
+    assert_eq!((ctx.db.state_epoch(), ctx.db.tx_commit_count()), (ep_cold, cm_cold));
+
+    ctx.systems
+        .wake_for_session_arrival_async(hf_sys, SessionArrivalWakeReason::LoginInSpace)
+        .await
+        .expect("wake unseeded K-space Homefront system");
+    assert_eq!((ctx.db.state_epoch(), ctx.db.tx_commit_count()), (ep_cold, cm_cold), "unseeded wake must perform 0 DB writes");
+    assert_eq!(ctx.systems.system_lifecycle_state(hf_sys), SystemLifecycleState::Hibernating);
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.pve_special_sites.homefront_sites.contains_key(&hf_sys));
+        assert!(!snap.dungeon_runtime.homefront_runtimes.values().any(|rt| rt.solar_system_id == hf_sys));
+        assert!(!snap.asteroids.values().any(|a| a.solar_system_id == hf_sys && a.belt_id == 0));
+    });
+    {
+        let h_unseeded = ctx.systems.get_handle(hf_sys).expect("unseeded live homefront handle");
+        assert_eq!(h_unseeded.dynamic_ball_count.load(Ordering::Relaxed), 0);
+        assert!(
+            h_unseeded
+                .view()
+                .balls
+                .keys()
+                .all(|&bid| !(1_897_000_000..1_898_000_000).contains(&bid)),
+            "unseeded wake must spawn 0 Homefront beacon/gate balls"
+        );
+    }
+
+    // 1b. Pre-seed persisted `homefront_sites`, stop & wake: `HomefrontSitesContentProvider`
+    //     resolves runtimes & materializes Rigid outer gates (`0` dynamic balls), then stop+re-wake
+    //     after mining materialization rehydrates every ball with `0` DB writes.
+    assert!(ctx.systems.stop_system(hf_sys).await);
+    ctx.db.with_mut_snapshot(|snap| {
+        crate::services::pve_homefront_lifecycle::seed_homefront_records_for_system_in_reg(
+            &ctx.sde,
+            &mut snap.pve_special_sites,
+            hf_sys,
+        );
+    });
+    ctx.systems
+        .wake_for_session_arrival_async(hf_sys, SessionArrivalWakeReason::LoginInSpace)
+        .await
+        .expect("wake persisted K-space Homefront system");
+    assert!(matches!(
+        ctx.systems.system_lifecycle_state(hf_sys),
+        SystemLifecycleState::Live | SystemLifecycleState::Hibernating
+    ));
+    assert!(read_pve_special_reg(&ctx, |reg| {
+        reg.homefront_sites.get(&hf_sys).is_some_and(|v| !v.is_empty())
+    }));
+
+    let hf_gates: Vec<i64> = {
+        let h = ctx.systems.get_handle(hf_sys).expect("live homefront handle");
+        let balls = &h.view().balls;
+        let hf_gates: Vec<i64> = ctx.db.with_snapshot(|snap| {
+            assert!(
+                !snap.asteroids.values().any(|a| a.solar_system_id == hf_sys && a.belt_id == 0),
+                "Option B: K-space arrival wake must not eagerly pollute DB with hidden-signature asteroids"
+            );
+            snap.dungeon_runtime
+                .homefront_runtimes
+                .values()
+                .filter(|rt| rt.solar_system_id == hf_sys && !rt.completed && !rt.failed)
+                .map(|rt| rt.outer_gate_ball_id)
+                .collect()
+        });
+        assert!(!hf_gates.is_empty(), "HomefrontSitesContentProvider must materialize outer gate");
+        for &gid in &hf_gates {
+            let b = balls.get(&gid).expect("Homefront outer gate ball present");
+            assert_eq!(
+                b.mode,
+                eve_destiny::MovementMode::Rigid,
+                "Homefront outer gate ball {gid} must be static Rigid"
+            );
+        }
+        assert_eq!(
+            h.dynamic_ball_count.load(Ordering::Relaxed),
+            0,
+            "Empty K-space Homefront system must keep 0 dynamic balls for hibernation"
+        );
+        hf_gates
+    };
+
+    // Trigger live warp-to-content (when an unseeded cosmic ore anomaly exists) or live warp materialization.
+    crate::services::mining_sites::materialize_mining_sites_on_live_warp(&ctx, hf_sys).await;
+    let persisted_hf_ast = ctx.db.with_snapshot(|snap| {
+        snap.asteroids
+            .values()
+            .find(|a| a.solar_system_id == hf_sys && a.belt_id == 0 && a.quantity > 0)
+            .map(|a| a.asteroid_id)
+            .expect("persisted non-belt asteroid in Homefront system after live materialization")
+    });
+    assert!(
+        ctx.systems.get_handle(hf_sys).expect("live handle").view().balls.contains_key(&persisted_hf_ast),
+        "Resource asteroid ball {persisted_hf_ast} missing"
+    );
+
+    assert!(ctx.systems.stop_system(hf_sys).await);
+    let (ep_hf, cm_hf) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
+    ctx.systems
+        .wake_for_session_arrival_async(hf_sys, SessionArrivalWakeReason::LoginInSpace)
+        .await
+        .expect("re-wake K-space Homefront system");
+    assert_eq!(ctx.db.state_epoch(), ep_hf, "K-space re-wake must perform 0 DB writes");
+    assert_eq!(ctx.db.tx_commit_count(), cm_hf, "K-space re-wake must perform 0 DB writes");
+    {
+        let h = ctx.systems.get_handle(hf_sys).expect("rehydrated homefront handle");
+        let balls = &h.view().balls;
+        for &gid in &hf_gates {
+            assert!(balls.contains_key(&gid), "Homefront ball {gid} must rehydrate on re-wake");
+        }
+        assert!(balls.contains_key(&persisted_hf_ast), "Resource asteroid must rehydrate on re-wake");
+    }
+
+    // 2. Pochven: Triglavian sites + live-materialized resource asteroids rehydrate with 0 DB writes on re-wake.
+    let pochven_sys = first_pochven_system(&ctx.sde);
+    assert_eq!(ctx.systems.system_lifecycle_state(pochven_sys), SystemLifecycleState::Cold);
+    ctx.systems
+        .wake_for_session_arrival_async(pochven_sys, SessionArrivalWakeReason::LoginInSpace)
+        .await
+        .expect("wake Pochven system");
+    let trig_boss = read_pve_special_reg(&ctx, |reg| {
+        reg.triglavian_sites
+            .get(&pochven_sys)
+            .and_then(|l| l.first())
+            .map(|s| s.boss_npc_ball_id)
+            .expect("Triglavian site boss")
+    });
+    assert!(
+        ctx.db.with_snapshot(|snap| !snap.asteroids.values().any(|a| a.solar_system_id == pochven_sys && a.belt_id == 0)),
+        "Option B: Pochven wake must not eagerly pollute asteroids before warp"
+    );
+    crate::services::mining_sites::materialize_mining_sites_on_live_warp(&ctx, pochven_sys).await;
+    let persisted_poch_ast = ctx.db.with_snapshot(|snap| {
+        snap.asteroids
+            .values()
+            .find(|a| a.solar_system_id == pochven_sys && a.belt_id == 0 && a.quantity > 0)
+            .map(|a| a.asteroid_id)
+            .expect("persisted non-belt asteroid in Pochven")
+    });
+    assert!(ctx.systems.stop_system(pochven_sys).await);
+    let (ep_poch, cm_poch) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
+    ctx.systems
+        .wake_for_session_arrival_async(pochven_sys, SessionArrivalWakeReason::LoginInSpace)
+        .await
+        .expect("re-wake Pochven system");
+    assert_eq!(ctx.db.state_epoch(), ep_poch, "Pochven re-wake must perform 0 DB writes");
+    assert_eq!(ctx.db.tx_commit_count(), cm_poch, "Pochven re-wake must perform 0 DB writes");
+    {
+        let h = ctx.systems.get_handle(pochven_sys).expect("rehydrated Pochven handle");
+        let balls = &h.view().balls;
+        assert!(balls.contains_key(&trig_boss), "Triglavian boss ball must rehydrate");
+        assert!(
+            balls.contains_key(&persisted_poch_ast),
+            "Pochven resource asteroid ball must rehydrate"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_read_purity_all_query_rpcs_and_editor_reads_perform_zero_db_writes() {
+    let ctx = new_ctx(1_776_510_000);
+    let hs_sys = crate::services::pve_homefront_sites::HOMEFRONT_SYSTEMS
+        .iter()
+        .copied()
+        .find(|s| ctx.sde.solar_systems.contains_key(s))
+        .expect("homefront system");
+    let mut sess = provision_space_gm_session(&ctx, "t2b_read_purity", 90_542_201, hs_sys);
+    let kw = HashMap::new();
+
+    let (&sample_did, sample_tmpl) = ctx
+        .sde
+        .dungeons
+        .iter()
+        .find(|(_, d)| {
+            crate::services::pve_dungeon_editor::resolve_dungeon_rooms_readonly(&ctx, d)
+                .iter()
+                .any(|r| !r.objects.is_empty())
+        })
+        .expect("SDE dungeon with rooms and objects");
+    let sample_rooms = crate::services::pve_dungeon_editor::resolve_dungeon_rooms_readonly(&ctx, sample_tmpl);
+    let sample_room = sample_rooms.iter().find(|r| !r.objects.is_empty()).expect("room with objects");
+    let sample_rid = sample_room.room_id;
+    let sample_oid = sample_room.objects[0].object_id;
+
+    let (e0, c0) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
+
+    for (service, method, args) in [
+        ("map", "GetIncursionGlobalReport", Vec::new()),
+        ("map", "GetEdencomFortressSystems", Vec::new()),
+        ("dungeonInstanceCacheMgr", "GetCombatAnomalyInstances", Vec::new()),
+        ("dungeonInstanceCacheMgr", "GetCombatAnomaliesCount", Vec::new()),
+        ("dungeonInstanceCacheMgr", "GetOreAnomalyInstances", Vec::new()),
+        ("dungeonInstanceCacheMgr", "GetOreAnomaliesCount", Vec::new()),
+        ("dungeonInstanceCacheMgr", "GetIceBeltInstances", Vec::new()),
+        ("dungeonInstanceCacheMgr", "GetIceBeltsCount", Vec::new()),
+        ("dungeonInstanceCacheMgr", "GetHomefrontSiteInstances", Vec::new()),
+        ("dungeonInstanceCacheMgr", "GetSignatureInstances", Vec::new()),
+        ("custom_agency_provider", "get_content_data", Vec::new()),
+        ("dungeon", "DEGetRooms", vec![PyRep::Integer(i64::from(sample_did))]),
+        ("keeper", "GetDunObjects", vec![PyRep::Integer(sample_rid)]),
+        ("dungeon", "GetObjectPosition", vec![PyRep::Integer(sample_oid)]),
+        ("dungeon", "GetObjectRotation", vec![PyRep::Integer(sample_oid)]),
+        ("dungeon", "GetObjectRadius", vec![PyRep::Integer(sample_oid)]),
+        ("dungeon", "GetObjectQuantity", vec![PyRep::Integer(sample_oid)]),
+    ] {
+        let rep = ctx
+            .dispatch_rpc(&mut sess, service, None, method, &args, &kw, None)
+            .await;
+        assert!(rep.is_ok(), "{service}.{method} cold read failed: {:?}", rep.err());
+    }
+    let gate_err = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "keeper",
+            None,
+            "ActivateAccelerationGate",
+            &[PyRep::String("DED-999999-3".into())],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("cold bogus gate must fail closed");
+    assert_eq!(gate_err.code, "DungeonNotFound");
+
+    assert_eq!(ctx.db.state_epoch(), e0, "cold reads must not bump state_epoch");
+    assert_eq!(ctx.db.tx_commit_count(), c0, "cold reads must not write DB");
+    assert_eq!(ctx.systems.system_lifecycle_state(hs_sys), SystemLifecycleState::Cold);
+    assert!(ctx.systems.get_handle(hs_sys).is_none());
+    ctx.db.with_snapshot(|snap| {
+        assert!(snap.cosmic_anomalies.is_empty());
+        assert!(snap.cosmic_signatures.is_empty());
+        assert!(snap.dungeon_editor.rooms_by_dungeon.is_empty());
+    });
+}
+
+fn strip_rust_comments_and_tests(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut in_block_comment = 0usize;
+    let mut skip_depth: Option<usize> = None;
+    let mut brace_depth = 0usize;
+    let mut pending_cfg_test_attr = false;
+
+    for raw_line in src.lines() {
+        let mut line = String::new();
+        let bytes = raw_line.as_bytes();
+        let mut i = 0;
+        let mut in_string = false;
+        while i < bytes.len() {
+            if in_block_comment > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    in_block_comment += 1;
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    in_block_comment -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if in_string {
+                line.push(bytes[i] as char);
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 1;
+                    line.push(bytes[i] as char);
+                } else if bytes[i] == b'"' {
+                    in_string = false;
+                }
+                i += 1;
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                break;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                in_block_comment += 1;
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_string = true;
+            }
+            line.push(bytes[i] as char);
+            i += 1;
+        }
+
+        let trimmed = line.trim();
+        if trimmed.contains("#[cfg(test)]")
+            || trimmed.contains("#[cfg(any(test,")
+        {
+            pending_cfg_test_attr = true;
+        }
+        let open_b = line.bytes().filter(|&b| b == b'{').count();
+        let close_b = line.bytes().filter(|&b| b == b'}').count();
+        if skip_depth.is_none() && pending_cfg_test_attr {
+            if open_b > 0 {
+                skip_depth = Some(brace_depth);
+                pending_cfg_test_attr = false;
+            } else if trimmed.ends_with(';') && !trimmed.starts_with("#[") {
+                pending_cfg_test_attr = false;
+                brace_depth = brace_depth.saturating_add(open_b).saturating_sub(close_b);
+                continue;
+            }
+        }
+        brace_depth = brace_depth.saturating_add(open_b).saturating_sub(close_b);
+        if let Some(d) = skip_depth {
+            if brace_depth <= d && close_b > 0 {
+                skip_depth = None;
+            }
+            continue;
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+fn collect_non_test_rs_files(dir: &std::path::Path, acc: &mut Vec<std::path::PathBuf>) {
+    let entries = std::fs::read_dir(dir).expect("read src dir");
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if p.file_name().and_then(|n| n.to_str()) == Some("tests") {
+                continue;
+            }
+            collect_non_test_rs_files(&p, acc);
+        } else if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+            if name.ends_with(".rs") && !name.ends_with("_tests.rs") {
+                acc.push(p);
+            }
+        }
+    }
+}
+
+#[test]
+fn no_hidden_lazy_seed_calls_in_production_router_or_services() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let src_root = manifest.join("src");
+    let mut files = Vec::new();
+    collect_non_test_rs_files(&src_root.join("router"), &mut files);
+    collect_non_test_rs_files(&src_root.join("services"), &mut files);
+
+    // Deferred to Track 2b-2 / 2c (`ensure_special_sites_initialized`, `ensure_system_pve_sites_seeded`,
+    // `ensure_zarzakh_patrols_and_gate_guns`, exploration signatures/anomalies).
+    const LEGACY_HELPERS: &[&str] = &[
+        "ensure_dungeon_rooms_seeded",
+        "ensure_all_mentioned_dungeon_seeded",
+        "ensure_homefront_sites_for_system_locked_with_seed",
+        "ensure_store_catalog_seeded",
+        "ensure_social_extras_mailing_lists_seeded",
+        "ensure_corp_rec_ads_populated_in_snap",
+        "seed_component_listings_if_empty",
+        "ensure_rookie_overview_seeded",
+        "ensure_sde_initialized",
+        "ensure_client_flatbuffer_storage_seeded",
+        "seed_system_ice_belt_from_sde",
+    ];
+
+    for path in &files {
+        let rel = path.strip_prefix(&src_root).unwrap().to_string_lossy().replace('\\', "/");
+        if matches!(rel.as_str(), "router/startup_seeds.rs" | "router/context.rs") {
+            continue;
+        }
+        let raw = std::fs::read_to_string(path).expect("read source file");
+        let code = strip_rust_comments_and_tests(&raw);
+        for (line_idx, line) in code.lines().enumerate() {
+            let trimmed = line.trim();
+            let is_fn_def = trimmed.starts_with("fn ")
+                || trimmed.starts_with("pub fn ")
+                || trimmed.starts_with("pub(crate) fn ")
+                || trimmed.starts_with("async fn ")
+                || trimmed.starts_with("pub async fn ")
+                || trimmed.starts_with("pub(crate) async fn ");
+            if is_fn_def {
+                continue;
+            }
+            for &helper in LEGACY_HELPERS {
+                let needle = format!("{helper}(");
+                if trimmed.contains(&needle) {
+                    panic!(
+                        "forbidden production lazy-seed call `{helper}` in {rel}:{}",
+                        line_idx + 1
+                    );
+                }
+            }
+            if !matches!(rel.as_str(), "services/mining_sites.rs" | "services/pve_content_providers.rs")
+                && trimmed.contains("seed_system_mining_sites_from_sde(")
+            {
+                panic!(
+                    "forbidden `seed_system_mining_sites_from_sde(` call in {rel}:{}",
+                    line_idx + 1
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn world_writer_contention_defers_seed_without_deadlock_and_drains_on_tick() {
+    let ctx = Arc::new(new_ctx(1_776_520_000));
+    let hf_sys = crate::services::pve_homefront_sites::HOMEFRONT_SYSTEMS
+        .iter()
+        .copied()
+        .find(|s| ctx.sde.solar_systems.contains_key(s))
+        .expect("homefront system in SDE");
+    let phased_sys = ctx
+        .sde
+        .solar_systems
+        .keys()
+        .copied()
+        .find(|&s| s != hf_sys && crate::services::mining_phased_autotarget::is_low_or_null_kspace(&ctx, s))
+        .expect("low/null kspace system in SDE");
+
+    let deferred_ast_id: i64 = 200_542_001;
+    ctx.db.with_mut_snapshot(|snap| {
+        crate::services::pve_homefront_lifecycle::seed_homefront_records_for_system_in_reg(
+            &ctx.sde,
+            &mut snap.pve_special_sites,
+            hf_sys,
+        );
+        snap.mining_and_ess_state.phased_asteroid_fields.insert(
+            phased_sys,
+            crate::services::space_mining_harvest::PhasedAsteroidFieldState::new(
+                "PHS-T2B1-901".into(),
+                phased_sys,
+            ),
+        );
+        snap.asteroids.insert(
+            deferred_ast_id,
+            AsteroidRecord {
+                asteroid_id: deferred_ast_id,
+                solar_system_id: phased_sys,
+                belt_id: 0,
+                type_id: 1230,
+                quantity: 5_000,
+                initial_quantity: 5_000,
+                position: (1.0e8, 0.0, 0.0),
+                radius: 150.0,
+            },
+        );
+    });
+    assert!(
+        ctx.db.with_snapshot(|snap| {
+            snap.pve_special_sites.homefront_sites.get(&hf_sys).is_some_and(|v| !v.is_empty())
+                && !snap.dungeon_runtime.homefront_runtimes.values().any(|rt| rt.solar_system_id == hf_sys)
+        }),
+        "pre-seeded Homefront sites must remain unresolved before activation"
+    );
+    assert!(
+        !ctx.phased_asteroid_fields
+            .read()
+            .unwrap()
+            .contains_key(&phased_sys),
+        "phased cache must start empty before activation"
+    );
+
+    let (e0, c0) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let release = Arc::new(AtomicBool::new(false));
+    let holder_db = Arc::clone(&ctx.db);
+    let holder_release = Arc::clone(&release);
+    let holder = std::thread::spawn(move || {
+        holder_db.with_mut_snapshot(|_| {
+            held_tx.send(()).unwrap();
+            while !holder_release.load(Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+    });
+    held_rx.recv().unwrap();
+
+    for target_sys in [hf_sys, phased_sys] {
+        let spawn_ctx = Arc::clone(&ctx);
+        let _handle = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || spawn_ctx.systems.get_or_spawn(target_sys)),
+        )
+        .await
+        .expect("get_or_spawn must not deadlock while DB writer lock is held")
+        .expect("spawn_blocking join");
+        assert!(
+            ctx.systems.get_handle(target_sys).is_some(),
+            "deferred wake must register live handle for {target_sys}"
+        );
+    }
+    assert_eq!(ctx.db.state_epoch(), e0, "contended seed must skip DB writes");
+    assert_eq!(ctx.db.tx_commit_count(), c0, "contended seed must defer without DB commits");
+    assert!(
+        !ctx.phased_asteroid_fields
+            .read()
+            .unwrap()
+            .contains_key(&phased_sys),
+        "contended activation must defer phased field cache rehydration"
+    );
+
+    let hf_obs_id: i64 = 900_888_001;
+    let hf_handle = ctx.systems.get_handle(hf_sys).expect("live hf handle");
+    hf_handle
+        .test_with_ballpark_mut_async(move |bp| {
+            bp.add_ball(eve_destiny::Ball {
+                id: hf_obs_id,
+                type_id: 587,
+                position: glam::DVec3::new(5.0e11, 0.0, 0.0),
+                velocity: glam::DVec3::ZERO,
+                max_velocity: 300.0,
+                inertia: 1.0,
+                mass: 1_000_000.0,
+                radius: 40.0,
+                speed_fraction: 0.0,
+                mode: eve_destiny::MovementMode::Rigid,
+            });
+            bp.register_observer(hf_obs_id);
+            let _ = bp.drain_observer_events(hf_obs_id);
+        })
+        .await;
+
+    release.store(true, Ordering::Release);
+    holder.join().unwrap();
+
+    assert_eq!(
+        ctx.systems.run_content_maintenance_for_active_systems(1_776_520_060),
+        Ok(2)
+    );
+
+    let hf_gates: Vec<i64> = ctx.db.with_snapshot(|snap| {
+        snap.dungeon_runtime
+            .homefront_runtimes
+            .values()
+            .filter(|rt| rt.solar_system_id == hf_sys && !rt.completed && !rt.failed)
+            .map(|rt| rt.outer_gate_ball_id)
+            .collect()
+    });
+    assert!(!hf_gates.is_empty(), "deferred Homefront sites missing");
+    let phased_h = ctx.systems.get_handle(phased_sys).expect("live phased handle");
+    for _ in 0..50 {
+        if phased_h.view().balls.contains_key(&deferred_ast_id) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        phased_h.view().balls.contains_key(&deferred_ast_id),
+        "deferred persisted resource asteroid must rehydrate on tick"
+    );
+    assert!(
+        ctx.phased_asteroid_fields
+            .read()
+            .unwrap()
+            .get(&phased_sys)
+            .is_some_and(|f| f.signature_id == "PHS-T2B1-901"),
+        "deferred LiveHandle replay must rehydrate persisted Phased Asteroid Field cache"
+    );
+    let h = ctx.systems.get_handle(hf_sys).expect("live system handle");
+    for _ in 0..50 {
+        if hf_gates.iter().all(|gid| h.view().balls.contains_key(gid)) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let view = h.view();
+    for gid in &hf_gates {
+        let b = view
+            .balls
+            .get(gid)
+            .unwrap_or_else(|| panic!("deferred Homefront ball {gid} missing"));
+        assert_eq!(
+            b.mode,
+            eve_destiny::MovementMode::Rigid,
+            "deferred Homefront ball {gid} must be MovementMode::Rigid"
+        );
+    }
+    let (all_static, all_slim, obs_evs) = h
+        .test_with_ballpark_mut_async({
+            let gates = hf_gates.clone();
+            move |bp| {
+                let all_static = gates.iter().all(|gid| bp.static_ball_ids.contains(gid));
+                let all_slim = gates.iter().all(|gid| bp.ball_slim_meta.contains_key(gid));
+                let obs_evs = bp.drain_observer_events(hf_obs_id);
+                (all_static, all_slim, obs_evs)
+            }
+        })
+        .await;
+    assert!(all_static, "deferred Homefront balls must register in static_ball_ids");
+    assert!(all_slim, "deferred Homefront balls must populate SlimItemMeta");
+    for gid in &hf_gates {
+        assert!(
+            obs_evs.iter().any(|ev| matches!(ev, eve_destiny::DestinyEvent::AddBalls2 { balls } if balls.iter().any(|b| b.id == *gid))),
+            "cross-grid observer must receive AddBalls2 for deferred Homefront ball {gid}"
+        );
+    }
+    assert_eq!(
+        h.dynamic_ball_count.load(Ordering::Relaxed),
+        0,
+        "deferred Homefront Rigid balls must preserve empty-system hibernation count"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn homefront_provider_skips_non_homefront_systems_such_as_perimeter() {
+    let ctx = new_ctx(1_776_525_000);
+    for sys_id in [30_000_144_u32, 30_000_142_u32] {
+        let (ep0, cm0) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
+        let handle = ctx.systems.get_or_spawn(sys_id);
+        assert_eq!(ctx.db.state_epoch(), ep0, "unseeded activation of {sys_id} must perform 0 DB writes");
+        assert_eq!(ctx.db.tx_commit_count(), cm0, "unseeded activation of {sys_id} must perform 0 DB writes");
+        let view = handle.view();
+        assert!(
+            view.balls.keys().all(|&bid| !(1_897_000_000..1_898_000_000).contains(&bid)),
+            "unseeded activation of {sys_id} must spawn 0 Homefront beacon/gate balls"
+        );
+        ctx.db.with_snapshot(|snap| {
+            assert!(!snap.pve_special_sites.homefront_sites.contains_key(&sys_id));
+            assert!(
+                !snap
+                    .dungeon_runtime
+                    .homefront_runtimes
+                    .values()
+                    .any(|rt| rt.solar_system_id == sys_id)
+            );
+        });
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expired_seasonal_site_under_passive_catalog_cleans_up_without_respawning() {
+    let t0: u64 = 1_776_530_000;
+    let ctx = new_ctx(t0);
+    let t0_ft = ctx.now_blueos_filetime_ticks();
+    let jita: SolarSystemId = 30_000_142;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut cfg = crate::services::season_fsd::load_season_config(snap);
+        cfg.season_id = 77_542;
+        cfg.start_time_ft = t0_ft - 3_600 * 10_000_000;
+        cfg.end_time_ft = t0_ft + 3_600 * 10_000_000;
+        snap.seasons_and_campaigns.seasons_catalog.insert(cfg.season_id, cfg);
+        snap.seasons_and_campaigns.season_configuration = None;
+        snap.pve_special_sites
+            .seasonal_event_sites
+            .entry(jita)
+            .or_default()
+            .push(SeasonalEventSiteRecord {
+                instance_id: 1_895_000_777,
+                season_id: 77_542,
+                dungeon_id: 999_542,
+                dungeon_name: "Expired Passive Seasonal Site".into(),
+                solar_system_id: jita,
+                window_start_ft: 1,
+                window_end_ft: t0_ft - 10_000_000,
+                completed: false,
+                ..Default::default()
+            });
+    });
+
+    let _ = ctx.systems.get_or_spawn(jita);
+    ctx.db.with_snapshot(|snap| {
+        assert!(
+            snap.pve_special_sites
+                .seasonal_event_sites
+                .get(&jita)
+                .is_none_or(|l| l.is_empty()),
+            "expired seasonal site under passive seasons_catalog must clean up without spawning replacement"
+        );
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shattered_c1_c6_debris_field_c13_exclusion_and_cold_read_purity() {
+    use crate::services::wormhole_lifecycle_ops::system_wormhole_profile_sde;
+
+    let ctx = new_ctx(1_776_535_000);
+    let c13_sys = ctx
+        .sde
+        .solar_systems
+        .keys()
+        .copied()
+        .filter(|&sid| system_wormhole_profile_sde(&ctx.sde, sid).0 == 13)
+        .min()
+        .expect("SDE contains C13 WH");
+    let shattered_sys = ctx
+        .sde
+        .solar_systems
+        .keys()
+        .copied()
+        .filter(|&sid| {
+            let (c, _, shat, _) = system_wormhole_profile_sde(&ctx.sde, sid);
+            (1..=6).contains(&c) && shat
+        })
+        .min()
+        .expect("SDE contains shattered C1-C6 WH");
+    let kw = HashMap::new();
+
+    // 1. Cold read purity + C13 exclusion across dungeonInstanceCacheMgr & agency RPCs.
+    let mut sess = provision_space_gm_session(&ctx, "t2b_shat_c13", 90_542_301, c13_sys);
+    let mut shat_cold_sess =
+        provision_space_gm_session(&ctx, "t2b_shat_cold", 90_542_303, shattered_sys);
+    let (e0, c0) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
+
+    let c13_ore = ctx
+        .dispatch_rpc(&mut sess, "dungeonInstanceCacheMgr", None, "GetOreAnomalyInstances", &[], &kw, None)
+        .await
+        .expect("C13 GetOreAnomalyInstances");
+    let PyRep::Dict(c13_outer) = c13_ore else { panic!("expected Dict") };
+    if let Some((_, PyRep::Dict(c13_dungs))) = c13_outer.first() {
+        assert!(
+            !c13_dungs.iter().any(|(k, _)| k.as_i64() == Some(3790)),
+            "C13 must not advertise an unwarpable Shattered Debris Field (3790)"
+        );
+    }
+
+    for (svc, method, args) in [
+        ("dungeonInstanceCacheMgr", "GetCombatAnomalyInstances", Vec::new()),
+        ("dungeonInstanceCacheMgr", "GetOreAnomalyInstances", Vec::new()),
+        ("dungeonInstanceCacheMgr", "GetSignatureInstances", Vec::new()),
+        ("custom_agency_provider", "get_content_data", Vec::new()),
+    ] {
+        let rep = ctx.dispatch_rpc(&mut shat_cold_sess, svc, None, method, &args, &kw, None).await;
+        assert!(rep.is_ok(), "cold {svc}.{method} failed: {:?}", rep.err());
+    }
+    let cold_warp_err = ctx
+        .dispatch_rpc(
+            &mut shat_cold_sess,
+            "custom_agency_provider",
+            None,
+            "warp_to_content",
+            &[PyRep::keyval([("dungeonID", PyRep::Integer(3790))])],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("cold warp_to_content must fail closed without waking");
+    assert_eq!(cold_warp_err.code, "ShipNotInSpace");
+    assert_eq!((ctx.db.state_epoch(), ctx.db.tx_commit_count()), (e0, c0));
+    assert_eq!(ctx.systems.system_lifecycle_state(c13_sys), SystemLifecycleState::Cold);
+    assert_eq!(ctx.systems.system_lifecycle_state(shattered_sys), SystemLifecycleState::Cold);
+
+    // 2. Live shattered C1-C6 advertises and warps cleanly to Shattered Debris Field (3790).
+    let mut shat_sess = provision_space_gm_session(&ctx, "t2b_shat_live", 90_542_302, shattered_sys);
+    let shat_ship = shat_sess.ship_id.expect("ship");
+    let shat_h = ctx.systems.get_or_spawn(shattered_sys);
+    shat_h
+        .spawn_ball_with_combat(
+            eve_destiny::Ball {
+                id: shat_ship,
+                type_id: 587,
+                position: glam::DVec3::ZERO,
+                velocity: glam::DVec3::ZERO,
+                max_velocity: 350.0,
+                inertia: 0.5,
+                mass: 1_000_000.0,
+                radius: 50.0,
+                speed_fraction: 0.0,
+                mode: eve_destiny::MovementMode::Stop,
+            },
+            ctx.build_ship_combat_state(90_542_302, shat_ship, 587),
+        )
+        .await
+        .expect("spawn shattered ship ball");
+
+    let live_combat = ctx
+        .dispatch_rpc(&mut shat_sess, "dungeonInstanceCacheMgr", None, "GetCombatAnomalyInstances", &[], &kw, None)
+        .await
+        .expect("live GetCombatAnomalyInstances");
+    let live_ore = ctx
+        .dispatch_rpc(&mut shat_sess, "dungeonInstanceCacheMgr", None, "GetOreAnomalyInstances", &[], &kw, None)
+        .await
+        .expect("live GetOreAnomalyInstances");
+    let has_shd_entries = |rep: &PyRep| -> (usize, Option<i64>, Vec<u32>) {
+        let PyRep::Dict(outer) = rep else { return (0, None, Vec::new()) };
+        let Some((_, PyRep::Dict(inner))) = outer.first() else { return (0, None, Vec::new()) };
+        let keys: Vec<u32> = inner.iter().filter_map(|(k, _)| k.as_i64().and_then(|v| u32::try_from(v).ok())).collect();
+        let iid_3790 = inner.iter().find_map(|(k, v)| {
+            if k.as_i64() == Some(3790) {
+                if let PyRep::List(ids) = v {
+                    return ids.first().and_then(|x| x.as_i64());
+                }
+            }
+            None
+        });
+        (inner.len(), iid_3790, keys)
+    };
+    let (combat_len, combat_3790_iid, _) = has_shd_entries(&live_combat);
+    assert!(combat_len >= 1 && combat_3790_iid.is_some(), "live shattered C1-C6 must advertise 3790 in combat instances");
+    let (ore_len, ore_3790_iid, ore_keys) = has_shd_entries(&live_ore);
+    assert_eq!(ore_len, 1, "live shattered C1-C6 must advertise exactly 1 Shattered Debris Field entry, got {ore_keys:?}");
+    let ore_3790_iid = ore_3790_iid.expect("live shattered C1-C6 must advertise 3790 in ore instances");
+    let sde_shd_did = crate::services::mining_sites::find_dungeon_id(&ctx.sde, "Shattered Debris Field")
+        .expect("SDE Shattered Debris Field dungeon");
+    assert!(!ore_keys.contains(&sde_shd_did), "must not duplicate 3790 and SDE {sde_shd_did} in live GetOreAnomalyInstances");
+
+    // Warping via SDE 5605 (with deterministic synthetic instanceID) must resolve SHD-<sys> cleanly without double-seeding DNG-5605-*.
+    let synth_sde_shd_iid = crate::services::pve_dungeon_cache::registry_instance_id(&format!(
+        "DNG-{sde_shd_did}-{shattered_sys}"
+    ));
+    let warp_5605 = ctx
+        .dispatch_rpc(
+            &mut shat_sess,
+            "custom_agency_provider",
+            None,
+            "warp_to_content",
+            &[PyRep::keyval([
+                ("dungeonID", PyRep::Integer(i64::from(sde_shd_did))),
+                ("instanceID", PyRep::Integer(synth_sde_shd_iid)),
+            ])],
+            &kw,
+            None,
+        )
+        .await
+        .expect("live warp_to_content to Shattered Debris Field via SDE 5605 must resolve SHD-<sys>");
+    assert_eq!(warp_5605, PyRep::None);
+    ctx.db.with_snapshot(|snap| {
+        assert!(
+            !snap
+                .cosmic_anomalies
+                .get(&shattered_sys)
+                .is_some_and(|l| l.iter().any(|a| a.anomaly_type == "OreAnomaly")),
+            "warping via SDE 5605 must resolve active SHD-<sys> without triggering duplicate DNG-5605-* seeding"
+        );
+    });
+
+    // Reposition ship back to origin (stopped) so second warp via 3790 also runs end-to-end.
+    shat_h
+        .test_with_ballpark_mut_async(move |bp| {
+            if let Some(b) = bp.balls.get_mut(&shat_ship) {
+                b.position = glam::DVec3::ZERO;
+                b.velocity = glam::DVec3::ZERO;
+                b.mode = eve_destiny::MovementMode::Stop;
+            }
+        })
+        .await;
+    let warp_res = ctx
+        .dispatch_rpc(
+            &mut shat_sess,
+            "custom_agency_provider",
+            None,
+            "warp_to_content",
+            &[PyRep::keyval([
+                ("dungeonID", PyRep::Integer(3790)),
+                ("instanceID", PyRep::Integer(ore_3790_iid)),
+            ])],
+            &kw,
+            None,
+        )
+        .await
+        .expect("live warp_to_content to Shattered Debris Field (3790) must succeed");
+    assert_eq!(warp_res, PyRep::None);
+
+    // 3. Clearing SHD-<sys> suppresses both 3790 and SDE 5605 re-advertisement and rejects warp with SiteNotFound.
+    shat_h
+        .test_with_ballpark_mut_async(move |bp| {
+            if let Some(b) = bp.balls.get_mut(&shat_ship) {
+                b.position = glam::DVec3::ZERO;
+                b.velocity = glam::DVec3::ZERO;
+                b.mode = eve_destiny::MovementMode::Stop;
+            }
+        })
+        .await;
+    let shd_site_id = format!("SHD-{shattered_sys}");
+    crate::services::pve_exploration::with_pve_exploration_reg(&ctx, |reg| {
+        if let Some(list) = reg.sites_by_system.get_mut(&shattered_sys) {
+            for s in list.iter_mut() {
+                if s.site_category == "ShatteredDebris" || s.site_id == shd_site_id {
+                    s.cleared = true;
+                }
+            }
+        }
+    });
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(list) = snap.cosmic_anomalies.get_mut(&shattered_sys) {
+            for a in list.iter_mut() {
+                if a.anomaly_id == shd_site_id {
+                    a.cleared = true;
+                }
+            }
+        }
+    });
+    let cleared_ore = ctx
+        .dispatch_rpc(&mut shat_sess, "dungeonInstanceCacheMgr", None, "GetOreAnomalyInstances", &[], &kw, None)
+        .await
+        .expect("cleared GetOreAnomalyInstances");
+    assert_eq!(has_shd_entries(&cleared_ore).0, 0, "cleared SHD-<sys> must suppress 3790 and SDE {sde_shd_did}");
+    for cleared_did in [3790_u32, sde_shd_did] {
+        let err = ctx
+            .dispatch_rpc(
+                &mut shat_sess,
+                "custom_agency_provider",
+                None,
+                "warp_to_content",
+                &[PyRep::keyval([("dungeonID", PyRep::Integer(i64::from(cleared_did)))])],
+                &kw,
+                None,
+            )
+            .await
+            .expect_err("cleared SHD-<sys> warp must reject with SiteNotFound");
+        assert_eq!(err.code, "SiteNotFound");
+    }
 }

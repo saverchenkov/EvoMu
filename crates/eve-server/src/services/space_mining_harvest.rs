@@ -1228,26 +1228,26 @@ fn plan_wh_ore_guard_hydration_waves(
 }
 
 pub(crate) fn hydrate_wormhole_ore_guards_in_seed_ctx(
-    seed_ctx: &mut crate::system_actor::SystemContentSeedContext<'_>,
+    target: &mut crate::services::pve_content_providers::ActivationBallSink<'_, '_>,
     sde: &eve_sde::SdeRegistry,
     db: &eve_db::WorldRepository,
 ) {
-    if !seed_ctx.db_read_safe {
+    if !target.db_read_safe() {
         return;
     }
-    let sys_id = seed_ctx.solar_system_id;
+    let sys_id = target.solar_system_id();
     let unhydrated: Vec<_> = collect_wh_ore_anoms_matching_sde(db, sys_id)
         .into_iter()
-        .filter(|(aid, _, _)| seed_ctx.claim_wh_ore_anomaly_hydration(aid))
+        .filter(|(aid, _, _)| target.claim_wh_ore_anomaly_hydration(aid))
         .collect();
     if unhydrated.is_empty() {
         return;
     }
-    let existing: Vec<eve_destiny::Ball> = seed_ctx.ballpark.balls.values().cloned().collect();
+    let existing = target.snapshot_balls();
     let waves = plan_wh_ore_guard_hydration_waves(db, unhydrated, &existing);
     for (gid, npc_tid, gpos) in waves {
         let (ball, cs, npc_meta) = build_wh_ore_guard_ball_and_meta(sde, npc_tid, gid, gpos);
-        seed_ctx.spawn_ball_with_meta(ball, cs, npc_meta);
+        target.spawn_ball_with_meta(ball, cs, npc_meta);
     }
 }
 

@@ -137,9 +137,17 @@ fn homefront_seeding_security_filtering_and_rpc_queries() {
     });
 
     with_pve_special_reg(&ctx, |reg| {
-        ensure_homefront_sites_for_system_locked(&ctx, reg, 31_000_001);
+        crate::services::pve_homefront_lifecycle::seed_homefront_records_for_system_in_reg(
+            &ctx.sde,
+            reg,
+            31_000_001,
+        );
         assert!(reg.homefront_sites.get(&31_000_001).is_some_and(|v| v.is_empty()));
-        ensure_homefront_sites_for_system_locked(&ctx, reg, hs_sys);
+        crate::services::pve_homefront_lifecycle::seed_homefront_records_for_system_in_reg(
+            &ctx.sde,
+            reg,
+            hs_sys,
+        );
     });
 
     assert_eq!(

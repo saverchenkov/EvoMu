@@ -29,7 +29,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-pub(crate) use pve_dungeon_content_build::build_wiki_deadspace_rooms;
+pub(crate) use pve_dungeon_content_build::{
+    build_wiki_deadspace_rooms, build_wiki_deadspace_rooms_db,
+};
 #[cfg(test)]
 pub(super) use pve_dungeon_content_build::{
     build_wiki_objectives, effective_wave_spawn_chance_bps, is_valid_combat_npc_type,
@@ -787,20 +789,22 @@ fn load_default_wiki_catalog_once() -> Option<Arc<WikiPveCatalog>> {
 /// both unit (`--lib`) and integration (`tests/it/`) tests stay isolated from any host-local
 /// `data/wiki_pve_content.json` (`#1583`); production server startup opts in explicitly via
 /// `ctx.db.set_host_wiki_pve_catalog_autoload(true)`.
-pub fn get_active_wiki_pve_catalog(ctx: &ServerContext) -> Option<Arc<WikiPveCatalog>> {
-    if let Some(cached_or_override) = ctx
-        .db
+pub fn get_active_wiki_pve_catalog_db(db: &eve_db::WorldRepository) -> Option<Arc<WikiPveCatalog>> {
+    if let Some(cached_or_override) = db
         .get_transient_runtime_slot::<WikiPveCatalog>(WIKI_PVE_CATALOG_SLOT_KEY)
     {
         return cached_or_override;
     }
-    if !ctx.db.host_wiki_pve_catalog_autoload() {
+    if !db.host_wiki_pve_catalog_autoload() {
         return None;
     }
     let loaded = load_default_wiki_catalog_once();
-    ctx.db
-        .set_transient_runtime_slot(WIKI_PVE_CATALOG_SLOT_KEY, loaded.clone());
+    db.set_transient_runtime_slot(WIKI_PVE_CATALOG_SLOT_KEY, loaded.clone());
     loaded
+}
+
+pub fn get_active_wiki_pve_catalog(ctx: &ServerContext) -> Option<Arc<WikiPveCatalog>> {
+    get_active_wiki_pve_catalog_db(&ctx.db)
 }
 
 fn normalize_site_lookup_name(raw: &str) -> String {

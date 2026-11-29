@@ -4,10 +4,10 @@
 
 use crate::router::ServerContext;
 use crate::services::pve_dungeon_editor::{
-    build_default_rooms_for_sde_dungeon, ensure_dungeon_rooms_seeded,
-    get_dungeon_or_room_mwd_override, handle_gm_dungeon_editor_op,
-    is_dungeon_or_room_mwd_disallowed, set_dungeon_disallow_mwd, set_room_disallow_mwd,
-    DungeonEditorStore,
+    build_default_rooms_for_sde_dungeon, get_dungeon_or_room_mwd_override,
+    handle_gm_dungeon_editor_op, is_dungeon_or_room_mwd_disallowed,
+    materialize_dungeon_rooms_in_store, resolve_dungeon_rooms_readonly, set_dungeon_disallow_mwd,
+    set_room_disallow_mwd, DungeonEditorStore,
 };
 use eve_db::clock::VirtualServerClock;
 use eve_db::WorldRepository;
@@ -103,7 +103,10 @@ fn default_store_seeding_gas_asteroid_empty_and_mwd_override_precedence_kill_mut
     let empty_d = ctx.sde.dungeons.get(&880_003).unwrap().clone();
     assert!(build_default_rooms_for_sde_dungeon(&ctx, &empty_d).is_empty());
 
-    let _ = ensure_dungeon_rooms_seeded(&ctx, &ast_d);
+    let commits_ro = ctx.db.tx_commit_count();
+    assert!(!resolve_dungeon_rooms_readonly(&ctx, &ast_d).is_empty());
+    assert_eq!(ctx.db.tx_commit_count(), commits_ro);
+    let _ = materialize_dungeon_rooms_in_store(&ctx, 880_001);
     assert_eq!(get_dungeon_or_room_mwd_override(&ctx, 880_001, None), None);
     assert_eq!(get_dungeon_or_room_mwd_override(&ctx, 880_001, Some(999_999)), None);
     set_dungeon_disallow_mwd(&ctx, 880_001, true);

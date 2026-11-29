@@ -396,6 +396,7 @@ async fn test_d6_pve_progress_and_abyssal_restart_durable_across_sqlite_restart(
             snap.item_positions.insert(s2, trace_origin);
         });
         let _ = ctx.systems.get_or_spawn(JITA_SYSTEM_ID).set_ball_position(s2, glam::DVec3::from_array(trace_origin)).await;
+        ctx.systems.run_content_maintenance_for_active_systems(ctx.now_unix_secs()).expect("seasonal maintenance");
 
         call(&ctx, &mut sess_p1, "dungeonInstanceCacheMgr", "GetCombatAnomalyInstances", &[]).await.expect("GetCombatAnomalyInstances");
         call(&ctx, &mut sess_p1, "dungeonInstanceCacheMgr", "GetSignatureInstances", &[]).await.expect("GetSignatureInstances");
@@ -492,8 +493,11 @@ async fn test_d6_pve_progress_and_abyssal_restart_durable_across_sqlite_restart(
         assert_eq!(tracker_after.dict_get("anomalyCount").and_then(|v| v.as_i64()), Some(2), "surviving Guristas Watch + seasonal event site");
         let Some(PyRep::Rowset { rows: anom_rows, .. }) = tracker_after.dict_get("anomalies") else { panic!("Expected anomalies rowset") };
         assert_eq!(anom_rows.iter().filter(|r| r[1].as_str() == Some("Combat")).count(), 1);
-        assert_eq!(anom_rows[0][0].as_str(), Some("PVE-ANOM-30000142-2"));
-        assert_eq!([anom_rows[0][4].as_f64().unwrap(), anom_rows[0][5].as_f64().unwrap(), anom_rows[0][6].as_f64().unwrap()], [30_000_000_000.0, 12_000_000_000.0, -8_000_000_000.0]);
+        let combat_row = anom_rows
+            .iter()
+            .find(|r| r[0].as_str() == Some("PVE-ANOM-30000142-2"))
+            .expect("surviving Guristas Watch anomaly row");
+        assert_eq!([combat_row[4].as_f64().unwrap(), combat_row[5].as_f64().unwrap(), combat_row[6].as_f64().unwrap()], [30_000_000_000.0, 12_000_000_000.0, -8_000_000_000.0]);
         let anoms_cache = call(&ctx, &mut sess_p1, "dungeonInstanceCacheMgr", "GetCombatAnomalyInstances", &[]).await.expect("GetCombatAnomalyInstances after restart");
         assert!(!format!("{anoms_cache:?}").contains("2134") && format!("{anoms_cache:?}").contains("1215"));
 

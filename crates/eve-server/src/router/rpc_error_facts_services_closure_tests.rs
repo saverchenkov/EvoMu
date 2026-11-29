@@ -767,7 +767,7 @@ async fn space_warp_jump_handlers_emit_typed_facts_for_target_cap_warp_and_space
 
 #[tokio::test]
 async fn pve_dungeon_cache_editor_and_runtime_rpc_emit_typed_facts() {
-    let mut ctx = test_ctx();
+    let base_ctx = test_ctx();
     let uid = 93_301_u64;
     let char_id = 93_301_001_i64;
     let corp_id = 98_303_001_i64;
@@ -776,8 +776,9 @@ async fn pve_dungeon_cache_editor_and_runtime_rpc_emit_typed_facts() {
     let ship_id = 1_933_000_100_i64;
     let kw = HashMap::new();
 
+    let mut sde = std::sync::Arc::clone(&base_ctx.sde);
     {
-        let sde_mut = std::sync::Arc::make_mut(&mut ctx.sde);
+        let sde_mut = std::sync::Arc::make_mut(&mut sde);
         if !sde_mut.solar_systems.contains_key(&ore_sys_id) {
             let mut mid_sys = sde_mut
                 .solar_systems
@@ -791,20 +792,19 @@ async fn pve_dungeon_cache_editor_and_runtime_rpc_emit_typed_facts() {
     }
 
     // Ensure "Small Kernite and Omber Deposit" resolves in both real SDE and TestSde
-    if !ctx
-        .sde
+    if !sde
         .dungeons
         .values()
         .any(|d| d.name.trim() == "Small Kernite and Omber Deposit")
     {
         let ore_did = 990_101_u32;
-        upsert_test_type(&mut ctx.sde, 34, 17453, 460, 25, &[]);
-        upsert_test_type(&mut ctx.sde, 34, 17452, 460, 25, &[]);
-        upsert_test_type(&mut ctx.sde, 34, 20, 460, 25, &[]);
-        upsert_test_type(&mut ctx.sde, 34, 17868, 461, 25, &[]);
-        upsert_test_type(&mut ctx.sde, 34, 17867, 461, 25, &[]);
-        upsert_test_type(&mut ctx.sde, 34, 1227, 461, 25, &[]);
-        let sde_mut = std::sync::Arc::make_mut(&mut ctx.sde);
+        upsert_test_type(&mut sde, 34, 17453, 460, 25, &[]);
+        upsert_test_type(&mut sde, 34, 17452, 460, 25, &[]);
+        upsert_test_type(&mut sde, 34, 20, 460, 25, &[]);
+        upsert_test_type(&mut sde, 34, 17868, 461, 25, &[]);
+        upsert_test_type(&mut sde, 34, 17867, 461, 25, &[]);
+        upsert_test_type(&mut sde, 34, 1227, 461, 25, &[]);
+        let sde_mut = std::sync::Arc::make_mut(&mut sde);
         sde_mut.dungeons.insert(
             ore_did,
             DungeonTemplate {
@@ -827,6 +827,7 @@ async fn pve_dungeon_cache_editor_and_runtime_rpc_emit_typed_facts() {
             ],
         );
     }
+    let ctx = crate::router::ServerContext::with_sde_and_repository(sde, std::sync::Arc::clone(&base_ctx.db));
 
     seed_char_in_ctx(&ctx, uid, char_id, corp_id, ore_sys_id, None, ship_id);
     ctx.db.with_mut_snapshot(|snap| {

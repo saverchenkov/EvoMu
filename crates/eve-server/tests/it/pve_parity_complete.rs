@@ -6008,6 +6008,9 @@ async fn test_pve_seasonal_event_sites_and_loot_tables() {
         cfg.end_time_ft = now_ft + 3_600 * 10_000_000;
         snap.seasons_and_campaigns.season_configuration = Some(cfg);
     });
+    ctx.systems
+        .run_content_maintenance_for_active_systems(ctx.now_unix_secs())
+        .expect("Crimson Harvest maintenance");
 
     let PyRep::Dict(anom_dict) = rpc(
         &ctx,
@@ -6287,6 +6290,9 @@ async fn test_pve_seasonal_event_sites_and_loot_tables() {
         cfg.end_time_ft = now_ft_cooldown + 7_200 * 10_000_000;
         snap.seasons_and_campaigns.season_configuration = Some(cfg);
     });
+    ctx.systems
+        .run_content_maintenance_for_active_systems(ctx.now_unix_secs())
+        .expect("Winter Nexus cooldown maintenance");
     let _ = rpc(&ctx, &mut sess, "dungeonInstanceCacheMgr", "GetCombatAnomalyInstances", &[])
         .await
         .expect("Cooldown GetCombatAnomalyInstances");
@@ -6314,6 +6320,9 @@ async fn test_pve_seasonal_event_sites_and_loot_tables() {
         cfg.end_time_ft = now_ft2 + 1_800 * 10_000_000;
         snap.seasons_and_campaigns.season_configuration = Some(cfg);
     });
+    ctx.systems
+        .run_content_maintenance_for_active_systems(ctx.now_unix_secs())
+        .expect("Winter Nexus cooldown maintenance");
     let _ = rpc(&ctx, &mut sess, "dungeonInstanceCacheMgr", "GetCombatAnomalyInstances", &[])
         .await
         .expect("Winter Nexus GetCombatAnomalyInstances");
@@ -6424,6 +6433,9 @@ async fn test_pve_seasonal_event_sites_and_loot_tables() {
     }
 
     ctx.db.clock().advance_secs(7_200);
+    ctx.systems
+        .run_content_maintenance_for_active_systems(ctx.now_unix_secs())
+        .expect("expired seasonal maintenance");
     let _ = rpc(&ctx, &mut sess, "dungeonInstanceCacheMgr", "GetCombatAnomalyInstances", &[])
         .await
         .expect("Expired GetCombatAnomalyInstances");
@@ -6479,6 +6491,9 @@ async fn test_pve_seasonal_sqlite_restart_hacking_and_repeat_hack_guard() {
         cfg.end_time_ft = now_ft + 7_200 * 10_000_000;
         snap.seasons_and_campaigns.season_configuration = Some(cfg);
     });
+    ctx1.systems
+        .run_content_maintenance_for_active_systems(ctx1.now_unix_secs())
+        .expect("Crimson Harvest SQLite maintenance");
     let _ = rpc(&ctx1, &mut sess1, "dungeonInstanceCacheMgr", "GetCombatAnomalyInstances", &[])
         .await
         .expect("spawn Crimson Harvest into SQLite");

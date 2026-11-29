@@ -13,8 +13,10 @@ use crate::services::pve_special_sites_combat::{
     load_seasonal_site_details_map, mutate_seasonal_exploration_reg_in_snap,
     remove_seasonal_exploration_sites_in_snap, resolve_seasonal_event_spec,
     save_seasonal_cooldown_store, save_seasonal_site_details_map, seasonal_site_valid_in_snap,
-    seasonal_system_lock, SeasonalSiteDetails,
+    SeasonalSiteDetails,
 };
+#[cfg(any(test, feature = "testkit"))]
+use crate::services::pve_special_sites_combat::seasonal_system_lock;
 use crate::services::season_fsd::SeasonConfig;
 use eve_db::WorldRepository;
 use eve_sde::SolarSystemId;
@@ -30,6 +32,7 @@ type SeasonalNpcBuild = (
 
 struct PreparedSeasonalSites {
     active_season: Option<SeasonConfig>,
+    can_auto_reserve: bool,
     expired_balls: Vec<i64>,
     expired_relay_balls: Vec<i64>,
     active_sites: Vec<SeasonalEventSiteRecord>,
@@ -240,6 +243,7 @@ fn build_seasonal_relay_ball_parts(
 }
 
 /// Spawns the pinned stationary seasonal `SHK-*` data relay ball in `sys_handle`.
+#[cfg(any(test, feature = "testkit"))]
 async fn spawn_seasonal_relay_ball(
     sys_handle: &crate::system_actor::SystemHandle,
     sde: &eve_sde::SdeRegistry,
@@ -352,7 +356,15 @@ fn expire_and_prepare_seasonal_sites_in_locks(
     now_ft: i64,
     now_sec: u64,
 ) -> PreparedSeasonalSites {
-    let (active_season, expired_balls, expired_relay_balls, active_sites, details_by_iid, ai_present) =
+    let (
+        active_season,
+        can_auto_reserve,
+        expired_balls,
+        expired_relay_balls,
+        active_sites,
+        details_by_iid,
+        ai_present,
+    ) =
         crate::services::combat_crimewatch::with_mut_combat_runtime_tx_locks(
             db,
             combat_ephemeral,
@@ -546,8 +558,11 @@ fn expire_and_prepare_seasonal_sites_in_locks(
                     }
                 }
 
+                let can_auto_reserve =
+                    should_auto_reserve_seasonal_site(snap, sys_id, now_ft, now_sec);
                 (
                     active_season,
+                    can_auto_reserve,
                     exp_balls,
                     expired_relay_balls,
                     active,
@@ -558,6 +573,7 @@ fn expire_and_prepare_seasonal_sites_in_locks(
         );
     PreparedSeasonalSites {
         active_season,
+        can_auto_reserve,
         expired_balls,
         expired_relay_balls,
         active_sites,
@@ -816,6 +832,7 @@ where
     )
 }
 
+#[cfg(any(test, feature = "testkit"))]
 async fn reconcile_post_spawn_seasonal_balls(
     ctx: &ServerContext,
     sys_handle: &crate::system_actor::SystemHandle,
@@ -844,8 +861,9 @@ fn reserve_seasonal_site_in_snap(
     db: &WorldRepository,
     sys_id: SolarSystemId,
     season: &SeasonConfig,
-    now_sec: u64,
+    now_override: Option<(i64, u64)>,
 ) -> SeasonalSpawnReservation {
+    let (_, now_sec) = resolve_seasonal_clock(db, now_override);
     let cooldown_active = db.with_snapshot(|snap| {
         load_seasonal_cooldown_store(snap)
             .until_by_system
@@ -861,8 +879,7 @@ fn reserve_seasonal_site_in_snap(
     let pre_spec = resolve_seasonal_event_spec(sde, season, sys_id);
 
     db.with_mut_snapshot(|snap| {
-        let now_ft_res = db.clock().now_blueos_filetime_ticks();
-        let now_sec_res = filetime_to_unix_secs(now_ft_res);
+        let (now_ft_res, now_sec_res) = resolve_seasonal_clock(db, now_override);
         let Some(live_season) = active_season_in_snapshot(snap, now_ft_res) else {
             return SeasonalSpawnReservation::Inactive;
         };
@@ -1033,6 +1050,29 @@ fn reserve_seasonal_site_in_snap(
     })
 }
 
+/// Returns `true` when an unpopulated system should auto-reserve a seasonal site: requires an
+/// active season AND either an explicit `season_configuration` or an elapsed per-system cooldown
+/// (`until_by_system`), so passive `default_fsd_seasons` catalog loads (`AdvanceClock` /
+/// `reload_fsd_data`) never spawn seasonal NPCs into empty systems.
+fn should_auto_reserve_seasonal_site(
+    snap: &eve_db::WorldStateSnapshot,
+    sys_id: SolarSystemId,
+    now_ft: i64,
+    now_sec: u64,
+) -> bool {
+    if active_season_in_snapshot(snap, now_ft).is_none() {
+        return false;
+    }
+    let cooldown_until = load_seasonal_cooldown_store(snap)
+        .until_by_system
+        .get(&sys_id)
+        .copied();
+    if cooldown_until.is_some_and(|until| now_sec < until) {
+        return false;
+    }
+    snap.seasons_and_campaigns.season_configuration.is_some() || cooldown_until.is_some()
+}
+
 fn seasonal_system_needs_sync_ro<F>(
     db: &WorldRepository,
     combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<
@@ -1041,17 +1081,21 @@ fn seasonal_system_needs_sync_ro<F>(
     sys_id: SolarSystemId,
     now_ft: i64,
     now_sec: u64,
+    allow_reserve: bool,
     has_ball: F,
 ) -> bool
 where
     F: Fn(i64) -> bool,
 {
     let check = db.with_snapshot(|snap| {
-        let sites = snap.pve_special_sites.seasonal_event_sites.get(&sys_id)?;
-        if sites.is_empty() {
-            return None;
-        }
-        let active_season_id = active_season_in_snapshot(snap, now_ft).map(|a| a.season_id);
+        let active_season = active_season_in_snapshot(snap, now_ft);
+        let sites = snap.pve_special_sites.seasonal_event_sites.get(&sys_id);
+        let Some(sites) = sites.filter(|l| !l.is_empty()) else {
+            let needs_spawn =
+                allow_reserve && should_auto_reserve_seasonal_site(snap, sys_id, now_ft, now_sec);
+            return Some((needs_spawn, Vec::new(), Vec::new()));
+        };
+        let active_season_id = active_season.map(|a| a.season_id);
         let details_map = load_seasonal_site_details_map(snap);
         let exp_reg_sites = snap
             .owner_notes
@@ -1134,9 +1178,16 @@ fn sync_seasonal_event_sites_with_target(
     now_ft: i64,
     now_sec: u64,
 ) {
-    if !seasonal_system_needs_sync_ro(db, combat_ephemeral, sys_id, now_ft, now_sec, |bid| {
-        target.has_ball(bid)
-    }) {
+    let allow_reserve = sde.solar_systems.contains_key(&sys_id);
+    if !seasonal_system_needs_sync_ro(
+        db,
+        combat_ephemeral,
+        sys_id,
+        now_ft,
+        now_sec,
+        allow_reserve,
+        |bid| target.has_ball(bid),
+    ) {
         return;
     }
     let prepared = expire_and_prepare_seasonal_sites_in_locks(
@@ -1150,35 +1201,62 @@ fn sync_seasonal_event_sites_with_target(
         target.remove_ball(*bid);
     }
 
+    let mut spawned_relays: Vec<(i64, i64)> = Vec::new();
+    let mut npc_checks: Vec<(i64, i64, Option<ExtendedNpcEntity>)> = Vec::new();
+
     if !prepared.active_sites.is_empty() {
         let missing = collect_missing_seasonal_spawns_with(sde, sys_id, &prepared, |bid| {
             target.ball_pos(bid)
         });
         let (surviving_relays, surviving_ai_only, surviving_npcs) =
             filter_surviving_seasonal_spawns(db, sys_id, missing, Some((now_ft, now_sec)));
-        let mut spawned_relays = Vec::with_capacity(surviving_relays.len());
+        spawned_relays.reserve(surviving_relays.len());
         for (iid, relay_bid, relay_tid, relay_pos) in surviving_relays {
             target.spawn_relay(sde, relay_bid, relay_tid, relay_pos);
             spawned_relays.push((iid, relay_bid));
         }
-        let mut npc_checks = surviving_ai_only;
+        npc_checks.extend(surviving_ai_only);
         for (iid, bid, ball, cs, npc_meta, entity) in surviving_npcs {
             target.spawn_npc(ball, cs, npc_meta);
             npc_checks.push((iid, bid, Some(entity)));
         }
-        if !npc_checks.is_empty() || !spawned_relays.is_empty() {
-            let (stale_balls, _) = reconcile_post_spawn_seasonal_balls_with_locks(
-                db,
-                combat_ephemeral,
-                sys_id,
-                Some((now_ft, now_sec)),
-                |bid| target.has_ball(bid),
-                npc_checks,
-                &spawned_relays,
-            );
-            for bid in stale_balls {
-                target.remove_ball(bid);
+    } else if prepared.can_auto_reserve {
+        if let Some(season) = prepared
+            .active_season
+            .filter(|_| sde.solar_systems.contains_key(&sys_id))
+        {
+            if let SeasonalSpawnReservation::Created {
+                instance_id,
+                relay_bid,
+                relay_type_id,
+                relay_pos,
+                npc_spawns,
+            } = reserve_seasonal_site_in_snap(sde, db, sys_id, &season, Some((now_ft, now_sec)))
+            {
+                target.spawn_relay(sde, relay_bid, relay_type_id, relay_pos);
+                spawned_relays.push((instance_id, relay_bid));
+                npc_checks.reserve(npc_spawns.len());
+                for (ball, cs, npc_meta, entity) in npc_spawns {
+                    let bid = ball.id;
+                    target.spawn_npc(ball, cs, npc_meta);
+                    npc_checks.push((instance_id, bid, Some(entity)));
+                }
             }
+        }
+    }
+
+    if !npc_checks.is_empty() || !spawned_relays.is_empty() {
+        let (stale_balls, _) = reconcile_post_spawn_seasonal_balls_with_locks(
+            db,
+            combat_ephemeral,
+            sys_id,
+            Some((now_ft, now_sec)),
+            |bid| target.has_ball(bid),
+            npc_checks,
+            &spawned_relays,
+        );
+        for bid in stale_balls {
+            target.remove_ball(bid);
         }
     }
 }
@@ -1192,7 +1270,7 @@ pub(crate) fn sync_seasonal_event_sites_in_seed_ctx(
         crate::services::combat_crimewatch::CombatRuntimeState,
     >,
 ) {
-    if !seed_ctx.db_read_safe {
+    if !seed_ctx.db_read_safe || !sde.solar_systems.contains_key(&seed_ctx.solar_system_id) {
         return;
     }
     let sys_id = seed_ctx.solar_system_id;
@@ -1266,13 +1344,16 @@ pub(crate) fn tick_seasonal_event_sites_for_system_sync(
     sys_id: SolarSystemId,
     now_sec: u64,
 ) {
-    let has_sites = db.with_snapshot(|snap| {
+    let now_ft = crate::sp6_lifecycle::unix_to_filetime(now_sec);
+    let allow_reserve = sde.solar_systems.contains_key(&sys_id);
+    let should_run = db.with_snapshot(|snap| {
         snap.pve_special_sites
             .seasonal_event_sites
             .get(&sys_id)
             .is_some_and(|list| !list.is_empty())
+            || (allow_reserve && should_auto_reserve_seasonal_site(snap, sys_id, now_ft, now_sec))
     });
-    if !has_sites {
+    if !should_run {
         return;
     }
     sync_seasonal_event_sites_with_target(
@@ -1281,13 +1362,14 @@ pub(crate) fn tick_seasonal_event_sites_for_system_sync(
         combat_ephemeral,
         SeasonalBallTarget::LiveHandle(handle),
         sys_id,
-        crate::sp6_lifecycle::unix_to_filetime(now_sec),
+        now_ft,
         now_sec,
     );
 }
 
 /// Ensures seasonal event sites for `sys_id` ONLY when `sys_id` is already loaded/live; fails
 /// closed with no actor wake and no DB write if `sys_id` is cold (`#1542`).
+#[cfg(test)]
 pub(crate) async fn ensure_seasonal_event_sites_if_live_for_system(
     ctx: &ServerContext,
     sys_id: SolarSystemId,
@@ -1305,6 +1387,7 @@ pub async fn ensure_seasonal_event_sites_for_system(
     ensure_seasonal_event_sites_inner(ctx, sys_id, true).await
 }
 
+#[cfg(any(test, feature = "testkit"))]
 async fn ensure_seasonal_event_sites_inner(
     ctx: &ServerContext,
     sys_id: SolarSystemId,
@@ -1411,7 +1494,7 @@ async fn ensure_seasonal_event_sites_inner(
         if !allow_wake && ctx.systems.get_handle(sys_id).is_none() {
             return prepared.active_sites;
         }
-        match reserve_seasonal_site_in_snap(&ctx.sde, &ctx.db, sys_id, &season, now_sec) {
+        match reserve_seasonal_site_in_snap(&ctx.sde, &ctx.db, sys_id, &season, None) {
             SeasonalSpawnReservation::AlreadyPresent(existing) => return existing,
             SeasonalSpawnReservation::CooldownBlocked | SeasonalSpawnReservation::Inactive => {
                 return prepared.active_sites;

@@ -1170,7 +1170,59 @@ async fn test_pochven_hypnosian_sleepers_and_60pct_loot_drop() {
         "Pochven beyonce bind must spawn Faded/normal/Aroused Hypnosian Sleepers near Pochven celestials"
     );
 
-    // 3b. Ore anomalies (SDE 8974 / 8987..=8991)
+    // 3b. Ore anomalies (SDE 8974 / 8987..=8991 — materialized on demand by live agency warp)
+    let ore_rep = wire_ok(
+        &ctx,
+        &mut hunter.sess,
+        "dungeonInstanceCacheMgr",
+        None,
+        "GetOreAnomalyInstances",
+        &[],
+    )
+    .await;
+    let (ore_did, ore_iid) = match ore_rep {
+        PyRep::Dict(outer) => outer
+            .into_iter()
+            .find(|(k, _)| k.as_i64() == Some(i64::from(pochven_sys_id)))
+            .and_then(|(_, v)| match v {
+                PyRep::Dict(inner) => inner.into_iter().find_map(|(dk, dv)| {
+                    let did = dk.as_i64()?;
+                    if did != 8974 && !(8987..=8991).contains(&did) {
+                        return None;
+                    }
+                    match dv {
+                        PyRep::List(ids) => {
+                            ids.first().and_then(|i| i.as_i64()).map(|iid| (did, iid))
+                        }
+                        _ => None,
+                    }
+                }),
+                PyRep::List(items) => items.into_iter().find_map(|item| {
+                    let did = item.dict_get("dungeonID").and_then(|v| v.as_i64())?;
+                    if did != 8974 && !(8987..=8991).contains(&did) {
+                        return None;
+                    }
+                    let iid = item.dict_get("instanceID").and_then(|v| v.as_i64())?;
+                    Some((did, iid))
+                }),
+                _ => None,
+            })
+            .expect("Pochven GetOreAnomalyInstances must advertise SDE 8974 / 8987..=8991"),
+        other => panic!("GetOreAnomalyInstances expected Dict, got {other:?}"),
+    };
+    common::slash_cmd(&ctx, &mut hunter.sess, "/heal").await;
+    wire_ok(
+        &ctx,
+        &mut hunter.sess,
+        "custom_agency_provider",
+        None,
+        "warp_to_content",
+        &[PyRep::keyval([
+            ("instanceID", PyRep::Integer(ore_iid)),
+            ("dungeonID", PyRep::Integer(ore_did)),
+        ])],
+    )
+    .await;
     let ore_anom_pos = ctx
         .db
         .with_snapshot(|snap| {
@@ -1178,9 +1230,20 @@ async fn test_pochven_hypnosian_sleepers_and_60pct_loot_drop() {
                 .get(&pochven_sys_id)
                 .and_then(|list| list.iter().find(|a| a.anomaly_type == "OreAnomaly").map(|a| a.position))
         })
-        .expect("Pochven beyonce bind must seed SDE Pochven OreAnomaly");
+        .expect("Pochven live agency warp must materialize SDE Pochven OreAnomaly");
+    let ore_hypnosians: Vec<(i64, u32, DVec3)> = list_npc_entities_in_system(&ctx, pochven_sys_id)
+        .into_iter()
+        .filter(|n| n.archetype == hypnosian_archetype)
+        .filter_map(|n| sys_handle.get_ball_position_sync(n.ball_id).map(|p| (n.ball_id, n.type_id, p)))
+        .collect();
+    let ore_center = DVec3::from_array(ore_anom_pos);
+    let ore_has_all_tiers = [56_337_u32, 56_328, 56_319].iter().all(|&tid| {
+        ore_hypnosians
+            .iter()
+            .any(|&(_, npc_tid, pos)| npc_tid == tid && pos.distance(ore_center) <= 30_000.0)
+    });
     assert!(
-        has_all_tiers_near(DVec3::from_array(ore_anom_pos), 30_000.0),
+        ore_has_all_tiers,
         "Pochven OreAnomaly must spawn Faded/normal/Aroused Hypnosian Sleeper defenders"
     );
 
@@ -1232,6 +1295,26 @@ async fn test_pochven_hypnosian_sleepers_and_60pct_loot_drop() {
     const OTELA_TRIG_STATION: i64 = 60_003_034; // Otela - Convocation of Triglav
     const TRIG_CORP_ID: i64 = 1_000_298; // Convocation of Triglav
     const LOG_TRADE_OFFER_ID: i64 = 17_023; // 25x 56708 -> 1x 47867 (0 LP, 0 ISK)
+    for _ in 0..240 {
+        let (_, ship_ball) = sys_handle
+            .get_ball_snapshot(hunter.ship_id)
+            .await
+            .unwrap()
+            .expect("hunter ship ball in Pochven");
+        if !matches!(ship_ball.mode, MovementMode::Warp { .. }) {
+            break;
+        }
+        sys_handle.step_manual(5.0).await.unwrap();
+    }
+    let (_, post_warp_ball) = sys_handle
+        .get_ball_snapshot(hunter.ship_id)
+        .await
+        .unwrap()
+        .expect("hunter ship ball post-warp");
+    assert!(
+        !matches!(post_warp_ball.mode, MovementMode::Warp { .. }),
+        "hunter must finish warp before docking at Pochven station"
+    );
     ctx.advance_secs(65);
     wire_dock_station(
         &ctx,
