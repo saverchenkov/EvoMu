@@ -1691,7 +1691,7 @@ async fn bf1_live_damage_followed_by_weapon_and_missile_handlers_no_wreck_loot_k
                 ..Default::default()
             },
         );
-        s.combat_crimewatch_state
+        snap.combat_crimewatch_state
             .as_inner_mut()
             .container_lifetimes
             .insert(
