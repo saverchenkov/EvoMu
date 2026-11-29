@@ -1708,10 +1708,11 @@ fn rejects_unimplemented_and_unknown_trigger_kinds_with_counted_reasons() {
       "991001": ["valid_site_1"],
       "991002": ["valid_site_2"],
       "991003": ["valid_structure"],
-      "991004": ["rej_can"],
+      "991004": ["valid_can"],
       "991005": ["valid_cargo"],
       "991006": ["rej_ore_compound"],
-      "991007": ["rej_unknown"]
+      "991007": ["rej_unknown"],
+      "991009": ["rej_future_single"]
     }}
   }},
   "entries": [
@@ -1765,8 +1766,8 @@ fn rejects_unimplemented_and_unknown_trigger_kinds_with_counted_reasons() {
       }}]
     }},
     {{
-      "entry_id": "rej_can",
-      "base_title": "Rejected Can Trigger",
+      "entry_id": "valid_can",
+      "base_title": "Valid Can Trigger",
       "sde_matches": {{"dungeon_ids": [991004], "mission_ids": []}},
       "rooms": [{{
         "room_index": 1,
@@ -1774,7 +1775,12 @@ fn rejects_unimplemented_and_unknown_trigger_kinds_with_counted_reasons() {
           "wave_index": 1,
           "timing": "sequential_wave",
           "wave_trigger": {{ "kind": "can_hacked" }},
-          "spawns": []
+          "spawns": [{{
+            "raw_class": "Hackable",
+            "raw_name": "Encrypted Cache",
+            "count": {{"min": 1, "max": 1}},
+            "resolution": {{"status": "resolved_exact", "type_ids": [23], "candidate_type_ids": [], "had_ellipsis": false}}
+          }}]
         }}]
       }}]
     }},
@@ -1799,7 +1805,7 @@ fn rejects_unimplemented_and_unknown_trigger_kinds_with_counted_reasons() {
     }},
     {{
       "entry_id": "rej_ore_compound",
-      "base_title": "Rejected Ore Compound Trigger",
+      "base_title": "Rejected Future Compound Trigger",
       "sde_matches": {{"dungeon_ids": [991006], "mission_ids": []}},
       "rooms": [{{
         "room_index": 1,
@@ -1810,9 +1816,23 @@ fn rejects_unimplemented_and_unknown_trigger_kinds_with_counted_reasons() {
             "kind": "compound_and",
             "clauses": [
               {{ "kind": "room_entered", "target_room_index": 1 }},
-              {{ "kind": "ore_depleted" }}
+              {{ "kind": "subspace_collapse" }}
             ]
           }},
+          "spawns": []
+        }}]
+      }}]
+    }},
+    {{
+      "entry_id": "rej_future_single",
+      "base_title": "Rejected Future Single Trigger",
+      "sde_matches": {{"dungeon_ids": [991009], "mission_ids": []}},
+      "rooms": [{{
+        "room_index": 1,
+        "waves": [{{
+          "wave_index": 1,
+          "timing": "sequential_wave",
+          "wave_trigger": {{ "kind": "quantum_flux" }},
           "spawns": []
         }}]
       }}]
@@ -1861,36 +1881,39 @@ fn rejects_unimplemented_and_unknown_trigger_kinds_with_counted_reasons() {
     );
 
     let cat = parse_and_validate_wiki_pve_json(&payload).expect("catalog with unsupported entries loads valid subset");
-    assert_eq!(cat.entries.len(), 4);
-    assert_eq!(cat.stats.entries_total, 4);
+    assert_eq!(cat.entries.len(), 5);
+    assert_eq!(cat.stats.entries_total, 5);
     assert_eq!(cat.stats.rejected_unsupported_trigger_entries, 3);
     assert_eq!(cat.stats.rejected_by_trigger_kind.len(), 3);
-    assert_eq!(cat.stats.rejected_by_trigger_kind.get("can_hacked"), Some(&1));
-    assert_eq!(cat.stats.rejected_by_trigger_kind.get("ore_depleted"), Some(&1));
+    assert_eq!(cat.stats.rejected_by_trigger_kind.get("quantum_flux"), Some(&1));
+    assert_eq!(cat.stats.rejected_by_trigger_kind.get("subspace_collapse"), Some(&1));
     assert_eq!(cat.stats.rejected_by_trigger_kind.get("unknown_future_trigger"), Some(&1));
 
     assert!(cat.by_entry_id.contains_key("valid_site_1"));
     assert!(cat.by_entry_id.contains_key("valid_site_2"));
     assert!(cat.by_entry_id.contains_key("valid_structure"));
+    assert!(cat.by_entry_id.contains_key("valid_can"));
     assert!(cat.by_entry_id.contains_key("valid_cargo"));
     assert!(cat.by_dungeon_id.contains_key(&991_001));
     assert!(cat.by_dungeon_id.contains_key(&991_002));
     assert!(cat.by_dungeon_id.contains_key(&991_003));
+    assert!(cat.by_dungeon_id.contains_key(&991_004));
     assert!(cat.by_dungeon_id.contains_key(&991_005));
     assert!(cat.by_site_name.contains_key("valid complex one"));
     assert!(cat.by_site_name.contains_key("valid complex two"));
     assert!(cat.by_site_name.contains_key("valid structure trigger"));
+    assert!(cat.by_site_name.contains_key("valid can trigger"));
     assert!(cat.by_site_name.contains_key("valid cargo trigger"));
 
-    for bad_id in ["rej_can", "rej_ore_compound", "rej_unknown"] {
+    for bad_id in ["rej_future_single", "rej_ore_compound", "rej_unknown"] {
         assert!(!cat.by_entry_id.contains_key(bad_id));
     }
-    for bad_did in [991_004_u32, 991_006, 991_007] {
+    for bad_did in [991_006_u32, 991_007, 991_009] {
         assert!(!cat.by_dungeon_id.contains_key(&bad_did));
     }
     for bad_name in [
-        "rejected can trigger",
-        "rejected ore compound trigger",
+        "rejected future single trigger",
+        "rejected future compound trigger",
         "rejected unknown future trigger",
     ] {
         assert!(!cat.by_site_name.contains_key(bad_name));
@@ -1898,21 +1921,22 @@ fn rejects_unimplemented_and_unknown_trigger_kinds_with_counted_reasons() {
 
     let empty_w = std::collections::HashMap::new();
     let empty_r = std::collections::HashMap::new();
-    for ok_kind in ["cargo_delivered", "structure_destroyed"] {
+    for ok_kind in [
+        "cargo_delivered",
+        "structure_destroyed",
+        "can_hacked",
+        "ore_depleted",
+    ] {
         let tr = WikiTrigger {
             kind: Some(ok_kind.to_string()),
             ..Default::default()
         };
         assert!(
             translate_wiki_trigger_kind(&tr, None, [0.0; 3], &[], &empty_w, &empty_r, None, false).is_ok(),
-            "expected Track 2c-1 trigger kind '{ok_kind}' to translate"
+            "expected Track 2c-2 trigger kind '{ok_kind}' to translate"
         );
     }
-    for bad_kind in [
-        "can_hacked",
-        "ore_depleted",
-        "unknown_future_trigger",
-    ] {
+    for bad_kind in ["quantum_flux", "subspace_collapse", "unknown_future_trigger"] {
         let tr = WikiTrigger {
             kind: Some(bad_kind.to_string()),
             ..Default::default()
@@ -1941,7 +1965,7 @@ fn rejects_unimplemented_and_unknown_trigger_kinds_with_counted_reasons() {
                 timing: "initial_spawn".to_string(),
                 spawn_chance_bps: Some(0),
                 wave_trigger: Some(WikiTrigger {
-                    kind: Some("can_hacked".to_string()),
+                    kind: Some("quantum_flux".to_string()),
                     ..Default::default()
                 }),
                 spawns: vec![WikiSpawn {
@@ -2831,19 +2855,19 @@ async fn non_kill_and_tagged_spawn_unlock_triggers_are_not_bypassed_and_preserve
       ]
     }},
     {{
-      "entry_id": "mixed_case_can_1",
-      "rooms": [{{ "room_index": 1, "waves": [{{ "wave_index": 1, "timing": "sequential_wave", "wave_trigger": {{ "kind": "Can_Hacked" }}, "spawns": [] }}] }}]
+      "entry_id": "mixed_case_future_1",
+      "rooms": [{{ "room_index": 1, "waves": [{{ "wave_index": 1, "timing": "sequential_wave", "wave_trigger": {{ "kind": "Quantum_Storm" }}, "spawns": [] }}] }}]
     }},
     {{
-      "entry_id": "mixed_case_can_2",
-      "rooms": [{{ "room_index": 1, "waves": [{{ "wave_index": 1, "timing": "sequential_wave", "wave_trigger": {{ "kind": "can_hacked" }}, "spawns": [] }}] }}]
+      "entry_id": "mixed_case_future_2",
+      "rooms": [{{ "room_index": 1, "waves": [{{ "wave_index": 1, "timing": "sequential_wave", "wave_trigger": {{ "kind": "quantum_storm" }}, "spawns": [] }}] }}]
     }}
   ]
 }}"#
     );
     let cat = Arc::new(parse_and_validate_wiki_pve_json(&payload).expect("valid BF-05 / P2 payload"));
     assert_eq!(cat.stats.rejected_unsupported_trigger_entries, 2);
-    assert_eq!(cat.stats.rejected_by_trigger_kind.get("can_hacked"), Some(&2));
+    assert_eq!(cat.stats.rejected_by_trigger_kind.get("quantum_storm"), Some(&2));
     install_wiki_pve_catalog_for_test(&ctx, cat);
 
     // spawn_dungeon_instance propagates objectives when rooms argument is omitted.
@@ -5113,4 +5137,203 @@ async fn own_diff_p1_13_structure_destroyed_trigger_ship_tag_binds_target_tag_no
     assert_eq!(r.objects[1].tag.as_deref(), Some("radio_tower"));
     assert_eq!(r.objects[2].tag.as_deref(), Some("radio_tower"));
     assert!(r.triggers.iter().any(|t| matches!(&t.kind, DungeonTriggerKind::OnStructureDestroyed { target_object_index: None, target_tag: Some(tag), .. } if tag == "radio_tower") && matches!(t.action, DungeonTriggerAction::UnlockGate)));
+}
+
+#[tokio::test]
+async fn track_2c2_can_hacked_ore_depleted_and_cargo_delivered_target_tag_builder() {
+    let mk_t = |type_id: u32, group_id: u32, category_id: u32, name: &str| eve_sde::InvType {
+        type_id,
+        group_id,
+        category_id,
+        name: name.into(),
+        mass: 1_000.0,
+        volume: 100.0,
+        capacity: 0.0,
+        radius: 100.0,
+        base_price: 100.0,
+        published: true,
+        portion_size: 100,
+        market_group_id: None,
+        race_id: None,
+        faction_id: None,
+        variation_parent_type_id: None,
+        description_id: None,
+        icon_id: None,
+        graphic_id: None,
+        sound_id: None,
+        meta_group_id: None,
+        meta_level: None,
+        tech_level: None,
+        default_effect_id: None,
+        description: String::new(),
+        effect_ids: Vec::new(),
+        default_attributes: std::collections::HashMap::new(),
+    };
+    let mut sde = (*shared_sde()).clone();
+    sde.types.entry(23).or_insert_with(|| mk_t(23, 12, 2, "Cargo Container"));
+    sde.types.entry(1230).or_insert_with(|| mk_t(1230, 462, 25, "Veldspar"));
+    sde.types.entry(16_262).or_insert_with(|| mk_t(16_262, 465, 25, "Clear Icicle"));
+    let ctx = make_ctx(Arc::new(sde));
+    let (sys_id, did) = (30_000_142u32, 993_401u32);
+    let payload = format!(
+        r#"{{
+  "header": {{ "schema_version": 2, "source": "unit-test", "license": "CC BY-SA 4.0" }},
+  "indexes": {{ "by_dungeon_id": {{ "{did}": ["t2c2_builder_all"] }} }},
+  "entries": [{{
+    "entry_id": "t2c2_builder_all",
+    "base_title": "Track 2c-2 Builder Matrix",
+    "sde_matches": {{ "dungeon_ids": [{did}], "mission_ids": [] }},
+    "rooms": [{{
+      "room_index": 1,
+      "has_acceleration_gate": true,
+      "waves": [
+        {{
+          "wave_index": 1,
+          "timing": "initial_spawn",
+          "spawns": [
+            {{
+              "raw_class": "Container",
+              "raw_name": "Decoy Container",
+              "count": {{"min": 1, "max": 1}},
+              "resolution": {{"status": "resolved_exact", "type_ids": [23]}}
+            }},
+            {{
+              "raw_class": "Relic Container",
+              "raw_name": "Ancient Relic Box",
+              "tag": "relic_vault",
+              "count": {{"min": 1, "max": 1}},
+              "resolution": {{"status": "resolved_exact", "type_ids": [23]}},
+              "trigger": {{ "kind": "can_hacked", "target_tag": "relic_vault" }}
+            }},
+            {{
+              "raw_class": "Hackable",
+              "raw_name": "Twin Data Can",
+              "count": {{"min": 2, "max": 2}},
+              "resolution": {{"status": "resolved_exact", "type_ids": [23]}},
+              "trigger": {{
+                "kind": "compound_and",
+                "clauses": [
+                  {{ "kind": "can_hacked" }},
+                  {{ "kind": "cargo_delivered", "item_type_id": 34, "required_quantity": 4 }}
+                ]
+              }}
+            }},
+            {{
+              "raw_class": "",
+              "raw_name": "Ice Deposit",
+              "tag": "ice_patch",
+              "ore_initial_quantity": 2500,
+              "count": {{"min": 1, "max": 1}},
+              "resolution": {{"status": "resolved_exact", "type_ids": [16262]}},
+              "trigger": {{ "kind": "ore_depleted", "target_tag": "ice_patch", "ore_type_id": 16262, "required_units": 1200 }}
+            }},
+            {{
+              "raw_class": "Asteroid",
+              "raw_name": "Twin Ore Vein",
+              "quantity": 1800,
+              "count": {{"min": 2, "max": 2}},
+              "resolution": {{"status": "resolved_exact", "type_ids": [1230]}},
+              "trigger": {{ "kind": "ore_depleted" }}
+            }}
+          ]
+        }},
+        {{
+          "wave_index": 2,
+          "timing": "sequential_wave",
+          "wave_trigger": {{ "kind": "cargo_delivered", "target_tag": "drop_box", "item_type_id": 34, "required_quantity": 10, "unlocks_gate": true }},
+          "spawns": [
+            {{
+              "raw_class": "Container",
+              "raw_name": "Tagged Dropoff",
+              "tag": "drop_box",
+              "count": {{"min": 1, "max": 1}},
+              "resolution": {{"status": "resolved_exact", "type_ids": [23]}}
+            }}
+          ]
+        }}
+      ]
+    }},
+    {{ "room_index": 2, "has_acceleration_gate": false, "waves": [] }}
+  ]
+  }}]
+}}"#
+    );
+    let cat = parse_and_validate_wiki_pve_json(&payload).expect("valid Track 2c-2 catalog");
+    install_wiki_pve_catalog_for_test(&ctx, Arc::new(cat));
+    let built = build_wiki_deadspace_rooms(
+        &ctx,
+        sys_id,
+        DungeonTemplateId::new(did),
+        "Track 2c-2 Builder Matrix",
+        [75_000_000.0, 0.0, 0.0],
+        false,
+    )
+    .expect("build Track 2c-2");
+    let r = &built.rooms[0];
+
+    let relic = r.objects.iter().find(|o| o.name == "Ancient Relic Box").expect("relic object");
+    assert!(relic.is_container && relic.is_hackable && relic.hack_is_relic);
+    assert!(r.triggers.iter().any(|t| matches!(
+        &t.kind,
+        DungeonTriggerKind::OnCanHacked { target_object_index: None, target_object_tag: Some(tag), .. } if tag == "relic_vault"
+    )));
+
+    let twin_can_indices: Vec<usize> = r
+        .objects
+        .iter()
+        .enumerate()
+        .filter_map(|(i, o)| (o.name == "Twin Data Can").then_some(i))
+        .collect();
+    assert_eq!(twin_can_indices.len(), 2);
+    assert!(twin_can_indices.iter().all(|&i| r.objects[i].is_hackable && !r.objects[i].hack_is_relic));
+    assert!(r.triggers.iter().any(|t| matches!(
+        &t.kind,
+        DungeonTriggerKind::CompoundAnd { clauses }
+            if clauses.len() == 2
+                && matches!(&clauses[0], DungeonTriggerKind::CompoundOr { clauses: h } if twin_can_indices.iter().all(|&i| h.iter().any(|c| matches!(c, DungeonTriggerKind::OnCanHacked { target_object_index: Some(oi), .. } if *oi == i))))
+                && matches!(&clauses[1], DungeonTriggerKind::CompoundOr { clauses: d } if twin_can_indices.iter().all(|&i| d.iter().any(|c| matches!(c, DungeonTriggerKind::OnCargoDelivered { target_object_index: Some(oi), required_quantity: 4, .. } if *oi == i))))
+    )));
+
+    let ice = r.objects.iter().find(|o| o.name == "Ice Deposit").expect("ice object");
+    assert!(ice.is_asteroid && !ice.is_container && ice.ore_initial_quantity == 2_500);
+    assert!(r.triggers.iter().any(|t| matches!(
+        &t.kind,
+        DungeonTriggerKind::OnOreDepleted {
+            target_object_index: None,
+            target_object_tag: Some(tag),
+            ore_type_id: Some(16_262),
+            required_units: Some(1_200),
+            require_full_depletion: false,
+            ..
+        } if tag == "ice_patch"
+    )));
+
+    let twin_ore_indices: Vec<usize> = r
+        .objects
+        .iter()
+        .enumerate()
+        .filter_map(|(i, o)| (o.name == "Twin Ore Vein").then_some(i))
+        .collect();
+    assert_eq!(twin_ore_indices.len(), 2);
+    assert!(twin_ore_indices.iter().all(|&i| r.objects[i].is_asteroid && r.objects[i].ore_initial_quantity == 1_800));
+    assert!(r.triggers.iter().any(|t| matches!(
+        &t.kind,
+        DungeonTriggerKind::CompoundOr { clauses }
+            if twin_ore_indices.iter().all(|&i| clauses.iter().any(|c| matches!(
+                c,
+                DungeonTriggerKind::OnOreDepleted { target_object_index: Some(oi), require_full_depletion: true, .. } if *oi == i
+            )))
+    )));
+
+    // Cargo delivered preserves target_object_tag even when earlier Decoy Container exists and Dropoff is trigger-spawned.
+    assert!(r.triggers.iter().any(|t| matches!(
+        &t.kind,
+        DungeonTriggerKind::OnCargoDelivered {
+            target_object_index: None,
+            target_object_tag: Some(tag),
+            item_type_id: Some(34),
+            required_quantity: 10,
+            ..
+        } if tag == "drop_box"
+    )));
 }

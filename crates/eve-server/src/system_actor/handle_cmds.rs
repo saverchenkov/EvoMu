@@ -305,8 +305,13 @@ pub(in crate::system_actor) fn remove_ball_sync_in_ctx(
 
 pub(in crate::system_actor) fn spawn_asteroid_in_ctx(ctx: &mut BallOpsCtx<'_>, asteroid: AsteroidState, mut ball: Ball) {
     let ball_id = ball.id;
+    if ctx.actor_st.asteroids.contains_key(&ball_id) {
+        return;
+    }
     SystemHandle::spawn_asteroid_ball_in_ballpark(ctx.ballpark, &ctx.actor_st.sde_opt, &mut ball);
-    ctx.actor_st.asteroid_templates.insert(ball_id, (asteroid.clone(), ball));
+    if asteroid.belt_id > 0 {
+        ctx.actor_st.asteroid_templates.insert(ball_id, (asteroid.clone(), ball));
+    }
     ctx.actor_st.asteroids.insert(ball_id, asteroid);
     ctx.sync_positions();
 }
@@ -321,11 +326,11 @@ pub(in crate::system_actor) fn sync_asteroid_quantity_in_ctx(
     if let Some(ast) = ctx.actor_st.asteroids.get_mut(&asteroid_id) {
         ast.remaining_units = remaining_units;
         ast.depleted = remaining_units == 0;
-        if remaining_units == 0 {
+        if remaining_units == 0 && ast.belt_id > 0 {
             belt_id_opt = Some(ast.belt_id);
         }
     }
-    if let Some(belt_id) = belt_id_opt {
+    if let Some(belt_id) = belt_id_opt.filter(|&b| b > 0) {
         if ctx.actor_st.asteroids.values().filter(|a| a.belt_id == belt_id).all(|a| a.remaining_units == 0) {
             for belt_ast in ctx.actor_st.asteroids.values_mut().filter(|a| a.belt_id == belt_id) {
                 belt_ast.respawn_at_tick = Some(due_unix_on_belt_empty);

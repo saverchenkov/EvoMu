@@ -82,10 +82,12 @@ pub(super) async fn handle_loot_all(
             client_error: None,
         });
     }
-    let (is_ship_or_station, is_foreign_deployable, is_locked_container) =
+    let (is_ship_or_station, is_foreign_deployable, is_locked_container, is_flag_locked) =
         ctx.db.with_snapshot(|snap| {
+            let flag_locked = wreck_item.flag == InventoryFlag::Locked
+                || snap.is_item_or_ancestor_locked_or_impounded(wreck_id);
             let Some(t) = ctx.sde.types.get(&wreck_item.type_id) else {
-                return (false, false, false);
+                return (false, false, false, flag_locked);
             };
             let ship_or_st = matches!(t.category_id, 3 | 6 | 65);
             let foreign_deployable =
@@ -99,7 +101,7 @@ pub(super) async fn handle_loot_all(
             } else {
                 false
             };
-            (ship_or_st, foreign_deployable, locked_cont)
+            (ship_or_st, foreign_deployable, locked_cont, flag_locked)
         });
     if is_ship_or_station {
         return Err(BridgeRpcError {
@@ -117,6 +119,16 @@ pub(super) async fn handle_loot_all(
             message: format!("Cannot loot foreign deployable {wreck_id}"),
             client_error: None,
         });
+    }
+    if is_flag_locked {
+        let msg = format!(
+            "Container {wreck_id} is locked and must be unlocked or hacked before looting"
+        );
+        return Err(BridgeRpcError::with_client_error(
+            "ContainerLocked",
+            msg.clone(),
+            eve_proto::ClientError::CustomInfo(msg),
+        ));
     }
     if is_locked_container {
         return Err(BridgeRpcError {
@@ -212,6 +224,18 @@ pub(super) async fn handle_loot_all(
                 message: format!("Wreck or container {wreck_id} is no longer in space"),
                 client_error: None,
             });
+        }
+        if live_wreck.flag == InventoryFlag::Locked
+            || snap.is_item_or_ancestor_locked_or_impounded(wreck_id)
+        {
+            let msg = format!(
+                "Container {wreck_id} is locked and must be unlocked or hacked before looting"
+            );
+            return Err(BridgeRpcError::with_client_error(
+                "ContainerLocked",
+                msg.clone(),
+                eve_proto::ClientError::CustomInfo(msg),
+            ));
         }
         if live_wreck.owner_id != wreck_item.owner_id {
             return Err(BridgeRpcError {

@@ -187,11 +187,11 @@ fn mining_waste_depletion_respawn_and_downtime_belt_restore_work_end_to_end() {
     let mut asteroids = HashMap::new();
     let mut templates = HashMap::new();
 
-    // Two regular belt asteroids (belt 40_999_002) and one ice asteroid (group 465, belt 0)
+    // Two regular belt asteroids (belt 40_999_002) and one ice-belt asteroid (group 465, belt 40_999_003)
     for (ast_id, belt_id, type_id, units) in [
         (8001i64, 40_999_002i64, 1230u32, 100u64),
         (8002i64, 40_999_002i64, 1230u32, 50u64),
-        (8003i64, 0i64, 16264u32, 40u64),
+        (8003i64, 40_999_003i64, 16264u32, 40u64),
     ] {
         let ast = AsteroidState {
             asteroid_id: ast_id,
@@ -1495,4 +1495,117 @@ pub(in crate::system_actor) fn handle_mine_asteroid(
         );
     }
     res
+}
+
+#[test]
+fn non_belt_dungeon_ore_and_ice_asteroids_never_respawn_on_timer_or_downtime() {
+    let sde = make_test_belt_sde();
+    let sde_opt = Some(sde);
+    let clock = Arc::new(ServerClock::new_anchored_at(1_800_000_000));
+    let db = Arc::new(eve_db::WorldRepository::new_empty_with_clock(clock.clone()));
+    let db_opt = Some(db);
+    let rng = crate::rng::MechanicRng::seeded(19);
+    let interval_atomic = AtomicU64::new(3_600);
+    let downtime_atomic = AtomicU64::new(DEFAULT_DOWNTIME_UTC_SECS_OF_DAY);
+
+    let mut bp = Ballpark::new(30_009_999);
+    let mut asteroids = HashMap::new();
+    let mut templates = HashMap::new();
+
+    // Seed:
+    // - 9001: non-belt dungeon ore (belt_id = 0, Veldspar)
+    // - 9002: non-belt dungeon ice (belt_id = 0, Blue Ice group 465)
+    // - 9003: real belt ore (belt_id = 40_999_002, Veldspar) as control
+    let initial_specs = [
+        (9001i64, 0i64, 1230u32, 60u64),
+        (9002i64, 0i64, 16264u32, 30u64),
+        (9003i64, 40_999_002i64, 1230u32, 50u64),
+    ];
+    let mut reconcile_states = Vec::new();
+    for (ast_id, belt_id, type_id, units) in initial_specs {
+        let ast = AsteroidState {
+            asteroid_id: ast_id,
+            belt_id,
+            type_id,
+            initial_units: units,
+            remaining_units: units,
+            unit_volume: 10.0,
+            depleted: false,
+            respawn_at_tick: None,
+        };
+        let ball = Ball {
+            id: ast_id,
+            type_id,
+            position: DVec3::new(ast_id as f64 * 100.0, 0.0, 0.0),
+            velocity: DVec3::ZERO,
+            max_velocity: 0.0,
+            inertia: 1.0,
+            mass: 1.0e8,
+            radius: 250.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Rigid,
+        };
+        bp.add_ball(ball.clone());
+        ensure_default_slim_meta(&mut bp, &ball, &sde_opt);
+        asteroids.insert(ast_id, ast.clone());
+        // Simulate reconcile_spawned_belt_asteroids seeing all three; only belt_id > 0 enters templates.
+        reconcile_states.push(ast);
+    }
+
+    reconcile_spawned_belt_asteroids(
+        &mut bp,
+        30_009_999,
+        reconcile_states,
+        &mut asteroids,
+        &mut templates,
+        &db_opt,
+        3_600,
+        DEFAULT_DOWNTIME_UTC_SECS_OF_DAY,
+    );
+    assert!(!templates.contains_key(&9001));
+    assert!(!templates.contains_key(&9002));
+    assert!(templates.contains_key(&9003));
+
+    // Also test direct stale template entries (`belt_id <= 0` even if present in `templates`) are ignored at downtime.
+    let mut poison_templates = templates.clone();
+    for &id in &[9001i64, 9002i64] {
+        let ball = bp.balls[&id].clone();
+        poison_templates.insert(id, (asteroids[&id].clone(), ball));
+    }
+
+    for (ast_id, qty) in [(9001i64, 60u64), (9002i64, 30u64), (9003i64, 50u64)] {
+        let res = handle_mine_asteroid(
+            30_009_999,
+            ast_id,
+            qty,
+            0.0,
+            true,
+            &mut bp,
+            &mut asteroids,
+            &rng,
+            &db_opt,
+            &interval_atomic,
+            &downtime_atomic,
+        )
+        .expect("mine to depletion");
+        assert!(res.depleted);
+    }
+    assert!(asteroids[&9001].respawn_at_tick.is_none());
+    assert!(asteroids[&9002].respawn_at_tick.is_none());
+    assert!(asteroids[&9003].respawn_at_tick.is_some());
+
+    clock.advance_secs(4_000);
+    let timer_respawned = respawn_due_asteroids(&mut bp, &mut asteroids, &poison_templates, &sde_opt, &db_opt);
+    assert_eq!(timer_respawned, vec![9003]);
+    assert!(asteroids[&9001].depleted && asteroids[&9001].remaining_units == 0);
+    assert!(asteroids[&9002].depleted && asteroids[&9002].remaining_units == 0);
+    assert!(!bp.balls.contains_key(&9001));
+    assert!(!bp.balls.contains_key(&9002));
+
+    // Re-mine 9003 partial/full? Wait: leave 9003 intact so downtime ONLY evaluates 9001/9002 ice+ore guards.
+    let downtime_count =
+        respawn_depleted_belts_on_downtime_inner(&mut bp, &mut asteroids, &poison_templates, &sde_opt, &db_opt);
+    assert_eq!(downtime_count, 0, "belt_id == 0 ore and ice must never respawn at downtime");
+    assert!(asteroids[&9001].depleted && !bp.balls.contains_key(&9001));
+    assert!(asteroids[&9002].depleted && !bp.balls.contains_key(&9002));
 }

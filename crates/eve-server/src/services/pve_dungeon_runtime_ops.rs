@@ -166,6 +166,7 @@ pub(crate) fn apply_finish_dungeon_instance_snap(
     let mut non_npc_balls_to_remove = Vec::new();
     let mut npc_balls_to_remove = Vec::new();
     let mut container_cleanup_ids = Vec::new();
+    let mut asteroid_cleanup_ids = Vec::new();
     let mut result = None;
 
     if let Some(inst) = snap.dungeon_runtime.instances.get_mut(&instance_id) {
@@ -213,12 +214,16 @@ pub(crate) fn apply_finish_dungeon_instance_snap(
                 r.cleared = true;
             }
             for obj in &mut r.objects {
+                let is_cont_or_hack = obj.is_container || obj.is_hackable;
                 let keep_for_loot =
-                    has_loot && obj.is_container && obj.spawned && !obj.destroyed;
+                    has_loot && is_cont_or_hack && obj.spawned && !obj.destroyed;
                 if !keep_for_loot && obj.ball_id > 0 {
                     if obj.spawned {
-                        if obj.is_container {
+                        if is_cont_or_hack {
                             container_cleanup_ids.push(obj.ball_id);
+                        }
+                        if obj.is_asteroid || obj.ore_initial_quantity > 0 {
+                            asteroid_cleanup_ids.push(obj.ball_id);
                         }
                         non_npc_balls_to_remove.push(obj.ball_id);
                     }
@@ -258,6 +263,9 @@ pub(crate) fn apply_finish_dungeon_instance_snap(
     }
 
     cleanup_instance_containers_in_snap(snap, &container_cleanup_ids);
+    for aid in asteroid_cleanup_ids {
+        snap.asteroids.remove(&aid);
+    }
     result
 }
 

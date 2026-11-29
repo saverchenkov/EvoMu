@@ -710,6 +710,22 @@ async fn resolve_cycle(ctx: &ServerContext, cycle: &ActiveMiningCycle, fraction:
             asteroid.type_id,
         );
     }
+    let dungeon_removed_units = u64::try_from(mined)
+        .unwrap_or(0)
+        .saturating_add(u64::try_from(residue_units).unwrap_or(0));
+    let depleted = remaining <= 0;
+    if dungeon_removed_units > 0 || depleted {
+        crate::services::pve_dungeon_runtime::on_dungeon_asteroid_mined(
+            ctx,
+            cycle.char_id,
+            cycle.solar_system_id,
+            cycle.target_id,
+            asteroid.type_id,
+            dungeon_removed_units,
+            depleted,
+        )
+        .await;
+    }
     // V24 `notifications/client/oreMinedNotificationAdapter.pyj` `OnOreMined(dataDict)`
     // reading keys `oreType`, `quantity_added`, `quantity_removed`, `hasRewards`,
     // `amountWasted`, `amountCritBonus`, `itemID`, `moduleItemID`.

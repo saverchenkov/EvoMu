@@ -9,8 +9,8 @@
 use crate::router::ServerContext;
 use crate::services::pve_exploration::{
     next_pve_seq, now_sec, read_pve_exploration_reg, try_with_pve_exploration_reg,
-    with_pve_exploration_reg, HackingGameSession, HackingNodeKind, HackingTileState,
-    HackingUtilityKind, PveExplorationRegistry, SpewedLootCan,
+    try_with_pve_exploration_reg_snap, with_pve_exploration_reg, HackingGameSession,
+    HackingNodeKind, HackingTileState, HackingUtilityKind, PveExplorationRegistry, SpewedLootCan,
 };
 #[cfg(test)]
 use crate::services::pve_exploration::ensure_system_pve_sites_seeded;
@@ -113,6 +113,41 @@ fn hacking_client_err(code: &str, message: impl Into<String>) -> BridgeRpcError 
     )
 }
 
+enum DungeonHackingErr {
+    AlreadyFinished,
+    InProgress,
+    TargetNotFound,
+}
+
+fn dungeon_hacking_err(kind: DungeonHackingErr) -> BridgeRpcError {
+    match kind {
+        DungeonHackingErr::AlreadyFinished => {
+            let msg = "Container has already been hacked".to_string();
+            BridgeRpcError::with_client_error(
+                "HackingGameAlreadyFinished",
+                msg.clone(),
+                eve_proto::ClientError::CustomInfo(msg),
+            )
+        }
+        DungeonHackingErr::InProgress => {
+            let msg = "Another pilot is already hacking this target".to_string();
+            BridgeRpcError::with_client_error(
+                "HackingGameAlreadyInProgress",
+                msg.clone(),
+                eve_proto::ClientError::CustomInfo(msg),
+            )
+        }
+        DungeonHackingErr::TargetNotFound => {
+            let msg = "Target container not found".to_string();
+            BridgeRpcError::with_client_error(
+                "TargetNotFound",
+                msg.clone(),
+                eve_proto::ClientError::CustomInfo(msg),
+            )
+        }
+    }
+}
+
 fn invalid_tile_index_err() -> BridgeRpcError {
     hacking_client_err("InvalidTileIndex", "Tile index missing or malformed")
 }
@@ -143,7 +178,7 @@ fn resolve_hacking_space_context(
     Ok((char_id, sys_id, resolved_ship_id))
 }
 
-fn is_valid_hackable_target_readonly(
+pub(crate) fn is_valid_hackable_target_readonly(
     ctx: &ServerContext,
     session: &SessionState,
     char_id: i64,
@@ -175,6 +210,11 @@ fn is_valid_hackable_target_readonly(
         ),
         Ok(Some(_))
     ) {
+        return true;
+    }
+    if crate::services::pve_dungeon_runtime::find_hackable_dungeon_object(ctx, sys_id, container_id)
+        .is_some_and(|t| t.room_entered && !t.already_hacked)
+    {
         return true;
     }
     ctx.db.with_snapshot(|s| {
@@ -547,7 +587,24 @@ pub async fn handle_pve_hacking(
                 }
             }
             let struct_pos = struct_info.map(|(p, _, _)| p);
-            let hf_pos_opt = if hf_hack.is_some() {
+            let dungeon_hack = if hf_hack.is_some() || struct_info.is_some() {
+                None
+            } else {
+                crate::services::pve_dungeon_runtime::find_hackable_dungeon_object(
+                    ctx,
+                    sys_id,
+                    container_id,
+                )
+            };
+            if let Some(ref dh) = dungeon_hack {
+                if !dh.room_entered {
+                    return Some(Err(dungeon_hacking_err(DungeonHackingErr::TargetNotFound)));
+                }
+                if dh.already_hacked {
+                    return Some(Err(dungeon_hacking_err(DungeonHackingErr::AlreadyFinished)));
+                }
+            }
+            let hf_pos_opt = if hf_hack.is_some() || dungeon_hack.is_some() {
                 if let Some(sys_h) = ctx.systems.get_handle(sys_id) {
                     sys_h
                         .get_ball_snapshot(container_id)
@@ -573,6 +630,18 @@ pub async fn handle_pve_hacking(
                         false,
                         false,
                         hf_pos_opt.unwrap_or([0.0, 0.0, 0.0]),
+                    ));
+                }
+                if let Some(ref dh) = dungeon_hack {
+                    if reg.hacking_games.values().any(|g| g.container_id == container_id && g.status == "InProgress") {
+                        return Err(dungeon_hacking_err(DungeonHackingErr::InProgress));
+                    }
+                    return Ok((
+                        format!("DUNGEON_{}_{container_id}", dh.instance_id),
+                        dh.hack_is_relic,
+                        false,
+                        false,
+                        hf_pos_opt.unwrap_or(dh.position),
                     ));
                 }
                 if let Some(st_pos) = struct_pos {
@@ -716,9 +785,20 @@ pub async fn handle_pve_hacking(
                 .map(|t| t.clamp(min_difficulty, 5))
                 .unwrap_or(min_difficulty);
             let rng_seed = ctx.mechanic_rng.try_next_u64().unwrap_or(0);
-            let game = match try_with_pve_exploration_reg(ctx, |reg| -> Result<HackingGameSession, BridgeRpcError> {
+            let game = match try_with_pve_exploration_reg_snap(ctx, |reg, snap| -> Result<HackingGameSession, BridgeRpcError> {
                 if site_id.starts_with("HOMEFRONT_") {
                     // Already validated via is_homefront_hackable_structure above
+                } else if site_id.starts_with("DUNGEON_") {
+                    let live_dh = crate::services::pve_dungeon_runtime::find_hackable_dungeon_object_in_snap(
+                        snap,
+                        sys_id,
+                        container_id,
+                    )
+                    .filter(|dh| dh.room_entered)
+                    .ok_or_else(|| dungeon_hacking_err(DungeonHackingErr::TargetNotFound))?;
+                    if live_dh.already_hacked {
+                        return Err(dungeon_hacking_err(DungeonHackingErr::AlreadyFinished));
+                    }
                 } else if struct_pos.is_some() {
                     if reg.structure_char_failures.get(&(char_id, container_id)).copied().unwrap_or(0) >= 2 {
                         return Err(hacking_client_err("HackingGameAlreadyFinished", "You have failed to hack this structure twice and are locked out"));
@@ -855,7 +935,8 @@ pub async fn handle_pve_hacking(
                 return Some(Err(e));
             }
 
-            let step_res = try_with_pve_exploration_reg(ctx, |reg| {
+            let now_unix = ctx.now_unix();
+            let step_res = try_with_pve_exploration_reg_snap(ctx, |reg, snap| {
                 let _now = now_sec(reg);
                 validate_clicked_tile_in_reg(session, reg, char_id, container_id, tile_idx)?;
                 let mut game = reg.hacking_games.remove(&(char_id, container_id)).ok_or_else(|| {
@@ -900,6 +981,7 @@ pub async fn handle_pve_hacking(
                 } else {
                     (revealed_count as f64 / game.tiles.len().max(1) as f64).clamp(0.0, 1.0)
                 };
+                let is_dungeon = game.site_id.starts_with("DUNGEON_");
                 if timer_expired || game.virus_coherence <= 0 {
                     game.status = "Failed".into();
                 } else if core_destroyed {
@@ -908,6 +990,7 @@ pub async fn handle_pve_hacking(
                         && !game.site_id.starts_with("STRUCTURE_")
                         && !game.site_id.starts_with("SHK-")
                         && !game.site_id.starts_with("HOMEFRONT_")
+                        && !is_dungeon
                     {
                         let center = reg
                             .sites_by_system
@@ -946,13 +1029,34 @@ pub async fn handle_pve_hacking(
                 let is_structure =
                     game.site_id.starts_with("STRUCTURE_") || game.site_id.starts_with("HOMEFRONT_");
                 let mut failed_twice = false;
+                let mut dungeon_effects = None;
                 if game.status == "Won" {
                     reg.self_repair_turns.remove(&(char_id, container_id));
-                    if !is_structure { reg.hacked_containers.insert((game.solar_system_id, container_id)); }
+                    if !is_structure && !is_dungeon {
+                        reg.hacked_containers.insert((game.solar_system_id, container_id));
+                    }
+                    if is_dungeon {
+                        dungeon_effects =
+                            crate::services::pve_dungeon_runtime::on_dungeon_can_hacked_in_snap(
+                                snap,
+                                &ctx.sde,
+                                char_id,
+                                game.solar_system_id,
+                                container_id,
+                                now_unix,
+                            )?;
+                    } else {
+                        crate::services::inventory_fitting::fitting_scanners_superweapons::unlock_hacking_container_state_in_snap(
+                            snap,
+                            char_id,
+                            container_id,
+                            now_unix,
+                        )?;
+                    }
                 } else if game.status == "Failed" {
                     reg.self_repair_turns.remove(&(char_id, container_id));
-                    if game.site_id.starts_with("HOMEFRONT_") {
-                        // Homefront arrays remain retryable cleanly if failed or if relay re-tethers
+                    if game.site_id.starts_with("HOMEFRONT_") || is_dungeon {
+                        // Homefront arrays and dungeon cans remain retryable cleanly if failed
                     } else if is_structure {
                         let fc = reg.structure_char_failures.entry((game.character_id, container_id)).or_insert(0);
                         *fc += 1;
@@ -970,6 +1074,7 @@ pub async fn handle_pve_hacking(
                     game.solar_system_id, game.site_id.clone(), game.is_relic, game.status.clone(),
                     game.virus_coherence, eff_str, kind_name, rem_coh, dist_to_core, spewed,
                     detonate, timer_expired, failed_twice, puzzle_solved, already_hacked, hack_prog,
+                    dungeon_effects,
                 );
                 reg.hacking_games.insert((char_id, container_id), game);
                 Ok(out_tuple)
@@ -979,6 +1084,7 @@ pub async fn handle_pve_hacking(
                 sys_id, site_id, is_relic, status, virus_coh, eff_strength, tile_kind_str, tile_coh,
                 dist_to_core, spewed_cans, trigger_ghost_detonation, ghost_timer_expired,
                 trigger_second_fail_explosion, sleeper_puzzle_solved, already_hacked, hack_prog,
+                dungeon_effects,
             ) = match step_res {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
@@ -1000,6 +1106,7 @@ pub async fn handle_pve_hacking(
                 if trigger_second_fail_explosion
                     && !site_id.starts_with("STRUCTURE_")
                     && !site_id.starts_with("HOMEFRONT_")
+                    && !site_id.starts_with("DUNGEON_")
                 {
                 handle_second_hack_failure_explosion(ctx, sys_id, &site_id, container_id, is_relic).await
             } else {
@@ -1007,9 +1114,17 @@ pub async fn handle_pve_hacking(
             };
 
             if status == "Won" {
-                crate::services::inventory_fitting::fitting_scanners_superweapons::mark_hacking_container_unlocked(
+                crate::services::inventory_fitting::fitting_scanners_superweapons::finish_hacking_container_unlock_side_effects(
                     ctx, char_id, container_id,
                 );
+                if let Some(effects) = dungeon_effects {
+                    crate::services::pve_dungeon_runtime::flush_dungeon_trigger_effects(
+                        ctx,
+                        sys_id,
+                        effects,
+                    )
+                    .await;
+                }
                 if site_id.starts_with("HOMEFRONT_") {
                     let _ = crate::services::pve_homefront_sites::on_homefront_structure_hacked(
                         ctx,
@@ -1020,7 +1135,11 @@ pub async fn handle_pve_hacking(
                     .await;
                 }
             }
-            if status == "Won" && !already_hacked && !site_id.starts_with("HOMEFRONT_") {
+            if status == "Won"
+                && !already_hacked
+                && !site_id.starts_with("HOMEFRONT_")
+                && !site_id.starts_with("DUNGEON_")
+            {
                 if site_id.starts_with("SHK-") {
                     crate::services::pve_special_sites_combat::on_seasonal_relay_hacked(
                         ctx,
@@ -1190,8 +1309,8 @@ pub async fn handle_pve_hacking(
                 let mut ghost_info = None;
                 if game.status == "InProgress" {
                     let sid = game.solar_system_id;
-                    if game.site_id.starts_with("HOMEFRONT_") {
-                        // Homefront Suspicious Signal arrays and Salvage Research werposts remain retryable.
+                    if game.site_id.starts_with("HOMEFRONT_") || game.site_id.starts_with("DUNGEON_") {
+                        // Homefront and dungeon containers remain retryable.
                     } else if game.site_id.starts_with("STRUCTURE_") {
                         let fc = reg.structure_char_failures.entry((char_id, container_id)).or_insert(0);
                         *fc += 1;

@@ -118,36 +118,51 @@ pub fn active_hacking_target_for_char(ctx: &ServerContext, char_id: i64) -> Opti
         .with_hacking(|st| st.active_hacking_target_by_char.get(&char_id).copied())
 }
 
-pub fn mark_hacking_container_unlocked(ctx: &ServerContext, char_id: i64, target_id: i64) {
+pub(crate) fn unlock_hacking_container_state_in_snap(
+    snap: &mut eve_db::WorldStateSnapshot,
+    char_id: i64,
+    target_id: i64,
+    now_unix: u64,
+) -> Result<(), BridgeRpcError> {
+    crate::services::inventory_fitting::fitting_containers_ships::set_container_unlocked_snap(
+        snap,
+        target_id,
+        char_id,
+        true,
+        now_unix,
+    )?;
+    let locked_by_job = snap.is_item_locked_in_contract_or_job(target_id);
+    let in_active_dungeon =
+        crate::services::pve_dungeon_runtime::is_active_dungeon_object_in_snap(snap, target_id);
+    if let Some(cont) = snap.items.get_mut(&target_id) {
+        if !locked_by_job
+            && (30_000_000..=39_999_999).contains(&cont.location_id)
+            && cont.flag == InventoryFlag::Locked
+        {
+            cont.flag = if in_active_dungeon {
+                InventoryFlag::Hangar
+            } else {
+                InventoryFlag::None
+            };
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn finish_hacking_container_unlock_side_effects(
+    ctx: &ServerContext,
+    char_id: i64,
+    target_id: i64,
+) {
     ctx.scanners_superweapons.with_hacking_mut(|st| {
         if let Some(entry) = st.hacking_states.get_mut(&target_id) {
             entry.core_hp_remaining = 0.0;
             entry.unlocked = true;
         }
     });
-    let now_unix = ctx.now_unix_secs();
-    let _ = crate::services::station_structure::structure_lifecycle::record_structure_hack_reveal(ctx, char_id, target_id);
-    if let Err(err) = ctx.db.try_with_mut_snapshot(|snap| -> Result<(), BridgeRpcError> {
-        crate::services::inventory_fitting::fitting_containers_ships::set_container_unlocked_snap(
-            snap,
-            target_id,
-            char_id,
-            true,
-            now_unix,
-        )?;
-        let locked_by_job = snap.is_item_locked_in_contract_or_job(target_id);
-        if let Some(cont) = snap.items.get_mut(&target_id) {
-            if !locked_by_job
-                && (30_000_000..=39_999_999).contains(&cont.location_id)
-                && cont.flag == InventoryFlag::Locked
-            {
-                cont.flag = InventoryFlag::None;
-            }
-        }
-        Ok(())
-    }) {
-        tracing::error!(error = %err.message, target_id, "mark_hacking_container_unlocked failed");
-    }
+    let _ = crate::services::station_structure::structure_lifecycle::record_structure_hack_reveal(
+        ctx, char_id, target_id,
+    );
     let hub_sys = ctx.db.with_snapshot(|snap| {
         snap.structures.get(&target_id).and_then(|st| {
             if st.type_id == crate::services::sov_services::TYPE_SOVEREIGNTY_HUB {
@@ -160,6 +175,17 @@ pub fn mark_hacking_container_unlocked(ctx: &ServerContext, char_id: i64, target
     if let Some(sys) = hub_sys {
         crate::services::sov_services::record_hub_hack(ctx, sys, target_id, 3_600);
     }
+}
+
+pub fn mark_hacking_container_unlocked(ctx: &ServerContext, char_id: i64, target_id: i64) {
+    let now_unix = ctx.now_unix_secs();
+    if let Err(err) = ctx
+        .db
+        .try_with_mut_snapshot(|snap| unlock_hacking_container_state_in_snap(snap, char_id, target_id, now_unix))
+    {
+        tracing::error!(error = %err.message, target_id, "mark_hacking_container_unlocked failed");
+    }
+    finish_hacking_container_unlock_side_effects(ctx, char_id, target_id);
 }
 
 fn load_ship_clone_offers(snap: &eve_db::WorldStateSnapshot) -> HashMap<i64, (i64, i64)> {

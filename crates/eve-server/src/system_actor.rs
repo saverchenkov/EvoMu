@@ -1190,7 +1190,9 @@ fn handle_remaining_actor_command(
                                         ),
                                     );
                                 }
-                                asteroid_templates.insert(ball_id, (asteroid.clone(), ast_ball));
+                                if asteroid.belt_id > 0 {
+                                    asteroid_templates.insert(ball_id, (asteroid.clone(), ast_ball));
+                                }
                                 asteroids.insert(ball_id, asteroid);
                                 sync_ball_positions(ballpark, ball_positions_actor, scrambled_balls_actor);
                                 defer_reply(deferred_db_replies, reply, Ok(ball_id));

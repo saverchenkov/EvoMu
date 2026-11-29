@@ -1417,6 +1417,81 @@ fn all_17_service_domains_survive_tx_commit_restart_and_scalar_reset() {
                 instance_id: 1,
                 dungeon_id: 100,
                 dungeon_name: "Deadspace".into(),
+                rooms: vec![crate::service_domains::DungeonRuntimeRoom {
+                    room_index: 0,
+                    room_id: 1,
+                    room_name: "Pocket".into(),
+                    objects: vec![
+                        crate::service_domains::DungeonRuntimeObject {
+                            ball_id: 71_001,
+                            type_id: 22_000,
+                            name: "Relic Data Core".into(),
+                            position: [100.0, 0.0, 0.0],
+                            radius: 300.0,
+                            is_container: true,
+                            is_hackable: true,
+                            hack_is_relic: true,
+                            hacked: false,
+                            spawned: true,
+                            tag: Some("relic_can".into()),
+                            ..Default::default()
+                        },
+                        crate::service_domains::DungeonRuntimeObject {
+                            ball_id: 71_002,
+                            type_id: 1230,
+                            name: "Rich Veldspar".into(),
+                            position: [200.0, 0.0, 0.0],
+                            radius: 500.0,
+                            is_asteroid: true,
+                            ore_initial_quantity: 5_000,
+                            ore_mined_total: 1_200,
+                            spawned: true,
+                            tag: Some("vein".into()),
+                            ..Default::default()
+                        },
+                    ],
+                    triggers: vec![
+                        crate::service_domains::DungeonTrigger {
+                            trigger_id: 1,
+                            kind: crate::service_domains::DungeonTriggerKind::OnCargoDelivered {
+                                container_ball_id: None,
+                                target_object_index: None,
+                                target_object_tag: Some("drop_can".into()),
+                                item_type_id: Some(34),
+                                required_quantity: 10,
+                            },
+                            action: crate::service_domains::DungeonTriggerAction::UnlockGate,
+                            ..Default::default()
+                        },
+                        crate::service_domains::DungeonTrigger {
+                            trigger_id: 2,
+                            kind: crate::service_domains::DungeonTriggerKind::OnCanHacked {
+                                target_object_index: Some(0),
+                                target_object_tag: Some("relic_can".into()),
+                                container_ball_id: Some(71_001),
+                            },
+                            action: crate::service_domains::DungeonTriggerAction::CompleteDungeon,
+                            ..Default::default()
+                        },
+                        crate::service_domains::DungeonTrigger {
+                            trigger_id: 3,
+                            kind: crate::service_domains::DungeonTriggerKind::OnOreDepleted {
+                                target_object_index: Some(1),
+                                target_object_tag: Some("vein".into()),
+                                asteroid_ball_id: Some(71_002),
+                                ore_type_id: Some(1230),
+                                required_units: Some(3_000),
+                                require_full_depletion: false,
+                            },
+                            action: crate::service_domains::DungeonTriggerAction::SpawnWave {
+                                room_index: 0,
+                                group_id: 2,
+                            },
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
                 ..Default::default()
             },
         )]),
@@ -2361,6 +2436,123 @@ fn homefront_legacy_row_without_sim_fields_seeds_elapsed_sim_secs_on_sqlite_load
         assert_eq!(r2.elapsed_sim_secs, 0.0);
         assert_eq!(r2.last_sim_elapsed_secs, None);
         assert!(r2.sim_clock_initialized);
+    });
+    drop(reopened);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn dungeon_runtime_legacy_object_and_cargo_delivered_json_defaults_on_sqlite_load() {
+    use crate::persistence::WorldRepository;
+    use crate::service_domains::{
+        DungeonRuntimeInstance, DungeonRuntimeObject, DungeonRuntimeRoom, DungeonTrigger,
+        DungeonTriggerAction, DungeonTriggerKind,
+    };
+
+    let path = temp_db_path("dungeon_legacy_hack_ore");
+    let mut conn = Connection::open(&path).expect("open");
+    apply_migrations(&conn).expect("migrate");
+
+    let mut snap = WorldStateSnapshot::default();
+    snap.dungeon_runtime.instances.insert(
+        88_001,
+        DungeonRuntimeInstance {
+            instance_id: 88_001,
+            dungeon_id: 200,
+            dungeon_name: "Legacy Site".into(),
+            rooms: vec![DungeonRuntimeRoom {
+                room_index: 0,
+                room_id: 10,
+                room_name: "Entry".into(),
+                objects: vec![DungeonRuntimeObject {
+                    ball_id: 72_001,
+                    type_id: 23,
+                    name: "Legacy Can".into(),
+                    position: [1.0, 2.0, 3.0],
+                    radius: 100.0,
+                    is_container: true,
+                    spawned: true,
+                    ..Default::default()
+                }],
+                triggers: vec![DungeonTrigger {
+                    trigger_id: 1,
+                    kind: DungeonTriggerKind::OnCargoDelivered {
+                        container_ball_id: Some(72_001),
+                        target_object_index: Some(0),
+                        target_object_tag: None,
+                        item_type_id: Some(34),
+                        required_quantity: 5,
+                    },
+                    action: DungeonTriggerAction::UnlockGate,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    replace_sqlite_from_snapshot(&mut conn, &snap).expect("persist");
+
+    let raw_json: String = conn
+        .query_row(
+            "SELECT value FROM domain_rows WHERE domain = 'service_domains.dungeon_runtime' AND key = 'instances/88001'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("fetch raw dungeon instance row");
+    let mut val: serde_json::Value = serde_json::from_str(&raw_json).expect("parse json");
+    if let Some(room) = val["rooms"].get_mut(0) {
+        if let Some(obj) = room["objects"].get_mut(0).and_then(|o| o.as_object_mut()) {
+            for k in [
+                "is_hackable",
+                "hack_is_relic",
+                "hacked",
+                "is_asteroid",
+                "ore_initial_quantity",
+                "ore_mined_total",
+            ] {
+                obj.remove(k);
+            }
+        }
+        if let Some(kind_obj) = room["triggers"]
+            .get_mut(0)
+            .and_then(|t| t["kind"].as_object_mut())
+        {
+            if let Some(inner) = kind_obj
+                .get_mut("OnCargoDelivered")
+                .and_then(|v| v.as_object_mut())
+            {
+                inner.remove("target_object_tag");
+            }
+        }
+    }
+    conn.execute(
+        "UPDATE domain_rows SET value = ?1 WHERE domain = 'service_domains.dungeon_runtime' AND key = 'instances/88001'",
+        rusqlite::params![val.to_string()],
+    )
+    .expect("write legacy dungeon json");
+    drop(conn);
+
+    let reopened = WorldRepository::open_sqlite(&path).expect("reopen sqlite");
+    reopened.with_snapshot(|loaded| {
+        let inst = &loaded.dungeon_runtime.instances[&88_001];
+        let obj = &inst.rooms[0].objects[0];
+        assert!(!obj.is_hackable);
+        assert!(!obj.hack_is_relic);
+        assert!(!obj.hacked);
+        assert!(!obj.is_asteroid);
+        assert_eq!(obj.ore_initial_quantity, 0);
+        assert_eq!(obj.ore_mined_total, 0);
+        assert_eq!(
+            inst.rooms[0].triggers[0].kind,
+            DungeonTriggerKind::OnCargoDelivered {
+                container_ball_id: Some(72_001),
+                target_object_index: Some(0),
+                target_object_tag: None,
+                item_type_id: Some(34),
+                required_quantity: 5,
+            }
+        );
     });
     drop(reopened);
     let _ = std::fs::remove_file(&path);

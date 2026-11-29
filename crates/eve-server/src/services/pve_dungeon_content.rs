@@ -210,6 +210,14 @@ pub struct WikiSpawn {
     pub loot: Option<serde_json::Value>,
     #[serde(default, deserialize_with = "deserialize_opt_bool_or_string")]
     pub destructible: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_opt_bool_or_string")]
+    pub is_hackable: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_opt_bool_or_string")]
+    pub hack_is_relic: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_opt_bool_or_string")]
+    pub is_asteroid: Option<bool>,
+    #[serde(default, alias = "quantity", alias = "ore_units")]
+    pub ore_initial_quantity: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
@@ -366,7 +374,7 @@ pub struct WikiTrigger {
     pub trigger_type_ids: Vec<u32>,
     pub trigger_ship_tag: Option<String>,
     pub trigger_ship_name: Option<String>,
-    #[serde(alias = "tag")]
+    #[serde(alias = "tag", alias = "target_object_tag")]
     pub target_tag: Option<String>,
     pub required_kills: Option<u32>,
     pub timer_id: Option<String>,
@@ -378,6 +386,9 @@ pub struct WikiTrigger {
     pub item_type_id: Option<u32>,
     pub required_quantity: Option<u32>,
     pub target_type_id: Option<u32>,
+    pub ore_type_id: Option<u32>,
+    pub required_units: Option<u64>,
+    pub require_full_depletion: Option<bool>,
     pub radius_m: Option<f64>,
     #[serde(alias = "hull_or_shield_below_pct", alias = "below_pct")]
     pub hull_below_pct: Option<u8>,
@@ -890,6 +901,9 @@ pub(super) struct ObjectSpawnFlags {
     pub default_type_id: u32,
     pub default_name: &'static str,
     pub is_container: bool,
+    pub is_hackable: bool,
+    pub hack_is_relic: bool,
+    pub is_asteroid: bool,
     pub destructible: bool,
 }
 
@@ -914,6 +928,8 @@ pub(super) struct ObjectTriggerHint {
     pub has_explicit_object_trigger: bool,
     pub requires_destructible: bool,
     pub requires_container: bool,
+    pub requires_hackable: bool,
+    pub requires_asteroid: bool,
 }
 
 impl ObjectTriggerHint {
@@ -921,19 +937,51 @@ impl ObjectTriggerHint {
         self.has_explicit_object_trigger |= other.has_explicit_object_trigger;
         self.requires_destructible |= other.requires_destructible;
         self.requires_container |= other.requires_container;
+        self.requires_hackable |= other.requires_hackable;
+        self.requires_asteroid |= other.requires_asteroid;
     }
 }
 
 pub(super) fn classify_dungeon_object_spawn(
+    sde: &eve_sde::SdeRegistry,
     sp: &WikiSpawn,
+    concrete_tid: Option<u32>,
     hint: ObjectTriggerHint,
 ) -> Option<ObjectSpawnFlags> {
     let cls = sp.raw_class.trim().to_ascii_lowercase();
-    let is_explicit_container = matches!(
+    let is_asteroid_cls = matches!(cls.as_str(), "asteroid" | "astroids" | "ore" | "ice");
+    let is_asteroid = is_asteroid_cls
+        || sp.is_asteroid == Some(true)
+        || concrete_tid
+            .and_then(|t| sde.types.get(&t))
+            .is_some_and(|t| t.category_id == 25)
+        || hint.requires_asteroid;
+    if is_asteroid {
+        return Some(ObjectSpawnFlags {
+            default_type_id: 1230,
+            default_name: "Asteroid",
+            is_container: false,
+            is_hackable: false,
+            hack_is_relic: false,
+            is_asteroid: true,
+            destructible: false,
+        });
+    }
+    let is_hackable_cls = matches!(
         cls.as_str(),
-        "container" | "wreck" | "cache" | "hackable" | "hacking" | "hangar array"
+        "hackable" | "hacking" | "data" | "relic" | "data container" | "relic container"
     );
+    let is_hackable = is_hackable_cls || sp.is_hackable == Some(true) || hint.requires_hackable;
+    let hack_is_relic = sp
+        .hack_is_relic
+        .unwrap_or_else(|| matches!(cls.as_str(), "relic" | "relic container"));
+    let is_explicit_container = is_hackable_cls
+        || matches!(
+            cls.as_str(),
+            "container" | "wreck" | "cache" | "hangar array"
+        );
     let is_explicit_object = is_explicit_container
+        || is_hackable
         || matches!(
             cls.as_str(),
             "destructible object" | "large collidable object" | "destructible"
@@ -960,13 +1008,20 @@ pub(super) fn classify_dungeon_object_spawn(
         && (is_explicit_object
             || is_structure_cls
             || hint.requires_destructible
-            || hint.requires_container);
+            || hint.requires_container
+            || hint.requires_hackable);
     if is_explicit_object
         || explicit_trigger_object
         || (is_structure_cls && (has_loot || sp.destructible == Some(true)))
     {
-        let is_container = is_explicit_container || has_loot || hint.requires_container;
-        let default_name = if is_container {
+        let is_container = is_explicit_container || is_hackable || has_loot || hint.requires_container;
+        let default_name = if is_hackable {
+            if hack_is_relic {
+                "Relic Container"
+            } else {
+                "Data Container"
+            }
+        } else if is_container {
             "Cargo Container"
         } else {
             "Destructible Structure"
@@ -977,6 +1032,9 @@ pub(super) fn classify_dungeon_object_spawn(
             default_type_id: if is_container { 23 } else { 16_757 },
             default_name,
             is_container,
+            is_hackable,
+            hack_is_relic: is_hackable && hack_is_relic,
+            is_asteroid: false,
             destructible: sp.destructible.unwrap_or(default_destructible),
         });
     }
@@ -991,6 +1049,14 @@ pub(super) fn is_non_empty_object_or_structure_class(raw_class: &str) -> bool {
             | "cache"
             | "hackable"
             | "hacking"
+            | "data"
+            | "relic"
+            | "data container"
+            | "relic container"
+            | "asteroid"
+            | "astroids"
+            | "ore"
+            | "ice"
             | "hangar array"
             | "destructible object"
             | "large collidable object"
@@ -1023,6 +1089,8 @@ fn leaf_object_trigger_hint(kind_raw: Option<&str>) -> ObjectTriggerHint {
             has_explicit_object_trigger: true,
             requires_destructible: true,
             requires_container: false,
+            requires_hackable: false,
+            requires_asteroid: false,
         },
         "loot_taken"
         | "on_loot"
@@ -1034,11 +1102,38 @@ fn leaf_object_trigger_hint(kind_raw: Option<&str>) -> ObjectTriggerHint {
             has_explicit_object_trigger: true,
             requires_destructible: false,
             requires_container: true,
+            requires_hackable: false,
+            requires_asteroid: false,
+        },
+        "can_hacked"
+        | "on_can_hacked"
+        | "oncanhacked"
+        | "hack_can"
+        | "container_hacked" => ObjectTriggerHint {
+            has_explicit_object_trigger: true,
+            requires_destructible: false,
+            requires_container: true,
+            requires_hackable: true,
+            requires_asteroid: false,
+        },
+        "ore_depleted"
+        | "on_ore_depleted"
+        | "onoredepleted"
+        | "mine_ore"
+        | "asteroid_depleted"
+        | "mining_complete" => ObjectTriggerHint {
+            has_explicit_object_trigger: true,
+            requires_destructible: false,
+            requires_container: false,
+            requires_hackable: false,
+            requires_asteroid: true,
         },
         "ship_approached" | "approach" | "on_approach" | "onapproach" => ObjectTriggerHint {
             has_explicit_object_trigger: true,
             requires_destructible: false,
             requires_container: false,
+            requires_hackable: false,
+            requires_asteroid: false,
         },
         _ => ObjectTriggerHint::default(),
     }
@@ -1102,13 +1197,14 @@ pub(super) fn trigger_target_object_hint(
                 .flatten()
                 .any(|t| !t.trim().is_empty() && t.trim().eq_ignore_ascii_case(want))
         });
-        let tid_matches = tr
+        let eff_tid = tr
             .target_type_id
-            .filter(|&tid| tid > 0)
-            .is_some_and(|tid| spawn_type_ids.contains(&tid));
+            .or(tr.ore_type_id)
+            .filter(|&tid| tid > 0);
+        let tid_matches = eff_tid.is_some_and(|tid| spawn_type_ids.contains(&tid));
         let is_unbound = trimmed_opt_str(tr.target_tag.as_deref()).is_none()
             && trimmed_opt_str(tr.trigger_ship_tag.as_deref()).is_none()
-            && tr.target_type_id.filter(|&tid| tid > 0).is_none()
+            && eff_tid.is_none()
             && tr.target_object_index.is_none();
         if tag_matches || tid_matches || (include_unbound && is_unbound) {
             out.merge(leaf_hint);
@@ -1147,9 +1243,50 @@ pub(super) fn bind_spawn_object_indices_if_omitted(
             }
         }
         DungeonTriggerKind::OnLoot { .. }
-        | DungeonTriggerKind::OnCargoDelivered { .. }
         | DungeonTriggerKind::OnApproach { .. }
             if tr.target_object_index.is_none() =>
+        {
+            if depth < pve_dungeon_content_build::MAX_TRIGGER_COMPOUND_DEPTH {
+                let clauses = obj_indices
+                    .iter()
+                    .map(|&oi| {
+                        let mut c = kind.clone();
+                        bind_spawn_object_index_if_omitted(tr, &mut c, oi, objects[oi].position);
+                        c
+                    })
+                    .collect();
+                *kind = DungeonTriggerKind::CompoundOr { clauses };
+            } else {
+                bind_spawn_object_index_if_omitted(tr, kind, first_oi, objects[first_oi].position);
+            }
+        }
+        DungeonTriggerKind::OnCargoDelivered {
+            target_object_tag, ..
+        }
+        | DungeonTriggerKind::OnCanHacked {
+            target_object_tag, ..
+        } if tr.target_object_index.is_none() && target_object_tag.is_none() => {
+            if depth < pve_dungeon_content_build::MAX_TRIGGER_COMPOUND_DEPTH {
+                let clauses = obj_indices
+                    .iter()
+                    .map(|&oi| {
+                        let mut c = kind.clone();
+                        bind_spawn_object_index_if_omitted(tr, &mut c, oi, objects[oi].position);
+                        c
+                    })
+                    .collect();
+                *kind = DungeonTriggerKind::CompoundOr { clauses };
+            } else {
+                bind_spawn_object_index_if_omitted(tr, kind, first_oi, objects[first_oi].position);
+            }
+        }
+        DungeonTriggerKind::OnOreDepleted {
+            target_object_tag,
+            ore_type_id,
+            ..
+        } if tr.target_object_index.is_none()
+            && target_object_tag.is_none()
+            && ore_type_id.is_none() =>
         {
             if depth < pve_dungeon_content_build::MAX_TRIGGER_COMPOUND_DEPTH {
                 let clauses = obj_indices
@@ -1201,11 +1338,30 @@ pub(super) fn bind_spawn_object_index_if_omitted(
         DungeonTriggerKind::OnLoot {
             target_object_index,
             ..
-        }
-        | DungeonTriggerKind::OnCargoDelivered {
-            target_object_index,
-            ..
         } if tr.target_object_index.is_none() => {
+            *target_object_index = Some(obj_idx);
+        }
+        DungeonTriggerKind::OnCargoDelivered {
+            target_object_index,
+            target_object_tag,
+            ..
+        }
+        | DungeonTriggerKind::OnCanHacked {
+            target_object_index,
+            target_object_tag,
+            ..
+        } if tr.target_object_index.is_none() && target_object_tag.is_none() => {
+            *target_object_index = Some(obj_idx);
+        }
+        DungeonTriggerKind::OnOreDepleted {
+            target_object_index,
+            target_object_tag,
+            ore_type_id,
+            ..
+        } if tr.target_object_index.is_none()
+            && target_object_tag.is_none()
+            && ore_type_id.is_none() =>
+        {
             *target_object_index = Some(obj_idx);
         }
         DungeonTriggerKind::OnStructureDestroyed {
@@ -1246,7 +1402,7 @@ pub(super) fn has_omitted_object_trigger(tr: &WikiTrigger) -> bool {
         .to_ascii_lowercase();
     let has_tag = trimmed_opt_str(tr.target_tag.as_deref()).is_some()
         || trimmed_opt_str(tr.trigger_ship_tag.as_deref()).is_some();
-    let has_tid = tr.target_type_id.is_some_and(|id| id > 0);
+    let has_tid = tr.target_type_id.or(tr.ore_type_id).is_some_and(|id| id > 0);
     (tr.target_object_index.is_none()
         && (matches!(
             kind_lc.as_str(),
@@ -1257,20 +1413,35 @@ pub(super) fn has_omitted_object_trigger(tr: &WikiTrigger) -> bool {
                 | "loot_taken"
                 | "on_loot"
                 | "onloot"
-                | "cargo_delivered"
-                | "on_cargo_delivered"
-                | "oncargodelivered"
-                | "deliver_cargo"
         ) || (!has_tag
-            && !has_tid
             && matches!(
                 kind_lc.as_str(),
-                "structure_destroyed"
-                    | "on_structure_destroyed"
-                    | "onstructuredestroyed"
-                    | "destroy_structure"
-                    | "object_destroyed"
-            ))))
+                "cargo_delivered"
+                    | "on_cargo_delivered"
+                    | "oncargodelivered"
+                    | "deliver_cargo"
+                    | "can_hacked"
+                    | "on_can_hacked"
+                    | "oncanhacked"
+                    | "hack_can"
+                    | "container_hacked"
+            ))
+            || (!has_tag
+                && !has_tid
+                && matches!(
+                    kind_lc.as_str(),
+                    "structure_destroyed"
+                        | "on_structure_destroyed"
+                        | "onstructuredestroyed"
+                        | "destroy_structure"
+                        | "object_destroyed"
+                        | "ore_depleted"
+                        | "on_ore_depleted"
+                        | "onoredepleted"
+                        | "mine_ore"
+                        | "asteroid_depleted"
+                        | "mining_complete"
+                ))))
         || tr.clauses.iter().any(has_omitted_object_trigger)
 }
 
@@ -1311,12 +1482,33 @@ pub(super) fn rebind_auto_object_targets(
         DungeonTriggerKind::OnLoot {
             target_object_index,
             ..
-        }
-        | DungeonTriggerKind::OnCargoDelivered {
-            target_object_index,
-            ..
         } if tr.target_object_index.is_none() => {
-            rebind_triggered_obj_idx(target_object_index, objects, |o| o.is_container);
+            rebind_triggered_obj_idx(target_object_index, objects, |o| o.is_container && !o.is_asteroid);
+        }
+        DungeonTriggerKind::OnCargoDelivered {
+            target_object_index,
+            target_object_tag,
+            ..
+        } if tr.target_object_index.is_none() && target_object_tag.is_none() => {
+            rebind_triggered_obj_idx(target_object_index, objects, |o| o.is_container && !o.is_asteroid);
+        }
+        DungeonTriggerKind::OnCanHacked {
+            target_object_index,
+            target_object_tag,
+            ..
+        } if tr.target_object_index.is_none() && target_object_tag.is_none() => {
+            rebind_triggered_obj_idx(target_object_index, objects, |o| o.is_hackable);
+        }
+        DungeonTriggerKind::OnOreDepleted {
+            target_object_index,
+            target_object_tag,
+            ore_type_id,
+            ..
+        } if tr.target_object_index.is_none()
+            && target_object_tag.is_none()
+            && ore_type_id.is_none() =>
+        {
+            rebind_triggered_obj_idx(target_object_index, objects, |o| o.is_asteroid);
         }
         DungeonTriggerKind::OnStructureDestroyed {
             target_object_index,

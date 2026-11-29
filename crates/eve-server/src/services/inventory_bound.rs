@@ -293,6 +293,11 @@ pub fn handle(
                         return docked_here || corp_in_sys;
                     }
                     snap.items.get(&item_id).is_some_and(|it| {
+                        if it.flag == eve_db::InventoryFlag::Locked
+                            && (30_000_000..=39_999_999).contains(&it.location_id)
+                        {
+                            return false;
+                        }
                         let t_opt = ctx.sde.types.get(&it.type_id);
                         let has_inventory = crab_allowed
                             || it.type_id == 27

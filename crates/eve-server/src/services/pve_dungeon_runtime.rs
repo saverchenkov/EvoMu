@@ -1342,6 +1342,65 @@ pub(crate) fn spawn_object_ball_sync(
     }
 }
 
+pub(crate) async fn spawn_dungeon_object_order(
+    sys_handle: &crate::system_actor::SystemHandle,
+    sde: &eve_sde::SdeRegistry,
+    order: &actions::ObjectSpawnOrder,
+) {
+    if order.is_asteroid {
+        let (ast, ball) = crate::services::pve_dungeon_runtime_hooks::build_dungeon_asteroid_ball_and_state(
+            sde,
+            order.ball_id,
+            order.type_id,
+            order.position,
+            order.radius,
+            order.ore_initial_quantity,
+            order.ore_remaining_units,
+        );
+        let _ = sys_handle.spawn_asteroid(ast, ball).await;
+    } else {
+        spawn_object_ball(
+            sys_handle,
+            sde,
+            order.ball_id,
+            order.type_id,
+            order.position,
+            order.radius,
+            order.destructible,
+        )
+        .await;
+    }
+}
+
+pub(crate) fn spawn_dungeon_object_order_sync(
+    sys_handle: &crate::system_actor::SystemHandle,
+    sde: &eve_sde::SdeRegistry,
+    order: &actions::ObjectSpawnOrder,
+) {
+    if order.is_asteroid {
+        let (ast, ball) = crate::services::pve_dungeon_runtime_hooks::build_dungeon_asteroid_ball_and_state(
+            sde,
+            order.ball_id,
+            order.type_id,
+            order.position,
+            order.radius,
+            order.ore_initial_quantity,
+            order.ore_remaining_units,
+        );
+        sys_handle.try_spawn_asteroid(ast, ball);
+    } else {
+        spawn_object_ball_sync(
+            sys_handle,
+            sde,
+            order.ball_id,
+            order.type_id,
+            order.position,
+            order.radius,
+            order.destructible,
+        );
+    }
+}
+
 fn build_gate_ball(
     ball_id: i64,
     pos: [f64; 3],
@@ -1375,6 +1434,7 @@ pub(crate) fn spawn_gate_ball_sync(
     let _ = sys_handle.spawn_ball_sync(ball);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn insert_container_and_loot_in_snap(
     snap: &mut WorldStateSnapshot,
     sys_id: SolarSystemId,
@@ -1383,6 +1443,7 @@ pub(crate) fn insert_container_and_loot_in_snap(
     position: [f64; 3],
     loot_items: &[(u32, i32)],
     owner_char_id: i64,
+    locked: bool,
 ) {
     let cont_owner = if owner_char_id > 0 {
         owner_char_id
@@ -1402,7 +1463,11 @@ pub(crate) fn insert_container_and_loot_in_snap(
             type_id: tid,
             owner_id: cont_owner,
             location_id: i64::from(sys_id),
-            flag: InventoryFlag::Hangar,
+            flag: if locked {
+                InventoryFlag::Locked
+            } else {
+                InventoryFlag::Hangar
+            },
             quantity: 1,
             singleton: true,
             version: 1,
@@ -1440,6 +1505,8 @@ pub(crate) fn cleanup_instance_containers_in_snap(
     for bid in &id_set {
         snap.item_positions.remove(bid);
         snap.sp6_lifecycle.space_object_meta.remove(bid);
+        snap.kv_mut(eve_db::Ns::ContainerUnlockedChar)
+            .clear_entity(*bid);
     }
 }
 
@@ -1451,7 +1518,9 @@ pub(crate) fn has_unlooted_containers_in_snap(
         .rooms
         .iter()
         .flat_map(|r| r.objects.iter())
-        .filter(|o| o.is_container && o.spawned && !o.destroyed && o.ball_id > 0)
+        .filter(|o| {
+            (o.is_container || o.is_hackable) && !o.is_asteroid && o.spawned && !o.destroyed && o.ball_id > 0
+        })
         .map(|o| o.ball_id)
         .collect();
     if live_containers.is_empty() {
@@ -1479,7 +1548,7 @@ pub(crate) fn collect_all_room_gate_ids(room: &DungeonRuntimeRoom) -> Vec<i64> {
 
 type DungeonRoomMaterializePlan = (
     Vec<(i64, [f64; 3], Option<u32>)>,
-    Vec<(i64, u32, [f64; 3], f64, bool)>,
+    Vec<actions::ObjectSpawnOrder>,
     Vec<NpcSpawnOrder>,
     Vec<i64>,
     Vec<i64>,
@@ -1512,7 +1581,7 @@ fn plan_materialize_dungeon_room_in_snap(
     let owner_char_id = inst.owner_char_id;
 
     let mut gate_plans: Vec<(i64, [f64; 3], Option<u32>)> = Vec::new();
-    let mut obj_plans: Vec<(i64, u32, [f64; 3], f64, bool)> = Vec::new();
+    let mut obj_plans: Vec<actions::ObjectSpawnOrder> = Vec::new();
     let mut npc_plans: Vec<NpcSpawnOrder> = Vec::new();
     let mut obj_ids: Vec<i64> = Vec::new();
     let mut npc_ids: Vec<i64> = Vec::new();
@@ -1532,51 +1601,119 @@ fn plan_materialize_dungeon_room_in_snap(
 
     let obj_len = inst.rooms[room_vec_idx].objects.len();
     for oi in 0..obj_len {
-        let (skip_obj, needs_cont, bid, tid, pos, radius, destructible, loot_items) = {
+        let (skip_obj, is_ast, needs_cont, locked, init_u, rem_u, bid, tid, pos, radius, destructible, newly_spawned, loot_items) = {
             let obj = &mut inst.rooms[room_vec_idx].objects[oi];
             if obj.destroyed || (obj.spawn_on_trigger && !obj.spawned) {
-                (true, false, obj.ball_id, 0, [0.0; 3], 0.0, false, Vec::new())
+                (true, false, false, false, 0, 0, obj.ball_id, 0, [0.0; 3], 0.0, false, false, Vec::new())
             } else {
-                if obj.ball_id <= 0 {
-                    obj.ball_id = snap.alloc_entity_id();
-                }
-                let newly_spawned = !obj.spawned;
-                if newly_spawned {
-                    obj.spawned = true;
-                }
-                (
-                    false,
-                    newly_spawned && obj.is_container,
-                    obj.ball_id,
-                    obj.type_id,
-                    obj.position,
-                    obj.radius,
-                    obj.destructible,
-                    if newly_spawned && obj.is_container {
-                        obj.loot_items.clone()
+                let is_ast = crate::services::pve_dungeon_runtime_hooks::is_dungeon_asteroid_obj(obj);
+                if is_ast {
+                    let (init_u, rem_u) =
+                        crate::services::pve_dungeon_runtime_hooks::resolve_dungeon_asteroid_units(obj);
+                    if rem_u == 0 {
+                        obj.destroyed = true;
+                        (true, true, false, false, init_u, 0, obj.ball_id, 0, [0.0; 3], 0.0, false, false, Vec::new())
                     } else {
-                        Vec::new()
-                    },
-                )
+                        if obj.ball_id <= 0 {
+                            obj.ball_id = snap.alloc_entity_id();
+                        }
+                        obj.ore_initial_quantity = init_u;
+                        let newly_spawned = !obj.spawned;
+                        if newly_spawned {
+                            obj.spawned = true;
+                        }
+                        (
+                            false,
+                            true,
+                            false,
+                            false,
+                            init_u,
+                            rem_u,
+                            obj.ball_id,
+                            obj.type_id,
+                            obj.position,
+                            obj.radius,
+                            false,
+                            newly_spawned,
+                            Vec::new(),
+                        )
+                    }
+                } else {
+                    if obj.ball_id <= 0 {
+                        obj.ball_id = snap.alloc_entity_id();
+                    }
+                    let newly_spawned = !obj.spawned;
+                    if newly_spawned {
+                        obj.spawned = true;
+                    }
+                    let is_cont = obj.is_container || obj.is_hackable;
+                    (
+                        false,
+                        false,
+                        newly_spawned && is_cont,
+                        obj.is_hackable && !obj.hacked,
+                        0,
+                        0,
+                        obj.ball_id,
+                        obj.type_id,
+                        obj.position,
+                        obj.radius,
+                        obj.destructible,
+                        newly_spawned,
+                        if newly_spawned && is_cont {
+                            obj.loot_items.clone()
+                        } else {
+                            Vec::new()
+                        },
+                    )
+                }
             }
         };
         if skip_obj {
             continue;
         }
         obj_ids.push(bid);
-        if needs_cont && !snap.items.contains_key(&bid) {
-            insert_container_and_loot_in_snap(
-                snap,
-                sys_id,
-                bid,
-                tid,
-                pos,
-                &loot_items,
-                owner_char_id,
-            );
-        }
-        if !was_room_spawned || needs_cont {
-            obj_plans.push((bid, tid, pos, radius, destructible));
+        if is_ast {
+            if newly_spawned || !snap.asteroids.contains_key(&bid) {
+                crate::services::pve_dungeon_runtime_hooks::insert_dungeon_asteroid_in_snap(
+                    snap, sys_id, bid, tid, pos, radius, init_u, rem_u,
+                );
+            }
+            if !was_room_spawned || newly_spawned {
+                obj_plans.push(actions::ObjectSpawnOrder {
+                    ball_id: bid,
+                    type_id: tid,
+                    position: pos,
+                    radius,
+                    destructible: false,
+                    is_asteroid: true,
+                    ore_initial_quantity: init_u,
+                    ore_remaining_units: rem_u,
+                });
+            }
+        } else {
+            if needs_cont && !snap.items.contains_key(&bid) {
+                insert_container_and_loot_in_snap(
+                    snap,
+                    sys_id,
+                    bid,
+                    tid,
+                    pos,
+                    &loot_items,
+                    owner_char_id,
+                    locked,
+                );
+            }
+            if !was_room_spawned || newly_spawned {
+                obj_plans.push(actions::ObjectSpawnOrder {
+                    ball_id: bid,
+                    type_id: tid,
+                    position: pos,
+                    radius,
+                    destructible,
+                    ..Default::default()
+                });
+            }
         }
     }
 
@@ -1669,7 +1806,7 @@ fn plan_materialize_dungeon_room_in_snap(
 /// Materializes a room's objects, acceleration gate, and immediate NPC groups into the system ballpark.
 struct PreparedRoomMaterialization {
     gate_plans: Vec<(i64, [f64; 3], Option<u32>)>,
-    obj_plans: Vec<(i64, u32, [f64; 3], f64, bool)>,
+    obj_plans: Vec<actions::ObjectSpawnOrder>,
     npc_plans: Vec<NpcSpawnOrder>,
     obj_ids: Vec<i64>,
     npc_ids: Vec<i64>,
@@ -1712,8 +1849,8 @@ pub(crate) async fn materialize_dungeon_room_entities(
     for (ball_id, pos, gate_type_id) in prep.gate_plans {
         spawn_gate_ball(&sys_handle, ball_id, pos, gate_type_id).await;
     }
-    for (ball_id, type_id, pos, radius, destructible) in prep.obj_plans {
-        spawn_object_ball(&sys_handle, &ctx.sde, ball_id, type_id, pos, radius, destructible).await;
+    for order in &prep.obj_plans {
+        spawn_dungeon_object_order(&sys_handle, &ctx.sde, order).await;
     }
     if !prep.npc_plans.is_empty() {
         actions::spawn_dungeon_npc_orders(
@@ -1746,8 +1883,8 @@ pub(crate) fn materialize_dungeon_room_entities_sync(
     for (ball_id, pos, gate_type_id) in prep.gate_plans {
         spawn_gate_ball_sync(&sys_handle, ball_id, pos, gate_type_id);
     }
-    for (ball_id, type_id, pos, radius, destructible) in prep.obj_plans {
-        spawn_object_ball_sync(&sys_handle, &ctx.sde, ball_id, type_id, pos, radius, destructible);
+    for order in &prep.obj_plans {
+        spawn_dungeon_object_order_sync(&sys_handle, &ctx.sde, order);
     }
     if !prep.npc_plans.is_empty() {
         actions::spawn_dungeon_npc_orders_sync(
@@ -1794,7 +1931,7 @@ fn collect_rematerialize_dungeon_instance_plans(
     contains_ball: impl Fn(i64) -> bool,
 ) -> (
     Vec<(i64, [f64; 3], Option<u32>)>,
-    Vec<(i64, u32, [f64; 3], f64, bool)>,
+    Vec<actions::ObjectSpawnOrder>,
     Vec<NpcSpawnOrder>,
 ) {
     let Some(inst) = snap.dungeon_runtime.instances.get(&instance_id) else {
@@ -1839,13 +1976,30 @@ fn collect_rematerialize_dungeon_instance_plans(
 
         for o in &r.objects {
             let pos = snap.item_positions.get(&o.ball_id).copied().unwrap_or(o.position);
+            let is_ast = crate::services::pve_dungeon_runtime_hooks::is_dungeon_asteroid_obj(o);
+            let (init_u, rem_u) = if is_ast {
+                crate::services::pve_dungeon_runtime_hooks::resolve_dungeon_asteroid_units(o)
+            } else {
+                (0, 0)
+            };
+            let asteroid_alive = !is_ast || rem_u > 0;
             let needs_ball = o.spawned
                 && !o.destroyed
                 && o.ball_id > 0
-                && (!instance_is_finished(inst) || o.is_container)
+                && asteroid_alive
+                && (!instance_is_finished(inst) || o.is_container || o.is_hackable)
                 && !contains_ball(o.ball_id);
             if needs_ball {
-                objs.push((o.ball_id, o.type_id, pos, o.radius, o.destructible));
+                objs.push(actions::ObjectSpawnOrder {
+                    ball_id: o.ball_id,
+                    type_id: o.type_id,
+                    position: pos,
+                    radius: o.radius,
+                    destructible: !is_ast && o.destructible,
+                    is_asteroid: is_ast,
+                    ore_initial_quantity: init_u,
+                    ore_remaining_units: rem_u,
+                });
             }
         }
 
@@ -1923,7 +2077,7 @@ pub(crate) fn on_dungeon_room_entered_sync(
 /// and live NPCs without duplicating loot (`PVE-210`).
 type PreparedDungeonReconcile = (
     Vec<(i64, [f64; 3], Option<u32>)>,
-    Vec<(i64, u32, [f64; 3], f64, bool)>,
+    Vec<actions::ObjectSpawnOrder>,
     Vec<NpcSpawnOrder>,
 );
 
@@ -1945,12 +2099,40 @@ fn prepare_reconcile_dungeon_instance(
     sys_id: SolarSystemId,
     instance_id: i64,
 ) -> PreparedDungeonReconcile {
-    let view = sys_handle.view();
-    ctx.db.with_snapshot(|snap| {
-        collect_rematerialize_dungeon_instance_plans(snap, sys_id, instance_id, |id| {
-            view.contains_ball(id)
+    let (plan, missing_asteroids) = {
+        let view = sys_handle.view();
+        ctx.db.with_snapshot(|snap| {
+            let plan = collect_rematerialize_dungeon_instance_plans(snap, sys_id, instance_id, |id| {
+                view.contains_ball(id)
+            });
+            let missing_asts: Vec<actions::ObjectSpawnOrder> = plan
+                .1
+                .iter()
+                .filter(|o| o.is_asteroid && !snap.asteroids.contains_key(&o.ball_id))
+                .cloned()
+                .collect();
+            (plan, missing_asts)
         })
-    })
+    };
+    if !missing_asteroids.is_empty() {
+        ctx.db.with_mut_snapshot(|snap| {
+            for ast in &missing_asteroids {
+                if !snap.asteroids.contains_key(&ast.ball_id) {
+                    crate::services::pve_dungeon_runtime_hooks::insert_dungeon_asteroid_in_snap(
+                        snap,
+                        sys_id,
+                        ast.ball_id,
+                        ast.type_id,
+                        ast.position,
+                        ast.radius,
+                        ast.ore_initial_quantity,
+                        ast.ore_remaining_units,
+                    );
+                }
+            }
+        });
+    }
+    plan
 }
 
 /// Reconciles persisted `spawned` state with the live ballpark after restart or unload
@@ -1973,8 +2155,8 @@ pub async fn reconcile_and_rematerialize_dungeon_instance(
     for (gid, gpos, gate_type_id) in gates_to_spawn {
         spawn_gate_ball(&sys_handle, gid, gpos, gate_type_id).await;
     }
-    for (bid, tid, pos, radius, destructible) in objects_to_spawn {
-        spawn_object_ball(&sys_handle, &ctx.sde, bid, tid, pos, radius, destructible).await;
+    for order in &objects_to_spawn {
+        spawn_dungeon_object_order(&sys_handle, &ctx.sde, order).await;
     }
     if !npcs_to_spawn.is_empty() {
         actions::spawn_dungeon_npc_orders(
@@ -2005,8 +2187,8 @@ pub(crate) fn reconcile_and_rematerialize_dungeon_instance_sync(
     for (gid, gpos, gate_type_id) in gates_to_spawn {
         spawn_gate_ball_sync(&sys_handle, gid, gpos, gate_type_id);
     }
-    for (bid, tid, pos, radius, destructible) in objects_to_spawn {
-        spawn_object_ball_sync(&sys_handle, &ctx.sde, bid, tid, pos, radius, destructible);
+    for order in &objects_to_spawn {
+        spawn_dungeon_object_order_sync(&sys_handle, &ctx.sde, order);
     }
     if !npcs_to_spawn.is_empty() {
         actions::spawn_dungeon_npc_orders_sync(
@@ -2210,8 +2392,11 @@ pub async fn on_dungeon_npc_killed_core(
 }
 
 pub use crate::services::pve_dungeon_runtime_hooks::{
+    find_hackable_dungeon_object, find_hackable_dungeon_object_in_snap,
+    flush_dungeon_trigger_effects, is_active_dungeon_object_in_snap,
     is_destructible_dungeon_object, is_dungeon_object_ball, is_owned_destructible_dungeon_object,
-    on_dungeon_container_cargo_changed, on_dungeon_structure_destroyed_sync,
+    on_dungeon_asteroid_mined, on_dungeon_can_hacked, on_dungeon_can_hacked_in_snap,
+    on_dungeon_container_cargo_changed, on_dungeon_structure_destroyed_sync, DungeonHackTarget,
 };
 pub use crate::services::pve_dungeon_runtime_rpc::{
     check_dungeon_triggers, get_dungeon_instance_state, on_dungeon_approach,
