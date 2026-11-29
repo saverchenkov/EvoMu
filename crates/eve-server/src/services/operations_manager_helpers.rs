@@ -1174,6 +1174,7 @@ pub fn advance_and_notify_server_operation_tasks(
                         crate::quasar_gateway::emit_macho_notification_with_db(
                             &gateway.macho_notify_db_sink,
                             &gateway.macho_notify_sink,
+                            &gateway.paired_legacy_macho_notify_sink,
                             &gateway.db,
                             target,
                             event,

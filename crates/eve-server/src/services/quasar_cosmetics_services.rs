@@ -112,9 +112,9 @@ pub fn register_handlers(
     let state = QuasarCosmeticsState::from_db(Arc::clone(&db));
     let st_rehydrate = Arc::clone(&state);
     let st_sync = Arc::clone(&state);
-    router.register_persistence_hooks(
-        Arc::new(move || st_rehydrate.rehydrate_from_db()),
-        Arc::new(move || st_sync.sync_to_db()),
+    router.register_db_persistence_hooks(
+        Arc::new(move |db| st_rehydrate.with_db(Arc::clone(db)).rehydrate_from_db()),
+        Arc::new(move |db| st_sync.with_db(Arc::clone(db)).sync_to_db()),
     );
     let desc = Arc::clone(&router.descriptors);
 
@@ -423,6 +423,7 @@ pub fn register_handlers(
             Arc::clone(&sde),
             Arc::clone(&router.macho_notify_sink),
             Arc::clone(&router.macho_notify_db_sink),
+            Arc::clone(&router.paired_legacy_macho_notify_sink),
         ),
         Arc::clone(&skinr_state),
     );

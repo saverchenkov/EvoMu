@@ -1588,9 +1588,9 @@ pub fn register_with_state(router: &PublicGatewayRouter, state: Arc<CosmeticsMar
     }
     let st_rehydrate = Arc::clone(&state);
     let st_sync = Arc::clone(&state);
-    router.register_persistence_hooks(
-        Arc::new(move || st_rehydrate.rehydrate_from_db()),
-        Arc::new(move || st_sync.save()),
+    router.register_db_persistence_hooks(
+        Arc::new(move |db| st_rehydrate.with_db(Arc::clone(db)).rehydrate_from_db()),
+        Arc::new(move |db| st_sync.with_db(Arc::clone(db)).save()),
     );
 }
 

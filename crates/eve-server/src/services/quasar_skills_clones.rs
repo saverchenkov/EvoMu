@@ -80,7 +80,7 @@ impl SkillPlanManager {
             corp_plans: Arc::clone(&self.corp_plans),
             active_plans: Arc::clone(&self.active_plans),
             next_seq: Arc::clone(&self.next_seq),
-            db: Some(db),
+            db: self.db.as_ref().map(|_| db),
         }
     }
 

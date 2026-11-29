@@ -293,6 +293,7 @@ pub fn register_handlers(router: &PublicGatewayRouter, _db: Arc<WorldRepository>
         let pending_logo = Arc::clone(&router.pending_notices);
         let db_sink_logo = Arc::clone(&router.macho_notify_db_sink);
         let legacy_sink_logo = Arc::clone(&router.macho_notify_sink);
+        let paired_legacy_logo = Arc::clone(&router.paired_legacy_macho_notify_sink);
         router.register_db_handler(
             req_name,
             Arc::new(move |ctx, db, _any, dyn_msg| {
@@ -321,6 +322,7 @@ pub fn register_handlers(router: &PublicGatewayRouter, _db: Arc<WorldRepository>
                         db,
                         &db_sink_logo,
                         &legacy_sink_logo,
+                        &paired_legacy_logo,
                         target_cid,
                         ship_type_id as u32,
                         is_alliance,

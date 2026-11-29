@@ -761,7 +761,7 @@ impl CareerGoalManager {
             seen_regions: Arc::clone(&self.seen_regions),
             seen_sites: Arc::clone(&self.seen_sites),
             milestones: Arc::clone(&self.milestones),
-            db: Some(db),
+            db: self.db.as_ref().map(|_| db),
             sde: self.sde.clone(),
         }
     }

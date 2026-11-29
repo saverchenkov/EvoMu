@@ -95,7 +95,7 @@ fn wire_primitives_tier_tables_and_component_validation() {
         Arc::new(eve_db::WorldRepository::new_empty()),
         shared_sde(),
     );
-    let mut catalog = state_arc.catalog.clone();
+    let mut catalog = (*state_arc.catalog).clone();
     catalog.components.insert(
         501,
         SdeSkinComponent {
@@ -123,7 +123,7 @@ fn wire_primitives_tier_tables_and_component_validation() {
     let state = SkinrCosmeticsState {
         db: Arc::clone(&state_arc.db),
         sde: Arc::clone(&state_arc.sde),
-        catalog,
+        catalog: std::sync::Arc::new(catalog),
         data: std::sync::Arc::new(std::sync::RwLock::new(SkinrCosmeticsData::default())),
         last_redeemed_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
     };

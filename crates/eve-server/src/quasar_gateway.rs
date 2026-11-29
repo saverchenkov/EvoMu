@@ -557,6 +557,7 @@ pub type UiViewActivatedDbSink =
 pub(crate) fn emit_macho_notification_with_db(
     db_sink_lock: &Arc<RankedRwLock<Option<MachoNotifyDbSink>, RANK_LEAF>>,
     legacy_sink_lock: &Arc<RankedRwLock<Option<MachoNotifySink>, RANK_LEAF>>,
+    paired_legacy_lock: &Arc<RankedRwLock<Option<MachoNotifySink>, RANK_LEAF>>,
     db: &Arc<WorldRepository>,
     target: crate::router::NotificationTarget,
     event: &str,
@@ -564,14 +565,24 @@ pub(crate) fn emit_macho_notification_with_db(
     args: Vec<PyRep>,
 ) {
     let db_sink = db_sink_lock.read().unwrap_or_else(|e| e.into_inner()).clone();
-    if let Some(sink) = db_sink {
-        sink(db, target, event, id_type, args);
-        return;
-    }
     let legacy_sink = legacy_sink_lock
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    let paired_legacy = paired_legacy_lock
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let legacy_overridden = matches!(
+        &paired_legacy,
+        Some(pl) if !legacy_sink.as_ref().is_some_and(|ls| Arc::ptr_eq(ls, pl))
+    );
+    if !legacy_overridden {
+        if let Some(sink) = db_sink {
+            sink(db, target, event, id_type, args);
+            return;
+        }
+    }
     if let Some(sink) = legacy_sink {
         sink(target, event, id_type, args);
     }
@@ -637,6 +648,8 @@ pub struct PublicGatewayRouter {
     pub queued_notices: TimestampedNoticeQueue,
     pub macho_notify_sink: Arc<RankedRwLock<Option<MachoNotifySink>, RANK_LEAF>>,
     pub macho_notify_db_sink: Arc<RankedRwLock<Option<MachoNotifyDbSink>, RANK_LEAF>>,
+    pub(crate) paired_legacy_macho_notify_sink:
+        Arc<RankedRwLock<Option<MachoNotifySink>, RANK_LEAF>>,
     pub ui_view_activated_sink: Arc<RankedRwLock<Option<UiViewActivatedSink>, RANK_LEAF>>,
     pub ui_view_activated_db_sink: Arc<RankedRwLock<Option<UiViewActivatedDbSink>, RANK_LEAF>>,
     pub free_fast_checkout_plex: Arc<std::sync::atomic::AtomicBool>,
@@ -646,8 +659,10 @@ pub struct PublicGatewayRouter {
     pub progression: Arc<crate::services::quasar_progression::ProgressionManagers>,
     pub chat_moderation: Arc<crate::services::quasar_social_chat::ChatModerationState>,
     // rollback_epoch removed by CoW tx_engine (#915)
-    pub rehydrate_hooks: Arc<RankedRwLock<Vec<Arc<dyn Fn() + Send + Sync>>, RANK_LEAF>>,
-    pub sync_hooks: Arc<RankedRwLock<Vec<Arc<dyn Fn() + Send + Sync>>, RANK_LEAF>>,
+    pub rehydrate_hooks:
+        Arc<RankedRwLock<Vec<Arc<dyn Fn(&Arc<WorldRepository>) + Send + Sync>>, RANK_LEAF>>,
+    pub sync_hooks:
+        Arc<RankedRwLock<Vec<Arc<dyn Fn(&Arc<WorldRepository>) + Send + Sync>>, RANK_LEAF>>,
     #[cfg(any(test, feature = "demo-seed"))]
     tap_state: Arc<std::sync::Mutex<QuasarTapState>>,
 }
@@ -757,6 +772,7 @@ impl PublicGatewayRouter {
             queued_notices: Arc::new(RwLock::new(Vec::new())),
             macho_notify_sink: Arc::new(RankedRwLock::new(None)),
             macho_notify_db_sink: Arc::new(RankedRwLock::new(None)),
+            paired_legacy_macho_notify_sink: Arc::new(RankedRwLock::new(None)),
             ui_view_activated_sink: Arc::new(RankedRwLock::new(None)),
             ui_view_activated_db_sink: Arc::new(RankedRwLock::new(None)),
             free_fast_checkout_plex: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -806,6 +822,7 @@ impl PublicGatewayRouter {
             queued_notices: Arc::clone(&self.queued_notices),
             macho_notify_sink: Arc::clone(&self.macho_notify_sink),
             macho_notify_db_sink: Arc::clone(&self.macho_notify_db_sink),
+            paired_legacy_macho_notify_sink: Arc::clone(&self.paired_legacy_macho_notify_sink),
             ui_view_activated_sink: Arc::clone(&self.ui_view_activated_sink),
             ui_view_activated_db_sink: Arc::clone(&self.ui_view_activated_db_sink),
             free_fast_checkout_plex: Arc::clone(&self.free_fast_checkout_plex),
@@ -822,13 +839,24 @@ impl PublicGatewayRouter {
         }
     }
 
+    pub fn register_db_persistence_hooks(
+        &self,
+        rehydrate: Arc<dyn Fn(&Arc<WorldRepository>) + Send + Sync>,
+        sync: Arc<dyn Fn(&Arc<WorldRepository>) + Send + Sync>,
+    ) {
+        self.rehydrate_hooks.write().unwrap_or_else(|e| e.into_inner()).push(rehydrate);
+        self.sync_hooks.write().unwrap_or_else(|e| e.into_inner()).push(sync);
+    }
+
     pub fn register_persistence_hooks(
         &self,
         rehydrate: Arc<dyn Fn() + Send + Sync>,
         sync: Arc<dyn Fn() + Send + Sync>,
     ) {
-        self.rehydrate_hooks.write().unwrap_or_else(|e| e.into_inner()).push(rehydrate);
-        self.sync_hooks.write().unwrap_or_else(|e| e.into_inner()).push(sync);
+        self.register_db_persistence_hooks(
+            Arc::new(move |_db| rehydrate()),
+            Arc::new(move |_db| sync()),
+        );
     }
 
     pub fn hydrate_meta_from_db(&self) {
@@ -918,7 +946,7 @@ impl PublicGatewayRouter {
         self.progression.sync_to_db();
         let hooks = self.sync_hooks.read().unwrap_or_else(|e| e.into_inner()).clone();
         for hook in hooks {
-            hook();
+            hook(&self.db);
         }
     }
 
@@ -928,7 +956,7 @@ impl PublicGatewayRouter {
         self.progression.rehydrate_from_db();
         let hooks = self.rehydrate_hooks.read().unwrap_or_else(|e| e.into_inner()).clone();
         for hook in hooks {
-            hook();
+            hook(&self.db);
         }
         // rollback_epoch removed under CoW transactions (#915)
         // (line preserved for lock_rank_ratchet.txt stability)

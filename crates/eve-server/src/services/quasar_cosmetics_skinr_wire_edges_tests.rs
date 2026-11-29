@@ -162,7 +162,7 @@ fn component_id_license_id_and_sde_validation_cover_all_paths() {
     let state = SkinrCosmeticsState {
         db,
         sde: Arc::clone(&sde),
-        catalog: cat,
+        catalog: std::sync::Arc::new(cat),
         data: std::sync::Arc::new(std::sync::RwLock::new(Default::default())),
         last_redeemed_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
     };

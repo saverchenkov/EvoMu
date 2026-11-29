@@ -427,7 +427,7 @@ impl Default for SkinrCosmeticsData {
 pub struct SkinrCosmeticsState {
     pub db: Arc<WorldRepository>,
     pub sde: Arc<SdeRegistry>,
-    pub catalog: SkinrStaticCatalog,
+    pub catalog: Arc<SkinrStaticCatalog>,
     pub data: Arc<RwLock<SkinrCosmeticsData>>,
     pub last_redeemed_gen: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -521,7 +521,7 @@ impl SkinrCosmeticsState {
         Self {
             db,
             sde: Arc::clone(&self.sde),
-            catalog: self.catalog.clone(),
+            catalog: Arc::clone(&self.catalog),
             data: Arc::clone(&self.data),
             last_redeemed_gen: Arc::clone(&self.last_redeemed_gen),
         }
@@ -534,7 +534,7 @@ impl SkinrCosmeticsState {
                 .and_then(|j| serde_json::from_str::<SkinrCosmeticsData>(j).ok())
                 .unwrap_or_default()
         });
-        let catalog = SkinrStaticCatalog::load(&sde);
+        let catalog = Arc::new(SkinrStaticCatalog::load(&sde));
         let initial_redeemed_gen = super::quasar_entitlement_ledger::redeemed_skin_generation(&db);
         let st = Arc::new(Self {
             db,
@@ -1381,9 +1381,9 @@ pub fn register(router: &PublicGatewayRouter, state: Arc<SkinrCosmeticsState>) {
     register_live_skinr_state(&state);
     let st_rehydrate = Arc::clone(&state);
     let st_sync = Arc::clone(&state);
-    router.register_persistence_hooks(
-        Arc::new(move || st_rehydrate.rehydrate_from_db()),
-        Arc::new(move || st_sync.save()),
+    router.register_db_persistence_hooks(
+        Arc::new(move |db| st_rehydrate.with_db(Arc::clone(db)).rehydrate_from_db()),
+        Arc::new(move |db| st_sync.with_db(Arc::clone(db)).save()),
     );
     macro_rules! reg {
         ($name:expr, $closure:expr) => {{

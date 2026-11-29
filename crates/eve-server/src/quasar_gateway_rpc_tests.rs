@@ -952,4 +952,119 @@ fn with_db_routes_per_request_db_across_handlers_progression_cosmetics_and_sinks
     };
     alt_router.publish_event(&sess_char, activated_event, now);
     assert_eq!(*ui_events.lock().unwrap(), vec![(true, "hangar".to_string())]);
+
+    // 6. `sync_all_to_db` and `rehydrate_all_from_db` execute `sync_hooks` and `rehydrate_hooks`
+    //    against `alt_router.db` (`alt_db`) rather than startup `root_db`.
+    root_db.with_mut_snapshot(|s| {
+        s.quasar_state_blobs.remove("quasar_cosmetics_live");
+    });
+    alt_db.with_mut_snapshot(|s| {
+        s.quasar_state_blobs.remove("quasar_cosmetics_live");
+    });
+    alt_router.sync_all_to_db();
+    assert!(
+        alt_db.with_snapshot(|s| {
+            s.quasar_state_blobs
+                .get("quasar_cosmetics_live")
+                .is_some_and(|j| j.contains(&ship_str))
+        }),
+        "sync_all_to_db must flush live cosmetics state through sync_hooks to alt_db"
+    );
+    assert!(
+        !root_db.with_snapshot(|s| s.quasar_state_blobs.contains_key("quasar_cosmetics_live")),
+        "alt_router.sync_all_to_db must not touch root_db"
+    );
+
+    let mut root_cos = crate::services::quasar_cosmetics_services::QuasarCosmeticsStateData::default();
+    root_cos.equipped_titles.insert(cid as u32, 0x1122_3344_u64);
+    let root_cos_json = serde_json::to_string(&root_cos).unwrap();
+    let mut alt_cos = crate::services::quasar_cosmetics_services::QuasarCosmeticsStateData::default();
+    alt_cos.equipped_titles.insert(cid as u32, 0x7788_99AA_u64);
+    let alt_cos_json = serde_json::to_string(&alt_cos).unwrap();
+    root_db.with_mut_snapshot(|s| {
+        s.quasar_state_blobs.insert("quasar_cosmetics".into(), root_cos_json.clone());
+    });
+    alt_db.with_mut_snapshot(|s| {
+        s.quasar_state_blobs.insert("quasar_cosmetics".into(), alt_cos_json);
+    });
+    alt_router.rehydrate_all_from_db();
+    let title_rsp = alt_router.handle_public_request(
+        &sess_char,
+        &make_pub_req(
+            "eve_public.cosmetic.character.title.api.GetEquippedForCharacterRequest",
+            Vec::new(),
+            None,
+        ),
+        None,
+        false,
+        now,
+    );
+    assert_eq!(title_rsp.status_code, STATUS_OK);
+    let title_bytes = title_rsp.payload.expect("GetEquippedForCharacterResponse payload").value;
+    let alt_title_tail = 0x7788_99AA_u64.to_be_bytes();
+    let root_title_tail = 0x1122_3344_u64.to_be_bytes();
+    assert!(
+        title_bytes.windows(alt_title_tail.len()).any(|w| w == alt_title_tail),
+        "rehydrate_all_from_db must load quasar_cosmetics from alt_db"
+    );
+    assert!(
+        !title_bytes.windows(root_title_tail.len()).any(|w| w == root_title_tail),
+        "rehydrate_all_from_db must not load quasar_cosmetics from root_db"
+    );
+    assert_eq!(
+        root_db.with_snapshot(|s| s.quasar_state_blobs.get("quasar_cosmetics").cloned()),
+        Some(root_cos_json),
+        "alt_router.rehydrate_all_from_db must leave root_db untouched"
+    );
+
+    // 7. Paired legacy sink override compatibility (`install_macho_notify_sink` + legacy test spy / None):
+    //    when `macho_notify_sink` equals `paired_legacy_macho_notify_sink`, `db_sink` handles delivery;
+    //    overriding `macho_notify_sink` with `Some(spy)` routes to `spy`, and `None` disables emission.
+    macho_events.lock().unwrap().clear();
+    let paired_legacy: MachoNotifySink = Arc::new(|_, _, _, _| {});
+    *router.paired_legacy_macho_notify_sink.write().unwrap() = Some(Arc::clone(&paired_legacy));
+    *router.macho_notify_sink.write().unwrap() = Some(paired_legacy);
+    emit_macho_notification_with_db(
+        &alt_router.macho_notify_db_sink,
+        &alt_router.macho_notify_sink,
+        &alt_router.paired_legacy_macho_notify_sink,
+        &alt_router.db,
+        crate::router::NotificationTarget::Character(cid),
+        "OnPairedDefault",
+        "charid",
+        vec![PyRep::Integer(1)],
+    );
+    assert_eq!(macho_events.lock().unwrap().len(), 1);
+
+    let spy_events: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let spy_events_cl = Arc::clone(&spy_events);
+    *router.macho_notify_sink.write().unwrap() = Some(Arc::new(move |_t, ev, _id_ty, _args| {
+        spy_events_cl.lock().unwrap().push(ev.to_string());
+    }));
+    emit_macho_notification_with_db(
+        &alt_router.macho_notify_db_sink,
+        &alt_router.macho_notify_sink,
+        &alt_router.paired_legacy_macho_notify_sink,
+        &alt_router.db,
+        crate::router::NotificationTarget::Character(cid),
+        "OnLegacyOverride",
+        "charid",
+        vec![PyRep::Integer(2)],
+    );
+    assert_eq!(macho_events.lock().unwrap().len(), 1);
+    assert_eq!(*spy_events.lock().unwrap(), vec!["OnLegacyOverride".to_string()]);
+
+    *router.macho_notify_sink.write().unwrap() = None;
+    emit_macho_notification_with_db(
+        &alt_router.macho_notify_db_sink,
+        &alt_router.macho_notify_sink,
+        &alt_router.paired_legacy_macho_notify_sink,
+        &alt_router.db,
+        crate::router::NotificationTarget::Character(cid),
+        "OnSuppressedWhenCleared",
+        "charid",
+        vec![PyRep::Integer(3)],
+    );
+    assert_eq!(macho_events.lock().unwrap().len(), 1);
+    assert_eq!(spy_events.lock().unwrap().len(), 1);
 }

@@ -139,12 +139,10 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     let state = Arc::new(QuasarCommunityState::default());
     state.rehydrate_from_db(&db);
     let state_rehydrate = Arc::clone(&state);
-    let db_rehydrate = Arc::clone(&db);
     let state_sync = Arc::clone(&state);
-    let db_sync = Arc::clone(&db);
-    router.register_persistence_hooks(
-        Arc::new(move || state_rehydrate.rehydrate_from_db(&db_rehydrate)),
-        Arc::new(move || state_sync.sync_to_db(&db_sync)),
+    router.register_db_persistence_hooks(
+        Arc::new(move |db| state_rehydrate.rehydrate_from_db(db)),
+        Arc::new(move |db| state_sync.sync_to_db(db)),
     );
 
     // ========================================================================

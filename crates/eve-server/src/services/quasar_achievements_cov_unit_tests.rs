@@ -123,7 +123,7 @@ fn sde_hydration_db_reload_and_filtered_wallet_sp_reward_claims() {
     //   and `reached_milestones.is_empty()` fallback `(1..=unclaimed)`
     // - Live wallet ISK + SP + `"AIRAchievementReward"` journal entry on demo character `90_000_001`!
     let mut custom_mgr = AchievementManager::new_with_sde(Some(Arc::clone(&db)), None);
-    custom_mgr.definitions = vec![
+    custom_mgr.definitions = Arc::new(vec![
         AchievementDef {
             id: 301,
             is_client_achievement: true,
@@ -157,7 +157,7 @@ fn sde_hydration_db_reload_and_filtered_wallet_sp_reward_claims() {
             reward_isk: 200_000,
             reward_sp: 1_500,
         },
-    ];
+    ]);
 
     custom_mgr.character_achievements.write().unwrap().clear();
 
@@ -550,7 +550,7 @@ fn sde_achievement_flatbuffer_encodes_all_roots_categories_methods_and_definitio
     assert_eq!(encoded_achs.len(), mgr.definitions.len());
     assert!(!encoded_achs.is_empty());
 
-    for def in &mgr.definitions {
+    for def in &*mgr.definitions {
         let expected_uuid = crate::services::quasar_achievements_flatbuffer::uuid_bytes_to_hyphenated_string(
             u32_to_uuid(def.id),
         );
@@ -579,7 +579,7 @@ fn sde_achievement_flatbuffer_encodes_all_roots_categories_methods_and_definitio
 
     // Custom non-SDE manager with category_id=0 and category_id=3 also encodes cleanly.
     let mut custom = AchievementManager::new_with_sde(None, None);
-    custom.definitions = vec![
+    custom.definitions = Arc::new(vec![
         AchievementDef {
             id: 77,
             is_client_achievement: false,
@@ -608,7 +608,7 @@ fn sde_achievement_flatbuffer_encodes_all_roots_categories_methods_and_definitio
             reward_isk: 0,
             reward_sp: 0,
         },
-    ];
+    ]);
     let custom_fb = custom.flatbuffer_bytes();
     let custom_root = FbTableView::root(&custom_fb);
     let custom_ch = custom_root.get_table(6).unwrap();

@@ -115,10 +115,17 @@ pub struct GenericGoalRecord {
 
 impl ProgressionExtraManager {
     pub fn with_db(&self, db: Arc<WorldRepository>) -> Self {
+        let swapped_db = self.db.as_ref().map(|_| Arc::clone(&db));
         let corp_state = self
             .corp_state
             .as_ref()
-            .map(|cs| Arc::new(cs.with_db(Arc::clone(&db))));
+            .map(|cs| {
+                if self.db.is_some() {
+                    Arc::new(cs.with_db(Arc::clone(&db)))
+                } else {
+                    Arc::clone(cs)
+                }
+            });
         Self {
             community_track_templates: Arc::clone(&self.community_track_templates),
             community_tracks: Arc::clone(&self.community_tracks),
@@ -128,7 +135,7 @@ impl ProgressionExtraManager {
             campaign_objectives: Arc::clone(&self.campaign_objectives),
             campaign_tracks: Arc::clone(&self.campaign_tracks),
             corp_state,
-            db: Some(db),
+            db: swapped_db,
             sde: self.sde.clone(),
             sde_event_tale_templates: Arc::clone(&self.sde_event_tale_templates),
         }
@@ -139,6 +146,7 @@ impl ProgressionExtraManager {
         db: Arc<WorldRepository>,
         corp_state: Arc<crate::services::quasar_social_corp::QuasarCorpState>,
     ) -> Self {
+        let swapped_db = self.db.as_ref().map(|_| db);
         Self {
             community_track_templates: Arc::clone(&self.community_track_templates),
             community_tracks: Arc::clone(&self.community_tracks),
@@ -148,7 +156,7 @@ impl ProgressionExtraManager {
             campaign_objectives: Arc::clone(&self.campaign_objectives),
             campaign_tracks: Arc::clone(&self.campaign_tracks),
             corp_state: Some(corp_state),
-            db: Some(db),
+            db: swapped_db,
             sde: self.sde.clone(),
             sde_event_tale_templates: Arc::clone(&self.sde_event_tale_templates),
         }

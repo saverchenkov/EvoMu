@@ -633,7 +633,7 @@ pub fn register_achievement_handlers(
     router.register_handler(
         "eve.achievement.definition.api.GetLatestRequest",
         Arc::new(move |_ctx, _any, _dyn| {
-            let json_bytes = serde_json::to_vec(&mgr_cdn_eve.definitions).unwrap_or_default();
+            let json_bytes = serde_json::to_vec(&*mgr_cdn_eve.definitions).unwrap_or_default();
             let hash = sha256_hex(&json_bytes);
             pb::message("eve.achievement.definition.api.GetLatestResponse")
                 .set("checkpoint.url", &hash)

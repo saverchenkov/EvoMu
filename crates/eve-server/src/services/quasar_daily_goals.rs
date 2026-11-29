@@ -673,7 +673,7 @@ impl DailyGoalManager {
             templates: Arc::clone(&self.templates),
             character_goals: Arc::clone(&self.character_goals),
             monthly_progress: Arc::clone(&self.monthly_progress),
-            db: Some(db),
+            db: self.db.as_ref().map(|_| db),
         }
     }
 

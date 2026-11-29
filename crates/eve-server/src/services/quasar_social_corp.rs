@@ -48,7 +48,7 @@ pub struct QuasarCorpState {
 impl QuasarCorpState {
     pub fn with_db(&self, db: Arc<WorldRepository>) -> Self {
         Self {
-            db: Some(db),
+            db: self.db.as_ref().map(|_| db),
             skill_plans: Arc::clone(&self.skill_plans),
             id_counters: Arc::clone(&self.id_counters),
         }

@@ -456,7 +456,7 @@ async fn test_achievements_sde_and_career_goals() {
     // 1. AchievementManager loads real SDE achievements with DERIVED category 1..=5 and zero synthetic score/rewards
     let mgr = AchievementManager::new_with_sde(Some(Arc::clone(&ctx.db)), Some(Arc::clone(&ctx.sde)));
     assert!(mgr.sde_achievement_count > 0, "SDE must contain achievements");
-    for def in &mgr.definitions {
+    for def in &*mgr.definitions {
         assert!((1..=5).contains(&def.category_id), "achievement {} category_id {} must be in 1..=5", def.id, def.category_id);
         assert_eq!(def.score, 0);
         assert!(def.milestone_targets.is_empty());

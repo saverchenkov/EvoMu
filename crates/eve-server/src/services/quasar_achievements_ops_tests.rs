@@ -7,7 +7,7 @@ use eve_proto::quasar::{AuthoritativeContext, DynamicQuasarMessage, GoogleAny};
 fn achievement_notices_and_gateway_handlers() {
     let (ctx, _clock) = test_ctx_and_clock(1_700_000_000);
     let mut mgr = AchievementManager::new_with_sde(Some(Arc::clone(&ctx.db)), None);
-    mgr.definitions = vec![AchievementDef {
+    mgr.definitions = Arc::new(vec![AchievementDef {
         id: 1,
         is_client_achievement: false,
         category_id: 1,
@@ -25,7 +25,7 @@ fn achievement_notices_and_gateway_handlers() {
         }],
         reward_isk: 0,
         reward_sp: 0,
-    }];
+    }]);
     let mgr = Arc::new(mgr);
     let router = &ctx.quasar_gateway;
     register_achievement_handlers(router, Arc::clone(&ctx.db), Arc::clone(&mgr));
@@ -298,7 +298,7 @@ fn admin_endpoints_return_descriptor_paired_responses_and_pass_quasar_tap() {
         .expect("open default quasar descriptors");
     let (ctx, _clock) = test_ctx_and_clock(1_700_000_000);
     let mut mgr = AchievementManager::new_with_sde(Some(Arc::clone(&ctx.db)), None);
-    mgr.definitions = vec![AchievementDef {
+    mgr.definitions = Arc::new(vec![AchievementDef {
         id: 1,
         is_client_achievement: false,
         category_id: 1,
@@ -316,7 +316,7 @@ fn admin_endpoints_return_descriptor_paired_responses_and_pass_quasar_tap() {
         }],
         reward_isk: 0,
         reward_sp: 0,
-    }];
+    }]);
     let mgr = Arc::new(mgr);
     let router = &ctx.quasar_gateway;
     register_achievement_handlers(router, Arc::clone(&ctx.db), Arc::clone(&mgr));
@@ -402,7 +402,7 @@ fn complete_add_progress_and_category_get_reached_milestones_tap() {
         .expect("open default quasar descriptors");
     let (ctx, _clock) = test_ctx_and_clock(1_700_000_000);
     let mut mgr = AchievementManager::new_with_sde(Some(Arc::clone(&ctx.db)), None);
-    mgr.definitions = vec![
+    mgr.definitions = Arc::new(vec![
         AchievementDef {
             id: 1,
             is_client_achievement: false,
@@ -431,7 +431,7 @@ fn complete_add_progress_and_category_get_reached_milestones_tap() {
             reward_isk: 0,
             reward_sp: 0,
         },
-    ];
+    ]);
     mgr.set_category_milestones(
         1,
         vec![
