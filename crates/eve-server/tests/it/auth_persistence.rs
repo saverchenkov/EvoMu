@@ -257,11 +257,9 @@ async fn test_phase_1_d1_to_d5_sde_sqlite_persistence_auth_sso_and_config() {
         )
         .await
         .expect("Default DoAction in Maurasi must select co-located L1 agent");
-    let PyRep::KeyVal(maurasi_kv) = maurasi_offer else {
-        panic!("Expected KeyVal from DoAction");
-    };
-    assert_eq!(maurasi_kv.get("agentID"), Some(&PyRep::Integer(3_012_018)));
-    let offered_mid = maurasi_kv.get("missionID").unwrap().as_i64().unwrap() as u32;
+    let maurasi_info = eve_server::services::agents_missions::agent_action_info(&maurasi_offer);
+    assert_eq!(maurasi_info.dict_get("agentID"), Some(&PyRep::Integer(3_012_018)));
+    let offered_mid = maurasi_info.dict_get("missionID").unwrap().as_i64().unwrap() as u32;
     let offered_tmpl = ctx
         .sde
         .missions
@@ -298,10 +296,11 @@ async fn test_phase_1_d1_to_d5_sde_sqlite_persistence_auth_sso_and_config() {
         )
         .await
         .expect("Epic Arc agent 3_019_356 (type 10) must offer an EpicArc mission");
-    let PyRep::KeyVal(epic_kv) = epic_arc_offer else {
-        panic!("Expected KeyVal from Epic Arc DoAction");
-    };
-    let epic_mid = epic_kv.get("missionID").unwrap().as_i64().unwrap() as u32;
+    let epic_mid = eve_server::services::agents_missions::agent_action_info(&epic_arc_offer)
+        .dict_get("missionID")
+        .unwrap()
+        .as_i64()
+        .unwrap() as u32;
     let epic_tmpl = ctx
         .sde
         .missions
@@ -378,11 +377,8 @@ async fn test_phase_1_d1_to_d5_sde_sqlite_persistence_auth_sso_and_config() {
         )
         .await
         .expect("DoAction(Complete) for non-standing mission");
-    let PyRep::KeyVal(comp_no_st_kv) = comp_no_st else {
-        panic!("Expected KeyVal from DoAction(Complete)");
-    };
     assert_eq!(
-        comp_no_st_kv.get("missionTally"),
+        eve_server::services::agents_missions::agent_action_info(&comp_no_st).dict_get("missionTally"),
         Some(&PyRep::Integer(0)),
         "R37-P1-1 / R38-P1-3: Mission without standing rewards must not increment storyline mission_tally"
     );

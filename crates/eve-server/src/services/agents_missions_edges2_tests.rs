@@ -705,7 +705,11 @@ async fn do_action_accept_guards_lp_tax_and_remote_complete_rejection() {
     .await
     .unwrap()
     .unwrap();
-    let mid = offer.dict_get("missionID").unwrap().as_i64().unwrap() as u32;
+    let mid = agent_action_info(&offer)
+        .dict_get("missionID")
+        .unwrap()
+        .as_i64()
+        .unwrap() as u32;
 
     let mut wrong_sess = char_session(char_id, sys_id, Some(st_id + 1));
     let err_coloc = handle(
@@ -842,7 +846,7 @@ async fn do_action_accept_guards_lp_tax_and_remote_complete_rejection() {
     .await
     .unwrap()
     .unwrap();
-    assert!(raw_99.dict_get("missionID").is_some());
+    assert!(agent_action_info(&raw_99).dict_get("missionID").is_some());
 
     let declined = handle(
         &ctx,
@@ -855,7 +859,7 @@ async fn do_action_accept_guards_lp_tax_and_remote_complete_rejection() {
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(declined.dict_get("state"), Some(&PyRep::String("Declined".into())));
+    assert_eq!(agent_action_info(&declined).dict_get("state"), Some(&PyRep::String("Declined".into())));
 
     // 5. NPC corp tax: 0% LP tax; 11% ISK tax independently on >= 100_000 ISK rewards in non-exempt NPC corp
     let l4_tax_ag = ctx
@@ -923,8 +927,9 @@ async fn do_action_accept_guards_lp_tax_and_remote_complete_rejection() {
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(comp_tax.dict_get("state"), Some(&PyRep::String("Completed".into())));
-    let bonus_paid = comp_tax.dict_get("bonusReward").and_then(|v| v.as_i64()).unwrap_or(0);
+    let comp_tax_info = agent_action_info(&comp_tax);
+    assert_eq!(comp_tax_info.dict_get("state"), Some(&PyRep::String("Completed".into())));
+    let bonus_paid = comp_tax_info.dict_get("bonusReward").and_then(|v| v.as_i64()).unwrap_or(0);
     assert_eq!(bonus_paid, bonus_r);
     let tax_for = |isk: i64| -> i64 {
         if isk >= 100_000 {
@@ -1011,7 +1016,7 @@ async fn do_action_accept_guards_lp_tax_and_remote_complete_rejection() {
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(comp_arc.dict_get("state"), Some(&PyRep::String("Completed".into())));
+        assert_eq!(agent_action_info(&comp_arc).dict_get("state"), Some(&PyRep::String("Completed".into())));
     }
 
     // 7. RemoveOfferFromJournal on unknown mission id
@@ -1161,7 +1166,7 @@ async fn warp_to_location_dungeon_initiates_warp_arrives_and_spawns_wave_gh1367(
     .unwrap()
     .unwrap();
     assert_eq!(
-        accept_rep.dict_get("state"),
+        agent_action_info(&accept_rep).dict_get("state"),
         Some(&PyRep::String("Accepted".into()))
     );
 

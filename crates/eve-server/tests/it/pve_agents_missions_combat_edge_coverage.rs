@@ -856,8 +856,9 @@ async fn edge_agent_missions_colocation_standing_alpha_clone_and_actions() {
     )
     .await
     .expect("Request L1 mission");
+    let req_info = eve_server::services::agents_missions::agent_action_info(&req);
     assert!(
-        req.dict_get("missionID").is_some() || req.dict_get("agentSays").is_some(),
+        req_info.dict_get("missionID").is_some() || req_info.dict_get("agentSays").is_some(),
         "expected L1 offer payload: {req:?}"
     );
     let acc = rpc(
@@ -870,7 +871,7 @@ async fn edge_agent_missions_colocation_standing_alpha_clone_and_actions() {
     .await
     .expect("Accept L1 mission");
     assert_eq!(
-        acc.dict_get("state").and_then(PyRep::as_str),
+        eve_server::services::agents_missions::agent_action_info(&acc).dict_get("state").and_then(PyRep::as_str),
         Some("Accepted"),
         "expected Accepted mission state: {acc:?}"
     );
@@ -902,13 +903,14 @@ async fn edge_agent_missions_colocation_standing_alpha_clone_and_actions() {
     )
     .await
     .expect("Quit L1 mission");
+    let quit_info = eve_server::services::agents_missions::agent_action_info(&quit);
     assert_eq!(
-        quit.dict_get("state").and_then(PyRep::as_str),
+        quit_info.dict_get("state").and_then(PyRep::as_str),
         Some("Quit"),
         "expected Quit mission state: {quit:?}"
     );
     assert_eq!(
-        quit.dict_get("dungeonCleaned").and_then(PyRep::as_bool),
+        quit_info.dict_get("dungeonCleaned").and_then(PyRep::as_bool),
         Some(true),
         "expected Quit L1 mission to clean dungeon: {quit:?}"
     );

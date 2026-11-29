@@ -371,7 +371,7 @@ async fn test_b36_rnd_agent_access_rp_formula_and_datacore_purchase() {
         .dispatch_rpc(&mut sess, "agentMgr", None, "DoAction", &[PyRep::Integer(2), PyRep::Integer(l4_agent.agent_id)], &kw, None)
         .await
         .unwrap();
-    let rnd_mid = kv_map(&offer_rnd)["missionID"].as_i64().unwrap();
+    let rnd_mid = kv_map(eve_server::services::agents_missions::agent_action_info(&offer_rnd))["missionID"].as_i64().unwrap();
     ctx.dispatch_rpc(&mut sess, "agentMgr", None, "DoAction", &[PyRep::Integer(3), PyRep::Integer(rnd_mid)], &kw, None)
         .await
         .unwrap();
@@ -392,7 +392,7 @@ async fn test_b36_rnd_agent_access_rp_formula_and_datacore_purchase() {
         snap.characters.get_mut(&char_id).unwrap().standings.insert(l4_agent.agent_id, 10.0);
     });
     let res_max = do_start_rnd(&ctx, &mut sess, l4_agent.agent_id, field_skill_a).await.unwrap();
-    let ppd_max = kv_map(&res_max)["pointsPerDay"].as_f64().unwrap();
+    let ppd_max = kv_map(eve_server::services::agents_missions::agent_action_info(&res_max))["pointsPerDay"].as_f64().unwrap();
     assert!((ppd_max - 125.55).abs() < 1e-6, "L4 passive max must be 125.55, got {ppd_max}");
 
     // 6. Concurrent R&D agent slots: 1 + RPM up to 6 (RPM 0 -> 2nd fails; RPM 5 -> 6 succeed, 7th fails!)
@@ -618,8 +618,8 @@ async fn complete_live_courier(
         agent.solar_system_id.unwrap(),
         agent.station_id,
     );
-    let offer = kv_map(
-        &ctx.dispatch_rpc(
+    let offer_rep = ctx
+        .dispatch_rpc(
             sess,
             "agentMgr",
             None,
@@ -629,8 +629,8 @@ async fn complete_live_courier(
             None,
         )
         .await
-        .expect("Request courier mission"),
-    );
+        .expect("Request courier mission");
+    let offer = kv_map(eve_server::services::agents_missions::agent_action_info(&offer_rep));
     let mid = offer["missionID"].as_i64().unwrap();
     let dest_sta = offer["destinationStationID"].as_i64().unwrap();
     ctx.dispatch_rpc(
@@ -658,8 +658,8 @@ async fn complete_live_fw_mission(
     let kw = HashMap::new();
     let sys_id = fw_agent.solar_system_id.unwrap();
     dock_at_station(ctx, sess, char_id, sys_id, fw_agent.station_id);
-    let offer = kv_map(
-        &ctx.dispatch_rpc(
+    let offer_rep = ctx
+        .dispatch_rpc(
             sess,
             "agentMgr",
             None,
@@ -669,8 +669,8 @@ async fn complete_live_fw_mission(
             None,
         )
         .await
-        .expect("Request FW mission"),
-    );
+        .expect("Request FW mission");
+    let offer = kv_map(eve_server::services::agents_missions::agent_action_info(&offer_rep));
     let mid = offer["missionID"].as_i64().unwrap();
     ctx.dispatch_rpc(
         sess,
@@ -1058,11 +1058,11 @@ async fn test_b36_storyline_offer_counter() {
                     },
                 );
             });
-            let off = kv_map(
-                &ctx.dispatch_rpc(&mut sess, "agentMgr", None, "DoAction", &[PyRep::Integer(2), PyRep::Integer(non_qual_agent.agent_id)], &kw, None)
-                    .await
-                    .expect("Offer Data Center mission"),
-            );
+            let off_rep = ctx
+                .dispatch_rpc(&mut sess, "agentMgr", None, "DoAction", &[PyRep::Integer(2), PyRep::Integer(non_qual_agent.agent_id)], &kw, None)
+                .await
+                .expect("Offer Data Center mission");
+            let off = kv_map(eve_server::services::agents_missions::agent_action_info(&off_rep));
             let mid = off["missionID"].as_i64().unwrap();
             ctx.dispatch_rpc(&mut sess, "agentMgr", None, "DoAction", &[PyRep::Integer(3), PyRep::Integer(mid)], &kw, None).await.unwrap();
             ctx.dispatch_rpc(&mut sess, "agentMgr", None, "DoAction", &[PyRep::Integer(6), PyRep::Integer(mid)], &kw, None).await.unwrap();
@@ -1168,11 +1168,11 @@ async fn test_b36_storyline_offer_counter() {
     let sl_sys = first_sl_info.solar_system_id.unwrap();
     let sl_sta = first_sl_info.station_id.unwrap();
     dock_at_station(&ctx, &mut sess, char_id, sl_sys, Some(sl_sta));
-    let sl_acc = kv_map(
-        &ctx.dispatch_rpc(&mut sess, "agentMgr", None, "DoAction", &[PyRep::Integer(3), PyRep::Integer(first_sl_mid)], &kw, None)
-            .await
-            .expect("Accept Storyline mission"),
-    );
+    let sl_acc_rep = ctx
+        .dispatch_rpc(&mut sess, "agentMgr", None, "DoAction", &[PyRep::Integer(3), PyRep::Integer(first_sl_mid)], &kw, None)
+        .await
+        .expect("Accept Storyline mission");
+    let sl_acc = kv_map(eve_server::services::agents_missions::agent_action_info(&sl_acc_rep));
     let sl_npcs_rem = ctx.db.with_snapshot(|s| eve_server::services::mission_fixture::get(s, char_id, first_sl_mid as u32).unwrap().npcs_remaining);
     if let Some(dest_sta) = journal_1.get("destinationStationID").and_then(|v| v.as_i64()) {
         let courier_tag = format!("courier_cargo:{char_id}:{first_sl_mid}");
@@ -1232,7 +1232,8 @@ async fn test_b36_storyline_offer_counter() {
     });
     dock_at_station(&ctx, &mut sess, char_id, rnd_l1.solar_system_id.unwrap(), rnd_l1.station_id);
     ctx.dispatch_rpc(&mut sess, "agentMgr", None, "DoAction", &[PyRep::Integer(12), PyRep::Integer(rnd_l1.agent_id), PyRep::Integer(i64::from(rnd_skill))], &kw, None).await.unwrap();
-    let rnd_mid = kv_map(&ctx.dispatch_rpc(&mut sess, "agentMgr", None, "DoAction", &[PyRep::Integer(2), PyRep::Integer(rnd_l1.agent_id)], &kw, None).await.unwrap())["missionID"].as_i64().unwrap();
+    let rnd_offer_rep = ctx.dispatch_rpc(&mut sess, "agentMgr", None, "DoAction", &[PyRep::Integer(2), PyRep::Integer(rnd_l1.agent_id)], &kw, None).await.unwrap();
+    let rnd_mid = kv_map(eve_server::services::agents_missions::agent_action_info(&rnd_offer_rep))["missionID"].as_i64().unwrap();
     ctx.dispatch_rpc(&mut sess, "agentMgr", None, "DoAction", &[PyRep::Integer(3), PyRep::Integer(rnd_mid)], &kw, None).await.unwrap();
     ctx.dispatch_rpc(&mut sess, "agentMgr", None, "DoAction", &[PyRep::Integer(6), PyRep::Integer(rnd_mid)], &kw, None).await.unwrap();
     assert_eq!(ctx.db.with_snapshot(|s| s.mission_tally[&char_id]), tally_pre_sl + 1);

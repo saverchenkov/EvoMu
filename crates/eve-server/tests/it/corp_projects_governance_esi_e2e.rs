@@ -278,7 +278,7 @@ async fn test_shard1_live_corp_projects_methods_audit_and_reinforce_default() {
         let offer = rpc(&ctx, &mut s1, "agentMgr", "DoAction", &[PyRep::Integer(1), PyRep::Integer(agent_id)])
             .await
             .expect("Request mission");
-        let mid = int(&offer, "missionID");
+        let mid = int(eve_server::services::agents_missions::agent_action_info(&offer), "missionID");
         rpc(&ctx, &mut s1, "agentMgr", "DoAction", &[PyRep::Integer(3), PyRep::Integer(mid)])
             .await
             .expect("Accept mission");

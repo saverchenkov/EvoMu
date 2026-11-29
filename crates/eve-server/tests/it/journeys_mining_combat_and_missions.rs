@@ -330,15 +330,16 @@ async fn test_journey_missions() {
     let req_m = call_rpc(&ctx, &mut sess, "agentMgr", "DoAction", &[PyRep::Integer(2), PyRep::Integer(agent_id)])
         .await
         .expect("DoAction(RequestMission)");
-    let PyRep::KeyVal(ref req_kv) = req_m else { panic!("expected KeyVal from DoAction(2)") };
-    let mid = req_kv.get("missionID").and_then(|v| v.as_i64()).expect("missionID");
+    let req_info = eve_server::services::agents_missions::agent_action_info(&req_m);
+    let mid = req_info.dict_get("missionID").and_then(|v| v.as_i64()).expect("missionID");
     let acc_m = call_rpc(&ctx, &mut sess, "agentMgr", "DoAction", &[PyRep::Integer(3), PyRep::Integer(mid)])
         .await
         .expect("DoAction(AcceptMission)");
-    assert!(matches!(acc_m, PyRep::KeyVal(_)), "DoAction(3) must return mission KeyVal");
+    let acc_info = eve_server::services::agents_missions::agent_action_info(&acc_m);
+    assert!(matches!(acc_info, PyRep::Dict(_)), "DoAction(3) must return canonical lastActionInfo Dict");
 
     // Complete mission objective and turn in via DoAction(6)
-    let active_agent_id = acc_m.dict_get("agentID").and_then(|v| v.as_i64()).unwrap_or(agent_id);
+    let active_agent_id = acc_info.dict_get("agentID").and_then(|v| v.as_i64()).unwrap_or(agent_id);
     let agent_corp = ctx.sde.agents[&active_agent_id].corporation_id;
     let (isk_before, lp_before, standing_before) = ctx.db.with_mut_snapshot(|s| {
         eve_server::services::mission_fixture::edit(s, 90_000_001, mid as u32, |m| {
@@ -353,8 +354,9 @@ async fn test_journey_missions() {
     let comp_m = call_rpc(&ctx, &mut sess, "agentMgr", "DoAction", &[PyRep::Integer(6), PyRep::Integer(mid)])
         .await
         .expect("DoAction(CompleteMission)");
-    assert!(comp_m.dict_get("iskReward").and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0);
-    assert!(comp_m.dict_get("lpReward").and_then(|v| v.as_i64()).unwrap_or(0) > 0);
+    let comp_info = eve_server::services::agents_missions::agent_action_info(&comp_m);
+    assert!(comp_info.dict_get("iskReward").and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0);
+    assert!(comp_info.dict_get("lpReward").and_then(|v| v.as_i64()).unwrap_or(0) > 0);
     let (isk_after, lp_after, standing_after) = ctx.db.with_snapshot(|s| {
         let ch = &s.characters[&90_000_001];
         (

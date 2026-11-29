@@ -783,11 +783,11 @@ async fn test_pve_mission_bonus_timer_payout_and_expiry() {
     let offer = rpc(&ctx, sess, "agentMgr", "DoAction", &[PyRep::Integer(2), PyRep::Integer(agent.agent_id)])
         .await
         .expect("Offer mission");
-    let mid = offer.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
+    let mid = eve_server::services::agents_missions::agent_action_info(&offer).dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
     let accept_rep = rpc(&ctx, sess, "agentMgr", "DoAction", &[PyRep::Integer(3), PyRep::Integer(mid as i64)])
         .await
         .expect("Accept mission");
-    let bonus_expiry = accept_rep.dict_get("bonusExpiryUnix").and_then(|v| v.as_i64()).unwrap() as u64;
+    let bonus_expiry = eve_server::services::agents_missions::agent_action_info(&accept_rep).dict_get("bonusExpiryUnix").and_then(|v| v.as_i64()).unwrap() as u64;
     assert!(bonus_expiry > ctx.now_unix());
 
     ctx.db.with_mut_snapshot(|snap| {
@@ -798,7 +798,7 @@ async fn test_pve_mission_bonus_timer_payout_and_expiry() {
     let comp = rpc(&ctx, sess, "agentMgr", "DoAction", &[PyRep::Integer(6), PyRep::Integer(mid as i64)])
         .await
         .expect("Complete within bonus window");
-    let bonus_paid = comp.dict_get("bonusReward").and_then(|v| v.as_i64()).unwrap();
+    let bonus_paid = eve_server::services::agents_missions::agent_action_info(&comp).dict_get("bonusReward").and_then(|v| v.as_i64()).unwrap();
     assert!(bonus_paid > 0);
 
     let reloaded = reload_db(&ctx);
@@ -821,11 +821,11 @@ async fn test_pve_mission_bonus_timer_payout_and_expiry() {
     let offer_b = rpc(&ctx, sess, "agentMgr", "DoAction", &[PyRep::Integer(2), PyRep::Integer(agent_l1.agent_id)])
         .await
         .expect("Offer mission B");
-    let mid_b = offer_b.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
+    let mid_b = eve_server::services::agents_missions::agent_action_info(&offer_b).dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
     let accept_b = rpc(&ctx, sess, "agentMgr", "DoAction", &[PyRep::Integer(3), PyRep::Integer(mid_b as i64)])
         .await
         .expect("Accept mission B");
-    assert!(accept_b.dict_get("bonusExpiryUnix").and_then(|v| v.as_i64()).is_some());
+    assert!(eve_server::services::agents_missions::agent_action_info(&accept_b).dict_get("bonusExpiryUnix").and_then(|v| v.as_i64()).is_some());
     ctx.db.with_mut_snapshot(|snap| {
         mission_fixture::edit(snap, pilot_id, mid_b, |m| {
             m.npcs_remaining = 0;
@@ -835,7 +835,7 @@ async fn test_pve_mission_bonus_timer_payout_and_expiry() {
     let comp_b = rpc(&ctx, sess, "agentMgr", "DoAction", &[PyRep::Integer(6), PyRep::Integer(mid_b as i64)])
         .await
         .expect("Complete after bonus window");
-    assert_eq!(comp_b.dict_get("bonusReward").and_then(|v| v.as_i64()), Some(0));
+    assert_eq!(eve_server::services::agents_missions::agent_action_info(&comp_b).dict_get("bonusReward").and_then(|v| v.as_i64()), Some(0));
 }
 
 #[tokio::test]
@@ -858,7 +858,7 @@ async fn test_pve_mission_offer_expiry_no_penalty_and_cosmos_lockout() {
     let offer = rpc(&ctx, sess, "agentMgr", "DoAction", &[PyRep::Integer(2), PyRep::Integer(agent.agent_id)])
         .await
         .expect("Offer mission");
-    let mid = offer.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
+    let mid = eve_server::services::agents_missions::agent_action_info(&offer).dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
     let standing_before = ctx.db.with_snapshot(|snap| {
         snap.characters.get(&pilot_id).and_then(|c| c.standings.get(&agent.corporation_id).copied()).unwrap_or(0.0)
     });
@@ -943,7 +943,7 @@ async fn test_pve_mission_level_clone_and_space_restrictions() {
     let omega_ok = rpc(&ctx, sess, "agentMgr", "DoAction", &[PyRep::Integer(2), PyRep::Integer(l4_agent.agent_id)])
         .await
         .expect("Omega clone L4 mission");
-    assert!(omega_ok.dict_get("missionID").and_then(|v| v.as_i64()).is_some());
+    assert!(eve_server::services::agents_missions::agent_action_info(&omega_ok).dict_get("missionID").and_then(|v| v.as_i64()).is_some());
 
     let l5_highsec = ctx.sde.agents.get(&3008513).expect("L5 highsec agent");
     colocate_with_agent(&ctx, &mut actor, l5_highsec.agent_id).await;
@@ -997,7 +997,7 @@ async fn test_pve_research_agent_daily_mission_and_persistence() {
     let offer = rpc(&ctx, sess, "agentMgr", "DoAction", &[PyRep::Integer(2), PyRep::Integer(rnd_agent.agent_id)])
         .await
         .expect("Offer daily R&D mission");
-    let mid = offer.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
+    let mid = eve_server::services::agents_missions::agent_action_info(&offer).dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
     assert!(mid > 0);
 
     let reloaded = reload_db(&ctx);

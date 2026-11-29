@@ -2173,7 +2173,7 @@ async fn agent_mission_completion_isk_lp_standing_and_reload() {
             )
             .await
         {
-            if offer.dict_get("missionID").is_some() {
+            if eve_server::services::agents_missions::agent_action_info(&offer).dict_get("missionID").is_some() {
                 let acc_err = ctx
                     .dispatch_rpc(
                         &mut sess,
@@ -2243,19 +2243,20 @@ async fn agent_mission_completion_isk_lp_standing_and_reload() {
         )
         .await
         .expect("DoAction(2) request L1 mission");
-    let mission_id = offer
+    let offer_info = eve_server::services::agents_missions::agent_action_info(&offer);
+    let mission_id = offer_info
         .dict_get("missionID")
         .and_then(PyRep::as_i64)
         .expect("missionID") as u32;
-    let isk_reward = offer
+    let isk_reward = offer_info
         .dict_get("iskReward")
         .and_then(PyRep::as_i64)
         .unwrap_or(0);
-    let bonus_reward = offer
+    let bonus_reward = offer_info
         .dict_get("bonusReward")
         .and_then(PyRep::as_i64)
         .unwrap_or(0);
-    let lp_reward = offer
+    let lp_reward = offer_info
         .dict_get("lpReward")
         .and_then(PyRep::as_i64)
         .unwrap_or(0);

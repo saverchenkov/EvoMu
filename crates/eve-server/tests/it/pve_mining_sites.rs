@@ -294,20 +294,18 @@ async fn test_mn18_mining_missions_market_and_goals() {
         .dispatch_rpc(&mut sess, "agentMgr", Some(agent_oid), "DoAction", &[PyRep::Integer(2)], &kw, None)
         .await
         .expect("agentMgr.DoAction(RequestMission)");
-    let mission_id = offer_res.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
+    let mission_id = eve_server::services::agents_missions::agent_action_info(&offer_res).dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
 
     let accept_res = ctx
         .dispatch_rpc(&mut sess, "agentMgr", Some(agent_oid), "DoAction", &[PyRep::Integer(3)], &kw, None)
         .await
         .expect("agentMgr.DoAction(Accept)");
 
-    let PyRep::KeyVal(accept_kv) = accept_res else {
-        panic!("Expected KeyVal from DoAction(Accept)");
-    };
-    assert_eq!(accept_kv["state"].as_str(), Some("Accepted"));
+    let accept_info = eve_server::services::agents_missions::agent_action_info(&accept_res);
+    assert_eq!(accept_info.dict_get("state").and_then(|v| v.as_str()), Some("Accepted"));
 
-    let pocket_ast_id = accept_kv
-        .get("asteroidEntityID")
+    let pocket_ast_id = accept_info
+        .dict_get("asteroidEntityID")
         .and_then(|v| v.as_i64())
         .expect("allocated asteroidEntityID");
     assert_ne!(pocket_ast_id, 910_000_000 + (mission_id as i64) * 1000 + 1);
@@ -430,8 +428,7 @@ async fn test_mn18_mining_missions_market_and_goals() {
         .dispatch_rpc(&mut sess, "agentMgr", Some(agent_oid), "DoAction", &[PyRep::Integer(6)], &kw, None)
         .await
         .expect("agentMgr.DoAction(Complete)");
-    let PyRep::KeyVal(comp_kv) = comp_res else { panic!() };
-    assert_eq!(comp_kv["missionID"].as_i64(), Some(mission_id as i64));
+    assert_eq!(eve_server::services::agents_missions::agent_action_info(&comp_res).dict_get("missionID").and_then(|v| v.as_i64()), Some(mission_id as i64));
 
     let remaining_ore: i32 = ctx.db.with_snapshot(|snap| {
         snap.items

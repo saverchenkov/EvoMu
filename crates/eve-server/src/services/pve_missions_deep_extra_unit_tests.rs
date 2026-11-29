@@ -1,4 +1,5 @@
 use crate::router::ServerContext;
+use crate::services::agents_missions::agent_action_info;
 use crate::services::agents_missions::agents_standings_arcs::{
     compute_effective_agent_standing, compute_effective_standing_breakdown,
 };
@@ -310,7 +311,7 @@ async fn test_agent_do_action_eligibility_gates_and_standing_thresholds() {
         snap.characters.get_mut(&char_id).unwrap().standings.insert(1_000_035, 5.0);
     });
     let ok_offer = call_agent_view(&ctx, &mut sess, 3_010_004).await.unwrap().expect("L4 offer ok");
-    assert_eq!(ok_offer.dict_get("agentID").and_then(|v| v.as_i64()), Some(3_010_004));
+    assert_eq!(agent_action_info(&ok_offer).dict_get("agentID").and_then(|v| v.as_i64()), Some(3_010_004));
 }
 
 #[tokio::test]
@@ -345,7 +346,7 @@ async fn test_agent_decline_four_hour_penalty_window_and_expiry() {
         .await
         .unwrap()
         .unwrap();
-        let mid = offer.dict_get("missionID").unwrap().as_i64().unwrap();
+        let mid = agent_action_info(&offer).dict_get("missionID").unwrap().as_i64().unwrap();
         let dec = crate::services::agents_missions::handle(
             &ctx,
             &mut sess,
@@ -358,7 +359,7 @@ async fn test_agent_decline_four_hour_penalty_window_and_expiry() {
         .unwrap()
         .unwrap();
         assert_eq!(
-            dec.dict_get("standingPenaltyApplied").and_then(|v| v.as_bool()),
+            agent_action_info(&dec).dict_get("standingPenaltyApplied").and_then(|v| v.as_bool()),
             Some(expect_penalty)
         );
     }
@@ -443,7 +444,7 @@ async fn test_storyline_16_mission_trigger_and_courier_expiry_lifecycle() {
     .await
     .unwrap()
     .expect("accept courier");
-    assert_eq!(acc.dict_get("state").and_then(|v| v.as_str()), Some("Accepted"));
+    assert_eq!(agent_action_info(&acc).dict_get("state").and_then(|v| v.as_str()), Some("Accepted"));
 
     clock.advance_secs(604_801);
     let exp_err = crate::services::agents_missions::handle(

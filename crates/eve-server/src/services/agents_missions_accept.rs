@@ -398,10 +398,7 @@ pub(super) async fn handle_mission_accept_action(
         Err(e) => return Some(Err(e)),
     };
 
-    let dialogue = PyRep::List(vec![
-        PyRep::Tuple(vec![PyRep::Integer(6), PyRep::String("Complete Mission".into())]),
-        PyRep::Tuple(vec![PyRep::Integer(11), PyRep::String("Quit Mission".into())]),
-    ]);
+    let dialogue = PyRep::List(vec![super::dialogue_button(6), super::dialogue_button(11)]);
     let agent_type_id = ctx.sde.agents.get(&active_agent_id).map(|a| a.agent_type_id).unwrap_or(2);
     ctx.emit_typed(
         NotificationTarget::Character(char_id),

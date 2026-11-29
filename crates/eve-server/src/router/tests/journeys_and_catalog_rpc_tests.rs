@@ -1,6 +1,7 @@
 //! End-to-end journey RPC helpers for missions, fleets, living world, and crimewatch (`E2E-09` through `E2E-17`).
 
 use crate::router::ServerContext;
+use crate::services::agents_missions::agent_action_info;
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
 use std::collections::HashMap;
@@ -187,10 +188,12 @@ pub(super) async fn run_e2e_09_to_12(ctx: &ServerContext, session: &mut SessionS
             )
             .await
             .unwrap();
-        let PyRep::KeyVal(req_mkv) = req_m else {
-            panic!("Expected DoAction(RequestMission) KeyVal");
-        };
-        let mid = req_mkv.get("missionID").unwrap().as_i64().unwrap();
+        let req_info = agent_action_info(&req_m);
+        let mid = req_info
+            .dict_get("missionID")
+            .expect("Expected DoAction(RequestMission) missionID")
+            .as_i64()
+            .unwrap();
         let acc_m = ctx
             .dispatch_rpc(
                 session,
@@ -203,11 +206,9 @@ pub(super) async fn run_e2e_09_to_12(ctx: &ServerContext, session: &mut SessionS
             )
             .await
             .unwrap();
-        let PyRep::KeyVal(acc_mkv) = acc_m else {
-            panic!("Expected DoAction(AcceptMission) KeyVal");
-        };
-        assert_eq!(acc_mkv.get("spawnedNpcBallID"), Some(&PyRep::None));
-        let bm_id = acc_mkv.get("bookmarkID").unwrap().as_i64().unwrap();
+        let acc_info = agent_action_info(&acc_m);
+        assert_eq!(acc_info.dict_get("spawnedNpcBallID"), Some(&PyRep::None));
+        let bm_id = acc_info.dict_get("bookmarkID").unwrap().as_i64().unwrap();
         if let Some(ship_id) = session.ship_id {
             ctx.db.with_mut_snapshot(|snap| {
                 if let Some(ammo) = snap.items.get_mut(&100_000_040) {
@@ -349,10 +350,8 @@ pub(super) async fn run_e2e_09_to_12(ctx: &ServerContext, session: &mut SessionS
             )
             .await
             .unwrap();
-        if let PyRep::KeyVal(mkv) = mres {
-            if mkv.get("storylineTriggered") == Some(&PyRep::Bool(true)) {
-                storyline_triggered = true;
-            }
+        if agent_action_info(&mres).dict_get("storylineTriggered") == Some(&PyRep::Bool(true)) {
+            storyline_triggered = true;
         }
     }
     assert!(

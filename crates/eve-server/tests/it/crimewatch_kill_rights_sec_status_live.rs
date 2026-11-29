@@ -561,7 +561,7 @@ async fn test_security_status_gain_caps_tag_bands_and_transactions() {
         pilot_sess.structure_id = None;
         let a_oid = bind_oid(&ctx, &mut pilot_sess, "agentMgr", PyRep::Integer(aid)).await;
         let offer = ctx.dispatch_rpc(&mut pilot_sess, "agentMgr", Some(a_oid), "DoAction", &[PyRep::Integer(2)], &HashMap::new(), None).await.unwrap();
-        let mid = offer.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
+        let mid = eve_server::services::agents_missions::agent_action_info(&offer).dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
         ctx.dispatch_rpc(&mut pilot_sess, "agentMgr", Some(a_oid), "DoAction", &[PyRep::Integer(3)], &HashMap::new(), None).await.unwrap();
         ctx.advance_secs(12);
         rpc(&ctx, &mut pilot_sess, "stationSvc", "Undock", &[]).await.unwrap();

@@ -6,7 +6,6 @@
 use crate::router::{
     binding::special_fx_guid_for_module_sde,
     cache_notifications::NotificationTarget,
-    client_compat::normalize_macho_rpc_reply,
     ServerContext,
 };
 use eve_db::{CorporationRecord, KillmailRecord, PersistedPeaceTreaty};
@@ -1798,10 +1797,12 @@ async fn reprocess_ship_ore_hold_flag_resolution_and_place_multi_sell_tombstones
 #[tokio::test]
 async fn agent_mgr_implicit_greeting_vs_explicit_offer_and_client_compat_states() {
     use crate::router::BoundObjectEntry;
-    use crate::services::agents_missions::handle_with_bound;
+    use crate::services::agents_missions::{
+        agent_action_dialogue, agent_action_info, build_agent_do_action_reply, handle_with_bound,
+    };
     use crate::services::mission_fixture::{self, MissionFixture};
 
-    // 1. `client_compat::normalize_macho_rpc_reply("agentMgr", ...)` state & fallback branches (`#796`, `#797`)
+    // 1. Producer `agents_missions::build_agent_do_action_reply` state & fallback branches (`#796`, `#797`, `#933`)
     for (state_str, m_state, exp_comp, exp_dec, exp_quit) in [
         ("Accepted", 2_i64, false, false, false),
         ("Completed", 4_i64, true, false, false),
@@ -1809,15 +1810,12 @@ async fn agent_mgr_implicit_greeting_vs_explicit_offer_and_client_compat_states(
         ("Quit", 6_i64, false, false, true),
         ("Refused", 0_i64, false, false, false),
     ] {
-        let rep = normalize_macho_rpc_reply(
-            "agentMgr", "DoAction",
-            Ok(PyRep::keyval([
-                ("missionID", PyRep::Integer(901)),
-                ("state", PyRep::String(state_str.into())),
-                ("missionState", PyRep::Integer(m_state)),
-                ("dialogue", PyRep::List(vec![PyRep::Integer(2), PyRep::Tuple(vec![PyRep::Integer(6), PyRep::String("Complete".into())])])),
-            ])),
-        ).unwrap();
+        let rep = build_agent_do_action_reply(PyRep::keyval([
+            ("missionID", PyRep::Integer(901)),
+            ("state", PyRep::String(state_str.into())),
+            ("missionState", PyRep::Integer(m_state)),
+            ("dialogue", PyRep::List(vec![PyRep::Integer(2), PyRep::Tuple(vec![PyRep::Integer(6), PyRep::Integer(6)])])),
+        ]));
         let PyRep::Tuple(outer) = rep else { panic!("expected 2-tuple for state={state_str}") };
         let PyRep::Tuple(inner) = &outer[0] else { panic!("expected inner tuple") };
         assert_eq!(inner[1], PyRep::List(vec![PyRep::Tuple(vec![PyRep::Integer(2), PyRep::Integer(2)]), PyRep::Tuple(vec![PyRep::Integer(6), PyRep::Integer(6)])]));
@@ -1897,9 +1895,10 @@ async fn agent_mgr_implicit_greeting_vs_explicit_offer_and_client_compat_states(
 
     let bound_l2 = make_bound(l2_ag.agent_id);
     let greet_l2 = handle_with_bound(&ctx, &mut sess, Some(&bound_l2), "agentMgr", "DoAction", &[], &kw).await.unwrap().unwrap();
-    assert_eq!(greet_l2.dict_get("state"), Some(&PyRep::String("Refused".into())));
-    assert_eq!(greet_l2.dict_get("missionState"), Some(&PyRep::Integer(0)));
-    assert_eq!(greet_l2.dict_get("dialogue"), Some(&PyRep::List(Vec::new())));
+    let greet_l2_info = agent_action_info(&greet_l2);
+    assert_eq!(greet_l2_info.dict_get("state"), Some(&PyRep::String("Refused".into())));
+    assert_eq!(greet_l2_info.dict_get("missionState"), Some(&PyRep::Integer(0)));
+    assert_eq!(greet_l2_info.dict_get("dialogue"), Some(&PyRep::List(Vec::new())));
 
     let explicit_l2_err = handle_with_bound(&ctx, &mut sess, Some(&bound_l2), "agentMgr", "DoAction", &[PyRep::Integer(2)], &kw).await.unwrap().unwrap_err();
     assert_eq!(explicit_l2_err.code, "InsufficientAgentStanding");
@@ -1925,7 +1924,7 @@ async fn agent_mgr_implicit_greeting_vs_explicit_offer_and_client_compat_states(
     sess.station_id = Some(l1_st);
     let bound_l1 = make_bound(l1_ag.agent_id);
     let greet_l1 = handle_with_bound(&ctx, &mut sess, Some(&bound_l1), "agentMgr", "DoAction", &[], &kw).await.unwrap().unwrap();
-    assert_eq!(greet_l1.dict_get("state"), Some(&PyRep::String("Refused".into())));
+    assert_eq!(agent_action_info(&greet_l1).dict_get("state"), Some(&PyRep::String("Refused".into())));
 
     let mid = ctx.sde.missions.keys().copied().min().unwrap();
     ctx.db.with_mut_snapshot(|snap| {
@@ -1938,9 +1937,10 @@ async fn agent_mgr_implicit_greeting_vs_explicit_offer_and_client_compat_states(
         );
     });
     let greet_acc = handle_with_bound(&ctx, &mut sess, Some(&bound_l1), "agentMgr", "DoAction", &[], &kw).await.unwrap().unwrap();
-    assert_eq!(greet_acc.dict_get("state"), Some(&PyRep::String("Accepted".into())));
-    assert_eq!(greet_acc.dict_get("missionState"), Some(&PyRep::Integer(2)));
-    assert_eq!(greet_acc.dict_get("missionID"), Some(&PyRep::Integer(mid as i64)));
+    let greet_acc_info = agent_action_info(&greet_acc);
+    assert_eq!(greet_acc_info.dict_get("state"), Some(&PyRep::String("Accepted".into())));
+    assert_eq!(greet_acc_info.dict_get("missionState"), Some(&PyRep::Integer(2)));
+    assert_eq!(greet_acc_info.dict_get("missionID"), Some(&PyRep::Integer(mid as i64)));
 
     if let Some(rnd_ag) = ctx
         .sde
@@ -1964,9 +1964,12 @@ async fn agent_mgr_implicit_greeting_vs_explicit_offer_and_client_compat_states(
         sess.station_id = Some(r_st);
         let bound_rnd = make_bound(rnd_ag.agent_id);
         let greet_rnd = handle_with_bound(&ctx, &mut sess, Some(&bound_rnd), "agentMgr", "DoAction", &[], &kw).await.unwrap().unwrap();
-        assert_eq!(greet_rnd.dict_get("state"), Some(&PyRep::String("Greeting".into())));
-        assert_eq!(greet_rnd.dict_get("missionState"), Some(&PyRep::Integer(0)));
-        let Some(PyRep::List(dlg)) = greet_rnd.dict_get("dialogue") else { panic!("expected dialogue list") };
-        assert!(dlg.contains(&PyRep::Tuple(vec![PyRep::Integer(12), PyRep::String("Start Research".into())])));
+        let greet_rnd_info = agent_action_info(&greet_rnd);
+        assert_eq!(greet_rnd_info.dict_get("state"), Some(&PyRep::String("Greeting".into())));
+        assert_eq!(greet_rnd_info.dict_get("missionState"), Some(&PyRep::Integer(0)));
+        let Some((_, PyRep::List(actions))) = agent_action_dialogue(&greet_rnd) else {
+            panic!("expected canonical dialogue actions")
+        };
+        assert!(actions.contains(&PyRep::Tuple(vec![PyRep::Integer(12), PyRep::Integer(12)])));
     }
 }

@@ -515,18 +515,19 @@ async fn test_live_pve_mission_complete_rewards_bonus_standings_and_items() {
         .dispatch_rpc(&mut sess_c, "agentMgr", Some(career_oid), "DoAction", &[PyRep::Integer(2)], &kw, None)
         .await
         .expect("Career DoAction(2)");
-    let mission_c_id = offer_c.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
+    let mission_c_id = eve_server::services::agents_missions::agent_action_info(&offer_c).dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
     let acc_c = ctx
         .dispatch_rpc(&mut sess_c, "agentMgr", Some(career_oid), "DoAction", &[PyRep::Integer(3)], &kw, None)
         .await
         .expect("Career DoAction(3)");
-    assert_eq!(acc_c.dict_get("state").and_then(|v| v.as_str()), Some("Accepted"));
+    let acc_c_info = eve_server::services::agents_missions::agent_action_info(&acc_c);
+    assert_eq!(acc_c_info.dict_get("state").and_then(|v| v.as_str()), Some("Accepted"));
 
     let (req_tid, req_qty, npcs_rem) = ctx.db.with_snapshot(|s| {
         let active = eve_server::services::mission_fixture::get(s, 97_004_001, mission_c_id);
         (
-            acc_c.dict_get("requiredDeliveryTypeID").and_then(|v| v.as_i64()).map(|v| v as u32),
-            acc_c.dict_get("requiredDeliveryQty").and_then(|v| v.as_i64()).unwrap_or(0),
+            acc_c_info.dict_get("requiredDeliveryTypeID").and_then(|v| v.as_i64()).map(|v| v as u32),
+            acc_c_info.dict_get("requiredDeliveryQty").and_then(|v| v.as_i64()).unwrap_or(0),
             active.map(|a| a.npcs_remaining).unwrap_or(0),
         )
     });
@@ -552,13 +553,14 @@ async fn test_live_pve_mission_complete_rewards_bonus_standings_and_items() {
         .dispatch_rpc(&mut sess_c, "agentMgr", Some(career_oid), "DoAction", &[PyRep::Integer(6)], &kw, None)
         .await
         .expect("Career DoAction(6)");
-    assert_eq!(comp_c.dict_get("state").and_then(|v| v.as_str()), Some("Completed"));
-    assert_eq!(comp_c.dict_get("missionState").and_then(|v| v.as_i64()), Some(4));
-    assert!(comp_c.dict_get("iskReward").and_then(|v| v.as_i64()).unwrap_or(0) > 0);
-    assert!(comp_c.dict_get("bonusReward").and_then(|v| v.as_i64()).unwrap_or(0) > 0);
-    assert_eq!(comp_c.dict_get("lpReward").and_then(|v| v.as_i64()), Some(0));
-    assert!(comp_c.dict_get("newStanding").and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0);
-    let reward_item_id = comp_c
+    let comp_c_info = eve_server::services::agents_missions::agent_action_info(&comp_c);
+    assert_eq!(comp_c_info.dict_get("state").and_then(|v| v.as_str()), Some("Completed"));
+    assert_eq!(comp_c_info.dict_get("missionState").and_then(|v| v.as_i64()), Some(4));
+    assert!(comp_c_info.dict_get("iskReward").and_then(|v| v.as_i64()).unwrap_or(0) > 0);
+    assert!(comp_c_info.dict_get("bonusReward").and_then(|v| v.as_i64()).unwrap_or(0) > 0);
+    assert_eq!(comp_c_info.dict_get("lpReward").and_then(|v| v.as_i64()), Some(0));
+    assert!(comp_c_info.dict_get("newStanding").and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0);
+    let reward_item_id = comp_c_info
         .dict_get("rewardItemID")
         .and_then(|v| v.as_i64())
         .expect("Career agent mission must grant rewardItemID");
@@ -613,11 +615,12 @@ async fn test_live_pve_mission_complete_rewards_bonus_standings_and_items() {
         .dispatch_rpc(&mut sess_s, "agentMgr", Some(sec_oid), "DoAction", &[PyRep::Integer(2)], &kw, None)
         .await
         .expect("Sec DoAction(2)");
-    let mission_s_id = offer_s.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
+    let mission_s_id = eve_server::services::agents_missions::agent_action_info(&offer_s).dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
     let acc_s = ctx
         .dispatch_rpc(&mut sess_s, "agentMgr", Some(sec_oid), "DoAction", &[PyRep::Integer(3)], &kw, None)
         .await
         .expect("Sec DoAction(3)");
+    let acc_s_info = eve_server::services::agents_missions::agent_action_info(&acc_s);
 
     let incomplete_err = ctx
         .dispatch_rpc(&mut sess_s, "agentMgr", Some(sec_oid), "DoAction", &[PyRep::Integer(6)], &kw, None)
@@ -625,11 +628,11 @@ async fn test_live_pve_mission_complete_rewards_bonus_standings_and_items() {
         .unwrap_err();
     assert_eq!(incomplete_err.code, "MissionIncomplete");
 
-    let req_tid_s = acc_s
+    let req_tid_s = acc_s_info
         .dict_get("requiredDeliveryTypeID")
         .and_then(|v| v.as_i64())
         .map(|v| v as u32);
-    let req_qty_s = acc_s
+    let req_qty_s = acc_s_info
         .dict_get("requiredDeliveryQty")
         .and_then(|v| v.as_i64())
         .unwrap_or(0);
@@ -662,13 +665,14 @@ async fn test_live_pve_mission_complete_rewards_bonus_standings_and_items() {
         .dispatch_rpc(&mut sess_s, "agentMgr", Some(sec_oid), "DoAction", &[PyRep::Integer(6)], &kw, None)
         .await
         .expect("Sec DoAction(6) after bonus expiry");
-    assert_eq!(comp_s.dict_get("state").and_then(|v| v.as_str()), Some("Completed"));
-    assert!(comp_s.dict_get("iskReward").and_then(|v| v.as_i64()).unwrap_or(0) > 0);
+    let comp_s_info = eve_server::services::agents_missions::agent_action_info(&comp_s);
+    assert_eq!(comp_s_info.dict_get("state").and_then(|v| v.as_str()), Some("Completed"));
+    assert!(comp_s_info.dict_get("iskReward").and_then(|v| v.as_i64()).unwrap_or(0) > 0);
     assert_eq!(
-        comp_s.dict_get("bonusReward").and_then(|v| v.as_i64()),
+        comp_s_info.dict_get("bonusReward").and_then(|v| v.as_i64()),
         Some(0),
         "Expired time bonus must pay 0"
     );
-    assert!(comp_s.dict_get("lpReward").and_then(|v| v.as_i64()).unwrap_or(0) > 0);
-    assert!(comp_s.dict_get("newStanding").and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0);
+    assert!(comp_s_info.dict_get("lpReward").and_then(|v| v.as_i64()).unwrap_or(0) > 0);
+    assert!(comp_s_info.dict_get("newStanding").and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0);
 }

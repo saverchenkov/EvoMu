@@ -943,7 +943,7 @@ async fn notify_batch7_abyssal_void_missions_fw_sov_pvp_and_tourney() {
     let offer1 = rpc(&ctx, &mut sess_a, "agentMgr", "DoAction", &[PyRep::Integer(1), PyRep::Integer(agent_id)])
         .await
         .expect("Offer courier mission 1");
-    let mid1 = offer1.dict_get("missionID").and_then(|v| v.as_i64()).expect("mid1");
+    let mid1 = eve_server::services::agents_missions::agent_action_info(&offer1).dict_get("missionID").and_then(|v| v.as_i64()).expect("mid1");
     rpc(&ctx, &mut sess_a, "agentMgr", "DoAction", &[PyRep::Integer(3), PyRep::Integer(mid1)])
         .await
         .expect("Accept courier mission 1");
@@ -996,7 +996,7 @@ async fn notify_batch7_abyssal_void_missions_fw_sov_pvp_and_tourney() {
     let offer2 = rpc(&ctx, &mut sess_a, "agentMgr", "DoAction", &[PyRep::Integer(1), PyRep::Integer(agent_id)])
         .await
         .expect("Offer mission 2");
-    let mid2 = offer2.dict_get("missionID").and_then(|v| v.as_i64()).expect("mid2");
+    let mid2 = eve_server::services::agents_missions::agent_action_info(&offer2).dict_get("missionID").and_then(|v| v.as_i64()).expect("mid2");
     rpc(&ctx, &mut sess_a, "agentMgr", "DoAction", &[PyRep::Integer(3), PyRep::Integer(mid2)])
         .await
         .expect("Accept mission 2");

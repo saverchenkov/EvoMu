@@ -222,11 +222,11 @@ async fn pve_001_022_two_pilots_same_mission_have_distinct_sites_and_allocated_a
     .unwrap()
     .expect("char_b accept mining");
 
-    let ast_a = acc_a
+    let ast_a = agent_action_info(&acc_a)
         .dict_get("asteroidEntityID")
         .and_then(PyRep::as_i64)
         .expect("ast_a");
-    let ast_b = acc_b
+    let ast_b = agent_action_info(&acc_b)
         .dict_get("asteroidEntityID")
         .and_then(PyRep::as_i64)
         .expect("ast_b");
@@ -234,7 +234,7 @@ async fn pve_001_022_two_pilots_same_mission_have_distinct_sites_and_allocated_a
     assert_ne!(ast_a, ast_b);
     assert_ne!(ast_a, legacy_formula_id);
     assert_ne!(ast_b, legacy_formula_id);
-    assert_eq!(acc_a.dict_get("spawnedNpcBallID"), Some(&PyRep::None));
+    assert_eq!(agent_action_info(&acc_a).dict_get("spawnedNpcBallID"), Some(&PyRep::None));
     assert_eq!(acc_b.dict_get("spawnedNpcBallID"), Some(&PyRep::None));
 
     let base_station_pos = ctx
@@ -452,9 +452,10 @@ async fn pve_020_accept_is_single_atomic_commit_without_spawning_system_actor() 
         .expect("single-commit accept");
         assert_eq!(ctx.db.tx_commit_count(), commits_before + 1);
         assert_eq!(ctx.systems.active_systems_count(), 0);
-        assert_eq!(rep.dict_get("spawnedNpcBallID"), Some(&PyRep::None));
+        let rep_info = agent_action_info(&rep);
+        assert_eq!(rep_info.dict_get("spawnedNpcBallID"), Some(&PyRep::None));
         if mid == mid_mine {
-            let ast_id = rep
+            let ast_id = rep_info
                 .dict_get("asteroidEntityID")
                 .and_then(PyRep::as_i64)
                 .expect("mining asteroidEntityID");
@@ -744,11 +745,12 @@ async fn pve_012_persisted_objectives_match_briefing_and_reoffer() {
     .await
     .unwrap()
     .expect("reoffer persisted trade mission");
-    let obj_text = reoffer
+    let reoffer_info = agent_action_info(&reoffer);
+    let obj_text = reoffer_info
         .dict_get("objectives")
         .and_then(PyRep::as_str)
         .expect("objectives");
-    let briefing = reoffer
+    let briefing = reoffer_info
         .dict_get("briefing")
         .and_then(PyRep::as_str)
         .expect("briefing");
@@ -4082,7 +4084,7 @@ async fn cold_system_ensure_mission_asteroid_spawned_on_pocket_entry_stays_cold(
     .await
     .unwrap()
     .expect("char_a accept mining");
-    let ast_a = acc_a
+    let ast_a = agent_action_info(&acc_a)
         .dict_get("asteroidEntityID")
         .and_then(PyRep::as_i64)
         .expect("ast_a");

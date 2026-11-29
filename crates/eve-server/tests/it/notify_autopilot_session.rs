@@ -107,7 +107,8 @@ async fn test_agent_mission_change_notifications() {
         &[PyRep::Integer(1), PyRep::Integer(dist_agent_id)],
     )
     .await;
-    let mission_id = m_offer.dict_get("missionID").and_then(|v| v.as_i64()).expect("missionID");
+    let m_offer_info = eve_server::services::agents_missions::agent_action_info(&m_offer);
+    let mission_id = m_offer_info.dict_get("missionID").and_then(|v| v.as_i64()).expect("missionID");
     let n_offer = ctx.drain_notifications_for_char(P1);
     let ev_offered = events_from(&n_offer, "OnAgentMissionChange");
     assert_eq!(
@@ -134,7 +135,7 @@ async fn test_agent_mission_change_notifications() {
     );
 
     // C. Action 6: Complete mission -> OnAgentMissionChange("completed", agent_id, None)
-    let dest_station_id = m_offer
+    let dest_station_id = m_offer_info
         .dict_get("destinationStationID")
         .and_then(|v| v.as_i64())
         .unwrap_or(dist_station_id);
@@ -210,7 +211,7 @@ async fn test_agent_mission_change_notifications() {
         &[PyRep::Integer(1), PyRep::Integer(dist_agent_id)],
     )
     .await;
-    let mission_id2 = m_offer2.dict_get("missionID").and_then(|v| v.as_i64()).expect("missionID2");
+    let mission_id2 = eve_server::services::agents_missions::agent_action_info(&m_offer2).dict_get("missionID").and_then(|v| v.as_i64()).expect("missionID2");
     call(
         &ctx,
         &mut s1,

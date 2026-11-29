@@ -884,7 +884,7 @@ async fn classify_rnd_turnin_without_meta_and_complete_without_courier_cargo() {
     .await
     .expect("DoAction(6) must be handled")
     .expect("R&D turn-in completion with Tritanium must succeed even without meta");
-    assert_eq!(res.dict_get("state"), Some(&PyRep::String("Completed".into())));
+    assert_eq!(agent_action_info(&res).dict_get("state"), Some(&PyRep::String("Completed".into())));
     ctx.db.with_snapshot(|snap| {
         assert!(
             !snap.items.contains_key(&990_701),
@@ -991,7 +991,7 @@ async fn classify_rnd_turnin_without_meta_and_complete_without_courier_cargo() {
     .await
     .expect("DC DoAction(6) handled")
     .expect("DC turn-in with Pirate Tag must succeed without meta");
-    assert_eq!(dc_res.dict_get("state"), Some(&PyRep::String("Completed".into())));
+    assert_eq!(agent_action_info(&dc_res).dict_get("state"), Some(&PyRep::String("Completed".into())));
     ctx.db.with_snapshot(|snap| {
         assert!(!snap.items.contains_key(&990_702), "DC DoAction(6) must consume Pirate Tag 17202");
         assert_eq!(snap.items.get(&990_703).map(|i| i.quantity), Some(5_000));
@@ -1253,9 +1253,10 @@ async fn fw_initial_offer_target_sys_courier_origin_sys_and_epic_arc_v24_briefin
     .expect("FW DoAction(2) must be handled")
     .expect("FW DoAction(2) must succeed");
 
-    let offered_mid = offer.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
+    let offer_info = agent_action_info(&offer);
+    let offered_mid = offer_info.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
     assert_eq!(offered_mid, fw_kill_mid);
-    let objectives = offer.dict_get("objectives").and_then(PyRep::as_str).unwrap_or("");
+    let objectives = offer_info.dict_get("objectives").and_then(PyRep::as_str).unwrap_or("");
     assert!(
         objectives.contains(&warzone_sys_name) && !objectives.contains(&home_sys_name),
         "FW initial offer objectives must name warzone system {warzone_sys_name} instead of home system {home_sys_name}: {objectives}"
@@ -3649,7 +3650,7 @@ async fn regular_agent_repeatable_offers_past_pool_size_and_weighted_selection()
         .await
         .expect("DoAction(2) handled")
         .expect("repeatable agent must never exhaust pool with NoMissionsAvailable");
-        let mid = offer.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
+        let mid = agent_action_info(&offer).dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
         offered_sequence.push(mid);
         let next_hwm = ctx.db.with_snapshot(|s| s.next_entity_id);
         assert!(next_hwm > prev_hwm, "each re-offer must allocate a fresh entity ID");
@@ -3682,7 +3683,7 @@ async fn regular_agent_repeatable_offers_past_pool_size_and_weighted_selection()
         .await
         .unwrap()
         .expect("offer before decline");
-    let dec_mid = dec_offer.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
+    let dec_mid = agent_action_info(&dec_offer).dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
     offered_sequence.push(dec_mid);
     ctx.advance_secs(10);
     handle_with_bound(&ctx, &mut sess, Some(&bound), "agentMgr", "DoAction", &[PyRep::Integer(9)], &kw)
@@ -3702,7 +3703,7 @@ async fn regular_agent_repeatable_offers_past_pool_size_and_weighted_selection()
         .await
         .unwrap()
         .expect("offer before quit");
-    let quit_mid = quit_offer.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
+    let quit_mid = agent_action_info(&quit_offer).dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
     offered_sequence.push(quit_mid);
     handle_with_bound(&ctx, &mut sess, Some(&bound), "agentMgr", "DoAction", &[PyRep::Integer(3)], &kw)
         .await
@@ -3719,7 +3720,7 @@ async fn regular_agent_repeatable_offers_past_pool_size_and_weighted_selection()
         .await
         .unwrap()
         .expect("offer before expire");
-    let exp_mid = exp_offer.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
+    let exp_mid = agent_action_info(&exp_offer).dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
     offered_sequence.push(exp_mid);
     ctx.advance_secs(605_000);
     handle_with_bound(&ctx, &mut sess, Some(&bound), "agentMgr", "GetMyJournalDetails", &[], &kw)
@@ -3732,7 +3733,7 @@ async fn regular_agent_repeatable_offers_past_pool_size_and_weighted_selection()
         .await
         .unwrap()
         .expect("offer after expire");
-    offered_sequence.push(final_offer.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32);
+    offered_sequence.push(agent_action_info(&final_offer).dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32);
     handle_with_bound(&ctx, &mut sess, Some(&bound), "agentMgr", "DoAction", &[PyRep::Integer(3)], &kw)
         .await
         .unwrap()
@@ -3827,7 +3828,7 @@ async fn sqlite_persists_mission_history_and_blocks_one_time_agent_across_reload
             .await
             .unwrap()
             .expect("offer career mission");
-        let c_mid = c_offer.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
+        let c_mid = agent_action_info(&c_offer).dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
         handle_with_bound(&ctx, &mut c_sess, Some(&c_bound), "agentMgr", "DoAction", &[PyRep::Integer(3)], &kw)
             .await
             .unwrap()
@@ -4058,7 +4059,7 @@ async fn archived_encounter_non_completed_reports_zero_completion_and_nonzero_sy
         .await
         .unwrap()
         .expect("offer before decline");
-    let dec_mid = dec_offer.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
+    let dec_mid = agent_action_info(&dec_offer).dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
     handle_with_bound(&ctx, &mut sess, Some(&bound1), "agentMgr", "DoAction", &[PyRep::Integer(9)], &kw)
         .await
         .unwrap()
@@ -4071,7 +4072,7 @@ async fn archived_encounter_non_completed_reports_zero_completion_and_nonzero_sy
         .await
         .unwrap()
         .expect("offer before quit");
-    let quit_mid = quit_offer.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
+    let quit_mid = agent_action_info(&quit_offer).dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
     handle_with_bound(&ctx, &mut sess, Some(&bound1), "agentMgr", "DoAction", &[PyRep::Integer(3)], &kw)
         .await
         .unwrap()
@@ -4088,7 +4089,7 @@ async fn archived_encounter_non_completed_reports_zero_completion_and_nonzero_sy
         .await
         .unwrap()
         .expect("offer before expire");
-    let exp_mid = exp_offer.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
+    let exp_mid = agent_action_info(&exp_offer).dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
     ctx.advance_secs(605_000);
     handle_with_bound(&ctx, &mut sess, Some(&bound1), "agentMgr", "GetMyJournalDetails", &[], &kw)
         .await

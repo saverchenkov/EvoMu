@@ -511,7 +511,7 @@ async fn test_e5_research_agent_access_and_rp_formula() {
     )
     .await
     .expect("Valid R&D start");
-    let ppd = ok_rd.dict_get("pointsPerDay").and_then(|v| v.as_f64()).unwrap();
+    let ppd = eve_server::services::agents_missions::agent_action_info(&ok_rd).dict_get("pointsPerDay").and_then(|v| v.as_f64()).unwrap();
     assert!((ppd - 125.55).abs() < 1e-6, "Expected 125.55 RP/day, got {ppd}");
 
     ctx.advance_secs(2 * 86_400);
@@ -577,8 +577,9 @@ async fn test_e5_research_agent_access_and_rp_formula() {
     )
     .await
     .expect("Second R&D agent with RPM 1 must succeed");
-    assert_eq!(ok_second_no_mission.dict_get("researchStarted").and_then(|v| v.as_bool()), Some(true));
-    let ppd_no_mission = ok_second_no_mission.dict_get("pointsPerDay").and_then(|v| v.as_f64()).unwrap();
+    let ok_second_info = eve_server::services::agents_missions::agent_action_info(&ok_second_no_mission);
+    assert_eq!(ok_second_info.dict_get("researchStarted").and_then(|v| v.as_bool()), Some(true));
+    let ppd_no_mission = ok_second_info.dict_get("pointsPerDay").and_then(|v| v.as_f64()).unwrap();
     assert!((ppd_no_mission - 54.0).abs() < 1e-6, "Expected 54.0 RP/day without Connections bonus, got {ppd_no_mission}");
 
     ctx.db.with_mut_snapshot(|snap| {
@@ -603,7 +604,7 @@ async fn test_e5_research_agent_access_and_rp_formula() {
     )
     .await
     .expect("Second R&D agent after completed mission must succeed");
-    let ppd_with_mission = ok_second_with_mission.dict_get("pointsPerDay").and_then(|v| v.as_f64()).unwrap();
+    let ppd_with_mission = eve_server::services::agents_missions::agent_action_info(&ok_second_with_mission).dict_get("pointsPerDay").and_then(|v| v.as_f64()).unwrap();
     assert!((ppd_with_mission - 54.36).abs() < 1e-6, "Expected 54.36 RP/day with Connections bonus after mission, got {ppd_with_mission}");
 }
 

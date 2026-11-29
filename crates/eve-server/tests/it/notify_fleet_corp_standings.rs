@@ -391,7 +391,8 @@ async fn test_missions_and_mail_notifications() {
         &[PyRep::Integer(1), PyRep::Integer(dist_agent_id)],
     )
     .await;
-    let mission_id = m_offer.dict_get("missionID").and_then(|v| v.as_i64()).expect("missionID");
+    let m_offer_info = eve_server::services::agents_missions::agent_action_info(&m_offer);
+    let mission_id = m_offer_info.dict_get("missionID").and_then(|v| v.as_i64()).expect("missionID");
     call(
         &ctx,
         &mut s1,
@@ -410,7 +411,7 @@ async fn test_missions_and_mail_notifications() {
     assert!(matches!(&update_ev[0][0], PyRep::List(list) if !list.is_empty()), "Missions payload must be non-empty list");
 
     // 3. OnAgentMissionObjectivesCompleted (Action 6 = Complete)
-    let dest_station_id = m_offer
+    let dest_station_id = m_offer_info
         .dict_get("destinationStationID")
         .and_then(|v| v.as_i64())
         .unwrap_or(dist_station_id);
@@ -487,7 +488,7 @@ async fn test_missions_and_mail_notifications() {
         &[PyRep::Integer(1), PyRep::Integer(dist_agent_id)],
     )
     .await;
-    let mission_id2 = m_offer2.dict_get("missionID").and_then(|v| v.as_i64()).expect("missionID2");
+    let mission_id2 = eve_server::services::agents_missions::agent_action_info(&m_offer2).dict_get("missionID").and_then(|v| v.as_i64()).expect("missionID2");
     call(
         &ctx,
         &mut s1,

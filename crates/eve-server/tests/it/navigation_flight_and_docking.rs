@@ -3509,7 +3509,7 @@ async fn test_cosmos_constellations_storyline_agents_and_sites() {
     let offer = rpc(&ctx, &mut sess, "agentMgr", "DoAction", &[PyRep::Integer(1), PyRep::Integer(agent_id)])
         .await
         .expect("COSMOS agent offer");
-    let mission_id = offer
+    let mission_id = eve_server::services::agents_missions::agent_action_info(&offer)
         .dict_get("missionID")
         .and_then(|v| v.as_i64())
         .expect("missionID") as u32;
@@ -3833,7 +3833,7 @@ async fn test_pve_mission_complete_escalations_and_expeditions() {
     sess.station_id = Some(agent_station);
 
     let offer = rpc(&ctx, &mut sess, "agentMgr", "DoAction", &[PyRep::Integer(1), PyRep::Integer(career_agent.agent_id)]).await.expect("Offer");
-    let mission_id = offer.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
+    let mission_id = eve_server::services::agents_missions::agent_action_info(&offer).dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
     rpc(&ctx, &mut sess, "agentMgr", "DoAction", &[PyRep::Integer(3), PyRep::Integer(mission_id as i64)]).await.expect("Accept");
 
     ctx.db.with_mut_snapshot(|snap| {
@@ -3855,11 +3855,12 @@ async fn test_pve_mission_complete_escalations_and_expeditions() {
     let _ = ctx.drain_notifications_for_char(char_id);
 
     let comp = rpc(&ctx, &mut sess, "agentMgr", "DoAction", &[PyRep::Integer(6), PyRep::Integer(mission_id as i64)]).await.expect("Complete");
-    assert_eq!(comp.dict_get("state").and_then(|v| v.as_str()), Some("Completed"));
-    assert!(comp.dict_get("iskReward").and_then(|v| v.as_i64()).unwrap_or(0) > 0);
-    assert!(comp.dict_get("bonusReward").and_then(|v| v.as_i64()).unwrap_or(0) > 0);
-    assert_eq!(comp.dict_get("lpReward").and_then(|v| v.as_i64()), Some(0));
-    let reward_item_id = comp.dict_get("rewardItemID").and_then(|v| v.as_i64()).expect("rewardItemID");
+    let comp_info = eve_server::services::agents_missions::agent_action_info(&comp);
+    assert_eq!(comp_info.dict_get("state").and_then(|v| v.as_str()), Some("Completed"));
+    assert!(comp_info.dict_get("iskReward").and_then(|v| v.as_i64()).unwrap_or(0) > 0);
+    assert!(comp_info.dict_get("bonusReward").and_then(|v| v.as_i64()).unwrap_or(0) > 0);
+    assert_eq!(comp_info.dict_get("lpReward").and_then(|v| v.as_i64()), Some(0));
+    let reward_item_id = comp_info.dict_get("rewardItemID").and_then(|v| v.as_i64()).expect("rewardItemID");
 
     assert!(ctx.db.with_snapshot(|s| s.characters[&char_id].balance.0) > bal_before);
     assert_eq!(ctx.db.with_snapshot(|s| s.characters[&char_id].loyalty_points.get(&career_agent.corporation_id).copied().unwrap_or(0)), lp_before);
