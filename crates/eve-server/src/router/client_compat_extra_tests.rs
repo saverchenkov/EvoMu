@@ -31,13 +31,6 @@ fn test_ctx() -> ServerContext {
 
 #[test]
 fn destiny_and_notification_normalizers_and_suppression_branches() {
-    let mk_ev = |name: &str| {
-        PyRep::Tuple(vec![
-            PyRep::Integer(1),
-            PyRep::Tuple(vec![PyRep::String(name.into()), PyRep::Tuple(vec![])]),
-        ])
-    };
-
     // should_suppress_macho_notification
     assert!(should_suppress_macho_notification("OnDamageStateChange", &[]));
     assert!(should_suppress_macho_notification("OnSessionChanged", &[]));
@@ -58,32 +51,9 @@ fn destiny_and_notification_normalizers_and_suppression_branches() {
         "OnProgressionRoomJoined",
         &[PyRep::Integer(1), PyRep::Integer(5)]
     ));
-    assert!(should_suppress_macho_notification(
-        "DoDestinyUpdate",
-        &[PyRep::List(vec![])]
-    ));
-    assert!(!should_suppress_macho_notification(
-        "DoDestinyUpdate",
-        &[PyRep::List(vec![mk_ev("OnClientControllerEvent"), mk_ev("Orbit")])]
-    ));
     assert!(!should_suppress_macho_notification("OnAccountChange", &[]));
 
     // normalize_macho_notification arms
-    assert_eq!(
-        normalize_macho_notification(
-            "OnServerSkillsChanged",
-            vec![PyRep::Integer(1), PyRep::String("raw_reason".into())]
-        ),
-        vec![PyRep::Integer(1), PyRep::None]
-    );
-    assert_eq!(
-        normalize_macho_notification(
-            "OnServerSkillsChanged",
-            vec![PyRep::Integer(1), PyRep::String("OnSkillTrained".into())]
-        ),
-        vec![PyRep::Integer(1), PyRep::String("OnSkillTrained".into())]
-    );
-
     // OnSpecialFX
     let sfx_list = normalize_macho_notification("OnSpecialFX", vec![PyRep::List(vec![PyRep::Integer(1)])]);
     assert_eq!(sfx_list.len(), 14);
@@ -123,19 +93,6 @@ fn destiny_and_notification_normalizers_and_suppression_branches() {
     );
     assert_eq!(godma_10_short_env.len(), 11);
     assert!(matches!(&godma_10_short_env[5], PyRep::Tuple(t) if t.len() == 7 && t[6] == PyRep::Integer(20)));
-
-    // OnSystemScanStarted
-    let scan_start = normalize_macho_notification(
-        "OnSystemScanStarted",
-        vec![
-            PyRep::Integer(1),
-            PyRep::Integer(2),
-            PyRep::List(vec![PyRep::Integer(5001)]),
-        ],
-    );
-    let PyRep::Dict(probes_dict) = &scan_start[2] else { panic!() };
-    assert_eq!(probes_dict[0].0, PyRep::Integer(5001));
-    assert_eq!(probes_dict[0].1.dict_get("state"), Some(&PyRep::Integer(4)));
 }
 
 #[test]

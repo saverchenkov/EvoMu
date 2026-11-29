@@ -352,9 +352,8 @@ pub use space_probe_scanning_math::{
     probe_base_max_deviation_au, probe_base_scan_range_au, probe_base_sensor_strength,
     probe_max_flight_time_s, signature_difficulty_level_and_min_strength,
 };
-use space_probe_scanning_math::{
-    evaluate_probe_dogma_state, probe_scan_started_probes_dict,
-};
+pub(crate) use space_probe_scanning_math::probe_scan_started_probes_dict;
+use space_probe_scanning_math::evaluate_probe_dogma_state;
 
 // parity: feat:scanning.probe-range-deviation
 pub use crate::services::r6_t1_p0_helpers::{

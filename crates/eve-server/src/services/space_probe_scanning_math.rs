@@ -123,7 +123,7 @@ pub fn signature_difficulty_level_and_min_strength(
 }
 
 /// Formats `OnSystemScanStarted` probe payload as the V24 client's `{probeID: KeyVal(pos=(x, y, z), state=4)}` Dict.
-pub(super) fn probe_scan_started_probes_dict(probes: &[(i64, [f64; 3])]) -> PyRep {
+pub(crate) fn probe_scan_started_probes_dict(probes: &[(i64, [f64; 3])]) -> PyRep {
     PyRep::Dict(
         probes
             .iter()

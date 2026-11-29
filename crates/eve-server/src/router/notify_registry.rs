@@ -5118,27 +5118,20 @@ define_notifications! {
     OnSystemScanStarted => "OnSystemScanStarted" ("charid") {
         fields: { start_time: SimFileTime, duration_ms: i64, probes: PyRep },
         // `space_probe_scanning_math.rs:126-143` (`probe_scan_started_probes_dict`).
-        samples: || vec![
-            vec![
-                PyRep::Integer(1_335_000_000_000_000_00),
-                PyRep::Integer(5000),
-                PyRep::List(vec![PyRep::Integer(100_000_001)]),
-            ],
-            vec![
-                PyRep::Integer(1_335_000_000_000_000_00),
-                PyRep::Integer(5000),
-                PyRep::Dict(vec![(
-                    PyRep::Integer(100_000_001),
-                    PyRep::keyval([
-                        (
-                            "pos",
-                            PyRep::Tuple(vec![PyRep::Real(0.0), PyRep::Real(0.0), PyRep::Real(0.0)]),
-                        ),
-                        ("state", PyRep::Integer(4)),
-                    ]),
-                )]),
-            ],
-        ],
+        samples: || vec![vec![
+            PyRep::Integer(1_335_000_000_000_000_00),
+            PyRep::Integer(5000),
+            PyRep::Dict(vec![(
+                PyRep::Integer(100_000_001),
+                PyRep::keyval([
+                    (
+                        "pos",
+                        PyRep::Tuple(vec![PyRep::Real(0.0), PyRep::Real(0.0), PyRep::Real(0.0)]),
+                    ),
+                    ("state", PyRep::Integer(4)),
+                ]),
+            )]),
+        ]],
     },
     OnSystemScanStopped => "OnSystemScanStopped" ("charid") {
         fields: { probes: Vec<PyRep>, results: Vec<PyRep>, absent_targets: Vec<PyRep> },

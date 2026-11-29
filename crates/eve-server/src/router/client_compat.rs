@@ -271,13 +271,6 @@ pub fn should_suppress_macho_notification(event: &str, args: &[PyRep]) -> bool {
     {
         return true;
     }
-    if event == "DoDestinyUpdate" {
-        if let Some(first) = args.first() {
-            if matches!(first, PyRep::List(items) if items.is_empty()) {
-                return true;
-            }
-        }
-    }
     false
 }
 
@@ -341,44 +334,8 @@ pub fn normalize_macho_notification_with_sde(
                 args
             }
         }
-        "OnServerSkillsChanged" => {
-            if args
-                .get(1)
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| !s.starts_with("On"))
-            {
-                args[1] = PyRep::None;
-            }
-            args
-        }
         "OnSpecialFX" => normalize_on_special_fx(args),
         "OnGodmaShipEffect" => normalize_on_godma_ship_effect(args, sde),
-        "OnSystemScanStarted" => {
-            if let Some(PyRep::List(probe_ids)) = args.get_mut(2) {
-                let dict = probe_ids
-                    .iter()
-                    .cloned()
-                    .map(|pid| {
-                        (
-                            pid,
-                            PyRep::keyval([
-                                (
-                                    "pos",
-                                    PyRep::Tuple(vec![
-                                        PyRep::Real(0.0),
-                                        PyRep::Real(0.0),
-                                        PyRep::Real(0.0),
-                                    ]),
-                                ),
-                                ("state", PyRep::Integer(4)),
-                            ]),
-                        )
-                    })
-                    .collect();
-                args[2] = PyRep::Dict(dict);
-            }
-            args
-        }
         _ => args,
     }
 }
