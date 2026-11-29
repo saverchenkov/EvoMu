@@ -142,6 +142,11 @@ pub async fn spawn_sleeper_sentry_tower_for_class(
     wh_class: u8,
     center: DVec3,
 ) -> i64 {
+    // Check live actor presence before allocating an entity ID or registering ephemeral NPC state
+    // so calling this helper on a Cold solar system never wakes the actor or leaks DB/runtime state (#1542).
+    let Some(sys_handle) = systems.get_handle(solar_system_id) else {
+        return 0;
+    };
     let tid = sleeper_sentry_type_for_class(wh_class);
     let bid = db.with_mut_snapshot(|snap| {
         snap.next_entity_id += 1;
@@ -171,8 +176,13 @@ pub async fn spawn_sleeper_sentry_tower_for_class(
         name: sde_t.map(|t| t.name.clone()).filter(|n| !n.is_empty()),
         ..Default::default()
     };
-    let sys_handle = systems.get_or_spawn(solar_system_id);
-    let _ = sys_handle.spawn_ball_with_meta(ball, cs, sentry_meta).await;
+    if sys_handle
+        .spawn_ball_with_meta(ball, cs, sentry_meta)
+        .await
+        .is_err()
+    {
+        return 0;
+    }
     with_mut_combat_runtime_with_locks(db, combat_ephemeral, |rt| {
         rt.npc_entities.insert(bid, entity);
     });

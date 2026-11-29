@@ -32,6 +32,7 @@ async fn test_wormhole_pve_seeding_sentries_loot_and_special_systems() {
     assert!(!is_any_capital_group(25));
 
     // Test spawn_sleeper_sentry_tower and can_sentry_fire_and_record
+    let _ = ctx.systems.get_or_spawn(sys_id);
     let sbid = spawn_sleeper_sentry_tower(&ctx, sys_id, 4, DVec3::ZERO).await;
     assert!(sbid > 0);
     assert!(can_sentry_fire_and_record(&ctx, sbid, 10.0, 100.0));

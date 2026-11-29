@@ -61,7 +61,9 @@ fn sentry_types_capital_groups_and_sleeper_sentry_entity_builder() {
 async fn sentry_cooldown_loot_drop_and_special_wormhole_seeding_matrix() {
     let (ctx, _, char_id, _, sys_id) = make_fighter_ctx_and_session();
 
+    let _ = ctx.systems.get_or_spawn(sys_id);
     let sbid = spawn_sleeper_sentry_tower(&ctx, sys_id, 2, DVec3::new(500.0, 0.0, 0.0)).await;
+    assert!(sbid > 0);
     assert!(can_sentry_fire_and_record(&ctx, sbid, 15.0, 50.0));
     assert!(!can_sentry_fire_and_record(&ctx, sbid, 15.0, 64.9));
     // Exact sim-time boundary (65.0 - 50.0 == 15.0)
@@ -413,6 +415,7 @@ async fn sleeper_sentry_and_site_loot_container_slim_item_meta_fields() {
             500_005,
         );
 
+    let sys_handle = ctx.systems.get_or_spawn(wh_sys);
     let sentry_id = spawn_sleeper_sentry_tower(&ctx, wh_sys, 3, DVec3::new(500.0, 0.0, 0.0)).await;
     assert!(sentry_id > 0);
 
@@ -421,7 +424,6 @@ async fn sleeper_sentry_and_site_loot_container_slim_item_meta_fields() {
     assert!(loot_item_id > 0);
     let container_id = ctx.db.with_snapshot(|snap| snap.items[&loot_item_id].location_id);
 
-    let sys_handle = ctx.systems.get_or_spawn(wh_sys);
     let (sm_tuple, cm_tuple) = sys_handle
         .test_with_ballpark_async(move |bp| {
             let sm = bp.ball_slim_meta.get(&sentry_id).expect("sentry SlimItemMeta");
