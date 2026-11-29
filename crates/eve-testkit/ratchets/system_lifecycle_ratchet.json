@@ -3,14 +3,11 @@
   "description": "Per-file falling baselines for solar-system lifecycle migration across non-test crates/eve-server/src (#1542, #1538). Positive integer counts only (missing file = 0).",
   "rules": {
     "get_or_spawn_calls_outside_wake_entry_points": {
-      "zero_required": false,
+      "zero_required": true,
       "owning_issue": 1542,
       "regex": "\\bget_or_spawn(?:_if_runtime)?\\s*\\(",
       "description": "Calls to SystemRegistry::get_or_spawn and SystemRegistry::get_or_spawn_if_runtime in non-test crates/eve-server/src outside fn definitions (#1542).",
-      "files": {
-        "macho_listener.rs": 5,
-        "router/context.rs": 1
-      }
+      "files": {}
     },
     "seed_if_missing_calls_in_services": {
       "zero_required": true,

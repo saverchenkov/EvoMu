@@ -1787,8 +1787,9 @@ impl ServerContext {
         }
 
         for (sys_id, ball_id) in balls_to_remove {
-            let handle = self.systems.get_or_spawn(sys_id);
-            handle.try_remove_ball(ball_id);
+            if let Some(handle) = self.systems.get_handle(sys_id) {
+                handle.try_remove_ball(ball_id);
+            }
         }
     }
 
