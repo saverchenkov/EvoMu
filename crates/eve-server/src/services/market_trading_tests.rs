@@ -256,7 +256,7 @@ fn market_groups_queries_orders_asks_and_escrow_summary() {
     )
     .unwrap()
     .unwrap();
-    if let PyRep::Tuple(parts) = orders {
+    if let PyRep::Tuple(parts) = eve_testkit::client_contract::unwrap_envelope(&orders, false) {
         assert_eq!(parts.len(), 2);
         assert!(parts[0].crowset_rows().map(|r| !r.is_empty()).unwrap_or(false));
         assert!(parts[1].crowset_rows().map(|r| !r.is_empty()).unwrap_or(false));
@@ -894,7 +894,7 @@ fn market_v24_resting_buy_order_visibility_and_account_item_notifications() {
     )
     .unwrap()
     .unwrap();
-    let PyRep::Tuple(parts) = get_orders else {
+    let PyRep::Tuple(parts) = eve_testkit::client_contract::unwrap_envelope(&get_orders, false) else {
         panic!("expected 2-tuple from GetOrders");
     };
     let buyers_rows = parts[1].crowset_rows().expect("Buyers crowset rows");
@@ -1878,6 +1878,144 @@ fn rejected_place_buy_order_does_not_sweep_expired_orders() {
         assert_eq!(s.next_entity_id, eid_before);
     });
     assert!(ctx.drain_notifications_for_char(other_id).is_empty());
+}
+
+#[tokio::test]
+async fn get_orders_emits_identical_v24_cached_envelope_with_and_without_caller_trace() {
+    use eve_testkit::client_contract::{
+        unwrap_envelope, validate_reply_shape, validate_rpc_reply_for_call, ClientContractRatchet,
+    };
+
+    let char_id = 90_000_001_i64;
+    let kw = HashMap::new();
+    let fixed_unix = 1_750_000_000_u64;
+
+    let setup_ctx = |sess_id: u64| {
+        let ctx = test_ctx();
+        ctx.set_clock(Arc::new(eve_db::VirtualServerClock::with_fixed_base(fixed_unix)));
+        ctx.db.with_mut_snapshot(|s| {
+            s.market_orders.clear();
+            for (oid, is_bid, price_isk) in [(9_720_001_i64, false, 8_i64), (9_720_002_i64, true, 5_i64)]
+            {
+                s.market_orders.insert(
+                    oid,
+                    MarketOrderRecord {
+                        order_id: oid,
+                        owner_id: char_id,
+                        station_id: JITA_STATION_ID,
+                        region_id: THE_FORGE_REGION_ID,
+                        type_id: 34,
+                        is_bid,
+                        price: IskCents::from_isk(price_isk),
+                        vol_entered: 200,
+                        vol_remaining: 200,
+                        min_volume: 1,
+                        is_npc: false,
+                        escrow: if is_bid { IskCents::from_isk(price_isk * 200) } else { IskCents(0) },
+                    },
+                );
+                save_market_order_meta(
+                    s,
+                    oid,
+                    MarketOrderMeta {
+                        range: -1,
+                        duration: 90,
+                        issue_unix: fixed_unix,
+                        order_state: None,
+                        account_key: None,
+                        final_vol_remaining: None,
+                        closed_unix: None,
+                    },
+                );
+            }
+        });
+        ctx.db
+            .acquire_online_lock(1, sess_id, Some(char_id), true, fixed_unix)
+            .unwrap();
+        let mut sess = jita_session(char_id, ctx.db.with_snapshot(|s| s.characters[&char_id].corporation_id));
+        sess.session_id = sess_id;
+        (ctx, sess)
+    };
+
+    let (ctx_none, mut sess_none) = setup_ctx(78_201);
+    let (ctx_wire, mut sess_wire) = setup_ctx(78_202);
+    let args = [PyRep::Integer(34)];
+
+    let rep_none = ctx_none
+        .dispatch_rpc(&mut sess_none, "marketProxy", None, "GetOrders", &args, &kw, None)
+        .await
+        .expect("GetOrders caller_trace=None");
+    let rep_wire = ctx_wire
+        .dispatch_rpc(
+            &mut sess_wire,
+            "marketProxy",
+            None,
+            "GetOrders",
+            &args,
+            &kw,
+            Some("machoNet:26000"),
+        )
+        .await
+        .expect("GetOrders caller_trace=machoNet:26000");
+
+    assert_eq!(
+        rep_none, rep_wire,
+        "GetOrders must emit identical V24 CachedMethodCallResult regardless of caller_trace"
+    );
+
+    let PyRep::Object { ref type_name, args: ref env_args } = rep_none else {
+        panic!("expected V24 CachedMethodCallResult object, got {rep_none:?}");
+    };
+    assert_eq!(type_name, eve_proto::marshal::V24_CACHED_METHOD_CALL_RESULT_CLASS);
+    let PyRep::Tuple(ref items) = **env_args else {
+        panic!("expected 3-tuple args in CachedMethodCallResult");
+    };
+    assert_eq!(items.len(), 3);
+    assert_eq!(
+        items[0].dict_get("versionCheck"),
+        Some(&PyRep::Tuple(vec![
+            PyRep::String("always".into()),
+            PyRep::None,
+            PyRep::None,
+        ]))
+    );
+    assert!(matches!(items[1], PyRep::SubStream(_)));
+
+    let PyRep::Tuple(books) = unwrap_envelope(&rep_none, false) else {
+        panic!("unwrapped GetOrders must be 2-tuple");
+    };
+    assert_eq!(books.len(), 2);
+    assert_eq!(books[0].crowset_rows().expect("sell crowset").len(), 1);
+    assert_eq!(books[1].crowset_rows().expect("buy crowset").len(), 1);
+
+    let contracts = ClientContractRatchet::load_default_cached();
+    let outcome = validate_rpc_reply_for_call(
+        None,
+        &contracts.expectations,
+        "marketProxy",
+        "GetOrders",
+        &args,
+        &rep_none,
+    );
+    assert!(
+        outcome.violations.is_empty(),
+        "GetOrders contract violations: {:#?}",
+        outcome.violations
+    );
+    assert!(outcome.paths_checked > 0, "GetOrders validation must be non-vacuous");
+    assert!(
+        !outcome.had_unexercised_collection_elements,
+        "GetOrders validation must exercise collection elements"
+    );
+    let order_book_shape = contracts.expectations["rpc"]["marketProxy.GetOrders"]["reply_shape"]
+        .as_object()
+        .expect("marketProxy.GetOrders reply_shape");
+    let direct_violations =
+        validate_reply_shape(None, "marketProxy.GetOrders", &rep_none, order_book_shape);
+    assert!(
+        direct_violations.is_empty(),
+        "GetOrders direct reply_shape violations: {direct_violations:#?}"
+    );
 }
 
 #[cfg(test)]

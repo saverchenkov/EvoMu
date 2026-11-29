@@ -764,22 +764,7 @@ impl ServerContext {
                 res,
                 Some(self.now_unix()),
             );
-            if effective_service == "marketProxy"
-                && matches!(method, "GetOrders" | "GetPlexOrders")
-            {
-                if let Ok(rep) = res {
-                    let already_cached = matches!(
-                        &rep,
-                        PyRep::Object { type_name, .. }
-                            if type_name == eve_proto::marshal::V24_CACHED_METHOD_CALL_RESULT_CLASS
-                    );
-                    res = Ok(if already_cached {
-                        rep
-                    } else {
-                        self.cache_method_call_result("marketProxy", method, rep, "always", None)
-                    });
-                }
-            } else if effective_service == "agentMgr"
+            if effective_service == "agentMgr"
                 && matches!(method, "GetMessagesForEpicArcMissions")
             {
                 if let Ok(rep) = res {

@@ -507,7 +507,9 @@ async fn test_p1_p2_wire_row_encoders_and_service_crowsets() {
     let orders_wire = marshal::encode(&orders_rep);
     let orders_decoded = marshal::decode(&orders_wire).expect("decode marketProxy.GetOrders");
     assert_eq!(orders_decoded, orders_rep);
-    let PyRep::Tuple(order_pair) = orders_decoded else {
+    let PyRep::Tuple(order_pair) =
+        eve_testkit::client_contract::unwrap_envelope(&orders_decoded, false)
+    else {
         panic!("Expected (sell, buy) Tuple from marketProxy.GetOrders");
     };
     assert_eq!(order_pair.len(), 2);

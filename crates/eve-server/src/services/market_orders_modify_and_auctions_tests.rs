@@ -270,7 +270,7 @@ fn plex_orders_history_and_contract_auction_finish_lifecycle() {
     let plex_orders = handle(&ctx, &mut sess, "marketProxy", "GetPlexOrders", &[], &kw)
         .unwrap()
         .unwrap();
-    if let PyRep::Tuple(parts) = plex_orders {
+    if let PyRep::Tuple(parts) = eve_testkit::client_contract::unwrap_envelope(&plex_orders, false) {
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0].crowset_rows().map(|r| r.len()), Some(1));
     } else {

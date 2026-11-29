@@ -177,7 +177,10 @@ async fn test_market_proxy_plex_and_order_rpcs() {
         .dispatch_rpc(&mut s1, "marketProxy", None, "GetPlexOrders", &[], &empty_kw, None)
         .await
         .expect("GetPlexOrders");
-    assert!(matches!(orders, PyRep::Tuple(_)));
+    assert!(matches!(
+        eve_testkit::client_contract::unwrap_envelope(&orders, false),
+        PyRep::Tuple(_)
+    ));
 
     // 9. GetPlexHistory, GetPlexNewPriceHistory, GetPlexOldPriceHistory
     let h1 = ctx

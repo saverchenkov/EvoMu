@@ -1574,7 +1574,10 @@ async fn test_systematic_rpc_catalog_dispatch_and_wire_formatting() {
         )
         .await
         .expect("marketProxy.GetOrders");
-    assert!(matches!(orders, PyRep::Tuple(ref items) if items.len() == 2));
+    assert!(matches!(
+        eve_testkit::client_contract::unwrap_envelope(&orders, false),
+        PyRep::Tuple(ref items) if items.len() == 2
+    ));
 
     let char_orders = ctx
         .dispatch_rpc(

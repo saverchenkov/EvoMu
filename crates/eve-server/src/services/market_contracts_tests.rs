@@ -1495,7 +1495,9 @@ async fn dispatch_rpc_market_read_getters_stay_pure_and_omit_expired_orders() {
         .dispatch_rpc(&mut sess, "marketProxy", None, "GetOrders", &[PyRep::Integer(34)], &kw, None)
         .await
         .expect("GetOrders");
-    let PyRep::Tuple(parts) = get_orders else { panic!("Expected Tuple"); };
+    let PyRep::Tuple(parts) = eve_testkit::client_contract::unwrap_envelope(&get_orders, false) else {
+        panic!("Expected Tuple");
+    };
     assert_eq!(parts[0].crowset_rows().unwrap().len(), 1);
     assert!(parts[1].crowset_rows().unwrap().is_empty());
 
@@ -1568,7 +1570,9 @@ async fn dispatch_rpc_market_read_getters_stay_pure_and_omit_expired_orders() {
         .dispatch_rpc(&mut sess, "marketProxy", None, "GetPlexOrders", &[], &kw, None)
         .await
         .expect("GetPlexOrders");
-    let PyRep::Tuple(plex_parts) = plex_orders else { panic!("Expected Tuple"); };
+    let PyRep::Tuple(plex_parts) = eve_testkit::client_contract::unwrap_envelope(&plex_orders, false) else {
+        panic!("Expected Tuple");
+    };
     assert_eq!(plex_parts[0].crowset_rows().unwrap().len(), 1);
     assert!(plex_parts[1].crowset_rows().unwrap().is_empty());
 
@@ -1819,7 +1823,7 @@ fn plex_best_orders_filter_offline_and_acl_denied_upwell_structures_and_history_
     let plex_orders = handle(&ctx, &mut sess, "marketProxy", "GetPlexOrders", &[], &kw)
         .unwrap()
         .expect("GetPlexOrders");
-    let PyRep::Tuple(parts) = plex_orders else {
+    let PyRep::Tuple(parts) = eve_testkit::client_contract::unwrap_envelope(&plex_orders, false) else {
         panic!("Expected Tuple");
     };
     let sells = parts[0].crowset_rows().unwrap();
@@ -2311,6 +2315,141 @@ fn place_plex_sell_order_unlocks_unswept_expired_sell_order_and_respects_remote_
         assert_eq!(s.market_orders[&acl_bid_oid].vol_remaining, 8);
         assert_eq!(s.plex_vault_balance(permitted_seller_id), 3);
     });
+}
+
+#[tokio::test]
+async fn get_plex_orders_emits_identical_v24_cached_envelope_with_and_without_caller_trace() {
+    use crate::services::market_trading::{save_market_order_meta, MarketOrderMeta};
+    use eve_testkit::client_contract::{
+        unwrap_envelope, validate_reply_shape, validate_rpc_reply_for_call, ClientContractRatchet,
+    };
+
+    let char_id = 90_000_001_i64;
+    let kw = HashMap::new();
+    let fixed_unix = 1_750_000_000_u64;
+
+    let setup_ctx = |sess_id: u64| {
+        let ctx = test_ctx();
+        ctx.set_clock(Arc::new(eve_db::VirtualServerClock::with_fixed_base(fixed_unix)));
+        ctx.db.with_mut_snapshot(|s| {
+            s.market_orders.clear();
+            for (oid, is_bid, price_isk) in [
+                (9_710_001_i64, false, 5_100_000_i64),
+                (9_710_002_i64, true, 4_900_000_i64),
+            ] {
+                s.market_orders.insert(
+                    oid,
+                    MarketOrderRecord {
+                        order_id: oid,
+                        owner_id: char_id,
+                        station_id: JITA_STATION_ID,
+                        region_id: THE_FORGE_REGION_ID,
+                        type_id: PLEX_TYPE_ID,
+                        is_bid,
+                        price: IskCents::from_isk(price_isk),
+                        vol_entered: 10,
+                        vol_remaining: 10,
+                        min_volume: 1,
+                        is_npc: false,
+                        escrow: if is_bid { IskCents::from_isk(price_isk * 10) } else { IskCents(0) },
+                    },
+                );
+                save_market_order_meta(
+                    s,
+                    oid,
+                    MarketOrderMeta {
+                        range: -1,
+                        duration: 90,
+                        issue_unix: fixed_unix,
+                        order_state: None,
+                        account_key: None,
+                        final_vol_remaining: None,
+                        closed_unix: None,
+                    },
+                );
+            }
+        });
+        ctx.db
+            .acquire_online_lock(1, sess_id, Some(char_id), true, fixed_unix)
+            .unwrap();
+        let mut sess = jita_session(char_id, ctx.db.with_snapshot(|s| s.characters[&char_id].corporation_id));
+        sess.session_id = sess_id;
+        (ctx, sess)
+    };
+
+    let (ctx_none, mut sess_none) = setup_ctx(78_101);
+    let (ctx_wire, mut sess_wire) = setup_ctx(78_102);
+
+    let rep_none = ctx_none
+        .dispatch_rpc(&mut sess_none, "marketProxy", None, "GetPlexOrders", &[], &kw, None)
+        .await
+        .expect("GetPlexOrders caller_trace=None");
+    let rep_wire = ctx_wire
+        .dispatch_rpc(
+            &mut sess_wire,
+            "marketProxy",
+            None,
+            "GetPlexOrders",
+            &[],
+            &kw,
+            Some("machoNet:26000"),
+        )
+        .await
+        .expect("GetPlexOrders caller_trace=machoNet:26000");
+
+    assert_eq!(
+        rep_none, rep_wire,
+        "GetPlexOrders must emit identical V24 CachedMethodCallResult regardless of caller_trace"
+    );
+
+    let PyRep::Object { ref type_name, ref args } = rep_none else {
+        panic!("expected V24 CachedMethodCallResult object, got {rep_none:?}");
+    };
+    assert_eq!(type_name, eve_proto::marshal::V24_CACHED_METHOD_CALL_RESULT_CLASS);
+    let PyRep::Tuple(ref items) = **args else {
+        panic!("expected 3-tuple args in CachedMethodCallResult");
+    };
+    assert_eq!(items.len(), 3);
+    assert_eq!(
+        items[0].dict_get("versionCheck"),
+        Some(&PyRep::Tuple(vec![
+            PyRep::String("always".into()),
+            PyRep::None,
+            PyRep::None,
+        ]))
+    );
+    assert!(matches!(items[1], PyRep::SubStream(_)));
+
+    let PyRep::Tuple(books) = unwrap_envelope(&rep_none, false) else {
+        panic!("unwrapped GetPlexOrders must be 2-tuple");
+    };
+    assert_eq!(books.len(), 2);
+    assert_eq!(books[0].crowset_rows().expect("sell crowset").len(), 1);
+    assert_eq!(books[1].crowset_rows().expect("buy crowset").len(), 1);
+
+    let contracts = ClientContractRatchet::load_default_cached();
+    let outcome = validate_rpc_reply_for_call(
+        None,
+        &contracts.expectations,
+        "marketProxy",
+        "GetPlexOrders",
+        &[],
+        &rep_none,
+    );
+    assert!(
+        outcome.violations.is_empty(),
+        "GetPlexOrders contract violations: {:#?}",
+        outcome.violations
+    );
+    let order_book_shape = contracts.expectations["rpc"]["marketProxy.GetOrders"]["reply_shape"]
+        .as_object()
+        .expect("marketProxy.GetOrders reply_shape");
+    let book_violations =
+        validate_reply_shape(None, "marketProxy.GetPlexOrders", &rep_none, order_book_shape);
+    assert!(
+        book_violations.is_empty(),
+        "GetPlexOrders order-book shape violations: {book_violations:#?}"
+    );
 }
 
 #[cfg(test)]

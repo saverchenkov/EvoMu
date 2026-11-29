@@ -1280,7 +1280,7 @@ fn plex_history_aliases_transaction_fallback_and_sleeper_helper_edges() {
     let plex_orders = handle(&ctx, &mut sess, "marketProxy", "GetPlexOrders", &[], &kw)
         .unwrap()
         .unwrap();
-    let PyRep::Tuple(parts) = plex_orders else {
+    let PyRep::Tuple(parts) = eve_testkit::client_contract::unwrap_envelope(&plex_orders, false) else {
         panic!("GetPlexOrders must return (asks, bids) Tuple");
     };
     assert_eq!(parts.len(), 2);
@@ -1309,7 +1309,9 @@ fn plex_history_aliases_transaction_fallback_and_sleeper_helper_edges() {
     let plex_orders_after = handle(&ctx, &mut sess, "marketProxy", "GetPlexOrders", &[], &kw)
         .unwrap()
         .unwrap();
-    let PyRep::Tuple(parts_after) = plex_orders_after else {
+    let PyRep::Tuple(parts_after) =
+        eve_testkit::client_contract::unwrap_envelope(&plex_orders_after, false)
+    else {
         panic!("GetPlexOrders must return (asks, bids) Tuple");
     };
     assert_eq!(parts_after.len(), 2);

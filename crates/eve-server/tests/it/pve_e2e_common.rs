@@ -190,7 +190,8 @@ pub async fn create_player_pilot(ctx: &ServerContext, sess_id: u64, user: &str, 
 pub async fn fund_pilot_isk(ctx: &ServerContext, sess: &mut SessionState, packs: i64) {
     let packs = packs.max(20);
     rpc_ok(ctx, sess, "FastCheckoutService", "BuyOffer", &[PyRep::Integer(4), PyRep::Integer(packs)]).await;
-    let best_bid = match rpc_ok(ctx, sess, "marketProxy", "GetPlexOrders", &[]).await {
+    let plex_orders = rpc_ok(ctx, sess, "marketProxy", "GetPlexOrders", &[]).await;
+    let best_bid = match eve_testkit::client_contract::unwrap_envelope(&plex_orders, false) {
         PyRep::Tuple(parts) if parts.len() >= 2 => parts[1]
             .crowset_rows()
             .expect("PLEX bid rows")

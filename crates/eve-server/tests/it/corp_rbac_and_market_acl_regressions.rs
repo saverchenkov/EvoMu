@@ -530,7 +530,9 @@ async fn issue_553_market_acl_hides_denied_upwell_orders() {
 
     // Initially P2 is neutral and structure is public -> P2 sees both Fortizar and NPC Jita orders
     let count_get_orders = |rep: PyRep| -> Vec<i64> {
-        let PyRep::Tuple(mut parts) = rep else { panic!("expected Tuple: {rep:?}") };
+        let PyRep::Tuple(mut parts) = eve_testkit::client_contract::unwrap_envelope(&rep, false) else {
+            panic!("expected Tuple: {rep:?}")
+        };
         let sells = parts.remove(0);
         let mut ids: Vec<i64> = sells
             .crowset_rows()
