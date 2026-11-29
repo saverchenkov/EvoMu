@@ -936,7 +936,7 @@ async fn test_trade_and_contact_blocklist() {
     });
 
     // 1. InitiateTrade
-    let init_bid = rpc(
+    let init_rep = rpc(
         &ctx,
         &mut s1,
         "trademgr",
@@ -944,9 +944,9 @@ async fn test_trade_and_contact_blocklist() {
         &[PyRep::Integer(P2)],
     )
     .await
-    .expect("InitiateTrade")
-    .as_i64()
-    .expect("bound trade ID from InitiateTrade");
+    .expect("InitiateTrade");
+    let init_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&init_rep)
+        .expect("bound trade ID from InitiateTrade") as i64;
     let list_rep = rpc(
         &ctx,
         &mut s1,

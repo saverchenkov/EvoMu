@@ -509,7 +509,11 @@ async fn test_rpc_auth_cache_char_settings_and_login_services() {
     assert_eq!(rpc(&ctx, &mut s1, "localizationServer", "GetAllTextChanges", &[]).await, PyRep::None);
     assert!(rpc(&ctx, &mut s1, "pingService", "Ping", &[]).await.as_i64().unwrap() > 0);
     assert_eq!(rpc(&ctx, &mut s1, "populationCap", "GetCharacterLoadSlot", &[PyRep::Integer(C1)]).await, PyRep::Dict(vec![(PyRep::Integer(JITA as i64), PyRep::None)]));
-    assert!(rpc(&ctx, &mut s1, "skillMgr2", "GetMySkillHandler", &[]).await.as_i64().unwrap() > 0);
+    let skill_handler = rpc(&ctx, &mut s1, "skillMgr2", "GetMySkillHandler", &[]).await;
+    assert!(
+        eve_testkit::client_harness::extract_bound_id_from_wire_rep(&skill_handler)
+            .is_some_and(|id| id > 0)
+    );
 
     let nes0 = rpc(&ctx, &mut s1, "nes_intro", "get_nes_intro_state", &[]).await;
     assert_eq!(nes0, PyRep::Bool(false));

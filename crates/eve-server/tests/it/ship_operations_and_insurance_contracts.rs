@@ -997,10 +997,21 @@ async fn test_r2_track5_economy_market_and_trading() {
         .acquire_online_lock(char_b_uid, 8952, Some(char_b), false, ctx.now_unix())
         .unwrap();
     let init_res = ctx.dispatch_rpc(&mut sess, "trademgr", None, "InitiateTrade", &[PyRep::Integer(char_b)], &kw, None).await.unwrap();
-    let trade_id = match init_res {
-        PyRep::KeyVal(kv) => kv.get("tradeContainerID").or_else(|| kv.get("tradeID")).and_then(|v| v.as_i64()).unwrap_or(0),
-        PyRep::Integer(bid) => ctx.dispatch_rpc(&mut sess, "trademgr", None, "List", &[PyRep::Integer(bid)], &kw, None).await.unwrap().dict_get("tradeContainerID").and_then(|v| v.as_i64()).unwrap_or(0),
-        _ => 0,
+    let trade_id = if let Some(tid) = init_res
+        .dict_get("tradeContainerID")
+        .or_else(|| init_res.dict_get("tradeID"))
+        .and_then(|v| v.as_i64())
+    {
+        tid
+    } else if let Some(bid) = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&init_res) {
+        ctx.dispatch_rpc(&mut sess, "trademgr", None, "List", &[PyRep::Integer(bid as i64)], &kw, None)
+            .await
+            .unwrap()
+            .dict_get("tradeContainerID")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+    } else {
+        0
     };
     ctx.db.with_mut_snapshot(|s| {
         if let Some(cb) = s.characters.get_mut(&char_b) {

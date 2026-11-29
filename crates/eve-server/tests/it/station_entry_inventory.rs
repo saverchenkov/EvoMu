@@ -29,7 +29,8 @@ fn listed_item_ids(rep: &PyRep) -> Vec<i64> {
 }
 
 fn bound_id_of(rep: &PyRep) -> u64 {
-    rep.as_i64().expect("bridge callers get the bound ID as an integer") as u64
+    eve_testkit::client_harness::extract_bound_id_from_wire_rep(rep)
+        .unwrap_or_else(|| panic!("expected bound ID, got {rep:?}"))
 }
 
 #[tokio::test]

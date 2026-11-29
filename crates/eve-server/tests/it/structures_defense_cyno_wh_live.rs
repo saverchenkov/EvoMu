@@ -100,8 +100,8 @@ async fn setup_corp_pilot_in_space(
     )
     .await
     .expect("MachoBindObject");
-    let PyRep::Tuple(parts) = bind else { panic!("expected tuple") };
-    let beyonce = parts[0].as_i64().expect("beyonce") as u64;
+    let beyonce = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bind)
+        .expect("beyonce");
     ctx.advance_secs(31);
     let _ = sess.drain_notifications();
     let _ = ctx.drain_notifications_for_char(char_id);
@@ -301,8 +301,8 @@ async fn test_structures_board_structure_control_and_eject_live() {
     )
     .await
     .expect("rebind beyonce after Undock");
-    let PyRep::Tuple(rebind_parts) = rebind else { panic!("expected tuple") };
-    let new_beyonce = rebind_parts[0].as_i64().expect("new beyonce") as u64;
+    let new_beyonce = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&rebind)
+        .expect("new beyonce");
     ctx.dispatch_rpc(
         &mut p1.sess,
         "beyonce",

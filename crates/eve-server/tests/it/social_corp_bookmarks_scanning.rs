@@ -130,8 +130,7 @@ async fn test_so5_scanning_dscan_probes_and_acceleration_gates() {
 
     // Bind scanMgr via real V24 scanMgr.GetSystemScanMgr
     let scan_mgr_rep = ctx.dispatch_rpc(&mut sess, "scanMgr", None, "GetSystemScanMgr", &[], &kw, None).await.expect("GetSystemScanMgr");
-    let PyRep::KeyVal(sm_kv) = &scan_mgr_rep else { panic!("Expected KeyVal from GetSystemScanMgr") };
-    let scan_bound_id = sm_kv["boundID"].as_i64().unwrap() as u64;
+    let scan_bound_id = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_mgr_rep).expect("bound scanMgr id");
 
     // 1. D-Scan via real V24 scanMgr.ConeScan(scanangle, scanRange, x, y, z)
     let dscan_360 = ctx
@@ -1068,8 +1067,7 @@ async fn test_so4_bookmarks_folders_shared_folders_and_scan_bookmarks() {
 
     // 5. Scan Bookmark: resolve a cosmic signature to 100% via V24 scanMgr.RequestScans and save via BookmarkScanResult
     let scan_mgr_rep = ctx.dispatch_rpc(&mut sess1, "scanMgr", None, "GetSystemScanMgr", &[], &kw, None).await.expect("GetSystemScanMgr");
-    let PyRep::KeyVal(sm_kv) = &scan_mgr_rep else { panic!() };
-    let scan_bound_id = sm_kv["boundID"].as_i64().unwrap() as u64;
+    let scan_bound_id = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_mgr_rep).expect("bound scanMgr id");
 
     let (wh_sig_id, wh_pos) = ctx.db.with_snapshot(|snap| {
         let sig = snap.cosmic_signatures[&30_000_142].first().unwrap();

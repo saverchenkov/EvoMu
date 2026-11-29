@@ -80,8 +80,8 @@ async fn undock_to_system(ctx: &ServerContext, sess: &mut SessionState, char_id:
     let bind = rpc(ctx, sess, "beyonce", "MachoBindObject", &[PyRep::Integer(i64::from(sys_id)), PyRep::None])
         .await
         .expect("MachoBindObject");
-    let PyRep::Tuple(parts) = bind else { panic!("expected bind tuple") };
-    let beyonce = parts[0].as_i64().expect("beyonce oid") as u64;
+    let beyonce = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bind)
+        .expect("beyonce oid");
     ctx.advance_secs(31);
     let _ = sess.drain_notifications();
     let _ = ctx.drain_notifications_for_char(char_id);

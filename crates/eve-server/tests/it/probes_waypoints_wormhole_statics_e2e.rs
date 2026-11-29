@@ -243,10 +243,10 @@ async fn parity_shard_5_probe_scanning_events_and_sqlite_reload() {
     let scan_bound = rpc(&ctx, &mut sess, "scanMgr", "GetSystemScanMgr", &[])
         .await
         .expect("GetSystemScanMgr");
-    let scan_oid = scan_bound
-        .dict_get("boundID")
-        .and_then(|v| v.as_i64())
-        .map(|v| v as u64);
+    let scan_oid = Some(
+        eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_bound)
+            .expect("bound scanMgr id"),
+    );
 
     let (sigs, _) = ensure_system_signatures_and_anomalies(&ctx, JITA_SYSTEM).await;
     let target_pos = sigs
