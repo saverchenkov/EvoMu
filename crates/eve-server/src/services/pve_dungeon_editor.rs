@@ -500,7 +500,7 @@ async fn sync_editor_room_balls(
     sys_id: SolarSystemId,
     old_balls: &[i64],
     room: &DungeonEditorRoom,
-) -> Result<Vec<i64>, BridgeRpcError> {
+) -> Result<(crate::system_actor::SystemHandle, Vec<i64>), BridgeRpcError> {
     let handle = wake_editor_system(ctx, sys_id).await?;
     for &bid in old_balls {
         handle.try_remove_ball(bid);
@@ -516,7 +516,7 @@ async fn sync_editor_room_balls(
         let _ = handle.spawn_ball(ball).await;
         spawned.push(obj.object_id);
     }
-    Ok(spawned)
+    Ok((handle, spawned))
 }
 
 fn kw_or_arg_i64(args: &[PyRep], kwargs: &HashMap<String, PyRep>, idx: usize, keys: &[&str]) -> Option<i64> {
@@ -627,10 +627,9 @@ pub async fn handle_gm_dungeon_editor_op(
                     .map(|e| e.spawned_ball_ids.clone())
                     .unwrap_or_default()
             });
-            let spawned = sync_editor_room_balls(ctx, sys_id, &old_balls, &room).await?;
+            let (handle, spawned) = sync_editor_room_balls(ctx, sys_id, &old_balls, &room).await?;
             if let Some(ship_id) = session.ship_id {
                 let first_z = room.objects.first().map(|o| o.z).unwrap_or(0.0);
-                let handle = wake_editor_system(ctx, sys_id).await?;
                 let _ = handle
                     .set_ball_position(ship_id, DVec3::new(0.0, 0.0, first_z - 2_500.0))
                     .await;
@@ -687,7 +686,7 @@ pub async fn handle_gm_dungeon_editor_op(
                     .map(|e| e.spawned_ball_ids.clone())
                     .unwrap_or_default()
             });
-            let spawned = sync_editor_room_balls(ctx, sys_id, &old_balls, &room).await?;
+            let (_, spawned) = sync_editor_room_balls(ctx, sys_id, &old_balls, &room).await?;
             let _ = materialize_dungeon_rooms_in_store(ctx, dungeon_id);
             let room_pos = room
                 .objects
@@ -947,17 +946,19 @@ pub async fn handle_gm_dungeon_editor_op(
             })?;
 
             if let Some(sys_id) = active_sys {
-                let handle = match pre_handle {
-                    Some(h) if pre_active_sys == Some(sys_id) => h,
-                    _ => wake_editor_system(ctx, sys_id).await?,
+                let handle_opt = match pre_handle {
+                    Some(h) if pre_active_sys == Some(sys_id) => Some(h),
+                    _ => ctx.systems.get_handle(sys_id),
                 };
-                let mut ball = crate::services::pve_special_sites::make_site_npc_ball(
-                    new_obj.object_id,
-                    new_obj.type_id,
-                    DVec3::new(new_obj.x, new_obj.y, new_obj.z),
-                );
-                ball.radius = new_obj.radius.max(50.0);
-                let _ = handle.spawn_ball(ball).await;
+                if let Some(handle) = handle_opt {
+                    let mut ball = crate::services::pve_special_sites::make_site_npc_ball(
+                        new_obj.object_id,
+                        new_obj.type_id,
+                        DVec3::new(new_obj.x, new_obj.y, new_obj.z),
+                    );
+                    ball.radius = new_obj.radius.max(50.0);
+                    let _ = handle.spawn_ball(ball).await;
+                }
             }
             Ok(room_object_to_pyrep(ctx, dungeon_id, &new_obj))
         }
@@ -987,13 +988,15 @@ pub async fn handle_gm_dungeon_editor_op(
                     obj.z = z;
                 })?;
             if let Some(sys_id) = active_sys {
-                let handle = match pre_handle {
-                    Some(h) if pre_active_sys == Some(sys_id) => h,
-                    _ => wake_editor_system(ctx, sys_id).await?,
+                let handle_opt = match pre_handle {
+                    Some(h) if pre_active_sys == Some(sys_id) => Some(h),
+                    _ => ctx.systems.get_handle(sys_id),
                 };
-                let _ = handle
-                    .set_ball_position(object_id, DVec3::new(x, y, z))
-                    .await;
+                if let Some(handle) = handle_opt {
+                    let _ = handle
+                        .set_ball_position(object_id, DVec3::new(x, y, z))
+                        .await;
+                }
             }
             Ok(room_object_to_pyrep(ctx, did, &updated))
         }
@@ -1044,18 +1047,20 @@ pub async fn handle_gm_dungeon_editor_op(
                     obj.radius = radius;
                 })?;
             if let Some(sys_id) = active_sys {
-                let handle = match pre_handle {
-                    Some(h) if pre_active_sys == Some(sys_id) => h,
-                    _ => wake_editor_system(ctx, sys_id).await?,
+                let handle_opt = match pre_handle {
+                    Some(h) if pre_active_sys == Some(sys_id) => Some(h),
+                    _ => ctx.systems.get_handle(sys_id),
                 };
-                handle.try_remove_ball(object_id);
-                let mut ball = crate::services::pve_special_sites::make_site_npc_ball(
-                    updated.object_id,
-                    updated.type_id,
-                    DVec3::new(updated.x, updated.y, updated.z),
-                );
-                ball.radius = updated.radius.max(50.0);
-                let _ = handle.spawn_ball(ball).await;
+                if let Some(handle) = handle_opt {
+                    handle.try_remove_ball(object_id);
+                    let mut ball = crate::services::pve_special_sites::make_site_npc_ball(
+                        updated.object_id,
+                        updated.type_id,
+                        DVec3::new(updated.x, updated.y, updated.z),
+                    );
+                    ball.radius = updated.radius.max(50.0);
+                    let _ = handle.spawn_ball(ball).await;
+                }
             }
             Ok(room_object_to_pyrep(ctx, did, &updated))
         }

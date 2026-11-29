@@ -467,6 +467,52 @@ pub(super) fn reconstruct_persisted_warp_kinematics(
     )
 }
 
+fn sde_slim_meta_for_ball(sde: &SdeRegistry, ball: &Ball) -> SlimItemMeta {
+    let (group_id, category_id, name) = sde
+        .types
+        .get(&ball.type_id)
+        .map(|t| {
+            (
+                t.group_id,
+                t.category_id,
+                (!t.name.is_empty()).then(|| t.name.clone()),
+            )
+        })
+        .unwrap_or_else(|| {
+            let fallback = eve_destiny::wire::resolve_slim_item_meta(None, ball);
+            (fallback.group_id, fallback.category_id, None)
+        });
+    SlimItemMeta {
+        group_id,
+        category_id,
+        owner_id: 1,
+        char_id: None,
+        corp_id: -1,
+        alliance_id: -1,
+        security_status: 0.0,
+        is_cloaked: false,
+        name,
+        ..Default::default()
+    }
+}
+
+fn insert_activation_combat_balls(
+    ballpark: &mut Ballpark,
+    sde: &SdeRegistry,
+    balls: Vec<(Ball, CombatState)>,
+) {
+    for (ball, cs) in balls {
+        if ballpark.balls.contains_key(&ball.id) {
+            continue;
+        }
+        let bid = ball.id;
+        let meta = sde_slim_meta_for_ball(sde, &ball);
+        ballpark.set_ball_slim_meta(bid, meta);
+        ballpark.add_ball(ball);
+        ballpark.combat_states.insert(bid, cs);
+    }
+}
+
 /// Re-materializes persisted in-space objects into `ballpark` when `SystemRegistry::get_or_spawn(solar_system_id)`
 /// initializes a solar system actor (`feat:lifecycle.world-restart-space-objects`, `feat:lifecycle.wreck-restart`,
 /// `feat:lifecycle.structure-restart`, `feat:lifecycle.mobile_warp_disruptor-lifecycle`,
@@ -1028,6 +1074,37 @@ pub(crate) fn populate_persisted_space_objects_with_warps(
                 .combat_states
                 .insert(p.probe_id, default_combat_state_for_type(sde, p.probe_type_id));
         }
+
+        // 5. Persisted PvE Expedition wave NPCs, Incursion sites/Mothership, and FOB raiders / Observatories (#1542)
+        let exp_balls = crate::services::pve_expeditions::collect_activation_expedition_balls(
+            snap,
+            sde,
+            solar_system_id,
+            now_unix,
+        );
+        insert_activation_combat_balls(ballpark, sde, exp_balls);
+
+        let inc_balls = crate::services::pve_incursion_sites::collect_activation_incursion_balls(
+            snap,
+            sde,
+            solar_system_id,
+        );
+        insert_activation_combat_balls(ballpark, sde, inc_balls);
+
+        let (fob_obs_static, fob_obs_combat) =
+            crate::services::pve_fob_observatory::collect_activation_fob_and_observatory_balls(
+                snap,
+                sde,
+                solar_system_id,
+            );
+        for static_ball in fob_obs_static {
+            if ballpark.balls.contains_key(&static_ball.id) {
+                continue;
+            }
+            let meta = sde_slim_meta_for_ball(sde, &static_ball);
+            ballpark.add_static_ball_with_meta(static_ball, meta);
+        }
+        insert_activation_combat_balls(ballpark, sde, fob_obs_combat);
     });
 
     if !expired_item_ids.is_empty() || !expired_disconnected_chars.is_empty() {

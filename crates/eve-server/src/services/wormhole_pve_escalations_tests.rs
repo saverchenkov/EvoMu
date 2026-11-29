@@ -271,6 +271,7 @@ async fn wormhole_escalations_cold_system_stays_cold_and_leaves_db_unmutated() {
                     site_category: "Gas".into(),
                     wormhole_class: Some(5),
                     position: [200_000.0, 0.0, 0.0],
+                    is_shattered_resource_site: true,
                     delayed_wave_triggered: false,
                     ..Default::default()
                 },
