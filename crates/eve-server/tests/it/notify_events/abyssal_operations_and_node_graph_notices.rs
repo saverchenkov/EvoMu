@@ -521,7 +521,7 @@ async fn test_parity_notifies_dungeons_cloak_and_space() {
         &ctx,
         PILOT_A,
         SYS_JITA,
-        2001,
+        8603,
         "Deadspace",
         [120_000_000.0, 0.0, 80_000_000.0],
         true,
@@ -539,7 +539,14 @@ async fn test_parity_notifies_dungeons_cloak_and_space() {
         .await
         .expect("ActivateAccelerationGate");
     let pr_n = drain_all(&ctx, &mut sess, PILOT_A);
-    assert_eq!(find_notif(&pr_n, "OnProgressionRoomJoined").len(), 5);
+    let joined_args = find_notif(&pr_n, "OnProgressionRoomJoined");
+    assert_eq!(joined_args.len(), 5);
+    assert_eq!(joined_args[0], PyRep::Integer(8603));
+    assert_eq!(joined_args[1], PyRep::Integer(100));
+    assert!(
+        eve_server::services::notify_emitters_space_dungeons::V24_PROGRESSION_OBJECTIVE_IDS
+            .contains(&100)
+    );
 }
 
 }

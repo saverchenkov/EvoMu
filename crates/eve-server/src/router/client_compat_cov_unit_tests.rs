@@ -524,29 +524,6 @@ fn normalize_on_godma_ship_effect_ensures_non_zero_filetime_and_seven_tuple_env(
     );
     assert_eq!(str_eff[1], PyRep::Integer(67));
     assert!(matches!(&str_eff[5], PyRep::Tuple(t) if t.get(6) == Some(&PyRep::Integer(67))));
-
-    let sfx = normalize_macho_notification(
-        "OnSpecialFX",
-        vec![
-            PyRep::Integer(200_164_799),
-            PyRep::Integer(200_165_898),
-            PyRep::Integer(483),
-            PyRep::Integer(200_185_369),
-            PyRep::None,
-            PyRep::String("effects.Laser".into()),
-            PyRep::Bool(false),
-            PyRep::Integer(1),
-            PyRep::Integer(1),
-            PyRep::Real(60_000.0),
-            PyRep::Integer(1000),
-            PyRep::Integer(valid_ft),
-            PyRep::Real(0.0),
-            PyRep::None,
-        ],
-    );
-    assert_eq!(sfx.len(), 14);
-    assert_eq!(sfx[5], PyRep::String("effects.Laser".into()));
-    assert_eq!(sfx[11], PyRep::Integer(valid_ft));
 }
 
 #[test]

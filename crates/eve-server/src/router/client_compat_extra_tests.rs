@@ -43,31 +43,9 @@ fn destiny_and_notification_normalizers_and_suppression_branches() {
         "OnTradeInitiate",
         &[PyRep::Integer(1), PyRep::String("ok".into())]
     ));
-    assert!(should_suppress_macho_notification(
-        "OnProgressionRoomJoined",
-        &[PyRep::Integer(1), PyRep::Integer(1_000_005)]
-    ));
-    assert!(!should_suppress_macho_notification(
-        "OnProgressionRoomJoined",
-        &[PyRep::Integer(1), PyRep::Integer(5)]
-    ));
     assert!(!should_suppress_macho_notification("OnAccountChange", &[]));
 
     // normalize_macho_notification arms
-    // OnSpecialFX
-    let sfx_list = normalize_macho_notification("OnSpecialFX", vec![PyRep::List(vec![PyRep::Integer(1)])]);
-    assert_eq!(sfx_list.len(), 14);
-    assert_eq!(sfx_list[0], PyRep::Integer(1));
-    assert_eq!(sfx_list[5], PyRep::String("effects.Laser".into()));
-    assert_eq!(sfx_list[6], PyRep::Bool(false));
-    assert!(matches!(sfx_list[11], PyRep::Integer(ft) if ft > 0));
-    let sfx_flat = normalize_macho_notification("OnSpecialFX", vec![PyRep::Integer(1), PyRep::String("fx".into())]);
-    assert_eq!(sfx_flat.len(), 14);
-    assert_eq!(sfx_flat[0], PyRep::Integer(1));
-    assert_eq!(sfx_flat[1], PyRep::String("fx".into()));
-    assert_eq!(sfx_flat[5], PyRep::String("effects.Laser".into()));
-    assert!(matches!(sfx_flat[11], PyRep::Integer(ft) if ft > 0));
-
     // OnGodmaShipEffect empty + 10-arg with short env tuple
     assert!(normalize_macho_notification("OnGodmaShipEffect", vec![]).is_empty());
     let godma_short_false = normalize_macho_notification(
@@ -306,28 +284,6 @@ fn wave2_wave4_normalizer_and_effect_id_helper_edges() {
     assert_eq!(ensure_i4_val(PyRep::Integer(i64::MIN)), PyRep::Integer(i64::from(i32::MIN)));
     assert_eq!(ensure_i4_val(PyRep::None), PyRep::None);
     assert_eq!(ensure_i4_val(PyRep::String("bad".into())), PyRep::Integer(0));
-
-    // 4. normalize_on_special_fx: empty, 1-arg List([Tuple]), 1-arg Tuple, 1-arg scalar + padding slots 5..13
-    assert!(normalize_on_special_fx(Vec::new()).is_empty());
-    for raw_one in [
-        PyRep::List(vec![PyRep::Tuple(vec![PyRep::Integer(55)])]),
-        PyRep::Tuple(vec![PyRep::Integer(55)]),
-        PyRep::Integer(55),
-    ] {
-        let padded = normalize_on_special_fx(vec![raw_one]);
-        assert_eq!(padded.len(), 14);
-        assert_eq!(padded[0], PyRep::Integer(55));
-        assert_eq!(padded[4], PyRep::None);
-        assert_eq!(padded[5], PyRep::String("effects.Laser".into()));
-        assert_eq!(padded[6], PyRep::Bool(false));
-        assert_eq!(padded[7], PyRep::Integer(1));
-        assert_eq!(padded[8], PyRep::Integer(1));
-        assert_eq!(padded[9], PyRep::Real(-1.0));
-        assert_eq!(padded[10], PyRep::Integer(0));
-        assert!(padded[11].as_i64().is_some_and(|v| v > i32::MAX as i64));
-        assert_eq!(padded[12], PyRep::Real(0.0));
-        assert_eq!(padded[13], PyRep::None);
-    }
 
     // 6. normalize_agent_do_action_rep: passthroughs, state/missionState branches, integer dialogue entry
     let tuple2 = PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Integer(2)]);
@@ -1838,6 +1794,97 @@ async fn arch_933_t7b_canonical_emitters_shape_checked_and_compat_noop() {
     notifs.extend(make_a);
     notifs.extend(make_b);
 
+    // 6. OnSpecialFX (notify_module_special_fx_started)
+    let sfx_scene = crate::outbound_scene_scope::BallparkScene::try_solar_system(sys_id)
+        .expect("non-zero solar system scene");
+    ctx.notify_module_special_fx_started(
+        sfx_scene,
+        char_a,
+        933_700_010,
+        933_700_011,
+        450,
+        Some("targetAttack"),
+        Some(933_700_012),
+        1000,
+        4_000.0,
+        None,
+    );
+    let sfx_notifs = ctx.drain_notifications_for_char(char_a);
+    let sfx_msg = sfx_notifs
+        .iter()
+        .find(|n| n.event == "OnSpecialFX")
+        .expect("notify_module_special_fx_started must emit OnSpecialFX");
+    assert_eq!(sfx_msg.args.len(), 14);
+    assert_eq!(sfx_msg.args[0], PyRep::Integer(933_700_010));
+    assert_eq!(sfx_msg.args[1], PyRep::Integer(933_700_011));
+    assert_eq!(sfx_msg.args[2], PyRep::Integer(450));
+    assert_eq!(sfx_msg.args[3], PyRep::Integer(933_700_012));
+    assert_eq!(sfx_msg.args[5], PyRep::String("effects.Laser".into()));
+    assert_eq!(sfx_msg.args[6], PyRep::Bool(true));
+    assert_eq!(sfx_msg.args[9], PyRep::Real(4_000.0));
+    assert!(sfx_msg.args[11]
+        .as_i64()
+        .is_some_and(|ft| ft > i64::from(i32::MAX)));
+    notifs.extend(sfx_notifs);
+
+    // 7. OnProgressionRoomJoined (V24 progression dungeon 8603 vs non-progression dungeon 10_001)
+    use crate::services::notify_emitters_space_dungeons::{
+        emit_dungeon_progression_notifications, V24_PROGRESSION_DUNGEON_ID,
+        V24_PROGRESSION_OBJECTIVE_IDS,
+    };
+    emit_dungeon_progression_notifications(
+        &ctx,
+        char_a,
+        sys_id,
+        "Deadspace",
+        "Observatory Flashpoint",
+        V24_PROGRESSION_DUNGEON_ID,
+        933_700_020,
+        27_151,
+        [0.0, 0.0, 0.0],
+        1,
+        3,
+        false,
+        1_335_000_000_000_000_00,
+    );
+    let prog_notifs = ctx.drain_notifications_for_char(char_a);
+    let prog_joined = prog_notifs
+        .iter()
+        .find(|n| n.event == "OnProgressionRoomJoined")
+        .expect("V24 progression dungeon 8603 must emit OnProgressionRoomJoined");
+    assert_eq!(prog_joined.args.len(), 5);
+    assert_eq!(prog_joined.args[0], PyRep::Integer(V24_PROGRESSION_DUNGEON_ID));
+    assert_eq!(prog_joined.args[1], PyRep::Integer(100));
+    assert!(V24_PROGRESSION_OBJECTIVE_IDS.contains(&100));
+    assert_eq!(prog_joined.args[4], PyRep::Integer(27_151));
+    notifs.extend(prog_notifs);
+
+    emit_dungeon_progression_notifications(
+        &ctx,
+        char_a,
+        sys_id,
+        "Expedition",
+        "DedSite",
+        10_001,
+        933_700_021,
+        1_000_101,
+        [0.0, 0.0, 0.0],
+        1,
+        2,
+        false,
+        1_335_000_000_000_000_00,
+    );
+    let non_prog_notifs = ctx.drain_notifications_for_char(char_a);
+    assert!(
+        !non_prog_notifs
+            .iter()
+            .any(|n| n.event == "OnProgressionRoomJoined"),
+        "non-progression dungeon 10_001 must not emit synthetic OnProgressionRoomJoined"
+    );
+    assert!(non_prog_notifs
+        .iter()
+        .any(|n| n.event == "OnEnteringDungeonRoom"));
+
     let registry = all_registered_notifications();
     let target_events = [
         "OnChannelJoined",
@@ -1845,6 +1892,8 @@ async fn arch_933_t7b_canonical_emitters_shape_checked_and_compat_noop() {
         "OnOrganizationContactsUpdated",
         "OnTradeOffer",
         "OnTradeMoneyOffer",
+        "OnSpecialFX",
+        "OnProgressionRoomJoined",
     ];
     for ev in target_events {
         let entry = registry
