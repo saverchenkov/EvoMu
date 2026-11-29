@@ -4592,6 +4592,12 @@ async fn update_state_request_off_system_ship_keeps_cold_and_spoofed_skips_rebas
         ch_warm.active_ship_id = ship_warm;
         snap.characters.insert(char_warm, ch_warm);
     });
+    ctx.db
+        .acquire_online_lock(char_cold as u64, 721, Some(char_cold), true, ctx.now_unix())
+        .unwrap();
+    ctx.db
+        .acquire_online_lock(char_warm as u64, 722, Some(char_warm), true, ctx.now_unix())
+        .unwrap();
     {
         let mut cn = ctx
             .systems
@@ -4651,6 +4657,14 @@ async fn update_state_request_off_system_ship_keeps_cold_and_spoofed_skips_rebas
             .any(|n| n.event == "DoSimClockRebase"),
         "spoofed docked UpdateStateRequest on warm system must not emit DoSimClockRebase"
     );
+    assert!(
+        !ctx.systems
+            .cluster_nodes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .char_rebased_system_gen
+            .contains_key(&char_warm)
+    );
 
     // 3. DB in-space pilot with missing ship item leaves cold system cold and skips DoSimClockRebase.
     ctx.db.with_mut_snapshot(|snap| {
@@ -4669,6 +4683,14 @@ async fn update_state_request_off_system_ship_keeps_cold_and_spoofed_skips_rebas
             .iter()
             .any(|n| n.event == "DoSimClockRebase"),
         "missing ship item must not wake cold system or emit DoSimClockRebase"
+    );
+    assert!(
+        !ctx.systems
+            .cluster_nodes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .char_rebased_system_gen
+            .contains_key(&char_cold)
     );
 
     // 4. DB in-space pilot with off-system ship item leaves cold system cold and skips DoSimClockRebase.
@@ -4698,6 +4720,14 @@ async fn update_state_request_off_system_ship_keeps_cold_and_spoofed_skips_rebas
             .any(|n| n.event == "DoSimClockRebase"),
         "off-system ship item must not wake cold system or emit DoSimClockRebase"
     );
+    assert!(
+        !ctx.systems
+            .cluster_nodes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .char_rebased_system_gen
+            .contains_key(&char_cold)
+    );
 
     // 5. Moving ship item into sys_cold wakes, spawns ball, and emits DoSimClockRebase post-wake.
     ctx.db.with_mut_snapshot(|snap| {
@@ -4719,5 +4749,13 @@ async fn update_state_request_off_system_ship_keeps_cold_and_spoofed_skips_rebas
             .iter()
             .any(|n| n.event == "DoSimClockRebase"),
         "valid cold-system in-space login into dilated system must emit DoSimClockRebase after wake & ball spawn"
+    );
+    assert!(
+        ctx.systems
+            .cluster_nodes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .char_rebased_system_gen
+            .contains_key(&char_cold)
     );
 }
