@@ -678,6 +678,9 @@ pub async fn step_empire_navy_patrols(
     ctx: &ServerContext,
     solar_system_id: SolarSystemId,
 ) -> Vec<i64> {
+    if ctx.systems.get_handle(solar_system_id).is_none() {
+        return Vec::new();
+    }
     if is_concord_suppressed_in_system(ctx, solar_system_id)
         || is_faction_police_suppressed(ctx, solar_system_id)
     {
@@ -715,11 +718,13 @@ pub async fn step_empire_navy_patrols(
     });
     let mut built = Vec::with_capacity(plan.specs.len());
     let ids = execute_navy_patrol_plan_with_start_id(ctx, plan, start_ball_id, &mut built).await;
-    with_mut_combat_runtime(ctx, |rt| {
-        for (ball_id, entity) in built {
-            rt.npc_entities.insert(ball_id, entity);
-        }
-    });
+    if !built.is_empty() {
+        with_mut_combat_runtime(ctx, |rt| {
+            for (ball_id, entity) in built {
+                rt.npc_entities.insert(ball_id, entity);
+            }
+        });
+    }
     ids
 }
 

@@ -286,6 +286,10 @@ async fn handle_bridge_client_handles_errors_notifications_ticks_and_kick() -> R
     write_bounded_frame(&mut cli3, &serde_json::to_vec(&sel_req)?).await?;
     let _sel_rsp = read_bounded_frame(&mut cli3).await?.expect("sel rsp");
     let _sel_sc = read_bounded_frame(&mut cli3).await?.expect("sel OnSessionChanged");
+    assert!(
+        ctx3.systems.get_handle(30_000_142).is_none(),
+        "bridge TCP connect + login + docked SelectCharacterID must leave Jita cold"
+    );
 
     // Send notification for wrong char (ignored) and target char (90_000_001, delivered)
     let (pkt_ign, marsh_ign) = ServerContext::build_macho_notification_packet(

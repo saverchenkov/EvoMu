@@ -72,6 +72,8 @@ async fn apply_damage_to_fighter_squadron_accumulates_fractional_damage_and_resp
         apply_damage_to_fighter_squadron(&ctx, sys_id, 999_999_999, DamageVector::new(500.0, 0.0, 0.0, 0.0)).await;
     assert_eq!((lost0, rem0, wiped0), (0, 0, false));
 
+    let _ = ctx.systems.wake_for_gm_command_async(sys_id, "test_setup").await;
+
     // 2. Type 990_001 (unit_hp = 500.0): fractional accumulation across two hits
     let ball1 = 430_001i64;
     let item1 = 530_001i64;

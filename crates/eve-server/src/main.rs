@@ -113,8 +113,6 @@ async fn run_server(boot_start: std::time::Instant) -> Result<()> {
         });
     }
 
-    // Pre-spawn Jita (30000142) solar system actor inside the ServerContext registry
-    let _jita = ctx.systems.get_or_spawn(30000142);
     eve_server::lifecycle::set_open_sessions(ctx.db.online_session_count() as usize);
     eve_server::lifecycle::set_pending_wal_records(0);
     eve_server::ops_telemetry::log_startup_presence_summary(
@@ -828,7 +826,7 @@ async fn handle_bridge_client(stream: TcpStream, ctx: Arc<ServerContext>) -> Res
     let mut session = SessionState::new(session_id);
     session.address = peer_addr;
     session.live_notify_listener = true;
-    let mut sys_rx = ctx.systems.get_or_spawn(30000142).subscribe();
+    let mut sys_rx: Option<tokio::sync::broadcast::Receiver<eve_server::system_actor::TickBroadcast>> = None;
     let mut notify_rx = ctx.notify_tx.subscribe();
     let mut held_bridge_notifs = std::collections::VecDeque::new();
 
@@ -904,11 +902,21 @@ async fn handle_bridge_client(stream: TcpStream, ctx: Arc<ServerContext>) -> Res
                             ),
                         )
                         .await;
-                        if session.solar_system_id != prev_session.solar_system_id {
+                        let wants_live_sys_rx = session.character_id.is_some()
+                            && session.station_id.is_none()
+                            && session.solar_system_id.is_some();
+                        if !wants_live_sys_rx {
+                            sys_rx = None;
+                        } else if session.solar_system_id != prev_session.solar_system_id
+                            || sys_rx.is_none()
+                        {
                             if let Some(new_sys) = session.solar_system_id {
-                                let handle = ctx.systems.get_or_spawn(new_sys);
-                                info!(solar_system_id = handle.solar_system_id, "Subscribed session to solar system broadcast");
-                                sys_rx = handle.subscribe();
+                                if let Some(handle) = ctx.systems.get_handle(new_sys) {
+                                    info!(solar_system_id = handle.solar_system_id, "Subscribed session to solar system broadcast");
+                                    sys_rx = Some(handle.subscribe());
+                                } else {
+                                    sys_rx = None;
+                                }
                             }
                         }
                         let response = BridgeEnvelope::RpcResponse { req_id, result };
@@ -975,34 +983,63 @@ async fn handle_bridge_client(stream: TcpStream, ctx: Arc<ServerContext>) -> Res
                                 session.solar_system_id.or(prev_session.solar_system_id),
                                 session.ship_id.or(prev_session.ship_id),
                             ) {
-                                let handle = ctx.systems.get_or_spawn(sys_id);
-                                if let Ok((mut tick, mut events, mut pyrep, watermark_seq)) =
-                                    handle.drain_observer_updates_with_seq(ship_id).await
-                                {
-                                    let (pre_ticks, mut post_ticks, post_loss) =
-                                        partition_bridge_sys_rx_with_watermark(
-                                            &mut sys_rx,
-                                            watermark_seq,
-                                        );
-                                    if post_loss {
-                                        let _ = handle.push_set_state(ship_id).await;
-                                        if let Ok((t2, ev2, py2, seq2)) =
-                                            handle.drain_observer_updates_with_seq(ship_id).await
-                                        {
-                                            tick = t2;
-                                            events = ev2;
-                                            pyrep = py2;
-                                            let (_, p2, _) =
-                                                partition_bridge_sys_rx_with_watermark(
-                                                    &mut sys_rx,
-                                                    seq2,
-                                                );
-                                            post_ticks = p2;
+                                if let Some(handle) = ctx.systems.get_handle(sys_id) {
+                                    if let Ok((mut tick, mut events, mut pyrep, watermark_seq)) =
+                                        handle.drain_observer_updates_with_seq(ship_id).await
+                                    {
+                                        let mut closed_dummy;
+                                        let rx_ref = match sys_rx.as_mut() {
+                                            Some(rx) => rx,
+                                            None => {
+                                                let (_tx, closed) = tokio::sync::broadcast::channel(1);
+                                                closed_dummy = closed;
+                                                &mut closed_dummy
+                                            }
+                                        };
+                                        let (pre_ticks, mut post_ticks, post_loss) =
+                                            partition_bridge_sys_rx_with_watermark(
+                                                rx_ref,
+                                                watermark_seq,
+                                            );
+                                        if post_loss {
+                                            let _ = handle.push_set_state(ship_id).await;
+                                            if let Ok((t2, ev2, py2, seq2)) =
+                                                handle.drain_observer_updates_with_seq(ship_id).await
+                                            {
+                                                tick = t2;
+                                                events = ev2;
+                                                pyrep = py2;
+                                                let (_, p2, _) =
+                                                    partition_bridge_sys_rx_with_watermark(
+                                                        rx_ref,
+                                                        seq2,
+                                                    );
+                                                post_ticks = p2;
+                                            } else {
+                                                post_ticks.clear();
+                                            }
                                         } else {
-                                            post_ticks.clear();
+                                            for tick_msg in pre_ticks {
+                                                emit_bridge_tick_envelope(
+                                                    &mut writer,
+                                                    &session,
+                                                    ship_id,
+                                                    &tick_msg,
+                                                )
+                                                .await;
+                                            }
                                         }
-                                    } else {
-                                        for tick_msg in pre_ticks {
+                                        if !events.is_empty() {
+                                            let ev = BridgeEnvelope::ServerEvent {
+                                                tick,
+                                                event: "DoDestinyUpdate".to_string(),
+                                                args: vec![pyrep],
+                                            };
+                                            if let Ok(bytes) = serde_json::to_vec(&ev) {
+                                                let _ = write_bounded_frame(&mut writer, &bytes).await;
+                                            }
+                                        }
+                                        for tick_msg in post_ticks {
                                             emit_bridge_tick_envelope(
                                                 &mut writer,
                                                 &session,
@@ -1012,29 +1049,10 @@ async fn handle_bridge_client(stream: TcpStream, ctx: Arc<ServerContext>) -> Res
                                             .await;
                                         }
                                     }
-                                    if !events.is_empty() {
-                                        let ev = BridgeEnvelope::ServerEvent {
-                                            tick,
-                                            event: "DoDestinyUpdate".to_string(),
-                                            args: vec![pyrep],
-                                        };
-                                        if let Ok(bytes) = serde_json::to_vec(&ev) {
-                                            let _ = write_bounded_frame(&mut writer, &bytes).await;
-                                        }
-                                    }
-                                    for tick_msg in post_ticks {
-                                        emit_bridge_tick_envelope(
-                                            &mut writer,
-                                            &session,
-                                            ship_id,
-                                            &tick_msg,
-                                        )
+                                    let _ = handle
+                                        .flush_peer_observer_updates(Some(ship_id))
                                         .await;
-                                    }
                                 }
-                                let _ = handle
-                                    .flush_peer_observer_updates(Some(ship_id))
-                                    .await;
                             }
                         }
                     }
@@ -1062,30 +1080,43 @@ async fn handle_bridge_client(stream: TcpStream, ctx: Arc<ServerContext>) -> Res
                         }
                     }
                 }
-                Ok(tick_msg) = sys_rx.recv() => {
-                    if session.character_id.is_some()
-                        && session.station_id.is_none()
-                        && session.solar_system_id == Some(tick_msg.solar_system_id)
-                    {
-                        if let Some(ship_id) = session.ship_id {
-                            if let Some(updates_pyrep) = tick_msg.observer_updates_pyrep.get(&ship_id) {
-                                let server_event = BridgeEnvelope::ServerEvent {
-                                    tick: tick_msg.tick,
-                                    event: "DoDestinyUpdate".to_string(),
-                                    args: vec![updates_pyrep.clone()],
-                                };
-                                let out_bytes = serde_json::to_vec(&server_event)?;
-                                write_bounded_frame(&mut writer, &out_bytes).await?;
-                            } else if !tick_msg.events.is_empty() {
-                                let event_json = serde_json::to_string(&tick_msg.events)?;
-                                let server_event = BridgeEnvelope::ServerEvent {
-                                    tick: tick_msg.tick,
-                                    event: "DoDestinyUpdate".to_string(),
-                                    args: vec![PyRep::String(event_json)],
-                                };
-                                let out_bytes = serde_json::to_vec(&server_event)?;
-                                write_bounded_frame(&mut writer, &out_bytes).await?;
+                tick_res = async {
+                    match sys_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                }, if sys_rx.is_some() => {
+                    match tick_res {
+                        Ok(tick_msg) => {
+                            if session.character_id.is_some()
+                                && session.station_id.is_none()
+                                && session.solar_system_id == Some(tick_msg.solar_system_id)
+                            {
+                                if let Some(ship_id) = session.ship_id {
+                                    if let Some(updates_pyrep) = tick_msg.observer_updates_pyrep.get(&ship_id) {
+                                        let server_event = BridgeEnvelope::ServerEvent {
+                                            tick: tick_msg.tick,
+                                            event: "DoDestinyUpdate".to_string(),
+                                            args: vec![updates_pyrep.clone()],
+                                        };
+                                        let out_bytes = serde_json::to_vec(&server_event)?;
+                                        write_bounded_frame(&mut writer, &out_bytes).await?;
+                                    } else if !tick_msg.events.is_empty() {
+                                        let event_json = serde_json::to_string(&tick_msg.events)?;
+                                        let server_event = BridgeEnvelope::ServerEvent {
+                                            tick: tick_msg.tick,
+                                            event: "DoDestinyUpdate".to_string(),
+                                            args: vec![PyRep::String(event_json)],
+                                        };
+                                        let out_bytes = serde_json::to_vec(&server_event)?;
+                                        write_bounded_frame(&mut writer, &out_bytes).await?;
+                                    }
+                                }
                             }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            sys_rx = None;
                         }
                     }
                 }

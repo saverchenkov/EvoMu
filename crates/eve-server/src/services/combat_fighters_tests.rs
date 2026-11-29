@@ -2145,3 +2145,26 @@ async fn r7_f2_02_unhydrated_tether_damage_standup_spool_npc_and_notify() {
     for tick in 1..=5 { step_system_npc_spawns_ai_sync(&ctx, sys_npc, tick, 1.0); }
     assert!(!h_npc.test_with_actor_state_async(|st| st.fighters_needs_sqlite_hydration).await && ctx.drain_notifications_for_char(char_id).iter().any(|n| n.event.starts_with("OnDamageMessage")));
 }
+
+#[tokio::test]
+async fn apply_damage_to_fighter_squadron_leaves_cold_system_cold() {
+    let (ctx, _session, char_id, ship_id, sys_id) = make_fighter_ctx_and_session();
+    let sq_ball = 630_951_i64;
+    fighter_test_helpers::insert_active_fighter_in_system(
+        &ctx,
+        sys_id,
+        sq_ball,
+        make_test_fighter_sq(sq_ball, 530_951, 23_057, char_id, ship_id, 0, false),
+    );
+    assert!(ctx.systems.get_handle(sys_id).is_none());
+
+    let res = apply_damage_to_fighter_squadron(
+        &ctx,
+        sys_id,
+        sq_ball,
+        DamageVector::new(1_000.0, 0.0, 0.0, 0.0),
+    )
+    .await;
+    assert_eq!(res, (0, 0, false));
+    assert!(ctx.systems.get_handle(sys_id).is_none());
+}

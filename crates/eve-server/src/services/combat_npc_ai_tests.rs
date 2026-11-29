@@ -438,6 +438,14 @@ async fn gh829_navy_classification_and_npc_corp_id_resolution_across_spawners() 
     assert_eq!(resolve_npc_corp_id_for_faction(&ctx, 500_022), -1);
 
     // 3. spawn_specialized_npc_entity: State Navy Cerberus with Caldari sys_faction 500_001
+    let sys_handle = ctx
+        .systems
+        .wake_for_session_arrival_async(
+            sys_id,
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        )
+        .await
+        .expect("wake solar system");
     let navy_id = spawn_specialized_npc_entity(
         &ctx,
         sys_id,
@@ -449,12 +457,6 @@ async fn gh829_navy_classification_and_npc_corp_id_resolution_across_spawners() 
     .await;
 
     // 4. NpcSpawnManager::spawn_group, spawn_wormhole_ore_guards, spawn_sleeper_sentry_tower
-    ctx.systems
-        .wake_for_session_arrival(
-            sys_id,
-            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
-        )
-        .expect("wake solar system");
     let mut spawn_mgr = crate::combat::npc_ai::NpcSpawnManager::new();
     let group_ids = spawn_mgr
         .spawn_group(&ctx, sys_id, 77_001, glam::DVec3::new(20_000.0, 0.0, 0.0))
@@ -478,7 +480,6 @@ async fn gh829_navy_classification_and_npc_corp_id_resolution_across_spawners() 
     )
     .await;
 
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
     let group0_id = group_ids[0];
     let (navy_meta, metas) = sys_handle
         .test_with_ballpark_async(move |bp| {
@@ -556,6 +557,11 @@ async fn step_ai_scram_cleanup_stale_target_reset_and_slim_meta_field_coverage()
     }
 
     // 1. spawn_specialized_npc_entity: full SlimItemMeta field coverage & faction_id == 0 fallback -> 500_001
+    let sys_handle = ctx
+        .systems
+        .wake_for_gm_command_async(sys_id, "test_setup")
+        .await
+        .unwrap();
     let fallback_id = spawn_specialized_npc_entity(
         &ctx,
         sys_id,
@@ -578,7 +584,6 @@ async fn step_ai_scram_cleanup_stale_target_reset_and_slim_meta_field_coverage()
     .await;
     assert!(pirate_id > 0);
 
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
     {
         let (fb_meta, pir_meta) = sys_handle
             .test_with_ballpark_async(move |bp| {
@@ -640,6 +645,11 @@ async fn step_ai_scram_cleanup_stale_target_reset_and_slim_meta_field_coverage()
 
     // 3. Stale target_id is cleared and persisted when no targets exist (L753 != -> ==)
     let stale_sys = 30_000_144_u32;
+    let _ = ctx
+        .systems
+        .wake_for_gm_command_async(stale_sys, "test_setup")
+        .await
+        .unwrap();
     let stale_npc_id = spawn_specialized_npc_entity(
         &ctx,
         stale_sys,
@@ -808,6 +818,11 @@ async fn empire_sentry_gun_archetype_never_engages_non_criminal_venture() {
     assert_ne!(derive_npc_archetype(&ctx, 79_507), "EmpireSentry");
 
     // Passing a poisoned "BeltRat" hint must still resolve to EmpireSentry, never Pirate/BeltRat.
+    let sys_handle = ctx
+        .systems
+        .wake_for_gm_command_async(sys_id, "test_setup")
+        .await
+        .unwrap();
     let sentry_id = spawn_specialized_npc_entity(
         &ctx,
         sys_id,
@@ -839,7 +854,6 @@ async fn empire_sentry_gun_archetype_never_engages_non_criminal_venture() {
     assert_eq!(s2.orbit_range, 0.0);
     assert!(s2.optimal_range >= 500_000.0);
 
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
     {
         let (v1, v2) = sys_handle
             .test_with_ballpark_async(move |bp| {
@@ -994,6 +1008,11 @@ async fn empire_sentry_faction_resolution_on_grid_aggression_and_stage5_corrupti
         ch.security_status = 0.0;
         ch.standings.insert(500_010, -10.0);
     });
+    let sys_handle = ctx
+        .systems
+        .wake_for_gm_command_async(sys_id, "test_setup")
+        .await
+        .unwrap();
     let amarr_sentry_id = spawn_specialized_npc_entity(
         &ctx,
         sys_id,
@@ -1012,7 +1031,6 @@ async fn empire_sentry_faction_resolution_on_grid_aggression_and_stage5_corrupti
         DVec3::new(20_000.0, 0.0, 0.0),
     )
     .await;
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
     sys_handle
         .spawn_ball_with_combat(
             Ball {
@@ -1077,6 +1095,11 @@ async fn empire_sentry_faction_resolution_on_grid_aggression_and_stage5_corrupti
     ctx.db.with_mut_snapshot(|snap| {
         snap.characters.get_mut(&char_id).unwrap().solar_system_id = low_sys_id;
     });
+    let low_sys_handle = ctx
+        .systems
+        .wake_for_gm_command_async(low_sys_id, "test_setup")
+        .await
+        .unwrap();
     let low_sentry_id = spawn_specialized_npc_entity(
         &ctx,
         low_sys_id,
@@ -1086,7 +1109,6 @@ async fn empire_sentry_faction_resolution_on_grid_aggression_and_stage5_corrupti
         DVec3::new(10_000.0, 0.0, 0.0),
     )
     .await;
-    let low_sys_handle = ctx.systems.get_or_spawn(low_sys_id);
     low_sys_handle
         .spawn_ball_with_combat(
             Ball {
@@ -1232,6 +1254,11 @@ async fn empire_sentry_offgrid_belt_cross_gate_reship_and_grid_exit_scoping() {
         }
     });
 
+    let sys_handle = ctx
+        .systems
+        .wake_for_gm_command_async(low_sys_id, "test_setup")
+        .await
+        .unwrap();
     let gate_a_origin = DVec3::ZERO;
     let gate_b_origin = DVec3::new(2_000_000.0, 0.0, 0.0);
     let gate_a_sentry_id = spawn_specialized_npc_entity(
@@ -1276,7 +1303,6 @@ async fn empire_sentry_offgrid_belt_cross_gate_reship_and_grid_exit_scoping() {
         ..CombatState::default()
     };
 
-    let sys_handle = ctx.systems.get_or_spawn(low_sys_id);
     sys_handle
         .spawn_ball_with_combat(make_frigate(ship_id, gate_a_origin), make_cs())
         .await
@@ -1479,6 +1505,11 @@ async fn khanid_500008_sentry_classification_and_non_empire_group_99_exclusions(
     assert_eq!(derive_npc_archetype(&ctx, 990_201), "EmpireSentry");
     assert_eq!(derive_npc_archetype(&ctx, 990_202), "EmpireSentry");
 
+    let _ = ctx
+        .systems
+        .wake_for_gm_command_async(low_sys_id, "test_setup")
+        .await
+        .unwrap();
     let khanid_id = spawn_specialized_npc_entity(
         &ctx,
         low_sys_id,
@@ -1578,6 +1609,11 @@ async fn khanid_500008_sentry_classification_and_non_empire_group_99_exclusions(
             },
         );
     });
+    let sys_handle = ctx
+        .systems
+        .wake_for_gm_command_async(low_sys_id, "test_setup")
+        .await
+        .unwrap();
     let edencom_g180_id = spawn_specialized_npc_entity(
         &ctx,
         low_sys_id,
@@ -1587,7 +1623,6 @@ async fn khanid_500008_sentry_classification_and_non_empire_group_99_exclusions(
         DVec3::new(15_000.0, 0.0, 0.0),
     )
     .await;
-    let sys_handle = ctx.systems.get_or_spawn(low_sys_id);
     sys_handle
         .spawn_ball_with_combat(
             Ball {
@@ -2574,4 +2609,82 @@ async fn ci_sentry_79507_enforces_sde_turret_cycle_across_target_switch_while_ap
     assert!((pir_cs6.signature_radius - base_sig * 1.50).abs() < 1e-3);
     assert_eq!(pir_cs6.ecm_jammed_remaining_s, 0.0);
     assert_eq!((susp_cs6.shield_hp, susp_cs6.signature_radius, susp_cs6.ecm_jammed_remaining_s), (initial_shield, base_sig, 0.0));
+}
+
+#[tokio::test]
+async fn cold_system_npc_ai_spawners_step_destroy_and_zarzakh_leave_system_cold() {
+    let ctx = ServerContext::new();
+    let char_id = 90_000_001_i64;
+    let ship_id = ctx.db.with_snapshot(|s| s.characters[&char_id].active_ship_id);
+    let cold_sys = 30_000_144_u32;
+    assert!(ctx.systems.get_handle(30_000_142).is_none());
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    assert!(ctx.systems.get_handle(30_100_000).is_none());
+
+    // 1. Spawners return 0 / empty, preserve next_entity_id, and do not wake cold systems
+    let next_id_before = ctx.db.with_snapshot(|s| s.next_entity_id);
+    assert_eq!(
+        spawn_specialized_npc_entity(&ctx, cold_sys, 10_035, "Pirate", 1, DVec3::ZERO).await,
+        0
+    );
+    assert!(
+        spawn_specialized_npc_batch(&ctx, cold_sys, &[(10_035, "Pirate", 1, DVec3::ZERO)], |_| {})
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        spawn_npc_entity_from_sde(&ctx, cold_sys, 10_035, 1, DVec3::ZERO).await,
+        0
+    );
+    assert_eq!(
+        ctx.db.with_snapshot(|s| s.next_entity_id),
+        next_id_before,
+        "cold specialized NPC spawners must not advance snap.next_entity_id"
+    );
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+
+    // 1b. Encounter site & Empire Navy patrol steppers do not advance next_entity_id or corrupt runtime on cold systems
+    let cold_enc_id = 991_542_u32;
+    assert!(
+        create_custom_encounter_site(&ctx, cold_enc_id, cold_sys, vec![vec![10_035, 10_035]], DVec3::ZERO)
+            .await
+            .is_empty()
+    );
+    assert!(
+        crate::services::combat_crimewatch::with_combat_runtime(&ctx, |rt| {
+            !rt.encounter_waves.contains_key(&cold_enc_id)
+        }),
+        "cold create_custom_encounter_site must not insert EncounterWaveDirector"
+    );
+    assert!(
+        crate::services::combat_npc_police::step_empire_navy_patrols(&ctx, cold_sys)
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        ctx.db.with_snapshot(|s| s.next_entity_id),
+        next_id_before,
+        "cold encounter site and navy patrol steppers must not advance snap.next_entity_id"
+    );
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+
+    // 2. step_extended_npc_ai_sync leaves cold system cold even with tracked NPC/scram entries
+    let tracked_npc = 543_901_i64;
+    let mut tracked = make_test_npc_entity(tracked_npc, 10_035, cold_sys, "Pirate");
+    tracked.bounty_isk = 25_000.0;
+    seed_npc_entity(&ctx, tracked);
+    seed_npc_scrambled_ships(&ctx, cold_sys, [ship_id]);
+    step_extended_npc_ai_sync(&ctx, cold_sys);
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+
+    // 3. destroy_specialized_npc_with_hint completes DB cleanup & bounty without waking cold system
+    let (wreck_id, bounty, _) =
+        destroy_specialized_npc_with_hint(&ctx, cold_sys, tracked_npc, char_id, Some((10_035, DVec3::ZERO))).await;
+    assert!(wreck_id > 0);
+    assert!((bounty - 25_000.0).abs() < 1e-3);
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+
+    // 4. ensure_zarzakh_patrols_and_gate_guns returns empty and leaves cold Zarzakh cold
+    assert!(ensure_zarzakh_patrols_and_gate_guns(&ctx, 30_100_000).await.is_empty());
+    assert!(ctx.systems.get_handle(30_100_000).is_none());
 }

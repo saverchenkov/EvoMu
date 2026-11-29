@@ -213,6 +213,11 @@ async fn quasar_daily_goals_lifecycle_and_rewards() {
     let unpriv_rsp = quasar_rpc(&ctx, &mut unpriv_sess, "eve_public.dailygoal.api.admin.ProgressRequest", make_admin_progress(target_uuid, 2)).await;
     assert_eq!(unpriv_rsp.status_code, eve_server::quasar_gateway::STATUS_FORBIDDEN);
 
+    let _ = ctx
+        .systems
+        .wake_for_gm_command_async(30_000_142, "test_setup")
+        .await
+        .expect("wake Jita");
     let npc_ball = eve_server::services::combat_crimewatch::combat_npc_ai::spawn_specialized_npc_entity(&ctx, 30_000_142, 10035, "BeltRat", 1, Default::default()).await;
     eve_server::services::combat_crimewatch::combat_npc_ai::destroy_specialized_npc_and_queue_bounty(&ctx, 30_000_142, npc_ball, 90_000_001).await;
     assert_eq!(ctx.quasar_gateway.progression.daily_goals.get_or_init_goals(90_000_001).iter().find(|g| g.uuid == target_uuid).unwrap().current_progress, 1, "NPC kill must increment combat daily goal progress");
@@ -456,6 +461,11 @@ async fn quasar_career_goals_paths_and_milestones() {
     assert!(matches!(first_attrs.get(12), Some(eve_proto::quasar::DynamicValue::Repeated(v)) if v.len() == 1), "Attributes.rewards must carry ISK reward");
 
     // 3. Progress career goal via real NPC kill + admin.ProgressRequest; verify ProgressedNotice carries cumulative progress (2)
+    let _ = ctx
+        .systems
+        .wake_for_gm_command_async(30_000_142, "test_setup")
+        .await
+        .expect("wake Jita");
     let npc_ball2 = eve_server::services::combat_crimewatch::combat_npc_ai::spawn_specialized_npc_entity(&ctx, 30_000_142, 10035, "BeltRat", 1, Default::default()).await;
     eve_server::services::combat_crimewatch::combat_npc_ai::destroy_specialized_npc_and_queue_bounty(&ctx, 30_000_142, npc_ball2, 90_000_001).await;
     assert_eq!(ctx.quasar_gateway.progression.career_goals.get_or_init_goals(90_000_001)[0].progress, 1, "NPC kill must increment Enforcer combat career goal progress");

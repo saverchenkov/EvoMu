@@ -4411,3 +4411,364 @@ async fn cold_system_ticks_cleanups_and_tourney_return_do_not_spawn() {
         assert_eq!(snap.items[&gm_ship].location_id, home_st_id);
     });
 }
+
+#[tokio::test]
+async fn update_state_request_cold_system_gates_spoofed_and_records_login_in_space() {
+    let ctx = test_ctx();
+    let kw = HashMap::new();
+    let corp_id = 98_000_001_i64;
+    let sys_space = 30_000_144_u32;
+    let sys_struct = 30_000_145_u32;
+    let char_space = 955_801_i64;
+    let ship_space = 955_802_i64;
+    let char_struct = 955_803_i64;
+    let st_id = 1_000_000_955_804_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let base_ch = snap.characters.values().next().expect("demo char").clone();
+
+        let mut ch_space = base_ch.clone();
+        ch_space.character_id = char_space;
+        ch_space.user_id = char_space as u64;
+        ch_space.corporation_id = corp_id;
+        ch_space.solar_system_id = sys_space;
+        ch_space.station_id = Some(60_003_760);
+        ch_space.structure_id = None;
+        ch_space.active_ship_id = ship_space;
+        snap.characters.insert(char_space, ch_space);
+
+        let mut ch_st = base_ch;
+        ch_st.character_id = char_struct;
+        ch_st.user_id = char_struct as u64;
+        ch_st.corporation_id = corp_id;
+        ch_st.solar_system_id = sys_struct;
+        ch_st.station_id = None;
+        ch_st.structure_id = Some(st_id);
+        ch_st.active_ship_id = ship_space + 10;
+        snap.characters.insert(char_struct, ch_st);
+
+        snap.structures.insert(
+            st_id,
+            eve_db::UpwellStructureRecord {
+                structure_id: st_id,
+                type_id: 35_832,
+                owner_corp_id: corp_id,
+                solar_system_id: sys_struct,
+                name: "Cold View Outside Citadel".into(),
+                position: [0.0, 0.0, 0.0],
+                state: "ShieldVulnerable".into(),
+                quantum_core_installed: true,
+                fuel_blocks: 500,
+                shield_hp: 100_000.0,
+                armor_hp: 100_000.0,
+                hull_hp: 100_000.0,
+                reinforced_until_unix: 0,
+                last_damage_tick: 0,
+                last_damage_unix: 0,
+                self_destruct_at_unix: None,
+            },
+        );
+    });
+
+    assert!(ctx.systems.get_handle(sys_space).is_none());
+    assert!(ctx.systems.get_handle(sys_struct).is_none());
+
+    // 1. Spoofed in-space session for a DB-docked pilot must leave cold system cold.
+    let mut spoof_sess = make_session(char_space, corp_id, Some(sys_space), Some(ship_space), 0);
+    assert_eq!(
+        handle(&ctx, &mut spoof_sess, None, "beyonce", "UpdateStateRequest", &[], &kw)
+            .await
+            .unwrap()
+            .unwrap(),
+        PyRep::None
+    );
+    assert!(ctx.systems.get_handle(sys_space).is_none());
+
+    // 2. Spoofed wrong active_ship_id must leave cold system cold.
+    ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&char_space).unwrap();
+        ch.station_id = None;
+        ch.active_ship_id = ship_space + 1;
+        put_item(
+            snap,
+            Some(ship_space),
+            587,
+            char_space,
+            i64::from(sys_space),
+            InventoryFlag::None,
+            1,
+            true,
+        );
+    });
+    assert_eq!(
+        handle(&ctx, &mut spoof_sess, None, "beyonce", "UpdateStateRequest", &[], &kw)
+            .await
+            .unwrap()
+            .unwrap(),
+        PyRep::None
+    );
+    assert!(ctx.systems.get_handle(sys_space).is_none());
+
+    // 3. Valid in-space pilot surfaces SystemUnavailable when wake fails.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_space).unwrap().active_ship_id = ship_space;
+    });
+    ctx.systems.set_force_publish_wouldblock_for_test(true);
+    let err = handle(&ctx, &mut spoof_sess, None, "beyonce", "UpdateStateRequest", &[], &kw)
+        .await
+        .unwrap()
+        .unwrap_err();
+    ctx.systems.set_force_publish_wouldblock_for_test(false);
+    assert_eq!(err.code, "SystemUnavailable");
+    assert!(err.client_error.is_some());
+    assert!(ctx.systems.get_handle(sys_space).is_none());
+
+    // 4. Valid in-space pilot wakes cold system with SessionArrival(LoginInSpace).
+    assert_eq!(
+        handle(&ctx, &mut spoof_sess, None, "beyonce", "UpdateStateRequest", &[], &kw)
+            .await
+            .unwrap()
+            .unwrap(),
+        PyRep::None
+    );
+    assert_eq!(
+        ctx.systems.last_wake_reason(sys_space),
+        Some(crate::system_actor::SystemWakeReason::SessionArrival(
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        ))
+    );
+
+    // 5. Valid docked-structure View Outside wakes cold system with SessionArrival(LoginInSpace).
+    let mut struct_sess = make_session(char_struct, corp_id, Some(sys_struct), None, 0);
+    struct_sess.session_id = 711;
+    struct_sess.structure_id = Some(st_id);
+    assert_eq!(
+        handle(&ctx, &mut struct_sess, None, "beyonce", "UpdateStateRequest", &[], &kw)
+            .await
+            .unwrap()
+            .unwrap(),
+        PyRep::None
+    );
+    assert_eq!(
+        ctx.systems.last_wake_reason(sys_struct),
+        Some(crate::system_actor::SystemWakeReason::SessionArrival(
+            crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+        ))
+    );
+}
+
+#[tokio::test]
+async fn update_state_request_off_system_ship_keeps_cold_and_spoofed_skips_rebase() {
+    let ctx = test_ctx();
+    let kw = HashMap::new();
+    let corp_id = 98_000_001_i64;
+    let sys_cold = 30_000_144_u32;
+    let sys_warm = 30_000_145_u32;
+    let char_cold = 955_821_i64;
+    let ship_cold = 955_822_i64;
+    let char_warm = 955_823_i64;
+    let ship_warm = 955_824_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let base_ch = snap.characters.values().next().expect("demo char").clone();
+
+        let mut ch_cold = base_ch.clone();
+        ch_cold.character_id = char_cold;
+        ch_cold.user_id = char_cold as u64;
+        ch_cold.corporation_id = corp_id;
+        ch_cold.solar_system_id = sys_cold;
+        ch_cold.station_id = Some(60_003_760);
+        ch_cold.structure_id = None;
+        ch_cold.active_ship_id = ship_cold;
+        snap.characters.insert(char_cold, ch_cold);
+
+        let mut ch_warm = base_ch;
+        ch_warm.character_id = char_warm;
+        ch_warm.user_id = char_warm as u64;
+        ch_warm.corporation_id = corp_id;
+        ch_warm.solar_system_id = sys_warm;
+        ch_warm.station_id = Some(60_003_760);
+        ch_warm.structure_id = None;
+        ch_warm.active_ship_id = ship_warm;
+        snap.characters.insert(char_warm, ch_warm);
+        for uid in [char_cold as u64, char_warm as u64] {
+            snap.accounts.insert(
+                format!("test_u_{uid}"),
+                eve_db::AccountRecord {
+                    user_id: uid,
+                    username: format!("test_u_{uid}"),
+                    password_token: String::new(),
+                    role: 0,
+                    banned_until_unix: None,
+                    ban_reason: None,
+                },
+            );
+        }
+    });
+    ctx.db
+        .acquire_online_lock(char_cold as u64, 721, Some(char_cold), true, ctx.now_unix())
+        .unwrap();
+    ctx.db
+        .acquire_online_lock(char_warm as u64, 722, Some(char_warm), true, ctx.now_unix())
+        .unwrap();
+    {
+        let mut cn = ctx
+            .systems
+            .cluster_nodes
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        cn.manual_tidi_overrides.insert(sys_cold, 0.5);
+        cn.manual_tidi_overrides.insert(sys_warm, 0.5);
+    }
+    let _ = ctx
+        .systems
+        .wake_for_gm_command_async(sys_warm, "test_setup")
+        .await
+        .expect("wake sys_warm");
+    let _ = ctx.drain_notifications_for_char(char_cold);
+    let _ = ctx.drain_notifications_for_char(char_warm);
+
+    // 1. Spoofed docked UpdateStateRequest on cold dilated system: no wake and no DoSimClockRebase.
+    let mut sess_cold = make_session(char_cold, corp_id, Some(sys_cold), Some(ship_cold), 0);
+    sess_cold.session_id = 721;
+    assert_eq!(
+        handle(&ctx, &mut sess_cold, None, "beyonce", "UpdateStateRequest", &[], &kw)
+            .await
+            .unwrap()
+            .unwrap(),
+        PyRep::None
+    );
+    assert!(ctx.systems.get_handle(sys_cold).is_none());
+    assert!(
+        !ctx.drain_notifications_for_char(char_cold)
+            .iter()
+            .any(|n| n.event == "DoSimClockRebase"),
+        "spoofed docked UpdateStateRequest on cold system must not emit DoSimClockRebase"
+    );
+    assert!(
+        !ctx.systems
+            .cluster_nodes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .char_rebased_system_gen
+            .contains_key(&char_cold)
+    );
+
+    // 2. Spoofed docked UpdateStateRequest on warm dilated system: no ball spawn and no DoSimClockRebase.
+    let mut sess_warm = make_session(char_warm, corp_id, Some(sys_warm), Some(ship_warm), 0);
+    sess_warm.session_id = 722;
+    assert_eq!(
+        handle(&ctx, &mut sess_warm, None, "beyonce", "UpdateStateRequest", &[], &kw)
+            .await
+            .unwrap()
+            .unwrap(),
+        PyRep::None
+    );
+    assert!(
+        !ctx.drain_notifications_for_char(char_warm)
+            .iter()
+            .any(|n| n.event == "DoSimClockRebase"),
+        "spoofed docked UpdateStateRequest on warm system must not emit DoSimClockRebase"
+    );
+    assert!(
+        !ctx.systems
+            .cluster_nodes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .char_rebased_system_gen
+            .contains_key(&char_warm)
+    );
+
+    // 3. DB in-space pilot with missing ship item leaves cold system cold and skips DoSimClockRebase.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_cold).unwrap().station_id = None;
+    });
+    assert_eq!(
+        handle(&ctx, &mut sess_cold, None, "beyonce", "UpdateStateRequest", &[], &kw)
+            .await
+            .unwrap()
+            .unwrap(),
+        PyRep::None
+    );
+    assert!(ctx.systems.get_handle(sys_cold).is_none());
+    assert!(
+        !ctx.drain_notifications_for_char(char_cold)
+            .iter()
+            .any(|n| n.event == "DoSimClockRebase"),
+        "missing ship item must not wake cold system or emit DoSimClockRebase"
+    );
+    assert!(
+        !ctx.systems
+            .cluster_nodes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .char_rebased_system_gen
+            .contains_key(&char_cold)
+    );
+
+    // 4. DB in-space pilot with off-system ship item leaves cold system cold and skips DoSimClockRebase.
+    ctx.db.with_mut_snapshot(|snap| {
+        put_item(
+            snap,
+            Some(ship_cold),
+            587,
+            char_cold,
+            60_003_760,
+            InventoryFlag::Hangar,
+            1,
+            true,
+        );
+    });
+    assert_eq!(
+        handle(&ctx, &mut sess_cold, None, "beyonce", "UpdateStateRequest", &[], &kw)
+            .await
+            .unwrap()
+            .unwrap(),
+        PyRep::None
+    );
+    assert!(ctx.systems.get_handle(sys_cold).is_none());
+    assert!(
+        !ctx.drain_notifications_for_char(char_cold)
+            .iter()
+            .any(|n| n.event == "DoSimClockRebase"),
+        "off-system ship item must not wake cold system or emit DoSimClockRebase"
+    );
+    assert!(
+        !ctx.systems
+            .cluster_nodes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .char_rebased_system_gen
+            .contains_key(&char_cold)
+    );
+
+    // 5. Moving ship item into sys_cold wakes, spawns ball, and emits DoSimClockRebase post-wake.
+    ctx.db.with_mut_snapshot(|snap| {
+        let item = snap.items.get_mut(&ship_cold).unwrap();
+        item.location_id = i64::from(sys_cold);
+        item.flag = InventoryFlag::None;
+    });
+    assert_eq!(
+        handle(&ctx, &mut sess_cold, None, "beyonce", "UpdateStateRequest", &[], &kw)
+            .await
+            .unwrap()
+            .unwrap(),
+        PyRep::None
+    );
+    let h = ctx.systems.get_handle(sys_cold).expect("valid login wakes cold system");
+    assert!(h.get_ball_snapshot(ship_cold).await.unwrap().is_some());
+    assert!(
+        ctx.drain_notifications_for_char(char_cold)
+            .iter()
+            .any(|n| n.event == "DoSimClockRebase"),
+        "valid cold-system in-space login into dilated system must emit DoSimClockRebase after wake & ball spawn"
+    );
+    assert!(
+        ctx.systems
+            .cluster_nodes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .char_rebased_system_gen
+            .contains_key(&char_cold)
+    );
+}

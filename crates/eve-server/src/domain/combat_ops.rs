@@ -1477,6 +1477,11 @@ mod tests {
             .find(|(_, t)| t.category_id == 11 && ctx.sde.resolve_wreck_type_id(t.type_id, None).is_some())
             .map(|(&tid, _)| tid)
             .unwrap_or(16_997);
+        let _ = ctx
+            .systems
+            .wake_for_gm_command_async(sys_id, "test_setup")
+            .await
+            .expect("wake sys_id");
         let npc_id = crate::services::combat_crimewatch::combat_npc_ai::spawn_npc_entity_from_sde(
             &ctx,
             sys_id,

@@ -38,6 +38,11 @@ async fn test_handle_npc_destroyed_bounty_sec_status_drifter_and_wave_fallback()
     let npc_zero_dmg = make_fighter_type(931_002, 550, 11, 500.0, vec![]);
     sde.types.insert(931_002, npc_zero_dmg);
     ctx.sde = Arc::new(sde);
+    let _ = ctx
+        .systems
+        .wake_for_gm_command_async(sys_id, "test_setup")
+        .await
+        .expect("wake sys_id");
 
     // 1. create_encounter_wave_site with max_waves = 0 clamps to 1 wave
     let w1 = create_encounter_wave_site(&ctx, 501, sys_id, 931_001, 0, DVec3::ZERO).await;

@@ -699,12 +699,16 @@ async fn test_so6_wormholes_polarization_lifetime_mass_and_thera() {
             remaining_mass_kg: 2_000_000_000.0, max_jump_mass_kg: 375_000_000.0, collapsed: false,
         }]);
     });
+    let jita_sys = ctx
+        .systems
+        .wake_for_gm_command_async(30_000_142, "test_setup")
+        .await
+        .expect("wake Jita");
     let _ = ctx.dispatch_rpc(&mut sess, "scanMgr", None, "GetSystemScanMgr", &[], &kw, None).await.expect("GetSystemScanMgr");
     let (wh_sig_id, wh_pos) = ctx.db.with_snapshot(|snap| {
         let sig = snap.cosmic_signatures[&30_000_142].iter().find(|s| s.sig_group == "Wormhole").unwrap();
         (sig.signature_id.clone(), sig.position)
     });
-    let jita_sys = ctx.systems.get_or_spawn(30_000_142);
     let wh_item_id = eve_server::services::space_destiny::wormhole_item_id_for_signature(30_000_142, &wh_sig_id);
     let (_, wh_ball) = jita_sys.get_ball_snapshot(wh_item_id).await.unwrap().expect("Wormhole ball must be spawned in Jita Ballpark");
     assert_eq!(wh_ball.type_id, 26272);

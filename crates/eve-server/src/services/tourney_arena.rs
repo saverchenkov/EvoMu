@@ -165,6 +165,25 @@ pub async fn handle(
                 }));
             }
 
+            let sys_handle = match ctx
+                .systems
+                .wake_for_session_arrival_async(
+                    arena_sys as u32,
+                    crate::system_actor::SessionArrivalWakeReason::Jump,
+                )
+                .await
+            {
+                Ok(h) => h,
+                Err(e) => {
+                    let msg = e.to_string();
+                    return Some(Err(BridgeRpcError::with_client_error(
+                        "SystemUnavailable",
+                        msg.clone(),
+                        eve_proto::ClientError::CustomInfo(msg),
+                    )));
+                }
+            };
+
             let mut old_sys = 0u32;
             let mut old_st = None;
             let mut ship_id = 0i64;
@@ -220,7 +239,6 @@ pub async fn handle(
                 .with_emit_on_session_changed(false),
             );
 
-            let sys_handle = ctx.systems.get_or_spawn(arena_sys as u32);
             if ship_id > 0 && ship_type_id > 0 {
                 if old_sys != arena_sys as u32 && old_sys > 0 {
                     if let Some(old_sys_handle) = ctx.systems.get_handle(old_sys) {

@@ -14,6 +14,11 @@ use glam::DVec3;
 #[tokio::test]
 async fn multi_wave_encounter_site_spawns_progresses_and_completes_on_trigger_kills() {
     let (ctx, _session, _char_id, _ship_id, sys_id) = make_fighter_ctx_and_session();
+    let _ = ctx
+        .systems
+        .wake_for_gm_command_async(sys_id, "test_setup")
+        .await
+        .expect("wake sys_id");
 
     // Empty wave list returns empty
     let empty = create_custom_encounter_site(&ctx, 1, sys_id, Vec::new(), DVec3::ZERO).await;

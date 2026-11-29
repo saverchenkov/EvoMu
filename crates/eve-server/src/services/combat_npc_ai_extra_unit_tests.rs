@@ -264,6 +264,11 @@ async fn destroy_specialized_npc_sleeper_wormhole_pochven_roguedrone_trig_edenco
     ctx.sde = std::sync::Arc::new(sde);
 
     // 1. Sleeper gives 0.0 bounty, wreck 30495, and drops Neural Network Analyzer (30744) & Sleeper Data Library (30259)
+    let _ = ctx
+        .systems
+        .wake_for_gm_command_async(sys_id, "test_setup")
+        .await
+        .unwrap();
     let sl_id = spawn_specialized_npc_entity(&ctx, sys_id, 931_001, "Sleeper", 1, DVec3::ZERO).await;
     let (sl_wreck, sl_bounty, sl_drops) =
         destroy_specialized_npc_and_queue_bounty(&ctx, sys_id, sl_id, char_id).await;
@@ -294,6 +299,11 @@ async fn destroy_specialized_npc_sleeper_wormhole_pochven_roguedrone_trig_edenco
 
     // 3. Wormhole system (>= 31_000_000) zeroes out non-Sleeper bounty
     let wh_sys = 31_000_005_u32;
+    let _ = ctx
+        .systems
+        .wake_for_gm_command_async(wh_sys, "test_setup")
+        .await
+        .unwrap();
     let wh_npc = spawn_specialized_npc_entity(&ctx, wh_sys, 931_006, "Pirate", 1, DVec3::ZERO).await;
     let (_wh_wreck, wh_bounty, _) =
         destroy_specialized_npc_and_queue_bounty(&ctx, wh_sys, wh_npc, char_id).await;
@@ -330,6 +340,11 @@ mod w4_ops_pve_mut_extra_tests {
         sde.types.insert(940_003, pirate_t);
         ctx.sde = std::sync::Arc::new(sde);
 
+        let _ = ctx
+            .systems
+            .wake_for_gm_command_async(sys_id, "test_setup")
+            .await
+            .unwrap();
         // Non-pirate SDE ("Navy") ignores arbitrary non-allowlisted hint ("Pirate") -> stays "Navy"
         let b_navy = spawn_specialized_npc_entity(&ctx, sys_id, 940_001, "Pirate", 1, DVec3::ZERO).await;
         // Non-pirate SDE ("RogueDrone") accepts allowlisted hint ("FactionPolice")

@@ -398,7 +398,9 @@ where
     if specs.is_empty() {
         return Vec::new();
     }
-    let sys_handle = ctx.systems.get_or_spawn(solar_system_id);
+    let Some(sys_handle) = ctx.systems.get_handle(solar_system_id) else {
+        return Vec::new();
+    };
     let mut spawned_ids = Vec::with_capacity(specs.len());
     out_entities.reserve(specs.len());
     for (idx, &(npc_type_id, archetype_hint, spawn_group_id, pos)) in specs.iter().enumerate() {
@@ -443,6 +445,9 @@ where
     if specs.is_empty() {
         return Vec::new();
     }
+    if ctx.systems.get_handle(solar_system_id).is_none() {
+        return Vec::new();
+    }
     let count = specs.len() as i64;
     let start_ball_id = ctx.db.with_mut_snapshot(|snap| {
         let start = snap.next_entity_id + 1;
@@ -459,11 +464,13 @@ where
         &mut built,
     )
     .await;
-    with_mut_combat_ephemeral(ctx, |rt| {
-        for (ball_id, entity) in built {
-            rt.npc_entities.insert(ball_id, entity);
-        }
-    });
+    if !built.is_empty() {
+        with_mut_combat_ephemeral(ctx, |rt| {
+            for (ball_id, entity) in built {
+                rt.npc_entities.insert(ball_id, entity);
+            }
+        });
+    }
     spawned_ids
 }
 
@@ -665,7 +672,9 @@ pub fn step_extended_npc_ai_sync(ctx: &ServerContext, solar_system_id: u32) {
     if npcs_in_sys.is_empty() && !has_scram && active_sentry_checks.is_empty() {
         return;
     }
-    let sys_handle = ctx.systems.get_or_spawn(solar_system_id);
+    let Some(sys_handle) = ctx.systems.get_handle(solar_system_id) else {
+        return;
+    };
 
     let has_edencom_npc = npcs_in_sys
         .iter()
@@ -1853,14 +1862,24 @@ async fn destroy_specialized_npc_with_hint_inner(
     killer_char_id: i64,
     hint: Option<(u32, DVec3)>,
 ) -> (i64, f64, Vec<u32>) {
-    let sys_handle = ctx.systems.get_or_spawn(solar_system_id);
-    let ball_opt = sys_handle.get_ball_snapshot(npc_ball_id).await.ok().flatten().map(|(_, b)| b);
+    let sys_handle_opt = ctx.systems.get_handle(solar_system_id);
+    let ball_opt = match sys_handle_opt.as_ref() {
+        Some(sys_handle) => sys_handle
+            .get_ball_snapshot(npc_ball_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|(_, b)| b),
+        None => None,
+    };
     let pos = ball_opt
         .as_ref()
         .map(|b| b.position)
         .or_else(|| hint.map(|(_, p)| p))
         .unwrap_or(DVec3::ZERO);
-    let _ = sys_handle.remove_ball(npc_ball_id).await;
+    if let Some(ref sys_handle) = sys_handle_opt {
+        let _ = sys_handle.remove_ball(npc_ball_id).await;
+    }
     crate::services::fleet_social::fleet_social_finder_tactical::clear_destroyed_target_tag(ctx, npc_ball_id);
 
     let npc_opt = with_mut_combat_ephemeral(ctx, |rt| {
@@ -2227,36 +2246,38 @@ async fn destroy_specialized_npc_with_hint_inner(
         )
     });
 
-    let wreck_sde = ctx.sde.types.get(&wreck_type_id);
-    let _ = sys_handle
-        .spawn_ball_with_meta(
-            Ball {
-                id: wreck_id,
-                type_id: wreck_type_id,
-                position: pos,
-                velocity: DVec3::ZERO,
-                max_velocity: 0.0,
-                inertia: 1.0,
-                mass: 50_000.0,
-                radius: 30.0,
-                speed_fraction: 0.0,
-                mode: MovementMode::Stop,
-            },
-            ctx.build_type_combat_state(wreck_type_id),
-            eve_destiny::SlimItemMeta {
-                group_id: wreck_sde.map(|t| t.group_id).unwrap_or(186),
-                category_id: wreck_sde.map(|t| t.category_id).unwrap_or(2),
-                owner_id: killer_char_id,
-                char_id: None,
-                corp_id: -1,
-                alliance_id: -1,
-                security_status: 0.0,
-                is_cloaked: false,
-                name: wreck_sde.map(|t| t.name.clone()).filter(|n| !n.is_empty()),
-                ..Default::default()
-            },
-        )
-        .await;
+    if let Some(ref sys_handle) = sys_handle_opt {
+        let wreck_sde = ctx.sde.types.get(&wreck_type_id);
+        let _ = sys_handle
+            .spawn_ball_with_meta(
+                Ball {
+                    id: wreck_id,
+                    type_id: wreck_type_id,
+                    position: pos,
+                    velocity: DVec3::ZERO,
+                    max_velocity: 0.0,
+                    inertia: 1.0,
+                    mass: 50_000.0,
+                    radius: 30.0,
+                    speed_fraction: 0.0,
+                    mode: MovementMode::Stop,
+                },
+                ctx.build_type_combat_state(wreck_type_id),
+                eve_destiny::SlimItemMeta {
+                    group_id: wreck_sde.map(|t| t.group_id).unwrap_or(186),
+                    category_id: wreck_sde.map(|t| t.category_id).unwrap_or(2),
+                    owner_id: killer_char_id,
+                    char_id: None,
+                    corp_id: -1,
+                    alliance_id: -1,
+                    security_status: 0.0,
+                    is_cloaked: false,
+                    name: wreck_sde.map(|t| t.name.clone()).filter(|n| !n.is_empty()),
+                    ..Default::default()
+                },
+            )
+            .await;
+    }
     crate::services::combat_crimewatch::combat_wrecks_killmails::register_container_lifetime(
         ctx,
         wreck_id,
@@ -2330,7 +2351,9 @@ pub(crate) fn apply_zarzakh_gate_gun_ewar(
 pub async fn ensure_zarzakh_patrols_and_gate_guns(ctx: &ServerContext, solar_system_id: u32) -> Vec<i64> {
     const ZARZAKH_SYSTEM_ID: u32 = 30_100_000;
     let mut specs: Vec<(u32, &'static str, u32, DVec3)> = Vec::new();
-    let sys_handle = ctx.systems.get_or_spawn(solar_system_id);
+    let Some(sys_handle) = ctx.systems.get_handle(solar_system_id) else {
+        return Vec::new();
+    };
 
     let existing_anchors: Vec<(String, DVec3)> =
         crate::services::combat_crimewatch::with_combat_runtime(ctx, |rt| {

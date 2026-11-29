@@ -524,6 +524,12 @@ async fn test_encounter_site_destruction_trigger_and_wave_progression() {
     let encounter_id = 77_001u32;
     let origin_pos = DVec3::new(100_000.0, 0.0, 0.0);
 
+    let handle = ctx
+        .systems
+        .wake_for_gm_command_async(SYS_JITA, "test_setup")
+        .await
+        .expect("wake Jita");
+
     // Wave 1: [2370, 2372] (Serpentis Initiate, Angel Rogue), Wave 2: [2379, 2381] (Serpentis Spy, Serpentis Chief Spy)
     let wave_defs = vec![vec![2370, 2372], vec![2379, 2381]];
     let wave1_balls = create_custom_encounter_site(
@@ -546,7 +552,6 @@ async fn test_encounter_site_destruction_trigger_and_wave_progression() {
     });
 
     // Deal lethal weapon damage in space to the designated trigger NPC
-    let handle = ctx.systems.get_or_spawn(SYS_JITA);
     let lethal_damage = DamageVector {
         em: 50_000.0,
         thermal: 50_000.0,

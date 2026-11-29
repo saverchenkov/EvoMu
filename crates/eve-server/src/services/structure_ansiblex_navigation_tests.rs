@@ -674,9 +674,159 @@ async fn ansiblex_error_branches_acl_mass_scramble_warp_and_multi_ozone_stacks()
         assert!(!snap.items.contains_key(&910_601), "first ozone stack fully depleted");
         assert!(snap.items[&910_602].quantity < 5_000);
     });
-    let new_handle = ctx.systems.get_or_spawn(sys_b);
+    assert_eq!(
+        ctx.systems.last_wake_reason(sys_b),
+        Some(crate::system_actor::SystemWakeReason::SessionArrival(
+            crate::system_actor::SessionArrivalWakeReason::Jump,
+        ))
+    );
+    let new_handle = ctx.systems.get_handle(sys_b).expect("ansiblex jump must wake destination");
     let cs = new_handle.get_combat_state(ship_id).await.unwrap().unwrap();
     assert!(cs.is_cloaked);
     assert_eq!(cs.gate_cloak_remaining_ticks, 60);
     assert_eq!(cs.undock_invulnerable_remaining_ticks, 60);
+}
+
+#[tokio::test]
+async fn ansiblex_jump_insufficient_ozone_keeps_dest_cold_and_activation_failure_fails_closed() {
+    let ctx = test_ctx_with_clock(1_800_000_000);
+    let sov_systems: Vec<u32> = ctx
+        .sde
+        .solar_systems
+        .keys()
+        .copied()
+        .filter(|&sid| is_sovereign_nullsec_for_ansiblex(&ctx.sde, sid))
+        .take(80)
+        .collect();
+    let (sys_a, sys_b) = sov_systems
+        .iter()
+        .find_map(|&a| {
+            sov_systems.iter().find_map(|&b| {
+                (a != b
+                    && crate::services::space_destiny::space_nav_travel::distance_ly(&ctx, a, b)
+                        <= ANSIBLEX_MAX_RANGE_LY)
+                    .then_some((a, b))
+            })
+        })
+        .expect("sov nullsec Ansiblex pair within 5 LY");
+
+    let char_id = 910_961_i64;
+    let corp_id = 98_900_961_i64;
+    let ship_id = 910_962_i64;
+    let jb_a = 1_000_000_910_961_i64;
+    let jb_b = 1_000_000_910_962_i64;
+    let ozone_id = 910_963_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut ch = clone_char_with(snap, char_id, "JbFailPilot", corp_id, sys_a, ship_id);
+        ch.station_id = None;
+        ch.structure_id = None;
+        snap.characters.insert(char_id, ch);
+        snap.items.insert(
+            ship_id,
+            InventoryItemRecord {
+                item_id: ship_id,
+                type_id: 587,
+                owner_id: char_id,
+                location_id: sys_a as i64,
+                flag: eve_db::InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        for (sid, sys_id) in [(jb_a, sys_a), (jb_b, sys_b)] {
+            snap.structures.insert(
+                sid,
+                UpwellStructureRecord {
+                    structure_id: sid,
+                    type_id: ANSIBLEX_TYPE_ID,
+                    owner_corp_id: corp_id,
+                    solar_system_id: sys_id,
+                    name: format!("Ansiblex_{sid}"),
+                    position: [10_000.0, 0.0, 0.0],
+                    state: "ShieldVulnerable".into(),
+                    quantum_core_installed: true,
+                    fuel_blocks: 500,
+                    shield_hp: 100_000.0,
+                    armor_hp: 100_000.0,
+                    hull_hp: 100_000.0,
+                    reinforced_until_unix: 0,
+                    last_damage_tick: 0,
+                    last_damage_unix: 0,
+                    self_destruct_at_unix: None,
+                },
+            );
+        }
+        let mut ext = load_ext_state(snap);
+        ext.jump_bridge_links.insert(jb_a, jb_b);
+        save_ext_state(snap, &ext);
+    });
+
+    let sys_a_h = ctx
+        .systems
+        .wake_for_gm_command_async(sys_a, "test_setup")
+        .await
+        .expect("wake sys_a");
+    let _ = sys_a_h
+        .spawn_ball(Ball {
+            id: ship_id,
+            type_id: 587,
+            position: DVec3::new(10_500.0, 0.0, 0.0),
+            velocity: DVec3::ZERO,
+            max_velocity: 300.0,
+            inertia: 2.0,
+            mass: 1_000_000.0,
+            radius: 40.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Stop,
+        })
+        .await;
+
+    let mut sess = SessionState::new(910_961);
+    sess.user_id = Some(char_id as u64);
+    sess.character_id = Some(char_id);
+    sess.corporation_id = Some(corp_id);
+    sess.solar_system_id = Some(sys_a);
+    sess.ship_id = Some(ship_id);
+
+    // 1. InsufficientLiquidOzone rejects without waking cold dest sys_b
+    assert!(ctx.systems.get_handle(sys_b).is_none());
+    let oz_err = handle_cmd_jump_through_structure_stargate(&ctx, &mut sess, &[PyRep::Integer(jb_a)])
+        .await
+        .unwrap_err();
+    assert_eq!(oz_err.code, "InsufficientLiquidOzone");
+    assert!(ctx.systems.get_handle(sys_b).is_none());
+
+    // 2. Destination activation failure fails closed with SystemUnavailable BEFORE taking ship ball or consuming ozone/DB
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            ozone_id,
+            InventoryItemRecord {
+                item_id: ozone_id,
+                type_id: LIQUID_OZONE_TYPE_ID,
+                owner_id: corp_id,
+                location_id: jb_a,
+                flag: eve_db::InventoryFlag::StructureFuel,
+                quantity: 500,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+    ctx.systems.set_force_publish_wouldblock_for_test(true);
+    let act_err = handle_cmd_jump_through_structure_stargate(&ctx, &mut sess, &[PyRep::Integer(jb_a)])
+        .await
+        .unwrap_err();
+    ctx.systems.set_force_publish_wouldblock_for_test(false);
+    assert_eq!(act_err.code, "SystemUnavailable");
+    assert!(act_err.client_error.is_some());
+    assert!(sys_a_h.get_ball_snapshot(ship_id).await.unwrap().is_some());
+    assert!(ctx.systems.get_handle(sys_b).is_none());
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.characters[&char_id].solar_system_id, sys_a);
+        assert_eq!(snap.items[&ozone_id].quantity, 500);
+    });
 }

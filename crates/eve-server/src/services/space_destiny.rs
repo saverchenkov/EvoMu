@@ -711,6 +711,15 @@ async fn push_set_state_with_guard_and_bootstrap(
     Ok(())
 }
 
+fn system_unavailable_rpc_error(err: crate::system_actor::SystemActivationError) -> BridgeRpcError {
+    let msg = err.to_string();
+    BridgeRpcError::with_client_error(
+        "SystemUnavailable",
+        msg.clone(),
+        eve_proto::ClientError::CustomInfo(msg),
+    )
+}
+
 async fn handle_update_state_request_inner(
     ctx: &ServerContext,
     session: &SessionState,
@@ -762,7 +771,17 @@ async fn handle_update_state_request_inner(
         if !is_valid_docked_structure {
             return Ok(PyRep::None);
         }
-        let handle = ctx.systems.get_or_spawn(sys_id);
+        let handle = match ctx.systems.get_handle(sys_id) {
+            Some(h) => h,
+            None => ctx
+                .systems
+                .wake_for_session_arrival_async(
+                    sys_id,
+                    crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+                )
+                .await
+                .map_err(system_unavailable_rpc_error)?,
+        };
         let had_ball = handle
             .get_ball_snapshot(structure_id)
             .await
@@ -813,17 +832,34 @@ async fn handle_update_state_request_inner(
     let Some(ship_id) = session.ship_id else {
         return Ok(PyRep::None);
     };
-    // #1081 Req 3: Emit DoSimClockRebase once on space entry (login/undock/jump) into a lagged
-    // or dilated system; never on beyonce bind and never repeatedly on normal ticks.
-    let _ = crate::services::serverops_cluster::emit_sim_clock_rebase_on_entry_if_needed(
-        ctx, char_id, sys_id,
-    );
-    sync_ship_cloak_and_mjfg_from_fitting(ctx, char_id, sys_id, ship_id).await;
-    let _ = crate::services::pve_dungeon_runtime::on_dungeon_approach(
-        ctx, char_id, sys_id, ship_id, None,
-    )
-    .await;
-    let handle = ctx.systems.get_or_spawn(sys_id);
+    let handle = match ctx.systems.get_handle(sys_id) {
+        Some(h) => h,
+        None => {
+            let verified_in_space = ctx.db.with_snapshot(|snap| {
+                let Some(ch) = snap.characters.get(&char_id) else {
+                    return false;
+                };
+                ch.station_id.is_none()
+                    && ch.structure_id.is_none()
+                    && ch.solar_system_id == sys_id
+                    && ch.active_ship_id == ship_id
+                    && snap
+                        .items
+                        .get(&ship_id)
+                        .is_some_and(|item| item.location_id == sys_id as i64)
+            });
+            if !verified_in_space {
+                return Ok(PyRep::None);
+            }
+            ctx.systems
+                .wake_for_session_arrival_async(
+                    sys_id,
+                    crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+                )
+                .await
+                .map_err(system_unavailable_rpc_error)?
+        }
+    };
     let mut spawned_new_ball = false;
     let ship_ball = match handle
         .get_ball_snapshot(ship_id)
@@ -917,6 +953,16 @@ async fn handle_update_state_request_inner(
             ball
         }
     };
+    // #1081 Req 3: Emit DoSimClockRebase once on space entry (login/undock/jump) into a lagged
+    // or dilated system; never on beyonce bind and never repeatedly on normal ticks.
+    let _ = crate::services::serverops_cluster::emit_sim_clock_rebase_on_entry_if_needed(
+        ctx, char_id, sys_id,
+    );
+    sync_ship_cloak_and_mjfg_from_fitting(ctx, char_id, sys_id, ship_id).await;
+    let _ = crate::services::pve_dungeon_runtime::on_dungeon_approach(
+        ctx, char_id, sys_id, ship_id, None,
+    )
+    .await;
     let mut did_warp_finish = false;
     if matches!(ship_ball.mode, MovementMode::Stop) {
         if handle.consume_warp_finished(ship_id) {
