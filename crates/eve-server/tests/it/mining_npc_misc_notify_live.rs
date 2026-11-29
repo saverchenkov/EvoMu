@@ -45,11 +45,8 @@ async fn bind_oid(ctx: &ServerContext, sess: &mut SessionState, service: &str, b
     let res = rpc(ctx, sess, service, "MachoBindObject", &[bind_param, PyRep::None])
         .await
         .expect("MachoBindObject");
-    match res {
-        PyRep::Tuple(outer) => outer[0].as_i64().expect("bound oid") as u64,
-        PyRep::Integer(oid) => oid as u64,
-        other => panic!("unexpected MachoBindObject response: {other:?}"),
-    }
+    eve_testkit::client_harness::extract_bound_id_from_wire_rep(&res)
+        .unwrap_or_else(|| panic!("unexpected MachoBindObject response: {res:?}"))
 }
 
 fn rep_list(rep: &PyRep) -> &[PyRep] {

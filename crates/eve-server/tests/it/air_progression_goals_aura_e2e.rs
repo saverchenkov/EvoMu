@@ -1162,11 +1162,8 @@ async fn career_program_warp_arrival_dedup_and_corp_fw_enlist_e2e() {
         )
         .await
         .expect("MachoBindObject beyonce");
-    let beyonce_oid = match &bind_res {
-        PyRep::Tuple(outer) => outer[0].as_i64().expect("beyonce bound_id integer") as u64,
-        PyRep::Integer(oid) => *oid as u64,
-        other => panic!("unexpected MachoBindObject response: {other:?}"),
-    };
+    let beyonce_oid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bind_res)
+        .unwrap_or_else(|| panic!("unexpected MachoBindObject response: {bind_res:?}"));
 
     ctx.dispatch_rpc(
         &mut k_sess,

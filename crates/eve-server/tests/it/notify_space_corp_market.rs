@@ -1456,7 +1456,7 @@ async fn notify_batch9_facilities_industry_trade_and_repackage_errors() {
         }
     });
     sess_a.station_id = Some(JITA_STATION);
-    let trade_bid = rpc(
+    let trade_rep = rpc(
         &ctx,
         &mut sess_a,
         "trademgr",
@@ -1464,15 +1464,15 @@ async fn notify_batch9_facilities_industry_trade_and_repackage_errors() {
         &[PyRep::Integer(PILOT_B)],
     )
     .await
-    .expect("InitiateTrade")
-    .as_i64()
-    .unwrap_or(0);
+    .expect("InitiateTrade");
+    let trade_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&trade_rep)
+        .expect("InitiateTrade bound id");
     let trade_id = rpc(
         &ctx,
         &mut sess_a,
         "trademgr",
         "List",
-        &[PyRep::Integer(trade_bid)],
+        &[PyRep::Integer(trade_bid as i64)],
     )
     .await
     .expect("List trade")
@@ -3433,11 +3433,9 @@ async fn test_batch3_container_password_and_cache_invalidation() {
     )
     .await
     .unwrap();
-    let mgr_oid = match &bind {
-        PyRep::Tuple(parts) => parts[0].as_i64().unwrap() as u64,
-        _ => panic!("expected MachoBindObject tuple"),
-    };
-    let bound_id = ctx
+    let mgr_oid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bind)
+        .expect("expected MachoBindObject bound id");
+    let bound_rep = ctx
         .dispatch_rpc(
             &mut sess,
             "invbroker",
@@ -3448,9 +3446,9 @@ async fn test_batch3_container_password_and_cache_invalidation() {
             None,
         )
         .await
-        .unwrap()
-        .as_i64()
-        .unwrap() as u64;
+        .unwrap();
+    let bound_id = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bound_rep)
+        .expect("expected GetInventoryFromId bound id");
     drain_all(&ctx, PILOT_A);
 
     // Set general password (which = 1)

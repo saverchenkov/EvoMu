@@ -139,8 +139,8 @@ async fn gm_pilot_fitted_in_space(
     ok(ctx, &mut sess, "stationSvc", "Undock", &[]).await;
     common::slash_cmd(ctx, &mut sess, &format!("/tr {sys_id}")).await;
     sess.ship_id = Some(ship_id);
-    let PyRep::Tuple(bound) = ok(ctx, &mut sess, "beyonce", "MachoBindObject", &[int(i64::from(sys_id)), PyRep::None]).await else { panic!("bind") };
-    let beyonce = bound[0].as_i64().unwrap() as u64;
+    let bound = ok(ctx, &mut sess, "beyonce", "MachoBindObject", &[int(i64::from(sys_id)), PyRep::None]).await;
+    let beyonce = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bound).expect("bind");
     ctx.advance_secs(31);
     common::slash_cmd(ctx, &mut sess, "/heal").await;
     (LivePilot { sess, char_id, ship_id, beyonce }, fitted_ids)
@@ -152,9 +152,10 @@ async fn list_bound_inv(ctx: &ServerContext, sess: &mut SessionState, loc_id: i6
         rpc(ctx, sess, "invbroker", "List", &list_args).await?
     } else {
         let mgr_loc = sess.station_id.or(sess.structure_id).or_else(|| sess.solar_system_id.map(i64::from)).unwrap();
-        let PyRep::Tuple(m) = ok(ctx, sess, "invbroker", "MachoBindObject", &[int(mgr_loc), PyRep::None]).await else { return Ok(Vec::new()); };
-        let inv_mgr = m[0].as_i64().unwrap() as u64;
-        let cont_id = ctx.dispatch_rpc(sess, "invbroker", Some(inv_mgr), "GetInventoryFromId", &[int(loc_id), int(0)], &HashMap::new(), None).await?.as_i64().unwrap() as u64;
+        let inv_bind = ok(ctx, sess, "invbroker", "MachoBindObject", &[int(mgr_loc), PyRep::None]).await;
+        let Some(inv_mgr) = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&inv_bind) else { return Ok(Vec::new()); };
+        let cont_rep = ctx.dispatch_rpc(sess, "invbroker", Some(inv_mgr), "GetInventoryFromId", &[int(loc_id), int(0)], &HashMap::new(), None).await?;
+        let cont_id = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&cont_rep).expect("container bound id");
         ctx.dispatch_rpc(sess, "invbroker", Some(cont_id), "List", &list_args, &HashMap::new(), None).await?
     };
     Ok(rep.crowset_rows().unwrap_or_default().to_vec())

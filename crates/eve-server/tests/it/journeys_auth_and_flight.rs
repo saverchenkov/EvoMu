@@ -44,10 +44,8 @@ async fn call_bound_rpc(
 }
 
 fn bound_id_from_tuple(rep: &PyRep) -> u64 {
-    match rep {
-        PyRep::Tuple(t) if !t.is_empty() => t[0].as_i64().unwrap_or(1) as u64,
-        other => other.as_i64().unwrap_or(1) as u64,
-    }
+    eve_testkit::client_harness::extract_bound_id_from_wire_rep(rep)
+        .unwrap_or_else(|| panic!("expected bound id, got {rep:?}"))
 }
 
 #[tokio::test]

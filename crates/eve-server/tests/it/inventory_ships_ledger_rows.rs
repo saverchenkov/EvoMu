@@ -1482,9 +1482,9 @@ async fn avatar_upwell_keepstar_and_venture_station_overfilled_cargo_and_bays() 
     )
     .await
     .expect("bind structure invbroker");
-    let PyRep::Tuple(ks_parts) = &ks_bind else { panic!("MachoBindObject tuple") };
-    let ks_mgr = ks_parts[0].as_i64().unwrap() as u64;
-    let avatar_inv = ctx
+    let ks_mgr = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&ks_bind)
+        .expect("bind structure invbroker oid");
+    let avatar_inv_rep = ctx
         .dispatch_rpc(
             &mut s1,
             "invbroker",
@@ -1495,9 +1495,9 @@ async fn avatar_upwell_keepstar_and_venture_station_overfilled_cargo_and_bays() 
             None,
         )
         .await
-        .expect("GetInventoryFromId(Avatar)")
-        .as_i64()
-        .unwrap() as u64;
+        .expect("GetInventoryFromId(Avatar)");
+    let avatar_inv = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&avatar_inv_rep)
+        .expect("GetInventoryFromId(Avatar) oid");
 
     // Bound ShipCargo Add(isotopes_id, keepstar_id) targets Avatar cargo (flag 5) -> overfilled -> available=0.0.
     let err_1290 = ctx
@@ -1633,9 +1633,9 @@ async fn avatar_upwell_keepstar_and_venture_station_overfilled_cargo_and_bays() 
     )
     .await
     .expect("bind structure invbroker for C2");
-    let PyRep::Tuple(ks2_parts) = &ks_bind_2 else { panic!("MachoBindObject tuple") };
-    let ks_mgr_2 = ks2_parts[0].as_i64().unwrap() as u64;
-    let avatar_inv_2 = ctx
+    let ks_mgr_2 = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&ks_bind_2)
+        .expect("bind structure invbroker oid for C2");
+    let avatar_inv_2_rep = ctx
         .dispatch_rpc(
             &mut s2,
             "invbroker",
@@ -1646,9 +1646,9 @@ async fn avatar_upwell_keepstar_and_venture_station_overfilled_cargo_and_bays() 
             None,
         )
         .await
-        .expect("fleetmate GetInventoryFromId(Avatar)")
-        .as_i64()
-        .unwrap() as u64;
+        .expect("fleetmate GetInventoryFromId(Avatar)");
+    let avatar_inv_2 = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&avatar_inv_2_rep)
+        .expect("fleetmate GetInventoryFromId(Avatar) oid");
     ctx.dispatch_rpc(
         &mut s2,
         "invbroker",
@@ -1721,9 +1721,9 @@ async fn avatar_upwell_keepstar_and_venture_station_overfilled_cargo_and_bays() 
     )
     .await
     .expect("bind station invbroker");
-    let PyRep::Tuple(st_parts) = &st_bind else { panic!("MachoBindObject tuple") };
-    let st_mgr = st_parts[0].as_i64().unwrap() as u64;
-    let venture_inv = ctx
+    let st_mgr = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&st_bind)
+        .expect("bind station invbroker oid");
+    let venture_inv_rep = ctx
         .dispatch_rpc(
             &mut s1,
             "invbroker",
@@ -1734,9 +1734,9 @@ async fn avatar_upwell_keepstar_and_venture_station_overfilled_cargo_and_bays() 
             None,
         )
         .await
-        .expect("GetInventoryFromId(Venture)")
-        .as_i64()
-        .unwrap() as u64;
+        .expect("GetInventoryFromId(Venture)");
+    let venture_inv = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&venture_inv_rep)
+        .expect("GetInventoryFromId(Venture) oid");
 
     let err_1301 = ctx
         .dispatch_rpc(

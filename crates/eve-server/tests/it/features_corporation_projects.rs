@@ -174,11 +174,8 @@ async fn bind_invbroker(ctx: &ServerContext, sess: &mut SessionState, sys_id: u3
         )
         .await
         .expect("bind invbroker");
-    match bind {
-        PyRep::Tuple(parts) => parts[0].as_i64().unwrap() as u64,
-        PyRep::Integer(i) => i as u64,
-        other => panic!("unexpected bind rep {other:?}"),
-    }
+    eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bind)
+        .unwrap_or_else(|| panic!("unexpected bind rep {bind:?}"))
 }
 
 async fn total_lp_via_rpc(ctx: &ServerContext, sess: &mut SessionState) -> i64 {
@@ -260,13 +257,17 @@ async fn test_b41_insurgency_laundering_roamer_drops_fob_and_war_hq_crates() {
     let ew_pos = sys_h.get_ball_snapshot(enf_wreck_id).await.unwrap().unwrap().1.position;
     let _ = sys_h.set_ball_position(pir_ship, ew_pos + DVec3::new(500.0, 0.0, 0.0)).await;
     let mgr_pir = bind_invbroker(&ctx, &mut s_pir, front_sys).await;
-    let pir_ship_inv = ctx.dispatch_rpc(&mut s_pir, "invbroker", Some(mgr_pir), "GetInventoryFromId", &[PyRep::Integer(pir_ship), PyRep::Integer(0)], &HashMap::new(), None).await.unwrap().as_i64().unwrap() as u64;
+    let pir_ship_inv_rep = ctx.dispatch_rpc(&mut s_pir, "invbroker", Some(mgr_pir), "GetInventoryFromId", &[PyRep::Integer(pir_ship), PyRep::Integer(0)], &HashMap::new(), None).await.unwrap();
+    let pir_ship_inv = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&pir_ship_inv_rep)
+        .unwrap_or_else(|| panic!("expected bound inv id for pir_ship, got {pir_ship_inv_rep:?}"));
     ctx.dispatch_rpc(&mut s_pir, "invbroker", Some(pir_ship_inv), "Add", &[PyRep::Integer(cache_item_id), PyRep::Integer(enf_wreck_id), PyRep::Integer(5)], &HashMap::new(), None).await.expect("loot 78848");
 
     let pw_pos = sys_h.get_ball_snapshot(pir_wreck_id).await.unwrap().unwrap().1.position;
     let _ = sys_h.set_ball_position(emp_ship, pw_pos + DVec3::new(500.0, 0.0, 0.0)).await;
     let mgr_emp = bind_invbroker(&ctx, &mut s_emp, front_sys).await;
-    let emp_ship_inv = ctx.dispatch_rpc(&mut s_emp, "invbroker", Some(mgr_emp), "GetInventoryFromId", &[PyRep::Integer(emp_ship), PyRep::Integer(0)], &HashMap::new(), None).await.unwrap().as_i64().unwrap() as u64;
+    let emp_ship_inv_rep = ctx.dispatch_rpc(&mut s_emp, "invbroker", Some(mgr_emp), "GetInventoryFromId", &[PyRep::Integer(emp_ship), PyRep::Integer(0)], &HashMap::new(), None).await.unwrap();
+    let emp_ship_inv = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&emp_ship_inv_rep)
+        .unwrap_or_else(|| panic!("expected bound inv id for emp_ship, got {emp_ship_inv_rep:?}"));
     ctx.dispatch_rpc(&mut s_emp, "invbroker", Some(emp_ship_inv), "Add", &[PyRep::Integer(seq_item_id), PyRep::Integer(pir_wreck_id), PyRep::Integer(5)], &HashMap::new(), None).await.expect("loot 78857");
 
     // Move Pirate & Empire pilots to Guristas FOB system and test >= 3 negative itemTrader RPCs.
@@ -425,7 +426,9 @@ async fn test_b41_insurgency_mining_ambush_ransom_rescue_destroy_and_lp_split() 
 
     let wpos = sys_h.get_ball_snapshot(rorq_wreck_id).await.unwrap().unwrap().1.position;
     let _ = sys_h.set_ball_position(p0_sid, wpos + DVec3::new(800.0, 0.0, 0.0)).await;
-    let ship_inv = ctx.dispatch_rpc(&mut pir_pilots[0].2, "invbroker", Some(mgr), "GetInventoryFromId", &[PyRep::Integer(p0_sid), PyRep::Integer(0)], &HashMap::new(), None).await.unwrap().as_i64().unwrap() as u64;
+    let ship_inv_rep = ctx.dispatch_rpc(&mut pir_pilots[0].2, "invbroker", Some(mgr), "GetInventoryFromId", &[PyRep::Integer(p0_sid), PyRep::Integer(0)], &HashMap::new(), None).await.unwrap();
+    let ship_inv = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&ship_inv_rep)
+        .unwrap_or_else(|| panic!("expected bound inv id for p0_sid, got {ship_inv_rep:?}"));
     assert_eq!(ctx.dispatch_rpc(&mut pir_pilots[0].2, "invbroker", Some(ship_inv), "Add", &[PyRep::Integer(rorq_loot_id), PyRep::Integer(rorq_wreck_id), PyRep::Integer(5), PyRep::Integer(0)], &HashMap::new(), None).await.unwrap_err().code, "InvalidQuantity");
     ctx.dispatch_rpc(&mut pir_pilots[0].2, "invbroker", Some(ship_inv), "Add", &[PyRep::Integer(rorq_loot_id), PyRep::Integer(rorq_wreck_id), PyRep::Integer(5)], &HashMap::new(), None).await.expect("Loot ORE Rorqual Wreck");
     assert_eq!(ctx.db.with_snapshot(|s| s.items.get(&rorq_loot_id).unwrap().location_id), p0_sid);

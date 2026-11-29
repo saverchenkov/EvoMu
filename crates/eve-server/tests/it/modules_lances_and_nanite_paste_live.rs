@@ -106,8 +106,8 @@ async fn spawn_fitted_pilot_in_space(
     let bind = ctx.dispatch_rpc(&mut sess, "beyonce", None, "MachoBindObject", &[PyRep::Integer(i64::from(sys_id)), PyRep::None], &kw, None)
         .await
         .expect("beyonce.MachoBindObject");
-    let PyRep::Tuple(bound) = bind else { panic!("bind tuple") };
-    let beyonce = bound[0].as_i64().expect("beyonce bound id") as u64;
+    let beyonce = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bind)
+        .expect("beyonce bound id");
     ctx.advance_secs(31);
     let _ = sess.drain_notifications();
     let _ = ctx.drain_notifications_for_char(char_id);

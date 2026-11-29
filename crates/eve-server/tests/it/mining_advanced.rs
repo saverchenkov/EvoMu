@@ -1778,8 +1778,8 @@ async fn test_mn18_mining_missions_and_career_goals_from_ledger() {
         .dispatch_rpc(&mut sess, "agentMgr", None, "MachoBindObject", &[PyRep::Integer(mining_agent_id), PyRep::None], &kw, None)
         .await
         .expect("MachoBindObject on agentMgr");
-    let PyRep::Tuple(bind_tuple) = bind_res else { panic!("Expected Tuple") };
-    let agent_oid = bind_tuple[0].as_i64().unwrap() as u64;
+    let agent_oid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bind_res)
+        .unwrap_or_else(|| panic!("expected bound id from MachoBindObject, got {bind_res:?}"));
 
     let offer_res = ctx
         .dispatch_rpc(&mut sess, "agentMgr", Some(agent_oid), "DoAction", &[PyRep::Integer(2)], &kw, None)

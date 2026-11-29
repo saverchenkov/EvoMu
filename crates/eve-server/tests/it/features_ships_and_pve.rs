@@ -290,10 +290,8 @@ async fn test_blockade_runner_cargo_scan_immunity_and_frigate_escape_bay() {
         )
         .await
         .expect("MachoBindObject");
-    let mgr_oid = match &bind {
-        PyRep::Tuple(parts) => parts[0].as_i64().unwrap_or(0) as u64,
-        _ => 0,
-    };
+    let mgr_oid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bind)
+        .expect("invbroker MachoBindObject bound id");
     let ship_inv = ctx
         .dispatch_rpc(
             &mut s1,
@@ -306,7 +304,8 @@ async fn test_blockade_runner_cargo_scan_immunity_and_frigate_escape_bay() {
         )
         .await
         .expect("GetInventoryFromId");
-    let ship_oid = ship_inv.as_i64().unwrap_or(0) as u64;
+    let ship_oid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&ship_inv)
+        .expect("GetInventoryFromId ship bound id");
     let add_res = ctx
         .dispatch_rpc(
             &mut s1,

@@ -143,11 +143,9 @@ async fn notify_b30_operations_and_container_password() {
     )
     .await
     .expect("MachoBindObject");
-    let mgr_oid = match &bind {
-        PyRep::Tuple(parts) => parts[0].as_i64().expect("mgr bound id") as u64,
-        _ => panic!("expected MachoBindObject tuple"),
-    };
-    let oid = ctx
+    let mgr_oid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bind)
+        .expect("mgr bound id");
+    let oid_rep = ctx
         .dispatch_rpc(
             &mut sess_a,
             "invbroker",
@@ -158,9 +156,9 @@ async fn notify_b30_operations_and_container_password() {
             None,
         )
         .await
-        .expect("GetInventoryFromId")
-        .as_i64()
-        .expect("container bound id") as u64;
+        .expect("GetInventoryFromId");
+    let oid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&oid_rep)
+        .expect("container bound id");
     let _ = ctx.drain_notifications_for_char(PILOT_A);
 
     // Set initial config password (which = 2) and general password (which = 1) independently

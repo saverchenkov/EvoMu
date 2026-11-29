@@ -108,14 +108,16 @@ async fn test_journey_fleet() {
     let fleet_bind = call_rpc(&ctx, &mut sess1, "fleetObjectHandler", "MachoBindObject", &[PyRep::Integer(fleet_id), PyRep::None])
         .await
         .expect("fleetObjectHandler bind");
-    let fleet_bid = match fleet_bind { PyRep::Tuple(t) => t[0].as_i64().unwrap_or(1) as u64, other => other.as_i64().unwrap_or(1) as u64 };
+    let fleet_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&fleet_bind)
+        .expect("fleetObjectHandler bound id");
     ctx.dispatch_rpc(&mut sess1, "fleetObjectHandler", Some(fleet_bid), "SetMotdEx", &[PyRep::String("Fleet Ops Ready".into())], &HashMap::new(), None)
         .await
         .expect("SetMotdEx");
     let fleet_bind2 = call_rpc(&ctx, &mut sess2, "fleetObjectHandler", "MachoBindObject", &[PyRep::Integer(fleet_id), PyRep::None])
         .await
         .expect("fleetObjectHandler bind 2");
-    let fleet_bid2 = match fleet_bind2 { PyRep::Tuple(t) => t[0].as_i64().unwrap_or(1) as u64, other => other.as_i64().unwrap_or(1) as u64 };
+    let fleet_bid2 = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&fleet_bind2)
+        .expect("fleetObjectHandler bound id 2");
     let motd = ctx.dispatch_rpc(&mut sess2, "fleetObjectHandler", Some(fleet_bid2), "GetMotd", &[], &HashMap::new(), None)
         .await
         .expect("GetMotd");
@@ -168,8 +170,8 @@ async fn test_journey_structures() {
     // 1. Undock, jump to Perimeter (30_000_144), & anchor an Astrahus (type 35832) in space
     call_rpc(&ctx, &mut sess, "ship", "Undock", &[]).await.expect("ship.Undock");
     let ship_id = sess.ship_id.unwrap();
-    let PyRep::Tuple(b_tup) = call_rpc(&ctx, &mut sess, "beyonce", "MachoBindObject", &[PyRep::Integer(30_000_142), PyRep::None]).await.unwrap() else { panic!("beyonce bind") };
-    let bey_bid = b_tup[0].as_i64().unwrap() as u64;
+    let bey_bind = call_rpc(&ctx, &mut sess, "beyonce", "MachoBindObject", &[PyRep::Integer(30_000_142), PyRep::None]).await.unwrap();
+    let bey_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bey_bind).expect("beyonce bind");
     let sg = ctx.sde.stargates().values().find(|g| g.from_solar_system_id == 30_000_142 && g.to_solar_system_id == 30_000_144).unwrap();
     let _ = ctx.systems.get_or_spawn(30_000_142).set_ball_position(ship_id, sg.position).await;
     eve_server::services::space_destiny::clear_session_change_timer(&ctx, 90_000_001);

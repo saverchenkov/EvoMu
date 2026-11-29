@@ -255,10 +255,8 @@ pub(crate) async fn undock_player_to_space(
     )
     .await
     .expect("beyonce.MachoBindObject");
-    let PyRep::Tuple(parts) = bind else {
-        panic!("expected tuple from MachoBindObject");
-    };
-    let beyonce_oid = parts[0].as_i64().expect("beyonce oid") as u64;
+    let beyonce_oid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bind)
+        .unwrap_or_else(|| panic!("expected bound id from MachoBindObject, got {bind:?}"));
     let ship_id = ctx
         .db
         .with_snapshot(|s| s.characters[&char_id].active_ship_id);

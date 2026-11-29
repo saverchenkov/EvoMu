@@ -27,8 +27,8 @@ async fn create_auth_session(ctx: &ServerContext, session_id: u64) -> SessionSta
 async fn bind_service_oid(ctx: &ServerContext, sess: &mut SessionState, service: &str, bind_param: PyRep) -> u64 {
     let kw = HashMap::new();
     let res = ctx.dispatch_rpc(sess, service, None, "MachoBindObject", &[bind_param, PyRep::None], &kw, None).await.expect("MachoBindObject failed");
-    let PyRep::Tuple(outer) = res else { panic!("Expected Tuple from MachoBindObject") };
-    outer[0].as_i64().expect("bound_id integer") as u64
+    eve_testkit::client_harness::extract_bound_id_from_wire_rep(&res)
+        .unwrap_or_else(|| panic!("Expected bound_id from MachoBindObject, got {res:?}"))
 }
 
 async fn activate_in_range(

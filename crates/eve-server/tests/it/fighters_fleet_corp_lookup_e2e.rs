@@ -235,8 +235,9 @@ async fn test_shard5_fighter_squadrons_heavy_bombs_support_and_rearm() {
         undock_at(&ctx, &mut p2, NULLSEC, DVec3::new(2_000.0, 0.0, 0.0)).await;
         undock_at(&ctx, &mut p3, NULLSEC, DVec3::new(10_000.0, 0.0, 0.0)).await;
         let bind = rpc(&ctx, &mut p3, "beyonce", "MachoBindObject", &[PyRep::Integer(i64::from(NULLSEC)), PyRep::None]).await.unwrap();
-        let beyonce_oid = match bind { PyRep::Tuple(parts) => parts[0].as_i64().unwrap(), _ => panic!("beyonce bind") };
-        ctx.dispatch_rpc(&mut p3, "beyonce", Some(beyonce_oid as u64), "CmdGotoPoint", &[PyRep::Real(10_000.0), PyRep::Real(0.0), PyRep::Real(0.0)], &std::collections::HashMap::new(), None).await.unwrap();
+        let beyonce_oid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bind)
+            .unwrap_or_else(|| panic!("beyonce bind: {bind:?}"));
+        ctx.dispatch_rpc(&mut p3, "beyonce", Some(beyonce_oid), "CmdGotoPoint", &[PyRep::Real(10_000.0), PyRep::Real(0.0), PyRep::Real(0.0)], &std::collections::HashMap::new(), None).await.unwrap();
         let sys = ctx.systems.get_or_spawn(NULLSEC);
         sys.set_ball_position(thanatos_ship, DVec3::new(10_000.0, 0.0, 0.0)).await;
         let _ = sys.step_manual(1.0).await;

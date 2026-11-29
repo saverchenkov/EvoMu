@@ -402,10 +402,8 @@ async fn test_phase_1_d1_to_d5_sde_sqlite_persistence_auth_sso_and_config() {
         )
         .await
         .expect("MachoBindObject invbroker on sess1");
-    let bound_id_sess1 = match bind_rsp1 {
-        PyRep::Tuple(t) => t[0].as_i64().expect("bound_id i64") as u64,
-        other => panic!("Expected Tuple from MachoBindObject, got {other:?}"),
-    };
+    let bound_id_sess1 = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bind_rsp1)
+        .unwrap_or_else(|| panic!("Expected bound object id from MachoBindObject, got {bind_rsp1:?}"));
 
     // 2. D-4: V24 `multiLoginBlocker.Login(computerhash)` + Alpha clone hardware concurrency + live session disconnect:
     // Verify Alpha-clone hardware concurrency across different accounts (`demo` and `other` both Alpha `clone_grade = 0`):
@@ -651,10 +649,8 @@ async fn test_phase_1_d1_to_d5_sde_sqlite_persistence_auth_sso_and_config() {
         )
         .await
         .expect("MachoBindObject invbroker on sess2");
-    let bound_id_sess2 = match bind_rsp2 {
-        PyRep::Tuple(t) => t[0].as_i64().expect("bound_id i64") as u64,
-        other => panic!("Expected Tuple from MachoBindObject, got {other:?}"),
-    };
+    let bound_id_sess2 = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bind_rsp2)
+        .unwrap_or_else(|| panic!("Expected bound object id from MachoBindObject, got {bind_rsp2:?}"));
 
     ctx.dispatch_rpc(
         &mut gm_sess,
