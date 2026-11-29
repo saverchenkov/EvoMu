@@ -6875,3 +6875,353 @@ async fn test_1477_r3_p1_mid_rpc_quasar_hangar_defers_undock_and_preserves_new_b
     assert!(ship_states[0].1.iter().any(|b| b.id == struct_id));
     assert!(ship_states[0].1.iter().any(|b| b.id == nearby_ball_id));
 }
+
+#[tokio::test]
+async fn test_1542_moon_extraction_decay_in_cold_system_performs_zero_cold_wakes() {
+    use eve_db::{
+        AsteroidRecord, InventoryFlag, InventoryItemRecord, MoonExtractionRecord,
+        PersistedSpaceObjectMeta,
+    };
+
+    let ctx = Arc::new(ServerContext::new());
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
+    let cold_sys_id = 30_000_144_u32;
+    let char_id = 90_000_001_i64;
+    let ast_id = 940_154_201_i64;
+    let struct_id = 940_154_202_i64;
+    let jetcan_id = 940_154_203_i64;
+    let now = ctx.now_unix_secs();
+
+    assert!(ctx.systems.get_handle(cold_sys_id).is_none());
+    assert_eq!(
+        ctx.systems.system_lifecycle_state(cold_sys_id),
+        crate::system_actor::SystemLifecycleState::Cold
+    );
+
+    let moon_id = ctx
+        .sde
+        .celestials_in_system(cold_sys_id)
+        .iter()
+        .find(|c| c.group_id == 8)
+        .map(|c| c.celestial_id as i64)
+        .unwrap_or(40_009_049);
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.asteroids.insert(
+            ast_id,
+            AsteroidRecord {
+                asteroid_id: ast_id,
+                solar_system_id: cold_sys_id,
+                belt_id: moon_id,
+                type_id: 45_490,
+                quantity: 5_000,
+                initial_quantity: 5_000,
+                position: (1_000.0, 0.0, 0.0),
+                radius: 500.0,
+            },
+        );
+        snap.moon_extractions.insert(
+            struct_id,
+            MoonExtractionRecord {
+                structure_id: struct_id,
+                moon_id,
+                extraction_start_unix: now.saturating_sub(10_000),
+                chunk_arrival_unix: now.saturating_sub(5_000),
+                natural_decay_unix: now + 3_600,
+                status: "Fractured".to_string(),
+                auto_fracture: false,
+                event_id: 1,
+                moon_ores: vec![(45_490, 1.0)],
+                spawned_asteroid_ids: vec![ast_id],
+            },
+        );
+        snap.items.insert(
+            jetcan_id,
+            InventoryItemRecord {
+                item_id: jetcan_id,
+                type_id: 23,
+                owner_id: char_id,
+                location_id: i64::from(cold_sys_id),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                dynamic_attributes: HashMap::new(),
+                source_mutaplasmid_id: None,
+                insured_payout_isk: 0.0,
+                is_blueprint_copy: false,
+                blueprint_runs_remaining: None,
+            },
+        );
+        snap.sp6_lifecycle.space_object_meta.insert(
+            jetcan_id,
+            PersistedSpaceObjectMeta {
+                created_unix: Some(now),
+                ..PersistedSpaceObjectMeta::default()
+            },
+        );
+    });
+
+    ctx.advance_secs(3_600);
+
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.moon_extractions[&struct_id].status, "Decayed");
+        assert!(snap.moon_extractions[&struct_id].spawned_asteroid_ids.is_empty());
+        assert!(!snap.asteroids.contains_key(&ast_id));
+        assert!(!snap.items.contains_key(&jetcan_id));
+        assert!(!snap.sp6_lifecycle.space_object_meta.contains_key(&jetcan_id));
+    });
+    assert!(
+        ctx.systems.get_handle(cold_sys_id).is_none(),
+        "decayed moon extraction and jetcan in Cold system must not wake SystemActor"
+    );
+    assert_eq!(
+        ctx.systems.system_lifecycle_state(cold_sys_id),
+        crate::system_actor::SystemLifecycleState::Cold
+    );
+    assert!(
+        ctx.systems
+            .recent_lifecycle_transitions()
+            .iter()
+            .all(|tr| tr.solar_system_id != cold_sys_id),
+        "cold system must record zero lifecycle transitions during moon extraction decay"
+    );
+}
+
+#[tokio::test]
+async fn test_1542_docked_wire_drain_and_post_rpc_never_wake_cold_system() {
+    use crate::outbound_sequencer::{DestinyStream, SessionWireState};
+    use crate::system_actor::SystemLifecycleState;
+
+    let ctx = Arc::new(ServerContext::new());
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
+    let cold_sys_id = 30_000_142_u32;
+    let station_id = 60_003_760_i64;
+    let struct_id = 1_040_001_542_001_i64;
+    let char_id = 90_000_001_i64;
+    let ship_id = 100_000_001_i64;
+    let session_id = 154_201_u64;
+    let client_id = 1_000_000_000_000_u64 + session_id;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = cold_sys_id;
+            ch.station_id = Some(station_id);
+            ch.structure_id = None;
+            ch.active_ship_id = ship_id;
+        }
+    });
+    ctx.db
+        .acquire_online_lock(1, session_id, Some(char_id), true, ctx.now_unix_secs())
+        .expect("acquire_online_lock");
+
+    assert!(ctx.systems.get_handle(cold_sys_id).is_none());
+    assert_eq!(
+        ctx.systems.system_lifecycle_state(cold_sys_id),
+        SystemLifecycleState::Cold
+    );
+
+    // 1) `drain_pending_tick_frames_for_wire_session` on a stale in-space wire session whose DB
+    //    character is docked (`was_in_space && !is_in_space`) must detach cleanly with 0 cold wakes.
+    let mut session = SessionState::new(session_id);
+    session.user_id = Some(1);
+    session.character_id = Some(char_id);
+    session.solar_system_id = Some(cold_sys_id);
+    session.station_id = None;
+    session.structure_id = None;
+    session.ship_id = Some(ship_id);
+    session.live_notify_listener = true;
+
+    let (_closed_tx, mut sys_rx) = tokio::sync::broadcast::channel(1);
+    let mut subscribed_sys_id = Some(cold_sys_id);
+    let mut wire_state = SessionWireState::new(session_id, client_id);
+    let _ep = wire_state.enter_space(Some(cold_sys_id));
+    let mut deferred_ship_id = None;
+    {
+        let mut wire_refs = CallReqWireRefs {
+            client_id,
+            sys_rx: &mut sys_rx,
+            subscribed_sys_id: &mut subscribed_sys_id,
+            wire_state: &mut wire_state,
+            deferred_ship_id: &mut deferred_ship_id,
+        };
+        let _ = drain_pending_tick_frames_for_wire_session(&ctx, &mut session, &mut wire_refs);
+    }
+    assert_eq!(session.station_id, Some(station_id));
+    assert!(subscribed_sys_id.is_none());
+    assert!(matches!(wire_state.destiny, DestinyStream::Detached));
+    assert!(ctx.systems.get_handle(cold_sys_id).is_none());
+    assert_eq!(
+        ctx.systems.system_lifecycle_state(cold_sys_id),
+        SystemLifecycleState::Cold
+    );
+
+    // 2) Repeat `drain_pending_tick_frames_for_wire_session` while already docked (`!is_in_space`).
+    {
+        let mut wire_refs = CallReqWireRefs {
+            client_id,
+            sys_rx: &mut sys_rx,
+            subscribed_sys_id: &mut subscribed_sys_id,
+            wire_state: &mut wire_state,
+            deferred_ship_id: &mut deferred_ship_id,
+        };
+        let _ = drain_pending_tick_frames_for_wire_session(&ctx, &mut session, &mut wire_refs);
+    }
+    assert!(ctx.systems.get_handle(cold_sys_id).is_none());
+
+    // 3) Post-RPC `execute_call_req_wire` transitioning from stale in-space wire state to docked
+    //    (`was_in_space && !is_in_space` via `charUnboundMgr.SelectCharacterID`) and subsequent
+    //    docked `account.GetCashBalance` must perform 0 cold wakes.
+    session.station_id = None;
+    session.structure_id = None;
+    session.solar_system_id = Some(cold_sys_id);
+    let _ep2 = wire_state.enter_space(Some(cold_sys_id));
+    subscribed_sys_id = Some(cold_sys_id);
+
+    let req_source = MachoAddress::Client {
+        client_id,
+        call_id: 1,
+        service: None,
+    };
+    let char_unbound_dest = MachoAddress::Node {
+        node_id: MACHO_PROXY_NODE_ID,
+        service: Some("charUnboundMgr".into()),
+        call_id: 0,
+    };
+    let account_dest = MachoAddress::Node {
+        node_id: MACHO_PROXY_NODE_ID,
+        service: Some("account".into()),
+        call_id: 0,
+    };
+    let kw = HashMap::new();
+
+    let sel_out = {
+        let mut wire_refs = CallReqWireRefs {
+            client_id,
+            sys_rx: &mut sys_rx,
+            subscribed_sys_id: &mut subscribed_sys_id,
+            wire_state: &mut wire_state,
+            deferred_ship_id: &mut deferred_ship_id,
+        };
+        execute_call_req_wire(
+            &ctx,
+            &mut session,
+            &mut wire_refs,
+            &req_source,
+            &char_unbound_dest,
+            "charUnboundMgr",
+            None,
+            "SelectCharacterID",
+            &[PyRep::Integer(char_id)],
+            &kw,
+        )
+        .await
+    };
+    assert!(
+        sel_out.rpc_result.is_ok(),
+        "docked SelectCharacterID must succeed: {:?}",
+        sel_out.rpc_result
+    );
+    assert_eq!(session.station_id, Some(station_id));
+    assert!(subscribed_sys_id.is_none());
+    assert!(matches!(wire_state.destiny, DestinyStream::Detached));
+    assert!(ctx.systems.get_handle(cold_sys_id).is_none());
+
+    let cash_out = {
+        let mut wire_refs = CallReqWireRefs {
+            client_id,
+            sys_rx: &mut sys_rx,
+            subscribed_sys_id: &mut subscribed_sys_id,
+            wire_state: &mut wire_state,
+            deferred_ship_id: &mut deferred_ship_id,
+        };
+        execute_call_req_wire(
+            &ctx,
+            &mut session,
+            &mut wire_refs,
+            &req_source,
+            &account_dest,
+            "account",
+            None,
+            "GetCashBalance",
+            &[PyRep::Integer(0)],
+            &kw,
+        )
+        .await
+    };
+    assert!(
+        cash_out.rpc_result.is_ok(),
+        "docked GetCashBalance must succeed: {:?}",
+        cash_out.rpc_result
+    );
+    assert!(ctx.systems.get_handle(cold_sys_id).is_none());
+
+    // 4) Structure-docked without View Outside (`was_in_space && !is_in_space` when View Outside
+    //    was already unbootstrapped) also detaches cleanly on both drain and post-RPC paths.
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.station_id = None;
+            ch.structure_id = Some(struct_id);
+        }
+    });
+    session.station_id = None;
+    session.structure_id = Some(struct_id);
+    let _ep3 = wire_state.enter_space(Some(cold_sys_id));
+    subscribed_sys_id = Some(cold_sys_id);
+    {
+        let mut wire_refs = CallReqWireRefs {
+            client_id,
+            sys_rx: &mut sys_rx,
+            subscribed_sys_id: &mut subscribed_sys_id,
+            wire_state: &mut wire_state,
+            deferred_ship_id: &mut deferred_ship_id,
+        };
+        let _ = drain_pending_tick_frames_for_wire_session(&ctx, &mut session, &mut wire_refs);
+    }
+    assert!(subscribed_sys_id.is_none());
+    assert!(matches!(wire_state.destiny, DestinyStream::Detached));
+    assert!(ctx.systems.get_handle(cold_sys_id).is_none());
+
+    let struct_cash_out = {
+        let mut wire_refs = CallReqWireRefs {
+            client_id,
+            sys_rx: &mut sys_rx,
+            subscribed_sys_id: &mut subscribed_sys_id,
+            wire_state: &mut wire_state,
+            deferred_ship_id: &mut deferred_ship_id,
+        };
+        execute_call_req_wire(
+            &ctx,
+            &mut session,
+            &mut wire_refs,
+            &req_source,
+            &account_dest,
+            "account",
+            None,
+            "GetCashBalance",
+            &[PyRep::Integer(0)],
+            &kw,
+        )
+        .await
+    };
+    assert!(
+        struct_cash_out.rpc_result.is_ok(),
+        "structure-docked GetCashBalance must succeed: {:?}",
+        struct_cash_out.rpc_result
+    );
+    assert!(
+        ctx.systems.get_handle(cold_sys_id).is_none(),
+        "docked RPCs and wire drain must never wake Cold solar system"
+    );
+    assert_eq!(
+        ctx.systems.system_lifecycle_state(cold_sys_id),
+        SystemLifecycleState::Cold
+    );
+    assert!(
+        ctx.systems
+            .recent_lifecycle_transitions()
+            .iter()
+            .all(|tr| tr.solar_system_id != cold_sys_id),
+        "cold system must record zero lifecycle transitions for docked wire session"
+    );
+}

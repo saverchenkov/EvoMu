@@ -1225,8 +1225,8 @@ impl TickRxSlot<'_> {
         }
     }
 
-    fn attach(&mut self, ctx: &ServerContext, sys_id: u32) {
-        let rx = ctx.systems.get_or_spawn(sys_id).subscribe();
+    fn attach_handle(&mut self, handle: &crate::system_actor::SystemHandle) {
+        let rx = handle.subscribe();
         match self {
             Self::Optional(slot) => **slot = Some(rx),
             Self::Borrowed(slot) => **slot = rx,
@@ -1884,8 +1884,22 @@ async fn execute_call_req_wire_inner(
             ctx.clear_pending_structure_view_outside_set_state_for_session(session.session_id);
         }
         if let Some(new_sys) = target_sys_id {
-            wire.sys_rx.attach(ctx, new_sys);
-            *wire.subscribed_sys_id = Some(new_sys);
+            let handle_opt = match ctx.systems.get_handle(new_sys) {
+                Some(h) => Some(h),
+                None => Box::pin(ctx.systems.wake_for_session_arrival_async(
+                    new_sys,
+                    crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+                ))
+                .await
+                .ok(),
+            };
+            if let Some(handle) = handle_opt {
+                wire.sys_rx.attach_handle(&handle);
+                *wire.subscribed_sys_id = Some(new_sys);
+            } else {
+                wire.sys_rx.detach();
+                *wire.subscribed_sys_id = None;
+            }
         } else {
             wire.sys_rx.detach();
             *wire.subscribed_sys_id = None;
@@ -2126,263 +2140,274 @@ async fn execute_call_req_wire_inner(
             ballpark_observer_id_for_session(session)
                 .or_else(|| ballpark_observer_id_for_session(&prev_session)),
         ) {
-            let sys_handle = ctx.systems.get_or_spawn(sys_id);
-            if is_shared_structure_observer(session, observer_id)
-                || is_shared_structure_observer(&prev_session, observer_id)
-            {
-                let lookup_ids = std::slice::from_ref(&observer_id);
-                let force_structure_refresh = pending_structure_set_state == Some(observer_id);
-                if effective_was_live && !force_structure_refresh {
-                    if let Some(sys_rx) = wire.sys_rx.as_mut() {
-                        let (_ep, next_live) = drain_pending_tick_batches_for_sys_with_watermark(
-                            ctx,
-                            sys_rx,
-                            sys_id,
-                            lookup_ids,
-                            wire.wire_state,
-                            None,
-                            &mut pending_tick_batches,
-                            &mut post_drain_tick_batches,
-                            session.session_id,
-                        );
-                        effective_was_live = next_live;
-                    }
-                }
-                if !effective_was_live || force_structure_refresh {
-                    if force_structure_refresh {
-                        pending_tick_batches.clear();
-                    }
-                    let allow_structure_resync = !is_structure_docked
-                        || session.character_id.is_some_and(|cid| {
-                            ctx.is_space_ballpark_bootstrapped(session.session_id, cid, sys_id)
-                        });
-                    post_drain_tick_batches.clear();
-                    if !allow_structure_resync {
-                        wire.wire_state.leave_space();
-                        wire.sys_rx.detach();
-                        *wire.subscribed_sys_id = None;
-                        is_in_space = false;
-                        is_scene_in_space =
-                            crate::outbound_scene_scope::is_active_structure_gunner(session);
-                    } else if let Some(sys_rx) = wire.sys_rx.as_mut() {
-                        let ep = wire.wire_state.current_epoch();
-                        match resync_set_state_with_sys_rx_with_mode_bounded(
-                            ctx,
-                            &sys_handle,
-                            sys_rx,
-                            sys_id,
-                            observer_id,
-                            lookup_ids,
-                            wire.wire_state,
-                            true,
-                            ask_timeout,
-                        )
-                        .await
-                        {
-                            Ok(Some(resynced)) => {
-                                post_drain_tick_batches = resynced.post_batches;
-                                post_rpc_direct_batch = build_destiny_batch(
-                                    ctx,
-                                    ep,
-                                    resynced.tick,
-                                    &resynced.events,
-                                    resynced.updates_pyrep,
-                                    lookup_ids,
-                                    SelfDestinyWireContext::NonDock,
-                                    crate::outbound_scene_scope::session_space_scope(ctx, session),
-                                );
-                            }
-                            Ok(None) => {}
-                            Err(timeout_err) => {
-                                post_rpc_timeout_err.get_or_insert(timeout_err);
-                            }
-                        }
-                    }
-                }
-            } else {
-                let min_stamp = wire
-                    .wire_state
-                    .wire_stamp_floor(wire.wire_state.current_epoch());
-                match bounded_actor_ask(
-                    wire.wire_state,
-                    "drain_observer_updates_with_seq",
-                    "post_rpc",
-                    ask_timeout,
-                    sys_handle.drain_observer_updates_with_seq_at(observer_id, min_stamp),
-                )
+            let sys_handle_opt = match ctx.systems.get_handle(sys_id) {
+                Some(h) => Some(h),
+                None if is_in_space => Box::pin(ctx.systems.wake_for_session_arrival_async(
+                    sys_id,
+                    crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+                ))
                 .await
+                .ok(),
+                None => None,
+            };
+            if let Some(sys_handle) = sys_handle_opt {
+                if is_shared_structure_observer(session, observer_id)
+                    || is_shared_structure_observer(&prev_session, observer_id)
                 {
-                    Ok((mut tick, mut obs_evs, mut updates_pyrep, watermark_seq)) => {
-                        sys_handle.record_warp_stops_from_events(&obs_evs);
-                        let has_set_state = obs_evs
-                            .iter()
-                            .any(|ev| matches!(ev, eve_destiny::DestinyEvent::SetState { .. }));
-                        let has_incremental_ship_handoff = obs_evs.iter().any(|ev| {
-                            matches!(
-                                ev,
-                                eve_destiny::DestinyEvent::AddBalls2 { .. }
-                                    | eve_destiny::DestinyEvent::RemoveBalls { .. }
-                                    | eve_destiny::DestinyEvent::RemoveBall { .. }
-                            )
-                        });
-                        let ship_changed_in_space = prev_undocked_space
-                            && is_undocked_space
-                            && session.ship_id != prev_session.ship_id;
-                        let same_system_live_ship_swap = ship_changed_in_space
-                            && effective_was_live
-                            && prev_session.solar_system_id == session.solar_system_id;
-                        let suppressed_ids =
-                            [observer_id, prev_session.ship_id.unwrap_or(observer_id)];
-                        let lookup_ids: &[i64] = if ship_changed_in_space {
-                            &suppressed_ids
-                        } else {
-                            std::slice::from_ref(&observer_id)
-                        };
-
-                        let mut ep = wire.wire_state.current_epoch();
-                        let mut post_lagged = false;
-                        if effective_was_live {
-                            if let Some(sys_rx) = wire.sys_rx.as_mut() {
-                                let (next_ep, next_live) =
-                                    drain_pending_tick_batches_for_sys_with_watermark(
-                                        ctx,
-                                        sys_rx,
-                                        sys_id,
-                                        lookup_ids,
-                                        wire.wire_state,
-                                        Some(watermark_seq),
-                                        &mut pending_tick_batches,
-                                        &mut post_drain_tick_batches,
-                                        session.session_id,
-                                    );
-                                ep = next_ep;
-                                effective_was_live = next_live;
-                                if !next_live && has_set_state {
-                                    post_lagged = true;
-                                }
-                            }
-                        } else if has_set_state {
-                            if let Some(sys_rx) = wire.sys_rx.as_mut() {
-                                post_lagged = drain_sys_rx_discarding_up_to_seq(
-                                    ctx,
-                                    sys_rx,
-                                    sys_id,
-                                    lookup_ids,
-                                    ep,
-                                    watermark_seq,
-                                    &mut post_drain_tick_batches,
-                                );
-                            }
+                    let lookup_ids = std::slice::from_ref(&observer_id);
+                    let force_structure_refresh = pending_structure_set_state == Some(observer_id);
+                    if effective_was_live && !force_structure_refresh {
+                        if let Some(sys_rx) = wire.sys_rx.as_mut() {
+                            let (_ep, next_live) = drain_pending_tick_batches_for_sys_with_watermark(
+                                ctx,
+                                sys_rx,
+                                sys_id,
+                                lookup_ids,
+                                wire.wire_state,
+                                None,
+                                &mut pending_tick_batches,
+                                &mut post_drain_tick_batches,
+                                session.session_id,
+                            );
+                            effective_was_live = next_live;
                         }
-
-                        let pre_max_stamp = pending_tick_batches
-                            .iter()
-                            .filter(|b| b.epoch == ep)
-                            .map(|b| b.stamp)
-                            .max();
-                        let stale_set_state_against_pre = has_set_state
-                            && !post_lagged
-                            && pre_max_stamp.is_some_and(|pre_st| (tick as u32) < pre_st);
-
-                        let mut blocked_invalid_structure_view = false;
-                        if ((!effective_was_live
-                            || (ship_changed_in_space
-                                && !same_system_live_ship_swap
-                                && !has_incremental_ship_handoff))
-                            && !has_set_state)
-                            || post_lagged
-                            || stale_set_state_against_pre
-                        {
-                            // Either this is a ballpark-init RPC, an in-space ship switch
-                            // (e.g. pod ejection `#970`), a `Lagged` resync (`ORD-5`), or a
-                            // concurrent 1Hz tick drained `SetState` between `MachoBindObject` and
-                            // this post-bind drain (`#845`), or buffered pre-watermark ticks
-                            // outstamped the drained `SetState` snapshot (`#933`): synthesize
-                            // `SetState` cleanly at the highest pre-batch/wire stamp floor.
-                            // Do not synthesize a View Outside SetState if `space_destiny` rejected the
-                            // structure (not bootstrapped in DB / missing or destroyed structure).
-                            let allow_structure_resync = !is_structure_docked
-                                || session.character_id.is_some_and(|cid| {
-                                    ctx.is_space_ballpark_bootstrapped(
-                                        session.session_id,
-                                        cid,
-                                        sys_id,
-                                    )
-                                });
-                            post_drain_tick_batches.clear();
-                            if !allow_structure_resync {
-                                blocked_invalid_structure_view = true;
-                                obs_evs.clear();
-                                updates_pyrep = PyRep::None;
-                                effective_was_live = false;
-                            } else if let Some(sys_rx) = wire.sys_rx.as_mut() {
-                                match resync_set_state_with_sys_rx_with_floor_bounded(
-                                    ctx,
-                                    &sys_handle,
-                                    sys_rx,
-                                    sys_id,
-                                    observer_id,
-                                    lookup_ids,
-                                    wire.wire_state,
-                                    false,
-                                    if stale_set_state_against_pre {
-                                        pre_max_stamp
-                                    } else {
-                                        None
-                                    },
-                                    ask_timeout,
-                                )
-                                .await
-                                {
-                                    Ok(Some(resynced)) => {
-                                        if stale_set_state_against_pre || post_lagged {
-                                            pending_tick_batches.clear();
-                                        }
-                                        tick = resynced.tick;
-                                        obs_evs = resynced.events;
-                                        updates_pyrep = resynced.updates_pyrep;
-                                        post_drain_tick_batches = resynced.post_batches;
-                                    }
-                                    Ok(None) => {
-                                        obs_evs.clear();
-                                        updates_pyrep = PyRep::None;
-                                        effective_was_live = false;
-                                    }
-                                    Err(timeout_err) => {
-                                        obs_evs.clear();
-                                        updates_pyrep = PyRep::None;
-                                        effective_was_live = false;
-                                        post_rpc_timeout_err.get_or_insert(timeout_err);
-                                    }
-                                }
-                            } else {
-                                obs_evs.clear();
-                                updates_pyrep = PyRep::None;
-                                effective_was_live = false;
-                            }
+                    }
+                    if !effective_was_live || force_structure_refresh {
+                        if force_structure_refresh {
+                            pending_tick_batches.clear();
                         }
-                        if blocked_invalid_structure_view {
+                        let allow_structure_resync = !is_structure_docked
+                            || session.character_id.is_some_and(|cid| {
+                                ctx.is_space_ballpark_bootstrapped(session.session_id, cid, sys_id)
+                            });
+                        post_drain_tick_batches.clear();
+                        if !allow_structure_resync {
                             wire.wire_state.leave_space();
                             wire.sys_rx.detach();
                             *wire.subscribed_sys_id = None;
                             is_in_space = false;
                             is_scene_in_space =
                                 crate::outbound_scene_scope::is_active_structure_gunner(session);
-                        } else if !obs_evs.is_empty() {
-                            post_rpc_direct_batch = build_destiny_batch(
+                        } else if let Some(sys_rx) = wire.sys_rx.as_mut() {
+                            let ep = wire.wire_state.current_epoch();
+                            match resync_set_state_with_sys_rx_with_mode_bounded(
                                 ctx,
-                                ep,
-                                tick,
-                                &obs_evs,
-                                updates_pyrep,
+                                &sys_handle,
+                                sys_rx,
+                                sys_id,
+                                observer_id,
                                 lookup_ids,
-                                SelfDestinyWireContext::NonDock,
-                                crate::outbound_scene_scope::session_space_scope(ctx, session),
-                            );
+                                wire.wire_state,
+                                true,
+                                ask_timeout,
+                            )
+                            .await
+                            {
+                                Ok(Some(resynced)) => {
+                                    post_drain_tick_batches = resynced.post_batches;
+                                    post_rpc_direct_batch = build_destiny_batch(
+                                        ctx,
+                                        ep,
+                                        resynced.tick,
+                                        &resynced.events,
+                                        resynced.updates_pyrep,
+                                        lookup_ids,
+                                        SelfDestinyWireContext::NonDock,
+                                        crate::outbound_scene_scope::session_space_scope(ctx, session),
+                                    );
+                                }
+                                Ok(None) => {}
+                                Err(timeout_err) => {
+                                    post_rpc_timeout_err.get_or_insert(timeout_err);
+                                }
+                            }
                         }
                     }
-                    Err(timeout_err) => {
-                        post_rpc_timeout_err.get_or_insert(timeout_err);
+                } else {
+                    let min_stamp = wire
+                        .wire_state
+                        .wire_stamp_floor(wire.wire_state.current_epoch());
+                    match bounded_actor_ask(
+                        wire.wire_state,
+                        "drain_observer_updates_with_seq",
+                        "post_rpc",
+                        ask_timeout,
+                        sys_handle.drain_observer_updates_with_seq_at(observer_id, min_stamp),
+                    )
+                    .await
+                    {
+                        Ok((mut tick, mut obs_evs, mut updates_pyrep, watermark_seq)) => {
+                            sys_handle.record_warp_stops_from_events(&obs_evs);
+                            let has_set_state = obs_evs
+                                .iter()
+                                .any(|ev| matches!(ev, eve_destiny::DestinyEvent::SetState { .. }));
+                            let has_incremental_ship_handoff = obs_evs.iter().any(|ev| {
+                                matches!(
+                                    ev,
+                                    eve_destiny::DestinyEvent::AddBalls2 { .. }
+                                        | eve_destiny::DestinyEvent::RemoveBalls { .. }
+                                        | eve_destiny::DestinyEvent::RemoveBall { .. }
+                                )
+                            });
+                            let ship_changed_in_space = prev_undocked_space
+                                && is_undocked_space
+                                && session.ship_id != prev_session.ship_id;
+                            let same_system_live_ship_swap = ship_changed_in_space
+                                && effective_was_live
+                                && prev_session.solar_system_id == session.solar_system_id;
+                            let suppressed_ids =
+                                [observer_id, prev_session.ship_id.unwrap_or(observer_id)];
+                            let lookup_ids: &[i64] = if ship_changed_in_space {
+                                &suppressed_ids
+                            } else {
+                                std::slice::from_ref(&observer_id)
+                            };
+
+                            let mut ep = wire.wire_state.current_epoch();
+                            let mut post_lagged = false;
+                            if effective_was_live {
+                                if let Some(sys_rx) = wire.sys_rx.as_mut() {
+                                    let (next_ep, next_live) =
+                                        drain_pending_tick_batches_for_sys_with_watermark(
+                                            ctx,
+                                            sys_rx,
+                                            sys_id,
+                                            lookup_ids,
+                                            wire.wire_state,
+                                            Some(watermark_seq),
+                                            &mut pending_tick_batches,
+                                            &mut post_drain_tick_batches,
+                                            session.session_id,
+                                        );
+                                    ep = next_ep;
+                                    effective_was_live = next_live;
+                                    if !next_live && has_set_state {
+                                        post_lagged = true;
+                                    }
+                                }
+                            } else if has_set_state {
+                                if let Some(sys_rx) = wire.sys_rx.as_mut() {
+                                    post_lagged = drain_sys_rx_discarding_up_to_seq(
+                                        ctx,
+                                        sys_rx,
+                                        sys_id,
+                                        lookup_ids,
+                                        ep,
+                                        watermark_seq,
+                                        &mut post_drain_tick_batches,
+                                    );
+                                }
+                            }
+
+                            let pre_max_stamp = pending_tick_batches
+                                .iter()
+                                .filter(|b| b.epoch == ep)
+                                .map(|b| b.stamp)
+                                .max();
+                            let stale_set_state_against_pre = has_set_state
+                                && !post_lagged
+                                && pre_max_stamp.is_some_and(|pre_st| (tick as u32) < pre_st);
+
+                            let mut blocked_invalid_structure_view = false;
+                            if ((!effective_was_live
+                                || (ship_changed_in_space
+                                    && !same_system_live_ship_swap
+                                    && !has_incremental_ship_handoff))
+                                && !has_set_state)
+                                || post_lagged
+                                || stale_set_state_against_pre
+                            {
+                                // Either this is a ballpark-init RPC, an in-space ship switch
+                                // (e.g. pod ejection `#970`), a `Lagged` resync (`ORD-5`), or a
+                                // concurrent 1Hz tick drained `SetState` between `MachoBindObject` and
+                                // this post-bind drain (`#845`), or buffered pre-watermark ticks
+                                // outstamped the drained `SetState` snapshot (`#933`): synthesize
+                                // `SetState` cleanly at the highest pre-batch/wire stamp floor.
+                                // Do not synthesize a View Outside SetState if `space_destiny` rejected the
+                                // structure (not bootstrapped in DB / missing or destroyed structure).
+                                let allow_structure_resync = !is_structure_docked
+                                    || session.character_id.is_some_and(|cid| {
+                                        ctx.is_space_ballpark_bootstrapped(
+                                            session.session_id,
+                                            cid,
+                                            sys_id,
+                                        )
+                                    });
+                                post_drain_tick_batches.clear();
+                                if !allow_structure_resync {
+                                    blocked_invalid_structure_view = true;
+                                    obs_evs.clear();
+                                    updates_pyrep = PyRep::None;
+                                    effective_was_live = false;
+                                } else if let Some(sys_rx) = wire.sys_rx.as_mut() {
+                                    match resync_set_state_with_sys_rx_with_floor_bounded(
+                                        ctx,
+                                        &sys_handle,
+                                        sys_rx,
+                                        sys_id,
+                                        observer_id,
+                                        lookup_ids,
+                                        wire.wire_state,
+                                        false,
+                                        if stale_set_state_against_pre {
+                                            pre_max_stamp
+                                        } else {
+                                            None
+                                        },
+                                        ask_timeout,
+                                    )
+                                    .await
+                                    {
+                                        Ok(Some(resynced)) => {
+                                            if stale_set_state_against_pre || post_lagged {
+                                                pending_tick_batches.clear();
+                                            }
+                                            tick = resynced.tick;
+                                            obs_evs = resynced.events;
+                                            updates_pyrep = resynced.updates_pyrep;
+                                            post_drain_tick_batches = resynced.post_batches;
+                                        }
+                                        Ok(None) => {
+                                            obs_evs.clear();
+                                            updates_pyrep = PyRep::None;
+                                            effective_was_live = false;
+                                        }
+                                        Err(timeout_err) => {
+                                            obs_evs.clear();
+                                            updates_pyrep = PyRep::None;
+                                            effective_was_live = false;
+                                            post_rpc_timeout_err.get_or_insert(timeout_err);
+                                        }
+                                    }
+                                } else {
+                                    obs_evs.clear();
+                                    updates_pyrep = PyRep::None;
+                                    effective_was_live = false;
+                                }
+                            }
+                            if blocked_invalid_structure_view {
+                                wire.wire_state.leave_space();
+                                wire.sys_rx.detach();
+                                *wire.subscribed_sys_id = None;
+                                is_in_space = false;
+                                is_scene_in_space =
+                                    crate::outbound_scene_scope::is_active_structure_gunner(session);
+                            } else if !obs_evs.is_empty() {
+                                post_rpc_direct_batch = build_destiny_batch(
+                                    ctx,
+                                    ep,
+                                    tick,
+                                    &obs_evs,
+                                    updates_pyrep,
+                                    lookup_ids,
+                                    SelfDestinyWireContext::NonDock,
+                                    crate::outbound_scene_scope::session_space_scope(ctx, session),
+                                );
+                            }
+                        }
+                        Err(timeout_err) => {
+                            post_rpc_timeout_err.get_or_insert(timeout_err);
+                        }
                     }
                 }
             }
@@ -3566,8 +3591,22 @@ pub async fn handle_macho_client_with_tracker(
                             ctx.flight_recorder.record_wire_state(&wire_state);
                             if let Some(new_sys) = target_sys_id {
                                 if sys_changed || structure_mode_changed {
-                                    sys_rx = Some(ctx.systems.get_or_spawn(new_sys).subscribe());
-                                    subscribed_sys_id = Some(new_sys);
+                                    let handle_opt = match ctx.systems.get_handle(new_sys) {
+                                        Some(h) => Some(h),
+                                        None => Box::pin(ctx.systems.wake_for_session_arrival_async(
+                                            new_sys,
+                                            crate::system_actor::SessionArrivalWakeReason::Jump,
+                                        ))
+                                        .await
+                                        .ok(),
+                                    };
+                                    if let Some(handle) = handle_opt {
+                                        sys_rx = Some(handle.subscribe());
+                                        subscribed_sys_id = Some(new_sys);
+                                    } else {
+                                        sys_rx = None;
+                                        subscribed_sys_id = None;
+                                    }
                                 }
                             }
                         }
@@ -3615,65 +3654,77 @@ pub async fn handle_macho_client_with_tracker(
                                         && prev_session.structure_id.is_none()
                                         && prev_session.solar_system_id == session.solar_system_id;
                                     if session_owns_char_notifications(&ctx, &session) {
-                                        let sys_handle = ctx.systems.get_or_spawn(sys_id);
-                                        if let Some(ship_swap) = sync_in_space_ship_swap_destiny(
-                                            &ctx,
-                                            &sys_handle,
-                                            rx,
-                                            &mut wire_state,
-                                            session_id,
-                                            sys_id,
-                                            new_ship_id,
-                                            prev_session.ship_id,
-                                            prev_in_same_space,
-                                        )
-                                        .await
-                                        {
-                                            if !session_owns_char_notifications(&ctx, &session) {
-                                                sys_rx = None;
-                                                subscribed_sys_id = None;
-                                                continue;
-                                            }
-                                            let swap_write_failed =
-                                                emit_tick_batches_with_observability(
-                                                    &ctx,
-                                                    &mut wire_state,
-                                                    &mut writer,
-                                                    client_id,
-                                                    &session,
-                                                    ship_swap.pre_batches,
-                                                    "pending_session_change_pre_tick",
-                                                )
-                                                .await
-                                                .is_err()
-                                                    || if let Some(batch) = ship_swap.direct_batch {
-                                                        emit_tick_batch_with_observability(
-                                                            &ctx,
-                                                            &mut wire_state,
-                                                            &mut writer,
-                                                            client_id,
-                                                            &session,
-                                                            batch,
-                                                            "pending_session_change_tick",
-                                                        )
-                                                        .await
-                                                        .is_err()
-                                                    } else {
-                                                        false
-                                                    }
-                                                    || emit_tick_batches_with_observability(
+                                        let sys_handle_opt = match ctx.systems.get_handle(sys_id) {
+                                            Some(h) => Some(h),
+                                            None => Box::pin(
+                                                ctx.systems.wake_for_session_arrival_async(
+                                                    sys_id,
+                                                    crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+                                                ),
+                                            )
+                                            .await
+                                            .ok(),
+                                        };
+                                        if let Some(sys_handle) = sys_handle_opt {
+                                            if let Some(ship_swap) = sync_in_space_ship_swap_destiny(
+                                                &ctx,
+                                                &sys_handle,
+                                                rx,
+                                                &mut wire_state,
+                                                session_id,
+                                                sys_id,
+                                                new_ship_id,
+                                                prev_session.ship_id,
+                                                prev_in_same_space,
+                                            )
+                                            .await
+                                            {
+                                                if !session_owns_char_notifications(&ctx, &session) {
+                                                    sys_rx = None;
+                                                    subscribed_sys_id = None;
+                                                    continue;
+                                                }
+                                                let swap_write_failed =
+                                                    emit_tick_batches_with_observability(
                                                         &ctx,
                                                         &mut wire_state,
                                                         &mut writer,
                                                         client_id,
                                                         &session,
-                                                        ship_swap.post_batches,
-                                                        "system_tick_broadcast",
+                                                        ship_swap.pre_batches,
+                                                        "pending_session_change_pre_tick",
                                                     )
                                                     .await
-                                                    .is_err();
-                                            if swap_write_failed {
-                                                break;
+                                                    .is_err()
+                                                        || if let Some(batch) = ship_swap.direct_batch {
+                                                            emit_tick_batch_with_observability(
+                                                                &ctx,
+                                                                &mut wire_state,
+                                                                &mut writer,
+                                                                client_id,
+                                                                &session,
+                                                                batch,
+                                                                "pending_session_change_tick",
+                                                            )
+                                                            .await
+                                                            .is_err()
+                                                        } else {
+                                                            false
+                                                        }
+                                                        || emit_tick_batches_with_observability(
+                                                            &ctx,
+                                                            &mut wire_state,
+                                                            &mut writer,
+                                                            client_id,
+                                                            &session,
+                                                            ship_swap.post_batches,
+                                                            "system_tick_broadcast",
+                                                        )
+                                                        .await
+                                                        .is_err();
+                                                if swap_write_failed {
+                                                    break;
+                                                }
                                             }
                                         }
                                     }
@@ -4904,46 +4955,59 @@ pub(crate) fn drain_pending_tick_frames_for_wire_session(
         }
     } else {
         let sys_id = session.solar_system_id.unwrap();
-        if *wire.subscribed_sys_id != Some(sys_id) {
-            *wire.sys_rx = ctx.systems.get_or_spawn(sys_id).subscribe();
-            *wire.subscribed_sys_id = Some(sys_id);
+        let mut subscribed_ok = *wire.subscribed_sys_id == Some(sys_id);
+        if !subscribed_ok {
+            if let Some(handle) = ctx.systems.get_handle(sys_id).or_else(|| {
+                ctx.systems
+                    .wake_for_session_arrival(
+                        sys_id,
+                        crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
+                    )
+                    .ok()
+            }) {
+                *wire.sys_rx = handle.subscribe();
+                *wire.subscribed_sys_id = Some(sys_id);
+                subscribed_ok = true;
+            }
         }
-        if let Some(observer_id) = ballpark_observer_id_for_session(session) {
-            let mut pending_batches = Vec::new();
-            let mut ignored_post = Vec::new();
-            let (_ep, effective_was_live) = drain_pending_tick_batches_for_sys_with_watermark(
-                ctx,
-                wire.sys_rx,
-                sys_id,
-                &[observer_id],
-                wire.wire_state,
-                None,
-                &mut pending_batches,
-                &mut ignored_post,
-                session.session_id,
-            );
-            if effective_was_live {
-                for batch in pending_batches {
-                    for sub_batch in crate::outbound_sequencer::normalize_server_destiny_batch(
-                        wire.wire_state,
-                        batch,
-                    ) {
-                        let (frame_opt, tick_events) =
-                            crate::outbound_sequencer::sequence_tick_with_events(
-                                wire.wire_state,
-                                sub_batch,
-                            );
-                        if !tick_events.is_empty() {
-                            record_sequencer_events(
-                                ctx,
-                                session.session_id,
-                                &tick_events,
-                                None,
-                                false,
-                            );
-                        }
-                        if let Some(frame) = frame_opt {
-                            out_frames.push(frame);
+        if subscribed_ok {
+            if let Some(observer_id) = ballpark_observer_id_for_session(session) {
+                let mut pending_batches = Vec::new();
+                let mut ignored_post = Vec::new();
+                let (_ep, effective_was_live) = drain_pending_tick_batches_for_sys_with_watermark(
+                    ctx,
+                    wire.sys_rx,
+                    sys_id,
+                    &[observer_id],
+                    wire.wire_state,
+                    None,
+                    &mut pending_batches,
+                    &mut ignored_post,
+                    session.session_id,
+                );
+                if effective_was_live {
+                    for batch in pending_batches {
+                        for sub_batch in crate::outbound_sequencer::normalize_server_destiny_batch(
+                            wire.wire_state,
+                            batch,
+                        ) {
+                            let (frame_opt, tick_events) =
+                                crate::outbound_sequencer::sequence_tick_with_events(
+                                    wire.wire_state,
+                                    sub_batch,
+                                );
+                            if !tick_events.is_empty() {
+                                record_sequencer_events(
+                                    ctx,
+                                    session.session_id,
+                                    &tick_events,
+                                    None,
+                                    false,
+                                );
+                            }
+                            if let Some(frame) = frame_opt {
+                                out_frames.push(frame);
+                            }
                         }
                     }
                 }
