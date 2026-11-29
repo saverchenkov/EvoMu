@@ -1922,9 +1922,19 @@ async fn turret_depletion_belt_and_ice_respawn_on_timer_and_downtime_while_non_b
         "belt_id == 0 dungeon rock must be evicted from actor_st.asteroids"
     );
 
-    // Phase 2: Timed respawn (try_step_manual -> respawn_due_asteroids_collecting) restores both belt rocks.
+    // Phase 2: Timed respawn (StepFullTick -> respawn_due_asteroids_collecting) restores both belt rocks.
     clock.advance_secs(4_000);
-    sys_h.try_step_manual(0.1);
+    let (step_tx, step_rx) = tokio::sync::oneshot::channel();
+    sys_h
+        .cmd_sender()
+        .send(crate::system_actor::SystemCommand::StepFullTick {
+            dt: 0.1,
+            wait_for_post_unlock: true,
+            reply: step_tx,
+        })
+        .await
+        .expect("send StepFullTick");
+    step_rx.await.expect("StepFullTick completed");
     assert!(sys_h.wait_for_post_unlock_barrier().await);
 
     let ore_timer = sys_h
