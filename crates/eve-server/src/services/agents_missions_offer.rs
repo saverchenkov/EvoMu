@@ -70,21 +70,9 @@ pub(super) async fn handle_mission_offer_action(
             let msg = format!(
                 "Your assignment '{title}' is currently in progress. Return here once your objectives are complete."
             );
-            let mut dlg = vec![
-                PyRep::Tuple(vec![
-                    PyRep::Integer(6),
-                    PyRep::String("Complete Mission".into()),
-                ]),
-                PyRep::Tuple(vec![
-                    PyRep::Integer(11),
-                    PyRep::String("Quit Mission".into()),
-                ]),
-            ];
+            let mut dlg = vec![super::dialogue_button(6), super::dialogue_button(11)];
             if agent_info.is_locator {
-                dlg.push(PyRep::Tuple(vec![
-                    PyRep::Integer(15),
-                    PyRep::String("Locate Character".into()),
-                ]));
+                dlg.push(super::dialogue_button(15));
             }
             return Some(Ok(PyRep::keyval([
                 ("missionID", PyRep::Integer(mid as i64)),
@@ -278,13 +266,7 @@ pub(super) async fn handle_mission_offer_action(
                     ("missionState", PyRep::Integer(0)),
                     ("briefing", PyRep::String(greeting.clone())),
                     ("agentSays", PyRep::String(greeting)),
-                    (
-                        "dialogue",
-                        PyRep::List(vec![PyRep::Tuple(vec![
-                            PyRep::Integer(12),
-                            PyRep::String("Start Research".into()),
-                        ])]),
-                    ),
+                    ("dialogue", PyRep::List(vec![super::dialogue_button(12)])),
                 ])));
             }
             return Some(Err(BridgeRpcError {
@@ -528,7 +510,7 @@ pub(super) async fn handle_mission_offer_action(
     match res {
         Ok((mission_id, title, briefing, objectives, dest_sid)) => {
             let expiry_unix = now + offer_dur;
-            let dialogue = PyRep::List(vec![PyRep::Tuple(vec![PyRep::Integer(3), PyRep::String("Accept".into())]), PyRep::Tuple(vec![PyRep::Integer(9), PyRep::String("Decline".into())])]);
+            let dialogue = PyRep::List(vec![super::dialogue_button(3), super::dialogue_button(9)]);
             let CharacterMissionRewards {
                 isk_reward,
                 lp_reward,

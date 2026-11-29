@@ -5,6 +5,7 @@
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
 use eve_server::router::ServerContext;
+use eve_server::services::agents_missions::agent_action_info;
 use std::collections::HashMap;
 
 #[tokio::test]
@@ -288,31 +289,21 @@ async fn test_review_r8_regressions() {
     let mut s1_bms = Vec::new();
     for _ in 0..2 {
         let rm = ctx.dispatch_rpc(&mut s1, "agentMgr", None, "DoAction", &[PyRep::Integer(2)], &kw, None).await.unwrap();
-        let PyRep::KeyVal(rm_kv) = rm else {
-            panic!("Expected rm_kv");
-        };
-        let mid = rm_kv.get("missionID").unwrap().as_i64().unwrap();
+        let mid = agent_action_info(&rm).dict_get("missionID").unwrap().as_i64().unwrap();
         s1_mids.push(mid);
         let am = ctx.dispatch_rpc(&mut s1, "agentMgr", None, "DoAction", &[PyRep::Integer(3), PyRep::Integer(mid)], &kw, None).await.unwrap();
-        let PyRep::KeyVal(am_kv) = am else {
-            panic!("Expected am_kv");
-        };
-        assert_eq!(am_kv.get("spawnedNpcBallID"), Some(&PyRep::None));
-        s1_bms.push(am_kv.get("bookmarkID").unwrap().as_i64().unwrap());
+        let am_info = agent_action_info(&am);
+        assert_eq!(am_info.dict_get("spawnedNpcBallID"), Some(&PyRep::None));
+        s1_bms.push(am_info.dict_get("bookmarkID").unwrap().as_i64().unwrap());
     }
     assert_ne!(s1_mids[0], s1_mids[1]);
     assert_ne!(s1_bms[0], s1_bms[1]);
     let rm_s2 = ctx.dispatch_rpc(&mut s2, "agentMgr", None, "DoAction", &[PyRep::Integer(2)], &kw, None).await.unwrap();
-    let PyRep::KeyVal(rms2_kv) = rm_s2 else {
-        panic!("Expected rms2_kv");
-    };
-    let s2_mid_1 = rms2_kv.get("missionID").unwrap().as_i64().unwrap();
+    let s2_mid_1 = agent_action_info(&rm_s2).dict_get("missionID").unwrap().as_i64().unwrap();
     let am_s2 = ctx.dispatch_rpc(&mut s2, "agentMgr", None, "DoAction", &[PyRep::Integer(3), PyRep::Integer(s2_mid_1)], &kw, None).await.unwrap();
-    let PyRep::KeyVal(ams2_kv) = am_s2 else {
-        panic!("Expected ams2_kv");
-    };
-    assert_eq!(ams2_kv.get("spawnedNpcBallID"), Some(&PyRep::None));
-    let s2_bm_1 = ams2_kv.get("bookmarkID").unwrap().as_i64().unwrap();
+    let ams2_info = agent_action_info(&am_s2);
+    assert_eq!(ams2_info.dict_get("spawnedNpcBallID"), Some(&PyRep::None));
+    let s2_bm_1 = ams2_info.dict_get("bookmarkID").unwrap().as_i64().unwrap();
     assert_ne!(s1_bms[0], s2_bm_1);
     assert_ne!(s1_bms[1], s2_bm_1);
     ctx.db.with_snapshot(|snap| {
@@ -647,16 +638,11 @@ async fn test_review_r8_regressions() {
 
     // Mission abandon/decline via RemoveOfferFromJournal despawns the pocket NPC and clears the journal entry
     let rm_1003 = ctx.dispatch_rpc(&mut s1, "agentMgr", None, "DoAction", &[PyRep::Integer(2)], &kw, None).await.unwrap();
-    let PyRep::KeyVal(rm1003_kv) = rm_1003 else {
-        panic!("Expected rm1003_kv");
-    };
-    let s1_mid_3 = rm1003_kv.get("missionID").unwrap().as_i64().unwrap();
+    let s1_mid_3 = agent_action_info(&rm_1003).dict_get("missionID").unwrap().as_i64().unwrap();
     let am_1003 = ctx.dispatch_rpc(&mut s1, "agentMgr", None, "DoAction", &[PyRep::Integer(3), PyRep::Integer(s1_mid_3)], &kw, None).await.unwrap();
-    let PyRep::KeyVal(am1003_kv) = am_1003 else {
-        panic!("Expected am1003_kv");
-    };
-    assert_eq!(am1003_kv.get("spawnedNpcBallID"), Some(&PyRep::None));
-    let bm_1003 = am1003_kv.get("bookmarkID").unwrap().as_i64().unwrap();
+    let am1003_info = agent_action_info(&am_1003);
+    assert_eq!(am1003_info.dict_get("spawnedNpcBallID"), Some(&PyRep::None));
+    let bm_1003 = am1003_info.dict_get("bookmarkID").unwrap().as_i64().unwrap();
     ctx.advance_secs(15);
     let PyRep::KeyVal(u1003_kv) = ctx.dispatch_rpc(&mut s1, "stationSvc", None, "Undock", &[], &kw, None).await.unwrap() else {
         panic!("Expected u1003_kv");
@@ -2328,10 +2314,7 @@ pub(crate) async fn run_planetary_industry_and_structure_regressions(
         )
         .await
         .expect("DoAction(RequestMission) for s2 decline");
-    let PyRep::KeyVal(rm_dec_kv) = rm_decline else {
-        panic!("Expected rm_dec_kv");
-    };
-    let s2_dec_mid = rm_dec_kv.get("missionID").unwrap().as_i64().unwrap();
+    let s2_dec_mid = agent_action_info(&rm_decline).dict_get("missionID").unwrap().as_i64().unwrap();
     ctx.dispatch_rpc(
         &mut s2,
         "agentMgr",
@@ -2361,10 +2344,7 @@ pub(crate) async fn run_planetary_industry_and_structure_regressions(
         .dispatch_rpc(&mut s2, "agentMgr", None, "DoAction", &[PyRep::Integer(2)], &kw, None)
         .await
         .expect("DoAction(RequestMission) for s2 quit");
-    let PyRep::KeyVal(rm_quit_kv) = rm_quit else {
-        panic!("Expected rm_quit_kv");
-    };
-    let s2_quit_mid = rm_quit_kv.get("missionID").unwrap().as_i64().unwrap();
+    let s2_quit_mid = agent_action_info(&rm_quit).dict_get("missionID").unwrap().as_i64().unwrap();
     ctx.dispatch_rpc(
         &mut s2,
         "agentMgr",

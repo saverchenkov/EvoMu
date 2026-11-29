@@ -58,6 +58,191 @@ pub async fn handle(
     handle_with_bound(ctx, session, None, service, method, args, _kwargs).await
 }
 
+/// Canonical V24 `agentMgr.DoAction` / `GetOffer` wire reply:
+/// `((agentSaysMsg, availableActions), lastActionInfo)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentDialogueReply {
+    pub agent_says: String,
+    pub content_id: PyRep,
+    pub available_actions: Vec<(i64, i64)>,
+    pub last_action_info: Vec<(PyRep, PyRep)>,
+}
+
+impl AgentDialogueReply {
+    /// Serializes this typed dialogue reply into `((text, contentID), [(actionID, buttonType)], info)`.
+    pub fn into_pyrep(self) -> PyRep {
+        let agent_says_msg = PyRep::Tuple(vec![PyRep::String(self.agent_says), self.content_id]);
+        let available_actions = self
+            .available_actions
+            .into_iter()
+            .map(|(act_id, btn_type)| dialogue_button_pair(act_id, btn_type))
+            .collect();
+        PyRep::Tuple(vec![
+            PyRep::Tuple(vec![agent_says_msg, PyRep::List(available_actions)]),
+            PyRep::Dict(self.last_action_info),
+        ])
+    }
+}
+
+pub(crate) fn dialogue_button_pair(action_id: i64, button_type: i64) -> PyRep {
+    PyRep::Tuple(vec![PyRep::Integer(action_id), PyRep::Integer(button_type)])
+}
+
+pub(crate) fn dialogue_button(action_id: i64) -> PyRep {
+    dialogue_button_pair(action_id, action_id)
+}
+
+/// Extracts `lastActionInfo` from a canonical V24 `agentMgr.DoAction` / `GetOffer`
+/// reply (`((agentSaysMsg, availableActions), lastActionInfo)`), returning `rep`
+/// unchanged if it is already a `KeyVal` or `Dict`.
+pub fn agent_action_info(rep: &PyRep) -> &PyRep {
+    match rep {
+        PyRep::Tuple(items) if items.len() == 2 => &items[1],
+        other => other,
+    }
+}
+
+/// Extracts `(agentSaysMsg, availableActions)` from a canonical V24
+/// `agentMgr.DoAction` / `GetOffer` reply `((agentSaysMsg, availableActions), lastActionInfo)`.
+pub fn agent_action_dialogue(rep: &PyRep) -> Option<(&PyRep, &PyRep)> {
+    let PyRep::Tuple(outer) = rep else {
+        return None;
+    };
+    if outer.len() != 2 {
+        return None;
+    }
+    let PyRep::Tuple(inner) = &outer[0] else {
+        return None;
+    };
+    if inner.len() != 2 {
+        return None;
+    }
+    Some((&inner[0], &inner[1]))
+}
+
+pub(crate) fn keyval_to_dict_recursive(rep: PyRep) -> PyRep {
+    match rep {
+        PyRep::KeyVal(entries) => {
+            let mut sorted: Vec<(String, PyRep)> = entries.into_iter().collect();
+            sorted.sort_by(|(a, _), (b, _)| a.cmp(b));
+            PyRep::Dict(
+                sorted
+                    .into_iter()
+                    .map(|(k, v)| (PyRep::String(k), keyval_to_dict_recursive(v)))
+                    .collect(),
+            )
+        }
+        PyRep::List(items) => {
+            PyRep::List(items.into_iter().map(keyval_to_dict_recursive).collect())
+        }
+        PyRep::Tuple(items) => {
+            PyRep::Tuple(items.into_iter().map(keyval_to_dict_recursive).collect())
+        }
+        PyRep::Dict(entries) => PyRep::Dict(
+            entries
+                .into_iter()
+                .map(|(k, v)| (k, keyval_to_dict_recursive(v)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn extract_string_field(rep: &PyRep, key: &str) -> Option<String> {
+    match rep.dict_get(key) {
+        Some(PyRep::String(s)) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// Builds V24 `AgentDialogueWindow._GetConversation` reply
+/// `((agentSaysMsg, availableActions), lastActionInfo)` directly at the producer.
+pub(crate) fn build_agent_do_action_reply(rep: PyRep) -> PyRep {
+    if matches!(rep, PyRep::Tuple(ref items) if items.len() == 2) {
+        return rep;
+    }
+    if !matches!(rep, PyRep::KeyVal(_) | PyRep::Dict(_)) {
+        return rep;
+    }
+    let content_id = rep
+        .dict_get("contentID")
+        .or_else(|| rep.dict_get("missionID"))
+        .cloned()
+        .unwrap_or(PyRep::None);
+    let state_str = extract_string_field(&rep, "state").unwrap_or_default();
+    let mission_state = rep
+        .dict_get("missionState")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let is_completed = state_str == "Completed" || mission_state == 4;
+    let is_declined = state_str == "Declined" || mission_state == 5;
+    let is_quit = state_str == "Quit" || mission_state == 6;
+
+    let msg_text = extract_string_field(&rep, "agentSays")
+        .or_else(|| extract_string_field(&rep, "briefing"))
+        .or_else(|| extract_string_field(&rep, "text"))
+        .unwrap_or_else(|| {
+            if is_completed {
+                "Well done! Your mission is complete and your rewards have been credited.".into()
+            } else if state_str == "Accepted" || mission_state == 2 {
+                "Excellent. Your mission is now active in your journal. Return here once your objectives are complete.".into()
+            } else if is_declined || is_quit {
+                "Very well. Let me know when you are ready for another assignment.".into()
+            } else {
+                "Very well, let us proceed.".into()
+            }
+        });
+
+    let available_actions = match rep.dict_get("dialogue") {
+        Some(PyRep::List(items)) => items
+            .iter()
+            .filter_map(|item| match item {
+                PyRep::Tuple(pair) if pair.len() >= 2 => {
+                    let act_id = pair[0].as_i64()?;
+                    let btn_type = pair[1].as_i64().unwrap_or(act_id);
+                    Some((act_id, btn_type))
+                }
+                PyRep::Integer(act_id) => Some((*act_id, *act_id)),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+
+    let lp_val = rep
+        .dict_get("loyaltyPoints")
+        .or_else(|| rep.dict_get("lpReward"))
+        .cloned()
+        .unwrap_or(PyRep::Integer(0));
+    let mut info_entries = vec![
+        (PyRep::String("missionCompleted".into()), PyRep::Bool(is_completed)),
+        (PyRep::String("missionDeclined".into()), PyRep::Bool(is_declined)),
+        (PyRep::String("missionQuit".into()), PyRep::Bool(is_quit)),
+        (PyRep::String("missionCantReplay".into()), PyRep::None),
+        (PyRep::String("loyaltyPoints".into()), lp_val),
+    ];
+    let existing_dict = keyval_to_dict_recursive(rep);
+    if let PyRep::Dict(kvs) = existing_dict {
+        for (k, v) in kvs {
+            let dup = matches!(&k, PyRep::String(s) if matches!(
+                s.as_str(),
+                "missionCompleted" | "missionDeclined" | "missionQuit" | "missionCantReplay" | "loyaltyPoints"
+            ));
+            if !dup {
+                info_entries.push((k, v));
+            }
+        }
+    }
+
+    AgentDialogueReply {
+        agent_says: msg_text,
+        content_id,
+        available_actions,
+        last_action_info: info_entries,
+    }
+    .into_pyrep()
+}
+
 pub(crate) async fn is_agent_colocated(
     ctx: &ServerContext,
     session: &SessionState,
@@ -1974,10 +2159,11 @@ pub async fn handle_with_bound(
                 }
                 return agents_standings_arcs::handle_special_dialogue_action(
                     ctx, session, char_id, sys_id, action_id, agent_id, args, _kwargs,
-                );
+                )
+                .map(|res| res.map(build_agent_do_action_reply));
             }
 
-            match action_id {
+            let raw_reply = match action_id {
                 // 1 = ViewMission, 2 = RequestMission, 8 = Continue
                 1 | 2 | 8 => {
                     agents_missions_offer::handle_mission_offer_action(
@@ -2073,13 +2259,7 @@ pub async fn handle_with_bound(
                                 ("missionState", PyRep::Integer(mission_state)),
                                 ("agentSays", PyRep::String(quit_msg.clone())),
                                 ("briefing", PyRep::String(quit_msg)),
-                                (
-                                    "dialogue",
-                                    PyRep::List(vec![PyRep::Tuple(vec![
-                                        PyRep::Integer(2),
-                                        PyRep::String("Request Mission".into()),
-                                    ])]),
-                                ),
+                                ("dialogue", PyRep::List(vec![dialogue_button(2)])),
                                 ("standingPenaltyApplied", PyRep::Bool(penalty_applied)),
                                 ("dungeonCleaned", PyRep::Bool(was_accepted)),
                             ])))
@@ -2089,7 +2269,8 @@ pub async fn handle_with_bound(
                 }
 
                 _ => Some(Err(BridgeRpcError { code: "InvalidDialogueAction".into(), message: format!("Unknown agent dialogue action {action_id}"), client_error: None })),
-            }
+            };
+            raw_reply.map(|res| res.map(build_agent_do_action_reply))
         }
 
         ("agentMgr", "RemoveOfferFromJournal") => {

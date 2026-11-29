@@ -78,8 +78,9 @@ async fn test_agent_missions_complete_reward_formula_and_storyline_e2e() {
         .dispatch_rpc(&mut sess, "agentMgr", Some(agent_oid), "DoAction", &[PyRep::Integer(2)], &HashMap::new(), None)
         .await
         .unwrap();
-    assert_eq!(offer.dict_get("state"), Some(&PyRep::String("Offered".into())));
-    let mission_id = offer
+    let offer_info = eve_server::services::agents_missions::agent_action_info(&offer);
+    assert_eq!(offer_info.dict_get("state"), Some(&PyRep::String("Offered".into())));
+    let mission_id = offer_info
         .dict_get("missionID")
         .and_then(|v| v.as_i64())
         .expect("missionID") as u32;
@@ -89,16 +90,17 @@ async fn test_agent_missions_complete_reward_formula_and_storyline_e2e() {
         .dispatch_rpc(&mut sess, "agentMgr", Some(agent_oid), "DoAction", &[PyRep::Integer(3)], &HashMap::new(), None)
         .await
         .unwrap();
+    let accepted_info = eve_server::services::agents_missions::agent_action_info(&accepted);
     assert_eq!(
-        accepted.dict_get("state"),
+        accepted_info.dict_get("state"),
         Some(&PyRep::String("Accepted".into()))
     );
-    assert_eq!(accepted.dict_get("spawnedNpcBallID"), Some(&PyRep::None));
+    assert_eq!(accepted_info.dict_get("spawnedNpcBallID"), Some(&PyRep::None));
 
     // 4. Undock, warp to mission bookmark, and destroy all spawned mission NPCs with turrets
     undock_from_station(&ctx, &mut sess, agent_sys).await;
-    let bm_id = accepted.dict_get("bookmarkID").and_then(|v| v.as_i64());
-    let site_sys = accepted
+    let bm_id = accepted_info.dict_get("bookmarkID").and_then(|v| v.as_i64());
+    let site_sys = accepted_info
         .dict_get("solarSystemID")
         .and_then(|v| v.as_i64())
         .map(|s| s as SolarSystemId)
@@ -153,7 +155,7 @@ async fn test_agent_missions_complete_reward_formula_and_storyline_e2e() {
         .await
         .unwrap();
     assert_eq!(
-        completed.dict_get("state"),
+        eve_server::services::agents_missions::agent_action_info(&completed).dict_get("state"),
         Some(&PyRep::String("Completed".into()))
     );
 

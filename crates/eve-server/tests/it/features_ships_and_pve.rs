@@ -605,11 +605,12 @@ async fn test_rnd_research_agents_and_datacore_purchase() {
     )
     .await
     .expect("StartResearch");
+    let start_info = eve_server::services::agents_missions::agent_action_info(&start_res);
     assert_eq!(
-        kv_get(&start_res, "researchStarted"),
+        kv_get(start_info, "researchStarted"),
         Some(&PyRep::Bool(true))
     );
-    let points_per_day = match kv_get(&start_res, "pointsPerDay") {
+    let points_per_day = match kv_get(start_info, "pointsPerDay") {
         Some(PyRep::Real(v)) => *v,
         other => panic!("expected pointsPerDay Real, got {other:?}"),
     };
@@ -634,17 +635,18 @@ async fn test_rnd_research_agents_and_datacore_purchase() {
     )
     .await
     .expect("BuyDatacores");
-    let dc_item_id = match kv_get(&buy_res, "datacoreItemID") {
+    let buy_info = eve_server::services::agents_missions::agent_action_info(&buy_res);
+    let dc_item_id = match kv_get(buy_info, "datacoreItemID") {
         Some(PyRep::Integer(id)) => *id,
         other => panic!("expected datacoreItemID Integer, got {other:?}"),
     };
-    let dc_type_id = match kv_get(&buy_res, "datacoreTypeID") {
+    let dc_type_id = match kv_get(buy_info, "datacoreTypeID") {
         Some(PyRep::Integer(tid)) => *tid as u32,
         other => panic!("expected datacoreTypeID Integer, got {other:?}"),
     };
     assert!(dc_type_id > 0);
-    assert_eq!(kv_get(&buy_res, "quantity"), Some(&PyRep::Integer(1)));
-    let rem_rp = match kv_get(&buy_res, "remainingResearchPoints") {
+    assert_eq!(kv_get(buy_info, "quantity"), Some(&PyRep::Integer(1)));
+    let rem_rp = match kv_get(buy_info, "remainingResearchPoints") {
         Some(PyRep::Real(v)) => *v,
         other => panic!("expected remainingResearchPoints Real, got {other:?}"),
     };

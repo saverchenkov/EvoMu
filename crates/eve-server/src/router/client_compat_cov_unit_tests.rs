@@ -14,7 +14,7 @@ fn normalize_helpers_cover_keyval_recursive() {
         )]),
         PyRep::String("leaf".into()),
     ]);
-    let converted = keyval_to_dict_recursive(nested);
+    let converted = crate::services::agents_missions::keyval_to_dict_recursive(nested);
     let PyRep::Tuple(parts) = converted else {
         panic!("expected tuple");
     };
@@ -764,28 +764,23 @@ fn cloak_ball_and_special_fx_uncloak_emit_native_v24_format_and_pass_through_not
 
 #[test]
 fn issue_766_agent_mgr_v24_dialogue_briefing_objective_and_location_normalization() {
-    // 1. DoAction offered mission -> ((agentSaysMsg, availableActions), lastActionInfo)
-    let do_action = normalize_macho_rpc_reply(
-        "agentMgr",
-        "DoAction",
-        Ok(PyRep::keyval([
-            ("missionID", PyRep::Integer(501)),
-            ("contentID", PyRep::Integer(501)),
-            ("agentID", PyRep::Integer(3_018_910)),
-            ("state", PyRep::String("Offered".into())),
-            ("missionState", PyRep::Integer(1)),
-            ("briefing", PyRep::String("Clear pirates".into())),
-            (
-                "dialogue",
-                PyRep::List(vec![
-                    PyRep::Tuple(vec![PyRep::Integer(3), PyRep::String("Accept".into())]),
-                    PyRep::Tuple(vec![PyRep::Integer(9), PyRep::String("Decline".into())]),
-                ]),
-            ),
-            ("lpReward", PyRep::Integer(450)),
-        ])),
-    )
-    .expect("DoAction ok");
+    // 1. Producer build_agent_do_action_reply offered mission -> ((agentSaysMsg, availableActions), lastActionInfo)
+    let do_action = crate::services::agents_missions::build_agent_do_action_reply(PyRep::keyval([
+        ("missionID", PyRep::Integer(501)),
+        ("contentID", PyRep::Integer(501)),
+        ("agentID", PyRep::Integer(3_018_910)),
+        ("state", PyRep::String("Offered".into())),
+        ("missionState", PyRep::Integer(1)),
+        ("briefing", PyRep::String("Clear pirates".into())),
+        (
+            "dialogue",
+            PyRep::List(vec![
+                PyRep::Tuple(vec![PyRep::Integer(3), PyRep::Integer(3)]),
+                PyRep::Tuple(vec![PyRep::Integer(9), PyRep::Integer(9)]),
+            ]),
+        ),
+        ("lpReward", PyRep::Integer(450)),
+    ]));
 
     let PyRep::Tuple(outer) = do_action else {
         panic!("DoAction must return 2-tuple");
@@ -817,21 +812,16 @@ fn issue_766_agent_mgr_v24_dialogue_briefing_objective_and_location_normalizatio
 
     // Idempotent if already a 2-tuple
     assert!(matches!(
-        normalize_macho_rpc_reply("agentMgr", "DoAction", Ok(PyRep::Tuple(outer.clone()))),
-        Ok(PyRep::Tuple(_))
+        crate::services::agents_missions::build_agent_do_action_reply(PyRep::Tuple(outer.clone())),
+        PyRep::Tuple(_)
     ));
 
     // Completed mission sets missionCompleted=true and fallback message
-    let completed = normalize_macho_rpc_reply(
-        "agentMgr",
-        "DoAction",
-        Ok(PyRep::keyval([
-            ("missionID", PyRep::Integer(501)),
-            ("state", PyRep::String("Completed".into())),
-            ("missionState", PyRep::Integer(4)),
-        ])),
-    )
-    .unwrap();
+    let completed = crate::services::agents_missions::build_agent_do_action_reply(PyRep::keyval([
+        ("missionID", PyRep::Integer(501)),
+        ("state", PyRep::String("Completed".into())),
+        ("missionState", PyRep::Integer(4)),
+    ]));
     let PyRep::Tuple(c_outer) = completed else { panic!("tuple") };
     assert_eq!(c_outer[1].dict_get("missionCompleted"), Some(&PyRep::Bool(true)));
 }
@@ -1681,4 +1671,233 @@ async fn arch_933_t7b_reprocessing_svc_reprocess_emits_native_v24_without_compat
             PyRep::Dict(Vec::new()),
         ])
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn arch_933_t7ja_agent_do_action_and_get_offer_direct_equals_wire() {
+    use crate::services::agents_missions::{agent_action_dialogue, agent_action_info};
+    use crate::services::mission_fixture::{self, MissionFixture};
+    use eve_db::{decide_mission_kind, MissionKind, VirtualServerClock, WorldRepository};
+    use eve_machonet::{service_roles, SessionState};
+    use std::sync::{Arc, OnceLock};
+
+    static SDE: OnceLock<Arc<eve_sde::SdeRegistry>> = OnceLock::new();
+    let shared_sde = || -> Arc<eve_sde::SdeRegistry> {
+        if let Some(sde) = SDE.get() {
+            Arc::clone(sde)
+        } else {
+            let ctx = crate::router::ServerContext::new();
+            let _ = SDE.set(Arc::clone(&ctx.sde));
+            ctx.sde
+        }
+    };
+
+    let sde = shared_sde();
+    let station_agent = sde
+        .agents
+        .values()
+        .filter(|a| {
+            a.agent_type_id == 2
+                && a.level == 1
+                && a.station_id.is_some()
+                && a.solar_system_id.is_some()
+        })
+        .min_by_key(|a| a.agent_id)
+        .expect("level 1 station agent in SDE")
+        .clone();
+    let encounter_tmpl = sde
+        .missions
+        .values()
+        .filter(|m| decide_mission_kind(Some(m), Some(&station_agent)) == MissionKind::Encounter)
+        .min_by_key(|m| m.mission_id)
+        .expect("encounter mission template in SDE")
+        .clone();
+
+    let now_unix = 1_800_000_000_u64;
+    let char_id = 90_000_001_i64;
+    let corp_id = 98_000_001_i64;
+    let ship_id = 100_000_001_i64;
+    let ag_sys = station_agent.solar_system_id.unwrap();
+    let ag_st = station_agent.station_id.unwrap();
+    let aid = station_agent.agent_id;
+
+    let setup_world = || -> (crate::router::ServerContext, SessionState) {
+        let ctx = crate::router::ServerContext::with_sde_and_repository(
+            Arc::clone(&sde),
+            Arc::new(WorldRepository::with_demo_seed()),
+        )
+        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED);
+        ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(now_unix)));
+        ctx.db.with_mut_snapshot(|snap| {
+            mission_fixture::clear_character(snap, char_id);
+            if let Some(ch) = snap.characters.get_mut(&char_id) {
+                ch.corporation_id = corp_id;
+                ch.station_id = Some(ag_st);
+                ch.structure_id = None;
+                ch.solar_system_id = ag_sys;
+                ch.active_ship_id = ship_id;
+                ch.standings.clear();
+            }
+        });
+        let sess = SessionState {
+            session_id: 77_933,
+            user_id: Some(1),
+            character_id: Some(char_id),
+            corporation_id: Some(corp_id),
+            solar_system_id: Some(ag_sys),
+            station_id: Some(ag_st),
+            ship_id: Some(ship_id),
+            role: service_roles::ROLE_PLAYER,
+            ..Default::default()
+        };
+        (ctx, sess)
+    };
+
+    let assert_canonical_v24 = |rep: &PyRep, label: &str| {
+        let (says, actions) = agent_action_dialogue(rep)
+            .unwrap_or_else(|| panic!("{label}: expected canonical ((agentSaysMsg, availableActions), lastActionInfo) tuple"));
+        let PyRep::Tuple(says_pair) = says else {
+            panic!("{label}: agentSaysMsg must be 2-tuple");
+        };
+        assert_eq!(says_pair.len(), 2, "{label}: agentSaysMsg length");
+        assert!(matches!(says_pair[0], PyRep::String(_)), "{label}: agentSays text must be String");
+        let PyRep::List(btns) = actions else {
+            panic!("{label}: availableActions must be List");
+        };
+        for btn in btns {
+            let PyRep::Tuple(pair) = btn else {
+                panic!("{label}: action entry must be 2-tuple");
+            };
+            assert_eq!(pair.len(), 2, "{label}: action pair length");
+            assert!(matches!(pair[0], PyRep::Integer(_)), "{label}: action_id must be Integer");
+            assert!(matches!(pair[1], PyRep::Integer(_)), "{label}: button_type must be Integer");
+        }
+        let info = agent_action_info(rep);
+        assert!(matches!(info, PyRep::Dict(_)), "{label}: lastActionInfo must be PyRep::Dict");
+        assert!(info.dict_get("missionCompleted").is_some(), "{label}: missionCompleted");
+        assert!(info.dict_get("missionDeclined").is_some(), "{label}: missionDeclined");
+        assert!(info.dict_get("missionQuit").is_some(), "{label}: missionQuit");
+        assert_eq!(info.dict_get("missionCantReplay"), Some(&PyRep::None), "{label}: missionCantReplay");
+        assert!(info.dict_get("loyaltyPoints").is_some(), "{label}: loyaltyPoints");
+    };
+
+    let (ctx_d, mut sess_d) = setup_world();
+    let (ctx_w, mut sess_w) = setup_world();
+    let kw = HashMap::new();
+
+    // 1. GetOffer -> canonical V24 tuple with direct == wire
+    let offer_args = [PyRep::Integer(aid)];
+    let offer_d = ctx_d
+        .dispatch_rpc(&mut sess_d, "agentMgr", None, "GetOffer", &offer_args, &kw, None)
+        .await
+        .expect("direct GetOffer");
+    let offer_w = ctx_w
+        .dispatch_rpc(&mut sess_w, "agentMgr", None, "GetOffer", &offer_args, &kw, Some("machoNet:26000"))
+        .await
+        .expect("wire GetOffer");
+    assert_eq!(offer_d, offer_w, "GetOffer direct must equal wire");
+    assert_canonical_v24(&offer_d, "GetOffer");
+    let (_, offer_btns) = agent_action_dialogue(&offer_d).unwrap();
+    assert_eq!(
+        offer_btns,
+        &PyRep::List(vec![
+            PyRep::Tuple(vec![PyRep::Integer(3), PyRep::Integer(3)]),
+            PyRep::Tuple(vec![PyRep::Integer(9), PyRep::Integer(9)]),
+        ])
+    );
+
+    // 2. DoAction(9 = Decline) -> direct == wire, missionDeclined=true
+    let decline_args = [PyRep::Integer(9), PyRep::Integer(aid)];
+    let dec_d = ctx_d
+        .dispatch_rpc(&mut sess_d, "agentMgr", None, "DoAction", &decline_args, &kw, None)
+        .await
+        .expect("direct Decline");
+    let dec_w = ctx_w
+        .dispatch_rpc(&mut sess_w, "agentMgr", None, "DoAction", &decline_args, &kw, Some("machoNet:26000"))
+        .await
+        .expect("wire Decline");
+    assert_eq!(dec_d, dec_w, "DoAction(9) Decline direct must equal wire");
+    assert_canonical_v24(&dec_d, "DoAction(9)");
+    assert_eq!(agent_action_info(&dec_d).dict_get("missionDeclined"), Some(&PyRep::Bool(true)));
+
+    // 3. DoAction(2 = RequestMission) + DoAction(3 = Accept) -> direct == wire
+    let req_args = [PyRep::Integer(2), PyRep::Integer(aid)];
+    let req_d = ctx_d
+        .dispatch_rpc(&mut sess_d, "agentMgr", None, "DoAction", &req_args, &kw, None)
+        .await
+        .expect("direct DoAction(2)");
+    let req_w = ctx_w
+        .dispatch_rpc(&mut sess_w, "agentMgr", None, "DoAction", &req_args, &kw, Some("machoNet:26000"))
+        .await
+        .expect("wire DoAction(2)");
+    assert_eq!(req_d, req_w, "DoAction(2) direct must equal wire");
+    assert_canonical_v24(&req_d, "DoAction(2)");
+
+    let acc_args = [PyRep::Integer(3), PyRep::Integer(aid)];
+    let acc_d = ctx_d
+        .dispatch_rpc(&mut sess_d, "agentMgr", None, "DoAction", &acc_args, &kw, None)
+        .await
+        .expect("direct DoAction(3)");
+    let acc_w = ctx_w
+        .dispatch_rpc(&mut sess_w, "agentMgr", None, "DoAction", &acc_args, &kw, Some("machoNet:26000"))
+        .await
+        .expect("wire DoAction(3)");
+    assert_eq!(acc_d, acc_w, "DoAction(3) Accept direct must equal wire");
+    assert_canonical_v24(&acc_d, "DoAction(3)");
+
+    // 4. DoAction(11 = Quit) -> direct == wire, missionQuit=true
+    let quit_args = [PyRep::Integer(11), PyRep::Integer(aid)];
+    let quit_d = ctx_d
+        .dispatch_rpc(&mut sess_d, "agentMgr", None, "DoAction", &quit_args, &kw, None)
+        .await
+        .expect("direct DoAction(11)");
+    let quit_w = ctx_w
+        .dispatch_rpc(&mut sess_w, "agentMgr", None, "DoAction", &quit_args, &kw, Some("machoNet:26000"))
+        .await
+        .expect("wire DoAction(11)");
+    assert_eq!(quit_d, quit_w, "DoAction(11) Quit direct must equal wire");
+    assert_canonical_v24(&quit_d, "DoAction(11)");
+    assert_eq!(agent_action_info(&quit_d).dict_get("missionQuit"), Some(&PyRep::Bool(true)));
+
+    // 5. DoAction(6 = Complete) -> direct == wire, missionCompleted=true
+    for ctx_pair in [&ctx_d, &ctx_w] {
+        ctx_pair.db.with_mut_snapshot(|snap| {
+            mission_fixture::clear_character(snap, char_id);
+            mission_fixture::insert(
+                snap,
+                MissionFixture::accepted(char_id, encounter_tmpl.mission_id, aid, ag_sys)
+                    .origin_station_id(Some(ag_st))
+                    .current_room_id(1)
+                    .npcs_remaining(0)
+                    .accepted_at_unix(Some(now_unix - 30))
+                    .accept_expiry_unix(Some(now_unix + 3600)),
+            );
+        });
+    }
+    let comp_args = [PyRep::Integer(6), PyRep::Integer(aid)];
+    let comp_d = ctx_d
+        .dispatch_rpc(&mut sess_d, "agentMgr", None, "DoAction", &comp_args, &kw, None)
+        .await
+        .expect("direct DoAction(6)");
+    let comp_w = ctx_w
+        .dispatch_rpc(&mut sess_w, "agentMgr", None, "DoAction", &comp_args, &kw, Some("machoNet:26000"))
+        .await
+        .expect("wire DoAction(6)");
+    assert_eq!(comp_d, comp_w, "DoAction(6) Complete direct must equal wire");
+    assert_canonical_v24(&comp_d, "DoAction(6)");
+    assert_eq!(agent_action_info(&comp_d).dict_get("missionCompleted"), Some(&PyRep::Bool(true)));
+
+    // 6. Special dialogue arm (12..=19): DoAction(17) -> direct == wire canonical tuple
+    let spec_args = [PyRep::Integer(17), PyRep::Integer(aid)];
+    let spec_d = ctx_d
+        .dispatch_rpc(&mut sess_d, "agentMgr", None, "DoAction", &spec_args, &kw, None)
+        .await
+        .expect("direct DoAction(17)");
+    let spec_w = ctx_w
+        .dispatch_rpc(&mut sess_w, "agentMgr", None, "DoAction", &spec_args, &kw, Some("machoNet:26000"))
+        .await
+        .expect("wire DoAction(17)");
+    assert_eq!(spec_d, spec_w, "DoAction(17) special dialogue direct must equal wire");
+    assert_canonical_v24(&spec_d, "DoAction(17)");
+    assert_eq!(agent_action_info(&spec_d).dict_get("locateRejected"), Some(&PyRep::Bool(true)));
 }

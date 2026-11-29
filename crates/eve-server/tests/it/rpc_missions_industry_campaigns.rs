@@ -246,7 +246,7 @@ async fn test_plan_e5_mission_complete_tracker_standings_and_reward_payouts() {
     let acc = rpc(&ctx, &mut sess, "agentMgr", "DoAction", &[PyRep::Integer(3), PyRep::Integer(agent.agent_id), PyRep::Integer(13_493)])
         .await
         .expect("Accept 13_493");
-    assert_eq!(field(&acc, "bonusWindowSecs").as_i64(), Some(3_600));
+    assert_eq!(field(eve_server::services::agents_missions::agent_action_info(&acc), "bonusWindowSecs").as_i64(), Some(3_600));
 
     let tracked = rpc(&ctx, &mut sess, "missionTrackerMgr", "GetAllMissionObjectives", &[])
         .await
@@ -267,10 +267,11 @@ async fn test_plan_e5_mission_complete_tracker_standings_and_reward_payouts() {
         .expect("Complete 13_493");
     // 15,000 * 1.10 = 16,500 ISK; 16,000 * 1.10 = 17,600 bonus; 19 * (1.6288 - true_sec) * 1.50 LP
     let exp_lp = (19.0 * (1.6288 - true_sec).max(0.01) * 1.50).round() as i64;
-    assert_eq!(field(&done, "iskReward").as_i64(), Some(16_500));
-    assert_eq!(field(&done, "bonusReward").as_i64(), Some(17_600));
-    assert_eq!(field(&done, "lpReward").as_i64(), Some(exp_lp));
-    assert_eq!(field(&done, "rewardItemID"), &PyRep::None);
+    let done_info = eve_server::services::agents_missions::agent_action_info(&done);
+    assert_eq!(field(done_info, "iskReward").as_i64(), Some(16_500));
+    assert_eq!(field(done_info, "bonusReward").as_i64(), Some(17_600));
+    assert_eq!(field(done_info, "lpReward").as_i64(), Some(exp_lp));
+    assert_eq!(field(done_info, "rewardItemID"), &PyRep::None);
 
     let bal_after = ctx.db.with_snapshot(|s| s.characters[&PILOT_1].balance.raw_cents());
     let lp_after = ctx.db.with_snapshot(|s| s.characters[&PILOT_1].loyalty_points[&agent.corporation_id]);

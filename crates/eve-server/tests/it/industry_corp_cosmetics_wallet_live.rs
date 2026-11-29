@@ -521,7 +521,7 @@ async fn test_live_corp_projects_audit_reinforce_and_npc_standings() {
     let offer = rpc(&ctx, &mut s1, "agentMgr", "DoAction", &[PyRep::Integer(1), PyRep::Integer(caldari_agent)])
         .await
         .expect("Request Caldari agent mission");
-    let mid = int(&offer, "missionID");
+    let mid = int(eve_server::services::agents_missions::agent_action_info(&offer), "missionID");
     rpc(&ctx, &mut s1, "agentMgr", "DoAction", &[PyRep::Integer(3), PyRep::Integer(mid)])
         .await
         .expect("Accept Caldari agent mission");

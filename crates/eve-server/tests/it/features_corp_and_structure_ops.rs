@@ -1281,9 +1281,10 @@ async fn test_insurance_void_expiry_and_mission_rewards_e2e() {
     player = crate::common::session_for_character(&ctx, player.session_id, 90_000_002);
 
     let offer_res = ctx.dispatch_rpc(&mut player, "agentMgr", None, "DoAction", &[PyRep::Integer(2), PyRep::Integer(agent_id)], &kw, None).await.expect("offer");
-    let mission_id = keyval_get(&offer_res, "missionID").and_then(|v| v.as_i64()).expect("missionID");
+    let offer_info = eve_server::services::agents_missions::agent_action_info(&offer_res);
+    let mission_id = keyval_get(offer_info, "missionID").and_then(|v| v.as_i64()).expect("missionID");
     ctx.dispatch_rpc(&mut player, "agentMgr", None, "DoAction", &[PyRep::Integer(3), PyRep::Integer(mission_id)], &kw, None).await.expect("accept");
-    let dest_station = keyval_get(&offer_res, "dropoffStationID").and_then(|v| v.as_i64());
+    let dest_station = keyval_get(offer_info, "dropoffStationID").and_then(|v| v.as_i64());
     let dest_sys = dest_station.and_then(|st| ctx.sde.stations.get(&st).map(|s| s.solar_system_id));
     ctx.db.with_mut_snapshot(|snap| {
         eve_server::services::mission_fixture::edit(snap, 90_000_002, mission_id as u32, |m| m.npcs_remaining = 0);
@@ -1307,9 +1308,10 @@ async fn test_insurance_void_expiry_and_mission_rewards_e2e() {
     }
     let bal_before = ctx.db.with_snapshot(|snap| snap.characters[&90_000_002].balance.0);
     let complete_res = ctx.dispatch_rpc(&mut player, "agentMgr", None, "DoAction", &[PyRep::Integer(6), PyRep::Integer(mission_id)], &kw, None).await.expect("complete");
-    let isk_paid = keyval_get(&complete_res, "iskReward").and_then(|v| v.as_i64()).unwrap_or(0);
-    let bonus_paid = keyval_get(&complete_res, "bonusReward").and_then(|v| v.as_i64()).unwrap_or(0);
-    let lp_paid = keyval_get(&complete_res, "lpReward").and_then(|v| v.as_i64()).unwrap_or(0);
+    let complete_info = eve_server::services::agents_missions::agent_action_info(&complete_res);
+    let isk_paid = keyval_get(complete_info, "iskReward").and_then(|v| v.as_i64()).unwrap_or(0);
+    let bonus_paid = keyval_get(complete_info, "bonusReward").and_then(|v| v.as_i64()).unwrap_or(0);
+    let lp_paid = keyval_get(complete_info, "lpReward").and_then(|v| v.as_i64()).unwrap_or(0);
     assert!(isk_paid > 0 && bonus_paid > 0 && lp_paid > 0);
     let bal_after = ctx.db.with_snapshot(|snap| snap.characters[&90_000_002].balance.0);
     assert!(bal_after > bal_before && bal_after - bal_before <= IskCents::from_isk(isk_paid + bonus_paid).0);

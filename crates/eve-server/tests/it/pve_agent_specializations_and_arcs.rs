@@ -20,6 +20,7 @@ use eve_db::{InventoryFlag, InventoryItemRecord, IskCents, TrainedSkillRecord};
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
 use eve_server::router::ServerContext;
+use eve_server::services::agents_missions::agent_action_info;
 use eve_testkit::client_harness::ClientHarness;
 use eve_testkit::legal_fixture::{assert_legal_fixture, FixtureSessionView, LegalFixtureExpectation};
 use eve_testkit::scenario::ScenarioWorldBackend as _;
@@ -379,8 +380,7 @@ async fn test_pve_agent_levels_standing_gates_and_faction_losses() {
 
     let c_oid = bind_service_oid(&ctx, &mut sess, "agentMgr", PyRep::Integer(c_agent_id)).await;
     let offer = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(c_oid), "DoAction", &[PyRep::Integer(2)], &kw, None).await.expect("Offer");
-    let PyRep::KeyVal(off_kv) = offer else { panic!() };
-    let mid = off_kv["missionID"].as_i64().unwrap() as u32;
+    let mid = agent_action_info(&offer).dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
 
     ctx.dispatch_rpc(&mut sess, "agentMgr", Some(c_oid), "DoAction", &[PyRep::Integer(3)], &kw, None).await.expect("Accept");
 
@@ -403,9 +403,9 @@ async fn test_pve_agent_levels_standing_gates_and_faction_losses() {
 
     // Complete the 16th mission
     let comp = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(c_oid), "DoAction", &[PyRep::Integer(6)], &kw, None).await.expect("Complete 16th");
-    let PyRep::KeyVal(comp_kv) = comp else { panic!() };
-    assert_eq!(comp_kv["missionTally"].as_i64(), Some(16), "Tally must reach 16");
-    assert_eq!(comp_kv["storylineTriggered"], PyRep::Bool(true), "16th mission must trigger Storyline offer");
+    let comp_info = agent_action_info(&comp);
+    assert_eq!(comp_info.dict_get("missionTally").and_then(|v| v.as_i64()), Some(16), "Tally must reach 16");
+    assert_eq!(comp_info.dict_get("storylineTriggered"), Some(&PyRep::Bool(true)), "16th mission must trigger Storyline offer");
 
     // Storyline mission offer created in mission store
     let has_storyline = ctx.db.with_snapshot(|snap| {
@@ -463,13 +463,12 @@ async fn test_pve_mining_missions_career_and_data_centers() {
 
     let m_oid = bind_service_oid(&ctx, &mut sess, "agentMgr", PyRep::Integer(m_agent_id)).await;
     let offer = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(m_oid), "DoAction", &[PyRep::Integer(2)], &kw, None).await.expect("Mining offer");
-    let PyRep::KeyVal(off_kv) = offer else { panic!() };
-    let mid = off_kv["missionID"].as_i64().unwrap() as u32;
+    let mid = agent_action_info(&offer).dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
 
     // Accept mining mission -> persists bookmark + allocated asteroid in DB without spawning space balls yet
     let acc_res = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(m_oid), "DoAction", &[PyRep::Integer(3)], &kw, None).await.expect("Accept mining");
 
-    let expected_ast_id = acc_res
+    let expected_ast_id = agent_action_info(&acc_res)
         .dict_get("asteroidEntityID")
         .and_then(PyRep::as_i64)
         .expect("allocated asteroidEntityID on mining accept");
@@ -503,8 +502,7 @@ async fn test_pve_mining_missions_career_and_data_centers() {
     assert_pilot_fixture_legal("mining_mission_hangar_ore", &ctx, &sess, m_sta_id, false).await;
 
     let done = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(m_oid), "DoAction", &[PyRep::Integer(6)], &kw, None).await.expect("Complete mining");
-    let PyRep::KeyVal(done_kv) = done else { panic!() };
-    assert_eq!(done_kv["state"].as_str(), Some("Completed"));
+    assert_eq!(agent_action_info(&done).dict_get("state").and_then(|v| v.as_str()), Some("Completed"));
 
     // 2. Career Agents (feat:pve.career-agents)
     let career_agent = ctx.sde.agents.values()
@@ -525,8 +523,7 @@ async fn test_pve_mining_missions_career_and_data_centers() {
 
     let car_oid = bind_service_oid(&ctx, &mut sess, "agentMgr", PyRep::Integer(car_aid)).await;
     let car_offer = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(car_oid), "DoAction", &[PyRep::Integer(2)], &kw, None).await.expect("Career offer");
-    let PyRep::KeyVal(co_kv) = car_offer else { panic!() };
-    let car_mid = co_kv["missionID"].as_i64().unwrap() as u32;
+    let car_mid = agent_action_info(&car_offer).dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
 
     ctx.dispatch_rpc(&mut sess, "agentMgr", Some(car_oid), "DoAction", &[PyRep::Integer(3)], &kw, None).await.expect("Accept career");
 
@@ -598,15 +595,13 @@ async fn test_pve_mining_missions_career_and_data_centers() {
 
     let dc_oid = bind_service_oid(&ctx, &mut sess, "agentMgr", PyRep::Integer(dc_aid)).await;
     let dc_off = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(dc_oid), "DoAction", &[PyRep::Integer(2)], &kw, None).await.expect("DC offer");
-    let PyRep::KeyVal(dco_kv) = dc_off else { panic!() };
-    let dc_mid = dco_kv["missionID"].as_i64().unwrap() as u32;
+    let dc_mid = agent_action_info(&dc_off).dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
     assert!(dc_mid > 0);
 
     ctx.dispatch_rpc(&mut sess, "agentMgr", Some(dc_oid), "DoAction", &[PyRep::Integer(3)], &kw, None).await.expect("Accept DC");
 
     let dc_done = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(dc_oid), "DoAction", &[PyRep::Integer(6)], &kw, None).await.expect("Complete DC tag turn-in");
-    let PyRep::KeyVal(dcd_kv) = dc_done else { panic!() };
-    assert_eq!(dcd_kv["state"].as_str(), Some("Completed"));
+    assert_eq!(agent_action_info(&dc_done).dict_get("state").and_then(|v| v.as_str()), Some("Completed"));
 
     let dc_repeat = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(dc_oid), "DoAction", &[PyRep::Integer(2)], &kw, None).await.expect_err("Repeat DC must be rejected");
     assert_eq!(dc_repeat.code, "OneTimeAgentMissionCompleted");
@@ -656,9 +651,9 @@ async fn test_pve_research_locator_and_epic_arcs() {
     let start_res = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(rnd_oid), "DoAction", &[PyRep::Integer(12), PyRep::Integer(rnd_aid), PyRep::Integer(rnd_skill_id as i64)], &kw, None)
         .await
         .expect("Start research");
-    let PyRep::KeyVal(start_kv) = start_res else { panic!() };
-    assert_eq!(start_kv["researchStarted"], PyRep::Bool(true));
-    assert!(start_kv["pointsPerDay"].as_f64().unwrap_or(0.0) > 0.0);
+    let start_info = agent_action_info(&start_res);
+    assert_eq!(start_info.dict_get("researchStarted"), Some(&PyRep::Bool(true)));
+    assert!(start_info.dict_get("pointsPerDay").and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0);
 
     // Accrue research points and buy datacores via DoAction(14)
     ctx.db.with_mut_snapshot(|snap| {
@@ -672,16 +667,15 @@ async fn test_pve_research_locator_and_epic_arcs() {
     let buy_res = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(rnd_oid), "DoAction", &[PyRep::Integer(14), PyRep::Integer(rnd_aid), PyRep::Integer(1)], &kw, None)
         .await
         .expect("Buy datacores");
-    let PyRep::KeyVal(buy_kv) = buy_res else { panic!() };
-    assert_eq!(buy_kv["quantity"].as_i64(), Some(1));
-    assert!(buy_kv["datacoreTypeID"].as_i64().is_some());
+    let buy_info = agent_action_info(&buy_res);
+    assert_eq!(buy_info.dict_get("quantity").and_then(|v| v.as_i64()), Some(1));
+    assert!(buy_info.dict_get("datacoreTypeID").and_then(|v| v.as_i64()).is_some());
 
     // Cancel research via DoAction(13)
     let cancel_res = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(rnd_oid), "DoAction", &[PyRep::Integer(13), PyRep::Integer(rnd_aid)], &kw, None)
         .await
         .expect("Cancel research");
-    let PyRep::KeyVal(can_kv) = cancel_res else { panic!() };
-    assert_eq!(can_kv["researchCancelled"], PyRep::Bool(true));
+    assert_eq!(agent_action_info(&cancel_res).dict_get("researchCancelled"), Some(&PyRep::Bool(true)));
 
     // 2. Locator Agents (feat:pve.locator-agents)
     let loc_agent = ctx.sde.agents.values()
@@ -725,11 +719,11 @@ async fn test_pve_research_locator_and_epic_arcs() {
     let loc_res = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(loc_oid), "DoAction", &[PyRep::Integer(15), PyRep::Integer(loc_aid), PyRep::Integer(target_char_id)], &kw, None)
         .await
         .expect("Locate character");
-    let PyRep::KeyVal(loc_kv) = loc_res else { panic!() };
-    assert_eq!(loc_kv["targetCharacterID"].as_i64(), Some(target_char_id));
-    assert_eq!(loc_kv["solarSystemID"].as_i64(), Some(loc_sys as i64));
-    assert_eq!(loc_kv["precision"].as_str(), Some("SameConstellation"));
-    assert_eq!(loc_kv["cooldownSeconds"].as_i64(), Some(900));
+    let loc_info = agent_action_info(&loc_res);
+    assert_eq!(loc_info.dict_get("targetCharacterID").and_then(|v| v.as_i64()), Some(target_char_id));
+    assert_eq!(loc_info.dict_get("solarSystemID").and_then(|v| v.as_i64()), Some(loc_sys as i64));
+    assert_eq!(loc_info.dict_get("precision").and_then(|v| v.as_str()), Some("SameConstellation"));
+    assert_eq!(loc_info.dict_get("cooldownSeconds").and_then(|v| v.as_i64()), Some(900));
 
     // Wallet journal logs AgentLocationServices fee
     let has_fee = ctx.db.with_snapshot(|snap| snap.wallet_journal.iter().any(|e| e.entry_type == "AgentLocationServices"));
@@ -1011,12 +1005,13 @@ async fn test_epic_arc_multi_mission_remote_accept_spawn_and_remote_complete_gua
         .dispatch_rpc(&mut sess, "agentMgr", None, "DoAction", &[PyRep::Integer(5), PyRep::Integer(combat_mid as i64)], &kw, None)
         .await
         .expect("Remote-eligible burner mission accepts via DoAction(5)");
+    let remote_combat_info = agent_action_info(&remote_combat_acc);
     assert_eq!(
-        remote_combat_acc.dict_get("state").and_then(PyRep::as_str),
+        remote_combat_info.dict_get("state").and_then(PyRep::as_str),
         Some("Accepted")
     );
-    assert_eq!(remote_combat_acc.dict_get("spawnedNpcBallID"), Some(&PyRep::None));
-    let bm_id = remote_combat_acc.dict_get("bookmarkID").and_then(|v| v.as_i64()).expect("bookmarkID");
+    assert_eq!(remote_combat_info.dict_get("spawnedNpcBallID"), Some(&PyRep::None));
+    let bm_id = remote_combat_info.dict_get("bookmarkID").and_then(|v| v.as_i64()).expect("bookmarkID");
     let remote_handle = ctx.systems.get_or_spawn(remote_sys);
     let ag_handle = ctx.systems.get_or_spawn(ag_sys);
     ctx.db.with_snapshot(|snap| {
@@ -1029,12 +1024,13 @@ async fn test_epic_arc_multi_mission_remote_accept_spawn_and_remote_complete_gua
         .dispatch_rpc(&mut sess, "agentMgr", None, "DoAction", &[PyRep::Integer(5), PyRep::Integer(mining_mid as i64)], &kw, None)
         .await
         .expect("Remote-eligible burner mining mission accepts via DoAction(5)");
+    let remote_mining_info = agent_action_info(&remote_mining_acc);
     assert_eq!(
-        remote_mining_acc.dict_get("state").and_then(PyRep::as_str),
+        remote_mining_info.dict_get("state").and_then(PyRep::as_str),
         Some("Accepted"),
         "expected Accepted mission state on remote burner accept: {remote_mining_acc:?}"
     );
-    let ast_id = remote_mining_acc
+    let ast_id = remote_mining_info
         .dict_get("asteroidEntityID")
         .and_then(PyRep::as_i64)
         .expect("allocated asteroidEntityID on remote mining accept");
@@ -1122,7 +1118,7 @@ async fn test_epic_arc_multi_mission_remote_accept_spawn_and_remote_complete_gua
         .dispatch_rpc(&mut sess, "agentMgr", None, "DoAction", &[PyRep::Integer(7), PyRep::Integer(combat_mid as i64)], &kw, None)
         .await
         .expect("DoAction(7) CompleteRemotely succeeds on cleared non-item mission");
-    assert_eq!(comp7_ok.dict_get("state").and_then(|v| v.as_str()), Some("Completed"));
+    assert_eq!(agent_action_info(&comp7_ok).dict_get("state").and_then(|v| v.as_str()), Some("Completed"));
 
     // 4. Epic Arc Agent: Mission #1 keeps arc Active (no cooldown); Mission #2 can be requested
     let soe_agent = ctx
@@ -1146,7 +1142,7 @@ async fn test_epic_arc_multi_mission_remote_accept_spawn_and_remote_complete_gua
         .dispatch_rpc(&mut sess, "agentMgr", Some(soe_oid), "DoAction", &[PyRep::Integer(2)], &kw, None)
         .await
         .expect("Epic Arc Mission #1 offer");
-    let m1_id = m1_offer.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
+    let m1_id = agent_action_info(&m1_offer).dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
     ctx.dispatch_rpc(&mut sess, "agentMgr", Some(soe_oid), "DoAction", &[PyRep::Integer(3), PyRep::Integer(m1_id as i64)], &kw, None)
         .await
         .expect("Accept Epic Arc Mission #1");
@@ -1167,6 +1163,7 @@ async fn test_epic_arc_multi_mission_remote_accept_spawn_and_remote_complete_gua
         .dispatch_rpc(&mut sess, "agentMgr", Some(soe_oid), "DoAction", &[PyRep::Integer(2)], &kw, None)
         .await
         .expect("Mission #2 must still be offerable immediately after Epic Arc Mission #1");
-    assert_eq!(m2_offer.dict_get("state").and_then(|v| v.as_str()), Some("Offered"));
-    assert_ne!(m2_offer.dict_get("missionID").and_then(|v| v.as_i64()), Some(m1_id as i64));
+    let m2_offer_info = agent_action_info(&m2_offer);
+    assert_eq!(m2_offer_info.dict_get("state").and_then(|v| v.as_str()), Some("Offered"));
+    assert_ne!(m2_offer_info.dict_get("missionID").and_then(|v| v.as_i64()), Some(m1_id as i64));
 }

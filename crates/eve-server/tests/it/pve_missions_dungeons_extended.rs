@@ -132,7 +132,7 @@ async fn test_mission_lp_isk_reward_formula() {
     )
     .await
     .expect("Offer mission");
-    let mission_id = offer
+    let mission_id = agent_action_info(&offer)
         .dict_get("missionID")
         .and_then(|v| v.as_i64())
         .unwrap() as u32;
@@ -207,12 +207,13 @@ async fn test_mission_lp_isk_reward_formula() {
     .await
     .expect("Complete mission");
 
+    let complete_info = agent_action_info(&complete_rep);
     assert_eq!(
-        complete_rep.dict_get("iskReward").and_then(|v| v.as_i64()),
+        complete_info.dict_get("iskReward").and_then(|v| v.as_i64()),
         Some(expected_isk)
     );
     assert_eq!(
-        complete_rep.dict_get("lpReward").and_then(|v| v.as_i64()),
+        complete_info.dict_get("lpReward").and_then(|v| v.as_i64()),
         Some(expected_lp)
     );
 
@@ -275,7 +276,7 @@ async fn test_mission_bonus_timer() {
     )
     .await
     .expect("Offer mission");
-    let mission_id = offer
+    let mission_id = agent_action_info(&offer)
         .dict_get("missionID")
         .and_then(|v| v.as_i64())
         .unwrap() as u32;
@@ -290,7 +291,7 @@ async fn test_mission_bonus_timer() {
     )
     .await
     .expect("Accept mission");
-    let bonus_expiry = accept_rep
+    let bonus_expiry = agent_action_info(&accept_rep)
         .dict_get("bonusExpiryUnix")
         .and_then(|v| v.as_i64())
         .unwrap() as u64;
@@ -312,7 +313,7 @@ async fn test_mission_bonus_timer() {
     )
     .await
     .expect("Complete within bonus window");
-    let bonus_paid_a = comp_a
+    let bonus_paid_a = agent_action_info(&comp_a)
         .dict_get("bonusReward")
         .and_then(|v| v.as_i64())
         .unwrap();
@@ -336,7 +337,7 @@ async fn test_mission_bonus_timer() {
     )
     .await
     .expect("Offer mission B");
-    let mid_b = offer_b
+    let mid_b = agent_action_info(&offer_b)
         .dict_get("missionID")
         .and_then(|v| v.as_i64())
         .unwrap() as u32;
@@ -369,7 +370,7 @@ async fn test_mission_bonus_timer() {
     )
     .await
     .expect("Complete mission after bonus window");
-    let bonus_paid_b = comp_b
+    let bonus_paid_b = agent_action_info(&comp_b)
         .dict_get("bonusReward")
         .and_then(|v| v.as_i64())
         .unwrap();
@@ -408,11 +409,10 @@ async fn test_mission_offer_expiry_no_penalty() {
     )
     .await
     .expect("Offer mission");
-    let mid = offer
+    let mid = agent_action_info(&offer)
         .dict_get("missionID")
         .and_then(|v| v.as_i64())
         .unwrap() as u32;
-
     let standing_before = ctx.db.with_snapshot(|snap| {
         snap.characters
             .get(&char_id)
@@ -511,7 +511,7 @@ async fn test_mission_offer_expiry_no_penalty() {
     )
     .await
     .expect("Offer mission 3");
-    let mid3 = offer3
+    let mid3 = agent_action_info(&offer3)
         .dict_get("missionID")
         .and_then(|v| v.as_i64())
         .unwrap() as u32;
@@ -713,7 +713,7 @@ async fn test_research_agent_daily_mission() {
     )
     .await
     .expect("Offer daily mission");
-    let mid = offer
+    let mid = agent_action_info(&offer)
         .dict_get("missionID")
         .and_then(|v| v.as_i64())
         .unwrap() as u32;
@@ -746,7 +746,7 @@ async fn test_research_agent_daily_mission() {
     .await
     .expect("Decline daily mission");
     assert_eq!(
-        decline_rep.dict_get("standingPenaltyApplied").and_then(|v| v.as_bool()),
+        agent_action_info(&decline_rep).dict_get("standingPenaltyApplied").and_then(|v| v.as_bool()),
         Some(false)
     );
 
@@ -774,7 +774,7 @@ async fn test_research_agent_daily_mission() {
     )
     .await
     .expect("Offer daily mission again");
-    let mid2 = offer2
+    let mid2 = agent_action_info(&offer2)
         .dict_get("missionID")
         .and_then(|v| v.as_i64())
         .unwrap() as u32;
@@ -830,18 +830,19 @@ async fn test_research_agent_daily_mission() {
     )
     .await
     .expect("Complete daily mission");
+    let comp_info = agent_action_info(&comp_rep);
     assert_eq!(
-        comp_rep.dict_get("iskReward").and_then(|v| v.as_i64()),
+        comp_info.dict_get("iskReward").and_then(|v| v.as_i64()),
         Some(0),
         "R&D daily mission must award 0 ISK"
     );
     assert_eq!(
-        comp_rep.dict_get("bonusReward").and_then(|v| v.as_i64()),
+        comp_info.dict_get("bonusReward").and_then(|v| v.as_i64()),
         Some(0),
         "R&D daily mission must award 0 bonus ISK"
     );
     assert_eq!(
-        comp_rep.dict_get("lpReward").and_then(|v| v.as_i64()),
+        comp_info.dict_get("lpReward").and_then(|v| v.as_i64()),
         Some(0),
         "R&D daily mission must award 0 LP"
     );

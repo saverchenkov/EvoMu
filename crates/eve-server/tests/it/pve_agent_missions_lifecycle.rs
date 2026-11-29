@@ -21,6 +21,7 @@ use eve_db::{BookmarkRecord, InventoryFlag, IskCents};
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
 use eve_server::router::ServerContext;
+use eve_server::services::agents_missions::agent_action_info;
 use eve_testkit::client_harness::ClientHarness;
 use eve_testkit::legal_fixture::{assert_legal_fixture, FixtureSessionView, LegalFixtureExpectation};
 use eve_testkit::scenario::ScenarioWorldBackend as _;
@@ -363,17 +364,17 @@ async fn test_pve_agent_finder_and_conversation() {
 
     // 2b. Request mission offer via DoAction(2)
     let offer_res = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(agent_oid), "DoAction", &[PyRep::Integer(2)], &kw, None).await.expect("DoAction(RequestMission)");
-    let PyRep::KeyVal(offer_kv) = offer_res else { panic!("Expected KeyVal offer") };
-    let mission_id = offer_kv["missionID"].as_i64().expect("missionID");
-    assert_eq!(offer_kv["agentID"].as_i64(), Some(target_agent_id));
-    assert_eq!(offer_kv["state"].as_str(), Some("Offered"));
-    assert_eq!(offer_kv["missionState"].as_i64(), Some(1));
-    assert!(offer_kv["briefing"].as_str().is_some_and(|s| !s.is_empty()));
-    assert!(offer_kv["objectives"].as_str().is_some_and(|s| !s.is_empty()));
-    assert!(offer_kv["iskReward"].as_i64().unwrap_or(0) > 0);
-    assert!(offer_kv["lpReward"].as_i64().unwrap_or(0) > 0);
-    assert!(offer_kv["bonusReward"].as_i64().unwrap_or(0) > 0);
-    assert!(offer_kv["expiryUnix"].as_i64().unwrap_or(0) > 0);
+    let offer_info = agent_action_info(&offer_res);
+    let mission_id = offer_info.dict_get("missionID").and_then(|v| v.as_i64()).expect("missionID");
+    assert_eq!(offer_info.dict_get("agentID").and_then(|v| v.as_i64()), Some(target_agent_id));
+    assert_eq!(offer_info.dict_get("state").and_then(|v| v.as_str()), Some("Offered"));
+    assert_eq!(offer_info.dict_get("missionState").and_then(|v| v.as_i64()), Some(1));
+    assert!(offer_info.dict_get("briefing").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty()));
+    assert!(offer_info.dict_get("objectives").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty()));
+    assert!(offer_info.dict_get("iskReward").and_then(|v| v.as_i64()).unwrap_or(0) > 0);
+    assert!(offer_info.dict_get("lpReward").and_then(|v| v.as_i64()).unwrap_or(0) > 0);
+    assert!(offer_info.dict_get("bonusReward").and_then(|v| v.as_i64()).unwrap_or(0) > 0);
+    assert!(offer_info.dict_get("expiryUnix").and_then(|v| v.as_i64()).unwrap_or(0) > 0);
 
     // 2c. GetMissionBriefingInfo (native V24 Dict without client_compat)
     let briefing_info = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(agent_oid), "GetMissionBriefingInfo", &[], &kw, None).await.expect("GetMissionBriefingInfo");
@@ -422,24 +423,24 @@ async fn test_pve_mission_lifecycle_accept_tracker_complete_journal() {
 
     // 1. Request mission offer
     let offer = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(agent_oid), "DoAction", &[PyRep::Integer(2)], &kw, None).await.expect("DoAction(Request)");
-    let PyRep::KeyVal(offer_kv) = offer else { panic!() };
-    let mission_id = offer_kv["missionID"].as_i64().unwrap() as u32;
-    let exp_isk = offer_kv["iskReward"].as_i64().unwrap();
-    let exp_bonus = offer_kv["bonusReward"].as_i64().unwrap();
-    let exp_lp = offer_kv["lpReward"].as_i64().unwrap();
+    let offer_info = agent_action_info(&offer);
+    let mission_id = offer_info.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
+    let exp_isk = offer_info.dict_get("iskReward").and_then(|v| v.as_i64()).unwrap();
+    let exp_bonus = offer_info.dict_get("bonusReward").and_then(|v| v.as_i64()).unwrap();
+    let exp_lp = offer_info.dict_get("lpReward").and_then(|v| v.as_i64()).unwrap();
     assert!(exp_isk > 0 && exp_bonus > 0 && exp_lp > 0, "Offer must specify positive rewards");
 
     // 2. Accept mission (feat:pve.mission-accept)
     let accept_rep = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(agent_oid), "DoAction", &[PyRep::Integer(3)], &kw, None).await.expect("DoAction(Accept)");
-    let PyRep::KeyVal(acc_kv) = accept_rep else { panic!() };
-    assert_eq!(acc_kv["missionID"].as_i64(), Some(mission_id as i64));
-    assert_eq!(acc_kv["state"].as_str(), Some("Accepted"));
-    assert_eq!(acc_kv["missionState"].as_i64(), Some(2));
-    assert_eq!(acc_kv["currentRoomID"].as_i64(), Some(1));
-    let bookmark_id = acc_kv["bookmarkID"].as_i64().expect("bookmarkID");
+    let acc_info = agent_action_info(&accept_rep);
+    assert_eq!(acc_info.dict_get("missionID").and_then(|v| v.as_i64()), Some(mission_id as i64));
+    assert_eq!(acc_info.dict_get("state").and_then(|v| v.as_str()), Some("Accepted"));
+    assert_eq!(acc_info.dict_get("missionState").and_then(|v| v.as_i64()), Some(2));
+    assert_eq!(acc_info.dict_get("currentRoomID").and_then(|v| v.as_i64()), Some(1));
+    let bookmark_id = acc_info.dict_get("bookmarkID").and_then(|v| v.as_i64()).expect("bookmarkID");
     assert!(bookmark_id > 0);
-    assert!(acc_kv["expiryUnix"].as_i64().unwrap() > ctx.now_unix() as i64);
-    assert!(acc_kv["bonusExpiryUnix"].as_i64().unwrap() > ctx.now_unix() as i64);
+    assert!(acc_info.dict_get("expiryUnix").and_then(|v| v.as_i64()).unwrap() > ctx.now_unix() as i64);
+    assert!(acc_info.dict_get("bonusExpiryUnix").and_then(|v| v.as_i64()).unwrap() > ctx.now_unix() as i64);
 
     let bm_record = ctx.db.with_snapshot(|snap| snap.bookmarks.get(&bookmark_id).cloned());
     assert!(bm_record.is_some(), "Mission bookmark must exist in DB");
@@ -497,18 +498,18 @@ async fn test_pve_mission_lifecycle_accept_tracker_complete_journal() {
     let initial_standing = ctx.db.with_snapshot(|snap| snap.characters[&char_id].standings.get(&corp_id).copied().unwrap_or(0.0));
 
     let complete_rep = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(agent_oid), "DoAction", &[PyRep::Integer(6)], &kw, None).await.expect("DoAction(Complete)");
-    let PyRep::KeyVal(comp_kv) = complete_rep else { panic!() };
-    assert_eq!(comp_kv["missionID"].as_i64(), Some(mission_id as i64));
-    assert_eq!(comp_kv["state"].as_str(), Some("Completed"));
-    assert_eq!(comp_kv["missionState"].as_i64(), Some(4));
-    let paid_isk = comp_kv["iskReward"].as_i64().unwrap();
-    let paid_bonus = comp_kv["bonusReward"].as_i64().unwrap();
-    let paid_lp = comp_kv["lpReward"].as_i64().unwrap();
+    let comp_info = agent_action_info(&complete_rep);
+    assert_eq!(comp_info.dict_get("missionID").and_then(|v| v.as_i64()), Some(mission_id as i64));
+    assert_eq!(comp_info.dict_get("state").and_then(|v| v.as_str()), Some("Completed"));
+    assert_eq!(comp_info.dict_get("missionState").and_then(|v| v.as_i64()), Some(4));
+    let paid_isk = comp_info.dict_get("iskReward").and_then(|v| v.as_i64()).unwrap();
+    let paid_bonus = comp_info.dict_get("bonusReward").and_then(|v| v.as_i64()).unwrap();
+    let paid_lp = comp_info.dict_get("lpReward").and_then(|v| v.as_i64()).unwrap();
     assert!(paid_isk > 0, "ISK reward must be paid");
     assert!(paid_bonus > 0, "Time bonus reward must be paid");
     assert!(paid_lp > 0, "LP reward must be paid");
-    assert_eq!(comp_kv["missionTally"].as_i64(), Some(1));
-    let new_st = comp_kv["newStanding"].as_f64().expect("newStanding");
+    assert_eq!(comp_info.dict_get("missionTally").and_then(|v| v.as_i64()), Some(1));
+    let new_st = comp_info.dict_get("newStanding").and_then(|v| v.as_f64()).expect("newStanding");
     assert!(new_st > initial_standing, "Standing must increase on completion");
 
     let post_isk = ctx.db.with_snapshot(|snap| snap.characters[&char_id].balance.0 / 100);
@@ -564,41 +565,37 @@ async fn test_pve_mission_decline_quit_and_expiration() {
     // 1. Mission Decline (feat:pve.mission-decline)
     // 1a. First decline: no standing loss within cooldown
     let offer_1 = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(agent_oid), "DoAction", &[PyRep::Integer(2)], &kw, None).await.expect("Offer 1");
-    let PyRep::KeyVal(o1_kv) = offer_1 else { panic!() };
-    let mid_1 = o1_kv["missionID"].as_i64().unwrap() as u32;
+    let mid_1 = agent_action_info(&offer_1).dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
 
     let standing_before_dec1 = ctx.db.with_snapshot(|snap| snap.characters[&char_id].standings[&corp_id]);
     let dec_1 = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(agent_oid), "DoAction", &[PyRep::Integer(9)], &kw, None).await.expect("Decline 1");
-    let PyRep::KeyVal(dec1_kv) = dec_1 else { panic!() };
-    assert_eq!(dec1_kv["missionID"].as_i64(), Some(mid_1 as i64));
-    assert_eq!(dec1_kv["state"].as_str(), Some("Declined"));
-    assert_eq!(dec1_kv["missionState"].as_i64(), Some(5));
-    assert_eq!(dec1_kv["standingPenaltyApplied"], PyRep::Bool(false));
+    let dec1_info = agent_action_info(&dec_1);
+    assert_eq!(dec1_info.dict_get("missionID").and_then(|v| v.as_i64()), Some(mid_1 as i64));
+    assert_eq!(dec1_info.dict_get("state").and_then(|v| v.as_str()), Some("Declined"));
+    assert_eq!(dec1_info.dict_get("missionState").and_then(|v| v.as_i64()), Some(5));
+    assert_eq!(dec1_info.dict_get("standingPenaltyApplied"), Some(&PyRep::Bool(false)));
 
     let standing_after_dec1 = ctx.db.with_snapshot(|snap| snap.characters[&char_id].standings[&corp_id]);
     assert_eq!(standing_after_dec1, standing_before_dec1, "First decline must incur no standing penalty");
 
     // 1b. Second decline within 4h cooldown: incurs standing loss
     let offer_2 = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(agent_oid), "DoAction", &[PyRep::Integer(2)], &kw, None).await.expect("Offer 2");
-    let PyRep::KeyVal(o2_kv) = offer_2 else { panic!() };
-    let mid_2 = o2_kv["missionID"].as_i64().unwrap() as u32;
+    let mid_2 = agent_action_info(&offer_2).dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
 
     let dec_2 = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(agent_oid), "DoAction", &[PyRep::Integer(9)], &kw, None).await.expect("Decline 2");
-    let PyRep::KeyVal(dec2_kv) = dec_2 else { panic!() };
-    assert_eq!(dec2_kv["missionID"].as_i64(), Some(mid_2 as i64));
-    assert_eq!(dec2_kv["standingPenaltyApplied"], PyRep::Bool(true));
+    let dec2_info = agent_action_info(&dec_2);
+    assert_eq!(dec2_info.dict_get("missionID").and_then(|v| v.as_i64()), Some(mid_2 as i64));
+    assert_eq!(dec2_info.dict_get("standingPenaltyApplied"), Some(&PyRep::Bool(true)));
 
     let standing_after_dec2 = ctx.db.with_snapshot(|snap| snap.characters[&char_id].standings[&corp_id]);
     assert!(standing_after_dec2 < standing_after_dec1, "Repeated decline within 4h must penalize standing");
 
     // 2. Mission Quit / Abort (feat:pve.mission-quit)
     let offer_3 = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(agent_oid), "DoAction", &[PyRep::Integer(2)], &kw, None).await.expect("Offer 3");
-    let PyRep::KeyVal(o3_kv) = offer_3 else { panic!() };
-    let mid_3 = o3_kv["missionID"].as_i64().unwrap() as u32;
+    let mid_3 = agent_action_info(&offer_3).dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
 
     let acc_3 = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(agent_oid), "DoAction", &[PyRep::Integer(3)], &kw, None).await.expect("Accept 3");
-    let PyRep::KeyVal(acc3_kv) = acc_3 else { panic!() };
-    let bm_id = acc3_kv["bookmarkID"].as_i64().unwrap();
+    let bm_id = agent_action_info(&acc_3).dict_get("bookmarkID").and_then(|v| v.as_i64()).unwrap();
     assert!(ctx.db.with_snapshot(|snap| snap.bookmarks.contains_key(&bm_id)));
 
     let personal_bm_id = 999_881_i64;
@@ -623,12 +620,12 @@ async fn test_pve_mission_decline_quit_and_expiration() {
 
     let standing_before_quit = ctx.db.with_snapshot(|snap| snap.characters[&char_id].standings[&corp_id]);
     let quit_rep = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(agent_oid), "DoAction", &[PyRep::Integer(11)], &kw, None).await.expect("DoAction(Quit)");
-    let PyRep::KeyVal(quit_kv) = quit_rep else { panic!() };
-    assert_eq!(quit_kv["missionID"].as_i64(), Some(mid_3 as i64));
-    assert_eq!(quit_kv["state"].as_str(), Some("Quit"));
-    assert_eq!(quit_kv["missionState"].as_i64(), Some(6));
-    assert_eq!(quit_kv["standingPenaltyApplied"], PyRep::Bool(true));
-    assert_eq!(quit_kv["dungeonCleaned"], PyRep::Bool(true));
+    let quit_info = agent_action_info(&quit_rep);
+    assert_eq!(quit_info.dict_get("missionID").and_then(|v| v.as_i64()), Some(mid_3 as i64));
+    assert_eq!(quit_info.dict_get("state").and_then(|v| v.as_str()), Some("Quit"));
+    assert_eq!(quit_info.dict_get("missionState").and_then(|v| v.as_i64()), Some(6));
+    assert_eq!(quit_info.dict_get("standingPenaltyApplied"), Some(&PyRep::Bool(true)));
+    assert_eq!(quit_info.dict_get("dungeonCleaned"), Some(&PyRep::Bool(true)));
 
     let standing_after_quit = ctx.db.with_snapshot(|snap| snap.characters[&char_id].standings[&corp_id]);
     assert!(standing_after_quit < standing_before_quit, "Quitting accepted mission must penalize standing");
@@ -643,8 +640,7 @@ async fn test_pve_mission_decline_quit_and_expiration() {
     // 3. Mission Expiration (feat:pve.mission-expire)
     // 3a. Unaccepted offer expiration
     let offer_4 = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(agent_oid), "DoAction", &[PyRep::Integer(2)], &kw, None).await.expect("Offer 4");
-    let PyRep::KeyVal(o4_kv) = offer_4 else { panic!() };
-    let mid_4 = o4_kv["missionID"].as_i64().unwrap() as u32;
+    let mid_4 = agent_action_info(&offer_4).dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
 
     ctx.db.with_mut_snapshot(|snap| {
         eve_server::services::mission_fixture::edit(snap, char_id, mid_4, |m| {
@@ -664,8 +660,7 @@ async fn test_pve_mission_decline_quit_and_expiration() {
 
     // 3b. Accepted mission deadline expiration
     let offer_5 = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(agent_oid), "DoAction", &[PyRep::Integer(2)], &kw, None).await.expect("Offer 5");
-    let PyRep::KeyVal(o5_kv) = offer_5 else { panic!() };
-    let mid_5 = o5_kv["missionID"].as_i64().unwrap() as u32;
+    let mid_5 = agent_action_info(&offer_5).dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
 
     ctx.dispatch_rpc(&mut sess, "agentMgr", Some(agent_oid), "DoAction", &[PyRep::Integer(3)], &kw, None).await.expect("Accept 5");
 
@@ -783,10 +778,11 @@ async fn test_live_plan_e5_agent_missions_end_to_end() {
     let mut base_bonus = 0_i64;
     for _ in 0..8 {
         let off = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(sec_oid), "DoAction", &[PyRep::Integer(2)], &kw, None).await.expect("Unskilled offer");
-        let mid = off.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
-        base_isk = off.dict_get("iskReward").and_then(|v| v.as_i64()).unwrap();
-        base_lp = off.dict_get("lpReward").and_then(|v| v.as_i64()).unwrap();
-        base_bonus = off.dict_get("bonusReward").and_then(|v| v.as_i64()).unwrap();
+        let off_info = agent_action_info(&off);
+        let mid = off_info.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
+        base_isk = off_info.dict_get("iskReward").and_then(|v| v.as_i64()).unwrap();
+        base_lp = off_info.dict_get("lpReward").and_then(|v| v.as_i64()).unwrap();
+        base_bonus = off_info.dict_get("bonusReward").and_then(|v| v.as_i64()).unwrap();
         let npc_cnt = ctx.db.with_snapshot(|s| eve_server::services::mission_fixture::get(s, char_id, mid).map_or(0, |m| m.npcs_remaining));
         if npc_cnt > 0 {
             chosen_mid = mid;
@@ -861,7 +857,7 @@ async fn test_live_plan_e5_agent_missions_end_to_end() {
         (st.get(&sec_agent.agent_id).copied().unwrap_or(0.0), st.get(&corp_id).copied().unwrap_or(0.0), st.get(&fac_id).copied().unwrap_or(0.0))
     });
     let comp_sec = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(sec_oid), "DoAction", &[PyRep::Integer(6)], &kw, None).await.expect("Complete security mission");
-    assert_eq!(comp_sec.dict_get("state").and_then(|v| v.as_str()), Some("Completed"));
+    assert_eq!(agent_action_info(&comp_sec).dict_get("state").and_then(|v| v.as_str()), Some("Completed"));
     let (ag_after, corp_after, fac_after) = ctx.db.with_snapshot(|s| {
         let st = &s.characters[&char_id].standings;
         (st.get(&sec_agent.agent_id).copied().unwrap_or(0.0), st.get(&corp_id).copied().unwrap_or(0.0), st.get(&fac_id).copied().unwrap_or(0.0))
@@ -870,7 +866,7 @@ async fn test_live_plan_e5_agent_missions_end_to_end() {
 
     // Re-requesting from same agent does not re-offer completed mission
     let next_offer = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(sec_oid), "DoAction", &[PyRep::Integer(2)], &kw, None).await.expect("Next offer");
-    assert_ne!(next_offer.dict_get("missionID").and_then(|v| v.as_i64()), Some(chosen_mid as i64));
+    assert_ne!(agent_action_info(&next_offer).dict_get("missionID").and_then(|v| v.as_i64()), Some(chosen_mid as i64));
     let defer_sec = ctx
         .dispatch_rpc(
             &mut sess,
@@ -884,7 +880,7 @@ async fn test_live_plan_e5_agent_missions_end_to_end() {
         .await
         .expect("Defer next security offer");
     assert_eq!(
-        defer_sec.dict_get("state").and_then(PyRep::as_str),
+        agent_action_info(&defer_sec).dict_get("state").and_then(PyRep::as_str),
         Some("Declined"),
         "expected Deferred/Declined state on sec offer: {defer_sec:?}"
     );
@@ -914,16 +910,16 @@ async fn test_live_plan_e5_agent_missions_end_to_end() {
     let l2_fac_oid = bind_service_oid(&ctx, &mut sess, "agentMgr", PyRep::Integer(l2_same_fac.agent_id)).await;
     crate::common::slash_cmd(&ctx, &mut sess, "/giveskill 3359 5").await;
     let l2_offer = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(l2_fac_oid), "DoAction", &[PyRep::Integer(2)], &kw, None).await.expect("L2 offer unlocked by Connections V");
-    assert_eq!(l2_offer.dict_get("state").and_then(|v| v.as_str()), Some("Offered"));
+    assert_eq!(agent_action_info(&l2_offer).dict_get("state").and_then(|v| v.as_str()), Some("Offered"));
     ctx.advance_secs(14_401);
     let def_rep = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(l2_fac_oid), "DoAction", &[PyRep::Integer(10)], &kw, None).await.expect("DoAction(Defer)");
-    assert_eq!(def_rep.dict_get("standingPenaltyApplied"), Some(&PyRep::Bool(false)));
+    assert_eq!(agent_action_info(&def_rep).dict_get("standingPenaltyApplied"), Some(&PyRep::Bool(false)));
     ctx.dispatch_rpc(&mut sess, "agentMgr", Some(l2_fac_oid), "DoAction", &[PyRep::Integer(2)], &kw, None).await.expect("Re-offer after defer");
     ctx.dispatch_rpc(&mut sess, "agentMgr", Some(l2_fac_oid), "DoAction", &[PyRep::Integer(9)], &kw, None).await.expect("DoAction(Decline)");
     ctx.dispatch_rpc(&mut sess, "agentMgr", Some(l2_fac_oid), "DoAction", &[PyRep::Integer(2)], &kw, None).await.expect("Re-offer before quit");
     ctx.dispatch_rpc(&mut sess, "agentMgr", Some(l2_fac_oid), "DoAction", &[PyRep::Integer(3)], &kw, None).await.expect("DoAction(Accept)");
     let quit_rep = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(l2_fac_oid), "DoAction", &[PyRep::Integer(11)], &kw, None).await.expect("DoAction(Quit)");
-    assert_eq!(quit_rep.dict_get("state").and_then(|v| v.as_str()), Some("Quit"));
+    assert_eq!(agent_action_info(&quit_rep).dict_get("state").and_then(|v| v.as_str()), Some("Quit"));
 
     // 3. Courier mission requires delivery at destination station
     let dist_agent = ctx
@@ -946,7 +942,7 @@ async fn test_live_plan_e5_agent_missions_end_to_end() {
     let mut courier_dest = 0_i64;
     for _ in 0..8 {
         let off = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(dist_oid), "DoAction", &[PyRep::Integer(2)], &kw, None).await.expect("Courier offer");
-        if let Some(dest) = off.dict_get("destinationStationID").and_then(|v| v.as_i64()) {
+        if let Some(dest) = agent_action_info(&off).dict_get("destinationStationID").and_then(|v| v.as_i64()) {
             if dest != dist_agent.station_id.unwrap() {
                 courier_dest = dest;
                 break;
@@ -965,7 +961,7 @@ async fn test_live_plan_e5_agent_missions_end_to_end() {
             .await
             .expect("Defer non-remote courier offer");
         assert_eq!(
-            defer_dist.dict_get("state").and_then(PyRep::as_str),
+            agent_action_info(&defer_dist).dict_get("state").and_then(PyRep::as_str),
             Some("Declined"),
             "expected Deferred/Declined state on courier offer: {defer_dist:?}"
         );
@@ -990,7 +986,7 @@ async fn test_live_plan_e5_agent_missions_end_to_end() {
     let dest_sys = ctx.sde.stations[&courier_dest].solar_system_id;
     dock_pilot_at_station(&ctx, &mut sess, char_id, ship_id, dest_sys, courier_dest).await;
     let courier_comp = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(dist_oid), "DoAction", &[PyRep::Integer(6)], &kw, None).await.expect("Complete courier mission at destination");
-    assert_eq!(courier_comp.dict_get("state").and_then(|v| v.as_str()), Some("Completed"));
+    assert_eq!(agent_action_info(&courier_comp).dict_get("state").and_then(|v| v.as_str()), Some("Completed"));
 }
 
 #[tokio::test]
@@ -1219,8 +1215,9 @@ async fn test_mission_complete_lp_isk_formula_and_plan_e5_end_to_end() {
         .dispatch_rpc(&mut sess, "agentMgr", Some(hi_oid), "DoAction", &[PyRep::Integer(3), PyRep::Integer(13_777)], &kw, None)
         .await
         .expect("Accept 13_777");
-    assert_eq!(acc_denial.dict_get("bonusWindowSecs"), Some(&PyRep::Integer(3_600)));
-    assert_eq!(acc_denial.dict_get("bonusExpiryUnix"), Some(&PyRep::Integer((now0 + 3_600) as i64)));
+    let acc_denial_info = agent_action_info(&acc_denial);
+    assert_eq!(acc_denial_info.dict_get("bonusWindowSecs"), Some(&PyRep::Integer(3_600)));
+    assert_eq!(acc_denial_info.dict_get("bonusExpiryUnix"), Some(&PyRep::Integer((now0 + 3_600) as i64)));
 
     // Materialize mission NPCs on pocket entry and destroy them in space via system actor
     let _ = eve_server::sp6_lifecycle::spawn_mission_wave_on_pocket_entry_for_mission_if_needed(
@@ -1246,13 +1243,14 @@ async fn test_mission_complete_lp_isk_formula_and_plan_e5_end_to_end() {
         .dispatch_rpc(&mut sess, "agentMgr", Some(hi_oid), "DoAction", &[PyRep::Integer(6), PyRep::Integer(13_777)], &kw, None)
         .await
         .expect("Complete 13_777");
+    let done_denial_info = agent_action_info(&done_denial);
 
     // 67,000 * 1.20 = 80,400 ISK; 64,000 * 1.20 = 76,800 bonus; 73 * (1.6288 - hi_sec) * 1.30 LP
     let exp_denial_lp = (73.0 * (1.6288 - hi_sec).max(0.01) * 1.30).round() as i64;
-    assert_eq!(done_denial.dict_get("iskReward"), Some(&PyRep::Integer(80_400)));
-    assert_eq!(done_denial.dict_get("bonusReward"), Some(&PyRep::Integer(76_800)));
-    assert_eq!(done_denial.dict_get("lpReward"), Some(&PyRep::Integer(exp_denial_lp)));
-    assert_eq!(done_denial.dict_get("rewardItemID"), Some(&PyRep::None));
+    assert_eq!(done_denial_info.dict_get("iskReward"), Some(&PyRep::Integer(80_400)));
+    assert_eq!(done_denial_info.dict_get("bonusReward"), Some(&PyRep::Integer(76_800)));
+    assert_eq!(done_denial_info.dict_get("lpReward"), Some(&PyRep::Integer(exp_denial_lp)));
+    assert_eq!(done_denial_info.dict_get("rewardItemID"), Some(&PyRep::None));
 
     let bal_after_denial = ctx.db.with_snapshot(|s| s.characters[&char_id].balance.raw_cents());
     let lp_after_denial = ctx.db.with_snapshot(|s| s.characters[&char_id].loyalty_points[&hisec_l1.corporation_id]);
@@ -1285,7 +1283,7 @@ async fn test_mission_complete_lp_isk_formula_and_plan_e5_end_to_end() {
         .dispatch_rpc(&mut sess, "agentMgr", Some(lo_oid), "DoAction", &[PyRep::Integer(3), PyRep::Integer(13_514)], &kw, None)
         .await
         .expect("Accept 13_514");
-    assert_eq!(acc_pat.dict_get("bonusWindowSecs"), Some(&PyRep::Integer(3_840)));
+    assert_eq!(agent_action_info(&acc_pat).dict_get("bonusWindowSecs"), Some(&PyRep::Integer(3_840)));
 
     ctx.advance_secs(3_841);
     let obj_exp = ctx
@@ -1302,12 +1300,13 @@ async fn test_mission_complete_lp_isk_formula_and_plan_e5_end_to_end() {
         .dispatch_rpc(&mut sess, "agentMgr", Some(lo_oid), "DoAction", &[PyRep::Integer(6), PyRep::Integer(13_514)], &kw, None)
         .await
         .expect("Complete expired 13_514");
+    let done_pat_info = agent_action_info(&done_pat);
 
     // 29,000 * 1.20 = 34,800 ISK; expired bonus = 0; 35 * (1.6288 - lo_sec) * 1.30 LP
     let exp_pat_lp = (35.0 * (1.6288 - lo_sec).max(0.01) * 1.30).round() as i64;
-    assert_eq!(done_pat.dict_get("iskReward"), Some(&PyRep::Integer(34_800)));
-    assert_eq!(done_pat.dict_get("bonusReward"), Some(&PyRep::Integer(0)));
-    assert_eq!(done_pat.dict_get("lpReward"), Some(&PyRep::Integer(exp_pat_lp)));
+    assert_eq!(done_pat_info.dict_get("iskReward"), Some(&PyRep::Integer(34_800)));
+    assert_eq!(done_pat_info.dict_get("bonusReward"), Some(&PyRep::Integer(0)));
+    assert_eq!(done_pat_info.dict_get("lpReward"), Some(&PyRep::Integer(exp_pat_lp)));
     assert!(exp_pat_lp > (35.0 * (1.6288 - hi_sec).max(0.01) * 1.30).round() as i64, "Low-sec true security must yield more LP per base LP than high-sec");
 
     let bal_after_pat = ctx.db.with_snapshot(|s| s.characters[&char_id].balance.raw_cents());

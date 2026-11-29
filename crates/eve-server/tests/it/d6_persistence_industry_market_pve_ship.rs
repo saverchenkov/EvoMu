@@ -381,7 +381,7 @@ async fn test_d6_pve_progress_and_abyssal_restart_durable_across_sqlite_restart(
         call(&ctx, &mut sess_p1, "agentMgr", "DoAction", &[PyRep::Integer(18), PyRep::Integer(any_agent), PyRep::String("Amarr".into())]).await.expect("StartEpicArc");
         call(&ctx, &mut sess_p1, "agentMgr", "DoAction", &[PyRep::Integer(2)]).await.expect("OfferMission");
         let dec1 = call(&ctx, &mut sess_p1, "agentMgr", "DoAction", &[PyRep::Integer(9)]).await.expect("DeclineMission 1");
-        assert_eq!(dec1.dict_get("standingPenaltyApplied").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(eve_server::services::agents_missions::agent_action_info(&dec1).dict_get("standingPenaltyApplied").and_then(|v| v.as_bool()), Some(false));
 
         call(&ctx, &mut sess_p1, "stationSvc", "Undock", &[]).await.expect("Undock P1");
         call(&ctx, &mut sess_p2, "stationSvc", "Undock", &[]).await.expect("Undock P2");
@@ -525,7 +525,7 @@ async fn test_d6_pve_progress_and_abyssal_restart_durable_across_sqlite_restart(
         assert!(format!("{arcs:?}").contains("Amarr"));
         call(&ctx, &mut sess_p1, "agentMgr", "DoAction", &[PyRep::Integer(2)]).await.expect("OfferMission 2");
         let dec2 = call(&ctx, &mut sess_p1, "agentMgr", "DoAction", &[PyRep::Integer(9)]).await.expect("DeclineMission 2");
-        assert_eq!(dec2.dict_get("standingPenaltyApplied").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(eve_server::services::agents_missions::agent_action_info(&dec2).dict_get("standingPenaltyApplied").and_then(|v| v.as_bool()), Some(true));
     }
 
     // === RESTART 2: +2,000s (> 1,500s collapse deadline; P2's ship & pod destroyed, respawned at home station in Caldari starter corvette 601 + ship & pod killmails) ===

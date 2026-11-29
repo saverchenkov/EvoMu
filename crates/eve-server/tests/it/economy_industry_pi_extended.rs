@@ -1588,8 +1588,9 @@ pub(crate) mod pi_poco_gantry_deploy_reinforce {
         let m_req = ctx.dispatch_rpc(&mut sess, "agentMgr", None, "DoAction", &[PyRep::Integer(2), PyRep::Integer(iris_agent_id)], &kw, None)
             .await
             .expect("Request Paragon IRIS mission");
-        let iris_mid = m_req.dict_get("missionID").and_then(|v| v.as_i64()).expect("IRIS missionID") as u32;
-        let dest_st = m_req.dict_get("destinationStationID").and_then(|v| v.as_i64()).unwrap_or(60_015_169);
+        let m_req_info = eve_server::services::agents_missions::agent_action_info(&m_req);
+        let iris_mid = m_req_info.dict_get("missionID").and_then(|v| v.as_i64()).expect("IRIS missionID") as u32;
+        let dest_st = m_req_info.dict_get("destinationStationID").and_then(|v| v.as_i64()).unwrap_or(60_015_169);
         let dest_sys = ctx.sde.stations.get(&dest_st).map(|s| s.solar_system_id).unwrap_or(JITA_SOLAR_SYSTEM_ID);
         ctx.dispatch_rpc(&mut sess, "agentMgr", None, "DoAction", &[PyRep::Integer(3), PyRep::Integer(iris_agent_id)], &kw, None)
             .await
@@ -1619,7 +1620,7 @@ pub(crate) mod pi_poco_gantry_deploy_reinforce {
             .dispatch_rpc(&mut sess, "agentMgr", None, "DoAction", &[PyRep::Integer(6), PyRep::Integer(iris_agent_id)], &kw, None)
             .await
             .expect("Complete Paragon IRIS mission");
-        let gross_em = mission_done.dict_get("lpReward").and_then(|v| v.as_i64()).unwrap();
+        let gross_em = eve_server::services::agents_missions::agent_action_info(&mission_done).dict_get("lpReward").and_then(|v| v.as_i64()).unwrap();
         // NPC corporations charge 0% LP/EM tax (11% NPC tax applies to >= 100k ISK rewards only).
         let mission_em = gross_em;
         assert!(mission_em > 0);

@@ -257,11 +257,9 @@ async fn test_phase_1_d1_to_d5_sde_sqlite_persistence_auth_sso_and_config() {
         )
         .await
         .expect("Default DoAction in Maurasi must select co-located L1 agent");
-    let PyRep::KeyVal(maurasi_kv) = maurasi_offer else {
-        panic!("Expected KeyVal from DoAction");
-    };
-    assert_eq!(maurasi_kv.get("agentID"), Some(&PyRep::Integer(3_012_018)));
-    let offered_mid = maurasi_kv.get("missionID").unwrap().as_i64().unwrap() as u32;
+    let maurasi_info = eve_server::services::agents_missions::agent_action_info(&maurasi_offer);
+    assert_eq!(maurasi_info.dict_get("agentID"), Some(&PyRep::Integer(3_012_018)));
+    let offered_mid = maurasi_info.dict_get("missionID").unwrap().as_i64().unwrap() as u32;
     let offered_tmpl = ctx
         .sde
         .missions
@@ -298,10 +296,11 @@ async fn test_phase_1_d1_to_d5_sde_sqlite_persistence_auth_sso_and_config() {
         )
         .await
         .expect("Epic Arc agent 3_019_356 (type 10) must offer an EpicArc mission");
-    let PyRep::KeyVal(epic_kv) = epic_arc_offer else {
-        panic!("Expected KeyVal from Epic Arc DoAction");
-    };
-    let epic_mid = epic_kv.get("missionID").unwrap().as_i64().unwrap() as u32;
+    let epic_mid = eve_server::services::agents_missions::agent_action_info(&epic_arc_offer)
+        .dict_get("missionID")
+        .unwrap()
+        .as_i64()
+        .unwrap() as u32;
     let epic_tmpl = ctx
         .sde
         .missions
@@ -347,13 +346,19 @@ async fn test_phase_1_d1_to_d5_sde_sqlite_persistence_auth_sso_and_config() {
     });
     sess1.solar_system_id = Some(30_000_142);
     sess1.station_id = Some(60_015_169);
-    let no_standing_mid = *ctx
+    let no_standing_mid = ctx
         .sde
         .missions
         .values()
-        .find(|m| !m.has_standing_rewards)
-        .map(|m| &m.mission_id)
-        .expect("SDE mission with has_standing_rewards == false");
+        .filter(|m| {
+            !m.has_standing_rewards
+                && !m.is_courier
+                && eve_db::decide_mission_kind(Some(m), ctx.sde.agents.get(&3_020_034))
+                    == eve_db::MissionKind::Encounter
+        })
+        .min_by_key(|m| m.mission_id)
+        .map(|m| m.mission_id)
+        .expect("non-delivery SDE mission with has_standing_rewards == false");
     ctx.db.with_mut_snapshot(|snap| {
         eve_server::services::mission_fixture::insert(
             snap,
@@ -378,11 +383,8 @@ async fn test_phase_1_d1_to_d5_sde_sqlite_persistence_auth_sso_and_config() {
         )
         .await
         .expect("DoAction(Complete) for non-standing mission");
-    let PyRep::KeyVal(comp_no_st_kv) = comp_no_st else {
-        panic!("Expected KeyVal from DoAction(Complete)");
-    };
     assert_eq!(
-        comp_no_st_kv.get("missionTally"),
+        eve_server::services::agents_missions::agent_action_info(&comp_no_st).dict_get("missionTally"),
         Some(&PyRep::Integer(0)),
         "R37-P1-1 / R38-P1-3: Mission without standing rewards must not increment storyline mission_tally"
     );

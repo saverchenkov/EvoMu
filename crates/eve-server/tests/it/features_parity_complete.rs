@@ -4582,14 +4582,14 @@ async fn test_plan_e5_agent_finder_and_conversation_lifecycle() {
 
     // 4. Request mission -> Offered
     let offer_res = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(agent_oid), "DoAction", &[PyRep::Integer(2)], &empty_kw, None).await.expect("DoAction(RequestMission)");
-    let PyRep::KeyVal(offer_kv) = offer_res else { panic!("Expected KeyVal for offer") };
-    let mission_id = offer_kv["missionID"].as_i64().unwrap() as u32;
-    assert_eq!(offer_kv["state"].as_str(), Some("Offered"));
-    assert_eq!(offer_kv["missionState"].as_i64(), Some(1));
-    assert!(offer_kv["briefing"].as_str().is_some());
-    assert!(offer_kv["objectives"].as_str().is_some());
-    assert!(offer_kv["iskReward"].as_i64().unwrap() > 0);
-    assert!(offer_kv["lpReward"].as_i64().unwrap() > 0);
+    let offer_info = eve_server::services::agents_missions::agent_action_info(&offer_res);
+    let mission_id = offer_info.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
+    assert_eq!(offer_info.dict_get("state").and_then(|v| v.as_str()), Some("Offered"));
+    assert_eq!(offer_info.dict_get("missionState").and_then(|v| v.as_i64()), Some(1));
+    assert!(offer_info.dict_get("briefing").and_then(|v| v.as_str()).is_some());
+    assert!(offer_info.dict_get("objectives").and_then(|v| v.as_str()).is_some());
+    assert!(offer_info.dict_get("iskReward").and_then(|v| v.as_i64()).unwrap() > 0);
+    assert!(offer_info.dict_get("lpReward").and_then(|v| v.as_i64()).unwrap() > 0);
 
     // Verify journal reflects offered mission
     let journal = ctx.dispatch_rpc(&mut sess, "agentMgr", None, "GetMyJournalDetails", &[], &empty_kw, None).await.expect("GetMyJournalDetails");
@@ -4599,20 +4599,19 @@ async fn test_plan_e5_agent_finder_and_conversation_lifecycle() {
 
     // 5. Decline mission without penalty on first decline
     let dec_res = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(agent_oid), "DoAction", &[PyRep::Integer(9)], &empty_kw, None).await.expect("DoAction(Decline)");
-    let PyRep::KeyVal(dec_kv) = dec_res else { panic!() };
-    assert_eq!(dec_kv["state"].as_str(), Some("Declined"));
-    assert_eq!(dec_kv["standingPenaltyApplied"], PyRep::Bool(false));
+    let dec_info = eve_server::services::agents_missions::agent_action_info(&dec_res);
+    assert_eq!(dec_info.dict_get("state").and_then(|v| v.as_str()), Some("Declined"));
+    assert_eq!(dec_info.dict_get("standingPenaltyApplied"), Some(&PyRep::Bool(false)));
 
     // 6. Request new mission and Accept
     let offer2_res = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(agent_oid), "DoAction", &[PyRep::Integer(2)], &empty_kw, None).await.expect("DoAction(Request 2)");
-    let PyRep::KeyVal(offer2_kv) = offer2_res else { panic!() };
-    let mission2_id = offer2_kv["missionID"].as_i64().unwrap() as u32;
+    let mission2_id = eve_server::services::agents_missions::agent_action_info(&offer2_res).dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
 
     let acc_res = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(agent_oid), "DoAction", &[PyRep::Integer(3)], &empty_kw, None).await.expect("DoAction(Accept)");
-    let PyRep::KeyVal(acc_kv) = acc_res else { panic!() };
-    assert_eq!(acc_kv["state"].as_str(), Some("Accepted"));
-    assert_eq!(acc_kv["missionState"].as_i64(), Some(2));
-    let bm_id = acc_kv["bookmarkID"].as_i64().unwrap();
+    let acc_info = eve_server::services::agents_missions::agent_action_info(&acc_res);
+    assert_eq!(acc_info.dict_get("state").and_then(|v| v.as_str()), Some("Accepted"));
+    assert_eq!(acc_info.dict_get("missionState").and_then(|v| v.as_i64()), Some(2));
+    let bm_id = acc_info.dict_get("bookmarkID").and_then(|v| v.as_i64()).unwrap();
     assert!(ctx.db.with_snapshot(|snap| snap.bookmarks.contains_key(&bm_id)));
 
     // 7. Complete the mission: satisfy objectives and invoke Complete (Action 6)
@@ -4635,8 +4634,7 @@ async fn test_plan_e5_agent_finder_and_conversation_lifecycle() {
     });
 
     let comp_res = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(agent_oid), "DoAction", &[PyRep::Integer(6)], &empty_kw, None).await.expect("DoAction(Complete)");
-    let PyRep::KeyVal(comp_kv) = comp_res else { panic!() };
-    assert_eq!(comp_kv["state"].as_str(), Some("Completed"));
+    assert_eq!(eve_server::services::agents_missions::agent_action_info(&comp_res).dict_get("state").and_then(|v| v.as_str()), Some("Completed"));
 
     let post_balance = ctx.db.with_snapshot(|snap| snap.characters[&char_id].balance);
     let post_lp = ctx.db.with_snapshot(|snap| snap.characters[&char_id].loyalty_points.get(&agent_corp).copied().unwrap_or(0));

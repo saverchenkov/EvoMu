@@ -450,8 +450,9 @@ async fn mission_completion_expiry_penalty_and_courier_delivery_branches() {
     )
     .await
     .unwrap();
-    assert_eq!(done.dict_get("state"), Some(&PyRep::String("Completed".into())));
-    assert_eq!(done.dict_get("bonusReward"), Some(&PyRep::Integer(0)));
+    let done_info = agent_action_info(&done);
+    assert_eq!(done_info.dict_get("state"), Some(&PyRep::String("Completed".into())));
+    assert_eq!(done_info.dict_get("bonusReward"), Some(&PyRep::Integer(0)));
     ctx.db.with_snapshot(|snap| assert!(!snap.items.contains_key(&950_001)));
 
     // 4. Issue #979: Remote Start Conversation (DoAction(None)) returns KeyVal dialogue
@@ -470,15 +471,16 @@ async fn mission_completion_expiry_penalty_and_courier_delivery_branches() {
     let remote_greet = call_agent_mgr(&ctx, &mut remote_sess, "DoAction", &[PyRep::None], &kw_agent)
         .await
         .expect("remote DoAction(None) greeting should succeed");
+    let remote_greet_info = agent_action_info(&remote_greet);
     assert_eq!(
-        remote_greet.dict_get("state"),
+        remote_greet_info.dict_get("state"),
         Some(&PyRep::String("NotCoLocated".into()))
     );
     assert_eq!(
-        remote_greet.dict_get("dialogue"),
+        remote_greet_info.dict_get("dialogue"),
         Some(&PyRep::List(Vec::new()))
     );
-    let Some(PyRep::String(agent_says)) = remote_greet.dict_get("agentSays") else {
+    let Some(PyRep::String(agent_says)) = remote_greet_info.dict_get("agentSays") else {
         panic!("remote greeting must include agentSays string");
     };
     assert!(
@@ -486,7 +488,7 @@ async fn mission_completion_expiry_penalty_and_courier_delivery_branches() {
         "remote greeting dialogue must not format Rust Option Debug output: {agent_says}"
     );
     assert_eq!(
-        remote_greet.dict_get("briefing"),
+        remote_greet_info.dict_get("briefing"),
         Some(&PyRep::String(agent_says.clone()))
     );
     assert_eq!(
@@ -513,12 +515,13 @@ async fn mission_completion_expiry_penalty_and_courier_delivery_branches() {
         call_agent_mgr(&ctx, &mut remote_sess, "DoAction", &[PyRep::None], &kw_agent)
             .await
             .expect("remote DoAction(None) with Accepted mission should return mission briefing");
+    let remote_accepted_info = agent_action_info(&remote_accepted_greet);
     assert_eq!(
-        remote_accepted_greet.dict_get("state"),
+        remote_accepted_info.dict_get("state"),
         Some(&PyRep::String("Accepted".into()))
     );
     assert_eq!(
-        remote_accepted_greet.dict_get("missionState"),
+        remote_accepted_info.dict_get("missionState"),
         Some(&PyRep::Integer(2))
     );
 
@@ -1206,9 +1209,10 @@ async fn per_mission_bonus_window_accept_and_objective_expiry_zeroes_bonus() {
     )
     .await
     .expect("accept 13512");
-    assert_eq!(acc_13512.dict_get("bonusWindowSecs"), Some(&PyRep::Integer(2_640)));
+    let acc_13512_info = agent_action_info(&acc_13512);
+    assert_eq!(acc_13512_info.dict_get("bonusWindowSecs"), Some(&PyRep::Integer(2_640)));
     assert_eq!(
-        acc_13512.dict_get("bonusExpiryUnix"),
+        acc_13512_info.dict_get("bonusExpiryUnix"),
         Some(&PyRep::Integer((base_now + 2_640) as i64))
     );
 
@@ -1251,7 +1255,7 @@ async fn per_mission_bonus_window_accept_and_objective_expiry_zeroes_bonus() {
     )
     .await
     .expect("complete expired 13512");
-    assert_eq!(done_13512.dict_get("bonusReward"), Some(&PyRep::Integer(0)));
+    assert_eq!(agent_action_info(&done_13512).dict_get("bonusReward"), Some(&PyRep::Integer(0)));
 
     // L4 Sansha Spies (900) accepts with its 4h (14,400s) window and pays full 510,000*neg bonus before expiry
     let sys4 = ag4.solar_system_id.unwrap();
@@ -1280,9 +1284,10 @@ async fn per_mission_bonus_window_accept_and_objective_expiry_zeroes_bonus() {
     )
     .await
     .expect("accept 900");
-    assert_eq!(acc_900.dict_get("bonusWindowSecs"), Some(&PyRep::Integer(14_400)));
+    let acc_900_info = agent_action_info(&acc_900);
+    assert_eq!(acc_900_info.dict_get("bonusWindowSecs"), Some(&PyRep::Integer(14_400)));
     assert_eq!(
-        acc_900.dict_get("bonusExpiryUnix"),
+        acc_900_info.dict_get("bonusExpiryUnix"),
         Some(&PyRep::Integer((now4 + 14_400) as i64))
     );
     let done_900 = call_agent_mgr(
@@ -1294,8 +1299,9 @@ async fn per_mission_bonus_window_accept_and_objective_expiry_zeroes_bonus() {
     )
     .await
     .expect("complete 900 within 4h window");
-    assert_eq!(done_900.dict_get("iskReward"), Some(&PyRep::Integer(358_000)));
-    assert_eq!(done_900.dict_get("bonusReward"), Some(&PyRep::Integer(510_000)));
+    let done_900_info = agent_action_info(&done_900);
+    assert_eq!(done_900_info.dict_get("iskReward"), Some(&PyRep::Integer(358_000)));
+    assert_eq!(done_900_info.dict_get("bonusReward"), Some(&PyRep::Integer(510_000)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1336,16 +1342,17 @@ async fn reaccept_respawning_missing_npcs_preserves_bonus_expiry_deadline() {
     )
     .await
     .expect("first accept 13_777");
-    assert_eq!(acc1.dict_get("spawnedNpcBallID"), Some(&PyRep::None));
-    assert_eq!(acc1.dict_get("bonusWindowSecs"), Some(&PyRep::Integer(3_600)));
+    let acc1_info = agent_action_info(&acc1);
+    assert_eq!(acc1_info.dict_get("spawnedNpcBallID"), Some(&PyRep::None));
+    assert_eq!(acc1_info.dict_get("bonusWindowSecs"), Some(&PyRep::Integer(3_600)));
     let expected_accept_expiry = base_now + 604_800;
     let expected_bonus_expiry = base_now + 3_600;
     assert_eq!(
-        acc1.dict_get("expiryUnix"),
+        acc1_info.dict_get("expiryUnix"),
         Some(&PyRep::Integer(expected_accept_expiry as i64))
     );
     assert_eq!(
-        acc1.dict_get("bonusExpiryUnix"),
+        acc1_info.dict_get("bonusExpiryUnix"),
         Some(&PyRep::Integer(expected_bonus_expiry as i64))
     );
 
@@ -1477,7 +1484,7 @@ async fn reaccept_respawning_missing_npcs_preserves_bonus_expiry_deadline() {
     )
     .await
     .expect("complete respawned 13_777");
-    assert_eq!(done.dict_get("bonusReward"), Some(&PyRep::Integer(0)));
+    assert_eq!(agent_action_info(&done).dict_get("bonusReward"), Some(&PyRep::Integer(0)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1691,7 +1698,7 @@ async fn get_mission_briefing_info_uses_mission_specific_text_instead_of_fixed_t
     )
     .await
     .expect("re-offer via DoAction(2)");
-    let reoffer_briefing = reoffer.dict_get("briefing").and_then(|v| v.as_str()).unwrap();
+    let reoffer_briefing = agent_action_info(&reoffer).dict_get("briefing").and_then(|v| v.as_str()).unwrap();
     assert_eq!(reoffer_briefing, combat_str);
     assert!(!reoffer_briefing.contains("assignment:"));
 
@@ -1771,8 +1778,9 @@ async fn briefing_distinguishes_data_center_cosmos_heraldry_div23_mining_and_ini
     )
     .await
     .expect("Data Center DoAction(2)");
-    let dc_mid = dc_offer.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
-    let dc_offer_brief = dc_offer.dict_get("briefing").and_then(|v| v.as_str()).unwrap().to_string();
+    let dc_offer_info = agent_action_info(&dc_offer);
+    let dc_mid = dc_offer_info.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
+    let dc_offer_brief = dc_offer_info.dict_get("briefing").and_then(|v| v.as_str()).unwrap().to_string();
     let dc_tag_name = ctx.sde.types.get(&17202).map_or("Pirate Tag", |t| t.name.as_str());
     assert!(dc_offer_brief.contains("Data Center commission"), "unexpected Data Center briefing: {dc_offer_brief}");
     assert!(dc_offer_brief.contains(dc_tag_name), "expected {dc_tag_name} in {dc_offer_brief}");
@@ -1956,8 +1964,9 @@ async fn briefing_distinguishes_data_center_cosmos_heraldry_div23_mining_and_ini
     )
     .await
     .expect("Heraldry DoAction(2)");
-    let her_mid = her_offer.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
-    let her_brief = her_offer.dict_get("briefing").and_then(|v| v.as_str()).unwrap().to_string();
+    let her_offer_info = agent_action_info(&her_offer);
+    let her_mid = her_offer_info.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
+    let her_brief = her_offer_info.dict_get("briefing").and_then(|v| v.as_str()).unwrap().to_string();
     assert!(her_brief.contains("Heraldry commission"), "Heraldry offer must use heraldry copy: {her_brief}");
     let her_info = call_agent_mgr(
         &ctx,
@@ -1997,8 +2006,9 @@ async fn briefing_distinguishes_data_center_cosmos_heraldry_div23_mining_and_ini
     )
     .await
     .expect("Distribution DoAction(2)");
-    let dist_mid = dist_offer.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
-    let dist_brief = dist_offer.dict_get("briefing").and_then(|v| v.as_str()).unwrap().to_string();
+    let dist_offer_info = agent_action_info(&dist_offer);
+    let dist_mid = dist_offer_info.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
+    let dist_brief = dist_offer_info.dict_get("briefing").and_then(|v| v.as_str()).unwrap().to_string();
     assert!(dist_brief.contains("Courier contract"), "initial courier offer must use Courier contract builder: {dist_brief}");
     assert!(!dist_brief.contains("operation:"));
     let dist_info = call_agent_mgr(
@@ -2051,8 +2061,9 @@ async fn briefing_distinguishes_data_center_cosmos_heraldry_div23_mining_and_ini
     )
     .await
     .expect("R&D DoAction(2)");
-    let rnd_mid = rnd_offer.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
-    let rnd_brief = rnd_offer.dict_get("briefing").and_then(|v| v.as_str()).unwrap().to_string();
+    let rnd_offer_info = agent_action_info(&rnd_offer);
+    let rnd_mid = rnd_offer_info.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
+    let rnd_brief = rnd_offer_info.dict_get("briefing").and_then(|v| v.as_str()).unwrap().to_string();
     assert!(rnd_brief.contains("Research assignment"), "initial R&D offer must use Research assignment builder: {rnd_brief}");
     assert!(!rnd_brief.contains("R&D Agent "));
     let rnd_info = call_agent_mgr(
@@ -2899,7 +2910,7 @@ async fn fetch_objective_has_cargo_eligibility_and_volume_parity() {
     )
     .await
     .expect("R&D DoAction(6) complete");
-    assert_eq!(done.dict_get("state"), Some(&PyRep::String("Completed".into())));
+    assert_eq!(agent_action_info(&done).dict_get("state"), Some(&PyRep::String("Completed".into())));
     ctx.db.with_snapshot(|snap| {
         assert!(!snap.items.contains_key(&id_hangar));
         assert!(!snap.items.contains_key(&id_cargo));
@@ -3160,7 +3171,7 @@ async fn do_action_expiry_cleans_bookmarks_and_rnd_courier_uses_archetype() {
     )
     .await
     .expect("R&D courier DoAction(6) must not require Tritanium turn-in");
-    assert_eq!(done.dict_get("state"), Some(&PyRep::String("Completed".into())));
+    assert_eq!(agent_action_info(&done).dict_get("state"), Some(&PyRep::String("Completed".into())));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3443,7 +3454,7 @@ async fn in_space_agent_excludes_acl_denied_structure_hangar_delivery() {
     )
     .await
     .expect("in-space DoAction(6) completes once ACL allowed");
-    assert_eq!(done.dict_get("state"), Some(&PyRep::String("Completed".into())));
+    assert_eq!(agent_action_info(&done).dict_get("state"), Some(&PyRep::String("Completed".into())));
     ctx.db.with_snapshot(|snap| {
         assert!(!snap.items.contains_key(&tag_id));
     });

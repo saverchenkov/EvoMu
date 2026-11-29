@@ -2,7 +2,7 @@
   "version": 2,
   "counters": {
     "rpc_rules": {
-      "crates/eve-server/src/router/client_compat.rs": 4
+      "crates/eve-server/src/router/client_compat.rs": 3
     },
     "suppress_rules": {
       "crates/eve-server/src/router/client_compat.rs": 2
@@ -12,7 +12,7 @@
     },
     "destiny_rewrites": {},
     "production_lines": {
-      "crates/eve-server/src/router/client_compat.rs": 492
+      "crates/eve-server/src/router/client_compat.rs": 362
     },
     "sequencer_set_state_rewrites": {
       "crates/eve-server/src/outbound_sequencer.rs": 18
@@ -22,21 +22,18 @@
       "crates/eve-server/src/router/dispatch.rs": 1
     },
     "direct_layer_test_calls": {
-      "crates/eve-server/src/router/client_compat_cov_unit_tests.rs": 17,
-      "crates/eve-server/src/router/client_compat_extra_tests.rs": 21,
+      "crates/eve-server/src/router/client_compat_cov_unit_tests.rs": 14,
+      "crates/eve-server/src/router/client_compat_extra_tests.rs": 20,
       "crates/eve-server/src/router/notify_registry_tests.rs": 1,
-      "crates/eve-server/src/services/w4_gh758_804_mutant_killers_unit_tests.rs": 1,
       "crates/eve-server/tests/it/rpc_client_contracts.rs": 1
     },
     "service_caller_trace_comparisons": {},
     "service_caller_trace_params": {}
   },
-  "max_transport_differing_replies": 20,
+  "max_transport_differing_replies": 19,
   "known_rules": [
     "notify:OnGodmaShipEffect",
     "notify:OnTarget",
-    "rpc:agentMgr.DoAction",
-    "rpc:agentMgr.GetOffer",
     "rpc:dungeonInstanceCacheMgr.GetCombatAnomalyInstances",
     "rpc:dungeonInstanceCacheMgr.GetFactionWarfareBattlefieldInstances",
     "rpc:dungeonInstanceCacheMgr.GetFactionWarfareInstances",

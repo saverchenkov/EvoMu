@@ -285,10 +285,10 @@ fn wave2_wave4_normalizer_and_effect_id_helper_edges() {
     assert_eq!(ensure_i4_val(PyRep::None), PyRep::None);
     assert_eq!(ensure_i4_val(PyRep::String("bad".into())), PyRep::Integer(0));
 
-    // 6. normalize_agent_do_action_rep: passthroughs, state/missionState branches, integer dialogue entry
+    // 6. build_agent_do_action_reply: passthroughs, state/missionState branches, integer dialogue entry
     let tuple2 = PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Integer(2)]);
-    assert_eq!(normalize_agent_do_action_rep(tuple2.clone()), tuple2);
-    assert_eq!(normalize_agent_do_action_rep(PyRep::Integer(7)), PyRep::Integer(7));
+    assert_eq!(crate::services::agents_missions::build_agent_do_action_reply(tuple2.clone()), tuple2);
+    assert_eq!(crate::services::agents_missions::build_agent_do_action_reply(PyRep::Integer(7)), PyRep::Integer(7));
 
     for (state_val, ms_val, exp_substr, exp_comp, exp_decl, exp_quit) in [
         ("Completed", 0, "Well done!", true, false, false),
@@ -301,7 +301,7 @@ fn wave2_wave4_normalizer_and_effect_id_helper_edges() {
         ("", 6, "another assignment", false, false, true),
         ("Offered", 1, "let us proceed", false, false, false),
     ] {
-        let rep = normalize_agent_do_action_rep(PyRep::keyval([
+        let rep = crate::services::agents_missions::build_agent_do_action_reply(PyRep::keyval([
             ("state", PyRep::String(state_val.into())),
             ("missionState", PyRep::Integer(ms_val)),
             ("missionID", PyRep::Integer(444)),
@@ -370,8 +370,8 @@ fn wave2_wave4_normalizer_and_effect_id_helper_edges() {
 
 #[test]
 fn w4_mutant_killers_untouched_services_helpers_and_defaults() {
-    // Untouched service/method pairs & agentMgr.GetOffer:
-    // paperDollServer.GetPaperDollData, agentMgr.GetOffer
+    // Untouched service/method pairs: paperDollServer.GetPaperDollData
+    // (`agentMgr.GetOffer` now emits canonical V24 tuples directly at the producer).
 
     let female_doll = PyRep::keyval([
         ("gender", PyRep::Integer(0)),
@@ -402,12 +402,9 @@ fn w4_mutant_killers_untouched_services_helpers_and_defaults() {
         male_doll
     );
 
-    let offer = normalize_macho_rpc_reply(
-        "agentMgr",
-        "GetOffer",
-        Ok(PyRep::keyval([("state", PyRep::String("Offered".into())), ("missionID", PyRep::Integer(9))])),
-    )
-    .unwrap();
+    let offer = crate::services::agents_missions::build_agent_do_action_reply(
+        PyRep::keyval([("state", PyRep::String("Offered".into())), ("missionID", PyRep::Integer(9))]),
+    );
     assert!(matches!(offer, PyRep::Tuple(t) if t.len() == 2));
 }
 

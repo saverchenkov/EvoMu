@@ -594,13 +594,7 @@ pub(super) async fn handle_mission_complete_action(
                 ("missionState", PyRep::Integer(4)),
                 ("agentSays", PyRep::String(complete_msg.clone())),
                 ("briefing", PyRep::String(complete_msg)),
-                (
-                    "dialogue",
-                    PyRep::List(vec![PyRep::Tuple(vec![
-                        PyRep::Integer(2),
-                        PyRep::String("Request Mission".into()),
-                    ])]),
-                ),
+                ("dialogue", PyRep::List(vec![super::dialogue_button(2)])),
                 ("iskReward", PyRep::Integer(isk_reward)),
                 ("bonusReward", PyRep::Integer(bonus_paid)),
                 ("lpReward", PyRep::Integer(lp_reward)),

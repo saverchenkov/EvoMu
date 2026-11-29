@@ -1785,15 +1785,17 @@ async fn test_mn18_mining_missions_and_career_goals_from_ledger() {
         .dispatch_rpc(&mut sess, "agentMgr", Some(agent_oid), "DoAction", &[PyRep::Integer(2)], &kw, None)
         .await
         .expect("agentMgr.DoAction(RequestMission)");
-    let mission_id = offer_res.dict_get("missionID").and_then(|v| v.as_i64()).expect("missionID") as u32;
-    assert_eq!(offer_res.dict_get("state").and_then(|v| v.as_str()), Some("Offered"));
+    let offer_info = eve_server::services::agents_missions::agent_action_info(&offer_res);
+    let mission_id = offer_info.dict_get("missionID").and_then(|v| v.as_i64()).expect("missionID") as u32;
+    assert_eq!(offer_info.dict_get("state").and_then(|v| v.as_str()), Some("Offered"));
 
     let accept_res = ctx
         .dispatch_rpc(&mut sess, "agentMgr", Some(agent_oid), "DoAction", &[PyRep::Integer(3)], &kw, None)
         .await
         .expect("agentMgr.DoAction(Accept)");
-    assert_eq!(accept_res.dict_get("state").and_then(|v| v.as_str()), Some("Accepted"));
-    let bookmark_id = accept_res.dict_get("bookmarkID").and_then(|v| v.as_i64()).expect("bookmarkID");
+    let accept_info = eve_server::services::agents_missions::agent_action_info(&accept_res);
+    assert_eq!(accept_info.dict_get("state").and_then(|v| v.as_str()), Some("Accepted"));
+    let bookmark_id = accept_info.dict_get("bookmarkID").and_then(|v| v.as_i64()).expect("bookmarkID");
 
     let journal_res = ctx.dispatch_rpc(&mut sess, "agentMgr", None, "GetMyJournalDetails", &[], &kw, None).await.expect("GetMyJournalDetails");
     let PyRep::Tuple(journal_tuple) = journal_res else { panic!("Expected Tuple") };
@@ -1809,7 +1811,7 @@ async fn test_mn18_mining_missions_and_career_goals_from_ledger() {
     let ore_sde_type = ctx.sde.types.get(&req_ore_tid).expect("required ore type must exist in SDE");
     assert_eq!(ore_sde_type.category_id, 25, "required mining mission item must belong to Asteroid category 25");
 
-    let pocket_ast_id = accept_res
+    let pocket_ast_id = accept_info
         .dict_get("asteroidEntityID")
         .and_then(|v| v.as_i64())
         .expect("allocated asteroidEntityID");
@@ -1846,7 +1848,7 @@ async fn test_mn18_mining_missions_and_career_goals_from_ledger() {
         .dispatch_rpc(&mut sess, "agentMgr", Some(agent_oid), "DoAction", &[PyRep::Integer(6)], &kw, None)
         .await
         .expect("agentMgr.DoAction(Complete)");
-    assert_eq!(complete_res.dict_get("missionID").and_then(|v| v.as_i64()), Some(mission_id as i64));
+    assert_eq!(eve_server::services::agents_missions::agent_action_info(&complete_res).dict_get("missionID").and_then(|v| v.as_i64()), Some(mission_id as i64));
     assert!(ctx.db.with_snapshot(|snap| eve_server::services::mission_fixture::get(snap, char_id, mission_id).is_none()));
     assert_eq!(ctx.db.with_snapshot(|snap| eve_server::services::mission_fixture::latest_history(snap, char_id, mission_id)).as_deref(), Some("Completed"));
     assert_eq!(ctx.db.with_snapshot(|snap| snap.items.get(&ore_item_id).map(|it| it.quantity).unwrap_or(0)), 0);

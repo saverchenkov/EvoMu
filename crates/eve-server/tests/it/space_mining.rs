@@ -2725,18 +2725,16 @@ async fn test_e5_agent_finder_and_conversation_lifecycle() {
         .await
         .expect("agentMgr.DoAction(RequestMission)");
 
-    let PyRep::KeyVal(conv_kv) = conv_res else {
-        panic!("Expected KeyVal from DoAction(RequestMission)");
-    };
-    let mission_id = conv_kv["missionID"].as_i64().expect("missionID") as u32;
-    assert_eq!(conv_kv["agentID"].as_i64(), Some(l1_agent_id));
-    assert_eq!(conv_kv["state"].as_str(), Some("Offered"));
-    assert_eq!(conv_kv["missionState"].as_i64(), Some(1));
-    assert!(conv_kv["briefing"].as_str().is_some());
-    assert!(conv_kv["objectives"].as_str().is_some());
-    assert!(conv_kv["iskReward"].as_i64().unwrap() > 0);
-    assert!(conv_kv["lpReward"].as_i64().unwrap() > 0);
-    assert!(conv_kv["expiryUnix"].as_i64().unwrap() > 0);
+    let conv_info = eve_server::services::agents_missions::agent_action_info(&conv_res);
+    let mission_id = conv_info.dict_get("missionID").and_then(|v| v.as_i64()).expect("missionID") as u32;
+    assert_eq!(conv_info.dict_get("agentID").and_then(|v| v.as_i64()), Some(l1_agent_id));
+    assert_eq!(conv_info.dict_get("state").and_then(|v| v.as_str()), Some("Offered"));
+    assert_eq!(conv_info.dict_get("missionState").and_then(|v| v.as_i64()), Some(1));
+    assert!(conv_info.dict_get("briefing").and_then(|v| v.as_str()).is_some());
+    assert!(conv_info.dict_get("objectives").and_then(|v| v.as_str()).is_some());
+    assert!(conv_info.dict_get("iskReward").and_then(|v| v.as_i64()).unwrap() > 0);
+    assert!(conv_info.dict_get("lpReward").and_then(|v| v.as_i64()).unwrap() > 0);
+    assert!(conv_info.dict_get("expiryUnix").and_then(|v| v.as_i64()).unwrap() > 0);
 
     // 3. Mission Accept via DoAction(3) (feat:pve.mission-accept)
     let accept_res = ctx
@@ -2744,17 +2742,15 @@ async fn test_e5_agent_finder_and_conversation_lifecycle() {
         .await
         .expect("agentMgr.DoAction(Accept)");
 
-    let PyRep::KeyVal(acc_kv) = accept_res else {
-        panic!("Expected KeyVal from DoAction(Accept)");
-    };
-    assert_eq!(acc_kv["missionID"].as_i64(), Some(mission_id as i64));
-    assert_eq!(acc_kv["state"].as_str(), Some("Accepted"));
-    assert_eq!(acc_kv["missionState"].as_i64(), Some(2));
-    assert!(acc_kv["bookmarkID"].as_i64().is_some());
-    assert!(acc_kv["expiryUnix"].as_i64().is_some());
-    assert!(acc_kv["bonusExpiryUnix"].as_i64().is_some());
+    let acc_info = eve_server::services::agents_missions::agent_action_info(&accept_res);
+    assert_eq!(acc_info.dict_get("missionID").and_then(|v| v.as_i64()), Some(mission_id as i64));
+    assert_eq!(acc_info.dict_get("state").and_then(|v| v.as_str()), Some("Accepted"));
+    assert_eq!(acc_info.dict_get("missionState").and_then(|v| v.as_i64()), Some(2));
+    assert!(acc_info.dict_get("bookmarkID").and_then(|v| v.as_i64()).is_some());
+    assert!(acc_info.dict_get("expiryUnix").and_then(|v| v.as_i64()).is_some());
+    assert!(acc_info.dict_get("bonusExpiryUnix").and_then(|v| v.as_i64()).is_some());
 
-    let bm_id = acc_kv["bookmarkID"].as_i64().unwrap();
+    let bm_id = acc_info.dict_get("bookmarkID").and_then(|v| v.as_i64()).unwrap();
     assert!(ctx.db.with_snapshot(|snap| snap.bookmarks.contains_key(&bm_id)));
 
     let journal_res = ctx
@@ -2794,13 +2790,11 @@ async fn test_e5_agent_finder_and_conversation_lifecycle() {
         .await
         .expect("agentMgr.DoAction(Quit)");
 
-    let PyRep::KeyVal(quit_kv) = quit_res else {
-        panic!("Expected KeyVal from DoAction(Quit)");
-    };
-    assert_eq!(quit_kv["state"].as_str(), Some("Quit"));
-    assert_eq!(quit_kv["missionState"].as_i64(), Some(6));
-    assert_eq!(quit_kv["dungeonCleaned"], PyRep::Bool(true));
-    assert_eq!(quit_kv["standingPenaltyApplied"], PyRep::Bool(true));
+    let quit_info = eve_server::services::agents_missions::agent_action_info(&quit_res);
+    assert_eq!(quit_info.dict_get("state").and_then(|v| v.as_str()), Some("Quit"));
+    assert_eq!(quit_info.dict_get("missionState").and_then(|v| v.as_i64()), Some(6));
+    assert_eq!(quit_info.dict_get("dungeonCleaned"), Some(&PyRep::Bool(true)));
+    assert_eq!(quit_info.dict_get("standingPenaltyApplied"), Some(&PyRep::Bool(true)));
 
     let (post_quit_agent_st, post_quit_corp_st) = ctx.db.with_snapshot(|snap| {
         let ch = &snap.characters[&char_id];
@@ -2826,17 +2820,16 @@ async fn test_e5_agent_finder_and_conversation_lifecycle() {
         .dispatch_rpc(&mut sess, "agentMgr", Some(agent_oid), "DoAction", &[PyRep::Integer(2)], &kw, None)
         .await
         .expect("agentMgr.DoAction(RequestMission) 2");
-    let PyRep::KeyVal(offer2_kv) = offer2_res else { panic!() };
-    let _mid2 = offer2_kv["missionID"].as_i64().unwrap() as u32;
+    let _mid2 = eve_server::services::agents_missions::agent_action_info(&offer2_res).dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
 
     let decline1_res = ctx
         .dispatch_rpc(&mut sess, "agentMgr", Some(agent_oid), "DoAction", &[PyRep::Integer(9)], &kw, None)
         .await
         .expect("agentMgr.DoAction(Decline) 1");
-    let PyRep::KeyVal(dec1_kv) = decline1_res else { panic!() };
-    assert_eq!(dec1_kv["state"].as_str(), Some("Declined"));
-    assert_eq!(dec1_kv["missionState"].as_i64(), Some(5));
-    assert_eq!(dec1_kv["standingPenaltyApplied"], PyRep::Bool(false));
+    let dec1_info = eve_server::services::agents_missions::agent_action_info(&decline1_res);
+    assert_eq!(dec1_info.dict_get("state").and_then(|v| v.as_str()), Some("Declined"));
+    assert_eq!(dec1_info.dict_get("missionState").and_then(|v| v.as_i64()), Some(5));
+    assert_eq!(dec1_info.dict_get("standingPenaltyApplied"), Some(&PyRep::Bool(false)));
     let st_after_dec1 = ctx.db.with_snapshot(|snap| {
         snap.characters[&char_id].standings.get(&l1_agent[3].as_i64().unwrap()).copied().unwrap_or(0.0)
     });
@@ -2846,16 +2839,15 @@ async fn test_e5_agent_finder_and_conversation_lifecycle() {
         .dispatch_rpc(&mut sess, "agentMgr", Some(agent_oid), "DoAction", &[PyRep::Integer(2)], &kw, None)
         .await
         .expect("agentMgr.DoAction(RequestMission) 3");
-    let PyRep::KeyVal(offer3_kv) = offer3_res else { panic!() };
-    let _mid3 = offer3_kv["missionID"].as_i64().unwrap() as u32;
+    let _mid3 = eve_server::services::agents_missions::agent_action_info(&offer3_res).dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
 
     let decline2_res = ctx
         .dispatch_rpc(&mut sess, "agentMgr", Some(agent_oid), "DoAction", &[PyRep::Integer(9)], &kw, None)
         .await
         .expect("agentMgr.DoAction(Decline) 2");
-    let PyRep::KeyVal(dec2_kv) = decline2_res else { panic!() };
-    assert_eq!(dec2_kv["state"].as_str(), Some("Declined"));
-    assert_eq!(dec2_kv["standingPenaltyApplied"], PyRep::Bool(true));
+    let dec2_info = eve_server::services::agents_missions::agent_action_info(&decline2_res);
+    assert_eq!(dec2_info.dict_get("state").and_then(|v| v.as_str()), Some("Declined"));
+    assert_eq!(dec2_info.dict_get("standingPenaltyApplied"), Some(&PyRep::Bool(true)));
     let st_after_dec2 = ctx.db.with_snapshot(|snap| {
         snap.characters[&char_id].standings.get(&l1_agent[3].as_i64().unwrap()).copied().unwrap_or(0.0)
     });

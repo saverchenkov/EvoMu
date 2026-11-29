@@ -333,16 +333,17 @@ async fn mission_offer_restrictions_enforce_storyline_alpha_rnd_cosmos_and_stand
         .await
         .unwrap()
         .expect("DoAction(None) on L4 agent with insufficient standing returns Refused greeting");
+        let refused_info = agent_action_info(&refused_rep);
         assert_eq!(
-            refused_rep.dict_get("state"),
+            refused_info.dict_get("state"),
             Some(&PyRep::String("Refused".into()))
         );
-        assert!(refused_rep
+        assert!(refused_info
             .dict_get("agentSays")
             .and_then(|v| v.as_str())
             .is_some_and(|s| !s.is_empty()));
         assert_eq!(
-            refused_rep.dict_get("dialogue"),
+            refused_info.dict_get("dialogue"),
             Some(&PyRep::List(Vec::new()))
         );
     }
@@ -386,12 +387,13 @@ async fn mission_offer_restrictions_enforce_storyline_alpha_rnd_cosmos_and_stand
         .await
         .unwrap()
         .expect("DoAction(None) on R&D agent without active research returns Greeting");
+        let rnd_greet_info = agent_action_info(&rnd_greet);
         assert_eq!(
-            rnd_greet.dict_get("state"),
+            rnd_greet_info.dict_get("state"),
             Some(&PyRep::String("Greeting".into()))
         );
         assert!(matches!(
-            rnd_greet.dict_get("dialogue"),
+            rnd_greet_info.dict_get("dialogue"),
             Some(PyRep::List(items)) if !items.is_empty()
         ));
     }
@@ -469,9 +471,10 @@ async fn full_mission_lifecycle_offer_accept_journal_briefing_complete_and_quit_
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(offer.dict_get("state"), Some(&PyRep::String("Offered".into())));
-    let mid = offer.dict_get("missionID").unwrap().as_i64().unwrap() as u32;
-    let offer_win = offer
+    let offer_info = agent_action_info(&offer);
+    assert_eq!(offer_info.dict_get("state"), Some(&PyRep::String("Offered".into())));
+    let mid = offer_info.dict_get("missionID").unwrap().as_i64().unwrap() as u32;
+    let offer_win = offer_info
         .dict_get("bonusWindowSecs")
         .and_then(|v| v.as_i64())
         .expect("bonusWindowSecs on offer");
@@ -493,12 +496,13 @@ async fn full_mission_lifecycle_offer_accept_journal_briefing_complete_and_quit_
     .await
     .unwrap()
     .unwrap();
+    let accepted_info = agent_action_info(&accepted);
     assert_eq!(
-        accepted.dict_get("state"),
+        accepted_info.dict_get("state"),
         Some(&PyRep::String("Accepted".into()))
     );
-    assert_eq!(accepted.dict_get("missionState"), Some(&PyRep::Integer(2)));
-    assert_eq!(accepted.dict_get("bonusWindowSecs"), Some(&PyRep::Integer(offer_win)));
+    assert_eq!(accepted_info.dict_get("missionState"), Some(&PyRep::Integer(2)));
+    assert_eq!(accepted_info.dict_get("bonusWindowSecs"), Some(&PyRep::Integer(offer_win)));
 
     // 3. GetMyJournalDetails and GetMissionBriefingInfo
     let now = ctx.now_unix();
@@ -619,11 +623,12 @@ async fn full_mission_lifecycle_offer_accept_journal_briefing_complete_and_quit_
     .await
     .unwrap()
     .unwrap();
+    let completed_info = agent_action_info(&completed);
     assert_eq!(
-        completed.dict_get("state"),
+        completed_info.dict_get("state"),
         Some(&PyRep::String("Completed".into()))
     );
-    assert_eq!(completed.dict_get("missionState"), Some(&PyRep::Integer(4)));
+    assert_eq!(completed_info.dict_get("missionState"), Some(&PyRep::Integer(4)));
     let bal_after = ctx.db.with_snapshot(|s| s.characters[&char_id].balance.raw_cents());
     assert!(bal_after > bal_before);
 
@@ -639,7 +644,7 @@ async fn full_mission_lifecycle_offer_accept_journal_briefing_complete_and_quit_
     .await
     .unwrap()
     .unwrap();
-    let mid2 = offer2.dict_get("missionID").unwrap().as_i64().unwrap();
+    let mid2 = agent_action_info(&offer2).dict_get("missionID").unwrap().as_i64().unwrap();
     let removed = handle(
         &ctx,
         &mut sess,

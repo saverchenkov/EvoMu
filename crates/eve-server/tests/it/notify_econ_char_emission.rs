@@ -246,9 +246,10 @@ async fn test_ship_clone_vat_bookmarks_standings_agents_and_item_locking_notific
     s1.station_id = Some(dist_station_id);
 
     let m_offer = call(&ctx, &mut s1, "agentMgr", "DoAction", &[PyRep::Integer(1), PyRep::Integer(dist_agent_id)]).await;
-    let courier_mid = m_offer.dict_get("missionID").and_then(|v| v.as_i64()).expect("missionID");
+    let m_offer_info = eve_server::services::agents_missions::agent_action_info(&m_offer);
+    let courier_mid = m_offer_info.dict_get("missionID").and_then(|v| v.as_i64()).expect("missionID");
     call(&ctx, &mut s1, "agentMgr", "DoAction", &[PyRep::Integer(3), PyRep::Integer(courier_mid)]).await;
-    let dest_st = m_offer.dict_get("destinationStationID").and_then(|v| v.as_i64()).unwrap_or(dist_station_id);
+    let dest_st = m_offer_info.dict_get("destinationStationID").and_then(|v| v.as_i64()).unwrap_or(dist_station_id);
     let dest_sys = ctx.sde.stations.get(&dest_st).map(|s| s.solar_system_id).unwrap_or(dist_sys_id);
     seed_item(&ctx, 920_050, 3683, P1, dest_st, InventoryFlag::Hangar, 100, false);
     ctx.db.with_mut_snapshot(|snap| {

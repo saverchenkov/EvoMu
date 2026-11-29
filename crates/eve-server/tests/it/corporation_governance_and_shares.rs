@@ -1648,7 +1648,10 @@ async fn test_corp_governance_divisions_ceo_placement_tax() {
     let offer_rep = rpc(&ctx, &mut sess2, "agentMgr", "DoAction", &[PyRep::Integer(2), PyRep::Integer(ag_id)])
         .await
         .expect("agentMgr.DoAction RequestMission");
-    let big_mid = offer_rep.dict_get("missionID").and_then(PyRep::as_i64).expect("missionID") as u32;
+    let big_mid = eve_server::services::agents_missions::agent_action_info(&offer_rep)
+        .dict_get("missionID")
+        .and_then(PyRep::as_i64)
+        .expect("missionID") as u32;
     rpc(&ctx, &mut sess2, "agentMgr", "DoAction", &[PyRep::Integer(3), PyRep::Integer(i64::from(big_mid))])
         .await
         .expect("agentMgr.DoAction AcceptMission");
@@ -1690,8 +1693,9 @@ async fn test_corp_governance_divisions_ceo_placement_tax() {
     let comp_rep = rpc(&ctx, &mut sess2, "agentMgr", "DoAction", &[PyRep::Integer(6), PyRep::Integer(i64::from(big_mid))])
         .await
         .expect("agentMgr.DoAction CompleteMission");
-    let gross_isk = comp_rep.dict_get("iskReward").and_then(PyRep::as_i64).expect("iskReward");
-    let gross_lp = comp_rep.dict_get("lpReward").and_then(PyRep::as_i64).expect("lpReward");
+    let comp_info = eve_server::services::agents_missions::agent_action_info(&comp_rep);
+    let gross_isk = comp_info.dict_get("iskReward").and_then(PyRep::as_i64).expect("iskReward");
+    let gross_lp = comp_info.dict_get("lpReward").and_then(PyRep::as_i64).expect("lpReward");
     assert!(gross_isk >= 100_000, "L4 mission ISK reward ({gross_isk}) must exceed 100k ISK threshold");
     assert!(gross_lp > 0 && gross_lp < 100_000, "L4 mission LP ({gross_lp}) must be positive and < 100k");
 

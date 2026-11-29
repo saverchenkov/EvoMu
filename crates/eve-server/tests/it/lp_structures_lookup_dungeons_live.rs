@@ -153,7 +153,7 @@ async fn test_lp_store_personal_and_corp_purchase_live() {
             break;
         }
         let offer = ok(&ctx, &mut pilot, "agentMgr", "DoAction", &[PyRep::Integer(1), PyRep::Integer(caldari_agent_id)]).await;
-        let mid = offer.dict_get("missionID").and_then(|v| v.as_i64()).unwrap();
+        let mid = eve_server::services::agents_missions::agent_action_info(&offer).dict_get("missionID").and_then(|v| v.as_i64()).unwrap();
         ok(&ctx, &mut pilot, "agentMgr", "DoAction", &[PyRep::Integer(3), PyRep::Integer(mid)]).await;
         let (m_sys, npcs_rem) = ctx.db.with_snapshot(|snap| {
             eve_server::services::mission_fixture::get(snap, pilot.char_id, mid as u32)
