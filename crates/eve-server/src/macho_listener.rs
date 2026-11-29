@@ -2335,6 +2335,9 @@ async fn execute_call_req_wire_inner(
                                 .await
                                 {
                                     Ok(Some(resynced)) => {
+                                        if stale_set_state_against_pre || post_lagged {
+                                            pending_tick_batches.clear();
+                                        }
                                         tick = resynced.tick;
                                         obs_evs = resynced.events;
                                         updates_pyrep = resynced.updates_pyrep;

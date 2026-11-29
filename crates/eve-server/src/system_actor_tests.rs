@@ -4440,3 +4440,102 @@ async fn handoff_in_space_pilot_observer_preserves_scheduled_remove_balls_and_tr
         "third_ship on tick0 + 1 must receive RemoveBalls for npc_a ({npc_a}), npc_b ({npc_b}), and pod_id ({pod_id}), got {removed_ids:?}"
     );
 }
+
+#[tokio::test]
+async fn handoff_in_space_pilot_observer_replays_carried_add_balls_across_ticks_for_deferral() {
+    use crate::sequencer_invariants::parse_destiny_entry;
+    use eve_db::WorldRepository;
+    use eve_destiny::DestinyEvent;
+
+    let db = Arc::new(WorldRepository::new_empty());
+    let sde = Arc::new(SdeRegistry::with_canonical_seed());
+    let reg = SystemRegistry::with_sde_and_db(Arc::clone(&sde), Arc::clone(&db));
+    let sys_id: SolarSystemId = 30_000_142;
+    let handle = reg.get_or_spawn(sys_id);
+    let mut rx = handle.subscribe();
+
+    let char_id: CharacterId = 90_933_020;
+    let ship_id: BallId = 830_933_101;
+    let pod_id: BallId = 830_933_102;
+    let npc_held: BallId = 830_933_103;
+    let meta = SlimItemMeta {
+        group_id: 25,
+        category_id: 6,
+        owner_id: char_id,
+        char_id: Some(char_id),
+        ..Default::default()
+    };
+
+    for (id, type_id, x) in [(ship_id, 587, 1_000.0), (pod_id, 670, 1_100.0)] {
+        handle
+            .spawn_ball_with_meta(
+                make_actor_ball(id, type_id, DVec3::new(x, 0.0, 0.0)),
+                CombatState::default(),
+                meta.clone(),
+            )
+            .await
+            .expect("spawn player ball");
+    }
+
+    handle
+        .test_with_ballpark_mut_async(move |bp| {
+            bp.register_observer(ship_id);
+            bp.pending_handoff_observers.insert(ship_id);
+        })
+        .await;
+    handle.step_manual(1.0).await.expect("step tick 1");
+    while rx.try_recv().is_ok() {}
+
+    // Spawn npc_held while ship_id is held across a step_manual boundary so `AddBalls2(npc_held)`
+    // stays un-drained on ship_id from tick N into tick N+1.
+    handle
+        .spawn_ball_with_meta(
+            make_actor_ball(npc_held, 29_768, DVec3::new(1_500.0, 0.0, 0.0)),
+            CombatState::default(),
+            SlimItemMeta {
+                group_id: 673,
+                category_id: 11,
+                owner_id: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("spawn npc_held");
+    handle.step_manual(1.0).await.expect("step tick N+1 while ship_id held");
+
+    // Hand off ship_id -> pod_id: carried un-drained AddBalls2(npc_held) must be replayed through
+    // `push_observer_event`, so immediate `remove_ball(npc_held)` defers to N+2 instead of
+    // co-emitting [AddBalls2(npc_held), RemoveBalls(npc_held)] at N+1.
+    handle
+        .handoff_in_space_pilot_observer(ship_id, pod_id, false)
+        .await
+        .expect("handoff ship_id -> pod_id");
+    let _ = handle.remove_ball(npc_held).await.expect("remove npc_held");
+
+    let (_dt, drain_evs, drain_updates, _) = handle
+        .drain_observer_updates_with_seq_at(pod_id, None)
+        .await
+        .expect("drain pod_id");
+    assert!(
+        drain_evs.iter().any(|ev| matches!(ev, DestinyEvent::AddBalls2 { balls } if balls.iter().any(|b| b.id == npc_held))),
+        "expected carried AddBalls2(npc_held) in {drain_evs:?}"
+    );
+    if let eve_proto::PyRep::List(entries) = &drain_updates {
+        assert!(
+            !entries.iter().any(|e| matches!(parse_destiny_entry(e), Some((_, "RemoveBalls", _)))),
+            "RemoveBalls(npc_held) must NOT co-emit behind carried AddBalls2: {drain_updates:?}"
+        );
+    }
+
+    while rx.try_recv().is_ok() {}
+    handle.step_manual(1.0).await.expect("step tick N+2");
+    let bcast = rx.try_recv().expect("TickBroadcast for tick N+2");
+    let pod_evs = bcast
+        .observer_events
+        .get(&pod_id)
+        .expect("pod_id must receive deferred RemoveBalls(npc_held) on tick N+2");
+    assert!(
+        pod_evs.iter().any(|ev| matches!(ev, DestinyEvent::RemoveBalls { ball_ids } if ball_ids.contains(&npc_held))),
+        "expected deferred RemoveBalls(npc_held) on tick N+2, got {pod_evs:?}"
+    );
+}

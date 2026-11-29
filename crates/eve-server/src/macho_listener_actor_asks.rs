@@ -460,6 +460,9 @@ pub(super) async fn sync_in_space_ship_swap_destiny_bounded(
         .ok()
         .flatten()
         {
+            if stale_set_state_against_pre || post_lagged {
+                pre_batches.clear();
+            }
             tick = resynced.tick;
             events = resynced.events;
             updates_pyrep = resynced.updates_pyrep;

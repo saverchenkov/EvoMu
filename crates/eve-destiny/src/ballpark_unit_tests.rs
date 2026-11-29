@@ -1792,3 +1792,65 @@ fn same_tick_add_and_remove_balls_defers_remove_to_next_tick_and_handles_readd()
     );
 }
 
+#[test]
+fn undrained_add_balls_across_step_and_queue_set_state_preserve_next_tick_remove_deferral() {
+    let mut bp = Ballpark::new(30_000_142);
+    bp.current_tick = 200;
+    bp.add_ball(make_ship(1, DVec3::ZERO));
+    bp.register_observer(1);
+    let _ = bp.drain_observer_events(1);
+
+    // 1. Un-drained AddBalls2(201) + same-tick remove_ball(201) -> step(1.0) without draining:
+    //    scheduled RemoveBalls([201]) must re-defer to 202 while AddBalls2(201) stays un-drained.
+    bp.add_ball(make_ship(201, DVec3::new(500.0, 0.0, 0.0)));
+    assert!(bp.remove_ball(201).is_some());
+    bp.step(1.0); // 201
+    let ev_201 = bp.drain_observer_events(1);
+    assert!(
+        ev_201.iter().any(|e| matches!(e, DestinyEvent::AddBalls2 { balls } if balls.iter().any(|b| b.id == 201))),
+        "201 AddBalls2 must still emit on tick 201: {ev_201:?}"
+    );
+    assert!(
+        !ev_201.iter().any(|e| matches!(e, DestinyEvent::RemoveBalls { ball_ids } if ball_ids.contains(&201))),
+        "201 RemoveBalls must NOT co-emit at tick 201 behind un-drained AddBalls2: {ev_201:?}"
+    );
+
+    // 2. Un-drained AddBalls2(202) at tick 201 -> step(1.0) to 202 without draining -> remove(202)
+    //    during tick 202 must defer to tick 203 instead of appending behind AddBalls2(202).
+    bp.add_ball(make_ship(202, DVec3::new(600.0, 0.0, 0.0)));
+    bp.step(1.0); // 202
+    assert!(bp.remove_ball(202).is_some());
+    let ev_202 = bp.drain_observer_events(1);
+    assert!(
+        ev_202.iter().any(|e| matches!(e, DestinyEvent::RemoveBalls { ball_ids } if ball_ids.contains(&201))),
+        "deferred 201 RemoveBalls must emit on tick 202: {ev_202:?}"
+    );
+    assert!(
+        ev_202.iter().any(|e| matches!(e, DestinyEvent::AddBalls2 { balls } if balls.iter().any(|b| b.id == 202))),
+        "202 AddBalls2 must emit on tick 202: {ev_202:?}"
+    );
+    assert!(
+        !ev_202.iter().any(|e| matches!(e, DestinyEvent::RemoveBalls { ball_ids } if ball_ids.contains(&202))),
+        "202 RemoveBalls must NOT co-emit at tick 202 behind un-drained AddBalls2: {ev_202:?}"
+    );
+
+    bp.step(1.0); // 203
+    let ev_203 = bp.drain_observer_events(1);
+    assert!(
+        ev_203.iter().any(|e| matches!(e, DestinyEvent::RemoveBalls { ball_ids } if ball_ids.contains(&202))),
+        "deferred 202 RemoveBalls must emit on tick 203: {ev_203:?}"
+    );
+
+    // 3. queue_set_state supersedes un-drained AddBalls2(203) cleanly so subsequent remove(203)
+    //    never emits [SetState, AddBalls2(203), RemoveBalls(203)] on the same tick.
+    bp.add_ball(make_ship(203, DVec3::new(700.0, 0.0, 0.0)));
+    assert!(bp.queue_set_state(1));
+    assert!(bp.remove_ball(203).is_some());
+    let ev_set_state = bp.drain_observer_events(1);
+    assert!(matches!(ev_set_state.first(), Some(DestinyEvent::SetState { observer_ball_id: 1 })));
+    assert!(
+        !ev_set_state.iter().any(|e| matches!(e, DestinyEvent::AddBalls2 { balls } if balls.iter().any(|b| b.id == 203))),
+        "queue_set_state must supersede stale pre-SetState AddBalls2(203): {ev_set_state:?}"
+    );
+}
+

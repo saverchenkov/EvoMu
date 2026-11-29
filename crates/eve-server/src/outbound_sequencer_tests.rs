@@ -1434,3 +1434,116 @@ fn reattach_set_state_preserves_same_stamp_drops_below_wire_floor_and_accepts_pr
         }
     );
 }
+
+#[test]
+fn push_or_coalesce_never_merges_set_state_behind_same_stamp_pre_batch() {
+    use crate::sequencer_invariants::{parse_destiny_entry, InvariantValidatorMode};
+    use glam::DVec3;
+
+    let mut bp = eve_destiny::Ballpark::new(30_000_142);
+    bp.current_tick = 18;
+    bp.add_ball(eve_destiny::Ball {
+        id: 5001,
+        type_id: 606,
+        position: DVec3::ZERO,
+        velocity: DVec3::ZERO,
+        max_velocity: 300.0,
+        inertia: 2.0,
+        mass: 1_000_000.0,
+        radius: 40.0,
+        speed_fraction: 0.0,
+        mode: eve_destiny::MovementMode::Stop,
+    });
+    bp.add_ball(eve_destiny::Ball {
+        id: 5002,
+        type_id: 606,
+        position: DVec3::new(1_000.0, 0.0, 0.0),
+        velocity: DVec3::ZERO,
+        max_velocity: 300.0,
+        inertia: 2.0,
+        mass: 1_000_000.0,
+        radius: 40.0,
+        speed_fraction: 0.0,
+        mode: eve_destiny::MovementMode::Stop,
+    });
+
+    let mut wire = SessionWireState::new(933_802, 933_802);
+    wire.set_invariant_validator_mode(InvariantValidatorMode::StrictPanic);
+    let ep = wire.enter_space(Some(30_000_142));
+    let init_ss = DestinyBatch::new(
+        ep,
+        18,
+        true,
+        PyRep::List(vec![eve_destiny::wire::encode_set_state_update_at(&bp, 5001, 18)]),
+    );
+    let _ = sequence_tick_with_events(&mut wire, init_ss);
+
+    // Pre-batch at stamp 20 + SetState resync at the SAME stamp 20 must stay separate so
+    // `SetState` sits strictly at index 0 (never merged behind `OnSpecialFX` at index >= 1).
+    let pre_fx = PyRep::Tuple(vec![
+        PyRep::Integer(20),
+        PyRep::Tuple(vec![
+            PyRep::ascii_bytes("OnSpecialFX"),
+            PyRep::Tuple(vec![
+                PyRep::Integer(5002),
+                PyRep::None,
+                PyRep::None,
+                PyRep::None,
+                PyRep::None,
+                PyRep::ascii_bytes("effects.WarpOut"),
+                PyRep::Bool(false),
+                PyRep::Bool(true),
+                PyRep::Bool(true),
+                PyRep::Integer(0),
+                PyRep::None,
+            ]),
+        ]),
+    ]);
+    let pre_batch = DestinyBatch::new(ep, 20, false, PyRep::List(vec![pre_fx]));
+    let set_state_batch = DestinyBatch::new(
+        ep,
+        20,
+        true,
+        PyRep::List(vec![eve_destiny::wire::encode_set_state_update_at(&bp, 5001, 20)]),
+    );
+
+    let outcome = sequence_server_rpc_in_scene_with_events(
+        &mut wire,
+        RpcCompletion {
+            call_id: 77,
+            response_frame: PyRep::None,
+            session_change_frame: None,
+            pending_tick_batches: vec![pre_batch],
+            destiny_drain: DestinyDrain::Updates(set_state_batch),
+            notifications: Vec::new(),
+            item_change_before_session_change: false,
+        },
+        None,
+    );
+
+    let destiny_frames: Vec<_> = outcome
+        .frames
+        .iter()
+        .filter_map(|f| match f {
+            OutFrame::DoDestinyUpdate {
+                stamp,
+                has_set_state,
+                updates,
+                ..
+            } => Some((*stamp, *has_set_state, updates)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(destiny_frames.len(), 2, "pre-batch and SetState at stamp 20 must NOT coalesce: {destiny_frames:?}");
+    let (ss_stamp, ss_flag, ss_updates) = destiny_frames[1];
+    assert_eq!(ss_stamp, 20);
+    assert!(ss_flag);
+    let PyRep::List(entries) = ss_updates else {
+        panic!("expected SetState updates list");
+    };
+    assert!(
+        matches!(parse_destiny_entry(&entries[0]), Some((Some(20), "SetState", _))),
+        "SetState MUST be at index 0 for V24 michelle.Park.RealFlushState, got {entries:?}"
+    );
+    assert_eq!(wire.sequencer_counters().invariant_violations, 0);
+}

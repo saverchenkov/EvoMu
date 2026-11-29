@@ -609,6 +609,30 @@ impl Ballpark {
             });
     }
 
+    fn collect_add_ids(queue: Option<&Vec<DestinyEvent>>) -> BTreeSet<BallId> {
+        let mut ids = BTreeSet::new();
+        if let Some(events) = queue {
+            for ev in events {
+                match ev {
+                    DestinyEvent::AddBall { ball } => {
+                        ids.insert(ball.id);
+                    }
+                    DestinyEvent::AddBalls { balls } | DestinyEvent::AddBalls2 { balls } => {
+                        for b in balls {
+                            ids.insert(b.id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        ids
+    }
+
+    fn undrained_add_ids_for_observer(&self, observer_ball_id: BallId) -> BTreeSet<BallId> {
+        Self::collect_add_ids(self.observer_events.get(&observer_ball_id))
+    }
+
     /// Records `AddBalls`/`AddBalls2` target IDs at `emit_tick` (and clears prior state on
     /// `SetState`) for `observer_ball_id`, ensuring subsequent `RemoveBalls` never fire at or
     /// below the wire stamp that materialized them (`#933`).
@@ -622,6 +646,14 @@ impl Ballpark {
             match ev {
                 DestinyEvent::SetState { .. } => {
                     self.observer_last_add_tick.remove(&observer_ball_id);
+                }
+                DestinyEvent::AddBall { ball } => {
+                    self.observer_last_add_tick
+                        .entry(observer_ball_id)
+                        .or_default()
+                        .entry(ball.id)
+                        .and_modify(|prev| *prev = (*prev).max(emit_tick))
+                        .or_insert(emit_tick);
                 }
                 DestinyEvent::AddBalls { balls } | DestinyEvent::AddBalls2 { balls } => {
                     if !balls.is_empty() {
@@ -648,11 +680,45 @@ impl Ballpark {
         if from_ball_id == to_ball_id {
             return;
         }
+        self.migrate_observer_add_ticks(from_ball_id, to_ball_id);
+        self.retarget_scheduled_observer_events(from_ball_id, to_ball_id);
+    }
+
+    /// Migrates `observer_events`, `observer_last_add_tick`, and `scheduled_observer_events` from
+    /// `from_ball_id` to `to_ball_id` during an in-space pilot observer handoff (`#933`).
+    ///
+    /// Replays carried events through `queue_set_state`/`push_observer_event` BEFORE retargeting
+    /// `from_ball_id`'s `scheduled_observer_events` so carried `AddBalls*` events for balls removed
+    /// later in the same tick do not cancel `from_ball_id`'s own deferred `RemoveBalls`.
+    pub fn handoff_observer_queues(&mut self, from_ball_id: BallId, to_ball_id: BallId) {
+        if from_ball_id == to_ball_id {
+            return;
+        }
+        self.migrate_observer_add_ticks(from_ball_id, to_ball_id);
+        if let Some(prev_events) = self.observer_events.remove(&from_ball_id) {
+            for ev in prev_events {
+                match ev {
+                    DestinyEvent::SetState { .. } => {
+                        self.queue_set_state(to_ball_id);
+                    }
+                    other => {
+                        self.push_observer_event(to_ball_id, other);
+                    }
+                }
+            }
+        }
+        self.retarget_scheduled_observer_events(from_ball_id, to_ball_id);
+    }
+
+    fn retarget_scheduled_observer_events(&mut self, from_ball_id: BallId, to_ball_id: BallId) {
         for (_, obs_id, _) in &mut self.scheduled_observer_events {
             if *obs_id == from_ball_id {
                 *obs_id = to_ball_id;
             }
         }
+    }
+
+    fn migrate_observer_add_ticks(&mut self, from_ball_id: BallId, to_ball_id: BallId) {
         let current_tick = self.current_tick;
         let Some(mut ids) = self.observer_last_add_tick.remove(&from_ball_id) else {
             return;
@@ -677,6 +743,22 @@ impl Ballpark {
         }
         let current_tick = self.current_tick;
         match event {
+            DestinyEvent::AddBall { ref ball } => {
+                let id = ball.id;
+                let mut added_ids = BTreeSet::new();
+                added_ids.insert(id);
+                self.observer_last_add_tick
+                    .entry(observer_ball_id)
+                    .or_default()
+                    .entry(id)
+                    .and_modify(|prev| *prev = (*prev).max(current_tick))
+                    .or_insert(current_tick);
+                self.cancel_scheduled_removes_for_observer(observer_ball_id, &added_ids);
+                self.observer_events
+                    .entry(observer_ball_id)
+                    .or_default()
+                    .push(event);
+            }
             DestinyEvent::AddBalls { ref balls } | DestinyEvent::AddBalls2 { ref balls } => {
                 if !balls.is_empty() {
                     let added_ids: BTreeSet<BallId> = balls.iter().map(|b| b.id).collect();
@@ -697,24 +779,58 @@ impl Ballpark {
                     .or_default()
                     .push(event);
             }
+            DestinyEvent::RemoveBall { ball_id } => {
+                let undrained_adds = self.undrained_add_ids_for_observer(observer_ball_id);
+                let add_tick_floor = self
+                    .observer_last_add_tick
+                    .get(&observer_ball_id)
+                    .and_then(|add_map| add_map.get(&ball_id).copied())
+                    .filter(|&add_tick| current_tick <= add_tick);
+                if let Some(add_tick) = add_tick_floor {
+                    self.scheduled_observer_events.push((
+                        add_tick.saturating_add(1),
+                        observer_ball_id,
+                        DestinyEvent::RemoveBalls {
+                            ball_ids: vec![ball_id],
+                        },
+                    ));
+                } else if undrained_adds.contains(&ball_id) {
+                    self.scheduled_observer_events.push((
+                        current_tick.saturating_add(1),
+                        observer_ball_id,
+                        DestinyEvent::RemoveBalls {
+                            ball_ids: vec![ball_id],
+                        },
+                    ));
+                } else {
+                    self.observer_events
+                        .entry(observer_ball_id)
+                        .or_default()
+                        .push(DestinyEvent::RemoveBall { ball_id });
+                }
+            }
             DestinyEvent::RemoveBalls { ball_ids } => {
+                let undrained_adds = self.undrained_add_ids_for_observer(observer_ball_id);
                 let mut immediate = Vec::new();
                 let mut deferred_by_tick: BTreeMap<u64, Vec<BallId>> = BTreeMap::new();
-                if let Some(add_map) = self.observer_last_add_tick.get(&observer_ball_id) {
-                    for id in ball_ids {
-                        if let Some(&add_tick) = add_map.get(&id) {
-                            if current_tick <= add_tick {
-                                deferred_by_tick
-                                    .entry(add_tick.saturating_add(1))
-                                    .or_default()
-                                    .push(id);
-                                continue;
-                            }
-                        }
+                let add_map_opt = self.observer_last_add_tick.get(&observer_ball_id);
+                for id in ball_ids {
+                    let add_tick_floor = add_map_opt
+                        .and_then(|add_map| add_map.get(&id).copied())
+                        .filter(|&add_tick| current_tick <= add_tick);
+                    if let Some(add_tick) = add_tick_floor {
+                        deferred_by_tick
+                            .entry(add_tick.saturating_add(1))
+                            .or_default()
+                            .push(id);
+                    } else if undrained_adds.contains(&id) {
+                        deferred_by_tick
+                            .entry(current_tick.saturating_add(1))
+                            .or_default()
+                            .push(id);
+                    } else {
                         immediate.push(id);
                     }
-                } else {
-                    immediate = ball_ids;
                 }
                 if !immediate.is_empty() {
                     self.observer_events
@@ -961,12 +1077,17 @@ impl Ballpark {
         self.scheduled_observer_events
             .retain(|(_, obs_id, _)| *obs_id != observer_ball_id);
         let events = self.observer_events.entry(observer_ball_id).or_default();
+        // `SetState` snapshots all live entities at drain time, superseding prior un-drained
+        // add/remove deltas so stale `AddBalls*` entries cannot leak past `observer_last_add_tick`.
         events.retain(|e| {
             !matches!(
                 e,
-                DestinyEvent::SetState {
-                    observer_ball_id: id
-                } if *id == observer_ball_id
+                DestinyEvent::SetState { .. }
+                    | DestinyEvent::AddBall { .. }
+                    | DestinyEvent::AddBalls { .. }
+                    | DestinyEvent::AddBalls2 { .. }
+                    | DestinyEvent::RemoveBall { .. }
+                    | DestinyEvent::RemoveBalls { .. }
             )
         });
         events.insert(0, DestinyEvent::SetState { observer_ball_id });

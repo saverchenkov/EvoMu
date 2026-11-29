@@ -2696,3 +2696,93 @@ async fn fx_floored_flush_peer_and_co_batched_set_state_add_balls2_defer_next_ti
         elevated_floor + 1
     );
 }
+
+#[test]
+fn undrained_add_balls_with_build_tick_broadcast_and_handoff_never_trip_inv_remove_after_addballs() {
+    use crate::outbound_sequencer::{
+        sequence_tick_with_events, DestinyBatch, OutFrame, SessionWireState,
+    };
+    use crate::sequencer_invariants::InvariantValidatorMode;
+    use eve_destiny::{Ball, Ballpark, MovementMode};
+
+    let mut bp = Ballpark::new(30_000_142);
+    bp.current_tick = 100;
+    let mk_ball = |id: i64, x: f64| Ball {
+        id,
+        type_id: 606,
+        position: DVec3::new(x, 0.0, 0.0),
+        velocity: DVec3::ZERO,
+        max_velocity: 300.0,
+        inertia: 2.0,
+        mass: 1_000_000.0,
+        radius: 40.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    };
+    let obs = 900_001_i64;
+    bp.add_ball(mk_ball(obs, 0.0));
+    bp.register_observer(obs);
+
+    let mut wire = SessionWireState::new(933_803, 933_803);
+    wire.set_invariant_validator_mode(InvariantValidatorMode::StrictPanic);
+    let ep = wire.enter_space(Some(30_000_142));
+    let _ = bp.drain_observer_events(obs);
+    let init_ss = DestinyBatch::new(
+        ep,
+        100,
+        true,
+        eve_proto::PyRep::List(vec![eve_destiny::wire::encode_set_state_update_at(&bp, obs, 100)]),
+    );
+    let _ = sequence_tick_with_events(&mut wire, init_ss);
+
+    let seq_tick = |bp: &mut Ballpark, wire: &mut SessionWireState| {
+        let bcast = crate::system_actor::belts::build_tick_broadcast_with_fx_floor(
+            30_000_142,
+            bp,
+            Vec::new(),
+            0,
+            None,
+            None,
+        );
+        if let Some(updates) = bcast.observer_updates_pyrep.get(&obs) {
+            let batch = DestinyBatch::new(ep, bcast.tick as u32, false, updates.clone());
+            let (frame, _) = sequence_tick_with_events(wire, batch);
+            assert!(
+                matches!(frame, None | Some(OutFrame::DoDestinyUpdate { .. })),
+                "StrictPanic must pass cleanly"
+            );
+        }
+    };
+
+    // Case 1: Same-tick add_ball(900_101) + remove_ball(900_101) WITHOUT pre-step drain -> step(1.0)
+    //         -> build_tick_broadcast_with_fx_floor -> sequence_tick_with_events (StrictPanic).
+    bp.add_ball(mk_ball(900_101, 500.0));
+    assert!(bp.remove_ball(900_101).is_some());
+    bp.step(1.0); // 101
+    seq_tick(&mut bp, &mut wire);
+    bp.step(1.0); // 102
+    seq_tick(&mut bp, &mut wire);
+
+    // Case 2: Spawn at tick 102, step(1.0) to 103 WITHOUT draining, then remove during tick 103
+    //         before build_tick_broadcast_with_fx_floor -> sequence_tick_with_events (StrictPanic).
+    bp.add_ball(mk_ball(900_102, 700.0));
+    bp.step(1.0); // 103
+    assert!(bp.remove_ball(900_102).is_some());
+    seq_tick(&mut bp, &mut wire);
+    bp.step(1.0); // 104
+    seq_tick(&mut bp, &mut wire);
+
+    // Case 3: Held observer (`pending_handoff_observers`) across step boundary, then released and
+    //         ball removed in the same tick before draining.
+    bp.pending_handoff_observers.insert(obs);
+    bp.add_ball(mk_ball(900_103, 900.0));
+    bp.step(1.0); // 105 (observer held, AddBalls2 stays un-drained across step)
+    seq_tick(&mut bp, &mut wire);
+    bp.pending_handoff_observers.remove(&obs);
+    assert!(bp.remove_ball(900_103).is_some());
+    seq_tick(&mut bp, &mut wire);
+    bp.step(1.0); // 106
+    seq_tick(&mut bp, &mut wire);
+
+    assert_eq!(wire.sequencer_counters().invariant_violations, 0);
+}

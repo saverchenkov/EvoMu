@@ -735,7 +735,10 @@ pub(crate) fn push_or_coalesce_destiny_frame(
         wait_for_bubble,
     }) = out.last_mut()
     {
-        if *epoch == in_epoch && *stamp == in_stamp {
+        // Never coalesce an incoming `SetState` behind a prior `DoDestinyUpdate` frame: V24
+        // `michelle.pyj` (`Park.FlushState`/`RealFlushState`) requires `SetState` at index `0` and
+        // skips any `'SetState'` entry at index `>= 1`.
+        if *epoch == in_epoch && *stamp == in_stamp && !in_has_set_state {
             *has_set_state |= in_has_set_state;
             *wait_for_bubble |= in_wait_for_bubble;
             let merged_entries = merge_destiny_updates_pyrep(updates, in_updates);
