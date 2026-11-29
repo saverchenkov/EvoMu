@@ -1,9 +1,7 @@
 #![forbid(unsafe_code)]
 
 use super::*;
-use crate::services::account_services::account_services_tests::{
-    auth_session, test_ctx, PyRepTestExt,
-};
+use crate::services::account_services::account_services_tests::{auth_session, test_ctx};
 use std::collections::HashMap;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

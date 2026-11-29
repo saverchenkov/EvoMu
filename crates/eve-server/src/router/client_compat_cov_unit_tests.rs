@@ -1651,9 +1651,22 @@ async fn arch_933_t7ja_agent_do_action_and_get_offer_direct_equals_wire() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn arch_933_t7jc_dungeon_instance_cache_emits_native_v24_without_compat() {
+    use crate::router::ServerContext;
     use eve_db::durable_domain_types::PersistedBattlefieldRecord;
-    use eve_db::{FwSystemOccupationRecord, VirtualServerClock};
-    use eve_machonet::service_roles;
+    use eve_db::{FwSystemOccupationRecord, VirtualServerClock, WorldRepository};
+    use eve_machonet::{service_roles, SessionState};
+    use std::sync::{Arc, OnceLock};
+
+    static SDE: OnceLock<Arc<eve_sde::SdeRegistry>> = OnceLock::new();
+    let shared_sde = || -> Arc<eve_sde::SdeRegistry> {
+        if let Some(sde) = SDE.get() {
+            Arc::clone(sde)
+        } else {
+            let ctx = ServerContext::new();
+            let _ = SDE.set(Arc::clone(&ctx.sde));
+            ctx.sde
+        }
+    };
 
     let jita_sys = 30_000_142_u32;
     let ice_sys = 30_000_180_u32;
@@ -1664,7 +1677,11 @@ async fn arch_933_t7jc_dungeon_instance_cache_emits_native_v24_without_compat() 
     let now_unix = 1_800_000_000_u64;
 
     let setup_world = || -> (ServerContext, SessionState) {
-        let ctx = test_ctx();
+        let ctx = ServerContext::with_sde_and_repository(
+            shared_sde(),
+            Arc::new(WorldRepository::with_demo_seed()),
+        )
+        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED);
         ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(now_unix)));
         ctx.db.with_mut_snapshot(|snap| {
             if let Some(ch) = snap.characters.get_mut(&char_id) {
@@ -1783,9 +1800,18 @@ async fn arch_933_t7jc_dungeon_instance_cache_emits_native_v24_without_compat() 
     assert_eq!(sig_entries[0].0, PyRep::Integer(i64::from(jita_sys)));
     assert!(sig_entries[0].1.as_i64().is_some_and(|c| c > 0));
 
+    let set_sys = |ctx: &ServerContext, sess: &mut SessionState, sys_id: u32| {
+        ctx.db.with_mut_snapshot(|snap| {
+            if let Some(ch) = snap.characters.get_mut(&char_id) {
+                ch.solar_system_id = sys_id;
+            }
+        });
+        sess.solar_system_id = Some(sys_id);
+    };
+
     // 2. Ore anomalies + Ice belts in designated ice system (Osmon): direct == wire
-    sess_d.solar_system_id = Some(ice_sys);
-    sess_w.solar_system_id = Some(ice_sys);
+    set_sys(&ctx_d, &mut sess_d, ice_sys);
+    set_sys(&ctx_w, &mut sess_w, ice_sys);
     for method in ["GetOreAnomalyInstances", "GetIceBeltInstances"] {
         let d = ctx_d
             .dispatch_rpc(&mut sess_d, "dungeonInstanceCacheMgr", None, method, &[], &kw, None)
@@ -1800,8 +1826,8 @@ async fn arch_933_t7jc_dungeon_instance_cache_emits_native_v24_without_compat() 
     }
 
     // 3. Faction Warfare instances & Battlefields: direct == wire, explicit faction preserved, completed/zero skipped
-    sess_d.solar_system_id = Some(fw_sys);
-    sess_w.solar_system_id = Some(fw_sys);
+    set_sys(&ctx_d, &mut sess_d, fw_sys);
+    set_sys(&ctx_w, &mut sess_w, fw_sys);
     let fw_d = ctx_d
         .dispatch_rpc(&mut sess_d, "dungeonInstanceCacheMgr", None, "GetFactionWarfareInstances", &[], &kw, None)
         .await
