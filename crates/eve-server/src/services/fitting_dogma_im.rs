@@ -1888,7 +1888,7 @@ pub(crate) async fn handle_dogma_im(
                 current_locks.push(existing_lock);
             }
 
-            // Passive Targeter (`group_id == 82`, `feat:modules.passive-targeter`) suppresses `"targetedBy"` yellow-box notification!
+            // Passive Targeter (`group_id == 82`, `feat:modules.passive-targeter`) suppresses `"otheradd"` yellow-box notification!
             let has_active_passive_targeter = fit.modules.values().any(|fm| {
                 matches!(
                     fm.state,
@@ -1964,8 +1964,8 @@ pub(crate) async fn handle_dogma_im(
                             crate::router::NotificationTarget::Character(target_owner_id),
                             crate::router::notify_registry::OnTarget {
                                 scene,
-                                arg0: PyRep::Integer(ship_id),
-                                arg1: PyRep::String("targetedBy".into()),
+                                what: "otheradd".into(),
+                                tid: ship_id,
                                 reason: None,
                             },
                         );
@@ -2012,8 +2012,8 @@ pub(crate) async fn handle_dogma_im(
                         crate::router::NotificationTarget::Character(char_id),
                         crate::router::notify_registry::OnTarget {
                             scene,
-                            arg0: PyRep::Integer(target_id),
-                            arg1: PyRep::String("lost".into()),
+                            what: "lost".into(),
+                            tid: target_id,
                             reason: None,
                         },
                     );

@@ -488,7 +488,7 @@ async fn test_activate_process_and_deactivate_mining_cycle() {
     assert_eq!(&gse_start.args[3..5], &[PyRep::Integer(1), PyRep::Integer(1)]);
     assert!(matches!(&gse_start.args[5], PyRep::Tuple(env) if env.get(6) == Some(&PyRep::Integer(101))));
     assert!(gse_start.args[6].as_i64().unwrap() > 116_444_736_000_000_000);
-    assert_eq!(gse_start.args[7], PyRep::Integer(60_000));
+    assert_eq!(gse_start.args[7], PyRep::Real(60_000.0));
     assert_eq!(gse_start.args[8], PyRep::Integer(1000));
 
     let sfx_start = start_notifs

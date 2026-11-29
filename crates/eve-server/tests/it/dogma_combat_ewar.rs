@@ -308,8 +308,9 @@ async fn test_dg5_web_grappler_neut_nos_burst_projector_and_targeters() {
     let passive_notifs = sess.drain_notifications();
     assert!(
         !passive_notifs.iter().any(|(name, payload)| name == "OnTarget"
-            && format!("{payload:?}").contains("targetedBy")),
-        "Passive Targeter I must not emit an OnTarget targetedBy yellow-box notification"
+            && (format!("{payload:?}").contains("otheradd")
+                || format!("{payload:?}").contains("targetedBy"))),
+        "Passive Targeter I must not emit an OnTarget otheradd/targetedBy yellow-box notification"
     );
     let locks_pending = sys.get_target_locks(ship_id).await.unwrap();
     assert!(

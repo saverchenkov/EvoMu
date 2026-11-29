@@ -88,23 +88,6 @@ impl ToNotifyArg for SimFileTime {
     }
 }
 
-/// Wire argument for `OnGodmaShipEffect`'s 3rd positional slot (`t_or_start`), which carries
-/// either a boolean start/stop flag (minimal 3-arg form) or a simulation timestamp (10/11-arg form).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GodmaEffectStartOrTime {
-    Flag(bool),
-    SimTime(SimFileTime),
-}
-
-impl ToNotifyArg for GodmaEffectStartOrTime {
-    fn into_notify_arg(self) -> PyRep {
-        match self {
-            Self::Flag(b) => PyRep::Bool(b),
-            Self::SimTime(ft) => ft.into_notify_arg(),
-        }
-    }
-}
-
 /// Wire argument for `OnCrimewatchEngagementUpdated`'s 2nd positional slot (`timeout`), which
 /// carries either `true` while active/paused or a wall-clock [`WallFileTime`] expiry deadline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1404,25 +1387,12 @@ fn sample_skill_info_kv(level: i64, sp: f64) -> PyRep {
 }
 
 fn sample_godma_ship_effect_variants() -> Vec<Vec<PyRep>> {
-    // V24.02 `Godma.OnGodmaShipEffect`:
-    // - 3-arg minimal `(itemID, effect_str_or_id, active_bool)` (`combat_weapons_spool.rs:82`,
-    //   `tactical_modules_superweapon_ops.rs:1288`, `fitting_module_cycles_pending_actions.rs:101`).
-    // - 10-arg (`cache_notifications.rs:1952`, `binding.rs:1837`) and 11-arg
-    //   (`outbound_scene_scope.rs:865`, `mining_cycle.rs:871`) with `Integer(effect_id)` and 7-tuple
-    //   `environment = (moduleID, charID|None, shipID, targetID|None, chargeTypeID|None, sublocs, effectID)`.
+    // V24.02 `Godma.OnGodmaShipEffect(itemID, effectID, t, start, active, environment, startTime, duration, repeat, error, actualStopTime=None, stall=True)`:
+    // strictly 11-arg canonical payloads with numeric `effectID`, Win32 `SimFileTime` timestamps,
+    // 7-tuple `environment = (moduleID, charID|None, shipID, targetID|None, chargeTypeID|None, sublocs, effectID)`,
+    // finite non-negative `PyRep::Real` `duration`, and `actualStopTime` (`None | SimFileTime`).
     let sim_ft = 1_335_000_000_000_000_00_i64;
-    let mut out = vec![
-        vec![
-            PyRep::Integer(200_018_015),
-            PyRep::String("online".into()),
-            PyRep::Bool(false),
-        ],
-        vec![
-            PyRep::Integer(200_018_015),
-            PyRep::Integer(16),
-            PyRep::Bool(true),
-        ],
-    ];
+    let mut out = Vec::new();
     let env_shapes = [
         sample_godma_env(PyRep::None, PyRep::None, PyRep::None),
         sample_godma_env(PyRep::Integer(90_000_001), PyRep::None, PyRep::None),
@@ -1435,28 +1405,25 @@ fn sample_godma_ship_effect_variants() -> Vec<Vec<PyRep>> {
         sample_godma_env(PyRep::Integer(90_000_001), PyRep::None, PyRep::Integer(219)),
     ];
     for env in env_shapes {
-        for dur in [PyRep::Real(1000.0), PyRep::Integer(1000)] {
-            for err in [PyRep::None, PyRep::Integer(0)] {
-                let base10 = vec![
-                    PyRep::Integer(200_018_015),
-                    PyRep::Integer(10),
-                    PyRep::Integer(sim_ft),
-                    PyRep::Integer(1),
-                    PyRep::Integer(1),
-                    env.clone(),
-                    PyRep::Integer(sim_ft),
-                    dur.clone(),
-                    PyRep::Integer(0),
-                    err,
-                ];
-                let mut with_stop_none = base10.clone();
-                with_stop_none.push(PyRep::None);
-                let mut with_stop_time = base10.clone();
-                with_stop_time.push(PyRep::Integer(sim_ft));
-                out.push(base10);
-                out.push(with_stop_none);
-                out.push(with_stop_time);
-            }
+        for err in [PyRep::None, PyRep::Integer(0)] {
+            let base10 = vec![
+                PyRep::Integer(200_018_015),
+                PyRep::Integer(10),
+                PyRep::Integer(sim_ft),
+                PyRep::Integer(1),
+                PyRep::Integer(1),
+                env.clone(),
+                PyRep::Integer(sim_ft),
+                PyRep::Real(1000.0),
+                PyRep::Integer(0),
+                err,
+            ];
+            let mut with_stop_none = base10.clone();
+            with_stop_none.push(PyRep::None);
+            let mut with_stop_time = base10;
+            with_stop_time.push(PyRep::Integer(sim_ft));
+            out.push(with_stop_none);
+            out.push(with_stop_time);
         }
     }
     out
@@ -5212,15 +5179,14 @@ define_notifications! {
         ]],
     },
     OnTarget => "OnTarget" ("charid") @ballpark {
-        fields: { arg0: PyRep, arg1: PyRep },
-        optional: { reason: Option<PyRep> },
-        // V24 `(what, tid[, reason])` plus pre-`client_compat` `(tid, what[, reason])`
-        // emitted by `system_actor/cycles.rs:2281` & `fitting_dogma_*` (`client_compat.rs:556`).
+        fields: { what: String, tid: i64, reason: Option<String> },
+        // V24 `TargetMgr.OnTarget(self, what, tid, reason=None)` (`targetMgr.pyj`).
         samples: || vec![
-            vec![PyRep::String("add".into()), PyRep::Integer(100_000_001)],
             vec![PyRep::String("add".into()), PyRep::Integer(100_000_001), PyRep::None],
-            vec![PyRep::Integer(100_000_001), PyRep::String("locking".into())],
-            vec![PyRep::Integer(100_000_001), PyRep::String("locking".into()), PyRep::None],
+            vec![PyRep::String("lost".into()), PyRep::Integer(100_000_001), PyRep::None],
+            vec![PyRep::String("otheradd".into()), PyRep::Integer(100_000_001), PyRep::None],
+            vec![PyRep::String("otherlost".into()), PyRep::Integer(100_000_001), PyRep::None],
+            vec![PyRep::String("clear".into()), PyRep::Integer(0), PyRep::None],
         ],
     },
     OnTargetOBO => "OnTargetOBO" ("charid") @ballpark {
@@ -6967,16 +6933,18 @@ define_notifications! {
         },
     },
     OnGodmaShipEffect => "OnGodmaShipEffect" ("charid") {
-        fields: { item_id: i64, effect: PyRep, start_or_time: GodmaEffectStartOrTime },
-        optional: {
-            start: Option<PyRep>,
-            active: Option<PyRep>,
-            environment: Option<PyRep>,
-            start_time: Option<SimFileTime>,
-            duration: Option<PyRep>,
-            repeat: Option<PyRep>,
-            error: Option<PyRep>,
-            actual_stop_time: Option<Option<SimFileTime>>,
+        fields: {
+            item_id: i64,
+            effect_id: i64,
+            t: SimFileTime,
+            start: i64,
+            active: i64,
+            environment: PyRep,
+            start_time: SimFileTime,
+            duration: f64,
+            repeat: i64,
+            error: PyRep,
+            actual_stop_time: Option<SimFileTime>,
         },
         samples: sample_godma_ship_effect_variants,
     },

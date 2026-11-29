@@ -438,8 +438,8 @@ pub async fn handle_fleet_watchlist_ops(
                 NotificationTarget::Character(char_id),
                 crate::router::notify_registry::OnTarget {
                     scene,
-                    arg0: PyRep::String("add".into()),
-                    arg1: PyRep::Integer(ship_opt.unwrap_or(target_id)),
+                    what: "add".into(),
+                    tid: ship_opt.unwrap_or(target_id),
                     reason: None,
                 },
             );

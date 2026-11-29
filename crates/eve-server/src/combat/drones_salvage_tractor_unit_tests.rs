@@ -728,8 +728,12 @@ async fn salvage_emits_item_change_flushes_remove_ball_and_clears_target_locks()
     assert!(
         notifs_a.iter().any(|n| {
             n.event == "OnTarget"
-                && n.args.first() == Some(&eve_proto::PyRep::Integer(wreck_empty))
-                && n.args.get(1) == Some(&eve_proto::PyRep::String("lost".into()))
+                && n.args
+                    == vec![
+                        eve_proto::PyRep::String("lost".into()),
+                        eve_proto::PyRep::Integer(wreck_empty),
+                        eve_proto::PyRep::None,
+                    ]
         }),
         "locked target wreck removal must emit OnTarget lost: {notifs_a:?}"
     );
@@ -1006,13 +1010,11 @@ async fn repeating_salvager_salvage_end_flushes_remove_ball_before_single_deacti
                         if cid == char_id {
                             if notif.event == "OnGodmaShipEffect" {
                                 if let Some(module_id) = notif.args.first().and_then(|v| v.as_i64()) {
-                                    let is_three_arg_stop =
-                                        notif.args.get(2) == Some(&eve_proto::PyRep::Bool(false));
-                                    let is_ten_arg_stop =
-                                        notif.args.get(3) == Some(&eve_proto::PyRep::Integer(0))
-                                            && notif.args.get(4) == Some(&eve_proto::PyRep::Integer(0));
+                                    let is_canonical_stop = notif.args.len() == 11
+                                        && notif.args.get(3) == Some(&eve_proto::PyRep::Integer(0))
+                                        && notif.args.get(4) == Some(&eve_proto::PyRep::Integer(0));
                                     if (module_id == mod_id || module_id == mod_second)
-                                        && (is_three_arg_stop || is_ten_arg_stop)
+                                        && is_canonical_stop
                                     {
                                         recorded.push(RecordedEvent::GodmaDeactivate(module_id));
                                     }
@@ -1290,15 +1292,13 @@ async fn salvaged_wreck_flushes_remove_ball_before_cross_pilot_sibling_deactivat
                         if cid == char_id || cid == other_char_id {
                             if notif.event == "OnGodmaShipEffect" {
                                 if let Some(module_id) = notif.args.first().and_then(|v| v.as_i64()) {
-                                    let is_three_arg_stop =
-                                        notif.args.get(2) == Some(&eve_proto::PyRep::Bool(false));
-                                    let is_ten_arg_stop =
-                                        notif.args.get(3) == Some(&eve_proto::PyRep::Integer(0))
-                                            && notif.args.get(4) == Some(&eve_proto::PyRep::Integer(0));
+                                    let is_canonical_stop = notif.args.len() == 11
+                                        && notif.args.get(3) == Some(&eve_proto::PyRep::Integer(0))
+                                        && notif.args.get(4) == Some(&eve_proto::PyRep::Integer(0));
                                     if (module_id == mod_id
                                         || module_id == mod_other
                                         || module_id == mod_unrelated)
-                                        && (is_three_arg_stop || is_ten_arg_stop)
+                                        && is_canonical_stop
                                     {
                                         recorded.push(RecordedEvent::GodmaDeactivate(cid, module_id));
                                     }

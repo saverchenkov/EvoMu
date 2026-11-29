@@ -723,7 +723,7 @@ async fn warp_fails_pending_lock_via_target_service_and_allows_retry() {
     let c1_remove = ctx.drain_notifications_for_char(C1);
     let c2_remove = ctx.drain_notifications_for_char(C2);
     assert!(
-        c1_remove.iter().any(|n| n.event == "OnTarget" && n.args == vec![PyRep::Integer(ship2), PyRep::String("lost".into())]),
+        c1_remove.iter().any(|n| n.event == "OnTarget" && n.args == vec![PyRep::String("lost".into()), PyRep::Integer(ship2), PyRep::None]),
         "RemoveTarget must emit OnTarget lost synchronously: {c1_remove:?}"
     );
     assert!(

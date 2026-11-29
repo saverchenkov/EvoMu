@@ -273,7 +273,7 @@ async fn test_phase_4_dg4_and_exit_gate_full_cycle_journey() {
         .find(|(n, a)| n == "OnGodmaShipEffect" && a.first() == Some(&PyRep::Integer(t1_id)))
         .expect("OnGodmaShipEffect for the activated turret");
     let a = &gse.1;
-    assert_eq!(a.len(), 10, "OnGodmaShipEffect positional args: {a:?}");
+    assert_eq!(a.len(), 11, "OnGodmaShipEffect positional args: {a:?}");
     assert_eq!(a[1], PyRep::Integer(projectile_fired_id));
     assert!(matches!(a[2], PyRep::Integer(t) if t > 116_444_736_000_000_000));
     assert_eq!(&a[3..5], &[PyRep::Integer(1), PyRep::Integer(1)], "start, active");
@@ -296,6 +296,7 @@ async fn test_phase_4_dg4_and_exit_gate_full_cycle_journey() {
     assert!(expected_duration > 0.0);
     assert_eq!(a[7], PyRep::Real(expected_duration));
     assert_eq!(a[8], PyRep::Integer(1000));
+    assert_eq!(a[10], PyRep::None);
     assert!(act_notes.iter().all(|(n, _)| n != "OnModuleActivated"));
 
     let charges_after_init: Vec<i32> = ctx.db.with_snapshot(|s| {

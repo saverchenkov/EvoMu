@@ -357,8 +357,8 @@ pub async fn trigger_structure_auto_defense_on_grid(
                 crate::router::NotificationTarget::Character(target_char_id),
                 crate::router::notify_registry::OnTarget {
                     scene,
-                    arg0: PyRep::String("otheradd".into()),
-                    arg1: PyRep::Integer(structure_id),
+                    what: "otheradd".into(),
+                    tid: structure_id,
                     reason: None,
                 },
             );
@@ -622,15 +622,6 @@ pub async fn handle_structure_add_target(
         },
     );
     if let Some(scene) = crate::router::notify_registry::BallparkScene::try_solar_system(sys_id) {
-        ctx.emit_typed(
-            crate::router::NotificationTarget::Character(char_id),
-            crate::router::notify_registry::OnTarget {
-                scene,
-                arg0: PyRep::Integer(target_id),
-                arg1: PyRep::String("locking".into()),
-                reason: None,
-            },
-        );
         if let Some(t_char) = ctx.db.with_snapshot(|s| {
             s.characters
                 .values()
@@ -641,8 +632,8 @@ pub async fn handle_structure_add_target(
                 crate::router::NotificationTarget::Character(t_char),
                 crate::router::notify_registry::OnTarget {
                     scene,
-                    arg0: PyRep::Integer(structure_id),
-                    arg1: PyRep::String("targetedBy".into()),
+                    what: "otheradd".into(),
+                    tid: structure_id,
                     reason: None,
                 },
             );

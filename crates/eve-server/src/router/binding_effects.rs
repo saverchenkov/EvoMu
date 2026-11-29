@@ -33,6 +33,27 @@ pub(crate) fn fallback_superweapon_effect_id(
     }
 }
 
+/// Fallback SDE effect IDs for common dogma effect names when SDE lookup is unavailable
+/// (e.g., stripped test registries or synthetic names).
+pub(crate) fn fallback_effect_id_for_name(name: &str) -> Option<i64> {
+    if let Ok(parsed) = name.parse::<i64>() {
+        return Some(parsed);
+    }
+    match name {
+        "online" => Some(16),
+        "miningLaser" => Some(67),
+        "miningClouds" => Some(2726),
+        "mining" => Some(17),
+        "targetAttack" => Some(10),
+        "projectileFired" => Some(34),
+        "useMissiles" => Some(101),
+        "loPower" => Some(11),
+        "hiPower" => Some(12),
+        "medPower" => Some(13),
+        _ => fallback_superweapon_effect_id(0, Some(name)),
+    }
+}
+
 /// Helper to determine the effect ID for a module given its type ID and optional effect name.
 pub fn effect_id_for_module_sde(
     sde: &eve_sde::SdeRegistry,

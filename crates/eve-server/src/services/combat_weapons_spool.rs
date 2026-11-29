@@ -10,8 +10,7 @@
 use std::collections::{BTreeMap, HashMap};
 use glam::DVec3;
 use crate::router::notify_registry::{
-    GodmaEffectStartOrTime, OnGodmaShipEffect, OnModulesDeactivating, OnWeaponBanksChanged,
-    OnWeaponGroupDestroyed,
+    OnGodmaShipEffect, OnModulesDeactivating, OnWeaponBanksChanged, OnWeaponGroupDestroyed,
 };
 use crate::router::ServerContext;
 use crate::services::combat_crimewatch::{
@@ -77,19 +76,29 @@ pub fn stop_entropic_spool_and_deactivate(
             module_ids: vec![module_id],
         },
     );
+    let now = ctx.now_system_sim_filetime_for_ship(char_id, ship_id);
+    let environment = PyRep::Tuple(vec![
+        PyRep::Integer(module_id),
+        PyRep::Integer(char_id),
+        PyRep::Integer(ship_id),
+        PyRep::None,
+        PyRep::None,
+        PyRep::List(Vec::new()),
+        PyRep::Integer(16),
+    ]);
     ctx.emit_typed(
         crate::router::NotificationTarget::Character(char_id),
         OnGodmaShipEffect {
             item_id: module_id,
-            effect: PyRep::String("online".into()),
-            start_or_time: GodmaEffectStartOrTime::Flag(false),
-            start: None,
-            active: None,
-            environment: None,
-            start_time: None,
-            duration: None,
-            repeat: None,
-            error: None,
+            effect_id: 16,
+            t: now,
+            start: 0,
+            active: 0,
+            environment,
+            start_time: now,
+            duration: 0.0,
+            repeat: 0,
+            error: PyRep::None,
             actual_stop_time: None,
         },
     );

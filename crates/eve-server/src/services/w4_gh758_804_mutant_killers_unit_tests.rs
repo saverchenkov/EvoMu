@@ -1408,7 +1408,7 @@ async fn issue_818_target_lost_notifications_in_step_manual_and_try_step_full_ti
     }
 
     // 1. `step_manual` (`system_actor.rs`): out-of-range lock drops (`mode == "lost"`),
-    //    delivering `OnTarget(vic_ship, "lost")` + `OnMultiEvent(("OnTarget", "lost", vic_ship, ""))`
+    //    delivering `OnTarget("lost", vic_ship, None)` + `OnMultiEvent(("OnTarget", "lost", vic_ship, ""))`
     //    to `att_char` and `OnMultiEvent(("OnTarget", "otherlost", att_ship, ""))` to `vic_char`.
     handle
         .test_with_ballpark_mut_async(move |bp| {
@@ -1425,8 +1425,8 @@ async fn issue_818_target_lost_notifications_in_step_manual_and_try_step_full_ti
     handle.step_manual(1.0).await.unwrap();
 
     let att_notifs = ctx.drain_notifications_for_char(att_char);
-    let on_tgt = att_notifs.iter().find(|n| n.event == "OnTarget").expect("attacker must receive OnTarget(target_id, 'lost')");
-    assert_eq!(on_tgt.args, vec![PyRep::Integer(vic_ship), PyRep::String("lost".into())]);
+    let on_tgt = att_notifs.iter().find(|n| n.event == "OnTarget").expect("attacker must receive OnTarget('lost', target_id, None)");
+    assert_eq!(on_tgt.args, vec![PyRep::String("lost".into()), PyRep::Integer(vic_ship), PyRep::None]);
     let att_multi = att_notifs.iter().find(|n| n.event == "OnMultiEvent").expect("attacker must receive OnMultiEvent for lost target");
     assert_eq!(
         att_multi.args,

@@ -76,43 +76,53 @@ async fn deactivate_repeating_cycle_after_action_with_policy(
     if skip_notify_if_absent && !removed_from_actor {
         return None;
     }
-    let resolved_effect_id = module_type_id_opt.and_then(|mod_type_id| {
-        crate::router::binding::effect_id_for_module_sde(&ctx.sde, mod_type_id, Some(effect_name))
-    });
-    let godma_effect = if effect_name.starts_with("superWeapon") {
-        let mod_type_id = ctx
-            .db
+    let mod_type_id = module_type_id_opt.unwrap_or_else(|| {
+        ctx.db
             .with_snapshot(|snap| snap.items.get(&module_id).map(|i| i.type_id))
-            .unwrap_or(0);
-        let eff_id = crate::router::binding::effect_id_for_module_sde(
-            &ctx.sde,
-            mod_type_id,
-            Some(effect_name),
-        )
-        .unwrap_or(4489);
-        PyRep::Integer(eff_id)
-    } else if let Some(eff_id) = resolved_effect_id.filter(|&id| id > 0) {
-        PyRep::Integer(eff_id)
+            .unwrap_or(0)
+    });
+    let resolved_effect_id = crate::router::binding::effect_id_for_module_sde(
+        &ctx.sde,
+        mod_type_id,
+        Some(effect_name),
+    );
+    let effect_id = if effect_name.starts_with("superWeapon") {
+        resolved_effect_id
+            .or_else(|| crate::router::binding::fallback_effect_id_for_name(effect_name))
+            .unwrap_or(4489)
     } else {
-        PyRep::String(effect_name.to_string())
+        resolved_effect_id
+            .filter(|&id| id > 0)
+            .or_else(|| crate::router::binding::fallback_effect_id_for_name(effect_name))
+            .unwrap_or(0)
     };
+    let now = ctx.now_system_sim_filetime(Some(sys.solar_system_id));
+    let environment = PyRep::Tuple(vec![
+        PyRep::Integer(module_id),
+        PyRep::Integer(cid),
+        PyRep::Integer(ship_id),
+        PyRep::None,
+        PyRep::None,
+        PyRep::List(Vec::new()),
+        PyRep::Integer(effect_id),
+    ]);
     ctx.emit_typed(
         crate::router::NotificationTarget::Character(cid),
         crate::router::notify_registry::OnGodmaShipEffect {
             item_id: module_id,
-            effect: godma_effect,
-            start_or_time: crate::router::notify_registry::GodmaEffectStartOrTime::Flag(false),
-            start: None,
-            active: None,
-            environment: None,
-            start_time: None,
-            duration: None,
-            repeat: None,
-            error: None,
+            effect_id,
+            t: now,
+            start: 0,
+            active: 0,
+            environment,
+            start_time: now,
+            duration: 0.0,
+            repeat: 0,
+            error: PyRep::None,
             actual_stop_time: None,
         },
     );
-    Some(resolved_effect_id.unwrap_or(0))
+    Some(resolved_effect_id.unwrap_or(effect_id))
 }
 
 #[allow(clippy::too_many_arguments)]

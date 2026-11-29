@@ -428,11 +428,13 @@ async fn test_standup_guided_bomb_launcher_missiles_and_burst_projectors() {
     );
 
     // Lock targets via real dogmaIM.AddTarget while piloting structure (takes real lock time, not instant)
-    rpc(&ctx, &mut sess, "dogmaIM", "AddTarget", &[PyRep::Integer(primary_cruiser)]).await.expect("Structure AddTarget cruiser");
-    rpc(&ctx, &mut sess, "dogmaIM", "AddTarget", &[PyRep::Integer(dread_target)]).await.expect("Structure AddTarget dread");
+    let add_cruiser = rpc(&ctx, &mut sess, "dogmaIM", "AddTarget", &[PyRep::Integer(primary_cruiser)]).await.expect("Structure AddTarget cruiser");
+    let add_dread = rpc(&ctx, &mut sess, "dogmaIM", "AddTarget", &[PyRep::Integer(dread_target)]).await.expect("Structure AddTarget dread");
+    assert_eq!(add_cruiser, PyRep::Tuple(vec![PyRep::Integer(1), PyRep::List(Vec::new())]));
+    assert_eq!(add_dread, PyRep::Tuple(vec![PyRep::Integer(1), PyRep::List(Vec::new())]));
     let init_notifs = sess.drain_notifications();
     assert!(init_notifs.iter().any(|(n, _)| n == "OnStructureTargetAdded"));
-    assert!(init_notifs.iter().any(|(n, args)| n == "OnTarget" && args.get(1) == Some(&PyRep::String("locking".into()))));
+    assert!(!init_notifs.iter().any(|(n, args)| n == "OnTarget" && format!("{args:?}").contains("locking")));
     assert_eq!(
         rpc(&ctx, &mut sess, "dogmaIM", "Activate", &[PyRep::Integer(gbl_mod), PyRep::String("defaultEffect".into()), PyRep::Integer(primary_cruiser)])
             .await

@@ -1331,20 +1331,34 @@ async fn activate_superweapon_with_args_inner(
     )
     .unwrap_or(if is_slash { 6472 } else { 4489 });
     if let Some(scene) = ctx.ballpark_scene_for_char(char_id, sys_id) {
+        let now = ctx.now_system_sim_filetime(Some(sys_id));
+        let environment = PyRep::Tuple(vec![
+            PyRep::Integer(module_id),
+            PyRep::Integer(char_id),
+            PyRep::Integer(ship_id),
+            hit_targets
+                .first()
+                .copied()
+                .map(PyRep::Integer)
+                .unwrap_or(PyRep::None),
+            PyRep::None,
+            PyRep::List(Vec::new()),
+            PyRep::Integer(godma_effect_id),
+        ]);
         ctx.emit_typed_in_ballpark(
             NotificationTarget::Character(char_id),
             scene,
             crate::router::notify_registry::OnGodmaShipEffect {
                 item_id: module_id,
-                effect: PyRep::Integer(godma_effect_id),
-                start_or_time: crate::router::notify_registry::GodmaEffectStartOrTime::Flag(true),
-                start: None,
-                active: None,
-                environment: None,
-                start_time: None,
-                duration: None,
-                repeat: None,
-                error: None,
+                effect_id: godma_effect_id,
+                t: now,
+                start: 1,
+                active: 1,
+                environment,
+                start_time: now,
+                duration: 0.0,
+                repeat: 0,
+                error: PyRep::None,
                 actual_stop_time: None,
             },
         );
