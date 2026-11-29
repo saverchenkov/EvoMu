@@ -274,36 +274,10 @@ pub fn normalize_macho_notification(event: &str, args: Vec<PyRep>) -> Vec<PyRep>
 /// Normalizes MachoNet broadcast notifications for live EVE V24.01 clients using SDE lookups.
 pub fn normalize_macho_notification_with_sde(
     event: &str,
-    mut args: Vec<PyRep>,
+    args: Vec<PyRep>,
     sde: Option<&eve_sde::SdeRegistry>,
 ) -> Vec<PyRep> {
     match event {
-        "OnSharedBookmarksFolderUpdated" => {
-            if let Some(PyRep::List(entries)) = args.first_mut() {
-                for entry in entries.iter_mut() {
-                    if let PyRep::Tuple(ref mut parts) = entry {
-                        if parts.len() == 3 && !matches!(parts[2], PyRep::Tuple(_)) {
-                            let bms: Vec<PyRep> = match &parts[2] {
-                                PyRep::List(items) => items
-                                    .iter()
-                                    .map(|it| {
-                                        if it.dict_get("bookmarkID").is_some() {
-                                            it.clone()
-                                        } else {
-                                            PyRep::keyval([("bookmarkID", it.clone())])
-                                        }
-                                    })
-                                    .collect(),
-                                _ => Vec::new(),
-                            };
-                            parts[2] =
-                                PyRep::Tuple(vec![PyRep::List(bms), PyRep::List(Vec::new())]);
-                        }
-                    }
-                }
-            }
-            args
-        }
         "OnTarget" => {
             if args.len() == 2 {
                 let (what, tid) = match (&args[0], &args[1]) {

@@ -8,11 +8,11 @@
       "crates/eve-server/src/router/client_compat.rs": 2
     },
     "notify_arms": {
-      "crates/eve-server/src/router/client_compat.rs": 3
+      "crates/eve-server/src/router/client_compat.rs": 2
     },
     "destiny_rewrites": {},
     "production_lines": {
-      "crates/eve-server/src/router/client_compat.rs": 518
+      "crates/eve-server/src/router/client_compat.rs": 492
     },
     "sequencer_set_state_rewrites": {
       "crates/eve-server/src/outbound_sequencer.rs": 18
@@ -34,7 +34,6 @@
   "max_transport_differing_replies": 20,
   "known_rules": [
     "notify:OnGodmaShipEffect",
-    "notify:OnSharedBookmarksFolderUpdated",
     "notify:OnTarget",
     "rpc:agentMgr.DoAction",
     "rpc:agentMgr.GetOffer",

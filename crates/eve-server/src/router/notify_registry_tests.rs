@@ -1500,35 +1500,15 @@ fn emit_registered_to_char_panics_on_mismatched_pyrep_arg() {
 #[test]
 fn incomplete_sample_events_allowlist_ratchet() {
     let allowlist = super::notify_shape_check::INCOMPLETE_SAMPLE_EVENTS;
-    assert_eq!(
-        allowlist.len(),
-        1,
-        "INCOMPLETE_SAMPLE_EVENTS may only shrink cleanly; observed: {allowlist:?}"
+    assert!(
+        allowlist.is_empty(),
+        "INCOMPLETE_SAMPLE_EVENTS is permanently pinned at 0 after Track 7i; observed: {allowlist:?}"
     );
-    let registered: HashSet<&'static str> = all_registered_notifications()
-        .iter()
-        .map(|e| e.event)
-        .collect();
-    let mut seen = HashSet::new();
-    let trailing: Vec<&'static str> = super::notify_shape_check::INCOMPLETE_TRAILING_SLOT_DISCRIMINANTS
-        .iter()
-        .map(|(e, _)| *e)
-        .collect();
-    for &event in allowlist {
-        assert!(
-            seen.insert(event),
-            "duplicate entry '{event}' in INCOMPLETE_SAMPLE_EVENTS"
-        );
-        assert!(
-            registered.contains(event),
-            "allowlist entry '{event}' missing from all_registered_notifications()"
-        );
-        assert!(
-            trailing.contains(&event),
-            "allowlist entry '{event}' missing from INCOMPLETE_TRAILING_SLOT_DISCRIMINANTS"
-        );
-    }
-    assert_eq!(trailing.len(), allowlist.len());
+    let trailing = super::notify_shape_check::INCOMPLETE_TRAILING_SLOT_DISCRIMINANTS;
+    assert!(
+        trailing.is_empty(),
+        "INCOMPLETE_TRAILING_SLOT_DISCRIMINANTS is permanently pinned at 0 after Track 7i; observed: {trailing:?}"
+    );
 }
 
 #[test]

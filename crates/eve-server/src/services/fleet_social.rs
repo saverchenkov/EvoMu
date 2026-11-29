@@ -140,16 +140,19 @@ pub(crate) fn sweep_expired_bookmarks_and_notify(ctx: &ServerContext, now_unix: 
     }
     let (expired_ids, owners, shared_folder_bms) = ctx.db.with_mut_snapshot(|snap| {
         let mut owners = std::collections::BTreeSet::new();
-        let mut shared_folder_bms: HashMap<(i64, i64), Vec<i64>> = HashMap::new();
+        let mut shared_folder_bms: std::collections::BTreeMap<i64, Vec<i64>> =
+            std::collections::BTreeMap::new();
         for (&id, bm) in &snap.bookmarks {
             if snap.bookmark_expiries.get(&id).is_some_and(|&exp| exp > 0 && now_unix >= exp) {
                 owners.insert(bm.owner_id);
                 if bm.is_shared {
-                    let fid = bm.folder_id.unwrap_or(0);
-                    let corp_opt = bm.folder_id.and_then(|f| snap.bookmark_folders.get(&f)).and_then(|f| f.corporation_id)
-                        .or_else(|| snap.characters.get(&bm.owner_id).map(|c| c.corporation_id));
-                    if let Some(cid) = corp_opt {
-                        shared_folder_bms.entry((cid, fid)).or_default().push(id);
+                    if let Some(fid) = bm.folder_id {
+                        let root_fid = snap
+                            .bookmark_subfolder_parents
+                            .get(&fid)
+                            .copied()
+                            .unwrap_or(fid);
+                        shared_folder_bms.entry(root_fid).or_default().push(id);
                     }
                 }
             }
@@ -162,15 +165,13 @@ pub(crate) fn sweep_expired_bookmarks_and_notify(ctx: &ServerContext, now_unix: 
             crate::router::notify_registry::OnRefreshBookmarks {},
         );
     }
-    for ((corp_id, fid), bms) in shared_folder_bms {
-        let updates = fleet_social_access_group_bookmarks::acl_folder_updates_rep(
+    for (fid, bms) in shared_folder_bms {
+        fleet_social_access_group_bookmarks::emit_shared_folder_updated_to_authorized_viewers(
+            ctx,
             fid,
             fleet_social_access_group_bookmarks::BOOKMARKS_REMOVED,
             PyRep::List(bms.into_iter().map(PyRep::Integer).collect()),
-        );
-        ctx.emit_typed(
-            NotificationTarget::Corporation(corp_id),
-            crate::router::notify_registry::OnSharedBookmarksFolderUpdated { updates },
+            None,
         );
     }
     expired_ids

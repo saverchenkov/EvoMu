@@ -82,8 +82,24 @@ fn folder_access_level_subfolders_groups_and_legacy_fallbacks() {
         snap.bookmark_subfolder_parents.insert(12, 9999);
     });
 
-    let upd_arg = acl_folder_updates_arg(10, FOLDER_UPDATED, PyRep::Integer(1));
+    let upd_arg = acl_folder_updates_arg(
+        10,
+        FOLDER_UPDATED,
+        PyRep::Tuple(vec![PyRep::String("Parent".into()), PyRep::String(String::new())]),
+    );
     assert_eq!(upd_arg.len(), 1);
+    let PyRep::List(upd_entries) = &upd_arg[0] else {
+        panic!("expected outer list of folder updates");
+    };
+    assert_eq!(upd_entries.len(), 1);
+    let PyRep::Tuple(upd_parts) = &upd_entries[0] else {
+        panic!("expected 3-tuple update entry");
+    };
+    assert_eq!(upd_parts[1], PyRep::String("folderUpdated".into()));
+    assert_eq!(
+        upd_parts[2],
+        PyRep::Tuple(vec![PyRep::String("Parent".into()), PyRep::String(String::new())])
+    );
 
     ctx.db.with_snapshot(|snap| {
         // Subfolder with existing parent inherits parent's access level; orphan subfolder gets None
@@ -1103,4 +1119,1580 @@ async fn coverage_sweep_effective_corp_folder_subfolder_known_info_and_search() 
     assert_eq!(call_agbm(&ctx, &mut ceo_sess, "DeleteFolder", &[PyRep::Integer(999_993)]).await.unwrap_err().code, "UserError");
     call_agbm(&ctx, &mut ceo_sess, "DeleteFolder", &[PyRep::Integer(sfid)]).await.unwrap();
     assert!(ctx.db.with_snapshot(|s| !s.bookmarks.contains_key(&922_003)));
+}
+
+#[tokio::test]
+async fn shared_bookmarks_folder_updated_emissions_match_v24_shapes_and_client_contracts() {
+    use crate::router::notify_registry::all_registered_notifications;
+    use crate::router::notify_shape_check::check_notification_shape;
+    use eve_testkit::client_contract::{validate_notification_contract, ClientContractRatchet};
+
+    let (ctx, _clock) = test_ctx_and_clock(1_700_000_000);
+    let uid_ceo = ctx.db.provision_player_account("ceo7i", "ceo7i-secret");
+    let uid_peer = ctx.db.provision_player_account("peer7i", "peer7i-secret");
+    let ceo_id = ctx
+        .db
+        .create_character(uid_ceo, "Ceo SevenI", 1, 1, 11, 17, &ctx.sde)
+        .expect("create ceo")
+        .character_id;
+    let peer_id = ctx
+        .db
+        .create_character(uid_peer, "Peer SevenI", 1, 1, 11, 17, &ctx.sde)
+        .expect("create peer")
+        .character_id;
+    let corp_id = 98_250_001_i64;
+    let now = ctx.now_unix();
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(c) = snap.characters.get_mut(&ceo_id) {
+            c.corporation_id = corp_id;
+        }
+        if let Some(c) = snap.characters.get_mut(&peer_id) {
+            c.corporation_id = corp_id;
+        }
+        let mut corp = eve_db::CorporationRecord::default();
+        corp.corporation_id = corp_id;
+        corp.ceo_id = ceo_id;
+        corp.members.extend([ceo_id, peer_id]);
+        corp.member_roles
+            .insert(ceo_id, eve_db::corp_roles::ROLE_DIRECTOR);
+        snap.corporations.insert(corp_id, corp);
+    });
+    ctx.db
+        .acquire_online_lock(uid_ceo, 50_001, Some(ceo_id), false, now)
+        .expect("online lock ceo");
+    ctx.db
+        .acquire_online_lock(uid_peer, 50_002, Some(peer_id), false, now)
+        .expect("online lock peer");
+
+    let mut ceo_sess = make_session(ceo_id, corp_id, eve_db::corp_roles::ROLE_DIRECTOR);
+    ceo_sess.user_id = Some(uid_ceo);
+    let mut peer_sess = make_session(peer_id, corp_id, 0);
+    peer_sess.user_id = Some(uid_peer);
+
+    let folder_rep = call_agbm(
+        &ctx,
+        &mut ceo_sess,
+        "AddFolder",
+        &[PyRep::String("SharedContracts".into()), PyRep::Bool(true)],
+    )
+    .await
+    .unwrap();
+    let sfid = folder_rep.dict_get("folderID").and_then(|v| v.as_i64()).unwrap();
+
+    call_agbm(
+        &ctx,
+        &mut peer_sess,
+        "AddToKnownFolders",
+        &[PyRep::Integer(sfid), PyRep::Bool(true)],
+    )
+    .await
+    .unwrap();
+
+    call_agbm(
+        &ctx,
+        &mut ceo_sess,
+        "UpdateFolder",
+        &[
+            PyRep::Integer(sfid),
+            PyRep::String("SharedContractsRenamed".into()),
+            PyRep::String("UpdatedDesc".into()),
+        ],
+    )
+    .await
+    .unwrap();
+
+    let sub_rep = call_agbm(
+        &ctx,
+        &mut ceo_sess,
+        "CreateSubfolder",
+        &[PyRep::Integer(sfid), PyRep::String("SubOne".into())],
+    )
+    .await
+    .unwrap();
+    let sub_id = sub_rep.dict_get("subfolderID").and_then(|v| v.as_i64()).unwrap();
+
+    call_agbm(
+        &ctx,
+        &mut ceo_sess,
+        "UpdateSubfolder",
+        &[PyRep::Integer(sfid), PyRep::Integer(sub_id), PyRep::String("SubTwo".into())],
+    )
+    .await
+    .unwrap();
+
+    let bm_rep = call_agbm(
+        &ctx,
+        &mut ceo_sess,
+        "BookmarkStaticLocation",
+        &[
+            PyRep::Integer(30_000_142),
+            PyRep::Integer(sfid),
+            PyRep::String("SpotA".into()),
+            PyRep::String("MemoA".into()),
+            PyRep::Integer(0),
+        ],
+    )
+    .await
+    .unwrap();
+    let PyRep::Tuple(bm_tup) = bm_rep else {
+        panic!("expected 8-tuple from BookmarkStaticLocation");
+    };
+    let bid = bm_tup[0].as_i64().unwrap();
+    assert_eq!(bm_tup[1], PyRep::Integer(30_000_142));
+    assert_eq!(bm_tup[2], PyRep::Integer(5));
+    assert_eq!(bm_tup[6], PyRep::Integer(30_000_142));
+    assert_eq!(bm_tup[7], PyRep::Integer(sfid));
+
+    let upd_bm_rep = call_agbm(
+        &ctx,
+        &mut ceo_sess,
+        "UpdateBookmark",
+        &[
+            PyRep::Integer(bid),
+            PyRep::String("SpotB".into()),
+            PyRep::String("MemoB".into()),
+            PyRep::Integer(sfid),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(upd_bm_rep.dict_get("bookmarkID"), Some(&PyRep::Integer(bid)));
+    assert_eq!(upd_bm_rep.dict_get("updated"), Some(&PyRep::Bool(true)));
+    assert_eq!(upd_bm_rep.dict_get("expiryUnix"), Some(&PyRep::Integer(0)));
+    ctx.db.with_snapshot(|s| {
+        let b = s.bookmarks.get(&bid).expect("updated bookmark in DB");
+        assert_eq!(b.label, "SpotB");
+        assert_eq!(b.memo, "MemoB");
+        assert_eq!(b.folder_id, Some(sfid));
+    });
+
+    call_agbm(
+        &ctx,
+        &mut ceo_sess,
+        "DeleteBookmarks",
+        &[PyRep::List(vec![PyRep::Integer(bid)])],
+    )
+    .await
+    .unwrap();
+
+    call_agbm(
+        &ctx,
+        &mut ceo_sess,
+        "DeleteSubfolder",
+        &[PyRep::Integer(sfid), PyRep::Integer(sub_id)],
+    )
+    .await
+    .unwrap();
+
+    let entry = all_registered_notifications()
+        .into_iter()
+        .find(|e| e.event == "OnSharedBookmarksFolderUpdated")
+        .expect("OnSharedBookmarksFolderUpdated registered");
+    let contracts = ClientContractRatchet::load_default_cached();
+    let notify_map = contracts.expectations["notify"]
+        .as_object()
+        .expect("notify map");
+
+    let peer_notifs = ctx.drain_notifications_for_char(peer_id);
+    let mut seen_tags = std::collections::HashSet::new();
+    let mut saw_added_fields = false;
+    let mut saw_updated_fields = false;
+    for n in &peer_notifs {
+        if n.event != "OnSharedBookmarksFolderUpdated" {
+            continue;
+        }
+        check_notification_shape(entry, &n.args)
+            .unwrap_or_else(|e| panic!("shape check failed: {e}"));
+        let violations = validate_notification_contract(
+            None,
+            notify_map,
+            "OnSharedBookmarksFolderUpdated",
+            &n.args,
+        );
+        assert!(
+            violations.is_empty(),
+            "client_contract failed for {n:?}: {violations:?}"
+        );
+        if let Some(PyRep::List(entries)) = n.args.first() {
+            for e in entries {
+                if let PyRep::Tuple(parts) = e {
+                    if let Some(tag) = parts.get(1).and_then(|v| v.as_str()) {
+                        seen_tags.insert(tag.to_string());
+                        if tag == "bookmarksAdded" {
+                            if let Some(PyRep::List(bms)) = parts.get(2) {
+                                assert_eq!(bms.len(), 1);
+                                assert_eq!(bms[0].dict_get("bookmarkID"), Some(&PyRep::Integer(bid)));
+                                assert_eq!(bms[0].dict_get("folderID"), Some(&PyRep::Integer(sfid)));
+                                assert_eq!(bms[0].dict_get("label"), Some(&PyRep::String("SpotA".into())));
+                                assert_eq!(bms[0].dict_get("memo"), Some(&PyRep::String("MemoA".into())));
+                                assert_eq!(bms[0].dict_get("note"), Some(&PyRep::String("MemoA".into())));
+                                assert_eq!(bms[0].dict_get("expiry"), Some(&PyRep::None));
+                                saw_added_fields = true;
+                            }
+                        } else if tag == "bookmarksUpdated" {
+                            if let Some(PyRep::List(bms)) = parts.get(2) {
+                                assert_eq!(bms.len(), 1);
+                                assert_eq!(bms[0].dict_get("bookmarkID"), Some(&PyRep::Integer(bid)));
+                                assert_eq!(bms[0].dict_get("folderID"), Some(&PyRep::Integer(sfid)));
+                                assert_eq!(bms[0].dict_get("label"), Some(&PyRep::String("SpotB".into())));
+                                assert_eq!(bms[0].dict_get("memo"), Some(&PyRep::String("MemoB".into())));
+                                assert_eq!(bms[0].dict_get("note"), Some(&PyRep::String("MemoB".into())));
+                                assert_eq!(bms[0].dict_get("expiry"), Some(&PyRep::None));
+                                saw_updated_fields = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(saw_added_fields, "missing bookmarksAdded KeyVal field checks");
+    assert!(saw_updated_fields, "missing bookmarksUpdated KeyVal field checks");
+    for expected in [
+        "folderUpdated",
+        "subfolderAdded",
+        "subfolderUpdated",
+        "bookmarksAdded",
+        "bookmarksUpdated",
+        "bookmarksRemoved",
+        "subfolderRemoved",
+    ] {
+        assert!(
+            seen_tags.contains(expected),
+            "expected emission for {expected}, saw {seen_tags:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn remove_from_known_folders_rejects_unauthorized_and_withholds_revoked_metadata() {
+    use crate::services::fleet_social::fleet_social_bookmarks::handle_bookmarks;
+
+    let (ctx, _clock) = test_ctx_and_clock(1_700_000_000);
+    let uid_ceo = ctx.db.provision_player_account("ceo7i_acl", "ceo7i-secret");
+    let uid_peer = ctx.db.provision_player_account("peer7i_acl", "peer7i-secret");
+    let uid_out = ctx.db.provision_player_account("out7i_acl", "out7i-secret");
+    let ceo_id = ctx
+        .db
+        .create_character(uid_ceo, "Ceo Acl", 1, 1, 11, 17, &ctx.sde)
+        .expect("create ceo")
+        .character_id;
+    let peer_id = ctx
+        .db
+        .create_character(uid_peer, "Peer Acl", 1, 1, 11, 17, &ctx.sde)
+        .expect("create peer")
+        .character_id;
+    let outsider_id = ctx
+        .db
+        .create_character(uid_out, "Outsider Acl", 1, 1, 11, 17, &ctx.sde)
+        .expect("create outsider")
+        .character_id;
+    let corp_id = 98_250_002_i64;
+    let rival_corp_id = 98_250_003_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(c) = snap.characters.get_mut(&ceo_id) {
+            c.corporation_id = corp_id;
+        }
+        if let Some(c) = snap.characters.get_mut(&peer_id) {
+            c.corporation_id = corp_id;
+        }
+        if let Some(c) = snap.characters.get_mut(&outsider_id) {
+            c.corporation_id = rival_corp_id;
+        }
+        let mut corp = eve_db::CorporationRecord::default();
+        corp.corporation_id = corp_id;
+        corp.ceo_id = ceo_id;
+        corp.members.extend([ceo_id, peer_id]);
+        corp.member_roles
+            .insert(ceo_id, eve_db::corp_roles::ROLE_DIRECTOR);
+        snap.corporations.insert(corp_id, corp);
+    });
+    let now = ctx.now_unix();
+    ctx.db
+        .acquire_online_lock(uid_ceo, 50_011, Some(ceo_id), false, now)
+        .expect("online lock ceo");
+    ctx.db
+        .acquire_online_lock(uid_peer, 50_012, Some(peer_id), false, now)
+        .expect("online lock peer");
+    ctx.db
+        .acquire_online_lock(uid_out, 50_013, Some(outsider_id), false, now)
+        .expect("online lock outsider");
+    let mut ceo_sess = make_session(ceo_id, corp_id, eve_db::corp_roles::ROLE_DIRECTOR);
+    ceo_sess.user_id = Some(uid_ceo);
+    let mut peer_sess = make_session(peer_id, corp_id, 0);
+    peer_sess.user_id = Some(uid_peer);
+    let mut outsider_sess = make_session(outsider_id, rival_corp_id, 0);
+    outsider_sess.user_id = Some(uid_out);
+    let kw = HashMap::new();
+
+    // Create CEO private folder, CEO shared corp folder, and a subfolder inside the shared folder
+    let priv_fid = call_agbm(
+        &ctx,
+        &mut ceo_sess,
+        "AddFolder",
+        &[PyRep::Bool(true), PyRep::String("SecretPersonalName".into())],
+    )
+    .await
+    .unwrap()
+    .dict_get("folderID")
+    .and_then(|v| v.as_i64())
+    .unwrap();
+    let shared_fid = call_agbm(
+        &ctx,
+        &mut ceo_sess,
+        "AddFolder",
+        &[PyRep::String("SecretSharedOps".into()), PyRep::Bool(true)],
+    )
+    .await
+    .unwrap()
+    .dict_get("folderID")
+    .and_then(|v| v.as_i64())
+    .unwrap();
+    let sub_id = call_agbm(
+        &ctx,
+        &mut ceo_sess,
+        "CreateSubfolder",
+        &[PyRep::Integer(shared_fid), PyRep::String("SecretSub".into())],
+    )
+    .await
+    .unwrap()
+    .dict_get("subfolderID")
+    .and_then(|v| v.as_i64())
+    .unwrap();
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(f) = snap.bookmark_folders.get_mut(&shared_fid) {
+            f.description = "Confidential Tactical Description".into();
+        }
+        if let Some(f) = snap.bookmark_folders.get_mut(&priv_fid) {
+            f.description = "Confidential Private Description".into();
+        }
+    });
+    ctx.drain_notifications_for_char(outsider_id);
+
+    // 1. Unsubscribed outsider cannot read private or rival shared folder names/descriptions via either service
+    for target_fid in [priv_fid, shared_fid] {
+        let ag_err = call_agbm(
+            &ctx,
+            &mut outsider_sess,
+            "RemoveFromKnownFolders",
+            &[PyRep::Integer(target_fid)],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(ag_err.code, "BookmarkFolderAccessDenied");
+        assert!(!ag_err.message.contains("Secret"));
+        assert!(!ag_err.message.contains("Confidential"));
+
+        let bm_err = handle_bookmarks(
+            &ctx,
+            &mut outsider_sess,
+            "bookmark",
+            "RemoveFromKnownFolders",
+            &[PyRep::Integer(target_fid)],
+            &kw,
+        )
+        .await
+        .expect("bookmark.RemoveFromKnownFolders handled")
+        .unwrap_err();
+        assert_eq!(bm_err.code, "BookmarkFolderAccessDenied");
+        assert!(!bm_err.message.contains("Secret"));
+        assert!(!bm_err.message.contains("Confidential"));
+    }
+    // Consistent subfolder rejection across bookmark.RemoveFromKnownFolders and accessGroupBookmarkMgr
+    let ag_sub_err = call_agbm(
+        &ctx,
+        &mut ceo_sess,
+        "RemoveFromKnownFolders",
+        &[PyRep::Integer(sub_id)],
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(ag_sub_err.code, "UserError");
+    let bm_sub_err = handle_bookmarks(
+        &ctx,
+        &mut ceo_sess,
+        "bookmark",
+        "RemoveFromKnownFolders",
+        &[PyRep::Integer(sub_id)],
+        &kw,
+    )
+    .await
+    .expect("bookmark.RemoveFromKnownFolders handled")
+    .unwrap_err();
+    assert_eq!(bm_sub_err.code, "FolderNotFound");
+    assert!(
+        ctx.drain_notifications_for_char(outsider_id).is_empty(),
+        "unauthorized RemoveFromKnownFolders must not emit notifications"
+    );
+
+    // 2. Previously subscribed peer whose ACL access was revoked may still unsubscribe,
+    //    receives OnSharedBookmarksFoldersAccessLost, and does NOT receive updated folder metadata.
+    for via_bookmark_svc in [false, true] {
+        ctx.db.with_mut_snapshot(|snap| {
+            if let Some(corp) = snap.corporations.get_mut(&corp_id) {
+                corp.members.insert(peer_id);
+            }
+            if let Some(c) = snap.characters.get_mut(&peer_id) {
+                c.corporation_id = corp_id;
+            }
+        });
+        peer_sess.corporation_id = Some(corp_id);
+        call_agbm(
+            &ctx,
+            &mut peer_sess,
+            "AddToKnownFolders",
+            &[PyRep::Integer(shared_fid), PyRep::Bool(true)],
+        )
+        .await
+        .unwrap();
+        ctx.drain_notifications_for_char(peer_id);
+
+        // Revoke peer's access after subscription
+        ctx.db.with_mut_snapshot(|snap| {
+            if let Some(corp) = snap.corporations.get_mut(&corp_id) {
+                corp.members.remove(&peer_id);
+            }
+            if let Some(c) = snap.characters.get_mut(&peer_id) {
+                c.corporation_id = rival_corp_id;
+            }
+        });
+        peer_sess.corporation_id = Some(rival_corp_id);
+
+        let res = if via_bookmark_svc {
+            handle_bookmarks(
+                &ctx,
+                &mut peer_sess,
+                "bookmark",
+                "RemoveFromKnownFolders",
+                &[PyRep::Integer(shared_fid)],
+                &kw,
+            )
+            .await
+            .expect("bookmark.RemoveFromKnownFolders handled")
+            .unwrap()
+        } else {
+            call_agbm(
+                &ctx,
+                &mut peer_sess,
+                "RemoveFromKnownFolders",
+                &[PyRep::Integer(shared_fid)],
+            )
+            .await
+            .unwrap()
+        };
+        assert_eq!(
+            res,
+            PyRep::keyval([
+                ("folderID", PyRep::Integer(shared_fid)),
+                ("subscribed", PyRep::Bool(false)),
+            ])
+        );
+        assert!(
+            ctx.db
+                .with_snapshot(|s| !s.bookmark_folder_known_by.contains_key(&(shared_fid, peer_id)))
+        );
+        let peer_notifs = ctx.drain_notifications_for_char(peer_id);
+        assert!(
+            peer_notifs
+                .iter()
+                .any(|n| n.event == "OnSharedBookmarksFoldersAccessLost"),
+            "revoked subscriber must still receive access-lost cleanup"
+        );
+        assert!(
+            !peer_notifs
+                .iter()
+                .any(|n| n.event == "OnSharedBookmarksFolderUpdated"),
+            "revoked subscriber must not receive folder_name/description metadata: {peer_notifs:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn on_shared_bookmarks_folder_updated_enforces_acl_viewers_and_blocks_leaks() {
+    use crate::services::fleet_social::fleet_social_access_group_bookmarks::{
+        BOOKMARKS_ADDED, BOOKMARKS_REMOVED, BOOKMARKS_UPDATED, SUBFOLDER_ADDED,
+        SUBFOLDER_REMOVED, SUBFOLDER_UPDATED,
+    };
+    use crate::services::fleet_social::fleet_social_bookmarks::handle_bookmarks;
+    use crate::services::fleet_social::sweep_expired_bookmarks_and_notify;
+    use crate::services::station_structure::structure_upwell_ops::{
+        load_ext_state, save_ext_state, AccessGroupRecord,
+    };
+    use crate::services::structure_acl_defense_rules::{
+        ACL_ROLE_ADMIN, ACL_ROLE_EXCLUDED, ACL_ROLE_MEMBER,
+    };
+
+    let (ctx, _clock) = test_ctx_and_clock(1_700_000_000);
+    let uid_ceo = ctx.db.provision_player_account("r3_ceo", "r3-secret");
+    let uid_viewer = ctx.db.provision_player_account("r3_viewer", "r3-secret");
+    let uid_unauth = ctx.db.provision_player_account("r3_unauth", "r3-secret");
+    let uid_excl = ctx.db.provision_player_account("r3_excl", "r3-secret");
+    let uid_guest = ctx.db.provision_player_account("r3_guest", "r3-secret");
+    let uid_bystander = ctx.db.provision_player_account("r3_bystander", "r3-secret");
+
+    let ceo_id = ctx.db.create_character(uid_ceo, "R3 CEO", 1, 1, 11, 17, &ctx.sde).unwrap().character_id;
+    let viewer_id = ctx.db.create_character(uid_viewer, "R3 Viewer", 1, 1, 11, 17, &ctx.sde).unwrap().character_id;
+    let unauth_id = ctx.db.create_character(uid_unauth, "R3 Unauth", 1, 1, 11, 17, &ctx.sde).unwrap().character_id;
+    let excl_id = ctx.db.create_character(uid_excl, "R3 Excl", 1, 1, 11, 17, &ctx.sde).unwrap().character_id;
+    let guest_id = ctx.db.create_character(uid_guest, "R3 Guest", 1, 1, 11, 17, &ctx.sde).unwrap().character_id;
+    let bystander_id = ctx.db.create_character(uid_bystander, "R3 Bystander", 1, 1, 11, 17, &ctx.sde).unwrap().character_id;
+
+    let corp_a = 98_260_001_i64;
+    let corp_b = 1_000_002_i64; // NPC-corp style shared corp
+    let station_id = ctx.sde.stations.keys().next().copied().expect("station in SDE");
+    let solar_system_id = ctx.sde.stations.get(&station_id).map(|s| s.solar_system_id).unwrap_or(30_000_142);
+
+    let admin_gid = 80_901_i64;
+    let use_gid = 80_902_i64;
+    let view_gid = 80_903_i64;
+    let corp_excl_gid = 80_904_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        for cid in [ceo_id, viewer_id, unauth_id, excl_id] {
+            if let Some(c) = snap.characters.get_mut(&cid) {
+                c.corporation_id = corp_a;
+            }
+        }
+        for cid in [guest_id, bystander_id] {
+            if let Some(c) = snap.characters.get_mut(&cid) {
+                c.corporation_id = corp_b;
+            }
+        }
+        let mut corp_rec_a = eve_db::CorporationRecord::default();
+        corp_rec_a.corporation_id = corp_a;
+        corp_rec_a.ceo_id = ceo_id;
+        corp_rec_a.members.extend([ceo_id, viewer_id, unauth_id, excl_id]);
+        corp_rec_a.member_roles.insert(ceo_id, eve_db::corp_roles::ROLE_DIRECTOR);
+        snap.corporations.insert(corp_a, corp_rec_a);
+
+        let mut corp_rec_b = eve_db::CorporationRecord::default();
+        corp_rec_b.corporation_id = corp_b;
+        corp_rec_b.members.extend([guest_id, bystander_id]);
+        snap.corporations.insert(corp_b, corp_rec_b);
+
+        let mut ext = load_ext_state(snap);
+        ext.owner_groups.insert(
+            admin_gid,
+            AccessGroupRecord {
+                group_id: admin_gid,
+                creator_id: ceo_id,
+                owner_corp_id: corp_a,
+                name: "R3 Admin".into(),
+                description: String::new(),
+                members: [(ceo_id, ACL_ROLE_ADMIN)].into_iter().collect(),
+            },
+        );
+        ext.owner_groups.insert(
+            use_gid,
+            AccessGroupRecord {
+                group_id: use_gid,
+                creator_id: ceo_id,
+                owner_corp_id: corp_a,
+                name: "R3 Use".into(),
+                description: String::new(),
+                members: [(guest_id, ACL_ROLE_MEMBER)].into_iter().collect(),
+            },
+        );
+        ext.owner_groups.insert(
+            view_gid,
+            AccessGroupRecord {
+                group_id: view_gid,
+                creator_id: ceo_id,
+                owner_corp_id: corp_a,
+                name: "R3 View".into(),
+                description: String::new(),
+                members: [
+                    (viewer_id, ACL_ROLE_MEMBER),
+                    (excl_id, ACL_ROLE_EXCLUDED),
+                ]
+                .into_iter()
+                .collect(),
+            },
+        );
+        ext.owner_groups.insert(
+            corp_excl_gid,
+            AccessGroupRecord {
+                group_id: corp_excl_gid,
+                creator_id: ceo_id,
+                owner_corp_id: corp_a,
+                name: "R3 Corp With Excluded".into(),
+                description: String::new(),
+                members: [
+                    (corp_a, ACL_ROLE_MEMBER),
+                    (excl_id, ACL_ROLE_EXCLUDED),
+                ]
+                .into_iter()
+                .collect(),
+            },
+        );
+        save_ext_state(snap, &ext);
+    });
+
+    let now = ctx.now_unix();
+    let all_pilots = [
+        (uid_ceo, ceo_id, 60_001),
+        (uid_viewer, viewer_id, 60_002),
+        (uid_unauth, unauth_id, 60_003),
+        (uid_excl, excl_id, 60_004),
+        (uid_guest, guest_id, 60_005),
+        (uid_bystander, bystander_id, 60_006),
+    ];
+    for (uid, cid, lock_id) in all_pilots {
+        ctx.db.acquire_online_lock(uid, lock_id, Some(cid), false, now).expect("online lock");
+        ctx.drain_notifications_for_char(cid);
+    }
+
+    let make_sess = |uid, cid, corp, role| {
+        let mut s = make_session(cid, corp, role);
+        s.user_id = Some(uid);
+        s.solar_system_id = Some(solar_system_id);
+        s.station_id = Some(station_id);
+        s
+    };
+    let mut ceo_sess = make_sess(uid_ceo, ceo_id, corp_a, eve_db::corp_roles::ROLE_DIRECTOR);
+    let mut viewer_sess = make_sess(uid_viewer, viewer_id, corp_a, 0);
+    let mut guest_sess = make_sess(uid_guest, guest_id, corp_b, 0);
+
+    let drain_folder_updates = |cid: i64| -> Vec<String> {
+        ctx.drain_notifications_for_char(cid)
+            .into_iter()
+            .filter(|n| n.event == "OnSharedBookmarksFolderUpdated")
+            .map(|n| match n.args.first() {
+                Some(PyRep::List(updates)) => updates
+                    .iter()
+                    .filter_map(|u| match u {
+                        PyRep::Tuple(parts) => parts.get(1).and_then(|t| t.as_str()).map(str::to_string),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join(","),
+                _ => String::new(),
+            })
+            .collect()
+    };
+    let assert_deliveries = |op: &str, expected_type: &str, allowed: &[i64], blocked: &[i64]| {
+        for &cid in allowed {
+            let evs = drain_folder_updates(cid);
+            assert!(
+                evs.iter().any(|e| e == expected_type),
+                "{op}: expected {expected_type} for authorized viewer {cid}, got {evs:?}"
+            );
+        }
+        for &cid in blocked {
+            let evs = drain_folder_updates(cid);
+            assert!(
+                evs.is_empty(),
+                "{op}: unauthorized/excluded character {cid} must receive 0 updates, got {evs:?}"
+            );
+        }
+    };
+
+    let blocked_all = [unauth_id, excl_id, bystander_id];
+    let allowed_all = [ceo_id, viewer_id, guest_id];
+
+    // (a) ACL-group folder via accessGroupBookmarkMgr operations
+    let f_rep = call_agbm(
+        &ctx,
+        &mut ceo_sess,
+        "AddFolder",
+        &[
+            PyRep::Bool(false),
+            PyRep::String("SecretACL".into()),
+            PyRep::String("Classified".into()),
+            PyRep::Integer(admin_gid),
+            PyRep::Integer(admin_gid),
+            PyRep::Integer(use_gid),
+            PyRep::Integer(view_gid),
+        ],
+    )
+    .await
+    .unwrap();
+    let fid = f_rep.dict_get("folderID").and_then(|v| v.as_i64()).unwrap();
+    assert_deliveries("AddFolder", FOLDER_UPDATED, &allowed_all, &blocked_all);
+
+    call_agbm(
+        &ctx,
+        &mut ceo_sess,
+        "UpdateFolder",
+        &[PyRep::Integer(fid), PyRep::String("SecretACL2".into()), PyRep::String("Classified2".into())],
+    )
+    .await
+    .unwrap();
+    assert_deliveries("UpdateFolder", FOLDER_UPDATED, &allowed_all, &blocked_all);
+
+    let sub_rep = call_agbm(
+        &ctx,
+        &mut ceo_sess,
+        "CreateSubfolder",
+        &[PyRep::Integer(fid), PyRep::String("SubSecret".into())],
+    )
+    .await
+    .unwrap();
+    let sub_id = sub_rep.dict_get("subfolderID").and_then(|v| v.as_i64()).unwrap();
+    assert_deliveries("CreateSubfolder", SUBFOLDER_ADDED, &allowed_all, &blocked_all);
+
+    call_agbm(
+        &ctx,
+        &mut ceo_sess,
+        "UpdateSubfolder",
+        &[PyRep::Integer(fid), PyRep::Integer(sub_id), PyRep::String("SubSecret2".into())],
+    )
+    .await
+    .unwrap();
+    assert_deliveries("UpdateSubfolder", SUBFOLDER_UPDATED, &allowed_all, &blocked_all);
+
+    let bm1_rep = call_agbm(
+        &ctx,
+        &mut ceo_sess,
+        "BookmarkStaticLocation",
+        &[
+            PyRep::String("SecretBM".into()),
+            PyRep::Integer(station_id),
+            PyRep::String("secret memo".into()),
+            PyRep::Integer(fid),
+            PyRep::Integer(sub_id),
+            PyRep::Integer(0),
+        ],
+    )
+    .await
+    .unwrap();
+    let bm1_id = match bm1_rep {
+        PyRep::Tuple(items) => items[0].as_i64().unwrap(),
+        other => panic!("expected 8-tuple, got {other:?}"),
+    };
+    assert_deliveries("BookmarkStaticLocation(ceo)", BOOKMARKS_ADDED, &allowed_all, &blocked_all);
+
+    // (b) Cross-corp / NPC-corp guest editor adds, updates, deletes bookmark -> NO leak to corp_b bystander
+    let bm_guest_rep = call_agbm(
+        &ctx,
+        &mut guest_sess,
+        "BookmarkStaticLocation",
+        &[
+            PyRep::String("GuestBM".into()),
+            PyRep::Integer(station_id),
+            PyRep::String("guest memo".into()),
+            PyRep::Integer(fid),
+            PyRep::None,
+            PyRep::Integer(0),
+        ],
+    )
+    .await
+    .unwrap();
+    let bm_guest_id = match bm_guest_rep {
+        PyRep::Tuple(items) => items[0].as_i64().unwrap(),
+        other => panic!("expected 8-tuple, got {other:?}"),
+    };
+    assert_deliveries("BookmarkStaticLocation(guest)", BOOKMARKS_ADDED, &allowed_all, &blocked_all);
+
+    call_agbm(
+        &ctx,
+        &mut guest_sess,
+        "UpdateBookmark",
+        &[
+            PyRep::Integer(bm_guest_id),
+            PyRep::String("GuestBM2".into()),
+            PyRep::String("guest memo2".into()),
+            PyRep::Integer(fid),
+            PyRep::Integer(0),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_deliveries("UpdateBookmark(guest)", BOOKMARKS_UPDATED, &allowed_all, &blocked_all);
+
+    call_agbm(
+        &ctx,
+        &mut guest_sess,
+        "DeleteBookmarks",
+        &[PyRep::List(vec![PyRep::Integer(bm_guest_id)]), PyRep::Integer(fid)],
+    )
+    .await
+    .unwrap();
+    assert_deliveries("DeleteBookmarks(guest)", BOOKMARKS_REMOVED, &allowed_all, &blocked_all);
+
+    // Legacy bookmark service routes on ACL folder must enforce the same ACL viewer set
+    let kw = HashMap::new();
+    let leg_rep = handle_bookmarks(
+        &ctx,
+        &mut ceo_sess,
+        "bookmark",
+        "BookmarkLocation",
+        &[
+            PyRep::String("LegacyBM".into()),
+            PyRep::Integer(station_id),
+            PyRep::String("legacy memo".into()),
+            PyRep::Integer(fid),
+        ],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let bm_leg_id = leg_rep.dict_get("bookmarkID").and_then(|v| v.as_i64()).unwrap();
+    assert_deliveries("bookmark.BookmarkLocation", BOOKMARKS_ADDED, &allowed_all, &blocked_all);
+
+    handle_bookmarks(
+        &ctx,
+        &mut ceo_sess,
+        "bookmark",
+        "UpdateBookmark",
+        &[
+            PyRep::Integer(bm_leg_id),
+            PyRep::String("LegacyBM2".into()),
+            PyRep::String("legacy memo2".into()),
+            PyRep::Integer(fid),
+            PyRep::Integer(0),
+        ],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_deliveries("bookmark.UpdateBookmark", BOOKMARKS_UPDATED, &allowed_all, &blocked_all);
+
+    handle_bookmarks(
+        &ctx,
+        &mut ceo_sess,
+        "bookmark",
+        "DeleteBookmarks",
+        &[PyRep::List(vec![PyRep::Integer(bm_leg_id)])],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_deliveries("bookmark.DeleteBookmarks", BOOKMARKS_REMOVED, &allowed_all, &blocked_all);
+
+    // Expiry sweep (caller = None) via fleet_social::sweep_expired_bookmarks_and_notify respects ACL viewers
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.bookmark_expiries.insert(bm1_id, now - 10);
+    });
+    let swept = sweep_expired_bookmarks_and_notify(&ctx, now);
+    assert!(swept.contains(&bm1_id));
+    assert_deliveries("sweep_expired_bookmarks_and_notify", BOOKMARKS_REMOVED, &allowed_all, &blocked_all);
+
+    call_agbm(&ctx, &mut ceo_sess, "DeleteSubfolder", &[PyRep::Integer(fid), PyRep::Integer(sub_id)]).await.unwrap();
+    assert_deliveries("DeleteSubfolder", SUBFOLDER_REMOVED, &allowed_all, &blocked_all);
+
+    // Excluded corp-mate blocked even when corp_a is a group member
+    let f_excl_rep = call_agbm(
+        &ctx,
+        &mut ceo_sess,
+        "AddFolder",
+        &[
+            PyRep::Bool(false),
+            PyRep::String("CorpAclExcl".into()),
+            PyRep::String(String::new()),
+            PyRep::Integer(admin_gid),
+            PyRep::Integer(admin_gid),
+            PyRep::Integer(use_gid),
+            PyRep::Integer(corp_excl_gid),
+        ],
+    )
+    .await
+    .unwrap();
+    let _f_excl_id = f_excl_rep.dict_get("folderID").and_then(|v| v.as_i64()).unwrap();
+    assert_deliveries(
+        "AddFolder(corp_excl)",
+        FOLDER_UPDATED,
+        &[ceo_id, viewer_id, unauth_id, guest_id],
+        &[excl_id, bystander_id],
+    );
+
+    // (c) AddToKnownFolders / UpdateKnownFolderState / bookmark.AddToKnownFolders deliver ONLY to caller
+    call_agbm(&ctx, &mut viewer_sess, "AddToKnownFolders", &[PyRep::Integer(fid), PyRep::Bool(true)])
+        .await
+        .unwrap();
+    assert_deliveries(
+        "AddToKnownFolders(viewer)",
+        FOLDER_UPDATED,
+        &[viewer_id],
+        &[ceo_id, unauth_id, excl_id, guest_id, bystander_id],
+    );
+
+    call_agbm(&ctx, &mut viewer_sess, "UpdateKnownFolderState", &[PyRep::Integer(fid), PyRep::Bool(false)])
+        .await
+        .unwrap();
+    assert_deliveries(
+        "UpdateKnownFolderState(viewer)",
+        FOLDER_UPDATED,
+        &[viewer_id],
+        &[ceo_id, unauth_id, excl_id, guest_id, bystander_id],
+    );
+
+    handle_bookmarks(
+        &ctx,
+        &mut viewer_sess,
+        "bookmark",
+        "AddToKnownFolders",
+        &[PyRep::Integer(fid), PyRep::Bool(true)],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_deliveries(
+        "bookmark.AddToKnownFolders(viewer)",
+        FOLDER_UPDATED,
+        &[viewer_id],
+        &[ceo_id, unauth_id, excl_id, guest_id, bystander_id],
+    );
+}
+
+#[tokio::test]
+async fn subfolder_targeted_bookmark_notifications_normalize_root_folder_id_and_enforce_acl() {
+    use crate::services::fleet_social::fleet_social_access_group_bookmarks::{
+        BOOKMARKS_ADDED, BOOKMARKS_REMOVED, BOOKMARKS_UPDATED,
+    };
+    use crate::services::fleet_social::fleet_social_bookmarks::handle_bookmarks;
+    use crate::services::fleet_social::sweep_expired_bookmarks_and_notify;
+    use crate::services::station_structure::structure_upwell_ops::{
+        load_ext_state, save_ext_state, AccessGroupRecord,
+    };
+    use crate::services::structure_acl_defense_rules::{
+        ACL_ROLE_ADMIN, ACL_ROLE_EXCLUDED, ACL_ROLE_MEMBER,
+    };
+
+    let (ctx, _clock) = test_ctx_and_clock(1_700_000_000);
+    let uid_ceo = ctx.db.provision_player_account("bf03_ceo", "bf03-secret");
+    let uid_viewer = ctx.db.provision_player_account("bf03_viewer", "bf03-secret");
+    let uid_unauth = ctx.db.provision_player_account("bf03_unauth", "bf03-secret");
+    let uid_excl = ctx.db.provision_player_account("bf03_excl", "bf03-secret");
+
+    let ceo_id = ctx.db.create_character(uid_ceo, "BF03 CEO", 1, 1, 11, 17, &ctx.sde).unwrap().character_id;
+    let viewer_id = ctx.db.create_character(uid_viewer, "BF03 Viewer", 1, 1, 11, 17, &ctx.sde).unwrap().character_id;
+    let unauth_id = ctx.db.create_character(uid_unauth, "BF03 Unauth", 1, 1, 11, 17, &ctx.sde).unwrap().character_id;
+    let excl_id = ctx.db.create_character(uid_excl, "BF03 Excl", 1, 1, 11, 17, &ctx.sde).unwrap().character_id;
+
+    let corp_a = 98_270_001_i64;
+    let station_id = ctx.sde.stations.keys().next().copied().expect("station in SDE");
+    let solar_system_id = ctx.sde.stations.get(&station_id).map(|s| s.solar_system_id).unwrap_or(30_000_142);
+
+    let admin_gid = 81_901_i64;
+    let view_gid = 81_902_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        for cid in [ceo_id, viewer_id, unauth_id, excl_id] {
+            if let Some(c) = snap.characters.get_mut(&cid) {
+                c.corporation_id = corp_a;
+            }
+        }
+        let mut corp = eve_db::CorporationRecord::default();
+        corp.corporation_id = corp_a;
+        corp.ceo_id = ceo_id;
+        corp.members.extend([ceo_id, viewer_id, unauth_id, excl_id]);
+        corp.member_roles.insert(ceo_id, eve_db::corp_roles::ROLE_DIRECTOR);
+        snap.corporations.insert(corp_a, corp);
+
+        let mut ext = load_ext_state(snap);
+        ext.owner_groups.insert(
+            admin_gid,
+            AccessGroupRecord {
+                group_id: admin_gid,
+                creator_id: ceo_id,
+                owner_corp_id: corp_a,
+                name: "BF03 Admin".into(),
+                description: String::new(),
+                members: [(ceo_id, ACL_ROLE_ADMIN)].into_iter().collect(),
+            },
+        );
+        ext.owner_groups.insert(
+            view_gid,
+            AccessGroupRecord {
+                group_id: view_gid,
+                creator_id: ceo_id,
+                owner_corp_id: corp_a,
+                name: "BF03 View".into(),
+                description: String::new(),
+                members: [
+                    (viewer_id, ACL_ROLE_MEMBER),
+                    (excl_id, ACL_ROLE_EXCLUDED),
+                ]
+                .into_iter()
+                .collect(),
+            },
+        );
+        save_ext_state(snap, &ext);
+    });
+
+    let now = ctx.now_unix();
+    for (uid, cid, lock_id) in [
+        (uid_ceo, ceo_id, 61_001),
+        (uid_viewer, viewer_id, 61_002),
+        (uid_unauth, unauth_id, 61_003),
+        (uid_excl, excl_id, 61_004),
+    ] {
+        ctx.db.acquire_online_lock(uid, lock_id, Some(cid), false, now).expect("online lock");
+        ctx.drain_notifications_for_char(cid);
+    }
+
+    let mut ceo_sess = make_session(ceo_id, corp_a, eve_db::corp_roles::ROLE_DIRECTOR);
+    ceo_sess.user_id = Some(uid_ceo);
+    ceo_sess.solar_system_id = Some(solar_system_id);
+    ceo_sess.station_id = Some(station_id);
+
+    let f_rep = call_agbm(
+        &ctx,
+        &mut ceo_sess,
+        "AddFolder",
+        &[
+            PyRep::Bool(false),
+            PyRep::String("RootBF03".into()),
+            PyRep::String("Root Desc".into()),
+            PyRep::Integer(admin_gid),
+            PyRep::Integer(admin_gid),
+            PyRep::Integer(admin_gid),
+            PyRep::Integer(view_gid),
+        ],
+    )
+    .await
+    .unwrap();
+    let root_fid = f_rep.dict_get("folderID").and_then(|v| v.as_i64()).unwrap();
+
+    let sub_rep = call_agbm(
+        &ctx,
+        &mut ceo_sess,
+        "CreateSubfolder",
+        &[PyRep::Integer(root_fid), PyRep::String("SubBF03".into())],
+    )
+    .await
+    .unwrap();
+    let sub_id = sub_rep.dict_get("subfolderID").and_then(|v| v.as_i64()).unwrap();
+    for cid in [ceo_id, viewer_id, unauth_id, excl_id] {
+        ctx.drain_notifications_for_char(cid);
+    }
+
+    let extract_updates = |cid: i64| -> Vec<(i64, String, PyRep)> {
+        ctx.drain_notifications_for_char(cid)
+            .into_iter()
+            .filter(|n| n.event == "OnSharedBookmarksFolderUpdated")
+            .flat_map(|n| match n.args.into_iter().next() {
+                Some(PyRep::List(entries)) => entries
+                    .into_iter()
+                    .filter_map(|e| match e {
+                        PyRep::Tuple(mut parts) if parts.len() == 3 => {
+                            let target_fid = match parts.remove(0) {
+                                PyRep::Tuple(t) => t.first().and_then(|v| v.as_i64()).unwrap_or(-1),
+                                _ => -1,
+                            };
+                            let tag = parts.remove(0).as_str().unwrap_or_default().to_string();
+                            let payload = parts.remove(0);
+                            Some((target_fid, tag, payload))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect()
+    };
+
+    let assert_bm_payload_root = |op: &str, expected_tag: &str, expected_bm_id: i64| {
+        for cid in [unauth_id, excl_id] {
+            let blocked = extract_updates(cid);
+            assert!(blocked.is_empty(), "{op}: unauthorized char {cid} leaked {blocked:?}");
+        }
+        for cid in [ceo_id, viewer_id] {
+            let ups = extract_updates(cid);
+            assert_eq!(ups.len(), 1, "{op}: expected 1 update for {cid}, got {ups:?}");
+            let (target_fid, tag, payload) = &ups[0];
+            assert_eq!(*target_fid, root_fid, "{op}: outer folder key must be root_fid {root_fid}, got {target_fid}");
+            assert_eq!(tag, expected_tag, "{op}: tag mismatch");
+            let PyRep::List(bms) = payload else {
+                panic!("{op}: expected bookmark list, got {payload:?}");
+            };
+            assert_eq!(bms.len(), 1);
+            let kv = &bms[0];
+            assert_eq!(kv.dict_get("bookmarkID").and_then(|v| v.as_i64()), Some(expected_bm_id));
+            assert_eq!(kv.dict_get("folderID").and_then(|v| v.as_i64()), Some(root_fid));
+            assert_eq!(kv.dict_get("subfolderID").and_then(|v| v.as_i64()), Some(sub_id));
+        }
+    };
+
+    // 1. Subfolder-targeted accessGroupBookmarkMgr.BookmarkStaticLocation (bm.folder_id == Some(sub_id))
+    let bm1_rep = call_agbm(
+        &ctx,
+        &mut ceo_sess,
+        "BookmarkStaticLocation",
+        &[
+            PyRep::String("SubStatic".into()),
+            PyRep::Integer(station_id),
+            PyRep::String("sub static memo".into()),
+            PyRep::Integer(sub_id),
+            PyRep::None,
+            PyRep::Integer(0),
+        ],
+    )
+    .await
+    .unwrap();
+    let bm1_id = match bm1_rep {
+        PyRep::Tuple(items) => items[0].as_i64().unwrap(),
+        other => panic!("expected 8-tuple, got {other:?}"),
+    };
+    ctx.db.with_snapshot(|s| assert_eq!(s.bookmarks.get(&bm1_id).unwrap().folder_id, Some(sub_id)));
+    assert_bm_payload_root("agbm.BookmarkStaticLocation(sub_id)", BOOKMARKS_ADDED, bm1_id);
+
+    // 2. Subfolder-targeted bookmark.BookmarkLocation (bm.folder_id == Some(sub_id))
+    let kw = HashMap::new();
+    let bm2_rep = handle_bookmarks(
+        &ctx,
+        &mut ceo_sess,
+        "bookmark",
+        "BookmarkLocation",
+        &[
+            PyRep::String("SubLegacy".into()),
+            PyRep::Integer(station_id),
+            PyRep::String("sub legacy memo".into()),
+            PyRep::Integer(sub_id),
+        ],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let bm2_id = bm2_rep.dict_get("bookmarkID").and_then(|v| v.as_i64()).unwrap();
+    ctx.db.with_snapshot(|s| assert_eq!(s.bookmarks.get(&bm2_id).unwrap().folder_id, Some(sub_id)));
+    assert_bm_payload_root("bookmark.BookmarkLocation(sub_id)", BOOKMARKS_ADDED, bm2_id);
+
+    // 3. Subfolder-targeted UpdateBookmark via both services
+    call_agbm(
+        &ctx,
+        &mut ceo_sess,
+        "UpdateBookmark",
+        &[
+            PyRep::Integer(bm1_id),
+            PyRep::String("SubStatic2".into()),
+            PyRep::String("sub static memo2".into()),
+            PyRep::Integer(sub_id),
+            PyRep::Integer(0),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_bm_payload_root("agbm.UpdateBookmark(sub_id)", BOOKMARKS_UPDATED, bm1_id);
+
+    handle_bookmarks(
+        &ctx,
+        &mut ceo_sess,
+        "bookmark",
+        "UpdateBookmark",
+        &[
+            PyRep::Integer(bm2_id),
+            PyRep::String("SubLegacy2".into()),
+            PyRep::String("sub legacy memo2".into()),
+            PyRep::Integer(sub_id),
+            PyRep::Integer(0),
+        ],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_bm_payload_root("bookmark.UpdateBookmark(sub_id)", BOOKMARKS_UPDATED, bm2_id);
+
+    // 4. Coalesced DeleteBookmarks across root_fid + sub_id in both services
+    let bm_root1_rep = call_agbm(
+        &ctx,
+        &mut ceo_sess,
+        "BookmarkStaticLocation",
+        &[
+            PyRep::String("RootBM1".into()),
+            PyRep::Integer(station_id),
+            PyRep::String(String::new()),
+            PyRep::Integer(root_fid),
+            PyRep::None,
+            PyRep::Integer(0),
+        ],
+    )
+    .await
+    .unwrap();
+    let bm_root1 = match bm_root1_rep {
+        PyRep::Tuple(items) => items[0].as_i64().unwrap(),
+        other => panic!("expected 8-tuple, got {other:?}"),
+    };
+    let bm_root2_rep = call_agbm(
+        &ctx,
+        &mut ceo_sess,
+        "BookmarkStaticLocation",
+        &[
+            PyRep::String("RootBM2".into()),
+            PyRep::Integer(station_id),
+            PyRep::String(String::new()),
+            PyRep::Integer(root_fid),
+            PyRep::None,
+            PyRep::Integer(0),
+        ],
+    )
+    .await
+    .unwrap();
+    let bm_root2 = match bm_root2_rep {
+        PyRep::Tuple(items) => items[0].as_i64().unwrap(),
+        other => panic!("expected 8-tuple, got {other:?}"),
+    };
+    for cid in [ceo_id, viewer_id, unauth_id, excl_id] {
+        ctx.drain_notifications_for_char(cid);
+    }
+
+    let assert_coalesced_removed = |op: &str, expected_ids: &[i64]| {
+        for cid in [unauth_id, excl_id] {
+            let blocked = extract_updates(cid);
+            assert!(blocked.is_empty(), "{op}: unauthorized char {cid} leaked {blocked:?}");
+        }
+        for cid in [ceo_id, viewer_id] {
+            let ups = extract_updates(cid);
+            assert_eq!(ups.len(), 1, "{op}: expected 1 coalesced update for {cid}, got {ups:?}");
+            let (target_fid, tag, payload) = &ups[0];
+            assert_eq!(*target_fid, root_fid, "{op}: coalesced removal must use root_fid");
+            assert_eq!(tag, BOOKMARKS_REMOVED);
+            let PyRep::List(ids_rep) = payload else {
+                panic!("{op}: expected removed id list, got {payload:?}");
+            };
+            let mut got: Vec<i64> = ids_rep.iter().filter_map(|v| v.as_i64()).collect();
+            got.sort_unstable();
+            let mut want = expected_ids.to_vec();
+            want.sort_unstable();
+            assert_eq!(got, want, "{op}: removed bookmark IDs mismatch");
+        }
+    };
+
+    call_agbm(
+        &ctx,
+        &mut ceo_sess,
+        "DeleteBookmarks",
+        &[PyRep::List(vec![PyRep::Integer(bm1_id), PyRep::Integer(bm_root1)])],
+    )
+    .await
+    .unwrap();
+    assert_coalesced_removed("agbm.DeleteBookmarks(mixed root+sub)", &[bm1_id, bm_root1]);
+
+    handle_bookmarks(
+        &ctx,
+        &mut ceo_sess,
+        "bookmark",
+        "DeleteBookmarks",
+        &[PyRep::List(vec![PyRep::Integer(bm2_id), PyRep::Integer(bm_root2)])],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_coalesced_removed("bookmark.DeleteBookmarks(mixed root+sub)", &[bm2_id, bm_root2]);
+
+    // 5. Coalesced sweep_expired_bookmarks_and_notify across root_fid + sub_id
+    let bm_exp_sub_rep = call_agbm(
+        &ctx,
+        &mut ceo_sess,
+        "BookmarkStaticLocation",
+        &[
+            PyRep::String("ExpSub".into()),
+            PyRep::Integer(station_id),
+            PyRep::String(String::new()),
+            PyRep::Integer(sub_id),
+            PyRep::None,
+            PyRep::Integer(0),
+        ],
+    )
+    .await
+    .unwrap();
+    let bm_exp_sub = match bm_exp_sub_rep {
+        PyRep::Tuple(items) => items[0].as_i64().unwrap(),
+        other => panic!("expected 8-tuple, got {other:?}"),
+    };
+    let bm_exp_root_rep = call_agbm(
+        &ctx,
+        &mut ceo_sess,
+        "BookmarkStaticLocation",
+        &[
+            PyRep::String("ExpRoot".into()),
+            PyRep::Integer(station_id),
+            PyRep::String(String::new()),
+            PyRep::Integer(root_fid),
+            PyRep::None,
+            PyRep::Integer(0),
+        ],
+    )
+    .await
+    .unwrap();
+    let bm_exp_root = match bm_exp_root_rep {
+        PyRep::Tuple(items) => items[0].as_i64().unwrap(),
+        other => panic!("expected 8-tuple, got {other:?}"),
+    };
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.bookmark_expiries.insert(bm_exp_sub, now - 10);
+        snap.bookmark_expiries.insert(bm_exp_root, now - 10);
+    });
+    for cid in [ceo_id, viewer_id, unauth_id, excl_id] {
+        ctx.drain_notifications_for_char(cid);
+    }
+
+    let swept = sweep_expired_bookmarks_and_notify(&ctx, now);
+    assert!(swept.contains(&bm_exp_sub) && swept.contains(&bm_exp_root));
+    assert_coalesced_removed("sweep_expired_bookmarks_and_notify(mixed root+sub)", &[bm_exp_sub, bm_exp_root]);
+}
+
+#[tokio::test]
+async fn bookmark_update_bookmark_syncs_subfolder_id_across_folder_and_subfolder_moves() {
+    use crate::services::fleet_social::fleet_social_access_group_bookmarks::BOOKMARKS_UPDATED;
+    use crate::services::fleet_social::fleet_social_bookmarks::handle_bookmarks;
+    use crate::services::station_structure::structure_upwell_ops::{
+        load_ext_state, save_ext_state, AccessGroupRecord,
+    };
+    use crate::services::structure_acl_defense_rules::{ACL_ROLE_ADMIN, ACL_ROLE_MEMBER};
+
+    let (ctx, _clock) = test_ctx_and_clock(1_700_000_000);
+    let uid_ceo = ctx.db.provision_player_account("bf02_ceo", "bf02-secret");
+    let uid_viewer = ctx.db.provision_player_account("bf02_viewer", "bf02-secret");
+    let uid_unauth = ctx.db.provision_player_account("bf02_unauth", "bf02-secret");
+
+    let ceo_id = ctx.db.create_character(uid_ceo, "BF02 CEO", 1, 1, 11, 17, &ctx.sde).unwrap().character_id;
+    let viewer_id = ctx.db.create_character(uid_viewer, "BF02 Viewer", 1, 1, 11, 17, &ctx.sde).unwrap().character_id;
+    let unauth_id = ctx.db.create_character(uid_unauth, "BF02 Unauth", 1, 1, 11, 17, &ctx.sde).unwrap().character_id;
+
+    let corp_a = 98_280_001_i64;
+    let station_id = ctx.sde.stations.keys().next().copied().expect("station in SDE");
+    let solar_system_id = ctx.sde.stations.get(&station_id).map(|s| s.solar_system_id).unwrap_or(30_000_142);
+
+    let admin_gid = 82_901_i64;
+    let view_gid = 82_902_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        for cid in [ceo_id, viewer_id, unauth_id] {
+            if let Some(c) = snap.characters.get_mut(&cid) {
+                c.corporation_id = corp_a;
+            }
+        }
+        let mut corp = eve_db::CorporationRecord::default();
+        corp.corporation_id = corp_a;
+        corp.ceo_id = ceo_id;
+        corp.members.extend([ceo_id, viewer_id, unauth_id]);
+        corp.member_roles.insert(ceo_id, eve_db::corp_roles::ROLE_DIRECTOR);
+        snap.corporations.insert(corp_a, corp);
+
+        let mut ext = load_ext_state(snap);
+        ext.owner_groups.insert(
+            admin_gid,
+            AccessGroupRecord {
+                group_id: admin_gid,
+                creator_id: ceo_id,
+                owner_corp_id: corp_a,
+                name: "BF02 Admin".into(),
+                description: String::new(),
+                members: [(ceo_id, ACL_ROLE_ADMIN)].into_iter().collect(),
+            },
+        );
+        ext.owner_groups.insert(
+            view_gid,
+            AccessGroupRecord {
+                group_id: view_gid,
+                creator_id: ceo_id,
+                owner_corp_id: corp_a,
+                name: "BF02 View".into(),
+                description: String::new(),
+                members: [(viewer_id, ACL_ROLE_MEMBER)].into_iter().collect(),
+            },
+        );
+        save_ext_state(snap, &ext);
+    });
+
+    let now = ctx.now_unix();
+    for (uid, cid, lock_id) in [
+        (uid_ceo, ceo_id, 62_001),
+        (uid_viewer, viewer_id, 62_002),
+        (uid_unauth, unauth_id, 62_003),
+    ] {
+        ctx.db.acquire_online_lock(uid, lock_id, Some(cid), false, now).expect("online lock");
+        ctx.drain_notifications_for_char(cid);
+    }
+
+    let mut ceo_sess = make_session(ceo_id, corp_a, eve_db::corp_roles::ROLE_DIRECTOR);
+    ceo_sess.user_id = Some(uid_ceo);
+    ceo_sess.solar_system_id = Some(solar_system_id);
+    ceo_sess.station_id = Some(station_id);
+
+    let f1 = call_agbm(
+        &ctx,
+        &mut ceo_sess,
+        "AddFolder",
+        &[
+            PyRep::Bool(false),
+            PyRep::String("BF02_F1".into()),
+            PyRep::String(String::new()),
+            PyRep::Integer(admin_gid),
+            PyRep::Integer(admin_gid),
+            PyRep::Integer(admin_gid),
+            PyRep::Integer(view_gid),
+        ],
+    )
+    .await
+    .unwrap()
+    .dict_get("folderID")
+    .and_then(|v| v.as_i64())
+    .unwrap();
+    let sf1 = call_agbm(&ctx, &mut ceo_sess, "CreateSubfolder", &[PyRep::Integer(f1), PyRep::String("SF1".into())])
+        .await
+        .unwrap()
+        .dict_get("subfolderID")
+        .and_then(|v| v.as_i64())
+        .unwrap();
+
+    let f2 = call_agbm(
+        &ctx,
+        &mut ceo_sess,
+        "AddFolder",
+        &[
+            PyRep::Bool(false),
+            PyRep::String("BF02_F2".into()),
+            PyRep::String(String::new()),
+            PyRep::Integer(admin_gid),
+            PyRep::Integer(admin_gid),
+            PyRep::Integer(admin_gid),
+            PyRep::Integer(view_gid),
+        ],
+    )
+    .await
+    .unwrap()
+    .dict_get("folderID")
+    .and_then(|v| v.as_i64())
+    .unwrap();
+    let sf2 = call_agbm(&ctx, &mut ceo_sess, "CreateSubfolder", &[PyRep::Integer(f2), PyRep::String("SF2".into())])
+        .await
+        .unwrap()
+        .dict_get("subfolderID")
+        .and_then(|v| v.as_i64())
+        .unwrap();
+
+    let bm_rep = call_agbm(
+        &ctx,
+        &mut ceo_sess,
+        "BookmarkStaticLocation",
+        &[
+            PyRep::String("InitialSF1".into()),
+            PyRep::Integer(station_id),
+            PyRep::String("memo".into()),
+            PyRep::Integer(f1),
+            PyRep::Integer(sf1),
+            PyRep::Integer(0),
+        ],
+    )
+    .await
+    .unwrap();
+    let bm_id = match bm_rep {
+        PyRep::Tuple(items) => items[0].as_i64().unwrap(),
+        other => panic!("expected 8-tuple, got {other:?}"),
+    };
+    ctx.db.with_snapshot(|s| assert_eq!(s.bookmark_subfolders.get(&bm_id), Some(&sf1)));
+    for cid in [ceo_id, viewer_id, unauth_id] {
+        ctx.drain_notifications_for_char(cid);
+    }
+
+    let assert_updated = |op: &str, expected_root: i64, expected_sf: Option<i64>| {
+        assert!(
+            ctx.drain_notifications_for_char(unauth_id)
+                .into_iter()
+                .all(|n| n.event != "OnSharedBookmarksFolderUpdated"),
+            "{op}: unauthorized char leaked"
+        );
+        for cid in [ceo_id, viewer_id] {
+            let ups: Vec<(i64, String, PyRep)> = ctx
+                .drain_notifications_for_char(cid)
+                .into_iter()
+                .filter(|n| n.event == "OnSharedBookmarksFolderUpdated")
+                .flat_map(|n| match n.args.into_iter().next() {
+                    Some(PyRep::List(entries)) => entries
+                        .into_iter()
+                        .filter_map(|e| match e {
+                            PyRep::Tuple(mut parts) if parts.len() == 3 => {
+                                let fid = match parts.remove(0) {
+                                    PyRep::Tuple(t) => t.first().and_then(|v| v.as_i64()).unwrap_or(-1),
+                                    _ => -1,
+                                };
+                                let tag = parts.remove(0).as_str().unwrap_or_default().to_string();
+                                Some((fid, tag, parts.remove(0)))
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>(),
+                    _ => Vec::new(),
+                })
+                .collect();
+            assert_eq!(ups.len(), 1, "{op}: expected 1 update for {cid}, got {ups:?}");
+            assert_eq!(ups[0].0, expected_root, "{op}: wrong outer root folderID");
+            assert_eq!(ups[0].1, BOOKMARKS_UPDATED, "{op}: wrong tag");
+            let PyRep::List(bms) = &ups[0].2 else {
+                panic!("{op}: expected bookmark list");
+            };
+            assert_eq!(bms.len(), 1);
+            assert_eq!(bms[0].dict_get("folderID").and_then(|v| v.as_i64()), Some(expected_root));
+            assert_eq!(bms[0].dict_get("subfolderID").and_then(|v| v.as_i64()), expected_sf);
+        }
+    };
+
+    let kw = HashMap::new();
+
+    // 1. Move F1/SF1 -> shared root F2 via bookmark.UpdateBookmark: clears stale SF1
+    handle_bookmarks(
+        &ctx,
+        &mut ceo_sess,
+        "bookmark",
+        "UpdateBookmark",
+        &[
+            PyRep::Integer(bm_id),
+            PyRep::String("MovedF2".into()),
+            PyRep::String("to f2".into()),
+            PyRep::Integer(f2),
+            PyRep::Integer(0),
+        ],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    ctx.db.with_snapshot(|s| {
+        assert_eq!(s.bookmarks.get(&bm_id).unwrap().folder_id, Some(f2));
+        assert_eq!(s.bookmark_subfolders.get(&bm_id), None);
+    });
+    assert_updated("bookmark.UpdateBookmark(F1/SF1 -> F2)", f2, None);
+
+    // 2. Move back to F1/SF1 so bookmark_subfolders[bm_id] == SF1 again
+    handle_bookmarks(
+        &ctx,
+        &mut ceo_sess,
+        "bookmark",
+        "UpdateBookmark",
+        &[
+            PyRep::Integer(bm_id),
+            PyRep::String("BackSF1".into()),
+            PyRep::String("to sf1".into()),
+            PyRep::Integer(sf1),
+            PyRep::Integer(0),
+        ],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    ctx.db.with_snapshot(|s| assert_eq!(s.bookmark_subfolders.get(&bm_id), Some(&sf1)));
+    assert_updated("bookmark.UpdateBookmark(F2 -> SF1)", f1, Some(sf1));
+
+    // 3. Move SF1 -> SF2 via bookmark.UpdateBookmark: emits F2 + SF2 (never stale SF1)
+    handle_bookmarks(
+        &ctx,
+        &mut ceo_sess,
+        "bookmark",
+        "UpdateBookmark",
+        &[
+            PyRep::Integer(bm_id),
+            PyRep::String("MovedSF2".into()),
+            PyRep::String("to sf2".into()),
+            PyRep::Integer(sf2),
+            PyRep::Integer(0),
+        ],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    ctx.db.with_snapshot(|s| {
+        assert_eq!(s.bookmarks.get(&bm_id).unwrap().folder_id, Some(sf2));
+        assert_eq!(s.bookmark_subfolders.get(&bm_id), Some(&sf2));
+    });
+    assert_updated("bookmark.UpdateBookmark(SF1 -> SF2)", f2, Some(sf2));
 }
