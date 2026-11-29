@@ -2362,7 +2362,9 @@ async fn test_gh829_state_navy_cerberus_archetype_faction_and_npc_corp_id() {
         .expect("/spawn 52936 returns spawnedID");
 
     let wh_sys = 31_000_001u32;
+    let wh_handle = ctx.systems.get_or_spawn(wh_sys);
     let tower_id = spawn_sleeper_sentry_tower(&ctx, wh_sys, 3, DVec3::new(35_000.0, 0.0, 0.0)).await;
+    assert!(tower_id > 0);
 
     // 4. Primary root cause (#829): SlimItemMeta.corp_id must never be a faction ID (500001..=500030)
     // and SlimItem / AddBalls2 wire encoding for State Navy Cerberus must emit Caldari owner & valid corpID.
@@ -2470,7 +2472,6 @@ async fn test_gh829_state_navy_cerberus_archetype_faction_and_npc_corp_id() {
         );
     }
 
-    let wh_handle = ctx.systems.get_or_spawn(wh_sys);
     let tower_meta = wh_handle
         .test_with_ballpark_async(move |bp| bp.ball_slim_meta.get(&tower_id).cloned())
         .await

@@ -610,7 +610,9 @@ pub async fn spawn_sleeper_wave_core(
             center,
         )
         .await;
-        ball_ids.push(sentry_bid);
+        if sentry_bid > 0 {
+            ball_ids.push(sentry_bid);
+        }
     }
     ball_ids
 }

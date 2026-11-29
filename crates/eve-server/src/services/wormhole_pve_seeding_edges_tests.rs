@@ -58,8 +58,9 @@ async fn sleeper_sentry_helpers_cooldowns_loot_drop_and_special_wh_seeding() {
         assert_eq!(ent.archetype, "SleeperSentry");
         assert_eq!(ent.sleeper_wh_class, cls);
     }
-    let tower_id = spawn_sleeper_sentry_tower(&ctx, wh_sys, 3, center).await;
     let sys_handle = ctx.systems.get_or_spawn(wh_sys);
+    let tower_id = spawn_sleeper_sentry_tower(&ctx, wh_sys, 3, center).await;
+    assert!(tower_id > 0);
     let (_, tower_ball) = sys_handle.get_ball_snapshot(tower_id).await.unwrap().expect("tower ball");
     assert_eq!(tower_ball.position, center + DVec3::new(3_000.0, 0.0, 2_500.0));
     assert_eq!(tower_ball.type_id, 30_461);
@@ -245,6 +246,7 @@ fn build_specialized_npc_components_archetypes_attributes_and_fallbacks() {
 async fn spawn_sleeper_sentry_tower_and_drop_site_loot_into_space_core_work() {
     let ctx = ServerContext::with_repository(Arc::new(WorldRepository::with_demo_seed()));
     let sys_id = 31_000_005_u32;
+    let _ = ctx.systems.get_or_spawn(sys_id);
     let sentry_bid = spawn_sleeper_sentry_tower(&ctx, sys_id, 3, DVec3::new(1_000.0, 0.0, 0.0)).await;
     assert!(sentry_bid > 0);
     assert!(crate::combat::npc_ai::npc_test_helpers::has_npc_entity(&ctx, sentry_bid));
@@ -265,4 +267,37 @@ async fn spawn_sleeper_sentry_tower_and_drop_site_loot_into_space_core_work() {
         assert_eq!(loot_item.quantity, 25);
         assert_eq!(snap.items[&loot_item.location_id].type_id, 3293);
     });
+}
+
+#[tokio::test]
+async fn spawn_sleeper_sentry_tower_on_cold_system_returns_zero_without_waking_or_leaking() {
+    let (ctx, _clock) = make_wh_ctx();
+    let cold_sys = 31_000_005_u32;
+    assert!(!ctx.systems.is_system_loaded(cold_sys));
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    let next_id_before = ctx.db.with_snapshot(|snap| snap.next_entity_id);
+    let npc_count_before = ctx
+        .combat_ephemeral
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .npc_entities
+        .len();
+
+    let sentry_bid =
+        spawn_sleeper_sentry_tower(&ctx, cold_sys, 3, DVec3::new(1_000.0, 0.0, 0.0)).await;
+    assert_eq!(sentry_bid, 0);
+    assert!(!ctx.systems.is_system_loaded(cold_sys));
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    assert_eq!(
+        ctx.db.with_snapshot(|snap| snap.next_entity_id),
+        next_id_before
+    );
+    assert_eq!(
+        ctx.combat_ephemeral
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .npc_entities
+            .len(),
+        npc_count_before
+    );
 }
