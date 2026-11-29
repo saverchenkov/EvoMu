@@ -4591,6 +4591,19 @@ async fn update_state_request_off_system_ship_keeps_cold_and_spoofed_skips_rebas
         ch_warm.structure_id = None;
         ch_warm.active_ship_id = ship_warm;
         snap.characters.insert(char_warm, ch_warm);
+        for uid in [char_cold as u64, char_warm as u64] {
+            snap.accounts.insert(
+                format!("test_u_{uid}"),
+                eve_db::AccountRecord {
+                    user_id: uid,
+                    username: format!("test_u_{uid}"),
+                    password_token: String::new(),
+                    role: 0,
+                    banned_until_unix: None,
+                    ban_reason: None,
+                },
+            );
+        }
     });
     ctx.db
         .acquire_online_lock(char_cold as u64, 721, Some(char_cold), true, ctx.now_unix())
