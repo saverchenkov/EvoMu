@@ -31,6 +31,21 @@ pub struct ProgressionManagers {
 }
 
 impl ProgressionManagers {
+    pub fn with_db(&self, db: Arc<WorldRepository>) -> Self {
+        let corp_state = Arc::new(self.corp_state.with_db(Arc::clone(&db)));
+        Self {
+            daily_goals: Arc::new(self.daily_goals.with_db(Arc::clone(&db))),
+            career_goals: Arc::new(self.career_goals.with_db(Arc::clone(&db))),
+            achievements: Arc::new(self.achievements.with_db(Arc::clone(&db))),
+            skill_plans: Arc::new(self.skill_plans.with_db(Arc::clone(&db))),
+            extra: Arc::new(
+                self.extra
+                    .with_db_and_corp_state(db, Arc::clone(&corp_state)),
+            ),
+            corp_state,
+        }
+    }
+
     pub fn rehydrate_from_db(&self) {
         self.daily_goals.rehydrate_from_db();
         self.career_goals.rehydrate_from_db();

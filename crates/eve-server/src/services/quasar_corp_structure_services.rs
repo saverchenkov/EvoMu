@@ -164,22 +164,21 @@ pub fn register_handlers(
 
 fn register_orchestrator_handlers(
     router: &PublicGatewayRouter,
-    db: Arc<WorldRepository>,
+    _db: Arc<WorldRepository>,
     sde: Arc<SdeRegistry>,
 ) {
     // 1. eve.content.orchestrator.admin.api.*
     {
-        let db1 = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.content.orchestrator.admin.api.SetDefaultTenantVersionRequest",
-            Arc::new(move |_ctx, _any, dyn_msg| {
+            Arc::new(move |_ctx, db, _any, dyn_msg| {
                 let ver = match dyn_msg.get(1) {
                     Some(DynamicValue::Message(m)) => SemVerSpec::from_dyn(m),
                     _ => return Err((STATUS_BAD_REQUEST, "version required".into())),
                 };
-                let mut st = load_orch_state(&db1);
+                let mut st = load_orch_state(db);
                 st.default_tenant_version = ver;
-                save_orch_state(&db1, &st);
+                save_orch_state(db, &st);
                 pb::message(
                     "eve.content.orchestrator.admin.api.SetDefaultTenantVersionResponse",
                 )
@@ -187,12 +186,11 @@ fn register_orchestrator_handlers(
             }),
         );
 
-        let db2 = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.content.orchestrator.admin.api.SetTenantVersionRequest",
-            Arc::new(move |_ctx, _any, dyn_msg| {
+            Arc::new(move |_ctx, db, _any, dyn_msg| {
                 let use_default = get_bool(dyn_msg, 1);
-                let mut st = load_orch_state(&db2);
+                let mut st = load_orch_state(db);
                 if use_default {
                     st.tenant_version = None;
                 } else if let Some(DynamicValue::Message(m)) = dyn_msg.get(2) {
@@ -203,7 +201,7 @@ fn register_orchestrator_handlers(
                         "Must specify default_tenant_version or version".into(),
                     ));
                 }
-                save_orch_state(&db2, &st);
+                save_orch_state(db, &st);
                 pb::message(
                     "eve.content.orchestrator.admin.api.SetTenantVersionResponse",
                 )
@@ -214,11 +212,10 @@ fn register_orchestrator_handlers(
 
     // 2. eve.content.orchestrator.api.*
     {
-        let db1 = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.content.orchestrator.api.GetDefaultTenantVersionRequest",
-            Arc::new(move |_ctx, _any, _dyn_msg| {
-                let st = load_orch_state(&db1);
+            Arc::new(move |_ctx, db, _any, _dyn_msg| {
+                let st = load_orch_state(db);
                 pb::message(
                     "eve.content.orchestrator.api.GetDefaultTenantVersionResponse",
                 )
@@ -227,11 +224,10 @@ fn register_orchestrator_handlers(
             }),
         );
 
-        let db2 = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.content.orchestrator.api.GetTenantVersionRequest",
-            Arc::new(move |_ctx, _any, _dyn_msg| {
-                let st = load_orch_state(&db2);
+            Arc::new(move |_ctx, db, _any, _dyn_msg| {
+                let st = load_orch_state(db);
                 let ver = st
                     .tenant_version
                     .as_ref()
@@ -347,11 +343,10 @@ fn register_orchestrator_handlers(
 
     // 3. eve.content.orchestrator.deployment.api.*
     {
-        let db1 = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.content.orchestrator.deployment.api.ListRequest",
-            Arc::new(move |_ctx, _any, _dyn_msg| {
-                let st = load_orch_state(&db1);
+            Arc::new(move |_ctx, db, _any, _dyn_msg| {
+                let st = load_orch_state(db);
                 let mut resp =
                     pb::message("eve.content.orchestrator.deployment.api.ListResponse");
                 for dep in st.deployments.values() {
@@ -365,12 +360,11 @@ fn register_orchestrator_handlers(
             }),
         );
 
-        let db2 = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.content.orchestrator.deployment.api.GetRequest",
-            Arc::new(move |_ctx, _any, dyn_msg| {
+            Arc::new(move |_ctx, db, _any, dyn_msg| {
                 let dep_id = get_u64(dyn_msg, 1);
-                let st = load_orch_state(&db2);
+                let st = load_orch_state(db);
                 let dep = st
                     .deployments
                     .get(&dep_id)
@@ -387,35 +381,33 @@ fn register_orchestrator_handlers(
             }),
         );
 
-        let db3 = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.content.orchestrator.deployment.api.EnableRequest",
-            Arc::new(move |_ctx, _any, dyn_msg| {
+            Arc::new(move |_ctx, db, _any, dyn_msg| {
                 let dep_id = get_u64(dyn_msg, 1);
-                let mut st = load_orch_state(&db3);
+                let mut st = load_orch_state(db);
                 let dep = st
                     .deployments
                     .get_mut(&dep_id)
                     .ok_or_else(|| (STATUS_NOT_FOUND, "Deployment not found".into()))?;
                 dep.enabled = true;
-                save_orch_state(&db3, &st);
+                save_orch_state(db, &st);
                 pb::message("eve.content.orchestrator.deployment.api.EnableResponse")
                     .to_any_or_internal_err()
             }),
         );
 
-        let db4 = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.content.orchestrator.deployment.api.DisableRequest",
-            Arc::new(move |_ctx, _any, dyn_msg| {
+            Arc::new(move |_ctx, db, _any, dyn_msg| {
                 let dep_id = get_u64(dyn_msg, 1);
-                let mut st = load_orch_state(&db4);
+                let mut st = load_orch_state(db);
                 let dep = st
                     .deployments
                     .get_mut(&dep_id)
                     .ok_or_else(|| (STATUS_NOT_FOUND, "Deployment not found".into()))?;
                 dep.enabled = false;
-                save_orch_state(&db4, &st);
+                save_orch_state(db, &st);
                 pb::message("eve.content.orchestrator.deployment.api.DisableResponse")
                     .to_any_or_internal_err()
             }),
@@ -424,12 +416,11 @@ fn register_orchestrator_handlers(
 
     // 4. eve.content.orchestrator.deployment.contentgroup.api.GetRequest
     {
-        let db1 = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.content.orchestrator.deployment.contentgroup.api.GetRequest",
-            Arc::new(move |_ctx, _any, dyn_msg| {
+            Arc::new(move |_ctx, db, _any, dyn_msg| {
                 let cg_id = get_u64(dyn_msg, 1);
-                let st = load_orch_state(&db1);
+                let st = load_orch_state(db);
                 let cg = st
                     .content_groups
                     .get(&cg_id)
@@ -449,12 +440,11 @@ fn register_orchestrator_handlers(
 
     // 5. eve.content.orchestrator.deployment.contenttype.api.GetRequest
     {
-        let db1 = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.content.orchestrator.deployment.contenttype.api.GetRequest",
-            Arc::new(move |_ctx, _any, dyn_msg| {
+            Arc::new(move |_ctx, db, _any, dyn_msg| {
                 let ct_id = get_u64(dyn_msg, 1);
-                let st = load_orch_state(&db1);
+                let st = load_orch_state(db);
                 let ct = st
                     .content_types
                     .get(&ct_id)
@@ -475,21 +465,20 @@ fn register_orchestrator_handlers(
 
     // 6. eve.content.orchestrator.deployment.instance.admin.api.RemoveRequest
     {
-        let db1 = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.content.orchestrator.deployment.instance.admin.api.RemoveRequest",
-            Arc::new(move |_ctx, _any, dyn_msg| {
+            Arc::new(move |_ctx, db, _any, dyn_msg| {
                 let uuid = get_bytes(dyn_msg, 1);
                 if uuid.is_empty() {
                     return Err((STATUS_BAD_REQUEST, "instance uuid required".into()));
                 }
-                let mut st = load_orch_state(&db1);
+                let mut st = load_orch_state(db);
                 let before = st.instances.len();
                 st.instances.retain(|inst| inst.uuid != uuid);
                 if st.instances.len() == before {
                     return Err((STATUS_NOT_FOUND, "Deployment instance not found".into()));
                 }
-                save_orch_state(&db1, &st);
+                save_orch_state(db, &st);
                 pb::message(
                     "eve.content.orchestrator.deployment.instance.admin.api.RemoveResponse",
                 )
@@ -500,12 +489,11 @@ fn register_orchestrator_handlers(
 
     // 7. eve.content.orchestrator.deployment.instance.api.*
     {
-        let db1 = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.content.orchestrator.deployment.instance.api.ListRequest",
-            Arc::new(move |_ctx, _any, dyn_msg| {
+            Arc::new(move |_ctx, db, _any, dyn_msg| {
                 let dep_id = get_u64(dyn_msg, 1);
-                let st = load_orch_state(&db1);
+                let st = load_orch_state(db);
                 let mut resp = pb::message(
                     "eve.content.orchestrator.deployment.instance.api.ListResponse",
                 );
@@ -520,15 +508,14 @@ fn register_orchestrator_handlers(
             }),
         );
 
-        let db2 = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.content.orchestrator.deployment.instance.api.GetRequest",
-            Arc::new(move |_ctx, _any, dyn_msg| {
+            Arc::new(move |_ctx, db, _any, dyn_msg| {
                 let uuid = get_bytes(dyn_msg, 1);
                 if uuid.is_empty() {
                     return Err((STATUS_BAD_REQUEST, "instance uuid required".into()));
                 }
-                let st = load_orch_state(&db2);
+                let st = load_orch_state(db);
                 let inst = st
                     .instances
                     .iter()
@@ -553,15 +540,14 @@ fn register_orchestrator_handlers(
 
 fn register_commerce_admin_handlers(
     router: &PublicGatewayRouter,
-    db: Arc<WorldRepository>,
+    _db: Arc<WorldRepository>,
 ) {
     // 8. eve.cosmetic.market.component.listing.api.GetAllRequest -> canonical CosmeticsMarketData
     {
-        let db1 = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.cosmetic.market.component.listing.api.GetAllRequest",
-            Arc::new(move |_ctx, _any, _dyn_msg| {
-                let data: CosmeticsMarketData = db1.with_snapshot(|snap| {
+            Arc::new(move |_ctx, db, _any, _dyn_msg| {
+                let data: CosmeticsMarketData = db.with_snapshot(|snap| {
                     snap.quasar_state_blobs
                         .get(BLOB_COSMETICS_MARKET)
                         .and_then(|s| serde_json::from_str(s).ok())
@@ -592,15 +578,14 @@ fn register_commerce_admin_handlers(
 
     // 9. eve.cosmetic.market.skin.listing.api.admin.* -> canonical CosmeticsMarketData
     {
-        let db2 = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.cosmetic.market.skin.listing.api.admin.GetAllListedByCharacterRequest",
-            Arc::new(move |_ctx, _any, dyn_msg| {
+            Arc::new(move |_ctx, db, _any, dyn_msg| {
                 let creator_id = get_u64(dyn_msg, 1);
                 if creator_id == 0 {
                     return Err((STATUS_BAD_REQUEST, "creator character id required".into()));
                 }
-                let data: CosmeticsMarketData = db2.with_snapshot(|snap| {
+                let data: CosmeticsMarketData = db.with_snapshot(|snap| {
                     snap.quasar_state_blobs
                         .get(BLOB_COSMETICS_MARKET)
                         .and_then(|s| serde_json::from_str(s).ok())
@@ -631,13 +616,12 @@ fn register_commerce_admin_handlers(
 
     // 10. eve.store.sale.admin.* -> canonical store_failed_fulfillments + plex_balances
     {
-        let db1 = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.store.sale.admin.RetryFailedFulfillmentRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 let fid = get_u64(dyn_msg, 1) as u32;
                 let now_unix = ctx.now_unix();
-                let found = db1.with_mut_snapshot(|snap| {
+                let found = db.with_mut_snapshot(|snap| {
                     let credit_info = snap
                         .quasar_commerce
                         .failed_fulfillments
@@ -681,12 +665,11 @@ fn register_commerce_admin_handlers(
             }),
         );
 
-        let db2 = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.store.sale.admin.RetryAllFailedFulfillmentsRequest",
-            Arc::new(move |ctx, _any, _dyn_msg| {
+            Arc::new(move |ctx, db, _any, _dyn_msg| {
                 let now_unix = ctx.now_unix();
-                db2.with_mut_snapshot(|snap| {
+                db.with_mut_snapshot(|snap| {
                     let mut candidates: Vec<(usize, u64, i64, u32)> = Vec::new();
                     for (idx, rec) in snap.quasar_commerce.failed_fulfillments.iter_mut().enumerate() {
                         rec.retries += 1;
@@ -716,12 +699,11 @@ fn register_commerce_admin_handlers(
             }),
         );
 
-        let db3 = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.store.sale.admin.DropFailedFulfillmentRequest",
-            Arc::new(move |_ctx, _any, dyn_msg| {
+            Arc::new(move |_ctx, db, _any, dyn_msg| {
                 let fid = get_u64(dyn_msg, 1) as u32;
-                let removed = db3.with_mut_snapshot(|snap| {
+                let removed = db.with_mut_snapshot(|snap| {
                     let before = snap.quasar_commerce.failed_fulfillments.len();
                     snap.quasar_commerce
                         .failed_fulfillments
@@ -739,10 +721,9 @@ fn register_commerce_admin_handlers(
 
     // 12. eve.store.targetaudience.offer.api.admin.* -> canonical store_targeted_offers
     {
-        let db1 = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.store.targetaudience.offer.api.admin.PromoteRequest",
-            Arc::new(move |_ctx, _any, dyn_msg| {
+            Arc::new(move |_ctx, db, _any, dyn_msg| {
                 let (uid, cat_name) = match dyn_msg.get(1) {
                     Some(DynamicValue::Message(id)) => (get_u64(id, 1), get_string(id, 2)),
                     _ => return Err((STATUS_BAD_REQUEST, "offer identifier required".into())),
@@ -754,7 +735,7 @@ fn register_commerce_admin_handlers(
                     ));
                 }
                 let key = format!("{uid}:{cat_name}");
-                db1.with_mut_snapshot(|snap| {
+                db.with_mut_snapshot(|snap| {
                     let rec = snap
                         .quasar_commerce
                         .targeted_offers
@@ -775,16 +756,15 @@ fn register_commerce_admin_handlers(
             }),
         );
 
-        let db2 = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.store.targetaudience.offer.api.admin.RetractRequest",
-            Arc::new(move |_ctx, _any, dyn_msg| {
+            Arc::new(move |_ctx, db, _any, dyn_msg| {
                 let (uid, cat_name) = match dyn_msg.get(1) {
                     Some(DynamicValue::Message(id)) => (get_u64(id, 1), get_string(id, 2)),
                     _ => return Err((STATUS_BAD_REQUEST, "offer identifier required".into())),
                 };
                 let key = format!("{uid}:{cat_name}");
-                let found = db2.with_mut_snapshot(|snap| {
+                let found = db.with_mut_snapshot(|snap| {
                     let Some(rec) = snap.quasar_commerce.targeted_offers.get_mut(&key) else {
                         return false;
                     };
@@ -799,10 +779,9 @@ fn register_commerce_admin_handlers(
             }),
         );
 
-        let db3 = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.store.targetaudience.offer.api.admin.BackfillPartnerCodeRequest",
-            Arc::new(move |_ctx, _any, dyn_msg| {
+            Arc::new(move |_ctx, db, _any, dyn_msg| {
                 let uid = get_u64(dyn_msg, 1);
                 let cat_name = match dyn_msg.get(3) {
                     Some(DynamicValue::Message(id)) => get_string(id, 2),
@@ -816,7 +795,7 @@ fn register_commerce_admin_handlers(
                     ));
                 }
                 let key = format!("{uid}:{cat_name}");
-                db3.with_mut_snapshot(|snap| {
+                db.with_mut_snapshot(|snap| {
                     let rec = snap
                         .quasar_commerce
                         .targeted_offers

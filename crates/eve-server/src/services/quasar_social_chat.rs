@@ -313,16 +313,15 @@ pub fn get_solar_system_members(
     })
 }
 
-pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
+pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
     let state = Arc::clone(&router.chat_moderation);
 
     // 1. eve_public.chat.local.api.GetMembershipListRequest -> GetMembershipListResponse
-    let db_mem = Arc::clone(&db);
     let subs_mem = Arc::clone(&router.subscribers);
     let state_mem = Arc::clone(&state);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.chat.local.api.GetMembershipListRequest",
-        Arc::new(move |ctx, _any, _dyn_msg| {
+        Arc::new(move |ctx, db, _any, _dyn_msg| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((
                     STATUS_FORBIDDEN,
@@ -330,7 +329,7 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
                 ));
             };
             let caller_corpid = ctx.effective_corporation_id();
-            let sys_id = match db_mem.with_snapshot(|snap| {
+            let sys_id = match db.with_snapshot(|snap| {
                 snap.characters
                     .get(&(cid as i64))
                     .map(|c| c.solar_system_id as u32)
@@ -348,7 +347,7 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
                 return Err((STATUS_FORBIDDEN, "Local chat is disabled in Abyssal Deadspace".into()));
             }
             let (member_bytes_list, _) = get_solar_system_members(
-                &db_mem,
+                db,
                 Some(&subs_mem as &dyn AnyRwLock<_>),
                 sys_id,
                 Some(cid),
@@ -367,15 +366,14 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     );
 
     // 2. eve_public.chat.local.api.BroadcastMessageRequest -> BroadcastMessageResponse
-    let db_bcast = Arc::clone(&db);
     let state_bcast = Arc::clone(&state);
     let subs_bcast = Arc::clone(&router.subscribers);
     let prog_bcast = Arc::clone(&router.progression);
     let pending_notices_bcast = Arc::clone(&router.pending_notices);
     let queued_bcast = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.chat.local.api.BroadcastMessageRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((
                     STATUS_FORBIDDEN,
@@ -384,10 +382,10 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
             };
             let now = {
                 let n = ctx_now_unix(ctx);
-                if n > 0 { n } else { db_bcast.clock().now_unix_secs() }
+                if n > 0 { n } else { db.clock().now_unix_secs() }
             };
 
-            if let Some((expiry, reason)) = check_active_chat_mute(&state_bcast, &db_bcast, cid, now) {
+            if let Some((expiry, reason)) = check_active_chat_mute(&state_bcast, db, cid, now) {
                 return Err((STATUS_FORBIDDEN, format!("Character is muted until {expiry}: {reason}")));
             }
 
@@ -396,7 +394,7 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
                 _ => return Err((STATUS_BAD_REQUEST, "Missing message text in BroadcastMessageRequest".into())),
             };
 
-            let (caller_sys, corpid, aid, fid) = match db_bcast.with_snapshot(|snap| {
+            let (caller_sys, corpid, aid, fid) = match db.with_snapshot(|snap| {
                 snap.characters
                     .get(&(cid as i64))
                     .map(|c| {
@@ -433,7 +431,7 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
                     (is_new, is_new.then(|| sp.clone()))
                 };
                 if let Some(sp) = speakers_snap {
-                    save_wormhole_speakers_to_db(&db_bcast, &sp);
+                    save_wormhole_speakers_to_db(db, &sp);
                 }
                 if is_new {
                     match pb::message("eve_public.chat.local.api.JoinNotice")
@@ -449,7 +447,7 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
                 }
             } else {
                 let (_, member_ids) = get_solar_system_members(
-                    &db_bcast,
+                    db,
                     Some(&subs_bcast as &dyn AnyRwLock<_>),
                     sys_id,
                     Some(cid),
@@ -476,7 +474,7 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
             queue_notice(&queued_bcast, NoticeScope::SolarSystem(sys_id), notice_any, now);
 
             if !msg_text.trim().is_empty() {
-                prog_bcast.career_goals.on_career_gameplay_event_queued(
+                prog_bcast.career_goals.with_db(Arc::clone(db)).on_career_gameplay_event_queued(
                     cid as u32,
                     crate::services::quasar_career_goals::CareerGameplayEvent {
                         activity_kind: "social",
@@ -496,11 +494,10 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
 
     // 3. eve_public.chat.local.api.admin.MuteRequest
     let state_mute = Arc::clone(&state);
-    let db_mute = Arc::clone(&db);
     let queued_mute = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.chat.local.api.admin.MuteRequest",
-        Arc::new(move |ctx: &AuthoritativeContext, _any: &GoogleAny, dyn_msg: &DynamicQuasarMessage| {
+        Arc::new(move |ctx: &AuthoritativeContext, db: &Arc<WorldRepository>, _any: &GoogleAny, dyn_msg: &DynamicQuasarMessage| {
             require_admin_role(ctx)?;
 
             let char_id = extract_identifier_val(dyn_msg.get(1))
@@ -514,7 +511,7 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
                 _ => "Chat moderation mute".into(),
             };
 
-            let (sys_id, corpid, aid, fid) = match db_mute.with_snapshot(|snap| {
+            let (sys_id, corpid, aid, fid) = match db.with_snapshot(|snap| {
                 snap.characters
                     .get(&(char_id as i64))
                     .map(|c| {
@@ -541,7 +538,7 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
                 mutes.insert(char_id, (expiry, reason));
                 mutes.clone()
             };
-            save_mutes_to_db(&db_mute, &mutes_snapshot);
+            save_mutes_to_db(db, &mutes_snapshot);
 
             let is_revealed = !is_delayed_local_system(sys_id)
                 || state_mute
@@ -571,15 +568,14 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     );
 
     // 4. Presence: eve_public.presence.api.GetCorporationRequest -> GetCorporationResponse
-    let db_pcorp = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.presence.api.GetCorporationRequest",
-        Arc::new(move |_ctx, _any, dyn_msg| {
+        Arc::new(move |_ctx, db, _any, dyn_msg| {
             let cid = extract_identifier_val(dyn_msg.get(1))
                 .filter(|&id| id > 0)
                 .or_else(|| _ctx.effective_character_id())
                 .unwrap_or(0);
-            let corpid = match db_pcorp.get_character(cid as i64) {
+            let corpid = match db.get_character(cid as i64) {
                 Ok(c) => c.corporation_id as u32,
                 Err(_) => return Err((STATUS_NOT_FOUND, "Character not found".into())),
             };
@@ -592,15 +588,14 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     );
 
     // 5. Presence: eve_public.presence.api.GetAllianceRequest -> GetAllianceResponse
-    let db_pall = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.presence.api.GetAllianceRequest",
-        Arc::new(move |_ctx, _any, dyn_msg| {
+        Arc::new(move |_ctx, db, _any, dyn_msg| {
             let cid = extract_identifier_val(dyn_msg.get(1))
                 .filter(|&id| id > 0)
                 .or_else(|| _ctx.effective_character_id())
                 .unwrap_or(0);
-            let alliance_id = match db_pall.get_character(cid as i64) {
+            let alliance_id = match db.get_character(cid as i64) {
                 Ok(c) => c.alliance_id,
                 Err(_) => return Err((STATUS_NOT_FOUND, "Character not found".into())),
             };
@@ -616,15 +611,14 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     );
 
     // 6. Presence: eve_public.presence.api.GetFactionRequest -> GetFactionResponse
-    let db_faction = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.presence.api.GetFactionRequest",
-        Arc::new(move |_ctx, _any, dyn_msg| {
+        Arc::new(move |_ctx, db, _any, dyn_msg| {
             let cid = extract_identifier_val(dyn_msg.get(1))
                 .filter(|&id| id > 0)
                 .or_else(|| _ctx.effective_character_id())
                 .unwrap_or(0);
-            let faction_id: Option<u32> = match db_faction.with_snapshot(|snap| {
+            let faction_id: Option<u32> = match db.with_snapshot(|snap| {
                 snap.characters
                     .get(&(cid as i64))
                     .map(|c| c.war_faction_id.map(|f| f as u32))

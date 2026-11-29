@@ -786,26 +786,25 @@ fn owned_den_ids(snap: &WorldStateSnapshot, cid: i64) -> Vec<i64> {
 
 fn modify_level_handler(
     router: &PublicGatewayRouter,
-    db: &Arc<WorldRepository>,
+    _db: &Arc<WorldRepository>,
     req: &'static str,
     rsp: &'static str,
     development: bool,
 ) {
-    let (db, sde, pending) = (
-        Arc::clone(db),
+    let (sde, pending) = (
         Arc::clone(&router.sde),
         Arc::clone(&router.pending_notices),
     );
-    router.register_handler(
+    router.register_db_handler(
         req,
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             require_admin_role(ctx)?;
             let den_id = required_id(dyn_msg, 1, "Mercenary den")?;
             let level = super::quasar_space_services::get_int_field(dyn_msg, 2).unwrap_or(0);
             if !(0..=i64::from(MAX_LEVEL)).contains(&level) {
                 return Err((STATUS_BAD_REQUEST, format!("Level must be within 0..={MAX_LEVEL}")));
             }
-            let sim = transact(&db, |snap| {
+            let sim = transact(db, |snap| {
                 let now_unix = ctx.now_unix();
                 with_mercenary_den_workforce_reconcile(
                     snap,
@@ -840,10 +839,9 @@ fn modify_level_handler(
 /// Registers mercenary den, admin and activity handlers.
 pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     {
-        let db = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve_public.sovereignty.mercenaryden.api.GetAllOwnedRequest",
-            Arc::new(move |ctx, _any, _dyn_msg| {
+            Arc::new(move |ctx, db, _any, _dyn_msg| {
                 let cid = require_character(ctx)?;
                 let mut resp =
                     pb::message("eve_public.sovereignty.mercenaryden.api.GetAllOwnedResponse");
@@ -855,10 +853,9 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
         );
     }
     {
-        let db = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve_public.sovereignty.mercenaryden.api.GetMaximumForCharacterRequest",
-            Arc::new(move |ctx, _any, _dyn_msg| {
+            Arc::new(move |ctx, db, _any, _dyn_msg| {
                 let cid = require_character(ctx)?;
                 let level = db.with_snapshot(|snap| {
                     snap.skills
@@ -876,13 +873,13 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
         );
     }
     {
-        let (db, sde, pending) = (Arc::clone(&db), Arc::clone(&router.sde), Arc::clone(&router.pending_notices));
-        router.register_handler(
+        let (sde, pending) = (Arc::clone(&router.sde), Arc::clone(&router.pending_notices));
+        router.register_db_handler(
             "eve_public.sovereignty.mercenaryden.api.GetAsOwnerRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 let cid = require_character(ctx)?;
                 let den_id = required_id(dyn_msg, 1, "Mercenary den")?;
-                let (den, skyhook_owner) = transact(&db, |snap| {
+                let (den, skyhook_owner) = transact(db, |snap| {
                     owned_den(snap, cid, den_id)?;
                     tick_den_with_sde(snap, Some(&sde), &pending, den_id, ctx.now_unix());
                     let den = owned_den(snap, cid, den_id)?;
@@ -945,13 +942,13 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
         false,
     );
     {
-        let (db, sde, pending) = (Arc::clone(&db), Arc::clone(&router.sde), Arc::clone(&router.pending_notices));
-        router.register_handler(
+        let (sde, pending) = (Arc::clone(&router.sde), Arc::clone(&router.pending_notices));
+        router.register_db_handler(
             "eve_public.sovereignty.mercenaryden.activity.api.GetForMercenaryDenRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 let cid = require_character(ctx)?;
                 let den_id = required_id(dyn_msg, 1, "Mercenary den")?;
-                let (acts, next_gen) = transact(&db, |snap| {
+                let (acts, next_gen) = transact(db, |snap| {
                     owned_den(snap, cid, den_id)?;
                     refresh_activities_with_sde(snap, Some(&sde), &pending, den_id, ctx.now_unix());
                     let acts: Vec<PersistedMercenaryActivity> =
@@ -973,10 +970,9 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
         );
     }
     {
-        let db = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve_public.sovereignty.mercenaryden.activity.api.GetAllRequest",
-            Arc::new(move |ctx, _any, _dyn_msg| {
+            Arc::new(move |ctx, db, _any, _dyn_msg| {
                 let cid = require_character(ctx)?;
                 let now = ctx.now_unix();
                 let acts = db.with_snapshot(|snap| {
@@ -1001,10 +997,10 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
         );
     }
     {
-        let (db, sde, pending) = (Arc::clone(&db), Arc::clone(&router.sde), Arc::clone(&router.pending_notices));
-        router.register_handler(
+        let (sde, pending) = (Arc::clone(&router.sde), Arc::clone(&router.pending_notices));
+        router.register_db_handler(
             "eve_public.sovereignty.mercenaryden.activity.api.StartRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 let cid = require_character(ctx)?;
                 let uuid = match dyn_msg.get(1) {
                     Some(DynamicValue::Message(id)) => match id.get(1) {
@@ -1017,7 +1013,7 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
                     return Err((STATUS_BAD_REQUEST, "Activity identifier is required".into()));
                 }
                 let now = ctx.now_unix();
-                let attrs = transact(&db, |snap| {
+                let attrs = transact(db, |snap| {
                     let key = hex(&uuid);
                     let a = snap
                         .sov_runtime
@@ -1126,10 +1122,9 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
         );
     }
     {
-        let db = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve_public.sovereignty.mercenaryden.activity.api.GetCapacityRequest",
-            Arc::new(move |ctx, _any, _dyn_msg| {
+            Arc::new(move |ctx, db, _any, _dyn_msg| {
                 let cid = require_character(ctx)?;
                 let capacity = db.with_snapshot(|snap| {
                     snap.sov_runtime

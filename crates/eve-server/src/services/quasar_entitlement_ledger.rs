@@ -286,40 +286,38 @@ fn entitlement_notice(type_name: &str, e: &EntitlementRecord, quantity: u64) -> 
 }
 
 /// Registers the ledger-backed handlers (after the generic asset holding registrations).
-pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>, sde: Arc<SdeRegistry>) {
-    let (d, s) = (Arc::clone(&db), Arc::clone(&sde));
-    router.register_handler("eve.assetholding.asset.api.SpawnRequest", Arc::new(move |ctx, _any, msg| spawn(&d, &s, ctx, msg)));
-    let (d, s) = (Arc::clone(&db), Arc::clone(&sde));
-    router.register_handler("eve.assetholding.asset.api.HoldRequest", Arc::new(move |ctx, _any, msg| hold(&d, &s, ctx, msg)));
-    let (d, s) = (Arc::clone(&db), Arc::clone(&sde));
-    router.register_handler("eve.assetholding.asset.api.CreateRequest", Arc::new(move |ctx, _any, msg| create_asset(&d, &s, ctx, msg)));
-    let (d, s, q) = (Arc::clone(&db), Arc::clone(&sde), Arc::clone(&router.queued_notices));
-    router.register_handler(
+pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>, sde: Arc<SdeRegistry>) {
+    let s = Arc::clone(&sde);
+    router.register_db_handler("eve.assetholding.asset.api.SpawnRequest", Arc::new(move |ctx, db, _any, msg| spawn(db, &s, ctx, msg)));
+    let s = Arc::clone(&sde);
+    router.register_db_handler("eve.assetholding.asset.api.HoldRequest", Arc::new(move |ctx, db, _any, msg| hold(db, &s, ctx, msg)));
+    let s = Arc::clone(&sde);
+    router.register_db_handler("eve.assetholding.asset.api.CreateRequest", Arc::new(move |ctx, db, _any, msg| create_asset(db, &s, ctx, msg)));
+    let (s, q) = (Arc::clone(&sde), Arc::clone(&router.queued_notices));
+    router.register_db_handler(
         "eve.assetholding.entitlement.api.DirectDeliveryRequest",
-        Arc::new(move |ctx, _any, msg| direct_delivery(&d, &s, &q, ctx, msg)),
+        Arc::new(move |ctx, db, _any, msg| direct_delivery(db, &s, &q, ctx, msg)),
     );
-    let d = Arc::clone(&db);
-    router.register_handler("eve_public.assetholding.entitlement.api.GetRequest", Arc::new(move |ctx, _any, msg| get(&d, ctx, msg, true)));
-    let d = Arc::clone(&db);
-    router.register_handler("eve.assetholding.entitlement.api.GetRequest", Arc::new(move |ctx, _any, msg| get(&d, ctx, msg, false)));
-    let (d, s, q) = (Arc::clone(&db), Arc::clone(&sde), Arc::clone(&router.queued_notices));
-    router.register_handler("eve_public.assetholding.entitlement.api.RedeemRequest", Arc::new(move |ctx, _any, msg| redeem(&d, &s, &q, ctx, msg, true, false)));
-    let (d, s, q) = (Arc::clone(&db), Arc::clone(&sde), Arc::clone(&router.queued_notices));
-    router.register_handler("eve.assetholding.entitlement.api.RedeemRequest", Arc::new(move |ctx, _any, msg| redeem(&d, &s, &q, ctx, msg, false, false)));
-    let (d, s, q) = (Arc::clone(&db), Arc::clone(&sde), Arc::clone(&router.queued_notices));
-    router.register_handler("eve.assetholding.entitlement.api.admin.RedeemRequest", Arc::new(move |ctx, _any, msg| redeem(&d, &s, &q, ctx, msg, false, true)));
-    let (d, q) = (Arc::clone(&db), Arc::clone(&router.queued_notices));
-    router.register_handler("eve.assetholding.entitlement.api.DeleteRequest", Arc::new(move |ctx, _any, msg| delete_or_expire(&d, &q, ctx, msg, "eve.assetholding.entitlement.api.DeleteResponse", false)));
-    let (d, q) = (Arc::clone(&db), Arc::clone(&router.queued_notices));
-    router.register_handler("eve.assetholding.entitlement.api.admin.ExpireRequest", Arc::new(move |ctx, _any, msg| delete_or_expire(&d, &q, ctx, msg, "eve.assetholding.entitlement.api.admin.ExpireResponse", true)));
-    let (d, q) = (Arc::clone(&db), Arc::clone(&router.queued_notices));
-    router.register_handler("eve_public.assetholding.entitlement.api.admin.ExpireRequest", Arc::new(move |ctx, _any, msg| delete_or_expire(&d, &q, ctx, msg, "eve_public.assetholding.entitlement.api.admin.ExpireResponse", true)));
-    let (d, s, q) = (Arc::clone(&db), Arc::clone(&sde), Arc::clone(&router.queued_notices));
-    router.register_handler("eve.assetholding.entitlement.api.admin.AutoRedeemRequest", Arc::new(move |ctx, _any, msg| auto_redeem(&d, &s, &q, ctx, msg, "eve.assetholding.entitlement.api.admin.AutoRedeemResponse")));
-    let (d, s, q) = (Arc::clone(&db), Arc::clone(&sde), Arc::clone(&router.queued_notices));
-    router.register_handler("eve_public.assetholding.entitlement.api.admin.AutoRedeemRequest", Arc::new(move |ctx, _any, msg| auto_redeem(&d, &s, &q, ctx, msg, "eve_public.assetholding.entitlement.api.admin.AutoRedeemResponse")));
-    let (d, q) = (Arc::clone(&db), Arc::clone(&router.queued_notices));
-    router.register_handler("eve.assetholding.entitlement.api.admin.RedeliverStaleEntitlementsRequest", Arc::new(move |ctx, _any, msg| redeliver_stale(&d, &q, ctx, msg)));
+    router.register_db_handler("eve_public.assetholding.entitlement.api.GetRequest", Arc::new(move |ctx, db, _any, msg| get(db, ctx, msg, true)));
+    router.register_db_handler("eve.assetholding.entitlement.api.GetRequest", Arc::new(move |ctx, db, _any, msg| get(db, ctx, msg, false)));
+    let (s, q) = (Arc::clone(&sde), Arc::clone(&router.queued_notices));
+    router.register_db_handler("eve_public.assetholding.entitlement.api.RedeemRequest", Arc::new(move |ctx, db, _any, msg| redeem(db, &s, &q, ctx, msg, true, false)));
+    let (s, q) = (Arc::clone(&sde), Arc::clone(&router.queued_notices));
+    router.register_db_handler("eve.assetholding.entitlement.api.RedeemRequest", Arc::new(move |ctx, db, _any, msg| redeem(db, &s, &q, ctx, msg, false, false)));
+    let (s, q) = (Arc::clone(&sde), Arc::clone(&router.queued_notices));
+    router.register_db_handler("eve.assetholding.entitlement.api.admin.RedeemRequest", Arc::new(move |ctx, db, _any, msg| redeem(db, &s, &q, ctx, msg, false, true)));
+    let q = Arc::clone(&router.queued_notices);
+    router.register_db_handler("eve.assetholding.entitlement.api.DeleteRequest", Arc::new(move |ctx, db, _any, msg| delete_or_expire(db, &q, ctx, msg, "eve.assetholding.entitlement.api.DeleteResponse", false)));
+    let q = Arc::clone(&router.queued_notices);
+    router.register_db_handler("eve.assetholding.entitlement.api.admin.ExpireRequest", Arc::new(move |ctx, db, _any, msg| delete_or_expire(db, &q, ctx, msg, "eve.assetholding.entitlement.api.admin.ExpireResponse", true)));
+    let q = Arc::clone(&router.queued_notices);
+    router.register_db_handler("eve_public.assetholding.entitlement.api.admin.ExpireRequest", Arc::new(move |ctx, db, _any, msg| delete_or_expire(db, &q, ctx, msg, "eve_public.assetholding.entitlement.api.admin.ExpireResponse", true)));
+    let (s, q) = (Arc::clone(&sde), Arc::clone(&router.queued_notices));
+    router.register_db_handler("eve.assetholding.entitlement.api.admin.AutoRedeemRequest", Arc::new(move |ctx, db, _any, msg| auto_redeem(db, &s, &q, ctx, msg, "eve.assetholding.entitlement.api.admin.AutoRedeemResponse")));
+    let (s, q) = (Arc::clone(&sde), Arc::clone(&router.queued_notices));
+    router.register_db_handler("eve_public.assetholding.entitlement.api.admin.AutoRedeemRequest", Arc::new(move |ctx, db, _any, msg| auto_redeem(db, &s, &q, ctx, msg, "eve_public.assetholding.entitlement.api.admin.AutoRedeemResponse")));
+    let q = Arc::clone(&router.queued_notices);
+    router.register_db_handler("eve.assetholding.entitlement.api.admin.RedeliverStaleEntitlementsRequest", Arc::new(move |ctx, db, _any, msg| redeliver_stale(db, &q, ctx, msg)));
 }
 
 const MAX_LEDGER_ENTRIES: usize = 10_000;

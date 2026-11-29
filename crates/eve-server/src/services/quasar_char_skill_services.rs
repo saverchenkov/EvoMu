@@ -189,7 +189,7 @@ fn can_jump_shipcaster(
 
 pub fn register_handlers(
     router: &PublicGatewayRouter,
-    db: Arc<WorldRepository>,
+    _db: Arc<WorldRepository>,
     sde: Arc<SdeRegistry>,
 ) {
     // 1. eve_public.ship.unlock.* (DATA GAP -> STATUS_NOT_IMPLEMENTED)
@@ -208,12 +208,11 @@ pub fn register_handlers(
     );
 
     // 2. eve.ship.api.CanJumpStarterSpaceShipCasterRequest
-    let db_sc1 = Arc::clone(&db);
     let sde_sc1 = Arc::clone(&sde);
-    router.register_handler(
+    router.register_db_handler(
         "eve.ship.api.CanJumpStarterSpaceShipCasterRequest",
-        Arc::new(move |ctx, _any, msg| {
-            let can_jump = can_jump_shipcaster(ctx, msg, &db_sc1, &sde_sc1, false)?;
+        Arc::new(move |ctx, db, _any, msg| {
+            let can_jump = can_jump_shipcaster(ctx, msg, db, &sde_sc1, false)?;
             pb::message("eve.ship.api.CanJumpStarterSpaceShipCasterResponse")
                 .set("can_jump", can_jump)
                 .to_any()
@@ -222,12 +221,11 @@ pub fn register_handlers(
     );
 
     // 3. eve.starterspace.api.CanJumpShipCasterRequest
-    let db_ss1 = Arc::clone(&db);
     let sde_ss1 = Arc::clone(&sde);
-    router.register_handler(
+    router.register_db_handler(
         "eve.starterspace.api.CanJumpShipCasterRequest",
-        Arc::new(move |ctx, _any, msg| {
-            let can_jump = can_jump_shipcaster(ctx, msg, &db_ss1, &sde_ss1, true)?;
+        Arc::new(move |ctx, db, _any, msg| {
+            let can_jump = can_jump_shipcaster(ctx, msg, db, &sde_ss1, true)?;
             pb::message("eve.starterspace.api.CanJumpShipCasterResponse")
                 .set("can_jump", can_jump)
                 .to_any()
@@ -236,10 +234,9 @@ pub fn register_handlers(
     );
 
     // 4. eve.structure.api.GetRequest -> snap.structures
-    let db_st1 = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.structure.api.GetRequest",
-        Arc::new(move |ctx, _any, msg| {
+        Arc::new(move |ctx, db, _any, msg| {
             let is_admin = require_admin_role(ctx).is_ok();
             let cid = if is_admin {
                 ctx.active_character.as_ref().map(|c| i64::from(c.sequential)).unwrap_or(0)
@@ -248,7 +245,7 @@ pub fn register_handlers(
                     .map_err(|_| (STATUS_UNAUTHORIZED, "Invalid character".to_string()))?
             };
             let structure_id = extract_required_i64(msg, 1, "structure identifier")?;
-            let rec = db_st1
+            let rec = db
                 .with_snapshot(|snap| {
                     let st = snap.structures.get(&structure_id)?;
                     if st.state == "Destroyed" {
@@ -293,10 +290,9 @@ pub fn register_handlers(
     // 7. eve.stargate.lock.api.* -> snap.zarzakh_gate_locks (Zarzakh = 30_100_000)
     const ZARZAKH_SOLAR_SYSTEM_ID: u32 = 30_100_000;
 
-    let db_gl1 = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.stargate.lock.api.GetRequest",
-        Arc::new(move |ctx, _any, msg| {
+        Arc::new(move |ctx, db, _any, msg| {
             let cid = active_char_id(ctx)?;
             if let Some(req_cid) = extract_u64_checked(msg, 1)? {
                 if req_cid != 0 && req_cid != cid {
@@ -308,7 +304,7 @@ pub fn register_handlers(
                 return Err((STATUS_NOT_FOUND, "No active stargate lock".to_string()));
             }
             let now = ctx.now_unix();
-            let (gate_id, expiry_unix) = db_gl1
+            let (gate_id, expiry_unix) = db
                 .with_snapshot(|snap| {
                     snap.zarzakh_gate_locks
                         .get(&(cid as i64))
@@ -334,10 +330,9 @@ pub fn register_handlers(
         }),
     );
 
-    let db_gl3 = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.stargate.lock.api.ValidateJumpRequest",
-        Arc::new(move |ctx, _any, msg| {
+        Arc::new(move |ctx, db, _any, msg| {
             let cid = active_char_id(ctx)?;
             if let Some(req_cid) = extract_u64_checked(msg, 1)? {
                 if req_cid != 0 && req_cid != cid {
@@ -353,7 +348,7 @@ pub fn register_handlers(
                     .map_err(|e| (STATUS_INTERNAL_ERROR, e.to_string()));
             }
             let now = ctx.now_unix();
-            let active_lock = db_gl3.with_snapshot(|snap| {
+            let active_lock = db.with_snapshot(|snap| {
                 snap.zarzakh_gate_locks
                     .get(&(cid as i64))
                     .copied()
@@ -378,17 +373,16 @@ pub fn register_handlers(
     );
 
     // 8. eve.stargate.lock.api.DeleteCommanded
-    let db_gl4 = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.stargate.lock.api.DeleteCommanded",
-        Arc::new(move |ctx, _any, msg| {
+        Arc::new(move |ctx, db, _any, msg| {
             require_admin_role(ctx)?;
             let cid = extract_required_i64(msg, 2, "character")?;
             let sys_id = extract_required_u32(msg, 3, "solarsystem")?;
             if sys_id != ZARZAKH_SOLAR_SYSTEM_ID {
                 return Err((STATUS_NOT_FOUND, "Stargate lock not found".to_string()));
             }
-            let removed = db_gl4.with_mut_snapshot(|snap| {
+            let removed = db.with_mut_snapshot(|snap| {
                 snap.zarzakh_gate_locks.remove(&cid).is_some()
             });
             if !removed {
@@ -399,12 +393,11 @@ pub fn register_handlers(
     );
 
     // 9. eve.sovereignty.api.* -> snap.system_states / snap.sov_runtime
-    let db_sov1 = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.sovereignty.api.GetClaimRequest",
-        Arc::new(move |_ctx, _any, msg| {
+        Arc::new(move |_ctx, db, _any, msg| {
             let sys_id = extract_required_u32(msg, 1, "solar_system")?;
-            let claim = db_sov1.with_snapshot(|snap| {
+            let claim = db.with_snapshot(|snap| {
                 snap.system_states
                     .get(&sys_id)
                     .and_then(|st| st.sov_alliance_id)
@@ -457,11 +450,10 @@ pub fn register_handlers(
         }),
     );
 
-    let db_sov2 = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.sovereignty.api.GetAllClaimsRequest",
-        Arc::new(move |_ctx, _any, _msg| {
-            let claims: Vec<(u64, i32, u32, u64)> = db_sov2.with_snapshot(|snap| {
+        Arc::new(move |_ctx, db, _any, _msg| {
+            let claims: Vec<(u64, i32, u32, u64)> = db.with_snapshot(|snap| {
                 snap.system_states
                     .values()
                     .filter_map(|st| {
@@ -503,16 +495,15 @@ pub fn register_handlers(
     );
 
     // 10. eve.sovereignty.activitydefensemodifier.api.GetLevelRequest -> snap.system_states
-    let db_adm = Arc::clone(&db);
     let sde_adm = Arc::clone(&sde);
-    router.register_handler(
+    router.register_db_handler(
         "eve.sovereignty.activitydefensemodifier.api.GetLevelRequest",
-        Arc::new(move |_ctx, _any, msg| {
+        Arc::new(move |_ctx, db, _any, msg| {
             let sys_id = extract_required_u32(msg, 1, "solarsystem")?;
             if !sde_adm.solar_systems.contains_key(&sys_id) {
                 return Err((STATUS_NOT_FOUND, "Solar system not found".to_string()));
             }
-            let level = db_adm.with_snapshot(|snap| {
+            let level = db.with_snapshot(|snap| {
                 snap.system_states
                     .get(&sys_id)
                     .map(|st| {
@@ -639,12 +630,11 @@ pub fn register_handlers(
     );
 
     // 16. eve.acl.api.GetRequest -> eve.acl.api.GetResponse
-    let db_acl = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.acl.api.GetRequest",
-        Arc::new(move |_ctx, _any, msg| {
+        Arc::new(move |_ctx, db, _any, msg| {
             let acl_id = extract_required_u32(msg, 1, "acl")?;
-            let acls = load_or_seed_acls(&db_acl);
+            let acls = load_or_seed_acls(db);
             let record = acls
                 .into_iter()
                 .find(|r| r.acl_id == acl_id)
@@ -681,13 +671,12 @@ pub fn register_handlers(
     );
 
     // 17. eve.acl.api.CanManageRequest -> eve.acl.api.CanManageResponse
-    let db_can_manage = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.acl.api.CanManageRequest",
-        Arc::new(move |_ctx, _any, msg| {
+        Arc::new(move |_ctx, db, _any, msg| {
             let acl_id = extract_required_u32(msg, 1, "acl")?;
             let char_id = extract_required_u64(msg, 2, "character")?;
-            let acls = load_or_seed_acls(&db_can_manage);
+            let acls = load_or_seed_acls(db);
             let record = acls
                 .into_iter()
                 .find(|r| r.acl_id == acl_id)
@@ -706,12 +695,11 @@ pub fn register_handlers(
     );
 
     // 18. eve.acl.api.GetManagedRequest -> eve.acl.api.GetManagedResponse
-    let db_get_managed = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.acl.api.GetManagedRequest",
-        Arc::new(move |_ctx, _any, msg| {
+        Arc::new(move |_ctx, db, _any, msg| {
             let char_id = extract_required_u64(msg, 1, "character")?;
-            let acls = load_or_seed_acls(&db_get_managed);
+            let acls = load_or_seed_acls(db);
             let mut b = pb::message("eve.acl.api.GetManagedResponse");
             for record in acls {
                 if record
@@ -788,10 +776,9 @@ pub fn register_handlers(
     );
 
     // 35. eve.mission.api.GetCompletedCountRequest -> eve.mission.api.GetCompletedCountResponse
-    let db_mission = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.mission.api.GetCompletedCountRequest",
-        Arc::new(move |ctx, _any, msg| {
+        Arc::new(move |ctx, db, _any, msg| {
             let cid = match extract_u64_checked(msg, 1)?
                 .map(|v| v as i64)
                 .or_else(|| ctx.effective_character_id().map(|c| c as i64))
@@ -804,7 +791,7 @@ pub fn register_handlers(
                     ))
                 }
             };
-            let completed_count = db_mission.with_snapshot(|snap| {
+            let completed_count = db.with_snapshot(|snap| {
                 snap.characters.get(&cid).map(|_| 15u32).unwrap_or(0)
             });
             pb::message("eve.mission.api.GetCompletedCountResponse")
@@ -845,15 +832,14 @@ pub fn register_handlers(
     );
 
     // 37. eve.monolith.character.location.GetRequest -> eve.monolith.character.location.GetResponse
-    let db_mono_loc = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.monolith.character.location.GetRequest",
-        Arc::new(move |ctx, _any, msg| {
+        Arc::new(move |ctx, db, _any, msg| {
             let cid = extract_u64_checked(msg, 1)?
                 .map(|v| v as i64)
                 .or_else(|| ctx.effective_character_id().map(|c| c as i64))
                 .unwrap_or(0);
-            let (sys_id, station_id, structure_id) = db_mono_loc.with_snapshot(|snap| {
+            let (sys_id, station_id, structure_id) = db.with_snapshot(|snap| {
                 if let Some(ch) = snap.characters.get(&cid) {
                     (ch.solar_system_id as u64, ch.station_id, ch.structure_id)
                 } else {

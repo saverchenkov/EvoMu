@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use crate::quasar_gateway::{
-    queue_notice, require_admin_role, NoticeScope, PublicGatewayRouter, QuasarHandlerFn,
+    queue_notice, require_admin_role, NoticeScope, PublicGatewayRouter, QuasarDbHandlerFn,
     STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_NOT_FOUND, STATUS_PRECONDITION_FAILED,
 };
 use super::quasar_achievements::{
@@ -124,10 +124,10 @@ pub fn register_achievement_admin_handlers(
     manager: Arc<AchievementManager>,
 ) {
     // 1. eve_public.achievement.api.admin.AddProgressRequest -> AddProgressResponse
-    let mgr_prog = Arc::clone(&manager);
+    let mgr_prog_base = Arc::clone(&manager);
     let q_prog = Arc::clone(&router.queued_notices);
     let desc_prog = Arc::clone(&router.descriptors);
-    let progress_handler: QuasarHandlerFn = Arc::new(move |ctx, _any, dyn_msg| {
+    let progress_handler: QuasarDbHandlerFn = Arc::new(move |ctx, db, _any, dyn_msg| {
         require_admin_role(ctx)?;
         let Some(cid) = ctx.effective_character_id() else {
             return Err((STATUS_FORBIDDEN, "Active character required".into()));
@@ -144,6 +144,7 @@ pub fn register_achievement_admin_handlers(
             .filter(|&d| d > 0)
             .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing or invalid progress delta".into()))?;
 
+        let mgr_prog = mgr_prog_base.with_db(Arc::clone(db));
         let Some(outcome) = mgr_prog.add_progress_with_outcomes(cid, aid, delta, ctx.now_unix())
         else {
             return Err((STATUS_NOT_FOUND, "Achievement not found".into()));
@@ -168,20 +169,20 @@ pub fn register_achievement_admin_handlers(
         pb::message("eve_public.achievement.api.admin.AddProgressResponse")
             .to_any_or_internal_err()
     });
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.achievement.api.admin.AddProgressRequest",
         Arc::clone(&progress_handler),
     );
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.achievement.api.admin.ProgressAchievementRequest",
         progress_handler,
     );
 
     // 2. eve_public.achievement.api.admin.CompleteRequest -> CompleteResponse
-    let mgr_comp = Arc::clone(&manager);
+    let mgr_comp_base = Arc::clone(&manager);
     let q_comp = Arc::clone(&router.queued_notices);
     let desc_comp = Arc::clone(&router.descriptors);
-    let complete_handler: QuasarHandlerFn = Arc::new(move |ctx, _any, dyn_msg| {
+    let complete_handler: QuasarDbHandlerFn = Arc::new(move |ctx, db, _any, dyn_msg| {
         require_admin_role(ctx)?;
         let Some(cid) = ctx.effective_character_id() else {
             return Err((STATUS_FORBIDDEN, "Active character required".into()));
@@ -191,6 +192,7 @@ pub fn register_achievement_admin_handlers(
             .and_then(extract_u32_ident)
             .filter(|&id| id > 0)
             .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing or invalid achievement ID".into()))?;
+        let mgr_comp = mgr_comp_base.with_db(Arc::clone(db));
         let outcome = mgr_comp.mark_completed_with_outcomes(cid, aid, ctx.now_unix())?;
         mgr_comp.save_to_db();
 
@@ -212,25 +214,25 @@ pub fn register_achievement_admin_handlers(
         pb::message("eve_public.achievement.api.admin.CompleteResponse")
             .to_any_or_internal_err()
     });
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.achievement.api.admin.CompleteRequest",
         Arc::clone(&complete_handler),
     );
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.achievement.api.admin.CompleteAchievementRequest",
         Arc::clone(&complete_handler),
     );
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.achievement.api.admin.UnlockAchievementRequest",
         complete_handler,
     );
 
     // 3. eve_public.achievement.api.admin.ResetRequest -> ResetResponse
-    let mgr = Arc::clone(&manager);
+    let mgr_base = Arc::clone(&manager);
     let q_reset = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.achievement.api.admin.ResetRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             require_admin_role(ctx)?;
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
@@ -240,6 +242,7 @@ pub fn register_achievement_admin_handlers(
                 .and_then(extract_u32_ident)
                 .filter(|&id| id > 0)
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing or invalid achievement ID".into()))?;
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let (_, score_update) = mgr.reset_achievement_with_category_score(cid, aid)?;
             mgr.save_to_db();
             if let Some((cat_id, new_score)) = score_update {
@@ -251,12 +254,13 @@ pub fn register_achievement_admin_handlers(
     );
 
     // 4. eve_public.achievement.api.admin.ResetAllRequest -> ResetAllResponse
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.achievement.api.admin.ResetAllRequest",
-        Arc::new(move |ctx, _any, _dyn| {
+        Arc::new(move |ctx, db, _any, _dyn| {
             require_admin_role(ctx)?;
             if let Some(cid) = ctx.effective_character_id() {
+                let mgr = mgr_base.with_db(Arc::clone(db));
                 mgr.reset_all(cid);
                 mgr.save_to_db();
             }
@@ -266,11 +270,11 @@ pub fn register_achievement_admin_handlers(
     );
 
     // 5. eve_public.achievement.category.api.admin.ResetRequest -> ResetResponse
-    let mgr_cat_reset = Arc::clone(&manager);
+    let mgr_cat_base = Arc::clone(&manager);
     let q_cat_reset = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.achievement.category.api.admin.ResetRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             require_admin_role(ctx)?;
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
@@ -280,6 +284,7 @@ pub fn register_achievement_admin_handlers(
                 .and_then(extract_u32_ident)
                 .filter(|&id| id > 0)
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing category identifier".into()))?;
+            let mgr_cat_reset = mgr_cat_base.with_db(Arc::clone(db));
             mgr_cat_reset.reset_category(cid, cat_id);
 
             queue_category_progressed_notice(&q_cat_reset, cid, cat_id, 0, ctx.now_unix())?;
@@ -352,7 +357,7 @@ fn build_unclaimed_rewards_response(
 
 pub fn register_achievement_handlers(
     router: &PublicGatewayRouter,
-    db: Arc<WorldRepository>,
+    _db: Arc<WorldRepository>,
     manager: Arc<AchievementManager>,
 ) {
     if manager.sde_achievement_count > 0 {
@@ -360,13 +365,14 @@ pub fn register_achievement_handlers(
     }
 
     // 1. eve_public.achievement.api.GetRequest -> GetResponse
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.achievement.api.GetRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let aid_opt = dyn_msg.get(1).and_then(extract_u32_ident);
             let aid = match aid_opt {
                 Some(id) if id > 0 => {
@@ -410,10 +416,10 @@ pub fn register_achievement_handlers(
     );
 
     // 2. eve_public.achievement.category.api.GetRequest -> GetResponse
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.achievement.category.api.GetRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
@@ -422,6 +428,7 @@ pub fn register_achievement_handlers(
                 .and_then(extract_u32_ident)
                 .filter(|&id| id > 0)
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing category identifier".into()))?;
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let score = mgr.category_score(cid, cat_id);
             let reached_milestones = mgr.reached_category_milestones(cid, cat_id);
             let mut msg = pb::message("eve_public.achievement.category.api.GetResponse")
@@ -442,10 +449,10 @@ pub fn register_achievement_handlers(
     );
 
     // 3. eve_public.achievement.showcase.api.GetCharacterScoreRequest -> GetCharacterScoreResponse
-    let mgr_sc = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_sc_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.achievement.showcase.api.GetCharacterScoreRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
@@ -457,6 +464,7 @@ pub fn register_achievement_handlers(
                     .ok_or_else(|| (STATUS_BAD_REQUEST, "Invalid character identifier".into()))?,
             };
 
+            let mgr_sc = mgr_sc_base.with_db(Arc::clone(db));
             let score = mgr_sc.total_character_score(target_cid);
             pb::message("eve_public.achievement.showcase.api.GetCharacterScoreResponse")
                 .set("score", score)
@@ -465,13 +473,14 @@ pub fn register_achievement_handlers(
     );
 
     // 4. eve_public.achievement.reward.api.GetUnclaimedRequest -> GetUnclaimedResponse
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.achievement.reward.api.GetUnclaimedRequest",
-        Arc::new(move |ctx, _any, _dyn| {
+        Arc::new(move |ctx, db, _any, _dyn| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
+            let mgr = mgr_base.with_db(Arc::clone(db));
             build_unclaimed_rewards_response(
                 "eve_public.achievement.reward.api.GetUnclaimedResponse",
                 &mgr,
@@ -481,11 +490,10 @@ pub fn register_achievement_handlers(
     );
 
     // 5. eve_public.achievement.reward.api.ClaimRequest -> ClaimResponse
-    let mgr = Arc::clone(&manager);
-    let db_claim = Arc::clone(&db);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.achievement.reward.api.ClaimRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
@@ -521,6 +529,7 @@ pub fn register_achievement_handlers(
                     );
                 }
             }
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let has_configured_payout = mgr.get_or_init_achievements(cid).into_iter().any(|a| {
                 a.unclaimed_reward_count > 0
                     && (a.def.reward_isk > 0 || a.def.reward_sp > 0)
@@ -533,7 +542,7 @@ pub fn register_achievement_handlers(
                     "No operator-configured achievement reward payouts are claimable; client FSD `achievements.static` ships no server CDN reward definitions".into(),
                 ));
             }
-            let claimed = mgr.claim_rewards_filtered(cid, &db_claim, &filter);
+            let claimed = mgr.claim_rewards_filtered(cid, db, &filter);
             if claimed == 0 {
                 return Err((
                     STATUS_PRECONDITION_FAILED,
@@ -582,10 +591,11 @@ pub fn register_achievement_handlers(
     register_achievement_admin_handlers(router, Arc::clone(&manager));
 
     // 12. eve.achievement.api.GetRequest -> GetResponse
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve.achievement.api.GetRequest",
-        Arc::new(move |ctx, _any, _dyn| {
+        Arc::new(move |ctx, db, _any, _dyn| {
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let score = ctx
                 .effective_character_id()
                 .map(|cid| mgr.total_character_score(cid))
@@ -598,15 +608,16 @@ pub fn register_achievement_handlers(
     );
 
     // 13. eve.achievement.category.api.GetRequest -> GetResponse
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve.achievement.category.api.GetRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let cat_id = dyn_msg
                 .get(1)
                 .and_then(extract_u32_ident)
                 .filter(|&id| id > 0)
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing category identifier".into()))?;
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let score = ctx
                 .effective_character_id()
                 .map(|cid| mgr.category_score(cid, cat_id))
@@ -659,13 +670,14 @@ pub fn register_achievement_handlers(
     );
 
     // 17. eve.achievement.reward.api.GetUnclaimedRequest -> GetUnclaimedResponse
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve.achievement.reward.api.GetUnclaimedRequest",
-        Arc::new(move |ctx, _any, _dyn| {
+        Arc::new(move |ctx, db, _any, _dyn| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
+            let mgr = mgr_base.with_db(Arc::clone(db));
             build_unclaimed_rewards_response(
                 "eve.achievement.reward.api.GetUnclaimedResponse",
                 &mgr,
@@ -675,10 +687,10 @@ pub fn register_achievement_handlers(
     );
 
     // 18. eve.achievement.showcase.api.GetCharacterScoreRequest -> GetCharacterScoreResponse
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve.achievement.showcase.api.GetCharacterScoreRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
@@ -689,6 +701,7 @@ pub fn register_achievement_handlers(
                     .filter(|&id| id > 0)
                     .ok_or_else(|| (STATUS_BAD_REQUEST, "Invalid character identifier".into()))?,
             };
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let score = mgr.total_character_score(target_cid);
             pb::message("eve.achievement.showcase.api.GetCharacterScoreResponse")
                 .set("score", score)

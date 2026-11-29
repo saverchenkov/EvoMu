@@ -64,10 +64,9 @@ pub fn encode_logo_identifier(char_id: u64, ship_type_id: u64) -> Vec<u8> {
 
 pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     // 1. eve_public.entitlement.user.api.GetRequest -> eve_public.entitlement.user.api.GetResponse
-    let db_ent_get = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.entitlement.user.api.GetRequest",
-        Arc::new(move |ctx, _any, _dyn_msg| {
+        Arc::new(move |ctx, db, _any, _dyn_msg| {
             let Some(uid) = ctx.effective_user_id().filter(|&u| u > 0).map(|u| u as u64) else {
                 return Err((
                     crate::quasar_gateway::STATUS_FORBIDDEN,
@@ -75,7 +74,7 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
                 ));
             };
             let now_unix = ctx.now_unix();
-            let active_ents: Vec<(String, Option<u64>)> = read_identity_store(&db_ent_get, |st| {
+            let active_ents: Vec<(String, Option<u64>)> = read_identity_store(db, |st| {
                 let expiries = st.user_entitlement_expiries.get(&uid);
                 let omega_exp = st.omega_subscriptions.get(&uid).copied().filter(|&e| e > now_unix);
                 let mut out = Vec::new();
@@ -135,10 +134,9 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
             true,
         ),
     ] {
-        let db_char_ent = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             req_name,
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 if require_admin {
                     require_admin_role(ctx)?;
                 }
@@ -161,7 +159,7 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
                     };
                     return Err((status, "Character identifier required".to_string()));
                 }
-                let (corp_ships, alliance_ships) = read_identity_store(&db_char_ent, |st| {
+                let (corp_ships, alliance_ships) = read_identity_store(db, |st| {
                     let c = st.char_corp_logo_ships.get(&char_id).cloned().unwrap_or_default();
                     let a = st.char_alliance_logo_ships.get(&char_id).cloned().unwrap_or_default();
                     (c, a)
@@ -189,10 +187,9 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
     }
 
     // 2b. eve.entitlement.character.api.IsEntitledRequest -> IsEntitledResponse
-    let db_is_entitled = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.entitlement.character.api.IsEntitledRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let (is_alliance, target_cid, ship_type_id) =
                 if let Some(DynamicValue::Message(ident)) = dyn_msg.get(1) {
                     let cid = ident.get(1).and_then(extract_nested_seq_id).unwrap_or(0);
@@ -218,7 +215,7 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
                     "Cannot query another character's entitlements without admin role".to_string(),
                 ));
             }
-            let entitled = read_identity_store(&db_is_entitled, |st| {
+            let entitled = read_identity_store(db, |st| {
                 let map = if is_alliance {
                     &st.char_alliance_logo_ships
                 } else {
@@ -293,18 +290,18 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
             false,
         ),
     ] {
-        let db_logo = Arc::clone(&db);
         let pending_logo = Arc::clone(&router.pending_notices);
-        let sink_logo = Arc::clone(&router.macho_notify_sink);
-        router.register_handler(
+        let db_sink_logo = Arc::clone(&router.macho_notify_db_sink);
+        let legacy_sink_logo = Arc::clone(&router.macho_notify_sink);
+        router.register_db_handler(
             req_name,
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 require_admin_role(ctx)?;
                 let Some(caller_cid) = ctx.effective_character_id().filter(|&v| v > 0).map(u64::from) else {
                     return Err((STATUS_UNAUTHORIZED, "Active character session required".into()));
                 };
                 let (target_cid, ship_type_id) = extract_logo_entitlement_target(ctx, dyn_msg)?;
-                with_identity_store(&db_logo, |guard| {
+                with_identity_store(db, |guard| {
                     let map = if is_alliance {
                         &mut guard.char_alliance_logo_ships
                     } else {
@@ -320,9 +317,10 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
                     }
                 });
                 if !is_grant {
-                    super::quasar_cosmetics_live::prune_revoked_logo_entitlement(
-                        &db_logo,
-                        &sink_logo,
+                    super::quasar_cosmetics_live::prune_revoked_logo_entitlement_with_db(
+                        db,
+                        &db_sink_logo,
+                        &legacy_sink_logo,
                         target_cid,
                         ship_type_id as u32,
                         is_alliance,
@@ -360,11 +358,10 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
     }
 
     // 4. eve.entitlement.user.api.GrantRequest -> enqueues GrantedNotice (+ ActivatedNotice if omega)
-    let db_ent_grant = Arc::clone(&db);
     let router_pending = Arc::clone(&router.pending_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve.entitlement.user.api.GrantRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             require_admin_role(ctx)?;
             let now_unix = ctx.now_unix();
             let caller_uid = ctx.effective_user_id().unwrap_or(1) as u64;
@@ -415,7 +412,7 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
                     .or_else(|| expiry_opt.map(|e| e.saturating_sub(now_unix)))
                     .unwrap_or(30 * 86_400)
                     .max(1);
-                let (_next_exp, activated_notice) = db_ent_grant.with_mut_snapshot(|snap| {
+                let (_next_exp, activated_notice) = db.with_mut_snapshot(|snap| {
                     super::quasar_auth_user::try_activate_user_omega_license_in_snapshot(
                         snap, uid, dur_secs, now_unix,
                     )
@@ -427,7 +424,7 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
                         .push((NoticeScope::User(uid as i32), notice));
                 }
             } else {
-                with_identity_store(&db_ent_grant, |guard| {
+                with_identity_store(db, |guard| {
                     let list = guard.user_entitlements.entry(uid).or_default();
                     if !list.contains(&ent_name) {
                         list.push(ent_name.clone());
@@ -460,11 +457,10 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
     );
 
     // 4b. eve.entitlement.user.subscription.api.GrantRequest -> GrantResponse + ActivatedNotice + GrantedNotice
-    let db_sub_grant = Arc::clone(&db);
     let pending_sub = Arc::clone(&router.pending_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve.entitlement.user.subscription.api.GrantRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             require_admin_role(ctx)?;
             let now_unix = ctx.now_unix();
             let Some(DynamicValue::Message(sub_msg)) = dyn_msg.get(1) else {
@@ -489,7 +485,7 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
                 Some(DynamicValue::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
                 _ => "omega".to_string(),
             };
-            let (_next_exp, activated_notice) = db_sub_grant.with_mut_snapshot(|snap| {
+            let (_next_exp, activated_notice) = db.with_mut_snapshot(|snap| {
                 super::quasar_auth_user::try_activate_user_omega_license_in_snapshot(
                     snap,
                     uid,
@@ -517,14 +513,13 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
     );
 
     // 5. eve.membership.GetCharacterAllRequest -> eve.membership.GetCharacterAllResponse
-    let db_mem = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.membership.GetCharacterAllRequest",
-        Arc::new(move |ctx, _any, _dyn_msg| {
+        Arc::new(move |ctx, db, _any, _dyn_msg| {
             let Some(cid) = ctx.effective_character_id().filter(|&v| v > 0).map(i64::from) else {
                 return Err((STATUS_UNAUTHORIZED, "Active character session required".into()));
             };
-            let (corp_id, alliance_id) = db_mem.with_snapshot(|snap| {
+            let (corp_id, alliance_id) = db.with_snapshot(|snap| {
                 if let Some(ch) = snap.characters.get(&cid) {
                     (ch.corporation_id, ch.alliance_id)
                 } else {
@@ -550,10 +545,9 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
     );
 
     // 5b. eve.membership.corporation.GetCharacterRequest -> eve.membership.corporation.GetCharacterResponse
-    let db_corp_mem = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.membership.corporation.GetCharacterRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let Some(cid) = dyn_msg
                 .get(1)
                 .and_then(|v| match v {
@@ -579,7 +573,7 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
                 .effective_character_id()
                 .is_some_and(|caller_cid| i64::from(caller_cid) == cid);
 
-            let (corp_id, title) = db_corp_mem.with_snapshot(|snap| {
+            let (corp_id, title) = db.with_snapshot(|snap| {
                 if let Some(ch) = snap.characters.get(&cid) {
                     let eff = eve_db::corp_role_breakdown(
                         snap,
@@ -615,11 +609,10 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
     );
 
     // 6. eve.character.skill.PurchaseSkillsRequest -> eve.character.skill.PurchaseSkillsResponse (`feat:skills.direct-purchase-inject`)
-    let db_skill_buy = Arc::clone(&db);
     let sde_skill_buy = Arc::clone(&router.sde);
-    router.register_handler(
+    router.register_db_handler(
         "eve.character.skill.PurchaseSkillsRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let char_id = ctx
                 .effective_character_id()
                 .ok_or_else(|| {
@@ -660,7 +653,7 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
             let now_unix = ctx.now_unix();
             let now_ft = (now_unix as i64 + 11_644_473_600) * 10_000_000;
             let res: Result<(Vec<u32>, i64), (u32, String)> =
-                db_skill_buy.try_with_mut_snapshot(|snap| {
+                db.try_with_mut_snapshot(|snap| {
                     let mut total_cost: i64 = 0;
                     let mut costs = Vec::new();
                     for &sk_id in &skill_ids {

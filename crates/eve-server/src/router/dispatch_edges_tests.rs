@@ -1096,15 +1096,18 @@ async fn dispatch_rpc_login_and_select_char_charge_standard_bucket_and_gate_boot
     // both `Login` and `SelectCharacterID` immediately fail with `RateLimited`.
     let ctx_std = edge_ctx();
     let mut empty_std = demo_session(&ctx_std, 9_405, service_roles::ROLE_PLAYER);
+    // Drain at a future pinned timestamp so wall-clock elapsed time during slow
+    // parallel test runs cannot refill standard tokens before Login / SelectCharacterID.
+    let t_pinned = std::time::Instant::now() + std::time::Duration::from_secs(60);
     for _ in 0..(burst + 20) {
-        if let Err(err) = ctx_std
-            .dispatch_rpc(&mut empty_std, "account", None, "GetCashBalance", &[], &kw, None)
-            .await
-        {
-            assert_eq!(err.code, "RateLimited");
+        if !ctx_std.try_consume_rpc_token_at(empty_std.session_id, t_pinned, false) {
             break;
         }
     }
+    assert!(
+        !ctx_std.try_consume_rpc_token_at(empty_std.session_id, t_pinned, false),
+        "standard bucket must be exhausted at t_pinned"
+    );
     assert_eq!(
         ctx_std.bootstrap_tokens_remaining(empty_std.session_id),
         Some(RPC_BOOTSTRAP_BURST_ALLOWANCE)

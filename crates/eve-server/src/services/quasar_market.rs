@@ -165,21 +165,20 @@ fn extract_u64_from_field(dyn_msg: &DynamicQuasarMessage, field_num: u32) -> u64
 
 pub fn register_market_handlers(
     router: &PublicGatewayRouter,
-    db: Arc<WorldRepository>,
+    _db: Arc<WorldRepository>,
     _sde: Arc<SdeRegistry>,
     _descriptors: Arc<QuasarDescriptorRegistry>,
 ) {
     // 1. eve.market.orders.GetOrdersRequest -> eve.market.orders.GetOrdersResponse
-    let db_clone = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.market.orders.GetOrdersRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let caller_cid = ctx.effective_character_id().unwrap_or(0) as i64;
             let region_id = extract_u64_from_field(dyn_msg, 1) as u32;
             let station_id = extract_u64_from_field(dyn_msg, 2) as i64;
             let item_type = extract_u64_from_field(dyn_msg, 3) as u32;
 
-            let out = db_clone.with_snapshot(|snap| {
+            let out = db.with_snapshot(|snap| {
                 let mut msg = pb::message("eve.market.orders.GetOrdersResponse");
                 for o in snap.market_orders.values() {
                     if (region_id == 0 || o.region_id == region_id)
@@ -207,10 +206,9 @@ pub fn register_market_handlers(
     );
 
     // 2. eve.market.orders.GetPublicOpenInRegionRequest -> eve.market.orders.GetPublicOpenInRegionResponse
-    let db_clone = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.market.orders.GetPublicOpenInRegionRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let caller_cid = ctx.effective_character_id().unwrap_or(0) as i64;
             let region_id = extract_u64_from_field(dyn_msg, 1) as u32;
             let no_type_filter = matches!(dyn_msg.get(2), Some(DynamicValue::Bool(true)));
@@ -220,7 +218,7 @@ pub fn register_market_handlers(
                 extract_u64_from_field(dyn_msg, 3) as u32
             };
 
-            let out = db_clone.with_snapshot(|snap| {
+            let out = db.with_snapshot(|snap| {
                 let mut msg = pb::message("eve.market.orders.GetPublicOpenInRegionResponse");
                 for o in snap.market_orders.values() {
                     if (region_id == 0 || o.region_id == region_id)
@@ -241,10 +239,9 @@ pub fn register_market_handlers(
     );
 
     // 3. eve.market.orders.buyorder.GetAllPublicOpenInRegionRequest
-    let db_clone = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.market.orders.buyorder.GetAllPublicOpenInRegionRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let caller_cid = ctx.effective_character_id().unwrap_or(0) as i64;
             let region_id = extract_u64_from_field(dyn_msg, 1) as u32;
             let no_type_filter = matches!(dyn_msg.get(2), Some(DynamicValue::Bool(true)));
@@ -254,7 +251,7 @@ pub fn register_market_handlers(
                 extract_u64_from_field(dyn_msg, 3) as u32
             };
 
-            let out = db_clone.with_snapshot(|snap| {
+            let out = db.with_snapshot(|snap| {
                 let mut msg = pb::message("eve.market.orders.buyorder.GetAllPublicOpenInRegionResponse");
                 for o in snap.market_orders.values() {
                     if o.is_bid
@@ -276,10 +273,9 @@ pub fn register_market_handlers(
     );
 
     // 4. eve.market.orders.sellorder.GetAllPublicOpenInRegionRequest
-    let db_clone = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.market.orders.sellorder.GetAllPublicOpenInRegionRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let caller_cid = ctx.effective_character_id().unwrap_or(0) as i64;
             let region_id = extract_u64_from_field(dyn_msg, 1) as u32;
             let no_type_filter = matches!(dyn_msg.get(2), Some(DynamicValue::Bool(true)));
@@ -289,7 +285,7 @@ pub fn register_market_handlers(
                 extract_u64_from_field(dyn_msg, 3) as u32
             };
 
-            let out = db_clone.with_snapshot(|snap| {
+            let out = db.with_snapshot(|snap| {
                 let mut msg = pb::message("eve.market.orders.sellorder.GetAllPublicOpenInRegionResponse");
                 for o in snap.market_orders.values() {
                     if !o.is_bid
@@ -311,13 +307,12 @@ pub fn register_market_handlers(
     );
 
     // 5. eve.market.orders.GetOpenInStationRequest
-    let db_clone = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.market.orders.GetOpenInStationRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let caller_cid = ctx.effective_character_id().unwrap_or(0) as i64;
             let station_id = extract_u64_from_field(dyn_msg, 1) as i64;
-            let out = db_clone.with_snapshot(|snap| {
+            let out = db.with_snapshot(|snap| {
                 let mut msg = pb::message("eve.market.orders.GetOpenInStationResponse");
                 if !can_caller_view_market_location(snap, caller_cid, station_id) {
                     return msg.to_any();
@@ -336,10 +331,9 @@ pub fn register_market_handlers(
     );
 
     // 6. eve.market.orders.GetOpenInStructureRequest
-    let db_clone = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.market.orders.GetOpenInStructureRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let caller_cid = ctx.effective_character_id().unwrap_or(0) as i64;
             if caller_cid <= 0 {
                 return Err((
@@ -348,7 +342,7 @@ pub fn register_market_handlers(
                 ));
             }
             let structure_id = extract_u64_from_field(dyn_msg, 1) as i64;
-            db_clone.with_snapshot(|snap| -> Result<GoogleAny, (u32, String)> {
+            db.with_snapshot(|snap| -> Result<GoogleAny, (u32, String)> {
                 crate::domain::market_acl::verify_structure_market_query_access(
                     None,
                     snap,
@@ -371,10 +365,9 @@ pub fn register_market_handlers(
     );
 
     // 7. eve.market.orders.GetOpenForCharacterRequest
-    let db_clone = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.market.orders.GetOpenForCharacterRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let req_cid = extract_u64_from_field(dyn_msg, 1) as i64;
             let effective_cid = ctx.effective_character_id().unwrap_or(0) as i64;
             if effective_cid <= 0 {
@@ -393,7 +386,7 @@ pub fn register_market_handlers(
             }
             let target_cid = effective_cid;
 
-            db_clone.with_snapshot(|snap| {
+            db.with_snapshot(|snap| {
                 let mut msg = pb::message("eve.market.orders.GetOpenForCharacterResponse");
                 for o in snap.market_orders.values() {
                     if o.owner_id == target_cid && o.vol_remaining > 0 {
@@ -409,10 +402,9 @@ pub fn register_market_handlers(
     );
 
     // 8. eve.market.orders.GetHistoryForCharacterRequest
-    let db_clone = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.market.orders.GetHistoryForCharacterRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let req_cid = extract_u64_from_field(dyn_msg, 1) as i64;
             let effective_cid = ctx.effective_character_id().unwrap_or(0) as i64;
             if effective_cid <= 0 {
@@ -431,7 +423,7 @@ pub fn register_market_handlers(
             }
             let target_cid = effective_cid;
 
-            db_clone.with_snapshot(|snap| {
+            db.with_snapshot(|snap| {
                 let mut msg = pb::message("eve.market.orders.GetHistoryForCharacterResponse");
                 for o in snap.market_orders.values() {
                     if o.owner_id == target_cid {
@@ -447,12 +439,11 @@ pub fn register_market_handlers(
     );
 
     // 9. eve.market.orders.GetOpenForCorporationRequest
-    let db_clone = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.market.orders.GetOpenForCorporationRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let corp_id = extract_u64_from_field(dyn_msg, 1) as i64;
-            db_clone.with_snapshot(|snap| -> Result<GoogleAny, (u32, String)> {
+            db.with_snapshot(|snap| -> Result<GoogleAny, (u32, String)> {
                 let target_corp = authorize_corp_financial_access(ctx, snap, corp_id)?;
                 let mut msg = pb::message("eve.market.orders.GetOpenForCorporationResponse");
                 for o in snap.market_orders.values() {
@@ -468,12 +459,11 @@ pub fn register_market_handlers(
     );
 
     // 10. eve.market.orders.GetHistoryForCorporationRequest
-    let db_clone = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.market.orders.GetHistoryForCorporationRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let corp_id = extract_u64_from_field(dyn_msg, 1) as i64;
-            db_clone.with_snapshot(|snap| -> Result<GoogleAny, (u32, String)> {
+            db.with_snapshot(|snap| -> Result<GoogleAny, (u32, String)> {
                 let target_corp = authorize_corp_financial_access(ctx, snap, corp_id)?;
                 let mut msg = pb::message("eve.market.orders.GetHistoryForCorporationResponse");
                 for o in snap.market_orders.values() {
@@ -489,13 +479,12 @@ pub fn register_market_handlers(
     );
 
     // 11. eve.market.orders.GetTypesWithActiveOrdersInRegionRequest
-    let db_clone = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.market.orders.GetTypesWithActiveOrdersInRegionRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let caller_cid = ctx.effective_character_id().unwrap_or(0) as i64;
             let region_id = extract_u64_from_field(dyn_msg, 1) as u32;
-            let types = db_clone.with_snapshot(|snap| {
+            let types = db.with_snapshot(|snap| {
                 snap.market_orders
                     .values()
                     .filter(|o| {
@@ -515,15 +504,14 @@ pub fn register_market_handlers(
     );
 
     // 12. eve.market.orders.GetPriceHistoryRequest
-    let db_clone = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.market.orders.GetPriceHistoryRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let caller_cid = ctx.effective_character_id().unwrap_or(0) as i64;
             let region_id = extract_u64_from_field(dyn_msg, 1) as u32;
             let item_type = extract_u64_from_field(dyn_msg, 3) as u32;
 
-            let (avg_cents, count) = db_clone.with_snapshot(|snap| {
+            let (avg_cents, count) = db.with_snapshot(|snap| {
                 let matching = snap
                     .market_orders
                     .values()
@@ -554,15 +542,14 @@ pub fn register_market_handlers(
     );
 
     // 13. eve.market.price.history.GetForRegionAndTypeRequest
-    let db_clone = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.market.price.history.GetForRegionAndTypeRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let caller_cid = ctx.effective_character_id().unwrap_or(0) as i64;
             let region_id = extract_u64_from_field(dyn_msg, 1) as u32;
             let item_type = extract_u64_from_field(dyn_msg, 2) as u32;
 
-            let avg_cents = avg_price_cents_in_region(&db_clone, caller_cid, region_id, item_type);
+            let avg_cents = avg_price_cents_in_region(db, caller_cid, region_id, item_type);
 
             pb::message("eve.market.price.history.GetForRegionAndTypeResponse")
                 .add_with("day_statistics", |stat| {
@@ -575,15 +562,14 @@ pub fn register_market_handlers(
     );
 
     // 14. eve.market.region.GetPriceHistoryForTypeRequest
-    let db_clone = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.market.region.GetPriceHistoryForTypeRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let caller_cid = ctx.effective_character_id().unwrap_or(0) as i64;
             let region_id = extract_u64_from_field(dyn_msg, 1) as u32;
             let item_type = extract_u64_from_field(dyn_msg, 2) as u32;
 
-            let avg_cents = avg_price_cents_in_region(&db_clone, caller_cid, region_id, item_type);
+            let avg_cents = avg_price_cents_in_region(db, caller_cid, region_id, item_type);
 
             pb::message("eve.market.region.GetPriceHistoryForTypeResponse")
                 .add_with("day_statistics", |stat| {
@@ -596,12 +582,11 @@ pub fn register_market_handlers(
     );
 
     // 15. eve.market.price.GetForAllTypesRequest
-    let db_clone = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.market.price.GetForAllTypesRequest",
-        Arc::new(move |ctx, _any, _dyn_msg| {
+        Arc::new(move |ctx, db, _any, _dyn_msg| {
             let caller_cid = ctx.effective_character_id().unwrap_or(0) as i64;
-            let active_types = db_clone.with_snapshot(|snap| {
+            let active_types = db.with_snapshot(|snap| {
                 snap.market_orders
                     .values()
                     .filter(|o| can_caller_view_market_location(snap, caller_cid, o.station_id))
@@ -624,10 +609,9 @@ pub fn register_market_handlers(
     );
 
     // 16. eve.market.character.sellorder.GetRequest
-    let db_clone = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.market.character.sellorder.GetRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let effective_cid = ctx.effective_character_id().unwrap_or(0) as i64;
             if effective_cid <= 0 {
                 return Err((
@@ -636,7 +620,7 @@ pub fn register_market_handlers(
                 ));
             }
             let order_id = extract_u64_from_field(dyn_msg, 1) as i64;
-            db_clone.with_snapshot(|snap| -> Result<GoogleAny, (u32, String)> {
+            db.with_snapshot(|snap| -> Result<GoogleAny, (u32, String)> {
                 let order = snap
                     .market_orders
                     .get(&order_id)
@@ -660,12 +644,11 @@ pub fn register_market_handlers(
     );
 
     // 17. eve.market.corporation.sellorder.GetRequest
-    let db_clone = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.market.corporation.sellorder.GetRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let order_id = extract_u64_from_field(dyn_msg, 1) as i64;
-            db_clone.with_snapshot(|snap| -> Result<GoogleAny, (u32, String)> {
+            db.with_snapshot(|snap| -> Result<GoogleAny, (u32, String)> {
                 let ord = snap
                     .market_orders
                     .get(&order_id)

@@ -707,7 +707,7 @@ pub fn encode_wormhole_identifier(wormhole_id: u64) -> Vec<u8> {
 
 pub fn register_handlers(
     router: &PublicGatewayRouter,
-    db: Arc<WorldRepository>,
+    _db: Arc<WorldRepository>,
     sde: Arc<SdeRegistry>,
 ) {
     // ------------------------------------------------------------------------
@@ -730,13 +730,12 @@ pub fn register_handlers(
     // ------------------------------------------------------------------------
     // 2. Tournament: Arena, Layouts & Rulesets
     // ------------------------------------------------------------------------
-    let db_arena = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.tournament.arena.api.GetAllRequest",
-        Arc::new(move |ctx, _any, msg| {
+        Arc::new(move |ctx, db, _any, msg| {
             let req_sys = extract_u64_checked(msg, 1)?.map(|v| v as u32).filter(|&s| s > 0);
             let caller_sys = ctx.effective_character_id()
-                .and_then(|cid| db_arena.with_snapshot(|s| s.characters.get(&(cid as i64)).map(|c| c.solar_system_id)))
+                .and_then(|cid| db.with_snapshot(|s| s.characters.get(&(cid as i64)).map(|c| c.solar_system_id)))
                 .filter(|&s| s > 0);
             let sys_id = req_sys.or(caller_sys).unwrap_or(0);
             pb::message("eve.tournament.arena.api.GetAllResponse")
@@ -973,12 +972,11 @@ pub fn register_handlers(
     // ------------------------------------------------------------------------
     // 6. War: Get, GetAll, DestructionStats, Allies
     // ------------------------------------------------------------------------
-    let db_war = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.war.GetRequest",
-        Arc::new(move |_ctx, _any, msg| {
+        Arc::new(move |_ctx, db, _any, msg| {
             let war_id = extract_required_u64(msg, 1, "war")?;
-            let (agg, def, mut_war, open) = db_war.with_snapshot(|snap| {
+            let (agg, def, mut_war, open) = db.with_snapshot(|snap| {
                 if let Some(w) = snap.wars.get(&(war_id as i64)) {
                     (w.aggressor_corp_id as u64, w.defender_corp_id as u64, w.mutual, true)
                 } else {
@@ -992,11 +990,10 @@ pub fn register_handlers(
         }),
     );
 
-    let db_all_wars = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.war.GetAllRequest",
-        Arc::new(move |_ctx, _any, _msg| {
-            let war_ids: Vec<u64> = db_all_wars.with_snapshot(|snap| {
+        Arc::new(move |_ctx, db, _any, _msg| {
+            let war_ids: Vec<u64> = db.with_snapshot(|snap| {
                 snap.wars.keys().map(|&wid| wid as u64).collect()
             });
             let mut b = pb::message("eve.war.GetAllResponse");

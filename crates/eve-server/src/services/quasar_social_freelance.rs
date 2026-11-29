@@ -148,8 +148,8 @@ fn build_freelance_map_from_snap(
 #[derive(Default)]
 pub struct QuasarFreelanceState {
     pub db: Option<Arc<WorldRepository>>,
-    pub projects: RwLock<HashMap<Vec<u8>, FreelanceProjectRecord>>,
-    pub next_seq: AtomicU64,
+    pub projects: Arc<RwLock<HashMap<Vec<u8>, FreelanceProjectRecord>>>,
+    pub next_seq: Arc<AtomicU64>,
 }
 
 impl QuasarFreelanceState {
@@ -157,9 +157,17 @@ impl QuasarFreelanceState {
         let (projects_map, next_id) = db.with_snapshot(build_freelance_map_from_snap);
         Arc::new(Self {
             db: Some(db),
-            projects: RwLock::new(projects_map),
-            next_seq: AtomicU64::new(next_id.max(1)),
+            projects: Arc::new(RwLock::new(projects_map)),
+            next_seq: Arc::new(AtomicU64::new(next_id.max(1))),
         })
+    }
+
+    pub fn with_db(&self, db: Arc<WorldRepository>) -> Self {
+        Self {
+            db: Some(db),
+            projects: Arc::clone(&self.projects),
+            next_seq: Arc::clone(&self.next_seq),
+        }
     }
 
     pub fn refresh_from_db(&self, now_unix: u64) {
@@ -274,11 +282,12 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     let sde_create = Arc::clone(&router.sde);
 
     // 1. CreateRequest -> CreateResponse
-    let state_create = Arc::clone(&state);
+    let state_create_base = Arc::clone(&state);
     let q_create = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.freelance.project.api.CreateRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, req_db, _any, dyn_msg| {
+            let state_create = state_create_base.with_db(Arc::clone(req_db));
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_UNAUTHENTICATED, "Unauthenticated".into()));
             };
@@ -491,10 +500,11 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     );
 
     // 2. GetRequest -> GetResponse
-    let state_get = Arc::clone(&state);
-    router.register_handler(
+    let state_get_base = Arc::clone(&state);
+    router.register_db_handler(
         "eve_public.freelance.project.api.GetRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, req_db, _any, dyn_msg| {
+            let state_get = state_get_base.with_db(Arc::clone(req_db));
             let uuid = extract_uuid(dyn_msg.get(1))
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing project UUID".to_string()))?;
             state_get.refresh_from_db(ctx_now_unix(ctx));
@@ -522,10 +532,11 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     );
 
     // 3. GetForManagerRequest -> GetForManagerResponse
-    let state_mgr = Arc::clone(&state);
-    router.register_handler(
+    let state_mgr_base = Arc::clone(&state);
+    router.register_db_handler(
         "eve_public.freelance.project.api.GetForManagerRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, req_db, _any, dyn_msg| {
+            let state_mgr = state_mgr_base.with_db(Arc::clone(req_db));
             let uuid = extract_uuid(dyn_msg.get(1))
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing project UUID".to_string()))?;
             state_mgr.refresh_from_db(ctx_now_unix(ctx));
@@ -556,10 +567,11 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     );
 
     // 4. GetAllActiveForCorporationRequest -> GetAllActiveForCorporationResponse
-    let state_all_corp = Arc::clone(&state);
-    router.register_handler(
+    let state_all_corp_base = Arc::clone(&state);
+    router.register_db_handler(
         "eve_public.freelance.project.api.GetAllActiveForCorporationRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, req_db, _any, dyn_msg| {
+            let state_all_corp = state_all_corp_base.with_db(Arc::clone(req_db));
             let corpid = extract_id(dyn_msg.get(1))
                 .map(|v| v as u32)
                 .or_else(|| ctx.effective_corporation_id())
@@ -583,10 +595,11 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     );
 
     // 5. GetAllActiveRequest -> GetAllActiveResponse
-    let state_all_act = Arc::clone(&state);
-    router.register_handler(
+    let state_all_act_base = Arc::clone(&state);
+    router.register_db_handler(
         "eve_public.freelance.project.api.GetAllActiveRequest",
-        Arc::new(move |ctx, _any, _dyn_msg| {
+        Arc::new(move |ctx, req_db, _any, _dyn_msg| {
+            let state_all_act = state_all_act_base.with_db(Arc::clone(req_db));
             state_all_act.refresh_from_db(ctx_now_unix(ctx));
             let projects = state_all_act.projects.read().unwrap_or_else(|e| e.into_inner());
             let mut uuids: Vec<Vec<u8>> = projects
@@ -605,10 +618,11 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     );
 
     // 6. GetAllInactiveRequest -> GetAllInactiveResponse
-    let state_all_inact = Arc::clone(&state);
-    router.register_handler(
+    let state_all_inact_base = Arc::clone(&state);
+    router.register_db_handler(
         "eve_public.freelance.project.api.GetAllInactiveRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, req_db, _any, dyn_msg| {
+            let state_all_inact = state_all_inact_base.with_db(Arc::clone(req_db));
             state_all_inact.refresh_from_db(ctx_now_unix(ctx));
             let projects = state_all_inact.projects.read().unwrap_or_else(|e| e.into_inner());
             let mut uuids: Vec<Vec<u8>> = projects
@@ -629,10 +643,11 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     );
 
     // 7. GetAllBroadcastedRequest -> GetAllBroadcastedResponse
-    let state_bcast = Arc::clone(&state);
-    router.register_handler(
+    let state_bcast_base = Arc::clone(&state);
+    router.register_db_handler(
         "eve_public.freelance.project.api.GetAllBroadcastedRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, req_db, _any, dyn_msg| {
+            let state_bcast = state_bcast_base.with_db(Arc::clone(req_db));
             state_bcast.refresh_from_db(ctx_now_unix(ctx));
             let projects = state_bcast.projects.read().unwrap_or_else(|e| e.into_inner());
             let Some(sys_id) = (match dyn_msg.get(1) {
@@ -668,10 +683,11 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     );
 
     // 8. GetAllCommittedRequest -> GetAllCommittedResponse
-    let state_comm = Arc::clone(&state);
-    router.register_handler(
+    let state_comm_base = Arc::clone(&state);
+    router.register_db_handler(
         "eve_public.freelance.project.api.GetAllCommittedRequest",
-        Arc::new(move |ctx, _any, _dyn_msg| {
+        Arc::new(move |ctx, req_db, _any, _dyn_msg| {
+            let state_comm = state_comm_base.with_db(Arc::clone(req_db));
             let cid = ctx
                 .effective_character_id()
                 .ok_or_else(|| (STATUS_FORBIDDEN, "Character required".to_string()))?;
@@ -694,10 +710,11 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     );
 
     // 8b. GetAllUnredeemedRequest -> GetAllUnredeemedResponse
-    let state_unred = Arc::clone(&state);
-    router.register_handler(
+    let state_unred_base = Arc::clone(&state);
+    router.register_db_handler(
         "eve_public.freelance.project.api.GetAllUnredeemedRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, req_db, _any, dyn_msg| {
+            let state_unred = state_unred_base.with_db(Arc::clone(req_db));
             let cid = ctx
                 .effective_character_id()
                 .ok_or_else(|| (STATUS_FORBIDDEN, "Character required".to_string()))?;
@@ -722,10 +739,11 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     );
 
     // 9. GetParticipationDetailsRequest -> GetParticipationDetailsResponse
-    let state_entry = Arc::clone(&state);
-    router.register_handler(
+    let state_entry_base = Arc::clone(&state);
+    router.register_db_handler(
         "eve_public.freelance.project.api.GetParticipationDetailsRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, req_db, _any, dyn_msg| {
+            let state_entry = state_entry_base.with_db(Arc::clone(req_db));
             let uuid = extract_uuid(dyn_msg.get(1))
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing project UUID".to_string()))?;
             state_entry.refresh_from_db(ctx_now_unix(ctx));
@@ -760,10 +778,11 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     );
 
     // 10. GetStatsRequest -> GetStatsResponse
-    let state_stats = Arc::clone(&state);
-    router.register_handler(
+    let state_stats_base = Arc::clone(&state);
+    router.register_db_handler(
         "eve_public.freelance.project.api.GetStatsRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, req_db, _any, dyn_msg| {
+            let state_stats = state_stats_base.with_db(Arc::clone(req_db));
             state_stats.refresh_from_db(ctx_now_unix(ctx));
             let projects = state_stats.projects.read().unwrap_or_else(|e| e.into_inner());
             let mut requested_uuids = Vec::new();
@@ -839,11 +858,12 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     );
 
     // 14. CommitRequest -> CommitResponse
-    let state_commit = Arc::clone(&state);
+    let state_commit_base = Arc::clone(&state);
     let q_commit = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.freelance.project.api.CommitRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, req_db, _any, dyn_msg| {
+            let state_commit = state_commit_base.with_db(Arc::clone(req_db));
             let uuid = extract_uuid(dyn_msg.get(1))
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing project UUID".into()))?;
             let Some(cid) = ctx.effective_character_id() else {
@@ -906,11 +926,12 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     );
 
     // 15. ResignRequest -> ResignResponse
-    let state_abandon = Arc::clone(&state);
+    let state_abandon_base = Arc::clone(&state);
     let q_abandon = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.freelance.project.api.ResignRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, req_db, _any, dyn_msg| {
+            let state_abandon = state_abandon_base.with_db(Arc::clone(req_db));
             let uuid = extract_uuid(dyn_msg.get(1)).ok_or_else(|| (STATUS_BAD_REQUEST, "Missing project UUID".into()))?;
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Character required".into()));
@@ -950,11 +971,12 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     );
 
     // 16. KickRequest -> KickResponse
-    let state_kick = Arc::clone(&state);
+    let state_kick_base = Arc::clone(&state);
     let q_kick = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.freelance.project.api.KickRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, req_db, _any, dyn_msg| {
+            let state_kick = state_kick_base.with_db(Arc::clone(req_db));
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_UNAUTHENTICATED, "Unauthenticated".into()));
             };
@@ -993,11 +1015,12 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     );
 
     // CloseRequest -> CloseResponse
-    let state_close_cmd = Arc::clone(&state);
+    let state_close_cmd_base = Arc::clone(&state);
     let q_close_cmd = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.freelance.project.api.CloseRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, req_db, _any, dyn_msg| {
+            let state_close_cmd = state_close_cmd_base.with_db(Arc::clone(req_db));
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_UNAUTHENTICATED, "Unauthenticated".into()));
             };
@@ -1041,10 +1064,11 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     );
 
     // Admin/Manager SetNameRequest & SetDescriptionRequest
-    let state_set_name = Arc::clone(&state);
-    router.register_handler(
+    let state_set_name_base = Arc::clone(&state);
+    router.register_db_handler(
         "eve.freelance.project.api.admin.SetNameRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, req_db, _any, dyn_msg| {
+            let state_set_name = state_set_name_base.with_db(Arc::clone(req_db));
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_UNAUTHENTICATED, "Unauthenticated".into()));
             };
@@ -1081,10 +1105,11 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
         }),
     );
 
-    let state_set_desc = Arc::clone(&state);
-    router.register_handler(
+    let state_set_desc_base = Arc::clone(&state);
+    router.register_db_handler(
         "eve.freelance.project.api.admin.SetDescriptionRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, req_db, _any, dyn_msg| {
+            let state_set_desc = state_set_desc_base.with_db(Arc::clone(req_db));
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_UNAUTHENTICATED, "Unauthenticated".into()));
             };
@@ -1119,11 +1144,12 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     );
 
     // 17. RedeemRewardRequest -> RedeemRewardResponse
-    let state_redeem = Arc::clone(&state);
+    let state_redeem_base = Arc::clone(&state);
     let q_redeem = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.freelance.project.api.RedeemRewardRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, req_db, _any, dyn_msg| {
+            let state_redeem = state_redeem_base.with_db(Arc::clone(req_db));
             let uuid = extract_uuid(dyn_msg.get(1))
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing project UUID".into()))?;
             let Some(cid) = ctx.effective_character_id() else {

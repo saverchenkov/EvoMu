@@ -41,11 +41,19 @@ use super::social_corp_fleet::social_corp_projects::{
 #[derive(Default)]
 pub struct QuasarCorpState {
     pub db: Option<Arc<WorldRepository>>,
-    pub skill_plans: RwLock<HashMap<u64, CorpSkillPlanRecord>>,
-    pub id_counters: RwLock<(u64, u64, u64)>,
+    pub skill_plans: Arc<RwLock<HashMap<u64, CorpSkillPlanRecord>>>,
+    pub id_counters: Arc<RwLock<(u64, u64, u64)>>,
 }
 
 impl QuasarCorpState {
+    pub fn with_db(&self, db: Arc<WorldRepository>) -> Self {
+        Self {
+            db: Some(db),
+            skill_plans: Arc::clone(&self.skill_plans),
+            id_counters: Arc::clone(&self.id_counters),
+        }
+    }
+
     pub fn from_db(db: Arc<WorldRepository>) -> Arc<Self> {
         let (plans_map, max_goal, saved_counters) = db.with_snapshot(|snap| {
             let mut plans = HashMap::new();
@@ -79,12 +87,12 @@ impl QuasarCorpState {
 
         Arc::new(Self {
             db: Some(db),
-            skill_plans: RwLock::new(plans_map),
-            id_counters: RwLock::new((
+            skill_plans: Arc::new(RwLock::new(plans_map)),
+            id_counters: Arc::new(RwLock::new((
                 saved_counters.0.max(1).max(max_plan + 1),
                 saved_counters.1.max(1).max(max_ms + 1),
                 saved_counters.2.max(101).max(max_goal + 1),
-            )),
+            ))),
         })
     }
 
@@ -423,12 +431,13 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
     }
 
     // 5. CreateRequest -> CreateResponse
-    let state_sp_create = Arc::clone(&state);
+    let state_sp_base = Arc::clone(&state);
     let sde_sp_create = Arc::clone(&router.sde);
     let q_sp_create = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.corporation.skill.plan.CreateRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
+            let state_sp_create = state_sp_base.with_db(Arc::clone(db));
             let (_cid, corpid) = check_corp_admin_role(ctx, state_sp_create.db.as_ref())?;
             let Some(DynamicValue::Message(attr)) = dyn_msg.get(1) else {
                 return Err((STATUS_BAD_REQUEST, "Missing skill plan attributes".into()));
@@ -476,10 +485,11 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
     );
 
     // 6. GetAllRequest -> GetAllResponse
-    let state_sp_all = Arc::clone(&state);
-    router.register_handler(
+    let state_sp_base = Arc::clone(&state);
+    router.register_db_handler(
         "eve_public.corporation.skill.plan.GetAllRequest",
-        Arc::new(move |ctx, _any, _dyn_msg| {
+        Arc::new(move |ctx, db, _any, _dyn_msg| {
+            let state_sp_all = state_sp_base.with_db(Arc::clone(db));
             let corpid = resolve_corp_id(ctx, state_sp_all.db.as_ref())?;
             let plans = state_sp_all.skill_plans.read().unwrap_or_else(|e| e.into_inner());
             let mut resp = pb::message("eve_public.corporation.skill.plan.GetAllResponse");
@@ -497,8 +507,9 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
     );
 
     // 7. GetRequest & GetSharedRequest -> GetResponse
-    let state_sp_get = Arc::clone(&state);
-    let get_plan_fn: crate::quasar_gateway::QuasarHandlerFn = Arc::new(move |ctx: &AuthoritativeContext, any: &GoogleAny, dyn_msg: &DynamicQuasarMessage| {
+    let state_sp_base = Arc::clone(&state);
+    let get_plan_fn: crate::quasar_gateway::QuasarDbHandlerFn = Arc::new(move |ctx, db, any, dyn_msg| {
+        let state_sp_get = state_sp_base.with_db(Arc::clone(db));
         let plan_id = extract_id(dyn_msg.get(1)).ok_or((STATUS_BAD_REQUEST, "Missing skill_plan Identifier.uuid".into()))?;
         let caller_corpid = if any.type_url.ends_with("GetSharedRequest") {
             None
@@ -530,15 +541,16 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
             .to_any()
             .map_err(|e| (STATUS_INTERNAL_ERROR, e.to_string()))
     });
-    router.register_handler("eve_public.corporation.skill.plan.GetRequest", Arc::clone(&get_plan_fn));
-    router.register_handler("eve_public.corporation.skill.plan.GetSharedRequest", get_plan_fn);
+    router.register_db_handler("eve_public.corporation.skill.plan.GetRequest", Arc::clone(&get_plan_fn));
+    router.register_db_handler("eve_public.corporation.skill.plan.GetSharedRequest", get_plan_fn);
 
     // 8. DeleteRequest -> DeleteResponse
-    let state_sp_del = Arc::clone(&state);
+    let state_sp_base = Arc::clone(&state);
     let q_sp_del = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.corporation.skill.plan.DeleteRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
+            let state_sp_del = state_sp_base.with_db(Arc::clone(db));
             let (_cid, corpid) = check_corp_admin_role(ctx, state_sp_del.db.as_ref())?;
             let plan_id = extract_id(dyn_msg.get(1)).ok_or((STATUS_BAD_REQUEST, "Missing skill_plan Identifier.uuid".into()))?;
             {
@@ -555,11 +567,12 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
     );
 
     // 9. SetNameRequest -> SetNameResponse
-    let state_sp_name = Arc::clone(&state);
+    let state_sp_base = Arc::clone(&state);
     let q_sp_name = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.corporation.skill.plan.SetNameRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
+            let state_sp_name = state_sp_base.with_db(Arc::clone(db));
             let (_cid, corpid) = check_corp_admin_role(ctx, state_sp_name.db.as_ref())?;
             let plan_id = extract_id(dyn_msg.get(1)).ok_or((STATUS_BAD_REQUEST, "Missing skill_plan Identifier.uuid".into()))?;
             let new_name = match dyn_msg.get(2) {
@@ -579,11 +592,12 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
     );
 
     // 10. SetDescriptionRequest -> SetDescriptionResponse
-    let state_sp_desc = Arc::clone(&state);
+    let state_sp_base = Arc::clone(&state);
     let q_sp_desc = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.corporation.skill.plan.SetDescriptionRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
+            let state_sp_desc = state_sp_base.with_db(Arc::clone(db));
             let (_cid, corpid) = check_corp_admin_role(ctx, state_sp_desc.db.as_ref())?;
             let plan_id = extract_id(dyn_msg.get(1)).ok_or((STATUS_BAD_REQUEST, "Missing skill_plan Identifier.uuid".into()))?;
             let new_desc = match dyn_msg.get(2) {
@@ -604,11 +618,12 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
     );
 
     // 11. SetCategoryRequest -> SetCategoryResponse
-    let state_sp_cat = Arc::clone(&state);
+    let state_sp_base = Arc::clone(&state);
     let q_sp_cat = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.corporation.skill.plan.SetCategoryRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
+            let state_sp_cat = state_sp_base.with_db(Arc::clone(db));
             let (_cid, corpid) = check_corp_admin_role(ctx, state_sp_cat.db.as_ref())?;
             let plan_id = extract_id(dyn_msg.get(1)).ok_or((STATUS_BAD_REQUEST, "Missing skill_plan Identifier.uuid".into()))?;
             let cat_id = extract_id(dyn_msg.get(2)).ok_or((STATUS_BAD_REQUEST, "Missing category Identifier".into()))? as u32;
@@ -625,12 +640,13 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
     );
 
     // 12. SetSkillRequirementsRequest -> SetSkillRequirementsResponse
-    let state_sp_req = Arc::clone(&state);
+    let state_sp_base = Arc::clone(&state);
     let sde_sp_req = Arc::clone(&router.sde);
     let q_sp_req = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.corporation.skill.plan.SetSkillRequirementsRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
+            let state_sp_req = state_sp_base.with_db(Arc::clone(db));
             let (_cid, corpid) = check_corp_admin_role(ctx, state_sp_req.db.as_ref())?;
             let plan_id = extract_id(dyn_msg.get(1)).ok_or((STATUS_BAD_REQUEST, "Missing skill_plan Identifier.uuid".into()))?;
             let reqs = parse_corp_skill_reqs(dyn_msg.get(2), &sde_sp_req)?;
@@ -647,10 +663,11 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
     );
 
     // 13. Milestones: GetAllRequest -> GetAllResponse
-    let state_ms_all = Arc::clone(&state);
-    router.register_handler(
+    let state_ms_base = Arc::clone(&state);
+    router.register_db_handler(
         "eve_public.corporation.skill.plan.milestone.GetAllRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
+            let state_ms_all = state_ms_base.with_db(Arc::clone(db));
             let plan_id = extract_id(dyn_msg.get(1)).ok_or((STATUS_BAD_REQUEST, "Missing skill_plan Identifier.uuid".into()))?;
             let plans = state_ms_all.skill_plans.read().unwrap_or_else(|e| e.into_inner());
             let plan = plans.get(&plan_id).ok_or((STATUS_NOT_FOUND, "Corporation skill plan not found".into()))?;
@@ -708,9 +725,10 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
     );
 
     // 14. Milestones: CreateRequest -> CreateResponse
-    let state_ms_create = Arc::clone(&state);
+    let state_ms_base = Arc::clone(&state);
     let q_ms_create = Arc::clone(&router.queued_notices);
-    let ms_create_fn: crate::quasar_gateway::QuasarHandlerFn = Arc::new(move |ctx, _any, dyn_msg| {
+    let ms_create_fn: crate::quasar_gateway::QuasarDbHandlerFn = Arc::new(move |ctx, db, _any, dyn_msg| {
+        let state_ms_create = state_ms_base.with_db(Arc::clone(db));
         let (_cid, corpid) = check_corp_admin_role(ctx, state_ms_create.db.as_ref())?;
         let (plan_id, desc) = match dyn_msg.get(1) {
             Some(DynamicValue::Message(m)) => {
@@ -736,14 +754,15 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
             .to_any()
             .map_err(|e| (STATUS_INTERNAL_ERROR, e.to_string()))
     });
-    router.register_handler("eve_public.corporation.skill.plan.milestone.CreateRequest", ms_create_fn);
+    router.register_db_handler("eve_public.corporation.skill.plan.milestone.CreateRequest", ms_create_fn);
 
     // 15. Milestones: DeleteRequest -> DeleteResponse
-    let state_ms_del = Arc::clone(&state);
+    let state_ms_base = Arc::clone(&state);
     let q_ms_del = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.corporation.skill.plan.milestone.DeleteRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
+            let state_ms_del = state_ms_base.with_db(Arc::clone(db));
             let (_cid, corpid) = check_corp_admin_role(ctx, state_ms_del.db.as_ref())?;
             let mid = extract_id(dyn_msg.get(1)).ok_or((STATUS_BAD_REQUEST, "Missing milestone Identifier.uuid".into()))?;
             {
@@ -764,11 +783,12 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
     );
 
     // 16. Milestones: SetDescriptionRequest -> SetDescriptionResponse
-    let state_ms_desc = Arc::clone(&state);
+    let state_ms_base = Arc::clone(&state);
     let q_ms_desc = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.corporation.skill.plan.milestone.SetDescriptionRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
+            let state_ms_desc = state_ms_base.with_db(Arc::clone(db));
             let (_cid, corpid) = check_corp_admin_role(ctx, state_ms_desc.db.as_ref())?;
             let mid = extract_id(dyn_msg.get(1)).ok_or((STATUS_BAD_REQUEST, "Missing milestone Identifier.uuid".into()))?;
             let desc = match dyn_msg.get(2) {
@@ -812,10 +832,11 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
     }
 
     // 37. eve_public.corporationgoal.api.GetAllRequest -> GetAllResponse
-    let state_cg_all = Arc::clone(&state);
-    router.register_handler(
+    let state_cg_base = Arc::clone(&state);
+    router.register_db_handler(
         "eve_public.corporationgoal.api.GetAllRequest",
-        Arc::new(move |ctx, _any, _dyn_msg| {
+        Arc::new(move |ctx, db, _any, _dyn_msg| {
+            let state_cg_all = state_cg_base.with_db(Arc::clone(db));
             let corpid = resolve_corp_id(ctx, state_cg_all.db.as_ref())?;
             let mut ids = Vec::new();
             if let Some(ref db) = state_cg_all.db {
@@ -842,10 +863,11 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
     );
 
     // 38. eve_public.corporationgoal.api.GetActiveRequest -> GetActiveResponse
-    let state_cg_act = Arc::clone(&state);
-    router.register_handler(
+    let state_cg_base = Arc::clone(&state);
+    router.register_db_handler(
         "eve_public.corporationgoal.api.GetActiveRequest",
-        Arc::new(move |ctx, _any, _dyn_msg| {
+        Arc::new(move |ctx, db, _any, _dyn_msg| {
+            let state_cg_act = state_cg_base.with_db(Arc::clone(db));
             let corpid = resolve_corp_id(ctx, state_cg_act.db.as_ref())?;
             let mut ids = Vec::new();
             if let Some(ref db) = state_cg_act.db {
@@ -876,10 +898,11 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
     );
 
     // 39. eve_public.corporationgoal.api.GetInactiveRequest -> GetInactiveResponse
-    let state_cg_inact = Arc::clone(&state);
-    router.register_handler(
+    let state_cg_base = Arc::clone(&state);
+    router.register_db_handler(
         "eve_public.corporationgoal.api.GetInactiveRequest",
-        Arc::new(move |ctx, _any, _dyn_msg| {
+        Arc::new(move |ctx, db, _any, _dyn_msg| {
+            let state_cg_inact = state_cg_base.with_db(Arc::clone(db));
             let corpid = resolve_corp_id(ctx, state_cg_inact.db.as_ref())?;
             let mut ids = Vec::new();
             if let Some(ref db) = state_cg_inact.db {
@@ -910,10 +933,11 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
     );
 
     // 40. eve_public.corporationgoal.api.GetContributorSummariesForGoalRequest -> GetContributorSummariesForGoalResponse
-    let state_cg_summ = Arc::clone(&state);
-    router.register_handler(
+    let state_cg_base = Arc::clone(&state);
+    router.register_db_handler(
         "eve_public.corporationgoal.api.GetContributorSummariesForGoalRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
+            let state_cg_summ = state_cg_base.with_db(Arc::clone(db));
             let corpid = resolve_corp_id(ctx, state_cg_summ.db.as_ref())?;
             let goal_id = extract_goal_id(dyn_msg.get(1))
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing corporation goal Identifier".into()))?;
@@ -962,15 +986,16 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
     );
 
     // 41. eve_public.corporationgoal.api.GetMyContributorSummaryForGoalRequest -> GetMyContributorSummaryForGoalResponse
-    let state_cg_mysumm = Arc::clone(&state);
-    router.register_handler(
+    let state_cg_base = Arc::clone(&state);
+    router.register_db_handler(
         "eve_public.corporationgoal.api.GetMyContributorSummaryForGoalRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let cid = ctx
                 .effective_character_id()
                 .ok_or_else(|| (STATUS_UNAUTHORIZED, "Character authentication required".into()))?;
             let goal_id = extract_goal_id(dyn_msg.get(1))
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing corporation goal Identifier".into()))?;
+            let state_cg_mysumm = state_cg_base.with_db(Arc::clone(db));
             let Some(ref db) = state_cg_mysumm.db else {
                 return Err((STATUS_NOT_FOUND, "Corporation goal not found".into()));
             };
@@ -1001,13 +1026,14 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
     );
 
     // 42. eve_public.corporationgoal.api.GetMyContributorSummariesRequest -> GetMyContributorSummariesResponse
-    let state_cg_mysumms = Arc::clone(&state);
-    router.register_handler(
+    let state_cg_base = Arc::clone(&state);
+    router.register_db_handler(
         "eve_public.corporationgoal.api.GetMyContributorSummariesRequest",
-        Arc::new(move |ctx, _any, _dyn_msg| {
+        Arc::new(move |ctx, db, _any, _dyn_msg| {
             let cid = ctx
                 .effective_character_id()
                 .ok_or_else(|| (STATUS_UNAUTHORIZED, "Character authentication required".into()))?;
+            let state_cg_mysumms = state_cg_base.with_db(Arc::clone(db));
             let mut entries = Vec::new();
             if let Some(ref db) = state_cg_mysumms.db {
                 db.with_snapshot(|snap| {
@@ -1044,13 +1070,14 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
     );
 
     // 43. eve_public.corporationgoal.api.GetMineWithRewardsRequest -> GetMineWithRewardsResponse
-    let state_cg_rewards = Arc::clone(&state);
-    router.register_handler(
+    let state_cg_base = Arc::clone(&state);
+    router.register_db_handler(
         "eve_public.corporationgoal.api.GetMineWithRewardsRequest",
-        Arc::new(move |ctx, _any, _dyn_msg| {
+        Arc::new(move |ctx, db, _any, _dyn_msg| {
             let cid = ctx
                 .effective_character_id()
                 .ok_or_else(|| (STATUS_UNAUTHORIZED, "Character authentication required".into()))?;
+            let state_cg_rewards = state_cg_base.with_db(Arc::clone(db));
             let mut reward_ids = Vec::new();
             if let Some(ref db) = state_cg_rewards.db {
                 db.with_snapshot(|snap| {
@@ -1082,16 +1109,17 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
     );
 
     // 44. eve_public.corporationgoal.api.RedeemMyRewardsRequest -> RedeemMyRewardsResponse
-    let state_cg_redeem = Arc::clone(&state);
+    let state_cg_base = Arc::clone(&state);
     let q_cg_redeem = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.corporationgoal.api.RedeemMyRewardsRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let cid = ctx
                 .effective_character_id()
                 .ok_or_else(|| (STATUS_UNAUTHORIZED, "Character authentication required".into()))?;
             let goal_id = extract_goal_id(dyn_msg.get(1))
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing corporation goal Identifier".into()))?;
+            let state_cg_redeem = state_cg_base.with_db(Arc::clone(db));
             let Some(ref db) = state_cg_redeem.db else {
                 return Err((STATUS_PRECONDITION_FAILED, "Database unavailable for reward payout".into()));
             };
@@ -1120,14 +1148,15 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
     );
 
     // 45. eve_public.corporationgoal.api.RedeemAllMyRewardsRequest -> RedeemAllMyRewardsResponse
-    let state_cg_redeem_all = Arc::clone(&state);
+    let state_cg_base = Arc::clone(&state);
     let q_cg_redeem_all = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.corporationgoal.api.RedeemAllMyRewardsRequest",
-        Arc::new(move |ctx, _any, _dyn_msg| {
+        Arc::new(move |ctx, db, _any, _dyn_msg| {
             let cid = ctx
                 .effective_character_id()
                 .ok_or_else(|| (STATUS_UNAUTHORIZED, "Character authentication required".into()))?;
+            let state_cg_redeem_all = state_cg_base.with_db(Arc::clone(db));
             let Some(ref db) = state_cg_redeem_all.db else {
                 return Err((STATUS_PRECONDITION_FAILED, "Database unavailable for reward payout".into()));
             };
@@ -1153,10 +1182,11 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
     );
 
     // 46. eve.corporationgoal.api.GetAllRequest -> GetAllResponse
-    let state_cg_internal = Arc::clone(&state);
-    router.register_handler(
+    let state_cg_base = Arc::clone(&state);
+    router.register_db_handler(
         "eve.corporationgoal.api.GetAllRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
+            let state_cg_internal = state_cg_base.with_db(Arc::clone(db));
             let caller_corpid = resolve_corp_id(ctx, state_cg_internal.db.as_ref())?;
             let corpid = extract_id(dyn_msg.get(1))
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing corporation Identifier".into()))? as u32;
@@ -1187,10 +1217,11 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
     );
 
     // 47. eve.corporationgoal.api.GetRequest -> GetResponse
-    let state_cg_get_int = Arc::clone(&state);
-    router.register_handler(
+    let state_cg_base = Arc::clone(&state);
+    router.register_db_handler(
         "eve.corporationgoal.api.GetRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
+            let state_cg_get_int = state_cg_base.with_db(Arc::clone(db));
             let caller_corpid = resolve_corp_id(ctx, state_cg_get_int.db.as_ref())?;
             let goal_id = extract_goal_id(dyn_msg.get(1))
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing corporation goal Identifier".into()))?;
@@ -1228,10 +1259,11 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
     );
 
     // 48. eve.corporationgoal.api.GetCapacityRequest -> GetCapacityResponse
-    let state_cg_cap = Arc::clone(&state);
-    router.register_handler(
+    let state_cg_base = Arc::clone(&state);
+    router.register_db_handler(
         "eve.corporationgoal.api.GetCapacityRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
+            let state_cg_cap = state_cg_base.with_db(Arc::clone(db));
             let corpid = extract_id(dyn_msg.get(1))
                 .map(|v| v as u32)
                 .or_else(|| ctx.effective_corporation_id())
@@ -1261,10 +1293,11 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
     );
 
     // 49. eve.corporationgoal.contribution.api.GetContributorSummaryForGoalRequest -> GetContributorSummaryForGoalResponse
-    let state_cg_csum = Arc::clone(&state);
-    router.register_handler(
+    let state_cg_base = Arc::clone(&state);
+    router.register_db_handler(
         "eve.corporationgoal.contribution.api.GetContributorSummaryForGoalRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
+            let state_cg_csum = state_cg_base.with_db(Arc::clone(db));
             let caller_corpid = resolve_corp_id(ctx, state_cg_csum.db.as_ref())?;
             let goal_id = extract_goal_id(dyn_msg.get(1))
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing corporation goal Identifier".into()))?;

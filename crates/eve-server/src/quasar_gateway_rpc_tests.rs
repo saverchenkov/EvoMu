@@ -680,3 +680,276 @@ fn get_names_by_user_encodes_descriptor_checked_characters_empty_and_rejects_una
     .expect_err("missing descriptor must surface internal error tuple");
     assert_eq!(missing_desc_err.0, STATUS_INTERNAL_ERROR);
 }
+
+#[test]
+fn with_db_routes_per_request_db_across_handlers_progression_cosmetics_and_sinks() {
+    let reg = QuasarDescriptorRegistry::open_default().expect("open default descriptor DB");
+    let root_db = Arc::new(WorldRepository::with_demo_seed());
+    let alt_db = Arc::new(WorldRepository::with_demo_seed());
+    let router = PublicGatewayRouter::new(Arc::clone(&reg), Arc::clone(&root_db), shared_sde());
+    let now = 1_760_000_000u64;
+
+    // Seed a character, active ship, and corp logo entitlement exclusively in `alt_db`.
+    let uid = 77_701_u64;
+    let cid = 90_777_001_i64;
+    let ship_id = 10_777_001_i64;
+    let (corp_id, ship_tid) = alt_db.with_mut_snapshot(|snap| {
+        let mut ch = snap
+            .characters
+            .get(&90_000_001)
+            .expect("demo character 90_000_001")
+            .clone();
+        let mut ship = snap
+            .items
+            .get(&ch.active_ship_id)
+            .expect("demo active ship")
+            .clone();
+        let corp = ch.corporation_id;
+        let tid = ship.type_id;
+        ch.character_id = cid;
+        ch.user_id = uid;
+        ch.name = "AltDbPilot".into();
+        ch.active_ship_id = ship_id;
+        ship.item_id = ship_id;
+        ship.owner_id = cid;
+        snap.characters.insert(cid, ch);
+        snap.items.insert(ship_id, ship);
+        (corp, tid)
+    });
+    crate::services::quasar_auth_user::with_identity_store(&alt_db, |id| {
+        id.char_corp_logo_ships
+            .entry(cid as u64)
+            .or_default()
+            .push(ship_tid as u64);
+    });
+
+    // Install DB sinks and a custom `register_db_handler` on `router` before cloning with `with_db`.
+    let macho_events: Arc<std::sync::Mutex<Vec<(bool, String, usize)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    {
+        let events = Arc::clone(&macho_events);
+        let alt_ref = Arc::clone(&alt_db);
+        *router.macho_notify_db_sink.write().unwrap() = Some(Arc::new(
+            move |db, _target, event, _id_type, args| {
+                events.lock().unwrap().push((
+                    Arc::ptr_eq(db, &alt_ref),
+                    event.to_string(),
+                    args.len(),
+                ));
+            },
+        ));
+    }
+
+    let ui_events: Arc<std::sync::Mutex<Vec<(bool, String)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    {
+        let events = Arc::clone(&ui_events);
+        let alt_ref = Arc::clone(&alt_db);
+        *router.ui_view_activated_db_sink.write().unwrap() = Some(Arc::new(
+            move |db, _session, view| {
+                events
+                    .lock()
+                    .unwrap()
+                    .push((Arc::ptr_eq(db, &alt_ref), view.to_string()));
+            },
+        ));
+    }
+
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+    let probe_saw_alt_db = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let calls = Arc::clone(&probe_calls);
+        let saw_alt = Arc::clone(&probe_saw_alt_db);
+        let alt_ref = Arc::clone(&alt_db);
+        router.register_db_handler(
+            "eve_public.test.PerRequestDbProbeRequest",
+            Arc::new(move |_ctx, req_db, _any, _dyn_msg| {
+                calls.fetch_add(1, AtomicOrdering::SeqCst);
+                if Arc::ptr_eq(req_db, &alt_ref) {
+                    saw_alt.store(true, AtomicOrdering::SeqCst);
+                }
+                req_db.with_mut_snapshot(|s| {
+                    s.quasar_state_blobs
+                        .insert("t16a_probe_blob".into(), "written_to_req_db".into());
+                });
+                Ok(GoogleEmpty.to_any())
+            }),
+        );
+    }
+
+    let alt_router = router.with_db(Arc::clone(&alt_db));
+
+    // O(1) shallow handle sharing across `router` and `alt_router`.
+    assert!(Arc::ptr_eq(&alt_router.db, &alt_db));
+    assert!(!Arc::ptr_eq(&alt_router.db, &root_db));
+    assert!(Arc::ptr_eq(&alt_router.db_handlers, &router.db_handlers));
+    assert!(Arc::ptr_eq(&alt_router.handlers, &router.handlers));
+    assert!(Arc::ptr_eq(&alt_router.idempotency_cache, &router.idempotency_cache));
+    assert!(Arc::ptr_eq(&alt_router.macho_notify_db_sink, &router.macho_notify_db_sink));
+    assert!(Arc::ptr_eq(&alt_router.ui_view_activated_db_sink, &router.ui_view_activated_db_sink));
+    assert!(Arc::ptr_eq(&alt_router.rehydrate_hooks, &router.rehydrate_hooks));
+    assert!(Arc::ptr_eq(&alt_router.sync_hooks, &router.sync_hooks));
+
+    let sess_pre = make_session(Some(uid), None, None, service_roles::ROLE_PLAYER_DEFAULT);
+    let sess_char = make_session(
+        Some(uid),
+        Some(cid),
+        Some(corp_id),
+        service_roles::ROLE_PLAYER_DEFAULT,
+    );
+
+    // 1. Direct `register_db_handler` on `router` dispatches with `&alt_db` when called on `alt_router`,
+    //    and shares `idempotency_cache` across `router` and `alt_router`.
+    let probe_rsp = alt_router.handle_public_request(
+        &sess_char,
+        &make_pub_req("eve_public.test.PerRequestDbProbeRequest", Vec::new(), None),
+        Some("t16a-idem-1"),
+        false,
+        now,
+    );
+    assert_eq!(probe_rsp.status_code, STATUS_OK);
+    assert!(probe_saw_alt_db.load(AtomicOrdering::SeqCst));
+    assert_eq!(probe_calls.load(AtomicOrdering::SeqCst), 1);
+    assert_eq!(
+        alt_db.with_snapshot(|s| s.quasar_state_blobs.get("t16a_probe_blob").cloned()),
+        Some("written_to_req_db".to_string())
+    );
+    assert_eq!(
+        root_db.with_snapshot(|s| s.quasar_state_blobs.get("t16a_probe_blob").cloned()),
+        None
+    );
+    let cached_rsp = router.handle_public_request(
+        &sess_char,
+        &make_pub_req("eve_public.test.PerRequestDbProbeRequest", Vec::new(), None),
+        Some("t16a-idem-1"),
+        false,
+        now,
+    );
+    assert_eq!(cached_rsp.status_code, STATUS_OK);
+    assert_eq!(
+        probe_calls.load(AtomicOrdering::SeqCst),
+        1,
+        "shared idempotency_cache must deduplicate replay across root and alt routers"
+    );
+
+    // 2. Builtin `GetNamesByUserRequest` reads from `alt_db` on `alt_router` while `router` sees empty `root_db`.
+    let alt_names_rsp = alt_router.handle_public_request(
+        &sess_pre,
+        &make_pub_req("eve_public.character.GetNamesByUserRequest", Vec::new(), None),
+        None,
+        false,
+        now,
+    );
+    assert_eq!(alt_names_rsp.status_code, STATUS_OK);
+    let alt_names_payload = alt_names_rsp.payload.expect("alt GetNamesByUserResponse");
+    let alt_names_decoded = reg
+        .decode_dynamic("eve_public.character.GetNamesByUserResponse", &alt_names_payload.value)
+        .expect("decode alt GetNamesByUserResponse");
+    let DynamicValue::Repeated(entries) = alt_names_decoded
+        .get(1)
+        .expect("alt_db character list present")
+    else {
+        panic!("expected repeated characters in alt GetNamesByUserResponse");
+    };
+    assert_eq!(entries.len(), 1);
+    let root_names_rsp = router.handle_public_request(
+        &sess_pre,
+        &make_pub_req("eve_public.character.GetNamesByUserRequest", Vec::new(), None),
+        None,
+        false,
+        now,
+    );
+    assert_eq!(root_names_rsp.status_code, STATUS_OK);
+    let root_names_payload = root_names_rsp.payload.expect("root GetNamesByUserResponse");
+    let root_names_decoded = reg
+        .decode_dynamic("eve_public.character.GetNamesByUserResponse", &root_names_payload.value)
+        .expect("decode root GetNamesByUserResponse");
+    assert_eq!(root_names_decoded.get(1), None);
+
+    // 3. Progression handler (`dailygoal.api.GetAllCurrentRequest`) writes to `alt_db` only
+    //    while sharing in-memory `DailyGoalManager` state across `router` and `alt_router`.
+    let goals_rsp = alt_router.handle_public_request(
+        &sess_char,
+        &make_pub_req("eve_public.dailygoal.api.GetAllCurrentRequest", Vec::new(), None),
+        None,
+        false,
+        now,
+    );
+    assert_eq!(goals_rsp.status_code, STATUS_OK);
+    assert!(
+        router
+            .progression
+            .daily_goals
+            .character_goals
+            .read()
+            .unwrap()
+            .contains_key(&(cid as u32)),
+        "ProgressionManagers::with_db must share character_goals memory with root router"
+    );
+    let cid_str = cid.to_string();
+    assert!(alt_db.with_snapshot(|s| {
+        s.quasar_state_blobs
+            .get("quasar_daily_goals")
+            .is_some_and(|j| j.contains(&cid_str))
+    }));
+    assert!(!root_db.with_snapshot(|s| {
+        s.quasar_state_blobs
+            .get("quasar_daily_goals")
+            .is_some_and(|j| j.contains(&cid_str))
+    }));
+
+    // 4. Cosmetics handler (`cosmetic.ship.logo.DisplayRequest`) writes to `alt_db` only
+    //    and routes Macho notifications through `macho_notify_db_sink` with `&alt_db`.
+    let disp_req = eve_proto::pb::message("eve_public.cosmetic.ship.logo.DisplayRequest")
+        .set("id.ship.sequential", ship_id as u64)
+        .set("id.index", 0i32)
+        .set(
+            "attr.corporation",
+            eve_proto::pb::message("eve_public.cosmetic.ship.logo.Corporation"),
+        )
+        .must_encode();
+    let logo_rsp = alt_router.handle_public_request(
+        &sess_char,
+        &make_pub_req("eve_public.cosmetic.ship.logo.DisplayRequest", disp_req, None),
+        None,
+        false,
+        now,
+    );
+    assert_eq!(logo_rsp.status_code, STATUS_OK);
+    let ship_str = ship_id.to_string();
+    assert!(alt_db.with_snapshot(|s| {
+        s.quasar_state_blobs
+            .get("quasar_cosmetics_live")
+            .is_some_and(|j| j.contains(&ship_str))
+    }));
+    assert!(!root_db.with_snapshot(|s| {
+        s.quasar_state_blobs
+            .get("quasar_cosmetics_live")
+            .is_some_and(|j| j.contains(&ship_str))
+    }));
+    {
+        let recorded = macho_events.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded.iter().all(|(is_alt, _, _)| *is_alt));
+        assert_eq!(recorded[0].1, "OnShipCosmeticChanged");
+        assert_eq!(recorded[1].1, "OnShipCosmeticsChanged");
+    }
+
+    // 5. `publish_event` routes `generic_ui.view.Activated` through `ui_view_activated_db_sink` with `&alt_db`.
+    let activated_wire = WireMessage {
+        fields: vec![WireField {
+            field_number: 1,
+            value: WireValue::LengthDelimited(b"hangar".to_vec()),
+        }],
+    }
+    .encode();
+    let activated_event = EvePublicEvent {
+        payload: Some(GoogleAny {
+            type_url: format!("{TYPE_GOOGLEAPIS_PREFIX}eve_public.app.eveonline.generic_ui.view.Activated"),
+            value: activated_wire,
+        }),
+        ..Default::default()
+    };
+    alt_router.publish_event(&sess_char, activated_event, now);
+    assert_eq!(*ui_events.lock().unwrap(), vec![(true, "hangar".to_string())]);
+}

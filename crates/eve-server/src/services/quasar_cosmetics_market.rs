@@ -45,7 +45,7 @@ type HandlerResult = Result<GoogleAny, (u32, String)>;
 
 pub struct CosmeticsMarketState {
     db: Arc<WorldRepository>,
-    pub data: RwLock<CosmeticsMarketData>,
+    pub data: Arc<RwLock<CosmeticsMarketData>>,
     pub skinr: Arc<SkinrCosmeticsState>,
 }
 
@@ -114,6 +114,14 @@ impl CosmeticsMarketState {
         Self::load_with_sink(db, sde, skinr)
     }
 
+    pub fn with_db(&self, db: Arc<WorldRepository>) -> Self {
+        Self {
+            db: Arc::clone(&db),
+            data: Arc::clone(&self.data),
+            skinr: Arc::new(self.skinr.with_db(db)),
+        }
+    }
+
     pub fn load_with_sink(
         db: Arc<WorldRepository>,
         _sde: Arc<SdeRegistry>,
@@ -122,7 +130,7 @@ impl CosmeticsMarketState {
         let data: CosmeticsMarketData = db.with_snapshot(|s| {
             s.quasar_state_blobs.get(BLOB_KEY).and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default()
         });
-        let state = Arc::new(Self { db, data: RwLock::new(data), skinr });
+        let state = Arc::new(Self { db, data: Arc::new(RwLock::new(data)), skinr });
         register_live_market_state(&state);
         state
     }
@@ -1553,8 +1561,14 @@ pub fn register_with_state(router: &PublicGatewayRouter, state: Arc<CosmeticsMar
         ("eve.cosmetic.market.skin.listing.api.admin.SetExpirationRequest", skin_admin_set_expiration_eve),
     ];
     for &(name, f) in handlers {
-        let st = Arc::clone(&state);
-        router.register_handler(name, Arc::new(move |ctx, _any, msg| f(&st, ctx, msg)));
+        let st_base = Arc::clone(&state);
+        router.register_db_handler(
+            name,
+            Arc::new(move |ctx, db, _any, msg| {
+                let st = st_base.with_db(Arc::clone(db));
+                f(&st, ctx, msg)
+            }),
+        );
     }
     let queued_handlers: &[(&'static str, fn(&CosmeticsMarketState, &AuthoritativeContext, &DynamicQuasarMessage, &RwLock<Vec<(NoticeScope, GoogleAny, u64)>>) -> HandlerResult)] = &[
         ("eve_public.cosmetic.market.component.listing.api.InitiatePurchaseListingRequest", component_initiate_purchase),
@@ -1562,9 +1576,15 @@ pub fn register_with_state(router: &PublicGatewayRouter, state: Arc<CosmeticsMar
         ("eve_public.cosmetic.market.skin.listing.api.InitiatePurchaseListingRequest", skin_initiate_purchase),
     ];
     for &(name, f) in queued_handlers {
-        let st = Arc::clone(&state);
+        let st_base = Arc::clone(&state);
         let q = Arc::clone(&router.queued_notices);
-        router.register_handler(name, Arc::new(move |ctx, _any, msg| f(&st, ctx, msg, &q)));
+        router.register_db_handler(
+            name,
+            Arc::new(move |ctx, db, _any, msg| {
+                let st = st_base.with_db(Arc::clone(db));
+                f(&st, ctx, msg, &q)
+            }),
+        );
     }
     let st_rehydrate = Arc::clone(&state);
     let st_sync = Arc::clone(&state);

@@ -399,11 +399,12 @@ fn namespace_of(dyn_msg: &eve_proto::quasar::DynamicQuasarMessage) -> Option<Str
 
 /// Registers the `eve_public.campaign.api` request handlers, then the objective / track handlers.
 pub fn register_campaign_handlers(router: &PublicGatewayRouter, manager: Arc<ProgressionExtraManager>) {
-    let mgr = Arc::clone(&manager);
+    let mgr_base = Arc::clone(&manager);
     let q_all = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.campaign.api.GetAllRequest",
-        Arc::new(move |ctx, _any, _dyn| {
+        Arc::new(move |ctx, db, _any, _dyn| {
+            let mgr = mgr_base.with_db(Arc::clone(db));
             queue_notices(&q_all, mgr.evaluate_campaign_lifecycle(ctx.now_unix()), ctx.now_unix());
             let mut b = pb::message("eve_public.campaign.api.GetAllResponse");
             for cid in listed_campaigns(&mgr, None).0 {
@@ -413,11 +414,12 @@ pub fn register_campaign_handlers(router: &PublicGatewayRouter, manager: Arc<Pro
         }),
     );
 
-    let mgr = Arc::clone(&manager);
+    let mgr_base = Arc::clone(&manager);
     let q_ns = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.campaign.api.GetAllForNamespaceRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
+            let mgr = mgr_base.with_db(Arc::clone(db));
             queue_notices(&q_ns, mgr.evaluate_campaign_lifecycle(ctx.now_unix()), ctx.now_unix());
             let ns = namespace_of(dyn_msg).unwrap_or_default();
             let (started, upcoming) = listed_campaigns(&mgr, Some(&ns));
@@ -434,12 +436,13 @@ pub fn register_campaign_handlers(router: &PublicGatewayRouter, manager: Arc<Pro
         }),
     );
 
-    let mgr = Arc::clone(&manager);
+    let mgr_base = Arc::clone(&manager);
     let q_get = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.campaign.api.GetRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let cid = require_id(extract_campaign_id(dyn_msg.get(1)), "campaign")?;
+            let mgr = mgr_base.with_db(Arc::clone(db));
             queue_notices(&q_get, mgr.evaluate_campaign_lifecycle(ctx.now_unix()), ctx.now_unix());
             let camp = get_campaign(&mgr, cid)?;
             let objs = campaign_objectives(&mgr, cid);
@@ -468,12 +471,13 @@ pub fn register_campaign_handlers(router: &PublicGatewayRouter, manager: Arc<Pro
         }),
     );
 
-    let mgr = Arc::clone(&manager);
+    let mgr_base = Arc::clone(&manager);
     let q_status = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.campaign.api.GetStatusRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let cid = require_id(extract_campaign_id(dyn_msg.get(1)), "campaign")?;
+            let mgr = mgr_base.with_db(Arc::clone(db));
             queue_notices(&q_status, mgr.evaluate_campaign_lifecycle(ctx.now_unix()), ctx.now_unix());
             let camp = get_campaign(&mgr, cid)?;
             let objs = campaign_objectives(&mgr, cid);
@@ -488,12 +492,13 @@ pub fn register_campaign_handlers(router: &PublicGatewayRouter, manager: Arc<Pro
         }),
     );
 
-    let mgr = Arc::clone(&manager);
+    let mgr_base = Arc::clone(&manager);
     let q_stats = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.campaign.api.GetStatsRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let cid = require_id(extract_campaign_id(dyn_msg.get(1)), "campaign")?;
+            let mgr = mgr_base.with_db(Arc::clone(db));
             queue_notices(&q_stats, mgr.evaluate_campaign_lifecycle(ctx.now_unix()), ctx.now_unix());
             get_campaign(&mgr, cid)?;
             let objs = campaign_objectives(&mgr, cid);
@@ -509,12 +514,13 @@ pub fn register_campaign_handlers(router: &PublicGatewayRouter, manager: Arc<Pro
         }),
     );
 
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.campaign.api.GetParticipantStatsRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let char_id = ctx.effective_character_id().ok_or((STATUS_FORBIDDEN, "Active character required".to_string()))?;
             let cid = require_id(extract_campaign_id(dyn_msg.get(1)), "campaign")?;
+            let mgr = mgr_base.with_db(Arc::clone(db));
             get_campaign(&mgr, cid)?;
             let mut b = pb::message("eve_public.campaign.api.GetParticipantStatsResponse");
             for o in campaign_objectives(&mgr, cid) {
@@ -540,11 +546,12 @@ pub fn register_campaign_handlers(router: &PublicGatewayRouter, manager: Arc<Pro
         }),
     );
 
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.campaign.api.GetAllUnredeemedRewardsRequest",
-        Arc::new(move |ctx, _any, _dyn| {
+        Arc::new(move |ctx, db, _any, _dyn| {
             let char_id = ctx.effective_character_id().ok_or((STATUS_FORBIDDEN, "Active character required".to_string()))?;
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let objs = mgr.campaign_objectives.read().unwrap_or_else(|e| e.into_inner());
             let mut ids: Vec<(u64, i64)> = objs
                 .values()
@@ -563,11 +570,12 @@ pub fn register_campaign_handlers(router: &PublicGatewayRouter, manager: Arc<Pro
         }),
     );
 
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.campaign.api.GetAllUnredeemedParticipantRewardsRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let char_id = ctx.effective_character_id().ok_or((STATUS_FORBIDDEN, "Active character required".to_string()))?;
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let ns = namespace_of(dyn_msg);
             let camp_ns: HashMap<u64, String> = mgr
                 .campaigns

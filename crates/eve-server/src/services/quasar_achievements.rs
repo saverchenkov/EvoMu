@@ -360,10 +360,10 @@ pub struct RewardClaimFilter {
 pub struct AchievementManager {
     pub definitions: Vec<AchievementDef>,
     pub allowed_client_counter_keys: HashSet<String>,
-    pub character_achievements: RwLock<HashMap<u32, Vec<CharacterAchievement>>>,
-    pub category_scores: RwLock<HashMap<(u32, u32), u32>>,
-    pub category_milestone_defs: RwLock<HashMap<u32, Vec<CategoryMilestoneDef>>>,
-    pub reached_category_milestones: RwLock<HashMap<(u32, u32), Vec<ReachedCategoryMilestone>>>,
+    pub character_achievements: Arc<RwLock<HashMap<u32, Vec<CharacterAchievement>>>>,
+    pub category_scores: Arc<RwLock<HashMap<(u32, u32), u32>>>,
+    pub category_milestone_defs: Arc<RwLock<HashMap<u32, Vec<CategoryMilestoneDef>>>>,
+    pub reached_category_milestones: Arc<RwLock<HashMap<(u32, u32), Vec<ReachedCategoryMilestone>>>>,
     pub sde_achievement_count: usize,
     pub sde_achievement_hash: String,
     pub sde_definitions_json: Vec<u8>,
@@ -499,16 +499,33 @@ impl AchievementManager {
         Self {
             definitions: defs,
             allowed_client_counter_keys,
-            character_achievements: RwLock::new(loaded),
-            category_scores: RwLock::new(loaded_cat_scores),
-            category_milestone_defs: RwLock::new(HashMap::new()),
-            reached_category_milestones: RwLock::new(loaded_cat_milestones),
+            character_achievements: Arc::new(RwLock::new(loaded)),
+            category_scores: Arc::new(RwLock::new(loaded_cat_scores)),
+            category_milestone_defs: Arc::new(RwLock::new(HashMap::new())),
+            reached_category_milestones: Arc::new(RwLock::new(loaded_cat_milestones)),
             sde_achievement_count,
             sde_achievement_hash,
             sde_definitions_json,
             sde_definitions_flatbuffer,
             db,
             sde,
+        }
+    }
+
+    pub fn with_db(&self, db: Arc<WorldRepository>) -> Self {
+        Self {
+            definitions: self.definitions.clone(),
+            allowed_client_counter_keys: self.allowed_client_counter_keys.clone(),
+            character_achievements: Arc::clone(&self.character_achievements),
+            category_scores: Arc::clone(&self.category_scores),
+            category_milestone_defs: Arc::clone(&self.category_milestone_defs),
+            reached_category_milestones: Arc::clone(&self.reached_category_milestones),
+            sde_achievement_count: self.sde_achievement_count,
+            sde_achievement_hash: self.sde_achievement_hash.clone(),
+            sde_definitions_json: self.sde_definitions_json.clone(),
+            sde_definitions_flatbuffer: self.sde_definitions_flatbuffer.clone(),
+            db: Some(db),
+            sde: self.sde.clone(),
         }
     }
 

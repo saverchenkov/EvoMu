@@ -1156,18 +1156,39 @@ pub fn advance_and_notify_server_operation_tasks(
                 {
                     continue;
                 }
-                let Some(sink) = gateway
-                    .macho_notify_sink
+                if gateway
+                    .macho_notify_db_sink
                     .read()
                     .unwrap_or_else(|e| e.into_inner())
-                    .as_ref()
-                    .cloned()
-                else {
+                    .is_none()
+                    && gateway
+                        .macho_notify_sink
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_none()
+                {
                     continue;
-                };
-                emit_operation_reward_notifications_with_sink(sde, &*sink, char_id, &outcome);
+                }
+                let notify_with_sink =
+                    |target: NotificationTarget, event: &str, id_type: &str, args: Vec<eve_proto::PyRep>| {
+                        crate::quasar_gateway::emit_macho_notification_with_db(
+                            &gateway.macho_notify_db_sink,
+                            &gateway.macho_notify_sink,
+                            &gateway.db,
+                            target,
+                            event,
+                            id_type,
+                            args,
+                        );
+                    };
+                emit_operation_reward_notifications_with_sink(
+                    sde,
+                    &notify_with_sink,
+                    char_id,
+                    &outcome,
+                );
                 if let Some((cat_id, op_id, tid)) = completed_task {
-                    sink(
+                    notify_with_sink(
                         NotificationTarget::Character(char_id),
                         OnOperationTaskCompleted::EVENT,
                         OnOperationTaskCompleted::DEFAULT_ID_TYPE,

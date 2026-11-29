@@ -280,7 +280,7 @@ fn encode_planet_definitions(sde: &SdeRegistry, out: &mut Vec<u8>) {
 /// Registers planetary/stellar resources and skyhook admin handlers on the gateway router.
 pub fn register_handlers(
     router: &PublicGatewayRouter,
-    db: Arc<WorldRepository>,
+    _db: Arc<WorldRepository>,
     sde: Arc<SdeRegistry>,
 ) {
     let _desc = Arc::clone(&router.descriptors);
@@ -354,14 +354,13 @@ pub fn register_handlers(
     // 3. eve_public.sovereignty.resource.planet.api.GetAllConfigurationsRequest
     {
         let sde_cfg = Arc::clone(&sde);
-        let db_cfg = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve_public.sovereignty.resource.planet.api.GetAllConfigurationsRequest",
-            Arc::new(move |ctx, _any, _dyn_msg| {
+            Arc::new(move |ctx, db, _any, _dyn_msg| {
                 let cid = ctx
                     .effective_character_id()
                     .ok_or((STATUS_UNAUTHORIZED, "Authenticated character required".to_string()))? as i64;
-                let sys_id = db_cfg
+                let sys_id = db
                     .with_snapshot(|s| s.characters.get(&cid).map(|c| c.solar_system_id))
                     .ok_or((STATUS_NOT_FOUND, format!("Character {cid} not found")))?;
                 let mut resp = pb::message(
@@ -452,12 +451,11 @@ pub fn register_handlers(
 
     // 5. eve_public.sovereignty.skyhook.api.admin.ModifyReagentsRequest
     {
-        let db_mod = Arc::clone(&db);
         let sde_mod = Arc::clone(&sde);
         let pending = Arc::clone(&router.pending_notices);
-        router.register_handler(
+        router.register_db_handler(
             "eve_public.sovereignty.skyhook.api.admin.ModifyReagentsRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 crate::quasar_gateway::require_admin_role(ctx)?;
                 let skyhook_id = required_id(dyn_msg, 1, "Skyhook")?;
                 let now = ctx.now_unix();
@@ -482,7 +480,7 @@ pub fn register_handlers(
                     None => None,
                 };
 
-                let (sys_id, planet_id, reag_type, sec_qty, unsec_qty, cycle_ts) = transact(&db_mod, |snap| {
+                let (sys_id, planet_id, reag_type, sec_qty, unsec_qty, cycle_ts) = transact(db, |snap| {
                     let sys = authorize_skyhook(ctx, snap, skyhook_id, "modify skyhook reagents")?;
                     let pid = snap.sov_runtime.skyhook_planets.get(&skyhook_id).copied();
                     let planet_reagent = pid
@@ -576,11 +574,10 @@ pub fn register_handlers(
 
     // 6. eve_public.sovereignty.skyhook.api.admin.ScheduleTheftVulnerabilityWindowRequest
     {
-        let db_sched = Arc::clone(&db);
         let pending = Arc::clone(&router.pending_notices);
-        router.register_handler(
+        router.register_db_handler(
             "eve_public.sovereignty.skyhook.api.admin.ScheduleTheftVulnerabilityWindowRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 crate::quasar_gateway::require_admin_role(ctx)?;
                 let skyhook_id = required_id(dyn_msg, 1, "Skyhook")?;
                 let now = ctx.now_unix();
@@ -595,7 +592,7 @@ pub fn register_handlers(
                     return Err((STATUS_BAD_REQUEST, format!("Invalid vulnerability window {start}..{end}")));
                 }
 
-                let sys_id = transact(&db_sched, |snap| {
+                let sys_id = transact(db, |snap| {
                     let sys = authorize_skyhook(ctx, snap, skyhook_id, "schedule skyhook theft vulnerability")?;
                     snap.sov_runtime.skyhook_theft_windows.insert(skyhook_id, (start, end));
                     Ok::<_, (u32, String)>(sys)

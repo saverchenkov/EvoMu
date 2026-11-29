@@ -20,8 +20,8 @@
 
 use super::quasar_auth_user::read_identity_store;
 use crate::quasar_gateway::{
-    require_admin_role, MachoNotifySink, NoticeScope, PublicGatewayRouter, STATUS_BAD_REQUEST,
-    STATUS_FORBIDDEN, STATUS_NOT_FOUND,
+    emit_macho_notification_with_db, require_admin_role, MachoNotifyDbSink, MachoNotifySink,
+    NoticeScope, PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_NOT_FOUND,
 };
 use crate::router::NotificationTarget;
 use eve_db::lock_rank::{AnyRwLock, RankedRwLock, RANK_LEAF};
@@ -98,9 +98,10 @@ pub struct CosmeticsLiveState {
     db: Arc<WorldRepository>,
     sde: Arc<SdeRegistry>,
     macho_sink: Arc<RankedRwLock<Option<MachoNotifySink>, RANK_LEAF>>,
-    pub data: RwLock<CosmeticsLiveData>,
+    macho_db_sink: Arc<RankedRwLock<Option<MachoNotifyDbSink>, RANK_LEAF>>,
+    pub data: Arc<RwLock<CosmeticsLiveData>>,
     repo_runtime: Arc<CosmeticsLiveRepoRuntime>,
-    last_logo_gen: std::sync::atomic::AtomicU64,
+    last_logo_gen: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl CosmeticsLiveState {
@@ -113,6 +114,15 @@ impl CosmeticsLiveState {
         sde: Arc<SdeRegistry>,
         macho_sink: Arc<RankedRwLock<Option<MachoNotifySink>, RANK_LEAF>>,
     ) -> Arc<Self> {
+        Self::load_with_sinks(db, sde, macho_sink, Arc::new(RankedRwLock::new(None)))
+    }
+
+    pub fn load_with_sinks(
+        db: Arc<WorldRepository>,
+        sde: Arc<SdeRegistry>,
+        macho_sink: Arc<RankedRwLock<Option<MachoNotifySink>, RANK_LEAF>>,
+        macho_db_sink: Arc<RankedRwLock<Option<MachoNotifyDbSink>, RANK_LEAF>>,
+    ) -> Arc<Self> {
         let data = db.with_snapshot(|s| {
             s.quasar_state_blobs.get(BLOB_KEY).and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default()
         });
@@ -124,9 +134,10 @@ impl CosmeticsLiveState {
             db,
             sde,
             macho_sink,
-            data: RwLock::new(data),
+            macho_db_sink,
+            data: Arc::new(RwLock::new(data)),
             repo_runtime: Arc::clone(&repo_runtime),
-            last_logo_gen: std::sync::atomic::AtomicU64::new(cur_gen),
+            last_logo_gen: Arc::new(std::sync::atomic::AtomicU64::new(cur_gen)),
         });
         {
             let mut list = repo_runtime
@@ -137,6 +148,19 @@ impl CosmeticsLiveState {
             list.push(Arc::downgrade(&state));
         }
         state
+    }
+
+    pub fn with_db(&self, db: Arc<WorldRepository>) -> Self {
+        let repo_runtime = live_cosmetics_runtime(&db);
+        Self {
+            db,
+            sde: Arc::clone(&self.sde),
+            macho_sink: Arc::clone(&self.macho_sink),
+            macho_db_sink: Arc::clone(&self.macho_db_sink),
+            data: Arc::clone(&self.data),
+            repo_runtime,
+            last_logo_gen: Arc::clone(&self.last_logo_gen),
+        }
     }
 
     fn reload_ship_logos_from_db(&self) {
@@ -251,9 +275,8 @@ pub fn install_macho_notify_sink(ctx: &crate::router::ServerContext) {
     let db_w = Arc::downgrade(&ctx.db);
     let pend_w = Arc::downgrade(&ctx.pending_notifications);
     let ntx = ctx.notify_tx.clone();
-    let clock_w = Arc::downgrade(&ctx.db);
-    let sink: MachoNotifySink = Arc::new(move |target, event, id_type, args| {
-        let (Some(db), Some(pend), Some(clk_db)) = (db_w.upgrade(), pend_w.upgrade(), clock_w.upgrade()) else {
+    let db_sink: MachoNotifyDbSink = Arc::new(move |db, target, event, id_type, args| {
+        let Some(pend) = pend_w.upgrade() else {
             return;
         };
         let recipients: Vec<(i64, Option<u64>)> = db.with_snapshot(|snap| {
@@ -282,11 +305,11 @@ pub fn install_macho_notify_sink(ctx: &crate::router::ServerContext) {
             out.dedup_by_key(|(cid, _)| *cid);
             out
         });
-        let now_ft = (clk_db.clock().now_unix_secs() as i64 + 11_644_473_600) * 10_000_000;
+        let now_ft = (db.clock().now_unix_secs() as i64 + 11_644_473_600) * 10_000_000;
         let mut queues = pend.write().unwrap_or_else(|e| e.into_inner());
         for (cid, uid) in recipients {
             let Some(notif) = crate::router::notify_registry::build_pending_registered_notification(
-                clk_db.next_notification_seq_id(),
+                db.next_notification_seq_id(),
                 cid,
                 uid,
                 event,
@@ -304,7 +327,34 @@ pub fn install_macho_notify_sink(ctx: &crate::router::ServerContext) {
             let _ = ntx.send((cid, notif));
         }
     });
+    let db_sink_legacy = Arc::clone(&db_sink);
+    let sink: MachoNotifySink = Arc::new(move |target, event, id_type, args| {
+        let Some(db) = db_w.upgrade() else {
+            return;
+        };
+        db_sink_legacy(&db, target, event, id_type, args);
+    });
+    *ctx.quasar_gateway.macho_notify_db_sink.write().unwrap_or_else(|e| e.into_inner()) = Some(db_sink);
     *ctx.quasar_gateway.macho_notify_sink.write().unwrap_or_else(|e| e.into_inner()) = Some(sink);
+}
+
+fn ship_logo_macho_notification_info(
+    db: &WorldRepository,
+    ship_id: u64,
+) -> Option<(NotificationTarget, &'static str, PyRep)> {
+    db.with_snapshot(|s| {
+        let owner = s.items.get(&(ship_id as i64)).map(|i| i.owner_id)?;
+        let ch = s.characters.get(&owner);
+        let in_space_sys = ch
+            .filter(|c| c.active_ship_id == ship_id as i64 && c.station_id.is_none() && c.structure_id.is_none())
+            .map(|c| c.solar_system_id);
+        let dict = enabled_cosmetics_dict_from_snapshot(s, ship_id);
+        let (target, id_type) = match in_space_sys {
+            Some(sys) => (NotificationTarget::SolarSystem(sys), "solarsystemid"),
+            None => (NotificationTarget::Character(owner), "charid"),
+        };
+        Some((target, id_type, dict))
+    })
 }
 
 pub fn emit_ship_logo_macho_notifications(
@@ -317,20 +367,7 @@ pub fn emit_ship_logo_macho_notifications(
     let Some(sink) = sink_lock.read().unwrap_or_else(|e| e.into_inner()).clone() else {
         return;
     };
-    let info = db.with_snapshot(|s| {
-        let owner = s.items.get(&(ship_id as i64)).map(|i| i.owner_id)?;
-        let ch = s.characters.get(&owner);
-        let in_space_sys = ch
-            .filter(|c| c.active_ship_id == ship_id as i64 && c.station_id.is_none() && c.structure_id.is_none())
-            .map(|c| c.solar_system_id);
-        let dict = enabled_cosmetics_dict_from_snapshot(s, ship_id);
-        Some((owner, in_space_sys, dict))
-    });
-    if let Some((owner, in_space_sys, dict)) = info {
-        let (target, id_type) = match in_space_sys {
-            Some(sys) => (NotificationTarget::SolarSystem(sys), "solarsystemid"),
-            None => (NotificationTarget::Character(owner), "charid"),
-        };
+    if let Some((target, id_type, dict)) = ship_logo_macho_notification_info(db, ship_id) {
         sink(
             target.clone(),
             "OnShipCosmeticChanged",
@@ -346,15 +383,47 @@ pub fn emit_ship_logo_macho_notifications(
     }
 }
 
-/// Strips active hull emblems matching a revoked character ship logo entitlement (`1 = alliance`, `2 = corp`)
-/// and broadcasts `OnShipCosmeticChanged` + `OnShipCosmeticsChanged` for each affected hull.
-pub fn prune_revoked_logo_entitlement(
+pub fn emit_ship_logo_macho_notifications_with_db(
+    db_sink_lock: &Arc<RankedRwLock<Option<MachoNotifyDbSink>, RANK_LEAF>>,
+    legacy_sink_lock: &Arc<RankedRwLock<Option<MachoNotifySink>, RANK_LEAF>>,
+    db: &Arc<WorldRepository>,
+    ship_id: u64,
+    slot_index: i32,
+    cosmetic_val: PyRep,
+) {
+    let has_sink = db_sink_lock.read().unwrap_or_else(|e| e.into_inner()).is_some()
+        || legacy_sink_lock.read().unwrap_or_else(|e| e.into_inner()).is_some();
+    if !has_sink {
+        return;
+    }
+    if let Some((target, id_type, dict)) = ship_logo_macho_notification_info(db, ship_id) {
+        crate::quasar_gateway::emit_macho_notification_with_db(
+            db_sink_lock,
+            legacy_sink_lock,
+            db,
+            target.clone(),
+            "OnShipCosmeticChanged",
+            id_type,
+            vec![PyRep::Integer(ship_id as i64), PyRep::Integer(i64::from(slot_index)), cosmetic_val],
+        );
+        crate::quasar_gateway::emit_macho_notification_with_db(
+            db_sink_lock,
+            legacy_sink_lock,
+            db,
+            target,
+            "OnShipCosmeticsChanged",
+            id_type,
+            vec![PyRep::Integer(ship_id as i64), dict],
+        );
+    }
+}
+
+fn prune_revoked_logo_entitlement_slots(
     db: &WorldRepository,
-    sink_lock: &dyn AnyRwLock<Option<MachoNotifySink>>,
     target_cid: u64,
     ship_type_id: u32,
     is_alliance: bool,
-) {
+) -> Vec<(u64, i32)> {
     let target_kind: u8 = if is_alliance { 1 } else { 2 };
     let cleared_slots: Vec<(u64, i32)> = db.with_mut_snapshot(|s| {
         let owned_ships: Vec<u64> = s
@@ -412,8 +481,35 @@ pub fn prune_revoked_logo_entitlement(
             st.reload_ship_logos_from_db();
         }
     }
+    cleared_slots
+}
+
+/// Strips active hull emblems matching a revoked character ship logo entitlement (`1 = alliance`, `2 = corp`)
+/// and broadcasts `OnShipCosmeticChanged` + `OnShipCosmeticsChanged` for each affected hull.
+pub fn prune_revoked_logo_entitlement(
+    db: &WorldRepository,
+    sink_lock: &dyn AnyRwLock<Option<MachoNotifySink>>,
+    target_cid: u64,
+    ship_type_id: u32,
+    is_alliance: bool,
+) {
+    let cleared_slots = prune_revoked_logo_entitlement_slots(db, target_cid, ship_type_id, is_alliance);
     for (sid, idx) in cleared_slots {
         emit_ship_logo_macho_notifications(sink_lock, db, sid, idx, PyRep::None);
+    }
+}
+
+pub fn prune_revoked_logo_entitlement_with_db(
+    db: &Arc<WorldRepository>,
+    db_sink_lock: &Arc<RankedRwLock<Option<MachoNotifyDbSink>, RANK_LEAF>>,
+    legacy_sink_lock: &Arc<RankedRwLock<Option<MachoNotifySink>, RANK_LEAF>>,
+    target_cid: u64,
+    ship_type_id: u32,
+    is_alliance: bool,
+) {
+    let cleared_slots = prune_revoked_logo_entitlement_slots(db, target_cid, ship_type_id, is_alliance);
+    for (sid, idx) in cleared_slots {
+        emit_ship_logo_macho_notifications_with_db(db_sink_lock, legacy_sink_lock, db, sid, idx, PyRep::None);
     }
 }
 
@@ -781,8 +877,14 @@ pub fn register(
     skinr_state: Arc<super::quasar_cosmetics_skinr::SkinrCosmeticsState>,
 ) {
     let reg = |name: &'static str, f: fn(&CosmeticsLiveState, &AuthoritativeContext, &DynamicQuasarMessage) -> HandlerResult| {
-        let st = Arc::clone(&state);
-        router.register_handler(name, Arc::new(move |ctx, _any, msg| f(&st, ctx, msg)));
+        let st_base = Arc::clone(&state);
+        router.register_db_handler(
+            name,
+            Arc::new(move |ctx, db, _any, msg| {
+                let st = st_base.with_db(Arc::clone(db));
+                f(&st, ctx, msg)
+            }),
+        );
     };
     let reg_q = |name: &'static str,
                  f: fn(
@@ -791,9 +893,15 @@ pub fn register(
         &DynamicQuasarMessage,
         &RwLock<Vec<(NoticeScope, GoogleAny, u64)>>,
     ) -> HandlerResult| {
-        let st = Arc::clone(&state);
+        let st_base = Arc::clone(&state);
         let q = Arc::clone(&router.queued_notices);
-        router.register_handler(name, Arc::new(move |ctx, _any, msg| f(&st, ctx, msg, &q)));
+        router.register_db_handler(
+            name,
+            Arc::new(move |ctx, db, _any, msg| {
+                let st = st_base.with_db(Arc::clone(db));
+                f(&st, ctx, msg, &q)
+            }),
+        );
     };
     reg("eve_public.cosmetic.ship.logo.DisplayRequest", logo_display);
     reg("eve_public.cosmetic.ship.logo.ClearRequest", logo_clear);
@@ -874,7 +982,14 @@ fn logo_display(st: &CosmeticsLiveState, ctx: &AuthoritativeContext, msg: &Dynam
     st.reload_ship_logos_from_db();
     st.data.write().unwrap_or_else(|e| e.into_inner()).ship_logos.entry(ship).or_default().insert(index, kind);
     st.save();
-    emit_ship_logo_macho_notifications(&st.macho_sink, &st.db, ship, index, PyRep::Integer(logo_kind_to_fsd_cosmetic_type(kind)));
+    emit_ship_logo_macho_notifications_with_db(
+        &st.macho_db_sink,
+        &st.macho_sink,
+        &st.db,
+        ship,
+        index,
+        PyRep::Integer(logo_kind_to_fsd_cosmetic_type(kind)),
+    );
     pb::message("eve_public.cosmetic.ship.logo.DisplayResponse").to_any_or_internal_err()
 }
 
@@ -892,7 +1007,7 @@ fn logo_clear(st: &CosmeticsLiveState, ctx: &AuthoritativeContext, msg: &Dynamic
         }
     }
     st.save();
-    emit_ship_logo_macho_notifications(&st.macho_sink, &st.db, ship, index, PyRep::None);
+    emit_ship_logo_macho_notifications_with_db(&st.macho_db_sink, &st.macho_sink, &st.db, ship, index, PyRep::None);
     pb::message("eve_public.cosmetic.ship.logo.ClearResponse").to_any_or_internal_err()
 }
 

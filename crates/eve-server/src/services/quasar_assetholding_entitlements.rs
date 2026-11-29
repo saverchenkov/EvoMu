@@ -46,10 +46,9 @@ pub fn register_assetholding_handlers(
     _descriptors: Arc<QuasarDescriptorRegistry>,
 ) {
     // 1. eve.assetholding.asset.api.GetRequest -> eve.assetholding.asset.api.GetResponse
-    let db_asset1 = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.assetholding.asset.api.GetRequest",
-        Arc::new(move |_ctx, _any, dyn_msg| {
+        Arc::new(move |_ctx, db, _any, dyn_msg| {
             let uuid_bytes = match dyn_msg.get(1) {
                 Some(DynamicValue::Message(m)) => match m.get(1) {
                     Some(DynamicValue::Bytes(b)) if !b.is_empty() => Some(b.clone()),
@@ -63,7 +62,7 @@ pub fn register_assetholding_handlers(
                     "Missing asset Identifier.uuid".to_string(),
                 )
             })?;
-            let ledger = super::quasar_entitlement_ledger::load(&db_asset1);
+            let ledger = super::quasar_entitlement_ledger::load(db);
             let asset = ledger
                 .assets
                 .get(&super::quasar_entitlement_ledger::hex(&uuid_bytes))
@@ -83,10 +82,9 @@ pub fn register_assetholding_handlers(
     );
 
     // 2. eve_public.assetholding.asset.api.GetRequest -> eve_public.assetholding.asset.api.GetResponse
-    let db_asset2 = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.assetholding.asset.api.GetRequest",
-        Arc::new(move |_ctx, _any, dyn_msg| {
+        Arc::new(move |_ctx, db, _any, dyn_msg| {
             let uuid_bytes = match dyn_msg.get(1) {
                 Some(DynamicValue::Message(m)) => match m.get(1) {
                     Some(DynamicValue::Bytes(b)) if !b.is_empty() => Some(b.clone()),
@@ -100,7 +98,7 @@ pub fn register_assetholding_handlers(
                     "Missing asset Identifier.uuid".to_string(),
                 )
             })?;
-            let ledger = super::quasar_entitlement_ledger::load(&db_asset2);
+            let ledger = super::quasar_entitlement_ledger::load(db);
             let asset = ledger
                 .assets
                 .get(&super::quasar_entitlement_ledger::hex(&uuid_bytes))
@@ -120,10 +118,9 @@ pub fn register_assetholding_handlers(
     );
 
     // 12. eve.assetholding.entitlement.api.GetUnredeemedByHolderAndGroupNameRequest
-    let db_unred = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.assetholding.entitlement.api.GetUnredeemedByHolderAndGroupNameRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let holder_raw = extract_u64_from_field(dyn_msg, 1);
             let req_holder = u32::try_from(holder_raw).map_err(|_| {
                 (
@@ -160,7 +157,7 @@ pub fn register_assetholding_handlers(
                 Some(DynamicValue::String(s)) => Some(s.clone()),
                 _ => None,
             };
-            let ledger = super::quasar_entitlement_ledger::load(&db_unred);
+            let ledger = super::quasar_entitlement_ledger::load(db);
             let mut resp = pb::message("eve.assetholding.entitlement.api.GetUnredeemedByHolderAndGroupNameResponse");
             for e in ledger.entitlements.values() {
                 if e.total > e.redeemed

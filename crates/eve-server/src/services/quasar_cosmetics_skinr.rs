@@ -428,8 +428,8 @@ pub struct SkinrCosmeticsState {
     pub db: Arc<WorldRepository>,
     pub sde: Arc<SdeRegistry>,
     pub catalog: SkinrStaticCatalog,
-    pub data: RwLock<SkinrCosmeticsData>,
-    pub last_redeemed_gen: std::sync::atomic::AtomicU64,
+    pub data: Arc<RwLock<SkinrCosmeticsData>>,
+    pub last_redeemed_gen: Arc<std::sync::atomic::AtomicU64>,
 }
 
 const SKINR_RUNTIME_SLOT_KEY: &str = "quasar_cosmetics_skinr_runtime";
@@ -517,6 +517,16 @@ impl SkinrCosmeticsState {
         st
     }
 
+    pub fn with_db(&self, db: Arc<WorldRepository>) -> Self {
+        Self {
+            db,
+            sde: Arc::clone(&self.sde),
+            catalog: self.catalog.clone(),
+            data: Arc::clone(&self.data),
+            last_redeemed_gen: Arc::clone(&self.last_redeemed_gen),
+        }
+    }
+
     pub(crate) fn load_unregistered(db: Arc<WorldRepository>, sde: Arc<SdeRegistry>) -> Arc<Self> {
         let data = db.with_snapshot(|s| {
             s.quasar_state_blobs
@@ -530,8 +540,8 @@ impl SkinrCosmeticsState {
             db,
             sde,
             catalog,
-            data: RwLock::new(data),
-            last_redeemed_gen: std::sync::atomic::AtomicU64::new(initial_redeemed_gen),
+            data: Arc::new(RwLock::new(data)),
+            last_redeemed_gen: Arc::new(std::sync::atomic::AtomicU64::new(initial_redeemed_gen)),
         });
         st
     }
@@ -1377,15 +1387,21 @@ pub fn register(router: &PublicGatewayRouter, state: Arc<SkinrCosmeticsState>) {
     );
     macro_rules! reg {
         ($name:expr, $closure:expr) => {{
-            let s = Arc::clone(&state);
-            router.register_handler($name, Arc::new(move |ctx, any, dyn_msg| ($closure)(&s, ctx, any, dyn_msg)));
+            let s_base = Arc::clone(&state);
+            router.register_db_handler($name, Arc::new(move |ctx, db, any, dyn_msg| {
+                let s = s_base.with_db(Arc::clone(db));
+                ($closure)(&s, ctx, any, dyn_msg)
+            }));
         }};
     }
     macro_rules! reg_q {
         ($name:expr, $closure:expr) => {{
-            let s = Arc::clone(&state);
+            let s_base = Arc::clone(&state);
             let q = Arc::clone(&router.queued_notices);
-            router.register_handler($name, Arc::new(move |ctx, any, dyn_msg| ($closure)(&s, &q, ctx, any, dyn_msg)));
+            router.register_db_handler($name, Arc::new(move |ctx, db, any, dyn_msg| {
+                let s = s_base.with_db(Arc::clone(db));
+                ($closure)(&s, &q, ctx, any, dyn_msg)
+            }));
         }};
     }
 
@@ -1428,11 +1444,14 @@ pub fn register(router: &PublicGatewayRouter, state: Arc<SkinrCosmeticsState>) {
         "eve_public.cosmetic.character.title.definition.api.GetLatestRequest",
         "eve.cosmetic.character.title.definition.api.GetLatestRequest",
     ] {
-        let s = Arc::clone(&state);
+        let s_base = Arc::clone(&state);
         let esi_port = Arc::clone(&router.esi_port);
-        router.register_handler(
+        router.register_db_handler(
             req_name,
-            Arc::new(move |_ctx, _any, d| handle_title_def_get_latest(&s, req_name, d, &esi_port)),
+            Arc::new(move |_ctx, db, _any, d| {
+                let s = s_base.with_db(Arc::clone(db));
+                handle_title_def_get_latest(&s, req_name, d, &esi_port)
+            }),
         );
     }
     for req_name in [

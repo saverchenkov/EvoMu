@@ -168,7 +168,7 @@ fn resolve_location_from_req(sde: &SdeRegistry, loc: &DynamicQuasarMessage) -> O
 
 pub fn register_handlers(
     router: &PublicGatewayRouter,
-    db: Arc<WorldRepository>,
+    _db: Arc<WorldRepository>,
     sde: Arc<SdeRegistry>,
 ) {
     // 1. eve.space.location.api.ResolveLocationsRequest
@@ -418,11 +418,10 @@ pub fn register_handlers(
             "eve.space.measurement.admin.api.RecordResponse",
         ),
     ] {
-        let db_m = Arc::clone(&db);
         let q_m = Arc::clone(&router.queued_notices);
-        router.register_handler(
+        router.register_db_handler(
             req_name,
-            Arc::new(move |ctx: &AuthoritativeContext, raw_any, msg| {
+            Arc::new(move |ctx: &AuthoritativeContext, db, raw_any, msg| {
                 require_admin_role(ctx)?;
                 let name = match sub(msg, 1).and_then(|i| i.get(1)) {
                     Some(DynamicValue::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
@@ -437,7 +436,7 @@ pub fn register_handlers(
                 let loc_bytes = raw_field_bytes(&raw_any.value, 2)
                     .and_then(|b| raw_field_bytes(&b, 1))
                     .unwrap_or_default();
-                let mut state = load(&db_m);
+                let mut state = load(db);
                 if state.measurements.len() >= 4096 && !state.measurements.contains_key(&name) {
                     if let Some(first_key) = state.measurements.keys().next().cloned() {
                         state.measurements.remove(&first_key);
@@ -453,7 +452,7 @@ pub fn register_handlers(
                     }
                     entries.push((loc_hex, val));
                 }
-                save(&db_m, &state);
+                save(db, &state);
 
                 match pb::message("eve.space.measurement.api.Recorded")
                     .set("identifier.name", &name)
@@ -472,16 +471,15 @@ pub fn register_handlers(
     }
 
     {
-        let db_q = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.space.measurement.api.QueryRequest",
-            Arc::new(move |_ctx, raw_any, msg| {
+            Arc::new(move |_ctx, db, raw_any, msg| {
                 let name = match sub(msg, 1).and_then(|i| i.get(1)) {
                     Some(DynamicValue::String(s)) => s.trim().to_string(),
                     _ => String::new(),
                 };
                 let filter_loc = raw_field_bytes(&raw_any.value, 2).map(|b| hex_encode(&b));
-                let state = load(&db_q);
+                let state = load(db);
                 let mut rows: Vec<(String, f64)> = state
                     .measurements
                     .get(&name)
@@ -513,11 +511,10 @@ pub fn register_handlers(
 
     // 6. Space tags: ApplyRequest, RemoveRequest, GetTagsRequest, GetLocationsRequest, QueryRequest
     {
-        let db_ap = Arc::clone(&db);
         let q_ap = Arc::clone(&router.queued_notices);
-        router.register_handler(
+        router.register_db_handler(
             "eve.space.tag.admin.api.ApplyRequest",
-            Arc::new(move |ctx, raw_any, msg| {
+            Arc::new(move |ctx, db, raw_any, msg| {
                 require_admin_role(ctx)?;
                 let loc_bytes = raw_field_bytes(&raw_any.value, 2)
                     .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing location".into()))?;
@@ -532,7 +529,7 @@ pub fn register_handlers(
                 if tags.is_empty() {
                     return Err((STATUS_BAD_REQUEST, "At least one tag specification required".into()));
                 }
-                let mut state = load(&db_ap);
+                let mut state = load(db);
                 let loc_key = hex_encode(&loc_bytes);
                 if state.location_tags.len() >= 4096 && !state.location_tags.contains_key(&loc_key) {
                     if let Some(first_key) = state.location_tags.keys().next().cloned() {
@@ -548,7 +545,7 @@ pub fn register_handlers(
                         entry.push(t.clone());
                     }
                 }
-                save(&db_ap, &state);
+                save(db, &state);
                 let mut not =
                     pb::message("eve.space.tag.api.Applied").set_raw_message("location", &loc_bytes);
                 for t in &tags {
@@ -564,11 +561,10 @@ pub fn register_handlers(
     }
 
     {
-        let db_rm = Arc::clone(&db);
         let q_rm = Arc::clone(&router.queued_notices);
-        router.register_handler(
+        router.register_db_handler(
             "eve.space.tag.admin.api.RemoveRequest",
-            Arc::new(move |ctx, raw_any, msg| {
+            Arc::new(move |ctx, db, raw_any, msg| {
                 require_admin_role(ctx)?;
                 let loc_bytes = raw_field_bytes(&raw_any.value, 2)
                     .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing location".into()))?;
@@ -578,11 +574,11 @@ pub fn register_handlers(
                         tags.push(t.trim().to_string());
                     }
                 }
-                let mut state = load(&db_rm);
+                let mut state = load(db);
                 if let Some(entry) = state.location_tags.get_mut(&hex_encode(&loc_bytes)) {
                     entry.retain(|x| !tags.contains(x));
                 }
-                save(&db_rm, &state);
+                save(db, &state);
                 let mut not =
                     pb::message("eve.space.tag.api.Removed").set_raw_message("location", &loc_bytes);
                 for t in &tags {
@@ -598,11 +594,11 @@ pub fn register_handlers(
     }
 
     {
-        let (db_gt, sde_gt) = (Arc::clone(&db), Arc::clone(&sde));
-        router.register_handler(
+        let sde_gt = Arc::clone(&sde);
+        router.register_db_handler(
             "eve.space.location.api.GetTagsRequest",
-            Arc::new(move |_ctx, _any, msg| {
-                let state = load(&db_gt);
+            Arc::new(move |_ctx, db, _any, msg| {
+                let state = load(db);
                 pb::message("eve.space.location.api.GetTagsResponse")
                     .set_with("locations", |mut locs| {
                         for req_loc in repeated(msg, 1) {
@@ -630,11 +626,10 @@ pub fn register_handlers(
     }
 
     {
-        let db_gl = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.space.tag.api.GetLocationsRequest",
-            Arc::new(move |_ctx, _any, msg| {
-                let state = load(&db_gl);
+            Arc::new(move |_ctx, db, _any, msg| {
+                let state = load(db);
                 let mut out = pb::message("eve.space.tag.api.GetLocationsResponse");
                 for ti in repeated(msg, 1) {
                     if let Some(DynamicValue::String(tag_name)) = ti.get(1) {
@@ -656,11 +651,10 @@ pub fn register_handlers(
     }
 
     {
-        let db_tq = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.space.tag.api.QueryRequest",
-            Arc::new(move |_ctx, _any, msg| {
-                let state = load(&db_tq);
+            Arc::new(move |_ctx, db, _any, msg| {
+                let state = load(db);
                 let tag_name = sub(msg, 1)
                     .and_then(|term| sub(term, 2))
                     .and_then(|ti| match ti.get(1) {
