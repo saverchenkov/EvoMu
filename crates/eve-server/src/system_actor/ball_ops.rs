@@ -1100,20 +1100,30 @@ fn handoff_in_space_pilot_observer_in_actor(
     ctx.ballpark
         .handoff_observer_same_tick_adds(from_ball_id, to_ball_id);
     let carried = ctx.ballpark.observer_events.remove(&from_ball_id);
-    let target_queue = ctx.ballpark.observer_events.entry(to_ball_id).or_default();
     if let Some(prev_events) = carried {
-        target_queue.extend(prev_events);
+        ctx.ballpark
+            .observer_events
+            .entry(to_ball_id)
+            .or_default()
+            .extend(prev_events);
     }
     if let Some(ball) = add_ball {
-        let already_added = target_queue.iter().any(|ev| {
-            matches!(
-                ev,
-                DestinyEvent::AddBalls2 { balls }
-                    if balls.iter().any(|b| b.id == to_ball_id)
-            )
-        });
+        let already_added = ctx
+            .ballpark
+            .observer_events
+            .get(&to_ball_id)
+            .is_some_and(|queue| {
+                queue.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        DestinyEvent::AddBalls2 { balls }
+                            if balls.iter().any(|b| b.id == to_ball_id)
+                    )
+                })
+            });
         if !already_added {
-            target_queue.push(DestinyEvent::AddBalls2 { balls: vec![ball] });
+            ctx.ballpark
+                .push_observer_event(to_ball_id, DestinyEvent::AddBalls2 { balls: vec![ball] });
         }
     }
     Ok(())

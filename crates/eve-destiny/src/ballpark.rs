@@ -641,11 +641,17 @@ impl Ballpark {
         }
     }
 
-    /// Transfers active `AddBalls`/`AddBalls2` stamp tracking when an in-space pilot observer
-    /// swaps between `from_ball_id` and `to_ball_id` without resetting via `SetState` (`#933`).
+    /// Transfers active `AddBalls`/`AddBalls2` stamp tracking and retargets pending
+    /// `scheduled_observer_events` when an in-space pilot observer swaps between `from_ball_id`
+    /// and `to_ball_id` without resetting via `SetState` (`#933`).
     pub fn handoff_observer_same_tick_adds(&mut self, from_ball_id: BallId, to_ball_id: BallId) {
         if from_ball_id == to_ball_id {
             return;
+        }
+        for (_, obs_id, _) in &mut self.scheduled_observer_events {
+            if *obs_id == from_ball_id {
+                *obs_id = to_ball_id;
+            }
         }
         let current_tick = self.current_tick;
         let Some(mut ids) = self.observer_last_add_tick.remove(&from_ball_id) else {
@@ -665,7 +671,7 @@ impl Ballpark {
     }
 
     #[inline]
-    pub(crate) fn push_observer_event(&mut self, observer_ball_id: BallId, event: DestinyEvent) {
+    pub fn push_observer_event(&mut self, observer_ball_id: BallId, event: DestinyEvent) {
         if !self.is_registered_observer(observer_ball_id) {
             return;
         }

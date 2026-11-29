@@ -105,8 +105,12 @@ fn drain_observer_updates_in_actor(
     let has_set_state = events
         .iter()
         .any(|ev| matches!(ev, DestinyEvent::SetState { .. }));
-    if !events.is_empty() && !has_set_state {
-        let effective_stamp = stamp.max(fx_floor);
+    let effective_stamp = if has_set_state {
+        stamp
+    } else {
+        stamp.max(fx_floor)
+    };
+    if !events.is_empty() {
         if effective_stamp > tick_stamp {
             ballpark.record_observer_add_stamps(
                 observer_ball_id,
@@ -114,10 +118,12 @@ fn drain_observer_updates_in_actor(
                 &events,
             );
         }
-        last_visible_stamp_actor.fetch_max(
-            u64::from(tick_stamp.max(fx_floor)),
-            std::sync::atomic::Ordering::AcqRel,
-        );
+        if !has_set_state {
+            last_visible_stamp_actor.fetch_max(
+                u64::from(tick_stamp.max(fx_floor)),
+                std::sync::atomic::Ordering::AcqRel,
+            );
+        }
     }
     let return_tick = if min_stamp.is_some() || has_set_state {
         u64::from(stamp)
@@ -1633,8 +1639,16 @@ fn handle_remaining_actor_command(
                                                     .load(std::sync::atomic::Ordering::Acquire)
                                                     .max(last_fx_stamp_actor.load(std::sync::atomic::Ordering::Acquire))
                                                     as u32;
+                                                let effective_stamp = stamp.max(fx_floor);
+                                                if effective_stamp > stamp {
+                                                    ballpark.record_observer_add_stamps(
+                                                        obs_id,
+                                                        u64::from(effective_stamp),
+                                                        &obs_evs,
+                                                    );
+                                                }
                                                 flushed_max_stamp =
-                                                    flushed_max_stamp.max(u64::from(stamp.max(fx_floor)));
+                                                    flushed_max_stamp.max(u64::from(effective_stamp));
                                                 observer_updates_pyrep.insert(
                                                     obs_id,
                                                     belts::encode_destiny_updates_with_fx_floor(

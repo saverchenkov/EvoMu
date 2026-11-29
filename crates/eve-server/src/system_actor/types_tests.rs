@@ -2550,3 +2550,149 @@ async fn set_state_producer_respects_wire_stamp_floor_without_mutating_ballpark_
         tick0
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fx_floored_flush_peer_and_co_batched_set_state_add_balls2_defer_next_tick_removal() {
+    use crate::sequencer_invariants::parse_destiny_entry;
+    use eve_destiny::{Ball, CombatState, MovementMode, SlimItemMeta};
+    use std::sync::atomic::Ordering;
+
+    let ctx = crate::router::ServerContext::new();
+    let sys = ctx.systems.get_or_spawn(30_000_142);
+    let mut rx = sys.subscribe();
+
+    let obs_id = 704_951_i64;
+    let peer_a = 704_952_i64;
+    let peer_b = 704_953_i64;
+    let mk_ball = |id: i64, x: f64| Ball {
+        id,
+        type_id: 606,
+        position: DVec3::new(x, 0.0, 0.0),
+        velocity: DVec3::ZERO,
+        max_velocity: 300.0,
+        inertia: 2.0,
+        mass: 1_000_000.0,
+        radius: 40.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    };
+    let meta = SlimItemMeta {
+        group_id: 25,
+        category_id: 6,
+        owner_id: 90_000_002,
+        ..Default::default()
+    };
+
+    sys.spawn_ball_with_meta(mk_ball(obs_id, 50_000.0), CombatState::default(), meta.clone())
+        .await
+        .expect("spawn obs");
+    sys.test_with_ballpark_mut_async(move |bp| {
+        bp.register_observer(obs_id);
+    })
+    .await;
+    sys.step_manual(1.0).await.expect("step initial tick");
+    while rx.try_recv().is_ok() {}
+    let tick0 = sys.query_current_tick().await.expect("tick0");
+
+    // Part 1: FlushPeerObserverUpdates at elevated FX floor records observer AddBalls2 stamp so
+    // same-tick removal defers until `fx_floor + 1`.
+    let fx_floor = tick0 + 4;
+    sys.last_fx_stamp.fetch_max(fx_floor, Ordering::AcqRel);
+    sys.spawn_ball_with_meta(mk_ball(peer_a, 55_000.0), CombatState::default(), meta.clone())
+        .await
+        .expect("spawn peer_a");
+    sys.flush_peer_observer_updates(None)
+        .await
+        .expect("flush_peer_observer_updates");
+    while rx.try_recv().is_ok() {}
+
+    // Removing peer_a at tick0 (< fx_floor) must defer past fx_floor.
+    let _ = sys.remove_ball(peer_a).await.expect("remove peer_a");
+    let (_, _, early_updates, _) = sys
+        .drain_observer_updates_with_seq_at(obs_id, None)
+        .await
+        .expect("drain after remove peer_a");
+    if let eve_proto::PyRep::List(entries) = &early_updates {
+        assert!(
+            !entries.iter().any(|e| matches!(parse_destiny_entry(e), Some((_, "RemoveBalls", _)))),
+            "RemoveBalls(peer_a) must NOT emit immediately at tick0={tick0} (< fx_floor={fx_floor})"
+        );
+    }
+
+    let collect_remove_stamps = |rx: &mut tokio::sync::broadcast::Receiver<TickBroadcast>| -> Vec<u32> {
+        let mut stamps = Vec::new();
+        while let Ok(bcast) = rx.try_recv() {
+            if let Some(eve_proto::PyRep::List(entries)) = bcast.observer_updates_pyrep.get(&obs_id) {
+                for entry in entries {
+                    if let Some((Some(stamp), "RemoveBalls", _)) = parse_destiny_entry(entry) {
+                        stamps.push(stamp);
+                    }
+                }
+            }
+        }
+        stamps
+    };
+
+    // Step ticks up to fx_floor: RemoveBalls(peer_a) must NOT fire at <= fx_floor.
+    let mut seen_a = Vec::new();
+    while sys.query_current_tick().await.expect("tick check") < fx_floor {
+        sys.step_manual(1.0).await.expect("step toward fx_floor");
+        seen_a.extend(collect_remove_stamps(&mut rx));
+    }
+    assert!(
+        seen_a.is_empty(),
+        "RemoveBalls(peer_a) fired prematurely at stamps {seen_a:?} <= fx_floor={fx_floor}"
+    );
+    // Next tick hits fx_floor + 1: deferred RemoveBalls(peer_a) must fire now.
+    sys.step_manual(1.0).await.expect("step fx_floor + 1");
+    seen_a.extend(collect_remove_stamps(&mut rx));
+    assert!(
+        seen_a.iter().any(|&s| s == (fx_floor + 1) as u32),
+        "RemoveBalls(peer_a) must fire at fx_floor + 1 = {}, got {seen_a:?}",
+        fx_floor + 1
+    );
+
+    // Part 2: [SetState, AddBalls2] co-batch drained with `min_stamp > tick_stamp` records
+    // `effective_stamp` for peer_b so immediate removal defers past `effective_stamp`.
+    let tick1 = sys.query_current_tick().await.expect("tick1");
+    let elevated_floor = (tick1 as u32).saturating_add(3);
+    assert_eq!(sys.push_set_state(obs_id).await.expect("push_set_state"), tick1);
+    sys.spawn_ball_with_meta(mk_ball(peer_b, 56_000.0), CombatState::default(), meta)
+        .await
+        .expect("spawn peer_b");
+    let (drain_tick, _, cobatch_updates, _) = sys
+        .drain_observer_updates_with_seq_at(obs_id, Some(elevated_floor))
+        .await
+        .expect("drain co-batched SetState + AddBalls2");
+    assert_eq!(drain_tick, u64::from(elevated_floor));
+    let mut actions = Vec::new();
+    if let eve_proto::PyRep::List(entries) = &cobatch_updates {
+        for entry in entries {
+            if let Some((Some(s), action, _)) = parse_destiny_entry(entry) {
+                assert_eq!(s, elevated_floor);
+                actions.push(action.to_string());
+            }
+        }
+    }
+    assert!(actions.iter().any(|a| a == "SetState"), "expected SetState in {actions:?}");
+    assert!(actions.iter().any(|a| a == "AddBalls2"), "expected AddBalls2 in {actions:?}");
+
+    let _ = sys.remove_ball(peer_b).await.expect("remove peer_b");
+    while rx.try_recv().is_ok() {}
+    let mut seen_b = Vec::new();
+    while sys.query_current_tick().await.expect("tick check b") < u64::from(elevated_floor) {
+        sys.step_manual(1.0).await.expect("step toward elevated_floor");
+        seen_b.extend(collect_remove_stamps(&mut rx));
+    }
+    assert!(
+        seen_b.is_empty(),
+        "RemoveBalls(peer_b) fired prematurely at stamps {seen_b:?} <= elevated_floor={elevated_floor}"
+    );
+    sys.step_manual(1.0).await.expect("step elevated_floor + 1");
+    seen_b.extend(collect_remove_stamps(&mut rx));
+    assert!(
+        seen_b.iter().any(|&s| s == elevated_floor + 1),
+        "RemoveBalls(peer_b) must fire at elevated_floor + 1 = {}, got {seen_b:?}",
+        elevated_floor + 1
+    );
+}

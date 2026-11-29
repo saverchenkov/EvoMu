@@ -1339,10 +1339,20 @@ fn reattach_set_state_preserves_same_stamp_drops_below_wire_floor_and_accepts_pr
             reason: "set_state_below_wire_floor:41<43".to_string(),
         }
     );
+    assert!(
+        wire.needs_awaiting_set_state_resync(),
+        "Live stale SetState drop must force resync"
+    );
+    assert_eq!(
+        wire.destiny,
+        DestinyStream::AwaitingSetState { epoch: ep },
+        "Live stale SetState drop must leave DestinyStream in AwaitingSetState"
+    );
+    assert_eq!(wire.wire_stamp_floor(ep), Some(43));
 
     // 2. Fail-closed after lag transition (`AwaitingSetState`): stale SetState at 41 (< 43) must
     //    likewise drop with `set_state_below_wire_floor:41<43` and keep awaiting_tick_set_state_resync.
-    assert_eq!(wire.on_broadcast_lagged(), Some(ep));
+    let _ = wire.on_broadcast_lagged();
     let stale_awaiting_resync = DestinyBatch::new(
         ep,
         41,

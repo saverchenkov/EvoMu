@@ -4280,3 +4280,163 @@ fn non_test_eve_server_has_no_poison_dropping_ballpark_or_actor_state_lock_patte
         violations.join("\n")
     );
 }
+
+#[tokio::test]
+async fn handoff_in_space_pilot_observer_preserves_scheduled_remove_balls_and_tracks_readd() {
+    use crate::sequencer_invariants::parse_destiny_entry;
+    use eve_db::WorldRepository;
+    use eve_destiny::DestinyEvent;
+
+    let db = Arc::new(WorldRepository::new_empty());
+    let sde = Arc::new(SdeRegistry::with_canonical_seed());
+    let reg = SystemRegistry::with_sde_and_db(Arc::clone(&sde), Arc::clone(&db));
+    let sys_id: SolarSystemId = 30_000_142;
+    let handle = reg.get_or_spawn(sys_id);
+    let mut rx = handle.subscribe();
+
+    let char_id: CharacterId = 90_933_010;
+    let ship_id: BallId = 830_933_001;
+    let pod_id: BallId = 830_933_002;
+    let npc_a: BallId = 830_933_003;
+    let npc_b: BallId = 830_933_004;
+    let third_ship: BallId = 830_933_005;
+    let meta = SlimItemMeta {
+        group_id: 25,
+        category_id: 6,
+        owner_id: char_id,
+        char_id: Some(char_id),
+        ..Default::default()
+    };
+
+    for (id, type_id, x) in [
+        (ship_id, 587, 1_000.0),
+        (pod_id, 670, 1_100.0),
+        (third_ship, 588, 1_150.0),
+    ] {
+        handle
+            .spawn_ball_with_meta(
+                make_actor_ball(id, type_id, DVec3::new(x, 0.0, 0.0)),
+                CombatState::default(),
+                meta.clone(),
+            )
+            .await
+            .expect("spawn player ball");
+    }
+
+    handle
+        .test_with_ballpark_mut_async(move |bp| {
+            bp.register_observer(ship_id);
+        })
+        .await;
+    handle.step_manual(1.0).await.expect("initial step");
+    while rx.try_recv().is_ok() {}
+    let tick0 = handle.query_current_tick().await.expect("tick0");
+
+    // 1. Spawn and immediately remove npc_a at tick0 so `RemoveBalls(npc_a)` is deferred onto
+    //    `scheduled_observer_events` for `(tick0 + 1, ship_id)`.
+    let npc_meta = SlimItemMeta {
+        group_id: 673,
+        category_id: 11,
+        owner_id: 1,
+        ..Default::default()
+    };
+    handle
+        .spawn_ball_with_meta(
+            make_actor_ball(npc_a, 29_768, DVec3::new(1_500.0, 0.0, 0.0)),
+            CombatState::default(),
+            npc_meta.clone(),
+        )
+        .await
+        .expect("spawn npc_a");
+    let _ = handle.remove_ball(npc_a).await.expect("remove npc_a");
+
+    // 2. Spawn npc_b at tick0 while ship_id is observer so `observer_last_add_tick[ship_id][npc_b] == tick0`.
+    handle
+        .spawn_ball_with_meta(
+            make_actor_ball(npc_b, 29_768, DVec3::new(1_200.0, 0.0, 0.0)),
+            CombatState::default(),
+            npc_meta,
+        )
+        .await
+        .expect("spawn npc_b");
+
+    // 3. Hand off observer from ship_id -> pod_id with `ensure_add_to_ball = true` at tick0.
+    //    This retargets `scheduled_observer_events` (`npc_a`) to pod_id, migrates `npc_b` add tick,
+    //    and routes `AddBalls2(pod_id)` through `Ballpark::push_observer_event`.
+    handle
+        .handoff_in_space_pilot_observer(ship_id, pod_id, true)
+        .await
+        .expect("handoff ship_id -> pod_id");
+
+    // 4. Hand off pod_id -> third_ship and remove ship_id, npc_b, and pod_id in the same tick (`tick0`).
+    //    `pod_id` removal must defer because step 3 recorded `pod_id` via `push_observer_event`.
+    handle
+        .handoff_in_space_pilot_observer(pod_id, third_ship, false)
+        .await
+        .expect("handoff pod_id -> third_ship");
+    let _ = handle.remove_ball(ship_id).await.expect("remove ship_id");
+    let _ = handle.remove_ball(npc_b).await.expect("remove npc_b");
+    let _ = handle.remove_ball(pod_id).await.expect("remove pod_id");
+
+    // Drain third_ship immediately at tick0: AddBalls2(pod_id) & AddBalls2(npc_b) emit now,
+    // while RemoveBalls for npc_a, npc_b, and pod_id must NOT fire at tick0.
+    let (_dt, drain_evs, drain_updates, _) = handle
+        .drain_observer_updates_with_seq_at(third_ship, None)
+        .await
+        .expect("drain third_ship at tick0");
+    assert!(
+        drain_evs.iter().any(|ev| matches!(ev, DestinyEvent::AddBalls2 { .. })),
+        "expected AddBalls2 at tick0"
+    );
+    if let eve_proto::PyRep::List(entries) = &drain_updates {
+        let mut early_removed = Vec::new();
+        for entry in entries {
+            if let Some((_, "RemoveBalls", Some(args))) = parse_destiny_entry(entry) {
+                let id_list = match args {
+                    eve_proto::PyRep::Tuple(items) => match items.first() {
+                        Some(eve_proto::PyRep::List(ids)) => Some(ids),
+                        _ => None,
+                    },
+                    eve_proto::PyRep::List(ids) => Some(ids),
+                    _ => None,
+                };
+                if let Some(ids) = id_list {
+                    for id in ids {
+                        if let eve_proto::PyRep::Integer(val) = id {
+                            early_removed.push(*val);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            !early_removed.contains(&npc_a)
+                && !early_removed.contains(&npc_b)
+                && !early_removed.contains(&pod_id),
+            "deferred RemoveBalls (npc_a/npc_b/pod_id) may NOT fire at tick0={tick0}, got {early_removed:?}"
+        );
+    }
+
+    // Advance one tick to `tick0 + 1`: third_ship must receive deferred RemoveBalls for all three:
+    // npc_a (scheduled before handoff), npc_b (migrated add tick), and pod_id (`ensure_add_to_ball`).
+    while rx.try_recv().is_ok() {}
+    handle.step_manual(1.0).await.expect("step tick0 + 1");
+    let bcast = rx.try_recv().expect("TickBroadcast for tick0 + 1");
+    assert_eq!(bcast.tick, tick0 + 1);
+    let obs_evs = bcast
+        .observer_events
+        .get(&third_ship)
+        .expect("third_ship must receive observer_events on tick0 + 1");
+    let removed_ids: Vec<BallId> = obs_evs
+        .iter()
+        .filter_map(|ev| match ev {
+            DestinyEvent::RemoveBalls { ball_ids } => Some(ball_ids.iter().copied()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(
+        removed_ids.contains(&npc_a) && removed_ids.contains(&npc_b) && removed_ids.contains(&pod_id),
+        "third_ship on tick0 + 1 must receive RemoveBalls for npc_a ({npc_a}), npc_b ({npc_b}), and pod_id ({pod_id}), got {removed_ids:?}"
+    );
+}

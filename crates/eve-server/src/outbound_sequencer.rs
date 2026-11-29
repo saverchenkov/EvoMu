@@ -491,7 +491,9 @@ impl SessionWireState {
                 if batch.has_set_state {
                     if let Some(wire_floor) = self.wire_stamp_floor(epoch) {
                         if batch_stamp < wire_floor {
+                            self.scene_entered = false;
                             self.awaiting_tick_set_state_resync = true;
+                            self.destiny = DestinyStream::AwaitingSetState { epoch };
                             return AcceptDestinyOutcome::Dropped {
                                 epoch: batch_epoch,
                                 stamp: batch_stamp,

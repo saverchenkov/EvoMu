@@ -3477,3 +3477,193 @@ async fn bf03_detach_structure_view_outside_and_rejected_resync_preserve_gunner_
     }
 }
 
+#[tokio::test]
+async fn test_933_buffered_fx_floored_tick_broadcast_floors_ship_swap_resync_set_state() {
+    use crate::outbound_sequencer::{
+        sequence_tick_with_events, AcceptDestinyOutcome, DestinyStream, OutFrame, SessionWireState,
+    };
+    use crate::sequencer_invariants::parse_destiny_entry;
+    use crate::system_actor::TickBroadcast;
+    use eve_destiny::{Ball, CombatState, MovementMode, SlimItemMeta};
+    use glam::DVec3;
+    use std::collections::BTreeMap;
+
+    let ctx = Arc::new(ServerContext::new());
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
+    let sys_id = 30_000_142_u32;
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let mut sys_rx = sys_handle.subscribe();
+
+    let old_ship = 895_421_i64;
+    let new_pod = 895_422_i64;
+    let peer_fx_ball = 895_423_i64;
+    let base_pos = DVec3::new(100_000.0, 0.0, 0.0);
+    let mk_ball = |id: i64, type_id: u32, offset_x: f64| Ball {
+        id,
+        type_id,
+        position: base_pos + DVec3::new(offset_x, 0.0, 0.0),
+        velocity: DVec3::ZERO,
+        max_velocity: 350.0,
+        inertia: 2.0,
+        mass: 1_100_000.0,
+        radius: 40.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    };
+    let meta = SlimItemMeta {
+        group_id: 25,
+        category_id: 6,
+        owner_id: 90_933_001,
+        ..Default::default()
+    };
+    sys_handle
+        .spawn_ball_with_meta(mk_ball(old_ship, 649, 0.0), CombatState::default(), meta.clone())
+        .await
+        .expect("spawn old ship");
+    sys_handle
+        .spawn_ball_with_meta(mk_ball(new_pod, 670, 500.0), CombatState::default(), meta.clone())
+        .await
+        .expect("spawn new pod");
+    sys_handle
+        .spawn_ball_with_meta(mk_ball(peer_fx_ball, 587, 900.0), CombatState::default(), meta)
+        .await
+        .expect("spawn peer_fx_ball");
+
+    let mut sess = SessionState::new(933_701);
+    sess.user_id = Some(933_701);
+    sess.character_id = Some(90_933_001);
+    sess.solar_system_id = Some(sys_id);
+    sess.ship_id = Some(old_ship);
+    sess.live_notify_listener = true;
+    ctx.sync_session(&mut sess);
+
+    // Advance one actor tick so `watermark_seq >= 1` while `ballpark.current_tick` stays well below `fx_stamp`.
+    sys_handle.step_manual(1.0).await.expect("step tick");
+    while sys_rx.try_recv().is_ok() {}
+    let tick0 = sys_handle.query_current_tick().await.expect("tick0");
+    let fx_stamp = (tick0 as u32).saturating_add(10);
+
+    let mut wire_state = SessionWireState::new(933_701, 933_701);
+    let ep = wire_state.enter_space(Some(sys_id));
+    let (init_tick, _init_kv, init_updates, init_watermark_seq) = sys_handle
+        .get_set_state_with_seq_at(old_ship, None)
+        .await
+        .expect("initial set state");
+    assert_eq!(init_tick, tick0);
+    let init_batch = crate::outbound_sequencer::DestinyBatch::new(
+        ep,
+        init_tick as u32,
+        true,
+        init_updates,
+    );
+    let (init_frame, _) = sequence_tick_with_events(&mut wire_state, init_batch);
+    assert!(
+        matches!(init_frame, Some(OutFrame::DoDestinyUpdate { has_set_state: true, .. })),
+        "initial SetState must emit"
+    );
+    assert!(matches!(wire_state.destiny, DestinyStream::Live { .. }));
+    assert_eq!(wire_state.wire_stamp_floor(ep), Some(tick0 as u32));
+
+    // Queue SetState for `new_pod` (matching ship-swap / eject production ordering) and inject a
+    // pre-watermark TickBroadcast stamped at `fx_stamp` (> tick0, > wire_stamp_floor(ep)) on `sys_rx`.
+    sys_handle
+        .push_set_state(new_pod)
+        .await
+        .expect("push_set_state on new_pod");
+    let fx_entry = PyRep::Tuple(vec![
+        PyRep::Integer(i64::from(fx_stamp)),
+        PyRep::Tuple(vec![
+            PyRep::ascii_bytes("OnSpecialFX"),
+            PyRep::Tuple(vec![
+                PyRep::Integer(peer_fx_ball),
+                PyRep::None,
+                PyRep::None,
+                PyRep::None,
+                PyRep::None,
+                PyRep::ascii_bytes("effects.WarpOut"),
+                PyRep::Bool(false),
+                PyRep::Bool(true),
+                PyRep::Bool(true),
+                PyRep::Integer(0),
+                PyRep::None,
+            ]),
+        ]),
+    ]);
+    let mut updates_map = BTreeMap::new();
+    updates_map.insert(old_ship, PyRep::List(vec![fx_entry.clone()]));
+    updates_map.insert(new_pod, PyRep::List(vec![fx_entry]));
+    sys_handle
+        .event_tx
+        .send(TickBroadcast {
+            solar_system_id: sys_id,
+            tick: u64::from(fx_stamp),
+            broadcast_seq: init_watermark_seq,
+            events: vec![eve_destiny::DestinyEvent::GotoDirection {
+                ball_id: peer_fx_ball,
+                direction: [1.0, 0.0, 0.0],
+            }],
+            observer_events: BTreeMap::new(),
+            observer_updates_pyrep: updates_map,
+        })
+        .expect("send buffered fx TickBroadcast");
+
+    let sync = sync_in_space_ship_swap_destiny(
+        &ctx,
+        &sys_handle,
+        &mut sys_rx,
+        &mut wire_state,
+        933_701,
+        sys_id,
+        new_pod,
+        Some(old_ship),
+        true,
+    )
+    .await
+    .expect("sync_in_space_ship_swap_destiny");
+
+    let direct_batch = sync
+        .direct_batch
+        .expect("re-snapshotted direct SetState batch must be present");
+    assert!(
+        direct_batch.has_set_state && direct_batch.stamp >= fx_stamp,
+        "re-snapshotted SetState must honor buffered fx_stamp={fx_stamp}, got stamp={}",
+        direct_batch.stamp
+    );
+
+    for pre in sync.pre_batches {
+        assert!(
+            matches!(wire_state.accept_destiny_batch_with_reason(pre), AcceptDestinyOutcome::Accepted(_)),
+            "pre_batch must emit cleanly"
+        );
+    }
+    assert!(
+        matches!(
+            wire_state.accept_destiny_batch_with_reason(direct_batch),
+            AcceptDestinyOutcome::Accepted(ref b)
+                if b.has_set_state
+                    && b.stamp >= fx_stamp
+                    && matches!(&b.updates, PyRep::List(items) if items.iter().any(|it| matches!(parse_destiny_entry(it), Some((Some(s), "SetState", _)) if s >= fx_stamp)))
+        ),
+        "wire_state must accept re-snapshotted SetState without set_state_below_wire_floor drop"
+    );
+    for post in sync.post_batches {
+        assert!(
+            matches!(wire_state.accept_destiny_batch_with_reason(post), AcceptDestinyOutcome::Accepted(_)),
+            "post_batch must emit cleanly"
+        );
+    }
+    assert!(
+        matches!(wire_state.destiny, DestinyStream::Live { epoch, .. } if epoch == ep),
+        "wire_state must remain Live at epoch {ep}"
+    );
+    assert!(
+        wire_state.wire_stamp_floor(ep) >= Some(fx_stamp),
+        "wire_stamp_floor must advance >= {fx_stamp}"
+    );
+    assert_eq!(
+        sys_handle.query_current_tick().await.expect("tick after resync"),
+        tick0,
+        "resync floor must never mutate ballpark.current_tick"
+    );
+}
+
