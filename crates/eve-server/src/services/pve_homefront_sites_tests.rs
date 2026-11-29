@@ -2191,16 +2191,6 @@ mod multi_role_unit_tests {
                 *warp_bubble_active = true;
             }
         });
-        let used_rock_id = match get_homefront_runtime_record(&ctx, aar.instance_id)
-            .expect("AAR record")
-            .progress
-        {
-            HomefrontProgressRecord::AbyssalArtifactRecovery { rock_ball_ids, .. } => {
-                rock_ball_ids[0]
-            }
-            _ => unreachable!(),
-        };
-
         let cleared = abyssal_clear_wave(&ctx, &sess, aar.instance_id, 1_500, 100.0, false)
             .await
             .expect("abyssal_clear_wave on cold system succeeds in DB");
@@ -2221,17 +2211,27 @@ mod multi_role_unit_tests {
         );
         assert_eq!(ctx.systems.system_lifecycle_state(sys_id), SystemLifecycleState::Cold);
 
-        ctx.db.with_mut_snapshot(|snap| {
-            if let Some(r) = snap.dungeon_runtime.homefront_runtimes.get_mut(&aar.instance_id) {
-                if let HomefrontProgressRecord::AbyssalArtifactRecovery {
+        let wave2_rock_id = ctx.db.with_mut_snapshot(|snap| {
+            let r = snap
+                .dungeon_runtime
+                .homefront_runtimes
+                .get_mut(&aar.instance_id)
+                .expect("AAR runtime");
+            match &mut r.progress {
+                HomefrontProgressRecord::AbyssalArtifactRecovery {
+                    rock_ball_ids,
                     mutanite_units_remaining,
                     warp_bubble_active,
                     ..
-                } = &mut r.progress
-                {
+                } => {
+                    if rock_ball_ids.is_empty() {
+                        rock_ball_ids.push(rock_id + 1);
+                    }
                     *mutanite_units_remaining = 5_000;
                     *warp_bubble_active = true;
+                    rock_ball_ids[0]
                 }
+                _ => unreachable!(),
             }
         });
         let bal_before = ctx.db.with_snapshot(|snap| snap.characters[&990_001].balance);
@@ -2240,7 +2240,7 @@ mod multi_role_unit_tests {
             990_001,
             890_001,
             sys_id,
-            used_rock_id,
+            wave2_rock_id,
             77_524,
             5_000,
             0,
