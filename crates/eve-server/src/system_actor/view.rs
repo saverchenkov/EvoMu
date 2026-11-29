@@ -464,6 +464,23 @@ impl SystemView {
                 .is_some_and(|b| matches!(b.mode, MovementMode::Rigid))
     }
 
+    /// Mirrors `Ballpark::is_hibernation_blocking_ball` (`HP-10`).
+    pub fn is_hibernation_blocking_ball(&self, ball_id: BallId) -> bool {
+        eve_destiny::is_hibernation_blocking_ball_components(
+            self.is_static_ball(ball_id),
+            self.balls.get(&ball_id),
+            self.ball_slim_meta.get(&ball_id),
+            self.is_ball_scrambled(ball_id)
+                || self
+                    .combat_states
+                    .get(&ball_id)
+                    .is_some_and(CombatState::is_warp_scrambled),
+            self.target_locks
+                .get(&ball_id)
+                .is_some_and(|locks| !locks.is_empty()),
+        )
+    }
+
     /// Mirrors `Ballpark::non_free_ball_ids`.
     pub fn is_non_free_ball(&self, ball_id: BallId) -> bool {
         self.non_free_ball_ids.contains(&ball_id)

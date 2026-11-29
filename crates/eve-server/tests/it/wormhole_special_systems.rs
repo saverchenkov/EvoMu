@@ -356,7 +356,10 @@ async fn test_small_ship_standard_shattered_drifter_and_thera_systems() {
     assert_eq!(shat_statics.len(), 3, "Standard shattered C4 must have 2 C4 W-space statics + 1 K-space static");
     assert_eq!(shat_statics[2].1, "D845", "C4 shattered system uses C3-type K-space static D845");
 
-    // Seed sites via live scanSvc.GetCombatAnomalyInstances RPC
+    // Seed sites via tick-based content maintenance then read via scanSvc.GetCombatAnomalyInstances
+    let _ = ctx
+        .systems
+        .run_content_maintenance_for_active_systems(ctx.now_unix());
     let _ = ctx
         .dispatch_rpc(&mut sess, "scanSvc", None, "GetCombatAnomalyInstances", &[], &kw, None)
         .await
@@ -869,6 +872,9 @@ async fn test_plan_so5_exploration_anomalies_probes_dscan_and_dungeons() {
         1_000_000.0,
     )
     .await;
+    let _ = ctx
+        .systems
+        .run_content_maintenance_for_active_systems(ctx.now_unix());
     let anomalies = ctx
         .dispatch_rpc(
             &mut authed,

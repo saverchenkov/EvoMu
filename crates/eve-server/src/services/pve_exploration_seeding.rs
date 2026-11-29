@@ -4,16 +4,19 @@
 
 use crate::rng::MechanicRng;
 use crate::router::ServerContext;
-use crate::services::combat_crimewatch::{CombatRuntimeState, ExtendedNpcEntity};
+use crate::services::combat_crimewatch::{
+    with_combat_runtime_with_locks, with_mut_combat_runtime_with_locks, CombatRuntimeState,
+    ExtendedNpcEntity,
+};
 use crate::services::pve_content_providers::{
     build_default_slim_meta_from_sde, spawn_npc_entity_ball_in_sink, ActivationBallSink,
 };
 use crate::services::pve_exploration::{
     is_site_expired_in_reg, read_pve_exploration_reg, read_pve_exploration_reg_db,
-    with_pve_exploration_reg_db, wormhole_class_for_system, ExplorationSiteId, ItemId,
+    with_pve_exploration_reg_snap_db, wormhole_class_for_system, ExplorationSiteId, ItemId,
     PveSiteInstance,
 };
-use eve_db::lock_rank::AnyRwLock;
+use eve_db::lock_rank::{AnyRwLock, RankedRwLock, RANK_LEAF};
 use eve_db::{
     CosmicAnomalyRecord, CosmicSignatureRecord, DungeonInstanceId, DungeonObjectiveStatus,
     DungeonRuntimeInstance, InventoryFlag, InventoryItemRecord, WorldRepository,
@@ -462,7 +465,7 @@ pub async fn ensure_system_pve_sites_seeded(ctx: &ServerContext, solar_system_id
     if let (Some(gid), Some(gtid)) = (ded_gate_ball_id, gate_type_id) {
         balls_to_spawn.push(Ball {
             id: gid, type_id: gtid, position: DVec3::from_array(ded_pos), velocity: DVec3::ZERO, max_velocity: 0.0,
-            inertia: 1.0, mass: 100_000_000.0, radius: 200.0, speed_fraction: 0.0, mode: MovementMode::Stop,
+            inertia: 1.0, mass: 100_000_000.0, radius: 200.0, speed_fraction: 0.0, mode: MovementMode::Rigid,
         });
     }
     let ded_npc_ids: Vec<i64> = ded_room1_npcs.iter().map(|b| b.id).collect();
@@ -627,7 +630,7 @@ pub async fn ensure_system_pve_sites_seeded(ctx: &ServerContext, solar_system_id
         }
     }
 
-    let (added_anoms, added_sigs) = commit_kspace_or_wh_exploration_db(
+    if let Some((added_anoms, added_sigs)) = commit_kspace_or_wh_exploration_db(
         &ctx.db,
         solar_system_id,
         now,
@@ -637,19 +640,20 @@ pub async fn ensure_system_pve_sites_seeded(ctx: &ServerContext, solar_system_id
         cans_to_insert,
         sites,
         site_instance_ids,
-    );
-    crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_anomaly_delta(
-        ctx,
-        solar_system_id,
-        &added_anoms,
-        &[],
-    );
-    crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_signature_delta(
-        ctx,
-        solar_system_id,
-        &added_sigs,
-        &[],
-    );
+    ) {
+        crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_anomaly_delta(
+            ctx,
+            solar_system_id,
+            &added_anoms,
+            &[],
+        );
+        crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_signature_delta(
+            ctx,
+            solar_system_id,
+            &added_sigs,
+            &[],
+        );
+    }
 }
 
 fn build_ball_meta_from_sde(
@@ -688,6 +692,25 @@ fn build_ball_meta_from_sde(
     (cs, meta)
 }
 
+struct SyncExplorationSeedLockMap(
+    std::sync::Mutex<HashMap<SolarSystemId, Arc<std::sync::Mutex<()>>>>,
+);
+
+fn system_exploration_seed_lock(
+    db: &Arc<WorldRepository>,
+    solar_system_id: SolarSystemId,
+) -> Arc<std::sync::Mutex<()>> {
+    let slot = db.get_or_init_transient_runtime_slot::<SyncExplorationSeedLockMap>(
+        "evomu_sync_exploration_seed_locks",
+        || SyncExplorationSeedLockMap(std::sync::Mutex::new(HashMap::new())),
+    );
+    let mut map = slot.0.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(
+        map.entry(solar_system_id)
+            .or_insert_with(|| Arc::new(std::sync::Mutex::new(()))),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn commit_kspace_or_wh_exploration_db(
     db: &Arc<WorldRepository>,
@@ -699,8 +722,13 @@ fn commit_kspace_or_wh_exploration_db(
     cans_to_insert: Vec<InventoryItemRecord>,
     sites: Vec<PveSiteInstance>,
     site_instance_ids: Vec<(String, ExplorationSiteId)>,
-) -> (Vec<CosmicAnomalyRecord>, Vec<CosmicSignatureRecord>) {
-    let (added_anoms, added_sigs) = db.with_mut_snapshot(|snap| {
+) -> Option<(Vec<CosmicAnomalyRecord>, Vec<CosmicSignatureRecord>)> {
+    with_pve_exploration_reg_snap_db(db, now, |reg, snap| {
+        if reg.seeded_systems.get(&solar_system_id).copied().unwrap_or(false) {
+            return None;
+        }
+        reg.seeded_systems.insert(solar_system_id, true);
+
         let mut added_a = Vec::new();
         let sys_anoms = snap.cosmic_anomalies.entry(solar_system_id).or_default();
         for (aid, next_pos) in updated_anom_positions {
@@ -725,11 +753,7 @@ fn commit_kspace_or_wh_exploration_db(
         for item in cans_to_insert {
             snap.items.insert(item.item_id, item);
         }
-        (added_a, added_s)
-    });
 
-    with_pve_exploration_reg_db(db, now, |reg| {
-        reg.seeded_systems.insert(solar_system_id, true);
         let existing = reg.sites_by_system.entry(solar_system_id).or_default();
         existing.retain(|s| {
             s.site_category == "Expedition"
@@ -744,9 +768,9 @@ fn commit_kspace_or_wh_exploration_db(
         for (sid, inst_id) in site_instance_ids {
             reg.site_instance_ids.entry(sid).or_insert(inst_id);
         }
-    });
 
-    (added_anoms, added_sigs)
+        Some((added_a, added_s))
+    })
 }
 
 fn dsg_deadspace_dungeon_spec(sde: &SdeRegistry, solar_system_id: SolarSystemId) -> (u32, String) {
@@ -783,6 +807,9 @@ fn spawn_dungeon_gate_and_object_balls(
             tid,
             DVec3::from_array(pos),
         );
+        ball.max_velocity = 0.0;
+        ball.speed_fraction = 0.0;
+        ball.mode = MovementMode::Rigid;
         ball.radius = 1_500.0;
         target.spawn_ball(ball);
     }
@@ -800,6 +827,9 @@ fn spawn_dungeon_gate_and_object_balls(
             tid,
             DVec3::from_array(pos),
         );
+        ball.max_velocity = 0.0;
+        ball.speed_fraction = 0.0;
+        ball.mode = MovementMode::Rigid;
         ball.radius = radius.max(100.0);
         if destructible {
             let cs = crate::services::pve_dungeon_runtime_hooks::build_destructible_object_combat_state(
@@ -847,7 +877,7 @@ fn spawn_sde_deadspace_dungeon_in_activation(
     target: &mut ActivationBallSink<'_, '_>,
     sde: &Arc<SdeRegistry>,
     db: &Arc<WorldRepository>,
-    combat_ephemeral: &dyn AnyRwLock<CombatRuntimeState>,
+    combat_ephemeral: &Arc<RankedRwLock<CombatRuntimeState, RANK_LEAF>>,
     mechanic_rng: &Arc<MechanicRng>,
     dungeon_id: u32,
     dungeon_name: &str,
@@ -1098,10 +1128,15 @@ fn spawn_sde_deadspace_dungeon_in_activation(
             }
             built_entities.push((ball_id, entity));
         }
-        let mut rt = combat_ephemeral.write().unwrap_or_else(|e| e.into_inner());
-        for (bid, ent) in built_entities {
-            rt.npc_entities.insert(bid, ent);
-        }
+        let db_cl = Arc::clone(db);
+        let combat_cl = Arc::clone(combat_ephemeral);
+        target.stage_post_commit(move || {
+            with_mut_combat_runtime_with_locks(&db_cl, combat_cl.as_ref(), |rt| {
+                for (bid, ent) in built_entities {
+                    rt.npc_entities.insert(bid, ent);
+                }
+            });
+        });
     }
     inst_id
 }
@@ -1157,7 +1192,7 @@ fn commit_pochven_hive_in_db(
     now: u64,
     already_cleared: bool,
     hive_npc_ids: Vec<i64>,
-) -> Vec<CosmicAnomalyRecord> {
+) -> Option<Vec<CosmicAnomalyRecord>> {
     let site_id = format!("PVE-POCHVEN-HIVE-{solar_system_id}");
     let hive_name = sde
         .dungeons
@@ -1166,38 +1201,10 @@ fn commit_pochven_hive_in_db(
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| "Torpid Sleeper Hive".to_string());
 
-    let (added_anoms, hive_site_inst_id) = if !already_cleared {
-        let (added_anoms, sid) = db.with_mut_snapshot(|snap| {
-            let sid = ExplorationSiteId::new(snap.alloc_entity_id());
-            let sys_anoms = snap.cosmic_anomalies.entry(solar_system_id).or_default();
-            if sys_anoms.iter().any(|a| a.anomaly_id == site_id) {
-                return (Vec::new(), sid);
-            }
-            let anom = CosmicAnomalyRecord {
-                anomaly_id: site_id.clone(),
-                solar_system_id,
-                anomaly_type: "Combat".into(),
-                name: hive_name.clone(),
-                position: TORPID_HIVE_POS,
-                signal_strength: 1.0,
-                ore_types: Vec::new(),
-                remaining_volume: 0.0,
-                created_unix: now,
-                lifetime_seconds: 86_400,
-                cleared: false,
-            };
-            sys_anoms.push(anom.clone());
-            (vec![anom], sid)
-        });
-        (added_anoms, Some(sid))
-    } else {
-        (Vec::new(), None)
-    };
-
     let hive_site = PveSiteInstance {
         site_id: site_id.clone(),
         dungeon_id: TORPID_SLEEPER_HIVE_DUNGEON_ID,
-        dungeon_name: hive_name,
+        dungeon_name: hive_name.clone(),
         solar_system_id,
         site_category: "Combat".into(),
         wormhole_class: None,
@@ -1215,8 +1222,38 @@ fn commit_pochven_hive_in_db(
         ..Default::default()
     };
 
-    with_pve_exploration_reg_db(db, now, |reg| {
+    with_pve_exploration_reg_snap_db(db, now, |reg, snap| {
+        if reg.seeded_systems.get(&solar_system_id).copied().unwrap_or(false) {
+            return None;
+        }
         reg.seeded_systems.insert(solar_system_id, true);
+
+        let (added_anoms, hive_site_inst_id) = if !already_cleared {
+            let sid = ExplorationSiteId::new(snap.alloc_entity_id());
+            let sys_anoms = snap.cosmic_anomalies.entry(solar_system_id).or_default();
+            if sys_anoms.iter().any(|a| a.anomaly_id == site_id) {
+                (Vec::new(), Some(sid))
+            } else {
+                let anom = CosmicAnomalyRecord {
+                    anomaly_id: site_id.clone(),
+                    solar_system_id,
+                    anomaly_type: "Combat".into(),
+                    name: hive_name,
+                    position: TORPID_HIVE_POS,
+                    signal_strength: 1.0,
+                    ore_types: Vec::new(),
+                    remaining_volume: 0.0,
+                    created_unix: now,
+                    lifetime_seconds: 86_400,
+                    cleared: false,
+                };
+                sys_anoms.push(anom.clone());
+                (vec![anom], Some(sid))
+            }
+        } else {
+            (Vec::new(), None)
+        };
+
         let existing = reg.sites_by_system.entry(solar_system_id).or_default();
         if !already_cleared && !existing.iter().any(|s| s.site_id == hive_site.site_id) {
             existing.push(hive_site);
@@ -1224,22 +1261,17 @@ fn commit_pochven_hive_in_db(
                 reg.assign_site_instance_id(&site_id, hid);
             }
         }
-    });
 
-    added_anoms
+        Some(added_anoms)
+    })
 }
 
-/// Synchronous activation/tick seeding of Pochven Torpid Sleeper Hive & celestial Hypnosian
-/// defenders into [`ActivationBallSink`] (`#1542`).
-pub(crate) fn seed_pochven_hypnosian_sites_in_activation(
+fn seed_pochven_hypnosian_sites_in_activation_locked(
     target: &mut ActivationBallSink<'_, '_>,
     sde: &Arc<SdeRegistry>,
     db: &Arc<WorldRepository>,
     combat_ephemeral: &dyn AnyRwLock<CombatRuntimeState>,
 ) {
-    if !target.db_read_safe() {
-        return;
-    }
     let solar_system_id = target.solar_system_id();
     let now = target.now_unix_secs();
     if read_pve_exploration_reg_db(db, now, |reg| {
@@ -1270,14 +1302,32 @@ pub(crate) fn seed_pochven_hypnosian_sites_in_activation(
         } else {
             Vec::new()
         };
-    let _ = commit_pochven_hive_in_db(
+    if let Some(added_anoms) = commit_pochven_hive_in_db(
         sde,
         db,
         solar_system_id,
         now,
         already_cleared,
         hive_npc_ids,
-    );
+    ) {
+        target.emit_signal_tracker_deltas(db.as_ref(), sde.as_ref(), &added_anoms, &[], &[], &[]);
+    }
+}
+
+/// Synchronous activation/tick seeding of Pochven Torpid Sleeper Hive & celestial Hypnosian
+/// defenders into [`ActivationBallSink`] (`#1542`).
+pub(crate) fn seed_pochven_hypnosian_sites_in_activation(
+    target: &mut ActivationBallSink<'_, '_>,
+    sde: &Arc<SdeRegistry>,
+    db: &Arc<WorldRepository>,
+    combat_ephemeral: &dyn AnyRwLock<CombatRuntimeState>,
+) {
+    if !target.db_read_safe() {
+        return;
+    }
+    let sys_lock = system_exploration_seed_lock(db, target.solar_system_id());
+    let _guard = sys_lock.lock().unwrap_or_else(|e| e.into_inner());
+    seed_pochven_hypnosian_sites_in_activation_locked(target, sde, db, combat_ephemeral);
 }
 
 /// Read-pure rehydration of already-persisted exploration/wormhole/Pochven balls on
@@ -1286,7 +1336,7 @@ pub(crate) fn rehydrate_exploration_sites_in_activation(
     target: &mut ActivationBallSink<'_, '_>,
     sde: &SdeRegistry,
     db: &Arc<WorldRepository>,
-    combat_ephemeral: &dyn AnyRwLock<CombatRuntimeState>,
+    combat_ephemeral: &Arc<RankedRwLock<CombatRuntimeState, RANK_LEAF>>,
 ) {
     if !target.db_read_safe() {
         return;
@@ -1532,7 +1582,7 @@ pub(crate) fn rehydrate_exploration_sites_in_activation(
                         mass: 100_000_000.0,
                         radius: 200.0,
                         speed_fraction: 0.0,
-                        mode: MovementMode::Stop,
+                        mode: MovementMode::Rigid,
                     },
                     cs,
                     meta,
@@ -1553,7 +1603,7 @@ pub(crate) fn rehydrate_exploration_sites_in_activation(
                     mass: 50_000.0,
                     radius: 30.0,
                     speed_fraction: 0.0,
-                    mode: MovementMode::Stop,
+                    mode: MovementMode::Rigid,
                 },
                 CombatState::default(),
                 build_default_slim_meta_from_sde(sde, tid),
@@ -1595,8 +1645,7 @@ pub(crate) fn rehydrate_exploration_sites_in_activation(
         HashMap<i64, ExtendedNpcEntity>,
         Vec<ExtendedNpcEntity>,
         HashSet<i64>,
-    ) = {
-        let rt = combat_ephemeral.read().unwrap_or_else(|e| e.into_inner());
+    ) = with_combat_runtime_with_locks(db.as_ref(), combat_ephemeral.as_ref(), |rt| {
         let mut site_ents = HashMap::new();
         for &bid in &wanted_npc_ids {
             if let Some(ent) = rt.npc_entities.get(&bid) {
@@ -1622,9 +1671,9 @@ pub(crate) fn rehydrate_exploration_sites_in_activation(
             .map(|o| o.ball_id)
             .collect();
         (site_ents, poch_ents, dsg_present)
-    };
+    });
 
-    let mut missing_dsg_entities = Vec::new();
+    let mut entities_to_register: Vec<(i64, ExtendedNpcEntity)> = Vec::new();
     for order in &dsg_npcs {
         let (ball, cs, meta, entity) = build_dungeon_npc_from_order(sde, sys_id, order);
         let ball_id = ball.id;
@@ -1632,57 +1681,89 @@ pub(crate) fn rehydrate_exploration_sites_in_activation(
             target.spawn_ball_with_meta(ball, cs, meta);
         }
         if !existing_npc_ids.contains(&ball_id) {
-            missing_dsg_entities.push((ball_id, entity));
-        }
-    }
-    if !missing_dsg_entities.is_empty() {
-        let mut rt = combat_ephemeral.write().unwrap_or_else(|e| e.into_inner());
-        for (bid, ent) in missing_dsg_entities {
-            rt.npc_entities.insert(bid, ent);
+            entities_to_register.push((ball_id, entity));
         }
     }
 
     for site in &active_sites {
-        for (idx, &bid) in site.active_npc_ball_ids.iter().enumerate() {
-            if target.has_ball(bid) {
-                continue;
-            }
-            if let Some(ent) = site_entities.get(&bid) {
-                spawn_npc_entity_ball_in_sink(target, sde, ent);
-            } else {
-                let npc_type_id: TypeId = match site.wormhole_class {
-                    Some(1 | 2) => 30_192,
-                    Some(3 | 4) => 30_195,
-                    Some(_) => 30_198,
-                    None => pirate_npc_type_for_system(sde, sys_id),
-                };
-                let (cs, meta) = build_ball_meta_from_sde(sde, npc_type_id, sys_id);
-                target.spawn_ball_with_meta(
-                    Ball {
-                        id: bid,
-                        type_id: npc_type_id,
-                        position: DVec3::new(
-                            site.position[0] + (idx as f64) * 2_500.0,
-                            site.position[1] + (site.current_wave as f64) * 1_500.0,
-                            site.position[2],
-                        ),
-                        velocity: DVec3::ZERO,
-                        max_velocity: 420.0,
-                        inertia: 1.0,
-                        mass: 2_500_000.0,
-                        radius: 180.0,
-                        speed_fraction: 0.75,
-                        mode: MovementMode::Stop,
-                    },
-                    cs,
-                    meta,
+        let wh_wave_meta = site.wormhole_class.map(|wh_c| {
+            let (trigger_tid, other_tids) =
+                crate::services::pve_exploration_sites::sleeper_npc_types_for_class_and_wave(
+                    wh_c,
+                    site.current_wave,
                 );
+            let blue_loot =
+                crate::services::pve_exploration_sites::sleeper_blue_loot_for_class(sde, wh_c);
+            (wh_c, trigger_tid, other_tids, blue_loot)
+        });
+        for (idx, &bid) in site.active_npc_ball_ids.iter().enumerate() {
+            if let Some(ent) = site_entities.get(&bid) {
+                if !target.has_ball(bid) {
+                    spawn_npc_entity_ball_in_sink(target, sde, ent);
+                }
+            } else if let Some((wh_c, trigger_tid, ref other_tids, blue_loot)) = wh_wave_meta {
+                let combat_count = 1 + other_tids.len();
+                let entity = if site.current_wave == 1 && idx >= combat_count {
+                    let sentry_tid =
+                        crate::services::wormhole_pve_seeding::sleeper_sentry_type_for_class(wh_c);
+                    let pos = DVec3::from_array(site.position) + DVec3::new(3_000.0, 0.0, 2_500.0);
+                    let (_ball, _cs, entity) =
+                        crate::services::wormhole_pve_seeding::build_sleeper_sentry_entity(
+                            sde, sys_id, bid, sentry_tid, pos, wh_c,
+                        );
+                    entity
+                } else {
+                    let npc_tid = if idx == 0 {
+                        trigger_tid
+                    } else {
+                        other_tids.get(idx - 1).copied().unwrap_or(trigger_tid)
+                    };
+                    let pos = DVec3::from_array(site.position)
+                        + DVec3::new(
+                            ((idx as f64) - 1.0) * 2_500.0,
+                            ((idx % 2) as f64) * 1_500.0,
+                            ((idx / 2) as f64) * 2_000.0,
+                        );
+                    let (_ball, _cs, entity) =
+                        crate::services::pve_exploration_sites::build_sleeper_npc_ball_and_entity(
+                            sde, sys_id, bid, npc_tid, pos, wh_c, blue_loot,
+                        );
+                    entity
+                };
+                if !target.has_ball(bid) {
+                    spawn_npc_entity_ball_in_sink(target, sde, &entity);
+                }
+                entities_to_register.push((bid, entity));
+            } else {
+                let npc_type_id = pirate_npc_type_for_system(sde, sys_id);
+                let pos = DVec3::new(
+                    site.position[0] + (idx as f64) * 2_500.0,
+                    site.position[1] + (site.current_wave as f64) * 1_500.0,
+                    site.position[2],
+                );
+                let seed = bid.unsigned_abs() ^ (u64::from(npc_type_id) << 16);
+                let (ball, cs, meta, entity) =
+                    crate::services::combat_crimewatch::combat_npc_ai::build_specialized_npc_spawn_item(
+                        sde,
+                        sys_id,
+                        bid,
+                        npc_type_id,
+                        "",
+                        0,
+                        pos,
+                        seed,
+                        &mut |_| {},
+                    );
+                if !target.has_ball(bid) {
+                    target.spawn_ball_with_meta(ball, cs, meta);
+                }
+                entities_to_register.push((bid, entity));
             }
         }
     }
 
+    let mut stale_hyp_ids = Vec::new();
     if is_pochven {
-        let mut stale_hyp_ids = Vec::new();
         for ent in &pochven_entities {
             if persisted_hyp_ids.contains(&ent.ball_id) || wanted_npc_ids.contains(&ent.ball_id) {
                 spawn_npc_entity_ball_in_sink(target, sde, ent);
@@ -1690,12 +1771,20 @@ pub(crate) fn rehydrate_exploration_sites_in_activation(
                 stale_hyp_ids.push(ent.ball_id);
             }
         }
-        if !stale_hyp_ids.is_empty() {
-            let mut rt = combat_ephemeral.write().unwrap_or_else(|e| e.into_inner());
-            for bid in &stale_hyp_ids {
-                rt.npc_entities.remove(bid);
-            }
-        }
+    }
+    if !entities_to_register.is_empty() || !stale_hyp_ids.is_empty() {
+        let db_cl = Arc::clone(db);
+        let combat_cl = Arc::clone(combat_ephemeral);
+        target.stage_post_commit(move || {
+            with_mut_combat_runtime_with_locks(&db_cl, combat_cl.as_ref(), |rt| {
+                for (bid, ent) in entities_to_register {
+                    rt.npc_entities.insert(bid, ent);
+                }
+                for bid in &stale_hyp_ids {
+                    rt.npc_entities.remove(bid);
+                }
+            });
+        });
     }
 }
 
@@ -1705,7 +1794,7 @@ pub(crate) fn seed_exploration_sites_in_activation(
     target: &mut ActivationBallSink<'_, '_>,
     sde: &Arc<SdeRegistry>,
     db: &Arc<WorldRepository>,
-    combat_ephemeral: &dyn AnyRwLock<CombatRuntimeState>,
+    combat_ephemeral: &Arc<RankedRwLock<CombatRuntimeState, RANK_LEAF>>,
     mechanic_rng: &Arc<MechanicRng>,
 ) {
     if !target.db_read_safe() {
@@ -1713,6 +1802,8 @@ pub(crate) fn seed_exploration_sites_in_activation(
     }
     let solar_system_id = target.solar_system_id();
     let now = target.now_unix_secs();
+    let sys_lock = system_exploration_seed_lock(db, solar_system_id);
+    let _guard = sys_lock.lock().unwrap_or_else(|e| e.into_inner());
     if read_pve_exploration_reg_db(db, now, |reg| {
         reg.seeded_systems.get(&solar_system_id).copied().unwrap_or(false)
     }) {
@@ -1722,7 +1813,7 @@ pub(crate) fn seed_exploration_sites_in_activation(
         target,
         sde,
         db,
-        combat_ephemeral,
+        combat_ephemeral.as_ref(),
     ) {
         return;
     }
@@ -1731,7 +1822,12 @@ pub(crate) fn seed_exploration_sites_in_activation(
         .get(&solar_system_id)
         .is_some_and(|s| s.region_id == 10_000_070)
     {
-        seed_pochven_hypnosian_sites_in_activation(target, sde, db, combat_ephemeral);
+        seed_pochven_hypnosian_sites_in_activation_locked(
+            target,
+            sde,
+            db,
+            combat_ephemeral.as_ref(),
+        );
         return;
     }
 
@@ -1889,7 +1985,7 @@ pub(crate) fn seed_exploration_sites_in_activation(
             mass: 100_000_000.0,
             radius: 200.0,
             speed_fraction: 0.0,
-            mode: MovementMode::Stop,
+            mode: MovementMode::Rigid,
         });
     }
     let ded_npc_ids: Vec<i64> = ded_room1_npcs.iter().map(|b| b.id).collect();
@@ -2097,14 +2193,7 @@ pub(crate) fn seed_exploration_sites_in_activation(
         });
     }
 
-    for ball in balls_to_spawn {
-        if !target.has_ball(ball.id) {
-            let (cs, meta) = build_ball_meta_from_sde(sde, ball.type_id, solar_system_id);
-            target.spawn_ball_with_meta(ball, cs, meta);
-        }
-    }
-
-    let _ = commit_kspace_or_wh_exploration_db(
+    if let Some((added_anoms, added_sigs)) = commit_kspace_or_wh_exploration_db(
         db,
         solar_system_id,
         now,
@@ -2114,7 +2203,22 @@ pub(crate) fn seed_exploration_sites_in_activation(
         cans_to_insert,
         sites,
         site_instance_ids,
-    );
+    ) {
+        for ball in balls_to_spawn {
+            if !target.has_ball(ball.id) {
+                let (cs, meta) = build_ball_meta_from_sde(sde, ball.type_id, solar_system_id);
+                target.spawn_ball_with_meta(ball, cs, meta);
+            }
+        }
+        target.emit_signal_tracker_deltas(
+            db.as_ref(),
+            sde.as_ref(),
+            &added_anoms,
+            &[],
+            &added_sigs,
+            &[],
+        );
+    }
 }
 
 async fn seed_pochven_hypnosian_sites_and_celestials(
@@ -2145,21 +2249,22 @@ async fn seed_pochven_hypnosian_sites_and_celestials(
         } else {
             Vec::new()
         };
-    let added_anoms = commit_pochven_hive_in_db(
+    if let Some(added_anoms) = commit_pochven_hive_in_db(
         &ctx.sde,
         &ctx.db,
         solar_system_id,
         now,
         already_cleared,
         hive_npc_ids,
-    );
-    if !added_anoms.is_empty() {
-        crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_anomaly_delta(
-            ctx,
-            solar_system_id,
-            &added_anoms,
-            &[],
-        );
+    ) {
+        if !added_anoms.is_empty() {
+            crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_anomaly_delta(
+                ctx,
+                solar_system_id,
+                &added_anoms,
+                &[],
+            );
+        }
     }
 }
 

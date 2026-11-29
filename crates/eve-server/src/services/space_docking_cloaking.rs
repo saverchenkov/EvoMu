@@ -272,6 +272,22 @@ pub async fn ensure_system_signatures_and_anomalies(
             for parent in &collapsed_parents {
                 sync_k162_mirror_in_snap(snap, parent);
             }
+            if !collapsed_parents.is_empty() {
+                let mut prune_anchors = Vec::with_capacity(collapsed_parents.len() * 2);
+                for parent in &collapsed_parents {
+                    prune_anchors.push(wormhole_item_id_for_signature(sys_id, &parent.signature_id));
+                    if let Some(dest_sys) = parent.destination_system_id {
+                        prune_anchors.push(wormhole_exit_item_id_for_signature(
+                            dest_sys,
+                            &parent.signature_id,
+                        ));
+                    }
+                }
+                super::space_pochven_wormholes::prune_pochven_wh_destroyed_guards_in_snap(
+                    snap,
+                    &prune_anchors,
+                );
+            }
             if let Some(drifter_v) = freshly_seeded_drifter {
                 seed_drifter_kspace_beacons_in_snap(ctx, snap, sys_id, &drifter_v);
             }
@@ -552,6 +568,16 @@ async fn sweep_expired_wormholes(
         }
         for parent in &collapsed_parents {
             sync_k162_mirror_in_snap(snap, parent);
+        }
+        if !expired_balls_to_despawn.is_empty() {
+            let prune_anchors: Vec<i64> = expired_balls_to_despawn
+                .iter()
+                .map(|&(_, anchor_id)| anchor_id)
+                .collect();
+            super::space_pochven_wormholes::prune_pochven_wh_destroyed_guards_in_snap(
+                snap,
+                &prune_anchors,
+            );
         }
         for parent in &parents_to_materialize_k162 {
             if let Some(dest_sys) = parent.destination_system_id {
@@ -1330,7 +1356,7 @@ fn run_cosmic_wormhole_jump_tx(
             is_collapsed,
             buckets,
             parent_snapshot,
-        ) = {
+        ) = match {
             let Some(sigs) = snap.cosmic_signatures.get_mut(&p.sig_host_sys) else {
                 return Err(BridgeRpcError {
                     code: "WormholeNotFound".into(),
@@ -1363,37 +1389,47 @@ fn run_cosmic_wormhole_jump_tx(
 
             if let Some(collapse_err) = p.already_collapsed {
                 record_collapse(sigs, p.wh_idx);
+                Err(collapse_err)
+            } else {
+                let wh_idx = p.wh_idx;
+                let max_jump = sigs[wh_idx].max_jump_mass_kg;
+                sigs[wh_idx].remaining_mass_kg -= ship_mass;
+                if sigs[wh_idx].remaining_mass_kg <= 0.0 {
+                    record_collapse(sigs, wh_idx);
+                }
+
+                let (mass_stage, wh_size, life_stage, wh_age, is_collapsed) =
+                    compute_wormhole_stages_with_sde(&sigs[wh_idx], now_unix, Some(&ctx.sde));
+                let buckets = derive_wormhole_buckets(&sigs[wh_idx], now_unix, &ctx.sde);
+                let rem_mass = sigs[wh_idx].remaining_mass_kg;
+                let parent_snapshot = sigs[wh_idx].clone();
+
+                Ok((
+                    p.dest_sys,
+                    p.wh_id,
+                    p.exit_wh_id,
+                    p.sig_id_str,
+                    rem_mass,
+                    max_jump,
+                    mass_stage,
+                    wh_size,
+                    life_stage,
+                    wh_age,
+                    is_collapsed,
+                    buckets,
+                    parent_snapshot,
+                ))
+            }
+        } {
+            Ok(vals) => vals,
+            Err(collapse_err) => {
+                let prune_ids = [p.wh_id, p.exit_wh_id];
+                super::space_pochven_wormholes::prune_pochven_wh_destroyed_guards_in_snap(
+                    snap,
+                    &prune_ids,
+                );
                 return Ok(WormholeJumpTxOutcome::Collapsed(collapse_err));
             }
-
-            let wh_idx = p.wh_idx;
-            let max_jump = sigs[wh_idx].max_jump_mass_kg;
-            sigs[wh_idx].remaining_mass_kg -= ship_mass;
-            if sigs[wh_idx].remaining_mass_kg <= 0.0 {
-                record_collapse(sigs, wh_idx);
-            }
-
-            let (mass_stage, wh_size, life_stage, wh_age, is_collapsed) =
-                compute_wormhole_stages_with_sde(&sigs[wh_idx], now_unix, Some(&ctx.sde));
-            let buckets = derive_wormhole_buckets(&sigs[wh_idx], now_unix, &ctx.sde);
-            let rem_mass = sigs[wh_idx].remaining_mass_kg;
-            let parent_snapshot = sigs[wh_idx].clone();
-
-            (
-                p.dest_sys,
-                p.wh_id,
-                p.exit_wh_id,
-                p.sig_id_str,
-                rem_mass,
-                max_jump,
-                mass_stage,
-                wh_size,
-                life_stage,
-                wh_age,
-                is_collapsed,
-                buckets,
-                parent_snapshot,
-            )
         };
 
         // Materialize destination K162 signature on first jump through (`feat:navigation.wormhole-k162-exit-materialization`)
@@ -1427,6 +1463,13 @@ fn run_cosmic_wormhole_jump_tx(
             };
         }
         sync_k162_mirror_in_snap(snap, &parent_snapshot);
+        if is_collapsed {
+            let prune_ids = [wh_id, exit_wh_id];
+            super::space_pochven_wormholes::prune_pochven_wh_destroyed_guards_in_snap(
+                snap,
+                &prune_ids,
+            );
+        }
 
         snap.wh_polarizations.insert((char_id, dest_sys as i64), now_unix + 300);
         snap.wh_polarizations.insert((char_id, wh_id), now_unix + 300);

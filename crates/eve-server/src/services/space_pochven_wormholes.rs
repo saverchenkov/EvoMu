@@ -11,7 +11,7 @@
 #![forbid(unsafe_code)]
 
 use glam::DVec3;
-use eve_db::lock_rank::AnyRwLock;
+use eve_db::lock_rank::{RankedRwLock, RANK_LEAF};
 use eve_db::{CosmicSignatureRecord, WorldRepository};
 use eve_destiny::{Ball, CombatState, MovementMode, SlimItemMeta};
 use eve_proto::BridgeRpcError;
@@ -25,6 +25,129 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub const POCHVEN_REGION_ID: u32 = 10_000_070;
+pub(crate) const POCHVEN_WH_DESTROYED_GUARDS_NOTE_ID: i64 = -8_300_000_000_004;
+
+pub(crate) fn load_pochven_wh_destroyed_guards(
+    snap: &eve_db::WorldStateSnapshot,
+) -> BTreeMap<i64, BTreeSet<i64>> {
+    crate::services::pve_special_sites::load_json_owner_note(
+        snap,
+        POCHVEN_WH_DESTROYED_GUARDS_NOTE_ID,
+    )
+}
+
+pub(crate) fn save_pochven_wh_destroyed_guards(
+    snap: &mut eve_db::WorldStateSnapshot,
+    guards: &BTreeMap<i64, BTreeSet<i64>>,
+) {
+    crate::services::pve_special_sites::save_json_owner_note(
+        snap,
+        POCHVEN_WH_DESTROYED_GUARDS_NOTE_ID,
+        "pochven_wh_destroyed_guards",
+        guards.is_empty(),
+        guards,
+    );
+}
+
+fn pochven_wh_anchor_and_guard_count(
+    sde: &SdeRegistry,
+    sys_id: SolarSystemId,
+    is_pochven_sys: bool,
+    sig: &CosmicSignatureRecord,
+) -> Option<(i64, usize)> {
+    let matches_wh = sig.sig_group == "Wormhole"
+        && (is_pochven_sys
+            || (sig.signature_id.starts_with("K162-")
+                && (is_pochven_wormhole(sde, sig)
+                    || sig.signature_id.starts_with("K162-PCH-")
+                    || sig.signature_id.starts_with("K162-PCW-"))));
+    if !matches_wh {
+        return None;
+    }
+    let is_pochven_side = !sig.signature_id.starts_with("K162-") && is_pochven_sys;
+    let anchor_id = if sig.signature_id.starts_with("K162-") {
+        wormhole_exit_item_id_for_signature(sys_id, sig.signature_id.trim_start_matches("K162-"))
+    } else {
+        wormhole_item_id_for_signature(sys_id, &sig.signature_id)
+    };
+    let guard_count = if is_pochven_side { 6 } else { 2 };
+    Some((anchor_id, guard_count))
+}
+
+fn find_pochven_wh_anchor_for_guard_in_snap(
+    snap: &eve_db::WorldStateSnapshot,
+    sde: &SdeRegistry,
+    sys_id: SolarSystemId,
+    npc_ball_id: i64,
+) -> Option<i64> {
+    let is_pochven_sys = sde
+        .solar_systems
+        .get(&sys_id)
+        .is_some_and(|s| s.region_id == POCHVEN_REGION_ID);
+    let sigs = snap.cosmic_signatures.get(&sys_id)?;
+    for s in sigs {
+        if s.collapsed {
+            continue;
+        }
+        if let Some((anchor_id, guard_count)) =
+            pochven_wh_anchor_and_guard_count(sde, sys_id, is_pochven_sys, s)
+        {
+            for idx in 0..guard_count {
+                if anchor_id.saturating_add(10 + idx as i64) == npc_ball_id {
+                    return Some(anchor_id);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn on_pochven_wormhole_guard_destroyed_core(
+    db: &Arc<WorldRepository>,
+    sde: &Arc<SdeRegistry>,
+    sys_id: SolarSystemId,
+    npc_ball_id: i64,
+) -> bool {
+    let candidate = db.with_snapshot(|snap| {
+        find_pochven_wh_anchor_for_guard_in_snap(snap, sde, sys_id, npc_ball_id)
+    });
+    if candidate.is_none() {
+        return false;
+    }
+    db.with_mut_snapshot(|snap| {
+        let Some(anchor_id) =
+            find_pochven_wh_anchor_for_guard_in_snap(snap, sde, sys_id, npc_ball_id)
+        else {
+            return false;
+        };
+        let mut destroyed = load_pochven_wh_destroyed_guards(snap);
+        if destroyed.entry(anchor_id).or_default().insert(npc_ball_id) {
+            save_pochven_wh_destroyed_guards(snap, &destroyed);
+        }
+        true
+    })
+}
+
+pub(crate) fn prune_pochven_wh_destroyed_guards_in_snap(
+    snap: &mut eve_db::WorldStateSnapshot,
+    anchor_ids: &[i64],
+) {
+    if anchor_ids.is_empty()
+        || !snap
+            .owner_notes
+            .contains_key(&POCHVEN_WH_DESTROYED_GUARDS_NOTE_ID)
+    {
+        return;
+    }
+    let mut destroyed = load_pochven_wh_destroyed_guards(snap);
+    let mut changed = false;
+    for anchor_id in anchor_ids {
+        changed |= destroyed.remove(anchor_id).is_some();
+    }
+    if changed {
+        save_pochven_wh_destroyed_guards(snap, &destroyed);
+    }
+}
 
 pub fn is_pochven_wormhole(sde: &eve_sde::SdeRegistry, sig: &CosmicSignatureRecord) -> bool {
     matches!(
@@ -409,7 +532,7 @@ pub(crate) fn hydrate_pochven_wormholes_in_activation(
     target: &mut ActivationBallSink<'_, '_>,
     sde: &Arc<SdeRegistry>,
     db: &Arc<WorldRepository>,
-    combat_ephemeral: &dyn AnyRwLock<CombatRuntimeState>,
+    combat_ephemeral: &Arc<RankedRwLock<CombatRuntimeState, RANK_LEAF>>,
 ) {
     if !target.db_read_safe() {
         return;
@@ -420,25 +543,29 @@ pub(crate) fn hydrate_pochven_wormholes_in_activation(
         .solar_systems
         .get(&sys_id)
         .is_some_and(|s| s.region_id == POCHVEN_REGION_ID);
-    let sigs: Vec<CosmicSignatureRecord> = db.with_snapshot(|snap| {
-        snap.cosmic_signatures
-            .get(&sys_id)
-            .into_iter()
-            .flatten()
-            .filter(|s| {
-                !s.collapsed
-                    && (s.lifetime_seconds == 0
-                        || now < s.created_unix.saturating_add(s.lifetime_seconds))
-                    && s.sig_group == "Wormhole"
-                    && (is_pochven_sys
-                        || (s.signature_id.starts_with("K162-")
-                            && (is_pochven_wormhole(sde, s)
-                                || s.signature_id.starts_with("K162-PCH-")
-                                || s.signature_id.starts_with("K162-PCW-"))))
-            })
-            .cloned()
-            .collect()
-    });
+    let (sigs, destroyed_guards): (Vec<CosmicSignatureRecord>, BTreeMap<i64, BTreeSet<i64>>) = db
+        .with_snapshot(|snap| {
+            let sigs = snap
+                .cosmic_signatures
+                .get(&sys_id)
+                .into_iter()
+                .flatten()
+                .filter(|s| {
+                    !s.collapsed
+                        && (s.lifetime_seconds == 0
+                            || now < s.created_unix.saturating_add(s.lifetime_seconds))
+                        && s.sig_group == "Wormhole"
+                        && (is_pochven_sys
+                            || (s.signature_id.starts_with("K162-")
+                                && (is_pochven_wormhole(sde, s)
+                                    || s.signature_id.starts_with("K162-PCH-")
+                                    || s.signature_id.starts_with("K162-PCW-"))))
+                })
+                .cloned()
+                .collect();
+            let destroyed = load_pochven_wh_destroyed_guards(snap);
+            (sigs, destroyed)
+        });
     if sigs.is_empty() {
         return;
     }
@@ -479,8 +606,12 @@ pub(crate) fn hydrate_pochven_wormholes_in_activation(
         } else {
             &[48_087, 48_092]
         };
+        let destroyed_for_anchor = destroyed_guards.get(&anchor_id);
         for (idx, &npc_tid) in guard_types.iter().enumerate() {
             let gid = anchor_id.saturating_add(10 + idx as i64);
+            if destroyed_for_anchor.is_some_and(|set| set.contains(&gid)) {
+                continue;
+            }
             let g_pos = wh_pos + DVec3::new(2_000.0 + (idx as f64) * 1_500.0, 0.0, 0.0);
             let rng_seed = gid.unsigned_abs() ^ (u64::from(npc_tid) << 32);
             let (ball, cs, guard_meta, entity) =
@@ -494,10 +625,19 @@ pub(crate) fn hydrate_pochven_wormholes_in_activation(
     if candidate_entities.is_empty() {
         return;
     }
-    let mut rt = combat_ephemeral.write().unwrap_or_else(|e| e.into_inner());
-    for (gid, entity) in candidate_entities {
-        rt.npc_entities.entry(gid).or_insert(entity);
-    }
+    let db_cl = Arc::clone(db);
+    let combat_cl = Arc::clone(combat_ephemeral);
+    target.stage_post_commit(move || {
+        crate::services::combat_crimewatch::with_mut_combat_runtime_with_locks(
+            &db_cl,
+            combat_cl.as_ref(),
+            |rt| {
+                for (gid, entity) in candidate_entities {
+                    rt.npc_entities.entry(gid).or_insert(entity);
+                }
+            },
+        );
+    });
 }
 
 pub async fn ensure_pochven_side_guards(
@@ -512,6 +652,11 @@ pub async fn ensure_pochven_side_guards(
     let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
         return Vec::new();
     };
+    let destroyed_for_anchor: BTreeSet<i64> = ctx.db.with_snapshot(|snap| {
+        load_pochven_wh_destroyed_guards(snap)
+            .remove(&anchor_id)
+            .unwrap_or_default()
+    });
     let guard_types: &[u32] = if is_pochven_side {
         &[48_087, 47_958, 56_337, 56_328, 56_319, 47_876]
     } else {
@@ -520,6 +665,9 @@ pub async fn ensure_pochven_side_guards(
     let mut guard_ids = Vec::with_capacity(guard_types.len());
     for (idx, &npc_tid) in guard_types.iter().enumerate() {
         let gid = anchor_id.saturating_add(10 + idx as i64);
+        if destroyed_for_anchor.contains(&gid) {
+            continue;
+        }
         guard_ids.push(gid);
         if sys_handle
             .get_ball_snapshot(gid)

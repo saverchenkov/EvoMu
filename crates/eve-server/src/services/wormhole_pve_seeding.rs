@@ -8,7 +8,10 @@
 
 use crate::router::ServerContext;
 use crate::services::combat_crimewatch::{with_mut_combat_runtime_with_locks, CombatRuntimeState, ExtendedNpcEntity};
-use crate::services::pve_exploration::{with_pve_exploration_reg, with_pve_exploration_reg_db, CharacterId, ExplorationSiteId, PveSiteInstance};
+use crate::services::pve_exploration::{
+    read_pve_exploration_reg_db, with_pve_exploration_reg, with_pve_exploration_reg_db,
+    with_pve_exploration_reg_snap_db, CharacterId, ExplorationSiteId, PveSiteInstance,
+};
 use crate::services::pve_exploration_seeding::build_type_combat_state_from_sde;
 use crate::services::wormhole_lifecycle_ops::system_wormhole_profile_sde;
 use crate::system_actor::SystemRegistry;
@@ -650,6 +653,7 @@ fn prepare_special_wh_plan(sde: &SdeRegistry, solar_system_id: SolarSystemId, no
     })
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn commit_special_wh_plan_db(
     db: &Arc<WorldRepository>,
     solar_system_id: SolarSystemId,
@@ -661,116 +665,114 @@ fn commit_special_wh_plan_db(
     pre_built_anoms: Vec<CosmicAnomalyRecord>,
     pre_built_sites: Vec<PveSiteInstance>,
     pre_built_site_id_keys: Vec<String>,
-) -> (
+) -> Option<(
     Vec<CosmicAnomalyRecord>,
     Vec<CosmicSignatureRecord>,
     Vec<(i64, TypeId, [f64; 3], f64)>,
-) {
-    let mut sites = Vec::new();
-    let mut site_instance_ids: Vec<(String, ExplorationSiteId)> = Vec::new();
-    let mut new_anoms = pre_built_anoms;
-    let mut new_sigs = Vec::new();
-    let mut cans_to_insert = Vec::new();
+)> {
+    with_pve_exploration_reg_snap_db(db, now, |reg, snap| {
+        if reg.seeded_systems.get(&solar_system_id).copied().unwrap_or(false) {
+            return None;
+        }
+        reg.seeded_systems.insert(solar_system_id, true);
 
-    let alloc_count =
-        combat_specs_with_npcs.len() + sig_specs_with_npcs.len() * 4 + pre_built_site_id_keys.len();
-    let alloc_ids: Vec<i64> = db.with_mut_snapshot(|snap| {
-        (0..alloc_count).map(|_| snap.alloc_entity_id()).collect()
-    });
-    let mut alloc_iter = alloc_ids.into_iter();
+        let mut sites = Vec::new();
+        let mut site_instance_ids: Vec<(String, ExplorationSiteId)> = Vec::new();
+        let mut new_anoms = pre_built_anoms;
+        let mut new_sigs = Vec::new();
+        let mut cans_to_insert = Vec::new();
 
-    for (spec, npc_ids) in combat_specs_with_npcs {
-        let sid = ExplorationSiteId::new(alloc_iter.next().expect("allocated site id"));
-        new_anoms.push(CosmicAnomalyRecord {
-            anomaly_id: spec.site_id.clone(),
-            solar_system_id,
-            anomaly_type: "Combat".into(),
-            name: spec.dungeon_name.clone(),
-            position: spec.pos,
-            signal_strength: 1.0,
-            ore_types: Vec::new(),
-            remaining_volume: 0.0,
-            created_unix: now,
-            lifetime_seconds: lifetime,
-            cleared: false,
-        });
-        site_instance_ids.push((spec.site_id.clone(), sid));
-        sites.push(PveSiteInstance {
-            site_id: spec.site_id,
-            dungeon_id: spec.dungeon_id,
-            dungeon_name: spec.dungeon_name,
-            solar_system_id,
-            site_category: "WormholeCombat".into(),
-            wormhole_class: Some(spec.site_class),
-            position: spec.pos,
-            probe_required: false,
-            signal_strength: 1.0,
-            current_room: 1,
-            total_rooms: 1,
-            current_wave: 1,
-            total_waves: spec.waves,
-            active_npc_ball_ids: npc_ids,
-            npc_guards_spawned: true,
-            created_unix: now,
-            lifetime_seconds: lifetime,
-            ..Default::default()
-        });
-    }
-
-    for (spec, guard_ids) in sig_specs_with_npcs {
-        let sid = ExplorationSiteId::new(alloc_iter.next().expect("allocated sig site id"));
-        let can_ids: Vec<i64> = (0..3).map(|_| alloc_iter.next().expect("allocated can id")).collect();
-        for &cid in &can_ids {
-            cans_to_insert.push(InventoryItemRecord {
-                item_id: cid,
-                type_id: spec.can_tid,
-                owner_id: 1_000_125,
-                location_id: solar_system_id as i64,
-                flag: InventoryFlag::None,
-                quantity: 1,
-                singleton: true,
+        for (spec, npc_ids) in combat_specs_with_npcs {
+            let sid = ExplorationSiteId::new(snap.alloc_entity_id());
+            new_anoms.push(CosmicAnomalyRecord {
+                anomaly_id: spec.site_id.clone(),
+                solar_system_id,
+                anomaly_type: "Combat".into(),
+                name: spec.dungeon_name.clone(),
+                position: spec.pos,
+                signal_strength: 1.0,
+                ore_types: Vec::new(),
+                remaining_volume: 0.0,
+                created_unix: now,
+                lifetime_seconds: lifetime,
+                cleared: false,
+            });
+            site_instance_ids.push((spec.site_id.clone(), sid));
+            sites.push(PveSiteInstance {
+                site_id: spec.site_id,
+                dungeon_id: spec.dungeon_id,
+                dungeon_name: spec.dungeon_name,
+                solar_system_id,
+                site_category: "WormholeCombat".into(),
+                wormhole_class: Some(spec.site_class),
+                position: spec.pos,
+                probe_required: false,
+                signal_strength: 1.0,
+                current_room: 1,
+                total_rooms: 1,
+                current_wave: 1,
+                total_waves: spec.waves,
+                active_npc_ball_ids: npc_ids,
+                npc_guards_spawned: true,
+                created_unix: now,
+                lifetime_seconds: lifetime,
                 ..Default::default()
             });
         }
-        new_sigs.push(make_wh_pve_sig(
-            spec.sig_id.clone(),
-            solar_system_id,
-            spec.grp,
-            spec.name.clone(),
-            spec.pos,
-            now,
-            lifetime,
-        ));
-        site_instance_ids.push((spec.sig_id.clone(), sid));
-        sites.push(PveSiteInstance {
-            site_id: spec.sig_id,
-            dungeon_id: spec.dungeon_id,
-            dungeon_name: spec.name,
-            solar_system_id,
-            site_category: spec.cat.into(),
-            wormhole_class: Some(spec.site_class),
-            position: spec.pos,
-            probe_required: true,
-            current_room: 1,
-            total_rooms: 1,
-            current_wave: 1,
-            total_waves: 1,
-            active_npc_ball_ids: guard_ids,
-            hackable_can_ids: can_ids,
-            npc_guards_spawned: true,
-            created_unix: now,
-            lifetime_seconds: lifetime,
-            ..Default::default()
-        });
-    }
 
-    for key in pre_built_site_id_keys {
-        let sid = ExplorationSiteId::new(alloc_iter.next().expect("allocated shattered resource id"));
-        site_instance_ids.push((key, sid));
-    }
-    sites.extend(pre_built_sites);
+        for (spec, guard_ids) in sig_specs_with_npcs {
+            let sid = ExplorationSiteId::new(snap.alloc_entity_id());
+            let can_ids: Vec<i64> = (0..3).map(|_| snap.alloc_entity_id()).collect();
+            for &cid in &can_ids {
+                cans_to_insert.push(InventoryItemRecord {
+                    item_id: cid,
+                    type_id: spec.can_tid,
+                    owner_id: 1_000_125,
+                    location_id: solar_system_id as i64,
+                    flag: InventoryFlag::None,
+                    quantity: 1,
+                    singleton: true,
+                    ..Default::default()
+                });
+            }
+            new_sigs.push(make_wh_pve_sig(
+                spec.sig_id.clone(),
+                solar_system_id,
+                spec.grp,
+                spec.name.clone(),
+                spec.pos,
+                now,
+                lifetime,
+            ));
+            site_instance_ids.push((spec.sig_id.clone(), sid));
+            sites.push(PveSiteInstance {
+                site_id: spec.sig_id,
+                dungeon_id: spec.dungeon_id,
+                dungeon_name: spec.name,
+                solar_system_id,
+                site_category: spec.cat.into(),
+                wormhole_class: Some(spec.site_class),
+                position: spec.pos,
+                probe_required: true,
+                current_room: 1,
+                total_rooms: 1,
+                current_wave: 1,
+                total_waves: 1,
+                active_npc_ball_ids: guard_ids,
+                hackable_can_ids: can_ids,
+                npc_guards_spawned: true,
+                created_unix: now,
+                lifetime_seconds: lifetime,
+                ..Default::default()
+            });
+        }
 
-    let (added_anoms, added_sigs, spawned_ast_balls) = db.with_mut_snapshot(|snap| {
+        for key in pre_built_site_id_keys {
+            let sid = ExplorationSiteId::new(snap.alloc_entity_id());
+            site_instance_ids.push((key, sid));
+        }
+        sites.extend(pre_built_sites);
+
         let mut added_a = Vec::new();
         let sys_anoms = snap.cosmic_anomalies.entry(solar_system_id).or_default();
         for a in new_anoms {
@@ -808,11 +810,7 @@ fn commit_special_wh_plan_db(
             );
             ast_balls.push((aid, tid, apos, rad));
         }
-        (added_a, added_s, ast_balls)
-    });
 
-    with_pve_exploration_reg_db(db, now, |reg| {
-        reg.seeded_systems.insert(solar_system_id, true);
         let existing = reg.sites_by_system.entry(solar_system_id).or_default();
         for site in sites {
             if !existing.iter().any(|s| s.site_id == site.site_id) {
@@ -822,9 +820,9 @@ fn commit_special_wh_plan_db(
         for (sid, inst_id) in site_instance_ids {
             reg.site_instance_ids.entry(sid).or_insert(inst_id);
         }
-    });
 
-    (added_anoms, added_sigs, spawned_ast_balls)
+        Some((added_a, added_s, ast_balls))
+    })
 }
 
 fn build_shattered_asteroid_ball_and_state(
@@ -892,11 +890,18 @@ pub(crate) fn seed_special_wormhole_pve_sites_in_activation(
     } = plan
     else {
         with_pve_exploration_reg_db(db, now, |reg| {
-            reg.seeded_systems.insert(solar_system_id, true);
-            reg.sites_by_system.entry(solar_system_id).or_default();
+            if !reg.seeded_systems.get(&solar_system_id).copied().unwrap_or(false) {
+                reg.seeded_systems.insert(solar_system_id, true);
+                reg.sites_by_system.entry(solar_system_id).or_default();
+            }
         });
         return true;
     };
+    if read_pve_exploration_reg_db(db, now, |reg| {
+        reg.seeded_systems.get(&solar_system_id).copied().unwrap_or(false)
+    }) {
+        return true;
+    }
 
     let combat_specs_with_npcs = combat_specs
         .into_iter()
@@ -929,7 +934,7 @@ pub(crate) fn seed_special_wormhole_pve_sites_in_activation(
         })
         .collect();
 
-    let (_added_anoms, _added_sigs, spawned_ast_balls) = commit_special_wh_plan_db(
+    if let Some((added_anoms, added_sigs, spawned_ast_balls)) = commit_special_wh_plan_db(
         db,
         solar_system_id,
         now,
@@ -940,10 +945,19 @@ pub(crate) fn seed_special_wormhole_pve_sites_in_activation(
         pre_built_anoms,
         pre_built_sites,
         pre_built_site_id_keys,
-    );
-    for (aid, tid, apos, rad) in spawned_ast_balls {
-        let (ast, ball) = build_shattered_asteroid_ball_and_state(sde, aid, tid, apos, rad);
-        target.spawn_asteroid(ast, ball);
+    ) {
+        for (aid, tid, apos, rad) in spawned_ast_balls {
+            let (ast, ball) = build_shattered_asteroid_ball_and_state(sde, aid, tid, apos, rad);
+            target.spawn_asteroid(ast, ball);
+        }
+        target.emit_signal_tracker_deltas(
+            db.as_ref(),
+            sde.as_ref(),
+            &added_anoms,
+            &[],
+            &added_sigs,
+            &[],
+        );
     }
     true
 }
@@ -1005,7 +1019,7 @@ pub async fn seed_special_wormhole_pve_sites(
         sig_specs_with_npcs.push((spec, guard_ids));
     }
 
-    let (added_anoms, added_sigs, spawned_ast_balls) = commit_special_wh_plan_db(
+    if let Some((added_anoms, added_sigs, spawned_ast_balls)) = commit_special_wh_plan_db(
         &ctx.db,
         solar_system_id,
         now,
@@ -1016,28 +1030,28 @@ pub async fn seed_special_wormhole_pve_sites(
         pre_built_anoms,
         pre_built_sites,
         pre_built_site_id_keys,
-    );
-
-    if let Some(sys_handle) = ctx.systems.get_handle(solar_system_id) {
-        for (aid, tid, apos, rad) in spawned_ast_balls {
-            let (ast, ball) =
-                build_shattered_asteroid_ball_and_state(&ctx.sde, aid, tid, apos, rad);
-            let _ = sys_handle.spawn_asteroid(ast, ball).await;
+    ) {
+        if let Some(sys_handle) = ctx.systems.get_handle(solar_system_id) {
+            for (aid, tid, apos, rad) in spawned_ast_balls {
+                let (ast, ball) =
+                    build_shattered_asteroid_ball_and_state(&ctx.sde, aid, tid, apos, rad);
+                let _ = sys_handle.spawn_asteroid(ast, ball).await;
+            }
         }
-    }
 
-    crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_anomaly_delta(
-        ctx,
-        solar_system_id,
-        &added_anoms,
-        &[],
-    );
-    crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_signature_delta(
-        ctx,
-        solar_system_id,
-        &added_sigs,
-        &[],
-    );
+        crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_anomaly_delta(
+            ctx,
+            solar_system_id,
+            &added_anoms,
+            &[],
+        );
+        crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_signature_delta(
+            ctx,
+            solar_system_id,
+            &added_sigs,
+            &[],
+        );
+    }
     true
 }
 

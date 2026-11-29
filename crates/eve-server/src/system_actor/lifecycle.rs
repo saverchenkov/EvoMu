@@ -179,6 +179,7 @@ pub struct SystemContentSeedContext<'a> {
     pub(in crate::system_actor) staged_special_site_balls: HashSet<i64>,
     pub(in crate::system_actor) staged_wh_ore_anomalies: HashSet<String>,
     pub(in crate::system_actor) staged_post_unlock_ops: &'a mut super::post_unlock::PostUnlockOps,
+    pub(in crate::system_actor) staged_post_commit_callbacks: Vec<Box<dyn FnOnce() + Send>>,
 }
 
 /// Context passed to [`SystemContentProvider::tick`] and [`SystemContentProvider::expire`]
@@ -513,6 +514,16 @@ impl SystemContentSeedContext<'_> {
             return false;
         }
         self.staged_wh_ore_anomalies.insert(anomaly_id.to_string())
+    }
+
+    /// Defers a closure until after `Loading -> Live` activation commits (`BF-05`).
+    ///
+    /// Dropped without executing if activation aborts or rolls back prior to publishing live.
+    pub(crate) fn stage_post_commit<F>(&mut self, cb: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.staged_post_commit_callbacks.push(Box::new(cb));
     }
 
     /// Inserts or replaces a non-combat ball directly inside the activating `Ballpark` (`#1542`).

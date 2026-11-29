@@ -22,6 +22,30 @@ fn default_constellation_id() -> u32 {
     20_000_020
 }
 
+/// Shared hibernation-blocking predicate (`HP-10`): returns `true` when a ball prevents
+/// LOD 0 hibernation. Excludes static balls and idle stationary ambient NPCs (`category_id == 11`,
+/// `MovementMode::Stop`, ~0 velocity, unscrambled, empty outgoing `target_locks`).
+pub fn is_hibernation_blocking_ball_components(
+    is_static: bool,
+    ball: Option<&Ball>,
+    slim_meta: Option<&SlimItemMeta>,
+    is_scrambled: bool,
+    has_target_locks: bool,
+) -> bool {
+    if is_static {
+        return false;
+    }
+    let Some(ball) = ball else {
+        return false;
+    };
+    let is_idle_stationary_npc = slim_meta.is_some_and(|m| m.category_id == 11)
+        && matches!(ball.mode, MovementMode::Stop)
+        && ball.velocity.length_squared() <= 1e-6
+        && !is_scrambled
+        && !has_target_locks;
+    !is_idle_stationary_npc
+}
+
 fn capital_ship_catalog_fallback_or_default_db() -> std::sync::Arc<CapitalShipCatalog> {
     let mut catalog = CapitalShipCatalog::default_fallback();
     if let Ok(rows) =
@@ -336,6 +360,22 @@ impl Ballpark {
     /// Returns `true` if any dynamic (non-static) ball is currently in the `Ballpark`.
     pub fn has_dynamic_balls(&self) -> bool {
         self.balls.keys().any(|&id| !self.is_static_ball(id))
+    }
+
+    /// Returns `true` when `ball_id` prevents LOD 0 solar-system hibernation (`HP-10`).
+    ///
+    /// Excludes static geometry and idle stationary ambient NPCs (`category_id == 11`,
+    /// `MovementMode::Stop`, ~0 velocity, not warp-scrambled, empty outgoing `target_locks`).
+    pub fn is_hibernation_blocking_ball(&self, ball_id: BallId) -> bool {
+        is_hibernation_blocking_ball_components(
+            self.is_static_ball(ball_id),
+            self.balls.get(&ball_id),
+            self.ball_slim_meta.get(&ball_id),
+            self.is_ball_scrambled(ball_id),
+            self.target_locks
+                .get(&ball_id)
+                .is_some_and(|locks| !locks.is_empty()),
+        )
     }
 
     /// Computes the clamped `(min_bounds, max_bounds)` that a newly created [`GridBubble`]

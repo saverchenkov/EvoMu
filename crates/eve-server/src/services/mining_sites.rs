@@ -1021,6 +1021,8 @@ struct SeededMiningPlanDbResult {
     guard_waves: Vec<(i64, TypeId, DVec3)>,
     wh_guard_anom_ids: Vec<String>,
     pochven_ore_sites: Vec<(u32, [f64; 3])>,
+    added_anoms: Vec<CosmicAnomalyRecord>,
+    added_sigs: Vec<CosmicSignatureRecord>,
     was_already_seeded: bool,
 }
 
@@ -1049,6 +1051,8 @@ fn plan_and_seed_mining_sites_in_db(
             guard_waves: Vec::new(),
             wh_guard_anom_ids: Vec::new(),
             pochven_ore_sites: Vec::new(),
+            added_anoms: Vec::new(),
+            added_sigs: Vec::new(),
             was_already_seeded: true,
         });
     }
@@ -1162,8 +1166,15 @@ fn plan_and_seed_mining_sites_in_db(
         })
         .collect();
 
-    let (newly_spawned, guard_waves, wh_guard_anom_ids, pochven_ore_sites, was_already_seeded) =
-        db.with_mut_snapshot(|snap| {
+    let (
+        newly_spawned,
+        guard_waves,
+        wh_guard_anom_ids,
+        pochven_ore_sites,
+        added_anoms,
+        added_sigs,
+        was_already_seeded,
+    ) = db.with_mut_snapshot(|snap| {
             let already_seeded = snap
                 .cosmic_anomalies
                 .get(&sys_id)
@@ -1173,13 +1184,23 @@ fn plan_and_seed_mining_sites_in_db(
                     .get(&sys_id)
                     .is_some_and(|l| l.iter().any(|s| matches!(s.sig_group.as_str(), "OreAnomaly" | "Ore" | "Gas")));
             if already_seeded {
-                return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), true);
+                return (
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    true,
+                );
             }
 
             let mut spawned = Vec::new();
             let mut guards: Vec<(i64, TypeId, DVec3)> = Vec::new();
             let mut wh_guard_anoms: Vec<String> = Vec::new();
             let mut pochven_sites: Vec<(u32, [f64; 3])> = Vec::new();
+            let mut added_anoms: Vec<CosmicAnomalyRecord> = Vec::new();
+            let mut added_sigs: Vec<CosmicSignatureRecord> = Vec::new();
             for (p, centre) in planned.iter().zip(centres.iter().copied()) {
                 let seq = snap.alloc_entity_id();
                 let blank_sig = |id: String, group: &str, name: String, strength: f64| CosmicSignatureRecord {
@@ -1208,42 +1229,38 @@ fn plan_and_seed_mining_sites_in_db(
                                     .iter()
                                     .map(|a| a.units as f64 * type_vol_rad_from_sde(sde, a.type_id).0)
                                     .sum();
-                                snap.cosmic_anomalies
-                                    .entry(sys_id)
-                                    .or_default()
-                                    .push(CosmicAnomalyRecord {
-                                        anomaly_id: site_id.clone(),
-                                        solar_system_id: sys_id,
-                                        name: site.name.clone(),
-                                        anomaly_type: "OreAnomaly".into(),
-                                        position: centre,
-                                        signal_strength: 1.0,
-                                        ore_types: site.ore_types(),
-                                        remaining_volume: volume,
-                                        created_unix: now,
-                                        lifetime_seconds: 86_400,
-                                        cleared: false,
-                                    });
-                                snap.cosmic_signatures
-                                    .entry(sys_id)
-                                    .or_default()
-                                    .push(blank_sig(site_id, "OreAnomaly", site.name.clone(), 1.0));
+                                let anom = CosmicAnomalyRecord {
+                                    anomaly_id: site_id.clone(),
+                                    solar_system_id: sys_id,
+                                    name: site.name.clone(),
+                                    anomaly_type: "OreAnomaly".into(),
+                                    position: centre,
+                                    signal_strength: 1.0,
+                                    ore_types: site.ore_types(),
+                                    remaining_volume: volume,
+                                    created_unix: now,
+                                    lifetime_seconds: 86_400,
+                                    cleared: false,
+                                };
+                                added_anoms.push(anom.clone());
+                                snap.cosmic_anomalies.entry(sys_id).or_default().push(anom);
+                                let sig = blank_sig(site_id, "OreAnomaly", site.name.clone(), 1.0);
+                                added_sigs.push(sig.clone());
+                                snap.cosmic_signatures.entry(sys_id).or_default().push(sig);
                             }
                             SiteKind::Signature => {
-                                snap.cosmic_signatures
-                                    .entry(sys_id)
-                                    .or_default()
-                                    .push(blank_sig(site_id, "Ore", site.name.clone(), 0.0));
+                                let sig = blank_sig(site_id, "Ore", site.name.clone(), 0.0);
+                                added_sigs.push(sig.clone());
+                                snap.cosmic_signatures.entry(sys_id).or_default().push(sig);
                             }
                         }
                         site.asteroids.iter().map(|a| (a.type_id, a.units)).collect()
                     }
                     Planned::Gas(site) => {
                         let site_id = format!("DNG-{}-{seq}", site.dungeon_id);
-                        snap.cosmic_signatures
-                            .entry(sys_id)
-                            .or_default()
-                            .push(blank_sig(site_id, "Gas", site.name.clone(), 0.0));
+                        let sig = blank_sig(site_id, "Gas", site.name.clone(), 0.0);
+                        added_sigs.push(sig.clone());
+                        snap.cosmic_signatures.entry(sys_id).or_default().push(sig);
                         site.cloud_units.iter().map(|&u| (site.gas_type_id, u)).collect()
                     }
                     Planned::WhOre(did, ore_def, rocks) => {
@@ -1255,22 +1272,21 @@ fn plan_and_seed_mining_sites_in_db(
                         let mut ore_types: Vec<TypeId> = rocks.iter().map(|&(tid, _)| tid).collect();
                         ore_types.sort_unstable();
                         ore_types.dedup();
-                        snap.cosmic_anomalies
-                            .entry(sys_id)
-                            .or_default()
-                            .push(CosmicAnomalyRecord {
-                                anomaly_id: site_id.clone(),
-                                solar_system_id: sys_id,
-                                name: ore_def.dungeon_name.to_string(),
-                                anomaly_type: "OreAnomaly".into(),
-                                position: centre,
-                                signal_strength: 1.0,
-                                ore_types,
-                                remaining_volume: volume,
-                                created_unix: now,
-                                lifetime_seconds: 86_400,
-                                cleared: false,
-                            });
+                        let anom = CosmicAnomalyRecord {
+                            anomaly_id: site_id.clone(),
+                            solar_system_id: sys_id,
+                            name: ore_def.dungeon_name.to_string(),
+                            anomaly_type: "OreAnomaly".into(),
+                            position: centre,
+                            signal_strength: 1.0,
+                            ore_types,
+                            remaining_volume: volume,
+                            created_unix: now,
+                            lifetime_seconds: 86_400,
+                            cleared: false,
+                        };
+                        added_anoms.push(anom.clone());
+                        snap.cosmic_anomalies.entry(sys_id).or_default().push(anom);
                         let pre_guards = guards.len();
                         record_initial_wormhole_guard_wave(
                             snap,
@@ -1282,23 +1298,21 @@ fn plan_and_seed_mining_sites_in_db(
                         if guards.len() > pre_guards {
                             wh_guard_anoms.push(site_id.clone());
                         }
-                        snap.cosmic_signatures
-                            .entry(sys_id)
-                            .or_default()
-                            .push(blank_sig(
-                                site_id,
-                                "OreAnomaly",
-                                ore_def.dungeon_name.to_string(),
-                                1.0,
-                            ));
+                        let sig = blank_sig(
+                            site_id,
+                            "OreAnomaly",
+                            ore_def.dungeon_name.to_string(),
+                            1.0,
+                        );
+                        added_sigs.push(sig.clone());
+                        snap.cosmic_signatures.entry(sys_id).or_default().push(sig);
                         rocks.clone()
                     }
                     Planned::WhGas(did, name, clouds) => {
                         let site_id = format!("DNG-{did}-{seq}");
-                        snap.cosmic_signatures
-                            .entry(sys_id)
-                            .or_default()
-                            .push(blank_sig(site_id, "Gas", (*name).to_string(), 0.0));
+                        let sig = blank_sig(site_id, "Gas", (*name).to_string(), 0.0);
+                        added_sigs.push(sig.clone());
+                        snap.cosmic_signatures.entry(sys_id).or_default().push(sig);
                         clouds.clone()
                     }
                     Planned::PochvenOre(did, name, rocks) => {
@@ -1310,26 +1324,24 @@ fn plan_and_seed_mining_sites_in_db(
                         let mut ore_types: Vec<TypeId> = rocks.iter().map(|&(tid, _)| tid).collect();
                         ore_types.sort_unstable();
                         ore_types.dedup();
-                        snap.cosmic_anomalies
-                            .entry(sys_id)
-                            .or_default()
-                            .push(CosmicAnomalyRecord {
-                                anomaly_id: site_id.clone(),
-                                solar_system_id: sys_id,
-                                name: name.clone(),
-                                anomaly_type: "OreAnomaly".into(),
-                                position: centre,
-                                signal_strength: 1.0,
-                                ore_types,
-                                remaining_volume: volume,
-                                created_unix: now,
-                                lifetime_seconds: 86_400,
-                                cleared: false,
-                            });
-                        snap.cosmic_signatures
-                            .entry(sys_id)
-                            .or_default()
-                            .push(blank_sig(site_id, "OreAnomaly", name.clone(), 1.0));
+                        let anom = CosmicAnomalyRecord {
+                            anomaly_id: site_id.clone(),
+                            solar_system_id: sys_id,
+                            name: name.clone(),
+                            anomaly_type: "OreAnomaly".into(),
+                            position: centre,
+                            signal_strength: 1.0,
+                            ore_types,
+                            remaining_volume: volume,
+                            created_unix: now,
+                            lifetime_seconds: 86_400,
+                            cleared: false,
+                        };
+                        added_anoms.push(anom.clone());
+                        snap.cosmic_anomalies.entry(sys_id).or_default().push(anom);
+                        let sig = blank_sig(site_id, "OreAnomaly", name.clone(), 1.0);
+                        added_sigs.push(sig.clone());
+                        snap.cosmic_signatures.entry(sys_id).or_default().push(sig);
                         pochven_sites.push((*did, centre));
                         rocks.clone()
                     }
@@ -1356,7 +1368,15 @@ fn plan_and_seed_mining_sites_in_db(
                     spawned.push((aid, tid, units as u64, uvol, rad, DVec3::from_array(pos)));
                 }
             }
-            (spawned, guards, wh_guard_anoms, pochven_sites, false)
+            (
+                spawned,
+                guards,
+                wh_guard_anoms,
+                pochven_sites,
+                added_anoms,
+                added_sigs,
+                false,
+            )
         });
 
     Some(SeededMiningPlanDbResult {
@@ -1365,6 +1385,8 @@ fn plan_and_seed_mining_sites_in_db(
         guard_waves,
         wh_guard_anom_ids,
         pochven_ore_sites,
+        added_anoms,
+        added_sigs,
         was_already_seeded,
     })
 }
@@ -1659,8 +1681,14 @@ pub(crate) fn seed_unseeded_resource_sites_for_live_system_sync(
         return;
     }
 
-    let (ice_old_ids, ice_spawned) =
-        super::space_mining_harvest::tick_ice_belt_respawn_core(sde, db, sys_id, now);
+    let (
+        ice_old_ids,
+        ice_spawned,
+        mut added_anoms,
+        removed_anom_ids,
+        mut added_sigs,
+        removed_sig_ids,
+    ) = super::space_mining_harvest::tick_ice_belt_respawn_core_with_deltas(sde, db, sys_id, now, true);
     for old_id in ice_old_ids {
         target.remove_ball(old_id);
     }
@@ -1674,64 +1702,73 @@ pub(crate) fn seed_unseeded_resource_sites_for_live_system_sync(
         }
     }
 
-    let Some(res) = plan_and_seed_mining_sites_in_db(sde, db, mechanic_rng, sys_id, now) else {
-        return;
-    };
-    if res.was_already_seeded {
-        return;
-    }
-    for (aid, tid, units, uvol, rad, pos) in res.newly_spawned {
-        if !target.has_ball(aid) {
-            let (st, ball) =
-                super::space_mining_harvest::build_ice_belt_asteroid_ball_and_state(
-                    aid, tid, units, uvol, rad, pos, 50_000.0,
-                );
-            target.spawn_asteroid(st, ball);
-        }
-    }
-    if !res.guard_waves.is_empty() {
-        for aid in &res.wh_guard_anom_ids {
-            let _ = target.claim_wh_ore_anomaly_hydration(aid);
-        }
-        for (gid, npc_tid, gpos) in res.guard_waves {
-            if !target.has_ball(gid) {
-                let (ball, cs, npc_meta) =
-                    super::space_mining_harvest::build_wh_ore_guard_ball_and_meta(
-                        sde, npc_tid, gid, gpos,
+    if let Some(res) = plan_and_seed_mining_sites_in_db(sde, db, mechanic_rng, sys_id, now) {
+        if !res.was_already_seeded {
+            added_anoms.extend(res.added_anoms);
+            added_sigs.extend(res.added_sigs);
+            for (aid, tid, units, uvol, rad, pos) in res.newly_spawned {
+                if !target.has_ball(aid) {
+                    let (st, ball) =
+                        super::space_mining_harvest::build_ice_belt_asteroid_ball_and_state(
+                            aid, tid, units, uvol, rad, pos, 50_000.0,
+                        );
+                    target.spawn_asteroid(st, ball);
+                }
+            }
+            if !res.guard_waves.is_empty() {
+                for aid in &res.wh_guard_anom_ids {
+                    let _ = target.claim_wh_ore_anomaly_hydration(aid);
+                }
+                for (gid, npc_tid, gpos) in res.guard_waves {
+                    if !target.has_ball(gid) {
+                        let (ball, cs, npc_meta) =
+                            super::space_mining_harvest::build_wh_ore_guard_ball_and_meta(
+                                sde, npc_tid, gid, gpos,
+                            );
+                        target.spawn_ball_with_meta(ball, cs, npc_meta);
+                    }
+                }
+            }
+            if !res.pochven_ore_sites.is_empty() {
+                let specs = collect_pochven_hypnosian_defender_specs(&res.pochven_ore_sites);
+                if !specs.is_empty() {
+                    super::combat_crimewatch::combat_npc_ai::spawn_specialized_npc_batch_in_seed_ctx(
+                        target,
+                        sde,
+                        db,
+                        combat_ephemeral,
+                        &specs,
                     );
-                target.spawn_ball_with_meta(ball, cs, npc_meta);
+                }
+            }
+            if let Some((_, ast_id, pos, phased_sig)) =
+                super::mining_phased_autotarget::reserve_maybe_phased_asteroid_field_with_sig(
+                    sde,
+                    db,
+                    mechanic_rng,
+                    sys_id,
+                    now,
+                )
+            {
+                added_sigs.push(phased_sig);
+                if !target.has_ball(ast_id) {
+                    let (st, ball) =
+                        super::mining_phased_autotarget::build_phased_asteroid_ball_and_state(
+                            sde, ast_id, pos,
+                        );
+                    target.spawn_asteroid(st, ball);
+                }
             }
         }
     }
-    if !res.pochven_ore_sites.is_empty() {
-        let specs = collect_pochven_hypnosian_defender_specs(&res.pochven_ore_sites);
-        if !specs.is_empty() {
-            super::combat_crimewatch::combat_npc_ai::spawn_specialized_npc_batch_in_seed_ctx(
-                target,
-                sde,
-                db,
-                combat_ephemeral,
-                &specs,
-            );
-        }
-    }
-    if let Some((_, ast_id, pos)) =
-        super::mining_phased_autotarget::reserve_maybe_phased_asteroid_field(
-            sde,
-            db,
-            mechanic_rng,
-            sys_id,
-            now,
-        )
-    {
-        if !target.has_ball(ast_id) {
-            let (st, ball) =
-                super::mining_phased_autotarget::build_phased_asteroid_ball_and_state(
-                    sde, ast_id, pos,
-                );
-            target.spawn_asteroid(st, ball);
-        }
-    }
+    target.emit_signal_tracker_deltas(
+        db,
+        sde,
+        &added_anoms,
+        &removed_anom_ids,
+        &added_sigs,
+        &removed_sig_ids,
+    );
 }
 
 /// Seeds the cosmic ore anomaly, hidden ore signature and gas site for `sys_id`, once per system.

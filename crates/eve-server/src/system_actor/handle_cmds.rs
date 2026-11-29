@@ -347,7 +347,7 @@ pub(in crate::system_actor) fn sync_asteroid_quantity_in_ctx(
 fn finish_spawn_ball_accounting(ctx: &mut BallOpsCtx<'_>, ball_id: BallId) {
     ctx.sync_positions();
     protection::sync_ball_protection_in_actor(ctx.ballpark, ctx.actor_st, ball_id);
-    let dyn_count = ctx.ballpark.balls.keys().filter(|&&bid| !ctx.ballpark.is_static_ball(bid)).count();
+    let dyn_count = ctx.ballpark.balls.keys().filter(|&&bid| ctx.ballpark.is_hibernation_blocking_ball(bid)).count();
     ctx.actor_st.dynamic_ball_count.store(dyn_count, Ordering::Relaxed);
     if dyn_count > 0 {
         ctx.actor_st.hibernated.store(false, Ordering::Relaxed);

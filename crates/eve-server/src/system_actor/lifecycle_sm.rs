@@ -70,6 +70,7 @@ pub(crate) struct PreparedSystemActivation {
     pub(in crate::system_actor) fighters_dirty_stamp: Arc<std::sync::atomic::AtomicU64>,
     pub(in crate::system_actor) initial_post_unlock_ops: super::post_unlock::PostUnlockOps,
     pub(in crate::system_actor) staged_claims: StagedSeedClaims,
+    pub(in crate::system_actor) staged_post_commit_callbacks: Vec<Box<dyn FnOnce() + Send>>,
 }
 
 #[cfg(test)]
@@ -1604,6 +1605,8 @@ impl SystemRegistry {
         let mut prepared =
             self.prepare_system_activation(solar_system_id, generation, &wake_reason)?;
         let staged_claims = std::mem::take(&mut prepared.staged_claims);
+        let staged_post_commit_callbacks =
+            std::mem::take(&mut prepared.staged_post_commit_callbacks);
         let (handle, lazy_gates) = self.spawn_prepared_system_actor(&rt_handle, prepared);
         let mut handle_guard = UnregisteredHandleGuard::new(self, handle);
 
@@ -1620,6 +1623,7 @@ impl SystemRegistry {
             handle,
             &wake_reason,
             staged_claims,
+            staged_post_commit_callbacks,
             &mut loading_guard,
         )?;
 
@@ -1629,6 +1633,7 @@ impl SystemRegistry {
         Ok(published)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn publish_loading_slot(
         &self,
         solar_system_id: SolarSystemId,
@@ -1637,6 +1642,7 @@ impl SystemRegistry {
         handle: SystemHandle,
         wake_reason: &SystemWakeReason,
         staged_claims: StagedSeedClaims,
+        staged_post_commit_callbacks: Vec<Box<dyn FnOnce() + Send>>,
         loading_guard: &mut LoadingSlotGuard<'_>,
     ) -> Result<SystemHandle, SystemActivationError> {
         #[cfg(test)]
@@ -1746,6 +1752,9 @@ impl SystemRegistry {
             if !held_lock_ranks().iter().any(|&r| r >= eve_db::lock_rank::RANK_WORLD_INNER) {
                 let _ = handle.persist_cooldown_payload(payload);
             }
+        }
+        for cb in staged_post_commit_callbacks {
+            cb();
         }
         gate.resolve(GateResolution::Ready);
         Ok(handle)

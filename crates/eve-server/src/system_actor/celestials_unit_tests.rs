@@ -3661,3 +3661,128 @@ async fn arch_1342_4d5_shutdown_worker_drain_owner_reentrancy_no_deadlock() {
     assert_eq!(h2.post_unlock_actions_in_flight.load(Ordering::SeqCst), 0);
     assert!(!h2.post_unlock_fallback.is_current_thread_owner());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_stationary_ambient_npc_allows_hibernation_while_active_entities_block() {
+    let ctx = test_ctx();
+    let sys = ctx.systems.get_or_spawn(30_000_144);
+    assert!(sys.is_hibernated(), "freshly woken empty system starts hibernated");
+
+    let stop_ball = |id: i64, type_id: u32, pos: DVec3| Ball {
+        id,
+        type_id,
+        position: pos,
+        velocity: DVec3::ZERO,
+        max_velocity: 350.0,
+        inertia: 1.0,
+        mass: 2_500_000.0,
+        radius: 45.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    };
+    let npc_meta = SlimItemMeta {
+        category_id: 11,
+        group_id: 546,
+        owner_id: 500_001,
+        ..Default::default()
+    };
+
+    // 1. Idle stationary ambient NPCs do not block LOD 0 hibernation.
+    let npc_a = 790_001_i64;
+    let npc_b = 790_002_i64;
+    sys.try_spawn_ball_with_meta(
+        stop_ball(npc_a, 24_001, DVec3::new(100_000.0, 0.0, 0.0)),
+        make_combat_state(500.0, 500.0, 500.0, 100.0),
+        npc_meta.clone(),
+    );
+    sys.try_spawn_ball_with_meta(
+        stop_ball(npc_b, 24_001, DVec3::new(102_000.0, 0.0, 0.0)),
+        make_combat_state(500.0, 500.0, 500.0, 100.0),
+        npc_meta.clone(),
+    );
+    let _ = sys.step_manual(1.0).await;
+    assert!(!sys.view().is_hibernation_blocking_ball(npc_a));
+    assert_eq!(sys.dynamic_ball_count.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert!(sys.is_hibernated(), "idle stationary ambient NPCs must allow hibernation");
+
+    // 2. Non-zero velocity / moving mode blocks hibernation.
+    let npc_moving = 790_003_i64;
+    sys.try_spawn_ball_with_meta(
+        make_ball(npc_moving, 24_001, DVec3::new(105_000.0, 0.0, 0.0)),
+        make_combat_state(500.0, 500.0, 500.0, 100.0),
+        npc_meta.clone(),
+    );
+    let _ = sys.step_manual(1.0).await;
+    assert!(sys.view().is_hibernation_blocking_ball(npc_moving));
+    assert!(!sys.is_hibernated());
+    let _ = sys.remove_ball(npc_moving).await;
+    let _ = sys.step_manual(1.0).await;
+    assert!(sys.is_hibernated());
+
+    // 3. Warp-scrambled ambient NPC blocks hibernation until scramble clears.
+    assert!(sys.try_update_combat_state(npc_a, |cs| cs.warp_scramble_strength = 1));
+    let _ = sys.step_manual(1.0).await;
+    assert!(sys.view().is_hibernation_blocking_ball(npc_a));
+    assert!(!sys.is_hibernated());
+    assert!(sys.try_update_combat_state(npc_a, |cs| cs.warp_scramble_strength = 0));
+    let _ = sys.step_manual(1.0).await;
+    assert!(sys.is_hibernated());
+
+    // 4. Outgoing target lock on an ambient NPC blocks hibernation until cleared.
+    sys.add_target_lock(
+        npc_a,
+        TargetLock {
+            target_id: npc_b,
+            lock_time_ms: 100.0,
+            remaining_lock_ms: 0.0,
+            locked: true,
+            max_range_m: None,
+        },
+    )
+    .await
+    .unwrap();
+    let _ = sys.step_manual(1.0).await;
+    assert!(sys.view().is_hibernation_blocking_ball(npc_a));
+    assert!(!sys.is_hibernated());
+    sys.remove_target_lock(npc_a, npc_b).await.unwrap();
+    let _ = sys.step_manual(1.0).await;
+    assert!(sys.is_hibernated());
+
+    // 5. Player ship, wreck/jetcan, and drones always block hibernation even when stationary.
+    for (bid, tid, cat, grp) in [
+        (790_010_i64, 587_u32, 6_u32, 25_u32),
+        (790_011_i64, 26_519_u32, 2_u32, 186_u32),
+        (790_012_i64, 2_454_u32, 18_u32, 100_u32),
+    ] {
+        sys.try_spawn_ball_with_meta(
+            stop_ball(bid, tid, DVec3::new(110_000.0, 0.0, 0.0)),
+            make_combat_state(500.0, 500.0, 500.0, 100.0),
+            SlimItemMeta {
+                category_id: cat,
+                group_id: grp,
+                owner_id: 90_000_001,
+                ..Default::default()
+            },
+        );
+        let _ = sys.step_manual(1.0).await;
+        assert!(sys.view().is_hibernation_blocking_ball(bid), "category {cat} must block hibernation");
+        assert!(!sys.is_hibernated());
+        let _ = sys.remove_ball(bid).await;
+    }
+
+    // 6. Rigid static site geometry keeps hibernation allowed.
+    let mut rigid_can = stop_ball(790_020, 21_740, DVec3::new(120_000.0, 0.0, 0.0));
+    rigid_can.max_velocity = 0.0;
+    rigid_can.mode = MovementMode::Rigid;
+    sys.try_spawn_ball_with_meta(
+        rigid_can,
+        CombatState::default(),
+        SlimItemMeta {
+            category_id: 2,
+            group_id: 366,
+            ..Default::default()
+        },
+    );
+    let _ = sys.step_manual(1.0).await;
+    assert!(sys.is_hibernated(), "rigid site geometry and idle ambient NPCs must allow hibernation");
+}

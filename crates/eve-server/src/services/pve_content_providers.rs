@@ -170,6 +170,51 @@ impl<'a, 'b> ActivationBallSink<'a, 'b> {
         }
     }
 
+    pub(crate) fn stage_post_commit<F>(&mut self, cb: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        match self {
+            Self::SeedCtx(s) => s.stage_post_commit(cb),
+            Self::LiveHandle { .. } => cb(),
+        }
+    }
+
+    pub(crate) fn emit_signal_tracker_deltas(
+        &self,
+        db: &WorldRepository,
+        sde: &SdeRegistry,
+        added_anoms: &[eve_db::CosmicAnomalyRecord],
+        removed_anom_ids: &[String],
+        added_sigs: &[eve_db::CosmicSignatureRecord],
+        removed_sig_ids: &[String],
+    ) {
+        if added_anoms.is_empty()
+            && removed_anom_ids.is_empty()
+            && added_sigs.is_empty()
+            && removed_sig_ids.is_empty()
+        {
+            return;
+        }
+        let registry = match self {
+            Self::SeedCtx(s) => s.registry,
+            Self::LiveHandle { registry, .. } => registry,
+        };
+        super::fleet_social::fleet_social_scanning::emit_signal_tracker_deltas_with_db(
+            db,
+            sde,
+            registry
+                .pending_notifications_opt()
+                .map(|p| p as &dyn AnyRwLock<_>),
+            registry.notify_tx_opt(),
+            self.solar_system_id(),
+            added_anoms,
+            removed_anom_ids,
+            added_sigs,
+            removed_sig_ids,
+        );
+    }
+
     pub(crate) fn spawn_ball(&mut self, ball: Ball) {
         match self {
             Self::SeedCtx(s) => s.spawn_ball(ball),
@@ -493,9 +538,41 @@ impl SystemContentProvider for HomefrontSitesContentProvider {
     }
 
     fn tick(&self, ctx: &SystemContentMaintenanceContext<'_>) -> Result<(), String> {
+        let sde = ctx.sde.cloned().unwrap_or_else(|| Arc::clone(&self.sde));
         let db = ctx.db.cloned().unwrap_or_else(|| Arc::clone(&self.db));
         if take_deferred_if_uncontended(&self.deferred_seed_systems, &db, ctx.solar_system_id) {
-            let sde = ctx.sde.cloned().unwrap_or_else(|| Arc::clone(&self.sde));
+            let mut sink = ActivationBallSink::from_live_handle(ctx, &sde);
+            super::pve_homefront_lifecycle::seed_homefront_sites_in_activation(
+                &mut sink,
+                sde.as_ref(),
+                db.as_ref(),
+            );
+        }
+        if !is_db_writer_uncontended(&db)
+            || !has_live_player_presence(&db, ctx.handle, ctx.solar_system_id)
+        {
+            return Ok(());
+        }
+        let sys_id = ctx.solar_system_id;
+        let eligible_hf = super::pve_homefront_sites::HOMEFRONT_SYSTEMS.contains(&sys_id)
+            || super::pve_special_sites_ops::is_homefront_exordium_system(sde.as_ref(), sys_id);
+        if eligible_hf {
+            let needs_records = db.with_snapshot(|snap| {
+                !snap.pve_special_sites.homefront_sites.contains_key(&sys_id)
+            });
+            if needs_records {
+                super::pve_special_sites::with_pve_special_reg_db(
+                    &db,
+                    ctx.now_unix_secs,
+                    |reg| {
+                        super::pve_homefront_lifecycle::seed_homefront_records_for_system_in_reg(
+                            sde.as_ref(),
+                            reg,
+                            sys_id,
+                        );
+                    },
+                );
+            }
             let mut sink = ActivationBallSink::from_live_handle(ctx, &sde);
             super::pve_homefront_lifecycle::seed_homefront_sites_in_activation(
                 &mut sink,
@@ -511,7 +588,7 @@ fn seed_or_rehydrate_exploration_on_activation(
     sink: &mut ActivationBallSink<'_, '_>,
     sde: &Arc<SdeRegistry>,
     db: &Arc<WorldRepository>,
-    combat_ephemeral: &dyn AnyRwLock<CombatRuntimeState>,
+    combat_ephemeral: &Arc<RankedRwLock<CombatRuntimeState, RANK_LEAF>>,
 ) {
     let sys_id = sink.solar_system_id();
     let is_pochven = sde
@@ -523,12 +600,12 @@ fn seed_or_rehydrate_exploration_on_activation(
         sink.now_unix_secs(),
         |reg| reg.seeded_systems.get(&sys_id).copied().unwrap_or(false),
     );
-    if is_pochven && !already_seeded {
+        if is_pochven && !already_seeded {
         super::pve_exploration_seeding::seed_pochven_hypnosian_sites_in_activation(
             sink,
             sde,
             db,
-            combat_ephemeral,
+            &*combat_ephemeral,
         );
     } else {
         super::pve_exploration_seeding::rehydrate_exploration_sites_in_activation(
@@ -571,7 +648,7 @@ impl SystemContentProvider for ExplorationSitesContentProvider {
                 &mut sink,
                 &sde,
                 &db,
-                &*self.combat_ephemeral,
+                &self.combat_ephemeral,
             );
         });
         Ok(())
@@ -586,7 +663,7 @@ impl SystemContentProvider for ExplorationSitesContentProvider {
                 &mut sink,
                 &sde,
                 &db,
-                &*self.combat_ephemeral,
+                &self.combat_ephemeral,
             );
         }
         if !is_db_writer_uncontended(&db)
@@ -610,7 +687,7 @@ impl SystemContentProvider for ExplorationSitesContentProvider {
                 &mut sink,
                 &sde,
                 &db,
-                &*self.combat_ephemeral,
+                &self.combat_ephemeral,
                 &self.mechanic_rng,
             );
         }
@@ -648,7 +725,7 @@ impl SystemContentProvider for WormholeContentProvider {
                 &mut sink,
                 &sde,
                 &db,
-                &*self.combat_ephemeral,
+                &self.combat_ephemeral,
             );
         });
         Ok(())
@@ -663,7 +740,7 @@ impl SystemContentProvider for WormholeContentProvider {
                 &mut sink,
                 &sde,
                 &db,
-                &*self.combat_ephemeral,
+                &self.combat_ephemeral,
             );
         }
         Ok(())

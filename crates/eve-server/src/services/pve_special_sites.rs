@@ -458,7 +458,7 @@ pub fn ensure_triglavian_sites_for_system(reg: &mut PveSpecialSitesRegistry, sys
     reg.triglavian_sites.insert(sys_id, sites);
 }
 
-fn populate_special_sites_static_system_lists(reg: &mut PveSpecialSitesRegistry) {
+pub(crate) fn populate_special_sites_static_system_lists(reg: &mut PveSpecialSitesRegistry) {
     if reg.edencom_fortress_systems.is_empty() {
         reg.edencom_fortress_systems = edencom_fortress_systems();
     }

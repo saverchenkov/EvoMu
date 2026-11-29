@@ -335,3 +335,119 @@ async fn kspace_non_wormhole_wake_hydrates_persisted_k162_pochven_wormhole_and_g
         assert!(get_npc_entity(&ctx, gid).is_some(), "K162 guard NPC entity must register");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pochven_wh_destroyed_guard_persists_across_stop_rewake_and_prunes_on_collapse() {
+    let base_t = 1_800_000_000_u64;
+    let ctx = test_ctx_with_clock(base_t);
+    let (border, _, _) = pochven_topology_pools(&ctx.sde);
+    let warm_poch_sys = border[1];
+    let cold_dest_sys = 30_000_142_u32;
+
+    let _warm_handle = ctx.systems.get_or_spawn(warm_poch_sys);
+    let mut warm_sig = pochven_static_wormholes(&ctx.sde, warm_poch_sys, 0, base_t)[0].clone();
+    warm_sig.destination_system_id = Some(cold_dest_sys);
+    warm_sig.lifetime_seconds = 600;
+    let wh_item_id = 895_401_i64;
+    let _ = open_pochven_wormhole_and_spawn_guards(&ctx, warm_poch_sys, &warm_sig, wh_item_id).await;
+
+    let dest_handle = ctx
+        .systems
+        .wake_for_session_arrival_async(
+            cold_dest_sys,
+            crate::system_actor::SessionArrivalWakeReason::Jump,
+        )
+        .await
+        .expect("wake K-space destination");
+    let expected_exit_id = wormhole_exit_item_id_for_signature(cold_dest_sys, &warm_sig.signature_id);
+    let killed_gid = expected_exit_id.saturating_add(10);
+    let surviving_gid = expected_exit_id.saturating_add(11);
+    assert!(dest_handle.get_ball_snapshot(killed_gid).await.ok().flatten().is_some());
+    assert!(dest_handle.get_ball_snapshot(surviving_gid).await.ok().flatten().is_some());
+
+    assert!(on_pochven_wormhole_guard_destroyed_core(
+        &ctx.db,
+        &ctx.sde,
+        cold_dest_sys,
+        killed_gid,
+    ));
+    let _ = dest_handle.remove_ball(killed_gid).await;
+    assert!(ctx.systems.stop_system(cold_dest_sys).await);
+    crate::services::combat_crimewatch::with_mut_combat_runtime(&ctx, |rt| {
+        rt.npc_entities.remove(&killed_gid);
+        rt.npc_entities.remove(&surviving_gid);
+    });
+
+    let rewoken = ctx
+        .systems
+        .wake_for_session_arrival_async(
+            cold_dest_sys,
+            crate::system_actor::SessionArrivalWakeReason::Jump,
+        )
+        .await
+        .expect("re-wake K-space destination");
+    assert!(
+        rewoken.get_ball_snapshot(killed_gid).await.ok().flatten().is_none(),
+        "destroyed Pochven WH guard must not respawn across stop/re-wake"
+    );
+    assert!(get_npc_entity(&ctx, killed_gid).is_none());
+    assert!(
+        rewoken.get_ball_snapshot(surviving_gid).await.ok().flatten().is_some(),
+        "surviving Pochven WH guard must rehydrate cleanly"
+    );
+    assert!(get_npc_entity(&ctx, surviving_gid).is_some());
+
+    // Pruned once wormhole expires / collapses
+    ctx.advance_secs(601);
+    crate::services::space_destiny::space_docking_cloaking::collapse_expired_wormholes_in_system(
+        &ctx,
+        cold_dest_sys,
+        ctx.now_unix(),
+    )
+    .await;
+    ctx.db.with_snapshot(|snap| {
+        assert!(
+            load_pochven_wh_destroyed_guards(snap)
+                .get(&expected_exit_id)
+                .is_none(),
+            "collapsed Pochven wormhole must prune its destroyed-guard tracking entry"
+        );
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pochven_wh_aborted_wake_drops_staged_guard_entities_cleanly() {
+    let base_t = 1_800_000_000_u64;
+    let ctx = test_ctx_with_clock(base_t);
+    let (border, _, _) = pochven_topology_pools(&ctx.sde);
+    let warm_poch_sys = border[2];
+    let cold_dest_sys = 30_000_144_u32;
+
+    let _warm_handle = ctx.systems.get_or_spawn(warm_poch_sys);
+    let mut warm_sig = pochven_static_wormholes(&ctx.sde, warm_poch_sys, 0, base_t)[0].clone();
+    warm_sig.destination_system_id = Some(cold_dest_sys);
+    let _ = open_pochven_wormhole_and_spawn_guards(&ctx, warm_poch_sys, &warm_sig, 895_501_i64).await;
+    let expected_exit_id = wormhole_exit_item_id_for_signature(cold_dest_sys, &warm_sig.signature_id);
+    let gid_0 = expected_exit_id.saturating_add(10);
+    let gid_1 = expected_exit_id.saturating_add(11);
+    assert!(get_npc_entity(&ctx, gid_0).is_none());
+
+    ctx.systems.arm_force_publish_wouldblock_for_test();
+    let wake_err = ctx
+        .systems
+        .wake_for_session_arrival_async(
+            cold_dest_sys,
+            crate::system_actor::SessionArrivalWakeReason::Jump,
+        )
+        .await
+        .expect_err("forced publish abort must fail closed");
+    assert!(matches!(
+        wake_err,
+        crate::system_actor::SystemActivationError::ConcurrentActivationAborted { .. }
+    ));
+    assert!(ctx.systems.get_handle(cold_dest_sys).is_none());
+    assert!(
+        get_npc_entity(&ctx, gid_0).is_none() && get_npc_entity(&ctx, gid_1).is_none(),
+        "aborted activation must drop staged guard NPC entity registrations without mutating combat_ephemeral"
+    );
+}

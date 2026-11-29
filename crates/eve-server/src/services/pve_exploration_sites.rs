@@ -383,7 +383,7 @@ pub fn sleeper_blue_loot_for_class(sde: &SdeRegistry, wh_class: u8) -> Option<(T
     Some((comps[idx], (wh_class.max(1) as i64) * 2))
 }
 
-fn build_sleeper_npc_ball_and_entity(
+pub(crate) fn build_sleeper_npc_ball_and_entity(
     sde: &SdeRegistry,
     solar_system_id: SolarSystemId,
     bid: i64,

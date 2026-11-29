@@ -20,6 +20,7 @@ mod ballpark;
 pub mod physics;
 pub mod wire;
 mod wire_batch;
+pub use ballpark::is_hibernation_blocking_ball_components;
 pub use physics::{combat, is_warp_finishing_within, is_warp_finishing_within_1s};
 
 #[cfg(test)]
