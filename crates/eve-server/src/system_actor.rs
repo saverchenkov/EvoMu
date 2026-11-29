@@ -55,8 +55,8 @@ pub use view::*;
 
 pub(in crate::system_actor) use belts::{build_tick_broadcast, ensure_default_slim_meta};
 pub(in crate::system_actor) use eve_db::lock_rank::{
-    held_lock_ranks, AnyRwLock, RankedMutex, RankedRwLock, RANK_ACTOR_STATE, RANK_LEAF,
-    RANK_SERVICE_STATE, RANK_SYSTEM_REGISTRY,
+    held_lock_ranks, AnyRwLock, RankedMutex, RankedRwLock, RANK_LEAF, RANK_SERVICE_STATE,
+    RANK_SYSTEM_REGISTRY,
 };
 use eve_destiny::wire::{encode_set_state_payload, encode_set_state_update};
 pub(in crate::system_actor) use eve_destiny::{Ball, BallId, Ballpark, DestinyEvent, SlimItemMeta};
@@ -316,8 +316,8 @@ fn finalize_reader_facing_end_of_command(
 #[allow(clippy::too_many_arguments)]
 fn recover_reader_facing_state_after_panic(
     solar_system_id: SolarSystemId,
-    ballpark_actor: &celestials::BallparkHandle,
-    actor_state_actor: &RankedRwLock<SystemActorState, RANK_ACTOR_STATE>,
+    ballpark: &Ballpark,
+    actor_st: &mut SystemActorState,
     ball_positions_actor: &Arc<celestials::BallPositionSyncCache>,
     scrambled_balls_actor: &Arc<RankedRwLock<std::collections::HashSet<BallId>, RANK_LEAF>>,
     active_module_ships_actor: &Arc<RankedRwLock<std::collections::HashSet<BallId>, RANK_LEAF>>,
@@ -330,20 +330,15 @@ fn recover_reader_facing_state_after_panic(
     view_tx: &tokio::sync::watch::Sender<Arc<SystemView>>,
     active_subscribers: usize,
 ) {
-    // Clear poison before reacquiring so future readers/writers see normal lock semantics (`#1173`).
-    ballpark_actor.clear_poison();
-    actor_state_actor.clear_poison();
     let next_view = {
-        let ballpark = ballpark_actor.read().unwrap_or_else(|e| e.into_inner());
-        let mut actor_st = actor_state_actor.write().unwrap_or_else(|e| e.into_inner());
-        celestials::sync_ball_positions(&ballpark, ball_positions_actor, scrambled_balls_actor);
+        celestials::sync_ball_positions(ballpark, ball_positions_actor, scrambled_balls_actor);
         protection::sync_active_module_ships_cache(
             &actor_st.active_module_cycles,
             &actor_st.external_active_modules,
             active_module_ships_actor,
         );
-        protection::sync_all_protection_registry_in_actor(&ballpark, &mut actor_st);
-        celestials::update_system_hibernation_flag(&actor_st, &ballpark, active_subscribers);
+        protection::sync_all_protection_registry_in_actor(ballpark, actor_st);
+        celestials::update_system_hibernation_flag(actor_st, ballpark, active_subscribers);
         sim_elapsed_secs_bits_actor.store(
             actor_st.sim_elapsed_secs.to_bits(),
             std::sync::atomic::Ordering::Release,
@@ -351,8 +346,8 @@ fn recover_reader_facing_state_after_panic(
         let mut dropped_ops = post_unlock::PostUnlockOps::default();
         finalize_reader_facing_end_of_command(
             solar_system_id,
-            &ballpark,
-            &mut actor_st,
+            ballpark,
+            actor_st,
             &mut dropped_ops,
             raw_hook_cmd,
             post_hook_cmd,
@@ -629,8 +624,6 @@ impl Drop for ActorExitGuard {
 
 struct ActorCallbackState<'a> {
     solar_system_id: SolarSystemId,
-    ballpark_actor: &'a celestials::BallparkHandle,
-    actor_state_actor: &'a RankedRwLock<SystemActorState, RANK_ACTOR_STATE>,
     ball_positions_actor: &'a Arc<celestials::BallPositionSyncCache>,
     scrambled_balls_actor: &'a Arc<RankedRwLock<std::collections::HashSet<BallId>, RANK_LEAF>>,
     active_module_ships_actor: &'a Arc<RankedRwLock<std::collections::HashSet<BallId>, RANK_LEAF>>,
@@ -647,21 +640,15 @@ struct ActorCallbackState<'a> {
 }
 
 impl<'a> ActorCallbackState<'a> {
-    fn with_isolated_actor_locks<R>(
+    fn with_isolated_actor_state<R>(
         &self,
+        ballpark: &mut Ballpark,
+        actor_st: &mut SystemActorState,
         f: impl FnOnce(&mut Ballpark, &mut SystemActorState, f64) -> R,
     ) -> Option<R> {
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let cur_tidi = celestials::clamp_tidi_factor_bits(self.tidi_factor_bits_actor);
-            let mut ballpark = self
-                .ballpark_actor
-                .write_untracked()
-                .unwrap_or_else(|e| e.into_inner());
-            let mut actor_st = self
-                .actor_state_actor
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            f(&mut ballpark, &mut actor_st, cur_tidi)
+            f(ballpark, actor_st, cur_tidi)
         }));
         match res {
             Ok(val) => Some(val),
@@ -672,8 +659,8 @@ impl<'a> ActorCallbackState<'a> {
                 );
                 recover_reader_facing_state_after_panic(
                     self.solar_system_id,
-                    self.ballpark_actor,
-                    self.actor_state_actor,
+                    ballpark,
+                    actor_st,
                     self.ball_positions_actor,
                     self.scrambled_balls_actor,
                     self.active_module_ships_actor,
@@ -706,7 +693,12 @@ impl<'a> ActorCallbackState<'a> {
         }
     }
 
-    fn run_callback(&self, cb: post_unlock::PostUnlockActorCallback) {
+    fn run_callback(
+        &self,
+        cb: post_unlock::PostUnlockActorCallback,
+        ballpark: &mut Ballpark,
+        actor_st: &mut SystemActorState,
+    ) {
         use post_unlock::PostUnlockActorCallback;
         match cb {
             PostUnlockActorCallback::FinalizeDeactivations {
@@ -715,12 +707,12 @@ impl<'a> ActorCallbackState<'a> {
                 post_pair,
                 reply,
             } => {
-                if let Some(res) = self.finalize_deactivations(ops, raw, post_pair) {
+                if let Some(res) = self.finalize_deactivations(ballpark, actor_st, ops, raw, post_pair) {
                     let _ = reply.send(res);
                 }
             }
             PostUnlockActorCallback::ClearWeaponEffectsDirty { reply } => {
-                if let Some(()) = self.clear_weapon_effects_dirty() {
+                if let Some(()) = self.clear_weapon_effects_dirty(ballpark, actor_st) {
                     let _ = reply.send(());
                 }
             }
@@ -731,7 +723,7 @@ impl<'a> ActorCallbackState<'a> {
                 reply,
             } => {
                 if let Some(cleanup_ops) =
-                    self.apply_post_commit_ballpark_ops(local_ops, raw_hook, post_pair)
+                    self.apply_post_commit_ballpark_ops(ballpark, actor_st, local_ops, raw_hook, post_pair)
                 {
                     let _ = reply.send(cleanup_ops);
                 }
@@ -740,7 +732,7 @@ impl<'a> ActorCallbackState<'a> {
                 extra_actions,
                 reply,
             } => {
-                if let Some(()) = self.extend_pending_cycle_actions(extra_actions) {
+                if let Some(()) = self.extend_pending_cycle_actions(ballpark, actor_st, extra_actions) {
                     let _ = reply.send(());
                 }
             }
@@ -754,12 +746,14 @@ impl<'a> ActorCallbackState<'a> {
 impl<'a> ActorCallbackState<'a> {
     fn finalize_deactivations(
         &self,
+        ballpark: &mut Ballpark,
+        actor_st: &mut SystemActorState,
         mut ops: post_unlock::PostUnlockOps,
         raw: Option<ModuleDeactivationHook>,
         post_pair: Option<PairedModuleDeactivationPostUnlockHook>,
     ) -> Option<Vec<Box<post_unlock::DeferredCooldownDeactOp>>> {
         let (mutated, next_view_opt, cooldown_hooks) =
-            self.with_isolated_actor_locks(|bp, actor_st, cur_tidi| {
+            self.with_isolated_actor_state(ballpark, actor_st, |bp, actor_st, cur_tidi| {
                 let mutated = ewar_cooldowns::finalize_post_unlock_ops_deactivations_in_actor(
                     self.solar_system_id,
                     actor_st,
@@ -795,8 +789,12 @@ impl<'a> ActorCallbackState<'a> {
         Some(cooldown_hooks)
     }
 
-    fn clear_weapon_effects_dirty(&self) -> Option<()> {
-        let next_view = self.with_isolated_actor_locks(|bp, actor_st, _cur_tidi| {
+    fn clear_weapon_effects_dirty(
+        &self,
+        ballpark: &mut Ballpark,
+        actor_st: &mut SystemActorState,
+    ) -> Option<()> {
+        let next_view = self.with_isolated_actor_state(ballpark, actor_st, |bp, actor_st, _cur_tidi| {
             let flushed = actor_st
                 .weapon_effects_coord
                 .flushed_seq
@@ -837,11 +835,13 @@ impl<'a> ActorCallbackState<'a> {
 
     fn apply_post_commit_ballpark_ops(
         &self,
+        ballpark: &mut Ballpark,
+        actor_st: &mut SystemActorState,
         local_ops: Vec<post_unlock::PostCommitBallparkOp>,
         raw_hook: Option<ModuleDeactivationHook>,
         post_pair: Option<PairedModuleDeactivationPostUnlockHook>,
     ) -> Option<post_unlock::PostUnlockOps> {
-        let (cleanup_ops, next_view) = self.with_isolated_actor_locks(|bp, actor_st, cur_tidi| {
+        let (cleanup_ops, next_view) = self.with_isolated_actor_state(ballpark, actor_st, |bp, actor_st, cur_tidi| {
             let mut cleanup_ops = post_unlock::PostUnlockOps::default();
             for op in local_ops {
                 match op {
@@ -892,11 +892,16 @@ impl<'a> ActorCallbackState<'a> {
         Some(cleanup_ops)
     }
 
-    fn extend_pending_cycle_actions(&self, extra_actions: Vec<PendingCycleAction>) -> Option<()> {
+    fn extend_pending_cycle_actions(
+        &self,
+        ballpark: &mut Ballpark,
+        actor_st: &mut SystemActorState,
+        extra_actions: Vec<PendingCycleAction>,
+    ) -> Option<()> {
         if extra_actions.is_empty() {
             return Some(());
         }
-        self.with_isolated_actor_locks(|_bp, actor_st, _cur_tidi| {
+        self.with_isolated_actor_state(ballpark, actor_st, |_bp, actor_st, _cur_tidi| {
             actor_st.pending_cycle_actions.extend(extra_actions);
         })
     }
@@ -905,8 +910,8 @@ impl<'a> ActorCallbackState<'a> {
 
 struct ActorCmdExecEnv<'a> {
     solar_system_id: SolarSystemId,
-    ballpark_actor: &'a Arc<celestials::BallparkHandle>,
-    actor_state_actor: &'a Arc<RankedRwLock<SystemActorState, RANK_ACTOR_STATE>>,
+    ballpark_actor: &'a mut Ballpark,
+    actor_state_actor: &'a mut SystemActorState,
     view_tx_actor: &'a Arc<tokio::sync::watch::Sender<Arc<SystemView>>>,
     tidi_factor_bits_actor: &'a Arc<std::sync::atomic::AtomicU64>,
     sim_elapsed_secs_bits_actor: &'a Arc<std::sync::atomic::AtomicU64>,
@@ -961,8 +966,8 @@ struct ActorCmdExecEnv<'a> {
 fn flush_actor_active_drones_with(
     solar_system_id: SolarSystemId,
     drone_hydration_actor: &drones::ActiveDronesSharedCtx,
-    ballpark_actor: &celestials::BallparkHandle,
-    actor_state_actor: &RankedRwLock<SystemActorState, RANK_ACTOR_STATE>,
+    ballpark: &Ballpark,
+    actor_st: &mut SystemActorState,
     view_tx_actor: &Arc<tokio::sync::watch::Sender<Arc<SystemView>>>,
     tidi_factor_bits_actor: &Arc<std::sync::atomic::AtomicU64>,
     event_tx_actor: &broadcast::Sender<TickBroadcast>,
@@ -981,14 +986,10 @@ fn flush_actor_active_drones_with(
         else {
             return;
         };
-        let (bp, mut st) = (
-            ballpark_actor.read().unwrap_or_else(|e| e.into_inner()),
-            actor_state_actor.write().unwrap_or_else(|e| e.into_inner()),
-        );
         dirty |= drones::hydrate_in_actor_and_refresh(
             solar_system_id,
-            &bp,
-            &mut st,
+            ballpark,
+            actor_st,
             view_tx_actor,
             tidi_factor_bits_actor,
             event_tx_actor.receiver_count(),
@@ -999,9 +1000,7 @@ fn flush_actor_active_drones_with(
     if !dirty {
         return;
     }
-    let batch = drones::capture_dirty_active_drones_snapshot(
-        &actor_state_actor.read().unwrap_or_else(|e| e.into_inner()),
-    );
+    let batch = drones::capture_dirty_active_drones_snapshot(actor_st);
     if let Some((seq, _, entries)) = batch {
         if drones::write_sqlite_for_shared(
             drone_hydration_actor,
@@ -1012,11 +1011,7 @@ fn flush_actor_active_drones_with(
         )
         .is_persisted()
         {
-            let (bp, mut st) = (
-                ballpark_actor.read().unwrap_or_else(|e| e.into_inner()),
-                actor_state_actor.write().unwrap_or_else(|e| e.into_inner()),
-            );
-            drones::finish_flush_in_actor(&bp, &mut st, event_tx_actor.receiver_count(), seq);
+            drones::finish_flush_in_actor(ballpark, actor_st, event_tx_actor.receiver_count(), seq);
         }
     }
 }
@@ -1819,17 +1814,11 @@ fn execute_one_actor_command(
             Option<PendingActorDelivery>,
             Option<post_unlock::PostUnlockWorkItem>,
         ) = {
-            let mut ballpark = env
-                .ballpark_actor
-                .write_untracked()
-                .unwrap_or_else(|e| e.into_inner());
-            let mut actor_st = env
-                .actor_state_actor
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
+            let ballpark = &mut *env.ballpark_actor;
+            let actor_st = &mut *env.actor_state_actor;
             post_unlock::prune_actor_shadows_for_cmd(
                 solar_system_id,
-                &mut actor_st,
+                actor_st,
                 env.completed_post_unlock_seq_actor,
             );
             if cur_tidi_cmd < 0.999_999 {
@@ -1850,8 +1839,8 @@ fn execute_one_actor_command(
                 let mut flush_checkpoint_reply: Option<tokio::sync::oneshot::Sender<usize>> = None;
                 let mut exec_ctx = ActorExecCtx {
                     solar_system_id,
-                    ballpark: &mut ballpark,
-                    actor_st: &mut actor_st,
+                    ballpark,
+                    actor_st,
                     ball_spawn_tokens: &mut *env.ball_spawn_tokens,
                     last_active_totals: &mut *env.last_active_totals,
                     deferred_replies: &mut deferred_replies,
@@ -1991,8 +1980,8 @@ fn execute_one_actor_command(
             } else {
                 let (mut_flag, next_view_opt) = finalize_reader_facing_end_of_command(
                     solar_system_id,
-                    &ballpark,
-                    &mut actor_st,
+                    ballpark,
+                    actor_st,
                     &mut cmd_post_unlock_ops,
                     raw_hook_cmd.clone(),
                     post_hook_cmd.clone(),
@@ -2011,7 +2000,7 @@ fn execute_one_actor_command(
                 mut_flag
             };
             let unsent_for_db_waiter = post_unlock::enqueue_actor_cmd_post_unlock_ops(
-                &mut actor_st,
+                actor_st,
                 post_unlock_tx_ref,
                 env.post_unlock_in_flight_actor,
                 cmd_post_unlock_ops,
@@ -2144,17 +2133,11 @@ fn execute_actor_cmd_batch(
         );
     }
     if batch_view_dirty {
-        let next_view = {
-            let ballpark = env
-                .ballpark_actor
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            let actor_st = env
-                .actor_state_actor
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            build_next_system_view(&ballpark, &actor_st, env.tidi_factor_bits_actor)
-        };
+        let next_view = build_next_system_view(
+            env.ballpark_actor,
+            env.actor_state_actor,
+            env.tidi_factor_bits_actor,
+        );
         celestials::send_view_preserving_atomic_tidi(
             env.view_tx_actor,
             env.tidi_factor_bits_actor,
@@ -2545,7 +2528,7 @@ impl SystemRegistry {
         if !self.lazy_stargate_activation()
             || held_lock_ranks()
                 .iter()
-                .any(|&r| r >= eve_db::lock_rank::RANK_BALLPARK)
+                .any(|&r| r >= RANK_SYSTEM_REGISTRY)
         {
             return;
         }
@@ -3335,17 +3318,8 @@ impl SystemRegistry {
         let (view_tx, view_rx) = tokio::sync::watch::channel(Arc::new(initial_view));
         let view_tx = Arc::new(view_tx);
         let tidi_factor_bits = Arc::new(std::sync::atomic::AtomicU64::new(initial_tidi.to_bits()));
-        let ballpark_shared: Arc<BallparkHandle> = Arc::new(BallparkHandle::new(
-            initial_ballpark,
-            Arc::clone(&view_tx),
-            Arc::clone(&tidi_factor_bits),
-        ));
-        ballpark_shared.attach_drone_hydration(initial_actor_state.drone_hydration.clone());
         let fighters_needs_sqlite_hydration = initial_actor_state.fighters_needs_sqlite_hydration;
         let fighters_dirty_stamp = Arc::clone(&initial_actor_state.fighters_dirty_stamp);
-        let actor_state_shared: Arc<RankedRwLock<SystemActorState, RANK_ACTOR_STATE>> =
-            Arc::new(RankedRwLock::new(initial_actor_state));
-        ballpark_shared.attach_actor_state(&actor_state_shared);
         Ok(PreparedSystemActivation {
             solar_system_id,
             lazy_gates,
@@ -3364,8 +3338,8 @@ impl SystemRegistry {
             tidi_factor_bits,
             view_tx,
             view_rx,
-            ballpark_shared,
-            actor_state_shared,
+            ballpark: initial_ballpark,
+            actor_state: initial_actor_state,
             fighters_needs_sqlite_hydration,
             fighters_dirty_stamp,
             initial_post_unlock_ops,
@@ -3383,7 +3357,7 @@ impl SystemRegistry {
             committed_warp_balls, warp_stopped_at, active_module_ships, hibernated,
             hibernated_since_unix, idle_ticks, dynamic_ball_count, pending_destroyed_balls,
             broadcast_seq_gate_actor, tidi_factor_bits, view_tx, view_rx,
-            ballpark_shared, actor_state_shared,
+            ballpark, actor_state,
             fighters_needs_sqlite_hydration, fighters_dirty_stamp,
             initial_post_unlock_ops, staged_claims: _,
         } = prepared;
@@ -3446,8 +3420,10 @@ impl SystemRegistry {
         let pending_destroyed_actor = pending_destroyed_balls.clone();
         let view_tx_actor = Arc::clone(&view_tx);
         let tidi_factor_bits_actor = tidi_factor_bits.clone();
-        let ballpark_actor = ballpark_shared.clone();
-        let actor_state_actor = actor_state_shared.clone();
+        let handle_ref_token = Arc::new(());
+        let actor_ref_token = Arc::clone(&handle_ref_token);
+        let drone_hydration_for_handle = actor_state.drone_hydration.clone();
+        let drone_hydration_actor = actor_state.drone_hydration.clone();
         let last_auto_stepped_unix = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let sim_elapsed_secs_bits = Arc::new(std::sync::atomic::AtomicU64::new(
             view_rx.borrow().sim_elapsed_secs.to_bits(),
@@ -3554,57 +3530,56 @@ impl SystemRegistry {
             Some((rx, done_tx, exited)) => (Some(rx), ActorExitGuard(Some((done_tx, exited)))),
             None => (None, ActorExitGuard(None)),
         };
-        struct ActorShutdownCooldownInner {
+        struct ActorShutdownCooldownMeta {
             solar_system_id: SolarSystemId,
             published_live: Arc<std::sync::atomic::AtomicBool>,
-            actor_state_actor: Arc<RankedRwLock<SystemActorState, RANK_ACTOR_STATE>>,
             tidi_factor_bits_actor: Arc<std::sync::atomic::AtomicU64>,
             cooldown_persist_gate_actor: Arc<CooldownPersistGate>,
             cluster_nodes_actor: Arc<RankedRwLock<ClusterNodeRegistry, RANK_SERVICE_STATE>>,
         }
 
-        struct ActorShutdownCooldownGuard(Option<ActorShutdownCooldownInner>);
+        struct ActorOwnedState {
+            ballpark: Ballpark,
+            actor_state: SystemActorState,
+            shutdown_cooldown: Option<ActorShutdownCooldownMeta>,
+        }
 
-        impl ActorShutdownCooldownGuard {
-            fn flush_now(&mut self) {
-                let Some(inner) = self.0.take() else {
+        impl ActorOwnedState {
+            fn flush_shutdown_cooldowns(&mut self) {
+                let Some(meta) = self.shutdown_cooldown.take() else {
                     return;
                 };
-                if inner.solar_system_id == 0
-                    || !inner.published_live.load(std::sync::atomic::Ordering::Acquire)
+                if meta.solar_system_id == 0
+                    || !meta.published_live.load(std::sync::atomic::Ordering::Acquire)
                     || !module_cooldowns::can_write_sqlite_safely()
-                    || held_lock_ranks().iter().any(|&r| r >= RANK_ACTOR_STATE)
+                    || held_lock_ranks()
+                        .iter()
+                        .any(|&r| r >= eve_db::lock_rank::RANK_WORLD_INNER)
                 {
                     return;
                 }
                 let captured_tidi =
-                    celestials::clamp_tidi_factor_bits(&inner.tidi_factor_bits_actor);
-                let payload_opt = {
-                    let mut st = inner
-                        .actor_state_actor
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner());
-                    module_cooldowns::take_stopped_cooldown_persist_payload_in_state(
-                        &mut st,
-                        inner.solar_system_id,
-                        &inner.cooldown_persist_gate_actor,
-                        &inner.cluster_nodes_actor,
-                        captured_tidi,
-                    )
-                };
+                    celestials::clamp_tidi_factor_bits(&meta.tidi_factor_bits_actor);
+                let payload_opt = module_cooldowns::take_stopped_cooldown_persist_payload_in_state(
+                    &mut self.actor_state,
+                    meta.solar_system_id,
+                    &meta.cooldown_persist_gate_actor,
+                    &meta.cluster_nodes_actor,
+                    captured_tidi,
+                );
                 if let Some(payload) = payload_opt {
                     let _ = module_cooldowns::persist_cooldown_payload_with_gate_in_db(
-                        inner.solar_system_id,
-                        &inner.cooldown_persist_gate_actor,
+                        meta.solar_system_id,
+                        &meta.cooldown_persist_gate_actor,
                         payload,
                     );
                 }
             }
         }
 
-        impl Drop for ActorShutdownCooldownGuard {
+        impl Drop for ActorOwnedState {
             fn drop(&mut self) {
-                self.flush_now();
+                self.flush_shutdown_cooldowns();
             }
         }
 
@@ -3660,47 +3635,52 @@ impl SystemRegistry {
             persisted_system_sim_times_s: persisted_sim_times_actor,
             recorded: false,
         };
-        let shutdown_cooldown_guard = ActorShutdownCooldownGuard(Some(ActorShutdownCooldownInner {
-            solar_system_id,
-            published_live: published_live_actor,
-            actor_state_actor: Arc::clone(&actor_state_actor),
-            tidi_factor_bits_actor: Arc::clone(&tidi_factor_bits_actor),
-            cooldown_persist_gate_actor: Arc::clone(&cooldown_persist_gate_actor),
-            cluster_nodes_actor,
-        }));
-        let drone_hydration_actor = ballpark_shared.drone_hydration_shared().cloned().unwrap_or_default();
+        let owned_state = ActorOwnedState {
+            ballpark,
+            actor_state,
+            shutdown_cooldown: Some(ActorShutdownCooldownMeta {
+                solar_system_id,
+                published_live: published_live_actor,
+                tidi_factor_bits_actor: Arc::clone(&tidi_factor_bits_actor),
+                cooldown_persist_gate_actor: Arc::clone(&cooldown_persist_gate_actor),
+                cluster_nodes_actor,
+            }),
+        };
         let actor_rt_handle_actor = actor_rt_handle.clone();
         actor_rt_handle.spawn(async move {
             let _actor_exit_guard = actor_exit_guard;
-            // Drop actor `Arc`s before closing `cmd_rx` and sending `shutdown_reply` (`#1542` R1 P2).
+            // Drop actor resources and `actor_ref_token` before closing `cmd_rx` and sending `shutdown_reply` (`#1542` R1 P2).
             let mut post_unlock_tx_opt = post_unlock_shutdown;
             let mut shutdown_reply = ShutdownReplyGuard(None);
             let mut cmd_rx = cmd_rx;
             let mut sim_time_exit_guard = sim_time_exit_guard;
-            let mut shutdown_cooldown_guard = shutdown_cooldown_guard;
-            let (ballpark_actor, actor_state_actor, view_tx_actor, ball_positions_actor, scrambled_balls_actor, warp_stopped_at_actor, active_module_ships_actor, pending_destroyed_actor, event_tx_actor) =
-                (ballpark_actor, actor_state_actor, view_tx_actor, ball_positions_actor, scrambled_balls_actor, warp_stopped_at_actor, active_module_ships_actor, pending_destroyed_actor, event_tx_actor);
+            let (mut owned_state, actor_ref_token, view_tx_actor, ball_positions_actor, scrambled_balls_actor, warp_stopped_at_actor, active_module_ships_actor, pending_destroyed_actor, event_tx_actor) =
+                (owned_state, actor_ref_token, view_tx_actor, ball_positions_actor, scrambled_balls_actor, warp_stopped_at_actor, active_module_ships_actor, pending_destroyed_actor, event_tx_actor);
             let mut last_active_totals: HashMap<BallId, (Option<i32>, Option<i32>)> = HashMap::new();
             let mut ball_spawn_tokens: HashMap<BallId, u64> = HashMap::new();
             flush_actor_active_drones_with(
                 solar_system_id,
                 &drone_hydration_actor,
-                &ballpark_actor,
-                &actor_state_actor,
+                &owned_state.ballpark,
+                &mut owned_state.actor_state,
                 &view_tx_actor,
                 &tidi_factor_bits_actor,
                 &event_tx_actor,
                 false,
             );
             weapon_effects::flush_actor_weapon_effects(
-                solar_system_id, &ballpark_actor, &actor_state_actor, &view_tx_actor,
-                &tidi_factor_bits_actor, event_tx_actor.receiver_count(), db_opt_actor.as_deref(),
-                post_unlock_tx_opt.0.as_ref().map(|tx| (tx, &post_unlock_in_flight_actor)), false,
+                solar_system_id,
+                &owned_state.ballpark,
+                &mut owned_state.actor_state,
+                &view_tx_actor,
+                &tidi_factor_bits_actor,
+                event_tx_actor.receiver_count(),
+                db_opt_actor.as_deref(),
+                post_unlock_tx_opt.0.as_ref().map(|tx| (tx, &post_unlock_in_flight_actor)),
+                false,
             );
             let actor_cb_state = ActorCallbackState {
                 solar_system_id,
-                ballpark_actor: &ballpark_actor,
-                actor_state_actor: &actor_state_actor,
                 ball_positions_actor: &ball_positions_actor,
                 scrambled_balls_actor: &scrambled_balls_actor,
                 active_module_ships_actor: &active_module_ships_actor,
@@ -3719,8 +3699,8 @@ impl SystemRegistry {
                 ($tx:expr, $batch:expr, $from_cb:expr) => {{
                     let mut exec_env = ActorCmdExecEnv {
                         solar_system_id,
-                        ballpark_actor: &ballpark_actor,
-                        actor_state_actor: &actor_state_actor,
+                        ballpark_actor: &mut owned_state.ballpark,
+                        actor_state_actor: &mut owned_state.actor_state,
                         view_tx_actor: &view_tx_actor,
                         tidi_factor_bits_actor: &tidi_factor_bits_actor,
                         sim_elapsed_secs_bits_actor: &sim_elapsed_secs_bits_actor,
@@ -3780,7 +3760,11 @@ impl SystemRegistry {
                                     (vec![*cmd], false, true)
                                 }
                                 Some(cb) => {
-                                    actor_cb_state.run_callback(cb);
+                                    actor_cb_state.run_callback(
+                                        cb,
+                                        &mut owned_state.ballpark,
+                                        &mut owned_state.actor_state,
+                                    );
                                     continue;
                                 }
                                 None => {
@@ -3832,7 +3816,11 @@ impl SystemRegistry {
                             Some(post_unlock::PostUnlockActorCallback::ActorCmd(cmd)) => {
                                 let _ = run_actor_batch!(None, vec![*cmd], true);
                             }
-                            Some(cb) => actor_cb_state.run_callback(cb),
+                            Some(cb) => actor_cb_state.run_callback(
+                                cb,
+                                &mut owned_state.ballpark,
+                                &mut owned_state.actor_state,
+                            ),
                             None => { worker_cb_open = false; }
                         }
                     }
@@ -3859,7 +3847,11 @@ impl SystemRegistry {
                         post_unlock::PostUnlockActorCallback::ActorCmd(cmd) => {
                             let _ = run_actor_batch!(None, vec![*cmd], true);
                         }
-                        other => actor_cb_state.run_callback(other),
+                        other => actor_cb_state.run_callback(
+                            other,
+                            &mut owned_state.ballpark,
+                            &mut owned_state.actor_state,
+                        ),
                     }
                 } else {
                     drop(cb);
@@ -3867,36 +3859,47 @@ impl SystemRegistry {
             }
             drop(actor_cb_state);
             if let Some(ref db) = db_opt_actor {
-                let (nh, dirty, sde, coord, lg, dirty_stamp) = {
-                    let st = actor_state_actor.read().unwrap_or_else(|e| e.into_inner());
-                    (st.fighters_needs_sqlite_hydration, st.is_fighters_dirty(), st.sde_opt.clone(), Arc::clone(&st.fighters_persist), st.fighters_lifecycle_gen, Arc::clone(&st.fighters_dirty_stamp))
-                };
+                let (nh, dirty, sde, coord, lg, dirty_stamp) = (
+                    owned_state.actor_state.fighters_needs_sqlite_hydration,
+                    owned_state.actor_state.is_fighters_dirty(),
+                    owned_state.actor_state.sde_opt.clone(),
+                    Arc::clone(&owned_state.actor_state.fighters_persist),
+                    owned_state.actor_state.fighters_lifecycle_gen,
+                    Arc::clone(&owned_state.actor_state.fighters_dirty_stamp),
+                );
                 let ok_to_flush = if !nh || !dirty {
                     true
                 } else {
                     match fighters_persistence::load_fighters_for_shutdown_sync(db, solar_system_id, sde.as_deref(), &coord, lg) {
-                        Ok(Some(loaded)) => { let mut st = actor_state_actor.write().unwrap_or_else(|e| e.into_inner()); let _ = fighters::merge_missing_fighter_entries(&mut st, loaded, false, true); true }
+                        Ok(Some(loaded)) => { let _ = fighters::merge_missing_fighter_entries(&mut owned_state.actor_state, loaded, false, true); true }
                         Ok(None) => false,
                         Err(err) => { tracing::warn!(solar_system_id, error = %err, "SystemActor failed to hydrate fighters on shutdown; preserving dirty state"); false }
                     }
                 };
                 if ok_to_flush {
-                    if let Some(snap) = actor_state_actor.read().unwrap_or_else(|e| e.into_inner()).take_fighter_checkpoint_snapshot() {
+                    if let Some(snap) = owned_state.actor_state.take_fighter_checkpoint_snapshot() {
                         if let Err(err) = fighters_persistence::persist_live_fighter_snapshot_sync(db, solar_system_id, &coord, &snap, &dirty_stamp, sde.as_deref(), true) {
                             tracing::warn!(solar_system_id, error = %err, "SystemActor failed to flush fighter checkpoint on shutdown; keeping dirty flag");
                         }
                     }
                 }
                 weapon_effects::flush_actor_weapon_effects(
-                    solar_system_id, &ballpark_actor, &actor_state_actor, &view_tx_actor,
-                    &tidi_factor_bits_actor, event_tx_actor.receiver_count(), Some(db), None, true,
+                    solar_system_id,
+                    &owned_state.ballpark,
+                    &mut owned_state.actor_state,
+                    &view_tx_actor,
+                    &tidi_factor_bits_actor,
+                    event_tx_actor.receiver_count(),
+                    Some(db),
+                    None,
+                    true,
                 );
             }
             flush_actor_active_drones_with(
                 solar_system_id,
                 &drone_hydration_actor,
-                &ballpark_actor,
-                &actor_state_actor,
+                &owned_state.ballpark,
+                &mut owned_state.actor_state,
                 &view_tx_actor,
                 &tidi_factor_bits_actor,
                 &event_tx_actor,
@@ -3918,13 +3921,23 @@ impl SystemRegistry {
                 }
             })
             .await;
-            shutdown_cooldown_guard.flush_now();
+            owned_state.flush_shutdown_cooldowns();
             let leftover_post_unlock_actions = {
                 let mut actions = post_unlock_actions_actor.lock().unwrap_or_else(|e| e.into_inner());
                 std::mem::take(&mut *actions)
             };
             drop(leftover_post_unlock_actions);
-            drop((ballpark_actor, actor_state_actor, view_tx_actor, ball_positions_actor, scrambled_balls_actor, warp_stopped_at_actor, active_module_ships_actor, pending_destroyed_actor, event_tx_actor));
+            drop((
+                owned_state,
+                actor_ref_token,
+                view_tx_actor,
+                ball_positions_actor,
+                scrambled_balls_actor,
+                warp_stopped_at_actor,
+                active_module_ships_actor,
+                pending_destroyed_actor,
+                event_tx_actor,
+            ));
             sim_time_exit_guard.record_now();
             cmd_rx.close();
             drop((cmd_rx, shutdown_reply));
@@ -3942,7 +3955,7 @@ impl SystemRegistry {
             post_unlock_in_flight, completed_post_unlock_seq,
             fighters_needs_hydration, fighter_ctx, event_tx,
             ball_positions, scrambled_balls, tethered_balls, committed_warp_balls, warp_stopped_at, active_module_ships,
-            ballpark: ballpark_shared, actor_state: actor_state_shared, view_tx, view_rx,
+            handle_ref_token, drone_hydration: drone_hydration_for_handle, view_tx, view_rx,
             last_auto_stepped_unix, tidi_factor_bits, sim_elapsed_secs_bits, last_visible_stamp, last_fx_stamp,
             command_panics, pending_destroyed_balls, hibernated, hibernated_since_unix, idle_ticks, dynamic_ball_count,
             #[cfg(test)] panic_next_command_for_test,

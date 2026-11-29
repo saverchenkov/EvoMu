@@ -7,9 +7,7 @@ use super::{
     MiningExtractionResult, ProtectionBreakEvents, SystemCommand, TickBroadcast,
     ACTOR_CMD_TIMEOUT,
 };
-use eve_db::lock_rank::{
-    assert_no_locks_held, RankedMutex, RankedRwLock, RANK_ACTOR_STATE, RANK_BALLPARK, RANK_LEAF,
-};
+use eve_db::lock_rank::{assert_no_locks_held, RankedMutex, RankedRwLock, RANK_LEAF};
 use eve_destiny::{
     Ball, BallId, Ballpark, CombatState, DamageVector, DestinyEvent, MovementMode, SlimItemMeta,
     TargetLock,
@@ -99,121 +97,12 @@ pub(crate) fn set_spawn_ball_with_meta_pre_reply_hook_for_test(
     );
 }
 
-enum InnerBallparkWriteGuard<'a> {
-    Ranked(eve_db::lock_rank::RankedRwLockWriteGuard<'a, Ballpark, RANK_BALLPARK>),
-    Unranked(std::sync::RwLockWriteGuard<'a, Ballpark>),
-}
-
-impl std::ops::Deref for InnerBallparkWriteGuard<'_> {
-    type Target = Ballpark;
-
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Ranked(g) => g,
-            Self::Unranked(g) => g,
-        }
-    }
-}
-
-impl std::ops::DerefMut for InnerBallparkWriteGuard<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        match self {
-            Self::Ranked(g) => g,
-            Self::Unranked(g) => g,
-        }
-    }
-}
-
-/// Exclusive write guard for [`BallparkHandle`].
-///
-/// Captures a fresh [`super::SystemView`] snapshot while releasing `RANK_BALLPARK` before
-/// notifying watch subscribers on non-panicking drops, keeping [`SystemHandle::view`] coherent
-/// across unmigrated `.ballpark.write()` / `.try_write()` callers.
-pub struct BallparkWriteGuard<'a> {
-    guard: Option<InnerBallparkWriteGuard<'a>>,
-    view_tx: &'a tokio::sync::watch::Sender<Arc<super::SystemView>>,
-    tidi_factor_bits: &'a std::sync::atomic::AtomicU64,
-    actor_state: Option<&'a std::sync::OnceLock<std::sync::Weak<RankedRwLock<super::SystemActorState, RANK_ACTOR_STATE>>>>,
-}
-
-impl std::ops::Deref for BallparkWriteGuard<'_> {
-    type Target = Ballpark;
-
-    fn deref(&self) -> &Self::Target {
-        self.guard
-            .as_deref()
-            .expect("BallparkWriteGuard deref after drop")
-    }
-}
-
-impl std::ops::DerefMut for BallparkWriteGuard<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.guard
-            .as_deref_mut()
-            .expect("BallparkWriteGuard deref_mut after drop")
-    }
-}
-
-impl std::fmt::Debug for BallparkWriteGuard<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BallparkWriteGuard").finish_non_exhaustive()
-    }
-}
-
 pub(crate) fn clamp_tidi_factor_bits(bits: &std::sync::atomic::AtomicU64) -> f64 {
     let raw = f64::from_bits(bits.load(std::sync::atomic::Ordering::Relaxed));
     if raw.is_finite() {
         raw.clamp(0.10, 1.0)
     } else {
         1.0
-    }
-}
-
-/// Attempts non-blocking shared read access, recovering the inner guard if the lock is
-/// poisoned and returning `None` only on `WouldBlock` (`#1173`).
-pub(in crate::system_actor) fn try_read_recover_poison<T, const RANK: u16>(
-    lock: &RankedRwLock<T, RANK>,
-) -> Option<eve_db::lock_rank::RankedRwLockReadGuard<'_, T, RANK>> {
-    match lock.try_read() {
-        Ok(guard) => Some(guard),
-        Err(std::sync::TryLockError::Poisoned(poison)) => Some(poison.into_inner()),
-        Err(std::sync::TryLockError::WouldBlock) => None,
-    }
-}
-
-impl Drop for BallparkWriteGuard<'_> {
-    fn drop(&mut self) {
-        let Some(guard) = self.guard.take() else {
-            return;
-        };
-        if std::thread::panicking() {
-            drop(guard);
-            return;
-        }
-        let tidi = clamp_tidi_factor_bits(self.tidi_factor_bits);
-        let prev = { self.view_tx.borrow().clone() };
-        let actor_st_arc = self
-            .actor_state
-            .and_then(|cell| cell.get())
-            .and_then(|weak| weak.upgrade())
-            .filter(|_| {
-                !eve_db::lock_rank::held_lock_ranks()
-                    .iter()
-                    .any(|&r| r >= RANK_ACTOR_STATE)
-            });
-        let actor_st_guard = actor_st_arc
-            .as_ref()
-            .and_then(|st_lock| try_read_recover_poison(st_lock));
-        let next = super::SystemView::from_ballpark(
-            &guard,
-            actor_st_guard.as_deref(),
-            tidi,
-            Some(prev.as_ref()),
-        );
-        drop(actor_st_guard);
-        // Release RANK_BALLPARK and pop its thread-local held rank before sending on the watch channel.
-        drop(guard);
-        send_view_preserving_atomic_tidi(&self.view_tx, &self.tidi_factor_bits, next);
     }
 }
 
@@ -231,120 +120,14 @@ pub(in crate::system_actor) fn send_view_preserving_atomic_tidi(
     });
 }
 
-/// Rank-checked `Ballpark` lock wrapper that automatically refreshes the published
-/// [`super::SystemView`] snapshot whenever a write guard drops cleanly.
-pub struct BallparkHandle {
-    pub(in crate::system_actor) inner: RankedRwLock<Ballpark, RANK_BALLPARK>,
-    pub(in crate::system_actor) view_tx: Arc<tokio::sync::watch::Sender<Arc<super::SystemView>>>,
-    pub(in crate::system_actor) tidi_factor_bits: Arc<std::sync::atomic::AtomicU64>,
-    pub(in crate::system_actor) actor_state:
-        std::sync::OnceLock<std::sync::Weak<RankedRwLock<super::SystemActorState, RANK_ACTOR_STATE>>>,
-    drone_hydration: std::sync::OnceLock<super::drones::ActiveDronesSharedCtx>,
-}
-
-impl std::ops::Deref for BallparkHandle {
-    type Target = RankedRwLock<Ballpark, RANK_BALLPARK>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-impl BallparkHandle {
-    /// Wraps `ballpark` alongside the system's view watch sender and TiDi factor atomic.
-    pub(crate) fn new(
-        ballpark: Ballpark,
-        view_tx: Arc<tokio::sync::watch::Sender<Arc<super::SystemView>>>,
-        tidi_factor_bits: Arc<std::sync::atomic::AtomicU64>,
-    ) -> Self {
-        Self {
-            inner: RankedRwLock::new(ballpark),
-            view_tx,
-            tidi_factor_bits,
-            actor_state: std::sync::OnceLock::new(),
-            drone_hydration: std::sync::OnceLock::new(),
-        }
-    }
-
-    #[inline]
-    pub(in crate::system_actor) fn attach_drone_hydration(&self, s: super::drones::ActiveDronesSharedCtx) { let _ = self.drone_hydration.set(s); }
-    #[inline]
-    pub(in crate::system_actor) fn drone_hydration_shared(&self) -> Option<&super::drones::ActiveDronesSharedCtx> { self.drone_hydration.get() }
-
-    /// Attaches the owning system's `actor_state` lock so drop-time `SystemView` refreshes
-    /// capture `sim_elapsed_secs` and active-module flags when `actor_state` is rank-safe.
-    pub(crate) fn attach_actor_state(
-        &self,
-        actor_state: &Arc<RankedRwLock<super::SystemActorState, RANK_ACTOR_STATE>>,
-    ) {
-        let _ = self.actor_state.set(Arc::downgrade(actor_state));
-    }
-
-    fn wrap_guard<'a>(&'a self, inner: InnerBallparkWriteGuard<'a>) -> BallparkWriteGuard<'a> {
-        BallparkWriteGuard {
-            guard: Some(inner),
-            view_tx: &self.view_tx,
-            tidi_factor_bits: &self.tidi_factor_bits,
-            actor_state: Some(&self.actor_state),
-        }
-    }
-
-    fn map_try_guard<'a, G>(
-        res: std::sync::TryLockResult<G>,
-        wrap: impl FnOnce(G) -> BallparkWriteGuard<'a>,
-    ) -> std::sync::TryLockResult<BallparkWriteGuard<'a>> {
-        match res {
-            Ok(g) => Ok(wrap(g)),
-            Err(std::sync::TryLockError::Poisoned(poison)) => Err(
-                std::sync::TryLockError::Poisoned(std::sync::PoisonError::new(wrap(
-                    poison.into_inner(),
-                ))),
-            ),
-            Err(std::sync::TryLockError::WouldBlock) => Err(std::sync::TryLockError::WouldBlock),
-        }
-    }
-
-    /// Acquires exclusive `Ballpark` write access and refreshes [`super::SystemView`] on drop.
-    #[track_caller]
-    pub fn write(&self) -> std::sync::LockResult<BallparkWriteGuard<'_>> {
-        match self.inner.write() {
-            Ok(g) => Ok(self.wrap_guard(InnerBallparkWriteGuard::Ranked(g))),
-            Err(poison) => Err(std::sync::PoisonError::new(
-                self.wrap_guard(InnerBallparkWriteGuard::Ranked(poison.into_inner())),
-            )),
-        }
-    }
-
-    /// Attempts non-blocking exclusive `Ballpark` write access and refreshes [`super::SystemView`] on drop.
-    #[track_caller]
-    pub fn try_write(&self) -> std::sync::TryLockResult<BallparkWriteGuard<'_>> {
-        Self::map_try_guard(self.inner.try_write(), |g| {
-            self.wrap_guard(InnerBallparkWriteGuard::Ranked(g))
-        })
-    }
-
-    /// Attempts unranked exclusive `Ballpark` write access and refreshes [`super::SystemView`] on drop.
-    pub fn try_write_unranked(&self) -> std::sync::TryLockResult<BallparkWriteGuard<'_>> {
-        Self::map_try_guard(self.inner.try_write_unranked(), |g| {
-            self.wrap_guard(InnerBallparkWriteGuard::Unranked(g))
-        })
-    }
-
-    /// Internal write lock without drop-time `SystemView` publish for callers that already
-    /// publish alongside `SystemActorState`.
-    #[track_caller]
-    pub(crate) fn write_untracked(
-        &self,
-    ) -> std::sync::LockResult<eve_db::lock_rank::RankedRwLockWriteGuard<'_, Ballpark, RANK_BALLPARK>>
-    {
-        self.inner.write()
-    }
-}
-
 impl SystemHandle {
     /// Returns the latest lock-free published [`super::SystemView`] snapshot.
     pub fn view(&self) -> Arc<super::SystemView> {
         self.view_rx.borrow().clone()
+    }
+
+    pub(crate) fn strong_handle_count(&self) -> usize {
+        Arc::strong_count(&self.handle_ref_token)
     }
 
     pub(in crate::system_actor) fn has_in_flight_post_unlock(&self) -> bool {
@@ -2431,9 +2214,8 @@ pub struct SystemHandle {
     pub(crate) committed_warp_balls: Arc<RankedRwLock<HashMap<BallId, DVec3>, RANK_LEAF>>,
     pub(crate) warp_stopped_at: Arc<RankedRwLock<HashMap<BallId, tokio::time::Instant>, RANK_LEAF>>,
     pub(crate) active_module_ships: Arc<RankedRwLock<std::collections::HashSet<BallId>, RANK_LEAF>>,
-    pub ballpark: Arc<BallparkHandle>,
-    #[allow(dead_code)] // Retained for tests until Track 4D-6 moves SystemActorState by value into actor.
-    pub(crate) actor_state: Arc<RankedRwLock<super::SystemActorState, RANK_ACTOR_STATE>>,
+    pub(crate) handle_ref_token: Arc<()>,
+    pub(in crate::system_actor) drone_hydration: super::drones::ActiveDronesSharedCtx,
     pub(crate) view_tx: Arc<tokio::sync::watch::Sender<Arc<super::SystemView>>>,
     pub(crate) view_rx: tokio::sync::watch::Receiver<Arc<super::SystemView>>,
     pub(crate) last_auto_stepped_unix: Arc<std::sync::atomic::AtomicU64>,
@@ -2455,8 +2237,7 @@ pub struct SystemHandle {
     pub(crate) panic_on_command_countdown_for_test: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     pub(crate) panic_after_destruction_for_test: Arc<std::sync::atomic::AtomicBool>,
-    /// Test-only switch that panics inside the actor command loop after the command handler runs,
-    /// while both `ballpark` and `actor_state` write guards are still held (`#1173`).
+    /// Test-only switch that panics inside the actor command loop after the command handler runs (`#1173`).
     #[cfg(test)]
     pub(crate) panic_after_command_guards_for_test: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]

@@ -5252,7 +5252,7 @@ async fn property_interleaved_drains_and_steps_preserve_tick_step_invariant_1169
         let tidi = tidi_choices[(next_u64() as usize) % tidi_choices.len()];
         sys.set_tidi_factor_raw(tidi);
 
-        let initial_tick = sys.ballpark.read().unwrap().current_tick;
+        let initial_tick = sys.query_current_tick().await.unwrap();
         let mut completed_sim_second_steps = 0_u64;
         let mut sim_accum = 0.0_f64;
 
@@ -5294,7 +5294,7 @@ async fn property_interleaved_drains_and_steps_preserve_tick_step_invariant_1169
                     );
                 }
             }
-            let cur_tick = sys.ballpark.read().unwrap().current_tick;
+            let cur_tick = sys.query_current_tick().await.unwrap();
             assert_eq!(
                 cur_tick,
                 initial_tick + completed_sim_second_steps,
@@ -5327,14 +5327,14 @@ async fn tidi_10_percent_10s_wallclock_advances_1_tick_and_1s_travel_1169() {
     let _ = sys_1x.spawn_ball(make_cruising_ship(ship_1x_id)).await;
     let _ = sys_tidi.spawn_ball(make_cruising_ship(ship_tidi_id)).await;
 
-    let tick_1x_0 = sys_1x.ballpark.read().unwrap().current_tick;
+    let tick_1x_0 = sys_1x.query_current_tick().await.unwrap();
     let tb_1x = sys_1x.step_manual(1.0).await.unwrap();
     let (_, pos_1x_after) = sys_1x.get_ball_snapshot(ship_1x_id).await.unwrap().unwrap();
     assert_eq!(tb_1x.tick, tick_1x_0 + 1);
     assert!(pos_1x_after.position.x > 100.0, "ship should cruise along +X");
 
     sys_tidi.set_tidi_factor_raw(0.10);
-    let tick_tidi_0 = sys_tidi.ballpark.read().unwrap().current_tick;
+    let tick_tidi_0 = sys_tidi.query_current_tick().await.unwrap();
     for wall_sec in 1..=9 {
         let tb = sys_tidi.step_manual(1.0).await.unwrap();
         assert_eq!(
@@ -5342,7 +5342,7 @@ async fn tidi_10_percent_10s_wallclock_advances_1_tick_and_1s_travel_1169() {
             "wall second {wall_sec}/10 under 10% TiDi must not emit an early full tick stamp"
         );
         assert_eq!(
-            sys_tidi.ballpark.read().unwrap().current_tick,
+            sys_tidi.query_current_tick().await.unwrap(),
             tick_tidi_0
         );
     }
@@ -5358,7 +5358,7 @@ async fn tidi_10_percent_10s_wallclock_advances_1_tick_and_1s_travel_1169() {
         "10s of wall-clock under tidi=0.10 must advance current_tick by exactly 1"
     );
     assert_eq!(
-        sys_tidi.ballpark.read().unwrap().current_tick,
+        sys_tidi.query_current_tick().await.unwrap(),
         tick_tidi_0 + 1
     );
     assert!(

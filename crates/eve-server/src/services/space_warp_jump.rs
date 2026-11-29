@@ -4367,17 +4367,25 @@ mod jump_displacement_and_toll_tests {
         );
 
         fx.old_handle.step_manual(1.0).await.expect("origin step advances");
-        let st = fx.old_handle.actor_state.read().unwrap();
-        let ab_elapsed = st
-            .active_module_cycles
-            .iter()
-            .find(|c| c.ship_id == fx.ship_id && c.module_id == fx.ab_mod_id)
-            .map(|c| c.elapsed_s);
-        let gun_elapsed = st
-            .active_module_cycles
-            .iter()
-            .find(|c| c.ship_id == fx.ship_id && c.module_id == fx.master_gun_id)
-            .map(|c| c.elapsed_s);
+        let ship_id = fx.ship_id;
+        let ab_mod_id = fx.ab_mod_id;
+        let master_gun_id = fx.master_gun_id;
+        let (ab_elapsed, gun_elapsed) = fx
+            .old_handle
+            .test_with_actor_state_async(move |st| {
+                let ab = st
+                    .active_module_cycles
+                    .iter()
+                    .find(|c| c.ship_id == ship_id && c.module_id == ab_mod_id)
+                    .map(|c| c.elapsed_s);
+                let gun = st
+                    .active_module_cycles
+                    .iter()
+                    .find(|c| c.ship_id == ship_id && c.module_id == master_gun_id)
+                    .map(|c| c.elapsed_s);
+                (ab, gun)
+            })
+            .await;
         assert!(ab_elapsed.is_some_and(|e| e >= 0.99), "origin AB cycle must keep advancing: {ab_elapsed:?}");
         assert!(gun_elapsed.is_some_and(|e| e >= 0.99), "origin gun cycle must keep advancing: {gun_elapsed:?}");
     }

@@ -34,7 +34,8 @@ pub struct ModuleReloadSimDeadline {
     pub sim_deadline_s: f64,
 }
 
-/// `RANK_SQLITE_CONN` (`41`), and strictly above `RANK_ACTOR_STATE` (`21`).
+/// Lock rank for `CooldownPersistGate::inner`: strictly below `RANK_WORLD_INNER` (`40`) and
+/// `RANK_SQLITE_CONN` (`41`), and strictly above `RANK_SERVICE_STATE` (`35`).
 pub(in crate::system_actor) const RANK_COOLDOWN_PERSIST: u16 = 36;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

@@ -356,10 +356,10 @@ async fn bf5_target_lock_hook_runs_post_commit_flush_guarded_and_would_block_can
             }));
         });
         held_rx.recv().unwrap();
-        let st_lock: eve_db::lock_rank::RankedRwLock<(), { eve_db::lock_rank::RANK_ACTOR_STATE }> =
+        let leaf_lock: eve_db::lock_rank::RankedRwLock<(), { eve_db::lock_rank::RANK_LEAF }> =
             eve_db::lock_rank::RankedRwLock::new(());
         {
-            let _guard = st_lock.read().unwrap();
+            let _guard = leaf_lock.read().unwrap();
             sys.cancel_ship_nanite_repairs_sync(ship_a, true);
         }
         let _ = rel_tx.send(());
@@ -369,19 +369,15 @@ async fn bf5_target_lock_hook_runs_post_commit_flush_guarded_and_would_block_can
     assert!(sys.wait_for_post_unlock_barrier().await && (mod_dmg(&ctx.db, mod_b).unwrap() - 30.0).abs() < 1e-6 && paste_qty(&ctx.db, ship_a) == 2);
 }
 
-/// `BF-1170-1A-02`: Activation asteroid seeding stages `BeltAsteroidInsertIfAbsent` without DB writes under actor locks.
+/// `BF-1170-1A-02`: Activation asteroid seeding stages `BeltAsteroidInsertIfAbsent` without DB writes inside actor setup.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bf_1170_seed_asteroid_enqueues_post_unlock_without_db_write() {
     use crate::system_actor::{AsteroidState, SystemActorState, SystemContentProvider, SystemContentSeedContext, SystemWakeReason};
     let (ctx, sys_id, ast_a, ast_b) = (test_ctx(), 30_000_144_u32, 778_205_001_i64, 778_205_002_i64);
     let make_ast = |asteroid_id| AsteroidState { asteroid_id, belt_id: 40_000_001, type_id: 1230, initial_units: 250, remaining_units: 250, unit_volume: 0.1, depleted: false, respawn_at_tick: None };
-    let (bp_lock, st_lock) = (
-        eve_db::lock_rank::RankedRwLock::<eve_destiny::Ballpark, { eve_db::lock_rank::RANK_BALLPARK }>::new(eve_destiny::Ballpark::new(sys_id)),
-        eve_db::lock_rank::RankedRwLock::<SystemActorState, { eve_db::lock_rank::RANK_ACTOR_STATE }>::new(SystemActorState::default()),
-    );
+    let (mut bp, mut st) = (eve_destiny::Ballpark::new(sys_id), SystemActorState::default());
     let mut seed_ops = PostUnlockOps::default();
     {
-        let (mut bp, mut st) = (bp_lock.write().unwrap(), st_lock.write().unwrap());
         let mut seed_ctx = SystemContentSeedContext {
             solar_system_id: sys_id, wake_reason: &SystemWakeReason::LegacyGetOrSpawn, registry: &ctx.systems, ballpark: &mut bp, actor_state: &mut st, sde: Some(&ctx.sde),
             db: Some(&ctx.db), db_read_safe: true, belt_respawn_interval_secs: 3600, downtime_utc_secs_of_day: 39_600, mechanic_rng: &ctx.mechanic_rng,
@@ -875,7 +871,7 @@ async fn bf_1170_r10_01_dispatch_write_barrier_protects_deactivate_overload_stan
 }
 
 /// `#1170` Track 1D: rack heat, overheat damage/burnout, mobile deployables, and observatory
-/// decloaks + `DeactivationHook` emit zero DB writes under `RANK_BALLPARK` / `RANK_ACTOR_STATE`.
+/// decloaks + `DeactivationHook` emit zero DB writes during actor command execution.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn track_1d_zero_db_writes_under_actor_locks_tactical_and_deployables() {
     use crate::services::mobile_deployables::{
@@ -910,7 +906,7 @@ async fn track_1d_zero_db_writes_under_actor_locks_tactical_and_deployables() {
         let dl = Arc::clone(&deact_under_actor_lock);
         let hook: crate::system_actor::ModuleDeactivationHook = Arc::new(move |_sys, _cid, _cyc| {
             let ranks = eve_db::lock_rank::held_lock_ranks();
-            if ranks.iter().any(|&r| r == eve_db::lock_rank::RANK_BALLPARK || r == eve_db::lock_rank::RANK_ACTOR_STATE) {
+            if !ranks.is_empty() {
                 dl.store(true, Ordering::SeqCst);
             }
             dc.fetch_add(1, Ordering::SeqCst);
@@ -937,7 +933,7 @@ async fn track_1d_zero_db_writes_under_actor_locks_tactical_and_deployables() {
     cloak_cs.is_cloaked = true;
     sys.spawn_ball_with_combat(make_ball(cloak_ship, 606, DVec3::new(2_500.0, 0.0, 0.0)), cloak_cs).await.unwrap();
 
-    // Hold `db.writer` AND acquire BOTH `RANK_BALLPARK` and `RANK_ACTOR_STATE`: zero DB panic or block!
+    // Hold `db.writer` during actor-context execution: zero DB panic or block!
     let held = hold_db_writer(&ctx.db);
     let (sde_c, db_c, rng_c) = (Arc::clone(&ctx.sde), Arc::clone(&ctx.db), Arc::clone(&ctx.mechanic_rng));
     let (ops, burned_out) = sys
@@ -995,7 +991,7 @@ async fn track_1d_zero_db_writes_under_actor_locks_tactical_and_deployables() {
 }
 
 /// `#1170` Track 1D: Abyssal pylons/clouds, room NPC gate clear, Bosonic tick, Proving Grounds arena,
-/// and Insurgency FOB damage emit zero DB writes under `RANK_BALLPARK` / `RANK_ACTOR_STATE`.
+/// and Insurgency FOB damage emit zero DB writes during actor execution.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn track_1d_zero_db_writes_under_actor_locks_abyssal_bosonic_arena_insurgency() {
     use crate::services::doomsday_aoe_ops::step_bosonic_doomsday_in_ballpark_collecting;

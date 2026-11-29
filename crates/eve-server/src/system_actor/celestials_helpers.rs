@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use super::{BallparkHandle, SystemHandle};
+use super::SystemHandle;
 use crate::system_actor::post_unlock;
 use eve_db::lock_rank::{held_lock_ranks, RankedRwLock, RANK_LEAF};
 use eve_destiny::{BallId, Ballpark};
@@ -43,7 +43,7 @@ pub(crate) fn send_tick_broadcast_sequenced(
 
 #[derive(Clone)]
 struct DbBallparkEntry {
-    ballpark: std::sync::Weak<BallparkHandle>,
+    ref_token: std::sync::Weak<()>,
     cmd_tx: tokio::sync::mpsc::WeakSender<crate::system_actor::SystemCommand>,
     handle: Option<std::sync::Weak<SystemHandle>>,
 }
@@ -67,12 +67,12 @@ fn insert_db_system_ballpark(
     let reg = db_ballpark_registry(db);
     let mut g = reg.0.lock().unwrap_or_else(|e| e.into_inner());
     if g.len() > 256 {
-        g.retain(|_, entry| entry.ballpark.strong_count() > 0);
+        g.retain(|_, entry| entry.ref_token.strong_count() > 0);
     }
     g.insert(
         solar_system_id,
         DbBallparkEntry {
-            ballpark: Arc::downgrade(&handle.ballpark),
+            ref_token: Arc::downgrade(&handle.handle_ref_token),
             cmd_tx: handle.cmd_tx.downgrade(),
             handle: weak_handle,
         },
@@ -108,9 +108,9 @@ pub(crate) fn clear_db_system_ballpark_if_matching(
         return;
     };
     let mut g = reg.0.lock().unwrap_or_else(|e| e.into_inner());
-    let target = Arc::downgrade(&handle.ballpark);
+    let target = Arc::downgrade(&handle.handle_ref_token);
     if g.get(&solar_system_id)
-        .is_some_and(|entry| std::sync::Weak::ptr_eq(&entry.ballpark, &target))
+        .is_some_and(|entry| std::sync::Weak::ptr_eq(&entry.ref_token, &target))
     {
         g.remove(&solar_system_id);
     }
@@ -120,12 +120,12 @@ pub(crate) fn clear_db_system_ballpark_if_matching(
 pub(crate) fn db_ballpark_entry_for_test(
     db: &Arc<eve_db::WorldRepository>,
     solar_system_id: SolarSystemId,
-) -> Option<std::sync::Weak<BallparkHandle>> {
+) -> Option<std::sync::Weak<()>> {
     let reg = db
         .get_transient_runtime_slot::<DbBallparkRegistry>(DB_BALLPARK_REGISTRY_SLOT)
         .flatten()?;
     let g = reg.0.lock().unwrap_or_else(|e| e.into_inner());
-    g.get(&solar_system_id).map(|entry| entry.ballpark.clone())
+    g.get(&solar_system_id).map(|entry| entry.ref_token.clone())
 }
 
 fn leaf_write_value<T>(lock: &RankedRwLock<T, RANK_LEAF>, leaf_held: bool, value: T) {

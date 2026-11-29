@@ -20,14 +20,14 @@ use super::module_cooldowns::{
     flush_cold_transitions_under_gate, CooldownGatePhase, CooldownPersistGate,
 };
 use super::{
-    machonet_wallclock_ms, BallId, BallparkHandle, DVec3, PendingDestroyedOutbox,
-    SystemActorState, SystemCommand, SystemHandle, SystemRegistry, SystemView, RANK_ACTOR_STATE,
+    machonet_wallclock_ms, BallId, Ballpark, DVec3, PendingDestroyedOutbox,
+    SystemActorState, SystemCommand, SystemHandle, SystemRegistry, SystemView,
 };
 #[cfg(test)]
 use super::RankedMutex;
 use eve_db::lock_rank::{
-    held_lock_ranks, RankedRwLock, RankedRwLockReadGuard, RankedRwLockWriteGuard, RANK_BALLPARK,
-    RANK_LEAF, RANK_SERVICE_STATE, RANK_SYSTEM_REGISTRY,
+    held_lock_ranks, RankedRwLock, RankedRwLockReadGuard, RankedRwLockWriteGuard, RANK_LEAF,
+    RANK_SERVICE_STATE, RANK_SYSTEM_REGISTRY,
 };
 use eve_sde::SolarSystemId;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -64,9 +64,8 @@ pub(crate) struct PreparedSystemActivation {
     pub(in crate::system_actor) tidi_factor_bits: Arc<std::sync::atomic::AtomicU64>,
     pub(in crate::system_actor) view_tx: Arc<tokio::sync::watch::Sender<Arc<SystemView>>>,
     pub(in crate::system_actor) view_rx: tokio::sync::watch::Receiver<Arc<SystemView>>,
-    pub(in crate::system_actor) ballpark_shared: Arc<BallparkHandle>,
-    pub(in crate::system_actor) actor_state_shared:
-        Arc<RankedRwLock<SystemActorState, RANK_ACTOR_STATE>>,
+    pub(in crate::system_actor) ballpark: Ballpark,
+    pub(in crate::system_actor) actor_state: SystemActorState,
     pub(in crate::system_actor) fighters_needs_sqlite_hydration: bool,
     pub(in crate::system_actor) fighters_dirty_stamp: Arc<std::sync::atomic::AtomicU64>,
     pub(in crate::system_actor) initial_post_unlock_ops: super::post_unlock::PostUnlockOps,
@@ -164,7 +163,7 @@ enum GateResolution {
 /// Gate coordinating concurrent callers while a single-flight `Loading` or `Stopping`
 /// transition finishes outside the registry lock (`#1542`).
 ///
-/// Stores only coordination state (never a [`SystemHandle`]) so `BallparkHandle` strong
+/// Stores only coordination state (never a [`SystemHandle`]) so `SystemHandle::handle_ref_token` strong
 /// refcounts are unaffected and stale handles can never be handed off after a concurrent stop (`R3-01`).
 pub(crate) struct LifecycleGate {
     kind: GateKind,
@@ -1298,7 +1297,7 @@ impl SystemRegistry {
     ) -> bool {
         if !h.is_hibernated()
             || h.pending_destroyed_balls.is_non_empty()
-            || Arc::strong_count(&h.ballpark) > max_strong
+            || h.strong_handle_count() > max_strong
         {
             return false;
         }
@@ -1313,7 +1312,7 @@ impl SystemRegistry {
     }
 
     fn is_handle_hibernated_safe(&self, handle: &SystemHandle) -> bool {
-        if held_lock_ranks().iter().any(|&r| r >= RANK_BALLPARK) {
+        if held_lock_ranks().iter().any(|&r| r >= RANK_LEAF) {
             handle.event_tx.receiver_count() == 0
                 && handle.dynamic_ball_count.load(Ordering::Relaxed) == 0
                 && handle.hibernated.load(Ordering::Relaxed)
@@ -1925,7 +1924,7 @@ impl SystemRegistry {
             guard.get(&solar_system_id),
             Some(SystemLifecycleSlot::Live { generation, handle: slot_handle })
                 if *generation == candidate_gen
-                    && Arc::ptr_eq(&slot_handle.ballpark, &candidate_handle.ballpark)
+                    && Arc::ptr_eq(&slot_handle.handle_ref_token, &candidate_handle.handle_ref_token)
                     && Self::can_evict_handle(slot_handle, now_unix, min_idle_secs, min_idle_ticks, 3)
         );
         if !matches_candidate {

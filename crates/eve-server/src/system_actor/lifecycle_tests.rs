@@ -44,12 +44,8 @@ fn dummy_system_handle(solar_system_id: SolarSystemId) -> SystemHandle {
         committed_warp_balls,
         warp_stopped_at: Arc::new(RankedRwLock::new(HashMap::new())),
         active_module_ships: Arc::new(RankedRwLock::new(HashSet::new())),
-        ballpark: Arc::new(BallparkHandle::new(
-            Ballpark::new(solar_system_id),
-            Arc::clone(&view_tx),
-            Arc::clone(&tidi_factor_bits),
-        )),
-        actor_state: Arc::new(RankedRwLock::new(SystemActorState::default())),
+        handle_ref_token: Arc::new(()),
+        drone_hydration: Default::default(),
         view_tx,
         view_rx,
         last_auto_stepped_unix: Arc::new(AtomicU64::new(0)),
@@ -731,13 +727,13 @@ async fn r1_01_eviction_race_vs_rewake_prevents_orphaned_or_evicted_live_handle(
     assert!(evicted.is_empty(), "eviction must abort when handle refcount rose above 3");
     assert_eq!(reg.current_system_generation(JITA_SYSTEM_ID), Some(1));
     assert!(Arc::ptr_eq(
-        &reg.get_handle(JITA_SYSTEM_ID).unwrap().ballpark,
-        &rewake_h1.ballpark
+        &reg.get_handle(JITA_SYSTEM_ID).unwrap().handle_ref_token,
+        &rewake_h1.handle_ref_token
     ));
 
     // Part B: re-wake arrives after eviction transitioned Live -> Stopping -> waits for Stopping -> Cold, then wakes gen 2.
     reg.set_before_evict_commit_hook_for_test(None);
-    let old_bp_weak = Arc::downgrade(&rewake_h1.ballpark);
+    let old_bp_weak = Arc::downgrade(&rewake_h1.handle_ref_token);
     drop(rewake_h1);
 
     let stop_gate = TestGate::new();
@@ -859,9 +855,9 @@ async fn r1_02_loading_to_live_window_never_exposes_cold_or_unregistered_live() 
     stop_polling.store(true, std::sync::atomic::Ordering::Release);
     observer.await.unwrap();
 
-    assert!(Arc::ptr_eq(&h1.ballpark, &h2.ballpark));
+    assert!(Arc::ptr_eq(&h1.handle_ref_token, &h2.handle_ref_token));
     let db_bp = super::celestials::db_ballpark_entry_for_test(&db, JITA_SYSTEM_ID).unwrap();
-    assert!(Arc::ptr_eq(&db_bp.upgrade().unwrap(), &h1.ballpark));
+    assert!(Arc::ptr_eq(&db_bp.upgrade().unwrap(), &h1.handle_ref_token));
 
     drop((h1, h2));
     assert!(reg.stop_system(JITA_SYSTEM_ID).await);
@@ -920,9 +916,9 @@ async fn r1_03_no_gate_wait_while_holding_db_registry_or_ballpark_locks() {
         );
     }
 
-    // 2. Holding RANK_BALLPARK must immediately reject gate wait.
+    // 2. Holding RANK_LEAF must immediately reject gate wait.
     {
-        let _bp_guard = other_handle.ballpark.read().expect("ballpark read lock");
+        let _bp_guard = other_handle.ball_positions.read().expect("ball_positions read lock");
         let err = reg
             .wake_for_session_arrival(JITA_SYSTEM_ID, SessionArrivalWakeReason::Jump)
             .err();
@@ -1149,7 +1145,7 @@ async fn r3_01_already_live_handoff_does_not_drop_concurrent_stop() {
     let h1 = reg
         .wake_for_session_arrival(JITA_SYSTEM_ID, SessionArrivalWakeReason::LoginInSpace)
         .expect("gen 1");
-    let h1_bp = Arc::clone(&h1.ballpark);
+    let h1_bp = Arc::clone(&h1.handle_ref_token);
 
     let stop_gate = TestGate::new();
     let stop_gate_hook = Arc::clone(&stop_gate);
@@ -1184,7 +1180,7 @@ async fn r3_01_already_live_handoff_does_not_drop_concurrent_stop() {
         .await
         .unwrap()
         .expect("wake resumes after Stopping -> Cold");
-    assert!(!Arc::ptr_eq(&h2.ballpark, &h1_bp));
+    assert!(!Arc::ptr_eq(&h2.handle_ref_token, &h1_bp));
     assert_eq!(reg.current_system_generation(JITA_SYSTEM_ID), Some(2));
     drop((h1, h2));
     assert!(reg.stop_system(JITA_SYSTEM_ID).await);
@@ -1247,8 +1243,8 @@ async fn generation_race_stop_and_rewake_discards_stale_completion_cleanly() {
     assert_eq!(reg.discarded_stale_completions_for_test(), 1);
     assert_eq!(reg.current_system_generation(JITA_SYSTEM_ID), Some(2));
     assert!(Arc::ptr_eq(
-        &reg.get_handle(JITA_SYSTEM_ID).unwrap().ballpark,
-        &h2.ballpark
+        &reg.get_handle(JITA_SYSTEM_ID).unwrap().handle_ref_token,
+        &h2.handle_ref_token
     ));
     assert_eq!(
         reg.last_wake_reason_with_generation(JITA_SYSTEM_ID),
@@ -1258,7 +1254,7 @@ async fn generation_race_stop_and_rewake_discards_stale_completion_cleanly() {
         ))
     );
     let db_bp = super::celestials::db_ballpark_entry_for_test(&db, JITA_SYSTEM_ID).unwrap();
-    assert!(Arc::ptr_eq(&db_bp.upgrade().unwrap(), &h2.ballpark));
+    assert!(Arc::ptr_eq(&db_bp.upgrade().unwrap(), &h2.handle_ref_token));
 
     drop(h2);
     assert!(reg.stop_system(JITA_SYSTEM_ID).await);
@@ -1275,12 +1271,12 @@ async fn bf01_real_publish_contention_and_higher_rank_lock_fail_closed_without_w
         .expect("other system wakes");
 
     // Part A: Calling wake on a Cold system while holding >= RANK_SYSTEM_REGISTRY
-    // (RANK_BALLPARK=20, RANK_WORLD_INNER=40, RANK_LEAF=60) fails closed with
+    // (RANK_WORLD_INNER=40, RANK_LEAF=100) fails closed with
     // WaitRejectedWhileHoldingLocks even under simultaneous systems.read() contention,
     // without panicking on telemetry/cluster_nodes locks and without wedging the slot.
     {
         let _sys_read = reg.systems.read().expect("registry read guard");
-        let _bp_read = other_handle.ballpark.read().expect("ballpark read guard");
+        let _bp_read = other_handle.ball_positions.read().expect("ball_positions read guard");
         assert_eq!(
             reg.wake_for_session_arrival(JITA_SYSTEM_ID, SessionArrivalWakeReason::Jump)
                 .err(),
@@ -1476,7 +1472,7 @@ fn bf02_tokio_spawn_worker_reuse_on_single_worker_during_stopping() {
             .await
             .unwrap()
             .expect("sync block_in_place wake during eviction succeeds");
-        assert!(Arc::ptr_eq(&h2_a.ballpark, &h2_b.ballpark));
+        assert!(Arc::ptr_eq(&h2_a.handle_ref_token, &h2_b.handle_ref_token));
         assert_eq!(reg.current_system_generation(JITA_SYSTEM_ID), Some(2));
         drop((h2_a, h2_b));
     });
@@ -1542,7 +1538,7 @@ fn bf02_tokio_spawn_worker_reuse_on_single_worker_during_stopping() {
             .await
             .unwrap()
             .expect("sync wake during stop succeeds");
-        assert!(Arc::ptr_eq(&h4_a.ballpark, &h4_b.ballpark));
+        assert!(Arc::ptr_eq(&h4_a.handle_ref_token, &h4_b.handle_ref_token));
         assert_eq!(reg.current_system_generation(JITA_SYSTEM_ID), Some(4));
         drop((h4_a, h4_b));
         assert!(reg.stop_system(JITA_SYSTEM_ID).await);
@@ -1650,9 +1646,9 @@ async fn shared_world_repository_multi_registry_and_pointer_clear_isolation() {
     assert_eq!(reg2.current_system_generation(JITA_SYSTEM_ID), Some(4));
 
     let db_other = super::celestials::db_ballpark_entry_for_test(&db, OTHER_SYS_ID).unwrap();
-    assert!(Arc::ptr_eq(&db_other.upgrade().unwrap(), &h2_other.ballpark));
+    assert!(Arc::ptr_eq(&db_other.upgrade().unwrap(), &h2_other.handle_ref_token));
     let db_jita = super::celestials::db_ballpark_entry_for_test(&db, JITA_SYSTEM_ID).unwrap();
-    assert!(Arc::ptr_eq(&db_jita.upgrade().unwrap(), &h2_jita.ballpark));
+    assert!(Arc::ptr_eq(&db_jita.upgrade().unwrap(), &h2_jita.handle_ref_token));
 
     // Stopping reg1's older handle must NOT clear reg2's newer DB ballpark pointer.
     drop(h_other);
@@ -1661,7 +1657,7 @@ async fn shared_world_repository_multi_registry_and_pointer_clear_isolation() {
         super::celestials::db_ballpark_entry_for_test(&db, OTHER_SYS_ID).unwrap();
     assert!(Arc::ptr_eq(
         &db_other_after_reg1.upgrade().unwrap(),
-        &h2_other.ballpark
+        &h2_other.handle_ref_token
     ));
 
     // Stopping reg2's matching handles clears both entries cleanly.
@@ -1724,7 +1720,7 @@ async fn p2_cancelled_stop_completes_and_closed_handle_generation_and_drop_order
         drain_rxs.push(rx);
     }
 
-    let h1_weak = Arc::downgrade(&h1.ballpark);
+    let h1_weak = Arc::downgrade(&h1.handle_ref_token);
     let h1_cmd_tx = h1.cmd_tx.clone();
     drop(h1);
 
@@ -1760,7 +1756,7 @@ async fn p2_cancelled_stop_completes_and_closed_handle_generation_and_drop_order
     assert!(h1_cmd_tx.is_closed());
     assert!(
         h1_weak.upgrade().is_none(),
-        "actor BallparkHandle Arc must be fully dropped when spawned stop settles"
+        "actor handle_ref_token Arc must be fully dropped when spawned stop settles"
     );
     assert!(super::celestials::db_ballpark_entry_for_test(&db, JITA_SYSTEM_ID).is_none());
     assert!(!reg.stop_system(JITA_SYSTEM_ID).await);
@@ -1786,7 +1782,7 @@ async fn p2_cancelled_stop_completes_and_closed_handle_generation_and_drop_order
         .await
         .unwrap();
 
-    let h2_weak = Arc::downgrade(&h2.ballpark);
+    let h2_weak = Arc::downgrade(&h2.handle_ref_token);
     let h2_cmd_tx = h2.cmd_tx.clone();
     drop(h2);
     tokio::select! {
@@ -1814,7 +1810,7 @@ async fn p2_cancelled_stop_completes_and_closed_handle_generation_and_drop_order
     assert!(h2_cmd_tx.is_closed());
     assert!(
         h2_weak.upgrade().is_none(),
-        "actor BallparkHandle Arc must be fully dropped before Stopping settles to Cold"
+        "actor handle_ref_token Arc must be fully dropped before Stopping settles to Cold"
     );
     assert_eq!(reg.current_system_generation(JITA_SYSTEM_ID), Some(4));
     assert!(!reg
@@ -1885,7 +1881,7 @@ async fn bf01_write_lock_cold_and_stopping_races_wait_cleanly() {
         .await
         .unwrap()
         .expect("write-lock racer over Loading Pending waits cleanly");
-    assert!(Arc::ptr_eq(&h1.ballpark, &h2.ballpark));
+    assert!(Arc::ptr_eq(&h1.handle_ref_token, &h2.handle_ref_token));
     assert_eq!(reg.current_system_generation(JITA_SYSTEM_ID), Some(1));
     reg.set_before_publish_hook_for_test(None);
     drop((h1, h2));
@@ -2111,7 +2107,7 @@ async fn bf03_full_mailbox_unregistered_handle_shutdown() {
         drain_rxs.push(rx);
     }
 
-    let h2_weak = Arc::downgrade(&h2.ballpark);
+    let h2_weak = Arc::downgrade(&h2.handle_ref_token);
     let h2_cmd_tx = h2.cmd_tx.clone();
     reg.replace_live_handle_for_test(JITA_SYSTEM_ID, dummy_system_handle(JITA_SYSTEM_ID));
     reg.shutdown_unregistered_handle(h2);
@@ -2148,10 +2144,10 @@ fn bf04_non_tokio_runtime_helpers_return_none_while_holding_locks() {
     });
     assert!(db_res.is_ok());
 
-    // Holding `RANK_BALLPARK` on a non-Tokio thread returns None cleanly.
-    let bp_lock: RankedRwLock<(), { eve_db::lock_rank::RANK_BALLPARK }> = RankedRwLock::new(());
+    // Holding `RANK_LEAF` on a non-Tokio thread returns None cleanly.
+    let leaf_lock: RankedRwLock<(), { eve_db::lock_rank::RANK_LEAF }> = RankedRwLock::new(());
     {
-        let _bp_guard = bp_lock.read().unwrap();
+        let _leaf_guard = leaf_lock.read().unwrap();
         assert!(matches!(
             reg.try_wake_if_runtime(JITA_SYSTEM_ID, SystemWakeReason::LegacyGetOrSpawn),
             Ok(None)
@@ -2169,7 +2165,7 @@ fn bf04_non_tokio_runtime_helpers_return_none_while_holding_locks() {
         assert!(reg.get_or_spawn_if_runtime(JITA_SYSTEM_ID).is_none());
     }
 
-    // Already-Live system remains accessible on a non-Tokio thread even while holding DB/ballpark locks.
+    // Already-Live system remains accessible on a non-Tokio thread even while holding DB/leaf locks.
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -2180,11 +2176,11 @@ fn bf04_non_tokio_runtime_helpers_return_none_while_holding_locks() {
             .expect("wake live handle")
     });
     {
-        let _bp_guard = live_handle.ballpark.read().unwrap();
+        let _bp_guard = live_handle.ball_positions.read().unwrap();
         let got = reg
             .get_or_spawn_if_runtime(JITA_SYSTEM_ID)
             .expect("live handle returned cleanly off-runtime");
-        assert!(Arc::ptr_eq(&got.ballpark, &live_handle.ballpark));
+        assert!(Arc::ptr_eq(&got.handle_ref_token, &live_handle.handle_ref_token));
         assert!(matches!(
             reg.try_wake_if_runtime(JITA_SYSTEM_ID, SystemWakeReason::LegacyGetOrSpawn),
             Ok(Some(_))

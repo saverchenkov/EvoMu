@@ -1123,8 +1123,6 @@ async fn system_view_updates_across_commands_steps_sync_mutators_and_lock_free_u
             .load(std::sync::atomic::Ordering::SeqCst),
         1
     );
-    assert!(!handle.ballpark.is_poisoned());
-    assert!(!handle.actor_state.is_poisoned());
     let view_after_panic = handle.view();
     assert_eq!(view_after_panic.current_tick, 3);
     assert!(view_after_panic.contains_ball(ship_a));
@@ -1716,13 +1714,14 @@ async fn r4_try_emit_destiny_remove_cycle_and_db_ball_eviction_preserve_sync_and
             SlimItemMeta { char_id: Some(90_000_100 + bid), is_cloaked: gate, ..Default::default() },
         ).await.unwrap();
     }
-    // 1. F1486-R4-01: same-thread destiny emission with `actor_state`, `ballpark`, and `RANK_LEAF`
-    //    locks held never invokes blocking `cmd_sender()`, confirmed `try_emit_destiny_event` never
-    //    fabricates `true`, and `enqueue_destiny_event` delivers non-blockingly.
+    // 1. F1486-R4-01: same-thread destiny emission with `RANK_SYSTEM_REGISTRY`, `RANK_CRIMEWATCH`,
+    //    and `RANK_LEAF` locks held never invokes blocking `cmd_sender()`, confirmed
+    //    `try_emit_destiny_event` never fabricates `true`, and `enqueue_destiny_event` delivers
+    //    non-blockingly.
     {
-        let st_lock: eve_db::lock_rank::RankedRwLock<(), { eve_db::lock_rank::RANK_ACTOR_STATE }> =
+        let cw_lock: eve_db::lock_rank::RankedRwLock<(), { eve_db::lock_rank::RANK_CRIMEWATCH }> =
             eve_db::lock_rank::RankedRwLock::new(());
-        let _st = st_lock.write().unwrap();
+        let _cw = cw_lock.write().unwrap();
         assert!(!h.try_emit_destiny_event(s_emit, DestinyEvent::SetSpeedFraction { ball_id: s_emit, fraction: 0.5 }));
         assert!(h.enqueue_destiny_event(s_emit, DestinyEvent::SetSpeedFraction { ball_id: s_emit, fraction: 0.5 }));
     }
@@ -1735,9 +1734,9 @@ async fn r4_try_emit_destiny_remove_cycle_and_db_ball_eviction_preserve_sync_and
             < 1e-6
     );
     {
-        let bp_lock: eve_db::lock_rank::RankedRwLock<(), { eve_db::lock_rank::RANK_BALLPARK }> =
+        let reg_lock: eve_db::lock_rank::RankedRwLock<(), { eve_db::lock_rank::RANK_SYSTEM_REGISTRY }> =
             eve_db::lock_rank::RankedRwLock::new(());
-        let _bp = bp_lock.read().unwrap();
+        let _reg = reg_lock.read().unwrap();
         let leaf = eve_db::lock_rank::RankedMutex::<(), { eve_db::lock_rank::RANK_LEAF }>::new(());
         let _leaf = leaf.lock().unwrap();
         assert!(!h.try_emit_destiny_event(s_emit, DestinyEvent::Stop { ball_id: s_emit }));
@@ -1778,13 +1777,13 @@ async fn r4_try_emit_destiny_remove_cycle_and_db_ball_eviction_preserve_sync_and
     }
     try_remove_ball_for_db(&db, sys_id, s_db1);
     {
-        let bp_lock: eve_db::lock_rank::RankedRwLock<(), { eve_db::lock_rank::RANK_BALLPARK }> =
+        let reg_lock: eve_db::lock_rank::RankedRwLock<(), { eve_db::lock_rank::RANK_SYSTEM_REGISTRY }> =
             eve_db::lock_rank::RankedRwLock::new(());
-        let _bp_other = bp_lock.write().unwrap();
+        let _reg_other = reg_lock.write().unwrap();
         try_remove_ball_for_db(&db, sys_id, s_db2);
-        let st_lock: eve_db::lock_rank::RankedRwLock<(), { eve_db::lock_rank::RANK_ACTOR_STATE }> =
+        let cw_lock: eve_db::lock_rank::RankedRwLock<(), { eve_db::lock_rank::RANK_CRIMEWATCH }> =
             eve_db::lock_rank::RankedRwLock::new(());
-        let _st_other = st_lock.write().unwrap();
+        let _cw_other = cw_lock.write().unwrap();
         try_remove_ball_for_db(&db, sys_id, s_db3);
     }
     let _ = h.query_current_tick().await.unwrap();
@@ -2849,9 +2848,10 @@ async fn system_actor_command_panic_recovers_poison_and_keeps_all_read_paths_coh
         mod_res.is_err(),
         "caller of panicked command must receive explicit Err, got {mod_res:?}"
     );
-    assert_eq!(sys.command_panics.load(Ordering::SeqCst), 1);
-    assert!(!sys.ballpark.is_poisoned());
-    assert!(!sys.actor_state.is_poisoned());
+    assert_eq!(
+        sys.command_panics.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
 
     // Immediately after panic (before any further command), published SystemView & caches agree with actor.
     let view1 = sys.view();
@@ -3007,9 +3007,10 @@ async fn panic_before_defer_reply_recovers_locks_views_and_telemetry_before_unbl
         })
         .await;
     assert!(mod_res.is_err(), "panicked ModifyCombatState must return Err");
-    assert_eq!(sys.command_panics.load(Ordering::SeqCst), 1);
-    assert!(!sys.ballpark.is_poisoned());
-    assert!(!sys.actor_state.is_poisoned());
+    assert_eq!(
+        sys.command_panics.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
     let view1 = sys.view();
     let cs1 = view1
         .combat_state(ship_id)
@@ -3038,8 +3039,6 @@ async fn panic_before_defer_reply_recovers_locks_views_and_telemetry_before_unbl
         .expect("send TestAccess");
     assert!(ta_rx.await.is_err(), "panicked TestAccess must drop reply with Err");
     assert_eq!(sys.command_panics.load(Ordering::SeqCst), 2);
-    assert!(!sys.ballpark.is_poisoned());
-    assert!(!sys.actor_state.is_poisoned());
     let view2 = sys.view();
     let cs2 = view2
         .combat_state(ship_id)
@@ -3063,8 +3062,6 @@ async fn panic_before_defer_reply_recovers_locks_views_and_telemetry_before_unbl
         "StepManual under panic_after_command_guards_for_test must return Err"
     );
     assert_eq!(sys.command_panics.load(Ordering::SeqCst), 3);
-    assert!(!sys.ballpark.is_poisoned());
-    assert!(!sys.actor_state.is_poisoned());
     assert_eq!(sys.get_ball_position_sync(ship_id), Some(panicking_pos));
 
     // 3b. `StepManual` panic before guards (`panic_next_command_for_test`).
@@ -3076,8 +3073,6 @@ async fn panic_before_defer_reply_recovers_locks_views_and_telemetry_before_unbl
         "StepManual under panic_next_command_for_test must return Err"
     );
     assert_eq!(sys.command_panics.load(Ordering::SeqCst), 4);
-    assert!(!sys.ballpark.is_poisoned());
-    assert!(!sys.actor_state.is_poisoned());
     assert_eq!(sys.view().ball_position(ship_id), Some(panicking_pos));
 
     // Actor keeps processing subsequent commands cleanly after pre-defer_reply panics.
@@ -3086,7 +3081,7 @@ async fn panic_before_defer_reply_recovers_locks_views_and_telemetry_before_unbl
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn poisoned_ballpark_and_actor_state_do_not_degrade_tidi_or_view_publication() {
+async fn actor_panic_and_busy_actor_do_not_degrade_tidi_or_view_publication() {
     let reg = SystemRegistry::new();
     let sys = reg.get_or_spawn(30_000_142);
     let ship_id: BallId = 840_000_101;
@@ -3110,46 +3105,50 @@ async fn poisoned_ballpark_and_actor_state_do_not_degrade_tidi_or_view_publicati
     .await
     .expect("add module cycle");
 
-    // Deliberately poison both locks externally so `is_poisoned() == true` directly exercises
-    // `BallparkWriteGuard::drop` (`celestials.rs`), while `set_tidi_factor_raw` updates the view lock-free.
-    let sys_poison = sys.clone();
-    let _ = std::thread::spawn(move || {
-        let mut bp = sys_poison.ballpark.write().unwrap();
-        bp.set_ball_position(ship_id, DVec3::new(7_777.0, 0.0, 0.0));
-        panic!("external ballpark poison");
-    })
-    .join();
-    let sys_poison_st = sys.clone();
-    let _ = std::thread::spawn(move || {
-        let mut st = sys_poison_st.actor_state.write().unwrap();
-        st.sim_elapsed_secs = 42.0;
-        panic!("external actor_state poison");
-    })
-    .join();
-    assert!(sys.ballpark.is_poisoned());
-    assert!(sys.actor_state.is_poisoned());
+    // Deliberately panic inside `SystemCommand::TestAccess` after mutating both `Ballpark` and
+    // `SystemActorState` so `#1173` panic recovery refreshes `SystemView` + atomic caches directly
+    // on by-value actor state without poisoning or halting the actor.
+    let (ta_tx, ta_rx) = tokio::sync::oneshot::channel();
+    sys.cmd_tx
+        .send(SystemCommand::TestAccess {
+            op: TestAccessOp::new(move |bp, st| {
+                bp.set_ball_position(ship_id, DVec3::new(7_777.0, 0.0, 0.0));
+                st.sim_elapsed_secs = 42.0;
+                panic!("simulated actor command panic");
+            }),
+            mutated: true,
+            reply: ta_tx,
+        })
+        .await
+        .expect("send panicking TestAccess");
+    assert!(ta_rx.await.is_err());
+    assert_eq!(
+        sys.command_panics.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
 
-    // `set_tidi_factor_raw` updates `view().tidi_factor` lock-free without acquiring poisoned
-    // `ballpark` or `actor_state`, preserving the last published position and active modules.
+    // `set_tidi_factor_raw` updates `view().tidi_factor` lock-free while preserving the recovered
+    // position, `sim_elapsed_secs`, and active modules.
     let _ = sys.set_tidi_factor_raw(0.25);
     let view_tidi = sys.view();
     assert!((view_tidi.tidi_factor - 0.25).abs() < 1e-12);
     assert_eq!(
         view_tidi.ball_position(ship_id),
-        Some(DVec3::new(4_000.0, 0.0, 0.0))
+        Some(DVec3::new(7_777.0, 0.0, 0.0))
     );
     assert!(view_tidi.has_active_module(ship_id));
-    assert!((view_tidi.sim_elapsed_secs - 0.0).abs() < 1e-12);
+    assert!((view_tidi.sim_elapsed_secs - 42.0).abs() < 1e-12);
 
-    // Even while another thread holds `sys.ballpark.write()`, `set_tidi_factor_raw` updates
-    // `view().tidi_factor` immediately without locking `ballpark` or `actor_state`.
+    // Even while the actor loop is blocked inside a `TestAccess` call, `set_tidi_factor_raw`
+    // updates `view().tidi_factor` immediately without waiting on the actor mailbox.
     let (held_tx, held_rx) = std::sync::mpsc::channel();
     let (rel_tx, rel_rx) = std::sync::mpsc::channel();
     let sys_hold = sys.clone();
     let holder = std::thread::spawn(move || {
-        let _bp = sys_hold.ballpark.write().unwrap_or_else(|e| e.into_inner());
-        held_tx.send(()).unwrap();
-        rel_rx.recv().unwrap();
+        sys_hold.test_with_actor_state(move |_| {
+            held_tx.send(()).unwrap();
+            rel_rx.recv().unwrap();
+        });
     });
     held_rx.recv().unwrap();
     let _ = sys.set_tidi_factor_raw(0.5);
@@ -3159,11 +3158,11 @@ async fn poisoned_ballpark_and_actor_state_do_not_degrade_tidi_or_view_publicati
     rel_tx.send(()).unwrap();
     holder.join().unwrap();
 
-    // Clean `BallparkWriteGuard` drop (`celestials.rs:205`) must likewise recover poisoned `actor_state`.
-    {
-        let mut bp = sys.ballpark.write().unwrap_or_else(|e| e.into_inner());
+    // Subsequent clean actor mutation republishes `SystemView` preserving `sim_elapsed_secs` and `tidi_factor`.
+    sys.test_with_ballpark_mut_async(move |bp| {
         bp.set_ball_position(ship_id, DVec3::new(8_888.0, 0.0, 0.0));
-    }
+    })
+    .await;
     let view_drop = sys.view();
     assert_eq!(
         view_drop.ball_position(ship_id),
@@ -3190,10 +3189,10 @@ async fn set_tidi_factor_raw_updates_view_without_locking() {
     let (rel_tx, rel_rx) = std::sync::mpsc::channel();
     let sys_hold = sys.clone();
     let holder = std::thread::spawn(move || {
-        let _bp = sys_hold.ballpark.write().unwrap();
-        let _st = sys_hold.actor_state.write().unwrap();
-        held_tx.send(()).unwrap();
-        rel_rx.recv().unwrap();
+        sys_hold.test_with_actor_state(move |_| {
+            held_tx.send(()).unwrap();
+            rel_rx.recv().unwrap();
+        });
     });
     held_rx.recv().unwrap();
 
