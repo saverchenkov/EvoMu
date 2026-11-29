@@ -672,8 +672,12 @@ async fn test_homefront_drifter_hives_and_triglavian_sites_live() {
 
     let (mut hf1, hf1_mods) = gm_pilot_fitted_in_space(&ctx, 72_040, 92_100_040, 28_659 /* Paladin */, JITA_SYS, &gun_skill, &gun_mod).await;
     let (mut hf2, _) = gm_pilot_fitted_in_space(&ctx, 72_041, 92_100_041, 626, JITA_SYS, &[(3386, 5)], &[(483, HIGH_SLOT_0, None)]).await;
-    let fid = ok(&ctx, &mut hf1.sess, "fleetObjectHandler", "CreateFleet", &[]).await.as_i64().unwrap();
-    assert_eq!(hf1.sess.fleet_id, Some(fid));
+    let create_rep = ok(&ctx, &mut hf1.sess, "fleetObjectHandler", "CreateFleet", &[]).await;
+    let create_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&create_rep)
+        .expect("CreateFleet bound/id rep");
+    assert!(create_bid > 0);
+    let fid = hf1.sess.fleet_id.expect("CreateFleet sets session.fleet_id");
+    assert!(fid > 0);
     let inv_rep = ok(&ctx, &mut hf1.sess, "fleetObjectHandler", "Invite", &[int(hf2.char_id)]).await;
     assert!(matches!(inv_rep, PyRep::KeyVal(_) | PyRep::Dict(_) | PyRep::Bool(true) | PyRep::None), "Invite reply: {inv_rep:?}");
     let acc_rep = ok(&ctx, &mut hf2.sess, "fleetObjectHandler", "AcceptInvite", &[int(fid)]).await;

@@ -51,8 +51,10 @@ async fn rpc(
 
 async fn form_fleet_with_two(ctx: &ServerContext, s1: &mut SessionState, s2: &mut SessionState, p2: i64) -> i64 {
     let init = rpc(ctx, s1, "fleetObjectHandler", "CreateFleet", &[]).await.expect("CreateFleet");
-    let fleet_id = init.as_i64().expect("fleetID");
-    s1.fleet_id = Some(fleet_id);
+    let create_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&init)
+        .expect("CreateFleet bound/id rep");
+    assert!(create_bid > 0);
+    let fleet_id = s1.fleet_id.expect("CreateFleet sets session.fleet_id");
     rpc(ctx, s1, "fleetObjectHandler", "Invite", &[PyRep::Integer(p2), PyRep::Integer(1), PyRep::Integer(1), PyRep::Integer(4)])
         .await
         .expect("Invite p2");

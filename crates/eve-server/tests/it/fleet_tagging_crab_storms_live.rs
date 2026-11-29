@@ -123,11 +123,11 @@ async fn test_live_fleet_target_tagging() {
     let mut wingman = common::gm_pilot_in_space(&ctx, 202, 93_100_002, VEXOR, HIGHSEC).await;
 
     // Form fleet
-    let fid = ok(&ctx, &mut boss.sess, "fleetObjectHandler", "CreateFleet", &[])
-        .await
-        .as_i64()
-        .expect("fleetID");
-    boss.sess.fleet_id = Some(fid);
+    let create_rep = ok(&ctx, &mut boss.sess, "fleetObjectHandler", "CreateFleet", &[]).await;
+    let create_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&create_rep)
+        .expect("CreateFleet bound/id rep");
+    assert!(create_bid > 0);
+    let fid = boss.sess.fleet_id.expect("CreateFleet sets session.fleet_id");
 
     ok(
         &ctx,

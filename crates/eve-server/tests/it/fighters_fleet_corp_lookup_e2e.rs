@@ -348,13 +348,16 @@ async fn test_shard5_fleet_handover_formations_tags_corp_lookup_and_standings() 
         undock_at(&ctx, &mut fc, HIGHSEC, DVec3::new(0.0, 0.0, 0.0)).await;
         undock_at(&ctx, &mut p2, HIGHSEC, DVec3::new(1_000.0, 0.0, 0.0)).await;
         undock_at(&ctx, &mut p3, HIGHSEC, DVec3::new(2_000.0, 0.0, 0.0)).await;
-        ctx.advance_secs(12);
-        for _ in 0..12 {
+        ctx.advance_secs(31);
+        for _ in 0..31 {
             let _ = ctx.systems.get_or_spawn(HIGHSEC).step_manual(1.0).await;
         }
 
-        let fid = rpc(&ctx, &mut fc, "fleetObjectHandler", "CreateFleet", &[]).await.unwrap().as_i64().unwrap();
-        fc.fleet_id = Some(fid);
+        let create_rep = rpc(&ctx, &mut fc, "fleetObjectHandler", "CreateFleet", &[]).await.unwrap();
+        let create_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&create_rep)
+            .expect("CreateFleet bound/id rep");
+        assert!(create_bid > 0);
+        let fid = fc.fleet_id.expect("CreateFleet sets session.fleet_id");
         saved_fleet_id = fid;
         rpc(&ctx, &mut fc, "fleetObjectHandler", "Invite", &[PyRep::Integer(PILOT_2)]).await.unwrap();
         rpc(&ctx, &mut p2, "fleetObjectHandler", "AcceptInvite", &[PyRep::Integer(fid)]).await.unwrap();

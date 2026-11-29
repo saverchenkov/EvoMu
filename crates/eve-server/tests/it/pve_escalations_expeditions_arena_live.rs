@@ -575,8 +575,11 @@ async fn test_live_proving_grounds_validation_queue_and_sphere_hazard() {
     jita_h.step_manual(32.0).await.unwrap();
 
     // Form Fleet A (p1 boss, p2 member) & test JoinPVPQueue restrictions.
-    let fleet_a = ok(&ctx, &mut p1, "fleetObjectHandler", "CreateFleet", &[]).await.as_i64().unwrap();
-    p1.sess.fleet_id = Some(fleet_a);
+    let fleet_a_rep = ok(&ctx, &mut p1, "fleetObjectHandler", "CreateFleet", &[]).await;
+    let fleet_a_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&fleet_a_rep)
+        .expect("CreateFleet bound/id rep");
+    assert!(fleet_a_bid > 0);
+    let fleet_a = p1.sess.fleet_id.expect("CreateFleet sets session.fleet_id");
     let fa_oid = bind_oid(&ctx, &mut p1, "fleetObjectHandler", PyRep::Integer(fleet_a)).await;
     ctx.dispatch_rpc(&mut p1.sess, "fleetObjectHandler", Some(fa_oid), "Invite", &[PyRep::Integer(p2.char_id), PyRep::None, PyRep::None, PyRep::Integer(4)], &HashMap::new(), None).await.unwrap();
     ok(&ctx, &mut p2, "fleetObjectHandler", "AcceptInvite", &[PyRep::Integer(fleet_a)]).await;
@@ -633,8 +636,11 @@ async fn test_live_proving_grounds_validation_queue_and_sphere_hazard() {
     };
     ok(&ctx, &mut p1, "pvpFilamentMgr", "JoinPVPQueue", &[PyRep::Integer(fil_p1_c), PyRep::Integer(i64::from(fil_2v2_tid))]).await;
 
-    let fleet_b = ok(&ctx, &mut p3, "fleetObjectHandler", "CreateFleet", &[]).await.as_i64().unwrap();
-    p3.sess.fleet_id = Some(fleet_b);
+    let fleet_b_rep = ok(&ctx, &mut p3, "fleetObjectHandler", "CreateFleet", &[]).await;
+    let fleet_b_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&fleet_b_rep)
+        .expect("CreateFleet bound/id rep");
+    assert!(fleet_b_bid > 0);
+    let fleet_b = p3.sess.fleet_id.expect("CreateFleet sets session.fleet_id");
     let fb_oid = bind_oid(&ctx, &mut p3, "fleetObjectHandler", PyRep::Integer(fleet_b)).await;
     ctx.dispatch_rpc(&mut p3.sess, "fleetObjectHandler", Some(fb_oid), "Invite", &[PyRep::Integer(p4.char_id), PyRep::None, PyRep::None, PyRep::Integer(4)], &HashMap::new(), None).await.unwrap();
     ok(&ctx, &mut p4, "fleetObjectHandler", "AcceptInvite", &[PyRep::Integer(fleet_b)]).await;

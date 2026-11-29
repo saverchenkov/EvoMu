@@ -241,9 +241,11 @@ async fn test_action_plan_c5_mn01_to_mn07_mining_data_belts_lasers_holds_crystal
     });
     ctx.invalidate_ship_fitting(ship_id);
     sess.solar_system_id = Some(30_000_144);
-    let PyRep::Tuple(b_tup) = ctx.dispatch_rpc(&mut sess, "beyonce", None, "MachoBindObject", &[PyRep::Integer(30_000_144), PyRep::None], &kw, None).await.expect("Bind beyonce") else { panic!() };
+    let b_rep = ctx.dispatch_rpc(&mut sess, "beyonce", None, "MachoBindObject", &[PyRep::Integer(30_000_144), PyRep::None], &kw, None).await.expect("Bind beyonce");
+    let b_oid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&b_rep)
+        .expect("beyonce bound id");
     ctx.drain_notifications_for_char(char_id);
-    ctx.dispatch_rpc(&mut sess, "beyonce", Some(b_tup[0].as_i64().unwrap() as u64), "CmdWarpToStuff", &[PyRep::String("item".into()), PyRep::Integer(first_belt_id), PyRep::Real(0.0)], &kw, None).await.expect("CmdWarpToStuff to belt");
+    ctx.dispatch_rpc(&mut sess, "beyonce", Some(b_oid), "CmdWarpToStuff", &[PyRep::String("item".into()), PyRep::Integer(first_belt_id), PyRep::Real(0.0)], &kw, None).await.expect("CmdWarpToStuff to belt");
     let notifs = ctx.drain_notifications_for_char(char_id);
     assert!(!notifs.iter().any(|n| n.event == "OnWarpStarted"), "OnWarpStarted is client_local and must not be emitted by server");
     assert!(!notifs.iter().any(|n| n.event == "OnWarpToAsteroidBelt"), "OnWarpToAsteroidBelt is client_local and must not be emitted by server");

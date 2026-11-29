@@ -66,9 +66,11 @@ fn boss(ctx: &ServerContext, fid: i64) -> i64 {
 }
 
 async fn create_fleet(ctx: &ServerContext, fc: &mut LivePilot) -> i64 {
-    let fid = ok(ctx, fc, "fleetObjectHandler", "CreateFleet", &[]).await.as_i64().expect("fleetID");
-    fc.sess.fleet_id = Some(fid);
-    fid
+    let rep = ok(ctx, fc, "fleetObjectHandler", "CreateFleet", &[]).await;
+    let create_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&rep)
+        .expect("CreateFleet bound/id rep");
+    assert!(create_bid > 0);
+    fc.sess.fleet_id.expect("CreateFleet sets session.fleet_id")
 }
 
 async fn join(ctx: &ServerContext, fc: &mut LivePilot, p: &mut LivePilot, fid: i64, wing: PyRep, squad: PyRep, role: i64) {

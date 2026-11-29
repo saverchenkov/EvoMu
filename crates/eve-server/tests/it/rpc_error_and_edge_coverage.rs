@@ -56,10 +56,8 @@ async fn bind_oid(ctx: &ServerContext, sess: &mut SessionState, service: &str, a
     let rep = rpc(ctx, sess, service, "MachoBindObject", &[arg, PyRep::None])
         .await
         .expect("MachoBindObject");
-    let PyRep::Tuple(parts) = rep else {
-        panic!("expected MachoBindObject tuple for {service}, got {rep:?}");
-    };
-    parts[0].as_i64().expect("bound object id") as u64
+    eve_testkit::client_harness::extract_bound_id_from_wire_rep(&rep)
+        .unwrap_or_else(|| panic!("expected MachoBindObject bound id for {service}, got {rep:?}"))
 }
 
 async fn setup_pilot(
