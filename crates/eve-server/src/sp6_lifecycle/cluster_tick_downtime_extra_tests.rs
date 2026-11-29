@@ -267,6 +267,7 @@ async fn spawn_mission_wave_handles_custom_types_fallback_stats_and_geometry() {
     );
 
     let origin = DVec3::new(10_000.0, 200.0, -5_000.0);
+    let _ = ctx.systems.get_or_spawn(sys_id);
     let spawned = spawn_mission_wave_on_pocket_entry_if_needed(&ctx, char_id, sys_id, origin);
     assert_eq!(spawned, 2);
 
@@ -795,6 +796,7 @@ async fn flush_bounties_safe_logoff_and_pocket_entry_mission_edge_paths() {
             m.awaiting_downtime_respawn = true;
         });
     });
+    let _ = ctx.systems.get_or_spawn(sys1);
     let spawned = spawn_mission_wave_on_pocket_entry_if_needed(&ctx, c1, sys1, origin);
     assert_eq!(spawned, 1);
     ctx.db.with_snapshot(|snap| {

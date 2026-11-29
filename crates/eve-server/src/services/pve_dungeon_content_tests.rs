@@ -941,6 +941,7 @@ async fn multi_wave_dungeon_without_unlocks_gate_spawns_wave2_before_gate_unlock
     );
     let cat = Arc::new(parse_and_validate_wiki_pve_json(&multi_wave_json).expect("valid multi-wave json"));
     install_wiki_pve_catalog_for_test(&ctx, cat);
+    let _ = ctx.systems.get_or_spawn(sys_id);
 
     let inst_id = spawn_sde_dungeon_runtime_instance(
         &ctx,
@@ -1335,6 +1336,7 @@ async fn wiki_entry_gate_lands_at_room1_not_room2_and_preserves_gate_links() {
     );
     let cat = Arc::new(parse_and_validate_wiki_pve_json(&payload).expect("valid gate_links payload"));
     install_wiki_pve_catalog_for_test(&ctx, cat);
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
 
     let inst_id = spawn_sde_dungeon_runtime_instance(
         &ctx,
@@ -1385,7 +1387,6 @@ async fn wiki_entry_gate_lands_at_room1_not_room2_and_preserves_gate_links() {
             )
         });
 
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
     sys_handle
         .spawn_ball(eve_destiny::Ball {
             id: ship_id,
@@ -1663,6 +1664,7 @@ async fn wiki_escalation_triggers_preserve_chance_bps_fraction_zero_and_default(
     }));
 
     // Verify chance_bps=0 never rolls an escalation at runtime.
+    let _ = ctx.systems.get_or_spawn(sys_id);
     let inst_id = spawn_sde_dungeon_runtime_instance(
         &ctx,
         90_000_785,
@@ -2288,6 +2290,7 @@ async fn sequential_and_optional_waves_with_none_trigger_synthesize_fallback_spa
     );
     let cat = Arc::new(parse_and_validate_wiki_pve_json(&payload).expect("valid null-trigger multiwave"));
     install_wiki_pve_catalog_for_test(&ctx, cat);
+    let _ = ctx.systems.get_or_spawn(sys_id);
 
     let inst_id = spawn_sde_dungeon_runtime_instance(
         &ctx,
@@ -2499,6 +2502,7 @@ async fn group_clear_and_class_clear_spawn_triggers_do_not_fire_on_first_kill() 
     );
     let cat_group = Arc::new(parse_and_validate_wiki_pve_json(&group_json).expect("valid group clear"));
     install_wiki_pve_catalog_for_test(&ctx, cat_group);
+    let _ = ctx.systems.get_or_spawn(sys_id);
     let inst_group = spawn_sde_dungeon_runtime_instance(
         &ctx,
         char_id,
@@ -2871,6 +2875,7 @@ async fn non_kill_and_tagged_spawn_unlock_triggers_are_not_bypassed_and_preserve
     install_wiki_pve_catalog_for_test(&ctx, cat);
 
     // spawn_dungeon_instance propagates objectives when rooms argument is omitted.
+    let _ = ctx.systems.get_or_spawn(sys_id);
     let mut kw = HashMap::new();
     kw.insert("dungeonID".to_string(), PyRep::Integer(i64::from(did_loot_unlock)));
     kw.insert("solarSystemID".to_string(), PyRep::Integer(i64::from(sys_id)));
@@ -3211,6 +3216,7 @@ async fn immediate_wave_triggers_bind_own_group_and_skipped_spawns_do_not_deadlo
     );
     let cat = Arc::new(parse_and_validate_wiki_pve_json(&payload).expect("valid immediate-wave and skipped-spawn json"));
     install_wiki_pve_catalog_for_test(&ctx, cat);
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
 
     // Wave 1 immediate wave_trigger binds to Some(1) and spawns Wave 2 live.
     let inst_imm = spawn_sde_dungeon_runtime_instance(
@@ -3377,7 +3383,6 @@ async fn immediate_wave_triggers_bind_own_group_and_skipped_spawns_do_not_deadlo
         let r0 = &store.instances[&inst_prec].rooms[0];
         (r0.gate_links[0].gate_ball_id.expect("gate materialized"), r0.gate_links[0].gate_position)
     });
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
     sys_handle
         .spawn_ball(eve_destiny::Ball {
             id: ship_id,
@@ -3849,6 +3854,7 @@ async fn unclassified_triggers_non_combat_locked_gates_and_p2_wave_room_tag_obje
     install_wiki_pve_catalog_for_test(&ctx, cat_ok);
 
     // BF-03 live check: 0-NPC room starts locked and unlocks only after container loot.
+    let _ = ctx.systems.get_or_spawn(sys_id);
     let char_nc = 90_001_510_i64;
     let inst_nc = spawn_sde_dungeon_runtime_instance(
         &ctx,
@@ -4120,6 +4126,7 @@ async fn cross_room_scoping_out_of_bounds_rejection_and_unclassified_objectives(
 
     // Live runtime check on 3-room cross-room complex: Room 1 0-NPC gate NOT locked; Room 1 c1 not spawn_on_trigger;
     // Room 2 c2 IS spawn_on_trigger, Room 2 gate starts locked, and looting Room 1 triggers Room 2 object + Wave 2 + gate unlock.
+    let _ = ctx.systems.get_or_spawn(sys_id);
     let char_cr = 90_001_602_i64;
     let inst_cr = spawn_sde_dungeon_runtime_instance(&ctx, char_cr, sys_id, did_cross, "Deadspace", [105_000_000.0, 0.0, 0.0], false).await.expect("spawn cross-room dungeon");
     let r1_cont = read_dungeon_runtime_store(&ctx, |store| {

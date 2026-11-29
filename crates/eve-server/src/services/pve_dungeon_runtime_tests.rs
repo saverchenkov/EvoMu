@@ -323,6 +323,7 @@ async fn room_materialization_wave_triggers_gate_unlock_and_completion_despawn()
     let sys_id: SolarSystemId = 30_000_142;
     let char_id: i64 = 90_020_002;
     let ctx = make_ctx(sys_id, char_id);
+    let _ = ctx.systems.get_or_spawn(sys_id);
     let safe_did = find_non_archetype51_dungeon(&ctx.sde);
 
     with_dungeon_runtime_store(&ctx, |store| {
@@ -595,6 +596,7 @@ async fn on_dungeon_npc_killed_guards_unfired_triggers_and_owner_fallback_recipi
     let sys_id: SolarSystemId = 30_000_142;
     let owner_cid: i64 = 90_020_201;
     let ctx = make_ctx(sys_id, owner_cid);
+    let _ = ctx.systems.get_or_spawn(sys_id);
 
     // 1. Empty store returns cleanly
     on_dungeon_npc_killed(&ctx, sys_id, 123_456, owner_cid).await;
@@ -1377,8 +1379,8 @@ async fn dungeon_unentered_room_is_inert_until_on_dungeon_room_entered() {
     ];
     with_dungeon_runtime_store(&ctx, |store| { store.instances.insert(965_001, inst); });
 
-    let mat = materialize_dungeon_room_entities(&ctx, sys_id, 965_001, 0).await.unwrap();
     let _ = spawn_test_ship_ball(&ctx, sys_id, ship_id, beacon_pos).await;
+    let mat = materialize_dungeon_room_entities(&ctx, sys_id, 965_001, 0).await.unwrap();
     let _ = ctx.drain_notifications_for_char(char_id);
 
     assert_eq!(on_dungeon_approach(&ctx, char_id, sys_id, ship_id, None).await, 0);
@@ -1522,6 +1524,7 @@ async fn dungeon_sqlite_container_position_persistence_and_restart_reconciliatio
     let expected_cont_pos = inst.rooms[0].objects[0].position;
     inst.entry_gate_pos = Some([inst.base_position[0] - 5_000.0, 0.0, 0.0]);
     with_dungeon_runtime_store(&ctx1, |store| { store.instances.insert(968_001, inst); });
+    let _ = ctx1.systems.get_or_spawn(sys_id);
     let mat = materialize_dungeon_room_entities(&ctx1, sys_id, 968_001, 0).await.unwrap();
     let (cont_id, r0_gate_id, npc_id) = (mat.object_ids[0], mat.next_gate_id.unwrap(), mat.npc_ids[0]);
     let (entry_gate_id, items_len_before) = ctx1.db.with_snapshot(|snap| {
@@ -1535,9 +1538,9 @@ async fn dungeon_sqlite_container_position_persistence_and_restart_reconciliatio
     let ctx2 = ServerContext::with_sde_and_repository(sde.clone(), repo2.clone());
     ctx2.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_775_100_050)));
     // SP6 already reloads persisted container `cont_id` on `get_or_spawn`; reconcile restores the 3 missing dungeon entities (`entry_gate`, `r0_gate`, `npc_id`) without overwriting the live container.
+    let sys2 = ctx2.systems.get_or_spawn(sys_id);
     assert_eq!(reconcile_and_rematerialize_dungeon_instance(&ctx2, sys_id, 968_001).await, 3);
     assert_eq!(reconcile_and_rematerialize_dungeon_instance(&ctx2, sys_id, 968_001).await, 0);
-    let sys2 = ctx2.systems.get_or_spawn(sys_id);
     assert!(sys2.get_ball_snapshot(entry_gate_id).await.unwrap().is_some());
     assert!(sys2.get_ball_snapshot(r0_gate_id).await.unwrap().is_some());
     assert!(sys2.get_ball_snapshot(npc_id).await.unwrap().is_some());
@@ -1581,6 +1584,7 @@ async fn dungeon_completion_loot_grace_and_stale_retention_cleanup() {
     let safe_did = find_non_archetype51_dungeon(&ctx.sde);
     with_dungeon_runtime_store(&ctx, |store| { store.instances.insert(969_001, sample_instance(969_001, safe_did, sys_id, char_id, false)); });
 
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
     let r0_mat = materialize_dungeon_room_entities(&ctx, sys_id, 969_001, 0).await.unwrap();
     let cont_id = r0_mat.object_ids[0];
     on_dungeon_room_entered(&ctx, sys_id, 969_001, 0, char_id).await;
@@ -1593,7 +1597,6 @@ async fn dungeon_completion_loot_grace_and_stale_retention_cleanup() {
         assert!(rt.completed && !rt.despawned);
         assert_eq!(rt.loot_grace_until_unix, Some(1_775_100_000 + DUNGEON_COMPLETION_LOOT_GRACE_SECS));
     });
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
     assert!(sys_handle.get_ball_snapshot(cont_id).await.unwrap().is_some());
 
     clock.advance_secs(DUNGEON_COMPLETION_LOOT_GRACE_SECS - 1);
@@ -1701,6 +1704,7 @@ async fn failed_instance_loot_grace_expiry_despawns_without_marking_completed() 
     inst.rooms[0].triggers.clear();
     with_dungeon_runtime_store(&ctx, |store| { store.instances.insert(971_001, inst); });
 
+    let _ = ctx.systems.get_or_spawn(sys_id);
     let mat = materialize_dungeon_room_entities(&ctx, sys_id, 971_001, 0).await.unwrap();
     let cont_id = mat.object_ids[0];
     let grace_due = 1_775_100_000 + 60;
@@ -1756,6 +1760,7 @@ async fn ungated_dungeon_room0_lifecycle_clears_and_completes_without_manual_ent
         ("rooms".into(), PyRep::List(vec![room0])),
     ]);
 
+    let _ = spawn_test_ship_ball(&ctx, sys_id, ship_id, pos).await;
     let spawned = spawn_dungeon_instance(&ctx, char_id, Some(sys_id), &[], &kwargs).await.unwrap();
     let inst_id = spawned.dict_get("instanceID").and_then(|v| v.as_i64()).unwrap();
     let npc_id = read_dungeon_runtime_store(&ctx, |store| {
@@ -1763,7 +1768,6 @@ async fn ungated_dungeon_room0_lifecycle_clears_and_completes_without_manual_ent
         assert!(rt.rooms[0].entered && rt.rooms[0].entered_unix.is_some());
         rt.rooms[0].npc_groups[0].npc_ball_ids[0]
     });
-    let _ = spawn_test_ship_ball(&ctx, sys_id, ship_id, pos).await;
     assert_eq!(on_dungeon_approach(&ctx, char_id, sys_id, ship_id, None).await, 1);
     on_dungeon_npc_killed(&ctx, sys_id, npc_id, char_id).await;
     read_dungeon_runtime_store(&ctx, |store| {
@@ -1820,6 +1824,7 @@ async fn dungeon_gate_links_branching_lock_destination_and_oob_validation() {
         ("rooms".into(), PyRep::List(vec![room0, PyRep::keyval([("roomName", PyRep::String("Side".into()))]), PyRep::keyval([("roomName", PyRep::String("Vault".into()))])])),
     ]);
 
+    let sys_handle = spawn_test_ship_ball(&ctx, sys_id, ship_id, gate_a_pos).await;
     let spawned = spawn_dungeon_instance(&ctx, char_id, Some(sys_id), &[], &kwargs).await.unwrap();
     let inst_id = spawned.dict_get("instanceID").and_then(|v| v.as_i64()).unwrap();
     let (gate_a_id, gate_b_id) = read_dungeon_runtime_store(&ctx, |store| {
@@ -1828,7 +1833,6 @@ async fn dungeon_gate_links_branching_lock_destination_and_oob_validation() {
         (links[0].gate_ball_id.unwrap(), links[1].gate_ball_id.unwrap())
     });
 
-    let sys_handle = spawn_test_ship_ball(&ctx, sys_id, ship_id, gate_a_pos).await;
     let uid = ctx.db.with_snapshot(|s| s.characters[&char_id].user_id);
     let mut sess = SessionState::new(908);
     sess.user_id = Some(uid);
@@ -1877,6 +1881,7 @@ async fn pre_entry_boss_kill_catchup_handles_unspawned_wave2_and_surviving_escor
     let sys_id: SolarSystemId = 30_000_142;
     let char_id: i64 = 90_040_009;
     let ctx = make_ctx(sys_id, char_id);
+    let _ = ctx.systems.get_or_spawn(sys_id);
     let safe_did = find_non_archetype51_dungeon(&ctx.sde);
     let boss_id = 77_950_001_i64;
     let escort_id = 77_950_002_i64;
@@ -2105,6 +2110,7 @@ async fn warp_landing_respects_unmaterialized_entry_gate_skipped_rooms_and_remot
         store.instances.insert(974_001, inst);
     });
 
+    let _ = ctx.systems.get_or_spawn(sys_id);
     on_warp_landed_at_dungeon_pocket_if_present(&ctx, char_id, sys_id, entry_pos).await;
     read_dungeon_runtime_store(&ctx, |store| {
         let rt = &store.instances[&974_001];
@@ -2406,4 +2412,225 @@ async fn default_gate_link_destination_falls_back_to_target_room_gate_destinatio
     .expect("resolved")
     .expect("DNG-INST gate activation succeeds");
     assert_eq!(str_rep.dict_get("destinationX").and_then(|v| v.as_f64()), Some(r1_landing[0]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_system_dungeon_runtime_paths_fail_closed_and_materialize_lazily_on_wake() {
+    use crate::system_actor::SystemLifecycleState;
+    use eve_machonet::SessionState;
+    use eve_proto::PyRep;
+    use std::collections::HashMap;
+
+    let cold_sys: SolarSystemId = 30_000_144;
+    let char_id: i64 = 90_040_099;
+    let ship_id: i64 = 1_020_000_099;
+    let ctx = make_ctx(cold_sys, char_id);
+    let safe_did = find_non_archetype51_dungeon(&ctx.sde);
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    assert_eq!(ctx.systems.system_lifecycle_state(cold_sys), SystemLifecycleState::Cold);
+
+    // 1. materialize_dungeon_room_entities{,_sync} on Cold system returns SystemNotLoaded with zero DB mutation.
+    let cold_inst_id = 978_100_i64;
+    let mut cold_inst = sample_instance(cold_inst_id, safe_did, cold_sys, char_id, false);
+    cold_inst.current_room_index = 0;
+    cold_inst.entry_gate_pos = Some([cold_inst.base_position[0] - 5_000.0, 0.0, 0.0]);
+    with_dungeon_runtime_store(&ctx, |store| {
+        store.instances.insert(cold_inst_id, cold_inst);
+    });
+
+    let epoch0 = ctx.db.state_epoch();
+    let commits0 = ctx.db.tx_commit_count();
+    let next_id0 = ctx.db.with_snapshot(|s| s.next_entity_id);
+
+    let err_async = materialize_dungeon_room_entities(&ctx, cold_sys, cold_inst_id, 0)
+        .await
+        .expect_err("cold async materialize must fail closed");
+    assert_eq!(err_async.code, "SystemNotLoaded");
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    assert_eq!(ctx.systems.system_lifecycle_state(cold_sys), SystemLifecycleState::Cold);
+    assert_eq!(ctx.db.state_epoch(), epoch0);
+    assert_eq!(ctx.db.tx_commit_count(), commits0);
+
+    let err_sync = materialize_dungeon_room_entities_sync(&ctx, cold_sys, cold_inst_id, 0)
+        .expect_err("cold sync materialize must fail closed");
+    assert_eq!(err_sync.code, "SystemNotLoaded");
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    assert_eq!(ctx.systems.system_lifecycle_state(cold_sys), SystemLifecycleState::Cold);
+    assert_eq!(ctx.db.state_epoch(), epoch0);
+    assert_eq!(ctx.db.tx_commit_count(), commits0);
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.next_entity_id, next_id0);
+        let rt = &snap.dungeon_runtime.instances[&cold_inst_id];
+        assert!(!rt.rooms[0].spawned);
+        assert!(rt.entry_gate_ball_id.is_none());
+    });
+
+    // 2. try_activate_dungeon_runtime_gate on Cold system returns Some(Err(ShipNotInSpace)) without waking.
+    let uid = ctx.db.with_snapshot(|s| s.characters[&char_id].user_id);
+    let mut sess = SessionState::new(978_100);
+    sess.user_id = Some(uid);
+    sess.character_id = Some(char_id);
+    sess.solar_system_id = Some(cold_sys);
+    sess.ship_id = Some(ship_id);
+    let gate_err = try_activate_dungeon_runtime_gate(
+        &ctx,
+        &mut sess,
+        cold_sys,
+        &[PyRep::String(format!("DNG-INST-{cold_inst_id}"))],
+    )
+    .await
+    .expect("entry gate resolved")
+    .expect_err("cold gate activation must fail with ShipNotInSpace");
+    assert_eq!(gate_err.code, "ShipNotInSpace");
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    assert_eq!(ctx.systems.system_lifecycle_state(cold_sys), SystemLifecycleState::Cold);
+
+    // 3. reconcile_and_rematerialize_dungeon_instance{,_sync} on Cold system returns 0 without waking.
+    let rec_inst_id = 978_101_i64;
+    let mut rec_inst = sample_instance(rec_inst_id, safe_did, cold_sys, char_id, false);
+    rec_inst.rooms[0].spawned = true;
+    rec_inst.rooms[0].gate_ball_id = Some(88_978_101);
+    rec_inst.rooms[0].npc_groups[0].spawned = true;
+    rec_inst.rooms[0].npc_groups[0].npc_ball_ids = vec![88_978_102];
+    with_dungeon_runtime_store(&ctx, |store| {
+        store.instances.insert(rec_inst_id, rec_inst);
+    });
+    assert_eq!(
+        reconcile_and_rematerialize_dungeon_instance(&ctx, cold_sys, rec_inst_id).await,
+        0
+    );
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    assert_eq!(
+        reconcile_and_rematerialize_dungeon_instance_sync(&ctx, cold_sys, rec_inst_id),
+        0
+    );
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    assert_eq!(ctx.systems.system_lifecycle_state(cold_sys), SystemLifecycleState::Cold);
+
+    // 4. flush_trigger_effects{,_sync} on Cold system skips ball spawns without waking while flushing notices.
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let mut eff_sync = actions::TriggerTxEffects::default();
+    eff_sync.spawn_gates.push((88_978_201, [1_000.0, 0.0, 0.0], None));
+    eff_sync.spawn_objects.push(actions::ObjectSpawnOrder {
+        ball_id: 88_978_202,
+        type_id: DEFAULT_CONTAINER_TYPE_ID,
+        position: [1_500.0, 0.0, 0.0],
+        radius: 100.0,
+        ..Default::default()
+    });
+    eff_sync.spawn_npcs.push(NpcSpawnOrder {
+        ball_id: 88_978_203,
+        type_id: 48_090,
+        group_id: 1,
+        pos: [2_000.0, 0.0, 0.0],
+        custom_name: None,
+        destructible: true,
+        bounty_isk_override: None,
+    });
+    eff_sync.notify_actions.push((
+        char_id,
+        safe_did,
+        Vec::new(),
+        vec![DungeonTriggerAction::TriggerMessage {
+            message_type: 1,
+            message_id: 777,
+        }],
+    ));
+    actions::flush_trigger_effects_sync(actions::DungeonRuntimeDeps::from_ctx(&ctx), cold_sys, eff_sync);
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    assert_eq!(ctx.systems.system_lifecycle_state(cold_sys), SystemLifecycleState::Cold);
+    assert!(!ctx.drain_notifications_for_char(char_id).is_empty());
+
+    let mut eff_async = actions::TriggerTxEffects::default();
+    eff_async.spawn_gates.push((88_978_204, [1_000.0, 0.0, 0.0], None));
+    eff_async.notify_actions.push((
+        char_id,
+        safe_did,
+        Vec::new(),
+        vec![DungeonTriggerAction::TriggerMessage {
+            message_type: 1,
+            message_id: 778,
+        }],
+    ));
+    actions::flush_trigger_effects(actions::DungeonRuntimeDeps::from_ctx(&ctx), cold_sys, eff_async).await;
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    assert_eq!(ctx.systems.system_lifecycle_state(cold_sys), SystemLifecycleState::Cold);
+    assert!(!ctx.drain_notifications_for_char(char_id).is_empty());
+
+    // 5. spawn_sde_dungeon_runtime_instance & spawn_dungeon_instance on Cold destination persist
+    //    unmaterialized Room 0 without waking; once woken, Room 0 materializes cleanly.
+    let esc_pos = [75_000_000.0, 0.0, 0.0];
+    let esc_inst_id = spawn_sde_dungeon_runtime_instance(
+        &ctx,
+        char_id,
+        cold_sys,
+        safe_did,
+        "Expedition",
+        esc_pos,
+        false,
+    )
+    .await
+    .expect("cold Expedition spawn succeeds");
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    assert_eq!(ctx.systems.system_lifecycle_state(cold_sys), SystemLifecycleState::Cold);
+    read_dungeon_runtime_store(&ctx, |store| {
+        let rt = &store.instances[&esc_inst_id];
+        assert!(!rt.rooms[0].spawned);
+        assert!(!rt.rooms[0].entered);
+        assert!(rt.rooms[0].npc_groups[0].npc_ball_ids.is_empty());
+    });
+
+    let custom_rep = spawn_dungeon_instance(
+        &ctx,
+        char_id,
+        Some(cold_sys),
+        &[],
+        &HashMap::from([
+            ("solarSystemID".into(), PyRep::Integer(i64::from(cold_sys))),
+            ("dungeonID".into(), PyRep::Integer(i64::from(safe_did))),
+            ("hasEntryGate".into(), PyRep::Bool(false)),
+            (
+                "position".into(),
+                PyRep::List(vec![
+                    PyRep::Real(95_000_000.0),
+                    PyRep::Real(0.0),
+                    PyRep::Real(0.0),
+                ]),
+            ),
+        ]),
+    )
+    .await
+    .expect("cold spawn_dungeon_instance succeeds");
+    let custom_inst_id = custom_rep
+        .dict_get("instanceID")
+        .and_then(|v| v.as_i64())
+        .expect("custom instanceID");
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    read_dungeon_runtime_store(&ctx, |store| {
+        let rt = &store.instances[&custom_inst_id];
+        assert!(!rt.rooms[0].spawned);
+        assert!(!rt.rooms[0].entered);
+    });
+
+    // Wake destination system -> lazy arrival / materialization populates Room 0 cleanly.
+    let cold_handle = ctx.systems.get_or_spawn(cold_sys);
+    on_warp_landed_at_dungeon_pocket_if_present(&ctx, char_id, cold_sys, esc_pos).await;
+    let esc_npcs = read_dungeon_runtime_store(&ctx, |store| {
+        let rt = &store.instances[&esc_inst_id];
+        assert!(rt.rooms[0].spawned);
+        assert!(rt.rooms[0].entered);
+        rt.rooms[0].npc_groups[0].npc_ball_ids.clone()
+    });
+    assert!(!esc_npcs.is_empty());
+    for nid in esc_npcs {
+        assert!(cold_handle.get_ball_snapshot(nid).await.unwrap().is_some());
+    }
+
+    let mat_cold = materialize_dungeon_room_entities(&ctx, cold_sys, cold_inst_id, 0)
+        .await
+        .expect("post-wake materialize succeeds");
+    assert!(!mat_cold.npc_ids.is_empty());
+    for nid in mat_cold.npc_ids {
+        assert!(cold_handle.get_ball_snapshot(nid).await.unwrap().is_some());
+    }
 }

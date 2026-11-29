@@ -160,6 +160,7 @@ async fn test_lp_store_personal_and_corp_purchase_live() {
                 .map(|m| (m.solar_system_id, m.npcs_remaining))
                 .unwrap_or((0, 0))
         });
+        let m_sys_handle = if m_sys > 0 { ctx.systems.get_or_spawn(m_sys) } else { sys.clone() };
         if npcs_rem > 0 && m_sys > 0 {
             let _ = eve_server::sp6_lifecycle::spawn_mission_wave_on_pocket_entry_for_mission_if_needed(
                 &ctx,
@@ -174,7 +175,6 @@ async fn test_lp_store_personal_and_corp_purchase_live() {
                 .map(|m| m.spawned_npc_ball_ids)
                 .unwrap_or_default()
         });
-        let m_sys_handle = if m_sys > 0 { ctx.systems.get_or_spawn(m_sys) } else { sys.clone() };
         for nid in m_npcs {
             let _ = m_sys_handle
                 .apply_damage_with_attacker(

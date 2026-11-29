@@ -79,7 +79,15 @@ pub async fn try_activate_dungeon_runtime_gate(
         return Some(Err(BridgeRpcError::user_error("NoActiveShip")));
     };
 
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+        return Some(Err(BridgeRpcError::ship_not_in_space(
+            ship_id,
+            Some(char_id),
+            Some(sys_id),
+            "dungeon_gate_activate",
+            "Active ship is not spawned in space",
+        )));
+    };
     let Some((_, ship_ball)) = sys_handle.get_ball_snapshot(ship_id).await.ok().flatten() else {
         return Some(Err(BridgeRpcError::ship_not_in_space(
             ship_id,
@@ -1419,9 +1427,11 @@ pub async fn spawn_sde_dungeon_runtime_instance(
         });
         id
     });
-    materialize_dungeon_room_entities(ctx, sys_id, inst_id, 0).await?;
-    if !has_entry_gate && !matches!(category, "Expedition" | "Escalation") {
-        on_dungeon_room_entered(ctx, sys_id, inst_id, 0, owner_char_id).await;
+    if ctx.systems.get_handle(sys_id).is_some() {
+        materialize_dungeon_room_entities(ctx, sys_id, inst_id, 0).await?;
+        if !has_entry_gate && !matches!(category, "Expedition" | "Escalation") {
+            on_dungeon_room_entered(ctx, sys_id, inst_id, 0, owner_char_id).await;
+        }
     }
     Ok(inst_id)
 }
@@ -1521,9 +1531,11 @@ pub async fn spawn_dungeon_instance(
         id
     });
 
-    materialize_dungeon_room_entities(ctx, sys_id, inst_id, 0).await?;
-    if !has_entry_gate {
-        on_dungeon_room_entered(ctx, sys_id, inst_id, 0, char_id).await;
+    if ctx.systems.get_handle(sys_id).is_some() {
+        materialize_dungeon_room_entities(ctx, sys_id, inst_id, 0).await?;
+        if !has_entry_gate {
+            on_dungeon_room_entered(ctx, sys_id, inst_id, 0, char_id).await;
+        }
     }
 
     let rep = read_dungeon_runtime_store(ctx, |store| {

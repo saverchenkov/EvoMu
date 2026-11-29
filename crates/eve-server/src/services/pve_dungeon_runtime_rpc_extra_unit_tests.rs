@@ -163,6 +163,7 @@ async fn gate_activation_errors_rig_restriction_dng_inst_tag_and_progression_adv
         ]),
         PyRep::keyval([("disallowMWD", PyRep::Bool(false))]),
     ]);
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
     let spawned = spawn_dungeon_instance(
         &ctx,
         char_id,
@@ -221,7 +222,6 @@ async fn gate_activation_errors_rig_restriction_dng_inst_tag_and_progression_adv
     );
 
     // 4. Spawn ship ball with cruiser type 990_587 (rigSize 2.0, mass 1_000_000 <= 15M) near Room 1 gate
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
     let r1_gate_pos = DVec3::new(120_005_000.0, 0.0, 80_000_000.0);
     sys_handle
         .spawn_ball(Ball {

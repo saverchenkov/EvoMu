@@ -188,6 +188,7 @@ async fn deep_downtime_npc_wreck_purge_and_mission_wave_respawn() {
     );
 
     // Matching pocket entry spawns only surviving 1 pirate NPC and clears pending respawn marker (`PVE-019`)
+    let _ = ctx.systems.get_or_spawn(sys_id);
     let spawned = crate::sp6_lifecycle::spawn_mission_wave_on_pocket_entry_if_needed(
         &ctx,
         char_id,

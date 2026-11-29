@@ -13,7 +13,7 @@ use crate::services::pve_dungeon_content::{
 };
 use crate::services::pve_dungeon_runtime::{
     apply_finish_dungeon_instance_snap, on_dungeon_npc_killed, read_dungeon_runtime_store,
-    tick_dungeon_runtime_system_step, wake_dungeon_system_handle, COMPLETED_INSTANCE_RETENTION_SECS,
+    tick_dungeon_runtime_system_step, COMPLETED_INSTANCE_RETENTION_SECS,
 };
 use crate::services::pve_dungeon_runtime::actions::{
     apply_dungeon_trigger_actions_impl, DungeonRuntimeDeps,
@@ -112,7 +112,7 @@ async fn mission_pocket_entry_creates_linked_dungeon_runtime_with_exact_npc_coun
         );
     });
 
-    let sys_handle = wake_dungeon_system_handle(&ctx.systems, sys_id);
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
     let spawned = materialize_or_reconcile_mission_dungeon(
         &ctx,
         &sys_handle,
@@ -190,6 +190,7 @@ async fn mission_partial_kill_progress_persists_across_downtime_and_never_resets
         );
     });
 
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
     assert_eq!(
         spawn_mission_wave_on_pocket_entry_for_mission_if_needed(
             &ctx,
@@ -223,7 +224,6 @@ async fn mission_partial_kill_progress_persists_across_downtime_and_never_resets
     let killed_partial = &partial_bids[..3];
     let survivor_bid = partial_bids[3];
 
-    let sys_handle = wake_dungeon_system_handle(&ctx.systems, sys_id);
     for &kid in killed_partial {
         sys_handle.try_remove_ball(kid);
         on_mission_npc_destroyed_core(&ctx.db, sys_id, kid, Some(char_id));
@@ -305,6 +305,7 @@ async fn mission_restart_reconciles_surviving_npcs_without_regenerating_ids_or_r
         );
     });
 
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
     assert_eq!(
         spawn_mission_wave_on_pocket_entry_for_mission_if_needed(
             &ctx,
@@ -325,7 +326,6 @@ async fn mission_restart_reconciles_surviving_npcs_without_regenerating_ids_or_r
 
     on_dungeon_npc_killed(&ctx, sys_id, killed_id, char_id).await;
 
-    let sys_handle = wake_dungeon_system_handle(&ctx.systems, sys_id);
     for &bid in &first_bids {
         sys_handle.try_remove_ball(bid);
     }
@@ -383,6 +383,7 @@ async fn unified_kill_sync_avoids_double_decrement_across_mission_and_dungeon_ki
         );
     });
 
+    let _ = ctx.systems.get_or_spawn(sys_id);
     assert_eq!(
         spawn_mission_wave_on_pocket_entry_for_mission_if_needed(
             &ctx,
@@ -530,7 +531,7 @@ async fn wiki_backed_mission_dungeon_spawns_via_dungeon_engine_when_wave_types_u
         );
     });
 
-    let sys_handle = wake_dungeon_system_handle(&ctx.systems, sys_id);
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
     let spawned = materialize_or_reconcile_mission_dungeon(
         &ctx,
         &sys_handle,
@@ -599,6 +600,7 @@ async fn terminal_mission_decline_quit_and_expiry_despawn_linked_dungeon_balls_a
                 .initial_wave_types(Some(vec![10_019, 10_020])),
         );
     });
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
     assert_eq!(
         spawn_mission_wave_on_pocket_entry_for_mission_if_needed(
             &ctx,
@@ -630,7 +632,6 @@ async fn terminal_mission_decline_quit_and_expiry_despawn_linked_dungeon_balls_a
     .expect("Quit DoAction must be handled")
     .expect("Quit DoAction must succeed");
 
-    let sys_handle = wake_dungeon_system_handle(&ctx.systems, sys_id);
     ctx.db.with_snapshot(|snap| {
         assert!(mission_fixture::get(snap, char_id, mid_quit).is_none());
     });
@@ -885,7 +886,7 @@ async fn wiki_count_mismatch_completes_mission_prevents_respawn_farm_and_preserv
         );
     });
 
-    let sys_handle = wake_dungeon_system_handle(&ctx.systems, sys_id);
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
     assert_eq!(
         materialize_or_reconcile_mission_dungeon(
             &ctx,
@@ -1054,7 +1055,7 @@ async fn multi_room_wiki_mission_tracks_rooms_mwd_disallow_gate_order_b_and_down
         );
     });
 
-    let sys_handle = wake_dungeon_system_handle(&ctx.systems, sys_id);
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
     let ship_ball = Ball {
         id: ship_id,
         type_id: 587,
@@ -1280,6 +1281,7 @@ async fn sync_wiki_entry_runs_room_entered_delayed_wave_plain_gate_spawns_and_pr
         );
     });
 
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
     assert_eq!(
         spawn_mission_wave_on_pocket_entry_for_mission_if_needed(
             &ctx,
@@ -1311,7 +1313,6 @@ async fn sync_wiki_entry_runs_room_entered_delayed_wave_plain_gate_spawns_and_pr
         (iid, gid, pid, m.spawned_npc_ball_ids)
     });
 
-    let sys_handle = wake_dungeon_system_handle(&ctx.systems, sys_id);
     let view = sys_handle.view();
     assert!(view.balls.contains_key(&gate_id));
     assert!(
@@ -1509,7 +1510,7 @@ async fn do_action_accepted_wiki_and_fallback_deadspace_missions_enforce_wiki_an
         DVec3::new(o[0] as f64, o[1] as f64, o[2] as f64)
     });
 
-    let sys_handle = wake_dungeon_system_handle(&ctx.systems, sys_id);
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
     assert_eq!(
         materialize_or_reconcile_mission_dungeon(
             &ctx,
@@ -1636,7 +1637,7 @@ async fn failed_mission_dungeon_halts_rewarp_respawn_and_downtime_bypass() {
         );
     });
 
-    let sys_handle = wake_dungeon_system_handle(&ctx.systems, sys_id);
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
     assert_eq!(
         materialize_or_reconcile_mission_dungeon(&ctx, &sys_handle, char_id, sys_id, Some(mid), origin).await,
         2
@@ -1746,4 +1747,61 @@ async fn failed_mission_dungeon_halts_rewarp_respawn_and_downtime_bypass() {
     .expect("DoAction handled")
     .expect_err("failed mission dungeon must not be completable");
     assert_eq!(complete_err.code, "MissionIncomplete");
+}
+
+#[test]
+fn cold_system_mission_dungeon_sync_returns_zero_without_waking_or_mutating_db() {
+    let ctx = test_ctx();
+    let char_id = 90_000_001_i64;
+    let cold_sys = 30_000_144_u32;
+    let mid = 991_951_u32;
+    let origin = DVec3::new(12_000_000.0, 0.0, 0.0);
+
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_id);
+        mission_fixture::insert(
+            snap,
+            MissionFixture::accepted(char_id, mid, 3_018_601, cold_sys)
+                .site_origin_m(Some([origin.x as i64, 0, 0]))
+                .npcs_remaining(2)
+                .initial_wave_count(Some(2))
+                .initial_wave_types(Some(vec![34_155, 34_154])),
+        );
+    });
+
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    let epoch0 = ctx.db.state_epoch();
+    let commits0 = ctx.db.tx_commit_count();
+
+    assert_eq!(
+        materialize_or_reconcile_mission_dungeon_sync(&ctx, char_id, cold_sys, Some(mid), origin),
+        0
+    );
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    assert_eq!(
+        ctx.systems.system_lifecycle_state(cold_sys),
+        crate::system_actor::SystemLifecycleState::Cold
+    );
+    assert_eq!(ctx.db.state_epoch(), epoch0);
+    assert_eq!(ctx.db.tx_commit_count(), commits0);
+    ctx.db.with_snapshot(|snap| {
+        let m = mission_fixture::get(snap, char_id, mid).unwrap();
+        assert!(m.dungeon_instance_id.is_none());
+        assert!(m.spawned_npc_ball_ids.is_empty());
+    });
+
+    let sys_handle = ctx.systems.get_or_spawn(cold_sys);
+    assert_eq!(
+        materialize_or_reconcile_mission_dungeon_sync(&ctx, char_id, cold_sys, Some(mid), origin),
+        2
+    );
+    let spawned_bids = ctx.db.with_snapshot(|snap| {
+        let m = mission_fixture::get(snap, char_id, mid).unwrap();
+        assert!(m.dungeon_instance_id.is_some());
+        m.spawned_npc_ball_ids
+    });
+    assert_eq!(spawned_bids.len(), 2);
+    for bid in spawned_bids {
+        assert!(sys_handle.get_ball_position_sync(bid).is_some());
+    }
 }

@@ -247,6 +247,7 @@ async fn materialize_errors_entry_gate_all_trigger_actions_and_boss_kill_auto_cl
     let sys_id: SolarSystemId = 30_000_142;
     let char_id = 90_030_002i64;
     let ctx = make_runtime_ctx(sys_id, char_id);
+    let _ = ctx.systems.get_or_spawn(sys_id);
 
     // 1. materialize_dungeon_room_entities error branches: DungeonInstanceNotFound
     assert_eq!(
@@ -814,6 +815,7 @@ async fn materialize_idempotency_static_objects_and_despawn_cleanup_guards() {
     });
 
     // First materialization
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
     let MaterializedDungeonRoomEntities {
         object_ids: objs1,
         npc_ids: npcs1,
@@ -848,7 +850,6 @@ async fn materialize_idempotency_static_objects_and_despawn_cleanup_guards() {
     });
 
     let entry_gate_id = with_dungeon_runtime_store(&ctx, |store| store.instances[&970_010].entry_gate_ball_id.unwrap());
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
     assert!(sys_handle.get_ball_snapshot(entry_gate_id).await.unwrap().is_some());
     assert!(sys_handle.get_ball_snapshot(gate1.unwrap()).await.unwrap().is_some());
     assert!(sys_handle.get_ball_snapshot(objs1[0]).await.unwrap().is_some());

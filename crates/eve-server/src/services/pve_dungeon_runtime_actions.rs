@@ -6,8 +6,7 @@
 use super::{
     insert_container_and_loot_in_snap, instance_is_finished, plan_npc_group_spawns_in_snap,
     resolve_room_recipient, spawn_dungeon_object_order, spawn_dungeon_object_order_sync,
-    spawn_gate_ball, spawn_gate_ball_sync, wake_dungeon_system_handle, NpcSpawnOrder,
-    DEFAULT_CONTAINER_TYPE_ID,
+    spawn_gate_ball, spawn_gate_ball_sync, NpcSpawnOrder, DEFAULT_CONTAINER_TYPE_ID,
 };
 use crate::router::ServerContext;
 use crate::services::combat_crimewatch::combat_npc_ai::build_specialized_npc_spawn_item;
@@ -780,12 +779,13 @@ pub(crate) fn flush_trigger_effects_sync(deps: DungeonRuntimeDeps<'_>, sys_id: S
     despawn_dungeon_npc_ids_sync(deps, sys_handle_opt.as_ref(), &effects.despawn_npc_ids);
     if let Some(sh) = sys_handle_opt.as_ref() { for bid in &effects.despawn_other_balls { let _ = sh.remove_ball_sync(*bid); } }
     if !effects.spawn_gates.is_empty() || !effects.spawn_objects.is_empty() || !effects.spawn_npcs.is_empty() {
-        let sh = wake_dungeon_system_handle(deps.systems, sys_id);
-        for (gid, gpos, tid) in effects.spawn_gates { spawn_gate_ball_sync(&sh, gid, gpos, tid); }
-        if let Some(sde) = deps.sde {
-            for obj in &effects.spawn_objects { spawn_dungeon_object_order_sync(&sh, sde, obj); }
+        if let Some(sh) = sys_handle_opt.as_ref() {
+            for (gid, gpos, tid) in effects.spawn_gates { spawn_gate_ball_sync(sh, gid, gpos, tid); }
+            if let Some(sde) = deps.sde {
+                for obj in &effects.spawn_objects { spawn_dungeon_object_order_sync(sh, sde, obj); }
+            }
+            if !effects.spawn_npcs.is_empty() { spawn_dungeon_npc_orders_sync(deps, sys_id, sh, effects.spawn_npcs); }
         }
-        if !effects.spawn_npcs.is_empty() { spawn_dungeon_npc_orders_sync(deps, sys_id, &sh, effects.spawn_npcs); }
     }
     flush_trigger_notifications_and_completion_sync(
         deps, sys_id, effects.notify_actions, effects.progression_notices, effects.failed_notices, effects.completed_sites,
@@ -798,12 +798,13 @@ pub(crate) async fn flush_trigger_effects(deps: DungeonRuntimeDeps<'_>, sys_id: 
     despawn_dungeon_npc_ids(deps, sys_handle_opt.as_ref(), &effects.despawn_npc_ids).await;
     if let Some(sh) = sys_handle_opt.as_ref() { for bid in &effects.despawn_other_balls { let _ = sh.remove_ball(*bid).await; } }
     if !effects.spawn_gates.is_empty() || !effects.spawn_objects.is_empty() || !effects.spawn_npcs.is_empty() {
-        let sh = wake_dungeon_system_handle(deps.systems, sys_id);
-        for (gid, gpos, tid) in effects.spawn_gates { spawn_gate_ball(&sh, gid, gpos, tid).await; }
-        if let Some(sde) = deps.sde {
-            for obj in &effects.spawn_objects { spawn_dungeon_object_order(&sh, sde, obj).await; }
+        if let Some(sh) = sys_handle_opt.as_ref() {
+            for (gid, gpos, tid) in effects.spawn_gates { spawn_gate_ball(sh, gid, gpos, tid).await; }
+            if let Some(sde) = deps.sde {
+                for obj in &effects.spawn_objects { spawn_dungeon_object_order(sh, sde, obj).await; }
+            }
+            if !effects.spawn_npcs.is_empty() { spawn_dungeon_npc_orders(deps, sys_id, sh, effects.spawn_npcs).await; }
         }
-        if !effects.spawn_npcs.is_empty() { spawn_dungeon_npc_orders(deps, sys_id, &sh, effects.spawn_npcs).await; }
     }
     flush_trigger_notifications_and_completion_sync(
         deps, sys_id, effects.notify_actions, effects.progression_notices, effects.failed_notices, effects.completed_sites,

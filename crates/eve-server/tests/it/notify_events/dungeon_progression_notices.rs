@@ -224,6 +224,7 @@ async fn test_b36_progression_notifications() {
     s1.station_id = None;
     s1.ship_id = Some(ship_p1);
 
+    let sys_h = ctx.systems.get_or_spawn(NULLSEC_SYSTEM);
     let base_pos = [120_000_000.0, 0.0, 80_000_000.0];
     let inst_id = eve_server::services::pve_dungeon_runtime::spawn_sde_dungeon_runtime_instance(
         &ctx,
@@ -241,7 +242,6 @@ async fn test_b36_progression_notifications() {
         .expect("get_dungeon_instance_state");
     let entry_gate_id = dng_state.dict_get("entryGateBallID").and_then(|v| v.as_i64()).unwrap();
 
-    let sys_h = ctx.systems.get_or_spawn(NULLSEC_SYSTEM);
     let entry_gate_pos = sys_h.get_ball_snapshot(entry_gate_id).await.unwrap().unwrap().1.position;
     let _ = sys_h
         .spawn_ball_with_combat(

@@ -21,7 +21,9 @@ use crate::services::season_fsd::SeasonConfig;
 use eve_db::WorldRepository;
 use eve_sde::SolarSystemId;
 use glam::DVec3;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
+#[cfg(any(test, feature = "testkit"))]
+use std::collections::HashMap;
 
 type SeasonalNpcBuild = (
     eve_destiny::Ball,
@@ -61,7 +63,7 @@ enum SeasonalSpawnReservation {
         relay_pos: DVec3,
         npc_spawns: Vec<SeasonalNpcBuild>,
     },
-    AlreadyPresent(Vec<SeasonalEventSiteRecord>),
+    AlreadyPresent(#[cfg(any(test, feature = "testkit"))] Vec<SeasonalEventSiteRecord>),
     CooldownBlocked,
     Inactive,
 }
@@ -887,17 +889,28 @@ fn reserve_seasonal_site_in_snap(
             snap.pve_special_sites.sim_clock_sec = now_sec_res;
         }
         if let Some(existing) = snap.pve_special_sites.seasonal_event_sites.get(&sys_id) {
-            let active_existing: Vec<_> = existing
-                .iter()
-                .filter(|s| {
-                    seasonal_site_valid_in_snap(
-                        snap, sys_id, s, Some(live_season.season_id), now_ft_res, now_sec_res,
-                    )
-                })
-                .cloned()
-                .collect();
-            if !active_existing.is_empty() {
-                return SeasonalSpawnReservation::AlreadyPresent(active_existing);
+            #[cfg(any(test, feature = "testkit"))]
+            {
+                let active_existing: Vec<_> = existing
+                    .iter()
+                    .filter(|s| {
+                        seasonal_site_valid_in_snap(
+                            snap, sys_id, s, Some(live_season.season_id), now_ft_res, now_sec_res,
+                        )
+                    })
+                    .cloned()
+                    .collect();
+                if !active_existing.is_empty() {
+                    return SeasonalSpawnReservation::AlreadyPresent(active_existing);
+                }
+            }
+            #[cfg(not(any(test, feature = "testkit")))]
+            if existing.iter().any(|s| {
+                seasonal_site_valid_in_snap(
+                    snap, sys_id, s, Some(live_season.season_id), now_ft_res, now_sec_res,
+                )
+            }) {
+                return SeasonalSpawnReservation::AlreadyPresent();
             }
         }
         let mut cooldowns = load_seasonal_cooldown_store(snap);
