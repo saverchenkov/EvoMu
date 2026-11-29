@@ -831,7 +831,7 @@ pub(super) fn encode_destiny_updates_with_fx_floor(
         .iter()
         .any(|ev| matches!(ev, DestinyEvent::SetState { .. }));
     let batch_stamp = if has_set_state {
-        ballpark.map(|p| p.current_tick as u32).unwrap_or(stamp)
+        stamp
     } else {
         stamp.max(fx_floor_stamp)
     };

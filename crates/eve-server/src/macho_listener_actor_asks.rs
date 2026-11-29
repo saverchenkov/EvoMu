@@ -143,13 +143,14 @@ pub(super) async fn resync_set_state_with_sys_rx_with_mode_bounded(
 ) -> std::result::Result<Option<ResyncedSetState>, BridgeRpcError> {
     let ep = wire_state.current_epoch();
     for _ in 0..MAX_SET_STATE_RESYNC_ATTEMPTS {
+        let min_stamp = wire_state.wire_stamp_floor(ep);
         let (tick, events, updates_pyrep, watermark_seq) = if shared_structure_observer {
             let (tick, _state_kv, updates_pyrep, watermark_seq) = bounded_actor_ask(
                 wire_state,
                 "get_set_state_with_seq",
                 "set_state_resync",
                 ask_timeout,
-                sys_handle.get_set_state_with_seq(observer_ball_id),
+                sys_handle.get_set_state_with_seq_at(observer_ball_id, min_stamp),
             )
             .await?;
             (
@@ -172,7 +173,7 @@ pub(super) async fn resync_set_state_with_sys_rx_with_mode_bounded(
                 "drain_observer_updates_with_seq",
                 "set_state_resync",
                 ask_timeout,
-                sys_handle.drain_observer_updates_with_seq(observer_ball_id),
+                sys_handle.drain_observer_updates_with_seq_at(observer_ball_id, min_stamp),
             )
             .await?;
             sys_handle.record_warp_stops_from_events(&snapshot.1);
@@ -333,12 +334,13 @@ pub(super) async fn sync_in_space_ship_swap_destiny_bounded(
     ask_timeout: std::time::Duration,
 ) -> Option<ShipSwapDestinySync> {
     let mut ep = wire_state.ensure_in_space(Some(sys_id));
+    let min_stamp = wire_state.wire_stamp_floor(ep);
     let Ok((mut tick, mut events, mut updates_pyrep, watermark_seq)) = bounded_actor_ask(
         wire_state,
         "drain_observer_updates_with_seq",
         "ship_swap",
         ask_timeout,
-        sys_handle.drain_observer_updates_with_seq(new_ship_id),
+        sys_handle.drain_observer_updates_with_seq_at(new_ship_id, min_stamp),
     )
     .await
     else {
@@ -684,12 +686,13 @@ pub(super) async fn run_pre_dock_observer_ask_bounded(
     ),
     BridgeRpcError,
 > {
+    let min_stamp = wire_state.wire_stamp_floor(wire_state.current_epoch());
     let (tick, obs_evs, updates_pyrep, watermark_seq) = bounded_actor_ask(
         wire_state,
         "drain_observer_updates_with_seq",
         "pre_dock",
         ask_timeout,
-        sys_handle.drain_observer_updates_with_seq(obs_id),
+        sys_handle.drain_observer_updates_with_seq_at(obs_id, min_stamp),
     )
     .await?;
     let mut pre_dock_ticks = Vec::new();
@@ -777,12 +780,13 @@ pub(super) async fn run_pending_dock_settle_destiny_sync<W: AsyncWriteExt + Unpi
     ask_timeout: std::time::Duration,
 ) -> std::result::Result<(), ()> {
     let mut drain_ok = false;
+    let min_stamp = wire_state.wire_stamp_floor(wire_state.current_epoch());
     if let Ok((tick, events, updates_pyrep, watermark_seq)) = bounded_actor_ask(
         wire_state,
         "drain_observer_updates_with_seq",
         "pending_dock_settle",
         ask_timeout,
-        handle.drain_observer_updates_with_seq(plan.ship_id),
+        handle.drain_observer_updates_with_seq_at(plan.ship_id, min_stamp),
     )
     .await
     {

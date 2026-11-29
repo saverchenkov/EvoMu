@@ -650,6 +650,7 @@ fn test_ballpark_attribute_caps_damage_mjfg_cloak_and_grid_position_edges() {
     assert!(gpark.add_ball(obs_old));
     assert!(gpark.add_ball(mover));
     assert!(gpark.add_ball(obs_new));
+    gpark.step(1.0);
     gpark.observer_events.clear();
     assert!(gpark.set_ball_position(302, DVec3::new(30_000_500.0, 0.0, 0.0)));
     assert!(gpark.in_same_bubble(302, 303));

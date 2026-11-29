@@ -1097,6 +1097,8 @@ fn handoff_in_space_pilot_observer_in_actor(
     } else {
         None
     };
+    ctx.ballpark
+        .handoff_observer_same_tick_adds(from_ball_id, to_ball_id);
     let carried = ctx.ballpark.observer_events.remove(&from_ball_id);
     let target_queue = ctx.ballpark.observer_events.entry(to_ball_id).or_default();
     if let Some(prev_events) = carried {

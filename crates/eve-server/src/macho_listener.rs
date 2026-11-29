@@ -1812,12 +1812,15 @@ async fn execute_call_req_wire_inner(
                         let _ = drain_sys_rx_discarding_lag(sys_rx);
                     }
                 } else if let Some(old_handle) = ctx.systems.get_handle(old_sys_id) {
+                    let min_stamp = wire
+                        .wire_state
+                        .wire_stamp_floor(wire.wire_state.current_epoch());
                     match bounded_actor_ask(
                         wire.wire_state,
                         "drain_observer_updates_with_seq",
                         "cross_system_pre_detach",
                         ask_timeout,
-                        old_handle.drain_observer_updates_with_seq(old_obs_id),
+                        old_handle.drain_observer_updates_with_seq_at(old_obs_id, min_stamp),
                     )
                     .await
                     {
@@ -2197,12 +2200,15 @@ async fn execute_call_req_wire_inner(
                     }
                 }
             } else {
+                let min_stamp = wire
+                    .wire_state
+                    .wire_stamp_floor(wire.wire_state.current_epoch());
                 match bounded_actor_ask(
                     wire.wire_state,
                     "drain_observer_updates_with_seq",
                     "post_rpc",
                     ask_timeout,
-                    sys_handle.drain_observer_updates_with_seq(observer_id),
+                    sys_handle.drain_observer_updates_with_seq_at(observer_id, min_stamp),
                 )
                 .await
                 {

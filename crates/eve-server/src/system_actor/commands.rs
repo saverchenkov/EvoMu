@@ -203,6 +203,9 @@ pub enum SystemCommand {
     /// watermark at the instant the `SetState` snapshot was encoded (`#1461`).
     GetSetStateWithSeq {
         observer_ball_id: BallId,
+        /// Optional per-session wire stamp floor (`#933`): encodes `SetState` at
+        /// `max(ballpark.current_tick, min_stamp)` without mutating `ballpark.current_tick`.
+        min_stamp: Option<u32>,
         reply: oneshot::Sender<Result<(u64, PyRep, PyRep, u64), String>>,
     },
     CurrentTick {
@@ -218,6 +221,9 @@ pub enum SystemCommand {
     },
     DrainObserverUpdatesWithSeq {
         observer_ball_id: BallId,
+        /// Optional per-session wire stamp floor (`#933`): encodes drained updates at
+        /// `>= min_stamp` without mutating `ballpark.current_tick`.
+        min_stamp: Option<u32>,
         reply: oneshot::Sender<(u64, Vec<DestinyEvent>, PyRep, u64)>,
     },
     ApplyDamage {

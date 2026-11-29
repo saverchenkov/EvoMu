@@ -384,6 +384,7 @@ async fn test_r8_511_mobile_depot_anchoring_cleanup_shield_resists_and_mmju_rest
             ..Default::default()
         },
     );
+    bp.step(1.0);
     let _ = bp.drain_observer_events(obs_id);
     let db_opt = Some(Arc::clone(&ctx.db));
     let sde_opt = Some(Arc::clone(&ctx.sde));

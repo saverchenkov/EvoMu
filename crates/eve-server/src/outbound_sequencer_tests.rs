@@ -927,69 +927,93 @@ fn attach_hoists_do_sim_clock_rebase_before_pending_ticks_and_set_state_1085() {
 
 #[test]
 fn server_normalizer_splits_same_tick_add_then_remove_preserving_strict_invariants() {
+    let mut bp = eve_destiny::Ballpark::new(30_000_142);
+    bp.current_tick = 10;
+    let mk_ball = |id: i64, x: f64| eve_destiny::Ball {
+        id,
+        type_id: 587,
+        position: eve_destiny::DVec3::new(x, 0.0, 0.0),
+        velocity: eve_destiny::DVec3::ZERO,
+        max_velocity: 300.0,
+        inertia: 2.5,
+        mass: 1_000_000.0,
+        radius: 40.0,
+        speed_fraction: 0.0,
+        mode: eve_destiny::MovementMode::Stop,
+    };
+    bp.add_ball(mk_ball(1, 0.0));
+    bp.queue_set_state(1);
+
     let mut wire = SessionWireState::new(98_113_501, 9101);
     let ep = wire.enter_space(Some(30_000_142));
 
+    let init_evs = bp.drain_observer_events(1);
     let init = DestinyBatch::new(
         ep,
         10,
         true,
-        named_update(10, "SetState", vec![PyRep::keyval([("ego", PyRep::Integer(1))])]),
+        eve_destiny::wire::encode_destiny_updates(10, &init_evs, Some(&bp)),
     );
     assert!(sequence_tick(&mut wire, init).is_some());
 
-    // Same-stamp AddBalls2(202) + OnDamageStateChange(202) + RemoveBall(202) at stamp 11.
-    let batch = DestinyBatch::new(
+    // Step to tick 11, then producer-side add + same-tick remove of 202 defers RemoveBalls([202]) to tick 12.
+    bp.step(1.0);
+    assert_eq!(bp.current_tick, 11);
+    assert!(bp.add_ball(mk_ball(202, 500.0)));
+    assert!(bp.remove_ball(202).is_some());
+
+    let tick11_evs = bp.drain_observer_events(1);
+    let batch_11 = DestinyBatch::new(
         ep,
         11,
         false,
-        PyRep::List(vec![
-            named_entry(11, "AddBalls2", vec![PyRep::Integer(202)]),
-            named_entry(11, "OnDamageStateChange", vec![PyRep::Integer(202), PyRep::Integer(0)]),
-            named_entry(11, "RemoveBall", vec![PyRep::Integer(202)]),
-        ]),
+        eve_destiny::wire::encode_destiny_updates(11, &tick11_evs, Some(&bp)),
     );
-    let split = normalize_server_destiny_batch(&mut wire, batch);
-    assert_eq!(split.len(), 2, "same-tick Add+Remove must split into S and S+1");
-    assert_eq!(split[0].stamp, 11);
-    assert_eq!(split[1].stamp, 12);
+    let pass_11 = normalize_server_destiny_batch(&mut wire, batch_11);
+    assert_eq!(pass_11.len(), 1);
+    assert_eq!(pass_11[0].stamp, 11);
+    let (frame_11, _) = sequence_tick_with_events(&mut wire, pass_11.into_iter().next().unwrap());
+    let frame_11 = frame_11.expect("tick 11 AddBalls2 emitted");
+    assert_eq!(frame_actions(&frame_11), Some(vec!["AddBalls2"]));
+    assert!(wire.materialized.contains(&202));
 
-    let mut frames = Vec::new();
-    for b in split {
-        let (frame_opt, _) = sequence_tick_with_events(&mut wire, b);
-        if let Some(f) = frame_opt {
-            frames.push(f);
-        }
-    }
-    assert_eq!(frames.len(), 2);
-    assert_eq!(frame_actions(&frames[1]), Some(vec!["RemoveBalls"]));
+    bp.step(1.0);
+    assert_eq!(bp.current_tick, 12);
+    let tick12_evs = bp.drain_observer_events(1);
+    let batch_12 = DestinyBatch::new(
+        ep,
+        12,
+        false,
+        eve_destiny::wire::encode_destiny_updates(12, &tick12_evs, Some(&bp)),
+    );
+    let pass_12 = normalize_server_destiny_batch(&mut wire, batch_12);
+    assert_eq!(pass_12.len(), 1);
+    assert_eq!(pass_12[0].stamp, 12);
+    let (frame_12, _) = sequence_tick_with_events(&mut wire, pass_12.into_iter().next().unwrap());
+    let frame_12 = frame_12.expect("tick 12 deferred RemoveBalls emitted");
+    assert_eq!(frame_actions(&frame_12), Some(vec!["RemoveBalls"]));
     assert!(!wire.materialized.contains(&202));
     assert_eq!(wire.sequencer_counters().invariant_violations, 0);
 
-    // Next update still arriving at server tick 11 must clamp up to 12 instead of dropping as a jolt.
-    let same_tick_followup = DestinyBatch::new(
+    // Clean advance at stamp 12 still succeeds without jolt; genuine regression (< 12) drops.
+    let followup = DestinyBatch::new(
         ep,
-        11,
+        12,
         false,
-        named_update(11, "AddBalls2", vec![PyRep::Integer(303)]),
+        named_update(12, "AddBalls2", vec![PyRep::Integer(303)]),
     );
-    let followup_batches = normalize_server_destiny_batch(&mut wire, same_tick_followup);
-    assert_eq!(followup_batches.len(), 1);
-    assert_eq!(followup_batches[0].stamp, 12);
-    let f_followup = sequence_tick(&mut wire, followup_batches.into_iter().next().unwrap())
-        .expect("clamped same-server-tick followup must not drop as jolt");
+    let f_followup = sequence_tick(&mut wire, followup).expect("same-stamp followup succeeds");
     match f_followup {
         OutFrame::DoDestinyUpdate { stamp, .. } => assert_eq!(stamp, 12),
         other => panic!("expected DoDestinyUpdate, got {other:?}"),
     }
     assert_eq!(wire.sequencer_counters().prevented_jolts, 0);
 
-    // Genuine regression below source tick 11 (< 11) must still trigger prevented_jolt drop.
     let genuine_backstep = DestinyBatch::new(
         ep,
-        10,
+        11,
         false,
-        named_update(10, "Stop", vec![PyRep::Integer(303)]),
+        named_update(11, "Stop", vec![PyRep::Integer(303)]),
     );
     for b in normalize_server_destiny_batch(&mut wire, genuine_backstep) {
         assert!(sequence_tick(&mut wire, b).is_none());
@@ -999,10 +1023,42 @@ fn server_normalizer_splits_same_tick_add_then_remove_preserving_strict_invarian
 
 #[test]
 fn server_normalizer_partitions_remove_balls_and_handles_readd_and_detach() {
+    let mut bp = eve_destiny::Ballpark::new(30_000_142);
+    let mk_ball = |id: i64, x: f64| eve_destiny::Ball {
+        id,
+        type_id: 587,
+        position: eve_destiny::DVec3::new(x, 0.0, 0.0),
+        velocity: eve_destiny::DVec3::ZERO,
+        max_velocity: 300.0,
+        inertia: 2.5,
+        mass: 1_000_000.0,
+        radius: 40.0,
+        speed_fraction: 0.0,
+        mode: eve_destiny::MovementMode::Stop,
+    };
+    bp.add_ball(mk_ball(1, 0.0));
+    bp.queue_set_state(1);
+    assert!(bp.add_ball(mk_ball(202, 500.0)));
+    assert!(bp.remove_ball(202).is_some());
+    let attach_evs = bp.drain_observer_events(1);
+    let attach_batch = DestinyBatch::new(
+        1,
+        1,
+        true,
+        eve_destiny::wire::encode_destiny_updates(1, &attach_evs, Some(&bp)),
+    );
+    bp.step(1.0); // tick 2: deferred RemoveBalls([202])
+    let tick2_evs = bp.drain_observer_events(1);
+    let followup_2 = DestinyBatch::new(
+        1,
+        2,
+        false,
+        eve_destiny::wire::encode_destiny_updates(2, &tick2_evs, Some(&bp)),
+    );
+
     let mut wire = SessionWireState::new(98_113_502, 9102);
     let ep = wire.enter_space(Some(30_000_142));
-
-    // Attach batch containing SetState(ego=1) + AddBalls2(202) + RemoveBall(202) at stamp 1.
+    assert_eq!(ep, 1);
     let attach_outcome = sequence_server_rpc_with_events(
         &mut wire,
         RpcCompletion {
@@ -1010,18 +1066,10 @@ fn server_normalizer_partitions_remove_balls_and_handles_readd_and_detach() {
             response_frame: PyRep::Integer(1),
             session_change_frame: None,
             pending_tick_batches: vec![],
-            destiny_drain: DestinyDrain::Attach {
+            destiny_drain: DestinyDrain::AttachSequence {
                 epoch: ep,
-                set_state: DestinyBatch::new(
-                    ep,
-                    1,
-                    true,
-                    PyRep::List(vec![
-                        named_entry(1, "SetState", vec![PyRep::keyval([("ego", PyRep::Integer(1))])]),
-                        named_entry(1, "AddBalls2", vec![PyRep::Integer(202)]),
-                        named_entry(1, "RemoveBall", vec![PyRep::Integer(202)]),
-                    ]),
-                ),
+                set_state: attach_batch,
+                followups: vec![followup_2],
             },
             notifications: vec![],
             item_change_before_session_change: false,
@@ -1041,14 +1089,41 @@ fn server_normalizer_partitions_remove_balls_and_handles_readd_and_detach() {
     assert!(!wire.materialized.contains(&202));
 
     // At stamp 10, materialize 555 cleanly.
+    for _ in 2..10 {
+        bp.step(1.0);
+        let _ = bp.drain_observer_events(1);
+    }
+    assert_eq!(bp.current_tick, 10);
+    assert!(bp.add_ball(mk_ball(555, 600.0)));
+    let ev_10 = bp.drain_observer_events(1);
     assert!(sequence_tick(
         &mut wire,
-        DestinyBatch::new(ep, 10, false, named_update(10, "AddBalls2", vec![PyRep::Integer(555)])),
+        DestinyBatch::new(
+            ep,
+            10,
+            false,
+            eve_destiny::wire::encode_destiny_updates(10, &ev_10, Some(&bp)),
+        ),
     )
     .is_some());
 
-    // At stamp 12, partial RemoveBalls([555, 666]) after AddBalls2(666) must keep 555 at 12
-    // and defer only 666 to 13, while Add->Remove->Add for 777 preserves causal re-add at 13.
+    // Step to tick 12: partial remove_balls_batch(&[555, 666]) after add_ball(666) keeps 555 at 12
+    // and defers 666 to 13, while add(777)->remove(777)->add(777) cancels stale removal of 777.
+    bp.step(1.0);
+    bp.step(1.0);
+    let _ = bp.drain_observer_events(1);
+    assert_eq!(bp.current_tick, 12);
+    assert!(bp.add_ball(mk_ball(666, 700.0)));
+    assert_eq!(bp.remove_balls_batch(&[555, 666]).len(), 2);
+    assert!(bp.add_ball(mk_ball(777, 800.0)));
+    assert!(bp.remove_ball(777).is_some());
+    assert!(bp.add_ball(mk_ball(777, 810.0)));
+    let ev_12 = bp.drain_observer_events(1);
+
+    bp.step(1.0);
+    assert_eq!(bp.current_tick, 13);
+    let ev_13 = bp.drain_observer_events(1);
+
     let outcome = sequence_server_rpc_with_events(
         &mut wire,
         RpcCompletion {
@@ -1059,23 +1134,14 @@ fn server_normalizer_partitions_remove_balls_and_handles_readd_and_detach() {
                 ep,
                 12,
                 false,
-                PyRep::List(vec![
-                    named_entry(12, "AddBalls2", vec![PyRep::Integer(666)]),
-                    make_remove_balls_entry(12, &[555, 666]),
-                    named_entry(12, "AddBalls2", vec![PyRep::Integer(777)]),
-                    make_remove_balls_entry(12, &[777]),
-                    named_entry(12, "AddBalls2", vec![PyRep::Integer(777)]),
-                ]),
+                eve_destiny::wire::encode_destiny_updates(12, &ev_12, Some(&bp)),
             )],
             destiny_drain: DestinyDrain::Detach {
                 pre_detach: Some(DestinyBatch::new(
                     ep,
-                    12,
+                    13,
                     false,
-                    PyRep::List(vec![
-                        named_entry(12, "AddBalls2", vec![PyRep::Integer(888)]),
-                        make_remove_balls_entry(12, &[888]),
-                    ]),
+                    eve_destiny::wire::encode_destiny_updates(13, &ev_13, Some(&bp)),
                 )),
             },
             notifications: vec![],
@@ -1090,7 +1156,7 @@ fn server_normalizer_partitions_remove_balls_and_handles_readd_and_detach() {
             _ => None,
         })
         .collect();
-    assert_eq!(destiny_stamps, vec![12, 13, 14]);
+    assert_eq!(destiny_stamps, vec![12, 13]);
     assert!(matches!(wire.destiny, DestinyStream::Detached));
     assert_eq!(wire.sequencer_counters().invariant_violations, 0);
 }
@@ -1191,7 +1257,7 @@ fn direct_drain_remove_tombstones_reordered_same_stamp_addballs2_and_raw_remove_
 }
 
 #[test]
-fn reattach_set_state_preserves_same_stamp_and_clamps_below_wire_floor() {
+fn reattach_set_state_preserves_same_stamp_drops_below_wire_floor_and_accepts_producer_floor() {
     let fr = Arc::new(FlightRecorder::new());
     let mut wire = SessionWireState::new(98_116_901, 9601).with_flight_recorder(Arc::clone(&fr));
     wire.set_invariant_validator_mode(InvariantValidatorMode::RecordAndEmit);
@@ -1234,11 +1300,8 @@ fn reattach_set_state_preserves_same_stamp_and_clamps_below_wire_floor() {
     // Suppose an FX-floored delta bumped this wire's last emitted stamp to 43 while ballpark tick is 41.
     let fx_delta = DestinyBatch::new(ep, 43, false, dummy_updates("OnSpecialFX", 43));
     assert!(sequence_tick(&mut wire, fx_delta).is_some());
+    assert_eq!(wire.wire_stamp_floor(ep), Some(43));
 
-    // Subsequent lag transition + SetState stamped at current_tick = 41 must clamp ONLY this session's
-    // SetState wire stamp (including KeyVal["stamp"], binary state header bytes[1..5], and damageState
-    // stamps) up to 43 so INV_MONOTONIC_STAMP and V24 ReadFullStateFromStream consistency hold.
-    assert_eq!(wire.on_broadcast_lagged(), Some(ep));
     let mut bp = eve_destiny::Ballpark::new(30_000_142);
     bp.current_tick = 41;
     bp.add_ball(eve_destiny::Ball {
@@ -1257,15 +1320,50 @@ fn reattach_set_state_preserves_same_stamp_and_clamps_below_wire_floor() {
         cs.shield_hp = 120.0;
         cs.max_shield_hp = 200.0;
     }
-    let set_state_payload = eve_destiny::wire::encode_set_state_payload(&bp, 5001);
-    let lag_resync = DestinyBatch::new(
+
+    // 1. Fail-closed while Live: stale SetState stamped at 41 (< wire_stamp_floor 43) must drop
+    //    without mutating bytes, preserving wire monotonicity and requesting resync.
+    let stale_payload = eve_destiny::wire::encode_set_state_payload(&bp, 5001);
+    let stale_live_resync = DestinyBatch::new(
         ep,
         41,
         true,
-        named_update(41, "SetState", vec![set_state_payload]),
+        named_update(41, "SetState", vec![stale_payload.clone()]),
     );
-    let (resync_frame, _) = sequence_tick_with_events(&mut wire, lag_resync);
-    match resync_frame.expect("lag resync SetState emitted") {
+    let stale_live_outcome = wire.accept_destiny_batch_with_reason(stale_live_resync);
+    assert_eq!(
+        stale_live_outcome,
+        AcceptDestinyOutcome::Dropped {
+            epoch: ep,
+            stamp: 41,
+            reason: "set_state_below_wire_floor:41<43".to_string(),
+        }
+    );
+
+    // 2. Fail-closed after lag transition (`AwaitingSetState`): stale SetState at 41 (< 43) must
+    //    likewise drop with `set_state_below_wire_floor:41<43` and keep awaiting_tick_set_state_resync.
+    assert_eq!(wire.on_broadcast_lagged(), Some(ep));
+    let stale_awaiting_resync = DestinyBatch::new(
+        ep,
+        41,
+        true,
+        named_update(41, "SetState", vec![stale_payload]),
+    );
+    let (stale_frame, stale_events) = sequence_tick_with_events(&mut wire, stale_awaiting_resync);
+    assert!(stale_frame.is_none());
+    assert!(stale_events
+        .iter()
+        .any(|ev| ev.reason == "set_state_below_wire_floor:41<43"));
+    assert!(wire.needs_awaiting_set_state_resync());
+    assert_eq!(wire.destiny, DestinyStream::AwaitingSetState { epoch: ep });
+
+    // 3. Producer-stamped SetState at `wire_stamp_floor(ep) == 43` while `bp.current_tick == 41`
+    //    passes cleanly with untouched wire/KeyVal/binary/damageState stamps == 43.
+    let wire_floor = wire.wire_stamp_floor(ep).expect("wire floor 43");
+    let resync_update = eve_destiny::wire::encode_set_state_update_at(&bp, 5001, wire_floor);
+    let producer_resync = DestinyBatch::new(ep, wire_floor, true, PyRep::List(vec![resync_update]));
+    let (resync_frame, _) = sequence_tick_with_events(&mut wire, producer_resync);
+    match resync_frame.expect("producer-floored SetState emitted") {
         OutFrame::DoDestinyUpdate { stamp, has_set_state, updates, .. } => {
             assert!(has_set_state);
             assert_eq!(stamp, 43);
@@ -1292,7 +1390,7 @@ fn reattach_set_state_preserves_same_stamp_and_clamps_below_wire_floor() {
             };
             let (_, header_stamp, decoded_balls) =
                 eve_destiny::wire::decode_add_balls(state_bytes).expect("decode SetState binary buffer");
-            assert_eq!(header_stamp, 43, "SetState binary bytes[1..5] must match clamped stamp");
+            assert_eq!(header_stamp, 43, "SetState binary bytes[1..5] must match producer wire stamp");
             assert_eq!(decoded_balls.len(), 1);
             let Some(PyRep::Dict(damage_entries)) = kv.get("damageState") else {
                 panic!("expected damageState Dict");
@@ -1308,13 +1406,15 @@ fn reattach_set_state_preserves_same_stamp_and_clamps_below_wire_floor() {
                 assert_eq!(
                     shield_tuple[2],
                     PyRep::Integer(43),
-                    "damageState shield stamp must match clamped SetState wire stamp"
+                    "damageState shield stamp must match producer SetState wire stamp"
                 );
             }
         }
         other => panic!("expected DoDestinyUpdate, got {other:?}"),
     }
+    assert_eq!(bp.current_tick, 41);
     assert_eq!(wire.sequencer_counters().invariant_violations, 0);
+    assert!(!wire.needs_awaiting_set_state_resync());
     assert_eq!(
         wire.destiny,
         DestinyStream::Live {

@@ -58,7 +58,7 @@ pub(in crate::system_actor) use eve_db::lock_rank::{
     held_lock_ranks, AnyRwLock, RankedMutex, RankedRwLock, RANK_LEAF, RANK_SERVICE_STATE,
     RANK_SYSTEM_REGISTRY,
 };
-use eve_destiny::wire::{encode_set_state_payload, encode_set_state_update};
+use eve_destiny::wire::{encode_set_state_payload_at, encode_set_state_update_at};
 pub(in crate::system_actor) use eve_destiny::{Ball, BallId, Ballpark, DestinyEvent, SlimItemMeta};
 pub(in crate::system_actor) use eve_proto::PyRep;
 pub(in crate::system_actor) use eve_sde::{SdeRegistry, SolarSystemId};
@@ -80,6 +80,7 @@ fn drain_observer_updates_in_actor(
     ballpark: &mut Ballpark,
     db_opt: &Option<Arc<eve_db::WorldRepository>>,
     observer_ball_id: BallId,
+    min_stamp: Option<u32>,
     last_visible_stamp_actor: &std::sync::atomic::AtomicU64,
     last_fx_stamp_actor: &std::sync::atomic::AtomicU64,
     broadcast_seq_gate: &std::sync::Mutex<u64>,
@@ -88,7 +89,8 @@ fn drain_observer_updates_in_actor(
     let events = ballpark.drain_observer_events(observer_ball_id);
     // `#1169`: `Ballpark::current_tick` increments exclusively inside `Ballpark::step` when `1.0 s`
     // of simulated physics is integrated — never inside `DrainObserverUpdates`.
-    let stamp = ballpark.current_tick as u32;
+    let tick_stamp = ballpark.current_tick as u32;
+    let stamp = tick_stamp.max(min_stamp.unwrap_or(0));
     let fx_floor = last_visible_stamp_actor
         .load(std::sync::atomic::Ordering::Acquire)
         .max(last_fx_stamp_actor.load(std::sync::atomic::Ordering::Acquire))
@@ -100,20 +102,24 @@ fn drain_observer_updates_in_actor(
         Some(ballpark),
         Some(last_fx_stamp_actor),
     );
-    if !events.is_empty()
-        && !events
-            .iter()
-            .any(|ev| matches!(ev, DestinyEvent::SetState { .. }))
-    {
+    let has_set_state = events
+        .iter()
+        .any(|ev| matches!(ev, DestinyEvent::SetState { .. }));
+    if !events.is_empty() && !has_set_state {
         last_visible_stamp_actor.fetch_max(
-            u64::from(stamp.max(fx_floor)),
+            u64::from(tick_stamp.max(fx_floor)),
             std::sync::atomic::Ordering::AcqRel,
         );
     }
+    let return_tick = if min_stamp.is_some() || has_set_state {
+        u64::from(stamp)
+    } else {
+        ballpark.current_tick
+    };
     let broadcast_seq = *broadcast_seq_gate
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    (ballpark.current_tick, events, pyrep, broadcast_seq, slim_changed)
+    (return_tick, events, pyrep, broadcast_seq, slim_changed)
 }
 
 /// Builds a `SetState` payload + `DoDestinyUpdate` list for `observer_ball_id` and snapshots the
@@ -122,6 +128,7 @@ fn get_set_state_in_actor(
     ballpark: &Ballpark,
     solar_system_id: SolarSystemId,
     observer_ball_id: BallId,
+    min_stamp: Option<u32>,
     last_visible_stamp_actor: &std::sync::atomic::AtomicU64,
     broadcast_seq_gate: &std::sync::Mutex<u64>,
 ) -> Result<(u64, PyRep, PyRep, u64), String> {
@@ -130,15 +137,17 @@ fn get_set_state_in_actor(
             ballpark.current_tick,
             std::sync::atomic::Ordering::AcqRel,
         );
-        let payload = encode_set_state_payload(ballpark, observer_ball_id);
-        let update_list = PyRep::List(vec![encode_set_state_update(
+        let stamp = (ballpark.current_tick as u32).max(min_stamp.unwrap_or(0));
+        let payload = encode_set_state_payload_at(ballpark, observer_ball_id, stamp);
+        let update_list = PyRep::List(vec![encode_set_state_update_at(
             ballpark,
             observer_ball_id,
+            stamp,
         )]);
         let broadcast_seq = *broadcast_seq_gate
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        Ok((ballpark.current_tick, payload, update_list, broadcast_seq))
+        Ok((u64::from(stamp), payload, update_list, broadcast_seq))
     } else {
         Err(format!(
             "Observer ball {observer_ball_id} not in system {solar_system_id}"
@@ -1278,6 +1287,7 @@ fn handle_remaining_actor_command(
                                     ballpark,
                                     solar_system_id,
                                     observer_ball_id,
+                                    None,
                                     last_visible_stamp_actor,
                                     broadcast_seq_gate_actor,
                                 )
@@ -1288,12 +1298,14 @@ fn handle_remaining_actor_command(
                             }
                             SystemCommand::GetSetStateWithSeq {
                                 observer_ball_id,
+                                min_stamp,
                                 reply,
                             } => {
                                 let res = get_set_state_in_actor(
                                     ballpark,
                                     solar_system_id,
                                     observer_ball_id,
+                                    min_stamp,
                                     last_visible_stamp_actor,
                                     broadcast_seq_gate_actor,
                                 );
@@ -1308,6 +1320,7 @@ fn handle_remaining_actor_command(
                                         ballpark,
                                         db_opt,
                                         observer_ball_id,
+                                        None,
                                         last_visible_stamp_actor,
                                         last_fx_stamp_actor,
                                         broadcast_seq_gate_actor,
@@ -1317,6 +1330,7 @@ fn handle_remaining_actor_command(
                             }
                             SystemCommand::DrainObserverUpdatesWithSeq {
                                 observer_ball_id,
+                                min_stamp,
                                 reply,
                             } => {
                                 let (tick, events, pyrep, seq, slim_changed) =
@@ -1324,6 +1338,7 @@ fn handle_remaining_actor_command(
                                         ballpark,
                                         db_opt,
                                         observer_ball_id,
+                                        min_stamp,
                                         last_visible_stamp_actor,
                                         last_fx_stamp_actor,
                                         broadcast_seq_gate_actor,

@@ -2837,7 +2837,12 @@ fn test_1531_canonical_ballpark_and_sequencer_emit_remove_balls() {
         )]
     );
 
-    // 3. `OutboundSequencer` deferred removal always emits `RemoveBalls([id])`, never `RemoveBall`.
+    // 3. Producer-deferred same-tick removal always emits `RemoveBalls([id])`, never `RemoveBall`.
+    let mut bp3 = Ballpark::new(30_000_142);
+    bp3.current_tick = 10;
+    bp3.add_ball(make_ball(observer_ship_id, 0.0));
+    bp3.queue_set_state(observer_ship_id);
+    let ev_set_state = bp3.drain_observer_events(observer_ship_id);
     let mut wire = SessionWireState::new(98_153_101, 9101);
     let ep = wire.enter_space(Some(30_000_142));
     assert!(sequence_tick(
@@ -2846,55 +2851,53 @@ fn test_1531_canonical_ballpark_and_sequencer_emit_remove_balls() {
             ep,
             10,
             true,
-            PyRep::List(vec![PyRep::Tuple(vec![
-                PyRep::Integer(10),
-                PyRep::Tuple(vec![
-                    PyRep::String("SetState".into()),
-                    PyRep::Tuple(vec![PyRep::keyval([("ego", PyRep::Integer(observer_ship_id))])]),
-                ]),
-            ])]),
+            encode_destiny_updates(10, &ev_set_state, Some(&bp3)),
         ),
     )
     .is_some());
-    let deferred = normalize_server_destiny_batch(
+
+    bp3.step(1.0);
+    assert_eq!(bp3.current_tick, 11);
+    bp3.add_ball(make_ball(scout_id, 600.0));
+    assert!(bp3.remove_ball(scout_id).is_some());
+    let ev_tick11 = bp3.drain_observer_events(observer_ship_id);
+    let pass_tick11 = normalize_server_destiny_batch(
         &mut wire,
         DestinyBatch::new(
             ep,
             11,
             false,
-            PyRep::List(vec![
-                PyRep::Tuple(vec![
-                    PyRep::Integer(11),
-                    PyRep::Tuple(vec![
-                        PyRep::String("AddBalls2".into()),
-                        PyRep::Tuple(vec![PyRep::Integer(scout_id)]),
-                    ]),
-                ]),
-                PyRep::Tuple(vec![
-                    PyRep::Integer(11),
-                    PyRep::Tuple(vec![
-                        PyRep::String("RemoveBalls".into()),
-                        PyRep::Tuple(vec![PyRep::List(vec![PyRep::Integer(scout_id)])]),
-                    ]),
-                ]),
-            ]),
+            encode_destiny_updates(11, &ev_tick11, Some(&bp3)),
         ),
     );
-    assert_eq!(deferred.len(), 2);
-    assert_eq!(deferred[1].stamp, 12);
+    assert_eq!(pass_tick11.len(), 1);
+    assert!(matches!(
+        sequence_tick(&mut wire, pass_tick11.into_iter().next().unwrap()),
+        Some(OutFrame::DoDestinyUpdate { stamp: 11, .. })
+    ));
+
+    bp3.step(1.0);
+    assert_eq!(bp3.current_tick, 12);
+    let ev_tick12 = bp3.drain_observer_events(observer_ship_id);
+    let deferred = normalize_server_destiny_batch(
+        &mut wire,
+        DestinyBatch::new(
+            ep,
+            12,
+            false,
+            encode_destiny_updates(12, &ev_tick12, Some(&bp3)),
+        ),
+    );
+    assert_eq!(deferred.len(), 1);
+    assert_eq!(deferred[0].stamp, 12);
     assert_eq!(
-        collect_destiny_actions_from_list(&deferred[1].updates),
+        collect_destiny_actions_from_list(&deferred[0].updates),
         vec![(
             "RemoveBalls".into(),
             vec![PyRep::List(vec![PyRep::Integer(scout_id)])],
         )]
     );
-    let mut deferred_iter = deferred.into_iter();
-    assert!(matches!(
-        sequence_tick(&mut wire, deferred_iter.next().unwrap()),
-        Some(OutFrame::DoDestinyUpdate { stamp: 11, .. })
-    ));
-    let out = sequence_tick(&mut wire, deferred_iter.next().unwrap());
+    let out = sequence_tick(&mut wire, deferred.into_iter().next().unwrap());
     match out {
         Some(OutFrame::DoDestinyUpdate { stamp: 12, updates, .. }) => {
             assert_eq!(

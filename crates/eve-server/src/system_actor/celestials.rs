@@ -1263,9 +1263,18 @@ impl SystemHandle {
         &self,
         observer_ball_id: BallId,
     ) -> Result<(u64, PyRep, PyRep, u64), String> {
+        self.get_set_state_with_seq_at(observer_ball_id, None).await
+    }
+
+    pub async fn get_set_state_with_seq_at(
+        &self,
+        observer_ball_id: BallId,
+        min_stamp: Option<u32>,
+    ) -> Result<(u64, PyRep, PyRep, u64), String> {
         let (tx, rx) = oneshot::channel();
         self.send_actor_cmd(SystemCommand::GetSetStateWithSeq {
                 observer_ball_id,
+                min_stamp,
                 reply: tx,
             })
             .await
@@ -1305,9 +1314,21 @@ impl SystemHandle {
         &self,
         observer_ball_id: BallId,
     ) -> Result<(u64, Vec<DestinyEvent>, PyRep, u64), String> {
+        self.drain_observer_updates_with_seq_at(observer_ball_id, None)
+            .await
+    }
+
+    /// Like [`Self::drain_observer_updates_with_seq`], encoding updates at `>= min_stamp` when
+    /// provided (`#933`) without advancing `Ballpark::current_tick`.
+    pub async fn drain_observer_updates_with_seq_at(
+        &self,
+        observer_ball_id: BallId,
+        min_stamp: Option<u32>,
+    ) -> Result<(u64, Vec<DestinyEvent>, PyRep, u64), String> {
         let (tx, rx) = oneshot::channel();
         self.send_actor_cmd(SystemCommand::DrainObserverUpdatesWithSeq {
                 observer_ball_id,
+                min_stamp,
                 reply: tx,
             })
             .await

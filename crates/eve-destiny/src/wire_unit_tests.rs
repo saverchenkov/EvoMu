@@ -1728,3 +1728,65 @@ fn slim_item_dict_emits_finite_dun_rotation_when_present() {
         "non-finite dunRotation must be omitted"
     );
 }
+
+#[test]
+fn encode_set_state_at_and_destiny_event_use_explicit_wire_stamp_preserving_park_tick() {
+    let mut park = Ballpark::new(30_000_142);
+    park.current_tick = 41;
+    park.add_ball(sample_ball(5001, MovementMode::Stop));
+    park.combat_states.insert(
+        5001,
+        CombatState {
+            shield_hp: 120.0,
+            max_shield_hp: 200.0,
+            ..Default::default()
+        },
+    );
+
+    let wire_stamp = 43_u32;
+    for update in [
+        encode_set_state_update_at(&park, 5001, wire_stamp),
+        encode_destiny_event(
+            wire_stamp,
+            &DestinyEvent::SetState {
+                observer_ball_id: 5001,
+            },
+            Some(&park),
+        ),
+    ] {
+        let PyRep::Tuple(outer) = update else {
+            panic!("expected (stamp, (\"SetState\", (payload,)))");
+        };
+        assert_eq!(outer[0], PyRep::Integer(43));
+        let PyRep::Tuple(action_pair) = &outer[1] else {
+            panic!("expected action pair");
+        };
+        assert_eq!(action_pair[0].as_str(), Some("SetState"));
+        let PyRep::Tuple(args) = &action_pair[1] else {
+            panic!("expected args tuple");
+        };
+        let PyRep::KeyVal(kv) = &args[0] else {
+            panic!("expected KeyVal payload");
+        };
+        assert_eq!(kv.get("stamp"), Some(&PyRep::Integer(43)));
+        let Some(PyRep::Bytes(state_bytes)) = kv.get("state") else {
+            panic!("expected binary state bytes");
+        };
+        let (_, header_stamp, decoded) =
+            decode_add_balls(state_bytes).expect("decode SetState binary buffer");
+        assert_eq!(header_stamp, 43);
+        assert_eq!(decoded.len(), 1);
+        let Some(PyRep::Dict(dmg)) = kv.get("damageState") else {
+            panic!("expected damageState dict");
+        };
+        let (_, dmg_val) = &dmg[0];
+        let PyRep::Tuple(dmg_outer) = dmg_val else {
+            panic!("expected damage outer tuple");
+        };
+        let PyRep::Tuple(shield_tuple) = &dmg_outer[0] else {
+            panic!("expected shield inner tuple");
+        };
+        assert_eq!(shield_tuple[2], PyRep::Integer(43));
+    }
+    assert_eq!(park.current_tick, 41, "Ballpark::current_tick must not be mutated");
+}

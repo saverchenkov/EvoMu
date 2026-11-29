@@ -1,10 +1,9 @@
 use super::*;
 use crate::outbound_sequencer::tests::{dummy_updates, frame_actions, named_entry, named_update};
 use crate::outbound_sequencer::{
-    make_remove_balls_entry, sequence_server_rpc_in_scene_with_events, sequence_tick,
-    sequence_tick_with_events, sequence_with_events, AcceptDestinyOutcome, DestinyBatch,
-    DestinyDrain, DestinyStream, OutFrame, RpcCompletion, SequencerLedgerEventKind,
-    SessionWireState, TypedNotification,
+    sequence_server_rpc_in_scene_with_events, sequence_tick, sequence_tick_with_events,
+    sequence_with_events, AcceptDestinyOutcome, DestinyBatch, DestinyDrain, DestinyStream,
+    OutFrame, RpcCompletion, SequencerLedgerEventKind, SessionWireState, TypedNotification,
 };
 use eve_proto::PyRep;
 
@@ -770,15 +769,41 @@ fn bf02_attach_sequence_scene_scoped_add_and_remove_defers_remove_balls() {
     let mut wire = SessionWireState::new(1190_12, 1190_12).with_scene_epoch(1);
     let scope = Some(OutboundSceneScope::space(Some(sys_id), Some(1)));
 
-    let mut set_state = make_test_set_state_batch(sys_id, 6001, 1, 100, scope);
-    if let PyRep::List(ref mut items) = set_state.updates {
-        items.push(named_entry(100, "AddBalls2", vec![PyRep::Integer(7003)]));
-    }
-    let followup_remove = DestinyBatch::new(
+    let mut bp = eve_destiny::Ballpark::new(sys_id);
+    bp.current_tick = 100;
+    let mk_ball = |id: i64, x: f64| eve_destiny::Ball {
+        id,
+        type_id: 587,
+        position: eve_destiny::DVec3::new(x, 0.0, 0.0),
+        velocity: eve_destiny::DVec3::ZERO,
+        max_velocity: 300.0,
+        inertia: 2.0,
+        mass: 1_000_000.0,
+        radius: 40.0,
+        speed_fraction: 0.0,
+        mode: eve_destiny::MovementMode::Stop,
+    };
+    bp.add_ball(mk_ball(6001, 0.0));
+    bp.queue_set_state(6001);
+    assert!(bp.add_ball(mk_ball(7003, 500.0)));
+    assert!(bp.remove_ball(7003).is_some());
+    let ev_100 = bp.drain_observer_events(6001);
+    let set_state = DestinyBatch::new(
         1,
         100,
+        true,
+        eve_destiny::wire::encode_destiny_updates(100, &ev_100, Some(&bp)),
+    )
+    .with_scene_scope(scope);
+
+    bp.step(1.0);
+    assert_eq!(bp.current_tick, 101);
+    let ev_101 = bp.drain_observer_events(6001);
+    let followup_remove = DestinyBatch::new(
+        1,
+        101,
         false,
-        PyRep::List(vec![make_remove_balls_entry(100, &[7003])]),
+        eve_destiny::wire::encode_destiny_updates(101, &ev_101, Some(&bp)),
     )
     .with_scene_scope(scope);
 

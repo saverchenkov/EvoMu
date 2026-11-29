@@ -148,55 +148,6 @@ pub enum GateNotificationOutcome {
     Dropped(SequencerLedgerEvent),
 }
 
-pub(crate) struct SceneNormalizationView {
-    pub(crate) scene_epoch: u64,
-    pub(crate) solar_system_id: Option<u32>,
-    pub(crate) in_space: bool,
-    pub(crate) scene_entered: bool,
-}
-
-impl SceneNormalizationView {
-    pub(crate) fn from_wire(
-        state: &SessionWireState,
-        post_rpc_scene: Option<OutboundSceneSync>,
-    ) -> Self {
-        if let Some(sync) = post_rpc_scene {
-            Self {
-                scene_epoch: state.scene_epoch.max(sync.scene_epoch),
-                solar_system_id: sync.solar_system_id,
-                in_space: sync.has_ballpark,
-                scene_entered: !sync.has_ballpark
-                    || matches!(state.destiny, DestinyStream::Live { .. }),
-            }
-        } else {
-            Self {
-                scene_epoch: state.scene_epoch,
-                solar_system_id: state.solar_system_id,
-                in_space: state.in_space,
-                scene_entered: state.scene_entered,
-            }
-        }
-    }
-
-    pub(crate) fn should_pass_raw_to_accept(
-        &self,
-        scope: OutboundSceneScope,
-        has_set_state: bool,
-        allow_attach_from_detached: bool,
-        stream_detached: bool,
-    ) -> bool {
-        if scope.scene_epoch.is_some_and(|ep| ep != self.scene_epoch) {
-            return true;
-        }
-        let effective_in_space = self.in_space || (allow_attach_from_detached && stream_detached);
-        let matches_scene = (!scope.requires_in_space || effective_in_space)
-            && scope
-                .scene_sys_id
-                .is_none_or(|sys| self.solar_system_id == Some(sys));
-        !matches_scene || (!self.scene_entered && !has_set_state)
-    }
-}
-
 impl DestinyBatch {
     pub fn with_scene_scope(mut self, scene_scope: Option<OutboundSceneScope>) -> Self {
         self.scene_scope = scene_scope;
