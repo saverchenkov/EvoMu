@@ -1984,7 +1984,7 @@ pub(crate) async fn commit_post_cycle_activation_effects(
 async fn apply_deferred_actor_effects(
     ctx: &ServerContext,
     sys: &crate::system_actor::SystemHandle,
-    char_id: i64,
+    _char_id: i64,
     ship_id: i64,
     module_id: i64,
     module_type_id: u32,
