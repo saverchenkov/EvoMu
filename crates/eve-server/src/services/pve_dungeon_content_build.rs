@@ -9,9 +9,11 @@ use super::{
     bind_spawn_object_indices_if_omitted, classify_dungeon_object_spawn,
     get_active_wiki_pve_catalog_db, has_omitted_object_trigger, inline_spawn_object_trigger_hint,
     is_non_empty_object_or_structure_class, rebind_auto_object_targets,
-    select_entry_index_for_dungeon, trigger_target_object_hint, wiki_faction_name_to_id,
-    ObjectTriggerHint, WikiBuildStats, WikiDungeonBuild, WikiLootItemSpec, WikiObjective,
-    WikiPveEntry, WikiSpawn, WikiTrigger, WikiTriggerActionSpec, WikiWave, WikiWaveDistance,
+    select_entry_index_for_dungeon, spawn_is_intrinsic_asteroid, spawn_is_intrinsic_hackable,
+    trigger_target_object_hint, unbound_asteroid_hint_allowed, unbound_hackable_hint_allowed,
+    wiki_faction_name_to_id, ObjectTriggerHint, UnboundHintMode, WikiBuildStats, WikiDungeonBuild,
+    WikiLootItemSpec, WikiObjective, WikiPveEntry, WikiSpawn, WikiTrigger, WikiTriggerActionSpec,
+    WikiWave, WikiWaveDistance,
 };
 use crate::router::ServerContext;
 use crate::services::combat_crimewatch::combat_legacy_ess::{
@@ -1208,6 +1210,15 @@ enum ResolvedSpawn {
     Skipped,
 }
 
+fn first_spawn_concrete_tid(sp: &WikiSpawn) -> Option<u32> {
+    sp.resolution
+        .type_ids
+        .iter()
+        .chain(sp.resolution.candidate_type_ids.iter())
+        .copied()
+        .find(|&tid| tid > 0)
+}
+
 fn spawn_has_valid_combat_npc_type(sde: &eve_sde::SdeRegistry, sp: &WikiSpawn) -> bool {
     !sde.types.is_empty()
         && sp
@@ -1238,13 +1249,7 @@ fn resolve_spawn_entry(
         || trigger_hint.requires_container
         || trigger_hint.requires_hackable
         || trigger_hint.requires_asteroid;
-    let concrete_tid = sp
-        .resolution
-        .type_ids
-        .iter()
-        .chain(sp.resolution.candidate_type_ids.iter())
-        .copied()
-        .find(|&tid| tid > 0);
+    let concrete_tid = first_spawn_concrete_tid(sp);
 
     if !has_valid_combat_npc_type || force_object_for_npc {
         if let Some(flags) = classify_dungeon_object_spawn(sde, sp, concrete_tid, trigger_hint) {
@@ -1808,6 +1813,60 @@ pub(crate) fn build_wiki_deadspace_rooms_db(
                 collect_wave_backref_tags(wtr, &mut backref_tags);
             }
         }
+        let mut room_has_explicit_asteroid = false;
+        let mut room_has_explicit_hackable = false;
+        for w in &wroom.waves {
+            if effective_wave_spawn_chance_bps(w).ok().unwrap_or(0) == 0 {
+                continue;
+            }
+            for (sp_idx, sp) in w.spawns.iter().enumerate() {
+                if sp.count.max.or(sp.count.min).unwrap_or(1) == 0 {
+                    continue;
+                }
+                let sp_concrete_tid = first_spawn_concrete_tid(sp);
+                let sp_is_ast = spawn_is_intrinsic_asteroid(sde, sp, sp_concrete_tid);
+                let sp_tag = trimmed_opt(sp.tag.as_deref())
+                    .or_else(|| {
+                        trimmed_opt(sp.trigger.as_ref().and_then(|t| t.trigger_ship_tag.as_deref()))
+                    })
+                    .or_else(|| backref_tags.get(&(w.wave_index, sp_idx + 1)).cloned());
+                let sp_tag_lc = sp_tag.as_deref().map(str::to_ascii_lowercase);
+                let sp_tids: Vec<u32> = sp
+                    .resolution
+                    .type_ids
+                    .iter()
+                    .chain(sp.resolution.candidate_type_ids.iter())
+                    .copied()
+                    .filter(|&tid| tid > 0)
+                    .collect();
+                let sp_npc = spawn_has_valid_combat_npc_type(sde, sp);
+                let inline_hint = sp
+                    .trigger
+                    .as_ref()
+                    .map(|strig| {
+                        inline_spawn_object_trigger_hint(
+                            strig,
+                            sp_tag_lc.as_deref(),
+                            &sp_tids,
+                            sp_npc,
+                        )
+                    })
+                    .unwrap_or_default();
+                if sp_is_ast
+                    || (inline_hint.requires_asteroid
+                        && unbound_asteroid_hint_allowed(sde, sp, sp_concrete_tid))
+                {
+                    room_has_explicit_asteroid = true;
+                }
+                if spawn_is_intrinsic_hackable(sp)
+                    || (inline_hint.requires_hackable
+                        && !sp_is_ast
+                        && unbound_hackable_hint_allowed(sp))
+                {
+                    room_has_explicit_hackable = true;
+                }
+            }
+        }
         let mut next_group_id = 1u8;
 
         for (wwave_idx, wwave) in wroom.waves.iter().enumerate() {
@@ -1844,9 +1903,17 @@ pub(crate) fn build_wiki_deadspace_rooms_db(
                     .copied()
                     .filter(|&tid| tid > 0)
                     .collect();
+                let concrete_tid = first_spawn_concrete_tid(sp);
                 let has_valid_combat_npc_type = spawn_has_valid_combat_npc_type(sde, sp);
                 let is_non_npc_struct_cls = is_non_empty_object_or_structure_class(&sp.raw_class)
                     && !has_valid_combat_npc_type;
+                let is_intrinsic_asteroid = spawn_is_intrinsic_asteroid(sde, sp, concrete_tid);
+                let allow_unbound_asteroid = !room_has_explicit_asteroid
+                    && !is_intrinsic_asteroid
+                    && unbound_asteroid_hint_allowed(sde, sp, concrete_tid);
+                let allow_unbound_hackable = !room_has_explicit_hackable
+                    && !is_intrinsic_asteroid
+                    && unbound_hackable_hint_allowed(sp);
                 let mut trigger_hint = sp
                     .trigger
                     .as_ref()
@@ -1865,11 +1932,20 @@ pub(crate) fn build_wiki_deadspace_rooms_db(
                             && (w_idx == wwave_idx
                                 || wtr.source_wave_index == Some(wwave.wave_index)
                                 || wtr.source_wave_index.is_none());
+                        let mode = if include_unbound {
+                            UnboundHintMode::Wave {
+                                allow_asteroid: allow_unbound_asteroid,
+                                allow_hackable: allow_unbound_hackable,
+                                is_intrinsic_asteroid,
+                            }
+                        } else {
+                            UnboundHintMode::BoundOnly
+                        };
                         trigger_hint.merge(trigger_target_object_hint(
                             wtr,
                             spawn_tag_lc.as_deref(),
                             &spawn_tids,
-                            include_unbound,
+                            mode,
                         ));
                     }
                     for osp in &w.spawns {
@@ -1878,7 +1954,7 @@ pub(crate) fn build_wiki_deadspace_rooms_db(
                                 strig,
                                 spawn_tag_lc.as_deref(),
                                 &spawn_tids,
-                                false,
+                                UnboundHintMode::BoundOnly,
                             ));
                         }
                     }

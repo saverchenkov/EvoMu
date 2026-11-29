@@ -942,6 +942,101 @@ impl ObjectTriggerHint {
     }
 }
 
+fn is_non_asteroid_explicit_class(cls_lc: &str) -> bool {
+    matches!(
+        cls_lc,
+        "hackable"
+            | "hacking"
+            | "data"
+            | "relic"
+            | "data container"
+            | "relic container"
+            | "container"
+            | "wreck"
+            | "cache"
+            | "hangar array"
+            | "destructible object"
+            | "large collidable object"
+            | "destructible"
+            | "structure"
+            | "depot"
+            | "silo"
+            | "warehouse"
+            | "bunker"
+            | "tower"
+            | "sentry"
+            | "relay"
+            | "starbase"
+    )
+}
+
+fn is_non_hackable_explicit_class(cls_lc: &str) -> bool {
+    matches!(
+        cls_lc,
+        "wreck"
+            | "cache"
+            | "hangar array"
+            | "destructible object"
+            | "large collidable object"
+            | "destructible"
+            | "structure"
+            | "depot"
+            | "silo"
+            | "warehouse"
+            | "bunker"
+            | "tower"
+            | "sentry"
+            | "relay"
+            | "starbase"
+    )
+}
+
+pub(super) fn spawn_is_intrinsic_asteroid(
+    sde: &eve_sde::SdeRegistry,
+    sp: &WikiSpawn,
+    concrete_tid: Option<u32>,
+) -> bool {
+    let cls = sp.raw_class.trim().to_ascii_lowercase();
+    sp.is_asteroid != Some(false)
+        && (matches!(cls.as_str(), "asteroid" | "astroids" | "ore" | "ice")
+            || sp.is_asteroid == Some(true)
+            || sp.ore_initial_quantity.is_some_and(|q| q > 0)
+            || concrete_tid
+                .and_then(|t| sde.types.get(&t))
+                .is_some_and(|t| t.category_id == 25))
+}
+
+pub(super) fn spawn_is_intrinsic_hackable(sp: &WikiSpawn) -> bool {
+    let cls = sp.raw_class.trim().to_ascii_lowercase();
+    sp.is_hackable != Some(false)
+        && (matches!(
+            cls.as_str(),
+            "hackable" | "hacking" | "data" | "relic" | "data container" | "relic container"
+        ) || sp.is_hackable == Some(true))
+}
+
+pub(super) fn unbound_asteroid_hint_allowed(
+    sde: &eve_sde::SdeRegistry,
+    sp: &WikiSpawn,
+    concrete_tid: Option<u32>,
+) -> bool {
+    let cls = sp.raw_class.trim().to_ascii_lowercase();
+    sp.is_asteroid != Some(false)
+        && sp.is_hackable != Some(true)
+        && sp.destructible != Some(true)
+        && !is_non_asteroid_explicit_class(&cls)
+        && concrete_tid
+            .and_then(|t| sde.types.get(&t))
+            .is_none_or(|t| t.category_id == 25)
+}
+
+pub(super) fn unbound_hackable_hint_allowed(sp: &WikiSpawn) -> bool {
+    let cls = sp.raw_class.trim().to_ascii_lowercase();
+    sp.is_hackable != Some(false)
+        && sp.destructible != Some(true)
+        && !is_non_hackable_explicit_class(&cls)
+}
+
 pub(super) fn classify_dungeon_object_spawn(
     sde: &eve_sde::SdeRegistry,
     sp: &WikiSpawn,
@@ -949,15 +1044,10 @@ pub(super) fn classify_dungeon_object_spawn(
     hint: ObjectTriggerHint,
 ) -> Option<ObjectSpawnFlags> {
     let cls = sp.raw_class.trim().to_ascii_lowercase();
-    let is_asteroid_cls = matches!(cls.as_str(), "asteroid" | "astroids" | "ore" | "ice");
-    let is_asteroid = is_asteroid_cls
-        || sp.is_asteroid == Some(true)
-        || sp.ore_initial_quantity.is_some_and(|q| q > 0)
-        || concrete_tid
-            .and_then(|t| sde.types.get(&t))
-            .is_some_and(|t| t.category_id == 25)
-        || hint.requires_asteroid;
-    if is_asteroid {
+    let is_intrinsic_asteroid = spawn_is_intrinsic_asteroid(sde, sp, concrete_tid);
+    let hint_allows_asteroid =
+        hint.requires_asteroid && unbound_asteroid_hint_allowed(sde, sp, concrete_tid);
+    if is_intrinsic_asteroid || hint_allows_asteroid {
         return Some(ObjectSpawnFlags {
             default_type_id: 1230,
             default_name: "Asteroid",
@@ -972,7 +1062,10 @@ pub(super) fn classify_dungeon_object_spawn(
         cls.as_str(),
         "hackable" | "hacking" | "data" | "relic" | "data container" | "relic container"
     );
-    let is_hackable = is_hackable_cls || sp.is_hackable == Some(true) || hint.requires_hackable;
+    let is_hackable = sp.is_hackable != Some(false)
+        && (is_hackable_cls
+            || sp.is_hackable == Some(true)
+            || (hint.requires_hackable && unbound_hackable_hint_allowed(sp)));
     let hack_is_relic = sp
         .hack_is_relic
         .unwrap_or_else(|| matches!(cls.as_str(), "relic" | "relic container"));
@@ -1171,6 +1264,17 @@ fn trigger_has_combat_npc_kind(tr: &WikiTrigger) -> bool {
     ) || tr.clauses.iter().any(trigger_has_combat_npc_kind)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum UnboundHintMode {
+    BoundOnly,
+    Inline,
+    Wave {
+        allow_asteroid: bool,
+        allow_hackable: bool,
+        is_intrinsic_asteroid: bool,
+    },
+}
+
 pub(super) fn inline_spawn_object_trigger_hint(
     tr: &WikiTrigger,
     spawn_tag_lc: Option<&str>,
@@ -1180,14 +1284,14 @@ pub(super) fn inline_spawn_object_trigger_hint(
     if has_valid_combat_npc_type && trigger_has_combat_npc_kind(tr) {
         return ObjectTriggerHint::default();
     }
-    trigger_target_object_hint(tr, spawn_tag_lc, spawn_type_ids, true)
+    trigger_target_object_hint(tr, spawn_tag_lc, spawn_type_ids, UnboundHintMode::Inline)
 }
 
 pub(super) fn trigger_target_object_hint(
     tr: &WikiTrigger,
     spawn_tag_lc: Option<&str>,
     spawn_type_ids: &[u32],
-    include_unbound: bool,
+    unbound_mode: UnboundHintMode,
 ) -> ObjectTriggerHint {
     let leaf_hint = leaf_object_trigger_hint(tr.kind.as_deref());
     let mut out = ObjectTriggerHint::default();
@@ -1207,8 +1311,30 @@ pub(super) fn trigger_target_object_hint(
             && trimmed_opt_str(tr.trigger_ship_tag.as_deref()).is_none()
             && eff_tid.is_none()
             && tr.target_object_index.is_none();
-        if tag_matches || tid_matches || (include_unbound && is_unbound) {
+        if tag_matches || tid_matches {
             out.merge(leaf_hint);
+        } else if is_unbound {
+            match unbound_mode {
+                UnboundHintMode::BoundOnly => {}
+                UnboundHintMode::Inline => out.merge(leaf_hint),
+                UnboundHintMode::Wave {
+                    allow_asteroid,
+                    allow_hackable,
+                    is_intrinsic_asteroid,
+                } => {
+                    if leaf_hint.requires_asteroid {
+                        if allow_asteroid {
+                            out.merge(leaf_hint);
+                        }
+                    } else if leaf_hint.requires_hackable {
+                        if allow_hackable {
+                            out.merge(leaf_hint);
+                        }
+                    } else if !is_intrinsic_asteroid {
+                        out.merge(leaf_hint);
+                    }
+                }
+            }
         }
     }
     for c in &tr.clauses {
@@ -1216,7 +1342,7 @@ pub(super) fn trigger_target_object_hint(
             c,
             spawn_tag_lc,
             spawn_type_ids,
-            include_unbound,
+            unbound_mode,
         ));
     }
     out

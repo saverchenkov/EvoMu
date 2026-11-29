@@ -5347,3 +5347,190 @@ async fn track_2c2_can_hacked_ore_depleted_and_cargo_delivered_target_tag_builde
         } if tag == "drop_box"
     )));
 }
+
+#[tokio::test]
+async fn track_2c2_unbound_ore_and_hack_wave_triggers_preserve_mixed_room_classification() {
+    let mk_t = |type_id: u32, group_id: u32, category_id: u32, name: &str| eve_sde::InvType {
+        type_id,
+        group_id,
+        category_id,
+        name: name.into(),
+        mass: 1_000.0,
+        volume: 100.0,
+        capacity: 0.0,
+        radius: 100.0,
+        base_price: 100.0,
+        published: true,
+        portion_size: 100,
+        market_group_id: None,
+        race_id: None,
+        faction_id: None,
+        variation_parent_type_id: None,
+        description_id: None,
+        icon_id: None,
+        graphic_id: None,
+        sound_id: None,
+        meta_group_id: None,
+        meta_level: None,
+        tech_level: None,
+        default_effect_id: None,
+        description: String::new(),
+        effect_ids: Vec::new(),
+        default_attributes: std::collections::HashMap::new(),
+    };
+    let mut sde = (*shared_sde()).clone();
+    sde.types.entry(23).or_insert_with(|| mk_t(23, 12, 2, "Cargo Container"));
+    sde.types.entry(16_757).or_insert_with(|| mk_t(16_757, 319, 11, "Angel Relay Bunker"));
+    sde.types.entry(1230).or_insert_with(|| mk_t(1230, 462, 25, "Veldspar"));
+    let ctx = make_ctx(Arc::new(sde));
+    let (sys_id, did_a, did_b) = (30_000_142u32, 993_402u32, 993_403u32);
+    let payload = format!(
+        r#"{{
+  "header": {{ "schema_version": 2, "source": "unit-test", "license": "CC BY-SA 4.0" }},
+  "indexes": {{
+    "by_dungeon_id": {{
+      "{did_a}": ["t2c2_mixed_explicit"],
+      "{did_b}": ["t2c2_unbound_fallback"]
+    }}
+  }},
+  "entries": [
+    {{
+      "entry_id": "t2c2_mixed_explicit",
+      "base_title": "Mixed Room With Unbound Ore And Hack Wave Triggers",
+      "sde_matches": {{ "dungeon_ids": [{did_a}], "mission_ids": [] }},
+      "rooms": [{{
+        "room_index": 1,
+        "has_acceleration_gate": true,
+        "waves": [
+          {{
+            "wave_index": 1,
+            "timing": "initial_spawn",
+            "spawns": [
+              {{
+                "raw_class": "Container",
+                "raw_name": "Plain Loot Box",
+                "count": {{"min": 1, "max": 1}},
+                "resolution": {{"status": "resolved_exact", "type_ids": [23]}}
+              }},
+              {{
+                "raw_class": "Structure",
+                "raw_name": "Bunker Structure",
+                "destructible": true,
+                "count": {{"min": 1, "max": 1}},
+                "resolution": {{"status": "resolved_exact", "type_ids": [16757]}}
+              }},
+              {{
+                "raw_class": "Relic Container",
+                "raw_name": "Ancient Relic Can",
+                "count": {{"min": 1, "max": 1}},
+                "resolution": {{"status": "resolved_exact", "type_ids": [23]}}
+              }},
+              {{
+                "raw_class": "Asteroid",
+                "raw_name": "Veldspar Vein",
+                "count": {{"min": 1, "max": 1}},
+                "resolution": {{"status": "resolved_exact", "type_ids": [1230]}}
+              }}
+            ]
+          }},
+          {{
+            "wave_index": 2,
+            "timing": "sequential_wave",
+            "wave_trigger": {{ "kind": "ore_depleted", "unlocks_gate": true }},
+            "spawns": []
+          }},
+          {{
+            "wave_index": 3,
+            "timing": "sequential_wave",
+            "wave_trigger": {{ "kind": "can_hacked", "action": {{"kind": "trigger_message", "message_type": 1, "message_id": 710}} }},
+            "spawns": []
+          }}
+        ]
+      }}]
+    }},
+    {{
+      "entry_id": "t2c2_unbound_fallback",
+      "base_title": "Unbound Can Hacked Fallback Without Explicit Hackable",
+      "sde_matches": {{ "dungeon_ids": [{did_b}], "mission_ids": [] }},
+      "rooms": [{{
+        "room_index": 1,
+        "has_acceleration_gate": true,
+        "waves": [
+          {{
+            "wave_index": 1,
+            "timing": "initial_spawn",
+            "spawns": [
+              {{
+                "raw_class": "Structure",
+                "raw_name": "Guarded Tower",
+                "destructible": true,
+                "count": {{"min": 1, "max": 1}},
+                "resolution": {{"status": "resolved_exact", "type_ids": [16757]}}
+              }},
+              {{
+                "raw_class": "Container",
+                "raw_name": "Fallback Data Box",
+                "count": {{"min": 1, "max": 1}},
+                "resolution": {{"status": "resolved_exact", "type_ids": [23]}}
+              }}
+            ]
+          }},
+          {{
+            "wave_index": 2,
+            "timing": "sequential_wave",
+            "wave_trigger": {{ "kind": "can_hacked", "unlocks_gate": true }},
+            "spawns": []
+          }}
+        ]
+      }}]
+    }}
+  ]
+}}"#
+    );
+    let cat = parse_and_validate_wiki_pve_json(&payload).expect("valid mixed unbound triggers catalog");
+    install_wiki_pve_catalog_for_test(&ctx, Arc::new(cat));
+
+    // Case A: mixed room preserves exact classes/flags and binds unbound triggers cleanly.
+    let built_a = build_wiki_deadspace_rooms(
+        &ctx,
+        sys_id,
+        DungeonTemplateId::new(did_a),
+        "Case A Mixed",
+        [75_000_000.0, 0.0, 0.0],
+        false,
+    )
+    .expect("build Case A");
+    let ra = &built_a.rooms[0];
+    assert_eq!(ra.objects.len(), 4);
+    assert!(ra.objects[0].is_container && !ra.objects[0].is_hackable && !ra.objects[0].is_asteroid && !ra.objects[0].destructible);
+    assert!(!ra.objects[1].is_container && !ra.objects[1].is_hackable && !ra.objects[1].is_asteroid && ra.objects[1].destructible);
+    assert!(ra.objects[2].is_container && ra.objects[2].is_hackable && ra.objects[2].hack_is_relic && !ra.objects[2].is_asteroid);
+    assert!(ra.objects[3].is_asteroid && !ra.objects[3].is_container && !ra.objects[3].is_hackable && !ra.objects[3].destructible);
+    assert!(ra.triggers.iter().any(|t| matches!(
+        &t.kind,
+        DungeonTriggerKind::OnOreDepleted { target_object_index: Some(3), .. }
+    )));
+    assert!(ra.triggers.iter().any(|t| matches!(
+        &t.kind,
+        DungeonTriggerKind::OnCanHacked { target_object_index: Some(2), .. }
+    )));
+
+    // Case B: without an explicit hackable spawn, unbound can_hacked promotes only Container (index 1), not destructible Structure (index 0).
+    let built_b = build_wiki_deadspace_rooms(
+        &ctx,
+        sys_id,
+        DungeonTemplateId::new(did_b),
+        "Case B Fallback",
+        [75_000_000.0, 0.0, 0.0],
+        false,
+    )
+    .expect("build Case B");
+    let rb = &built_b.rooms[0];
+    assert_eq!(rb.objects.len(), 2);
+    assert!(!rb.objects[0].is_container && !rb.objects[0].is_hackable && rb.objects[0].destructible);
+    assert!(rb.objects[1].is_container && rb.objects[1].is_hackable && !rb.objects[1].hack_is_relic);
+    assert!(rb.triggers.iter().any(|t| matches!(
+        &t.kind,
+        DungeonTriggerKind::OnCanHacked { target_object_index: Some(1), .. }
+    )));
+}

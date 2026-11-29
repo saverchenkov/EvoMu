@@ -518,10 +518,11 @@ pub(crate) fn parse_rooms_and_objectives_from_pyrep(
                             .dict_get("spawnOnTrigger")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false),
-                        destructible: o_rep
-                            .dict_get("destructible")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false),
+                        destructible: !is_asteroid
+                            && o_rep
+                                .dict_get("destructible")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
                         tag: o_rep
                             .dict_get("tag")
                             .and_then(|v| v.as_str())

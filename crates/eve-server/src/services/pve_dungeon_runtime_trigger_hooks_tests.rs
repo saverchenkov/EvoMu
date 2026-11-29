@@ -5809,12 +5809,19 @@ async fn track_2c2_bf_regressions_midhack_i2_loot_grace_and_runtime_normalizatio
             ("isContainer", PyRep::Bool(true)),
             ("isHackable", PyRep::Bool(true)),
             ("isAsteroid", PyRep::Bool(false)),
+            ("destructible", PyRep::Bool(true)),
             ("oreInitialQuantity", PyRep::Integer(600)),
         ])]),
     )])]);
     let (parsed_rooms, _) = parse_rooms_and_objectives_from_pyrep(&ctx, sys_id, 9_504, "Norm", r_pos, false, Some(&rpc_rooms));
     let norm_obj = &parsed_rooms[0].objects[0];
-    assert!(norm_obj.is_asteroid && !norm_obj.is_container && !norm_obj.is_hackable && norm_obj.ore_initial_quantity == 600);
+    assert!(
+        norm_obj.is_asteroid
+            && !norm_obj.is_container
+            && !norm_obj.is_hackable
+            && !norm_obj.destructible
+            && norm_obj.ore_initial_quantity == 600
+    );
 
     let inst_ore = 9_500_004i64;
     let mut r_ore = make_room(
@@ -5870,4 +5877,250 @@ async fn track_2c2_bf_regressions_midhack_i2_loot_grace_and_runtime_normalizatio
     assert!(sys_h.get_asteroid_state(ast_zero).await.unwrap().is_some());
     sys_h.try_remove_ball(ast_zero);
     assert!(sys_h.get_asteroid_state(ast_zero).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn track_2c2_terminal_clicked_on_tile_purges_all_instance_hacking_games() {
+    use crate::services::pve_exploration::{HackingGameSession, HackingNodeKind, HackingTileState};
+    use crate::services::pve_hacking_sites::{
+        are_hacking_tiles_adjacent, handle_pve_hacking, is_valid_hackable_target_readonly,
+    };
+
+    let mut sde = build_hooks_test_sde();
+    {
+        let sde_mut = Arc::get_mut(&mut sde).unwrap();
+        sde_mut.types.insert(
+            22_586,
+            mk_inv_type(
+                22_586,
+                538,
+                7,
+                "Data Analyzer I",
+                5.0,
+                0.0,
+                None,
+                &[(1909, 60.0), (1910, 30.0), (1911, 3.0), (54, 15_000.0)],
+            ),
+        );
+    }
+
+    let (sys_id, char_a, char_b, inst_id) =
+        (30_000_142u32, 95_600_001i64, 95_600_002i64, 9_600_001i64);
+    let r_pos = [105_000.0, 0.0, 0.0];
+    let (ctx, _clock, mut sess_a, ship_a) = make_space_pilot_ctx(
+        sde,
+        sys_id,
+        char_a,
+        "term_a",
+        587,
+        DVec3::new(r_pos[0] + 100.0, 0.0, 0.0),
+    )
+    .await;
+    ctx.db.provision_gm_account("term_b", "pw", char_b, "term_b");
+    let (uid_b, ship_b) = ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&char_b).unwrap();
+        ch.solar_system_id = sys_id;
+        ch.station_id = None;
+        ch.structure_id = None;
+        let sb = ch.active_ship_id;
+        let ub = ch.user_id;
+        if let Some(it) = snap.items.get_mut(&sb) {
+            it.type_id = 587;
+            it.location_id = i64::from(sys_id);
+            it.flag = InventoryFlag::None;
+        }
+        (ub, sb)
+    });
+    let _ = ctx.db.acquire_online_lock_with_computer_hash(
+        uid_b,
+        char_b as u64,
+        Some(char_b),
+        None,
+        true,
+        1_785_100_000,
+    );
+    let sys_h = ctx.systems.get_handle(sys_id).unwrap();
+    sys_h
+        .spawn_ball_with_combat(
+            Ball {
+                id: ship_b,
+                type_id: 587,
+                position: DVec3::new(r_pos[0] + 120.0, 0.0, 0.0),
+                velocity: DVec3::ZERO,
+                max_velocity: 2_500.0,
+                inertia: 1.0,
+                mass: 1_000_000.0,
+                radius: 40.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            ctx.build_ship_combat_state(char_b, ship_b, 587),
+        )
+        .await
+        .expect("spawn pilot B ship ball");
+    let mut sess_b = SessionState::new(char_b as u64);
+    sess_b.user_id = Some(uid_b);
+    sess_b.character_id = Some(char_b);
+    sess_b.solar_system_id = Some(sys_id);
+    sess_b.ship_id = Some(ship_b);
+
+    insert_ship_item(&ctx, char_a, ship_a, 95_600_101, 22_586, InventoryFlag::MedSlot0, 1, true);
+    insert_ship_item(&ctx, char_b, ship_b, 95_600_102, 22_586, InventoryFlag::MedSlot0, 1, true);
+
+    let mut room = make_room(
+        0,
+        9_601,
+        r_pos,
+        vec![
+            DungeonRuntimeObject {
+                type_id: DEFAULT_CONTAINER_TYPE_ID,
+                name: "Terminal Can A".into(),
+                position: [r_pos[0] + 200.0, 0.0, 0.0],
+                radius: 150.0,
+                is_container: true,
+                is_hackable: true,
+                loot_items: vec![(34, 10)],
+                ..Default::default()
+            },
+            DungeonRuntimeObject {
+                type_id: DEFAULT_CONTAINER_TYPE_ID,
+                name: "Concurrent Can B".into(),
+                position: [r_pos[0] + 240.0, 0.0, 0.0],
+                radius: 150.0,
+                is_container: true,
+                is_hackable: true,
+                loot_items: vec![(34, 20)],
+                ..Default::default()
+            },
+        ],
+        vec![make_trig(
+            1,
+            DungeonTriggerKind::OnCanHacked {
+                target_object_index: Some(0),
+                target_object_tag: None,
+                container_ball_id: None,
+            },
+            DungeonTriggerAction::CompleteDungeon,
+            false,
+        )],
+    );
+    room.entered = true;
+    room.entered_unix = Some(1_785_100_000);
+    with_dungeon_runtime_store(&ctx, |s| {
+        s.instances.insert(
+            inst_id,
+            DungeonRuntimeInstance {
+                instance_id: inst_id,
+                dungeon_id: 1,
+                solar_system_id: sys_id,
+                owner_char_id: char_a,
+                base_position: r_pos,
+                rooms: vec![room],
+                created_unix: 1_785_100_000,
+                ..Default::default()
+            },
+        );
+    });
+    let mat = materialize_dungeon_room_entities(&ctx, sys_id, inst_id, 0).await.unwrap();
+    let (can1, can2) = (mat.object_ids[0], mat.object_ids[1]);
+
+    handle_pve_hacking(&ctx, &mut sess_a, "hackingMgr", "StartNewGameInstance", &[PyRep::Integer(can1)], &HashMap::new())
+        .await
+        .unwrap()
+        .expect("Pilot A starts hack on can1");
+    handle_pve_hacking(&ctx, &mut sess_b, "hackingMgr", "StartNewGameInstance", &[PyRep::Integer(can2)], &HashMap::new())
+        .await
+        .unwrap()
+        .expect("Pilot B starts concurrent hack on can2");
+
+    let (win_tile_a, adj_tile_b) = with_pve_exploration_reg(&ctx, |reg| {
+        reg.self_repair_turns.insert((char_a, can1), 2);
+        reg.self_repair_turns.insert((char_b, can2), 3);
+
+        // Unrelated hacking game + self_repair_turns must NOT be touched by DUNGEON_{inst_id}_* purge.
+        let other_cid = 999_999_001i64;
+        reg.hacking_games.insert(
+            (char_a, other_cid),
+            HackingGameSession {
+                game_id: 99_991,
+                character_id: char_a,
+                solar_system_id: sys_id,
+                container_id: other_cid,
+                site_id: "SHK-UNRELATED-1".into(),
+                is_relic: false,
+                is_ghost_site: false,
+                is_sleeper_cache_puzzle: false,
+                virus_coherence: 80,
+                max_virus_coherence: 80,
+                base_virus_strength: 30,
+                polymorphic_shield_charges: 0,
+                secondary_vector_target: None,
+                utilities: vec![None; 2],
+                tiles: vec![HackingTileState {
+                    tile_index: 0,
+                    revealed: true,
+                    blocked_by_defensive: false,
+                    kind: HackingNodeKind::Empty,
+                    coherence: 0,
+                    strength: 0,
+                    utility_drop: None,
+                }],
+                status: "InProgress".into(),
+            },
+        );
+        reg.self_repair_turns.insert((char_a, other_cid), 1);
+
+        let ga = reg.hacking_games.get_mut(&(char_a, can1)).unwrap();
+        let adja = ga.tiles.iter().position(|t| are_hacking_tiles_adjacent(0, t.tile_index)).unwrap();
+        ga.virus_coherence = 100;
+        ga.base_virus_strength = 40;
+        ga.tiles[adja].kind = HackingNodeKind::SystemCore;
+        ga.tiles[adja].coherence = 10;
+        ga.tiles[adja].revealed = false;
+
+        let gb = reg.hacking_games.get(&(char_b, can2)).unwrap();
+        let adjb = gb.tiles.iter().position(|t| are_hacking_tiles_adjacent(0, t.tile_index)).unwrap();
+        (adja as i64, adjb as i64)
+    });
+
+    // Pilot A wins can1 via ClickedOnTile -> triggers CompleteDungeon.
+    let win_rep = handle_pve_hacking(
+        &ctx,
+        &mut sess_a,
+        "hackingMgr",
+        "ClickedOnTile",
+        &[PyRep::Integer(can1), PyRep::Integer(win_tile_a)],
+        &HashMap::new(),
+    )
+    .await
+    .unwrap()
+    .expect("Pilot A terminal ClickedOnTile succeeds");
+    assert_eq!(win_rep.dict_get("status").and_then(|v| v.as_str()), Some("Won"));
+    read_dungeon_runtime_store(&ctx, |s| assert!(s.instances[&inst_id].completed));
+
+    // BF-1: Zero DUNGEON_{inst_id}_* entries survive in hacking_games or self_repair_turns; unrelated entry stays intact.
+    let inst_pfx = format!("DUNGEON_{inst_id}_");
+    read_pve_exploration_reg(&ctx, |reg| {
+        assert!(!reg.hacking_games.values().any(|g| g.site_id.starts_with(&inst_pfx)));
+        assert!(!reg.hacking_games.contains_key(&(char_a, can1)));
+        assert!(!reg.hacking_games.contains_key(&(char_b, can2)));
+        assert!(!reg.self_repair_turns.contains_key(&(char_a, can1)));
+        assert!(!reg.self_repair_turns.contains_key(&(char_b, can2)));
+        assert!(reg.hacking_games.contains_key(&(char_a, 999_999_001)));
+        assert_eq!(reg.self_repair_turns.get(&(char_a, 999_999_001)).copied(), Some(1));
+    });
+
+    // Pilot B's readonly check and follow-up ClickedOnTile on can2 fail closed.
+    assert!(!is_valid_hackable_target_readonly(&ctx, &sess_b, char_b, sys_id, can2));
+    assert!(handle_pve_hacking(
+        &ctx,
+        &mut sess_b,
+        "hackingMgr",
+        "ClickedOnTile",
+        &[PyRep::Integer(can2), PyRep::Integer(adj_tile_b)],
+        &HashMap::new(),
+    )
+    .await
+    .unwrap()
+    .is_err());
 }

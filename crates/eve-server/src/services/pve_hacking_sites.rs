@@ -178,6 +178,33 @@ fn resolve_hacking_space_context(
     Ok((char_id, sys_id, resolved_ship_id))
 }
 
+fn purge_dungeon_hacking_games_in_reg(
+    reg: &mut crate::services::pve_exploration::PveExplorationRegistry,
+    instance_id: Option<i64>,
+    container_ids: &[i64],
+) -> bool {
+    let inst_pfx = instance_id.map(|iid| format!("DUNGEON_{iid}_"));
+    let doomed: Vec<(i64, i64)> = reg
+        .hacking_games
+        .iter()
+        .filter_map(|(&k, g)| {
+            let match_inst = inst_pfx
+                .as_deref()
+                .is_some_and(|pfx| g.site_id.starts_with(pfx));
+            let match_can = g.site_id.starts_with("DUNGEON_") && container_ids.contains(&k.1);
+            (match_inst || match_can).then_some(k)
+        })
+        .collect();
+    if doomed.is_empty() {
+        return false;
+    }
+    for k in doomed {
+        reg.hacking_games.remove(&k);
+        reg.self_repair_turns.remove(&k);
+    }
+    true
+}
+
 pub(crate) fn purge_dungeon_hacking_games_in_snap(
     snap: &mut eve_db::WorldStateSnapshot,
     instance_id: Option<i64>,
@@ -195,24 +222,8 @@ pub(crate) fn purge_dungeon_hacking_games_in_snap(
     else {
         return;
     };
-    let inst_pfx = instance_id.map(|iid| format!("DUNGEON_{iid}_"));
-    let doomed: Vec<(i64, i64)> = reg
-        .hacking_games
-        .iter()
-        .filter_map(|(&k, g)| {
-            let match_inst = inst_pfx
-                .as_deref()
-                .is_some_and(|pfx| g.site_id.starts_with(pfx));
-            let match_can = g.site_id.starts_with("DUNGEON_") && container_ids.contains(&k.1);
-            (match_inst || match_can).then_some(k)
-        })
-        .collect();
-    if doomed.is_empty() {
+    if !purge_dungeon_hacking_games_in_reg(&mut reg, instance_id, container_ids) {
         return;
-    }
-    for k in doomed {
-        reg.hacking_games.remove(&k);
-        reg.self_repair_turns.remove(&k);
     }
     if let Ok(updated) = serde_json::to_string(&reg) {
         note.note = updated;
@@ -1105,12 +1116,17 @@ pub async fn handle_pve_hacking(
                     game.site_id.starts_with("STRUCTURE_") || game.site_id.starts_with("HOMEFRONT_");
                 let mut failed_twice = false;
                 let mut dungeon_effects = None;
+                let mut keep_game_in_reg = true;
                 if game.status == "Won" {
                     reg.self_repair_turns.remove(&(char_id, container_id));
                     if !is_structure && !is_dungeon {
                         reg.hacked_containers.insert((game.solar_system_id, container_id));
                     }
                     if is_dungeon {
+                        let pre_note = snap
+                            .owner_notes
+                            .get(&crate::services::pve_exploration::PVE_EXPLORATION_NOTE_ID)
+                            .map(|n| n.note.clone());
                         let Some(eff) =
                             crate::services::pve_dungeon_runtime::on_dungeon_can_hacked_in_snap(
                                 snap,
@@ -1124,6 +1140,39 @@ pub async fn handle_pve_hacking(
                             return Ok(Err(dungeon_hacking_err(DungeonHackingErr::TargetNotFound)));
                         };
                         dungeon_effects = Some(eff);
+                        let mut purged_this_game = false;
+                        if let Some(note) = snap
+                            .owner_notes
+                            .get(&crate::services::pve_exploration::PVE_EXPLORATION_NOTE_ID)
+                        {
+                            if pre_note.as_deref() != Some(note.note.as_str()) {
+                                if let Ok(reconciled) = serde_json::from_str::<
+                                    crate::services::pve_exploration::PveExplorationRegistry,
+                                >(&note.note)
+                                {
+                                    *reg = reconciled;
+                                    purged_this_game =
+                                        !reg.hacking_games.contains_key(&(char_id, container_id));
+                                }
+                            }
+                        }
+                        let dungeon_inst_id = game
+                            .site_id
+                            .strip_prefix("DUNGEON_")
+                            .and_then(|rest| rest.split('_').next())
+                            .and_then(|s| s.parse::<i64>().ok());
+                        let dungeon_finished = dungeon_inst_id.is_some_and(|iid| {
+                            snap.dungeon_runtime
+                                .instances
+                                .get(&iid)
+                                .is_none_or(|inst| inst.completed || inst.failed)
+                        });
+                        if dungeon_finished {
+                            purge_dungeon_hacking_games_in_reg(reg, dungeon_inst_id, &[container_id]);
+                            purged_this_game = true;
+                        }
+                        reg.self_repair_turns.remove(&(char_id, container_id));
+                        keep_game_in_reg = !purged_this_game;
                     } else {
                         crate::services::inventory_fitting::fitting_scanners_superweapons::unlock_hacking_container_state_in_snap(
                             snap,
@@ -1155,7 +1204,9 @@ pub async fn handle_pve_hacking(
                     detonate, timer_expired, failed_twice, puzzle_solved, already_hacked, hack_prog,
                     dungeon_effects,
                 );
-                reg.hacking_games.insert((char_id, container_id), game);
+                if keep_game_in_reg {
+                    reg.hacking_games.insert((char_id, container_id), game);
+                }
                 Ok(Ok(out_tuple))
             });
 
