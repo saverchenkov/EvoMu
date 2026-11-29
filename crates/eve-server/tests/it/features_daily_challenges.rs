@@ -348,7 +348,7 @@ async fn test_b36_rnd_agent_access_rp_formula_and_datacore_purchase() {
 
     // 5. RP formula BEFORE 1st mission: Connections V does NOT raise personal agentStanding (5.0 -> 121.50 RP/day)
     let res_pre = do_start_rnd(&ctx, &mut sess, l4_agent.agent_id, field_skill_a).await.unwrap();
-    let ppd_pre = kv_map(&res_pre)["pointsPerDay"].as_f64().unwrap();
+    let ppd_pre = kv_map(eve_server::services::agents_missions::agent_action_info(&res_pre))["pointsPerDay"].as_f64().unwrap();
     assert!((ppd_pre - 121.50).abs() < 1e-6, "Expected 121.50 pre-mission, got {ppd_pre}");
 
     // Complete 1 real R&D mission for l4_agent via live DoAction(2 -> 3 -> 6)
@@ -449,7 +449,8 @@ async fn test_b36_rnd_agent_access_rp_formula_and_datacore_purchase() {
         snap.characters.get_mut(&char_id).unwrap().balance = IskCents::from_isk(100_000);
     });
     let isk_before = ctx.db.with_snapshot(|s| s.characters[&char_id].balance.0);
-    let buy_a = kv_map(&do_buy_datacores(&ctx, &mut sess, l4_agent.agent_id, 3).await.unwrap());
+    let buy_a_rep = do_buy_datacores(&ctx, &mut sess, l4_agent.agent_id, 3).await.unwrap();
+    let buy_a = kv_map(eve_server::services::agents_missions::agent_action_info(&buy_a_rep));
     assert!((buy_a["remainingResearchPoints"].as_f64().unwrap() - 72.60).abs() < 1e-4);
     let dc_a_iid = buy_a["datacoreItemID"].as_i64().unwrap();
     let (isk_after, it_a, has_fee_journal) = ctx.db.with_snapshot(|s| {
@@ -468,7 +469,8 @@ async fn test_b36_rnd_agent_access_rp_formula_and_datacore_purchase() {
 
     ctx.db.clock().advance_secs(5 * 86_400);
     dock_at_station(&ctx, &mut sess, char_id, other_field_agent.solar_system_id.unwrap(), other_field_agent.station_id);
-    let buy_b = kv_map(&do_buy_datacores(&ctx, &mut sess, other_field_agent.agent_id, 1).await.unwrap());
+    let buy_b_rep = do_buy_datacores(&ctx, &mut sess, other_field_agent.agent_id, 1).await.unwrap();
+    let buy_b = kv_map(eve_server::services::agents_missions::agent_action_info(&buy_b_rep));
     assert_eq!(buy_b["datacoreTypeID"].as_i64(), Some(i64::from(expected_dc_b)));
     drop(ctx);
     let _ = std::fs::remove_file(&db_path);

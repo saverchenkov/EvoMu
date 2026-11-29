@@ -122,12 +122,16 @@ pub fn agent_action_dialogue(rep: &PyRep) -> Option<(&PyRep, &PyRep)> {
 
 pub(crate) fn keyval_to_dict_recursive(rep: PyRep) -> PyRep {
     match rep {
-        PyRep::KeyVal(entries) => PyRep::Dict(
-            entries
-                .into_iter()
-                .map(|(k, v)| (PyRep::String(k), keyval_to_dict_recursive(v)))
-                .collect(),
-        ),
+        PyRep::KeyVal(entries) => {
+            let mut sorted: Vec<(String, PyRep)> = entries.into_iter().collect();
+            sorted.sort_by(|(a, _), (b, _)| a.cmp(b));
+            PyRep::Dict(
+                sorted
+                    .into_iter()
+                    .map(|(k, v)| (PyRep::String(k), keyval_to_dict_recursive(v)))
+                    .collect(),
+            )
+        }
         PyRep::List(items) => {
             PyRep::List(items.into_iter().map(keyval_to_dict_recursive).collect())
         }

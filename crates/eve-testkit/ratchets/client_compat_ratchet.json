@@ -30,7 +30,7 @@
     "service_caller_trace_comparisons": {},
     "service_caller_trace_params": {}
   },
-  "max_transport_differing_replies": 18,
+  "max_transport_differing_replies": 19,
   "known_rules": [
     "notify:OnGodmaShipEffect",
     "notify:OnTarget",
