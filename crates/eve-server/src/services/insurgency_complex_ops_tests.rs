@@ -461,6 +461,7 @@ async fn cold_insurgency_ambush_and_raid_ticks_do_not_credit_offline_time_on_wak
     let sys_angel = 30_002_540_u32;
     let t0 = ctx.now_unix();
     let pir_char = 95_901_i64;
+    let pir_char_raid = 95_911_i64;
     let pir_ship_amb = 95_902_i64;
     let pir_ship_raid = 95_903_i64;
     let tackler_id = 95_904_i64;
@@ -468,22 +469,22 @@ async fn cold_insurgency_ambush_and_raid_ticks_do_not_credit_offline_time_on_wak
     let raid_gid = 1_893_100_000 + i64::from(sys_angel) * 10 + OutpostRaidSize::Small.slot_index();
 
     ctx.db.with_mut_snapshot(|snap| {
-        let mut ch = snap.characters.values().next().cloned().expect("demo char");
-        ch.character_id = pir_char;
-        ch.solar_system_id = sys_angel;
-        ch.station_id = None;
-        ch.structure_id = None;
-        ch.active_ship_id = pir_ship_amb;
-        ch.war_faction_id = Some(FACTION_ANGEL_CARTEL);
-        ch.loyalty_points.clear();
-        snap.characters.insert(pir_char, ch);
-        for shid in [pir_ship_amb, pir_ship_raid] {
+        for (cid, shid) in [(pir_char, pir_ship_amb), (pir_char_raid, pir_ship_raid)] {
+            let mut ch = snap.characters.values().next().cloned().expect("demo char");
+            ch.character_id = cid;
+            ch.solar_system_id = sys_angel;
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.active_ship_id = shid;
+            ch.war_faction_id = Some(FACTION_ANGEL_CARTEL);
+            ch.loyalty_points.clear();
+            snap.characters.insert(cid, ch);
             snap.items.insert(
                 shid,
                 InventoryItemRecord {
                     item_id: shid,
                     type_id: frig_tid,
-                    owner_id: pir_char,
+                    owner_id: cid,
                     location_id: i64::from(sys_angel),
                     flag: InventoryFlag::None,
                     quantity: 1,
@@ -523,7 +524,7 @@ async fn cold_insurgency_ambush_and_raid_ticks_do_not_credit_offline_time_on_wak
                 target_faction_id: 500_003,
                 size: OutpostRaidSize::Small,
                 is_static: false,
-                occupants: vec![(pir_char, pir_ship_raid)],
+                occupants: vec![(pir_char_raid, pir_ship_raid)],
                 mordus_defender_ball_id: None,
                 pirate_defender_ball_id: None,
                 mordus_defender_cleared: true,

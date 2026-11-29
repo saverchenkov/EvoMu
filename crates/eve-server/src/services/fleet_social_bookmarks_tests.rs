@@ -184,7 +184,9 @@ async fn bookmark_location_get_update_delete_and_expiry_sweep() {
     let PyRep::Tuple(bm2_tup) = bm2_res else { panic!() };
     let bm2_id = bm2_tup[0].as_i64().unwrap();
     assert_eq!(bm2_tup[2].as_i64(), Some(35_832));
-    assert_eq!(bm2_tup[3].as_f64(), Some(0.0));
+    assert_eq!(bm2_tup[3].as_f64(), Some(50_000.0));
+    assert_eq!(bm2_tup[4].as_f64(), Some(10_000.0));
+    assert_eq!(bm2_tup[5].as_f64(), Some(-25_000.0));
 
     // GetBookmarks returns both active bookmarks
     let PyRep::Rowset { rows: rows_before, .. } =

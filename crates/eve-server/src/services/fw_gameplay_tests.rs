@@ -549,13 +549,30 @@ fn cold_complex_and_battlefield_ticks_do_not_credit_offline_time_on_wake() {
     let sys_bf = 30002507_u32;
     let char_cpx = 910_091_i64;
     let char_bf = 910_092_i64;
-    let ship_cpx = seed_warzone_and_pilot(&ctx, sys_cpx, char_cpx, 500_001, 500_004);
-    let ship_bf = seed_warzone_and_pilot(&ctx, sys_bf, char_bf, 500_001, 500_004);
+    let ship_cpx = 910_191_i64;
+    let ship_bf = 910_192_i64;
+    let ship_tid = find_ship_type_for_group(&ctx.sde, 25, true);
     let gate_id = 77_000_901_i64;
     let bf_id = 77_000_902_i64;
     let t0 = ctx.now_unix();
 
     ctx.db.with_mut_snapshot(|snap| {
+        for (cid, shid, sys) in [(char_cpx, ship_cpx, sys_cpx), (char_bf, ship_bf, sys_bf)] {
+            snap.items.insert(
+                shid,
+                InventoryItemRecord {
+                    item_id: shid,
+                    type_id: ship_tid,
+                    owner_id: cid,
+                    location_id: i64::from(sys),
+                    quantity: 1,
+                    singleton: true,
+                    ..Default::default()
+                },
+            );
+            let ch = clone_char_template(snap, cid, 500_001, sys, shid);
+            snap.characters.insert(cid, ch);
+        }
         snap.fw_runtime
             .fw_complexes
             .insert(gate_id, (sys_cpx, "Novice".into(), 500_004_i64, 0.0_f64, false));
