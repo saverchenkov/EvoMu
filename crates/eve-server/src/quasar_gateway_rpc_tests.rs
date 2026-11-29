@@ -1030,16 +1030,17 @@ fn with_db_routes_per_request_db_across_handlers_progression_cosmetics_and_sinks
         &alt_router.paired_legacy_macho_notify_sink,
         &alt_router.db,
         crate::router::NotificationTarget::Character(cid),
-        "OnPairedDefault",
+        "OnShipCosmeticChanged",
         "charid",
         vec![PyRep::Integer(1)],
     );
     assert_eq!(macho_events.lock().unwrap().len(), 1);
 
-    let spy_events: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let spy_events: Arc<std::sync::Mutex<Vec<(String, Vec<PyRep>)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
     let spy_events_cl = Arc::clone(&spy_events);
-    *router.macho_notify_sink.write().unwrap() = Some(Arc::new(move |_t, ev, _id_ty, _args| {
-        spy_events_cl.lock().unwrap().push(ev.to_string());
+    *router.macho_notify_sink.write().unwrap() = Some(Arc::new(move |_t, ev, _id_ty, args| {
+        spy_events_cl.lock().unwrap().push((ev.to_string(), args));
     }));
     emit_macho_notification_with_db(
         &alt_router.macho_notify_db_sink,
@@ -1047,12 +1048,15 @@ fn with_db_routes_per_request_db_across_handlers_progression_cosmetics_and_sinks
         &alt_router.paired_legacy_macho_notify_sink,
         &alt_router.db,
         crate::router::NotificationTarget::Character(cid),
-        "OnLegacyOverride",
+        "OnShipCosmeticChanged",
         "charid",
         vec![PyRep::Integer(2)],
     );
     assert_eq!(macho_events.lock().unwrap().len(), 1);
-    assert_eq!(*spy_events.lock().unwrap(), vec!["OnLegacyOverride".to_string()]);
+    assert_eq!(
+        *spy_events.lock().unwrap(),
+        vec![("OnShipCosmeticChanged".to_string(), vec![PyRep::Integer(2)])]
+    );
 
     *router.macho_notify_sink.write().unwrap() = None;
     emit_macho_notification_with_db(
@@ -1061,7 +1065,7 @@ fn with_db_routes_per_request_db_across_handlers_progression_cosmetics_and_sinks
         &alt_router.paired_legacy_macho_notify_sink,
         &alt_router.db,
         crate::router::NotificationTarget::Character(cid),
-        "OnSuppressedWhenCleared",
+        "OnShipCosmeticChanged",
         "charid",
         vec![PyRep::Integer(3)],
     );
