@@ -607,7 +607,7 @@ async fn emit_server_skills_changed_expert_system_guards_extract_fields_and_qa_m
         let evs = pending.get(&char_id).expect("must notify on ExpertSystemExpired");
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].event, "OnServerSkillsChanged");
-        assert_eq!(evs[0].args[1], PyRep::String("ExpertSystemExpired".into()));
+        assert_eq!(evs[0].args[1], PyRep::None);
         let dict = match &evs[0].args[0] {
             PyRep::Dict(d) => d,
             other => panic!("expected Dict, got {other:?}"),
@@ -654,6 +654,7 @@ async fn emit_server_skills_changed_expert_system_guards_extract_fields_and_qa_m
         let pending = ctx.pending_notifications.read().unwrap();
         let evs = pending.get(&char_id).expect("SkillTrained emit");
         assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].args[1], PyRep::None);
         let dict = match &evs[0].args[0] {
             PyRep::Dict(d) => d,
             other => panic!("expected Dict, got {other:?}"),
@@ -661,6 +662,15 @@ async fn emit_server_skills_changed_expert_system_guards_extract_fields_and_qa_m
         assert_eq!(dict.len(), 1, "missing skill 3301 must be omitted when event != ExpertSystemExpired");
         assert_eq!(dict[0].0, PyRep::Integer(3300));
         assert_eq!(dict[0].1.dict_get("skillLevel"), Some(&PyRep::Integer(5)));
+    }
+    ctx.pending_notifications.write().unwrap().clear();
+
+    emit_server_skills_changed(&ctx, char_id, &[3300], Some("OnSkillTrained"));
+    {
+        let pending = ctx.pending_notifications.read().unwrap();
+        let evs = pending.get(&char_id).expect("OnSkillTrained emit");
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].args[1], PyRep::String("OnSkillTrained".into()));
     }
     ctx.pending_notifications.write().unwrap().clear();
 

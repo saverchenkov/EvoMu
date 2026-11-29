@@ -630,7 +630,11 @@ pub(crate) async fn handle_scanning_and_wormholes(
             .round() as i64;
             let radius_au = scan_radius_meters / AU_IN_METERS;
             let now_ft = ctx.now_system_sim_filetime(Some(sys_id));
-            let probe_ids_rep: Vec<PyRep> = (0..probes.len()).map(|i| PyRep::Integer(900_000 + i as i64)).collect();
+            let probe_entries: Vec<(i64, [f64; 3])> = probes
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (900_000 + i as i64, [p.x, p.y, p.z]))
+                .collect();
 
             let updated_results = ctx.db.try_with_mut_snapshot(|snap| {
                 let anom_ids_owned: Vec<String> = snap
@@ -701,7 +705,9 @@ pub(crate) async fn handle_scanning_and_wormholes(
                         crate::router::notify_registry::OnSystemScanStarted {
                             start_time: now_ft,
                             duration_ms: scan_time_ms,
-                            probes: PyRep::List(probe_ids_rep),
+                            probes: crate::services::space_probe_scanning::probe_scan_started_probes_dict(
+                                &probe_entries,
+                            ),
                         },
                     );
                     crate::services::pve_exploration::with_pve_exploration_reg(ctx, |reg| {

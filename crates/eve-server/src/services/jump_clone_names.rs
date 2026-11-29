@@ -258,6 +258,7 @@ pub(crate) fn emit_server_skills_changed(
         crate::router::notify_registry::OnServerSkillsChanged {
             skill_infos: PyRep::Dict(entries),
             event: event
+                .filter(|s| s.starts_with("On"))
                 .map(|s| PyRep::String(s.into()))
                 .unwrap_or(PyRep::None),
             timestamp: now_ft,

@@ -574,10 +574,7 @@ fn advance_skill_queues_emits_server_skills_changed_and_queue_saved_and_advance_
         .iter()
         .find(|n| n.event == "OnServerSkillsChanged")
         .expect("OnServerSkillsChanged emitted when skill completes");
-    assert_eq!(
-        skills_changed.args.get(1),
-        Some(&PyRep::String("SkillTrained".into()))
-    );
+    assert_eq!(skills_changed.args.get(1), Some(&PyRep::None));
     assert!(notifs_done.iter().any(|n| n.event == "OnNewSkillQueueSaved"));
 
     ctx.db.with_snapshot(|snap| {
