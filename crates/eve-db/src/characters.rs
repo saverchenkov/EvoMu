@@ -310,7 +310,7 @@ impl WorldRepository {
     }
 
     /// Opens the shared canonical `SdeRegistry` (`SdeRegistry::open_shared`) while honoring
-    /// `EVOMU_SDE_PATH` under the test-env read lock and avoiding any extra cache static.
+    /// `EVOMU_SDE_PATH` (under the `#[cfg(test)]` test-env read lock) and avoiding any extra cache static.
     pub fn open_default_sde_shared() -> Option<std::sync::Arc<SdeRegistry>> {
         #[cfg(test)]
         if crate::default_sde_suppressed_for_test() {

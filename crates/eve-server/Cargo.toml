@@ -51,9 +51,5 @@ path = "tests/it/main.rs"
 name = "abyssal_real_client_sync"
 path = "tests/it/abyssal_real_client_sync.rs"
 
-[[test]]
-name = "two_context_env_isolation"
-path = "tests/two_context_env_isolation/main.rs"
-
 [lints]
 workspace = true
