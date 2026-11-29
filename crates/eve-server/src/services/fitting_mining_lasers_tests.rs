@@ -756,8 +756,8 @@ async fn deactivate_enforces_active_space_cloak_and_ownership_guards_without_mut
     fit.recalculate_stats(&ctx.sde);
     ctx.store_ship_fitting(ship_id, fit);
 
-    ctx.mining_cycles.write().unwrap().insert(
-        miner_id,
+    let sys = ctx.systems.get_or_spawn(sys_id);
+    sys.insert_mining_cycle_for_test(
         crate::services::mining_cycle::ActiveMiningCycle {
             char_id,
             ship_id,
@@ -771,7 +771,6 @@ async fn deactivate_enforces_active_space_cloak_and_ownership_guards_without_mut
         },
     );
 
-    let sys = ctx.systems.get_or_spawn(sys_id);
     sys.register_external_active_module_sync(ship_id, miner_id);
     let mut cs = CombatState::default();
     cs.capacitor = 500.0;
@@ -1094,14 +1093,14 @@ async fn consolidated_active_module_lookup_reads_actor_cycle_registry() {
     assert!(!is_module_currently_active_sync(&ctx, Some(sys_id), char_id, ship_id, mod_id));
 
     let mining_mod_id = 88_202_i64;
-    ctx.mining_cycles.write().unwrap().insert(mining_mod_id, crate::services::mining_cycle::ActiveMiningCycle {
+    sys.insert_mining_cycle_for_test(crate::services::mining_cycle::ActiveMiningCycle {
         char_id, ship_id, module_id: mining_mod_id, target_id: 88_900, solar_system_id: sys_id,
         kind: crate::services::mining_cycle::MiningKind::Asteroid, effect_name: "miningLaser".into(),
         cycle_start_ms: 1_800_000_000_000, duration_ms: 60_000,
     });
     assert!(
         !is_module_currently_active_sync(&ctx, Some(sys_id), char_id, ship_id, mining_mod_id),
-        "stale ctx.mining_cycles alone must not report active when actor external_active_modules is empty"
+        "stale actor mining_cycles alone must not report active when actor external_active_modules is empty"
     );
     ctx.systems
         .register_external_active_module(sys_id, ship_id, mining_mod_id);
@@ -1109,7 +1108,7 @@ async fn consolidated_active_module_lookup_reads_actor_cycle_registry() {
     assert!(ctx.systems.has_active_modules_or_cloak_sync(sys_id, ship_id));
     ctx.systems
         .unregister_external_active_module(sys_id, ship_id, mining_mod_id);
-    ctx.mining_cycles.write().unwrap().remove(&mining_mod_id);
+    let _ = sys.remove_mining_cycle_sync(mining_mod_id);
     assert!(!is_module_currently_active_sync(&ctx, Some(sys_id), char_id, ship_id, mining_mod_id));
     assert!(!ctx.systems.has_active_modules_or_cloak_sync(sys_id, ship_id));
 

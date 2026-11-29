@@ -2858,8 +2858,11 @@ async fn mining_cycle_missiles_defender_bomb_and_fighter_ability_edges() {
         "ModuleNotFound"
     );
     // Short-cycle with elapsed time clears the 5-unit asteroid -> clears nearby anomaly
-    if let Some(c) = ctx.mining_cycles.write().unwrap().get_mut(&laser_id) {
-        c.cycle_start_ms = c.cycle_start_ms.saturating_sub(1_000);
+    if let Some(c) = ctx.systems.get_mining_cycle(laser_id) {
+        assert!(sys.set_mining_cycle_start_ms_for_test(
+            laser_id,
+            c.cycle_start_ms.saturating_sub(1_000)
+        ));
     }
     let out = mining_cycle::deactivate(&ctx, char_id, Some(ship_id), laser_id)
         .await

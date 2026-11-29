@@ -781,6 +781,8 @@ pub(in crate::system_actor) fn handle_protection_or_lifecycle_command(
                     ball_id,
                 );
                 let _ = exec_ctx.ballpark.remove_ball(ball_id);
+                exec_ctx.actor_st.external_active_modules.retain(|&(sid, _)| sid != ball_id);
+                exec_ctx.actor_st.mining_cycles.retain(|_, c| c.ship_id != ball_id);
                 exec_ctx.actor_st.protection_registry.remove(&ball_id);
                 super::drones::clear_drone_runtime_in_state(exec_ctx.actor_st, ball_id);
                 exec_ctx.actor_st.warp_state.clear_ball(ball_id, true);
@@ -862,6 +864,7 @@ pub(in crate::system_actor) fn handle_protection_or_lifecycle_command(
             exec_ctx.actor_st.asteroids.remove(&ball_id);
             exec_ctx.actor_st.fit_projections.remove(&ball_id);
             exec_ctx.actor_st.external_active_modules.retain(|&(sid, _)| sid != ball_id);
+            exec_ctx.actor_st.mining_cycles.retain(|_, c| c.ship_id != ball_id);
             exec_ctx.actor_st.protection_registry.remove(&ball_id);
             super::drones::clear_drone_runtime_in_state(exec_ctx.actor_st, ball_id);
             *exec_ctx.removed_checkpoint_ball = Some(ball_id);

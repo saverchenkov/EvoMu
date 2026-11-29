@@ -1356,13 +1356,14 @@ fn capture_target_b_runtime(fix: &MatrixFixture) -> TargetBRuntimeSlice {
         }
         (pe_lens, ps_map, ae_map, cd_map)
     };
-    let mining_cycles_present = {
-        let mc = fix.ctx.mining_cycles.read().expect("mining_cycles");
-        mc.iter()
-            .filter(|(_, c)| c.char_id == CHAR_B_ID || b_ships.contains(&c.ship_id))
-            .map(|(&mid, _)| mid)
-            .collect()
-    };
+    let mining_cycles_present = fix
+        .ctx
+        .systems
+        .all_mining_cycles()
+        .into_iter()
+        .filter(|c| c.char_id == CHAR_B_ID || b_ships.contains(&c.ship_id))
+        .map(|c| c.module_id)
+        .collect();
     let scanner_probes = {
         let sp = fix.ctx.active_scanner_probes.read().expect("scanner_probes");
         sp.iter()
@@ -1516,7 +1517,7 @@ async fn capture_ballpark_snapshot(ctx: &ServerContext, sys_id: SolarSystemId) -
 }
 
 fn current_ephemeral_counts(ctx: &ServerContext) -> [usize; 7] {
-    let c0 = ctx.mining_cycles.read().expect("mining_cycles").len();
+    let c0 = ctx.systems.all_mining_cycles().len();
     let c1 = ctx.active_scanner_probes.read().expect("probes").len();
     let c2 = ctx.active_moon_probes.read().expect("moon_probes").len();
     let c3 = ctx
@@ -1766,7 +1767,7 @@ async fn restore_world_state(
         .global_config_values
         .write()
         .expect("global_config_values") = base.global_config_values.clone();
-    fix.ctx.mining_cycles.write().expect("mining_cycles").clear();
+    fix.ctx.systems.clear_all_mining_cycles_sync();
     fix.ctx
         .active_scanner_probes
         .write()

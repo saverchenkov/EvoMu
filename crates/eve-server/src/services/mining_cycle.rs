@@ -971,7 +971,9 @@ pub(crate) fn emit_mining_godma_and_special_fx(
 
 /// Marks the module inactive in the fitting engine and persisted state, and tells the client.
 fn stop_module(ctx: &ServerContext, cycle: &ActiveMiningCycle) {
-    ctx.mining_cycles.write().unwrap_or_else(|e| e.into_inner()).remove(&cycle.module_id);
+    if let Some(sys) = ctx.systems.get_handle(cycle.solar_system_id) {
+        let _ = sys.remove_mining_cycle_sync(cycle.module_id);
+    }
     ctx.systems
         .unregister_external_active_module(cycle.solar_system_id, cycle.ship_id, cycle.module_id);
     ctx.persist_server_runtime_to_db();
@@ -1048,7 +1050,7 @@ pub async fn activate(
         message: format!("Module type {module_type_id} has no mining effect"),
         client_error: None,
     })?;
-    if ctx.mining_cycles.read().unwrap_or_else(|e| e.into_inner()).contains_key(&module_id) {
+    if ctx.systems.get_mining_cycle(module_id).is_some() {
         return Err(BridgeRpcError { code: "EffectAlreadyActive".into(), message: format!("Module {module_id} is already active"), client_error: None });
     }
     if let Some(asteroid) = ctx.db.get_asteroid(target_id) {
@@ -1061,6 +1063,12 @@ pub async fn activate(
             });
         }
     }
+    let Some(sys) = ctx.systems.get_handle(solar_system_id) else {
+        return Err(err(
+            MiningStopReason::NotInSpace,
+            format!("Solar system {solar_system_id} is not active"),
+        ));
+    };
     let (fit, _) = cycle_fit(ctx, char_id, ship_id, module_id, target_type_of(ctx, target_id))?;
     let duration_ms = module_attr(ctx, &fit, ship_id, module_id, attr::DURATION).max(1.0) as u64;
     let cycle = ActiveMiningCycle {
@@ -1074,29 +1082,38 @@ pub async fn activate(
         cycle_start_ms: now_ms(ctx),
         duration_ms,
     };
-    {
-        let mut cycles = ctx.mining_cycles.write().unwrap_or_else(|e| e.into_inner());
-        if cycles.contains_key(&module_id) {
-            return Err(BridgeRpcError { code: "EffectAlreadyActive".into(), message: format!("Module {module_id} is already active"), client_error: None });
+    match sys.try_insert_mining_cycle_sync(cycle.clone()) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(BridgeRpcError {
+                code: "EffectAlreadyActive".into(),
+                message: format!("Module {module_id} is already active"),
+                client_error: None,
+            });
         }
-        cycles.insert(module_id, cycle.clone());
+        Err(_) => {
+            return Err(err(
+                MiningStopReason::NotInSpace,
+                format!("Solar system {solar_system_id} is not active"),
+            ));
+        }
     }
     let env = match check_requirements(ctx, &cycle).await {
         Ok(v) => v,
         Err(e) => {
-            ctx.mining_cycles.write().unwrap_or_else(|e| e.into_inner()).remove(&module_id);
+            let _ = sys.remove_mining_cycle_sync(module_id);
             return Err(e);
         }
     };
     if let Err(e) = consume_cycle_capacitor(ctx, &cycle).await {
-        ctx.mining_cycles.write().unwrap_or_else(|e| e.into_inner()).remove(&module_id);
+        let _ = sys.remove_mining_cycle_sync(module_id);
         return Err(e);
     }
 
     let fit = match ctx.fit(char_id, ship_id) {
         Ok(f) => f,
         Err(e) => {
-            ctx.mining_cycles.write().unwrap_or_else(|e| e.into_inner()).remove(&module_id);
+            let _ = sys.remove_mining_cycle_sync(module_id);
             return Err(e);
         }
     };
@@ -1149,7 +1166,7 @@ pub async fn deactivate(
     ship_id: Option<i64>,
     module_id: i64,
 ) -> Option<Result<Option<MiningCycleOutcome>, BridgeRpcError>> {
-    let cycle = ctx.mining_cycles.read().unwrap_or_else(|e| e.into_inner()).get(&module_id).cloned()?;
+    let cycle = ctx.systems.get_mining_cycle(module_id)?;
     if cycle.char_id != char_id || Some(cycle.ship_id) != ship_id {
         return Some(Err(BridgeRpcError::module_not_found(
             module_id,
@@ -1179,8 +1196,7 @@ pub async fn deactivate(
 /// without yield; each completed cycle delivers ore and, unless the hold is full or the asteroid
 /// is depleted, starts the next cycle (paying its capacitor). Called by the world tick.
 pub async fn process_mining_cycles(ctx: &ServerContext) -> Vec<MiningCycleOutcome> {
-    let mut cycles: Vec<ActiveMiningCycle> =
-        ctx.mining_cycles.read().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+    let mut cycles: Vec<ActiveMiningCycle> = ctx.systems.all_mining_cycles();
     cycles.sort_by_key(|c| c.module_id);
     let now = now_ms(ctx);
     let mut outcomes = Vec::new();
@@ -1195,8 +1211,11 @@ pub async fn process_mining_cycles(ctx: &ServerContext) -> Vec<MiningCycleOutcom
             let effective_duration_ms = ((cycle.duration_ms as f64) / tidi).round().max(1.0) as u64;
             if now < cycle.cycle_start_ms + effective_duration_ms {
                 if cycle_advanced {
-                    ctx.mining_cycles.write().unwrap_or_else(|e| e.into_inner()).insert(cycle.module_id, cycle.clone());
-                    ctx.persist_server_runtime_to_db();
+                    if let Some(sys) = ctx.systems.get_handle(cycle.solar_system_id) {
+                        if sys.update_mining_cycle_if_present_sync(cycle.clone()) == Ok(true) {
+                            ctx.persist_server_runtime_to_db();
+                        }
+                    }
                 }
                 break;
             }
@@ -1244,13 +1263,7 @@ pub async fn process_mining_cycles(ctx: &ServerContext) -> Vec<MiningCycleOutcom
 
 /// Running mining cycles for `ship_id`, keyed by module ID.
 pub fn active_cycles_for_ship(ctx: &ServerContext, ship_id: i64) -> HashMap<i64, ActiveMiningCycle> {
-    ctx.mining_cycles
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .filter(|(_, c)| c.ship_id == ship_id)
-        .map(|(k, v)| (*k, v.clone()))
-        .collect()
+    ctx.systems.active_mining_cycles_for_ship(ship_id)
 }
 
 pub fn compute_reprocessing_rates_for_item(

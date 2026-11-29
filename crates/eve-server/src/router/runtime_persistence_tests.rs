@@ -90,8 +90,8 @@ fn make_public_req(type_name: &str, value: Vec<u8>) -> EvePublicRequest {
     }
 }
 
-#[test]
-fn sqlite_restart_preserves_server_context_combat_and_quasar_runtime_state() {
+#[tokio::test]
+async fn sqlite_restart_preserves_server_context_combat_and_quasar_runtime_state() {
     let dir = TempTestDir::new("restart_592");
     let db_path = dir.path().join("world_restart_592.sqlite");
     let sde = shared_sde();
@@ -175,8 +175,7 @@ fn sqlite_restart_preserves_server_context_combat_and_quasar_runtime_state() {
         fighter_test_helpers::set_fighter_ability_charges_used(&ctx, fighter_id, 2, 6);
         fighter_test_helpers::set_fighter_tube_load(&ctx, ship_id, 0, fighter_id);
         ctx.record_module_reactivation_delay(ship_id, mod_id, 12.5);
-        ctx.mining_cycles.write().unwrap().insert(
-            mod_id,
+        ctx.systems.get_or_spawn(sys_id).insert_mining_cycle_for_test(
             ActiveMiningCycle {
                 char_id: cid,
                 ship_id,
@@ -366,7 +365,7 @@ fn sqlite_restart_preserves_server_context_combat_and_quasar_runtime_state() {
         assert!(ctx2.has_any_reactivation_delays_for_test());
         assert!(ctx2.is_module_in_reactivation_delay(ship_id, mod_id));
         // Crash-lost runtime kinds must remain cleared across restart (`#920`, `#875`).
-        assert!(ctx2.mining_cycles.read().unwrap().is_empty());
+        assert!(ctx2.systems.all_mining_cycles().is_empty());
         assert!(crate::router::session_transition::get_session_change_timer(&ctx2, cid).is_some());
         assert_eq!(
             crate::services::tactical_modules::tactical_test_helpers::get_lance_caster_lock_until_for_scope(
@@ -943,7 +942,7 @@ async fn w4_mutant_killers_context_runtime_is_empty_ewar_probes_legacy_and_sync(
         fighter_test_helpers::clear_all_fighter_charges(&ctx);
         fighter_test_helpers::clear_all_fighter_tubes(&ctx);
         ctx.clear_all_reactivation_delays();
-        ctx.mining_cycles.write().unwrap().clear();
+        ctx.systems.clear_all_mining_cycles_sync();
         crate::router::session_transition::clear_all_session_change_timers(&ctx);
         ctx.systems.clear_all_ewar_state_sync();
         ctx.global_config_values.write().unwrap().clear();
@@ -1237,9 +1236,9 @@ async fn w4_mutant_killers_context_runtime_is_empty_ewar_probes_legacy_and_sync(
         check_crash_lost(
             "mining_cycles",
             &|c| {
-                c.mining_cycles.write().unwrap().insert(
-                    1,
-                    ActiveMiningCycle {
+                c.systems
+                    .get_or_spawn(30_000_142)
+                    .insert_mining_cycle_for_test(ActiveMiningCycle {
                         char_id: 1,
                         ship_id: 2,
                         module_id: 1,
@@ -1249,10 +1248,9 @@ async fn w4_mutant_killers_context_runtime_is_empty_ewar_probes_legacy_and_sync(
                         effect_name: "miningLaser".into(),
                         cycle_start_ms: 100,
                         duration_ms: 60_000,
-                    },
-                );
+                    });
             },
-            &|c| c.mining_cycles.write().unwrap().clear(),
+            &|c| c.systems.clear_all_mining_cycles_sync(),
         );
         // `phased_asteroid_fields` now persists via `DOMAIN_MINING_AND_ESS` (`domain_rows`),
         // NOT via `system_checkpoint` / `persist_server_runtime_to_db`.

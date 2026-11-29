@@ -1245,8 +1245,7 @@ async fn mining_combat_gm_fit_and_remaining_space_handlers_emit_typed_facts() {
         }
     );
 
-    ctx.mining_cycles.write().unwrap().insert(
-        mining_mod_id,
+    ctx.systems.get_or_spawn(sys_id).insert_mining_cycle_for_test(
         services::mining_cycle::ActiveMiningCycle {
             char_id,
             ship_id,

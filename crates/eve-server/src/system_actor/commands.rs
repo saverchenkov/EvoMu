@@ -1127,6 +1127,22 @@ pub enum SystemCommand {
         debuff: crate::services::tactical_modules::ActiveWubbleDebuff,
         reply: oneshot::Sender<Result<(), String>>,
     },
+    TryInsertMiningCycle {
+        cycle: crate::services::mining_cycle::ActiveMiningCycle,
+        reply: oneshot::Sender<Result<bool, String>>,
+    },
+    UpsertMiningCycle {
+        cycle: crate::services::mining_cycle::ActiveMiningCycle,
+        only_if_present: bool,
+        reply: oneshot::Sender<Result<bool, String>>,
+    },
+    RemoveMiningCycle {
+        module_id: i64,
+        reply: oneshot::Sender<Option<crate::services::mining_cycle::ActiveMiningCycle>>,
+    },
+    ClearMiningCycles {
+        reply: oneshot::Sender<()>,
+    },
     /// Test-only exclusive access to actor `Ballpark` and `SystemActorState` through the mailbox (`#1342`).
     #[cfg(any(test, feature = "testkit"))]
     TestAccess {
@@ -1532,6 +1548,10 @@ impl SystemCommand {
             RecordInterdictionProbeLaunch,
             ClearTacticalRuntime,
             AdvanceSimElapsedSecs,
+            TryInsertMiningCycle,
+            UpsertMiningCycle,
+            RemoveMiningCycle,
+            ClearMiningCycles,
         )
     }
 }
