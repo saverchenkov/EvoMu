@@ -222,6 +222,10 @@ async fn test_mn13_moon_extraction_lifecycle_and_fracture() {
         .dispatch_rpc(&mut sess, "moonExtractions", None, "FractureChunkWithStructure", &[PyRep::Integer(structure_id)], &kw, None)
         .await
         .expect("FractureChunkWithStructure RPC");
+    assert!(
+        ctx.systems.get_handle(system_id).is_none(),
+        "FractureChunkWithStructure on Cold system must keep system Cold"
+    );
 
     let dup_err = ctx
         .dispatch_rpc(&mut sess, "moonExtractions", None, "FractureChunkWithStructure", &[PyRep::Integer(structure_id)], &kw, None)
@@ -236,9 +240,24 @@ async fn test_mn13_moon_extraction_lifecycle_and_fracture() {
     let PyRep::List(ast_id_list) = &frac_kv["asteroidIDs"] else { panic!("Expected asteroidIDs") };
     let spawned_ast_id = ast_id_list[0].as_i64().unwrap();
 
+    // Cold-to-Live system wake must hydrate persisted fractured moon asteroids into the ballpark.
     let handle = ctx.systems.get_or_spawn(system_id);
-    let ast_state = handle.get_asteroid_state(spawned_ast_id).await.unwrap();
-    assert!(ast_state.unwrap().remaining_units >= 500);
+    let ast_state = handle
+        .get_asteroid_state(spawned_ast_id)
+        .await
+        .unwrap()
+        .expect("woken system must hydrate fractured moon asteroid state");
+    assert!(ast_state.remaining_units >= 500);
+    assert_eq!(ast_state.belt_id, 0);
+    assert_eq!(ast_state.respawn_at_tick, None);
+    assert_eq!(
+        ctx.db.with_snapshot(|s| s.asteroids.get(&spawned_ast_id).map(|a| a.belt_id)),
+        Some(structure_id)
+    );
+    assert!(
+        handle.get_ball_snapshot(spawned_ast_id).await.unwrap().is_some(),
+        "woken system must hydrate fractured moon asteroid ball"
+    );
 }
 
 // ============================================================================

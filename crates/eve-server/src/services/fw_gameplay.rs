@@ -376,7 +376,44 @@ pub async fn ensure_warzone_sites_spawned(ctx: &ServerContext, sys_id: u32) {
         });
     }
 
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+        return;
+    };
+    if balls_to_spawn.is_empty() {
+        ctx.db.with_snapshot(|snap| {
+            for (&gid, (csys, _, _, _, completed)) in &snap.fw_runtime.fw_complexes {
+                if *csys != sys_id || *completed {
+                    continue;
+                }
+                if !snap.fw_runtime.complex_guards_cleared.get(&gid).copied().unwrap_or(false) {
+                    let ppos = pocket_pos_for_complex(gid);
+                    balls_to_spawn.push((gid + 500_000_000, 37_453, [ppos.x + 500.0, ppos.y, ppos.z], 25.0));
+                }
+                if let Some(&pos) = snap.item_positions.get(&gid) {
+                    balls_to_spawn.push((gid, TYPE_ACCELERATION_GATE, pos, 250.0));
+                }
+            }
+            for (&sid, (ssys, skind, sfac)) in &snap.fw_runtime.supply_sites {
+                if *ssys != sys_id {
+                    continue;
+                }
+                let Some(st) = snap.structures.get(&sid) else {
+                    continue;
+                };
+                if st.state == "Destroyed" {
+                    continue;
+                }
+                let (site_tid, _, _, _, radius) =
+                    fw_gameplay_supply::resolve_supply_site_sde_spec(&ctx.sde, *sfac, skind, TYPE_FW_SUPPLY_SITE);
+                balls_to_spawn.push((sid, site_tid, st.position, radius));
+            }
+            if let Some(ihub) = snap.structures.values().find(|st| {
+                st.solar_system_id == sys_id && st.type_id == TYPE_FW_IHUB && st.state != "Destroyed"
+            }) {
+                balls_to_spawn.push((ihub.structure_id, TYPE_FW_IHUB, ihub.position, 600.0));
+            }
+        });
+    }
     for (bid, tid, pos, radius) in balls_to_spawn {
         if sys_handle.get_ball_snapshot(bid).await.ok().flatten().is_none() {
             let ball = Ball {

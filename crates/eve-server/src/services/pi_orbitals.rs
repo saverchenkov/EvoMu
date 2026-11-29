@@ -1340,38 +1340,40 @@ pub fn handle_pi_orbitals(
                             crate::router::NotificationTarget::Character(char_id),
                             crate::router::notify_registry::OnPILaunchesChange,
                         );
-                        let sys_handle = ctx.systems.get_or_spawn(col_sys_id);
-                        let (group_id, category_id, radius, mass) = ctx
-                            .sde
-                            .types
-                            .get(&container_type_id)
-                            .map(|t| (t.group_id, t.category_id, t.radius.max(20.0), t.mass.max(1_000.0)))
-                            .unwrap_or((12, 2, 25.0, 1_000.0));
-                        sys_handle.try_spawn_ball_with_meta(
-                            eve_destiny::Ball {
-                                id: created_launch_id,
-                                type_id: container_type_id,
-                                position: glam::DVec3::from_array(launch_pos),
-                                velocity: glam::DVec3::ZERO,
-                                max_velocity: 0.0,
-                                inertia: 1.0,
-                                mass,
-                                radius,
-                                speed_fraction: 0.0,
-                                mode: eve_destiny::MovementMode::Stop,
-                            },
-                            eve_destiny::CombatState::default(),
-                            eve_destiny::SlimItemMeta {
-                                group_id,
-                                category_id,
-                                owner_id: char_id,
-                                char_id: None,
-                                corp_id: -1,
-                                alliance_id: -1,
-                                security_status: 0.0,
-                                is_cloaked: false, ..Default::default()
-                            },
-                        );
+                        if let Some(sys_handle) = ctx.systems.get_handle(col_sys_id) {
+                            let (group_id, category_id, radius, mass) = ctx
+                                .sde
+                                .types
+                                .get(&container_type_id)
+                                .map(|t| (t.group_id, t.category_id, t.radius.max(20.0), t.mass.max(1_000.0)))
+                                .unwrap_or((12, 2, 25.0, 1_000.0));
+                            sys_handle.try_spawn_ball_with_meta(
+                                eve_destiny::Ball {
+                                    id: created_launch_id,
+                                    type_id: container_type_id,
+                                    position: glam::DVec3::from_array(launch_pos),
+                                    velocity: glam::DVec3::ZERO,
+                                    max_velocity: 0.0,
+                                    inertia: 1.0,
+                                    mass,
+                                    radius,
+                                    speed_fraction: 0.0,
+                                    mode: eve_destiny::MovementMode::Stop,
+                                },
+                                eve_destiny::CombatState::default(),
+                                eve_destiny::SlimItemMeta {
+                                    group_id,
+                                    category_id,
+                                    owner_id: char_id,
+                                    char_id: None,
+                                    corp_id: -1,
+                                    alliance_id: -1,
+                                    security_status: 0.0,
+                                    is_cloaked: false,
+                                    ..Default::default()
+                                },
+                            );
+                        }
                     }
                     if req.is_v24_wire {
                         Some(Ok(PyRep::Integer(ctx.now_blueos_filetime_ticks())))

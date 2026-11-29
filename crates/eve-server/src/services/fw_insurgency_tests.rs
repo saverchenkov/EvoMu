@@ -367,6 +367,10 @@ async fn fw_insurgency_save_config_security_auth_locks_and_depletion_sync() {
     .await
     .expect("handled")
     .unwrap();
+    assert!(
+        ctx.systems.get_handle(nullsec_sys).is_none(),
+        "SaveUpgradeConfiguration must keep Cold system Cold"
+    );
 
     ctx.db.with_snapshot(|snap| {
         assert_eq!(snap.items[&upgrade_stack_id].quantity, 2);

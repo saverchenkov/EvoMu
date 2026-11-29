@@ -467,6 +467,10 @@ async fn jettison_structure_fuel_covers_guards_explicit_items_quantity_modes_and
             Some(PyRep::Integer(15))
         );
     }
+    assert!(
+        ctx.systems.get_handle(sys_id).is_none(),
+        "handle_jettison_structure_fuel must keep Cold system Cold"
+    );
 
     // 11. Advance last_fuel_tick_unix by 1 hour so depleting remaining fuel to 0 triggers power drop -> OnStructureServiceChanged
     ctx.db.with_mut_snapshot(|snap| {
@@ -1411,4 +1415,100 @@ async fn jettison_full_clean_fuel_bay_clears_fuel_blocks_drops_power_and_blocks_
             assert_eq!(snap.structures[&st_id].fuel_blocks, 0);
         });
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_jettison_persists_container_position_and_meta_for_system_wake() {
+    let ctx = test_ctx();
+    let (char_id, uid, corp_id) = ctx.db.with_snapshot(|s| {
+        let (&cid, ch) = s.characters.iter().next().unwrap();
+        (cid, ch.user_id, ch.corporation_id)
+    });
+    let _ = ctx
+        .db
+        .acquire_online_lock(uid, 11, Some(char_id), false, ctx.now_unix());
+
+    let st_id = 1_030_000_000_022_i64;
+    let sys_id = 30_000_142_u32;
+    let st_pos = [12_345.0, -6_789.0, 2_500.0];
+    let fuel_id = 900_922_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().structure_id = Some(st_id);
+        snap.characters.get_mut(&char_id).unwrap().station_id = None;
+        let corp = snap.corporations.entry(corp_id).or_default();
+        corp.corporation_id = corp_id;
+        corp.members.insert(char_id);
+        corp.member_roles.insert(char_id, corp_roles::ROLE_DIRECTOR);
+        snap.structures.insert(
+            st_id,
+            UpwellStructureRecord {
+                structure_id: st_id,
+                type_id: CITADEL_TYPE,
+                name: "Cold Jettison Astrahus".into(),
+                solar_system_id: sys_id,
+                owner_corp_id: corp_id,
+                state: life::STATE_SHIELD_VULNERABLE.into(),
+                position: st_pos,
+                quantum_core_installed: true,
+                fuel_blocks: 10,
+                shield_hp: 180_000.0,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            fuel_id,
+            InventoryItemRecord {
+                item_id: fuel_id,
+                type_id: FUEL_BLOCK_TYPE,
+                owner_id: corp_id,
+                location_id: st_id,
+                flag: InventoryFlag::SpecializedFuelBay,
+                quantity: 10,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+
+    let mut s_dir = make_session(uid, char_id, corp_id, 0, corp_roles::ROLE_DIRECTOR);
+    s_dir.structure_id = Some(st_id);
+
+    let rep = handle_jettison_structure_fuel(&ctx, &mut s_dir, &[PyRep::Integer(st_id)])
+        .await
+        .unwrap();
+    let PyRep::KeyVal(entries) = rep else {
+        panic!("expected KeyVal reply");
+    };
+    let container_id = entries
+        .iter()
+        .find(|(k, _)| *k == "containerID")
+        .and_then(|(_, v)| v.as_i64())
+        .expect("containerID in jettison reply");
+
+    assert!(
+        ctx.systems.get_handle(sys_id).is_none(),
+        "Cold jettison must keep Cold system Cold"
+    );
+    let expected_pos = [st_pos[0] + 500.0, st_pos[1], st_pos[2]];
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.item_positions.get(&container_id).copied(), Some(expected_pos));
+        assert!(
+            snap.sp6_lifecycle
+                .space_object_meta
+                .get(&container_id)
+                .and_then(|m| m.created_unix)
+                .is_some(),
+            "Cold jettison must record container created_unix metadata"
+        );
+    });
+
+    let handle = ctx.systems.get_or_spawn(sys_id);
+    let (_, ball) = handle
+        .get_ball_snapshot(container_id)
+        .await
+        .unwrap()
+        .expect("waking Cold system must hydrate jettisoned fuel container ball");
+    assert_eq!(ball.position, DVec3::from_array(expected_pos));
 }

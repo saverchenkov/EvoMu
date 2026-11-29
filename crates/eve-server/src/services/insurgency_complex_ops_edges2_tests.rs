@@ -80,6 +80,7 @@ async fn raid_gate_restrictions_entry_defenders_and_tick_completion() {
         }
     });
     add_system_corruption(&ctx, camp_id, sys_id, 50_000);
+    let _ = ctx.systems.get_or_spawn(sys_id);
     sync_insurgency_complex_sites_and_facilities(&ctx, now).await;
 
     let (gate_id, ambush_tackler, ambush_rorq) = ctx.db.with_snapshot(|snap| {

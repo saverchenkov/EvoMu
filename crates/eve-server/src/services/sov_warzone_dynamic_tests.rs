@@ -216,8 +216,120 @@ async fn test_sov_warzone_dynamic_dbs_ess_fw_and_sov_indices() {
         assert!(matches!(r, PyRep::List(_)));
     }
 
-    // 5. Command node spawning and unattended regeneration
+    // 5. Command node spawning defers balls for Cold systems, hydrates Live systems on demand,
+    //    and unattended regeneration settles cleanly.
     spawn_command_nodes_for_hub(&ctx, hub_id, null_sys).await;
+    let spawned_nodes: Vec<(i64, u32)> = ctx.db.with_snapshot(|snap| {
+        snap.sov_runtime
+            .command_nodes
+            .iter()
+            .filter(|(_, &(hid, _, _))| hid == hub_id)
+            .map(|(&nid, &(_, nsys, _))| (nid, nsys))
+            .collect()
+    });
+    assert!(!spawned_nodes.is_empty());
+    assert!(ctx.systems.get_handle(null_sys).is_none());
+    for &(_, nsys) in &spawned_nodes {
+        assert!(
+            ctx.systems.get_handle(nsys).is_none(),
+            "spawn_command_nodes_for_hub must keep Cold constellation system {nsys} Cold"
+        );
+    }
+
+    let woken_h = ctx.systems.get_or_spawn(null_sys);
+    let mut null_sys_nodes: Vec<i64> = Vec::new();
+    for &(nid, nsys) in &spawned_nodes {
+        if nsys == null_sys {
+            let (_, ball) = woken_h
+                .get_ball_snapshot(nid)
+                .await
+                .unwrap()
+                .expect("Cold-to-Live wake must hydrate Command Node immediately without manual tick");
+            assert_eq!(ball.mode, eve_destiny::MovementMode::Rigid);
+            assert!((ball.radius - 250.0).abs() < 1.0);
+            null_sys_nodes.push(nid);
+        } else {
+            assert!(
+                ctx.systems.get_handle(nsys).is_none(),
+                "Cold-to-Live wake of {null_sys} must keep Cold neighbor {nsys} Cold"
+            );
+        }
+    }
+    let lock_target_nid = *null_sys_nodes.first().expect("at least one node in null_sys");
+    let target_pos = woken_h.get_ball_snapshot(lock_target_nid).await.unwrap().unwrap().1.position;
+    let lock_ship_id = 100_999_001_i64;
+    let entosis_mod_id = 981_999_i64;
+    let _ = woken_h
+        .spawn_ball(eve_destiny::Ball {
+            id: lock_ship_id,
+            type_id: 621,
+            position: target_pos + glam::DVec3::new(2_000.0, 0.0, 0.0),
+            velocity: glam::DVec3::ZERO,
+            max_velocity: 200.0,
+            inertia: 1.0,
+            mass: 10_000_000.0,
+            radius: 150.0,
+            speed_fraction: 0.0,
+            mode: eve_destiny::MovementMode::Stop,
+        })
+        .await;
+    let lock_added = woken_h
+        .test_with_ballpark_mut_async(move |bp| {
+            bp.add_target_lock(
+                lock_ship_id,
+                eve_destiny::TargetLock {
+                    target_id: lock_target_nid,
+                    lock_time_ms: 1_000.0,
+                    remaining_lock_ms: 0.0,
+                    locked: true,
+                    max_range_m: Some(100_000.0),
+                },
+            )
+        })
+        .await;
+    assert!(lock_added);
+    woken_h
+        .test_with_actor_state_mut_async(move |st| {
+            st.active_module_cycles.push(crate::system_actor::ActiveModuleCycle {
+                ship_id: lock_ship_id,
+                module_id: entosis_mod_id,
+                target_id: Some(lock_target_nid),
+                duration_s: 300.0,
+                ..Default::default()
+            });
+        })
+        .await;
+
+    hydrate_live_command_node_balls(&ctx).await;
+    crate::services::sov_gameplay::tick_sov_gameplay(&ctx, now).await;
+    assert!(
+        woken_h
+            .get_target_locks(lock_ship_id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|l| l.target_id == lock_target_nid && l.locked),
+        "hydrate_live_command_node_balls and tick_sov_gameplay must preserve active target lock on woken Command Node"
+    );
+    assert!(
+        woken_h
+            .test_with_actor_state_async(move |st| {
+                st.active_module_cycles
+                    .iter()
+                    .any(|c| c.ship_id == lock_ship_id && c.module_id == entosis_mod_id && c.target_id == Some(lock_target_nid))
+            })
+            .await,
+        "hydrate_live_command_node_balls and tick_sov_gameplay must preserve active targeted module cycle on woken Command Node"
+    );
+    for &(_, nsys) in &spawned_nodes {
+        if nsys != null_sys {
+            assert!(
+                ctx.systems.get_handle(nsys).is_none(),
+                "hydrate_live_command_node_balls must keep Cold neighbor {nsys} Cold"
+            );
+        }
+    }
+
     regenerate_unattended_command_nodes(&ctx, now + 6_000).await;
     let campaign_cleared = ctx.db.with_snapshot(|s| !s.sov_campaign_scores.contains_key(&hub_id));
     assert!(campaign_cleared);

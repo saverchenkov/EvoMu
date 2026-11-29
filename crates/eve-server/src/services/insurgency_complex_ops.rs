@@ -457,6 +457,37 @@ pub fn on_insurgency_laundering_trade_completed(
     }
 }
 
+/// Mass and radius (`(1.0e8, radius)`) for persisted Insurgency static space objects
+/// (`Laundering Facilities`, `War HQ Outpost Hubs`, `Outpost Raid Gates`, and `Beacons`)
+/// hydrated directly as `MovementMode::Rigid` during Cold-to-Live wake.
+pub(crate) fn persisted_static_space_object_spec(
+    sde: &eve_sde::SdeRegistry,
+    type_id: u32,
+) -> Option<(f64, f64)> {
+    match type_id {
+        TYPE_MINING_AMBUSH_BEACON
+        | TYPE_OUTPOST_BEACON_SMALL
+        | TYPE_OUTPOST_BEACON_MEDIUM
+        | TYPE_OUTPOST_BEACON_MODERATE
+        | TYPE_OUTPOST_BEACON_LARGE_ADV => Some((1.0e8, 250.0)),
+        TYPE_GURISTAS_LAUNDERING_FACILITY
+        | TYPE_ANGEL_LAUNDERING_FACILITY
+        | TYPE_FEDERATION_CI_OUTPOST_HUB
+        | TYPE_IMPERIAL_CI_OUTPOST_HUB
+        | TYPE_STATE_CI_OUTPOST_HUB
+        | TYPE_REPUBLIC_CI_OUTPOST_HUB
+        | TYPE_OUTPOST_RAID_GATE => {
+            let radius = sde
+                .types
+                .get(&type_id)
+                .map(|t| t.radius.max(50.0))
+                .unwrap_or(250.0);
+            Some((1.0e8, radius))
+        }
+        _ => None,
+    }
+}
+
 async fn spawn_static_space_object(
     ctx: &ServerContext,
     sys_id: u32,
@@ -465,19 +496,6 @@ async fn spawn_static_space_object(
     owner_id: i64,
     pos: DVec3,
 ) {
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
-    let radius = if matches!(
-        type_id,
-        TYPE_MINING_AMBUSH_BEACON
-            | TYPE_OUTPOST_BEACON_SMALL
-            | TYPE_OUTPOST_BEACON_MEDIUM
-            | TYPE_OUTPOST_BEACON_MODERATE
-            | TYPE_OUTPOST_BEACON_LARGE_ADV
-    ) {
-        250.0
-    } else {
-        ctx.sde.types.get(&type_id).map(|t| t.radius.max(50.0)).unwrap_or(250.0)
-    };
     let needs_db = ctx.db.with_snapshot(|snap| {
         !snap.items.contains_key(&item_id) || snap.item_positions.get(&item_id) != Some(&[pos.x, pos.y, pos.z])
     });
@@ -490,6 +508,13 @@ async fn spawn_static_space_object(
             snap.item_positions.insert(item_id, [pos.x, pos.y, pos.z]);
         });
     }
+    let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+        return;
+    };
+    let (mass, radius) = persisted_static_space_object_spec(&ctx.sde, type_id).unwrap_or_else(|| {
+        let fallback_radius = ctx.sde.types.get(&type_id).map(|t| t.radius.max(50.0)).unwrap_or(250.0);
+        (1.0e8, fallback_radius)
+    });
     let ball_snapshot = match sys_handle.get_ball_snapshot(item_id).await {
         Ok(snap) => snap,
         Err(err) => {
@@ -512,7 +537,7 @@ async fn spawn_static_space_object(
                     velocity: DVec3::ZERO,
                     max_velocity: 0.0,
                     inertia: 0.0,
-                    mass: 1.0e8,
+                    mass,
                     radius,
                     speed_fraction: 0.0,
                     mode: MovementMode::Rigid,
@@ -811,11 +836,13 @@ async fn ensure_mining_ambush_in_system(
     now_unix: u64,
 ) {
     let existing = ctx.db.with_snapshot(|snap| load_ops_state(snap).mining_ambushes.get(&sys_id).cloned());
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let sys_handle_opt = ctx.systems.get_handle(sys_id);
     if let Some(amb) = existing {
         if let Some(warp_until) = amb.rorqual_warping_off_until {
             if now_unix >= warp_until {
-                let _ = sys_handle.remove_ball(amb.rorqual_ball_id).await;
+                if let Some(ref sys_handle) = sys_handle_opt {
+                    let _ = sys_handle.remove_ball(amb.rorqual_ball_id).await;
+                }
                 with_mut_combat_ephemeral(ctx, |rt| {
                     rt.npc_entities.remove(&amb.rorqual_ball_id);
                 });
@@ -831,10 +858,20 @@ async fn ensure_mining_ambush_in_system(
         if amb.resolved && now_unix < amb.cooldown_until_unix {
             return;
         }
-        if !amb.resolved && sys_handle.get_ball_snapshot(amb.rorqual_ball_id).await.ok().flatten().is_some() {
-            return;
+        if !amb.resolved {
+            if let Some(ref sys_handle) = sys_handle_opt {
+                if sys_handle.get_ball_snapshot(amb.rorqual_ball_id).await.ok().flatten().is_some() {
+                    return;
+                }
+            }
         }
     }
+
+    // Mining Ambush encounters own live Rorqual/pirate NPC actors and only materialize while
+    // `sys_id` is already active (`#1542`); check before persisting the deterministic beacon.
+    let Some(sys_handle) = sys_handle_opt else {
+        return;
+    };
 
     let grid = DVec3::new(1_350_000.0, 0.0, -150_000.0);
     let beacon_id = 1_892_100_000 + i64::from(sys_id);
@@ -860,6 +897,11 @@ async fn ensure_mining_ambush_in_system(
         },
     )
     .await;
+    if batch_ids.len() < 6 {
+        remove_space_object(ctx, sys_id, beacon_id).await;
+        remove_npc_balls(ctx, sys_id, &batch_ids).await;
+        return;
+    }
     let rorq_id = batch_ids[0];
     if let Ok(Some(mut rcs)) = sys_handle.get_combat_state(rorq_id).await {
         rcs.warp_scramble_strength = 3;
@@ -923,7 +965,15 @@ async fn remove_npc_balls(ctx: &ServerContext, sys_id: u32, ball_ids: &[i64]) {
 }
 
 pub async fn despawn_mining_ambush_in_system(ctx: &ServerContext, sys_id: u32) {
-    if !ctx.db.with_snapshot(|snap| snap.insurgency_complex_ops.mining_ambushes.contains_key(&sys_id)) {
+    let deterministic_beacon_id = 1_892_100_000 + i64::from(sys_id);
+    let (has_ambush, has_orphan_beacon) = ctx.db.with_snapshot(|snap| {
+        (
+            snap.insurgency_complex_ops.mining_ambushes.contains_key(&sys_id),
+            snap.items.contains_key(&deterministic_beacon_id)
+                || snap.item_positions.contains_key(&deterministic_beacon_id),
+        )
+    });
+    if !has_ambush && !has_orphan_beacon {
         return;
     }
     let removed = ctx.db.with_mut_snapshot(|snap| {
@@ -935,6 +985,8 @@ pub async fn despawn_mining_ambush_in_system(ctx: &ServerContext, sys_id: u32) {
         all_npcs.extend(amb.pirate_tackler_ids);
         all_npcs.extend(amb.ore_defender_ids);
         remove_npc_balls(ctx, sys_id, &all_npcs).await;
+    } else if has_orphan_beacon {
+        remove_space_object(ctx, sys_id, deterministic_beacon_id).await;
     }
 }
 

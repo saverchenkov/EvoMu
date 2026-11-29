@@ -200,6 +200,10 @@ async fn warzone_spawning_prunes_downgraded_tiers_and_enforces_cooldown_boundari
             .values()
             .any(|(s, t, ..)| *s == sys_id && t == "Novice"));
     });
+    assert!(
+        ctx.systems.get_handle(sys_id).is_none(),
+        "ensure_warzone_sites_spawned must keep Cold system Cold"
+    );
     let sh = ctx.systems.get_or_spawn(sys_id);
     assert!(sh.get_ball_snapshot(7003 + 500_000_000).await.unwrap().is_none());
 

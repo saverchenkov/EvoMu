@@ -114,6 +114,14 @@ pub async fn handle_jettison_structure_fuel(
                 location_id: i64::from(st.solar_system_id), flag: InventoryFlag::None,
                 quantity: 1, singleton: true, version: 1, ..Default::default()
             });
+            let container_pos = [st.position[0] + 500.0, st.position[1], st.position[2]];
+            snap.item_positions.insert(container_id, container_pos);
+            crate::sp6_lifecycle::record_wreck_or_container_meta_in_snap(
+                snap,
+                container_id,
+                now,
+                false,
+            );
             let mut moved_ids = Vec::new();
             let mut moved_blocks = 0u32;
             if !explicit_item_ids.is_empty() {
@@ -314,19 +322,21 @@ pub async fn handle_jettison_structure_fuel(
             crate::router::notify_registry::OnStructureServiceChanged { structure_id },
         );
     }
-    let ball = eve_destiny::Ball {
-        id: container_id,
-        type_id: 23,
-        position: DVec3::from_array(pos) + DVec3::new(500.0, 0.0, 0.0),
-        velocity: DVec3::ZERO,
-        max_velocity: 0.0,
-        inertia: 1.0,
-        mass: 1000.0,
-        radius: 25.0,
-        speed_fraction: 0.0,
-        mode: eve_destiny::MovementMode::Stop,
-    };
-    let _ = ctx.systems.get_or_spawn(sys_id).spawn_ball(ball).await;
+    if let Some(sys_handle) = ctx.systems.get_handle(sys_id) {
+        let ball = eve_destiny::Ball {
+            id: container_id,
+            type_id: 23,
+            position: DVec3::from_array(pos) + DVec3::new(500.0, 0.0, 0.0),
+            velocity: DVec3::ZERO,
+            max_velocity: 0.0,
+            inertia: 1.0,
+            mass: 1000.0,
+            radius: 25.0,
+            speed_fraction: 0.0,
+            mode: eve_destiny::MovementMode::Stop,
+        };
+        let _ = sys_handle.spawn_ball(ball).await;
+    }
     Ok(PyRep::keyval([
         ("structureID", PyRep::Integer(structure_id)),
         ("containerID", PyRep::Integer(container_id)),

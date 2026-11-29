@@ -201,20 +201,24 @@ fn build_moon_chunk_asteroids(
 async fn spawn_moon_asteroid_balls(
     ctx: &ServerContext,
     sys_id: u32,
-    structure_id: i64,
     spawned_specs: Vec<(i64, TypeId, u64, f64, DVec3)>,
 ) -> Vec<PyRep> {
-    let handle = ctx.systems.get_or_spawn(sys_id);
+    let handle_opt = ctx.systems.get_handle(sys_id);
     let mut ore_tids = Vec::with_capacity(spawned_specs.len());
     for (ast_id, ore_tid, units, uvol, pos) in spawned_specs {
         ore_tids.push(PyRep::Integer(ore_tid as i64));
+        let Some(ref handle) = handle_opt else {
+            continue;
+        };
         let ball = Ball {
             id: ast_id, type_id: ore_tid, position: pos, velocity: DVec3::ZERO,
             max_velocity: 0.0, inertia: 1.0, mass: 50_000.0, radius: 60.0,
             speed_fraction: 0.0, mode: MovementMode::Stop,
         };
+        // Keep `AsteroidState.belt_id = 0` so finite moon ore never registers in `asteroid_templates`
+        // for 11:00 UTC SDE belt downtime respawn; SQLite observer ledgers read `AsteroidRecord.belt_id`.
         let ast_state = crate::system_actor::AsteroidState {
-            asteroid_id: ast_id, belt_id: structure_id, type_id: ore_tid,
+            asteroid_id: ast_id, belt_id: 0, type_id: ore_tid,
             initial_units: units, remaining_units: units, unit_volume: uvol,
             depleted: false, respawn_at_tick: None,
         };
@@ -381,8 +385,8 @@ pub async fn tick_all_moon_extractions(ctx: &ServerContext) {
             }
         }
     }
-    for (structure_id, sys_id, owner_corp, update_rep, spawned_specs) in auto_fractures {
-        let _ = spawn_moon_asteroid_balls(ctx, sys_id, structure_id, spawned_specs).await;
+    for (_structure_id, sys_id, owner_corp, update_rep, spawned_specs) in auto_fractures {
+        let _ = spawn_moon_asteroid_balls(ctx, sys_id, spawned_specs).await;
         ctx.emit_typed(
             NotificationTarget::Corporation(owner_corp),
             crate::router::notify_registry::OnMoonExtractionUpdate {
@@ -888,7 +892,7 @@ pub async fn handle(
 
             match commit_res {
                 Ok((sys_id, owner_corp_id, ast_ids, spawned_specs, total_chunk_volume_m3, moon_id, start_ts, arr_ts, dec_ts, ev_id)) => {
-                    let ore_tids = spawn_moon_asteroid_balls(ctx, sys_id, structure_id, spawned_specs).await;
+                    let ore_tids = spawn_moon_asteroid_balls(ctx, sys_id, spawned_specs).await;
                     let ast_id_reps: Vec<PyRep> = ast_ids.iter().map(|&id| PyRep::Integer(id)).collect();
                     let reply = PyRep::keyval([
                         ("structureID", PyRep::Integer(structure_id)),

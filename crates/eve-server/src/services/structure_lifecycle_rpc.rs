@@ -993,7 +993,9 @@ const CAN_FIT_SHIP_TYPE_ATTRS: [u16; 11] = [
 
 /// Ensures an anchored Upwell structure has an `ewar_immune: true` ball in its solar system (`feat:structures.ewar-immunity`).
 pub async fn ensure_structure_ball_in_space(ctx: &ServerContext, sys_id: u32, structure_id: i64) {
-    let sys = ctx.systems.get_or_spawn(sys_id);
+    let Some(sys) = ctx.systems.get_handle(sys_id) else {
+        return;
+    };
     if sys.get_ball_snapshot(structure_id).await.ok().flatten().is_some() {
         return;
     }

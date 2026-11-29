@@ -763,37 +763,61 @@ pub(crate) fn populate_persisted_space_objects_with_warps(
                 .copied()
                 .unwrap_or([0.0, 0.0, 0.0]);
             let pos = DVec3::from_array(pos_arr);
-
-            ballpark.set_ball_slim_meta(
-                ball_id,
-                SlimItemMeta {
-                    group_id,
-                    category_id,
-                    owner_id: item.owner_id,
-                    char_id: None,
-                    corp_id: -1,
-                    alliance_id: -1,
-                    security_status: 0.0,
-                    is_cloaked: false,
-                    name: type_name,
-                    ..Default::default()
-                },
-            );
-            if !is_drone {
-                ballpark.mark_ball_non_free(ball_id, false);
+            let meta = SlimItemMeta {
+                group_id,
+                category_id,
+                owner_id: item.owner_id,
+                char_id: None,
+                corp_id: -1,
+                alliance_id: -1,
+                security_status: 0.0,
+                is_cloaked: false,
+                name: type_name,
+                ..Default::default()
+            };
+            let is_sov_command_node = snap.sov_runtime.command_nodes.contains_key(&item.item_id);
+            let static_mass_radius = if is_sov_command_node {
+                Some((5.0e7, 250.0))
+            } else {
+                crate::services::insurgency_complex_ops::persisted_static_space_object_spec(
+                    sde,
+                    item.type_id,
+                )
+            };
+            if let Some((static_mass, static_radius)) = static_mass_radius {
+                ballpark.add_static_ball_with_meta(
+                    Ball {
+                        id: ball_id,
+                        type_id: item.type_id,
+                        position: pos,
+                        velocity: DVec3::ZERO,
+                        max_velocity: 0.0,
+                        inertia: 0.0,
+                        mass: static_mass,
+                        radius: static_radius,
+                        speed_fraction: 0.0,
+                        mode: MovementMode::Rigid,
+                    },
+                    meta,
+                );
+            } else {
+                ballpark.set_ball_slim_meta(ball_id, meta);
+                if !is_drone {
+                    ballpark.mark_ball_non_free(ball_id, false);
+                }
+                ballpark.add_ball(Ball {
+                    id: ball_id,
+                    type_id: item.type_id,
+                    position: pos,
+                    velocity: DVec3::ZERO,
+                    max_velocity: if is_drone { max_vel } else { 0.0 },
+                    inertia: 1.0,
+                    mass,
+                    radius,
+                    speed_fraction: 0.0,
+                    mode: MovementMode::Stop,
+                });
             }
-            ballpark.add_ball(Ball {
-                id: ball_id,
-                type_id: item.type_id,
-                position: pos,
-                velocity: DVec3::ZERO,
-                max_velocity: if is_drone { max_vel } else { 0.0 },
-                inertia: 1.0,
-                mass,
-                radius,
-                speed_fraction: 0.0,
-                mode: MovementMode::Stop,
-            });
             let mut cs = default_combat_state_for_type(sde, item.type_id);
             if let Some(hp) = sp6
                 .ship_combat_hp

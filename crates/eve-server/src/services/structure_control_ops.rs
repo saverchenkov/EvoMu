@@ -528,8 +528,10 @@ fn ensure_in_space_capsule_ball_spawned(ctx: &ServerContext, sys_id: u32, char_i
     let Some((pos, corp_id, alliance_id, sec_status)) = pod_info else {
         return;
     };
+    let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+        return;
+    };
     let combat_state = ctx.build_ship_combat_state(char_id, ship_id, 670);
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
     if sys_handle.get_ball_position_sync(ship_id).is_none() {
         let cap_sde = ctx.sde.types.get(&670);
         sys_handle.try_spawn_ball_with_meta(
@@ -1001,6 +1003,29 @@ pub async fn handle_board_structure(ctx: &ServerContext, session: &mut SessionSt
     ]))
 }
 
+fn wake_for_in_space_capsule_eject(ctx: &ServerContext, sys_id: u32, char_id: i64, ship_id: i64) {
+    if sys_id == 0 || ship_id <= 0 {
+        return;
+    }
+    let needs_in_space_pod_wake = ctx.db.with_snapshot(|snap| {
+        let Some(ch) = snap.characters.get(&char_id) else {
+            return false;
+        };
+        let Some(it) = snap.items.get(&ship_id) else {
+            return false;
+        };
+        ch.station_id.is_none()
+            && ch.structure_id.is_none()
+            && it.type_id == 670
+            && it.location_id == i64::from(sys_id)
+    });
+    if needs_in_space_pod_wake && ctx.systems.get_handle(sys_id).is_none() {
+        let _ = ctx
+            .systems
+            .wake_for_session_arrival(sys_id, crate::system_actor::SessionArrivalWakeReason::Undock);
+    }
+}
+
 pub fn handle_release_control(ctx: &ServerContext, session: &mut SessionState, args: &[PyRep]) -> Result<PyRep, BridgeRpcError> {
     let (_, char_id) = ServerContext::require_character(session)?;
     let explicit_or_docked_id = arg_i64(args, 0).or(session.structure_id);
@@ -1024,6 +1049,7 @@ pub fn handle_release_control(ctx: &ServerContext, session: &mut SessionState, a
         let (sys_id, orig_ship_id) = disengage_structure_control_in_snap(Some(ctx), snap, structure_id, char_id, in_space_ball_alive);
         Ok((structure_id, sys_id, orig_ship_id))
     })?;
+    wake_for_in_space_capsule_eject(ctx, sys_id, char_id, orig_ship_id);
     ensure_in_space_capsule_ball_spawned(ctx, sys_id, char_id, orig_ship_id);
     sync_released_ship_on_session(ctx, session, char_id, structure_id, orig_ship_id);
     ctx.emit_typed(
@@ -1050,6 +1076,7 @@ pub fn handle_eject_from_structure(ctx: &ServerContext, session: &mut SessionSta
         crate::services::structure_standup_weapons::ensure_gunner_not_immobilized(snap, char_id, ctx.now_unix())?;
         Ok(disengage_structure_control_in_snap(Some(ctx), snap, structure_id, char_id, in_space_ball_alive))
     })?;
+    wake_for_in_space_capsule_eject(ctx, sys_id, char_id, orig_ship_id);
     ensure_in_space_capsule_ball_spawned(ctx, sys_id, char_id, orig_ship_id);
     sync_released_ship_on_session(ctx, session, char_id, structure_id, orig_ship_id);
     Ok(PyRep::keyval([

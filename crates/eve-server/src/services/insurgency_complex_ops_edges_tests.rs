@@ -557,7 +557,12 @@ async fn sync_npc_destroyed_and_tick_cover_mining_ambush_outpost_capture_and_cle
     seed_campaign(&ctx, 10, 500_011, 500_002, sys_angel, now, 2);
     seed_campaign(&ctx, 11, 500_010, 500_001, sys_gur, now, 0);
 
+    let sys_h = ctx.systems.get_or_spawn(sys_angel);
     sync_insurgency_complex_sites_and_facilities(&ctx, now).await;
+    assert!(
+        ctx.systems.get_handle(sys_gur).is_none(),
+        "sync_insurgency_complex_sites_and_facilities must keep Cold system {sys_gur} Cold"
+    );
     let ops = load_ops_from_ctx(&ctx);
     assert!(ops.outpost_raids.values().any(|r| r.solar_system_id == sys_angel));
     assert!(ops.outpost_raids.values().any(|r| r.solar_system_id == sys_gur));
@@ -581,7 +586,6 @@ async fn sync_npc_destroyed_and_tick_cover_mining_ambush_outpost_capture_and_cle
     seed_pilot(&ctx, c_pirate, sys_angel, Some(500_011), sh_pirate, 16227);
     seed_pilot(&ctx, c_empire, sys_angel, Some(500_002), sh_empire, 587);
 
-    let sys_h = ctx.systems.get_or_spawn(sys_angel);
     let pocket = OutpostRaidSize::Moderate.pocket_position();
     let _ = sys_h
         .spawn_ball(make_ball(sh_empire, 587, pocket + DVec3::new(1000.0, 0.0, 0.0)))

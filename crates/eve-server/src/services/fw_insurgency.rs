@@ -113,19 +113,23 @@ pub async fn handle_hub_and_scan(
             };
             let now = ctx.now_unix();
             let active_ship_id = session.ship_id;
-            let sys_handle = ctx.systems.get_or_spawn(sys_id);
+            let sys_handle_opt = ctx.systems.get_handle(sys_id);
             let active_ship_pos: Option<DVec3> = if let Some(sid) = active_ship_id {
-                sys_handle
-                    .get_ball_snapshot(sid)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|(_, b)| b.position)
-                    .or_else(|| {
-                        ctx.db
-                            .with_snapshot(|s| s.item_positions.get(&sid).copied())
-                            .map(DVec3::from_array)
-                    })
+                if let Some(ref sys_handle) = sys_handle_opt {
+                    sys_handle
+                        .get_ball_snapshot(sid)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|(_, b)| b.position)
+                } else {
+                    None
+                }
+                .or_else(|| {
+                    ctx.db
+                        .with_snapshot(|s| s.item_positions.get(&sid).copied())
+                        .map(DVec3::from_array)
+                })
             } else {
                 None
             };
@@ -137,9 +141,11 @@ pub async fn handle_hub_and_scan(
                     .collect()
             });
             let mut live_ast_states = Vec::with_capacity(sys_ast_ids.len());
-            for aid in sys_ast_ids {
-                if let Ok(Some(st)) = sys_handle.get_asteroid_state(aid).await {
-                    live_ast_states.push((aid, st.remaining_units as i64));
+            if let Some(ref sys_handle) = sys_handle_opt {
+                for aid in sys_ast_ids {
+                    if let Ok(Some(st)) = sys_handle.get_asteroid_state(aid).await {
+                        live_ast_states.push((aid, st.remaining_units as i64));
+                    }
                 }
             }
 
@@ -477,30 +483,32 @@ pub async fn handle_hub_and_scan(
             };
 
             if !newly_spawned.is_empty() {
-                for (aid, tid, units, uvol, rad, pos) in newly_spawned {
-                    let ball = Ball {
-                        id: aid,
-                        type_id: tid,
-                        position: pos,
-                        velocity: DVec3::ZERO,
-                        max_velocity: 0.0,
-                        inertia: 1.0,
-                        mass: 80_000.0,
-                        radius: rad,
-                        speed_fraction: 0.0,
-                        mode: MovementMode::Stop,
-                    };
-                    let st = AsteroidState {
-                        asteroid_id: aid,
-                        belt_id: 0,
-                        type_id: tid,
-                        initial_units: units,
-                        remaining_units: units,
-                        unit_volume: uvol,
-                        depleted: false,
-                        respawn_at_tick: None,
-                    };
-                    let _ = sys_handle.spawn_asteroid(st, ball).await;
+                if let Some(ref sys_handle) = sys_handle_opt {
+                    for (aid, tid, units, uvol, rad, pos) in newly_spawned {
+                        let ball = Ball {
+                            id: aid,
+                            type_id: tid,
+                            position: pos,
+                            velocity: DVec3::ZERO,
+                            max_velocity: 0.0,
+                            inertia: 1.0,
+                            mass: 80_000.0,
+                            radius: rad,
+                            speed_fraction: 0.0,
+                            mode: MovementMode::Stop,
+                        };
+                        let st = AsteroidState {
+                            asteroid_id: aid,
+                            belt_id: 0,
+                            type_id: tid,
+                            initial_units: units,
+                            remaining_units: units,
+                            unit_volume: uvol,
+                            depleted: false,
+                            respawn_at_tick: None,
+                        };
+                        let _ = sys_handle.spawn_asteroid(st, ball).await;
+                    }
                 }
             }
 

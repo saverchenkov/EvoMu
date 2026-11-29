@@ -834,6 +834,92 @@ async fn cold_system_release_all_structure_control_restores_saved_ship_without_c
     });
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn cold_system_non_eject_release_stays_cold_and_undocked_eject_wakes_with_undock_reason() {
+    let mut ctx = test_ctx();
+    let docked_cold_sys = 30_000_142_u32;
+    let revoked_cold_sys = 30_000_144_u32;
+    let eject_cold_sys = 30_002_187_u32;
+    let st_tid = 930_099_u32;
+    clone_type_with(&mut ctx.sde, 35832, st_tid, 1657, 65, &[]);
+
+    // 1. Docked `handle_release_control` on a Cold system keeps the system Cold.
+    let docked_char = 5_911_i64;
+    let docked_cap = 69_101_i64;
+    let docked_sid = 10_000_991_001_i64;
+    seed_pilot_and_structure(&ctx, docked_char, 98_591, docked_cold_sys, docked_cap, docked_sid, st_tid, true);
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&docked_char) {
+            ch.active_ship_id = docked_sid;
+        }
+        let mut ext = load_ext_state(snap);
+        ext.active_pilot_by_structure.insert(docked_sid, docked_char);
+        ext.previous_ship_by_structure.insert(docked_sid, docked_cap);
+        save_ext_state(snap, &ext);
+    });
+    let mut docked_sess = make_session(docked_char, 98_591, docked_cold_sys, Some(docked_sid), Some(docked_sid), 1);
+    handle_release_control(&ctx, &mut docked_sess, &[PyRep::Integer(docked_sid)])
+        .expect("docked release control succeeds");
+    assert!(
+        ctx.systems.get_handle(docked_cold_sys).is_none(),
+        "docked release_control must keep Cold system Cold"
+    );
+
+    // 2. Async `notify_released_structure_controllers` on a Cold system keeps Cold even with an in-space capsule.
+    let rev_char = 5_912_i64;
+    let rev_cap = 69_102_i64;
+    let rev_sid = 10_000_991_002_i64;
+    seed_pilot_and_structure(&ctx, rev_char, 98_592, revoked_cold_sys, rev_cap, rev_sid, st_tid, true);
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&rev_char) {
+            ch.structure_id = None;
+            ch.station_id = None;
+            ch.active_ship_id = rev_cap;
+        }
+        if let Some(cap) = snap.items.get_mut(&rev_cap) {
+            cap.location_id = i64::from(revoked_cold_sys);
+            cap.flag = InventoryFlag::None;
+        }
+    });
+    notify_released_structure_controllers(&ctx, &[(rev_sid, rev_char, revoked_cold_sys, rev_cap)]);
+    assert!(
+        ctx.systems.get_handle(revoked_cold_sys).is_none(),
+        "notify_released_structure_controllers must keep Cold system Cold"
+    );
+
+    // 3. Explicit undocked `handle_eject_from_structure` waking into a space capsule wakes with Undock and spawns ball.
+    let eject_char = 5_913_i64;
+    let eject_cap = 69_103_i64;
+    let eject_sid = 10_000_991_003_i64;
+    seed_pilot_and_structure(&ctx, eject_char, 98_593, eject_cold_sys, eject_cap, eject_sid, st_tid, true);
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&eject_char) {
+            ch.structure_id = None;
+            ch.station_id = None;
+            ch.active_ship_id = eject_sid;
+        }
+        snap.items.remove(&eject_cap);
+        let mut ext = load_ext_state(snap);
+        ext.active_pilot_by_structure.insert(eject_sid, eject_char);
+        save_ext_state(snap, &ext);
+    });
+    let mut eject_sess = make_session(eject_char, 98_593, eject_cold_sys, Some(eject_sid), None, 1);
+    handle_eject_from_structure(&ctx, &mut eject_sess, &[PyRep::Integer(eject_sid)])
+        .expect("undocked eject_from_structure succeeds");
+    assert_eq!(
+        ctx.systems.last_wake_reason(eject_cold_sys),
+        Some(crate::system_actor::SystemWakeReason::SessionArrival(
+            crate::system_actor::SessionArrivalWakeReason::Undock,
+        ))
+    );
+    let spawned_cap = eject_sess.ship_id.expect("provisioned capsule id");
+    let sys_h = ctx.systems.get_handle(eject_cold_sys).expect("ejected system woken");
+    assert!(
+        sys_h.get_ball_snapshot(spawned_cap).await.ok().flatten().is_some(),
+        "undocked eject must spawn in-space capsule ball"
+    );
+}
+
 #[cfg(test)]
 #[path = "structure_control_ops_extra_unit_tests.rs"]
 mod extra_unit_tests;

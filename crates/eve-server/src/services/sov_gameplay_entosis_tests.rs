@@ -1682,11 +1682,20 @@ async fn hacked_sov_hub_despawns_all_five_major_threat_detection_sites_and_gates
     });
 
     tick_sov_gameplay(&ctx, now).await;
+    assert!(
+        ctx.systems.get_handle(sys_id).is_none(),
+        "tick_sov_gameplay must keep Cold system Cold while seeding anomaly DB rows"
+    );
+    assert_eq!(
+        ctx.db.with_snapshot(|snap| snap.cosmic_anomalies.get(&sys_id).map(|v| v.len())),
+        Some(5)
+    );
 
     let base_id = 1_940_000_000
         + (hub_id.unsigned_abs() as i64 % 100_000) * 100
         + i64::from(threat_iii_tid % 100) * 10;
     let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    tick_sov_gameplay(&ctx, now).await;
     for s_idx in 0..5_i64 {
         let site_base_id = base_id + s_idx * 10;
         assert!(
@@ -1750,6 +1759,159 @@ async fn hacked_sov_hub_despawns_all_five_major_threat_detection_sites_and_gates
             }
         }
     });
+}
+
+#[tokio::test]
+async fn cold_system_tick_sov_gameplay_defers_upgrade_and_mto_balls_without_waking() {
+    use crate::services::quasar_sov_hub::{all_upgrade_definitions, planet_yield_for_planet, system_yield};
+    use crate::services::sov_services::TYPE_ORBITAL_SKYHOOK;
+    use eve_db::durable_domain_types::PersistedSovHubData;
+
+    let ctx = test_ctx();
+    let now = ctx.now_unix();
+    let (ore_def, ore_ores) = all_upgrade_definitions(&ctx.sde)
+        .into_iter()
+        .find_map(|d| {
+            let t = ctx.sde.types.get(&d.type_id).filter(|t| t.group_id == 4768)?;
+            let mut specs = crate::services::sov_warzone_dynamic::sov_upgrade_site_specs(&t.name, -0.5);
+            let (_, _, _, ores, _) = specs.pop()?;
+            (!ores.is_empty()).then_some((d, ores))
+        })
+        .expect("Ore Prospecting Array upgrade definition in SDE");
+    let _ = &ore_ores;
+
+    let (cold_upg_sys, planets): (u32, Vec<i64>) = ctx
+        .sde
+        .solar_systems
+        .values()
+        .filter(|s| s.solar_system_id < 31_000_000 && s.security_status <= -0.45)
+        .find_map(|s| {
+            let y = system_yield(&ctx.sde, s.solar_system_id);
+            let mut tot_p: u64 = y.stars.iter().map(|(_, p)| *p).sum();
+            let mut tot_w: u64 = 0;
+            let mut pids = Vec::new();
+            for c in ctx.sde.celestials_in_system_slice(s.solar_system_id) {
+                if c.group_id == 7 {
+                    let (p, w) = planet_yield_for_planet(c.type_id, c.radius);
+                    tot_p += p;
+                    tot_w += w;
+                    pids.push(c.celestial_id);
+                }
+            }
+            (tot_p >= ore_def.power_required && tot_w >= ore_def.workforce_required)
+                .then_some((s.solar_system_id, pids))
+        })
+        .expect("nullsec system for Ore upgrade");
+
+    let cold_mto_sys = ctx
+        .sde
+        .solar_systems
+        .keys()
+        .copied()
+        .find(|&sid| sid != cold_upg_sys && sid < 31_000_000)
+        .expect("distinct cold system for MTO");
+
+    let hub_id = 1_077_099_001_i64;
+    let corp_id = 98_777_099_i64;
+    let mto_ball_id = 1_990_099_810_i64;
+    let mut fuel = std::collections::BTreeMap::new();
+    if ore_def.fuel_type > 0 {
+        fuel.insert(ore_def.fuel_type, ore_def.fuel_startup + ore_def.fuel_per_hour * 10);
+    }
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.system_states
+            .entry(cold_upg_sys)
+            .or_default()
+            .sov_alliance_id = Some(99_077_099);
+        for (idx, pid) in planets.iter().copied().enumerate() {
+            let sh_id = 1_077_098_000 + idx as i64;
+            snap.structures.insert(
+                sh_id,
+                UpwellStructureRecord {
+                    structure_id: sh_id,
+                    type_id: TYPE_ORBITAL_SKYHOOK,
+                    owner_corp_id: corp_id,
+                    solar_system_id: cold_upg_sys,
+                    name: format!("Cold Skyhook {idx}"),
+                    state: "ShieldVulnerable".into(),
+                    quantum_core_installed: true,
+                    ..Default::default()
+                },
+            );
+            snap.sov_runtime.skyhook_planets.insert(sh_id, pid);
+            snap.sov_runtime.skyhook_active.insert(sh_id, true);
+        }
+        snap.structures.insert(
+            hub_id,
+            UpwellStructureRecord {
+                structure_id: hub_id,
+                type_id: TYPE_SOVEREIGNTY_HUB,
+                owner_corp_id: corp_id,
+                solar_system_id: cold_upg_sys,
+                name: "Cold Ore Hub".into(),
+                state: "ShieldVulnerable".into(),
+                quantum_core_installed: true,
+                ..Default::default()
+            },
+        );
+        snap.sov_runtime.sov_hubs.insert(
+            hub_id,
+            PersistedSovHubData {
+                hub_id,
+                fuel,
+                upgrades: vec![PersistedHubUpgrade {
+                    type_id: ore_def.type_id,
+                    online: true,
+                    low_power: false,
+                }],
+                last_updated_unix: now,
+                ..Default::default()
+            },
+        );
+        snap.sov_runtime
+            .mto_site_balls
+            .insert(mto_ball_id, "mto_cold_guard".into());
+        snap.sov_runtime.mercenary_activities.insert(
+            "mto_cold_guard".into(),
+            eve_db::PersistedMercenaryActivity {
+                uuid: vec![1, 2, 3, 4],
+                den_id: 1_077_098_000,
+                solar_system_id: cold_mto_sys,
+                dungeon_id: 1,
+                started: true,
+                started_by: 90_000_001,
+                expiry_unix: now + 86_400,
+                development_impact: 1,
+                anarchy_impact: 1,
+                infomorph_bonus: 1,
+            },
+        );
+    });
+
+    tick_sov_gameplay(&ctx, now).await;
+    assert!(
+        ctx.systems.get_handle(cold_upg_sys).is_none(),
+        "tick_sov_gameplay must not wake Cold system for Ore upgrade ball spawns"
+    );
+    assert!(
+        ctx.systems.get_handle(cold_mto_sys).is_none(),
+        "tick_sov_gameplay must not wake Cold system for MTO ball spawns"
+    );
+    assert!(
+        ctx.db.with_snapshot(|s| s.cosmic_anomalies.get(&cold_upg_sys).is_some_and(|v| !v.is_empty())),
+        "upgrade anomaly record must persist while Cold"
+    );
+
+    let upg_h = ctx.systems.get_or_spawn(cold_upg_sys);
+    let mto_h = ctx.systems.get_or_spawn(cold_mto_sys);
+    tick_sov_gameplay(&ctx, now).await;
+    let first_ore_aid = 1_940_000_000
+        + (hub_id.unsigned_abs() as i64 % 100_000) * 100
+        + i64::from(ore_def.type_id % 100) * 10
+        + 1;
+    assert!(upg_h.get_ball_snapshot(first_ore_aid).await.unwrap().is_some());
+    assert!(mto_h.get_ball_snapshot(mto_ball_id).await.unwrap().is_some());
 }
 
 

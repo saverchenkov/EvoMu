@@ -318,6 +318,10 @@ async fn test_moon_extraction_lifecycle_and_tick() {
         Some("Fractured")
     );
     assert!(fractured.dict_get("asteroidCount").and_then(|v| v.as_i64()).unwrap_or(0) >= 3);
+    assert!(
+        ctx.systems.get_handle(sys_id).is_none(),
+        "FractureChunkWithStructure must keep Cold system Cold"
+    );
 
     // Advance decay timestamp and run tick_all_moon_extractions
     ctx.db.with_mut_snapshot(|snap| {
@@ -330,6 +334,214 @@ async fn test_moon_extraction_lifecycle_and_tick() {
         .db
         .with_snapshot(|snap| snap.moon_extractions[&struct_id].status.clone());
     assert_eq!(status_after, "Decayed");
+}
+
+#[tokio::test]
+async fn cold_fracture_hydrates_moon_asteroids_on_wake_and_skips_decayed_fields() {
+    let ctx = make_ctx();
+    let char_id = 90_000_001;
+    let corp_id = 1_000_009;
+    let struct_id = 1_000_000_000_410;
+    let sys_id = 30_002_537;
+    let moon = ctx
+        .sde
+        .celestials_in_system(sys_id)
+        .into_iter()
+        .find(|c| c.group_id == 8)
+        .unwrap();
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(c) = snap.characters.get_mut(&char_id) {
+            c.corporation_id = corp_id;
+        }
+        snap.corporations.insert(corp_id, {
+            let mut corp = CorporationRecord::default();
+            corp.corporation_id = corp_id;
+            corp.name = "Cold Moon Corp".into();
+            corp.ticker = "CMOON".into();
+            corp.ceo_id = char_id;
+            corp.tax_rate = 0.05;
+            corp
+        });
+        snap.structures.insert(
+            struct_id,
+            UpwellStructureRecord {
+                structure_id: struct_id,
+                type_id: 35835,
+                owner_corp_id: corp_id,
+                solar_system_id: sys_id,
+                name: "Cold Athanor".into(),
+                state: "ShieldVulnerable".into(),
+                position: [moon.position.x + 500.0, moon.position.y, moon.position.z],
+                quantum_core_installed: true,
+                fuel_blocks: 1000,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            700_011,
+            InventoryItemRecord {
+                item_id: 700_011,
+                type_id: 45009,
+                owner_id: corp_id,
+                location_id: struct_id,
+                flag: InventoryFlag::ServiceSlot0,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.module_online_states.insert(700_011, true);
+    });
+
+    let mut session = SessionState::default();
+    session.user_id = Some(1);
+    session.character_id = Some(char_id);
+    session.corporation_id = Some(corp_id);
+    session.structure_id = Some(struct_id);
+
+    handle(
+        &ctx,
+        &mut session,
+        "moonExtractions",
+        "StartNewExtraction",
+        &[PyRep::Integer(struct_id), PyRep::Integer(518_400)],
+        &HashMap::new(),
+    )
+    .await
+    .unwrap()
+    .expect("start moon extraction");
+
+    let now = ctx.now_unix();
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ext) = snap.moon_extractions.get_mut(&struct_id) {
+            ext.extraction_start_unix = now - 600_000;
+            ext.chunk_arrival_unix = now - 10;
+            ext.natural_decay_unix = now + 172_800;
+        }
+    });
+
+    let fractured = handle(
+        &ctx,
+        &mut session,
+        "moonExtractions",
+        "FractureChunkWithStructure",
+        &[PyRep::Integer(struct_id)],
+        &HashMap::new(),
+    )
+    .await
+    .unwrap()
+    .expect("fracture arrived chunk on Cold system");
+    assert!(
+        ctx.systems.get_handle(sys_id).is_none(),
+        "Cold fracture must not wake solar system"
+    );
+    let PyRep::List(ast_id_reps) = fractured.dict_get("asteroidIDs").unwrap() else {
+        panic!("expected asteroidIDs list");
+    };
+    let fractured_ids: Vec<i64> = ast_id_reps.iter().filter_map(PyRep::as_i64).collect();
+    assert!(!fractured_ids.is_empty());
+
+    // Wake Cold system: persisted fractured moon asteroids hydrate immediately without scheduling
+    // downtime belt respawn (`ast_state.belt_id == 0`), while `snap.asteroids[id].belt_id` keeps
+    // `struct_id` for moon observer ledger attribution.
+    let handle_live = ctx.systems.get_or_spawn(sys_id);
+    for &aid in &fractured_ids {
+        assert!(
+            handle_live.get_ball_snapshot(aid).await.unwrap().is_some(),
+            "woken system must hydrate fractured moon asteroid ball {aid}"
+        );
+        let ast_state = handle_live
+            .get_asteroid_state(aid)
+            .await
+            .unwrap()
+            .expect("woken system must hydrate fractured moon asteroid state");
+        assert_eq!(ast_state.belt_id, 0);
+        assert_eq!(ast_state.respawn_at_tick, None);
+        assert!(ast_state.remaining_units > 0);
+        assert_eq!(
+            ctx.db.with_snapshot(|snap| snap.asteroids.get(&aid).map(|a| a.belt_id)),
+            Some(struct_id)
+        );
+    }
+
+    // Depleting all Cold-hydrated moon rocks must not schedule or trigger downtime ore duplication.
+    for &aid in &fractured_ids {
+        let rem = handle_live
+            .get_asteroid_state(aid)
+            .await
+            .unwrap()
+            .expect("moon asteroid before mining")
+            .remaining_units;
+        let res = handle_live
+            .mine_asteroid(aid, rem, 0.0)
+            .await
+            .expect("deplete hydrated moon asteroid");
+        assert!(res.depleted);
+    }
+    ctx.db.with_snapshot(|snap| {
+        assert!(
+            !snap.mining_and_ess_state.belt_respawn_due_unix.contains_key(&struct_id),
+            "depleting moon asteroids must not enqueue belt_respawn_due_unix for structure {struct_id}"
+        );
+    });
+    ctx.advance_secs(86_400 + 60);
+    let _ = handle_live.respawn_depleted_belts_on_downtime();
+    handle_live.try_step_manual(1.0);
+    for &aid in &fractured_ids {
+        assert!(
+            handle_live.get_ball_snapshot(aid).await.unwrap().is_none(),
+            "depleted moon asteroid {aid} must not respawn across 11:00 UTC downtime"
+        );
+        if let Some(st) = handle_live.get_asteroid_state(aid).await.unwrap() {
+            assert_eq!(st.remaining_units, 0);
+            assert!(st.depleted);
+            assert_eq!(st.respawn_at_tick, None);
+        }
+        ctx.db.with_snapshot(|snap| {
+            assert_eq!(
+                snap.asteroids.get(&aid).map(|a| (a.quantity, a.belt_id)),
+                Some((0, struct_id)),
+                "DB asteroid record {aid} must remain depleted with observer belt_id attribution"
+            );
+        });
+    }
+
+    // Decayed moon fields (`now >= decay_unix`) must NOT rehydrate on wake.
+    let ctx_decayed = make_ctx();
+    let decayed_aid = 950_999_001_i64;
+    let decayed_now = ctx_decayed.now_unix();
+    ctx_decayed.db.with_mut_snapshot(|snap| {
+        snap.asteroids.insert(
+            decayed_aid,
+            eve_db::AsteroidRecord {
+                asteroid_id: decayed_aid,
+                solar_system_id: sys_id,
+                belt_id: struct_id,
+                type_id: 45490,
+                quantity: 5_000,
+                initial_quantity: 5_000,
+                position: (moon.position.x + 4_000.0, moon.position.y, moon.position.z),
+                radius: 60.0,
+            },
+        );
+        snap.mining_and_ess_state.moon_fractured_fields.push((
+            struct_id,
+            sys_id,
+            decayed_now.saturating_sub(1),
+            vec![decayed_aid],
+        ));
+    });
+    let decayed_live = ctx_decayed.systems.get_or_spawn(sys_id);
+    assert!(
+        decayed_live.get_ball_snapshot(decayed_aid).await.unwrap().is_none(),
+        "decayed moon asteroid field must not hydrate on wake"
+    );
+    assert!(
+        decayed_live.get_asteroid_state(decayed_aid).await.unwrap().is_none(),
+        "decayed moon asteroid state must not hydrate on wake"
+    );
 }
 
 #[tokio::test]

@@ -479,9 +479,14 @@ async fn attack_precheck_special_types_damage_and_ball_sync_edges() {
     });
     assert!(validate_upwell_structure_attack_precheck(&ctx, lowsec_sys, attacker_id, fw_id, now).unwrap());
 
-    // ensure_structure_ball_in_space spawns ball & apply_live_combat_damage_to_upwell_structure reduces shield
+    // ensure_structure_ball_in_space is a non-waking no-op on Cold systems, then spawns ball when Live
     let low_st = 1_000_000_960_005_i64;
     seed_structure(&ctx, low_st, 35_832, def_corp, lowsec_sys, "ShieldVulnerable", 10);
+    ensure_structure_ball_in_space(&ctx, lowsec_sys, low_st).await;
+    assert!(
+        ctx.systems.get_handle(lowsec_sys).is_none(),
+        "ensure_structure_ball_in_space must keep Cold system Cold"
+    );
     let sys_h = ctx.systems.get_or_spawn(lowsec_sys);
     ensure_structure_ball_in_space(&ctx, lowsec_sys, low_st).await;
     let dmg_res = apply_live_combat_damage_to_upwell_structure(
