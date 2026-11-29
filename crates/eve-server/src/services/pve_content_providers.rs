@@ -445,4 +445,4 @@ pub(crate) fn register_default_pve_content_providers(
 
 #[cfg(test)]
 #[path = "pve_content_providers_tests.rs"]
-mod tests;
+mod pve_content_providers_tests;

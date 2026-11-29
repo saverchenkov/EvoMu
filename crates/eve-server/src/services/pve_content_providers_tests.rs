@@ -1430,13 +1430,20 @@ async fn shattered_c1_c6_debris_field_c13_exclusion_and_cold_read_purity() {
         .solar_systems
         .keys()
         .copied()
-        .find(|&sid| system_wormhole_profile_sde(&ctx.sde, sid).0 == 13)
+        .filter(|&sid| system_wormhole_profile_sde(&ctx.sde, sid).0 == 13)
+        .min()
         .expect("SDE contains C13 WH");
-    let mut shattered_iter = ctx.sde.solar_systems.keys().copied().filter(|&sid| {
-        let (c, _, shat, _) = system_wormhole_profile_sde(&ctx.sde, sid);
-        (1..=6).contains(&c) && shat
-    });
-    let shattered_sys = shattered_iter.next().expect("SDE contains shattered C1-C6 WH");
+    let shattered_sys = ctx
+        .sde
+        .solar_systems
+        .keys()
+        .copied()
+        .filter(|&sid| {
+            let (c, _, shat, _) = system_wormhole_profile_sde(&ctx.sde, sid);
+            (1..=6).contains(&c) && shat
+        })
+        .min()
+        .expect("SDE contains shattered C1-C6 WH");
     let kw = HashMap::new();
 
     // 1. Cold read purity + C13 exclusion across dungeonInstanceCacheMgr & agency RPCs.
@@ -1538,14 +1545,9 @@ async fn shattered_c1_c6_debris_field_c13_exclusion_and_cold_read_purity() {
     assert!(!ore_keys.contains(&sde_shd_did), "must not duplicate 3790 and SDE {sde_shd_did} in live GetOreAnomalyInstances");
 
     // Warping via SDE 5605 (with deterministic synthetic instanceID) must resolve SHD-<sys> cleanly without double-seeding DNG-5605-*.
-    let synth_sde_shd_iid = {
-        let mut h = 0xcbf2_9ce4_8422_2325_u64;
-        for b in format!("DNG-{sde_shd_did}-{shattered_sys}").as_bytes() {
-            h ^= u64::from(*b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
-        (h & 0x7fff_ffff_ffff_ffff) as i64
-    };
+    let synth_sde_shd_iid = crate::services::pve_dungeon_cache::registry_instance_id(&format!(
+        "DNG-{sde_shd_did}-{shattered_sys}"
+    ));
     let warp_5605 = ctx
         .dispatch_rpc(
             &mut shat_sess,
