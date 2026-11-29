@@ -339,6 +339,9 @@ async fn scan_results_wormhole_gas_sleeper_spawn_signal_tiers_and_cone_scan_filt
     let mut sess = auth_session(1, char_id, corp_id, wh_sys);
     sess.ship_id = Some(ship_id);
     let kw = HashMap::new();
+    let created_recent = ctx.now_unix().saturating_sub(1_200);
+    // Activate WH before overwriting `cosmic_signatures` so activation seeding runs first.
+    let _ = ctx.systems.get_or_spawn(wh_sys);
 
     ctx.db.with_mut_snapshot(|snap| {
         snap.cosmic_anomalies.insert(
@@ -352,7 +355,7 @@ async fn scan_results_wormhole_gas_sleeper_spawn_signal_tiers_and_cone_scan_filt
                 signal_strength: 1.0,
                 ore_types: vec![1230],
                 remaining_volume: 5_000.0,
-                created_unix: 1_000,
+                created_unix: created_recent,
                 lifetime_seconds: 86_400,
                 cleared: false,
             }],
@@ -383,7 +386,7 @@ async fn scan_results_wormhole_gas_sleeper_spawn_signal_tiers_and_cone_scan_filt
                     signal_strength: 1.0,
                     wormhole_type_id: None,
                     destination_system_id: None,
-                    created_unix: 100,
+                    created_unix: created_recent,
                     lifetime_seconds: 86_400,
                     max_mass_kg: 0.0,
                     remaining_mass_kg: 0.0,
@@ -400,7 +403,7 @@ async fn scan_results_wormhole_gas_sleeper_spawn_signal_tiers_and_cone_scan_filt
                     signal_strength: 0.50,
                     wormhole_type_id: None,
                     destination_system_id: None,
-                    created_unix: 100,
+                    created_unix: created_recent,
                     lifetime_seconds: 86_400,
                     max_mass_kg: 0.0,
                     remaining_mass_kg: 0.0,
@@ -417,7 +420,7 @@ async fn scan_results_wormhole_gas_sleeper_spawn_signal_tiers_and_cone_scan_filt
                     signal_strength: 0.10,
                     wormhole_type_id: None,
                     destination_system_id: None,
-                    created_unix: 100,
+                    created_unix: created_recent,
                     lifetime_seconds: 86_400,
                     max_mass_kg: 0.0,
                     remaining_mass_kg: 0.0,
