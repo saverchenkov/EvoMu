@@ -656,7 +656,7 @@ fn seed_or_rehydrate_exploration_on_activation(
         .solar_systems
         .get(&sys_id)
         .is_some_and(|s| s.region_id == super::space_destiny::space_pochven_wormholes::POCHVEN_REGION_ID);
-    if is_pochven {
+    if is_pochven && sink.db_read_safe() {
         let already_seeded = super::pve_exploration::read_pve_exploration_reg_db(
             db,
             now,

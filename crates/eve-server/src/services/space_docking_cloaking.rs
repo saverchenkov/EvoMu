@@ -146,11 +146,13 @@ pub fn derive_wormhole_buckets_for_type(
 pub use super::space_pochven_wormholes::{is_pochven_wormhole, pochven_wormhole_ball_position};
 
 /// Returns `true` when `sig_id` originates from a cross-system mirror (`K162-*`),
-/// special site (`DNG-*`), or lazy wake exploration seeding (`DSG-*`, `GHO-*`, `SLC-*`,
-/// `DAT-<sys_id>`, `REL-<sys_id>`) rather than `ensure_system_signatures_and_anomalies`.
+/// special site (`DNG-*`), phased asteroid field (`PHS-*`), or lazy wake exploration seeding
+/// (`DED-*`, `DSG-*`, `GHO-*`, `SLC-*`, `DAT-<sys_id>`, `REL-<sys_id>`) rather than
+/// `ensure_system_signatures_and_anomalies`.
 pub(crate) fn is_non_scan_mgr_signature(sig_id: &str, sys_id: SolarSystemId) -> bool {
     sig_id.starts_with("K162-")
         || sig_id.starts_with("DNG-")
+        || sig_id.starts_with("PHS-")
         || sig_id.starts_with("DED-")
         || sig_id.starts_with("DSG-")
         || sig_id.starts_with("GHO-")

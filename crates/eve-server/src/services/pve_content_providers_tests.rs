@@ -2085,4 +2085,133 @@ async fn startup_metaliminal_storm_core_anomaly_does_not_suppress_live_mining_se
     wait_ball(&h, ast_id).await;
 }
 
+#[tokio::test]
+async fn phs_phased_signature_does_not_suppress_scan_mgr_or_wormhole_seeding() {
+    let ctx = new_ctx(1_775_100_100);
+    let mut cands: Vec<SolarSystemId> = ctx
+        .sde
+        .solar_systems
+        .iter()
+        .filter(|(&sid, s)| sid < 31_000_000 && s.security_status < 0.45 && s.region_id != 10_000_070)
+        .map(|(&sid, _)| sid)
+        .collect();
+    cands.sort_unstable();
+    let sys_id = cands[0];
+    assert!(crate::services::space_destiny::space_docking_cloaking::is_non_scan_mgr_signature("PHS-42", sys_id));
+    assert!(crate::services::mining_phased_autotarget::spawn_phased_asteroid_field(
+        &ctx, sys_id, "PHS-42", 90_777_201, 50_000, (10_000.0, 0.0, 0.0),
+    ).is_some());
+    let (sigs, _) = crate::services::space_destiny::ensure_system_signatures_and_anomalies(&ctx, sys_id).await;
+    assert!(sigs.iter().any(|s| s.signature_id == "PHS-42"));
+    assert!(sigs.iter().any(|s| s.signature_id != "PHS-42"
+        && !crate::services::space_destiny::space_docking_cloaking::is_non_scan_mgr_signature(&s.signature_id, sys_id)));
+}
+
+struct PausedPublishingProvider {
+    name: &'static str,
+    target_sys: SolarSystemId,
+    ball_id: i64,
+    sde: Arc<SdeRegistry>,
+    entered_tx: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+    release_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    seeded: Arc<AtomicBool>,
+}
+
+impl crate::system_actor::SystemContentProvider for PausedPublishingProvider {
+    fn name(&self) -> &'static str { self.name }
+    fn seed(&self, ctx: &mut crate::system_actor::SystemContentSeedContext<'_>) -> Result<(), String> {
+        if ctx.solar_system_id != self.target_sys { return Ok(()); }
+        let (ball_id, sde, seeded) = (self.ball_id, Arc::clone(&self.sde), Arc::clone(&self.seeded));
+        let (etx, rrx) = (self.entered_tx.lock().unwrap().take(), self.release_rx.lock().unwrap().take());
+        ctx.stage_post_commit_with_handle(move |handle, _reg| {
+            let ball = test_ship_ball(ball_id, glam::DVec3::new(12_345.0, 0.0, 0.0), eve_destiny::MovementMode::Stop);
+            handle.try_spawn_ball_with_meta(ball, eve_destiny::CombatState::default(), build_default_slim_meta_from_sde(&sde, 587));
+            seeded.store(true, Ordering::Release);
+            if let Some(tx) = etx { let _ = tx.send(()); }
+            if let Some(rx) = rrx { let _ = rx.recv_timeout(std::time::Duration::from_secs(5)); }
+        });
+        Ok(())
+    }
+}
+
+fn spawn_paused_wake(
+    reg: &Arc<SystemRegistry>,
+    name: &'static str,
+    sys_id: SolarSystemId,
+    ball_id: i64,
+    sde: &Arc<SdeRegistry>,
+    paused: bool,
+) -> (Option<std::sync::mpsc::Receiver<()>>, Option<std::sync::mpsc::SyncSender<()>>, Arc<AtomicBool>) {
+    let seeded = Arc::new(AtomicBool::new(false));
+    let (etx, erx, rtx, rrx) = if paused {
+        let ((et, er), (rt, rr)) = (std::sync::mpsc::sync_channel(1), std::sync::mpsc::sync_channel(1));
+        (Some(et), Some(er), Some(rt), Some(rr))
+    } else {
+        (None, None, None, None)
+    };
+    reg.register_content_provider(Arc::new(PausedPublishingProvider {
+        name, target_sys: sys_id, ball_id, sde: Arc::clone(sde),
+        entered_tx: std::sync::Mutex::new(etx), release_rx: std::sync::Mutex::new(rrx), seeded: Arc::clone(&seeded),
+    })).expect("register provider");
+    (erx, rtx, seeded)
+}
+
+async fn enter_paused_publishing(
+    reg: &Arc<SystemRegistry>,
+    name: &'static str,
+    sys_id: SolarSystemId,
+    ball_id: i64,
+    sde: &Arc<SdeRegistry>,
+) -> (tokio::task::JoinHandle<Result<crate::system_actor::SystemHandle, SystemActivationError>>, std::sync::mpsc::SyncSender<()>) {
+    let (erx, rtx, _) = spawn_paused_wake(reg, name, sys_id, ball_id, sde, true);
+    let r = Arc::clone(reg);
+    let owner = tokio::task::spawn_blocking(move || r.wake_for_session_arrival(sys_id, SessionArrivalWakeReason::LoginInSpace));
+    tokio::task::spawn_blocking(move || erx.unwrap().recv_timeout(std::time::Duration::from_secs(5)).unwrap()).await.unwrap();
+    (owner, rtx.unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publishing_slot_gates_readers_waiters_and_stop_until_post_commit_flushes() {
+    let ctx = new_ctx(1_775_100_200);
+    let (sys_a, ball_a) = (30_000_142_u32, 90_777_301_i64);
+    let (owner_a, rel_a) = enter_paused_publishing(&ctx.systems, "pub_gate_a", sys_a, ball_a, &ctx.sde).await;
+    assert!(ctx.systems.get_handle(sys_a).is_none());
+    assert_eq!(ctx.systems.system_lifecycle_state(sys_a), SystemLifecycleState::Loading);
+    assert!(!ctx.systems.active_system_handles().iter().any(|(id, _)| *id == sys_a));
+
+    let async_w = tokio::spawn({ let r = Arc::clone(&ctx.systems); async move { r.wake_for_session_arrival_async(sys_a, SessionArrivalWakeReason::Jump).await } });
+    let off_w = std::thread::spawn({ let r = Arc::clone(&ctx.systems); move || r.wake_for_session_arrival(sys_a, SessionArrivalWakeReason::Undock) });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(!async_w.is_finished() && !off_w.is_finished());
+
+    rel_a.send(()).unwrap();
+    for h in [owner_a.await.unwrap().unwrap(), async_w.await.unwrap().unwrap(), off_w.join().unwrap().unwrap()] {
+        assert!(h.view().balls.contains_key(&ball_a));
+    }
+
+    let (sys_b, ball_b) = (30_002_187_u32, 90_777_302_i64);
+    let (owner_b, rel_b) = enter_paused_publishing(&ctx.systems, "pub_gate_b", sys_b, ball_b, &ctx.sde).await;
+    let stop_t = tokio::spawn({ let r = Arc::clone(&ctx.systems); async move { r.stop_system(sys_b).await } });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(!stop_t.is_finished());
+
+    rel_b.send(()).unwrap();
+    assert!(owner_b.await.unwrap().is_ok() && stop_t.await.unwrap());
+    assert_eq!(ctx.systems.system_lifecycle_state(sys_b), SystemLifecycleState::Cold);
+    assert!(ctx.systems.get_handle(sys_b).is_none());
+}
+
+#[tokio::test]
+async fn with_handle_post_commit_flushes_on_current_thread_runtime() {
+    let ctx = new_ctx(1_775_100_300);
+    let (_, _, flag_sync) = spawn_paused_wake(&ctx.systems, "ct_sync", 30_000_142, 90_777_401, &ctx.sde, false);
+    let h_sync = ctx.systems.wake_for_session_arrival(30_000_142, SessionArrivalWakeReason::LoginInSpace).unwrap();
+    assert!(flag_sync.load(Ordering::Acquire) && h_sync.view().balls.contains_key(&90_777_401));
+
+    let (_, _, flag_async) = spawn_paused_wake(&ctx.systems, "ct_async", 30_002_187, 90_777_402, &ctx.sde, false);
+    let h_async = ctx.systems.wake_for_session_arrival_async(30_002_187, SessionArrivalWakeReason::Jump).await.unwrap();
+    assert!(flag_async.load(Ordering::Acquire) && h_async.view().balls.contains_key(&90_777_402));
+}
+
+
 
