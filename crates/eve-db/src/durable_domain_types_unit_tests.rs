@@ -436,6 +436,19 @@ fn empty_collections_negative_sorting_and_remaining_durable_domain_roundtrips() 
     combat.clone_soldier_cooldown_until.insert(30_000_142, 1_700_009_900);
     combat.bounty_credited_balls.insert(700_001);
     combat.ci_sentry_deployed_systems.insert(30_000_142);
+    combat.container_lifetimes.insert(
+        900_001,
+        PersistedContainerLifetimeEntry {
+            item_id: 900_001,
+            solar_system_id: 30_000_142,
+            type_id: 23,
+            owner_id: 90_001,
+            created_unix: 1_700_010_000,
+            lifetime_secs: 3_600,
+            is_abandoned: false,
+        },
+    );
+    combat.authorized_shipping_storage.insert((900_002, 90_001));
     combat.record_destroyed_item_id(1_897_080_352);
     combat.record_destroyed_item_id(1_897_080_353);
     let combat_json = serde_json::to_string(&combat).unwrap();
@@ -451,6 +464,8 @@ fn empty_collections_negative_sorting_and_remaining_durable_domain_roundtrips() 
     assert!(empty_combat.clone_soldier_cooldown_until.is_empty());
     assert!(empty_combat.bounty_credited_balls.is_empty());
     assert!(empty_combat.ci_sentry_deployed_systems.is_empty());
+    assert!(empty_combat.container_lifetimes.is_empty());
+    assert!(empty_combat.authorized_shipping_storage.is_empty());
 
     // FIFO ring-buffer cap (1,024) + deduplication + <= 0 guard on PersistedCombatCrimewatchState
     let mut ring = PersistedCombatCrimewatchState::default();

@@ -77,6 +77,19 @@ fn combat_runtime_state_timers_and_persistence_roundtrip() {
     current_db.clone_soldier_cooldown_until.insert(30_000_142, now + 180);
     current_db.bounty_credited_balls.insert(700_555);
     current_db.ci_sentry_deployed_systems.insert(30_000_142);
+    current_db.container_lifetimes.insert(
+        901,
+        ContainerLifetimeEntry {
+            item_id: 901,
+            solar_system_id: 30_000_142,
+            type_id: 23,
+            owner_id: 101,
+            created_unix: now,
+            lifetime_secs: 3_600,
+            is_abandoned: false,
+        },
+    );
+    current_db.authorized_shipping_storage.insert((902, 101));
     current_db.safety_levels.insert(1, 0);
     current_db.safety_levels.insert(2, 1);
     current_db.safety_levels.insert(3, 2);
@@ -158,10 +171,17 @@ fn combat_runtime_state_timers_and_persistence_roundtrip() {
     assert_eq!(persisted.clone_soldier_cooldown_until.get(&30_000_142), Some(&(now + 180)));
     assert!(persisted.bounty_credited_balls.contains(&700_555));
     assert!(persisted.ci_sentry_deployed_systems.contains(&30_000_142));
+    assert_eq!(
+        persisted.container_lifetimes.get(&901).map(|e| e.lifetime_secs),
+        Some(3_600)
+    );
+    assert!(persisted.authorized_shipping_storage.contains(&(902, 101)));
     assert!(!persisted.extended_runtime_json.contains("aggression_assist_log"));
     assert!(!persisted.extended_runtime_json.contains("clone_soldier_cooldown_until"));
     assert!(!persisted.extended_runtime_json.contains("bounty_credited_balls"));
     assert!(!persisted.extended_runtime_json.contains("ci_sentry_deployed_systems"));
+    assert!(!persisted.extended_runtime_json.contains("container_lifetimes"));
+    assert!(!persisted.extended_runtime_json.contains("authorized_shipping_storage"));
 
     let mut restored = CombatRuntimeState::default();
     restored.sync_from_persisted(&persisted);
@@ -795,6 +815,19 @@ fn with_mut_combat_runtime_preserves_db_owned_migrated_fields_no_clobber() {
             .insert(sys_id, 1_800_000_999);
         cw.bounty_credited_balls.insert(700_888);
         cw.ci_sentry_deployed_systems.insert(sys_id);
+        cw.container_lifetimes.insert(
+            900_111,
+            ContainerLifetimeEntry {
+                item_id: 900_111,
+                solar_system_id: sys_id,
+                type_id: 23,
+                owner_id: char_id,
+                created_unix: 1_700_008_200,
+                lifetime_secs: 3_600,
+                is_abandoned: false,
+            },
+        );
+        cw.authorized_shipping_storage.insert((900_222, char_id));
         cw.record_destroyed_item_id(1_897_080_999);
     });
 
@@ -923,10 +956,17 @@ fn with_mut_combat_runtime_preserves_db_owned_migrated_fields_no_clobber() {
         );
         assert!(cw.bounty_credited_balls.contains(&700_888));
         assert!(cw.ci_sentry_deployed_systems.contains(&sys_id));
+        assert_eq!(
+            cw.container_lifetimes.get(&900_111).map(|e| e.lifetime_secs),
+            Some(3_600)
+        );
+        assert!(cw.authorized_shipping_storage.contains(&(900_222, char_id)));
         assert!(!cw.extended_runtime_json.contains("aggression_assist_log"));
         assert!(!cw.extended_runtime_json.contains("clone_soldier_cooldown_until"));
         assert!(!cw.extended_runtime_json.contains("bounty_credited_balls"));
         assert!(!cw.extended_runtime_json.contains("ci_sentry_deployed_systems"));
+        assert!(!cw.extended_runtime_json.contains("container_lifetimes"));
+        assert!(!cw.extended_runtime_json.contains("authorized_shipping_storage"));
     });
     assert!(crate::services::drone_test_helpers::has_active_drone(&ctx, 77_001));
     assert!(with_combat_runtime(&ctx, |rt| rt.behavior_debugging_active.contains(&char_id)));
@@ -981,6 +1021,19 @@ fn with_mut_combat_runtime_preserves_db_owned_migrated_fields_no_clobber() {
     db.clone_soldier_cooldown_until.insert(sys_id, 1_900_000_400);
     db.bounty_credited_balls.insert(700_111);
     db.ci_sentry_deployed_systems.insert(sys_id);
+    db.container_lifetimes.insert(
+        900_333,
+        ContainerLifetimeEntry {
+            item_id: 900_333,
+            solar_system_id: sys_id,
+            type_id: 23,
+            owner_id: char_id,
+            created_unix: 1_900_000_500,
+            lifetime_secs: 3_600,
+            is_abandoned: false,
+        },
+    );
+    db.authorized_shipping_storage.insert((900_444, char_id));
 
     let mut ram = PersistedCombatCrimewatchState::default();
     ram.drone_settings.insert(other_id, (false, false));
@@ -994,6 +1047,19 @@ fn with_mut_combat_runtime_preserves_db_owned_migrated_fields_no_clobber() {
     ram.clone_soldier_cooldown_until.insert(sys_id + 1, 1_900_000_999);
     ram.bounty_credited_balls.insert(700_222);
     ram.ci_sentry_deployed_systems.insert(sys_id + 1);
+    ram.container_lifetimes.insert(
+        900_555,
+        ContainerLifetimeEntry {
+            item_id: 900_555,
+            solar_system_id: sys_id + 1,
+            type_id: 26_470,
+            owner_id: other_id,
+            created_unix: 1_900_000_600,
+            lifetime_secs: 7_200,
+            is_abandoned: true,
+        },
+    );
+    ram.authorized_shipping_storage.insert((900_666, other_id));
 
     let merged = merge_persisted_3way(&base, &db, &ram);
     assert_eq!(merged.drone_settings, db.drone_settings);
@@ -1011,6 +1077,8 @@ fn with_mut_combat_runtime_preserves_db_owned_migrated_fields_no_clobber() {
     assert_eq!(merged.clone_soldier_cooldown_until, db.clone_soldier_cooldown_until);
     assert_eq!(merged.bounty_credited_balls, db.bounty_credited_balls);
     assert_eq!(merged.ci_sentry_deployed_systems, db.ci_sentry_deployed_systems);
+    assert_eq!(merged.container_lifetimes, db.container_lifetimes);
+    assert_eq!(merged.authorized_shipping_storage, db.authorized_shipping_storage);
 }
 
 #[test]
@@ -1049,6 +1117,8 @@ fn combat_runtime_state_drops_limited_engagements_and_duel_challenges_and_helper
         "clone_soldier_cooldown_until",
         "bounty_credited_balls",
         "ci_sentry_deployed_systems",
+        "container_lifetimes",
+        "authorized_shipping_storage",
         "trigger_npc_timer",
         "is_npc_timer_active",
     ] {

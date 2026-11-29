@@ -1299,14 +1299,19 @@ pub(crate) fn evaluate_space_wreck_or_jetcan_loot(
                 .get(&char_id)
                 .and_then(|c| c.fleet_id)
                 .is_some_and(|fid| snap.characters.get(&owner_id).and_then(|c| c.fleet_id) == Some(fid));
+        let rt_abandoned = snap
+            .combat_crimewatch_state
+            .container_lifetimes
+            .get(&cont.item_id)
+            .is_some_and(|c| c.is_abandoned);
         Some((
             cont.item_id,
             owner_id,
-            cont.owner_id == 0,
+            cont.owner_id == 0 || rt_abandoned,
             same_player_corp || same_fleet,
         ))
     });
-    let Some((cont_id, owner_id, snap_abandoned, same_corp_or_fleet)) = info else {
+    let Some((_cont_id, owner_id, snap_or_lifetime_abandoned, same_corp_or_fleet)) = info else {
         return Ok((false, false));
     };
     let owner_is_criminal = ctx
@@ -1316,12 +1321,7 @@ pub(crate) fn evaluate_space_wreck_or_jetcan_loot(
         .states
         .get(&owner_id)
         .is_some_and(|st| st.is_criminal(now_unix));
-    let rt_abandoned = crate::services::combat_crimewatch::with_combat_runtime(ctx, |rt| {
-        rt.container_lifetimes
-            .get(&cont_id)
-            .is_some_and(|c| c.is_abandoned)
-    });
-    let is_abandoned = snap_abandoned || owner_is_criminal || rt_abandoned;
+    let is_abandoned = snap_or_lifetime_abandoned || owner_is_criminal;
     if owner_id == char_id || is_abandoned || same_corp_or_fleet {
         return Ok((true, false));
     }
@@ -1591,10 +1591,6 @@ fn handle_list_impl(
         char_id,
         session.has_gm_role(),
     )?;
-    let fleet_shipping_authorized =
-        crate::services::combat_crimewatch::with_combat_runtime(ctx, |rt| {
-            rt.authorized_shipping_storage.contains(&(bound_loc_id, char_id))
-        });
     enum ShipListAccess {
         NotShip,
         Owner,
@@ -1603,6 +1599,10 @@ fn handle_list_impl(
     }
 
     let unit_check: Result<(bool, ShipListAccess, Option<i64>), BridgeRpcError> = ctx.db.with_snapshot(|snap| {
+        let fleet_shipping_authorized = snap
+            .combat_crimewatch_state
+            .authorized_shipping_storage
+            .contains(&(bound_loc_id, char_id));
         if let Some(it) = snap.items.get(&bound_loc_id) {
             let cat = ctx.sde.types.get(&it.type_id).map(|t| t.category_id).unwrap_or(0);
             let grp = ctx.sde.types.get(&it.type_id).map(|t| t.group_id).unwrap_or(0);
@@ -1962,14 +1962,15 @@ pub async fn despawn_empty_jetcan_if_needed(
         snap.item_positions.remove(&cont_id);
         snap.sp6_lifecycle.space_object_meta.remove(&cont_id);
         snap.sp6_lifecycle.ship_combat_hp.remove(&cont_id);
+        snap.combat_crimewatch_state
+            .as_inner_mut()
+            .container_lifetimes
+            .remove(&cont_id);
         Some(sys_id.or(loc_sys))
     });
     let Some(sys_opt) = resolved_sys_opt else {
         return false;
     };
-    crate::services::combat_crimewatch::with_mut_combat_runtime(ctx, |rt| {
-        rt.container_lifetimes.remove(&cont_id);
-    });
     if let Some(sid) = sys_opt {
         if let Some(sys_handle) = ctx.systems.get_handle(sid) {
             let stamp = sys_handle

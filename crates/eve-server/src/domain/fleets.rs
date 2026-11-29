@@ -1340,10 +1340,6 @@ pub fn remove_character_from_fleet_domain(
             reqs.remove(&char_id);
         }
     }
-    crate::services::combat_crimewatch::with_mut_combat_runtime(ctx, |rt| {
-        rt.authorized_shipping_storage
-            .retain(|&(_, c)| c != char_id);
-    });
 
     let disconnected: HashSet<i64> = ctx
         .fleet_extras
@@ -1356,6 +1352,10 @@ pub fn remove_character_from_fleet_domain(
 
     let (was_member, old_role_num, disbanded, hand_over, char_sys_id, char_dock_id) =
         ctx.db.with_mut_snapshot(|snap| {
+            snap.combat_crimewatch_state
+                .as_inner_mut()
+                .authorized_shipping_storage
+                .retain(|&(_, c)| c != char_id);
             let mut was_in_fleet = false;
             let mut old_role_num = 4_i64;
             let mut should_disband = false;

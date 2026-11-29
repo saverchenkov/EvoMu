@@ -970,6 +970,18 @@ pub struct PersistedAssistLogEntry {
     pub last_action_unix: u64,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersistedContainerLifetimeEntry {
+    pub item_id: i64,
+    pub solar_system_id: u32,
+    pub type_id: u32,
+    pub owner_id: i64,
+    pub created_unix: u64,
+    pub lifetime_secs: u64,
+    pub is_abandoned: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PersistedCombatCrimewatchState {
@@ -1042,6 +1054,12 @@ pub struct PersistedCombatCrimewatchState {
     /// Solar system IDs with an active deployed Counter-Insurgency sentry gun (`#1541` Track G3s-1).
     #[serde(default)]
     pub ci_sentry_deployed_systems: HashSet<u32>,
+    /// Tracked lifetime & abandonment metadata for space containers, wrecks, and mobile warp disruptors keyed by `item_id` (`#1541` Track G3s-2a).
+    #[serde(default)]
+    pub container_lifetimes: HashMap<i64, PersistedContainerLifetimeEntry>,
+    /// Fleet/ALSC shipping storage access grants keyed by `(container_id, char_id)` (`#1541` Track G3s-2a).
+    #[serde(default, with = "sorted_set_serde")]
+    pub authorized_shipping_storage: HashSet<(i64, i64)>,
     #[serde(default)]
     pub recently_destroyed_item_ids: VecDeque<i64>,
     #[serde(default)]

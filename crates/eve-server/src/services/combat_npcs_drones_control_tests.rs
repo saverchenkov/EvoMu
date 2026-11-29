@@ -438,19 +438,22 @@ async fn tractor_beam_and_salvager_ownership_range_and_pull() {
     assert_eq!(err_rng.code, "TargetOutOfRange");
 
     // 4. Mark wreck abandoned -> tractor beam pulls wreck closer!
-    with_mut_combat_runtime(&ctx, |rt| {
-        rt.container_lifetimes.insert(
-            wreck_id,
-            ContainerLifetimeEntry {
-                item_id: wreck_id,
-                solar_system_id: sys_id,
-                type_id: 26_470,
-                owner_id: stranger,
-                created_unix: ctx.now_unix(),
-                lifetime_secs: 7_200,
-                is_abandoned: true,
-            },
-        );
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .as_inner_mut()
+            .container_lifetimes
+            .insert(
+                wreck_id,
+                ContainerLifetimeEntry {
+                    item_id: wreck_id,
+                    solar_system_id: sys_id,
+                    type_id: 26_470,
+                    owner_id: stranger,
+                    created_unix: ctx.now_unix(),
+                    lifetime_secs: 7_200,
+                    is_abandoned: true,
+                },
+            );
     });
     let pull_res = activate_salvager_or_tractor_module(&ctx, char_id, ship_id, sys_id, 700_030, &fitted_mod, tractor_t, &attacker_ball, Some(wreck_id), &kwargs)
         .await

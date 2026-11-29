@@ -147,19 +147,20 @@ pub async fn handle(
                             c.version += 1;
                         }
                     }
+                    if let Some(c) = snap
+                        .combat_crimewatch_state
+                        .as_inner_mut()
+                        .container_lifetimes
+                        .get_mut(&tid)
+                    {
+                        c.is_abandoned = true;
+                        c.owner_id = 0;
+                    }
                 }
                 Ok(metas)
             });
             match res {
                 Ok(metas) => {
-                    with_mut_combat_runtime(ctx, |rt| {
-                        for &(tid, _, _, _, _, _) in &metas {
-                            if let Some(c) = rt.container_lifetimes.get_mut(&tid) {
-                                c.is_abandoned = true;
-                                c.owner_id = 0;
-                            }
-                        }
-                    });
                     let sys_handle_opt = ctx.systems.get_handle(sys_id);
                     for &(tid, type_id, grp, cat, is_empty, prev_owner_id) in &metas {
                         if let Some(ref sys_handle) = sys_handle_opt {
@@ -764,9 +765,14 @@ pub async fn handle(
             ) {
                 return Some(Err(e));
             }
-            let in_items = ctx.db.with_snapshot(|s| s.items.contains_key(&item_id));
-            let expiry_unix = with_combat_runtime(ctx, |rt| {
-                rt.container_lifetimes.get(&item_id).map(|c| c.created_unix + c.lifetime_secs)
+            let (in_items, expiry_unix) = ctx.db.with_snapshot(|s| {
+                (
+                    s.items.contains_key(&item_id),
+                    s.combat_crimewatch_state
+                        .container_lifetimes
+                        .get(&item_id)
+                        .map(|c| c.created_unix + c.lifetime_secs),
+                )
             });
             let Some(exp) = expiry_unix.or_else(|| if in_items { Some(ctx.now_unix() + 7200) } else { None }) else {
                 return Some(Err(BridgeRpcError {
@@ -1491,12 +1497,12 @@ async fn handle_open_shipping_unit_storage(
                 now_unix,
             )?;
         }
+        snap.combat_crimewatch_state
+            .as_inner_mut()
+            .authorized_shipping_storage
+            .insert((unit_id, char_id));
         Ok(())
     })?;
-
-    with_mut_combat_runtime(ctx, |rt| {
-        rt.authorized_shipping_storage.insert((unit_id, char_id));
-    });
 
     let (item_count, type_id) = ctx.db.with_snapshot(|snap| {
         let tid = snap.items.get(&unit_id).map(|i| i.type_id).unwrap_or(unit_ball.type_id);

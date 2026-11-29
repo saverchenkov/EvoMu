@@ -524,20 +524,21 @@ pub fn register_container_lifetime(
                 false,
             );
         }
-    });
-    with_mut_combat_runtime(ctx, |rt| {
-        rt.container_lifetimes.insert(
-            item_id,
-            ContainerLifetimeEntry {
+        snap.combat_crimewatch_state
+            .as_inner_mut()
+            .container_lifetimes
+            .insert(
                 item_id,
-                solar_system_id,
-                type_id,
-                owner_id,
-                created_unix,
-                lifetime_secs,
-                is_abandoned,
-            },
-        );
+                ContainerLifetimeEntry {
+                    item_id,
+                    solar_system_id,
+                    type_id,
+                    owner_id,
+                    created_unix,
+                    lifetime_secs,
+                    is_abandoned,
+                },
+            );
     });
 }
 
@@ -551,16 +552,20 @@ pub async fn step_wreck_and_jetcan_decay(
     solar_system_id: u32,
     now_unix: u64,
 ) -> Vec<i64> {
-    let has_expired = with_combat_runtime(ctx, |rt| {
-        rt.container_lifetimes.values().any(|entry| {
-            entry.solar_system_id == solar_system_id
-                && now_unix >= entry.created_unix.saturating_add(entry.lifetime_secs)
-        })
+    let has_expired = ctx.db.with_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .container_lifetimes
+            .values()
+            .any(|entry| {
+                entry.solar_system_id == solar_system_id
+                    && now_unix >= entry.created_unix.saturating_add(entry.lifetime_secs)
+            })
     });
     let mut expired: Vec<i64> = if has_expired {
-        with_mut_combat_runtime(ctx, |rt| {
+        ctx.db.with_mut_snapshot(|snap| {
+            let cw = snap.combat_crimewatch_state.as_inner_mut();
             let mut exp = Vec::new();
-            for (&iid, entry) in &rt.container_lifetimes {
+            for (&iid, entry) in &cw.container_lifetimes {
                 if entry.solar_system_id == solar_system_id
                     && now_unix >= entry.created_unix.saturating_add(entry.lifetime_secs)
                 {
@@ -568,7 +573,7 @@ pub async fn step_wreck_and_jetcan_decay(
                 }
             }
             for iid in &exp {
-                rt.container_lifetimes.remove(iid);
+                cw.container_lifetimes.remove(iid);
             }
             exp
         })

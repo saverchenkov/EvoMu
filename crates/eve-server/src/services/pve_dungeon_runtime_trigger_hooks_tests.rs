@@ -1691,20 +1691,21 @@ async fn bf1_live_damage_followed_by_weapon_and_missile_handlers_no_wreck_loot_k
                 ..Default::default()
             },
         );
-    });
-    crate::services::combat_crimewatch::with_mut_combat_runtime(&ctx, |rt| {
-        rt.container_lifetimes.insert(
-            bunker_m,
-            crate::services::combat_crimewatch::ContainerLifetimeEntry {
-                item_id: bunker_m,
-                solar_system_id: sys_id,
-                type_id: 16_757,
-                owner_id: char_id,
-                created_unix: 1_785_100_000,
-                lifetime_secs: 7_200,
-                is_abandoned: false,
-            },
-        );
+        s.combat_crimewatch_state
+            .as_inner_mut()
+            .container_lifetimes
+            .insert(
+                bunker_m,
+                crate::services::combat_crimewatch::ContainerLifetimeEntry {
+                    item_id: bunker_m,
+                    solar_system_id: sys_id,
+                    type_id: 16_757,
+                    owner_id: char_id,
+                    created_unix: 1_785_100_000,
+                    lifetime_secs: 7_200,
+                    is_abandoned: false,
+                },
+            );
     });
 
     let sys_h = ctx.systems.get_or_spawn(sys_id);
@@ -1779,8 +1780,8 @@ async fn bf1_live_damage_followed_by_weapon_and_missile_handlers_no_wreck_loot_k
             !s.items.values().any(|i| i.location_id == i64::from(sys_id) && i.item_id != ship_id),
             "BF-1: no bogus NPC wreck from missile/AOE path"
         );
+        assert!(!s.combat_crimewatch_state.container_lifetimes.contains_key(&bunker_m));
     });
-    assert!(!with_combat_runtime(&ctx, |rt| rt.container_lifetimes.contains_key(&bunker_m)));
     with_pve_exploration_reg(&ctx, |reg| {
         assert_eq!(reg.escalations_by_char[&char_id].len(), 2);
     });
@@ -2334,8 +2335,8 @@ async fn own01_live_damage_complete_and_fail_dungeon_keep_single_settlement_no_w
                     .any(|i| i.location_id == i64::from(sys_id) && i.item_id != ship_id),
                 "OWN-01: no bogus NPC wreck/container left in space (is_fail={is_fail}, via_missile={via_missile})"
             );
+            assert!(!s.combat_crimewatch_state.container_lifetimes.contains_key(&bid));
         });
-        assert!(!with_combat_runtime(&ctx, |rt| rt.container_lifetimes.contains_key(&bid)));
     }
 }
 
@@ -4315,7 +4316,7 @@ async fn own_diff_p1_10_and_11_mtu_tractor_and_scoop_cannot_touch_dungeon_contai
 #[tokio::test]
 async fn own_diff_p1_12_and_p2_new_04_post_completion_loot_container_destroy_and_prop_tractor() {
     use crate::services::combat_crimewatch::combat_npcs_drones::precheck_tractor_beam_activation;
-    use crate::services::combat_crimewatch::{with_mut_combat_runtime, ContainerLifetimeEntry};
+    use crate::services::combat_crimewatch::ContainerLifetimeEntry;
     use crate::services::pve_dungeon_runtime_hooks::is_live_destructible_dungeon_object_any_sys_in_snap;
     use eve_db::ContractRecord;
 
@@ -4357,9 +4358,7 @@ async fn own_diff_p1_12_and_p2_new_04_post_completion_loot_container_destroy_and
     ctx.db.with_mut_snapshot(|s| {
         s.items.insert(courier_item, InventoryItemRecord { item_id: courier_item, type_id: 34, owner_id: char_id, location_id: loot_box, flag: InventoryFlag::Cargo, quantity: 5, singleton: false, version: 1, ..Default::default() });
         s.contracts.insert(contract_id, ContractRecord { contract_id, issuer_id: char_id, acceptor_id: Some(char_id), contract_type: "Courier".into(), status: "InProgress".into(), start_station_id: 60_003_760, reward: IskCents(1_000), collateral: IskCents(2_000), item_ids: vec![courier_item], ..Default::default() });
-    });
-    with_mut_combat_runtime(&ctx, |rt| {
-        rt.container_lifetimes.insert(loot_box, ContainerLifetimeEntry { item_id: loot_box, solar_system_id: sys_id, type_id: 16_757, owner_id: char_id, created_unix: 1_785_100_000, lifetime_secs: 7_200, is_abandoned: false });
+        s.combat_crimewatch_state.as_inner_mut().container_lifetimes.insert(loot_box, ContainerLifetimeEntry { item_id: loot_box, solar_system_id: sys_id, type_id: 16_757, owner_id: char_id, created_unix: 1_785_100_000, lifetime_secs: 7_200, is_abandoned: false });
     });
 
     // CompleteDungeon while loot_box still holds unlooted items (kept_for_loot window).
@@ -4384,8 +4383,8 @@ async fn own_diff_p1_12_and_p2_new_04_post_completion_loot_container_destroy_and
         assert!(!s.items.contains_key(&loot_box) && !s.items.contains_key(&courier_item));
         assert!(!s.items.values().any(|i| i.location_id == loot_box));
         assert_eq!(s.contracts[&contract_id].status, "Failed");
+        assert!(!s.combat_crimewatch_state.container_lifetimes.contains_key(&loot_box));
     });
-    assert!(!with_combat_runtime(&ctx, |rt| rt.container_lifetimes.contains_key(&loot_box)));
     assert!(ctx.quasar_gateway.progression.achievements.character_achievements.read().unwrap().get(&(char_id as u32)).is_none(), "no spurious destroyHostileNPC credit");
     assert_eq!(reconcile_and_rematerialize_dungeon_instance(&ctx, sys_id, inst_id).await, 0);
     assert!(sys_h.get_ball_snapshot(loot_box).await.unwrap().is_none());

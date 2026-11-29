@@ -756,13 +756,14 @@ fn is_authorized_shipping_storage_in_space(
     let Some(sys_id) = session.solar_system_id else {
         return false;
     };
-    let authorized = crate::services::combat_crimewatch::with_combat_runtime(ctx, |rt| {
-        rt.authorized_shipping_storage.contains(&(object_id, char_id))
-    });
-    if !authorized {
-        return false;
-    }
-    let (has_cap, owner_ok) = ctx.db.with_snapshot(|snap| {
+    let (authorized, has_cap, owner_ok) = ctx.db.with_snapshot(|snap| {
+        let authorized = snap
+            .combat_crimewatch_state
+            .authorized_shipping_storage
+            .contains(&(object_id, char_id));
+        if !authorized {
+            return (false, false, false);
+        }
         let it = snap.items.get(&object_id);
         let has_cap = it
             .and_then(|item| ctx.sde.types.get(&item.type_id))
@@ -775,9 +776,9 @@ fn is_authorized_shipping_storage_in_space(
                 .fleets
                 .values()
                 .any(|f| f.members.contains(&char_id) && f.members.contains(&owner));
-        (has_cap, auth)
+        (true, has_cap, auth)
     });
-    if !(has_cap && owner_ok) {
+    if !(authorized && has_cap && owner_ok) {
         return false;
     }
     let ship_id = session.ship_id.unwrap_or(0);

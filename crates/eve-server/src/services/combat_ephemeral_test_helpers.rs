@@ -54,8 +54,11 @@ pub fn seed_container_lifetime(
     item_id: i64,
     entry: ContainerLifetimeEntry,
 ) {
-    with_mut_combat_runtime(ctx, |rt| {
-        rt.container_lifetimes.insert(item_id, entry);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .as_inner_mut()
+            .container_lifetimes
+            .insert(item_id, entry);
     });
 }
 
@@ -64,12 +67,21 @@ pub fn get_container_lifetime(
     ctx: &ServerContext,
     item_id: i64,
 ) -> Option<ContainerLifetimeEntry> {
-    with_combat_runtime(ctx, |rt| rt.container_lifetimes.get(&item_id).cloned())
+    ctx.db.with_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .container_lifetimes
+            .get(&item_id)
+            .cloned()
+    })
 }
 
 /// Returns `true` if a container lifetime record is currently tracked for `item_id`.
 pub fn contains_container_lifetime(ctx: &ServerContext, item_id: i64) -> bool {
-    with_combat_runtime(ctx, |rt| rt.container_lifetimes.contains_key(&item_id))
+    ctx.db.with_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .container_lifetimes
+            .contains_key(&item_id)
+    })
 }
 
 /// Removes and returns the container lifetime record for `item_id`, if present.
@@ -77,7 +89,12 @@ pub fn remove_container_lifetime(
     ctx: &ServerContext,
     item_id: i64,
 ) -> Option<ContainerLifetimeEntry> {
-    with_mut_combat_runtime(ctx, |rt| rt.container_lifetimes.remove(&item_id))
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .as_inner_mut()
+            .container_lifetimes
+            .remove(&item_id)
+    })
 }
 
 /// Inserts or replaces the active self-destruct countdown for `ship_id`.

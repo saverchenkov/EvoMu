@@ -869,11 +869,8 @@ async fn handle_sysjunkclear_parsed(
                 }
             }
         }
-    });
-
-    // Also include runtime-tracked wrecks/jetcans and any ballpark-only wreck/jetcan balls.
-    with_combat_runtime(ctx, |rt| {
-        for entry in rt.container_lifetimes.values() {
+        // Also include persisted container-lifetime wrecks/jetcans and any ballpark-only wreck/jetcan balls.
+        for entry in snap.combat_crimewatch_state.container_lifetimes.values() {
             if entry.solar_system_id != sys_id {
                 continue;
             }

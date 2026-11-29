@@ -5,7 +5,6 @@
 #![forbid(unsafe_code)]
 
 use crate::router::ServerContext;
-use crate::services::combat_crimewatch::with_mut_combat_runtime;
 use crate::services::pve_dungeon_runtime::actions::{
     finalize_terminal_in_snap, flush_trigger_effects, flush_trigger_effects_sync, merge_effects,
     queue_pending_escalations_in_snap, DungeonRuntimeDeps, TriggerTxEffects,
@@ -605,15 +604,16 @@ pub(crate) fn on_dungeon_structure_destroyed_with_optional_actor_sync(
         }
         total_effects.cancel_dead_spawns();
         queue_pending_escalations_in_snap(snap, sys_id, &mut total_effects.escalation_requests);
+        snap.combat_crimewatch_state
+            .as_inner_mut()
+            .container_lifetimes
+            .remove(&ball_id);
         Some(total_effects)
     });
 
     let Some(effects) = matched_effects else {
         return false;
     };
-    with_mut_combat_runtime(ctx, |rt| {
-        rt.container_lifetimes.remove(&ball_id);
-    });
     if let Some(sys_handle) = sys_handle {
         let _ = sys_handle.remove_ball_sync(ball_id);
     }

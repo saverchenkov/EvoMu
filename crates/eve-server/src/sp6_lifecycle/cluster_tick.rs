@@ -15,7 +15,7 @@ use super::{
 
 pub const PLANETARY_LAUNCH_DECAY_SECS: u64 = 5 * 86_400; // 5d (432,000s)
 use crate::router::{NotificationTarget, ServerContext};
-use crate::services::combat_crimewatch::{with_combat_runtime, with_mut_combat_runtime};
+use crate::services::combat_crimewatch::with_combat_runtime;
 use crate::system_actor::PendingAnchoringDisruptor;
 use eve_db::{InventoryFlag, InventoryItemRecord, WorldRepository, WorldStateSnapshot};
 use eve_destiny::{Ball, Ballpark, CombatState, MovementMode, SlimItemMeta, WarpPhase, AU_METERS};
@@ -2043,6 +2043,10 @@ pub fn on_advance_secs_internal(
                     snap.item_positions.remove(iid);
                     snap.sp6_lifecycle.space_object_meta.remove(iid);
                     snap.sp6_lifecycle.ship_combat_hp.remove(iid);
+                    snap.combat_crimewatch_state
+                        .as_inner_mut()
+                        .container_lifetimes
+                        .remove(iid);
                     expired_set.insert(*iid);
                     balls_to_remove.push((*sys_id, *iid, *is_bubble));
                 }
@@ -2057,13 +2061,6 @@ pub fn on_advance_secs_internal(
         });
     }
 
-    if !balls_to_remove.is_empty() {
-        with_mut_combat_runtime(ctx, |rt| {
-            for &(_, iid, _) in &balls_to_remove {
-                rt.container_lifetimes.remove(&iid);
-            }
-        });
-    }
     for (sys_id, iid, is_bubble) in balls_to_remove {
         if let Some(handle) = ctx.systems.get_handle(sys_id) {
             if is_bubble {

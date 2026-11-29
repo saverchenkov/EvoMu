@@ -644,8 +644,11 @@ async fn departing_space_hooks_cloak_concord_and_self_destruct_run_via_registry(
     crate::services::mobile_deployables_ext::record_ship_cloak_activated(&ctx, ship_a);
     let sys_handle = ctx.systems.get_or_spawn(jita_sys);
     sys_handle.warp_stopped_at.write().unwrap().insert(ship_a, tokio::time::Instant::now());
-    crate::services::combat_crimewatch::with_mut_combat_runtime(&ctx, |rt| {
-        rt.authorized_shipping_storage.insert((999_001, char_a));
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .as_inner_mut()
+            .authorized_shipping_storage
+            .insert((999_001, char_a));
     });
 
     ctx.execute_session_transition_sync(
@@ -657,7 +660,11 @@ async fn departing_space_hooks_cloak_concord_and_self_destruct_run_via_registry(
     assert!(!crate::sp6_lifecycle::with_sp6_state(&ctx.db, |st| st.self_destructs.contains_key(&ship_a)));
     assert!(!crate::services::combat_crimewatch::with_combat_runtime(&ctx, |rt| {
         rt.self_destruct_countdowns.contains_key(&ship_a)
-            || rt.authorized_shipping_storage.contains(&(999_001, char_a))
+    }));
+    assert!(!ctx.db.with_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .authorized_shipping_storage
+            .contains(&(999_001, char_a))
     }));
     assert!(!crate::services::mobile_deployables::read_deployable_state(&ctx)
         .cloak_activated_unix

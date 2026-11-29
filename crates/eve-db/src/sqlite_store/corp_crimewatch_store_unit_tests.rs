@@ -970,6 +970,19 @@ fn corp_crimewatch_all_substruct_fields_survive_tx_commit_and_sqlite_reopen() {
         clone_soldier_cooldown_until: HashMap::from([(30_000_142, 1_700_009_900)]),
         bounty_credited_balls: HashSet::from([700_001, 700_002]),
         ci_sentry_deployed_systems: HashSet::from([30_000_142, 30_000_144]),
+        container_lifetimes: HashMap::from([(
+            900_001,
+            PersistedContainerLifetimeEntry {
+                item_id: 900_001,
+                solar_system_id: 30_000_142,
+                type_id: 23,
+                owner_id: 90_000_001,
+                created_unix: 1_700_010_000,
+                lifetime_secs: 3_600,
+                is_abandoned: false,
+            },
+        )]),
+        authorized_shipping_storage: HashSet::from([(900_002, 90_000_001), (900_003, 90_000_002)]),
         recently_destroyed_item_ids: VecDeque::from([1_897_080_352, 1_897_080_353]),
         extended_runtime_json: "{\"bounty_flush\":1}".to_string(),
     };
@@ -1259,9 +1272,9 @@ fn corp_crimewatch_all_substruct_fields_survive_tx_commit_and_sqlite_reopen() {
         assert_eq!(snap.war_state.ally_expires_unix, expected_war.ally_expires_unix);
     });
 
-    // Incremental diff mutations (insert/remove) on G3s-1 maps and sets survive reopen.
+    // Incremental diff mutations (insert/remove) on G3s-1 + G3s-2a maps and sets survive reopen.
     reopened_after_reset
-        .tx("diff_g3s1_combat_crimewatch_fields", |wtx| -> Result<(), TxError> {
+        .tx("diff_g3s1_and_g3s2a_combat_crimewatch_fields", |wtx| -> Result<(), TxError> {
             let cw = wtx.snap.combat_crimewatch_state.as_inner_mut();
             cw.aggression_assist_log.remove(&80_004);
             cw.clone_soldier_cooldown_until.insert(30_000_142, 1_800_000_123);
@@ -1270,12 +1283,27 @@ fn corp_crimewatch_all_substruct_fields_survive_tx_commit_and_sqlite_reopen() {
             cw.bounty_credited_balls.insert(700_003);
             cw.ci_sentry_deployed_systems.remove(&30_000_142);
             cw.ci_sentry_deployed_systems.insert(30_000_145);
+            cw.container_lifetimes.remove(&900_001);
+            cw.container_lifetimes.insert(
+                900_004,
+                PersistedContainerLifetimeEntry {
+                    item_id: 900_004,
+                    solar_system_id: 30_000_144,
+                    type_id: 26_470,
+                    owner_id: 90_000_002,
+                    created_unix: 1_800_000_200,
+                    lifetime_secs: 7_200,
+                    is_abandoned: true,
+                },
+            );
+            cw.authorized_shipping_storage.remove(&(900_002, 90_000_001));
+            cw.authorized_shipping_storage.insert((900_005, 90_000_003));
             Ok(())
         })
-        .expect("commit g3s1 diff mutations");
+        .expect("commit g3s1+g3s2a diff mutations");
     drop(reopened_after_reset);
 
-    let reopened_after_diff = WorldRepository::open_sqlite(&path).expect("reopen after g3s1 diff");
+    let reopened_after_diff = WorldRepository::open_sqlite(&path).expect("reopen after g3s1+g3s2a diff");
     reopened_after_diff.with_snapshot(|snap| {
         let cw = &snap.combat_crimewatch_state;
         assert!(cw.aggression_assist_log.is_empty());
@@ -1287,6 +1315,22 @@ fn corp_crimewatch_all_substruct_fields_survive_tx_commit_and_sqlite_reopen() {
         assert!(!cw.ci_sentry_deployed_systems.contains(&30_000_142));
         assert!(cw.ci_sentry_deployed_systems.contains(&30_000_144));
         assert!(cw.ci_sentry_deployed_systems.contains(&30_000_145));
+        assert!(!cw.container_lifetimes.contains_key(&900_001));
+        assert_eq!(
+            cw.container_lifetimes.get(&900_004),
+            Some(&PersistedContainerLifetimeEntry {
+                item_id: 900_004,
+                solar_system_id: 30_000_144,
+                type_id: 26_470,
+                owner_id: 90_000_002,
+                created_unix: 1_800_000_200,
+                lifetime_secs: 7_200,
+                is_abandoned: true,
+            })
+        );
+        assert!(!cw.authorized_shipping_storage.contains(&(900_002, 90_000_001)));
+        assert!(cw.authorized_shipping_storage.contains(&(900_003, 90_000_002)));
+        assert!(cw.authorized_shipping_storage.contains(&(900_005, 90_000_003)));
     });
 
     drop(reopened_after_diff);
@@ -2068,6 +2112,228 @@ fn corp_crimewatch_legacy_extended_runtime_json_hydrates_assist_log_cooldowns_bo
         );
         assert!(s.combat_crimewatch_state.bounty_credited_balls.contains(&700_100));
         assert!(s.combat_crimewatch_state.ci_sentry_deployed_systems.contains(&30_000_145));
+        assert!(s.combat_crimewatch_state.extended_runtime_json.is_empty());
+    });
+    drop(reopened);
+    let _ = std::fs::remove_file(&db_path);
+}
+
+#[test]
+fn corp_crimewatch_legacy_extended_runtime_json_hydrates_container_lifetimes_and_shipping_storage() {
+    use crate::durable_domain_types::PersistedContainerLifetimeEntry;
+    use crate::persistence::WorldRepository;
+    use crate::sqlite_store::quarantine::LoadContext;
+
+    let legacy_ext_json = serde_json::json!({
+        "container_lifetimes": {
+            "900001": {
+                "item_id": 900_001i64,
+                "solar_system_id": 30_000_142u32,
+                "type_id": 23u32,
+                "owner_id": 90_000_001i64,
+                "created_unix": 1_700_010_000u64,
+                "lifetime_secs": 3_600u64,
+                "is_abandoned": false
+            }
+        },
+        "authorized_shipping_storage": [[900_002i64, 90_000_002i64], [900_003i64, 90_000_003i64]],
+        "bounty_flush": 17
+    })
+    .to_string();
+
+    // 1. SQLite `domain_rows` one-way load fallback populates typed fields & strips promoted keys.
+    let mut conn = Connection::open_in_memory().unwrap();
+    apply_migrations(&conn).unwrap();
+    let encoded_scalar = serde_json::to_string(&legacy_ext_json).unwrap();
+    conn.execute(
+        "INSERT INTO domain_rows (domain, key, value) VALUES (?1, 'combat_crimewatch_state.extended_runtime_json', ?2)",
+        params![DOMAIN_CRIMEWATCH, encoded_scalar],
+    )
+    .unwrap();
+
+    let mut snap = WorldStateSnapshot::default();
+    assert!(
+        load_corp_crimewatch_domain_rows(&conn, &mut snap, &mut LoadContext::new(false)).unwrap(),
+        "loading legacy promoted G3s-2a keys from extended_runtime_json should report had_legacy=true"
+    );
+    assert_eq!(
+        snap.combat_crimewatch_state.container_lifetimes.get(&900_001),
+        Some(&PersistedContainerLifetimeEntry {
+            item_id: 900_001,
+            solar_system_id: 30_000_142,
+            type_id: 23,
+            owner_id: 90_000_001,
+            created_unix: 1_700_010_000,
+            lifetime_secs: 3_600,
+            is_abandoned: false,
+        })
+    );
+    assert!(snap
+        .combat_crimewatch_state
+        .authorized_shipping_storage
+        .contains(&(900_002, 90_000_002)));
+    assert!(snap
+        .combat_crimewatch_state
+        .authorized_shipping_storage
+        .contains(&(900_003, 90_000_003)));
+    let rem_ext: serde_json::Value =
+        serde_json::from_str(&snap.combat_crimewatch_state.extended_runtime_json).unwrap();
+    assert_eq!(rem_ext.get("bounty_flush"), Some(&serde_json::json!(17)));
+    assert!(rem_ext.get("container_lifetimes").is_none());
+    assert!(rem_ext.get("authorized_shipping_storage").is_none());
+
+    // Saving writes canonical decomposed `domain_rows` and keeps promoted keys stripped.
+    {
+        let tx = conn.transaction().unwrap();
+        assert!(sync_corp_crimewatch_domain_rows(&tx, &snap).unwrap());
+        tx.commit().unwrap();
+    }
+    let stored_lifetime_raw: String = conn
+        .query_row(
+            "SELECT value FROM domain_rows WHERE domain = ?1 AND key = 'combat_crimewatch_state.container_lifetimes/900001'",
+            params![DOMAIN_CRIMEWATCH],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<PersistedContainerLifetimeEntry>(&stored_lifetime_raw).unwrap(),
+        PersistedContainerLifetimeEntry {
+            item_id: 900_001,
+            solar_system_id: 30_000_142,
+            type_id: 23,
+            owner_id: 90_000_001,
+            created_unix: 1_700_010_000,
+            lifetime_secs: 3_600,
+            is_abandoned: false,
+        }
+    );
+    let stored_storage_raw: String = conn
+        .query_row(
+            "SELECT value FROM domain_rows WHERE domain = ?1 AND key = 'combat_crimewatch_state.authorized_shipping_storage/900002|90000002'",
+            params![DOMAIN_CRIMEWATCH],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_storage_raw, "true");
+    let stored_ext_raw: String = conn
+        .query_row(
+            "SELECT value FROM domain_rows WHERE domain = ?1 AND key = 'combat_crimewatch_state.extended_runtime_json'",
+            params![DOMAIN_CRIMEWATCH],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let stored_ext_str: String = serde_json::from_str(&stored_ext_raw).unwrap();
+    assert!(!stored_ext_str.contains("container_lifetimes"));
+    assert!(!stored_ext_str.contains("authorized_shipping_storage"));
+
+    let mut clean_reload = WorldStateSnapshot::default();
+    assert!(
+        !load_corp_crimewatch_domain_rows(&conn, &mut clean_reload, &mut LoadContext::new(false))
+            .unwrap()
+    );
+    assert_eq!(clean_reload.combat_crimewatch_state, snap.combat_crimewatch_state);
+
+    // 2. Non-empty typed fields take precedence over stale `extended_runtime_json` while stripping legacy keys.
+    let mut prec_state = PersistedCombatCrimewatchState::default();
+    prec_state.container_lifetimes.insert(
+        900_999,
+        PersistedContainerLifetimeEntry {
+            item_id: 900_999,
+            solar_system_id: 30_000_144,
+            type_id: 26_470,
+            owner_id: 90_000_999,
+            created_unix: 1_800_000_000,
+            lifetime_secs: 7_200,
+            is_abandoned: true,
+        },
+    );
+    prec_state
+        .authorized_shipping_storage
+        .insert((900_998, 90_000_998));
+    prec_state.extended_runtime_json = legacy_ext_json;
+    assert!(hydrate_legacy_combat_extended_fields(&mut prec_state));
+    assert!(prec_state.container_lifetimes.contains_key(&900_999));
+    assert!(!prec_state.container_lifetimes.contains_key(&900_001));
+    assert!(prec_state
+        .authorized_shipping_storage
+        .contains(&(900_998, 90_000_998)));
+    assert!(!prec_state
+        .authorized_shipping_storage
+        .contains(&(900_002, 90_000_002)));
+    assert!(!prec_state.extended_runtime_json.contains("container_lifetimes"));
+    assert!(!prec_state
+        .extended_runtime_json
+        .contains("authorized_shipping_storage"));
+
+    // 3. Old JSON snapshot fallback (`migrate_legacy_service_state`) + empty clear + SQLite reopen.
+    let only_promoted_json = serde_json::json!({
+        "container_lifetimes": {
+            "900010": {
+                "item_id": 900_010i64,
+                "solar_system_id": 30_000_145u32,
+                "type_id": 23u32,
+                "owner_id": 90_000_010i64,
+                "created_unix": 1_700_020_000u64,
+                "lifetime_secs": 3_600u64,
+                "is_abandoned": true
+            }
+        },
+        "authorized_shipping_storage": [[900_011i64, 90_000_011i64]]
+    })
+    .to_string();
+    let mut json_snap = WorldStateSnapshot::default();
+    json_snap.combat_crimewatch_state.extended_runtime_json = only_promoted_json.clone();
+    json_snap.migrate_legacy_service_state();
+    assert!(json_snap
+        .combat_crimewatch_state
+        .container_lifetimes
+        .contains_key(&900_010));
+    assert!(json_snap
+        .combat_crimewatch_state
+        .authorized_shipping_storage
+        .contains(&(900_011, 90_000_011)));
+    assert!(json_snap
+        .combat_crimewatch_state
+        .extended_runtime_json
+        .is_empty());
+
+    let db_path = temp_corp_crimewatch_db_path("legacy_g3s2a_ext_runtime_migration_reopen");
+    let _ = std::fs::remove_file(&db_path);
+    {
+        let raw_conn = Connection::open(&db_path).unwrap();
+        apply_migrations(&raw_conn).unwrap();
+        let raw_scalar = serde_json::to_string(&only_promoted_json).unwrap();
+        raw_conn
+            .execute(
+                "INSERT INTO domain_rows (domain, key, value) VALUES (?1, 'combat_crimewatch_state.extended_runtime_json', ?2)",
+                params![DOMAIN_CRIMEWATCH, raw_scalar],
+            )
+            .unwrap();
+    }
+    {
+        let repo = WorldRepository::open_sqlite(&db_path).expect("open_sqlite migrate G3s-2a");
+        repo.with_snapshot(|s| {
+            assert!(s
+                .combat_crimewatch_state
+                .container_lifetimes
+                .contains_key(&900_010));
+            assert!(s
+                .combat_crimewatch_state
+                .authorized_shipping_storage
+                .contains(&(900_011, 90_000_011)));
+            assert!(s.combat_crimewatch_state.extended_runtime_json.is_empty());
+        });
+    }
+    let reopened = WorldRepository::open_sqlite(&db_path).expect("reopen clean G3s-2a");
+    reopened.with_snapshot(|s| {
+        assert!(s
+            .combat_crimewatch_state
+            .container_lifetimes
+            .contains_key(&900_010));
+        assert!(s
+            .combat_crimewatch_state
+            .authorized_shipping_storage
+            .contains(&(900_011, 90_000_011)));
         assert!(s.combat_crimewatch_state.extended_runtime_json.is_empty());
     });
     drop(reopened);

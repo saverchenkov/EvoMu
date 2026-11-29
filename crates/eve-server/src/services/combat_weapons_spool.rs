@@ -822,9 +822,12 @@ pub async fn handle_ship_or_npc_destruction(
     }
 
     let valid_assists: Vec<crate::services::combat_crimewatch::AssistLogEntry> =
-        with_mut_combat_runtime_tx_locks(&ctx.db, &*ctx.combat_ephemeral, |snap, rt| {
+        ctx.db.with_mut_snapshot(|snap| {
             if is_non_ship_structure_or_deployable {
-                rt.container_lifetimes.remove(&target_ball_id);
+                snap.combat_crimewatch_state
+                    .as_inner_mut()
+                    .container_lifetimes
+                    .remove(&target_ball_id);
                 snap.combat_crimewatch_state
                     .record_destroyed_item_id(target_ball_id);
             }

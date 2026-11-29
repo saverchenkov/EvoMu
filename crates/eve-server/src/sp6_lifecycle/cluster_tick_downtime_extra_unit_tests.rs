@@ -4,9 +4,7 @@
 
 use crate::combat::npc_ai::npc_test_helpers::{has_npc_entity, seed_npc_entity};
 use crate::router::ServerContext;
-use crate::services::combat_crimewatch::{
-    with_combat_runtime, with_mut_combat_runtime, ContainerLifetimeEntry, ExtendedNpcEntity,
-};
+use crate::services::combat_crimewatch::{ContainerLifetimeEntry, ExtendedNpcEntity};
 use crate::services::mission_fixture::{self, MissionFixture};
 use crate::sp6_lifecycle::cluster_tick_downtime::{
     cleanup_npc_wrecks_and_reset_missions_on_downtime,
@@ -173,19 +171,22 @@ async fn downtime_purges_npc_wreck_children_container_lifetimes_and_preserves_pl
         );
     });
 
-    with_mut_combat_runtime(&ctx, |rt| {
-        rt.container_lifetimes.insert(
-            npc_wreck_id,
-            ContainerLifetimeEntry {
-                item_id: npc_wreck_id,
-                solar_system_id: sys_id,
-                type_id: 26557,
-                owner_id: 1_000_125,
-                created_unix: 1_000,
-                lifetime_secs: 7_200,
-                is_abandoned: false,
-            },
-        );
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .as_inner_mut()
+            .container_lifetimes
+            .insert(
+                npc_wreck_id,
+                ContainerLifetimeEntry {
+                    item_id: npc_wreck_id,
+                    solar_system_id: sys_id,
+                    type_id: 26557,
+                    owner_id: 1_000_125,
+                    created_unix: 1_000,
+                    lifetime_secs: 7_200,
+                    is_abandoned: false,
+                },
+            );
     });
     seed_npc_entity(
         &ctx,
@@ -230,12 +231,13 @@ async fn downtime_purges_npc_wreck_children_container_lifetimes_and_preserves_pl
     assert!(sys_handle.get_ball_position_sync(old_mission_npc_bid).is_none());
     assert!(sys_handle.get_ball_position_sync(player_wreck_id).is_some());
 
-    with_combat_runtime(&ctx, |rt| {
-        assert!(!rt.container_lifetimes.contains_key(&npc_wreck_id));
-    });
     assert!(!has_npc_entity(&ctx, old_mission_npc_bid));
 
     ctx.db.with_snapshot(|snap| {
+        assert!(!snap
+            .combat_crimewatch_state
+            .container_lifetimes
+            .contains_key(&npc_wreck_id));
         assert!(!snap.items.contains_key(&npc_wreck_id));
         assert!(!snap.items.contains_key(&npc_wreck_loot_id));
         assert!(snap.items.contains_key(&player_wreck_id));
