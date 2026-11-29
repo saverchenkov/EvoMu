@@ -344,8 +344,30 @@ pub fn emit_escalation_created_or_advanced(
     }
 }
 
+/// Sole V24 dungeon backed by `progression.common.objectives.FAKE_FSD_OBJECTIVES` (`DREADNOUGHT_DUNGEON_ID`).
+pub const V24_PROGRESSION_DUNGEON_ID: i64 = 8603;
+/// Valid V24 FSD objective IDs in `progression.common.objectives.FAKE_FSD_OBJECTIVES`.
+pub const V24_PROGRESSION_OBJECTIVE_IDS: &[i64] = &[3, 4, 5, 6, 9, 10, 11, 12, 100];
+
+/// Resolves the V24 `FAKE_FSD_OBJECTIVES` objective ID for `(dungeon_id, room_id)`, returning `None`
+/// for non-progression dungeons so synthetic `room_id * 10 + current_wave` is never emitted (`#933`).
+pub fn v24_progression_objective_id_for_room(dungeon_id: i64, room_id: i64) -> Option<i64> {
+    if dungeon_id != V24_PROGRESSION_DUNGEON_ID {
+        return None;
+    }
+    Some(match room_id {
+        27_151 => 100, // PICK_A_SIDE_OBJECTIVE (LOBBY_ROOM)
+        27_152 => 3,   // DESTROY_EMPIRE_OBJECTIVE (EMPIRE_ROOM)
+        27_153 => 10,  // DESTROY_TRIGLAVIAN_OBJECTIVE (TRIGLAVIAN_ROOM)
+        r if r.rem_euclid(100) <= 1 => 100,
+        r if r.rem_euclid(100) == 2 => 3,
+        _ => 10,
+    })
+}
+
 /// Emits dungeon room/wave progression notifications (`OnEnteringDungeonRoom`, `OnDungeonValues`,
-/// `OnEscalatingPathDungeonEntered` or `OnDistributionDungeonEntered`, and `OnDungeonCompleted`).
+/// `OnProgressionRoomJoined` for [`V24_PROGRESSION_DUNGEON_ID`], `OnEscalatingPathDungeonEntered`
+/// or `OnDistributionDungeonEntered`, and `OnDungeonCompleted`).
 #[allow(clippy::too_many_arguments)]
 pub fn emit_dungeon_progression_notifications(
     ctx: &ServerContext,
@@ -397,17 +419,18 @@ pub fn emit_dungeon_progression_notifications(
             values: values_dict,
         },
     );
-    let room_objective_id = room_id * 10 + i64::from(current_wave.max(1));
-    ctx.emit_typed(
-        NotificationTarget::Character(char_id),
-        OnProgressionRoomJoined {
-            progression_name_id: dungeon_id,
-            objective_id: room_objective_id,
-            task_widget_states: PyRep::List(Vec::new()),
-            objective_history: Vec::new(),
-            room_id,
-        },
-    );
+    if let Some(room_objective_id) = v24_progression_objective_id_for_room(dungeon_id, room_id) {
+        ctx.emit_typed(
+            NotificationTarget::Character(char_id),
+            OnProgressionRoomJoined {
+                progression_name_id: dungeon_id,
+                objective_id: room_objective_id,
+                task_widget_states: PyRep::List(Vec::new()),
+                objective_history: Vec::new(),
+                room_id,
+            },
+        );
+    }
 
     let row = build_util_row(
         &[

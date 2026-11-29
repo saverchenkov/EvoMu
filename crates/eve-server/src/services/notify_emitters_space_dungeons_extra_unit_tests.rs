@@ -125,7 +125,9 @@ fn ess_bank_links_escalation_fleet_filter_and_dungeon_exit_distance_boundary() {
         .iter()
         .any(|n| n.event == "OnFleetEscalatingPathMessage"));
 
-    // 3. Dungeon progression categories: "DED" and "CombatSignature" -> OnEscalatingPathDungeonEntered; current_wave == 0 -> max(1)
+    // 3. Non-progression dungeons ("DED" and "CombatSignature", dungeon_id = 700) emit
+    //    OnEscalatingPathDungeonEntered without synthetic OnProgressionRoomJoined;
+    //    V24 progression dungeon 8603 emits OnProgressionRoomJoined with exact FSD objective IDs.
     for cat in ["DED", "CombatSignature"] {
         emit_dungeon_progression_notifications(
             &ctx,
@@ -145,9 +147,36 @@ fn ess_bank_links_escalation_fleet_filter_and_dungeon_exit_distance_boundary() {
         let d = ctx.drain_notifications_for_char(char1);
         assert!(d.iter().any(|n| n.event == "OnEscalatingPathDungeonEntered"));
         assert!(!d.iter().any(|n| n.event == "OnDungeonCompleted"));
-        let joined = d.iter().find(|n| n.event == "OnProgressionRoomJoined").unwrap();
-        // room_objective_id = room_id (3) * 10 + current_wave.max(1) (1) = 31
-        assert_eq!(joined.args[1], PyRep::Integer(31));
+        assert!(
+            !d.iter().any(|n| n.event == "OnProgressionRoomJoined"),
+            "non-progression dungeon 700 must not emit synthetic OnProgressionRoomJoined"
+        );
+    }
+    for (room_id, expected_obj_id) in [(27_151_i64, 100_i64), (27_152, 3), (27_153, 10)] {
+        emit_dungeon_progression_notifications(
+            &ctx,
+            char1,
+            sys_id,
+            "Deadspace",
+            "Observatory Flashpoint",
+            V24_PROGRESSION_DUNGEON_ID,
+            801,
+            room_id,
+            [1.0, 2.0, 3.0],
+            1,
+            3,
+            false,
+            999_999,
+        );
+        let d = ctx.drain_notifications_for_char(char1);
+        let joined = d
+            .iter()
+            .find(|n| n.event == "OnProgressionRoomJoined")
+            .expect("dungeon 8603 must emit OnProgressionRoomJoined");
+        assert_eq!(joined.args[0], PyRep::Integer(V24_PROGRESSION_DUNGEON_ID));
+        assert_eq!(joined.args[1], PyRep::Integer(expected_obj_id));
+        assert!(V24_PROGRESSION_OBJECTIVE_IDS.contains(&expected_obj_id));
+        assert_eq!(joined.args[4], PyRep::Integer(room_id));
     }
 
     // 4. Exiting dungeon distance boundary: spawn site at [175_000, 25_000, -40_000]

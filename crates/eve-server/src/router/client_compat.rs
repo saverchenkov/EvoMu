@@ -263,14 +263,6 @@ pub fn should_suppress_macho_notification(event: &str, args: &[PyRep]) -> bool {
     {
         return true;
     }
-    if event == "OnProgressionRoomJoined"
-        && args
-            .get(1)
-            .and_then(PyRep::as_i64)
-            .is_some_and(|id| id >= 1_000_000)
-    {
-        return true;
-    }
     false
 }
 
@@ -334,7 +326,6 @@ pub fn normalize_macho_notification_with_sde(
                 args
             }
         }
-        "OnSpecialFX" => normalize_on_special_fx(args),
         "OnGodmaShipEffect" => normalize_on_godma_ship_effect(args, sde),
         _ => args,
     }
@@ -473,42 +464,6 @@ fn ensure_real_duration_pyrep(rep: &mut PyRep) {
         }
         _ => *rep = PyRep::Real(0.0),
     }
-}
-
-/// Normalizes `OnSpecialFX` MachoNet broadcast notifications to the V24.01 14-positional-arg
-/// signature (`shipID, moduleID, moduleTypeID, targetID, otherTypeID, guid, isOffensive,
-/// start, active, duration, repeat, startTime, timeFromStart, graphicInfo`).
-fn normalize_on_special_fx(mut args: Vec<PyRep>) -> Vec<PyRep> {
-    if args.len() == 1 {
-        match args.into_iter().next().unwrap() {
-            PyRep::List(mut items) if items.len() == 1 => match items.remove(0) {
-                PyRep::Tuple(inner) | PyRep::List(inner) => args = inner,
-                other => args = vec![other],
-            },
-            PyRep::Tuple(inner) => args = inner,
-            other => args = vec![other],
-        }
-    }
-    if args.is_empty() {
-        return Vec::new();
-    }
-    let (secs, nanos) = eve_db::clock::host_wall_unix_secs_and_nanos();
-    let fallback_ft = (secs as i64 + 11_644_473_600) * 10_000_000 + (nanos as i64 / 100);
-    while args.len() < 14 {
-        match args.len() {
-            5 => args.push(PyRep::String("effects.Laser".into())),
-            6 => args.push(PyRep::Bool(false)),
-            7 | 8 => args.push(PyRep::Integer(1)),
-            9 => args.push(PyRep::Real(-1.0)),
-            10 => args.push(PyRep::Integer(0)),
-            11 => args.push(PyRep::Integer(fallback_ft)),
-            12 => args.push(PyRep::Real(0.0)),
-            _ => args.push(PyRep::None),
-        }
-    }
-    args.truncate(14);
-    ensure_filetime_pyrep(&mut args[11], fallback_ft);
-    args
 }
 
 fn normalize_on_godma_ship_effect(

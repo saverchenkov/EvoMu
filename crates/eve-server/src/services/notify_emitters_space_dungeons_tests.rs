@@ -82,10 +82,10 @@ fn damage_tuple_fw_jammer_ess_anomalies_and_dungeon_progression() {
         char_id,
         sys_id,
         "Expedition",
-        "DedSite",
-        10_001,
+        "Observatory Flashpoint",
+        V24_PROGRESSION_DUNGEON_ID,
         inst_id,
-        1,
+        27_151,
         [0.0, 0.0, 0.0],
         1,
         3,
@@ -127,6 +127,14 @@ fn damage_tuple_fw_jammer_ess_anomalies_and_dungeon_progression() {
     assert!(events.contains("OnEnteringDungeonRoom"));
     assert!(events.contains("OnDungeonValues"));
     assert!(events.contains("OnProgressionRoomJoined"));
+    let joined: Vec<_> = drained
+        .iter()
+        .filter(|n| n.event == "OnProgressionRoomJoined")
+        .collect();
+    assert_eq!(joined.len(), 1);
+    assert_eq!(joined[0].args[0], PyRep::Integer(V24_PROGRESSION_DUNGEON_ID));
+    assert_eq!(joined[0].args[1], PyRep::Integer(100));
+    assert_eq!(joined[0].args[4], PyRep::Integer(27_151));
     assert!(events.contains("OnEscalatingPathDungeonEntered"));
     assert!(events.contains("OnDistributionDungeonEntered"));
     assert!(events.contains("OnDungeonCompleted"));

@@ -229,7 +229,7 @@ async fn test_b36_progression_notifications() {
         &ctx,
         P1,
         NULLSEC_SYSTEM,
-        2001,
+        8603,
         "Deadspace",
         base_pos,
         true,
@@ -299,6 +299,12 @@ async fn test_b36_progression_notifications() {
     let joined_ev = events(&ctx, P1, "OnProgressionRoomJoined");
     assert_eq!(joined_ev.len(), 1, "Entering dungeon pocket must emit OnProgressionRoomJoined");
     assert_eq!(joined_ev[0].len(), 5);
+    assert_eq!(joined_ev[0][0], PyRep::Integer(8603));
+    assert_eq!(joined_ev[0][1], PyRep::Integer(100));
+    assert!(
+        eve_server::services::notify_emitters_space_dungeons::V24_PROGRESSION_OBJECTIVE_IDS
+            .contains(&100)
+    );
     assert_eq!(joined_ev[0][4], PyRep::Integer(room1_id));
     assert!(events(&ctx, P1, "OnProgressionTaskCompleted").is_empty());
     assert!(events(&ctx, P1, "OnProgressionAdvanced").is_empty());
@@ -426,7 +432,16 @@ async fn test_b36_progression_notifications() {
         .await
         .expect("Activate unlocked Room 1 acceleration gate into Room 2");
     let room2_id = enter_r2.dict_get("roomID").and_then(|v| v.as_i64()).unwrap();
-    assert_eq!(events(&ctx, P1, "OnProgressionRoomJoined").len(), 1);
+    let joined_r2 = events(&ctx, P1, "OnProgressionRoomJoined");
+    assert_eq!(joined_r2.len(), 1);
+    assert_eq!(joined_r2[0].len(), 5);
+    assert_eq!(joined_r2[0][0], PyRep::Integer(8603));
+    assert_eq!(joined_r2[0][1], PyRep::Integer(3));
+    assert!(
+        eve_server::services::notify_emitters_space_dungeons::V24_PROGRESSION_OBJECTIVE_IDS
+            .contains(&3)
+    );
+    assert_eq!(joined_r2[0][4], PyRep::Integer(room2_id));
     assert_eq!(
         events(&ctx, P1, "OnProgressionAdvanced"),
         vec![vec![PyRep::Integer(room2_id * 10 + 1), PyRep::Integer(expected_task2)]]
