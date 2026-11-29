@@ -5811,7 +5811,7 @@ async fn track_2c2_bf_regressions_midhack_i2_loot_grace_and_runtime_normalizatio
             ("isAsteroid", PyRep::Bool(false)),
             ("oreInitialQuantity", PyRep::Integer(600)),
         ])]),
-    )])];
+    )])]);
     let (parsed_rooms, _) = parse_rooms_and_objectives_from_pyrep(&ctx, sys_id, 9_504, "Norm", r_pos, false, Some(&rpc_rooms));
     let norm_obj = &parsed_rooms[0].objects[0];
     assert!(norm_obj.is_asteroid && !norm_obj.is_container && !norm_obj.is_hackable && norm_obj.ore_initial_quantity == 600);
