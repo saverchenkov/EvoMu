@@ -1002,10 +1002,10 @@ fn spawn_sde_deadspace_dungeon_in_activation(
 
         let obj_len = inst.rooms[0].objects.len();
         for oi in 0..obj_len {
-            let (skip_obj, needs_cont, bid, tid, pos, radius, destructible, loot_items) = {
+            let (skip_obj, needs_cont, locked, bid, tid, pos, radius, destructible, loot_items) = {
                 let obj = &mut inst.rooms[0].objects[oi];
                 if obj.destroyed || (obj.spawn_on_trigger && !obj.spawned) {
-                    (true, false, obj.ball_id, 0, [0.0; 3], 0.0, false, Vec::new())
+                    (true, false, false, obj.ball_id, 0, [0.0; 3], 0.0, false, Vec::new())
                 } else {
                     if obj.ball_id <= 0 {
                         obj.ball_id = snap.alloc_entity_id();
@@ -1014,15 +1014,17 @@ fn spawn_sde_deadspace_dungeon_in_activation(
                     if newly_spawned {
                         obj.spawned = true;
                     }
+                    let is_cont = obj.is_container || obj.is_hackable;
                     (
                         false,
-                        newly_spawned && obj.is_container,
+                        newly_spawned && is_cont,
+                        obj.is_hackable && !obj.hacked,
                         obj.ball_id,
                         obj.type_id,
                         obj.position,
                         obj.radius,
                         obj.destructible,
-                        if newly_spawned && obj.is_container {
+                        if newly_spawned && is_cont {
                             obj.loot_items.clone()
                         } else {
                             Vec::new()
@@ -1042,6 +1044,7 @@ fn spawn_sde_deadspace_dungeon_in_activation(
                     pos,
                     &loot_items,
                     owner_char_id,
+                    locked,
                 );
             }
             if !was_room_spawned || needs_cont {
