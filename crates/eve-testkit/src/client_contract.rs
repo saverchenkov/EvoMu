@@ -1927,6 +1927,178 @@ pub fn validate_notification_contract(
     validate_notification_contract_with_metrics(lookup, notify_map, event, nargs).0
 }
 
+/// Validates `BookmarkSvc.OnSharedBookmarksFolderUpdated(updates)` (`bookmarkSvc.pyj:222`) per
+/// `bookmarkConst` `updateType` branch so mutually exclusive `if/elif` branch expectations
+/// (`unpack:2` vs `unpack:3` vs `List[BookmarkKeyVal]` vs `SubfolderKeyVal` vs `Integer`) are
+/// enforced against the emitted `updateType` instead of unioned across all branches.
+fn validate_shared_bookmarks_folder_updated_contract(
+    lookup: Option<&SemanticLookupContext<'_>>,
+    updates_arg: &PyRep,
+) -> (Vec<String>, bool) {
+    let mut violations = Vec::new();
+    let mut had_unexercised = false;
+    let entries = match unwrap_envelope(updates_arg, false) {
+        PyRep::List(items) | PyRep::Tuple(items) => items,
+        other => {
+            violations.push(format!(
+                "notify:OnSharedBookmarksFolderUpdated[arg0]: path `$` expected iterable (`iter`), got non-iterable {other:?}"
+            ));
+            return (violations, false);
+        }
+    };
+    if entries.is_empty() {
+        return (violations, true);
+    }
+
+    let mut bm_list_shape = serde_json::Map::new();
+    bm_list_shape.insert("$".to_string(), serde_json::json!(["iter"]));
+    bm_list_shape.insert(
+        "[]".to_string(),
+        serde_json::json!(["attr:bookmarkID", "attr:locationID"]),
+    );
+
+    for (idx, entry) in entries.iter().enumerate() {
+        let parts = match unwrap_envelope(entry, false) {
+            PyRep::Tuple(p) | PyRep::List(p) => p,
+            other => {
+                violations.push(format!(
+                    "notify:OnSharedBookmarksFolderUpdated[arg0][{idx}]: expected 3-tuple (target, updateType, updateArgs), got {other:?}"
+                ));
+                continue;
+            }
+        };
+        if parts.len() != 3 {
+            violations.push(format!(
+                "notify:OnSharedBookmarksFolderUpdated[arg0][{idx}]: expected 3-tuple (target, updateType, updateArgs), got len {}",
+                parts.len()
+            ));
+            continue;
+        }
+        match unwrap_envelope(&parts[0], false) {
+            PyRep::Tuple(t) | PyRep::List(t)
+                if !t.is_empty() && matches!(t[0], PyRep::Integer(_)) => {}
+            other => {
+                violations.push(format!(
+                    "notify:OnSharedBookmarksFolderUpdated[arg0][{idx}][0]: expected (folderID,) tuple, got {other:?}"
+                ));
+            }
+        }
+        let PyRep::String(update_type) = unwrap_envelope(&parts[1], false) else {
+            violations.push(format!(
+                "notify:OnSharedBookmarksFolderUpdated[arg0][{idx}][1]: expected string updateType, got {:?}",
+                parts[1]
+            ));
+            continue;
+        };
+        let update_args = unwrap_envelope(&parts[2], false);
+        match update_type.as_str() {
+            "bookmarksAdded" | "bookmarksUpdated" => {
+                let outcome = validate_reply_shape_with_metrics(
+                    lookup,
+                    &format!("notify:OnSharedBookmarksFolderUpdated[arg0][{idx}][2]"),
+                    &update_args,
+                    &bm_list_shape,
+                );
+                violations.extend(outcome.violations);
+                had_unexercised |= outcome.had_unexercised_collection_elements;
+            }
+            "bookmarksMoved" => match &update_args {
+                PyRep::Tuple(mv) | PyRep::List(mv) if mv.len() == 3 => {
+                    let outcome = validate_reply_shape_with_metrics(
+                        lookup,
+                        &format!("notify:OnSharedBookmarksFolderUpdated[arg0][{idx}][2][0]"),
+                        &mv[0],
+                        &bm_list_shape,
+                    );
+                    violations.extend(outcome.violations);
+                    had_unexercised |= outcome.had_unexercised_collection_elements;
+                    if !matches!(mv[1], PyRep::Integer(_)) || !matches!(mv[2], PyRep::Integer(_)) {
+                        violations.push(format!(
+                            "notify:OnSharedBookmarksFolderUpdated[arg0][{idx}][2]: bookmarksMoved expects (bookmarks, oldFolderID, newFolderID), got {mv:?}"
+                        ));
+                    }
+                }
+                other => violations.push(format!(
+                    "notify:OnSharedBookmarksFolderUpdated[arg0][{idx}][2]: bookmarksMoved expects 3-tuple (bookmarks, oldFolderID, newFolderID), got {other:?}"
+                )),
+            },
+            "bookmarksRemoved" => match &update_args {
+                PyRep::List(ids) | PyRep::Tuple(ids) => {
+                    if ids.is_empty() {
+                        had_unexercised = true;
+                    }
+                    for (j, id) in ids.iter().enumerate() {
+                        if !matches!(id, PyRep::Integer(_)) {
+                            violations.push(format!(
+                                "notify:OnSharedBookmarksFolderUpdated[arg0][{idx}][2][{j}]: bookmarksRemoved expects integer bookmarkID, got {id:?}"
+                            ));
+                        }
+                    }
+                }
+                other => violations.push(format!(
+                    "notify:OnSharedBookmarksFolderUpdated[arg0][{idx}][2]: bookmarksRemoved expects list of integer bookmarkIDs, got {other:?}"
+                )),
+            },
+            "folderUpdated" => match &update_args {
+                PyRep::Tuple(fu) | PyRep::List(fu)
+                    if fu.len() == 2
+                        && matches!(fu[0], PyRep::String(_))
+                        && matches!(fu[1], PyRep::String(_)) => {}
+                other => violations.push(format!(
+                    "notify:OnSharedBookmarksFolderUpdated[arg0][{idx}][2]: folderUpdated expects 2-tuple (name, description), got {other:?}"
+                )),
+            },
+            "subfolderAdded" => {
+                if matches!(&update_args, PyRep::Dict(_)) {
+                    violations.push(format!(
+                        "notify:OnSharedBookmarksFolderUpdated[arg0][{idx}][2]: subfolderAdded requires KeyVal, got Dict"
+                    ));
+                } else {
+                    for (attr, expect_int) in [
+                        ("subfolderID", true),
+                        ("folderID", true),
+                        ("subfolderName", false),
+                    ] {
+                        let ok = get_attr(&update_args, attr).is_some_and(|v| {
+                            if expect_int {
+                                matches!(v, PyRep::Integer(_))
+                            } else {
+                                matches!(v, PyRep::String(_))
+                            }
+                        });
+                        if !ok {
+                            violations.push(format!(
+                                "notify:OnSharedBookmarksFolderUpdated[arg0][{idx}][2]: subfolderAdded missing/invalid `{attr}` in {update_args:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+            "subfolderUpdated" => match &update_args {
+                PyRep::Tuple(su) | PyRep::List(su)
+                    if su.len() == 2
+                        && matches!(su[0], PyRep::Integer(_))
+                        && matches!(su[1], PyRep::String(_)) => {}
+                other => violations.push(format!(
+                    "notify:OnSharedBookmarksFolderUpdated[arg0][{idx}][2]: subfolderUpdated expects 2-tuple (subfolderID, subfolderName), got {other:?}"
+                )),
+            },
+            "subfolderRemoved" => {
+                if !matches!(&update_args, PyRep::Integer(_)) {
+                    violations.push(format!(
+                        "notify:OnSharedBookmarksFolderUpdated[arg0][{idx}][2]: subfolderRemoved expects integer subfolderID, got {update_args:?}"
+                    ));
+                }
+            }
+            other => violations.push(format!(
+                "notify:OnSharedBookmarksFolderUpdated[arg0][{idx}][1]: unknown updateType {other:?} (expected V24 bookmarkConst constant)"
+            )),
+        }
+    }
+
+    (violations, had_unexercised)
+}
+
 /// Validates an emitted notification `(event, args)` against `notify_map[event]` and returns
 /// `(violations, had_unexercised_collection_elements)` so callers can assert non-vacuous coverage.
 pub fn validate_notification_contract_with_metrics(
@@ -1979,6 +2151,10 @@ pub fn validate_notification_contract_with_metrics(
             nargs.len()
         ));
         return (violations, false);
+    }
+
+    if event == "OnSharedBookmarksFolderUpdated" {
+        return validate_shared_bookmarks_folder_updated_contract(lookup, &nargs[0]);
     }
 
     if let Some(reads) = nspec["reads"].as_array() {
@@ -3125,5 +3301,143 @@ mod tests {
             scalar_violations.iter().any(|v| v.contains(".invItem")),
             "expected .invItem violation for scalar itemID with invItem=None: {scalar_violations:?}"
         );
+    }
+
+    #[test]
+    fn on_shared_bookmarks_folder_updated_validates_all_v24_bookmark_const_branches_strictly() {
+        let contracts = ClientContractRatchet::load_default_cached();
+        let notify_map = contracts.expectations["notify"]
+            .as_object()
+            .expect("notify map");
+        let bm_kv = |bm_id: i64| {
+            PyRep::keyval([
+                ("bookmarkID", PyRep::Integer(bm_id)),
+                ("folderID", PyRep::Integer(5001)),
+                ("locationID", PyRep::Integer(30_000_142)),
+                ("typeID", PyRep::Integer(5)),
+                ("memo", PyRep::String("spot".into())),
+                ("itemID", PyRep::None),
+                ("expiry", PyRep::None),
+                ("subfolderID", PyRep::None),
+            ])
+        };
+        let sf_kv = PyRep::keyval([
+            ("subfolderID", PyRep::Integer(6001)),
+            ("folderID", PyRep::Integer(5001)),
+            ("subfolderName", PyRep::String("Ops".into())),
+        ]);
+
+        let valid_updates = vec![
+            PyRep::Tuple(vec![
+                PyRep::Tuple(vec![PyRep::Integer(5001)]),
+                PyRep::String("folderUpdated".into()),
+                PyRep::Tuple(vec![PyRep::String("Shared".into()), PyRep::String("Desc".into())]),
+            ]),
+            PyRep::Tuple(vec![
+                PyRep::Tuple(vec![PyRep::Integer(5001)]),
+                PyRep::String("bookmarksAdded".into()),
+                PyRep::List(vec![bm_kv(7001)]),
+            ]),
+            PyRep::Tuple(vec![
+                PyRep::Tuple(vec![PyRep::Integer(5001)]),
+                PyRep::String("bookmarksUpdated".into()),
+                PyRep::List(vec![bm_kv(7001)]),
+            ]),
+            PyRep::Tuple(vec![
+                PyRep::Tuple(vec![PyRep::Integer(5001)]),
+                PyRep::String("bookmarksMoved".into()),
+                PyRep::Tuple(vec![
+                    PyRep::List(vec![bm_kv(7001)]),
+                    PyRep::Integer(5001),
+                    PyRep::Integer(5002),
+                ]),
+            ]),
+            PyRep::Tuple(vec![
+                PyRep::Tuple(vec![PyRep::Integer(5001)]),
+                PyRep::String("bookmarksRemoved".into()),
+                PyRep::List(vec![PyRep::Integer(7001)]),
+            ]),
+            PyRep::Tuple(vec![
+                PyRep::Tuple(vec![PyRep::Integer(5001)]),
+                PyRep::String("subfolderAdded".into()),
+                sf_kv,
+            ]),
+            PyRep::Tuple(vec![
+                PyRep::Tuple(vec![PyRep::Integer(5001)]),
+                PyRep::String("subfolderUpdated".into()),
+                PyRep::Tuple(vec![PyRep::Integer(6001), PyRep::String("Ops2".into())]),
+            ]),
+            PyRep::Tuple(vec![
+                PyRep::Tuple(vec![PyRep::Integer(5001)]),
+                PyRep::String("subfolderRemoved".into()),
+                PyRep::Integer(6001),
+            ]),
+        ];
+        for upd in &valid_updates {
+            let args = vec![PyRep::List(vec![upd.clone()])];
+            let violations = validate_notification_contract(
+                None,
+                notify_map,
+                "OnSharedBookmarksFolderUpdated",
+                &args,
+            );
+            assert!(
+                violations.is_empty(),
+                "canonical V24 update {upd:?} must pass contract: {violations:?}"
+            );
+        }
+
+        let legacy_and_bad_updates = vec![
+            PyRep::Tuple(vec![
+                PyRep::Tuple(vec![PyRep::Integer(5001)]),
+                PyRep::String("FolderChanged".into()),
+                PyRep::Integer(90_000_001),
+            ]),
+            PyRep::Tuple(vec![
+                PyRep::Tuple(vec![PyRep::Integer(5001)]),
+                PyRep::String("BookmarksCreated".into()),
+                PyRep::List(vec![bm_kv(7001)]),
+            ]),
+            PyRep::Tuple(vec![
+                PyRep::Tuple(vec![PyRep::Integer(5001)]),
+                PyRep::String("bookmarksAdded".into()),
+                PyRep::List(vec![PyRep::Dict(vec![
+                    (PyRep::String("bookmarkID".into()), PyRep::Integer(7001)),
+                    (PyRep::String("locationID".into()), PyRep::Integer(30_000_142)),
+                ])]),
+            ]),
+            PyRep::Tuple(vec![
+                PyRep::Tuple(vec![PyRep::Integer(5001)]),
+                PyRep::String("subfolderAdded".into()),
+                PyRep::Dict(vec![
+                    (PyRep::String("subfolderID".into()), PyRep::Integer(6001)),
+                    (PyRep::String("folderID".into()), PyRep::Integer(5001)),
+                    (PyRep::String("subfolderName".into()), PyRep::String("Ops".into())),
+                ]),
+            ]),
+            PyRep::Tuple(vec![
+                PyRep::Tuple(vec![PyRep::Integer(5001)]),
+                PyRep::String("folderUpdated".into()),
+                PyRep::Integer(1),
+            ]),
+            PyRep::Tuple(vec![
+                PyRep::Tuple(vec![PyRep::Integer(5001)]),
+                PyRep::String("subfolderRemoved".into()),
+                PyRep::String("6001".into()),
+            ]),
+        ];
+        for bad in legacy_and_bad_updates {
+            let args = vec![PyRep::List(vec![bad.clone()])];
+            let violations = validate_notification_contract(
+                None,
+                notify_map,
+                "OnSharedBookmarksFolderUpdated",
+                &args,
+            );
+            assert!(
+                !violations.is_empty(),
+                "legacy or malformed OnSharedBookmarksFolderUpdated update {bad:?} must fail closed"
+            );
+        }
     }
 }

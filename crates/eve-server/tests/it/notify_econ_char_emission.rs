@@ -193,8 +193,8 @@ async fn test_ship_clone_vat_bookmarks_standings_agents_and_item_locking_notific
         events_from(&n_f_p2, "OnSharedBookmarksFolderUpdated"),
         vec![vec![PyRep::List(vec![PyRep::Tuple(vec![
             PyRep::Tuple(vec![PyRep::Integer(folder_id)]),
-            PyRep::String("FolderChanged".into()),
-            PyRep::Integer(corp_id),
+            PyRep::String("folderUpdated".into()),
+            PyRep::Tuple(vec![PyRep::String("Shared Ops".into()), PyRep::String(String::new())]),
         ])])]]
     );
     assert!(ctx.drain_notifications_for_char(p3).is_empty());
@@ -297,6 +297,444 @@ async fn test_ship_clone_vat_bookmarks_standings_agents_and_item_locking_notific
     let n_lock = ctx.drain_notifications_for_char(P1);
     assert_eq!(events_from(&n_lock, "OnLockedItemChange"), vec![vec![PyRep::Integer(lock_item_id), PyRep::Integer(corp_id), PyRep::Integer(container_id), PyRep::Bool(true)]]);
     assert!(ctx.drain_notifications_for_char(p3).is_empty());
+}
+
+#[tokio::test]
+async fn test_shared_bookmarks_folder_updated_v24_canonical_variants_and_contracts() {
+    use eve_server::router::notify_registry::all_registered_notifications;
+    use eve_server::router::notify_shape_check::check_notification_shape;
+    use eve_testkit::client_contract::{validate_notification_contract, ClientContractRatchet};
+    use std::collections::HashSet;
+
+    let ctx = ServerContext::new();
+    let mut s1 = select(&ctx, 7621, "demo", "demo-secret", P1).await;
+    let mut s2 = select(&ctx, 7622, "other", "other-secret", P2).await;
+    let uid3 = ctx.db.provision_player_account("bystander7i", "bystander7i-secret");
+    let p3 = ctx
+        .db
+        .create_character(uid3, "Bystander SevenI", 1, 1, 11, 17, &ctx.sde)
+        .expect("create p3")
+        .character_id;
+    let s3 = select(&ctx, 7623, "bystander7i", "bystander7i-secret", p3).await;
+    assert_eq!(s3.character_id, Some(p3));
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(c1) = snap.characters.get_mut(&P1) {
+            c1.balance = IskCents::from_f64_isk(500_000_000.0);
+        }
+    });
+
+    let corp_rep = call(
+        &ctx,
+        &mut s1,
+        "corpRegistry",
+        "AddCorporation",
+        &[PyRep::String("Track 7i Corp".into()), PyRep::String("T7IC".into())],
+    )
+    .await;
+    let corp_id = corp_rep
+        .dict_get("corporationID")
+        .and_then(|v| v.as_i64())
+        .expect("corp_id");
+    let app_rep = call(
+        &ctx,
+        &mut s2,
+        "corpRegistry",
+        "InsertApplication",
+        &[PyRep::Integer(corp_id), PyRep::String("Joining".into())],
+    )
+    .await;
+    let app_id = app_rep
+        .dict_get("applicationID")
+        .and_then(|v| v.as_i64())
+        .expect("app_id");
+    call(
+        &ctx,
+        &mut s1,
+        "corpRegistry",
+        "UpdateApplicationOffer",
+        &[PyRep::Integer(app_id)],
+    )
+    .await;
+
+    ctx.drain_notifications_for_char(P1);
+    ctx.drain_notifications_for_char(P2);
+    ctx.drain_notifications_for_char(p3);
+
+    let entry = all_registered_notifications()
+        .into_iter()
+        .find(|e| e.event == "OnSharedBookmarksFolderUpdated")
+        .expect("OnSharedBookmarksFolderUpdated registered");
+    let contracts = ClientContractRatchet::load_default_cached();
+    let notify_map = contracts.expectations["notify"]
+        .as_object()
+        .expect("notify map");
+    let mut seen_tags = HashSet::new();
+    let mut validate_and_collect = |notifs: &[PendingMachoNotification]| -> Vec<(String, PyRep)> {
+        let mut out = Vec::new();
+        for ev_args in events_from(notifs, "OnSharedBookmarksFolderUpdated") {
+            check_notification_shape(entry, &ev_args)
+                .unwrap_or_else(|e| panic!("shape check failed for {ev_args:?}: {e}"));
+            let violations = validate_notification_contract(
+                None,
+                notify_map,
+                "OnSharedBookmarksFolderUpdated",
+                &ev_args,
+            );
+            assert!(
+                violations.is_empty(),
+                "client contract failed for {ev_args:?}: {violations:?}"
+            );
+            let PyRep::List(entries) = &ev_args[0] else {
+                panic!("expected List arg0");
+            };
+            for item in entries {
+                let PyRep::Tuple(parts) = item else {
+                    panic!("expected 3-tuple entry");
+                };
+                let tag = parts[1].as_str().expect("string updateType").to_string();
+                seen_tags.insert(tag.clone());
+                out.push((tag, parts[2].clone()));
+            }
+        }
+        out
+    };
+
+    // 1. AddFolder -> folderUpdated
+    let folder_rep = call(
+        &ctx,
+        &mut s1,
+        "accessGroupBookmarkMgr",
+        "AddFolder",
+        &[PyRep::String("IT Shared".into()), PyRep::Bool(true)],
+    )
+    .await;
+    let folder_id = folder_rep
+        .dict_get("folderID")
+        .and_then(|v| v.as_i64())
+        .expect("folderID");
+    let add_ev = validate_and_collect(&ctx.drain_notifications_for_char(P2));
+    assert_eq!(
+        add_ev,
+        vec![(
+            "folderUpdated".into(),
+            PyRep::Tuple(vec![PyRep::String("IT Shared".into()), PyRep::String(String::new())])
+        )]
+    );
+
+    // Subscribe P2 explicitly via AddToKnownFolders
+    call(
+        &ctx,
+        &mut s2,
+        "accessGroupBookmarkMgr",
+        "AddToKnownFolders",
+        &[PyRep::Integer(folder_id), PyRep::Bool(true)],
+    )
+    .await;
+    ctx.drain_notifications_for_char(P2);
+
+    // 2. UpdateFolder -> folderUpdated with updated description
+    let upd_folder_rep = call(
+        &ctx,
+        &mut s1,
+        "accessGroupBookmarkMgr",
+        "UpdateFolder",
+        &[
+            PyRep::Integer(folder_id),
+            PyRep::String("IT Shared 2".into()),
+            PyRep::String("Ops Desc".into()),
+        ],
+    )
+    .await;
+    assert_eq!(
+        upd_folder_rep.dict_get("accessLevel").and_then(|v| v.as_i64()),
+        Some(4)
+    );
+    let upd_ev = validate_and_collect(&ctx.drain_notifications_for_char(P2));
+    assert_eq!(
+        upd_ev,
+        vec![(
+            "folderUpdated".into(),
+            PyRep::Tuple(vec![PyRep::String("IT Shared 2".into()), PyRep::String("Ops Desc".into())])
+        )]
+    );
+
+    // 3. CreateSubfolder -> subfolderAdded (KeyVal)
+    let sub_rep = call(
+        &ctx,
+        &mut s1,
+        "accessGroupBookmarkMgr",
+        "CreateSubfolder",
+        &[PyRep::Integer(folder_id), PyRep::String("SubOps".into())],
+    )
+    .await;
+    let sub_id = sub_rep
+        .dict_get("subfolderID")
+        .and_then(|v| v.as_i64())
+        .expect("subfolderID");
+    let sf_add_ev = validate_and_collect(&ctx.drain_notifications_for_char(P2));
+    assert_eq!(sf_add_ev.len(), 1);
+    assert_eq!(sf_add_ev[0].0, "subfolderAdded");
+    assert!(matches!(sf_add_ev[0].1, PyRep::KeyVal(_)));
+    assert_eq!(sf_add_ev[0].1.dict_get("subfolderID"), Some(&PyRep::Integer(sub_id)));
+    assert_eq!(sf_add_ev[0].1.dict_get("folderID"), Some(&PyRep::Integer(folder_id)));
+    assert_eq!(
+        sf_add_ev[0].1.dict_get("subfolderName"),
+        Some(&PyRep::String("SubOps".into()))
+    );
+
+    // 4. UpdateSubfolder -> subfolderUpdated ((subfolderID, subfolderName))
+    let sub_upd_rep = call(
+        &ctx,
+        &mut s1,
+        "accessGroupBookmarkMgr",
+        "UpdateSubfolder",
+        &[
+            PyRep::Integer(folder_id),
+            PyRep::Integer(sub_id),
+            PyRep::String("SubOps2".into()),
+        ],
+    )
+    .await;
+    assert_eq!(
+        sub_upd_rep.dict_get("subfolderName"),
+        Some(&PyRep::String("SubOps2".into()))
+    );
+    let sf_upd_ev = validate_and_collect(&ctx.drain_notifications_for_char(P2));
+    assert_eq!(
+        sf_upd_ev,
+        vec![(
+            "subfolderUpdated".into(),
+            PyRep::Tuple(vec![PyRep::Integer(sub_id), PyRep::String("SubOps2".into())])
+        )]
+    );
+
+    // 5. accessGroupBookmarkMgr.BookmarkStaticLocation / UpdateBookmark / DeleteBookmarks (None optionals)
+    let bm1_rep = call(
+        &ctx,
+        &mut s1,
+        "accessGroupBookmarkMgr",
+        "BookmarkStaticLocation",
+        &[
+            PyRep::Integer(i64::from(SYS_JITA)),
+            PyRep::Integer(folder_id),
+            PyRep::String("StaticSpot".into()),
+            PyRep::String("StaticMemo".into()),
+            PyRep::Integer(0),
+        ],
+    )
+    .await;
+    let PyRep::Tuple(bm1_tup) = bm1_rep else {
+        panic!("expected tuple from BookmarkStaticLocation");
+    };
+    let bm1 = bm1_tup[0].as_i64().expect("bookmarkID");
+    assert_eq!(bm1_tup[1], PyRep::Integer(i64::from(SYS_JITA)));
+    assert_eq!(bm1_tup[2], PyRep::Integer(5));
+    assert_eq!(bm1_tup[7], PyRep::Integer(folder_id));
+    let bm1_add_ev = validate_and_collect(&ctx.drain_notifications_for_char(P2));
+    assert_eq!(bm1_add_ev.len(), 1);
+    assert_eq!(bm1_add_ev[0].0, "bookmarksAdded");
+    let PyRep::List(bm1_list) = &bm1_add_ev[0].1 else {
+        panic!("expected bookmark KeyVal list");
+    };
+    assert_eq!(bm1_list.len(), 1);
+    assert!(matches!(bm1_list[0], PyRep::KeyVal(_)));
+    assert_eq!(bm1_list[0].dict_get("bookmarkID"), Some(&PyRep::Integer(bm1)));
+    assert_eq!(bm1_list[0].dict_get("folderID"), Some(&PyRep::Integer(folder_id)));
+    assert_eq!(
+        bm1_list[0].dict_get("itemID"),
+        Some(&PyRep::Integer(i64::from(SYS_JITA)))
+    );
+    assert_eq!(bm1_list[0].dict_get("label"), Some(&PyRep::String("StaticSpot".into())));
+    assert_eq!(bm1_list[0].dict_get("memo"), Some(&PyRep::String("StaticMemo".into())));
+    assert_eq!(bm1_list[0].dict_get("note"), Some(&PyRep::String("StaticMemo".into())));
+    assert_eq!(bm1_list[0].dict_get("expiry"), Some(&PyRep::None));
+    assert_eq!(bm1_list[0].dict_get("subfolderID"), Some(&PyRep::None));
+
+    let bm1_upd_rep = call(
+        &ctx,
+        &mut s1,
+        "accessGroupBookmarkMgr",
+        "UpdateBookmark",
+        &[
+            PyRep::Integer(bm1),
+            PyRep::String("StaticSpot2".into()),
+            PyRep::String("StaticMemo2".into()),
+            PyRep::Integer(folder_id),
+        ],
+    )
+    .await;
+    assert_eq!(bm1_upd_rep.dict_get("bookmarkID"), Some(&PyRep::Integer(bm1)));
+    assert_eq!(bm1_upd_rep.dict_get("updated"), Some(&PyRep::Bool(true)));
+    assert_eq!(bm1_upd_rep.dict_get("expiryUnix"), Some(&PyRep::Integer(0)));
+    ctx.db.with_snapshot(|s| {
+        let b = s.bookmarks.get(&bm1).expect("bm1 updated in DB");
+        assert_eq!(b.label, "StaticSpot2");
+        assert_eq!(b.memo, "StaticMemo2");
+        assert_eq!(b.folder_id, Some(folder_id));
+    });
+    let bm1_upd_ev = validate_and_collect(&ctx.drain_notifications_for_char(P2));
+    assert_eq!(bm1_upd_ev.len(), 1);
+    assert_eq!(bm1_upd_ev[0].0, "bookmarksUpdated");
+    let PyRep::List(bm1_upd_list) = &bm1_upd_ev[0].1 else {
+        panic!("expected bookmark KeyVal list on UpdateBookmark");
+    };
+    assert_eq!(bm1_upd_list.len(), 1);
+    assert!(matches!(bm1_upd_list[0], PyRep::KeyVal(_)));
+    assert_eq!(bm1_upd_list[0].dict_get("bookmarkID"), Some(&PyRep::Integer(bm1)));
+    assert_eq!(bm1_upd_list[0].dict_get("folderID"), Some(&PyRep::Integer(folder_id)));
+    assert_eq!(bm1_upd_list[0].dict_get("label"), Some(&PyRep::String("StaticSpot2".into())));
+    assert_eq!(bm1_upd_list[0].dict_get("memo"), Some(&PyRep::String("StaticMemo2".into())));
+    assert_eq!(bm1_upd_list[0].dict_get("note"), Some(&PyRep::String("StaticMemo2".into())));
+    assert_eq!(bm1_upd_list[0].dict_get("expiry"), Some(&PyRep::None));
+
+    call(
+        &ctx,
+        &mut s1,
+        "accessGroupBookmarkMgr",
+        "DeleteBookmarks",
+        &[PyRep::List(vec![PyRep::Integer(bm1)])],
+    )
+    .await;
+    let bm1_del_ev = validate_and_collect(&ctx.drain_notifications_for_char(P2));
+    assert_eq!(
+        bm1_del_ev,
+        vec![("bookmarksRemoved".into(), PyRep::List(vec![PyRep::Integer(bm1)]))]
+    );
+
+    // 6. bookmark.BookmarkLocation / UpdateBookmark / DeleteBookmarks (populated itemID + subfolderID + expiry)
+    let bm2_rep = call(
+        &ctx,
+        &mut s1,
+        "bookmark",
+        "BookmarkLocation",
+        &[
+            PyRep::String("CorpSpot".into()),
+            PyRep::String("CorpMemo".into()),
+            PyRep::Integer(folder_id),
+            PyRep::Integer(STATION_JITA),
+            PyRep::Integer(sub_id),
+            PyRep::Integer(24),
+        ],
+    )
+    .await;
+    let bm2 = bm2_rep
+        .dict_get("bookmarkID")
+        .and_then(|v| v.as_i64())
+        .expect("bm2 bookmarkID");
+    let bm2_add_ev = validate_and_collect(&ctx.drain_notifications_for_char(P2));
+    assert_eq!(bm2_add_ev.len(), 1);
+    assert_eq!(bm2_add_ev[0].0, "bookmarksAdded");
+    let PyRep::List(bm2_list) = &bm2_add_ev[0].1 else {
+        panic!("expected bookmark KeyVal list");
+    };
+    assert_eq!(bm2_list[0].dict_get("bookmarkID"), Some(&PyRep::Integer(bm2)));
+    assert_eq!(bm2_list[0].dict_get("itemID"), Some(&PyRep::Integer(STATION_JITA)));
+    assert_eq!(bm2_list[0].dict_get("subfolderID"), Some(&PyRep::Integer(sub_id)));
+    assert!(matches!(bm2_list[0].dict_get("expiry"), Some(PyRep::Integer(_))));
+
+    let bm2_upd_rep = call(
+        &ctx,
+        &mut s1,
+        "bookmark",
+        "UpdateBookmark",
+        &[
+            PyRep::Integer(bm2),
+            PyRep::String("CorpSpot2".into()),
+            PyRep::String("CorpMemo2".into()),
+            PyRep::Integer(folder_id),
+            PyRep::Integer(48),
+        ],
+    )
+    .await;
+    assert_eq!(bm2_upd_rep.dict_get("bookmarkID"), Some(&PyRep::Integer(bm2)));
+    assert_eq!(bm2_upd_rep.dict_get("updated"), Some(&PyRep::Bool(true)));
+    assert!(matches!(bm2_upd_rep.dict_get("expiryUnix"), Some(PyRep::Integer(t)) if *t > 0));
+    ctx.db.with_snapshot(|s| {
+        let b = s.bookmarks.get(&bm2).expect("bm2 updated in DB");
+        assert_eq!(b.label, "CorpSpot2");
+        assert_eq!(b.memo, "CorpMemo2");
+        assert_eq!(b.folder_id, Some(folder_id));
+    });
+    let bm2_upd_ev = validate_and_collect(&ctx.drain_notifications_for_char(P2));
+    assert_eq!(bm2_upd_ev.len(), 1);
+    assert_eq!(bm2_upd_ev[0].0, "bookmarksUpdated");
+    let PyRep::List(bm2_upd_list) = &bm2_upd_ev[0].1 else {
+        panic!("expected bookmark KeyVal list on bookmark.UpdateBookmark");
+    };
+    assert_eq!(bm2_upd_list.len(), 1);
+    assert!(matches!(bm2_upd_list[0], PyRep::KeyVal(_)));
+    assert_eq!(bm2_upd_list[0].dict_get("bookmarkID"), Some(&PyRep::Integer(bm2)));
+    assert_eq!(bm2_upd_list[0].dict_get("folderID"), Some(&PyRep::Integer(folder_id)));
+    assert_eq!(bm2_upd_list[0].dict_get("label"), Some(&PyRep::String("CorpSpot2".into())));
+    assert_eq!(bm2_upd_list[0].dict_get("memo"), Some(&PyRep::String("CorpMemo2".into())));
+    assert_eq!(bm2_upd_list[0].dict_get("note"), Some(&PyRep::String("CorpMemo2".into())));
+    assert!(matches!(bm2_upd_list[0].dict_get("expiry"), Some(PyRep::Integer(_))));
+
+    call(
+        &ctx,
+        &mut s1,
+        "bookmark",
+        "DeleteBookmarks",
+        &[PyRep::List(vec![PyRep::Integer(bm2)])],
+    )
+    .await;
+    let bm2_del_ev = validate_and_collect(&ctx.drain_notifications_for_char(P2));
+    assert_eq!(
+        bm2_del_ev,
+        vec![("bookmarksRemoved".into(), PyRep::List(vec![PyRep::Integer(bm2)]))]
+    );
+
+    // 7. DeleteSubfolder -> subfolderRemoved (Integer(sub_id))
+    call(
+        &ctx,
+        &mut s1,
+        "accessGroupBookmarkMgr",
+        "DeleteSubfolder",
+        &[PyRep::Integer(folder_id), PyRep::Integer(sub_id)],
+    )
+    .await;
+    let sf_del_ev = validate_and_collect(&ctx.drain_notifications_for_char(P2));
+    assert_eq!(
+        sf_del_ev,
+        vec![("subfolderRemoved".into(), PyRep::Integer(sub_id))]
+    );
+
+    for expected in [
+        "folderUpdated",
+        "subfolderAdded",
+        "subfolderUpdated",
+        "bookmarksAdded",
+        "bookmarksUpdated",
+        "bookmarksRemoved",
+        "subfolderRemoved",
+    ] {
+        assert!(
+            seen_tags.contains(expected),
+            "expected V24 bookmarkConst notification for {expected}, saw {seen_tags:?}"
+        );
+    }
+
+    // 8. Unsubscribe + delete folder cleanly, bystander p3 receives nothing
+    call(
+        &ctx,
+        &mut s2,
+        "accessGroupBookmarkMgr",
+        "RemoveFromKnownFolders",
+        &[PyRep::Integer(folder_id)],
+    )
+    .await;
+    call(
+        &ctx,
+        &mut s1,
+        "accessGroupBookmarkMgr",
+        "DeleteFolder",
+        &[PyRep::Integer(folder_id)],
+    )
+    .await;
+    assert!(ctx.drain_notifications_for_char(p3).is_empty());
+    ctx.drain_notifications_for_char(P1);
+    ctx.drain_notifications_for_char(P2);
 }
 
 // Folded submodule: notify_real_emitters_batch8

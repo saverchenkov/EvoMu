@@ -19,18 +19,12 @@ const MAX_SUMMARY_ITEMS: usize = 6;
 
 /// Registered notification events whose `sample_payloads` intentionally rely on a documented
 /// pre-`client_compat` legacy encoding (Track 7+) that conflicts with strict `client_contract`
-/// sample checks (for example legacy `FolderChanged` bookmark scalars). Monotonically shrink-only
-/// toward `0`.
-pub const INCOMPLETE_SAMPLE_EVENTS: &[&str] = &[
-    "OnSharedBookmarksFolderUpdated",
-];
+/// sample checks. All legacy entries have been canonicalized; permanently pinned at `0`.
+pub const INCOMPLETE_SAMPLE_EVENTS: &[&str] = &[];
 
 /// Explicit top-level `PyRep` discriminants paired 1:1 with [`INCOMPLETE_SAMPLE_EVENTS`]
-/// (`notify_registry_tests::incomplete_sample_events_allowlist_ratchet`), retained alongside
-/// [`check_incomplete_allowlist_top_level`] until `INCOMPLETE_SAMPLE_EVENTS` shrinks to `0`.
-pub(crate) const INCOMPLETE_TRAILING_SLOT_DISCRIMINANTS: &[(&str, &[&[&str]])] = &[
-    ("OnSharedBookmarksFolderUpdated", &[]),
-];
+/// (`notify_registry_tests::incomplete_sample_events_allowlist_ratchet`); permanently pinned at `0`.
+pub(crate) const INCOMPLETE_TRAILING_SLOT_DISCRIMINANTS: &[(&str, &[&[&str]])] = &[];
 
 /// Deferred Track `6b-2` emitter-compatibility allowlist (`Refs #933`).
 ///
@@ -486,9 +480,24 @@ fn match_pyrep_recursive(
         | (PyRep::Real(_), PyRep::Real(_))
         | (PyRep::Buffer(_), PyRep::Buffer(_))
         | (PyRep::Bytes(_), PyRep::Bytes(_))
-        | (PyRep::Token(_), PyRep::Token(_))
-        | (PyRep::String(_), PyRep::String(_))
-        | (PyRep::Picked(_), PyRep::Picked(_)) => Ok(()),
+        | (PyRep::Token(_), PyRep::Token(_)) => Ok(()),
+        (PyRep::String(a_str), PyRep::String(s_str)) => {
+            // `OnSharedBookmarksFolderUpdated` entries are `(folderKey, updateType, updateArgs)`
+            // tagged unions where `updateType` at `arg[0][idx][1]` (depth == 2) discriminates the
+            // `updateArgs` schema; require exact tag equality so legacy strings like `"FolderChanged"`
+            // cannot alias `"subfolderRemoved"` (`Integer`) or `"folderUpdated"`.
+            if event == "OnSharedBookmarksFolderUpdated"
+                && depth == 2
+                && path.ends_with("][1]")
+                && a_str != s_str
+            {
+                return Err(format!(
+                    "{path}: OnSharedBookmarksFolderUpdated updateType mismatch: got {a_str:?}, expected {s_str:?}"
+                ));
+            }
+            Ok(())
+        }
+        (PyRep::Picked(_), PyRep::Picked(_)) => Ok(()),
         (PyRep::Tuple(a), PyRep::Tuple(s)) => {
             if a.len() != s.len() {
                 return Err(format!(
@@ -687,96 +696,11 @@ fn match_pyrep_recursive(
     }
 }
 
-fn check_shared_bookmarks_folder_updated(
-    samples: &[Vec<PyRep>],
-    args: &[PyRep],
-) -> Result<(), String> {
-    let event = "OnSharedBookmarksFolderUpdated";
-    if args.len() != 1 {
-        return Err(format!(
-            "Notification shape mismatch for event '{event}': expected 1 arg, got {}",
-            args.len()
-        ));
-    }
-    let PyRep::List(entries) = &args[0] else {
-        return Err(format!(
-            "Notification shape mismatch for allowlisted event '{event}': arg[0] expected List, got {}",
-            summarize_pyrep_shape(&args[0])
-        ));
-    };
-    let mut part2_candidates: Vec<PyRep> = samples
-        .iter()
-        .filter_map(|s| match s.first() {
-            Some(PyRep::List(items)) => items.first().and_then(|it| match it {
-                PyRep::Tuple(parts) if parts.len() == 3 => Some(parts[2].clone()),
-                _ => None,
-            }),
-            _ => None,
-        })
-        .collect();
-    part2_candidates.push(PyRep::List(vec![PyRep::keyval([(
-        "bookmarkID",
-        PyRep::Integer(1),
-    )])]));
-
-    let sample_folder_key = PyRep::Tuple(vec![PyRep::Integer(1)]);
-    let sample_action = PyRep::String("FolderChanged".into());
-    for (idx, entry) in entries.iter().enumerate() {
-        let PyRep::Tuple(parts) = entry else {
-            return Err(format!(
-                "Notification shape mismatch for allowlisted event '{event}' at arg[0][{idx}]: expected 3-tuple (folder_key, action, payload), got {}",
-                summarize_pyrep_shape(entry)
-            ));
-        };
-        if parts.len() != 3 {
-            return Err(format!(
-                "Notification shape mismatch for allowlisted event '{event}' at arg[0][{idx}]: expected Tuple(3), got Tuple({})",
-                parts.len()
-            ));
-        }
-        match_pyrep_recursive(
-            event,
-            &parts[0],
-            &sample_folder_key,
-            &format!("arg[0][{idx}][0]"),
-            1,
-        )?;
-        match_pyrep_recursive(
-            event,
-            &parts[1],
-            &sample_action,
-            &format!("arg[0][{idx}][1]"),
-            1,
-        )?;
-        let part2_path = format!("arg[0][{idx}][2]");
-        let action_str = parts[1].as_str().unwrap_or("");
-        let legacy_action_ok = match action_str {
-            "FolderChanged" => matches!(parts[2], PyRep::Integer(_) | PyRep::Bool(_)),
-            "BookmarkUpdated" => matches!(parts[2], PyRep::Integer(_)),
-            _ => false,
-        };
-        if !legacy_action_ok
-            && !part2_candidates
-                .iter()
-                .any(|cand| match_pyrep_recursive(event, &parts[2], cand, &part2_path, 1).is_ok())
-        {
-            return Err(format!(
-                "Notification shape mismatch for allowlisted event '{event}' at {part2_path}: got {}, expected bookmark update payload or legacy {action_str} payload",
-                summarize_pyrep_shape(&parts[2])
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn check_incomplete_allowlist_top_level(
     event: &str,
     samples: &[Vec<PyRep>],
     args: &[PyRep],
 ) -> Result<(), String> {
-    if event == "OnSharedBookmarksFolderUpdated" {
-        return check_shared_bookmarks_folder_updated(samples, args);
-    }
     let same_len: Vec<(usize, &Vec<PyRep>)> = samples
         .iter()
         .enumerate()
@@ -1570,6 +1494,36 @@ mod tests {
             .into_iter()
             .find(|e| e.event == "OnSharedBookmarksFolderUpdated")
             .expect("OnSharedBookmarksFolderUpdated entry");
+        let wrap = |update_type: &str, update_args: PyRep| {
+            vec![PyRep::List(vec![PyRep::Tuple(vec![
+                PyRep::Tuple(vec![PyRep::Integer(7)]),
+                PyRep::String(update_type.to_string()),
+                update_args,
+            ])])]
+        };
+        let make_bm = |item_id: PyRep, expiry: PyRep, subfolder_id: PyRep| {
+            PyRep::keyval([
+                ("bookmarkID", PyRep::Integer(55)),
+                ("ownerID", PyRep::Integer(90_000_001)),
+                ("creatorID", PyRep::Integer(90_000_001)),
+                ("itemID", item_id),
+                ("locationID", PyRep::Integer(30_000_142)),
+                ("solarSystemID", PyRep::Integer(30_000_142)),
+                ("typeID", PyRep::Integer(5)),
+                ("created", PyRep::Integer(1_335_000_000_000_000_00)),
+                ("expiry", expiry),
+                ("folderID", PyRep::Integer(7)),
+                ("subfolderID", subfolder_id),
+                ("label", PyRep::String("Gate Ping".into())),
+                ("memo", PyRep::String("".into())),
+                ("note", PyRep::String("".into())),
+                ("flag", PyRep::Integer(0)),
+                ("isShared", PyRep::Bool(true)),
+                ("x", PyRep::Real(1.0)),
+                ("y", PyRep::Real(2.0)),
+                ("z", PyRep::Real(3.0)),
+            ])
+        };
 
         let err_garbage =
             check_notification_shape(entry, &[PyRep::List(vec![PyRep::String("garbage".into())])])
@@ -1584,45 +1538,100 @@ mod tests {
             entry,
             &[PyRep::List(vec![PyRep::Tuple(vec![
                 PyRep::String("not-tuple".into()),
-                PyRep::String("FolderChanged".into()),
-                PyRep::Integer(1),
+                PyRep::String("folderUpdated".into()),
+                PyRep::Tuple(vec![PyRep::String("Ops".into()), PyRep::String("".into())]),
             ])])],
         )
         .unwrap_err();
-        assert!(err_bad_key.contains("arg[0][0][0]"), "{err_bad_key}");
+        assert!(
+            err_bad_key.contains("OnSharedBookmarksFolderUpdated")
+                && err_bad_key.contains("arg[0][0]"),
+            "{err_bad_key}"
+        );
 
-        assert!(check_notification_shape(
-            entry,
-            &[PyRep::List(vec![PyRep::Tuple(vec![
-                PyRep::Tuple(vec![PyRep::Integer(7)]),
-                PyRep::String("FolderChanged".into()),
-                PyRep::Integer(90_000_001),
-            ])])],
-        )
-        .is_ok());
+        // Canonical V24 variants (including all 2^3 = 8 nullable combos for bookmark KeyVal) pass.
+        for item_id in [PyRep::None, PyRep::Integer(60_003_760)] {
+            for expiry in [PyRep::None, PyRep::Integer(1_335_003_600_000_000_00)] {
+                for subfolder_id in [PyRep::None, PyRep::Integer(9)] {
+                    let bm = make_bm(item_id.clone(), expiry.clone(), subfolder_id.clone());
+                    assert!(check_notification_shape(
+                        entry,
+                        &wrap("bookmarksAdded", PyRep::List(vec![bm.clone()])),
+                    )
+                    .is_ok());
+                    assert!(check_notification_shape(
+                        entry,
+                        &wrap("bookmarksUpdated", PyRep::List(vec![bm.clone()])),
+                    )
+                    .is_ok());
+                    assert!(check_notification_shape(
+                        entry,
+                        &wrap(
+                            "bookmarksMoved",
+                            PyRep::Tuple(vec![
+                                PyRep::List(vec![bm]),
+                                PyRep::Integer(7),
+                                PyRep::Integer(8),
+                            ]),
+                        ),
+                    )
+                    .is_ok());
+                }
+            }
+        }
+        for valid in [
+            wrap("bookmarksRemoved", PyRep::List(vec![PyRep::Integer(55)])),
+            wrap(
+                "folderUpdated",
+                PyRep::Tuple(vec![PyRep::String("Shared Ops".into()), PyRep::String("Desc".into())]),
+            ),
+            wrap(
+                "subfolderAdded",
+                PyRep::keyval([
+                    ("subfolderID", PyRep::Integer(9)),
+                    ("folderID", PyRep::Integer(7)),
+                    ("subfolderName", PyRep::String("Tactical".into())),
+                ]),
+            ),
+            wrap(
+                "subfolderUpdated",
+                PyRep::Tuple(vec![PyRep::Integer(9), PyRep::String("Recon".into())]),
+            ),
+            wrap("subfolderRemoved", PyRep::Integer(9)),
+        ] {
+            assert!(
+                check_notification_shape(entry, &valid).is_ok(),
+                "expected canonical V24 variant to pass: {valid:?}"
+            );
+        }
 
-        assert!(check_notification_shape(
-            entry,
-            &[PyRep::List(vec![PyRep::Tuple(vec![
-                PyRep::Tuple(vec![PyRep::Integer(7)]),
-                PyRep::String("FolderChanged".into()),
+        // Legacy compat payloads and cross-variant mismatches must fail strict checking.
+        for invalid in [
+            wrap("FolderChanged", PyRep::Integer(90_000_001)),
+            wrap("FolderChanged", PyRep::Bool(false)),
+            wrap(
+                "FolderChanged",
                 PyRep::Tuple(vec![
                     PyRep::List(vec![PyRep::keyval([("bookmarkID", PyRep::Integer(55))])]),
                     PyRep::List(vec![PyRep::Integer(55)]),
                 ]),
-            ])])],
-        )
-        .is_ok());
-
-        assert!(check_notification_shape(
-            entry,
-            &[PyRep::List(vec![PyRep::Tuple(vec![
-                PyRep::Tuple(vec![PyRep::Integer(7)]),
-                PyRep::String("BookmarksCreated".into()),
-                PyRep::Bool(false),
-            ])])],
-        )
-        .is_err());
+            ),
+            wrap("BookmarksCreated", PyRep::Bool(false)),
+            wrap("BookmarksCreated", PyRep::List(vec![PyRep::Integer(55)])),
+            wrap("BookmarkUpdated", PyRep::Integer(55)),
+            wrap("BookmarksDeleted", PyRep::List(vec![PyRep::Integer(55)])),
+            wrap("subfolderAdded", PyRep::Integer(9)),
+            wrap("folderUpdated", PyRep::List(vec![PyRep::Integer(1)])),
+            wrap(
+                "bookmarksAdded",
+                PyRep::List(vec![PyRep::keyval([("bookmarkID", PyRep::Integer(55))])]),
+            ),
+        ] {
+            assert!(
+                check_notification_shape(entry, &invalid).is_err(),
+                "legacy or malformed payload must be rejected: {invalid:?}"
+            );
+        }
     }
 
     #[test]

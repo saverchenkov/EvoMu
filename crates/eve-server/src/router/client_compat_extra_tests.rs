@@ -413,25 +413,54 @@ fn w4_mutant_killers_untouched_services_helpers_and_defaults() {
 
 #[test]
 fn w4_mutant_killers_all_remaining_notifications() {
-    let bm = normalize_macho_notification(
-        "OnSharedBookmarksFolderUpdated",
-        vec![PyRep::List(vec![
+    // Track 7i: OnSharedBookmarksFolderUpdated rule retired; canonical V24 payloads and arbitrary args pass through unchanged.
+    let bm_kv = PyRep::keyval([
+        ("bookmarkID", PyRep::Integer(10)),
+        ("folderID", PyRep::Integer(1)),
+        ("locationID", PyRep::Integer(30_000_142)),
+        ("typeID", PyRep::Integer(5)),
+        ("itemID", PyRep::None),
+        ("expiry", PyRep::None),
+        ("subfolderID", PyRep::None),
+    ]);
+    let bm_cases = [
+        vec![PyRep::List(vec![PyRep::Tuple(vec![
+            PyRep::Tuple(vec![PyRep::Integer(1)]),
+            PyRep::String("bookmarksAdded".into()),
+            PyRep::List(vec![bm_kv.clone()]),
+        ])])],
+        vec![PyRep::List(vec![PyRep::Tuple(vec![
+            PyRep::Tuple(vec![PyRep::Integer(1)]),
+            PyRep::String("bookmarksMoved".into()),
             PyRep::Tuple(vec![
+                PyRep::List(vec![bm_kv]),
                 PyRep::Integer(1),
                 PyRep::Integer(2),
-                PyRep::List(vec![PyRep::keyval([("bookmarkID", PyRep::Integer(10))]), PyRep::Integer(20)]),
             ]),
-            PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Integer(3), PyRep::None]),
-        ])],
-    );
-    let PyRep::List(bm_entries) = &bm[0] else { panic!() };
-    let PyRep::Tuple(bm0) = &bm_entries[0] else { panic!() };
-    let PyRep::Tuple(bm0_p2) = &bm0[2] else { panic!() };
-    let PyRep::List(bm0_list) = &bm0_p2[0] else { panic!() };
-    assert_eq!(bm0_list[0].dict_get("bookmarkID"), Some(&PyRep::Integer(10)));
-    assert_eq!(bm0_list[1].dict_get("bookmarkID"), Some(&PyRep::Integer(20)));
-    let PyRep::Tuple(bm1) = &bm_entries[1] else { panic!() };
-    assert!(matches!(&bm1[2], PyRep::Tuple(t) if t.len() == 2));
+        ])])],
+        vec![PyRep::List(vec![PyRep::Tuple(vec![
+            PyRep::Tuple(vec![PyRep::Integer(1)]),
+            PyRep::String("folderUpdated".into()),
+            PyRep::Tuple(vec![PyRep::String("Shared".into()), PyRep::String("".into())]),
+        ])])],
+        vec![PyRep::List(vec![PyRep::Tuple(vec![
+            PyRep::Tuple(vec![PyRep::Integer(1)]),
+            PyRep::String("subfolderRemoved".into()),
+            PyRep::Integer(99),
+        ])])],
+        vec![PyRep::List(vec![PyRep::Tuple(vec![
+            PyRep::Integer(1),
+            PyRep::Integer(3),
+            PyRep::None,
+        ])])],
+    ];
+    for bm_in in bm_cases {
+        assert_eq!(
+            normalize_macho_notification("OnSharedBookmarksFolderUpdated", bm_in.clone()),
+            bm_in,
+            "OnSharedBookmarksFolderUpdated must pass through client_compat unchanged"
+        );
+    }
 
     // #1188: OnBeanPrime rule removed; typed List[KeyVal] and arbitrary args pass through unchanged.
     let bean_in = vec![PyRep::List(vec![PyRep::keyval([
@@ -1885,6 +1914,213 @@ async fn arch_933_t7b_canonical_emitters_shape_checked_and_compat_noop() {
         .iter()
         .any(|n| n.event == "OnEnteringDungeonRoom"));
 
+    // 8. OnSharedBookmarksFolderUpdated (V24 canonical bookmarkConst variants via accessGroupBookmarkMgr)
+    let sh_folder = ctx
+        .dispatch_rpc(
+            &mut sess_a,
+            "accessGroupBookmarkMgr",
+            None,
+            "AddFolder",
+            &[PyRep::String("T7b Shared".into()), PyRep::Bool(true)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("AddFolder");
+    let sh_fid = sh_folder
+        .dict_get("folderID")
+        .and_then(|v| v.as_i64())
+        .expect("folderID");
+    ctx.dispatch_rpc(
+        &mut sess_b,
+        "accessGroupBookmarkMgr",
+        None,
+        "AddToKnownFolders",
+        &[PyRep::Integer(sh_fid), PyRep::Bool(true)],
+        &kw,
+        None,
+    )
+    .await
+    .expect("AddToKnownFolders");
+    ctx.dispatch_rpc(
+        &mut sess_a,
+        "accessGroupBookmarkMgr",
+        None,
+        "UpdateFolder",
+        &[
+            PyRep::Integer(sh_fid),
+            PyRep::String("T7b Shared2".into()),
+            PyRep::String("Ops".into()),
+        ],
+        &kw,
+        None,
+    )
+    .await
+    .expect("UpdateFolder");
+    let sub_rep = ctx
+        .dispatch_rpc(
+            &mut sess_a,
+            "accessGroupBookmarkMgr",
+            None,
+            "CreateSubfolder",
+            &[PyRep::Integer(sh_fid), PyRep::String("SubA".into())],
+            &kw,
+            None,
+        )
+        .await
+        .expect("CreateSubfolder");
+    let sub_id = sub_rep
+        .dict_get("subfolderID")
+        .and_then(|v| v.as_i64())
+        .expect("subfolderID");
+    ctx.dispatch_rpc(
+        &mut sess_a,
+        "accessGroupBookmarkMgr",
+        None,
+        "UpdateSubfolder",
+        &[
+            PyRep::Integer(sh_fid),
+            PyRep::Integer(sub_id),
+            PyRep::String("SubB".into()),
+        ],
+        &kw,
+        None,
+    )
+    .await
+    .expect("UpdateSubfolder");
+    let bm_rep = ctx
+        .dispatch_rpc(
+            &mut sess_a,
+            "accessGroupBookmarkMgr",
+            None,
+            "BookmarkStaticLocation",
+            &[
+                PyRep::Integer(i64::from(sys_id)),
+                PyRep::Integer(sh_fid),
+                PyRep::String("T7bSpot".into()),
+                PyRep::String("Memo".into()),
+                PyRep::Integer(0),
+            ],
+            &kw,
+            None,
+        )
+        .await
+        .expect("BookmarkStaticLocation");
+    let PyRep::Tuple(bm_tup) = bm_rep else {
+        panic!("expected tuple from BookmarkStaticLocation");
+    };
+    let bm_id = bm_tup[0].as_i64().expect("bookmarkID");
+    assert_eq!(bm_tup[1], PyRep::Integer(i64::from(sys_id)));
+    assert_eq!(bm_tup[2], PyRep::Integer(5));
+    assert_eq!(bm_tup[6], PyRep::Integer(i64::from(sys_id)));
+    assert_eq!(bm_tup[7], PyRep::Integer(sh_fid));
+    let bm_upd_rep = ctx
+        .dispatch_rpc(
+            &mut sess_a,
+            "accessGroupBookmarkMgr",
+            None,
+            "UpdateBookmark",
+            &[
+                PyRep::Integer(bm_id),
+                PyRep::String("T7bSpot2".into()),
+                PyRep::String("Memo2".into()),
+                PyRep::Integer(sh_fid),
+            ],
+            &kw,
+            None,
+        )
+        .await
+        .expect("UpdateBookmark");
+    assert_eq!(bm_upd_rep.dict_get("bookmarkID"), Some(&PyRep::Integer(bm_id)));
+    assert_eq!(bm_upd_rep.dict_get("updated"), Some(&PyRep::Bool(true)));
+    assert_eq!(bm_upd_rep.dict_get("expiryUnix"), Some(&PyRep::Integer(0)));
+    ctx.db.with_snapshot(|s| {
+        let b = s.bookmarks.get(&bm_id).expect("updated bookmark in DB");
+        assert_eq!(b.label, "T7bSpot2");
+        assert_eq!(b.memo, "Memo2");
+        assert_eq!(b.folder_id, Some(sh_fid));
+    });
+    ctx.dispatch_rpc(
+        &mut sess_a,
+        "accessGroupBookmarkMgr",
+        None,
+        "DeleteBookmarks",
+        &[PyRep::List(vec![PyRep::Integer(bm_id)])],
+        &kw,
+        None,
+    )
+    .await
+    .expect("DeleteBookmarks");
+    ctx.dispatch_rpc(
+        &mut sess_a,
+        "accessGroupBookmarkMgr",
+        None,
+        "DeleteSubfolder",
+        &[PyRep::Integer(sh_fid), PyRep::Integer(sub_id)],
+        &kw,
+        None,
+    )
+    .await
+    .expect("DeleteSubfolder");
+    ctx.drain_notifications_for_char(char_a);
+    let sh_notifs = ctx.drain_notifications_for_char(char_b);
+    let mut seen_bm_types = HashSet::new();
+    let mut saw_added_fields = false;
+    let mut saw_updated_fields = false;
+    for n in &sh_notifs {
+        if n.event == "OnSharedBookmarksFolderUpdated" {
+            if let Some(PyRep::List(entries)) = n.args.first() {
+                for entry in entries {
+                    if let PyRep::Tuple(parts) = entry {
+                        if let Some(tag) = parts.get(1).and_then(|v| v.as_str()) {
+                            seen_bm_types.insert(tag.to_string());
+                            if tag == "bookmarksAdded" {
+                                if let Some(PyRep::List(bms)) = parts.get(2) {
+                                    assert_eq!(bms.len(), 1);
+                                    assert_eq!(bms[0].dict_get("bookmarkID"), Some(&PyRep::Integer(bm_id)));
+                                    assert_eq!(bms[0].dict_get("folderID"), Some(&PyRep::Integer(sh_fid)));
+                                    assert_eq!(bms[0].dict_get("label"), Some(&PyRep::String("T7bSpot".into())));
+                                    assert_eq!(bms[0].dict_get("memo"), Some(&PyRep::String("Memo".into())));
+                                    assert_eq!(bms[0].dict_get("note"), Some(&PyRep::String("Memo".into())));
+                                    assert_eq!(bms[0].dict_get("expiry"), Some(&PyRep::None));
+                                    saw_added_fields = true;
+                                }
+                            } else if tag == "bookmarksUpdated" {
+                                if let Some(PyRep::List(bms)) = parts.get(2) {
+                                    assert_eq!(bms.len(), 1);
+                                    assert_eq!(bms[0].dict_get("bookmarkID"), Some(&PyRep::Integer(bm_id)));
+                                    assert_eq!(bms[0].dict_get("folderID"), Some(&PyRep::Integer(sh_fid)));
+                                    assert_eq!(bms[0].dict_get("label"), Some(&PyRep::String("T7bSpot2".into())));
+                                    assert_eq!(bms[0].dict_get("memo"), Some(&PyRep::String("Memo2".into())));
+                                    assert_eq!(bms[0].dict_get("note"), Some(&PyRep::String("Memo2".into())));
+                                    assert_eq!(bms[0].dict_get("expiry"), Some(&PyRep::None));
+                                    saw_updated_fields = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(saw_added_fields, "missing bookmarksAdded KeyVal field checks");
+    assert!(saw_updated_fields, "missing bookmarksUpdated KeyVal field checks");
+    for expected_tag in [
+        "folderUpdated",
+        "subfolderAdded",
+        "subfolderUpdated",
+        "bookmarksAdded",
+        "bookmarksUpdated",
+        "bookmarksRemoved",
+        "subfolderRemoved",
+    ] {
+        assert!(
+            seen_bm_types.contains(expected_tag),
+            "expected handler emission for {expected_tag}, got {seen_bm_types:?}"
+        );
+    }
+    notifs.extend(sh_notifs);
+
     let registry = all_registered_notifications();
     let target_events = [
         "OnChannelJoined",
@@ -1894,6 +2130,7 @@ async fn arch_933_t7b_canonical_emitters_shape_checked_and_compat_noop() {
         "OnTradeMoneyOffer",
         "OnSpecialFX",
         "OnProgressionRoomJoined",
+        "OnSharedBookmarksFolderUpdated",
     ];
     for ev in target_events {
         let entry = registry

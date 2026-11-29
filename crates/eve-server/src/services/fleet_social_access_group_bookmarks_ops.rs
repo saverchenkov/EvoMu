@@ -7,12 +7,13 @@
 //! - `MoveBookmarksToFolderAndSubfolder` (2-tuple of list, folderID)
 
 use super::fleet_social_access_group_bookmarks::{
-    acl_folder_updates_rep, folder_access_level, AccessLevel, BOOKMARKS_ADDED, BOOKMARKS_REMOVED,
+    emit_shared_folder_updated_to_authorized_viewers, folder_access_level,
+    shared_bookmark_update_keyval, AccessLevel, BOOKMARKS_ADDED, BOOKMARKS_REMOVED,
     BOOKMARKS_UPDATED,
 };
 use super::fleet_social_chat::extract_id_list;
 use super::{is_bookmark_expired_in_snap, sweep_expired_bookmarks_and_notify};
-use crate::router::notify_registry::{OnRefreshBookmarks, OnSharedBookmarksFolderUpdated};
+use crate::router::notify_registry::OnRefreshBookmarks;
 use crate::router::{cache_notifications::NotificationTarget, ServerContext};
 use eve_db::BookmarkRecord;
 use eve_machonet::SessionState;
@@ -407,7 +408,7 @@ pub(crate) async fn handle_bookmark_static_location(
 
     let now_unix = ctx.now_unix();
     let clamped_expiry = expiry_hours.clamp(0, 87600);
-    let (bm_id, is_shared_folder, corp_id) = ctx.db.try_with_mut_snapshot(|snap| {
+    let (bm_id, is_shared_folder, shared_bm_kv) = ctx.db.try_with_mut_snapshot(|snap| {
         let is_shared = folder_id
             .and_then(|fid| snap.bookmark_folders.get(&fid))
             .map(|f| f.is_shared)
@@ -453,22 +454,20 @@ pub(crate) async fn handle_bookmark_static_location(
         }
         snap.next_entity_id += 1;
         let id = snap.next_entity_id;
-        snap.bookmarks.insert(
-            id,
-            BookmarkRecord {
-                bookmark_id: id,
-                owner_id: char_id,
-                label: label.to_string(),
-                solar_system_id: sys_id,
-                x,
-                y,
-                z,
-                item_id: explicit_entity_id,
-                memo: memo_str.to_string(),
-                folder_id,
-                is_shared,
-            },
-        );
+        let bm_rec = BookmarkRecord {
+            bookmark_id: id,
+            owner_id: char_id,
+            label: label.to_string(),
+            solar_system_id: sys_id,
+            x,
+            y,
+            z,
+            item_id: explicit_entity_id,
+            memo: memo_str.to_string(),
+            folder_id,
+            is_shared,
+        };
+        snap.bookmarks.insert(id, bm_rec.clone());
         if clamped_expiry > 0 {
             let exp_secs = (clamped_expiry as u64).saturating_mul(3600);
             snap.bookmark_expiries.insert(id, now_unix.saturating_add(exp_secs));
@@ -476,23 +475,21 @@ pub(crate) async fn handle_bookmark_static_location(
         if let Some(sfid) = subfolder_id {
             snap.bookmark_subfolders.insert(id, sfid);
         }
-        let cid = session
-            .corporation_id
-            .or_else(|| snap.characters.get(&char_id).map(|c| c.corporation_id));
-        Ok((id, is_shared, cid))
+        let now_ft = ctx.wall_unix_to_filetime(now_unix).as_ticks();
+        let shared_bm_kv = is_shared.then(|| {
+            shared_bookmark_update_keyval(ctx, snap, &bm_rec, Some(folder_id.unwrap_or(0)), now_ft)
+        });
+        Ok((id, is_shared, shared_bm_kv))
     })?;
 
     if is_shared_folder {
-        if let Some(cid) = corp_id {
-            ctx.emit_typed(
-                NotificationTarget::Corporation(cid),
-                OnSharedBookmarksFolderUpdated {
-                    updates: acl_folder_updates_rep(
-                        folder_id.unwrap_or(0),
-                        BOOKMARKS_ADDED,
-                        PyRep::List(vec![PyRep::Integer(bm_id)]),
-                    ),
-                },
+        if let Some(bm_kv) = shared_bm_kv {
+            emit_shared_folder_updated_to_authorized_viewers(
+                ctx,
+                folder_id.unwrap_or(0),
+                BOOKMARKS_ADDED,
+                PyRep::List(vec![bm_kv]),
+                Some((char_id, session)),
             );
         }
     }
@@ -610,7 +607,7 @@ pub(crate) async fn handle_update_bookmark(
             (fid, None, m, l, eh)
         };
 
-    let (is_shared, folder_id, corp_id, expiry_unix) = ctx.db.try_with_mut_snapshot(|snap| {
+    let (is_shared, folder_id, expiry_unix, shared_bm_kv) = ctx.db.try_with_mut_snapshot(|snap| {
         let Some(bm_rec) = snap.bookmarks.get(&bm_id).cloned() else {
             return Err(BridgeRpcError {
                 code: "UserError".into(),
@@ -740,24 +737,32 @@ pub(crate) async fn handle_update_bookmark(
             snap.bookmark_expiries.get(&bm_id).copied().unwrap_or(0)
         };
 
-        let cid = session
-            .corporation_id
-            .or_else(|| snap.characters.get(&char_id).map(|c| c.corporation_id));
-        Ok((is_shared, fid, cid, exp_unix))
+        let now_ft = ctx.wall_unix_to_filetime(now_unix).as_ticks();
+        let shared_bm_kv = if is_shared {
+            snap.bookmarks.get(&bm_id).map(|updated_bm| {
+                shared_bookmark_update_keyval(
+                    ctx,
+                    snap,
+                    updated_bm,
+                    Some(fid.unwrap_or(0)),
+                    now_ft,
+                )
+            })
+        } else {
+            None
+        };
+        Ok((is_shared, fid, exp_unix, shared_bm_kv))
     })?;
 
     ctx.emit_typed(NotificationTarget::Character(char_id), OnRefreshBookmarks);
     if is_shared {
-        if let Some(cid) = corp_id {
-            ctx.emit_typed(
-                NotificationTarget::Corporation(cid),
-                OnSharedBookmarksFolderUpdated {
-                    updates: acl_folder_updates_rep(
-                        folder_id.unwrap_or(0),
-                        BOOKMARKS_UPDATED,
-                        PyRep::Integer(bm_id),
-                    ),
-                },
+        if let Some(bm_kv) = shared_bm_kv {
+            emit_shared_folder_updated_to_authorized_viewers(
+                ctx,
+                folder_id.unwrap_or(0),
+                BOOKMARKS_UPDATED,
+                PyRep::List(vec![bm_kv]),
+                Some((char_id, session)),
             );
         }
     }
@@ -785,11 +790,9 @@ pub(crate) async fn handle_delete_bookmarks(
     }
     let folder_id_arg = args.get(1).and_then(|a| a.as_i64());
 
-    let (shared_folder_bms, corp_id) = ctx.db.try_with_mut_snapshot(|snap| {
-        let corp_id = session
-            .corporation_id
-            .or_else(|| snap.characters.get(&char_id).map(|c| c.corporation_id));
-        let mut shared_folder_bms: HashMap<i64, Vec<i64>> = HashMap::new();
+    let shared_folder_bms = ctx.db.try_with_mut_snapshot(|snap| {
+        let mut shared_folder_bms: std::collections::BTreeMap<i64, Vec<i64>> =
+            std::collections::BTreeMap::new();
         for &bm_id in &bm_ids {
             let Some(bm) = snap.bookmarks.get(&bm_id) else {
                 return Err(BridgeRpcError {
@@ -837,29 +840,29 @@ pub(crate) async fn handle_delete_bookmarks(
             }
             if bm.is_shared {
                 if let Some(fid) = bm.folder_id {
-                    shared_folder_bms.entry(fid).or_default().push(bm_id);
+                    let root_fid = snap
+                        .bookmark_subfolder_parents
+                        .get(&fid)
+                        .copied()
+                        .unwrap_or(fid);
+                    shared_folder_bms.entry(root_fid).or_default().push(bm_id);
                 }
             }
             snap.bookmarks.remove(&bm_id);
             snap.bookmark_expiries.remove(&bm_id);
             snap.bookmark_subfolders.remove(&bm_id);
         }
-        Ok((shared_folder_bms, corp_id))
+        Ok(shared_folder_bms)
     })?;
 
-    if let Some(cid) = corp_id {
-        for (fid, bms) in shared_folder_bms {
-            ctx.emit_typed(
-                NotificationTarget::Corporation(cid),
-                OnSharedBookmarksFolderUpdated {
-                    updates: acl_folder_updates_rep(
-                        fid,
-                        BOOKMARKS_REMOVED,
-                        PyRep::List(bms.iter().copied().map(PyRep::Integer).collect()),
-                    ),
-                },
-            );
-        }
+    for (fid, bms) in shared_folder_bms {
+        emit_shared_folder_updated_to_authorized_viewers(
+            ctx,
+            fid,
+            BOOKMARKS_REMOVED,
+            PyRep::List(bms.iter().copied().map(PyRep::Integer).collect()),
+            Some((char_id, session)),
+        );
     }
 
     Ok(PyRep::List(bm_ids.iter().copied().map(PyRep::Integer).collect()))
@@ -1077,43 +1080,7 @@ pub(crate) async fn handle_copy_move_bookmarks(
             out_records
                 .into_iter()
                 .map(|rec| {
-                    let type_id = bookmark_type_id_in_snap(
-                        ctx,
-                        snap,
-                        rec.solar_system_id,
-                        rec.item_id,
-                    );
-                    let expiry = snap
-                        .bookmark_expiries
-                        .get(&rec.bookmark_id)
-                        .copied()
-                        .filter(|&exp| exp > 0)
-                        .map(|exp| PyRep::Integer(crate::sp6_lifecycle::unix_to_filetime(exp)))
-                        .unwrap_or(PyRep::None);
-                    let kv = PyRep::keyval([
-                        ("bookmarkID", PyRep::Integer(rec.bookmark_id)),
-                        ("ownerID", PyRep::Integer(rec.owner_id)),
-                        ("creatorID", PyRep::Integer(rec.owner_id)),
-                        ("itemID", rec.item_id.map(PyRep::Integer).unwrap_or(PyRep::None)),
-                        ("locationID", PyRep::Integer(rec.solar_system_id as i64)),
-                        ("solarSystemID", PyRep::Integer(rec.solar_system_id as i64)),
-                        ("typeID", PyRep::Integer(type_id)),
-                        ("created", PyRep::Integer(now_ft)),
-                        ("expiry", expiry),
-                        ("folderID", folder_val.clone()),
-                        (
-                            "subfolderID",
-                            target_subfolder_id.map(PyRep::Integer).unwrap_or(PyRep::None),
-                        ),
-                        ("label", PyRep::String(rec.label)),
-                        ("memo", PyRep::String(rec.memo.clone())),
-                        ("note", PyRep::String(rec.memo)),
-                        ("flag", PyRep::Integer(0)),
-                        ("isShared", PyRep::Bool(rec.is_shared)),
-                        ("x", PyRep::Real(rec.x)),
-                        ("y", PyRep::Real(rec.y)),
-                        ("z", PyRep::Real(rec.z)),
-                    ]);
+                    let kv = shared_bookmark_update_keyval(ctx, snap, &rec, rec.folder_id, now_ft);
                     (PyRep::Integer(rec.bookmark_id), kv)
                 })
                 .collect()

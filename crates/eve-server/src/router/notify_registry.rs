@@ -1462,6 +1462,90 @@ fn sample_godma_ship_effect_variants() -> Vec<Vec<PyRep>> {
     out
 }
 
+fn sample_shared_bookmarks_folder_updated_variants() -> Vec<Vec<PyRep>> {
+    // V24 `BookmarkSvc.OnSharedBookmarksFolderUpdated(updates)` (`bookmarkSvc.pyj:222`):
+    // `updates` is `[( (folderID,), updateType, updateArgs )]`, where `updateType` is one of
+    // the 8 `bookmarkConst` strings and bookmark `KeyVal`s carry all `2^3 = 8` nullable combos
+    // for `(itemID, expiry, subfolderID)`.
+    let wrap = |update_type: &str, update_args: PyRep| {
+        vec![PyRep::List(vec![PyRep::Tuple(vec![
+            PyRep::Tuple(vec![PyRep::Integer(1)]),
+            PyRep::String(update_type.to_string()),
+            update_args,
+        ])])]
+    };
+    let bm_kv = |item_id: PyRep, expiry: PyRep, subfolder_id: PyRep| {
+        PyRep::keyval([
+            ("bookmarkID", PyRep::Integer(1)),
+            ("ownerID", PyRep::Integer(90_000_001)),
+            ("creatorID", PyRep::Integer(90_000_001)),
+            ("itemID", item_id),
+            ("locationID", PyRep::Integer(30_000_142)),
+            ("solarSystemID", PyRep::Integer(30_000_142)),
+            ("typeID", PyRep::Integer(5)),
+            ("created", PyRep::Integer(1_335_000_000_000_000_00)),
+            ("expiry", expiry),
+            ("folderID", PyRep::Integer(1)),
+            ("subfolderID", subfolder_id),
+            ("label", PyRep::String("Safe Spot".into())),
+            ("memo", PyRep::String("".into())),
+            ("note", PyRep::String("".into())),
+            ("flag", PyRep::Integer(0)),
+            ("isShared", PyRep::Bool(true)),
+            ("x", PyRep::Real(0.0)),
+            ("y", PyRep::Real(0.0)),
+            ("z", PyRep::Real(0.0)),
+        ])
+    };
+
+    let mut out = Vec::with_capacity(29);
+    for item_id in [PyRep::None, PyRep::Integer(60_003_760)] {
+        for expiry in [PyRep::None, PyRep::Integer(1_335_003_600_000_000_00)] {
+            for subfolder_id in [PyRep::None, PyRep::Integer(2)] {
+                let kv = bm_kv(item_id.clone(), expiry.clone(), subfolder_id.clone());
+                out.push(wrap("bookmarksAdded", PyRep::List(vec![kv.clone()])));
+                out.push(wrap("bookmarksUpdated", PyRep::List(vec![kv.clone()])));
+                out.push(wrap(
+                    "bookmarksMoved",
+                    PyRep::Tuple(vec![
+                        PyRep::List(vec![kv]),
+                        PyRep::Integer(1),
+                        PyRep::Integer(2),
+                    ]),
+                ));
+            }
+        }
+    }
+    out.push(wrap(
+        "bookmarksRemoved",
+        PyRep::List(vec![PyRep::Integer(1)]),
+    ));
+    out.push(wrap(
+        "folderUpdated",
+        PyRep::Tuple(vec![
+            PyRep::String("Shared Ops".into()),
+            PyRep::String("".into()),
+        ]),
+    ));
+    out.push(wrap(
+        "subfolderAdded",
+        PyRep::keyval([
+            ("subfolderID", PyRep::Integer(2)),
+            ("folderID", PyRep::Integer(1)),
+            ("subfolderName", PyRep::String("Tactical".into())),
+        ]),
+    ));
+    out.push(wrap(
+        "subfolderUpdated",
+        PyRep::Tuple(vec![
+            PyRep::Integer(2),
+            PyRep::String("Tactical".into()),
+        ]),
+    ));
+    out.push(wrap("subfolderRemoved", PyRep::Integer(2)));
+    out
+}
+
 define_notifications! {
     DoSimClockRebase => "DoSimClockRebase" ("solarsystemid2") {
         fields: { times: (SimFileTime, SimFileTime) },
@@ -4716,25 +4800,10 @@ define_notifications! {
         fields: { folder_id: i64 },
         samples: || vec![vec![PyRep::Integer(1)]],
     },
-    OnSharedBookmarksFolderUpdated => "OnSharedBookmarksFolderUpdated" ("corpid") {
+    OnSharedBookmarksFolderUpdated => "OnSharedBookmarksFolderUpdated" ("charid") {
         fields: { updates: PyRep },
-        // Accepts V24 tuple payloads plus pre-`client_compat` `List[Integer]` (`client_compat.rs:481`);
-        // scalar `Integer`/`Bool` updates (`FolderChanged`) are allowlisted in `INCOMPLETE_SAMPLE_EVENTS`.
-        samples: || vec![
-            vec![PyRep::List(vec![PyRep::Tuple(vec![
-                PyRep::Tuple(vec![PyRep::Integer(1)]),
-                PyRep::String("FolderChanged".into()),
-                PyRep::Tuple(vec![
-                    PyRep::List(vec![PyRep::keyval([("bookmarkID", PyRep::Integer(1))])]),
-                    PyRep::List(vec![PyRep::Integer(1)]),
-                ]),
-            ])])],
-            vec![PyRep::List(vec![PyRep::Tuple(vec![
-                PyRep::Tuple(vec![PyRep::Integer(1)]),
-                PyRep::String("FolderChanged".into()),
-                PyRep::List(vec![PyRep::Integer(1)]),
-            ])])],
-        ],
+        // Canonical V24 `bookmarkConst` shared-bookmark folder update variants (`bookmarkSvc.pyj:222`).
+        samples: sample_shared_bookmarks_folder_updated_variants,
     },
     OnSharedBookmarksFoldersAccessChanged => "OnSharedBookmarksFoldersAccessChanged" ("charid") {
         fields: { access_changed: PyRep },
