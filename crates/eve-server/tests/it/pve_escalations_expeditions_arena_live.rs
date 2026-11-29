@@ -39,8 +39,8 @@ async fn ok(ctx: &ServerContext, p: &mut LivePilot, svc: &str, m: &str, args: &[
     rpc(ctx, p, svc, m, args).await.unwrap_or_else(|e| panic!("{svc}.{m} failed: {e:?}"))
 }
 async fn bind_oid(ctx: &ServerContext, p: &mut LivePilot, svc: &str, arg: PyRep) -> u64 {
-    let PyRep::Tuple(parts) = ok(ctx, p, svc, "MachoBindObject", &[arg, PyRep::None]).await else { panic!("bind tuple") };
-    parts[0].as_i64().expect("bound oid") as u64
+    let rep = ok(ctx, p, svc, "MachoBindObject", &[arg, PyRep::None]).await;
+    eve_testkit::client_harness::extract_bound_id_from_wire_rep(&rep).expect("bound oid")
 }
 fn drain(ctx: &ServerContext, p: &mut LivePilot) -> Vec<(String, Vec<PyRep>)> {
     let mut out = p.sess.drain_notifications();

@@ -248,8 +248,8 @@ async fn test_pve_homefront_storms_drifter_hives_triglavian_and_interference() {
 
     let jita_sys = ctx.systems.get_or_spawn(30_000_142);
     jita_sys.set_ball_position(ship_id, hf_st.site_position + DVec3::new(500.0, 0.0, 0.0)).await;
-    let PyRep::Tuple(bound_jita) = ctx.dispatch_rpc(&mut sess, "beyonce", None, "MachoBindObject", &[PyRep::Integer(30_000_142), PyRep::None], &kw, None).await.expect("bind beyonce") else { panic!("Expected tuple") };
-    let jita_beyonce = bound_jita[0].as_i64().unwrap() as u64;
+    let bound_jita = ctx.dispatch_rpc(&mut sess, "beyonce", None, "MachoBindObject", &[PyRep::Integer(30_000_142), PyRep::None], &kw, None).await.expect("bind beyonce");
+    let jita_beyonce = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bound_jita).expect("jita beyonce bound id");
     ctx.dispatch_rpc(&mut sess, "beyonce", Some(jita_beyonce), "ActivateAccelerationGate", &[PyRep::Integer(hf_st.outer_gate_ball_id)], &kw, None).await.expect("ActivateAccelerationGate in Rifter");
 
     let rock_id = match eve_server::services::pve_homefront_sites::get_homefront_runtime_state(&ctx, hf_inst_id).unwrap().progress {

@@ -504,18 +504,15 @@ async fn test_shipping_storage_proximity_and_fleetmate_transfer() {
         &mut sess, "invbroker", None, "MachoBindObject",
         &[PyRep::Tuple(vec![PyRep::Integer(sys_id as i64), PyRep::Integer(15)]), PyRep::None], &kw, None,
     ).await.expect("bind invbroker");
-    let mgr = match bind {
-        PyRep::Tuple(parts) => parts[0].as_i64().unwrap() as u64,
-        PyRep::Integer(i) => i as u64,
-        _ => panic!("unexpected bind rep"),
-    };
+    let mgr = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bind)
+        .expect("bound invbroker id");
 
     // Access within 2,000 m succeeds
     let inv_ok = ctx.dispatch_rpc(
         &mut sess, "invbroker", Some(mgr), "GetInventoryFromId",
         &[PyRep::Integer(container_id), PyRep::Integer(0)], &kw, None,
     ).await.expect("GetInventoryFromId in range succeeds");
-    assert!(inv_ok.as_i64().is_some());
+    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&inv_ok).is_some());
 
     // 3. Move caller > 5,000 m away (to 10,000 m): GetInventoryFromId must fail
     let _ = sys_handle.spawn_ball(Ball {

@@ -762,7 +762,8 @@ async fn test_station_direct_trade_window() {
     let p1_bal_before = balance(&ctx, P1);
     let p2_bal_before = balance(&ctx, P2);
 
-    let init_bid = rpc(&ctx, &mut s1, "trademgr", "InitiateTrade", &[PyRep::Integer(P2)]).await.expect("InitiateTrade").as_i64().unwrap();
+    let init_rep = rpc(&ctx, &mut s1, "trademgr", "InitiateTrade", &[PyRep::Integer(P2)]).await.expect("InitiateTrade");
+    let init_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&init_rep).expect("InitiateTrade bound id") as i64;
     let trade_id = kv_i64(&rpc(&ctx, &mut s1, "trademgr", "List", &[PyRep::Integer(init_bid)]).await.expect("List trade"), "tradeContainerID");
 
     let overflow_qty = (1i64 << 32) - 1000;
@@ -824,7 +825,8 @@ async fn test_station_direct_trade_window() {
     let p2_bal_before_partial = balance(&ctx, P2);
     let total_isk_before = p1_bal_before_partial.0 + p2_bal_before_partial.0;
 
-    let init_bid2 = rpc(&ctx, &mut s1, "trademgr", "InitiateTrade", &[PyRep::Integer(P2)]).await.expect("InitiateTrade 2").as_i64().unwrap();
+    let init_rep2 = rpc(&ctx, &mut s1, "trademgr", "InitiateTrade", &[PyRep::Integer(P2)]).await.expect("InitiateTrade 2");
+    let init_bid2 = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&init_rep2).expect("InitiateTrade 2 bound id") as i64;
     let trade_id2 = kv_i64(&rpc(&ctx, &mut s1, "trademgr", "List", &[PyRep::Integer(init_bid2)]).await.expect("List trade 2"), "tradeContainerID");
 
     rpc(&ctx, &mut s1, "trademgr", "AddItem", &[PyRep::Integer(trade_id2), PyRep::Integer(p1_partial_item), PyRep::Integer(30)]).await.expect("AddItem partial");

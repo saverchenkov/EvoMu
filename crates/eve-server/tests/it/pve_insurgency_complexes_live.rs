@@ -176,8 +176,8 @@ async fn spawn_live_pilot(ctx: &ServerContext, sid: u64, cid: i64, sys_id: u32, 
     }
     rpc(ctx, &mut sess, "stationSvc", "Undock", &[]).await.expect("Undock");
     slash(ctx, &mut sess, &format!("/tr {sys_id}")).await;
-    let PyRep::Tuple(parts) = rpc(ctx, &mut sess, "beyonce", "MachoBindObject", &[PyRep::Integer(i64::from(sys_id)), PyRep::None]).await.expect("beyonce bind") else { panic!() };
-    let mut pilot = LivePilot { sess, char_id: cid, ship_id, beyonce: parts[0].as_i64().unwrap() as u64 };
+    let bind = rpc(ctx, &mut sess, "beyonce", "MachoBindObject", &[PyRep::Integer(i64::from(sys_id)), PyRep::None]).await.expect("beyonce bind");
+    let mut pilot = LivePilot { sess, char_id: cid, ship_id, beyonce: eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bind).expect("beyonce bound id") };
     let mut guns = Vec::new();
     if gun_tid > 0 {
         for _ in 0..6 {
@@ -225,7 +225,8 @@ async fn travel_to(ctx: &ServerContext, p: &mut LivePilot, target_sys: u32) {
         } else { slash(ctx, &mut p.sess, &format!("/tr {target_sys}")).await; }
         slash(ctx, &mut p.sess, "/heal").await;
     }
-    if let PyRep::Tuple(parts) = rpc(ctx, &mut p.sess, "beyonce", "MachoBindObject", &[PyRep::Integer(i64::from(target_sys)), PyRep::None]).await.expect("rebind beyonce") { p.beyonce = parts[0].as_i64().unwrap() as u64; }
+    let rebind = rpc(ctx, &mut p.sess, "beyonce", "MachoBindObject", &[PyRep::Integer(i64::from(target_sys)), PyRep::None]).await.expect("rebind beyonce");
+    if let Some(bid) = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&rebind) { p.beyonce = bid; }
 }
 
 async fn warp_to_target(ctx: &ServerContext, p: &mut LivePilot, stuff: &str, item_id: i64, min_range: f64) -> Result<(), BridgeRpcError> {
@@ -443,11 +444,13 @@ async fn loot_wreck_via_invbroker(ctx: &ServerContext, p: &mut LivePilot, wreck_
         }
         fly_near_point(ctx, p, wpos, 1_500.0, 12.0).await;
     }
-    let PyRep::Tuple(bparts) = rpc(ctx, &mut p.sess, "invbroker", "MachoBindObject", &[PyRep::Integer(i64::from(sys_id)), PyRep::Integer(0)]).await.expect("bind invbroker") else { panic!() };
-    let sys_inv = bparts[0].as_i64().unwrap() as u64;
-    let wreck_inv = rpc_bound(ctx, &mut p.sess, "invbroker", sys_inv, "GetInventoryFromId", &[PyRep::Integer(wreck_id), PyRep::Integer(0)]).await.expect("GetInventoryFromId wreck").as_i64().unwrap() as u64;
+    let bparts = rpc(ctx, &mut p.sess, "invbroker", "MachoBindObject", &[PyRep::Integer(i64::from(sys_id)), PyRep::Integer(0)]).await.expect("bind invbroker");
+    let sys_inv = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bparts).expect("invbroker bound id");
+    let wreck_inv_rep = rpc_bound(ctx, &mut p.sess, "invbroker", sys_inv, "GetInventoryFromId", &[PyRep::Integer(wreck_id), PyRep::Integer(0)]).await.expect("GetInventoryFromId wreck");
+    let wreck_inv = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&wreck_inv_rep).expect("wreck inv bound id");
     let list_rep = rpc_bound(ctx, &mut p.sess, "invbroker", wreck_inv, "List", &[PyRep::Integer(0)]).await.expect("List wreck");
-    let ship_inv = rpc_bound(ctx, &mut p.sess, "invbroker", sys_inv, "GetInventoryFromId", &[PyRep::Integer(p.ship_id), PyRep::Integer(0)]).await.expect("GetInventoryFromId ship").as_i64().unwrap() as u64;
+    let ship_inv_rep = rpc_bound(ctx, &mut p.sess, "invbroker", sys_inv, "GetInventoryFromId", &[PyRep::Integer(p.ship_id), PyRep::Integer(0)]).await.expect("GetInventoryFromId ship");
+    let ship_inv = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&ship_inv_rep).expect("ship inv bound id");
     let mut looted = Vec::new();
     for entry in list_rep.crowset_rows().unwrap_or(&[]) {
         let (iid, tid) = (entry.dbrow_get("itemID").or_else(|| entry.dict_get("itemID")).and_then(PyRep::as_i64).unwrap_or(0), entry.dbrow_get("typeID").or_else(|| entry.dict_get("typeID")).and_then(PyRep::as_i64).unwrap_or(0) as u32);

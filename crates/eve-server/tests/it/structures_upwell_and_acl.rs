@@ -3774,10 +3774,11 @@ async fn test_structure_control_immobility_and_direct_structure_profile_save() {
     assert_eq!(gunner_sess.ship_id, Some(st_id));
 
     // Bind beyonce to RANCER and verify all navigation, warp, dock, and filament RPCs reject while controlling st_id (BF-03)
-    let PyRep::Tuple(outer) = rpc(&ctx, &mut gunner_sess, "beyonce", "MachoBindObject", &[PyRep::Integer(i64::from(RANCER)), PyRep::None]).await.unwrap() else {
-        panic!("expected Tuple from MachoBindObject");
-    };
-    let gunner_bind_id = outer[0].as_i64().map(|v| v as u64);
+    let gunner_bind = rpc(&ctx, &mut gunner_sess, "beyonce", "MachoBindObject", &[PyRep::Integer(i64::from(RANCER)), PyRep::None]).await.unwrap();
+    let gunner_bind_id = Some(
+        eve_testkit::client_harness::extract_bound_id_from_wire_rep(&gunner_bind)
+            .expect("gunner beyonce bound id"),
+    );
 
     assert_eq!(ctx.dispatch_rpc(&mut gunner_sess, "beyonce", gunner_bind_id, "CmdGotoPoint", &[PyRep::Real(0.0), PyRep::Real(0.0), PyRep::Real(0.0)], &HashMap::new(), None).await.unwrap_err().code, "StructureCannotNavigate");
     assert_eq!(ctx.dispatch_rpc(&mut gunner_sess, "beyonce", gunner_bind_id, "CmdGotoDirection", &[PyRep::Real(1.0), PyRep::Real(0.0), PyRep::Real(0.0)], &HashMap::new(), None).await.unwrap_err().code, "StructureCannotNavigate");
@@ -3815,10 +3816,11 @@ async fn test_structure_control_immobility_and_direct_structure_profile_save() {
         mode: MovementMode::Stop,
     }).await.unwrap();
     ctx.sync_session(&mut owner_sess);
-    let PyRep::Tuple(free_outer) = rpc(&ctx, &mut owner_sess, "beyonce", "MachoBindObject", &[PyRep::Integer(i64::from(RANCER)), PyRep::None]).await.unwrap() else {
-        panic!("expected Tuple from MachoBindObject");
-    };
-    let free_bind_id = free_outer[0].as_i64().map(|v| v as u64);
+    let free_bind = rpc(&ctx, &mut owner_sess, "beyonce", "MachoBindObject", &[PyRep::Integer(i64::from(RANCER)), PyRep::None]).await.unwrap();
+    let free_bind_id = Some(
+        eve_testkit::client_harness::extract_bound_id_from_wire_rep(&free_bind)
+            .expect("owner beyonce bound id"),
+    );
     ctx.dispatch_rpc(&mut owner_sess, "beyonce", free_bind_id, "CmdGotoPoint", &[PyRep::Real(0.0), PyRep::Real(0.0), PyRep::Real(0.0)], &HashMap::new(), None).await.expect("normal ship CmdGotoPoint succeeds");
 }
 

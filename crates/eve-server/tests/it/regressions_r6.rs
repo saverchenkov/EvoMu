@@ -541,7 +541,7 @@ async fn test_review_r6_np0_np1_regressions() {
     .unwrap();
     ctx.advance_secs(10);
     let jita_h = ctx.systems.get_or_spawn(30_000_142);
-    let PyRep::Tuple(beyonce_bind) = ctx
+    let beyonce_bind = ctx
         .dispatch_rpc(
             &mut s1,
             "beyonce",
@@ -552,11 +552,9 @@ async fn test_review_r6_np0_np1_regressions() {
             None,
         )
         .await
-        .expect("bind beyonce in Jita")
-    else {
-        panic!("Expected bind tuple");
-    };
-    let beyonce_oid = beyonce_bind[0].as_i64().unwrap() as u64;
+        .expect("bind beyonce in Jita");
+    let beyonce_oid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&beyonce_bind)
+        .expect("beyonce bound id");
     let _ = jita_h
         .add_target_lock(
             s1.ship_id.unwrap(),

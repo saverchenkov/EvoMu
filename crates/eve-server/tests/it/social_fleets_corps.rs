@@ -602,10 +602,8 @@ async fn test_so2_fleet_manager_hierarchy_broadcast_and_fleet_warp() {
         )
         .await
         .expect("Bind fleetObjectHandler");
-    let PyRep::Tuple(bind_tuple) = &bind_rep else {
-        panic!("Expected Tuple from MachoBindObject")
-    };
-    let fleet_bound_id = bind_tuple[0].as_i64().expect("bound_id integer") as u64;
+    let fleet_bound_id = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bind_rep)
+        .expect("fleetObjectHandler bound id");
 
     // 3. Hierarchy on bound fleetObjectHandler: CreateWing and CreateSquad, then verify structure via GetInitState
     let wing_rep = ctx
@@ -745,10 +743,8 @@ async fn test_so2_fleet_manager_hierarchy_broadcast_and_fleet_warp() {
         )
         .await
         .expect("Bind fleetObjectHandler for Pilot 2");
-    let PyRep::Tuple(bind2_tuple) = &bind2_rep else {
-        panic!()
-    };
-    let fleet_bound_id2 = bind2_tuple[0].as_i64().unwrap() as u64;
+    let fleet_bound_id2 = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bind2_rep)
+        .expect("fleetObjectHandler bound id 2");
 
     // Move Pilot 2 into Wing 2 ("Skirmish Wing"), Squad 2 ("Interceptors") as SquadMember (role 4)
     ctx.dispatch_rpc(

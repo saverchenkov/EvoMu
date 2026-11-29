@@ -1945,7 +1945,8 @@ async fn edge_probe_scanning_and_dscan_validation_and_rbac() {
     )
     .await
     .expect("GetSystemScanMgr own sys");
-    let scan_oid = scan_rep.dict_get("boundID").and_then(|v| v.as_i64()).unwrap_or(0) as u64;
+    let scan_oid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_rep)
+        .expect("bound scanMgr id");
     let err_not_in_space = "NotInSpace";
     let err_no_active_probes = "NoActiveProbes";
     let err_invalid_probe_state = "InvalidProbeState";
@@ -1987,10 +1988,8 @@ async fn edge_probe_scanning_and_dscan_validation_and_rbac() {
     let gm_scan_rep = rpc(&ctx, &mut gm.sess, "scanMgr", "GetSystemScanMgr", &[])
         .await
         .expect("GM GetSystemScanMgr");
-    let gm_scan_oid = gm_scan_rep
-        .dict_get("boundID")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0) as u64;
+    let gm_scan_oid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&gm_scan_rep)
+        .expect("bound GM scanMgr id");
     assert_eq!(
         rpc_bound(&ctx, &mut gm.sess, "scanMgr", gm_scan_oid, "SetActivityState", &[PyRep::Integer(99)])
             .await
@@ -2066,7 +2065,8 @@ async fn edge_probe_scanning_and_dscan_validation_and_rbac() {
     let scan_gm = rpc(&ctx, &mut gm.sess, "scanMgr", "GetSystemScanMgr", &[])
         .await
         .expect("GM GetSystemScanMgr");
-    let gm_scan_oid = scan_gm.dict_get("boundID").and_then(|v| v.as_i64()).unwrap_or(0) as u64;
+    let gm_scan_oid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_gm)
+        .expect("bound GM scanMgr id");
     let bad_coords = PyRep::Dict(vec![(
         PyRep::Integer(first_probe_id),
         PyRep::keyval([(

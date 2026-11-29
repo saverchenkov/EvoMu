@@ -816,10 +816,9 @@ async fn run_shard5_disruptive_lance_phase(
     // Move Falcon out of Disruptive Lance collateral beam corridor (`2,500 m` / `10,000 m`) before firing (#697/#583).
     fast_warp_to(ctx, &mut s.cyno_null_sess, null_gate, 100_000.0).await;
 
-    let p2_beyonce = match rpc(ctx, p2, "beyonce", "MachoBindObject", &[PyRep::Integer(i64::from(s.null_sys_id)), PyRep::None]).await.unwrap() {
-        PyRep::Tuple(parts) => parts[0].as_i64().unwrap() as u64,
-        _ => panic!("p2 beyonce bind tuple"),
-    };
+    let p2_bind = rpc(ctx, p2, "beyonce", "MachoBindObject", &[PyRep::Integer(i64::from(s.null_sys_id)), PyRep::None]).await.unwrap();
+    let p2_beyonce = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&p2_bind)
+        .expect("p2 beyonce bound id");
     let dl_shield0 = s.null_sys.get_combat_state(s.p2_stab).await.unwrap().unwrap().shield_hp;
     rpc(ctx, &mut s.lancer_sess, "dogmaIM", "Activate", &[PyRep::Integer(s.siege_id)]).await.unwrap();
     let dl_res = rpc(ctx, &mut s.lancer_sess, "dogmaIM", "Activate", &[PyRep::Integer(s.dlance_id), PyRep::String("default".into()), PyRep::Integer(s.p2_stab)]).await.unwrap();

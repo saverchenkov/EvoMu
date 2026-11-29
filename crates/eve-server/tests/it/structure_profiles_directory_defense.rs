@@ -2970,12 +2970,13 @@ async fn test_mobile_scan_inhibitor_and_mobile_siphon_unit_end_to_end() {
             })
             .collect(),
     );
-    let scan_bound = rpc(&ctx, &mut scanner_sess, "scanMgr", "GetSystemScanMgr", &[])
+    let scan_rep = rpc(&ctx, &mut scanner_sess, "scanMgr", "GetSystemScanMgr", &[])
         .await
-        .unwrap()
-        .dict_get("boundID")
-        .and_then(|v| v.as_i64())
-        .map(|v| v as u64);
+        .unwrap();
+    let scan_bound = Some(
+        eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_rep)
+            .expect("bound scanMgr id"),
+    );
     let PyRep::List(cmb_rows) = rpc_bound(&ctx, &mut scanner_sess, "scanMgr", scan_bound, "RequestScans", &[probe_dict])
         .await
         .unwrap()
@@ -3180,7 +3181,7 @@ async fn test_mobile_scan_inhibitor_and_mobile_siphon_unit_end_to_end() {
             .unwrap(),
         PyRep::Bool(true)
     );
-    let PyRep::Tuple(bind_parts) = rpc(
+    let inv_bind = rpc(
         &ctx,
         &mut looter_sess,
         "invbroker",
@@ -3188,23 +3189,22 @@ async fn test_mobile_scan_inhibitor_and_mobile_siphon_unit_end_to_end() {
         &[PyRep::Tuple(vec![PyRep::Integer(LOWSEC_AMAMAKE as i64), PyRep::Integer(5)]), PyRep::None],
     )
     .await
-    .expect("Bind solar-system invbroker") else {
-        panic!("expected MachoBindObject tuple");
-    };
-    let sys_inv_mgr = bind_parts[0].as_i64().unwrap() as u64;
+    .expect("Bind solar-system invbroker");
+    let sys_inv_mgr = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&inv_bind)
+        .expect("bound invbroker id");
+    let ship_inv_rep = rpc_bound(
+        &ctx,
+        &mut looter_sess,
+        "invbroker",
+        Some(sys_inv_mgr),
+        "GetInventoryFromId",
+        &[PyRep::Integer(850_012), PyRep::Integer(0)],
+    )
+    .await
+    .expect("GetInventoryFromId looter ship");
     let ship_inv_bound = Some(
-        rpc_bound(
-            &ctx,
-            &mut looter_sess,
-            "invbroker",
-            Some(sys_inv_mgr),
-            "GetInventoryFromId",
-            &[PyRep::Integer(850_012), PyRep::Integer(0)],
-        )
-        .await
-        .expect("GetInventoryFromId looter ship")
-        .as_i64()
-        .unwrap() as u64,
+        eve_testkit::client_harness::extract_bound_id_from_wire_rep(&ship_inv_rep)
+            .expect("bound looter ship inventory id"),
     );
 
     rpc(&ctx, &mut siphon_sess, "entity", "CmdUnanchor", &[PyRep::Integer(siphon_id)])

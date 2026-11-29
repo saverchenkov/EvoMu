@@ -374,7 +374,7 @@ async fn test_session_change_timer_triggers_and_coverage() {
     let unbound_err = rpc(&ctx, &mut sess, "beyonce", "CmdGotoPoint", &[PyRep::Real(100.0), PyRep::Real(200.0), PyRep::Real(300.0)]).await;
     assert!(unbound_err.is_err(), "unbound CmdGotoPoint must fail");
     assert!(dest_handle.get_combat_state(ship_id).await.unwrap().unwrap().is_protected(), "Failed movement RPC must preserve protection");
-    let beyonce_bid = match rpc(
+    let beyonce_bind = rpc(
         &ctx,
         &mut sess,
         "beyonce",
@@ -382,11 +382,9 @@ async fn test_session_change_timer_triggers_and_coverage() {
         &[PyRep::Integer(i64::from(dest_sys_id)), PyRep::None],
     )
     .await
-    .expect("beyonce.MachoBindObject")
-    {
-        PyRep::Tuple(parts) => parts[0].as_i64().expect("bound_id") as u64,
-        other => panic!("expected MachoBindObject tuple, got {other:?}"),
-    };
+    .expect("beyonce.MachoBindObject");
+    let beyonce_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&beyonce_bind)
+        .expect("beyonce bound_id");
     ctx.dispatch_rpc(
         &mut sess,
         "beyonce",

@@ -508,8 +508,8 @@ async fn test_live_pve_mission_complete_rewards_bonus_standings_and_items() {
         )
         .await
         .expect("bind career agent");
-    let PyRep::Tuple(bc_tup) = bind_c else { panic!() };
-    let career_oid = bc_tup[0].as_i64().unwrap() as u64;
+    let career_oid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bind_c)
+        .expect("career agent bound id");
 
     let offer_c = ctx
         .dispatch_rpc(&mut sess_c, "agentMgr", Some(career_oid), "DoAction", &[PyRep::Integer(2)], &kw, None)
@@ -608,8 +608,8 @@ async fn test_live_pve_mission_complete_rewards_bonus_standings_and_items() {
         )
         .await
         .expect("bind sec agent");
-    let PyRep::Tuple(bs_tup) = bind_s else { panic!() };
-    let sec_oid = bs_tup[0].as_i64().unwrap() as u64;
+    let sec_oid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bind_s)
+        .expect("sec agent bound id");
 
     let offer_s = ctx
         .dispatch_rpc(&mut sess_s, "agentMgr", Some(sec_oid), "DoAction", &[PyRep::Integer(2)], &kw, None)

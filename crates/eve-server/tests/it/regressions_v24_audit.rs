@@ -1331,8 +1331,7 @@ async fn playtest_batch_i_autofit_slash_notifications_and_dogma_get_all_info() {
         )
         .await
         .expect("MachoBindObject");
-    let PyRep::Tuple(parts) = &bind else { panic!("MachoBindObject 2-tuple") };
-    let mgr = parts[0].as_i64().expect("mgr bound id") as u64;
+    let mgr = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bind).expect("mgr bound id");
     let ship_inv = ctx
         .dispatch_rpc(
             &mut sess,
@@ -1345,7 +1344,7 @@ async fn playtest_batch_i_autofit_slash_notifications_and_dogma_get_all_info() {
         )
         .await
         .expect("GetInventoryFromId(ship)");
-    let ship_bid = ship_inv.as_i64().expect("ship bound id") as u64;
+    let ship_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&ship_inv).expect("ship bound id");
 
     ctx.dispatch_rpc(
         &mut sess,
@@ -1576,10 +1575,8 @@ async fn inventory_autofit_slash_fit_undock_dock_and_mining_ledger_regressions()
         )
         .await
         .expect("MachoBindObject invbroker");
-    let PyRep::Tuple(bind_parts) = &bind_rep else {
-        panic!("expected MachoBindObject 2-tuple");
-    };
-    let mgr_bid = bind_parts[0].as_i64().expect("invbroker mgr bound id") as u64;
+    let mgr_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bind_rep)
+        .expect("invbroker mgr bound id");
 
     let ship_inv = ctx
         .dispatch_rpc(
@@ -1593,7 +1590,8 @@ async fn inventory_autofit_slash_fit_undock_dock_and_mining_ledger_regressions()
         )
         .await
         .expect("bind ship inv");
-    let ship_bid = ship_inv.as_i64().expect("ship bound id") as u64;
+    let ship_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&ship_inv)
+        .expect("ship bound id");
     let hangar_inv = ctx
         .dispatch_rpc(
             &mut sess,
@@ -1606,7 +1604,8 @@ async fn inventory_autofit_slash_fit_undock_dock_and_mining_ledger_regressions()
         )
         .await
         .expect("bind station hangar inv");
-    let hangar_bid = hangar_inv.as_i64().expect("station hangar bound id") as u64;
+    let hangar_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&hangar_inv)
+        .expect("station hangar bound id");
 
     let _ = ctx.drain_notifications_for_char(char_id);
     // Fit first unpackaged qty=1 turret via MultiAdd flagAutoFit (0)

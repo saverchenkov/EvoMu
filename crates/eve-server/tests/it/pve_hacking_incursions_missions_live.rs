@@ -96,8 +96,8 @@ async fn gm_hacker_in_space(ctx: &ServerContext, sess_id: u64, char_id: i64) -> 
         )
         .await
         .expect("beyonce.MachoBindObject");
-    let PyRep::Tuple(bound) = bind else { panic!() };
-    let beyonce = bound[0].as_i64().unwrap() as u64;
+    let beyonce = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bind)
+        .expect("beyonce bound id");
     ctx.advance_secs(31);
     let sys0 = ctx.systems.get_or_spawn(JITA_SYS);
     for _ in 0..35 {

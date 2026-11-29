@@ -115,7 +115,8 @@ async fn login_and_select(
 }
 
 fn bound_id_of(rep: &PyRep) -> u64 {
-    rep.as_i64().expect("bound object id integer") as u64
+    eve_testkit::client_harness::extract_bound_id_from_wire_rep(rep)
+        .unwrap_or_else(|| panic!("expected bound object id, got {rep:?}"))
 }
 
 async fn bind_station_inv_mgr(

@@ -192,8 +192,9 @@ async fn gm_pilot_fitted_in_space(
     assert_eq!(undock_rep.dict_get("solarSystemID").and_then(|v| v.as_i64()), Some(i64::from(JITA_SYS)), "Undock reply: {undock_rep:?}");
     let tr_rep = common::slash_cmd(ctx, &mut sess, &format!("/tr {sys_id}")).await;
     assert!(matches!(tr_rep, PyRep::KeyVal(_) | PyRep::Dict(_)), "/tr {sys_id} reply: {tr_rep:?}");
-    let PyRep::Tuple(bound) = ok(ctx, &mut sess, "beyonce", "MachoBindObject", &[int(i64::from(sys_id)), PyRep::None]).await else { panic!("bind") };
-    let beyonce = bound[0].as_i64().unwrap() as u64;
+    let bound = ok(ctx, &mut sess, "beyonce", "MachoBindObject", &[int(i64::from(sys_id)), PyRep::None]).await;
+    let beyonce = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bound)
+        .expect("beyonce bound id");
     ctx.advance_secs(70);
     let h = ctx.systems.get_or_spawn(sys_id);
     h.step_manual(10.0).await.unwrap();
@@ -217,9 +218,11 @@ async fn list_bound_inv(ctx: &ServerContext, sess: &mut SessionState, loc_id: i6
         rpc(ctx, sess, "invbroker", "List", &list_args).await?
     } else {
         let mgr_loc = sess.station_id.or(sess.structure_id).or_else(|| sess.solar_system_id.map(i64::from)).unwrap();
-        let PyRep::Tuple(m) = ok(ctx, sess, "invbroker", "MachoBindObject", &[int(mgr_loc), PyRep::None]).await else { return Ok(Vec::new()); };
-        let inv_mgr = m[0].as_i64().unwrap() as u64;
-        let cont_id = ctx.dispatch_rpc(sess, "invbroker", Some(inv_mgr), "GetInventoryFromId", &[int(loc_id), int(0)], &HashMap::new(), None).await?.as_i64().unwrap() as u64;
+        let m = ok(ctx, sess, "invbroker", "MachoBindObject", &[int(mgr_loc), PyRep::None]).await;
+        let Some(inv_mgr) = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&m) else { return Ok(Vec::new()); };
+        let cont_rep = ctx.dispatch_rpc(sess, "invbroker", Some(inv_mgr), "GetInventoryFromId", &[int(loc_id), int(0)], &HashMap::new(), None).await?;
+        let cont_id = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&cont_rep)
+            .expect("container bound id");
         ctx.dispatch_rpc(sess, "invbroker", Some(cont_id), "List", &list_args, &HashMap::new(), None).await?
     };
     Ok(rep.crowset_rows().unwrap_or_default().to_vec())
@@ -743,8 +746,9 @@ async fn test_homefront_drifter_hives_and_triglavian_sites_live() {
     ctx.advance_secs(31);
     let hf1_undock = ok(&ctx, &mut hf1.sess, "stationSvc", "Undock", &[]).await;
     assert_eq!(hf1_undock.dict_get("solarSystemID").and_then(|v| v.as_i64()), Some(i64::from(JITA_SYS)), "Undock reply: {hf1_undock:?}");
-    let PyRep::Tuple(rebound) = ok(&ctx, &mut hf1.sess, "beyonce", "MachoBindObject", &[int(i64::from(JITA_SYS)), PyRep::None]).await else { panic!("rebind beyonce") };
-    hf1.beyonce = rebound[0].as_i64().unwrap() as u64;
+    let rebound = ok(&ctx, &mut hf1.sess, "beyonce", "MachoBindObject", &[int(i64::from(JITA_SYS)), PyRep::None]).await;
+    hf1.beyonce = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&rebound)
+        .expect("rebind beyonce");
     hf1.ship_id = hf1_venture_id;
     assert_eq!(hf1.sess.ship_id, Some(hf1_venture_id));
     assert_eq!(hf1.sess.fleet_id, Some(fid));
@@ -830,8 +834,9 @@ async fn test_homefront_drifter_hives_and_triglavian_sites_live() {
 
     let tr_eden_rep = common::slash_cmd(&ctx, &mut trig_p.sess, "/tr 30000012").await;
     assert!(matches!(tr_eden_rep, PyRep::KeyVal(_) | PyRep::Dict(_)), "/tr 30000012 reply: {tr_eden_rep:?}");
-    let PyRep::Tuple(eden_bound) = ok(&ctx, &mut trig_p.sess, "beyonce", "MachoBindObject", &[int(30_000_012), PyRep::None]).await else { panic!("rebind beyonce for 30000012") };
-    trig_p.beyonce = eden_bound[0].as_i64().unwrap() as u64;
+    let eden_bound = ok(&ctx, &mut trig_p.sess, "beyonce", "MachoBindObject", &[int(30_000_012), PyRep::None]).await;
+    trig_p.beyonce = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&eden_bound)
+        .expect("rebind beyonce for 30000012");
     ok(&ctx, &mut trig_p.sess, "dungeonInstanceCacheMgr", "GetCombatAnomalyInstances", &[]).await;
     let eden_boss_id = 1_897_700_000 + (30_000_012 * 100 + 1);
     let epos = ctx.systems.get_or_spawn(30_000_012).get_ball_snapshot(eden_boss_id).await.unwrap().unwrap().1.position;
