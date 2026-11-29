@@ -698,6 +698,19 @@ async fn activate_acceleration_gate_read_pure_on_invalid_calls_in_seeded_system(
         .into_iter()
         .next()
         .expect("eligible incursion constellation");
+    // Pre-wake constellation systems before seeding lazy incursion metadata so Track 4h's
+    // on-wake hydration (`1f348e765`) does not pre-hydrate `inc_npc_ball_id` prior to
+    // testing `#1435` lazy `ActivateAccelerationGate` spawning.
+    let const_sys_ids: Vec<_> = ctx
+        .sde
+        .solar_systems
+        .values()
+        .filter(|s| s.constellation_id == const_id)
+        .map(|s| s.solar_system_id)
+        .collect();
+    for s_id in const_sys_ids {
+        let _ = ctx.systems.get_or_spawn(s_id);
+    }
     crate::services::pve_special_sites::with_pve_special_reg(&ctx, |reg| {
         reg.initialized = true;
         crate::services::pve_incursion_sites::seed_incursion_for_constellation(&ctx, reg, const_id);
