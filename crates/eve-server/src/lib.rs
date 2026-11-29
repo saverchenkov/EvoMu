@@ -40,9 +40,9 @@ pub use services::inventory_fitting::{dna_to_fitting, fitting_to_dna, saved_fitt
 pub mod probe_test_helpers;
 
 #[cfg(any(test, feature = "testkit"))]
-pub(crate) use eve_db::{lock_test_env_read, TestEnvReadGuard};
+pub(crate) use eve_testkit::{lock_test_env_read, TestEnvReadGuard};
 #[cfg(test)]
-pub(crate) use eve_db::{lock_test_env_write, TestEnvWriteGuard};
+pub(crate) use eve_testkit::{lock_test_env_write, TestEnvWriteGuard};
 
 /// Resolves `eve_sde::SdeRegistry::default_db_path()` and invokes `f` under a shared test-env
 /// read guard so concurrent `EVOMU_SDE_PATH` poisoning tests cannot race with fallback loaders.

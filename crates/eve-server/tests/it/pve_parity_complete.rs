@@ -1147,7 +1147,7 @@ async fn test_wiki_pve_catalog_isolated_from_host_filesystem_unless_enabled() {
         }
     }
 
-    let _env_lock = eve_db::lock_test_env_write();
+    let _env_lock = eve_testkit::lock_test_env_write();
     let prev_val = std::env::var(WIKI_PVE_CONTENT_ENV_VAR).ok();
     let custom_did = 990_773_u32;
     let temp_path = std::env::temp_dir().join(format!(

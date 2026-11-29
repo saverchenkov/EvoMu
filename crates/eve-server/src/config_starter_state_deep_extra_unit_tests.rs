@@ -28,28 +28,6 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-struct ScopedEnv {
-    prev: Vec<(&'static str, Option<String>)>,
-}
-
-impl ScopedEnv {
-    fn capture(keys: &[&'static str]) -> Self {
-        let prev = keys.iter().map(|&k| (k, std::env::var(k).ok())).collect();
-        Self { prev }
-    }
-}
-
-impl Drop for ScopedEnv {
-    fn drop(&mut self) {
-        for (k, v) in self.prev.drain(..) {
-            match v {
-                Some(val) => std::env::set_var(k, val),
-                None => std::env::remove_var(k),
-            }
-        }
-    }
-}
-
 fn shared_sde() -> Arc<SdeRegistry> {
     static SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
     Arc::clone(SDE.get_or_init(|| {
@@ -68,50 +46,48 @@ fn fast_test_context(base_unix: u64) -> (Arc<ServerContext>, Arc<VirtualServerCl
 
 #[test]
 fn config_load_default_or_env_and_cwd_toml_paths() {
-    let _guard = crate::lock_test_env_write();
-    let keys = [
-        "EVOMU_CONFIG_PATH",
-        "EVOMU_SDE_PATH",
-        "EVOMU_DB_PATH",
-        "EVOMU_SNAPSHOT_PATH",
-        "EVOMU_ACCOUNTS",
-        "EVOMU_GM_ACCOUNT",
-        "EVOMU_QUASAR_GRPC_PORT",
-        "EVOMU_XMPP_PORT",
-        "EVEMU_XMPP_PORT",
-    ];
-    let _env = ScopedEnv::capture(&keys);
-    for k in keys {
-        std::env::remove_var(k);
-    }
+    let mut env: HashMap<String, String> = HashMap::new();
 
     // 1. Default when neither EVOMU_CONFIG_PATH nor ./evomu.toml is present, plus EVOMU_SNAPSHOT_PATH fallback
-    std::env::set_var("EVOMU_SNAPSHOT_PATH", "custom/snap.sqlite");
-    std::env::set_var("EVOMU_ACCOUNTS", "pilot_a:secret_a, invalid_entry, pilot_b:secret_b");
-    std::env::set_var("EVOMU_GM_ACCOUNT", "gm_boss:gm_secret");
-    std::env::set_var("EVOMU_QUASAR_GRPC_PORT", "26123");
-    let cfg = ServerConfig::load_default_or_env().expect("load default with env overrides");
+    env.insert("EVOMU_SNAPSHOT_PATH".into(), "custom/snap.sqlite".into());
+    env.insert(
+        "EVOMU_ACCOUNTS".into(),
+        "pilot_a:secret_a, invalid_entry, pilot_b:secret_b".into(),
+    );
+    env.insert("EVOMU_GM_ACCOUNT".into(), "gm_boss:gm_secret".into());
+    env.insert("EVOMU_QUASAR_GRPC_PORT".into(), "26123".into());
+    let cfg = ServerConfig::load_with_env_lookup(|k| env.get(k).cloned())
+        .expect("load default with env overrides");
     assert_eq!(cfg.world_db_path, "custom/snap.sqlite");
     assert_eq!(cfg.player_accounts.len(), 2);
     assert_eq!(cfg.admin_accounts.len(), 1);
     assert_eq!(cfg.quasar_grpc_port, 26_123);
 
     // 2. EVOMU_DB_PATH takes precedence over EVOMU_SNAPSHOT_PATH; whitespace EVOMU_SDE_PATH ignored; invalid gRPC port errors
-    std::env::set_var("EVOMU_DB_PATH", "override/world.sqlite");
-    std::env::set_var("EVOMU_SDE_PATH", "   ");
-    let cfg2 = ServerConfig::load_default_or_env().expect("db path overrides snapshot path");
+    env.insert("EVOMU_DB_PATH".into(), "override/world.sqlite".into());
+    env.insert("EVOMU_SDE_PATH".into(), "   ".into());
+    let cfg2 = ServerConfig::load_with_env_lookup(|k| env.get(k).cloned())
+        .expect("db path overrides snapshot path");
     assert_eq!(cfg2.world_db_path, "override/world.sqlite");
     assert_eq!(cfg2.sde_path, "data/evomu_sde.sqlite");
 
-    std::env::set_var("EVOMU_QUASAR_GRPC_PORT", "not_a_port");
-    assert!(ServerConfig::load_default_or_env().unwrap_err().contains("EVOMU_QUASAR_GRPC_PORT"));
-    std::env::remove_var("EVOMU_QUASAR_GRPC_PORT");
+    env.insert("EVOMU_QUASAR_GRPC_PORT".into(), "not_a_port".into());
+    assert!(
+        ServerConfig::load_with_env_lookup(|k| env.get(k).cloned())
+            .unwrap_err()
+            .contains("EVOMU_QUASAR_GRPC_PORT")
+    );
+    env.remove("EVOMU_QUASAR_GRPC_PORT");
 
     // 3. EVOMU_CONFIG_PATH pointing to a temporary TOML file
     let tmp_toml = std::env::temp_dir().join(format!("evomu_cfg_{}.toml", Uuid::new_v4()));
     std::fs::write(&tmp_toml, "bind_address = \"10.20.30.40\"\n").unwrap();
-    std::env::set_var("EVOMU_CONFIG_PATH", &tmp_toml);
-    let cfg3 = ServerConfig::load_default_or_env().expect("load custom EVOMU_CONFIG_PATH");
+    env.insert(
+        "EVOMU_CONFIG_PATH".into(),
+        tmp_toml.to_string_lossy().into_owned(),
+    );
+    let cfg3 = ServerConfig::load_with_env_lookup(|k| env.get(k).cloned())
+        .expect("load custom EVOMU_CONFIG_PATH");
     assert_eq!(cfg3.bind_address, "10.20.30.40");
     let _ = std::fs::remove_file(&tmp_toml);
 }

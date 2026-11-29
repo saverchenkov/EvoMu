@@ -224,8 +224,11 @@ fn resolve_rate_multiplier(
     Ok(first)
 }
 
-fn parse_rate_env(var_name: &str) -> Result<Option<f64>, String> {
-    let Ok(raw) = std::env::var(var_name) else {
+fn parse_rate_env_with(
+    env_var: &impl Fn(&str) -> Option<String>,
+    var_name: &str,
+) -> Result<Option<f64>, String> {
+    let Some(raw) = env_var(var_name) else {
         return Ok(None);
     };
     let trimmed = raw.trim();
@@ -496,12 +499,10 @@ impl ServerConfig {
         Self::from_toml_str(&text)
     }
 
-    /// Loads `EVOMU_CONFIG_PATH` (or `evomu.toml` if present) and applies any environment variable
-    /// overrides (`EVOMU_SDE_PATH`, `EVOMU_DB_PATH`, `EVOMU_SNAPSHOT_PATH`, `EVOMU_STORAGE_BACKEND`, `EVOMU_ACCOUNTS`, `EVOMU_GM_ACCOUNT`, `EVOMU_SKILL_TRAINING_MULTIPLIER`, `EVOMU_MINING_YIELD_MULTIPLIER`).
-    pub fn load_default_or_env() -> Result<Self, String> {
-        #[cfg(any(test, feature = "testkit"))]
-        let _env_read_guard = crate::lock_test_env_read();
-        let mut cfg = if let Ok(custom_path) = std::env::var("EVOMU_CONFIG_PATH") {
+    /// Loads `EVOMU_CONFIG_PATH` (or `evomu.toml` if present) and applies any overrides supplied
+    /// by `env_var` (`EVOMU_SDE_PATH`, `EVOMU_DB_PATH`, `EVOMU_SNAPSHOT_PATH`, `EVOMU_STORAGE_BACKEND`, `EVOMU_ACCOUNTS`, `EVOMU_GM_ACCOUNT`, `EVOMU_SKILL_TRAINING_MULTIPLIER`, `EVOMU_MINING_YIELD_MULTIPLIER`).
+    pub fn load_with_env_lookup<F: Fn(&str) -> Option<String>>(env_var: F) -> Result<Self, String> {
+        let mut cfg = if let Some(custom_path) = env_var("EVOMU_CONFIG_PATH") {
             let trimmed = custom_path.trim();
             if !trimmed.is_empty() {
                 Self::load_from_toml(trimmed)?
@@ -514,27 +515,27 @@ impl ServerConfig {
             Self::default()
         };
 
-        if let Ok(sde_override) = std::env::var("EVOMU_SDE_PATH") {
+        if let Some(sde_override) = env_var("EVOMU_SDE_PATH") {
             if !sde_override.trim().is_empty() {
                 cfg.sde_path = sde_override.trim().to_string();
             }
         }
-        if let Ok(db_override) = std::env::var("EVOMU_DB_PATH") {
+        if let Some(db_override) = env_var("EVOMU_DB_PATH") {
             if !db_override.trim().is_empty() {
                 cfg.world_db_path = db_override.trim().to_string();
             }
-        } else if let Ok(snap_override) = std::env::var("EVOMU_SNAPSHOT_PATH") {
+        } else if let Some(snap_override) = env_var("EVOMU_SNAPSHOT_PATH") {
             if !snap_override.trim().is_empty() {
                 cfg.world_db_path = snap_override.trim().to_string();
             }
         }
-        if let Ok(backend_override) = std::env::var("EVOMU_STORAGE_BACKEND") {
+        if let Some(backend_override) = env_var("EVOMU_STORAGE_BACKEND") {
             if !backend_override.trim().is_empty() {
                 cfg.storage.backend = backend_override.trim().to_string();
             }
         }
         cfg.validate_storage_backend()?;
-        if let Ok(accounts_spec) = std::env::var("EVOMU_ACCOUNTS") {
+        if let Some(accounts_spec) = env_var("EVOMU_ACCOUNTS") {
             for entry in accounts_spec.split(',') {
                 if let Some((user, pass)) = entry.trim().split_once(':') {
                     let u = user.trim();
@@ -549,7 +550,7 @@ impl ServerConfig {
                 }
             }
         }
-        if let Ok(gm_spec) = std::env::var("EVOMU_GM_ACCOUNT") {
+        if let Some(gm_spec) = env_var("EVOMU_GM_ACCOUNT") {
             if let Some((user, pass)) = gm_spec.trim().split_once(':') {
                 let u = user.trim();
                 let p = pass.trim();
@@ -563,7 +564,7 @@ impl ServerConfig {
                 }
             }
         }
-        if let Ok(grpc_port_str) = std::env::var("EVOMU_QUASAR_GRPC_PORT") {
+        if let Some(grpc_port_str) = env_var("EVOMU_QUASAR_GRPC_PORT") {
             let trimmed = grpc_port_str.trim();
             if !trimmed.is_empty() {
                 cfg.quasar_grpc_port = trimmed.parse::<u16>().map_err(|e| {
@@ -571,37 +572,40 @@ impl ServerConfig {
                 })?;
             }
         }
-        let xmpp_port_env = std::env::var("EVOMU_XMPP_PORT")
-            .ok()
+        let xmpp_port_env = env_var("EVOMU_XMPP_PORT")
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                std::env::var("EVEMU_XMPP_PORT")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            });
+            .or_else(|| env_var("EVEMU_XMPP_PORT").filter(|s| !s.trim().is_empty()));
         if let Some(xmpp_port_str) = xmpp_port_env {
             let trimmed = xmpp_port_str.trim();
             cfg.xmpp_port = trimmed.parse::<u16>().map_err(|e| {
                 format!("Invalid EVOMU_XMPP_PORT '{trimmed}': {e}")
             })?;
         }
-        if let Ok(dev_jwt_str) = std::env::var("EVOMU_ALLOW_LOCAL_DEV_JWT") {
+        if let Some(dev_jwt_str) = env_var("EVOMU_ALLOW_LOCAL_DEV_JWT") {
             if let Some(enabled) = parse_bool_flag(&dev_jwt_str) {
                 cfg.feature_flags.allow_local_dev_gateway_jwt = enabled;
             }
         }
-        if let Ok(dt_enabled_str) = std::env::var("EVOMU_SCHEDULED_DOWNTIME_ENABLED") {
+        if let Some(dt_enabled_str) = env_var("EVOMU_SCHEDULED_DOWNTIME_ENABLED") {
             if let Some(enabled) = parse_bool_flag(&dt_enabled_str) {
                 cfg.scheduled_downtime_enabled = enabled;
             }
         }
-        if let Some(mult) = parse_rate_env("EVOMU_SKILL_TRAINING_MULTIPLIER")? {
+        if let Some(mult) = parse_rate_env_with(&env_var, "EVOMU_SKILL_TRAINING_MULTIPLIER")? {
             cfg.feature_flags.skill_training_multiplier = mult;
         }
-        if let Some(mult) = parse_rate_env("EVOMU_MINING_YIELD_MULTIPLIER")? {
+        if let Some(mult) = parse_rate_env_with(&env_var, "EVOMU_MINING_YIELD_MULTIPLIER")? {
             cfg.feature_flags.mining_yield_multiplier = mult;
         }
         Ok(cfg)
+    }
+
+    /// Loads `EVOMU_CONFIG_PATH` (or `evomu.toml` if present) and applies any environment variable
+    /// overrides (`EVOMU_SDE_PATH`, `EVOMU_DB_PATH`, `EVOMU_SNAPSHOT_PATH`, `EVOMU_STORAGE_BACKEND`, `EVOMU_ACCOUNTS`, `EVOMU_GM_ACCOUNT`, `EVOMU_SKILL_TRAINING_MULTIPLIER`, `EVOMU_MINING_YIELD_MULTIPLIER`).
+    pub fn load_default_or_env() -> Result<Self, String> {
+        #[cfg(any(test, feature = "testkit"))]
+        let _env_read_guard = crate::lock_test_env_read();
+        Self::load_with_env_lookup(|k| std::env::var(k).ok())
     }
 
     /// Parses optional `--xmpp-port <N>` or `--xmpp-port=<N>` CLI flag (`0` = OS ephemeral port).

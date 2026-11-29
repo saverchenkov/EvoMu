@@ -64,35 +64,44 @@ fn two_server_contexts_isolate_repositories_and_sdes() {
     assert!(!Arc::ptr_eq(&custom.left().db, &custom.right().db));
 }
 
-#[test]
-fn two_server_contexts_stay_in_memory_under_env_path_overrides() {
-    struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
-    impl Drop for EnvRestore {
-        fn drop(&mut self) {
-            for (k, v) in self.0.drain(..) {
-                match v {
-                    Some(val) => std::env::set_var(k, val),
-                    None => std::env::remove_var(k),
-                }
+fn run_env_isolated_child(test_fn_name: &str, envs: &[(&str, Option<&str>)]) {
+    let exe = std::env::current_exe().expect("current test exe");
+    let filter = format!("two_context_isolation::{test_fn_name}");
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["--exact", &filter, "--ignored", "--test-threads=1"]);
+    cmd.env("EVOMU_TWO_CTX_ENV_SUBPROCESS", "1");
+    for &(key, val) in envs {
+        match val {
+            Some(v) => {
+                cmd.env(key, v);
+            }
+            None => {
+                cmd.env_remove(key);
             }
         }
     }
+    let output = cmd.output().expect("spawn env-isolated child test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "child test `{filter}` failed (status={:?}):\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}",
+        output.status
+    );
+    assert!(
+        stdout.contains("1 passed"),
+        "child test `{filter}` did not report `1 passed`:\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+    );
+}
 
+#[test]
+fn two_server_contexts_stay_in_memory_under_env_path_overrides() {
     struct TempDirGuard(std::path::PathBuf);
     impl Drop for TempDirGuard {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
-
-    let _lock = eve_db::lock_test_env_write();
-    let keys = [
-        "EVOMU_DB_PATH",
-        "EVOMU_SNAPSHOT_PATH",
-        "EVOMU_DISABLE_DEMO_SEED",
-        "EVOMU_SDE_PATH",
-    ];
-    let _restore = EnvRestore(keys.iter().map(|&k| (k, std::env::var_os(k))).collect());
 
     let tmp_dir = std::env::temp_dir().join(format!("eve_it_two_ctx_env_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -101,9 +110,43 @@ fn two_server_contexts_stay_in_memory_under_env_path_overrides() {
     let db_path = tmp_dir.join("shared.sqlite");
     let snap_path = tmp_dir.join("shared_snap.json");
     let missing_sde_path = tmp_dir.join("missing_sde.sqlite");
-    std::env::set_var("EVOMU_DB_PATH", &db_path);
-    std::env::set_var("EVOMU_SNAPSHOT_PATH", &snap_path);
-    std::env::set_var("EVOMU_DISABLE_DEMO_SEED", "1");
+    let db_str = db_path.to_str().unwrap();
+    let snap_str = snap_path.to_str().unwrap();
+    let missing_sde_str = missing_sde_path.to_str().unwrap();
+
+    run_env_isolated_child(
+        "child_two_server_contexts_stay_in_memory_under_db_snapshot_overrides",
+        &[
+            ("EVOMU_DB_PATH", Some(db_str)),
+            ("EVOMU_SNAPSHOT_PATH", Some(snap_str)),
+            ("EVOMU_DISABLE_DEMO_SEED", Some("1")),
+        ],
+    );
+    run_env_isolated_child(
+        "child_two_server_contexts_ignore_poisoned_sde_path",
+        &[
+            ("EVOMU_DB_PATH", Some(db_str)),
+            ("EVOMU_SNAPSHOT_PATH", Some(snap_str)),
+            ("EVOMU_DISABLE_DEMO_SEED", Some("1")),
+            ("EVOMU_SDE_PATH", Some(missing_sde_str)),
+        ],
+    );
+}
+
+#[test]
+#[ignore = "invoked in isolated child process by two_server_contexts_stay_in_memory_under_env_path_overrides"]
+fn child_two_server_contexts_stay_in_memory_under_db_snapshot_overrides() {
+    if std::env::var_os("EVOMU_TWO_CTX_ENV_SUBPROCESS").as_deref()
+        != Some(std::ffi::OsStr::new("1"))
+    {
+        return;
+    }
+    let db_path = std::path::PathBuf::from(
+        std::env::var_os("EVOMU_DB_PATH").expect("EVOMU_DB_PATH must be set in child"),
+    );
+    let snap_path = std::path::PathBuf::from(
+        std::env::var_os("EVOMU_SNAPSHOT_PATH").expect("EVOMU_SNAPSHOT_PATH must be set in child"),
+    );
 
     let empty = TwoServerContexts::new_empty();
     empty.left().db.provision_player_account("left_only", "pw");
@@ -116,10 +159,16 @@ fn two_server_contexts_stay_in_memory_under_env_path_overrides() {
     assert!(seeded.left().db.with_snapshot(|s| s.characters.contains_key(&90_000_001)));
     assert!(seeded.right().db.with_snapshot(|s| !s.accounts.contains_key("seeded_left")));
     assert!(!snap_path.exists());
+}
 
-    // Poison EVOMU_SDE_PATH and prove TwoServerContexts::with_sdes ignores it and seeds each
-    // context's repository exclusively from its caller-supplied SdeRegistry.
-    std::env::set_var("EVOMU_SDE_PATH", &missing_sde_path);
+#[test]
+#[ignore = "invoked in isolated child process by two_server_contexts_stay_in_memory_under_env_path_overrides"]
+fn child_two_server_contexts_ignore_poisoned_sde_path() {
+    if std::env::var_os("EVOMU_TWO_CTX_ENV_SUBPROCESS").as_deref()
+        != Some(std::ffi::OsStr::new("1"))
+    {
+        return;
+    }
     let make_race2_sde = |skill_id: u32, level: u8| {
         let mut sde = SdeRegistry::default();
         sde.races.insert(
@@ -164,6 +213,80 @@ fn two_server_contexts_stay_in_memory_under_env_path_overrides() {
         .with_snapshot(|s| s.skills[&90_000_001].contains_key(&999_001)));
 }
 
+#[test]
+fn server_config_load_default_or_env_reads_real_process_env() {
+    run_env_isolated_child(
+        "child_server_config_load_default_or_env_primary_overrides",
+        &[
+            ("EVOMU_CONFIG_PATH", Some("   ")),
+            ("EVOMU_SDE_PATH", Some("/tmp/evomu_smoke_sde.sqlite")),
+            ("EVOMU_DB_PATH", Some("/tmp/evomu_smoke_world.sqlite")),
+            ("EVOMU_SNAPSHOT_PATH", Some("/tmp/evomu_smoke_ignored.sqlite")),
+            ("EVOMU_STORAGE_BACKEND", None),
+            ("EVOMU_ACCOUNTS", None),
+            ("EVOMU_GM_ACCOUNT", None),
+            ("EVOMU_QUASAR_GRPC_PORT", Some("27105")),
+            ("EVOMU_XMPP_PORT", Some("5333")),
+            ("EVEMU_XMPP_PORT", None),
+            ("EVOMU_ALLOW_LOCAL_DEV_JWT", Some("true")),
+            ("EVOMU_SCHEDULED_DOWNTIME_ENABLED", None),
+            ("EVOMU_SKILL_TRAINING_MULTIPLIER", Some("3.5")),
+            ("EVOMU_MINING_YIELD_MULTIPLIER", None),
+        ],
+    );
+    run_env_isolated_child(
+        "child_server_config_load_default_or_env_snapshot_fallback",
+        &[
+            ("EVOMU_CONFIG_PATH", Some("   ")),
+            ("EVOMU_SDE_PATH", None),
+            ("EVOMU_DB_PATH", None),
+            ("EVOMU_SNAPSHOT_PATH", Some("/tmp/evomu_smoke_snap.sqlite")),
+            ("EVOMU_STORAGE_BACKEND", None),
+            ("EVOMU_ACCOUNTS", None),
+            ("EVOMU_GM_ACCOUNT", None),
+            ("EVOMU_QUASAR_GRPC_PORT", None),
+            ("EVOMU_XMPP_PORT", None),
+            ("EVEMU_XMPP_PORT", None),
+            ("EVOMU_ALLOW_LOCAL_DEV_JWT", Some("false")),
+            ("EVOMU_SCHEDULED_DOWNTIME_ENABLED", None),
+            ("EVOMU_SKILL_TRAINING_MULTIPLIER", None),
+            ("EVOMU_MINING_YIELD_MULTIPLIER", None),
+        ],
+    );
+}
+
+#[test]
+#[ignore = "invoked in isolated child process by server_config_load_default_or_env_reads_real_process_env"]
+fn child_server_config_load_default_or_env_primary_overrides() {
+    if std::env::var_os("EVOMU_TWO_CTX_ENV_SUBPROCESS").as_deref()
+        != Some(std::ffi::OsStr::new("1"))
+    {
+        return;
+    }
+    let cfg = eve_server::config::ServerConfig::load_default_or_env()
+        .expect("load_default_or_env with real env");
+    assert_eq!(cfg.sde_path, "/tmp/evomu_smoke_sde.sqlite");
+    assert_eq!(cfg.world_db_path, "/tmp/evomu_smoke_world.sqlite");
+    assert_eq!(cfg.quasar_grpc_port, 27_105);
+    assert_eq!(cfg.xmpp_port, 5_333);
+    assert!(cfg.feature_flags.allow_local_dev_gateway_jwt);
+    assert!((cfg.skill_training_multiplier() - 3.5).abs() < 1e-12);
+}
+
+#[test]
+#[ignore = "invoked in isolated child process by server_config_load_default_or_env_reads_real_process_env"]
+fn child_server_config_load_default_or_env_snapshot_fallback() {
+    if std::env::var_os("EVOMU_TWO_CTX_ENV_SUBPROCESS").as_deref()
+        != Some(std::ffi::OsStr::new("1"))
+    {
+        return;
+    }
+    let cfg_snap = eve_server::config::ServerConfig::load_default_or_env()
+        .expect("load_default_or_env snapshot fallback");
+    assert_eq!(cfg_snap.world_db_path, "/tmp/evomu_smoke_snap.sqlite");
+    assert!(!cfg_snap.feature_flags.allow_local_dev_gateway_jwt);
+}
+
 #[tokio::test]
 async fn two_server_contexts_isolate_scanners_superweapons_and_system_effects() {
     use eve_db::{InventoryFlag, InventoryItemRecord, TrainedSkillRecord};
@@ -182,7 +305,7 @@ async fn two_server_contexts_isolate_scanners_superweapons_and_system_effects() 
 
     // Load the SDE directly via default_db_path() under test env read guard so concurrent env-var poisoning tests cannot race.
     let base_sde = {
-        let _env_guard = eve_db::lock_test_env_read();
+        let _env_guard = eve_testkit::lock_test_env_read();
         SdeRegistry::open(&SdeRegistry::default_db_path()).expect("open evomu_sde.sqlite")
     };
     let pair = TwoServerContexts::with_sdes(Arc::new(base_sde.clone()), Arc::new(base_sde));

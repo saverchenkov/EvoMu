@@ -31,8 +31,8 @@
       "description": "Thread-local or task-local ambient scopes altering behaviour or carrying dispatch results (#1583 Group D)."
     },
     "E_test_seams": {
-      "zero_required": false,
-      "max_count": 3,
+      "zero_required": true,
+      "max_count": 0,
       "rationale_required": false,
       "description": "Non-#[cfg(test)] test seams, hooks, and overrides remaining in production source files (#1583 Group E)."
     },
@@ -88,30 +88,6 @@
       "group": "G_process_wide_allowlist",
       "max_count": 1,
       "rationale": "Thread-local counter accumulating CoW full-touch events during a local test/profile span."
-    },
-    {
-      "crate_name": "eve-db",
-      "rel_file": "lib.rs",
-      "symbol": "TEST_ENV_READ_DEPTH",
-      "kind": "thread_local",
-      "group": "E_test_seams",
-      "max_count": 1
-    },
-    {
-      "crate_name": "eve-db",
-      "rel_file": "lib.rs",
-      "symbol": "TEST_ENV_RW",
-      "kind": "static_sync",
-      "group": "E_test_seams",
-      "max_count": 1
-    },
-    {
-      "crate_name": "eve-db",
-      "rel_file": "lib.rs",
-      "symbol": "TEST_ENV_WRITE_DEPTH",
-      "kind": "thread_local",
-      "group": "E_test_seams",
-      "max_count": 1
     },
     {
       "crate_name": "eve-db",
