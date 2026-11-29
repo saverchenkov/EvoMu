@@ -472,6 +472,7 @@ struct PersistedCombatExtendedPayload {
     in_flight_missiles: HashMap<i64, InFlightMissileState>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     active_breacher_dots: HashMap<i64, ActiveBreacherDot>,
+    #[allow(dead_code)]
     #[serde(default, skip_serializing)]
     aggression_assist_log: HashMap<i64, Vec<AssistLogEntry>>,
     container_lifetimes: HashMap<i64, ContainerLifetimeEntry>,
@@ -483,11 +484,14 @@ struct PersistedCombatExtendedPayload {
     encounter_waves: HashMap<u32, EncounterWaveDirector>,
     behavior_debugging_active: std::collections::HashSet<i64>,
     authorized_shipping_storage: Vec<(i64, i64)>,
+    #[allow(dead_code)]
     #[serde(default, skip_serializing)]
     clone_soldier_cooldown_until: HashMap<u32, u64>,
+    #[allow(dead_code)]
     #[serde(default, skip_serializing)]
     bounty_credited_balls: std::collections::HashSet<i64>,
     destroyed_npc_cache: HashMap<i64, ExtendedNpcEntity>,
+    #[allow(dead_code)]
     #[serde(default, skip_serializing)]
     ci_sentry_deployed_systems: std::collections::HashSet<u32>,
     npc_scrambled_ships: HashMap<u32, std::collections::HashSet<i64>>,
@@ -708,7 +712,6 @@ impl CombatRuntimeState {
                 entropic_spools: legacy_spools,
                 in_flight_missiles: legacy_missiles,
                 active_breacher_dots: legacy_breachers,
-                aggression_assist_log: HashMap::new(),
                 container_lifetimes: self.container_lifetimes.clone(),
                 self_destruct_countdowns: self.self_destruct_countdowns.clone(),
                 self_destruct_generations: self.self_destruct_generations.clone(),
@@ -725,12 +728,10 @@ impl CombatRuntimeState {
                     .iter()
                     .copied()
                     .collect(),
-                clone_soldier_cooldown_until: HashMap::new(),
-                bounty_credited_balls: std::collections::HashSet::new(),
                 destroyed_npc_cache: self.destroyed_npc_cache.clone(),
-                ci_sentry_deployed_systems: std::collections::HashSet::new(),
                 npc_scrambled_ships: self.npc_scrambled_ships.clone(),
                 self_destruct_sim_remaining_secs: self.self_destruct_sim_remaining_secs.clone(),
+                ..Default::default()
             };
             payload.sentry_gun_aggression.sort_by_key(|(k, _)| *k);
             payload.authorized_shipping_storage.sort_unstable();
@@ -942,7 +943,6 @@ fn merge_extended_payload_3way(
         entropic_spools,
         in_flight_missiles,
         active_breacher_dots,
-        aggression_assist_log: HashMap::new(),
         container_lifetimes: merge_map_3way(&base.container_lifetimes, &db.container_lifetimes, &ram.container_lifetimes),
         self_destruct_countdowns,
         self_destruct_generations,
@@ -951,12 +951,10 @@ fn merge_extended_payload_3way(
         encounter_waves: merge_map_3way(&base.encounter_waves, &db.encounter_waves, &ram.encounter_waves),
         behavior_debugging_active: merge_set_3way(&base.behavior_debugging_active, &db.behavior_debugging_active, &ram.behavior_debugging_active),
         authorized_shipping_storage: merge_pair_set_vec_3way(&base.authorized_shipping_storage, &db.authorized_shipping_storage, &ram.authorized_shipping_storage),
-        clone_soldier_cooldown_until: HashMap::new(),
-        bounty_credited_balls: std::collections::HashSet::new(),
         destroyed_npc_cache: merge_map_3way(&base.destroyed_npc_cache, &db.destroyed_npc_cache, &ram.destroyed_npc_cache),
-        ci_sentry_deployed_systems: std::collections::HashSet::new(),
         npc_scrambled_ships: merge_map_3way(&base.npc_scrambled_ships, &db.npc_scrambled_ships, &ram.npc_scrambled_ships),
         self_destruct_sim_remaining_secs,
+        ..Default::default()
     }
 }
 
