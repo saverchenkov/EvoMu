@@ -84,6 +84,34 @@ pub(crate) fn spawn_npc_entity_ball_in_sink(
     target.spawn_ball_with_meta(ball, cs, meta);
 }
 
+/// Syncs `combat_ephemeral` with persisted DB state (`0` DB writes) and applies in-memory
+/// `npc_entities` insertions/removals for read-pure rehydration (`#1542` `BF-05`/`BF-06`).
+pub(crate) fn sync_and_update_ephemeral_npc_entities_no_db_write(
+    db: &WorldRepository,
+    combat_ephemeral: &dyn AnyRwLock<CombatRuntimeState>,
+    inserts: Vec<(i64, ExtendedNpcEntity)>,
+    removals: &[i64],
+) {
+    super::combat_crimewatch::rehydrate_combat_runtime_locks_with_hook(
+        db,
+        combat_ephemeral,
+        false,
+        || {},
+    );
+    if inserts.is_empty() && removals.is_empty() {
+        return;
+    }
+    let mut rt = combat_ephemeral
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    for (bid, ent) in inserts {
+        rt.npc_entities.entry(bid).or_insert(ent);
+    }
+    for bid in removals {
+        rt.npc_entities.remove(bid);
+    }
+}
+
 /// Builds default [`SlimItemMeta`] from SDE type metadata for activation/lifecycle static balls
 /// so live `try_spawn_ball_with_meta` calls match seed-context metadata and grid `AddBalls2` visibility.
 pub(crate) fn build_default_slim_meta_from_sde(sde: &SdeRegistry, type_id: u32) -> SlimItemMeta {

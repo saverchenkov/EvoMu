@@ -440,7 +440,8 @@ async fn pochven_wh_aborted_wake_drops_staged_guard_entities_cleanly() {
             crate::system_actor::SessionArrivalWakeReason::Jump,
         )
         .await
-        .expect_err("forced publish abort must fail closed");
+        .err()
+        .expect("forced publish abort must fail closed");
     assert!(matches!(
         wake_err,
         crate::system_actor::SystemActivationError::ConcurrentActivationAborted { .. }

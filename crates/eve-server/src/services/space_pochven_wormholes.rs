@@ -628,14 +628,11 @@ pub(crate) fn hydrate_pochven_wormholes_in_activation(
     let db_cl = Arc::clone(db);
     let combat_cl = Arc::clone(combat_ephemeral);
     target.stage_post_commit(move || {
-        crate::services::combat_crimewatch::with_mut_combat_runtime_with_locks(
+        crate::services::pve_content_providers::sync_and_update_ephemeral_npc_entities_no_db_write(
             &db_cl,
             combat_cl.as_ref(),
-            |rt| {
-                for (gid, entity) in candidate_entities {
-                    rt.npc_entities.entry(gid).or_insert(entity);
-                }
-            },
+            candidate_entities,
+            &[],
         );
     });
 }

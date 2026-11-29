@@ -794,16 +794,23 @@ async fn restart_rehydration_syncs_combat_runtime_persists_dsg_and_rebuilds_ai_e
         (dsg_npcs, fb_k, fb_wh)
     };
 
-    // Simulate process restart with fresh empty combat_ephemeral sharing persisted WorldRepository.
+    // Simulate process restart sharing the persisted WorldRepository:
+    // persisted DSG NPCs hydrate from DB, while fallback exploration NPCs remain absent until wake.
     let ctx2 = ServerContext::with_sde_and_repository(sde, Arc::clone(&db));
-    assert!(
-        ctx2.combat_ephemeral
-            .read()
-            .unwrap()
-            .npc_entities
-            .is_empty(),
-        "fresh server restart starts with unsynced empty combat_ephemeral"
-    );
+    {
+        let rt = ctx2.combat_ephemeral.read().unwrap();
+        for &bid in &dsg_npc_ids {
+            assert!(
+                rt.npc_entities.contains_key(&bid),
+                "persisted DSG NPC {bid} must survive restart into combat_ephemeral"
+            );
+        }
+        assert!(
+            !rt.npc_entities.contains_key(&fallback_k_npc_id)
+                && !rt.npc_entities.contains_key(&fallback_wh_npc_id),
+            "unpersisted fallback NPCs must not exist prior to system rehydration"
+        );
+    }
 
     ctx2.systems.arm_force_publish_wouldblock_for_test();
     let aborted = ctx2
@@ -814,15 +821,16 @@ async fn restart_rehydration_syncs_combat_runtime_persists_dsg_and_rebuilds_ai_e
         )
         .await;
     assert!(aborted.is_err(), "aborted wake must return Err");
-    assert!(
-        ctx2.combat_ephemeral
-            .read()
-            .unwrap()
-            .npc_entities
-            .is_empty(),
-        "aborted rehydration wake must drop staged NPC registrations without mutating combat_ephemeral"
-    );
+    {
+        let rt = ctx2.combat_ephemeral.read().unwrap();
+        assert!(
+            !rt.npc_entities.contains_key(&fallback_k_npc_id)
+                && !rt.npc_entities.contains_key(&fallback_wh_npc_id),
+            "aborted rehydration wake must drop staged NPC registrations without mutating combat_ephemeral"
+        );
+    }
 
+    let (e_restart, c_restart) = (ctx2.db.state_epoch(), ctx2.db.tx_commit_count());
     let rehydrated = ctx2
         .systems
         .wake_for_session_arrival_async(
@@ -831,6 +839,16 @@ async fn restart_rehydration_syncs_combat_runtime_persists_dsg_and_rebuilds_ai_e
         )
         .await
         .expect("restart rehydration wake");
+    assert_eq!(
+        ctx2.db.state_epoch(),
+        e_restart,
+        "restart rehydration wake must perform 0 DB writes"
+    );
+    assert_eq!(
+        ctx2.db.tx_commit_count(),
+        c_restart,
+        "restart rehydration wake must perform 0 DB commits"
+    );
     {
         let rt = ctx2.combat_ephemeral.read().unwrap();
         assert!(

@@ -1776,14 +1776,12 @@ pub(crate) fn rehydrate_exploration_sites_in_activation(
         let db_cl = Arc::clone(db);
         let combat_cl = Arc::clone(combat_ephemeral);
         target.stage_post_commit(move || {
-            with_mut_combat_runtime_with_locks(&db_cl, combat_cl.as_ref(), |rt| {
-                for (bid, ent) in entities_to_register {
-                    rt.npc_entities.insert(bid, ent);
-                }
-                for bid in &stale_hyp_ids {
-                    rt.npc_entities.remove(bid);
-                }
-            });
+            crate::services::pve_content_providers::sync_and_update_ephemeral_npc_entities_no_db_write(
+                db_cl.as_ref(),
+                combat_cl.as_ref(),
+                entities_to_register,
+                &stale_hyp_ids,
+            );
         });
     }
 }

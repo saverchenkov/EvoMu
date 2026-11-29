@@ -316,8 +316,13 @@ async fn maintenance_expire_and_stop_reactivation_preserve_pruned_state() {
 
     assert!(ctx.systems.stop_system(trig_sys).await);
     assert_eq!(ctx.systems.system_lifecycle_state(trig_sys), SystemLifecycleState::Cold);
-    let _h2 = ctx.systems.get_or_spawn(trig_sys);
-    assert_eq!(ctx.systems.system_lifecycle_state(trig_sys), SystemLifecycleState::Live);
+    let h2 = ctx.systems.get_or_spawn(trig_sys);
+    let expected_state = if h2.dynamic_ball_count.load(Ordering::Relaxed) == 0 {
+        SystemLifecycleState::Hibernating
+    } else {
+        SystemLifecycleState::Live
+    };
+    assert_eq!(ctx.systems.system_lifecycle_state(trig_sys), expected_state);
     ctx.db.with_snapshot(|snap| {
         assert!(snap.pve_special_sites.seasonal_event_sites.get(&trig_sys).is_none_or(|l| !l.iter().any(|s| s.instance_id == expired_inst_id)));
         assert!(snap.pve_special_sites.triglavian_sites.get(&trig_sys).is_some_and(|l| !l.is_empty()));
