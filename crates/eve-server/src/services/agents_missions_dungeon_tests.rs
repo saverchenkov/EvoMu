@@ -1749,8 +1749,8 @@ async fn failed_mission_dungeon_halts_rewarp_respawn_and_downtime_bypass() {
     assert_eq!(complete_err.code, "MissionIncomplete");
 }
 
-#[test]
-fn cold_system_mission_dungeon_sync_returns_zero_without_waking_or_mutating_db() {
+#[tokio::test]
+async fn cold_system_mission_dungeon_sync_returns_zero_without_waking_or_mutating_db() {
     let ctx = test_ctx();
     let char_id = 90_000_001_i64;
     let cold_sys = 30_000_144_u32;
@@ -1802,6 +1802,6 @@ fn cold_system_mission_dungeon_sync_returns_zero_without_waking_or_mutating_db()
     });
     assert_eq!(spawned_bids.len(), 2);
     for bid in spawned_bids {
-        assert!(sys_handle.get_ball_position_sync(bid).is_some());
+        assert!(sys_handle.get_ball_snapshot(bid).await.unwrap().is_some());
     }
 }
