@@ -2256,12 +2256,16 @@ mod multi_role_unit_tests {
         let sig = spawn_homefront_site_for_dungeon(&ctx, sig_sys, 10_309)
             .expect("spawn Suspicious Signal cold");
         let relay_id = ctx.db.with_mut_snapshot(|snap| {
+            if let Some(ch) = snap.characters.get_mut(&990_001) {
+                ch.solar_system_id = sig_sys;
+            }
             let r = snap
                 .dungeon_runtime
                 .homefront_runtimes
                 .get_mut(&sig.instance_id)
                 .expect("Suspicious Signal runtime");
             r.started = true;
+            r.pocket_spawned = true;
             r.entered_pilots.insert(
                 990_001,
                 HomefrontShipEligibilityRecord {
@@ -2271,7 +2275,7 @@ mod multi_role_unit_tests {
                     role_hints: Vec::new(),
                 },
             );
-            match &mut r.progress {
+            let relay_id = match &mut r.progress {
                 HomefrontProgressRecord::SuspiciousSignal {
                     relay_ball_id,
                     arrays_hacked,
@@ -2283,7 +2287,11 @@ mod multi_role_unit_tests {
                     *relay_ball_id
                 }
                 _ => unreachable!(),
+            };
+            if !r.spawned_ball_ids.contains(&relay_id) {
+                r.spawned_ball_ids.push(relay_id);
             }
+            relay_id
         });
         assert_eq!(ctx.systems.system_lifecycle_state(sig_sys), SystemLifecycleState::Cold);
         let acct_changes = on_homefront_entity_destroyed_core(
