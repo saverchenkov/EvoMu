@@ -1984,7 +1984,7 @@ pub(crate) async fn commit_post_cycle_activation_effects(
 async fn apply_deferred_actor_effects(
     ctx: &ServerContext,
     sys: &crate::system_actor::SystemHandle,
-    char_id: i64,
+    _char_id: i64,
     ship_id: i64,
     module_id: i64,
     module_type_id: u32,
@@ -2068,21 +2068,7 @@ async fn apply_deferred_actor_effects(
     }
 
     if let Some(lock) = passive_targeter_lock {
-        let tid = lock.target_id;
         let _ = sys.add_target_lock(ship_id, lock).await;
-        if let Some(scene) =
-            crate::router::notify_registry::BallparkScene::try_solar_system(sys.solar_system_id)
-        {
-            ctx.emit_typed(
-                crate::router::NotificationTarget::Character(char_id),
-                crate::router::notify_registry::OnTarget {
-                    scene,
-                    arg0: PyRep::Integer(tid),
-                    arg1: PyRep::String("locking".into()),
-                    reason: None,
-                },
-            );
-        }
     }
 }
 

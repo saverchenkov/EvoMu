@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::client_compat::normalize_macho_notification_with_sde;
 use super::notify_registry::{
-    all_registered_notifications, BallparkScene, GodmaEffectStartOrTime, OnCapitalSystemChanged,
+    all_registered_notifications, BallparkScene, OnCapitalSystemChanged,
     OnCrimewatchEngagementEnded, OnMailSent, OnNpcTimerUpdate, OnSeasonStarted, ToNotifyArg,
     TypedNotification,
 };
@@ -636,38 +636,34 @@ fn typed_notification_into_args_preserves_registered_arity() {
     assert_eq!(
         OnGodmaShipEffect {
             item_id: 100_000_020,
-            effect: PyRep::Integer(10),
-            start_or_time: GodmaEffectStartOrTime::SimTime(SimFileTime::from_ticks(
-                1_335_000_000_000_000_00
-            )),
-            start: Some(PyRep::Integer(0)),
-            active: Some(PyRep::Integer(0)),
-            environment: Some(PyRep::Tuple(Vec::new())),
-            start_time: Some(SimFileTime::from_ticks(1_335_000_000_000_000_00)),
-            duration: Some(PyRep::Real(0.0)),
-            repeat: Some(PyRep::Integer(0)),
-            error: Some(PyRep::None),
+            effect_id: 10,
+            t: SimFileTime::from_ticks(1_335_000_000_000_000_00),
+            start: 0,
+            active: 0,
+            environment: PyRep::Tuple(Vec::new()),
+            start_time: SimFileTime::from_ticks(1_335_000_000_000_000_00),
+            duration: 0.0,
+            repeat: 0,
+            error: PyRep::None,
             actual_stop_time: None,
         }
         .into_args()
         .len(),
-        10
+        11
     );
     assert_eq!(
         OnGodmaShipEffect {
             item_id: 100_000_020,
-            effect: PyRep::Integer(10),
-            start_or_time: GodmaEffectStartOrTime::SimTime(SimFileTime::from_ticks(
-                1_335_000_000_000_000_00
-            )),
-            start: Some(PyRep::Integer(0)),
-            active: Some(PyRep::Integer(0)),
-            environment: Some(PyRep::Tuple(Vec::new())),
-            start_time: Some(SimFileTime::from_ticks(1_335_000_000_000_000_00)),
-            duration: Some(PyRep::Real(0.0)),
-            repeat: Some(PyRep::Integer(0)),
-            error: Some(PyRep::None),
-            actual_stop_time: Some(Some(SimFileTime::from_ticks(1_335_000_050_000_000_00))),
+            effect_id: 10,
+            t: SimFileTime::from_ticks(1_335_000_000_000_000_00),
+            start: 0,
+            active: 0,
+            environment: PyRep::Tuple(Vec::new()),
+            start_time: SimFileTime::from_ticks(1_335_000_000_000_000_00),
+            duration: 0.0,
+            repeat: 0,
+            error: PyRep::None,
+            actual_stop_time: Some(SimFileTime::from_ticks(1_335_000_050_000_000_00)),
         }
         .into_args()
         .len(),
@@ -1021,12 +1017,12 @@ fn ballpark_marked_notifications_enforce_scene_field_and_registry_set() {
     assert!(OnTarget::IS_BALLPARK_SCOPED);
     let target = OnTarget {
         scene,
-        arg0: PyRep::String("add".into()),
-        arg1: PyRep::Integer(100_000_001),
+        what: "add".into(),
+        tid: 100_000_001,
         reason: None,
     };
     assert_eq!(target.scene_scope(), expected_scope);
-    assert_eq!(target.into_args().len(), 2);
+    assert_eq!(target.into_args().len(), 3);
 
     assert!(OnTargetOBO::IS_BALLPARK_SCOPED);
     let target_obo = OnTargetOBO {
@@ -1089,7 +1085,11 @@ fn ballpark_marked_notifications_enforce_scene_field_and_registry_set() {
     assert_eq!(mail.scene_scope(), None);
 
     let reg_ctx = super::ServerContext::new();
-    let target_args = vec![PyRep::String("lost".into()), PyRep::Integer(100_000_010)];
+    let target_args = vec![
+        PyRep::String("lost".into()),
+        PyRep::Integer(100_000_010),
+        PyRep::None,
+    ];
     assert!(
         reg_ctx
             .emit_registered_to_char(90_000_001, "OnTarget", "charid", target_args.clone())
@@ -1418,10 +1418,12 @@ fn count_notify_registry_pyrep_fields(src: &str) -> (usize, usize) {
 
 #[test]
 fn notify_registry_pyrep_field_count_respects_monotonic_ratchet() {
-    // Track 7e monotonic tightening: `OnWarpFinished` drops `x_or_type_id: PyRep` (-1), while
-    // `OnItemChange` (`location`) and `OnRemoteMessage` (`dict`, `kw`) move `Option<PyRep>` -> `PyRep` (net 0)
-    // (194 PyRep + 18 Option<PyRep> = 212 <= 213 <= 237).
-    const PYREP_FIELD_BASELINE: usize = 212;
+    // Track 7j-b monotonic tightening: `OnTarget` drops `arg0: PyRep`, `arg1: PyRep`,
+    // `reason: Option<PyRep>` (-2 PyRep, -1 Option<PyRep>); `OnGodmaShipEffect` drops
+    // `effect: PyRep`, `start/active/duration/repeat: Option<PyRep>`, and tightens
+    // `environment`/`error` from `Option<PyRep>` -> `PyRep` (+1 PyRep net, -5 Option<PyRep> net)
+    // (193 PyRep + 11 Option<PyRep> = 204 <= 212 <= 237).
+    const PYREP_FIELD_BASELINE: usize = 204;
     const _: () = assert!(PYREP_FIELD_BASELINE <= 237);
 
     let src = include_str!("notify_registry.rs");

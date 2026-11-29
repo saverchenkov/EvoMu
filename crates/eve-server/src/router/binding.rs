@@ -6,7 +6,7 @@ pub(crate) use super::binding_transition_policy::{
 
 use crate::router::context::{BoundObjectEntry, ServerContext};
 use crate::router::notify_registry::{
-    emit_typed_target_to_char_capped, GodmaEffectStartOrTime, OnChargeBeingLoadedToModule,
+    emit_typed_target_to_char_capped, OnChargeBeingLoadedToModule,
     OnGodmaShipEffect, OnMachoObjectDisconnect, OnMultiEvent, OnNewSkillQueueSaved,
     OnSkillQueuePausedServer, OnSpecialFX, TypedNotification,
 };
@@ -1848,15 +1848,15 @@ impl ServerContext {
                 512,
                 OnGodmaShipEffect {
                     item_id: cycle.module_id,
-                    effect: PyRep::Integer(effect_id),
-                    start_or_time: GodmaEffectStartOrTime::SimTime(now),
-                    start: Some(PyRep::Integer(0)),
-                    active: Some(PyRep::Integer(0)),
-                    environment: Some(environment),
-                    start_time: Some(now),
-                    duration: Some(PyRep::Real(0.0)),
-                    repeat: Some(PyRep::Integer(0)),
-                    error: Some(PyRep::None),
+                    effect_id,
+                    t: now,
+                    start: 0,
+                    active: 0,
+                    environment,
+                    start_time: now,
+                    duration: 0.0,
+                    repeat: 0,
+                    error: PyRep::None,
                     actual_stop_time: None,
                 },
             );
@@ -2289,6 +2289,7 @@ impl ServerContext {
     }
 }
 
+pub(crate) use crate::router::binding_effects::fallback_effect_id_for_name;
 pub use crate::router::binding_effects::{
     effect_id_for_module_sde, special_fx_guid_for_module_sde,
 };

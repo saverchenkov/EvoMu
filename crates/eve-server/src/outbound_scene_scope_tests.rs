@@ -1003,8 +1003,8 @@ fn marked_ballpark_typed_notifications_attach_scene_and_drop_for_docked_or_wrong
 
     let target_notif = OnTarget {
         scene: BallparkScene::try_with_epoch(sys_a, 7).expect("non-zero scene"),
-        arg0: PyRep::String("lost".into()),
-        arg1: PyRep::Integer(100_000_010),
+        what: "lost".into(),
+        tid: 100_000_010,
         reason: None,
     };
     let emitted = ctx.emit_typed(NotificationTarget::Character(char_id), target_notif.clone());
@@ -1140,13 +1140,11 @@ fn try_solar_system_rejects_zero_and_emit_in_ballpark_and_pending_push_enforce_s
         BallparkScene::try_with_epoch(sys_a, 11).expect("non-zero scene"),
         OnGodmaShipEffect {
             item_id: 700_001,
-            effect: PyRep::Integer(16),
-            start_or_time: crate::router::notify_registry::GodmaEffectStartOrTime::SimTime(
-                eve_db::clock::SimFileTime::ZERO,
-            ),
-            start: Some(PyRep::Integer(1)),
-            active: Some(PyRep::Integer(1)),
-            environment: Some(PyRep::Tuple(vec![
+            effect_id: 16,
+            t: eve_db::clock::SimFileTime::ZERO,
+            start: 1,
+            active: 1,
+            environment: PyRep::Tuple(vec![
                 PyRep::Integer(700_001),
                 PyRep::Integer(char_id),
                 PyRep::Integer(100_000_010),
@@ -1154,11 +1152,11 @@ fn try_solar_system_rejects_zero_and_emit_in_ballpark_and_pending_push_enforce_s
                 PyRep::None,
                 PyRep::List(Vec::new()),
                 PyRep::Integer(16),
-            ])),
-            start_time: Some(eve_db::clock::SimFileTime::ZERO),
-            duration: Some(PyRep::Real(1000.0)),
-            repeat: Some(PyRep::Integer(0)),
-            error: Some(PyRep::None),
+            ]),
+            start_time: eve_db::clock::SimFileTime::ZERO,
+            duration: 1000.0,
+            repeat: 0,
+            error: PyRep::None,
             actual_stop_time: None,
         },
     );
@@ -1174,8 +1172,8 @@ fn try_solar_system_rejects_zero_and_emit_in_ballpark_and_pending_push_enforce_s
         BallparkScene::try_with_epoch(sys_a, 13).expect("non-zero scene"),
         OnTarget {
             scene: BallparkScene::try_solar_system(sys_a).expect("non-zero scene"),
-            arg0: PyRep::String("lost".into()),
-            arg1: PyRep::Integer(700_002),
+            what: "lost".into(),
+            tid: 700_002,
             reason: None,
         },
     );

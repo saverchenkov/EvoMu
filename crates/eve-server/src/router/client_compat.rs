@@ -117,20 +117,8 @@ pub fn normalize_macho_rpc_reply_at(
 
 /// Returns `true` when a server notification uses an internal test-only tuple shape that
 /// has no bound MachoNet moniker on the live TCP client wire.
-pub fn should_suppress_macho_notification(event: &str, args: &[PyRep]) -> bool {
+pub fn should_suppress_macho_notification(event: &str, _args: &[PyRep]) -> bool {
     if matches!(event, "OnDamageStateChange" | "OnSessionChanged") {
-        return true;
-    }
-    // `TargetMgr._LockTarget` starts the client lock timer from `AddTarget` returning `(1, [])`;
-    // suppress internal `"locking"` notices on `:26000` so only lock completion (`OnMultiEvent` `"add"`) fires (`#749`).
-    if event == "OnTarget"
-        && matches!(
-            args,
-            [PyRep::Integer(_), PyRep::String(w)]
-                | [PyRep::String(w), PyRep::Integer(_), ..]
-                if w == "locking"
-        )
-    {
         return true;
     }
     false
@@ -145,32 +133,9 @@ pub fn normalize_macho_notification(event: &str, args: Vec<PyRep>) -> Vec<PyRep>
 pub fn normalize_macho_notification_with_sde(
     event: &str,
     args: Vec<PyRep>,
-    sde: Option<&eve_sde::SdeRegistry>,
+    _sde: Option<&eve_sde::SdeRegistry>,
 ) -> Vec<PyRep> {
     match event {
-        "OnTarget" => {
-            if args.len() == 2 {
-                let (what, tid) = match (&args[0], &args[1]) {
-                    (PyRep::Integer(id), PyRep::String(w)) => {
-                        // Never rewrite `"locking"` to `"add"`: doing so triggers `TargetMgr.OnTargetAdded(tid)`
-                        // immediately before `remaining_lock_ms` elapses (`#749`).
-                        let mapped = match w.as_str() {
-                            "locked" | "add" | "added" => "add",
-                            "targetedBy" | "otheradd" => "otheradd",
-                            "unlock" | "unlocked" | "lost" => "lost",
-                            "clear" => "clear",
-                            other => other,
-                        };
-                        (PyRep::String(mapped.to_string()), PyRep::Integer(*id))
-                    }
-                    (w, id) => (w.clone(), id.clone()),
-                };
-                vec![what, tid, PyRep::None]
-            } else {
-                args
-            }
-        }
-        "OnGodmaShipEffect" => normalize_on_godma_ship_effect(args, sde),
         _ => args,
     }
 }
@@ -196,168 +161,6 @@ pub fn is_dogma_station_or_structure_accessible(
                     .get(&char_id)
                     .is_some_and(|c| c.home_station_id == object_id)
         })
-}
-
-fn ensure_filetime_pyrep(rep: &mut PyRep, fallback_ft: i64) {
-    let is_long_ft = rep
-        .as_i64()
-        .is_some_and(|v| v > 0 && v.abs() > i32::MAX as i64);
-    if !is_long_ft {
-        *rep = PyRep::Integer(fallback_ft);
-    }
-}
-
-fn resolve_effect_id_pyrep(rep: PyRep, sde: Option<&eve_sde::SdeRegistry>) -> PyRep {
-    match rep {
-        PyRep::Integer(v) => PyRep::Integer(v),
-        PyRep::String(name) | PyRep::Token(name) => {
-            if let Ok(parsed) = name.parse::<i64>() {
-                return PyRep::Integer(parsed);
-            }
-            if let Some(sde) = sde {
-                if let Some(eff) = sde.effects.values().find(|e| e.name == name) {
-                    return PyRep::Integer(eff.effect_id as i64);
-                }
-            }
-            let fallback = match name.as_str() {
-                "online" => 16,
-                "miningLaser" => 67,
-                "miningClouds" => 2726,
-                "mining" => 17,
-                "targetAttack" => 10,
-                "projectileFired" => 34,
-                "useMissiles" => 101,
-                "loPower" => 11,
-                "hiPower" => 12,
-                "medPower" => 13,
-                _ => super::binding_effects::fallback_superweapon_effect_id(0, Some(name.as_str()))
-                    .unwrap_or(0),
-            };
-            PyRep::Integer(fallback)
-        }
-        other => other,
-    }
-}
-
-fn normalize_godma_environment(
-    env: PyRep,
-    item_id: &PyRep,
-    effect_id: &PyRep,
-    sde: Option<&eve_sde::SdeRegistry>,
-) -> PyRep {
-    match env {
-        PyRep::Tuple(mut elems) => {
-            if elems.len() == 3 {
-                let eff = resolve_effect_id_pyrep(elems[2].clone(), sde);
-                return PyRep::Tuple(vec![
-                    elems[0].clone(),
-                    PyRep::None,
-                    elems[1].clone(),
-                    PyRep::None,
-                    PyRep::None,
-                    PyRep::List(Vec::new()),
-                    eff,
-                ]);
-            }
-            while elems.len() < 7 {
-                match elems.len() {
-                    5 => elems.push(PyRep::List(Vec::new())),
-                    6 => elems.push(effect_id.clone()),
-                    _ => elems.push(PyRep::None),
-                }
-            }
-            if let Some(last) = elems.get_mut(6) {
-                if matches!(last, PyRep::String(_) | PyRep::Token(_)) {
-                    *last = effect_id.clone();
-                }
-            }
-            PyRep::Tuple(elems)
-        }
-        _ => PyRep::Tuple(vec![
-            item_id.clone(),
-            PyRep::None,
-            item_id.clone(),
-            PyRep::None,
-            PyRep::None,
-            PyRep::List(Vec::new()),
-            effect_id.clone(),
-        ]),
-    }
-}
-
-fn ensure_i4_pyrep(rep: &mut PyRep) {
-    match rep {
-        PyRep::Real(v) if v.is_finite() => {
-            *rep = PyRep::Integer((v.round() as i64).clamp(i32::MIN as i64, i32::MAX as i64));
-        }
-        PyRep::Integer(v) => {
-            *rep = PyRep::Integer((*v).clamp(i32::MIN as i64, i32::MAX as i64));
-        }
-        PyRep::None => {}
-        _ => *rep = PyRep::Integer(0),
-    }
-}
-
-fn ensure_real_duration_pyrep(rep: &mut PyRep) {
-    match rep {
-        PyRep::Real(v) if v.is_finite() => {
-            *rep = PyRep::Real((*v).max(0.0));
-        }
-        PyRep::Integer(v) => {
-            *rep = PyRep::Real((*v).max(0) as f64);
-        }
-        _ => *rep = PyRep::Real(0.0),
-    }
-}
-
-fn normalize_on_godma_ship_effect(
-    mut args: Vec<PyRep>,
-    sde: Option<&eve_sde::SdeRegistry>,
-) -> Vec<PyRep> {
-    if args.is_empty() {
-        return Vec::new();
-    }
-    let (secs, nanos) = eve_db::clock::host_wall_unix_secs_and_nanos();
-    let fallback_ft = (secs as i64 + 11_644_473_600) * 10_000_000 + (nanos as i64 / 100);
-    if args.len() >= 10 {
-        let item_id = args[0].clone();
-        let effect_id = resolve_effect_id_pyrep(args[1].clone(), sde);
-        args[1] = effect_id.clone();
-        ensure_filetime_pyrep(&mut args[2], fallback_ft);
-        let env = std::mem::replace(&mut args[5], PyRep::None);
-        args[5] = normalize_godma_environment(env, &item_id, &effect_id, sde);
-        ensure_filetime_pyrep(&mut args[6], fallback_ft);
-        ensure_real_duration_pyrep(&mut args[7]);
-        ensure_i4_pyrep(&mut args[8]);
-        if args.len() == 10 {
-            args.push(PyRep::None);
-        }
-        return args;
-    }
-    let item_id = args[0].clone();
-    let effect_id = resolve_effect_id_pyrep(
-        args.get(1).cloned().unwrap_or(PyRep::Integer(0)),
-        sde,
-    );
-    let active_flag = PyRep::Integer(if args.get(2).and_then(PyRep::as_bool).unwrap_or(false) {
-        1
-    } else {
-        0
-    });
-    let env = normalize_godma_environment(PyRep::None, &item_id, &effect_id, sde);
-    vec![
-        item_id,
-        effect_id,
-        PyRep::Integer(fallback_ft),
-        active_flag.clone(),
-        active_flag,
-        env,
-        PyRep::Integer(fallback_ft),
-        PyRep::Real(0.0),
-        PyRep::Integer(0),
-        PyRep::None,
-        PyRep::None,
-    ]
 }
 
 #[cfg(test)]

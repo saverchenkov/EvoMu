@@ -866,16 +866,16 @@ impl ServerContext {
         };
         let notif = crate::router::notify_registry::OnGodmaShipEffect {
             item_id,
-            effect: PyRep::Integer(effect_id as i64),
-            start_or_time: crate::router::notify_registry::GodmaEffectStartOrTime::SimTime(now_sim),
-            start: Some(PyRep::Integer(flag)),
-            active: Some(PyRep::Integer(flag)),
-            environment: Some(env),
-            start_time: Some(now_sim),
-            duration: Some(PyRep::Real((duration_ms.max(0)) as f64)),
-            repeat: Some(PyRep::Integer(repeat as i64)),
-            error: Some(PyRep::Integer(0)),
-            actual_stop_time: Some(None),
+            effect_id: i64::from(effect_id),
+            t: now_sim,
+            start: flag,
+            active: flag,
+            environment: env,
+            start_time: now_sim,
+            duration: (duration_ms.max(0)) as f64,
+            repeat: i64::from(repeat),
+            error: PyRep::Integer(0),
+            actual_stop_time: None,
         };
         self.notify_in_scene(
             target,

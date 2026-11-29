@@ -44,33 +44,6 @@ fn destiny_and_notification_normalizers_and_suppression_branches() {
         &[PyRep::Integer(1), PyRep::String("ok".into())]
     ));
     assert!(!should_suppress_macho_notification("OnAccountChange", &[]));
-
-    // normalize_macho_notification arms
-    // OnGodmaShipEffect empty + 10-arg with short env tuple
-    assert!(normalize_macho_notification("OnGodmaShipEffect", vec![]).is_empty());
-    let godma_short_false = normalize_macho_notification(
-        "OnGodmaShipEffect",
-        vec![PyRep::Integer(10), PyRep::Integer(20), PyRep::Bool(false)],
-    );
-    assert_eq!(godma_short_false[3], PyRep::Integer(0));
-
-    let godma_10_short_env = normalize_macho_notification(
-        "OnGodmaShipEffect",
-        vec![
-            PyRep::Integer(10),
-            PyRep::Integer(20),
-            PyRep::Integer(0),
-            PyRep::Integer(1),
-            PyRep::Integer(1),
-            PyRep::Tuple(vec![PyRep::Integer(10)]), // len < 7, != 3
-            PyRep::Integer(0),
-            PyRep::Real(1.0),
-            PyRep::Integer(0),
-            PyRep::None,
-        ],
-    );
-    assert_eq!(godma_10_short_env.len(), 11);
-    assert!(matches!(&godma_10_short_env[5], PyRep::Tuple(t) if t.len() == 7 && t[6] == PyRep::Integer(20)));
 }
 
 #[test]
@@ -120,7 +93,7 @@ fn dogma_station_or_structure_accessible_checks_all_sources() {
 fn wave2_wave4_normalizer_and_effect_id_helper_edges() {
     let ctx = test_ctx();
 
-    // 1. resolve_effect_id_pyrep: all named fallbacks, numeric string, SDE lookup, unknown, and non-string
+    // 1. fallback_effect_id_for_name & effect_id_for_module_sde: named fallbacks, numeric string, SDE lookup, unknown
     for (name, expected_id) in [
         ("online", 16),
         ("miningLaser", 67),
@@ -149,141 +122,27 @@ fn wave2_wave4_normalizer_and_effect_id_helper_edges() {
         ("doomsdayBeamDOT", 6472),
         ("doomsdayAOEBalance", 11691),
         ("202", 202),
-        ("unknown_custom_effect_xyz", 0),
     ] {
         assert_eq!(
-            resolve_effect_id_pyrep(PyRep::String(name.into()), None),
-            PyRep::Integer(expected_id),
+            crate::router::binding_effects::fallback_effect_id_for_name(name),
+            Some(expected_id),
             "effect fallback mismatch for {name}"
         );
     }
     assert_eq!(
-        resolve_effect_id_pyrep(PyRep::Integer(67), Some(&ctx.sde)),
-        PyRep::Integer(67)
+        crate::router::binding_effects::fallback_effect_id_for_name("unknown_custom_effect_xyz"),
+        None
     );
     if let Some(eff) = ctx.sde.effects.values().find(|e| !e.name.is_empty()) {
         assert_eq!(
-            resolve_effect_id_pyrep(PyRep::String(eff.name.clone()), Some(&ctx.sde)),
-            PyRep::Integer(eff.effect_id as i64)
+            crate::router::binding_effects::effect_id_for_module_sde(
+                &ctx.sde,
+                0,
+                Some(eff.name.as_str()),
+            ),
+            Some(eff.effect_id as i64)
         );
     }
-    let norm_short = normalize_on_godma_ship_effect(
-        vec![
-            PyRep::Integer(555),
-            PyRep::String("superWeapon".into()),
-            PyRep::Bool(true),
-        ],
-        Some(&ctx.sde),
-    );
-    assert_eq!(norm_short[1], PyRep::Integer(4489));
-    let norm_full = normalize_on_godma_ship_effect(
-        vec![
-            PyRep::Integer(555),
-            PyRep::String("superWeaponCone".into()),
-            PyRep::Integer(0),
-            PyRep::Integer(1),
-            PyRep::Integer(0),
-            PyRep::Tuple(vec![
-                PyRep::Integer(555),
-                PyRep::Integer(999),
-                PyRep::Integer(777),
-            ]),
-            PyRep::Integer(0),
-            PyRep::Real(30_000.0),
-            PyRep::Integer(0),
-            PyRep::None,
-        ],
-        Some(&ctx.sde),
-    );
-    assert_eq!(norm_full[1], PyRep::Integer(6473));
-
-    // 2. normalize_godma_environment: 3-tuple, <7-tuple padding (len 4), string at idx 6, and non-tuple fallback
-    let item_arg = PyRep::Integer(10);
-    let env3 = normalize_godma_environment(
-        PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(20), PyRep::Integer(30)]),
-        &item_arg,
-        &PyRep::Integer(67),
-        Some(&ctx.sde),
-    );
-    assert_eq!(
-        env3,
-        PyRep::Tuple(vec![
-            PyRep::Integer(10),
-            PyRep::None,
-            PyRep::Integer(20),
-            PyRep::None,
-            PyRep::None,
-            PyRep::List(Vec::new()),
-            PyRep::Integer(30),
-        ])
-    );
-    let env4 = normalize_godma_environment(
-        PyRep::Tuple(vec![
-            PyRep::Integer(10),
-            PyRep::Integer(20),
-            PyRep::Integer(30),
-            PyRep::Integer(40),
-        ]),
-        &item_arg,
-        &PyRep::Integer(67),
-        Some(&ctx.sde),
-    );
-    assert_eq!(
-        env4,
-        PyRep::Tuple(vec![
-            PyRep::Integer(10),
-            PyRep::Integer(20),
-            PyRep::Integer(30),
-            PyRep::Integer(40),
-            PyRep::None,
-            PyRep::List(Vec::new()),
-            PyRep::Integer(67),
-        ])
-    );
-    let env7_str = normalize_godma_environment(
-        PyRep::Tuple(vec![
-            PyRep::Integer(10),
-            PyRep::Integer(20),
-            PyRep::Integer(30),
-            PyRep::None,
-            PyRep::None,
-            PyRep::List(Vec::new()),
-            PyRep::String("useMissiles".into()),
-        ]),
-        &item_arg,
-        &PyRep::Integer(101),
-        Some(&ctx.sde),
-    );
-    if let PyRep::Tuple(t) = env7_str {
-        assert_eq!(t[6], PyRep::Integer(101));
-    } else {
-        panic!("expected tuple");
-    }
-    let env_non_tuple = normalize_godma_environment(PyRep::None, &item_arg, &PyRep::Integer(16), Some(&ctx.sde));
-    assert_eq!(
-        env_non_tuple,
-        PyRep::Tuple(vec![
-            PyRep::Integer(10),
-            PyRep::None,
-            PyRep::Integer(10),
-            PyRep::None,
-            PyRep::None,
-            PyRep::List(Vec::new()),
-            PyRep::Integer(16),
-        ])
-    );
-
-    // 3. ensure_i4_pyrep clamping & fallbacks
-    let ensure_i4_val = |mut r: PyRep| {
-        ensure_i4_pyrep(&mut r);
-        r
-    };
-    assert_eq!(ensure_i4_val(PyRep::Real(1e15)), PyRep::Integer(i64::from(i32::MAX)));
-    assert_eq!(ensure_i4_val(PyRep::Real(-1e15)), PyRep::Integer(i64::from(i32::MIN)));
-    assert_eq!(ensure_i4_val(PyRep::Integer(i64::MAX)), PyRep::Integer(i64::from(i32::MAX)));
-    assert_eq!(ensure_i4_val(PyRep::Integer(i64::MIN)), PyRep::Integer(i64::from(i32::MIN)));
-    assert_eq!(ensure_i4_val(PyRep::None), PyRep::None);
-    assert_eq!(ensure_i4_val(PyRep::String("bad".into())), PyRep::Integer(0));
 
     // 6. build_agent_do_action_reply: passthroughs, state/missionState branches, integer dialogue entry
     let tuple2 = PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Integer(2)]);
@@ -473,32 +332,6 @@ fn w4_mutant_killers_all_remaining_notifications() {
 
     assert_eq!(normalize_macho_notification("OnHeatAdded", vec![PyRep::Integer(1175), PyRep::Integer(55)]), vec![PyRep::Integer(1175), PyRep::Integer(55)]);
     assert_eq!(normalize_macho_notification("OnHeatRemoved", vec![PyRep::Integer(1176), PyRep::Integer(55)]), vec![PyRep::Integer(1176), PyRep::Integer(55)]);
-
-    for (raw_w, exp_w) in [
-        ("locked", "add"),
-        ("add", "add"),
-        ("added", "add"),
-        ("targetedBy", "otheradd"),
-        ("otheradd", "otheradd"),
-        ("unlock", "lost"),
-        ("unlocked", "lost"),
-        ("lost", "lost"),
-        ("clear", "clear"),
-        ("custom", "custom"),
-    ] {
-        assert_eq!(
-            normalize_macho_notification("OnTarget", vec![PyRep::Integer(88), PyRep::String(raw_w.into())]),
-            vec![PyRep::String(exp_w.into()), PyRep::Integer(88), PyRep::None]
-        );
-    }
-    assert_eq!(
-        normalize_macho_notification("OnTarget", vec![PyRep::String("add".into()), PyRep::Integer(88)]),
-        vec![PyRep::String("add".into()), PyRep::Integer(88), PyRep::None]
-    );
-    assert_eq!(
-        normalize_macho_notification("OnTarget", vec![PyRep::Integer(88)]),
-        vec![PyRep::Integer(88)]
-    );
 
     let ddu_dock_in = vec![PyRep::List(vec![PyRep::Tuple(vec![
         PyRep::String("OnDockingAccepted".into()),
@@ -2166,4 +1999,372 @@ async fn arch_933_t7b_canonical_emitters_shape_checked_and_compat_noop() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn arch_933_t7jb_handlers_emit_canonical_on_target_and_on_godma_ship_effect() {
+    use crate::router::notify_registry::all_registered_notifications;
+    use crate::router::notify_shape_check::check_notification_shape;
+    use eve_db::{InventoryFlag, InventoryItemRecord, TrainedSkillRecord};
+    use eve_destiny::{Ball, CombatState, MovementMode, SlimItemMeta};
+    use eve_machonet::service_roles;
+    use eve_sde::attr_ids;
+    use glam::DVec3;
+
+    let ctx = test_ctx();
+    let char_a = 90_000_001_i64;
+    let char_b = 90_000_002_i64;
+    let sys_id = 30_000_142_u32;
+    let ship_a = 933_720_001_i64;
+    let ship_b = 933_720_002_i64;
+    let ab_id = 933_720_003_i64;
+    let miner_id = 933_720_004_i64;
+
+    let (uid_a, uid_b, corp_a, corp_b) = ctx.db.with_mut_snapshot(|snap| {
+        let mut ca = snap.characters[&char_a].clone();
+        ca.station_id = None;
+        ca.structure_id = None;
+        ca.solar_system_id = sys_id;
+        ca.active_ship_id = ship_a;
+        let uid_a = ca.user_id;
+        let corp_a = ca.corporation_id;
+        snap.characters.insert(char_a, ca.clone());
+
+        let uid_b = snap.characters.get(&char_b).map_or(502, |c| c.user_id);
+        let mut cb = snap.characters.get(&char_b).cloned().unwrap_or(ca);
+        cb.character_id = char_b;
+        cb.user_id = uid_b;
+        cb.station_id = None;
+        cb.structure_id = None;
+        cb.solar_system_id = sys_id;
+        cb.active_ship_id = ship_b;
+        let corp_b = cb.corporation_id;
+        snap.characters.insert(char_b, cb);
+
+        let sk_a = snap.skills.entry(char_a).or_default();
+        for tid in [587_u32, 439, 483] {
+            if let Some(ty) = ctx.sde.types.get(&tid) {
+                for sa in [
+                    attr_ids::REQUIRED_SKILL_1,
+                    attr_ids::REQUIRED_SKILL_2,
+                    attr_ids::REQUIRED_SKILL_3,
+                ] {
+                    if let Some(&sid_f) = ty.default_attributes.get(&sa) {
+                        let sid = sid_f as u32;
+                        if sid > 0 {
+                            sk_a.insert(
+                                sid,
+                                TrainedSkillRecord {
+                                    type_id: sid,
+                                    level: 5,
+                                    skill_points: 256_000.0,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        sk_a.insert(
+            3418,
+            TrainedSkillRecord {
+                type_id: 3418,
+                level: 5,
+                skill_points: 256_000.0,
+            },
+        );
+        sk_a.insert(
+            3449,
+            TrainedSkillRecord {
+                type_id: 3449,
+                level: 5,
+                skill_points: 256_000.0,
+            },
+        );
+        sk_a.insert(
+            3450,
+            TrainedSkillRecord {
+                type_id: 3450,
+                level: 5,
+                skill_points: 256_000.0,
+            },
+        );
+
+        for (iid, tid, owner, loc, flag) in [
+            (ship_a, 587_u32, char_a, i64::from(sys_id), InventoryFlag::None),
+            (ship_b, 587_u32, char_b, i64::from(sys_id), InventoryFlag::None),
+            (ab_id, 439_u32, char_a, ship_a, InventoryFlag::MedSlot0),
+            (miner_id, 483_u32, char_a, ship_a, InventoryFlag::HiSlot0),
+        ] {
+            snap.items.insert(
+                iid,
+                InventoryItemRecord {
+                    item_id: iid,
+                    type_id: tid,
+                    owner_id: owner,
+                    location_id: loc,
+                    flag,
+                    quantity: 1,
+                    singleton: true,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        snap.module_online_states.insert(ab_id, false);
+        snap.module_online_states.insert(miner_id, true);
+        (uid_a, uid_b, corp_a, corp_b)
+    });
+
+    let now = ctx.now_unix();
+    ctx.db
+        .acquire_online_lock(uid_a, 93_373, Some(char_a), false, now)
+        .expect("online lock A");
+    ctx.db
+        .acquire_online_lock(uid_b, 93_374, Some(char_b), false, now)
+        .expect("online lock B");
+
+    let sys = ctx.systems.get_or_spawn(sys_id);
+    for (sid, owner, pos) in [
+        (ship_a, char_a, DVec3::ZERO),
+        (ship_b, char_b, DVec3::new(3_000.0, 0.0, 0.0)),
+    ] {
+        let mut cs = CombatState::default();
+        cs.capacitor = 1_000.0;
+        cs.max_capacitor = 1_000.0;
+        cs.clear_action_invuln();
+        let _ = sys
+            .spawn_ball_with_meta(
+                Ball {
+                    id: sid,
+                    type_id: 587,
+                    position: pos,
+                    velocity: DVec3::ZERO,
+                    max_velocity: 365.0,
+                    inertia: 3.0,
+                    mass: 1_067_000.0,
+                    radius: 35.0,
+                    speed_fraction: 0.0,
+                    mode: MovementMode::Stop,
+                },
+                cs,
+                SlimItemMeta {
+                    owner_id: owner,
+                    char_id: Some(owner),
+                    ..Default::default()
+                },
+            )
+            .await;
+    }
+
+    let mut sess_a = SessionState::new(93_373);
+    sess_a.user_id = Some(uid_a);
+    sess_a.character_id = Some(char_a);
+    sess_a.corporation_id = Some(corp_a);
+    sess_a.solar_system_id = Some(sys_id);
+    sess_a.ship_id = Some(ship_a);
+    sess_a.role = service_roles::ROLE_PLAYER_DEFAULT;
+
+    let mut sess_b = SessionState::new(93_374);
+    sess_b.user_id = Some(uid_b);
+    sess_b.character_id = Some(char_b);
+    sess_b.corporation_id = Some(corp_b);
+    sess_b.solar_system_id = Some(sys_id);
+    sess_b.ship_id = Some(ship_b);
+    sess_b.role = service_roles::ROLE_PLAYER_DEFAULT;
+
+    let kw = HashMap::new();
+    ctx.drain_notifications_for_char(char_a);
+    ctx.drain_notifications_for_char(char_b);
+
+    // 1. AddTarget emits (1, []) reply, zero OnTarget("locking"), and canonical OnTarget("otheradd", ship_a, None)
+    let add_rep = ctx
+        .dispatch_rpc(
+            &mut sess_a,
+            "dogmaIM",
+            None,
+            "AddTarget",
+            &[PyRep::Integer(ship_b)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("AddTarget");
+    assert_eq!(
+        add_rep,
+        PyRep::Tuple(vec![PyRep::Integer(1), PyRep::List(Vec::new())])
+    );
+    let add_notifs_a = ctx.drain_notifications_for_char(char_a);
+    assert!(
+        !add_notifs_a.iter().any(|n| n.event == "OnTarget"),
+        "AddTarget must never emit OnTarget(\"locking\"): {add_notifs_a:?}"
+    );
+    let add_notifs_b = ctx.drain_notifications_for_char(char_b);
+    assert!(
+        add_notifs_b.iter().any(|n| {
+            n.event == "OnTarget"
+                && n.args
+                    == vec![
+                        PyRep::String("otheradd".into()),
+                        PyRep::Integer(ship_a),
+                        PyRep::None,
+                    ]
+        }),
+        "target must receive canonical 3-arg OnTarget(\"otheradd\", ship_a, None): {add_notifs_b:?}"
+    );
+
+    // Complete lock then RemoveTarget -> canonical OnTarget("lost", ship_b, None)
+    for _ in 0..8 {
+        let _ = sys.step_manual(1.0).await;
+    }
+    ctx.drain_notifications_for_char(char_a);
+    ctx.drain_notifications_for_char(char_b);
+    ctx.dispatch_rpc(
+        &mut sess_a,
+        "dogmaIM",
+        None,
+        "RemoveTarget",
+        &[PyRep::Integer(ship_b)],
+        &kw,
+        None,
+    )
+    .await
+    .expect("RemoveTarget");
+    let rem_notifs_a = ctx.drain_notifications_for_char(char_a);
+    assert!(
+        rem_notifs_a.iter().any(|n| {
+            n.event == "OnTarget"
+                && n.args
+                    == vec![
+                        PyRep::String("lost".into()),
+                        PyRep::Integer(ship_b),
+                        PyRep::None,
+                    ]
+        }),
+        "RemoveTarget must emit canonical 3-arg OnTarget(\"lost\", ship_b, None): {rem_notifs_a:?}"
+    );
+
+    // 2. SetModuleOnline + Activate + Deactivate + mining emitter -> canonical 11-arg OnGodmaShipEffect
+    ctx.dispatch_rpc(
+        &mut sess_a,
+        "dogmaIM",
+        None,
+        "SetModuleOnline",
+        &[PyRep::Integer(ship_a), PyRep::Integer(ab_id)],
+        &kw,
+        None,
+    )
+    .await
+    .expect("SetModuleOnline");
+    ctx.dispatch_rpc(
+        &mut sess_a,
+        "dogmaIM",
+        None,
+        "Activate",
+        &[
+            PyRep::Integer(ab_id),
+            PyRep::String("moduleBonusAfterburner".into()),
+            PyRep::None,
+            PyRep::Integer(1),
+        ],
+        &kw,
+        None,
+    )
+    .await
+    .expect("Activate 1MN Afterburner I");
+    ctx.dispatch_rpc(
+        &mut sess_a,
+        "dogmaIM",
+        None,
+        "Deactivate",
+        &[
+            PyRep::Integer(ab_id),
+            PyRep::String("moduleBonusAfterburner".into()),
+        ],
+        &kw,
+        None,
+    )
+    .await
+    .expect("Deactivate 1MN Afterburner I");
+    crate::services::mining_cycle::emit_mining_godma_and_special_fx(
+        &ctx,
+        char_a,
+        ship_a,
+        sys_id,
+        miner_id,
+        Some(483),
+        None,
+        None,
+        67,
+        "effects.Laser",
+        false,
+        true,
+        60_000,
+    );
+    crate::services::combat_weapons_spool::stop_entropic_spool_and_deactivate(
+        &ctx, char_a, ship_a, miner_id,
+    );
+
+    let mut godma_notifs = ctx.drain_notifications_for_char(char_a);
+    godma_notifs.retain(|n| n.event == "OnGodmaShipEffect");
+    assert!(
+        godma_notifs.len() >= 5,
+        "expected >= 5 OnGodmaShipEffect emissions across handlers, got {}",
+        godma_notifs.len()
+    );
+
+    let registry = all_registered_notifications();
+    let target_entry = registry
+        .iter()
+        .find(|e| e.event == "OnTarget")
+        .expect("OnTarget registered");
+    let godma_entry = registry
+        .iter()
+        .find(|e| e.event == "OnGodmaShipEffect")
+        .expect("OnGodmaShipEffect registered");
+
+    for n in add_notifs_b.iter().chain(rem_notifs_a.iter()).filter(|n| n.event == "OnTarget") {
+        assert_eq!(n.args.len(), 3, "OnTarget must be 3-arg: {:?}", n.args);
+        assert!(
+            matches!(n.args[0].as_str(), Some("add" | "clear" | "lost" | "otheradd" | "otherlost")),
+            "unexpected OnTarget what: {:?}",
+            n.args[0]
+        );
+        assert!(n.args[1].as_i64().is_some());
+        assert!(matches!(n.args[2], PyRep::None | PyRep::String(_)));
+        check_notification_shape(target_entry, &n.args)
+            .unwrap_or_else(|e| panic!("OnTarget failed notify_shape_check: {e}"));
+    }
+
+    for n in &godma_notifs {
+        assert_eq!(n.args.len(), 11, "OnGodmaShipEffect must be 11-arg: {:?}", n.args);
+        assert!(n.args[1].as_i64().is_some(), "effectID must be integer: {:?}", n.args[1]);
+        assert!(
+            n.args[2].as_i64().is_some_and(|ft| ft > i64::from(i32::MAX)),
+            "t must be Win32 SimFileTime: {:?}",
+            n.args[2]
+        );
+        assert!(
+            matches!(&n.args[5], PyRep::Tuple(t) if t.len() == 7),
+            "environment must be 7-tuple: {:?}",
+            n.args[5]
+        );
+        assert!(
+            n.args[6].as_i64().is_some_and(|ft| ft > i64::from(i32::MAX)),
+            "startTime must be Win32 SimFileTime: {:?}",
+            n.args[6]
+        );
+        assert!(
+            matches!(n.args[7], PyRep::Real(d) if d.is_finite() && d >= 0.0),
+            "duration must be finite non-negative PyRep::Real: {:?}",
+            n.args[7]
+        );
+        assert!(matches!(n.args[10], PyRep::None | PyRep::Integer(_)));
+        check_notification_shape(godma_entry, &n.args)
+            .unwrap_or_else(|e| panic!("OnGodmaShipEffect failed notify_shape_check: {e}"));
+    }
+    assert!(
+        godma_notifs.iter().any(|n| n.args[0] == PyRep::Integer(miner_id) && n.args[7] == PyRep::Real(60_000.0)),
+        "mining OnGodmaShipEffect must carry PyRep::Real(60_000.0) duration: {godma_notifs:?}"
+    );
 }

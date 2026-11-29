@@ -332,8 +332,8 @@ async fn finalize_salvaged_wreck_ball(
                             crate::router::NotificationTarget::Character(cid),
                             crate::router::notify_registry::OnTarget {
                                 scene,
-                                arg0: eve_proto::PyRep::Integer(wreck_id),
-                                arg1: eve_proto::PyRep::String("lost".into()),
+                                what: "lost".into(),
+                                tid: wreck_id,
                                 reason: None,
                             },
                         );

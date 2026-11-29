@@ -36,22 +36,33 @@ const SUPERWEAPON_NEUT_PULSE_GJ: f64 = 35_000.0;
 fn emit_doomsday_godma_effect(
     ctx: &ServerContext,
     char_id: i64,
+    ship_id: i64,
     module_id: i64,
     effect_id: i64,
 ) {
+    let now = ctx.now_system_sim_filetime_for_ship(char_id, ship_id);
+    let environment = PyRep::Tuple(vec![
+        PyRep::Integer(module_id),
+        PyRep::Integer(char_id),
+        PyRep::Integer(ship_id),
+        PyRep::None,
+        PyRep::None,
+        PyRep::List(Vec::new()),
+        PyRep::Integer(effect_id),
+    ]);
     ctx.emit_typed(
         NotificationTarget::Character(char_id),
         crate::router::notify_registry::OnGodmaShipEffect {
             item_id: module_id,
-            effect: PyRep::Integer(effect_id),
-            start_or_time: crate::router::notify_registry::GodmaEffectStartOrTime::Flag(true),
-            start: None,
-            active: None,
-            environment: None,
-            start_time: None,
-            duration: None,
-            repeat: None,
-            error: None,
+            effect_id,
+            t: now,
+            start: 1,
+            active: 1,
+            environment,
+            start_time: now,
+            duration: 0.0,
+            repeat: 0,
+            error: PyRep::None,
             actual_stop_time: None,
         },
     );
@@ -721,7 +732,7 @@ pub async fn activate_cone_doomsday(
         Some("doomsdayConeDOT"),
     )
     .unwrap_or(6473);
-    emit_doomsday_godma_effect(ctx, char_id, module_id, cone_eff_id);
+    emit_doomsday_godma_effect(ctx, char_id, ship_id, module_id, cone_eff_id);
 
     Ok(PyRep::keyval([
         ("moduleID", PyRep::Integer(module_id)),
@@ -832,7 +843,7 @@ pub async fn activate_spatial_gtfo_doomsday(
         Some("doomsdayHOG"),
     )
     .unwrap_or(6474);
-    emit_doomsday_godma_effect(ctx, char_id, module_id, spatial_eff_id);
+    emit_doomsday_godma_effect(ctx, char_id, ship_id, module_id, spatial_eff_id);
 
     Ok(PyRep::keyval([
         ("moduleID", PyRep::Integer(module_id)),
@@ -1006,7 +1017,7 @@ pub async fn activate_multipoint_reaper_doomsday(
         Some("doomsdaySlash"),
     )
     .unwrap_or(6201);
-    emit_doomsday_godma_effect(ctx, char_id, module_id, mp_eff_id);
+    emit_doomsday_godma_effect(ctx, char_id, ship_id, module_id, mp_eff_id);
 
     Ok(PyRep::keyval([
         ("moduleID", PyRep::Integer(module_id)),

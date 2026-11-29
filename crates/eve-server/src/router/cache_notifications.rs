@@ -1961,15 +1961,19 @@ impl ServerContext {
             NotificationTarget::Character(char_id),
             crate::router::notify_registry::OnGodmaShipEffect {
                 item_id: module_id,
-                effect: PyRep::Integer(effect_id),
-                start_or_time: crate::router::notify_registry::GodmaEffectStartOrTime::SimTime(now),
-                start: Some(PyRep::Integer(1)),
-                active: Some(PyRep::Integer(1)),
-                environment: Some(environment),
-                start_time: Some(now),
-                duration: Some(PyRep::Real(duration_ms)),
-                repeat: Some(PyRep::Integer(i64::from(repeat))),
-                error: Some(PyRep::None),
+                effect_id,
+                t: now,
+                start: 1,
+                active: 1,
+                environment,
+                start_time: now,
+                duration: if duration_ms.is_finite() {
+                    duration_ms.max(0.0)
+                } else {
+                    0.0
+                },
+                repeat: i64::from(repeat),
+                error: PyRep::None,
                 actual_stop_time: None,
             },
         );

@@ -1822,7 +1822,7 @@ pub(crate) mod gh1082_weapons_and_death {
             "laser OnGodmaShipEffect must deactivate in same tick"
         );
         assert!(
-            att_n.iter().any(|n| n.event == "OnTarget" && n.args == vec![PyRep::Integer(vic_ship), PyRep::String("lost".into())]),
+            att_n.iter().any(|n| n.event == "OnTarget" && n.args == vec![PyRep::String("lost".into()), PyRep::Integer(vic_ship), PyRep::None]),
             "target kill must emit OnTarget lost"
         );
         assert!(sys.get_target_locks(att_ship).await.unwrap().is_empty());

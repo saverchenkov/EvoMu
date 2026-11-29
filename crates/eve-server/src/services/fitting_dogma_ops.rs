@@ -338,8 +338,8 @@ pub(crate) async fn handle_dogma_ops(
                         NotificationTarget::Character(target_owner_id),
                         crate::router::notify_registry::OnTarget {
                             scene,
-                            arg0: PyRep::Integer(source_id),
-                            arg1: PyRep::String("targetedBy".into()),
+                            what: "otheradd".into(),
+                            tid: source_id,
                             reason: None,
                         },
                     );
@@ -464,8 +464,8 @@ pub(crate) async fn handle_dogma_ops(
                     NotificationTarget::Character(char_id),
                     crate::router::notify_registry::OnTarget {
                         scene,
-                        arg0: PyRep::Integer(target_id),
-                        arg1: PyRep::String("lost".into()),
+                        what: "lost".into(),
+                        tid: target_id,
                         reason: None,
                     },
                 );
@@ -504,8 +504,8 @@ pub(crate) async fn handle_dogma_ops(
                                     NotificationTarget::Character(char_id),
                                     crate::router::notify_registry::OnTarget {
                                         scene,
-                                        arg0: PyRep::Integer(tid),
-                                        arg1: PyRep::String("lost".into()),
+                                        what: "lost".into(),
+                                        tid,
                                         reason: None,
                                     },
                                 );
@@ -524,8 +524,8 @@ pub(crate) async fn handle_dogma_ops(
                             NotificationTarget::Character(char_id),
                             crate::router::notify_registry::OnTarget {
                                 scene,
-                                arg0: PyRep::Integer(tid),
-                                arg1: PyRep::String("lost".into()),
+                                what: "lost".into(),
+                                tid,
                                 reason: None,
                             },
                         );

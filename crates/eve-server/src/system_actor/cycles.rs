@@ -2280,8 +2280,8 @@ pub(crate) fn flush_target_lost_notifications(
                     scene,
                     OnTarget {
                         scene,
-                        arg0: eve_proto::PyRep::Integer(*target_id),
-                        arg1: eve_proto::PyRep::String("lost".into()),
+                        what: "lost".into(),
+                        tid: *target_id,
                         reason: None,
                     },
                 );
