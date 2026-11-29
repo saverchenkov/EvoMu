@@ -2083,13 +2083,14 @@ async fn test_space_navigation_ansiblex_and_bastion_blocks() {
             make_structure(astrahus_id, 35832, JITA_SYSTEM, "Jita Tether Astrahus", (station_pos + DVec3::new(1000.0, 0.0, 0.0)).to_array()),
         );
     });
-    let fleet_id = ctx
+    let fleet_rep = ctx
         .dispatch_rpc(&mut s1, "fleetObjectHandler", None, "CreateFleet", &[], &kw, None)
         .await
-        .expect("CreateFleet")
-        .as_i64()
-        .expect("fleetID");
-    s1.fleet_id = Some(fleet_id);
+        .expect("CreateFleet");
+    let create_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&fleet_rep)
+        .expect("CreateFleet bound/id rep");
+    assert!(create_bid > 0);
+    let fleet_id = s1.fleet_id.expect("CreateFleet sets session.fleet_id");
     ctx.dispatch_rpc(
         &mut s1,
         "fleetObjectHandler",

@@ -52,13 +52,16 @@ async fn init_ad_registration_zero_arg_create_and_wing_squad_management_guards()
         "NotInFleet"
     );
 
-    // Zero-arg fleetObjectHandler.CreateFleet returns integer fleet_id
+    // Zero-arg fleetObjectHandler.CreateFleet returns bound/id rep and sets session.fleet_id
     let fid_rep = boxed_handle(&ctx, &mut sess, "fleetObjectHandler", "CreateFleet", &[], &kw)
         .await
         .unwrap()
         .unwrap();
-    let fid = fid_rep.as_i64().expect("integer fleet_id");
-    assert_eq!(sess.fleet_id, Some(fid));
+    let create_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&fid_rep)
+        .expect("CreateFleet bound/id rep");
+    assert!(create_bid > 0);
+    let fid = sess.fleet_id.expect("CreateFleet sets session.fleet_id");
+    assert!(fid > 0);
 
     // AlreadyInFleet when creating a second fleet
     assert_eq!(
@@ -625,12 +628,14 @@ async fn coverage_sweep_fleets_error_guards_hierarchy_invite_accept_and_move() {
 
     // 2. Seed multi-member fleet (boss FC + WC + SC + SM + SM2)
     let mut boss_sess = make_session(boss_id, None);
-    let fid = boxed_handle(&ctx, &mut boss_sess, "fleetObjectHandler", "CreateFleet", &[], &kw)
+    let create_rep = boxed_handle(&ctx, &mut boss_sess, "fleetObjectHandler", "CreateFleet", &[], &kw)
         .await
         .unwrap()
-        .unwrap()
-        .as_i64()
         .unwrap();
+    let create_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&create_rep)
+        .expect("CreateFleet bound/id rep");
+    assert!(create_bid > 0);
+    let fid = boss_sess.fleet_id.expect("CreateFleet sets session.fleet_id");
     let w1 = ctx.db.with_snapshot(|s| s.fleets[&fid].wings[0]);
     let s1 = ctx.db.with_snapshot(|s| s.fleets[&fid].squads[0]);
 

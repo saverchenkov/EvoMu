@@ -3212,12 +3212,10 @@ async fn notify_batch8_ammo_drones_and_fleet_events() {
     let fleet_rep = rpc(&ctx, &mut sess_a, "fleetObjectHandler", "CreateFleet", &[])
         .await
         .expect("CreateFleet");
-    let fleet_id = fleet_rep
-        .as_i64()
-        .or_else(|| fleet_rep.dict_get("fleetID").and_then(|v| v.as_i64()))
-        .or(sess_a.fleet_id)
-        .expect("fleetID");
-    sess_a.fleet_id = Some(fleet_id);
+    let create_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&fleet_rep)
+        .expect("CreateFleet bound/id rep");
+    assert!(create_bid > 0);
+    let fleet_id = sess_a.fleet_id.expect("CreateFleet sets session.fleet_id");
     ctx.advance_secs(12);
 
     rpc(&ctx, &mut sess_a, "fleetObjectHandler", "Invite", &[PyRep::Integer(PILOT_B)]).await.expect("Invite PILOT_B");

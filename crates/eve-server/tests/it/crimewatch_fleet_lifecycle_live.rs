@@ -603,8 +603,11 @@ async fn test_live_fleet_boss_handover_formations_and_tagging() {
     let mut foe = gm_pilot_in_space(&ctx, 45, 93_400_005, TYPE_VELATOR, ASABONA_SYS).await;
     let fc_guns = fit_guns(&ctx, &mut fc, 7).await;
 
-    let fid = rpc(&ctx, &mut fc, "fleetObjectHandler", "CreateFleet", &[]).await.unwrap().as_i64().unwrap();
-    fc.sess.fleet_id = Some(fid);
+    let create_rep = rpc(&ctx, &mut fc, "fleetObjectHandler", "CreateFleet", &[]).await.unwrap();
+    let create_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&create_rep)
+        .expect("CreateFleet bound/id rep");
+    assert!(create_bid > 0);
+    let fid = fc.sess.fleet_id.expect("CreateFleet sets session.fleet_id");
     for member in [&mut sc, &mut m1, &mut m2] {
         rpc(
             &ctx,

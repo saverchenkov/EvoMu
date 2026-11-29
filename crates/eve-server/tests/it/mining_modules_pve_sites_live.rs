@@ -496,8 +496,11 @@ async fn test_phased_asteroid_field_lifecycle_and_mobile_phase_anchor_live() {
     ok(&ctx, &mut orca1.sess, "ship", "Drop", &[int(anchor_id)]).await;
     ok(&ctx, &mut orca1.sess, "dogmaIM", "Activate", &[int(core1)]).await;
 
-    let fid = ok(&ctx, &mut orca1.sess, "fleetObjectHandler", "CreateFleet", &[]).await.as_i64().unwrap();
-    orca1.sess.fleet_id = Some(fid);
+    let create_rep = ok(&ctx, &mut orca1.sess, "fleetObjectHandler", "CreateFleet", &[]).await;
+    let create_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&create_rep)
+        .expect("CreateFleet bound/id rep");
+    assert!(create_bid > 0);
+    let fid = orca1.sess.fleet_id.expect("CreateFleet sets session.fleet_id");
 
     let (mut porpoise, porp_mods) = gm_pilot_fitted_in_space(&ctx, 71_007, 91_100_007, 42_244 /* Porpoise (35 energy) */, NULL_SYS, &[], &[(62_591 /* Medium Industrial Core II (35 energy) */, HIGH_SLOT_0, None)]).await;
     ok(&ctx, &mut orca1.sess, "fleetObjectHandler", "Invite", &[int(porpoise.char_id)]).await;

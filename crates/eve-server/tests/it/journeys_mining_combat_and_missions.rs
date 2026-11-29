@@ -149,14 +149,16 @@ async fn test_journey_mining_loop() {
     let _ = sys_h.set_ball_position(ship_id, st_pos).await;
     eve_server::services::space_destiny::clear_session_change_timer(&ctx, 90_000_001);
     let bey_bind = call_rpc(&ctx, &mut sess, "beyonce", "MachoBindObject", &[PyRep::Integer(sys_id as i64), PyRep::None]).await.unwrap();
-    let bey_bid = match bey_bind { PyRep::Tuple(t) => t[0].as_i64().unwrap_or(1) as u64, other => other.as_i64().unwrap_or(1) as u64 };
+    let bey_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bey_bind)
+        .expect("beyonce bound id");
     ctx.dispatch_rpc(&mut sess, "beyonce", Some(bey_bid), "CmdDock", &[PyRep::Integer(60_003_760)], &HashMap::new(), None)
         .await
         .expect("CmdDock");
     let inv_bind = call_rpc(&ctx, &mut sess, "invbroker", "MachoBindObject", &[PyRep::Integer(60_003_760), PyRep::None])
         .await
         .expect("invbroker bind");
-    let inv_bid = match inv_bind { PyRep::Tuple(t) => t[0].as_i64().unwrap_or(1) as u64, other => other.as_i64().unwrap_or(1) as u64 };
+    let inv_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&inv_bind)
+        .expect("invbroker bound id");
     ctx.dispatch_rpc(&mut sess, "invbroker", Some(inv_bid), "Add", &[PyRep::Integer(mined_ore_id), PyRep::Integer(ship_id), PyRep::Integer(4)], &HashMap::new(), None)
         .await
         .expect("invbroker.Add");

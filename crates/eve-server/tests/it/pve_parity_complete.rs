@@ -930,7 +930,8 @@ async fn test_pve_data_relic_loot_tables_container_inventory_and_combat_signatur
     let probe_ids: Vec<i64> = pids.iter().filter_map(|p| p.as_i64()).collect();
     assert_eq!(probe_ids.len(), 8);
     let bound = ctx.dispatch_rpc(&mut sess, "scanMgr", None, "GetSystemScanMgr", &[], &kw, None).await.expect("GetSystemScanMgr");
-    let bound_id = bound.dict_get("boundID").and_then(|v| v.as_i64()).unwrap() as u64;
+    let bound_id = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bound)
+        .expect("GetSystemScanMgr bound id");
 
     // 2. scanMgr.RequestScans: probes 40 AU away from DAT-<sys> register zero signal for it
     let (dat_name, dat_pos) = with_pve_exploration_reg(&ctx, |reg| {
@@ -4979,14 +4980,12 @@ async fn test_p1_track_d_regressions_issues_12_55_56_57() {
 
     let jita_sys = ctx1.systems.get_or_spawn(30_000_142);
     jita_sys.set_ball_position(hf_ship_id, hf_st.site_position + DVec3::new(500.0, 0.0, 0.0)).await;
-    let PyRep::Tuple(bound_jita) = ctx1
+    let bound_jita = ctx1
         .dispatch_rpc(&mut sess_b, "beyonce", None, "MachoBindObject", &[PyRep::Integer(30_000_142), PyRep::None], &kw, None)
         .await
-        .expect("bind beyonce")
-    else {
-        panic!("expected tuple from MachoBindObject");
-    };
-    let jita_beyonce = bound_jita[0].as_i64().unwrap() as u64;
+        .expect("bind beyonce");
+    let jita_beyonce = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bound_jita)
+        .expect("jita beyonce bound id");
     ctx1.dispatch_rpc(
         &mut sess_b,
         "beyonce",
@@ -5930,9 +5929,12 @@ async fn test_deadspace_fleet_warp_and_warp_to_member_blocked() {
 
     eve_server::services::space_destiny::clear_session_change_timer(&ctx, PILOT_A);
     eve_server::services::space_destiny::clear_session_change_timer(&ctx, pilot_b);
-    let fleet_id = rpc(&ctx, &mut sess_a, "fleetObjectHandler", "CreateFleet", &[])
-        .await.expect("CreateFleet").as_i64().expect("fleetID");
-    sess_a.fleet_id = Some(fleet_id);
+    let fleet_rep = rpc(&ctx, &mut sess_a, "fleetObjectHandler", "CreateFleet", &[])
+        .await.expect("CreateFleet");
+    let create_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&fleet_rep)
+        .expect("CreateFleet bound/id rep");
+    assert!(create_bid > 0);
+    let fleet_id = sess_a.fleet_id.expect("CreateFleet sets session.fleet_id");
     rpc(&ctx, &mut sess_a, "fleetObjectHandler", "Invite", &[PyRep::Integer(pilot_b), PyRep::Integer(1), PyRep::Integer(1), PyRep::Integer(4)]).await.expect("Invite");
     rpc(&ctx, &mut sess_b, "fleetObjectHandler", "AcceptInvite", &[PyRep::Integer(fleet_id), PyRep::Integer(587)]).await.expect("AcceptInvite");
     sess_b.fleet_id = Some(fleet_id);

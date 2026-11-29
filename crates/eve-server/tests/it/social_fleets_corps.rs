@@ -1180,12 +1180,14 @@ async fn test_so7_chat_channels_local_corp_fleet_player_and_private() {
         snap.characters.get_mut(&90_000_001).unwrap().alliance_id = Some(99_000_777);
     });
 
-    let fleet_id = ctx
+    let fleet_rep = ctx
         .dispatch_rpc(&mut sess1, "fleetObjectHandler", None, "CreateFleet", &[], &kw, None)
         .await
-        .expect("fleetObjectHandler.CreateFleet")
-        .as_i64()
-        .unwrap();
+        .expect("fleetObjectHandler.CreateFleet");
+    let create_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&fleet_rep)
+        .expect("CreateFleet bound/id rep");
+    assert!(create_bid > 0);
+    let fleet_id = sess1.fleet_id.expect("CreateFleet sets session.fleet_id");
     ctx.dispatch_rpc(&mut sess1, "fleetObjectHandler", None, "Init", &[PyRep::Integer(587)], &kw, None)
         .await
         .expect("fleetObjectHandler.Init");

@@ -427,7 +427,10 @@ async fn test_fleet_proxy_advert_date_created_non_negative_across_advancetime_an
     let fid_rep = rpc(&ctx, &mut sess1, "fleetObjectHandler", "CreateFleet", &[])
         .await
         .expect("CreateFleet");
-    let fleet_id = fid_rep.as_i64().expect("CreateFleet integer fleetID");
+    let create_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&fid_rep)
+        .expect("CreateFleet bound/id rep");
+    assert!(create_bid > 0);
+    let fleet_id = sess1.fleet_id.expect("CreateFleet sets session.fleet_id");
     assert!(fleet_id > 0);
 
     let init_ad_info = PyRep::keyval([

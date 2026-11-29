@@ -87,8 +87,10 @@ async fn test_fleet_movement_optins_formations_and_setups() {
     let create_rep = rpc(&ctx, &mut sess1, "fleetObjectHandler", "CreateFleet", &[])
         .await
         .expect("CreateFleet");
-    let fid = create_rep.as_i64().expect("fleetID");
-    sess1.fleet_id = Some(fid);
+    let create_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&create_rep)
+        .expect("CreateFleet bound/id rep");
+    assert!(create_bid > 0);
+    let fid = sess1.fleet_id.expect("CreateFleet sets session.fleet_id");
 
     // Invite and join Pilot 2 into the fleet
     rpc(
@@ -305,8 +307,10 @@ async fn test_tactical_fleet_join_watchlist_and_broadcasts() {
     let create_rep = rpc(&ctx, &mut sess1, "fleetObjectHandler", "CreateFleet", &[])
         .await
         .expect("CreateFleet");
-    let fid = create_rep.as_i64().expect("fleetID");
-    sess1.fleet_id = Some(fid);
+    let create_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&create_rep)
+        .expect("CreateFleet bound/id rep");
+    assert!(create_bid > 0);
+    let fid = sess1.fleet_id.expect("CreateFleet sets session.fleet_id");
 
     // Boss adds fleet advert so pilots can apply
     rpc(
@@ -573,14 +577,10 @@ async fn test_fleet_boss_handover() {
     let created = rpc(&ctx, &mut sess1, "fleetObjectHandler", "CreateFleet", &[])
         .await
         .expect("CreateFleet");
-    let fid = match created {
-        PyRep::Integer(v) => v,
-        _ => match field(&created, "fleetID") {
-            PyRep::Integer(v) => v,
-            other => panic!("expected fleetID, got {other:?}"),
-        },
-    };
-    sess1.fleet_id = Some(fid);
+    let create_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&created)
+        .expect("CreateFleet bound/id rep");
+    assert!(create_bid > 0);
+    let fid = sess1.fleet_id.expect("CreateFleet sets session.fleet_id");
 
     let _ = rpc(
         &ctx,

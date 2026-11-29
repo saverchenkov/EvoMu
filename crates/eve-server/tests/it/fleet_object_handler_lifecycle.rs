@@ -57,11 +57,14 @@ async fn test_fleet_object_and_manager_lifecycle() {
     let mut sess4 = setup_pilot(&ctx, 2014, "pilot4", "p4-sec", pilot4).await;
     let kw = HashMap::new();
 
-    // 1. CreateFleet (0-arg client arity returns fleetID integer) & Init
+    // 1. CreateFleet (0-arg client arity returns bound/id rep and sets session.fleet_id) & Init
     let _ = ctx.drain_notifications_for_char(PILOT1);
     let create_rep = ctx.dispatch_rpc(&mut sess1, "fleetObjectHandler", None, "CreateFleet", &[], &kw, None).await.expect("CreateFleet 0-arg");
-    let fid1 = create_rep.as_i64().expect("0-arg fleetObjectHandler.CreateFleet must return fleetID integer");
-    assert_eq!(sess1.fleet_id, Some(fid1));
+    let create_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&create_rep)
+        .expect("CreateFleet bound/id rep");
+    assert!(create_bid > 0);
+    let fid1 = sess1.fleet_id.expect("CreateFleet sets session.fleet_id");
+    assert!(fid1 > 0);
     assert_eq!(
         ctx.drain_notifications_for_char(PILOT1).iter().filter(|n| n.event == "OnFleetJoin").count(),
         1,

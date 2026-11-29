@@ -222,11 +222,8 @@ async fn auth_pilot_harness<'c>(
 async fn bind_service_oid(ctx: &ServerContext, sess: &mut SessionState, service: &str, bind_param: PyRep) -> u64 {
     let kw = HashMap::new();
     let res = ctx.dispatch_rpc(sess, service, None, "MachoBindObject", &[bind_param, PyRep::None], &kw, None).await.expect("MachoBindObject");
-    match res {
-        PyRep::Tuple(outer) => outer[0].as_i64().expect("bound_id integer") as u64,
-        PyRep::Integer(oid) => oid as u64,
-        _ => panic!("Expected Tuple or integer from MachoBindObject"),
-    }
+    eve_testkit::client_harness::extract_bound_id_from_wire_rep(&res)
+        .expect("MachoBindObject bound id")
 }
 
 #[tokio::test]
