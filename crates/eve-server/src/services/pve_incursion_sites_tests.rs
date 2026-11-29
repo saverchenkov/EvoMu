@@ -696,12 +696,17 @@ async fn incursion_mothership_unlock_leaves_cold_hq_system_cold_without_preclaim
             .find(|s| s.tier == "Vanguard")
             .unwrap()
             .solar_system_id;
-        let cold_ms_sys = inc
-            .solar_system_ids
-            .iter()
-            .copied()
-            .find(|&id| id != vg_sys)
-            .unwrap_or(30_000_144);
+        let cold_ms_sys = if inc.hq_solar_system_id != vg_sys {
+            inc.hq_solar_system_id
+        } else {
+            inc.assault_solar_system_ids
+                .iter()
+                .chain(inc.vanguard_solar_system_ids.iter())
+                .copied()
+                .find(|&id| id != vg_sys)
+                .unwrap_or(30_000_144)
+        };
+        inc.hq_solar_system_id = cold_ms_sys;
         let vg_site_id = inc
             .sites
             .iter()
@@ -769,15 +774,12 @@ async fn incursion_mothership_unlock_leaves_cold_hq_system_cold_without_preclaim
         "unlocking Mothership must leave cold HQ solar system Cold"
     );
     assert!(ctx.systems.get_handle(cold_ms_sys).is_none());
-
-    let ms_handle = ctx
-        .systems
-        .wake_for_gm_command_async(cold_ms_sys, "test_verify_unclaimed")
-        .await
-        .expect("wake cold HQ system");
-    assert_eq!(ms_handle.get_ball_snapshot(ms_boss_id).await.unwrap(), None);
     assert!(
-        ms_handle.claim_special_site_ball(ms_boss_id).await.unwrap(),
+        !ctx.systems.is_special_site_ball_spawned(cold_ms_sys, ms_boss_id),
         "mothership boss ball must NOT be pre-claimed while HQ system was Cold"
+    );
+    assert!(
+        ctx.systems.claim_special_site_ball(cold_ms_sys, ms_boss_id),
+        "mothership boss ball claim must remain unconsumed while HQ system was Cold"
     );
 }
