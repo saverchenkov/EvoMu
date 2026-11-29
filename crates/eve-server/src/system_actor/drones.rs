@@ -641,7 +641,7 @@ pub(in crate::system_actor) fn finish_flush_in_actor(
 
 fn read_deferred_hydration_for_handle(handle: &SystemHandle) -> Option<(Vec<DroneSpaceState>, bool)> {
     handle.view().active_drones_needs_sqlite_hydration
-        .then(|| handle.ballpark.drone_hydration_shared().and_then(|s| read_sqlite_for_shared(s, handle.solar_system_id, true)))
+        .then(|| read_sqlite_for_shared(&handle.drone_hydration, handle.solar_system_id, true))
         .flatten()
 }
 
@@ -707,7 +707,7 @@ fn flush_sync_from_handle(handle: &SystemHandle, shared: &ActiveDronesSharedCtx,
 }
 
 pub(in crate::system_actor) async fn flush_from_handle_async(handle: &SystemHandle) {
-    let Some(shared_ref) = handle.ballpark.drone_hydration_shared() else { return; };
+    let shared_ref = &handle.drone_hydration;
     if !eve_db::lock_rank::held_lock_ranks().is_empty() { return; }
     let (dirty, needs) = active_drone_flush_flags(shared_ref);
     if !dirty && !needs { return; }
@@ -731,9 +731,7 @@ pub(in crate::system_actor) async fn flush_from_handle_async(handle: &SystemHand
 }
 
 pub(in crate::system_actor) fn flush_from_handle(handle: &SystemHandle) {
-    if let Some(shared) = handle.ballpark.drone_hydration_shared() {
-        flush_sync_from_handle(handle, shared, true);
-    }
+    flush_sync_from_handle(handle, &handle.drone_hydration, true);
 }
 
 /// Migrates all `active_drones_in_space` entries from legacy `extended_runtime_json` directly into

@@ -2196,7 +2196,7 @@ pub(crate) fn apply_repair_combat_state_in_ballpark(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::system_actor::{BallparkHandle, PendingDestroyedOutbox, SystemView};
+    use crate::system_actor::{PendingDestroyedOutbox, SystemView};
     use eve_db::lock_rank::RankedMutex;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
     use tokio::sync::{broadcast, mpsc, watch};
@@ -2233,12 +2233,8 @@ mod tests {
             committed_warp_balls,
             warp_stopped_at: Arc::new(RankedRwLock::new(HashMap::new())),
             active_module_ships: Arc::new(RankedRwLock::new(HashSet::new())),
-            ballpark: Arc::new(BallparkHandle::new(
-                Ballpark::new(30_000_142),
-                Arc::clone(&view_tx),
-                Arc::clone(&tidi_bits),
-            )),
-            actor_state: Arc::new(RankedRwLock::new(SystemActorState::default())),
+            handle_ref_token: Arc::new(()),
+            drone_hydration: crate::system_actor::ActiveDronesSharedCtx::default(),
             view_tx,
             view_rx,
             last_auto_stepped_unix: Arc::new(AtomicU64::new(0)),
@@ -2271,7 +2267,6 @@ mod tests {
             published_live: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cooldown_persist_gate: Arc::new(crate::system_actor::CooldownPersistGate::default()),
         };
-        handle.ballpark.attach_actor_state(&handle.actor_state);
         (handle, cmd_rx)
     }
 

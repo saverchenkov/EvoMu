@@ -988,7 +988,7 @@ impl SystemRegistry {
                     match self.ensure_live_fighters_hydrated_sync(solar_system_id, &handle).and_then(|()| live_fn(&handle)) {
                         Ok(out) => return Ok(out),
                         Err(err) => {
-                            let same_live = matches!(self.probe_fighter_cold_or_live(solar_system_id), Ok(FighterColdProbe::Live(ref cur)) if Arc::ptr_eq(&cur.ballpark, &handle.ballpark));
+                            let same_live = matches!(self.probe_fighter_cold_or_live(solar_system_id), Ok(FighterColdProbe::Live(ref cur)) if Arc::ptr_eq(&cur.handle_ref_token, &handle.handle_ref_token));
                             if !same_live { std::thread::yield_now(); continue; }
                             return Err(err);
                         }

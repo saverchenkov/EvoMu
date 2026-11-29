@@ -543,12 +543,20 @@ mod tests {
         })
         .await;
 
-        // Holding BOTH ballpark and actor_state write locks proves every pure-read helper below
-        // reads only lock-free `SystemView` (acquiring RANK_BALLPARK or RANK_ACTOR_STATE would deadlock/panic).
+        // Pause the actor task on a background thread while reading every pure-read helper below,
+        // proving each reads only lock-free `SystemView` / leaf caches without touching the actor mailbox.
         let view_before = sys.view();
         {
-            let bp_guard = sys.ballpark.write_untracked().unwrap();
-            let _st_guard = sys.actor_state.write().unwrap();
+            let (held_tx, held_rx) = std::sync::mpsc::channel();
+            let (rel_tx, rel_rx) = std::sync::mpsc::channel();
+            let sys_bg = sys.clone();
+            let pauser = std::thread::spawn(move || {
+                sys_bg.test_with_actor_state(move |_| {
+                    let _ = held_tx.send(());
+                    let _ = rel_rx.recv();
+                });
+            });
+            held_rx.recv().unwrap();
 
             assert_eq!(sys.latest_fit_projection(ship_a), Some(proj_expected));
             assert!(sys.is_module_active_sync(ship_a, mod_overload));
@@ -607,17 +615,23 @@ mod tests {
                 vec![(ast_active, 500), (ast_depleted, 0)]
             );
 
-            // `from_ballpark(&bp, None, ..., Some(&view_before))` preserves all newly mirrored fields.
-            let preserved = super::super::SystemView::from_ballpark(&bp_guard, None, 1.0, Some(&view_before));
-            assert_eq!(preserved.active_module_cycles.len(), 5);
-            assert_eq!(preserved.external_active_modules.len(), 1);
-            assert_eq!(preserved.active_nanite_repairs.len(), 1);
-            assert_eq!(preserved.pending_anchoring_disruptor_count, 1);
-            assert!(preserved.protection_registry.contains_key(&ship_b));
-            assert!(preserved.fit_projections.contains_key(&ship_a));
-            assert_eq!(preserved.asteroids.len(), 2);
-            assert_eq!(preserved.stargate_activation_state(gate_id).map(|s| s.activation_state), Some(2));
+            let _ = rel_tx.send(());
+            pauser.join().unwrap();
         }
+        // `from_ballpark(&bp, None, ..., Some(&view_before))` preserves all newly mirrored fields.
+        let preserved = sys
+            .test_with_ballpark_async(move |bp| {
+                super::super::SystemView::from_ballpark(bp, None, 1.0, Some(&view_before))
+            })
+            .await;
+        assert_eq!(preserved.active_module_cycles.len(), 5);
+        assert_eq!(preserved.external_active_modules.len(), 1);
+        assert_eq!(preserved.active_nanite_repairs.len(), 1);
+        assert_eq!(preserved.pending_anchoring_disruptor_count, 1);
+        assert!(preserved.protection_registry.contains_key(&ship_b));
+        assert!(preserved.fit_projections.contains_key(&ship_a));
+        assert_eq!(preserved.asteroids.len(), 2);
+        assert_eq!(preserved.stargate_activation_state(gate_id).map(|s| s.activation_state), Some(2));
         assert!(eve_db::lock_rank::held_lock_ranks().is_empty());
 
         // Sync mutators that previously omitted publish_view now refresh view immediately.
@@ -799,7 +813,7 @@ mod tests {
         assert!(sys.view().non_free_ball_ids.contains(&ship_combat));
 
         // 7. cancel_ship_nanite_repairs_sync refreshes SystemView.active_nanite_repairs even under
-        // held >= RANK_BALLPARK / >= RANK_ACTOR_STATE locks where publish_view() returns early.
+        // held ranked locks via mailbox fallback.
         sys.test_with_actor_state_mut_async(move |st| {
             st.active_nanite_repairs.push(ActiveNaniteRepair {
                 char_id: 90_000_001,
@@ -838,9 +852,9 @@ mod tests {
         assert!(sys.has_any_active_nanite_repair_sync(ship_combat));
 
         {
-            let bp_lock: eve_db::lock_rank::RankedRwLock<(), { eve_db::lock_rank::RANK_BALLPARK }> =
+            let sys_lock: eve_db::lock_rank::RankedRwLock<(), { eve_db::lock_rank::RANK_SYSTEM_REGISTRY }> =
                 eve_db::lock_rank::RankedRwLock::new(());
-            let _bp_guard = bp_lock.write().unwrap();
+            let _sys_guard = sys_lock.write().unwrap();
             sys.cancel_ship_nanite_repairs_sync(ship_combat, false);
         }
         let _ = sys.query_current_tick().await.unwrap();
@@ -880,9 +894,9 @@ mod tests {
         assert_eq!(cancelled.len(), 1);
         assert!(!sys.has_any_active_nanite_repair_sync(ship_meta));
         {
-            let bp_lock: eve_db::lock_rank::RankedRwLock<(), { eve_db::lock_rank::RANK_BALLPARK }> =
+            let leaf_lock: eve_db::lock_rank::RankedRwLock<(), { eve_db::lock_rank::RANK_LEAF }> =
                 eve_db::lock_rank::RankedRwLock::new(());
-            let _bp_guard = bp_lock.write().unwrap();
+            let _leaf_guard = leaf_lock.write().unwrap();
             sys.sync_asteroid_quantity(ast_id, 0, 12_345);
         }
         let _ = sys.query_current_tick().await.unwrap();

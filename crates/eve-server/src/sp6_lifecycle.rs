@@ -945,7 +945,7 @@ pub struct UnifiedShipDamageState {
 /// Pre-sampled live ballpark combat HP snapshot for [`read_unified_ship_damage_state_with_live`].
 ///
 /// Sampled outside `WorldRepository::writer` (`RANK_WORLD_INNER = 40`) so DB transactions
-/// never acquire `SystemHandle::ballpark` (`RANK_BALLPARK = 20`) (`#1167`).
+/// never acquire `SystemRegistry::systems` (`RANK_SYSTEM_REGISTRY = 10`) (`#1167`).
 #[derive(Debug, Clone, Copy)]
 pub struct LiveShipCombatHp {
     pub max_structure_hp: f64,
@@ -974,7 +974,7 @@ impl LiveShipCombatHp {
 /// Looks up `ship_id`'s solar system via [`SystemRegistry::find_ball_system_sync`] and falls back
 /// to an already-loaded `fallback_sys_id` handle when tests insert directly into `Ballpark` without
 /// refreshing `ball_positions`. Returns `None` if no live combat state exists or the caller already
-/// holds a lock at rank `>= RANK_BALLPARK` (`#1167`, `#1342`).
+/// holds a lock at rank `> RANK_SYSTEM_REGISTRY` (`#1167`, `#1342`).
 pub fn sample_live_ship_combat_hp(
     ctx: &ServerContext,
     ship_id: i64,
@@ -982,7 +982,7 @@ pub fn sample_live_ship_combat_hp(
 ) -> Option<LiveShipCombatHp> {
     if eve_db::lock_rank::held_lock_ranks()
         .iter()
-        .any(|&r| r >= eve_db::lock_rank::RANK_BALLPARK)
+        .any(|&r| r > eve_db::lock_rank::RANK_SYSTEM_REGISTRY)
     {
         return None;
     }
@@ -1005,7 +1005,7 @@ pub fn read_unified_ship_damage_state(
 ) -> UnifiedShipDamageState {
     let live_cs = if eve_db::lock_rank::held_lock_ranks()
         .iter()
-        .any(|&r| r >= eve_db::lock_rank::RANK_BALLPARK)
+        .any(|&r| r > eve_db::lock_rank::RANK_SYSTEM_REGISTRY)
     {
         None
     } else {

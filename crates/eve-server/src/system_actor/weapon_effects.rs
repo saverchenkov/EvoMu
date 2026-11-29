@@ -12,7 +12,7 @@ use super::{
     SystemActorState, SystemCommand, SystemHandle, SystemRegistry, SystemView, SystemWakeReason,
     ACTOR_CMD_TIMEOUT,
 };
-use eve_db::lock_rank::{held_lock_ranks, RankedRwLock, RANK_ACTOR_STATE, RANK_BALLPARK};
+use eve_db::lock_rank::held_lock_ranks;
 use eve_db::sqlite_store::system_checkpoint::{
     load_system_checkpoints, replace_system_checkpoints_for_kind, KIND_WEAPON_EFFECTS,
 };
@@ -1065,8 +1065,8 @@ pub(in crate::system_actor) fn clear_removed_ball_weapon_effects_in_state(
 #[allow(clippy::too_many_arguments)]
 pub(in crate::system_actor) fn flush_actor_weapon_effects(
     solar_system_id: SolarSystemId,
-    ballpark_actor: &RankedRwLock<Ballpark, RANK_BALLPARK>,
-    actor_state_actor: &RankedRwLock<SystemActorState, RANK_ACTOR_STATE>,
+    ballpark: &Ballpark,
+    actor_state: &mut SystemActorState,
     view_tx_actor: &tokio::sync::watch::Sender<Arc<SystemView>>,
     tidi_factor_bits_actor: &AtomicU64,
     active_subscribers: usize,
@@ -1093,36 +1093,27 @@ pub(in crate::system_actor) fn flush_actor_weapon_effects(
         return;
     }
     let (needs_hyd, dirty_real, migrated_systems) = {
-        let st = actor_state_actor.read().unwrap_or_else(|e| e.into_inner());
-        let flushed = st.weapon_effects_coord.flushed_seq.load(Ordering::Acquire);
-        let retry = st.weapon_effects_coord.retry_needed.load(Ordering::Acquire);
-        let pending_prune = st
+        let flushed = actor_state.weapon_effects_coord.flushed_seq.load(Ordering::Acquire);
+        let retry = actor_state.weapon_effects_coord.retry_needed.load(Ordering::Acquire);
+        let pending_prune = actor_state
             .weapon_effects_coord
             .has_pending_legacy_prune
             .load(Ordering::Acquire);
         (
-            st.weapon_effects_needs_sqlite_hydration,
-            st.weapon_effects_dirty
-                || !st.weapon_effects_removed_pre_hydration.is_empty()
+            actor_state.weapon_effects_needs_sqlite_hydration,
+            actor_state.weapon_effects_dirty
+                || !actor_state.weapon_effects_removed_pre_hydration.is_empty()
                 || retry
                 || pending_prune
-                || flushed < st.weapon_effects_seq,
-            st.weapon_effects_coord.migrated_legacy_systems.clone(),
+                || flushed < actor_state.weapon_effects_seq,
+            actor_state.weapon_effects_coord.migrated_legacy_systems.clone(),
         )
     };
     if !dirty_real && !needs_hyd {
         return;
     }
     if needs_hyd {
-        let live_ball_ids: HashSet<BallId> = {
-            ballpark_actor
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .balls
-                .keys()
-                .copied()
-                .collect()
-        };
+        let live_ball_ids: HashSet<BallId> = ballpark.balls.keys().copied().collect();
         let Ok(loaded) = read_sqlite_and_legacy_for_system(
             db,
             solar_system_id,
@@ -1132,55 +1123,44 @@ pub(in crate::system_actor) fn flush_actor_weapon_effects(
         ) else {
             return;
         };
-        let (bp, mut st) = (
-            ballpark_actor.read().unwrap_or_else(|e| e.into_inner()),
-            actor_state_actor.write().unwrap_or_else(|e| e.into_inner()),
-        );
-        if st.weapon_effects_needs_sqlite_hydration {
-            let _ = merge_loaded_weapon_effects_in_state(&mut st, solar_system_id, loaded);
+        if actor_state.weapon_effects_needs_sqlite_hydration {
+            let _ = merge_loaded_weapon_effects_in_state(actor_state, solar_system_id, loaded);
             publish_weapon_effects_view(
-                &bp,
-                &st,
+                ballpark,
+                actor_state,
                 view_tx_actor,
                 tidi_factor_bits_actor,
                 active_subscribers,
             );
         }
     }
-    let (op_opt, db_arc_opt, already_flushed) = {
-        let mut st = actor_state_actor.write().unwrap_or_else(|e| e.into_inner());
-        if st.weapon_effects_needs_sqlite_hydration {
-            (None, None, false)
-        } else {
-            let flushed = st.weapon_effects_coord.flushed_seq.load(Ordering::Acquire);
-            let retry = st.weapon_effects_coord.retry_needed.load(Ordering::Acquire);
-            let pending_prune = st
-                .weapon_effects_coord
-                .has_pending_legacy_prune
-                .load(Ordering::Acquire);
-            if flushed >= st.weapon_effects_seq && !retry && !pending_prune {
-                if st.weapon_effects_dirty {
-                    st.weapon_effects_dirty = false;
-                    st.weapon_effects_coord.dirty.store(false, Ordering::Release);
-                }
-                (None, None, true)
-            } else if blocking || needs_hyd || retry || st.weapon_effects_dispatched_seq < st.weapon_effects_seq {
-                let db_arc = st.db_opt.clone();
-                let op = build_checkpoint_op(solar_system_id, &mut st, None);
-                (Some(op), db_arc, false)
-            } else {
-                (None, None, false)
+    let (op_opt, db_arc_opt, already_flushed) = if actor_state.weapon_effects_needs_sqlite_hydration {
+        (None, None, false)
+    } else {
+        let flushed = actor_state.weapon_effects_coord.flushed_seq.load(Ordering::Acquire);
+        let retry = actor_state.weapon_effects_coord.retry_needed.load(Ordering::Acquire);
+        let pending_prune = actor_state
+            .weapon_effects_coord
+            .has_pending_legacy_prune
+            .load(Ordering::Acquire);
+        if flushed >= actor_state.weapon_effects_seq && !retry && !pending_prune {
+            if actor_state.weapon_effects_dirty {
+                actor_state.weapon_effects_dirty = false;
+                actor_state.weapon_effects_coord.dirty.store(false, Ordering::Release);
             }
+            (None, None, true)
+        } else if blocking || needs_hyd || retry || actor_state.weapon_effects_dispatched_seq < actor_state.weapon_effects_seq {
+            let db_arc = actor_state.db_opt.clone();
+            let op = build_checkpoint_op(solar_system_id, actor_state, None);
+            (Some(op), db_arc, false)
+        } else {
+            (None, None, false)
         }
     };
     if already_flushed {
-        let (bp, st) = (
-            ballpark_actor.read().unwrap_or_else(|e| e.into_inner()),
-            actor_state_actor.read().unwrap_or_else(|e| e.into_inner()),
-        );
         publish_weapon_effects_view(
-            &bp,
-            &st,
+            ballpark,
+            actor_state,
             view_tx_actor,
             tidi_factor_bits_actor,
             active_subscribers,
@@ -1227,24 +1207,20 @@ pub(in crate::system_actor) fn flush_actor_weapon_effects(
         false
     };
     if persisted {
-        let (bp, mut st) = (
-            ballpark_actor.read().unwrap_or_else(|e| e.into_inner()),
-            actor_state_actor.write().unwrap_or_else(|e| e.into_inner()),
-        );
-        let flushed = st.weapon_effects_coord.flushed_seq.load(Ordering::Acquire);
-        if flushed >= st.weapon_effects_seq
-            && !st.weapon_effects_coord.retry_needed.load(Ordering::Acquire)
-            && !st
+        let flushed = actor_state.weapon_effects_coord.flushed_seq.load(Ordering::Acquire);
+        if flushed >= actor_state.weapon_effects_seq
+            && !actor_state.weapon_effects_coord.retry_needed.load(Ordering::Acquire)
+            && !actor_state
                 .weapon_effects_coord
                 .has_pending_legacy_prune
                 .load(Ordering::Acquire)
         {
-            st.weapon_effects_dirty = false;
-            st.weapon_effects_coord.dirty.store(false, Ordering::Release);
+            actor_state.weapon_effects_dirty = false;
+            actor_state.weapon_effects_coord.dirty.store(false, Ordering::Release);
         }
         publish_weapon_effects_view(
-            &bp,
-            &st,
+            ballpark,
+            actor_state,
             view_tx_actor,
             tidi_factor_bits_actor,
             active_subscribers,

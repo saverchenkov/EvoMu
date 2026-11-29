@@ -275,15 +275,16 @@ async fn fast_forward_clock_and_force_stop_warp_edge_branches() {
     let _ = handle
         .spawn_ball(make_ship_ball(warp_ship, DVec3::ZERO, MovementMode::Stop))
         .await;
-    {
-        let mut guard = handle.ballpark.write().unwrap();
-        let _ = guard.set_mode(
-            warp_ship,
-            MovementMode::new_warp(DVec3::ZERO, DVec3::new(2_000_000.0, 0.0, 0.0), 3.0),
-        );
-    }
+    handle
+        .test_with_ballpark_mut_async(move |guard| {
+            let _ = guard.set_mode(
+                warp_ship,
+                MovementMode::new_warp(DVec3::ZERO, DVec3::new(2_000_000.0, 0.0, 0.0), 3.0),
+            );
+        })
+        .await;
     let tick_after_force = handle.force_stop_warp(warp_ship).expect("force_stop_warp ok");
-    assert_eq!(tick_after_force, handle.ballpark.read().unwrap().current_tick);
+    assert_eq!(tick_after_force, handle.query_current_tick().await.unwrap());
     let snap = handle.get_ball_snapshot(warp_ship).await.unwrap().unwrap();
     assert!(matches!(snap.1.mode, MovementMode::Stop));
     assert_eq!(snap.1.velocity, DVec3::ZERO);

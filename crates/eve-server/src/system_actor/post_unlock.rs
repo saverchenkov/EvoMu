@@ -1,13 +1,13 @@
 //! Ordered FIFO post-unlock DB persistence and hook execution for `system_actor` (`#1170`).
 //!
-//! Producers collect typed [`PostUnlockIntent`] entries while holding `RANK_BALLPARK` (`20`) /
-//! `RANK_ACTOR_STATE` (`21`) locks and send each item onto the actor's FIFO `post_unlock_tx`
-//! queue **before releasing the actor locks** (W1), guaranteeing DB write order matches actor
-//! memory order without per-table sequence watermarks.
+//! Producers collect typed [`PostUnlockIntent`] entries during solar-system actor command
+//! execution and send each item onto the actor's FIFO `post_unlock_tx` queue before leaving
+//! the actor turn (W1), guaranteeing DB write order matches actor memory order without
+//! per-table sequence watermarks.
 
 #![forbid(unsafe_code)]
 
-use eve_db::lock_rank::{held_lock_ranks, RankedMutex, RankedRwLock, RANK_ACTOR_STATE, RANK_BALLPARK, RANK_LEAF, RANK_WORLD_INNER};
+use eve_db::lock_rank::{held_lock_ranks, RankedMutex, RankedRwLock, RANK_LEAF, RANK_WORLD_INNER};
 use eve_db::{AsteroidRecord, InventoryFlag, InventoryItemRecord, TxError, WorldRepository};
 use eve_destiny::BallId;
 use eve_sde::{attr_ids, SdeRegistry, SolarSystemId, TypeId};
@@ -237,7 +237,7 @@ pub(in crate::system_actor) enum WorkerEwarSyncOp {
     },
 }
 
-/// Ordered queue item collected under actor locks (`RANK_BALLPARK` / `RANK_ACTOR_STATE`) (`#1170`).
+/// Ordered queue item collected inside the solar-system actor before post-unlock DB flush (`#1170`).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PostUnlockOps {
     pub intents: Vec<PostUnlockIntent>,
@@ -303,10 +303,6 @@ impl PostUnlockOps {
     pub(crate) fn push_ship_combat_hp(&mut self, update: CombatHpDbUpdate) {
         self.intents.push(PostUnlockIntent::ShipCombatHp(update));
     }
-}
-
-fn assert_no_actor_locks_before_db_tx() {
-    eve_db::lock_rank::assert_locks_disallowed(&[RANK_BALLPARK, RANK_ACTOR_STATE], RANK_WORLD_INNER, "system_actor post-unlock DB flush invoked while holding RANK_BALLPARK or RANK_ACTOR_STATE");
 }
 
 fn set_module_damage_in_snap(snap: &mut eve_db::WorldStateSnapshot, module_id: ItemId, dmg: f64) {
@@ -1445,7 +1441,6 @@ fn execute_post_unlock_ops_inner(
     if ops.is_empty() {
         return (Vec::new(), false);
     }
-    assert_no_actor_locks_before_db_tx();
 
     let can_write_db = !held_lock_ranks().iter().any(|&r| r >= RANK_WORLD_INNER);
     let mut emitted_actions = Vec::new();

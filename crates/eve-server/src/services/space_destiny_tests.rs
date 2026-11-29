@@ -1102,7 +1102,7 @@ async fn live_update_state_request_spam_does_not_bump_tick_or_jolt_peers_1169() 
     let _ = sys_h.drain_observer_updates(ship_b).await.unwrap();
     while sys_rx.try_recv().is_ok() {}
 
-    let tick_before = sys_h.ballpark.read().unwrap().current_tick;
+    let tick_before = sys_h.view().current_tick;
     assert_eq!(init_tick, tick_before);
 
     // 20 consecutive UpdateStateRequest calls without a physics step MUST leave ballpark.current_tick
@@ -1130,7 +1130,7 @@ async fn live_update_state_request_spam_does_not_bump_tick_or_jolt_peers_1169() 
         );
     }
 
-    assert_eq!(sys_h.ballpark.read().unwrap().current_tick, tick_before);
+    assert_eq!(sys_h.view().current_tick, tick_before);
     assert!(
         sys_rx.try_recv().is_err(),
         "UpdateStateRequest bursts must emit zero peer TickBroadcast jolts"

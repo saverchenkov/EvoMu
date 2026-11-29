@@ -2563,7 +2563,7 @@ async fn tick_background_cluster_with_step_inner(ctx: &ServerContext, explicit_s
         if is_hibernated_empty {
             let idle_count = handle.record_idle_tick();
             // Refcounts: SystemManager registry (1) + actor task (1) + this loop's `handle` (1) = 3.
-            if idle_count >= 60 && std::sync::Arc::strong_count(&handle.ballpark) <= 3 {
+            if idle_count >= 60 && handle.strong_handle_count() <= 3 {
                 has_long_idle_candidate = true;
             }
         } else if !ctx

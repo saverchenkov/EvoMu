@@ -54,7 +54,7 @@ pub(crate) struct FleetModuleBeacon {
 pub fn is_ship_cyno_active(ctx: &ServerContext, ship_id: i64) -> bool {
     if eve_db::lock_rank::held_lock_ranks()
         .iter()
-        .all(|&r| r < eve_db::lock_rank::RANK_BALLPARK)
+        .all(|&r| r < eve_db::lock_rank::RANK_SYSTEM_REGISTRY)
     {
         sweep_expired_cyno_beacons(ctx);
     }

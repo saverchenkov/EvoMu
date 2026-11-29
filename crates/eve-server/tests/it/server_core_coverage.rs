@@ -1664,13 +1664,13 @@ async fn lock_rank_enforcement_across_fixed_subsystems_and_inversion_panic() {
         }));
         assert!(leaf_cw.is_err(), "RANK_LEAF -> RANK_CRIMEWATCH must panic");
 
-        let bp_lock: eve_db::lock_rank::RankedRwLock<(), { eve_db::lock_rank::RANK_BALLPARK }> =
+        let sys_lock: eve_db::lock_rank::RankedRwLock<(), { eve_db::lock_rank::RANK_SYSTEM_REGISTRY }> =
             eve_db::lock_rank::RankedRwLock::new(());
-        let leaf_bp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let leaf_sys = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _leaf = ctx.pending_notifications.read().unwrap();
-            let _ = bp_lock.read();
+            let _ = sys_lock.read();
         }));
-        assert!(leaf_bp.is_err(), "RANK_LEAF -> RANK_BALLPARK must panic");
+        assert!(leaf_sys.is_err(), "RANK_LEAF -> RANK_SYSTEM_REGISTRY must panic");
 
         let leaf_leaf = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _leaf = ctx.pending_notifications.read().unwrap();

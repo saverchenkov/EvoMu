@@ -16,15 +16,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LockResult, Mutex, OnceLock, PoisonError, RwLock, TryLockError, TryLockResult};
 
 /// Rank `5`: per-system NPC spawner map (`ServerContext::npc_spawns`), outer to
-/// `SystemRegistry::systems` (`10`), `Ballpark` (`20`), and `WorldRepository::inner` (`40`).
+/// `SystemRegistry::systems` (`10`) and `WorldRepository::inner` (`40`).
 pub const RANK_NPC_SPAWNS: u16 = 5;
 /// Rank `10`: solar system actor registry (`SystemRegistry::systems`), outer to
-/// `Ballpark` (`20`), `ActorState` (`21`), `Crimewatch` (`30`), and `WorldRepository::inner` (`40`).
+/// `Crimewatch` (`30`) and `WorldRepository::inner` (`40`).
 pub const RANK_SYSTEM_REGISTRY: u16 = 10;
-/// Rank `20`: per-system `Ballpark` (`SystemHandle::ballpark`).
-pub const RANK_BALLPARK: u16 = 20;
-/// Rank `21`: per-system `ActorState` (`SystemHandle::actor_state`).
-pub const RANK_ACTOR_STATE: u16 = 21;
 /// Rank `30`: transitional CrimeWatch coordinator lock (`CrimeWatchLock::lock`).
 pub const RANK_CRIMEWATCH: u16 = 30;
 /// Rank `35`: service-level registries (`SystemRegistry::cluster_nodes`) that read `WorldRepository` (`40`).
@@ -212,10 +208,14 @@ pub fn validate_ratchet_against_workspace(raw: &str, root: &Path) -> Result<usiz
     let mut file_cache: HashMap<String, Vec<imp::ScannedLockSite>> = HashMap::new();
 
     for entry in &entries {
-        if entry.held_rank == RANK_BALLPARK && entry.acquired_rank == RANK_BALLPARK {
+        if entry.held_rank == 20
+            || entry.acquired_rank == 20
+            || entry.held_rank == 21
+            || entry.acquired_rank == 21
+        {
             errors.push(format!(
-                "forbidden 20 -> 20 same-rank Ballpark ratchet entry: {}",
-                entry.key
+                "stale deleted Ballpark/ActorState (20/21) entry: {} -> {} {}",
+                entry.held_rank, entry.acquired_rank, entry.key
             ));
         }
         if entry.held_rank == RANK_SQLITE_CONN
@@ -226,14 +226,6 @@ pub fn validate_ratchet_against_workspace(raw: &str, root: &Path) -> Result<usiz
             errors.push(format!(
                 "stale RANK_SQLITE_CONN/FP ({}/{}) entry: {} -> {} {}",
                 RANK_SQLITE_CONN, RANK_SQLITE_FP, entry.held_rank, entry.acquired_rank, entry.key
-            ));
-        }
-        if (entry.held_rank == RANK_LEAF || entry.held_rank == RANK_WORLD_INNER)
-            && (entry.acquired_rank == RANK_BALLPARK || entry.acquired_rank == RANK_ACTOR_STATE)
-        {
-            errors.push(format!(
-                "forbidden {} -> {} ratchet entry: {}",
-                entry.held_rank, entry.acquired_rank, entry.key
             ));
         }
 
@@ -1741,8 +1733,8 @@ mod tests {
     #[test]
     fn strictly_ascending_acquisition_succeeds_and_drops_cleanly() {
         imp::with_test_mode(LockRankMode::Panic, None, || {
-            let bp: RankedRwLock<u32, RANK_BALLPARK> = RankedRwLock::new(1);
-            let actor: RankedRwLock<u32, RANK_ACTOR_STATE> = RankedRwLock::new(2);
+            let npc: RankedRwLock<u32, RANK_NPC_SPAWNS> = RankedRwLock::new(1);
+            let sys: RankedRwLock<u32, RANK_SYSTEM_REGISTRY> = RankedRwLock::new(2);
             let cw: RankedRwLock<u32, RANK_CRIMEWATCH> = RankedRwLock::new(3);
             let inner: RankedRwLock<u32, RANK_WORLD_INNER> = RankedRwLock::new(4);
             let conn: RankedMutex<u32, RANK_SQLITE_CONN> = RankedMutex::new(5);
@@ -1753,22 +1745,22 @@ mod tests {
             assert!(held_lock_ranks().is_empty());
             assert_no_locks_held();
             {
-                let _g20 = bp.read().unwrap();
-                let _g21 = actor.write().unwrap();
+                let _g5 = npc.read().unwrap();
+                let _g10 = sys.write().unwrap();
                 let _g30 = cw.read().unwrap();
                 let _g40 = inner.write().unwrap();
                 let _g41 = conn.lock().unwrap();
                 let _g42 = fp.lock().unwrap();
                 let _g43 = wal.lock().unwrap();
                 let _g60 = leaf.read().unwrap();
-                assert_eq!(held_lock_ranks(), vec![20, 21, 30, 40, 41, 42, 43, 60]);
+                assert_eq!(held_lock_ranks(), vec![5, 10, 30, 40, 41, 42, 43, 60]);
             }
             assert!(held_lock_ranks().is_empty());
             assert_no_locks_held();
 
             // Re-acquiring lowest rank after drop succeeds.
-            let _g20_again = bp.write().unwrap();
-            assert_eq!(held_lock_ranks(), vec![20]);
+            let _g10_again = sys.write().unwrap();
+            assert_eq!(held_lock_ranks(), vec![10]);
         });
     }
 
@@ -1832,9 +1824,9 @@ mod tests {
     #[test]
     fn assert_no_locks_held_reports_held_site_and_caller_site() {
         imp::with_test_mode(LockRankMode::Panic, None, || {
-            let bp: RankedRwLock<u32, RANK_BALLPARK> = RankedRwLock::new(0);
+            let sys: RankedRwLock<u32, RANK_SYSTEM_REGISTRY> = RankedRwLock::new(0);
             let held_line = line!() + 1;
-            let _g = bp.read().unwrap();
+            let _g = sys.read().unwrap();
             let assert_line = line!() + 2;
             let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 assert_no_locks_held();
@@ -1851,14 +1843,14 @@ mod tests {
     #[test]
     fn out_of_lifo_drop_keeps_stack_consistent_and_try_would_block_pops() {
         imp::with_test_mode(LockRankMode::Panic, None, || {
-            let l20: RankedRwLock<u32, RANK_BALLPARK> = RankedRwLock::new(0);
+            let l10: RankedRwLock<u32, RANK_SYSTEM_REGISTRY> = RankedRwLock::new(0);
             let l40: RankedRwLock<u32, RANK_WORLD_INNER> = RankedRwLock::new(0);
             let l30: RankedRwLock<u32, RANK_CRIMEWATCH> = RankedRwLock::new(0);
             let l60 = std::sync::Arc::new(RankedMutex::<u32, RANK_LEAF>::new(0));
 
-            let g20 = l20.read().unwrap();
+            let g10 = l10.read().unwrap();
             let g40 = l40.read().unwrap();
-            drop(g20);
+            drop(g10);
             assert_eq!(held_lock_ranks(), vec![40]);
 
             // Holding 40 still forbids 30.
@@ -1928,19 +1920,12 @@ mod tests {
         assert!(
             parsed
                 .iter()
-                .all(|(h, a, _)| !(*h == RANK_BALLPARK && *a == RANK_BALLPARK)),
-            "committed ratchet must never allow same-rank Ballpark (20 -> 20) re-entry"
+                .all(|(h, a, _)| *h != 20 && *a != 20 && *h != 21 && *a != 21),
+            "committed ratchet must never allow deleted Ballpark/ActorState (20/21) entries"
         );
         assert!(
             parsed.iter().all(|(h, _, _)| *h != RANK_SQLITE_FP && *h != RANK_SQLITE_CONN),
             "committed ratchet must never allow stale RANK_SQLITE_CONN/FP (41/42) entries"
-        );
-        assert!(
-            parsed.iter().all(|(h, a, _)| {
-                !((*h == RANK_LEAF || *h == RANK_WORLD_INNER)
-                    && (*a == RANK_BALLPARK || *a == RANK_ACTOR_STATE))
-            }),
-            "committed ratchet must never allow RANK_LEAF (60) / RANK_WORLD_INNER (40) -> Ballpark (20) / ActorState (21) inversions"
         );
         assert!(
             parsed.iter().all(|(_, _, site)| {
@@ -1971,7 +1956,7 @@ mod tests {
             "committed_ratchet_policy_and_record_enforce_roundtrip"
         );
         assert_eq!(key.field_name, "world");
-        assert!(!entries.contains(&(RANK_LEAF, RANK_BALLPARK, site)));
+        assert!(!entries.contains(&(RANK_LEAF, RANK_SYSTEM_REGISTRY, site)));
 
         // Re-recording the same site is deduplicated; assert_locks_below emits distinct field key.
         imp::with_test_mode(LockRankMode::Record, Some(path.clone()), || {
@@ -1982,8 +1967,8 @@ mod tests {
         assert_eq!(imp::parse_ratchet(&recorded_after).len(), 2);
 
         imp::with_test_mode(LockRankMode::Panic, None, || {
-            let bp: RankedRwLock<u32, RANK_BALLPARK> = RankedRwLock::new(0);
-            let _g20 = bp.read().unwrap();
+            let sys: RankedRwLock<u32, RANK_SYSTEM_REGISTRY> = RankedRwLock::new(0);
+            let _g10 = sys.read().unwrap();
             assert_locks_below(RANK_WORLD_INNER);
             let _g40 = world.read().unwrap();
             let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2025,29 +2010,49 @@ mod tests {
             "40\t20\tcrates/eve-server/src/sp6_lifecycle.rs::read_unified_ship_damage_state::ballpark\n";
         assert!(
             validate_ratchet_against_workspace(forbidden_world_to_ballpark, &root).is_err(),
-            "40 -> 20 WorldInner -> Ballpark ratchet entries must be rejected"
+            "40 -> 20 deleted Ballpark ratchet entries must be rejected"
         );
         let forbidden_world_to_actor =
             "40\t21\tcrates/eve-server/src/sp6_lifecycle.rs::read_unified_ship_damage_state::actor_state\n";
         assert!(
             validate_ratchet_against_workspace(forbidden_world_to_actor, &root).is_err(),
-            "40 -> 21 WorldInner -> ActorState ratchet entries must be rejected"
+            "40 -> 21 deleted ActorState ratchet entries must be rejected"
         );
+    }
+
+    #[test]
+    fn ratchet_validation_rejects_deleted_ranks_20_and_21() {
+        let root = workspace_root();
+        for (label, line) in [
+            ("held=20", "20\t10\tcrates/eve-db/src/inventory.rs::get_item::read_state\n"),
+            ("acquired=20", "60\t20\tcrates/eve-db/src/inventory.rs::get_item::read_state\n"),
+            ("held=21", "21\t10\tcrates/eve-db/src/inventory.rs::get_item::read_state\n"),
+            ("acquired=21", "60\t21\tcrates/eve-db/src/inventory.rs::get_item::read_state\n"),
+            ("same=20", "20\t20\tcrates/eve-db/src/inventory.rs::get_item::read_state\n"),
+            ("same=21", "21\t21\tcrates/eve-db/src/inventory.rs::get_item::read_state\n"),
+        ] {
+            let err = validate_ratchet_against_workspace(line, &root)
+                .expect_err("deleted rank 20/21 entry must be rejected unconditionally");
+            assert!(
+                err.iter().any(|m| m.contains("stale deleted Ballpark/ActorState (20/21)")),
+                "{label}: unexpected error: {err:?}"
+            );
+        }
     }
 
     #[test]
     fn enforce_ratchet_tracks_unconditional_held_locks_and_counts_violations() {
         // Default mode (no test override) still tracks held_lock_ranks identically
         // across debug/test and release builds.
-        let bp: RankedRwLock<u32, RANK_BALLPARK> = RankedRwLock::new(1);
+        let sys: RankedRwLock<u32, RANK_SYSTEM_REGISTRY> = RankedRwLock::new(1);
         let world: RankedRwLock<u32, RANK_WORLD_INNER> = RankedRwLock::new(2);
         let leaf: RankedRwLock<u32, RANK_LEAF> = RankedRwLock::new(3);
         assert!(held_lock_ranks().is_empty());
         {
-            let _g20 = bp.read().unwrap();
-            assert_eq!(held_lock_ranks(), vec![RANK_BALLPARK]);
+            let _g10 = sys.read().unwrap();
+            assert_eq!(held_lock_ranks(), vec![RANK_SYSTEM_REGISTRY]);
             let _g40 = world.read().unwrap();
-            assert_eq!(held_lock_ranks(), vec![RANK_BALLPARK, RANK_WORLD_INNER]);
+            assert_eq!(held_lock_ranks(), vec![RANK_SYSTEM_REGISTRY, RANK_WORLD_INNER]);
         }
         assert!(held_lock_ranks().is_empty());
 
@@ -2154,28 +2159,28 @@ mod tests {
     }
 
     #[test]
-    fn assert_locks_disallowed_panics_without_ratchet_for_ballpark_and_actor_state() {
-        let bp: RankedRwLock<u32, RANK_BALLPARK> = RankedRwLock::new(1);
-        let st: RankedRwLock<u32, RANK_ACTOR_STATE> = RankedRwLock::new(2);
+    fn assert_locks_disallowed_panics_without_ratchet_for_disallowed_ranks() {
+        let sys: RankedRwLock<u32, RANK_SYSTEM_REGISTRY> = RankedRwLock::new(1);
+        let cw: RankedRwLock<u32, RANK_CRIMEWATCH> = RankedRwLock::new(2);
         let ratchet_path = temp_ratchet_path("disallowed_actor_locks");
 
         imp::with_test_mode(LockRankMode::Record, Some(ratchet_path.clone()), || {
-            for is_ballpark in [true, false] {
+            for is_crimewatch in [false, true] {
                 let before = unratcheted_violation_count();
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if is_ballpark {
-                        let _g = bp.read().unwrap();
+                    if !is_crimewatch {
+                        let _g = sys.read().unwrap();
                         assert_locks_disallowed(
-                            &[RANK_BALLPARK, RANK_ACTOR_STATE],
+                            &[RANK_SYSTEM_REGISTRY, RANK_CRIMEWATCH],
                             RANK_WORLD_INNER,
-                            "WorldRepository::tx forbidden under RANK_BALLPARK or RANK_ACTOR_STATE",
+                            "WorldRepository::tx forbidden under disallowed ranks",
                         );
                     } else {
-                        let _g = st.write().unwrap();
+                        let _g = cw.write().unwrap();
                         assert_locks_disallowed(
-                            &[RANK_BALLPARK, RANK_ACTOR_STATE],
+                            &[RANK_SYSTEM_REGISTRY, RANK_CRIMEWATCH],
                             RANK_WORLD_INNER,
-                            "WorldRepository::tx forbidden under RANK_BALLPARK or RANK_ACTOR_STATE",
+                            "WorldRepository::tx forbidden under disallowed ranks",
                         );
                     }
                 }));

@@ -122,13 +122,13 @@ async fn tidi_factor_load_asteroids_and_sync_ball_helpers_cover_boundaries() {
     assert_eq!(sys.get_ball_position_sync(ship_id), Some(pos2));
 
     sys.try_stop_ball(ship_id);
-    {
-        let bp = sys.ballpark.read().unwrap();
+    sys.test_with_ballpark_async(move |bp| {
         let b = bp.balls.get(&ship_id).unwrap();
         assert_eq!(b.speed_fraction, 0.0);
         assert_eq!(b.velocity, DVec3::ZERO);
         assert!(matches!(b.mode, MovementMode::Stop));
-    }
+    })
+    .await;
 
     assert!(sys.try_update_combat_state(ship_id, |cs| cs.warp_scramble_strength = 2));
     assert!(!sys.try_update_combat_state(999_999_999, |_cs| {}));
@@ -159,17 +159,17 @@ async fn tidi_factor_load_asteroids_and_sync_ball_helpers_cover_boundaries() {
         );
     }
     sys.sync_asteroid_quantity(ast1, 0, 55_555);
-    {
-        let st = sys.actor_state.read().unwrap();
+    sys.test_with_actor_state_async(move |st| {
         assert!(st.asteroids[&ast1].depleted);
         assert_eq!(st.asteroids[&ast1].respawn_at_tick, None); // ast2 still has ore!
-    }
+    })
+    .await;
     sys.sync_asteroid_quantity(ast2, 0, 55_555);
-    {
-        let st = sys.actor_state.read().unwrap();
+    sys.test_with_actor_state_async(move |st| {
         assert_eq!(st.asteroids[&ast1].respawn_at_tick, Some(55_555));
         assert_eq!(st.asteroids[&ast2].respawn_at_tick, Some(55_555));
-    }
+    })
+    .await;
     assert!(sys.respawn_depleted_belts_on_downtime() >= 2);
 }
 
@@ -316,19 +316,21 @@ async fn module_cycle_queries_nanite_repairs_and_try_remove_ball_cleanup_work() 
         make_ball(ship2, 606, landing_pos),
         make_combat_state(100.0, 100.0, 100.0, 100.0),
     );
-    let mut ops = super::super::post_unlock::PostUnlockOps::default();
-    {
-        let bp = sys.ballpark.read().unwrap();
-        let st = sys.actor_state.read().unwrap();
-        super::collect_landed_warps_for_post_unlock_with_in_flight(
-            &bp,
-            &[DestinyEvent::OnDeactivatingWarp { ball_id: ship2 }],
-            &Some(Arc::clone(&ctx.db)),
-            &st.ball_space_entry_epochs,
-            false,
-            &mut ops,
-        );
-    }
+    let db_clone = Arc::clone(&ctx.db);
+    let ops = sys
+        .test_with_ballpark_and_state_mut_async(move |bp, st| {
+            let mut ops = super::super::post_unlock::PostUnlockOps::default();
+            super::collect_landed_warps_for_post_unlock_with_in_flight(
+                bp,
+                &[DestinyEvent::OnDeactivatingWarp { ball_id: ship2 }],
+                &Some(db_clone),
+                &st.ball_space_entry_epochs,
+                false,
+                &mut ops,
+            );
+            ops
+        })
+        .await;
     let _ = super::super::post_unlock::execute_post_unlock_ops(
         Some(&ctx.db),
         None,
@@ -496,12 +498,12 @@ async fn celestials_gate_cloak_wormhole_group_velocity_and_fast_forward_boundari
     assert!(sys.break_gate_cloak(ship_id).await.unwrap());
     // Calling a second time once uncloaked returns false
     assert!(!sys.break_gate_cloak(ship_id).await.unwrap());
-    {
-        let bp = sys.ballpark.read().unwrap();
+    sys.test_with_ballpark_async(move |bp| {
         assert!(!bp.combat_states[&ship_id].is_cloaked);
         assert_eq!(bp.combat_states[&ship_id].gate_cloak_remaining_ticks, 0);
         assert!(!bp.ball_slim_meta[&ship_id].is_cloaked);
-    }
+    })
+    .await;
 
     // 2. Speed fraction clamping [0.0, 1.0] & max_velocity update
     let _ = sys.set_ball_max_velocity(ship_id, 420.0).await.unwrap();
@@ -629,12 +631,8 @@ fn make_dummy_system_handle(cmd_tx: tokio::sync::mpsc::Sender<SystemCommand>) ->
         committed_warp_balls,
         warp_stopped_at: Arc::new(eve_db::lock_rank::RankedRwLock::new(HashMap::new())),
         active_module_ships: Arc::new(eve_db::lock_rank::RankedRwLock::new(std::collections::HashSet::new())),
-        ballpark: Arc::new(super::BallparkHandle::new(
-            Ballpark::new(30_000_142),
-            Arc::clone(&view_tx),
-            Arc::clone(&tidi_bits),
-        )),
-        actor_state: Arc::new(eve_db::lock_rank::RankedRwLock::new(super::super::SystemActorState::default())),
+        handle_ref_token: Arc::new(()),
+        drone_hydration: Default::default(),
         view_tx,
         view_rx,
         last_auto_stepped_unix: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -665,7 +663,6 @@ fn make_dummy_system_handle(cmd_tx: tokio::sync::mpsc::Sender<SystemCommand>) ->
         published_live: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         cooldown_persist_gate: Arc::new(super::super::CooldownPersistGate::default()),
     };
-    h.ballpark.attach_actor_state(&h.actor_state);
     h
 }
 
@@ -876,8 +873,7 @@ async fn system_handle_sync_helpers_hooks_and_closed_channel_error_paths() {
         tr_mod.insert(267, 0.7);
     });
     sys.try_spawn_ball_with_combat(make_ball(rem_ship, 606, DVec3::ZERO), CombatState::default());
-    {
-        let mut st = sys.actor_state.write().unwrap();
+    sys.test_with_actor_state_mut_async(move |st| {
         st.active_module_cycles.push(ActiveModuleCycle {
             ship_id: rem_ship,
             module_id: rem_mod_adc,
@@ -902,7 +898,8 @@ async fn system_handle_sync_helpers_hooks_and_closed_channel_error_paths() {
             paste_total_needed: 10,
             paste_consumed_so_far: 6,
         });
-    }
+    })
+    .await;
     sys.cancel_ship_nanite_repairs_sync(9_999_999, true); // keeps rem_ship's job (covers retain else-arm)
     let deact_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let deact_calls_c = Arc::clone(&deact_calls);
@@ -1177,20 +1174,19 @@ async fn system_handle_async_commands_asteroids_ecm_nanite_bubbles_and_hooks() {
         .await
         .unwrap();
     assert_eq!(
-        sys.actor_state.read().unwrap().rah_incoming_damage.get(&b2).copied(),
+        sys.test_with_actor_state_async(move |st| st.rah_incoming_damage.get(&b2).copied())
+            .await,
         Some([10.0, 20.0, 30.0, 40.0])
     );
 
-    {
-        sys.actor_state
-            .write()
-            .unwrap()
-            .pending_cycle_actions
+    sys.test_with_actor_state_mut_async(move |st| {
+        st.pending_cycle_actions
             .push(super::super::PendingCycleAction::InvalidateShipFitting {
                 char_id: None,
                 ship_id: b2,
             });
-    }
+    })
+    .await;
     assert_eq!(sys.take_pending_cycle_actions().len(), 1);
     assert!(sys.take_pending_cycle_actions().is_empty());
 
@@ -1351,13 +1347,16 @@ async fn system_handle_async_commands_asteroids_ecm_nanite_bubbles_and_hooks() {
         make_ball(ship_owner_test, 587, DVec3::ZERO),
         make_combat_state(100.0, 100.0, 100.0, 100.0),
     );
-    sys.actor_state.write().unwrap().active_module_cycles.push(ActiveModuleCycle {
-        ship_id: ship_owner_test,
-        module_id: 716_010,
-        owner_char_id: None,
-        duration_s: 10.0,
-        ..ActiveModuleCycle::default()
-    });
+    sys.test_with_actor_state_mut_async(move |st| {
+        st.active_module_cycles.push(ActiveModuleCycle {
+            ship_id: ship_owner_test,
+            module_id: 716_010,
+            owner_char_id: None,
+            duration_s: 10.0,
+            ..ActiveModuleCycle::default()
+        });
+    })
+    .await;
     sys.try_remove_ball(ship_owner_test);
     assert_eq!(*deact_calls.lock().unwrap(), vec![(90_000_001, 716_010)]);
 }
@@ -1444,9 +1443,12 @@ async fn system_handle_stopped_actor_returns_error_or_false_on_all_commands() {
     updated_cs.base_max_velocity = Some(375.0);
     updated_cs.base_max_shield_hp = Some(500.0);
     assert!(sys_sync.try_sync_ship_ballpark_stats(sync_ship, &updated_cs));
-    let bp = sys_sync.ballpark.read().unwrap();
-    assert!((bp.balls[&sync_ship].max_velocity - 375.0).abs() < 1e-6);
-    assert_eq!(bp.combat_states[&sync_ship].base_max_shield_hp, Some(500.0));
+    sys_sync
+        .test_with_ballpark_async(move |bp| {
+            assert!((bp.balls[&sync_ship].max_velocity - 375.0).abs() < 1e-6);
+            assert_eq!(bp.combat_states[&sync_ship].base_max_shield_hp, Some(500.0));
+        })
+        .await;
 }
 
 #[tokio::test]
@@ -1458,11 +1460,13 @@ async fn ranked_cmd_sender_panics_when_lock_held_and_sync_registry_wrappers_resp
         make_ball(ship_id, 587, DVec3::new(1_200.0, 3_400.0, -500.0)),
         make_combat_state(100.0, 100.0, 100.0, 100.0),
     );
-    {
-        let mut bp = sys.ballpark.write().unwrap();
+    let ball_positions = Arc::clone(&sys.ball_positions);
+    let scrambled_balls = Arc::clone(&sys.scrambled_balls);
+    sys.test_with_ballpark_mut_async(move |bp| {
         bp.balls.get_mut(&ship_id).unwrap().max_velocity = 420.0;
-        super::super::sync_ball_positions(&bp, &sys.ball_positions, &sys.scrambled_balls);
-    }
+        super::super::sync_ball_positions(bp, &ball_positions, &scrambled_balls);
+    })
+    .await;
     assert_eq!(
         ctx.systems.get_ball_position_sync(30_000_142, ship_id),
         Some(DVec3::new(1_200.0, 3_400.0, -500.0))
@@ -1475,7 +1479,7 @@ async fn ranked_cmd_sender_panics_when_lock_held_and_sync_registry_wrappers_resp
     assert_eq!(ctx.systems.find_ball_system_sync(ship_id), Some(30_000_142));
 
     if cfg!(any(debug_assertions, feature = "lock-rank")) {
-        let _bp = sys.ballpark.read().unwrap();
+        let _reg = ctx.systems.systems.read().unwrap();
         let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = sys.cmd_sender();
         }))
@@ -1490,25 +1494,27 @@ async fn ranked_cmd_sender_panics_when_lock_held_and_sync_registry_wrappers_resp
     let _ = sys.cmd_sender();
     assert!(eve_db::lock_rank::held_lock_ranks().is_empty());
 
+    let cw_lock: eve_db::lock_rank::RankedRwLock<(), { eve_db::lock_rank::RANK_CRIMEWATCH }> =
+        eve_db::lock_rank::RankedRwLock::new(());
     if cfg!(any(debug_assertions, feature = "lock-rank")) {
         {
-            let _bp = sys.ballpark.read().unwrap();
-            let _actor = sys.actor_state.read().unwrap();
+            let _reg = ctx.systems.systems.read().unwrap();
+            let _cw = cw_lock.read().unwrap();
             let _pos = sys.ball_positions.read().unwrap();
             assert_eq!(
                 eve_db::lock_rank::held_lock_ranks(),
                 vec![
-                    eve_db::lock_rank::RANK_BALLPARK,
-                    eve_db::lock_rank::RANK_ACTOR_STATE,
+                    eve_db::lock_rank::RANK_SYSTEM_REGISTRY,
+                    eve_db::lock_rank::RANK_CRIMEWATCH,
                     eve_db::lock_rank::RANK_LEAF,
                 ]
             );
         }
         let _leaf = sys.ball_positions.read().unwrap();
         let inv = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = sys.ballpark.read();
+            let _ = ctx.systems.systems.read();
         }));
-        assert!(inv.is_err(), "acquiring RANK_BALLPARK under RANK_LEAF must panic");
+        assert!(inv.is_err(), "acquiring RANK_SYSTEM_REGISTRY under RANK_LEAF must panic");
     }
     assert!(eve_db::lock_rank::held_lock_ranks().is_empty());
 }
@@ -1548,8 +1554,13 @@ async fn add_target_lock_immediately_clears_tethered_balls_leaf_cache() {
 
     // `HF1167-P1-01`: `is_ball_tethered_sync` must immediately see false without waiting for Step.
     assert!(!sys.is_ball_tethered_sync(ship_id));
-    let _bp_write = sys.ballpark.write().unwrap();
-    assert!(!sys.is_ball_tethered_sync(ship_id));
+    {
+        let _reg_read = ctx.systems.systems.read().unwrap();
+        assert!(!sys.is_ball_tethered_sync(ship_id));
+    }
+    assert!(!sys
+        .test_with_ballpark_async(move |bp| bp.combat_states[&ship_id].is_tethered)
+        .await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1630,31 +1641,22 @@ async fn try_repair_combat_state_sync_emits_damage_event_persists_db_and_falls_b
         })
     );
 
-    // 2. Contended `ballpark.write()` + full 256-slot actor mailbox returns `NeedsAsyncFallback`
+    // 2. Contended actor loop + full 256-slot actor mailbox returns `NeedsAsyncFallback`
     //    and subsequent `repair_combat_state(...).await` applies + persists DB cleanly.
     let (held_tx, held_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let sys_bg = sys.clone();
     let bg = std::thread::spawn(move || {
-        let _bp = sys_bg.ballpark.write().unwrap();
-        held_tx.send(()).unwrap();
-        release_rx.recv().unwrap();
+        sys_bg.test_with_actor_state(move |_| {
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
     });
     held_rx.recv().unwrap();
 
-    // Keep the actor blocked on `ballpark.write()` via one `SetSpeedFraction` command first,
-    // then fill the remaining 256-slot mpsc buffer until `try_send` stably hits `Full`.
-    let (blk_tx, blk_rx) = tokio::sync::oneshot::channel();
-    sys.cmd_sender()
-        .try_send(SystemCommand::SetSpeedFraction {
-            ball_id: ship2_id,
-            fraction: 0.25,
-            reply: blk_tx,
-        })
-        .expect("enqueue actor blocker");
-    let mut dummy_replies = vec![blk_rx];
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-
+    // Actor is now blocked inside `TestAccess`; fill the 256-slot mpsc buffer until `try_send`
+    // stably hits `Full`.
+    let mut dummy_replies = Vec::new();
     let mut hit_full = false;
     for _ in 0..512 {
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1682,7 +1684,7 @@ async fn try_repair_combat_state_sync_emits_damage_event_persists_db_and_falls_b
     release_tx.send(()).unwrap();
     bg.join().unwrap();
 
-    assert!(hit_full, "mailbox must stably hit Full while actor is blocked on ballpark.write()");
+    assert!(hit_full, "mailbox must stably hit Full while actor is blocked inside TestAccess");
     assert_eq!(
         outcome,
         Some(crate::system_actor::TryRepairCombatOutcome::NeedsAsyncFallback)
@@ -1889,7 +1891,7 @@ async fn bf3_force_decloak_awaits_orphaned_db_cloak_cleanup_and_skips_deact_hook
     let ctx = test_ctx();
     let sys_id = 30_000_142_u32;
     let sys = ctx.systems.get_or_spawn(sys_id);
-    sys.actor_state.write().unwrap().sde_opt = None;
+    sys.test_with_actor_state_mut_async(|st| st.sde_opt = None).await;
     let (ship_id, mod_id, char_id) = (777_004_001_i64, 777_004_002_i64, 90_000_001_i64);
 
     let hook_hits = Arc::new(AtomicUsize::new(0));
@@ -1960,17 +1962,38 @@ async fn bf3_cancel_ship_nanite_repairs_under_leaf_lock_enqueues_instead_of_drop
 }
 
 #[test]
-fn p2_2_execute_post_unlock_ops_enforces_assert_locks_disallowed_under_actor_lock() {
+fn p2_2_execute_post_unlock_ops_enforces_rank_and_world_inner_guard() {
     use super::super::post_unlock::{execute_post_unlock_ops, PostUnlockIntent, PostUnlockOps};
     let ctx = test_ctx();
-    let bp_lock: eve_db::lock_rank::RankedRwLock<(), { eve_db::lock_rank::RANK_BALLPARK }> = eve_db::lock_rank::RankedRwLock::new(());
+    let world_lock: eve_db::lock_rank::RankedRwLock<(), { eve_db::lock_rank::RANK_WORLD_INNER }> =
+        eve_db::lock_rank::RankedRwLock::new(());
     let mut ops = PostUnlockOps::default();
-    ops.push(PostUnlockIntent::RemovedShipBall(777_006_001));
+    ops.push(PostUnlockIntent::ItemPosition {
+        ball_id: 777_006_001,
+        pos: [10.0, 20.0, 30.0],
+        solar_system_id: 30_000_142,
+        space_entry_epoch: None,
+    });
+    let emitted = {
+        let _world = world_lock.read().unwrap();
+        execute_post_unlock_ops(Some(&ctx.db), None, ops, None, None)
+    };
+    assert!(emitted.is_empty());
+    assert_eq!(
+        ctx.db.with_snapshot(|s| s.item_positions.get(&777_006_001).copied()),
+        None,
+        "execute_post_unlock_ops must skip DB commit cleanly when RANK_WORLD_INNER is held"
+    );
+
+    let leaf_lock: eve_db::lock_rank::RankedRwLock<(), { eve_db::lock_rank::RANK_LEAF }> =
+        eve_db::lock_rank::RankedRwLock::new(());
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _bp = bp_lock.read().unwrap();
-        let _ = execute_post_unlock_ops(Some(&ctx.db), None, ops, None, None);
+        let _leaf = leaf_lock.read().unwrap();
+        let _ = ctx
+            .db
+            .tx("p2_2_leaf_inversion", |_| Ok::<_, eve_db::TxError>(()));
     }));
-    assert!(res.is_err(), "execute_post_unlock_ops must panic via assert_locks_disallowed when RANK_BALLPARK is held");
+    assert!(res.is_err(), "WorldRepository::tx under RANK_LEAF must still panic via lock_rank");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2091,9 +2114,9 @@ async fn arch_1342_4c_rt101_try_remove_ball_for_db_mailbox_and_lifetime_isolatio
     let sys_id = 30_000_142_u32;
     let h = ctx.systems.get_or_spawn(sys_id);
     assert_eq!(
-        Arc::strong_count(&h.ballpark),
+        h.strong_handle_count(),
         3,
-        "DbBallparkRegistry must never bump BallparkHandle strong count above 3"
+        "DbBallparkRegistry must never bump handle_ref_token strong count above 3"
     );
 
     let (b1, b2, ext_mod) = (799_201_i64, 799_202_i64, 799_203_i64);
@@ -2121,10 +2144,10 @@ async fn arch_1342_4c_rt101_try_remove_ball_for_db_mailbox_and_lifetime_isolatio
 
     // Held-lock call enqueues through mailbox without rank violation or deadlock.
     {
-        let bp_lock = eve_db::lock_rank::RankedRwLock::<(), { eve_db::lock_rank::RANK_BALLPARK }>::new(());
-        let _bp_guard = bp_lock.write().unwrap();
-        let st_lock = eve_db::lock_rank::RankedRwLock::<(), { eve_db::lock_rank::RANK_ACTOR_STATE }>::new(());
-        let _st_guard = st_lock.write().unwrap();
+        let reg_lock = eve_db::lock_rank::RankedRwLock::<(), { eve_db::lock_rank::RANK_SYSTEM_REGISTRY }>::new(());
+        let _reg_guard = reg_lock.write().unwrap();
+        let cw_lock = eve_db::lock_rank::RankedRwLock::<(), { eve_db::lock_rank::RANK_CRIMEWATCH }>::new(());
+        let _cw_guard = cw_lock.write().unwrap();
         let world_lock = eve_db::lock_rank::RankedRwLock::<(), { eve_db::lock_rank::RANK_WORLD_INNER }>::new(());
         let _world_guard = world_lock.write().unwrap();
         try_remove_ball_for_db(&ctx.db, sys_id, b2);
