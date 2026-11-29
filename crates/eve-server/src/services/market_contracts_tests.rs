@@ -2321,7 +2321,8 @@ fn place_plex_sell_order_unlocks_unswept_expired_sell_order_and_respects_remote_
 async fn get_plex_orders_emits_identical_v24_cached_envelope_with_and_without_caller_trace() {
     use crate::services::market_trading::{save_market_order_meta, MarketOrderMeta};
     use eve_testkit::client_contract::{
-        unwrap_envelope, validate_reply_shape, validate_rpc_reply_for_call, ClientContractRatchet,
+        unwrap_envelope, validate_reply_shape_with_metrics, validate_rpc_reply_for_call,
+        ClientContractRatchet,
     };
 
     let char_id = 90_000_001_i64;
@@ -2444,11 +2445,24 @@ async fn get_plex_orders_emits_identical_v24_cached_envelope_with_and_without_ca
     let order_book_shape = contracts.expectations["rpc"]["marketProxy.GetOrders"]["reply_shape"]
         .as_object()
         .expect("marketProxy.GetOrders reply_shape");
-    let book_violations =
-        validate_reply_shape(None, "marketProxy.GetPlexOrders", &rep_none, order_book_shape);
+    let book_outcome = validate_reply_shape_with_metrics(
+        None,
+        "marketProxy.GetPlexOrders",
+        &rep_none,
+        order_book_shape,
+    );
     assert!(
-        book_violations.is_empty(),
-        "GetPlexOrders order-book shape violations: {book_violations:#?}"
+        book_outcome.violations.is_empty(),
+        "GetPlexOrders order-book shape violations: {:#?}",
+        book_outcome.violations
+    );
+    assert!(
+        book_outcome.paths_checked > 0,
+        "GetPlexOrders order-book shape validation must be non-vacuous"
+    );
+    assert!(
+        !book_outcome.had_unexercised_collection_elements,
+        "GetPlexOrders order-book shape validation must exercise collection elements"
     );
 }
 
