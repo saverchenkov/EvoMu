@@ -880,7 +880,13 @@ impl NpcSpawnManager {
                 let need_cs = clone_soldier_tier_for_security(sys_sec).is_some();
                 let need_officer = sys_sec < 0.0 && sys_id < 31_000_000;
                 if need_cs || need_officer {
-                    let (rt_until_opt, cs_alive, mordu_alive, officer_alive) =
+                    let rt_until_opt = ctx.db.with_snapshot(|snap| {
+                        snap.combat_crimewatch_state
+                            .clone_soldier_cooldown_until
+                            .get(&sys_id)
+                            .copied()
+                    });
+                    let (cs_alive, mordu_alive, officer_alive) =
                         crate::services::combat_crimewatch::with_combat_runtime(ctx, |rt| {
                             let mut cs_alive = false;
                             let mut mordu_alive = false;
@@ -903,12 +909,7 @@ impl NpcSpawnManager {
                                     officer_alive = true;
                                 }
                             }
-                            (
-                                rt.clone_soldier_cooldown_until.get(&sys_id).copied(),
-                                cs_alive,
-                                mordu_alive,
-                                officer_alive,
-                            )
+                            (cs_alive, mordu_alive, officer_alive)
                         });
                     (false, rt_until_opt, cs_alive, mordu_alive, officer_alive)
                 } else {
@@ -1387,8 +1388,11 @@ impl NpcSpawnManager {
             ));
         };
         if let Some(until) = cs_until {
-            crate::services::combat_crimewatch::with_mut_combat_runtime(ctx, |rt| {
-                rt.clone_soldier_cooldown_until.insert(sys_id, until);
+            ctx.db.with_mut_snapshot(|snap| {
+                snap.combat_crimewatch_state
+                    .as_inner_mut()
+                    .clone_soldier_cooldown_until
+                    .insert(sys_id, until);
             });
         }
         finalize_destroyed_npc_side_effects(ctx, sys_id, &entity, killer_char_id, now_unix, opts)
@@ -2103,9 +2107,13 @@ fn finalize_ai_step_cleanup(
     now_unix: u64,
 ) {
     if !actions.clone_soldier_cooldowns.is_empty() {
-        crate::services::combat_crimewatch::with_mut_combat_runtime(ctx, |rt| {
+        ctx.db.with_mut_snapshot(|snap| {
+            let cooldowns = &mut snap
+                .combat_crimewatch_state
+                .as_inner_mut()
+                .clone_soldier_cooldown_until;
             for until in actions.clone_soldier_cooldowns {
-                rt.clone_soldier_cooldown_until.insert(sys_id, until);
+                cooldowns.insert(sys_id, until);
             }
         });
     }
@@ -2623,28 +2631,39 @@ pub mod npc_test_helpers {
 
     /// Returns `true` if `solar_system_id` has a recorded Clone Soldier respawn cooldown.
     pub fn has_clone_soldier_cooldown(ctx: &ServerContext, solar_system_id: u32) -> bool {
-        with_combat_ephemeral(ctx, |rt| {
-            rt.clone_soldier_cooldown_until.contains_key(&solar_system_id)
+        ctx.db.with_snapshot(|snap| {
+            snap.combat_crimewatch_state
+                .clone_soldier_cooldown_until
+                .contains_key(&solar_system_id)
         })
     }
 
     /// Marks `solar_system_id` as having a deployed CONCORD/insurgency CI sentry.
     pub fn mark_ci_sentry_deployed(ctx: &ServerContext, solar_system_id: u32) {
-        with_mut_combat_ephemeral(ctx, |rt| {
-            rt.ci_sentry_deployed_systems.insert(solar_system_id);
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.combat_crimewatch_state
+                .as_inner_mut()
+                .ci_sentry_deployed_systems
+                .insert(solar_system_id);
         });
     }
 
     /// Returns `true` if `solar_system_id` is marked as having a deployed CI sentry.
     pub fn is_ci_sentry_deployed(ctx: &ServerContext, solar_system_id: u32) -> bool {
-        with_combat_ephemeral(ctx, |rt| {
-            rt.ci_sentry_deployed_systems.contains(&solar_system_id)
+        ctx.db.with_snapshot(|snap| {
+            snap.combat_crimewatch_state
+                .ci_sentry_deployed_systems
+                .contains(&solar_system_id)
         })
     }
 
     /// Returns `true` if `ball_id` has already been recorded in `bounty_credited_balls`.
     pub fn is_bounty_credited(ctx: &ServerContext, ball_id: i64) -> bool {
-        with_combat_ephemeral(ctx, |rt| rt.bounty_credited_balls.contains(&ball_id))
+        ctx.db.with_snapshot(|snap| {
+            snap.combat_crimewatch_state
+                .bounty_credited_balls
+                .contains(&ball_id)
+        })
     }
 
     /// Context-taking wrapper over `handle_npc_destroyed_in_space` (keeping `notify_ctx = None`).

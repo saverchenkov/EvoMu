@@ -420,6 +420,22 @@ fn empty_collections_negative_sorting_and_remaining_durable_domain_roundtrips() 
     combat.tsb_self_penalty_until.insert(80_001, 1_700_009_500);
     combat.lance_caster_lock_until.insert(80_002, 1_700_009_600);
     combat.lance_victim_debuff_until.insert(80_003, 1_700_009_700);
+    combat.aggression_assist_log.insert(
+        80_004,
+        vec![PersistedAssistLogEntry {
+            attacker_char_id: 90_001,
+            corporation_id: 98_001,
+            alliance_id: Some(99_001),
+            ship_type_id: 587,
+            weapon_type_id: 486,
+            damage_done: 325.5,
+            is_ewar: true,
+            last_action_unix: 1_700_009_800,
+        }],
+    );
+    combat.clone_soldier_cooldown_until.insert(30_000_142, 1_700_009_900);
+    combat.bounty_credited_balls.insert(700_001);
+    combat.ci_sentry_deployed_systems.insert(30_000_142);
     combat.record_destroyed_item_id(1_897_080_352);
     combat.record_destroyed_item_id(1_897_080_353);
     let combat_json = serde_json::to_string(&combat).unwrap();
@@ -431,6 +447,10 @@ fn empty_collections_negative_sorting_and_remaining_durable_domain_roundtrips() 
     assert!(empty_combat.tsb_self_penalty_until.is_empty());
     assert!(empty_combat.lance_caster_lock_until.is_empty());
     assert!(empty_combat.lance_victim_debuff_until.is_empty());
+    assert!(empty_combat.aggression_assist_log.is_empty());
+    assert!(empty_combat.clone_soldier_cooldown_until.is_empty());
+    assert!(empty_combat.bounty_credited_balls.is_empty());
+    assert!(empty_combat.ci_sentry_deployed_systems.is_empty());
 
     // FIFO ring-buffer cap (1,024) + deduplication + <= 0 guard on PersistedCombatCrimewatchState
     let mut ring = PersistedCombatCrimewatchState::default();

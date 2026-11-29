@@ -869,7 +869,12 @@ async fn sync_insurgency_system_npcs(
             (s_st >= 3).then(|| select_insurgency_roamer_type(ctx, 4638, None, usize::from(s_st - 3), 2)).flatten()
         });
 
-    let (stale_balls, has_pirate, has_enforcer, has_ci_sentry, has_deployed_entry, idle_roamers) =
+    let has_deployed_entry = ctx.db.with_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .ci_sentry_deployed_systems
+            .contains(&sys_id)
+    });
+    let (stale_balls, has_pirate, has_enforcer, has_ci_sentry, idle_roamers) =
         with_combat_runtime(ctx, |rt| {
             let mut stale = Vec::new();
             let mut hp = false;
@@ -905,7 +910,7 @@ async fn sync_insurgency_system_npcs(
                     }
                 }
             }
-            (stale, hp, he, hs, rt.ci_sentry_deployed_systems.contains(&sys_id), idle)
+            (stale, hp, he, hs, idle)
         });
 
     let need_pirate = desired_pirate.is_some() && !has_pirate;
@@ -1016,7 +1021,7 @@ async fn sync_insurgency_system_npcs(
         .await;
     }
 
-    if !stale_balls.is_empty() || !arrived_positions.is_empty() || !built_entities.is_empty() || need_ci_flag_update {
+    if !stale_balls.is_empty() || !arrived_positions.is_empty() || !built_entities.is_empty() {
         with_mut_combat_ephemeral(ctx, |rt| {
             for &bid in &stale_balls {
                 rt.npc_entities.remove(&bid);
@@ -1029,12 +1034,18 @@ async fn sync_insurgency_system_npcs(
             for (bid, entity) in built_entities {
                 rt.npc_entities.insert(bid, entity);
             }
-            if need_ci_flag_update {
-                if s_st < 5 {
-                    rt.ci_sentry_deployed_systems.remove(&sys_id);
-                } else {
-                    rt.ci_sentry_deployed_systems.insert(sys_id);
-                }
+        });
+    }
+    if need_ci_flag_update {
+        ctx.db.with_mut_snapshot(|snap| {
+            let deployed = &mut snap
+                .combat_crimewatch_state
+                .as_inner_mut()
+                .ci_sentry_deployed_systems;
+            if s_st < 5 {
+                deployed.remove(&sys_id);
+            } else {
+                deployed.insert(sys_id);
             }
         });
     }
@@ -1081,14 +1092,17 @@ async fn cleanup_ended_campaign_sites_and_roamers(
         snap.insurgency_runtime
             .ice_heist_instances
             .retain(|h| !orphans.contains(&h.solar_system_id) || h.instance_id < 860_001);
+        for &osys in &orphans {
+            snap.combat_crimewatch_state
+                .as_inner_mut()
+                .ci_sentry_deployed_systems
+                .remove(&osys);
+        }
         orphans
     });
 
     // Despawn roaming Pirate & Enforcer NPCs in ended systems, while keeping Counter-Insurgency Sentry Guns (`79507`) until destroyed.
     let to_remove: Vec<(u32, i64)> = with_mut_combat_ephemeral(ctx, |rt| {
-        for &osys in &orphan_systems {
-            rt.ci_sentry_deployed_systems.remove(&osys);
-        }
         let mut out = Vec::new();
         rt.npc_entities.retain(|&bid, npc| {
             if !orphan_systems.contains(&npc.solar_system_id) || npc.type_id == 79_507 {

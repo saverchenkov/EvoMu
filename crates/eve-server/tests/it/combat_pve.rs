@@ -938,7 +938,7 @@ use eve_server::services::combat_crimewatch::combat_npc_ai::{
 };
 use eve_server::services::combat_crimewatch::combat_weapons_spool::handle_ship_or_npc_destruction;
 use eve_server::services::combat_crimewatch::{
-    step_combat_system, with_mut_combat_runtime, InFlightMissileState,
+    step_combat_system, InFlightMissileState,
 };
 use glam::DVec3;
 
@@ -1525,7 +1525,12 @@ async fn test_c4_npc_target_switching_and_clone_soldier_lowsec_spawns() {
     eve_server::sp6_lifecycle::tick_background_cluster(&ctx).await;
     assert!(!any_npc_entity_in_system(&ctx, lowsec_sys_id, |n| n.archetype == "CloneSoldier"), "Clone Soldier must not respawn during 1200s cooldown");
     with_mut_npc_spawn_manager(&ctx, lowsec_sys_id, |m| { m.clone_soldier_respawn_timers.insert(lowsec_sys_id, 0); }).unwrap();
-    with_mut_combat_runtime(&ctx, |rt| { rt.clone_soldier_cooldown_until.insert(lowsec_sys_id, 0); });
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .as_inner_mut()
+            .clone_soldier_cooldown_until
+            .insert(lowsec_sys_id, 0);
+    });
     eve_server::sp6_lifecycle::tick_background_cluster(&ctx).await;
     assert!(any_npc_entity_in_system(&ctx, lowsec_sys_id, |n| n.archetype == "CloneSoldier"), "Clone Soldier must respawn via SP-7 tick after cooldown expires");
 
@@ -1635,7 +1640,7 @@ use eve_proto::PyRep;
 use eve_server::quasar_gateway::STATUS_OK;
 use eve_server::router::ServerContext;
 use eve_server::services::combat_crimewatch::{
-    destroy_specialized_npc_and_queue_bounty, spawn_specialized_npc_entity, with_combat_runtime,
+    destroy_specialized_npc_and_queue_bounty, spawn_specialized_npc_entity,
 };
 use glam::DVec3;
 

@@ -97,8 +97,11 @@ async fn handle_destroyed_dedup_wh_zero_bounty_and_wave_advancement_without_npc(
     let wh_sys = 31_000_005_u32;
     let (wh_npc, zero_bounty_npc, zero_killer_npc, dup_npc) =
         (9_800_001_i64, 9_800_002_i64, 9_800_003_i64, 9_800_004_i64);
-    with_mut_combat_runtime(&ctx, |rt| {
-        rt.bounty_credited_balls.insert(dup_npc);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .as_inner_mut()
+            .bounty_credited_balls
+            .insert(dup_npc);
     });
     for (bid, s, bounty) in [
         (wh_npc, wh_sys, 100_000.0),

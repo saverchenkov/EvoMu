@@ -342,7 +342,6 @@ async fn self_destruct_battleship_escape_bay_plastic_wrap_salvage_and_npc_office
 #[tokio::test]
 async fn npc_ai_lowsec_mordu_clone_soldier_officer_fallback_and_drifter() {
     use super::npc_ai::NpcSpawnManager;
-    use crate::services::combat_crimewatch::{with_combat_runtime, with_mut_combat_runtime};
 
     let mut ctx = test_ctx();
     // Pick real solar systems that already contain Asteroid Belts (`group_id == 9`) and Stargates (`group_id == 10`) in SQLite SDE
@@ -404,8 +403,17 @@ async fn npc_ai_lowsec_mordu_clone_soldier_officer_fallback_and_drifter() {
             mgr.entities.clear();
             mgr.respawn_timers.clear();
             mgr.clone_soldier_respawn_timers.clear();
-            if with_combat_runtime(&ctx, |rt| rt.clone_soldier_cooldown_until.contains_key(&sid)) {
-                with_mut_combat_runtime(&ctx, |rt| rt.clone_soldier_cooldown_until.remove(&sid));
+            if ctx.db.with_snapshot(|s| {
+                s.combat_crimewatch_state
+                    .clone_soldier_cooldown_until
+                    .contains_key(&sid)
+            }) {
+                ctx.db.with_mut_snapshot(|s| {
+                    s.combat_crimewatch_state
+                        .as_inner_mut()
+                        .clone_soldier_cooldown_until
+                        .remove(&sid);
+                });
             }
             let spawned = mgr.spawn_belt_rats_for_system(&ctx, sid).await.unwrap();
             assert!(!spawned.is_empty());
@@ -413,14 +421,22 @@ async fn npc_ai_lowsec_mordu_clone_soldier_officer_fallback_and_drifter() {
     }
 
     // Active Clone Soldier cooldown skips duplicate Clone Soldier spawn (`npc_ai.rs` cooldown branch)
-    with_mut_combat_runtime(&ctx, |rt| {
-        rt.clone_soldier_cooldown_until.insert(rich_sys_ids[0], u64::MAX / 2);
+    ctx.db.with_mut_snapshot(|s| {
+        s.combat_crimewatch_state
+            .as_inner_mut()
+            .clone_soldier_cooldown_until
+            .insert(rich_sys_ids[0], u64::MAX / 2);
     });
     mgr.entities.clear();
     mgr.clone_soldier_respawn_timers.clear();
     let _ = mgr.spawn_belt_rats_for_system(&ctx, rich_sys_ids[0]).await.unwrap();
-    assert!(with_combat_runtime(&ctx, |rt| {
-        rt.clone_soldier_cooldown_until.get(&rich_sys_ids[0]).copied().unwrap_or(0) > 0
+    assert!(ctx.db.with_snapshot(|s| {
+        s.combat_crimewatch_state
+            .clone_soldier_cooldown_until
+            .get(&rich_sys_ids[0])
+            .copied()
+            .unwrap_or(0)
+            > 0
     }));
 
     // Empty faction-matched npc_spawn_groups + missing clone soldier groups exercise fallback branches
@@ -447,10 +463,17 @@ async fn npc_ai_lowsec_mordu_clone_soldier_officer_fallback_and_drifter() {
         fb_mgr.entities.clear();
         fb_mgr.respawn_timers.clear();
         fb_mgr.clone_soldier_respawn_timers.clear();
-        if with_combat_runtime(&fallback_ctx, |rt| {
-            !rt.clone_soldier_cooldown_until.is_empty()
+        if fallback_ctx.db.with_snapshot(|s| {
+            !s.combat_crimewatch_state
+                .clone_soldier_cooldown_until
+                .is_empty()
         }) {
-            with_mut_combat_runtime(&fallback_ctx, |rt| rt.clone_soldier_cooldown_until.clear());
+            fallback_ctx.db.with_mut_snapshot(|s| {
+                s.combat_crimewatch_state
+                    .as_inner_mut()
+                    .clone_soldier_cooldown_until
+                    .clear();
+            });
         }
         let _ = fb_mgr.spawn_belt_rats_for_system(&fallback_ctx, rich_sys_ids[0]).await;
     }

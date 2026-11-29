@@ -660,13 +660,21 @@ async fn safety_level_sec_status_transactions_get_client_states_and_nested_runti
     ctx.db.with_mut_snapshot(|snap| {
         snap.characters.get_mut(&char_id).unwrap().security_status = 3.5;
         snap.combat_crimewatch_state.disapproval_flags.insert(char_id, 100);
+        snap.combat_crimewatch_state
+            .as_inner_mut()
+            .clone_soldier_cooldown_until
+            .insert(sys_id, 999);
         with_mut_combat_runtime_in_snap(snap, |rt| {
-            rt.clone_soldier_cooldown_until.insert(sys_id, 999);
+            rt.self_destruct_generations.insert(i64::from(sys_id), 999);
         });
     });
     assert_eq!(char_disapproval_flag_until(&ctx, char_id), Some(100));
     assert_eq!(
-        with_combat_runtime(&ctx, |rt| rt.clone_soldier_cooldown_until[&sys_id]),
+        ctx.db.with_snapshot(|snap| snap.combat_crimewatch_state.clone_soldier_cooldown_until[&sys_id]),
+        999
+    );
+    assert_eq!(
+        with_combat_runtime(&ctx, |rt| rt.self_destruct_generations[&i64::from(sys_id)]),
         999
     );
 }

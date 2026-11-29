@@ -582,6 +582,9 @@ fn rollback_reverts_dirty_runtime_state_across_all_caches_and_rehydrates_from_sq
             .disapproval_flags
             .insert(cid, 555_555);
         snap.combat_crimewatch_state
+            .clone_soldier_cooldown_until
+            .insert(sys_id, 555_555);
+        snap.combat_crimewatch_state
             .sec_status_transactions
             .insert(
                 cid,
@@ -599,7 +602,7 @@ fn rollback_reverts_dirty_runtime_state_across_all_caches_and_rehydrates_from_sq
             );
     });
     with_mut_combat_ephemeral(&ctx, |st| {
-        st.clone_soldier_cooldown_until.insert(sys_id, 555_555);
+        st.behavior_debugging_active.insert(cid);
     });
     ctx.quasar_gateway
         .set_server_hijack_mode(false, None, None);
@@ -644,7 +647,7 @@ fn rollback_reverts_dirty_runtime_state_across_all_caches_and_rehydrates_from_sq
     *ctx.combat_ephemeral.write().unwrap() = {
         let mut guard = CombatRuntimeState::default();
         guard.synced_db_epoch = db.combat_state_epoch();
-        guard.clone_soldier_cooldown_until.insert(sys_id, 999_999);
+        guard.behavior_debugging_active.insert(cid + 9_999);
         guard
     };
     *ctx.quasar_gateway.server_hijack_state.write().unwrap() =
@@ -672,6 +675,9 @@ fn rollback_reverts_dirty_runtime_state_across_all_caches_and_rehydrates_from_sq
         snap.combat_crimewatch_state
             .disapproval_flags
             .insert(cid, 999_999);
+        snap.combat_crimewatch_state
+            .clone_soldier_cooldown_until
+            .insert(sys_id, 999_999);
         snap.combat_crimewatch_state
             .sec_status_transactions
             .clear();
@@ -716,6 +722,13 @@ fn rollback_reverts_dirty_runtime_state_across_all_caches_and_rehydrates_from_sq
         );
         assert_eq!(
             snap.combat_crimewatch_state
+                .clone_soldier_cooldown_until
+                .get(&sys_id)
+                .copied(),
+            Some(555_555)
+        );
+        assert_eq!(
+            snap.combat_crimewatch_state
                 .sec_status_transactions
                 .get(&cid)
                 .map(Vec::len),
@@ -723,10 +736,8 @@ fn rollback_reverts_dirty_runtime_state_across_all_caches_and_rehydrates_from_sq
         );
     });
     with_combat_ephemeral(&ctx, |st| {
-        assert_eq!(
-            st.clone_soldier_cooldown_until.get(&sys_id).copied(),
-            Some(555_555)
-        );
+        assert!(st.behavior_debugging_active.contains(&cid));
+        assert!(!st.behavior_debugging_active.contains(&(cid + 9_999)));
     });
     let list_after_abort = ctx.quasar_gateway.handle_public_request(
         &q_sess,
@@ -825,17 +836,18 @@ fn combat_runtime_rehydrates_on_mut_snapshot_without_clobbering_unflushed_npcs()
     // Simulate an unflushed RAM-only extended runtime mutation alongside an unrelated
     // `with_mut_snapshot` update (e.g., `next_entity_id`), then a direct snapshot mutation
     // updating `bounty_hunter_claimed` (as occurs during whole-snapshot reload / clone).
+    let gen_key = i64::from(sys_id);
     ctx.combat_ephemeral
         .write()
         .unwrap()
-        .clone_soldier_cooldown_until
-        .insert(sys_id, 250);
+        .self_destruct_generations
+        .insert(gen_key, 250);
 
     db.with_mut_snapshot(|snap| {
         snap.next_entity_id += 1;
     });
     with_combat_ephemeral(&ctx, |st| {
-        assert_eq!(st.clone_soldier_cooldown_until.get(&sys_id), Some(&250));
+        assert_eq!(st.self_destruct_generations.get(&gen_key), Some(&250));
     });
 
     db.with_mut_snapshot(|snap| {
@@ -843,6 +855,7 @@ fn combat_runtime_rehydrates_on_mut_snapshot_without_clobbering_unflushed_npcs()
         cw.bounty_hunter_claimed.insert(hunter_id, 1_250_000.0);
         cw.disapproval_flags.insert(hunter_id, 1_700_000_500);
         cw.modified_system_securities.insert(sys_id, 0.4);
+        cw.clone_soldier_cooldown_until.insert(sys_id, 555);
     });
     assert_eq!(
         crate::services::combat_crimewatch::char_disapproval_flag_until(&ctx, hunter_id),
@@ -850,10 +863,10 @@ fn combat_runtime_rehydrates_on_mut_snapshot_without_clobbering_unflushed_npcs()
     );
     with_combat_ephemeral(&ctx, |st| {
         // Core snapshot sync must not clobber unflushed RAM extended state when `extended_runtime_json` is unchanged.
-        assert_eq!(st.clone_soldier_cooldown_until.get(&sys_id), Some(&250));
+        assert_eq!(st.self_destruct_generations.get(&gen_key), Some(&250));
     });
     with_mut_combat_ephemeral(&ctx, |st| {
-        st.clone_soldier_cooldown_until.insert(sys_id, 300);
+        st.self_destruct_generations.insert(gen_key, 300);
     });
     flush_combat_runtime_to_db(&ctx);
     db.with_snapshot(|snap| {
@@ -862,6 +875,12 @@ fn combat_runtime_rehydrates_on_mut_snapshot_without_clobbering_unflushed_npcs()
                 .modified_system_securities
                 .get(&sys_id),
             Some(&0.4)
+        );
+        assert_eq!(
+            snap.combat_crimewatch_state
+                .clone_soldier_cooldown_until
+                .get(&sys_id),
+            Some(&555)
         );
     });
     db.with_snapshot(|snap| {
@@ -875,14 +894,14 @@ fn combat_runtime_rehydrates_on_mut_snapshot_without_clobbering_unflushed_npcs()
 
     // When `extended_runtime_json` itself changes in `with_mut_snapshot`, full rehydration runs.
     let mut replacement = CombatRuntimeState::default();
-    replacement.clone_soldier_cooldown_until.insert(sys_id, 750);
+    replacement.self_destruct_generations.insert(gen_key, 750);
     let replacement_persisted = replacement.to_persisted();
     db.with_mut_snapshot(|snap| {
         snap.combat_crimewatch_state.extended_runtime_json =
             replacement_persisted.extended_runtime_json.clone();
     });
     with_combat_ephemeral(&ctx, |st| {
-        assert_eq!(st.clone_soldier_cooldown_until.get(&sys_id), Some(&750));
+        assert_eq!(st.self_destruct_generations.get(&gen_key), Some(&750));
     });
 }
 

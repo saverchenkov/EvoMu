@@ -1560,8 +1560,14 @@ async fn drone_web_out_of_range_engage_skips_ewar_and_applies_on_closing_step() 
     assert!((target_a_cs.web_velocity_multiplier - 1.0).abs() < 1e-6);
     assert!((target_a_cs.capacitor - 500.0).abs() < 1e-6, "OOR engage must not neut out-of-range target");
     assert_eq!(target_a_cs.tp_sig_multiplier, None, "OOR engage must not TP out-of-range target");
-    with_combat_runtime(&ctx, |rt| {
-        assert!(!rt.aggression_assist_log.contains_key(&target_a), "OOR engage must not log killmail assist");
+    ctx.db.with_snapshot(|snap| {
+        assert!(
+            !snap
+                .combat_crimewatch_state
+                .aggression_assist_log
+                .contains_key(&target_a),
+            "OOR engage must not log killmail assist"
+        );
     });
     let npc_until_after_oor = npc_timer_until(&ctx, char_id).unwrap_or(0);
 
@@ -1581,8 +1587,12 @@ async fn drone_web_out_of_range_engage_skips_ewar_and_applies_on_closing_step() 
     );
     assert!(sys_handle.get_combat_state(target_a).await.unwrap().unwrap().web_velocity_multiplier < 1.0);
     assert!(sys_handle.get_ball_snapshot(target_a).await.unwrap().unwrap().1.max_velocity < 300.0);
-    with_combat_runtime(&ctx, |rt| {
-        let assists = rt.aggression_assist_log.get(&target_a).expect("assist recorded once in range");
+    ctx.db.with_snapshot(|snap| {
+        let assists = snap
+            .combat_crimewatch_state
+            .aggression_assist_log
+            .get(&target_a)
+            .expect("assist recorded once in range");
         assert!(assists.iter().any(|a| a.attacker_char_id == char_id && a.is_ewar));
     });
     assert!(

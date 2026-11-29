@@ -459,8 +459,13 @@ pub fn record_killmail_assist_action(
             false,
         );
     }
-    with_mut_combat_runtime(ctx, |rt| {
-        let entries = rt.aggression_assist_log.entry(victim_id).or_default();
+    ctx.db.with_mut_snapshot(|snap| {
+        let entries = snap
+            .combat_crimewatch_state
+            .as_inner_mut()
+            .aggression_assist_log
+            .entry(victim_id)
+            .or_default();
         if let Some(existing) = entries
             .iter_mut()
             .find(|e| e.attacker_char_id == attacker_char_id)
@@ -1161,10 +1166,11 @@ pub async fn handle_wrecks_killmails(
                     };
 
                     // Build DetailedKillmail including any attackers within the 15-minute (900s) assist window
-                    let recent_assists: Vec<AssistLogEntry> = with_mut_combat_runtime(ctx, |rt| {
+                    let recent_assists: Vec<AssistLogEntry> = ctx.db.with_mut_snapshot(|snap| {
+                        let cw = snap.combat_crimewatch_state.as_inner_mut();
                         let mut valid = Vec::new();
                         for key in [ship_id, char_id] {
-                            if let Some(list) = rt.aggression_assist_log.remove(&key) {
+                            if let Some(list) = cw.aggression_assist_log.remove(&key) {
                                 for e in list {
                                     if now_unix.saturating_sub(e.last_action_unix)
                                         <= KILLMAIL_ASSIST_WINDOW_SECS

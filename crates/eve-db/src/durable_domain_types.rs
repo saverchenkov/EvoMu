@@ -959,6 +959,19 @@ pub struct DetailedKillmail {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct PersistedAssistLogEntry {
+    pub attacker_char_id: i64,
+    pub corporation_id: i64,
+    pub alliance_id: Option<i64>,
+    pub ship_type_id: u32,
+    pub weapon_type_id: u32,
+    pub damage_done: f64,
+    pub is_ewar: bool,
+    pub last_action_unix: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PersistedCombatCrimewatchState {
     #[serde(default)]
     pub sec_status_transactions: HashMap<i64, Vec<PersistedSecStatusTransaction>>,
@@ -1017,6 +1030,18 @@ pub struct PersistedCombatCrimewatchState {
     /// Disruptive Lance victim debuff expiry timestamps (Unix secs) keyed by `ship_id` (`#1541` Track G2b-4).
     #[serde(default)]
     pub lance_victim_debuff_until: HashMap<i64, u64>,
+    /// Killmail aggression/EWAR assist logs keyed by victim `ship_id` or `char_id` (`#1541` Track G3s-1).
+    #[serde(default)]
+    pub aggression_assist_log: HashMap<i64, Vec<PersistedAssistLogEntry>>,
+    /// Clone Soldier belt respawn cooldown timestamps (Unix secs) keyed by `solar_system_id` (`#1541` Track G3s-1).
+    #[serde(default)]
+    pub clone_soldier_cooldown_until: HashMap<u32, u64>,
+    /// NPC ball IDs whose kill bounty has already been credited (`#1541` Track G3s-1).
+    #[serde(default)]
+    pub bounty_credited_balls: HashSet<i64>,
+    /// Solar system IDs with an active deployed Counter-Insurgency sentry gun (`#1541` Track G3s-1).
+    #[serde(default)]
+    pub ci_sentry_deployed_systems: HashSet<u32>,
     #[serde(default)]
     pub recently_destroyed_item_ids: VecDeque<i64>,
     #[serde(default)]

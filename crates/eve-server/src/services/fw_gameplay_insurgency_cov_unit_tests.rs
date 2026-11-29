@@ -10,7 +10,6 @@ use crate::combat::npc_ai::npc_test_helpers::{
     npc_entity_ids,
 };
 use crate::router::ServerContext;
-use crate::services::combat_crimewatch::with_combat_runtime;
 use eve_db::clock::{ServerClock, VirtualServerClock};
 use eve_db::durable_domain_types::{
     PersistedCrimeWatchState, PersistedIceHeistRecord, PersistedInsurgencyCampaign,
@@ -354,8 +353,11 @@ async fn roamer_selection_waypoints_npc_sync_patrol_and_ended_campaign_cleanup()
     assert!(!has_npc_entity(&ctx, pir_bid));
     assert!(!has_npc_entity(&ctx, enf_bid));
     assert!(has_npc_entity(&ctx, ci_bid));
-    with_combat_runtime(&ctx, |rt| {
-        assert!(!rt.ci_sentry_deployed_systems.contains(&sys_id));
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap
+            .combat_crimewatch_state
+            .ci_sentry_deployed_systems
+            .contains(&sys_id));
     });
 
     // sync_campaign_system_npcs: missing campaign, Forecasting phase, non-member system, and Active phase
@@ -687,7 +689,10 @@ async fn sync_insurgency_system_npcs_cleanup_and_idle_roamers_do_not_wake_cold_s
     assert!(ctx.systems.get_handle(cold_sys).is_none());
     assert!(!has_npc_entity(&ctx, pir_bid));
     assert!(!has_npc_entity(&ctx, enf_bid));
-    with_combat_runtime(&ctx, |rt| {
-        assert!(!rt.ci_sentry_deployed_systems.contains(&cold_sys));
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap
+            .combat_crimewatch_state
+            .ci_sentry_deployed_systems
+            .contains(&cold_sys));
     });
 }
