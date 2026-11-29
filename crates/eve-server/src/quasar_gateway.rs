@@ -663,6 +663,8 @@ pub struct PublicGatewayRouter {
         Arc<RankedRwLock<Vec<Arc<dyn Fn(&Arc<WorldRepository>) + Send + Sync>>, RANK_LEAF>>,
     pub sync_hooks:
         Arc<RankedRwLock<Vec<Arc<dyn Fn(&Arc<WorldRepository>) + Send + Sync>>, RANK_LEAF>>,
+    pub(crate) with_db_hooks:
+        Arc<RankedRwLock<Vec<Arc<dyn Fn(&Arc<WorldRepository>) + Send + Sync>>, RANK_LEAF>>,
     #[cfg(any(test, feature = "demo-seed"))]
     tap_state: Arc<std::sync::Mutex<QuasarTapState>>,
 }
@@ -781,6 +783,7 @@ impl PublicGatewayRouter {
             // synced_rollback_epoch removed (#915)
             rehydrate_hooks: Arc::new(RankedRwLock::new(Vec::new())),
             sync_hooks: Arc::new(RankedRwLock::new(Vec::new())),
+            with_db_hooks: Arc::new(RankedRwLock::new(Vec::new())),
             #[cfg(any(test, feature = "demo-seed"))]
             tap_state: Arc::new(std::sync::Mutex::new(QuasarTapState::default())),
         };
@@ -803,7 +806,7 @@ impl PublicGatewayRouter {
     }
 
     pub fn with_db(&self, db: Arc<WorldRepository>) -> Self {
-        Self {
+        let out = Self {
             descriptors: Arc::clone(&self.descriptors),
             db: Arc::clone(&db),
             sde: Arc::clone(&self.sde),
@@ -830,13 +833,30 @@ impl PublicGatewayRouter {
                 &self.has_persisted_free_fast_checkout_plex,
             ),
             esi_port: Arc::clone(&self.esi_port),
-            progression: Arc::new(self.progression.with_db(db)),
+            progression: Arc::new(self.progression.with_db(Arc::clone(&db))),
             chat_moderation: Arc::clone(&self.chat_moderation),
             rehydrate_hooks: Arc::clone(&self.rehydrate_hooks),
             sync_hooks: Arc::clone(&self.sync_hooks),
+            with_db_hooks: Arc::clone(&self.with_db_hooks),
             #[cfg(any(test, feature = "demo-seed"))]
             tap_state: Arc::clone(&self.tap_state),
+        };
+        let attach_hooks = self
+            .with_db_hooks
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for hook in attach_hooks {
+            hook(&db);
         }
+        out
+    }
+
+    pub fn register_db_attach_hook(&self, hook: Arc<dyn Fn(&Arc<WorldRepository>) + Send + Sync>) {
+        self.with_db_hooks
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(hook);
     }
 
     pub fn register_db_persistence_hooks(

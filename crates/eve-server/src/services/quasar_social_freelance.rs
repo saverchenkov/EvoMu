@@ -164,7 +164,7 @@ impl QuasarFreelanceState {
 
     pub fn with_db(&self, db: Arc<WorldRepository>) -> Self {
         Self {
-            db: Some(db),
+            db: self.db.as_ref().map(|_| db),
             projects: Arc::clone(&self.projects),
             next_seq: Arc::clone(&self.next_seq),
         }

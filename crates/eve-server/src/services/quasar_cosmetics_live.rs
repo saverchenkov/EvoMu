@@ -94,6 +94,22 @@ fn live_cosmetics_runtime(db: &WorldRepository) -> Arc<CosmeticsLiveRepoRuntime>
     )
 }
 
+pub(super) fn register_live_cosmetics_state_for_db(
+    db: &WorldRepository,
+    state: &Arc<CosmeticsLiveState>,
+) {
+    let weak = Arc::downgrade(state);
+    let runtime = live_cosmetics_runtime(db);
+    let mut list = runtime
+        .live_states
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    list.retain(|w| w.strong_count() > 0);
+    if !list.iter().any(|w| std::sync::Weak::ptr_eq(w, &weak)) {
+        list.push(weak);
+    }
+}
+
 pub struct CosmeticsLiveState {
     db: Arc<WorldRepository>,
     sde: Arc<SdeRegistry>,
@@ -103,6 +119,7 @@ pub struct CosmeticsLiveState {
     pub data: Arc<RwLock<CosmeticsLiveData>>,
     repo_runtime: Arc<CosmeticsLiveRepoRuntime>,
     last_logo_gen: Arc<std::sync::atomic::AtomicU64>,
+    last_logo_gens: Arc<std::sync::Mutex<Vec<(std::sync::Weak<CosmeticsLiveRepoRuntime>, u64)>>>,
 }
 
 impl CosmeticsLiveState {
@@ -131,13 +148,13 @@ impl CosmeticsLiveState {
         macho_db_sink: Arc<RankedRwLock<Option<MachoNotifyDbSink>, RANK_LEAF>>,
         paired_legacy_macho_sink: Arc<RankedRwLock<Option<MachoNotifySink>, RANK_LEAF>>,
     ) -> Arc<Self> {
-        let data = db.with_snapshot(|s| {
-            s.quasar_state_blobs.get(BLOB_KEY).and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default()
-        });
         let repo_runtime = live_cosmetics_runtime(&db);
         let cur_gen = repo_runtime
             .revoked_logo_gen
             .load(std::sync::atomic::Ordering::Acquire);
+        let data = db.with_snapshot(|s| {
+            s.quasar_state_blobs.get(BLOB_KEY).and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default()
+        });
         let state = Arc::new(Self {
             db,
             sde,
@@ -147,23 +164,43 @@ impl CosmeticsLiveState {
             data: Arc::new(RwLock::new(data)),
             repo_runtime: Arc::clone(&repo_runtime),
             last_logo_gen: Arc::new(std::sync::atomic::AtomicU64::new(cur_gen)),
+            last_logo_gens: Arc::new(std::sync::Mutex::new(vec![(
+                Arc::downgrade(&repo_runtime),
+                cur_gen,
+            )])),
         });
-        {
-            let mut list = repo_runtime
-                .live_states
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            list.retain(|w| w.strong_count() > 0);
-            list.push(Arc::downgrade(&state));
-        }
+        register_live_cosmetics_state_for_db(&state.db, &state);
         state
+    }
+
+    fn record_logo_gen(&self, rt: &Arc<CosmeticsLiveRepoRuntime>, gen: u64) {
+        let mut gens = self.last_logo_gens.lock().unwrap_or_else(|e| e.into_inner());
+        gens.retain(|(w, _)| w.strong_count() > 0);
+        if let Some((_, existing)) = gens
+            .iter_mut()
+            .find(|(w, _)| w.upgrade().is_some_and(|r| Arc::ptr_eq(&r, rt)))
+        {
+            *existing = gen;
+        } else {
+            gens.push((Arc::downgrade(rt), gen));
+        }
+    }
+
+    fn recorded_logo_gen(&self, rt: &Arc<CosmeticsLiveRepoRuntime>) -> u64 {
+        let mut gens = self.last_logo_gens.lock().unwrap_or_else(|e| e.into_inner());
+        gens.retain(|(w, _)| w.strong_count() > 0);
+        gens.iter()
+            .find_map(|(w, g)| {
+                w.upgrade()
+                    .filter(|r| Arc::ptr_eq(r, rt))
+                    .map(|_| *g)
+            })
+            .unwrap_or(0)
     }
 
     pub fn with_db(&self, db: Arc<WorldRepository>) -> Self {
         let repo_runtime = live_cosmetics_runtime(&db);
-        let cur_gen = repo_runtime
-            .revoked_logo_gen
-            .load(std::sync::atomic::Ordering::Acquire);
+        let recorded = self.recorded_logo_gen(&repo_runtime);
         Self {
             db,
             sde: Arc::clone(&self.sde),
@@ -172,22 +209,33 @@ impl CosmeticsLiveState {
             paired_legacy_macho_sink: Arc::clone(&self.paired_legacy_macho_sink),
             data: Arc::clone(&self.data),
             repo_runtime,
-            last_logo_gen: Arc::new(std::sync::atomic::AtomicU64::new(cur_gen)),
+            last_logo_gen: Arc::new(std::sync::atomic::AtomicU64::new(recorded)),
+            last_logo_gens: Arc::clone(&self.last_logo_gens),
+        }
+    }
+
+    fn reload_ship_logos_from_repo(&self, db: &WorldRepository) {
+        let rt = live_cosmetics_runtime(db);
+        let cur_gen = rt
+            .revoked_logo_gen
+            .load(std::sync::atomic::Ordering::Acquire);
+        let saved_logos = db.with_snapshot(|s| {
+            s.quasar_state_blobs
+                .get(BLOB_KEY)
+                .and_then(|j| serde_json::from_str::<CosmeticsLiveData>(j).ok())
+                .map(|d| d.ship_logos)
+        });
+        self.data.write().unwrap_or_else(|e| e.into_inner()).ship_logos =
+            saved_logos.unwrap_or_default();
+        self.record_logo_gen(&rt, cur_gen);
+        if Arc::ptr_eq(&rt, &self.repo_runtime) {
+            self.last_logo_gen
+                .store(cur_gen, std::sync::atomic::Ordering::Release);
         }
     }
 
     fn reload_ship_logos_from_db(&self) {
-        let cur_gen = self
-            .repo_runtime
-            .revoked_logo_gen
-            .load(std::sync::atomic::Ordering::Acquire);
-        if let Some(saved) = self.db.with_snapshot(|s| {
-            s.quasar_state_blobs.get(BLOB_KEY).and_then(|j| serde_json::from_str::<CosmeticsLiveData>(j).ok())
-        }) {
-            self.data.write().unwrap_or_else(|e| e.into_inner()).ship_logos = saved.ship_logos;
-        }
-        self.last_logo_gen
-            .store(cur_gen, std::sync::atomic::Ordering::Release);
+        self.reload_ship_logos_from_repo(&self.db);
     }
 
     fn sync_ship_logos_if_revoked(&self) {
@@ -195,8 +243,9 @@ impl CosmeticsLiveState {
             .repo_runtime
             .revoked_logo_gen
             .load(std::sync::atomic::Ordering::Acquire);
-        if self.last_logo_gen.load(std::sync::atomic::Ordering::Acquire) != cur_gen {
-            self.reload_ship_logos_from_db();
+        let recorded = self.recorded_logo_gen(&self.repo_runtime);
+        if recorded != cur_gen {
+            self.reload_ship_logos_from_repo(&self.db);
         }
     }
 
@@ -214,6 +263,10 @@ impl CosmeticsLiveState {
     }
 
     pub fn rehydrate_from_db(&self) {
+        let cur_gen = self
+            .repo_runtime
+            .revoked_logo_gen
+            .load(std::sync::atomic::Ordering::Acquire);
         let data: CosmeticsLiveData = self.db.with_snapshot(|s| {
             s.quasar_state_blobs
                 .get(BLOB_KEY)
@@ -221,12 +274,9 @@ impl CosmeticsLiveState {
                 .unwrap_or_default()
         });
         *self.data.write().unwrap_or_else(|e| e.into_inner()) = data;
-        self.last_logo_gen.store(
-            self.repo_runtime
-                .revoked_logo_gen
-                .load(std::sync::atomic::Ordering::Acquire),
-            std::sync::atomic::Ordering::Release,
-        );
+        self.record_logo_gen(&self.repo_runtime, cur_gen);
+        self.last_logo_gen
+            .store(cur_gen, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -499,7 +549,7 @@ fn prune_revoked_logo_entitlement_slots(
             list.iter().filter_map(|w| w.upgrade()).collect()
         };
         for st in live_states {
-            st.reload_ship_logos_from_db();
+            st.reload_ship_logos_from_repo(db);
         }
     }
     cleared_slots
@@ -646,8 +696,11 @@ pub fn strip_ship_cosmetics_for_ships(db: &WorldRepository, ship_ids: &[i64]) {
     if u64_ids.is_empty() {
         return;
     }
+    let runtime = live_cosmetics_runtime(db);
+    runtime
+        .revoked_logo_gen
+        .fetch_add(1, std::sync::atomic::Ordering::Release);
     let live_states: Vec<Arc<CosmeticsLiveState>> = {
-        let runtime = live_cosmetics_runtime(db);
         let mut list = runtime
             .live_states
             .lock()
@@ -656,10 +709,7 @@ pub fn strip_ship_cosmetics_for_ships(db: &WorldRepository, ship_ids: &[i64]) {
         list.iter().filter_map(|w| w.upgrade()).collect()
     };
     for st in live_states {
-        let mut data = st.data.write().unwrap_or_else(|e| e.into_inner());
-        for &u in &u64_ids {
-            data.ship_logos.remove(&u);
-        }
+        st.reload_ship_logos_from_repo(db);
     }
     super::quasar_cosmetics_skinr::strip_applied_thirdparty_skins_in_memory(db, &u64_ids);
 }
@@ -906,6 +956,10 @@ pub fn register(
     state: Arc<CosmeticsLiveState>,
     skinr_state: Arc<super::quasar_cosmetics_skinr::SkinrCosmeticsState>,
 ) {
+    let st_attach = Arc::clone(&state);
+    router.register_db_attach_hook(Arc::new(move |db| {
+        register_live_cosmetics_state_for_db(db, &st_attach);
+    }));
     let reg = |name: &'static str, f: fn(&CosmeticsLiveState, &AuthoritativeContext, &DynamicQuasarMessage) -> HandlerResult| {
         let st_base = Arc::clone(&state);
         router.register_db_handler(
@@ -1052,6 +1106,7 @@ fn logo_clear(st: &CosmeticsLiveState, ctx: &AuthoritativeContext, msg: &Dynamic
 
 fn ship_get(st: &CosmeticsLiveState, ctx: &AuthoritativeContext, msg: &DynamicQuasarMessage) -> HandlerResult {
     require_char(ctx)?;
+    st.sync_ship_logos_if_revoked();
     let ship = seq_of(msg, 1).ok_or_else(|| (STATUS_BAD_REQUEST, "Missing ship identifier".to_string()))?;
     let state = st
         .db
@@ -1064,6 +1119,7 @@ fn ship_get(st: &CosmeticsLiveState, ctx: &AuthoritativeContext, msg: &DynamicQu
 
 fn ship_get_all_in_bubble(st: &CosmeticsLiveState, ctx: &AuthoritativeContext, _msg: &DynamicQuasarMessage) -> HandlerResult {
     let cid = require_char(ctx)?;
+    st.sync_ship_logos_if_revoked();
     let states = st.db.with_snapshot(|s| {
         // Docked pilots have no bubble; in-space pilots see every ship in their system.
         let ch = s.characters.get(&(cid as i64)).filter(|c| c.station_id.is_none() && c.structure_id.is_none());

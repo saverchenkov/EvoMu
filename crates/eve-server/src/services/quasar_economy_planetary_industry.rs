@@ -1377,7 +1377,6 @@ pub fn register_economy_planetary_industry_handlers(
 
     // 23. eve.isk.wallet.api.TransferByOwnerRequest (admin-only authoritative transfer)
     let isk_notices = Arc::clone(&router.pending_notices);
-    let isk_macho_sink = Arc::clone(&router.macho_notify_sink);
     router.register_db_handler(
         "eve.isk.wallet.api.TransferByOwnerRequest",
         Arc::new(move |ctx, db, _any, dyn_msg| {
@@ -1524,7 +1523,6 @@ pub fn register_economy_planetary_industry_handlers(
                     "failed to encode GrantCommanded notice"
                 ),
             }
-            let _ = &isk_macho_sink;
             pb::message("eve.isk.wallet.api.TransferByOwnerResponse")
                 .to_any()
                 .map_err(|e| (STATUS_INTERNAL_ERROR, e.to_string()))

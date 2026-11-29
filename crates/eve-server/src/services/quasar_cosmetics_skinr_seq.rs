@@ -1271,6 +1271,10 @@ fn handle_job_complete_early(
 
 pub fn register(router: &PublicGatewayRouter, state: Arc<SkinrCosmeticsState>) {
     register_live_skinr_state(&state);
+    let st_attach = Arc::clone(&state);
+    router.register_db_attach_hook(Arc::new(move |db| {
+        super::quasar_cosmetics_skinr::register_live_skinr_state_for_db(db, &st_attach);
+    }));
     macro_rules! reg {
         ($name:expr, $closure:expr) => {{
             let s_base = Arc::clone(&state);

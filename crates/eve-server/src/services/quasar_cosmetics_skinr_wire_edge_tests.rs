@@ -125,7 +125,7 @@ fn wire_primitives_tier_tables_and_component_validation() {
         sde: Arc::clone(&state_arc.sde),
         catalog: std::sync::Arc::new(catalog),
         data: std::sync::Arc::new(std::sync::RwLock::new(SkinrCosmeticsData::default())),
-        last_redeemed_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        repo_sync: Default::default(),
     };
     assert_eq!(validate_component_in_sde(&state, 999, false).unwrap_err().0, STATUS_BAD_REQUEST);
     assert_eq!(validate_component_in_sde(&state, 501, true).unwrap_err().0, STATUS_BAD_REQUEST);

@@ -47,6 +47,7 @@ pub struct CosmeticsMarketState {
     db: Arc<WorldRepository>,
     pub data: Arc<RwLock<CosmeticsMarketData>>,
     pub skinr: Arc<SkinrCosmeticsState>,
+    last_purge_gens: Arc<std::sync::Mutex<Vec<(std::sync::Weak<CosmeticsMarketRepoRuntime>, u64)>>>,
 }
 
 const MARKET_COSMETICS_SLOT_KEY: &str = "quasar_cosmetics_market_runtime";
@@ -54,6 +55,7 @@ const MARKET_COSMETICS_SLOT_KEY: &str = "quasar_cosmetics_market_runtime";
 #[derive(Default)]
 struct CosmeticsMarketRepoRuntime {
     live_states: std::sync::Mutex<Vec<std::sync::Weak<CosmeticsMarketState>>>,
+    purge_gen: std::sync::atomic::AtomicU64,
 }
 
 fn market_runtime(db: &WorldRepository) -> Arc<CosmeticsMarketRepoRuntime> {
@@ -63,9 +65,9 @@ fn market_runtime(db: &WorldRepository) -> Arc<CosmeticsMarketRepoRuntime> {
     )
 }
 
-fn register_live_market_state(state: &Arc<CosmeticsMarketState>) {
+fn register_live_market_state_for_db(db: &WorldRepository, state: &Arc<CosmeticsMarketState>) {
     let weak = Arc::downgrade(state);
-    let runtime = market_runtime(&state.db);
+    let runtime = market_runtime(db);
     let mut entry = runtime
         .live_states
         .lock()
@@ -74,6 +76,10 @@ fn register_live_market_state(state: &Arc<CosmeticsMarketState>) {
     if !entry.iter().any(|w| std::sync::Weak::ptr_eq(w, &weak)) {
         entry.push(weak);
     }
+}
+
+fn register_live_market_state(state: &Arc<CosmeticsMarketState>) {
+    register_live_market_state_for_db(&state.db, state);
 }
 
 pub(crate) fn purge_revoked_skin_listings(db: &WorldRepository, seller_id: u32, skin_hex: &str) {
@@ -93,8 +99,11 @@ pub(crate) fn purge_revoked_skin_listings(db: &WorldRepository, seller_id: u32, 
             }
         }
     });
+    let runtime = market_runtime(db);
+    runtime
+        .purge_gen
+        .fetch_add(1, std::sync::atomic::Ordering::Release);
     let live_states: Vec<Arc<CosmeticsMarketState>> = {
-        let runtime = market_runtime(db);
         let mut list = runtime
             .live_states
             .lock()
@@ -119,7 +128,29 @@ impl CosmeticsMarketState {
             db: Arc::clone(&db),
             data: Arc::clone(&self.data),
             skinr: Arc::new(self.skinr.with_db(db)),
+            last_purge_gens: Arc::clone(&self.last_purge_gens),
         }
+    }
+
+    fn record_purge_gen(&self, rt: &Arc<CosmeticsMarketRepoRuntime>, gen: u64) {
+        let mut gens = self.last_purge_gens.lock().unwrap_or_else(|e| e.into_inner());
+        gens.retain(|(w, _)| w.strong_count() > 0);
+        if let Some((_, existing)) = gens
+            .iter_mut()
+            .find(|(w, _)| w.upgrade().is_some_and(|r| Arc::ptr_eq(&r, rt)))
+        {
+            *existing = gen;
+        } else {
+            gens.push((Arc::downgrade(rt), gen));
+        }
+    }
+
+    fn recorded_purge_gen(&self, rt: &Arc<CosmeticsMarketRepoRuntime>) -> u64 {
+        let mut gens = self.last_purge_gens.lock().unwrap_or_else(|e| e.into_inner());
+        gens.retain(|(w, _)| w.strong_count() > 0);
+        gens.iter()
+            .find_map(|(w, g)| w.upgrade().filter(|r| Arc::ptr_eq(r, rt)).map(|_| *g))
+            .unwrap_or(0)
     }
 
     pub fn load_with_sink(
@@ -127,18 +158,48 @@ impl CosmeticsMarketState {
         _sde: Arc<SdeRegistry>,
         skinr: Arc<SkinrCosmeticsState>,
     ) -> Arc<Self> {
+        let rt = market_runtime(&db);
+        let cur_gen = rt.purge_gen.load(std::sync::atomic::Ordering::Acquire);
         let data: CosmeticsMarketData = db.with_snapshot(|s| {
             s.quasar_state_blobs.get(BLOB_KEY).and_then(|j| serde_json::from_str(j).ok()).unwrap_or_default()
         });
-        let state = Arc::new(Self { db, data: Arc::new(RwLock::new(data)), skinr });
+        let state = Arc::new(Self {
+            db,
+            data: Arc::new(RwLock::new(data)),
+            skinr,
+            last_purge_gens: Arc::new(std::sync::Mutex::new(vec![(
+                Arc::downgrade(&rt),
+                cur_gen,
+            )])),
+        });
         register_live_market_state(&state);
         state
+    }
+
+    fn sync_purged_listings_if_needed(&self) {
+        let rt = market_runtime(&self.db);
+        let cur_gen = rt.purge_gen.load(std::sync::atomic::Ordering::Acquire);
+        let recorded = self.recorded_purge_gen(&rt);
+        if recorded == cur_gen {
+            return;
+        }
+        let saved: Option<CosmeticsMarketData> = self.db.with_snapshot(|s| {
+            s.quasar_state_blobs
+                .get(BLOB_KEY)
+                .and_then(|j| serde_json::from_str(j).ok())
+        });
+        self.data
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .skin_listings = saved.map(|d| d.skin_listings).unwrap_or_default();
+        self.record_purge_gen(&rt, cur_gen);
     }
 
     fn save(&self) {
         if self.db.is_write_locked_by_current_thread() {
             return;
         }
+        self.sync_purged_listings_if_needed();
         let json = serde_json::to_string(&*self.data.read().unwrap_or_else(|e| e.into_inner()));
         if let Ok(json) = json {
             self.db.with_mut_snapshot(|s| {
@@ -148,6 +209,8 @@ impl CosmeticsMarketState {
     }
 
     pub fn rehydrate_from_db(&self) {
+        let rt = market_runtime(&self.db);
+        let cur_gen = rt.purge_gen.load(std::sync::atomic::Ordering::Acquire);
         let data: CosmeticsMarketData = self.db.with_snapshot(|s| {
             s.quasar_state_blobs
                 .get(BLOB_KEY)
@@ -155,6 +218,7 @@ impl CosmeticsMarketState {
                 .unwrap_or_default()
         });
         *self.data.write().unwrap_or_else(|e| e.into_inner()) = data;
+        self.record_purge_gen(&rt, cur_gen);
     }
 
     fn sync_from_blob(&self) {
@@ -627,6 +691,7 @@ fn component_get_all(
 ) -> HandlerResult {
     let _cid = require_char(ctx)?;
     st.sync_from_blob();
+    st.sync_purged_listings_if_needed();
     let now = ctx.now_unix();
     let listings: Vec<ComponentListingRecord> = st
         .data
@@ -652,6 +717,7 @@ fn component_initiate_purchase(
 ) -> HandlerResult {
     let cid = require_char(ctx)?;
     st.sync_from_blob();
+    st.sync_purged_listings_if_needed();
     let uuid = uuid_of(msg, 1)
         .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing component listing UUID".to_string()))?;
     let quantity_u64 = msg.get(2).and_then(as_u64).unwrap_or(0);
@@ -823,6 +889,7 @@ fn skin_visible_to(
 
 /// Sweeps expired Paragon Hub SKIN listings and restores escrowed licenses back to sellers' unactivated counts.
 fn sweep_expired_skin_listings(st: &CosmeticsMarketState, now: u64) -> Vec<String> {
+    st.sync_purged_listings_if_needed();
     let expired: Vec<(String, SkinListingRecord)> = {
         let mut data = st.data.write().unwrap_or_else(|e| e.into_inner());
         let keys: Vec<String> = data
@@ -990,6 +1057,7 @@ fn skin_initiate_create(
     queued_notices: &RwLock<Vec<(NoticeScope, GoogleAny, u64)>>,
 ) -> HandlerResult {
     let cid = require_char(ctx)?;
+    st.sync_purged_listings_if_needed();
     let price_isk = sub(msg, 1).and_then(|m| m.get(1)).and_then(as_u64).filter(|v| *v > 0);
     let price_plex_cents = sub(msg, 2).and_then(|m| m.get(1)).and_then(as_u64).filter(|v| *v > 0);
     if price_isk.is_none() && price_plex_cents.is_none() {
@@ -1513,6 +1581,7 @@ fn skin_admin_set_expiration_with_resp(
         .and_then(as_u64)
         .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing expiration timestamp".to_string()))?;
     st.sync_from_blob();
+    st.sync_purged_listings_if_needed();
     {
         let mut data = st.data.write().unwrap_or_else(|e| e.into_inner());
         let Some(rec) = data.skin_listings.get_mut(&hex(&uuid)) else {
@@ -1547,6 +1616,10 @@ pub fn register(
 
 /// Registers the state-backed Paragon Hub Cosmetic Market handlers using an existing `CosmeticsMarketState`.
 pub fn register_with_state(router: &PublicGatewayRouter, state: Arc<CosmeticsMarketState>) {
+    let st_attach = Arc::clone(&state);
+    router.register_db_attach_hook(Arc::new(move |db| {
+        register_live_market_state_for_db(db, &st_attach);
+    }));
     let handlers: &[(&'static str, fn(&CosmeticsMarketState, &AuthoritativeContext, &DynamicQuasarMessage) -> HandlerResult)] = &[
         ("eve_public.cosmetic.market.api.GetBrokerFeesRequest", market_get_broker_fees),
         ("eve_public.cosmetic.market.api.GetTaxRateRequest", market_get_tax_rate),

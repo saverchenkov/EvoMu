@@ -966,7 +966,7 @@ fn initiate_rejects_invalid_and_disallowed_pattern_nested_coatings() {
         sde: shared_sde(),
         catalog: Arc::new(catalog),
         data: std::sync::Arc::new(std::sync::RwLock::new(data)),
-        last_redeemed_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        repo_sync: Default::default(),
     });
     crate::services::quasar_cosmetics_skinr::register(&router, Arc::clone(&skinr));
     register(&router, Arc::clone(&skinr));
