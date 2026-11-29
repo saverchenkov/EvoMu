@@ -5203,7 +5203,7 @@ async fn track_2c2_can_hacked_ore_depleted_and_cargo_delivered_target_tag_builde
               "tag": "relic_vault",
               "count": {{"min": 1, "max": 1}},
               "resolution": {{"status": "resolved_exact", "type_ids": [23]}},
-              "trigger": {{ "kind": "can_hacked", "target_tag": "relic_vault" }}
+              "trigger": {{ "kind": "can_hacked", "target_tag": "relic_vault", "action": {{"kind": "trigger_message", "message_type": 1, "message_id": 701}} }}
             }},
             {{
               "raw_class": "Hackable",
@@ -5212,6 +5212,7 @@ async fn track_2c2_can_hacked_ore_depleted_and_cargo_delivered_target_tag_builde
               "resolution": {{"status": "resolved_exact", "type_ids": [23]}},
               "trigger": {{
                 "kind": "compound_and",
+                "action": {{"kind": "trigger_message", "message_type": 1, "message_id": 702}},
                 "clauses": [
                   {{ "kind": "can_hacked" }},
                   {{ "kind": "cargo_delivered", "item_type_id": 34, "required_quantity": 4 }}
@@ -5225,7 +5226,7 @@ async fn track_2c2_can_hacked_ore_depleted_and_cargo_delivered_target_tag_builde
               "ore_initial_quantity": 2500,
               "count": {{"min": 1, "max": 1}},
               "resolution": {{"status": "resolved_exact", "type_ids": [16262]}},
-              "trigger": {{ "kind": "ore_depleted", "target_tag": "ice_patch", "ore_type_id": 16262, "required_units": 1200 }}
+              "trigger": {{ "kind": "ore_depleted", "target_tag": "ice_patch", "ore_type_id": 16262, "required_units": 1200, "action": {{"kind": "trigger_message", "message_type": 1, "message_id": 703}} }}
             }},
             {{
               "raw_class": "Asteroid",
@@ -5233,7 +5234,7 @@ async fn track_2c2_can_hacked_ore_depleted_and_cargo_delivered_target_tag_builde
               "quantity": 1800,
               "count": {{"min": 2, "max": 2}},
               "resolution": {{"status": "resolved_exact", "type_ids": [1230]}},
-              "trigger": {{ "kind": "ore_depleted" }}
+              "trigger": {{ "kind": "ore_depleted", "action": {{"kind": "trigger_message", "message_type": 1, "message_id": 704}} }}
             }}
           ]
         }},

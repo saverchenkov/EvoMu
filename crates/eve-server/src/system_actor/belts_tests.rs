@@ -1501,8 +1501,9 @@ pub(in crate::system_actor) fn handle_mine_asteroid(
 fn non_belt_dungeon_ore_and_ice_asteroids_never_respawn_on_timer_or_downtime() {
     let sde = make_test_belt_sde();
     let sde_opt = Some(sde);
-    let clock = Arc::new(ServerClock::new_anchored_at(1_800_000_000));
-    let db = Arc::new(eve_db::WorldRepository::new_empty_with_clock(clock.clone()));
+    let clock = Arc::new(eve_db::clock::VirtualServerClock::with_fixed_base(1_800_000_000));
+    let db = Arc::new(eve_db::WorldRepository::new_empty());
+    db.set_clock(clock.clone());
     let db_opt = Some(db);
     let rng = crate::rng::MechanicRng::seeded(19);
     let interval_atomic = AtomicU64::new(3_600);

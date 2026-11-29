@@ -76,7 +76,6 @@ pub(crate) enum DungeonEvent<'a> {
         object_index: usize,
         object_tag: Option<&'a str>,
         ore_type_id: TypeId,
-        removed_units: u64,
         cumulative_mined: u64,
         depleted: bool,
     },
@@ -667,7 +666,6 @@ fn eval_leaf_outcome(
                 object_index: ev_oi,
                 object_tag: ev_tag,
                 ore_type_id: ev_tid,
-                removed_units: _,
                 cumulative_mined,
                 depleted: ev_depleted,
             } = event
@@ -1540,7 +1538,6 @@ fn prepare_on_dungeon_room_entered_in_snap(
                     object_index: obj_idx,
                     object_tag: tag_opt.as_deref(),
                     ore_type_id,
-                    removed_units: cumulative_mined,
                     cumulative_mined,
                     depleted,
                 };

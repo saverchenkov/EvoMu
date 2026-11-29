@@ -677,7 +677,7 @@ pub fn find_hackable_dungeon_object(
 /// post-transaction ballpark/notification effects to flush after releasing the DB lock.
 /// Returns `Ok(None)` when the instance is finished (`I2`), room is not entered (`I1`), or the can
 /// was already hacked (`I3`).
-pub fn on_dungeon_can_hacked_in_snap(
+pub(crate) fn on_dungeon_can_hacked_in_snap(
     snap: &mut WorldStateSnapshot,
     sde: &eve_sde::SdeRegistry,
     char_id: i64,
@@ -717,15 +717,15 @@ pub fn on_dungeon_can_hacked_in_snap(
         return Ok(None);
     };
 
-    let Some(mut inst) = snap.dungeon_runtime.instances.remove(&inst_id) else {
-        return Ok(None);
-    };
     crate::services::inventory_fitting::fitting_scanners_superweapons::unlock_hacking_container_state_in_snap(
         snap,
         char_id,
         container_id,
         now_unix,
     )?;
+    let Some(mut inst) = snap.dungeon_runtime.instances.remove(&inst_id) else {
+        return Ok(None);
+    };
     if let Some(obj) = inst.rooms.get_mut(r_idx).and_then(|r| r.objects.get_mut(o_idx)) {
         obj.hacked = true;
     }
@@ -756,7 +756,7 @@ pub fn on_dungeon_can_hacked_in_snap(
     Ok(Some(effects))
 }
 
-pub async fn flush_dungeon_trigger_effects(
+pub(crate) async fn flush_dungeon_trigger_effects(
     ctx: &ServerContext,
     sys_id: SolarSystemId,
     effects: TriggerTxEffects,
@@ -881,7 +881,6 @@ pub async fn on_dungeon_asteroid_mined(
                         object_index: o_idx,
                         object_tag: obj_tag.as_deref(),
                         ore_type_id: eff_tid,
-                        removed_units: mined_units,
                         cumulative_mined: cumulative,
                         depleted: eff_depleted,
                     };

@@ -4640,16 +4640,14 @@ async fn track_2c2_can_hacked_lifecycle_locks_concurrency_failure_and_invariants
     // Locked container rejects GetContainerContents, GetInventoryFromId, and LootAll.
     assert_eq!(ctx.get_container_contents(&sess_a, None, char_a, can0).await.unwrap_err().code, "ContainerLocked");
     let sys_bound = bound_invbroker(char_a, i64::from(sys_id));
-    assert!(crate::services::inventory_fitting::handle(
+    assert!(crate::services::inventory_bound::handle(
         &ctx,
-        &mut sess_a,
+        &sess_a,
         Some(&sys_bound),
         "invbroker",
         "GetInventoryFromId",
         &[PyRep::Integer(can0), PyRep::Integer(0)],
-        &HashMap::new(),
     )
-    .await
     .unwrap()
     .is_err());
     assert_eq!(
@@ -4708,7 +4706,7 @@ async fn track_2c2_can_hacked_lifecycle_locks_concurrency_failure_and_invariants
         g.virus_coherence = 5;
         g.tiles[adj].kind = HackingNodeKind::Antivirus;
         g.tiles[adj].strength = 20;
-        g.tiles[adj].coherence = 30;
+        g.tiles[adj].coherence = 200;
         g.tiles[adj].revealed = false;
         adj as i64
     });
@@ -4781,16 +4779,14 @@ async fn track_2c2_can_hacked_lifecycle_locks_concurrency_failure_and_invariants
 
     // Unlocked can now permits GetContainerContents, GetInventoryFromId, and LootAll.
     assert!(ctx.get_container_contents(&sess_a, None, char_a, can0).await.is_ok());
-    assert!(crate::services::inventory_fitting::handle(
+    assert!(crate::services::inventory_bound::handle(
         &ctx,
-        &mut sess_a,
+        &sess_a,
         Some(&sys_bound),
         "invbroker",
         "GetInventoryFromId",
         &[PyRep::Integer(can0), PyRep::Integer(0)],
-        &HashMap::new(),
     )
-    .await
     .unwrap()
     .is_ok());
     crate::services::combat_crimewatch::combat_wrecks_killmails::handle_wrecks_killmails(
@@ -4861,9 +4857,9 @@ async fn track_2c2_ore_depleted_all_mining_paths_invariants_and_restart_remateri
     use crate::services::pve_dungeon_runtime::despawn_completed_dungeon;
     use crate::services::space_entity_mining;
     use crate::sp6_lifecycle::drone_return::step_repeating_drone_mining;
-    use crate::system_actor::{DroneMiningState, DroneSpaceState, TargetLock};
+    use crate::system_actor::{DroneMiningState, DroneSpaceState};
     use eve_db::ServerClock;
-    use eve_destiny::CombatState;
+    use eve_destiny::{CombatState, TargetLock};
     use eve_sde::{attr_ids as attr, DogmaEffectType};
 
     let mut sde = build_hooks_test_sde();
@@ -4922,10 +4918,10 @@ async fn track_2c2_ore_depleted_all_mining_paths_invariants_and_restart_remateri
                     (attr::CAPACITOR_NEED, 10.0),
                     (attr::MAX_RANGE, 10_000.0),
                     (attr::DURATION, 10_000.0),
-                    (attr::MINING_AMOUNT, 3.0),
+                    (77, 3.0),
                     (attr::REQUIRED_SKILL_1, 3386.0),
-                    (attr::WASTE_PROBABILITY, 100.0),
-                    (attr::WASTED_VOLUME_MULT, 1.0),
+                    (3154, 100.0),
+                    (3153, 1.0),
                 ],
             ),
         );
@@ -4941,7 +4937,7 @@ async fn track_2c2_ore_depleted_all_mining_paths_invariants_and_restart_remateri
                 None,
                 &[
                     (attr::CAPACITY, 500.0),
-                    (attr::GENERAL_MINING_HOLD, 5_000.0),
+                    (1556, 5_000.0),
                     (12, 3.0),
                     (13, 3.0),
                     (14, 3.0),
@@ -4957,13 +4953,14 @@ async fn track_2c2_ore_depleted_all_mining_paths_invariants_and_restart_remateri
 
     let (sys_id, char_id) = (30_000_142u32, 95_300_001i64);
     let r_pos = [75_000.0, 0.0, 0.0];
-    let (ctx, clock, mut sess, ship_id) =
+    let (ctx, clock, sess, ship_id) =
         make_space_pilot_ctx(sde, sys_id, char_id, "ore_pilot", 32_880, DVec3::new(r_pos[0] + 100.0, 0.0, 0.0)).await;
     let mod_id = 95_300_101i64;
     insert_ship_item(&ctx, char_id, ship_id, mod_id, 483, InventoryFlag::HiSlot0, 1, true);
     ctx.db.with_mut_snapshot(|s| {
         s.module_online_states.insert(mod_id, true);
     });
+    ctx.invalidate_and_push_fit(ship_id);
     let sys_h = ctx.systems.get_handle(sys_id).unwrap();
     sys_h
         .set_combat_state(
@@ -5046,7 +5043,7 @@ async fn track_2c2_ore_depleted_all_mining_paths_invariants_and_restart_remateri
         let r = &s.instances[&inst1].rooms[0];
         assert_eq!(r.objects[0].ore_mined_total, 60);
         assert!(!r.gate_locked);
-        assert!(r.triggers[0].fired);
+        assert!(!r.triggers[0].fired, "repeatable triggers stay !fired and rely on __latch");
         assert!(r.armed_timers.keys().any(|k| k.starts_with("__latch:0:0:root:ore:obj:")));
     });
     // Reset gate_locked manually just to prove the second cycle to depletion does NOT bounce-fire repeatable I3!

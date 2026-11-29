@@ -1483,10 +1483,7 @@ fn all_17_service_domains_survive_tx_commit_restart_and_scalar_reset() {
                                 required_units: Some(3_000),
                                 require_full_depletion: false,
                             },
-                            action: crate::service_domains::DungeonTriggerAction::SpawnWave {
-                                room_index: 0,
-                                group_id: 2,
-                            },
+                            action: crate::service_domains::DungeonTriggerAction::SpawnNpcGroup(2),
                             ..Default::default()
                         },
                     ],

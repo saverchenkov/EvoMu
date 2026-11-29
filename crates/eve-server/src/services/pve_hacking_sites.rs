@@ -191,7 +191,7 @@ pub(crate) fn is_valid_hackable_target_readonly(
     let in_exploration_site = read_pve_exploration_reg(ctx, |reg| {
         reg.hacking_games
             .get(&(char_id, container_id))
-            .is_some_and(|g| g.solar_system_id == sys_id)
+            .is_some_and(|g| g.solar_system_id == sys_id && g.status == "InProgress")
             || reg.sites_by_system.get(&sys_id).is_some_and(|sites| {
                 sites
                     .iter()
