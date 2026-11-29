@@ -1077,8 +1077,9 @@ fn with_db_routes_per_request_db_across_handlers_progression_cosmetics_and_sinks
 fn with_db_preserves_cosmetics_revocations_strips_redemptions_settlements_and_purges_across_dbs() {
     use crate::services::quasar_cosmetics_live::{
         enabled_cosmetics_dict_from_snapshot, prune_revoked_logo_entitlement_with_db,
-        strip_ship_cosmetics_for_ships, CosmeticsLiveData, BLOB_KEY as LIVE_BLOB_KEY,
+        strip_ship_cosmetics_for_ships, CosmeticsLiveData,
     };
+    const LIVE_BLOB_KEY: &str = "quasar_cosmetics_live";
     use crate::services::quasar_cosmetics_market::BLOB_KEY as MARKET_BLOB_KEY;
     use crate::services::quasar_cosmetics_market_types::CosmeticsMarketData;
     use crate::services::quasar_cosmetics_skinr::{
@@ -1115,13 +1116,13 @@ fn with_db_preserves_cosmetics_revocations_strips_redemptions_settlements_and_pu
         ch.name = "CosmeticsAltPilot".into();
         ch.alliance_id = Some(99_000_001);
         ch.active_ship_id = ship_alt;
-        ch.balance = 50_000_000.0;
-        snap.adjust_unified_plex(cid_alt, 50_000);
+        ch.balance = eve_db::IskCents::from_isk(50_000_000);
         ship.item_id = ship_alt;
         ship.owner_id = cid_alt;
         ship.type_id = 587;
         snap.characters.insert(cid_alt, ch);
         snap.items.insert(ship_alt, ship);
+        snap.adjust_unified_plex(cid_alt, 50_000);
         for sk in [81_368u32, 82_478, 82_479, 82_480, 82_481, 82_482, 82_483] {
             snap.skills.entry(cid_alt).or_default().insert(
                 sk,
