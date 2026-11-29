@@ -869,8 +869,10 @@ pub async fn on_dungeon_asteroid_mined(
                     };
                     let tid = if ore_type_id > 0 {
                         ore_type_id
-                    } else {
+                    } else if obj.type_id > 0 {
                         obj.type_id
+                    } else {
+                        1230
                     };
                     (obj.tag.clone(), tid, obj.ore_mined_total, eff_dep, rem)
                 };

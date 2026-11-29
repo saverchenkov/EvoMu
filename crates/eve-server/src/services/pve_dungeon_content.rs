@@ -1305,6 +1305,12 @@ pub(super) fn trigger_target_object_hint(
         let eff_tid = tr
             .target_type_id
             .or(tr.ore_type_id)
+            .or_else(|| {
+                leaf_hint
+                    .requires_asteroid
+                    .then_some(tr.item_type_id)
+                    .flatten()
+            })
             .filter(|&tid| tid > 0);
         let tid_matches = eff_tid.is_some_and(|tid| spawn_type_ids.contains(&tid));
         let is_unbound = trimmed_opt_str(tr.target_tag.as_deref()).is_none()
@@ -1529,7 +1535,20 @@ pub(super) fn has_omitted_object_trigger(tr: &WikiTrigger) -> bool {
         .to_ascii_lowercase();
     let has_tag = trimmed_opt_str(tr.target_tag.as_deref()).is_some()
         || trimmed_opt_str(tr.trigger_ship_tag.as_deref()).is_some();
-    let has_tid = tr.target_type_id.or(tr.ore_type_id).is_some_and(|id| id > 0);
+    let is_ore_depleted = matches!(
+        kind_lc.as_str(),
+        "ore_depleted"
+            | "on_ore_depleted"
+            | "onoredepleted"
+            | "mine_ore"
+            | "asteroid_depleted"
+            | "mining_complete"
+    );
+    let has_tid = tr
+        .target_type_id
+        .or(tr.ore_type_id)
+        .or_else(|| is_ore_depleted.then_some(tr.item_type_id).flatten())
+        .is_some_and(|id| id > 0);
     (tr.target_object_index.is_none()
         && (matches!(
             kind_lc.as_str(),

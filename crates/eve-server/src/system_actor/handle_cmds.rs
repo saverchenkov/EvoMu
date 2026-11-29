@@ -271,7 +271,11 @@ pub(in crate::system_actor) fn remove_ball_sync_in_ctx(
     ctx.actor_st.base_scramble_strengths.remove(&ball_id);
     ctx.actor_st.base_core_strengths.remove(&ball_id);
     ctx.actor_st.protection_registry.remove(&ball_id);
-    ctx.actor_st.asteroids.remove(&ball_id);
+    if !ctx.actor_st.asteroid_templates.contains_key(&ball_id)
+        && ctx.actor_st.asteroids.get(&ball_id).is_some_and(|a| a.belt_id <= 0)
+    {
+        ctx.actor_st.asteroids.remove(&ball_id);
+    }
     crate::services::tactical_module_mechanics::on_probe_ball_removed_in_actor(
         ctx.ballpark,
         &mut ctx.actor_st.tactical,

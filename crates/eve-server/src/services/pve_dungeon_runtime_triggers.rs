@@ -1719,7 +1719,13 @@ pub(crate) async fn on_dungeon_item_looted_impl(
                 && !inst.despawned
                 && inst.loot_grace_until_unix.or(inst.despawn_after_unix).is_some()
                 && inst.rooms.iter().any(|r| {
-                    r.objects.iter().any(|o| o.is_container && o.spawned && !o.destroyed && o.ball_id == container_ball_id)
+                    r.objects.iter().any(|o| {
+                        (o.is_container || o.is_hackable)
+                            && (!o.is_hackable || o.hacked)
+                            && o.spawned
+                            && !o.destroyed
+                            && o.ball_id == container_ball_id
+                    })
                 })
                 && !has_unlooted_containers_in_snap(snap, inst)
             {
