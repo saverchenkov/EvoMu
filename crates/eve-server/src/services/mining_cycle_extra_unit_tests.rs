@@ -409,7 +409,7 @@ async fn activate_and_check_requirements_error_branches_and_capacitor_auto_init(
     assert!(deactivate(&ctx, char_id + 1, Some(ship_id), mod_id).await.unwrap().is_err());
     assert!(deactivate(&ctx, char_id, Some(ship_id), 999_888).await.is_none());
 
-    ctx.mining_cycles.write().unwrap().get_mut(&mod_id).unwrap().cycle_start_ms = 0;
+    assert!(sys.set_mining_cycle_start_ms_for_test(mod_id, 0));
     let outcomes = process_mining_cycles(&ctx).await;
     assert_eq!(outcomes.len(), 1);
     assert!(outcomes[0].crit && outcomes[0].bonus_crit_units > 0 && outcomes[0].residue_units > 0);
@@ -483,7 +483,7 @@ async fn crystal_matching_shattering_hold_selection_and_reprocessing_standings()
     ctx.store_ship_fitting(ship_id, fit);
 
     activate(&ctx, char_id, ship_id, sys_id, mod_id, ast_id).await.expect("auto-init combat state ok");
-    ctx.mining_cycles.write().unwrap().get_mut(&mod_id).unwrap().cycle_start_ms = 0;
+    assert!(sys.set_mining_cycle_start_ms_for_test(mod_id, 0));
     let outcomes = process_mining_cycles(&ctx).await;
     assert_eq!(outcomes.len(), 1);
     assert_eq!(outcomes[0].destination_flag, InventoryFlag::Cargo);

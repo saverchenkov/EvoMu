@@ -1629,6 +1629,7 @@ fn finish_ball_damage_command(
             ball_id,
         );
         exec_ctx.actor_st.external_active_modules.retain(|&(sid, _)| sid != ball_id);
+        exec_ctx.actor_st.mining_cycles.retain(|_, c| c.ship_id != ball_id);
         exec_ctx.actor_st.protection_registry.remove(&ball_id);
         super::drones::clear_drone_runtime_in_state(exec_ctx.actor_st, ball_id);
         super::weapon_effects::clear_removed_ball_weapon_effects_in_state(exec_ctx.actor_st, ball_id);
@@ -2307,6 +2308,10 @@ pub(in crate::system_actor) fn execute_pending_step_in_actor(
                 .actor_st
                 .external_active_modules
                 .retain(|(sid, _)| !dead_ids.contains(sid));
+            exec_ctx
+                .actor_st
+                .mining_cycles
+                .retain(|_, c| !dead_ids.contains(&c.ship_id));
             for &did in &dead_ids {
                 crate::services::tactical_module_mechanics::on_probe_ball_removed_in_actor(
                     exec_ctx.ballpark,

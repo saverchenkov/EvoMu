@@ -1544,7 +1544,7 @@ async fn take_module_offline_and_deactivate_online_stop_mining_and_entosis_exter
         assert!(!sys.active_module_ships.read().unwrap().contains(&ship_id));
         assert!(!sys.view().has_active_module(ship_id));
         assert!(!has_active_entosis_link(&ctx, ship_id));
-        assert!(!ctx.mining_cycles.read().unwrap().contains_key(&mod_id));
+        assert!(ctx.systems.get_mining_cycle(mod_id).is_none());
     };
 
     // A. Entosis Link -> TakeModuleOffline

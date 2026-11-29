@@ -457,6 +457,8 @@ fn apply_npc_ai_step_effects_in_actor(
             &mut ctx.actor_st.tactical,
             dead_id,
         );
+        ctx.actor_st.external_active_modules.retain(|&(sid, _)| sid != dead_id);
+        ctx.actor_st.mining_cycles.retain(|_, c| c.ship_id != dead_id);
         super::drones::clear_drone_runtime_in_state(ctx.actor_st, dead_id);
     }
     let deact_guard = ctx.read_deact_hook();
@@ -618,6 +620,8 @@ fn execute_extended_npc_attack_in_actor(
             &mut ctx.actor_st.tactical,
             dead_id,
         );
+        ctx.actor_st.external_active_modules.retain(|&(sid, _)| sid != dead_id);
+        ctx.actor_st.mining_cycles.retain(|_, c| c.ship_id != dead_id);
         super::drones::clear_drone_runtime_in_state(ctx.actor_st, dead_id);
     }
     super::sync_ball_positions(ctx.ballpark, ctx.ball_positions, ctx.scrambled_balls);
@@ -975,6 +979,9 @@ fn clear_removed_ball_actor_state(
     ctx.actor_st
         .external_active_modules
         .retain(|&(sid, _)| sid != ball_id);
+    ctx.actor_st
+        .mining_cycles
+        .retain(|_, c| c.ship_id != ball_id);
     ctx.actor_st.protection_registry.remove(&ball_id);
     super::drones::clear_removed_ball_drones_in_state(ctx.actor_st, ball_id);
     if let Some(removed_slot) = ctx.removed_checkpoint_ball.as_deref_mut() {

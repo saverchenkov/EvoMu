@@ -1108,6 +1108,7 @@ fn handle_remaining_actor_command(
                                     pending_missile_launches,
                                     warp_state,
                                     external_active_modules,
+                                    mining_cycles,
                                     protection_registry,
                                     active_drone_miners,
                                     drone_next_ready_unix,
@@ -1527,6 +1528,7 @@ fn handle_remaining_actor_command(
                                         );
                                         for &dead_id in &dead_ids {
                                             external_active_modules.retain(|&(sid, _)| sid != dead_id);
+                                            mining_cycles.retain(|_, c| c.ship_id != dead_id);
                                             protection_registry.remove(&dead_id);
                                             active_drone_miners.remove(&dead_id);
                                             drone_next_ready_unix.remove(&dead_id);
@@ -2817,6 +2819,58 @@ impl SystemRegistry {
             }
         }
         None
+    }
+
+    pub fn get_mining_cycle(
+        &self,
+        module_id: i64,
+    ) -> Option<crate::services::mining_cycle::ActiveMiningCycle> {
+        for (_, handle) in self.active_system_handles() {
+            if let Some(cycle) = handle.view().mining_cycles.get(&module_id) {
+                return Some(cycle.clone());
+            }
+        }
+        None
+    }
+
+    pub fn all_mining_cycles(&self) -> Vec<crate::services::mining_cycle::ActiveMiningCycle> {
+        let mut out = Vec::new();
+        for (_, handle) in self.active_system_handles() {
+            out.extend(handle.view().mining_cycles.values().cloned());
+        }
+        out
+    }
+
+    pub fn active_mining_cycles_for_ship(
+        &self,
+        ship_id: i64,
+    ) -> HashMap<i64, crate::services::mining_cycle::ActiveMiningCycle> {
+        if let Some(handle) = self.find_ship_live_handle(ship_id) {
+            return handle
+                .view()
+                .mining_cycles
+                .iter()
+                .filter(|(_, c)| c.ship_id == ship_id)
+                .map(|(&mid, c)| (mid, c.clone()))
+                .collect();
+        }
+        let mut out = HashMap::new();
+        for (_, handle) in self.active_system_handles() {
+            for (&mid, c) in &handle.view().mining_cycles {
+                if c.ship_id == ship_id {
+                    out.insert(mid, c.clone());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn clear_all_mining_cycles_sync(&self) {
+        for (_, handle) in self.active_system_handles() {
+            if !handle.view().mining_cycles.is_empty() {
+                handle.clear_mining_cycles_sync();
+            }
+        }
     }
 
     pub fn set_npc_death_hook(&self, hook: NpcDeathHook) {

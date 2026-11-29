@@ -268,6 +268,7 @@ pub(in crate::system_actor) fn remove_ball_sync_in_ctx(
         &mut post_unlock::PostUnlockOps::default(),
     );
     ctx.actor_st.external_active_modules.retain(|&(sid, _)| sid != ball_id);
+    ctx.actor_st.mining_cycles.retain(|_, c| c.ship_id != ball_id);
     ctx.actor_st.base_scramble_strengths.remove(&ball_id);
     ctx.actor_st.base_core_strengths.remove(&ball_id);
     ctx.actor_st.protection_registry.remove(&ball_id);
@@ -692,7 +693,7 @@ pub(in crate::system_actor) fn step_full_tick_in_ctx(
         pending_cycle_actions, tactical, pending_notifications_opt, notify_tx_opt,
         ball_space_entry_epochs, fit_projections, weapon_cycle_start_modules, module_cooldowns,
         module_reload_sim_remaining, pending_missile_launches, pending_missile_deploy_fx,
-        active_guided_missiles, next_missile_ball_id, warp_state, external_active_modules,
+        active_guided_missiles, next_missile_ball_id, warp_state, external_active_modules, mining_cycles,
         active_drone_miners, drone_next_ready_unix, next_post_unlock_seq, post_unlock_shadows,
         broadcast_seq_gate, ..
     } = &mut *st;
@@ -807,6 +808,7 @@ pub(in crate::system_actor) fn step_full_tick_in_ctx(
     let dead_ids: Vec<BallId> = destroyed.iter().map(|&(bid, _)| bid).collect();
     if !dead_ids.is_empty() {
         external_active_modules.retain(|(sid, _)| !dead_ids.contains(sid));
+        mining_cycles.retain(|_, c| !dead_ids.contains(&c.ship_id));
         for &did in &dead_ids {
             active_drone_miners.remove(&did);
             drone_next_ready_unix.remove(&did);
@@ -1083,6 +1085,41 @@ pub(in crate::system_actor) fn handle_sync_handle_command(
             let mut ctx = BallOpsCtx::from_exec_ctx(exec_ctx);
             try_remove_module_cycle_in_ctx(&mut ctx, ship_id, module_id);
             defer_maybe_barrier_reply(exec_ctx, wait_for_post_unlock, reply, ());
+            None
+        }
+        SystemCommand::TryInsertMiningCycle { cycle, reply } => {
+            let inserted = if exec_ctx.actor_st.mining_cycles.contains_key(&cycle.module_id) {
+                false
+            } else {
+                exec_ctx.actor_st.mining_cycles.insert(cycle.module_id, cycle);
+                true
+            };
+            defer_reply(exec_ctx.deferred_replies, reply, Ok(inserted));
+            None
+        }
+        SystemCommand::UpsertMiningCycle { cycle, only_if_present, reply } => {
+            let updated = if only_if_present {
+                if let Some(slot) = exec_ctx.actor_st.mining_cycles.get_mut(&cycle.module_id) {
+                    *slot = cycle;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                exec_ctx.actor_st.mining_cycles.insert(cycle.module_id, cycle);
+                true
+            };
+            defer_reply(exec_ctx.deferred_replies, reply, Ok(updated));
+            None
+        }
+        SystemCommand::RemoveMiningCycle { module_id, reply } => {
+            let removed = exec_ctx.actor_st.mining_cycles.remove(&module_id);
+            defer_reply(exec_ctx.deferred_replies, reply, removed);
+            None
+        }
+        SystemCommand::ClearMiningCycles { reply } => {
+            exec_ctx.actor_st.mining_cycles.clear();
+            defer_reply(exec_ctx.deferred_replies, reply, ());
             None
         }
         other => Some(other),
@@ -1735,5 +1772,121 @@ impl SystemHandle {
             |ball_id, reply| SystemCommand::RemoveBall { ball_id, reply },
             |ctx, ball_id| ball_ops::remove_ball_in_actor(ctx, ball_id, false),
         )
+    }
+
+    pub fn try_insert_mining_cycle_sync(
+        &self,
+        cycle: crate::services::mining_cycle::ActiveMiningCycle,
+    ) -> Result<bool, String> {
+        ball_ops::dispatch_actor_sync_with_deadline(
+            self,
+            "TryInsertMiningCycle",
+            ACTOR_CMD_TIMEOUT,
+            cycle,
+            |cycle, reply| SystemCommand::TryInsertMiningCycle { cycle, reply },
+            |ctx, cycle| {
+                if ctx.actor_st.mining_cycles.contains_key(&cycle.module_id) {
+                    Ok(false)
+                } else {
+                    ctx.actor_st.mining_cycles.insert(cycle.module_id, cycle);
+                    Ok(true)
+                }
+            },
+        )
+    }
+
+    pub fn upsert_mining_cycle_sync(
+        &self,
+        cycle: crate::services::mining_cycle::ActiveMiningCycle,
+    ) -> Result<(), String> {
+        ball_ops::dispatch_actor_sync_with_deadline(
+            self,
+            "UpsertMiningCycle",
+            ACTOR_CMD_TIMEOUT,
+            cycle,
+            |cycle, reply| SystemCommand::UpsertMiningCycle {
+                cycle,
+                only_if_present: false,
+                reply,
+            },
+            |ctx, cycle| {
+                ctx.actor_st.mining_cycles.insert(cycle.module_id, cycle);
+                Ok(true)
+            },
+        )
+        .map(|_| ())
+    }
+
+    pub fn update_mining_cycle_if_present_sync(
+        &self,
+        cycle: crate::services::mining_cycle::ActiveMiningCycle,
+    ) -> Result<bool, String> {
+        ball_ops::dispatch_actor_sync_with_deadline(
+            self,
+            "UpsertMiningCycle",
+            ACTOR_CMD_TIMEOUT,
+            cycle,
+            |cycle, reply| SystemCommand::UpsertMiningCycle {
+                cycle,
+                only_if_present: true,
+                reply,
+            },
+            |ctx, cycle| {
+                if let Some(slot) = ctx.actor_st.mining_cycles.get_mut(&cycle.module_id) {
+                    *slot = cycle;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            },
+        )
+    }
+
+    pub fn remove_mining_cycle_sync(
+        &self,
+        module_id: i64,
+    ) -> Option<crate::services::mining_cycle::ActiveMiningCycle> {
+        ball_ops::dispatch_actor_sync_reply_with_deadline(
+            self,
+            "RemoveMiningCycle",
+            ACTOR_CMD_TIMEOUT,
+            module_id,
+            |module_id, reply| SystemCommand::RemoveMiningCycle { module_id, reply },
+            |ctx, module_id| ctx.actor_st.mining_cycles.remove(&module_id),
+        )
+        .ok()
+        .flatten()
+    }
+
+    pub fn clear_mining_cycles_sync(&self) {
+        let _ = ball_ops::dispatch_actor_sync_reply_with_deadline(
+            self,
+            "ClearMiningCycles",
+            ACTOR_CMD_TIMEOUT,
+            (),
+            |(), reply| SystemCommand::ClearMiningCycles { reply },
+            |ctx, ()| ctx.actor_st.mining_cycles.clear(),
+        );
+    }
+
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn insert_mining_cycle_for_test(
+        &self,
+        cycle: crate::services::mining_cycle::ActiveMiningCycle,
+    ) {
+        let _ = self.upsert_mining_cycle_sync(cycle);
+    }
+
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn set_mining_cycle_start_ms_for_test(
+        &self,
+        module_id: i64,
+        cycle_start_ms: u64,
+    ) -> bool {
+        let Some(mut cycle) = self.view().mining_cycles.get(&module_id).cloned() else {
+            return false;
+        };
+        cycle.cycle_start_ms = cycle_start_ms;
+        self.update_mining_cycle_if_present_sync(cycle).unwrap_or(false)
     }
 }

@@ -1629,6 +1629,7 @@ fn server_context_lock_guarded_field_ratchet_and_no_warp_maps() {
         "module_reactivation_cooldowns:",
         "module_reload_sim_deadlines:",
         "tactical_state:",
+        "mining_cycles:",
     ] {
         assert!(
             !ctx_body.contains(forbidden),
@@ -1677,8 +1678,8 @@ fn server_context_lock_guarded_field_ratchet_and_no_warp_maps() {
         .filter(|f| f.contains("Mutex<") || f.contains("RwLock<"))
         .count();
     assert!(
-        locked_fields <= 30,
-        "ServerContext lock-guarded field count regressed above 30: {locked_fields} (#1541)"
+        locked_fields <= 29,
+        "ServerContext lock-guarded field count regressed above 29: {locked_fields} (#1541)"
     );
 }
 

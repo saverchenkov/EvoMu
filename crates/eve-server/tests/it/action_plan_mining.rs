@@ -185,7 +185,7 @@ async fn test_action_plan_c5_mn01_to_mn07_mining_data_belts_lasers_holds_crystal
     ctx.advance_virtual_clock(15);
     let full_out = process_mining_cycles(&ctx).await;
     assert_eq!((full_out.len(), full_out[0].units_delivered, full_out[0].stop), (1, 200, Some(MiningStopReason::HoldFull)));
-    assert!(!ctx.mining_cycles.read().unwrap().contains_key(&miner_mod_id), "Laser must deactivate when hold is full");
+    assert!(ctx.systems.get_mining_cycle(miner_mod_id).is_none(), "Laser must deactivate when hold is full");
 
     // 4. plan:MN-05: Hold type restrictions and capacity limits
     let mineral_id = 800_000_510i64;

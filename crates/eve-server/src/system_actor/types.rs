@@ -859,6 +859,8 @@ pub struct AtomicActivateCycleOutcome {
 pub(crate) struct SystemActorState {
     pub active_module_cycles: Vec<ActiveModuleCycle>,
     pub external_active_modules: std::collections::HashSet<(BallId, ItemId)>,
+    /// Active repeating mining-module cycles for ships in this solar system (`MN-04`, `#1541`).
+    pub mining_cycles: HashMap<i64, crate::services::mining_cycle::ActiveMiningCycle>,
     pub protection_registry: HashMap<BallId, ActorShipProtection>,
     pub pending_anchoring_disruptors: Vec<PendingAnchoringDisruptor>,
     pub active_nanite_repairs: Vec<ActiveNaniteRepair>,

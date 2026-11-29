@@ -369,7 +369,7 @@ async fn test_mining_target_validity_mercoxit_deep_core() {
             lock(&mut p, ok_target).await;
             sys.set_ball_position(p.ship_id, p.ship_pos).await;
             activate(&mut p, m0, ok_target).await.expect("ore/moon activation must succeed");
-            assert!(p.ctx.mining_cycles.read().unwrap().contains_key(&m0));
+            assert!(p.ctx.systems.get_mining_cycle(m0).is_some());
             rpc(&mut p, "dogmaIM", None, "Deactivate", &[PyRep::Integer(m0), PyRep::String("miningLaser".into())]).await.unwrap();
             rpc(&mut p, "dogmaIM", None, "RemoveTarget", &[PyRep::Integer(ok_target)]).await.unwrap();
         }
@@ -379,7 +379,7 @@ async fn test_mining_target_validity_mercoxit_deep_core() {
             sys.set_ball_position(p.ship_id, p.ship_pos).await;
             let err = activate(&mut p, m0, bad_target).await.expect_err("must reject invalid target");
             assert_eq!(err, "TargetNotMinable");
-            assert!(!p.ctx.mining_cycles.read().unwrap().contains_key(&m0));
+            assert!(p.ctx.systems.get_mining_cycle(m0).is_none());
             rpc(&mut p, "dogmaIM", None, "RemoveTarget", &[PyRep::Integer(bad_target)]).await.unwrap();
         }
     }
@@ -391,7 +391,7 @@ async fn test_mining_target_validity_mercoxit_deep_core() {
     sys.set_ball_position(p.ship_id, p.ship_pos).await;
     let range_err = activate(&mut p, m0, far_veld).await.expect_err("locked target beyond maxRange must fail");
     assert_eq!(range_err, "TargetOutOfRange");
-    assert!(!p.ctx.mining_cycles.read().unwrap().contains_key(&m0));
+    assert!(p.ctx.systems.get_mining_cycle(m0).is_none());
     rpc(&mut p, "dogmaIM", None, "RemoveTarget", &[PyRep::Integer(far_veld)]).await.unwrap();
 
     // 3. Ice Harvester I activates only on ice types; refuses on asteroid ore, moon ore, gas, and Mercoxit.
@@ -400,7 +400,7 @@ async fn test_mining_target_validity_mercoxit_deep_core() {
     lock(&mut p, ice).await;
     sys.set_ball_position(p.ship_id, p.ship_pos).await;
     activate(&mut p, m0, ice).await.expect("Ice Harvester on ice must succeed");
-    assert!(p.ctx.mining_cycles.read().unwrap().contains_key(&m0));
+    assert!(p.ctx.systems.get_mining_cycle(m0).is_some());
     rpc(&mut p, "dogmaIM", None, "Deactivate", &[PyRep::Integer(m0), PyRep::String("miningLaser".into())]).await.unwrap();
     rpc(&mut p, "dogmaIM", None, "RemoveTarget", &[PyRep::Integer(ice)]).await.unwrap();
     for bad_target in [veld, moon, gas, merc] {
@@ -409,7 +409,7 @@ async fn test_mining_target_validity_mercoxit_deep_core() {
         sys.set_ball_position(p.ship_id, p.ship_pos).await;
         let err = activate(&mut p, m0, bad_target).await.expect_err("Ice Harvester on non-ice must fail");
         assert_eq!(err, "TargetNotMinable");
-        assert!(!p.ctx.mining_cycles.read().unwrap().contains_key(&m0));
+        assert!(p.ctx.systems.get_mining_cycle(m0).is_none());
         rpc(&mut p, "dogmaIM", None, "RemoveTarget", &[PyRep::Integer(bad_target)]).await.unwrap();
     }
 
@@ -419,7 +419,7 @@ async fn test_mining_target_validity_mercoxit_deep_core() {
     lock(&mut p, gas).await;
     sys.set_ball_position(p.ship_id, p.ship_pos).await;
     activate(&mut p, m0, gas).await.expect("Gas Cloud Scoop on gas must succeed");
-    assert!(p.ctx.mining_cycles.read().unwrap().contains_key(&m0));
+    assert!(p.ctx.systems.get_mining_cycle(m0).is_some());
     rpc(&mut p, "dogmaIM", None, "Deactivate", &[PyRep::Integer(m0), PyRep::String("miningClouds".into())]).await.unwrap();
     rpc(&mut p, "dogmaIM", None, "RemoveTarget", &[PyRep::Integer(gas)]).await.unwrap();
     for bad_target in [veld, moon, ice, merc] {
@@ -428,7 +428,7 @@ async fn test_mining_target_validity_mercoxit_deep_core() {
         sys.set_ball_position(p.ship_id, p.ship_pos).await;
         let err = activate(&mut p, m0, bad_target).await.expect_err("Gas scoop on non-gas must fail");
         assert_eq!(err, "TargetNotMinable");
-        assert!(!p.ctx.mining_cycles.read().unwrap().contains_key(&m0));
+        assert!(p.ctx.systems.get_mining_cycle(m0).is_none());
         rpc(&mut p, "dogmaIM", None, "RemoveTarget", &[PyRep::Integer(bad_target)]).await.unwrap();
     }
 
@@ -444,7 +444,7 @@ async fn test_mining_target_validity_mercoxit_deep_core() {
         sys.set_ball_position(p.ship_id, p.ship_pos).await;
         let err = activate(&mut p, m0, merc).await.expect_err("Deep core without skill 11395 must fail");
         assert!(matches!(err.as_str(), "ModuleOffline" | "SkillPrerequisitesNotMet"), "got {err}");
-        assert!(!p.ctx.mining_cycles.read().unwrap().contains_key(&m0));
+        assert!(p.ctx.systems.get_mining_cycle(m0).is_none());
     }
     rpc(&mut p, "dogmaIM", None, "RemoveTarget", &[PyRep::Integer(merc)]).await.unwrap();
 

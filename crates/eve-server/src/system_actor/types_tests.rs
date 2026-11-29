@@ -614,6 +614,10 @@ fn system_command_all_variants_construct_and_match() {
             SystemCommand::ClearTacticalRuntime { .. } => "ClearTacticalRuntime",
             SystemCommand::AdvanceSimElapsedSecs { .. } => "AdvanceSimElapsedSecs",
             SystemCommand::InsertActiveWubbleDebuff { .. } => "InsertActiveWubbleDebuff",
+            SystemCommand::TryInsertMiningCycle { .. } => "TryInsertMiningCycle",
+            SystemCommand::UpsertMiningCycle { .. } => "UpsertMiningCycle",
+            SystemCommand::RemoveMiningCycle { .. } => "RemoveMiningCycle",
+            SystemCommand::ClearMiningCycles { .. } => "ClearMiningCycles",
             #[cfg(any(test, feature = "testkit"))]
             SystemCommand::TestAccess { .. } => "TestAccess",
         }
@@ -1548,6 +1552,42 @@ fn system_command_all_variants_construct_and_match() {
             },
             reply: oneshot::channel().0,
         },
+        SystemCommand::TryInsertMiningCycle {
+            cycle: crate::services::mining_cycle::ActiveMiningCycle {
+                char_id: 1,
+                ship_id: 2,
+                module_id: 3,
+                target_id: 4,
+                solar_system_id: 30_000_142,
+                kind: crate::services::mining_cycle::MiningKind::Asteroid,
+                effect_name: "miningLaser".into(),
+                cycle_start_ms: 0,
+                duration_ms: 60_000,
+            },
+            reply: oneshot::channel().0,
+        },
+        SystemCommand::UpsertMiningCycle {
+            cycle: crate::services::mining_cycle::ActiveMiningCycle {
+                char_id: 1,
+                ship_id: 2,
+                module_id: 3,
+                target_id: 4,
+                solar_system_id: 30_000_142,
+                kind: crate::services::mining_cycle::MiningKind::Asteroid,
+                effect_name: "miningLaser".into(),
+                cycle_start_ms: 0,
+                duration_ms: 60_000,
+            },
+            only_if_present: true,
+            reply: oneshot::channel().0,
+        },
+        SystemCommand::RemoveMiningCycle {
+            module_id: 3,
+            reply: oneshot::channel().0,
+        },
+        SystemCommand::ClearMiningCycles {
+            reply: oneshot::channel().0,
+        },
         #[cfg(any(test, feature = "testkit"))]
         SystemCommand::TestAccess {
             op: TestAccessOp::new(|_, _| {}),
@@ -1557,9 +1597,9 @@ fn system_command_all_variants_construct_and_match() {
     ];
     let tags: Vec<&'static str> = cmds.into_iter().map(tag_of).collect();
     if cfg!(any(test, feature = "testkit")) {
-        assert_eq!(tags.len(), 200);
+        assert_eq!(tags.len(), 204);
     } else {
-        assert_eq!(tags.len(), 199);
+        assert_eq!(tags.len(), 203);
     }
     assert_eq!(tags[0], "SpawnBall");
     assert_eq!(tags[69], "FlushPeerObserverUpdates");
@@ -1619,8 +1659,12 @@ fn system_command_all_variants_construct_and_match() {
     assert_eq!(tags[196], "ClearTacticalRuntime");
     assert_eq!(tags[197], "AdvanceSimElapsedSecs");
     assert_eq!(tags[198], "InsertActiveWubbleDebuff");
+    assert_eq!(tags[199], "TryInsertMiningCycle");
+    assert_eq!(tags[200], "UpsertMiningCycle");
+    assert_eq!(tags[201], "RemoveMiningCycle");
+    assert_eq!(tags[202], "ClearMiningCycles");
     #[cfg(any(test, feature = "testkit"))]
-    assert_eq!(tags[199], "TestAccess");
+    assert_eq!(tags[203], "TestAccess");
 }
 
 #[test]
@@ -1703,6 +1747,46 @@ fn system_command_may_mutate_system_view_classifies_reads_vs_writes() {
             remaining_s: 5.0,
             velocity_multiplier: 0.7,
         },
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::TryInsertMiningCycle {
+        cycle: crate::services::mining_cycle::ActiveMiningCycle {
+            char_id: 1,
+            ship_id: 2,
+            module_id: 3,
+            target_id: 4,
+            solar_system_id: 30_000_142,
+            kind: crate::services::mining_cycle::MiningKind::Asteroid,
+            effect_name: "miningLaser".into(),
+            cycle_start_ms: 0,
+            duration_ms: 60_000,
+        },
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::UpsertMiningCycle {
+        cycle: crate::services::mining_cycle::ActiveMiningCycle {
+            char_id: 1,
+            ship_id: 2,
+            module_id: 3,
+            target_id: 4,
+            solar_system_id: 30_000_142,
+            kind: crate::services::mining_cycle::MiningKind::Asteroid,
+            effect_name: "miningLaser".into(),
+            cycle_start_ms: 0,
+            duration_ms: 60_000,
+        },
+        only_if_present: true,
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::RemoveMiningCycle {
+        module_id: 3,
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::ClearMiningCycles {
         reply: oneshot::channel().0,
     }
     .may_mutate_system_view());

@@ -517,10 +517,7 @@ impl PersistedServerRuntimeState {
 }
 
 fn clear_crash_lost_runtime_maps(ctx: &ServerContext) {
-    ctx.mining_cycles
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
+    ctx.systems.clear_all_mining_cycles_sync();
     ctx.systems.clear_all_ewar_state_sync();
     ctx.systems.clear_all_tactical_runtime_sync();
     ctx.systems.clear_all_external_active_modules();

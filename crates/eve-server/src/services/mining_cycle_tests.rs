@@ -507,12 +507,7 @@ async fn test_activate_process_and_deactivate_mining_cycle() {
     assert!(sfx_start.args[11].as_i64().unwrap() > 116_444_736_000_000_000);
 
     // Backdate cycle_start_ms by 60_000 ms so process_mining_cycles resolves one full cycle
-    ctx.mining_cycles
-        .write()
-        .unwrap()
-        .get_mut(&mod_id)
-        .unwrap()
-        .cycle_start_ms = now_ms(&ctx).saturating_sub(60_000);
+    assert!(sys.set_mining_cycle_start_ms_for_test(mod_id, now_ms(&ctx).saturating_sub(60_000)));
 
     let outcomes = process_mining_cycles(&ctx).await;
     assert_eq!(outcomes.len(), 1);
@@ -1142,12 +1137,7 @@ async fn test_mining_yield_multiplier_scales_cycle_yield_and_caps_cleanly() {
         .await
         .expect("activate should succeed");
 
-    ctx.mining_cycles
-        .write()
-        .unwrap()
-        .get_mut(&mod_id)
-        .unwrap()
-        .cycle_start_ms = now_ms(&ctx).saturating_sub(60_000);
+    assert!(sys.set_mining_cycle_start_ms_for_test(mod_id, now_ms(&ctx).saturating_sub(60_000)));
 
     let outcomes = process_mining_cycles(&ctx).await;
     assert_eq!(outcomes.len(), 1);
@@ -1156,12 +1146,7 @@ async fn test_mining_yield_multiplier_scales_cycle_yield_and_caps_cleanly() {
     assert_eq!(outcomes[0].asteroid_remaining, 2_000);
 
     // Second cycle clamps cleanly to remaining 2,000 asteroid units instead of over-delivering.
-    ctx.mining_cycles
-        .write()
-        .unwrap()
-        .get_mut(&mod_id)
-        .unwrap()
-        .cycle_start_ms = now_ms(&ctx).saturating_sub(60_000);
+    assert!(sys.set_mining_cycle_start_ms_for_test(mod_id, now_ms(&ctx).saturating_sub(60_000)));
     let outcomes2 = process_mining_cycles(&ctx).await;
     assert_eq!(outcomes2.len(), 1);
     assert_eq!(outcomes2[0].units_removed, 2_000);
@@ -2125,6 +2110,285 @@ async fn on_special_fx_start_time_uses_anchored_sim_filetime_under_tidi() {
         "OnSpecialFX delta ({}) must equal +3 sim seconds under TiDi = 0.25",
         fx_stop_ft.as_ticks() - fx_start_ft.as_ticks(),
     );
+}
+
+#[tokio::test]
+async fn ball_removal_and_destruction_prune_mining_cycles_and_prevent_resurrection() {
+    let ctx = make_ctx();
+    let base_char_id = 90_000_001_i64;
+    let sys_id = 30_000_142_u32;
+    let ast_id = 895_001_i64;
+
+    let ship_remove = 895_101_i64;
+    let mod_remove = 895_102_i64;
+    let char_remove = 90_000_001_i64;
+
+    let ship_destroy = 895_201_i64;
+    let mod_destroy = 895_202_i64;
+    let char_destroy = 90_895_201_i64;
+
+    let ship_dock = 895_301_i64;
+    let mod_dock = 895_302_i64;
+    let char_dock = 90_895_301_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let template = snap
+            .characters
+            .get(&base_char_id)
+            .cloned()
+            .expect("seed character");
+        for (cid, sid, mid) in [
+            (char_remove, ship_remove, mod_remove),
+            (char_destroy, ship_destroy, mod_destroy),
+            (char_dock, ship_dock, mod_dock),
+        ] {
+            let mut ch = template.clone();
+            ch.character_id = cid;
+            ch.user_id = cid as u64;
+            ch.solar_system_id = sys_id;
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.active_ship_id = sid;
+            snap.characters.insert(cid, ch);
+            snap.items.insert(
+                sid,
+                InventoryItemRecord {
+                    item_id: sid,
+                    type_id: 32880,
+                    owner_id: cid,
+                    location_id: i64::from(sys_id),
+                    flag: InventoryFlag::Hangar,
+                    quantity: 1,
+                    singleton: true,
+                    ..Default::default()
+                },
+            );
+            snap.items.insert(
+                mid,
+                InventoryItemRecord {
+                    item_id: mid,
+                    type_id: 483,
+                    owner_id: cid,
+                    location_id: sid,
+                    flag: InventoryFlag::HiSlot0,
+                    quantity: 1,
+                    singleton: true,
+                    ..Default::default()
+                },
+            );
+            snap.module_online_states.insert(mid, true);
+            snap.skills.entry(cid).or_default().insert(
+                3386,
+                TrainedSkillRecord {
+                    type_id: 3386,
+                    level: 5,
+                    skill_points: 256_000.0,
+                },
+            );
+        }
+        snap.asteroids.insert(
+            ast_id,
+            AsteroidRecord {
+                asteroid_id: ast_id,
+                solar_system_id: sys_id,
+                belt_id: 0,
+                type_id: 1230,
+                quantity: 10_000,
+                initial_quantity: 10_000,
+                position: (1_000.0, 0.0, 0.0),
+                radius: 50.0,
+            },
+        );
+    });
+
+    let sys = ctx.systems.get_or_spawn(sys_id);
+    sys.spawn_ball(Ball {
+        id: ast_id,
+        type_id: 1230,
+        position: DVec3::new(1_000.0, 0.0, 0.0),
+        velocity: DVec3::ZERO,
+        max_velocity: 0.0,
+        inertia: 1.0,
+        mass: 1e9,
+        radius: 50.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    })
+    .await
+    .unwrap();
+
+    for (cid, sid, mid) in [
+        (char_remove, ship_remove, mod_remove),
+        (char_destroy, ship_destroy, mod_destroy),
+        (char_dock, ship_dock, mod_dock),
+    ] {
+        sys.spawn_ball_with_combat(
+            Ball {
+                id: sid,
+                type_id: 32880,
+                position: DVec3::ZERO,
+                velocity: DVec3::ZERO,
+                max_velocity: 200.0,
+                inertia: 1.0,
+                mass: 1e6,
+                radius: 40.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            CombatState {
+                shield_hp: 0.0,
+                max_shield_hp: 0.0,
+                armor_hp: 0.0,
+                max_armor_hp: 0.0,
+                structure_hp: 10.0,
+                max_structure_hp: 10.0,
+                capacitor: 250.0,
+                max_capacitor: 250.0,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        sys.add_target_lock(
+            sid,
+            TargetLock {
+                target_id: ast_id,
+                lock_time_ms: 1_000.0,
+                remaining_lock_ms: 0.0,
+                locked: true,
+                max_range_m: Some(20_000.0),
+            },
+        )
+        .await
+        .unwrap();
+        activate(&ctx, cid, sid, sys_id, mid, ast_id)
+            .await
+            .expect("mining laser activate should succeed");
+    }
+
+    assert_eq!(sys.view().mining_cycles.len(), 3);
+
+    // 1. Removing a ship ball removes only that ship's mining cycles from SystemView.
+    let removed_cycle = sys
+        .view()
+        .mining_cycles
+        .get(&mod_remove)
+        .cloned()
+        .expect("mod_remove cycle must be active before remove_ball");
+    assert!(sys.remove_ball(ship_remove).await.is_some());
+    assert!(!sys.view().mining_cycles.contains_key(&mod_remove));
+    assert!(active_cycles_for_ship(&ctx, ship_remove).is_empty());
+    assert!(sys.view().mining_cycles.contains_key(&mod_destroy));
+    assert!(sys.view().mining_cycles.contains_key(&mod_dock));
+
+    // Race-safe cycle update must not resurrect a removed/stopped mining cycle.
+    assert_eq!(
+        sys.update_mining_cycle_if_present_sync(removed_cycle),
+        Ok(false)
+    );
+    assert!(!sys.view().mining_cycles.contains_key(&mod_remove));
+
+    // 2. Destroying a ship ball via lethal damage automatically prunes its mining cycles.
+    let (_, destroyed, _) = sys
+        .apply_damage(
+            ship_destroy,
+            eve_destiny::DamageVector {
+                em: 100_000.0,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .expect("ship_destroy must exist");
+    assert!(destroyed);
+    assert!(!sys.view().mining_cycles.contains_key(&mod_destroy));
+    assert!(active_cycles_for_ship(&ctx, ship_destroy).is_empty());
+    assert!(sys.view().mining_cycles.contains_key(&mod_dock));
+
+    // 3. Accepting docking removes the remaining ship's mining cycles too.
+    assert!(sys
+        .accept_docking(ship_dock, 60_003_760, DVec3::new(10_000.0, 0.0, 0.0))
+        .await
+        .is_some());
+    assert!(sys.view().mining_cycles.is_empty());
+    assert!(active_cycles_for_ship(&ctx, ship_dock).is_empty());
+}
+
+#[tokio::test]
+async fn activate_on_cold_solar_system_fails_closed_without_waking() {
+    let ctx = make_ctx();
+    let char_id = 90_000_001_i64;
+    let ship_id = 896_001_i64;
+    let mod_id = 896_002_i64;
+    let ast_id = 896_003_i64;
+    let cold_sys_id = 30_000_144_u32;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = cold_sys_id;
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.active_ship_id = ship_id;
+        }
+        snap.items.insert(
+            ship_id,
+            InventoryItemRecord {
+                item_id: ship_id,
+                type_id: 32880,
+                owner_id: char_id,
+                location_id: i64::from(cold_sys_id),
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            mod_id,
+            InventoryItemRecord {
+                item_id: mod_id,
+                type_id: 483,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.module_online_states.insert(mod_id, true);
+        snap.asteroids.insert(
+            ast_id,
+            AsteroidRecord {
+                asteroid_id: ast_id,
+                solar_system_id: cold_sys_id,
+                belt_id: 0,
+                type_id: 1230,
+                quantity: 1_000,
+                initial_quantity: 1_000,
+                position: (1_000.0, 0.0, 0.0),
+                radius: 50.0,
+            },
+        );
+    });
+
+    assert!(ctx.systems.get_handle(cold_sys_id).is_none());
+    assert_eq!(
+        ctx.systems.system_lifecycle_state(cold_sys_id),
+        crate::system_actor::SystemLifecycleState::Cold
+    );
+
+    let err = activate(&ctx, char_id, ship_id, cold_sys_id, mod_id, ast_id)
+        .await
+        .expect_err("activating mining module in Cold solar system must fail closed");
+    assert_eq!(err.code, "NotInSpace");
+    assert!(ctx.systems.get_handle(cold_sys_id).is_none());
+    assert_eq!(
+        ctx.systems.system_lifecycle_state(cold_sys_id),
+        crate::system_actor::SystemLifecycleState::Cold
+    );
+    assert!(ctx.systems.all_mining_cycles().is_empty());
+    assert!(active_cycles_for_ship(&ctx, ship_id).is_empty());
 }
 
 #[cfg(test)]

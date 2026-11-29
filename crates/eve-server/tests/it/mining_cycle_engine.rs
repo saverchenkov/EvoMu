@@ -184,7 +184,7 @@ pub(crate) fn rock_left(p: &Pilot, id: i64) -> i64 {
 }
 
 pub(crate) fn running(p: &Pilot, module: i64) -> bool {
-    p.ctx.mining_cycles.read().unwrap().contains_key(&module)
+    p.ctx.systems.get_mining_cycle(module).is_some()
 }
 
 /// Runs exactly one full mining cycle for an already-logged-in, undocked session: makes sure the
@@ -245,12 +245,12 @@ pub(crate) async fn mine_once(
     let cycle_ms = act.dict_get("cycleTimeMs").and_then(|v| v.as_i64()).expect("cycleTimeMs") as u64;
     ctx.advance_virtual_clock(cycle_ms.div_ceil(1000));
     let mut out = process_mining_cycles(ctx).await;
-    if !out.iter().any(|o| o.module_id == module_id) && ctx.mining_cycles.read().unwrap().contains_key(&module_id) {
+    if !out.iter().any(|o| o.module_id == module_id) && ctx.systems.get_mining_cycle(module_id).is_some() {
         // Wall-anchored clocks carry sub-second jitter; one more second completes the cycle.
         ctx.advance_virtual_clock(1);
         out = process_mining_cycles(ctx).await;
     }
-    if ctx.mining_cycles.read().unwrap().contains_key(&module_id) {
+    if ctx.systems.get_mining_cycle(module_id).is_some() {
         // Drop the lock first so the stop does not deliver a short-cycle share.
         ctx.dispatch_rpc(sess, "dogmaIM", None, "RemoveTarget", &[PyRep::Integer(target_id)], &kw, None)
             .await
