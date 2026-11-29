@@ -443,10 +443,17 @@ async fn test_dungeon_instance_cache_queries_and_counts() {
     let fw_bf = rpc(&ctx, &mut p1, "dungeonInstanceCacheMgr", "GetFactionWarfareBattlefieldInstances", &[])
         .await
         .expect("GetFactionWarfareBattlefieldInstances");
-    let PyRep::List(bf_list) = fw_bf else {
-        panic!("expected List from GetFactionWarfareBattlefieldInstances");
+    let PyRep::Dict(bf_by_sys) = fw_bf else {
+        panic!("expected Dict from GetFactionWarfareBattlefieldInstances");
     };
-    assert!(bf_list.iter().any(|item| item.dict_get("instanceID").and_then(|v| v.as_i64()) == Some(bf_id)));
+    let Some((_, PyRep::List(bf_list))) = bf_by_sys.iter().find(|(k, _)| k.as_i64() == Some(sys_id as i64)) else {
+        panic!("expected sys_id entry in GetFactionWarfareBattlefieldInstances");
+    };
+    assert!(bf_list.iter().any(|item| {
+        item.dict_get("instanceID").and_then(|v| v.as_i64()) == Some(bf_id)
+            && item.dict_get("dungeonID").is_some()
+            && item.dict_get("dungeonNameID") == Some(&PyRep::Integer(0))
+    }));
 
     let f_inst = rpc(&ctx, &mut p1, "dungeonInstanceCacheMgr", "GetFactionWarfareInstances", &[])
         .await
@@ -454,14 +461,20 @@ async fn test_dungeon_instance_cache_queries_and_counts() {
     let PyRep::Dict(fw_outer) = f_inst else {
         panic!("expected Dict from GetFactionWarfareInstances");
     };
-    let Some((_, PyRep::Dict(fw_by_dng))) = fw_outer.iter().find(|(k, _)| k.as_i64() == Some(sys_id as i64)) else {
+    let Some((_, PyRep::List(fw_items))) = fw_outer.iter().find(|(k, _)| k.as_i64() == Some(sys_id as i64)) else {
         panic!("expected sys_id entry in GetFactionWarfareInstances");
     };
     assert!(
-        fw_by_dng.iter().any(|(did, ids)| {
-            let d_u32 = did.as_i64().unwrap() as u32;
+        fw_items.iter().any(|item| {
+            let Some(d_u32) = item
+                .dict_get("dungeonID")
+                .and_then(PyRep::as_i64)
+                .and_then(|v| u32::try_from(v).ok())
+            else {
+                return false;
+            };
             ctx.sde.dungeons.contains_key(&d_u32)
-                && matches!(ids, PyRep::List(list) if list.contains(&PyRep::Integer(bf_id)))
+                && item.dict_get("instanceID").and_then(PyRep::as_i64) == Some(bf_id)
         }),
         "GetFactionWarfareInstances must include spawned battlefield instance {bf_id} under an SDE FW dungeon ID"
     );

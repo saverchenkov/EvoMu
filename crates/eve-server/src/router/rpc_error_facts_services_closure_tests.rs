@@ -925,13 +925,13 @@ async fn pve_dungeon_cache_editor_and_runtime_rpc_emit_typed_facts() {
     let PyRep::Dict(sys_entries) = ore_rep else {
         panic!("expected outer Dict from GetOreAnomalyInstances");
     };
-    let (_, PyRep::Dict(dng_entries)) = &sys_entries[0] else {
-        panic!("expected inner Dict");
-    };
-    let (_, PyRep::List(inst_ids)) = &dng_entries[0] else {
+    let (_, PyRep::List(inst_list)) = &sys_entries[0] else {
         panic!("expected instance list");
     };
-    let unseeded_ore_iid = inst_ids[0].as_i64().expect("unseeded ore instanceID");
+    let unseeded_ore_iid = inst_list[0]
+        .dict_get("instanceID")
+        .and_then(PyRep::as_i64)
+        .expect("unseeded ore instanceID");
 
     let sys_h = ctx.systems.get_or_spawn(ore_sys_id);
     let _ = sys_h.try_spawn_ball_with_combat(

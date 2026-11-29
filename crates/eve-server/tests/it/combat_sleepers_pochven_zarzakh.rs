@@ -1185,18 +1185,6 @@ async fn test_pochven_hypnosian_sleepers_and_60pct_loot_drop() {
             .into_iter()
             .find(|(k, _)| k.as_i64() == Some(i64::from(pochven_sys_id)))
             .and_then(|(_, v)| match v {
-                PyRep::Dict(inner) => inner.into_iter().find_map(|(dk, dv)| {
-                    let did = dk.as_i64()?;
-                    if did != 8974 && !(8987..=8991).contains(&did) {
-                        return None;
-                    }
-                    match dv {
-                        PyRep::List(ids) => {
-                            ids.first().and_then(|i| i.as_i64()).map(|iid| (did, iid))
-                        }
-                        _ => None,
-                    }
-                }),
                 PyRep::List(items) => items.into_iter().find_map(|item| {
                     let did = item.dict_get("dungeonID").and_then(|v| v.as_i64())?;
                     if did != 8974 && !(8987..=8991).contains(&did) {

@@ -120,8 +120,30 @@ async fn dungeon_cache_and_editor_metadata_rpc_handlers() {
         .expect("handled")
         .expect(method);
         assert!(!matches!(res, PyRep::None));
-        if matches!(method, "GetCombatAnomaliesCount" | "GetOreAnomaliesCount" | "GetIceBeltsCount") {
-            assert!(matches!(res, PyRep::Dict(_)), "{method} must return Dict (#942)");
+        if matches!(
+            method,
+            "GetCombatAnomaliesCount"
+                | "GetOreAnomaliesCount"
+                | "GetIceBeltsCount"
+                | "GetSignatureInstances"
+        ) {
+            let PyRep::Dict(ref entries) = res else {
+                panic!("{method} must return Dict (#942 / #933)");
+            };
+            if method == "GetSignatureInstances" {
+                assert!(entries.first().is_some_and(|(_, v)| matches!(v, PyRep::Integer(_))));
+            }
+        } else if matches!(
+            method,
+            "GetCombatAnomalyInstances"
+                | "GetOreAnomalyInstances"
+                | "GetIceBeltInstances"
+                | "GetFactionWarfareInstances"
+        ) {
+            let PyRep::Dict(ref entries) = res else {
+                panic!("{method} must return Dict (#933)");
+            };
+            assert!(entries.first().is_some_and(|(_, v)| matches!(v, PyRep::List(_))));
         }
     }
 
@@ -1594,19 +1616,25 @@ async fn dungeon_instance_cache_mgr_docked_and_range_reads_are_read_pure_and_fai
         systems
             .iter()
             .map(|(sk, sv)| {
-                let PyRep::Dict(dungeons) = sv else {
-                    panic!("expected inner dict, got {sv:?}");
+                let sys_i64 = sk.as_i64().expect("system id");
+                let PyRep::List(items) = sv else {
+                    panic!("expected instance KeyVal list, got {sv:?}");
                 };
-                let inner = dungeons
-                    .iter()
-                    .map(|(dk, dv)| {
-                        let PyRep::List(ids) = dv else {
-                            panic!("expected id list, got {dv:?}");
-                        };
-                        (dk.as_i64().expect("dungeon id"), ids.len())
-                    })
-                    .collect();
-                (sk.as_i64().expect("system id"), inner)
+                let mut inner = std::collections::BTreeMap::new();
+                for item in items {
+                    assert_eq!(
+                        item.dict_get("solarSystemID").and_then(PyRep::as_i64),
+                        Some(sys_i64)
+                    );
+                    assert!(item.dict_get("instanceID").and_then(PyRep::as_i64).is_some());
+                    assert!(item.dict_get("factionID").and_then(PyRep::as_i64).is_some());
+                    let did = item
+                        .dict_get("dungeonID")
+                        .and_then(PyRep::as_i64)
+                        .expect("dungeon id");
+                    *inner.entry(did).or_insert(0) += 1;
+                }
+                (sys_i64, inner)
             })
             .collect()
     };
@@ -1639,26 +1667,31 @@ fn unpack_system_dungeon_instances(
     assert_eq!(systems.len(), 1, "expected single system entry in {rep:?}");
     let (sk, sv) = &systems[0];
     assert_eq!(sk.as_i64(), Some(i64::from(expected_sys)));
-    let PyRep::Dict(dungeons) = sv else {
-        panic!("expected inner dungeon dict, got {sv:?}");
+    let PyRep::List(items) = sv else {
+        panic!("expected instance KeyVal list, got {sv:?}");
     };
-    dungeons
-        .iter()
-        .map(|(dk, dv)| {
-            let did = dk
-                .as_i64()
-                .and_then(|v| u32::try_from(v).ok())
-                .expect("u32 dungeon id");
-            let PyRep::List(ids) = dv else {
-                panic!("expected instance id list, got {dv:?}");
-            };
-            let iids = ids
-                .iter()
-                .map(|v| v.as_i64().expect("i64 instance id"))
-                .collect();
-            (did, iids)
-        })
-        .collect()
+    let mut out: std::collections::BTreeMap<u32, Vec<i64>> = std::collections::BTreeMap::new();
+    for item in items {
+        let did = item
+            .dict_get("dungeonID")
+            .and_then(PyRep::as_i64)
+            .and_then(|v| u32::try_from(v).ok())
+            .expect("u32 dungeonID");
+        let iid = item
+            .dict_get("instanceID")
+            .and_then(PyRep::as_i64)
+            .expect("i64 instanceID");
+        assert_eq!(
+            item.dict_get("solarSystemID").and_then(PyRep::as_i64),
+            Some(i64::from(expected_sys))
+        );
+        assert!(item
+            .dict_get("factionID")
+            .and_then(PyRep::as_i64)
+            .is_some_and(|f| f > 0));
+        out.entry(did).or_default().push(iid);
+    }
+    out
 }
 
 fn unpack_system_counts_dict(rep: &PyRep) -> std::collections::BTreeMap<SolarSystemId, i64> {

@@ -671,7 +671,7 @@ async fn rpc_handlers_triglavian_signatures_and_drifter_hive_progression() {
     let (ctx, mut session, _, _) = make_ctx_and_pilot(hive_sys, true);
     let kw = HashMap::new();
 
-    // GetSignatureInstances in Drifter wormhole returns hive dungeon dict
+    // Cold GetSignatureInstances in unseeded Drifter wormhole returns empty Dict
     let sig_res = handle_pve_special_sites(
         &ctx,
         &mut session,
@@ -683,7 +683,7 @@ async fn rpc_handlers_triglavian_signatures_and_drifter_hive_progression() {
     .await
     .expect("handled in drifter sys")
     .expect("ok sigs");
-    assert!(matches!(sig_res, PyRep::Dict(_)));
+    assert_eq!(sig_res, PyRep::Dict(Vec::new()));
 
     // GetTriglavianSiteInstances invalid arg errors
     let bad_arg = handle_pve_special_sites(
@@ -715,6 +715,21 @@ async fn rpc_handlers_triglavian_signatures_and_drifter_hive_progression() {
     // Drifter hive room progression: clear room 1 -> room 2 -> room 3 -> cleared
     // (explicitly seed/spawn the system since GetSignatureInstances is read-pure)
     crate::services::pve_special_sites::ensure_special_sites_spawned_for_system(&ctx, hive_sys).await;
+    let sig_seeded = handle_pve_special_sites(
+        &ctx,
+        &mut session,
+        "dungeonInstanceCacheMgr",
+        "GetSignatureInstances",
+        &[],
+        &kw,
+    )
+    .await
+    .expect("handled in drifter sys")
+    .expect("ok seeded sigs");
+    assert_eq!(
+        sig_seeded,
+        PyRep::Dict(vec![(PyRep::Integer(i64::from(hive_sys)), PyRep::Integer(1))])
+    );
     let sys_handle = ctx.systems.get_or_spawn(hive_sys);
     for expected_next_room in [2_i64, 3_i64] {
         let npc_ids = read_pve_special_reg(&ctx, |reg| {

@@ -476,6 +476,16 @@ async fn bulwark_fw_instances_range_bfs_and_signature_filtering() {
     }
 
     let fw_rep = handle(&ctx, &mut sess, "dungeonInstanceCacheMgr", "GetFactionWarfareInstances", &[], &kw).await.unwrap().unwrap();
+    let PyRep::Dict(ref fw_outer) = fw_rep else {
+        panic!("expected Dict from GetFactionWarfareInstances");
+    };
+    let (_, PyRep::List(ref fw_items)) = fw_outer[0] else {
+        panic!("expected KeyVal list from GetFactionWarfareInstances");
+    };
+    assert!(fw_items.iter().all(|it| {
+        it.dict_get("solarSystemID") == Some(&PyRep::Integer(i64::from(sys_a)))
+            && it.dict_get("factionID") == Some(&PyRep::Integer(500_001))
+    }));
     let fw_dbg = format!("{fw_rep:?}");
     assert!(fw_dbg.contains("701") && fw_dbg.contains("705") && fw_dbg.contains("888"));
 

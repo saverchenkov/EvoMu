@@ -629,7 +629,10 @@ async fn rpc_dispatch_interference_storms_and_errors() {
     .await
     .expect("handled")
     .expect("sig dict");
-    assert!(matches!(sig_hive, PyRep::Dict(ref d) if !d.is_empty()));
+    assert_eq!(
+        sig_hive,
+        PyRep::Dict(vec![(PyRep::Integer(31_000_002), PyRep::Integer(1))])
+    );
     assert!(handle_pve_special_sites(
         &ctx, &mut session, "dungeonInstanceCacheMgr", "GetSignatureInstances", &[PyRep::Integer(poch_or_ls as i64)], &HashMap::new(),
     )
@@ -1066,7 +1069,13 @@ async fn drifter_hive_in_system_signature_query_is_read_pure_and_pochven_boss_ki
         )
         .await
         .expect("seeded in-system GetSignatureInstances");
-    assert!(matches!(in_sys_sig_seeded, PyRep::Dict(ref d) if !d.is_empty()));
+    assert_eq!(
+        in_sys_sig_seeded,
+        PyRep::Dict(vec![(
+            PyRep::Integer(i64::from(drifter_sys)),
+            PyRep::Integer(1),
+        )])
+    );
 
     let pochven_sys = shared_sde()
         .solar_systems

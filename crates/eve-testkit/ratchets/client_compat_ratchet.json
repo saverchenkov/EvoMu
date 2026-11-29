@@ -1,16 +1,14 @@
 {
   "version": 2,
   "counters": {
-    "rpc_rules": {
-      "crates/eve-server/src/router/client_compat.rs": 3
-    },
+    "rpc_rules": {},
     "suppress_rules": {
       "crates/eve-server/src/router/client_compat.rs": 1
     },
     "notify_arms": {},
     "destiny_rewrites": {},
     "production_lines": {
-      "crates/eve-server/src/router/client_compat.rs": 165
+      "crates/eve-server/src/router/client_compat.rs": 70
     },
     "sequencer_set_state_rewrites": {
       "crates/eve-server/src/outbound_sequencer.rs": 18
@@ -20,7 +18,7 @@
       "crates/eve-server/src/router/dispatch.rs": 1
     },
     "direct_layer_test_calls": {
-      "crates/eve-server/src/router/client_compat_cov_unit_tests.rs": 8,
+      "crates/eve-server/src/router/client_compat_cov_unit_tests.rs": 4,
       "crates/eve-server/src/router/client_compat_extra_tests.rs": 14,
       "crates/eve-server/src/router/notify_registry_tests.rs": 1,
       "crates/eve-server/tests/it/rpc_client_contracts.rs": 1
@@ -30,12 +28,6 @@
   },
   "max_transport_differing_replies": 19,
   "known_rules": [
-    "rpc:dungeonInstanceCacheMgr.GetCombatAnomalyInstances",
-    "rpc:dungeonInstanceCacheMgr.GetFactionWarfareBattlefieldInstances",
-    "rpc:dungeonInstanceCacheMgr.GetFactionWarfareInstances",
-    "rpc:dungeonInstanceCacheMgr.GetIceBeltInstances",
-    "rpc:dungeonInstanceCacheMgr.GetOreAnomalyInstances",
-    "rpc:dungeonInstanceCacheMgr.GetSignatureInstances",
     "suppress:OnDamageStateChange",
     "suppress:OnSessionChanged"
   ],

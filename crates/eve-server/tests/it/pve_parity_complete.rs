@@ -6025,12 +6025,12 @@ async fn test_pve_seasonal_event_sites_and_loot_tables() {
     else {
         panic!("Expected Dict from GetCombatAnomalyInstances");
     };
-    let (_, PyRep::Dict(jita_by_dng)) = anom_dict
+    let (_, PyRep::List(jita_items)) = anom_dict
         .iter()
         .find(|(k, _)| k.as_i64() == Some(i64::from(JITA)))
         .expect("Jita entries in GetCombatAnomalyInstances")
     else {
-        panic!("Expected inner Dict for Jita");
+        panic!("Expected List of KeyVals for Jita");
     };
 
     let (crimson_did, crimson_iid) = ctx.db.with_snapshot(|snap| {
@@ -6059,9 +6059,10 @@ async fn test_pve_seasonal_event_sites_and_loot_tables() {
         crimson_dng.name
     );
     assert!(
-        jita_by_dng.iter().any(|(d, ids)| {
-            d.as_i64() == Some(i64::from(crimson_did))
-                && matches!(ids, PyRep::List(l) if l.contains(&PyRep::Integer(crimson_iid)))
+        jita_items.iter().any(|item| {
+            item.dict_get("dungeonID").and_then(PyRep::as_i64) == Some(i64::from(crimson_did))
+                && item.dict_get("instanceID").and_then(PyRep::as_i64) == Some(crimson_iid)
+                && item.dict_get("solarSystemID").and_then(PyRep::as_i64) == Some(i64::from(JITA))
         }),
         "dungeonInstanceCacheMgr.GetCombatAnomalyInstances must expose active seasonal event site"
     );

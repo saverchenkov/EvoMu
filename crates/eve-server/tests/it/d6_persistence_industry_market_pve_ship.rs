@@ -499,7 +499,14 @@ async fn test_d6_pve_progress_and_abyssal_restart_durable_across_sqlite_restart(
             .expect("surviving Guristas Watch anomaly row");
         assert_eq!([combat_row[4].as_f64().unwrap(), combat_row[5].as_f64().unwrap(), combat_row[6].as_f64().unwrap()], [30_000_000_000.0, 12_000_000_000.0, -8_000_000_000.0]);
         let anoms_cache = call(&ctx, &mut sess_p1, "dungeonInstanceCacheMgr", "GetCombatAnomalyInstances", &[]).await.expect("GetCombatAnomalyInstances after restart");
-        assert!(!format!("{anoms_cache:?}").contains("2134") && format!("{anoms_cache:?}").contains("1215"));
+        let PyRep::Dict(anoms_by_sys) = &anoms_cache else {
+            panic!("Expected Dict from GetCombatAnomalyInstances, got {anoms_cache:?}");
+        };
+        let Some((_, PyRep::List(anom_items))) = anoms_by_sys.iter().find(|(k, _)| k.as_i64() == Some(i64::from(JITA_SYSTEM_ID))) else {
+            panic!("Expected Jita KeyVal list in GetCombatAnomalyInstances, got {anoms_cache:?}");
+        };
+        assert!(!anom_items.iter().any(|it| it.dict_get("dungeonID").and_then(PyRep::as_i64) == Some(2134)));
+        assert!(anom_items.iter().any(|it| it.dict_get("dungeonID").and_then(PyRep::as_i64) == Some(1215)));
 
         let esc_list = call(&ctx, &mut sess_p1, "dungeonExplorationMgr", "GetMyEscalatingPathDetails", &[]).await.expect("GetMyEscalatingPathDetails");
         let PyRep::Rowset { columns: esc_cols, rows: esc_rows } = &esc_list else { panic!("Expected Rowset, got {esc_list:?}") };
@@ -556,8 +563,64 @@ async fn test_d6_pve_progress_and_abyssal_restart_durable_across_sqlite_restart(
         let tracker_exp = call(&ctx, &mut sess_p1, "scanMgr", "SignalTrackerRegister", &[]).await.expect("SignalTrackerRegister at +90,000s");
         assert_eq!(tracker_exp.dict_get("anomalyCount").and_then(|v| v.as_i64()), Some(0), "Expired anomalies must despawn after 24h");
         let sigs_exp = call(&ctx, &mut sess_p1, "scanMgr", "GetSignatures", &[]).await.expect("GetSignatures at +90,000s");
-        let PyRep::Rowset { rows: exp_sig_rows, .. } = &sigs_exp else { panic!("Expected Rowset") };
-        assert!(exp_sig_rows.is_empty(), "Expired cosmic signatures must despawn after 24h");
+        let PyRep::Rowset { columns: exp_sig_cols, rows: exp_sig_rows } = &sigs_exp else { panic!("Expected Rowset") };
+        let sig_id_col = exp_sig_cols
+            .iter()
+            .position(|c| c == "signatureID")
+            .expect("GetSignatures Rowset must include signatureID column");
+        let returned_sig_ids: Vec<&str> = exp_sig_rows
+            .iter()
+            .map(|r| r[sig_id_col].as_str().expect("signatureID string"))
+            .collect();
+        assert!(
+            !returned_sig_ids.contains(&hack_sig_id.as_str()),
+            "Expired signature {hack_sig_id} must despawn after 24h, got {returned_sig_ids:?}"
+        );
+        ctx.db.with_snapshot(|snap| {
+            let jita_sigs = snap
+                .cosmic_signatures
+                .get(&JITA_SYSTEM_ID)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let is_exempt_group = |sig_group: &str| {
+                sig_group.eq_ignore_ascii_case("wormhole")
+                    || matches!(sig_group, "IceBelt" | "OreAnomaly" | "Ore" | "Gas")
+            };
+            for sig_id in &returned_sig_ids {
+                let rec = jita_sigs
+                    .iter()
+                    .find(|s| s.signature_id == *sig_id)
+                    .unwrap_or_else(|| panic!("Returned signature {sig_id} missing from DB snapshot"));
+                assert!(
+                    !rec.collapsed
+                        && (rec.created_unix >= base_time + 90_000
+                            || rec.lifetime_seconds == 0
+                            || is_exempt_group(&rec.sig_group)),
+                    "Returned signature {sig_id} at +90,000s must be freshly seeded or 24h-exempt: {rec:?}"
+                );
+            }
+            assert_eq!(
+                jita_sigs
+                    .iter()
+                    .filter(|s| s.signature_id == hack_sig_id && !s.collapsed)
+                    .count(),
+                0,
+                "Expired {hack_sig_id} must be removed or collapsed in DB after 24h"
+            );
+            assert_eq!(
+                jita_sigs
+                    .iter()
+                    .filter(|s| {
+                        !s.collapsed
+                            && s.created_unix < base_time + 90_000
+                            && s.lifetime_seconds > 0
+                            && !is_exempt_group(&s.sig_group)
+                    })
+                    .count(),
+                0,
+                "All expired non-exempt Jita signatures created before +90,000s must be removed or collapsed in DB: {jita_sigs:?}"
+            );
+        });
         let esc_exp = call(&ctx, &mut sess_p1, "dungeonExplorationMgr", "GetMyEscalatingPathDetails", &[]).await.expect("GetMyEscalatingPathDetails at +90,000s");
         assert!(matches!(esc_exp, PyRep::Rowset { ref rows, .. } if rows.is_empty()), "Expired escalations must despawn after 24h: {esc_exp:?}");
     }

@@ -9,109 +9,14 @@ pub fn normalize_macho_rpc_reply(
     normalize_macho_rpc_reply_at(service, method, rpc_res, None)
 }
 
-/// MachoNet wire-compatibility adjustments with optional server Unix timestamp for
-/// time-dependent normalization (e.g. promoting elapsed industry jobs to `STATUS_READY`).
+/// MachoNet wire-compatibility pass-through for RPC replies (all legacy per-service rewrites retired under `#933`).
+/// Retains the `_now_unix` signature parameter for caller compatibility.
 pub fn normalize_macho_rpc_reply_at(
-    service: &str,
-    method: &str,
+    _service: &str,
+    _method: &str,
     rpc_res: Result<PyRep, BridgeRpcError>,
     _now_unix: Option<u64>,
 ) -> Result<PyRep, BridgeRpcError> {
-    if service == "dungeonInstanceCacheMgr" && method == "GetSignatureInstances" {
-        if let Ok(PyRep::Dict(entries)) = rpc_res {
-            let out = entries
-                .into_iter()
-                .map(|(sys_key, val)| {
-                    let count = match val {
-                        PyRep::Integer(n) => n,
-                        PyRep::List(items) => items.len() as i64,
-                        PyRep::Dict(by_dungeon) => by_dungeon
-                            .into_iter()
-                            .map(|(_, v)| match v {
-                                PyRep::List(iids) => iids.len() as i64,
-                                PyRep::Integer(n) => n,
-                                _ => 1,
-                            })
-                            .sum(),
-                        _ => 0,
-                    };
-                    (sys_key, PyRep::Integer(count))
-                })
-                .collect();
-            return Ok(PyRep::Dict(out));
-        }
-    }
-    if service == "dungeonInstanceCacheMgr"
-        && matches!(
-            method,
-            "GetCombatAnomalyInstances"
-                | "GetOreAnomalyInstances"
-                | "GetIceBeltInstances"
-                | "GetFactionWarfareInstances"
-        )
-    {
-        if let Ok(PyRep::Dict(entries)) = rpc_res {
-            let out = entries
-                .into_iter()
-                .map(|(sys_key, val)| {
-                    let mut list = Vec::new();
-                    if let PyRep::Dict(by_dungeon) = val {
-                        for (did_key, iids_val) in by_dungeon {
-                            let faction_id = match did_key.as_i64().unwrap_or(0) {
-                                2894 | 2900 | 2908 | 2911 | 9892 | 9909 => 500_002,
-                                2774 | 2789 | 2799 | 2805 | 9578 | 9736 => 500_003,
-                                2868 | 2879 | 2893 | 2903 | 9893 | 9911 => 500_004,
-                                10485 => 500_011,
-                                _ => 500_001,
-                            };
-                            if let PyRep::List(iids) = iids_val {
-                                for iid in iids {
-                                    list.push(PyRep::keyval([
-                                        ("dungeonID", did_key.clone()),
-                                        ("instanceID", iid),
-                                        ("solarSystemID", sys_key.clone()),
-                                        ("factionID", PyRep::Integer(faction_id)),
-                                    ]));
-                                }
-                            }
-                        }
-                    }
-                    (sys_key, PyRep::List(list))
-                })
-                .collect();
-            return Ok(PyRep::Dict(out));
-        }
-    }
-    if service == "dungeonInstanceCacheMgr" && method == "GetFactionWarfareBattlefieldInstances" {
-        if let Ok(PyRep::List(items)) = rpc_res {
-            let mut by_sys: std::collections::BTreeMap<i64, Vec<PyRep>> =
-                std::collections::BTreeMap::new();
-            for mut item in items {
-                let Some(sys_id) = item
-                    .dict_get("solarSystemID")
-                    .or_else(|| item.dict_get("solarsystemID"))
-                    .and_then(|v| v.as_i64())
-                    .filter(|&v| v > 0)
-                else {
-                    continue;
-                };
-                if let PyRep::KeyVal(ref mut map) = item {
-                    map.entry("dungeonID".to_string())
-                        .or_insert(PyRep::Integer(10_485));
-                    map.entry("dungeonNameID".to_string())
-                        .or_insert(PyRep::Integer(0));
-                    map.entry("factionID".to_string())
-                        .or_insert(PyRep::Integer(500_001));
-                }
-                by_sys.entry(sys_id).or_default().push(item);
-            }
-            let out = by_sys
-                .into_iter()
-                .map(|(sys_id, list)| (PyRep::Integer(sys_id), PyRep::List(list)))
-                .collect();
-            return Ok(PyRep::Dict(out));
-        }
-    }
     rpc_res
 }
 

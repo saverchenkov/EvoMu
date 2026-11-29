@@ -1762,12 +1762,8 @@ async fn handle_get_signature_instances(
     };
     if (31_000_001..=31_000_005).contains(&sys_id) {
         let hive_opt = read_pve_special_reg(ctx, |reg| reg.drifter_hives.get(&sys_id).cloned());
-        let sig_py = if let Some(hive) = hive_opt {
-            let by_dng = vec![(
-                PyRep::Integer(hive.dungeon_id as i64),
-                PyRep::List(vec![PyRep::Integer(sys_id as i64)]),
-            )];
-            PyRep::Dict(vec![(PyRep::Integer(sys_id as i64), PyRep::Dict(by_dng))])
+        let sig_py = if hive_opt.is_some() {
+            PyRep::Dict(vec![(PyRep::Integer(i64::from(sys_id)), PyRep::Integer(1))])
         } else {
             PyRep::Dict(Vec::new())
         };

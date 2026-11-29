@@ -322,11 +322,10 @@ async fn test_drifter_hives_exploration_and_loot_live() {
     .expect("GetSignatureInstances Vidette") else {
         panic!("Expected Dict");
     };
-    let Some((_, PyRep::Dict(v_dngs))) = sig_rep.iter().find(|(k, _)| k.as_i64() == Some(vidette as i64)) else {
+    let Some((_, PyRep::Integer(sig_cnt))) = sig_rep.iter().find(|(k, _)| k.as_i64() == Some(vidette as i64)) else {
         panic!("Expected Vidette signature entry");
     };
-    assert!(!v_dngs.is_empty(), "Vidette must have active hive dungeon signature");
-    assert_eq!(v_dngs[0].0.as_i64(), Some(5649));
+    assert_eq!(*sig_cnt, 1, "Vidette must have active hive dungeon signature");
 
     // Room 1: Perimeter Approach -> 2 cruiser NPCs
     let (room1_bids, room2_bids, warden_bid) = with_pve_special_reg(&ctx, |reg| {
