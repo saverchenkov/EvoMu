@@ -2020,6 +2020,10 @@ async fn rehydrated_pirate_guards_stay_navigable_stop_and_probe_sites_stay_grid_
         }
         (gids, oids)
     });
+    let rehydrated_can_id = can_ids[0];
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.item_positions.insert(rehydrated_can_id, [1_000_000.0, 0.0, 0.0]);
+    });
     wait_ball(&h1, ded_gate_id).await;
     drop(sub1);
     assert!(ctx.systems.stop_system(null_sys).await);
@@ -2028,7 +2032,7 @@ async fn rehydrated_pirate_guards_stay_navigable_stop_and_probe_sites_stay_grid_
     assert_eq!(h2.dynamic_ball_count.load(Ordering::Relaxed), 0, "idle Stop site entities keep empty system hibernatable");
 
     let pirate_npc = npc_ids[0];
-    let prop_ids: Vec<i64> = [ded_gate_id].into_iter().chain(dsg_gate_ids).chain(dsg_obj_ids).chain(can_ids).collect();
+    let prop_ids: Vec<i64> = [ded_gate_id, rehydrated_can_id].into_iter().chain(dsg_gate_ids).chain(dsg_obj_ids).collect();
     let remote_obs = 900_777_001_i64;
     let target_id = 900_777_002_i64;
     let (all_stop, pirate_nav_ok, remote_sees_hidden) = h2.test_with_ballpark_mut_async(move |bp| {
