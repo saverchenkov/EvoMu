@@ -117,12 +117,6 @@ pub(crate) fn resolve_room_recipient(
     resolve_dungeon_recipient(inst, 0)
 }
 
-pub(crate) fn wake_dungeon_system_handle(
-    systems: &crate::system_actor::SystemRegistry, sys_id: SolarSystemId,
-) -> crate::system_actor::SystemHandle {
-    systems.get_or_spawn(sys_id)
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RoomGateSpec {
     pub(crate) gate_ball_id: Option<i64>,
@@ -1842,6 +1836,15 @@ fn prepare_materialize_dungeon_room_entities(
     })
 }
 
+fn system_not_loaded_err(sys_id: SolarSystemId) -> BridgeRpcError {
+    let msg = format!("Solar system {sys_id} is not loaded");
+    BridgeRpcError::with_client_error(
+        "SystemNotLoaded",
+        msg.clone(),
+        eve_proto::ClientError::CustomInfo(msg),
+    )
+}
+
 /// Leaves `room.entered = false` (`I1`) until `on_dungeon_room_entered` marks pilot arrival.
 pub(crate) async fn materialize_dungeon_room_entities(
     ctx: &ServerContext,
@@ -1849,8 +1852,10 @@ pub(crate) async fn materialize_dungeon_room_entities(
     instance_id: i64,
     room_vec_idx: usize,
 ) -> Result<MaterializedDungeonRoomEntities, BridgeRpcError> {
+    let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+        return Err(system_not_loaded_err(sys_id));
+    };
     let prep = prepare_materialize_dungeon_room_entities(ctx, sys_id, instance_id, room_vec_idx)?;
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
     for (ball_id, pos, gate_type_id) in prep.gate_plans {
         spawn_gate_ball(&sys_handle, ball_id, pos, gate_type_id).await;
     }
@@ -1883,8 +1888,10 @@ pub(crate) fn materialize_dungeon_room_entities_sync(
     instance_id: i64,
     room_vec_idx: usize,
 ) -> Result<MaterializedDungeonRoomEntities, BridgeRpcError> {
+    let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+        return Err(system_not_loaded_err(sys_id));
+    };
     let prep = prepare_materialize_dungeon_room_entities(ctx, sys_id, instance_id, room_vec_idx)?;
-    let sys_handle = wake_dungeon_system_handle(&ctx.systems, sys_id);
     for (ball_id, pos, gate_type_id) in prep.gate_plans {
         spawn_gate_ball_sync(&sys_handle, ball_id, pos, gate_type_id);
     }
@@ -2152,7 +2159,9 @@ pub async fn reconcile_and_rematerialize_dungeon_instance(
         return 0;
     }
 
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+        return 0;
+    };
     let (gates_to_spawn, objects_to_spawn, npcs_to_spawn) =
         prepare_reconcile_dungeon_instance(ctx, &sys_handle, sys_id, instance_id);
 
@@ -2184,7 +2193,9 @@ pub(crate) fn reconcile_and_rematerialize_dungeon_instance_sync(
         return 0;
     }
 
-    let sys_handle = wake_dungeon_system_handle(&ctx.systems, sys_id);
+    let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+        return 0;
+    };
     let (gates_to_spawn, objects_to_spawn, npcs_to_spawn) =
         prepare_reconcile_dungeon_instance(ctx, &sys_handle, sys_id, instance_id);
 

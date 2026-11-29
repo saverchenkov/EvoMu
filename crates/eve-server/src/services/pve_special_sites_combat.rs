@@ -15,8 +15,12 @@ use eve_db::{IskCents, WorldRepository};
 use eve_sde::SolarSystemId;
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Weak};
+use std::collections::BTreeMap;
+#[cfg(any(test, feature = "testkit"))]
+use std::collections::HashMap;
+use std::sync::Arc;
+#[cfg(any(test, feature = "testkit"))]
+use std::sync::Weak;
 
 type CharacterId = i64;
 

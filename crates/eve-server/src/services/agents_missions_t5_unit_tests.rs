@@ -1237,6 +1237,7 @@ async fn pocket_spawned_mission_npcs_preserve_sde_ewar_reps_and_uses_synthetic_f
         );
     });
 
+    let handle = ctx.systems.get_or_spawn(sys_id);
     let spawned = crate::sp6_lifecycle::spawn_mission_wave_on_pocket_entry_for_mission_if_needed(
         &ctx,
         char_id,
@@ -1253,7 +1254,6 @@ async fn pocket_spawned_mission_npcs_preserve_sde_ewar_reps_and_uses_synthetic_f
     });
     assert_eq!(bids.len(), 2);
 
-    let handle = ctx.systems.get_or_spawn(sys_id);
     let expected_corp =
         crate::services::combat_crimewatch::combat_npc_ai::resolve_npc_corp_id_for_faction(
             &ctx, 500_002,

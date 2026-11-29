@@ -3975,11 +3975,11 @@ async fn pre_exist_p1_01_and_p2_note_01_lowsec_disruptive_lance_and_indestructib
 
     // 1. Low-sec Disruptive Lance cone hits destructible dungeon container (23):
     // must hit without Suspect/Criminal/PvP flags and set only NPC aggression timer.
+    let low_sys_h = ctx.systems.get_or_spawn(lowsec_sys);
     let mat_low = materialize_dungeon_room_entities(&ctx, lowsec_sys, inst_low, 0)
         .await
         .unwrap();
     let cont_low = mat_low.object_ids[0];
-    let low_sys_h = ctx.systems.get_or_spawn(lowsec_sys);
     let (_, cont_ball) = low_sys_h.get_ball_snapshot(cont_low).await.unwrap().unwrap();
     let now_unix = ctx.now_unix();
     let hits = execute_lancer_beam_attack(
@@ -4015,11 +4015,11 @@ async fn pre_exist_p1_01_and_p2_note_01_lowsec_disruptive_lance_and_indestructib
 
     // 2. P2-NOTE-01: Green-safety fleetmate activating Target Painter (dogmaIM.Activate) on an
     // indestructible dungeon container (is_container=true, destructible=false) in high-sec must NOT reject.
+    let high_sys_h = ctx.systems.get_or_spawn(highsec_sys);
     let mat_high = materialize_dungeon_room_entities(&ctx, highsec_sys, inst_high, 0)
         .await
         .unwrap();
     let cont_high = mat_high.object_ids[0];
-    let high_sys_h = ctx.systems.get_or_spawn(highsec_sys);
     high_sys_h
         .add_target_lock(
             green_ship,

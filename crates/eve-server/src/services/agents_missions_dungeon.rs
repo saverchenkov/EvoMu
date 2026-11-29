@@ -10,7 +10,7 @@ use crate::services::pve_dungeon_runtime::{
     apply_finish_dungeon_instance_snap, instance_is_finished, materialize_dungeon_room_entities,
     materialize_dungeon_room_entities_sync, on_dungeon_room_entered, on_dungeon_room_entered_sync,
     prune_stale_despawned_instances_in_snap, reconcile_and_rematerialize_dungeon_instance,
-    reconcile_and_rematerialize_dungeon_instance_sync, wake_dungeon_system_handle,
+    reconcile_and_rematerialize_dungeon_instance_sync,
     DungeonInstanceId, DungeonNpcGroup, DungeonNpcSpawnEntry, DungeonObjective,
     DungeonRuntimeInstance, DungeonRuntimeRoom, DungeonTemplateId, DungeonTrigger,
     DungeonTriggerAction, DungeonTriggerKind,
@@ -670,7 +670,9 @@ pub(crate) fn materialize_or_reconcile_mission_dungeon_sync(
     if !pocket_origin.is_finite() {
         return 0;
     }
-    let sys_handle = wake_dungeon_system_handle(&ctx.systems, sys_id);
+    let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+        return 0;
+    };
     let prepared = prepare_mission_pocket_actions(
         ctx, &sys_handle, char_id, sys_id, target_mission_id, pocket_origin,
     );

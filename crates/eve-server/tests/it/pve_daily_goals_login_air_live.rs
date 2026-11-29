@@ -700,6 +700,7 @@ async fn test_live_pve_login_campaign_and_mission_reward_formula() {
             .unwrap_or((agent_sys, 0))
     });
     if npcs_rem > 0 {
+        let _ = ctx.systems.get_or_spawn(m_sys);
         let _ = eve_server::sp6_lifecycle::spawn_mission_wave_on_pocket_entry_for_mission_if_needed(
             &ctx,
             char_id,
