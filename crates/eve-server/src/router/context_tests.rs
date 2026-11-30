@@ -301,25 +301,22 @@ async fn advance_secs_expires_jetcans_moon_extractions_and_delivers_moon_probes(
     });
 
     // Register two moon probes: one hitting valid_moon_id (arrives at now + 3600) and one kept in flight
-    {
-        let mut probes = ctx.active_moon_probes.write().unwrap();
-        probes.push(ActiveMoonSurveyProbe {
-            probe_id: 7001,
-            probe_type_id: 47_908,
-            owner_char_id: char_id,
-            solar_system_id: sys_id,
-            hit_moon_id: Some(valid_moon_id),
-            arrival_unix_secs: now + 3600,
-        });
-        probes.push(ActiveMoonSurveyProbe {
-            probe_id: 7002,
-            probe_type_id: 47_908,
-            owner_char_id: char_id,
-            solar_system_id: sys_id,
-            hit_moon_id: Some(999_999_999),
-            arrival_unix_secs: now + 7200,
-        });
-    }
+    ctx.systems.push_moon_probe_for_system_sync(ActiveMoonSurveyProbe {
+        probe_id: 7001,
+        probe_type_id: 47_908,
+        owner_char_id: char_id,
+        solar_system_id: sys_id,
+        hit_moon_id: Some(valid_moon_id),
+        arrival_unix_secs: now + 3600,
+    });
+    ctx.systems.push_moon_probe_for_system_sync(ActiveMoonSurveyProbe {
+        probe_id: 7002,
+        probe_type_id: 47_908,
+        owner_char_id: char_id,
+        solar_system_id: sys_id,
+        hit_moon_id: Some(999_999_999),
+        arrival_unix_secs: now + 7200,
+    });
 
     // At +3599s, neither jetcan nor moon extraction nor probe 7001 has expired/arrived
     ctx.advance_secs(3599);
@@ -328,7 +325,7 @@ async fn advance_secs_expires_jetcans_moon_extractions_and_delivers_moon_probes(
         assert!(snap.items.contains_key(&inside_item_id));
         assert_eq!(snap.moon_extractions[&struct_id].status, "Fractured");
     });
-    assert_eq!(ctx.active_moon_probes.read().unwrap().len(), 2);
+    assert_eq!(ctx.systems.snapshot_all_moon_probes().len(), 2);
 
     // At +1s (total +3600s), jetcan_id and inside_item_id despawn, fresh_jetcan_id remains,
     // moon extraction decays, and probe 7001 arrives while probe 7002 stays in flight
@@ -342,7 +339,7 @@ async fn advance_secs_expires_jetcans_moon_extractions_and_delivers_moon_probes(
         assert!(snap.moon_extractions[&struct_id].spawned_asteroid_ids.is_empty());
         assert!(!snap.asteroids.contains_key(&ast_id));
     });
-    assert_eq!(ctx.active_moon_probes.read().unwrap().len(), 1);
+    assert_eq!(ctx.systems.snapshot_all_moon_probes().len(), 1);
 }
 
 #[tokio::test]
@@ -1630,6 +1627,9 @@ fn server_context_lock_guarded_field_ratchet_and_no_warp_maps() {
         "module_reload_sim_deadlines:",
         "tactical_state:",
         "mining_cycles:",
+        "active_scanner_probes:",
+        "active_probe_scan_contexts:",
+        "active_moon_probes:",
     ] {
         assert!(
             !ctx_body.contains(forbidden),
@@ -1678,8 +1678,8 @@ fn server_context_lock_guarded_field_ratchet_and_no_warp_maps() {
         .filter(|f| f.contains("Mutex<") || f.contains("RwLock<"))
         .count();
     assert!(
-        locked_fields <= 29,
-        "ServerContext lock-guarded field count regressed above 29: {locked_fields} (#1541)"
+        locked_fields <= 26,
+        "ServerContext lock-guarded field count regressed above 26: {locked_fields} (#1541)"
     );
 }
 

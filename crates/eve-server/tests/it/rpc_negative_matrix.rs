@@ -1365,13 +1365,14 @@ fn capture_target_b_runtime(fix: &MatrixFixture) -> TargetBRuntimeSlice {
         .filter(|c| c.char_id == CHAR_B_ID || b_ships.contains(&c.ship_id))
         .map(|c| c.module_id)
         .collect();
-    let scanner_probes = {
-        let sp = fix.ctx.active_scanner_probes.read().expect("scanner_probes");
-        sp.iter()
-            .filter(|(_, p)| p.owner_char_id == CHAR_B_ID || b_ships.contains(&p.ship_id))
-            .map(|(&pid, _)| pid)
-            .collect()
-    };
+    let scanner_probes = fix
+        .ctx
+        .systems
+        .snapshot_all_scanner_probes()
+        .into_iter()
+        .filter(|(_, p)| p.owner_char_id == CHAR_B_ID || b_ships.contains(&p.ship_id))
+        .map(|(pid, _)| pid)
+        .collect();
     let (
         lance_caster_locks_count,
         lance_victim_debuffs_count,
@@ -1519,8 +1520,8 @@ async fn capture_ballpark_snapshot(ctx: &ServerContext, sys_id: SolarSystemId) -
 
 fn current_ephemeral_counts(ctx: &ServerContext) -> [usize; 7] {
     let c0 = ctx.systems.all_mining_cycles().len();
-    let c1 = ctx.active_scanner_probes.read().expect("probes").len();
-    let c2 = ctx.active_moon_probes.read().expect("moon_probes").len();
+    let c1 = ctx.systems.snapshot_all_scanner_probes().len();
+    let c2 = ctx.systems.snapshot_all_moon_probes().len();
     let c3 = ctx
         .db
         .with_snapshot(|s| s.mining_and_ess_state.phased_asteroid_fields.len());
@@ -1769,16 +1770,8 @@ async fn restore_world_state(
         .write()
         .expect("global_config_values") = base.global_config_values.clone();
     fix.ctx.systems.clear_all_mining_cycles_sync();
-    fix.ctx
-        .active_scanner_probes
-        .write()
-        .expect("probes")
-        .clear();
-    fix.ctx
-        .active_moon_probes
-        .write()
-        .expect("moon_probes")
-        .clear();
+    fix.ctx.systems.clear_all_scanner_probes_sync();
+    fix.ctx.systems.replace_all_moon_probes_sync(Vec::new());
     if fix
         .ctx
         .db

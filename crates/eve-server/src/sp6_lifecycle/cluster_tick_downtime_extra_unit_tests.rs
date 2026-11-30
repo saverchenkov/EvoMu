@@ -330,25 +330,27 @@ async fn downtime_probe_recovery_cargo_fallback_expired_missing_ship_and_safe_lo
         warp_end_ft: None,
     };
 
-    {
-        let mut map = ctx.active_scanner_probes.write().unwrap();
-        // 1. Expired probe (purged)
-        map.insert(955_901, mk_probe(955_901, ship_id, 1, now_unix - 4_000));
-        // 2. Missing ship probe (unrecovered)
-        map.insert(955_902, mk_probe(955_902, missing_ship_id, 1, now_unix));
-        // 3 & 4. Two valid probes for ship_id with no launcher -> Cargo fallback (creates stack + merges stack)
-        map.insert(955_903, mk_probe(955_903, ship_id, 1, now_unix));
-        map.insert(955_904, mk_probe(955_904, ship_id, 1, now_unix));
-        // 5. Full cargo ship probe -> unrecovered
-        map.insert(955_905, mk_probe(955_905, full_ship_id, 1, now_unix));
-    }
+    crate::probe_test_helpers::seed_probes(
+        &ctx,
+        [
+            // 1. Expired probe (purged)
+            mk_probe(955_901, ship_id, 1, now_unix - 4_000),
+            // 2. Missing ship probe (unrecovered)
+            mk_probe(955_902, missing_ship_id, 1, now_unix),
+            // 3 & 4. Two valid probes for ship_id with no launcher -> Cargo fallback (creates stack + merges stack)
+            mk_probe(955_903, ship_id, 1, now_unix),
+            mk_probe(955_904, ship_id, 1, now_unix),
+            // 5. Full cargo ship probe -> unrecovered
+            mk_probe(955_905, full_ship_id, 1, now_unix),
+        ],
+    );
 
     let (recovered, purged) =
         crate::sp6_lifecycle::cluster_tick_downtime::recover_scanner_probes_on_downtime(&ctx);
     assert_eq!(recovered, 2);
     assert_eq!(purged, 1);
-    assert!(ctx.active_scanner_probes.read().unwrap().contains_key(&955_902));
-    assert!(ctx.active_scanner_probes.read().unwrap().contains_key(&955_905));
+    assert!(crate::probe_test_helpers::contains_probe(&ctx, 955_902));
+    assert!(crate::probe_test_helpers::contains_probe(&ctx, 955_905));
 
     // Test disconnect_safe_logoff_sessions with active online session and bound_objects entry
     ctx.db

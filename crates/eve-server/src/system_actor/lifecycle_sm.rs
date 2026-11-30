@@ -89,6 +89,10 @@ pub(crate) struct LifecycleTestHooks {
         RankedMutex<Option<Arc<dyn Fn(SolarSystemId, u64) + Send + Sync>>, RANK_LEAF>,
     pub(in crate::system_actor) before_stop_finish_hook:
         RankedMutex<Option<Arc<dyn Fn(SolarSystemId, u64) + Send + Sync>>, RANK_LEAF>,
+    pub(in crate::system_actor) before_probe_view_borrow_hook:
+        RankedMutex<Option<Arc<dyn Fn(SolarSystemId) + Send + Sync>>, RANK_LEAF>,
+    pub(in crate::system_actor) after_shutdown_view_clear_hook:
+        Arc<RankedMutex<Option<Arc<dyn Fn(SolarSystemId) + Send + Sync>>, RANK_LEAF>>,
     pub(in crate::system_actor) force_publish_wouldblock: AtomicBool,
     pub(in crate::system_actor) gate_wait_timeout: RankedMutex<Option<Duration>, RANK_LEAF>,
 }
@@ -103,6 +107,8 @@ impl Default for LifecycleTestHooks {
             after_loading_apply_hook: RankedMutex::new(None),
             before_evict_commit_hook: RankedMutex::new(None),
             before_stop_finish_hook: RankedMutex::new(None),
+            before_probe_view_borrow_hook: RankedMutex::new(None),
+            after_shutdown_view_clear_hook: Arc::new(RankedMutex::new(None)),
             force_publish_wouldblock: AtomicBool::new(false),
             gate_wait_timeout: RankedMutex::new(None),
         }
@@ -127,6 +133,7 @@ pub(crate) enum SystemLifecycleSlot {
     Stopping {
         generation: u64,
         gate: Arc<LifecycleGate>,
+        view_rx: tokio::sync::watch::Receiver<Arc<SystemView>>,
     },
 }
 
@@ -146,12 +153,54 @@ impl SystemLifecycleSlot {
             _ => None,
         }
     }
+
+    pub(in crate::system_actor) fn probe_slot_access(&self) -> ProbeSlotAccess<'_> {
+        match self {
+            Self::Live { handle, .. }
+                if handle.cmd_tx.is_closed() || !handle.probes_flushed_gate.is_pending() =>
+            {
+                ProbeSlotAccess::ColdReady
+            }
+            Self::Live { handle, .. }
+                if handle.actor_shutting_down.load(std::sync::atomic::Ordering::Acquire) =>
+            {
+                ProbeSlotAccess::Flushing(&handle.probes_flushed_gate)
+            }
+            Self::Live { handle, .. } => ProbeSlotAccess::Live(handle.as_ref()),
+            Self::Stopping { gate, .. } if gate.is_pending() => ProbeSlotAccess::Flushing(gate),
+            _ => ProbeSlotAccess::ColdReady,
+        }
+    }
+
+    pub(in crate::system_actor) fn probe_view_rx(
+        &self,
+    ) -> Option<&tokio::sync::watch::Receiver<Arc<SystemView>>> {
+        match self {
+            Self::Live { handle, .. } => Some(&handle.view_rx),
+            Self::Stopping { view_rx, .. } => Some(view_rx),
+            _ => None,
+        }
+    }
+}
+
+pub(in crate::system_actor) enum ProbeSlotAccess<'a> {
+    Live(&'a SystemHandle),
+    Flushing(&'a Arc<LifecycleGate>),
+    ColdReady,
 }
 
 pub(in crate::system_actor) enum FighterColdProbe {
     Live(SystemHandle),
     WaitGate(Arc<LifecycleGate>),
     ColdReady,
+}
+
+pub(in crate::system_actor) enum ProbeColdOrLive<'a> {
+    Live(SystemHandle),
+    WaitGate(Arc<LifecycleGate>),
+    PendingWhileLockedLoadingOrPublishing(SystemsReadGuard<'a>),
+    PendingWhileLockedStopping,
+    ColdReady(SystemsReadGuard<'a>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -161,7 +210,7 @@ enum GateKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GateResolution {
+pub(in crate::system_actor) enum GateResolution {
     Pending,
     Ready,
     SettledToCold,
@@ -194,7 +243,7 @@ impl LifecycleGate {
         }
     }
 
-    fn new_stopping() -> Self {
+    pub(in crate::system_actor) fn new_stopping() -> Self {
         Self {
             kind: GateKind::Stopping,
             state: Mutex::new(GateResolution::Pending),
@@ -210,6 +259,10 @@ impl LifecycleGate {
 
     fn needs_handle_flush(&self) -> bool {
         self.needs_handle_flush.load(Ordering::Acquire)
+    }
+
+    pub(in crate::system_actor) fn is_pending(&self) -> bool {
+        matches!(self.current_resolution(), GateResolution::Pending)
     }
 
     fn current_resolution(&self) -> GateResolution {
@@ -233,7 +286,7 @@ impl LifecycleGate {
         Ok(())
     }
 
-    fn resolve(&self, resolution: GateResolution) {
+    pub(in crate::system_actor) fn resolve(&self, resolution: GateResolution) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(*guard, GateResolution::Pending) {
             *guard = resolution;
@@ -274,7 +327,7 @@ impl LifecycleGate {
     /// Must only be invoked AFTER releasing `SystemRegistry::systems` and never while holding
     /// ranked locks or DB write locks (`R1-03`). Uses `block_in_place` on Tokio multi-thread
     /// workers and fails closed on `current_thread` runtimes (`BF-02`).
-    fn wait_for_slot_with_timeout(
+    pub(in crate::system_actor) fn wait_for_slot_with_timeout(
         &self,
         solar_system_id: SolarSystemId,
         timeout: Duration,
@@ -303,7 +356,7 @@ impl LifecycleGate {
         }
     }
 
-    async fn wait_async_with_timeout(
+    pub(in crate::system_actor) async fn wait_async_with_timeout(
         &self,
         solar_system_id: SolarSystemId,
         timeout: Duration,
@@ -798,7 +851,7 @@ impl StopOrigin {
     }
 }
 
-enum SystemsReadGuard<'a> {
+pub(in crate::system_actor) enum SystemsReadGuard<'a> {
     Ranked(RankedRwLockReadGuard<'a, HashMap<SolarSystemId, SystemLifecycleSlot>, { RANK_SYSTEM_REGISTRY }>),
     Unranked(std::sync::RwLockReadGuard<'a, HashMap<SolarSystemId, SystemLifecycleSlot>>),
 }
@@ -836,6 +889,19 @@ impl std::ops::DerefMut for SystemsWriteGuard<'_> {
             Self::Ranked(g) => g,
             Self::Unranked(g) => g,
         }
+    }
+}
+
+pub(in crate::system_actor) fn read_systems_slot_map_from(
+    systems: &RankedRwLock<HashMap<SolarSystemId, SystemLifecycleSlot>, { RANK_SYSTEM_REGISTRY }>,
+) -> SystemsReadGuard<'_> {
+    if held_lock_ranks()
+        .iter()
+        .any(|&r| r >= RANK_SYSTEM_REGISTRY)
+    {
+        SystemsReadGuard::Unranked(systems.read_unranked().unwrap_or_else(|e| e.into_inner()))
+    } else {
+        SystemsReadGuard::Ranked(systems.read().unwrap_or_else(|e| e.into_inner()))
     }
 }
 
@@ -1149,19 +1215,8 @@ impl SystemRegistry {
         }
     }
 
-    fn read_systems_slot_map(&self) -> SystemsReadGuard<'_> {
-        if held_lock_ranks()
-            .iter()
-            .any(|&r| r >= RANK_SYSTEM_REGISTRY)
-        {
-            SystemsReadGuard::Unranked(
-                self.systems
-                    .read_unranked()
-                    .unwrap_or_else(|e| e.into_inner()),
-            )
-        } else {
-            SystemsReadGuard::Ranked(self.systems.read().unwrap_or_else(|e| e.into_inner()))
-        }
+    pub(in crate::system_actor) fn read_systems_slot_map(&self) -> SystemsReadGuard<'_> {
+        read_systems_slot_map_from(&self.systems)
     }
 
     fn write_systems_for_publish(
@@ -1543,8 +1598,16 @@ impl SystemRegistry {
             .slot_for(solar_system_id)
             .begin_stopping(dead_gen);
         persist_gate.inner.lock().unwrap_or_else(|e| e.into_inner()).phase = CooldownGatePhase::Stopping;
+        let stop_view_rx = handle.view_rx.clone();
         self.record_handle_sim_time_monotonic(solar_system_id, &handle);
-        guard.insert(solar_system_id, SystemLifecycleSlot::Stopping { generation: dead_gen, gate: Arc::clone(&gate) });
+        guard.insert(
+            solar_system_id,
+            SystemLifecycleSlot::Stopping {
+                generation: dead_gen,
+                gate: Arc::clone(&gate),
+                view_rx: stop_view_rx,
+            },
+        );
         drop(guard);
         self.reclaim_dead_live_stopping_slot(solar_system_id, dead_gen, handle, &gate);
         Ok(())
@@ -1880,6 +1943,62 @@ impl SystemRegistry {
             }
             self.commit_staged_seed_claims(solar_system_id, staged_claims);
             self.fighter_persist.slot_for(solar_system_id).mark_live(generation);
+            let _probe_seq_guard = self.enter_scanner_probe_mutation_guard();
+            let (cold_scanner, cold_moon, cold_scan_contexts, scanner_epoch, moon_epoch) =
+                self.drain_cold_probes_for_publish(solar_system_id);
+            let adopted = crate::system_actor::types::AdoptedColdProbes {
+                scanner: cold_scanner,
+                moon: cold_moon,
+                scan_contexts: cold_scan_contexts,
+                scanner_epoch,
+                moon_epoch,
+            };
+            let mut adopted_ok = false;
+            handle_arc.view_tx.send_modify(|v| {
+                let mut handoff = handle_arc
+                    .pending_cold_probes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if matches!(
+                    *handoff,
+                    crate::system_actor::types::ColdProbeHandoffState::AwaitingPublish
+                ) {
+                    let has_probes = !adopted.scanner.is_empty()
+                        || !adopted.moon.is_empty()
+                        || !adopted.scan_contexts.is_empty()
+                        || adopted.scanner_epoch > 0
+                        || adopted.moon_epoch > 0;
+                    *handoff = crate::system_actor::types::ColdProbeHandoffState::PendingAdoption(
+                        adopted.clone(),
+                    );
+                    if has_probes {
+                        let view = Arc::make_mut(v);
+                        view.scanner_probe_epoch =
+                            view.scanner_probe_epoch.max(adopted.scanner_epoch);
+                        view.moon_probe_epoch = view.moon_probe_epoch.max(adopted.moon_epoch);
+                        if !adopted.scanner.is_empty() {
+                            view.active_scanner_probes = adopted.scanner.clone();
+                        }
+                        if !adopted.moon.is_empty() {
+                            view.active_moon_probes = adopted.moon.clone();
+                        }
+                        if !adopted.scan_contexts.is_empty() {
+                            view.active_probe_scan_contexts = adopted.scan_contexts.clone();
+                        }
+                    }
+                    adopted_ok = true;
+                }
+            });
+            if !adopted_ok {
+                self.restore_cold_probes_after_closed_publish(
+                    solar_system_id,
+                    adopted.scanner,
+                    adopted.moon,
+                    adopted.scan_contexts,
+                    adopted.scanner_epoch,
+                    adopted.moon_epoch,
+                );
+            }
             let published_handle = (*handle_arc).clone();
             guard.insert(solar_system_id, SystemLifecycleSlot::Live { generation, handle: handle_arc });
             loading_guard.disarm();
@@ -2021,12 +2140,14 @@ impl SystemRegistry {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .phase = CooldownGatePhase::Stopping;
+        let stop_view_rx = handle.view_rx.clone();
         self.record_handle_sim_time_monotonic(solar_system_id, &handle);
         guard.insert(
             solar_system_id,
             SystemLifecycleSlot::Stopping {
                 generation,
                 gate: Arc::clone(&gate),
+                view_rx: stop_view_rx,
             },
         );
         drop(guard);
@@ -2298,6 +2419,87 @@ impl SystemRegistry {
         }
     }
 
+    pub(in crate::system_actor) fn probe_system_cold_or_live_for_probes(
+        &self,
+        solar_system_id: SolarSystemId,
+    ) -> ProbeColdOrLive<'_> {
+        let locks_held = !held_lock_ranks().is_empty();
+        let sys_guard = self.read_systems_slot_map();
+        enum Outcome {
+            Live(SystemHandle),
+            WaitGate(Arc<LifecycleGate>),
+            PendingLockedLoadingOrPub,
+            PendingLockedStopping,
+            Cold,
+        }
+        let outcome = match sys_guard.get(&solar_system_id) {
+            Some(SystemLifecycleSlot::Loading { gate, .. })
+            | Some(SystemLifecycleSlot::Publishing { gate, .. }) => {
+                if locks_held {
+                    Outcome::PendingLockedLoadingOrPub
+                } else if matches!(gate.current_resolution(), GateResolution::Pending) {
+                    Outcome::WaitGate(Arc::clone(gate))
+                } else {
+                    Outcome::Cold
+                }
+            }
+            Some(slot) => match slot.probe_slot_access() {
+                ProbeSlotAccess::Live(handle) => Outcome::Live(handle.clone()),
+                ProbeSlotAccess::Flushing(gate) => {
+                    if locks_held {
+                        Outcome::PendingLockedStopping
+                    } else {
+                        Outcome::WaitGate(Arc::clone(gate))
+                    }
+                }
+                ProbeSlotAccess::ColdReady => Outcome::Cold,
+            },
+            None => Outcome::Cold,
+        };
+        match outcome {
+            Outcome::Live(handle) => {
+                drop(sys_guard);
+                ProbeColdOrLive::Live(handle)
+            }
+            Outcome::WaitGate(gate) => {
+                drop(sys_guard);
+                ProbeColdOrLive::WaitGate(gate)
+            }
+            Outcome::PendingLockedStopping => {
+                drop(sys_guard);
+                ProbeColdOrLive::PendingWhileLockedStopping
+            }
+            Outcome::PendingLockedLoadingOrPub => {
+                ProbeColdOrLive::PendingWhileLockedLoadingOrPublishing(sys_guard)
+            }
+            Outcome::Cold => ProbeColdOrLive::ColdReady(sys_guard),
+        }
+    }
+
+    pub(in crate::system_actor) fn collect_pending_probe_transition_gates(
+        &self,
+    ) -> Vec<(SolarSystemId, Arc<LifecycleGate>)> {
+        if !held_lock_ranks().is_empty() {
+            return Vec::new();
+        }
+        let sys_guard = self.read_systems_slot_map();
+        sys_guard
+            .iter()
+            .filter_map(|(&sys_id, slot)| match slot {
+                SystemLifecycleSlot::Loading { gate, .. }
+                | SystemLifecycleSlot::Publishing { gate, .. }
+                    if matches!(gate.current_resolution(), GateResolution::Pending) =>
+                {
+                    Some((sys_id, Arc::clone(gate)))
+                }
+                _ => match slot.probe_slot_access() {
+                    ProbeSlotAccess::Flushing(gate) => Some((sys_id, Arc::clone(gate))),
+                    _ => None,
+                },
+            })
+            .collect()
+    }
+
     pub(in crate::system_actor) fn wait_fighter_gate_sync(
         &self,
         solar_system_id: SolarSystemId,
@@ -2463,6 +2665,30 @@ impl SystemRegistry {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_before_probe_view_borrow_hook_for_test(
+        &self,
+        hook: Option<Arc<dyn Fn(SolarSystemId) + Send + Sync>>,
+    ) {
+        *self
+            .lifecycle_test_hooks
+            .before_probe_view_borrow_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_after_shutdown_view_clear_hook_for_test(
+        &self,
+        hook: Option<Arc<dyn Fn(SolarSystemId) + Send + Sync>>,
+    ) {
+        *self
+            .lifecycle_test_hooks
+            .after_shutdown_view_clear_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    #[cfg(test)]
     pub(in crate::system_actor) fn seed_aborted_loading_slot_for_test(&self, solar_system_id: SolarSystemId) {
         let (generation, gate) = (self.allocate_lifecycle_generation(), Arc::new(LifecycleGate::new_loading()));
         gate.resolve(GateResolution::Aborted);
@@ -2571,6 +2797,98 @@ impl SystemRegistry {
         guard.insert(
             solar_system_id,
             SystemLifecycleSlot::Live { generation, handle: Arc::new(handle) },
+        );
+    }
+
+    #[cfg(test)]
+    pub(in crate::system_actor) async fn publish_closed_handle_for_probe_test(
+        &self,
+        solar_system_id: SolarSystemId,
+    ) {
+        self.publish_closed_handle_with_mode_for_probe_test(solar_system_id, false)
+            .await;
+    }
+
+    #[cfg(test)]
+    pub(in crate::system_actor) async fn publish_closed_handle_with_mode_for_probe_test(
+        &self,
+        solar_system_id: SolarSystemId,
+        mark_published_live: bool,
+    ) {
+        let rt_handle = tokio::runtime::Handle::current();
+        let generation = self.allocate_lifecycle_generation();
+        let gate = Arc::new(LifecycleGate::new_loading());
+        let persist_gate = self.cooldown_persist_gate(solar_system_id);
+        {
+            let mut guard = self.systems.write().unwrap_or_else(|e| e.into_inner());
+            if let Ok(mut telem) = self.lifecycle_telemetry.write() {
+                telem.record_claim_loading(
+                    solar_system_id,
+                    generation,
+                    SystemLifecycleState::Cold,
+                    &SystemWakeReason::LegacyGetOrSpawn,
+                    "claim_loading",
+                );
+            }
+            self.fighter_persist
+                .slot_for(solar_system_id)
+                .begin_loading(generation);
+            persist_gate
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .phase = CooldownGatePhase::Loading;
+            guard.insert(
+                solar_system_id,
+                SystemLifecycleSlot::Loading {
+                    generation,
+                    gate: Arc::clone(&gate),
+                },
+            );
+        }
+        let mut loading_guard = LoadingSlotGuard::new(
+            self,
+            solar_system_id,
+            generation,
+            Arc::clone(&gate),
+            persist_gate,
+        );
+        let mut prepared = self
+            .prepare_system_activation(
+                solar_system_id,
+                generation,
+                &SystemWakeReason::LegacyGetOrSpawn,
+            )
+            .expect("prepare activation");
+        let staged_claims = std::mem::take(&mut prepared.staged_claims);
+        let staged_cbs = std::mem::take(&mut prepared.staged_post_commit_callbacks);
+        let (handle, _) = self.spawn_prepared_system_actor(&rt_handle, prepared);
+        if mark_published_live {
+            let _ = handle.step_manual(0.1).await;
+            assert!(
+                matches!(
+                    *handle.pending_cold_probes.lock().unwrap_or_else(|e| e.into_inner()),
+                    crate::system_actor::types::ColdProbeHandoffState::AwaitingPublish
+                ),
+                "actor step before publish must preserve AwaitingPublish"
+            );
+            handle
+                .published_live
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = handle.cmd_tx.send(SystemCommand::ShutdownActor { reply: tx }).await;
+        let _ = rx.await;
+        handle.cmd_tx.closed().await;
+        let _ = self.publish_loading_slot(
+            solar_system_id,
+            generation,
+            &gate,
+            handle,
+            &SystemWakeReason::LegacyGetOrSpawn,
+            staged_claims,
+            staged_cbs,
+            &mut loading_guard,
         );
     }
 }

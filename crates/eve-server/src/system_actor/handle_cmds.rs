@@ -7,15 +7,15 @@ use super::{
     belts, celestials, cycles, cycles_tackle, defer_barrier_cmd_reply, defer_reply, drones,
     ewar_cooldowns, missiles, post_unlock, protection, sync_ball_positions, ActiveNaniteRepair,
     ActorExecCtx, AsteroidState, CharacterId, CooldownPersistGate, ExternalActiveModuleOp,
-    PendingCycleAction, PendingDestroyedOutbox, StepFullTickOutput, SystemActorState,
-    SystemCommand, SystemHandle, SystemView, TargetLockCompletedHook, TickBroadcast,
-    TryRepairCombatOutcome, WarpStateMutOp,
+    PendingCycleAction, PendingDestroyedOutbox, ScannerProbeMutOp, StepFullTickOutput,
+    SystemActorState, SystemCommand, SystemHandle, SystemView, TargetLockCompletedHook,
+    TickBroadcast, TryRepairCombatOutcome, WarpStateMutOp,
 };
 use eve_db::lock_rank::{held_lock_ranks, AnyRwLock, RankedRwLock, RANK_LEAF};
 use eve_destiny::{Ball, BallId, Ballpark, CombatState, DestinyEvent, MovementMode, SlimItemMeta};
 use eve_sde::SolarSystemId;
 use glam::DVec3;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -156,7 +156,12 @@ fn publish_view_snapshot(
     tidi: f64,
 ) {
     let next = SystemView::from_ballpark(bp, Some(st), tidi, None);
-    celestials::send_view_preserving_atomic_tidi(view_tx, tidi_factor_bits, next);
+    celestials::send_view_preserving_atomic_tidi(
+        view_tx,
+        tidi_factor_bits,
+        st.pending_cold_probes.as_deref(),
+        next,
+    );
 }
 
 pub(in crate::system_actor) fn refresh_stargate_activation_in_ctx(
@@ -1122,6 +1127,97 @@ pub(in crate::system_actor) fn handle_sync_handle_command(
             defer_reply(exec_ctx.deferred_replies, reply, ());
             None
         }
+        SystemCommand::MutateScannerProbes { op, reply } => {
+            op.run(&mut exec_ctx.actor_st.active_scanner_probes);
+            defer_reply(exec_ctx.deferred_replies, reply, ());
+            None
+        }
+        SystemCommand::PushProbeScanContext {
+            char_id,
+            scan_ctx,
+            reply,
+        } => {
+            push_probe_scan_context_in_map(
+                &mut exec_ctx.actor_st.active_probe_scan_contexts,
+                char_id,
+                scan_ctx,
+            );
+            defer_reply(exec_ctx.deferred_replies, reply, ());
+            None
+        }
+        SystemCommand::TakeMatchingProbeScanContext {
+            char_id,
+            probe_ids,
+            reply,
+        } => {
+            let matched = take_matching_probe_scan_context_in_map(
+                &mut exec_ctx.actor_st.active_probe_scan_contexts,
+                char_id,
+                &probe_ids,
+            );
+            defer_reply(exec_ctx.deferred_replies, reply, matched);
+            None
+        }
+        SystemCommand::PruneProbeIdsFromScanContexts {
+            char_id,
+            removed_ids,
+            reply,
+        } => {
+            prune_probe_ids_from_scan_contexts_in_map(
+                &mut exec_ctx.actor_st.active_probe_scan_contexts,
+                char_id,
+                &removed_ids,
+            );
+            defer_reply(exec_ctx.deferred_replies, reply, ());
+            None
+        }
+        SystemCommand::ReconcileProbeScanContexts {
+            char_id,
+            session_id,
+            clear_overlapping_ids,
+            live_probe_ids,
+            cur_state,
+            reply,
+        } => {
+            let res = reconcile_probe_scan_contexts_in_map(
+                &mut exec_ctx.actor_st.active_probe_scan_contexts,
+                char_id,
+                session_id,
+                clear_overlapping_ids.as_ref(),
+                &live_probe_ids,
+                cur_state.as_ref(),
+            );
+            defer_reply(exec_ctx.deferred_replies, reply, res);
+            None
+        }
+        SystemCommand::ClearProbeScanContexts { reply } => {
+            exec_ctx.actor_st.active_probe_scan_contexts.clear();
+            defer_reply(exec_ctx.deferred_replies, reply, ());
+            None
+        }
+        SystemCommand::PushMoonProbe { probe, reply } => {
+            exec_ctx.actor_st.active_moon_probes.push(probe);
+            defer_reply(exec_ctx.deferred_replies, reply, ());
+            None
+        }
+        SystemCommand::DrainArrivedMoonProbes { now_unix, reply } => {
+            let arrived = drain_arrived_moon_probes_in_vec(
+                &mut exec_ctx.actor_st.active_moon_probes,
+                now_unix,
+            );
+            defer_reply(exec_ctx.deferred_replies, reply, arrived);
+            None
+        }
+        SystemCommand::ReplaceMoonProbes { probes, epoch, reply, .. } => {
+            let _ = apply_replace_moon_probes_in_state(exec_ctx.actor_st, probes, epoch);
+            defer_reply(exec_ctx.deferred_replies, reply, ());
+            None
+        }
+        SystemCommand::ReplaceScannerProbes { probes, epoch, reply, .. } => {
+            let _ = apply_replace_scanner_probes_in_state(exec_ctx.actor_st, probes, epoch);
+            defer_reply(exec_ctx.deferred_replies, reply, ());
+            None
+        }
         other => Some(other),
     }
 }
@@ -1889,4 +1985,549 @@ impl SystemHandle {
         cycle.cycle_start_ms = cycle_start_ms;
         self.update_mining_cycle_if_present_sync(cycle).unwrap_or(false)
     }
+
+    pub(in crate::system_actor) fn try_mutate_scanner_probes_op_sync(
+        &self,
+        op: ScannerProbeMutOp,
+    ) -> ActorProbeDispatch<(), ScannerProbeMutOp> {
+        match ball_ops::dispatch_actor_sync_reply_recover_closed(
+            self,
+            "MutateScannerProbes",
+            ACTOR_CMD_TIMEOUT,
+            op,
+            |op, reply| SystemCommand::MutateScannerProbes { op, reply },
+        ) {
+            ball_ops::ActorSyncDispatch::Done(()) => ActorProbeDispatch::Done(()),
+            ball_ops::ActorSyncDispatch::ClosedBeforeEnqueue(cmd) => match *cmd {
+                SystemCommand::MutateScannerProbes { op, .. } => {
+                    ActorProbeDispatch::ClosedBeforeEnqueue(op)
+                }
+                _ => unreachable!("MutateScannerProbes variant sent above"),
+            },
+            ball_ops::ActorSyncDispatch::FailedOrTimedOut(e) => {
+                ActorProbeDispatch::FailedOrTimedOut(e)
+            }
+        }
+    }
+
+    pub(in crate::system_actor) fn try_mutate_scanner_probes_fn_sync<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut HashMap<i64, crate::router::ActiveScannerProbe>) -> R + Send + 'static,
+    ) -> ActorProbeDispatch<R, ()> {
+        let slot: Arc<std::sync::Mutex<Option<R>>> = Arc::new(std::sync::Mutex::new(None));
+        let slot_cb = Arc::clone(&slot);
+        let op = ScannerProbeMutOp::new(move |probes| {
+            let val = f(probes);
+            *slot_cb.lock().unwrap_or_else(|e| e.into_inner()) = Some(val);
+        });
+        match self.try_mutate_scanner_probes_op_sync(op) {
+            ActorProbeDispatch::Done(()) => {
+                match slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    Some(v) => ActorProbeDispatch::Done(v),
+                    None => ActorProbeDispatch::FailedOrTimedOut(
+                        "MutateScannerProbes completed without populating result slot".into(),
+                    ),
+                }
+            }
+            ActorProbeDispatch::ClosedBeforeEnqueue(_) => {
+                ActorProbeDispatch::ClosedBeforeEnqueue(())
+            }
+            ActorProbeDispatch::FailedOrTimedOut(e) => ActorProbeDispatch::FailedOrTimedOut(e),
+        }
+    }
+
+    pub(in crate::system_actor) fn replace_scanner_probes_sync_with_epoch_recover(
+        &self,
+        replacement: HashMap<i64, crate::router::ActiveScannerProbe>,
+        epoch: u64,
+        on_closed: Option<Box<dyn FnOnce(SystemCommand) + Send + 'static>>,
+    ) -> bool {
+        self.send_unit_cmd_sync_or_fire_and_forget_with_closed_recovery(
+            "ReplaceScannerProbes",
+            (replacement, epoch),
+            |(probes, epoch), recover_on_late_shutdown, reply| SystemCommand::ReplaceScannerProbes {
+                probes,
+                epoch,
+                recover_on_late_shutdown,
+                reply,
+            },
+            on_closed,
+        )
+    }
+
+    pub fn replace_scanner_probes_sync(
+        &self,
+        replacement: HashMap<i64, crate::router::ActiveScannerProbe>,
+    ) -> bool {
+        self.replace_scanner_probes_sync_with_epoch_recover(replacement, 0, None)
+    }
+
+    pub(in crate::system_actor) fn try_push_probe_scan_context_sync(
+        &self,
+        char_id: i64,
+        scan_ctx: crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext,
+    ) -> ActorProbeDispatch<
+        (),
+        (
+            i64,
+            crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext,
+        ),
+    > {
+        match ball_ops::dispatch_actor_sync_reply_recover_closed(
+            self,
+            "PushProbeScanContext",
+            ACTOR_CMD_TIMEOUT,
+            (char_id, scan_ctx),
+            |(char_id, scan_ctx), reply| SystemCommand::PushProbeScanContext {
+                char_id,
+                scan_ctx,
+                reply,
+            },
+        ) {
+            ball_ops::ActorSyncDispatch::Done(()) => ActorProbeDispatch::Done(()),
+            ball_ops::ActorSyncDispatch::ClosedBeforeEnqueue(cmd) => match *cmd {
+                SystemCommand::PushProbeScanContext {
+                    char_id, scan_ctx, ..
+                } => ActorProbeDispatch::ClosedBeforeEnqueue((char_id, scan_ctx)),
+                _ => unreachable!("PushProbeScanContext variant sent above"),
+            },
+            ball_ops::ActorSyncDispatch::FailedOrTimedOut(e) => {
+                ActorProbeDispatch::FailedOrTimedOut(e)
+            }
+        }
+    }
+
+    pub(in crate::system_actor) fn try_take_matching_probe_scan_context_sync(
+        &self,
+        char_id: i64,
+        probe_ids: Vec<i64>,
+    ) -> ActorProbeDispatch<
+        Option<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>,
+        (),
+    > {
+        match ball_ops::dispatch_actor_sync_reply_recover_closed(
+            self,
+            "TakeMatchingProbeScanContext",
+            ACTOR_CMD_TIMEOUT,
+            (char_id, probe_ids),
+            |(char_id, probe_ids), reply| SystemCommand::TakeMatchingProbeScanContext {
+                char_id,
+                probe_ids,
+                reply,
+            },
+        ) {
+            ball_ops::ActorSyncDispatch::Done(matched) => ActorProbeDispatch::Done(matched),
+            ball_ops::ActorSyncDispatch::ClosedBeforeEnqueue(_) => {
+                ActorProbeDispatch::ClosedBeforeEnqueue(())
+            }
+            ball_ops::ActorSyncDispatch::FailedOrTimedOut(e) => {
+                ActorProbeDispatch::FailedOrTimedOut(e)
+            }
+        }
+    }
+
+    pub(in crate::system_actor) fn try_prune_probe_ids_from_scan_contexts_sync(
+        &self,
+        char_id: i64,
+        removed_ids: Vec<i64>,
+    ) -> ActorProbeDispatch<(), ()> {
+        if removed_ids.is_empty() {
+            return ActorProbeDispatch::Done(());
+        }
+        match ball_ops::dispatch_actor_sync_reply_recover_closed(
+            self,
+            "PruneProbeIdsFromScanContexts",
+            ACTOR_CMD_TIMEOUT,
+            (char_id, removed_ids),
+            |(char_id, removed_ids), reply| SystemCommand::PruneProbeIdsFromScanContexts {
+                char_id,
+                removed_ids,
+                reply,
+            },
+        ) {
+            ball_ops::ActorSyncDispatch::Done(()) => ActorProbeDispatch::Done(()),
+            ball_ops::ActorSyncDispatch::ClosedBeforeEnqueue(_) => {
+                ActorProbeDispatch::ClosedBeforeEnqueue(())
+            }
+            ball_ops::ActorSyncDispatch::FailedOrTimedOut(e) => {
+                ActorProbeDispatch::FailedOrTimedOut(e)
+            }
+        }
+    }
+
+    pub(in crate::system_actor) fn try_reconcile_probe_scan_contexts_sync(
+        &self,
+        char_id: i64,
+        session_id: u64,
+        clear_overlapping_ids: Option<HashSet<i64>>,
+        live_probe_ids: HashSet<i64>,
+        cur_state: Option<crate::services::space_destiny::space_probe_scanning::CharSpaceSessionState>,
+    ) -> ActorProbeDispatch<(bool, Vec<Vec<i64>>), ()> {
+        match ball_ops::dispatch_actor_sync_reply_recover_closed(
+            self,
+            "ReconcileProbeScanContexts",
+            ACTOR_CMD_TIMEOUT,
+            (
+                char_id,
+                session_id,
+                clear_overlapping_ids,
+                live_probe_ids,
+                cur_state,
+            ),
+            |(char_id, session_id, clear_overlapping_ids, live_probe_ids, cur_state), reply| {
+                SystemCommand::ReconcileProbeScanContexts {
+                    char_id,
+                    session_id,
+                    clear_overlapping_ids,
+                    live_probe_ids,
+                    cur_state,
+                    reply,
+                }
+            },
+        ) {
+            ball_ops::ActorSyncDispatch::Done(res) => ActorProbeDispatch::Done(res),
+            ball_ops::ActorSyncDispatch::ClosedBeforeEnqueue(_) => {
+                ActorProbeDispatch::ClosedBeforeEnqueue(())
+            }
+            ball_ops::ActorSyncDispatch::FailedOrTimedOut(e) => {
+                ActorProbeDispatch::FailedOrTimedOut(e)
+            }
+        }
+    }
+
+    pub fn clear_probe_scan_contexts_sync(&self) -> bool {
+        self.send_unit_cmd_sync_or_fire_and_forget(
+            "ClearProbeScanContexts",
+            (),
+            |(), reply| SystemCommand::ClearProbeScanContexts { reply },
+            |ctx, ()| {
+                ctx.actor_st.active_probe_scan_contexts.clear();
+            },
+        )
+    }
+
+    pub(in crate::system_actor) fn try_push_moon_probe_sync(
+        &self,
+        probe: crate::router::ActiveMoonSurveyProbe,
+    ) -> ActorProbeDispatch<(), crate::router::ActiveMoonSurveyProbe> {
+        match ball_ops::dispatch_actor_sync_reply_recover_closed(
+            self,
+            "PushMoonProbe",
+            ACTOR_CMD_TIMEOUT,
+            probe,
+            |probe, reply| SystemCommand::PushMoonProbe { probe, reply },
+        ) {
+            ball_ops::ActorSyncDispatch::Done(()) => ActorProbeDispatch::Done(()),
+            ball_ops::ActorSyncDispatch::ClosedBeforeEnqueue(cmd) => match *cmd {
+                SystemCommand::PushMoonProbe { probe, .. } => {
+                    ActorProbeDispatch::ClosedBeforeEnqueue(probe)
+                }
+                _ => unreachable!("PushMoonProbe variant sent above"),
+            },
+            ball_ops::ActorSyncDispatch::FailedOrTimedOut(e) => {
+                ActorProbeDispatch::FailedOrTimedOut(e)
+            }
+        }
+    }
+
+    pub(in crate::system_actor) fn try_drain_arrived_moon_probes_sync(
+        &self,
+        now_unix: u64,
+    ) -> ActorProbeDispatch<Vec<crate::router::ActiveMoonSurveyProbe>, ()> {
+        match ball_ops::dispatch_actor_sync_reply_recover_closed(
+            self,
+            "DrainArrivedMoonProbes",
+            ACTOR_CMD_TIMEOUT,
+            now_unix,
+            |now_unix, reply| SystemCommand::DrainArrivedMoonProbes { now_unix, reply },
+        ) {
+            ball_ops::ActorSyncDispatch::Done(arrived) => ActorProbeDispatch::Done(arrived),
+            ball_ops::ActorSyncDispatch::ClosedBeforeEnqueue(_) => {
+                ActorProbeDispatch::ClosedBeforeEnqueue(())
+            }
+            ball_ops::ActorSyncDispatch::FailedOrTimedOut(e) => {
+                ActorProbeDispatch::FailedOrTimedOut(e)
+            }
+        }
+    }
+
+    pub(in crate::system_actor) fn replace_moon_probes_sync_with_epoch_recover(
+        &self,
+        probes: Vec<crate::router::ActiveMoonSurveyProbe>,
+        epoch: u64,
+        on_closed: Option<Box<dyn FnOnce(SystemCommand) + Send + 'static>>,
+    ) -> bool {
+        self.send_unit_cmd_sync_or_fire_and_forget_with_closed_recovery(
+            "ReplaceMoonProbes",
+            (probes, epoch),
+            |(probes, epoch), recover_on_late_shutdown, reply| SystemCommand::ReplaceMoonProbes {
+                probes,
+                epoch,
+                recover_on_late_shutdown,
+                reply,
+            },
+            on_closed,
+        )
+    }
+
+    pub fn replace_moon_probes_sync(&self, probes: Vec<crate::router::ActiveMoonSurveyProbe>) -> bool {
+        self.replace_moon_probes_sync_with_epoch_recover(probes, 0, None)
+    }
+}
+
+pub(in crate::system_actor) fn apply_replace_scanner_probes_in_state(
+    actor_st: &mut SystemActorState,
+    probes: HashMap<i64, crate::router::ActiveScannerProbe>,
+    epoch: u64,
+) -> bool {
+    if epoch == 0 || epoch > actor_st.scanner_probe_epoch {
+        actor_st.active_scanner_probes = probes;
+        if epoch > 0 {
+            actor_st.scanner_probe_epoch = epoch;
+        }
+        true
+    } else {
+        false
+    }
+}
+
+pub(in crate::system_actor) fn apply_replace_moon_probes_in_state(
+    actor_st: &mut SystemActorState,
+    probes: Vec<crate::router::ActiveMoonSurveyProbe>,
+    epoch: u64,
+) -> bool {
+    if epoch == 0 || epoch > actor_st.moon_probe_epoch {
+        actor_st.active_moon_probes = probes;
+        if epoch > 0 {
+            actor_st.moon_probe_epoch = epoch;
+        }
+        true
+    } else {
+        false
+    }
+}
+
+pub(in crate::system_actor) enum ActorProbeDispatch<T, P> {
+    Done(T),
+    ClosedBeforeEnqueue(P),
+    FailedOrTimedOut(String),
+}
+
+pub(in crate::system_actor) fn reserve_scanner_probe_slots_in_map(
+    probes: &mut HashMap<i64, crate::router::ActiveScannerProbe>,
+    char_id: i64,
+    ship_id: i64,
+    launcher_module_id: i64,
+    probe_type_id: u32,
+    solar_system_id: SolarSystemId,
+    requested_count: i32,
+    loaded_qty: i32,
+    next_probe_res_id: &std::sync::atomic::AtomicI64,
+) -> Result<Vec<i64>, (String, String)> {
+    let existing_active_count = probes
+        .values()
+        .filter(|p| p.owner_char_id == char_id && p.solar_system_id == solar_system_id && p.state > 0)
+        .count();
+    if existing_active_count >= 8 {
+        return Err((
+            "MaxProbesLaunched".into(),
+            "Maximum of 8 active scanner probes already in space".into(),
+        ));
+    }
+    let max_can_launch = (8 - existing_active_count) as i32;
+    let to_reserve = requested_count.clamp(1, max_can_launch).min(loaded_qty);
+    let mut res_ids = Vec::with_capacity(to_reserve as usize);
+    for _ in 0..to_reserve {
+        let rid = next_probe_res_id.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        probes.insert(
+            rid,
+            crate::router::ActiveScannerProbe {
+                probe_id: rid,
+                probe_type_id,
+                owner_char_id: char_id,
+                ship_id,
+                launcher_module_id,
+                solar_system_id,
+                position: [0.0; 3],
+                destination: [0.0; 3],
+                range_step: 4,
+                scan_range_m: 0.0,
+                base_sensor_strength: 0.0,
+                max_flight_time_s: 0.0,
+                launched_at_unix: 0,
+                state: crate::services::space_destiny::space_probe_scanning::PROBE_STATE_IDLE,
+                warp_end_ft: None,
+            },
+        );
+        res_ids.push(rid);
+    }
+    Ok(res_ids)
+}
+
+pub(in crate::system_actor) fn commit_scanner_probe_launch_in_map(
+    probes: &mut HashMap<i64, crate::router::ActiveScannerProbe>,
+    rollback_res_ids: &[i64],
+    new_probes: Vec<crate::router::ActiveScannerProbe>,
+) {
+    for rid in rollback_res_ids {
+        probes.remove(rid);
+    }
+    for probe in new_probes {
+        probes.insert(probe.probe_id, probe);
+    }
+}
+
+pub(in crate::system_actor) fn set_scanner_probes_max_flight_time_in_map(
+    probes: &mut HashMap<i64, crate::router::ActiveScannerProbe>,
+    char_id: i64,
+    secs: f64,
+) -> bool {
+    let mut updated = false;
+    for p in probes.values_mut() {
+        if p.probe_id > 0 && p.owner_char_id == char_id {
+            p.max_flight_time_s = secs;
+            updated = true;
+        }
+    }
+    updated
+}
+
+pub(in crate::system_actor) fn claim_overdue_scanner_probes_in_map(
+    probes: &mut HashMap<i64, crate::router::ActiveScannerProbe>,
+    char_id: i64,
+    now_unix: u64,
+) -> Vec<crate::router::ActiveScannerProbe> {
+    let mut claimed = Vec::new();
+    for p in probes.values_mut() {
+        if p.probe_id > 0
+            && p.owner_char_id == char_id
+            && p.state >= 0
+            && now_unix
+                >= p.launched_at_unix
+                    .saturating_add(p.max_flight_time_s.max(0.0) as u64)
+        {
+            p.state = -1;
+            claimed.push(p.clone());
+        }
+    }
+    claimed
+}
+
+pub(in crate::system_actor) fn mark_lost_scanner_probes_in_map(
+    probes: &mut HashMap<i64, crate::router::ActiveScannerProbe>,
+    lost_ids: &[i64],
+) {
+    for pid in lost_ids {
+        if let Some(p) = probes.get_mut(pid) {
+            p.state = -2;
+        }
+    }
+}
+
+pub(in crate::system_actor) fn drain_arrived_moon_probes_in_vec(
+    probes: &mut Vec<crate::router::ActiveMoonSurveyProbe>,
+    now_unix: u64,
+) -> Vec<crate::router::ActiveMoonSurveyProbe> {
+    let mut arrived = Vec::new();
+    let mut remaining = Vec::with_capacity(probes.len());
+    for p in probes.drain(..) {
+        if p.arrival_unix_secs <= now_unix {
+            arrived.push(p);
+        } else {
+            remaining.push(p);
+        }
+    }
+    *probes = remaining;
+    arrived
+}
+
+pub(in crate::system_actor) fn push_probe_scan_context_in_map(
+    contexts: &mut HashMap<
+        i64,
+        Vec<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>,
+    >,
+    char_id: i64,
+    scan_ctx: crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext,
+) {
+    contexts.entry(char_id).or_default().push(scan_ctx);
+}
+
+pub(in crate::system_actor) fn take_matching_probe_scan_context_in_map(
+    contexts: &mut HashMap<
+        i64,
+        Vec<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>,
+    >,
+    char_id: i64,
+    p_ids: &[i64],
+) -> Option<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext> {
+    let list = contexts.get_mut(&char_id)?;
+    let idx = list.iter().position(|sc| sc.probe_ids == p_ids).or_else(|| {
+        if p_ids.is_empty() {
+            None
+        } else {
+            list.iter()
+                .position(|sc| p_ids.iter().all(|pid| sc.probe_ids.contains(pid)))
+        }
+    })?;
+    let matched = list.remove(idx);
+    if list.is_empty() {
+        contexts.remove(&char_id);
+    }
+    Some(matched)
+}
+
+pub(in crate::system_actor) fn prune_probe_ids_from_scan_contexts_in_map(
+    contexts: &mut HashMap<
+        i64,
+        Vec<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>,
+    >,
+    char_id: i64,
+    removed_ids: &[i64],
+) {
+    if removed_ids.is_empty() {
+        return;
+    }
+    let removed_set: HashSet<i64> = removed_ids.iter().copied().collect();
+    if let Some(list) = contexts.get_mut(&char_id) {
+        for sc in list.iter_mut() {
+            sc.probe_ids.retain(|id| !removed_set.contains(id));
+        }
+        list.retain(|sc| !sc.probe_ids.is_empty());
+        if list.is_empty() {
+            contexts.remove(&char_id);
+        }
+    }
+}
+
+pub(in crate::system_actor) fn reconcile_probe_scan_contexts_in_map(
+    contexts: &mut HashMap<
+        i64,
+        Vec<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>,
+    >,
+    char_id: i64,
+    session_id: u64,
+    clear_overlapping_ids: Option<&HashSet<i64>>,
+    live_probe_ids: &HashSet<i64>,
+    cur_state: Option<&crate::services::space_destiny::space_probe_scanning::CharSpaceSessionState>,
+) -> (bool, Vec<Vec<i64>>) {
+    let had_ctx = contexts.contains_key(&char_id);
+    let mut valid_scan_probe_sets = Vec::new();
+    if let Some(list) = contexts.get_mut(&char_id) {
+        list.retain(|sc| {
+            let overlaps_cleared = clear_overlapping_ids
+                .is_some_and(|ids| sc.probe_ids.iter().any(|pid| ids.contains(pid)));
+            let has_live_probe = sc.probe_ids.iter().any(|pid| live_probe_ids.contains(pid));
+            !overlaps_cleared
+                && has_live_probe
+                && sc.rpc_session_id == session_id
+                && crate::services::space_destiny::space_probe_scanning::is_scan_context_valid_for_state(
+                    sc, cur_state,
+                )
+        });
+        valid_scan_probe_sets = list.iter().map(|sc| sc.probe_ids.clone()).collect();
+        if list.is_empty() {
+            contexts.remove(&char_id);
+        }
+    }
+    (had_ctx, valid_scan_probe_sets)
 }

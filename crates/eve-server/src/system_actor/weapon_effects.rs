@@ -1238,7 +1238,12 @@ fn publish_weapon_effects_view(
     celestials::update_system_hibernation_flag(st, bp, active_subscribers);
     let cur_tidi = celestials::clamp_tidi_factor_bits(tidi_factor_bits_actor);
     let next = SystemView::from_ballpark(bp, Some(st), cur_tidi, None);
-    celestials::send_view_preserving_atomic_tidi(view_tx_actor, tidi_factor_bits_actor, next);
+    celestials::send_view_preserving_atomic_tidi(
+        view_tx_actor,
+        tidi_factor_bits_actor,
+        st.pending_cold_probes.as_deref(),
+        next,
+    );
 }
 
 fn upsert_entropic_spool_activation_in_state(

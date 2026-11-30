@@ -98,21 +98,17 @@ pub fn recover_scanner_probes_on_downtime(ctx: &ServerContext) -> (usize, usize)
     let mut candidates: Vec<crate::router::ActiveScannerProbe> = Vec::new();
     let mut purged_expired: Vec<crate::router::ActiveScannerProbe> = Vec::new();
 
-    if let Ok(mut map) = ctx.active_scanner_probes.write() {
-        let mut all_ids: Vec<i64> = map.keys().copied().collect();
-        all_ids.sort_unstable();
-        for pid in all_ids {
-            if let Some(p) = map.remove(&pid) {
-                let is_expired = p.state < 0
-                    || now_unix
-                        >= p.launched_at_unix
-                            .saturating_add(p.max_flight_time_s.max(0.0) as u64);
-                if is_expired {
-                    purged_expired.push(p);
-                } else {
-                    candidates.push(p);
-                }
-            }
+    let mut all_probes = ctx.systems.take_all_scanner_probes_sync();
+    all_probes.sort_by_key(|p| p.probe_id);
+    for p in all_probes {
+        let is_expired = p.state < 0
+            || now_unix
+                >= p.launched_at_unix
+                    .saturating_add(p.max_flight_time_s.max(0.0) as u64);
+        if is_expired {
+            purged_expired.push(p);
+        } else {
+            candidates.push(p);
         }
     }
 
@@ -284,11 +280,7 @@ pub fn recover_scanner_probes_on_downtime(ctx: &ServerContext) -> (usize, usize)
     };
 
     if !unrecovered.is_empty() {
-        if let Ok(mut map) = ctx.active_scanner_probes.write() {
-            for p in unrecovered {
-                map.insert(p.probe_id, p);
-            }
-        }
+        ctx.systems.reinsert_scanner_probes_by_system_sync(unrecovered);
     }
     if !recovered.is_empty() || !purged_expired.is_empty() || ctx.db.with_snapshot(|s| !crate::sp6_lifecycle::load_sp6_state_from_snap(s).active_scanner_probes.is_empty()) {
         crate::services::space_probe_scanning::sync_scanner_probes_to_db(ctx);

@@ -185,12 +185,10 @@ async fn sp6_lifecycle_state_helpers_safe_logoff_conditions_and_abort_paths() {
             is_abandoned: false, mwd_active: false,
         },
     );
-    if let Ok(mut mp) = ctx.active_moon_probes.write() {
-        mp.push(ActiveMoonSurveyProbe {
-            probe_id: 990_002, probe_type_id: 30488, owner_char_id: char_id,
-            solar_system_id: sys_id, hit_moon_id: None, arrival_unix_secs: now + 300,
-        });
-    }
+    probe_test_helpers::seed_moon_probe(&ctx, ActiveMoonSurveyProbe {
+        probe_id: 990_002, probe_type_id: 30488, owner_char_id: char_id,
+        solar_system_id: sys_id, hit_moon_id: None, arrival_unix_secs: now + 300,
+    });
     with_mut_sp6_state(&ctx.db, |st| {
         st.weapon_timers_until.insert(char_id, now + 60);
         st.npc_timers_until.insert(char_id, now + 300);
@@ -212,7 +210,7 @@ async fn sp6_lifecycle_state_helpers_safe_logoff_conditions_and_abort_paths() {
     ctx.invalidate_ship_fitting(ship_id);
     let _ = sys_handle.set_movement_mode(ship_id, MovementMode::Stop).await;
     fighter_test_helpers::clear_active_fighters(&ctx);
-    ctx.active_moon_probes.write().unwrap().clear();
+    probe_test_helpers::clear_moon_probes(&ctx);
     with_mut_sp6_state(&ctx.db, |st| {
         st.weapon_timers_until.clear();
         st.npc_timers_until.clear();

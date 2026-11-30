@@ -59,6 +59,9 @@ fn dummy_system_handle(solar_system_id: SolarSystemId) -> SystemHandle {
         dynamic_ball_count: Arc::new(AtomicUsize::new(0)),
         command_panics: Arc::new(AtomicU64::new(0)),
         pending_destroyed_balls: PendingDestroyedOutbox::default(),
+        pending_cold_probes: Arc::new(std::sync::Mutex::new(
+            super::types::ColdProbeHandoffState::default(),
+        )),
         panic_next_command_for_test: Arc::new(AtomicBool::new(false)),
         panic_on_command_countdown_for_test: Arc::new(AtomicUsize::new(0)),
         panic_after_destruction_for_test: Arc::new(AtomicBool::new(false)),
@@ -73,6 +76,7 @@ fn dummy_system_handle(solar_system_id: SolarSystemId) -> SystemHandle {
         post_unlock_actions_in_flight: Arc::new(AtomicUsize::new(0)),
         post_unlock_fallback: Arc::new(crate::system_actor::post_unlock::FallbackCoordinator::new()),
         actor_shutting_down: Arc::new(AtomicBool::new(false)),
+        probes_flushed_gate: Arc::new(super::lifecycle_sm::LifecycleGate::new_stopping()),
         published_live: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         cooldown_persist_gate: Arc::new(super::CooldownPersistGate::default()),
     }
@@ -2189,4 +2193,1025 @@ fn bf04_non_tokio_runtime_helpers_return_none_while_holding_locks() {
     }
     drop(live_handle);
     assert!(rt.block_on(reg.stop_system(JITA_SYSTEM_ID)));
+}
+
+fn make_probe_for_lifecycle_test(probe_id: i64, solar_system_id: SolarSystemId) -> crate::router::ActiveScannerProbe {
+    crate::router::ActiveScannerProbe {
+        probe_id,
+        probe_type_id: 30_013,
+        owner_char_id: 90_000_001,
+        ship_id: 100_000_001,
+        launcher_module_id: 0,
+        solar_system_id,
+        position: [1_000.0, 0.0, 0.0],
+        destination: [1_000.0, 0.0, 0.0],
+        range_step: 4,
+        scan_range_m: 4.0 * crate::services::space_destiny::AU_IN_METERS,
+        base_sensor_strength: 40.0,
+        max_flight_time_s: 3_600.0,
+        launched_at_unix: 1_800_000_000,
+        state: 0,
+        warp_end_ft: None,
+    }
+}
+
+fn make_moon_for_lifecycle_test(probe_id: i64, solar_system_id: SolarSystemId) -> crate::router::ActiveMoonSurveyProbe {
+    crate::router::ActiveMoonSurveyProbe {
+        probe_id,
+        probe_type_id: 17_938,
+        owner_char_id: 90_000_001,
+        solar_system_id,
+        hit_moon_id: None,
+        arrival_unix_secs: 1_800_000_060,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g3q_r2_p1_01_pending_cold_probes_atomic_publish_view_guard_and_closed_restore() {
+    let db = Arc::new(eve_db::WorldRepository::new_empty());
+    let reg = new_test_registry_with_db(Arc::clone(&db));
+
+    // Seed Cold scanner + moon probes before waking Jita.
+    reg.replace_all_scanner_probes_sync(HashMap::from([(
+        998_001,
+        make_probe_for_lifecycle_test(998_001, JITA_SYSTEM_ID),
+    )]));
+    reg.replace_all_moon_probes_sync(vec![make_moon_for_lifecycle_test(998_002, JITA_SYSTEM_ID)]);
+
+    // Part A: While Loading pauses before publish, Cold probes remain observable and serialized;
+    // upon publish, view() immediately exposes them and clearing/replacing cannot be resurrected.
+    let pre_pub_gate = TestGate::new();
+    let pre_pub_hook = Arc::clone(&pre_pub_gate);
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_hook = Arc::clone(&fired);
+    reg.set_before_publish_hook_for_test(Some(Arc::new(move |sys_id, _| {
+        if sys_id == JITA_SYSTEM_ID
+            && !fired_hook.swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            pre_pub_hook.enter_and_wait();
+        }
+    })));
+
+    let reg_wake = Arc::clone(&reg);
+    let wake_task = tokio::task::spawn_blocking(move || {
+        reg_wake.wake_for_session_arrival(JITA_SYSTEM_ID, SessionArrivalWakeReason::Undock)
+    });
+    let wait_gate = Arc::clone(&pre_pub_gate);
+    tokio::task::spawn_blocking(move || wait_gate.wait_until_entered())
+        .await
+        .unwrap();
+
+    // Concurrent lock-held Cold moon push while Loading stays serialized under read_systems_slot_map (`G3Q-R2-P1-02`),
+    // while an unlocked concurrent push waits on WaitGate until publish finishes.
+    db.with_mut_snapshot(|_| {
+        reg.push_moon_probe_for_system_sync(make_moon_for_lifecycle_test(998_003, JITA_SYSTEM_ID));
+    });
+    assert!(reg.get_scanner_probe(998_001).is_some());
+    assert_eq!(reg.snapshot_all_moon_probes().len(), 2);
+    let reg_push = Arc::clone(&reg);
+    let unlocked_push_task = tokio::task::spawn_blocking(move || {
+        reg_push.push_moon_probe_for_system_sync(make_moon_for_lifecycle_test(998_007, JITA_SYSTEM_ID));
+    });
+
+    pre_pub_gate.release();
+    reg.set_before_publish_hook_for_test(None);
+    let h = wake_task.await.unwrap().expect("wake succeeds");
+    unlocked_push_task.await.unwrap();
+    assert!(h.view().active_scanner_probes.contains_key(&998_001));
+    assert_eq!(h.view().active_moon_probes.len(), 3);
+
+    // Replace with empty & step: probes stay gone and are never resurrected.
+    assert!(h.replace_scanner_probes_sync(HashMap::new()));
+    assert!(h.replace_moon_probes_sync(Vec::new()));
+    let _ = h.step_manual(0.1).await;
+    assert!(h.view().active_scanner_probes.is_empty());
+    assert!(h.view().active_moon_probes.is_empty());
+    drop(h);
+    assert!(reg.stop_system(JITA_SYSTEM_ID).await);
+
+    // Part B: send_view_preserving_atomic_tidi preserves unconsumed pending_cold_probes even if next view is empty.
+    let dummy = dummy_system_handle(JITA_SYSTEM_ID);
+    {
+        let mut handoff = dummy.pending_cold_probes.lock().unwrap();
+        *handoff = super::types::ColdProbeHandoffState::PendingAdoption(super::types::AdoptedColdProbes {
+            scanner: HashMap::from([(998_004, make_probe_for_lifecycle_test(998_004, JITA_SYSTEM_ID))]),
+            moon: vec![make_moon_for_lifecycle_test(998_005, JITA_SYSTEM_ID)],
+            scan_contexts: HashMap::new(),
+            scanner_epoch: 0,
+            moon_epoch: 0,
+        });
+    }
+    super::celestials::send_view_preserving_atomic_tidi(
+        &dummy.view_tx,
+        &dummy.tidi_factor_bits,
+        Some(&dummy.pending_cold_probes),
+        SystemView::default(),
+    );
+    assert!(dummy.view().active_scanner_probes.contains_key(&998_004));
+    assert!(dummy.view().active_moon_probes.iter().any(|p| p.probe_id == 998_005));
+
+    // Part C: If actor handoff slot is Closed before publish_loading_slot locks it, probes restore to cold_*.
+    reg.replace_all_scanner_probes_sync(HashMap::from([(
+        998_006,
+        make_probe_for_lifecycle_test(998_006, JITA_SYSTEM_ID),
+    )]));
+    reg.publish_closed_handle_for_probe_test(JITA_SYSTEM_ID).await;
+    assert!(
+        reg.cold_scanner_probes
+            .read()
+            .unwrap()
+            .by_system
+            .get(&JITA_SYSTEM_ID)
+            .is_some_and(|m| m.contains_key(&998_006)),
+        "Closed handoff slot must immediately restore Cold probes into cold_scanner_probes"
+    );
+    assert!(reg.get_scanner_probe(998_006).is_some());
+    let _ = reg.stop_system(JITA_SYSTEM_ID).await;
+    assert_eq!(
+        reg.system_lifecycle_state(JITA_SYSTEM_ID),
+        SystemLifecycleState::Cold
+    );
+}
+
+async fn pause_actor_on_test_gate(
+    h: &SystemHandle,
+) -> (Arc<TestGate>, tokio::sync::oneshot::Receiver<()>) {
+    let g = TestGate::new();
+    let hook = Arc::clone(&g);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    h.cmd_tx
+        .send(SystemCommand::TestAccess {
+            op: super::commands::TestAccessOp::new(move |_, _| hook.enter_and_wait()),
+            mutated: false,
+            reply: tx,
+        })
+        .await
+        .expect("send TestAccess");
+    let gw = Arc::clone(&g);
+    tokio::task::spawn_blocking(move || gw.wait_until_entered()).await.unwrap();
+    (g, rx)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g3q_r2_p1_03_locked_replace_all_empty_after_nonempty_clears_when_view_is_empty() {
+    let db = Arc::new(eve_db::WorldRepository::new_empty());
+    let reg = new_test_registry_with_db(Arc::clone(&db));
+    let live_h = reg
+        .wake_for_session_arrival(JITA_SYSTEM_ID, SessionArrivalWakeReason::Undock)
+        .expect("wake live handle");
+
+    // Pause the actor task on a blocking TestAccess command so subsequent fire-and-forget writes queue while view() is still empty.
+    let (block_gate, rx) = pause_actor_on_test_gate(&live_h).await;
+
+    // Hold DB write lock so replace_all_* uses fire-and-forget enqueue; actor view() stays empty throughout!
+    db.with_mut_snapshot(|_| {
+        reg.replace_all_scanner_probes_sync(HashMap::from([(
+            998_011,
+            make_probe_for_lifecycle_test(998_011, JITA_SYSTEM_ID),
+        )]));
+        reg.replace_all_moon_probes_sync(vec![make_moon_for_lifecycle_test(998_012, JITA_SYSTEM_ID)]);
+        assert!(live_h.view().active_scanner_probes.is_empty());
+        assert!(live_h.view().active_moon_probes.is_empty());
+
+        reg.replace_all_scanner_probes_sync(HashMap::new());
+        reg.replace_all_moon_probes_sync(Vec::new());
+        reg.clear_all_probe_scan_contexts_sync();
+    });
+
+    block_gate.release();
+    rx.await.expect("TestAccess completed");
+    // Drain actor mailbox synchronously after unblocking to observe FIFO clear.
+    let _ = live_h.step_manual(0.1).await;
+    assert!(
+        live_h.view().active_scanner_probes.is_empty(),
+        "empty replace_all_scanner_probes_sync after queued fire-and-forget must clear actor"
+    );
+    assert!(
+        live_h.view().active_moon_probes.is_empty(),
+        "empty replace_all_moon_probes_sync after queued fire-and-forget must clear actor"
+    );
+    drop(live_h);
+    assert!(reg.stop_system(JITA_SYSTEM_ID).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g3q_r2_p1_03_stale_stopping_flush_epoch_guard_and_closed_fire_and_forget_returns_false() {
+    // Part A: send_unit_cmd_sync_or_fire_and_forget returns false when Full->Closed or leaf-locked Full.
+    let (cmd_tx, cmd_rx) = mpsc::channel::<SystemCommand>(1);
+    let mut handle = dummy_system_handle(JITA_SYSTEM_ID);
+    handle.cmd_tx = cmd_tx;
+    let (fill_tx, _) = tokio::sync::oneshot::channel();
+    handle
+        .cmd_tx
+        .try_send(SystemCommand::ClearProbeScanContexts { reply: fill_tx })
+        .expect("fill capacity-1 mailbox");
+
+    let leaf: RankedRwLock<(), { eve_db::lock_rank::RANK_LEAF }> = RankedRwLock::new(());
+    let h_non_tokio = handle.clone();
+    std::thread::spawn(move || {
+        let leaf_inner: RankedRwLock<(), { eve_db::lock_rank::RANK_LEAF }> = RankedRwLock::new(());
+        let _leaf_guard = leaf_inner.read().unwrap();
+        // Leaf-locked Full on a non-Tokio thread with actor_rt_handle == None cannot queue or spawn -> must return false.
+        assert!(!h_non_tokio.replace_scanner_probes_sync(HashMap::new()));
+    })
+    .join()
+    .unwrap();
+    drop(cmd_rx);
+    {
+        let _leaf_guard = leaf.read().unwrap();
+        assert!(!handle.replace_moon_probes_sync(Vec::new()));
+    }
+
+    // Part B: Stale Stopping flush_shutdown_probes with older epoch does NOT resurrect probes over replace_all_*.
+    let db = Arc::new(eve_db::WorldRepository::new_empty());
+    let ctx = crate::router::ServerContext::with_repository(Arc::clone(&db));
+    let reg = &ctx.systems;
+    let live_h = reg
+        .wake_for_session_arrival(JITA_SYSTEM_ID, SessionArrivalWakeReason::Undock)
+        .expect("wake live handle");
+    assert!(live_h.replace_scanner_probes_sync(HashMap::from([(
+        998_021,
+        make_probe_for_lifecycle_test(998_021, JITA_SYSTEM_ID),
+    )])));
+    assert!(live_h.replace_moon_probes_sync(vec![make_moon_for_lifecycle_test(998_022, JITA_SYSTEM_ID)]));
+
+    let (stop_block, _rx_stop) = pause_actor_on_test_gate(&live_h).await;
+    let stop_cmd_tx = live_h.cmd_tx.clone();
+    drop(live_h);
+
+    let reg_stop = Arc::clone(reg);
+    let stop_task = tokio::spawn(async move { reg_stop.stop_system(JITA_SYSTEM_ID).await });
+    for _ in 0..100 {
+        if reg.system_lifecycle_state(JITA_SYSTEM_ID) == SystemLifecycleState::Stopping {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        reg.system_lifecycle_state(JITA_SYSTEM_ID),
+        SystemLifecycleState::Stopping
+    );
+
+    // Locked non-empty replace -> readers & DB sync see replacement immediately while Stopping.
+    db.with_mut_snapshot(|_| {
+        reg.replace_all_scanner_probes_sync(HashMap::from([(
+            998_099,
+            make_probe_for_lifecycle_test(998_099, JITA_SYSTEM_ID),
+        )]));
+        reg.replace_all_moon_probes_sync(vec![make_moon_for_lifecycle_test(998_100, JITA_SYSTEM_ID)]);
+    });
+    assert!(reg.get_scanner_probe(998_021).is_none() && reg.get_scanner_probe(998_099).is_some());
+    assert!(reg.snapshot_all_moon_probes().iter().any(|p| p.probe_id == 998_100) && !reg.snapshot_all_moon_probes().iter().any(|p| p.probe_id == 998_022));
+    crate::services::space_probe_scanning::sync_scanner_probes_to_db(&ctx);
+    assert!(ctx.db.with_snapshot(|s| s.sp6_lifecycle.active_scanner_probes.contains_key(&998_099) && !s.sp6_lifecycle.active_scanner_probes.contains_key(&998_021)));
+    // Locked empty wipe -> readers & DB sync see empty immediately while Stopping, and older shutdown cmd is ignored.
+    db.with_mut_snapshot(|_| {
+        reg.replace_all_scanner_probes_sync(HashMap::new());
+        reg.replace_all_moon_probes_sync(Vec::new());
+    });
+    assert!(reg.get_scanner_probe(998_099).is_none() && reg.snapshot_all_moon_probes().is_empty());
+    crate::services::space_probe_scanning::sync_scanner_probes_to_db(&ctx);
+    assert!(ctx.db.with_snapshot(|s| s.sp6_lifecycle.active_scanner_probes.is_empty()));
+    let (st_tx, st_rx) = tokio::sync::oneshot::channel();
+    stop_cmd_tx.try_send(SystemCommand::ReplaceScannerProbes { probes: HashMap::from([(998_021, make_probe_for_lifecycle_test(998_021, JITA_SYSTEM_ID))]), epoch: 1, recover_on_late_shutdown: false, reply: st_tx }).unwrap();
+    db.with_mut_snapshot(|_| {
+        reg.replace_all_scanner_probes_sync(HashMap::from([(998_099, make_probe_for_lifecycle_test(998_099, JITA_SYSTEM_ID))]));
+        reg.replace_all_moon_probes_sync(vec![make_moon_for_lifecycle_test(998_100, JITA_SYSTEM_ID)]);
+    });
+
+    stop_block.release();
+    st_rx.await.unwrap();
+    assert!(stop_task.await.unwrap());
+
+    assert!(
+        reg.get_scanner_probe(998_021).is_none(),
+        "stale Stopping actor flush_shutdown_probes must not resurrect old scanner probes"
+    );
+    assert!(
+        reg.get_scanner_probe(998_099).is_some(),
+        "newer replace_all_scanner_probes_sync probe must survive Stopping flush"
+    );
+    let moons = reg.snapshot_all_moon_probes();
+    assert!(!moons.iter().any(|p| p.probe_id == 998_022));
+    assert!(moons.iter().any(|p| p.probe_id == 998_100));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g3q_r3_p1_01_mid_pass_live_to_cold_preserves_replaced_probes_and_unlocked_timeout_returns_false() {
+    // Part A: Unlocked send_unit_cmd_sync_or_fire_and_forget returns false on FailedOrTimedOut (dropped reply).
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<SystemCommand>(4);
+    let mut dummy = dummy_system_handle(JITA_SYSTEM_ID);
+    dummy.cmd_tx = cmd_tx;
+    let dropper = tokio::spawn(async move {
+        if let Some(SystemCommand::ReplaceScannerProbes { reply, .. }) = cmd_rx.recv().await {
+            drop(reply);
+        }
+    });
+    let dummy_call = dummy.clone();
+    let ok = tokio::task::spawn_blocking(move || dummy_call.replace_scanner_probes_sync(HashMap::new()))
+        .await
+        .unwrap();
+    assert!(!ok, "unlocked FailedOrTimedOut must return false, not true");
+    dropper.await.unwrap();
+
+    // Part B: Mid-pass Live -> Cold stop preserves replaced scanner & moon probes in cold_*.
+    const OTHER_SYS_ID: SolarSystemId = 30_000_144;
+    let db = Arc::new(eve_db::WorldRepository::new_empty());
+    let reg = new_test_registry_with_db(Arc::clone(&db));
+    let h_a = reg
+        .wake_for_session_arrival_async(JITA_SYSTEM_ID, SessionArrivalWakeReason::Undock)
+        .await
+        .expect("wake Jita");
+    let h_b = reg
+        .wake_for_session_arrival_async(OTHER_SYS_ID, SessionArrivalWakeReason::Undock)
+        .await
+        .expect("wake Perimeter");
+
+    // Block B so Pass 1 updates A first, then waits on B.
+    let (b_gate_scan, b_rx_scan) = pause_actor_on_test_gate(&h_b).await;
+
+    let reg_rep_scan = Arc::clone(&reg);
+    let rep_scan_task = tokio::task::spawn_blocking(move || {
+        reg_rep_scan.replace_all_scanner_probes_sync(HashMap::from([
+            (998_201, make_probe_for_lifecycle_test(998_201, JITA_SYSTEM_ID)),
+            (998_202, make_probe_for_lifecycle_test(998_202, OTHER_SYS_ID)),
+        ]));
+    });
+    for _ in 0..200 {
+        if h_a.view().active_scanner_probes.contains_key(&998_201) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(h_a.view().active_scanner_probes.contains_key(&998_201));
+    // Transition Jita Live -> Cold mid-pass AFTER Pass 1 dispatched to Jita and BEFORE Pass 2 finishes!
+    drop(h_a);
+    assert!(reg.stop_system(JITA_SYSTEM_ID).await);
+    b_gate_scan.release();
+    b_rx_scan.await.unwrap();
+    rep_scan_task.await.unwrap();
+
+    assert!(
+        reg.get_scanner_probe(998_201).is_some(),
+        "mid-pass Live -> Cold stop must preserve 998_201 in cold_scanner_probes"
+    );
+    assert_eq!(reg.system_lifecycle_state(JITA_SYSTEM_ID), SystemLifecycleState::Cold);
+    assert!(h_b.view().active_scanner_probes.contains_key(&998_202));
+
+    // Same mid-pass Live -> Cold stop preservation check for replace_all_moon_probes_sync.
+    let h_a2 = reg
+        .wake_for_session_arrival_async(JITA_SYSTEM_ID, SessionArrivalWakeReason::Undock)
+        .await
+        .expect("rewake Jita");
+    let (b_gate_moon, b_rx_moon) = pause_actor_on_test_gate(&h_b).await;
+
+    let reg_rep_moon = Arc::clone(&reg);
+    let rep_moon_task = tokio::task::spawn_blocking(move || {
+        reg_rep_moon.replace_all_moon_probes_sync(vec![
+            make_moon_for_lifecycle_test(998_203, JITA_SYSTEM_ID),
+            make_moon_for_lifecycle_test(998_204, OTHER_SYS_ID),
+        ]);
+    });
+    for _ in 0..200 {
+        if h_a2.view().active_moon_probes.iter().any(|p| p.probe_id == 998_203) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    drop(h_a2);
+    assert!(reg.stop_system(JITA_SYSTEM_ID).await);
+    b_gate_moon.release();
+    b_rx_moon.await.unwrap();
+    rep_moon_task.await.unwrap();
+    assert!(
+        reg.snapshot_all_moon_probes()
+            .iter()
+            .any(|p| p.probe_id == 998_203),
+        "mid-pass Live -> Cold stop must preserve 998_203 in cold_moon_probes"
+    );
+    assert!(h_b.view().active_moon_probes.iter().any(|p| p.probe_id == 998_204));
+    drop(h_b);
+    assert!(reg.stop_system(OTHER_SYS_ID).await);
+
+    // Part C: Locked-Full rt.spawn recovery writes replaced probes into cold_* when actor shuts down before receiving cmd.
+    let h_full = reg
+        .wake_for_session_arrival_async(JITA_SYSTEM_ID, SessionArrivalWakeReason::Undock)
+        .await
+        .expect("wake Jita for locked Full closed recovery");
+    let (full_gate, _rx_full) = pause_actor_on_test_gate(&h_full).await;
+    while h_full
+        .cmd_tx
+        .try_send(SystemCommand::ClearProbeScanContexts {
+            reply: tokio::sync::oneshot::channel().0,
+        })
+        .is_ok()
+    {}
+    db.with_mut_snapshot(|_| {
+        reg.replace_all_scanner_probes_sync(HashMap::from([(
+            998_205,
+            make_probe_for_lifecycle_test(998_205, JITA_SYSTEM_ID),
+        )]));
+    });
+    drop(h_full);
+    let reg_stop = Arc::clone(&reg);
+    let stop_task = tokio::spawn(async move { reg_stop.stop_system(JITA_SYSTEM_ID).await });
+    for _ in 0..100 {
+        if reg.system_lifecycle_state(JITA_SYSTEM_ID) == SystemLifecycleState::Stopping {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    full_gate.release();
+    assert!(stop_task.await.unwrap());
+    for _ in 0..100 {
+        if reg.get_scanner_probe(998_205).is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        reg.get_scanner_probe(998_205).is_some(),
+        "locked-Full async send closed recovery must preserve 998_205 into cold_scanner_probes"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g3q_r3_p1_02_cold_to_live_wake_and_closed_respawn_retry_across_mutators() {
+    const SYS_B: SolarSystemId = 30_000_144;
+    const SYS_C: SolarSystemId = 30_000_145;
+    let db = Arc::new(eve_db::WorldRepository::new_empty());
+    let reg = new_test_registry_with_db(Arc::clone(&db));
+
+    // Seed Cold overdue scanner probe + Cold scan context + Cold arrived moon probe across B & C.
+    let mut overdue_b = make_probe_for_lifecycle_test(998_301, SYS_B);
+    overdue_b.owner_char_id = 777;
+    overdue_b.launched_at_unix = 100;
+    overdue_b.max_flight_time_s = 10.0;
+    overdue_b.state = 1;
+    reg.replace_all_scanner_probes_sync(HashMap::from([(998_301, overdue_b)]));
+
+    let mut moon_b = make_moon_for_lifecycle_test(998_302, SYS_B);
+    moon_b.arrival_unix_secs = 50;
+    let mut moon_c = make_moon_for_lifecycle_test(998_303, SYS_C);
+    moon_c.arrival_unix_secs = 50;
+    reg.replace_all_moon_probes_sync(vec![moon_b, moon_c]);
+
+    reg.push_probe_scan_context_for_system_sync(
+        SYS_B,
+        777,
+        crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext {
+            probe_ids: vec![998_301],
+            sys_id: SYS_B,
+            ship_id: 100_000_001,
+            system_epoch: 1,
+            online_session_id: Some(1),
+            rpc_session_id: 1,
+        },
+    );
+
+    let h_a = reg
+        .wake_for_session_arrival_async(JITA_SYSTEM_ID, SessionArrivalWakeReason::Undock)
+        .await
+        .expect("wake Jita");
+
+    let pause_sys_a = |h: &SystemHandle| {
+        let gate = TestGate::new();
+        let hook = Arc::clone(&gate);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        h.cmd_tx
+            .try_send(SystemCommand::TestAccess {
+                op: super::commands::TestAccessOp::new(move |_, _| {
+                    hook.enter_and_wait();
+                }),
+                mutated: false,
+                reply: tx,
+            })
+            .expect("send TestAccess to Jita");
+        (gate, rx)
+    };
+
+    // 1. Mid-pass Cold -> Live wake on claim_overdue_scanner_probes_for_char_sync.
+    let (a_gate_1, a_rx_1) = pause_sys_a(&h_a);
+    let wait_a_1 = Arc::clone(&a_gate_1);
+    tokio::task::spawn_blocking(move || wait_a_1.wait_until_entered())
+        .await
+        .unwrap();
+    let max_cap = h_a.cmd_tx.max_capacity();
+    let reg_claim = Arc::clone(&reg);
+    let claim_task =
+        tokio::task::spawn_blocking(move || reg_claim.claim_overdue_scanner_probes_for_char_sync(777, 1_000));
+    while h_a.cmd_tx.capacity() == max_cap {
+        tokio::task::yield_now().await;
+    }
+    let h_b = reg
+        .wake_for_session_arrival_async(SYS_B, SessionArrivalWakeReason::Undock)
+        .await
+        .expect("wake SYS_B mid-pass");
+    a_gate_1.release();
+    a_rx_1.await.unwrap();
+    let claimed = claim_task.await.unwrap();
+    assert_eq!(claimed.len(), 1, "Pass 2 must catch newly woken SYS_B overdue probe");
+    assert_eq!(claimed[0].probe_id, 998_301);
+    assert_eq!(h_b.view().active_scanner_probes.get(&998_301).unwrap().state, -1);
+
+    // 2. Mid-pass Cold -> Live wake + ClosedBeforeEnqueue respawn retry on moon & scan-context mutators.
+    // Re-seed Cold arrived moon probe on C and check Cold->Live wake for take_matching_probe_scan_context_sync & drain_all_arrived_moon_probes_sync.
+    let (a_gate_2, a_rx_2) = pause_sys_a(&h_a);
+    let wait_a_2 = Arc::clone(&a_gate_2);
+    tokio::task::spawn_blocking(move || wait_a_2.wait_until_entered())
+        .await
+        .unwrap();
+    let reg_drain = Arc::clone(&reg);
+    let drain_task =
+        tokio::task::spawn_blocking(move || reg_drain.drain_all_arrived_moon_probes_sync(1_000));
+    while h_a.cmd_tx.capacity() == max_cap {
+        tokio::task::yield_now().await;
+    }
+    // While Pass 1 blocks on Jita (having snapshotted h_b gen_1):
+    // - Stop + respawn SYS_B so h_b gen_1 hits ClosedBeforeEnqueue -> retry gen_2!
+    // - Wake Cold SYS_C mid-pass so Pass 2 catches newly woken C!
+    drop(h_b);
+    assert!(reg.stop_system(SYS_B).await);
+    let h_b2 = reg
+        .wake_for_session_arrival_async(SYS_B, SessionArrivalWakeReason::Undock)
+        .await
+        .expect("respawn SYS_B gen_2 mid-pass");
+    let h_c = reg
+        .wake_for_session_arrival_async(SYS_C, SessionArrivalWakeReason::Undock)
+        .await
+        .expect("wake SYS_C mid-pass");
+    a_gate_2.release();
+    a_rx_2.await.unwrap();
+    let mut arrived_ids: Vec<i64> = drain_task
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| p.probe_id)
+        .collect();
+    arrived_ids.sort_unstable();
+    assert_eq!(
+        arrived_ids,
+        vec![998_302, 998_303],
+        "bounded convergence must retry ClosedBeforeEnqueue respawned SYS_B and catch mid-pass Cold->Live SYS_C"
+    );
+    assert!(h_b2.view().active_moon_probes.is_empty());
+    assert!(h_c.view().active_moon_probes.is_empty());
+
+    // Also verify ClosedBeforeEnqueue respawn retry on take_matching_probe_scan_context_sync (B holds ctx 998_321).
+    reg.push_probe_scan_context_for_system_sync(
+        SYS_B,
+        888,
+        crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext {
+            probe_ids: vec![998_321],
+            sys_id: SYS_B,
+            ship_id: 100_000_002,
+            system_epoch: 2,
+            online_session_id: Some(2),
+            rpc_session_id: 2,
+        },
+    );
+    // Stop SYS_B so stopping preserves moon/scanner, then rewake? Remember scan contexts are ephemeral across stop,
+    // so place Cold context on Cold C (after stopping C), wake C mid-pass AND verify take_matching catches C!
+    drop(h_c);
+    assert!(reg.stop_system(SYS_C).await);
+    reg.push_probe_scan_context_for_system_sync(
+        SYS_C,
+        889,
+        crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext {
+            probe_ids: vec![998_322],
+            sys_id: SYS_C,
+            ship_id: 100_000_003,
+            system_epoch: 3,
+            online_session_id: Some(3),
+            rpc_session_id: 3,
+        },
+    );
+    let (a_gate_3, a_rx_3) = pause_sys_a(&h_a);
+    let wait_a_3 = Arc::clone(&a_gate_3);
+    tokio::task::spawn_blocking(move || wait_a_3.wait_until_entered())
+        .await
+        .unwrap();
+    let reg_take_ctx = Arc::clone(&reg);
+    let take_ctx_task =
+        tokio::task::spawn_blocking(move || reg_take_ctx.take_matching_probe_scan_context_sync(889, &[998_322]));
+    while h_a.cmd_tx.capacity() == max_cap {
+        tokio::task::yield_now().await;
+    }
+    let h_c2 = reg
+        .wake_for_session_arrival_async(SYS_C, SessionArrivalWakeReason::Undock)
+        .await
+        .expect("wake SYS_C mid-pass for take_matching");
+    a_gate_3.release();
+    a_rx_3.await.unwrap();
+    let taken_ctx = take_ctx_task
+        .await
+        .unwrap()
+        .expect("Pass 2 must catch newly woken SYS_C scan context");
+    assert_eq!(taken_ctx.ship_id, 100_000_003);
+    assert!(!h_c2.view().active_probe_scan_contexts.contains_key(&889));
+
+    drop((h_a, h_b2, h_c2));
+    assert!(reg.stop_system(JITA_SYSTEM_ID).await);
+    assert!(reg.stop_system(SYS_B).await);
+    assert!(reg.stop_system(SYS_C).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g3q_r4_p1_03_04_stopping_gate_waited_cold_epoch_handoff_and_empty_shutdown_replace() {
+    const SYS_B: SolarSystemId = 30_000_144;
+    let db = Arc::new(eve_db::WorldRepository::new_empty());
+    let reg = new_test_registry_with_db(Arc::clone(&db));
+
+    // Part A (G3Q-R4-P1-03): Stopping system gate is awaited before cold_op runs.
+    let h_a = reg
+        .wake_for_session_arrival_async(JITA_SYSTEM_ID, SessionArrivalWakeReason::Undock)
+        .await
+        .expect("wake Jita");
+    let mut m = make_moon_for_lifecycle_test(998_401, JITA_SYSTEM_ID);
+    m.arrival_unix_secs = 50;
+    assert!(h_a.replace_moon_probes_sync(vec![m]));
+
+    let (stop_gate, _rx_stop) = pause_actor_on_test_gate(&h_a).await;
+    drop(h_a);
+
+    let reg_stop = Arc::clone(&reg);
+    let stop_task = tokio::spawn(async move { reg_stop.stop_system(JITA_SYSTEM_ID).await });
+    for _ in 0..100 {
+        if reg.system_lifecycle_state(JITA_SYSTEM_ID) == SystemLifecycleState::Stopping {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let reg_drain = Arc::clone(&reg);
+    let drain_task =
+        tokio::task::spawn_blocking(move || reg_drain.drain_all_arrived_moon_probes_sync(1_000));
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(!drain_task.is_finished(), "drain must wait for pending Stopping gate before cold_op");
+    stop_gate.release();
+    assert!(stop_task.await.unwrap());
+    let drained = drain_task.await.unwrap();
+    assert_eq!(drained.iter().map(|p| p.probe_id).collect::<Vec<_>>(), vec![998_401]);
+
+    // Part B (G3Q-R4-P1-04): drain_cold_probes_for_publish uses committed Cold epoch (not bumped in-flight epoch),
+    // and empty flush_shutdown_probes removes any pre-existing Cold entry rather than resurrecting via extend.
+    reg.replace_all_scanner_probes_sync(HashMap::from([(
+        998_402,
+        make_probe_for_lifecycle_test(998_402, SYS_B),
+    )]));
+    let committed_epoch = reg.cold_scanner_probe_epoch.load(std::sync::atomic::Ordering::Acquire);
+    assert!(committed_epoch >= 1);
+    reg.scanner_probe_replace_epoch
+        .store(committed_epoch + 5, std::sync::atomic::Ordering::Release);
+    let (_, _, _, drained_scanner_epoch, _) = reg.drain_cold_probes_for_publish(SYS_B);
+    assert_eq!(
+        drained_scanner_epoch, committed_epoch,
+        "publish must adopt committed Cold epoch rather than in-flight replace_epoch"
+    );
+    reg.scanner_probe_replace_epoch
+        .store(committed_epoch, std::sync::atomic::Ordering::Release);
+    reg.replace_all_scanner_probes_sync(HashMap::from([(
+        998_402,
+        make_probe_for_lifecycle_test(998_402, SYS_B),
+    )]));
+    let h_b = reg
+        .wake_for_session_arrival_async(SYS_B, SessionArrivalWakeReason::Undock)
+        .await
+        .expect("wake SYS_B");
+    reg.cold_scanner_probes
+        .write()
+        .unwrap()
+        .by_system
+        .insert(SYS_B, HashMap::from([(998_403, make_probe_for_lifecycle_test(998_403, SYS_B))]));
+    assert!(h_b.replace_scanner_probes_sync(HashMap::new()));
+    let _ = h_b.step_manual(0.1).await;
+    drop(h_b);
+    assert!(reg.stop_system(SYS_B).await);
+    assert!(
+        !reg.cold_scanner_probes.read().unwrap().by_system.contains_key(&SYS_B),
+        "empty flush_shutdown_probes at >= replace_epoch must remove Cold entry instead of resurrecting 998_403"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g3q_r6_p1_01_awaiting_publish_exit_after_published_live_preserves_cold_probes() {
+    let reg = new_test_registry_with_db(Arc::new(eve_db::WorldRepository::new_empty()));
+    reg.mutate_scanner_probes_for_system_sync(JITA_SYSTEM_ID, |m| {
+        m.insert(998_501, make_probe_for_lifecycle_test(998_501, JITA_SYSTEM_ID));
+    });
+    reg.cold_moon_probes
+        .write()
+        .unwrap()
+        .by_system
+        .insert(JITA_SYSTEM_ID, vec![make_moon_for_lifecycle_test(998_502, JITA_SYSTEM_ID)]);
+
+    reg.publish_closed_handle_with_mode_for_probe_test(JITA_SYSTEM_ID, true)
+        .await;
+
+    assert!(
+        reg.cold_scanner_probes.read().unwrap().by_system.get(&JITA_SYSTEM_ID).is_some_and(|m| m.contains_key(&998_501)),
+        "AwaitingPublish exit after published_live=true must preserve Cold scanner probes"
+    );
+    assert!(
+        reg.cold_moon_probes.read().unwrap().by_system.get(&JITA_SYSTEM_ID).is_some_and(|v| v.iter().any(|p| p.probe_id == 998_502)),
+        "AwaitingPublish exit after published_live=true must preserve Cold moon probes"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g3q_r7_p1_01_mid_pass_rewake_restop_and_stopping_recovery() {
+    const SYS_B: SolarSystemId = 30_000_144;
+    let reg = new_test_registry_with_db(Arc::new(eve_db::WorldRepository::new_empty()));
+    let h_b = reg.wake_for_session_arrival_async(SYS_B, SessionArrivalWakeReason::Undock).await.unwrap();
+    for clear in [false, true] {
+        let h_a = reg.wake_for_session_arrival_async(JITA_SYSTEM_ID, SessionArrivalWakeReason::Undock).await.unwrap();
+        let (g, rx) = pause_actor_on_test_gate(&h_b).await;
+        let (r1, r2) = (Arc::clone(&reg), Arc::clone(&reg));
+        let t1 = tokio::task::spawn_blocking(move || {
+            let mut m = HashMap::from([(998_602, make_probe_for_lifecycle_test(998_602, SYS_B))]);
+            if !clear { m.insert(998_601, make_probe_for_lifecycle_test(998_601, JITA_SYSTEM_ID)); }
+            r1.replace_all_scanner_probes_sync(m);
+        });
+        for _ in 0..200 { if h_a.view().active_scanner_probes.contains_key(&998_601) != clear { break; } tokio::time::sleep(std::time::Duration::from_millis(5)).await; }
+        drop(h_a); assert!(reg.stop_system(JITA_SYSTEM_ID).await);
+        drop(reg.wake_for_session_arrival_async(JITA_SYSTEM_ID, SessionArrivalWakeReason::Undock).await.unwrap());
+        assert!(reg.stop_system(JITA_SYSTEM_ID).await);
+        g.release(); rx.await.unwrap(); t1.await.unwrap();
+        assert_eq!(reg.cold_scanner_probes.read().unwrap().by_system.get(&JITA_SYSTEM_ID).is_some_and(|m| m.contains_key(&998_601)), !clear);
+
+        let h_m = reg.wake_for_session_arrival_async(JITA_SYSTEM_ID, SessionArrivalWakeReason::Undock).await.unwrap();
+        let (gm, rxm) = pause_actor_on_test_gate(&h_b).await;
+        let t2 = tokio::task::spawn_blocking(move || {
+            let mut v = vec![make_moon_for_lifecycle_test(998_605, SYS_B)];
+            if !clear { v.push(make_moon_for_lifecycle_test(998_604, JITA_SYSTEM_ID)); }
+            r2.replace_all_moon_probes_sync(v);
+        });
+        for _ in 0..200 { if h_m.view().active_moon_probes.iter().any(|p| p.probe_id == 998_604) != clear { break; } tokio::time::sleep(std::time::Duration::from_millis(5)).await; }
+        drop(h_m); assert!(reg.stop_system(JITA_SYSTEM_ID).await);
+        drop(reg.wake_for_session_arrival_async(JITA_SYSTEM_ID, SessionArrivalWakeReason::Undock).await.unwrap());
+        assert!(reg.stop_system(JITA_SYSTEM_ID).await);
+        gm.release(); rxm.await.unwrap(); t2.await.unwrap();
+        assert_eq!(reg.cold_moon_probes.read().unwrap().by_system.get(&JITA_SYSTEM_ID).is_some_and(|v| v.iter().any(|p| p.probe_id == 998_604)), !clear);
+    }
+    reg.replace_all_scanner_probes_sync(HashMap::new());
+    let (sg, _srx) = pause_actor_on_test_gate(&h_b).await;
+    drop(h_b);
+    let r_stop = Arc::clone(&reg);
+    let stop_task = tokio::spawn(async move { r_stop.stop_system(SYS_B).await });
+    for _ in 0..100 { if reg.system_lifecycle_state(SYS_B) == SystemLifecycleState::Stopping { break; } tokio::time::sleep(std::time::Duration::from_millis(5)).await; }
+    let epoch = reg.scanner_probe_replace_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    make_scanner_probe_replace_recovery(SYS_B, Arc::downgrade(&reg.systems), Arc::clone(&reg.cold_scanner_probes), Arc::clone(&reg.scanner_probe_replace_epoch), Arc::clone(&reg.cold_scanner_probe_epoch), Some(reg.scanner_probe_seq_refs()), 8)(make_scanner_probe_replace_cmd(HashMap::from([(998_610, make_probe_for_lifecycle_test(998_610, SYS_B))]), epoch));
+    assert!(!reg.cold_scanner_probes.read().unwrap().by_system.contains_key(&SYS_B));
+    sg.release(); assert!(stop_task.await.unwrap());
+    for _ in 0..100 { if reg.get_scanner_probe(998_610).is_some() { break; } tokio::time::sleep(std::time::Duration::from_millis(5)).await; }
+    assert!(reg.get_scanner_probe(998_610).is_some(), "Stopping gate wait must keep 998_610 after empty shutdown flush");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g3q_r9_p1_stopping_view_republish_midpass_epoch_and_recovery_guards() {
+    const SYS_B: SolarSystemId = 30_000_144;
+    let db = Arc::new(eve_db::WorldRepository::new_empty());
+    let ctx = crate::router::ServerContext::with_repository(Arc::clone(&db));
+    let reg = &ctx.systems;
+
+    // 1. Paused Stopping between apply_shutdown_probe_cmd and flush_shutdown_probes must republish view_tx & DB sync.
+    let h = reg.wake_for_session_arrival_async(JITA_SYSTEM_ID, SessionArrivalWakeReason::Undock).await.unwrap();
+    reg.mutate_scanner_probes_for_system_sync(JITA_SYSTEM_ID, |m| { m.insert(998_701, make_probe_for_lifecycle_test(998_701, JITA_SYSTEM_ID)); });
+    reg.push_moon_probe_for_system_sync(make_moon_for_lifecycle_test(998_702, JITA_SYSTEM_ID));
+    let wk_gate = TestGate::new();
+    let hook = Arc::clone(&wk_gate);
+    h.enqueue_post_unlock_action(Box::new(move || hook.enter_and_wait()));
+    let w_wait = Arc::clone(&wk_gate);
+    tokio::task::spawn_blocking(move || w_wait.wait_until_entered()).await.unwrap();
+    let cmd_tx = h.cmd_tx.clone();
+    drop(h);
+    let r_stop = Arc::clone(reg);
+    let stop_task = tokio::spawn(async move { r_stop.stop_system(JITA_SYSTEM_ID).await });
+    for _ in 0..100 { if reg.system_lifecycle_state(JITA_SYSTEM_ID) == SystemLifecycleState::Stopping { break; } tokio::time::sleep(std::time::Duration::from_millis(5)).await; }
+    let next_sc_ep = || reg.scanner_probe_replace_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let send_rep = |p, ep| {
+        let c = cmd_tx.clone();
+        async move {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            c.try_send(SystemCommand::ReplaceScannerProbes { probes: p, epoch: ep, recover_on_late_shutdown: false, reply: tx }).unwrap();
+            rx.await.unwrap();
+        }
+    };
+    send_rep(HashMap::new(), next_sc_ep()).await;
+    assert!(reg.snapshot_all_scanner_probes().is_empty());
+    let (s1, q1, snap1) = reg.snapshot_all_scanner_probes_with_seq();
+    assert!(q1 && snap1.is_empty());
+    crate::services::space_probe_scanning::sync_scanner_probes_to_db(&ctx);
+    assert!(ctx.db.with_snapshot(|s| s.sp6_lifecycle.active_scanner_probes.is_empty()));
+    send_rep(HashMap::from([(998_703, make_probe_for_lifecycle_test(998_703, JITA_SYSTEM_ID))]), next_sc_ep()).await;
+    assert!(reg.get_scanner_probe(998_703).is_some());
+    let (s2, q2, snap2) = reg.snapshot_all_scanner_probes_with_seq();
+    assert!(q2 && s2 > s1 && snap2.contains_key(&998_703));
+    crate::services::space_probe_scanning::sync_scanner_probes_to_db(&ctx);
+    assert!(ctx.db.with_snapshot(|s| s.sp6_lifecycle.active_scanner_probes.contains_key(&998_703)));
+    let next_mn_ep = || reg.moon_probe_replace_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let (mtx, mrx) = tokio::sync::oneshot::channel();
+    cmd_tx.try_send(SystemCommand::ReplaceMoonProbes { probes: Vec::new(), epoch: next_mn_ep(), recover_on_late_shutdown: false, reply: mtx }).unwrap();
+    mrx.await.unwrap();
+    assert!(reg.snapshot_all_moon_probes().is_empty());
+    let (mtx2, mrx2) = tokio::sync::oneshot::channel();
+    cmd_tx.try_send(SystemCommand::ReplaceMoonProbes { probes: vec![make_moon_for_lifecycle_test(998_704, JITA_SYSTEM_ID)], epoch: next_mn_ep(), recover_on_late_shutdown: false, reply: mtx2 }).unwrap();
+    mrx2.await.unwrap();
+    assert!(reg.snapshot_all_moon_probes().iter().any(|p| p.probe_id == 998_704));
+    wk_gate.release(); assert!(stop_task.await.unwrap());
+    assert!(reg.get_scanner_probe(998_703).is_some() && reg.snapshot_all_moon_probes().iter().any(|p| p.probe_id == 998_704));
+
+    // 2. Mid-pass gen-1 stop -> gen-2 wake -> live mutation not clobbered by same-epoch re-dispatch.
+    let h_a = reg.wake_for_session_arrival_async(JITA_SYSTEM_ID, SessionArrivalWakeReason::Undock).await.unwrap();
+    let h_b = reg.wake_for_session_arrival_async(SYS_B, SessionArrivalWakeReason::Undock).await.unwrap();
+    let (b_gate, brx) = pause_actor_on_test_gate(&h_b).await;
+    let reg_rep = Arc::clone(reg);
+    let rep_task = tokio::task::spawn_blocking(move || {
+        reg_rep.replace_all_scanner_probes_sync(HashMap::from([(998_705, make_probe_for_lifecycle_test(998_705, JITA_SYSTEM_ID)), (998_706, make_probe_for_lifecycle_test(998_706, SYS_B))]));
+    });
+    for _ in 0..200 { if h_a.view().active_scanner_probes.contains_key(&998_705) { break; } tokio::time::sleep(std::time::Duration::from_millis(5)).await; }
+    drop(h_a); assert!(reg.stop_system(JITA_SYSTEM_ID).await);
+    let h_a2 = reg.wake_for_session_arrival_async(JITA_SYSTEM_ID, SessionArrivalWakeReason::Undock).await.unwrap();
+    reg.mutate_scanner_probes_for_system_sync(JITA_SYSTEM_ID, |m| { m.clear(); m.insert(998_707, make_probe_for_lifecycle_test(998_707, JITA_SYSTEM_ID)); });
+    b_gate.release(); brx.await.unwrap(); rep_task.await.unwrap();
+    assert!(h_a2.view().active_scanner_probes.contains_key(&998_707) && !h_a2.view().active_scanner_probes.contains_key(&998_705));
+
+    // 3. Locked write_non_live_cold_probes preserves unsettled sys_ep, and strict cmd_epoch > sys_ep blocks replay.
+    drop(h_a2); assert!(reg.stop_system(JITA_SYSTEM_ID).await);
+    let h_l = reg.wake_for_session_arrival_async(JITA_SYSTEM_ID, SessionArrivalWakeReason::Undock).await.unwrap();
+    let rep_ep = reg.scanner_probe_replace_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let rank_lock = eve_db::lock_rank::RankedMutex::<(), { eve_db::lock_rank::RANK_WORLD_INNER }>::new(());
+    {
+        let _held = rank_lock.lock().unwrap();
+        let sys_guard = reg.read_systems_slot_map();
+        write_non_live_cold_probes(&sys_guard, &reg.cold_scanner_probes, &reg.scanner_probe_replace_epoch, &reg.cold_scanner_probe_epoch, None, rep_ep, &HashMap::from([(JITA_SYSTEM_ID, 1)]), HashMap::new(), HashMap::is_empty);
+    }
+    let (_, _, _, drained_ep, _) = reg.drain_cold_probes_for_publish(JITA_SYSTEM_ID);
+    assert!(drained_ep < rep_ep, "locked unsettled system must keep prior epoch < rep_ep");
+    drop(h_l); assert!(reg.stop_system(JITA_SYSTEM_ID).await);
+    reg.mutate_scanner_probes_for_system_sync(JITA_SYSTEM_ID, |m| { m.insert(998_708, make_probe_for_lifecycle_test(998_708, JITA_SYSTEM_ID)); });
+    make_scanner_probe_replace_recovery(JITA_SYSTEM_ID, Arc::downgrade(&reg.systems), Arc::clone(&reg.cold_scanner_probes), Arc::clone(&reg.scanner_probe_replace_epoch), Arc::clone(&reg.cold_scanner_probe_epoch), Some(reg.scanner_probe_seq_refs()), 8)(make_scanner_probe_replace_cmd(HashMap::from([(998_709, make_probe_for_lifecycle_test(998_709, JITA_SYSTEM_ID))]), rep_ep));
+    assert!(reg.get_scanner_probe(998_709).is_some() && reg.get_scanner_probe(998_708).is_none());
+    reg.mutate_scanner_probes_for_system_sync(JITA_SYSTEM_ID, |m| { m.clear(); });
+    make_scanner_probe_replace_recovery(JITA_SYSTEM_ID, Arc::downgrade(&reg.systems), Arc::clone(&reg.cold_scanner_probes), Arc::clone(&reg.scanner_probe_replace_epoch), Arc::clone(&reg.cold_scanner_probe_epoch), Some(reg.scanner_probe_seq_refs()), 8)(make_scanner_probe_replace_cmd(HashMap::from([(998_709, make_probe_for_lifecycle_test(998_709, JITA_SYSTEM_ID))]), rep_ep));
+    assert!(reg.get_scanner_probe(998_709).is_none(), "strict cmd_epoch > sys_ep must block same-epoch replay");
+    // 4. Path B flag parity (unlocked=false, locked=true) + locked gen-1 stop -> gen-2 wake Live recovery.
+    let (dtx, mut drx) = mpsc::channel::<SystemCommand>(4);
+    let mut d = dummy_system_handle(JITA_SYSTEM_ID); d.cmd_tx = dtx;
+    let d1 = d.clone();
+    let f1 = tokio::task::spawn_blocking(move || d1.replace_scanner_probes_sync_with_epoch_recover(HashMap::new(), 1, Some(Box::new(|_| {}))));
+    if let Some(SystemCommand::ReplaceScannerProbes { recover_on_late_shutdown, reply, .. }) = drx.recv().await { assert!(!recover_on_late_shutdown); let _ = reply.send(()); }
+    assert!(f1.await.unwrap());
+    let f2 = tokio::task::spawn_blocking(move || { let _held = rank_lock.lock().unwrap(); d.replace_scanner_probes_sync_with_epoch_recover(HashMap::new(), 2, Some(Box::new(|_| {}))) });
+    if let Some(SystemCommand::ReplaceScannerProbes { recover_on_late_shutdown, .. }) = drx.recv().await { assert!(recover_on_late_shutdown); }
+    assert!(f2.await.unwrap());
+    let h_g1 = reg.wake_for_session_arrival_async(JITA_SYSTEM_ID, SessionArrivalWakeReason::Undock).await.unwrap();
+    let rep_ep2 = next_sc_ep();
+    let rank2 = eve_db::lock_rank::RankedMutex::<(), { eve_db::lock_rank::RANK_WORLD_INNER }>::new(());
+    { let _held = rank2.lock().unwrap(); let sys_guard = reg.read_systems_slot_map(); write_non_live_cold_probes(&sys_guard, &reg.cold_scanner_probes, &reg.scanner_probe_replace_epoch, &reg.cold_scanner_probe_epoch, None, rep_ep2, &HashMap::from([(JITA_SYSTEM_ID, 1)]), HashMap::new(), HashMap::is_empty); }
+    drop(h_g1); assert!(reg.stop_system(JITA_SYSTEM_ID).await);
+    let h_g2 = reg.wake_for_session_arrival_async(JITA_SYSTEM_ID, SessionArrivalWakeReason::Undock).await.unwrap();
+    let reg_rec = Arc::clone(reg);
+    let h_g2_sync = h_g2.clone();
+    tokio::task::spawn_blocking(move || {
+        make_scanner_probe_replace_recovery(JITA_SYSTEM_ID, Arc::downgrade(&reg_rec.systems), Arc::clone(&reg_rec.cold_scanner_probes), Arc::clone(&reg_rec.scanner_probe_replace_epoch), Arc::clone(&reg_rec.cold_scanner_probe_epoch), Some(reg_rec.scanner_probe_seq_refs()), 8)(make_scanner_probe_replace_cmd(HashMap::from([(998_710, make_probe_for_lifecycle_test(998_710, JITA_SYSTEM_ID))]), rep_ep2));
+        let _ = h_g2_sync.try_mutate_scanner_probes_fn_sync(|_| {});
+    }).await.unwrap();
+    assert!(!h_g2.view().active_scanner_probes.is_empty() && h_g2.view().active_scanner_probes.contains_key(&998_710));
+    reg.mutate_scanner_probes_for_system_sync(JITA_SYSTEM_ID, |m| { m.clear(); });
+    let h_g2c = h_g2.clone();
+    tokio::task::spawn_blocking(move || assert!(h_g2c.replace_scanner_probes_sync_with_epoch_recover(HashMap::from([(998_710, make_probe_for_lifecycle_test(998_710, JITA_SYSTEM_ID))]), rep_ep2, None))).await.unwrap();
+    assert!(h_g2.view().active_scanner_probes.is_empty());
+    reg.scanner_probe_writers_in_flight.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let (fb_seq, fb_q, _) = reg.snapshot_all_scanner_probes_with_seq();
+    reg.scanner_probe_writers_in_flight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!((fb_seq, fb_q), (0, false));
+    drop(h_g2); assert!(reg.stop_system(JITA_SYSTEM_ID).await);
+    drop(h_b); assert!(reg.stop_system(SYS_B).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dead_live_flush_shutdown_probes_exposes_cold_probes_while_cmd_rx_open() {
+    let db = Arc::new(eve_db::WorldRepository::new_empty());
+    let ctx = crate::router::ServerContext::with_repository(Arc::clone(&db));
+    let reg = &ctx.systems;
+    let h = reg.wake_for_session_arrival_async(JITA_SYSTEM_ID, SessionArrivalWakeReason::Undock).await.unwrap();
+    reg.mutate_scanner_probes_for_system_sync(JITA_SYSTEM_ID, |m| {
+        m.insert(998_801, make_probe_for_lifecycle_test(998_801, JITA_SYSTEM_ID));
+    });
+    reg.push_moon_probe_for_system_sync(make_moon_for_lifecycle_test(998_802, JITA_SYSTEM_ID));
+    h.sim_elapsed_secs_bits.store(1.0_f64.to_bits(), std::sync::atomic::Ordering::SeqCst);
+    let sim_gate = TestGate::new();
+    struct GateRelease(Arc<TestGate>);
+    impl Drop for GateRelease { fn drop(&mut self) { self.0.release(); } }
+    let _sim_rel = GateRelease(Arc::clone(&sim_gate));
+    let sim_hook = Arc::clone(&sim_gate);
+    let sim_lock = Arc::clone(&reg.persisted_system_sim_times_s);
+    let sim_thread = std::thread::spawn(move || { let _w = sim_lock.write().unwrap(); sim_hook.enter_and_wait(); });
+    let sim_wait = Arc::clone(&sim_gate);
+    tokio::task::spawn_blocking(move || sim_wait.wait_until_entered()).await.unwrap();
+    let (g1a, g1b) = (TestGate::new(), TestGate::new());
+    let (_g1a_rel, _g1b_rel) = (GateRelease(Arc::clone(&g1a)), GateRelease(Arc::clone(&g1b)));
+    let (g1a_h, g1a_w, reg_s) = (Arc::clone(&g1a), Arc::clone(&g1a), Arc::clone(reg));
+    reg.set_before_probe_view_borrow_hook_for_test(Some(Arc::new(move |_| g1a_h.enter_and_wait())));
+    let r_scan = tokio::task::spawn_blocking(move || reg_s.get_scanner_probe(998_801));
+    tokio::task::spawn_blocking(move || g1a_w.wait_until_entered()).await.unwrap();
+    let (g1b_h, g1b_w, reg_m) = (Arc::clone(&g1b), Arc::clone(&g1b), Arc::clone(reg));
+    reg.set_before_probe_view_borrow_hook_for_test(Some(Arc::new(move |_| g1b_h.enter_and_wait())));
+    let r_moon = tokio::task::spawn_blocking(move || reg_m.snapshot_all_moon_probes());
+    tokio::task::spawn_blocking(move || g1b_w.wait_until_entered()).await.unwrap();
+    let g2_n = TestGate::new();
+    let (_g2n_rel, g2n_h, g2n_w) = (GateRelease(Arc::clone(&g2_n)), Arc::clone(&g2_n), Arc::clone(&g2_n));
+    reg.set_after_shutdown_view_clear_hook_for_test(Some(Arc::new(move |_| g2n_h.enter_and_wait())));
+    let (s_tx, s_rx) = tokio::sync::oneshot::channel();
+    h.cmd_tx.send(SystemCommand::ShutdownActor { reply: s_tx }).await.unwrap();
+    tokio::task::spawn_blocking(move || g2n_w.wait_until_entered()).await.unwrap();
+    assert!(h.view().active_scanner_probes.is_empty() && h.view().active_moon_probes.is_empty() && h.probes_flushed_gate.is_pending() && h.actor_shutting_down.load(std::sync::atomic::Ordering::Acquire));
+    drop(_g1a_rel); drop(_g1b_rel);
+    assert!(r_scan.await.unwrap().is_some());
+    assert!(r_moon.await.unwrap().iter().any(|p| p.probe_id == 998_802));
+    drop(_g2n_rel);
+    for _ in 0..200 { if !h.probes_flushed_gate.is_pending() { break; } tokio::time::sleep(std::time::Duration::from_millis(5)).await; }
+    assert!(!h.probes_flushed_gate.is_pending());
+    assert!(reg.read_systems_slot_map().get(&JITA_SYSTEM_ID).is_some_and(|s| matches!(s, super::lifecycle_sm::SystemLifecycleSlot::Live { .. })));
+    assert!(!h.cmd_tx.is_closed() && h.actor_shutting_down.load(std::sync::atomic::Ordering::Acquire) && h.view().active_scanner_probes.is_empty());
+    assert!(reg.get_scanner_probe(998_801).is_some());
+    assert!(reg.snapshot_all_moon_probes().iter().any(|p| p.probe_id == 998_802));
+    let (_, q, snap) = reg.snapshot_all_scanner_probes_with_seq();
+    assert!(q && snap.contains_key(&998_801));
+    assert!(crate::services::space_probe_scanning::sync_scanner_probes_into_sp6_state(&ctx));
+    assert!(ctx.db.with_snapshot(|s| s.sp6_lifecycle.active_scanner_probes.contains_key(&998_801)));
+    // Phase B write, cross-system, replace (non-empty + wipe), and closed recovery while cmd_rx stays open.
+    reg.mutate_scanner_probes_for_system_sync(JITA_SYSTEM_ID, |m| { m.insert(998_803, make_probe_for_lifecycle_test(998_803, JITA_SYSTEM_ID)); });
+    reg.push_moon_probe_for_system_sync(make_moon_for_lifecycle_test(998_804, JITA_SYSTEM_ID));
+    assert!(reg.get_scanner_probe(998_803).is_some() && reg.snapshot_all_moon_probes().iter().any(|p| p.probe_id == 998_804));
+    reg.replace_all_scanner_probes_sync(HashMap::from([(998_805, make_probe_for_lifecycle_test(998_805, JITA_SYSTEM_ID))]));
+    let taken = reg.take_all_scanner_probes_sync();
+    assert!(taken.iter().any(|p| p.probe_id == 998_805) && reg.snapshot_all_scanner_probes().is_empty());
+    reg.mutate_scanner_probes_for_system_sync(JITA_SYSTEM_ID, |m| { m.insert(998_806, make_probe_for_lifecycle_test(998_806, JITA_SYSTEM_ID)); });
+    reg.replace_all_scanner_probes_sync(HashMap::new());
+    assert!(reg.snapshot_all_scanner_probes().is_empty());
+    let rep_b = reg.scanner_probe_replace_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let reg_b = Arc::clone(reg);
+    tokio::task::spawn_blocking(move || make_scanner_probe_replace_recovery(JITA_SYSTEM_ID, Arc::downgrade(&reg_b.systems), Arc::clone(&reg_b.cold_scanner_probes), Arc::clone(&reg_b.scanner_probe_replace_epoch), Arc::clone(&reg_b.cold_scanner_probe_epoch), Some(reg_b.scanner_probe_seq_refs()), 8)(make_scanner_probe_replace_cmd(HashMap::from([(998_807, make_probe_for_lifecycle_test(998_807, JITA_SYSTEM_ID))]), rep_b))).await.unwrap();
+    assert!(reg.get_scanner_probe(998_807).is_some());
+    drop(_sim_rel); sim_thread.join().unwrap();
+    let _ = s_rx.await; drop(h);
+    assert!(!reg.stop_system(JITA_SYSTEM_ID).await);
+    assert!(reg.get_scanner_probe(998_807).is_some() && reg.snapshot_all_moon_probes().iter().any(|p| p.probe_id == 998_804));
+
+    // Phase A: actor_shutting_down && probes_flushed_gate pending while cmd_rx open.
+    let h_a = reg.wake_for_session_arrival_async(JITA_SYSTEM_ID, SessionArrivalWakeReason::Undock).await.unwrap();
+    reg.mutate_scanner_probes_for_system_sync(JITA_SYSTEM_ID, |m| { m.insert(998_810, make_probe_for_lifecycle_test(998_810, JITA_SYSTEM_ID)); });
+    let pa_gate = TestGate::new();
+    let _pa_rel = GateRelease(Arc::clone(&pa_gate));
+    let pa_hook = Arc::clone(&pa_gate);
+    h_a.enqueue_post_unlock_action(Box::new(move || pa_hook.enter_and_wait()));
+    let pa_wait = Arc::clone(&pa_gate);
+    tokio::task::spawn_blocking(move || pa_wait.wait_until_entered()).await.unwrap();
+    let (a_tx, a_rx) = tokio::sync::oneshot::channel();
+    h_a.cmd_tx.send(SystemCommand::ShutdownActor { reply: a_tx }).await.unwrap();
+    for _ in 0..200 { if h_a.actor_shutting_down.load(std::sync::atomic::Ordering::Acquire) { break; } tokio::time::sleep(std::time::Duration::from_millis(5)).await; }
+    assert!(h_a.actor_shutting_down.load(std::sync::atomic::Ordering::Acquire) && h_a.probes_flushed_gate.is_pending());
+    let rank_pa = eve_db::lock_rank::RankedMutex::<(), { eve_db::lock_rank::RANK_WORLD_INNER }>::new(());
+    {
+        let _g = rank_pa.lock().unwrap();
+        assert!(reg.try_mutate_scanner_probes_for_system_sync(JITA_SYSTEM_ID, |_| {}).is_err());
+        reg.replace_all_scanner_probes_sync(HashMap::from([(998_812, make_probe_for_lifecycle_test(998_812, JITA_SYSTEM_ID))]));
+    }
+    assert!(reg.get_scanner_probe(998_812).is_some() && reg.get_scanner_probe(998_810).is_none());
+    let rep_a = reg.scanner_probe_replace_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let reg_a = Arc::clone(reg);
+    let rec_thread = std::thread::spawn(move || make_scanner_probe_replace_recovery(JITA_SYSTEM_ID, Arc::downgrade(&reg_a.systems), Arc::clone(&reg_a.cold_scanner_probes), Arc::clone(&reg_a.scanner_probe_replace_epoch), Arc::clone(&reg_a.cold_scanner_probe_epoch), Some(reg_a.scanner_probe_seq_refs()), 8)(make_scanner_probe_replace_cmd(HashMap::from([(998_813, make_probe_for_lifecycle_test(998_813, JITA_SYSTEM_ID))]), rep_a)));
+    let reg_m = Arc::clone(reg);
+    let mut_thread = std::thread::spawn(move || reg_m.mutate_scanner_probes_for_system_sync(JITA_SYSTEM_ID, |m| { m.insert(998_814, make_probe_for_lifecycle_test(998_814, JITA_SYSTEM_ID)); }));
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(reg.get_scanner_probe(998_813).is_none() && reg.get_scanner_probe(998_814).is_none());
+    drop(_pa_rel);
+    tokio::task::spawn_blocking(move || { rec_thread.join().unwrap(); mut_thread.join().unwrap(); }).await.unwrap();
+    let _ = a_rx.await; drop(h_a);
+    assert!(!reg.stop_system(JITA_SYSTEM_ID).await);
+    assert!(reg.get_scanner_probe(998_810).is_none() && (reg.get_scanner_probe(998_813).is_some() || reg.get_scanner_probe(998_814).is_some()));
+
+    // Unwind (Drop for ActorOwnedState) path: pause right after view clear and before probes_flushed_gate resolves.
+    let (u_tx, u_rx) = tokio::sync::oneshot::channel();
+    let reg_u = Arc::clone(reg);
+    std::thread::spawn(move || { let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap(); let h = rt.block_on(reg_u.wake_for_session_arrival_async(JITA_SYSTEM_ID, SessionArrivalWakeReason::Undock)).unwrap(); let _ = u_tx.send((rt, h)); });
+    let (rt_u, h_u) = u_rx.await.unwrap();
+    reg.mutate_scanner_probes_for_system_sync(JITA_SYSTEM_ID, |m| { m.insert(998_820, make_probe_for_lifecycle_test(998_820, JITA_SYSTEM_ID)); });
+    reg.push_moon_probe_for_system_sync(make_moon_for_lifecycle_test(998_821, JITA_SYSTEM_ID));
+    assert!(!h_u.actor_shutting_down.load(std::sync::atomic::Ordering::Acquire) && h_u.probes_flushed_gate.is_pending());
+    let g2 = TestGate::new();
+    let (_g2_rel, g2_h, g2_w) = (GateRelease(Arc::clone(&g2)), Arc::clone(&g2), Arc::clone(&g2));
+    reg.set_after_shutdown_view_clear_hook_for_test(Some(Arc::new(move |_| g2_h.enter_and_wait())));
+    let drop_u = tokio::task::spawn_blocking(move || std::thread::spawn(move || drop(rt_u)).join().unwrap());
+    tokio::task::spawn_blocking(move || g2_w.wait_until_entered()).await.unwrap();
+    assert!(h_u.view().active_scanner_probes.is_empty() && h_u.view().active_moon_probes.is_empty());
+    assert!(h_u.probes_flushed_gate.is_pending() && !h_u.cmd_tx.is_closed() && h_u.actor_shutting_down.load(std::sync::atomic::Ordering::Acquire));
+    assert!(reg.get_scanner_probe(998_820).is_some() && reg.snapshot_all_moon_probes().iter().any(|p| p.probe_id == 998_821));
+    drop(_g2_rel);
+    drop_u.await.unwrap();
+    assert!(!h_u.probes_flushed_gate.is_pending() && reg.get_scanner_probe(998_820).is_some() && reg.snapshot_all_moon_probes().iter().any(|p| p.probe_id == 998_821));
+    drop(h_u);
+    let _ = reg.stop_system(JITA_SYSTEM_ID).await;
+    assert!(reg.get_scanner_probe(998_820).is_some() && reg.snapshot_all_moon_probes().iter().any(|p| p.probe_id == 998_821));
 }

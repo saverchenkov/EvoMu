@@ -90,8 +90,8 @@ async fn overdue_probe_expiry_returns_to_cargo_or_marks_lost_when_full() {
     let now_unix = ctx.now_unix();
 
     // Insert one overdue probe with room in cargo
-    ctx.active_scanner_probes.write().unwrap().insert(
-        700_001,
+    crate::probe_test_helpers::seed_probe(
+        &ctx,
         ActiveScannerProbe {
             probe_id: 700_001,
             probe_type_id: 30_013,
@@ -115,7 +115,7 @@ async fn overdue_probe_expiry_returns_to_cargo_or_marks_lost_when_full() {
     assert_eq!(returned, vec![700_001]);
     assert!(lost.is_empty());
     assert_eq!(
-        ctx.active_scanner_probes.read().unwrap().get(&700_001).unwrap().state,
+        crate::probe_test_helpers::get_probe(&ctx, 700_001).unwrap().state,
         -1
     );
 
@@ -125,8 +125,8 @@ async fn overdue_probe_expiry_returns_to_cargo_or_marks_lost_when_full() {
             sh.dynamic_attributes.insert(38, 0.0);
         }
     });
-    ctx.active_scanner_probes.write().unwrap().insert(
-        700_002,
+    crate::probe_test_helpers::seed_probe(
+        &ctx,
         ActiveScannerProbe {
             probe_id: 700_002,
             probe_type_id: 30_013,
@@ -147,7 +147,7 @@ async fn overdue_probe_expiry_returns_to_cargo_or_marks_lost_when_full() {
     );
     expire_all_overdue_probes(&ctx, now_unix).await;
     assert_eq!(
-        ctx.active_scanner_probes.read().unwrap().get(&700_002).unwrap().state,
+        crate::probe_test_helpers::get_probe(&ctx, 700_002).unwrap().state,
         -2
     );
 }
@@ -484,13 +484,13 @@ async fn activate_scan_probe_launcher_and_scan_mgr_rpcs_end_to_end() {
     .is_ok());
 
     // 7. ReconnectToLostProbes, DestroyProbe (one), and RecoverProbes (remaining)
-    let first_pid = *ctx.active_scanner_probes.read().unwrap().keys().next().unwrap();
-    ctx.active_scanner_probes
-        .write()
-        .unwrap()
-        .get_mut(&first_pid)
-        .unwrap()
-        .state = PROBE_STATE_INACTIVE;
+    let first_pid = *crate::probe_test_helpers::probes_snapshot(&ctx)
+        .keys()
+        .next()
+        .unwrap();
+    assert!(crate::probe_test_helpers::mutate_probe(&ctx, first_pid, |p| {
+        p.state = PROBE_STATE_INACTIVE;
+    }));
 
     let recon = handle_scan_and_wormhole_extras(
         &ctx,
@@ -558,8 +558,8 @@ async fn set_activity_state_updates_probe_state_and_rejects_invalid_state() {
         oid_str: "N=1:11".into(),
         ref_id: 11,
     };
-    ctx.active_scanner_probes.write().unwrap().insert(
-        700_901,
+    crate::probe_test_helpers::seed_probe(
+        &ctx,
         ActiveScannerProbe {
             probe_id: 700_901,
             probe_type_id: 30_013,
@@ -595,7 +595,7 @@ async fn set_activity_state_updates_probe_state_and_rejects_invalid_state() {
     .unwrap();
     assert_eq!(ok, Ok(PyRep::None));
     assert_eq!(
-        ctx.active_scanner_probes.read().unwrap().get(&700_901).unwrap().state,
+        crate::probe_test_helpers::get_probe(&ctx, 700_901).unwrap().state,
         PROBE_STATE_INACTIVE
     );
 
@@ -683,10 +683,7 @@ async fn toctou_concurrent_activate_scan_probe_launcher_caps_at_8_probes() {
         ),
     );
     assert!(r1.is_ok() ^ r2.is_ok(), "expected exactly 1 launch of 8 probes, got r1={r1:?} r2={r2:?}");
-    let active_count = ctx
-        .active_scanner_probes
-        .read()
-        .unwrap()
+    let active_count = crate::probe_test_helpers::probes_snapshot(&ctx)
         .values()
         .filter(|p| p.owner_char_id == char_id && p.solar_system_id == sys_id)
         .count();
@@ -780,8 +777,8 @@ async fn request_scans_evaluates_probe_strength_and_deviation_via_dogma_and_expe
 
     for k in 0..4 {
         let pid = 700_960 + k;
-        ctx.active_scanner_probes.write().unwrap().insert(
-            pid,
+        crate::probe_test_helpers::seed_probe(
+            &ctx,
             ActiveScannerProbe {
                 probe_id: pid,
                 probe_type_id: 30_013,
@@ -956,14 +953,16 @@ async fn set_activity_state_blocks_sentinel_resurrection_and_foreign_probes() {
         warp_end_ft: None,
     };
 
-    {
-        let mut map = ctx.active_scanner_probes.write().unwrap();
-        map.insert(active_pid, make_probe(active_pid, char_id, sys_id, PROBE_STATE_IDLE));
-        map.insert(cargo_sentinel_pid, make_probe(cargo_sentinel_pid, char_id, sys_id, -1));
-        map.insert(lost_sentinel_pid, make_probe(lost_sentinel_pid, char_id, sys_id, -2));
-        map.insert(foreign_pid, make_probe(foreign_pid, 2_199_002, sys_id, PROBE_STATE_IDLE));
-        map.insert(other_sys_pid, make_probe(other_sys_pid, char_id, 30_000_144, PROBE_STATE_IDLE));
-    }
+    crate::probe_test_helpers::seed_probes(
+        &ctx,
+        [
+            make_probe(active_pid, char_id, sys_id, PROBE_STATE_IDLE),
+            make_probe(cargo_sentinel_pid, char_id, sys_id, -1),
+            make_probe(lost_sentinel_pid, char_id, sys_id, -2),
+            make_probe(foreign_pid, 2_199_002, sys_id, PROBE_STATE_IDLE),
+            make_probe(other_sys_pid, char_id, 30_000_144, PROBE_STATE_IDLE),
+        ],
+    );
 
     let cargo_probe_qty = || -> i64 {
         ctx.db.with_snapshot(|snap| {
@@ -995,7 +994,7 @@ async fn set_activity_state_blocks_sentinel_resurrection_and_foreign_probes() {
     .unwrap()
     .expect("bulk SetActivityState");
     {
-        let map = ctx.active_scanner_probes.read().unwrap();
+        let map = crate::probe_test_helpers::probes_snapshot(&ctx);
         assert_eq!(map.get(&active_pid).map(|p| p.state), Some(PROBE_STATE_SCANNING));
         assert_eq!(map.get(&cargo_sentinel_pid).map(|p| p.state), Some(-1));
         assert_eq!(map.get(&lost_sentinel_pid).map(|p| p.state), Some(-2));
@@ -1050,7 +1049,7 @@ async fn set_activity_state_blocks_sentinel_resurrection_and_foreign_probes() {
     assert_eq!(ctx.db.state_epoch(), e0);
     assert_eq!(ctx.db.tx_commit_count(), c0);
     assert_eq!(
-        ctx.active_scanner_probes.read().unwrap().get(&active_pid).map(|p| p.state),
+        crate::probe_test_helpers::get_probe(&ctx, active_pid).map(|p| p.state),
         Some(PROBE_STATE_SCANNING),
         "failed multi-probe SetActivityState must not partially mutate valid probe"
     );
@@ -1258,7 +1257,7 @@ async fn unbound_request_scans_rejects_docked_and_shipless_before_fallthrough() 
         .await
         .unwrap_err();
     assert_eq!(err.code, err_no_active_ship);
-    assert!(ctx.active_scanner_probes.read().unwrap().is_empty());
+    assert_eq!(crate::probe_test_helpers::probe_count(&ctx), 0);
     assert_eq!(ctx.db.state_epoch(), e1);
     assert_eq!(ctx.db.tx_commit_count(), c1);
 }
@@ -1638,8 +1637,8 @@ async fn docked_expired_signatures_and_pochven_and_scan_inhibitor_persist() {
             mode: eve_destiny::MovementMode::Stop,
         })
         .await;
-    ctx2.active_scanner_probes.write().unwrap().insert(
-        probe_id,
+    crate::probe_test_helpers::seed_probe(
+        &ctx2,
         ActiveScannerProbe {
             probe_id,
             probe_type_id: 30_013,
@@ -1717,10 +1716,9 @@ async fn scan_mgr_negative_guards_and_read_purity_across_probes_and_getters() {
     let active_pid = 880_001_i64;
     let overdue_pid = 880_002_i64;
     let now_unix = ctx.now_unix();
-    {
-        let mut map = ctx.active_scanner_probes.write().unwrap();
-        map.insert(
-            active_pid,
+    crate::probe_test_helpers::seed_probes(
+        &ctx,
+        [
             ActiveScannerProbe {
                 probe_id: active_pid,
                 probe_type_id: 30_013,
@@ -1738,9 +1736,6 @@ async fn scan_mgr_negative_guards_and_read_purity_across_probes_and_getters() {
                 state: PROBE_STATE_IDLE,
                 warp_end_ft: None,
             },
-        );
-        map.insert(
-            overdue_pid,
             ActiveScannerProbe {
                 probe_id: overdue_pid,
                 probe_type_id: 30_013,
@@ -1758,9 +1753,6 @@ async fn scan_mgr_negative_guards_and_read_purity_across_probes_and_getters() {
                 state: PROBE_STATE_IDLE,
                 warp_end_ft: None,
             },
-        );
-        map.insert(
-            890_500_009,
             ActiveScannerProbe {
                 probe_id: 890_500_009,
                 probe_type_id: 30_013,
@@ -1778,8 +1770,8 @@ async fn scan_mgr_negative_guards_and_read_purity_across_probes_and_getters() {
                 state: PROBE_STATE_IDLE,
                 warp_end_ft: None,
             },
-        );
-    }
+        ],
+    );
 
     let foreign_bound = BoundObjectEntry {
         bound_id: 901,
@@ -1860,7 +1852,7 @@ async fn scan_mgr_negative_guards_and_read_purity_across_probes_and_getters() {
     assert_eq!(ctx.db.state_epoch(), e0, "negative probes must not mutate DB");
     assert_eq!(ctx.db.tx_commit_count(), c0, "negative probes must not commit DB tx");
     {
-        let map = ctx.active_scanner_probes.read().unwrap();
+        let map = crate::probe_test_helpers::probes_snapshot(&ctx);
         assert!(map.contains_key(&overdue_pid), "rejected calls must not expire overdue probe early");
         assert_eq!(map.get(&active_pid).map(|p| p.state), Some(PROBE_STATE_IDLE));
     }
@@ -1882,7 +1874,7 @@ async fn scan_mgr_negative_guards_and_read_purity_across_probes_and_getters() {
     .unwrap_err();
     assert_eq!(docked_err.code, "NotInSpace");
     assert_eq!(
-        ctx.active_scanner_probes.read().unwrap().get(&active_pid).map(|p| p.state),
+        crate::probe_test_helpers::get_probe(&ctx, active_pid).map(|p| p.state),
         Some(PROBE_STATE_IDLE)
     );
     assert_eq!(ctx.db.state_epoch(), e0);
@@ -1901,7 +1893,7 @@ async fn scan_mgr_negative_guards_and_read_purity_across_probes_and_getters() {
     .unwrap()
     .expect("owned DestroyProbe succeeds");
     assert_eq!(destroyed.dict_get("destroyedCount"), Some(&PyRep::Integer(1)));
-    assert!(!ctx.active_scanner_probes.read().unwrap().contains_key(&active_pid));
+    assert!(!crate::probe_test_helpers::contains_probe(&ctx, active_pid));
 }
 
 #[tokio::test]
@@ -1931,8 +1923,6 @@ async fn recover_and_destroy_probe_guards_and_range_step_clamping() {
     let inactive_pid = 890_601_003_i64;
     let other_sys_pid = 890_601_004_i64;
     let foreign_pid = 890_601_005_i64;
-    {
-        let mut map = ctx.active_scanner_probes.write().unwrap();
         let mk = |pid: i64, owner: i64, s_id: u32, st: i32, max_t: f64, launched: u64| {
             ActiveScannerProbe {
                 probe_id: pid,
@@ -1952,15 +1942,16 @@ async fn recover_and_destroy_probe_guards_and_range_step_clamping() {
                 warp_end_ft: None,
             }
         };
-        map.insert(active_pid, mk(active_pid, char_id, sys_id, PROBE_STATE_IDLE, 3_600.0, now_unix));
-        map.insert(
-            overdue_pid,
-            mk(overdue_pid, char_id, sys_id, PROBE_STATE_IDLE, 10.0, now_unix.saturating_sub(1_000)),
+        crate::probe_test_helpers::seed_probes(
+            &ctx,
+            [
+                mk(active_pid, char_id, sys_id, PROBE_STATE_IDLE, 3_600.0, now_unix),
+                mk(overdue_pid, char_id, sys_id, PROBE_STATE_IDLE, 10.0, now_unix.saturating_sub(1_000)),
+                mk(inactive_pid, char_id, sys_id, 0, 3_600.0, now_unix),
+                mk(other_sys_pid, char_id, other_sys, PROBE_STATE_IDLE, 3_600.0, now_unix),
+                mk(foreign_pid, foreign_char, sys_id, PROBE_STATE_IDLE, 3_600.0, now_unix),
+            ],
         );
-        map.insert(inactive_pid, mk(inactive_pid, char_id, sys_id, 0, 3_600.0, now_unix));
-        map.insert(other_sys_pid, mk(other_sys_pid, char_id, other_sys, PROBE_STATE_IDLE, 3_600.0, now_unix));
-        map.insert(foreign_pid, mk(foreign_pid, foreign_char, sys_id, PROBE_STATE_IDLE, 3_600.0, now_unix));
-    }
     let e0 = ctx.db.state_epoch();
     let c0 = ctx.db.tx_commit_count();
 
@@ -1978,8 +1969,8 @@ async fn recover_and_destroy_probe_guards_and_range_step_clamping() {
     .unwrap()
     .expect("RecoverProbes([]) must succeed as no-op");
     assert_eq!(empty_rec, PyRep::List(Vec::new()));
-    assert!(ctx.active_scanner_probes.read().unwrap().contains_key(&active_pid));
-    assert!(ctx.active_scanner_probes.read().unwrap().contains_key(&overdue_pid));
+    assert!(crate::probe_test_helpers::contains_probe(&ctx, active_pid));
+    assert!(crate::probe_test_helpers::contains_probe(&ctx, overdue_pid));
     assert_eq!(ctx.db.state_epoch(), e0);
     assert_eq!(ctx.db.tx_commit_count(), c0);
 
@@ -2004,7 +1995,7 @@ async fn recover_and_destroy_probe_guards_and_range_step_clamping() {
         .expect_err("foreign/wrong-system/inactive RecoverProbes must fail with ProbeNotFound");
         assert_eq!(err.code, "ProbeNotFound");
     }
-    assert!(ctx.active_scanner_probes.read().unwrap().contains_key(&overdue_pid));
+    assert!(crate::probe_test_helpers::contains_probe(&ctx, overdue_pid));
     assert_eq!(ctx.db.state_epoch(), e0);
 
     // 3. P2 clamping: large rangeStep i64 values clamp without overflowing i32.
@@ -2022,7 +2013,7 @@ async fn recover_and_destroy_probe_guards_and_range_step_clamping() {
     .await
     .unwrap()
     .expect("RequestScans clamps i64::MAX rangeStep to 8");
-    assert_eq!(ctx.active_scanner_probes.read().unwrap().get(&active_pid).map(|p| p.range_step), Some(8));
+    assert_eq!(crate::probe_test_helpers::get_probe(&ctx, active_pid).map(|p| p.range_step), Some(8));
 
     let mut min_kw = HashMap::new();
     min_kw.insert("rangeStep".into(), PyRep::Integer(i64::MIN));
@@ -2038,7 +2029,7 @@ async fn recover_and_destroy_probe_guards_and_range_step_clamping() {
     .await
     .unwrap()
     .expect("RequestScans clamps i64::MIN rangeStep to 1");
-    assert_eq!(ctx.active_scanner_probes.read().unwrap().get(&active_pid).map(|p| p.range_step), Some(1));
+    assert_eq!(crate::probe_test_helpers::get_probe(&ctx, active_pid).map(|p| p.range_step), Some(1));
 
     for (key, val) in [("scanRangeAU", f64::MAX), ("scanRange", f64::MAX)] {
         let huge_dict = PyRep::Dict(vec![(
@@ -2058,15 +2049,15 @@ async fn recover_and_destroy_probe_guards_and_range_step_clamping() {
         .unwrap()
         .expect("RequestScans clamps finite f64::MAX radius to step 8 without overflowing");
         assert_eq!(
-            ctx.active_scanner_probes.read().unwrap().get(&active_pid).map(|p| p.range_step),
+            crate::probe_test_helpers::get_probe(&ctx, active_pid).map(|p| p.range_step),
             Some(8)
         );
     }
 
     // 4. DestroyProbe rejects wrong-system probe, leaves cargo sentinel (-1) as no-op, and spares other-system probes on bulk destroy.
     let sentinel_pid = 890_601_006_i64;
-    ctx.active_scanner_probes.write().unwrap().insert(
-        sentinel_pid,
+    crate::probe_test_helpers::seed_probe(
+        &ctx,
         ActiveScannerProbe {
             probe_id: sentinel_pid,
             probe_type_id: 30_013,
@@ -2098,7 +2089,7 @@ async fn recover_and_destroy_probe_guards_and_range_step_clamping() {
     .unwrap()
     .expect("in-cargo sentinel probe (-1) DestroyProbe is idempotent no-op");
     assert_eq!(sentinel_res.dict_get("destroyedCount"), Some(&PyRep::Integer(0)));
-    assert!(ctx.active_scanner_probes.read().unwrap().contains_key(&sentinel_pid));
+    assert!(crate::probe_test_helpers::contains_probe(&ctx, sentinel_pid));
 
     let sys_err = handle_scan_and_wormhole_extras(
         &ctx,
@@ -2128,11 +2119,11 @@ async fn recover_and_destroy_probe_guards_and_range_step_clamping() {
     .expect("bulk DestroyProbe succeeds for current system");
     assert_eq!(bulk_dest.dict_get("destroyedCount"), Some(&PyRep::Integer(2)));
     assert!(
-        ctx.active_scanner_probes.read().unwrap().contains_key(&other_sys_pid),
+        crate::probe_test_helpers::contains_probe(&ctx, other_sys_pid),
         "bulk DestroyProbe in sys_id must preserve probes in other systems"
     );
     assert!(
-        ctx.active_scanner_probes.read().unwrap().contains_key(&sentinel_pid),
+        crate::probe_test_helpers::contains_probe(&ctx, sentinel_pid),
         "bulk DestroyProbe must preserve negative-state cargo sentinels"
     );
 }
@@ -2228,10 +2219,7 @@ async fn set_activity_state_enforces_8_probe_cap_across_relaunch_per_probe_and_b
     .await
     .expect("first 8-probe launch");
 
-    let mut wave1_ids: Vec<i64> = ctx
-        .active_scanner_probes
-        .read()
-        .unwrap()
+    let mut wave1_ids: Vec<i64> = crate::probe_test_helpers::probes_snapshot(&ctx)
         .values()
         .filter(|p| p.owner_char_id == char_id && p.solar_system_id == sys_id && p.state > 0)
         .map(|p| p.probe_id)
@@ -2252,7 +2240,7 @@ async fn set_activity_state_enforces_8_probe_cap_across_relaunch_per_probe_and_b
     .unwrap()
     .expect("deactivate wave 1");
     {
-        let map = ctx.active_scanner_probes.read().unwrap();
+        let map = crate::probe_test_helpers::probes_snapshot(&ctx);
         assert!(wave1_ids.iter().all(|id| map[id].state == PROBE_STATE_INACTIVE));
     }
 
@@ -2273,10 +2261,7 @@ async fn set_activity_state_enforces_8_probe_cap_across_relaunch_per_probe_and_b
     .await
     .expect("second 8-probe launch while wave 1 is inactive");
 
-    let mut wave2_ids: Vec<i64> = ctx
-        .active_scanner_probes
-        .read()
-        .unwrap()
+    let mut wave2_ids: Vec<i64> = crate::probe_test_helpers::probes_snapshot(&ctx)
         .values()
         .filter(|p| p.owner_char_id == char_id && p.solar_system_id == sys_id && p.state > 0)
         .map(|p| p.probe_id)
@@ -2286,8 +2271,8 @@ async fn set_activity_state_enforces_8_probe_cap_across_relaunch_per_probe_and_b
 
     // Unrelated active probe in another system must not count toward sys_id's 8-probe cap.
     let other_sys_pid = 890_800_999_i64;
-    ctx.active_scanner_probes.write().unwrap().insert(
-        other_sys_pid,
+    crate::probe_test_helpers::seed_probe(
+        &ctx,
         ActiveScannerProbe {
             probe_id: other_sys_pid,
             probe_type_id: 30_013,
@@ -2308,9 +2293,7 @@ async fn set_activity_state_enforces_8_probe_cap_across_relaunch_per_probe_and_b
     );
 
     let active_in_sys = || -> usize {
-        ctx.active_scanner_probes
-            .read()
-            .unwrap()
+        crate::probe_test_helpers::probes_snapshot(&ctx)
             .values()
             .filter(|p| p.owner_char_id == char_id && p.solar_system_id == sys_id && p.state > 0)
             .count()
@@ -2351,7 +2334,7 @@ async fn set_activity_state_enforces_8_probe_cap_across_relaunch_per_probe_and_b
     );
     assert_eq!(active_in_sys(), 8);
     {
-        let map = ctx.active_scanner_probes.read().unwrap();
+        let map = crate::probe_test_helpers::probes_snapshot(&ctx);
         assert_eq!(map[&wave2_ids[0]].state, PROBE_STATE_IDLE, "failed dict must not partially mutate wave2");
         assert_eq!(map[&wave1_ids[0]].state, PROBE_STATE_INACTIVE);
     }
@@ -2405,7 +2388,7 @@ async fn set_activity_state_enforces_8_probe_cap_across_relaunch_per_probe_and_b
     .expect("bulk SetActivityState(4) succeeds with 8-probe cap");
     assert_eq!(active_in_sys(), 8);
     {
-        let map = ctx.active_scanner_probes.read().unwrap();
+        let map = crate::probe_test_helpers::probes_snapshot(&ctx);
         assert!(wave2_ids.iter().all(|id| map[id].state == PROBE_STATE_SCANNING));
         assert!(wave1_ids.iter().all(|id| map[id].state == PROBE_STATE_INACTIVE));
     }
@@ -2453,7 +2436,7 @@ async fn set_activity_state_enforces_8_probe_cap_across_relaunch_per_probe_and_b
     let expected_reactivated = &all_inactive_before[..3];
     let expected_still_inactive = &all_inactive_before[3..];
     {
-        let map = ctx.active_scanner_probes.read().unwrap();
+        let map = crate::probe_test_helpers::probes_snapshot(&ctx);
         for pid in &wave2_ids[3..] {
             assert_eq!(map[pid].state, PROBE_STATE_IDLE);
         }
@@ -2704,29 +2687,26 @@ async fn zero_anomaly_system_read_paths_stay_readonly_after_initialization() {
     .unwrap()
     .expect("initial SignalTrackerRegister");
     assert_eq!(first_reg.dict_get("anomalyCount"), Some(&PyRep::Integer(0)));
-    {
-        let mut map = ctx.active_scanner_probes.write().unwrap();
-        map.insert(
-            890_500_011,
-            ActiveScannerProbe {
-                probe_id: 890_500_011,
-                probe_type_id: 30_013,
-                owner_char_id: char_id,
-                ship_id,
-                launcher_module_id: 0,
-                solar_system_id: sys_id,
-                position: [1_000.0, 0.0, 0.0],
-                destination: [1_000.0, 0.0, 0.0],
-                range_step: 4,
-                scan_range_m: 4.0 * crate::services::space_destiny::AU_IN_METERS,
-                base_sensor_strength: 40.0,
-                max_flight_time_s: 3_600.0,
-                launched_at_unix: now_unix,
-                state: PROBE_STATE_IDLE,
-                warp_end_ft: None,
-            },
-        );
-    }
+    crate::probe_test_helpers::seed_probe(
+        &ctx,
+        ActiveScannerProbe {
+            probe_id: 890_500_011,
+            probe_type_id: 30_013,
+            owner_char_id: char_id,
+            ship_id,
+            launcher_module_id: 0,
+            solar_system_id: sys_id,
+            position: [1_000.0, 0.0, 0.0],
+            destination: [1_000.0, 0.0, 0.0],
+            range_step: 4,
+            scan_range_m: 4.0 * crate::services::space_destiny::AU_IN_METERS,
+            base_sensor_strength: 40.0,
+            max_flight_time_s: 3_600.0,
+            launched_at_unix: now_unix,
+            state: PROBE_STATE_IDLE,
+            warp_end_ft: None,
+        },
+    );
     sync_scanner_probes_to_db(&ctx);
 
     let bound = BoundObjectEntry {
@@ -2869,9 +2849,9 @@ async fn zero_anomaly_system_read_paths_stay_readonly_after_initialization() {
     // zero-anomaly RequestScans so persisted scan-progress writes match identically, and insert one
     // active anomaly; RequestScans must execute the exact same commit count (no extra
     // ensure_system_signatures_and_anomalies write).
-    if let Some(p) = ctx.active_scanner_probes.write().unwrap().get_mut(&890_500_011) {
+    assert!(crate::probe_test_helpers::mutate_probe(&ctx, 890_500_011, |p| {
         p.state = PROBE_STATE_IDLE;
-    }
+    }));
     sync_scanner_probes_to_db(&ctx);
     ctx.db.with_mut_snapshot(|snap| {
         snap.character_scan_progress
@@ -2960,10 +2940,9 @@ async fn rt_109_poisoned_probe_locks_recover_cleanly_on_read_and_write() {
     let lost_ship_id = 999_999_002_i64;
     assert!(!ctx.db.with_snapshot(|s| s.items.contains_key(&lost_ship_id)));
 
-    {
-        let mut probes = ctx.active_scanner_probes.write().unwrap();
-        probes.insert(
-            probe_id,
+    crate::probe_test_helpers::seed_probes(
+        &ctx,
+        [
             ActiveScannerProbe {
                 probe_id,
                 probe_type_id: 30_013,
@@ -2981,9 +2960,6 @@ async fn rt_109_poisoned_probe_locks_recover_cleanly_on_read_and_write() {
                 state: PROBE_STATE_IDLE,
                 warp_end_ft: None,
             },
-        );
-        probes.insert(
-            overdue_lost_id,
             ActiveScannerProbe {
                 probe_id: overdue_lost_id,
                 probe_type_id: 30_013,
@@ -3001,23 +2977,16 @@ async fn rt_109_poisoned_probe_locks_recover_cleanly_on_read_and_write() {
                 state: PROBE_STATE_IDLE,
                 warp_end_ft: None,
             },
-        );
-    }
+        ],
+    );
 
-    let probes_lock = Arc::clone(&ctx.active_scanner_probes);
+    let probes_lock = Arc::clone(&ctx.systems.cold_scanner_probes);
     let _ = std::thread::spawn(move || {
         let _guard = probes_lock.write().unwrap();
         panic!("intentional RT-109 probe lock poison");
     })
     .join();
-    let scan_ctx_lock = Arc::clone(&ctx.active_probe_scan_contexts);
-    let _ = std::thread::spawn(move || {
-        let _guard = scan_ctx_lock.write().unwrap();
-        panic!("intentional RT-109 scan context lock poison");
-    })
-    .join();
-    assert!(ctx.active_scanner_probes.read().is_err());
-    assert!(ctx.active_probe_scan_contexts.write().is_err());
+    assert!(ctx.systems.cold_scanner_probes.read().is_err());
 
     let bound = BoundObjectEntry {
         bound_id: 991,
@@ -3030,7 +2999,7 @@ async fn rt_109_poisoned_probe_locks_recover_cleanly_on_read_and_write() {
         ref_id: 991,
     };
 
-    // RequestScans and DestroyProbe must still recover poisoned locks rather than dropping/failing.
+    // RequestScans and DestroyProbe must still recover poisoned Cold locks cleanly without waking Cold systems.
     let scan_res = handle_scan_and_wormhole_extras(
         &ctx,
         &mut sess,
@@ -3058,59 +3027,43 @@ async fn rt_109_poisoned_probe_locks_recover_cleanly_on_read_and_write() {
     .expect("handled")
     .expect("poisoned probe locks must recover cleanly in DestroyProbe");
     assert_eq!(destroyed.dict_get("destroyedCount"), Some(&PyRep::Integer(1)));
-    assert!(
-        !ctx.active_scanner_probes
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&probe_id)
-    );
+    assert!(!crate::probe_test_helpers::contains_probe(&ctx, probe_id));
 
     // Lock remains poisoned: overdue-probe background & per-char sweeps must also recover
-    // cleanly across read() (`expire_all_overdue_probes`) and both write() sites (`state = -1`
+    // cleanly across Cold read (`expire_all_overdue_probes`) and write (`state = -1`
     // claim and `state = -2` lost-probe mark in `expire_overdue_probes_for_char`).
-    assert!(ctx.active_scanner_probes.read().is_err());
+    assert!(ctx.systems.cold_scanner_probes.read().is_err());
     expire_all_overdue_probes(&ctx, now_unix).await;
     assert_eq!(
-        ctx.active_scanner_probes
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&overdue_lost_id)
-            .map(|p| p.state),
+        crate::probe_test_helpers::get_probe(&ctx, overdue_lost_id).map(|p| p.state),
         Some(-2)
     );
 
-    ctx.active_scanner_probes
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(
-            overdue_ret_id,
-            ActiveScannerProbe {
-                probe_id: overdue_ret_id,
-                probe_type_id: 30_013,
-                owner_char_id: char_id,
-                ship_id,
-                launcher_module_id: 0,
-                solar_system_id: sys_id,
-                position: [0.0; 3],
-                destination: [0.0; 3],
-                range_step: 4,
-                scan_range_m: 4.0 * crate::services::space_destiny::AU_IN_METERS,
-                base_sensor_strength: 40.0,
-                max_flight_time_s: 60.0,
-                launched_at_unix: now_unix.saturating_sub(120),
-                state: PROBE_STATE_IDLE,
-                warp_end_ft: None,
-            },
-        );
+    crate::probe_test_helpers::seed_probe(
+        &ctx,
+        ActiveScannerProbe {
+            probe_id: overdue_ret_id,
+            probe_type_id: 30_013,
+            owner_char_id: char_id,
+            ship_id,
+            launcher_module_id: 0,
+            solar_system_id: sys_id,
+            position: [0.0; 3],
+            destination: [0.0; 3],
+            range_step: 4,
+            scan_range_m: 4.0 * crate::services::space_destiny::AU_IN_METERS,
+            base_sensor_strength: 40.0,
+            max_flight_time_s: 60.0,
+            launched_at_unix: now_unix.saturating_sub(120),
+            state: PROBE_STATE_IDLE,
+            warp_end_ft: None,
+        },
+    );
     let (returned, lost) = expire_overdue_probes_for_char(&ctx, char_id, now_unix).await;
     assert_eq!(returned, vec![overdue_ret_id]);
     assert!(lost.is_empty());
     assert_eq!(
-        ctx.active_scanner_probes
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&overdue_ret_id)
-            .map(|p| p.state),
+        crate::probe_test_helpers::get_probe(&ctx, overdue_ret_id).map(|p| p.state),
         Some(-1)
     );
 }
@@ -3194,10 +3147,9 @@ async fn cold_system_probe_arrivals_scans_recover_and_destroy_keep_system_cold()
     let pid_warp = 799_001_i64;
     let pid_rec = 799_002_i64;
     let past_ft = ctx.now_blueos_filetime_ticks().saturating_sub(10_000);
-    {
-        let mut map = ctx.active_scanner_probes.write().unwrap();
-        map.insert(
-            pid_warp,
+    crate::probe_test_helpers::seed_probes(
+        &ctx,
+        [
             ActiveScannerProbe {
                 probe_id: pid_warp,
                 probe_type_id: 30_013,
@@ -3215,9 +3167,6 @@ async fn cold_system_probe_arrivals_scans_recover_and_destroy_keep_system_cold()
                 state: PROBE_STATE_WARPING,
                 warp_end_ft: Some(past_ft),
             },
-        );
-        map.insert(
-            pid_rec,
             ActiveScannerProbe {
                 probe_id: pid_rec,
                 probe_type_id: 30_013,
@@ -3235,13 +3184,13 @@ async fn cold_system_probe_arrivals_scans_recover_and_destroy_keep_system_cold()
                 state: PROBE_STATE_IDLE,
                 warp_end_ft: None,
             },
-        );
-    }
+        ],
+    );
     let _ = ctx.drain_notifications_for_char(char_id);
     tick_probe_warp_end(&ctx);
     assert!(ctx.systems.get_handle(cold_sys).is_none());
     {
-        let map = ctx.active_scanner_probes.read().unwrap();
+        let map = crate::probe_test_helpers::probes_snapshot(&ctx);
         assert_eq!(map[&pid_warp].state, PROBE_STATE_SCANNING);
         assert_eq!(map[&pid_warp].position, [500_000.0, 0.0, 0.0]);
         assert_eq!(map[&pid_warp].warp_end_ft, None);
@@ -3414,4 +3363,842 @@ async fn probe_reservation_ids_are_isolated_per_server_context() {
 
     assert_eq!(ctx_b.next_probe_reservation_id(), -100_004);
     assert_eq!(ctx_a.next_probe_reservation_id(), -100_007);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probe_live_to_cold_to_live_continuity_and_zero_cold_wakes() {
+    let (ctx, _) = make_scan_ctx_and_session();
+    let live_sys = 30_000_142_u32;
+    let cold_sys = 30_000_144_u32;
+    let char_id = 90_000_001_i64;
+    let ship_id = 100_000_001_i64;
+    let now_unix = ctx.now_unix();
+
+    let sys_h = ctx.systems.get_or_spawn(live_sys);
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+
+    crate::probe_test_helpers::seed_probes(
+        &ctx,
+        [
+            ActiveScannerProbe {
+                probe_id: 995_001,
+                probe_type_id: 30_013,
+                owner_char_id: char_id,
+                ship_id,
+                launcher_module_id: 0,
+                solar_system_id: live_sys,
+                position: [1_000.0, 0.0, 0.0],
+                destination: [1_000.0, 0.0, 0.0],
+                range_step: 4,
+                scan_range_m: 4.0 * crate::services::space_destiny::AU_IN_METERS,
+                base_sensor_strength: 40.0,
+                max_flight_time_s: 3_600.0,
+                launched_at_unix: now_unix,
+                state: PROBE_STATE_IDLE,
+                warp_end_ft: None,
+            },
+            ActiveScannerProbe {
+                probe_id: 995_003,
+                probe_type_id: 30_013,
+                owner_char_id: char_id,
+                ship_id,
+                launcher_module_id: 0,
+                solar_system_id: cold_sys,
+                position: [2_000.0, 0.0, 0.0],
+                destination: [2_000.0, 0.0, 0.0],
+                range_step: 4,
+                scan_range_m: 4.0 * crate::services::space_destiny::AU_IN_METERS,
+                base_sensor_strength: 40.0,
+                max_flight_time_s: 3_600.0,
+                launched_at_unix: now_unix,
+                state: PROBE_STATE_IDLE,
+                warp_end_ft: None,
+            },
+        ],
+    );
+    crate::probe_test_helpers::seed_moon_probe(
+        &ctx,
+        crate::router::ActiveMoonSurveyProbe {
+            probe_id: 995_002,
+            probe_type_id: 30_488,
+            owner_char_id: char_id,
+            solar_system_id: live_sys,
+            hit_moon_id: None,
+            arrival_unix_secs: now_unix + 600,
+        },
+    );
+    crate::probe_test_helpers::seed_moon_probe(
+        &ctx,
+        crate::router::ActiveMoonSurveyProbe {
+            probe_id: 995_004,
+            probe_type_id: 30_488,
+            owner_char_id: char_id,
+            solar_system_id: cold_sys,
+            hit_moon_id: None,
+            arrival_unix_secs: now_unix + 600,
+        },
+    );
+
+    assert!(sys_h.view().active_scanner_probes.contains_key(&995_001));
+    assert!(sys_h.view().active_moon_probes.iter().any(|p| p.probe_id == 995_002));
+    assert!(!ctx.systems.cold_scanner_probes.read().unwrap().by_system.contains_key(&live_sys));
+    assert!(!ctx.systems.cold_moon_probes.read().unwrap().by_system.contains_key(&live_sys));
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+
+    // Snapshots and runtime persistence must not wake cold_sys.
+    assert_eq!(ctx.systems.snapshot_all_scanner_probes().len(), 2);
+    assert_eq!(ctx.systems.snapshot_all_moon_probes().len(), 2);
+    ctx.persist_server_runtime_to_db();
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+
+    // Live -> Cold handoff parks non-empty probes without waking cold_sys.
+    drop(sys_h);
+    assert!(ctx.systems.stop_system(live_sys).await);
+    assert!(ctx.systems.get_handle(live_sys).is_none());
+    assert!(ctx.systems.cold_scanner_probes.read().unwrap().by_system.contains_key(&live_sys));
+    assert!(ctx.systems.cold_moon_probes.read().unwrap().by_system.contains_key(&live_sys));
+    assert_eq!(ctx.systems.snapshot_all_scanner_probes().len(), 2);
+    assert_eq!(ctx.systems.snapshot_all_moon_probes().len(), 2);
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+
+    // Cold -> Live handoff drains probes back into actor view with zero double-holding.
+    let sys_h2 = ctx.systems.get_or_spawn(live_sys);
+    assert!(sys_h2.view().active_scanner_probes.contains_key(&995_001));
+    assert!(sys_h2.view().active_moon_probes.iter().any(|p| p.probe_id == 995_002));
+    assert!(!ctx.systems.cold_scanner_probes.read().unwrap().by_system.contains_key(&live_sys));
+    assert!(!ctx.systems.cold_moon_probes.read().unwrap().by_system.contains_key(&live_sys));
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn active_probe_scan_contexts_are_ephemeral_across_eviction_and_crash_lost_cleanup() {
+    let (ctx, mut sess) = make_scan_ctx_and_session();
+    let sys_id = 30_000_142_u32;
+    let char_id = 90_000_001_i64;
+    let ship_id = 100_000_001_i64;
+    ctx.db
+        .acquire_online_lock(1, sess.session_id, Some(char_id), true, ctx.now_unix_secs())
+        .expect("online lock");
+    let sys_h = ctx.systems.get_or_spawn(sys_id);
+    let kw = HashMap::new();
+
+    crate::probe_test_helpers::seed_probe(
+        &ctx,
+        ActiveScannerProbe {
+            probe_id: 995_011,
+            probe_type_id: 30_013,
+            owner_char_id: char_id,
+            ship_id,
+            launcher_module_id: 0,
+            solar_system_id: sys_id,
+            position: [0.0; 3],
+            destination: [0.0; 3],
+            range_step: 4,
+            scan_range_m: 4.0 * crate::services::space_destiny::AU_IN_METERS,
+            base_sensor_strength: 40.0,
+            max_flight_time_s: 3_600.0,
+            launched_at_unix: ctx.now_unix(),
+            state: PROBE_STATE_IDLE,
+            warp_end_ft: None,
+        },
+    );
+
+    let bound = BoundObjectEntry {
+        bound_id: 995,
+        session_id: sess.session_id,
+        user_id: sess.user_id.unwrap_or(1),
+        character_id: char_id,
+        service: "scanMgr".into(),
+        object_id: sys_id as i64,
+        oid_str: format!("scanMgr:{sys_id}"),
+        ref_id: 995,
+    };
+
+    handle_scan_and_wormhole_extras(
+        &ctx,
+        &mut sess,
+        Some(&bound),
+        "scanMgr",
+        "RequestScans",
+        &[],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .expect("RequestScans creates live scan context");
+    assert!(sys_h
+        .view()
+        .active_probe_scan_contexts
+        .get(&char_id)
+        .is_some_and(|list| !list.is_empty()));
+
+    // Crash-lost runtime cleanup drops ephemeral scan contexts while keeping durable scanner probes.
+    ctx.systems.clear_all_probe_scan_contexts_sync();
+    assert!(sys_h.view().active_probe_scan_contexts.is_empty());
+    assert!(sys_h.view().active_scanner_probes.contains_key(&995_011));
+
+    // Re-populate ephemeral scan context, then evict and respawn: scan contexts stay ephemeral.
+    assert!(crate::probe_test_helpers::mutate_probe(&ctx, 995_011, |p| {
+        p.state = PROBE_STATE_IDLE;
+    }));
+    handle_scan_and_wormhole_extras(
+        &ctx,
+        &mut sess,
+        Some(&bound),
+        "scanMgr",
+        "RequestScans",
+        &[],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .expect("RequestScans repopulates live scan context");
+    assert!(!sys_h.view().active_probe_scan_contexts.is_empty());
+
+    drop(sys_h);
+    assert!(ctx.systems.stop_system(sys_id).await);
+    let sys_h2 = ctx.systems.get_or_spawn(sys_id);
+    assert!(sys_h2.view().active_probe_scan_contexts.is_empty());
+    assert!(sys_h2.view().active_scanner_probes.contains_key(&995_011));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_request_scans_preserves_ephemeral_scan_context_and_emits_completion_while_cold() {
+    let (ctx, mut sess) = make_scan_ctx_and_session();
+    let cold_sys = 30_000_144_u32;
+    let char_id = 90_000_001_i64;
+    let ship_id = 100_000_001_i64;
+    ctx.db
+        .acquire_online_lock(1, sess.session_id, Some(char_id), true, ctx.now_unix_secs())
+        .expect("online lock");
+    let now_unix = ctx.now_unix();
+    let kw = HashMap::new();
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = cold_sys;
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.active_ship_id = ship_id;
+        }
+        if let Some(ship) = snap.items.get_mut(&ship_id) {
+            ship.location_id = i64::from(cold_sys);
+        }
+        snap.cosmic_signatures.insert(
+            cold_sys,
+            vec![CosmicSignatureRecord {
+                signature_id: "COLD-CTX-01".into(),
+                solar_system_id: cold_sys,
+                sig_group: "Relic Site".into(),
+                type_name: "Ruined Guristas Monument".into(),
+                position: [0.0, 0.0, 0.0],
+                signal_strength: 0.0,
+                wormhole_type_id: None,
+                destination_system_id: None,
+                created_unix: now_unix,
+                lifetime_seconds: 86_400,
+                max_mass_kg: 0.0,
+                remaining_mass_kg: 0.0,
+                max_jump_mass_kg: 0.0,
+                collapsed: false,
+            }],
+        );
+    });
+    sess.solar_system_id = Some(cold_sys);
+    sess.station_id = None;
+    sess.structure_id = None;
+    sess.ship_id = Some(ship_id);
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+
+    let pid = 899_001_i64;
+    crate::probe_test_helpers::seed_probe(
+        &ctx,
+        ActiveScannerProbe {
+            probe_id: pid,
+            probe_type_id: 30_013,
+            owner_char_id: char_id,
+            ship_id,
+            launcher_module_id: 0,
+            solar_system_id: cold_sys,
+            position: [0.0; 3],
+            destination: [0.0; 3],
+            range_step: 4,
+            scan_range_m: 4.0 * crate::services::space_destiny::AU_IN_METERS,
+            base_sensor_strength: 40.0,
+            max_flight_time_s: 3_600.0,
+            launched_at_unix: now_unix,
+            state: PROBE_STATE_IDLE,
+            warp_end_ft: None,
+        },
+    );
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+
+    let bound = BoundObjectEntry {
+        bound_id: 996,
+        session_id: sess.session_id,
+        user_id: sess.user_id.unwrap_or(1),
+        character_id: char_id,
+        service: "scanMgr".into(),
+        object_id: cold_sys as i64,
+        oid_str: format!("scanMgr:{cold_sys}"),
+        ref_id: 996,
+    };
+
+    // 1. Cold RequestScans pushes an ephemeral scan context without waking cold_sys, and
+    //    tick_probe_warp_end completes the scan and emits all three notifications while still Cold.
+    handle_scan_and_wormhole_extras(&ctx, &mut sess, Some(&bound), "scanMgr", "RequestScans", &[], &kw)
+        .await
+        .unwrap()
+        .expect("RequestScans on cold system");
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+
+    let _ = ctx.drain_notifications_for_char(char_id);
+    ctx.advance_secs(30);
+    tick_probe_warp_end(&ctx);
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    let done_notes = ctx.drain_notifications_for_char(char_id);
+    assert!(
+        done_notes.iter().any(|n| n.event == "OnProbeStateChanged"
+            && n.args == vec![PyRep::Integer(pid), PyRep::Integer(PROBE_STATE_IDLE as i64)]),
+        "Cold scan completion must emit OnProbeStateChanged(IDLE), got {done_notes:?}"
+    );
+    assert!(
+        done_notes.iter().any(|n| n.event == "OnSystemScanStopped"),
+        "Cold scan completion must emit OnSystemScanStopped, got {done_notes:?}"
+    );
+    assert!(
+        done_notes.iter().any(|n| n.event == "OnProbesIdle"),
+        "Cold scan completion must emit OnProbesIdle, got {done_notes:?}"
+    );
+
+    // 2. Crash-lost cleanup clears Cold fallback contexts while retaining the durable probe.
+    handle_scan_and_wormhole_extras(&ctx, &mut sess, Some(&bound), "scanMgr", "RequestScans", &[], &kw)
+        .await
+        .unwrap()
+        .expect("second RequestScans on cold system");
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    ctx.systems.clear_all_probe_scan_contexts_sync();
+    let _ = ctx.drain_notifications_for_char(char_id);
+    ctx.advance_secs(30);
+    tick_probe_warp_end(&ctx);
+    assert!(
+        ctx.drain_notifications_for_char(char_id)
+            .iter()
+            .all(|n| n.event != "OnSystemScanStopped"),
+        "clear_all_probe_scan_contexts_sync must purge Cold scan contexts too"
+    );
+
+    // 3. Pending Cold scan context adopts atomically into SystemActor on wake.
+    assert!(crate::probe_test_helpers::mutate_probe(&ctx, pid, |p| {
+        p.state = PROBE_STATE_IDLE;
+    }));
+    handle_scan_and_wormhole_extras(&ctx, &mut sess, Some(&bound), "scanMgr", "RequestScans", &[], &kw)
+        .await
+        .unwrap()
+        .expect("third RequestScans on cold system");
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    let sys_h = ctx.systems.get_or_spawn(cold_sys);
+    assert!(
+        sys_h
+            .view()
+            .active_probe_scan_contexts
+            .get(&char_id)
+            .is_some_and(|list| !list.is_empty()),
+        "waking Cold system must adopt pending Cold scan contexts into live actor"
+    );
+    assert!(sys_h.view().active_scanner_probes.contains_key(&pid));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replace_all_probes_under_db_write_lock_and_hydrate_keep_live_and_cold_consistent() {
+    let (ctx, _) = make_scan_ctx_and_session();
+    let live_sys = 30_000_142_u32;
+    let cold_sys = 30_000_144_u32;
+    let live_h = ctx.systems.get_or_spawn(live_sys);
+    let now_unix = ctx.now_unix();
+
+    let make_probe = |probe_id: i64, solar_system_id: u32, state: i32| ActiveScannerProbe {
+        probe_id,
+        probe_type_id: 30_013,
+        owner_char_id: 90_000_001,
+        ship_id: 100_000_001,
+        launcher_module_id: 0,
+        solar_system_id,
+        position: [1_000.0, 0.0, 0.0],
+        destination: [1_000.0, 0.0, 0.0],
+        range_step: 4,
+        scan_range_m: 4.0 * crate::services::space_destiny::AU_IN_METERS,
+        base_sensor_strength: 40.0,
+        max_flight_time_s: 3_600.0,
+        launched_at_unix: now_unix,
+        state,
+        warp_end_ft: None,
+    };
+    let make_moon = |probe_id: i64, solar_system_id: u32| crate::router::ActiveMoonSurveyProbe {
+        probe_id,
+        probe_type_id: 17_938,
+        owner_char_id: 90_000_001,
+        solar_system_id,
+        hit_moon_id: None,
+        arrival_unix_secs: now_unix + 60,
+    };
+
+    // Persist target durable probes (992_001 in live_sys, 992_002 in cold_sys) into DB first.
+    ctx.systems.replace_all_scanner_probes_sync(HashMap::from([
+        (992_001, make_probe(992_001, live_sys, PROBE_STATE_IDLE)),
+        (992_002, make_probe(992_002, cold_sys, PROBE_STATE_IDLE)),
+    ]));
+    sync_scanner_probes_to_db(&ctx);
+
+    // 1. Replacing scanner and moon probes while holding `ctx.db.with_mut_snapshot(...)` (RANK_WORLD_INNER = 40)
+    //    must defer cleanly via `send_unit_cmd_sync_or_fire_and_forget` without panicking on `assert_no_locks_held`
+    //    and update Cold maps without waking `cold_sys`. (Note: full `hydrate_server_runtime_from_db()` itself calls
+    //    `load_checkpoints_into_ctx` -> `with_sqlite_conn`, which acquires `writer` and cannot run inside `with_mut_snapshot`.)
+    ctx.db.with_mut_snapshot(|_| {
+        ctx.systems.replace_all_scanner_probes_sync(HashMap::from([
+            (991_001, make_probe(991_001, live_sys, PROBE_STATE_IDLE)),
+            (991_002, make_probe(991_002, cold_sys, PROBE_STATE_IDLE)),
+        ]));
+        ctx.systems.replace_all_moon_probes_sync(vec![
+            make_moon(993_001, live_sys),
+            make_moon(993_002, cold_sys),
+        ]);
+    });
+    for _ in 0..100 {
+        if live_h.view().active_scanner_probes.contains_key(&991_001)
+            && !live_h.view().active_scanner_probes.contains_key(&992_001)
+            && live_h.view().active_moon_probes.iter().any(|p| p.probe_id == 993_001)
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(ctx.systems.get_handle(cold_sys).is_none(), "locked replace must keep cold_sys Cold");
+    assert!(live_h.view().active_scanner_probes.contains_key(&991_001));
+    assert!(!live_h.view().active_scanner_probes.contains_key(&992_001));
+    assert!(ctx.systems.get_scanner_probe(991_002).is_some());
+    assert!(live_h.view().active_moon_probes.iter().any(|p| p.probe_id == 993_001));
+    assert!(ctx
+        .systems
+        .snapshot_all_moon_probes()
+        .iter()
+        .any(|p| p.probe_id == 993_002 && p.solar_system_id == cold_sys));
+
+    // 2. Full `hydrate_server_runtime_from_db()` replaces live actor + Cold scanner probes cleanly from DB.
+    ctx.hydrate_server_runtime_from_db();
+    assert!(ctx.systems.get_handle(cold_sys).is_none(), "hydrate must keep cold_sys Cold");
+    assert!(live_h.view().active_scanner_probes.contains_key(&992_001));
+    assert!(!live_h.view().active_scanner_probes.contains_key(&991_001));
+    assert!(ctx.systems.get_scanner_probe(992_002).is_some());
+    assert!(ctx.systems.get_scanner_probe(991_002).is_none());
+
+    // 3. Negative launch reservation entries (pid <= 0) must be stripped on Live -> Cold shutdown.
+    crate::probe_test_helpers::seed_probe(&ctx, make_probe(-100_077, live_sys, PROBE_STATE_IDLE));
+    assert!(live_h.view().active_scanner_probes.contains_key(&-100_077));
+    drop(live_h);
+    assert!(ctx.systems.stop_system(live_sys).await);
+    assert!(
+        ctx.systems.get_scanner_probe(-100_077).is_none(),
+        "negative reservation IDs must not migrate into cold_scanner_probes on shutdown"
+    );
+    assert!(ctx.systems.get_scanner_probe(992_001).is_some());
+}
+
+#[tokio::test]
+async fn activate_scan_probe_launcher_rolls_back_db_charges_and_reservations_on_commit_failure() {
+    let (ctx, _sess) = make_scan_ctx_and_session();
+    let char_id = 90_000_001;
+    let ship_id = 100_000_001;
+    let sys_id = 30_000_142;
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let kw = HashMap::new();
+    let launcher_id = 710_881;
+    let charge_id = 710_882;
+
+    // 1. Full-stack consumption rollback (quantity = 8 -> 0 -> restored to 8) + Partial-stack rollback (16 -> 8 -> 16).
+    for initial_qty in [8_i32, 16_i32] {
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.items.insert(
+                launcher_id,
+                InventoryItemRecord {
+                    item_id: launcher_id,
+                    type_id: 17_938,
+                    owner_id: char_id,
+                    location_id: ship_id,
+                    flag: InventoryFlag::HiSlot0,
+                    quantity: 1,
+                    singleton: true,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+            snap.items.insert(
+                charge_id,
+                InventoryItemRecord {
+                    item_id: charge_id,
+                    type_id: 30_013,
+                    owner_id: char_id,
+                    location_id: ship_id,
+                    flag: InventoryFlag::HiSlot0,
+                    quantity: initial_qty,
+                    singleton: false,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        });
+        ctx.invalidate_ship_fitting(ship_id);
+
+        let before_next_entity_id = ctx.db.with_snapshot(|s| s.next_entity_id);
+        let session_snapshot = SessionState::new(92_099);
+        // Drain any startup/fit actor commands before arming countdown=5:
+        // Cmd 1: expire_overdue_probes_for_char; Cmd 2: get_ball_snapshot;
+        // Cmd 3: reserve_scanner_probe_slots_for_system_sync;
+        // Cmd 4: invalidate_ship_fitting -> try_send_fit_projection;
+        // Cmd 5: commit_scanner_probe_launch_with_state_for_system_sync -> panic so commit fails!
+        let _ = sys_handle.get_ball_snapshot(0).await;
+        sys_handle
+            .panic_on_command_countdown_for_test
+            .store(5, std::sync::atomic::Ordering::SeqCst);
+
+        let mut sess = session_snapshot;
+        sess.user_id = Some(1);
+        sess.character_id = Some(char_id);
+        sess.corporation_id = Some(98_000_001);
+        sess.solar_system_id = Some(sys_id);
+        sess.ship_id = Some(ship_id);
+
+        let err = activate_scan_probe_launcher(
+            &ctx,
+            &sess,
+            &sys_handle,
+            char_id,
+            ship_id,
+            sys_id,
+            launcher_id,
+            17_938,
+            InventoryFlag::HiSlot0 as u16,
+            "useMissiles",
+            None,
+            &kw,
+        )
+        .await
+        .expect_err("commit failure must return Err instead of consuming charges silently");
+        assert_eq!(err.code, "SystemUnavailable");
+        assert!(
+            err.client_error.is_some(),
+            "commit failure must return probe_system_unavailable_err (not early reserve error)"
+        );
+        let after_next_entity_id = ctx.db.with_snapshot(|s| s.next_entity_id);
+        assert!(
+            after_next_entity_id >= before_next_entity_id + 8,
+            "DB consumption and entity ID allocation must have executed before rollback ({before_next_entity_id} -> {after_next_entity_id})"
+        );
+
+        let restored_qty = ctx.db.with_snapshot(|snap| {
+            snap.items
+                .values()
+                .filter(|it| {
+                    it.owner_id == char_id
+                        && it.location_id == ship_id
+                        && it.flag == InventoryFlag::HiSlot0
+                        && it.type_id == 30_013
+                })
+                .map(|it| it.quantity)
+                .sum::<i32>()
+        });
+        assert_eq!(
+            restored_qty, initial_qty,
+            "DB probe charge quantity must roll back completely when commit fails (initial_qty={initial_qty})"
+        );
+        assert!(
+            ctx.systems.snapshot_all_scanner_probes().is_empty(),
+            "negative probe slot reservations must be cleaned up on commit rollback"
+        );
+        let probe_balls: Vec<i64> = sys_handle
+            .list_balls()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|b| b.id != ship_id && b.type_id == 30_013)
+            .map(|b| b.id)
+            .collect();
+        assert!(
+            probe_balls.is_empty(),
+            "zero probe balls may be spawned on commit rollback: {probe_balls:?}"
+        );
+        let pending_notifs = ctx.drain_notifications_for_char(char_id);
+        assert!(
+            !pending_notifs
+                .iter()
+                .any(|n| n.event == "OnModuleAttributeChanges"),
+            "charge quantity notification must not be emitted before commit succeeds"
+        );
+    }
+
+    // Subsequent clean activation without panic succeeds and launches all 8 probes.
+    let mut sess_ok = SessionState::new(92_099);
+    sess_ok.user_id = Some(1);
+    sess_ok.character_id = Some(char_id);
+    sess_ok.corporation_id = Some(98_000_001);
+    sess_ok.solar_system_id = Some(sys_id);
+    sess_ok.ship_id = Some(ship_id);
+    let rep = activate_scan_probe_launcher(
+        &ctx,
+        &sess_ok,
+        &sys_handle,
+        char_id,
+        ship_id,
+        sys_id,
+        launcher_id,
+        17_938,
+        InventoryFlag::HiSlot0 as u16,
+        "useMissiles",
+        None,
+        &kw,
+    )
+    .await
+    .expect("retry after rollback must succeed");
+    assert_eq!(rep.dict_get("launchedCount"), Some(&PyRep::Integer(8)));
+    assert_eq!(ctx.systems.snapshot_all_scanner_probes().len(), 8);
+
+    // Clear notifications, then verify RequestScans (`max_warp_ms == 0`) fails cleanly via
+    // `try_mutate_scanner_probes_for_system_sync` without emitting `OnSystemScanStarted`.
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let _ = crate::services::space_destiny::ensure_system_signatures_and_anomalies(&ctx, sys_id).await;
+    // Cmd 1: expire_overdue_probes_for_char; Cmd 2: stage_probe_scan_updates;
+    // Cmd 3: list_balls; Cmd 4: try_mutate_scanner_probes_for_system_sync (PROBE_STATE_SCANNING).
+    sys_handle
+        .panic_on_command_countdown_for_test
+        .store(4, std::sync::atomic::Ordering::SeqCst);
+    let scan_err = handle_scan_and_wormhole_extras(
+        &ctx,
+        &mut sess_ok,
+        None,
+        "scanMgr",
+        "RequestScans",
+        &[PyRep::Dict(vec![])],
+        &kw,
+    )
+    .await
+    .expect("RequestScans handled")
+    .expect_err("RequestScans must fail cleanly when PROBE_STATE_SCANNING commit fails");
+    assert_eq!(scan_err.code, "SystemUnavailable");
+    assert!(
+        ctx.systems
+            .snapshot_all_scanner_probes()
+            .values()
+            .all(|p| p.state == PROBE_STATE_IDLE),
+        "all probes must remain PROBE_STATE_IDLE after failed RequestScans state commit"
+    );
+    let scan_notifs = ctx.drain_notifications_for_char(char_id);
+    assert!(
+        !scan_notifs
+            .iter()
+            .any(|n| n.event == "OnSystemScanStarted" || n.event == "OnProbeStateChanged"),
+        "failed RequestScans must not emit scan start or state notifications"
+    );
+}
+
+#[tokio::test]
+async fn g3q_r4_p1_02_aborted_commit_skips_late_insert_and_rollback_returns_exact_removed_count() {
+    let (ctx, _) = make_scan_ctx_and_session();
+    let sys_id = 30_000_142_u32;
+    let now_unix = ctx.now_unix();
+    let _live = ctx.systems.get_or_spawn(sys_id);
+    let make_p = move |probe_id: i64| ActiveScannerProbe {
+        probe_id,
+        probe_type_id: 30_013,
+        owner_char_id: 90_000_001,
+        ship_id: 100_000_001,
+        launcher_module_id: 710_881,
+        solar_system_id: sys_id,
+        position: [0.0; 3],
+        destination: [0.0; 3],
+        range_step: 4,
+        scan_range_m: 1_000.0,
+        base_sensor_strength: 40.0,
+        max_flight_time_s: 3_600.0,
+        launched_at_unix: now_unix,
+        state: PROBE_STATE_IDLE,
+        warp_end_ft: None,
+    };
+
+    // 1. Pre-aborted commit (state=3) removes reservation IDs without inserting positive probes.
+    let res_ids = vec![-901_i64, -902];
+    let seed_aborted: Vec<ActiveScannerProbe> = res_ids.iter().copied().map(&make_p).collect();
+    ctx.systems.mutate_scanner_probes_for_system_sync(sys_id, move |m| {
+        for p in seed_aborted {
+            m.insert(p.probe_id, p);
+        }
+    });
+    let aborted_state = Arc::new(std::sync::atomic::AtomicU8::new(3));
+    ctx.systems
+        .commit_scanner_probe_launch_with_state_for_system_sync(
+            sys_id,
+            res_ids.clone(),
+            vec![make_p(990_001), make_p(990_002)],
+            aborted_state,
+        )
+        .unwrap();
+    assert!(ctx.systems.snapshot_all_scanner_probes().is_empty());
+
+    // 2. Sync DB filter never persists negative reservation IDs even if present briefly.
+    let seed_neg = make_p(-903);
+    ctx.systems.mutate_scanner_probes_for_system_sync(sys_id, move |m| {
+        m.insert(seed_neg.probe_id, seed_neg);
+    });
+    sync_scanner_probes_to_db(&ctx);
+    assert!(ctx.db.with_snapshot(|s| s.sp6_lifecycle.active_scanner_probes.is_empty()));
+
+    // 3. Committed state (0 -> 2): rollback removes committed positive IDs and returns exact removed count.
+    let ok_state = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    ctx.systems
+        .commit_scanner_probe_launch_with_state_for_system_sync(
+            sys_id,
+            vec![-903],
+            vec![make_p(990_003), make_p(990_004)],
+            Arc::clone(&ok_state),
+        )
+        .unwrap();
+    assert_eq!(ok_state.load(std::sync::atomic::Ordering::Acquire), 2);
+    let removed = ctx
+        .systems
+        .rollback_scanner_probe_launch_for_system_sync(sys_id, vec![-903], vec![990_003, 990_004])
+        .unwrap();
+    assert_eq!(removed, 2);
+    assert!(ctx.systems.snapshot_all_scanner_probes().is_empty());
+    let removed_again = ctx
+        .systems
+        .rollback_scanner_probe_launch_for_system_sync(sys_id, vec![-903], vec![990_003, 990_004])
+        .unwrap();
+    assert_eq!(removed_again, 0, "second rollback / post-recovery must return 0");
+}
+
+#[tokio::test]
+async fn g3q_r6_p0_01_negative_reservations_ignored_by_expiry_recovery_and_count_toward_cap() {
+    let (ctx, mut sess) = make_scan_ctx_and_session();
+    let char_id = 90_000_001;
+    let ship_id = 100_000_001;
+    let sys_id = 30_000_142;
+    let _live = ctx.systems.get_or_spawn(sys_id);
+    let now_unix = ctx.now_unix();
+    let res_ids = ctx
+        .systems
+        .reserve_scanner_probe_slots_for_system_sync(
+            sys_id,
+            char_id,
+            ship_id,
+            710_881,
+            30_013,
+            8,
+            8,
+            Arc::clone(&ctx.next_probe_res_id),
+        )
+        .expect("reserve 8 slots");
+    assert_eq!(res_ids.len(), 8);
+    assert!(res_ids.iter().all(|&id| id < 0));
+
+    // Read helpers and overdue-owner scan must ignore negative reservation IDs.
+    assert!(ctx.systems.overdue_scanner_probe_owners(now_unix).is_empty());
+    assert!(ctx.systems.active_scanner_probes_for_char(char_id).is_empty());
+    assert!(!ctx.systems.has_active_tracked_probes_for_char(char_id));
+    assert!(!ctx.systems.has_scanner_probes_for_char_or_ship(char_id, Some(ship_id)));
+    assert!(ctx.systems.get_scanner_probe(res_ids[0]).is_none());
+
+    // Overdue sweeps (per-char & cluster) must not claim reservations or mint cargo probes.
+    let (ret1, lost1) = expire_overdue_probes_for_char(&ctx, char_id, now_unix).await;
+    expire_all_overdue_probes(&ctx, now_unix).await;
+    assert!(ret1.is_empty() && lost1.is_empty());
+
+    // Bulk RecoverProbes and SetActivityState(0) must leave negative reservations untouched & mint 0 cargo probes.
+    let kw = HashMap::new();
+    let rec = handle_scan_and_wormhole_extras(&ctx, &mut sess, None, "scanMgr", "RecoverProbes", &[], &kw)
+        .await
+        .expect("RecoverProbes handled")
+        .expect("RecoverProbes ok");
+    assert_eq!(rec, PyRep::List(vec![]));
+    let set0 = handle_scan_and_wormhole_extras(&ctx, &mut sess, None, "scanMgr", "SetActivityState", &[PyRep::Integer(0)], &kw)
+        .await
+        .expect("SetActivityState handled")
+        .expect("SetActivityState ok");
+    assert_eq!(set0, PyRep::None);
+
+    let cargo_probes: i32 = ctx.db.with_snapshot(|s| {
+        s.items
+            .values()
+            .filter(|i| i.owner_id == char_id && i.location_id == ship_id && i.flag == InventoryFlag::Cargo && i.type_id == 30_013)
+            .map(|i| i.quantity)
+            .sum()
+    });
+    assert_eq!(cargo_probes, 0, "negative reservations must never mint cargo probes");
+    let snap = ctx.systems.snapshot_all_scanner_probes();
+    assert_eq!(snap.len(), 8);
+    assert!(snap.values().all(|p| p.probe_id < 0 && p.state == PROBE_STATE_IDLE));
+
+    // Pending reservations still count toward the 8-probe cap.
+    let err = ctx
+        .systems
+        .reserve_scanner_probe_slots_for_system_sync(
+            sys_id,
+            char_id,
+            ship_id,
+            710_881,
+            30_013,
+            1,
+            8,
+            Arc::clone(&ctx.next_probe_res_id),
+        )
+        .expect_err("8 negative reservations must enforce 8-probe cap");
+    assert_eq!(err.0, "MaxProbesLaunched");
+
+    // Downtime drain clears reservations from map without returning negative IDs for persistence/cargo.
+    assert!(ctx.systems.take_all_scanner_probes_sync().is_empty());
+    assert!(ctx.systems.snapshot_all_scanner_probes().is_empty());
+
+    let pos_probe = |probe_id: i64, solar_system_id: u32, pos: [f64; 3]| ActiveScannerProbe {
+        probe_id, probe_type_id: 30_013, owner_char_id: char_id, ship_id, launcher_module_id: 710_881,
+        solar_system_id, position: pos, destination: [0.0; 3], range_step: 4, scan_range_m: 1_000_000.0,
+        base_sensor_strength: 40.0, max_flight_time_s: 3600.0, launched_at_unix: now_unix, state: 1, warp_end_ft: None,
+    };
+    let _ = ctx.systems.reserve_scanner_probe_slots_for_system_sync(sys_id, char_id, ship_id, 710_881, 30_013, 1, 8, Arc::clone(&ctx.next_probe_res_id)).unwrap();
+    crate::probe_test_helpers::seed_probe(&ctx, pos_probe(990_201, sys_id, [0.0; 3]));
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let bound = BoundObjectEntry {
+        bound_id: 993, session_id: sess.session_id, user_id: sess.user_id.unwrap_or(1),
+        character_id: char_id, service: "scanMgr".into(), object_id: sys_id as i64, oid_str: format!("scanMgr:{sys_id}"), ref_id: 993,
+    };
+    ctx.db.acquire_online_lock(1, sess.session_id, Some(char_id), true, ctx.now_unix_secs()).expect("online lock");
+    assert!(handle_scan_and_wormhole_extras(&ctx, &mut sess, Some(&bound), "scanMgr", "DestroyProbe", &[PyRep::Integer(990_201)], &kw).await.unwrap().is_ok());
+    assert!(ctx.drain_notifications_for_char(char_id).iter().any(|n| n.event == "OnScannerInfoRemoved"));
+    assert!(ctx.systems.take_all_scanner_probes_sync().is_empty());
+
+    let ab_sys = 32_000_001;
+    let ab_res = ctx.systems.reserve_scanner_probe_slots_for_system_sync(ab_sys, char_id, ship_id, 710_881, 30_013, 1, 8, Arc::clone(&ctx.next_probe_res_id)).unwrap()[0];
+    ctx.systems.mutate_scanner_probes_for_system_sync(ab_sys, move |m| { if let Some(p) = m.get_mut(&ab_res) { p.position = [0.0, 0.0, 200_000.0]; } });
+    crate::probe_test_helpers::seed_probe(&ctx, pos_probe(990_209, ab_sys, [0.0, 0.0, 200_000.0]));
+    crate::services::pve_abyssal_pylons::prune_out_of_bounds_abyssal_probes(&ctx, ab_sys);
+    let ab_snap = ctx.systems.snapshot_all_scanner_probes();
+    assert!(ab_snap.contains_key(&ab_res) && !ab_snap.contains_key(&990_209));
+    assert!(ctx.systems.take_all_scanner_probes_sync().is_empty());
+
+    crate::probe_test_helpers::seed_probe(&ctx, pos_probe(990_201, sys_id, [0.0; 3]));
+    let (stale_seq, ok1, stale_map) = ctx.systems.snapshot_all_scanner_probes_with_seq();
+    assert!(ok1 && stale_map.contains_key(&990_201));
+    ctx.systems.clear_all_scanner_probes_sync();
+    sync_scanner_probes_to_db(&ctx);
+    assert_eq!(apply_scanner_probe_snapshot_to_sp6_state(&ctx, stale_seq, true, stale_map), (false, false));
+    assert!(ctx.db.with_snapshot(|s| s.sp6_lifecycle.active_scanner_probes.is_empty()));
+
+    let (empty_seq, ok2, empty_map) = ctx.systems.snapshot_all_scanner_probes_with_seq();
+    assert!(ok2 && empty_map.is_empty());
+    crate::probe_test_helpers::seed_probe(&ctx, pos_probe(990_202, sys_id, [0.0; 3]));
+    sync_scanner_probes_to_db(&ctx);
+    assert_eq!(apply_scanner_probe_snapshot_to_sp6_state(&ctx, empty_seq, true, empty_map), (false, false));
+    assert!(ctx.db.with_snapshot(|s| s.sp6_lifecycle.active_scanner_probes.contains_key(&990_202)));
+
+    let persisted_seq = ctx.systems.last_persisted_scanner_probe_seq.load(std::sync::atomic::Ordering::Acquire);
+    assert_eq!(apply_scanner_probe_snapshot_to_sp6_state(&ctx, persisted_seq + 10, false, HashMap::new()), (false, false));
+    assert_eq!(ctx.systems.last_persisted_scanner_probe_seq.load(std::sync::atomic::Ordering::Acquire), persisted_seq);
+    assert!(ctx.db.with_snapshot(|s| s.sp6_lifecycle.active_scanner_probes.contains_key(&990_202)));
 }

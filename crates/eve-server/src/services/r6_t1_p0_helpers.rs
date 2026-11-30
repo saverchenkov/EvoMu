@@ -252,32 +252,16 @@ pub(crate) async fn execute_lancer_beam_attack(
 }
 
 /// `R6-T1-06` (`#360`): Atomically claims overdue scanner probes (`p.state = -1`) inside the
-/// `active_scanner_probes` write lock before awaiting ball removal or cargo return so
+/// system actor / Cold probe store before awaiting ball removal or cargo return so
 /// concurrent ticks/RPCs can never duplicate probes into cargo.
 pub async fn expire_overdue_probes_for_char(
     ctx: &ServerContext,
     char_id: i64,
     now_unix: u64,
 ) -> (Vec<i64>, Vec<i64>) {
-    let newly_expired: Vec<ActiveScannerProbe> = {
-        let mut map = ctx
-            .active_scanner_probes
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut claimed = Vec::new();
-        for p in map.values_mut() {
-            if p.owner_char_id == char_id
-                && p.state >= 0
-                && now_unix
-                    >= p.launched_at_unix
-                        .saturating_add(p.max_flight_time_s.max(0.0) as u64)
-            {
-                p.state = -1;
-                claimed.push(p.clone());
-            }
-        }
-        claimed
-    };
+    let newly_expired: Vec<ActiveScannerProbe> = ctx
+        .systems
+        .claim_overdue_scanner_probes_for_char_sync(char_id, now_unix);
 
     if newly_expired.is_empty() {
         return (Vec::new(), Vec::new());
@@ -355,17 +339,7 @@ pub async fn expire_overdue_probes_for_char(
         (ret, lost)
     });
 
-    {
-        let mut map = ctx
-            .active_scanner_probes
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        for pid in &lost_ids {
-            if let Some(p) = map.get_mut(pid) {
-                p.state = -2;
-            }
-        }
-    }
+    ctx.systems.mark_lost_scanner_probes_sync(&lost_ids);
     crate::services::space_probe_scanning::sync_scanner_probes_to_db(ctx);
 
     (returned_ids, lost_ids)
@@ -373,25 +347,7 @@ pub async fn expire_overdue_probes_for_char(
 
 /// `R6-T1-06` (`#360`): Background sweep expiring overdue scanner probes across all owners.
 pub async fn expire_all_overdue_probes(ctx: &ServerContext, now_unix: u64) {
-    let overdue_owners: Vec<i64> = {
-        let map = ctx
-            .active_scanner_probes
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut owners: Vec<i64> = map
-            .values()
-            .filter(|p| {
-                p.state >= 0
-                    && now_unix
-                        >= p.launched_at_unix
-                            .saturating_add(p.max_flight_time_s.max(0.0) as u64)
-            })
-            .map(|p| p.owner_char_id)
-            .collect();
-        owners.sort_unstable();
-        owners.dedup();
-        owners
-    };
+    let overdue_owners: Vec<i64> = ctx.systems.overdue_scanner_probe_owners(now_unix);
     for cid in overdue_owners {
         let _ = expire_overdue_probes_for_char(ctx, cid, now_unix).await;
     }

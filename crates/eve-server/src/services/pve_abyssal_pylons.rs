@@ -578,20 +578,21 @@ pub fn prune_out_of_bounds_abyssal_probes(ctx: &ServerContext, sys_id: SolarSyst
             })
             .collect()
     });
-    let mut removed_probes = Vec::new();
-    if let Ok(mut probes) = ctx.active_scanner_probes.write() {
+    let removed_probes: Vec<i64> = ctx.systems.mutate_scanner_probes_for_system_sync(sys_id, move |probes| {
+        let mut removed = Vec::new();
         probes.retain(|&pid, pr| {
-            if pr.solar_system_id != sys_id {
+            if pid <= 0 || pr.solar_system_id != sys_id {
                 return true;
             }
             let center = room_centers.get(&pr.owner_char_id).copied().unwrap_or(DVec3::ZERO);
             let outside = DVec3::from_array(pr.position).distance(center) > ABYSSAL_ROOM_BOUNDARY_RADIUS_M;
             if outside {
-                removed_probes.push(pid);
+                removed.push(pid);
             }
             !outside
         });
-    }
+        removed
+    });
     if !removed_probes.is_empty() {
         crate::services::space_probe_scanning::sync_scanner_probes_to_db(ctx);
         if let Some(handle) = ctx.systems.get_handle(sys_id) {

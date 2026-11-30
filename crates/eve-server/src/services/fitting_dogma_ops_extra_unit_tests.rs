@@ -836,8 +836,8 @@ fn resolve_parent_ship_and_evaluate_drone_or_probe_state_with_overrides_pin_all_
     assert_eq!(p_loc_ship, Some((96_300_002, target_ship_id)));
 
     // 3. Active scanner probe lookup when item is not in db.items
-    ctx.active_scanner_probes.write().unwrap().insert(
-        probe_id,
+    crate::probe_test_helpers::seed_probe(
+        &ctx,
         crate::router::ActiveScannerProbe {
             probe_id,
             probe_type_id: 30_013,
@@ -1584,8 +1584,8 @@ async fn dogma_ops_lock_pruning_ship_online_drone_settings_and_attr_evaluation_t
     let drone_all = super::super::get_all_item_attributes(&ctx, char_id, ship_id, drone_item_id);
     assert_eq!(drone_all.get(&attr_ids::DAMAGE), Some(&0.0));
 
-    ctx.active_scanner_probes.write().unwrap().insert(
-        probe_mine,
+    crate::probe_test_helpers::seed_probe(
+        &ctx,
         eve_db::PersistedScannerProbe {
             probe_id: probe_mine,
             probe_type_id: 30_013,
@@ -1604,8 +1604,8 @@ async fn dogma_ops_lock_pruning_ship_online_drone_settings_and_attr_evaluation_t
             warp_end_ft: None,
         },
     );
-    ctx.active_scanner_probes.write().unwrap().insert(
-        probe_other,
+    crate::probe_test_helpers::seed_probe(
+        &ctx,
         eve_db::PersistedScannerProbe {
             probe_id: probe_other,
             probe_type_id: 30_013,

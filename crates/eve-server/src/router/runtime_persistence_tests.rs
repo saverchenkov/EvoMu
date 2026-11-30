@@ -133,8 +133,8 @@ async fn sqlite_restart_preserves_server_context_combat_and_quasar_runtime_state
         let mut ctx = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db));
 
         // 1) ServerContext gameplay runtime state (#543 & #592)
-        ctx.active_scanner_probes.write().unwrap().insert(
-            probe_id,
+        crate::probe_test_helpers::seed_probe(
+            &ctx,
             ActiveScannerProbe {
                 probe_id,
                 probe_type_id: 30_013,
@@ -335,7 +335,7 @@ async fn sqlite_restart_preserves_server_context_combat_and_quasar_runtime_state
 
         // 1) ServerContext persisted state restored
         {
-            let probes = ctx2.active_scanner_probes.read().unwrap();
+            let probes = crate::probe_test_helpers::probes_snapshot(&ctx2);
             assert_eq!(probes.get(&probe_id).map(|p| p.range_step), Some(4));
             assert_eq!(probes.get(&probe_id).map(|p| p.probe_type_id), Some(30_013));
             assert_eq!(probes.get(&probe_id).map(|p| p.state), Some(0));
@@ -544,8 +544,8 @@ fn rollback_reverts_dirty_runtime_state_across_all_caches_and_rehydrates_from_sq
     let sys_id = 30_000_142u32;
 
     // 1. Commit clean baseline across ServerContext, CombatRuntimeState, and QuasarGateway
-    ctx.active_scanner_probes.write().unwrap().insert(
-        700_001,
+    crate::probe_test_helpers::seed_probe(
+        &ctx,
         ActiveScannerProbe {
             probe_id: 700_001,
             probe_type_id: 30_013,
@@ -623,8 +623,8 @@ fn rollback_reverts_dirty_runtime_state_across_all_caches_and_rehydrates_from_sq
     let baseline_commit_count = db.tx_commit_count();
 
     // 2. Dirty RAM-only caches AND simulate a failing CoW transaction that restores pre-tx working copy
-    ctx.active_scanner_probes.write().unwrap().insert(
-        700_999,
+    crate::probe_test_helpers::seed_probe(
+        &ctx,
         ActiveScannerProbe {
             probe_id: 700_999,
             probe_type_id: 30_013,
@@ -655,7 +655,7 @@ fn rollback_reverts_dirty_runtime_state_across_all_caches_and_rehydrates_from_sq
             error_code: Some(500),
             latency_sec: Some(9.0),
         };
-    assert!(ctx.active_scanner_probes.read().unwrap().contains_key(&700_999));
+    assert!(crate::probe_test_helpers::contains_probe(&ctx, 700_999));
 
     // Force an error in try_with_mut_snapshot after mutating snapshot blobs -> CoW restores pre-tx snapshot!
     let res: Result<(), String> = db.try_with_mut_snapshot(|snap| {
@@ -754,7 +754,7 @@ fn rollback_reverts_dirty_runtime_state_across_all_caches_and_rehydrates_from_sq
         .windows("fleet_doctrine".len())
         .any(|w| w == b"fleet_doctrine"));
 
-    let probes = ctx.active_scanner_probes.read().unwrap();
+    let probes = crate::probe_test_helpers::probes_snapshot(&ctx);
     assert!(
         !probes.contains_key(&700_999),
         "dirty unpersisted probe must be wiped on rehydration"
@@ -773,8 +773,8 @@ fn many_scanner_probes_persist_without_blowing_service_state_blob_cap() {
         let ctx = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db));
         for i in 0..12i64 {
             let pid = 750_000_000 + i;
-            ctx.active_scanner_probes.write().unwrap().insert(
-                pid,
+            crate::probe_test_helpers::seed_probe(
+                &ctx,
                 ActiveScannerProbe {
                     probe_id: pid,
                     probe_type_id: 30_013,
@@ -810,7 +810,7 @@ fn many_scanner_probes_persist_without_blowing_service_state_blob_cap() {
 
     let db2 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("reopen sqlite"));
     let ctx2 = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db2));
-    let probes = ctx2.active_scanner_probes.read().unwrap();
+    let probes = crate::probe_test_helpers::probes_snapshot(&ctx2);
     assert_eq!(probes.len(), 12);
     for i in 0..12i64 {
         let p = &probes[&(750_000_000 + i)];
@@ -936,7 +936,7 @@ async fn w4_mutant_killers_context_runtime_is_empty_ewar_probes_legacy_and_sync(
         let p = dir.path().join(name);
         let db = Arc::new(WorldRepository::open_sqlite(&p).expect("open sqlite"));
         let ctx = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db));
-        ctx.active_moon_probes.write().unwrap().clear();
+        crate::probe_test_helpers::clear_moon_probes(&ctx);
         fighter_test_helpers::clear_active_fighters(&ctx);
         fighter_test_helpers::clear_all_fighter_cooldowns(&ctx);
         fighter_test_helpers::clear_all_fighter_charges(&ctx);
@@ -1204,7 +1204,7 @@ async fn w4_mutant_killers_context_runtime_is_empty_ewar_probes_legacy_and_sync(
         check_one(
             "active_moon_probes",
             &|c| {
-                c.active_moon_probes.write().unwrap().push(ActiveMoonSurveyProbe {
+                crate::probe_test_helpers::seed_moon_probe(c, ActiveMoonSurveyProbe {
                     probe_id: 1,
                     probe_type_id: 22778,
                     owner_char_id: 90_000_001,
@@ -1213,7 +1213,7 @@ async fn w4_mutant_killers_context_runtime_is_empty_ewar_probes_legacy_and_sync(
                     arrival_unix_secs: 1000,
                 });
             },
-            &|c| c.active_moon_probes.write().unwrap().clear(),
+            &|c| crate::probe_test_helpers::clear_moon_probes(c),
         );
         let _ = ctx.systems.get_or_spawn(30_000_142);
         check_one(
@@ -1478,8 +1478,8 @@ async fn w4_mutant_killers_context_runtime_is_empty_ewar_probes_legacy_and_sync(
     {
         let db = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open sqlite"));
         let ctx = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db));
-        ctx.active_moon_probes.write().unwrap().clear();
-        ctx.active_scanner_probes.write().unwrap().clear();
+        crate::probe_test_helpers::clear_moon_probes(&ctx);
+        crate::probe_test_helpers::clear_probes(&ctx);
 
         let make_probe = |pid: i64, state: i32| ActiveScannerProbe {
             probe_id: pid,
@@ -1531,7 +1531,7 @@ async fn w4_mutant_killers_context_runtime_is_empty_ewar_probes_legacy_and_sync(
 
         ctx.hydrate_server_runtime_from_db();
         {
-            let probes = ctx.active_scanner_probes.read().unwrap();
+            let probes = crate::probe_test_helpers::probes_snapshot(&ctx);
             assert!(!probes.contains_key(&800_001), "state < 0 probe must be dropped");
             assert_eq!(probes.get(&800_002).map(|p| p.state), Some(0));
             assert_eq!(probes.get(&800_003).map(|p| p.state), Some(0), "active probe must recover to state=0");
@@ -1540,12 +1540,9 @@ async fn w4_mutant_killers_context_runtime_is_empty_ewar_probes_legacy_and_sync(
         // Persist clears legacy `server_runtime_state` blob and detects probe content diff (`probes_differ`)
         ctx.persist_server_runtime_to_db();
         assert!(db.with_snapshot(|s| !s.service_state_blobs.contains_key("server_runtime_state")));
-        ctx.active_scanner_probes
-            .write()
-            .unwrap()
-            .get_mut(&800_002)
-            .unwrap()
-            .scan_range_m = 2000.0;
+        assert!(crate::probe_test_helpers::mutate_probe(&ctx, 800_002, |p| {
+            p.scan_range_m = 2000.0;
+        }));
         ctx.sync_runtime_to_db();
         let saved_range = db.with_snapshot(|s| {
             s.sp6_lifecycle

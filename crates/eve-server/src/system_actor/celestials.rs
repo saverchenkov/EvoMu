@@ -112,10 +112,38 @@ pub(crate) fn clamp_tidi_factor_bits(bits: &std::sync::atomic::AtomicU64) -> f64
 pub(in crate::system_actor) fn send_view_preserving_atomic_tidi(
     view_tx: &tokio::sync::watch::Sender<Arc<super::SystemView>>,
     tidi_factor_bits: &std::sync::atomic::AtomicU64,
+    pending_cold_probes: Option<&std::sync::Mutex<super::types::ColdProbeHandoffState>>,
     mut next: super::SystemView,
 ) {
     view_tx.send_modify(|v| {
         next.tidi_factor = clamp_tidi_factor_bits(tidi_factor_bits);
+        if let Some(handoff) = pending_cold_probes {
+            let guard = handoff.lock().unwrap_or_else(|e| e.into_inner());
+            if let super::types::ColdProbeHandoffState::PendingAdoption(ref pending) = *guard {
+                next.scanner_probe_epoch = next.scanner_probe_epoch.max(pending.scanner_epoch);
+                next.moon_probe_epoch = next.moon_probe_epoch.max(pending.moon_epoch);
+                for (&pid, probe) in &pending.scanner {
+                    next.active_scanner_probes
+                        .entry(pid)
+                        .or_insert_with(|| probe.clone());
+                }
+                for mp in &pending.moon {
+                    if !next
+                        .active_moon_probes
+                        .iter()
+                        .any(|existing| existing.probe_id == mp.probe_id)
+                    {
+                        next.active_moon_probes.push(mp.clone());
+                    }
+                }
+                for (&cid, ctxs) in &pending.scan_contexts {
+                    next.active_probe_scan_contexts
+                        .entry(cid)
+                        .or_default()
+                        .extend(ctxs.iter().cloned());
+                }
+            }
+        }
         *v = Arc::new(next);
     });
 }
@@ -2060,6 +2088,102 @@ impl SystemHandle {
         .await
     }
 
+    pub(in crate::system_actor) fn try_send_fire_and_forget_while_locked(
+        &self,
+        label: &'static str,
+        cmd: SystemCommand,
+        held: &[u16],
+        on_closed: Option<Box<dyn FnOnce(SystemCommand) + Send + 'static>>,
+    ) -> Result<(), String> {
+        match self.try_send_actor_cmd(cmd) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(format!("system {} actor closed", self.solar_system_id))
+            }
+            Err(mpsc::error::TrySendError::Full(cmd)) => {
+                if let Some(rt) = self
+                    .actor_rt_handle
+                    .clone()
+                    .or_else(|| tokio::runtime::Handle::try_current().ok())
+                {
+                    let tx = self.cmd_tx.clone();
+                    rt.spawn(async move {
+                        if let Err(mpsc::error::SendError(cmd)) = tx.send(cmd).await {
+                            if let Some(recover) = on_closed {
+                                recover(cmd);
+                            }
+                        }
+                    });
+                    Ok(())
+                } else if !held.iter().any(|&r| r >= eve_db::lock_rank::RANK_LEAF) {
+                    let tx = self.cmd_tx.clone();
+                    self.enqueue_post_unlock_action(Box::new(move || {
+                        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                            rt.spawn(async move {
+                                if let Err(mpsc::error::SendError(cmd)) = tx.send(cmd).await {
+                                    if let Some(recover) = on_closed {
+                                        recover(cmd);
+                                    }
+                                }
+                            });
+                        } else if let Err(mpsc::error::SendError(cmd)) = tx.blocking_send(cmd) {
+                            if let Some(recover) = on_closed {
+                                recover(cmd);
+                            }
+                        }
+                    }));
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "system {} actor mailbox full while holding leaf lock for {label}",
+                        self.solar_system_id
+                    ))
+                }
+            }
+        }
+    }
+
+    pub(in crate::system_actor) fn send_unit_cmd_sync_or_fire_and_forget_with_closed_recovery<P>(
+        &self,
+        label: &'static str,
+        payload: P,
+        make_cmd: impl FnOnce(P, bool, oneshot::Sender<()>) -> SystemCommand,
+        on_closed: Option<Box<dyn FnOnce(SystemCommand) + Send + 'static>>,
+    ) -> bool {
+        let held = eve_db::lock_rank::held_lock_ranks();
+        if held.is_empty() {
+            return matches!(
+                super::ball_ops::dispatch_actor_sync_reply_recover_closed(
+                    self,
+                    label,
+                    ACTOR_CMD_TIMEOUT,
+                    payload,
+                    |p, tx| make_cmd(p, false, tx),
+                ),
+                super::ball_ops::ActorSyncDispatch::Done(())
+            );
+        }
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        let cmd = make_cmd(payload, on_closed.is_some(), reply_tx);
+        self.try_send_fire_and_forget_while_locked(label, cmd, &held, on_closed)
+            .is_ok()
+    }
+
+    pub(in crate::system_actor) fn send_unit_cmd_sync_or_fire_and_forget<P>(
+        &self,
+        label: &'static str,
+        payload: P,
+        make_cmd: impl FnOnce(P, oneshot::Sender<()>) -> SystemCommand,
+        _direct_fn: impl FnOnce(&mut super::ball_ops::BallOpsCtx<'_>, P),
+    ) -> bool {
+        self.send_unit_cmd_sync_or_fire_and_forget_with_closed_recovery(
+            label,
+            payload,
+            |p, _, tx| make_cmd(p, tx),
+            None,
+        )
+    }
+
     fn send_cmd_sync_or_fire_and_forget<P>(
         &self,
         label: &'static str,
@@ -2080,42 +2204,7 @@ impl SystemHandle {
         }
         let (reply_tx, _reply_rx) = oneshot::channel();
         let cmd = make_cmd(payload, reply_tx);
-        match self.try_send_actor_cmd(cmd) {
-            Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                Err(format!("system {} actor closed", self.solar_system_id))
-            }
-            Err(mpsc::error::TrySendError::Full(cmd)) => {
-                if let Some(rt) = self
-                    .actor_rt_handle
-                    .clone()
-                    .or_else(|| tokio::runtime::Handle::try_current().ok())
-                {
-                    let tx = self.cmd_tx.clone();
-                    rt.spawn(async move {
-                        let _ = tx.send(cmd).await;
-                    });
-                    Ok(())
-                } else if !held.iter().any(|&r| r >= eve_db::lock_rank::RANK_LEAF) {
-                    let tx = self.cmd_tx.clone();
-                    self.enqueue_post_unlock_action(Box::new(move || {
-                        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                            rt.spawn(async move {
-                                let _ = tx.send(cmd).await;
-                            });
-                        } else {
-                            let _ = tx.blocking_send(cmd);
-                        }
-                    }));
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "system {} actor mailbox full while holding leaf lock for {label}",
-                        self.solar_system_id
-                    ))
-                }
-            }
-        }
+        self.try_send_fire_and_forget_while_locked(label, cmd, &held, None)
     }
 
     pub fn clear_tactical_runtime_sync(&self) -> Result<(), String> {
@@ -2252,6 +2341,8 @@ pub struct SystemHandle {
     pub(crate) dynamic_ball_count: Arc<std::sync::atomic::AtomicUsize>,
     pub command_panics: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) pending_destroyed_balls: super::PendingDestroyedOutbox,
+    pub(in crate::system_actor) pending_cold_probes:
+        Arc<std::sync::Mutex<super::types::ColdProbeHandoffState>>,
     #[cfg(test)]
     pub(crate) panic_next_command_for_test: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
@@ -2274,6 +2365,7 @@ pub struct SystemHandle {
     pub(in crate::system_actor) post_unlock_actions_in_flight: Arc<std::sync::atomic::AtomicUsize>,
     pub(in crate::system_actor) post_unlock_fallback: Arc<super::post_unlock::FallbackCoordinator>,
     pub(in crate::system_actor) actor_shutting_down: Arc<std::sync::atomic::AtomicBool>,
+    pub(in crate::system_actor) probes_flushed_gate: Arc<super::lifecycle_sm::LifecycleGate>,
     pub(in crate::system_actor) published_live: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) cooldown_persist_gate: Arc<super::CooldownPersistGate>,
 }

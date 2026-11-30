@@ -1178,10 +1178,9 @@ fn resolve_parent_ship_for_dogma_item(
         return (item_opt, Some((sd.owner_char_id, sd.parent_ship_id)));
     }
     if let Some(probe_parent) = ctx
-        .active_scanner_probes
-        .read()
-        .ok()
-        .and_then(|m| m.get(&item_id).map(|p| (p.owner_char_id, p.ship_id)))
+        .systems
+        .get_scanner_probe(item_id)
+        .map(|p| (p.owner_char_id, p.ship_id))
     {
         return (item_opt, Some(probe_parent));
     }
@@ -1551,10 +1550,9 @@ fn check_dogma_item_access(
         .find_active_drone_by_item(item_id)
         .is_some_and(|(_, d)| d.owner_char_id == char_id)
     || ctx
-        .active_scanner_probes
-        .read()
-        .ok()
-        .is_some_and(|m| m.get(&item_id).is_some_and(|p| p.owner_char_id == char_id));
+        .systems
+        .get_scanner_probe(item_id)
+        .is_some_and(|p| p.owner_char_id == char_id);
 
     if has_access {
         Ok(())

@@ -562,42 +562,44 @@ async fn recover_scanner_probes_on_downtime_covers_expiry_launcher_cargo_and_mis
     };
 
     {
-        let mut probes = ctx.active_scanner_probes.write().unwrap();
+        let mut seed_list = Vec::new();
         // Expired by state < 0
         let mut p_neg_state = base_probe(921_001, ship_room, launcher_ok);
         p_neg_state.state = -1;
-        probes.insert(p_neg_state.probe_id, p_neg_state);
+        seed_list.push(p_neg_state);
 
         // Expired by exact boundary now_unix == launched_at_unix + max_flight_time_s
         let mut p_expired_boundary = base_probe(921_002, ship_room, launcher_ok);
         p_expired_boundary.launched_at_unix = now_unix - 3_600;
-        probes.insert(p_expired_boundary.probe_id, p_expired_boundary);
+        seed_list.push(p_expired_boundary);
 
         // Alive (1 sec before expiry): merges into charge_ok (7 -> 8)
         let mut p_recover_launcher = base_probe(921_003, ship_room, launcher_ok);
         p_recover_launcher.launched_at_unix = now_unix - 3_599;
-        probes.insert(p_recover_launcher.probe_id, p_recover_launcher);
+        seed_list.push(p_recover_launcher);
 
         // Launcher full (8/8) -> spills to Cargo (new stack)
-        probes.insert(921_004, base_probe(921_004, ship_room, launcher_full));
+        seed_list.push(base_probe(921_004, ship_room, launcher_full));
 
         // Mismatched launcher charge -> spills to Cargo (merges into new stack)
-        probes.insert(921_005, base_probe(921_005, ship_room, launcher_mismatch));
+        seed_list.push(base_probe(921_005, ship_room, launcher_mismatch));
 
         // Empty launcher -> inserts into HiSlot3
-        probes.insert(921_006, base_probe(921_006, ship_room, launcher_empty));
+        seed_list.push(base_probe(921_006, ship_room, launcher_empty));
 
         // Full cargo -> stays in active_scanner_probes with state = 0, warp_end_ft = None
-        probes.insert(921_007, base_probe(921_007, ship_full_cargo, 0));
+        seed_list.push(base_probe(921_007, ship_full_cargo, 0));
 
         // Existing cargo stack fits +1 on exact_cargo
-        probes.insert(921_008, base_probe(921_008, ship_exact_cargo, 0));
+        seed_list.push(base_probe(921_008, ship_exact_cargo, 0));
 
         // Second probe on exact_cargo overflows cargo -> stays active with state = 0
-        probes.insert(921_009, base_probe(921_009, ship_exact_cargo, 0));
+        seed_list.push(base_probe(921_009, ship_exact_cargo, 0));
 
         // Missing ship_id -> stays active with state = 0
-        probes.insert(921_010, base_probe(921_010, missing_ship, 0));
+        seed_list.push(base_probe(921_010, missing_ship, 0));
+
+        crate::probe_test_helpers::seed_probes(&ctx, seed_list);
     }
 
     let (recovered, expired_or_lost) = super::recover_scanner_probes_on_downtime(&ctx);
@@ -631,7 +633,7 @@ async fn recover_scanner_probes_on_downtime_covers_expiry_launcher_cargo_and_mis
 
     // Unrecovered probes stay in active_scanner_probes with state = 0 and warp_end_ft = None
     {
-        let probes = ctx.active_scanner_probes.read().unwrap();
+        let probes = crate::probe_test_helpers::probes_snapshot(&ctx);
         assert!(!probes.contains_key(&921_001));
         assert!(!probes.contains_key(&921_002));
         for kept in [921_007, 921_009, 921_010] {

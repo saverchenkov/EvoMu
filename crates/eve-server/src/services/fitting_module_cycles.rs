@@ -891,9 +891,15 @@ pub(crate) async fn activate_survey_probe_launcher(
 
     let flight_secs = (scan_delay_ms / 1000).max(1) as u64;
     let arrival_unix_secs = ctx.now_unix_secs().saturating_add(flight_secs);
-    if let Ok(mut probes) = ctx.active_moon_probes.write() {
-        probes.push(crate::router::context::ActiveMoonSurveyProbe { probe_id, probe_type_id, owner_char_id: char_id, solar_system_id: sys_id, hit_moon_id, arrival_unix_secs });
-    }
+    ctx.systems
+        .push_moon_probe_for_system_sync(crate::router::context::ActiveMoonSurveyProbe {
+            probe_id,
+            probe_type_id,
+            owner_char_id: char_id,
+            solar_system_id: sys_id,
+            hit_moon_id,
+            arrival_unix_secs,
+        });
     ctx.emit_typed(crate::router::NotificationTarget::Character(char_id), crate::router::notify_registry::OnNewMoonProbe {
         probe: PyRep::keyval([("probeID", PyRep::Integer(probe_id)), ("typeID", PyRep::Integer(probe_type_id as i64)), ("moonID", hit_moon_id.map(PyRep::Integer).unwrap_or(PyRep::None)), ("expiry", PyRep::Integer(arrival_unix_secs as i64))]),
     });

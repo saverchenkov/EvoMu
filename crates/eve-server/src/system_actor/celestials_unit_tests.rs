@@ -646,6 +646,9 @@ fn make_dummy_system_handle(cmd_tx: tokio::sync::mpsc::Sender<SystemCommand>) ->
         dynamic_ball_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         command_panics: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         pending_destroyed_balls: super::super::PendingDestroyedOutbox::default(),
+        pending_cold_probes: Arc::new(std::sync::Mutex::new(
+            super::super::types::ColdProbeHandoffState::default(),
+        )),
         panic_next_command_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         panic_on_command_countdown_for_test: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         panic_after_destruction_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -660,6 +663,7 @@ fn make_dummy_system_handle(cmd_tx: tokio::sync::mpsc::Sender<SystemCommand>) ->
         post_unlock_actions_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         post_unlock_fallback: Arc::new(crate::system_actor::post_unlock::FallbackCoordinator::new()),
         actor_shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        probes_flushed_gate: Arc::new(super::super::lifecycle_sm::LifecycleGate::new_stopping()),
         published_live: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         cooldown_persist_gate: Arc::new(super::super::CooldownPersistGate::default()),
     };

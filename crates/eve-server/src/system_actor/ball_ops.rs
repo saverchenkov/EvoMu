@@ -103,6 +103,95 @@ pub(crate) async fn call_actor_reply_with_deadline<T>(
     .await
 }
 
+pub(in crate::system_actor) enum ActorSyncDispatch<T> {
+    Done(T),
+    ClosedBeforeEnqueue(Box<SystemCommand>),
+    FailedOrTimedOut(String),
+}
+
+impl<T> ActorSyncDispatch<T> {
+    pub(in crate::system_actor) fn into_result(
+        self,
+        solar_system_id: SolarSystemId,
+    ) -> Result<T, String> {
+        match self {
+            Self::Done(v) => Ok(v),
+            Self::ClosedBeforeEnqueue(_) => Err(format!("system {solar_system_id} actor closed")),
+            Self::FailedOrTimedOut(e) => Err(e),
+        }
+    }
+}
+
+async fn await_actor_cmd_on_channels_typed<T>(
+    cmd_sender: &tokio::sync::mpsc::Sender<SystemCommand>,
+    worker_cb_tx: Option<
+        &tokio::sync::mpsc::UnboundedSender<super::post_unlock::PostUnlockActorCallback>,
+    >,
+    shutting_down: Option<&std::sync::atomic::AtomicBool>,
+    solar_system_id: SolarSystemId,
+    label: &str,
+    timeout_dur: Duration,
+    cmd: SystemCommand,
+    rx: oneshot::Receiver<T>,
+) -> ActorSyncDispatch<T> {
+    let send_fut_opt = if let Some(cb_tx) =
+        worker_cb_tx.filter(|_| !matches!(cmd, SystemCommand::ShutdownActor { .. }))
+    {
+        if cb_tx.is_closed() {
+            return ActorSyncDispatch::ClosedBeforeEnqueue(Box::new(cmd));
+        }
+        if let Err(tokio::sync::mpsc::error::SendError(cb)) = cb_tx.send(
+            super::post_unlock::PostUnlockActorCallback::ActorCmd(Box::new(cmd)),
+        ) {
+            let boxed_cmd = match cb {
+                super::post_unlock::PostUnlockActorCallback::ActorCmd(boxed) => boxed,
+                _ => unreachable!("ActorCmd variant sent above"),
+            };
+            return ActorSyncDispatch::ClosedBeforeEnqueue(boxed_cmd);
+        }
+        None
+    } else {
+        if cmd_sender.is_closed()
+            || shutting_down.is_some_and(|s| s.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            return ActorSyncDispatch::ClosedBeforeEnqueue(Box::new(cmd));
+        }
+        match cmd_sender.try_send(cmd) {
+            Ok(()) => None,
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(c)) => {
+                return ActorSyncDispatch::ClosedBeforeEnqueue(Box::new(c));
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(c)) => {
+                Some(Box::pin(cmd_sender.send(c)))
+            }
+        }
+    };
+    if let Some(send_fut) = send_fut_opt {
+        match tokio::time::timeout(timeout_dur, send_fut).await {
+            Err(_) => {
+                return ActorSyncDispatch::FailedOrTimedOut(format!(
+                    "system {solar_system_id} actor timed out queuing {label} after {}ms",
+                    timeout_dur.as_millis()
+                ));
+            }
+            Ok(Err(tokio::sync::mpsc::error::SendError(c))) => {
+                return ActorSyncDispatch::ClosedBeforeEnqueue(Box::new(c));
+            }
+            Ok(Ok(())) => {}
+        }
+    }
+    match tokio::time::timeout(timeout_dur, rx).await {
+        Err(_) => ActorSyncDispatch::FailedOrTimedOut(format!(
+            "system {solar_system_id} actor timed out awaiting {label} after {}ms",
+            timeout_dur.as_millis()
+        )),
+        Ok(Err(_)) => ActorSyncDispatch::FailedOrTimedOut(format!(
+            "system {solar_system_id} actor dropped {label} reply"
+        )),
+        Ok(Ok(reply)) => ActorSyncDispatch::Done(reply),
+    }
+}
+
 async fn await_actor_cmd_on_channels<T>(
     cmd_sender: &tokio::sync::mpsc::Sender<SystemCommand>,
     worker_cb_tx: Option<
@@ -115,53 +204,18 @@ async fn await_actor_cmd_on_channels<T>(
     cmd: SystemCommand,
     rx: oneshot::Receiver<T>,
 ) -> Result<T, String> {
-    let send_fut_opt = if let Some(cb_tx) =
-        worker_cb_tx.filter(|_| !matches!(cmd, SystemCommand::ShutdownActor { .. }))
-    {
-        if cb_tx.is_closed()
-            || cb_tx
-                .send(super::post_unlock::PostUnlockActorCallback::ActorCmd(Box::new(cmd)))
-                .is_err()
-        {
-            return Err(format!("system {solar_system_id} actor closed"));
-        }
-        None
-    } else {
-        if cmd_sender.is_closed()
-            || shutting_down.is_some_and(|s| s.load(std::sync::atomic::Ordering::SeqCst))
-        {
-            return Err(format!("system {solar_system_id} actor closed"));
-        }
-        match cmd_sender.try_send(cmd) {
-            Ok(()) => None,
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                return Err(format!("system {solar_system_id} actor closed"));
-            }
-            Err(tokio::sync::mpsc::error::TrySendError::Full(c)) => {
-                Some(Box::pin(cmd_sender.send(c)))
-            }
-        }
-    };
-    if let Some(send_fut) = send_fut_opt {
-        match tokio::time::timeout(timeout_dur, send_fut).await {
-            Err(_) => {
-                return Err(format!(
-                    "system {solar_system_id} actor timed out queuing {label} after {}ms",
-                    timeout_dur.as_millis()
-                ));
-            }
-            Ok(Err(_)) => return Err(format!("system {solar_system_id} actor closed")),
-            Ok(Ok(())) => {}
-        }
-    }
-    match tokio::time::timeout(timeout_dur, rx).await {
-        Err(_) => Err(format!(
-            "system {solar_system_id} actor timed out awaiting {label} after {}ms",
-            timeout_dur.as_millis()
-        )),
-        Ok(Err(_)) => Err(format!("system {solar_system_id} actor dropped {label} reply")),
-        Ok(Ok(reply)) => Ok(reply),
-    }
+    await_actor_cmd_on_channels_typed(
+        cmd_sender,
+        worker_cb_tx,
+        shutting_down,
+        solar_system_id,
+        label,
+        timeout_dur,
+        cmd,
+        rx,
+    )
+    .await
+    .into_result(solar_system_id)
 }
 
 pub(in crate::system_actor) async fn await_actor_cmd_with_deadline<T>(
@@ -196,7 +250,7 @@ pub(crate) async fn call_actor_result_with_deadline<T>(
     call_actor_reply_with_deadline(handle, label, timeout_dur, make_cmd).await?
 }
 
-fn await_actor_cmd_via_runtime<T: Send + 'static>(
+fn await_actor_cmd_via_runtime_typed<T: Send + 'static>(
     handle: &SystemHandle,
     target_rt: &tokio::runtime::Handle,
     label: &str,
@@ -204,16 +258,16 @@ fn await_actor_cmd_via_runtime<T: Send + 'static>(
     cmd: SystemCommand,
     reply_rx: oneshot::Receiver<T>,
     use_block_in_place: bool,
-) -> Result<T, String> {
+) -> ActorSyncDispatch<T> {
     let cmd_sender = handle.cmd_sender().clone();
     let from_callback = handle.is_on_post_unlock_callback_thread();
     let worker_cb_tx = from_callback.then(|| handle.worker_cb_tx.clone());
     let shutting_down = Arc::clone(&handle.actor_shutting_down);
     let sys_id = handle.solar_system_id;
     let label_owned = label.to_owned();
-    let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<Result<T, String>>(1);
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<ActorSyncDispatch<T>>(1);
     target_rt.spawn(async move {
-        let res = await_actor_cmd_on_channels(
+        let res = await_actor_cmd_on_channels_typed(
             &cmd_sender,
             worker_cb_tx.as_ref(),
             Some(&shutting_down),
@@ -236,23 +290,90 @@ fn await_actor_cmd_via_runtime<T: Send + 'static>(
     };
     match recv_res {
         Ok(res) => res,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
-            "system {sys_id} actor timed out awaiting {label} sync reply after {}ms",
-            wait_dur.as_millis()
-        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => ActorSyncDispatch::FailedOrTimedOut(
+            format!(
+                "system {sys_id} actor timed out awaiting {label} sync reply after {}ms",
+                wait_dur.as_millis()
+            ),
+        ),
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            let closed = if from_callback {
-                handle.worker_cb_tx.is_closed()
-            } else {
-                handle.is_actor_closed()
-            };
-            if closed {
-                Err(format!("system {sys_id} actor closed"))
-            } else {
-                Err(format!(
-                    "system {sys_id} actor task dropped {label} sync reply channel"
-                ))
+            ActorSyncDispatch::FailedOrTimedOut(format!(
+                "system {sys_id} actor task dropped {label} sync reply channel"
+            ))
+        }
+    }
+}
+
+pub(in crate::system_actor) fn dispatch_actor_sync_reply_recover_closed<P, T: Send + 'static>(
+    handle: &SystemHandle,
+    label: &str,
+    timeout_dur: Duration,
+    payload: P,
+    make_cmd: impl FnOnce(P, oneshot::Sender<T>) -> SystemCommand,
+) -> ActorSyncDispatch<T> {
+    eve_db::lock_rank::assert_no_locks_held();
+    let (reply_tx, reply_rx) = oneshot::channel::<T>();
+    let cmd = make_cmd(payload, reply_tx);
+    if handle.is_actor_closed_for_current_thread() {
+        return ActorSyncDispatch::ClosedBeforeEnqueue(Box::new(cmd));
+    }
+    let from_callback = handle.is_on_post_unlock_callback_thread();
+    match tokio::runtime::Handle::try_current() {
+        Ok(rt_handle) => match rt_handle.runtime_flavor() {
+            tokio::runtime::RuntimeFlavor::CurrentThread => {
+                let Some(actor_rt) = handle
+                    .actor_rt_handle
+                    .as_ref()
+                    .filter(|r| r.id() != rt_handle.id())
+                else {
+                    return ActorSyncDispatch::FailedOrTimedOut(format!(
+                        "system {} actor runtime unavailable for {label} on current_thread",
+                        handle.solar_system_id
+                    ));
+                };
+                await_actor_cmd_via_runtime_typed(
+                    handle,
+                    actor_rt,
+                    label,
+                    timeout_dur,
+                    cmd,
+                    reply_rx,
+                    false,
+                )
             }
+            _ => await_actor_cmd_via_runtime_typed(
+                handle,
+                &rt_handle,
+                label,
+                timeout_dur,
+                cmd,
+                reply_rx,
+                true,
+            ),
+        },
+        Err(_) => {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    return ActorSyncDispatch::FailedOrTimedOut(format!(
+                        "failed to build transient runtime for {label}: {e}"
+                    ));
+                }
+            };
+            let worker_cb_tx = from_callback.then_some(&handle.worker_cb_tx);
+            rt.block_on(await_actor_cmd_on_channels_typed(
+                handle.cmd_sender(),
+                worker_cb_tx,
+                Some(&handle.actor_shutting_down),
+                handle.solar_system_id,
+                label,
+                timeout_dur,
+                cmd,
+                reply_rx,
+            ))
         }
     }
 }
@@ -267,71 +388,8 @@ fn dispatch_actor_sync_reply_with_deadline_inner<P, T: Send + 'static>(
     make_cmd: impl FnOnce(P, oneshot::Sender<T>) -> SystemCommand,
     _direct_fn: impl FnOnce(&mut BallOpsCtx<'_>, P) -> T,
 ) -> Result<T, String> {
-    eve_db::lock_rank::assert_no_locks_held();
-    if handle.is_actor_closed_for_current_thread() {
-        return Err(format!("system {} actor closed", handle.solar_system_id));
-    }
-    let from_callback = handle.is_on_post_unlock_callback_thread();
-    match tokio::runtime::Handle::try_current() {
-        Ok(rt_handle) => match rt_handle.runtime_flavor() {
-            tokio::runtime::RuntimeFlavor::CurrentThread => {
-                let Some(actor_rt) = handle
-                    .actor_rt_handle
-                    .as_ref()
-                    .filter(|r| r.id() != rt_handle.id())
-                else {
-                    return Err(format!(
-                        "system {} actor runtime unavailable for {label} on current_thread",
-                        handle.solar_system_id
-                    ));
-                };
-                let (reply_tx, reply_rx) = oneshot::channel::<T>();
-                let cmd = make_cmd(payload, reply_tx);
-                await_actor_cmd_via_runtime(
-                    handle,
-                    actor_rt,
-                    label,
-                    timeout_dur,
-                    cmd,
-                    reply_rx,
-                    false,
-                )
-            }
-            _ => {
-                // Isolate sync waiting from Tokio's thread-local `CURRENT_PARKER` (no nested `block_on`).
-                let (reply_tx, reply_rx) = oneshot::channel::<T>();
-                let cmd = make_cmd(payload, reply_tx);
-                await_actor_cmd_via_runtime(
-                    handle,
-                    &rt_handle,
-                    label,
-                    timeout_dur,
-                    cmd,
-                    reply_rx,
-                    true,
-                )
-            }
-        },
-        Err(_) => {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_time()
-                .build()
-                .map_err(|e| format!("failed to build transient runtime for {label}: {e}"))?;
-            let (reply_tx, reply_rx) = oneshot::channel::<T>();
-            let cmd = make_cmd(payload, reply_tx);
-            let worker_cb_tx = from_callback.then_some(&handle.worker_cb_tx);
-            rt.block_on(await_actor_cmd_on_channels(
-                handle.cmd_sender(),
-                worker_cb_tx,
-                Some(&handle.actor_shutting_down),
-                handle.solar_system_id,
-                label,
-                timeout_dur,
-                cmd,
-                reply_rx,
-            ))
-        }
-    }
+    dispatch_actor_sync_reply_recover_closed(handle, label, timeout_dur, payload, make_cmd)
+        .into_result(handle.solar_system_id)
 }
 
 pub(in crate::system_actor) fn dispatch_actor_sync_reply_with_deadline<P, T: Send + 'static>(
@@ -2259,6 +2317,9 @@ mod tests {
             dynamic_ball_count: Arc::new(AtomicUsize::new(0)),
             command_panics: Arc::new(AtomicU64::new(0)),
             pending_destroyed_balls: PendingDestroyedOutbox::default(),
+            pending_cold_probes: Arc::new(std::sync::Mutex::new(
+                crate::system_actor::types::ColdProbeHandoffState::default(),
+            )),
             panic_next_command_for_test: Arc::new(AtomicBool::new(false)),
             panic_on_command_countdown_for_test: Arc::new(AtomicUsize::new(0)),
             panic_after_destruction_for_test: Arc::new(AtomicBool::new(false)),
@@ -2275,6 +2336,7 @@ mod tests {
                 crate::system_actor::post_unlock::FallbackCoordinator::new(),
             ),
             actor_shutting_down: Arc::new(AtomicBool::new(false)),
+            probes_flushed_gate: Arc::new(crate::system_actor::lifecycle_sm::LifecycleGate::new_stopping()),
             published_live: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cooldown_persist_gate: Arc::new(crate::system_actor::CooldownPersistGate::default()),
         };
