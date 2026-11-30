@@ -308,6 +308,33 @@ class _SimTimeTracker:
         }
 
 
+def _is_unpopulated_telemetry_subdict(key: str, primary_sub: Dict[str, Any], fallback_sub: Any) -> bool:
+    """Return True if an initialized placeholder subdict lacks telemetry that fallback already has."""
+    if not isinstance(primary_sub, dict) or not isinstance(fallback_sub, dict):
+        return False
+    if key == "inventory_state":
+        p_populated = any(val is not None and val != [] and val != {} for val in primary_sub.values())
+        f_populated = any(val is not None and val != [] and val != {} for val in fallback_sub.values())
+        return (not p_populated) and f_populated
+    if key == "ship_state":
+        p_ship = primary_sub.get("ship_id")
+        f_ship = fallback_sub.get("ship_id")
+        if p_ship is not None and f_ship is not None and p_ship != f_ship:
+            return False
+        p_telemetry = any(
+            val is not None and val != [] and val != {}
+            for sk, val in primary_sub.items()
+            if sk != "ship_id"
+        )
+        f_telemetry = any(
+            val is not None and val != [] and val != {}
+            for sk, val in fallback_sub.items()
+            if sk != "ship_id"
+        )
+        return (not p_telemetry) and f_telemetry
+    return False
+
+
 def _merge_ui_state_snapshots(
     primary: Optional[Dict[str, Any]],
     fallback: Optional[Dict[str, Any]] = None,
@@ -325,6 +352,8 @@ def _merge_ui_state_snapshots(
     merged: Dict[str, Any] = dict(fallback)
     for k, v in primary.items():
         if v is None or v == {}:
+            continue
+        if isinstance(v, dict) and _is_unpopulated_telemetry_subdict(k, v, fallback.get(k)):
             continue
         if k == "skills_state":
             p_has_levels = (
@@ -7051,17 +7080,17 @@ class PlaytesterBugOracle:
                     e_canon = cls._resolve_state_checked_canonical_key(e_key, str(entry.get("error") or ""))
                     if e_canon == canonical_key:
                         candidates.append(entry)
+            populated_cands = [c for c in candidates if c.get("service") or c.get("method")]
             uniq_sigs = {
                 (
                     str(c.get("service") or "").strip(),
                     str(c.get("method") or "").strip(),
                     str(c.get("args") if c.get("args") is not None else (c.get("args_summary") or "")),
                 )
-                for c in candidates
-                if c.get("service") or c.get("method")
+                for c in populated_cands
             }
-            if len(uniq_sigs) == 1:
-                pick = candidates[0]
+            if len(uniq_sigs) == 1 and populated_cands:
+                pick = populated_cands[0]
                 if not service:
                     service = str(pick.get("service") or "").strip()
                 if not method:
@@ -7074,8 +7103,9 @@ class PlaytesterBugOracle:
         meth_low = method.lower()
 
         stripped_trace_low = cls._strip_trace_frame_and_header_text("", raw_trace) if raw_trace else ""
+        overload_svc_ok = svc_low in ("", "dogmaim", "moniker", "bound_object") or svc_low.startswith("n=")
         is_overload_rpc = (
-            (svc_low == "dogmaim" and meth_low in ("overload", "stopoverload", "overloadrack", "stopoverloadrack"))
+            (overload_svc_ok and meth_low in ("overload", "stopoverload", "overloadrack", "stopoverloadrack"))
             or (
                 bool(stripped_trace_low)
                 and bool(re.search(r"\bin\s+(?:overload|stopoverload|overloadrack|stopoverloadrack)\b", stripped_trace_low))
@@ -7105,10 +7135,10 @@ class PlaytesterBugOracle:
                     mr = cls._coerce_finite_float(args_tuple[1])
                     if mr is not None and mr >= 0.0:
                         warp_min_range_m = mr
-            elif svc_low == "dogmaim":
+            elif svc_low in ("dogmaim", "moniker", "bound_object") or svc_low.startswith("n="):
                 if meth_low in ("overload", "stopoverload", "overloadrack", "stopoverloadrack", "loadammo"):
                     module_id = module_id or cls._coerce_positive_int(args_tuple[0])
-                elif meth_low == "addtarget":
+                elif meth_low in ("addtarget", "locktarget"):
                     target_id = target_id or cls._coerce_positive_int(args_tuple[0])
                 elif meth_low == "activate":
                     module_id = module_id or cls._coerce_positive_int(args_tuple[0])
@@ -7129,8 +7159,15 @@ class PlaytesterBugOracle:
                 act_dist = cls._coerce_finite_float(act.get("distance"))
                 if act_dist is not None and act_dist >= 0.0 and warp_min_range_m == 0.0:
                     warp_min_range_m = act_dist
-                if act_target and not target_name and act_target.lower() not in ("warp_to", "align_to", "approach", "orbit"):
-                    target_name = act_target
+                cleaned_warp_tgt = re.sub(
+                    r"^(?:warp_to|align_to|approach|orbit)\s+", "", act_target, flags=re.IGNORECASE
+                ).strip()
+                if (
+                    cleaned_warp_tgt
+                    and not target_name
+                    and cleaned_warp_tgt.lower() not in ("warp_to", "align_to", "approach", "orbit")
+                ):
+                    target_name = cleaned_warp_tgt
             if canonical_key in ("NoAmmoLoaded", "NotEnoughCapacitor", "TargetTooFar"):
                 if act_target:
                     m_mb = re.match(r"^(?:.*/)?ModuleButton_(\d+)$", act_target)
@@ -7142,9 +7179,37 @@ class PlaytesterBugOracle:
                 if act_space_name and not target_name:
                     target_name = act_space_name
 
+        dict_vals = cls._extract_user_error_dict(raw_err)
+        is_module_frame = bool(
+            stripped_trace_low
+            and (
+                any(tok in stripped_trace_low for tok in ("modulebutton", "activateeffect", "shipmodulebutton"))
+                or re.search(r"\bin\s+activate\b", stripped_trace_low)
+            )
+        )
+        is_module_context = bool(
+            meth_low in ("activate", "activateeffect", "overload", "stopoverload", "overloadrack", "stopoverloadrack", "loadammo")
+            or (module_id is not None)
+            or bool(module_hint)
+            or ("module" in dict_vals)
+            or ("launcher" in dict_vals)
+            or is_module_frame
+            or str(act.get("type") or "").strip().lower() == "activate_module"
+        )
+        is_lock_call = bool(
+            meth_low in ("addtarget", "locktarget")
+            or (
+                bool(stripped_trace_low)
+                and bool(re.search(r"\bin\s+(?:addtarget|locktarget)\b", stripped_trace_low))
+                and not is_module_context
+            )
+        )
+        raw_ue_key = str(cls.extract_user_error_key(err_obj) or cls.extract_user_error_key({"error": raw_err}) or "").strip().lower()
+
         return {
             "service": service,
             "method": method,
+            "raw_ue_key": raw_ue_key,
             "args_tuple": args_tuple,
             "module_id": module_id,
             "module_hint": module_hint,
@@ -7152,8 +7217,10 @@ class PlaytesterBugOracle:
             "target_name": target_name,
             "warp_min_range_m": warp_min_range_m,
             "is_overload_rpc": is_overload_rpc,
+            "is_module_context": is_module_context,
+            "is_lock_call": is_lock_call,
             "action": act,
-            "dict_vals": cls._extract_user_error_dict(raw_err),
+            "dict_vals": dict_vals,
         }
 
     @classmethod
@@ -7438,12 +7505,12 @@ class PlaytesterBugOracle:
 
         ship_state = ui_state.get("ship_state") if isinstance(ui_state.get("ship_state"), dict) else ui_state
         max_tgt_range = cls._coerce_finite_float(ship_state.get("max_target_range_m"))
-        meth_low = str(ctx["method"] or "").lower()
-        is_lock_call = meth_low in ("addtarget", "locktarget")
+        is_lock_call = bool(ctx.get("is_lock_call"))
+        is_module_context = bool(ctx.get("is_module_context") or mod_from_err is not None)
 
         allowed_range_m: Optional[float] = None
         range_source = ""
-        if is_lock_call:
+        if is_lock_call or not is_module_context:
             allowed_range_m = max_tgt_range
             range_source = "max_target_range_m"
         else:
@@ -7453,22 +7520,41 @@ class PlaytesterBugOracle:
                 type_id=mod_from_err,
                 target_hint=ctx.get("module_hint") or "",
             )
-            mod_ranges: List[float] = []
-            for m in mods:
+            def _mod_range_m(m: Dict[str, Any]) -> Optional[float]:
                 mr = cls._coerce_finite_float(m.get("max_range_m"))
                 if mr is None or mr <= 0.0:
                     opt = cls._coerce_finite_float(m.get("optimal_range_m"))
                     fal = cls._coerce_finite_float(m.get("falloff_m"))
                     if opt is not None and opt > 0.0:
                         mr = opt + 3.0 * max(0.0, fal or 0.0)
-                if mr is not None and mr > 0.0:
-                    mod_ranges.append(mr)
-            if mod_ranges and (is_specific or len(set(round(r, 1) for r in mod_ranges)) == 1):
-                allowed_range_m = mod_ranges[0]
-                range_source = "module_max_range_m"
-            elif meth_low not in ("activate", "activateeffect") and not ctx["module_id"] and not mods:
-                allowed_range_m = max_tgt_range
-                range_source = "max_target_range_m"
+                return mr if (mr is not None and mr > 0.0) else None
+
+            if is_specific:
+                mod_ranges = [_mod_range_m(m) for m in mods]
+                if mods and all(mr is not None for mr in mod_ranges) and len({round(mr, 1) for mr in mod_ranges if mr is not None}) == 1:
+                    allowed_range_m = mod_ranges[0]
+                    range_source = "module_max_range_m"
+            elif mods:
+                has_explicit_filter = bool(ctx["module_id"] or mod_from_err or ctx.get("module_hint"))
+                candidates = (
+                    mods
+                    if has_explicit_filter
+                    else [
+                        m
+                        for m in mods
+                        if m.get("takes_charge") is True
+                        or cls._coerce_finite_float(m.get("optimal_range_m")) is not None
+                        or cls._coerce_finite_float(m.get("max_range_m")) is not None
+                    ]
+                )
+                cand_ranges = [_mod_range_m(m) for m in candidates]
+                if (
+                    candidates
+                    and all(mr is not None for mr in cand_ranges)
+                    and len({round(mr, 1) for mr in cand_ranges if mr is not None}) == 1
+                ):
+                    allowed_range_m = cand_ranges[0]
+                    range_source = "module_max_range_m"
 
         if allowed_range_m is None or allowed_range_m <= 0.0:
             return False, None
@@ -7557,24 +7643,59 @@ class PlaytesterBugOracle:
             return False, None
 
         dvals = ctx["dict_vals"]
-        required_gj = cls._coerce_finite_float(dvals.get("need"))
-        if required_gj is None:
+        meth_low = str(ctx.get("method") or "").lower()
+        raw_ue_low = str(ctx.get("raw_ue_key") or "").lower()
+        is_jump_cap = (
+            raw_ue_low == "jumpnotenoughcap"
+            or "jumpnotenoughcap" in (raw_err or "").lower()
+            or meth_low in (
+                "cmdwarptostuff",
+                "cmdwarptostuffautopilot",
+                "warptoobject",
+                "warptolocation",
+                "warptomember",
+                "warptoagentinspace",
+                "jumpstargate",
+                "jumpbridge",
+                "cynojump",
+            )
+        )
+        raw_rep_need = cls._coerce_finite_float(dvals.get("need"))
+        rep_need = raw_rep_need if (raw_rep_need is not None and raw_rep_need > 0.0) else None
+        rep_got = cls._coerce_finite_float(dvals.get("got"))
+        got_meaningful = rep_got is not None and (
+            (rep_need is not None) or (rep_got > 0.0) or (raw_rep_need is None)
+        )
+        if got_meaningful and cap_gj is not None:
+            if abs(cap_gj - rep_got) > max(5.0, 0.25 * max(cap_gj, rep_got, 1.0)):
+                return False, None
+
+        mod_need: Optional[float] = None
+        if not is_jump_cap:
             mods, is_specific = cls._find_matching_ship_modules(
                 ui_state,
                 module_id=ctx["module_id"],
                 target_hint=ctx.get("module_hint") or "",
             )
-            mod_needs = [
-                cls._coerce_finite_float(m.get("capacitor_need_gj"))
-                for m in mods
-                if cls._coerce_finite_float(m.get("capacitor_need_gj")) is not None
-            ]
-            if mod_needs and (is_specific or len(set(round(n, 3) for n in mod_needs)) == 1):
-                required_gj = mod_needs[0]
+            mod_needs_opt = [cls._coerce_finite_float(m.get("capacitor_need_gj")) for m in mods]
+            if is_specific:
+                if mods and all(n is not None for n in mod_needs_opt) and len({round(n, 3) for n in mod_needs_opt if n is not None}) == 1:
+                    mod_need = mod_needs_opt[0]
+            elif mods and all(n is not None for n in mod_needs_opt):
+                if len({round(n, 3) for n in mod_needs_opt if n is not None}) == 1:
+                    mod_need = mod_needs_opt[0]
+
+        if mod_need is not None and rep_need is not None:
+            if abs(mod_need - rep_need) > max(1.0, 0.25 * max(mod_need, rep_need)):
+                return False, None
+
+        required_gj = mod_need if mod_need is not None else rep_need
         if required_gj is None:
             m_gj = cls._RE_CAP_NEED_GJ.search(raw_err or "")
             if m_gj:
-                required_gj = cls._coerce_finite_float(m_gj.group(1))
+                cand_re = cls._coerce_finite_float(m_gj.group(1))
+                if cand_re is not None and cand_re > 0.0:
+                    required_gj = cand_re
 
         if required_gj is not None and required_gj > 0.0:
             if cap_gj is None or cap_gj + 1e-6 >= required_gj:

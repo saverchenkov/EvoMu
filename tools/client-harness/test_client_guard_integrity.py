@@ -3180,13 +3180,30 @@ class TestTrack3StateCheckedUserErrorRejections(unittest.TestCase):
             {"capacitorNeed": 40.0, "capacity": 0.0},
             charge=None,
         )
+        missile_charge = _FakeGodmaItem(
+            55902,
+            24519,
+            ship_id,
+            29,
+            {"maxVelocity": 5000.0, "explosionDelay": 7000.0},
+        )
+        missile_charge.categoryID = 8
+        missile_charge.quantity = 40
         mod_neut = _FakeGodmaItem(
             55003,
             12269,
             ship_id,
             28,
             {"capacitorNeed": 90.0, "maxRange": 12000.0, "falloffEffectiveness": 18000.0, "capacity": 10.0},
-            charge=crystal_charge,
+            charge=None,
+        )
+        mod_missile = _FakeGodmaItem(
+            55004,
+            2410,
+            ship_id,
+            29,
+            {"capacitorNeed": 0.0, "capacity": 10.0},
+            charge=None,
         )
         ship_item = _FakeGodmaItem(
             ship_id,
@@ -3201,18 +3218,35 @@ class TestTrack3StateCheckedUserErrorRejections(unittest.TestCase):
                 55001: mod_gun,
                 55002: mod_ab,
                 55003: mod_neut,
+                55004: mod_missile,
                 55901: crystal_charge,
+                55902: missile_charge,
             }
         )
         fake_godma = types.SimpleNamespace(stateManager=fake_state_mgr)
-        fake_inv_cont = types.SimpleNamespace(
-            listed={5},
-            cachedItems={},
-            GetCapacity=mock.Mock(return_value={"capacity": 250.0, "used": 240.0}),
-        )
+
+        getattr_traps = []
+
+        class _RealInvCacheContainer(object):
+            """Concrete class matching V24 InvCacheContainer where GetCapacity is on class MRO."""
+
+            def __init__(self, listed_flags, cap_m3, used_m3):
+                self.listed = listed_flags
+                self.cachedItems = {}
+                self._cap_m3 = cap_m3
+                self._used_m3 = used_m3
+
+            def GetCapacity(self, flag=None):
+                return {"capacity": self._cap_m3, "used": self._used_m3}
+
+            def __getattr__(self, name):
+                getattr_traps.append(name)
+                raise AttributeError(name)
+
+        fake_inv_cont = _RealInvCacheContainer({5}, 250.0, 240.0)
         get_inv_mock = mock.Mock(return_value=fake_inv_cont)
         fake_ic = types.SimpleNamespace(
-            inventories={(ship_id, 5): fake_inv_cont},
+            inventories={(ship_id, None): fake_inv_cont},
             GetInventoryFromId=get_inv_mock,
         )
         fake_beyonce = types.SimpleNamespace(
@@ -3229,8 +3263,9 @@ class TestTrack3StateCheckedUserErrorRejections(unittest.TestCase):
         self.assertEqual(ship_state["capacitor_gj"], 95.0)
         self.assertEqual(ship_state["max_capacitor_gj"], 300.0)
         self.assertEqual(ship_state["max_target_range_m"], 42000.0)
-        # Charge item 55901 (categoryID=8) must be excluded from modules list (#1539 T3 BF-T3-03).
-        self.assertEqual([m["item_id"] for m in ship_state["modules"]], [55001, 55002, 55003])
+        # Charge items 55901/55902 (categoryID=8) must be excluded from modules list (#1539 T3 BF-T3-03)
+        # and indexed by flag_id so mod_neut (55003) and mod_missile (55004) resolve without btn/mod.charge (BF-T3R2-02).
+        self.assertEqual([m["item_id"] for m in ship_state["modules"]], [55001, 55002, 55003, 55004])
         gun = [m for m in ship_state["modules"] if m["item_id"] == 55001][0]
         self.assertTrue(gun["takes_charge"])
         self.assertFalse(gun["has_charge"])
@@ -3243,6 +3278,10 @@ class TestTrack3StateCheckedUserErrorRejections(unittest.TestCase):
         self.assertEqual(neut["charge_quantity"], 1)
         self.assertEqual(neut["falloff_m"], 18000.0)
         self.assertEqual(neut["max_range_m"], 66000.0)
+        missile_m = [m for m in ship_state["modules"] if m["item_id"] == 55004][0]
+        self.assertTrue(missile_m["has_charge"])
+        self.assertEqual(missile_m["charge_quantity"], 40)
+        self.assertEqual(missile_m["max_range_m"], 35000.0)
 
         fake_sess = _make_fake_session(
             charid=90000001, solarsystemid=30000142, shipid=ship_id, stationid=None, structureid=None
@@ -3253,36 +3292,39 @@ class TestTrack3StateCheckedUserErrorRejections(unittest.TestCase):
         ):
             snap = hook._get_state_snapshot(fake_sm)
         get_inv_mock.assert_not_called()
+        self.assertEqual(getattr_traps, [])
         self.assertEqual(snap["inventory_state"]["cargo_capacity_m3"], 250.0)
         self.assertEqual(snap["inventory_state"]["cargo_used_m3"], 240.0)
         self.assertEqual(snap["inventory_state"]["cargo_free_m3"], 10.0)
         self.assertEqual(snap["ship_state"]["capacitor_gj"], 95.0)
 
         # Unlisted container must NEVER call GetCapacity or GetInventoryFromId (#1539 T3 BF-T3-02).
-        unlisted_cont = types.SimpleNamespace(
-            listed=set(),
-            cachedItems={},
-            GetCapacity=mock.Mock(return_value={"capacity": 250.0, "used": 0.0}),
-        )
-        fake_ic_unlisted = types.SimpleNamespace(
-            inventories={(ship_id, None): unlisted_cont},
-            GetInventoryFromId=get_inv_mock,
-        )
-        fake_sm_unlisted = mock.Mock()
-        fake_sm_unlisted.services = {"godma": fake_godma, "invCache": fake_ic_unlisted}
-        fake_sm_unlisted.IsServiceRunning.return_value = False
-        fake_sm_unlisted.GetService.side_effect = lambda name: {"godma": fake_godma, "invCache": fake_ic_unlisted}.get(name)
-        with (
-            mock.patch.object(hook.__builtin__, "session", fake_sess, create=True),
-            mock.patch.object(hook, "_get_uicore", return_value=None),
-        ):
-            snap_unlisted = hook._get_state_snapshot(fake_sm_unlisted)
-        unlisted_cont.GetCapacity.assert_not_called()
+        unlisted_cont = _RealInvCacheContainer(set(), 250.0, 0.0)
+        with mock.patch.object(_RealInvCacheContainer, "GetCapacity", side_effect=AssertionError("GetCapacity called on unlisted")) as mock_unlisted_cap:
+            fake_ic_unlisted = types.SimpleNamespace(
+                inventories={(ship_id, None): unlisted_cont},
+                GetInventoryFromId=get_inv_mock,
+            )
+            fake_sm_unlisted = mock.Mock()
+            fake_sm_unlisted.services = {"godma": fake_godma, "invCache": fake_ic_unlisted}
+            fake_sm_unlisted.IsServiceRunning.return_value = False
+            fake_sm_unlisted.GetService.side_effect = lambda name: {"godma": fake_godma, "invCache": fake_ic_unlisted}.get(name)
+            with (
+                mock.patch.object(hook.__builtin__, "session", fake_sess, create=True),
+                mock.patch.object(hook, "_get_uicore", return_value=None),
+            ):
+                snap_unlisted = hook._get_state_snapshot(fake_sm_unlisted)
+            mock_unlisted_cap.assert_not_called()
         get_inv_mock.assert_not_called()
+        self.assertEqual(getattr_traps, [])
         self.assertIsNone(snap_unlisted["inventory_state"]["cargo_capacity_m3"])
 
-        # Pure cached-items container (no GetCapacity) derives capacity from ship dogma attr 38 and volume locally.
-        cached_ship = _FakeGodmaItem(ship_id, 603, 30000142, 0, {"capacity": 120.0})
+        # Pure cached-items container (no GetCapacity): handles singleton quantity=-1 and packaged non-singletons (BF-T3R2-01).
+        cached_ship = _FakeGodmaItem(ship_id, 603, 30000142, 0, {"capacity": 10000.0})
+        fake_evetypes = types.SimpleNamespace(
+            GetVolume=lambda tid: {603: 28000.0, 34: 5.0}.get(tid),
+            GetPackagedVolume=lambda tid: {603: 2500.0}.get(tid),
+        )
         cached_sm = mock.Mock()
         cached_sm.services = {
             "godma": types.SimpleNamespace(stateManager=types.SimpleNamespace(invItems={ship_id: cached_ship})),
@@ -3290,7 +3332,10 @@ class TestTrack3StateCheckedUserErrorRejections(unittest.TestCase):
                 inventories={
                     (ship_id, None): types.SimpleNamespace(
                         listed={5},
-                        cachedItems={1: {"itemID": 9101, "flagID": 5, "typeID": 34, "stacksize": 1000, "volume": 0.01}},
+                        cachedItems={
+                            1: {"itemID": 9101, "flagID": 5, "typeID": 603, "quantity": 2, "singleton": 0},
+                            2: {"itemID": 9102, "flagID": 5, "typeID": 34, "quantity": -1, "singleton": 1},
+                        },
                     )
                 },
                 GetInventoryFromId=get_inv_mock,
@@ -3300,12 +3345,14 @@ class TestTrack3StateCheckedUserErrorRejections(unittest.TestCase):
         with (
             mock.patch.object(hook.__builtin__, "session", fake_sess, create=True),
             mock.patch.object(hook, "_get_uicore", return_value=None),
+            mock.patch.dict(sys.modules, {"evetypes": fake_evetypes, "inventorycommon.util": None}),
         ):
             snap_cached = hook._get_state_snapshot(cached_sm)
         get_inv_mock.assert_not_called()
-        self.assertEqual(snap_cached["inventory_state"]["cargo_capacity_m3"], 120.0)
-        self.assertEqual(snap_cached["inventory_state"]["cargo_used_m3"], 10.0)
-        self.assertEqual(snap_cached["inventory_state"]["cargo_free_m3"], 110.0)
+        self.assertEqual(snap_cached["inventory_state"]["cargo_capacity_m3"], 10000.0)
+        self.assertEqual(snap_cached["inventory_state"]["cargo_used_m3"], 5005.0)
+        self.assertEqual(snap_cached["inventory_state"]["cargo_free_m3"], 4995.0)
+        self.assertEqual(snap_cached["inventory_state"]["cargo_total_quantity"], 3)
 
         with (
             _isolated_evomu_site_env(
@@ -3455,6 +3502,113 @@ class TestTrack3StateCheckedUserErrorRejections(unittest.TestCase):
                 ui_state={"inventory_state": {"cargo_free_m3": 100.0, "cargo_capacity_m3": 200.0}},
             )
         )
+
+        # BF-T3R2-03: NotEnoughCapacitor server-inflated need/got, default need=0.0, and JumpNotEnoughCap.
+        cap_ship_state = {
+            "ship_state": {
+                "capacitor_gj": 200.0,
+                "max_capacitor_gj": 300.0,
+                "modules": [{"item_id": 55001, "capacitor_need_gj": 35.0}],
+            }
+        }
+        low_cap_ship_state = {
+            "ship_state": {
+                "capacitor_gj": 15.0,
+                "max_capacitor_gj": 300.0,
+                "modules": [{"item_id": 55001, "capacitor_need_gj": 35.0}],
+            }
+        }
+        self.assertFalse(
+            oracle_cls.is_expected_user_error(
+                {"service": "dogmaIM", "method": "Activate", "args": "(55001, 16, 9001)", "error": "UserError('NotEnoughEnergy', {'need': 5000.0, 'got': 10.0})"},
+                "",
+                ui_state=cap_ship_state,
+            )
+        )
+        self.assertFalse(
+            oracle_cls.is_expected_user_error(
+                {"service": "dogmaIM", "method": "Activate", "args": "(55001, 16, 9001)", "error": "UserError('NotEnoughEnergy', {'need': 5000.0})"},
+                "",
+                ui_state=low_cap_ship_state,
+            )
+        )
+        self.assertTrue(
+            oracle_cls.is_expected_user_error(
+                {"service": "dogmaIM", "method": "Activate", "args": "(55001, 16, 9001)", "error": "UserError('NotEnoughEnergy', {'effectname': '', 'need': 0.0, 'got': 0.0})"},
+                "",
+                ui_state=low_cap_ship_state,
+            )
+        )
+        self.assertFalse(
+            oracle_cls.is_expected_user_error(
+                {"service": "dogmaIM", "method": "Activate", "args": "(55001, 16, 9001)", "error": "UserError('NotEnoughEnergy', {'effectname': '', 'need': 0.0, 'got': 0.0})"},
+                "",
+                ui_state=cap_ship_state,
+            )
+        )
+        self.assertFalse(
+            oracle_cls.is_expected_user_error(
+                {"error": "UserError('JumpNotEnoughCap', {'need': 0.0, 'got': 0.0})"},
+                "",
+                ui_state={"ship_state": {"capacitor_gj": 25.0, "max_capacitor_gj": 300.0, "modules": [{"item_id": 55002, "capacitor_need_gj": 40.0}]}},
+            )
+        )
+
+        # BF-T3R2-04: Non-specific missing launcher range & ambiguous/AddTarget traceback without method.
+        mixed_weapon_state = {
+            "locked_targets": [9001],
+            "space": {"in_space": True, "nearby_balls": [{"item_id": 9001, "distance_m": 15000.0}]},
+            "ship_state": {
+                "max_target_range_m": 45000.0,
+                "modules": [
+                    {"item_id": 55004, "takes_charge": True, "max_range_m": None},
+                    {"item_id": 55005, "takes_charge": False, "optimal_range_m": 9000.0},
+                ],
+            },
+        }
+        self.assertFalse(
+            oracle_cls.is_expected_user_error(
+                {"service": "dogmaIM", "method": "Activate", "error": "UserError('TargetTooFar', {})"},
+                "",
+                ui_state=mixed_weapon_state,
+            )
+        )
+        turret_state_lock = {
+            "space": {"in_space": True, "nearby_balls": [{"item_id": 9001, "distance_m": 20000.0}], "selected_item": {"item_id": 9001}},
+            "ship_state": {
+                "max_target_range_m": 45000.0,
+                "modules": [{"item_id": 55001, "optimal_range_m": 12000.0}],
+            },
+        }
+        self.assertFalse(
+            oracle_cls.is_expected_user_error(
+                {"error": "UserError('TargetTooFar', {})"},
+                "",
+                ui_state=turret_state_lock,
+            )
+        )
+        self.assertFalse(
+            oracle_cls.is_ignorable_client_traceback(
+                "Unhandled exception in AddTarget",
+                "  File \"targetSvc.py\", line 88, in AddTarget\nUserError: ('TargetTooFar', {})\n",
+                "",
+                ui_state=turret_state_lock,
+            )
+        )
+
+        # P2-3: Unpopulated placeholder subdicts in mutating post_state must not wipe populated telemetry.
+        populated = {
+            "inventory_state": {"cargo_capacity_m3": 250.0, "cargo_free_m3": 10.0},
+            "ship_state": {"ship_id": 2002, "capacitor_gj": 95.0, "modules": [{"item_id": 55001}]},
+        }
+        placeholder = {
+            "inventory_state": {"cargo_capacity_m3": None, "cargo_used_m3": None, "cargo_free_m3": None},
+            "ship_state": {"ship_id": 2002, "capacitor_gj": None, "modules": []},
+        }
+        merged_keep = playtester._select_live_skill_state(placeholder, populated)
+        self.assertEqual(merged_keep["inventory_state"]["cargo_free_m3"], 10.0)
+        self.assertEqual(merged_keep["ship_state"]["capacitor_gj"], 95.0)
+        self.assertEqual(len(merged_keep["ship_state"]["modules"]), 1)
 
 
 if __name__ == "__main__":

@@ -5004,6 +5004,61 @@ def _read_godma_attr(obj, state_mgr, dogma_loc, item_id, attr_name, attr_id=None
     return None
 
 
+def _get_static_bound_method(obj, attr_name):
+    """Resolve a callable method from own dict or concrete class MRO without triggering __getattr__."""
+    if obj is None:
+        return None
+    own_d = _safe_own_dict(obj)
+    if own_d is not None and attr_name in own_d:
+        cand = own_d[attr_name]
+        return cand if callable(cand) else None
+
+    if _PY2_INSTANCE_TYPE is not None and type(obj) is _PY2_INSTANCE_TYPE:
+        owner_cls = getattr(obj, "__class__", None)
+    else:
+        try:
+            owner_cls = object.__getattribute__(obj, "__class__")
+        except Exception:
+            owner_cls = type(obj)
+    if owner_cls is None:
+        return None
+
+    mro = getattr(owner_cls, "__mro__", None)
+    if mro is None:
+        seen_cls = set()
+        queue = [owner_cls]
+        mro = []
+        while queue:
+            cur = queue.pop(0)
+            if cur is None or cur in seen_cls:
+                continue
+            seen_cls.add(cur)
+            mro.append(cur)
+            for base in getattr(cur, "__bases__", ()) or ():
+                if base not in seen_cls:
+                    queue.append(base)
+
+    for cls_item in mro:
+        try:
+            cls_dict = object.__getattribute__(cls_item, "__dict__")
+        except Exception:
+            cls_dict = getattr(cls_item, "__dict__", None)
+        if cls_dict is not None and attr_name in cls_dict:
+            raw_member = cls_dict[attr_name]
+            try:
+                getter = object.__getattribute__(raw_member, "__get__")
+            except Exception:
+                getter = getattr(raw_member, "__get__", None)
+            if callable(getter):
+                try:
+                    bound = getter(obj, owner_cls)
+                    return bound if callable(bound) else None
+                except Exception:
+                    return None
+            return raw_member if callable(raw_member) else None
+    return None
+
+
 def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
     """Collect active ship capacitor, targeting range, and fitted module/charge telemetry (Py2.7 compatible)."""
     ship_id = None
@@ -5091,6 +5146,7 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
         pass
 
     mod_records_by_id = {}
+    slot_charges_by_flag = {}
     if isinstance(inv_items, dict):
         for raw_id, item in list(inv_items.items()):
             try:
@@ -5102,7 +5158,7 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
                 if flag_id is None:
                     flag_id = _coerce_optional_int(getattr(item, "flag", None))
                 if loc_id == ship_id and (flag_id is None or 11 <= flag_id <= 34):
-                    # Skip loaded charges (categoryID == 8) stored in module slots (#1539 Track 3).
+                    # Index singleton charges (categoryID == 8) stored in module slots before skipping (#1539 T3).
                     cat_id = _coerce_optional_int(getattr(item, "categoryID", None))
                     if cat_id is None:
                         item_tid = _coerce_optional_int(getattr(item, "typeID", None))
@@ -5114,6 +5170,8 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
                             except Exception:
                                 cat_id = None
                     if cat_id == 8:
+                        if flag_id is not None and flag_id not in slot_charges_by_flag:
+                            slot_charges_by_flag[flag_id] = item
                         continue
                     mod_records_by_id[iid] = item
             except Exception:
@@ -5149,7 +5207,12 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
                 subloc = state_mgr.GetSublocation(ship_id, flag_id)
             except Exception:
                 subloc = None
-        charge_obj = subloc or getattr(mod, "charge", None) or (getattr(btn, "charge", None) if btn is not None else None)
+        charge_obj = (
+            subloc
+            or (slot_charges_by_flag.get(flag_id) if flag_id is not None else None)
+            or getattr(mod, "charge", None)
+            or (getattr(btn, "charge", None) if btn is not None else None)
+        )
         charge_item_id = _coerce_optional_int(getattr(charge_obj, "itemID", None)) if charge_obj is not None else None
         charge_type_id = _coerce_optional_int(getattr(charge_obj, "typeID", None)) if charge_obj is not None else None
         charge_qty = 0
@@ -5191,10 +5254,22 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
         max_range_m = None
         if opt_range is not None and opt_range > 0.0:
             max_range_m = round(opt_range + (3.0 * max(0.0, falloff_m or 0.0)), 1)
-        else:
-            missile_r = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "missileRange", None)
-            if missile_r is not None and missile_r > 0.0:
-                max_range_m = round(missile_r, 1)
+        elif charge_obj is not None or charge_type_id is not None:
+            # Missile flight range is maxVelocity (attr 37) * explosionDelay (attr 281, ms) / 1000.0.
+            c_type_obj = None
+            if charge_type_id is not None and state_mgr is not None and hasattr(state_mgr, "GetType"):
+                try:
+                    c_type_obj = state_mgr.GetType(int(charge_type_id))
+                except Exception:
+                    c_type_obj = None
+            m_vel = _read_godma_attr(charge_obj, state_mgr, dogma_loc, charge_item_id, "maxVelocity", 37)
+            if (m_vel is None or m_vel <= 0.0) and c_type_obj is not None:
+                m_vel = _coerce_finite_float(getattr(c_type_obj, "maxVelocity", None))
+            m_delay = _read_godma_attr(charge_obj, state_mgr, dogma_loc, charge_item_id, "explosionDelay", 281)
+            if (m_delay is None or m_delay <= 0.0) and c_type_obj is not None:
+                m_delay = _coerce_finite_float(getattr(c_type_obj, "explosionDelay", None))
+            if m_vel is not None and m_vel > 0.0 and m_delay is not None and m_delay > 0.0:
+                max_range_m = round(m_vel * (m_delay / 1000.0), 1)
 
         mod_name = _module_button_display_name(btn) if btn is not None else _safe_str(getattr(mod, "typeName", "") or "", 128)
         mod_entry = {
@@ -5567,13 +5642,20 @@ def _get_state_snapshot(sm):
                     return None
 
             def _item_qty(rec):
-                val = rec.get("stacksize") if isinstance(rec, dict) else getattr(rec, "stacksize", None)
-                if val is None:
-                    val = rec.get("quantity") if isinstance(rec, dict) else getattr(rec, "quantity", None)
-                try:
-                    return max(0, int(val)) if val is not None else 1
-                except Exception:
-                    return 1
+                raw_st = rec.get("stacksize") if isinstance(rec, dict) else getattr(rec, "stacksize", None)
+                if raw_st is not None:
+                    try:
+                        return max(0, int(raw_st))
+                    except Exception:
+                        return 1
+                raw_q = rec.get("quantity") if isinstance(rec, dict) else getattr(rec, "quantity", None)
+                if raw_q is not None:
+                    try:
+                        qv = int(raw_q)
+                        return 1 if qv < 0 else qv
+                    except Exception:
+                        return 1
+                return 1
 
             explicit_cargo_seen = False
             explicit_cargo_items = []
@@ -5668,8 +5750,7 @@ def _get_state_snapshot(sm):
                             continue
                         if c_listed_flags is not None and (None not in c_listed_flags) and (5 not in c_listed_flags):
                             continue
-                        cont_own_d = _safe_own_dict(cargo_cont)
-                        get_cap_fn = cont_own_d.get("GetCapacity") if cont_own_d is not None else None
+                        get_cap_fn = _get_static_bound_method(cargo_cont, "GetCapacity")
                         if callable(get_cap_fn):
                             sup_tid = _push_hygiene_flight_suppress()
                             cap_info = None
@@ -5714,13 +5795,29 @@ def _get_state_snapshot(sm):
                                 raw_vol = c_item.get("volume") if isinstance(c_item, dict) else getattr(c_item, "volume", None)
                                 u_vol = _coerce_finite_float(raw_vol)
                                 if u_vol is None:
+                                    try:
+                                        import inventorycommon.util as _inv_util
+                                        if hasattr(_inv_util, "GetItemVolume"):
+                                            iv_tot = _coerce_finite_float(_inv_util.GetItemVolume(c_item, int(qty_f)))
+                                            if iv_tot is not None and iv_tot >= 0.0:
+                                                calc_used += iv_tot
+                                                continue
+                                    except Exception:
+                                        pass
+                                if u_vol is None:
                                     c_tid = _coerce_optional_int(
                                         c_item.get("typeID") if isinstance(c_item, dict) else getattr(c_item, "typeID", None)
                                     )
                                     if c_tid is not None:
+                                        raw_sing = c_item.get("singleton") if isinstance(c_item, dict) else getattr(c_item, "singleton", None)
+                                        raw_q = c_item.get("quantity") if isinstance(c_item, dict) else getattr(c_item, "quantity", None)
+                                        raw_st = c_item.get("stacksize") if isinstance(c_item, dict) else getattr(c_item, "stacksize", None)
+                                        is_sing = bool(raw_sing) or (raw_st is None and (_coerce_optional_int(raw_q) or 0) < 0)
                                         try:
                                             import evetypes as _cargo_evetypes
-                                            if hasattr(_cargo_evetypes, "GetVolume"):
+                                            if not is_sing and hasattr(_cargo_evetypes, "GetPackagedVolume"):
+                                                u_vol = _coerce_finite_float(_cargo_evetypes.GetPackagedVolume(int(c_tid)))
+                                            if (u_vol is None or u_vol < 0.0) and hasattr(_cargo_evetypes, "GetVolume"):
                                                 u_vol = _coerce_finite_float(_cargo_evetypes.GetVolume(int(c_tid)))
                                         except Exception:
                                             u_vol = None
