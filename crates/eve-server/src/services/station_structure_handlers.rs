@@ -34,7 +34,7 @@ fn resolve_orbital_corp_owner(
     st_owner_corp_id: i64,
     item_owner_id: i64,
 ) -> Option<i64> {
-    is_player_corporation(sde, st_owner_corp_id)
+    is_player_corp_owner(sde, snap, st_owner_corp_id)
         .then_some(st_owner_corp_id)
         .or_else(|| is_player_corp_owner(sde, snap, item_owner_id).then_some(item_owner_id))
 }

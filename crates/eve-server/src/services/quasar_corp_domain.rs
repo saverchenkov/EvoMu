@@ -11,7 +11,7 @@ use crate::quasar_gateway::{
 use eve_db::{CorporationRecord, WorldRepository};
 use eve_proto::pb::{self, ProtoBuilder};
 use eve_proto::quasar::{DynamicQuasarMessage, DynamicValue, GoogleTimestamp};
-use eve_sde::classification::{classify_owner, is_player_corporation, OwnerKind};
+use eve_sde::classification::{classify_owner, OwnerKind};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -977,7 +977,9 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
         router.register_db_handler("eve.corporation.logo.api.GetRequest", Arc::new(move |ctx, d, _any, msg| {
             let corpid = extract_id(msg, 1).or_else(|| ctx.effective_corporation_id()).ok_or_else(|| (STATUS_BAD_REQUEST, "Missing corporation identifier".into()))? as i64;
             let ((s1, s2, s3, c1), (c2, c3)) = d.with_snapshot(|s| {
-                if !s.corporations.contains_key(&corpid) && is_player_corporation(&sde_logo, corpid) {
+                if !s.corporations.contains_key(&corpid)
+                    && classify_owner(&sde_logo, corpid) != OwnerKind::NpcCorporation
+                {
                     return Err((STATUS_NOT_FOUND, format!("Corporation {corpid} not found")));
                 }
                 Ok(s.corp_governance.get(&corpid).map(|g| (g.logo, g.logo_extra_colors)).unwrap_or(((415, 0, 0, 671), (0, 0))))
