@@ -6,7 +6,7 @@ use super::{
 };
 use crate::combat::npc_ai::npc_test_helpers::{has_npc_entity, seed_npc_entity};
 use crate::router::ServerContext;
-use crate::services::combat_crimewatch::{with_combat_runtime, with_mut_combat_runtime, ExtendedNpcEntity};
+use crate::services::combat_crimewatch::ExtendedNpcEntity;
 use crate::services::mission_fixture::{self, MissionFixture};
 use crate::sp6_lifecycle::record_wreck_or_container_meta_in_snap;
 use eve_db::{InventoryFlag, InventoryItemRecord};
@@ -132,19 +132,22 @@ async fn downtime_purges_npc_wrecks_resets_missions_and_respawns_wave() {
             CombatState::default(),
         );
     }
-    with_mut_combat_runtime(&ctx, |rt| {
-        rt.container_lifetimes.insert(
-            npc_wreck_id,
-            crate::services::combat_crimewatch::ContainerLifetimeEntry {
-                item_id: npc_wreck_id,
-                solar_system_id: sys_id,
-                type_id: 26557,
-                owner_id: 1_000_125,
-                created_unix: 1_000,
-                lifetime_secs: 9_999,
-                is_abandoned: false,
-            },
-        );
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .as_inner_mut()
+            .container_lifetimes
+            .insert(
+                npc_wreck_id,
+                crate::services::combat_crimewatch::ContainerLifetimeEntry {
+                    item_id: npc_wreck_id,
+                    solar_system_id: sys_id,
+                    type_id: 26557,
+                    owner_id: 1_000_125,
+                    created_unix: 1_000,
+                    lifetime_secs: 9_999,
+                    is_abandoned: false,
+                },
+            );
     });
     seed_npc_entity(
         &ctx,
@@ -198,9 +201,10 @@ async fn downtime_purges_npc_wrecks_resets_missions_and_respawns_wave() {
             .unwrap()
             .initial_wave_count
             .is_none());
-    });
-    with_combat_runtime(&ctx, |rt| {
-        assert!(!rt.container_lifetimes.contains_key(&npc_wreck_id));
+        assert!(!snap
+            .combat_crimewatch_state
+            .container_lifetimes
+            .contains_key(&npc_wreck_id));
     });
     assert!(!has_npc_entity(&ctx, old_mission_npc_id));
 

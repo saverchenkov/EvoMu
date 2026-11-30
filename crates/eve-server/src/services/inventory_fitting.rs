@@ -1080,7 +1080,7 @@ pub(crate) async fn handle_invbroker_add(
                 };
                 let is_storage_auth_and_near = |storage_id: i64| -> bool {
                     if ch_sys <= 0 || ch_dock != 0 { return false; }
-                    if !crate::services::combat_crimewatch::with_combat_runtime(ctx, |rt| rt.authorized_shipping_storage.contains(&(storage_id, char_id))) {
+                    if !snap.combat_crimewatch_state.authorized_shipping_storage.contains(&(storage_id, char_id)) {
                         return false;
                     }
                     let (unit_owner, is_personal) = snap.items.get(&storage_id).map(|i| {

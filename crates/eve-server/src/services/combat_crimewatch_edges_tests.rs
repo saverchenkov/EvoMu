@@ -546,16 +546,8 @@ fn combat_runtime_rehydrate_epochs_hash_safety_levels_and_extended_state() {
     let h_empty = CombatRuntimeState::ext_runtime_hash(&p);
     assert_ne!(h_empty, 0);
     p.extended_runtime_json = serde_json::json!({
-        "container_lifetimes": {
-            "101": ContainerLifetimeEntry {
-                item_id: 101,
-                solar_system_id: 30_000_142,
-                type_id: 23,
-                owner_id: 90_000_001,
-                created_unix: 100,
-                lifetime_secs: 500,
-                is_abandoned: false,
-            }
+        "self_destruct_generations": {
+            "101": 500u64
         }
     })
     .to_string();
@@ -600,25 +592,14 @@ fn combat_runtime_rehydrate_epochs_hash_safety_levels_and_extended_state() {
     assert_eq!(preserved.disapproval_flags, p.disapproval_flags);
     assert_eq!(preserved.sec_status_transactions, p.sec_status_transactions);
     assert_eq!(
-        rt.container_lifetimes.get(&101).map(|e| e.lifetime_secs),
+        rt.self_destruct_generations.get(&101).copied(),
         Some(500)
     );
     assert!(rt.has_extended_runtime_state());
     assert!(!rt.to_persisted().extended_runtime_json.is_empty());
 
     // 2. When synced_db_epoch != 0 and ext_hash matches, only core is synced
-    rt.container_lifetimes.insert(
-        202,
-        ContainerLifetimeEntry {
-            item_id: 202,
-            solar_system_id: 30_000_142,
-            type_id: 23,
-            owner_id: 90_000_001,
-            created_unix: 200,
-            lifetime_secs: 999,
-            is_abandoned: false,
-        },
-    );
+    rt.self_destruct_generations.insert(202, 999);
     p.disapproval_flags.insert(90_000_001, 1_700_000_200);
     rt.rehydrate_from_persisted_epochs(&p, 11, false);
     assert_eq!(rt.synced_db_epoch, 11);
@@ -627,7 +608,7 @@ fn combat_runtime_rehydrate_epochs_hash_safety_levels_and_extended_state() {
         Some(1_700_000_200)
     );
     assert_eq!(
-        rt.container_lifetimes.get(&202).map(|e| e.lifetime_secs),
+        rt.self_destruct_generations.get(&202).copied(),
         Some(999),
         "core-only sync must keep in-memory extended state when ext_hash matches"
     );
@@ -635,12 +616,12 @@ fn combat_runtime_rehydrate_epochs_hash_safety_levels_and_extended_state() {
     // 3. Passing force_full=true triggers full sync_from_persisted (overwriting transient 202)
     rt.rehydrate_from_persisted_epochs(&p, 12, true);
     assert_eq!(rt.synced_db_epoch, 12);
-    assert!(!rt.container_lifetimes.contains_key(&202));
+    assert!(!rt.self_destruct_generations.contains_key(&202));
 
     // 4. Changing extended_runtime_json to empty clears extended state via full sync
     p.extended_runtime_json.clear();
     rt.rehydrate_from_persisted_epochs(&p, 13, false);
-    assert!(rt.container_lifetimes.is_empty());
+    assert!(rt.self_destruct_generations.is_empty());
     assert!(!rt.has_extended_runtime_state());
 }
 

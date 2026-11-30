@@ -250,8 +250,11 @@ async fn finalize_salvaged_wreck_ball(
         }
     }
 
-    crate::services::combat_crimewatch::with_mut_combat_runtime(ctx, |rt| {
-        rt.container_lifetimes.remove(&wreck_id);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .as_inner_mut()
+            .container_lifetimes
+            .remove(&wreck_id);
     });
 
     let pre_removed_cycle = if let Some(sys_handle) = sys_handle_opt {

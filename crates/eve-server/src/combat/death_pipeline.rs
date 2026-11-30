@@ -2204,9 +2204,6 @@ fn remove_destroyed_space_item_and_ball_sync(
     sys_handle: Option<&crate::system_actor::SystemHandle>,
     ball_id: i64,
 ) {
-    crate::services::combat_crimewatch::with_mut_combat_runtime(ctx, |rt| {
-        rt.container_lifetimes.remove(&ball_id);
-    });
     crate::services::fleet_social::fleet_social_finder_tactical::clear_destroyed_target_tag(
         ctx,
         ball_id,
@@ -2217,6 +2214,10 @@ fn remove_destroyed_space_item_and_ball_sync(
         ball_id,
     );
     ctx.db.with_mut_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .as_inner_mut()
+            .container_lifetimes
+            .remove(&ball_id);
         snap.combat_crimewatch_state
             .record_destroyed_item_id(ball_id);
         let child_ids: Vec<i64> = snap

@@ -1179,6 +1179,7 @@ fn capture_combat_runtime_b(fix: &MatrixFixture) -> CombatRuntimeBSig {
         timer_triggered,
         disapproval_flag,
         sec_txs_len,
+        authorized_storage_b,
     ) = fix.ctx.db.with_snapshot(|snap| {
         let cw = &snap.combat_crimewatch_state;
         let detailed_killmail_ids = cw
@@ -1229,6 +1230,9 @@ fn capture_combat_runtime_b(fix: &MatrixFixture) -> CombatRuntimeBSig {
             cw.crimewatch_timer_triggered_at.get(&CHAR_B_ID).copied(),
             cw.disapproval_flags.get(&CHAR_B_ID).copied(),
             cw.sec_status_transactions.get(&CHAR_B_ID).map_or(0, Vec::len),
+            cw.authorized_shipping_storage
+                .iter()
+                .any(|&(cid, oid)| cid == CHAR_B_ID || oid == CORP_B_ID),
         )
     });
     let drone_miners_count = fix
@@ -1271,10 +1275,7 @@ fn capture_combat_runtime_b(fix: &MatrixFixture) -> CombatRuntimeBSig {
         drone_miners_count,
         behavior_debug_b: b_ships.iter().any(|s| rt.behavior_debugging_active.contains(s))
             || rt.behavior_debugging_active.contains(&CHAR_B_ID),
-        authorized_storage_b: rt
-            .authorized_shipping_storage
-            .iter()
-            .any(|&(cid, oid)| cid == CHAR_B_ID || oid == CORP_B_ID),
+        authorized_storage_b,
         entropic_spools: fix
             .ctx
             .systems
@@ -5676,6 +5677,16 @@ fn esi_target_b_mutated(fix: &MatrixFixture, base: &EsiRuntimeSig, cur: &EsiRunt
                     .filter(|(&(cid, _), _)| cid == CHAR_B_ID)
                     .map(|(&k, &(t, b))| (k, (t, b.to_bits())))
                     .collect::<BTreeMap<_, _>>(),
+                cw.container_lifetimes
+                    .iter()
+                    .filter(|(_, e)| e.owner_id == CHAR_B_ID || e.owner_id == CORP_B_ID)
+                    .map(|(&id, e)| (id, (e.owner_id, e.is_abandoned)))
+                    .collect::<BTreeMap<_, _>>(),
+                cw.authorized_shipping_storage
+                    .iter()
+                    .filter(|&&(cid, oid)| cid == CHAR_B_ID || oid == CHAR_B_ID || oid == CORP_B_ID)
+                    .copied()
+                    .collect::<BTreeSet<_>>(),
             ),
         )
     };

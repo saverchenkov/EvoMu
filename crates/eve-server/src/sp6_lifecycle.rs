@@ -1782,9 +1782,6 @@ pub fn handle_character_logoff_or_disconnect_sync(
     if let Some(ref sys_handle) = sys_handle_opt {
         sys_handle.clear_return_and_pending_warp(ship_id);
     }
-    crate::services::combat_crimewatch::with_mut_combat_runtime(ctx, |rt| {
-        rt.authorized_shipping_storage.retain(|&(_, c)| c != char_id);
-    });
 
     let mut entry = disconnect_hold::build_disconnected_ship_entry_sync(
         ctx,
@@ -1800,6 +1797,10 @@ pub fn handle_character_logoff_or_disconnect_sync(
     entry.last_velocity = [current_vel.x, current_vel.y, current_vel.z];
 
     ctx.db.with_mut_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .as_inner_mut()
+            .authorized_shipping_storage
+            .retain(|&(_, c)| c != char_id);
         snap.item_positions
             .insert(ship_id, [current_pos.x, current_pos.y, current_pos.z]);
         snap.sp6_lifecycle

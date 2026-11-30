@@ -2,7 +2,7 @@
 //! `combat_wrecks_killmails.rs` (`#484`, `#486`).
 
 use crate::router::{cache_notifications::NotificationTarget, ServerContext};
-use crate::services::combat_crimewatch::{char_safety_level_in_snap, with_combat_runtime, SafetyLevel};
+use crate::services::combat_crimewatch::{char_safety_level_in_snap, SafetyLevel};
 use eve_db::{InventoryFlag, InventoryItemRecord};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
@@ -184,8 +184,9 @@ pub(super) async fn handle_loot_all(
         });
     }
 
-    let is_abandoned_rt = with_combat_runtime(ctx, |rt| {
-        rt.container_lifetimes
+    let is_abandoned_rt = ctx.db.with_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .container_lifetimes
             .get(&wreck_id)
             .map(|c| c.is_abandoned)
             .unwrap_or(false)

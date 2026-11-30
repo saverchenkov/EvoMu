@@ -274,6 +274,10 @@ pub async fn despawn_entities_in_ballpark(
                     let ast_removed = snap.asteroids.remove(&id).is_some();
                     snap.sp6_lifecycle.space_object_meta.remove(&id);
                     snap.sp6_lifecycle.ship_combat_hp.remove(&id);
+                    snap.combat_crimewatch_state
+                        .as_inner_mut()
+                        .container_lifetimes
+                        .remove(&id);
                     let mut child_count = 0usize;
                     if let Some(children) = children_by_parent.remove(&id) {
                         for cid in children {
@@ -299,16 +303,11 @@ pub async fn despawn_entities_in_ballpark(
             }
         }
     }
-    if clean_npc_runtime_system.is_some() || remove_from_db {
+    if clean_npc_runtime_system.is_some() {
         crate::services::combat_crimewatch::with_mut_combat_runtime(ctx, |rt| {
             for &id in &valid_ids {
-                if clean_npc_runtime_system.is_some() {
-                    rt.npc_entities.remove(&id);
-                    rt.destroyed_npc_cache.remove(&id);
-                }
-                if remove_from_db {
-                    rt.container_lifetimes.remove(&id);
-                }
+                rt.npc_entities.remove(&id);
+                rt.destroyed_npc_cache.remove(&id);
             }
         });
     }

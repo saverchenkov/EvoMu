@@ -363,9 +363,10 @@ impl_decomposed_domain_struct!(
         lance_victim_debuff_until,
         aggression_assist_log,
         clone_soldier_cooldown_until,
+        container_lifetimes,
     ],
     sorted_set_maps: [],
-    sets: [bounty_credited_balls, ci_sentry_deployed_systems],
+    sets: [bounty_credited_balls, ci_sentry_deployed_systems, authorized_shipping_storage],
     scalars: [recently_destroyed_item_ids, extended_runtime_json],
     substructs: []
 );
@@ -916,15 +917,15 @@ struct CrimewatchDomainPayload {
     structure_docking_acl_denied: HashMap<i64, Vec<i64>>,
 }
 
-/// One-way legacy load fallback (`#1541` Track B1 + B2 + A6 + G3s-1): promotes
+/// One-way legacy load fallback (`#1541` Track B1 + B2 + A6 + G3s-1 + G3s-2a): promotes
 /// `aggression_assist_log`, `clone_soldier_cooldown_until`, `bounty_credited_balls`,
-/// `ci_sentry_deployed_systems`, `crimewatch_timer_states`, `crimewatch_timer_triggered_at`,
-/// `npc_sec_gain_intervals`, `modified_system_securities`, `ess_reserve_unlocked_until`,
-/// `ess_reserve_bank_thefts`, `ess_main_bank_thefts`, `pending_bounty_ticks`,
-/// `bounty_tick_next_flush_unix`, `pending_bounty_tick_started_unix`, and
-/// `recently_destroyed_item_ids` from `extended_runtime_json` into the typed fields on
-/// [`PersistedCombatCrimewatchState`] (without overwriting non-empty typed fields) and strips those
-/// keys from `extended_runtime_json`.
+/// `ci_sentry_deployed_systems`, `container_lifetimes`, `authorized_shipping_storage`,
+/// `crimewatch_timer_states`, `crimewatch_timer_triggered_at`, `npc_sec_gain_intervals`,
+/// `modified_system_securities`, `ess_reserve_unlocked_until`, `ess_reserve_bank_thefts`,
+/// `ess_main_bank_thefts`, `pending_bounty_ticks`, `bounty_tick_next_flush_unix`,
+/// `pending_bounty_tick_started_unix`, and `recently_destroyed_item_ids` from
+/// `extended_runtime_json` into the typed fields on [`PersistedCombatCrimewatchState`]
+/// (without overwriting non-empty typed fields) and strips those keys from `extended_runtime_json`.
 ///
 /// Returns `true` when any promoted key was extracted or stripped from `extended_runtime_json`.
 pub(crate) fn hydrate_legacy_combat_extended_fields(
@@ -969,6 +970,8 @@ pub(crate) fn hydrate_legacy_combat_extended_fields(
     hydrate_map_key!("clone_soldier_cooldown_until", clone_soldier_cooldown_until);
     hydrate_map_key!("bounty_credited_balls", bounty_credited_balls);
     hydrate_map_key!("ci_sentry_deployed_systems", ci_sentry_deployed_systems);
+    hydrate_map_key!("container_lifetimes", container_lifetimes);
+    hydrate_map_key!("authorized_shipping_storage", authorized_shipping_storage);
     hydrate_map_key!("crimewatch_timer_states", crimewatch_timer_states);
     hydrate_map_key!("crimewatch_timer_triggered_at", crimewatch_timer_triggered_at);
     hydrate_map_key!("modified_system_securities", modified_system_securities);

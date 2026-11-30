@@ -1067,7 +1067,19 @@ async fn has_extended_runtime_state_fields_epoch_sync_and_sig_radius_mutants() {
         }]},
         "clone_soldier_cooldown_until": {"30000142": 500},
         "bounty_credited_balls": [1],
-        "ci_sentry_deployed_systems": [30000142]
+        "ci_sentry_deployed_systems": [30000142],
+        "container_lifetimes": {
+            "1": ContainerLifetimeEntry {
+                item_id: 1,
+                solar_system_id: 30_000_142,
+                type_id: 23,
+                owner_id: 2,
+                created_unix: 10,
+                lifetime_secs: 3600,
+                is_abandoned: false,
+            }
+        },
+        "authorized_shipping_storage": [[1, 2]]
     }).to_string();
     let mut legacy_persisted = eve_db::PersistedCombatCrimewatchState::default();
     legacy_persisted.extended_runtime_json = legacy_json;
@@ -1080,23 +1092,8 @@ async fn has_extended_runtime_state_fields_epoch_sync_and_sig_radius_mutants() {
     assert!(!repersisted_with_ext.extended_runtime_json.contains("clone_soldier_cooldown_until"));
     assert!(!repersisted_with_ext.extended_runtime_json.contains("bounty_credited_balls"));
     assert!(!repersisted_with_ext.extended_runtime_json.contains("ci_sentry_deployed_systems"));
-    check_ext_field!(
-        |r: &mut CombatRuntimeState| {
-            r.container_lifetimes.insert(
-                1,
-                ContainerLifetimeEntry {
-                    item_id: 1,
-                    solar_system_id: 30_000_142,
-                    type_id: 23,
-                    owner_id: 2,
-                    created_unix: 10,
-                    lifetime_secs: 3600,
-                    is_abandoned: false,
-                },
-            );
-        },
-        |r: &mut CombatRuntimeState| r.container_lifetimes.clear()
-    );
+    assert!(!repersisted_with_ext.extended_runtime_json.contains("container_lifetimes"));
+    assert!(!repersisted_with_ext.extended_runtime_json.contains("authorized_shipping_storage"));
     check_ext_field!(
         |r: &mut CombatRuntimeState| {
             r.self_destruct_countdowns.insert(
@@ -1194,12 +1191,6 @@ async fn has_extended_runtime_state_fields_epoch_sync_and_sig_radius_mutants() {
     );
     check_ext_field!(
         |r: &mut CombatRuntimeState| {
-            r.authorized_shipping_storage.insert((1, 2));
-        },
-        |r: &mut CombatRuntimeState| r.authorized_shipping_storage.clear()
-    );
-    check_ext_field!(
-        |r: &mut CombatRuntimeState| {
             r.destroyed_npc_cache.insert(1, npc_st.clone());
         },
         |r: &mut CombatRuntimeState| r.destroyed_npc_cache.clear()
@@ -1265,6 +1256,19 @@ async fn has_extended_runtime_state_fields_epoch_sync_and_sig_radius_mutants() {
     db_owned.clone_soldier_cooldown_until.insert(30_000_142, 444);
     db_owned.bounty_credited_balls.insert(700_111);
     db_owned.ci_sentry_deployed_systems.insert(30_000_142);
+    db_owned.container_lifetimes.insert(
+        900_001,
+        ContainerLifetimeEntry {
+            item_id: 900_001,
+            solar_system_id: 30_000_142,
+            type_id: 23,
+            owner_id: 2,
+            created_unix: 10,
+            lifetime_secs: 3600,
+            is_abandoned: false,
+        },
+    );
+    db_owned.authorized_shipping_storage.insert((900_002, 2));
     let preserved = rt_ext.to_persisted_preserving(&db_owned);
     assert_eq!(preserved.pending_bounty_ticks.get(&(30_000_142, 11)), Some(&111.0));
     assert_eq!(preserved.bounty_tick_next_flush_unix.get(&(30_000_142, 11)), Some(&222));
@@ -1277,6 +1281,11 @@ async fn has_extended_runtime_state_fields_epoch_sync_and_sig_radius_mutants() {
     assert_eq!(preserved.clone_soldier_cooldown_until.get(&30_000_142), Some(&444));
     assert!(preserved.bounty_credited_balls.contains(&700_111));
     assert!(preserved.ci_sentry_deployed_systems.contains(&30_000_142));
+    assert_eq!(
+        preserved.container_lifetimes.get(&900_001).map(|e| e.lifetime_secs),
+        Some(3600)
+    );
+    assert!(preserved.authorized_shipping_storage.contains(&(900_002, 2)));
     assert!(!preserved.extended_runtime_json.contains("pending_bounty_ticks"));
     assert!(!preserved.extended_runtime_json.contains("bounty_tick_next_flush_unix"));
     assert!(!preserved.extended_runtime_json.contains("pending_bounty_tick_started_unix"));
@@ -1285,6 +1294,8 @@ async fn has_extended_runtime_state_fields_epoch_sync_and_sig_radius_mutants() {
     assert!(!preserved.extended_runtime_json.contains("clone_soldier_cooldown_until"));
     assert!(!preserved.extended_runtime_json.contains("bounty_credited_balls"));
     assert!(!preserved.extended_runtime_json.contains("ci_sentry_deployed_systems"));
+    assert!(!preserved.extended_runtime_json.contains("container_lifetimes"));
+    assert!(!preserved.extended_runtime_json.contains("authorized_shipping_storage"));
 
     // 3. `sync_combat_runtime_from_db`, `flush_combat_runtime_to_db`, `with_mut_combat_runtime`, and `dispatch_combat_rpc`
     let (mut ctx, mut session, char_id, ship_id, sys_id) = make_fighter_ctx_and_session();

@@ -233,10 +233,15 @@ fn validate_tractor_ownership_and_range_readonly(
         ));
     }
     let now_unix = ctx.now_unix();
-    let (wreck_owner, is_dungeon_obj) = ctx.db.with_snapshot(|snap| {
+    let (wreck_owner, is_dungeon_obj, is_abandoned_lifetime) = ctx.db.with_snapshot(|snap| {
         (
             snap.items.get(&wreck_id).map(|i| i.owner_id).unwrap_or(char_id),
             crate::services::pve_dungeon_runtime_hooks::is_any_live_dungeon_object_any_sys_in_snap(snap, wreck_id),
+            snap.combat_crimewatch_state
+                .container_lifetimes
+                .get(&wreck_id)
+                .map(|c| c.is_abandoned)
+                .unwrap_or(false),
         )
     });
     if is_dungeon_obj {
@@ -247,18 +252,14 @@ fn validate_tractor_ownership_and_range_readonly(
             eve_proto::ClientError::CustomInfo(msg),
         ));
     }
-    let is_abandoned = with_combat_runtime(ctx, |rt| {
-        rt.container_lifetimes
-            .get(&wreck_id)
-            .map(|c| c.is_abandoned)
-            .unwrap_or(false)
-    }) || ctx
-        .crimewatch
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .states
-        .get(&wreck_owner)
-        .is_some_and(|s| s.is_criminal(now_unix));
+    let is_abandoned = is_abandoned_lifetime
+        || ctx
+            .crimewatch
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .states
+            .get(&wreck_owner)
+            .is_some_and(|s| s.is_criminal(now_unix));
     let same_corp_or_fleet = ctx.db.with_snapshot(|snap| {
         let c1 = snap.characters.get(&char_id).map(|c| c.corporation_id);
         let c2 = snap.characters.get(&wreck_owner).map(|c| c.corporation_id);

@@ -540,10 +540,20 @@ fn clear_ship_cloak_and_warp_settle(ctx: &ServerContext, departing: &DepartingSc
 }
 
 fn prune_alsc_shipping_storage(ctx: &ServerContext, char_id: i64) {
-    crate::services::combat_crimewatch::with_mut_combat_runtime(ctx, |rt| {
-        rt.authorized_shipping_storage
-            .retain(|&(_, owner)| owner != char_id);
+    let has_entries = ctx.db.with_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .authorized_shipping_storage
+            .iter()
+            .any(|&(_, owner)| owner == char_id)
     });
+    if has_entries {
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.combat_crimewatch_state
+                .as_inner_mut()
+                .authorized_shipping_storage
+                .retain(|&(_, owner)| owner != char_id);
+        });
+    }
 }
 
 fn compute_space_exit_state(

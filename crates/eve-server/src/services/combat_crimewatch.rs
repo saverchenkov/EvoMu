@@ -175,16 +175,7 @@ pub use eve_db::durable_domain_types::PersistedAssistLogEntry as AssistLogEntry;
 
 pub use eve_db::{DetailedKillmail, KillmailAttackerEntry, KillmailItemEntry};
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct ContainerLifetimeEntry {
-    pub item_id: i64,
-    pub solar_system_id: u32,
-    pub type_id: u32,
-    pub owner_id: i64,
-    pub created_unix: u64,
-    pub lifetime_secs: u64,
-    pub is_abandoned: bool,
-}
+pub use eve_db::durable_domain_types::PersistedContainerLifetimeEntry as ContainerLifetimeEntry;
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SelfDestructCountdown {
@@ -443,14 +434,12 @@ pub struct CombatRuntimeState {
     pub synced_ext_hash: u64,
     #[doc(hidden)]
     pub synced_baseline: Option<std::sync::Arc<eve_db::PersistedCombatCrimewatchState>>,
-    pub container_lifetimes: HashMap<i64, ContainerLifetimeEntry>,
     pub self_destruct_countdowns: HashMap<i64, SelfDestructCountdown>,
     pub self_destruct_generations: HashMap<i64, u64>,
     pub sentry_gun_aggression: HashMap<(u32, i64), SentryAggressionState>,
     pub npc_entities: HashMap<i64, ExtendedNpcEntity>,
     pub encounter_waves: HashMap<u32, EncounterWaveDirector>,
     pub behavior_debugging_active: std::collections::HashSet<i64>,
-    pub authorized_shipping_storage: std::collections::HashSet<(i64, i64)>,
     pub destroyed_npc_cache: HashMap<i64, ExtendedNpcEntity>,
     pub npc_scrambled_ships: HashMap<u32, std::collections::HashSet<i64>>,
     pub self_destruct_sim_remaining_secs: HashMap<i64, f64>,
@@ -475,6 +464,8 @@ struct PersistedCombatExtendedPayload {
     #[allow(dead_code)]
     #[serde(default, skip_serializing)]
     aggression_assist_log: HashMap<i64, Vec<AssistLogEntry>>,
+    #[allow(dead_code)]
+    #[serde(default, skip_serializing)]
     container_lifetimes: HashMap<i64, ContainerLifetimeEntry>,
     self_destruct_countdowns: HashMap<i64, SelfDestructCountdown>,
     #[serde(default)]
@@ -483,6 +474,8 @@ struct PersistedCombatExtendedPayload {
     npc_entities: HashMap<i64, ExtendedNpcEntity>,
     encounter_waves: HashMap<u32, EncounterWaveDirector>,
     behavior_debugging_active: std::collections::HashSet<i64>,
+    #[allow(dead_code)]
+    #[serde(default, skip_serializing)]
     authorized_shipping_storage: Vec<(i64, i64)>,
     #[allow(dead_code)]
     #[serde(default, skip_serializing)]
@@ -651,29 +644,24 @@ impl CombatRuntimeState {
         self.sync_core_from_persisted(p);
 
         if p.extended_runtime_json.is_empty() {
-            self.container_lifetimes.clear();
             self.self_destruct_countdowns.clear();
             self.self_destruct_generations.clear();
             self.sentry_gun_aggression.clear();
             self.npc_entities.clear();
             self.encounter_waves.clear();
             self.behavior_debugging_active.clear();
-            self.authorized_shipping_storage.clear();
             self.destroyed_npc_cache.clear();
             self.npc_scrambled_ships.clear();
             self.self_destruct_sim_remaining_secs.clear();
         } else if let Ok(ext) =
             serde_json::from_str::<PersistedCombatExtendedPayload>(&p.extended_runtime_json)
         {
-            self.container_lifetimes = ext.container_lifetimes;
             self.self_destruct_countdowns = ext.self_destruct_countdowns;
             self.self_destruct_generations = ext.self_destruct_generations;
             self.sentry_gun_aggression = ext.sentry_gun_aggression.into_iter().collect();
             self.npc_entities = ext.npc_entities;
             self.encounter_waves = ext.encounter_waves;
             self.behavior_debugging_active = ext.behavior_debugging_active;
-            self.authorized_shipping_storage =
-                ext.authorized_shipping_storage.into_iter().collect();
             self.destroyed_npc_cache = ext.destroyed_npc_cache;
             self.npc_scrambled_ships = ext.npc_scrambled_ships;
             self.self_destruct_sim_remaining_secs = ext.self_destruct_sim_remaining_secs;
@@ -681,15 +669,13 @@ impl CombatRuntimeState {
     }
 
     fn has_extended_runtime_state(&self) -> bool {
-        !self.container_lifetimes.is_empty()
-            || !self.self_destruct_countdowns.is_empty()
+        !self.self_destruct_countdowns.is_empty()
             || !self.self_destruct_generations.is_empty()
             || !self.self_destruct_sim_remaining_secs.is_empty()
             || !self.sentry_gun_aggression.is_empty()
             || !self.npc_entities.is_empty()
             || !self.encounter_waves.is_empty()
             || !self.behavior_debugging_active.is_empty()
-            || !self.authorized_shipping_storage.is_empty()
             || !self.destroyed_npc_cache.is_empty()
             || !self.npc_scrambled_ships.is_empty()
     }
@@ -712,7 +698,6 @@ impl CombatRuntimeState {
                 entropic_spools: legacy_spools,
                 in_flight_missiles: legacy_missiles,
                 active_breacher_dots: legacy_breachers,
-                container_lifetimes: self.container_lifetimes.clone(),
                 self_destruct_countdowns: self.self_destruct_countdowns.clone(),
                 self_destruct_generations: self.self_destruct_generations.clone(),
                 sentry_gun_aggression: self
@@ -723,18 +708,12 @@ impl CombatRuntimeState {
                 npc_entities: self.npc_entities.clone(),
                 encounter_waves: self.encounter_waves.clone(),
                 behavior_debugging_active: self.behavior_debugging_active.clone(),
-                authorized_shipping_storage: self
-                    .authorized_shipping_storage
-                    .iter()
-                    .copied()
-                    .collect(),
                 destroyed_npc_cache: self.destroyed_npc_cache.clone(),
                 npc_scrambled_ships: self.npc_scrambled_ships.clone(),
                 self_destruct_sim_remaining_secs: self.self_destruct_sim_remaining_secs.clone(),
                 ..Default::default()
             };
             payload.sentry_gun_aggression.sort_by_key(|(k, _)| *k);
-            payload.authorized_shipping_storage.sort_unstable();
             serde_json::to_string(&payload).unwrap_or_default()
         } else {
             String::new()
@@ -839,20 +818,6 @@ where
     out
 }
 
-fn merge_pair_set_vec_3way<T>(base: &[T], db: &[T], ram: &[T]) -> Vec<T>
-where
-    T: Eq + Ord + std::hash::Hash + Clone,
-{
-    let base_set: std::collections::HashSet<T> = base.iter().cloned().collect();
-    let db_set: std::collections::HashSet<T> = db.iter().cloned().collect();
-    let ram_set: std::collections::HashSet<T> = ram.iter().cloned().collect();
-    let mut out: Vec<T> = merge_set_3way(&base_set, &db_set, &ram_set)
-        .into_iter()
-        .collect();
-    out.sort_unstable();
-    out
-}
-
 fn merge_monotonic_u64_map_3way(
     base: &HashMap<i64, u64>,
     db: &HashMap<i64, u64>,
@@ -943,14 +908,12 @@ fn merge_extended_payload_3way(
         entropic_spools,
         in_flight_missiles,
         active_breacher_dots,
-        container_lifetimes: merge_map_3way(&base.container_lifetimes, &db.container_lifetimes, &ram.container_lifetimes),
         self_destruct_countdowns,
         self_destruct_generations,
         sentry_gun_aggression: merge_pair_vec_3way(&base.sentry_gun_aggression, &db.sentry_gun_aggression, &ram.sentry_gun_aggression),
         npc_entities: merge_map_3way(&base.npc_entities, &db.npc_entities, &ram.npc_entities),
         encounter_waves: merge_map_3way(&base.encounter_waves, &db.encounter_waves, &ram.encounter_waves),
         behavior_debugging_active: merge_set_3way(&base.behavior_debugging_active, &db.behavior_debugging_active, &ram.behavior_debugging_active),
-        authorized_shipping_storage: merge_pair_set_vec_3way(&base.authorized_shipping_storage, &db.authorized_shipping_storage, &ram.authorized_shipping_storage),
         destroyed_npc_cache: merge_map_3way(&base.destroyed_npc_cache, &db.destroyed_npc_cache, &ram.destroyed_npc_cache),
         npc_scrambled_ships: merge_map_3way(&base.npc_scrambled_ships, &db.npc_scrambled_ships, &ram.npc_scrambled_ships),
         self_destruct_sim_remaining_secs,
@@ -1019,6 +982,8 @@ fn merge_persisted_3way(
         clone_soldier_cooldown_until: db.clone_soldier_cooldown_until.clone(),
         bounty_credited_balls: db.bounty_credited_balls.clone(),
         ci_sentry_deployed_systems: db.ci_sentry_deployed_systems.clone(),
+        container_lifetimes: db.container_lifetimes.clone(),
+        authorized_shipping_storage: db.authorized_shipping_storage.clone(),
         recently_destroyed_item_ids: db.recently_destroyed_item_ids.clone(),
         extended_runtime_json,
     }

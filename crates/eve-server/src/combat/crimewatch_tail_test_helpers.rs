@@ -8,9 +8,7 @@
 #![forbid(unsafe_code)]
 
 use crate::router::ServerContext;
-use crate::services::combat_crimewatch::{
-    with_combat_runtime, with_mut_combat_runtime, SecStatusTransaction,
-};
+use crate::services::combat_crimewatch::SecStatusTransaction;
 
 /// Replaces the persisted security status transaction list for `char_id` (clears entry when `txs` is empty).
 pub fn set_sec_status_txs(ctx: &ServerContext, char_id: i64, txs: Vec<SecStatusTransaction>) {
@@ -70,16 +68,20 @@ pub fn disapproval_flag_until(ctx: &ServerContext, char_id: i64) -> Option<u64> 
 
 /// Authorizes `char_id` to access shipping/audit-log storage container `container_id`.
 pub fn authorize_shipping_storage(ctx: &ServerContext, container_id: i64, char_id: i64) {
-    with_mut_combat_runtime(ctx, |rt| {
-        rt.authorized_shipping_storage
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .as_inner_mut()
+            .authorized_shipping_storage
             .insert((container_id, char_id));
     });
 }
 
 /// Revokes `char_id`'s authorization for shipping/audit-log storage container `container_id`.
 pub fn revoke_shipping_storage(ctx: &ServerContext, container_id: i64, char_id: i64) -> bool {
-    with_mut_combat_runtime(ctx, |rt| {
-        rt.authorized_shipping_storage
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .as_inner_mut()
+            .authorized_shipping_storage
             .remove(&(container_id, char_id))
     })
 }
@@ -90,8 +92,9 @@ pub fn is_shipping_storage_authorized(
     container_id: i64,
     char_id: i64,
 ) -> bool {
-    with_combat_runtime(ctx, |rt| {
-        rt.authorized_shipping_storage
+    ctx.db.with_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .authorized_shipping_storage
             .contains(&(container_id, char_id))
     })
 }

@@ -196,33 +196,33 @@ pub fn handle(
             let hangar_loc_id = docked.filter(|_| at_location).unwrap_or(location_id);
             let is_storage_auth = if docked.is_none() && session.solar_system_id.is_some() {
                 let sys_id = session.solar_system_id.unwrap();
-                let authorized = crate::services::combat_crimewatch::with_combat_runtime(ctx, |rt| {
-                    rt.authorized_shipping_storage.contains(&(item_id, char_id))
-                });
-                if authorized {
-                    let (has_inv, live_ok) = ctx.db.with_snapshot(|snap| {
-                        let it = snap.items.get(&item_id);
-                        let has_cap = it.and_then(|it| ctx.sde.types.get(&it.type_id)).map(|t| t.capacity > 0.0).unwrap_or(false);
-                        let owner = it.map(|i| i.owner_id).unwrap_or(0);
-                        let auth = session.has_gm_role()
-                            || owner == char_id
-                            || owner == 0
-                            || snap.fleets.values().any(|f| f.members.contains(&char_id) && f.members.contains(&owner));
-                        (has_cap, auth)
-                    });
-                    if has_inv && live_ok {
-                        let ship_id = session.ship_id.unwrap_or(0);
-                        ctx.systems
-                            .get_handle(sys_id)
-                            .and_then(|sys_handle| {
-                                let ship_pos = sys_handle.get_ball_position_sync(ship_id)?;
-                                let unit_pos = sys_handle.get_ball_position_sync(item_id)?;
-                                Some(ship_pos.distance(unit_pos) <= 5_000.0)
-                            })
-                            .unwrap_or(false)
-                    } else {
-                        false
+                let (authorized, has_inv, live_ok) = ctx.db.with_snapshot(|snap| {
+                    let authorized = snap
+                        .combat_crimewatch_state
+                        .authorized_shipping_storage
+                        .contains(&(item_id, char_id));
+                    if !authorized {
+                        return (false, false, false);
                     }
+                    let it = snap.items.get(&item_id);
+                    let has_cap = it.and_then(|it| ctx.sde.types.get(&it.type_id)).map(|t| t.capacity > 0.0).unwrap_or(false);
+                    let owner = it.map(|i| i.owner_id).unwrap_or(0);
+                    let auth = session.has_gm_role()
+                        || owner == char_id
+                        || owner == 0
+                        || snap.fleets.values().any(|f| f.members.contains(&char_id) && f.members.contains(&owner));
+                    (true, has_cap, auth)
+                });
+                if authorized && has_inv && live_ok {
+                    let ship_id = session.ship_id.unwrap_or(0);
+                    ctx.systems
+                        .get_handle(sys_id)
+                        .and_then(|sys_handle| {
+                            let ship_pos = sys_handle.get_ball_position_sync(ship_id)?;
+                            let unit_pos = sys_handle.get_ball_position_sync(item_id)?;
+                            Some(ship_pos.distance(unit_pos) <= 5_000.0)
+                        })
+                        .unwrap_or(false)
                 } else {
                     false
                 }
@@ -1613,10 +1613,10 @@ pub(crate) fn recheck_invbroker_add_auth_in_snap(
                     0
                 };
                 let is_auth_space_storage = (30_000_000..=39_999_999).contains(&src_cont.location_id)
-                    && crate::services::combat_crimewatch::with_combat_runtime(ctx, |rt| {
-                        rt.authorized_shipping_storage
-                            .contains(&(src_cont.item_id, char_id))
-                    });
+                    && snap
+                        .combat_crimewatch_state
+                        .authorized_shipping_storage
+                        .contains(&(src_cont.item_id, char_id));
                 if cont_corp > 0 && cont_corp != live_corp_id {
                     if src_cont.type_id != 23 && !is_auth_space_storage && !session.has_gm_role() {
                         return Err(BridgeRpcError {

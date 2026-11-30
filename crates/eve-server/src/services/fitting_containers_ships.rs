@@ -486,10 +486,10 @@ pub(crate) fn validate_src_container_access_in_snap(
         0
     };
     let is_auth_space_storage = (30_000_000..=39_999_999).contains(&src_cont.location_id)
-        && crate::services::combat_crimewatch::with_combat_runtime(ctx, |rt| {
-            rt.authorized_shipping_storage
-                .contains(&(src_cont.item_id, char_id))
-        });
+        && snap
+            .combat_crimewatch_state
+            .authorized_shipping_storage
+            .contains(&(src_cont.item_id, char_id));
     if cont_corp > 0 && cont_corp != char_corp {
         if src_cont.type_id != 23 && !is_auth_space_storage {
             let msg = format!(

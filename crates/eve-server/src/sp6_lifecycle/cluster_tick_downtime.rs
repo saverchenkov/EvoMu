@@ -48,6 +48,10 @@ pub fn cleanup_npc_wrecks_and_reset_missions_on_downtime(ctx: &ServerContext) ->
                         st.space_object_meta.remove(&wid);
                         st.ship_combat_hp.remove(&wid);
                     }
+                    snap.combat_crimewatch_state
+                        .as_inner_mut()
+                        .container_lifetimes
+                        .remove(&wid);
                     snap.items.retain(|_, child| child.location_id != wid);
                     removed_wreck_balls.push((sys_id, wid));
                 }
@@ -65,7 +69,6 @@ pub fn cleanup_npc_wrecks_and_reset_missions_on_downtime(ctx: &ServerContext) ->
     if !removed_wreck_balls.is_empty() || !removed_mission_npcs.is_empty() {
         with_mut_combat_runtime(ctx, |rt| {
             for &(_, wid) in &removed_wreck_balls {
-                rt.container_lifetimes.remove(&wid);
                 rt.npc_entities.remove(&wid);
             }
             for &(_, bid) in &removed_mission_npcs {
