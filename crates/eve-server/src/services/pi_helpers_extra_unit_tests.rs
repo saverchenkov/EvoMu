@@ -139,21 +139,21 @@ fn link_path_bfs_multi_hop_and_bandwidth_level_formula() {
             ..Default::default()
         },
     ];
-    assert_eq!(has_pi_link_path(&links, &[1], 10.0).unwrap_err().code, "InvalidTransferSource");
-    assert_eq!(has_pi_link_path(&links, &[1, 2, 1], 10.0).unwrap_err().code, "InvalidTransferSource");
-    // Explicit 3-hop path where 2->4 does not exist -> NoLinkBetweenPins
-    assert_eq!(has_pi_link_path(&links, &[1, 2, 4], 10.0).unwrap_err().code, "NoLinkBetweenPins");
+    assert_eq!(has_pi_link_path(&links, &[1], 10.0).unwrap_err().code, "CreateRouteTooShort");
+    assert_eq!(has_pi_link_path(&links, &[1, 2, 1], 10.0).unwrap_err().code, "CannotLinkPinsToThemselves");
+    // Explicit 3-hop path where 2->4 does not exist -> RouteFailedValidationLinkDoesNotExist
+    assert_eq!(has_pi_link_path(&links, &[1, 2, 4], 10.0).unwrap_err().code, "RouteFailedValidationLinkDoesNotExist");
     // 2-elem [1, 3] triggers BFS 1 -> 2 -> 3 and checks min bandwidth (1250.0 on hop 1->2)
     assert!(has_pi_link_path(&links, &[1, 3], 1_250.0).is_ok());
     assert_eq!(
         has_pi_link_path(&links, &[1, 3], 1_251.0).unwrap_err().code,
-        "InsufficientLinkBandwidth"
+        "RouteFailedValidationNoBandwidthAvailable"
     );
     // Direct hop 2->3 has level 2 -> 5000.0 m3 bandwidth
     assert!(has_pi_link_path(&links, &[2, 3], 5_000.0).is_ok());
     assert_eq!(
         has_pi_link_path(&links, &[2, 3], 5_001.0).unwrap_err().code,
-        "InsufficientLinkBandwidth"
+        "RouteFailedValidationNoBandwidthAvailable"
     );
 }
 
@@ -416,7 +416,7 @@ fn orbital_customs_interbus_corp_alliance_and_standing_tax_brackets() {
             resolve_character_orbital_access_and_tax(snap, char_id, planet_id)
                 .unwrap_err()
                 .code,
-            "CustomsOfficeAccessDenied"
+            "PortStandingCheckFail"
         );
         cfg.allow_alliance = true;
         save_orbital_settings(snap, planet_id, &cfg);
@@ -448,7 +448,7 @@ fn upgrade_cc_errors_import_consumption_and_transfer_keyval_kwargs_branches() {
     ctx.db.with_mut_snapshot(|snap| {
         assert_eq!(
             upgrade_command_center_logic(snap, char_id, planet_id, 1).unwrap_err().code,
-            "ColonyNotFound"
+            "NotFound"
         );
         snap.planetary_colonies.insert(
             (char_id, planet_id),
@@ -464,11 +464,11 @@ fn upgrade_cc_errors_import_consumption_and_transfer_keyval_kwargs_branches() {
         );
         assert_eq!(
             upgrade_command_center_logic(snap, char_id, planet_id, 1).unwrap_err().code,
-            "InvalidCommandCenterLevel"
+            "InvalidArgument"
         );
         assert_eq!(
             upgrade_command_center_logic(snap, char_id, planet_id, 3).unwrap_err().code,
-            "MissingSkillForCommandCenterUpgrade"
+            "CantUpgradeCommandCenterSkillRequired"
         );
         snap.skills.entry(char_id).or_default().insert(
             2505,
@@ -482,7 +482,7 @@ fn upgrade_cc_errors_import_consumption_and_transfer_keyval_kwargs_branches() {
         snap.characters.get_mut(&char_id).unwrap().balance = IskCents(100);
         assert_eq!(
             upgrade_command_center_logic(snap, char_id, planet_id, 2).unwrap_err().code,
-            "InsufficientFunds"
+            "CannotBuildNotEnoughCash"
         );
         snap.characters.get_mut(&char_id).unwrap().balance = old_bal;
 
@@ -509,7 +509,7 @@ fn upgrade_cc_errors_import_consumption_and_transfer_keyval_kwargs_branches() {
             consume_pi_import_commodities(snap, char_id, planet_id, 3645, 10, Some(999), None, None)
                 .unwrap_err()
                 .code,
-            "InsufficientCommodityQuantity"
+            "NeedMoreItems"
         );
         assert!(consume_pi_import_commodities(snap, char_id, planet_id, 3645, 5, Some(999), None, None).is_ok());
         assert!(!snap.items.contains_key(&666_001));
@@ -580,7 +580,7 @@ fn upgrade_cc_errors_import_consumption_and_transfer_keyval_kwargs_branches() {
             user_transfer_commodities_logic(&ctx, snap, char_id, planet_id, &[PyRep::Integer(planet_id)], &kw)
                 .unwrap_err()
                 .code,
-            "InsufficientCommodityStorage"
+            "RouteFailedValidationExpeditedSourceLacksCommodityQty"
         );
     });
 }

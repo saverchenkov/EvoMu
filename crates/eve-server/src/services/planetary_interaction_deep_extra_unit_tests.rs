@@ -372,7 +372,7 @@ fn customs_office_tier_base_costs_interbus_floor_and_standings_tax_brackets() {
             resolve_character_orbital_access_and_tax(snap, outsider_pilot, planet_id)
                 .unwrap_err()
                 .code,
-            "CustomsOfficeAccessDenied"
+            "PortStandingCheckFail"
         );
     });
 }
@@ -554,7 +554,11 @@ async fn user_launch_commodities_import_05x_export_10x_and_command_center_15x_ta
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(cc_err.code, "CommandCenterLaunchCapacityExceeded");
+    assert_eq!(cc_err.code, "CannotExportNotEnoughSpace");
+    assert_eq!(
+        cc_err.to_client_error("planetMgr", "UserLaunchCommodities"),
+        eve_proto::ClientError::user(eve_proto::UserErrorKey::CannotExportNotEnoughSpace)
+    );
 
     // Verify total tax (3,600 + 7,200 + 10,800 = 21,600 ISK) deducted from pilot,
     // while POCO owner corp only receives the Import + CustomsOffice POCO share (3,600 + 7,200 = 10,800 ISK;

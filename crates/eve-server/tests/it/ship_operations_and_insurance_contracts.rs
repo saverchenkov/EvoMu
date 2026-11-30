@@ -931,7 +931,7 @@ async fn test_r2_track4_corp_hangars_structures_and_market() {
     let bp_err = ctx.dispatch_rpc(&mut sess, "blueprintManager", None, "GetBlueprintDataByOwner", &[PyRep::Integer(foreign_char_id)], &kw, None).await.unwrap_err();
     assert_eq!(bp_err.code, "OwnerAccessDenied");
     let job_err = ctx.dispatch_rpc(&mut sess, "industryManager", None, "GetJobsByOwner", &[PyRep::Integer(foreign_char_id)], &kw, None).await.unwrap_err();
-    assert_eq!(job_err.code, "OwnerAccessDenied");
+    assert_eq!(job_err.code, "IndustryJobAccessDenied");
 
     // 3. Issue #82: LootAll rejects foreign Mobile Depot (group 1246, type 33474)
     let ship_id = sess.ship_id.unwrap_or(100_000_001);

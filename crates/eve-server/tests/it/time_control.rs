@@ -249,7 +249,7 @@ async fn test_t7_injectable_server_clock_time_acceleration_and_pause_on_tick() {
         )
         .await
         .expect_err("UserUpdateNetwork with client override must fail");
-    assert_eq!(create_override_err.code, "ClientSchematicOverrideForbidden");
+    assert_eq!(create_override_err.code, "InvalidArgument");
 
     let ship_id = session.ship_id.unwrap_or(100_000_001);
     let prev_st = session.station_id;
@@ -314,7 +314,7 @@ async fn test_t7_injectable_server_clock_time_acceleration_and_pause_on_tick() {
         )
         .await
         .expect_err("Flush with client schematic override must fail");
-    assert_eq!(flush_override_err.code, "ClientSchematicOverrideForbidden");
+    assert_eq!(flush_override_err.code, "InvalidArgument");
 
     let flush1 = ctx
         .dispatch_rpc(
@@ -369,7 +369,7 @@ async fn test_t7_injectable_server_clock_time_acceleration_and_pause_on_tick() {
         )
         .await
         .expect_err("Flush before SDE pinCycleTime must fail");
-    assert_eq!(flush_early.code, "ExtractorCycleNotReady");
+    assert_eq!(flush_early.code, "CannotInstallExtractorNotReady");
 
     // Advance 600s via 1 accelerated clock tick (600x * 1s = 600s >= 300s pinCycleTime)
     let flush_step_secs = ctx.step_clock_tick(1);
@@ -446,7 +446,7 @@ async fn test_t7_injectable_server_clock_time_acceleration_and_pause_on_tick() {
         )
         .await
         .expect_err("Selecting a P0 resource not on Barren planet must fail");
-    assert_eq!(wrong_biome_err.code, "ClientSchematicOverrideForbidden");
+    assert_eq!(wrong_biome_err.code, "InvalidArgument");
 
     // -------------------------------------------------------------------------
     // 4. SDE Asteroid Belt daily downtime respawn (24h = 86,400s) under virtual time

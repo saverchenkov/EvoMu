@@ -10,17 +10,19 @@
 
 use crate::formulas::compute_pi_link_cost;
 use crate::router::ServerContext;
-use crate::services::industry_pi::{ATTR_PLANET_RESTRICTION, resolve_sde_planet_p0_extraction};
+use crate::services::industry_pi::{ATTR_PLANET_RESTRICTION, resolve_sde_planet_p0_extraction_fault};
 use eve_db::{InventoryFlag, InventoryItemRecord, IskCents, PlanetaryColonyRecord};
 use eve_machonet::SessionState;
-use eve_proto::{BridgeRpcError, PyRep};
+use eve_proto::{
+    BridgeRpcError, ClientError, InternalFaultKind, PyRep, RpcFault, UserErrorArg, UserErrorKey,
+};
 use eve_sde::TypeId;
 use std::collections::HashMap;
 
 pub use crate::services::industry_pi::pi_helpers::*;
 
 /// Ensures PI spherical coordinates are finite radians (`[-pi/2, pi/2]` lat, `[-pi, pi]` lon).
-fn validate_pi_radians(lat: f64, lon: f64) -> Result<(), BridgeRpcError> {
+fn validate_pi_radians(lat: f64, lon: f64) -> Result<(), RpcFault> {
     let half_pi = std::f64::consts::FRAC_PI_2 + 1e-6;
     let full_pi = std::f64::consts::PI + 1e-6;
     if !lat.is_finite()
@@ -28,11 +30,10 @@ fn validate_pi_radians(lat: f64, lon: f64) -> Result<(), BridgeRpcError> {
         || !(-half_pi..=half_pi).contains(&lat)
         || !(-full_pi..=full_pi).contains(&lon)
     {
-        return Err(BridgeRpcError {
-            code: "InvalidPinCoordinates".into(),
-            message: "Pin coordinates must be finite radians".into(),
-            client_error: None,
-        });
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            "Pin coordinates must be finite radians",
+        ));
     }
     Ok(())
 }
@@ -42,16 +43,15 @@ fn validate_extractor_head_coords(
     pin: &PiPinState,
     hlat: f64,
     hlon: f64,
-) -> Result<(), BridgeRpcError> {
+) -> Result<(), RpcFault> {
     validate_pi_radians(hlat, hlon)?;
     // Reject non-finite distances as well so `NaN > 0.50 == false` cannot persist JSON `null` (#1387).
     let dist = (hlat - pin.latitude).hypot(hlon - pin.longitude);
     if !dist.is_finite() || dist > 0.50 {
-        return Err(BridgeRpcError {
-            code: "ExtractorHeadOutOfRange".into(),
-            message: "Extractor head exceeds maximum extraction radius from ECU".into(),
-            client_error: None,
-        });
+        return Err(RpcFault::client(ClientError::user_with_args(
+            UserErrorKey::CannotPlaceHeadTooFarAway,
+            [("maxDist", UserErrorArg::Str("0.5000".to_owned()))],
+        )));
     }
     Ok(())
 }
@@ -95,33 +95,44 @@ pub fn handle_pi_colonies(
     service: &str,
     method: &str,
     args: &[PyRep],
-    _kwargs: &HashMap<String, PyRep>,
+    kwargs: &HashMap<String, PyRep>,
     bound_entry: Option<&crate::router::BoundObjectEntry>,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
+    handle_pi_colonies_fault(ctx, session, service, method, args, kwargs, bound_entry)
+        .map(|res| res.map_err(RpcFault::into_bridge_rpc_error))
+}
+
+pub(crate) fn handle_pi_colonies_fault(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    service: &str,
+    method: &str,
+    args: &[PyRep],
+    _kwargs: &HashMap<String, PyRep>,
+    bound_entry: Option<&crate::router::BoundObjectEntry>,
+) -> Option<Result<PyRep, RpcFault>> {
     let bound_planet = bound_entry.and_then(|b| (b.service == "planetMgr").then_some(b.object_id));
 
     match (service, method) {
         ("planetMgr", "GetColony") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
             let planet_id_opt = bound_planet.or_else(|| args.first().and_then(|a| a.as_i64()));
             let Some(planet_id) = planet_id_opt else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: "GetColony requires an explicit integer planetID or bound planetMgr moniker".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "GetColony requires an explicit integer planetID or bound planetMgr moniker",
+                )));
             };
             let now_unix = ctx.now_unix();
-            let res = ctx.db.try_with_mut_snapshot(|snap| {
+            let res = try_pi_mut_snapshot(&ctx.db, |snap| {
                 let Some(mut col) = snap.planetary_colonies.get(&(char_id, planet_id)).cloned() else {
-                    return Err(BridgeRpcError {
-                        code: "ColonyNotFound".into(),
-                        message: format!("No planetary colony found on planet {planet_id}"),
-                        client_error: None,
-                    });
+                    return Err(RpcFault::internal(
+                        InternalFaultKind::NotFound,
+                        format!("No planetary colony found on planet {planet_id}"),
+                    ));
                 };
                 let mut net = load_pi_network(snap, char_id, planet_id, col.command_center_level);
                 let baseline = crate::services::industry_pi::pi_helpers::colony_sim_baseline(&col, &net);
@@ -183,7 +194,7 @@ pub fn handle_pi_colonies(
         }
 
         ("planetMgr", "GetFullNetworkForOwner") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -227,17 +238,16 @@ pub fn handle_pi_colonies(
         }
 
         ("planetMgr", "GetCommandPinsForPlanet") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
             let planet_id_opt = bound_planet.or_else(|| args.first().and_then(|a| a.as_i64()));
             let Some(planet_id) = planet_id_opt else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: "GetCommandPinsForPlanet requires an explicit integer planetID or bound planetMgr moniker".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "GetCommandPinsForPlanet requires an explicit integer planetID or bound planetMgr moniker",
+                )));
             };
             let res = ctx.db.with_snapshot(|snap| {
                 let Some(col) = snap.planetary_colonies.get(&(char_id, planet_id)) else {
@@ -266,17 +276,16 @@ pub fn handle_pi_colonies(
         }
 
         ("planetMgr", "GetExtractorsForPlanet") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
             let planet_id_opt = bound_planet.or_else(|| args.first().and_then(|a| a.as_i64()));
             let Some(planet_id) = planet_id_opt else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: "GetExtractorsForPlanet requires an explicit integer planetID or bound planetMgr moniker".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "GetExtractorsForPlanet requires an explicit integer planetID or bound planetMgr moniker",
+                )));
             };
             let res = ctx.db.with_snapshot(|snap| {
                 let Some(col) = snap.planetary_colonies.get(&(char_id, planet_id)) else {
@@ -310,17 +319,16 @@ pub fn handle_pi_colonies(
         }
 
         ("planetMgr", "GetCommandCenterLevel") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
             let planet_id_opt = bound_planet.or_else(|| args.first().and_then(|a| a.as_i64()));
             let Some(planet_id) = planet_id_opt else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: "GetCommandCenterLevel requires planetID or bound planetMgr moniker".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "GetCommandCenterLevel requires planetID or bound planetMgr moniker",
+                )));
             };
             let lvl = ctx.db.with_snapshot(|snap| {
                 snap.planetary_colonies
@@ -332,7 +340,7 @@ pub fn handle_pi_colonies(
         }
 
         ("planetMgr", "GetPin") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -341,27 +349,23 @@ pub fn handle_pi_colonies(
                 None => (args.first().and_then(|a| a.as_i64()), args.get(1).and_then(|a| a.as_i64()).unwrap_or(0)),
             };
             let Some(planet_id) = planet_id_opt else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: "GetPin requires planetID or bound planetMgr moniker".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "GetPin requires planetID or bound planetMgr moniker",
+                )));
             };
             let res = ctx.db.with_snapshot(|snap| {
                 let Some(col) = snap.planetary_colonies.get(&(char_id, planet_id)) else {
-                    return Err(BridgeRpcError {
-                        code: "ColonyNotFound".into(),
-                        message: format!("No colony on planet {planet_id}"),
-                        client_error: None,
-                    });
+                    return Err(RpcFault::internal(
+                        InternalFaultKind::NotFound,
+                        format!("No colony on planet {planet_id}"),
+                    ));
                 };
                 let net = load_pi_network(snap, char_id, planet_id, col.command_center_level);
                 let Some(pin) = net.pins.iter().find(|p| p.pin_id == pin_id) else {
-                    return Err(BridgeRpcError {
-                        code: "PinNotFound".into(),
-                        message: format!("Pin {pin_id} not found on planet {planet_id}"),
-                        client_error: None,
-                    });
+                    return Err(RpcFault::client(ClientError::user(
+                        UserErrorKey::PinDoesNotExist,
+                    )));
                 };
                 let schem_id = pin.schematic_id.unwrap_or(0);
                 let cycle_secs = if pin.extractor_cycle_seconds > 0 {
@@ -388,25 +392,23 @@ pub fn handle_pi_colonies(
         }
 
         ("planetMgr", "UserAbandonPlanet") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
             let planet_id_opt = bound_planet.or_else(|| args.first().and_then(|a| a.as_i64()));
             let Some(planet_id) = planet_id_opt else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: "UserAbandonPlanet requires planetID or bound planetMgr moniker".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "UserAbandonPlanet requires planetID or bound planetMgr moniker",
+                )));
             };
-            let res = ctx.db.try_with_mut_snapshot(|snap| {
+            let res = try_pi_mut_snapshot(&ctx.db, |snap| {
                 if snap.planetary_colonies.remove(&(char_id, planet_id)).is_none() {
-                    return Err(BridgeRpcError {
-                        code: "ColonyNotFound".into(),
-                        message: format!("No colony on planet {planet_id} to abandon"),
-                        client_error: None,
-                    });
+                    return Err(RpcFault::internal(
+                        InternalFaultKind::NotFound,
+                        format!("No colony on planet {planet_id} to abandon"),
+                    ));
                 }
                 snap.owner_notes.remove(&pi_network_note_id(char_id, planet_id));
                 snap.planetary_colony_layouts.remove(&(char_id, planet_id));
@@ -426,7 +428,7 @@ pub fn handle_pi_colonies(
         }
 
         ("planetMgr", "UserUpdateNetwork") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -434,11 +436,10 @@ pub fn handle_pi_colonies(
                 && args.get(1).is_some()
                 && !matches!(args.get(1), Some(PyRep::List(_) | PyRep::Tuple(_)))
             {
-                return Some(Err(BridgeRpcError {
-                    code: "ClientSchematicOverrideForbidden".into(),
-                    message: "UserUpdateNetwork only accepts (planetID, [commandStream])".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "UserUpdateNetwork only accepts (planetID, [commandStream])",
+                )));
             }
             let (planet_id_opt, cmd_list_opt) = match (args.first(), args.get(1)) {
                 (Some(PyRep::Integer(pid)), Some(PyRep::List(cmds) | PyRep::Tuple(cmds))) => {
@@ -451,25 +452,22 @@ pub fn handle_pi_colonies(
                 _ => (bound_planet, None),
             };
             let Some(planet_id) = planet_id_opt else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: "UserUpdateNetwork requires planetID and a commandStream list".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "UserUpdateNetwork requires planetID and a commandStream list",
+                )));
             };
             if !(40_000_000..50_000_000).contains(&planet_id) {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: format!("Planet ID {planet_id} is outside 40000000..50000000"),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    format!("Planet ID {planet_id} is outside 40000000..50000000"),
+                )));
             }
             let Some(sys_id) = session.solar_system_id else {
-                return Some(Err(BridgeRpcError {
-                    code: "NoSolarSystem".into(),
-                    message: "Session has no active solar system".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidState,
+                    "Session has no active solar system",
+                )));
             };
             let planet_in_current_sys = ctx
                 .sde
@@ -478,13 +476,17 @@ pub fn handle_pi_colonies(
                 .map(|s| s.planet_ids.contains(&planet_id))
                 .unwrap_or(false);
             if !planet_in_current_sys {
-                return Some(Err(BridgeRpcError {
-                    code: "PlanetNotInCurrentSystem".into(),
-                    message: format!("Planet {planet_id} is not in solar system {sys_id}"),
-                    client_error: None,
-                }));
+                let planet_name = ctx
+                    .sde
+                    .celestial(planet_id)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| format!("Planet {planet_id}"));
+                return Some(Err(RpcFault::client(ClientError::user_with_args(
+                    UserErrorKey::CannotDeployCommandCenterFromAfar,
+                    [("planetName", UserErrorArg::Str(planet_name))],
+                ))));
             }
-            let _ = match resolve_sde_planet_p0_extraction(ctx, sys_id, planet_id, None) {
+            let _ = match resolve_sde_planet_p0_extraction_fault(ctx, sys_id, planet_id, None) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -502,18 +504,17 @@ pub fn handle_pi_colonies(
                 })
                 .unwrap_or(0);
             let Some(commands) = cmd_list_opt.filter(|c| !c.is_empty()) else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidCommandStream".into(),
-                    message: "UserUpdateNetwork requires a non-empty commandStream".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "UserUpdateNetwork requires a non-empty commandStream",
+                )));
             };
 
             let active_ship_id = session.ship_id;
             let is_docked = session.station_id.is_some() || session.structure_id.is_some();
             let now_unix = ctx.now_unix();
 
-            let res = ctx.db.try_with_mut_snapshot(|snap| {
+            let res = try_pi_mut_snapshot(&ctx.db, |snap| {
                 let prev_colony = snap.planetary_colonies.get(&(char_id, planet_id)).cloned();
                 let prev_layout = snap.planetary_colony_layouts.get(&(char_id, planet_id)).cloned();
                 let net_nid = pi_network_note_id(char_id, planet_id);
@@ -525,7 +526,7 @@ pub fn handle_pi_colonies(
                 let mut consumed_cc_items: Vec<InventoryItemRecord> = Vec::new();
                 let prev_next_entity_id = snap.next_entity_id;
 
-                let mut apply_cmds = || -> Result<f64, BridgeRpcError> {
+                let mut apply_cmds = || -> Result<f64, RpcFault> {
                     let mut total_isk_spent = 0.0_f64;
                     let mut client_to_server_pin_id: HashMap<i64, i64> = HashMap::new();
 
@@ -549,11 +550,10 @@ pub fn handle_pi_colonies(
                                 }
                             }
                             _ => {
-                                return Err(BridgeRpcError {
-                                    code: "InvalidCommandStream".into(),
-                                    message: "Each command must be a tuple, list, or KeyVal".into(),
-                                    client_error: None,
-                                });
+                                return Err(RpcFault::internal(
+                                    InternalFaultKind::InvalidArgument,
+                                    "Each command must be a tuple, list, or KeyVal",
+                                ));
                             }
                         };
                         let cmd_id = els.first().and_then(|v| v.as_i64()).unwrap_or(0);
@@ -576,63 +576,51 @@ pub fn handle_pi_colonies(
                                     )
                                 };
                                 let Ok(pin_type_id) = TypeId::try_from(type_id_raw) else {
-                                    return Err(BridgeRpcError {
-                                        code: "InvalidPinType".into(),
-                                        message: format!("Invalid pin typeID {type_id_raw}"),
-                                        client_error: None,
-                                    });
+                                    return Err(RpcFault::client(ClientError::user(
+                                        UserErrorKey::InvalidPinType,
+                                    )));
                                 };
                                 validate_pi_radians(lat, lon)?;
 
                                 if is_command_center_type(ctx, pin_type_id) {
                                     if is_docked {
-                                        return Err(BridgeRpcError {
-                                            code: "CannotPlaceCommandCenterWhileDocked".into(),
-                                            message: "Cannot deploy a Command Center while docked".into(),
-                                            client_error: None,
-                                        });
+                                        return Err(RpcFault::client(ClientError::user(
+                                            UserErrorKey::CannotBuildCommandPinWithoutShip,
+                                        )));
                                     }
                                     let Some(ship_id) = active_ship_id else {
-                                        return Err(BridgeRpcError {
-                                            code: "CommandCenterItemRequired".into(),
-                                            message: "Deploying a Command Center requires an active ship".into(),
-                                            client_error: None,
-                                        });
+                                        return Err(RpcFault::client(ClientError::user(
+                                            UserErrorKey::CannotBuildCommandPinWithoutShip,
+                                        )));
                                     };
                                     if snap.planetary_colonies.contains_key(&(char_id, planet_id)) {
-                                        return Err(BridgeRpcError {
-                                            code: "ColonyAlreadyExists".into(),
-                                            message: format!("Colony already exists on planet {planet_id}"),
-                                            client_error: None,
-                                        });
+                                        return Err(RpcFault::client(ClientError::user(
+                                            UserErrorKey::CannotBuildMultipleCommandPins,
+                                        )));
                                     }
                                     let char_colony_count = snap.planetary_colonies.keys().filter(|(cid, _)| *cid == char_id).count();
                                     let ipc_level = snap.skills.get(&char_id).and_then(|m| m.get(&2495)).map(|s| s.level.clamp(0, 5)).unwrap_or(0);
                                     if char_colony_count >= 1 + (ipc_level as usize) {
-                                        return Err(BridgeRpcError {
-                                            code: "MaxColoniesReached".into(),
-                                            message: "Maximum planetary colonies reached".into(),
-                                            client_error: None,
-                                        });
+                                        return Err(RpcFault::client(ClientError::user_with_args(
+                                            UserErrorKey::CannotPlaceCommandCenterNotEnoughSkill,
+                                            [("maxPlanets", UserErrorArg::Int((1 + ipc_level) as i64))],
+                                        )));
                                     }
                                     if let Some(cc_sde_type) = ctx.sde.types.get(&pin_type_id) {
                                         if let Some(&req_pt) = cc_sde_type.default_attributes.get(&ATTR_PLANET_RESTRICTION) {
                                             let req_id = req_pt as u32;
                                             if req_id > 0 && planet_restriction_type_id > 0 && req_id != planet_restriction_type_id {
-                                                return Err(BridgeRpcError {
-                                                    code: "IncompatibleCommandCenterPlanetType".into(),
-                                                    message: format!("Command Center type {pin_type_id} requires planet type {req_id}"),
-                                                    client_error: None,
-                                                });
+                                                return Err(RpcFault::client(ClientError::user(
+                                                    UserErrorKey::CannotCreatePinWrongPlanetType,
+                                                )));
                                             }
                                         }
                                     }
                                     if pin_id_raw > 0 && client_to_server_pin_id.contains_key(&pin_id_raw) {
-                                        return Err(BridgeRpcError {
-                                            code: "DuplicatePinID".into(),
-                                            message: format!("Duplicate pin ID {pin_id_raw}"),
-                                            client_error: None,
-                                        });
+                                        return Err(RpcFault::internal(
+                                            InternalFaultKind::InvalidArgument,
+                                            format!("Duplicate pin ID {pin_id_raw}"),
+                                        ));
                                     }
                                     let matching_cc_item_id = snap
                                         .items
@@ -656,11 +644,9 @@ pub fn handle_pi_colonies(
                                         .map(|it| it.item_id)
                                         .min();
                                     let Some(cc_item_id) = matching_cc_item_id else {
-                                        return Err(BridgeRpcError {
-                                            code: "CommandCenterItemRequired".into(),
-                                            message: "Command Center item required in ship cargo".into(),
-                                            client_error: None,
-                                        });
+                                        return Err(RpcFault::client(ClientError::user(
+                                            UserErrorKey::CannotBuildCommandPin,
+                                        )));
                                     };
                                     if let Some(cc_item) = snap.items.get(&cc_item_id).cloned() {
                                         consumed_cc_items.push(cc_item.clone());
@@ -673,10 +659,11 @@ pub fn handle_pi_colonies(
                                                 eve_db::ItemClassPolicy::ExactAssembledItem,
                                             ),
                                         )
-                                        .map_err(|e| BridgeRpcError {
-                                            code: "CommandCenterItemLocked".into(),
-                                            message: e.to_string(),
-                                            client_error: None,
+                                        .map_err(|_| {
+                                            RpcFault::client(ClientError::user_with_args(
+                                                UserErrorKey::ItemLocked,
+                                                [("item", UserErrorArg::TypeId(i64::from(pin_type_id)))],
+                                            ))
                                         })?;
                                     }
                                     snap.next_entity_id += 1;
@@ -713,36 +700,36 @@ pub fn handle_pi_colonies(
                                     save_pi_network(snap, char_id, planet_id, &net);
                                 } else {
                                     let Some(col) = snap.planetary_colonies.get(&(char_id, planet_id)).cloned() else {
-                                        return Err(BridgeRpcError {
-                                            code: "ColonyNotFound".into(),
-                                            message: format!("No colony on planet {planet_id}"),
-                                            client_error: None,
-                                        });
+                                        return Err(RpcFault::client(ClientError::user(
+                                            UserErrorKey::CannotManagePlanetWithoutCommandCenter,
+                                        )));
                                     };
                                     let mut net = load_pi_network(snap, char_id, planet_id, col.command_center_level);
                                     if pin_id_raw > 0 && (client_to_server_pin_id.contains_key(&pin_id_raw) || net.pins.iter().any(|p| p.pin_id == pin_id_raw)) {
-                                        return Err(BridgeRpcError {
-                                            code: "DuplicatePinID".into(),
-                                            message: format!("Pin ID {pin_id_raw} already exists"),
-                                            client_error: None,
-                                        });
+                                        return Err(RpcFault::internal(
+                                            InternalFaultKind::InvalidArgument,
+                                            format!("Pin ID {pin_id_raw} already exists"),
+                                        ));
                                     }
                                     let (pin_cpu, pin_pg, pin_cost_isk) = resolve_pi_pin_stats(ctx, pin_type_id);
                                     if net.cpu_used + pin_cpu > net.cpu_max + 1e-6 || net.pg_used + pin_pg > net.pg_max + 1e-6 {
-                                        return Err(BridgeRpcError {
-                                            code: "InsufficientColonyCpuOrPowergrid".into(),
-                                            message: "Placing pin exceeds colony CPU or Powergrid".into(),
-                                            client_error: None,
-                                        });
+                                        let key = if net.cpu_used + pin_cpu > net.cpu_max + 1e-6 {
+                                            UserErrorKey::CannotAddToColonyCPUUsageExceeded
+                                        } else {
+                                            UserErrorKey::CannotAddToColonyPowerUsageExceeded
+                                        };
+                                        return Err(RpcFault::client(ClientError::user_with_args(
+                                            key,
+                                            [("typeName", UserErrorArg::TypeId(i64::from(pin_type_id)))],
+                                        )));
                                     }
                                     let cost_cents = IskCents::from_f64_isk(pin_cost_isk);
                                     if let Some(ch) = snap.characters.get_mut(&char_id) {
                                         if ch.balance < cost_cents {
-                                            return Err(BridgeRpcError {
-                                                code: "InsufficientFunds".into(),
-                                                message: "Insufficient ISK to construct planetary pin".into(),
-                                                client_error: None,
-                                            });
+                                            return Err(RpcFault::client(ClientError::user_with_args(
+                                                UserErrorKey::CannotBuildNotEnoughCash,
+                                                [("cost", UserErrorArg::IskCents(cost_cents))],
+                                            )));
                                         }
                                         ch.balance = ch.balance.checked_sub(cost_cents).unwrap_or(IskCents(0));
                                         let bal_after = ch.balance;
@@ -786,19 +773,15 @@ pub fn handle_pi_colonies(
                                 let pin_id_raw = extract_pi_pin_id(els.get(1));
                                 let pin_id = client_to_server_pin_id.get(&pin_id_raw).copied().unwrap_or(pin_id_raw);
                                 let Some(col) = snap.planetary_colonies.get(&(char_id, planet_id)).cloned() else {
-                                    return Err(BridgeRpcError {
-                                        code: "ColonyNotFound".into(),
-                                        message: format!("No colony on planet {planet_id}"),
-                                        client_error: None,
-                                    });
+                                    return Err(RpcFault::client(ClientError::user(
+                                        UserErrorKey::CannotManagePlanetWithoutCommandCenter,
+                                    )));
                                 };
                                 let mut net = load_pi_network(snap, char_id, planet_id, col.command_center_level);
                                 let Some(idx) = net.pins.iter().position(|p| p.pin_id == pin_id) else {
-                                    return Err(BridgeRpcError {
-                                        code: "PinNotFound".into(),
-                                        message: format!("Pin {pin_id} not found"),
-                                        client_error: None,
-                                    });
+                                    return Err(RpcFault::client(ClientError::user(
+                                        UserErrorKey::PinDoesNotExist,
+                                    )));
                                 };
                                 let removed = net.pins.remove(idx);
                                 net.cpu_used = (net.cpu_used - removed.cpu_usage).max(0.0);
@@ -825,44 +808,40 @@ pub fn handle_pi_colonies(
                                 let dst_id = client_to_server_pin_id.get(&dst_raw).copied().unwrap_or(dst_raw);
                                 let level_raw = els.get(3).and_then(|v| v.as_i64()).unwrap_or(0);
                                 if src_id <= 0 || dst_id <= 0 || src_id == dst_id || !(0..=10).contains(&level_raw) {
-                                    return Err(BridgeRpcError {
-                                        code: "InvalidLinkParameters".into(),
-                                        message: "CreateLink requires distinct positive pinIDs and level 0..=10".into(),
-                                        client_error: None,
-                                    });
+                                    if src_id == dst_id && src_id > 0 && (0..=10).contains(&level_raw) {
+                                        return Err(RpcFault::client(ClientError::user(
+                                            UserErrorKey::CannotLinkPinsToThemselves,
+                                        )));
+                                    }
+                                    return Err(RpcFault::internal(
+                                        InternalFaultKind::InvalidArgument,
+                                        "CreateLink requires distinct positive pinIDs and level 0..=10",
+                                    ));
                                 }
                                 let level = level_raw as u8;
                                 let Some(col) = snap.planetary_colonies.get(&(char_id, planet_id)).cloned() else {
-                                    return Err(BridgeRpcError {
-                                        code: "ColonyNotFound".into(),
-                                        message: format!("No colony on planet {planet_id}"),
-                                        client_error: None,
-                                    });
+                                    return Err(RpcFault::client(ClientError::user(
+                                        UserErrorKey::CannotManagePlanetWithoutCommandCenter,
+                                    )));
                                 };
                                 let mut net = load_pi_network(snap, char_id, planet_id, col.command_center_level);
                                 let Some(p1) = net.pins.iter().find(|p| p.pin_id == src_id).cloned() else {
-                                    return Err(BridgeRpcError {
-                                        code: "PinNotFound".into(),
-                                        message: format!("Source pin {src_id} not found"),
-                                        client_error: None,
-                                    });
+                                    return Err(RpcFault::client(ClientError::user(
+                                        UserErrorKey::PinDoesNotExist,
+                                    )));
                                 };
                                 let Some(p2) = net.pins.iter().find(|p| p.pin_id == dst_id).cloned() else {
-                                    return Err(BridgeRpcError {
-                                        code: "PinNotFound".into(),
-                                        message: format!("Destination pin {dst_id} not found"),
-                                        client_error: None,
-                                    });
+                                    return Err(RpcFault::client(ClientError::user(
+                                        UserErrorKey::PinDoesNotExist,
+                                    )));
                                 };
                                 if net.links.iter().any(|l| {
                                     (l.source_pin_id == src_id && l.dest_pin_id == dst_id)
                                         || (l.source_pin_id == dst_id && l.dest_pin_id == src_id)
                                 }) {
-                                    return Err(BridgeRpcError {
-                                        code: "LinkAlreadyExists".into(),
-                                        message: "Link already exists".into(),
-                                        client_error: None,
-                                    });
+                                    return Err(RpcFault::client(ClientError::user(
+                                        UserErrorKey::LinkAlreadyExists,
+                                    )));
                                 }
                                 let cos_dsigma = (p1.latitude.sin() * p2.latitude.sin()
                                     + p1.latitude.cos() * p2.latitude.cos() * (p1.longitude - p2.longitude).cos())
@@ -870,21 +849,24 @@ pub fn handle_pi_colonies(
                                 let length_km = (5_000.0 * cos_dsigma.acos()).max(1.0);
                                 let (link_pg, link_cpu) = compute_pi_link_cost(length_km, level);
                                 if net.cpu_used + link_cpu > net.cpu_max + 1e-6 || net.pg_used + link_pg > net.pg_max + 1e-6 {
-                                    return Err(BridgeRpcError {
-                                        code: "InsufficientColonyCpuOrPowergrid".into(),
-                                        message: "Link exceeds colony CPU or Powergrid".into(),
-                                        client_error: None,
-                                    });
+                                    let key = if net.cpu_used + link_cpu > net.cpu_max + 1e-6 {
+                                        UserErrorKey::CannotAddToColonyCPUUsageExceeded
+                                    } else {
+                                        UserErrorKey::CannotAddToColonyPowerUsageExceeded
+                                    };
+                                    return Err(RpcFault::client(ClientError::user_with_args(
+                                        key,
+                                        [("typeName", UserErrorArg::Str("Planetary Link".to_owned()))],
+                                    )));
                                 }
                                 let link_cost_isk = (2_500.0 + 10.0 * length_km) * 2.0_f64.powi(level as i32);
                                 let link_cost_cents = IskCents::from_f64_isk(link_cost_isk);
                                 if let Some(ch) = snap.characters.get_mut(&char_id) {
                                     if ch.balance < link_cost_cents {
-                                        return Err(BridgeRpcError {
-                                            code: "InsufficientFunds".into(),
-                                            message: "Insufficient ISK to build planetary link".into(),
-                                            client_error: None,
-                                        });
+                                        return Err(RpcFault::client(ClientError::user_with_args(
+                                            UserErrorKey::CannotBuildNotEnoughCash,
+                                            [("cost", UserErrorArg::IskCents(link_cost_cents))],
+                                        )));
                                     }
                                     ch.balance = ch.balance.checked_sub(link_cost_cents).unwrap_or(IskCents(0));
                                 }
@@ -909,22 +891,19 @@ pub fn handle_pi_colonies(
                                 let src_id = client_to_server_pin_id.get(&src_raw).copied().unwrap_or(src_raw);
                                 let dst_id = client_to_server_pin_id.get(&dst_raw).copied().unwrap_or(dst_raw);
                                 let Some(col) = snap.planetary_colonies.get(&(char_id, planet_id)).cloned() else {
-                                    return Err(BridgeRpcError {
-                                        code: "ColonyNotFound".into(),
-                                        message: format!("No colony on planet {planet_id}"),
-                                        client_error: None,
-                                    });
+                                    return Err(RpcFault::client(ClientError::user(
+                                        UserErrorKey::CannotManagePlanetWithoutCommandCenter,
+                                    )));
                                 };
                                 let mut net = load_pi_network(snap, char_id, planet_id, col.command_center_level);
                                 let Some(idx) = net.links.iter().position(|l| {
                                     (l.source_pin_id == src_id && l.dest_pin_id == dst_id)
                                         || (l.source_pin_id == dst_id && l.dest_pin_id == src_id)
                                 }) else {
-                                    return Err(BridgeRpcError {
-                                        code: "LinkNotFound".into(),
-                                        message: "Link not found".into(),
-                                        client_error: None,
-                                    });
+                                    return Err(RpcFault::internal(
+                                        InternalFaultKind::NotFound,
+                                        "Link not found",
+                                    ));
                                 };
                                 let removed = net.links.remove(idx);
                                 net.cpu_used = (net.cpu_used - removed.cpu_usage).max(0.0);
@@ -933,7 +912,7 @@ pub fn handle_pi_colonies(
                                     let used_removed = r.path.windows(2).any(|w| {
                                         (w[0] == src_id && w[1] == dst_id) || (w[0] == dst_id && w[1] == src_id)
                                     });
-                                    !used_removed && has_pi_link_path(&net.links, &r.path, 0.0).is_ok()
+                                    !used_removed && has_pi_link_path_fault(&net.links, &r.path, 0.0).is_ok()
                                 });
                                 save_pi_network(snap, char_id, planet_id, &net);
                             }
@@ -945,58 +924,62 @@ pub fn handle_pi_colonies(
                                 let dst_id = client_to_server_pin_id.get(&dst_raw).copied().unwrap_or(dst_raw);
                                 let new_lvl_raw = els.get(3).and_then(|v| v.as_i64()).unwrap_or(0);
                                 if !(1..=10).contains(&new_lvl_raw) {
-                                    return Err(BridgeRpcError {
-                                        code: "InvalidLinkLevel".into(),
-                                        message: "Link upgrade level must be in 1..=10".into(),
-                                        client_error: None,
-                                    });
+                                    return Err(RpcFault::internal(
+                                        InternalFaultKind::InvalidArgument,
+                                        "Link upgrade level must be in 1..=10",
+                                    ));
                                 }
                                 let new_level = new_lvl_raw as u8;
                                 let Some(col) = snap.planetary_colonies.get(&(char_id, planet_id)).cloned() else {
-                                    return Err(BridgeRpcError {
-                                        code: "ColonyNotFound".into(),
-                                        message: format!("No colony on planet {planet_id}"),
-                                        client_error: None,
-                                    });
+                                    return Err(RpcFault::client(ClientError::user(
+                                        UserErrorKey::CannotManagePlanetWithoutCommandCenter,
+                                    )));
                                 };
                                 let mut net = load_pi_network(snap, char_id, planet_id, col.command_center_level);
                                 let Some(idx) = net.links.iter().position(|l| {
                                     (l.source_pin_id == src_id && l.dest_pin_id == dst_id)
                                         || (l.source_pin_id == dst_id && l.dest_pin_id == src_id)
                                 }) else {
-                                    return Err(BridgeRpcError {
-                                        code: "LinkNotFound".into(),
-                                        message: "Link not found".into(),
-                                        client_error: None,
-                                    });
+                                    return Err(RpcFault::internal(
+                                        InternalFaultKind::NotFound,
+                                        "Link not found",
+                                    ));
                                 };
                                 let old_link = net.links[idx].clone();
                                 if new_level <= old_link.level {
-                                    return Err(BridgeRpcError {
-                                        code: "InvalidLinkLevel".into(),
-                                        message: "New link level must exceed current level".into(),
-                                        client_error: None,
-                                    });
+                                    if old_link.level >= 10 {
+                                        return Err(RpcFault::client(ClientError::user_with_args(
+                                            UserErrorKey::CannotUpgradeLinkAlreadyMaxed,
+                                            [("typeName", UserErrorArg::Str("Planetary Link".to_owned()))],
+                                        )));
+                                    }
+                                    return Err(RpcFault::internal(
+                                        InternalFaultKind::InvalidArgument,
+                                        "New link level must exceed current level",
+                                    ));
                                 }
                                 let (new_pg, new_cpu) = compute_pi_link_cost(old_link.length_km, new_level);
                                 let delta_cpu = (new_cpu - old_link.cpu_usage).max(0.0);
                                 let delta_pg = (new_pg - old_link.pg_usage).max(0.0);
                                 if net.cpu_used + delta_cpu > net.cpu_max + 1e-6 || net.pg_used + delta_pg > net.pg_max + 1e-6 {
-                                    return Err(BridgeRpcError {
-                                        code: "InsufficientColonyCpuOrPowergrid".into(),
-                                        message: "Upgrading link exceeds colony CPU or Powergrid".into(),
-                                        client_error: None,
-                                    });
+                                    let key = if net.cpu_used + delta_cpu > net.cpu_max + 1e-6 {
+                                        UserErrorKey::CannotAddToColonyCPUUsageExceeded
+                                    } else {
+                                        UserErrorKey::CannotAddToColonyPowerUsageExceeded
+                                    };
+                                    return Err(RpcFault::client(ClientError::user_with_args(
+                                        key,
+                                        [("typeName", UserErrorArg::Str("Planetary Link".to_owned()))],
+                                    )));
                                 }
                                 let upgrade_cost_isk = (2_500.0 + 10.0 * old_link.length_km) * 2.0_f64.powi(new_level as i32);
                                 let upgrade_cents = IskCents::from_f64_isk(upgrade_cost_isk);
                                 if let Some(ch) = snap.characters.get_mut(&char_id) {
                                     if ch.balance < upgrade_cents {
-                                        return Err(BridgeRpcError {
-                                            code: "InsufficientFunds".into(),
-                                            message: "Insufficient ISK to upgrade link".into(),
-                                            client_error: None,
-                                        });
+                                        return Err(RpcFault::client(ClientError::user_with_args(
+                                            UserErrorKey::CannotBuildNotEnoughCash,
+                                            [("cost", UserErrorArg::IskCents(upgrade_cents))],
+                                        )));
                                     }
                                     ch.balance = ch.balance.checked_sub(upgrade_cents).unwrap_or(IskCents(0));
                                 }
@@ -1021,34 +1004,30 @@ pub fn handle_pi_colonies(
                                     _ => Vec::new(),
                                 };
                                 let ctype_raw = els.get(3).and_then(|v| v.as_i64()).unwrap_or(0);
-                                let ctype = TypeId::try_from(ctype_raw).map_err(|_| BridgeRpcError {
-                                    code: "InvalidCommodity".into(),
-                                    message: format!("Invalid commodity type ID {ctype_raw}"),
-                                    client_error: None,
+                                let ctype = TypeId::try_from(ctype_raw).map_err(|_| {
+                                    RpcFault::internal(
+                                        InternalFaultKind::InvalidArgument,
+                                        format!("Invalid commodity type ID {ctype_raw}"),
+                                    )
                                 })?;
                                 let qty_raw = els.get(4).and_then(|v| v.as_i64()).unwrap_or(1).max(1);
-                                let qty = u32::try_from(qty_raw).map_err(|_| BridgeRpcError {
-                                    code: "InvalidCommodityQuantity".into(),
-                                    message: format!(
-                                        "Route commodity quantity {qty_raw} exceeds maximum u32"
-                                    ),
-                                    client_error: None,
+                                let qty = u32::try_from(qty_raw).map_err(|_| {
+                                    RpcFault::internal(
+                                        InternalFaultKind::InvalidArgument,
+                                        format!("Route commodity quantity {qty_raw} exceeds maximum u32"),
+                                    )
                                 })?;
                                 let Some(col) = snap.planetary_colonies.get(&(char_id, planet_id)).cloned() else {
-                                    return Err(BridgeRpcError {
-                                        code: "ColonyNotFound".into(),
-                                        message: format!("No colony on planet {planet_id}"),
-                                        client_error: None,
-                                    });
+                                    return Err(RpcFault::client(ClientError::user(
+                                        UserErrorKey::CannotManagePlanetWithoutCommandCenter,
+                                    )));
                                 };
-                                ensure_valid_pi_commodity_type(&ctx.sde, ctype)?;
+                                ensure_valid_pi_commodity_type_fault(&ctx.sde, ctype)?;
                                 let mut net = load_pi_network(snap, char_id, planet_id, col.command_center_level);
                                 if path_ids.len() < 2 {
-                                    return Err(BridgeRpcError {
-                                        code: "InvalidRoutePath".into(),
-                                        message: "PI route path must contain at least 2 connected pins".into(),
-                                        client_error: None,
-                                    });
+                                    return Err(RpcFault::client(ClientError::user(
+                                        UserErrorKey::CreateRouteTooShort,
+                                    )));
                                 }
                                 let unit_vol = ctx.sde.types.get(&ctype).map(|t| t.volume.max(0.01)).unwrap_or(0.38);
                                 let route_bw = (qty as f64) * unit_vol;
@@ -1058,11 +1037,9 @@ pub fn handle_pi_colonies(
                                         (l.source_pin_id == u && l.dest_pin_id == v)
                                             || (l.source_pin_id == v && l.dest_pin_id == u)
                                     }) else {
-                                        return Err(BridgeRpcError {
-                                            code: "RouteLinkNotFound".into(),
-                                            message: format!("No PI link exists between pins {u} and {v}"),
-                                            client_error: None,
-                                        });
+                                        return Err(RpcFault::client(ClientError::user(
+                                            UserErrorKey::RouteFailedValidationLinkDoesNotExist,
+                                        )));
                                     };
                                     let existing_bw: f64 = net
                                         .routes
@@ -1084,11 +1061,9 @@ pub fn handle_pi_colonies(
                                         })
                                         .sum();
                                     if existing_bw + route_bw > link.bandwidth + 1e-6 {
-                                        return Err(BridgeRpcError {
-                                            code: "InsufficientLinkBandwidth".into(),
-                                            message: "Route exceeds link bandwidth".into(),
-                                            client_error: None,
-                                        });
+                                        return Err(RpcFault::client(ClientError::user(
+                                            UserErrorKey::RouteFailedValidationNoBandwidthAvailable,
+                                        )));
                                     }
                                 }
                                 net.routes.retain(|r| r.route_id != route_id);
@@ -1118,25 +1093,18 @@ pub fn handle_pi_colonies(
                                     .ok()
                                     .and_then(|sid| ctx.sde.planet_schematics.get(&sid))
                                 else {
-                                    return Err(BridgeRpcError {
-                                        code: "InvalidSchematic".into(),
-                                        message: format!("Unknown planetary schematic ID {schem_raw}"),
-                                        client_error: None,
-                                    });
+                                    return Err(RpcFault::client(ClientError::user(
+                                        UserErrorKey::InvalidSchematic,
+                                    )));
                                 };
                                 if let Some(col) = snap.planetary_colonies.get(&(char_id, planet_id)).cloned() {
                                     let mut net = load_pi_network(snap, char_id, planet_id, col.command_center_level);
                                     if let Some(p) = net.pins.iter_mut().find(|p| p.pin_id == pin_id) {
                                         let is_factory = ctx.sde.types.get(&p.type_id).is_some_and(|t| t.group_id == 1028);
                                         if !is_factory || (!schem_info.pins.is_empty() && !schem_info.pins.contains(&p.type_id)) {
-                                            return Err(BridgeRpcError {
-                                                code: "InvalidSchematic".into(),
-                                                message: format!(
-                                                    "Pin {pin_id} (type {}) cannot run schematic {schem_raw} ({})",
-                                                    p.type_id, schem_info.name
-                                                ),
-                                                client_error: None,
-                                            });
+                                            return Err(RpcFault::client(ClientError::user(
+                                                UserErrorKey::CannotAssignSchematicToPinType,
+                                            )));
                                         }
                                         p.schematic_id = Some(schem_info.schematic_id);
                                         p.last_cycle_unix = Some(ctx.now_unix());
@@ -1152,44 +1120,42 @@ pub fn handle_pi_colonies(
                                     els.get(1).and_then(|v| v.as_i64()).unwrap_or(0)
                                 };
                                 if !(1..=5).contains(&target_lvl_raw) {
-                                    return Err(BridgeRpcError {
-                                        code: "InvalidCommandCenterLevel".into(),
-                                        message: "Target Command Center level must be in 1..=5".into(),
-                                        client_error: None,
-                                    });
+                                    return Err(RpcFault::internal(
+                                        InternalFaultKind::InvalidArgument,
+                                        "Target Command Center level must be in 1..=5",
+                                    ));
                                 }
                                 let target_level = target_lvl_raw as u8;
                                 let Some(col) = snap.planetary_colonies.get(&(char_id, planet_id)).cloned() else {
-                                    return Err(BridgeRpcError {
-                                        code: "ColonyNotFound".into(),
-                                        message: format!("No colony on planet {planet_id}"),
-                                        client_error: None,
-                                    });
+                                    return Err(RpcFault::client(ClientError::user(
+                                        UserErrorKey::CannotManagePlanetWithoutCommandCenter,
+                                    )));
                                 };
                                 if target_level <= col.command_center_level {
-                                    return Err(BridgeRpcError {
-                                        code: "InvalidCommandCenterLevel".into(),
-                                        message: "Target level must exceed current level".into(),
-                                        client_error: None,
-                                    });
+                                    return Err(RpcFault::internal(
+                                        InternalFaultKind::InvalidArgument,
+                                        "Target level must exceed current level",
+                                    ));
                                 }
                                 let cc_skill_lvl = snap.skills.get(&char_id).and_then(|m| m.get(&2505)).map(|s| s.level).unwrap_or(0);
                                 if cc_skill_lvl < target_level {
-                                    return Err(BridgeRpcError {
-                                        code: "MissingSkillForCommandCenterUpgrade".into(),
-                                        message: "Command Center Upgrades skill (2505) insufficient".into(),
-                                        client_error: None,
-                                    });
+                                    return Err(RpcFault::client(ClientError::user_with_args(
+                                        UserErrorKey::CantUpgradeCommandCenterSkillRequired,
+                                        [
+                                            ("skillName", UserErrorArg::Str("Command Center Upgrades".to_owned())),
+                                            ("requestedLevel", UserErrorArg::Str(target_level.to_string())),
+                                            ("currentLevel", UserErrorArg::Str(cc_skill_lvl.to_string())),
+                                        ],
+                                    )));
                                 }
                                 let upgrade_cost_isk = cc_upgrade_cost_isk(col.command_center_level, target_level);
                                 let upgrade_cost_cents = IskCents::from_f64_isk(upgrade_cost_isk);
                                 if let Some(ch) = snap.characters.get_mut(&char_id) {
                                     if ch.balance < upgrade_cost_cents {
-                                        return Err(BridgeRpcError {
-                                            code: "InsufficientFunds".into(),
-                                            message: "Insufficient funds for command center upgrade".into(),
-                                            client_error: None,
-                                        });
+                                        return Err(RpcFault::client(ClientError::user_with_args(
+                                            UserErrorKey::CannotBuildNotEnoughCash,
+                                            [("cost", UserErrorArg::IskCents(upgrade_cost_cents))],
+                                        )));
                                     }
                                     ch.balance = ch.balance.checked_sub(upgrade_cost_cents).unwrap_or(IskCents(0));
                                     let bal_after = ch.balance;
@@ -1218,7 +1184,7 @@ pub fn handle_pi_colonies(
                                 let pin_id = client_to_server_pin_id.get(&pin_id_raw).copied().unwrap_or(pin_id_raw);
                                 let res_tid = els.get(2).and_then(|v| v.as_i64()).unwrap_or(0) as TypeId;
                                 if res_tid > 0 {
-                                    let _ = resolve_sde_planet_p0_extraction(ctx, sys_id, planet_id, Some(res_tid))?;
+                                    let _ = resolve_sde_planet_p0_extraction_fault(ctx, sys_id, planet_id, Some(res_tid))?;
                                 }
                                 const MAX_EXTRACTOR_PROGRAM_SECS: u64 = 14 * 86_400;
                                 let head_radius = els.get(3).and_then(|v| v.as_f64()).filter(|&r| r > 0.0 && r < 1.0).unwrap_or(0.02);
@@ -1254,26 +1220,26 @@ pub fn handle_pi_colonies(
                                     .or_else(|| els.get(4).and_then(|v| v.as_i64()))
                                     .unwrap_or(1);
                                 if !(1..=10).contains(&head_cnt_raw) {
-                                    return Err(BridgeRpcError {
-                                        code: "InvalidExtractorHeadCount".into(),
-                                        message: "Extractor head count must be in 1..=10".into(),
-                                        client_error: None,
-                                    });
+                                    if head_cnt_raw > 10 {
+                                        return Err(RpcFault::client(ClientError::user(
+                                            UserErrorKey::CannotPlaceHeadLimitReached,
+                                        )));
+                                    }
+                                    return Err(RpcFault::internal(
+                                        InternalFaultKind::InvalidArgument,
+                                        "Extractor head count must be in 1..=10",
+                                    ));
                                 }
                                 let Some(col) = snap.planetary_colonies.get(&(char_id, planet_id)).cloned() else {
-                                    return Err(BridgeRpcError {
-                                        code: "ColonyNotFound".into(),
-                                        message: format!("No colony on planet {planet_id}"),
-                                        client_error: None,
-                                    });
+                                    return Err(RpcFault::client(ClientError::user(
+                                        UserErrorKey::CannotManagePlanetWithoutCommandCenter,
+                                    )));
                                 };
                                 let mut net = load_pi_network(snap, char_id, planet_id, col.command_center_level);
                                 let Some(pin_idx) = net.pins.iter().position(|p| p.pin_id == pin_id) else {
-                                    return Err(BridgeRpcError {
-                                        code: "PinNotFound".into(),
-                                        message: format!("Extractor pin {pin_id} not found"),
-                                        client_error: None,
-                                    });
+                                    return Err(RpcFault::client(ClientError::user(
+                                        UserErrorKey::PinDoesNotExist,
+                                    )));
                                 };
                                 if let Some(ref heads) = parsed_heads {
                                     for &(_, hlat, hlon) in heads {
@@ -1438,19 +1404,15 @@ pub fn handle_pi_colonies(
                                 let hlat = els.get(3).and_then(|v| v.as_f64()).unwrap_or(f64::NAN);
                                 let hlon = els.get(4).and_then(|v| v.as_f64()).unwrap_or(f64::NAN);
                                 let Some(col) = snap.planetary_colonies.get(&(char_id, planet_id)).cloned() else {
-                                    return Err(BridgeRpcError {
-                                        code: "ColonyNotFound".into(),
-                                        message: format!("No colony on planet {planet_id}"),
-                                        client_error: None,
-                                    });
+                                    return Err(RpcFault::client(ClientError::user(
+                                        UserErrorKey::CannotManagePlanetWithoutCommandCenter,
+                                    )));
                                 };
                                 let mut net = load_pi_network(snap, char_id, planet_id, col.command_center_level);
                                 let Some(pin) = net.pins.iter_mut().find(|p| p.pin_id == pin_id) else {
-                                    return Err(BridgeRpcError {
-                                        code: "PinNotFound".into(),
-                                        message: format!("Extractor pin {pin_id} not found"),
-                                        client_error: None,
-                                    });
+                                    return Err(RpcFault::client(ClientError::user(
+                                        UserErrorKey::PinDoesNotExist,
+                                    )));
                                 };
                                 validate_extractor_head_coords(pin, hlat, hlon)?;
                                 if let Some(existing) = pin.extractor_heads.iter_mut().find(|h| h.0 == head_id) {
@@ -1458,11 +1420,9 @@ pub fn handle_pi_colonies(
                                     existing.2 = hlon;
                                 } else {
                                     if pin.extractor_heads.len() >= 10 {
-                                        return Err(BridgeRpcError {
-                                            code: "InvalidExtractorHeadCount".into(),
-                                            message: "Extractor head count must be in 1..=10".into(),
-                                            client_error: None,
-                                        });
+                                        return Err(RpcFault::client(ClientError::user(
+                                            UserErrorKey::CannotPlaceHeadLimitReached,
+                                        )));
                                     }
                                     pin.extractor_heads.push((head_id, hlat, hlon));
                                 }
@@ -1471,11 +1431,10 @@ pub fn handle_pi_colonies(
                             }
 
                             other => {
-                                return Err(BridgeRpcError {
-                                    code: "UnsupportedPlanetCommand".into(),
-                                    message: format!("Unsupported UserUpdateNetwork command code {other}"),
-                                    client_error: None,
-                                });
+                                return Err(RpcFault::internal(
+                                    InternalFaultKind::NotSupported,
+                                    format!("Unsupported UserUpdateNetwork command code {other}"),
+                                ));
                             }
                         }
                     }
@@ -1517,10 +1476,11 @@ pub fn handle_pi_colonies(
                     .planetary_colonies
                     .get(&(char_id, planet_id))
                     .cloned()
-                    .ok_or_else(|| BridgeRpcError {
-                        code: "ColonyNotFound".into(),
-                        message: format!("No colony on planet {planet_id}"),
-                        client_error: None,
+                    .ok_or_else(|| {
+                        RpcFault::internal(
+                            InternalFaultKind::NotFound,
+                            format!("No colony on planet {planet_id}"),
+                        )
                     })?;
                 let net = load_pi_network(snap, char_id, planet_id, col.command_center_level);
                 let (pins_rep, links_rep, _) = format_pi_pins_links(&net);

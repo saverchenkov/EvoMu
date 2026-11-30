@@ -26,21 +26,19 @@ fn test_orbital_registry_get_tax_settings_update_and_revert() {
     session.corporation_id = Some(corp_id);
 
     // Missing planet ID
-    assert_eq!(
-        handle_pi_orbital_registry(
-            &ctx,
-            &mut session,
-            "planetOrbitalRegistryBroker",
-            "GetTaxRate",
-            &[],
-            &HashMap::new(),
-            None
-        )
-        .unwrap()
-        .unwrap_err()
-        .code,
-        "InvalidPlanetID"
-    );
+    let missing_planet_err = handle_pi_orbital_registry(
+        &ctx,
+        &mut session,
+        "planetOrbitalRegistryBroker",
+        "GetTaxRate",
+        &[],
+        &HashMap::new(),
+        None,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(missing_planet_err.code, "InvalidArgument");
+    assert!(!missing_planet_err.to_client_error_mapped("planetOrbitalRegistryBroker", "GetTaxRate").used_unmapped_custom_info_fallback);
 
     // Default tax rate (0.05) and GetSettingsInfo
     let rate_rep = handle_pi_orbital_registry(
@@ -129,7 +127,7 @@ fn test_orbital_registry_get_tax_settings_update_and_revert() {
         .unwrap()
         .unwrap_err()
         .code,
-        "InvalidOrbitalType"
+        "InvalidArgument"
     );
 
     // Valid UpdateSettings
@@ -263,7 +261,7 @@ fn test_orbital_registry_bound_objects_acl_clamping_gm_and_notifications() {
         .unwrap()
         .unwrap_err()
         .code,
-        "InvalidPlanetID"
+        "InvalidArgument"
     );
     assert_eq!(
         handle_pi_orbital_registry(
@@ -278,7 +276,7 @@ fn test_orbital_registry_bound_objects_acl_clamping_gm_and_notifications() {
         .unwrap()
         .unwrap_err()
         .code,
-        "InvalidOrbitalID"
+        "InvalidArgument"
     );
     assert_eq!(
         handle_pi_orbital_registry(
@@ -293,7 +291,7 @@ fn test_orbital_registry_bound_objects_acl_clamping_gm_and_notifications() {
         .unwrap()
         .unwrap_err()
         .code,
-        "InvalidPlanetID"
+        "InvalidArgument"
     );
 
     // - planetOrbitalRegistryBroker bound to non-system planet_id works, as does planetMgr bound
@@ -557,7 +555,7 @@ fn test_orbital_registry_bound_objects_acl_clamping_gm_and_notifications() {
         .unwrap()
         .unwrap_err()
         .code,
-        "InvalidOrbitalType"
+        "InvalidArgument"
     );
 
     let _ = ctx.drain_notifications_for_char(char_id);

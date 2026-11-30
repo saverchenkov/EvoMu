@@ -2064,9 +2064,17 @@ pub(crate) async fn run_planetary_industry_and_structure_regressions(
             None,
         )
         .await;
+    let second_colony_err = second_colony_untrained.unwrap_err();
     assert_eq!(
-        second_colony_untrained.unwrap_err().code,
-        "MaxColoniesReached"
+        second_colony_err.code,
+        "CannotPlaceCommandCenterNotEnoughSkill"
+    );
+    assert_eq!(
+        second_colony_err.to_client_error("planetMgr", "UserUpdateNetwork"),
+        eve_proto::ClientError::user_with_args(
+            eve_proto::UserErrorKey::CannotPlaceCommandCenterNotEnoughSkill,
+            [("maxPlanets", eve_proto::UserErrorArg::Int(1))],
+        )
     );
 
     // R21-P1-4 & R22-P1-2: Dock s2 back at Jita 4-4 (60003760) and verify PlaceCharOrder returns CannotSellAssembledItem, CannotSellItemWithContents,

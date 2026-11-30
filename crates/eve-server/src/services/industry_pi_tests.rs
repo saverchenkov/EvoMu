@@ -178,7 +178,7 @@ fn jump_distance_decryptors_overlap_schematics_and_tax_bonus_work() {
 
     assert_eq!(
         resolve_decryptor_modifiers(&ctx, 999999).unwrap_err().code,
-        "InvalidDecryptor"
+        "InvalidArgument"
     );
     let (prob, me, te, runs) = resolve_decryptor_modifiers(&ctx, 34201).unwrap();
     assert!((prob - 1.2).abs() < 1e-9);
@@ -219,7 +219,7 @@ fn planet_mgr_resource_rpcs_and_p0_extraction_resolve_correctly() {
         resolve_sde_planet_p0_extraction(&ctx, sys_id, planet_id, Some(999999))
             .unwrap_err()
             .code,
-        "ClientSchematicOverrideForbidden"
+        "InvalidArgument"
     );
     assert!(list_sde_planet_p0_resources(&ctx, sys_id, planet_id).contains(&2268));
 
@@ -783,7 +783,7 @@ fn industry_job_queries_resolve_real_solar_system_and_fail_closed_when_unresolva
     )
     .unwrap()
     .expect_err("unresolvable facility must fail closed instead of falling back to Jita");
-    assert_eq!(err.code, "FacilityNotFound");
+    assert_eq!(err.code, "IndustryFacilityNotFound");
 
     let list_rep = handle_industry_job_queries(
         &ctx,
@@ -956,7 +956,7 @@ fn industry_job_solar_system_resolution_handles_four_hop_limit_and_cycles() {
         )
         .unwrap()
         .expect_err("5-hop / cyclic facility must fail closed");
-        assert_eq!(err.code, "FacilityNotFound");
+        assert_eq!(err.code, "IndustryFacilityNotFound");
     }
 }
 

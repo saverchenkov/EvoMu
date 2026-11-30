@@ -5,6 +5,7 @@
 use super::*;
 use crate::router::{BoundObjectEntry, ServerContext};
 use crate::services::account_services::account_services_tests::{auth_session, test_ctx};
+use crate::services::industry_pi::resolve_sde_planet_p0_extraction;
 use eve_db::clock::{ServerClock, VirtualServerClock};
 use eve_db::{
     AccountRecord, CharacterRecord, InventoryFlag, InventoryItemRecord, IskCents,
@@ -304,35 +305,35 @@ fn query_methods_auth_bound_monikers_and_abandon_edges() {
             .unwrap()
             .unwrap_err()
             .code,
-        "InvalidPlanetID"
+        "InvalidArgument"
     );
     assert_eq!(
         handle_pi_colonies(&ctx, &mut sess, "planetMgr", "GetExtractorsForPlanet", &[], &kw, None)
             .unwrap()
             .unwrap_err()
             .code,
-        "InvalidPlanetID"
+        "InvalidArgument"
     );
     assert_eq!(
         handle_pi_colonies(&ctx, &mut sess, "planetMgr", "GetCommandCenterLevel", &[], &kw, None)
             .unwrap()
             .unwrap_err()
             .code,
-        "InvalidPlanetID"
+        "InvalidArgument"
     );
     assert_eq!(
         handle_pi_colonies(&ctx, &mut sess, "planetMgr", "GetPin", &[], &kw, None)
             .unwrap()
             .unwrap_err()
             .code,
-        "InvalidPlanetID"
+        "InvalidArgument"
     );
     assert_eq!(
         handle_pi_colonies(&ctx, &mut sess, "planetMgr", "UserAbandonPlanet", &[], &kw, None)
             .unwrap()
             .unwrap_err()
             .code,
-        "InvalidPlanetID"
+        "InvalidArgument"
     );
 
     let cmds = handle_pi_colonies(
@@ -458,7 +459,7 @@ fn user_update_network_validation_commands_and_atomic_rollback() {
         .unwrap()
         .unwrap_err()
         .code,
-        "ClientSchematicOverrideForbidden"
+        "InvalidArgument"
     );
     assert_eq!(
         handle_pi_colonies(
@@ -473,7 +474,7 @@ fn user_update_network_validation_commands_and_atomic_rollback() {
         .unwrap()
         .unwrap_err()
         .code,
-        "InvalidCommandStream"
+        "InvalidArgument"
     );
 
     sess.solar_system_id = None;
@@ -490,7 +491,7 @@ fn user_update_network_validation_commands_and_atomic_rollback() {
         .unwrap()
         .unwrap_err()
         .code,
-        "NoSolarSystem"
+        "InvalidState"
     );
     sess.solar_system_id = Some(sys_id);
 
@@ -508,7 +509,7 @@ fn user_update_network_validation_commands_and_atomic_rollback() {
         .unwrap()
         .unwrap_err()
         .code,
-        "InvalidCommandStream"
+        "InvalidArgument"
     );
 
     // Command 1 CC errors: InvalidPinType (-1), ship_id == None, incompatible planet, missing CC item
@@ -541,7 +542,7 @@ fn user_update_network_validation_commands_and_atomic_rollback() {
         .unwrap()
         .unwrap_err()
         .code,
-        "CommandCenterItemRequired"
+        "CannotBuildCommandPinWithoutShip"
     );
     sess.ship_id = Some(ship_id);
     assert_eq!(
@@ -557,7 +558,7 @@ fn user_update_network_validation_commands_and_atomic_rollback() {
         .unwrap()
         .unwrap_err()
         .code,
-        "IncompatibleCommandCenterPlanetType"
+        "CannotCreatePinWrongPlanetType"
     );
 
     // Give 2 CCs in cargo so first succeeds and second hits ColonyAlreadyExists / MaxColoniesReached
@@ -596,7 +597,7 @@ fn user_update_network_validation_commands_and_atomic_rollback() {
         .unwrap()
         .unwrap_err()
         .code,
-        "UnsupportedPlanetCommand"
+        "NotSupported"
     );
     ctx.db.with_snapshot(|s| {
         assert_eq!(s.items.get(&850_001).unwrap().quantity, 2);
@@ -628,7 +629,7 @@ fn user_update_network_validation_commands_and_atomic_rollback() {
             .unwrap()
             .unwrap_err()
             .code,
-            "ColonyNotFound"
+            "CannotManagePlanetWithoutCommandCenter"
         );
     }
 
@@ -688,7 +689,7 @@ fn user_update_network_validation_commands_and_atomic_rollback() {
     let fac_id = col_net.pins[2].pin_id;
     let sto_id = col_net.pins[3].pin_id;
 
-    // Duplicate CC on same planet -> ColonyAlreadyExists; MaxColoniesReached on another planet
+    // Duplicate CC on same planet -> CannotBuildMultipleCommandPins; CannotPlaceCommandCenterNotEnoughSkill on another planet
     assert_eq!(
         handle_pi_colonies(
             &ctx,
@@ -702,7 +703,7 @@ fn user_update_network_validation_commands_and_atomic_rollback() {
         .unwrap()
         .unwrap_err()
         .code,
-        "ColonyAlreadyExists"
+        "CannotBuildMultipleCommandPins"
     );
     let other_planet = ctx
         .sde
@@ -727,10 +728,10 @@ fn user_update_network_validation_commands_and_atomic_rollback() {
         .unwrap()
         .unwrap_err()
         .code,
-        "MaxColoniesReached"
+        "CannotPlaceCommandCenterNotEnoughSkill"
     );
 
-    // Command 9: CCU skill 0 -> MissingSkillForCommandCenterUpgrade; InvalidCommandCenterLevel (0, 6); InsufficientFunds
+    // Command 9: CCU skill 0 -> CantUpgradeCommandCenterSkillRequired; InvalidArgument (0, 6); CannotBuildNotEnoughCash
     assert_eq!(
         handle_pi_colonies(
             &ctx,
@@ -744,7 +745,7 @@ fn user_update_network_validation_commands_and_atomic_rollback() {
         .unwrap()
         .unwrap_err()
         .code,
-        "InvalidCommandCenterLevel"
+        "InvalidArgument"
     );
     assert_eq!(
         handle_pi_colonies(
@@ -759,7 +760,7 @@ fn user_update_network_validation_commands_and_atomic_rollback() {
         .unwrap()
         .unwrap_err()
         .code,
-        "MissingSkillForCommandCenterUpgrade"
+        "CantUpgradeCommandCenterSkillRequired"
     );
 
     // Command 5 errors: <= current level (1 on level-2 link), missing link; Command 4 prunes routes when link removed
@@ -776,7 +777,7 @@ fn user_update_network_validation_commands_and_atomic_rollback() {
         .unwrap()
         .unwrap_err()
         .code,
-        "InvalidLinkLevel"
+        "InvalidArgument"
     );
     assert_eq!(
         handle_pi_colonies(
@@ -791,10 +792,10 @@ fn user_update_network_validation_commands_and_atomic_rollback() {
         .unwrap()
         .unwrap_err()
         .code,
-        "LinkNotFound"
+        "NotFound"
     );
 
-    // Command 14/15: out-of-range head, update existing head 0, add heads 1..=9, 10th new (11th total) -> InvalidExtractorHeadCount
+    // Command 14/15: out-of-range head, update existing head 0, add heads 1..=9, 10th new (cmd 15) -> CannotPlaceHeadLimitReached
     assert_eq!(
         handle_pi_colonies(
             &ctx,
@@ -808,7 +809,7 @@ fn user_update_network_validation_commands_and_atomic_rollback() {
         .unwrap()
         .unwrap_err()
         .code,
-        "ExtractorHeadOutOfRange"
+        "CannotPlaceHeadTooFarAway"
     );
     let mut head_cmds: Vec<PyRep> = (0..10)
         .map(|hid| {
@@ -852,7 +853,7 @@ fn user_update_network_validation_commands_and_atomic_rollback() {
         .unwrap()
         .unwrap_err()
         .code,
-        "InvalidExtractorHeadCount"
+        "CannotPlaceHeadLimitReached"
     );
 
     // Command 4 deletes link ecu->fac and prunes route 500; Command 2 deletes storage pin & its remaining link
@@ -895,7 +896,7 @@ fn user_update_network_validation_commands_and_atomic_rollback() {
         .unwrap()
         .unwrap_err()
         .code,
-        "InsufficientFunds"
+        "CannotBuildNotEnoughCash"
     );
     assert_eq!(
         handle_pi_colonies(
@@ -910,7 +911,7 @@ fn user_update_network_validation_commands_and_atomic_rollback() {
         .unwrap()
         .unwrap_err()
         .code,
-        "InsufficientFunds"
+        "CannotBuildNotEnoughCash"
     );
 }
 
@@ -943,7 +944,7 @@ fn handle_pi_colonies_unknown_returns_none_and_user_update_network_dispatches_ki
     )
     .expect("UserUpdateNetwork must return Some")
     .unwrap_err();
-    assert_eq!(empty_err.code, "InvalidCommandStream");
+    assert_eq!(empty_err.code, "InvalidArgument");
 
     // 3. Valid Command Center placement persists colony and returns populated keyval
     //    (kills `handle_pi_colonies -> None` and `delete arm ("planetMgr", "UserUpdateNetwork")`).

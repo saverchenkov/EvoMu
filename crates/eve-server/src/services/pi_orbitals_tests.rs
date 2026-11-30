@@ -7,7 +7,7 @@ use eve_sde::SdeRegistry;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-const ERR_INVALID_PLANET_ID: &str = "InvalidPlanetID";
+const ERR_INVALID_PLANET_ID: &str = "InvalidArgument";
 
 fn make_ctx() -> ServerContext {
     let sde = SdeRegistry::with_canonical_seed();
@@ -163,7 +163,11 @@ async fn test_pi_orbitals_flush_launch_import_and_program_rpcs() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(cd_err.code, "LaunchOnCooldown");
+    assert_eq!(cd_err.code, "CannotLaunchCommandPinNotReady");
+    assert_eq!(
+        cd_err.to_client_error("planetMgr", "UserLaunchCommodities"),
+        eve_proto::ClientError::user(eve_proto::UserErrorKey::CannotLaunchCommandPinNotReady)
+    );
 
     // GetMyLaunchesDetails & DeleteLaunch
     let details = handle_pi_orbitals(
@@ -400,7 +404,7 @@ fn test_pi_orbitals_rejects_non_pi_types_and_overflow_quantities() {
             )
             .unwrap()
             .unwrap_err();
-            assert_eq!(err.code, "InvalidCommodity", "type {bad_type} dest {dest}");
+            assert_eq!(err.code, "InvalidArgument", "type {bad_type} dest {dest}");
         }
     }
 
@@ -420,7 +424,7 @@ fn test_pi_orbitals_rejects_non_pi_types_and_overflow_quantities() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(err_overflow.code, "InvalidCommodityQuantity");
+    assert_eq!(err_overflow.code, "InvalidArgument");
 
     ctx.db.with_snapshot(|snap| {
         let net = load_pi_network(snap, char_id, planet_id, 2);

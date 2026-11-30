@@ -70,7 +70,8 @@ fn test_pi_orbitals_gm_rpcs_and_access_checks() {
         )
         .unwrap()
         .unwrap_err();
-        assert!(err.code.eq_ignore_ascii_case("adminaccessdenied"));
+        assert_eq!(err.code, "PermissionDenied");
+        assert!(!err.to_client_error_mapped("planetMgr", method).used_unmapped_custom_info_fallback);
     }
 
     let mut gm = non_gm;
@@ -299,8 +300,8 @@ fn test_pi_orbitals_gm_edge_cases_bound_objects_and_error_branches() {
     )
     .is_none());
 
-    // 2. Missing planetID (no arg, no bound_planet) -> InvalidPlanetID for all planet-requiring methods
-    let missing_planet_err = ["Invalid", "PlanetID"].concat();
+    // 2. Missing planetID (no arg, no bound_planet) -> InvalidArgument for all planet-requiring methods
+    let missing_planet_err = "InvalidArgument";
     for meth in [
         "GMAddCommodity",
         "GMConvertCommandCenter",
@@ -321,10 +322,10 @@ fn test_pi_orbitals_gm_edge_cases_bound_objects_and_error_branches() {
         )
         .unwrap()
         .unwrap_err();
-        assert_eq!(err.code, missing_planet_err, "expected InvalidPlanetID for {meth}");
+        assert_eq!(err.code, missing_planet_err, "expected InvalidArgument for {meth}");
     }
 
-    // 3. Unknown planet in SDE -> InvalidPlanetID for GMGetLocalDistributionReport
+    // 3. Unknown planet in SDE -> InvalidArgument for GMGetLocalDistributionReport
     let bad_planet_err = handle_pi_orbitals_gm(
         &ctx,
         &mut gm,
@@ -336,7 +337,7 @@ fn test_pi_orbitals_gm_edge_cases_bound_objects_and_error_branches() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(bad_planet_err.code, "InvalidPlanetID");
+    assert_eq!(bad_planet_err.code, "InvalidArgument");
 
     // 4. Missing colony -> GMConvertCommandCenter & GMForceInstallProgram return Bool(false);
     // GMGetSynchedServerState returns lastTick = 0
@@ -635,7 +636,7 @@ fn resolve_gm_planet_picks_min_system_deterministically_and_fails_closed_without
     )
     .expect("handled")
     .expect_err("empty solar systems must fail closed");
-    assert_eq!(empty_err.code, "InvalidPlanetID");
+    assert_eq!(empty_err.code, "InvalidArgument");
 
     // 2. Multiple SDE solar systems (inserted in descending and ascending orders) always resolve
     //    to minimum solar_system_id and its minimum planet_id; absent P0 resources fail closed.
@@ -673,7 +674,7 @@ fn resolve_gm_planet_picks_min_system_deterministically_and_fails_closed_without
 
         let resolved = ctx
             .db
-            .with_snapshot(|snap| resolve_gm_planet_and_resource(&ctx, snap, &gm, char_id, None, Some(2268)))
+            .with_snapshot(|snap| resolve_gm_planet_and_resource_fault(&ctx, snap, &gm, char_id, None, Some(2268)))
             .expect("deterministic min system + explicit resource");
         assert_eq!(resolved, (40_050_001, 30_000_100, 2268));
 
@@ -688,7 +689,7 @@ fn resolve_gm_planet_picks_min_system_deterministically_and_fails_closed_without
         )
         .expect("handled")
         .expect_err("missing SDE P0 resources must fail closed rather than defaulting to 2268");
-        assert_eq!(no_p0_err.code, "CustomInfo");
+        assert_eq!(no_p0_err.code, "NotFound");
         assert!(no_p0_err.message.contains("No P0 resources available on planet"));
     }
 }

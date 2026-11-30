@@ -225,8 +225,8 @@ async fn test_planet_mgr_colony_queries_and_network_updates() {
 
     let missing_pin = rpc(&ctx, &mut sess, "planetMgr", "GetPin", &[PyRep::Integer(JITA_PLANET_ID), PyRep::Integer(999_999)])
         .await
-        .expect_err("PinNotFound");
-    assert_eq!(missing_pin.code, "PinNotFound");
+        .expect_err("PinDoesNotExist");
+    assert_eq!(missing_pin.code, "PinDoesNotExist");
 
     // 4. GetExtractorsForPlanet
     let ext_rep = rpc(&ctx, &mut sess, "planetMgr", "GetExtractorsForPlanet", &[PyRep::Integer(JITA_PLANET_ID)])
@@ -282,8 +282,8 @@ async fn test_planet_mgr_colony_queries_and_network_updates() {
 
     let err_after = rpc(&ctx, &mut sess, "planetMgr", "GetColony", &[PyRep::Integer(JITA_PLANET_ID)])
         .await
-        .expect_err("ColonyNotFound after abandon");
-    assert_eq!(err_after.code, "ColonyNotFound");
+        .expect_err("NotFound after abandon");
+    assert_eq!(err_after.code, "NotFound");
 
     let cc_lvl_after = rpc(&ctx, &mut sess, "planetMgr", "GetCommandCenterLevel", &[PyRep::Integer(JITA_PLANET_ID)])
         .await
@@ -398,8 +398,8 @@ async fn test_planet_mgr_resource_info_and_planet_queries() {
 
     let invalid_res = rpc(&ctx, &mut sess, "planetMgr", "GetResourceData", &[PyRep::Integer(JITA_PLANET_ID), PyRep::Integer(99999)])
         .await
-        .expect_err("InvalidPlanetResource");
-    assert_eq!(invalid_res.code, "InvalidPlanetResource");
+        .expect_err("InvalidArgument");
+    assert_eq!(invalid_res.code, "InvalidArgument");
 
     // 4. GetPlanetInfo before colony deployment
     let planet_info_before = rpc(&ctx, &mut sess, "planetMgr", "GetPlanetInfo", &[PyRep::Integer(JITA_PLANET_ID)])

@@ -143,7 +143,7 @@ fn decryptor_overlap_schematics_restore_flag_and_finalize_job_branches() {
     }
     ctx.sde = Arc::new(sde);
 
-    assert_eq!(resolve_decryptor_modifiers(&ctx, 950_001).unwrap_err().code, "InvalidDecryptor");
+    assert_eq!(resolve_decryptor_modifiers(&ctx, 950_001).unwrap_err().code, "RamInventionWrongDecryptor");
     assert_eq!(resolve_decryptor_modifiers(&ctx, 950_002).unwrap(), (1.0, 0.0, 0.0, 3));
 
     assert_eq!(pi_schematic_recipe(&ctx.sde, 901), None);
@@ -206,7 +206,7 @@ fn decryptor_overlap_schematics_restore_flag_and_finalize_job_branches() {
     job.activity_id = 8;
     assert_eq!(
         finalize_completed_industry_job_response(&ctx, 90_000_001, "CompleteJob", 701, 0, 587, &job).unwrap_err().code,
-        "InventionAttemptFailed"
+        "RamInventionJobFailed"
     );
     let inv_ok = finalize_completed_industry_job_response(&ctx, 90_000_001, "CompleteJob", 701, 8888, 587, &job).unwrap();
     assert_eq!(inv_ok.dict_get("inventionSucceeded").unwrap().as_bool(), Some(true));
@@ -225,25 +225,25 @@ fn resolve_sde_planet_p0_extraction_and_planet_mgr_edge_cases() {
         .unwrap()
         .type_id;
 
-    assert_eq!(resolve_sde_planet_p0_extraction(&ctx, sys_id, -999, None).unwrap_err().code, "PlanetNotInCurrentSystem");
+    assert_eq!(resolve_sde_planet_p0_extraction(&ctx, sys_id, -999, None).unwrap_err().code, "InvalidArgument");
     assert!(list_sde_planet_p0_resources(&ctx, sys_id, -999).is_empty());
 
     let mut sde = (*ctx.sde).clone();
     sde.types.retain(|_, t| t.group_id != 1026);
     ctx.sde = Arc::new(sde.clone());
-    assert_eq!(resolve_sde_planet_p0_extraction(&ctx, sys_id, planet_id, None).unwrap_err().code, "UncolonizablePlanetType");
+    assert_eq!(resolve_sde_planet_p0_extraction(&ctx, sys_id, planet_id, None).unwrap_err().code, "InvalidArgument");
 
     let mut sess = char_session(90_000_001, 98_000_001);
     assert_eq!(
         call_pi_err(&ctx, &mut sess, "planetMgr", "GetPlanetResourceInfo", &[PyRep::Integer(planet_id)], None).code,
-        "UncolonizablePlanetType"
+        "InvalidArgument"
     );
 
     for (attrs, expected) in [
-        (vec![(ATTR_PLANET_RESTRICTION, f64::from(planet_type_id))], "MissingPlanetRawResource"),
+        (vec![(ATTR_PLANET_RESTRICTION, f64::from(planet_type_id))], "InvariantViolation"),
         (
             vec![(ATTR_PLANET_RESTRICTION, f64::from(planet_type_id)), (ATTR_HARVESTER_TYPE, 960_099.0)],
-            "MissingPinExtractionQuantity",
+            "InvariantViolation",
         ),
         (
             vec![
@@ -251,7 +251,7 @@ fn resolve_sde_planet_p0_extraction_and_planet_mgr_edge_cases() {
                 (ATTR_HARVESTER_TYPE, 960_099.0),
                 (ATTR_PIN_EXTRACTION_QUANTITY, 1000.0),
             ],
-            "MissingPinCycleTime",
+            "InvariantViolation",
         ),
         (
             vec![
@@ -260,7 +260,7 @@ fn resolve_sde_planet_p0_extraction_and_planet_mgr_edge_cases() {
                 (ATTR_PIN_EXTRACTION_QUANTITY, 1000.0),
                 (ATTR_PIN_CYCLE_TIME, 300.0),
             ],
-            "MissingPlanetRawResource",
+            "InvariantViolation",
         ),
     ] {
         sde.types.insert(960_001, make_inv_type(960_001, 1026, attrs.into_iter().collect()));
@@ -270,13 +270,13 @@ fn resolve_sde_planet_p0_extraction_and_planet_mgr_edge_cases() {
 
     sde.types.insert(960_099, make_inv_type(960_099, 1032, HashMap::new()));
     ctx.sde = Arc::new(sde.clone());
-    assert_eq!(resolve_sde_planet_p0_extraction(&ctx, sys_id, planet_id, Some(960_001)).unwrap_err().code, "MissingExportTaxMultiplier");
+    assert_eq!(resolve_sde_planet_p0_extraction(&ctx, sys_id, planet_id, Some(960_001)).unwrap_err().code, "InvariantViolation");
 
     sde.types.insert(960_099, make_inv_type(960_099, 1032, HashMap::from([(ATTR_EXPORT_TAX_MULTIPLIER, 5.0)])));
     ctx.sde = Arc::new(sde);
     assert_eq!(resolve_sde_planet_p0_extraction(&ctx, sys_id, planet_id, Some(960_099)).unwrap(), (960_099, 300, 1000, 5.0));
 
-    let invalid_planet = "InvalidPlanetID";
+    let invalid_planet = "InvalidArgument";
     for m in ["GetPlanetInfo", "GetPlanetResourceInfo", "GetResourceData"] {
         assert_eq!(call_pi_err(&ctx, &mut sess, "planetMgr", m, &[], None).code, invalid_planet);
         assert_eq!(call_pi_err(&ctx, &mut sess, "planetMgr", m, &[PyRep::Integer(-999)], None).code, invalid_planet);
@@ -294,7 +294,7 @@ fn resolve_sde_planet_p0_extraction_and_planet_mgr_edge_cases() {
     };
     assert_eq!(
         call_pi_err(&ctx, &mut sess, "planetMgr", "GetResourceData", &[PyRep::Integer(888_888)], Some(&bound)).code,
-        "InvalidPlanetResource"
+        "InvalidArgument"
     );
 
     ctx.db.with_mut_snapshot(|snap| {
@@ -413,18 +413,18 @@ fn industry_job_queries_permissions_and_monitor_branches() {
     assert_eq!(counts.dict_get("researchUsed"), Some(&PyRep::Integer(1)));
     assert_eq!(counts.dict_get("reactionsUsed"), Some(&PyRep::Integer(1)));
 
-    assert_eq!(call_job_err(&ctx, &mut sess_a, "industryManager", "GetJob", &[PyRep::Integer(999_999)]).code, "JobNotFound");
-    assert_eq!(call_job_err(&ctx, &mut sess_b, "industryManager", "GetJob", &[PyRep::Integer(601)]).code, "JobOwnershipViolation");
-    assert_eq!(call_job_err(&ctx, &mut sess_b, "industryManager", "GetJobsByOwner", &[PyRep::Integer(char_a)]).code, "OwnerAccessDenied");
+    assert_eq!(call_job_err(&ctx, &mut sess_a, "industryManager", "GetJob", &[PyRep::Integer(999_999)]).code, "IndustryJobNotFound");
+    assert_eq!(call_job_err(&ctx, &mut sess_b, "industryManager", "GetJob", &[PyRep::Integer(601)]).code, "IndustryJobAccessDenied");
+    assert_eq!(call_job_err(&ctx, &mut sess_b, "industryManager", "GetJobsByOwner", &[PyRep::Integer(char_a)]).code, "IndustryJobAccessDenied");
 
     let mut gm_sess = sess_b.clone();
     gm_sess.role = service_roles::ROLE_GM_MASK;
     let gm_jobs = handle_industry_job_queries(&ctx, &mut gm_sess, "industryManager", "GetJobsByOwner", &[PyRep::Integer(char_a)], &HashMap::new()).unwrap().unwrap();
     assert!(matches!(gm_jobs, PyRep::List(v) if v.len() == 3));
 
-    assert_eq!(call_job_err(&ctx, &mut sess_a, "industryMonitor", "ConnectJob", &[]).code, "InvalidArguments");
-    assert_eq!(call_job_err(&ctx, &mut sess_a, "industryMonitor", "ConnectJob", &[PyRep::String("bad".into())]).code, "InvalidArguments");
-    assert_eq!(call_job_err(&ctx, &mut sess_a, "industryMonitor", "ConnectJob", &[PyRep::Integer(999_999)]).code, "JobNotFound");
+    assert_eq!(call_job_err(&ctx, &mut sess_a, "industryMonitor", "ConnectJob", &[]).code, "InvalidArgument");
+    assert_eq!(call_job_err(&ctx, &mut sess_a, "industryMonitor", "ConnectJob", &[PyRep::String("bad".into())]).code, "InvalidArgument");
+    assert_eq!(call_job_err(&ctx, &mut sess_a, "industryMonitor", "ConnectJob", &[PyRep::Integer(999_999)]).code, "IndustryJobNotFound");
 
     let corp_job_kv = PyRep::keyval([
         ("inputLocationID", PyRep::Integer(station_id)),
@@ -445,7 +445,7 @@ fn industry_job_queries_permissions_and_monitor_branches() {
 
     assert_eq!(call_job_err(&ctx, &mut sess_b, "industryMonitor", "DisconnectJob", &[PyRep::Integer(mon_id)]).code, "CrpAccessDenied");
     assert_eq!(call_job_err(&ctx, &mut sess_b, "industryMonitor", "DisconnectJob", &[PyRep::Integer(601)]).code, "CrpAccessDenied");
-    assert_eq!(call_job_err(&ctx, &mut sess_a, "industryMonitor", "DisconnectJob", &[PyRep::Integer(999_999)]).code, "JobNotFound");
+    assert_eq!(call_job_err(&ctx, &mut sess_a, "industryMonitor", "DisconnectJob", &[PyRep::Integer(999_999)]).code, "IndustryJobNotFound");
 
     let disc_job = handle_industry_job_queries(&ctx, &mut sess_a, "industryMonitor", "DisconnectJob", &[PyRep::Integer(601)], &HashMap::new()).unwrap().unwrap();
     assert_eq!(disc_job.dict_get("unsubscribed"), Some(&PyRep::Bool(true)));
@@ -853,7 +853,7 @@ fn industry_manager_corp_rbac_db_first_and_cross_owner_isolation() {
     let mut s_mgr = char_session(char_factory_mgr, corp_a);
     assert_eq!(
         call_job_err(&ctx, &mut s_mgr, "industryManager", "GetJob", &[PyRep::Integer(personal_job_id)]).code,
-        "JobOwnershipViolation"
+        "IndustryJobAccessDenied"
     );
     assert_eq!(
         call_job_err(
@@ -864,13 +864,13 @@ fn industry_manager_corp_rbac_db_first_and_cross_owner_isolation() {
             &[PyRep::Integer(char_regular)],
         )
         .code,
-        "OwnerAccessDenied"
+        "IndustryJobAccessDenied"
     );
 
     // Same-corp member without roles & unrelated roles: denied on both GetJob and GetJobsByOwner(corp_a).
     assert_eq!(
         call_job_err(&ctx, &mut s_reg, "industryManager", "GetJob", &[PyRep::Integer(corp_job_id)]).code,
-        "JobOwnershipViolation"
+        "IndustryJobAccessDenied"
     );
     assert_eq!(
         call_job_err(
@@ -881,7 +881,7 @@ fn industry_manager_corp_rbac_db_first_and_cross_owner_isolation() {
             &[PyRep::Integer(corp_a)],
         )
         .code,
-        "OwnerAccessDenied"
+        "IndustryJobAccessDenied"
     );
 
     let mut s_station = char_session(char_station_mgr, corp_a);
@@ -889,7 +889,7 @@ fn industry_manager_corp_rbac_db_first_and_cross_owner_isolation() {
         eve_db::corp_roles::ROLE_STATION_MANAGER | eve_db::corp_roles::ROLE_ACCOUNTANT;
     assert_eq!(
         call_job_err(&ctx, &mut s_station, "industryManager", "GetJob", &[PyRep::Integer(corp_job_id)]).code,
-        "JobOwnershipViolation"
+        "IndustryJobAccessDenied"
     );
     assert_eq!(
         call_job_err(
@@ -900,7 +900,7 @@ fn industry_manager_corp_rbac_db_first_and_cross_owner_isolation() {
             &[PyRep::Integer(corp_a)],
         )
         .code,
-        "OwnerAccessDenied"
+        "IndustryJobAccessDenied"
     );
 
     // ROLE_FACTORY_MANAGER, ROLE_DIRECTOR, and CEO: allowed on both GetJob and GetJobsByOwner(corp_a).
@@ -946,11 +946,11 @@ fn industry_manager_corp_rbac_db_first_and_cross_owner_isolation() {
     s_ex.corp_role = eve_db::corp_roles::ROLE_DIRECTOR;
     assert_eq!(
         call_job_err(&ctx, &mut s_ex, "industryManager", "GetJob", &[PyRep::Integer(ex_installer_corp_job_id)]).code,
-        "JobOwnershipViolation"
+        "IndustryJobAccessDenied"
     );
     assert_eq!(
         call_job_err(&ctx, &mut s_ex, "industryManager", "GetJobsByOwner", &[PyRep::Integer(corp_a)]).code,
-        "OwnerAccessDenied"
+        "IndustryJobAccessDenied"
     );
     // Personal query for ex-installer returns only their personal job, never their old corp job.
     let ex_personal = handle_industry_job_queries(
@@ -977,11 +977,11 @@ fn industry_manager_corp_rbac_db_first_and_cross_owner_isolation() {
     s_ex_real.corp_role = eve_db::corp_roles::ROLE_DIRECTOR;
     assert_eq!(
         call_job_err(&ctx, &mut s_ex_real, "industryManager", "GetJob", &[PyRep::Integer(corp_job_id)]).code,
-        "JobOwnershipViolation"
+        "IndustryJobAccessDenied"
     );
     assert_eq!(
         call_job_err(&ctx, &mut s_ex_real, "industryManager", "GetJobsByOwner", &[PyRep::Integer(corp_a)]).code,
-        "OwnerAccessDenied"
+        "IndustryJobAccessDenied"
     );
 
     // Character not present in corp_a.members is denied even if character/member_roles point at corp_a.
@@ -989,11 +989,11 @@ fn industry_manager_corp_rbac_db_first_and_cross_owner_isolation() {
     s_non_member.corp_role = eve_db::corp_roles::ROLE_DIRECTOR;
     assert_eq!(
         call_job_err(&ctx, &mut s_non_member, "industryManager", "GetJob", &[PyRep::Integer(corp_job_id)]).code,
-        "JobOwnershipViolation"
+        "IndustryJobAccessDenied"
     );
     assert_eq!(
         call_job_err(&ctx, &mut s_non_member, "industryManager", "GetJobsByOwner", &[PyRep::Integer(corp_a)]).code,
-        "OwnerAccessDenied"
+        "IndustryJobAccessDenied"
     );
 
     // Member with DB roles == 0 and stale session.corp_role = ROLE_DIRECTOR is denied.
@@ -1001,11 +1001,11 @@ fn industry_manager_corp_rbac_db_first_and_cross_owner_isolation() {
     s_dropped.corp_role = eve_db::corp_roles::ROLE_DIRECTOR;
     assert_eq!(
         call_job_err(&ctx, &mut s_dropped, "industryManager", "GetJob", &[PyRep::Integer(corp_job_id)]).code,
-        "JobOwnershipViolation"
+        "IndustryJobAccessDenied"
     );
     assert_eq!(
         call_job_err(&ctx, &mut s_dropped, "industryManager", "GetJobsByOwner", &[PyRep::Integer(corp_a)]).code,
-        "OwnerAccessDenied"
+        "IndustryJobAccessDenied"
     );
 
     // Same-corp member omitted from BOTH corp.member_roles and corp_role_assignments
@@ -1023,11 +1023,11 @@ fn industry_manager_corp_rbac_db_first_and_cross_owner_isolation() {
         eve_db::corp_roles::ROLE_DIRECTOR | eve_db::corp_roles::ROLE_FACTORY_MANAGER;
     assert_eq!(
         call_job_err(&ctx, &mut s_omitted, "industryManager", "GetJob", &[PyRep::Integer(corp_job_id)]).code,
-        "JobOwnershipViolation"
+        "IndustryJobAccessDenied"
     );
     assert_eq!(
         call_job_err(&ctx, &mut s_omitted, "industryManager", "GetJobsByOwner", &[PyRep::Integer(corp_a)]).code,
-        "OwnerAccessDenied"
+        "IndustryJobAccessDenied"
     );
     let snap_after_omitted = ctx.db.with_snapshot(|snap| snap.clone());
     assert_eq!(snap_before_omitted, snap_after_omitted);
@@ -1037,15 +1037,15 @@ fn industry_manager_corp_rbac_db_first_and_cross_owner_isolation() {
     s_npc.corp_role = eve_db::corp_roles::ROLE_DIRECTOR;
     assert_eq!(
         call_job_err(&ctx, &mut s_npc, "industryManager", "GetJob", &[PyRep::Integer(npc_corp_job_id)]).code,
-        "JobOwnershipViolation"
+        "IndustryJobAccessDenied"
     );
     assert_eq!(
         call_job_err(&ctx, &mut s_npc, "industryManager", "GetJobsByOwner", &[PyRep::Integer(npc_corp)]).code,
-        "OwnerAccessDenied"
+        "IndustryJobAccessDenied"
     );
     assert_eq!(
         call_job_err(&ctx, &mut s_npc, "industryManager", "GetJobsByOwner", &[PyRep::Integer(0)]).code,
-        "OwnerAccessDenied"
+        "IndustryJobAccessDenied"
     );
 
     let mut s_uninserted = char_session(char_uninserted, uninserted_corp);
@@ -1059,7 +1059,7 @@ fn industry_manager_corp_rbac_db_first_and_cross_owner_isolation() {
             &[PyRep::Integer(uninserted_corp)],
         )
         .code,
-        "OwnerAccessDenied"
+        "IndustryJobAccessDenied"
     );
 }
 
@@ -1320,11 +1320,11 @@ fn industry_manager_get_job_get_jobs_by_owner_and_counts_are_read_pure() {
     // Error reads also perform zero DB writes.
     assert_eq!(
         call_job_err(&ctx, &mut s_outsider, "industryManager", "GetJob", &[PyRep::Integer(corp_job_id)]).code,
-        "JobOwnershipViolation"
+        "IndustryJobAccessDenied"
     );
     assert_eq!(
         call_job_err(&ctx, &mut s_outsider, "industryManager", "GetJob", &[PyRep::Integer(999_999)]).code,
-        "JobNotFound"
+        "IndustryJobNotFound"
     );
     assert_eq!(
         call_job_err(
@@ -1335,7 +1335,7 @@ fn industry_manager_get_job_get_jobs_by_owner_and_counts_are_read_pure() {
             &[PyRep::Integer(corp_id)],
         )
         .code,
-        "OwnerAccessDenied"
+        "IndustryJobAccessDenied"
     );
 
     let (snap_after, serialized_after) = snapshot_serialized();

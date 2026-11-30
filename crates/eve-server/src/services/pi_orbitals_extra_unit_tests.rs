@@ -123,16 +123,16 @@ fn flush_validation_errors_cooldown_poco_tax_and_bound_moniker_routing() {
     let mut sess = char_session(char_id, sys_id);
     assert_eq!(
         call_pi(&ctx, &mut sess, "Flush", &[PyRep::Integer(planet_id), PyRep::Integer(2268), PyRep::Integer(1)], None).unwrap_err().code,
-        "ClientSchematicOverrideForbidden"
+        "InvalidArgument"
     );
-    assert_eq!(call_pi(&ctx, &mut sess, "Flush", &[], None).unwrap_err().code, "InvalidPlanetID");
+    assert_eq!(call_pi(&ctx, &mut sess, "Flush", &[], None).unwrap_err().code, "InvalidArgument");
     assert_eq!(
         call_pi(&ctx, &mut sess, "Flush", &[PyRep::Integer(planet_id), PyRep::Integer(34)], None).unwrap_err().code,
-        "ClientSchematicOverrideForbidden"
+        "InvalidArgument"
     );
     assert_eq!(
         call_pi(&ctx, &mut sess, "Flush", &[PyRep::Integer(planet_id)], None).unwrap_err().code,
-        "ColonyNotFound"
+        "NotFound"
     );
 
     // Seed colony with NO pins so Flush takes the direct orbital export tax path (`ext_idx.is_none()`)
@@ -186,12 +186,12 @@ fn flush_validation_errors_cooldown_poco_tax_and_bound_moniker_routing() {
     sess.solar_system_id = Some(30_000_144);
     assert_eq!(
         call_pi(&ctx, &mut sess, "Flush", &[PyRep::Integer(planet_id)], None).unwrap_err().code,
-        "ColonyNotInCurrentSystem"
+        "CannotExportNotInSameSolarSystem"
     );
     sess.solar_system_id = Some(sys_id);
     assert_eq!(
         call_pi(&ctx, &mut sess, "Flush", &[PyRep::Integer(planet_id)], None).unwrap_err().code,
-        "InsufficientFunds"
+        "NotEnoughMoney"
     );
 
     ctx.db.with_mut_snapshot(|snap| {
@@ -208,7 +208,7 @@ fn flush_validation_errors_cooldown_poco_tax_and_bound_moniker_routing() {
     assert!(flush_ok.dict_get("pocoExportTaxISK").and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0);
     assert_eq!(flush_ok.dict_get("deliveredItemID").and_then(|v| v.as_i64()), Some(planet_id));
     assert!(ctx.db.with_snapshot(|s| s.corporations[&poco_corp_id].master_wallet_balance()) > IskCents::from_isk(1_000));
-    assert_eq!(call_pi(&ctx, &mut sess, "Flush", &[], Some(&bound)).unwrap_err().code, "ExtractorCycleNotReady");
+    assert_eq!(call_pi(&ctx, &mut sess, "Flush", &[], Some(&bound)).unwrap_err().code, "CannotInstallExtractorNotReady");
 }
 
 #[test]
@@ -222,22 +222,22 @@ fn upgrade_transfer_launch_import_and_delete_launch_edge_cases() {
     let mut sess = char_session(char_id, sys_id);
     let bound = make_bound(char_id, planet_id);
 
-    assert_eq!(call_pi(&ctx, &mut sess, "UpgradeCommandCenter", &[], None).unwrap_err().code, "InvalidPlanetID");
+    assert_eq!(call_pi(&ctx, &mut sess, "UpgradeCommandCenter", &[], None).unwrap_err().code, "InvalidArgument");
     assert_eq!(
         call_pi(&ctx, &mut sess, "UpgradeCommandCenter", &[PyRep::Integer(planet_id)], None).unwrap_err().code,
-        "InvalidCommandCenterLevel"
+        "InvalidArgument"
     );
     for bad_lvl in [0, 6] {
         assert_eq!(
             call_pi(&ctx, &mut sess, "UpgradeCommandCenter", &[PyRep::Integer(bad_lvl)], Some(&bound)).unwrap_err().code,
-            "InvalidCommandCenterLevel"
+            "InvalidArgument"
         );
     }
-    assert_eq!(call_pi(&ctx, &mut sess, "UserTransferCommodities", &[], None).unwrap_err().code, "InvalidPlanetID");
-    assert_eq!(call_pi(&ctx, &mut sess, "UserLaunchCommodities", &[], None).unwrap_err().code, "InvalidPlanetID");
+    assert_eq!(call_pi(&ctx, &mut sess, "UserTransferCommodities", &[], None).unwrap_err().code, "InvalidArgument");
+    assert_eq!(call_pi(&ctx, &mut sess, "UserLaunchCommodities", &[], None).unwrap_err().code, "InvalidArgument");
     assert_eq!(
         call_pi(&ctx, &mut sess, "UserLaunchCommodities", &[PyRep::Integer(0), PyRep::Integer(10), PyRep::String("Hangar".into())], Some(&bound)).unwrap_err().code,
-        "InvalidRoutingParameters"
+        "InvalidArgument"
     );
 
     ctx.db.with_mut_snapshot(|snap| {
@@ -271,23 +271,23 @@ fn upgrade_transfer_launch_import_and_delete_launch_edge_cases() {
 
     assert_eq!(
         call_pi(&ctx, &mut sess, "UserLaunchCommodities", &[PyRep::Integer(999), PyRep::Integer(3645), PyRep::Integer(10)], Some(&bound)).unwrap_err().code,
-        "PinNotFound"
+        "PinDoesNotExist"
     );
     assert_eq!(
         call_pi(&ctx, &mut sess, "UserLaunchCommodities", &[PyRep::Integer(402), PyRep::Integer(3645), PyRep::Integer(10)], Some(&bound)).unwrap_err().code,
-        "InvalidPinTypeForLaunch"
+        "InvalidPinType"
     );
     assert_eq!(
         call_pi(&ctx, &mut sess, "UserLaunchCommodities", &[PyRep::Integer(401), PyRep::Integer(3645), PyRep::Integer(5_000)], Some(&bound)).unwrap_err().code,
-        "CommandCenterLaunchCapacityExceeded"
+        "CannotExportNotEnoughSpace"
     );
     assert_eq!(
         call_pi(&ctx, &mut sess, "UserLaunchCommodities", &[PyRep::Integer(3645), PyRep::Integer(100_000), PyRep::String("CustomsOffice".into())], Some(&bound)).unwrap_err().code,
-        "LaunchpadCapacityExceeded"
+        "CannotExportNotEnoughSpace"
     );
     assert_eq!(
         call_pi(&ctx, &mut sess, "UserLaunchCommodities", &[PyRep::Integer(3645), PyRep::Integer(600), PyRep::String("Hangar".into())], Some(&bound)).unwrap_err().code,
-        "InsufficientCommoditiesForRouting"
+        "CannotExportCommodityNotEnough"
     );
 
     let hangar_launch = call_pi(
@@ -299,12 +299,12 @@ fn upgrade_transfer_launch_import_and_delete_launch_edge_cases() {
 
     assert_eq!(
         call_pi(&ctx, &mut sess, "UserLaunchCommodities", &[PyRep::Integer(3645), PyRep::Integer(5_000), PyRep::String("ImportToColony".into())], Some(&bound)).unwrap_err().code,
-        "LaunchpadCapacityExceeded"
+        "CannotImportNotEnoughWarehouseSpace"
     );
 
     // DeleteLaunch error cases: invalid ID, not found, wrong owner, non-planetary item, wrong bound planet
-    assert_eq!(call_pi(&ctx, &mut sess, "DeleteLaunch", &[PyRep::Integer(0)], None).unwrap_err().code, "InvalidLaunchID");
-    assert_eq!(call_pi(&ctx, &mut sess, "DeleteLaunch", &[PyRep::Integer(999_999_999)], None).unwrap_err().code, "LaunchNotFound");
+    assert_eq!(call_pi(&ctx, &mut sess, "DeleteLaunch", &[PyRep::Integer(0)], None).unwrap_err().code, "InvalidArgument");
+    assert_eq!(call_pi(&ctx, &mut sess, "DeleteLaunch", &[PyRep::Integer(999_999_999)], None).unwrap_err().code, "NotFound");
 
     ctx.db.with_mut_snapshot(|snap| {
         for (iid, tid, owner, loc) in [
@@ -351,11 +351,11 @@ fn upgrade_transfer_launch_import_and_delete_launch_edge_cases() {
             .or_default()
             .planet_id = Some(planet_id);
     });
-    assert_eq!(call_pi(&ctx, &mut sess, "DeleteLaunch", &[PyRep::Integer(888_101)], None).unwrap_err().code, "LaunchAccessDenied");
-    assert_eq!(call_pi(&ctx, &mut sess, "DeleteLaunch", &[PyRep::Integer(888_102)], None).unwrap_err().code, "InvalidLaunchID");
-    assert_eq!(call_pi(&ctx, &mut sess, "DeleteLaunch", &[PyRep::Integer(888_103)], Some(&bound)).unwrap_err().code, "LaunchNotFound");
-    assert_eq!(call_pi(&ctx, &mut sess, "DeleteLaunch", &[PyRep::Integer(888_104)], Some(&bound)).unwrap_err().code, "InvalidLaunchID");
-    assert_eq!(call_pi(&ctx, &mut sess, "DeleteLaunch", &[PyRep::Integer(888_105)], Some(&bound)).unwrap_err().code, "InvalidLaunchID");
+    assert_eq!(call_pi(&ctx, &mut sess, "DeleteLaunch", &[PyRep::Integer(888_101)], None).unwrap_err().code, "CannotDestroyLaunchNotYours");
+    assert_eq!(call_pi(&ctx, &mut sess, "DeleteLaunch", &[PyRep::Integer(888_102)], None).unwrap_err().code, "InvalidArgument");
+    assert_eq!(call_pi(&ctx, &mut sess, "DeleteLaunch", &[PyRep::Integer(888_103)], Some(&bound)).unwrap_err().code, "NotFound");
+    assert_eq!(call_pi(&ctx, &mut sess, "DeleteLaunch", &[PyRep::Integer(888_104)], Some(&bound)).unwrap_err().code, "InvalidArgument");
+    assert_eq!(call_pi(&ctx, &mut sess, "DeleteLaunch", &[PyRep::Integer(888_105)], Some(&bound)).unwrap_err().code, "InvalidArgument");
     assert_eq!(call_pi(&ctx, &mut sess, "DeleteLaunch", &[PyRep::Integer(888_106)], Some(&bound)).unwrap_err().code, "ItemLocked");
     let launches_bound = call_pi(&ctx, &mut sess, "GetMyLaunchesDetails", &[], Some(&bound)).unwrap();
     let launches_text = format!("{launches_bound:?}");
@@ -376,10 +376,10 @@ fn program_result_cancel_revert_ticking_and_moniker_properties() {
         "CancelInstallProgram", "RevertChanges", "StartTicking", "GetProgramResultInfo",
         "GetLocalDistributionReport", "celestialIndex", "id",
     ] {
-        assert_eq!(call_pi(&ctx, &mut sess, m, &[], None).unwrap_err().code, "InvalidPlanetID");
+        assert_eq!(call_pi(&ctx, &mut sess, m, &[], None).unwrap_err().code, "InvalidArgument");
     }
     for m in ["CancelInstallProgram", "RevertChanges", "StartTicking"] {
-        assert_eq!(call_pi(&ctx, &mut sess, m, &[], Some(&bound)).unwrap_err().code, "ColonyNotFound");
+        assert_eq!(call_pi(&ctx, &mut sess, m, &[], Some(&bound)).unwrap_err().code, "NotFound");
     }
 
     ctx.db.with_mut_snapshot(|snap| {
@@ -427,7 +427,7 @@ fn program_result_cancel_revert_ticking_and_moniker_properties() {
 
     assert_eq!(
         call_pi(&ctx, &mut sess, "CancelInstallProgram", &[PyRep::Integer(999)], Some(&bound)).unwrap_err().code,
-        "PinNotFound"
+        "PinDoesNotExist"
     );
     assert_eq!(
         call_pi(&ctx, &mut sess, "CancelInstallProgram", &[PyRep::Integer(502)], Some(&bound)).unwrap(),
@@ -522,10 +522,10 @@ async fn transfer_launch_import_export_and_sim_remaining_branches() {
         )
         .unwrap_err()
         .code,
-        "ColonyNotFound"
+        "CannotExportNoColony"
     );
 
-    // ColonyNotInCurrentSystem on bound CustomsOffice launch, whereas V24 Command Center rocket launches succeed remotely & while docked
+    // CannotExportNotInSameSolarSystem on bound CustomsOffice launch, whereas V24 Command Center rocket launches succeed remotely & while docked
     sess.solar_system_id = Some(30_000_144);
     assert_eq!(
         call_pi(
@@ -537,7 +537,7 @@ async fn transfer_launch_import_export_and_sim_remaining_branches() {
         )
         .unwrap_err()
         .code,
-        "ColonyNotInCurrentSystem"
+        "CannotExportNotInSameSolarSystem"
     );
     // Remote + docked V24 Command Center multi-commodity launch succeeds & populates Blue FileTime + commodities dict in GetMyLaunchesDetails
     ctx.db.with_mut_snapshot(|snap| {
@@ -548,7 +548,7 @@ async fn transfer_launch_import_export_and_sim_remaining_branches() {
         save_pi_network(snap, char_id, planet_id, &net);
     });
     sess.station_id = Some(60_003_760);
-    // Docked CustomsOffice / Launchpad in same system is rejected with NotInSpace
+    // Docked CustomsOffice / Launchpad in same system is rejected with InvalidState
     sess.solar_system_id = Some(sys_id);
     for docked_call in [
         vec![PyRep::Integer(3645), PyRep::Integer(5), PyRep::String("CustomsOffice".into())],
@@ -557,7 +557,7 @@ async fn transfer_launch_import_export_and_sim_remaining_branches() {
     ] {
         assert_eq!(
             call_pi(&ctx, &mut sess, "UserLaunchCommodities", &docked_call, Some(&bound)).unwrap_err().code,
-            "NotInSpace"
+            "InvalidState"
         );
     }
     // Docked + remote V24 Command Center multi-stack rocket launch succeeds and returns Blue FileTime
@@ -665,7 +665,7 @@ async fn transfer_launch_import_export_and_sim_remaining_branches() {
         )
         .unwrap_err()
         .code,
-        "PinNotFound"
+        "PinDoesNotExist"
     );
     ctx.db.with_mut_snapshot(|snap| {
         snap.items.insert(
@@ -691,7 +691,7 @@ async fn transfer_launch_import_export_and_sim_remaining_branches() {
         )
         .unwrap_err()
         .code,
-        "InsufficientFunds"
+        "NotEnoughMoney"
     );
     assert_eq!(
         call_pi(
@@ -703,7 +703,7 @@ async fn transfer_launch_import_export_and_sim_remaining_branches() {
         )
         .unwrap_err()
         .code,
-        "InsufficientFunds"
+        "NotEnoughMoney"
     );
 
     // Empty network: PinNotFound for Import and Export + dummy pin in GetLocalDistributionReport (`L563, 649, 1243`)
@@ -745,7 +745,7 @@ async fn transfer_launch_import_export_and_sim_remaining_branches() {
         )
         .unwrap_err()
         .code,
-        "PinNotFound"
+        "PinDoesNotExist"
     );
     assert_eq!(
         call_pi(
@@ -757,7 +757,7 @@ async fn transfer_launch_import_export_and_sim_remaining_branches() {
         )
         .unwrap_err()
         .code,
-        "PinNotFound"
+        "PinDoesNotExist"
     );
     assert!(call_pi(&ctx, &mut sess, "StartTicking", &[], Some(&empty_bound)).is_ok());
     assert!(call_pi(&ctx, &mut sess, "GetLocalDistributionReport", &[PyRep::Integer(999)], Some(&empty_bound)).is_ok());
@@ -776,4 +776,72 @@ async fn transfer_launch_import_export_and_sim_remaining_branches() {
         &[PyRep::Integer(1), PyRep::Integer(2268)],
         Some(&empty_bound),
     ).is_ok());
+}
+
+#[test]
+fn pi_services_never_hit_unmapped_custom_info_fallback() {
+    use crate::services::industry_pi::{handle as handle_industry_pi, pi_orbital_registry::handle_pi_orbital_registry};
+
+    let ctx = make_ctx();
+    let (sys_id, planet_id) = (30_000_142_u32, 40_009_082_i64);
+    let char_id = 90_000_001;
+    let kw = HashMap::new();
+    let mut sess = char_session(char_id, sys_id);
+    let mut unauth_sess = SessionState::default();
+    let mut non_gm_sess = char_session(char_id, sys_id);
+
+    let assert_no_fallback = |svc: &str, meth: &str, err: BridgeRpcError| {
+        assert!(
+            err.client_error.is_some(),
+            "{svc}.{meth} returned BridgeRpcError with client_error: None -> {err:?}"
+        );
+        let mapped = err.to_client_error_mapped(svc, meth);
+        assert!(
+            !mapped.used_unmapped_custom_info_fallback,
+            "{svc}.{meth} hit unmapped CustomInfo fallback: err={err:?}, mapped={mapped:?}"
+        );
+    };
+
+    for (svc, meth, args) in [
+        ("planetMgr", "GetPlanetInfo", vec![]),
+        ("planetMgr", "GetResourceData", vec![]),
+        ("planetMgr", "GetColony", vec![]),
+        ("planetMgr", "GetColony", vec![PyRep::Integer(planet_id)]),
+        ("planetMgr", "GetPin", vec![PyRep::Integer(planet_id), PyRep::Integer(1)]),
+        ("planetMgr", "UserUpdateNetwork", vec![]),
+        ("planetMgr", "UpgradeCommandCenter", vec![]),
+        ("planetMgr", "Flush", vec![PyRep::Integer(planet_id)]),
+        ("planetMgr", "UserLaunchCommodities", vec![PyRep::Integer(planet_id)]),
+        ("planetMgr", "UserTransferCommodities", vec![PyRep::Integer(planet_id)]),
+        ("planetMgr", "DeleteLaunch", vec![PyRep::Integer(0)]),
+        ("planetMgr", "DeleteLaunch", vec![PyRep::Integer(999_999_999)]),
+        ("planetMgr", "GMGetCompleteResource", vec![PyRep::Integer(planet_id)]),
+    ] {
+        let err_unauth = handle_industry_pi(&ctx, &mut unauth_sess, svc, meth, &args, &kw, None)
+            .expect("handled")
+            .expect_err("unauth error");
+        assert_no_fallback(svc, meth, err_unauth);
+
+        let err_caller = handle_industry_pi(&ctx, &mut sess, svc, meth, &args, &kw, None)
+            .expect("handled")
+            .expect_err("caller error");
+        assert_no_fallback(svc, meth, err_caller);
+    }
+
+    for (svc, meth, args) in [
+        ("planetOrbitalRegistryBroker", "GetTaxRate", vec![]),
+        ("planetOrbitalRegistryBroker", "GetSettingsInfo", vec![]),
+        ("planetOrbitalRegistryBroker", "RevertOrbitalsToInterBus", vec![]),
+        ("planetOrbitalRegistryBroker", "UpdateSettings", vec![PyRep::Integer(planet_id), PyRep::keyval([("orbitalTypeID", PyRep::Integer(4318))])]),
+    ] {
+        let err_registry = handle_pi_orbital_registry(&ctx, &mut non_gm_sess, svc, meth, &args, &kw, None)
+            .expect("handled")
+            .expect_err("error");
+        assert_no_fallback(svc, meth, err_registry);
+
+        let err_industry = handle_industry_pi(&ctx, &mut unauth_sess, svc, meth, &args, &kw, None)
+            .expect("handled")
+            .expect_err("error");
+        assert_no_fallback(svc, meth, err_industry);
+    }
 }

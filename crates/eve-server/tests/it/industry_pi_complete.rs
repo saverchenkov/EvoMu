@@ -1004,8 +1004,8 @@ async fn run_pi_full_suite() -> (Option<bool>, Option<i64>, f64, i64, i64) {
             None,
         )
         .await
-        .expect_err("Immediate second transfer must fail with ExpeditedTransferOnCooldown");
-    assert_eq!(xfer_cd_err.code, "ExpeditedTransferOnCooldown");
+        .expect_err("Immediate second transfer must fail with CannotImportExportActionsThrottled");
+    assert_eq!(xfer_cd_err.code, "CannotImportExportActionsThrottled");
 
     ctx.db.with_mut_snapshot(|snap| {
         eve_server::services::industry_pi::save_orbital_settings(
@@ -1464,7 +1464,7 @@ async fn test_p0_issues_18_and_19_industry_auth_and_pi_simulation() {
         )
         .await
         .expect_err("Remote system UserLaunchCommodities must fail");
-    assert_eq!(remote_launch_err.code, "ColonyNotInCurrentSystem");
+    assert_eq!(remote_launch_err.code, "CannotExportNotInSameSolarSystem");
 }
 
 }

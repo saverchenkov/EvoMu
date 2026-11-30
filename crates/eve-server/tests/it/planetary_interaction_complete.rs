@@ -160,7 +160,7 @@ async fn test_planetary_interaction_expedited_transfer() {
             PyRep::String("ImportToColony".into()),
         ],
     ).await.expect_err("Import with insufficient quantity must fail");
-    assert_eq!(imp_insuf.code, "InsufficientCommodityQuantity");
+    assert_eq!(imp_insuf.code, "NeedMoreItems");
 
     // Seed remaining items for 500 initial + 3000 later import
     ctx.db.with_mut_snapshot(|snap| {
@@ -192,28 +192,28 @@ async fn test_planetary_interaction_expedited_transfer() {
         &ctx, &mut sess, "planetMgr", "UserTransferCommodities",
         &[PyRep::Integer(JITA_PLANET_ID), PyRep::List(vec![PyRep::Integer(999_999), PyRep::Integer(storage_pin_id)]), comms_map(WATER_P1_TYPE_ID, 50)],
     ).await.expect_err("Source pin not found must fail");
-    assert_eq!(err_src_missing.code, "PinNotFound");
+    assert_eq!(err_src_missing.code, "PinDoesNotExist");
 
     // 2. Error: Destination pin not found
     let err_dst_missing = rpc(
         &ctx, &mut sess, "planetMgr", "UserTransferCommodities",
         &[PyRep::Integer(JITA_PLANET_ID), PyRep::List(vec![PyRep::Integer(launch_pin_id), PyRep::Integer(999_999)]), comms_map(WATER_P1_TYPE_ID, 50)],
     ).await.expect_err("Dest pin not found must fail");
-    assert_eq!(err_dst_missing.code, "PinNotFound");
+    assert_eq!(err_dst_missing.code, "PinDoesNotExist");
 
     // 3. Error: No link between pins
     let err_no_link = rpc(
         &ctx, &mut sess, "planetMgr", "UserTransferCommodities",
         &[PyRep::Integer(JITA_PLANET_ID), PyRep::List(vec![PyRep::Integer(launch_pin_id), PyRep::Integer(isolated_pin_id)]), comms_map(WATER_P1_TYPE_ID, 50)],
     ).await.expect_err("No link path between pins must fail");
-    assert_eq!(err_no_link.code, "NoLinkBetweenPins");
+    assert_eq!(err_no_link.code, "RouteFailedValidationLinkDoesNotExist");
 
     // 4. Error: Insufficient commodity in source pin (source has 500, request 1000)
     let err_insuf = rpc(
         &ctx, &mut sess, "planetMgr", "UserTransferCommodities",
         &[PyRep::Integer(JITA_PLANET_ID), PyRep::List(vec![PyRep::Integer(launch_pin_id), PyRep::Integer(storage_pin_id)]), comms_map(WATER_P1_TYPE_ID, 1_000)],
     ).await.expect_err("Insufficient commodity must fail");
-    assert_eq!(err_insuf.code, "InsufficientCommodityStorage");
+    assert_eq!(err_insuf.code, "RouteFailedValidationExpeditedSourceLacksCommodityQty");
 
     // 5. Error: Destination pin storage capacity full
     // Command Center has 500 m3 capacity. Transferring 3,000 units of Water (3,000 * 0.19 m3 = 570 m3) exceeds 500 m3.
@@ -226,7 +226,7 @@ async fn test_planetary_interaction_expedited_transfer() {
         &ctx, &mut sess, "planetMgr", "UserTransferCommodities",
         &[PyRep::Integer(JITA_PLANET_ID), PyRep::List(vec![PyRep::Integer(launch_pin_id), PyRep::Integer(cc_pin_id)]), comms_map(WATER_P1_TYPE_ID, 3_000)],
     ).await.expect_err("Destination full must fail");
-    assert_eq!(err_cap.code, "PinStorageFull");
+    assert_eq!(err_cap.code, "ExpeditedTransferNotEnoughSpace");
 
     // 6. Successful expedited transfer via V24 bound moniker signature (path, commodities) -> (simRet, lastRunTime)
     let expected_ft = ctx.now_blueos_filetime_ticks();
@@ -280,7 +280,7 @@ async fn test_planetary_interaction_expedited_transfer() {
         &ctx, &mut sess, "planetMgr", "UserTransferCommodities",
         &[PyRep::Integer(JITA_PLANET_ID), PyRep::List(vec![PyRep::Integer(launch_pin_id), PyRep::Integer(storage_pin_id)]), comms_map(WATER_P1_TYPE_ID, 50)],
     ).await.expect_err("Immediate repeat transfer must fail with cooldown");
-    assert_eq!(err_cd.code, "ExpeditedTransferOnCooldown");
+    assert_eq!(err_cd.code, "CannotImportExportActionsThrottled");
 
     // 8. After cooldown elapses, unbound V24 transfer (planetID, path, commodities) returns updated timestamps
     ctx.advance_secs(301);
@@ -406,7 +406,7 @@ async fn test_planetary_interaction_launch_commodities_v24() {
     )
     .await
     .expect_err("Missing pin must fail");
-    assert_eq!(err_pin_missing.code, "PinNotFound");
+    assert_eq!(err_pin_missing.code, "PinDoesNotExist");
 
     let err_pin_type = rpc(
         &ctx,
@@ -421,7 +421,7 @@ async fn test_planetary_interaction_launch_commodities_v24() {
     )
     .await
     .expect_err("Extractor pin cannot launch");
-    assert_eq!(err_pin_type.code, "InvalidPinTypeForLaunch");
+    assert_eq!(err_pin_type.code, "InvalidPinType");
 
     // Command Center launch capacity cap is 500 m3 (3,000 * 0.19 m3 = 570 m3 > 500 m3)
     let err_cc_cap = rpc(
@@ -437,7 +437,7 @@ async fn test_planetary_interaction_launch_commodities_v24() {
     )
     .await
     .expect_err("Exceeding Command Center 500 m3 cap must fail");
-    assert_eq!(err_cc_cap.code, "CommandCenterLaunchCapacityExceeded");
+    assert_eq!(err_cc_cap.code, "CannotExportNotEnoughSpace");
 
     // Empty commodities dict rejected
     let err_empty = rpc(
@@ -449,7 +449,7 @@ async fn test_planetary_interaction_launch_commodities_v24() {
     )
     .await
     .expect_err("Empty dict must fail");
-    assert_eq!(err_empty.code, "InvalidCommodity");
+    assert_eq!(err_empty.code, "PleaseSelectCommoditiesToLaunch");
 
     // Insufficient stock in pin (Launchpad only has 500, ask for 600)
     let err_insuf = rpc(
@@ -465,7 +465,7 @@ async fn test_planetary_interaction_launch_commodities_v24() {
     )
     .await
     .expect_err("Insufficient commodities in pin must fail");
-    assert_eq!(err_insuf.code, "InsufficientCommoditiesForRouting");
+    assert_eq!(err_insuf.code, "CannotExportCommodityNotEnough");
 
     // 2. Successful V24 bound multi-commodity launch while docked -> scalar Blue FileTime timestamp
     sess.solar_system_id = Some(JITA_SOLAR_SYSTEM_ID);
@@ -519,8 +519,8 @@ async fn test_planetary_interaction_launch_commodities_v24() {
         ],
     )
     .await
-    .expect_err("Docked Launchpad/CustomsOffice launch must fail with NotInSpace");
-    assert_eq!(err_docked_poco.code, "NotInSpace");
+    .expect_err("Docked Launchpad/CustomsOffice launch must fail with InvalidState");
+    assert_eq!(err_docked_poco.code, "InvalidState");
 
     // V24 dict calls cannot bypass docked Launchpad NotInSpace check by appending "Hangar"/"Storage"/"CustomsOffice"/"Skyhook"
     for dest_override in ["Hangar", "Storage", "CustomsOffice", "Skyhook"] {
@@ -538,9 +538,9 @@ async fn test_planetary_interaction_launch_commodities_v24() {
         )
         .await
         .expect_err(&format!(
-            "Docked V24 Launchpad call with '{dest_override}' override must fail with NotInSpace"
+            "Docked V24 Launchpad call with '{dest_override}' override must fail with InvalidState"
         ));
-        assert_eq!(err_override.code, "NotInSpace", "{dest_override}");
+        assert_eq!(err_override.code, "InvalidState", "{dest_override}");
     }
 
     // Immediate retry from same pin must fail with 60s LaunchOnCooldown
@@ -557,7 +557,7 @@ async fn test_planetary_interaction_launch_commodities_v24() {
     )
     .await
     .expect_err("Immediate repeat launch from same pin must hit 60s cooldown");
-    assert_eq!(err_cd.code, "LaunchOnCooldown");
+    assert_eq!(err_cd.code, "CannotLaunchCommandPinNotReady");
 
     // Inspect created multi-stack launch canister (Blue FileTime launchTime + aggregated quantity + commodities dict) & verify pin deduction
     let launches = rpc(&ctx, &mut sess, "planetMgr", "GetMyLaunchesDetails", &[PyRep::Integer(JITA_PLANET_ID)])
@@ -613,7 +613,7 @@ async fn test_planetary_interaction_launch_commodities_v24() {
     )
     .await
     .expect_err("Remote Launchpad/CustomsOffice launch must fail");
-    assert_eq!(err_remote_lp.code, "ColonyNotInCurrentSystem");
+    assert_eq!(err_remote_lp.code, "CannotExportNotInSameSolarSystem");
 
     let expected_ft_2 = ctx.now_blueos_filetime_ticks();
     let launch_rep_2 = ClientHarness::new(SessionBorrowWireTransport {
@@ -918,7 +918,7 @@ async fn test_command_center_rocket_launch_bypasses_hostile_poco_acl_and_charges
     )
     .await
     .expect_err("Launchpad launch through hostile POCO must be denied");
-    assert_eq!(err_lp.code, "CustomsOfficeAccessDenied");
+    assert_eq!(err_lp.code, "PortStandingCheckFail");
 
     // 2. Command Center rocket launch bypasses hostile POCO ACL, charges flat 15% (100 * 400 * 0.15 = 6,000 ISK),
     //    and credits 0 ISK to the POCO owner corp wallet.

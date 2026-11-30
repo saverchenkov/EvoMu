@@ -217,7 +217,9 @@ async fn test_pi_planet_info_command_center_and_colony_limit() {
             ("planetID", PyRep::Integer(amarr_planet_id)), ("resourceTypeID", PyRep::Integer(i64::from(amarr_p0_tid))),
             ("newBand", PyRep::Integer(12)),
         ])]).await.unwrap_err();
-        assert_eq!(range_err.code, "PlanetOutOfScanRange");
+        assert_eq!(range_err.code, "PISkillLevelToLowForRemoteSensingDistance");
+        assert!(range_err.client_error.is_some());
+        assert!(!range_err.to_client_error_mapped("planetMgr", "GetResourceData").used_unmapped_custom_info_fallback);
 
         ctx.db.with_mut_snapshot(|snap| {
             grant_skills(snap, char_id, &[(PLANETOLOGY_SKILL, 5), (ADV_PLANETOLOGY_SKILL, 5)]);
@@ -248,16 +250,17 @@ async fn test_pi_planet_info_command_center_and_colony_limit() {
     sess.station_id = Some(60_003_760);
     ctx.db.with_mut_snapshot(|snap| { if let Some(ch) = snap.characters.get_mut(&char_id) { ch.station_id = Some(60_003_760); } });
     let docked_err = rpc(&ctx, &mut sess, "planetMgr", "UserUpdateNetwork", &[PyRep::Integer(JITA_PLANET_ID), PyRep::List(vec![cmd_pin_tup(0, 1, GAS_COMMAND_CENTER_TYPE, 0.20, -0.80)])]).await.unwrap_err();
-    assert_eq!(docked_err.code, "CannotPlaceCommandCenterWhileDocked");
+    assert_eq!(docked_err.code, "CannotBuildCommandPinWithoutShip");
+    assert!(docked_err.client_error.is_some());
 
     sess.station_id = None;
     ctx.db.with_mut_snapshot(|snap| { if let Some(ch) = snap.characters.get_mut(&char_id) { ch.station_id = None; } });
     let no_item_err = rpc(&ctx, &mut sess, "planetMgr", "UserUpdateNetwork", &[PyRep::Integer(JITA_PLANET_ID), PyRep::List(vec![cmd_pin_tup(0, 1, GAS_COMMAND_CENTER_TYPE, 0.20, -0.80)])]).await.unwrap_err();
-    assert_eq!(no_item_err.code, "CommandCenterItemRequired");
+    assert_eq!(no_item_err.code, "CannotBuildCommandPin");
 
     ctx.db.with_mut_snapshot(|snap| { seed_cargo_item(snap, BARREN_COMMAND_CENTER_TYPE, char_id, ship_id, 1); });
     let mismatch_err = rpc(&ctx, &mut sess, "planetMgr", "UserUpdateNetwork", &[PyRep::Integer(JITA_PLANET_ID), PyRep::List(vec![cmd_pin_tup(0, 1, BARREN_COMMAND_CENTER_TYPE, 0.20, -0.80)])]).await.unwrap_err();
-    assert_eq!(mismatch_err.code, "IncompatibleCommandCenterPlanetType");
+    assert_eq!(mismatch_err.code, "CannotCreatePinWrongPlanetType");
 
     let cc_item_id = ctx.db.with_mut_snapshot(|snap| seed_cargo_item(snap, GAS_COMMAND_CENTER_TYPE, char_id, ship_id, 2));
     let place_cc = rpc(&ctx, &mut sess, "planetMgr", "UserUpdateNetwork", &[PyRep::Integer(JITA_PLANET_ID), PyRep::List(vec![cmd_pin_tup(0, 1, GAS_COMMAND_CENTER_TYPE, 0.20, -0.80)])]).await.expect("Deploy CC");
@@ -272,10 +275,10 @@ async fn test_pi_planet_info_command_center_and_colony_limit() {
     let cc_pin_id = cc_pins[0].dict_get("pinID").and_then(|v| v.as_i64()).unwrap();
 
     let dup_cc_err = rpc(&ctx, &mut sess, "planetMgr", "UserUpdateNetwork", &[PyRep::Integer(JITA_PLANET_ID), PyRep::List(vec![cmd_pin_tup(0, 2, GAS_COMMAND_CENTER_TYPE, 0.25, -0.75)])]).await.unwrap_err();
-    assert_eq!(dup_cc_err.code, "ColonyAlreadyExists");
+    assert_eq!(dup_cc_err.code, "CannotBuildMultipleCommandPins");
 
     let up_err = rpc(&ctx, &mut sess, "planetMgr", "UserUpdateNetwork", &[PyRep::Integer(JITA_PLANET_ID), PyRep::List(vec![cmd_up_cc(cc_pin_id, 1)])]).await.unwrap_err();
-    assert_eq!(up_err.code, "MissingSkillForCommandCenterUpgrade");
+    assert_eq!(up_err.code, "CantUpgradeCommandCenterSkillRequired");
 
     ctx.db.with_mut_snapshot(|snap| grant_skills(snap, char_id, &[(COMMAND_CENTER_UPGRADES_SKILL, 3)]));
     let bal_before = ctx.db.get_character(char_id).unwrap().balance;
@@ -297,7 +300,14 @@ async fn test_pi_planet_info_command_center_and_colony_limit() {
     // 3. feat:pi.colony-limit: Interplanetary Consolidation limits colonies (1 + level)
     ctx.db.with_mut_snapshot(|snap| { seed_cargo_item(snap, GAS_COMMAND_CENTER_TYPE, char_id, ship_id, 2); });
     let col_lim_err = rpc(&ctx, &mut sess, "planetMgr", "UserUpdateNetwork", &[PyRep::Integer(SECOND_PLANET_ID), PyRep::List(vec![cmd_pin_tup(0, 1, GAS_COMMAND_CENTER_TYPE, 0.10, 0.10)])]).await.unwrap_err();
-    assert_eq!(col_lim_err.code, "MaxColoniesReached");
+    assert_eq!(col_lim_err.code, "CannotPlaceCommandCenterNotEnoughSkill");
+    assert_eq!(
+        col_lim_err.client_error.as_deref(),
+        Some(&eve_proto::ClientError::user_with_args(
+            eve_proto::UserErrorKey::CannotPlaceCommandCenterNotEnoughSkill,
+            [("maxPlanets", eve_proto::UserErrorArg::Int(1))],
+        ))
+    );
 
     ctx.db.with_mut_snapshot(|snap| grant_skills(snap, char_id, &[(INTERPLANETARY_CONSOLIDATION_SKILL, 1)]));
     let second_col = rpc(&ctx, &mut sess, "planetMgr", "UserUpdateNetwork", &[PyRep::Integer(SECOND_PLANET_ID), PyRep::List(vec![cmd_pin_tup(0, 1, GAS_COMMAND_CENTER_TYPE, 0.10, 0.10)])]).await.expect("Deploy 2nd colony");
@@ -305,7 +315,7 @@ async fn test_pi_planet_info_command_center_and_colony_limit() {
     assert_eq!(sc_kv.get("pinsCount"), Some(&PyRep::Integer(1)));
 
     let third_err = rpc(&ctx, &mut sess, "planetMgr", "UserUpdateNetwork", &[PyRep::Integer(THIRD_PLANET_ID), PyRep::List(vec![cmd_pin_tup(0, 1, GAS_COMMAND_CENTER_TYPE, 0.15, 0.15)])]).await.unwrap_err();
-    assert_eq!(third_err.code, "MaxColoniesReached");
+    assert_eq!(third_err.code, "CannotPlaceCommandCenterNotEnoughSkill");
 }
 
 #[tokio::test]
@@ -380,7 +390,14 @@ async fn test_pi_pins_links_routes_and_extractor_program() {
     let budget_err = rpc(&ctx, &mut sess, "planetMgr", "UserUpdateNetwork", &[PyRep::Integer(JITA_PLANET_ID), PyRep::List(
         (10..=15).map(|idx| cmd_pin_tup(1, idx, EXTRACTOR_CONTROL_UNIT_TYPE, 0.40 + (idx as f64) * 0.005, -1.05)).collect(),
     )]).await.unwrap_err();
-    assert_eq!(budget_err.code, "InsufficientColonyCpuOrPowergrid");
+    assert_eq!(budget_err.code, "CannotAddToColonyPowerUsageExceeded");
+    assert_eq!(
+        budget_err.client_error.as_deref(),
+        Some(&eve_proto::ClientError::user_with_args(
+            eve_proto::UserErrorKey::CannotAddToColonyPowerUsageExceeded,
+            [("typeName", eve_proto::UserErrorArg::TypeId(i64::from(EXTRACTOR_CONTROL_UNIT_TYPE)))],
+        ))
+    );
 
     let ecu_pin_id = pins_list
         .iter()
@@ -1926,12 +1943,12 @@ async fn test_pi_sde_schematics_facility_tier_validation_and_routing() {
     let pad_id = pins[5].dict_get("pinID").and_then(|v| v.as_i64()).unwrap();
 
     // Negative facility-tier & unknown schematic checks against SDE planetSchematicsPinMap
-    for (pin_id, bad_schem, label) in [
-        (basic_id, 999_999, "unknown schematic ID"),
-        (basic_id, coolant_schem, "P2 schematic on Basic facility"),
-        (adv_id, water_schem, "P1 schematic on Advanced facility"),
-        (adv_id, nanofactory_schem, "P4 schematic on Advanced facility"),
-        (htech_id, water_schem, "P1 schematic on High-Tech facility"),
+    for (pin_id, bad_schem, expected_code, label) in [
+        (basic_id, 999_999, "InvalidSchematic", "unknown schematic ID"),
+        (basic_id, coolant_schem, "CannotAssignSchematicToPinType", "P2 schematic on Basic facility"),
+        (adv_id, water_schem, "CannotAssignSchematicToPinType", "P1 schematic on Advanced facility"),
+        (adv_id, nanofactory_schem, "CannotAssignSchematicToPinType", "P4 schematic on Advanced facility"),
+        (htech_id, water_schem, "CannotAssignSchematicToPinType", "P1 schematic on High-Tech facility"),
     ] {
         let err = ctx
             .dispatch_rpc(
@@ -1952,7 +1969,7 @@ async fn test_pi_sde_schematics_facility_tier_validation_and_routing() {
             )
             .await
             .expect_err(label);
-        assert_eq!(err.code, "InvalidSchematic", "{label}");
+        assert_eq!(err.code, expected_code, "{label}");
     }
 
     // Assign valid SDE schematics for each facility tier:

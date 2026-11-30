@@ -82,15 +82,15 @@ fn test_cc_levels_pin_classification_and_link_paths() {
     assert!(has_pi_link_path(&links, &[1, 3], 1000.0).is_ok());
     assert_eq!(
         has_pi_link_path(&links, &[1, 1], 10.0).unwrap_err().code,
-        "InvalidTransferSource"
+        "CannotLinkPinsToThemselves"
     );
     assert_eq!(
         has_pi_link_path(&links, &[1, 4], 10.0).unwrap_err().code,
-        "NoLinkBetweenPins"
+        "RouteFailedValidationLinkDoesNotExist"
     );
     assert_eq!(
         has_pi_link_path(&links, &[1, 3], 1500.0).unwrap_err().code,
-        "InsufficientLinkBandwidth"
+        "RouteFailedValidationNoBandwidthAvailable"
     );
 }
 
@@ -253,7 +253,7 @@ fn test_orbital_access_tax_upgrade_cc_and_expedited_transfer() {
             resolve_character_orbital_access_and_tax(snap, char_id, planet_id)
                 .unwrap_err()
                 .code,
-            "CustomsOfficeAccessDenied"
+            "PortStandingCheckFail"
         );
 
         // Exact minimum_standing boundary (-5.0 >= -5.0) -> allowed with bad standing tax rate (0.12)
@@ -365,7 +365,14 @@ fn test_orbital_access_tax_upgrade_cc_and_expedited_transfer() {
             &HashMap::new(),
         )
         .unwrap_err();
-        assert_eq!(cd_err.code, "ExpeditedTransferOnCooldown");
+        assert_eq!(cd_err.code, "CannotImportExportActionsThrottled");
+        assert_eq!(
+            cd_err
+                .to_client_error("planetMgr", "UserTransferCommodities")
+                .as_user_error()
+                .map(|(k, _)| k),
+            Some(eve_proto::UserErrorKey::CannotImportExportActionsThrottled)
+        );
 
         // Test consume_pi_import_commodities
         snap.items.insert(
@@ -510,7 +517,7 @@ fn test_pi_commodity_type_validation_and_strict_import_consumption() {
             None,
         )
         .unwrap_err();
-        assert_eq!(err_zero.code, "InvalidCommodityQuantity");
+        assert_eq!(err_zero.code, "InvalidArgument");
 
         // Singleton, BPC, and mutated/dynamic items must all be rejected intact without consumption.
         snap.items.insert(
@@ -538,7 +545,7 @@ fn test_pi_commodity_type_validation_and_strict_import_consumption() {
             None,
         )
         .unwrap_err();
-        assert_eq!(err_singleton.code, "InvalidCommodityItemState");
+        assert_eq!(err_singleton.code, "InvalidState");
         assert_eq!(snap.items[&900_001].quantity, 1);
 
         snap.items.insert(
@@ -568,7 +575,7 @@ fn test_pi_commodity_type_validation_and_strict_import_consumption() {
             None,
         )
         .unwrap_err();
-        assert_eq!(err_bpc.code, "InvalidCommodityItemState");
+        assert_eq!(err_bpc.code, "InvalidState");
         assert!(snap.items[&900_002].is_blueprint_copy);
         assert_eq!(snap.items[&900_002].blueprint_runs_remaining, Some(1));
 
@@ -614,7 +621,7 @@ fn test_pi_commodity_type_validation_and_strict_import_consumption() {
             None,
         )
         .unwrap_err();
-        assert_eq!(err_mutated.code, "InvalidCommodityItemState");
+        assert_eq!(err_mutated.code, "InvalidState");
         assert_eq!(snap.items[&900_003].quantity, 5);
         assert_eq!(snap.items[&900_004].quantity, 5);
 
@@ -631,7 +638,7 @@ fn test_pi_commodity_type_validation_and_strict_import_consumption() {
             None,
         )
         .unwrap_err();
-        assert_eq!(err_over.code, "InvalidCommodityItemState");
+        assert_eq!(err_over.code, "InvalidState");
         assert_eq!(snap.items[&900_004].quantity, 5);
 
         // Multi-stack crossing i32::MAX boundary consumes cleanly across two valid stacks.
@@ -708,7 +715,7 @@ fn test_pi_commodity_type_validation_and_strict_import_consumption() {
             None,
         )
         .unwrap_err();
-        assert_eq!(err_courier.code, "InvalidCommodityItemState");
+        assert_eq!(err_courier.code, "InvalidState");
         assert_eq!(snap.items[&900_007].quantity, 5);
     });
 }
