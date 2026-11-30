@@ -1327,13 +1327,28 @@ pub fn with_mut_combat_ephemeral<R>(
 // inside an already-open `with_combat_runtime` or `with_mut_combat_runtime` closure; doing so
 // would re-acquire `combat_ephemeral`'s `RwLock` and deadlock.
 
+#[inline]
+fn scope_extended_npc_to_system(
+    entity: ExtendedNpcEntity,
+    solar_system_id: u32,
+) -> ExtendedNpcEntity {
+    if entity.solar_system_id == solar_system_id {
+        entity
+    } else {
+        ExtendedNpcEntity {
+            solar_system_id,
+            ..entity
+        }
+    }
+}
+
 /// Inserts or replaces an [`ExtendedNpcEntity`] scoped to `solar_system_id`.
 pub fn insert_extended_npc(
     ctx: &ServerContext,
     solar_system_id: u32,
-    mut entity: ExtendedNpcEntity,
+    entity: ExtendedNpcEntity,
 ) {
-    entity.solar_system_id = solar_system_id;
+    let entity = scope_extended_npc_to_system(entity, solar_system_id);
     with_mut_combat_runtime(ctx, |rt| {
         rt.npc_entities.insert(entity.ball_id, entity);
     });
@@ -1360,8 +1375,8 @@ pub(crate) fn insert_extended_npcs_with_locks(
         return;
     }
     with_mut_combat_runtime_with_locks(db, combat_ephemeral, |rt| {
-        for mut entity in iter {
-            entity.solar_system_id = solar_system_id;
+        for entity in iter {
+            let entity = scope_extended_npc_to_system(entity, solar_system_id);
             rt.npc_entities.insert(entity.ball_id, entity);
         }
     });
@@ -1517,8 +1532,8 @@ pub(crate) fn sync_and_update_extended_npcs_no_db_write(
         return;
     }
     let mut rt = combat_ephemeral.write().unwrap_or_else(|e| e.into_inner());
-    for mut ent in iter {
-        ent.solar_system_id = solar_system_id;
+    for ent in iter {
+        let ent = scope_extended_npc_to_system(ent, solar_system_id);
         rt.npc_entities.entry(ent.ball_id).or_insert(ent);
     }
     for bid in removals {
@@ -1610,8 +1625,8 @@ impl SystemExtendedNpcsTx<'_> {
         }
     }
 
-    pub(crate) fn insert_if_absent(&mut self, mut entity: ExtendedNpcEntity) {
-        entity.solar_system_id = self.solar_system_id;
+    pub(crate) fn insert_if_absent(&mut self, entity: ExtendedNpcEntity) {
+        let entity = scope_extended_npc_to_system(entity, self.solar_system_id);
         self.npc_entities.entry(entity.ball_id).or_insert(entity);
     }
 }
