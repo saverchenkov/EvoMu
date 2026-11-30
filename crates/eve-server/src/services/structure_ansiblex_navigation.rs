@@ -530,6 +530,7 @@ mod location_classification_regression_tests {
     fn ansiblex_sovereign_nullsec_preserves_v24_system_semantics() {
         let sde = real_v24_sde();
         assert!(is_sovereign_nullsec_for_ansiblex(&sde, 30_004_759));  // 1DQ1-A (sov NullSec)
+        assert!(is_sovereign_nullsec_for_ansiblex(&sde, 30_000_420));  // Special UUA-F4 (preserved: region/const faction_id=None, sec <= 0)
         assert!(!is_sovereign_nullsec_for_ansiblex(&sde, 30_000_142)); // HighSec
         assert!(!is_sovereign_nullsec_for_ansiblex(&sde, 30_000_021)); // Pochven (faction_id=500026)
         assert!(!is_sovereign_nullsec_for_ansiblex(&sde, 30_100_000)); // Zarzakh
