@@ -639,6 +639,52 @@ pub enum UserErrorKey {
     InvalidSchematic,
     LinkAlreadyExists,
     PISkillRequiredToSurveyPlanetResources,
+    PinDoesNotExist,
+    CannotBuildMultipleCommandPins,
+    CannotBuildCommandPinWithoutShip,
+    CannotBuildCommandPin,
+    CannotManagePlanetWithoutCommandCenter,
+    CannotCreatePinWrongPlanetType,
+    CannotPlaceCommandCenterNotEnoughSkill,
+    CannotDeployCommandCenterFromAfar,
+    CannotAddToColonyCPUUsageExceeded,
+    CannotAddToColonyPowerUsageExceeded,
+    CannotBuildNotEnoughCash,
+    CannotLinkPinsToThemselves,
+    CannotUpgradeLinkAlreadyMaxed,
+    CannotAssignSchematicToPinType,
+    CreateRouteTooShort,
+    RouteFailedValidationPinDoesNotExist,
+    RouteFailedValidationLinkDoesNotExist,
+    RouteFailedValidationNoBandwidthAvailable,
+    CantUpgradeCommandCenterSkillRequired,
+    CannotPlaceHeadLimitReached,
+    CannotPlaceHeadTooFarAway,
+    CannotInstallExtractorNotReady,
+    CannotExportNoColony,
+    CannotImportNoColony,
+    CannotExportNotInSameSolarSystem,
+    CannotImportNotInSameSolarSystem,
+    CannotLaunchCommandPinNotReady,
+    CannotExportNotEnoughSpace,
+    CannotImportNotEnoughWarehouseSpace,
+    CannotExportCommodityNotEnough,
+    CannotLaunchCommoditiesNotFound,
+    PleaseSelectCommoditiesToLaunch,
+    CannotDestroyLaunchNotYours,
+    CannotImportExportActionsThrottled,
+    ExpeditedTransferNotEnoughSpace,
+    PleaseSelectCommoditiesToTransfer,
+    RouteFailedValidationExpeditedSourceLacksCommodity,
+    RouteFailedValidationExpeditedSourceLacksCommodityQty,
+    PortStandingCheckFail,
+    NeedMoreItems,
+    PISkillLevelToLowForRemoteSensingDistance,
+    RamInventionWrongDecryptor,
+    RamInventionJobFailed,
+    IndustryJobNotFound,
+    IndustryJobAccessDenied,
+    IndustryFacilityNotFound,
 
     // --- Protocol & Devtools ---
     SlashError,
@@ -673,7 +719,7 @@ pub enum UserErrorKey {
 }
 
 impl UserErrorKey {
-    /// Exhaustive slice of all 124 typed [`UserErrorKey`] variants.
+    /// Exhaustive slice of all 170 typed [`UserErrorKey`] variants.
     pub const ALL: &[Self] = &[
         Self::InsureShipFailedSingleContract,
         Self::InsureShipFailedMultipleContracts,
@@ -772,6 +818,52 @@ impl UserErrorKey {
         Self::InvalidSchematic,
         Self::LinkAlreadyExists,
         Self::PISkillRequiredToSurveyPlanetResources,
+        Self::PinDoesNotExist,
+        Self::CannotBuildMultipleCommandPins,
+        Self::CannotBuildCommandPinWithoutShip,
+        Self::CannotBuildCommandPin,
+        Self::CannotManagePlanetWithoutCommandCenter,
+        Self::CannotCreatePinWrongPlanetType,
+        Self::CannotPlaceCommandCenterNotEnoughSkill,
+        Self::CannotDeployCommandCenterFromAfar,
+        Self::CannotAddToColonyCPUUsageExceeded,
+        Self::CannotAddToColonyPowerUsageExceeded,
+        Self::CannotBuildNotEnoughCash,
+        Self::CannotLinkPinsToThemselves,
+        Self::CannotUpgradeLinkAlreadyMaxed,
+        Self::CannotAssignSchematicToPinType,
+        Self::CreateRouteTooShort,
+        Self::RouteFailedValidationPinDoesNotExist,
+        Self::RouteFailedValidationLinkDoesNotExist,
+        Self::RouteFailedValidationNoBandwidthAvailable,
+        Self::CantUpgradeCommandCenterSkillRequired,
+        Self::CannotPlaceHeadLimitReached,
+        Self::CannotPlaceHeadTooFarAway,
+        Self::CannotInstallExtractorNotReady,
+        Self::CannotExportNoColony,
+        Self::CannotImportNoColony,
+        Self::CannotExportNotInSameSolarSystem,
+        Self::CannotImportNotInSameSolarSystem,
+        Self::CannotLaunchCommandPinNotReady,
+        Self::CannotExportNotEnoughSpace,
+        Self::CannotImportNotEnoughWarehouseSpace,
+        Self::CannotExportCommodityNotEnough,
+        Self::CannotLaunchCommoditiesNotFound,
+        Self::PleaseSelectCommoditiesToLaunch,
+        Self::CannotDestroyLaunchNotYours,
+        Self::CannotImportExportActionsThrottled,
+        Self::ExpeditedTransferNotEnoughSpace,
+        Self::PleaseSelectCommoditiesToTransfer,
+        Self::RouteFailedValidationExpeditedSourceLacksCommodity,
+        Self::RouteFailedValidationExpeditedSourceLacksCommodityQty,
+        Self::PortStandingCheckFail,
+        Self::NeedMoreItems,
+        Self::PISkillLevelToLowForRemoteSensingDistance,
+        Self::RamInventionWrongDecryptor,
+        Self::RamInventionJobFailed,
+        Self::IndustryJobNotFound,
+        Self::IndustryJobAccessDenied,
+        Self::IndustryFacilityNotFound,
         Self::SlashError,
         Self::UnMachoDestination,
         Self::CannotUseFittingInStructureWithoutDeed,
@@ -907,6 +999,68 @@ impl UserErrorKey {
             Self::PISkillRequiredToSurveyPlanetResources => {
                 "PISkillRequiredToSurveyPlanetResources"
             }
+            Self::PinDoesNotExist => "PinDoesNotExist",
+            Self::CannotBuildMultipleCommandPins => "CannotBuildMultipleCommandPins",
+            Self::CannotBuildCommandPinWithoutShip => "CannotBuildCommandPinWithoutShip",
+            Self::CannotBuildCommandPin => "CannotBuildCommandPin",
+            Self::CannotManagePlanetWithoutCommandCenter => {
+                "CannotManagePlanetWithoutCommandCenter"
+            }
+            Self::CannotCreatePinWrongPlanetType => "CannotCreatePinWrongPlanetType",
+            Self::CannotPlaceCommandCenterNotEnoughSkill => {
+                "CannotPlaceCommandCenterNotEnoughSkill"
+            }
+            Self::CannotDeployCommandCenterFromAfar => "CannotDeployCommandCenterFromAfar",
+            Self::CannotAddToColonyCPUUsageExceeded => "CannotAddToColonyCPUUsageExceeded",
+            Self::CannotAddToColonyPowerUsageExceeded => "CannotAddToColonyPowerUsageExceeded",
+            Self::CannotBuildNotEnoughCash => "CannotBuildNotEnoughCash",
+            Self::CannotLinkPinsToThemselves => "CannotLinkPinsToThemselves",
+            Self::CannotUpgradeLinkAlreadyMaxed => "CannotUpgradeLinkAlreadyMaxed",
+            Self::CannotAssignSchematicToPinType => "CannotAssignSchematicToPinType",
+            Self::CreateRouteTooShort => "CreateRouteTooShort",
+            Self::RouteFailedValidationPinDoesNotExist => "RouteFailedValidationPinDoesNotExist",
+            Self::RouteFailedValidationLinkDoesNotExist => {
+                "RouteFailedValidationLinkDoesNotExist"
+            }
+            Self::RouteFailedValidationNoBandwidthAvailable => {
+                "RouteFailedValidationNoBandwidthAvailable"
+            }
+            Self::CantUpgradeCommandCenterSkillRequired => {
+                "CantUpgradeCommandCenterSkillRequired"
+            }
+            Self::CannotPlaceHeadLimitReached => "CannotPlaceHeadLimitReached",
+            Self::CannotPlaceHeadTooFarAway => "CannotPlaceHeadTooFarAway",
+            Self::CannotInstallExtractorNotReady => "CannotInstallExtractorNotReady",
+            Self::CannotExportNoColony => "CannotExportNoColony",
+            Self::CannotImportNoColony => "CannotImportNoColony",
+            Self::CannotExportNotInSameSolarSystem => "CannotExportNotInSameSolarSystem",
+            Self::CannotImportNotInSameSolarSystem => "CannotImportNotInSameSolarSystem",
+            Self::CannotLaunchCommandPinNotReady => "CannotLaunchCommandPinNotReady",
+            Self::CannotExportNotEnoughSpace => "CannotExportNotEnoughSpace",
+            Self::CannotImportNotEnoughWarehouseSpace => "CannotImportNotEnoughWarehouseSpace",
+            Self::CannotExportCommodityNotEnough => "CannotExportCommodityNotEnough",
+            Self::CannotLaunchCommoditiesNotFound => "CannotLaunchCommoditiesNotFound",
+            Self::PleaseSelectCommoditiesToLaunch => "PleaseSelectCommoditiesToLaunch",
+            Self::CannotDestroyLaunchNotYours => "CannotDestroyLaunchNotYours",
+            Self::CannotImportExportActionsThrottled => "CannotImportExportActionsThrottled",
+            Self::ExpeditedTransferNotEnoughSpace => "ExpeditedTransferNotEnoughSpace",
+            Self::PleaseSelectCommoditiesToTransfer => "PleaseSelectCommoditiesToTransfer",
+            Self::RouteFailedValidationExpeditedSourceLacksCommodity => {
+                "RouteFailedValidationExpeditedSourceLacksCommodity"
+            }
+            Self::RouteFailedValidationExpeditedSourceLacksCommodityQty => {
+                "RouteFailedValidationExpeditedSourceLacksCommodityQty"
+            }
+            Self::PortStandingCheckFail => "PortStandingCheckFail",
+            Self::NeedMoreItems => "NeedMoreItems",
+            Self::PISkillLevelToLowForRemoteSensingDistance => {
+                "PISkillLevelToLowForRemoteSensingDistance"
+            }
+            Self::RamInventionWrongDecryptor => "RamInventionWrongDecryptor",
+            Self::RamInventionJobFailed => "RamInventionJobFailed",
+            Self::IndustryJobNotFound => "IndustryJobNotFound",
+            Self::IndustryJobAccessDenied => "IndustryJobAccessDenied",
+            Self::IndustryFacilityNotFound => "IndustryFacilityNotFound",
             Self::SlashError => "SlashError",
             Self::UnMachoDestination => "UnMachoDestination",
             Self::CannotUseFittingInStructureWithoutDeed => {
@@ -1047,6 +1201,52 @@ impl UserErrorKey {
             Self::InvalidSchematic => Some(3276),
             Self::LinkAlreadyExists => Some(3263),
             Self::PISkillRequiredToSurveyPlanetResources => Some(3384),
+            Self::PinDoesNotExist => Some(3269),
+            Self::CannotBuildMultipleCommandPins => Some(3265),
+            Self::CannotBuildCommandPinWithoutShip => Some(3347),
+            Self::CannotBuildCommandPin => Some(3267),
+            Self::CannotManagePlanetWithoutCommandCenter => Some(3266),
+            Self::CannotCreatePinWrongPlanetType => Some(3410),
+            Self::CannotPlaceCommandCenterNotEnoughSkill => Some(3359),
+            Self::CannotDeployCommandCenterFromAfar => Some(3283),
+            Self::CannotAddToColonyCPUUsageExceeded => Some(3319),
+            Self::CannotAddToColonyPowerUsageExceeded => Some(3318),
+            Self::CannotBuildNotEnoughCash => Some(3360),
+            Self::CannotLinkPinsToThemselves => Some(3441),
+            Self::CannotUpgradeLinkAlreadyMaxed => Some(3300),
+            Self::CannotAssignSchematicToPinType => Some(3264),
+            Self::CreateRouteTooShort => Some(3286),
+            Self::RouteFailedValidationPinDoesNotExist => Some(3290),
+            Self::RouteFailedValidationLinkDoesNotExist => Some(3292),
+            Self::RouteFailedValidationNoBandwidthAvailable => Some(3324),
+            Self::CantUpgradeCommandCenterSkillRequired => Some(3446),
+            Self::CannotPlaceHeadLimitReached => Some(3457),
+            Self::CannotPlaceHeadTooFarAway => Some(3458),
+            Self::CannotInstallExtractorNotReady => Some(3277),
+            Self::CannotExportNoColony => Some(3348),
+            Self::CannotImportNoColony => Some(3331),
+            Self::CannotExportNotInSameSolarSystem => Some(3353),
+            Self::CannotImportNotInSameSolarSystem => Some(3373),
+            Self::CannotLaunchCommandPinNotReady => Some(3273),
+            Self::CannotExportNotEnoughSpace => Some(3387),
+            Self::CannotImportNotEnoughWarehouseSpace => Some(3334),
+            Self::CannotExportCommodityNotEnough => Some(3352),
+            Self::CannotLaunchCommoditiesNotFound => Some(3278),
+            Self::PleaseSelectCommoditiesToLaunch => Some(3274),
+            Self::CannotDestroyLaunchNotYours => Some(3382),
+            Self::CannotImportExportActionsThrottled => Some(3388),
+            Self::ExpeditedTransferNotEnoughSpace => Some(3391),
+            Self::PleaseSelectCommoditiesToTransfer => Some(3326),
+            Self::RouteFailedValidationExpeditedSourceLacksCommodity => Some(3322),
+            Self::RouteFailedValidationExpeditedSourceLacksCommodityQty => Some(3323),
+            Self::PortStandingCheckFail => Some(3738),
+            Self::NeedMoreItems => Some(3365),
+            Self::PISkillLevelToLowForRemoteSensingDistance => Some(3378),
+            Self::RamInventionWrongDecryptor => Some(2163),
+            Self::RamInventionJobFailed => Some(2052),
+            Self::IndustryJobNotFound => Some(4614),
+            Self::IndustryJobAccessDenied => Some(4613),
+            Self::IndustryFacilityNotFound => Some(4629),
             Self::SlashError => Some(1591),
             Self::UnMachoDestination => Some(1668),
             Self::CannotUseFittingInStructureWithoutDeed => Some(7470),
@@ -1092,7 +1292,9 @@ impl UserErrorKey {
             | Self::EffectAlreadyActive2
             | Self::InsufficientRoles
             | Self::KillRightNotForSale
-            | Self::LinkAlreadyExists => Some(1),
+            | Self::LinkAlreadyExists
+            | Self::CantUpgradeCommandCenterSkillRequired
+            | Self::CannotExportNotEnoughSpace => Some(1),
             Self::InsureShipFailedSingleContract
             | Self::InsureShipFailedMultipleContracts
             | Self::CustomInfo
@@ -1134,7 +1336,12 @@ impl UserErrorKey {
             | Self::ConContractNotOutstanding
             | Self::JumpNotEnoughCap
             | Self::ModuleFitFailed
-            | Self::NotDockable => Some(2),
+            | Self::NotDockable
+            | Self::PleaseSelectCommoditiesToTransfer
+            | Self::NeedMoreItems
+            | Self::RamInventionWrongDecryptor
+            | Self::RamInventionJobFailed
+            | Self::IndustryJobAccessDenied => Some(2),
             Self::CustomNotify
             | Self::NotEnoughDroneBaySpace
             | Self::NotEnoughFighterBaySpace
@@ -1186,6 +1393,45 @@ impl UserErrorKey {
             | Self::InvalidPinType
             | Self::InvalidSchematic
             | Self::PISkillRequiredToSurveyPlanetResources
+            | Self::PinDoesNotExist
+            | Self::CannotBuildMultipleCommandPins
+            | Self::CannotBuildCommandPinWithoutShip
+            | Self::CannotBuildCommandPin
+            | Self::CannotManagePlanetWithoutCommandCenter
+            | Self::CannotCreatePinWrongPlanetType
+            | Self::CannotPlaceCommandCenterNotEnoughSkill
+            | Self::CannotDeployCommandCenterFromAfar
+            | Self::CannotAddToColonyCPUUsageExceeded
+            | Self::CannotAddToColonyPowerUsageExceeded
+            | Self::CannotBuildNotEnoughCash
+            | Self::CannotLinkPinsToThemselves
+            | Self::CannotUpgradeLinkAlreadyMaxed
+            | Self::CannotAssignSchematicToPinType
+            | Self::CreateRouteTooShort
+            | Self::RouteFailedValidationPinDoesNotExist
+            | Self::RouteFailedValidationLinkDoesNotExist
+            | Self::RouteFailedValidationNoBandwidthAvailable
+            | Self::CannotPlaceHeadLimitReached
+            | Self::CannotPlaceHeadTooFarAway
+            | Self::CannotInstallExtractorNotReady
+            | Self::CannotExportNoColony
+            | Self::CannotImportNoColony
+            | Self::CannotExportNotInSameSolarSystem
+            | Self::CannotImportNotInSameSolarSystem
+            | Self::CannotLaunchCommandPinNotReady
+            | Self::CannotImportNotEnoughWarehouseSpace
+            | Self::CannotExportCommodityNotEnough
+            | Self::CannotLaunchCommoditiesNotFound
+            | Self::PleaseSelectCommoditiesToLaunch
+            | Self::CannotDestroyLaunchNotYours
+            | Self::CannotImportExportActionsThrottled
+            | Self::ExpeditedTransferNotEnoughSpace
+            | Self::RouteFailedValidationExpeditedSourceLacksCommodity
+            | Self::RouteFailedValidationExpeditedSourceLacksCommodityQty
+            | Self::PortStandingCheckFail
+            | Self::PISkillLevelToLowForRemoteSensingDistance
+            | Self::IndustryJobNotFound
+            | Self::IndustryFacilityNotFound
             | Self::SlashError
             | Self::CannotRepairInStructureWithoutDeed
             | Self::CannotUseFittingInStructureWithoutDeed
@@ -1330,6 +1576,46 @@ impl UserErrorKey {
             Self::InvalidTargetForModule => {
                 vec![("moduleName".into(), PyRep::ascii_bytes(""))]
             }
+            Self::CannotPlaceCommandCenterNotEnoughSkill => {
+                vec![("maxPlanets".into(), PyRep::Integer(1))]
+            }
+            Self::CannotDeployCommandCenterFromAfar => {
+                vec![("planetName".into(), PyRep::ascii_bytes(""))]
+            }
+            Self::CannotAddToColonyCPUUsageExceeded
+            | Self::CannotAddToColonyPowerUsageExceeded
+            | Self::RouteFailedValidationExpeditedSourceLacksCommodity => {
+                vec![("typeName".into(), PyRep::ascii_bytes(""))]
+            }
+            Self::CannotBuildNotEnoughCash => vec![("cost".into(), PyRep::Real(0.0))],
+            Self::CannotUpgradeLinkAlreadyMaxed => {
+                vec![("typeName".into(), PyRep::ascii_bytes("Planetary Link"))]
+            }
+            Self::CantUpgradeCommandCenterSkillRequired => vec![
+                ("skillName".into(), PyRep::ascii_bytes("Command Center Upgrades")),
+                ("requestedLevel".into(), PyRep::ascii_bytes("1")),
+                ("currentLevel".into(), PyRep::ascii_bytes("0")),
+            ],
+            Self::CannotPlaceHeadTooFarAway => vec![("maxDist".into(), PyRep::ascii_bytes("0"))],
+            Self::CannotExportCommodityNotEnough => vec![
+                ("desired".into(), PyRep::Integer(0)),
+                ("typeName".into(), PyRep::ascii_bytes("")),
+                ("contained".into(), PyRep::Integer(0)),
+            ],
+            Self::CannotImportExportActionsThrottled => {
+                vec![("remainingTime".into(), PyRep::Integer(0))]
+            }
+            Self::RouteFailedValidationExpeditedSourceLacksCommodityQty => vec![
+                ("qty".into(), PyRep::Integer(0)),
+                ("typeName".into(), PyRep::ascii_bytes("")),
+            ],
+            Self::PortStandingCheckFail => vec![("corpName".into(), PyRep::ascii_bytes(""))],
+            Self::PISkillLevelToLowForRemoteSensingDistance => vec![
+                ("maxScanDistance".into(), PyRep::Real(1.0)),
+                ("systemDistance".into(), PyRep::Real(0.0)),
+            ],
+            Self::RamInventionWrongDecryptor => vec![("groupName".into(), PyRep::ascii_bytes(""))],
+            Self::RamInventionJobFailed => vec![("info".into(), PyRep::ascii_bytes(""))],
             _ => Vec::new(),
         }
     }
@@ -1350,6 +1636,7 @@ impl UserErrorKey {
                 ("moduleName".into(), PyRep::ascii_bytes("Module")),
                 ("reason".into(), PyRep::ascii_bytes(message)),
             ],
+            Self::RamInventionJobFailed => vec![("info".into(), PyRep::ascii_bytes(message))],
             _ => self.default_args(),
         }
     }

@@ -45,7 +45,7 @@ fn v24_catalogue_covers_all_4233_dialogs_and_all_124_user_error_keys() {
     let catalogue = V24ClientErrorCatalogue::load_embedded().expect("load embedded V24 catalogue");
     assert_eq!(catalogue.version, 1);
     assert_eq!(catalogue.dialog_count(), 4_233);
-    assert_eq!(UserErrorKey::ALL.len(), 124);
+    assert_eq!(UserErrorKey::ALL.len(), 170);
 
     for &key in UserErrorKey::ALL {
         catalogue
@@ -1385,4 +1385,106 @@ fn rpc_fault_internal_session_and_unimplemented_preserved_on_slash_cmd() {
             slash_denied.client_error
         );
     }
+}
+
+#[test]
+fn pi_and_industry_user_error_keys_match_v24_catalogue_and_reject_missing_params() {
+    let catalogue = V24ClientErrorCatalogue::load_embedded().expect("load embedded V24 catalogue");
+
+    let valid_samples = [
+        ClientError::user(UserErrorKey::PinDoesNotExist),
+        ClientError::user(UserErrorKey::CannotBuildMultipleCommandPins),
+        ClientError::user(UserErrorKey::CannotBuildCommandPinWithoutShip),
+        ClientError::user(UserErrorKey::CannotManagePlanetWithoutCommandCenter),
+        ClientError::user(UserErrorKey::CannotExportNotEnoughSpace),
+        ClientError::user(UserErrorKey::ExpeditedTransferNotEnoughSpace),
+        ClientError::user(UserErrorKey::IndustryJobNotFound),
+        ClientError::user(UserErrorKey::IndustryJobAccessDenied),
+        ClientError::user(UserErrorKey::IndustryFacilityNotFound),
+        ClientError::user_with_args(
+            UserErrorKey::CannotAddToColonyCPUUsageExceeded,
+            [("typeName", UserErrorArg::TypeId(2469))],
+        ),
+        ClientError::user_with_args(
+            UserErrorKey::CannotDeployCommandCenterFromAfar,
+            [("planetName", UserErrorArg::Str("Amarr VIII".into()))],
+        ),
+        ClientError::user_with_args(
+            UserErrorKey::CantUpgradeCommandCenterSkillRequired,
+            [
+                ("skillName", UserErrorArg::Str("Command Center Upgrades".into())),
+                ("requestedLevel", UserErrorArg::Str("3".into())),
+                ("currentLevel", UserErrorArg::Str("2".into())),
+            ],
+        ),
+        ClientError::user_with_args(
+            UserErrorKey::CannotImportExportActionsThrottled,
+            [("remainingTime", UserErrorArg::Int(300 * 10_000_000))],
+        ),
+        ClientError::user_with_args(
+            UserErrorKey::CannotExportCommodityNotEnough,
+            [
+                ("desired", UserErrorArg::Int(100)),
+                ("typeName", UserErrorArg::TypeId(2389)),
+                ("contained", UserErrorArg::Int(20)),
+            ],
+        ),
+        ClientError::user_with_args(
+            UserErrorKey::RouteFailedValidationExpeditedSourceLacksCommodityQty,
+            [
+                ("qty", UserErrorArg::Int(50)),
+                ("typeName", UserErrorArg::TypeId(3645)),
+            ],
+        ),
+        ClientError::user_with_args(
+            UserErrorKey::PortStandingCheckFail,
+            [("corpName", UserErrorArg::Str("Customs Corp".into()))],
+        ),
+        ClientError::user_with_args(
+            UserErrorKey::PISkillLevelToLowForRemoteSensingDistance,
+            [
+                ("maxScanDistance", UserErrorArg::Real(3.0)),
+                ("systemDistance", UserErrorArg::Real(8.5)),
+            ],
+        ),
+        ClientError::user_with_args(
+            UserErrorKey::RamInventionWrongDecryptor,
+            [("groupName", UserErrorArg::Str("Mineral".into()))],
+        ),
+        ClientError::user_with_args(
+            UserErrorKey::RamInventionJobFailed,
+            [("info", UserErrorArg::Str("Invention roll failed".into()))],
+        ),
+    ];
+
+    for err in &valid_samples {
+        catalogue
+            .validate_client_error(err)
+            .unwrap_or_else(|e| panic!("PI/industry sample {err:?} failed V24 validation: {e:?}"));
+        let mapped = BridgeRpcError::from_rpc_fault(RpcFault::client(err.clone()))
+            .to_client_error_mapped("planetMgr", "UserLaunchCommodities");
+        assert!(!mapped.used_unmapped_custom_info_fallback);
+        assert_eq!(&mapped.client_error, err);
+    }
+
+    let bad_missing = ClientError::user(UserErrorKey::CannotExportCommodityNotEnough);
+    let missing_errs = catalogue
+        .validate_client_error(&bad_missing)
+        .expect_err("missing params for CannotExportCommodityNotEnough must fail");
+    assert!(
+        missing_errs.iter().any(|e| e.contains("desired")),
+        "{missing_errs:?}"
+    );
+
+    let bad_time = ClientError::user_with_args(
+        UserErrorKey::CannotImportExportActionsThrottled,
+        [("remainingTime", UserErrorArg::Str("soon".into()))],
+    );
+    let time_errs = catalogue
+        .validate_client_error(&bad_time)
+        .expect_err("non-numeric remainingTime must fail TimeInterval validation");
+    assert!(
+        time_errs.iter().any(|e| e.contains("remainingTime")),
+        "{time_errs:?}"
+    );
 }
