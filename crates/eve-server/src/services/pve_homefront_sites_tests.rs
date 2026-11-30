@@ -2880,12 +2880,15 @@ mod multi_role_unit_tests {
                 )
             });
 
-        let (bal_entered_before, bal_outsider_before) = ctx.db.with_snapshot(|snap| {
-            (
-                snap.characters[&entered_id].balance,
-                snap.characters[&outsider_id].balance,
-            )
-        });
+        let (bal_entered_before, bal_outsider_before, lp_entered_before, lp_outsider_before) =
+            ctx.db.with_snapshot(|snap| {
+                (
+                    snap.characters[&entered_id].balance,
+                    snap.characters[&outsider_id].balance,
+                    snap.characters[&entered_id].loyalty_points.clone(),
+                    snap.characters[&outsider_id].loyalty_points.clone(),
+                )
+            });
 
         for &arr_id in &sig_arrays {
             assert!(on_homefront_structure_hacked(&ctx, outsider_id, sys_id, arr_id).await);
@@ -2926,8 +2929,8 @@ mod multi_role_unit_tests {
         ctx.db.with_snapshot(|snap| {
             assert_eq!(snap.characters[&entered_id].balance, bal_entered_before);
             assert_eq!(snap.characters[&outsider_id].balance, bal_outsider_before);
-            assert!(snap.characters[&entered_id].loyalty_points.is_empty());
-            assert!(snap.characters[&outsider_id].loyalty_points.is_empty());
+            assert_eq!(snap.characters[&entered_id].loyalty_points, lp_entered_before);
+            assert_eq!(snap.characters[&outsider_id].loyalty_points, lp_outsider_before);
         });
 
         ctx.advance_secs(HOMEFRONT_RESEED_GRACE_SECS + 5);
