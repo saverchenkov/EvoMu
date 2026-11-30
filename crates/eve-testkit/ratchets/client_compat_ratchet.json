@@ -12,7 +12,6 @@
     },
     "sequencer_set_state_rewrites": {},
     "transport_conditionals": {
-      "crates/eve-server/src/router/binding.rs": 1,
       "crates/eve-server/src/router/dispatch.rs": 1
     },
     "direct_layer_test_calls": {
@@ -24,7 +23,7 @@
     "service_caller_trace_comparisons": {},
     "service_caller_trace_params": {}
   },
-  "max_transport_differing_replies": 10,
+  "max_transport_differing_replies": 8,
   "known_rules": [
     "suppress:OnDamageStateChange",
     "suppress:OnSessionChanged"

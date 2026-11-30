@@ -52,14 +52,17 @@ async fn init_ad_registration_zero_arg_create_and_wing_squad_management_guards()
         "NotInFleet"
     );
 
-    // Zero-arg fleetObjectHandler.CreateFleet returns bound/id rep and sets session.fleet_id
+    // Zero-arg fleetObjectHandler.CreateFleet returns canonical SubStruct bound moniker and sets session.fleet_id
     let fid_rep = boxed_handle(&ctx, &mut sess, "fleetObjectHandler", "CreateFleet", &[], &kw)
         .await
         .unwrap()
         .unwrap();
+    assert!(matches!(fid_rep, PyRep::SubStruct(_)));
     let create_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&fid_rep)
-        .expect("CreateFleet bound/id rep");
+        .expect("CreateFleet bound moniker");
     assert!(create_bid > 0);
+    assert_eq!(fid_rep, ctx.bound_object_wire_rep(create_bid));
+    assert!(ctx.verify_bound_object(&sess, create_bid).is_ok());
     let fid = sess.fleet_id.expect("CreateFleet sets session.fleet_id");
     assert!(fid > 0);
 

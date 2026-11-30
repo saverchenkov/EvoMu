@@ -188,7 +188,7 @@ async fn bind_service_oid(
     let PyRep::Tuple(outer) = res else {
         panic!("Expected Tuple from MachoBindObject");
     };
-    outer[0].as_i64().expect("bound_id integer") as u64
+    eve_testkit::client_harness::extract_bound_id_from_wire_rep(&outer[0]).expect("bound_id moniker")
 }
 
 // ============================================================================

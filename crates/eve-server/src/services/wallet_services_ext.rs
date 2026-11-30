@@ -502,7 +502,7 @@ pub fn handle(
         // Router dispatch routes `trademgr` via `inventory_bound` / `inventory_fitting`; keep
         // this arm so unit tests invoking `wallet_services_ext::handle` directly continue to hit it.
         ("trademgr", "InitiateTrade") => Some(
-            initiate_trade_session(ctx, session, args).map(|bid| PyRep::Integer(bid as i64)),
+            initiate_trade_session(ctx, session, args).map(|bid| ctx.bound_object_wire_rep(bid)),
         ),
         ("trademgr", _) => handle_trademgr_rpc(ctx, session, None, method, args, kwargs),
 

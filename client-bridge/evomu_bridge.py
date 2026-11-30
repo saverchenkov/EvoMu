@@ -335,6 +335,11 @@ class EvoMuBridgeConnection(object):
         bound_id=None,
         timeout=None,
     ):
+        if bound_id is not None:
+            norm_bound = _extract_bound_id(bound_id)
+            if norm_bound is None:
+                raise ValueError("Invalid bound_id moniker: %r" % (bound_id,))
+            bound_id = norm_bound
         if timeout is None:
             timeout = DEFAULT_RPC_TIMEOUT
         with self._write_lock:
@@ -396,17 +401,55 @@ class EvoMuBridgeConnection(object):
         return buf
 
 
+def _extract_bound_id(val):
+    """Normalizes int, `N=<node>:<boundID>` bytes/str, or SubStruct/SubStream tuple/list to int `bound_id`."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, _INT_TYPES):
+        iv = int(val)
+        return iv if iv >= 0 else None
+    if isinstance(val, (tuple, list)):
+        if len(val) >= 1:
+            return _extract_bound_id(val[0])
+        return None
+    if isinstance(val, (bytes, bytearray)):
+        text = val.decode("ascii", "replace")
+    elif isinstance(val, _TEXT_TYPE):
+        text = val
+    else:
+        return None
+    text = text.strip()
+    if not text:
+        return None
+    if ":" in text:
+        prefix, tail = text.rsplit(":", 1)
+        if not prefix.strip():
+            return None
+        text = tail.strip()
+    if text and all("0" <= c <= "9" for c in text):
+        return int(text)
+    return None
+
+
 class RemoteServiceShim(object):
     def __init__(self, bridge, service_name, bound_id=None):
         self._bridge = bridge
         self._service_name = service_name
+        if bound_id is not None:
+            norm = _extract_bound_id(bound_id)
+            if norm is None:
+                raise ValueError("Invalid bound_id moniker: %r" % (bound_id,))
+            bound_id = norm
         self._bound_id = bound_id
 
     def bind(self, object_id):
         res = self._bridge.call_remote(
             self._service_name, "MachoBindObject", (object_id, None), {}
         )
-        bound_id = res[0] if isinstance(res, tuple) else res
+        raw_bound = res[0] if isinstance(res, (tuple, list)) and len(res) >= 1 else res
+        bound_id = _extract_bound_id(raw_bound)
+        if bound_id is None:
+            raise ValueError("Invalid bound_id moniker: %r" % (res,))
         return RemoteServiceShim(self._bridge, self._service_name, bound_id=bound_id)
 
     def MachoBindObject(self, bind_params, call=None):
@@ -414,13 +457,19 @@ class RemoteServiceShim(object):
         res = self._bridge.call_remote(
             self._service_name, "MachoBindObject", (bind_params, call), {}
         )
-        if isinstance(res, tuple) and len(res) == 2:
-            bound_id, call_res = res
+        if isinstance(res, (tuple, list)) and len(res) == 2:
+            raw_bound, call_res = res
+            bound_id = _extract_bound_id(raw_bound)
+            if bound_id is None:
+                raise ValueError("Invalid bound_id moniker: %r" % (raw_bound,))
             return (
                 RemoteServiceShim(self._bridge, self._service_name, bound_id=bound_id),
                 call_res,
             )
-        return RemoteServiceShim(self._bridge, self._service_name, bound_id=res), None
+        bound_id = _extract_bound_id(res)
+        if bound_id is None:
+            raise ValueError("Invalid bound_id moniker: %r" % (res,))
+        return RemoteServiceShim(self._bridge, self._service_name, bound_id=bound_id), None
 
     def __getattr__(self, method_name):
         def _rpc_call(*args, **kwargs):
@@ -617,6 +666,85 @@ def _run_self_tests():
     })
     assert len(events) == 1 and events[0][0] == "OnSessionChanged"
     assert slot.event.is_set() and from_pyrep_json(slot.response["Ok"]) == 99
+
+    # 2b. Verify canonical SubStruct bound-object moniker normalization & JSON envelope serialization
+    substruct_json = {
+        "$py": "SubStruct",
+        "val": {
+            "$py": "SubStream",
+            "val": {
+                "$py": "Tuple",
+                "val": [
+                    {"$py": "Bytes", "val": [ord(c) for c in "N=888444:42"]},
+                    {"$py": "Integer", "val": 17},
+                ],
+            },
+        },
+    }
+    hydrated_moniker = from_pyrep_json(substruct_json)
+    assert isinstance(hydrated_moniker, tuple) and _extract_bound_id(hydrated_moniker) == 42
+    assert _extract_bound_id(42) == 42
+    assert _extract_bound_id(b"N=888444:42") == 42
+    assert _extract_bound_id("N=888444:42") == 42
+    assert _extract_bound_id(u" N=888444:42 ") == 42
+    assert _extract_bound_id(bytearray(b"N=888444:42")) == 42
+    assert _extract_bound_id((b"N=888444:42", 17)) == 42
+    assert _extract_bound_id(["N=888444:42", 17]) == 42
+    assert _extract_bound_id("42") == 42
+    assert _extract_bound_id(None) is None
+    assert _extract_bound_id(True) is None
+    assert _extract_bound_id(False) is None
+    assert _extract_bound_id(-1) is None
+    assert _extract_bound_id("not-a-bound-id") is None
+    assert _extract_bound_id("N=888444:") is None
+    assert _extract_bound_id("") is None
+
+    for bad_bid in ("not-a-bound-id", True, -1, []):
+        try:
+            RemoteServiceShim(bridge, "invbroker", bound_id=bad_bid)
+            raise AssertionError("Expected ValueError for RemoteServiceShim bound_id=%r" % (bad_bid,))
+        except ValueError:
+            pass
+        try:
+            bridge.call_remote("invbroker", "List", (), {}, bound_id=bad_bid)
+            raise AssertionError("Expected ValueError for call_remote bound_id=%r" % (bad_bid,))
+        except ValueError:
+            pass
+
+    class _RecordingSocket(object):
+        def __init__(self, conn):
+            self._conn = conn
+            self.sent_envelopes = []
+
+        def sendall(self, data):
+            frame_len = struct.unpack("<I", data[:4])[0]
+            payload = data[4:4 + frame_len].decode("utf-8")
+            env = json.loads(payload)
+            self.sent_envelopes.append(env)
+            if env.get("method") == "MachoBindObject":
+                ok_node = {"$py": "Tuple", "val": [substruct_json, {"$py": "None"}]}
+            else:
+                ok_node = {"$py": "Integer", "val": 77}
+            self._conn.process_incoming_frame({
+                "kind": "RpcResponse",
+                "req_id": env["req_id"],
+                "result": {"Ok": ok_node},
+            })
+
+    wire_bridge = EvoMuBridgeConnection()
+    rec_sock = _RecordingSocket(wire_bridge)
+    wire_bridge.sock = rec_sock
+    svc = RemoteServiceShim(wire_bridge, "invbroker")
+    bound_shim, bind_call_res = svc.MachoBindObject((60003760, 15), None)
+    assert bind_call_res is None and bound_shim._bound_id == 42
+    assert bound_shim.List() == 77
+    bound_shim2 = svc.bind(60003760)
+    assert bound_shim2._bound_id == 42
+    assert bound_shim2.GetSelfInvItem() == 77
+    assert wire_bridge.call_remote("invbroker", "List", (), {}, bound_id=(b"N=888444:42", 17)) == 77
+    for idx in (1, 3, 4):
+        assert rec_sock.sent_envelopes[idx]["bound_id"] == 42
+        assert isinstance(rec_sock.sent_envelopes[idx]["bound_id"], _INT_TYPES)
 
     # 3. Verify binary marshal, RLE, AddBalls, and Quasar protobuf codecs in-process
     _run_binary_codec_self_tests()

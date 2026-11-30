@@ -1542,7 +1542,7 @@ async fn arch_933_t7b_canonical_emitters_shape_checked_and_compat_noop() {
     notifs.extend(ctx.drain_notifications_for_char(char_b));
 
     // 4 & 5. OnTradeOffer & OnTradeMoneyOffer (trademgr.InitiateTrade, AddItem, OfferMoney, MakeOffer)
-    let init_bid = ctx
+    let init_rep = ctx
         .dispatch_rpc(
             &mut sess_a,
             "trademgr",
@@ -1553,9 +1553,10 @@ async fn arch_933_t7b_canonical_emitters_shape_checked_and_compat_noop() {
             None,
         )
         .await
-        .expect("InitiateTrade")
-        .as_i64()
-        .expect("bound trade id");
+        .expect("InitiateTrade");
+    assert!(matches!(init_rep, PyRep::SubStruct(_)));
+    let init_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&init_rep)
+        .expect("bound trade id") as i64;
     let trade_id = ctx
         .dispatch_rpc(
             &mut sess_a,

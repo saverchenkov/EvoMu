@@ -691,11 +691,20 @@ async fn test_create_fleet_returns_bound_moniker_for_live_machonet_client() {
         .expect("GetInitState on bound fleetObjectHandler");
     assert_eq!(init_state.dict_get("fleetID"), Some(&fleet_id_rep));
 
-    // Contrast: JSON/internal caller (`None`) still receives plain integer fleet_id
+    // Both native (`machoNet:26000`) and internal (`None`) callers receive canonical `SubStruct` bound monikers
     let mut sess2 = setup_pilot(&ctx, 1004, "other", "other-secret", PILOT2).await;
-    let plain_rep = ctx
+    let direct_rep = ctx
         .dispatch_rpc(&mut sess2, SERVICE, None, "CreateFleet", &[], &empty, None)
         .await
         .expect("CreateFleet for internal caller");
-    assert!(matches!(plain_rep, PyRep::Integer(_)));
+    assert!(matches!(direct_rep, PyRep::SubStruct(_)));
+    let direct_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&direct_rep)
+        .expect("direct CreateFleet bound moniker");
+    assert_eq!(direct_rep, ctx.bound_object_wire_rep(direct_bid));
+    assert_eq!(
+        ctx.dispatch_rpc(&mut sess2, SERVICE, Some(direct_bid), "GetFleetID", &[], &empty, None)
+            .await
+            .expect("GetFleetID on direct bound fleetObjectHandler"),
+        PyRep::Integer(sess2.fleet_id.unwrap())
+    );
 }

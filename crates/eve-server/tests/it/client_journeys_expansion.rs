@@ -40,7 +40,8 @@ pub(crate) fn dict_get<'a>(rep: &'a PyRep, key: &str) -> Option<&'a PyRep> {
 }
 
 fn bound_id_of(rep: &PyRep) -> u64 {
-    rep.as_i64().expect("bound ID as integer") as u64
+    eve_testkit::client_harness::extract_bound_id_from_wire_rep(rep)
+        .expect("bound ID moniker")
 }
 
 fn listed_item_ids(rep: &PyRep) -> Vec<i64> {

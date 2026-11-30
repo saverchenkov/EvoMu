@@ -199,9 +199,11 @@ async fn test_live_chat_bans_cluster_shutdown_and_bound_container_passwords() {
 
     let bind = rpc(&ctx, &mut gm, "invbroker", "MachoBindObject", &[PyRep::Tuple(vec![PyRep::Integer(JITA_STATION), PyRep::Integer(15)]), PyRep::None]).await.unwrap();
     let PyRep::Tuple(bind_parts) = &bind else { panic!("expected bind tuple") };
-    let mgr_oid = bind_parts[0].as_i64().unwrap() as u64;
-    let personal_oid = bound_rpc(&ctx, &mut gm, "invbroker", mgr_oid, "GetInventoryFromId", &[PyRep::Integer(personal_cont), PyRep::Integer(0)]).await.unwrap().as_i64().unwrap() as u64;
-    let corp_oid = bound_rpc(&ctx, &mut gm, "invbroker", mgr_oid, "GetInventoryFromId", &[PyRep::Integer(corp_cont), PyRep::Integer(0)]).await.unwrap().as_i64().unwrap() as u64;
+    let mgr_oid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&bind_parts[0]).unwrap();
+    let personal_rep = bound_rpc(&ctx, &mut gm, "invbroker", mgr_oid, "GetInventoryFromId", &[PyRep::Integer(personal_cont), PyRep::Integer(0)]).await.unwrap();
+    let personal_oid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&personal_rep).unwrap();
+    let corp_rep = bound_rpc(&ctx, &mut gm, "invbroker", mgr_oid, "GetInventoryFromId", &[PyRep::Integer(corp_cont), PyRep::Integer(0)]).await.unwrap();
+    let corp_oid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&corp_rep).unwrap();
     let _ = drain_events(&ctx, &mut gm, PILOT_1);
 
     bound_rpc(&ctx, &mut gm, "invbroker", personal_oid, "SetPassword", &[PyRep::Integer(1), PyRep::String("gen_pw_1".into()), PyRep::None]).await.unwrap();

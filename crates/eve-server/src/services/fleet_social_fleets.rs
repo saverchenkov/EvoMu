@@ -217,7 +217,10 @@ pub(crate) async fn handle_fleets(
             notify::emit_join(ctx, fleet_id, char_id);
 
             if is_zero_arg_handler {
-                return Some(Ok(PyRep::Integer(fleet_id)));
+                return Some(
+                    ctx.bind_verified_sub_object(session, "fleetObjectHandler", fleet_id)
+                        .map(|bid| ctx.bound_object_wire_rep(bid)),
+                );
             }
             Some(Ok(PyRep::keyval([
                 ("fleetID", PyRep::Integer(fleet_id)),

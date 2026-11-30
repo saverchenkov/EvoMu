@@ -64,7 +64,7 @@ pub(crate) async fn bind_beyonce(ctx: &ServerContext, sess: &mut SessionState, s
     .expect("MachoBindObject beyonce") else {
         panic!("expected Tuple from MachoBindObject");
     };
-    tup[0].as_i64().expect("bound_id") as u64
+    eve_testkit::client_harness::extract_bound_id_from_wire_rep(&tup[0]).expect("bound_id")
 }
 
 pub(crate) fn find_multi_hit_seed(ctx: &ServerContext, prob: f64, count: usize) -> u64 {

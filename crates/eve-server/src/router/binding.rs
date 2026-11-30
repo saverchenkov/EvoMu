@@ -912,16 +912,11 @@ impl ServerContext {
         ])))))
     }
 
-    /// Wire form of a bound-object reference. The native client (`caller_trace == "machoNet:26000"`)
-    /// gets `SubStruct(SubStream((b"N={nodeID}:{boundID}", refID)))`, which `ObjectCall.GetObjectID`
-    /// (`carbon/common/script/net/ObjectCallGPCS.pyj`) / `ParseObjectID` turn into a remote object;
-    /// the JSON bridge gets the plain bound ID.
-    pub fn bound_object_rep(&self, bound_id: u64, caller_trace: Option<&str>) -> PyRep {
-        if caller_trace == Some("machoNet:26000") {
-            self.bound_object_wire_rep(bound_id)
-        } else {
-            PyRep::Integer(bound_id as i64)
-        }
+    /// Canonical wire form of a bound-object reference (`SubStruct(SubStream((b"N={nodeID}:{boundID}", refID)))`),
+    /// which `ObjectCall.GetObjectID` (`carbon/common/script/net/ObjectCallGPCS.pyj`) / `ParseObjectID`
+    /// turn into a remote object.
+    pub fn bound_object_rep(&self, bound_id: u64, _caller_trace: Option<&str>) -> PyRep {
+        self.bound_object_wire_rep(bound_id)
     }
 
     /// Verifies that `bound_id` exists and belongs to the caller's `(session_id, user_id, character_id)`.

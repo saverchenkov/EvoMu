@@ -106,7 +106,11 @@ async fn test_e2e_01_to_18_integration_journeys() {
         .await
         .expect("skillMgr2 bind")
     {
-        PyRep::Tuple(t) => (t[0].as_i64().unwrap_or(1) as u64, t[1].clone()),
+        PyRep::Tuple(t) => (
+            eve_testkit::client_harness::extract_bound_id_from_wire_rep(&t[0])
+                .expect("skillMgr2 bound moniker"),
+            t[1].clone(),
+        ),
         _ => panic!("Expected bound tuple"),
     };
     ctx.dispatch_rpc(
