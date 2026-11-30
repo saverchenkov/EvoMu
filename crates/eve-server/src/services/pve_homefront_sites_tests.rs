@@ -2964,6 +2964,7 @@ mod multi_role_unit_tests {
 
         let traf_rec = get_homefront_runtime_record(&ctx, traf.instance_id).unwrap();
         assert!(traf_rec.pocket_spawned);
+        assert!(!traf_rec.pocket_spawn_in_flight);
         match &traf_rec.progress {
             HomefrontProgressRecord::TrafficStop {
                 active_hauler_ball_ids,
@@ -3006,6 +3007,7 @@ mod multi_role_unit_tests {
         });
         let cold_rec = get_homefront_runtime_record(&ctx, cold_raid.instance_id).unwrap();
         assert!(cold_rec.pocket_spawned);
+        assert!(!cold_rec.pocket_spawn_in_flight);
         let _ = sys_h.get_ball_snapshot(cold_rec.dispatch_boss_ball_id).await;
         let has_remove_event = sys_h
             .test_with_ballpark_async(|bp| {
@@ -3072,6 +3074,7 @@ mod multi_role_unit_tests {
         assert!((after_hp - damaged_hp).abs() < 1e-6);
         assert_eq!(boss_cs_after.warp_scramble_strength, 3);
         let aid_after = get_homefront_runtime_record(&ctx, aid.instance_id).unwrap();
+        assert!(!aid_after.pocket_spawn_in_flight);
         assert!((aid_after.elapsed_sim_secs - 25.0).abs() < 1e-6);
         assert!(matches!(
             aid_after.progress,
@@ -3081,6 +3084,137 @@ mod multi_role_unit_tests {
                 ..
             } if (protectee_hp - 85_000.0).abs() < 1e-6
         ));
+    }
+
+    #[tokio::test]
+    async fn homefront_pocket_spawn_lease_blocks_inflight_and_skips_serde_roundtrip() {
+        // 1. `pocket_spawn_in_flight` must never serialize/persist across restarts (`#[serde(skip)]`).
+        let leased_rec = eve_db::HomefrontRuntimeRecord {
+            instance_id: 999_999,
+            pocket_spawned: true,
+            pocket_spawn_in_flight: true,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&leased_rec).expect("serialize HomefrontRuntimeRecord");
+        let roundtrip: eve_db::HomefrontRuntimeRecord =
+            serde_json::from_str(&json).expect("deserialize HomefrontRuntimeRecord");
+        assert!(roundtrip.pocket_spawned);
+        assert!(
+            !roundtrip.pocket_spawn_in_flight,
+            "pocket_spawn_in_flight must default to false after deserialization"
+        );
+
+        // 2. While `pocket_spawn_in_flight` is held post-claim and anchor balls are absent, both a
+        //    concurrent `reconcile_only = false` caller and 1 Hz `reconcile_only = true` tick skip.
+        let ctx = fresh_homefront_ctx();
+        let sys_id: SolarSystemId = 30_000_142;
+        let sys_h = ctx.systems.get_or_spawn(sys_id);
+        let raid_lease =
+            spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_347).expect("spawn Raid for lease test");
+        let (raid_boss_id, raid_freighter_id, raid_depot_id) = ctx.db.with_mut_snapshot(|snap| {
+            let rec = snap
+                .dungeon_runtime
+                .homefront_runtimes
+                .get_mut(&raid_lease.instance_id)
+                .unwrap();
+            rec.pocket_spawned = true;
+            rec.pocket_spawn_in_flight = true;
+            let (fid, did) = match &rec.progress {
+                HomefrontProgressRecord::Raid {
+                    freighter_ball_id,
+                    delivery_depot_ball_id,
+                    ..
+                } => (*freighter_ball_id, *delivery_depot_ball_id),
+                _ => unreachable!(),
+            };
+            (rec.dispatch_boss_ball_id, fid, did)
+        });
+        let _ = sys_h.get_ball_snapshot(raid_lease.beacon_ball_id).await;
+        sys_h
+            .test_with_ballpark_mut_async(|bp| bp.pending_events.clear())
+            .await;
+        let balls_before = sys_h.view().balls.len();
+
+        spawn_or_reconcile_pocket_entities_with_handle(&ctx, &sys_h, raid_lease.instance_id, false);
+        crate::services::pve_homefront_runtime::reconcile_homefront_pocket_after_restart_sync(
+            &ctx,
+            &sys_h,
+            raid_lease.instance_id,
+        );
+        let _ = sys_h.get_ball_snapshot(raid_lease.beacon_ball_id).await;
+
+        assert_eq!(sys_h.view().balls.len(), balls_before);
+        assert!(!sys_h.view().balls.contains_key(&raid_boss_id));
+        assert!(!sys_h.view().balls.contains_key(&raid_freighter_id));
+        assert!(!sys_h.view().balls.contains_key(&raid_depot_id));
+        let leased_events = sys_h
+            .test_with_ballpark_async(|bp| {
+                bp.pending_events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        eve_destiny::DestinyEvent::RemoveBall { .. }
+                            | eve_destiny::DestinyEvent::RemoveBalls { .. }
+                            | eve_destiny::DestinyEvent::AddBalls { .. }
+                            | eve_destiny::DestinyEvent::AddBalls2 { .. }
+                    )
+                })
+            })
+            .await;
+        assert!(
+            !leased_events,
+            "in-flight pocket lease must prevent both pilot and 1 Hz reconcile from spawning or removing balls"
+        );
+        assert!(
+            get_homefront_runtime_record(&ctx, raid_lease.instance_id)
+                .unwrap()
+                .pocket_spawn_in_flight,
+            "non-owner callers must leave active owner's in-flight lease intact"
+        );
+
+        // 3. Clearing the lease (restart recovery) permits 1 Hz reconciliation to restore anchors cleanly.
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.dungeon_runtime
+                .homefront_runtimes
+                .get_mut(&raid_lease.instance_id)
+                .unwrap()
+                .pocket_spawn_in_flight = false;
+        });
+        crate::services::pve_homefront_runtime::reconcile_homefront_pocket_after_restart_sync(
+            &ctx,
+            &sys_h,
+            raid_lease.instance_id,
+        );
+        let _ = sys_h.get_ball_snapshot(raid_depot_id).await;
+        assert!(sys_h.view().balls.contains_key(&raid_boss_id));
+        assert!(sys_h.view().balls.contains_key(&raid_freighter_id));
+        assert!(sys_h.view().balls.contains_key(&raid_depot_id));
+        assert!(
+            !get_homefront_runtime_record(&ctx, raid_lease.instance_id)
+                .unwrap()
+                .pocket_spawn_in_flight
+        );
+
+        sys_h
+            .test_with_ballpark_mut_async(|bp| bp.pending_events.clear())
+            .await;
+        crate::services::pve_homefront_runtime::reconcile_homefront_pocket_after_restart_sync(
+            &ctx,
+            &sys_h,
+            raid_lease.instance_id,
+        );
+        let _ = sys_h.get_ball_snapshot(raid_depot_id).await;
+        let remove_after_recover = sys_h
+            .test_with_ballpark_async(|bp| {
+                bp.pending_events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        eve_destiny::DestinyEvent::RemoveBall { .. }
+                            | eve_destiny::DestinyEvent::RemoveBalls { .. }
+                    )
+                })
+            })
+            .await;
+        assert!(!remove_after_recover);
     }
 
     #[tokio::test]
