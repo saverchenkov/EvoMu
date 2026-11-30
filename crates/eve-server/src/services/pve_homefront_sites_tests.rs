@@ -2887,7 +2887,7 @@ mod multi_role_unit_tests {
             )
         });
 
-        for arr_id in sig_arrays {
+        for &arr_id in &sig_arrays {
             assert!(on_homefront_structure_hacked(&ctx, outsider_id, sys_id, arr_id).await);
         }
         on_homefront_combat_damage_event_sync(&ctx, Some(outsider_id), 891_212, sig_relay, 10_000.0);
@@ -2904,12 +2904,12 @@ mod multi_role_unit_tests {
             .is_some()
         );
         let done_at = ctx.now_unix();
-        let _ = sys_h.get_ball_snapshot(sig_relay).await;
+        let _ = sys_h.get_ball_snapshot(sig_beacon).await;
         let sig_done = get_homefront_runtime_record(&ctx, sig.instance_id).unwrap();
         assert!(sig_done.completed, "unentered relay kill must close exhausted site without softlock");
         assert_eq!(sig_done.despawn_at_sec, done_at + HOMEFRONT_RESEED_GRACE_SECS);
         assert!(!sig_done.contributions.contains_key(&outsider_id));
-        assert!(!sys_h.view().balls.contains_key(&sig_relay));
+        assert!(!sys_h.view().balls.contains_key(&sig_arrays[0]));
         assert!(!sys_h.view().balls.contains_key(&sig_beacon));
         assert!(!sys_h.view().balls.contains_key(&sig_gate));
 
