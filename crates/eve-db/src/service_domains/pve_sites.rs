@@ -1343,6 +1343,9 @@ pub struct HomefrontRuntimeRecord {
     pub sim_clock_initialized: bool,
     #[serde(default)]
     pub despawn_at_sec: u64,
+    /// Non-persisted in-flight lease preventing concurrent pocket spawn/reconciliation races.
+    #[serde(skip)]
+    pub pocket_spawn_in_flight: bool,
 }
 
 impl HomefrontRuntimeRecord {

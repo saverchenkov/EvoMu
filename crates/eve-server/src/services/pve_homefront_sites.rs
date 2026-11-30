@@ -920,6 +920,7 @@ pub(crate) fn build_runtime_record_in_snap(
         last_sim_elapsed_secs: None,
         sim_clock_initialized: true,
         despawn_at_sec: 0,
+        pocket_spawn_in_flight: false,
     }
 }
 
@@ -1756,7 +1757,7 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_handle(
     let Some(pre) = pre_opt else {
         return;
     };
-    if pre.completed || pre.failed {
+    if pre.completed || pre.failed || pre.pocket_spawn_in_flight {
         return;
     }
     if reconcile_only && !pre.pocket_spawned {
@@ -1778,38 +1779,40 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_handle(
     }
 
     let now = ctx.now_unix();
-    let (mut rec, already_spawned) = if reconcile_only {
-        (pre, true)
-    } else {
-        let claim_res = ctx.db.try_with_mut_snapshot(
-            |snap| -> Result<Option<(HomefrontRuntimeRecord, bool)>, BridgeRpcError> {
-                let (was_spawned, traffic_init_faction_opt) = {
-                    let Some(live) = snap.dungeon_runtime.homefront_runtimes.get_mut(&instance_id)
-                    else {
-                        return Ok(None);
-                    };
-                    if live.completed || live.failed {
-                        return Ok(None);
-                    }
-                    let was_spawned = live.pocket_spawned;
-                    // Concurrent cold-pocket callers lose the atomic claim and must not double-spawn.
-                    if !pre.pocket_spawned && was_spawned {
-                        return Ok(None);
-                    }
+    let claim_res = ctx.db.try_with_mut_snapshot(
+        |snap| -> Result<Option<(HomefrontRuntimeRecord, bool)>, BridgeRpcError> {
+            let (was_spawned, traffic_init_faction_opt) = {
+                let Some(live) = snap.dungeon_runtime.homefront_runtimes.get_mut(&instance_id)
+                else {
+                    return Ok(None);
+                };
+                if live.completed
+                    || live.failed
+                    || live.pocket_spawn_in_flight
+                    || (reconcile_only && !live.pocket_spawned)
+                    || (!reconcile_only && !pre.pocket_spawned && live.pocket_spawned)
+                {
+                    return Ok(None);
+                }
+                let was_spawned = live.pocket_spawned;
+                live.pocket_spawn_in_flight = true;
+                let mut traffic_faction = None;
+                if !reconcile_only {
                     if !was_spawned {
                         live.pocket_spawned = true;
                         if live.last_sim_elapsed_secs.is_none() {
                             live.last_sim_elapsed_secs = Some(view_sim_elapsed);
                         }
                     }
-                    let mut traffic_faction = None;
                     match &mut live.progress {
                         HomefrontProgressRecord::Raid {
                             active_hauler_ball_id,
                             active_hauler_escape_at_sec,
                             ..
                         } => {
-                            if active_hauler_ball_id.is_some() && *active_hauler_escape_at_sec == 0 {
+                            if active_hauler_ball_id.is_some()
+                                && *active_hauler_escape_at_sec == 0
+                            {
                                 *active_hauler_escape_at_sec = now.saturating_add(90);
                             }
                         }
@@ -1829,67 +1832,97 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_handle(
                         }
                         _ => {}
                     }
-                    (was_spawned, traffic_faction)
-                };
-                if let Some(hostile_faction_id) = traffic_init_faction_opt {
-                    let mut smugglers = Vec::with_capacity(6);
-                    for _ in 0..6 {
-                        snap.next_entity_id += 1;
-                        let hid = snap.next_entity_id;
-                        smugglers.push(hid);
-                        snap.next_entity_id += 1;
-                        let cargo_id = snap.next_entity_id;
-                        insert_scene_item_in_snap(
-                            snap,
-                            InventoryItemRecord {
-                                item_id: cargo_id,
-                                type_id: HOMEFRONT_TRAFFIC_CONTRABAND_TYPE_ID,
-                                owner_id: i64::from(hostile_faction_id),
-                                location_id: hid,
-                                flag: InventoryFlag::Cargo,
-                                quantity: 1,
-                                singleton: false,
-                                version: 1,
-                                ..Default::default()
-                            },
-                        );
-                    }
-                    let mut civilians = Vec::with_capacity(3);
-                    for _ in 0..3 {
-                        snap.next_entity_id += 1;
-                        civilians.push(snap.next_entity_id);
-                    }
-                    if let Some(live) = snap.dungeon_runtime.homefront_runtimes.get_mut(&instance_id)
+                }
+                (was_spawned, traffic_faction)
+            };
+            if let Some(hostile_faction_id) = traffic_init_faction_opt {
+                let mut smugglers = Vec::with_capacity(6);
+                for _ in 0..6 {
+                    snap.next_entity_id += 1;
+                    let hid = snap.next_entity_id;
+                    smugglers.push(hid);
+                    snap.next_entity_id += 1;
+                    let cargo_id = snap.next_entity_id;
+                    insert_scene_item_in_snap(
+                        snap,
+                        InventoryItemRecord {
+                            item_id: cargo_id,
+                            type_id: HOMEFRONT_TRAFFIC_CONTRABAND_TYPE_ID,
+                            owner_id: i64::from(hostile_faction_id),
+                            location_id: hid,
+                            flag: InventoryFlag::Cargo,
+                            quantity: 1,
+                            singleton: false,
+                            version: 1,
+                            ..Default::default()
+                        },
+                    );
+                }
+                let mut civilians = Vec::with_capacity(3);
+                for _ in 0..3 {
+                    snap.next_entity_id += 1;
+                    civilians.push(snap.next_entity_id);
+                }
+                if let Some(live) = snap.dungeon_runtime.homefront_runtimes.get_mut(&instance_id) {
+                    if let HomefrontProgressRecord::TrafficStop {
+                        active_hauler_ball_ids,
+                        smuggler_ball_ids,
+                        civilian_ball_ids,
+                        ..
+                    } = &mut live.progress
                     {
-                        if let HomefrontProgressRecord::TrafficStop {
-                            active_hauler_ball_ids,
-                            smuggler_ball_ids,
-                            civilian_ball_ids,
-                            ..
-                        } = &mut live.progress
-                        {
-                            active_hauler_ball_ids.extend(smugglers.iter().copied());
-                            smuggler_ball_ids.extend(smugglers);
-                            active_hauler_ball_ids.extend(civilians.iter().copied());
-                            civilian_ball_ids.extend(civilians);
-                        }
+                        active_hauler_ball_ids.extend(smugglers.iter().copied());
+                        smuggler_ball_ids.extend(smugglers);
+                        active_hauler_ball_ids.extend(civilians.iter().copied());
+                        civilian_ball_ids.extend(civilians);
                     }
                 }
-                Ok(snap
-                    .dungeon_runtime
-                    .homefront_runtimes
-                    .get(&instance_id)
-                    .cloned()
-                    .map(|r| (r, was_spawned)))
-            },
-        );
-        let Ok(Some(claimed)) = claim_res else {
-            return;
-        };
-        claimed
+            }
+            Ok(snap
+                .dungeon_runtime
+                .homefront_runtimes
+                .get(&instance_id)
+                .cloned()
+                .map(|r| (r, was_spawned)))
+        },
+    );
+    let Ok(Some((mut rec, already_spawned))) = claim_res else {
+        return;
+    };
+
+    struct PocketSpawnLeaseGuard<'a> {
+        db: &'a WorldRepository,
+        instance_id: i64,
+        released: bool,
+    }
+    impl Drop for PocketSpawnLeaseGuard<'_> {
+        fn drop(&mut self) {
+            if !self.released {
+                let _ = self.db.try_with_mut_snapshot(|snap| -> Result<(), BridgeRpcError> {
+                    if let Some(live) = snap
+                        .dungeon_runtime
+                        .homefront_runtimes
+                        .get_mut(&self.instance_id)
+                    {
+                        live.pocket_spawn_in_flight = false;
+                    }
+                    Ok(())
+                });
+            }
+        }
+    }
+    let mut lease_guard = PocketSpawnLeaseGuard {
+        db: &ctx.db,
+        instance_id,
+        released: false,
     };
 
     let view = sys_h.view();
+    if already_spawned
+        && super::pve_homefront_runtime::pocket_anchor_balls_present_in_view(&rec, &view)
+    {
+        return;
+    }
     let sys_id = rec.solar_system_id;
     let pos = DVec3::from_array(rec.pocket_position);
     let bp = record_to_bp(&rec.blueprint);
@@ -2828,8 +2861,9 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_handle(
         }
     }
 
-    let _ = ctx.db.try_with_mut_snapshot(|snap| -> Result<(), BridgeRpcError> {
+    let writeback_res = ctx.db.try_with_mut_snapshot(|snap| -> Result<(), BridgeRpcError> {
         if let Some(live) = snap.dungeon_runtime.homefront_runtimes.get_mut(&instance_id) {
+            live.pocket_spawn_in_flight = false;
             if live.completed || live.failed {
                 return Ok(());
             }
@@ -2857,6 +2891,9 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_handle(
         }
         Ok(())
     });
+    if writeback_res.is_ok() {
+        lease_guard.released = true;
+    }
 }
 
 /// Validates acceleration-gate ship restrictions, proximity in space, and movement
