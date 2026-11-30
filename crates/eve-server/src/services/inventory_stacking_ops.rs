@@ -665,6 +665,176 @@ fn validate_location_reachability_in_snap(
     Ok(ship_bay_unlock)
 }
 
+/// Resolves the authorized corporation owner ID when `(target_loc, target_flag, chain)` targets a
+/// corporation hangar division (`CorpSAG1..=CorpSAG7`, office, or container nested in a corp
+/// hangar) and the caller passes DB-backed corporation membership, office/hangar presence, and
+/// division `ROLE_HANGAR_CAN_TAKE[div_idx]` checks.
+///
+/// For containers inside a corp hangar (`Case B`), `StackAll` inspects whether `(target_loc,
+/// target_flag)` actually holds corporation-owned items so personal character stacks stored inside
+/// a corporation container continue stacking under `ROLE_CONTAINER_CAN_TAKE` alone.
+#[allow(clippy::too_many_arguments)]
+fn resolve_authorized_corp_stack_owner_in_snap(
+    ctx: &ServerContext,
+    snap: &eve_db::WorldStateSnapshot,
+    ch: &eve_db::CharacterRecord,
+    char_id: i64,
+    target_loc: i64,
+    target_flag: InventoryFlag,
+    chain: &ContainerChainInfo,
+    require_corp_if_container: bool,
+) -> Result<Option<i64>, BridgeRpcError> {
+    let corp_id = ch.corporation_id;
+    let target_flag_u16 = target_flag as u16;
+    let is_direct_sag = (116..=122).contains(&target_flag_u16);
+    let target_office_opt = snap.items.get(&target_loc).filter(|it| it.type_id == 27);
+    let target_is_corp_office = target_office_opt.is_some();
+
+    let container_sag_anc = (corp_id > 0)
+        .then(|| {
+            chain.chain_locs[..chain.chain_locs.len().saturating_sub(1)]
+                .iter()
+                .filter_map(|id| snap.items.get(id))
+                .find(|anc| {
+                    anc.type_id != 27
+                        && anc.owner_id == corp_id
+                        && (116..=122).contains(&(anc.flag as u16))
+                })
+        })
+        .flatten();
+
+    // Case A: direct CorpSAG1..=7 division or corporation office item at station/structure.
+    // Case B: container nested inside a corporation hangar division.
+    let (div_idx_opt, is_corp_hangar_context) = if is_direct_sag || target_is_corp_office {
+        let div_idx = is_direct_sag.then_some((target_flag_u16.saturating_sub(116)) as usize);
+        (div_idx, true)
+    } else if let Some(anc) = container_sag_anc {
+        let has_corp_items_at_target = require_corp_if_container
+            || snap.items.values().any(|it| {
+                it.location_id == target_loc
+                    && it.flag == target_flag
+                    && it.owner_id == corp_id
+            });
+        if !has_corp_items_at_target {
+            return Ok(None);
+        }
+        let div_idx = ((anc.flag as u16).saturating_sub(116)) as usize;
+        (Some(div_idx), true)
+    } else {
+        (None, false)
+    };
+
+    if !is_corp_hangar_context {
+        return Ok(None);
+    }
+
+    if corp_id <= 0 || eve_db::corp_actor::is_npc_corporation(&ctx.sde, corp_id) {
+        let msg = "NPC or non-corporate characters cannot access corporation hangars".to_string();
+        return Err(BridgeRpcError::with_client_error(
+            "CorpRoleDenied",
+            msg.clone(),
+            eve_proto::ClientError::CustomInfo(msg),
+        ));
+    }
+
+    if let Some(office) = target_office_opt {
+        if office.owner_id != corp_id {
+            let msg = format!(
+                "Character {char_id} cannot access corporation office {target_loc} owned by {}",
+                office.owner_id
+            );
+            return Err(BridgeRpcError::with_client_error(
+                "CorpRoleDenied",
+                msg.clone(),
+                eve_proto::ClientError::CustomInfo(msg),
+            ));
+        }
+    }
+
+    let Some(corp) = snap.corporations.get(&corp_id) else {
+        let msg = format!("Corporation {corp_id} not found");
+        return Err(BridgeRpcError::with_client_error(
+            "CorpRoleDenied",
+            msg.clone(),
+            eve_proto::ClientError::CustomInfo(msg),
+        ));
+    };
+    if eve_db::corp_actor::is_excluded_corp_member(corp, char_id) {
+        let msg = format!("Character {char_id} is not a member of corporation {corp_id}");
+        return Err(BridgeRpcError::with_client_error(
+            "CorpRoleDenied",
+            msg.clone(),
+            eve_proto::ClientError::CustomInfo(msg),
+        ));
+    }
+
+    // Verify the corporation owns the root Upwell structure, holds an office / HQ hangar there,
+    // or stores CorpSAG1..=7 items/containers at `chain.root_loc`.
+    let has_office_or_hangar = snap
+        .structures
+        .get(&chain.root_loc)
+        .is_some_and(|st| st.owner_corp_id == corp_id)
+        || snap
+            .corp_governance
+            .get(&corp_id)
+            .is_some_and(|g| g.offices.contains_key(&chain.root_loc))
+        || corp.hq_station_id == Some(chain.root_loc)
+        || chain.chain_locs.iter().any(|id| {
+            snap.items
+                .get(id)
+                .is_some_and(|it| it.type_id == 27 && it.owner_id == corp_id)
+        })
+        || snap.items.values().any(|it| {
+            it.owner_id == corp_id
+                && ((it.type_id == 27 && it.location_id == chain.root_loc)
+                    || (it.location_id == chain.root_loc
+                        && (116..=122).contains(&(it.flag as u16))))
+        });
+    if !has_office_or_hangar {
+        return Err(BridgeRpcError::from_user_key(
+            eve_proto::UserErrorKey::NoOfficeAtStation,
+        ));
+    }
+
+    // Enforce DB-backed corporation hangar TAKE permission (CEO, Director, or division Take role);
+    // query-only (`ROLE_HANGAR_CAN_QUERY`) members are rejected with `CorpRoleDenied`.
+    let (is_ceo, role_mask) =
+        inventory_bound::get_effective_corp_roles_at_location_in_snap_at(
+            snap,
+            corp_id,
+            char_id,
+            Some(chain.root_loc),
+            ctx.now_unix(),
+        );
+    let has_hangar_take = is_ceo
+        || eve_db::corp_roles::has_role(role_mask, eve_db::corp_roles::ROLE_DIRECTOR)
+        || div_idx_opt.is_some_and(|div_idx| {
+            eve_db::corp_roles::has_role(
+                role_mask,
+                eve_db::corp_roles::ROLE_HANGAR_CAN_TAKE[div_idx],
+            )
+        });
+    if !has_hangar_take {
+        let msg = match div_idx_opt {
+            Some(div_idx) => format!(
+                "Character {char_id} lacks corporation hangar division {} take role",
+                div_idx + 1
+            ),
+            None => format!(
+                "Director or CEO role required for corporation hangar flag {:?}",
+                target_flag
+            ),
+        };
+        return Err(BridgeRpcError::with_client_error(
+            "CorpRoleDenied",
+            msg.clone(),
+            eve_proto::ClientError::CustomInfo(msg),
+        ));
+    }
+
+    Ok(Some(corp_id))
+}
+
 fn execute_split_stack_in_tx(
     ctx: &ServerContext,
     session: &SessionState,
@@ -1048,12 +1218,21 @@ pub(in crate::services) fn handle_stack_ops(
                         src.flag as u16,
                         char_id,
                     );
-                    let owner_ok = |it: &eve_db::InventoryItemRecord| {
-                        it.owner_id == char_id
-                            || (src_foreign_ship_owner.is_some()
-                                && Some(it.owner_id) == src_foreign_ship_owner)
+                    let is_corp_pair = src_foreign_ship_owner.is_none()
+                        && ch.corporation_id > 0
+                        && src.owner_id == ch.corporation_id
+                        && tgt.owner_id == ch.corporation_id;
+                    let owner_mismatch = if src_foreign_ship_owner.is_some() {
+                        let owner_ok = |it: &eve_db::InventoryItemRecord| {
+                            it.owner_id == char_id
+                                || Some(it.owner_id) == src_foreign_ship_owner
+                        };
+                        !owner_ok(&src) || !owner_ok(&tgt)
+                    } else {
+                        src.owner_id != tgt.owner_id
+                            || (src.owner_id != char_id && !is_corp_pair)
                     };
-                    if !owner_ok(&src) || !owner_ok(&tgt) {
+                    if owner_mismatch {
                         return Err(BridgeRpcError {
                             code: "StackFailed".into(),
                             message: "Stack ownership mismatch".into(),
@@ -1111,6 +1290,26 @@ pub(in crate::services) fn handle_stack_ops(
                             false,
                         )? {
                             unlock_pairs.push(ship_unlock);
+                        }
+                    }
+                    if is_corp_pair {
+                        let corp_stack_owner = resolve_authorized_corp_stack_owner_in_snap(
+                            ctx,
+                            guard,
+                            &ch,
+                            char_id,
+                            src.location_id,
+                            src.flag,
+                            &chain,
+                            true,
+                        )?;
+                        if corp_stack_owner != Some(src.owner_id) {
+                            let msg = "Stack ownership mismatch".to_string();
+                            return Err(BridgeRpcError::with_client_error(
+                                "StackFailed",
+                                msg.clone(),
+                                eve_proto::ClientError::CustomInfo(msg),
+                            ));
                         }
                     }
                     if guard.is_item_in_alsc_lock(src_id) || guard.is_item_in_alsc_lock(dst_id) {
@@ -1389,6 +1588,27 @@ pub(in crate::services) fn handle_stack_ops(
                     "OutOfRange",
                     true,
                 )?;
+                let foreign_ship_owner = inventory_bound::foreign_ship_owner_at_loc_in_snap(
+                    ctx,
+                    guard,
+                    target_loc,
+                    target_flag as u16,
+                    char_id,
+                );
+                let corp_stack_owner = if foreign_ship_owner.is_none() {
+                    resolve_authorized_corp_stack_owner_in_snap(
+                        ctx,
+                        guard,
+                        &ch,
+                        char_id,
+                        target_loc,
+                        target_flag,
+                        &chain,
+                        false,
+                    )?
+                } else {
+                    None
+                };
                 let mut unlock_pairs = enforce_container_chain_policies(
                     ctx,
                     guard,
@@ -1408,14 +1628,7 @@ pub(in crate::services) fn handle_stack_ops(
                 if let Some(pair) = ship_unlock {
                     unlock_pairs.push(pair);
                 }
-                let foreign_ship_owner = inventory_bound::foreign_ship_owner_at_loc_in_snap(
-                    ctx,
-                    guard,
-                    target_loc,
-                    target_flag as u16,
-                    char_id,
-                );
-                let stack_owner = foreign_ship_owner.unwrap_or(char_id);
+                let stack_owner = foreign_ship_owner.or(corp_stack_owner).unwrap_or(char_id);
                 let outcome = guard.stack_all_items_in_snap(
                     stack_owner,
                     target_loc,

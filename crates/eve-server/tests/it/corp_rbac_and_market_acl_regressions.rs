@@ -604,3 +604,333 @@ async fn issue_553_market_acl_hides_denied_upwell_orders() {
     });
     assert_eq!(count_get_orders(rpc(&ctx, &mut s2, "marketProxy", "GetOrders", &[PyRep::Integer(34)]).await.unwrap()), vec![npc_order]);
 }
+
+#[tokio::test]
+async fn issue_1647_corp_hangar_stack_all_and_multimerge_rbac_and_notifications() {
+    let ctx = ServerContext::new();
+    crate::common::pin_clock(&ctx);
+    let mut s1 = SessionState::new(1);
+    let mut s2 = SessionState::new(2);
+    login_char(&ctx, &mut s1, "demo", "demo-secret", P1).await;
+    login_char(&ctx, &mut s2, "other", "other-secret", P2).await;
+
+    let corp_id = 98_647_101_i64;
+    let kw = HashMap::new();
+    let station_bound_p2_npc = ctx.bind_object(&s2, "invbroker", JITA_44).expect("bind station for NPC pilot");
+
+    // 1. NPC-corp non-member calling StackAll on CorpSAG2 is rejected with CorpRoleDenied.
+    let npc_stack_err = ctx
+        .dispatch_rpc(
+            &mut s2,
+            "invbroker",
+            Some(station_bound_p2_npc),
+            "StackAll",
+            &[PyRep::Integer(InventoryFlag::CorpSAG2 as i64)],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("NPC corp member must not run StackAll on CorpSAG2");
+    assert_eq!(npc_stack_err.code, "CorpRoleDenied");
+
+    // Seed corporation with P1 as CEO and P2 as view-only in Div 2 + Take in Div 1 (wrong division).
+    setup_corp_members(
+        &ctx,
+        corp_id,
+        corp_roles::ROLE_HANGAR_CAN_QUERY[1] | corp_roles::ROLE_HANGAR_CAN_TAKE[0],
+        JITA_44,
+    );
+    for s in [&mut s1, &mut s2] {
+        s.corporation_id = Some(corp_id);
+        s.station_id = Some(JITA_44);
+        s.solar_system_id = Some(JITA_SYS);
+    }
+    // Forged session role MUST NOT bypass DB RBAC.
+    s2.corp_role = corp_roles::ROLE_DIRECTOR | corp_roles::ROLE_HANGAR_CAN_TAKE[1];
+
+    let (sag2_a, sag2_b, sag2_c, pers_a, pers_b, cont_sag2, cont_a, cont_b) = (
+        964_700_001_i64,
+        964_700_002_i64,
+        964_700_003_i64,
+        964_700_004_i64,
+        964_700_005_i64,
+        964_700_010_i64,
+        964_700_011_i64,
+        964_700_012_i64,
+    );
+    ctx.db.with_mut_snapshot(|snap| {
+        for (id, qty) in [(sag2_a, 100), (sag2_b, 40), (sag2_c, 60)] {
+            snap.items.insert(
+                id,
+                InventoryItemRecord {
+                    item_id: id,
+                    type_id: 34,
+                    owner_id: corp_id,
+                    location_id: JITA_44,
+                    flag: InventoryFlag::CorpSAG2,
+                    quantity: qty,
+                    ..Default::default()
+                },
+            );
+        }
+        for (id, qty) in [(pers_a, 15), (pers_b, 25)] {
+            snap.items.insert(
+                id,
+                InventoryItemRecord {
+                    item_id: id,
+                    type_id: 34,
+                    owner_id: P2,
+                    location_id: JITA_44,
+                    flag: InventoryFlag::Hangar,
+                    quantity: qty,
+                    ..Default::default()
+                },
+            );
+        }
+        snap.items.insert(
+            cont_sag2,
+            InventoryItemRecord {
+                item_id: cont_sag2,
+                type_id: 17_366,
+                owner_id: corp_id,
+                location_id: JITA_44,
+                flag: InventoryFlag::CorpSAG2,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        for (id, qty) in [(cont_a, 30), (cont_b, 45)] {
+            snap.items.insert(
+                id,
+                InventoryItemRecord {
+                    item_id: id,
+                    type_id: 35,
+                    owner_id: corp_id,
+                    location_id: cont_sag2,
+                    flag: InventoryFlag::Cargo,
+                    quantity: qty,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+
+    let station_bound_p2 = ctx.bind_object(&s2, "invbroker", JITA_44).expect("bind station for P2");
+    let cont_bound_p2 = ctx.bind_object(&s2, "invbroker", cont_sag2).expect("bind corp container for P2");
+    let drained_p1 = ctx.drain_notifications_for_char(P1);
+    let drained_p2 = ctx.drain_notifications_for_char(P2);
+    assert!(!drained_p1.iter().any(|n| n.event == "OnItemChange"));
+    assert!(!drained_p2.iter().any(|n| n.event == "OnItemChange"));
+
+    // 2. View-only / wrong-division member rejected with CorpRoleDenied on StackAll & MultiMerge.
+    let denied_stack = ctx
+        .dispatch_rpc(
+            &mut s2,
+            "invbroker",
+            Some(station_bound_p2),
+            "StackAll",
+            &[PyRep::Integer(InventoryFlag::CorpSAG2 as i64)],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("view-only / wrong-div member must be denied StackAll on CorpSAG2");
+    assert_eq!(denied_stack.code, "CorpRoleDenied");
+
+    let denied_merge = ctx
+        .dispatch_rpc(
+            &mut s2,
+            "invbroker",
+            Some(station_bound_p2),
+            "MultiMerge",
+            &[PyRep::List(vec![PyRep::Tuple(vec![
+                PyRep::Integer(sag2_b),
+                PyRep::Integer(sag2_a),
+                PyRep::None,
+            ])])],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("view-only / wrong-div member must be denied MultiMerge on CorpSAG2");
+    assert_eq!(denied_merge.code, "CorpRoleDenied");
+    assert!(ctx.drain_notifications_for_char(P2).is_empty());
+
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.items[&sag2_a].quantity, 100);
+        assert_eq!(snap.items[&sag2_b].quantity, 40);
+        assert_eq!(snap.items[&sag2_c].quantity, 60);
+    });
+
+    // 3. Grant ROLE_HANGAR_CAN_TAKE[1] at HQ; verify MultiMerge + StackAll succeed and emit corp OnItemChange.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.corp_role_assignments.insert(
+            (corp_id, P2),
+            CorpMemberRoleAssignment {
+                character_id: P2,
+                roles_at_hq: corp_roles::ROLE_HANGAR_CAN_TAKE[1],
+                ..Default::default()
+            },
+        );
+    });
+
+    // Mixing personal and corp owners in MultiMerge MUST fail with StackFailed.
+    let mix_err = ctx
+        .dispatch_rpc(
+            &mut s2,
+            "invbroker",
+            Some(station_bound_p2),
+            "MultiMerge",
+            &[PyRep::List(vec![PyRep::Tuple(vec![
+                PyRep::Integer(pers_a),
+                PyRep::Integer(sag2_a),
+                PyRep::None,
+            ])])],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("MultiMerge mixing personal and corp items must fail");
+    assert_eq!(mix_err.code, "StackFailed");
+
+    let mm_ok = ctx
+        .dispatch_rpc(
+            &mut s2,
+            "invbroker",
+            Some(station_bound_p2),
+            "MultiMerge",
+            &[PyRep::List(vec![PyRep::Tuple(vec![
+                PyRep::Integer(sag2_b),
+                PyRep::Integer(sag2_a),
+                PyRep::Integer(15),
+            ])])],
+            &kw,
+            None,
+        )
+        .await
+        .expect("authorized partial corp MultiMerge succeeds");
+    assert_eq!(mm_ok.dict_get("quantity"), Some(&PyRep::Integer(115)));
+
+    let mm_notifs_p1 = ctx.drain_notifications_for_char(P1);
+    let mm_notifs_p2 = ctx.drain_notifications_for_char(P2);
+    assert!(
+        mm_notifs_p1.iter().any(|n| n.event == "OnItemChange" && n.id_type == "corpid"),
+        "CEO must receive corpid OnItemChange on corp MultiMerge: {mm_notifs_p1:?}"
+    );
+    assert!(
+        mm_notifs_p2.iter().any(|n| n.event == "OnItemChange" && n.id_type == "corpid"),
+        "member must receive corpid OnItemChange on corp MultiMerge: {mm_notifs_p2:?}"
+    );
+
+    let sa_ok = ctx
+        .dispatch_rpc(
+            &mut s2,
+            "invbroker",
+            Some(station_bound_p2),
+            "StackAll",
+            &[PyRep::Integer(InventoryFlag::CorpSAG2 as i64)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("authorized corp StackAll in CorpSAG2 succeeds");
+    assert_eq!(sa_ok.dict_get("mergedCount"), Some(&PyRep::Integer(2)));
+
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.items[&sag2_a].quantity, 200);
+        assert_eq!(snap.items[&sag2_a].owner_id, corp_id);
+        assert!(!snap.items.contains_key(&sag2_b));
+        assert!(!snap.items.contains_key(&sag2_c));
+        assert_eq!(snap.items[&pers_a].quantity, 15);
+        assert_eq!(snap.items[&pers_b].quantity, 25);
+    });
+
+    let sa_notifs_p1 = ctx.drain_notifications_for_char(P1);
+    let sa_notifs_p2 = ctx.drain_notifications_for_char(P2);
+    for (label, notifs) in [("P1", &sa_notifs_p1), ("P2", &sa_notifs_p2)] {
+        let item_changes: Vec<_> = notifs
+            .iter()
+            .filter(|n| n.event == "OnItemChange" && n.id_type == "corpid")
+            .collect();
+        assert!(
+            item_changes.iter().any(|n| {
+                let Some(row) = n.args.first() else {
+                    return false;
+                };
+                row.dbrow_get("itemID") == Some(&PyRep::Integer(sag2_a))
+                    && row.dbrow_get("ownerID") == Some(&PyRep::Integer(corp_id))
+                    && row.dbrow_get("quantity") == Some(&PyRep::Integer(200))
+            }),
+            "{label} missing survivor OnItemChange for CorpSAG2 StackAll: {item_changes:?}"
+        );
+        assert!(
+            item_changes.iter().any(|n| {
+                let Some(row) = n.args.first() else {
+                    return false;
+                };
+                row.dbrow_get("itemID") == Some(&PyRep::Integer(sag2_c))
+                    && row.dbrow_get("locationID") == Some(&PyRep::Integer(6))
+            }),
+            "{label} missing delete tombstone OnItemChange for CorpSAG2 StackAll: {item_changes:?}"
+        );
+    }
+
+    // 4. Corp container in CorpSAG2: denied without ROLE_CONTAINER_CAN_TAKE[1], then succeeds with it.
+    let cont_denied = ctx
+        .dispatch_rpc(
+            &mut s2,
+            "invbroker",
+            Some(cont_bound_p2),
+            "StackAll",
+            &[PyRep::Integer(InventoryFlag::Cargo as i64)],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("corp container StackAll must require ROLE_CONTAINER_CAN_TAKE[1]");
+    assert_eq!(cont_denied.code, "CorpRoleDenied");
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.corp_role_assignments
+            .get_mut(&(corp_id, P2))
+            .unwrap()
+            .roles_at_hq |= corp_roles::ROLE_CONTAINER_CAN_TAKE[1];
+    });
+    let cont_ok = ctx
+        .dispatch_rpc(
+            &mut s2,
+            "invbroker",
+            Some(cont_bound_p2),
+            "StackAll",
+            &[PyRep::Integer(InventoryFlag::Cargo as i64)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("corp container StackAll succeeds with Hangar Take 2 + Container Take 2");
+    assert_eq!(cont_ok.dict_get("mergedCount"), Some(&PyRep::Integer(1)));
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.items[&cont_a].quantity, 75);
+        assert_eq!(snap.items[&cont_a].owner_id, corp_id);
+        assert!(!snap.items.contains_key(&cont_b));
+    });
+
+    // 5. Removing P2 from corp membership rejects CorpSAG2 StackAll even if role assignments linger.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.corporations.get_mut(&corp_id).unwrap().members.remove(&P2);
+    });
+    let non_mem_err = ctx
+        .dispatch_rpc(
+            &mut s2,
+            "invbroker",
+            Some(station_bound_p2),
+            "StackAll",
+            &[PyRep::Integer(InventoryFlag::CorpSAG2 as i64)],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("removed member must be denied StackAll on CorpSAG2");
+    assert_eq!(non_mem_err.code, "CorpRoleDenied");
+}

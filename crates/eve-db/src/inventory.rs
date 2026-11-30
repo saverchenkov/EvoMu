@@ -1302,11 +1302,12 @@ impl WorldStateSnapshot {
         !Self::has_non_stackable_item_state(item) && !self.is_courier_cargo_item(item.item_id)
     }
 
-    /// Merges all eligible stacks owned by `character_id` at `(target_location_id, target_flag)`
-    /// inside an open mutable snapshot transaction.
+    /// Merges all eligible stacks owned by `owner_id` (character, corporation, or authorized
+    /// foreign ship owner) at `(target_location_id, target_flag)` inside an open mutable snapshot
+    /// transaction, never mixing different owners.
     pub fn stack_all_items_in_snap(
         &mut self,
-        character_id: i64,
+        owner_id: i64,
         target_location_id: i64,
         target_flag: InventoryFlag,
         extra_excluded_item_ids: &HashSet<i64>,
@@ -1321,7 +1322,7 @@ impl WorldStateSnapshot {
 
         let mut by_type: HashMap<TypeId, Vec<(i64, i32)>> = HashMap::new();
         for item in self.items.values() {
-            if item.owner_id == character_id
+            if item.owner_id == owner_id
                 && item.location_id == target_location_id
                 && item.flag == target_flag
                 && self.is_item_stack_all_candidate(item, &lock_index, extra_excluded_item_ids)

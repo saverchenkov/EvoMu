@@ -1743,3 +1743,563 @@ async fn cold_system_station_multi_unfit_and_empty_jetcan_despawn_do_not_spawn_s
     );
 }
 
+#[test]
+fn corp_hangar_stack_all_and_multimerge_enforce_take_roles_containers_offices_and_owner_isolation() {
+    let ctx = make_ctx();
+    let corp_id = 98_647_001_i64;
+    let other_corp_id = 98_647_002_i64;
+    let ceo_id = 93_647_001_i64;
+    let mem_id = 93_647_002_i64;
+    let excluded_id = 93_647_003_i64;
+    let outsider_id = 93_647_004_i64;
+    let npc_id = 93_647_005_i64;
+    let station_id = 60_003_760_i64;
+    let empty_station_id = 60_003_761_i64;
+    let sys_id = 30_000_142_u32;
+    let struct_id = 1_000_647_900_i64;
+    let office_id = 1_000_647_800_i64;
+
+    let ceo_ship = 1_100_647_001_i64;
+    let mem_ship = 1_100_647_002_i64;
+    let exc_ship = 1_100_647_003_i64;
+    let out_ship = 1_100_647_004_i64;
+    let npc_ship = 1_100_647_005_i64;
+
+    let mut ceo_sess = seed_char(&ctx, ceo_id, corp_id, Some(station_id), sys_id, ceo_ship);
+    let mut mem_sess = seed_char(&ctx, mem_id, corp_id, Some(station_id), sys_id, mem_ship);
+    let mut exc_sess = seed_char(&ctx, excluded_id, corp_id, Some(station_id), sys_id, exc_ship);
+    let mut out_sess = seed_char(&ctx, outsider_id, other_corp_id, Some(station_id), sys_id, out_ship);
+    let mut npc_sess = seed_char(&ctx, npc_id, 1_000_009, Some(station_id), sys_id, npc_ship);
+
+    // Forged session corp_role MUST never authorize corporation stacking/merging.
+    mem_sess.corp_role = eve_db::corp_roles::ROLE_DIRECTOR;
+    exc_sess.corp_role = eve_db::corp_roles::ROLE_DIRECTOR;
+
+    let now = ctx.now_unix();
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut corp = CorporationRecord::new(corp_id, "StackAll Test Corp", "SATC", ceo_id);
+        corp.hq_station_id = Some(station_id);
+        corp.members = HashSet::from([ceo_id, mem_id]);
+        corp.member_roles = HashMap::from([
+            (ceo_id, eve_db::corp_roles::ROLE_DIRECTOR),
+            // View-only in Div 2 + Take in Div 1 (wrong division for CorpSAG2).
+            (
+                mem_id,
+                eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY[1]
+                    | eve_db::corp_roles::ROLE_HANGAR_CAN_TAKE[0],
+            ),
+            // Stale role on excluded character not in `corp.members`.
+            (excluded_id, eve_db::corp_roles::ROLE_DIRECTOR),
+        ]);
+        snap.corporations.insert(corp_id, corp);
+
+        let mut other_corp = CorporationRecord::new(other_corp_id, "Outsider Corp", "OUTC", outsider_id);
+        other_corp.members = HashSet::from([outsider_id]);
+        snap.corporations.insert(other_corp_id, other_corp);
+
+        snap.corp_governance
+            .entry(corp_id)
+            .or_default()
+            .offices
+            .insert(station_id, office_id);
+        snap.structures.insert(
+            struct_id,
+            eve_db::UpwellStructureRecord {
+                structure_id: struct_id,
+                type_id: 35_832,
+                owner_corp_id: corp_id,
+                solar_system_id: sys_id,
+                name: "Corp Stack Fortizar".into(),
+                state: "ShieldVulnerable".into(),
+                quantum_core_installed: true,
+                ..Default::default()
+            },
+        );
+    });
+
+    for (ship, owner) in [
+        (ceo_ship, ceo_id),
+        (mem_ship, mem_id),
+        (exc_ship, excluded_id),
+        (out_ship, outsider_id),
+        (npc_ship, npc_id),
+    ] {
+        put_item(&ctx, ship, 587, owner, station_id, InventoryFlag::Hangar, 1, true);
+    }
+    put_item(&ctx, office_id, 27, corp_id, station_id, InventoryFlag::Hangar, 1, true);
+
+    let (sag2_a, sag2_b, off_a, off_b, sag3_a, sag3_b, pers_a, pers_b) = (
+        1_100_647_101_i64,
+        1_100_647_102_i64,
+        1_100_647_103_i64,
+        1_100_647_104_i64,
+        1_100_647_105_i64,
+        1_100_647_106_i64,
+        1_100_647_107_i64,
+        1_100_647_108_i64,
+    );
+    let (corp_cont, cont_a, cont_b, st_a, st_b) = (
+        1_100_647_120_i64,
+        1_100_647_121_i64,
+        1_100_647_122_i64,
+        1_100_647_123_i64,
+        1_100_647_124_i64,
+    );
+
+    put_item(&ctx, sag2_a, 34, corp_id, station_id, InventoryFlag::CorpSAG2, 100, false);
+    put_item(&ctx, sag2_b, 34, corp_id, station_id, InventoryFlag::CorpSAG2, 50, false);
+    put_item(&ctx, off_a, 35, corp_id, office_id, InventoryFlag::CorpSAG2, 20, false);
+    put_item(&ctx, off_b, 35, corp_id, office_id, InventoryFlag::CorpSAG2, 30, false);
+    put_item(&ctx, sag3_a, 36, corp_id, station_id, InventoryFlag::CorpSAG3, 40, false);
+    put_item(&ctx, sag3_b, 36, corp_id, station_id, InventoryFlag::CorpSAG3, 60, false);
+    put_item(&ctx, pers_a, 34, mem_id, station_id, InventoryFlag::Hangar, 11, false);
+    put_item(&ctx, pers_b, 34, mem_id, station_id, InventoryFlag::Hangar, 9, false);
+
+    put_item(&ctx, corp_cont, 17_366, corp_id, station_id, InventoryFlag::CorpSAG2, 1, true);
+    put_item(&ctx, cont_a, 34, corp_id, corp_cont, InventoryFlag::Cargo, 25, false);
+    put_item(&ctx, cont_b, 34, corp_id, corp_cont, InventoryFlag::Cargo, 35, false);
+    put_item(&ctx, st_a, 34, corp_id, struct_id, InventoryFlag::CorpSAG2, 70, false);
+    put_item(&ctx, st_b, 34, corp_id, struct_id, InventoryFlag::CorpSAG2, 80, false);
+
+    ctx.db.with_mut_snapshot(|snap| {
+        set_container_password_snap(snap, corp_cont, 1, "corpbox", 0).unwrap();
+    });
+
+    let kw = HashMap::new();
+    let station_bound = bound_inv(station_id, mem_id);
+    let office_bound = bound_inv(office_id, mem_id);
+    let cont_bound = bound_inv(corp_cont, mem_id);
+
+    // 1. View-only / wrong-division / NPC / excluded / outsider callers MUST fail cleanly.
+    for (sess_kind, bnd, loc, flag, code) in [
+        (0_u8, Some(&station_bound), station_id, InventoryFlag::CorpSAG2, "CorpRoleDenied"),
+        (0_u8, Some(&office_bound), office_id, InventoryFlag::CorpSAG2, "CorpRoleDenied"),
+        (1_u8, None, station_id, InventoryFlag::CorpSAG2, "CorpRoleDenied"),
+        (2_u8, None, station_id, InventoryFlag::CorpSAG2, "CorpRoleDenied"),
+    ] {
+        let sess = match sess_kind {
+            0 => &mut mem_sess,
+            1 => &mut npc_sess,
+            _ => &mut exc_sess,
+        };
+        let mut s_kw = HashMap::new();
+        s_kw.insert("locationID".into(), PyRep::Integer(loc));
+        let err = handle_stack_ops(
+            &ctx,
+            sess,
+            bnd,
+            "invbroker",
+            "StackAll",
+            &[PyRep::Integer(flag as i64)],
+            &s_kw,
+        )
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(err.code, code);
+    }
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.items[&sag2_a].quantity, 100);
+        assert_eq!(snap.items[&sag2_b].quantity, 50);
+        assert_eq!(snap.items[&off_a].quantity, 20);
+        assert_eq!(snap.items[&off_b].quantity, 30);
+    });
+
+    let merge_sag2 = PyRep::List(vec![PyRep::Tuple(vec![
+        PyRep::Integer(sag2_b),
+        PyRep::Integer(sag2_a),
+        PyRep::None,
+    ])]);
+    assert_eq!(
+        handle_stack_ops(
+            &ctx,
+            &mut mem_sess,
+            Some(&station_bound),
+            "invbroker",
+            "MultiMerge",
+            &[merge_sag2.clone()],
+            &kw,
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "CorpRoleDenied"
+    );
+    assert_eq!(
+        handle_stack_ops(
+            &ctx,
+            &mut exc_sess,
+            None,
+            "invbroker",
+            "MultiMerge",
+            &[merge_sag2.clone()],
+            &kw,
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "CorpRoleDenied"
+    );
+    assert_eq!(
+        handle_stack_ops(
+            &ctx,
+            &mut out_sess,
+            None,
+            "invbroker",
+            "MultiMerge",
+            &[merge_sag2.clone()],
+            &kw,
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "StackFailed"
+    );
+
+    // 2. Unmatured pending 24h grant for ROLE_HANGAR_CAN_TAKE[1] stays denied until maturity.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.corp_governance
+            .entry(corp_id)
+            .or_default()
+            .pending_role_grants
+            .insert(mem_id, (eve_db::corp_roles::ROLE_HANGAR_CAN_TAKE[1], now + 3_600));
+    });
+    assert_eq!(
+        handle_stack_ops(
+            &ctx,
+            &mut mem_sess,
+            Some(&station_bound),
+            "invbroker",
+            "StackAll",
+            &[PyRep::Integer(InventoryFlag::CorpSAG2 as i64)],
+            &kw,
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "CorpRoleDenied"
+    );
+
+    ctx.advance_virtual_clock(3_601);
+
+    // 3. Mixing personal and corporation owners in MultiMerge is ALWAYS rejected (`StackFailed`).
+    assert_eq!(
+        handle_stack_ops(
+            &ctx,
+            &mut mem_sess,
+            Some(&station_bound),
+            "invbroker",
+            "MultiMerge",
+            &[PyRep::List(vec![PyRep::Tuple(vec![
+                PyRep::Integer(pers_a),
+                PyRep::Integer(sag2_a),
+                PyRep::None,
+            ])])],
+            &kw,
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "StackFailed"
+    );
+
+    // 4. Station without an office returns NoOfficeAtStation; non-division flag on office returns CorpRoleDenied.
+    let mut mem_alt_sess = mem_sess.clone();
+    mem_alt_sess.station_id = Some(empty_station_id);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&mem_id).unwrap().station_id = Some(empty_station_id);
+    });
+    assert_eq!(
+        handle_stack_ops(
+            &ctx,
+            &mut mem_alt_sess,
+            None,
+            "invbroker",
+            "StackAll",
+            &[PyRep::Integer(InventoryFlag::CorpSAG2 as i64)],
+            &kw,
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "NoOfficeAtStation"
+    );
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&mem_id).unwrap().station_id = Some(station_id);
+    });
+    assert_eq!(
+        handle_stack_ops(
+            &ctx,
+            &mut mem_sess,
+            Some(&office_bound),
+            "invbroker",
+            "StackAll",
+            &[PyRep::Integer(InventoryFlag::Hangar as i64)],
+            &kw,
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "CorpRoleDenied"
+    );
+
+    // 5. Authorized member merges CorpSAG2 at station via StackAll (personal Hangar untouched).
+    let stack_res = handle_stack_ops(
+        &ctx,
+        &mut mem_sess,
+        Some(&station_bound),
+        "invbroker",
+        "StackAll",
+        &[PyRep::Integer(InventoryFlag::CorpSAG2 as i64)],
+        &kw,
+    )
+    .unwrap()
+    .expect("authorized member StackAll in CorpSAG2 succeeds");
+    assert_eq!(stack_res.dict_get("mergedCount"), Some(&PyRep::Integer(1)));
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.items[&sag2_a].quantity, 150);
+        assert_eq!(snap.items[&sag2_a].owner_id, corp_id);
+        assert!(!snap.items.contains_key(&sag2_b));
+        assert_eq!(snap.items[&pers_a].quantity, 11);
+        assert_eq!(snap.items[&pers_b].quantity, 9);
+    });
+
+    // 6. Authorized member MultiMerge (partial then full) inside corp office CorpSAG2 preserves corp owner.
+    let part_merge = handle_stack_ops(
+        &ctx,
+        &mut mem_sess,
+        Some(&office_bound),
+        "invbroker",
+        "MultiMerge",
+        &[PyRep::List(vec![PyRep::Tuple(vec![
+            PyRep::Integer(off_a),
+            PyRep::Integer(off_b),
+            PyRep::Integer(12),
+        ])])],
+        &kw,
+    )
+    .unwrap()
+    .expect("partial MultiMerge in corp office CorpSAG2 succeeds");
+    assert_eq!(part_merge.dict_get("quantity"), Some(&PyRep::Integer(42)));
+    let full_merge = handle_stack_ops(
+        &ctx,
+        &mut mem_sess,
+        Some(&office_bound),
+        "invbroker",
+        "MultiMerge",
+        &[PyRep::List(vec![PyRep::Tuple(vec![
+            PyRep::Integer(off_a),
+            PyRep::Integer(off_b),
+            PyRep::None,
+        ])])],
+        &kw,
+    )
+    .unwrap()
+    .expect("full MultiMerge in corp office CorpSAG2 succeeds");
+    assert_eq!(full_merge.dict_get("quantity"), Some(&PyRep::Integer(50)));
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.items.contains_key(&off_a));
+        assert_eq!(snap.items[&off_b].owner_id, corp_id);
+    });
+
+    // 7. CEO stacks CorpSAG3 at station and Upwell CorpSAG2 at owned structure.
+    let ceo_station_bound = bound_inv(station_id, ceo_id);
+    let ceo_stack = handle_stack_ops(
+        &ctx,
+        &mut ceo_sess,
+        Some(&ceo_station_bound),
+        "invbroker",
+        "StackAll",
+        &[PyRep::Integer(InventoryFlag::CorpSAG3 as i64)],
+        &kw,
+    )
+    .unwrap()
+    .expect("CEO StackAll in CorpSAG3 succeeds");
+    assert_eq!(ceo_station_bound.object_id, station_id);
+    assert_eq!(ceo_stack.dict_get("mergedCount"), Some(&PyRep::Integer(1)));
+    assert_eq!(ctx.db.get_item(sag3_a).unwrap().quantity, 100);
+    assert_eq!(ctx.db.get_item(sag3_a).unwrap().owner_id, corp_id);
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&ceo_id).unwrap();
+        ch.station_id = None;
+        ch.structure_id = Some(struct_id);
+    });
+    ceo_sess.station_id = None;
+    ceo_sess.structure_id = Some(struct_id);
+    let struct_bound = bound_inv(struct_id, ceo_id);
+    let struct_stack = handle_stack_ops(
+        &ctx,
+        &mut ceo_sess,
+        Some(&struct_bound),
+        "invbroker",
+        "StackAll",
+        &[PyRep::Integer(InventoryFlag::CorpSAG2 as i64)],
+        &kw,
+    )
+    .unwrap()
+    .expect("CEO StackAll in Upwell structure CorpSAG2 succeeds");
+    assert_eq!(struct_stack.dict_get("mergedCount"), Some(&PyRep::Integer(1)));
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.items[&st_a].quantity, 150);
+        assert_eq!(snap.items[&st_a].owner_id, corp_id);
+        assert!(!snap.items.contains_key(&st_b));
+    });
+
+    // 8. Corp container inside CorpSAG2 requires BOTH Hangar Take 2 AND Container Take 2
+    // (checked before password; both missing-password and valid-password calls return CorpRoleDenied).
+    let mut pw_kw = HashMap::new();
+    pw_kw.insert("password".into(), PyRep::String("corpbox".into()));
+
+    // Has Hangar Take 2, lacks Container Take 2 -> CorpRoleDenied before password and even with valid password.
+    assert_eq!(
+        handle_stack_ops(
+            &ctx,
+            &mut mem_sess,
+            Some(&cont_bound),
+            "invbroker",
+            "StackAll",
+            &[PyRep::Integer(InventoryFlag::Cargo as i64)],
+            &kw,
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "CorpRoleDenied"
+    );
+    assert_eq!(
+        handle_stack_ops(
+            &ctx,
+            &mut mem_sess,
+            Some(&cont_bound),
+            "invbroker",
+            "StackAll",
+            &[PyRep::Integer(InventoryFlag::Cargo as i64)],
+            &pw_kw,
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "CorpRoleDenied"
+    );
+    assert_eq!(
+        handle_stack_ops(
+            &ctx,
+            &mut mem_sess,
+            Some(&station_bound),
+            "invbroker",
+            "MultiMerge",
+            &[PyRep::List(vec![PyRep::Tuple(vec![
+                PyRep::Integer(cont_a),
+                PyRep::Integer(cont_b),
+                PyRep::None,
+            ])])],
+            &pw_kw,
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "CorpRoleDenied"
+    );
+
+    // Has Container Take 2 only (lacks Hangar Take 2) -> CorpRoleDenied on corp-owned container items.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.corp_governance.get_mut(&corp_id).unwrap().pending_role_grants.clear();
+        snap.corporations.get_mut(&corp_id).unwrap().member_roles.insert(
+            mem_id,
+            eve_db::corp_roles::ROLE_CONTAINER_CAN_TAKE[1],
+        );
+    });
+    assert_eq!(
+        handle_stack_ops(
+            &ctx,
+            &mut mem_sess,
+            Some(&cont_bound),
+            "invbroker",
+            "StackAll",
+            &[PyRep::Integer(InventoryFlag::Cargo as i64)],
+            &pw_kw,
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "CorpRoleDenied"
+    );
+    assert_eq!(
+        handle_stack_ops(
+            &ctx,
+            &mut mem_sess,
+            Some(&station_bound),
+            "invbroker",
+            "MultiMerge",
+            &[PyRep::List(vec![PyRep::Tuple(vec![
+                PyRep::Integer(cont_a),
+                PyRep::Integer(cont_b),
+                PyRep::None,
+            ])])],
+            &pw_kw,
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "CorpRoleDenied"
+    );
+
+    // Grant BOTH Hangar Take 2 + Container Take 2: missing password -> ALSCPasswordRequired, valid password -> succeeds.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.corporations.get_mut(&corp_id).unwrap().member_roles.insert(
+            mem_id,
+            eve_db::corp_roles::ROLE_HANGAR_CAN_TAKE[1]
+                | eve_db::corp_roles::ROLE_CONTAINER_CAN_TAKE[1],
+        );
+    });
+    assert_eq!(
+        handle_stack_ops(
+            &ctx,
+            &mut mem_sess,
+            Some(&cont_bound),
+            "invbroker",
+            "StackAll",
+            &[PyRep::Integer(InventoryFlag::Cargo as i64)],
+            &kw,
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "ALSCPasswordRequired"
+    );
+    let cont_part = handle_stack_ops(
+        &ctx,
+        &mut mem_sess,
+        Some(&station_bound),
+        "invbroker",
+        "MultiMerge",
+        &[PyRep::List(vec![PyRep::Tuple(vec![
+            PyRep::Integer(cont_a),
+            PyRep::Integer(cont_b),
+            PyRep::Integer(10),
+        ])])],
+        &pw_kw,
+    )
+    .unwrap()
+    .expect("partial MultiMerge in corp container succeeds with both take roles + pw");
+    assert_eq!(cont_part.dict_get("quantity"), Some(&PyRep::Integer(45)));
+
+    let cont_stack_ok = handle_stack_ops(
+        &ctx,
+        &mut mem_sess,
+        Some(&cont_bound),
+        "invbroker",
+        "StackAll",
+        &[PyRep::Integer(InventoryFlag::Cargo as i64)],
+        &kw,
+    )
+    .unwrap()
+    .expect("StackAll in unlocked corp container succeeds with both take roles");
+    assert_eq!(cont_stack_ok.dict_get("mergedCount"), Some(&PyRep::Integer(1)));
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.items[&cont_a].quantity, 60);
+        assert_eq!(snap.items[&cont_a].owner_id, corp_id);
+        assert!(!snap.items.contains_key(&cont_b));
+    });
+}
+
