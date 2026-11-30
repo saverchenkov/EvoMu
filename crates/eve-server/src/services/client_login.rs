@@ -942,7 +942,7 @@ pub fn handle<'a>(
             };
             Some(
                 ctx.bind_object(session, "skillMgr2", char_id)
-                    .map(|bid| PyRep::Integer(bid as i64)),
+                    .map(|bid| ctx.bound_object_wire_rep(bid)),
             )
         }
         ("skillMgr2", "GetAttributes") => {

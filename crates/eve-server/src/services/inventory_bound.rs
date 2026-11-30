@@ -85,7 +85,7 @@ pub fn handle(
     if service == "trademgr" && method == "InitiateTrade" {
         return Some(
             super::wallet_services_ext::initiate_trade_session(ctx, session, args)
-                .map(|bid| PyRep::Integer(bid as i64)),
+                .map(|bid| ctx.bound_object_wire_rep(bid)),
         );
     }
     // rpc-lint: allow devtools svc_dgmattr.pyj AttributeInspector remote call
@@ -390,7 +390,7 @@ pub fn handle(
             }
             Some(
                 ctx.bind_verified_sub_object(session, "invbroker", item_id)
-                    .map(|bid| PyRep::Integer(bid as i64)),
+                    .map(|bid| ctx.bound_object_wire_rep(bid)),
             )
         }
         _ => {
@@ -460,7 +460,7 @@ pub fn handle(
             }
             Some(
                 ctx.bind_verified_sub_object(session, "invbroker", target_loc_id)
-                    .map(|bid| PyRep::Integer(bid as i64)),
+                    .map(|bid| ctx.bound_object_wire_rep(bid)),
             )
         }
     }

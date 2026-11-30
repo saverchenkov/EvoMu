@@ -93,7 +93,8 @@ async fn object_binding_lifecycle_session_closer_ewar_and_prereqs() {
     let rep_macho = ctx.bound_object_rep(bid1, Some("machoNet:26000"));
     assert!(matches!(rep_macho, PyRep::SubStruct(_)));
     let rep_direct = ctx.bound_object_rep(bid1, None);
-    assert_eq!(rep_direct, PyRep::Integer(bid1 as i64));
+    assert_eq!(rep_direct, rep_macho);
+    assert_eq!(rep_direct, ctx.bound_object_wire_rep(bid1));
 
     assert!(ctx.verify_bound_object(&session, bid1).is_ok());
     assert!(ctx.verify_bound_object(&session, sub_bid).is_ok());

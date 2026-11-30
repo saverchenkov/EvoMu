@@ -734,30 +734,6 @@ impl ServerContext {
                     }
                 }
             }
-            if effective_service == "fleetObjectHandler" && matches!(method, "CreateFleet") {
-                if let Ok(PyRep::Integer(fleet_id)) = res {
-                    res = self
-                        .bind_verified_sub_object(session, "fleetObjectHandler", fleet_id)
-                        .map(|bid| self.bound_object_rep(bid, caller_trace));
-                }
-            }
-            if (effective_service == "skillMgr2" && method == "GetMySkillHandler")
-                || (effective_service == "trademgr" && method == "InitiateTrade")
-                || (effective_service == "invbroker"
-                    && matches!(method, "GetInventoryFromId" | "GetInventory"))
-            {
-                if let Ok(PyRep::Integer(bid)) = res {
-                    if bid >= 0 {
-                        res = Ok(self.bound_object_rep(bid as u64, caller_trace));
-                    }
-                }
-            }
-            res = crate::router::client_compat::normalize_macho_rpc_reply_at(
-                &effective_service,
-                method,
-                res,
-                Some(self.now_unix()),
-            );
         }
 
         let after_call_ms = after_call_start.elapsed().as_millis() as u64;

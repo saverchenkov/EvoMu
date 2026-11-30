@@ -371,14 +371,20 @@ async fn station_entry_handlers_match_v24_client_shapes_and_effective_attributes
     let eff_int = eff_entries.iter().find(|(k, _)| k.as_i64() == Some(165)).and_then(|(_, v)| v.as_i64()).expect("intelligence 165");
     assert_eq!(eff_int, base_int + bonus_int, "GetAttributes must include plugged-in implant bonus");
 
-    // `skillMgr2.GetMySkillHandler` uses `bound_object_rep` (integer for bridge, SubStruct OID for native).
+    // `skillMgr2.GetMySkillHandler` emits canonical `SubStruct` OID wire monikers for both callers.
     let bridge_h = ctx.dispatch_rpc(&mut sess, "skillMgr2", None, "GetMySkillHandler", &[], &kw, None).await.expect("bridge GetMySkillHandler");
-    assert_eq!(ctx.verify_bound_object(&sess, bound_id_of(&bridge_h)).expect("bound").object_id, char_id);
+    assert!(matches!(bridge_h, PyRep::SubStruct(_)));
+    let bridge_bid = oid_bound_id(&bridge_h);
+    assert_eq!(ctx.verify_bound_object(&sess, bridge_bid).expect("bound").object_id, char_id);
+    assert_eq!(bridge_h, ctx.bound_object_wire_rep(bridge_bid));
     let native_h = ctx
         .dispatch_rpc(&mut sess, "skillMgr2", None, "GetMySkillHandler", &[], &kw, Some("machoNet:26000"))
         .await
         .expect("native GetMySkillHandler");
-    assert_eq!(ctx.verify_bound_object(&sess, oid_bound_id(&native_h)).expect("bound").object_id, char_id);
+    assert!(matches!(native_h, PyRep::SubStruct(_)));
+    let native_bid = oid_bound_id(&native_h);
+    assert_eq!(ctx.verify_bound_object(&sess, native_bid).expect("bound").object_id, char_id);
+    assert_eq!(native_h, ctx.bound_object_wire_rep(native_bid));
 
     // 3. `dogmaIM.GetAllInfo`: `shipInfo`, `charInfo` (`(char_dict, (brainVersion, charEffects, shipEffects, structureEffects))`), `shipState`, and 2-arg `ProcessGodmaPrimeLocation`.
     let _ = sess.drain_notifications();

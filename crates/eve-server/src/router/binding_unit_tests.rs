@@ -291,15 +291,11 @@ fn session_closers_object_binding_verification_and_transition_invalidation_work(
     let b_i2 = ctx.bind_object(&pre_sess, &gm_svc, 10).unwrap();
     assert!(ctx.verify_bound_object(&pre_sess, b_i2).is_ok());
 
-    // Wire representation: machoNet:26000 vs JSON bridge
-    assert!(matches!(
-        ctx.bound_object_rep(b_beyonce, Some("machoNet:26000")),
-        PyRep::SubStruct(_)
-    ));
-    assert_eq!(
-        ctx.bound_object_rep(b_beyonce, None),
-        PyRep::Integer(b_beyonce as i64)
-    );
+    // Wire representation is identical regardless of caller_trace
+    let wire_rep = ctx.bound_object_wire_rep(b_beyonce);
+    assert!(matches!(wire_rep, PyRep::SubStruct(_)));
+    assert_eq!(ctx.bound_object_rep(b_beyonce, Some("machoNet:26000")), wire_rep);
+    assert_eq!(ctx.bound_object_rep(b_beyonce, None), wire_rep);
 
     // Wrong session ownership fails verify_bound_object
     let mut wrong_sess = pre_sess.clone();
