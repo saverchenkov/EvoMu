@@ -3233,6 +3233,34 @@ pub fn normalize_macho_notification_with_sde(event: &str) {
             self.assertIn("destiny:payload:DropCommand", rep_present["known_rules"])
             self.assertIn("destiny:payload:SetState", rep_present["known_rules"])
 
+    def test_933_deleted_client_compat_rs_allowed_and_reintroduction_rejected(self):
+        import tighten_ratchets  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as tmp:
+            compat_path = os.path.join(tmp, "crates/eve-server/src/router/client_compat.rs")
+            v2_json = {
+                "version": 2,
+                "counters": {k: {} for k in ratchet_checks.CLIENT_COMPAT_COUNTER_KEYS},
+                "known_rules": [],
+                "allowed_service_caller_trace_files": [],
+                "allowed_it_dispatch_rpc_files": [],
+            }
+            _write(
+                os.path.join(tmp, "crates/eve-testkit/ratchets/client_compat_ratchet.json"),
+                json.dumps(v2_json, indent=2),
+            )
+            # 1. Absent `client_compat.rs` with `{}` counters passes cleanly with 0 violations and 0 slack.
+            self.assertFalse(os.path.exists(compat_path))
+            self.assertEqual(ratchet_checks.check_all_ratchets(tmp, cache_path=os.path.join(tmp, "c.json")), [])
+            self.assertEqual(tighten_ratchets.tighten_ratchets(tmp, write=False, targets=("client_compat",)), ([], 0, []))
+
+            # 2. Re-introducing a non-empty `client_compat.rs` against `{}` counters triggers `RATCHET_CLIENT_COMPAT`.
+            _write(compat_path, _minimal_client_compat_rs())
+            viols = ratchet_checks.check_all_ratchets(tmp, cache_path=os.path.join(tmp, "c.json"))
+            compat_viols = [v for v in viols if v[0] == "RATCHET_CLIENT_COMPAT"]
+            self.assertTrue(compat_viols, viols)
+            self.assertTrue(any("regressed in crates/eve-server/src/router/client_compat.rs" in v[1] for v in compat_viols), compat_viols)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3740,7 +3740,17 @@ def check_all_ratchets(root, cache_path=None):
         compat_rs = os.path.join(root, compat_rel)
         try:
             cr = _read_json(os.path.join(root, compat_ratchet_rel))
-            compat_rep = _scan_client_compat_rs(compat_rs)
+            if os.path.isfile(compat_rs):
+                compat_rep = _scan_client_compat_rs(compat_rs)
+            else:
+                compat_rep = {
+                    "rpc_rules": 0,
+                    "suppress_rules": 0,
+                    "notify_arms": 0,
+                    "destiny_rewrites": 0,
+                    "production_lines": 0,
+                    "known_rules": set(),
+                }
 
             for field in ("known_rules", "allowed_service_caller_trace_files", "allowed_it_dispatch_rpc_files"):
                 arr = cr.get(field, [])
