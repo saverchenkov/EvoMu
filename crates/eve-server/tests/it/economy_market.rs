@@ -2581,7 +2581,7 @@ pub(crate) mod market_price_history_aggregates_empty {
         });
 
         // 3. Buyer attempts to modify order to 100.00 ISK (crossing the 100.00 ISK ask).
-        // Buyer has 0 ISK in wallet, so modification must fail with NotEnoughMoney!
+        // Buyer has 0 ISK in wallet, so ModifyCharOrder fails at escrow delta check with InsufficientFunds!
         let err = ctx
             .dispatch_rpc(
                 &mut buyer_sess, "marketProxy", None, "ModifyCharOrder",
@@ -2589,7 +2589,7 @@ pub(crate) mod market_price_history_aggregates_empty {
             )
             .await
             .unwrap_err();
-        assert_eq!(err.code, "NotEnoughMoney");
+        assert_eq!(err.code, "InsufficientFunds");
     }
 }
 
