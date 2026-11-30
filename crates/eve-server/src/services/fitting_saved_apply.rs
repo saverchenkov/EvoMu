@@ -7,8 +7,10 @@ use crate::router::{BoundObjectEntry, ServerContext};
 use eve_db::{InventoryFlag, SavedFittingRecord, TypeId};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, ClientError, PyRep, UserErrorKey};
+use eve_sde::classification::{cat_ids, is_station_id, is_structure_id};
 
 const MAX_BULK_FIT_SHIPS: usize = 30;
+const CORP_OFFICE_TYPE_ID: TypeId = 27;
 
 struct FitShipsKwargs {
     ship_type_id: Option<u32>,
@@ -24,7 +26,7 @@ fn validate_ship_type_in_sde(ctx: &ServerContext, rep: &PyRep) -> Result<u32, Br
         .as_i64()
         .and_then(|v| u32::try_from(v).ok())
         .filter(|&v| v > 0)
-        .filter(|tid| ctx.sde.types.get(tid).is_some_and(|t| t.category_id == 6))
+        .filter(|tid| ctx.sde.types.get(tid).is_some_and(|t| t.category_id == cat_ids::SHIP))
     else {
         let msg = "FitShips requires a valid shipTypeID".to_string();
         return Err(BridgeRpcError::with_client_error(
@@ -219,7 +221,7 @@ pub async fn handle_fit_ships(
             ClientError::CustomInfo(msg),
         )));
     };
-    if station_id < 1_000_000_000_000
+    if !is_structure_id(station_id)
         && !crate::services::station_structure::npc_station_offers_service(&ctx.sde, station_id, 17)
     {
         let msg = format!("Station {station_id} does not offer fitting facilities");
@@ -1167,7 +1169,7 @@ pub(crate) fn handle_invbroker_fit_fitting(
             ClientError::user(UserErrorKey::MustBeDocked),
         ));
     };
-    if station_id < 1_000_000_000_000
+    if !is_structure_id(station_id)
         && !crate::services::station_structure::npc_station_offers_service(
             &ctx.sde,
             station_id,
@@ -1415,6 +1417,7 @@ pub(crate) fn validate_and_apply_fitting_with_failed_ship(
 }
 
 fn has_corp_office_ancestor_in_snap(
+    sde: &eve_sde::SdeRegistry,
     snap: &eve_db::WorldStateSnapshot,
     corp_id: i64,
     item_id: i64,
@@ -1424,9 +1427,9 @@ fn has_corp_office_ancestor_in_snap(
     };
     let mut cur_loc = item.location_id;
     for _ in 0..8 {
-        if (60_000_000..=69_999_999).contains(&cur_loc)
+        if is_station_id(sde, cur_loc)
+            || is_structure_id(cur_loc)
             || snap.structures.contains_key(&cur_loc)
-            || cur_loc >= 1_000_000_000_000
         {
             break;
         }
@@ -1436,7 +1439,7 @@ fn has_corp_office_ancestor_in_snap(
         if parent.owner_id != corp_id {
             break;
         }
-        if parent.type_id == 27 {
+        if parent.type_id == CORP_OFFICE_TYPE_ID {
             return true;
         }
         cur_loc = parent.location_id;
@@ -1561,6 +1564,7 @@ fn validate_corp_take_at_root_in_snap(
 }
 
 fn validate_corp_item_take_access_in_snap(
+    sde: &eve_sde::SdeRegistry,
     snap: &eve_db::WorldStateSnapshot,
     char_id: i64,
     corp_id: i64,
@@ -1573,9 +1577,9 @@ fn validate_corp_item_take_access_in_snap(
     let (mut root_loc, mut root_flag) = (item.location_id, item.flag);
     let mut inside_container = treat_target_as_container;
     for _ in 0..8 {
-        if (60_000_000..=69_999_999).contains(&root_loc)
+        if is_station_id(sde, root_loc)
+            || is_structure_id(root_loc)
             || snap.structures.contains_key(&root_loc)
-            || root_loc >= 1_000_000_000_000
         {
             break;
         }
@@ -1585,7 +1589,7 @@ fn validate_corp_item_take_access_in_snap(
         if parent.owner_id != corp_id {
             break;
         }
-        if parent.type_id == 27 {
+        if parent.type_id == CORP_OFFICE_TYPE_ID {
             // Stop at corp offices (type_id 27) after resolving station/structure location so
             // root_flag preserves the CorpSAG division instead of the office's Hangar flag.
             root_loc = parent.location_id;
@@ -1668,7 +1672,9 @@ fn validate_source_container_in_snap(
             .is_some_and(|c| !eve_db::is_excluded_corp_member(c, char_id));
     let at_station_corp_office = valid_player_corp
         && snap.items.get(&cont.location_id).is_some_and(|off| {
-            off.type_id == 27 && off.owner_id == caller_corp && off.location_id == station_id
+            off.type_id == CORP_OFFICE_TYPE_ID
+                && off.owner_id == caller_corp
+                && off.location_id == station_id
         });
     let is_corp_sag_flag = eve_db::corp_division_from_flag(cont.flag).is_some();
 
@@ -1681,7 +1687,7 @@ fn validate_source_container_in_snap(
                 ClientError::CustomInfo(msg),
             ));
         }
-        validate_corp_item_take_access_in_snap(snap, char_id, caller_corp, cont, true)?;
+        validate_corp_item_take_access_in_snap(&ctx.sde, snap, char_id, caller_corp, cont, true)?;
         return Ok(caller_corp);
     }
 
@@ -1811,7 +1817,7 @@ fn validate_single_ship_target_in_snap(
         ));
     };
     let cat = ctx.sde.types.get(&sh.type_id).map(|t| t.category_id).unwrap_or(0);
-    if sh.owner_id != char_id || sh.location_id != station_id || cat != 6 {
+    if sh.owner_id != char_id || sh.location_id != station_id || cat != cat_ids::SHIP {
         let msg = format!("Target {ship_id} must be an owned ship at station {station_id}");
         return Err(BridgeRpcError::with_client_error(
             "InvalidFittingTarget",
@@ -2787,6 +2793,7 @@ fn validate_and_apply_fitting_with_options(
                         if it.owner_id != char_id
                             && (!snap_ref.corporations.contains_key(&it.owner_id)
                                 || validate_corp_item_take_access_in_snap(
+                                    &ctx.sde,
                                     snap_ref,
                                     char_id,
                                     it.owner_id,
@@ -2802,7 +2809,12 @@ fn validate_and_apply_fitting_with_options(
                         // containers (`CorpDeliveries` and direct/Upwell `CorpSAG`), passing
                         // `Some(char_id)` delegates directly to `eve_db::validate_corp_take_access`.
                         let actor = if it.owner_id == char_id
-                            || !has_corp_office_ancestor_in_snap(snap_ref, it.owner_id, it.item_id)
+                            || !has_corp_office_ancestor_in_snap(
+                                &ctx.sde,
+                                snap_ref,
+                                it.owner_id,
+                                it.item_id,
+                            )
                         {
                             Some(char_id)
                         } else {
@@ -2845,7 +2857,7 @@ fn validate_and_apply_fitting_with_options(
                                 true
                             } else if cont_owner != char_id && i.owner_id == cont_owner {
                                 validate_corp_item_take_access_in_snap(
-                                    snap, char_id, cont_owner, i, false,
+                                    &ctx.sde, snap, char_id, cont_owner, i, false,
                                 )
                                 .is_ok()
                             } else {
@@ -2905,7 +2917,7 @@ fn validate_and_apply_fitting_with_options(
                             continue;
                         };
                         if validate_corp_item_take_access_in_snap(
-                            snap, char_id, src_owner, src_rec, false,
+                            &ctx.sde, snap, char_id, src_owner, src_rec, false,
                         )
                         .is_err()
                         {
@@ -2913,7 +2925,7 @@ fn validate_and_apply_fitting_with_options(
                         }
                     }
                     let actor = if src_owner == char_id
-                        || !has_corp_office_ancestor_in_snap(snap, src_owner, cid)
+                        || !has_corp_office_ancestor_in_snap(&ctx.sde, snap, src_owner, cid)
                     {
                         Some(char_id)
                     } else {
