@@ -23,7 +23,7 @@ use eve_db::{InventoryFlag, InventoryItemRecord, WorldStateSnapshot};
 use eve_destiny::MovementMode;
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
-use eve_sde::attr_ids;
+use eve_sde::{attr_ids, SdeRegistry};
 use eve_sde::classification::{
     classify_system, is_pochven_system, is_wormhole_system, is_zarzakh_system, SystemClass,
 };
