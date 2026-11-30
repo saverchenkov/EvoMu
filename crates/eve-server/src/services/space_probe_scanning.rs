@@ -496,23 +496,22 @@ pub async fn activate_scan_probe_launcher(
     let (allocated_probe_ids, remaining_in_launcher, to_launch, pre_charge_item) = match db_res {
         Ok(v) => v,
         Err(e) => {
-            ctx.systems
-                .release_scanner_probe_reservations_for_system_sync(sys_id, reservation_ids);
+            if let Err(rel_err) = ctx
+                .systems
+                .release_scanner_probe_reservations_for_system_sync(sys_id, reservation_ids)
+            {
+                tracing::warn!(
+                    solar_system_id = sys_id,
+                    char_id,
+                    ship_id,
+                    error = %rel_err,
+                    "failed to release scanner probe slot reservations after DB launch error"
+                );
+            }
             return Err(e);
         }
     };
     ctx.invalidate_ship_fitting(ship_id);
-    if matches!(pre_charge_item.flag as u16, 11..=34 | 125..=132) {
-        crate::services::inventory_fitting::fitting_module_cycles::emit_charge_sublocation_quantity_change(
-            ctx,
-            char_id,
-            ship_id,
-            pre_charge_item.flag,
-            probe_type_id,
-            pre_charge_item.quantity,
-            remaining_in_launcher,
-        );
-    }
 
     let probe_sde = ctx.sde.types.get(&probe_type_id);
     let launch_fit_opt = ctx.get_or_rebuild_ship_fitting(char_id, ship_id).ok();
@@ -579,8 +578,49 @@ pub async fn activate_scan_probe_launcher(
         };
         spawned_probes.push(probe);
     }
-    ctx.systems
-        .commit_scanner_probe_launch_for_system_sync(sys_id, reservation_ids, spawned_probes.clone());
+    if let Err(err) = ctx.systems.commit_scanner_probe_launch_for_system_sync(
+        sys_id,
+        reservation_ids.clone(),
+        spawned_probes.clone(),
+    ) {
+        if let Err(rel_err) = ctx
+            .systems
+            .release_scanner_probe_reservations_for_system_sync(sys_id, reservation_ids)
+        {
+            tracing::warn!(
+                solar_system_id = sys_id,
+                char_id,
+                ship_id,
+                error = %rel_err,
+                "failed to release scanner probe slot reservations after commit failure"
+            );
+        }
+        if let Err(rb_err) = ctx.db.try_with_mut_snapshot(|snap| -> Result<(), String> {
+            let _ = snap.rollback_restore_consumed_stacks(&[(pre_charge_item.clone(), to_launch)]);
+            Ok(())
+        }) {
+            tracing::warn!(
+                solar_system_id = sys_id,
+                char_id,
+                ship_id,
+                error = %rb_err,
+                "failed to roll back consumed scanner probe charge stack after commit failure"
+            );
+        }
+        ctx.invalidate_ship_fitting(ship_id);
+        return Err(probe_system_unavailable_err(err));
+    }
+    if matches!(pre_charge_item.flag as u16, 11..=34 | 125..=132) {
+        crate::services::inventory_fitting::fitting_module_cycles::emit_charge_sublocation_quantity_change(
+            ctx,
+            char_id,
+            ship_id,
+            pre_charge_item.flag,
+            probe_type_id,
+            pre_charge_item.quantity,
+            remaining_in_launcher,
+        );
+    }
     sync_scanner_probes_to_db(ctx);
 
     for p in &spawned_probes {
@@ -2294,13 +2334,15 @@ async fn handle_request_scans(
     let scan_end_ft = wall_warp_ft + (max_warp_ms + scan_ms) * 10_000;
     if max_warp_ms == 0 {
         let scan_ids: Vec<i64> = active_probes.iter().map(|p| p.probe_id).collect();
-        ctx.systems.mutate_scanner_probes_for_system_sync(sys_id, move |pm| {
+        if let Err(err) = ctx.systems.try_mutate_scanner_probes_for_system_sync(sys_id, move |pm| {
             for pid in scan_ids {
                 if let Some(mp) = pm.get_mut(&pid) {
                     mp.state = PROBE_STATE_SCANNING;
                 }
             }
-        });
+        }) {
+            return Some(Err(probe_system_unavailable_err(err)));
+        }
         for p in &active_probes {
             let _ = ctx.emit_typed(
                 crate::router::NotificationTarget::Character(char_id),

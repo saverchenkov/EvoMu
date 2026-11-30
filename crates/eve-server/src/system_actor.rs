@@ -459,7 +459,9 @@ impl Drop for SpecialSiteBallSpawnGuard {
 }
 
 pub struct SystemRegistry {
-    pub(crate) systems: RankedRwLock<HashMap<SolarSystemId, lifecycle_sm::SystemLifecycleSlot>, RANK_SYSTEM_REGISTRY>,
+    pub(crate) systems: Arc<
+        RankedRwLock<HashMap<SolarSystemId, lifecycle_sm::SystemLifecycleSlot>, RANK_SYSTEM_REGISTRY>,
+    >,
     sde: Option<Arc<SdeRegistry>>,
     pub db: Option<Arc<eve_db::WorldRepository>>,
     belt_respawn_interval_secs: Arc<std::sync::atomic::AtomicU64>,
@@ -2429,6 +2431,245 @@ impl Drop for PhysicsStepGuard {
 
 pub(in crate::system_actor) use lifecycle_sm::PreparedSystemActivation;
 
+fn write_non_live_cold_probes<V>(
+    sys_guard: &lifecycle_sm::SystemsReadGuard<'_>,
+    cold_lock: &RankedRwLock<HashMap<SolarSystemId, V>, RANK_LEAF>,
+    by_sys: HashMap<SolarSystemId, V>,
+    is_empty_fn: fn(&V) -> bool,
+) {
+    let mut cold = cold_lock.write().unwrap_or_else(|e| e.into_inner());
+    cold.clear();
+    for (sys_id, sys_probes) in by_sys {
+        if !is_empty_fn(&sys_probes)
+            && sys_guard
+                .get(&sys_id)
+                .and_then(|s| s.live_handle())
+                .is_none()
+        {
+            cold.insert(sys_id, sys_probes);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recover_closed_probe_replace_cmd<V: Send + 'static>(
+    sys_id: SolarSystemId,
+    systems_weak: std::sync::Weak<
+        RankedRwLock<HashMap<SolarSystemId, lifecycle_sm::SystemLifecycleSlot>, RANK_SYSTEM_REGISTRY>,
+    >,
+    cold_map: Arc<RankedRwLock<HashMap<SolarSystemId, V>, RANK_LEAF>>,
+    replace_epoch: Arc<std::sync::atomic::AtomicU64>,
+    mut probes: V,
+    cmd_epoch: u64,
+    mut hops_left: u8,
+    is_empty_fn: fn(&V) -> bool,
+    make_cmd: fn(V, u64) -> SystemCommand,
+    extract_cmd: fn(SystemCommand) -> Option<V>,
+    make_recovery: fn(
+        SolarSystemId,
+        std::sync::Weak<
+            RankedRwLock<
+                HashMap<SolarSystemId, lifecycle_sm::SystemLifecycleSlot>,
+                RANK_SYSTEM_REGISTRY,
+            >,
+        >,
+        Arc<RankedRwLock<HashMap<SolarSystemId, V>, RANK_LEAF>>,
+        Arc<std::sync::atomic::AtomicU64>,
+        u8,
+    ) -> Box<dyn FnOnce(SystemCommand) + Send + 'static>,
+) {
+    loop {
+        if replace_epoch.load(std::sync::atomic::Ordering::Acquire) != cmd_epoch {
+            return;
+        }
+        let Some(systems) = systems_weak.upgrade() else {
+            return;
+        };
+        let sys_guard = lifecycle_sm::read_systems_slot_map_from(&systems);
+        if replace_epoch.load(std::sync::atomic::Ordering::Acquire) != cmd_epoch {
+            return;
+        }
+        if let Some(live_handle) = sys_guard.get(&sys_id).and_then(|s| s.live_handle()).cloned() {
+            drop(sys_guard);
+            drop(systems);
+            let cmd = make_cmd(probes, cmd_epoch);
+            match live_handle.try_send_actor_cmd(cmd) {
+                Ok(()) => return,
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(ret_cmd)) => {
+                    let Some(p) = extract_cmd(ret_cmd) else {
+                        return;
+                    };
+                    probes = p;
+                    if hops_left == 0 {
+                        return;
+                    }
+                    hops_left -= 1;
+                    continue;
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Full(ret_cmd)) => {
+                    if hops_left == 0 {
+                        return;
+                    }
+                    let on_closed = make_recovery(
+                        sys_id,
+                        systems_weak,
+                        cold_map,
+                        replace_epoch,
+                        hops_left - 1,
+                    );
+                    if let Some(rt) = live_handle
+                        .actor_rt_handle
+                        .clone()
+                        .or_else(|| tokio::runtime::Handle::try_current().ok())
+                    {
+                        let tx = live_handle.cmd_tx.clone();
+                        rt.spawn(async move {
+                            if let Err(tokio::sync::mpsc::error::SendError(cmd)) =
+                                tx.send(ret_cmd).await
+                            {
+                                on_closed(cmd);
+                            }
+                        });
+                        return;
+                    }
+                    let held = held_lock_ranks();
+                    if held.iter().any(|&r| r >= RANK_LEAF) {
+                        return;
+                    }
+                    let tx = live_handle.cmd_tx.clone();
+                    live_handle.enqueue_post_unlock_action(Box::new(move || {
+                        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                            rt.spawn(async move {
+                                if let Err(tokio::sync::mpsc::error::SendError(cmd)) =
+                                    tx.send(ret_cmd).await
+                                {
+                                    on_closed(cmd);
+                                }
+                            });
+                        } else if let Err(tokio::sync::mpsc::error::SendError(cmd)) =
+                            tx.blocking_send(ret_cmd)
+                        {
+                            on_closed(cmd);
+                        }
+                    }));
+                    return;
+                }
+            }
+        }
+        let mut cold = cold_map.write().unwrap_or_else(|e| e.into_inner());
+        if replace_epoch.load(std::sync::atomic::Ordering::Acquire) == cmd_epoch {
+            if is_empty_fn(&probes) {
+                cold.remove(&sys_id);
+            } else {
+                cold.insert(sys_id, probes);
+            }
+        }
+        return;
+    }
+}
+
+fn make_scanner_probe_replace_cmd(
+    probes: HashMap<i64, crate::router::ActiveScannerProbe>,
+    epoch: u64,
+) -> SystemCommand {
+    let (reply, _) = tokio::sync::oneshot::channel();
+    SystemCommand::ReplaceScannerProbes {
+        probes,
+        epoch,
+        reply,
+    }
+}
+
+fn extract_scanner_probe_replace_cmd(
+    cmd: SystemCommand,
+) -> Option<HashMap<i64, crate::router::ActiveScannerProbe>> {
+    match cmd {
+        SystemCommand::ReplaceScannerProbes { probes, .. } => Some(probes),
+        _ => None,
+    }
+}
+
+fn make_scanner_probe_replace_recovery(
+    sys_id: SolarSystemId,
+    systems_weak: std::sync::Weak<
+        RankedRwLock<HashMap<SolarSystemId, lifecycle_sm::SystemLifecycleSlot>, RANK_SYSTEM_REGISTRY>,
+    >,
+    cold_scanner_probes: Arc<
+        RankedRwLock<HashMap<SolarSystemId, HashMap<i64, crate::router::ActiveScannerProbe>>, RANK_LEAF>,
+    >,
+    replace_epoch: Arc<std::sync::atomic::AtomicU64>,
+    hops_left: u8,
+) -> Box<dyn FnOnce(SystemCommand) + Send + 'static> {
+    Box::new(move |cmd| {
+        if let SystemCommand::ReplaceScannerProbes { probes, epoch, .. } = cmd {
+            recover_closed_probe_replace_cmd(
+                sys_id,
+                systems_weak,
+                cold_scanner_probes,
+                replace_epoch,
+                probes,
+                epoch,
+                hops_left,
+                HashMap::is_empty,
+                make_scanner_probe_replace_cmd,
+                extract_scanner_probe_replace_cmd,
+                make_scanner_probe_replace_recovery,
+            );
+        }
+    })
+}
+
+fn make_moon_probe_replace_cmd(
+    probes: Vec<crate::router::ActiveMoonSurveyProbe>,
+    epoch: u64,
+) -> SystemCommand {
+    let (reply, _) = tokio::sync::oneshot::channel();
+    SystemCommand::ReplaceMoonProbes {
+        probes,
+        epoch,
+        reply,
+    }
+}
+
+fn extract_moon_probe_replace_cmd(
+    cmd: SystemCommand,
+) -> Option<Vec<crate::router::ActiveMoonSurveyProbe>> {
+    match cmd {
+        SystemCommand::ReplaceMoonProbes { probes, .. } => Some(probes),
+        _ => None,
+    }
+}
+
+fn make_moon_probe_replace_recovery(
+    sys_id: SolarSystemId,
+    systems_weak: std::sync::Weak<
+        RankedRwLock<HashMap<SolarSystemId, lifecycle_sm::SystemLifecycleSlot>, RANK_SYSTEM_REGISTRY>,
+    >,
+    cold_moon_probes: Arc<
+        RankedRwLock<HashMap<SolarSystemId, Vec<crate::router::ActiveMoonSurveyProbe>>, RANK_LEAF>,
+    >,
+    replace_epoch: Arc<std::sync::atomic::AtomicU64>,
+    hops_left: u8,
+) -> Box<dyn FnOnce(SystemCommand) + Send + 'static> {
+    Box::new(move |cmd| {
+        if let SystemCommand::ReplaceMoonProbes { probes, epoch, .. } = cmd {
+            recover_closed_probe_replace_cmd(
+                sys_id,
+                systems_weak,
+                cold_moon_probes,
+                replace_epoch,
+                probes,
+                epoch,
+                hops_left,
+                Vec::is_empty,
+                make_moon_probe_replace_cmd,
+                extract_moon_probe_replace_cmd,
+                make_moon_probe_replace_recovery,
+            );
+        }
+    })
+}
+
 impl Default for SystemRegistry {
     fn default() -> Self {
         Self::new()
@@ -2438,7 +2679,7 @@ impl Default for SystemRegistry {
 impl SystemRegistry {
     pub fn new() -> Self {
         Self {
-            systems: RankedRwLock::new(HashMap::new()),
+            systems: Arc::new(RankedRwLock::new(HashMap::new())),
             sde: None,
             db: None,
             belt_respawn_interval_secs: Arc::new(std::sync::atomic::AtomicU64::new(DEFAULT_BELT_RESPAWN_INTERVAL_SECS)),
@@ -3101,6 +3342,149 @@ impl SystemRegistry {
         }
     }
 
+    fn run_across_live_and_cold_probe_systems<S>(
+        &self,
+        state: &mut S,
+        mut live_op: impl FnMut(
+            &mut S,
+            SolarSystemId,
+            &SystemHandle,
+        ) -> handle_cmds::ActorProbeDispatch<std::ops::ControlFlow<()>, ()>,
+        cold_op: impl FnOnce(
+            &mut S,
+            &lifecycle_sm::SystemsReadGuard<'_>,
+            &HashMap<SolarSystemId, u64>,
+        ),
+    ) {
+        self.settle_pending_probe_gates();
+        let mut visited_live: HashMap<SolarSystemId, u64> = HashMap::new();
+        for _ in 0..8 {
+            let sys_guard = self.read_systems_slot_map();
+            let mut targets: Vec<(SolarSystemId, u64, SystemHandle)> = Vec::new();
+            for (&sys_id, slot) in sys_guard.iter() {
+                if let lifecycle_sm::SystemLifecycleSlot::Live { generation, handle } = slot {
+                    if !handle.cmd_tx.is_closed()
+                        && visited_live.get(&sys_id) != Some(generation)
+                    {
+                        targets.push((sys_id, *generation, (**handle).clone()));
+                    }
+                }
+            }
+            if targets.is_empty() {
+                cold_op(state, &sys_guard, &visited_live);
+                return;
+            }
+            drop(sys_guard);
+            targets.sort_by_key(|(sys_id, _, _)| *sys_id);
+            let mut saw_closed = false;
+            for (sys_id, generation, handle) in targets {
+                match live_op(state, sys_id, &handle) {
+                    handle_cmds::ActorProbeDispatch::Done(std::ops::ControlFlow::Break(())) => {
+                        visited_live.insert(sys_id, generation);
+                        return;
+                    }
+                    handle_cmds::ActorProbeDispatch::Done(std::ops::ControlFlow::Continue(()))
+                    | handle_cmds::ActorProbeDispatch::FailedOrTimedOut(_) => {
+                        visited_live.insert(sys_id, generation);
+                    }
+                    handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(()) => {
+                        saw_closed = true;
+                    }
+                }
+            }
+            if saw_closed {
+                self.settle_pending_probe_gates();
+            }
+        }
+        let sys_guard = self.read_systems_slot_map();
+        cold_op(state, &sys_guard, &visited_live);
+    }
+
+    #[inline]
+    fn can_visit_cold_probe_system(
+        sys_guard: &lifecycle_sm::SystemsReadGuard<'_>,
+        visited_live: &HashMap<SolarSystemId, u64>,
+        sys_id: SolarSystemId,
+    ) -> bool {
+        sys_guard
+            .get(&sys_id)
+            .and_then(|s| s.live_handle())
+            .is_none()
+            && !visited_live.contains_key(&sys_id)
+    }
+
+    fn replace_all_probes_in_registry<V: Clone + Send + 'static>(
+        &self,
+        by_sys: HashMap<SolarSystemId, V>,
+        cold_lock: &Arc<RankedRwLock<HashMap<SolarSystemId, V>, RANK_LEAF>>,
+        epoch_atomic: &Arc<std::sync::atomic::AtomicU64>,
+        empty_val: fn() -> V,
+        is_empty_fn: fn(&V) -> bool,
+        make_recovery: fn(
+            SolarSystemId,
+            std::sync::Weak<
+                RankedRwLock<
+                    HashMap<SolarSystemId, lifecycle_sm::SystemLifecycleSlot>,
+                    RANK_SYSTEM_REGISTRY,
+                >,
+            >,
+            Arc<RankedRwLock<HashMap<SolarSystemId, V>, RANK_LEAF>>,
+            Arc<std::sync::atomic::AtomicU64>,
+            u8,
+        ) -> Box<dyn FnOnce(SystemCommand) + Send + 'static>,
+        dispatch_live: fn(
+            &SystemHandle,
+            V,
+            u64,
+            Option<Box<dyn FnOnce(SystemCommand) + Send + 'static>>,
+        ) -> bool,
+    ) {
+        self.settle_pending_probe_gates();
+        let orig_by_sys = by_sys;
+        let replace_epoch = epoch_atomic.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let mut dispatched_live: HashMap<SolarSystemId, u64> = HashMap::new();
+        for _ in 0..8 {
+            let sys_guard = self.read_systems_slot_map();
+            let mut targets: Vec<(SolarSystemId, u64, SystemHandle)> = Vec::new();
+            for (&sys_id, slot) in sys_guard.iter() {
+                if let lifecycle_sm::SystemLifecycleSlot::Live { generation, handle } = slot {
+                    if !handle.cmd_tx.is_closed()
+                        && dispatched_live.get(&sys_id) != Some(generation)
+                    {
+                        targets.push((sys_id, *generation, (**handle).clone()));
+                    }
+                }
+            }
+            if targets.is_empty() {
+                write_non_live_cold_probes(&sys_guard, cold_lock, orig_by_sys, is_empty_fn);
+                return;
+            }
+            drop(sys_guard);
+            targets.sort_by_key(|(sys_id, _, _)| *sys_id);
+            let mut settle_needed = false;
+            for (sys_id, generation, handle) in targets {
+                let replacement = orig_by_sys.get(&sys_id).cloned().unwrap_or_else(empty_val);
+                let on_closed = make_recovery(
+                    sys_id,
+                    Arc::downgrade(&self.systems),
+                    Arc::clone(cold_lock),
+                    Arc::clone(epoch_atomic),
+                    8,
+                );
+                if dispatch_live(&handle, replacement, replace_epoch, Some(on_closed)) {
+                    dispatched_live.insert(sys_id, generation);
+                } else {
+                    settle_needed = true;
+                }
+            }
+            if settle_needed {
+                self.settle_pending_probe_gates();
+            }
+        }
+        let sys_guard = self.read_systems_slot_map();
+        write_non_live_cold_probes(&sys_guard, cold_lock, orig_by_sys, is_empty_fn);
+    }
+
     fn execute_on_probe_system<P, R>(
         &self,
         solar_system_id: SolarSystemId,
@@ -3383,57 +3767,48 @@ impl SystemRegistry {
             + Clone
             + 'static,
     ) -> Vec<(SolarSystemId, T)> {
-        self.settle_pending_probe_gates();
-        let handles = self.active_system_handles();
         let mut results = Vec::new();
-        let mut live_sys_ids = HashSet::with_capacity(handles.len());
-        let mut closed_during_pass = Vec::new();
-        for (sys_id, handle) in handles {
-            let f_live = f.clone();
-            match handle.try_mutate_scanner_probes_fn_sync(move |probes| f_live(Some(sys_id), probes))
-            {
-                handle_cmds::ActorProbeDispatch::Done(res) => {
-                    live_sys_ids.insert(sys_id);
-                    results.push((sys_id, res));
+        self.run_across_live_and_cold_probe_systems(
+            &mut results,
+            |results, sys_id, handle| {
+                let f_live = f.clone();
+                match handle
+                    .try_mutate_scanner_probes_fn_sync(move |probes| f_live(Some(sys_id), probes))
+                {
+                    handle_cmds::ActorProbeDispatch::Done(res) => {
+                        results.push((sys_id, res));
+                        handle_cmds::ActorProbeDispatch::Done(std::ops::ControlFlow::Continue(()))
+                    }
+                    handle_cmds::ActorProbeDispatch::FailedOrTimedOut(e) => {
+                        handle_cmds::ActorProbeDispatch::FailedOrTimedOut(e)
+                    }
+                    handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(()) => {
+                        handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(())
+                    }
                 }
-                handle_cmds::ActorProbeDispatch::FailedOrTimedOut(_) => {
-                    live_sys_ids.insert(sys_id);
+            },
+            |results, sys_guard, visited_live| {
+                let mut cold = self
+                    .cold_scanner_probes
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                let mut cold_sys_ids: Vec<SolarSystemId> = cold
+                    .keys()
+                    .copied()
+                    .filter(|&id| Self::can_visit_cold_probe_system(sys_guard, visited_live, id))
+                    .collect();
+                cold_sys_ids.sort_unstable();
+                for sys_id in cold_sys_ids {
+                    if let Some(mut sys_map) = cold.remove(&sys_id) {
+                        let res = f(Some(sys_id), &mut sys_map);
+                        if !sys_map.is_empty() {
+                            cold.insert(sys_id, sys_map);
+                        }
+                        results.push((sys_id, res));
+                    }
                 }
-                handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(()) => {
-                    closed_during_pass.push(sys_id);
-                }
-            }
-        }
-        for sys_id in closed_during_pass {
-            if let Ok(res) =
-                self.try_mutate_scanner_probes_for_system_sync(sys_id, {
-                    let f_closed = f.clone();
-                    move |probes| f_closed(Some(sys_id), probes)
-                })
-            {
-                results.push((sys_id, res));
-            }
-            live_sys_ids.insert(sys_id);
-        }
-        let mut cold = self
-            .cold_scanner_probes
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut cold_sys_ids: Vec<SolarSystemId> = cold
-            .keys()
-            .copied()
-            .filter(|id| !live_sys_ids.contains(id))
-            .collect();
-        cold_sys_ids.sort_unstable();
-        for sys_id in cold_sys_ids {
-            if let Some(mut sys_map) = cold.remove(&sys_id) {
-                let res = f(Some(sys_id), &mut sys_map);
-                if !sys_map.is_empty() {
-                    cold.insert(sys_id, sys_map);
-                }
-                results.push((sys_id, res));
-            }
-        }
+            },
+        );
         results
     }
 
@@ -3471,10 +3846,10 @@ impl SystemRegistry {
         solar_system_id: SolarSystemId,
         rollback_res_ids: Vec<i64>,
         new_probes: Vec<crate::router::ActiveScannerProbe>,
-    ) {
-        let _ = self.try_mutate_scanner_probes_for_system_sync(solar_system_id, move |probes| {
+    ) -> Result<(), String> {
+        self.try_mutate_scanner_probes_for_system_sync(solar_system_id, move |probes| {
             handle_cmds::commit_scanner_probe_launch_in_map(probes, &rollback_res_ids, new_probes);
-        });
+        })
     }
 
     /// Rolls back scanner probe slot reservations for `solar_system_id` (`#1541`).
@@ -3482,12 +3857,12 @@ impl SystemRegistry {
         &self,
         solar_system_id: SolarSystemId,
         rollback_res_ids: Vec<i64>,
-    ) {
+    ) -> Result<(), String> {
         self.commit_scanner_probe_launch_for_system_sync(
             solar_system_id,
             rollback_res_ids,
             Vec::new(),
-        );
+        )
     }
 
     /// Replaces all scanner probes across live actors and Cold maps without waking Cold systems (`#1541`).
@@ -3495,127 +3870,62 @@ impl SystemRegistry {
         &self,
         probes: HashMap<i64, crate::router::ActiveScannerProbe>,
     ) {
-        self.settle_pending_probe_gates();
         let mut by_sys: HashMap<SolarSystemId, HashMap<i64, crate::router::ActiveScannerProbe>> =
             HashMap::new();
         for (pid, probe) in probes {
             by_sys.entry(probe.solar_system_id).or_default().insert(pid, probe);
         }
-        let orig_by_sys = by_sys.clone();
-        let replace_epoch = self
-            .scanner_probe_replace_epoch
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            + 1;
-        let mut dispatched_live: HashMap<SolarSystemId, u64> = HashMap::new();
-        for _ in 0..8 {
-            let sys_guard = self.read_systems_slot_map();
-            let mut targets: Vec<(SolarSystemId, u64, SystemHandle)> = Vec::new();
-            for (&sys_id, slot) in sys_guard.iter() {
-                if let lifecycle_sm::SystemLifecycleSlot::Live { generation, handle } = slot {
-                    if !handle.cmd_tx.is_closed()
-                        && dispatched_live.get(&sys_id) != Some(generation)
-                    {
-                        targets.push((sys_id, *generation, (**handle).clone()));
-                    }
-                }
-            }
-            if targets.is_empty() {
-                let mut cold = self
-                    .cold_scanner_probes
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner());
-                cold.clear();
-                for (sys_id, sys_map) in by_sys {
-                    if !sys_map.is_empty() {
-                        cold.insert(sys_id, sys_map);
-                    }
-                }
-                return;
-            }
-            drop(sys_guard);
-            targets.sort_by_key(|(sys_id, _, _)| *sys_id);
-            let mut settle_needed = false;
-            for (sys_id, generation, handle) in targets {
-                let replacement = by_sys
-                    .remove(&sys_id)
-                    .or_else(|| orig_by_sys.get(&sys_id).cloned())
-                    .unwrap_or_default();
-                if handle.replace_scanner_probes_sync_with_epoch(replacement.clone(), replace_epoch)
-                {
-                    dispatched_live.insert(sys_id, generation);
-                } else {
-                    if !replacement.is_empty() {
-                        by_sys.insert(sys_id, replacement);
-                    }
-                    settle_needed = true;
-                }
-            }
-            if settle_needed {
-                self.settle_pending_probe_gates();
-            }
-        }
-        let sys_guard = self.read_systems_slot_map();
-        let live_now: HashSet<SolarSystemId> = sys_guard
-            .iter()
-            .filter_map(|(&sys_id, slot)| slot.live_handle().map(|_| sys_id))
-            .collect();
-        let mut cold = self
-            .cold_scanner_probes
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        cold.clear();
-        for (sys_id, sys_map) in by_sys {
-            if !sys_map.is_empty() && !live_now.contains(&sys_id) {
-                cold.insert(sys_id, sys_map);
-            }
-        }
+        self.replace_all_probes_in_registry(
+            by_sys,
+            &self.cold_scanner_probes,
+            &self.scanner_probe_replace_epoch,
+            HashMap::new,
+            HashMap::is_empty,
+            make_scanner_probe_replace_recovery,
+            SystemHandle::replace_scanner_probes_sync_with_epoch_recover,
+        );
     }
 
     /// Removes and returns every live and Cold scanner probe without waking Cold systems (`#1541`).
     pub fn take_all_scanner_probes_sync(&self) -> Vec<crate::router::ActiveScannerProbe> {
-        self.settle_pending_probe_gates();
-        let handles = self.active_system_handles();
         let mut taken = Vec::new();
-        let mut live_sys_ids = HashSet::with_capacity(handles.len());
-        let mut closed_during_pass = Vec::new();
-        for (sys_id, handle) in handles {
-            match handle
-                .try_mutate_scanner_probes_fn_sync(|probes| probes.drain().map(|(_, p)| p).collect::<Vec<_>>())
-            {
-                handle_cmds::ActorProbeDispatch::Done(list) => {
-                    live_sys_ids.insert(sys_id);
-                    taken.extend(list);
+        self.run_across_live_and_cold_probe_systems(
+            &mut taken,
+            |taken, _, handle| {
+                match handle.try_mutate_scanner_probes_fn_sync(|probes| {
+                    probes.drain().map(|(_, p)| p).collect::<Vec<_>>()
+                }) {
+                    handle_cmds::ActorProbeDispatch::Done(list) => {
+                        taken.extend(list);
+                        handle_cmds::ActorProbeDispatch::Done(std::ops::ControlFlow::Continue(()))
+                    }
+                    handle_cmds::ActorProbeDispatch::FailedOrTimedOut(e) => {
+                        handle_cmds::ActorProbeDispatch::FailedOrTimedOut(e)
+                    }
+                    handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(()) => {
+                        handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(())
+                    }
                 }
-                handle_cmds::ActorProbeDispatch::FailedOrTimedOut(_) => {
-                    live_sys_ids.insert(sys_id);
+            },
+            |taken, sys_guard, visited_live| {
+                let mut cold = self
+                    .cold_scanner_probes
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                let cold_keys: Vec<SolarSystemId> = cold
+                    .keys()
+                    .copied()
+                    .filter(|&sys_id| {
+                        Self::can_visit_cold_probe_system(sys_guard, visited_live, sys_id)
+                    })
+                    .collect();
+                for sys_id in cold_keys {
+                    if let Some(sys_map) = cold.remove(&sys_id) {
+                        taken.extend(sys_map.into_values());
+                    }
                 }
-                handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(()) => {
-                    closed_during_pass.push(sys_id);
-                }
-            }
-        }
-        for sys_id in closed_during_pass {
-            if let Ok(list) = self.try_mutate_scanner_probes_for_system_sync(sys_id, |probes| {
-                probes.drain().map(|(_, p)| p).collect::<Vec<_>>()
-            }) {
-                taken.extend(list);
-            }
-            live_sys_ids.insert(sys_id);
-        }
-        let mut cold = self
-            .cold_scanner_probes
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        let cold_keys: Vec<SolarSystemId> = cold
-            .keys()
-            .copied()
-            .filter(|sys_id| !live_sys_ids.contains(sys_id))
-            .collect();
-        for sys_id in cold_keys {
-            if let Some(sys_map) = cold.remove(&sys_id) {
-                taken.extend(sys_map.into_values());
-            }
-        }
+            },
+        );
         taken
     }
 
@@ -3687,46 +3997,39 @@ impl SystemRegistry {
         char_id: i64,
         now_unix: u64,
     ) -> Vec<crate::router::ActiveScannerProbe> {
-        self.settle_pending_probe_gates();
-        let handles = self.active_system_handles();
         let mut claimed = Vec::new();
-        let mut live_sys_ids = HashSet::with_capacity(handles.len());
-        let mut closed_during_pass = Vec::new();
-        for (sys_id, handle) in handles {
-            match handle.try_mutate_scanner_probes_fn_sync(move |probes| {
-                handle_cmds::claim_overdue_scanner_probes_in_map(probes, char_id, now_unix)
-            }) {
-                handle_cmds::ActorProbeDispatch::Done(list) => {
-                    live_sys_ids.insert(sys_id);
-                    claimed.extend(list);
+        self.run_across_live_and_cold_probe_systems(
+            &mut claimed,
+            |claimed, _, handle| {
+                match handle.try_mutate_scanner_probes_fn_sync(move |probes| {
+                    handle_cmds::claim_overdue_scanner_probes_in_map(probes, char_id, now_unix)
+                }) {
+                    handle_cmds::ActorProbeDispatch::Done(list) => {
+                        claimed.extend(list);
+                        handle_cmds::ActorProbeDispatch::Done(std::ops::ControlFlow::Continue(()))
+                    }
+                    handle_cmds::ActorProbeDispatch::FailedOrTimedOut(e) => {
+                        handle_cmds::ActorProbeDispatch::FailedOrTimedOut(e)
+                    }
+                    handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(()) => {
+                        handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(())
+                    }
                 }
-                handle_cmds::ActorProbeDispatch::FailedOrTimedOut(_) => {
-                    live_sys_ids.insert(sys_id);
+            },
+            |claimed, sys_guard, visited_live| {
+                let mut cold = self
+                    .cold_scanner_probes
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                for (&sys_id, sys_map) in cold.iter_mut() {
+                    if Self::can_visit_cold_probe_system(sys_guard, visited_live, sys_id) {
+                        claimed.extend(handle_cmds::claim_overdue_scanner_probes_in_map(
+                            sys_map, char_id, now_unix,
+                        ));
+                    }
                 }
-                handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(()) => {
-                    closed_during_pass.push(sys_id);
-                }
-            }
-        }
-        for sys_id in closed_during_pass {
-            if let Ok(list) = self.try_mutate_scanner_probes_for_system_sync(sys_id, move |probes| {
-                handle_cmds::claim_overdue_scanner_probes_in_map(probes, char_id, now_unix)
-            }) {
-                claimed.extend(list);
-            }
-            live_sys_ids.insert(sys_id);
-        }
-        let mut cold = self
-            .cold_scanner_probes
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        for (&sys_id, sys_map) in cold.iter_mut() {
-            if !live_sys_ids.contains(&sys_id) {
-                claimed.extend(handle_cmds::claim_overdue_scanner_probes_in_map(
-                    sys_map, char_id, now_unix,
-                ));
-            }
-        }
+            },
+        );
         claimed
     }
 
@@ -3735,84 +4038,73 @@ impl SystemRegistry {
         if lost_ids.is_empty() {
             return;
         }
-        self.settle_pending_probe_gates();
-        let handles = self.active_system_handles();
-        let mut live_sys_ids = HashSet::with_capacity(handles.len());
-        let mut closed_during_pass = Vec::new();
-        for (sys_id, handle) in handles {
-            let ids = lost_ids.to_vec();
-            match handle.try_mutate_scanner_probes_fn_sync(move |probes| {
-                handle_cmds::mark_lost_scanner_probes_in_map(probes, &ids);
-            }) {
-                handle_cmds::ActorProbeDispatch::Done(())
-                | handle_cmds::ActorProbeDispatch::FailedOrTimedOut(_) => {
-                    live_sys_ids.insert(sys_id);
+        self.run_across_live_and_cold_probe_systems(
+            &mut (),
+            |(), _, handle| {
+                let ids = lost_ids.to_vec();
+                match handle.try_mutate_scanner_probes_fn_sync(move |probes| {
+                    handle_cmds::mark_lost_scanner_probes_in_map(probes, &ids);
+                }) {
+                    handle_cmds::ActorProbeDispatch::Done(()) => {
+                        handle_cmds::ActorProbeDispatch::Done(std::ops::ControlFlow::Continue(()))
+                    }
+                    handle_cmds::ActorProbeDispatch::FailedOrTimedOut(e) => {
+                        handle_cmds::ActorProbeDispatch::FailedOrTimedOut(e)
+                    }
+                    handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(()) => {
+                        handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(())
+                    }
                 }
-                handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(()) => {
-                    closed_during_pass.push(sys_id);
+            },
+            |(), sys_guard, visited_live| {
+                let mut cold = self
+                    .cold_scanner_probes
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                for (&sys_id, sys_map) in cold.iter_mut() {
+                    if Self::can_visit_cold_probe_system(sys_guard, visited_live, sys_id) {
+                        handle_cmds::mark_lost_scanner_probes_in_map(sys_map, lost_ids);
+                    }
                 }
-            }
-        }
-        for sys_id in closed_during_pass {
-            let ids = lost_ids.to_vec();
-            let _ = self.try_mutate_scanner_probes_for_system_sync(sys_id, move |probes| {
-                handle_cmds::mark_lost_scanner_probes_in_map(probes, &ids);
-            });
-            live_sys_ids.insert(sys_id);
-        }
-        let mut cold = self
-            .cold_scanner_probes
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        for (&sys_id, sys_map) in cold.iter_mut() {
-            if !live_sys_ids.contains(&sys_id) {
-                handle_cmds::mark_lost_scanner_probes_in_map(sys_map, lost_ids);
-            }
-        }
+            },
+        );
     }
 
     /// Sets `max_flight_time_s` for all probes owned by `char_id` across live and Cold systems (`#1541`).
     pub fn set_scanner_probes_max_flight_time_all_sync(&self, char_id: i64, secs: f64) -> bool {
-        self.settle_pending_probe_gates();
-        let handles = self.active_system_handles();
         let mut updated = false;
-        let mut live_sys_ids = HashSet::with_capacity(handles.len());
-        let mut closed_during_pass = Vec::new();
-        for (sys_id, handle) in handles {
-            match handle.try_mutate_scanner_probes_fn_sync(move |probes| {
-                handle_cmds::set_scanner_probes_max_flight_time_in_map(probes, char_id, secs)
-            }) {
-                handle_cmds::ActorProbeDispatch::Done(changed) => {
-                    live_sys_ids.insert(sys_id);
-                    updated |= changed;
+        self.run_across_live_and_cold_probe_systems(
+            &mut updated,
+            |updated, _, handle| {
+                match handle.try_mutate_scanner_probes_fn_sync(move |probes| {
+                    handle_cmds::set_scanner_probes_max_flight_time_in_map(probes, char_id, secs)
+                }) {
+                    handle_cmds::ActorProbeDispatch::Done(changed) => {
+                        *updated |= changed;
+                        handle_cmds::ActorProbeDispatch::Done(std::ops::ControlFlow::Continue(()))
+                    }
+                    handle_cmds::ActorProbeDispatch::FailedOrTimedOut(e) => {
+                        handle_cmds::ActorProbeDispatch::FailedOrTimedOut(e)
+                    }
+                    handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(()) => {
+                        handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(())
+                    }
                 }
-                handle_cmds::ActorProbeDispatch::FailedOrTimedOut(_) => {
-                    live_sys_ids.insert(sys_id);
+            },
+            |updated, sys_guard, visited_live| {
+                let mut cold = self
+                    .cold_scanner_probes
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                for (&sys_id, sys_map) in cold.iter_mut() {
+                    if Self::can_visit_cold_probe_system(sys_guard, visited_live, sys_id) {
+                        *updated |= handle_cmds::set_scanner_probes_max_flight_time_in_map(
+                            sys_map, char_id, secs,
+                        );
+                    }
                 }
-                handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(()) => {
-                    closed_during_pass.push(sys_id);
-                }
-            }
-        }
-        for sys_id in closed_during_pass {
-            if let Ok(changed) = self.try_mutate_scanner_probes_for_system_sync(sys_id, move |probes| {
-                handle_cmds::set_scanner_probes_max_flight_time_in_map(probes, char_id, secs)
-            }) {
-                updated |= changed;
-            }
-            live_sys_ids.insert(sys_id);
-        }
-        let mut cold = self
-            .cold_scanner_probes
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        for (&sys_id, sys_map) in cold.iter_mut() {
-            if !live_sys_ids.contains(&sys_id) {
-                updated |= handle_cmds::set_scanner_probes_max_flight_time_in_map(
-                    sys_map, char_id, secs,
-                );
-            }
-        }
+            },
+        );
         updated
     }
 
@@ -3859,49 +4151,56 @@ impl SystemRegistry {
         char_id: i64,
         p_ids: &[i64],
     ) -> Option<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext> {
-        self.settle_pending_probe_gates();
-        let handles = self.active_system_handles();
-        let mut live_sys_ids = HashSet::with_capacity(handles.len());
-        let mut closed_during_pass = Vec::new();
-        for (sys_id, handle) in handles {
-            match handle.try_take_matching_probe_scan_context_sync(char_id, p_ids.to_vec()) {
-                handle_cmds::ActorProbeDispatch::Done(Some(matched)) => return Some(matched),
-                handle_cmds::ActorProbeDispatch::Done(None)
-                | handle_cmds::ActorProbeDispatch::FailedOrTimedOut(_) => {
-                    live_sys_ids.insert(sys_id);
-                }
-                handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(()) => {
-                    closed_during_pass.push(sys_id);
-                }
-            }
-        }
-        if !closed_during_pass.is_empty() {
-            self.settle_pending_probe_gates();
-        }
-        let mut cold = self
-            .cold_probe_scan_contexts
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        let cold_keys: Vec<SolarSystemId> = cold
-            .keys()
-            .copied()
-            .filter(|id| !live_sys_ids.contains(id))
-            .collect();
         let mut matched = None;
-        for sys_id in cold_keys {
-            if let Some(mut sys_map) = cold.remove(&sys_id) {
-                if matched.is_none() {
-                    matched =
-                        handle_cmds::take_matching_probe_scan_context_in_map(&mut sys_map, char_id, p_ids);
+        self.run_across_live_and_cold_probe_systems(
+            &mut matched,
+            |matched, _, handle| {
+                match handle.try_take_matching_probe_scan_context_sync(char_id, p_ids.to_vec()) {
+                    handle_cmds::ActorProbeDispatch::Done(Some(found)) => {
+                        *matched = Some(found);
+                        handle_cmds::ActorProbeDispatch::Done(std::ops::ControlFlow::Break(()))
+                    }
+                    handle_cmds::ActorProbeDispatch::Done(None) => {
+                        handle_cmds::ActorProbeDispatch::Done(std::ops::ControlFlow::Continue(()))
+                    }
+                    handle_cmds::ActorProbeDispatch::FailedOrTimedOut(e) => {
+                        handle_cmds::ActorProbeDispatch::FailedOrTimedOut(e)
+                    }
+                    handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(()) => {
+                        handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(())
+                    }
                 }
-                if !sys_map.is_empty() {
-                    cold.insert(sys_id, sys_map);
+            },
+            |matched, sys_guard, visited_live| {
+                let mut cold = self
+                    .cold_probe_scan_contexts
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                let mut cold_keys: Vec<SolarSystemId> = cold
+                    .keys()
+                    .copied()
+                    .filter(|&id| Self::can_visit_cold_probe_system(sys_guard, visited_live, id))
+                    .collect();
+                cold_keys.sort_unstable();
+                for sys_id in cold_keys {
+                    if let Some(mut sys_map) = cold.remove(&sys_id) {
+                        if matched.is_none() {
+                            *matched = handle_cmds::take_matching_probe_scan_context_in_map(
+                                &mut sys_map,
+                                char_id,
+                                p_ids,
+                            );
+                        }
+                        if !sys_map.is_empty() {
+                            cold.insert(sys_id, sys_map);
+                        }
+                        if matched.is_some() {
+                            break;
+                        }
+                    }
                 }
-                if matched.is_some() {
-                    break;
-                }
-            }
-        }
+            },
+        );
         matched
     }
 
@@ -3910,46 +4209,47 @@ impl SystemRegistry {
         if removed_ids.is_empty() {
             return;
         }
-        self.settle_pending_probe_gates();
-        let handles = self.active_system_handles();
-        let mut live_sys_ids = HashSet::with_capacity(handles.len());
-        let mut closed_during_pass = Vec::new();
-        for (sys_id, handle) in handles {
-            match handle.try_prune_probe_ids_from_scan_contexts_sync(char_id, removed_ids.to_vec())
-            {
-                handle_cmds::ActorProbeDispatch::Done(())
-                | handle_cmds::ActorProbeDispatch::FailedOrTimedOut(_) => {
-                    live_sys_ids.insert(sys_id);
+        self.run_across_live_and_cold_probe_systems(
+            &mut (),
+            |(), _, handle| {
+                match handle
+                    .try_prune_probe_ids_from_scan_contexts_sync(char_id, removed_ids.to_vec())
+                {
+                    handle_cmds::ActorProbeDispatch::Done(()) => {
+                        handle_cmds::ActorProbeDispatch::Done(std::ops::ControlFlow::Continue(()))
+                    }
+                    handle_cmds::ActorProbeDispatch::FailedOrTimedOut(e) => {
+                        handle_cmds::ActorProbeDispatch::FailedOrTimedOut(e)
+                    }
+                    handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(()) => {
+                        handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(())
+                    }
                 }
-                handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(()) => {
-                    closed_during_pass.push(sys_id);
+            },
+            |(), sys_guard, visited_live| {
+                let mut cold = self
+                    .cold_probe_scan_contexts
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                let cold_keys: Vec<SolarSystemId> = cold
+                    .keys()
+                    .copied()
+                    .filter(|&id| Self::can_visit_cold_probe_system(sys_guard, visited_live, id))
+                    .collect();
+                for sys_id in cold_keys {
+                    if let Some(mut sys_map) = cold.remove(&sys_id) {
+                        handle_cmds::prune_probe_ids_from_scan_contexts_in_map(
+                            &mut sys_map,
+                            char_id,
+                            removed_ids,
+                        );
+                        if !sys_map.is_empty() {
+                            cold.insert(sys_id, sys_map);
+                        }
+                    }
                 }
-            }
-        }
-        if !closed_during_pass.is_empty() {
-            self.settle_pending_probe_gates();
-        }
-        let mut cold = self
-            .cold_probe_scan_contexts
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        let cold_keys: Vec<SolarSystemId> = cold
-            .keys()
-            .copied()
-            .filter(|id| !live_sys_ids.contains(id))
-            .collect();
-        for sys_id in cold_keys {
-            if let Some(mut sys_map) = cold.remove(&sys_id) {
-                handle_cmds::prune_probe_ids_from_scan_contexts_in_map(
-                    &mut sys_map,
-                    char_id,
-                    removed_ids,
-                );
-                if !sys_map.is_empty() {
-                    cold.insert(sys_id, sys_map);
-                }
-            }
-        }
+            },
+        );
     }
 
     /// Reconciles ephemeral scan contexts for `char_id` across live and Cold systems (`#1541`).
@@ -3961,63 +4261,60 @@ impl SystemRegistry {
         live_probe_ids: &HashSet<i64>,
         cur_state: Option<&crate::services::space_destiny::space_probe_scanning::CharSpaceSessionState>,
     ) -> (bool, Vec<Vec<i64>>) {
-        self.settle_pending_probe_gates();
-        let handles = self.active_system_handles();
-        let mut live_sys_ids = HashSet::with_capacity(handles.len());
-        let mut closed_during_pass = Vec::new();
-        let mut any_had_ctx = false;
-        let mut valid_scan_probe_sets = Vec::new();
-        for (sys_id, handle) in handles {
-            match handle.try_reconcile_probe_scan_contexts_sync(
-                char_id,
-                session_id,
-                clear_overlapping_ids.cloned(),
-                live_probe_ids.clone(),
-                cur_state.cloned(),
-            ) {
-                handle_cmds::ActorProbeDispatch::Done((had_ctx, sets)) => {
-                    live_sys_ids.insert(sys_id);
-                    any_had_ctx |= had_ctx;
-                    valid_scan_probe_sets.extend(sets);
-                }
-                handle_cmds::ActorProbeDispatch::FailedOrTimedOut(_) => {
-                    live_sys_ids.insert(sys_id);
-                }
-                handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(()) => {
-                    closed_during_pass.push(sys_id);
-                }
-            }
-        }
-        if !closed_during_pass.is_empty() {
-            self.settle_pending_probe_gates();
-        }
-        let mut cold = self
-            .cold_probe_scan_contexts
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        let cold_keys: Vec<SolarSystemId> = cold
-            .keys()
-            .copied()
-            .filter(|id| !live_sys_ids.contains(id))
-            .collect();
-        for sys_id in cold_keys {
-            if let Some(mut sys_map) = cold.remove(&sys_id) {
-                let (had_ctx, sets) = handle_cmds::reconcile_probe_scan_contexts_in_map(
-                    &mut sys_map,
+        let mut out = (false, Vec::new());
+        self.run_across_live_and_cold_probe_systems(
+            &mut out,
+            |(any_had_ctx, valid_scan_probe_sets), _, handle| {
+                match handle.try_reconcile_probe_scan_contexts_sync(
                     char_id,
                     session_id,
-                    clear_overlapping_ids,
-                    live_probe_ids,
-                    cur_state,
-                );
-                any_had_ctx |= had_ctx;
-                valid_scan_probe_sets.extend(sets);
-                if !sys_map.is_empty() {
-                    cold.insert(sys_id, sys_map);
+                    clear_overlapping_ids.cloned(),
+                    live_probe_ids.clone(),
+                    cur_state.cloned(),
+                ) {
+                    handle_cmds::ActorProbeDispatch::Done((had_ctx, sets)) => {
+                        *any_had_ctx |= had_ctx;
+                        valid_scan_probe_sets.extend(sets);
+                        handle_cmds::ActorProbeDispatch::Done(std::ops::ControlFlow::Continue(()))
+                    }
+                    handle_cmds::ActorProbeDispatch::FailedOrTimedOut(e) => {
+                        handle_cmds::ActorProbeDispatch::FailedOrTimedOut(e)
+                    }
+                    handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(()) => {
+                        handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(())
+                    }
                 }
-            }
-        }
-        (any_had_ctx, valid_scan_probe_sets)
+            },
+            |(any_had_ctx, valid_scan_probe_sets), sys_guard, visited_live| {
+                let mut cold = self
+                    .cold_probe_scan_contexts
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                let cold_keys: Vec<SolarSystemId> = cold
+                    .keys()
+                    .copied()
+                    .filter(|&id| Self::can_visit_cold_probe_system(sys_guard, visited_live, id))
+                    .collect();
+                for sys_id in cold_keys {
+                    if let Some(mut sys_map) = cold.remove(&sys_id) {
+                        let (had_ctx, sets) = handle_cmds::reconcile_probe_scan_contexts_in_map(
+                            &mut sys_map,
+                            char_id,
+                            session_id,
+                            clear_overlapping_ids,
+                            live_probe_ids,
+                            cur_state,
+                        );
+                        *any_had_ctx |= had_ctx;
+                        valid_scan_probe_sets.extend(sets);
+                        if !sys_map.is_empty() {
+                            cold.insert(sys_id, sys_map);
+                        }
+                    }
+                }
+            },
+        );
+        out
     }
 
     /// Clears all ephemeral probe scan contexts across live system actors and Cold fallback (`#1541`).
@@ -4167,79 +4464,20 @@ impl SystemRegistry {
 
     /// Replaces all moon survey probes across live actors and Cold maps without waking Cold systems (`#1541`).
     pub fn replace_all_moon_probes_sync(&self, probes: Vec<crate::router::ActiveMoonSurveyProbe>) {
-        self.settle_pending_probe_gates();
         let mut by_sys: HashMap<SolarSystemId, Vec<crate::router::ActiveMoonSurveyProbe>> =
             HashMap::new();
         for probe in probes {
             by_sys.entry(probe.solar_system_id).or_default().push(probe);
         }
-        let orig_by_sys = by_sys.clone();
-        let replace_epoch = self
-            .moon_probe_replace_epoch
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            + 1;
-        let mut dispatched_live: HashMap<SolarSystemId, u64> = HashMap::new();
-        for _ in 0..8 {
-            let sys_guard = self.read_systems_slot_map();
-            let mut targets: Vec<(SolarSystemId, u64, SystemHandle)> = Vec::new();
-            for (&sys_id, slot) in sys_guard.iter() {
-                if let lifecycle_sm::SystemLifecycleSlot::Live { generation, handle } = slot {
-                    if !handle.cmd_tx.is_closed()
-                        && dispatched_live.get(&sys_id) != Some(generation)
-                    {
-                        targets.push((sys_id, *generation, (**handle).clone()));
-                    }
-                }
-            }
-            if targets.is_empty() {
-                let mut cold = self
-                    .cold_moon_probes
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner());
-                cold.clear();
-                for (sys_id, sys_probes) in by_sys {
-                    if !sys_probes.is_empty() {
-                        cold.insert(sys_id, sys_probes);
-                    }
-                }
-                return;
-            }
-            drop(sys_guard);
-            targets.sort_by_key(|(sys_id, _, _)| *sys_id);
-            let mut settle_needed = false;
-            for (sys_id, generation, handle) in targets {
-                let next = by_sys
-                    .remove(&sys_id)
-                    .or_else(|| orig_by_sys.get(&sys_id).cloned())
-                    .unwrap_or_default();
-                if handle.replace_moon_probes_sync_with_epoch(next.clone(), replace_epoch) {
-                    dispatched_live.insert(sys_id, generation);
-                } else {
-                    if !next.is_empty() {
-                        by_sys.insert(sys_id, next);
-                    }
-                    settle_needed = true;
-                }
-            }
-            if settle_needed {
-                self.settle_pending_probe_gates();
-            }
-        }
-        let sys_guard = self.read_systems_slot_map();
-        let live_now: HashSet<SolarSystemId> = sys_guard
-            .iter()
-            .filter_map(|(&sys_id, slot)| slot.live_handle().map(|_| sys_id))
-            .collect();
-        let mut cold = self
-            .cold_moon_probes
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        cold.clear();
-        for (sys_id, sys_probes) in by_sys {
-            if !sys_probes.is_empty() && !live_now.contains(&sys_id) {
-                cold.insert(sys_id, sys_probes);
-            }
-        }
+        self.replace_all_probes_in_registry(
+            by_sys,
+            &self.cold_moon_probes,
+            &self.moon_probe_replace_epoch,
+            Vec::new,
+            Vec::is_empty,
+            make_moon_probe_replace_recovery,
+            SystemHandle::replace_moon_probes_sync_with_epoch_recover,
+        );
     }
 
     /// Drains arrived (`arrival_unix_secs <= now_unix`) moon survey probes across live and Cold systems (`#1541`).
@@ -4247,46 +4485,42 @@ impl SystemRegistry {
         &self,
         now_unix: u64,
     ) -> Vec<crate::router::ActiveMoonSurveyProbe> {
-        self.settle_pending_probe_gates();
-        let handles = self.active_system_handles();
         let mut arrived = Vec::new();
-        let mut live_sys_ids = HashSet::with_capacity(handles.len());
-        let mut closed_during_pass = Vec::new();
-        for (sys_id, handle) in handles {
-            match handle.try_drain_arrived_moon_probes_sync(now_unix) {
+        self.run_across_live_and_cold_probe_systems(
+            &mut arrived,
+            |arrived, _, handle| match handle.try_drain_arrived_moon_probes_sync(now_unix) {
                 handle_cmds::ActorProbeDispatch::Done(list) => {
-                    live_sys_ids.insert(sys_id);
                     arrived.extend(list);
+                    handle_cmds::ActorProbeDispatch::Done(std::ops::ControlFlow::Continue(()))
                 }
-                handle_cmds::ActorProbeDispatch::FailedOrTimedOut(_) => {
-                    live_sys_ids.insert(sys_id);
+                handle_cmds::ActorProbeDispatch::FailedOrTimedOut(e) => {
+                    handle_cmds::ActorProbeDispatch::FailedOrTimedOut(e)
                 }
                 handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(()) => {
-                    closed_during_pass.push(sys_id);
+                    handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(())
                 }
-            }
-        }
-        if !closed_during_pass.is_empty() {
-            self.settle_pending_probe_gates();
-        }
-        let mut cold = self
-            .cold_moon_probes
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut empty_keys = Vec::new();
-        for (&sys_id, sys_probes) in cold.iter_mut() {
-            if !live_sys_ids.contains(&sys_id) {
-                arrived.extend(handle_cmds::drain_arrived_moon_probes_in_vec(
-                    sys_probes, now_unix,
-                ));
-                if sys_probes.is_empty() {
-                    empty_keys.push(sys_id);
+            },
+            |arrived, sys_guard, visited_live| {
+                let mut cold = self
+                    .cold_moon_probes
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                let mut empty_keys = Vec::new();
+                for (&sys_id, sys_probes) in cold.iter_mut() {
+                    if Self::can_visit_cold_probe_system(sys_guard, visited_live, sys_id) {
+                        arrived.extend(handle_cmds::drain_arrived_moon_probes_in_vec(
+                            sys_probes, now_unix,
+                        ));
+                        if sys_probes.is_empty() {
+                            empty_keys.push(sys_id);
+                        }
+                    }
                 }
-            }
-        }
-        for sys_id in empty_keys {
-            cold.remove(&sys_id);
-        }
+                for sys_id in empty_keys {
+                    cold.remove(&sys_id);
+                }
+            },
+        );
         arrived
     }
 
@@ -4967,6 +5201,11 @@ impl SystemRegistry {
         let cold_probe_scan_contexts_actor = Arc::clone(&self.cold_probe_scan_contexts);
         let scanner_probe_replace_epoch_actor = Arc::clone(&self.scanner_probe_replace_epoch);
         let moon_probe_replace_epoch_actor = Arc::clone(&self.moon_probe_replace_epoch);
+        let systems_weak_actor = Arc::downgrade(&self.systems);
+        let cold_scanner_probes_shutdown = Arc::clone(&self.cold_scanner_probes);
+        let cold_moon_probes_shutdown = Arc::clone(&self.cold_moon_probes);
+        let scanner_probe_replace_epoch_shutdown = Arc::clone(&self.scanner_probe_replace_epoch);
+        let moon_probe_replace_epoch_shutdown = Arc::clone(&self.moon_probe_replace_epoch);
         let pending_cold_probes =
             Arc::new(std::sync::Mutex::new(types::ColdProbeHandoffState::default()));
         let pending_cold_probes_actor = Arc::clone(&pending_cold_probes);
@@ -5544,7 +5783,30 @@ impl SystemRegistry {
                 }
             }
             actor_shutting_down_actor.store(true, std::sync::atomic::Ordering::SeqCst);
-            while cmd_rx.try_recv().is_ok() {}
+            let apply_shutdown_probe_cmd = |cmd: SystemCommand, owned: &mut ActorOwnedState| match cmd {
+                SystemCommand::ReplaceScannerProbes { probes, epoch, reply } => {
+                    adopt_pending_cold_probes(&mut owned.actor_state, &pending_cold_probes_actor);
+                    handle_cmds::apply_replace_scanner_probes_in_state(
+                        &mut owned.actor_state,
+                        probes,
+                        epoch,
+                    );
+                    let _ = reply.send(());
+                }
+                SystemCommand::ReplaceMoonProbes { probes, epoch, reply } => {
+                    adopt_pending_cold_probes(&mut owned.actor_state, &pending_cold_probes_actor);
+                    handle_cmds::apply_replace_moon_probes_in_state(
+                        &mut owned.actor_state,
+                        probes,
+                        epoch,
+                    );
+                    let _ = reply.send(());
+                }
+                _ => {}
+            };
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                apply_shutdown_probe_cmd(cmd, &mut owned_state);
+            }
             post_unlock_tx_opt.send_shutdown();
             let shutdown_deadline = tokio::time::sleep(std::time::Duration::from_secs(5));
             tokio::pin!(shutdown_deadline);
@@ -5574,8 +5836,9 @@ impl SystemRegistry {
                         }
                     }
                     cmd_opt = cmd_rx.recv(), if cmd_rx_open => {
-                        if cmd_opt.is_none() {
-                            cmd_rx_open = false;
+                        match cmd_opt {
+                            Some(cmd) => apply_shutdown_probe_cmd(cmd, &mut owned_state),
+                            None => cmd_rx_open = false,
                         }
                     }
                     res = &mut post_unlock_worker_join => {
@@ -5589,7 +5852,9 @@ impl SystemRegistry {
                 }
             }
             worker_cb_rx.close();
-            while cmd_rx.try_recv().is_ok() {}
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                apply_shutdown_probe_cmd(cmd, &mut owned_state);
+            }
             while let Ok(cb) = worker_cb_rx.try_recv() {
                 if worker_joined {
                     match cb {
@@ -5676,6 +5941,9 @@ impl SystemRegistry {
                 }
             })
             .await;
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                apply_shutdown_probe_cmd(cmd, &mut owned_state);
+            }
             owned_state.flush_shutdown_probes();
             owned_state.flush_shutdown_cooldowns();
             let leftover_post_unlock_actions = {
@@ -5696,6 +5964,29 @@ impl SystemRegistry {
             ));
             sim_time_exit_guard.record_now();
             cmd_rx.close();
+            while let Ok(late_cmd) = cmd_rx.try_recv() {
+                match late_cmd {
+                    cmd @ SystemCommand::ReplaceScannerProbes { .. } => {
+                        make_scanner_probe_replace_recovery(
+                            solar_system_id,
+                            systems_weak_actor.clone(),
+                            Arc::clone(&cold_scanner_probes_shutdown),
+                            Arc::clone(&scanner_probe_replace_epoch_shutdown),
+                            8,
+                        )(cmd);
+                    }
+                    cmd @ SystemCommand::ReplaceMoonProbes { .. } => {
+                        make_moon_probe_replace_recovery(
+                            solar_system_id,
+                            systems_weak_actor.clone(),
+                            Arc::clone(&cold_moon_probes_shutdown),
+                            Arc::clone(&moon_probe_replace_epoch_shutdown),
+                            8,
+                        )(cmd);
+                    }
+                    _ => {}
+                }
+            }
             drop((cmd_rx, shutdown_reply));
         });
 

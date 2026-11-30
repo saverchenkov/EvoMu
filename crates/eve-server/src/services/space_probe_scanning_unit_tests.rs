@@ -3803,3 +3803,179 @@ async fn replace_all_probes_under_db_write_lock_and_hydrate_keep_live_and_cold_c
     );
     assert!(ctx.systems.get_scanner_probe(992_001).is_some());
 }
+
+#[tokio::test]
+async fn activate_scan_probe_launcher_rolls_back_db_charges_and_reservations_on_commit_failure() {
+    let (ctx, _sess) = make_scan_ctx_and_session();
+    let char_id = 90_000_001;
+    let ship_id = 100_000_001;
+    let sys_id = 30_000_142;
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let kw = HashMap::new();
+    let launcher_id = 710_881;
+    let charge_id = 710_882;
+
+    // 1. Full-stack consumption rollback (quantity = 8 -> 0 -> restored to 8) + Partial-stack rollback (16 -> 8 -> 16).
+    for initial_qty in [8_i32, 16_i32] {
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.items.insert(
+                launcher_id,
+                InventoryItemRecord {
+                    item_id: launcher_id,
+                    type_id: 17_938,
+                    owner_id: char_id,
+                    location_id: ship_id,
+                    flag: InventoryFlag::HiSlot0,
+                    quantity: 1,
+                    singleton: true,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+            snap.items.insert(
+                charge_id,
+                InventoryItemRecord {
+                    item_id: charge_id,
+                    type_id: 30_013,
+                    owner_id: char_id,
+                    location_id: ship_id,
+                    flag: InventoryFlag::HiSlot0,
+                    quantity: initial_qty,
+                    singleton: false,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        });
+        ctx.invalidate_ship_fitting(ship_id);
+
+        let session_snapshot = SessionState::new(92_099);
+        // Drain any startup actor commands before arming countdown=3:
+        // Command 1: get_ball_snapshot; Command 2: reserve_scanner_probe_slots_for_system_sync;
+        // Command 3: commit_scanner_probe_launch_for_system_sync -> inject panic so commit fails!
+        let _ = sys_handle.get_ball_snapshot(0).await;
+        sys_handle
+            .panic_on_command_countdown_for_test
+            .store(3, std::sync::atomic::Ordering::SeqCst);
+
+        let mut sess = session_snapshot;
+        sess.user_id = Some(1);
+        sess.character_id = Some(char_id);
+        sess.corporation_id = Some(98_000_001);
+        sess.solar_system_id = Some(sys_id);
+        sess.ship_id = Some(ship_id);
+
+        let err = activate_scan_probe_launcher(
+            &ctx,
+            &sess,
+            &sys_handle,
+            char_id,
+            ship_id,
+            sys_id,
+            launcher_id,
+            17_938,
+            InventoryFlag::HiSlot0 as u16,
+            "useMissiles",
+            None,
+            &kw,
+        )
+        .await
+        .expect_err("commit failure must return Err instead of consuming charges silently");
+        assert_eq!(err.code, "SystemUnavailable");
+
+        let restored_qty = ctx.db.with_snapshot(|snap| {
+            snap.items
+                .values()
+                .filter(|it| {
+                    it.owner_id == char_id
+                        && it.location_id == ship_id
+                        && it.flag == InventoryFlag::HiSlot0
+                        && it.type_id == 30_013
+                })
+                .map(|it| it.quantity)
+                .sum::<i32>()
+        });
+        assert_eq!(
+            restored_qty, initial_qty,
+            "DB probe charge quantity must roll back completely when commit fails (initial_qty={initial_qty})"
+        );
+        assert!(
+            ctx.systems.snapshot_all_scanner_probes().is_empty(),
+            "negative probe slot reservations must be cleaned up on commit rollback"
+        );
+        let probe_balls: Vec<i64> = sys_handle
+            .list_balls()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|b| b.id != ship_id && b.type_id == 30_013)
+            .map(|b| b.id)
+            .collect();
+        assert!(
+            probe_balls.is_empty(),
+            "zero probe balls may be spawned on commit rollback: {probe_balls:?}"
+        );
+        let pending_notifs = ctx.drain_notifications_for_char(char_id);
+        assert!(
+            !pending_notifs
+                .iter()
+                .any(|n| n.event == "OnModuleAttributeChanges"),
+            "charge quantity notification must not be emitted before commit succeeds"
+        );
+    }
+
+    // Subsequent clean activation without panic succeeds and launches all 8 probes.
+    let mut sess_ok = SessionState::new(92_099);
+    sess_ok.user_id = Some(1);
+    sess_ok.character_id = Some(char_id);
+    sess_ok.corporation_id = Some(98_000_001);
+    sess_ok.solar_system_id = Some(sys_id);
+    sess_ok.ship_id = Some(ship_id);
+    let rep = activate_scan_probe_launcher(
+        &ctx,
+        &sess_ok,
+        &sys_handle,
+        char_id,
+        ship_id,
+        sys_id,
+        launcher_id,
+        17_938,
+        InventoryFlag::HiSlot0 as u16,
+        "useMissiles",
+        None,
+        &kw,
+    )
+    .await
+    .expect("retry after rollback must succeed");
+    assert_eq!(rep.dict_get("launchedCount"), Some(&PyRep::Integer(8)));
+    assert_eq!(ctx.systems.snapshot_all_scanner_probes().len(), 8);
+
+    // Clear notifications, then verify RequestScans (`max_warp_ms == 0`) fails cleanly via
+    // `try_mutate_scanner_probes_for_system_sync` without emitting `OnSystemScanStarted`.
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let _ = crate::services::space_destiny::ensure_system_signatures_and_anomalies(&ctx, sys_id).await;
+    // Command 1: list_balls(); Command 2: try_mutate_scanner_probes_for_system_sync (PROBE_STATE_SCANNING).
+    sys_handle
+        .panic_on_command_countdown_for_test
+        .store(2, std::sync::atomic::Ordering::SeqCst);
+    let scan_err = handle_scan_and_wormhole_extras(
+        &ctx,
+        &mut sess_ok,
+        None,
+        "scanMgr",
+        "RequestScans",
+        &[PyRep::Dict(vec![])],
+        &kw,
+    )
+    .await
+    .expect("RequestScans handled")
+    .expect_err("RequestScans must fail cleanly when PROBE_STATE_SCANNING commit fails");
+    assert_eq!(scan_err.code, "SystemUnavailable");
+    let scan_notifs = ctx.drain_notifications_for_char(char_id);
+    assert!(
+        !scan_notifs
+            .iter()
+            .any(|n| n.event == "OnSystemScanStarted" || n.event == "OnProbeStateChanged"),
+        "failed RequestScans must not emit scan start or state notifications"
+    );
+}

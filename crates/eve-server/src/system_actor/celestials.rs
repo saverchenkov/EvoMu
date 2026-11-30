@@ -2086,11 +2086,12 @@ impl SystemHandle {
         .await
     }
 
-    fn try_send_fire_and_forget_while_locked(
+    pub(in crate::system_actor) fn try_send_fire_and_forget_while_locked(
         &self,
         label: &'static str,
         cmd: SystemCommand,
         held: &[u16],
+        on_closed: Option<Box<dyn FnOnce(SystemCommand) + Send + 'static>>,
     ) -> Result<(), String> {
         match self.try_send_actor_cmd(cmd) {
             Ok(()) => Ok(()),
@@ -2105,7 +2106,11 @@ impl SystemHandle {
                 {
                     let tx = self.cmd_tx.clone();
                     rt.spawn(async move {
-                        let _ = tx.send(cmd).await;
+                        if let Err(mpsc::error::SendError(cmd)) = tx.send(cmd).await {
+                            if let Some(recover) = on_closed {
+                                recover(cmd);
+                            }
+                        }
                     });
                     Ok(())
                 } else if !held.iter().any(|&r| r >= eve_db::lock_rank::RANK_LEAF) {
@@ -2113,10 +2118,16 @@ impl SystemHandle {
                     self.enqueue_post_unlock_action(Box::new(move || {
                         if let Ok(rt) = tokio::runtime::Handle::try_current() {
                             rt.spawn(async move {
-                                let _ = tx.send(cmd).await;
+                                if let Err(mpsc::error::SendError(cmd)) = tx.send(cmd).await {
+                                    if let Some(recover) = on_closed {
+                                        recover(cmd);
+                                    }
+                                }
                             });
-                        } else {
-                            let _ = tx.blocking_send(cmd);
+                        } else if let Err(mpsc::error::SendError(cmd)) = tx.blocking_send(cmd) {
+                            if let Some(recover) = on_closed {
+                                recover(cmd);
+                            }
                         }
                     }));
                     Ok(())
@@ -2130,16 +2141,16 @@ impl SystemHandle {
         }
     }
 
-    pub(in crate::system_actor) fn send_unit_cmd_sync_or_fire_and_forget<P>(
+    pub(in crate::system_actor) fn send_unit_cmd_sync_or_fire_and_forget_with_closed_recovery<P>(
         &self,
         label: &'static str,
         payload: P,
         make_cmd: impl FnOnce(P, oneshot::Sender<()>) -> SystemCommand,
-        _direct_fn: impl FnOnce(&mut super::ball_ops::BallOpsCtx<'_>, P),
+        on_closed: Option<Box<dyn FnOnce(SystemCommand) + Send + 'static>>,
     ) -> bool {
         let held = eve_db::lock_rank::held_lock_ranks();
         if held.is_empty() {
-            return !matches!(
+            return matches!(
                 super::ball_ops::dispatch_actor_sync_reply_recover_closed(
                     self,
                     label,
@@ -2147,19 +2158,28 @@ impl SystemHandle {
                     payload,
                     make_cmd,
                 ),
-                super::ball_ops::ActorSyncDispatch::ClosedBeforeEnqueue(_)
+                super::ball_ops::ActorSyncDispatch::Done(())
             );
         }
         let (reply_tx, _reply_rx) = oneshot::channel();
         let cmd = make_cmd(payload, reply_tx);
-        match self.try_send_actor_cmd(cmd) {
-            Ok(()) => true,
-            Err(mpsc::error::TrySendError::Closed(_)) => false,
-            Err(mpsc::error::TrySendError::Full(c)) => {
-                self.try_send_fire_and_forget_while_locked(label, c, &held)
-                    .is_ok()
-            }
-        }
+        self.try_send_fire_and_forget_while_locked(label, cmd, &held, on_closed)
+            .is_ok()
+    }
+
+    pub(in crate::system_actor) fn send_unit_cmd_sync_or_fire_and_forget<P>(
+        &self,
+        label: &'static str,
+        payload: P,
+        make_cmd: impl FnOnce(P, oneshot::Sender<()>) -> SystemCommand,
+        _direct_fn: impl FnOnce(&mut super::ball_ops::BallOpsCtx<'_>, P),
+    ) -> bool {
+        self.send_unit_cmd_sync_or_fire_and_forget_with_closed_recovery(
+            label,
+            payload,
+            make_cmd,
+            None,
+        )
     }
 
     fn send_cmd_sync_or_fire_and_forget<P>(
@@ -2182,7 +2202,7 @@ impl SystemHandle {
         }
         let (reply_tx, _reply_rx) = oneshot::channel();
         let cmd = make_cmd(payload, reply_tx);
-        self.try_send_fire_and_forget_while_locked(label, cmd, &held)
+        self.try_send_fire_and_forget_while_locked(label, cmd, &held, None)
     }
 
     pub fn clear_tactical_runtime_sync(&self) -> Result<(), String> {

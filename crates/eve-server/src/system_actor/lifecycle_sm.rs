@@ -858,6 +858,19 @@ impl std::ops::DerefMut for SystemsWriteGuard<'_> {
     }
 }
 
+pub(in crate::system_actor) fn read_systems_slot_map_from(
+    systems: &RankedRwLock<HashMap<SolarSystemId, SystemLifecycleSlot>, { RANK_SYSTEM_REGISTRY }>,
+) -> SystemsReadGuard<'_> {
+    if held_lock_ranks()
+        .iter()
+        .any(|&r| r >= RANK_SYSTEM_REGISTRY)
+    {
+        SystemsReadGuard::Unranked(systems.read_unranked().unwrap_or_else(|e| e.into_inner()))
+    } else {
+        SystemsReadGuard::Ranked(systems.read().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
 impl SystemRegistry {
     /// Wakes `solar_system_id` on behalf of a client session arrival (`#1542`).
     pub fn wake_for_session_arrival(
@@ -1169,18 +1182,7 @@ impl SystemRegistry {
     }
 
     pub(in crate::system_actor) fn read_systems_slot_map(&self) -> SystemsReadGuard<'_> {
-        if held_lock_ranks()
-            .iter()
-            .any(|&r| r >= RANK_SYSTEM_REGISTRY)
-        {
-            SystemsReadGuard::Unranked(
-                self.systems
-                    .read_unranked()
-                    .unwrap_or_else(|e| e.into_inner()),
-            )
-        } else {
-            SystemsReadGuard::Ranked(self.systems.read().unwrap_or_else(|e| e.into_inner()))
-        }
+        read_systems_slot_map_from(&self.systems)
     }
 
     fn write_systems_for_publish(

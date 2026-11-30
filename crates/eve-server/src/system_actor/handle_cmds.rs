@@ -1209,22 +1209,12 @@ pub(in crate::system_actor) fn handle_sync_handle_command(
             None
         }
         SystemCommand::ReplaceMoonProbes { probes, epoch, reply } => {
-            if epoch == 0 || epoch >= exec_ctx.actor_st.moon_probe_epoch {
-                exec_ctx.actor_st.active_moon_probes = probes;
-                if epoch > 0 {
-                    exec_ctx.actor_st.moon_probe_epoch = epoch;
-                }
-            }
+            apply_replace_moon_probes_in_state(exec_ctx.actor_st, probes, epoch);
             defer_reply(exec_ctx.deferred_replies, reply, ());
             None
         }
         SystemCommand::ReplaceScannerProbes { probes, epoch, reply } => {
-            if epoch == 0 || epoch >= exec_ctx.actor_st.scanner_probe_epoch {
-                exec_ctx.actor_st.active_scanner_probes = probes;
-                if epoch > 0 {
-                    exec_ctx.actor_st.scanner_probe_epoch = epoch;
-                }
-            }
+            apply_replace_scanner_probes_in_state(exec_ctx.actor_st, probes, epoch);
             defer_reply(exec_ctx.deferred_replies, reply, ());
             None
         }
@@ -2046,12 +2036,13 @@ impl SystemHandle {
         }
     }
 
-    pub(in crate::system_actor) fn replace_scanner_probes_sync_with_epoch(
+    pub(in crate::system_actor) fn replace_scanner_probes_sync_with_epoch_recover(
         &self,
         replacement: HashMap<i64, crate::router::ActiveScannerProbe>,
         epoch: u64,
+        on_closed: Option<Box<dyn FnOnce(SystemCommand) + Send + 'static>>,
     ) -> bool {
-        self.send_unit_cmd_sync_or_fire_and_forget(
+        self.send_unit_cmd_sync_or_fire_and_forget_with_closed_recovery(
             "ReplaceScannerProbes",
             (replacement, epoch),
             |(probes, epoch), reply| SystemCommand::ReplaceScannerProbes {
@@ -2059,14 +2050,7 @@ impl SystemHandle {
                 epoch,
                 reply,
             },
-            |ctx, (probes, epoch)| {
-                if epoch == 0 || epoch >= ctx.actor_st.scanner_probe_epoch {
-                    ctx.actor_st.active_scanner_probes = probes;
-                    if epoch > 0 {
-                        ctx.actor_st.scanner_probe_epoch = epoch;
-                    }
-                }
-            },
+            on_closed,
         )
     }
 
@@ -2074,7 +2058,7 @@ impl SystemHandle {
         &self,
         replacement: HashMap<i64, crate::router::ActiveScannerProbe>,
     ) -> bool {
-        self.replace_scanner_probes_sync_with_epoch(replacement, 0)
+        self.replace_scanner_probes_sync_with_epoch_recover(replacement, 0, None)
     }
 
     pub(in crate::system_actor) fn try_push_probe_scan_context_sync(
@@ -2266,12 +2250,13 @@ impl SystemHandle {
         }
     }
 
-    pub(in crate::system_actor) fn replace_moon_probes_sync_with_epoch(
+    pub(in crate::system_actor) fn replace_moon_probes_sync_with_epoch_recover(
         &self,
         probes: Vec<crate::router::ActiveMoonSurveyProbe>,
         epoch: u64,
+        on_closed: Option<Box<dyn FnOnce(SystemCommand) + Send + 'static>>,
     ) -> bool {
-        self.send_unit_cmd_sync_or_fire_and_forget(
+        self.send_unit_cmd_sync_or_fire_and_forget_with_closed_recovery(
             "ReplaceMoonProbes",
             (probes, epoch),
             |(probes, epoch), reply| SystemCommand::ReplaceMoonProbes {
@@ -2279,19 +2264,38 @@ impl SystemHandle {
                 epoch,
                 reply,
             },
-            |ctx, (probes, epoch)| {
-                if epoch == 0 || epoch >= ctx.actor_st.moon_probe_epoch {
-                    ctx.actor_st.active_moon_probes = probes;
-                    if epoch > 0 {
-                        ctx.actor_st.moon_probe_epoch = epoch;
-                    }
-                }
-            },
+            on_closed,
         )
     }
 
     pub fn replace_moon_probes_sync(&self, probes: Vec<crate::router::ActiveMoonSurveyProbe>) -> bool {
-        self.replace_moon_probes_sync_with_epoch(probes, 0)
+        self.replace_moon_probes_sync_with_epoch_recover(probes, 0, None)
+    }
+}
+
+pub(in crate::system_actor) fn apply_replace_scanner_probes_in_state(
+    actor_st: &mut SystemActorState,
+    probes: HashMap<i64, crate::router::ActiveScannerProbe>,
+    epoch: u64,
+) {
+    if epoch == 0 || epoch >= actor_st.scanner_probe_epoch {
+        actor_st.active_scanner_probes = probes;
+        if epoch > 0 {
+            actor_st.scanner_probe_epoch = epoch;
+        }
+    }
+}
+
+pub(in crate::system_actor) fn apply_replace_moon_probes_in_state(
+    actor_st: &mut SystemActorState,
+    probes: Vec<crate::router::ActiveMoonSurveyProbe>,
+    epoch: u64,
+) {
+    if epoch == 0 || epoch >= actor_st.moon_probe_epoch {
+        actor_st.active_moon_probes = probes;
+        if epoch > 0 {
+            actor_st.moon_probe_epoch = epoch;
+        }
     }
 }
 
