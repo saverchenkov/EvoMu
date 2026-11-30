@@ -244,7 +244,7 @@ class TestScenarioChecks(unittest.TestCase):
         self.assertFalse(ok5)
         self.assertEqual(fail_k5, "no_client_exception")
 
-        # Benign V24 fitting validation drag rejection does not fail no_client_exception
+        # Benign V24 fitting validation drag rejection does not fail no_client_exception when slots are confirmed full
         fr_benign_fit = {
             "action_ok": True,
             "flight_recorder": {
@@ -258,8 +258,16 @@ class TestScenarioChecks(unittest.TestCase):
                 }],
             },
         }
-        ok6, fail_k6, msg6 = playtester.evaluate_scenario_checks({"no_client_exception": True}, pre, post, fr_benign_fit)
+        post_full_fit = {
+            **post,
+            "ship_state": {"hi_slots": 2, "modules": [{"item_id": 1, "flag_id": 27}, {"item_id": 2, "flag_id": 28}]},
+        }
+        ok6, fail_k6, msg6 = playtester.evaluate_scenario_checks({"no_client_exception": True}, pre, post_full_fit, fr_benign_fit)
         self.assertTrue(ok6, (fail_k6, msg6))
+        # Fail closed when fitting telemetry is absent (#1539 Track 3c)
+        ok7, fail_k7, _ = playtester.evaluate_scenario_checks({"no_client_exception": True}, pre, post, fr_benign_fit)
+        self.assertFalse(ok7)
+        self.assertEqual(fail_k7, "no_client_exception")
 
     def test_state_value_window_populated_charsel_and_space_navigation_checks(self):
         pre = {
@@ -836,8 +844,12 @@ class TestScenarioReviewFixes(unittest.TestCase):
             '  File "eve/client/script/ui/shared/fitting/fittingSlotController.py", line 188, in OnDropData\n'
             "UserError: ('CustomInfo', {'info': 'FittingValidationFailed: Invalid slot'})\n"
         )
-        self.assertFalse(playtester.PlaytesterBugOracle._is_unhandled_tasklet_traceback(fit_hl, fit_tb))
-        self.assertTrue(playtester.PlaytesterBugOracle.is_ignorable_client_traceback(fit_hl, fit_tb))
+        full_slots_state = {"ship_state": {"hi_slots": 2, "modules": [{"item_id": 1, "flag_id": 27}, {"item_id": 2, "flag_id": 28}]}}
+        open_slots_state = {"ship_state": {"hi_slots": 3, "med_slots": 2, "low_slots": 2, "modules": [{"item_id": 1, "flag_id": 27}]}}
+        self.assertFalse(playtester.PlaytesterBugOracle._is_unhandled_tasklet_traceback(fit_hl, fit_tb, ui_state=full_slots_state))
+        self.assertTrue(playtester.PlaytesterBugOracle.is_ignorable_client_traceback(fit_hl, fit_tb, ui_state=full_slots_state))
+        self.assertTrue(playtester.PlaytesterBugOracle._is_unhandled_tasklet_traceback(fit_hl, fit_tb, ui_state=None))
+        self.assertTrue(playtester.PlaytesterBugOracle._is_unhandled_tasklet_traceback(fit_hl, fit_tb, ui_state=open_slots_state))
 
         generic_hl = "Unhandled exception in <TaskletExt ctxt='genericSvc.DoThing'>"
         generic_tb = (
@@ -969,6 +981,7 @@ class TestScenarioReviewFixes(unittest.TestCase):
                         "client_build": "9990001",
                         "session": {"charid": 90000001},
                         "inventory_state": {"cargo_capacity_m3": 100.0, "cargo_used_m3": 100.0, "cargo_free_m3": 0.0},
+                        "ship_state": {"hi_slots": 2, "modules": [{"item_id": 1, "flag_id": 27}, {"item_id": 2, "flag_id": 28}]},
                     },
                     "flight_recorder": {"macho_calls": [], "scatters_observed": [], "log_exceptions": [], "quasar_errors": [], "macho_exceptions": []},
                 }
@@ -1059,6 +1072,7 @@ class TestScenarioReviewFixes(unittest.TestCase):
                         "client_build": "9990001",
                         "session": {"charid": 90000001},
                         "inventory_state": {"cargo_capacity_m3": 100.0, "cargo_used_m3": 100.0, "cargo_free_m3": 0.0},
+                        "ship_state": {"hi_slots": 2, "modules": [{"item_id": 1, "flag_id": 27}, {"item_id": 2, "flag_id": 28}]},
                     },
                     "flight_recorder": {"macho_calls": [], "scatters_observed": [], "log_exceptions": [], "quasar_errors": [], "macho_exceptions": []},
                 }

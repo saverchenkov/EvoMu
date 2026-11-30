@@ -4577,6 +4577,7 @@ def _sample_ego_warp_state(sm):
     ego_type_id = 0
     ego_group_id = 0
     ego_dmg = None
+    ego_slim = None
     if bp is not None and sid:
         try:
             ego_slim = (getattr(bp, "slimItems", {}) or {}).get(sid)
@@ -4601,6 +4602,7 @@ def _sample_ego_warp_state(sm):
     )
     if is_docked_sess:
         _WARP_TELEMETRY["in_warp"] = False
+    fx_lower = [str(x).lower() for x in fx_names]
     res = {
         "mode": mode,
         "speed_mps": round(speed, 2),
@@ -4612,6 +4614,24 @@ def _sample_ego_warp_state(sm):
     }
     if ego_dmg is not None:
         res["damage_state"] = ego_dmg
+    if (
+        (ball is not None and bool(getattr(ball, "isCloaked", False)))
+        or (ego_slim is not None and bool(getattr(ego_slim, "isCloaked", False)))
+        or any("cloak" in fn for fn in fx_lower)
+    ):
+        res["is_cloaked"] = True
+    if (
+        (ball is not None and bool(getattr(ball, "isTethered", False)))
+        or (ego_slim is not None and bool(getattr(ego_slim, "isTethered", False)))
+        or any("tether" in fn for fn in fx_lower)
+    ):
+        res["is_tethered"] = True
+    t_svc_w = svcs_w.get("target")
+    ecm_jammers = (getattr(t_svc_w, "jammers", None) or getattr(t_svc_w, "jammedBy", None)) if t_svc_w is not None else None
+    if bool(ecm_jammers) or any("ecm" in fn or "jam" in fn for fn in fx_lower):
+        res["is_ecm_jammed"] = True
+    if any("lance" in fn or "superweapon" in fn or "doomsday" in fn for fn in fx_lower):
+        res["lance_caster_lock"] = True
     return res
 
 
@@ -5007,6 +5027,46 @@ def _read_godma_attr(obj, state_mgr, dogma_loc, item_id, attr_name, attr_id=None
     return None
 
 
+_REQUIRED_SKILL_ATTR_PAIRS = (
+    ("requiredSkill1", 182, "requiredSkill1Level", 277),
+    ("requiredSkill2", 183, "requiredSkill2Level", 278),
+    ("requiredSkill3", 184, "requiredSkill3Level", 279),
+    ("requiredSkill4", 1285, "requiredSkill4Level", 1286),
+)
+
+
+def _coerce_godma_int(val):
+    num = _coerce_finite_float(val)
+    if num is None:
+        return None
+    return int(round(num))
+
+
+def _read_required_skills_for_source(obj, state_mgr, dogma_loc, item_id, type_id=None):
+    """Extract {str(skill_type_id): int(level)} locally from godma item or cached type object."""
+    src_obj = obj
+    if src_obj is None and type_id is not None and state_mgr is not None and hasattr(state_mgr, "GetType"):
+        sup_tid = _push_hygiene_flight_suppress()
+        try:
+            src_obj = state_mgr.GetType(int(type_id))
+        except Exception:
+            src_obj = None
+        finally:
+            _pop_hygiene_flight_suppress(sup_tid)
+    if src_obj is None and dogma_loc is None:
+        return {}
+    reqs = {}
+    for sk_name, sk_id, lv_name, lv_id in _REQUIRED_SKILL_ATTR_PAIRS:
+        raw_sid = _read_godma_attr(src_obj, state_mgr, dogma_loc, item_id, sk_name, sk_id)
+        sid_int = _coerce_godma_int(raw_sid)
+        if sid_int is None or sid_int <= 0:
+            continue
+        raw_lvl = _read_godma_attr(src_obj, state_mgr, dogma_loc, item_id, lv_name, lv_id)
+        lvl_int = _coerce_godma_int(raw_lvl)
+        reqs[str(sid_int)] = max(1, lvl_int if lvl_int is not None else 1)
+    return reqs
+
+
 def _get_static_bound_method(obj, attr_name):
     """Resolve a callable method from own dict or concrete class MRO without triggering __getattr__."""
     if obj is None:
@@ -5106,6 +5166,20 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
     ship_type_id = _coerce_optional_int(getattr(ship_item, "typeID", None)) if ship_item is not None else None
     if ship_type_id is not None and ship_type_id > 0:
         ship_state["ship_type_id"] = ship_type_id
+    ship_group_id = _coerce_optional_int(getattr(ship_item, "groupID", None)) if ship_item is not None else None
+    if (ship_group_id is None or ship_group_id <= 0) and ship_type_id is not None:
+        try:
+            import evetypes as _ship_evetypes
+            if hasattr(_ship_evetypes, "GetGroupID"):
+                ship_group_id = _coerce_optional_int(_ship_evetypes.GetGroupID(int(ship_type_id)))
+        except Exception:
+            ship_group_id = None
+    if ship_group_id is not None and ship_group_id > 0:
+        ship_state["ship_group_id"] = ship_group_id
+
+    char_id = _coerce_optional_int(sess_dict.get("charid")) if isinstance(sess_dict, dict) else None
+    char_item = inv_items.get(char_id) if (isinstance(inv_items, dict) and char_id) else None
+
     cap_gj = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "charge", 18)
     max_cap_gj = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "capacitorCapacity", 482)
     max_tgt_range = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "maxTargetRange", 76)
@@ -5114,6 +5188,41 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
     pg_out = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "powerOutput", 11)
     pg_load = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "powerLoad", 15)
     warp_scram = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "warpScrambleStatus", 104)
+
+    ship_max_locked = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "maxLockedTargets", 192)
+    char_max_locked = _read_godma_attr(char_item, state_mgr, dogma_loc, char_id, "maxLockedTargets", 192) if char_id else None
+    locked_caps = [v for v in (ship_max_locked, char_max_locked) if v is not None and v >= 0.0]
+    if locked_caps:
+        ship_state["max_locked_targets"] = int(min(locked_caps))
+    max_act_drones = _read_godma_attr(char_item, state_mgr, dogma_loc, char_id, "maxActiveDrones", 352) if char_id else None
+    if max_act_drones is not None and max_act_drones >= 0.0:
+        ship_state["max_active_drones"] = int(max_act_drones)
+    drone_cap_m3 = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "droneCapacity", 283)
+    if drone_cap_m3 is not None and drone_cap_m3 >= 0.0:
+        ship_state["drone_capacity_m3"] = round(drone_cap_m3, 3)
+    drone_bw_mb = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "droneBandwidth", 1271)
+    if drone_bw_mb is not None and drone_bw_mb >= 0.0:
+        ship_state["drone_bandwidth_mb"] = round(drone_bw_mb, 3)
+    drone_bw_used = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "droneBandwidthUsed", 1272)
+    if drone_bw_used is not None and drone_bw_used >= 0.0:
+        ship_state["drone_bandwidth_used_mb"] = round(drone_bw_used, 3)
+    for sk_key, g_name, g_id in (
+        ("hi_slots", "hiSlots", 14),
+        ("med_slots", "medSlots", 13),
+        ("low_slots", "lowSlots", 12),
+        ("rig_slots", "rigSlots", 1137),
+        ("turret_slots_left", "turretSlotsLeft", 102),
+        ("launcher_slots_left", "launcherSlotsLeft", 101),
+    ):
+        s_val = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, g_name, g_id)
+        if s_val is not None and s_val >= 0.0:
+            ship_state[sk_key] = int(s_val)
+    upg_cap = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "upgradeCapacity", 1132)
+    if upg_cap is not None and upg_cap >= 0.0:
+        ship_state["upgrade_capacity"] = round(upg_cap, 3)
+    upg_load = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "upgradeLoad", 1153)
+    if upg_load is not None and upg_load >= 0.0:
+        ship_state["upgrade_load"] = round(upg_load, 3)
 
     cap_pct = None
     if cap_gj is not None and max_cap_gj is not None and max_cap_gj > 0.0:
@@ -5184,7 +5293,7 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
                 flag_id = _coerce_optional_int(getattr(item, "flagID", None))
                 if flag_id is None:
                     flag_id = _coerce_optional_int(getattr(item, "flag", None))
-                if loc_id == ship_id and (flag_id is None or 11 <= flag_id <= 34):
+                if loc_id == ship_id and (flag_id is None or (11 <= flag_id <= 34) or (92 <= flag_id <= 99) or (125 <= flag_id <= 132)):
                     # Index singleton charges (categoryID == 8) stored in module slots before skipping (#1539 T3).
                     cat_id = _coerce_optional_int(getattr(item, "categoryID", None))
                     if cat_id is None:
@@ -5466,6 +5575,26 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
                     mod_name = _safe_str(_evetypes.GetName(int(type_id)) or "", 128)
             except Exception:
                 pass
+        mod_group_id = _coerce_optional_int(getattr(mod, "groupID", None))
+        if (mod_group_id is None or mod_group_id <= 0) and type_id is not None:
+            try:
+                import evetypes as _evetypes
+                if hasattr(_evetypes, "GetGroupID"):
+                    mod_group_id = _coerce_optional_int(_evetypes.GetGroupID(int(type_id)))
+            except Exception:
+                mod_group_id = None
+        max_grp_fit = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "maxGroupFitted", 1544)
+        if max_grp_fit is None:
+            max_grp_fit = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "maxGroupFitted", 1548)
+        max_type_fit = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "maxTypeFitted", 2431)
+        mod_charge_size = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "chargeSize", 128)
+        charge_group_ids = []
+        for cg_idx, cg_attr_id in ((1, 604), (2, 605), (3, 606), (4, 609), (5, 610)):
+            cg_v = charge_grp1 if cg_idx == 1 else _read_godma_attr(mod, state_mgr, dogma_loc, iid, "chargeGroup%d" % cg_idx, cg_attr_id)
+            cg_i = _coerce_godma_int(cg_v)
+            if cg_i is not None and cg_i > 0 and cg_i not in charge_group_ids:
+                charge_group_ids.append(cg_i)
+        mod_req_skills = _read_required_skills_for_source(mod, state_mgr, dogma_loc, iid, type_id=type_id)
         disallow_dock_val = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "disallowDocking", 2354)
         siege_warp_val = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "siegeModeWarpStatus", 852)
         mod_entry = {
@@ -5481,6 +5610,18 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
             "charge_type_id": charge_type_id,
             "charge_quantity": charge_qty,
         }
+        if mod_group_id is not None and mod_group_id > 0:
+            mod_entry["group_id"] = mod_group_id
+        if max_grp_fit is not None and max_grp_fit >= 0.0:
+            mod_entry["max_group_fitted"] = int(max_grp_fit)
+        if max_type_fit is not None and max_type_fit >= 0.0:
+            mod_entry["max_type_fitted"] = int(max_type_fit)
+        if mod_charge_size is not None and mod_charge_size >= 0.0:
+            mod_entry["charge_size"] = int(mod_charge_size)
+        if charge_group_ids:
+            mod_entry["charge_group_ids"] = charge_group_ids
+        if mod_req_skills:
+            mod_entry["required_skills"] = mod_req_skills
         if siege_warp_val is not None:
             mod_entry["blocks_move"] = bool(siege_warp_val != 0.0)
         if disallow_dock_val is not None or (siege_warp_val is not None and siege_warp_val != 0.0):
@@ -5601,6 +5742,20 @@ def _get_state_snapshot(sm):
                     except Exception:
                         pass
                 slims = getattr(bp, "slimItems", {}) or {}
+                char_id_i = _coerce_optional_int(sess_dict.get("charid"))
+                active_drones_count = 0
+                active_drones_bw_mb = 0.0
+                active_bw_known = False
+                g_svc_sp = getattr(sm, "services", {}).get("godma")
+                g_mgr_sp = getattr(g_svc_sp, "stateManager", None) if g_svc_sp is not None else None
+                cdi_sp = getattr(sm, "services", {}).get("clientDogmaIM")
+                d_loc_sp = None
+                if cdi_sp is not None and hasattr(cdi_sp, "GetDogmaLocation"):
+                    try:
+                        d_loc_sp = cdi_sp.GetDogmaLocation()
+                    except Exception:
+                        d_loc_sp = None
+                locked_set = set(locked_targets)
                 for bid, slim in list(slims.items()):
                     try:
                         if isinstance(bid, bool):
@@ -5611,6 +5766,36 @@ def _get_state_snapshot(sm):
                     slims_by_id[bid_int] = slim
                     if sid_int is not None and bid_int == sid_int:
                         continue
+                    b_cat = int(getattr(slim, "categoryID", 0) or 0)
+                    if b_cat == 18:
+                        d_owner = _coerce_optional_int(getattr(slim, "ownerID", None))
+                        d_ctrl = _coerce_optional_int(getattr(slim, "controllerID", None))
+                        d_abandoned = bool(getattr(slim, "abandoned", False))
+                        if (not d_abandoned) and (
+                            (char_id_i is not None and d_owner == char_id_i)
+                            or (sid_int is not None and (d_ctrl == sid_int or d_owner == sid_int))
+                        ):
+                            active_drones_count += 1
+                            dbw = _read_godma_attr(
+                                None,
+                                g_mgr_sp,
+                                d_loc_sp,
+                                bid_int,
+                                "droneBandwidthUsed",
+                                1272,
+                            )
+                            if dbw is None and g_mgr_sp is not None and hasattr(g_mgr_sp, "GetType"):
+                                sup_tid_d = _push_hygiene_flight_suppress()
+                                try:
+                                    dt_obj = g_mgr_sp.GetType(int(getattr(slim, "typeID", 0) or 0))
+                                    dbw = _read_godma_attr(dt_obj, g_mgr_sp, None, None, "droneBandwidthUsed", 1272)
+                                except Exception:
+                                    dbw = None
+                                finally:
+                                    _pop_hygiene_flight_suppress(sup_tid_d)
+                            if dbw is not None and dbw >= 0.0:
+                                active_bw_known = True
+                                active_drones_bw_mb += dbw
                     b = bp.GetBall(bid)
                     dist = _resolve_ball_surface_dist(bp, sid, bid, ball=b, now_sim=now_sim, ego_ball=ego_ball)
                     raw_bname = _resolve_ball_name(slim, bid)
@@ -5618,11 +5803,17 @@ def _get_state_snapshot(sm):
                         "item_id": bid_int,
                         "type_id": int(getattr(slim, "typeID", 0) or 0),
                         "group_id": int(getattr(slim, "groupID", 0) or 0),
-                        "category_id": int(getattr(slim, "categoryID", 0) or 0),
+                        "category_id": b_cat,
                         "name": _safe_str(raw_bname, 48),
                         "distance_m": round(dist, 1),
                         "mode": int(getattr(b, "mode", -1)) if b is not None else -1,
                     }
+                    if (b is not None and bool(getattr(b, "isCloaked", False))) or bool(getattr(slim, "isCloaked", False)):
+                        ball_entry["is_cloaked"] = True
+                    if (b is not None and bool(getattr(b, "isTethered", False))) or bool(getattr(slim, "isTethered", False)):
+                        ball_entry["is_tethered"] = True
+                    if (b is not None and bool(getattr(b, "isInvulnerable", False))) or bool(getattr(slim, "isInvulnerable", False)):
+                        ball_entry["is_invulnerable"] = True
                     try:
                         if hasattr(bp, "GetDamageState"):
                             b_ds = bp.GetDamageState(bid_int)
@@ -5634,11 +5825,15 @@ def _get_state_snapshot(sm):
                         pass
                     nearby.append(ball_entry)
                     nearby_by_id[bid_int] = ball_entry
+                space_info["active_drones_count"] = active_drones_count
+                if active_bw_known:
+                    space_info["active_drones_bandwidth_mb"] = round(active_drones_bw_mb, 3)
                 nearby.sort(key=lambda x: x["distance_m"])
                 stargates = [b for b in nearby if int(b.get("group_id") or 0) == 10][:10]
                 stations = [b for b in nearby if int(b.get("category_id") or 0) in (3, 65)][:8]
                 depots = [b for b in nearby if int(b.get("group_id") or 0) == 1246][:4]
-                priority = stargates + stations + depots
+                locked_balls = [b for b in nearby if int(b.get("item_id") or 0) in locked_set][:12]
+                priority = stargates + stations + depots + locked_balls
                 priority.sort(key=lambda x: x["distance_m"])
                 keep_ids = set(b["item_id"] for b in priority)
                 rem_slots = max(0, 38 - len(priority))
@@ -5779,7 +5974,7 @@ def _get_state_snapshot(sm):
         if sq_svc is not None and hasattr(sq_svc, "GetQueue"):
             q = list(sq_svc.GetQueue() or [])
             skills_state["queue_len"] = len(q)
-            for qitem in q[:10]:
+            for qitem in q[:50]:
                 tid = getattr(qitem, "trainingTypeID", None)
                 lvl = getattr(qitem, "trainingToLevel", None)
                 if tid is not None:
@@ -5807,6 +6002,24 @@ def _get_state_snapshot(sm):
                     pass
             skills_state["total_sp"] = round(tot_sp, 1)
             skills_state["trained_skill_levels"] = trained_levels
+            skills_state["injected_skill_types"] = sorted(int(k) for k in trained_levels.keys())
+            try:
+                g_svc_sk = getattr(sm, "services", {}).get("godma")
+                g_mgr_sk = getattr(g_svc_sk, "stateManager", None) if g_svc_sk is not None else None
+                if g_mgr_sk is not None and hasattr(g_mgr_sk, "GetType"):
+                    sk_reqs_map = {}
+                    cand_sk_ids = set(skills_state["injected_skill_types"][:40])
+                    for qi in skills_state["queue_items"]:
+                        if qi.get("type_id"):
+                            cand_sk_ids.add(int(qi["type_id"]))
+                    for stid_r in sorted(cand_sk_ids)[:60]:
+                        reqs_r = _read_required_skills_for_source(None, g_mgr_sk, None, None, type_id=stid_r)
+                        if reqs_r:
+                            sk_reqs_map[str(stid_r)] = reqs_r
+                    if sk_reqs_map:
+                        skills_state["skill_required_skills"] = sk_reqs_map
+            except Exception:
+                pass
     except Exception:
         pass
 
@@ -5900,6 +6113,55 @@ def _get_state_snapshot(sm):
             hangar_items = []
             hangar_containers = set()
             payload_by_key = {}
+            ship_bay_explicit_items = {}
+            ship_bay_unified_items = {}
+            _SPECIAL_BAY_FLAGS_SET = set([87, 90, 155, 158, 177, 179, 181, 182, 185] + list(range(133, 152)))
+
+            def _item_group_id(rec):
+                val = rec.get("groupID") if isinstance(rec, dict) else getattr(rec, "groupID", None)
+                if val is None:
+                    tid = rec.get("typeID") if isinstance(rec, dict) else getattr(rec, "typeID", None)
+                    if tid is not None:
+                        try:
+                            import evetypes as _inv_evetypes
+                            val = _inv_evetypes.GetGroupID(int(tid))
+                        except Exception:
+                            val = None
+                try:
+                    return int(val) if val is not None else None
+                except Exception:
+                    return None
+
+            def _resolve_cached_item_unit_vol(c_item):
+                raw_vol = c_item.get("volume") if isinstance(c_item, dict) else getattr(c_item, "volume", None)
+                u_vol = _coerce_finite_float(raw_vol)
+                if u_vol is None:
+                    try:
+                        import inventorycommon.util as _inv_util
+                        if hasattr(_inv_util, "GetItemVolume"):
+                            iv_tot = _coerce_finite_float(_inv_util.GetItemVolume(c_item, 1))
+                            if iv_tot is not None and iv_tot >= 0.0:
+                                return iv_tot
+                    except Exception:
+                        pass
+                if u_vol is None:
+                    c_tid = _coerce_optional_int(
+                        c_item.get("typeID") if isinstance(c_item, dict) else getattr(c_item, "typeID", None)
+                    )
+                    if c_tid is not None:
+                        raw_sing = c_item.get("singleton") if isinstance(c_item, dict) else getattr(c_item, "singleton", None)
+                        raw_q = c_item.get("quantity") if isinstance(c_item, dict) else getattr(c_item, "quantity", None)
+                        raw_st = c_item.get("stacksize") if isinstance(c_item, dict) else getattr(c_item, "stacksize", None)
+                        is_sing = bool(raw_sing) or (raw_st is None and (_coerce_optional_int(raw_q) or 0) < 0)
+                        try:
+                            import evetypes as _cargo_evetypes
+                            if not is_sing and hasattr(_cargo_evetypes, "GetPackagedVolume"):
+                                u_vol = _coerce_finite_float(_cargo_evetypes.GetPackagedVolume(int(c_tid)))
+                            if (u_vol is None or u_vol < 0.0) and hasattr(_cargo_evetypes, "GetVolume"):
+                                u_vol = _coerce_finite_float(_cargo_evetypes.GetVolume(int(c_tid)))
+                        except Exception:
+                            u_vol = None
+                return u_vol if (u_vol is not None and u_vol >= 0.0) else None
 
             for ik, iv in invs.items():
                 has_payload, item_vals, listed_flags = _extract_inv_container_payload(iv)
@@ -5924,13 +6186,24 @@ def _get_state_snapshot(sm):
                         for it in item_vals:
                             if _item_flag_id(it) in (None, 5):
                                 explicit_cargo_items.append(it)
-                    elif flag_k is None:
-                        if listed_flags is not None and None not in listed_flags and 5 not in listed_flags:
+                    elif flag_k in _SPECIAL_BAY_FLAGS_SET:
+                        if listed_flags is not None and None not in listed_flags and flag_k not in listed_flags:
                             continue
-                        unified_cargo_seen = True
-                        for it in item_vals:
-                            if _item_flag_id(it) == 5:
-                                unified_cargo_items.append(it)
+                        ship_bay_explicit_items.setdefault(int(flag_k), []).extend(
+                            [it for it in item_vals if _item_flag_id(it) in (None, flag_k)]
+                        )
+                    elif flag_k is None:
+                        if listed_flags is None or None in listed_flags or 5 in listed_flags:
+                            unified_cargo_seen = True
+                            for it in item_vals:
+                                if _item_flag_id(it) == 5:
+                                    unified_cargo_items.append(it)
+                        for b_flag in _SPECIAL_BAY_FLAGS_SET:
+                            if listed_flags is not None and None not in listed_flags and b_flag not in listed_flags:
+                                continue
+                            b_matches = [it for it in item_vals if _item_flag_id(it) == b_flag]
+                            if b_matches or (listed_flags is not None and b_flag in listed_flags):
+                                ship_bay_unified_items.setdefault(b_flag, []).extend(b_matches)
                 elif (loc_k in st_locs or loc_k == 10004) and flag_k in (4, None):
                     if listed_flags is not None and None not in listed_flags and 4 not in listed_flags:
                         continue
@@ -6085,6 +6358,118 @@ def _get_state_snapshot(sm):
                         inventory_state["cargo_capacity_m3"] = round(cap_m3, 3)
                         inventory_state["cargo_used_m3"] = round(used_m3, 3)
                         inventory_state["cargo_free_m3"] = round(max(0.0, cap_m3 - used_m3), 3)
+
+                    def _collect_cached_bay_capacity(bay_flag_i, raw_bay_items, fb_attr_name, fb_attr_id):
+                        b_cap = None
+                        b_used = None
+                        for bkey in ((ship_int, bay_flag_i), (ship_int, None), ship_int):
+                            b_cont = invs.get(bkey)
+                            if b_cont is None:
+                                continue
+                            if bkey in payload_by_key:
+                                has_bp, b_lflags = payload_by_key[bkey]
+                            else:
+                                has_bp, _, b_lflags = _extract_inv_container_payload(b_cont)
+                            if not has_bp:
+                                continue
+                            if b_lflags is not None and (None not in b_lflags) and (bay_flag_i not in b_lflags):
+                                continue
+                            if (
+                                bay_flag_i != 5
+                                and b_lflags is None
+                                and not (isinstance(bkey, tuple) and len(bkey) > 1 and bkey[1] == bay_flag_i)
+                                and not any(_item_flag_id(it) == bay_flag_i for it in (raw_bay_items or ()))
+                            ):
+                                continue
+                            b_get_cap = _get_static_bound_method(b_cont, "GetCapacity")
+                            if callable(b_get_cap):
+                                sup_tb = _push_hygiene_flight_suppress()
+                                b_info = None
+                                try:
+                                    try:
+                                        b_info = b_get_cap(bay_flag_i)
+                                    except TypeError:
+                                        b_info = b_get_cap()
+                                    except Exception:
+                                        b_info = None
+                                except Exception:
+                                    b_info = None
+                                finally:
+                                    _pop_hygiene_flight_suppress(sup_tb)
+                                if b_info is not None:
+                                    cc = _coerce_finite_float(
+                                        b_info.get("capacity") if isinstance(b_info, dict) else getattr(b_info, "capacity", None)
+                                    )
+                                    cu = _coerce_finite_float(
+                                        b_info.get("used") if isinstance(b_info, dict) else getattr(b_info, "used", None)
+                                    )
+                                    if cc is not None and cu is not None and cc >= 0.0 and cu >= 0.0:
+                                        b_cap = cc
+                                        b_used = cu
+                                        break
+                        if (b_cap is None or b_used is None) and raw_bay_items is not None:
+                            if b_cap is None and fb_attr_name and fb_attr_id is not None:
+                                try:
+                                    g_svc_b = getattr(sm, "services", {}).get("godma")
+                                    g_mgr_b = getattr(g_svc_b, "stateManager", None) if g_svc_b is not None else None
+                                    g_items_b = getattr(g_mgr_b, "invItems", None) if g_mgr_b is not None else None
+                                    g_ship_b = g_items_b.get(ship_int) if isinstance(g_items_b, dict) else None
+                                    cdi_b = getattr(sm, "services", {}).get("clientDogmaIM")
+                                    d_loc_b = cdi_b.GetDogmaLocation() if (cdi_b is not None and hasattr(cdi_b, "GetDogmaLocation")) else None
+                                    sc_b = _read_godma_attr(g_ship_b, g_mgr_b, d_loc_b, ship_int, fb_attr_name, fb_attr_id)
+                                    if sc_b is not None and sc_b >= 0.0:
+                                        b_cap = sc_b
+                                except Exception:
+                                    pass
+                            if b_used is None and b_cap is not None:
+                                cu_sum = 0.0
+                                cu_ok = True
+                                for b_it in raw_bay_items:
+                                    uv = _resolve_cached_item_unit_vol(b_it)
+                                    if uv is None:
+                                        cu_ok = False
+                                        break
+                                    cu_sum += float(_item_qty(b_it)) * uv
+                                if cu_ok:
+                                    b_used = cu_sum
+                        return b_cap, b_used
+
+                    drone_seen = (87 in ship_bay_explicit_items) or (87 in ship_bay_unified_items)
+                    drone_raw = ship_bay_explicit_items.get(87) if (87 in ship_bay_explicit_items) else ship_bay_unified_items.get(87)
+                    drone_list = _dedup_inv_items(drone_raw or [])
+                    d_cap, d_used = (
+                        _collect_cached_bay_capacity(87, drone_raw, "droneCapacity", 283)
+                        if drone_seen
+                        else (None, None)
+                    )
+                    if drone_seen or (d_cap is not None and d_used is not None):
+                        inventory_state["drone_bay_item_count"] = len(drone_list)
+                        inventory_state["drone_bay_item_quantities"] = _aggregate_item_quantities(drone_list)
+                    if d_cap is not None and d_used is not None and d_cap >= 0.0 and d_used >= 0.0:
+                        inventory_state["drone_bay_capacity_m3"] = round(d_cap, 3)
+                        inventory_state["drone_bay_used_m3"] = round(d_used, 3)
+                        inventory_state["drone_bay_free_m3"] = round(max(0.0, d_cap - d_used), 3)
+
+                    special_bays_out = {}
+                    seen_sb_flags = sorted((set(ship_bay_explicit_items.keys()) | set(ship_bay_unified_items.keys())) - set([87]))
+                    for sb_flag in seen_sb_flags:
+                        sb_raw = ship_bay_explicit_items.get(sb_flag) if sb_flag in ship_bay_explicit_items else ship_bay_unified_items.get(sb_flag)
+                        sb_list = _dedup_inv_items(sb_raw or [])
+                        sb_attr = (
+                            ("shipMaintenanceBayCapacity", 908) if sb_flag == 90 else (("fleetHangarCapacity", 912) if sb_flag == 155 else (None, None))
+                        )
+                        sb_cap, sb_used = _collect_cached_bay_capacity(sb_flag, sb_raw, sb_attr[0], sb_attr[1])
+                        if sb_cap is not None and sb_used is not None and sb_cap >= 0.0 and sb_used >= 0.0:
+                            special_bays_out[str(sb_flag)] = {
+                                "flag_id": int(sb_flag),
+                                "capacity_m3": round(sb_cap, 3),
+                                "used_m3": round(sb_used, 3),
+                                "free_m3": round(max(0.0, sb_cap - sb_used), 3),
+                                "item_count": len(sb_list),
+                                "item_quantities": _aggregate_item_quantities(sb_list),
+                            }
+                    if special_bays_out:
+                        inventory_state["special_bays"] = special_bays_out
                 except Exception:
                     pass
 
@@ -6100,6 +6485,59 @@ def _get_state_snapshot(sm):
                 inventory_state["ship_hangar_total_quantity"] = sum(_item_qty(it) for it in ship_list)
                 inventory_state["hangar_containers_seen"] = sorted(hangar_containers)
                 inventory_state["hangar_item_quantities"] = _aggregate_item_quantities(non_ship_list)
+                h_ship_tids = []
+                h_ship_gids = []
+                for s_it in ship_list:
+                    stid_h = _coerce_optional_int(s_it.get("typeID") if isinstance(s_it, dict) else getattr(s_it, "typeID", None))
+                    if stid_h is not None and stid_h > 0:
+                        h_ship_tids.append(stid_h)
+                    sgid_h = _item_group_id(s_it)
+                    if sgid_h is not None and sgid_h > 0:
+                        h_ship_gids.append(sgid_h)
+                inventory_state["hangar_ship_type_ids"] = sorted(set(h_ship_tids))
+                inventory_state["hangar_ship_group_ids"] = sorted(set(h_ship_gids))
+                inventory_state["hangar_has_corvette"] = bool(237 in h_ship_gids)
+
+            # Bounded item metadata index for cached ship cargo/bays and station hangar items.
+            item_meta = {}
+            all_meta_items = list(cargo_list)
+            if hangar_seen:
+                all_meta_items.extend(hangar_list)
+            for b_fl in sorted(set(ship_bay_explicit_items.keys()) | set(ship_bay_unified_items.keys())):
+                all_meta_items.extend(_dedup_inv_items((ship_bay_explicit_items.get(b_fl) or ship_bay_unified_items.get(b_fl) or [])))
+            g_svc_im = getattr(sm, "services", {}).get("godma")
+            g_mgr_im = getattr(g_svc_im, "stateManager", None) if g_svc_im is not None else None
+            cdi_im = getattr(sm, "services", {}).get("clientDogmaIM")
+            d_loc_im = None
+            if cdi_im is not None and hasattr(cdi_im, "GetDogmaLocation"):
+                try:
+                    d_loc_im = cdi_im.GetDogmaLocation()
+                except Exception:
+                    d_loc_im = None
+            for m_it in all_meta_items[:120]:
+                miid = _item_id(m_it)
+                if miid is None or str(miid) in item_meta:
+                    continue
+                mtid = _coerce_optional_int(m_it.get("typeID") if isinstance(m_it, dict) else getattr(m_it, "typeID", None))
+                ment = {
+                    "type_id": mtid,
+                    "group_id": _item_group_id(m_it),
+                    "category_id": _item_category_id(m_it),
+                    "flag_id": _item_flag_id(m_it),
+                    "quantity": _item_qty(m_it),
+                }
+                muv = _resolve_cached_item_unit_vol(m_it)
+                if muv is not None:
+                    ment["unit_volume_m3"] = round(muv, 4)
+                mcsize = _read_godma_attr(None, g_mgr_im, d_loc_im, miid, "chargeSize", 128)
+                if mcsize is not None and mcsize >= 0.0:
+                    ment["charge_size"] = int(mcsize)
+                mreqs = _read_required_skills_for_source(None, g_mgr_im, d_loc_im, miid, type_id=mtid)
+                if mreqs:
+                    ment["required_skills"] = mreqs
+                item_meta[str(miid)] = ment
+            if item_meta:
+                inventory_state["item_metadata_by_id"] = item_meta
     except Exception:
         pass
 
@@ -6341,6 +6779,26 @@ def _get_state_snapshot(sm):
                     timers_state["weapons_timer_state"] = int(wpn_state_val)
                 except Exception:
                     timers_state["weapons_timer_state"] = _safe_str(wpn_state_val, 32)
+            crim_act = None
+            if hasattr(cw_svc, "IsCriminal"):
+                try:
+                    crim_act = bool(cw_svc.IsCriminal())
+                except Exception:
+                    crim_act = None
+            if crim_act is None and hasattr(cw_svc, "GetCriminalTimeRemaining"):
+                try:
+                    crem = cw_svc.GetCriminalTimeRemaining()
+                    if crem is not None and not isinstance(crem, bool):
+                        crim_act = float(crem) > 0.0
+                except Exception:
+                    crim_act = None
+            if crim_act is not None:
+                timers_state["criminal_timer_active"] = bool(crim_act)
+        if space_info.get("in_space"):
+            ego_lock = bool((space_info.get("ego") or {}).get("lance_caster_lock"))
+            sp_svc_t = (getattr(sm, "services", {}) or {}).get("space") if sm is not None else None
+            if ego_lock or (sp_svc_t is not None and bool(getattr(sp_svc_t, "lanceFiringLockActive", False))):
+                timers_state["lance_firing_lock_active"] = True
     except Exception:
         pass
 

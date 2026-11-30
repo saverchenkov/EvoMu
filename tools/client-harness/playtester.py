@@ -496,24 +496,45 @@ def _merge_ui_state_snapshots(
                         p_inv[ck] = f_inv[ck]
             elif p_inv.get("cargo_item_quantities") is None and f_inv.get("cargo_item_quantities") is not None:
                 p_inv["cargo_item_quantities"] = f_inv["cargo_item_quantities"]
-            if p_inv.get("hangar_item_quantities") is None and f_inv.get("hangar_item_quantities") is not None:
-                p_inv["hangar_item_quantities"] = f_inv["hangar_item_quantities"]
+            for extra_ik in (
+                "hangar_item_quantities",
+                "hangar_ship_type_ids",
+                "hangar_ship_group_ids",
+                "hangar_has_corvette",
+                "drone_bay_capacity_m3",
+                "drone_bay_used_m3",
+                "drone_bay_free_m3",
+                "drone_bay_item_count",
+                "drone_bay_item_quantities",
+                "special_bays",
+                "item_metadata_by_id",
+            ):
+                if p_inv.get(extra_ik) is None and f_inv.get(extra_ik) is not None:
+                    p_inv[extra_ik] = f_inv[extra_ik]
             merged[k] = p_inv
             continue
-        if k == "skills_state":
+        if k == "skills_state" and isinstance(v, dict) and isinstance(fallback.get("skills_state"), dict):
+            p_sk = dict(v)
+            f_sk = fallback["skills_state"]
             p_has_levels = (
-                isinstance(v, dict)
-                and isinstance(v.get("trained_skill_levels"), dict)
-                and bool(v.get("trained_skill_levels"))
+                isinstance(p_sk.get("trained_skill_levels"), dict)
+                and bool(p_sk.get("trained_skill_levels"))
             )
-            f_sk = fallback.get("skills_state")
             f_has_levels = (
-                isinstance(f_sk, dict)
-                and isinstance(f_sk.get("trained_skill_levels"), dict)
+                isinstance(f_sk.get("trained_skill_levels"), dict)
                 and bool(f_sk.get("trained_skill_levels"))
             )
             if f_has_levels and not p_has_levels:
                 continue
+            for extra_sk in ("injected_skill_types", "skill_required_skills"):
+                if not p_sk.get(extra_sk) and f_sk.get(extra_sk):
+                    p_sk[extra_sk] = f_sk[extra_sk]
+            if not p_sk.get("queue_items") and f_sk.get("queue_items"):
+                p_sk["queue_items"] = f_sk["queue_items"]
+                if not p_sk.get("queue_len") and f_sk.get("queue_len"):
+                    p_sk["queue_len"] = f_sk["queue_len"]
+            merged[k] = p_sk
+            continue
         merged[k] = v
     if "active_target_id" in primary and isinstance(merged.get("space"), dict):
         p_space = primary.get("space")
@@ -3851,7 +3872,8 @@ def build_reasoning_prompt(
     )
 
     prompt_flight_recorder = PlaytesterBugOracle.partition_flight_recorder_exceptions(
-        last_flight_recorder
+        last_flight_recorder,
+        ui_state=ui_snapshot,
     )
 
     role_summary_line = (
@@ -4194,7 +4216,7 @@ You are executing **Batch Step {batch_step_idx} of {max_steps}** of the delegate
 ```
 - **Flight-Recorder, `state_diff`, & `scatters_observed`:**
 ```json
-{json.dumps(PlaytesterBugOracle.partition_flight_recorder_exceptions(last_flight_recorder), separators=_sep, indent=_ind)}
+{json.dumps(PlaytesterBugOracle.partition_flight_recorder_exceptions(last_flight_recorder, ui_state=ui_snapshot), separators=_sep, indent=_ind)}
 ```
 
 ### Step {step_num} Live Perception
@@ -6699,33 +6721,14 @@ class PlaytesterBugOracle:
     )
 
     BENIGN_USER_ERROR_MARKERS = (
-        "skillprerequisitenotmet",
-        "queuecannotplaceskillbeforerequirements",
         "cantdeployblocked",
         "corporationtooyoungtoanchor",
         "couriernotatdestinationstation",
         "industryslotsfull",
-        "inventorynotaccessible",
-        "targetnotfound",
-        "targetingfailed",
         "agentnotcolocated",
-        "notenoughdronebayspace",
-        "nodronemanagementabilitiesleft",
         "insufficientfuel",
-        "cannot fire doomsday at own ship",
-        "incompatibleammo",
-        "cantfittomany",
         "shipoutofboardingrange",
-        "lancefiringlockactive",
-        "notenoughspecialbayspace",
-        "dockingrequestdenied",
-        "skillalreadyknown",
-        "alreadyhaveshipinstation",
         "itemcannotbecontracted",
-        "cannotplaceactiveshipinanotherhangar",
-        "fittingvalidationfailed",
-        "fittinghasskillprerequisites",
-        "cannotrefitwithweaponstimer",
         "tooclosetostructureorstation",
         "deploymenttooclosetogate",
         "deploymenttooclosetostation",
@@ -6740,8 +6743,6 @@ class PlaytesterBugOracle:
         "commands: [",
         "unknownslashcommand",
         "invalidslashargument",
-        "invalidtarget",
-        "warpdestinationgone",
         "windowblockedfromopening",
     )
 
@@ -7060,11 +7061,35 @@ class PlaytesterBugOracle:
     _STATE_CHECKED_USER_ERROR_ALIASES: Dict[str, str] = {
         "notenoughcargospace": "NotEnoughCargoSpace",
         "notenoughcargospacefor1unit": "NotEnoughCargoSpace",
+        "notenoughdronebayspace": "NotEnoughDroneBaySpace",
+        "notenoughspecialbayspace": "NotEnoughSpecialBaySpace",
+        "nodronemanagementabilitiesleft": "NoDroneManagementAbilitiesLeft",
         "noammoloaded": "NoAmmoLoaded",
         "nocharges": "NoAmmoLoaded",
+        "incompatibleammo": "IncompatibleAmmo",
         "targettoofar": "TargetTooFar",
         "targetoutofrange": "TargetTooFar",
         "targetnotlocked": "TargetNotLocked",
+        "targetnotfound": "TargetNotFound",
+        "targetingfailed": "TargetingFailed",
+        "unabletotarget": "TargetingFailed",
+        "targetingsystemsbeingjammed": "TargetingFailed",
+        "targetingaptitudealreadyfullyutilized": "TargetingFailed",
+        "targetingsystemsalreadyfullyutilized": "TargetingFailed",
+        "canttargetwhilecloaked": "TargetingFailed",
+        "deniedtargetaftercloak": "TargetingFailed",
+        "deniedtargetingtargetcloaked": "TargetingFailed",
+        "targetcantvalidate": "TargetingFailed",
+        "invalidtarget": "InvalidTarget",
+        "invalidtargetformodule": "InvalidTarget",
+        "invalidtargetgroup": "InvalidTarget",
+        "deniedtargetself": "InvalidTarget",
+        "warpdestinationgone": "WarpDestinationGone",
+        "invalidwarpdestination": "WarpDestinationGone",
+        "cannot fire doomsday at own ship": "CannotFireDoomsdayAtOwnShip",
+        "cannotfiredomsdayatownship": "CannotFireDoomsdayAtOwnShip",
+        "self_doomsday": "CannotFireDoomsdayAtOwnShip",
+        "lancefiringlockactive": "LanceFiringLockActive",
         "notenoughcapacitor": "NotEnoughCapacitor",
         "notenoughenergy": "NotEnoughCapacitor",
         "jumpnotenoughcap": "NotEnoughCapacitor",
@@ -7097,6 +7122,7 @@ class PlaytesterBugOracle:
         "weaponstimeractive": "WeaponsTimerActive",
         "cantdockafteraggression": "WeaponsTimerActive",
         "cantjumpafteraggression": "WeaponsTimerActive",
+        "cannotrefitwithweaponstimer": "CannotRefitWithWeaponsTimer",
         "cantdockwhilemoduleactive": "CantDockWhileModuleActive",
         "cantmovewhilemoduleactive": "CantMoveWhileModuleActive",
         "warpscrambled": "WarpScrambled",
@@ -7105,15 +7131,40 @@ class PlaytesterBugOracle:
         "notcloseenoughtojump": "NotCloseEnoughToJump",
         "outsidedockingperimeter": "OutsideDockingPerimeter",
         "dockingapproach": "OutsideDockingPerimeter",
+        "inventorynotaccessible": "InventoryNotAccessible",
+        "accessdenied": "InventoryNotAccessible",
+        "dockingrequestdenied": "DockingRequestDenied",
+        "alreadyhaveshipinstation": "AlreadyHaveShipInStation",
+        "cannotplaceactiveshipinanotherhangar": "CannotPlaceActiveShipInAnotherHangar",
+        "cantfittomany": "CantFitToMany",
+        "cantfittoomany": "CantFitToMany",
+        "maxgroupfitted": "CantFitToMany",
+        "maxgroupfittedexceeded": "CantFitToMany",
+        "fittingvalidationfailed": "FittingValidationFailed",
+        "fittinghasskillprerequisites": "FittingHasSkillPrerequisites",
+        "skillprerequisitenotmet": "SkillPrerequisiteNotMet",
+        "queuecannotplaceskillbeforerequirements": "QueueCannotPlaceSkillBeforeRequirements",
+        "skillalreadyknown": "SkillAlreadyKnown",
+        "skillalreadyinjected": "SkillAlreadyKnown",
     }
     _MIN_WARP_DISTANCE_M = 150000.0
     _MAX_PERIMETER_DISTANCE_M = 2500.0
     _TRANSIENT_STATE_CHECKED_KEYS = frozenset(
         {
             "NotEnoughCargoSpace",
+            "NotEnoughDroneBaySpace",
+            "NotEnoughSpecialBaySpace",
+            "NoDroneManagementAbilitiesLeft",
             "NoAmmoLoaded",
+            "IncompatibleAmmo",
             "TargetTooFar",
             "TargetNotLocked",
+            "TargetNotFound",
+            "TargetingFailed",
+            "InvalidTarget",
+            "WarpDestinationGone",
+            "CannotFireDoomsdayAtOwnShip",
+            "LanceFiringLockActive",
             "NotEnoughCapacitor",
             "WarpTooShort",
             "WarpDistanceTooClose",
@@ -7131,12 +7182,23 @@ class PlaytesterBugOracle:
             "CannotLoadNotEnoughCharges",
             "FleetCannotDoInStation",
             "WeaponsTimerActive",
+            "CannotRefitWithWeaponsTimer",
             "CantDockWhileModuleActive",
             "CantMoveWhileModuleActive",
             "WarpScrambled",
             "SessionChangeTimerActive",
             "NotCloseEnoughToJump",
             "OutsideDockingPerimeter",
+            "InventoryNotAccessible",
+            "DockingRequestDenied",
+            "AlreadyHaveShipInStation",
+            "CannotPlaceActiveShipInAnotherHangar",
+            "CantFitToMany",
+            "FittingValidationFailed",
+            "FittingHasSkillPrerequisites",
+            "SkillPrerequisiteNotMet",
+            "QueueCannotPlaceSkillBeforeRequirements",
+            "SkillAlreadyKnown",
         }
     )
     _RE_BARE_USER_ERROR_KEY = re.compile(r"\bUserError\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\b")
@@ -7184,13 +7246,21 @@ class PlaytesterBugOracle:
             if key_low.startswith("custominfo:"):
                 sub = key_low.split(":", 1)[1].strip()
                 m_ident = cls._RE_CUSTOM_INFO_LEADING_IDENT.match(sub)
-                candidates.append(m_ident.group(1) if m_ident else sub)
+                if m_ident:
+                    candidates.append(m_ident.group(1))
+                if sub not in candidates:
+                    candidates.append(sub)
+                if "cannot fire doomsday at own ship" in sub and "cannot fire doomsday at own ship" not in candidates:
+                    candidates.append("cannot fire doomsday at own ship")
             else:
                 candidates.append(key_low)
         else:
             m_bare = cls._RE_BARE_USER_ERROR_KEY.search(raw_err or "")
             if m_bare:
                 candidates.append(m_bare.group(1).lower())
+        raw_low = str(raw_err or "").lower()
+        if "cannot fire doomsday at own ship" in raw_low and "cannot fire doomsday at own ship" not in candidates:
+            candidates.append("cannot fire doomsday at own ship")
         for cand in candidates:
             canon = cls._STATE_CHECKED_USER_ERROR_ALIASES.get(cand)
             if canon:
@@ -7320,15 +7390,38 @@ class PlaytesterBugOracle:
         module_id: Optional[int] = cls._coerce_positive_int(ctx_err.get("module_id") if ctx_err else None)
         target_id: Optional[int] = cls._coerce_positive_int(
             (
-                (ctx_err.get("warp_target_id") if canonical_key in ("WarpTooShort", "WarpDistanceTooClose") else None)
+                (ctx_err.get("warp_target_id") if canonical_key in ("WarpTooShort", "WarpDistanceTooClose", "WarpDestinationGone") else None)
                 or ctx_err.get("target_id")
             )
             if ctx_err
             else None
         )
+        item_id: Optional[int] = cls._coerce_positive_int(ctx_err.get("item_id") if ctx_err else None)
+        item_ids: List[int] = []
+        charge_type_id: Optional[int] = cls._coerce_positive_int(ctx_err.get("charge_type_id") if ctx_err else None)
+        skill_type_id: Optional[int] = cls._coerce_positive_int(ctx_err.get("skill_type_id") if ctx_err else None)
+        bay_flag: Optional[int] = cls._coerce_positive_int(
+            (ctx_err.get("flag") or ctx_err.get("flag_id")) if ctx_err else None
+        )
+        launch_count: Optional[int] = None
         warp_min_range_m = 0.0
         target_name = ""
         module_hint = ""
+
+        def _collect_id_list(seq_obj: Any) -> List[int]:
+            out_ids: List[int] = []
+            if isinstance(seq_obj, (list, tuple, set)):
+                for el in seq_obj:
+                    if isinstance(el, (list, tuple)) and el:
+                        el = el[0]
+                    iv = cls._coerce_positive_int(el)
+                    if iv is not None and iv not in out_ids:
+                        out_ids.append(iv)
+            else:
+                iv = cls._coerce_positive_int(seq_obj)
+                if iv is not None:
+                    out_ids.append(iv)
+            return out_ids
 
         if args_tuple:
             if meth_low in ("cmdwarptostuff", "cmdwarptostuffautopilot"):
@@ -7346,12 +7439,67 @@ class PlaytesterBugOracle:
                         warp_min_range_m = mr
             if meth_low in ("dock", "cmddock", "cmdstargatejump", "cmdjumpthroughbridge", "cmdjumpbridge", "cmdfleettagtarget", "cmdfollowball", "cmdorbit", "cmdalignto"):
                 target_id = target_id or cls._coerce_positive_int(args_tuple[0])
+            elif meth_low in ("addtarget", "locktarget"):
+                target_id = target_id or cls._coerce_positive_int(args_tuple[0])
+            elif meth_low in ("getinventoryfromid", "opencargo"):
+                cand_cid = cls._coerce_positive_int(args_tuple[0])
+                target_id = target_id or cand_cid
+                item_id = item_id or cand_cid
+            elif meth_low == "getinventory" and len(args_tuple) >= 1:
+                bay_flag = bay_flag or cls._coerce_positive_int(args_tuple[0])
+            elif meth_low in ("add", "multiadd", "mergeitemsintocontainers"):
+                if meth_low == "multiadd":
+                    mids = _collect_id_list(args_tuple[0])
+                    if mids:
+                        item_ids.extend(mids)
+                        item_id = item_id or mids[0]
+                    for idx_f in (2, 3, 1):
+                        if len(args_tuple) > idx_f:
+                            bf = cls._coerce_positive_int(args_tuple[idx_f])
+                            if bf is not None and bf >= 4:
+                                bay_flag = bay_flag or bf
+                                break
+                else:
+                    cand_iid = cls._coerce_positive_int(args_tuple[0])
+                    item_id = item_id or cand_iid
+                    if cand_iid is not None and cand_iid not in item_ids:
+                        item_ids.append(cand_iid)
+                    if len(args_tuple) >= 3:
+                        bay_flag = bay_flag or cls._coerce_positive_int(args_tuple[2])
+                    elif len(args_tuple) >= 2:
+                        bf = cls._coerce_positive_int(args_tuple[1])
+                        if bf is not None and bf >= 4:
+                            bay_flag = bay_flag or bf
+            elif meth_low in ("tryfit", "fit", "fitdrone"):
+                fids = _collect_id_list(args_tuple[0])
+                if fids:
+                    item_ids.extend(fids)
+                    item_id = item_id or fids[0]
+            elif meth_low == "launchdrones":
+                dids = _collect_id_list(args_tuple[0])
+                if dids:
+                    item_ids.extend(dids)
+                    item_id = item_id or dids[0]
+                    launch_count = len(dids)
+            elif meth_low == "injectskillintobrain":
+                sids = _collect_id_list(args_tuple[0])
+                if sids:
+                    item_ids.extend(sids)
+                    item_id = item_id or sids[0]
+            elif meth_low in ("addtoendofskillqueue", "starttraining", "train"):
+                skill_type_id = skill_type_id or cls._coerce_positive_int(args_tuple[0])
+            elif meth_low == "saveskillqueue" and isinstance(args_tuple[0], (list, tuple)) and args_tuple[0]:
+                first_q = args_tuple[0][0]
+                if isinstance(first_q, (list, tuple)) and first_q:
+                    skill_type_id = skill_type_id or cls._coerce_positive_int(first_q[0])
             elif svc_low in ("dogmaim", "moniker", "bound_object", "superweaponmgr") or svc_low.startswith("n="):
                 if meth_low in ("setmoduleonline", "onlinemodule", "takemoduleoffline", "loadammo"):
                     raw_mod_arg = args_tuple[1] if len(args_tuple) >= 2 else args_tuple[0]
                     if isinstance(raw_mod_arg, (list, tuple)) and len(raw_mod_arg) == 1:
                         raw_mod_arg = raw_mod_arg[0]
                     module_id = module_id or cls._coerce_positive_int(raw_mod_arg)
+                    if meth_low == "loadammo" and len(args_tuple) >= 3:
+                        charge_type_id = charge_type_id or cls._coerce_positive_int(args_tuple[2])
                 elif meth_low in (
                     "overload",
                     "stopoverload",
@@ -7364,6 +7512,8 @@ class PlaytesterBugOracle:
                     "activateslashmodule",
                 ):
                     module_id = module_id or cls._coerce_positive_int(args_tuple[0])
+                    if meth_low == "loadchargestomodule" and len(args_tuple) >= 2:
+                        charge_type_id = charge_type_id or cls._coerce_positive_int(args_tuple[1])
                 elif meth_low in ("addtarget", "locktarget"):
                     target_id = target_id or cls._coerce_positive_int(args_tuple[0])
                 elif meth_low == "activate":
@@ -7373,11 +7523,19 @@ class PlaytesterBugOracle:
 
         act = action if isinstance(action, dict) else {}
         act_type = str(act.get("type") or "").strip().lower() if act else ""
-        if canonical_key in ("WarpTooShort", "WarpDistanceTooClose") and isinstance(flight_recorder, dict) and target_id is None:
+        if canonical_key in ("WarpTooShort", "WarpDistanceTooClose", "WarpDestinationGone") and isinstance(flight_recorder, dict) and target_id is None:
             target_id = cls._coerce_positive_int(flight_recorder.get("warp_target_id"))
         if act:
+            if item_id is None:
+                item_id = cls._coerce_positive_int(act.get("item_id"))
+            if bay_flag is None:
+                bay_flag = cls._coerce_positive_int(act.get("flag_id") or act.get("flag"))
+            if skill_type_id is None:
+                skill_type_id = cls._coerce_positive_int(act.get("skill_type_id"))
+            if charge_type_id is None:
+                charge_type_id = cls._coerce_positive_int(act.get("charge_type_id"))
             if target_id is None:
-                if canonical_key in ("WarpTooShort", "WarpDistanceTooClose"):
+                if canonical_key in ("WarpTooShort", "WarpDistanceTooClose", "WarpDestinationGone"):
                     target_id = cls._coerce_positive_int(act.get("warp_target_id") or act.get("item_id"))
                 elif act_type in (
                     "warp_to",
@@ -7392,9 +7550,11 @@ class PlaytesterBugOracle:
                     "jump_gate",
                     "stargate_jump",
                 ):
-                    target_id = cls._coerce_positive_int(act.get("item_id"))
+                    target_id = cls._coerce_positive_int(act.get("item_id") or act.get("target_id"))
+                elif act.get("target_id") is not None:
+                    target_id = cls._coerce_positive_int(act.get("target_id"))
             act_target = str(act.get("target") or "").strip()
-            if canonical_key in ("WarpTooShort", "WarpDistanceTooClose") and act_type in ("warp_to", "space_command", "click_widget", ""):
+            if canonical_key in ("WarpTooShort", "WarpDistanceTooClose", "WarpDestinationGone") and act_type in ("warp_to", "space_command", "click_widget", ""):
                 act_dist = cls._coerce_finite_float(act.get("distance"))
                 if act_dist is not None and act_dist >= 0.0 and warp_min_range_m == 0.0:
                     warp_min_range_m = act_dist
@@ -7407,12 +7567,14 @@ class PlaytesterBugOracle:
                     and cleaned_warp_tgt.lower() not in ("warp_to", "align_to", "approach", "orbit")
                 ):
                     target_name = cleaned_warp_tgt
-            if canonical_key in ("NotCloseEnoughToJump", "OutsideDockingPerimeter") and act_type in (
+            if canonical_key in ("NotCloseEnoughToJump", "OutsideDockingPerimeter", "DockingRequestDenied", "TargetNotFound", "TargetingFailed", "InvalidTarget") and act_type in (
                 "dock",
                 "jump_gate",
                 "stargate_jump",
                 "space_command",
                 "approach",
+                "lock_target",
+                "add_target",
                 "",
             ):
                 if act_target:
@@ -7421,14 +7583,18 @@ class PlaytesterBugOracle:
                         target_id = tgt_int
                     elif not target_name:
                         cleaned_nav_tgt = re.sub(
-                            r"^(?:dock|jump_gate|stargate_jump|approach)\s+", "", act_target, flags=re.IGNORECASE
+                            r"^(?:dock|jump_gate|stargate_jump|approach|lock_target|add_target)\s+", "", act_target, flags=re.IGNORECASE
                         ).strip()
-                        if cleaned_nav_tgt and cleaned_nav_tgt.lower() not in ("dock", "jump_gate", "stargate_jump", "approach"):
+                        if cleaned_nav_tgt and cleaned_nav_tgt.lower() not in ("dock", "jump_gate", "stargate_jump", "approach", "lock_target", "add_target"):
                             target_name = cleaned_nav_tgt
             if canonical_key in (
                 "NoAmmoLoaded",
+                "IncompatibleAmmo",
                 "NotEnoughCapacitor",
                 "TargetTooFar",
+                "InvalidTarget",
+                "CannotFireDoomsdayAtOwnShip",
+                "LanceFiringLockActive",
                 "NotEnoughCpu",
                 "NotEnoughPower",
                 "NotEnoughCapacitorToOnline",
@@ -7518,11 +7684,18 @@ class PlaytesterBugOracle:
             "service": service,
             "method": method,
             "raw_ue_key": raw_ue_key,
+            "raw_trace_low": stripped_trace_low,
             "args_tuple": args_tuple,
             "module_id": module_id,
             "module_hint": module_hint,
             "target_id": target_id,
             "target_name": target_name,
+            "item_id": item_id,
+            "item_ids": item_ids,
+            "charge_type_id": charge_type_id,
+            "skill_type_id": skill_type_id,
+            "bay_flag": bay_flag,
+            "launch_count": launch_count,
             "warp_min_range_m": warp_min_range_m,
             "is_overload_rpc": is_overload_rpc,
             "is_module_context": is_module_context,
@@ -7644,21 +7817,19 @@ class PlaytesterBugOracle:
         return mods, False
 
     @classmethod
-    def _verify_not_enough_cargo_space(
+    def _verify_bay_capacity_shortfall(
         cls,
         raw_err: str,
-        ui_state: Optional[Dict[str, Any]],
         ctx: Dict[str, Any],
+        inv_state: Dict[str, Any],
+        *,
+        key: str,
+        precondition: str,
+        free_key: str,
+        free_m3: Optional[float],
+        bay_flag: Optional[int] = None,
     ) -> Tuple[bool, Optional[Dict[str, Any]]]:
-        """Exempt `NotEnoughCargoSpace` ONLY when `inventory_state` confirms insufficient free m3."""
-        if not isinstance(ui_state, dict):
-            return False, None
-        inv_state = ui_state.get("inventory_state") if isinstance(ui_state.get("inventory_state"), dict) else ui_state
-        free_m3 = cls._coerce_finite_float(inv_state.get("cargo_free_m3"))
-        cap_m3 = cls._coerce_finite_float(inv_state.get("cargo_capacity_m3"))
-        used_m3 = cls._coerce_finite_float(inv_state.get("cargo_used_m3"))
-        if free_m3 is None and cap_m3 is not None and used_m3 is not None and cap_m3 >= 0.0 and used_m3 >= 0.0:
-            free_m3 = max(0.0, cap_m3 - used_m3)
+        """Shared fail-closed capacity shortfall check for cargo, drone bay, and special bays."""
         if free_m3 is None or free_m3 < 0.0:
             return False, None
 
@@ -7673,6 +7844,14 @@ class PlaytesterBugOracle:
             act_v = cls._coerce_finite_float((ctx["action"] or {}).get("volume_m3"))
             if act_v is not None and act_v > 0.0:
                 req_vol = act_v
+        if req_vol is None and ctx.get("item_id") is not None:
+            imeta = inv_state.get("item_metadata_by_id") if isinstance(inv_state.get("item_metadata_by_id"), dict) else {}
+            mrec = imeta.get(str(ctx["item_id"])) if isinstance(imeta.get(str(ctx["item_id"])), dict) else None
+            if mrec is not None:
+                uvol = cls._coerce_finite_float(mrec.get("unit_volume_m3"))
+                mqty = cls._coerce_positive_int(mrec.get("quantity")) or 1
+                if uvol is not None and uvol > 0.0:
+                    req_vol = uvol * float(mqty)
 
         rep_avail = None
         for ak in ("available", "free", "volumeavailable"):
@@ -7690,15 +7869,44 @@ class PlaytesterBugOracle:
         elif free_m3 > 0.1:
             return False, None
 
-        return True, {
-            "key": "NotEnoughCargoSpace",
+        detail: Dict[str, Any] = {
+            "key": key,
             "mechanism": "precondition_verified",
-            "precondition": "insufficient_cargo_free_volume",
+            "precondition": precondition,
             "verified": True,
-            "cargo_free_m3": round(free_m3, 3),
+            free_key: round(free_m3, 3),
             "required_volume_m3": round(req_vol, 3) if req_vol is not None else None,
             "detail": raw_err[:240],
         }
+        if bay_flag is not None:
+            detail["bay_flag"] = int(bay_flag)
+        return True, detail
+
+    @classmethod
+    def _verify_not_enough_cargo_space(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `NotEnoughCargoSpace` ONLY when `inventory_state` confirms insufficient free m3."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        inv_state = ui_state.get("inventory_state") if isinstance(ui_state.get("inventory_state"), dict) else ui_state
+        free_m3 = cls._coerce_finite_float(inv_state.get("cargo_free_m3"))
+        cap_m3 = cls._coerce_finite_float(inv_state.get("cargo_capacity_m3"))
+        used_m3 = cls._coerce_finite_float(inv_state.get("cargo_used_m3"))
+        if free_m3 is None and cap_m3 is not None and used_m3 is not None and cap_m3 >= 0.0 and used_m3 >= 0.0:
+            free_m3 = max(0.0, cap_m3 - used_m3)
+        return cls._verify_bay_capacity_shortfall(
+            raw_err,
+            ctx,
+            inv_state,
+            key="NotEnoughCargoSpace",
+            precondition="insufficient_cargo_free_volume",
+            free_key="cargo_free_m3",
+            free_m3=free_m3,
+        )
 
     @classmethod
     def _verify_no_ammo_loaded(
@@ -8856,8 +9064,10 @@ class PlaytesterBugOracle:
         raw_err: str,
         ui_state: Optional[Dict[str, Any]],
         ctx: Dict[str, Any],
+        *,
+        key: str = "WeaponsTimerActive",
     ) -> Tuple[bool, Optional[Dict[str, Any]]]:
-        """Exempt `WeaponsTimerActive` / `CantDockAfterAggression` ONLY in space with active crimewatch weapons timer."""
+        """Exempt `WeaponsTimerActive` / `CannotRefitWithWeaponsTimer` ONLY in space with active crimewatch weapons timer."""
         if not isinstance(ui_state, dict):
             return False, None
         sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
@@ -8881,7 +9091,7 @@ class PlaytesterBugOracle:
             return False, None
 
         return True, {
-            "key": "WeaponsTimerActive",
+            "key": key,
             "mechanism": "precondition_verified",
             "precondition": "crimewatch_weapons_timer_active",
             "verified": True,
@@ -9233,6 +9443,1196 @@ class PlaytesterBugOracle:
         )
 
     @classmethod
+    def _resolve_space_target_ball(
+        cls,
+        ui_state: Dict[str, Any],
+        ctx: Dict[str, Any],
+        *,
+        extra_id_keys: Tuple[str, ...] = (),
+        fallback_active_target: bool = False,
+    ) -> Tuple[Optional[int], str, Optional[Dict[str, Any]], bool, bool, bool, bool]:
+        """Resolve `(target_id, target_name, matched_ball, in_nearby, in_overview, in_locked, has_nearby_list)`."""
+        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
+        dvals = ctx["dict_vals"]
+        target_id = ctx.get("target_id")
+        if target_id is None:
+            for idk in extra_id_keys + ("targetid", "itemid", "shipid"):
+                target_id = cls._coerce_positive_int(dvals.get(idk))
+                if target_id is not None:
+                    break
+        if target_id is None and fallback_active_target:
+            target_id = cls._coerce_positive_int(space.get("active_target_id"))
+
+        target_name = str(dvals.get("targetname") or dvals.get("destination") or ctx.get("target_name") or "").strip()
+        raw_nearby = space.get("nearby_balls")
+        has_nearby_list = isinstance(raw_nearby, list)
+        nearby_list = [b for b in raw_nearby if isinstance(b, dict)] if has_nearby_list else []
+        raw_ov = space.get("overview_entries")
+        ov_list = [b for b in raw_ov if isinstance(b, dict)] if isinstance(raw_ov, list) else []
+
+        matched_ball: Optional[Dict[str, Any]] = None
+        in_nearby = False
+        in_overview = False
+
+        if target_id is not None:
+            for b in nearby_list:
+                if cls._coerce_positive_int(b.get("item_id")) == target_id:
+                    matched_ball = b
+                    in_nearby = True
+                    break
+            for b in ov_list:
+                if cls._coerce_positive_int(b.get("item_id")) == target_id:
+                    in_overview = True
+                    if matched_ball is None:
+                        matched_ball = b
+                    break
+        elif target_name:
+            name_low = target_name.lower()
+            nb_matches = [b for b in nearby_list if str(b.get("name") or "").strip().lower() == name_low]
+            ov_matches = [b for b in ov_list if str(b.get("name") or "").strip().lower() == name_low]
+            in_nearby = bool(nb_matches)
+            in_overview = bool(ov_matches)
+            if len(nb_matches) == 1:
+                matched_ball = nb_matches[0]
+            elif len(ov_matches) == 1:
+                matched_ball = ov_matches[0]
+            if matched_ball is not None and target_id is None:
+                target_id = cls._coerce_positive_int(matched_ball.get("item_id"))
+
+        locked_raw = ui_state.get("locked_targets") if isinstance(ui_state.get("locked_targets"), list) else []
+        locked_ids = {cls._coerce_positive_int(x) for x in locked_raw}
+        locked_ids.discard(None)
+        in_locked = target_id is not None and target_id in locked_ids
+        return target_id, target_name, matched_ball, in_nearby, in_overview, in_locked, has_nearby_list
+
+    @classmethod
+    def _extract_required_skills_mapping(
+        cls,
+        raw_err: str,
+        ui_state: Dict[str, Any],
+        ctx: Dict[str, Any],
+        *,
+        matched_mod: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, int]:
+        """Collect explicit `{str(skill_type_id): required_level}` from error, item metadata, or skills metadata."""
+        reqs: Dict[str, int] = {}
+        dvals = ctx["dict_vals"]
+
+        def _absorb_req_dict(src: Any) -> None:
+            if not isinstance(src, dict):
+                return
+            for sk, lv in src.items():
+                sid_i = cls._coerce_positive_int(sk)
+                lv_i = cls._coerce_positive_int(lv)
+                if sid_i is not None and lv_i is not None:
+                    reqs[str(sid_i)] = max(reqs.get(str(sid_i), 0), lv_i)
+
+        for dk in ("required_skills", "requiredskills", "skills", "missing_skills", "prereqs"):
+            _absorb_req_dict(dvals.get(dk))
+
+        req_sid = cls._coerce_positive_int(
+            dvals.get("requiredskill") or dvals.get("prereq") or dvals.get("skill")
+        )
+        req_lv = cls._coerce_positive_int(dvals.get("requiredlevel") or dvals.get("level"))
+        if req_sid is not None and req_lv is not None:
+            reqs[str(req_sid)] = max(reqs.get(str(req_sid), 0), req_lv)
+
+        m_mff = cls._MODULE_FIT_MISSING_SKILL_RE.search(raw_err or "")
+        if m_mff:
+            reqs[str(int(m_mff.group(1)))] = max(reqs.get(str(int(m_mff.group(1))), 0), int(m_mff.group(2)))
+        for m_sk in re.finditer(r"(?:required\s+skill|prerequisite\s+skill|skill)\s+(\d+)\s+(?:at\s+)?level\s+(\d+)", raw_err or "", flags=re.IGNORECASE):
+            sid_m = int(m_sk.group(1))
+            lv_m = int(m_sk.group(2))
+            if sid_m > 0 and lv_m > 0:
+                reqs[str(sid_m)] = max(reqs.get(str(sid_m), 0), lv_m)
+
+        inv_state = ui_state.get("inventory_state") if isinstance(ui_state.get("inventory_state"), dict) else {}
+        imeta = inv_state.get("item_metadata_by_id") if isinstance(inv_state.get("item_metadata_by_id"), dict) else {}
+        cand_iids: List[int] = list(ctx.get("item_ids") or ())
+        if ctx.get("item_id") is not None and ctx["item_id"] not in cand_iids:
+            cand_iids.insert(0, ctx["item_id"])
+        for iid in cand_iids:
+            mrec = imeta.get(str(iid))
+            if isinstance(mrec, dict):
+                _absorb_req_dict(mrec.get("required_skills"))
+
+        if matched_mod is not None:
+            _absorb_req_dict(matched_mod.get("required_skills"))
+
+        skills_state = ui_state.get("skills_state") if isinstance(ui_state.get("skills_state"), dict) else {}
+        cand_tids: List[int] = []
+        if ctx.get("skill_type_id") is not None:
+            cand_tids.append(ctx["skill_type_id"])
+        for dk in ("skilltypeid", "typeid", "moduletypeid"):
+            tv = cls._coerce_positive_int(dvals.get(dk))
+            if tv is not None and tv not in cand_tids:
+                cand_tids.append(tv)
+        for iid in cand_iids:
+            mrec = imeta.get(str(iid))
+            if isinstance(mrec, dict):
+                mtid = cls._coerce_positive_int(mrec.get("type_id"))
+                if mtid is not None and mtid not in cand_tids:
+                    cand_tids.append(mtid)
+        for map_src in (skills_state.get("skill_required_skills"), skills_state.get("item_required_skills"), ui_state.get("item_required_skills")):
+            if isinstance(map_src, dict):
+                for tid in cand_tids:
+                    _absorb_req_dict(map_src.get(str(tid)))
+
+        _absorb_req_dict(ui_state.get("fitting_item_required_skills"))
+        _absorb_req_dict((ctx.get("action") or {}).get("required_skills"))
+        return reqs
+
+    @classmethod
+    def _verify_skill_prerequisites_against_live_skills(
+        cls,
+        req_skills: Dict[str, int],
+        ui_state: Optional[Dict[str, Any]],
+    ) -> Tuple[List[Dict[str, int]], Optional[Dict[str, int]]]:
+        """Return `(missing_list, trained_levels)` iff `skills_state.trained_skill_levels` is populated."""
+        if not isinstance(ui_state, dict) or not req_skills:
+            return [], None
+        trained = cls._extract_trained_skill_levels(ui_state)
+        if trained is None:
+            skills_state = ui_state.get("skills_state") if isinstance(ui_state.get("skills_state"), dict) else {}
+            if (
+                isinstance(skills_state.get("trained_skill_levels"), dict)
+                and len(skills_state["trained_skill_levels"]) == 0
+                and skills_state.get("total_trained_skills") is not None
+                and not isinstance(skills_state.get("total_trained_skills"), bool)
+            ):
+                trained = {}
+            else:
+                return [], None
+        missing: List[Dict[str, int]] = []
+        for sk_str, req_lvl in req_skills.items():
+            cur_lvl = trained.get(sk_str, 0)
+            if cur_lvl < req_lvl:
+                missing.append({"skill_id": int(sk_str), "required_level": req_lvl, "trained_level": cur_lvl})
+        return missing, trained
+
+    @classmethod
+    def _verify_inventory_not_accessible(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `InventoryNotAccessible` (or inventory-RPC `AccessDenied`) ONLY when target container is not own accessible location/within 2,500m."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        char_id = cls._coerce_positive_int(sess.get("charid"))
+        ship_id = cls._coerce_positive_int(sess.get("shipid"))
+        station_id = cls._coerce_positive_int(sess.get("stationid"))
+        structure_id = cls._coerce_positive_int(sess.get("structureid"))
+        if not (char_id or ship_id or station_id or structure_id):
+            return False, None
+
+        meth_low = str(ctx.get("method") or "").strip().lower()
+        svc_low = str(ctx.get("service") or "").strip().lower()
+        trace_low = str(ctx.get("raw_trace_low") or "")
+        if ctx.get("raw_ue_key") == "accessdenied":
+            is_inv_op = bool(
+                svc_low == "invbroker"
+                or meth_low in ("getinventoryfromid", "getinventory", "opencargo", "list", "add", "multiadd")
+                or any(tok in trace_low for tok in ("getinventory", "invwindow", "invcache", "opencargo"))
+            )
+            if not is_inv_op:
+                return False, None
+
+        dvals = ctx["dict_vals"]
+        req_id = None
+        for cid in (
+            ctx.get("item_id"),
+            ctx.get("target_id"),
+            dvals.get("itemid"),
+            dvals.get("containerid"),
+            dvals.get("inventoryid"),
+            dvals.get("locationid"),
+        ):
+            c_int = cls._coerce_positive_int(cid)
+            if c_int is not None:
+                req_id = c_int
+                break
+        if req_id is None:
+            return False, None
+
+        own_locs = {x for x in (ship_id, station_id, structure_id, 10004) if x is not None}
+        if req_id in own_locs:
+            return False, None
+
+        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
+        inv_state = ui_state.get("inventory_state") if isinstance(ui_state.get("inventory_state"), dict) else {}
+        inacc = inv_state.get("inaccessible_container_ids")
+        if isinstance(inacc, list) and req_id in {cls._coerce_positive_int(x) for x in inacc}:
+            return True, {
+                "key": "InventoryNotAccessible",
+                "mechanism": "precondition_verified",
+                "precondition": "container_explicitly_inaccessible",
+                "verified": True,
+                "container_id": req_id,
+                "detail": raw_err[:240],
+            }
+
+        if space.get("in_space") is True:
+            raw_nearby = space.get("nearby_balls")
+            if not isinstance(raw_nearby, list):
+                return False, None
+            matched_ball = None
+            for b in raw_nearby:
+                if isinstance(b, dict) and cls._coerce_positive_int(b.get("item_id")) == req_id:
+                    matched_ball = b
+                    break
+            if matched_ball is None:
+                precond = "container_absent_from_grid"
+            else:
+                dist_m = cls._coerce_finite_float(matched_ball.get("distance_m"))
+                b_owner = cls._coerce_positive_int(matched_ball.get("owner_id"))
+                if matched_ball.get("acl_denied") is True:
+                    precond = "container_acl_denied"
+                elif dist_m is not None and dist_m > cls._MAX_PERIMETER_DISTANCE_M:
+                    precond = "container_outside_2500m"
+                elif b_owner is not None and char_id is not None and b_owner != char_id:
+                    precond = "foreign_container"
+                else:
+                    return False, None
+            return True, {
+                "key": "InventoryNotAccessible",
+                "mechanism": "precondition_verified",
+                "precondition": precond,
+                "verified": True,
+                "container_id": req_id,
+                "detail": raw_err[:240],
+            }
+
+        if station_id is not None or structure_id is not None:
+            imeta = inv_state.get("item_metadata_by_id") if isinstance(inv_state.get("item_metadata_by_id"), dict) else {}
+            if str(req_id) in imeta:
+                return False, None
+            return True, {
+                "key": "InventoryNotAccessible",
+                "mechanism": "precondition_verified",
+                "precondition": "container_not_in_docked_station",
+                "verified": True,
+                "container_id": req_id,
+                "detail": raw_err[:240],
+            }
+        return False, None
+
+    @classmethod
+    def _verify_docking_request_denied(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `DockingRequestDenied` ONLY in space with confirmed denial blocker."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
+        if sess.get("stationid") or sess.get("structureid") or space.get("in_space") is not True:
+            return False, None
+
+        timers = ui_state.get("timers_state") if isinstance(ui_state.get("timers_state"), dict) else {}
+        if timers.get("criminal_timer_active") is True:
+            return True, {
+                "key": "DockingRequestDenied",
+                "mechanism": "precondition_verified",
+                "precondition": "criminal_timer_active",
+                "verified": True,
+                "detail": raw_err[:240],
+            }
+        ok_wt, _ = cls._verify_weapons_timer_active(raw_err, ui_state, ctx, key="DockingRequestDenied")
+        if ok_wt:
+            return True, {
+                "key": "DockingRequestDenied",
+                "mechanism": "precondition_verified",
+                "precondition": "weapons_timer_active",
+                "verified": True,
+                "detail": raw_err[:240],
+            }
+
+        ship_state = ui_state.get("ship_state") if isinstance(ui_state.get("ship_state"), dict) else {}
+        for mod in ship_state.get("modules") or ():
+            if isinstance(mod, dict) and mod.get("blocks_dock") is True:
+                return True, {
+                    "key": "DockingRequestDenied",
+                    "mechanism": "precondition_verified",
+                    "precondition": "active_module_blocks_docking",
+                    "verified": True,
+                    "detail": raw_err[:240],
+                }
+
+        tgt_id, _, ball, _, _, _, _ = cls._resolve_space_target_ball(
+            ui_state, ctx, extra_id_keys=("stationid", "structureid")
+        )
+        ship_group = cls._coerce_positive_int(ship_state.get("ship_group_id") or (space.get("ego") or {}).get("group_id"))
+        if ball is not None:
+            b_cat = cls._coerce_positive_int(ball.get("category_id"))
+            b_grp = cls._coerce_positive_int(ball.get("group_id"))
+            if b_cat == 65 and (
+                ball.get("dockable") is False or ball.get("acl_denied") is True or ball.get("reinforced") is True
+            ):
+                return True, {
+                    "key": "DockingRequestDenied",
+                    "mechanism": "precondition_verified",
+                    "precondition": "structure_docking_denied",
+                    "verified": True,
+                    "target_id": tgt_id,
+                    "detail": raw_err[:240],
+                }
+            if ship_group in (30, 659) and (b_cat == 3 or b_grp == 15):
+                return True, {
+                    "key": "DockingRequestDenied",
+                    "mechanism": "precondition_verified",
+                    "precondition": "capital_npc_station_restricted",
+                    "verified": True,
+                    "ship_group_id": ship_group,
+                    "target_id": tgt_id,
+                    "detail": raw_err[:240],
+                }
+        return False, None
+
+    @classmethod
+    def _verify_already_have_ship_in_station(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `AlreadyHaveShipInStation` ONLY when docked AND station hangar holds a corvette (`group 237`)."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
+        if not (sess.get("stationid") or sess.get("structureid")) or space.get("in_space") is True:
+            return False, None
+        inv_state = ui_state.get("inventory_state") if isinstance(ui_state.get("inventory_state"), dict) else {}
+        h_has_corvette = inv_state.get("hangar_has_corvette")
+        h_groups = inv_state.get("hangar_ship_group_ids") if isinstance(inv_state.get("hangar_ship_group_ids"), list) else []
+        if h_has_corvette is True or 237 in h_groups:
+            return True, {
+                "key": "AlreadyHaveShipInStation",
+                "mechanism": "precondition_verified",
+                "precondition": "corvette_already_in_station_hangar",
+                "verified": True,
+                "detail": raw_err[:240],
+            }
+        return False, None
+
+    @classmethod
+    def _verify_cannot_place_active_ship_in_another_hangar(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `CannotPlaceActiveShipInAnotherHangar` ONLY when moved `item_id` matches active `session.shipid`."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        active_ship_id = cls._coerce_positive_int(sess.get("shipid"))
+        if active_ship_id is None:
+            return False, None
+        dvals = ctx["dict_vals"]
+        cand_ids = set(ctx.get("item_ids") or ())
+        for v in (ctx.get("item_id"), dvals.get("itemid"), dvals.get("shipid")):
+            iv = cls._coerce_positive_int(v)
+            if iv is not None:
+                cand_ids.add(iv)
+        if active_ship_id not in cand_ids:
+            return False, None
+        return True, {
+            "key": "CannotPlaceActiveShipInAnotherHangar",
+            "mechanism": "precondition_verified",
+            "precondition": "moved_item_is_active_ship",
+            "verified": True,
+            "ship_id": active_ship_id,
+            "detail": raw_err[:240],
+        }
+
+    @classmethod
+    def _verify_target_not_found(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `TargetNotFound` ONLY in space when live `nearby_balls` list confirms target is absent."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
+        if sess.get("stationid") or sess.get("structureid") or space.get("in_space") is not True:
+            return False, None
+        ship_id = cls._coerce_positive_int(sess.get("shipid"))
+        tgt_id, _, _, in_nearby, in_ov, in_locked, has_nb = cls._resolve_space_target_ball(ui_state, ctx)
+        if not has_nb or tgt_id is None or tgt_id == ship_id:
+            return False, None
+        if in_nearby or in_ov or in_locked:
+            return False, None
+        return True, {
+            "key": "TargetNotFound",
+            "mechanism": "precondition_verified",
+            "precondition": "target_absent_from_grid_and_locks",
+            "verified": True,
+            "target_id": tgt_id,
+            "detail": raw_err[:240],
+        }
+
+    @classmethod
+    def _verify_targeting_failed(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `TargetingFailed` (and wire aliases) ONLY with a live targeting blocker."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
+        if sess.get("stationid") or sess.get("structureid") or space.get("in_space") is not True:
+            return False, None
+
+        tgt_id, _, ball, in_nearby, in_ov, in_locked, has_nb = cls._resolve_space_target_ball(ui_state, ctx)
+        if in_locked:
+            return False, None
+
+        ego = space.get("ego") if isinstance(space.get("ego"), dict) else {}
+        if ego.get("is_cloaked") is True or ego.get("decloak_delay_active") is True:
+            return True, {"key": "TargetingFailed", "mechanism": "precondition_verified", "precondition": "self_cloaked", "verified": True, "detail": raw_err[:240]}
+        if ego.get("is_tethered") is True:
+            return True, {"key": "TargetingFailed", "mechanism": "precondition_verified", "precondition": "self_tethered", "verified": True, "detail": raw_err[:240]}
+        if ego.get("is_ecm_jammed") is True:
+            return True, {"key": "TargetingFailed", "mechanism": "precondition_verified", "precondition": "self_ecm_jammed", "verified": True, "detail": raw_err[:240]}
+        mode_v = ego.get("mode")
+        if mode_v is not None and not isinstance(mode_v, bool) and int(mode_v) == 3:
+            return True, {"key": "TargetingFailed", "mechanism": "precondition_verified", "precondition": "self_in_warp", "verified": True, "detail": raw_err[:240]}
+
+        ship_state = ui_state.get("ship_state") if isinstance(ui_state.get("ship_state"), dict) else {}
+        locked_list = ui_state.get("locked_targets") if isinstance(ui_state.get("locked_targets"), list) else None
+        max_locked = cls._coerce_positive_int(ship_state.get("max_locked_targets"))
+        if max_locked is None and ship_state.get("max_locked_targets") == 0:
+            max_locked = 0
+        if locked_list is not None and max_locked is not None and len(locked_list) >= max_locked:
+            return True, {
+                "key": "TargetingFailed",
+                "mechanism": "precondition_verified",
+                "precondition": "max_locked_targets_reached",
+                "verified": True,
+                "locked_count": len(locked_list),
+                "max_locked_targets": max_locked,
+                "detail": raw_err[:240],
+            }
+
+        if tgt_id is not None and has_nb and not in_nearby and not in_ov:
+            return True, {"key": "TargetingFailed", "mechanism": "precondition_verified", "precondition": "target_absent_from_grid", "verified": True, "target_id": tgt_id, "detail": raw_err[:240]}
+
+        if ball is not None:
+            if ball.get("is_cloaked") is True or ball.get("is_tethered") is True or ball.get("is_invulnerable") is True or ball.get("mode") == 3:
+                return True, {"key": "TargetingFailed", "mechanism": "precondition_verified", "precondition": "target_state_untargetable", "verified": True, "target_id": tgt_id, "detail": raw_err[:240]}
+            max_rng = cls._coerce_finite_float(ship_state.get("max_target_range_m"))
+            dist_m = cls._coerce_finite_float(ball.get("distance_m"))
+            if max_rng is not None and max_rng > 0.0 and dist_m is not None and dist_m > max_rng:
+                return True, {"key": "TargetingFailed", "mechanism": "precondition_verified", "precondition": "target_out_of_lock_range", "verified": True, "target_id": tgt_id, "distance_m": dist_m, "max_target_range_m": max_rng, "detail": raw_err[:240]}
+
+        return False, None
+
+    @classmethod
+    def _verify_invalid_target(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `InvalidTarget` ONLY in space when target is self, untargetable celestial/station/gate, or module/target mismatch."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
+        if sess.get("stationid") or sess.get("structureid") or space.get("in_space") is not True:
+            return False, None
+        ship_id = cls._coerce_positive_int(sess.get("shipid"))
+
+        tgt_id, _, ball, _, _, _, _ = cls._resolve_space_target_ball(
+            ui_state, ctx, fallback_active_target=bool(ctx.get("is_module_context"))
+        )
+        if tgt_id is not None and ship_id is not None and tgt_id == ship_id:
+            return True, {"key": "InvalidTarget", "mechanism": "precondition_verified", "precondition": "self_target_rejected", "verified": True, "target_id": tgt_id, "detail": raw_err[:240]}
+        if ball is None:
+            return False, None
+
+        b_cat = cls._coerce_positive_int(ball.get("category_id"))
+        b_grp = cls._coerce_positive_int(ball.get("group_id"))
+        if b_cat in (2, 3, 65) or b_grp in (6, 7, 8, 9, 10, 15):
+            return True, {"key": "InvalidTarget", "mechanism": "precondition_verified", "precondition": "untargetable_celestial_or_station", "verified": True, "target_id": tgt_id, "category_id": b_cat, "group_id": b_grp, "detail": raw_err[:240]}
+
+        mods, is_spec = cls._find_matching_ship_modules(
+            ui_state, module_id=ctx.get("module_id"), target_hint=ctx.get("module_hint") or ""
+        )
+        if mods and (is_spec or len(mods) == 1):
+            m = mods[0]
+            m_grp = cls._coerce_positive_int(m.get("group_id"))
+            m_name = str(m.get("name") or "").lower()
+            if (m_grp in (54, 464, 737) or "miner" in m_name or "harvester" in m_name) and b_cat is not None and b_cat != 25:
+                return True, {"key": "InvalidTarget", "mechanism": "precondition_verified", "precondition": "non_asteroid_for_mining_module", "verified": True, "target_id": tgt_id, "detail": raw_err[:240]}
+            if (m_grp == 1122 or "salvager" in m_name) and b_grp is not None and b_grp != 186:
+                return True, {"key": "InvalidTarget", "mechanism": "precondition_verified", "precondition": "non_wreck_for_salvager", "verified": True, "target_id": tgt_id, "detail": raw_err[:240]}
+            if (m_grp in (588, 1672) or "doomsday" in m_name or "lance" in m_name) and (
+                (b_cat is not None and b_cat != 6) or b_grp in (25, 26, 28, 29, 237, 324, 420, 541, 830, 831, 834, 893, 1283, 1305, 1527, 1534)
+            ):
+                return True, {"key": "InvalidTarget", "mechanism": "precondition_verified", "precondition": "subcapital_or_non_ship_for_superweapon", "verified": True, "target_id": tgt_id, "detail": raw_err[:240]}
+        return False, None
+
+    @classmethod
+    def _verify_warp_destination_gone(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `WarpDestinationGone` / `InvalidWarpDestination` ONLY when target is absent from grid AND bookmarks."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
+        if sess.get("stationid") or sess.get("structureid") or space.get("in_space") is not True:
+            return False, None
+        tgt_id, tgt_name, _, in_nearby, in_ov, _, has_nb = cls._resolve_space_target_ball(
+            ui_state, ctx, extra_id_keys=("destinationid", "warpdestinationid")
+        )
+        if not has_nb or (tgt_id is None and not tgt_name):
+            return False, None
+        if in_nearby or in_ov:
+            return False, None
+        bm_state = ui_state.get("bookmarks_state") if isinstance(ui_state.get("bookmarks_state"), dict) else {}
+        bm_names = {str(n or "").strip().lower() for n in (bm_state.get("names") or ())}
+        if tgt_name and tgt_name.strip().lower() in bm_names:
+            return False, None
+        if tgt_id is not None:
+            for bmi in bm_state.get("items") or ():
+                if isinstance(bmi, dict) and cls._coerce_positive_int(bmi.get("bookmark_id")) == tgt_id:
+                    return False, None
+        return True, {
+            "key": "WarpDestinationGone",
+            "mechanism": "precondition_verified",
+            "precondition": "warp_destination_absent_from_grid",
+            "verified": True,
+            "target_id": tgt_id,
+            "target_name": tgt_name or None,
+            "detail": raw_err[:240],
+        }
+
+    @classmethod
+    def _verify_cannot_fire_doomsday_at_own_ship(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `CannotFireDoomsdayAtOwnShip` ONLY in space when `target_id == session.shipid`."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
+        ship_id = cls._coerce_positive_int(sess.get("shipid"))
+        if ship_id is None or sess.get("stationid") or sess.get("structureid") or space.get("in_space") is not True:
+            return False, None
+        tgt_id = ctx.get("target_id") or cls._coerce_positive_int(ctx["dict_vals"].get("targetid"))
+        if tgt_id is None and ctx.get("is_module_context"):
+            tgt_id = cls._coerce_positive_int(space.get("active_target_id"))
+        if tgt_id != ship_id:
+            return False, None
+        return True, {
+            "key": "CannotFireDoomsdayAtOwnShip",
+            "mechanism": "precondition_verified",
+            "precondition": "self_target_on_doomsday",
+            "verified": True,
+            "ship_id": ship_id,
+            "detail": raw_err[:240],
+        }
+
+    @classmethod
+    def _verify_lance_firing_lock_active(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `LanceFiringLockActive` ONLY in space with active lance caster lock telemetry."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
+        if sess.get("stationid") or sess.get("structureid") or space.get("in_space") is not True:
+            return False, None
+        timers = ui_state.get("timers_state") if isinstance(ui_state.get("timers_state"), dict) else {}
+        if timers.get("lance_firing_lock_active") is False:
+            return False, None
+        ego = space.get("ego") if isinstance(space.get("ego"), dict) else {}
+        mod_locked = any(
+            isinstance(m, dict)
+            and (m.get("is_active") is True or m.get("in_reactivation_delay") is True)
+            and ("lance" in str(m.get("name") or "").lower() or "doomsday" in str(m.get("name") or "").lower())
+            for m in ((ui_state.get("ship_state") or {}).get("modules") or ())
+        )
+        if timers.get("lance_firing_lock_active") is True or ego.get("lance_caster_lock") is True or mod_locked:
+            return True, {
+                "key": "LanceFiringLockActive",
+                "mechanism": "precondition_verified",
+                "precondition": "lance_firing_lock_active",
+                "verified": True,
+                "detail": raw_err[:240],
+            }
+        return False, None
+
+    @classmethod
+    def _verify_not_enough_drone_bay_space(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `NotEnoughDroneBaySpace` ONLY when drone bay free m3 confirms shortfall."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        inv_state = ui_state.get("inventory_state") if isinstance(ui_state.get("inventory_state"), dict) else ui_state
+        free_m3 = cls._coerce_finite_float(inv_state.get("drone_bay_free_m3"))
+        cap_m3 = cls._coerce_finite_float(inv_state.get("drone_bay_capacity_m3"))
+        used_m3 = cls._coerce_finite_float(inv_state.get("drone_bay_used_m3"))
+        if free_m3 is None and cap_m3 is not None and used_m3 is not None and cap_m3 >= 0.0 and used_m3 >= 0.0:
+            free_m3 = max(0.0, cap_m3 - used_m3)
+        if free_m3 is None and inv_state.get("drone_bay_item_count") == 0:
+            ship_state = ui_state.get("ship_state") if isinstance(ui_state.get("ship_state"), dict) else {}
+            s_cap = cls._coerce_finite_float(ship_state.get("drone_capacity_m3"))
+            if s_cap is not None and s_cap >= 0.0:
+                free_m3 = s_cap
+        return cls._verify_bay_capacity_shortfall(
+            raw_err,
+            ctx,
+            inv_state,
+            key="NotEnoughDroneBaySpace",
+            precondition="insufficient_drone_bay_free_volume",
+            free_key="drone_bay_free_m3",
+            free_m3=free_m3,
+            bay_flag=87,
+        )
+
+    @classmethod
+    def _verify_not_enough_special_bay_space(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `NotEnoughSpecialBaySpace` ONLY when `special_bays` free m3 confirms shortfall."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        inv_state = ui_state.get("inventory_state") if isinstance(ui_state.get("inventory_state"), dict) else ui_state
+        special_bays = inv_state.get("special_bays") if isinstance(inv_state.get("special_bays"), dict) else {}
+        if not special_bays:
+            return False, None
+        dvals = ctx["dict_vals"]
+        bay_flag = ctx.get("bay_flag") or cls._coerce_positive_int(dvals.get("flag") or dvals.get("bayflag"))
+        bay_entry = None
+        if bay_flag is not None:
+            bay_entry = special_bays.get(str(bay_flag))
+            if not isinstance(bay_entry, dict):
+                return False, None
+        elif len(special_bays) == 1:
+            only_k, only_v = next(iter(special_bays.items()))
+            if isinstance(only_v, dict):
+                bay_entry = only_v
+                bay_flag = cls._coerce_positive_int(only_v.get("flag_id") or only_k)
+        if not isinstance(bay_entry, dict):
+            return False, None
+
+        free_m3 = cls._coerce_finite_float(bay_entry.get("free_m3"))
+        cap_m3 = cls._coerce_finite_float(bay_entry.get("capacity_m3"))
+        used_m3 = cls._coerce_finite_float(bay_entry.get("used_m3"))
+        if free_m3 is None and cap_m3 is not None and used_m3 is not None and cap_m3 >= 0.0 and used_m3 >= 0.0:
+            free_m3 = max(0.0, cap_m3 - used_m3)
+        return cls._verify_bay_capacity_shortfall(
+            raw_err,
+            ctx,
+            inv_state,
+            key="NotEnoughSpecialBaySpace",
+            precondition="insufficient_special_bay_free_volume",
+            free_key="special_bay_free_m3",
+            free_m3=free_m3,
+            bay_flag=bay_flag,
+        )
+
+    @classmethod
+    def _verify_no_drone_management_abilities_left(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `NoDroneManagementAbilitiesLeft` ONLY when active drones + launch >= max_active_drones (or skill cap 0)."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
+        if sess.get("stationid") or sess.get("structureid") or space.get("in_space") is not True:
+            return False, None
+        ship_state = ui_state.get("ship_state") if isinstance(ui_state.get("ship_state"), dict) else {}
+        skills_state = ui_state.get("skills_state") if isinstance(ui_state.get("skills_state"), dict) else {}
+
+        active_raw = space.get("active_drones_count") if space.get("active_drones_count") is not None else ship_state.get("active_drones_count")
+        if active_raw is None or isinstance(active_raw, bool):
+            return False, None
+        active_cnt = int(active_raw)
+        if active_cnt < 0:
+            return False, None
+
+        max_raw = ship_state.get("max_active_drones")
+        if max_raw is not None and not isinstance(max_raw, bool):
+            max_active = int(max_raw)
+        else:
+            t_skills = skills_state.get("trained_skill_levels") if isinstance(skills_state.get("trained_skill_levels"), dict) else None
+            if t_skills is None or (not t_skills and skills_state.get("total_trained_skills") is None):
+                return False, None
+            max_active = min(5, max(0, int(t_skills.get("3436", 0))))
+
+        req_cnt = cls._coerce_positive_int(ctx.get("launch_count") or ctx["dict_vals"].get("count")) or 1
+        if max_active > 0 and active_cnt + req_cnt <= max_active:
+            return False, None
+        return True, {
+            "key": "NoDroneManagementAbilitiesLeft",
+            "mechanism": "precondition_verified",
+            "precondition": "active_drone_limit_reached",
+            "verified": True,
+            "active_drones_count": active_cnt,
+            "max_active_drones": max_active,
+            "detail": raw_err[:240],
+        }
+
+    @classmethod
+    def _verify_incompatible_ammo(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `IncompatibleAmmo` ONLY when module metadata & charge metadata confirm incompatibility."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        mods, is_spec = cls._find_matching_ship_modules(
+            ui_state,
+            module_id=ctx.get("module_id"),
+            type_id=cls._coerce_positive_int(ctx["dict_vals"].get("module")),
+            target_hint=ctx.get("module_hint") or "",
+        )
+        if not mods:
+            return False, None
+        mod = mods[0] if (is_spec or len(mods) == 1) else None
+        if mod is None:
+            return False, None
+        if mod.get("takes_charge") is False:
+            return True, {"key": "IncompatibleAmmo", "mechanism": "precondition_verified", "precondition": "module_takes_no_charges", "verified": True, "detail": raw_err[:240]}
+
+        dvals = ctx["dict_vals"]
+        inv_state = ui_state.get("inventory_state") if isinstance(ui_state.get("inventory_state"), dict) else {}
+        imeta = inv_state.get("item_metadata_by_id") if isinstance(inv_state.get("item_metadata_by_id"), dict) else {}
+        act = ctx.get("action") or {}
+        charge_meta = None
+        for ciid in (ctx.get("item_id"), dvals.get("chargeid"), act.get("charge_item_id")):
+            if ciid is not None and isinstance(imeta.get(str(ciid)), dict):
+                charge_meta = imeta[str(ciid)]
+                break
+
+        c_cat = cls._coerce_positive_int((charge_meta or {}).get("category_id") or dvals.get("charge_category_id") or act.get("charge_category_id"))
+        c_grp = cls._coerce_positive_int((charge_meta or {}).get("group_id") or dvals.get("charge_group_id") or act.get("charge_group_id"))
+        c_size = cls._coerce_positive_int((charge_meta or {}).get("charge_size") or dvals.get("charge_size") or act.get("charge_size"))
+        c_vol = cls._coerce_finite_float((charge_meta or {}).get("unit_volume_m3") or act.get("charge_volume_m3"))
+
+        if c_cat is not None and c_cat != 8:
+            return True, {"key": "IncompatibleAmmo", "mechanism": "precondition_verified", "precondition": "charge_not_category_charge", "verified": True, "detail": raw_err[:240]}
+        allowed_groups = mod.get("charge_group_ids") if isinstance(mod.get("charge_group_ids"), list) else []
+        if allowed_groups and c_grp is not None and c_grp not in allowed_groups:
+            return True, {"key": "IncompatibleAmmo", "mechanism": "precondition_verified", "precondition": "charge_group_mismatch", "verified": True, "charge_group_id": c_grp, "detail": raw_err[:240]}
+        m_size = cls._coerce_positive_int(mod.get("charge_size"))
+        if m_size is not None and c_size is not None and m_size != c_size:
+            return True, {"key": "IncompatibleAmmo", "mechanism": "precondition_verified", "precondition": "charge_size_mismatch", "verified": True, "module_charge_size": m_size, "charge_size": c_size, "detail": raw_err[:240]}
+        m_cap = cls._coerce_finite_float(mod.get("charge_capacity"))
+        if m_cap is not None and c_vol is not None and c_vol > m_cap + 1e-6:
+            return True, {"key": "IncompatibleAmmo", "mechanism": "precondition_verified", "precondition": "charge_exceeds_module_capacity", "verified": True, "detail": raw_err[:240]}
+        return False, None
+
+    @classmethod
+    def _verify_cant_fit_too_many(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `CantFitToMany` / `MaxGroupFittedExceeded` ONLY when live fitted modules already reach group/type cap."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        ship_state = ui_state.get("ship_state") if isinstance(ui_state.get("ship_state"), dict) else {}
+        raw_mods = ship_state.get("modules")
+        if not isinstance(raw_mods, list):
+            return False, None
+        mods = [m for m in raw_mods if isinstance(m, dict)]
+
+        dvals = ctx["dict_vals"]
+        act = ctx.get("action") or {}
+        inv_state = ui_state.get("inventory_state") if isinstance(ui_state.get("inventory_state"), dict) else {}
+        imeta = inv_state.get("item_metadata_by_id") if isinstance(inv_state.get("item_metadata_by_id"), dict) else {}
+        mrec = imeta.get(str(ctx["item_id"])) if (ctx.get("item_id") is not None and isinstance(imeta.get(str(ctx["item_id"])), dict)) else {}
+
+        tgt_gid = cls._coerce_positive_int(mrec.get("group_id") or dvals.get("groupid") or act.get("group_id"))
+        tgt_tid = cls._coerce_positive_int(mrec.get("type_id") or dvals.get("typeid") or act.get("type_id"))
+        if tgt_gid is None:
+            m_g = re.search(r"\bgroup\s+(\d+)\b", raw_err or "", flags=re.IGNORECASE)
+            if m_g:
+                tgt_gid = int(m_g.group(1))
+
+        if tgt_gid is not None:
+            same_g = [m for m in mods if cls._coerce_positive_int(m.get("group_id")) == tgt_gid]
+            max_g = cls._coerce_positive_int(act.get("max_group_fitted") or dvals.get("maxgroupfitted"))
+            if max_g is None:
+                for m in same_g:
+                    mg = cls._coerce_positive_int(m.get("max_group_fitted"))
+                    if mg is not None:
+                        max_g = mg
+                        break
+            if max_g is not None and len(same_g) >= max_g:
+                return True, {
+                    "key": "CantFitToMany",
+                    "mechanism": "precondition_verified",
+                    "precondition": "max_group_fitted_reached",
+                    "verified": True,
+                    "group_id": tgt_gid,
+                    "fitted_count": len(same_g),
+                    "max_group_fitted": max_g,
+                    "detail": raw_err[:240],
+                }
+        if tgt_tid is not None:
+            same_t = [m for m in mods if cls._coerce_positive_int(m.get("type_id")) == tgt_tid]
+            max_t = cls._coerce_positive_int(act.get("max_type_fitted") or dvals.get("maxtypefitted"))
+            if max_t is None:
+                for m in same_t:
+                    mt = cls._coerce_positive_int(m.get("max_type_fitted"))
+                    if mt is not None:
+                        max_t = mt
+                        break
+            if max_t is not None and len(same_t) >= max_t:
+                return True, {
+                    "key": "CantFitToMany",
+                    "mechanism": "precondition_verified",
+                    "precondition": "max_type_fitted_reached",
+                    "verified": True,
+                    "type_id": tgt_tid,
+                    "fitted_count": len(same_t),
+                    "max_type_fitted": max_t,
+                    "detail": raw_err[:240],
+                }
+        return False, None
+
+    @classmethod
+    def _verify_fitting_validation_failed(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `FittingValidationFailed` ONLY when live ship/skill telemetry confirms the fitting rejection."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        ship_state = ui_state.get("ship_state")
+        if not isinstance(ship_state, dict):
+            return False, None
+        err_low = str(raw_err or "").lower()
+
+        if "skill" in err_low:
+            req_sk = cls._extract_required_skills_mapping(raw_err, ui_state, ctx)
+            missing, _ = cls._verify_skill_prerequisites_against_live_skills(req_sk, ui_state)
+            if missing:
+                return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": "missing_fitting_skill", "verified": True, "missing_skills": missing, "detail": raw_err[:240]}
+            return False, None
+
+        if "turret" in err_low:
+            t_left = ship_state.get("turret_slots_left")
+            if t_left is not None and not isinstance(t_left, bool) and int(t_left) <= 0:
+                return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": "no_turret_hardpoints", "verified": True, "detail": raw_err[:240]}
+            return False, None
+
+        if "launcher" in err_low:
+            l_left = ship_state.get("launcher_slots_left")
+            if l_left is not None and not isinstance(l_left, bool) and int(l_left) <= 0:
+                return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": "no_launcher_hardpoints", "verified": True, "detail": raw_err[:240]}
+            return False, None
+
+        if "calibration" in err_low or "upgrade" in err_low:
+            u_cap = cls._coerce_finite_float(ship_state.get("upgrade_capacity"))
+            u_load = cls._coerce_finite_float(ship_state.get("upgrade_load"))
+            if u_cap is None or u_load is None:
+                return False, None
+            rem_u = u_cap - u_load
+            need_u = cls._coerce_finite_float(ctx["dict_vals"].get("calibration") or (ctx.get("action") or {}).get("upgrade_cost"))
+            if (need_u is not None and rem_u + 1e-6 < need_u) or (need_u is None and rem_u <= 0.1):
+                return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": "insufficient_calibration", "verified": True, "detail": raw_err[:240]}
+            return False, None
+
+        if "cpu" in err_low or "power" in err_low:
+            cpu_out = cls._coerce_finite_float(ship_state.get("cpu_output"))
+            cpu_ld = cls._coerce_finite_float(ship_state.get("cpu_load"))
+            pg_out = cls._coerce_finite_float(ship_state.get("power_output"))
+            pg_ld = cls._coerce_finite_float(ship_state.get("power_load"))
+            if "cpu" in err_low and cpu_out is not None and cpu_ld is not None and cpu_out - cpu_ld <= 0.1:
+                return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": "insufficient_cpu", "verified": True, "detail": raw_err[:240]}
+            if "power" in err_low and pg_out is not None and pg_ld is not None and pg_out - pg_ld <= 0.1:
+                return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": "insufficient_powergrid", "verified": True, "detail": raw_err[:240]}
+            return False, None
+
+        raw_mods = ship_state.get("modules")
+        if not isinstance(raw_mods, list):
+            return False, None
+        mods = [m for m in raw_mods if isinstance(m, dict)]
+
+        def _mod_rack(m: Dict[str, Any]) -> str:
+            fid = cls._coerce_positive_int(m.get("flag_id"))
+            if fid is not None:
+                if 27 <= fid <= 34:
+                    return "hi"
+                if 19 <= fid <= 26:
+                    return "med"
+                if 11 <= fid <= 18:
+                    return "low"
+                if 92 <= fid <= 99:
+                    return "rig"
+            sname = str(m.get("slot_name") or "").lower()
+            if "high" in sname:
+                return "hi"
+            if "med" in sname:
+                return "med"
+            if "low" in sname:
+                return "low"
+            return ""
+
+        rack_caps = {
+            "hi": ship_state.get("hi_slots"),
+            "med": ship_state.get("med_slots"),
+            "low": ship_state.get("low_slots"),
+            "rig": ship_state.get("rig_slots"),
+        }
+        rack_counts = {"hi": 0, "med": 0, "low": 0, "rig": 0}
+        for m in mods:
+            rk = _mod_rack(m)
+            if rk:
+                rack_counts[rk] += 1
+
+        req_rack = None
+        for rname in ("hi", "med", "low", "rig"):
+            if re.search(rf"\b{rname}\w*\s+slot", err_low):
+                req_rack = rname
+                break
+        if req_rack is None and ctx.get("bay_flag") is not None:
+            bf = int(ctx["bay_flag"])
+            if 27 <= bf <= 34:
+                req_rack = "hi"
+            elif 19 <= bf <= 26:
+                req_rack = "med"
+            elif 11 <= bf <= 18:
+                req_rack = "low"
+            elif 92 <= bf <= 99:
+                req_rack = "rig"
+
+        if req_rack is not None:
+            cap_v = rack_caps.get(req_rack)
+            if cap_v is not None and not isinstance(cap_v, bool) and rack_counts[req_rack] >= int(cap_v):
+                return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": f"{req_rack}_slots_full", "verified": True, "detail": raw_err[:240]}
+            item_rack = str((ctx.get("action") or {}).get("item_rack") or "").strip().lower()
+            if "invalid slot" in err_low and item_rack in rack_counts and item_rack != req_rack:
+                return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": "incompatible_slot_rack", "verified": True, "detail": raw_err[:240]}
+            return False, None
+
+        for rk, cap_v in rack_caps.items():
+            if cap_v is not None and not isinstance(cap_v, bool) and (int(cap_v) == 0 or rack_counts[rk] >= int(cap_v)):
+                return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": f"{rk}_slots_full", "verified": True, "detail": raw_err[:240]}
+        return False, None
+
+    @classmethod
+    def _verify_fitting_has_skill_prerequisites(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `FittingHasSkillPrerequisites` ONLY when live `skills_state` lacks item's required skills."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        mods, is_spec = cls._find_matching_ship_modules(
+            ui_state, module_id=ctx.get("module_id"), target_hint=ctx.get("module_hint") or ""
+        )
+        m0 = mods[0] if (mods and (is_spec or len(mods) == 1)) else None
+        req_sk = cls._extract_required_skills_mapping(raw_err, ui_state, ctx, matched_mod=m0)
+        missing, _ = cls._verify_skill_prerequisites_against_live_skills(req_sk, ui_state)
+        if not missing:
+            return False, None
+        return True, {
+            "key": "FittingHasSkillPrerequisites",
+            "mechanism": "precondition_verified",
+            "precondition": "missing_fitting_skill_prerequisite",
+            "verified": True,
+            "missing_skills": missing,
+            "detail": raw_err[:240],
+        }
+
+    @classmethod
+    def _verify_cannot_refit_with_weapons_timer(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `CannotRefitWithWeaponsTimer` ONLY in space with active crimewatch weapons timer."""
+        return cls._verify_weapons_timer_active(raw_err, ui_state, ctx, key="CannotRefitWithWeaponsTimer")
+
+    @classmethod
+    def _verify_skill_prerequisite_not_met(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `SkillPrerequisiteNotMet` ONLY when live `skills_state` confirms prerequisite shortfall."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        req_sk = cls._extract_required_skills_mapping(raw_err, ui_state, ctx)
+        missing, _ = cls._verify_skill_prerequisites_against_live_skills(req_sk, ui_state)
+        if not missing:
+            return False, None
+        return True, {
+            "key": "SkillPrerequisiteNotMet",
+            "mechanism": "precondition_verified",
+            "precondition": "skill_prerequisite_not_met",
+            "verified": True,
+            "missing_skills": missing,
+            "detail": raw_err[:240],
+        }
+
+    @classmethod
+    def _verify_queue_cannot_place_skill_before_requirements(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `QueueCannotPlaceSkillBeforeRequirements` ONLY when target skill precedes an untrained prereq."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        skills_state = ui_state.get("skills_state")
+        if not isinstance(skills_state, dict):
+            return False, None
+        raw_levels = skills_state.get("trained_skill_levels")
+        if not isinstance(raw_levels, dict) or (not raw_levels and skills_state.get("total_trained_skills") is None):
+            return False, None
+        trained: Dict[str, int] = {}
+        for k, v in raw_levels.items():
+            try:
+                trained[str(int(k))] = int(v)
+            except (TypeError, ValueError):
+                continue
+
+        q_items = [qi for qi in (skills_state.get("queue_items") or ()) if isinstance(qi, dict)]
+        sk_reqs_map = skills_state.get("skill_required_skills") if isinstance(skills_state.get("skill_required_skills"), dict) else {}
+
+        def _prereq_missing_before(target_reqs: Dict[str, int], before_entries: List[Dict[str, Any]]) -> bool:
+            for req_sid_s, req_lv in target_reqs.items():
+                if trained.get(req_sid_s, 0) >= req_lv:
+                    continue
+                queued_lv = max(
+                    [cls._coerce_positive_int(e.get("level")) or 0 for e in before_entries if str(e.get("type_id")) == req_sid_s] + [0]
+                )
+                if queued_lv < req_lv:
+                    return True
+            return False
+
+        req_sk = cls._extract_required_skills_mapping(raw_err, ui_state, ctx)
+        tgt_pos = (ctx.get("action") or {}).get("queue_position")
+        if req_sk:
+            pos_idx = int(tgt_pos) if isinstance(tgt_pos, int) and not isinstance(tgt_pos, bool) and tgt_pos >= 0 else 0
+            if _prereq_missing_before(req_sk, q_items[:pos_idx]):
+                return True, {"key": "QueueCannotPlaceSkillBeforeRequirements", "mechanism": "precondition_verified", "precondition": "skill_placed_before_prerequisite", "verified": True, "detail": raw_err[:240]}
+            return False, None
+
+        for idx, qi in enumerate(q_items):
+            tid_s = str(cls._coerce_positive_int(qi.get("type_id")) or "")
+            raw_r = sk_reqs_map.get(tid_s)
+            if not isinstance(raw_r, dict):
+                continue
+            parsed_r: Dict[str, int] = {}
+            for rk, rlv in raw_r.items():
+                rk_i = cls._coerce_positive_int(rk)
+                lv_i = cls._coerce_positive_int(rlv)
+                if rk_i is not None and lv_i is not None:
+                    parsed_r[str(rk_i)] = lv_i
+            if parsed_r and _prereq_missing_before(parsed_r, q_items[:idx]):
+                return True, {"key": "QueueCannotPlaceSkillBeforeRequirements", "mechanism": "precondition_verified", "precondition": "queue_order_violates_prerequisite", "verified": True, "skill_type_id": int(tid_s), "detail": raw_err[:240]}
+        return False, None
+
+    @classmethod
+    def _verify_skill_already_known(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `SkillAlreadyKnown` ONLY when target `skill_type_id` is already in pilot's injected skills."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        skills_state = ui_state.get("skills_state")
+        if not isinstance(skills_state, dict):
+            return False, None
+        raw_levels = skills_state.get("trained_skill_levels")
+        inj_list = skills_state.get("injected_skill_types")
+        known_ids: Set[int] = set()
+        if isinstance(raw_levels, dict):
+            for k in raw_levels.keys():
+                kv = cls._coerce_positive_int(k)
+                if kv is not None:
+                    known_ids.add(kv)
+        if isinstance(inj_list, list):
+            for k in inj_list:
+                kv = cls._coerce_positive_int(k)
+                if kv is not None:
+                    known_ids.add(kv)
+        if not known_ids and skills_state.get("total_trained_skills") is None:
+            return False, None
+
+        dvals = ctx["dict_vals"]
+        inv_state = ui_state.get("inventory_state") if isinstance(ui_state.get("inventory_state"), dict) else {}
+        imeta = inv_state.get("item_metadata_by_id") if isinstance(inv_state.get("item_metadata_by_id"), dict) else {}
+        skill_tid = cls._coerce_positive_int(
+            ctx.get("skill_type_id") or dvals.get("skilltypeid") or dvals.get("typeid") or dvals.get("skill")
+        )
+        if skill_tid is None:
+            act = ctx.get("action") or {}
+            skill_tid = cls._coerce_positive_int(act.get("skill_type_id") or act.get("type_id"))
+        if skill_tid is None:
+            for iid in list(ctx.get("item_ids") or ()) + ([ctx["item_id"]] if ctx.get("item_id") is not None else []):
+                mrec = imeta.get(str(iid))
+                if isinstance(mrec, dict) and cls._coerce_positive_int(mrec.get("type_id")) is not None:
+                    skill_tid = cls._coerce_positive_int(mrec.get("type_id"))
+                    break
+        if skill_tid is None or skill_tid not in known_ids:
+            return False, None
+        return True, {
+            "key": "SkillAlreadyKnown",
+            "mechanism": "precondition_verified",
+            "precondition": "skill_already_injected",
+            "verified": True,
+            "skill_type_id": skill_tid,
+            "detail": raw_err[:240],
+        }
+
+    @classmethod
     def _verify_state_checked_user_error(
         cls,
         canonical_key: str,
@@ -9255,9 +10655,19 @@ class PlaytesterBugOracle:
         )
         verifiers = {
             "NotEnoughCargoSpace": cls._verify_not_enough_cargo_space,
+            "NotEnoughDroneBaySpace": cls._verify_not_enough_drone_bay_space,
+            "NotEnoughSpecialBaySpace": cls._verify_not_enough_special_bay_space,
+            "NoDroneManagementAbilitiesLeft": cls._verify_no_drone_management_abilities_left,
             "NoAmmoLoaded": cls._verify_no_ammo_loaded,
+            "IncompatibleAmmo": cls._verify_incompatible_ammo,
             "TargetTooFar": cls._verify_target_too_far,
             "TargetNotLocked": cls._verify_target_not_locked,
+            "TargetNotFound": cls._verify_target_not_found,
+            "TargetingFailed": cls._verify_targeting_failed,
+            "InvalidTarget": cls._verify_invalid_target,
+            "WarpDestinationGone": cls._verify_warp_destination_gone,
+            "CannotFireDoomsdayAtOwnShip": cls._verify_cannot_fire_doomsday_at_own_ship,
+            "LanceFiringLockActive": cls._verify_lance_firing_lock_active,
             "NotEnoughCapacitor": cls._verify_not_enough_capacitor,
             "WarpTooShort": cls._verify_warp_too_short,
             "ShipInWarp": cls._verify_ship_in_warp,
@@ -9275,6 +10685,7 @@ class PlaytesterBugOracle:
             "FleetCannotDoInStation": cls._verify_fleet_cannot_do_in_station,
             "CantActivateInWarp": cls._verify_cant_activate_in_warp,
             "WeaponsTimerActive": cls._verify_weapons_timer_active,
+            "CannotRefitWithWeaponsTimer": cls._verify_cannot_refit_with_weapons_timer,
             "CantDockWhileModuleActive": cls._verify_cant_dock_while_module_active,
             "CantMoveWhileModuleActive": cls._verify_cant_move_while_module_active,
             "WarpScrambled": cls._verify_warp_scrambled,
@@ -9282,6 +10693,16 @@ class PlaytesterBugOracle:
             "WarpDistanceTooClose": cls._verify_warp_distance_too_close,
             "NotCloseEnoughToJump": cls._verify_not_close_enough_to_jump,
             "OutsideDockingPerimeter": cls._verify_outside_docking_perimeter,
+            "InventoryNotAccessible": cls._verify_inventory_not_accessible,
+            "DockingRequestDenied": cls._verify_docking_request_denied,
+            "AlreadyHaveShipInStation": cls._verify_already_have_ship_in_station,
+            "CannotPlaceActiveShipInAnotherHangar": cls._verify_cannot_place_active_ship_in_another_hangar,
+            "CantFitToMany": cls._verify_cant_fit_too_many,
+            "FittingValidationFailed": cls._verify_fitting_validation_failed,
+            "FittingHasSkillPrerequisites": cls._verify_fitting_has_skill_prerequisites,
+            "SkillPrerequisiteNotMet": cls._verify_skill_prerequisite_not_met,
+            "QueueCannotPlaceSkillBeforeRequirements": cls._verify_queue_cannot_place_skill_before_requirements,
+            "SkillAlreadyKnown": cls._verify_skill_already_known,
         }
         fn = verifiers.get(canonical_key)
         if fn is None:
@@ -9400,17 +10821,46 @@ class PlaytesterBugOracle:
     _TASKLET_SIMPLE_USER_ERROR_RULES = (
         (
             "inventory_move_items",
-            ("notenoughcargospace", "notenoughcargospacefor1unit"),
+            (
+                "notenoughcargospace",
+                "notenoughcargospacefor1unit",
+                "notenoughdronebayspace",
+                "notenoughspecialbayspace",
+                "cannotplaceactiveshipinanotherhangar",
+                "inventorynotaccessible",
+                "accessdenied",
+            ),
             lambda ue_low, sub_low, txt, cls: (
-                "bluepytasklet::_moveitems" in txt or "in _moveitems" in txt
+                "bluepytasklet::_moveitems" in txt
+                or "in _moveitems" in txt
+                or "invcache" in txt
+                or "invwindow" in txt
             ),
         ),
         (
             "fitting_validation_failed",
             (),
             lambda ue_low, sub_low, txt, cls: (
-                sub_low.startswith("fittingvalidationfailed")
-                and any(tok in txt for tok in ("fittingslotcontroller", "invcache", "tryfit", "ondropdata"))
+                (
+                    sub_low.startswith("fittingvalidationfailed")
+                    or ue_low in (
+                        "cantfittomany",
+                        "cantfittoomany",
+                        "maxgroupfitted",
+                        "maxgroupfittedexceeded",
+                        "fittinghasskillprerequisites",
+                        "cannotrefitwithweaponstimer",
+                    )
+                    or sub_low in (
+                        "cantfittomany",
+                        "cantfittoomany",
+                        "maxgroupfitted",
+                        "maxgroupfittedexceeded",
+                        "fittinghasskillprerequisites",
+                        "cannotrefitwithweaponstimer",
+                    )
+                )
+                and any(tok in txt for tok in ("fittingslotcontroller", "invcache", "tryfit", "ondropdata", "fitting"))
             ),
         ),
         (
@@ -9418,13 +10868,23 @@ class PlaytesterBugOracle:
             (
                 "noammoloaded",
                 "nocharges",
+                "incompatibleammo",
                 "insufficientfuel",
                 "notenoughcapacitor",
                 "notenoughenergy",
                 "invalidtarget",
+                "invalidtargetformodule",
+                "invalidtargetgroup",
+                "deniedtargetself",
                 "targetnotlocked",
+                "targetnotfound",
+                "targetingfailed",
+                "unabletotarget",
+                "targetingsystemsbeingjammed",
                 "targettoofar",
                 "targetoutofrange",
+                "lancefiringlockactive",
+                "cannotfiredomsdayatownship",
                 "moduleoffline",
                 "modulenotonline",
                 "moduleisreloading",
@@ -9460,7 +10920,7 @@ class PlaytesterBugOracle:
         ),
         (
             "module_auto_reload",
-            ("cannotloadnotenoughcharges",),
+            ("cannotloadnotenoughcharges", "incompatibleammo"),
             lambda ue_low, sub_low, txt, cls: (
                 "autoreload" in txt and "loadammotypetomodule" in txt
             ),
@@ -9509,7 +10969,9 @@ class PlaytesterBugOracle:
         if not ue_key:
             return True, None
         ue_key_low = ue_key.lower()
-        ue_subkey_low = ue_key_low.split(":", 1)[1] if ":" in ue_key_low else ue_key_low
+        ue_subkey_low = ue_key_low.split(":", 1)[1].strip() if ":" in ue_key_low else ue_key_low
+        m_sub_ident = cls._RE_CUSTOM_INFO_LEADING_IDENT.match(ue_subkey_low)
+        ue_subkey_head = m_sub_ident.group(1) if m_sub_ident else ue_subkey_low
         txt = cls._strip_trace_frame_and_header_text(headline, trace)
 
         # Fitting drag-drop/slot tasklets raise UserError('ModuleFitFailed', ...) ONLY when the
@@ -9535,7 +10997,7 @@ class PlaytesterBugOracle:
             return True, None
 
         for rule_name, keys, pred in cls._TASKLET_SIMPLE_USER_ERROR_RULES:
-            key_match = (not keys) or (ue_key_low in keys) or (ue_subkey_low in keys)
+            key_match = (not keys) or (ue_key_low in keys) or (ue_subkey_low in keys) or (ue_subkey_head in keys)
             if key_match and pred(ue_key_low, ue_subkey_low, txt, cls):
                 canon_key = cls._resolve_state_checked_canonical_key(ue_key, raised_exc_text)
                 if canon_key is not None:
