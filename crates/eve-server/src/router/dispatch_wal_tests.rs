@@ -751,3 +751,565 @@ async fn test_issue_1583_nested_dispatch_rpc_reuses_outer_scope_without_early_fl
     scope_poison.discard_staged_notifications();
     assert!(ctx.dispatch_scope().is_none());
 }
+
+fn issue_1583_quasar_ctx() -> crate::router::ServerContext {
+    static SDE: std::sync::OnceLock<std::sync::Arc<eve_sde::SdeRegistry>> =
+        std::sync::OnceLock::new();
+    static DESC: std::sync::OnceLock<std::sync::Arc<eve_proto::quasar::QuasarDescriptorRegistry>> =
+        std::sync::OnceLock::new();
+    let sde = std::sync::Arc::clone(
+        SDE.get_or_init(|| std::sync::Arc::new(eve_sde::SdeRegistry::with_canonical_seed())),
+    );
+    let desc = std::sync::Arc::clone(DESC.get_or_init(|| {
+        eve_proto::quasar::QuasarDescriptorRegistry::open_default()
+            .expect("open default Quasar descriptor registry")
+    }));
+    crate::router::ServerContext::with_sde_repository_and_descriptors(
+        sde,
+        std::sync::Arc::new(eve_db::WorldRepository::with_demo_seed()),
+        desc,
+    )
+}
+
+fn issue_1583_make_pub_req(
+    type_name: &str,
+    value: Vec<u8>,
+) -> eve_proto::quasar::EvePublicRequest {
+    eve_proto::quasar::EvePublicRequest {
+        issued: Some(eve_proto::quasar::GoogleTimestamp {
+            seconds: 1_750_000_000,
+            nanos: 0,
+        }),
+        correlation_uuid: vec![0x15; 16],
+        payload: Some(eve_proto::quasar::GoogleAny {
+            type_url: format!(
+                "{}{}",
+                eve_proto::quasar::TYPE_GOOGLEAPIS_PREFIX,
+                type_name
+            ),
+            value,
+        }),
+        external_origin: "test-1583".into(),
+        application_instance_uuid: Vec::new(),
+        authoritative_context: None,
+        trace_context: None,
+    }
+}
+
+#[tokio::test]
+async fn test_issue_1583_quasar_dispatch_scope_tx_poison_and_error_escalation() {
+    let ctx = issue_1583_quasar_ctx();
+    let char_id = 90_000_001_i64;
+    let ch = ctx.db.get_character(char_id).expect("demo char");
+    ctx.db
+        .acquire_online_lock(ch.user_id, 98_201, Some(char_id), true, ctx.now_unix())
+        .expect("online lock");
+
+    let mut gm_sess = issue_874_make_session(98_201, ch.user_id, char_id, ch.corporation_id);
+    gm_sess.role = eve_machonet::service_roles::ROLE_PLAYER | eve_machonet::service_roles::ROLE_GMH;
+    ctx.sync_session(&mut gm_sess);
+    let kw = std::collections::HashMap::new();
+
+    let plex_before = ctx
+        .db
+        .with_snapshot(|s| s.account_plex_vault.get(&ch.user_id).copied().unwrap_or(0));
+    let deposit_bytes = issue_1583_make_pub_req(
+        "eve.plex.vault.assetholding.operation.api.DepositRequest",
+        Vec::new(),
+    )
+    .encode_proto();
+
+    // 1. Baseline `publicGatewaySvc.SendRequest` succeeds cleanly.
+    let ok_rsp = ctx
+        .dispatch_rpc(
+            &mut gm_sess,
+            "publicGatewaySvc",
+            None,
+            "SendRequest",
+            &[eve_proto::PyRep::Bytes(deposit_bytes.clone())],
+            &kw,
+            None,
+        )
+        .await
+        .expect("baseline publicGatewaySvc DepositRequest ok");
+    assert!(matches!(ok_rsp, eve_proto::PyRep::Bytes(_) | eve_proto::PyRep::Buffer(_)));
+    let plex_after_ok = ctx
+        .db
+        .with_snapshot(|s| s.account_plex_vault.get(&ch.user_id).copied().unwrap_or(0));
+    assert_eq!(plex_after_ok, plex_before + 100);
+
+    // 2. When `try_with_mut_snapshot` fails inside `DepositRequest` (which maps the error to Quasar 400),
+    //    the request-scoped `DispatchScope` records `TxError::Persist` and escalates `dispatch_rpc`
+    //    to `Err(PersistenceFailure)` (#874, BF-01).
+    ctx.db
+        .set_fault_plan_for_test(eve_db::TxFaultPlan::FailAtCommit);
+    let escalated = ctx
+        .dispatch_rpc(
+            &mut gm_sess,
+            "publicGatewaySvc",
+            None,
+            "SendRequest",
+            &[eve_proto::PyRep::Bytes(deposit_bytes.clone())],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("swallowed TxError inside publicGatewaySvc.SendRequest must escalate");
+    assert_eq!(
+        escalated.code, "PersistenceFailure",
+        "expected PersistenceFailure escalation from Quasar handler, got: {escalated:?}"
+    );
+    let plex_after_fail = ctx
+        .db
+        .with_snapshot(|s| s.account_plex_vault.get(&ch.user_id).copied().unwrap_or(0));
+    assert_eq!(plex_after_fail, plex_after_ok);
+    assert!(ctx.dispatch_scope().is_none());
+
+    // 3. Post-poison writes via `scoped_ctx.quasar_gateway`, `progression.daily_goals`, and `sync_meta_to_db`
+    //    all observe the active `DispatchScope` poison and cannot commit to `ctx.db`.
+    let scope_poison = std::sync::Arc::new(crate::router::cache_notifications::DispatchScope::new(
+        Some(char_id),
+        &*ctx.pending_notifications,
+        &ctx.notify_tx,
+    ));
+    let scoped_poison = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope_poison));
+    scoped_poison
+        .db
+        .set_fault_plan_for_test(eve_db::TxFaultPlan::FailAtCommit);
+    let _: Result<(), String> = scoped_poison.db.try_with_mut_snapshot(|s| {
+        s.char_notes.insert((char_id, 15831), "quasar_poison".into());
+        Ok(())
+    });
+    assert!(eve_db::DispatchTxScope::check_tx_poisoned(scope_poison.as_ref()).is_some());
+
+    // Poison blocks `publicGatewaySvc.SendRequest` handler commits.
+    let deposit_req = issue_1583_make_pub_req(
+        "eve.plex.vault.assetholding.operation.api.DepositRequest",
+        Vec::new(),
+    );
+    let poisoned_quasar_rsp = scoped_poison.quasar_gateway.handle_public_request(
+        &gm_sess,
+        &deposit_req,
+        None,
+        false,
+        ctx.now_unix(),
+    );
+    assert_eq!(
+        poisoned_quasar_rsp.status_code,
+        crate::quasar_gateway::STATUS_BAD_REQUEST,
+        "poisoned DispatchScope must abort Quasar handler try_with_mut_snapshot: {:?}",
+        poisoned_quasar_rsp.status_message
+    );
+    let nested_quasar_rep = scoped_poison
+        .dispatch_rpc(
+            &mut gm_sess,
+            "publicGatewaySvc",
+            None,
+            "SendRequest",
+            &[eve_proto::PyRep::Bytes(deposit_bytes.clone())],
+            &kw,
+            None,
+        )
+        .await
+        .expect("nested SendRequest returns Quasar error envelope while outer DispatchScope holds poison");
+    assert!(matches!(
+        nested_quasar_rep,
+        eve_proto::PyRep::Bytes(_) | eve_proto::PyRep::Buffer(_)
+    ));
+    assert_eq!(
+        ctx.db
+            .with_snapshot(|s| s.account_plex_vault.get(&ch.user_id).copied().unwrap_or(0)),
+        plex_after_ok
+    );
+    assert!(eve_db::DispatchTxScope::check_tx_poisoned(scope_poison.as_ref()).is_some());
+
+    // Poison blocks `scoped_poison.quasar_gateway.progression.daily_goals.save_to_db()` and `sync_meta_to_db()`.
+    let prev_goals_blob = ctx
+        .db
+        .with_snapshot(|s| s.quasar_state_blobs.get("quasar_daily_goals").cloned());
+    let _ = scoped_poison
+        .quasar_gateway
+        .progression
+        .daily_goals
+        .get_or_init_goals_at(char_id as u32, ctx.now_unix());
+    scoped_poison
+        .quasar_gateway
+        .progression
+        .daily_goals
+        .save_to_db();
+    assert_eq!(
+        ctx.db
+            .with_snapshot(|s| s.quasar_state_blobs.get("quasar_daily_goals").cloned()),
+        prev_goals_blob,
+        "poisoned scoped progression.daily_goals must not persist to DB"
+    );
+
+    let prev_meta_blob = ctx
+        .db
+        .with_snapshot(|s| s.quasar_state_blobs.get("quasar_gateway_meta").cloned());
+    scoped_poison
+        .quasar_gateway
+        .set_server_hijack_mode(true, Some(503), None);
+    let meta_panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        scoped_poison.quasar_gateway.sync_meta_to_db();
+    }));
+    scoped_poison
+        .quasar_gateway
+        .set_server_hijack_mode(false, None, None);
+    assert!(
+        meta_panicked.is_err(),
+        "poisoned scoped quasar_gateway.sync_meta_to_db must abort on check_tx_poisoned"
+    );
+    assert_eq!(
+        ctx.db
+            .with_snapshot(|s| s.quasar_state_blobs.get("quasar_gateway_meta").cloned()),
+        prev_meta_blob
+    );
+
+    let _ = scope_poison.take_tx_error();
+    scope_poison.discard_staged_notifications();
+
+    // 4. Subsequent unscoped RPC recovers cleanly.
+    ctx.dispatch_rpc(
+        &mut gm_sess,
+        "publicGatewaySvc",
+        None,
+        "SendRequest",
+        &[eve_proto::PyRep::Bytes(deposit_bytes)],
+        &kw,
+        None,
+    )
+    .await
+    .expect("subsequent Quasar SendRequest succeeds after poisoned scope dropped");
+    assert_eq!(
+        ctx.db
+            .with_snapshot(|s| s.account_plex_vault.get(&ch.user_id).copied().unwrap_or(0)),
+        plex_after_ok + 100
+    );
+}
+
+#[tokio::test]
+async fn test_issue_1583_quasar_dispatch_scope_stages_macho_delta_and_ui_sinks() {
+    let ctx = issue_1583_quasar_ctx();
+    let char_id = 90_000_001_i64;
+    let ch = ctx.db.get_character(char_id).expect("demo char");
+    let ship_id = ch.active_ship_id;
+    let ship_tid = ctx
+        .db
+        .with_snapshot(|s| s.items.get(&ship_id).map(|i| i.type_id))
+        .expect("demo active ship");
+    crate::services::quasar_auth_user::with_identity_store(&ctx.db, |id| {
+        id.char_corp_logo_ships
+            .entry(char_id as u64)
+            .or_default()
+            .push(ship_tid as u64);
+    });
+    ctx.db
+        .acquire_online_lock(ch.user_id, 98_202, Some(char_id), true, ctx.now_unix())
+        .expect("online lock");
+    let _ = ctx.drain_notifications_for_char(char_id);
+
+    let mut sess = issue_874_make_session(98_202, ch.user_id, char_id, ch.corporation_id);
+    sess.role = eve_machonet::service_roles::ROLE_PLAYER_DEFAULT;
+    ctx.sync_session(&mut sess);
+    let kw = std::collections::HashMap::new();
+
+    let disp_payload = eve_proto::pb::message_with_registry(
+        std::sync::Arc::clone(&ctx.quasar_gateway.descriptors),
+        "eve_public.cosmetic.ship.logo.DisplayRequest",
+    )
+    .set("id.ship.sequential", ship_id as u64)
+    .set("id.index", 0i32)
+    .set(
+        "attr.corporation",
+        eve_proto::pb::message_with_registry(
+            std::sync::Arc::clone(&ctx.quasar_gateway.descriptors),
+            "eve_public.cosmetic.ship.logo.Corporation",
+        ),
+    )
+    .must_encode();
+    let disp_req_bytes = issue_1583_make_pub_req(
+        "eve_public.cosmetic.ship.logo.DisplayRequest",
+        disp_payload,
+    )
+    .encode_proto();
+
+    // Seed a completed, unclaimed daily goal with ISK reward so `RedeemAllRequest` triggers
+    // `PostCommitListener` (`OnAccountChange`) inside `publicGatewaySvc.SendRequest`.
+    let now_u = ctx.now_unix();
+    let _ = ctx
+        .quasar_gateway
+        .progression
+        .daily_goals
+        .get_or_init_goals_at(char_id as u32, now_u);
+    {
+        let mut goals_map = ctx
+            .quasar_gateway
+            .progression
+            .daily_goals
+            .character_goals
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let g = goals_map
+            .get_mut(&(char_id as u32))
+            .and_then(|v| v.first_mut())
+            .expect("daily goal entry");
+        g.completed = true;
+        g.claimed = false;
+        g.template.isk_reward = 25_000;
+    }
+    let redeem_req_bytes =
+        issue_1583_make_pub_req("eve_public.dailygoal.api.RedeemAllRequest", Vec::new())
+            .encode_proto();
+
+    // 1. Inside an outer `DispatchScope`, both `macho_notify_db_sink` (`OnShipCosmeticChanged` /
+    //    `OnShipCosmeticsChanged`) and `PostCommitListener` delta (`OnAccountChange`) stage instead
+    //    of flushing early, then deliver when the outer scope flushes (`#850`, `#931`, BF-01).
+    let scope_ok = std::sync::Arc::new(crate::router::cache_notifications::DispatchScope::new(
+        Some(char_id),
+        &*ctx.pending_notifications,
+        &ctx.notify_tx,
+    ));
+    let scoped_ok = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope_ok));
+    scoped_ok
+        .dispatch_rpc(
+            &mut sess,
+            "publicGatewaySvc",
+            None,
+            "SendRequest",
+            &[eve_proto::PyRep::Bytes(disp_req_bytes.clone())],
+            &kw,
+            None,
+        )
+        .await
+        .expect("scoped DisplayRequest ok");
+    scoped_ok
+        .dispatch_rpc(
+            &mut sess,
+            "publicGatewaySvc",
+            None,
+            "SendRequest",
+            &[eve_proto::PyRep::Bytes(redeem_req_bytes)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("scoped RedeemAllRequest ok");
+
+    assert!(
+        ctx.drain_notifications_for_char(char_id).is_empty(),
+        "Quasar macho_notify_db_sink and PostCommitListener deltas must stay staged until outer scope flush"
+    );
+    crate::router::cache_notifications::flush_staged_dispatch_notifications(
+        Some(scope_ok.as_ref()),
+        &*scoped_ok.pending_notifications,
+        &scoped_ok.notify_tx,
+    );
+    let flushed_events: Vec<String> = ctx
+        .drain_notifications_for_char(char_id)
+        .into_iter()
+        .map(|n| n.event)
+        .collect();
+    assert!(
+        flushed_events.iter().any(|e| e == "OnShipCosmeticChanged")
+            && flushed_events.iter().any(|e| e == "OnShipCosmeticsChanged")
+            && flushed_events.iter().any(|e| e == "OnAccountChange"),
+        "expected staged Quasar cosmetic + OnAccountChange notifications on flush, got: {flushed_events:?}"
+    );
+
+    // 2. When the outer `DispatchScope` hits a `TxError`, staged `macho_notify_db_sink` notices are discarded.
+    let scope_fail = std::sync::Arc::new(crate::router::cache_notifications::DispatchScope::new(
+        Some(char_id),
+        &*ctx.pending_notifications,
+        &ctx.notify_tx,
+    ));
+    let scoped_fail = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope_fail));
+    scoped_fail
+        .dispatch_rpc(
+            &mut sess,
+            "publicGatewaySvc",
+            None,
+            "SendRequest",
+            &[eve_proto::PyRep::Bytes(disp_req_bytes)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("DisplayRequest stages before later failure");
+    scoped_fail
+        .db
+        .set_fault_plan_for_test(eve_db::TxFaultPlan::FailAtCommit);
+    let _: Result<(), String> = scoped_fail.db.try_with_mut_snapshot(|s| {
+        s.char_notes.insert((char_id, 15832), "quasar_discard".into());
+        Ok(())
+    });
+    let _ = scope_fail.take_tx_error();
+    scope_fail.discard_staged_notifications();
+    assert!(
+        ctx.drain_notifications_for_char(char_id).is_empty(),
+        "discarded outer DispatchScope must withhold Quasar MachoNet notifications"
+    );
+
+    // 3. `ui_view_activated_db_sink` receives the scoped `db` via `scoped_ok.quasar_gateway.publish_event`.
+    let structure_id = 1_000_000_000_001_i64;
+    let sys_id = ch.solar_system_id;
+    ctx.db.with_mut_snapshot(|s| {
+        if let Some(c) = s.characters.get_mut(&char_id) {
+            c.station_id = None;
+            c.structure_id = Some(structure_id);
+        }
+    });
+    sess.station_id = None;
+    sess.structure_id = Some(structure_id);
+    ctx.mark_space_ballpark_bootstrapped(98_202, char_id, sys_id);
+    assert!(ctx.is_space_ballpark_bootstrapped(98_202, char_id, sys_id));
+    let activated_wire = eve_proto::quasar::WireMessage {
+        fields: vec![eve_proto::quasar::WireField {
+            field_number: 1,
+            value: eve_proto::quasar::WireValue::LengthDelimited(b"hangar".to_vec()),
+        }],
+    }
+    .encode();
+    let activated_event = eve_proto::quasar::EvePublicEvent {
+        payload: Some(eve_proto::quasar::GoogleAny {
+            type_url: format!(
+                "{}eve_public.app.eveonline.generic_ui.view.Activated",
+                eve_proto::quasar::TYPE_GOOGLEAPIS_PREFIX
+            ),
+            value: activated_wire,
+        }),
+        ..Default::default()
+    };
+    scoped_ok
+        .quasar_gateway
+        .publish_event(&sess, activated_event, ctx.now_unix());
+    assert!(
+        !ctx.is_space_ballpark_bootstrapped(98_202, char_id, sys_id),
+        "ui_view_activated_db_sink must execute through scoped_ok.quasar_gateway"
+    );
+}
+
+#[tokio::test]
+async fn test_issue_1583_crimewatch_dispatch_scope_tx_poison_and_error_escalation() {
+    let ctx = crate::router::ServerContext::new();
+    let char_id = 90_000_001_i64;
+    let target_id = 90_000_002_i64;
+    let ch = ctx.db.get_character(char_id).expect("demo char");
+    ctx.db
+        .acquire_online_lock(ch.user_id, 98_203, Some(char_id), true, ctx.now_unix())
+        .expect("online lock");
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let mut sess = issue_874_make_session(98_203, ch.user_id, char_id, ch.corporation_id);
+    sess.role = eve_machonet::service_roles::ROLE_PLAYER;
+    ctx.sync_session(&mut sess);
+    let kw = std::collections::HashMap::new();
+
+    // 1. Clean write via `scoped_ctx.crimewatch.write()` shares `lock` & persists to `ctx.db`.
+    let scope_ok = std::sync::Arc::new(crate::router::cache_notifications::DispatchScope::new(
+        Some(char_id),
+        &*ctx.pending_notifications,
+        &ctx.notify_tx,
+    ));
+    let scoped_ok = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope_ok));
+    {
+        let mut cw = scoped_ok.crimewatch.write().expect("crimewatch write");
+        cw.get_or_create(target_id).suspect_flag_until_unix = 1_750_001_234;
+    }
+    assert_eq!(
+        ctx.crimewatch
+            .state_of(target_id)
+            .map(|s| s.suspect_flag_until_unix),
+        Some(1_750_001_234)
+    );
+
+    // 2. Poisoned outer `DispatchScope` blocks `scoped_ctx.crimewatch` mutations
+    //    across both `try_with_mut_crimewatch` and `write()` (`CrimeWatchWriteGuard::drop`).
+    let scope_poison = std::sync::Arc::new(crate::router::cache_notifications::DispatchScope::new(
+        Some(char_id),
+        &*ctx.pending_notifications,
+        &ctx.notify_tx,
+    ));
+    let scoped_poison = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope_poison));
+    scoped_poison
+        .db
+        .set_fault_plan_for_test(eve_db::TxFaultPlan::FailAtCommit);
+    let _: Result<(), String> = scoped_poison.db.try_with_mut_snapshot(|s| {
+        s.char_notes.insert((char_id, 15833), "cw_poison".into());
+        Ok(())
+    });
+
+    let cw_try_err: Result<(), String> = scoped_poison.crimewatch.try_with_mut_crimewatch(|dir| {
+        dir.get_or_create(target_id).criminal_flag_until_unix = 9_999_999;
+        Ok(())
+    });
+    let cw_err_msg = cw_try_err.expect_err("poisoned DispatchScope must block try_with_mut_crimewatch");
+    assert!(
+        cw_err_msg.contains("dispatch transaction aborted due to earlier persistence failure"),
+        "unexpected crimewatch poison error: {cw_err_msg}"
+    );
+    let cw_guard_drop = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut cw = scoped_poison.crimewatch.write().expect("write guard");
+        cw.get_or_create(target_id).criminal_flag_until_unix = 8_888_888;
+    }));
+    assert!(
+        cw_guard_drop.is_err(),
+        "poisoned DispatchScope must abort CrimeWatchWriteGuard::drop commit"
+    );
+    assert_eq!(
+        ctx.crimewatch
+            .state_of(target_id)
+            .map(|s| s.criminal_flag_until_unix)
+            .unwrap_or(0),
+        0
+    );
+    let _ = scope_poison.take_tx_error();
+    scope_poison.discard_staged_notifications();
+
+    // 3. A SQLite `TxError` inside `scoped_ctx.crimewatch.try_with_mut_crimewatch` records onto
+    //    `DispatchScope`, poisons subsequent `dispatch_rpc` execution, and discards staged notifications (#874, BF-02).
+    let scope_err = std::sync::Arc::new(crate::router::cache_notifications::DispatchScope::new(
+        Some(char_id),
+        &*ctx.pending_notifications,
+        &ctx.notify_tx,
+    ));
+    let scoped_err = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope_err));
+    scoped_err.notify(
+        crate::router::NotificationTarget::Character(char_id),
+        "CrimewatchStagedBeforeFail",
+        "charid",
+        vec![],
+    );
+    scoped_err
+        .db
+        .set_fault_plan_for_test(eve_db::TxFaultPlan::FailAtCommit);
+    let ignored_cw_err: Result<(), String> = scoped_err.crimewatch.try_with_mut_crimewatch(|dir| {
+        dir.get_or_create(target_id).criminal_flag_until_unix = 7_777_777;
+        Ok(())
+    });
+    assert!(ignored_cw_err.is_err());
+    assert!(
+        eve_db::DispatchTxScope::check_tx_poisoned(scope_err.as_ref()).is_some(),
+        "TxError inside scoped crimewatch must poison DispatchScope"
+    );
+    let nested_err = scoped_err
+        .dispatch_rpc(&mut sess, "petitioner", None, "MayPetition", &[], &kw, None)
+        .await
+        .expect_err("poison recorded by crimewatch must block subsequent dispatch_rpc writes");
+    assert!(
+        nested_err
+            .message
+            .contains("dispatch transaction aborted due to earlier persistence failure"),
+        "expected crimewatch poison error, got: {nested_err:?}"
+    );
+    let taken = scope_err.take_tx_error().expect("recorded TxError tuple");
+    assert_eq!(taken.0, "PersistenceFailure");
+    scope_err.discard_staged_notifications();
+    assert!(ctx.drain_notifications_for_char(char_id).is_empty());
+    assert_eq!(
+        ctx.crimewatch
+            .state_of(target_id)
+            .map(|s| s.criminal_flag_until_unix)
+            .unwrap_or(0),
+        0
+    );
+}

@@ -434,10 +434,13 @@ impl ServerContext {
         scope: Arc<crate::router::cache_notifications::DispatchScope>,
     ) -> Self {
         let mut cloned = self.clone();
-        cloned.db = Arc::new(
+        let scoped_db = Arc::new(
             self.db
                 .with_dispatch_scope(scope as Arc<dyn eve_db::DispatchTxScope>),
         );
+        cloned.db = Arc::clone(&scoped_db);
+        cloned.quasar_gateway = Arc::new(self.quasar_gateway.with_db(Arc::clone(&scoped_db)));
+        cloned.crimewatch = Arc::new(self.crimewatch.with_db(Arc::clone(&scoped_db)));
         cloned
     }
 
@@ -898,12 +901,23 @@ impl ServerContext {
         crate::services::quasar_cosmetics_live::install_macho_notify_sink(&ctx);
         {
             let ctx_weak = ctx.downgrade();
+            let ctx_weak_legacy = ctx_weak.clone();
+            let db_sink: crate::quasar_gateway::UiViewActivatedDbSink =
+                Arc::new(move |db, session, view_name| {
+                    if let Some(ctx) = ctx_weak.upgrade() {
+                        ctx.handle_quasar_ui_view_activated_with_db(db, session, view_name);
+                    }
+                });
             let sink: crate::quasar_gateway::UiViewActivatedSink =
                 Arc::new(move |session, view_name| {
-                    if let Some(ctx) = ctx_weak.upgrade() {
+                    if let Some(ctx) = ctx_weak_legacy.upgrade() {
                         ctx.handle_quasar_ui_view_activated(session, view_name);
                     }
                 });
+            *ctx.quasar_gateway
+                .ui_view_activated_db_sink
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = Some(db_sink);
             *ctx.quasar_gateway
                 .ui_view_activated_sink
                 .write()
@@ -1508,6 +1522,15 @@ impl ServerContext {
         session: &eve_machonet::SessionState,
         view_unique_name: &str,
     ) {
+        self.handle_quasar_ui_view_activated_with_db(&self.db, session, view_unique_name);
+    }
+
+    pub fn handle_quasar_ui_view_activated_with_db(
+        &self,
+        db: &eve_db::WorldRepository,
+        session: &eve_machonet::SessionState,
+        view_unique_name: &str,
+    ) {
         let clears_ballpark = matches!(
             view_unique_name.trim().to_ascii_lowercase().as_str(),
             "hangar" | "station" | "charsel" | "charactercreation" | "login" | "dockpanelview"
@@ -1518,7 +1541,7 @@ impl ServerContext {
         let Some(uid) = session.user_id else {
             return;
         };
-        let Some(os) = self.db.get_online_session(uid) else {
+        let Some(os) = db.get_online_session(uid) else {
             return;
         };
         let Some(cid) = os.character_id else {
@@ -1527,7 +1550,7 @@ impl ServerContext {
         if session.character_id != Some(cid) {
             return;
         }
-        let docked_in_structure = self.db.with_snapshot(|s| {
+        let docked_in_structure = db.with_snapshot(|s| {
             s.characters.get(&cid).is_some_and(|c| {
                 c.user_id == uid && c.station_id.is_none() && c.structure_id.is_some()
             })
