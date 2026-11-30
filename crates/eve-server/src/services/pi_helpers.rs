@@ -9,9 +9,62 @@ use crate::services::industry_pi::{
     pi_schematic_recipe,
 };
 use eve_db::{IskCents, PlanetaryColonyRecord, WorldStateSnapshot};
-use eve_proto::{BridgeRpcError, ItemQty, ItemQtyError, PyRep};
+use eve_proto::{
+    BridgeRpcError, ClientError, InternalFaultKind, ItemQty, ItemQtyError, PyRep, RpcFault,
+    UserErrorArg, UserErrorKey,
+};
 use eve_sde::TypeId;
 use std::collections::{BTreeMap, HashMap};
+
+pub(crate) struct PiTxFault(pub(crate) RpcFault);
+
+impl eve_db::FromWalError for PiTxFault {
+    fn from_wal_error(err: String) -> Self {
+        Self(RpcFault::internal(
+            InternalFaultKind::Database,
+            format!("PersistenceFailure: {err}"),
+        ))
+    }
+}
+
+impl From<RpcFault> for PiTxFault {
+    #[inline]
+    fn from(fault: RpcFault) -> Self {
+        Self(fault)
+    }
+}
+
+pub(crate) fn try_pi_mut_snapshot<T>(
+    db: &eve_db::WorldRepository,
+    f: impl FnOnce(&mut WorldStateSnapshot) -> Result<T, RpcFault>,
+) -> Result<T, RpcFault> {
+    db.try_with_mut_snapshot(|snap| f(snap).map_err(PiTxFault))
+        .map_err(|e| e.0)
+}
+
+pub(crate) fn require_pi_character(
+    session: &eve_machonet::SessionState,
+) -> Result<(u64, i64), RpcFault> {
+    let uid = session.user_id.ok_or_else(|| {
+        RpcFault::session_mismatch("Unauthorized: authentication required before calling this service")
+    })?;
+    let cid = session.character_id.ok_or_else(|| {
+        RpcFault::session_mismatch(
+            "CharacterNotSelected: character selection required before calling this service",
+        )
+    })?;
+    Ok((uid, cid))
+}
+
+pub(crate) fn require_pi_gm(session: &eve_machonet::SessionState) -> Result<(), RpcFault> {
+    if !ServerContext::has_canonical_gm_role(session) {
+        return Err(RpcFault::internal(
+            InternalFaultKind::PermissionDenied,
+            "GM/Admin role required for planetary GM command",
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
 pub struct PiPinState {
@@ -159,22 +212,38 @@ pub fn is_valid_pi_commodity_type(sde: &eve_sde::SdeRegistry, type_id: TypeId) -
         .any(|s| s.types.iter().any(|entry| entry.type_id == type_id))
 }
 
-/// Validates that `type_id` is a valid PI commodity/resource type; otherwise returns `InvalidCommodity`.
+/// Validates that `type_id` is a valid PI commodity/resource type, returning a closed [`RpcFault`].
+pub(crate) fn ensure_valid_pi_commodity_type_fault(
+    sde: &eve_sde::SdeRegistry,
+    type_id: TypeId,
+) -> Result<(), RpcFault> {
+    if is_valid_pi_commodity_type(sde, type_id) {
+        Ok(())
+    } else {
+        Err(RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            format!("Type {type_id} is not a valid planetary resource or planetary commodity"),
+        ))
+    }
+}
+
+/// Validates that `type_id` is a valid PI commodity/resource type; legacy `BridgeRpcError`
+/// boundary wrapper for external non-PI callers (e.g. `fitting_containers_ships_ops`).
 pub fn ensure_valid_pi_commodity_type(
     sde: &eve_sde::SdeRegistry,
     type_id: TypeId,
 ) -> Result<(), BridgeRpcError> {
-    if is_valid_pi_commodity_type(sde, type_id) {
-        Ok(())
-    } else {
-        Err(BridgeRpcError {
-            code: "InvalidCommodity".into(),
-            message: format!(
-                "Type {type_id} is not a valid planetary resource or planetary commodity"
-            ),
-            client_error: None,
-        })
-    }
+    ensure_valid_pi_commodity_type_fault(sde, type_id).map_err(|fault| {
+        let err = fault.into_bridge_rpc_error();
+        BridgeRpcError::with_client_error(
+            "InvalidCommodity",
+            err.message,
+            err.client_error
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(|| ClientError::Internal("InvalidCommodity".into())),
+        )
+    })
 }
 
 pub fn pin_storage_capacity_m3(sde: &eve_sde::SdeRegistry, type_id: TypeId) -> f64 {
@@ -256,22 +325,22 @@ pub fn pi_network_note_id(char_id: i64, planet_id: i64) -> i64 {
     -((mixed as i64).max(1) + 3_000_000_000_000)
 }
 
-pub fn has_pi_link_path(links: &[PiLinkState], path: &[i64], transfer_vol_m3: f64) -> Result<(), BridgeRpcError> {
+pub(crate) fn has_pi_link_path_fault(
+    links: &[PiLinkState],
+    path: &[i64],
+    transfer_vol_m3: f64,
+) -> Result<(), RpcFault> {
     if path.len() < 2 {
-        return Err(BridgeRpcError {
-            code: "InvalidTransferSource".into(),
-            message: "Source and destination pin must be distinct".into(),
-            client_error: None,
-        });
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::CreateRouteTooShort,
+        )));
     }
     let src = path[0];
     let dst = *path.last().unwrap();
     if src == dst {
-        return Err(BridgeRpcError {
-            code: "InvalidTransferSource".into(),
-            message: "Source and destination pin must be distinct".into(),
-            client_error: None,
-        });
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::CannotLinkPinsToThemselves,
+        )));
     }
 
     let hops: Vec<(i64, i64)> = if path.len() > 2 {
@@ -310,11 +379,9 @@ pub fn has_pi_link_path(links: &[PiLinkState], path: &[i64], transfer_vol_m3: f6
             }
         }
         if !found {
-            return Err(BridgeRpcError {
-                code: "NoLinkBetweenPins".into(),
-                message: format!("No link or route path exists between pin {src} and pin {dst}"),
-                client_error: None,
-            });
+            return Err(RpcFault::client(ClientError::user(
+                UserErrorKey::RouteFailedValidationLinkDoesNotExist,
+            )));
         }
         let mut curr = dst;
         let mut resolved = vec![curr];
@@ -327,14 +394,17 @@ pub fn has_pi_link_path(links: &[PiLinkState], path: &[i64], transfer_vol_m3: f6
     };
 
     for (u, v) in hops {
-        let link = links.iter().find(|l| {
-            (l.source_pin_id == u && l.dest_pin_id == v)
-                || (l.source_pin_id == v && l.dest_pin_id == u)
-        }).ok_or_else(|| BridgeRpcError {
-            code: "NoLinkBetweenPins".into(),
-            message: format!("No link exists between hop pin {u} and pin {v}"),
-            client_error: None,
-        })?;
+        let link = links
+            .iter()
+            .find(|l| {
+                (l.source_pin_id == u && l.dest_pin_id == v)
+                    || (l.source_pin_id == v && l.dest_pin_id == u)
+            })
+            .ok_or_else(|| {
+                RpcFault::client(ClientError::user(
+                    UserErrorKey::RouteFailedValidationLinkDoesNotExist,
+                ))
+            })?;
 
         let effective_bw = if link.bandwidth > 0.0 {
             link.bandwidth
@@ -343,17 +413,21 @@ pub fn has_pi_link_path(links: &[PiLinkState], path: &[i64], transfer_vol_m3: f6
         };
 
         if transfer_vol_m3 > effective_bw + 1e-6 {
-            return Err(BridgeRpcError {
-                code: "InsufficientLinkBandwidth".into(),
-                message: format!(
-                    "Link between pin {u} and pin {v} bandwidth ({effective_bw:.1} m3) is insufficient for transfer volume ({transfer_vol_m3:.1} m3)"
-                ),
-                client_error: None,
-            });
+            return Err(RpcFault::client(ClientError::user(
+                UserErrorKey::RouteFailedValidationNoBandwidthAvailable,
+            )));
         }
     }
 
     Ok(())
+}
+
+pub fn has_pi_link_path(
+    links: &[PiLinkState],
+    path: &[i64],
+    transfer_vol_m3: f64,
+) -> Result<(), BridgeRpcError> {
+    has_pi_link_path_fault(links, path, transfer_vol_m3).map_err(RpcFault::into_bridge_rpc_error)
 }
 
 pub fn load_pi_network(
@@ -1148,7 +1222,7 @@ pub(crate) fn colony_sim_baseline(
 
 pub fn sync_character_pi_colonies_on_login(ctx: &ServerContext, char_id: i64) {
     let now_unix = ctx.now_unix();
-    let _ = ctx.db.try_with_mut_snapshot(|snap| -> Result<(), BridgeRpcError> {
+    let _ = try_pi_mut_snapshot(&ctx.db, |snap| {
         let keys: Vec<(i64, i64)> = snap
             .planetary_colonies
             .keys()
@@ -1362,11 +1436,11 @@ pub fn save_orbital_settings(snap: &mut eve_db::WorldStateSnapshot, planet_or_or
     }
 }
 
-pub fn resolve_character_orbital_access_and_tax(
+pub(crate) fn resolve_character_orbital_access_and_tax_fault(
     snap: &eve_db::WorldStateSnapshot,
     char_id: i64,
     planet_id: i64,
-) -> Result<(f64, TypeId), eve_proto::BridgeRpcError> {
+) -> Result<(f64, TypeId), RpcFault> {
     let Some(cfg) = load_orbital_settings(snap, planet_id) else {
         return Ok((0.05, 2233));
     };
@@ -1378,16 +1452,21 @@ pub fn resolve_character_orbital_access_and_tax(
     if char_corp == cfg.owner_corp_id || char_id == cfg.owner_corp_id {
         return Ok((cfg.corporation_tax_rate, cfg.orbital_type_id));
     }
+    let owner_corp_name = snap
+        .corporations
+        .get(&cfg.owner_corp_id)
+        .map(|c| c.name.as_str())
+        .unwrap_or("Customs Office Owner")
+        .to_owned();
     let char_alliance = snap.corporations.get(&char_corp).and_then(|c| c.alliance_id);
     let owner_alliance = snap.corporations.get(&cfg.owner_corp_id).and_then(|c| c.alliance_id);
     if let (Some(ca), Some(oa)) = (char_alliance, owner_alliance) {
         if ca == oa {
             if !cfg.allow_alliance {
-                return Err(eve_proto::BridgeRpcError {
-                    code: "CustomsOfficeAccessDenied".into(),
-                    message: format!("Customs Office on planet {planet_id} denies alliance access"),
-                    client_error: None,
-                });
+                return Err(RpcFault::client(ClientError::user_with_args(
+                    UserErrorKey::PortStandingCheckFail,
+                    [("corpName", UserErrorArg::Str(owner_corp_name))],
+                )));
             }
             return Ok((cfg.alliance_tax_rate, cfg.orbital_type_id));
         }
@@ -1396,14 +1475,10 @@ pub fn resolve_character_orbital_access_and_tax(
         .and_then(|c| c.standings.get(&cfg.owner_corp_id).copied())
         .unwrap_or(0.0);
     if !cfg.allow_standings || standing < cfg.minimum_standing {
-        return Err(eve_proto::BridgeRpcError {
-            code: "CustomsOfficeAccessDenied".into(),
-            message: format!(
-                "Customs Office / Skyhook on planet {planet_id} denies access (standing {standing:.1} < minimum {:.1})",
-                cfg.minimum_standing
-            ),
-            client_error: None,
-        });
+        return Err(RpcFault::client(ClientError::user_with_args(
+            UserErrorKey::PortStandingCheckFail,
+            [("corpName", UserErrorArg::Str(owner_corp_name))],
+        )));
     }
     let rate = if standing > 5.0 {
         cfg.standing_high_tax_rate
@@ -1419,43 +1494,55 @@ pub fn resolve_character_orbital_access_and_tax(
     Ok((rate, cfg.orbital_type_id))
 }
 
-pub fn upgrade_command_center_logic(
+pub fn resolve_character_orbital_access_and_tax(
+    snap: &eve_db::WorldStateSnapshot,
+    char_id: i64,
+    planet_id: i64,
+) -> Result<(f64, TypeId), BridgeRpcError> {
+    resolve_character_orbital_access_and_tax_fault(snap, char_id, planet_id)
+        .map_err(RpcFault::into_bridge_rpc_error)
+}
+
+pub(crate) fn upgrade_command_center_logic_fault(
     snap: &mut WorldStateSnapshot,
     char_id: i64,
     planet_id: i64,
     target_level: u8,
-) -> Result<PyRep, BridgeRpcError> {
+) -> Result<PyRep, RpcFault> {
     let Some(col) = snap.planetary_colonies.get(&(char_id, planet_id)) else {
-        return Err(BridgeRpcError {
-            code: "ColonyNotFound".into(),
-            message: format!("No colony found for character {char_id} on planet {planet_id}"),
-            client_error: None,
-        });
+        return Err(RpcFault::internal(
+            InternalFaultKind::NotFound,
+            format!("No colony found for character {char_id} on planet {planet_id}"),
+        ));
     };
     if target_level <= col.command_center_level {
-        return Err(BridgeRpcError {
-            code: "InvalidCommandCenterLevel".into(),
-            message: format!("Target level {target_level} must be greater than current level {}", col.command_center_level),
-            client_error: None,
-        });
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            format!(
+                "Target level {target_level} must be greater than current level {}",
+                col.command_center_level
+            ),
+        ));
     }
     let cc_skill_lvl = snap.skills.get(&char_id).and_then(|m| m.get(&2505)).map(|s| s.level).unwrap_or(0);
     if cc_skill_lvl < target_level {
-        return Err(BridgeRpcError {
-            code: "MissingSkillForCommandCenterUpgrade".into(),
-            message: format!("Command Center upgrade to level {target_level} requires Command Center Upgrades skill (2505) >= {target_level} (current: {cc_skill_lvl})"),
-            client_error: None,
-        });
+        return Err(RpcFault::client(ClientError::user_with_args(
+            UserErrorKey::CantUpgradeCommandCenterSkillRequired,
+            [
+                ("skillName", UserErrorArg::Str("Command Center Upgrades".to_owned())),
+                ("requestedLevel", UserErrorArg::Str(target_level.to_string())),
+                ("currentLevel", UserErrorArg::Str(cc_skill_lvl.to_string())),
+            ],
+        )));
     }
     let upgrade_cost_isk = cc_upgrade_cost_isk(col.command_center_level, target_level);
     let upgrade_cost_cents = IskCents::from_f64_isk(upgrade_cost_isk);
     if let Some(ch) = snap.characters.get_mut(&char_id) {
         if ch.balance < upgrade_cost_cents {
-            return Err(BridgeRpcError {
-                code: "InsufficientFunds".into(),
-                message: format!("Insufficient funds for command center upgrade ({upgrade_cost_isk:.2} ISK required)"),
-                client_error: None,
-            });
+            return Err(RpcFault::client(ClientError::user_with_args(
+                UserErrorKey::CannotBuildNotEnoughCash,
+                [("cost", UserErrorArg::IskCents(upgrade_cost_cents))],
+            )));
         }
         ch.balance = ch.balance.checked_sub(upgrade_cost_cents).unwrap_or(IskCents(0));
         let bal_after = ch.balance;
@@ -1480,6 +1567,16 @@ pub fn upgrade_command_center_logic(
         ("cpuMax", PyRep::Real(new_cpu_max)),
         ("powergridMax", PyRep::Real(new_pg_max)),
     ]))
+}
+
+pub fn upgrade_command_center_logic(
+    snap: &mut WorldStateSnapshot,
+    char_id: i64,
+    planet_id: i64,
+    target_level: u8,
+) -> Result<PyRep, BridgeRpcError> {
+    upgrade_command_center_logic_fault(snap, char_id, planet_id, target_level)
+        .map_err(RpcFault::into_bridge_rpc_error)
 }
 
 fn item_matches_pi_import_location(
@@ -1521,7 +1618,7 @@ fn item_matches_pi_import_location(
 
 /// Validates and plans stack consumptions for importing `qty` units of `type_id` into a colony
 /// without mutating `snap`. Rejects singletons, BPCs, dynamic/mutated items, and overflow slices.
-pub fn plan_pi_import_consumptions(
+pub(crate) fn plan_pi_import_consumptions_fault(
     snap: &WorldStateSnapshot,
     char_id: i64,
     planet_id: i64,
@@ -1530,9 +1627,9 @@ pub fn plan_pi_import_consumptions(
     ship_id_opt: Option<i64>,
     station_id_opt: Option<i64>,
     structure_id_opt: Option<i64>,
-) -> Result<Vec<(i64, i32)>, BridgeRpcError> {
+) -> Result<Vec<(i64, i32)>, RpcFault> {
     let total_qty = ItemQty::try_from_u64(qty)
-        .map_err(|e| e.into_rpc_error("InvalidCommodityQuantity"))?;
+        .map_err(|e| RpcFault::internal(InternalFaultKind::InvalidArgument, e.to_string()))?;
 
     let opts = eve_db::ConsumeExactOptions::for_character_commodity(char_id);
     let mut matching_item_ids: Vec<i64> = Vec::new();
@@ -1571,39 +1668,29 @@ pub fn plan_pi_import_consumptions(
 
     if total_available == 0 {
         if let Some(reason) = first_invalid_state_err {
-            return Err(BridgeRpcError {
-                code: "InvalidCommodityItemState".into(),
-                message: format!(
+            return Err(RpcFault::internal(
+                InternalFaultKind::InvalidState,
+                format!(
                     "Commodity item type {type_id} cannot be imported because matching items are non-stackable or modified ({reason})"
                 ),
-                client_error: None,
-            });
+            ));
         }
-        return Err(BridgeRpcError {
-            code: "ItemNotFound".into(),
-            message: format!(
-                "Commodity item type {type_id} not found in ship cargo or customs office hangar"
-            ),
-            client_error: None,
-        });
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::ItemNotFound,
+        )));
     }
     if total_available < u128::from(qty) {
         if let Some(reason) = first_invalid_state_err {
-            return Err(BridgeRpcError {
-                code: "InvalidCommodityItemState".into(),
-                message: format!(
+            return Err(RpcFault::internal(
+                InternalFaultKind::InvalidState,
+                format!(
                     "Available stackable commodity quantity ({total_available}) is less than required import quantity ({qty}); ineligible items skipped ({reason})"
                 ),
-                client_error: None,
-            });
+            ));
         }
-        return Err(BridgeRpcError {
-            code: "InsufficientCommodityQuantity".into(),
-            message: format!(
-                "Available quantity ({total_available}) is less than required import quantity ({qty})"
-            ),
-            client_error: None,
-        });
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::NeedMoreItems,
+        )));
     }
 
     let mut plan = Vec::with_capacity(matching_item_ids.len());
@@ -1621,22 +1708,60 @@ pub fn plan_pi_import_consumptions(
         let take_u64 = avail_qty.as_u64().min(remaining);
         let take = ItemQty::try_from_u64(take_u64)
             .and_then(ItemQty::try_into_stack_i32)
-            .map_err(|e| e.into_rpc_error("InvalidCommodityQuantity"))?;
+            .map_err(|e| RpcFault::internal(InternalFaultKind::InvalidArgument, e.to_string()))?;
         plan.push((iid, take));
         remaining -= take_u64;
     }
 
     if remaining != 0 {
-        return Err(BridgeRpcError {
-            code: "InsufficientCommodityQuantity".into(),
-            message: format!(
-                "Unable to allocate full import quantity ({qty}); {remaining} remaining"
-            ),
-            client_error: None,
-        });
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::NeedMoreItems,
+        )));
     }
 
     Ok(plan)
+}
+
+/// Validates and plans stack consumptions for importing `qty` units of `type_id` into a colony
+/// without mutating `snap`. Rejects singletons, BPCs, dynamic/mutated items, and overflow slices.
+pub fn plan_pi_import_consumptions(
+    snap: &WorldStateSnapshot,
+    char_id: i64,
+    planet_id: i64,
+    type_id: TypeId,
+    qty: u64,
+    ship_id_opt: Option<i64>,
+    station_id_opt: Option<i64>,
+    structure_id_opt: Option<i64>,
+) -> Result<Vec<(i64, i32)>, BridgeRpcError> {
+    plan_pi_import_consumptions_fault(
+        snap,
+        char_id,
+        planet_id,
+        type_id,
+        qty,
+        ship_id_opt,
+        station_id_opt,
+        structure_id_opt,
+    )
+    .map_err(RpcFault::into_bridge_rpc_error)
+}
+
+/// Applies a pre-validated consumption plan generated by [`plan_pi_import_consumptions`].
+pub(crate) fn apply_pi_import_consumptions_fault(
+    snap: &mut WorldStateSnapshot,
+    char_id: i64,
+    plan: &[(i64, i32)],
+) -> Result<(), RpcFault> {
+    let opts = eve_db::ConsumeExactOptions::for_character_commodity(char_id);
+    for &(iid, take) in plan {
+        if take <= 0 {
+            continue;
+        }
+        snap.consume_exact_item_quantity(iid, take, opts)
+            .map_err(|e| RpcFault::internal(InternalFaultKind::InvalidState, e.to_string()))?;
+    }
+    Ok(())
 }
 
 /// Applies a pre-validated consumption plan generated by [`plan_pi_import_consumptions`].
@@ -1645,19 +1770,31 @@ pub fn apply_pi_import_consumptions(
     char_id: i64,
     plan: &[(i64, i32)],
 ) -> Result<(), BridgeRpcError> {
-    let opts = eve_db::ConsumeExactOptions::for_character_commodity(char_id);
-    for &(iid, take) in plan {
-        if take <= 0 {
-            continue;
-        }
-        snap.consume_exact_item_quantity(iid, take, opts)
-            .map_err(|e| BridgeRpcError {
-                code: "InventoryError".into(),
-                message: e.to_string(),
-                client_error: None,
-            })?;
-    }
-    Ok(())
+    apply_pi_import_consumptions_fault(snap, char_id, plan)
+        .map_err(RpcFault::into_bridge_rpc_error)
+}
+
+pub(crate) fn consume_pi_import_commodities_fault(
+    snap: &mut WorldStateSnapshot,
+    char_id: i64,
+    planet_id: i64,
+    type_id: TypeId,
+    qty: u64,
+    ship_id_opt: Option<i64>,
+    station_id_opt: Option<i64>,
+    structure_id_opt: Option<i64>,
+) -> Result<(), RpcFault> {
+    let plan = plan_pi_import_consumptions_fault(
+        snap,
+        char_id,
+        planet_id,
+        type_id,
+        qty,
+        ship_id_opt,
+        station_id_opt,
+        structure_id_opt,
+    )?;
+    apply_pi_import_consumptions_fault(snap, char_id, &plan)
 }
 
 pub fn consume_pi_import_commodities(
@@ -1670,7 +1807,7 @@ pub fn consume_pi_import_commodities(
     station_id_opt: Option<i64>,
     structure_id_opt: Option<i64>,
 ) -> Result<(), BridgeRpcError> {
-    let plan = plan_pi_import_consumptions(
+    consume_pi_import_commodities_fault(
         snap,
         char_id,
         planet_id,
@@ -1679,77 +1816,91 @@ pub fn consume_pi_import_commodities(
         ship_id_opt,
         station_id_opt,
         structure_id_opt,
-    )?;
-    apply_pi_import_consumptions(snap, char_id, &plan)
+    )
+    .map_err(RpcFault::into_bridge_rpc_error)
 }
 
 /// Parses a `{typeID: quantity}` `PyRep::Dict` or `PyRep::KeyVal` commodity map.
-pub fn parse_pi_commodities_map(rep: &PyRep) -> Result<BTreeMap<TypeId, u64>, BridgeRpcError> {
+pub(crate) fn parse_pi_commodities_map_fault(
+    rep: &PyRep,
+) -> Result<BTreeMap<TypeId, u64>, RpcFault> {
     let mut comm_map: BTreeMap<TypeId, u64> = BTreeMap::new();
-    let add_entry = |map: &mut BTreeMap<TypeId, u64>, tid_raw: i64, qty_raw: i64| -> Result<(), BridgeRpcError> {
-        let tid = u32::try_from(tid_raw).map_err(|_| BridgeRpcError {
-            code: "InvalidCommodity".into(),
-            message: format!("Commodity type ID {tid_raw} out of range"),
-            client_error: None,
+    let add_entry = |map: &mut BTreeMap<TypeId, u64>, tid_raw: i64, qty_raw: i64| -> Result<(), RpcFault> {
+        let tid = u32::try_from(tid_raw).map_err(|_| {
+            RpcFault::internal(
+                InternalFaultKind::InvalidArgument,
+                format!("Commodity type ID {tid_raw} out of range"),
+            )
         })?;
         let qty = ItemQty::try_from_i64(qty_raw)
-            .map_err(|e| e.into_rpc_error("InvalidCommodityQuantity"))?;
+            .map_err(|e| RpcFault::internal(InternalFaultKind::InvalidArgument, e.to_string()))?;
         let slot = map.entry(tid).or_insert(0);
         *slot = slot.checked_add(qty.as_u64()).ok_or_else(|| {
-            ItemQtyError::Overflow.into_rpc_error("InvalidCommodityQuantity")
+            RpcFault::internal(
+                InternalFaultKind::InvalidArgument,
+                ItemQtyError::Overflow.to_string(),
+            )
         })?;
         Ok(())
     };
     match rep {
         PyRep::Dict(entries) => {
             for (k, v) in entries {
-                let tid_raw = k.as_i64().ok_or_else(|| BridgeRpcError {
-                    code: "InvalidCommodity".into(),
-                    message: "Commodity type ID must be an integer".into(),
-                    client_error: None,
+                let tid_raw = k.as_i64().ok_or_else(|| {
+                    RpcFault::internal(
+                        InternalFaultKind::InvalidArgument,
+                        "Commodity type ID must be an integer",
+                    )
                 })?;
-                let qty_raw = v.as_i64().ok_or_else(|| BridgeRpcError {
-                    code: "InvalidCommodityQuantity".into(),
-                    message: "Commodity quantity must be an integer".into(),
-                    client_error: None,
+                let qty_raw = v.as_i64().ok_or_else(|| {
+                    RpcFault::internal(
+                        InternalFaultKind::InvalidArgument,
+                        "Commodity quantity must be an integer",
+                    )
                 })?;
                 add_entry(&mut comm_map, tid_raw, qty_raw)?;
             }
         }
         PyRep::KeyVal(entries) => {
             for (k, v) in entries {
-                let tid_raw = k.parse::<i64>().map_err(|_| BridgeRpcError {
-                    code: "InvalidCommodity".into(),
-                    message: "Commodity type ID must be an integer".into(),
-                    client_error: None,
+                let tid_raw = k.parse::<i64>().map_err(|_| {
+                    RpcFault::internal(
+                        InternalFaultKind::InvalidArgument,
+                        "Commodity type ID must be an integer",
+                    )
                 })?;
-                let qty_raw = v.as_i64().ok_or_else(|| BridgeRpcError {
-                    code: "InvalidCommodityQuantity".into(),
-                    message: "Commodity quantity must be an integer".into(),
-                    client_error: None,
+                let qty_raw = v.as_i64().ok_or_else(|| {
+                    RpcFault::internal(
+                        InternalFaultKind::InvalidArgument,
+                        "Commodity quantity must be an integer",
+                    )
                 })?;
                 add_entry(&mut comm_map, tid_raw, qty_raw)?;
             }
         }
         _ => {
-            return Err(BridgeRpcError {
-                code: "InvalidCommodity".into(),
-                message: "Commodities argument must be a dict mapping typeID to quantity".into(),
-                client_error: None,
-            });
+            return Err(RpcFault::internal(
+                InternalFaultKind::InvalidArgument,
+                "Commodities argument must be a dict mapping typeID to quantity",
+            ));
         }
     }
     Ok(comm_map)
 }
 
-pub fn user_transfer_commodities_logic(
+/// Parses a `{typeID: quantity}` `PyRep::Dict` or `PyRep::KeyVal` commodity map.
+pub fn parse_pi_commodities_map(rep: &PyRep) -> Result<BTreeMap<TypeId, u64>, BridgeRpcError> {
+    parse_pi_commodities_map_fault(rep).map_err(RpcFault::into_bridge_rpc_error)
+}
+
+pub(crate) fn user_transfer_commodities_logic_fault(
     ctx: &ServerContext,
     snap: &mut WorldStateSnapshot,
     char_id: i64,
     planet_id: i64,
     args: &[PyRep],
     kwargs: &HashMap<String, PyRep>,
-) -> Result<PyRep, BridgeRpcError> {
+) -> Result<PyRep, RpcFault> {
     let (path_list, comms_rep) = if let Some(PyRep::List(path_list)) = args.first() {
         (path_list, args.get(1).or_else(|| kwargs.get("commodities")))
     } else if let Some(PyRep::List(path_list)) = args.get(1) {
@@ -1757,78 +1908,72 @@ pub fn user_transfer_commodities_logic(
     } else if let Some(PyRep::List(path_list)) = kwargs.get("path") {
         (path_list, kwargs.get("commodities"))
     } else {
-        return Err(BridgeRpcError {
-            code: "InvalidTransferParameters".into(),
-            message: "UserTransferCommodities requires (path, commodities) with a pin path list and commodities dict".into(),
-            client_error: None,
-        });
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            "UserTransferCommodities requires (path, commodities) with a pin path list and commodities dict",
+        ));
     };
 
     let path: Vec<i64> = path_list
         .iter()
         .map(|x| {
-            x.as_i64().ok_or_else(|| BridgeRpcError {
-                code: "PinNotFound".into(),
-                message: "Pin IDs in transfer path must be integers".into(),
-                client_error: None,
+            x.as_i64().ok_or_else(|| {
+                RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "Pin IDs in transfer path must be integers",
+                )
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    let comms_rep = comms_rep.ok_or_else(|| BridgeRpcError {
-        code: "InvalidCommodity".into(),
-        message: "UserTransferCommodities requires a commodities dict".into(),
-        client_error: None,
+    let comms_rep = comms_rep.ok_or_else(|| {
+        RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            "UserTransferCommodities requires a commodities dict",
+        )
     })?;
-    let comm_map = parse_pi_commodities_map(comms_rep)?;
+    let comm_map = parse_pi_commodities_map_fault(comms_rep)?;
 
     if path.len() < 2 {
-        return Err(BridgeRpcError {
-            code: "PinNotFound".into(),
-            message: "UserTransferCommodities requires at least source and destination pins".into(),
-            client_error: None,
-        });
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::CreateRouteTooShort,
+        )));
     }
     let src_pin_id = path[0];
     let dst_pin_id = *path.last().unwrap();
     if src_pin_id == dst_pin_id {
-        return Err(BridgeRpcError {
-            code: "InvalidTransferSource".into(),
-            message: "Source and destination pin must be distinct".into(),
-            client_error: None,
-        });
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::CannotLinkPinsToThemselves,
+        )));
     }
 
     if comm_map.is_empty() {
-        return Err(BridgeRpcError {
-            code: "InvalidCommodity".into(),
-            message: "UserTransferCommodities requires at least one commodity to transfer".into(),
-            client_error: None,
-        });
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::PleaseSelectCommoditiesToTransfer,
+        )));
     }
 
     let Some(col) = snap.planetary_colonies.get(&(char_id, planet_id)).cloned() else {
-        return Err(BridgeRpcError {
-            code: "ColonyNotFound".into(),
-            message: format!("No colony found for character {char_id} on planet {planet_id}"),
-            client_error: None,
-        });
+        return Err(RpcFault::internal(
+            InternalFaultKind::NotFound,
+            format!("No colony found for character {char_id} on planet {planet_id}"),
+        ));
     };
     let mut net = load_pi_network(snap, char_id, planet_id, col.command_center_level);
 
-    let src_idx = net.pins.iter().position(|p| p.pin_id == src_pin_id).ok_or_else(|| BridgeRpcError {
-        code: "PinNotFound".into(),
-        message: format!("Source pin {src_pin_id} not found on planet {planet_id}"),
-        client_error: None,
-    })?;
-    let dst_idx = net.pins.iter().position(|p| p.pin_id == dst_pin_id).ok_or_else(|| BridgeRpcError {
-        code: "PinNotFound".into(),
-        message: format!("Destination pin {dst_pin_id} not found on planet {planet_id}"),
-        client_error: None,
-    })?;
+    let src_idx = net
+        .pins
+        .iter()
+        .position(|p| p.pin_id == src_pin_id)
+        .ok_or_else(|| RpcFault::client(ClientError::user(UserErrorKey::PinDoesNotExist)))?;
+    let dst_idx = net
+        .pins
+        .iter()
+        .position(|p| p.pin_id == dst_pin_id)
+        .ok_or_else(|| RpcFault::client(ClientError::user(UserErrorKey::PinDoesNotExist)))?;
 
     for &comm_type_id in comm_map.keys() {
-        ensure_valid_pi_commodity_type(&ctx.sde, comm_type_id)?;
+        ensure_valid_pi_commodity_type_fault(&ctx.sde, comm_type_id)?;
     }
 
     let total_transfer_vol_m3: f64 = comm_map
@@ -1842,26 +1987,38 @@ pub fn user_transfer_commodities_logic(
     let now_unix = ctx.now_unix();
 
     // Verify every hop in path exists and link bandwidth accommodates volume
-    has_pi_link_path(&net.links, &path, total_transfer_vol_m3)?;
+    has_pi_link_path_fault(&net.links, &path, total_transfer_vol_m3)?;
 
-    if net.pins[src_idx].last_expedited_transfer_unix > 0
-        && now_unix < net.pins[src_idx].last_expedited_transfer_unix.saturating_add(cooldown_secs)
-    {
-        return Err(BridgeRpcError {
-            code: "ExpeditedTransferOnCooldown".into(),
-            message: format!("Source pin {src_pin_id} expedited transfer is on cooldown for {cooldown_secs}s"),
-            client_error: None,
-        });
+    let cooldown_end = net.pins[src_idx]
+        .last_expedited_transfer_unix
+        .saturating_add(cooldown_secs);
+    if net.pins[src_idx].last_expedited_transfer_unix > 0 && now_unix < cooldown_end {
+        let rem_secs = cooldown_end.saturating_sub(now_unix);
+        let rem_ticks = i64::try_from(rem_secs)
+            .unwrap_or(i64::MAX / 10_000_000)
+            .saturating_mul(10_000_000);
+        return Err(RpcFault::client(ClientError::user_with_args(
+            UserErrorKey::CannotImportExportActionsThrottled,
+            [("remainingTime", UserErrorArg::Int(rem_ticks))],
+        )));
     }
 
     for (&comm_type_id, &qty) in &comm_map {
-        let src_qty = net.pins[src_idx].contents.get(&comm_type_id).copied().unwrap_or(0);
+        let Some(&src_qty) = net.pins[src_idx].contents.get(&comm_type_id) else {
+            return Err(RpcFault::client(ClientError::user_with_args(
+                UserErrorKey::RouteFailedValidationExpeditedSourceLacksCommodity,
+                [("typeName", UserErrorArg::TypeId(i64::from(comm_type_id)))],
+            )));
+        };
         if src_qty < qty {
-            return Err(BridgeRpcError {
-                code: "InsufficientCommodityStorage".into(),
-                message: format!("Source pin {src_pin_id} has {src_qty} of commodity {comm_type_id}, but {qty} is required"),
-                client_error: None,
-            });
+            let qty_i64 = i64::try_from(qty).unwrap_or(i64::MAX);
+            return Err(RpcFault::client(ClientError::user_with_args(
+                UserErrorKey::RouteFailedValidationExpeditedSourceLacksCommodityQty,
+                [
+                    ("qty", UserErrorArg::Int(qty_i64)),
+                    ("typeName", UserErrorArg::TypeId(i64::from(comm_type_id))),
+                ],
+            )));
         }
     }
 
@@ -1869,25 +2026,30 @@ pub fn user_transfer_commodities_logic(
     let dst_curr_vol = pin_contents_volume_m3(&ctx.sde, &net.pins[dst_idx]);
 
     if dst_curr_vol + total_transfer_vol_m3 > dst_cap_m3 + 1e-6 {
-        return Err(BridgeRpcError {
-            code: "PinStorageFull".into(),
-            message: format!("Expedited transfer volume {total_transfer_vol_m3:.1} m3 exceeds destination pin available capacity"),
-            client_error: None,
-        });
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::ExpeditedTransferNotEnoughSpace,
+        )));
     }
 
     for (&comm_type_id, &qty) in &comm_map {
-        let src_entry = net.pins[src_idx].contents.get_mut(&comm_type_id).ok_or_else(|| BridgeRpcError {
-            code: "InsufficientCommodityStorage".into(),
-            message: format!("Source pin missing commodity {comm_type_id}"),
-            client_error: None,
-        })?;
+        let src_entry = net.pins[src_idx]
+            .contents
+            .get_mut(&comm_type_id)
+            .ok_or_else(|| {
+                RpcFault::client(ClientError::user_with_args(
+                    UserErrorKey::RouteFailedValidationExpeditedSourceLacksCommodity,
+                    [("typeName", UserErrorArg::TypeId(i64::from(comm_type_id)))],
+                ))
+            })?;
         if *src_entry < qty {
-            return Err(BridgeRpcError {
-                code: "InsufficientCommodityStorage".into(),
-                message: format!("Source pin has insufficient commodity {comm_type_id}"),
-                client_error: None,
-            });
+            let qty_i64 = i64::try_from(qty).unwrap_or(i64::MAX);
+            return Err(RpcFault::client(ClientError::user_with_args(
+                UserErrorKey::RouteFailedValidationExpeditedSourceLacksCommodityQty,
+                [
+                    ("qty", UserErrorArg::Int(qty_i64)),
+                    ("typeName", UserErrorArg::TypeId(i64::from(comm_type_id))),
+                ],
+            )));
         }
         if *src_entry == qty {
             net.pins[src_idx].contents.remove(&comm_type_id);
@@ -1895,10 +2057,11 @@ pub fn user_transfer_commodities_logic(
             *src_entry -= qty;
         }
         let dst_entry = net.pins[dst_idx].contents.entry(comm_type_id).or_insert(0);
-        *dst_entry = dst_entry.checked_add(qty).ok_or_else(|| BridgeRpcError {
-            code: "InvalidCommodityQuantity".into(),
-            message: "Destination pin quantity overflow".into(),
-            client_error: None,
+        *dst_entry = dst_entry.checked_add(qty).ok_or_else(|| {
+            RpcFault::internal(
+                InternalFaultKind::InvalidArgument,
+                "Destination pin quantity overflow",
+            )
         })?;
     }
     net.pins[src_idx].last_expedited_transfer_unix = now_unix;
@@ -1909,6 +2072,18 @@ pub fn user_transfer_commodities_logic(
         PyRep::Integer(sim_ret_ft),
         PyRep::Integer(sim_ret_ft),
     ]))
+}
+
+pub fn user_transfer_commodities_logic(
+    ctx: &ServerContext,
+    snap: &mut WorldStateSnapshot,
+    char_id: i64,
+    planet_id: i64,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Result<PyRep, BridgeRpcError> {
+    user_transfer_commodities_logic_fault(ctx, snap, char_id, planet_id, args, kwargs)
+        .map_err(RpcFault::into_bridge_rpc_error)
 }
 
 #[cfg(test)]
@@ -1923,45 +2098,42 @@ mod qty_tests {
     #[test]
     fn pi_commodity_parsing_and_import_planning_enforce_item_qty_bounds() {
         let bad_zero = PyRep::Dict(vec![(PyRep::Integer(34), PyRep::Integer(0))]);
-        assert_eq!(
-            parse_pi_commodities_map(&bad_zero).unwrap_err().code,
-            "InvalidCommodityQuantity"
-        );
+        let bad_zero_err = parse_pi_commodities_map(&bad_zero).unwrap_err();
+        assert_eq!(bad_zero_err.code, InternalFaultKind::InvalidArgument.as_code());
+        assert!(!bad_zero_err.to_client_error_mapped("planetMgr", "UserTransferCommodities").used_unmapped_custom_info_fallback);
+
         let bad_neg = PyRep::Dict(vec![(PyRep::Integer(34), PyRep::Integer(-2))]);
-        assert_eq!(
-            parse_pi_commodities_map(&bad_neg).unwrap_err().code,
-            "InvalidCommodityQuantity"
-        );
+        let bad_neg_err = parse_pi_commodities_map(&bad_neg).unwrap_err();
+        assert_eq!(bad_neg_err.code, InternalFaultKind::InvalidArgument.as_code());
+        assert!(!bad_neg_err.to_client_error_mapped("planetMgr", "UserTransferCommodities").used_unmapped_custom_info_fallback);
+
         let bad_tid = PyRep::Dict(vec![(PyRep::Integer(-1), PyRep::Integer(5))]);
-        assert_eq!(
-            parse_pi_commodities_map(&bad_tid).unwrap_err().code,
-            "InvalidCommodity"
-        );
+        let bad_tid_err = parse_pi_commodities_map(&bad_tid).unwrap_err();
+        assert_eq!(bad_tid_err.code, InternalFaultKind::InvalidArgument.as_code());
+        assert!(!bad_tid_err.to_client_error_mapped("planetMgr", "UserTransferCommodities").used_unmapped_custom_info_fallback);
 
         let db = WorldRepository::with_demo_seed();
         let over_signed_max = u64::try_from(i64::MAX).unwrap() + 1;
         db.with_snapshot(|snap| {
-            assert_eq!(
+            let zero_plan_err =
                 plan_pi_import_consumptions(snap, 90_000_001, 40_009_082, 44, 0, None, None, None)
-                    .unwrap_err()
-                    .code,
-                "InvalidCommodityQuantity"
-            );
-            assert_eq!(
-                plan_pi_import_consumptions(
-                    snap,
-                    90_000_001,
-                    40_009_082,
-                    44,
-                    over_signed_max,
-                    None,
-                    None,
-                    None,
-                )
-                .unwrap_err()
-                .code,
-                "InvalidCommodityQuantity"
-            );
+                    .unwrap_err();
+            assert_eq!(zero_plan_err.code, InternalFaultKind::InvalidArgument.as_code());
+            assert!(zero_plan_err.client_error.is_some());
+
+            let over_plan_err = plan_pi_import_consumptions(
+                snap,
+                90_000_001,
+                40_009_082,
+                44,
+                over_signed_max,
+                None,
+                None,
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(over_plan_err.code, InternalFaultKind::InvalidArgument.as_code());
+            assert!(over_plan_err.client_error.is_some());
         });
 
         let db_multi = WorldRepository::with_demo_seed();

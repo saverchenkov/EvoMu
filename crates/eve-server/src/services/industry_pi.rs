@@ -47,7 +47,9 @@ pub use pi_orbital_registry::*;
 use crate::router::ServerContext;
 use eve_db::IndustryJobRecord;
 use eve_machonet::SessionState;
-use eve_proto::{BridgeRpcError, PyRep};
+use eve_proto::{
+    BridgeRpcError, ClientError, InternalFaultKind, PyRep, RpcFault, UserErrorArg, UserErrorKey,
+};
 use eve_sde::TypeId;
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -82,29 +84,40 @@ pub fn solar_system_jump_distance(ctx: &ServerContext, from_sys: u32, to_sys: u3
     None
 }
 
-pub fn resolve_decryptor_modifiers(
+pub(crate) fn resolve_decryptor_modifiers_fault(
     ctx: &ServerContext,
     decryptor_type_id: TypeId,
-) -> Result<(f64, f64, f64, i32), BridgeRpcError> {
+) -> Result<(f64, f64, f64, i32), RpcFault> {
     let Some(dtype) = ctx.sde.types.get(&decryptor_type_id) else {
-        return Err(BridgeRpcError {
-            code: "InvalidDecryptor".into(),
-            message: format!("Decryptor type {decryptor_type_id} not found in SDE"),
-            client_error: None,
-        });
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            format!("Decryptor type {decryptor_type_id} not found in SDE"),
+        ));
     };
     if dtype.group_id != 1304 {
-        return Err(BridgeRpcError {
-            code: "InvalidDecryptor".into(),
-            message: format!("Type {decryptor_type_id} is not a Decryptor (group 1304)"),
-            client_error: None,
-        });
+        let group_name = ctx
+            .sde
+            .groups
+            .get(&dtype.group_id)
+            .map(|g| g.name.clone())
+            .unwrap_or_else(|| format!("Group {}", dtype.group_id));
+        return Err(RpcFault::client(ClientError::user_with_args(
+            UserErrorKey::RamInventionWrongDecryptor,
+            [("groupName", UserErrorArg::Str(group_name))],
+        )));
     }
     let prob_mult = dtype.default_attributes.get(&1112).copied().filter(|&v| v > 0.0).unwrap_or(1.0);
     let me_mod = dtype.default_attributes.get(&1113).copied().unwrap_or(0.0);
     let te_mod = dtype.default_attributes.get(&1114).copied().unwrap_or(0.0);
     let runs_mod = dtype.default_attributes.get(&1124).copied().unwrap_or(0.0).round() as i32;
     Ok((prob_mult, me_mod, te_mod, runs_mod))
+}
+
+pub fn resolve_decryptor_modifiers(
+    ctx: &ServerContext,
+    decryptor_type_id: TypeId,
+) -> Result<(f64, f64, f64, i32), BridgeRpcError> {
+    resolve_decryptor_modifiers_fault(ctx, decryptor_type_id).map_err(RpcFault::into_bridge_rpc_error)
 }
 
 pub fn format_industry_job_pyrep(j: &IndustryJobRecord, meta: &IndustryJobCostMeta) -> PyRep {
@@ -158,35 +171,42 @@ fn is_corp_industry_job(
 
 /// Verifies that `char_id` is a member of player corporation `target_corp_id` and holds CEO,
 /// `ROLE_DIRECTOR`, or `ROLE_FACTORY_MANAGER` to inspect its corporation industry jobs.
-#[allow(clippy::too_many_arguments)]
-fn verify_corp_industry_job_read_access(
+fn verify_corp_industry_job_read_access_fault(
     ctx: &ServerContext,
     snap: &eve_db::WorldStateSnapshot,
     session: &SessionState,
     char_id: i64,
     target_corp_id: i64,
     now_unix: u64,
-    err_code: &str,
-    deny_message: impl FnOnce() -> String,
-) -> Result<(), BridgeRpcError> {
+) -> Result<(), RpcFault> {
     if eve_db::is_npc_corporation(&ctx.sde, target_corp_id) {
-        return Err(crate::services::account_services::err(err_code, deny_message()));
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::IndustryJobAccessDenied,
+        )));
     }
     if caller_corp_id_db_first(snap, session, char_id) != target_corp_id {
-        return Err(crate::services::account_services::err(err_code, deny_message()));
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::IndustryJobAccessDenied,
+        )));
     }
     let Some(corp) = snap.corporations.get(&target_corp_id) else {
-        return Err(crate::services::account_services::err(err_code, deny_message()));
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::IndustryJobAccessDenied,
+        )));
     };
     if !corp.members.is_empty() && !corp.members.contains(&char_id) {
-        return Err(crate::services::account_services::err(err_code, deny_message()));
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::IndustryJobAccessDenied,
+        )));
     }
     let (is_ceo, eff_roles) =
         snap.effective_corp_roles_at_db(target_corp_id, char_id, None, now_unix);
     let has_factory_access = is_ceo
         || eve_db::corp_roles::has_role(eff_roles, eve_db::corp_roles::ROLE_FACTORY_MANAGER);
     if !has_factory_access {
-        return Err(crate::services::account_services::err(err_code, deny_message()));
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::IndustryJobAccessDenied,
+        )));
     }
     Ok(())
 }
@@ -446,35 +466,37 @@ pub const ATTR_PIN_CYCLE_TIME: u16 = 1643;
 /// (`pinExtractionQuantity` attribute `1642` = `1000` units), and R0 export tax base
 /// (`exportTaxMultiplier` attribute `1641` = `5.0` ISK) for an SDE planet celestial (`group_id == 7`)
 /// via SDE extractor pins (`group_id == 1026`, linked by `planetRestriction` attribute `1632`).
-pub fn resolve_sde_planet_p0_extraction(
+pub(crate) fn resolve_sde_planet_p0_extraction_fault(
     ctx: &ServerContext,
     solar_system_id: u32,
     planet_id: i64,
     requested_resource_or_pin: Option<TypeId>,
-) -> Result<(TypeId, u64, u64, f64), BridgeRpcError> {
+) -> Result<(TypeId, u64, u64, f64), RpcFault> {
     let planet_celestial = ctx
         .sde
         .celestials_in_system(solar_system_id)
         .into_iter()
         .find(|c| c.celestial_id == planet_id && c.group_id == 7)
-        .ok_or_else(|| BridgeRpcError {
-            code: "PlanetNotInCurrentSystem".into(),
-            message: format!(
-                "Planet {planet_id} is not a planet celestial in solar system {solar_system_id}"
-            ),
-            client_error: None,
+        .ok_or_else(|| {
+            RpcFault::internal(
+                InternalFaultKind::InvalidArgument,
+                format!(
+                    "Planet {planet_id} is not a planet celestial in solar system {solar_system_id}"
+                ),
+            )
         })?;
     let planet_type = ctx
         .sde
         .types
         .get(&planet_celestial.type_id)
-        .ok_or_else(|| BridgeRpcError {
-            code: "UnknownPlanetType".into(),
-            message: format!(
-                "Planet type {} not found in SDE types",
-                planet_celestial.type_id
-            ),
-            client_error: None,
+        .ok_or_else(|| {
+            RpcFault::internal(
+                InternalFaultKind::InvalidState,
+                format!(
+                    "Planet type {} not found in SDE types",
+                    planet_celestial.type_id
+                ),
+            )
         })?;
     let restriction_type_id = planet_type
         .variation_parent_type_id
@@ -492,14 +514,13 @@ pub fn resolve_sde_planet_p0_extraction(
         })
         .collect();
     if matching_extractors.is_empty() {
-        return Err(BridgeRpcError {
-            code: "UncolonizablePlanetType".into(),
-            message: format!(
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            format!(
                 "Planet {planet_id} ({}) has no SDE extractor pins with planetRestriction {}",
                 planet_type.name, restriction_type_id
             ),
-            client_error: None,
-        });
+        ));
     }
     matching_extractors.sort_by_key(|t| t.type_id);
     let extractor_type = match requested_resource_or_pin {
@@ -513,13 +534,14 @@ pub fn resolve_sde_planet_p0_extraction(
                         .map(|v| *v as u32)
                         == Some(req_id)
             })
-            .ok_or_else(|| BridgeRpcError {
-                code: "ClientSchematicOverrideForbidden".into(),
-                message: format!(
-                    "Requested type {req_id} is not a valid SDE extractor pin or harvesterType (709) raw P0 resource on planet {planet_id} ({})",
-                    planet_type.name
-                ),
-                client_error: None,
+            .ok_or_else(|| {
+                RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    format!(
+                        "Requested type {req_id} is not a valid SDE extractor pin or harvesterType (709) raw P0 resource on planet {planet_id} ({})",
+                        planet_type.name
+                    ),
+                )
             })?,
     };
     let p0_type_id = extractor_type
@@ -527,58 +549,78 @@ pub fn resolve_sde_planet_p0_extraction(
         .get(&ATTR_HARVESTER_TYPE)
         .map(|v| *v as u32)
         .filter(|&id| id > 0)
-        .ok_or_else(|| BridgeRpcError {
-            code: "MissingPlanetRawResource".into(),
-            message: format!(
-                "Extractor pin {} is missing SDE harvesterType (709) attribute",
-                extractor_type.type_id
-            ),
-            client_error: None,
+        .ok_or_else(|| {
+            RpcFault::internal(
+                InternalFaultKind::InvariantViolation,
+                format!(
+                    "Extractor pin {} is missing SDE harvesterType (709) attribute",
+                    extractor_type.type_id
+                ),
+            )
         })?;
     let p0_qty_per_pin = extractor_type
         .default_attributes
         .get(&ATTR_PIN_EXTRACTION_QUANTITY)
         .map(|v| *v as u64)
         .filter(|&q| q > 0)
-        .ok_or_else(|| BridgeRpcError {
-            code: "MissingPinExtractionQuantity".into(),
-            message: format!(
-                "Extractor pin {} is missing SDE pinExtractionQuantity (1642) attribute",
-                extractor_type.type_id
-            ),
-            client_error: None,
+        .ok_or_else(|| {
+            RpcFault::internal(
+                InternalFaultKind::InvariantViolation,
+                format!(
+                    "Extractor pin {} is missing SDE pinExtractionQuantity (1642) attribute",
+                    extractor_type.type_id
+                ),
+            )
         })?;
     let cycle_secs = extractor_type
         .default_attributes
         .get(&ATTR_PIN_CYCLE_TIME)
         .map(|v| *v as u64)
         .filter(|&c| c > 0)
-        .ok_or_else(|| BridgeRpcError {
-            code: "MissingPinCycleTime".into(),
-            message: format!(
-                "Extractor pin {} is missing SDE pinCycleTime (1643) attribute",
-                extractor_type.type_id
-            ),
-            client_error: None,
+        .ok_or_else(|| {
+            RpcFault::internal(
+                InternalFaultKind::InvariantViolation,
+                format!(
+                    "Extractor pin {} is missing SDE pinCycleTime (1643) attribute",
+                    extractor_type.type_id
+                ),
+            )
         })?;
-    let p0_type = ctx.sde.types.get(&p0_type_id).ok_or_else(|| BridgeRpcError {
-        code: "MissingPlanetRawResource".into(),
-        message: format!("Raw P0 resource {p0_type_id} not found in SDE types"),
-        client_error: None,
+    let p0_type = ctx.sde.types.get(&p0_type_id).ok_or_else(|| {
+        RpcFault::internal(
+            InternalFaultKind::InvariantViolation,
+            format!("Raw P0 resource {p0_type_id} not found in SDE types"),
+        )
     })?;
     let p0_unit_tax_value = p0_type
         .default_attributes
         .get(&ATTR_EXPORT_TAX_MULTIPLIER)
         .copied()
         .filter(|&v| v > 0.0)
-        .ok_or_else(|| BridgeRpcError {
-            code: "MissingExportTaxMultiplier".into(),
-            message: format!(
-                "Raw P0 resource {p0_type_id} is missing SDE exportTaxMultiplier (1641) attribute"
-            ),
-            client_error: None,
+        .ok_or_else(|| {
+            RpcFault::internal(
+                InternalFaultKind::InvariantViolation,
+                format!(
+                    "Raw P0 resource {p0_type_id} is missing SDE exportTaxMultiplier (1641) attribute"
+                ),
+            )
         })?;
     Ok((p0_type_id, cycle_secs, p0_qty_per_pin, p0_unit_tax_value))
+}
+
+pub fn resolve_sde_planet_p0_extraction(
+    ctx: &ServerContext,
+    solar_system_id: u32,
+    planet_id: i64,
+    requested_resource_or_pin: Option<TypeId>,
+) -> Result<(TypeId, u64, u64, f64), BridgeRpcError> {
+    resolve_sde_planet_p0_extraction_fault(
+        ctx,
+        solar_system_id,
+        planet_id,
+        requested_resource_or_pin,
+    )
+    .map_err(RpcFault::into_bridge_rpc_error)
 }
 
 pub(crate) fn list_sde_planet_p0_resources_sde(
@@ -682,22 +724,33 @@ pub fn handle(
         return Some(res);
     }
 
+    handle_planet_mgr_fault(ctx, session, service, method, args, bound_entry)
+        .map(|res| res.map_err(RpcFault::into_bridge_rpc_error))
+}
+
+fn handle_planet_mgr_fault(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    service: &str,
+    method: &str,
+    args: &[PyRep],
+    bound_entry: Option<&crate::router::BoundObjectEntry>,
+) -> Option<Result<PyRep, RpcFault>> {
     let bound_planet = bound_entry.and_then(|b| (b.service == "planetMgr").then_some(b.object_id));
 
     match (service, method) {
         // parity: feat:pi.planet-info
         ("planetMgr", "GetPlanetInfo") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match pi_helpers::require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
             let planet_id_opt = bound_planet.or_else(|| args.first().and_then(|a| a.as_i64()));
             let Some(planet_id) = planet_id_opt else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: "GetPlanetInfo requires an explicit integer planetID or bound planetMgr moniker".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "GetPlanetInfo requires an explicit integer planetID or bound planetMgr moniker",
+                )));
             };
             let planet_sys_id = ctx
                 .sde
@@ -706,11 +759,10 @@ pub fn handle(
                 .find(|s| s.planet_ids.contains(&planet_id))
                 .map(|s| s.solar_system_id);
             let Some(sys_id) = planet_sys_id else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: format!("Planet {planet_id} not found in SDE"),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    format!("Planet {planet_id} not found in SDE"),
+                )));
             };
             let planet_celestial = resolve_planet_celestial(&ctx.sde, sys_id, planet_id);
             let planet_type_id = planet_celestial
@@ -784,17 +836,16 @@ pub fn handle(
         }
 
         ("planetMgr", "GetPlanetResourceInfo") => {
-            let (_, _char_id) = match ServerContext::require_character(session) {
+            let (_, _char_id) = match pi_helpers::require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
             let planet_id_opt = bound_planet.or_else(|| args.first().and_then(|a| a.as_i64()));
             let Some(planet_id) = planet_id_opt else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: "GetPlanetResourceInfo requires an explicit integer planetID or bound planetMgr moniker".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "GetPlanetResourceInfo requires an explicit integer planetID or bound planetMgr moniker",
+                )));
             };
             let planet_sys_id = ctx
                 .sde
@@ -803,19 +854,17 @@ pub fn handle(
                 .find(|s| s.planet_ids.contains(&planet_id))
                 .map(|s| s.solar_system_id);
             let Some(sys_id) = planet_sys_id else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: format!("Planet {planet_id} not found in SDE"),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    format!("Planet {planet_id} not found in SDE"),
+                )));
             };
             let p0_resources = list_sde_planet_p0_resources(ctx, sys_id, planet_id);
             if p0_resources.is_empty() {
-                return Some(Err(BridgeRpcError {
-                    code: "UncolonizablePlanetType".into(),
-                    message: format!("Planet {planet_id} has no harvestable P0 resources in SDE"),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    format!("Planet {planet_id} has no harvestable P0 resources in SDE"),
+                )));
             }
             let entries: Vec<(PyRep, PyRep)> = ctx.db.with_snapshot(|snap| {
                 p0_resources
@@ -831,7 +880,7 @@ pub fn handle(
         }
 
         ("planetMgr", "GetResourceData") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match pi_helpers::require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -858,11 +907,10 @@ pub fn handle(
             };
             let requested_band = info_field("newBand");
             let Some(planet_id) = planet_id_opt else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: "GetResourceData requires planetID or bound planetMgr moniker".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "GetResourceData requires planetID or bound planetMgr moniker",
+                )));
             };
             let planet_sys_id = ctx
                 .sde
@@ -871,11 +919,10 @@ pub fn handle(
                 .find(|s| s.planet_ids.contains(&planet_id))
                 .map(|s| s.solar_system_id);
             let Some(sys_id) = planet_sys_id else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: format!("Planet {planet_id} not found in SDE"),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    format!("Planet {planet_id} not found in SDE"),
+                )));
             };
             let p0_resources = list_sde_planet_p0_resources(ctx, sys_id, planet_id);
             let req_res_tid = res_type_opt
@@ -883,13 +930,10 @@ pub fn handle(
                 .or_else(|| p0_resources.first().copied())
                 .unwrap_or(0);
             if !p0_resources.contains(&req_res_tid) {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetResource".into(),
-                    message: format!(
-                        "Resource type {req_res_tid} is not present on planet {planet_id}"
-                    ),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    format!("Resource type {req_res_tid} is not present on planet {planet_id}"),
+                )));
             }
             let (remote_sensing_lvl, planetology_lvl, adv_planetology_lvl, has_colony, char_sys_id) =
                 ctx.db.with_snapshot(|snap| {
@@ -905,11 +949,10 @@ pub fn handle(
                     (rs, pl, apl, has_col, csys)
                 });
             if remote_sensing_lvl < 1 {
-                return Some(Err(BridgeRpcError {
-                    code: "PISkillRequiredToSurveyPlanetResources".into(),
-                    message: "GetResourceData requires Remote Sensing (13279) >= level 1".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::client(ClientError::user_with_args(
+                    UserErrorKey::PISkillRequiredToSurveyPlanetResources,
+                    [("skill", UserErrorArg::Str("Remote Sensing".to_owned()))],
+                ))));
             }
             let planet_sys = ctx.sde.solar_systems.get(&sys_id);
             let char_sys = ctx.sde.solar_systems.get(&char_sys_id);
@@ -921,14 +964,13 @@ pub fn handle(
                     let dist_ly = (dx * dx + dy * dy + dz * dz).sqrt();
                     let max_ly = f64::from(2 * u32::from(remote_sensing_lvl.min(5)) - 1);
                     if dist_ly > max_ly + 1e-6 {
-                        let msg = format!(
-                            "Planet {planet_id} in system {sys_id} is {dist_ly:.2} ly away (Remote Sensing level {remote_sensing_lvl} max {max_ly:.0} ly)"
-                        );
-                        return Some(Err(BridgeRpcError::with_client_error(
-                            "PlanetOutOfScanRange",
-                            msg.clone(),
-                            eve_proto::ClientError::CustomInfo(msg),
-                        )));
+                        return Some(Err(RpcFault::client(ClientError::user_with_args(
+                            UserErrorKey::PISkillLevelToLowForRemoteSensingDistance,
+                            [
+                                ("maxScanDistance", UserErrorArg::Real(max_ly)),
+                                ("systemDistance", UserErrorArg::Real(dist_ly)),
+                            ],
+                        ))));
                     }
                 }
             }
@@ -972,7 +1014,7 @@ pub fn handle(
         }
 
         ("planetMgr", "GetPlanetsForChar") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match pi_helpers::require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -1126,9 +1168,21 @@ pub(crate) fn handle_industry_job_queries(
     args: &[PyRep],
     kwargs: &HashMap<String, PyRep>,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
+    handle_industry_job_queries_fault(ctx, session, service, method, args, kwargs)
+        .map(|res| res.map_err(RpcFault::into_bridge_rpc_error))
+}
+
+pub(crate) fn handle_industry_job_queries_fault(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    service: &str,
+    method: &str,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Option<Result<PyRep, RpcFault>> {
     match (service, method) {
         ("industryManager", "GetJobCounts") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match pi_helpers::require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -1180,7 +1234,7 @@ pub(crate) fn handle_industry_job_queries(
         }
 
         ("industryManager", "GetJob") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match pi_helpers::require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -1189,43 +1243,33 @@ pub(crate) fn handle_industry_job_queries(
             let unrebased_offset_secs = ctx.unrebased_clock_offset_secs();
             let res = ctx.db.with_snapshot(|snap| {
                 let Some(j) = snap.industry_jobs.get(&job_id) else {
-                    return Err(crate::services::account_services::err(
-                        "JobNotFound",
-                        format!("Industry job {job_id} not found"),
-                    ));
+                    return Err(RpcFault::client(ClientError::user(
+                        UserErrorKey::IndustryJobNotFound,
+                    )));
                 };
                 let meta = load_job_cost_meta(snap, j.job_id).unwrap_or_default();
                 if !session.has_gm_role() {
                     if is_corp_industry_job(ctx, snap, j, &meta) {
-                        verify_corp_industry_job_read_access(
+                        verify_corp_industry_job_read_access_fault(
                             ctx,
                             snap,
                             session,
                             char_id,
                             meta.owner_id,
                             now_unix,
-                            "JobOwnershipViolation",
-                            || format!("Industry job {job_id} does not belong to character {char_id}"),
                         )?;
                     } else if j.installer_id != char_id
                         || (meta.owner_id > 0 && meta.owner_id != char_id)
                     {
-                        return Err(crate::services::account_services::err(
-                            "JobOwnershipViolation",
-                            format!("Industry job {job_id} does not belong to character {char_id}"),
-                        ));
+                        return Err(RpcFault::client(ClientError::user(
+                            UserErrorKey::IndustryJobAccessDenied,
+                        )));
                     }
                 }
                 let Some(sys_id) = resolve_industry_job_solar_system_id(ctx, snap, j.facility_id) else {
-                    let msg = format!(
-                        "Cannot resolve solar system for industry job {} facility {}",
-                        j.job_id, j.facility_id
-                    );
-                    return Err(BridgeRpcError::with_client_error(
-                        "FacilityNotFound",
-                        msg.clone(),
-                        eve_proto::ClientError::CustomInfo(msg),
-                    ));
+                    return Err(RpcFault::client(ClientError::user(
+                        UserErrorKey::IndustryFacilityNotFound,
+                    )));
                 };
                 let (j_view, meta_view) = effective_industry_job_view(snap, j, &meta, now_unix);
                 Ok(format_industry_job_pyrep_with_system(
@@ -1240,7 +1284,7 @@ pub(crate) fn handle_industry_job_queries(
         }
 
         ("industryManager", "GetJobsByOwner") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match pi_helpers::require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -1253,19 +1297,13 @@ pub(crate) fn handle_industry_job_queries(
             let unrebased_offset_secs = ctx.unrebased_clock_offset_secs();
             let res = ctx.db.with_snapshot(|snap| {
                 if !session.has_gm_role() && req_owner_id != char_id {
-                    verify_corp_industry_job_read_access(
+                    verify_corp_industry_job_read_access_fault(
                         ctx,
                         snap,
                         session,
                         char_id,
                         req_owner_id,
                         now_unix,
-                        "OwnerAccessDenied",
-                        || {
-                            format!(
-                                "Character {char_id} is not authorized to query industry jobs for owner {req_owner_id}"
-                            )
-                        },
                     )?;
                 }
                 let jobs = snap
@@ -1302,19 +1340,18 @@ pub(crate) fn handle_industry_job_queries(
         }
 
         ("industryMonitor", "ConnectJob") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match pi_helpers::require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
             if args.len() != 1 {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidArguments".into(),
-                    message: "ConnectJob expects 1 argument (job)".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "ConnectJob expects 1 argument (job)",
+                )));
             }
             let job_arg = &args[0];
-            let res = ctx.db.try_with_mut_snapshot(|snap| {
+            let res = pi_helpers::try_pi_mut_snapshot(&ctx.db, |snap| {
                 let char_corp = caller_corp_id_db_first(snap, session, char_id);
                 let input_loc = job_arg.dict_get("inputLocation");
                 let explicit_loc = job_arg
@@ -1392,11 +1429,9 @@ pub(crate) fn handle_industry_job_queries(
                     .or_else(|| job_arg.dict_get("jobID").and_then(|v| v.as_i64()))
                 {
                     let Some(j) = snap.industry_jobs.get(&job_id) else {
-                        return Err(BridgeRpcError {
-                            code: "JobNotFound".into(),
-                            message: format!("Industry job {job_id} not found"),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user(
+                            UserErrorKey::IndustryJobNotFound,
+                        )));
                     };
                     let meta = load_job_cost_meta(snap, job_id).unwrap_or_default();
                     let oid = if meta.use_corp && meta.owner_id > 0 {
@@ -1411,11 +1446,10 @@ pub(crate) fn handle_industry_job_queries(
                     };
                     (oid, j.facility_id, flg_id)
                 } else {
-                    return Err(BridgeRpcError {
-                        code: "InvalidArguments".into(),
-                        message: "ConnectJob requires a job KeyVal/Object with locationID/inputLocationID or a valid jobID".into(),
-                        client_error: None,
-                    });
+                    return Err(RpcFault::internal(
+                        InternalFaultKind::InvalidArgument,
+                        "ConnectJob requires a job KeyVal/Object with locationID/inputLocationID or a valid jobID",
+                    ));
                 };
 
                 if owner_id != char_id && !session.has_gm_role() {
@@ -1438,13 +1472,15 @@ pub(crate) fn handle_industry_job_queries(
                         required_roles,
                         ctx.now_unix(),
                     ) {
-                        return Err(BridgeRpcError {
-                            code: "CrpAccessDenied".into(),
-                            message: format!(
-                                "Caller {char_id} lacks permission to monitor hangar ({owner_id}, {location_id}, {flag_id})"
-                            ),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user_with_args(
+                            UserErrorKey::CrpAccessDenied,
+                            [(
+                                "reason",
+                                UserErrorArg::Str(format!(
+                                    "Caller {char_id} lacks permission to monitor hangar ({owner_id}, {location_id}, {flag_id})"
+                                )),
+                            )],
+                        )));
                     }
                 }
 
@@ -1507,7 +1543,7 @@ pub(crate) fn handle_industry_job_queries(
         }
 
         ("industryMonitor", "DisconnectJob") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match pi_helpers::require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -1518,9 +1554,7 @@ pub(crate) fn handle_industry_job_queries(
                     .or_else(|| arg.dict_get("jobID").and_then(|v| v.as_i64()))
                     .filter(|&id| id > 0),
             };
-            let res = ctx
-                .db
-                .try_with_mut_snapshot(|snap| {
+            let res = pi_helpers::try_pi_mut_snapshot(&ctx.db, |snap| {
                     let mut monitors = crate::services::notify_emitters_character_services::load_industry_material_monitors(snap);
                     let Some(job_id) = job_id_opt else {
                         let before_len = monitors.len();
@@ -1534,18 +1568,24 @@ pub(crate) fn handle_industry_job_queries(
                     };
                     if let Some(sub) = monitors.get(&job_id) {
                         if sub.char_id != char_id && !session.has_gm_role() {
-                            return Err(BridgeRpcError {
-                                code: "CrpAccessDenied".into(),
-                                message: format!("Monitor {job_id} belongs to another character"),
-                                client_error: None,
-                            });
+                            return Err(RpcFault::client(ClientError::user_with_args(
+                                UserErrorKey::CrpAccessDenied,
+                                [(
+                                    "reason",
+                                    UserErrorArg::Str(format!(
+                                        "Monitor {job_id} belongs to another character"
+                                    )),
+                                )],
+                            )));
                         }
                         monitors.remove(&job_id);
                         crate::services::notify_emitters_character_services::save_industry_material_monitors(snap, &monitors);
                         return Ok((PyRep::Bool(true), Some(Some(job_id))));
                     }
                     let Some(j) = snap.industry_jobs.get(&job_id) else {
-                        return Err(BridgeRpcError { code: "JobNotFound".into(), message: format!("Industry job {job_id} not found"), client_error: None });
+                        return Err(RpcFault::client(ClientError::user(
+                            UserErrorKey::IndustryJobNotFound,
+                        )));
                     };
                     let meta = load_job_cost_meta(snap, job_id).unwrap_or_default();
                     if j.installer_id != char_id && !session.has_gm_role() {
@@ -1563,13 +1603,15 @@ pub(crate) fn handle_industry_job_queries(
                                 ctx.now_unix(),
                             );
                         if !allowed {
-                            return Err(BridgeRpcError {
-                                code: "CrpAccessDenied".into(),
-                                message: format!(
-                                    "Industry job {job_id} does not belong to character {char_id} or caller lacks Director/Factory Manager role"
-                                ),
-                                client_error: None,
-                            });
+                            return Err(RpcFault::client(ClientError::user_with_args(
+                                UserErrorKey::CrpAccessDenied,
+                                [(
+                                    "reason",
+                                    UserErrorArg::Str(format!(
+                                        "Industry job {job_id} does not belong to character {char_id} or caller lacks Director/Factory Manager role"
+                                    )),
+                                )],
+                            )));
                         }
                     }
                     let nid = -8_950_000_000_000_i64 - char_id;
@@ -1621,6 +1663,27 @@ pub fn finalize_completed_industry_job_response(
     prod_type: TypeId,
     job: &IndustryJobRecord,
 ) -> Result<PyRep, BridgeRpcError> {
+    finalize_completed_industry_job_response_fault(
+        ctx,
+        char_id,
+        method,
+        job_id,
+        prod_item_id,
+        prod_type,
+        job,
+    )
+    .map_err(RpcFault::into_bridge_rpc_error)
+}
+
+pub(crate) fn finalize_completed_industry_job_response_fault(
+    ctx: &ServerContext,
+    char_id: i64,
+    method: &str,
+    job_id: i64,
+    prod_item_id: i64,
+    prod_type: TypeId,
+    job: &IndustryJobRecord,
+) -> Result<PyRep, RpcFault> {
     let bp_owner_id = ctx.db.with_snapshot(|snap| {
         load_job_cost_meta(snap, job_id)
             .filter(|m| m.use_corp && m.owner_id > 0)
@@ -1680,11 +1743,13 @@ pub fn finalize_completed_industry_job_response(
         });
     }
     if method == "CompleteJob" && job.activity_id == 8 && prod_item_id == 0 {
-        return Err(BridgeRpcError {
-            code: "InventionAttemptFailed".into(),
-            message: "Invention roll failed to produce a tech II blueprint".into(),
-            client_error: None,
-        });
+        return Err(RpcFault::client(ClientError::user_with_args(
+            UserErrorKey::RamInventionJobFailed,
+            [(
+                "info",
+                UserErrorArg::Str("Invention roll failed to produce a tech II blueprint".to_owned()),
+            )],
+        )));
     }
     Ok(PyRep::keyval([
         ("jobID", PyRep::Integer(job_id)),

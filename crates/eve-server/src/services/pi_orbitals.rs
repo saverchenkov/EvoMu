@@ -9,11 +9,13 @@
 
 use crate::formulas::{compute_pi_link_cost, compute_poco_export_tax};
 use crate::router::ServerContext;
-use crate::services::industry_pi::resolve_sde_planet_p0_extraction;
+use crate::services::industry_pi::resolve_sde_planet_p0_extraction_fault;
 pub use crate::services::industry_pi::pi_helpers::*;
 use eve_db::{InventoryFlag, InventoryItemRecord, IskCents};
 use eve_machonet::SessionState;
-use eve_proto::{BridgeRpcError, PyRep};
+use eve_proto::{
+    BridgeRpcError, ClientError, InternalFaultKind, PyRep, RpcFault, UserErrorArg, UserErrorKey,
+};
 use eve_sde::TypeId;
 use std::collections::{BTreeMap, HashMap};
 
@@ -58,23 +60,21 @@ pub(crate) struct PreparedPocoTax {
     credit_corp: bool,
 }
 
-fn ensure_character_can_pay_tax(
+fn ensure_character_can_pay_tax_fault(
     snap: &eve_db::WorldStateSnapshot,
     char_id: i64,
     tax_cents: IskCents,
-    tax_isk: f64,
-    action_label: &str,
-) -> Result<(), BridgeRpcError> {
+) -> Result<(), RpcFault> {
     if tax_cents.0 > 0 {
         if let Some(ch) = snap.characters.get(&char_id) {
             if ch.balance.checked_sub(tax_cents).is_none() {
-                return Err(BridgeRpcError {
-                    code: "InsufficientFunds".into(),
-                    message: format!(
-                        "Insufficient ISK to pay POCO {action_label} tax ({tax_isk:.2} ISK)"
-                    ),
-                    client_error: None,
-                });
+                return Err(RpcFault::client(ClientError::user_with_args(
+                    UserErrorKey::NotEnoughMoney,
+                    [
+                        ("balance", UserErrorArg::IskCents(ch.balance)),
+                        ("amount", UserErrorArg::IskCents(tax_cents)),
+                    ],
+                )));
             }
         }
     }
@@ -83,15 +83,14 @@ fn ensure_character_can_pay_tax(
 
 /// Prepares flat 15% (`1.5 * 0.10`) NPC export fee for Command Center rocket launches,
 /// bypassing planetary Customs Office / Skyhook ACLs and crediting zero ISK to corp wallets.
-pub(crate) fn prepare_command_center_launch_tax(
+pub(crate) fn prepare_command_center_launch_tax_fault(
     snap: &eve_db::WorldStateSnapshot,
     char_id: i64,
     base_value_isk: f64,
-    action_label: &str,
-) -> Result<PreparedPocoTax, BridgeRpcError> {
+) -> Result<PreparedPocoTax, RpcFault> {
     let tax_isk = 0.15 * base_value_isk.max(0.0);
     let tax_cents = IskCents::from_f64_isk(tax_isk);
-    ensure_character_can_pay_tax(snap, char_id, tax_cents, tax_isk, action_label)?;
+    ensure_character_can_pay_tax_fault(snap, char_id, tax_cents)?;
     Ok(PreparedPocoTax {
         tax_isk,
         tax_cents,
@@ -101,7 +100,7 @@ pub(crate) fn prepare_command_center_launch_tax(
     })
 }
 
-pub(crate) fn prepare_poco_commodity_tax(
+pub(crate) fn prepare_poco_commodity_tax_fault(
     ctx: &ServerContext,
     snap: &eve_db::WorldStateSnapshot,
     char_id: i64,
@@ -109,10 +108,9 @@ pub(crate) fn prepare_poco_commodity_tax(
     solar_system_id: u32,
     base_value_isk: f64,
     tax_mult: f64,
-    action_label: &str,
-) -> Result<PreparedPocoTax, BridgeRpcError> {
+) -> Result<PreparedPocoTax, RpcFault> {
     let (player_poco_rate, orbital_tid) =
-        resolve_character_orbital_access_and_tax(snap, char_id, planet_id)?;
+        resolve_character_orbital_access_and_tax_fault(snap, char_id, planet_id)?;
     let customs_lvl = snap
         .skills
         .get(&char_id)
@@ -133,7 +131,7 @@ pub(crate) fn prepare_poco_commodity_tax(
     let tax_isk = tax_mult
         * compute_poco_export_tax(base_value_isk, npc_customs_tax_rate, customs_lvl, player_poco_rate);
     let tax_cents = IskCents::from_f64_isk(tax_isk);
-    ensure_character_can_pay_tax(snap, char_id, tax_cents, tax_isk, action_label)?;
+    ensure_character_can_pay_tax_fault(snap, char_id, tax_cents)?;
     let player_share = IskCents::from_f64_isk(tax_mult * base_value_isk * player_poco_rate);
     Ok(PreparedPocoTax {
         tax_isk,
@@ -144,25 +142,25 @@ pub(crate) fn prepare_poco_commodity_tax(
     })
 }
 
-pub(crate) fn commit_poco_commodity_tax(
+pub(crate) fn commit_poco_commodity_tax_fault(
     snap: &mut eve_db::WorldStateSnapshot,
     char_id: i64,
     planet_id: i64,
     tax: PreparedPocoTax,
     journal_note: String,
-    action_label: &str,
-) -> Result<(), BridgeRpcError> {
+) -> Result<(), RpcFault> {
     if tax.tax_cents.0 <= 0 {
         return Ok(());
     }
     if let Some(ch) = snap.characters.get_mut(&char_id) {
-        let new_bal = ch.balance.checked_sub(tax.tax_cents).ok_or_else(|| BridgeRpcError {
-            code: "InsufficientFunds".into(),
-            message: format!(
-                "Insufficient ISK to pay POCO {action_label} tax ({:.2} ISK)",
-                tax.tax_isk
-            ),
-            client_error: None,
+        let new_bal = ch.balance.checked_sub(tax.tax_cents).ok_or_else(|| {
+            RpcFault::client(ClientError::user_with_args(
+                UserErrorKey::NotEnoughMoney,
+                [
+                    ("balance", UserErrorArg::IskCents(ch.balance)),
+                    ("amount", UserErrorArg::IskCents(tax.tax_cents)),
+                ],
+            ))
         })?;
         ch.balance = new_bal;
         let bal_after = ch.balance;
@@ -176,6 +174,59 @@ pub(crate) fn commit_poco_commodity_tax(
         }
     }
     Ok(())
+}
+
+fn map_legacy_poco_fault_for_invbroker(fault: RpcFault) -> BridgeRpcError {
+    let err = fault.into_bridge_rpc_error();
+    let ce = err
+        .client_error
+        .as_deref()
+        .cloned()
+        .unwrap_or_else(|| ClientError::Internal(err.message.clone()));
+    match ce.as_user_error().map(|(k, _)| k) {
+        Some(UserErrorKey::NotEnoughMoney) => {
+            BridgeRpcError::with_client_error("InsufficientFunds", err.message, ce)
+        }
+        Some(UserErrorKey::PortStandingCheckFail) => {
+            BridgeRpcError::with_client_error("CustomsOfficeAccessDenied", err.message, ce)
+        }
+        _ => err,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_poco_commodity_tax(
+    ctx: &ServerContext,
+    snap: &eve_db::WorldStateSnapshot,
+    char_id: i64,
+    planet_id: i64,
+    solar_system_id: u32,
+    base_value_isk: f64,
+    tax_mult: f64,
+    _action_label: &str,
+) -> Result<PreparedPocoTax, BridgeRpcError> {
+    prepare_poco_commodity_tax_fault(
+        ctx,
+        snap,
+        char_id,
+        planet_id,
+        solar_system_id,
+        base_value_isk,
+        tax_mult,
+    )
+    .map_err(map_legacy_poco_fault_for_invbroker)
+}
+
+pub(crate) fn commit_poco_commodity_tax(
+    snap: &mut eve_db::WorldStateSnapshot,
+    char_id: i64,
+    planet_id: i64,
+    tax: PreparedPocoTax,
+    journal_note: String,
+    _action_label: &str,
+) -> Result<(), BridgeRpcError> {
+    commit_poco_commodity_tax_fault(snap, char_id, planet_id, tax, journal_note)
+        .map_err(map_legacy_poco_fault_for_invbroker)
 }
 
 fn parse_extractor_heads_rep(rep: Option<&PyRep>) -> Option<Vec<(i64, f64, f64)>> {
@@ -205,10 +256,15 @@ fn parse_extractor_heads_rep(rep: Option<&PyRep>) -> Option<Vec<(i64, f64, f64)>
 
 fn handle_planet_mgr_append(
     session: &SessionState,
-) -> Result<PyRep, BridgeRpcError> {
+) -> Result<PyRep, RpcFault> {
     // const-ok: client-side list-like proxy method on bound planetMgr object
-    ServerContext::require_character(session)?;
+    require_pi_character(session)?;
     Ok(PyRep::None)
+}
+
+#[inline]
+fn arg_fault(err: BridgeRpcError) -> RpcFault {
+    RpcFault::internal(InternalFaultKind::InvalidArgument, err.message)
 }
 
 struct ParsedLaunchRequest {
@@ -224,7 +280,7 @@ fn parse_user_launch_commodities_args(
     bound_planet: Option<i64>,
     args: &[PyRep],
     kwargs: &HashMap<String, PyRep>,
-) -> Result<ParsedLaunchRequest, BridgeRpcError> {
+) -> Result<ParsedLaunchRequest, RpcFault> {
     let (planet_id_opt, launch_args) = match bound_planet {
         Some(bp) => {
             if args.len() >= 3 && matches!(args.get(2), Some(PyRep::Dict(_) | PyRep::KeyVal(_))) {
@@ -249,11 +305,10 @@ fn parse_user_launch_commodities_args(
         ),
     };
     let Some(planet_id) = planet_id_opt else {
-        return Err(BridgeRpcError {
-            code: "InvalidPlanetID".into(),
-            message: "UserLaunchCommodities requires planetID or bound planetMgr moniker".into(),
-            client_error: None,
-        });
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            "UserLaunchCommodities requires planetID or bound planetMgr moniker",
+        ));
     };
 
     let v24_dict_arg = kwargs
@@ -268,31 +323,31 @@ fn parse_user_launch_commodities_args(
         let pin_id = if let Some(kw_pin) = kwargs.get("commandPinID").and_then(PyRep::as_i64) {
             (kw_pin > 0).then_some(kw_pin)
         } else {
-            lrpc.opt_positive_i64(0, "commandPinID")?
+            lrpc.opt_positive_i64(0, "commandPinID").map_err(arg_fault)?
         }
-        .ok_or_else(|| BridgeRpcError {
-            code: "InvalidRoutingParameters".into(),
-            message: "UserLaunchCommodities requires a positive commandPinID".into(),
-            client_error: None,
+        .ok_or_else(|| {
+            RpcFault::internal(
+                InternalFaultKind::InvalidArgument,
+                "UserLaunchCommodities requires a positive commandPinID",
+            )
         })?;
-        let raw_map = parse_pi_commodities_map(comms_rep)?;
+        let raw_map = parse_pi_commodities_map_fault(comms_rep)?;
         if raw_map.is_empty() {
-            return Err(BridgeRpcError {
-                code: "InvalidCommodity".into(),
-                message: "UserLaunchCommodities requires at least one commodity to launch".into(),
-                client_error: None,
-            });
+            return Err(RpcFault::client(ClientError::user(
+                UserErrorKey::PleaseSelectCommoditiesToLaunch,
+            )));
         }
         let mut commodities = BTreeMap::new();
         for (tid, qty) in raw_map {
-            ensure_valid_pi_commodity_type(&ctx.sde, tid)?;
-            let qty_i32 = i32::try_from(qty).map_err(|_| BridgeRpcError {
-                code: "InvalidCommodityQuantity".into(),
-                message: format!(
-                    "Commodity quantity {qty} is invalid or exceeds maximum stack size ({})",
-                    i32::MAX
-                ),
-                client_error: None,
+            ensure_valid_pi_commodity_type_fault(&ctx.sde, tid)?;
+            let qty_i32 = i32::try_from(qty).map_err(|_| {
+                RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    format!(
+                        "Commodity quantity {qty} is invalid or exceeds maximum stack size ({})",
+                        i32::MAX
+                    ),
+                )
             })?;
             commodities.insert(tid, qty_i32);
         }
@@ -321,50 +376,52 @@ fn parse_user_launch_commodities_args(
         && launch_args.get(2).and_then(|a| a.as_i64()).is_some()
         && launch_args.get(3).is_some()
     {
-        let pid = lrpc.opt_positive_i64(0, "launchPinID")?;
-        let tid = lrpc.req_u32(1, "typeID")? as TypeId;
-        let q = lrpc.opt_positive_i64(2, "quantity")?.unwrap_or(1) as u64;
+        let pid = lrpc.opt_positive_i64(0, "launchPinID").map_err(arg_fault)?;
+        let tid = lrpc.req_u32(1, "typeID").map_err(arg_fault)? as TypeId;
+        let q = lrpc.opt_positive_i64(2, "quantity").map_err(arg_fault)?.unwrap_or(1) as u64;
         (pid, tid, q, "CommandCenterLaunch".to_string())
     } else if launch_args.len() >= 3 && launch_args.get(2).and_then(|a| a.as_str()).is_some() {
-        let tid = lrpc.req_u32(0, "typeID")? as TypeId;
-        let q = lrpc.opt_positive_i64(1, "quantity")?.unwrap_or(1) as u64;
+        let tid = lrpc.req_u32(0, "typeID").map_err(arg_fault)? as TypeId;
+        let q = lrpc.opt_positive_i64(1, "quantity").map_err(arg_fault)?.unwrap_or(1) as u64;
         let dest = lrpc
-            .opt_str_max(2, "destination", 64, 256)?
+            .opt_str_max(2, "destination", 64, 256)
+            .map_err(arg_fault)?
             .unwrap_or("Storage")
             .to_string();
         (None, tid, q, dest)
     } else if launch_args.len() >= 3 {
-        let pid = lrpc.opt_positive_i64(0, "launchPinID")?;
-        let tid = lrpc.req_u32(1, "typeID")? as TypeId;
-        let q = lrpc.opt_positive_i64(2, "quantity")?.unwrap_or(1) as u64;
+        let pid = lrpc.opt_positive_i64(0, "launchPinID").map_err(arg_fault)?;
+        let tid = lrpc.req_u32(1, "typeID").map_err(arg_fault)? as TypeId;
+        let q = lrpc.opt_positive_i64(2, "quantity").map_err(arg_fault)?.unwrap_or(1) as u64;
         (pid, tid, q, "CommandCenterLaunch".to_string())
     } else {
-        let tid = lrpc.req_u32(0, "typeID")? as TypeId;
-        let q = lrpc.opt_positive_i64(1, "quantity")?.unwrap_or(1) as u64;
+        let tid = lrpc.req_u32(0, "typeID").map_err(arg_fault)? as TypeId;
+        let q = lrpc.opt_positive_i64(1, "quantity").map_err(arg_fault)?.unwrap_or(1) as u64;
         let dest = lrpc
-            .opt_str_max(2, "destination", 64, 256)?
+            .opt_str_max(2, "destination", 64, 256)
+            .map_err(arg_fault)?
             .unwrap_or("Storage")
             .to_string();
         (None, tid, q, dest)
     };
     if type_id == 0 {
-        return Err(BridgeRpcError {
-            code: "InvalidRoutingParameters".into(),
-            message: "UserLaunchCommodities requires commodity typeID".into(),
-            client_error: None,
-        });
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            "UserLaunchCommodities requires commodity typeID",
+        ));
     }
-    ensure_valid_pi_commodity_type(&ctx.sde, type_id)?;
+    ensure_valid_pi_commodity_type_fault(&ctx.sde, type_id)?;
     let qty_i32 = i32::try_from(qty)
         .ok()
         .filter(|&v| v > 0)
-        .ok_or_else(|| BridgeRpcError {
-            code: "InvalidCommodityQuantity".into(),
-            message: format!(
-                "Commodity quantity {qty} is invalid or exceeds maximum stack size ({})",
-                i32::MAX
-            ),
-            client_error: None,
+        .ok_or_else(|| {
+            RpcFault::internal(
+                InternalFaultKind::InvalidArgument,
+                format!(
+                    "Commodity quantity {qty} is invalid or exceeds maximum stack size ({})",
+                    i32::MAX
+                ),
+            )
         })?;
     Ok(ParsedLaunchRequest {
         planet_id,
@@ -538,9 +595,22 @@ pub fn handle_pi_orbitals(
     kwargs: &HashMap<String, PyRep>,
     bound_entry: Option<&crate::router::BoundObjectEntry>,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
+    handle_pi_orbitals_fault(ctx, session, service, method, args, kwargs, bound_entry)
+        .map(|res| res.map_err(RpcFault::into_bridge_rpc_error))
+}
+
+pub(crate) fn handle_pi_orbitals_fault(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    service: &str,
+    method: &str,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+    bound_entry: Option<&crate::router::BoundObjectEntry>,
+) -> Option<Result<PyRep, RpcFault>> {
     let bound_planet = bound_entry.and_then(|b| (b.service == "planetMgr").then_some(b.object_id));
 
-    if let Some(res) = crate::services::industry_pi::pi_orbitals_gm::handle_pi_orbitals_gm(
+    if let Some(res) = crate::services::industry_pi::pi_orbitals_gm::handle_pi_orbitals_gm_fault(
         ctx, session, service, method, args, kwargs, bound_entry,
     ) {
         return Some(res);
@@ -548,17 +618,15 @@ pub fn handle_pi_orbitals(
 
     match (service, method) {
         ("planetMgr", "Flush") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
             if args.len() > 2 {
-                return Some(Err(BridgeRpcError {
-                    code: "ClientSchematicOverrideForbidden".into(),
-                    message: "Flush accepts at most (planetID, [planetHarvesterOrResourceTypeID])"
-                        .into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "Flush accepts at most (planetID, [planetHarvesterOrResourceTypeID])",
+                )));
             }
             let (planet_id_opt, requested_arg) = match bound_planet {
                 Some(bp) => {
@@ -579,11 +647,10 @@ pub fn handle_pi_orbitals(
                 None => (args.first().and_then(|a| a.as_i64()), args.get(1)),
             };
             let Some(planet_id) = planet_id_opt else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: "Flush requires an explicit integer planetID or bound planetMgr moniker".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "Flush requires an explicit integer planetID or bound planetMgr moniker",
+                )));
             };
             let requested_resource_or_pin = match requested_arg {
                 None => None,
@@ -602,11 +669,10 @@ pub fn handle_pi_orbitals(
                                 .unwrap_or(false)
                         })
                     else {
-                        return Some(Err(BridgeRpcError {
-                            code: "ClientSchematicOverrideForbidden".into(),
-                            message: "Flush optional second argument must be a valid planet extractor pin or raw P0 resource typeID".into(),
-                            client_error: None,
-                        }));
+                        return Some(Err(RpcFault::internal(
+                            InternalFaultKind::InvalidArgument,
+                            "Flush optional second argument must be a valid planet extractor pin or raw P0 resource typeID",
+                        )));
                     };
                     Some(raw_id)
                 }
@@ -615,26 +681,20 @@ pub fn handle_pi_orbitals(
             let (link_pg, link_cpu) = compute_pi_link_cost(150.0, 1);
             let now_unix = ctx.now_unix();
 
-            let res = ctx.db.try_with_mut_snapshot(|snap| {
+            let res = try_pi_mut_snapshot(&ctx.db, |snap| {
                 let (_cc_level, _pins_count, col_sys_id) = {
                     let Some(col) = snap.planetary_colonies.get(&(char_id, planet_id)) else {
-                        return Err(BridgeRpcError {
-                            code: "ColonyNotFound".into(),
-                            message: format!(
+                        return Err(RpcFault::internal(
+                            InternalFaultKind::NotFound,
+                            format!(
                                 "No planetary colony found for character {char_id} on planet {planet_id}"
                             ),
-                            client_error: None,
-                        });
+                        ));
                     };
                     if current_sys_id != Some(col.solar_system_id) {
-                        return Err(BridgeRpcError {
-                            code: "ColonyNotInCurrentSystem".into(),
-                            message: format!(
-                                "Planetary colony {planet_id} is in solar system {}, not {:?}",
-                                col.solar_system_id, current_sys_id
-                            ),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user(
+                            UserErrorKey::CannotExportNotInSameSolarSystem,
+                        )));
                     }
                     (
                         col.command_center_level,
@@ -644,7 +704,7 @@ pub fn handle_pi_orbitals(
                 };
 
                 let (p0_type_id, cycle_secs, p0_qty_per_pin, p0_unit_tax_value) =
-                    resolve_sde_planet_p0_extraction(
+                    resolve_sde_planet_p0_extraction_fault(
                         ctx,
                         col_sys_id,
                         planet_id,
@@ -718,12 +778,13 @@ pub fn handle_pi_orbitals(
                     raw_produced_qty
                 };
                 let _produced_qty_i32 =
-                    i32::try_from(produced_qty).map_err(|_| BridgeRpcError {
-                        code: "QuantityOverflow".into(),
-                        message: format!(
-                            "Extracted quantity {produced_qty} overflows i32 inventory stack"
-                        ),
-                        client_error: None,
+                    i32::try_from(produced_qty).map_err(|_| {
+                        RpcFault::internal(
+                            InternalFaultKind::InvariantViolation,
+                            format!(
+                                "Extracted quantity {produced_qty} overflows i32 inventory stack"
+                            ),
+                        )
                     })?;
 
                 {
@@ -734,18 +795,14 @@ pub fn handle_pi_orbitals(
                     if col.last_extracted_unix > 0
                         && now_unix < col.last_extracted_unix.saturating_add(cycle_secs)
                     {
-                        return Err(BridgeRpcError {
-                            code: "ExtractorCycleNotReady".into(),
-                            message: format!(
-                                "Extractor cycle on planet {planet_id} requires {cycle_secs}s between flushes"
-                            ),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user(
+                            UserErrorKey::CannotInstallExtractorNotReady,
+                        )));
                     }
                 }
 
                 let (player_poco_rate, _) =
-                    resolve_character_orbital_access_and_tax(snap, char_id, planet_id)?;
+                    resolve_character_orbital_access_and_tax_fault(snap, char_id, planet_id)?;
                 let customs_code_expertise_level = snap
                     .skills
                     .get(&char_id)
@@ -780,12 +837,14 @@ pub fn handle_pi_orbitals(
                         let new_bal =
                             ch.balance
                                 .checked_sub(tax_cents)
-                                .ok_or_else(|| BridgeRpcError {
-                                    code: "InsufficientFunds".into(),
-                                    message: format!(
-                                        "Insufficient ISK to pay POCO export tax ({export_tax:.2} ISK)"
-                                    ),
-                                    client_error: None,
+                                .ok_or_else(|| {
+                                    RpcFault::client(ClientError::user_with_args(
+                                        UserErrorKey::NotEnoughMoney,
+                                        [
+                                            ("balance", UserErrorArg::IskCents(ch.balance)),
+                                            ("amount", UserErrorArg::IskCents(tax_cents)),
+                                        ],
+                                    ))
                                 })?;
                         ch.balance = new_bal;
                         let bal_after = ch.balance;
@@ -870,7 +929,7 @@ pub fn handle_pi_orbitals(
         }
 
         ("planetMgr", "UpgradeCommandCenter") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -885,35 +944,32 @@ pub fn handle_pi_orbitals(
                 None => (args.first().and_then(|a| a.as_i64()), args.get(1).and_then(|a| a.as_i64())),
             };
             let Some(planet_id) = planet_id_opt else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: "UpgradeCommandCenter requires an explicit integer planetID or bound planetMgr moniker".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "UpgradeCommandCenter requires an explicit integer planetID or bound planetMgr moniker",
+                )));
             };
             let Some(target_level_raw) = target_level_opt else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidCommandCenterLevel".into(),
-                    message: "UpgradeCommandCenter requires target upgrade level (1..=5)".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "UpgradeCommandCenter requires target upgrade level (1..=5)",
+                )));
             };
             if !(1..=5).contains(&target_level_raw) {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidCommandCenterLevel".into(),
-                    message: format!("Target level {target_level_raw} must be in range 1..=5"),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    format!("Target level {target_level_raw} must be in range 1..=5"),
+                )));
             }
-            let res = ctx.db.try_with_mut_snapshot(|snap| {
-                upgrade_command_center_logic(snap, char_id, planet_id, target_level_raw as u8)
+            let res = try_pi_mut_snapshot(&ctx.db, |snap| {
+                upgrade_command_center_logic_fault(snap, char_id, planet_id, target_level_raw as u8)
             });
             Some(res)
         }
 
         // Processor cycles, storage overflow, and Expedited Transfer (`feat:pi.factory-cycles`, `feat:pi.storage-overflow`, `feat:pi.expedited-transfer`)
         ("planetMgr", "UserTransferCommodities") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -927,21 +983,20 @@ pub fn handle_pi_orbitals(
                 (bound_planet.or_else(|| args.first().and_then(|a| a.as_i64())), args)
             };
             let Some(planet_id) = planet_id_opt else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: "UserTransferCommodities requires an explicit integer planetID or bound planetMgr moniker".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "UserTransferCommodities requires an explicit integer planetID or bound planetMgr moniker",
+                )));
             };
-            let res = ctx.db.try_with_mut_snapshot(|snap| {
-                user_transfer_commodities_logic(ctx, snap, char_id, planet_id, xfer_args, kwargs)
+            let res = try_pi_mut_snapshot(&ctx.db, |snap| {
+                user_transfer_commodities_logic_fault(ctx, snap, char_id, planet_id, xfer_args, kwargs)
             });
             Some(res)
         }
 
         // Launchpad export/import via Customs Office or Skyhook, or V24 Command Center launch (`feat:pi.launch`, `feat:pi.customs-office`, `feat:pi.skyhook-pi`)
         ("planetMgr", "UserLaunchCommodities") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -963,15 +1018,14 @@ pub fn handle_pi_orbitals(
                 .map(|t| t.type_id)
                 .unwrap_or(27_912);
 
-            let res = ctx.db.try_with_mut_snapshot(|snap| {
+            let res = try_pi_mut_snapshot(&ctx.db, |snap| {
                 let Some(col) = snap.planetary_colonies.get(&(char_id, planet_id)).cloned() else {
-                    return Err(BridgeRpcError {
-                        code: "ColonyNotFound".into(),
-                        message: format!(
-                            "No colony found for character {char_id} on planet {planet_id}"
-                        ),
-                        client_error: None,
-                    });
+                    let key = if req.destination == "ImportToColony" || req.destination == "Import" {
+                        UserErrorKey::CannotImportNoColony
+                    } else {
+                        UserErrorKey::CannotExportNoColony
+                    };
+                    return Err(RpcFault::client(ClientError::user(key)));
                 };
 
                 let mut total_vol_m3 = 0.0_f64;
@@ -993,24 +1047,18 @@ pub fn handle_pi_orbitals(
 
                 if req.destination == "ImportToColony" || req.destination == "Import" {
                     if current_sys_id != Some(col.solar_system_id) {
-                        return Err(BridgeRpcError {
-                            code: "ColonyNotInCurrentSystem".into(),
-                            message: format!(
-                                "Planetary colony {planet_id} is in solar system {}, not {:?}",
-                                col.solar_system_id, current_sys_id
-                            ),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user(
+                            UserErrorKey::CannotImportNotInSameSolarSystem,
+                        )));
                     }
                     if session.station_id.is_some() || session.structure_id.is_some() {
-                        return Err(BridgeRpcError {
-                            code: "NotInSpace".into(),
-                            message: format!(
+                        return Err(RpcFault::internal(
+                            InternalFaultKind::InvalidState,
+                            format!(
                                 "Orbital transfer via {} requires caller to be undocked in space",
                                 req.destination
                             ),
-                            client_error: None,
-                        });
+                        ));
                     }
                     let mut net = load_pi_network(snap, char_id, planet_id, col.command_center_level);
                     let target_idx = req
@@ -1019,22 +1067,16 @@ pub fn handle_pi_orbitals(
                         .or_else(|| net.pins.iter().position(|p| is_launchpad_pin(&ctx.sde, p.type_id)))
                         .or_else(|| net.pins.iter().position(|p| is_storage_pin(&ctx.sde, p.type_id)))
                         .or_else(|| net.pins.iter().position(|p| is_command_center_pin(&ctx.sde, p.type_id)))
-                        .ok_or_else(|| BridgeRpcError {
-                            code: "PinNotFound".into(),
-                            message: format!("No target pin found for import on planet {planet_id}"),
-                            client_error: None,
+                        .ok_or_else(|| {
+                            RpcFault::client(ClientError::user(UserErrorKey::PinDoesNotExist))
                         })?;
 
                     let target_cap_m3 = pin_storage_capacity_m3(&ctx.sde, net.pins[target_idx].type_id);
                     let target_curr_vol = pin_contents_volume_m3(&ctx.sde, &net.pins[target_idx]);
                     if target_curr_vol + total_vol_m3 > target_cap_m3 + 1e-6 {
-                        return Err(BridgeRpcError {
-                            code: "LaunchpadCapacityExceeded".into(),
-                            message: format!(
-                                "Import volume {total_vol_m3:.1} m3 exceeds pin available capacity ({target_cap_m3:.0} m3)"
-                            ),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user(
+                            UserErrorKey::CannotImportNotEnoughWarehouseSpace,
+                        )));
                     }
                     let mut planned_imports = Vec::with_capacity(req.commodities.len());
                     for (&tid, &qty_i32) in &req.commodities {
@@ -1042,12 +1084,13 @@ pub fn handle_pi_orbitals(
                         let existing_pin_qty =
                             net.pins[target_idx].contents.get(&tid).copied().unwrap_or(0);
                         let new_pin_qty =
-                            existing_pin_qty.checked_add(qty).ok_or_else(|| BridgeRpcError {
-                                code: "InvalidCommodityQuantity".into(),
-                                message: "Target pin commodity quantity overflow".into(),
-                                client_error: None,
+                            existing_pin_qty.checked_add(qty).ok_or_else(|| {
+                                RpcFault::internal(
+                                    InternalFaultKind::InvalidArgument,
+                                    "Target pin commodity quantity overflow",
+                                )
                             })?;
-                        let import_plan = plan_pi_import_consumptions(
+                        let import_plan = plan_pi_import_consumptions_fault(
                             snap,
                             char_id,
                             planet_id,
@@ -1059,7 +1102,7 @@ pub fn handle_pi_orbitals(
                         )?;
                         planned_imports.push((tid, new_pin_qty, import_plan));
                     }
-                    let poco_tax = prepare_poco_commodity_tax(
+                    let poco_tax = prepare_poco_commodity_tax_fault(
                         ctx,
                         snap,
                         char_id,
@@ -1067,13 +1110,12 @@ pub fn handle_pi_orbitals(
                         col.solar_system_id,
                         total_base_value,
                         0.5,
-                        "import",
                     )?;
 
                     for (_, _, import_plan) in &planned_imports {
-                        apply_pi_import_consumptions(snap, char_id, import_plan)?;
+                        apply_pi_import_consumptions_fault(snap, char_id, import_plan)?;
                     }
-                    commit_poco_commodity_tax(
+                    commit_poco_commodity_tax_fault(
                         snap,
                         char_id,
                         planet_id,
@@ -1081,7 +1123,6 @@ pub fn handle_pi_orbitals(
                         format!(
                             "POCO import tax for {total_qty} units on planet {planet_id}"
                         ),
-                        "import",
                     )?;
 
                     for (tid, new_pin_qty, _) in planned_imports {
@@ -1102,10 +1143,8 @@ pub fn handle_pi_orbitals(
 
                 let mut net = load_pi_network(snap, char_id, planet_id, col.command_center_level);
                 let launch_pin_idx = if let Some(pid) = req.launch_pin_id {
-                    let idx = net.pins.iter().position(|p| p.pin_id == pid).ok_or_else(|| BridgeRpcError {
-                        code: "PinNotFound".into(),
-                        message: format!("Launching pin {pid} not found on planet {planet_id}"),
-                        client_error: None,
+                    let idx = net.pins.iter().position(|p| p.pin_id == pid).ok_or_else(|| {
+                        RpcFault::client(ClientError::user(UserErrorKey::PinDoesNotExist))
                     })?;
                     let pin_tid = net.pins[idx].type_id;
                     let valid_pin = if req.is_v24_wire {
@@ -1114,15 +1153,9 @@ pub fn handle_pi_orbitals(
                         is_storage_or_cc_or_launchpad_pin(&ctx.sde, pin_tid)
                     };
                     if !valid_pin {
-                        return Err(BridgeRpcError {
-                            code: "InvalidPinTypeForLaunch".into(),
-                            message: if req.is_v24_wire {
-                                format!("Pin {pid} is not a command center or launchpad pin")
-                            } else {
-                                format!("Pin {pid} is not a storage, command center, or launchpad pin")
-                            },
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user(
+                            UserErrorKey::InvalidPinType,
+                        )));
                     }
                     idx
                 } else {
@@ -1130,10 +1163,8 @@ pub fn handle_pi_orbitals(
                         .iter()
                         .position(|p| is_storage_or_cc_or_launchpad_pin(&ctx.sde, p.type_id) && p.contents.get(&first_tid).copied().unwrap_or(0) >= first_qty)
                         .or_else(|| net.pins.iter().position(|p| is_storage_or_cc_or_launchpad_pin(&ctx.sde, p.type_id)))
-                        .ok_or_else(|| BridgeRpcError {
-                            code: "PinNotFound".into(),
-                            message: format!("No launching pin found on planet {planet_id}"),
-                            client_error: None,
+                        .ok_or_else(|| {
+                            RpcFault::client(ClientError::user(UserErrorKey::PinDoesNotExist))
                         })?
                 };
 
@@ -1144,41 +1175,37 @@ pub fn handle_pi_orbitals(
                     req.destination == "CommandCenterLaunch" || req.destination == "CommandCenter"
                 };
                 if !is_cc && current_sys_id != Some(col.solar_system_id) {
-                    return Err(BridgeRpcError {
-                        code: "ColonyNotInCurrentSystem".into(),
-                        message: format!(
-                            "Planetary colony {planet_id} is in solar system {}, not {:?}",
-                            col.solar_system_id, current_sys_id
-                        ),
-                        client_error: None,
-                    });
+                    return Err(RpcFault::client(ClientError::user(
+                        UserErrorKey::CannotExportNotInSameSolarSystem,
+                    )));
                 }
                 if !is_cc
                     && (req.is_v24_wire || req.destination != "Hangar")
                     && (session.station_id.is_some() || session.structure_id.is_some())
                 {
-                    return Err(BridgeRpcError {
-                        code: "NotInSpace".into(),
-                        message: format!(
+                    return Err(RpcFault::internal(
+                        InternalFaultKind::InvalidState,
+                        format!(
                             "Orbital launch via {} requires caller to be undocked in space",
                             req.destination
                         ),
-                        client_error: None,
-                    });
+                    ));
                 }
 
                 if req.is_v24_wire {
                     let last_launch = net.pins[launch_pin_idx].last_launch_unix;
                     if last_launch > 0 && now_unix < last_launch.saturating_add(60) {
-                        return Err(BridgeRpcError {
-                            code: "LaunchOnCooldown".into(),
-                            message: format!(
-                                "Launching pin {} is on 60s launch cooldown ({}s remaining)",
-                                net.pins[launch_pin_idx].pin_id,
-                                last_launch.saturating_add(60).saturating_sub(now_unix)
-                            ),
-                            client_error: None,
-                        });
+                        if is_cc_pin {
+                            return Err(RpcFault::client(ClientError::user(
+                                UserErrorKey::CannotLaunchCommandPinNotReady,
+                            )));
+                        }
+                        let rem_secs = last_launch.saturating_add(60).saturating_sub(now_unix);
+                        let rem_ticks = i64::try_from(rem_secs).unwrap_or(0).saturating_mul(10_000_000);
+                        return Err(RpcFault::client(ClientError::user_with_args(
+                            UserErrorKey::CannotImportExportActionsThrottled,
+                            [("remainingTime", UserErrorArg::Int(rem_ticks))],
+                        )));
                     }
                 }
                 if req.is_v24_wire
@@ -1189,19 +1216,9 @@ pub fn handle_pi_orbitals(
                 {
                     let max_vol = if is_cc { 500.0 } else { 10_000.0 };
                     if total_vol_m3 > max_vol + 1e-6 {
-                        let code = if is_cc {
-                            "CommandCenterLaunchCapacityExceeded"
-                        } else {
-                            "LaunchpadCapacityExceeded"
-                        };
-                        return Err(BridgeRpcError {
-                            code: code.into(),
-                            message: format!(
-                                "Transfer volume {total_vol_m3:.1} m3 exceeds {max_vol:.0} m3 limit for {}",
-                                req.destination
-                            ),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user(
+                            UserErrorKey::CannotExportNotEnoughSpace,
+                        )));
                     }
                 }
 
@@ -1210,40 +1227,39 @@ pub fn handle_pi_orbitals(
                     let qty = qty_i32 as u64;
                     let available = net.pins[launch_pin_idx].contents.get(&tid).copied().unwrap_or(0);
                     if available < qty {
-                        return Err(BridgeRpcError {
-                            code: "InsufficientCommoditiesForRouting".into(),
-                            message: format!(
-                                "Launching pin {launch_pin_id} has {available} of type {tid}, cannot route {qty}"
-                            ),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user_with_args(
+                            UserErrorKey::CannotExportCommodityNotEnough,
+                            [
+                                ("desired", UserErrorArg::Int(qty as i64)),
+                                ("typeName", UserErrorArg::TypeId(i64::from(tid))),
+                                ("contained", UserErrorArg::Int(available as i64)),
+                            ],
+                        )));
                     }
                 }
 
                 let mut export_tax_isk = 0.0_f64;
                 let mut orbital_tid: TypeId = 2233;
                 if is_cc {
-                    let cc_tax = prepare_command_center_launch_tax(
+                    let cc_tax = prepare_command_center_launch_tax_fault(
                         snap,
                         char_id,
                         total_base_value,
-                        "export",
                     )?;
                     export_tax_isk = cc_tax.tax_isk;
-                    commit_poco_commodity_tax(
+                    commit_poco_commodity_tax_fault(
                         snap,
                         char_id,
                         planet_id,
                         cc_tax,
                         format!("Command Center export tax on planet {planet_id}"),
-                        "export",
                     )?;
                 } else if req.is_v24_wire
                     || req.destination == "CustomsOffice"
                     || req.destination == "Skyhook"
                     || req.destination == "Hangar"
                 {
-                    let poco_tax = prepare_poco_commodity_tax(
+                    let poco_tax = prepare_poco_commodity_tax_fault(
                         ctx,
                         snap,
                         char_id,
@@ -1251,17 +1267,15 @@ pub fn handle_pi_orbitals(
                         col.solar_system_id,
                         total_base_value,
                         1.0,
-                        "export",
                     )?;
                     orbital_tid = poco_tax.orbital_tid;
                     export_tax_isk = poco_tax.tax_isk;
-                    commit_poco_commodity_tax(
+                    commit_poco_commodity_tax_fault(
                         snap,
                         char_id,
                         planet_id,
                         poco_tax,
                         format!("POCO export tax on planet {planet_id}"),
-                        "export",
                     )?;
                 }
 
@@ -1395,7 +1409,7 @@ pub fn handle_pi_orbitals(
         }
 
         ("planetMgr", "GetMyLaunchesDetails") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -1488,55 +1502,48 @@ pub fn handle_pi_orbitals(
         }
 
         ("planetMgr", "DeleteLaunch") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
             let Some(launch_id) = args.first().and_then(|a| a.as_i64()).filter(|&id| id > 0) else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidLaunchID".into(),
-                    message: "DeleteLaunch requires a positive integer launchID".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "DeleteLaunch requires a positive integer launchID",
+                )));
             };
-            let res = ctx.db.try_with_mut_snapshot(|snap| {
+            let res = try_pi_mut_snapshot(&ctx.db, |snap| {
                 let Some(it) = snap.items.get(&launch_id) else {
-                    return Err(BridgeRpcError {
-                        code: "LaunchNotFound".into(),
-                        message: format!("Launch item {launch_id} not found"),
-                        client_error: None,
-                    });
+                    return Err(RpcFault::internal(
+                        InternalFaultKind::NotFound,
+                        format!("Launch item {launch_id} not found"),
+                    ));
                 };
                 if it.owner_id != char_id {
-                    return Err(BridgeRpcError {
-                        code: "LaunchAccessDenied".into(),
-                        message: format!("Launch item {launch_id} does not belong to character {char_id}"),
-                        client_error: None,
-                    });
+                    return Err(RpcFault::client(ClientError::user(
+                        UserErrorKey::CannotDestroyLaunchNotYours,
+                    )));
                 }
                 let Some(launch_planet) = resolve_planetary_launch_planet(ctx, snap, it) else {
-                    return Err(BridgeRpcError {
-                        code: "InvalidLaunchID".into(),
-                        message: format!("Item {launch_id} is not a planetary launch container (location_id: {})", it.location_id),
-                        client_error: None,
-                    });
+                    return Err(RpcFault::internal(
+                        InternalFaultKind::InvalidArgument,
+                        format!("Item {launch_id} is not a planetary launch container (location_id: {})", it.location_id),
+                    ));
                 };
                 if snap.is_item_or_ancestor_locked_or_impounded(launch_id)
                     || snap.is_item_locked_in_contract_or_job(launch_id)
                 {
-                    return Err(BridgeRpcError {
-                        code: "ItemLocked".into(),
-                        message: format!("Launch container {launch_id} is locked and cannot be deleted"),
-                        client_error: None,
-                    });
+                    return Err(RpcFault::client(ClientError::user_with_args(
+                        UserErrorKey::ItemLocked,
+                        [("item", UserErrorArg::TypeId(i64::from(it.type_id)))],
+                    )));
                 }
                 if let Some(bp) = bound_planet {
                     if launch_planet != bp {
-                        return Err(BridgeRpcError {
-                            code: "LaunchNotFound".into(),
-                            message: format!("Launch item {launch_id} is on planet {launch_planet}, not bound planet {bp}"),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::internal(
+                            InternalFaultKind::NotFound,
+                            format!("Launch item {launch_id} is on planet {launch_planet}, not bound planet {bp}"),
+                        ));
                     }
                 }
                 let sys_id_opt = (30_000_000..=34_000_000)
@@ -1566,7 +1573,7 @@ pub fn handle_pi_orbitals(
         }
 
         ("planetMgr", "CancelInstallProgram") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -1582,19 +1589,17 @@ pub fn handle_pi_orbitals(
                 }
             };
             let Some(planet_id) = planet_id_opt else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: "CancelInstallProgram requires planetID or bound planetMgr moniker".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "CancelInstallProgram requires planetID or bound planetMgr moniker",
+                )));
             };
-            let res = ctx.db.try_with_mut_snapshot(|snap| {
+            let res = try_pi_mut_snapshot(&ctx.db, |snap| {
                 let Some(col) = snap.planetary_colonies.get(&(char_id, planet_id)) else {
-                    return Err(BridgeRpcError {
-                        code: "ColonyNotFound".into(),
-                        message: format!("No colony on planet {planet_id}"),
-                        client_error: None,
-                    });
+                    return Err(RpcFault::internal(
+                        InternalFaultKind::NotFound,
+                        format!("No colony on planet {planet_id}"),
+                    ));
                 };
                 let mut net = load_pi_network(snap, char_id, planet_id, col.command_center_level);
                 let idx = if pin_id > 0 {
@@ -1607,11 +1612,9 @@ pub fn handle_pi_orbitals(
                     })
                 };
                 if pin_id > 0 && idx.is_none() {
-                    return Err(BridgeRpcError {
-                        code: "PinNotFound".into(),
-                        message: format!("Pin {pin_id} not found in colony on planet {planet_id}"),
-                        client_error: None,
-                    });
+                    return Err(RpcFault::client(ClientError::user(
+                        UserErrorKey::PinDoesNotExist,
+                    )));
                 }
                 if let Some(i) = idx {
                     let pin = &mut net.pins[i];
@@ -1629,25 +1632,23 @@ pub fn handle_pi_orbitals(
         }
 
         ("planetMgr", "RevertChanges") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
             let planet_id_opt = bound_planet.or_else(|| args.first().and_then(|a| a.as_i64()));
             let Some(planet_id) = planet_id_opt else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: "RevertChanges requires planetID or bound planetMgr moniker".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "RevertChanges requires planetID or bound planetMgr moniker",
+                )));
             };
             let res = ctx.db.with_snapshot(|snap| {
                 let Some(col) = snap.planetary_colonies.get(&(char_id, planet_id)) else {
-                    return Err(BridgeRpcError {
-                        code: "ColonyNotFound".into(),
-                        message: format!("No colony found for character {char_id} on planet {planet_id}"),
-                        client_error: None,
-                    });
+                    return Err(RpcFault::internal(
+                        InternalFaultKind::NotFound,
+                        format!("No colony found for character {char_id} on planet {planet_id}"),
+                    ));
                 };
                 let _net = load_pi_network(snap, char_id, planet_id, col.command_center_level);
                 Ok(PyRep::Bool(true))
@@ -1656,26 +1657,24 @@ pub fn handle_pi_orbitals(
         }
 
         ("planetMgr", "StartTicking") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
             let planet_id_opt = bound_planet.or_else(|| args.first().and_then(|a| a.as_i64()));
             let Some(planet_id) = planet_id_opt else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: "StartTicking requires planetID or bound planetMgr moniker".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "StartTicking requires planetID or bound planetMgr moniker",
+                )));
             };
             let now_unix = ctx.now_unix();
-            let res = ctx.db.try_with_mut_snapshot(|snap| {
+            let res = try_pi_mut_snapshot(&ctx.db, |snap| {
                 let Some(mut col) = snap.planetary_colonies.get(&(char_id, planet_id)).cloned() else {
-                    return Err(BridgeRpcError {
-                        code: "ColonyNotFound".into(),
-                        message: format!("No colony found for character {char_id} on planet {planet_id}"),
-                        client_error: None,
-                    });
+                    return Err(RpcFault::internal(
+                        InternalFaultKind::NotFound,
+                        format!("No colony found for character {char_id} on planet {planet_id}"),
+                    ));
                 };
                 let mut net = load_pi_network(snap, char_id, planet_id, col.command_center_level);
                 let baseline = if col.last_extracted_unix > 0 {
@@ -1711,7 +1710,7 @@ pub fn handle_pi_orbitals(
         }
 
         ("planetMgr", "GetProgramResultInfo") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -1761,11 +1760,10 @@ pub fn handle_pi_orbitals(
                 };
 
             let Some(planet_id) = planet_id_opt else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: "GetProgramResultInfo requires planetID or bound planetMgr moniker".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "GetProgramResultInfo requires planetID or bound planetMgr moniker",
+                )));
             };
 
             let res = ctx.db.with_snapshot(|snap| {
@@ -1817,7 +1815,7 @@ pub fn handle_pi_orbitals(
         }
 
         ("planetMgr", "GetLocalDistributionReport") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -1826,11 +1824,10 @@ pub fn handle_pi_orbitals(
                 None => (args.first().and_then(|a| a.as_i64()), args.get(1).and_then(|a| a.as_i64()).unwrap_or(0)),
             };
             let Some(planet_id) = planet_id_opt else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: "GetLocalDistributionReport requires planetID or bound planetMgr moniker".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "GetLocalDistributionReport requires planetID or bound planetMgr moniker",
+                )));
             };
             let (pins_count, report_dict) = ctx.db.with_snapshot(|snap| {
                 let p_cnt = snap.planetary_colonies.get(&(char_id, planet_id)).map(|c| c.pins_count as i64).unwrap_or(0);
@@ -1868,11 +1865,10 @@ pub fn handle_pi_orbitals(
         ("planetMgr", "celestialIndex") => {
             let planet_id_opt = bound_planet.or_else(|| args.first().and_then(|a| a.as_i64()));
             let Some(planet_id) = planet_id_opt else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: "celestialIndex requires planetID or bound planetMgr moniker".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "celestialIndex requires planetID or bound planetMgr moniker",
+                )));
             };
             let idx = ctx.sde.solar_systems.values()
                 .find(|s| s.planet_ids.contains(&planet_id))
@@ -1887,7 +1883,7 @@ pub fn handle_pi_orbitals(
         }
 
         ("planetMgr", "colonies") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -1909,26 +1905,24 @@ pub fn handle_pi_orbitals(
         }
 
         ("planetMgr", "id") | ("planetMgr", "planetID") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
             let planet_id_opt = bound_planet.or_else(|| args.first().and_then(|a| a.as_i64()));
             let Some(planet_id) = planet_id_opt else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: "planetID requires bound planetMgr moniker or explicit planetID".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "planetID requires bound planetMgr moniker or explicit planetID",
+                )));
             };
             let known_in_sde = ctx.sde.solar_systems.values().any(|s| s.planet_ids.contains(&planet_id));
             let known_colony = ctx.db.with_snapshot(|snap| snap.planetary_colonies.contains_key(&(char_id, planet_id)));
             if !known_in_sde && !known_colony {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: format!("Unknown planetID {planet_id}"),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    format!("Unknown planetID {planet_id}"),
+                )));
             }
             Some(Ok(PyRep::Integer(planet_id)))
         }

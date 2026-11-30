@@ -1,7 +1,7 @@
 use crate::router::ServerContext;
 pub use crate::services::industry_pi::pi_helpers::*;
 use eve_machonet::SessionState;
-use eve_proto::{BridgeRpcError, PyRep};
+use eve_proto::{BridgeRpcError, ClientError, InternalFaultKind, PyRep, RpcFault, UserErrorArg, UserErrorKey};
 use eve_sde::TypeId;
 use std::collections::HashMap;
 
@@ -43,6 +43,19 @@ pub fn handle_pi_orbital_registry(
     kwargs: &HashMap<String, PyRep>,
     bound_entry: Option<&crate::router::BoundObjectEntry>,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
+    handle_pi_orbital_registry_fault(ctx, session, service, method, args, kwargs, bound_entry)
+        .map(|res| res.map_err(RpcFault::into_bridge_rpc_error))
+}
+
+pub(crate) fn handle_pi_orbital_registry_fault(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    service: &str,
+    method: &str,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+    bound_entry: Option<&crate::router::BoundObjectEntry>,
+) -> Option<Result<PyRep, RpcFault>> {
     let bound_planet = bound_entry.and_then(|b| {
         if b.service == "planetMgr" {
             Some(b.object_id)
@@ -59,37 +72,34 @@ pub fn handle_pi_orbital_registry(
     match (service, method) {
         // Planetary Customs Office & Skyhook Registry Broker (`planetOrbitalRegistryBroker`, `feat:pi.customs-office`, `feat:pi.poco-settings`, `feat:pi.skyhook-pi`)
         ("planetOrbitalRegistryBroker", "GetTaxRate") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
             let Some(raw_id) = args.first().and_then(|a| a.as_i64()).or(bound_planet) else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: "GetTaxRate requires planetID".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "GetTaxRate requires planetID",
+                )));
             };
             let res = ctx.db.with_snapshot(|snap| {
                 let (_, planet_id) = resolve_orbital_and_planet(snap, raw_id);
                 let (player_rate, _) =
-                    resolve_character_orbital_access_and_tax(snap, char_id, planet_id)?;
+                    resolve_character_orbital_access_and_tax_fault(snap, char_id, planet_id)?;
                 Ok(PyRep::Real(player_rate))
             });
             Some(res)
         }
 
         ("planetOrbitalRegistryBroker", "GetSettingsInfo") => {
-            let _ = match ServerContext::require_character(session) {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
-            };
+            if let Err(e) = require_pi_character(session) {
+                return Some(Err(e));
+            }
             let Some(raw_id) = args.first().and_then(|a| a.as_i64()).or(bound_planet) else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: "GetSettingsInfo requires planetID".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "GetSettingsInfo requires planetID",
+                )));
             };
             let cfg = ctx.db.with_snapshot(|snap| {
                 let (_, pid) = resolve_orbital_and_planet(snap, raw_id);
@@ -126,18 +136,17 @@ pub fn handle_pi_orbital_registry(
         }
 
         ("planetOrbitalRegistryBroker", "UpdateSettings") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
             let Some(raw_id) = args.first().and_then(|a| a.as_i64()).or(bound_planet) else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidOrbitalID".into(),
-                    message: "UpdateSettings requires orbitalID".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "UpdateSettings requires orbitalID",
+                )));
             };
-            let (office_id, planet_id, res) = match ctx.db.try_with_mut_snapshot(|snap| {
+            let (office_id, planet_id, res) = match try_pi_mut_snapshot(&ctx.db, |snap| {
                 let (orbital_id_opt, planet_id) = resolve_orbital_and_planet(snap, raw_id);
                 let char_corp = snap
                     .characters
@@ -147,25 +156,39 @@ pub fn handle_pi_orbital_registry(
                 let existing_opt = load_orbital_settings(snap, planet_id);
                 if !session.has_gm_role() {
                     let Some(existing) = &existing_opt else {
-                        return Err(BridgeRpcError {
-                            code: "CrpAccessDenied".into(),
-                            message: format!("No player corporation orbital deployed at planet {planet_id}"),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user_with_args(
+                            UserErrorKey::CrpAccessDenied,
+                            [(
+                                "reason",
+                                UserErrorArg::Str(format!(
+                                    "No player corporation orbital deployed at planet {planet_id}"
+                                )),
+                            )],
+                        )));
                     };
                     if existing.owner_corp_id != char_corp {
-                        return Err(BridgeRpcError {
-                            code: "CrpAccessDenied".into(),
-                            message: format!("Orbital at planet {planet_id} belongs to corporation {}", existing.owner_corp_id),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user_with_args(
+                            UserErrorKey::CrpAccessDenied,
+                            [(
+                                "reason",
+                                UserErrorArg::Str(format!(
+                                    "Orbital at planet {planet_id} belongs to corporation {}",
+                                    existing.owner_corp_id
+                                )),
+                            )],
+                        )));
                     }
                     if !snap.corporations.contains_key(&char_corp) {
-                        return Err(BridgeRpcError {
-                            code: "CrpAccessDenied".into(),
-                            message: "Updating orbital settings requires a player corporation".into(),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user_with_args(
+                            UserErrorKey::CrpAccessDenied,
+                            [(
+                                "reason",
+                                UserErrorArg::Str(
+                                    "Updating orbital settings requires a player corporation"
+                                        .to_owned(),
+                                ),
+                            )],
+                        )));
                     }
                     let (is_ceo, role) = snap.effective_corp_roles_at_db(
                         char_corp,
@@ -177,11 +200,16 @@ pub fn handle_pi_orbital_registry(
                         | eve_db::corp_roles::ROLE_STATION_MANAGER
                         | eve_db::corp_roles::ROLE_EQUIPMENT_CONFIG;
                     if !is_ceo && (role & allowed) == 0 {
-                        return Err(BridgeRpcError {
-                            code: "CrpAccessDenied".into(),
-                            message: "Updating orbital settings requires Director or Station Manager role".into(),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user_with_args(
+                            UserErrorKey::CrpAccessDenied,
+                            [(
+                                "reason",
+                                UserErrorArg::Str(
+                                    "Updating orbital settings requires Director or Station Manager role"
+                                        .to_owned(),
+                                ),
+                            )],
+                        )));
                     }
                 }
                 let mut cfg = existing_opt.unwrap_or(OrbitalCustomsSettings {
@@ -191,11 +219,10 @@ pub fn handle_pi_orbital_registry(
                 });
                 if let Some(otid) = kwargs.get("orbitalTypeID").and_then(|v| v.as_i64()) {
                     if otid == 4318 && !session.has_gm_role() {
-                        return Err(BridgeRpcError {
-                            code: "InvalidOrbitalType".into(),
-                            message: "Players cannot set orbitalTypeID to NPC InterBus Customs Office (4318)".into(),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::internal(
+                            InternalFaultKind::InvalidArgument,
+                            "Players cannot set orbitalTypeID to NPC InterBus Customs Office (4318)",
+                        ));
                     }
                     if matches!(otid, 2233 | 4318 | 81080) {
                         cfg.orbital_type_id = otid as TypeId;
@@ -234,11 +261,10 @@ pub fn handle_pi_orbital_registry(
                     }
                     if let Some(v) = kv.get("orbitalTypeID").and_then(|x| x.as_i64()) {
                         if v == 4318 && !session.has_gm_role() {
-                            return Err(BridgeRpcError {
-                                code: "InvalidOrbitalType".into(),
-                                message: "Players cannot set orbitalTypeID to NPC InterBus Customs Office (4318)".into(),
-                                client_error: None,
-                            });
+                            return Err(RpcFault::internal(
+                                InternalFaultKind::InvalidArgument,
+                                "Players cannot set orbitalTypeID to NPC InterBus Customs Office (4318)",
+                            ));
                         }
                         if matches!(v, 2233 | 4318 | 81080) {
                             cfg.orbital_type_id = v as TypeId;
@@ -309,40 +335,54 @@ pub fn handle_pi_orbital_registry(
         }
 
         ("planetOrbitalRegistryBroker", "RevertOrbitalsToInterBus") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
             let Some(planet_id) = args.first().and_then(|a| a.as_i64()).or(bound_planet) else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: "RevertOrbitalsToInterBus requires planetID".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "RevertOrbitalsToInterBus requires planetID",
+                )));
             };
-            if let Err(e) = ctx.db.try_with_mut_snapshot(|snap| {
+            if let Err(e) = try_pi_mut_snapshot(&ctx.db, |snap| {
                 if !session.has_gm_role() {
                     let char_corp = snap.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
                     let Some(existing) = load_orbital_settings(snap, planet_id) else {
-                        return Err(BridgeRpcError {
-                            code: "CrpAccessDenied".into(),
-                            message: "Only an existing corporation-owned Customs Office can be reverted to InterBus".into(),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user_with_args(
+                            UserErrorKey::CrpAccessDenied,
+                            [(
+                                "reason",
+                                UserErrorArg::Str(
+                                    "Only an existing corporation-owned Customs Office can be reverted to InterBus"
+                                        .to_owned(),
+                                ),
+                            )],
+                        )));
                     };
                     if existing.owner_corp_id != char_corp {
-                        return Err(BridgeRpcError {
-                            code: "CrpAccessDenied".into(),
-                            message: "Only the owning corporation or a GM can revert orbital ownership to InterBus".into(),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user_with_args(
+                            UserErrorKey::CrpAccessDenied,
+                            [(
+                                "reason",
+                                UserErrorArg::Str(
+                                    "Only the owning corporation or a GM can revert orbital ownership to InterBus"
+                                        .to_owned(),
+                                ),
+                            )],
+                        )));
                     }
                     if !snap.corporations.contains_key(&char_corp) {
-                        return Err(BridgeRpcError {
-                            code: "CrpAccessDenied".into(),
-                            message: "Reverting orbital ownership to InterBus requires a player corporation Director or Station Manager role".into(),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user_with_args(
+                            UserErrorKey::CrpAccessDenied,
+                            [(
+                                "reason",
+                                UserErrorArg::Str(
+                                    "Reverting orbital ownership to InterBus requires a player corporation Director or Station Manager role"
+                                        .to_owned(),
+                                ),
+                            )],
+                        )));
                     }
                     let (is_ceo, role) = snap.effective_corp_roles_at_db(
                         char_corp,
@@ -352,11 +392,16 @@ pub fn handle_pi_orbital_registry(
                     );
                     let allowed = eve_db::corp_roles::ROLE_DIRECTOR | eve_db::corp_roles::ROLE_STATION_MANAGER;
                     if !is_ceo && (role & allowed) == 0 {
-                        return Err(BridgeRpcError {
-                            code: "CrpAccessDenied".into(),
-                            message: "Reverting orbital ownership to InterBus requires Director or Station Manager role".into(),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user_with_args(
+                            UserErrorKey::CrpAccessDenied,
+                            [(
+                                "reason",
+                                UserErrorArg::Str(
+                                    "Reverting orbital ownership to InterBus requires Director or Station Manager role"
+                                        .to_owned(),
+                                ),
+                            )],
+                        )));
                     }
                 }
                 let cfg = OrbitalCustomsSettings {

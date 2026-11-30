@@ -6,24 +6,20 @@ use crate::router::ServerContext;
 pub use crate::services::industry_pi::pi_helpers::*;
 use eve_db::{InventoryFlag, InventoryItemRecord};
 use eve_machonet::SessionState;
-use eve_proto::{BridgeRpcError, ItemQty, ItemQtyError, PyRep};
+use eve_proto::{BridgeRpcError, InternalFaultKind, ItemQty, ItemQtyError, PyRep, RpcFault};
 use eve_sde::TypeId;
 use std::collections::HashMap;
 
 /// Resolves target planet, solar system, and P0 resource type for GM planet RPCs.
-fn resolve_gm_planet_and_resource(
+fn resolve_gm_planet_and_resource_fault(
     ctx: &ServerContext,
     snap: &eve_db::WorldStateSnapshot,
     session: &SessionState,
     char_id: i64,
     explicit_planet: Option<i64>,
     res_tid_arg: Option<TypeId>,
-) -> Result<(i64, u32, TypeId), BridgeRpcError> {
-    let invalid_planet = |message: String| BridgeRpcError {
-        code: "InvalidPlanetID".into(),
-        message,
-        client_error: None,
-    };
+) -> Result<(i64, u32, TypeId), RpcFault> {
+    let invalid_planet = |message: String| RpcFault::internal(InternalFaultKind::InvalidArgument, message);
     let planet_id = if let Some(pid) = explicit_planet {
         let known = snap.planetary_colonies.values().any(|c| c.planet_id == pid)
             || ctx.sde.solar_systems.values().any(|s| s.planet_ids.contains(&pid));
@@ -92,9 +88,10 @@ fn resolve_gm_planet_and_resource(
             .into_iter()
             .next()
             .ok_or_else(|| {
-                BridgeRpcError::custom_info(format!(
-                    "No P0 resources available on planet {planet_id}"
-                ))
+                RpcFault::internal(
+                    InternalFaultKind::NotFound,
+                    format!("No P0 resources available on planet {planet_id}"),
+                )
             })?,
     };
     Ok((planet_id, sys_id, resource_type_id))
@@ -140,31 +137,39 @@ pub fn handle_pi_orbitals_gm(
     service: &str,
     method: &str,
     args: &[PyRep],
-    _kwargs: &HashMap<String, PyRep>,
+    kwargs: &HashMap<String, PyRep>,
     bound_entry: Option<&crate::router::BoundObjectEntry>,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
+    handle_pi_orbitals_gm_fault(ctx, session, service, method, args, kwargs, bound_entry)
+        .map(|res| res.map_err(RpcFault::into_bridge_rpc_error))
+}
+
+pub(crate) fn handle_pi_orbitals_gm_fault(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    service: &str,
+    method: &str,
+    args: &[PyRep],
+    _kwargs: &HashMap<String, PyRep>,
+    bound_entry: Option<&crate::router::BoundObjectEntry>,
+) -> Option<Result<PyRep, RpcFault>> {
     let bound_planet = bound_entry.and_then(|b| (b.service == "planetMgr").then_some(b.object_id));
 
     match (service, method) {
         ("planetMgr", "GMAddCommodity") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            if !crate::router::ServerContext::has_canonical_gm_role(session) {
-                return Some(Err(BridgeRpcError {
-                    code: "AdminAccessDenied".into(),
-                    message: "planetMgr.GMAddCommodity requires GM role".into(),
-                    client_error: None,
-                }));
+            if let Err(e) = require_pi_gm(session) {
+                return Some(Err(e));
             }
             let planet_id_opt = bound_planet.or_else(|| args.first().and_then(|a| a.as_i64()));
             let Some(planet_id) = planet_id_opt else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: "planetMgr.GMAddCommodity requires planetID".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "planetMgr.GMAddCommodity requires planetID",
+                )));
             };
             let (pin_id, type_id_raw, qty_raw) = if args.len() >= 4 {
                 (
@@ -180,19 +185,30 @@ pub fn handle_pi_orbitals_gm(
                 )
             };
             let Some(type_id) = type_id_raw.and_then(|v| TypeId::try_from(v).ok()).filter(|&t| t > 0) else {
-                return Some(Err(BridgeRpcError::invalid_quantity(
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
                     "planetMgr.GMAddCommodity requires positive commodity typeID",
                 )));
             };
             let qty = match ItemQty::try_from_i64(qty_raw.unwrap_or(0)) {
                 Ok(q) => q,
-                Err(e) => return Some(Err(e.into_rpc_error("InvalidQuantity"))),
+                Err(e) => {
+                    return Some(Err(RpcFault::internal(
+                        InternalFaultKind::InvalidArgument,
+                        e.to_string(),
+                    )))
+                }
             };
             let stack_delta = match qty.try_into_stack_i32() {
                 Ok(v) => v,
-                Err(e) => return Some(Err(e.into_rpc_error("InvalidQuantity"))),
+                Err(e) => {
+                    return Some(Err(RpcFault::internal(
+                        InternalFaultKind::InvalidArgument,
+                        e.to_string(),
+                    )))
+                }
             };
-            let res = ctx.db.try_with_mut_snapshot(|snap| {
+            let res = try_pi_mut_snapshot(&ctx.db, |snap| {
                 if let Some(col) = snap.planetary_colonies.get_mut(&(char_id, planet_id)) {
                     let next_ext = col
                         .extracted_commodities
@@ -200,7 +216,12 @@ pub fn handle_pi_orbitals_gm(
                         .copied()
                         .unwrap_or(0)
                         .checked_add(qty.as_u64())
-                        .ok_or_else(|| ItemQtyError::Overflow.into_rpc_error("InvalidQuantity"))?;
+                        .ok_or_else(|| {
+                            RpcFault::internal(
+                                InternalFaultKind::InvalidArgument,
+                                ItemQtyError::Overflow.to_string(),
+                            )
+                        })?;
                     col.extracted_commodities.insert(type_id, next_ext);
                     let cc_lvl = col.command_center_level;
                     let mut net = load_pi_network(snap, char_id, planet_id, cc_lvl);
@@ -216,7 +237,12 @@ pub fn handle_pi_orbitals_gm(
                             .copied()
                             .unwrap_or(0)
                             .checked_add(qty.as_u64())
-                            .ok_or_else(|| ItemQtyError::Overflow.into_rpc_error("InvalidQuantity"))?;
+                            .ok_or_else(|| {
+                                RpcFault::internal(
+                                    InternalFaultKind::InvalidArgument,
+                                    ItemQtyError::Overflow.to_string(),
+                                )
+                            })?;
                         p.contents.insert(type_id, next_content);
                         save_pi_network(snap, char_id, planet_id, &net);
                     }
@@ -227,7 +253,12 @@ pub fn handle_pi_orbitals_gm(
                     it.quantity = it
                         .quantity
                         .checked_add(stack_delta)
-                        .ok_or_else(|| ItemQtyError::Overflow.into_rpc_error("InvalidQuantity"))?;
+                        .ok_or_else(|| {
+                            RpcFault::internal(
+                                InternalFaultKind::InvalidArgument,
+                                ItemQtyError::Overflow.to_string(),
+                            )
+                        })?;
                     it.version += 1;
                 } else {
                     snap.next_entity_id += 1;
@@ -248,7 +279,7 @@ pub fn handle_pi_orbitals_gm(
                         blueprint_runs_remaining: None,
                     });
                 }
-                Ok::<(), BridgeRpcError>(())
+                Ok(())
             });
             match res {
                 Ok(()) => Some(Ok(PyRep::Bool(true))),
@@ -257,24 +288,19 @@ pub fn handle_pi_orbitals_gm(
         }
 
         ("planetMgr", "GMConvertCommandCenter") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            if !crate::router::ServerContext::has_canonical_gm_role(session) {
-                return Some(Err(BridgeRpcError {
-                    code: "AdminAccessDenied".into(),
-                    message: "planetMgr.GMConvertCommandCenter requires GM role".into(),
-                    client_error: None,
-                }));
+            if let Err(e) = require_pi_gm(session) {
+                return Some(Err(e));
             }
             let planet_id_opt = bound_planet.or_else(|| args.first().and_then(|a| a.as_i64()));
             let Some(planet_id) = planet_id_opt else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: "planetMgr.GMConvertCommandCenter requires planetID".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "planetMgr.GMConvertCommandCenter requires planetID",
+                )));
             };
             let (target_type_id, new_level) = if args.len() >= 3 {
                 (
@@ -322,24 +348,19 @@ pub fn handle_pi_orbitals_gm(
         }
 
         ("planetMgr", "GMForceInstallProgram") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            if !crate::router::ServerContext::has_canonical_gm_role(session) {
-                return Some(Err(BridgeRpcError {
-                    code: "AdminAccessDenied".into(),
-                    message: "planetMgr.GMForceInstallProgram requires GM role".into(),
-                    client_error: None,
-                }));
+            if let Err(e) = require_pi_gm(session) {
+                return Some(Err(e));
             }
             let planet_id_opt = bound_planet.or_else(|| args.first().and_then(|a| a.as_i64()));
             let Some(planet_id) = planet_id_opt else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: "planetMgr.GMForceInstallProgram requires planetID".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "planetMgr.GMForceInstallProgram requires planetID",
+                )));
             };
             let pin_id = args.get(1).and_then(|a| a.as_i64()).unwrap_or(0);
             let res_tid = args
@@ -381,24 +402,19 @@ pub fn handle_pi_orbitals_gm(
         }
 
         ("planetMgr", "GMVerifySimulation") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            if !crate::router::ServerContext::has_canonical_gm_role(session) {
-                return Some(Err(BridgeRpcError {
-                    code: "AdminAccessDenied".into(),
-                    message: "planetMgr.GMVerifySimulation requires GM role".into(),
-                    client_error: None,
-                }));
+            if let Err(e) = require_pi_gm(session) {
+                return Some(Err(e));
             }
             let planet_id_opt = bound_planet.or_else(|| args.first().and_then(|a| a.as_i64()));
             let Some(planet_id) = planet_id_opt else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: "planetMgr.GMVerifySimulation requires planetID".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "planetMgr.GMVerifySimulation requires planetID",
+                )));
             };
             let (cpu_ok, pg_ok, links_ok) = ctx.db.with_snapshot(|snap| {
                 let cc_lvl = snap.planetary_colonies.get(&(char_id, planet_id)).map(|c| c.command_center_level).unwrap_or(0);
@@ -418,27 +434,22 @@ pub fn handle_pi_orbitals_gm(
         }
 
         ("planetMgr", "GMGetLocalDistributionReport") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            if !crate::router::ServerContext::has_canonical_gm_role(session) {
-                return Some(Err(BridgeRpcError {
-                    code: "AdminAccessDenied".into(),
-                    message: "planetMgr.GMGetLocalDistributionReport requires GM role".into(),
-                    client_error: None,
-                }));
+            if let Err(e) = require_pi_gm(session) {
+                return Some(Err(e));
             }
             let (planet_id_opt, theta_rep, phi_rep) = match bound_planet {
                 Some(bp) => (Some(bp), args.first(), args.get(1)),
                 None => (args.first().and_then(|a| a.as_i64()), args.get(1), args.get(2)),
             };
             let Some(planet_id) = planet_id_opt else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: "planetMgr.GMGetLocalDistributionReport requires planetID".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "planetMgr.GMGetLocalDistributionReport requires planetID",
+                )));
             };
             let Some(sys_id) = ctx
                 .sde
@@ -448,11 +459,10 @@ pub fn handle_pi_orbitals_gm(
                 .min_by_key(|s| s.solar_system_id)
                 .map(|s| s.solar_system_id)
             else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: format!("Planet {planet_id} not found in SDE"),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    format!("Planet {planet_id} not found in SDE"),
+                )));
             };
             let (theta, phi) = parse_theta_phi(theta_rep, phi_rep);
             let (pins_count, report_dict) = ctx.db.with_snapshot(|snap| {
@@ -474,24 +484,19 @@ pub fn handle_pi_orbitals_gm(
         }
 
         ("planetMgr", "GMGetSynchedServerState") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            if !crate::router::ServerContext::has_canonical_gm_role(session) {
-                return Some(Err(BridgeRpcError {
-                    code: "AdminAccessDenied".into(),
-                    message: "planetMgr.GMGetSynchedServerState requires GM role".into(),
-                    client_error: None,
-                }));
+            if let Err(e) = require_pi_gm(session) {
+                return Some(Err(e));
             }
             let planet_id_opt = bound_planet.or_else(|| args.first().and_then(|a| a.as_i64()));
             let Some(planet_id) = planet_id_opt else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: "planetMgr.GMGetSynchedServerState requires planetID".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "planetMgr.GMGetSynchedServerState requires planetID",
+                )));
             };
             let rep = ctx.db.with_snapshot(|snap| {
                 let count = i64::try_from(snap.planetary_colonies.keys().filter(|(cid, _)| *cid == char_id).count()).unwrap_or(i64::MAX);
@@ -528,27 +533,22 @@ pub fn handle_pi_orbitals_gm(
         }
 
         ("planetMgr", "GMRunDepletionSim") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            if !crate::router::ServerContext::has_canonical_gm_role(session) {
-                return Some(Err(BridgeRpcError {
-                    code: "AdminAccessDenied".into(),
-                    message: "planetMgr.GMRunDepletionSim requires GM role".into(),
-                    client_error: None,
-                }));
+            if let Err(e) = require_pi_gm(session) {
+                return Some(Err(e));
             }
             let (planet_id_opt, duration_opt) = match bound_planet {
                 Some(bp) => (Some(bp), args.first()),
                 None => (args.first().and_then(|a| a.as_i64()), args.get(1)),
             };
             let Some(planet_id) = planet_id_opt else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPlanetID".into(),
-                    message: "planetMgr.GMRunDepletionSim requires planetID".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "planetMgr.GMRunDepletionSim requires planetID",
+                )));
             };
             let duration_hours = duration_opt.and_then(|a| a.as_i64()).unwrap_or(24);
             let rep = ctx.db.with_mut_snapshot(|snap| {
@@ -586,16 +586,12 @@ pub fn handle_pi_orbitals_gm(
         }
 
         ("planetMgr", "GMCreateNuggetLayer") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            if !crate::router::ServerContext::has_canonical_gm_role(session) {
-                return Some(Err(BridgeRpcError {
-                    code: "AdminAccessDenied".into(),
-                    message: "planetMgr.GMCreateNuggetLayer requires GM role".into(),
-                    client_error: None,
-                }));
+            if let Err(e) = require_pi_gm(session) {
+                return Some(Err(e));
             }
             let (explicit_planet, arg_offset) = match bound_planet {
                 Some(bp) => (Some(bp), 0usize),
@@ -617,8 +613,8 @@ pub fn handle_pi_orbitals_gm(
                 .and_then(|a| a.as_f64())
                 .filter(|&b| b > 0.0 && b.is_finite())
                 .unwrap_or(0.25);
-            let res = ctx.db.try_with_mut_snapshot(|snap| {
-                let (planet_id, _sys_id, resource_type_id) = resolve_gm_planet_and_resource(
+            let res = try_pi_mut_snapshot(&ctx.db, |snap| {
+                let (planet_id, _sys_id, resource_type_id) = resolve_gm_planet_and_resource_fault(
                     ctx,
                     snap,
                     session,
@@ -648,16 +644,12 @@ pub fn handle_pi_orbitals_gm(
         }
 
         ("planetMgr", "GMGetCompleteResource") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            if !crate::router::ServerContext::has_canonical_gm_role(session) {
-                return Some(Err(BridgeRpcError {
-                    code: "AdminAccessDenied".into(),
-                    message: "planetMgr.GMGetCompleteResource requires GM role".into(),
-                    client_error: None,
-                }));
+            if let Err(e) = require_pi_gm(session) {
+                return Some(Err(e));
             }
             let (explicit_planet, res_arg) = match bound_planet {
                 Some(bp) => (Some(bp), args.first()),
@@ -668,7 +660,7 @@ pub fn handle_pi_orbitals_gm(
                 .filter(|&v| v > 0)
                 .and_then(|v| TypeId::try_from(v).ok());
             let res = ctx.db.with_snapshot(|snap| {
-                let (planet_id, _sys_id, resource_type_id) = resolve_gm_planet_and_resource(
+                let (planet_id, _sys_id, resource_type_id) = resolve_gm_planet_and_resource_fault(
                     ctx,
                     snap,
                     session,
@@ -784,7 +776,9 @@ mod qty_tests {
             )
             .unwrap()
             .unwrap_err();
-            assert_eq!(err.code, "InvalidQuantity");
+            assert_eq!(err.code, InternalFaultKind::InvalidArgument.as_code());
+            assert!(err.client_error.is_some());
+            assert!(!err.to_client_error_mapped("planetMgr", "GMAddCommodity").used_unmapped_custom_info_fallback);
         }
 
         let wrapped_tid = i64::from(u32::MAX) + 2269;
@@ -804,7 +798,8 @@ mod qty_tests {
         )
         .unwrap()
         .unwrap_err();
-        assert_eq!(tid_err.code, "InvalidQuantity");
+        assert_eq!(tid_err.code, InternalFaultKind::InvalidArgument.as_code());
+        assert!(tid_err.client_error.is_some());
 
         let overflow_err = handle_pi_orbitals_gm(
             &ctx,
@@ -822,7 +817,8 @@ mod qty_tests {
         )
         .unwrap()
         .unwrap_err();
-        assert_eq!(overflow_err.code, "InvalidQuantity");
+        assert_eq!(overflow_err.code, InternalFaultKind::InvalidArgument.as_code());
+        assert!(overflow_err.client_error.is_some());
 
         ctx.db.with_snapshot(|snap| {
             assert_eq!(snap.items.get(&939_801).map(|i| i.quantity), Some(i32::MAX - 3));
