@@ -864,11 +864,9 @@ impl NpcSpawnManager {
         }
         let (drifter_alive, rt_until_opt, cs_alive, mordu_alive, officer_alive) =
             if (31_000_000..32_000_000).contains(&sys_id) {
-                let da = crate::services::combat_crimewatch::with_combat_runtime(ctx, |rt| {
-                    rt.npc_entities
-                        .values()
-                        .any(|n| n.solar_system_id == sys_id && n.archetype == "Drifter")
-                });
+                let da = crate::services::combat_crimewatch::extended_npcs_in_system(ctx, sys_id)
+                    .into_iter()
+                    .any(|n| n.archetype == "Drifter");
                 (da, None, false, false, false)
             } else {
                 let sys_sec = ctx
@@ -886,31 +884,29 @@ impl NpcSpawnManager {
                             .get(&sys_id)
                             .copied()
                     });
-                    let (cs_alive, mordu_alive, officer_alive) =
-                        crate::services::combat_crimewatch::with_combat_runtime(ctx, |rt| {
-                            let mut cs_alive = false;
-                            let mut mordu_alive = false;
-                            let mut officer_alive = false;
-                            for n in rt.npc_entities.values() {
-                                if n.solar_system_id != sys_id {
-                                    continue;
-                                }
-                                if n.archetype == "CloneSoldier" {
-                                    cs_alive = true;
-                                } else if n.archetype == "MorduCommander" {
-                                    mordu_alive = true;
-                                } else if need_officer
-                                    && ctx
-                                        .sde
-                                        .types
-                                        .get(&n.type_id)
-                                        .is_some_and(|t| matches!(t.group_id, 553 | 559 | 564 | 569 | 574))
-                                {
-                                    officer_alive = true;
-                                }
+                    let (cs_alive, mordu_alive, officer_alive) = {
+                        let mut cs_alive = false;
+                        let mut mordu_alive = false;
+                        let mut officer_alive = false;
+                        for n in crate::services::combat_crimewatch::extended_npcs_in_system(
+                            ctx, sys_id,
+                        ) {
+                            if n.archetype == "CloneSoldier" {
+                                cs_alive = true;
+                            } else if n.archetype == "MorduCommander" {
+                                mordu_alive = true;
+                            } else if need_officer
+                                && ctx
+                                    .sde
+                                    .types
+                                    .get(&n.type_id)
+                                    .is_some_and(|t| matches!(t.group_id, 553 | 559 | 564 | 569 | 574))
+                            {
+                                officer_alive = true;
                             }
-                            (cs_alive, mordu_alive, officer_alive)
-                        });
+                        }
+                        (cs_alive, mordu_alive, officer_alive)
+                    };
                     (false, rt_until_opt, cs_alive, mordu_alive, officer_alive)
                 } else {
                     (false, None, false, false, false)
@@ -951,11 +947,11 @@ impl NpcSpawnManager {
             )
             .await;
         if !built_special.is_empty() {
-            crate::services::combat_crimewatch::with_mut_combat_ephemeral(ctx, |rt| {
-                for (ball_id, entity) in built_special {
-                    rt.npc_entities.insert(ball_id, entity);
-                }
-            });
+            crate::services::combat_crimewatch::insert_extended_npcs(
+                ctx,
+                sys_id,
+                built_special.into_iter().map(|(_, entity)| entity),
+            );
         }
         Ok(all_spawned)
     }
@@ -1654,9 +1650,12 @@ fn collect_ai_step_inputs(
     };
 
     if !cand_targets.is_empty() {
-        crate::services::combat_crimewatch::with_combat_runtime(ctx, |rt| {
-            cand_targets.retain(|(id, _, _, _, _, _)| !rt.npc_entities.contains_key(id));
-        });
+        let ext_npc_ids: HashSet<i64> =
+            crate::services::combat_crimewatch::extended_npcs_in_system(ctx, sys_id)
+                .into_iter()
+                .map(|n| n.ball_id)
+                .collect();
+        cand_targets.retain(|(id, _, _, _, _, _)| !ext_npc_ids.contains(id));
     }
 
     // Resolve effective target signature radius (with fit / MWD / TP bloom) outside ballpark & npc_spawns locks.
@@ -2396,7 +2395,11 @@ pub mod npc_test_helpers {
     use super::NpcSpawnManager;
     use crate::router::ServerContext;
     use crate::services::combat_crimewatch::{
-        with_combat_ephemeral, with_mut_combat_ephemeral, ExtendedNpcEntity,
+        all_extended_npcs, clear_all_extended_npcs, extended_npc_ball_ids, extended_npc_count,
+        extended_npcs_in_system, get_extended_npc_any_system, has_extended_npc_any_system,
+        insert_extended_npc, mutate_extended_npc_any_system, remove_extended_npc_any_system,
+        retain_extended_npcs_in_system, with_combat_ephemeral, with_mut_combat_ephemeral,
+        ExtendedNpcEntity,
     };
     use crate::services::pve_expeditions::EscalatingPathEntry;
     use eve_sde::{SdeRegistry, SolarSystemId};
@@ -2405,19 +2408,17 @@ pub mod npc_test_helpers {
 
     /// Inserts or replaces an [`ExtendedNpcEntity`] keyed by `entity.ball_id`.
     pub fn seed_npc_entity(ctx: &ServerContext, entity: ExtendedNpcEntity) {
-        with_mut_combat_ephemeral(ctx, |rt| {
-            rt.npc_entities.insert(entity.ball_id, entity);
-        });
+        insert_extended_npc(ctx, entity.solar_system_id, entity);
     }
 
     /// Returns a cloned [`ExtendedNpcEntity`] for `ball_id`, if present.
     pub fn get_npc_entity(ctx: &ServerContext, ball_id: i64) -> Option<ExtendedNpcEntity> {
-        with_combat_ephemeral(ctx, |rt| rt.npc_entities.get(&ball_id).cloned())
+        get_extended_npc_any_system(ctx, ball_id)
     }
 
     /// Returns `true` if an [`ExtendedNpcEntity`] exists for `ball_id`.
     pub fn has_npc_entity(ctx: &ServerContext, ball_id: i64) -> bool {
-        with_combat_ephemeral(ctx, |rt| rt.npc_entities.contains_key(&ball_id))
+        has_extended_npc_any_system(ctx, ball_id)
     }
 
     /// Mutates the [`ExtendedNpcEntity`] for `ball_id` in place if present, returning `f`'s output.
@@ -2426,12 +2427,12 @@ pub mod npc_test_helpers {
         ball_id: i64,
         f: impl FnOnce(&mut ExtendedNpcEntity) -> R,
     ) -> Option<R> {
-        with_mut_combat_ephemeral(ctx, |rt| rt.npc_entities.get_mut(&ball_id).map(f))
+        mutate_extended_npc_any_system(ctx, ball_id, f)
     }
 
     /// Removes and returns the [`ExtendedNpcEntity`] for `ball_id`, if present.
     pub fn remove_npc_entity(ctx: &ServerContext, ball_id: i64) -> Option<ExtendedNpcEntity> {
-        with_mut_combat_ephemeral(ctx, |rt| rt.npc_entities.remove(&ball_id))
+        remove_extended_npc_any_system(ctx, ball_id)
     }
 
     /// Removes all [`ExtendedNpcEntity`] entries in `solar_system_id` matching `pred`, returning their ball IDs.
@@ -2440,35 +2441,31 @@ pub mod npc_test_helpers {
         solar_system_id: u32,
         mut pred: impl FnMut(&ExtendedNpcEntity) -> bool,
     ) -> Vec<i64> {
-        with_mut_combat_ephemeral(ctx, |rt| {
-            let ids: Vec<i64> = rt
-                .npc_entities
-                .iter()
-                .filter(|(_, n)| n.solar_system_id == solar_system_id && pred(n))
-                .map(|(&id, _)| id)
-                .collect();
-            for id in &ids {
-                rt.npc_entities.remove(id);
+        let mut ids = Vec::new();
+        retain_extended_npcs_in_system(ctx, solar_system_id, |&id, n| {
+            if pred(n) {
+                ids.push(id);
+                false
+            } else {
+                true
             }
-            ids
-        })
+        });
+        ids
     }
 
     /// Clears all tracked NPC entities across all systems.
     pub fn clear_npc_entities(ctx: &ServerContext) {
-        with_mut_combat_ephemeral(ctx, |rt| {
-            rt.npc_entities.clear();
-        });
+        clear_all_extended_npcs(ctx);
     }
 
     /// Returns the total number of tracked NPC entities across all systems.
     pub fn npc_entity_count(ctx: &ServerContext) -> usize {
-        with_combat_ephemeral(ctx, |rt| rt.npc_entities.len())
+        extended_npc_count(ctx)
     }
 
     /// Returns the ball IDs of all tracked NPC entities across all systems.
     pub fn npc_entity_ids(ctx: &ServerContext) -> Vec<i64> {
-        with_combat_ephemeral(ctx, |rt| rt.npc_entities.keys().copied().collect())
+        extended_npc_ball_ids(ctx)
     }
 
     /// Returns cloned [`ExtendedNpcEntity`] records belonging to `solar_system_id`.
@@ -2476,13 +2473,7 @@ pub mod npc_test_helpers {
         ctx: &ServerContext,
         solar_system_id: u32,
     ) -> Vec<ExtendedNpcEntity> {
-        with_combat_ephemeral(ctx, |rt| {
-            rt.npc_entities
-                .values()
-                .filter(|n| n.solar_system_id == solar_system_id)
-                .cloned()
-                .collect()
-        })
+        extended_npcs_in_system(ctx, solar_system_id)
     }
 
     /// Returns the first tracked [`ExtendedNpcEntity`] matching `pred`.
@@ -2490,7 +2481,7 @@ pub mod npc_test_helpers {
         ctx: &ServerContext,
         mut pred: impl FnMut(&ExtendedNpcEntity) -> bool,
     ) -> Option<ExtendedNpcEntity> {
-        with_combat_ephemeral(ctx, |rt| rt.npc_entities.values().find(|n| pred(n)).cloned())
+        all_extended_npcs(ctx).into_iter().find(|n| pred(n))
     }
 
     /// Returns the first tracked [`ExtendedNpcEntity`] in `solar_system_id` matching `pred`.
@@ -2499,12 +2490,9 @@ pub mod npc_test_helpers {
         solar_system_id: u32,
         mut pred: impl FnMut(&ExtendedNpcEntity) -> bool,
     ) -> Option<ExtendedNpcEntity> {
-        with_combat_ephemeral(ctx, |rt| {
-            rt.npc_entities
-                .values()
-                .find(|n| n.solar_system_id == solar_system_id && pred(n))
-                .cloned()
-        })
+        extended_npcs_in_system(ctx, solar_system_id)
+            .into_iter()
+            .find(|n| pred(n))
     }
 
     /// Returns `true` if any tracked [`ExtendedNpcEntity`] matches `pred`.
@@ -2512,7 +2500,7 @@ pub mod npc_test_helpers {
         ctx: &ServerContext,
         mut pred: impl FnMut(&ExtendedNpcEntity) -> bool,
     ) -> bool {
-        with_combat_ephemeral(ctx, |rt| rt.npc_entities.values().any(|n| pred(n)))
+        all_extended_npcs(ctx).into_iter().any(|n| pred(n))
     }
 
     /// Returns `true` if any tracked [`ExtendedNpcEntity`] in `solar_system_id` matches `pred`.
@@ -2521,11 +2509,9 @@ pub mod npc_test_helpers {
         solar_system_id: u32,
         mut pred: impl FnMut(&ExtendedNpcEntity) -> bool,
     ) -> bool {
-        with_combat_ephemeral(ctx, |rt| {
-            rt.npc_entities
-                .values()
-                .any(|n| n.solar_system_id == solar_system_id && pred(n))
-        })
+        extended_npcs_in_system(ctx, solar_system_id)
+            .into_iter()
+            .any(|n| pred(n))
     }
 
     /// Inserts or replaces the [`NpcSpawnManager`] for `solar_system_id`.

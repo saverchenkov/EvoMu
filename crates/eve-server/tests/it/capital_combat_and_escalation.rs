@@ -13,7 +13,7 @@ use eve_proto::PyRep;
 use eve_server::combat::death_pipeline::execute_death_pipeline;
 use eve_server::router::ServerContext;
 use eve_server::services::combat_crimewatch::{
-    with_combat_runtime,
+    extended_npcs_in_system,
 };
 use eve_server::services::pve_exploration::ensure_system_pve_sites_seeded;
 use eve_server::sp6_lifecycle::cleanup_npc_wrecks_and_reset_missions_on_downtime;
@@ -444,13 +444,11 @@ async fn test_wormhole_c5_c6_capital_escalations_and_cap() {
     };
     assert_eq!(enter_c5_1.dict_get("siteID").and_then(|v| v.as_str()), Some(site_id_c5.as_str()));
 
-    let avenger_npcs: Vec<(i64, f64, f64, f64)> = with_combat_runtime(&ctx, |rt| {
-        rt.npc_entities
-            .values()
-            .filter(|n| n.solar_system_id == c5_sys && n.type_id == 37_472)
-            .map(|n| (n.ball_id, n.web_speed_factor, n.scram_strength, n.neut_amount))
-            .collect()
-    });
+    let avenger_npcs: Vec<(i64, f64, f64, f64)> = extended_npcs_in_system(&ctx, c5_sys)
+        .into_iter()
+        .filter(|n| n.type_id == 37_472)
+        .map(|n| (n.ball_id, n.web_speed_factor, n.scram_strength, n.neut_amount))
+        .collect();
     let avengers_1: Vec<(i64, f64, f64, f64, f64)> = ctx
         .systems
         .get_or_spawn(c5_sys)
@@ -484,9 +482,10 @@ async fn test_wormhole_c5_c6_capital_escalations_and_cap() {
             .await
     };
     assert_eq!(enter_c5_2.dict_get("siteID").and_then(|v| v.as_str()), Some(site_id_c5.as_str()));
-    let count_after_2 = with_combat_runtime(&ctx, |rt| {
-        rt.npc_entities.values().filter(|n| n.solar_system_id == c5_sys && n.type_id == 37_472).count()
-    });
+    let count_after_2 = extended_npcs_in_system(&ctx, c5_sys)
+        .into_iter()
+        .filter(|n| n.type_id == 37_472)
+        .count();
     assert_eq!(count_after_2, 6, "Second Dreadnought trigger in C5 must spawn 3 more Upgraded Avengers");
 
     let dread_id_3 = 104_000_104i64;
@@ -500,9 +499,10 @@ async fn test_wormhole_c5_c6_capital_escalations_and_cap() {
             .await
     };
     assert_eq!(enter_c5_3.dict_get("siteID").and_then(|v| v.as_str()), Some(site_id_c5.as_str()));
-    let count_after_3 = with_combat_runtime(&ctx, |rt| {
-        rt.npc_entities.values().filter(|n| n.solar_system_id == c5_sys && n.type_id == 37_472).count()
-    });
+    let count_after_3 = extended_npcs_in_system(&ctx, c5_sys)
+        .into_iter()
+        .filter(|n| n.type_id == 37_472)
+        .count();
     assert_eq!(count_after_3, 6, "Third Dreadnought trigger in same C5 site must spawn nothing");
 
     // 3. Carrier trigger in same C5 site still succeeds (independent 2-trigger cap per capital class)
@@ -516,9 +516,10 @@ async fn test_wormhole_c5_c6_capital_escalations_and_cap() {
             .await
     };
     assert_eq!(enter_c5_carrier.dict_get("siteID").and_then(|v| v.as_str()), Some(site_id_c5.as_str()));
-    let count_with_carrier = with_combat_runtime(&ctx, |rt| {
-        rt.npc_entities.values().filter(|n| n.solar_system_id == c5_sys && n.type_id == 37_472).count()
-    });
+    let count_with_carrier = extended_npcs_in_system(&ctx, c5_sys)
+        .into_iter()
+        .filter(|n| n.type_id == 37_472)
+        .count();
     assert_eq!(count_with_carrier, 9, "Carrier trigger in C5 site must spawn 3 Upgraded Avengers");
 
     // 4. Moving capital > 100 km from warp-in despawns its escalation NPCs
@@ -531,9 +532,10 @@ async fn test_wormhole_c5_c6_capital_escalations_and_cap() {
         })
         .await;
     eve_server::services::wormhole_pve_escalations::step_wormhole_pve_system(&ctx, c5_sys, 1.0).await;
-    let count_after_despawn = with_combat_runtime(&ctx, |rt| {
-        rt.npc_entities.values().filter(|n| n.solar_system_id == c5_sys && n.type_id == 37_472).count()
-    });
+    let count_after_despawn = extended_npcs_in_system(&ctx, c5_sys)
+        .into_iter()
+        .filter(|n| n.type_id == 37_472)
+        .count();
     assert_eq!(count_after_despawn, 6, "Escalation NPCs must despawn when capital moves > 100 km from warp-in");
 
     // 5. Downtime resets per-site escalation counters so waves regenerate after downtime
@@ -549,9 +551,10 @@ async fn test_wormhole_c5_c6_capital_escalations_and_cap() {
             .await
     };
     assert!(enter_c5_4.dict_get("siteID").is_some());
-    let count_post_downtime = with_combat_runtime(&ctx, |rt| {
-        rt.npc_entities.values().filter(|n| n.solar_system_id == c5_sys && n.type_id == 37_472).count()
-    });
+    let count_post_downtime = extended_npcs_in_system(&ctx, c5_sys)
+        .into_iter()
+        .filter(|n| n.type_id == 37_472)
+        .count();
     assert_eq!(count_post_downtime, 9, "Downtime must reset C5 capital escalation counters");
 
     // 6. C6 Dreadnought warp-in -> spawns 4 Upgraded Avengers
@@ -573,9 +576,10 @@ async fn test_wormhole_c5_c6_capital_escalations_and_cap() {
             .await
     };
     assert!(enter_c6.dict_get("siteID").is_some());
-    let c6_avengers = with_combat_runtime(&ctx, |rt| {
-        rt.npc_entities.values().filter(|n| n.solar_system_id == c6_sys && n.type_id == 37_472).count()
-    });
+    let c6_avengers = extended_npcs_in_system(&ctx, c6_sys)
+        .into_iter()
+        .filter(|n| n.type_id == 37_472)
+        .count();
     assert_eq!(c6_avengers, 4, "C6 Dreadnought escalation must spawn 4 Upgraded Avengers");
 }
 

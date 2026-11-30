@@ -1061,9 +1061,7 @@ pub(crate) fn dispatch_spawn_slash<'a>(
                         .entities
                         .insert(entity_id, legacy_ent);
                 }
-                crate::services::combat_crimewatch::with_mut_combat_runtime(ctx, |rt| {
-                    rt.npc_entities.insert(entity_id, entity);
-                });
+                crate::services::combat_crimewatch::insert_extended_npc(ctx, sys_id, entity);
             }
             spawned_ids.push(entity_id);
         }

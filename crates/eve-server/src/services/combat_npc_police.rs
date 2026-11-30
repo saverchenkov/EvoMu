@@ -11,7 +11,9 @@
 use crate::router::ServerContext;
 use crate::services::combat_crimewatch::combat_npc_ai::spawn_specialized_npc_entity;
 use crate::services::combat_crimewatch::crimewatch_timers::faction_police_sec_threshold;
-use crate::services::combat_crimewatch::{with_combat_runtime, with_mut_combat_runtime};
+use crate::services::combat_crimewatch::{
+    extended_npcs_in_system, insert_extended_npcs, mutate_extended_npc,
+};
 use eve_destiny::DamageVector;
 use eve_sde::SolarSystemId;
 use glam::DVec3;
@@ -259,13 +261,12 @@ pub async fn check_and_spawn_faction_police(
         // 1. Navy response to negative faction standing (<= -5.0) in high-sec empire systems:
         if is_hostile_navy {
             let navy_arch = navy_archetype_for_faction(sys_faction);
-            let navy_already_targeted = with_combat_runtime(ctx, |rt| {
-                rt.npc_entities.values().any(|n| {
+            let navy_already_targeted = extended_npcs_in_system(ctx, solar_system_id)
+                .into_iter()
+                .any(|n| {
                     (n.archetype == navy_arch || n.archetype == "Navy")
-                        && n.solar_system_id == solar_system_id
                         && (n.target_id == Some(bid) || n.aggression_threat.contains_key(&bid))
-                })
-            });
+                });
             if !navy_already_targeted {
                 let _ = handle.break_gate_cloak(bid).await;
                 let (cruiser_tid, _) = navy_patrol_ship_types_for_faction(sys_faction);
@@ -279,16 +280,14 @@ pub async fn check_and_spawn_faction_police(
                     navy_pos,
                 )
                 .await;
-                with_mut_combat_runtime(ctx, |rt| {
-                    if let Some(npc) = rt.npc_entities.get_mut(&navy_ball_id) {
-                        configure_navy_combat_properties(
-                            npc,
-                            sys_faction,
-                            bid,
-                            sys_sec,
-                            -standing_to_faction - 5.0,
-                        );
-                    }
+                mutate_extended_npc(ctx, solar_system_id, navy_ball_id, |npc| {
+                    configure_navy_combat_properties(
+                        npc,
+                        sys_faction,
+                        bid,
+                        sys_sec,
+                        -standing_to_faction - 5.0,
+                    );
                 });
                 let _ = handle
                     .add_target_lock(
@@ -308,13 +307,12 @@ pub async fn check_and_spawn_faction_police(
 
         // 2. Faction Police response to outlaw security status or contraband:
         if is_outlaw || has_contraband {
-            let already_targeted = with_combat_runtime(ctx, |rt| {
-                rt.npc_entities.values().any(|n| {
+            let already_targeted = extended_npcs_in_system(ctx, solar_system_id)
+                .into_iter()
+                .any(|n| {
                     n.archetype == "FactionPolice"
-                        && n.solar_system_id == solar_system_id
                         && (n.target_id == Some(bid) || n.aggression_threat.contains_key(&bid))
-                })
-            });
+                });
             if !already_targeted {
                 let _ = handle.break_gate_cloak(bid).await;
                 let police_pos = ball.position + DVec3::new(3_000.0, 0.0, 0.0);
@@ -327,25 +325,23 @@ pub async fn check_and_spawn_faction_police(
                     police_pos,
                 )
                 .await;
-                with_mut_combat_runtime(ctx, |rt| {
-                    if let Some(npc) = rt.npc_entities.get_mut(&police_ball_id) {
-                        npc.faction_id = sys_faction;
-                        npc.target_id = Some(bid);
-                        npc.aggression_threat.insert(bid, 500.0);
-                        npc.threat_table.insert(bid, 500.0);
-                        npc.optimal_range = 25_000.0;
-                        npc.orbit_range = 5_000.0;
-                        npc.damage_vector = DamageVector {
-                            em: 50.0,
-                            thermal: 50.0,
-                            kinetic: 50.0,
-                            explosive: 50.0,
-                        };
-                        npc.web_speed_factor = -50.0;
-                        npc.web_range = 15_000.0;
-                        npc.scram_strength = 2.0;
-                        npc.scram_range = 15_000.0;
-                    }
+                mutate_extended_npc(ctx, solar_system_id, police_ball_id, |npc| {
+                    npc.faction_id = sys_faction;
+                    npc.target_id = Some(bid);
+                    npc.aggression_threat.insert(bid, 500.0);
+                    npc.threat_table.insert(bid, 500.0);
+                    npc.optimal_range = 25_000.0;
+                    npc.orbit_range = 5_000.0;
+                    npc.damage_vector = DamageVector {
+                        em: 50.0,
+                        thermal: 50.0,
+                        kinetic: 50.0,
+                        explosive: 50.0,
+                    };
+                    npc.web_speed_factor = -50.0;
+                    npc.web_range = 15_000.0;
+                    npc.scram_strength = 2.0;
+                    npc.scram_range = 15_000.0;
                 });
                 let _ = handle
                     .add_target_lock(
@@ -686,11 +682,9 @@ pub async fn step_empire_navy_patrols(
     {
         return Vec::new();
     }
-    let already_present = with_combat_runtime(ctx, |rt| {
-        rt.npc_entities
-            .values()
-            .any(|n| (n.archetype == "Navy" || n.archetype.ends_with("Navy")) && n.solar_system_id == solar_system_id)
-    });
+    let already_present = extended_npcs_in_system(ctx, solar_system_id)
+        .into_iter()
+        .any(|n| n.archetype == "Navy" || n.archetype.ends_with("Navy"));
     if already_present {
         return Vec::new();
     }
@@ -719,11 +713,11 @@ pub async fn step_empire_navy_patrols(
     let mut built = Vec::with_capacity(plan.specs.len());
     let ids = execute_navy_patrol_plan_with_start_id(ctx, plan, start_ball_id, &mut built).await;
     if !built.is_empty() {
-        with_mut_combat_runtime(ctx, |rt| {
-            for (ball_id, entity) in built {
-                rt.npc_entities.insert(ball_id, entity);
-            }
-        });
+        insert_extended_npcs(
+            ctx,
+            solar_system_id,
+            built.into_iter().map(|(_, entity)| entity),
+        );
     }
     ids
 }

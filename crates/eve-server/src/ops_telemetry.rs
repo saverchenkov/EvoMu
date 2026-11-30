@@ -206,9 +206,7 @@ pub fn compute_startup_presence_summary(
             .flat_map(|mgr| mgr.entities.keys().copied())
             .collect()
     };
-    crate::services::combat_crimewatch::with_combat_ephemeral(ctx, |rt| {
-        live_npc_ids.extend(rt.npc_entities.keys().copied());
-    });
+    live_npc_ids.extend(crate::services::combat_crimewatch::extended_npc_ball_ids(ctx));
     let npc_live = live_npc_ids.len();
     let (lw_live, lw_abstract) = ctx
         .living_world
@@ -440,7 +438,7 @@ mod tests {
     #[test]
     fn startup_presence_summary_includes_starbases_and_dedups_npc_entities() {
         use crate::combat::npc_ai::{NpcAiState, NpcCombatEntity, NpcSpawnManager};
-        use crate::services::combat_crimewatch::{with_mut_combat_ephemeral, ExtendedNpcEntity};
+        use crate::services::combat_crimewatch::{insert_extended_npcs, ExtendedNpcEntity};
         use eve_destiny::DamageVector;
         use glam::DVec3;
         use std::collections::HashMap;
@@ -514,11 +512,11 @@ mod tests {
             mgr.entities.insert(shared_id, mk_belt_npc(shared_id));
             mgr.entities.insert(belt_only_id, mk_belt_npc(belt_only_id));
         }
-        with_mut_combat_ephemeral(&ctx, |rt| {
-            rt.npc_entities.insert(shared_id, mk_ext_npc(shared_id));
-            rt.npc_entities
-                .insert(special_only_id, mk_ext_npc(special_only_id));
-        });
+        insert_extended_npcs(
+            &ctx,
+            sys_id,
+            [mk_ext_npc(shared_id), mk_ext_npc(special_only_id)],
+        );
 
         let after = compute_startup_presence_summary(&ctx, 7);
         assert_eq!(after.anchors_beacons, baseline.anchors_beacons + 1);

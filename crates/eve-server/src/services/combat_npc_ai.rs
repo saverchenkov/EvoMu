@@ -365,14 +365,11 @@ pub(crate) fn spawn_specialized_npc_batch_in_seed_ctx_with_start_id(
         solar_system_id,
         &spawned_ids,
     );
-    crate::services::combat_crimewatch::with_mut_combat_runtime_with_locks(
+    insert_extended_npcs_with_locks(
         db,
         combat_ephemeral,
-        |rt| {
-            for (ball_id, entity) in built {
-                rt.npc_entities.insert(ball_id, entity);
-            }
-        },
+        solar_system_id,
+        built.into_iter().map(|(_, entity)| entity),
     );
     spawned_ids
 }
@@ -487,11 +484,11 @@ where
     )
     .await;
     if !built.is_empty() {
-        with_mut_combat_ephemeral(ctx, |rt| {
-            for (ball_id, entity) in built {
-                rt.npc_entities.insert(ball_id, entity);
-            }
-        });
+        insert_extended_npcs(
+            ctx,
+            solar_system_id,
+            built.into_iter().map(|(_, entity)| entity),
+        );
     }
     spawned_ids
 }
@@ -587,7 +584,7 @@ pub fn is_candidate_hostile_to_edencom(
         return standing < 0.0;
     }
 
-    let other_npc_opt = with_combat_ephemeral(ctx, |rt| rt.npc_entities.get(&cand_id).cloned());
+    let other_npc_opt = get_extended_npc(ctx, npc.solar_system_id, cand_id);
     if let Some(other_npc) = other_npc_opt {
         if matches!(
             other_npc.archetype.as_str(),
@@ -652,19 +649,14 @@ pub fn step_extended_npc_ai_sync(ctx: &ServerContext, solar_system_id: u32) {
         ctx,
         solar_system_id,
     );
-    let (mut npcs_in_sys, has_scram, prev_npc_scram_targets, is_debugged) = {
+    let mut npcs_in_sys = extended_npcs_in_system(ctx, solar_system_id);
+    let (has_scram, prev_npc_scram_targets, is_debugged) = {
         let guard = ctx.combat_ephemeral.read().unwrap_or_else(|e| e.into_inner());
-        let npcs: Vec<_> = guard
-            .npc_entities
-            .values()
-            .filter(|n| n.solar_system_id == solar_system_id)
-            .cloned()
-            .collect();
         let scram_opt = guard.npc_scrambled_ships.get(&solar_system_id);
         let has_scram = scram_opt.is_some_and(|s| !s.is_empty());
         let prev_scram = scram_opt.cloned().unwrap_or_default();
         let debugged = !guard.behavior_debugging_active.is_empty();
-        (npcs, has_scram, prev_scram, debugged)
+        (has_scram, prev_scram, debugged)
     };
     let has_system_weapon_runtime =
         crate::combat::npc_ai_weapons_loot::with_extended_npc_weapon_runtime(ctx, |wrt| {
@@ -859,17 +851,19 @@ pub fn step_extended_npc_ai_sync(ctx: &ServerContext, solar_system_id: u32) {
     let mut non_npc_drones: Vec<(i64, Option<(u32, i64, Option<i64>, f64)>)> = Vec::new();
     if !cand_ball_ids.is_empty() {
         let sys_view_opt = ctx.systems.get_handle(solar_system_id).map(|h| h.hydrated_view());
-        with_combat_ephemeral(ctx, |rt| {
-            for cid in cand_ball_ids {
-                if !rt.npc_entities.contains_key(&cid) {
-                    let drone_info = sys_view_opt
-                        .as_ref()
-                        .and_then(|v| v.active_drones_in_space.get(&cid))
-                        .map(|d| (d.type_id, d.activity_state, d.target_id, d.damage_vector.total()));
-                    non_npc_drones.push((cid, drone_info));
-                }
+        let npc_ids_in_sys: HashSet<i64> = extended_npcs_in_system(ctx, solar_system_id)
+            .into_iter()
+            .map(|n| n.ball_id)
+            .collect();
+        for cid in cand_ball_ids {
+            if !npc_ids_in_sys.contains(&cid) {
+                let drone_info = sys_view_opt
+                    .as_ref()
+                    .and_then(|v| v.active_drones_in_space.get(&cid))
+                    .map(|d| (d.type_id, d.activity_state, d.target_id, d.damage_vector.total()));
+                non_npc_drones.push((cid, drone_info));
             }
-        });
+        }
     }
 
     let now_unix = ctx.now_unix();
@@ -1739,16 +1733,18 @@ pub fn step_extended_npc_ai_sync(ctx: &ServerContext, solar_system_id: u32) {
         .chain(destroyed_in_call.iter().copied())
         .collect();
     let need_scram_write = !active_npc_scram_targets.is_empty() || has_scram;
-    if !dead_npcs_to_remove.is_empty() || !updated_npcs.is_empty() || need_scram_write {
+    if !dead_npcs_to_remove.is_empty() || !updated_npcs.is_empty() {
+        commit_extended_npc_ai_step(
+            ctx,
+            solar_system_id,
+            &dead_npcs_to_remove,
+            updated_npcs
+                .into_iter()
+                .filter(|(nid, _)| !destroyed_in_call.contains(nid)),
+        );
+    }
+    if need_scram_write {
         with_mut_combat_ephemeral(ctx, |rt| {
-            for dead_id in dead_npcs_to_remove {
-                rt.npc_entities.remove(&dead_id);
-            }
-            for (nid, npc) in updated_npcs {
-                if !destroyed_in_call.contains(&nid) && rt.npc_entities.contains_key(&nid) {
-                    rt.npc_entities.insert(nid, npc);
-                }
-            }
             if !active_npc_scram_targets.is_empty() {
                 rt.npc_scrambled_ships
                     .insert(solar_system_id, active_npc_scram_targets);
@@ -1806,27 +1802,31 @@ pub fn record_npc_threat_event(
     let mining_sys_opt = [npc_ball_id, npc_ball_id - 1_000_000, npc_ball_id - 2_000_000].into_iter()
         .find_map(|id| ctx.living_world.get_convoy(id))
         .filter(|c| c.archetype == crate::living_world::NpcArchetype::MiningOp).map(|c| c.current_system_id);
-    let relay_sys_opt = with_mut_combat_ephemeral(ctx, |rt| {
-        if let Some(sys_id) = mining_sys_opt {
-            for npc in rt.npc_entities.values_mut().filter(|n| n.solar_system_id == sys_id && matches!(n.archetype.as_str(), "Navy" | "CaldariNavy" | "MinmatarNavy" | "AmarrNavy" | "GallenteNavy")) {
+    if let Some(sys_id) = mining_sys_opt {
+        mutate_extended_npcs_in_system(ctx, sys_id, |npc| {
+            if matches!(
+                npc.archetype.as_str(),
+                "Navy" | "CaldariNavy" | "MinmatarNavy" | "AmarrNavy" | "GallenteNavy"
+            ) {
                 let entry = npc.aggression_threat.entry(attacker_ball_id).or_insert(100.0);
                 *entry += delta;
                 npc.threat_table.insert(attacker_ball_id, *entry);
             }
+        });
+    }
+    let relay_sys_opt = mutate_extended_npc_any_system(ctx, npc_ball_id, |npc| {
+        if npc.archetype == "TransmissionRelay" || npc.type_id == 41_589 {
+            return Some(npc.solar_system_id);
         }
-        if let Some(npc) = rt.npc_entities.get_mut(&npc_ball_id) {
-            if npc.archetype == "TransmissionRelay" || npc.type_id == 41_589 {
-                return Some(npc.solar_system_id);
-            }
-            if npc.archetype == "Drifter" && npc.drifter_overshield_hp > 0.0 && damage_dealt > 0.0 {
-                npc.drifter_overshield_hp = (npc.drifter_overshield_hp - damage_dealt).max(0.0);
-            }
-            let entry = npc.aggression_threat.entry(attacker_ball_id).or_insert(100.0);
-            *entry += delta;
-            npc.threat_table.insert(attacker_ball_id, *entry);
+        if npc.archetype == "Drifter" && npc.drifter_overshield_hp > 0.0 && damage_dealt > 0.0 {
+            npc.drifter_overshield_hp = (npc.drifter_overshield_hp - damage_dealt).max(0.0);
         }
+        let entry = npc.aggression_threat.entry(attacker_ball_id).or_insert(100.0);
+        *entry += delta;
+        npc.threat_table.insert(attacker_ball_id, *entry);
         None
-    });
+    })
+    .flatten();
     if damage_dealt.is_finite() && damage_dealt > 0.0 && !is_ewar && !is_logistics {
         crate::services::pve_homefront_sites::on_homefront_combat_damage_event_sync(
             ctx,
@@ -1904,10 +1904,8 @@ async fn destroy_specialized_npc_with_hint_inner(
     }
     crate::services::fleet_social::fleet_social_finder_tactical::clear_destroyed_target_tag(ctx, npc_ball_id);
 
-    let npc_opt = with_mut_combat_ephemeral(ctx, |rt| {
-        rt.npc_entities
-            .remove(&npc_ball_id)
-            .or_else(|| rt.destroyed_npc_cache.remove(&npc_ball_id))
+    let npc_opt = remove_extended_npc(ctx, solar_system_id, npc_ball_id).or_else(|| {
+        with_mut_combat_ephemeral(ctx, |rt| rt.destroyed_npc_cache.remove(&npc_ball_id))
     });
     crate::combat::npc_ai_weapons_loot::clear_extended_npc_weapon_runtime(
         ctx,
@@ -2380,24 +2378,20 @@ pub async fn ensure_zarzakh_patrols_and_gate_guns(ctx: &ServerContext, solar_sys
         return Vec::new();
     };
 
-    let existing_anchors: Vec<(String, DVec3)> =
-        crate::services::combat_crimewatch::with_combat_runtime(ctx, |rt| {
-            rt.npc_entities
-                .values()
-                .filter(|n| {
-                    n.solar_system_id == solar_system_id
-                        && matches!(
-                            n.archetype.as_str(),
-                            "ZarzakhGateGun" | "ZarzakhPatrol" | "OuterZarzakhPatrol"
-                        )
-                })
-                .filter_map(|n| {
-                    sys_handle
-                        .get_ball_position_sync(n.ball_id)
-                        .map(|pos| (n.archetype.to_string(), pos))
-                })
-                .collect()
-        });
+    let existing_anchors: Vec<(String, DVec3)> = extended_npcs_in_system(ctx, solar_system_id)
+        .into_iter()
+        .filter(|n| {
+            matches!(
+                n.archetype.as_str(),
+                "ZarzakhGateGun" | "ZarzakhPatrol" | "OuterZarzakhPatrol"
+            )
+        })
+        .filter_map(|n| {
+            sys_handle
+                .get_ball_position_sync(n.ball_id)
+                .map(|pos| (n.archetype, pos))
+        })
+        .collect();
 
     let has_nearby = |arch: &str, center: DVec3| {
         existing_anchors

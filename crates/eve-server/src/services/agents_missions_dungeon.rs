@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use crate::router::ServerContext;
-use crate::services::combat_crimewatch::with_mut_combat_runtime;
+use crate::services::combat_crimewatch::remove_extended_npcs;
 use crate::services::pve_dungeon_content::build_wiki_deadspace_rooms;
 use crate::services::pve_dungeon_runtime::{
     apply_finish_dungeon_instance_snap, instance_is_finished, materialize_dungeon_room_entities,
@@ -965,11 +965,7 @@ pub(super) async fn despawn_mission_cleanup_balls(
         }
     }
     if !ball_ids.is_empty() {
-        with_mut_combat_runtime(ctx, |rt| {
-            for bid in ball_ids {
-                rt.npc_entities.remove(bid);
-            }
-        });
+        remove_extended_npcs(ctx, sys_id, ball_ids);
     }
 }
 

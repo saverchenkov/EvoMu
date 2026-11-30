@@ -5,7 +5,7 @@
 
 use crate::combat::npc_ai::{faction_damage_vector, regional_pirate_faction_id_for_sde};
 use crate::router::ServerContext;
-use crate::services::combat_crimewatch::{with_combat_ephemeral, ExtendedNpcEntity};
+use crate::services::combat_crimewatch::{extended_npcs_in_system, ExtendedNpcEntity};
 use crate::services::wormhole_pve_seeding::is_any_capital_group;
 use eve_destiny::{
     Ball, Ballpark, CombatState, DamageVector, DestinyEvent, MovementMode, SpecialFxWireMeta,
@@ -1681,19 +1681,17 @@ pub(crate) fn finalize_system_weapon_runtime_step(
     destroyed_in_call: &HashSet<i64>,
     attacked_npc_ids: &HashSet<i64>,
 ) {
-    let (shared, seq, live_in_sys): (_, u64, HashMap<i64, u32>) = {
+    let live_in_sys: HashMap<i64, u32> = extended_npcs_in_system(ctx, solar_system_id)
+        .into_iter()
+        .map(|n| (n.ball_id, n.type_id))
+        .collect();
+    let (shared, seq) = {
         let guard = ctx.combat_ephemeral.read().unwrap_or_else(|e| e.into_inner());
         let seq = guard
             .extended_npc_weapon_runtime
             .epoch
             .load(std::sync::atomic::Ordering::Acquire);
-        let live = guard
-            .npc_entities
-            .values()
-            .filter(|n| n.solar_system_id == solar_system_id)
-            .map(|n| (n.ball_id, n.type_id))
-            .collect();
-        (guard.extended_npc_weapon_runtime.clone(), seq, live)
+        (guard.extended_npc_weapon_runtime.clone(), seq)
     };
     let mut wrt = shared.map.write().unwrap_or_else(|e| e.into_inner());
     for bid in cleared_ids {
@@ -1816,23 +1814,21 @@ impl EdencomHostilityMeta {
                 drone_owner_cids.insert(id, d.owner_char_id);
             }
         }
-        with_combat_ephemeral(ctx, |rt| {
-            for &id in ball_ids {
-                if let Some(other_npc) = rt.npc_entities.get(&id) {
-                    let hostile_arch = matches!(
-                        other_npc.archetype.as_str(),
-                        "Triglavian" | "Sleeper" | "PochvenHypnosianSleeper" | "Drifter"
-                            | "RogueDrone" | "BeltRat" | "Officer" | "Pirate"
-                    );
-                    let hostile_fac = matches!(other_npc.faction_id, 500_026 | 500_024 | 500_021 | 500_025 | 500_010..=500_020);
-                    if hostile_arch || hostile_fac {
-                        hostile_npc_ids.insert(id);
-                    }
-                }
-            }
-        });
-
         let ball_id_set: HashSet<i64> = ball_ids.iter().copied().collect();
+        for other_npc in extended_npcs_in_system(ctx, solar_system_id) {
+            if !ball_id_set.contains(&other_npc.ball_id) {
+                continue;
+            }
+            let hostile_arch = matches!(
+                other_npc.archetype.as_str(),
+                "Triglavian" | "Sleeper" | "PochvenHypnosianSleeper" | "Drifter"
+                    | "RogueDrone" | "BeltRat" | "Officer" | "Pirate"
+            );
+            let hostile_fac = matches!(other_npc.faction_id, 500_026 | 500_024 | 500_021 | 500_025 | 500_010..=500_020);
+            if hostile_arch || hostile_fac {
+                hostile_npc_ids.insert(other_npc.ball_id);
+            }
+        }
         let (ship_owners, drone_owners) = ctx.db.with_snapshot(|snap| {
             let mut ships: HashMap<i64, (Option<i64>, HashMap<i64, f64>)> = HashMap::new();
             for ch in snap.characters.values() {
