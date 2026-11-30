@@ -913,6 +913,7 @@ pub(crate) fn extract_type_ids_arg(arg: Option<&PyRep>) -> Option<(Vec<i64>, boo
 }
 
 /// Handles `marketProxy.CharGetTransactions` and `marketProxy.CorpGetTransactions` (`marketSvc.pyj:3741-3948`).
+#[cfg(test)]
 pub(crate) fn handle_market_transactions_rpc(
     ctx: &ServerContext,
     session: &eve_machonet::SessionState,

@@ -40,6 +40,7 @@ fn checked_order_total_fault(order_price: IskCents, quantity_i32: i32) -> Result
         })
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_multi_sell_entry_source(
     ctx: &ServerContext,

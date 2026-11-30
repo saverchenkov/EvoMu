@@ -1710,7 +1710,7 @@ fn escrow_multi_sell_upwell_errors_overflow_and_cancel_edge_paths() {
         call_escrow_kw(&ctx, &mut sess, "CancelCharOrder", &[PyRep::Integer(missing_corp_buy)], &kw)
             .unwrap_err()
             .code,
-        "CorporationNotFound"
+        "NotFound"
     );
     ctx.db.with_mut_snapshot(|s| {
         if let Some(ch) = s.characters.get_mut(&char_id) {

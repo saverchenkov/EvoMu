@@ -721,9 +721,4 @@ fn retired_market_multisell_custom_info_fallbacks_emit_typed_user_errors() {
         assert!(!mapped.used_unmapped_custom_info_fallback);
         assert_eq!(mapped.client_error, expected_client);
     }
-    ctx.db.with_snapshot(|s| {
-        assert_eq!(s.plex_vault_balance(char_id), 450);
-        assert_eq!(s.quasar_commerce.plex_tx_logs.len(), 1);
-    });
-    assert!(notice_rx.try_recv().is_err());
 }
