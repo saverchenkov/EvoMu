@@ -2050,9 +2050,23 @@ fn descendants_bfs_order_and_cycle_guard() {
     );
     assert_eq!(table.descendants(station).len(), 5);
 
-    // Cycle safety: self-loop and 2-cycle/3-cycle terminate cleanly without duplicating `root_id`.
+    // Cycle safety: self-loop (both with child `nested_mod` and standalone), 2-cycle, and 3-cycle
+    // terminate cleanly without emitting `root_id`.
     table.get_mut(&can_a).unwrap().location_id = can_a;
-    assert!(table.descendant_ids(can_a).is_empty());
+    assert_eq!(table.descendant_ids(can_a), vec![nested_mod]);
+
+    let self_only = 199_999_i64;
+    table.insert(
+        self_only,
+        make_item(self_only, self_only, 90_001, self_only, InventoryFlag::Cargo, 1),
+    );
+    assert!(table.descendant_ids(self_only).is_empty());
+
+    let pair_a = 200_010_i64;
+    let pair_b = 200_011_i64;
+    table.insert(pair_a, make_item(pair_a, pair_a, 90_001, pair_b, InventoryFlag::Cargo, 1));
+    table.insert(pair_b, make_item(pair_b, pair_b, 90_001, pair_a, InventoryFlag::Cargo, 1));
+    assert_eq!(table.descendant_ids(pair_a), vec![pair_b]);
 
     let c1 = 200_001_i64;
     let c2 = 200_002_i64;
