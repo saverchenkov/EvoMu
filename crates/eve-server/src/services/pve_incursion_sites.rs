@@ -695,7 +695,7 @@ pub async fn process_incursion_site_completion_and_payout_core(
             ended_escort_bids,
             const_systems,
         ) = {
-            let reg = &mut snap.pve_special_sites;
+            let reg: &mut PveSpecialSitesRegistry = &mut *snap.pve_special_sites;
             let inc = reg.incursions.get_mut(&target_cid).ok_or_else(|| {
                 let msg = format!("Incursion constellation {target_cid} no longer exists");
                 BridgeRpcError::with_client_error(
@@ -985,7 +985,7 @@ pub async fn process_incursion_site_completion_and_payout_core(
         }
 
         {
-            let reg = &mut snap.pve_special_sites;
+            let reg: &mut PveSpecialSitesRegistry = &mut *snap.pve_special_sites;
             for &pid in &verified_pilots {
                 let next_log_id =
                     (reg.incursion_lp_logs.values().map(|l| l.len()).sum::<usize>() as i64) + 1;
