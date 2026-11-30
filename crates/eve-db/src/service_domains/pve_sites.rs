@@ -369,6 +369,8 @@ pub struct PveSpecialSitesState {
     pub incursions: HashMap<ConstellationId, IncursionTaleRecord>,
     pub incursion_lifecycle: HashMap<ConstellationId, IncursionLifecycleMeta>,
     pub incursion_site_waves: HashMap<String, IncursionSiteWaveMeta>,
+    #[serde(default)]
+    pub incursion_site_participants: HashMap<String, Vec<i64>>,
     pub world_event_tales: HashMap<i64, WorldEventTaleRecord>,
     pub incursion_lp_logs: HashMap<i64, Vec<IncursionLPLogEntry>>,
     pub homefront_sites: HashMap<SolarSystemId, Vec<HomefrontSiteRecord>>,

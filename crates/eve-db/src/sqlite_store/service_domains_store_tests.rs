@@ -1294,6 +1294,7 @@ fn all_17_service_domains_survive_tx_commit_restart_and_scalar_reset() {
                 total_waves: 4,
             },
         )]),
+        incursion_site_participants: HashMap::from([("site-1".into(), vec![90_000_001])]),
         world_event_tales: HashMap::from([(
             10,
             WorldEventTaleRecord {

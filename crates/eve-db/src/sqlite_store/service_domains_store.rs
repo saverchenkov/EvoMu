@@ -212,6 +212,7 @@ impl_service_domain_persist!(
         incursions,
         incursion_lifecycle,
         incursion_site_waves,
+        incursion_site_participants,
         world_event_tales,
         incursion_lp_logs,
         homefront_sites,
