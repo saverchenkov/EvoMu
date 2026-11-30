@@ -790,7 +790,7 @@
     "dogmaIM.StopOverloadRack": "TargetOwnedAction",
     "dogmaIM.StopRepairModule": "AuthRead",
     "dogmaIM.StripFitting": "DockedTargetOwned",
-    "dogmaIM.TakeModuleOffline": "SpaceNonMovement",
+    "dogmaIM.TakeModuleOffline": "TargetOwnedAction",
     "dogmaIM.UnlinkAllModules": "TargetOwnedAction",
     "dogmaIM.UnlinkModule": "StrictProtected",
     "dogmaIM.UnloadAmmo": "TargetOwnedAction",
