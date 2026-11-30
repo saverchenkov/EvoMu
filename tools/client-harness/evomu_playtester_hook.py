@@ -6759,7 +6759,7 @@ def _get_state_snapshot(sm):
                         eff_sources.extend(list(raw_te.values()))
                 for e_entry in eff_sources:
                     eid_cand = _coerce_optional_int(
-                        e_entry if isinstance(e_entry, (int, float)) else (
+                        e_entry if (isinstance(e_entry, _PY_INT_TYPES + (float,)) and not isinstance(e_entry, bool)) else (
                             e_entry.get("effectID") if isinstance(e_entry, dict) else getattr(e_entry, "effectID", None)
                         )
                     )

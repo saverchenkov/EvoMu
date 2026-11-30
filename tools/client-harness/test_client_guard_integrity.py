@@ -8340,6 +8340,110 @@ class TestTrack3cStateCheckedUserErrorVerifiers(unittest.TestCase):
             )
         )
 
+    def test_track3c_r8_review_regressions_bf_t3c_r8_01_and_02(self):
+        # BF-T3C-R8-01: explicit warp RPC destination arg blocks action.target target_name backfill too
+        warp_grid_with_ball = {
+            "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+            "space": {
+                "in_space": True,
+                "ballpark_ready": True,
+                "nearby_balls": [{"item_id": 60003760, "name": "Jita 4-4", "distance_m": 10000.0}],
+            },
+            "bookmarks_state": {"count": 0, "names": [], "items": [], "truncated": False},
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "michelle", "method": "CmdWarpToStuff", "args": "('bookmark', '   ', 0.0)", "error": "UserError('WarpDestinationGone', {})"},
+                "",
+                ui_state=warp_grid_with_ball,
+                action={"type": "warp_to_bookmark", "target": "GoneSafe"},
+            )
+        )
+        for bad_short_rpc in (
+            {"service": "michelle", "method": "CmdWarpToStuff", "args": "('anomaly', 'ABC-123', 0.0)", "error": "UserError('WarpTooShort', {})"},
+            {"service": "michelle", "method": "WarpToObject", "args": "('   ', 0.0)", "error": "UserError('WarpTooShort', {})"},
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    bad_short_rpc,
+                    "",
+                    ui_state=warp_grid_with_ball,
+                    action={"type": "warp_to", "target": "Jita 4-4"},
+                ),
+                bad_short_rpc,
+            )
+        # Action-only bookmark warp without warp RPC still resolves action.target when bookmark absent
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                "UserError('WarpDestinationGone', {})",
+                "",
+                ui_state=warp_grid_with_ball,
+                action={"type": "warp_to_bookmark", "target": "GoneSafe"},
+            )
+        )
+
+        # BF-T3C-R8-02: CustomInfo:AccessDenied obeys non-inventory RPC & docked fail-closed guards
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "walletMgr", "method": "GiveCash", "args": "()", "error": "UserError('CustomInfo', {'info': 'AccessDenied: forbidden'})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {"in_space": True, "ballpark_ready": True, "nearby_balls": []},
+                    "inventory_state": {"active_ship_inventory_complete": True, "item_metadata_truncated": False, "item_metadata_by_id": {}},
+                },
+                action={"type": "give_cash", "target_id": 88002},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "GetInventoryFromId", "args": "(88002,)", "error": "UserError('CustomInfo', {'info': 'AccessDenied: forbidden'})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "stationid": 60003760},
+                    "inventory_state": {
+                        "hangar_containers_seen": ["StationHangar"],
+                        "station_inventory_complete": True,
+                        "item_metadata_truncated": False,
+                        "item_metadata_by_id": {},
+                    },
+                },
+            )
+        )
+        # Legitimate space invbroker CustomInfo:AccessDenied on out-of-range container still exempts
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "GetInventoryFromId", "args": "(88002,)", "error": "UserError('CustomInfo', {'info': 'AccessDenied: out of reach'})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {
+                        "in_space": True,
+                        "ballpark_ready": True,
+                        "nearby_balls": [{"item_id": 88002, "category_id": 2, "group_id": 12, "distance_m": 3000.0}],
+                    },
+                    "inventory_state": {"active_ship_inventory_complete": True, "item_metadata_truncated": False, "item_metadata_by_id": {}},
+                },
+            )
+        )
+        # P2-2: Non-dict queue entry preceding queue_position fails closed rather than shifting indices
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "skillqueue", "method": "AddSkill", "args": "(3301, 1)", "error": "UserError('QueueCannotPlaceSkillBeforeRequirements', {})"},
+                "",
+                ui_state={
+                    "skills_state": {
+                        "trained_skill_levels": {"3300": 2},
+                        "skill_required_skills": {"3301": {"3300": 3}},
+                        "queue_loaded": True,
+                        "queue_len": 2,
+                        "queue_items": ["malformed", {"type_id": 3300, "level": 3}],
+                    }
+                },
+                action={"type": "queue_skill", "skill_type_id": 3301, "queue_position": 1},
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

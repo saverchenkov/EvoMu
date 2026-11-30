@@ -7657,6 +7657,8 @@ class PlaytesterBugOracle:
                 if (
                     cleaned_warp_tgt
                     and not target_name
+                    and not has_explicit_warp_dest_arg
+                    and target_id is None
                     and cleaned_warp_tgt.lower() not in ("warp_to", "align_to", "approach", "orbit")
                 ):
                     target_name = cleaned_warp_tgt
@@ -9783,7 +9785,14 @@ class PlaytesterBugOracle:
         meth_low = str(ctx.get("method") or "").strip().lower()
         svc_low = str(ctx.get("service") or "").strip().lower()
         trace_low = str(ctx.get("raw_trace_low") or "")
-        if ctx.get("raw_ue_key") == "accessdenied":
+        raw_ue_low = str(ctx.get("raw_ue_key") or "").strip().lower()
+        ue_head = raw_ue_low
+        if raw_ue_low.startswith("custominfo:"):
+            sub_low = raw_ue_low.split(":", 1)[1].strip()
+            m_ident = cls._RE_CUSTOM_INFO_LEADING_IDENT.match(sub_low)
+            ue_head = m_ident.group(1) if m_ident else sub_low
+        is_access_denied = ue_head == "accessdenied"
+        if is_access_denied:
             is_inv_op = bool(
                 svc_low == "invbroker"
                 or meth_low in ("getinventoryfromid", "getinventory", "opencargo", "list", "add", "multiadd")
@@ -9895,7 +9904,7 @@ class PlaytesterBugOracle:
             }
 
         if station_id is not None or structure_id is not None:
-            if ctx.get("raw_ue_key") == "accessdenied":
+            if is_access_denied:
                 return False, None
             hangar_seen = bool(inv_state.get("hangar_containers_seen"))
             imeta = inv_state.get("item_metadata_by_id")
@@ -10959,6 +10968,8 @@ class PlaytesterBugOracle:
         if not isinstance(raw_q_items, list) or q_len is None:
             return False, None
         q_items = [qi for qi in raw_q_items if isinstance(qi, dict)]
+        if len(q_items) != len(raw_q_items):
+            return False, None
         queue_truncated = q_len > len(q_items)
 
         req_sk = cls._extract_required_skills_mapping(raw_err, ui_state, ctx)
