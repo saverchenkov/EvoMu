@@ -804,6 +804,8 @@ async fn batch10_expedition_signatures_signal_tracker_and_probes() {
     // Positive: in-space pilot registers and receives 3-arg OnSignalTrackerFullState with 4-tuple fullState
     ctx.db.with_mut_snapshot(|s| s.characters.get_mut(&PILOT_A).unwrap().solar_system_id = SYS_JITA);
     sess.solar_system_id = Some(SYS_JITA);
+    ctx.advance_secs(1);
+    let _ = drain_all(&ctx, &mut sess, PILOT_A);
     rpc(&ctx, &mut sess, "scanMgr", "SignalTrackerRegister", &[]).await.unwrap();
     let st_notifs = drain_all(&ctx, &mut sess, PILOT_A);
     let st_args = find_notif(&st_notifs, "OnSignalTrackerFullState");

@@ -1196,6 +1196,15 @@ pub enum SystemCommand {
         probes: Vec<crate::router::ActiveMoonSurveyProbe>,
         reply: oneshot::Sender<()>,
     },
+    /// Atomically installs Cold probe maps drained into this actor upon `Live` slot publication (`#1541`).
+    AdoptColdProbes {
+        scanner: HashMap<i64, crate::router::ActiveScannerProbe>,
+        moon: Vec<crate::router::ActiveMoonSurveyProbe>,
+        scan_contexts: HashMap<
+            i64,
+            Vec<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>,
+        >,
+    },
     /// Test-only exclusive access to actor `Ballpark` and `SystemActorState` through the mailbox (`#1342`).
     #[cfg(any(test, feature = "testkit"))]
     TestAccess {
@@ -1396,7 +1405,9 @@ impl SystemCommand {
                     Self::ActivateStargateTransitionForDest { reply, .. } => {
                         park_optional_oneshot(reply)
                     }
-                    Self::TrackModuleReloadSim { .. } | Self::CancelShipNaniteRepairs { .. } => {
+                    Self::TrackModuleReloadSim { .. }
+                    | Self::CancelShipNaniteRepairs { .. }
+                    | Self::AdoptColdProbes { .. } => {
                         None
                     }
                     #[cfg(any(test, feature = "testkit"))]

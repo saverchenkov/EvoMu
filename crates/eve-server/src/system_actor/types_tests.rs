@@ -629,6 +629,7 @@ fn system_command_all_variants_construct_and_match() {
             SystemCommand::PushMoonProbe { .. } => "PushMoonProbe",
             SystemCommand::DrainArrivedMoonProbes { .. } => "DrainArrivedMoonProbes",
             SystemCommand::ReplaceMoonProbes { .. } => "ReplaceMoonProbes",
+            SystemCommand::AdoptColdProbes { .. } => "AdoptColdProbes",
             #[cfg(any(test, feature = "testkit"))]
             SystemCommand::TestAccess { .. } => "TestAccess",
         }
@@ -1655,6 +1656,11 @@ fn system_command_all_variants_construct_and_match() {
             probes: Vec::new(),
             reply: oneshot::channel().0,
         },
+        SystemCommand::AdoptColdProbes {
+            scanner: HashMap::new(),
+            moon: Vec::new(),
+            scan_contexts: HashMap::new(),
+        },
         #[cfg(any(test, feature = "testkit"))]
         SystemCommand::TestAccess {
             op: TestAccessOp::new(|_, _| {}),
@@ -1664,9 +1670,9 @@ fn system_command_all_variants_construct_and_match() {
     ];
     let tags: Vec<&'static str> = cmds.into_iter().map(tag_of).collect();
     if cfg!(any(test, feature = "testkit")) {
-        assert_eq!(tags.len(), 213);
+        assert_eq!(tags.len(), 214);
     } else {
-        assert_eq!(tags.len(), 212);
+        assert_eq!(tags.len(), 213);
     }
     assert_eq!(tags[0], "SpawnBall");
     assert_eq!(tags[69], "FlushPeerObserverUpdates");
@@ -1739,8 +1745,9 @@ fn system_command_all_variants_construct_and_match() {
     assert_eq!(tags[209], "PushMoonProbe");
     assert_eq!(tags[210], "DrainArrivedMoonProbes");
     assert_eq!(tags[211], "ReplaceMoonProbes");
+    assert_eq!(tags[212], "AdoptColdProbes");
     #[cfg(any(test, feature = "testkit"))]
-    assert_eq!(tags[212], "TestAccess");
+    assert_eq!(tags[213], "TestAccess");
 }
 
 #[test]
@@ -1929,6 +1936,12 @@ fn system_command_may_mutate_system_view_classifies_reads_vs_writes() {
     assert!(SystemCommand::ReplaceMoonProbes {
         probes: Vec::new(),
         reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::AdoptColdProbes {
+        scanner: std::collections::HashMap::new(),
+        moon: Vec::new(),
+        scan_contexts: std::collections::HashMap::new(),
     }
     .may_mutate_system_view());
     assert!(SystemCommand::CleanupDestroyedFighter {

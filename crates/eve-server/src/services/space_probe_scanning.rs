@@ -420,8 +420,10 @@ pub async fn activate_scan_probe_launcher(
     let ship_pos = sys.get_ball_snapshot(ship_id).await.ok().flatten().map(|(_, b)| b.position).unwrap_or(DVec3::ZERO);
 
     let requested_count = kwargs.get("probeCount").and_then(|v| v.as_i64()).unwrap_or(loaded_qty as i64) as i32;
-    let reservation_ids: Vec<i64> = sys
-        .reserve_scanner_probe_slots_sync(
+    let reservation_ids: Vec<i64> = ctx
+        .systems
+        .reserve_scanner_probe_slots_for_system_sync(
+            sys_id,
             char_id,
             ship_id,
             module_id,
@@ -485,7 +487,8 @@ pub async fn activate_scan_probe_launcher(
     let (allocated_probe_ids, remaining_in_launcher, to_launch, pre_charge_item) = match db_res {
         Ok(v) => v,
         Err(e) => {
-            sys.release_scanner_probe_reservations_sync(reservation_ids);
+            ctx.systems
+                .release_scanner_probe_reservations_for_system_sync(sys_id, reservation_ids);
             return Err(e);
         }
     };
@@ -567,7 +570,8 @@ pub async fn activate_scan_probe_launcher(
         };
         spawned_probes.push(probe);
     }
-    sys.commit_scanner_probe_launch_sync(reservation_ids, spawned_probes.clone());
+    ctx.systems
+        .commit_scanner_probe_launch_for_system_sync(sys_id, reservation_ids, spawned_probes.clone());
     sync_scanner_probes_to_db(ctx);
 
     for p in &spawned_probes {
@@ -1127,33 +1131,12 @@ fn handle_set_activity_state(
         return Some(Err(e));
     }
 
-    let mutation_res = if sys_id == 0 {
-        let states = per_probe_states.clone();
-        let results = ctx
-            .systems
-            .mutate_scanner_probes_across_systems_sync(move |_, map| {
-                apply_set_activity_state_updates(map, char_id, sys_id, &states, bulk_state)
-            });
-        let mut merged_changed = Vec::new();
-        let mut err_res: Option<SetActivityStateMutationError> = None;
-        for (_, r) in results {
-            match r {
-                Ok(v) => merged_changed.extend(v),
-                Err(e) => {
-                    err_res = Some(e);
-                    break;
-                }
-            }
-        }
-        match err_res {
-            Some(e) => Err(e),
-            None => Ok(merged_changed),
-        }
-    } else {
-        let states = per_probe_states.clone();
-        ctx.systems.mutate_scanner_probes_for_system_sync(sys_id, move |map| {
-            apply_set_activity_state_updates(map, char_id, sys_id, &states, bulk_state)
-        })
+    let states = per_probe_states.clone();
+    let mutation_res = match ctx.systems.try_mutate_scanner_probes_for_system_sync(sys_id, move |map| {
+        apply_set_activity_state_updates(map, char_id, sys_id, &states, bulk_state)
+    }) {
+        Ok(res) => res,
+        Err(err) => return Some(Err(probe_rpc_err("SystemUnavailable", err))),
     };
     let changed = match mutation_res {
         Ok(c) => c,
@@ -1661,8 +1644,9 @@ async fn handle_request_scans(
 
     let sde_for_stage = Arc::clone(&ctx.sde);
     let args_owned = args.to_vec();
-    let Some((moved_balls, probe_types_by_id, fallback_ship_id)) =
-        ctx.systems.mutate_scanner_probes_for_system_sync(sys_id, move |probe_map| {
+    let (moved_balls, probe_types_by_id, fallback_ship_id) = match ctx
+        .systems
+        .try_mutate_scanner_probes_for_system_sync(sys_id, move |probe_map| {
             let Some((staged_updates, apply_bulk_step)) = stage_probe_scan_updates(
                 &sde_for_stage,
                 char_id,
@@ -1704,9 +1688,10 @@ async fn handle_request_scans(
                 .find(|p| p.owner_char_id == char_id && p.solar_system_id == sys_id && p.state > 0)
                 .map(|p| p.ship_id);
             Some((moved, probe_types, first_ship))
-        })
-    else {
-        return Some(Err(invalid_probe_coords_err()));
+        }) {
+        Ok(Some(res)) => res,
+        Ok(None) => return Some(Err(invalid_probe_coords_err())),
+        Err(err) => return Some(Err(probe_rpc_err("SystemUnavailable", err))),
     };
     let sys_handle_opt = ctx.systems.get_handle(sys_id);
 
@@ -1797,7 +1782,7 @@ async fn handle_request_scans(
     }
 
     let active_probes: Vec<crate::router::ActiveScannerProbe> = if !pending_warp_updates.is_empty() {
-        ctx.systems.mutate_scanner_probes_for_system_sync(sys_id, move |probe_map| {
+        match ctx.systems.try_mutate_scanner_probes_for_system_sync(sys_id, move |probe_map| {
             for (pid, p_end_ft, p_state) in pending_warp_updates {
                 if let Some(p) = probe_map.get_mut(&pid) {
                     p.warp_end_ft = Some(p_end_ft);
@@ -1809,7 +1794,10 @@ async fn handle_request_scans(
                 .filter(|p| p.owner_char_id == char_id && p.solar_system_id == sys_id && p.state > 0)
                 .cloned()
                 .collect()
-        })
+        }) {
+            Ok(v) => v,
+            Err(err) => return Some(Err(probe_rpc_err("SystemUnavailable", err))),
+        }
     } else {
         ctx.systems.read_scanner_probes_for_system_with(sys_id, |probe_map| {
             probe_map
@@ -2447,7 +2435,7 @@ async fn handle_recover_probes(
         Vec::new()
     } else {
         let target_ids = target_probe_ids.clone();
-        ctx.systems.mutate_scanner_probes_for_system_sync(sys_id, move |map| {
+        match ctx.systems.try_mutate_scanner_probes_for_system_sync(sys_id, move |map| {
             let mut ids: Vec<i64> = map
                 .values()
                 .filter(|p| {
@@ -2461,7 +2449,10 @@ async fn handle_recover_probes(
             // Sort probe IDs before removal so recovery order, notifications, and clip/cargo placement are deterministic across HashMap bucket layouts.
             ids.sort_unstable();
             ids.into_iter().filter_map(|id| map.remove(&id)).collect()
-        })
+        }) {
+            Ok(v) => v,
+            Err(err) => return Some(Err(probe_rpc_err("SystemUnavailable", err))),
+        }
     };
 
     let ship_id_opt = session.ship_id.or_else(|| candidate_probes.first().map(|p| p.ship_id));
@@ -2722,7 +2713,7 @@ async fn handle_reconnect_probes(
     let now_unix = ctx.now_unix();
     let (auto_returned, expired_lost) = expire_overdue_probes_for_char(ctx, char_id, now_unix).await;
     let ship_id = session.ship_id.unwrap_or(0);
-    let reconnected_probes = ctx.systems.mutate_scanner_probes_for_system_sync(sys_id, move |map| {
+    let reconnected_probes = match ctx.systems.try_mutate_scanner_probes_for_system_sync(sys_id, move |map| {
         let existing_active = map
             .values()
             .filter(|p| {
@@ -2756,7 +2747,10 @@ async fn handle_reconnect_probes(
             }
         }
         reconnected
-    });
+    }) {
+        Ok(v) => v,
+        Err(err) => return Some(Err(probe_rpc_err("SystemUnavailable", err))),
+    };
     if !reconnected_probes.is_empty() {
         sync_scanner_probes_to_db(ctx);
     }
@@ -2889,9 +2883,9 @@ async fn handle_destroy_probe(
             }
         }
     }
-    let destroyed_probes: Vec<crate::router::ActiveScannerProbe> = ctx
+    let destroyed_probes: Vec<crate::router::ActiveScannerProbe> = match ctx
         .systems
-        .mutate_scanner_probes_for_system_sync(sys_id, move |map| {
+        .try_mutate_scanner_probes_for_system_sync(sys_id, move |map| {
             let ids: Vec<i64> = map
                 .values()
                 .filter(|p| {
@@ -2903,7 +2897,10 @@ async fn handle_destroy_probe(
                 .map(|p| p.probe_id)
                 .collect();
             ids.into_iter().filter_map(|id| map.remove(&id)).collect()
-        });
+        }) {
+        Ok(v) => v,
+        Err(err) => return Some(Err(probe_rpc_err("SystemUnavailable", err))),
+    };
     if !destroyed_probes.is_empty() {
         let sys_handle_opt = ctx.systems.get_handle(sys_id);
         for p in &destroyed_probes {

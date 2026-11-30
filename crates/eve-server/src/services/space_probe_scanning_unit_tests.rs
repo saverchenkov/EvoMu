@@ -3561,3 +3561,245 @@ async fn active_probe_scan_contexts_are_ephemeral_across_eviction_and_crash_lost
     assert!(sys_h2.view().active_probe_scan_contexts.is_empty());
     assert!(sys_h2.view().active_scanner_probes.contains_key(&995_011));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_request_scans_preserves_ephemeral_scan_context_and_emits_completion_while_cold() {
+    let (ctx, mut sess) = make_scan_ctx_and_session();
+    let cold_sys = 30_000_144_u32;
+    let char_id = 90_000_001_i64;
+    let ship_id = 100_000_001_i64;
+    ctx.db
+        .acquire_online_lock(1, sess.session_id, Some(char_id), true, ctx.now_unix_secs())
+        .expect("online lock");
+    let now_unix = ctx.now_unix();
+    let kw = HashMap::new();
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = cold_sys;
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.active_ship_id = ship_id;
+        }
+        if let Some(ship) = snap.items.get_mut(&ship_id) {
+            ship.location_id = i64::from(cold_sys);
+        }
+        snap.cosmic_signatures.insert(
+            cold_sys,
+            vec![CosmicSignatureRecord {
+                signature_id: "COLD-CTX-01".into(),
+                solar_system_id: cold_sys,
+                sig_group: "Relic Site".into(),
+                type_name: "Ruined Guristas Monument".into(),
+                position: [0.0, 0.0, 0.0],
+                signal_strength: 0.0,
+                wormhole_type_id: None,
+                destination_system_id: None,
+                created_unix: now_unix,
+                lifetime_seconds: 86_400,
+                max_mass_kg: 0.0,
+                remaining_mass_kg: 0.0,
+                max_jump_mass_kg: 0.0,
+                collapsed: false,
+            }],
+        );
+    });
+    sess.solar_system_id = Some(cold_sys);
+    sess.station_id = None;
+    sess.structure_id = None;
+    sess.ship_id = Some(ship_id);
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+
+    let pid = 899_001_i64;
+    crate::probe_test_helpers::seed_probe(
+        &ctx,
+        ActiveScannerProbe {
+            probe_id: pid,
+            probe_type_id: 30_013,
+            owner_char_id: char_id,
+            ship_id,
+            launcher_module_id: 0,
+            solar_system_id: cold_sys,
+            position: [0.0; 3],
+            destination: [0.0; 3],
+            range_step: 4,
+            scan_range_m: 4.0 * crate::services::space_destiny::AU_IN_METERS,
+            base_sensor_strength: 40.0,
+            max_flight_time_s: 3_600.0,
+            launched_at_unix: now_unix,
+            state: PROBE_STATE_IDLE,
+            warp_end_ft: None,
+        },
+    );
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+
+    let bound = BoundObjectEntry {
+        bound_id: 996,
+        session_id: sess.session_id,
+        user_id: sess.user_id.unwrap_or(1),
+        character_id: char_id,
+        service: "scanMgr".into(),
+        object_id: cold_sys as i64,
+        oid_str: format!("scanMgr:{cold_sys}"),
+        ref_id: 996,
+    };
+
+    // 1. Cold RequestScans pushes an ephemeral scan context without waking cold_sys, and
+    //    tick_probe_warp_end completes the scan and emits all three notifications while still Cold.
+    handle_scan_and_wormhole_extras(&ctx, &mut sess, Some(&bound), "scanMgr", "RequestScans", &[], &kw)
+        .await
+        .unwrap()
+        .expect("RequestScans on cold system");
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+
+    let _ = ctx.drain_notifications_for_char(char_id);
+    ctx.advance_secs(30);
+    tick_probe_warp_end(&ctx);
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    let done_notes = ctx.drain_notifications_for_char(char_id);
+    assert!(
+        done_notes.iter().any(|n| n.event == "OnProbeStateChanged"
+            && n.args == vec![PyRep::Integer(pid), PyRep::Integer(PROBE_STATE_IDLE as i64)]),
+        "Cold scan completion must emit OnProbeStateChanged(IDLE), got {done_notes:?}"
+    );
+    assert!(
+        done_notes.iter().any(|n| n.event == "OnSystemScanStopped"),
+        "Cold scan completion must emit OnSystemScanStopped, got {done_notes:?}"
+    );
+    assert!(
+        done_notes.iter().any(|n| n.event == "OnProbesIdle"),
+        "Cold scan completion must emit OnProbesIdle, got {done_notes:?}"
+    );
+
+    // 2. Crash-lost cleanup clears Cold fallback contexts while retaining the durable probe.
+    handle_scan_and_wormhole_extras(&ctx, &mut sess, Some(&bound), "scanMgr", "RequestScans", &[], &kw)
+        .await
+        .unwrap()
+        .expect("second RequestScans on cold system");
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    ctx.systems.clear_all_probe_scan_contexts_sync();
+    let _ = ctx.drain_notifications_for_char(char_id);
+    ctx.advance_secs(30);
+    tick_probe_warp_end(&ctx);
+    assert!(
+        ctx.drain_notifications_for_char(char_id)
+            .iter()
+            .all(|n| n.event != "OnSystemScanStopped"),
+        "clear_all_probe_scan_contexts_sync must purge Cold scan contexts too"
+    );
+
+    // 3. Pending Cold scan context adopts atomically into SystemActor on wake.
+    assert!(crate::probe_test_helpers::mutate_probe(&ctx, pid, |p| {
+        p.state = PROBE_STATE_IDLE;
+    }));
+    handle_scan_and_wormhole_extras(&ctx, &mut sess, Some(&bound), "scanMgr", "RequestScans", &[], &kw)
+        .await
+        .unwrap()
+        .expect("third RequestScans on cold system");
+    assert!(ctx.systems.get_handle(cold_sys).is_none());
+    let sys_h = ctx.systems.get_or_spawn(cold_sys);
+    assert!(
+        sys_h
+            .view()
+            .active_probe_scan_contexts
+            .get(&char_id)
+            .is_some_and(|list| !list.is_empty()),
+        "waking Cold system must adopt pending Cold scan contexts into live actor"
+    );
+    assert!(sys_h.view().active_scanner_probes.contains_key(&pid));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replace_all_probes_under_db_write_lock_and_hydrate_keep_live_and_cold_consistent() {
+    let (ctx, _) = make_scan_ctx_and_session();
+    let live_sys = 30_000_142_u32;
+    let cold_sys = 30_000_144_u32;
+    let live_h = ctx.systems.get_or_spawn(live_sys);
+    let now_unix = ctx.now_unix();
+
+    let make_probe = |probe_id: i64, solar_system_id: u32, state: i32| ActiveScannerProbe {
+        probe_id,
+        probe_type_id: 30_013,
+        owner_char_id: 90_000_001,
+        ship_id: 100_000_001,
+        launcher_module_id: 0,
+        solar_system_id,
+        position: [1_000.0, 0.0, 0.0],
+        destination: [1_000.0, 0.0, 0.0],
+        range_step: 4,
+        scan_range_m: 4.0 * crate::services::space_destiny::AU_IN_METERS,
+        base_sensor_strength: 40.0,
+        max_flight_time_s: 3_600.0,
+        launched_at_unix: now_unix,
+        state,
+        warp_end_ft: None,
+    };
+    let make_moon = |probe_id: i64, solar_system_id: u32| crate::router::ActiveMoonSurveyProbe {
+        probe_id,
+        probe_type_id: 17_938,
+        owner_char_id: 90_000_001,
+        solar_system_id,
+        hit_moon_id: None,
+        arrival_unix_secs: now_unix + 60,
+    };
+
+    // Persist target durable probes (992_001 in live_sys, 992_002 in cold_sys) into DB first.
+    ctx.systems.replace_all_scanner_probes_sync(HashMap::from([
+        (992_001, make_probe(992_001, live_sys, PROBE_STATE_IDLE)),
+        (992_002, make_probe(992_002, cold_sys, PROBE_STATE_IDLE)),
+    ]));
+    sync_scanner_probes_to_db(&ctx);
+
+    // 1. Replacing scanner and moon probes while holding `ctx.db.with_mut_snapshot(...)` (RANK_WORLD_INNER = 40)
+    //    must defer cleanly via `send_unit_cmd_sync_or_fire_and_forget` without panicking on `assert_no_locks_held`
+    //    and update Cold maps without waking `cold_sys`. (Note: full `hydrate_server_runtime_from_db()` itself calls
+    //    `load_checkpoints_into_ctx` -> `with_sqlite_conn`, which acquires `writer` and cannot run inside `with_mut_snapshot`.)
+    ctx.db.with_mut_snapshot(|_| {
+        ctx.systems.replace_all_scanner_probes_sync(HashMap::from([
+            (991_001, make_probe(991_001, live_sys, PROBE_STATE_IDLE)),
+            (991_002, make_probe(991_002, cold_sys, PROBE_STATE_IDLE)),
+        ]));
+        ctx.systems.replace_all_moon_probes_sync(vec![
+            make_moon(993_001, live_sys),
+            make_moon(993_002, cold_sys),
+        ]);
+    });
+    for _ in 0..100 {
+        if live_h.view().active_scanner_probes.contains_key(&991_001)
+            && !live_h.view().active_scanner_probes.contains_key(&992_001)
+            && live_h.view().active_moon_probes.iter().any(|p| p.probe_id == 993_001)
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(ctx.systems.get_handle(cold_sys).is_none(), "locked replace must keep cold_sys Cold");
+    assert!(live_h.view().active_scanner_probes.contains_key(&991_001));
+    assert!(!live_h.view().active_scanner_probes.contains_key(&992_001));
+    assert!(ctx.systems.get_scanner_probe(991_002).is_some());
+    assert!(live_h.view().active_moon_probes.iter().any(|p| p.probe_id == 993_001));
+    assert!(ctx
+        .systems
+        .snapshot_all_moon_probes()
+        .iter()
+        .any(|p| p.probe_id == 993_002 && p.solar_system_id == cold_sys));
+
+    // 2. Full `hydrate_server_runtime_from_db()` replaces live actor + Cold scanner probes cleanly from DB.
+    ctx.hydrate_server_runtime_from_db();
+    assert!(ctx.systems.get_handle(cold_sys).is_none(), "hydrate must keep cold_sys Cold");
+    assert!(live_h.view().active_scanner_probes.contains_key(&992_001));
+    assert!(!live_h.view().active_scanner_probes.contains_key(&991_001));
+    assert!(ctx.systems.get_scanner_probe(992_002).is_some());
+    assert!(ctx.systems.get_scanner_probe(991_002).is_none());
+
+    // 3. Negative launch reservation entries (pid <= 0) must be stripped on Live -> Cold shutdown.
+    crate::probe_test_helpers::seed_probe(&ctx, make_probe(-100_077, live_sys, PROBE_STATE_IDLE));
+    assert!(live_h.view().active_scanner_probes.contains_key(&-100_077));
+    drop(live_h);
+    assert!(ctx.systems.stop_system(live_sys).await);
+    assert!(
+        ctx.systems.get_scanner_probe(-100_077).is_none(),
+        "negative reservation IDs must not migrate into cold_scanner_probes on shutdown"
+    );
+    assert!(ctx.systems.get_scanner_probe(992_001).is_some());
+}
