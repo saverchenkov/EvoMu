@@ -11266,7 +11266,7 @@ class PlaytesterBugOracle:
     _MODULE_BACKED_STRUCTURE_SERVICES = frozenset(
         ("market", "reprocessing", "cloning", "industry", "moonmining")
     )
-    _CANT_DEPLOY_BLOCKED_SYSTEMS = frozenset((30000142,))
+    _CANT_DEPLOY_BLOCKED_SYSTEMS = frozenset((30000142, 30002187, 30002659, 30002510, 30002053))
     _CORP_MIN_ANCHOR_AGE_S = 604800.0
     _SAME_TYPE_DEPLOY_LIMIT_M: Dict[int, float] = {
         1246: 5000.0,
@@ -11312,8 +11312,8 @@ class PlaytesterBugOracle:
         cls,
         ui_state: Dict[str, Any],
         ctx: Dict[str, Any],
-    ) -> Tuple[Optional[int], Optional[int], Optional[int], Optional[int], Optional[bool], Optional[int]]:
-        """Resolve `(item_id, type_id, group_id, category_id, disallow_in_highsec, rig_size)` from client context."""
+    ) -> Tuple[Optional[int], Optional[int], Optional[int], Optional[int], Optional[bool], Optional[int], bool]:
+        """Resolve `(item_id, type_id, group_id, category_id, disallow_in_highsec, rig_size, has_explicit_identity)`."""
         inv_state = ui_state.get("inventory_state") if isinstance(ui_state.get("inventory_state"), dict) else {}
         imeta = inv_state.get("item_metadata_by_id") if isinstance(inv_state.get("item_metadata_by_id"), dict) else {}
         space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
@@ -11329,14 +11329,30 @@ class PlaytesterBugOracle:
                     break
 
         meta_rec = imeta.get(str(item_id)) if item_id is not None and isinstance(imeta.get(str(item_id)), dict) else None
-        type_id = cls._coerce_positive_int(
+        explicit_type_id = cls._coerce_positive_int(
             (meta_rec.get("type_id") if meta_rec else None)
-            or dep_entity.get("type_id")
             or ctx.get("deploy_type_id")
             or act.get("type_id")
         )
-        if type_id is None and meta_rec is None and item_id is not None and item_id < 1_000_000:
-            type_id = item_id
+        if explicit_type_id is None and meta_rec is None and item_id is not None and item_id < 1_000_000:
+            explicit_type_id = item_id
+        explicit_group_id = cls._coerce_positive_int(
+            (meta_rec.get("group_id") if meta_rec else None)
+            or ctx.get("deploy_group_id")
+            or act.get("group_id")
+        )
+        has_explicit_identity = bool(
+            (item_id is not None)
+            or (explicit_type_id is not None)
+            or (explicit_group_id is not None)
+        )
+
+        dep_tid = cls._coerce_positive_int(dep_entity.get("type_id"))
+        allow_dep_fallback = (not has_explicit_identity) or (
+            explicit_type_id is not None and dep_tid is not None and explicit_type_id == dep_tid
+        )
+        type_id = explicit_type_id if explicit_type_id is not None else (dep_tid if not has_explicit_identity else None)
+
         cand_meta: Optional[Dict[str, Any]] = None
         if meta_rec is None and type_id is not None:
             for mrec in imeta.values():
@@ -11347,19 +11363,19 @@ class PlaytesterBugOracle:
         ref_meta = meta_rec or cand_meta or {}
         group_id = cls._coerce_positive_int(
             ref_meta.get("group_id")
-            or dep_entity.get("group_id")
             or ctx.get("deploy_group_id")
             or act.get("group_id")
+            or (dep_entity.get("group_id") if allow_dep_fallback else None)
         )
         category_id = cls._coerce_positive_int(
             ref_meta.get("category_id")
-            or dep_entity.get("category_id")
             or act.get("category_id")
+            or (dep_entity.get("category_id") if allow_dep_fallback else None)
         )
         rig_size = cls._coerce_positive_int(
             ref_meta.get("rig_size")
-            or dep_entity.get("rig_size")
             or act.get("rig_size")
+            or (dep_entity.get("rig_size") if allow_dep_fallback else None)
         )
         if type_id in cls._XLARGE_CITADEL_TYPES:
             if group_id is None:
@@ -11374,11 +11390,11 @@ class PlaytesterBugOracle:
         disallow_hs: Optional[bool] = None
         if isinstance(ref_meta.get("disallow_in_highsec"), bool):
             disallow_hs = ref_meta["disallow_in_highsec"]
-        elif isinstance(dep_entity.get("disallow_in_highsec"), bool):
+        elif allow_dep_fallback and isinstance(dep_entity.get("disallow_in_highsec"), bool):
             disallow_hs = dep_entity["disallow_in_highsec"]
         elif type_id in cls._FLEX_STRUCTURE_TYPES or group_id in cls._FLEX_STRUCTURE_GROUPS:
             disallow_hs = True
-        return item_id, type_id, group_id, category_id, disallow_hs, rig_size
+        return item_id, type_id, group_id, category_id, disallow_hs, rig_size, has_explicit_identity
 
     @classmethod
     def _resolve_target_structure_record(
@@ -11483,9 +11499,9 @@ class PlaytesterBugOracle:
 
     @classmethod
     def _extract_structure_state_pair(cls, st: Dict[str, Any]) -> Tuple[str, Optional[int]]:
-        """Return normalized `(state_lower, state_id)` for a structure record."""
+        """Return normalized `(state_lower, state_id)` preserving `0` (`Destroyed`)."""
         st_low = str(st.get("state") or "").strip().lower()
-        st_id = cls._coerce_positive_int(st.get("state_id"))
+        st_id = cls._coerce_nonneg_int(st.get("state_id"))
         return st_low, st_id
 
     @classmethod
@@ -11503,22 +11519,32 @@ class PlaytesterBugOracle:
         if sess.get("stationid") or sess.get("structureid") or space.get("in_space") is not True:
             return False, None
 
-        _, type_id, group_id, category_id, disallow_hs, _ = cls._resolve_deploy_item_info(ui_state, ctx)
+        _, type_id, group_id, category_id, disallow_hs, _, has_explicit_id = cls._resolve_deploy_item_info(ui_state, ctx)
         meth_low = str(ctx.get("method") or "").strip().lower()
+        act_type = str((ctx.get("action") or {}).get("type") or "").strip().lower()
         dep_entity = space.get("deployment_entity") if isinstance(space.get("deployment_entity"), dict) else {}
         dep_tid = cls._coerce_positive_int(dep_entity.get("type_id"))
-        dep_matches_type = bool(type_id is None or dep_tid is None or dep_tid == type_id)
+        dep_matches_type = bool(
+            (dep_tid == type_id) if (has_explicit_id and dep_tid is not None) else (type_id is None or dep_tid is None or dep_tid == type_id)
+        )
         cur_sys = cls._coerce_positive_int(space.get("solar_system_id") or sess.get("solarsystemid"))
         sec_v = cls._coerce_finite_float(space.get("security_status"))
 
         is_deploy_ctx = bool(
             (category_id in (22, 65))
-            or type_id is not None
-            or dep_entity.get("is_deploying") is True
             or meth_low in ("anchor", "anchorstructure", "deployitem", "deploy", "drop")
+            or act_type in ("anchor_structure", "deploy_item", "deploy", "drop")
+            or (dep_entity.get("is_deploying") is True and not has_explicit_id)
         )
         if not is_deploy_ctx:
             return False, None
+
+        is_upwell_deploy = (category_id != 22) and bool(
+            (category_id == 65)
+            or meth_low in ("anchor", "anchorstructure")
+            or act_type == "anchor_structure"
+            or (dep_entity.get("is_deploying") is True and dep_matches_type and category_id != 22)
+        )
 
         precond = ""
         if space.get("deploy_blocked") is True:
@@ -11527,7 +11553,7 @@ class PlaytesterBugOracle:
             dep_entity.get("blocked") is True or dep_entity.get("has_conflict") is True
         ):
             precond = "client_deployment_entity_blocked"
-        elif cur_sys in cls._CANT_DEPLOY_BLOCKED_SYSTEMS:
+        elif cur_sys in cls._CANT_DEPLOY_BLOCKED_SYSTEMS and is_upwell_deploy:
             precond = "trade_hub_deployment_blocked"
         elif sec_v is not None and sec_v >= 0.45 and disallow_hs is True:
             precond = "highsec_disallowed_deployable"
@@ -11599,7 +11625,7 @@ class PlaytesterBugOracle:
         if sess.get("stationid") or sess.get("structureid") or space.get("in_space") is not True:
             return False, None
 
-        _, type_id, group_id, _, _, rig_size = cls._resolve_deploy_item_info(ui_state, ctx)
+        _, type_id, group_id, _, _, rig_size, _ = cls._resolve_deploy_item_info(ui_state, ctx)
         if not cls._is_xlarge_citadel(type_id, group_id, rig_size):
             return False, None
 
@@ -11700,7 +11726,7 @@ class PlaytesterBugOracle:
         if sess.get("stationid") or sess.get("structureid") or space.get("in_space") is not True:
             return False, None
 
-        _, type_id, group_id, _, _, _ = cls._resolve_deploy_item_info(ui_state, ctx)
+        _, type_id, group_id, _, _, _, has_explicit_id = cls._resolve_deploy_item_info(ui_state, ctx)
         meth_low = str(ctx.get("method") or "").strip().lower()
         dep_entity = space.get("deployment_entity") if isinstance(space.get("deployment_entity"), dict) else {}
         dep_tid = cls._coerce_positive_int(dep_entity.get("type_id"))
@@ -11713,11 +11739,14 @@ class PlaytesterBugOracle:
         balls = [b for b in (space.get("nearby_balls") or ()) if isinstance(b, dict)]
 
         is_filament = bool(meth_low == "activaterandomjumpfilament" or group_id in (4041, 4087))
+        dep_matches_type = bool(
+            (dep_tid == type_id) if (has_explicit_id and dep_tid is not None) else (type_id is None or dep_tid is None or dep_tid == type_id)
+        )
         use_anchor_dists = bool(
             key == "TooCloseToStructureOrStation"
             and (not is_filament)
             and raw_anchor_dists
-            and (type_id is None or dep_tid is None or dep_tid == type_id)
+            and dep_matches_type
         )
         if use_anchor_dists:
             dist_map: Optional[Dict[str, Any]] = raw_anchor_dists
@@ -12088,11 +12117,13 @@ class PlaytesterBugOracle:
                 precond = "structure_non_operational_for_cargo_dropoff"
             else:
                 return False, None
+        elif meth_low in ("takecontrol", "boardstructure") and (st_low == "deployvulnerable" or st_id == 116):
+            precond = "structure_deploy_vulnerable_for_combat_control"
         elif st_low in cls._NON_OPERATIONAL_STRUCTURE_STATES or st_id in cls._NON_OPERATIONAL_STRUCTURE_STATE_CODES:
             precond = "structure_state_not_operational"
         elif st.get("quantum_core_installed") is False:
             precond = "structure_quantum_core_not_installed"
-        elif pwr_low == "not_operational":
+        elif pwr_low in ("notoperational", "not_operational"):
             precond = "structure_power_state_not_operational"
         else:
             return False, None

@@ -10297,6 +10297,33 @@ class TestHookTrack3dStructureAndDeployTelemetry(unittest.TestCase):
         self.assertTrue(meta["requires_quantum_core"])
         self.assertEqual(meta["rig_size"], 2)
 
+        # BF-1539-T3D-R2-03 & P2: empty {} or uncached per-system dockableStructures stays unloaded; SERVICE_STATE_OFFLINE=2 omitted; cur_sid survives >64 cap
+        many_structs = dict((2000000 + idx, {"structureID": 2000000 + idx, "typeID": 35832, "solarSystemID": 30000144, "state": "ShieldVulnerable"}) for idx in range(70))
+        cur_struct_id = 1001000009999
+        fake_sm_edge = types.SimpleNamespace(
+            services={
+                "structureDirectory": types.SimpleNamespace(structures=many_structs, dockableStructures={}),
+                "structureServices": types.SimpleNamespace(currentStructure={cur_struct_id: {"structureID": cur_struct_id, "typeID": 35832, "state": "ShieldVulnerable", "services": {5: 1, 4: 2}}}),
+            }
+        )
+        sess_edge = types.SimpleNamespace(charid=90000001, corpid=98000555, solarsystemid=30004759, structureid=cur_struct_id, shipid=2002, stationid=None, mutating=0)
+        with mock.patch.dict(builtins.__dict__, {"session": sess_edge, "sm": fake_sm_edge, "cfg": fake_cfg}), \
+             mock.patch.dict(sys.modules, {"blue": fake_blue}), \
+             mock.patch.object(hook, "_ensure_windowed_mode"), \
+             mock.patch.object(hook, "_install_flight_recorder_hooks"), \
+             mock.patch.object(hook, "_install_warp_telemetry"), \
+             mock.patch.object(hook, "_inspect_uicore_tree", return_value={"open_windows": [], "modals": []}):
+            snap_empty = hook._get_state_snapshot(fake_sm_edge)
+            fake_sm_edge.services["structureDirectory"].dockableStructures = {30000144: [1001003]}
+            snap_other_sys = hook._get_state_snapshot(fake_sm_edge)
+        for s_edge in (snap_empty["structures_state"], snap_other_sys["structures_state"]):
+            self.assertFalse(s_edge["dockable_structures_loaded"])
+            self.assertEqual(s_edge["dockable_structure_ids"], [])
+            cur_rec = s_edge["structures_by_id"].get(str(cur_struct_id))
+            self.assertIsNotNone(cur_rec)
+            self.assertNotIn("docking_allowed", cur_rec)
+            self.assertEqual(cur_rec["online_services"], ["market"])
+
 
 if __name__ == "__main__":
     unittest.main()

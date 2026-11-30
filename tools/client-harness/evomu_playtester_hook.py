@@ -5944,7 +5944,7 @@ def _normalize_structure_record(raw_rec, fallback_sid=None):
     if isinstance(svcs_raw, dict):
         online_svc_set = set()
         for sk, sv in svcs_raw.items():
-            if sv:
+            if (isinstance(sv, bool) and sv is True) or (isinstance(sv, _PY_INT_TYPES) and not isinstance(sv, bool) and int(sv) == 1):
                 norm_s = _normalize_v24_service_token(sk)
                 if norm_s:
                     online_svc_set.add(norm_s)
@@ -5998,13 +5998,15 @@ def _collect_cached_structures_and_corp_state(sm, sess_dict, bp_structs):
     if not isinstance(svcs, dict):
         svcs = {}
 
-    def _merge_st_rec(rec):
+    cur_sid = _coerce_optional_int(sess_dict.get("structureid"))
+
+    def _merge_st_rec(rec, force_include=False):
         if not isinstance(rec, dict) or "structure_id" not in rec:
             return
         key = str(rec["structure_id"])
         cur = structures_by_id.get(key)
         if cur is None:
-            if len(structures_by_id) >= 64:
+            if (not force_include) and len(structures_by_id) >= 64:
                 return
             structures_by_id[key] = dict(rec)
         else:
@@ -6030,18 +6032,34 @@ def _collect_cached_structures_and_corp_state(sm, sess_dict, bp_structs):
             dcand = sd_dict.get(d_attr)
             if dcand is None:
                 dcand = _safe_own_slot_attr(sd_svc, d_attr, None)
-            if isinstance(dcand, dict) and cur_sys is not None and cur_sys in dcand:
-                dcand = dcand.get(cur_sys)
-            if isinstance(dcand, (list, tuple, set, frozenset, dict)):
+            if isinstance(dcand, dict):
+                if not dcand:
+                    dcand = None
+                elif cur_sys is not None and cur_sys in dcand:
+                    dcand = dcand.get(cur_sys)
+                elif cur_sys is not None and str(cur_sys) in dcand:
+                    dcand = dcand.get(str(cur_sys))
+                else:
+                    has_seq_vals = any(isinstance(v, (list, tuple, set, frozenset)) for v in dcand.values())
+                    key_ints = [_coerce_optional_int(k) for k in dcand.keys()]
+                    looks_like_sys_keys = any(ki is not None and 30000000 <= ki < 40000000 for ki in key_ints)
+                    looks_like_struct_keys = bool(key_ints) and all(ki is not None and ki >= 1000000000000 for ki in key_ints)
+                    if has_seq_vals or looks_like_sys_keys or (not looks_like_struct_keys):
+                        dcand = None
+            if dcand is not None and isinstance(dcand, (list, tuple, set, frozenset, dict)):
                 dockable_set = set()
-                seq = dcand.keys() if isinstance(dcand, dict) else dcand
-                for did in seq:
-                    d_i = _coerce_optional_int(did)
-                    if d_i is not None and d_i > 0:
-                        dockable_set.add(d_i)
+                if isinstance(dcand, dict):
+                    for dk, dv in dcand.items():
+                        d_i = _coerce_optional_int(dk)
+                        if d_i is not None and d_i > 0 and (dv is True or dv == 1 or isinstance(dv, dict) or dv is None):
+                            dockable_set.add(d_i)
+                else:
+                    for did in dcand:
+                        d_i = _coerce_optional_int(did)
+                        if d_i is not None and d_i > 0:
+                            dockable_set.add(d_i)
                 break
 
-    cur_sid = _coerce_optional_int(sess_dict.get("structureid"))
     if cur_sid is not None and cur_sid > 0:
         for svc_name in ("structureServices", "structureControl", "structureDocking", "station"):
             st_svc = svcs.get(svc_name)
@@ -6054,10 +6072,10 @@ def _collect_cached_structures_and_corp_state(sm, sess_dict, bp_structs):
             if cand_raw is not None:
                 norm_c = _normalize_structure_record(cand_raw, fallback_sid=cur_sid)
                 if norm_c is not None:
-                    _merge_st_rec(norm_c)
+                    _merge_st_rec(norm_c, force_include=True)
             qc_s = st_d.get("quantumCoreInstalled") if "quantumCoreInstalled" in st_d else st_d.get("quantum_core_installed")
             if isinstance(qc_s, bool):
-                _merge_st_rec({"structure_id": cur_sid, "quantum_core_installed": qc_s})
+                _merge_st_rec({"structure_id": cur_sid, "quantum_core_installed": qc_s}, force_include=True)
 
     if dockable_set is not None:
         for sid_s, srec in structures_by_id.items():

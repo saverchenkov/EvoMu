@@ -8539,6 +8539,40 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
         )
         # Negative 3: Docked or missing state fails closed
         self.assertFalse(self.oracle.is_expected_user_error(err, "", ui_state={}))
+        # BF-1539-T3D-R2-04: Non-deploy item & category 22 mobile deployables in Jita (30000142) MUST fail closed
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "beyonce", "method": "LockTarget", "args": "(9001,)", "error": "UserError('CantDeployBlocked', {'typeID': 34})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "solarsystemid": 30000142, "shipid": 2002},
+                    "space": {"in_space": True, "solar_system_id": 30000142, "security_status": 0.9},
+                    "inventory_state": {"item_metadata_by_id": {"9001": {"type_id": 34, "group_id": 18, "category_id": 4}}},
+                },
+                action={"type": "lock_target", "type_id": 34, "item_id": 9001},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "stationSvc", "method": "DeployItem", "args": "(70031,)", "error": "UserError('CantDeployBlocked', {'typeID': 33474})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "solarsystemid": 30000142, "shipid": 2002},
+                    "space": {"in_space": True, "solar_system_id": 30000142, "security_status": 0.9},
+                    "inventory_state": {"item_metadata_by_id": {"70031": {"type_id": 33474, "group_id": 1246, "category_id": 22, "disallow_in_highsec": False}}},
+                },
+            )
+        )
+        # Positive 3: Other trade hubs (e.g. Amarr 30002187) block Upwell structure deployment
+        self._assert_verified(
+            err,
+            ui_state={
+                "session": {"charid": 42, "solarsystemid": 30002187, "shipid": 2002},
+                "space": {"in_space": True, "solar_system_id": 30002187, "security_status": 1.0},
+                "inventory_state": {"item_metadata_by_id": {"70001": {"type_id": 35832, "group_id": 1657, "category_id": 65, "disallow_in_highsec": False}}},
+            },
+            expected_key="CantDeployBlocked",
+        )
 
     def test_corporation_too_young_to_anchor(self):
         err = {"service": "structureDeployment", "method": "Anchor", "args": "(70001,)", "error": "UserError('CorporationTooYoungToAnchor', {'days': 7})"}
@@ -8679,6 +8713,7 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
             {"service": "structureDeployment", "method": "Anchor", "args": "(70010,)", "error": "UserError('TooCloseToStructureOrStation', {})"},
             ui_state={
                 "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                "inventory_state": {"item_metadata_by_id": {"70010": {"type_id": 35841, "group_id": 2017, "category_id": 65}}},
                 "space": {
                     "in_space": True,
                     "deployment_entity": {"is_deploying": True, "type_id": 35841, "anchor_min_distances": {"gate_surface_m": 25000000.0}},
@@ -9010,9 +9045,11 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
             "space": {"in_space": True},
             "structures_state": {"structures_by_id": {"1001000001012": {"structure_id": 1001000001012, "type_id": 35832, "group_id": 1657, "state": "DeployVulnerable", "state_id": 116, "quantum_core_installed": True}}},
         }
-        # BF-1539-T3D-03: DeployVulnerable (116) IS operational for TakeControl and dockable for Dock, while CargoDropoff/DropOffItems rejects it
-        self.assertFalse(
-            self.oracle.is_expected_user_error({"service": "structureControl", "method": "TakeControl", "args": "(1001000001012,)", "error": "UserError('StructureNotOperational', {})"}, "", ui_state=deploy_vuln_space)
+        # BF-1539-T3D-03 / structure_control_ops.rs: DeployVulnerable (116) rejects TakeControl & CargoDropoff/DropOffItems, while remaining dockable for Dock
+        self._assert_verified(
+            {"service": "structureControl", "method": "TakeControl", "args": "(1001000001012,)", "error": "UserError('StructureNotOperational', {})"},
+            deploy_vuln_space,
+            expected_key="StructureNotOperational",
         )
         self.assertFalse(
             self.oracle.is_expected_user_error({"service": "structureDocking", "method": "Dock", "args": "(1001000001012,)", "error": "UserError('NotDockable', {})"}, "", ui_state=deploy_vuln_space)
@@ -9021,6 +9058,87 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
             {"service": "structureCargoDelivery", "method": "DropOffItems", "args": "([777001], 2002, 1001000001012)", "error": "UserError('StructureNotOperational', {})"},
             deploy_vuln_space,
             expected_key="StructureNotOperational",
+        )
+        # BF-1539-T3D-R2-05: Live wire power_state == 'NotOperational' (PascalCase -> 'notoperational') exempts StructureNotOperational
+        self._assert_verified(
+            {"service": "structureControl", "method": "TakeControl", "args": "(1001000001020,)", "error": "UserError('StructureNotOperational', {})"},
+            {
+                "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                "space": {"in_space": True},
+                "structures_state": {"structures_by_id": {"1001000001020": {"structure_id": 1001000001020, "type_id": 35832, "group_id": 1657, "state": "ShieldVulnerable", "state_id": 110, "power_state": "NotOperational", "quantum_core_installed": True}}},
+            },
+            expected_key="StructureNotOperational",
+        )
+        # BF-1539-T3D-R2-01: Numeric-only state_id: 0 (omitting "state") MUST preserve 0 (Destroyed) across Keepstar, Dockable, Operational/CargoDropoff, and ServiceAccessDenied
+        destroyed_num_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30004759},
+            "structures_state": {
+                "solar_system_id": 30004759,
+                "dockable_structures_loaded": True,
+                "dockable_structure_ids": [],
+                "structures_by_id": {"1001000001030": {"structure_id": 1001000001030, "type_id": 35834, "group_id": 1657, "rig_size": 4, "solar_system_id": 30004759, "state_id": 0, "docking_allowed": False}},
+            },
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDeployment", "method": "Anchor", "error": "UserError('KeepstarPerSystemLimit', {})"},
+                "",
+                ui_state=destroyed_num_state,
+                action={"type": "anchor_structure", "type_id": 35834},
+            )
+        )
+        self._assert_verified(
+            {"service": "structureDocking", "method": "Dock", "args": "(1001000001030,)", "error": "UserError('NotDockable', {})"},
+            destroyed_num_state,
+            expected_key="StructureNotDockable",
+        )
+        self._assert_verified(
+            {"service": "structureCargo", "method": "CargoDropoff", "args": "(1001000001030, [777001])", "error": "UserError('StructureNotOperational', {})"},
+            destroyed_num_state,
+            expected_key="StructureNotOperational",
+        )
+        det_svc_destroyed = self._assert_verified(
+            {"service": "structureDocking", "method": "Dock", "args": "(1001000001030,)", "error": "UserError('StructureServiceAccessDenied', {})"},
+            destroyed_num_state,
+            expected_key="StructureServiceAccessDenied",
+        )
+        self.assertEqual(det_svc_destroyed.get("precondition"), "structure_destroyed")
+        # BF-1539-T3D-R2-02: Stale deployment_entity NEVER overrides explicit Anchor(typeID), action.type_id, or unindexed item_id >= 1_000_000
+        stale_keepstar_ent = {"is_deploying": True, "type_id": 35834, "anchor_min_distances": {"station_center_m": 100000.0}}
+        keepstar_present_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30004759, "deployment_min_distances": {"station_center_m": 2000000.0}, "deployment_entity": stale_keepstar_ent},
+            "structures_state": {"solar_system_id": 30004759, "structures_by_id": {"1001000001031": {"structure_id": 1001000001031, "type_id": 35834, "group_id": 1657, "rig_size": 4, "solar_system_id": 30004759, "state": "ShieldVulnerable"}}},
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDeployment", "method": "Anchor", "args": "(35832,)", "error": "UserError('KeepstarPerSystemLimit', {})"},
+                "",
+                ui_state=keepstar_present_state,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDeployment", "method": "Anchor", "args": "(1000000999,)", "error": "UserError('KeepstarPerSystemLimit', {})"},
+                "",
+                ui_state=keepstar_present_state,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDeployment", "method": "Anchor", "args": "(1000000999,)", "error": "UserError('TooCloseToStructureOrStation', {})"},
+                "",
+                ui_state=keepstar_present_state,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDeployment", "method": "Anchor", "error": "UserError('KeepstarPerSystemLimit', {})"},
+                "",
+                ui_state=keepstar_present_state,
+                action={"type": "anchor_structure", "type_id": 35832},
+            )
         )
         hull_reinf_space = {
             "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
