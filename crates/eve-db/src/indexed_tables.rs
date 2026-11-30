@@ -1,14 +1,14 @@
 //! Persistent Copy-on-Write secondary-indexed tables for [`WorldStateSnapshot`] (`#1543`).
 //!
 //! Provides [`IndexedItemTable`] and [`IndexedCharacterTable`], drop-in replacements for
-//! `CowMap<i64, InventoryItemRecord>` and `CowMap<i64, CharacterRecord>` that automatically
-//! maintain persistent `imbl::OrdSet` secondary indexes across point writes, `Drop`-guarded
-//! [`ItemMut`] / [`CharacterMut`] mutations, [`Entry`] operations, `retain`, lazy invalidation on
-//! `iter_mut`/`values_mut`, `O(1)` snapshot `Clone`, rollback, and `Deserialize`.
+//! `CowMap<i64, InventoryItemRecord>` and `CowMap<i64, CharacterRecord>` that return plain
+//! `&mut Record` from `get_mut` and `entry` chains while automatically maintaining persistent
+//! `imbl::OrdSet` secondary indexes via a single-slot `pending: Option<(i64, Key)>` settled on
+//! every `&mut self` operation, `Clone`, or snapshot publish, and overlaid in `O(1)` on `&self`
+//! queries (`D1`–`D10`).
 
 use crate::cow::{
-    CowDiffIter, CowMap, CowMapEntry, CowMapOccupiedEntry, CowMapVacantEntry, IntoIter, Iter,
-    IterMut, Keys, RangeIter, Values, ValuesMut,
+    CowDiffIter, CowMap, IntoIter, Iter, IterMut, Keys, RangeIter, Values, ValuesMut,
 };
 use crate::types::{CharacterRecord, InventoryFlag, InventoryItemRecord};
 use imbl::OrdSet;
@@ -16,7 +16,7 @@ use serde::de::{Deserialize, Deserializer};
 use serde::ser::{Serialize, Serializer};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::ops::{Deref, DerefMut, Index, RangeBounds};
+use std::ops::{Index, RangeBounds};
 use std::sync::{Arc, OnceLock};
 
 trait SecondaryIndexState<V>: Default + Clone {
@@ -36,14 +36,55 @@ fn build_indexes_from_rows<V, I: SecondaryIndexState<V>>(rows: &CowMap<i64, V>) 
     indexes
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Ascending-ID overlay iterator combining a materialized raw `OrdSet` range with at most one
+/// unsettled `pending` row (`D4`).
+struct OverlaidIdIter<I> {
+    raw: I,
+    skip_id: Option<i64>,
+    inject_id: Option<i64>,
+    buffered: Option<i64>,
+}
+
+impl<I: Iterator<Item = i64>> Iterator for OverlaidIdIter<I> {
+    type Item = i64;
+
+    #[inline]
+    fn next(&mut self) -> Option<i64> {
+        let next_raw = loop {
+            if let Some(b) = self.buffered.take() {
+                break Some(b);
+            }
+            match self.raw.next() {
+                Some(id) if Some(id) == self.skip_id => continue,
+                other => break other,
+            }
+        };
+        match (next_raw, self.inject_id) {
+            (Some(r), Some(inj)) if inj <= r => {
+                self.inject_id = None;
+                if inj < r {
+                    self.buffered = Some(r);
+                }
+                Some(inj)
+            }
+            (Some(r), _) => Some(r),
+            (None, Some(inj)) => {
+                self.inject_id = None;
+                Some(inj)
+            }
+            (None, None) => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct ItemIndexKey {
     location_id: i64,
     owner_id: i64,
-    flag_u16: u16,
+    flag: u16,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 struct ItemIndexes {
     by_location: OrdSet<(i64, i64)>,
     by_location_flag: OrdSet<(i64, u16, i64)>,
@@ -58,7 +99,7 @@ impl SecondaryIndexState<InventoryItemRecord> for ItemIndexes {
         ItemIndexKey {
             location_id: rec.location_id,
             owner_id: rec.owner_id,
-            flag_u16: rec.flag as u16,
+            flag: rec.flag as u16,
         }
     }
 
@@ -66,7 +107,7 @@ impl SecondaryIndexState<InventoryItemRecord> for ItemIndexes {
     fn insert_row(&mut self, id: i64, key: Self::Key) {
         self.by_location.insert((key.location_id, id));
         self.by_location_flag
-            .insert((key.location_id, key.flag_u16, id));
+            .insert((key.location_id, key.flag, id));
         self.by_owner.insert((key.owner_id, id));
     }
 
@@ -74,7 +115,7 @@ impl SecondaryIndexState<InventoryItemRecord> for ItemIndexes {
     fn remove_row(&mut self, id: i64, key: Self::Key) {
         self.by_location.remove(&(key.location_id, id));
         self.by_location_flag
-            .remove(&(key.location_id, key.flag_u16, id));
+            .remove(&(key.location_id, key.flag, id));
         self.by_owner.remove(&(key.owner_id, id));
     }
 
@@ -84,11 +125,11 @@ impl SecondaryIndexState<InventoryItemRecord> for ItemIndexes {
             self.by_location.remove(&(old.location_id, id));
             self.by_location.insert((new.location_id, id));
         }
-        if old.location_id != new.location_id || old.flag_u16 != new.flag_u16 {
+        if old.location_id != new.location_id || old.flag != new.flag {
             self.by_location_flag
-                .remove(&(old.location_id, old.flag_u16, id));
+                .remove(&(old.location_id, old.flag, id));
             self.by_location_flag
-                .insert((new.location_id, new.flag_u16, id));
+                .insert((new.location_id, new.flag, id));
         }
         if old.owner_id != new.owner_id {
             self.by_owner.remove(&(old.owner_id, id));
@@ -97,13 +138,13 @@ impl SecondaryIndexState<InventoryItemRecord> for ItemIndexes {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct CharacterIndexKey {
     active_ship_id: i64,
     corporation_id: i64,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 struct CharacterIndexes {
     by_active_ship: OrdSet<(i64, i64)>,
     by_corporation: OrdSet<(i64, i64)>,
@@ -158,17 +199,14 @@ macro_rules! define_indexed_table {
         table = $table:ident,
         record = $record:ty,
         indexes = $indexes:ident,
-        mut_guard = $mut_guard:ident,
         entry = $entry:ident,
-        occupied = $occupied:ident,
-        vacant = $vacant:ident,
         table_doc = $table_doc:expr,
-        guard_doc = $guard_doc:expr,
     ) => {
         #[doc = $table_doc]
         pub struct $table {
             rows: CowMap<i64, $record>,
             indexes: OnceLock<$indexes>,
+            pending: Option<(i64, <$indexes as SecondaryIndexState<$record>>::Key)>,
         }
 
         impl $table {
@@ -178,6 +216,7 @@ macro_rules! define_indexed_table {
                 Self {
                     rows: CowMap::new(),
                     indexes: OnceLock::from($indexes::default()),
+                    pending: None,
                 }
             }
 
@@ -193,6 +232,72 @@ macro_rules! define_indexed_table {
                     .get_or_init(|| build_indexes_from_rows::<$record, $indexes>(&self.rows))
             }
 
+            /// Re-indexes the single pending row (if its indexed keys changed) and clears `pending`.
+            #[inline]
+            fn settle(&mut self) {
+                if let Some((id, old_key)) = self.pending.take() {
+                    if let Some(indexes) = self.indexes.get_mut() {
+                        match self.rows.get(&id) {
+                            Some(row) => {
+                                let new_key =
+                                    <$indexes as SecondaryIndexState<$record>>::extract_key(row);
+                                if new_key != old_key {
+                                    indexes.update_row(id, old_key, new_key);
+                                }
+                            }
+                            None => indexes.remove_row(id, old_key),
+                        }
+                    }
+                }
+            }
+
+            /// Settles any pending row and ensures secondary indexes are materialized prior to
+            /// publishing or cloning a repository working snapshot (`D7`).
+            #[inline]
+            pub(crate) fn settle_and_ensure_index(&mut self) {
+                self.settle();
+                let _ = self.ensure_indexes();
+            }
+
+            #[cfg(any(test, debug_assertions))]
+            #[inline]
+            pub(crate) fn is_settled_with_index(&self) -> bool {
+                self.pending.is_none() && self.indexes.get().is_some()
+            }
+
+            /// Single overlay entry point for every `&self` secondary index query (`D4`).
+            #[inline]
+            fn overlay_ids<'a, I, K>(
+                &'a self,
+                raw_iter: impl FnOnce(&'a $indexes) -> I,
+                key_matches: K,
+            ) -> OverlaidIdIter<I>
+            where
+                I: Iterator<Item = i64> + 'a,
+                K: Fn(<$indexes as SecondaryIndexState<$record>>::Key) -> bool,
+            {
+                let indexes = self.ensure_indexes();
+                let (skip_id, inject_id) = if let Some((pid, old_key)) = self.pending {
+                    let old_matches = key_matches(old_key);
+                    let cur_matches = self.rows.get(&pid).is_some_and(|row| {
+                        key_matches(<$indexes as SecondaryIndexState<$record>>::extract_key(row))
+                    });
+                    match (old_matches, cur_matches) {
+                        (false, true) => (None, Some(pid)),
+                        (true, false) => (Some(pid), None),
+                        _ => (None, None),
+                    }
+                } else {
+                    (None, None)
+                };
+                OverlaidIdIter {
+                    raw: raw_iter(indexes),
+                    skip_id,
+                    inject_id,
+                    buffered: None,
+                }
+            }
+
             /// Returns the number of rows in the table.
             #[inline]
             pub fn len(&self) -> usize {
@@ -205,9 +310,11 @@ macro_rules! define_indexed_table {
                 self.rows.is_empty()
             }
 
-            /// Removes all rows and resets secondary indexes in `O(1)`.
+            /// Removes all rows, clears any pending slot, and resets secondary indexes in `O(1)`.
             #[inline]
             pub fn clear(&mut self) {
+                self.settle();
+                self.pending = None;
                 self.rows.clear();
                 self.indexes = OnceLock::from($indexes::default());
             }
@@ -287,9 +394,10 @@ macro_rules! define_indexed_table {
                 self.rows.diff(&other.rows)
             }
 
-            /// Inserts a row, updating secondary indexes incrementally when materialized.
+            /// Inserts a row, settling any pending row first and updating secondary indexes incrementally.
             #[inline]
             pub fn insert(&mut self, key: i64, value: $record) -> Option<$record> {
+                self.settle();
                 let new_key = <$indexes as SecondaryIndexState<$record>>::extract_key(&value);
                 let prev = self.rows.insert(key, value);
                 if let Some(indexes) = self.indexes.get_mut() {
@@ -305,9 +413,10 @@ macro_rules! define_indexed_table {
                 prev
             }
 
-            /// Inserts a pre-wrapped `Arc` row, updating secondary indexes incrementally when materialized.
+            /// Inserts a pre-wrapped `Arc` row, settling any pending row first and updating indexes incrementally.
             #[inline]
             pub fn insert_arc(&mut self, key: i64, value: Arc<$record>) -> Option<Arc<$record>> {
+                self.settle();
                 let new_key = <$indexes as SecondaryIndexState<$record>>::extract_key(&value);
                 let prev = self.rows.insert_arc(key, value);
                 if let Some(indexes) = self.indexes.get_mut() {
@@ -323,9 +432,10 @@ macro_rules! define_indexed_table {
                 prev
             }
 
-            /// Removes a row, updating secondary indexes incrementally when materialized.
+            /// Removes a row, settling any pending row first and updating secondary indexes incrementally.
             #[inline]
             pub fn remove(&mut self, key: &i64) -> Option<$record> {
+                self.settle();
                 let prev = self.rows.remove(key);
                 if let (Some(indexes), Some(old)) = (self.indexes.get_mut(), &prev) {
                     indexes.remove_row(
@@ -336,9 +446,10 @@ macro_rules! define_indexed_table {
                 prev
             }
 
-            /// Removes a row and returns `(key, value)`, updating secondary indexes when materialized.
+            /// Removes a row and returns `(key, value)`, settling any pending row first.
             #[inline]
             pub fn remove_entry(&mut self, key: &i64) -> Option<(i64, $record)> {
+                self.settle();
                 let prev = self.rows.remove_entry(key);
                 if let (Some(indexes), Some((k, old))) = (self.indexes.get_mut(), &prev) {
                     indexes.remove_row(
@@ -349,62 +460,46 @@ macro_rules! define_indexed_table {
                 prev
             }
 
-            /// Returns a `Drop`-guarded mutable reference that keeps secondary indexes consistent on drop.
+            /// Returns a mutable reference to the row for `key`, capturing its pre-mutation secondary
+            /// keys in `pending` before hand-out (`D1`, `D2`).
             #[inline]
-            pub fn get_mut(&mut self, key: &i64) -> Option<$mut_guard<'_>> {
-                let _ = self.ensure_indexes();
-                let indexes = self
-                    .indexes
-                    .get_mut()
-                    .expect("indexed table indexes initialized");
+            pub fn get_mut(&mut self, key: &i64) -> Option<&mut $record> {
+                self.settle();
                 let row = self.rows.get_mut(key)?;
-                let old = <$indexes as SecondaryIndexState<$record>>::extract_key(row);
-                Some($mut_guard {
-                    id: *key,
-                    old,
-                    row,
-                    indexes,
-                })
+                if self.indexes.get().is_some() {
+                    let old = <$indexes as SecondaryIndexState<$record>>::extract_key(row);
+                    self.pending = Some((*key, old));
+                }
+                Some(row)
             }
 
-            /// Gets the given key's entry view for in-place indexed manipulation.
+            /// Gets the given key's consuming entry chain handle (`D5`).
             #[inline]
             pub fn entry(&mut self, key: i64) -> $entry<'_> {
-                let _ = self.ensure_indexes();
-                let indexes = self
-                    .indexes
-                    .get_mut()
-                    .expect("indexed table indexes initialized");
-                match self.rows.entry(key) {
-                    CowMapEntry::Occupied(inner) => $entry::Occupied($occupied {
-                        key,
-                        inner,
-                        indexes,
-                    }),
-                    CowMapEntry::Vacant(inner) => $entry::Vacant($vacant {
-                        key,
-                        inner,
-                        indexes,
-                    }),
-                }
+                self.settle();
+                $entry { key, table: self }
             }
 
             /// Invalidates cached secondary indexes and returns a mutable iterator over `(&i64, &mut Record)`.
             ///
-            /// Secondary indexes are lazily rebuilt on the next indexed query, `get_mut`, `entry`,
-            /// or `Clone`. Increments `cow_full_touch_total` (`#[track_caller]`).
+            /// Secondary indexes are lazily rebuilt on the next indexed query or `Clone`. Increments
+            /// `cow_full_touch_total` (`#[track_caller]`).
             #[track_caller]
             pub fn iter_mut(&mut self) -> IterMut<'_, i64, $record> {
+                self.settle();
+                self.pending = None;
                 self.indexes.take();
                 self.rows.iter_mut()
             }
 
             /// Invalidates cached secondary indexes and returns a mutable iterator over `&mut Record`.
             ///
-            /// Secondary indexes are lazily rebuilt on the next indexed query, `get_mut`, `entry`,
-            /// or `Clone`. Increments `cow_full_touch_total` (`#[track_caller]`).
+            /// Secondary indexes are lazily rebuilt on the next indexed query or `Clone`. Increments
+            /// `cow_full_touch_total` (`#[track_caller]`).
             #[track_caller]
             pub fn values_mut(&mut self) -> ValuesMut<'_, i64, $record> {
+                self.settle();
+                self.pending = None;
                 self.indexes.take();
                 self.rows.values_mut()
             }
@@ -415,9 +510,11 @@ macro_rules! define_indexed_table {
             where
                 F: FnMut(&i64, &mut $record) -> bool,
             {
+                self.settle();
                 // Take indexes out before iterating so any panic inside `f` leaves `self.indexes`
-                // empty for clean lazy rebuild instead of partially updated.
+                // and `self.pending` empty for clean lazy rebuild instead of partial corruption.
                 let mut indexes = self.indexes.take();
+                self.pending = None;
                 self.rows.retain(|k, row| {
                     let old = indexes
                         .as_ref()
@@ -441,6 +538,8 @@ macro_rules! define_indexed_table {
 
             /// Forces an immediate full rebuild of all secondary indexes from `self.rows`.
             pub fn rebuild_indexes(&mut self) {
+                self.settle();
+                self.pending = None;
                 self.indexes =
                     OnceLock::from(build_indexes_from_rows::<$record, $indexes>(&self.rows));
             }
@@ -453,6 +552,7 @@ macro_rules! define_indexed_table {
                 Self {
                     rows: self.rows.clone(),
                     indexes: OnceLock::from(indexes),
+                    pending: self.pending,
                 }
             }
         }
@@ -495,22 +595,26 @@ macro_rules! define_indexed_table {
                 for (k, v) in iter {
                     let new_key = <$indexes as SecondaryIndexState<$record>>::extract_key(&v);
                     if let Some(old) = rows.insert(k, v) {
-                        indexes.remove_row(
+                        indexes.update_row(
                             k,
                             <$indexes as SecondaryIndexState<$record>>::extract_key(&old),
+                            new_key,
                         );
+                    } else {
+                        indexes.insert_row(k, new_key);
                     }
-                    indexes.insert_row(k, new_key);
                 }
                 Self {
                     rows,
                     indexes: OnceLock::from(indexes),
+                    pending: None,
                 }
             }
         }
 
         impl Extend<(i64, $record)> for $table {
             fn extend<T: IntoIterator<Item = (i64, $record)>>(&mut self, iter: T) {
+                self.settle();
                 for (k, v) in iter {
                     self.insert(k, v);
                 }
@@ -541,8 +645,8 @@ macro_rules! define_indexed_table {
             type Item = (&'a i64, &'a mut $record);
             type IntoIter = IterMut<'a, i64, $record>;
 
-            #[track_caller]
             #[inline]
+            #[track_caller]
             fn into_iter(self) -> Self::IntoIter {
                 self.iter_mut()
             }
@@ -566,6 +670,7 @@ macro_rules! define_indexed_table {
                 Self {
                     rows,
                     indexes: OnceLock::from(indexes),
+                    pending: None,
                 }
             }
         }
@@ -588,116 +693,68 @@ macro_rules! define_indexed_table {
             }
         }
 
-        #[doc = $guard_doc]
-        pub struct $mut_guard<'a> {
-            id: i64,
-            old: <$indexes as SecondaryIndexState<$record>>::Key,
-            row: &'a mut $record,
-            indexes: &'a mut $indexes,
-        }
-
-        impl Deref for $mut_guard<'_> {
-            type Target = $record;
-
-            #[inline]
-            fn deref(&self) -> &Self::Target {
-                self.row
-            }
-        }
-
-        impl DerefMut for $mut_guard<'_> {
-            #[inline]
-            fn deref_mut(&mut self) -> &mut Self::Target {
-                self.row
-            }
-        }
-
-        impl Drop for $mut_guard<'_> {
-            #[inline]
-            fn drop(&mut self) {
-                let cur = <$indexes as SecondaryIndexState<$record>>::extract_key(self.row);
-                if cur != self.old {
-                    self.indexes.update_row(self.id, self.old, cur);
-                }
-            }
-        }
-
-        impl fmt::Debug for $mut_guard<'_> {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                fmt::Debug::fmt(&*self.row, f)
-            }
-        }
-
-        #[doc = concat!("A view into a single entry in [`", stringify!($table), "`], which may either be occupied or vacant.")]
-        pub enum $entry<'a> {
-            Occupied($occupied<'a>),
-            Vacant($vacant<'a>),
-        }
-
-        #[doc = concat!("Occupied entry in [`", stringify!($table), "`].")]
-        pub struct $occupied<'a> {
+        #[doc = concat!("Consuming chain entry view into [`", stringify!($table), "`] (`#1543`).")]
+        pub struct $entry<'a> {
             key: i64,
-            inner: CowMapOccupiedEntry<'a, i64, $record>,
-            indexes: &'a mut $indexes,
-        }
-
-        #[doc = concat!("Vacant entry in [`", stringify!($table), "`].")]
-        pub struct $vacant<'a> {
-            key: i64,
-            inner: CowMapVacantEntry<'a, i64, $record>,
-            indexes: &'a mut $indexes,
+            table: &'a mut $table,
         }
 
         impl<'a> $entry<'a> {
-            /// Ensures a row is in the entry by inserting `default` if vacant, returning a
-            /// drop-guarded mutable handle.
+            /// Ensures a row is in the entry by inserting `default` if vacant, returning `&mut Record`.
             #[inline]
-            pub fn or_insert(self, default: $record) -> $mut_guard<'a> {
-                match self {
-                    Self::Occupied(occ) => occ.into_mut(),
-                    Self::Vacant(vac) => vac.insert(default),
-                }
+            pub fn or_insert(self, default: $record) -> &'a mut $record {
+                self.or_insert_with(move || default)
             }
 
-            /// Ensures a row is in the entry by inserting `default()` if vacant, returning a
-            /// drop-guarded mutable handle.
+            /// Ensures a row is in the entry by inserting `default()` if vacant, returning `&mut Record`.
             #[inline]
-            pub fn or_insert_with<F: FnOnce() -> $record>(self, default: F) -> $mut_guard<'a> {
-                match self {
-                    Self::Occupied(occ) => occ.into_mut(),
-                    Self::Vacant(vac) => vac.insert(default()),
+            pub fn or_insert_with<F: FnOnce() -> $record>(self, default: F) -> &'a mut $record {
+                self.table.settle();
+                if !self.table.rows.contains_key(&self.key) {
+                    let val = default();
+                    let inserted_key =
+                        <$indexes as SecondaryIndexState<$record>>::extract_key(&val);
+                    if let Some(indexes) = self.table.indexes.get_mut() {
+                        indexes.insert_row(self.key, inserted_key);
+                    }
+                    self.table.rows.insert(self.key, val);
+                    if self.table.indexes.get().is_some() {
+                        self.table.pending = Some((self.key, inserted_key));
+                    }
+                    return self
+                        .table
+                        .rows
+                        .get_mut(&self.key)
+                        .expect("newly inserted entry key must exist");
                 }
+                self.table
+                    .get_mut(&self.key)
+                    .expect("contains_key verified entry key exists")
             }
 
-            /// Ensures a row is in the entry by inserting `default(key)` if vacant, returning a
-            /// drop-guarded mutable handle.
+            /// Ensures a row is in the entry by inserting `default(&key)` if vacant, returning `&mut Record`.
             #[inline]
             pub fn or_insert_with_key<F: FnOnce(&i64) -> $record>(
                 self,
                 default: F,
-            ) -> $mut_guard<'a> {
-                match self {
-                    Self::Occupied(occ) => occ.into_mut(),
-                    Self::Vacant(vac) => {
-                        let val = default(vac.key());
-                        vac.insert(val)
-                    }
-                }
+            ) -> &'a mut $record {
+                let key = self.key;
+                self.or_insert_with(move || default(&key))
             }
 
-            /// Ensures a row is in the entry by inserting `Default::default()` if vacant.
+            /// Ensures a row is in the entry by inserting `Default::default()` if vacant, returning `&mut Record`.
             #[inline]
-            pub fn or_default(self) -> $mut_guard<'a> {
+            pub fn or_default(self) -> &'a mut $record {
                 self.or_insert_with(<$record>::default)
             }
 
-            /// Provides in-place mutable access to an occupied entry, keeping secondary indexes
-            /// consistent immediately when `f` completes (or unwinds).
+            /// Provides in-place mutable access to an occupied entry before chaining, capturing and
+            /// settling index keys across `f` (panic-safe if `f` unwinds).
             #[inline]
-            pub fn and_modify<F: FnOnce(&mut $record)>(mut self, f: F) -> Self {
-                if let Self::Occupied(ref mut occ) = self {
-                    let mut guard = occ.get_mut();
-                    f(&mut *guard);
+            pub fn and_modify<F: FnOnce(&mut $record)>(self, f: F) -> Self {
+                if let Some(row) = self.table.get_mut(&self.key) {
+                    f(row);
+                    self.table.settle();
                 }
                 self
             }
@@ -705,108 +762,7 @@ macro_rules! define_indexed_table {
             /// Returns a reference to this entry's key.
             #[inline]
             pub fn key(&self) -> &i64 {
-                match self {
-                    Self::Occupied(occ) => occ.key(),
-                    Self::Vacant(vac) => vac.key(),
-                }
-            }
-        }
-
-        impl<'a> $occupied<'a> {
-            #[inline]
-            pub fn key(&self) -> &i64 {
-                self.inner.key()
-            }
-
-            #[inline]
-            pub fn get(&self) -> &$record {
-                self.inner.get()
-            }
-
-            #[inline]
-            pub fn get_arc(&self) -> &Arc<$record> {
-                self.inner.get_arc()
-            }
-
-            #[inline]
-            pub fn get_mut(&mut self) -> $mut_guard<'_> {
-                let old = <$indexes as SecondaryIndexState<$record>>::extract_key(self.inner.get());
-                let row = self.inner.get_mut();
-                $mut_guard {
-                    id: self.key,
-                    old,
-                    row,
-                    indexes: self.indexes,
-                }
-            }
-
-            #[inline]
-            pub fn into_mut(self) -> $mut_guard<'a> {
-                let old = <$indexes as SecondaryIndexState<$record>>::extract_key(self.inner.get());
-                let row = self.inner.into_mut();
-                $mut_guard {
-                    id: self.key,
-                    old,
-                    row,
-                    indexes: self.indexes,
-                }
-            }
-
-            #[inline]
-            pub fn insert(&mut self, value: $record) -> $record {
-                let new_key = <$indexes as SecondaryIndexState<$record>>::extract_key(&value);
-                let old_rec = self.inner.insert(value);
-                self.indexes.update_row(
-                    self.key,
-                    <$indexes as SecondaryIndexState<$record>>::extract_key(&old_rec),
-                    new_key,
-                );
-                old_rec
-            }
-
-            #[inline]
-            pub fn remove(self) -> $record {
-                let old_rec = self.inner.remove();
-                self.indexes.remove_row(
-                    self.key,
-                    <$indexes as SecondaryIndexState<$record>>::extract_key(&old_rec),
-                );
-                old_rec
-            }
-
-            #[inline]
-            pub fn remove_entry(self) -> (i64, $record) {
-                let (k, old_rec) = self.inner.remove_entry();
-                self.indexes.remove_row(
-                    k,
-                    <$indexes as SecondaryIndexState<$record>>::extract_key(&old_rec),
-                );
-                (k, old_rec)
-            }
-        }
-
-        impl<'a> $vacant<'a> {
-            #[inline]
-            pub fn key(&self) -> &i64 {
-                self.inner.key()
-            }
-
-            #[inline]
-            pub fn into_key(self) -> i64 {
-                self.inner.into_key()
-            }
-
-            #[inline]
-            pub fn insert(self, value: $record) -> $mut_guard<'a> {
-                let new_key = <$indexes as SecondaryIndexState<$record>>::extract_key(&value);
-                self.indexes.insert_row(self.key, new_key);
-                let row = self.inner.insert(value);
-                $mut_guard {
-                    id: self.key,
-                    old: new_key,
-                    row,
-                    indexes: self.indexes,
-                }
+                &self.key
             }
         }
     };
@@ -816,34 +772,31 @@ define_indexed_table!(
     table = IndexedItemTable,
     record = InventoryItemRecord,
     indexes = ItemIndexes,
-    mut_guard = ItemMut,
     entry = ItemTableEntry,
-    occupied = ItemOccupiedEntry,
-    vacant = ItemVacantEntry,
     table_doc = "Copy-on-Write inventory item table with persistent `O(log N)` secondary indexes (`by_location`, `by_location_flag`, `by_owner`).",
-    guard_doc = "Drop-guarded mutable handle to an [`InventoryItemRecord`] that updates [`IndexedItemTable`] secondary indexes on drop.",
 );
 
 define_indexed_table!(
     table = IndexedCharacterTable,
     record = CharacterRecord,
     indexes = CharacterIndexes,
-    mut_guard = CharacterMut,
     entry = CharacterTableEntry,
-    occupied = CharacterOccupiedEntry,
-    vacant = CharacterVacantEntry,
     table_doc = "Copy-on-Write character table with persistent `O(log N)` secondary indexes (`by_active_ship`, `by_corporation`).",
-    guard_doc = "Drop-guarded mutable handle to a [`CharacterRecord`] that updates [`IndexedCharacterTable`] secondary indexes on drop.",
 );
 
 impl IndexedItemTable {
-    /// Returns an `O(log N + k)` iterator of map keys whose `location_id == location_id`.
+    /// Returns an `O(log N + k)` iterator of map keys whose `location_id == location_id`
+    /// in ascending key order.
     #[inline]
     pub fn ids_in_location(&self, location_id: i64) -> impl Iterator<Item = i64> + '_ {
-        self.ensure_indexes()
-            .by_location
-            .range((location_id, i64::MIN)..=(location_id, i64::MAX))
-            .map(|&(_, id)| id)
+        self.overlay_ids(
+            move |idx| {
+                idx.by_location
+                    .range((location_id, i64::MIN)..=(location_id, i64::MAX))
+                    .map(|&(_, id)| id)
+            },
+            move |k| k.location_id == location_id,
+        )
     }
 
     /// Returns an `O(log N + k)` iterator of item records whose `location_id == location_id`.
@@ -856,7 +809,8 @@ impl IndexedItemTable {
             .filter_map(|id| self.rows.get(&id))
     }
 
-    /// Returns an `O(log N + k)` iterator of map keys matching `(location_id, flag)`.
+    /// Returns an `O(log N + k)` iterator of map keys matching `(location_id, flag)` in ascending
+    /// key order.
     #[inline]
     pub fn ids_in_location_with_flag(
         &self,
@@ -864,10 +818,14 @@ impl IndexedItemTable {
         flag: InventoryFlag,
     ) -> impl Iterator<Item = i64> + '_ {
         let flag_u16 = flag as u16;
-        self.ensure_indexes()
-            .by_location_flag
-            .range((location_id, flag_u16, i64::MIN)..=(location_id, flag_u16, i64::MAX))
-            .map(|&(_, _, id)| id)
+        self.overlay_ids(
+            move |idx| {
+                idx.by_location_flag
+                    .range((location_id, flag_u16, i64::MIN)..=(location_id, flag_u16, i64::MAX))
+                    .map(|&(_, _, id)| id)
+            },
+            move |k| k.location_id == location_id && k.flag == flag_u16,
+        )
     }
 
     /// Returns an `O(log N + k)` iterator of item records matching `(location_id, flag)`.
@@ -881,13 +839,18 @@ impl IndexedItemTable {
             .filter_map(|id| self.rows.get(&id))
     }
 
-    /// Returns an `O(log N + k)` iterator of map keys whose `owner_id == owner_id`.
+    /// Returns an `O(log N + k)` iterator of map keys whose `owner_id == owner_id` in ascending
+    /// key order.
     #[inline]
     pub fn ids_owned_by(&self, owner_id: i64) -> impl Iterator<Item = i64> + '_ {
-        self.ensure_indexes()
-            .by_owner
-            .range((owner_id, i64::MIN)..=(owner_id, i64::MAX))
-            .map(|&(_, id)| id)
+        self.overlay_ids(
+            move |idx| {
+                idx.by_owner
+                    .range((owner_id, i64::MIN)..=(owner_id, i64::MAX))
+                    .map(|&(_, id)| id)
+            },
+            move |k| k.owner_id == owner_id,
+        )
     }
 
     /// Returns an `O(log N + k)` iterator of item records whose `owner_id == owner_id`.
@@ -898,7 +861,7 @@ impl IndexedItemTable {
     }
 
     /// Collects all descendant map keys contained inside `root_id` (excluding `root_id`) in
-    /// deterministic breadth-first order using `by_location`, with a `visited` cycle guard.
+    /// deterministic breadth-first order using `ids_in_location`, with a `visited` cycle guard.
     pub fn descendant_ids(&self, root_id: i64) -> Vec<i64> {
         let mut result = Vec::new();
         let mut visited = HashSet::new();
@@ -925,43 +888,121 @@ impl IndexedItemTable {
             .collect()
     }
 
-    /// Asserts that `by_location`, `by_location_flag`, and `by_owner` match a fresh rebuild from `rows`.
+    /// Asserts that the raw `OnceLock` secondary index matches a fresh rebuild with any
+    /// unsettled `pending` row placed at its pre-mutation `old` key (`Test #1(b)`).
     #[cfg(any(test, feature = "testkit"))]
-    pub fn assert_indexes_consistent(&self) {
-        let actual = self.ensure_indexes();
-        let expected = build_indexes_from_rows::<InventoryItemRecord, ItemIndexes>(&self.rows);
-        assert_eq!(
-            actual.by_location.len(),
-            self.rows.len(),
-            "IndexedItemTable::by_location len mismatch against rows"
-        );
-        assert_eq!(
-            actual.by_location_flag.len(),
-            self.rows.len(),
-            "IndexedItemTable::by_location_flag len mismatch against rows"
-        );
-        assert_eq!(
-            actual.by_owner.len(),
-            self.rows.len(),
-            "IndexedItemTable::by_owner len mismatch against rows"
-        );
+    pub fn assert_raw_index_matches_pending_old(&self) {
+        let Some(actual) = self.indexes.get() else {
+            assert!(
+                self.pending.is_none(),
+                "IndexedItemTable::pending set while raw index is unmaterialized"
+            );
+            return;
+        };
+        let mut expected = build_indexes_from_rows::<InventoryItemRecord, ItemIndexes>(&self.rows);
+        if let Some((pid, old_key)) = self.pending {
+            match self.rows.get(&pid) {
+                Some(row) => {
+                    let cur_key = ItemIndexes::extract_key(row);
+                    expected.update_row(pid, cur_key, old_key);
+                }
+                None => expected.insert_row(pid, old_key),
+            }
+        }
         assert_eq!(
             &actual.by_location, &expected.by_location,
-            "IndexedItemTable::by_location diverged from rows"
+            "IndexedItemTable raw by_location diverged from pending-old rebuild"
         );
         assert_eq!(
             &actual.by_location_flag, &expected.by_location_flag,
-            "IndexedItemTable::by_location_flag diverged from rows"
+            "IndexedItemTable raw by_location_flag diverged from pending-old rebuild"
         );
         assert_eq!(
             &actual.by_owner, &expected.by_owner,
-            "IndexedItemTable::by_owner diverged from rows"
+            "IndexedItemTable raw by_owner diverged from pending-old rebuild"
         );
+    }
+
+    /// Asserts that every `&self` overlaid query view matches a brute-force rebuild from `rows`,
+    /// including rebuilding a dropped index cleanly (`Test #1(a)`, `D4`).
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn assert_overlaid_matches_rebuild(&self) {
+        let expected = build_indexes_from_rows::<InventoryItemRecord, ItemIndexes>(&self.rows);
+        let mut locs: std::collections::BTreeSet<i64> =
+            expected.by_location.iter().map(|&(loc, _)| loc).collect();
+        let mut loc_flags: std::collections::BTreeSet<(i64, u16)> = expected
+            .by_location_flag
+            .iter()
+            .map(|&(loc, flag, _)| (loc, flag))
+            .collect();
+        let mut owners: std::collections::BTreeSet<i64> =
+            expected.by_owner.iter().map(|&(owner, _)| owner).collect();
+
+        if let Some((_, old)) = self.pending {
+            locs.insert(old.location_id);
+            loc_flags.insert((old.location_id, old.flag));
+            owners.insert(old.owner_id);
+        }
+        if let Some(raw) = self.indexes.get() {
+            for &(loc, _) in &raw.by_location {
+                locs.insert(loc);
+            }
+            for &(loc, flag, _) in &raw.by_location_flag {
+                loc_flags.insert((loc, flag));
+            }
+            for &(owner, _) in &raw.by_owner {
+                owners.insert(owner);
+            }
+        }
+
+        for loc in locs {
+            let got: Vec<i64> = self.ids_in_location(loc).collect();
+            let want: Vec<i64> = expected
+                .by_location
+                .range((loc, i64::MIN)..=(loc, i64::MAX))
+                .map(|&(_, id)| id)
+                .collect();
+            assert_eq!(got, want, "overlaid ids_in_location({loc}) mismatch");
+        }
+        for (loc, flag_u16) in loc_flags {
+            let flag = InventoryFlag::from_u16(flag_u16);
+            let got: Vec<i64> = self.ids_in_location_with_flag(loc, flag).collect();
+            let want: Vec<i64> = expected
+                .by_location_flag
+                .range((loc, flag as u16, i64::MIN)..=(loc, flag as u16, i64::MAX))
+                .map(|&(_, _, id)| id)
+                .collect();
+            assert_eq!(
+                got, want,
+                "overlaid ids_in_location_with_flag({loc}, {flag:?}) mismatch"
+            );
+        }
+        for owner in owners {
+            let got: Vec<i64> = self.ids_owned_by(owner).collect();
+            let want: Vec<i64> = expected
+                .by_owner
+                .range((owner, i64::MIN)..=(owner, i64::MAX))
+                .map(|&(_, id)| id)
+                .collect();
+            assert_eq!(got, want, "overlaid ids_owned_by({owner}) mismatch");
+        }
+    }
+
+    /// Asserts both raw-index (`(b)`) and overlaid-query (`(a)`) invariants.
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn assert_indexes_consistent(&self) {
+        self.assert_raw_index_matches_pending_old();
+        self.assert_overlaid_matches_rebuild();
     }
 
     #[cfg(test)]
     pub(crate) fn is_indexes_materialized(&self) -> bool {
         self.indexes.get().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending(&self) -> bool {
+        self.pending.is_some()
     }
 
     #[cfg(test)]
@@ -979,18 +1020,22 @@ impl IndexedItemTable {
 
 impl IndexedCharacterTable {
     /// Returns an `O(log N + k)` iterator of map keys whose `active_ship_id == active_ship_id`
-    /// (always empty when `active_ship_id <= 0`).
+    /// in ascending key order (always empty when `active_ship_id <= 0`).
     #[inline]
     pub fn ids_by_active_ship(&self, active_ship_id: i64) -> impl Iterator<Item = i64> + '_ {
-        (active_ship_id > 0)
-            .then(|| {
-                self.ensure_indexes()
-                    .by_active_ship
-                    .range((active_ship_id, i64::MIN)..=(active_ship_id, i64::MAX))
-                    .map(|&(_, id)| id)
-            })
-            .into_iter()
-            .flatten()
+        self.overlay_ids(
+            move |idx| {
+                (active_ship_id > 0)
+                    .then(|| {
+                        idx.by_active_ship
+                            .range((active_ship_id, i64::MIN)..=(active_ship_id, i64::MAX))
+                            .map(|&(_, id)| id)
+                    })
+                    .into_iter()
+                    .flatten()
+            },
+            move |k| active_ship_id > 0 && k.active_ship_id == active_ship_id,
+        )
     }
 
     /// Returns an `O(log N + k)` iterator of characters whose `active_ship_id == active_ship_id`.
@@ -1009,13 +1054,18 @@ impl IndexedCharacterTable {
         self.characters_by_active_ship(active_ship_id).next()
     }
 
-    /// Returns an `O(log N + k)` iterator of map keys whose `corporation_id == corporation_id`.
+    /// Returns an `O(log N + k)` iterator of map keys whose `corporation_id == corporation_id`
+    /// in ascending key order.
     #[inline]
     pub fn ids_by_corporation(&self, corporation_id: i64) -> impl Iterator<Item = i64> + '_ {
-        self.ensure_indexes()
-            .by_corporation
-            .range((corporation_id, i64::MIN)..=(corporation_id, i64::MAX))
-            .map(|&(_, id)| id)
+        self.overlay_ids(
+            move |idx| {
+                idx.by_corporation
+                    .range((corporation_id, i64::MIN)..=(corporation_id, i64::MAX))
+                    .map(|&(_, id)| id)
+            },
+            move |k| k.corporation_id == corporation_id,
+        )
     }
 
     /// Returns an `O(log N + k)` iterator of characters whose `corporation_id == corporation_id`.
@@ -1028,29 +1078,111 @@ impl IndexedCharacterTable {
             .filter_map(|id| self.rows.get(&id))
     }
 
-    /// Asserts that `by_active_ship` and `by_corporation` match a fresh rebuild from `rows`.
+    /// Asserts that the raw `OnceLock` secondary index matches a fresh rebuild with any
+    /// unsettled `pending` row placed at its pre-mutation `old` key (`Test #1(b)`).
     #[cfg(any(test, feature = "testkit"))]
-    pub fn assert_indexes_consistent(&self) {
-        let actual = self.ensure_indexes();
-        let expected = build_indexes_from_rows::<CharacterRecord, CharacterIndexes>(&self.rows);
-        assert_eq!(
-            actual.by_corporation.len(),
-            self.rows.len(),
-            "IndexedCharacterTable::by_corporation len mismatch against rows"
-        );
+    pub fn assert_raw_index_matches_pending_old(&self) {
+        let Some(actual) = self.indexes.get() else {
+            assert!(
+                self.pending.is_none(),
+                "IndexedCharacterTable::pending set while raw index is unmaterialized"
+            );
+            return;
+        };
+        let mut expected =
+            build_indexes_from_rows::<CharacterRecord, CharacterIndexes>(&self.rows);
+        if let Some((pid, old_key)) = self.pending {
+            match self.rows.get(&pid) {
+                Some(row) => {
+                    let cur_key = CharacterIndexes::extract_key(row);
+                    expected.update_row(pid, cur_key, old_key);
+                }
+                None => expected.insert_row(pid, old_key),
+            }
+        }
         assert_eq!(
             &actual.by_active_ship, &expected.by_active_ship,
-            "IndexedCharacterTable::by_active_ship diverged from rows"
+            "IndexedCharacterTable raw by_active_ship diverged from pending-old rebuild"
         );
         assert_eq!(
             &actual.by_corporation, &expected.by_corporation,
-            "IndexedCharacterTable::by_corporation diverged from rows"
+            "IndexedCharacterTable raw by_corporation diverged from pending-old rebuild"
         );
+    }
+
+    /// Asserts that every `&self` overlaid query view matches a brute-force rebuild from `rows`,
+    /// including rebuilding a dropped index cleanly (`Test #1(a)`, `D4`).
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn assert_overlaid_matches_rebuild(&self) {
+        let expected = build_indexes_from_rows::<CharacterRecord, CharacterIndexes>(&self.rows);
+        let mut ships: std::collections::BTreeSet<i64> = expected
+            .by_active_ship
+            .iter()
+            .map(|&(ship, _)| ship)
+            .collect();
+        ships.insert(0);
+        ships.insert(-1);
+        let mut corps: std::collections::BTreeSet<i64> = expected
+            .by_corporation
+            .iter()
+            .map(|&(corp, _)| corp)
+            .collect();
+
+        if let Some((_, old)) = self.pending {
+            ships.insert(old.active_ship_id);
+            corps.insert(old.corporation_id);
+        }
+        if let Some(raw) = self.indexes.get() {
+            for &(ship, _) in &raw.by_active_ship {
+                ships.insert(ship);
+            }
+            for &(corp, _) in &raw.by_corporation {
+                corps.insert(corp);
+            }
+        }
+        for ch in self.rows.values() {
+            ships.insert(ch.active_ship_id);
+        }
+
+        for ship in ships {
+            let got: Vec<i64> = self.ids_by_active_ship(ship).collect();
+            let want: Vec<i64> = if ship > 0 {
+                expected
+                    .by_active_ship
+                    .range((ship, i64::MIN)..=(ship, i64::MAX))
+                    .map(|&(_, id)| id)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            assert_eq!(got, want, "overlaid ids_by_active_ship({ship}) mismatch");
+        }
+        for corp in corps {
+            let got: Vec<i64> = self.ids_by_corporation(corp).collect();
+            let want: Vec<i64> = expected
+                .by_corporation
+                .range((corp, i64::MIN)..=(corp, i64::MAX))
+                .map(|&(_, id)| id)
+                .collect();
+            assert_eq!(got, want, "overlaid ids_by_corporation({corp}) mismatch");
+        }
+    }
+
+    /// Asserts both raw-index (`(b)`) and overlaid-query (`(a)`) invariants.
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn assert_indexes_consistent(&self) {
+        self.assert_raw_index_matches_pending_old();
+        self.assert_overlaid_matches_rebuild();
     }
 
     #[cfg(test)]
     pub(crate) fn is_indexes_materialized(&self) -> bool {
         self.indexes.get().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending(&self) -> bool {
+        self.pending.is_some()
     }
 
     #[cfg(test)]
