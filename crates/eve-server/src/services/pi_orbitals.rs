@@ -1222,7 +1222,6 @@ pub(crate) fn handle_pi_orbitals_fault(
                     }
                 }
 
-                let launch_pin_id = net.pins[launch_pin_idx].pin_id;
                 for (&tid, &qty_i32) in &req.commodities {
                     let qty = qty_i32 as u64;
                     let available = net.pins[launch_pin_idx].contents.get(&tid).copied().unwrap_or(0);
