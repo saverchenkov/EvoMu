@@ -2944,6 +2944,11 @@ async fn ess_reserve_bank_expiry_clears_unlock_window_and_unlinked_state() {
 
     let ctx = ServerContext::with_sde_and_repository(sde, db);
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(now_unix)));
+    let uid = ctx.db.with_snapshot(|s| s.characters[&char_id].user_id);
+    ctx.db
+        .acquire_online_lock(uid, 93_399, Some(char_id), true, now_unix)
+        .expect("register online session for disconnect notification");
+    let _ = ctx.drain_notifications_for_char(char_id);
     let sys_handle = ctx.systems.get_or_spawn(null_sys);
     let _ = sys_handle
         .spawn_ball(Ball {

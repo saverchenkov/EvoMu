@@ -698,30 +698,25 @@ async fn request_unlock_reserve_bank_empty_bank_preserves_key() {
         .find(|s| s.security_status <= -0.5 && s.solar_system_id < 31_000_000)
         .map(|s| s.solar_system_id)
         .expect("null-sec system in sde");
-    let key_tid = match crate::services::encounter_surveillance_system::system_ess_quadrant(
-        &ctx.sde, null_sys,
-    ) {
-        crate::services::encounter_surveillance_system::EssQuadrant::Nw => 57714_u32,
-        crate::services::encounter_surveillance_system::EssQuadrant::Ne => 57716_u32,
-        crate::services::encounter_surveillance_system::EssQuadrant::Se => 57717_u32,
-        crate::services::encounter_surveillance_system::EssQuadrant::Sw => 57720_u32,
-    };
-    let mut key_type = ctx
+    let quad_key_tids = [57714_u32, 57716_u32, 57717_u32, 57720_u32];
+    let base_type = ctx
         .sde
         .types
         .values()
         .next()
         .cloned()
         .expect("SDE has base type");
-    key_type.type_id = key_tid;
-    key_type.group_id = 4102;
-    key_type.category_id = 17;
-    key_type.name = "ESS Reserve Security Key".into();
-    Arc::make_mut(&mut ctx.sde).types.insert(key_tid, key_type);
+    for key_tid in quad_key_tids {
+        let mut key_type = base_type.clone();
+        key_type.type_id = key_tid;
+        key_type.group_id = 4102;
+        key_type.category_id = 17;
+        key_type.name = "ESS Reserve Security Key".into();
+        Arc::make_mut(&mut ctx.sde).types.insert(key_tid, key_type);
+    }
 
     let char_id = 90_000_001_i64;
     let ship_id = 889_101_i64;
-    let key_item_id = 889_102_i64;
     let sys_h = ctx.systems.get_or_spawn(null_sys);
     let beacon_id = 820_000_000 + i64::from(null_sys);
     let ess_ball = sys_h
@@ -765,7 +760,7 @@ async fn request_unlock_reserve_bank_empty_bank_preserves_key() {
         })
         .await;
 
-    ctx.db.with_mut_snapshot(|snap| {
+    let key_item_id = ctx.db.with_mut_snapshot(|snap| {
         if let Some(ch) = snap.characters.get_mut(&char_id) {
             ch.solar_system_id = null_sys;
             ch.station_id = None;
@@ -795,16 +790,23 @@ async fn request_unlock_reserve_bank_empty_bank_preserves_key() {
             1,
             true,
         );
-        put_item(
-            snap,
-            key_item_id,
-            key_tid,
-            char_id,
-            ship_id,
-            InventoryFlag::Cargo,
-            1,
-            false,
-        );
+        for (idx, key_tid) in quad_key_tids.iter().copied().enumerate() {
+            put_item(
+                snap,
+                889_102 + idx as i64,
+                key_tid,
+                char_id,
+                ship_id,
+                InventoryFlag::Cargo,
+                1,
+                false,
+            );
+        }
+        crate::services::encounter_surveillance_system::select_valid_ess_reserve_key_in_cargo(
+            &ctx.sde, snap, char_id, ship_id, null_sys, None,
+        )
+        .expect("cargo contains quadrant-matching reserve key")
+        .0
     });
 
     let mut null_sess = make_session(char_id, 98_000_001, Some(null_sys), Some(ship_id), 0);
@@ -836,4 +838,24 @@ async fn request_unlock_reserve_bank_empty_bank_preserves_key() {
             None
         );
     });
+
+    // Control check: once Reserve Bank balance is positive, the preserved key unlocks cleanly.
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(st) = snap.system_states.get_mut(&null_sys) {
+            st.ess_reserve_bank = IskCents::from_isk(10_000_000);
+        }
+    });
+    let ok = handle(
+        &ctx,
+        &mut null_sess,
+        None,
+        "essMgr",
+        "RequestUnlockReserveBank",
+        &[PyRep::Integer(key_item_id)],
+        &HashMap::new(),
+    )
+    .await
+    .unwrap()
+    .expect("funded Reserve Bank unlocks cleanly with preserved key");
+    assert_eq!(ok.dict_get("unlocked").and_then(|v| v.as_bool()), Some(true));
 }

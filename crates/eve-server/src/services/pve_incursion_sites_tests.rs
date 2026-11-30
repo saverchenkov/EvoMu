@@ -969,14 +969,22 @@ async fn test_incursion_atomic_single_tx_journal_timestamps_lp_logs_and_auto_acc
     let vg_site = inc.sites.iter().find(|s| s.tier == "Vanguard").unwrap().clone();
     let pilot_id = 92_920_001_i64;
     let fleet_id = 888_i64;
-    insert_in_space_pilot(
-        &ctx,
-        pilot_id,
-        vg_site.solar_system_id,
-        Some(fleet_id),
-        DVec3::from_array(vg_site.position),
-        0.0,
-    );
+    let ship_id = 500_000 + pilot_id;
+    let site_pos = DVec3::from_array(vg_site.position);
+    ctx.db
+        .provision_gm_account("inc_pilot_atomic", "pw", pilot_id, "IncAtomic");
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&pilot_id) {
+            ch.solar_system_id = vg_site.solar_system_id;
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.fleet_id = Some(fleet_id);
+            ch.active_ship_id = ship_id;
+            ch.balance = IskCents::from_isk(1_000_000);
+        }
+        snap.item_positions
+            .insert(ship_id, [site_pos.x, site_pos.y, site_pos.z]);
+    });
     let uid = ctx.db.with_snapshot(|s| s.characters[&pilot_id].user_id);
     ctx.db
         .acquire_online_lock(uid, 94_001, Some(pilot_id), true, 1_800_000_000)
@@ -1086,10 +1094,13 @@ async fn test_incursion_participant_tracking_credits_contributors_and_excludes_b
 
     // 1. Boss killed first by non-fleeted `boss_killer`, then `boss_killer` warps off-grid
     //    while remaining undocked in system, and `escort_killer` clears remaining escorts.
-    assert!(
+    assert_eq!(
         on_incursion_boss_destroyed(&ctx, sys_id, vg_site.boss_npc_ball_id, Some(boss_killer))
             .await
-            .is_none()
+            .expect("boss kill recognized while escorts remain")
+            .unwrap_err()
+            .code,
+        "IncursionSiteNpcsRemaining"
     );
     ctx.db.with_snapshot(|snap| {
         assert_eq!(
@@ -1173,7 +1184,7 @@ async fn test_incursion_participant_tracking_credits_contributors_and_excludes_b
     let pos2 = DVec3::from_array(vg_site_2.position);
     let solo_ship = insert_in_space_pilot(&ctx, solo_contributor, sys_id, None, pos2, 0.0);
     let _byst_ship2 = insert_in_space_pilot(&ctx, solo_bystander, sys_id, None, pos2, 0.0);
-    assert!(
+    assert_eq!(
         on_incursion_boss_destroyed(
             &ctx,
             sys_id,
@@ -1181,7 +1192,10 @@ async fn test_incursion_participant_tracking_credits_contributors_and_excludes_b
             Some(solo_contributor)
         )
         .await
-        .is_none()
+        .expect("boss kill recognized while final escort remains")
+        .unwrap_err()
+        .code,
+        "IncursionSiteNpcsRemaining"
     );
     ctx.db.with_mut_snapshot(|snap| {
         let off = pos2 + DVec3::new(650_000.0, 0.0, 0.0);
