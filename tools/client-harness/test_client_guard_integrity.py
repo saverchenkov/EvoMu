@@ -3153,6 +3153,17 @@ class TestTrack3StateCheckedUserErrorRejections(unittest.TestCase):
                     setattr(self, k, v)
 
         ship_id = 2002
+        crystal_charge = _FakeGodmaItem(
+            55901,
+            231,
+            ship_id,
+            28,
+            {"capacity": 0.0},
+        )
+        crystal_charge.categoryID = 8
+        crystal_charge.quantity = -1
+        crystal_charge.stacksize = 1
+        crystal_charge.singleton = 1
         mod_gun = _FakeGodmaItem(
             55001,
             561,
@@ -3169,6 +3180,14 @@ class TestTrack3StateCheckedUserErrorRejections(unittest.TestCase):
             {"capacitorNeed": 40.0, "capacity": 0.0},
             charge=None,
         )
+        mod_neut = _FakeGodmaItem(
+            55003,
+            12269,
+            ship_id,
+            28,
+            {"capacitorNeed": 90.0, "maxRange": 12000.0, "falloffEffectiveness": 18000.0, "capacity": 10.0},
+            charge=crystal_charge,
+        )
         ship_item = _FakeGodmaItem(
             ship_id,
             603,
@@ -3177,17 +3196,24 @@ class TestTrack3StateCheckedUserErrorRejections(unittest.TestCase):
             {"charge": 95.0, "capacitorCapacity": 300.0, "maxTargetRange": 42000.0},
         )
         fake_state_mgr = types.SimpleNamespace(
-            invItems={ship_id: ship_item, 55001: mod_gun, 55002: mod_ab}
+            invItems={
+                ship_id: ship_item,
+                55001: mod_gun,
+                55002: mod_ab,
+                55003: mod_neut,
+                55901: crystal_charge,
+            }
         )
         fake_godma = types.SimpleNamespace(stateManager=fake_state_mgr)
         fake_inv_cont = types.SimpleNamespace(
-            List=lambda flag=None: [],
-            listed=False,
-            GetCapacity=lambda flag=5: {"capacity": 250.0, "used": 240.0},
+            listed={5},
+            cachedItems={},
+            GetCapacity=mock.Mock(return_value={"capacity": 250.0, "used": 240.0}),
         )
+        get_inv_mock = mock.Mock(return_value=fake_inv_cont)
         fake_ic = types.SimpleNamespace(
             inventories={(ship_id, 5): fake_inv_cont},
-            GetInventoryFromId=lambda _id: fake_inv_cont,
+            GetInventoryFromId=get_inv_mock,
         )
         fake_beyonce = types.SimpleNamespace(
             CmdWarpToStuff=mock.Mock(side_effect=RuntimeError("UserError('WarpTooShort', {})"))
@@ -3203,7 +3229,8 @@ class TestTrack3StateCheckedUserErrorRejections(unittest.TestCase):
         self.assertEqual(ship_state["capacitor_gj"], 95.0)
         self.assertEqual(ship_state["max_capacitor_gj"], 300.0)
         self.assertEqual(ship_state["max_target_range_m"], 42000.0)
-        self.assertEqual(len(ship_state["modules"]), 2)
+        # Charge item 55901 (categoryID=8) must be excluded from modules list (#1539 T3 BF-T3-03).
+        self.assertEqual([m["item_id"] for m in ship_state["modules"]], [55001, 55002, 55003])
         gun = [m for m in ship_state["modules"] if m["item_id"] == 55001][0]
         self.assertTrue(gun["takes_charge"])
         self.assertFalse(gun["has_charge"])
@@ -3211,6 +3238,11 @@ class TestTrack3StateCheckedUserErrorRejections(unittest.TestCase):
         ab = [m for m in ship_state["modules"] if m["item_id"] == 55002][0]
         self.assertFalse(ab["takes_charge"])
         self.assertEqual(ab["capacitor_need_gj"], 40.0)
+        neut = [m for m in ship_state["modules"] if m["item_id"] == 55003][0]
+        self.assertTrue(neut["has_charge"])
+        self.assertEqual(neut["charge_quantity"], 1)
+        self.assertEqual(neut["falloff_m"], 18000.0)
+        self.assertEqual(neut["max_range_m"], 66000.0)
 
         fake_sess = _make_fake_session(
             charid=90000001, solarsystemid=30000142, shipid=ship_id, stationid=None, structureid=None
@@ -3220,10 +3252,60 @@ class TestTrack3StateCheckedUserErrorRejections(unittest.TestCase):
             mock.patch.object(hook, "_get_uicore", return_value=None),
         ):
             snap = hook._get_state_snapshot(fake_sm)
+        get_inv_mock.assert_not_called()
         self.assertEqual(snap["inventory_state"]["cargo_capacity_m3"], 250.0)
         self.assertEqual(snap["inventory_state"]["cargo_used_m3"], 240.0)
         self.assertEqual(snap["inventory_state"]["cargo_free_m3"], 10.0)
         self.assertEqual(snap["ship_state"]["capacitor_gj"], 95.0)
+
+        # Unlisted container must NEVER call GetCapacity or GetInventoryFromId (#1539 T3 BF-T3-02).
+        unlisted_cont = types.SimpleNamespace(
+            listed=set(),
+            cachedItems={},
+            GetCapacity=mock.Mock(return_value={"capacity": 250.0, "used": 0.0}),
+        )
+        fake_ic_unlisted = types.SimpleNamespace(
+            inventories={(ship_id, None): unlisted_cont},
+            GetInventoryFromId=get_inv_mock,
+        )
+        fake_sm_unlisted = mock.Mock()
+        fake_sm_unlisted.services = {"godma": fake_godma, "invCache": fake_ic_unlisted}
+        fake_sm_unlisted.IsServiceRunning.return_value = False
+        fake_sm_unlisted.GetService.side_effect = lambda name: {"godma": fake_godma, "invCache": fake_ic_unlisted}.get(name)
+        with (
+            mock.patch.object(hook.__builtin__, "session", fake_sess, create=True),
+            mock.patch.object(hook, "_get_uicore", return_value=None),
+        ):
+            snap_unlisted = hook._get_state_snapshot(fake_sm_unlisted)
+        unlisted_cont.GetCapacity.assert_not_called()
+        get_inv_mock.assert_not_called()
+        self.assertIsNone(snap_unlisted["inventory_state"]["cargo_capacity_m3"])
+
+        # Pure cached-items container (no GetCapacity) derives capacity from ship dogma attr 38 and volume locally.
+        cached_ship = _FakeGodmaItem(ship_id, 603, 30000142, 0, {"capacity": 120.0})
+        cached_sm = mock.Mock()
+        cached_sm.services = {
+            "godma": types.SimpleNamespace(stateManager=types.SimpleNamespace(invItems={ship_id: cached_ship})),
+            "invCache": types.SimpleNamespace(
+                inventories={
+                    (ship_id, None): types.SimpleNamespace(
+                        listed={5},
+                        cachedItems={1: {"itemID": 9101, "flagID": 5, "typeID": 34, "stacksize": 1000, "volume": 0.01}},
+                    )
+                },
+                GetInventoryFromId=get_inv_mock,
+            ),
+        }
+        cached_sm.IsServiceRunning.return_value = False
+        with (
+            mock.patch.object(hook.__builtin__, "session", fake_sess, create=True),
+            mock.patch.object(hook, "_get_uicore", return_value=None),
+        ):
+            snap_cached = hook._get_state_snapshot(cached_sm)
+        get_inv_mock.assert_not_called()
+        self.assertEqual(snap_cached["inventory_state"]["cargo_capacity_m3"], 120.0)
+        self.assertEqual(snap_cached["inventory_state"]["cargo_used_m3"], 10.0)
+        self.assertEqual(snap_cached["inventory_state"]["cargo_free_m3"], 110.0)
 
         with (
             _isolated_evomu_site_env(
@@ -3248,6 +3330,131 @@ class TestTrack3StateCheckedUserErrorRejections(unittest.TestCase):
             )
         self.assertFalse(res_warp["ok"])
         self.assertEqual(res_warp["warp_target_id"], 60003760)
+
+    def test_review_regressions_non_specific_ammo_target_hint_and_session_harvester(self):
+        oracle_cls = playtester.PlaytesterBugOracle
+
+        # BF-T3-04: 1 loaded turret + 1 empty launcher must fail closed without specific module_id.
+        mixed_state = {
+            "ship_state": {
+                "modules": [
+                    {"item_id": 55001, "takes_charge": True, "has_charge": True, "charge_quantity": 20},
+                    {"item_id": 55002, "takes_charge": True, "has_charge": False, "charge_quantity": 0},
+                ]
+            }
+        }
+        self.assertFalse(
+            oracle_cls.is_expected_user_error({"error": "UserError('NoAmmoLoaded', {})"}, "", ui_state=mixed_state)
+        )
+        self.assertTrue(
+            oracle_cls.is_expected_user_error(
+                {"service": "dogmaIM", "method": "Activate", "args": "(55002, 16, 9001)", "error": "UserError('NoAmmoLoaded', {})"},
+                "",
+                ui_state=mixed_state,
+            )
+        )
+
+        # BF-T3-05: ModuleButton widget target must not poison TargetTooFar space-ball resolution.
+        far_state = {
+            "locked_targets": [9001],
+            "space": {"in_space": True, "nearby_balls": [{"item_id": 9001, "name": "Pirate Frigate", "distance_m": 80000.0}]},
+            "ship_state": {"modules": [{"item_id": 55003, "optimal_range_m": 12000.0, "falloff_m": 18000.0, "max_range_m": 66000.0}]},
+        }
+        near_state = {
+            "locked_targets": [9001],
+            "space": {"in_space": True, "nearby_balls": [{"item_id": 9001, "name": "Pirate Frigate", "distance_m": 40000.0}]},
+            "ship_state": {"modules": [{"item_id": 55003, "optimal_range_m": 12000.0, "falloff_m": 18000.0, "max_range_m": 66000.0}]},
+        }
+        mod_btn_act = {"type": "click_widget", "target": "ModuleButton_55003"}
+        self.assertTrue(
+            oracle_cls.is_expected_user_error("UserError('TargetTooFar', {})", "", ui_state=far_state, action=mod_btn_act)
+        )
+        self.assertFalse(
+            oracle_cls.is_expected_user_error("UserError('TargetTooFar', {})", "", ui_state=near_state, action=mod_btn_act)
+        )
+
+        # BF-T3-06: End-of-session harvest must NOT retroactively exempt unverified historical transient errors.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            qdir = root / "queue"
+            sdir = root / "step_1"
+            qdir.mkdir()
+            sdir.mkdir()
+            shot = root / "shot.png"
+            shot.write_bytes(b"png")
+            tb = root / "tb.log"
+            tb.write_text("", encoding="utf-8")
+            srv = root / "srv.log"
+            srv.write_text("", encoding="utf-8")
+            mem = playtester.PlaytesterMemory(root, git_head="deadbeef")
+            oracle = oracle_cls(root, qdir, mem, sync_github=False)
+
+            far_ui = {"space": {"in_space": True, "nearby_balls": [{"item_id": 60003760, "distance_m": 293316000.0}]}}
+            short_ui = {"space": {"in_space": True, "nearby_balls": [{"item_id": 60003760, "distance_m": 90000.0}]}}
+            bogus_calls = [
+                {
+                    "seq": i,
+                    "service": "beyonce",
+                    "method": "CmdWarpToStuff",
+                    "args": "('item', 60003760, 0.0)",
+                    "status": "ERR",
+                    "error": "UserError('WarpTooShort', {})",
+                }
+                for i in (101, 102, 103)
+            ]
+            # Step time saw 293,316 km (not verified -> 0 verified seqs recorded).
+            oracle.evaluate_step(
+                step_num=1,
+                git_head="deadbeef",
+                decision={"action": {"type": "warp_to", "target": "Station"}, "bug_report": {"should_file": False}},
+                exec_res={"action_ok": True, "flight_recorder": {"macho_calls": [bogus_calls[0]]}},
+                ui_snapshot=far_ui,
+                screenshot_path=shot,
+                burst_paths=[],
+                traceback_log=tb,
+                server_log=srv,
+                step_dir=sdir,
+            )
+            # Even if end-of-session snapshot moved within 90 km, harvest with contemporaneous_ui_state=False flags anomaly!
+            bundles = oracle.record_flight_recorder_anomalies(
+                bogus_calls,
+                step_num=10,
+                ui_state=short_ui,
+                contemporaneous_ui_state=False,
+            )
+            self.assertEqual(len(bundles), 1)
+
+            # Conversely, contemporaneously-verified seqs stay exempted cleanly at end-of-session.
+            oracle.record_verified_flight_seqs([{"seq": i, "key": "WarpTooShort", "verified": True} for i in (201, 202, 203)])
+            ok_calls = [dict(bogus_calls[idx], seq=201 + idx) for idx in range(3)]
+            bundles_ok = oracle.record_flight_recorder_anomalies(
+                ok_calls,
+                step_num=11,
+                ui_state=far_ui,
+                contemporaneous_ui_state=False,
+            )
+            self.assertEqual(bundles_ok, [])
+
+        # P2 hardening checks: malformed ego mode, OverloadRack, and zero reported cargo free discrepancy.
+        self.assertFalse(
+            oracle_cls.is_expected_user_error(
+                "UserError('ShipInWarp', {})", "", ui_state={"space": {"in_space": True, "ego": {"mode": "WARP"}}}
+            )
+        )
+        self.assertFalse(
+            oracle_cls.is_expected_user_error(
+                {"service": "dogmaIM", "method": "OverloadRack", "args": "(55001,)", "error": "UserError('TargetNotLocked', {})"},
+                "",
+                ui_state={"locked_targets": []},
+            )
+        )
+        self.assertFalse(
+            oracle_cls.is_expected_user_error(
+                "UserError('NotEnoughCargoSpace', {'volume': 500.0, 'available': 0.0})",
+                "",
+                ui_state={"inventory_state": {"cargo_free_m3": 100.0, "cargo_capacity_m3": 200.0}},
+            )
+        )
 
 
 if __name__ == "__main__":

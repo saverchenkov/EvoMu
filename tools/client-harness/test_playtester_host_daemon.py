@@ -2715,7 +2715,7 @@ class TestSpeedupOptimizations(unittest.TestCase):
             action_error: str,
             *,
             args_tuple: str = "",
-            ui_snapshot: Optional[Dict[str, Any]] = None,
+            ui_snapshot=None,
         ):
             with tempfile.TemporaryDirectory() as td:
                 root = Path(td)
@@ -2731,7 +2731,7 @@ class TestSpeedupOptimizations(unittest.TestCase):
                 srv.write_text("", encoding="utf-8")
                 mem = playtester.PlaytesterMemory(root, git_head="deadbeef")
                 oracle = oracle_cls(root, qdir, mem, sync_github=False)
-                exc_entry: Dict[str, Any] = {"service": svc, "method": meth, "error": err_str}
+                exc_entry = {"service": svc, "method": meth, "error": err_str}
                 if args_tuple:
                     exc_entry["args"] = args_tuple
                 queued = oracle.evaluate_step(

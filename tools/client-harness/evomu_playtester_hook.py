@@ -5102,6 +5102,19 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
                 if flag_id is None:
                     flag_id = _coerce_optional_int(getattr(item, "flag", None))
                 if loc_id == ship_id and (flag_id is None or 11 <= flag_id <= 34):
+                    # Skip loaded charges (categoryID == 8) stored in module slots (#1539 Track 3).
+                    cat_id = _coerce_optional_int(getattr(item, "categoryID", None))
+                    if cat_id is None:
+                        item_tid = _coerce_optional_int(getattr(item, "typeID", None))
+                        if item_tid is not None:
+                            try:
+                                import evetypes as _mod_evetypes
+                                if hasattr(_mod_evetypes, "GetCategoryID"):
+                                    cat_id = _coerce_optional_int(_mod_evetypes.GetCategoryID(int(item_tid)))
+                            except Exception:
+                                cat_id = None
+                    if cat_id == 8:
+                        continue
                     mod_records_by_id[iid] = item
             except Exception:
                 continue
@@ -5141,15 +5154,24 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
         charge_type_id = _coerce_optional_int(getattr(charge_obj, "typeID", None)) if charge_obj is not None else None
         charge_qty = 0
         if charge_obj is not None:
-            raw_cq = getattr(charge_obj, "quantity", None)
-            if raw_cq is None:
-                raw_cq = getattr(charge_obj, "stacksize", None)
-            cq_int = _coerce_optional_int(raw_cq)
-            charge_qty = max(0, cq_int) if cq_int is not None else 1
+            # Read stacksize before quantity; singleton charges (crystals/scripts) encode quantity=-1, stacksize=1.
+            raw_cq = getattr(charge_obj, "stacksize", None)
+            if raw_cq is not None:
+                cq_int = _coerce_optional_int(raw_cq)
+                charge_qty = max(0, cq_int) if cq_int is not None else 1
+            else:
+                raw_q = getattr(charge_obj, "quantity", None)
+                cq_int = _coerce_optional_int(raw_q)
+                if cq_int is not None:
+                    charge_qty = 1 if cq_int < 0 else cq_int
+                else:
+                    charge_qty = 1
 
         cap_need = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "capacitorNeed", 6)
         opt_range = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "maxRange", 54)
-        falloff_m = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "falloff", 158)
+        falloff_eff = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "falloffEffectiveness", 2044)
+        falloff_base = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "falloff", 158)
+        falloff_m = falloff_eff if (falloff_eff is not None and falloff_eff > 0.0) else falloff_base
         charge_cap = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "capacity", 38)
         charge_grp1 = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "chargeGroup1", 604)
         if (charge_cap is None or charge_cap <= 0.0) and type_id is not None:
@@ -5560,9 +5582,11 @@ def _get_state_snapshot(sm):
             hangar_seen = False
             hangar_items = []
             hangar_containers = set()
+            payload_by_key = {}
 
             for ik, iv in invs.items():
                 has_payload, item_vals, listed_flags = _extract_inv_container_payload(iv)
+                payload_by_key[ik] = (has_payload, listed_flags)
                 if not has_payload:
                     continue
                 if isinstance(ik, tuple) and len(ik) >= 1:
@@ -5616,6 +5640,7 @@ def _get_state_snapshot(sm):
                     deduped.append(it)
                 return deduped
 
+            cargo_list = []
             if explicit_cargo_seen:
                 cargo_list = _dedup_inv_items(explicit_cargo_items)
                 inventory_state["cargo_item_count"] = len(cargo_list)
@@ -5625,28 +5650,90 @@ def _get_state_snapshot(sm):
                 inventory_state["cargo_item_count"] = len(cargo_list)
                 inventory_state["cargo_total_quantity"] = sum(_item_qty(it) for it in cargo_list)
 
-            if ship_id_i is not None and not isinstance(ship_id_i, bool):
+            # Collect ship cargo m3 strictly from locally cached, session-safe state (never trigger live invbroker RPCs).
+            if ship_id_i is not None and not isinstance(ship_id_i, bool) and not bool(getattr(sess_live, "mutating", False)):
                 try:
-                    cargo_cont = invs.get((ship_id_i, 5)) or invs.get(ship_id_i)
-                    if cargo_cont is None and hasattr(ic_svc, "GetInventoryFromId"):
-                        cargo_cont = ic_svc.GetInventoryFromId(int(ship_id_i))
-                    if cargo_cont is not None and hasattr(cargo_cont, "GetCapacity"):
-                        cap_info = None
-                        try:
-                            cap_info = cargo_cont.GetCapacity(5)
-                        except TypeError:
-                            cap_info = cargo_cont.GetCapacity()
-                        if cap_info is not None:
-                            cap_m3 = _coerce_finite_float(
-                                cap_info.get("capacity") if isinstance(cap_info, dict) else getattr(cap_info, "capacity", None)
-                            )
-                            used_m3 = _coerce_finite_float(
-                                cap_info.get("used") if isinstance(cap_info, dict) else getattr(cap_info, "used", None)
-                            )
-                            if cap_m3 is not None and used_m3 is not None and cap_m3 >= 0.0 and used_m3 >= 0.0:
-                                inventory_state["cargo_capacity_m3"] = round(cap_m3, 3)
-                                inventory_state["cargo_used_m3"] = round(used_m3, 3)
-                                inventory_state["cargo_free_m3"] = round(max(0.0, cap_m3 - used_m3), 3)
+                    ship_int = int(ship_id_i)
+                    cap_m3 = None
+                    used_m3 = None
+                    for ckey in ((ship_int, 5), (ship_int, None), ship_int):
+                        cargo_cont = invs.get(ckey)
+                        if cargo_cont is None:
+                            continue
+                        if ckey in payload_by_key:
+                            has_c_payload, c_listed_flags = payload_by_key[ckey]
+                        else:
+                            has_c_payload, _, c_listed_flags = _extract_inv_container_payload(cargo_cont)
+                        if not has_c_payload:
+                            continue
+                        if c_listed_flags is not None and (None not in c_listed_flags) and (5 not in c_listed_flags):
+                            continue
+                        cont_own_d = _safe_own_dict(cargo_cont)
+                        get_cap_fn = cont_own_d.get("GetCapacity") if cont_own_d is not None else None
+                        if callable(get_cap_fn):
+                            sup_tid = _push_hygiene_flight_suppress()
+                            cap_info = None
+                            try:
+                                try:
+                                    cap_info = get_cap_fn(5)
+                                except TypeError:
+                                    cap_info = get_cap_fn()
+                            finally:
+                                _pop_hygiene_flight_suppress(sup_tid)
+                            if cap_info is not None:
+                                cand_cap = _coerce_finite_float(
+                                    cap_info.get("capacity") if isinstance(cap_info, dict) else getattr(cap_info, "capacity", None)
+                                )
+                                cand_used = _coerce_finite_float(
+                                    cap_info.get("used") if isinstance(cap_info, dict) else getattr(cap_info, "used", None)
+                                )
+                                if cand_cap is not None and cand_used is not None and cand_cap >= 0.0 and cand_used >= 0.0:
+                                    cap_m3 = cand_cap
+                                    used_m3 = cand_used
+                                    break
+                    if (cap_m3 is None or used_m3 is None) and (explicit_cargo_seen or unified_cargo_seen):
+                        # Pure cached-items fallback: compute capacity via godma attr 38 and used m3 from cached items.
+                        if cap_m3 is None:
+                            try:
+                                g_svc = getattr(sm, "services", {}).get("godma")
+                                g_mgr = getattr(g_svc, "stateManager", None) if g_svc is not None else None
+                                g_items = getattr(g_mgr, "invItems", None) if g_mgr is not None else None
+                                g_ship = g_items.get(ship_int) if isinstance(g_items, dict) else None
+                                cdi_svc = getattr(sm, "services", {}).get("clientDogmaIM")
+                                d_loc = cdi_svc.GetDogmaLocation() if (cdi_svc is not None and hasattr(cdi_svc, "GetDogmaLocation")) else None
+                                ship_cap = _read_godma_attr(g_ship, g_mgr, d_loc, ship_int, "capacity", 38)
+                                if ship_cap is not None and ship_cap >= 0.0:
+                                    cap_m3 = ship_cap
+                            except Exception:
+                                pass
+                        if used_m3 is None and cap_m3 is not None:
+                            calc_used = 0.0
+                            vol_ok = True
+                            for c_item in cargo_list:
+                                qty_f = float(_item_qty(c_item))
+                                raw_vol = c_item.get("volume") if isinstance(c_item, dict) else getattr(c_item, "volume", None)
+                                u_vol = _coerce_finite_float(raw_vol)
+                                if u_vol is None:
+                                    c_tid = _coerce_optional_int(
+                                        c_item.get("typeID") if isinstance(c_item, dict) else getattr(c_item, "typeID", None)
+                                    )
+                                    if c_tid is not None:
+                                        try:
+                                            import evetypes as _cargo_evetypes
+                                            if hasattr(_cargo_evetypes, "GetVolume"):
+                                                u_vol = _coerce_finite_float(_cargo_evetypes.GetVolume(int(c_tid)))
+                                        except Exception:
+                                            u_vol = None
+                                if u_vol is None or u_vol < 0.0:
+                                    vol_ok = False
+                                    break
+                                calc_used += qty_f * u_vol
+                            if vol_ok:
+                                used_m3 = calc_used
+                    if cap_m3 is not None and used_m3 is not None and cap_m3 >= 0.0 and used_m3 >= 0.0:
+                        inventory_state["cargo_capacity_m3"] = round(cap_m3, 3)
+                        inventory_state["cargo_used_m3"] = round(used_m3, 3)
+                        inventory_state["cargo_free_m3"] = round(max(0.0, cap_m3 - used_m3), 3)
                 except Exception:
                     pass
 

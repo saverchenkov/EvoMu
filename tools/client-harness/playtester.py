@@ -5870,6 +5870,7 @@ class PlaytesterBugOracle:
         self.last_user_error_exemptions: List[Dict[str, Any]] = []
         self._exemption_tracker = _UserErrorExemptionTracker(retain_all=False, max_recent=100)
         self._last_step_ui_state: Optional[Dict[str, Any]] = None
+        self._verified_session_flight_seqs: Dict[int, Dict[str, Any]] = {}
         self._session_server_request_count: int = 0
         self._session_gateway_request_count: int = 0
         self._session_gateway_transport_error_count: int = 0
@@ -5896,6 +5897,7 @@ class PlaytesterBugOracle:
         self._session_gateway_transport_error_count = 0
         self._session_flight_seqs_seen.clear()
         self._last_step_ui_state = None
+        self._verified_session_flight_seqs.clear()
         if getattr(self, "_exemption_tracker", None) is not None:
             self._exemption_tracker.reset_client_session()
         self._session_unseq_entry_ids.clear()
@@ -5919,6 +5921,17 @@ class PlaytesterBugOracle:
             self._session_client_boot_build = int(client_boot_build)
         if server_boot_build is not None and server_boot_build > 0:
             self._session_server_boot_build = int(server_boot_build)
+
+    def record_verified_flight_seqs(self, exemptions: Any) -> None:
+        """Record step-contemporaneously verified `(seq -> detail)` hits for session rollover safety."""
+        if not hasattr(self, "_verified_session_flight_seqs") or self._verified_session_flight_seqs is None:
+            self._verified_session_flight_seqs = {}
+        for hit in exemptions or ():
+            if not isinstance(hit, dict) or not hit.get("verified"):
+                continue
+            seq_val = hit.get("seq")
+            if isinstance(seq_val, int) and not isinstance(seq_val, bool):
+                self._verified_session_flight_seqs[int(seq_val)] = dict(hit)
 
     def record_session_flight_calls(self, calls: Any, *, server_log_chunk: str = "") -> None:
         """Accumulate cumulative session server/gateway RPC counts across steps."""
@@ -6899,6 +6912,17 @@ class PlaytesterBugOracle:
         "shipalreadyinwarp": "ShipInWarp",
     }
     _MIN_WARP_DISTANCE_M = 150000.0
+    _TRANSIENT_STATE_CHECKED_KEYS = frozenset(
+        {
+            "NotEnoughCargoSpace",
+            "NoAmmoLoaded",
+            "TargetTooFar",
+            "TargetNotLocked",
+            "NotEnoughCapacitor",
+            "WarpTooShort",
+            "ShipInWarp",
+        }
+    )
     _RE_BARE_USER_ERROR_KEY = re.compile(r"\bUserError\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\b")
     _RE_CUSTOM_INFO_LEADING_IDENT = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\b")
     _RE_CAP_NEED_GJ = re.compile(r"\bneed(?:s|ed)?\s+([0-9]+(?:\.[0-9]+)?)\s*GJ\b", re.IGNORECASE)
@@ -7051,11 +7075,11 @@ class PlaytesterBugOracle:
 
         stripped_trace_low = cls._strip_trace_frame_and_header_text("", raw_trace) if raw_trace else ""
         is_overload_rpc = (
-            (svc_low == "dogmaim" and meth_low in ("overload", "stopoverload"))
+            (svc_low == "dogmaim" and meth_low in ("overload", "stopoverload", "overloadrack", "stopoverloadrack"))
             or (
                 bool(stripped_trace_low)
-                and bool(re.search(r"\bin\s+(?:overload|stopoverload)\b", stripped_trace_low))
-                and "activate" not in stripped_trace_low
+                and bool(re.search(r"\bin\s+(?:overload|stopoverload|overloadrack|stopoverloadrack)\b", stripped_trace_low))
+                and not re.search(r"\bin\s+activate(?:effect)?\b", stripped_trace_low)
             )
         )
 
@@ -7065,6 +7089,7 @@ class PlaytesterBugOracle:
         )
         warp_min_range_m = 0.0
         target_name = ""
+        module_hint = ""
 
         if args_tuple:
             if meth_low in ("cmdwarptostuff", "cmdwarptostuffautopilot"):
@@ -7081,7 +7106,7 @@ class PlaytesterBugOracle:
                     if mr is not None and mr >= 0.0:
                         warp_min_range_m = mr
             elif svc_low == "dogmaim":
-                if meth_low in ("overload", "stopoverload", "loadammo"):
+                if meth_low in ("overload", "stopoverload", "overloadrack", "stopoverloadrack", "loadammo"):
                     module_id = module_id or cls._coerce_positive_int(args_tuple[0])
                 elif meth_low == "addtarget":
                     target_id = target_id or cls._coerce_positive_int(args_tuple[0])
@@ -7107,18 +7132,22 @@ class PlaytesterBugOracle:
                 if act_target and not target_name and act_target.lower() not in ("warp_to", "align_to", "approach", "orbit"):
                     target_name = act_target
             if canonical_key in ("NoAmmoLoaded", "NotEnoughCapacitor", "TargetTooFar"):
-                if module_id is None and act_target:
+                if act_target:
                     m_mb = re.match(r"^(?:.*/)?ModuleButton_(\d+)$", act_target)
-                    if m_mb and int(m_mb.group(1)) >= 50_000_000:
+                    if module_id is None and m_mb and int(m_mb.group(1)) >= 50_000_000:
                         module_id = int(m_mb.group(1))
-                if not target_name and act_type in ("activate_module", "click_widget"):
-                    target_name = act_target
+                    if not module_hint and act_type in ("activate_module", "click_widget"):
+                        module_hint = act_target
+                act_space_name = str(act.get("target_name") or "").strip()
+                if act_space_name and not target_name:
+                    target_name = act_space_name
 
         return {
             "service": service,
             "method": method,
             "args_tuple": args_tuple,
             "module_id": module_id,
+            "module_hint": module_hint,
             "target_id": target_id,
             "target_name": target_name,
             "warp_min_range_m": warp_min_range_m,
@@ -7279,10 +7308,10 @@ class PlaytesterBugOracle:
         if req_vol is not None:
             if free_m3 + 1e-6 >= req_vol:
                 return False, None
-            if rep_avail is not None and rep_avail > 0.0:
+            if rep_avail is not None:
                 if abs(free_m3 - rep_avail) > max(1.0, 0.1 * max(free_m3, rep_avail)):
                     return False, None
-        elif free_m3 > 1.0:
+        elif free_m3 > 0.1:
             return False, None
 
         return True, {
@@ -7317,7 +7346,7 @@ class PlaytesterBugOracle:
             ui_state,
             module_id=ctx["module_id"],
             type_id=launcher_type_id,
-            target_hint=ctx["target_name"],
+            target_hint=ctx.get("module_hint") or "",
         )
         if not mods:
             return False, None
@@ -7352,12 +7381,9 @@ class PlaytesterBugOracle:
         else:
             charge_statuses = [(m, _is_charge_module_empty(m)) for m in mods]
             relevant = [(m, st) for (m, st) in charge_statuses if st is not None]
-            if not relevant:
+            if not relevant or not all(st is True for (_, st) in relevant):
                 return False, None
-            empty_mods = [m for (m, st) in relevant if st is True]
-            if not empty_mods:
-                return False, None
-            matched_mod = empty_mods[0]
+            matched_mod = relevant[0][0]
 
         return True, {
             "key": "NoAmmoLoaded",
@@ -7425,7 +7451,7 @@ class PlaytesterBugOracle:
                 ui_state,
                 module_id=ctx["module_id"],
                 type_id=mod_from_err,
-                target_hint=ctx["target_name"],
+                target_hint=ctx.get("module_hint") or "",
             )
             mod_ranges: List[float] = []
             for m in mods:
@@ -7536,7 +7562,7 @@ class PlaytesterBugOracle:
             mods, is_specific = cls._find_matching_ship_modules(
                 ui_state,
                 module_id=ctx["module_id"],
-                target_hint=ctx["target_name"],
+                target_hint=ctx.get("module_hint") or "",
             )
             mod_needs = [
                 cls._coerce_finite_float(m.get("capacitor_need_gj"))
@@ -7625,7 +7651,12 @@ class PlaytesterBugOracle:
         wt = ui_state.get("warp_telemetry") if isinstance(ui_state.get("warp_telemetry"), dict) else None
         if ego is not None and ego:
             mode_val = ego.get("mode")
-            mode_int = int(mode_val) if (mode_val is not None and not isinstance(mode_val, bool)) else None
+            mode_int: Optional[int] = None
+            if mode_val is not None and not isinstance(mode_val, bool):
+                try:
+                    mode_int = int(mode_val)
+                except (TypeError, ValueError):
+                    mode_int = None
             fx = {str(x) for x in (ego.get("fx_activations") or ())}
             has_cache = bool(ego.get("has_warp_dest_cache"))
             sig_warp = bool(ego.get("signal_in_warp"))
@@ -9183,6 +9214,26 @@ class PlaytesterBugOracle:
                             occ_idx=0,
                         )
                     )
+        self.record_verified_flight_seqs(step_exemptions)
+        for call_item in raw_fr.get("macho_calls") or ():
+            if not isinstance(call_item, dict):
+                continue
+            if str(call_item.get("status") or "").upper() != "ERR":
+                continue
+            c_seq = call_item.get("seq")
+            if not isinstance(c_seq, int) or isinstance(c_seq, bool):
+                continue
+            if int(c_seq) in self._verified_session_flight_seqs:
+                continue
+            ok_mc, det_mc = self.classify_expected_user_error(
+                call_item,
+                expected_text,
+                ui_state=step_ui_state,
+                action=step_action,
+                flight_recorder=fr,
+            )
+            if ok_mc and det_mc is not None and det_mc.get("verified"):
+                self._verified_session_flight_seqs[int(c_seq)] = dict(det_mc)
         self.last_user_error_exemptions = list(step_exemptions)
         if getattr(self, "_exemption_tracker", None) is not None and step_exemptions:
             self._exemption_tracker.absorb_hits(step_exemptions, step_num=step_num)
@@ -9214,6 +9265,8 @@ class PlaytesterBugOracle:
         flight_recorder: Optional[Dict[str, Any]] = None,
         exemptions_out: Optional[List[Dict[str, Any]]] = None,
         step_num: int = 0,
+        contemporaneous_ui_state: bool = True,
+        verified_by_seq: Optional[Dict[int, Dict[str, Any]]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Inspect session flight-recorder RPC calls for:
@@ -9281,17 +9334,45 @@ class PlaytesterBugOracle:
                     if call_err
                     else None
                 )
-                ok_ex, ex_det = (
-                    cls.classify_expected_user_error(
-                        rpc_err_entry,
-                        expected_text,
-                        ui_state=ui_state,
-                        action=action,
-                        flight_recorder=flight_recorder,
+                item_seq = item.get("seq")
+                prior_det = (
+                    verified_by_seq.get(int(item_seq))
+                    if (
+                        verified_by_seq
+                        and isinstance(item_seq, int)
+                        and not isinstance(item_seq, bool)
                     )
-                    if call_err
-                    else (False, None)
+                    else None
                 )
+                prior_canon = None
+                if isinstance(prior_det, dict) and prior_det.get("verified"):
+                    pk_raw = str(prior_det.get("key") or "").strip().lower()
+                    prior_canon = cls._STATE_CHECKED_USER_ERROR_ALIASES.get(pk_raw, prior_det.get("key"))
+                if (
+                    isinstance(prior_det, dict)
+                    and prior_det.get("verified")
+                    and (
+                        state_canon_key is None
+                        or not prior_canon
+                        or str(prior_canon).lower() == state_canon_key.lower()
+                    )
+                ):
+                    ok_ex = True
+                    ex_det = dict(prior_det)
+                elif state_canon_key in cls._TRANSIENT_STATE_CHECKED_KEYS and not contemporaneous_ui_state:
+                    ok_ex, ex_det = (False, None)
+                else:
+                    ok_ex, ex_det = (
+                        cls.classify_expected_user_error(
+                            rpc_err_entry,
+                            expected_text,
+                            ui_state=ui_state,
+                            action=action,
+                            flight_recorder=flight_recorder,
+                        )
+                        if call_err
+                        else (False, None)
+                    )
                 matched_flow = None
                 if (
                     not ok_ex
@@ -9424,6 +9505,7 @@ class PlaytesterBugOracle:
         polling_storm_per_min: float = 200.0,
         ui_state: Optional[Dict[str, Any]] = None,
         exemption_tracker: Optional[_UserErrorExemptionTracker] = None,
+        contemporaneous_ui_state: bool = True,
     ) -> List[Path]:
         """Harvest flight-recorder anomalies at session end and write deduplicated bug bundles."""
         self.record_session_flight_calls(calls)
@@ -9436,6 +9518,8 @@ class PlaytesterBugOracle:
             ui_state=ui_state if ui_state is not None else getattr(self, "_last_step_ui_state", None),
             exemptions_out=harvester_exemptions,
             step_num=step_num,
+            contemporaneous_ui_state=contemporaneous_ui_state,
+            verified_by_seq=getattr(self, "_verified_session_flight_seqs", None),
         )
         if harvester_exemptions:
             if getattr(self, "_exemption_tracker", None) is not None:
@@ -10073,6 +10157,8 @@ class PlaytesterRunner:
         )
         if extra_hits:
             candidates.extend(extra_hits)
+        if getattr(self, "oracle", None) is not None and hasattr(self.oracle, "record_verified_flight_seqs"):
+            self.oracle.record_verified_flight_seqs(candidates)
         added = tracker.absorb_hits(candidates, step_num=step_num)
         run_summary = tracker.summary()
         if isinstance(exec_res, dict):
@@ -10336,6 +10422,7 @@ class PlaytesterRunner:
             session=sess or {},
             ui_state=self.last_ui_snapshot if isinstance(self.last_ui_snapshot, dict) else None,
             exemption_tracker=self._ensure_user_error_exemption_state(),
+            contemporaneous_ui_state=False,
         )
 
     def write_server_config(self) -> Path:
