@@ -5271,18 +5271,28 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
             except Exception:
                 pass
         if is_active_val is None and isinstance(active_effects, dict):
+            _passive_fx = set([11, 12, 13, 16, 40, 42, "online", "lopower", "hipower", "medpower", "launcherfitted", "turretfitted"])
             non_online_active = False
             for ek, ev in list(active_effects.items()):
-                if ek in (16, "online"):
+                try:
+                    ek_norm = str(ek).strip().lower()
+                except Exception:
+                    ek_norm = None
+                if ek in _passive_fx or ek_norm in _passive_fx:
                     continue
                 try:
-                    if isinstance(ev, dict):
-                        if ev.get("isActive", True):
+                    if isinstance(ev, bool):
+                        if ev is True:
                             non_online_active = True
                             break
-                    elif getattr(ev, "isActive", True):
-                        non_online_active = True
-                        break
+                    elif isinstance(ev, dict):
+                        if ev.get("isActive") is True or ev.get("active") is True:
+                            non_online_active = True
+                            break
+                    else:
+                        if getattr(ev, "isActive", None) is True or getattr(ev, "active", None) is True:
+                            non_online_active = True
+                            break
                 except Exception:
                     continue
             is_active_val = bool(non_online_active)
@@ -5318,18 +5328,35 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
                         pass
 
         in_react_val = None
+        _now_react = None
+        try:
+            _now_react = int(blue.os.GetSimTime())
+        except Exception:
+            _now_react = None
         for r_src in (btn, ctrl, mod):
             if r_src is None or in_react_val is not None:
                 continue
             try:
                 rv = getattr(r_src, "inReactivationDelay", None)
-                if rv is not None:
-                    in_react_val = bool(rv)
+                if isinstance(rv, bool):
+                    in_react_val = rv
                     break
                 rt = getattr(r_src, "reactivationTimer", None) or getattr(r_src, "reactivation_timer", None)
                 if rt is not None:
-                    in_react_val = bool(rt)
-                    break
+                    if isinstance(rt, (int, float)) and not isinstance(rt, bool):
+                        if rt >= 1e15:
+                            if _now_react is not None:
+                                in_react_val = bool(int(rt) > _now_react)
+                        elif rt <= 0:
+                            in_react_val = False
+                        break
+                    elif isinstance(rt, (tuple, list)) and len(rt) >= 2 and _now_react is not None:
+                        try:
+                            end_ft = int(rt[0]) + int(float(rt[1]) * 10000.0)
+                            in_react_val = bool(end_ft > _now_react)
+                            break
+                        except Exception:
+                            pass
             except Exception:
                 pass
 
@@ -5407,6 +5434,8 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
                 max_range_m = round(m_vel * (m_delay / 1000.0), 1)
 
         mod_name = _module_button_display_name(btn) if btn is not None else _safe_str(getattr(mod, "typeName", "") or "", 128)
+        disallow_dock_val = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "disallowDocking")
+        siege_warp_val = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "siegeModeWarpStatus")
         mod_entry = {
             "item_id": iid,
             "type_id": type_id,
@@ -5420,6 +5449,12 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
             "charge_type_id": charge_type_id,
             "charge_quantity": charge_qty,
         }
+        if disallow_dock_val is not None or siege_warp_val is not None:
+            mod_entry["blocks_dock"] = bool(
+                (disallow_dock_val is not None and disallow_dock_val != 0.0)
+                or (siege_warp_val is not None and siege_warp_val != 0.0)
+            )
+            mod_entry["blocks_move"] = bool(siege_warp_val is not None and siege_warp_val != 0.0)
         if cap_need is not None:
             mod_entry["capacitor_need_gj"] = round(max(0.0, cap_need), 3)
         if mod_cpu is not None and mod_cpu >= 0.0:
@@ -5428,6 +5463,17 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
             mod_entry["power"] = round(mod_power, 3)
         if charge_cap is not None and charge_cap > 0.0:
             mod_entry["charge_capacity"] = round(charge_cap, 3)
+            if charge_type_id is not None:
+                c_vol = _read_godma_attr(charge_obj, state_mgr, dogma_loc, charge_item_key, "volume", 161)
+                if (c_vol is None or c_vol <= 0.0):
+                    try:
+                        import evetypes as _evetypes
+                        if hasattr(_evetypes, "GetVolume"):
+                            c_vol = _coerce_finite_float(_evetypes.GetVolume(int(charge_type_id)))
+                    except Exception:
+                        pass
+                if c_vol is not None and c_vol > 0.0:
+                    mod_entry["charge_capacity_rounds"] = int((charge_cap / c_vol) + 1e-9)
         if is_active_val is not None:
             mod_entry["is_active"] = bool(is_active_val)
         if is_reloading_val is not None:
@@ -6214,6 +6260,20 @@ def _get_state_snapshot(sm):
         if cw_svc is not None:
             wpn_act = None
             wpn_state_val = None
+            idle_states = set([0, 100])
+            cw_idle_attr = getattr(cw_svc, "weaponsTimerStateIdle", None)
+            if cw_idle_attr is not None and not isinstance(cw_idle_attr, bool):
+                try:
+                    idle_states.add(int(cw_idle_attr))
+                except Exception:
+                    pass
+            try:
+                import crimewatch.const as _cw_const
+                const_idle = getattr(_cw_const, "weaponsTimerStateIdle", None)
+                if const_idle is not None and not isinstance(const_idle, bool):
+                    idle_states.add(int(const_idle))
+            except Exception:
+                pass
             if hasattr(cw_svc, "HaveWeaponsTimer"):
                 try:
                     wpn_act = bool(cw_svc.HaveWeaponsTimer())
@@ -6224,16 +6284,20 @@ def _get_state_snapshot(sm):
                     wt_res = cw_svc.GetWeaponsTimers()
                     if isinstance(wt_res, (tuple, list)) and len(wt_res) >= 1:
                         wpn_state_val = wt_res[0]
-                        if wpn_act is None:
-                            idle_v = getattr(cw_svc, "weaponsTimerStateIdle", 0)
-                            wpn_act = bool(wpn_state_val is not None and wpn_state_val != idle_v)
+                        if wpn_act is None and wpn_state_val is not None:
+                            try:
+                                wpn_act = int(wpn_state_val) not in idle_states
+                            except Exception:
+                                wpn_act = "idle" not in str(wpn_state_val).lower()
                 except Exception:
                     pass
             if wpn_state_val is None:
                 wpn_state_val = getattr(cw_svc, "weaponsTimerState", None)
             if wpn_act is None and wpn_state_val is not None:
-                idle_v = getattr(cw_svc, "weaponsTimerStateIdle", 0)
-                wpn_act = bool(wpn_state_val != idle_v)
+                try:
+                    wpn_act = int(wpn_state_val) not in idle_states
+                except Exception:
+                    wpn_act = "idle" not in str(wpn_state_val).lower()
             if wpn_act is not None:
                 timers_state["weapons_timer_active"] = bool(wpn_act)
             if wpn_state_val is not None:

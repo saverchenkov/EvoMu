@@ -481,13 +481,23 @@ def _merge_ui_state_snapshots(
         if k == "inventory_state" and isinstance(v, dict) and isinstance(fallback.get("inventory_state"), dict):
             p_inv = dict(v)
             f_inv = fallback["inventory_state"]
-            cargo_keys = ("cargo_capacity_m3", "cargo_used_m3", "cargo_free_m3", "cargo_item_count")
+            cargo_keys = (
+                "cargo_capacity_m3",
+                "cargo_used_m3",
+                "cargo_free_m3",
+                "cargo_item_count",
+                "cargo_item_quantities",
+            )
             p_cargo = any(p_inv.get(ck) is not None for ck in cargo_keys)
             f_cargo = any(f_inv.get(ck) is not None for ck in cargo_keys)
             if (not p_cargo) and f_cargo:
                 for ck in cargo_keys + ("cargo_items",):
                     if p_inv.get(ck) is None and f_inv.get(ck) is not None:
                         p_inv[ck] = f_inv[ck]
+            elif p_inv.get("cargo_item_quantities") is None and f_inv.get("cargo_item_quantities") is not None:
+                p_inv["cargo_item_quantities"] = f_inv["cargo_item_quantities"]
+            if p_inv.get("hangar_item_quantities") is None and f_inv.get("hangar_item_quantities") is not None:
+                p_inv["hangar_item_quantities"] = f_inv["hangar_item_quantities"]
             merged[k] = p_inv
             continue
         if k == "skills_state":
@@ -6727,7 +6737,6 @@ class PlaytesterBugOracle:
         "structureserviceaccessdenied",
         "quantumcorerequired",
         "keepstarpersystemlimit",
-        "dockingapproach",
         "commands: [",
         "unknownslashcommand",
         "invalidslashargument",
@@ -7061,7 +7070,7 @@ class PlaytesterBugOracle:
         "jumpnotenoughcap": "NotEnoughCapacitor",
         "warptooshort": "WarpTooShort",
         "warpdistancetooshort": "WarpTooShort",
-        "warpdistancetooclose": "WarpTooShort",
+        "warpdistancetooclose": "WarpDistanceTooClose",
         "shipinwarp": "ShipInWarp",
         "shipalreadyinwarp": "ShipInWarp",
         "cantactivateinwarp": "CantActivateInWarp",
@@ -7107,6 +7116,7 @@ class PlaytesterBugOracle:
             "TargetNotLocked",
             "NotEnoughCapacitor",
             "WarpTooShort",
+            "WarpDistanceTooClose",
             "ShipInWarp",
             "CantActivateInWarp",
             "NotEnoughCpu",
@@ -7334,16 +7344,19 @@ class PlaytesterBugOracle:
                     mr = cls._coerce_finite_float(args_tuple[1])
                     if mr is not None and mr >= 0.0:
                         warp_min_range_m = mr
+            if meth_low in ("dock", "cmddock", "cmdstargatejump", "cmdjumpthroughbridge", "cmdjumpbridge", "cmdfleettagtarget", "cmdfollowball", "cmdorbit", "cmdalignto"):
+                target_id = target_id or cls._coerce_positive_int(args_tuple[0])
             elif svc_low in ("dogmaim", "moniker", "bound_object", "superweaponmgr") or svc_low.startswith("n="):
-                if meth_low in (
+                if meth_low in ("setmoduleonline", "onlinemodule", "takemoduleoffline", "loadammo"):
+                    raw_mod_arg = args_tuple[1] if len(args_tuple) >= 2 else args_tuple[0]
+                    if isinstance(raw_mod_arg, (list, tuple)) and len(raw_mod_arg) == 1:
+                        raw_mod_arg = raw_mod_arg[0]
+                    module_id = module_id or cls._coerce_positive_int(raw_mod_arg)
+                elif meth_low in (
                     "overload",
                     "stopoverload",
                     "overloadrack",
                     "stopoverloadrack",
-                    "loadammo",
-                    "setmoduleonline",
-                    "onlinemodule",
-                    "takemoduleoffline",
                     "deactivate",
                     "activateeffect",
                     "loadchargestomodule",
@@ -7357,8 +7370,6 @@ class PlaytesterBugOracle:
                     module_id = module_id or cls._coerce_positive_int(args_tuple[0])
                     if len(args_tuple) >= 3:
                         target_id = target_id or cls._coerce_positive_int(args_tuple[2])
-            elif meth_low in ("dock", "cmddock", "cmdstargatejump", "cmdjumpthroughbridge", "cmdjumpbridge", "cmdfleettagtarget", "cmdfollowball", "cmdorbit", "cmdalignto"):
-                target_id = target_id or cls._coerce_positive_int(args_tuple[0])
 
         act = action if isinstance(action, dict) else {}
         act_type = str(act.get("type") or "").strip().lower() if act else ""
@@ -8089,13 +8100,15 @@ class PlaytesterBugOracle:
         }
 
     @classmethod
-    def _verify_warp_too_short(
+    def _verify_warp_min_distance(
         cls,
         raw_err: str,
         ui_state: Optional[Dict[str, Any]],
         ctx: Dict[str, Any],
+        *,
+        key: str = "WarpTooShort",
     ) -> Tuple[bool, Optional[Dict[str, Any]]]:
-        """Exempt `WarpTooShort` ONLY when destination effective distance < 150,000 m (#1208 fails closed)."""
+        """Exempt `WarpTooShort` / `WarpDistanceTooClose` ONLY when destination effective distance < 150,000 m."""
         if not isinstance(ui_state, dict):
             return False, None
         sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
@@ -8117,7 +8130,7 @@ class PlaytesterBugOracle:
             return False, None
 
         return True, {
-            "key": "WarpTooShort",
+            "key": key,
             "mechanism": "precondition_verified",
             "precondition": "distance_below_min_warp",
             "verified": True,
@@ -8129,6 +8142,58 @@ class PlaytesterBugOracle:
         }
 
     @classmethod
+    def _verify_warp_too_short(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `WarpTooShort` ONLY when destination effective distance < 150,000 m (#1208 fails closed)."""
+        return cls._verify_warp_min_distance(raw_err, ui_state, ctx, key="WarpTooShort")
+
+    @classmethod
+    def _evaluate_in_warp_telemetry(
+        cls,
+        ui_state: Optional[Dict[str, Any]],
+        *,
+        require_in_space: bool = False,
+    ) -> Tuple[bool, Optional[int]]:
+        """Shared strict in-warp check (`mode == 3` or non-contradicting warp flag; never align `mode == 1`)."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
+        if sess.get("stationid") or sess.get("structureid"):
+            return False, None
+        if require_in_space:
+            if space.get("in_space") is not True:
+                return False, None
+        elif space.get("in_space") is False:
+            return False, None
+
+        ego = space.get("ego") if isinstance(space.get("ego"), dict) else None
+        wt = ui_state.get("warp_telemetry") if isinstance(ui_state.get("warp_telemetry"), dict) else None
+        mode_int: Optional[int] = None
+        if ego is not None and ego:
+            mode_val = ego.get("mode")
+            if mode_val is not None and not isinstance(mode_val, bool):
+                try:
+                    mode_int = int(mode_val)
+                except (TypeError, ValueError):
+                    mode_int = None
+            if mode_int is not None and mode_int not in (-1, 3):
+                return False, None
+            fx = {str(x) for x in (ego.get("fx_activations") or ())}
+            has_cache = bool(ego.get("has_warp_dest_cache"))
+            sig_warp = bool(ego.get("signal_in_warp"))
+            ego_in_warp = bool(ego.get("in_warp"))
+            in_warp = (mode_int == 3) or ("effects.Warping" in fx) or has_cache or sig_warp or ego_in_warp
+            return in_warp, mode_int
+        if wt is not None and "in_warp" in wt:
+            return bool(wt.get("in_warp")), None
+        return False, None
+
+    @classmethod
     def _verify_ship_in_warp(
         cls,
         raw_err: str,
@@ -8136,42 +8201,9 @@ class PlaytesterBugOracle:
         ctx: Dict[str, Any],
     ) -> Tuple[bool, Optional[Dict[str, Any]]]:
         """Exempt `ShipInWarp` / `ShipAlreadyInWarp` ONLY when live movement mode confirms ship is in warp."""
-        if not isinstance(ui_state, dict):
+        in_warp, mode_int = cls._evaluate_in_warp_telemetry(ui_state, require_in_space=False)
+        if not in_warp:
             return False, None
-        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
-        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
-        if sess.get("stationid") or sess.get("structureid") or space.get("in_space") is False:
-            return False, None
-
-        ego = space.get("ego") if isinstance(space.get("ego"), dict) else None
-        wt = ui_state.get("warp_telemetry") if isinstance(ui_state.get("warp_telemetry"), dict) else None
-        if ego is not None and ego:
-            mode_val = ego.get("mode")
-            mode_int: Optional[int] = None
-            if mode_val is not None and not isinstance(mode_val, bool):
-                try:
-                    mode_int = int(mode_val)
-                except (TypeError, ValueError):
-                    mode_int = None
-            fx = {str(x) for x in (ego.get("fx_activations") or ())}
-            has_cache = bool(ego.get("has_warp_dest_cache"))
-            sig_warp = bool(ego.get("signal_in_warp"))
-            ego_in_warp = bool(ego.get("in_warp"))
-            in_warp = (
-                (mode_int == 3)
-                or ("effects.Warping" in fx)
-                or has_cache
-                or ((sig_warp or ego_in_warp) and mode_int in (None, -1, 3))
-            )
-            if not in_warp:
-                return False, None
-        elif wt is not None and "in_warp" in wt:
-            if not bool(wt.get("in_warp")):
-                return False, None
-            mode_int = None
-        else:
-            return False, None
-
         return True, {
             "key": "ShipInWarp",
             "mechanism": "precondition_verified",
@@ -8296,9 +8328,22 @@ class PlaytesterBugOracle:
             if abs(cmp_free - rep_avail) > max(2.0, 0.25 * max(abs(cmp_free), abs(rep_avail), 1.0)):
                 return False, None
 
+        meth_low = str(ctx.get("method") or "").lower()
+        is_fitted_mod_rpc = (
+            meth_low in (
+                "setmoduleonline",
+                "onlinemodule",
+                "takemoduleoffline",
+                "activate",
+                "activateeffect",
+                "activateslashmodule",
+            )
+            or (ctx.get("module_id") is not None)
+            or ("modulebutton_" in str(ctx.get("module_hint") or "").lower())
+        )
         mod_need: Optional[float] = None
         has_mod_hint = bool(
-            ctx.get("module_id")
+            is_fitted_mod_rpc
             or ctx.get("module_hint")
             or dvals.get("module")
             or dvals.get("moduleid")
@@ -8307,9 +8352,31 @@ class PlaytesterBugOracle:
         if has_mod_hint:
             mods, is_specific, _, _ = cls._resolve_module_scope_from_ctx(ui_state, ctx)
             needs = [cls._coerce_finite_float(m.get(mod_need_key)) for m in mods]
-            if mods and all(n is not None and n > 0.0 for n in needs):
-                if is_specific or len({round(n, 3) for n in needs if n is not None}) == 1:
+            if is_specific:
+                if (
+                    not mods
+                    or not all(n is not None and n > 0.0 for n in needs)
+                    or len({round(n, 3) for n in needs if n is not None}) != 1
+                ):
+                    return False, None
+                mod_need = needs[0]
+            elif mods:
+                if not all(n is not None and n > 0.0 for n in needs):
+                    return False, None
+                if len({round(n, 3) for n in needs if n is not None}) == 1:
                     mod_need = needs[0]
+                elif rep_need is not None and rep_need > 0.0 and any(
+                    abs(n - rep_need) <= max(1.0, 0.25 * max(n, rep_need))
+                    for n in needs
+                    if n is not None
+                ):
+                    mod_need = rep_need
+                else:
+                    return False, None
+            elif is_fitted_mod_rpc:
+                return False, None
+            elif rep_need is None or rep_need <= 0.0:
+                return False, None
 
         if mod_need is not None and rep_need is not None:
             if abs(mod_need - rep_need) > max(1.0, 0.25 * max(mod_need, rep_need)):
@@ -8564,7 +8631,7 @@ class PlaytesterBugOracle:
 
         raw_nearby = space.get("nearby_balls")
         raw_overview = space.get("overview_entries")
-        if not isinstance(raw_nearby, list) and not isinstance(raw_overview, list):
+        if not isinstance(raw_nearby, list):
             return False, None
 
         entries: List[Dict[str, Any]] = []
@@ -8650,6 +8717,8 @@ class PlaytesterBugOracle:
             or space.get("in_space") is False
         )
         hangar_map = inv_state.get("hangar_item_quantities")
+        if is_docked and not isinstance(hangar_map, dict):
+            return False, None
 
         dvals = ctx["dict_vals"]
         charge_tid: Optional[int] = None
@@ -8672,10 +8741,10 @@ class PlaytesterBugOracle:
                 }
                 if len(ctids) == 1:
                     charge_tid = next(iter(ctids))
-            cap_val = cls._coerce_positive_int(mods[0].get("charge_capacity"))
+            cap_rounds = cls._coerce_positive_int(mods[0].get("charge_capacity_rounds"))
             cur_val = mods[0].get("charge_quantity")
-            if cap_val is not None and isinstance(cur_val, (int, float)) and not isinstance(cur_val, bool):
-                gap = cap_val - int(cur_val)
+            if cap_rounds is not None and isinstance(cur_val, (int, float)) and not isinstance(cur_val, bool):
+                gap = cap_rounds - int(cur_val)
                 if gap > 0:
                     mod_charge_need = gap
 
@@ -8692,8 +8761,6 @@ class PlaytesterBugOracle:
             if is_docked and isinstance(hangar_map, dict):
                 avail += cls._lookup_type_qty(hangar_map, charge_tid)
         else:
-            if is_docked and not isinstance(hangar_map, dict):
-                return False, None
             total_cargo = sum(max(0, int(v)) for v in cargo_map.values() if isinstance(v, (int, float)) and not isinstance(v, bool))
             total_hangar = (
                 sum(max(0, int(v)) for v in hangar_map.values() if isinstance(v, (int, float)) and not isinstance(v, bool))
@@ -8713,9 +8780,11 @@ class PlaytesterBugOracle:
                 except (TypeError, ValueError):
                     pass
 
-        if needed_qty is not None and needed_qty > 0:
-            if avail >= needed_qty:
+        if rep_need is not None and rep_need > 0:
+            if avail >= rep_need:
                 return False, None
+        elif mod_charge_need is not None and mod_charge_need > 0 and avail == 0:
+            pass
         elif avail > 0:
             return False, None
 
@@ -8765,38 +8834,9 @@ class PlaytesterBugOracle:
         ctx: Dict[str, Any],
     ) -> Tuple[bool, Optional[Dict[str, Any]]]:
         """Exempt `CantActivateInWarp` ONLY when ship is in space and actively warping (`mode == 3`, NOT aligning `mode == 1`)."""
-        if not isinstance(ui_state, dict):
+        in_warp, mode_int = cls._evaluate_in_warp_telemetry(ui_state, require_in_space=True)
+        if not in_warp:
             return False, None
-        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
-        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
-        if sess.get("stationid") or sess.get("structureid") or space.get("in_space") is not True:
-            return False, None
-
-        ego = space.get("ego") if isinstance(space.get("ego"), dict) else None
-        wt = ui_state.get("warp_telemetry") if isinstance(ui_state.get("warp_telemetry"), dict) else None
-        mode_int: Optional[int] = None
-        if ego is not None and ego:
-            mode_val = ego.get("mode")
-            if mode_val is not None and not isinstance(mode_val, bool):
-                try:
-                    mode_int = int(mode_val)
-                except (TypeError, ValueError):
-                    mode_int = None
-            if mode_int is not None and mode_int not in (-1, 3):
-                return False, None
-            fx = {str(x) for x in (ego.get("fx_activations") or ())}
-            has_cache = bool(ego.get("has_warp_dest_cache"))
-            sig_warp = bool(ego.get("signal_in_warp"))
-            ego_in_warp = bool(ego.get("in_warp"))
-            in_warp = (mode_int == 3) or ("effects.Warping" in fx) or has_cache or sig_warp or ego_in_warp
-            if not in_warp:
-                return False, None
-        elif wt is not None and "in_warp" in wt:
-            if not bool(wt.get("in_warp")):
-                return False, None
-        else:
-            return False, None
-
         return True, {
             "key": "CantActivateInWarp",
             "mechanism": "precondition_verified",
@@ -8818,16 +8858,22 @@ class PlaytesterBugOracle:
             return False, None
         sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
         space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
-        if sess.get("stationid") or sess.get("structureid") or space.get("in_space") is False:
+        if sess.get("stationid") or sess.get("structureid") or space.get("in_space") is not True:
             return False, None
 
         timers = ui_state.get("timers_state") if isinstance(ui_state.get("timers_state"), dict) else ui_state
         wt_active = timers.get("weapons_timer_active")
-        wt_state = str(timers.get("weapons_timer_state") or "").strip()
-        wt_state_low = wt_state.lower()
-        if wt_active is not True:
+        wt_state_raw = timers.get("weapons_timer_state")
+        if wt_active is not True or isinstance(wt_state_raw, bool):
             return False, None
-        if wt_state_low and ("idle" in wt_state_low or wt_state_low in ("none", "inactive", "expired")):
+        if isinstance(wt_state_raw, (int, float)) and int(wt_state_raw) in (0, 100):
+            return False, None
+        wt_state = str(wt_state_raw or "").strip() if wt_state_raw is not None else ""
+        wt_state_low = wt_state.lower()
+        if wt_state_low and (
+            "idle" in wt_state_low
+            or wt_state_low in ("0", "100", "none", "inactive", "expired")
+        ):
             return False, None
 
         return True, {
@@ -8835,9 +8881,39 @@ class PlaytesterBugOracle:
             "mechanism": "precondition_verified",
             "precondition": "crimewatch_weapons_timer_active",
             "verified": True,
-            "weapons_timer_state": wt_state or None,
+            "weapons_timer_state": wt_state_raw if wt_state_raw is not None else None,
             "detail": raw_err[:240],
         }
+
+    _BLOCKING_MODULE_NAME_MARKERS = (
+        "bastion",
+        "siege",
+        "industrial core",
+        "industrial reconfiguration",
+        "triage",
+        "cynosural",
+        "micro jump",
+        "doomsday",
+        "lance",
+        "nexus invulnerability",
+        "p.a.n.i.c",
+    )
+
+    @classmethod
+    def _is_blocking_module(cls, m: Dict[str, Any], *, block_field: str, require_explicit: bool) -> bool:
+        if m.get("is_active") is not True:
+            return False
+        explicit_flag = m.get(block_field)
+        if explicit_flag is False:
+            return False
+        if explicit_flag is True or m.get("is_immobilizing") is True:
+            return True
+        if block_field == "blocks_dock" and m.get("disallow_docking") is True:
+            return True
+        mname = str(m.get("name") or "").strip().lower()
+        if mname:
+            return any(tok in mname for tok in cls._BLOCKING_MODULE_NAME_MARKERS)
+        return not require_explicit
 
     @classmethod
     def _verify_active_blocking_module(
@@ -8848,14 +8924,29 @@ class PlaytesterBugOracle:
         *,
         key: str,
         precondition: str,
+        block_field: str = "blocks_dock",
     ) -> Tuple[bool, Optional[Dict[str, Any]]]:
-        """Exempt `CantDockWhileModuleActive` / `CantMoveWhileModuleActive` ONLY in space with an active module."""
+        """Exempt `CantDockWhileModuleActive` / `CantMoveWhileModuleActive` ONLY in space with an active blocking module."""
         if not isinstance(ui_state, dict):
             return False, None
         sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
         space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
         if sess.get("stationid") or sess.get("structureid") or space.get("in_space") is not True:
             return False, None
+
+        ego = space.get("ego") if isinstance(space.get("ego"), dict) else {}
+        if block_field == "blocks_move" and (
+            ego.get("lance_caster_lock") is True or ego.get("immobilized") is True
+        ):
+            return True, {
+                "key": key,
+                "mechanism": "precondition_verified",
+                "precondition": precondition,
+                "verified": True,
+                "module_type_id": None,
+                "active_module_count": 0,
+                "detail": raw_err[:240],
+            }
 
         ship_state = ui_state.get("ship_state") if isinstance(ui_state.get("ship_state"), dict) else ui_state
         raw_mods = ship_state.get("modules")
@@ -8872,10 +8963,14 @@ class PlaytesterBugOracle:
                 m
                 for m in mods
                 if cls._coerce_positive_int(m.get("type_id")) == req_type_id
-                and m.get("is_active") is True
+                and cls._is_blocking_module(m, block_field=block_field, require_explicit=False)
             ]
         else:
-            active_mods = [m for m in mods if m.get("is_active") is True]
+            active_mods = [
+                m
+                for m in mods
+                if cls._is_blocking_module(m, block_field=block_field, require_explicit=True)
+            ]
 
         if not active_mods:
             return False, None
@@ -8904,6 +8999,7 @@ class PlaytesterBugOracle:
             ctx,
             key="CantDockWhileModuleActive",
             precondition="active_module_blocks_dock",
+            block_field="blocks_dock",
         )
 
     @classmethod
@@ -8920,6 +9016,7 @@ class PlaytesterBugOracle:
             ctx,
             key="CantMoveWhileModuleActive",
             precondition="active_module_blocks_move",
+            block_field="blocks_move",
         )
 
     @classmethod
@@ -8991,12 +9088,7 @@ class PlaytesterBugOracle:
         ctx: Dict[str, Any],
     ) -> Tuple[bool, Optional[Dict[str, Any]]]:
         """Exempt `WarpDistanceTooClose` ONLY when target effective distance < 150,000 m."""
-        ok, meta = cls._verify_warp_too_short(raw_err, ui_state, ctx)
-        if not ok or meta is None:
-            return False, None
-        updated = dict(meta)
-        updated["key"] = "WarpDistanceTooClose"
-        return True, updated
+        return cls._verify_warp_min_distance(raw_err, ui_state, ctx, key="WarpDistanceTooClose")
 
     @classmethod
     def _verify_space_perimeter_shortfall(
@@ -9077,8 +9169,10 @@ class PlaytesterBugOracle:
             return False, None
         resolved_tid, target_dist_m = resolved_dist
 
-        max_dist_m = cls._coerce_finite_float(dvals.get("maxdist"))
-        if max_dist_m is None or max_dist_m <= 0.0:
+        rep_max_dist = cls._coerce_finite_float(dvals.get("maxdist"))
+        if rep_max_dist is not None and rep_max_dist > 0.0:
+            max_dist_m = max(cls._MAX_PERIMETER_DISTANCE_M, rep_max_dist)
+        else:
             max_dist_m = cls._MAX_PERIMETER_DISTANCE_M
 
         if target_dist_m <= max_dist_m:
@@ -10733,7 +10827,6 @@ class PlaytesterBugOracle:
         "sessionchangeinprogress",
         "shipalreadystopped",
         "targetalreadylocked",
-        "cantdockwhile",
         "warpcancelled",
     )
 
