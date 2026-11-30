@@ -9350,6 +9350,133 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
             )
         )
 
+    def test_r4_findings_ansiblex_posmgr_system_scoping_and_p2_checks(self):
+        # BF-1539-T3D-R4-01: CmdJumpThroughStructureStargate resolves target_id from args[0] and structure_service="jump_bridge" (no selected_item needed)
+        jb_acl_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30004759},
+            "structures_state": {
+                "solar_system_id": 30004759,
+                "dockable_structures_loaded": True,
+                "dockable_structure_ids": [],
+                "structures_by_id": {
+                    "1001000001051": {"structure_id": 1001000001051, "type_id": 35841, "group_id": 2017, "solar_system_id": 30004759, "state": "ShieldVulnerable", "acl_denied": True},
+                    "1001000001053": {"structure_id": 1001000001053, "type_id": 35841, "group_id": 2017, "solar_system_id": 30004759, "state": "NoCore", "state_id": 101, "quantum_core_installed": False},
+                },
+            },
+        }
+        self._assert_verified(
+            {"service": "structureJumpBridgeMgr", "method": "CmdJumpThroughStructureStargate", "args": "(1001000001051,)", "error": "UserError('StructureServiceAccessDenied', {})"},
+            jb_acl_state,
+            expected_key="StructureServiceAccessDenied",
+        )
+        self._assert_verified(
+            {"service": "structureJumpBridgeMgr", "method": "CmdJumpThroughStructureStargate", "args": "(1001000001053,)", "error": "UserError('StructureNotOperational', {})"},
+            jb_acl_state,
+            expected_key="StructureNotOperational",
+        )
+
+        # BF-1539-T3D-R4-02: posMgr.AnchorStructure with unindexed item_id (category_id=None) in Jita fails closed on CantDeployBlocked / TooCloseToStructureOrStation, verifies DeploymentTooCloseToGate
+        jita_posmgr_state = {
+            "session": {"charid": 42, "solarsystemid": 30000142, "shipid": 2002},
+            "space": {
+                "in_space": True,
+                "solar_system_id": 30000142,
+                "deployment_min_distances": {"station_center_m": 50000.0, "gate_center_m": 45000.0},
+                "deployment_entity": {"is_deploying": True, "blocked": True},
+            },
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "posMgr", "method": "AnchorStructure", "args": "(79999,)", "error": "UserError('CantDeployBlocked', {})"},
+                "",
+                ui_state=jita_posmgr_state,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "posMgr", "method": "AnchorStructure", "args": "(79999,)", "error": "UserError('TooCloseToStructureOrStation', {})"},
+                "",
+                ui_state=jita_posmgr_state,
+            )
+        )
+        self._assert_verified(
+            {"service": "posMgr", "method": "AnchorStructure", "args": "(79999,)", "error": "UserError('DeploymentTooCloseToGate', {})"},
+            jita_posmgr_state,
+            expected_key="DeploymentTooCloseToGate",
+        )
+
+        # BF-1539-T3D-R4-03: Missing solar_system_id without in_space/ball_rec fails closed on KeepstarPerSystemLimit and docking_allowed=False
+        missing_sys_ks_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30004759},
+            "structures_state": {
+                "xlarge_citadel_ids_in_system": [1001000001070],
+                "structures_by_id": {"1001000001070": {"structure_id": 1001000001070, "type_id": 35834, "group_id": 1657, "rig_size": 4, "state": "ShieldVulnerable"}},
+            },
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDeployment", "method": "Anchor", "args": "(35834,)", "error": "UserError('KeepstarPerSystemLimit', {})"},
+                "",
+                ui_state=missing_sys_ks_state,
+            )
+        )
+        in_ball_ks_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30004759, "nearby_balls": [{"item_id": 1001000001070, "type_id": 35834, "group_id": 1657, "rig_size": 4, "category_id": 65}]},
+        }
+        self._assert_verified(
+            {"service": "structureDeployment", "method": "Anchor", "args": "(35834,)", "error": "UserError('KeepstarPerSystemLimit', {})"},
+            in_ball_ks_state,
+            expected_key="KeepstarPerSystemLimit",
+        )
+        missing_sys_dock_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30004759},
+            "structures_state": {
+                "dockable_structures_loaded": True,
+                "dockable_structure_ids": [],
+                "structures_by_id": {"1001000001071": {"structure_id": 1001000001071, "type_id": 35832, "group_id": 1657, "state": "ShieldVulnerable", "docking_allowed": False}},
+            },
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDocking", "method": "Dock", "args": "(1001000001071,)", "error": "UserError('StructureDockingDenied', {})"},
+                "",
+                ui_state=missing_sys_dock_state,
+            )
+        )
+        in_ball_dock_state = dict(missing_sys_dock_state)
+        in_ball_dock_state["space"] = {"in_space": True, "solar_system_id": 30004759, "nearby_balls": [{"item_id": 1001000001071, "type_id": 35832, "group_id": 1657, "category_id": 65}]}
+        self._assert_verified(
+            {"service": "structureDocking", "method": "Dock", "args": "(1001000001071,)", "error": "UserError('StructureDockingDenied', {})"},
+            in_ball_dock_state,
+            expected_key="StructureServiceAccessDenied",
+        )
+
+        # P2 #1, #2, #4: _ball_surface_distance_m prefers center_distance_m - radius_m; non-cored types fail closed; medical module-backed service works
+        self.assertEqual(self.oracle._ball_surface_distance_m({"center_distance_m": 400000.0, "radius_m": 250000.0, "distance_m": 5000.0}), 150000.0)
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureControl", "method": "TakeControl", "args": "(1001000001080,)", "error": "UserError('QuantumCoreRequired', {})"},
+                "",
+                ui_state={"session": {"charid": 42, "solarsystemid": 30004759}, "structures_state": {"structures_by_id": {"1001000001080": {"structure_id": 1001000001080, "type_id": 32458, "solar_system_id": 30004759, "state": "ShieldVulnerable", "quantum_core_installed": False}}}},
+            )
+        )
+        self._assert_verified(
+            {"service": "structureSettings", "method": "CharacterCheckService", "args": "(1001000001081, 6)", "error": "UserError('StructureServiceAccessDenied', {})"},
+            {"session": {"charid": 42, "solarsystemid": 30004759}, "structures_state": {"structures_by_id": {"1001000001081": {"structure_id": 1001000001081, "type_id": 35832, "group_id": 1657, "solar_system_id": 30004759, "state": "ShieldVulnerable", "online_services": ["market"], "quantum_core_installed": True}}}},
+            expected_key="StructureServiceAccessDenied",
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureSettings", "method": "CharacterCheckService", "args": "(1001000001081, 6)", "error": "UserError('StructureServiceAccessDenied', {})"},
+                "",
+                ui_state={"session": {"charid": 42, "solarsystemid": 30004759}, "structures_state": {"structures_by_id": {"1001000001081": {"structure_id": 1001000001081, "type_id": 35832, "group_id": 1657, "solar_system_id": 30004759, "state": "ShieldVulnerable", "online_services": ["medical"], "quantum_core_installed": True}}}},
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

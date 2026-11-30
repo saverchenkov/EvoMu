@@ -10324,10 +10324,12 @@ class TestHookTrack3dStructureAndDeployTelemetry(unittest.TestCase):
             self.assertNotIn("docking_allowed", cur_rec)
             self.assertEqual(cur_rec["online_services"], ["market"])
 
-        # BF-1539-T3D-R3-01 & R3-04: KeyVal dockableStructures/currentStructure never stamps FLEX/off-system non-dockable, and non-ASCII/raising services never crash
+        # BF-1539-T3D-R3-01, R3-04 & R4-03: KeyVal dockableStructures/currentStructure never stamps FLEX/off-system/None, off-system/no-sys Keepstar stays excluded from xlarge_citadel_ids_in_system, and non-ASCII/raising services never crash
         flex_sid = 1001000007777
         other_sys_sid = 1001000008888
         ok_sys_sid = 1001000006666
+        none_dock_sid = 1001000009998
+        nosys_ks_sid = 1001000009999
         kv_cur = types.SimpleNamespace(structureID=ok_sys_sid, typeID=35832, groupID=1657, solarSystemID=30004759, powerState="NotOperational\u00e9", state="NoCore", services={5: 1})
         class _RaisingPropSvc(object):
             @property
@@ -10340,8 +10342,9 @@ class TestHookTrack3dStructureAndDeployTelemetry(unittest.TestCase):
                         flex_sid: {"structureID": flex_sid, "typeID": 35841, "groupID": 2017, "solarSystemID": 30004759, "state": "ShieldVulnerable"},
                         other_sys_sid: {"structureID": other_sys_sid, "typeID": 35832, "groupID": 1657, "solarSystemID": 30000144, "state": "ShieldVulnerable"},
                         ok_sys_sid: {"structureID": ok_sys_sid, "typeID": 35832, "groupID": 1657, "solarSystemID": 30004759, "state": "ShieldVulnerable"},
+                        nosys_ks_sid: {"structureID": nosys_ks_sid, "typeID": 35834, "groupID": 1657, "rigSize": 4, "state": "ShieldVulnerable"},
                     },
-                    dockableStructures={30004759: {ok_sys_sid: types.SimpleNamespace(structureID=ok_sys_sid)}},
+                    dockableStructures={30004759: {ok_sys_sid: types.SimpleNamespace(structureID=ok_sys_sid), none_dock_sid: None}},
                 ),
                 "structureServices": types.SimpleNamespace(currentStructure={ok_sys_sid: kv_cur}),
                 "corp": _RaisingPropSvc(),
@@ -10362,6 +10365,7 @@ class TestHookTrack3dStructureAndDeployTelemetry(unittest.TestCase):
         self.assertTrue(st_r3["structures_by_id"][str(ok_sys_sid)]["docking_allowed"])
         self.assertNotIn("docking_allowed", st_r3["structures_by_id"][str(flex_sid)])
         self.assertNotIn("docking_allowed", st_r3["structures_by_id"][str(other_sys_sid)])
+        self.assertNotIn(nosys_ks_sid, st_r3["xlarge_citadel_ids_in_system"])
         self.assertEqual(st_r3["structures_by_id"][str(ok_sys_sid)]["power_state"], "NotOperational\u00e9")
 
 

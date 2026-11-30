@@ -6076,7 +6076,7 @@ def _collect_cached_structures_and_corp_state(sm, sess_dict, bp_structs):
                     if isinstance(dcand, dict):
                         for dk, dv in dcand.items():
                             d_i = _coerce_optional_int(dk)
-                            if d_i is not None and d_i > 0 and dv is not False and dv != 0:
+                            if d_i is not None and d_i > 0 and dv is not None and dv is not False and dv != 0:
                                 dockable_set.add(d_i)
                     else:
                         for did in dcand:
@@ -6128,11 +6128,15 @@ def _collect_cached_structures_and_corp_state(sm, sess_dict, bp_structs):
         st_state = _safe_str(srec.get("state") or "", 48).strip().lower()
         st_sid = _coerce_optional_int(srec.get("state_id"))
         is_xl = (stid in _XLARGE_CITADEL_TYPES) or (sgrp == 1657 and srig == 4)
+        same_sys_xl = cur_sys_i is not None and (
+            st_sys == cur_sys_i
+            or (st_sys is None and (srec.get("structure_id") == cur_sid or srec.get("in_space") is True))
+        )
         if (
             is_xl
             and st_state != "destroyed"
             and st_sid != 0
-            and (cur_sys_i is None or st_sys is None or st_sys == cur_sys_i)
+            and same_sys_xl
         ):
             xlarge_ids.append(int(srec["structure_id"]))
     xlarge_ids.sort()
