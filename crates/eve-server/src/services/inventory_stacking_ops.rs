@@ -297,14 +297,15 @@ fn enforce_container_chain_policies(
                 && !eve_db::corp_roles::has_role(role_mask, eve_db::corp_roles::ROLE_DIRECTOR)
                 && (role_mask & container_take) == 0
             {
-                return Err(BridgeRpcError {
-                    code: "CorpRoleDenied".into(),
-                    message: format!(
-                        "Character {char_id} lacks container take role in division {}",
-                        div_idx + 1
-                    ),
-                    client_error: None,
-                });
+                let msg = format!(
+                    "Character {char_id} lacks container take role in division {}",
+                    div_idx + 1
+                );
+                return Err(BridgeRpcError::with_client_error(
+                    "CorpRoleDenied",
+                    msg,
+                    eve_proto::ClientError::user(eve_proto::UserErrorKey::CrpAccessDenied),
+                ));
             }
         }
         if policy.reject_alsc_locked && snap.is_item_in_alsc_lock(anc.item_id) {
@@ -732,8 +733,8 @@ fn resolve_authorized_corp_stack_owner_in_snap(
         let msg = "NPC or non-corporate characters cannot access corporation hangars".to_string();
         return Err(BridgeRpcError::with_client_error(
             "CorpRoleDenied",
-            msg.clone(),
-            eve_proto::ClientError::CustomInfo(msg),
+            msg,
+            eve_proto::ClientError::user(eve_proto::UserErrorKey::CrpAccessDenied),
         ));
     }
 
@@ -745,8 +746,8 @@ fn resolve_authorized_corp_stack_owner_in_snap(
             );
             return Err(BridgeRpcError::with_client_error(
                 "CorpRoleDenied",
-                msg.clone(),
-                eve_proto::ClientError::CustomInfo(msg),
+                msg,
+                eve_proto::ClientError::user(eve_proto::UserErrorKey::CrpAccessDenied),
             ));
         }
     }
@@ -755,16 +756,16 @@ fn resolve_authorized_corp_stack_owner_in_snap(
         let msg = format!("Corporation {corp_id} not found");
         return Err(BridgeRpcError::with_client_error(
             "CorpRoleDenied",
-            msg.clone(),
-            eve_proto::ClientError::CustomInfo(msg),
+            msg,
+            eve_proto::ClientError::user(eve_proto::UserErrorKey::CrpAccessDenied),
         ));
     };
     if eve_db::corp_actor::is_excluded_corp_member(corp, char_id) {
         let msg = format!("Character {char_id} is not a member of corporation {corp_id}");
         return Err(BridgeRpcError::with_client_error(
             "CorpRoleDenied",
-            msg.clone(),
-            eve_proto::ClientError::CustomInfo(msg),
+            msg,
+            eve_proto::ClientError::user(eve_proto::UserErrorKey::CrpAccessDenied),
         ));
     }
 
@@ -827,8 +828,8 @@ fn resolve_authorized_corp_stack_owner_in_snap(
         };
         return Err(BridgeRpcError::with_client_error(
             "CorpRoleDenied",
-            msg.clone(),
-            eve_proto::ClientError::CustomInfo(msg),
+            msg,
+            eve_proto::ClientError::user(eve_proto::UserErrorKey::CrpAccessDenied),
         ));
     }
 

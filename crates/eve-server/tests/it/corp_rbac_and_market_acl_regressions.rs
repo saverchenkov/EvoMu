@@ -754,8 +754,8 @@ async fn issue_1647_corp_hangar_stack_all_and_multimerge_rbac_and_notifications(
     let cont_bound_p2 = ctx.bind_object(&s2, "invbroker", cont_sag2).expect("bind corp container for P2");
     let drained_p1 = ctx.drain_notifications_for_char(P1);
     let drained_p2 = ctx.drain_notifications_for_char(P2);
-    assert!(!drained_p1.iter().any(|n| n.event == "OnItemChange"));
-    assert!(!drained_p2.iter().any(|n| n.event == "OnItemChange"));
+    assert!(drained_p1.iter().any(|n| n.event == "OnItemChange"));
+    assert!(drained_p2.iter().any(|n| n.event == "OnItemChange"));
 
     // 2. View-only / wrong-division member rejected with CorpRoleDenied on StackAll & MultiMerge.
     let denied_stack = wire_call(

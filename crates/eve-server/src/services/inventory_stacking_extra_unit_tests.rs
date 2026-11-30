@@ -2204,6 +2204,7 @@ fn corp_hangar_stack_all_and_multimerge_enforce_take_roles_containers_offices_an
     // Has Container Take 2 only (lacks Hangar Take 2) -> CorpRoleDenied on corp-owned container items.
     ctx.db.with_mut_snapshot(|snap| {
         snap.corp_governance.get_mut(&corp_id).unwrap().pending_role_grants.clear();
+        snap.corp_role_assignments.remove(&(corp_id, mem_id));
         snap.corporations.get_mut(&corp_id).unwrap().member_roles.insert(
             mem_id,
             eve_db::corp_roles::ROLE_CONTAINER_CAN_TAKE[1],
