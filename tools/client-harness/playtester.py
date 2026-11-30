@@ -7663,6 +7663,10 @@ class PlaytesterBugOracle:
                 "ModuleAlreadyActive",
                 "ModuleInReactivationDelay",
                 "CannotLoadNotEnoughCharges",
+                "FittingValidationFailed",
+                "FittingHasSkillPrerequisites",
+                "SkillPrerequisiteNotMet",
+                "CantFitToMany",
             ):
                 if act_target:
                     m_mb = re.match(r"^(?:.*/)?ModuleButton_(\d+)$", act_target)
@@ -7898,17 +7902,8 @@ class PlaytesterBugOracle:
             return False, None
 
         dvals = ctx["dict_vals"]
-        req_vol = None
-        for vk in ("volume", "required", "itemvolume", "space"):
-            cand_v = cls._coerce_finite_float(dvals.get(vk))
-            if cand_v is not None and cand_v > 0.0:
-                req_vol = cand_v
-                break
-        if req_vol is None:
-            act_v = cls._coerce_finite_float((ctx["action"] or {}).get("volume_m3"))
-            if act_v is not None and act_v > 0.0:
-                req_vol = act_v
-        if req_vol is None and ctx.get("item_id") is not None:
+        local_req_vol: Optional[float] = None
+        if ctx.get("item_id") is not None:
             imeta = inv_state.get("item_metadata_by_id") if isinstance(inv_state.get("item_metadata_by_id"), dict) else {}
             mrec = imeta.get(str(ctx["item_id"])) if isinstance(imeta.get(str(ctx["item_id"])), dict) else None
             if mrec is not None:
@@ -7919,9 +7914,23 @@ class PlaytesterBugOracle:
                 src_qty = cls._coerce_positive_int(mrec.get("quantity"))
                 if uvol is not None and uvol > 0.0:
                     if explicit_qty is not None:
-                        req_vol = uvol * float(explicit_qty)
+                        local_req_vol = uvol * float(explicit_qty)
                     elif src_qty == 1:
-                        req_vol = uvol
+                        local_req_vol = uvol
+
+        act_v = cls._coerce_finite_float((ctx["action"] or {}).get("volume_m3"))
+        if act_v is not None and act_v <= 0.0:
+            act_v = None
+        dvals_vol = None
+        for vk in ("volume", "required", "itemvolume", "space"):
+            cand_v = cls._coerce_finite_float(dvals.get(vk))
+            if cand_v is not None and cand_v > 0.0:
+                dvals_vol = cand_v
+                break
+        if local_req_vol is not None and dvals_vol is not None:
+            if dvals_vol > local_req_vol + max(1.0, 0.1 * local_req_vol):
+                return False, None
+        req_vol = local_req_vol if local_req_vol is not None else (act_v if act_v is not None else dvals_vol)
 
         rep_avail = None
         for ak in ("available", "free", "volumeavailable"):
@@ -9600,7 +9609,7 @@ class PlaytesterBugOracle:
         *,
         matched_mod: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, int]:
-        """Collect explicit `{str(skill_type_id): required_level}` from error, item metadata, or skills metadata."""
+        """Collect `{str(skill_type_id): required_level}` strictly from local client telemetry (never server error payloads)."""
         reqs: Dict[str, int] = {}
         dvals = ctx["dict_vals"]
 
@@ -9612,27 +9621,6 @@ class PlaytesterBugOracle:
                 lv_i = cls._coerce_positive_int(lv)
                 if sid_i is not None and lv_i is not None and 1 <= lv_i <= 5:
                     reqs[str(sid_i)] = max(reqs.get(str(sid_i), 0), lv_i)
-
-        for dk in ("required_skills", "requiredskills", "skills", "missing_skills", "prereqs"):
-            _absorb_req_dict(dvals.get(dk))
-
-        req_sid = cls._coerce_positive_int(
-            dvals.get("requiredskill") or dvals.get("prereq") or dvals.get("skill")
-        )
-        req_lv = cls._coerce_positive_int(dvals.get("requiredlevel") or dvals.get("level"))
-        if req_sid is not None and req_lv is not None and 1 <= req_lv <= 5:
-            reqs[str(req_sid)] = max(reqs.get(str(req_sid), 0), req_lv)
-
-        m_mff = cls._MODULE_FIT_MISSING_SKILL_RE.search(raw_err or "")
-        if m_mff:
-            mff_lv = int(m_mff.group(2))
-            if 1 <= mff_lv <= 5:
-                reqs[str(int(m_mff.group(1)))] = max(reqs.get(str(int(m_mff.group(1))), 0), mff_lv)
-        for m_sk in re.finditer(r"(?:required\s+skill|prerequisite\s+skill|skill)\s+(\d+)\s+(?:at\s+)?level\s+(\d+)", raw_err or "", flags=re.IGNORECASE):
-            sid_m = int(m_sk.group(1))
-            lv_m = int(m_sk.group(2))
-            if sid_m > 0 and 1 <= lv_m <= 5:
-                reqs[str(sid_m)] = max(reqs.get(str(sid_m), 0), lv_m)
 
         inv_state = ui_state.get("inventory_state") if isinstance(ui_state.get("inventory_state"), dict) else {}
         imeta = inv_state.get("item_metadata_by_id") if isinstance(inv_state.get("item_metadata_by_id"), dict) else {}
@@ -9651,6 +9639,9 @@ class PlaytesterBugOracle:
         cand_tids: List[int] = []
         if ctx.get("skill_type_id") is not None:
             cand_tids.append(ctx["skill_type_id"])
+        mod_tid = cls._coerce_positive_int((matched_mod or {}).get("type_id"))
+        if mod_tid is not None and mod_tid not in cand_tids:
+            cand_tids.append(mod_tid)
         for dk in ("skilltypeid", "typeid", "moduletypeid"):
             tv = cls._coerce_positive_int(dvals.get(dk))
             if tv is not None and tv not in cand_tids:
@@ -9779,6 +9770,9 @@ class PlaytesterBugOracle:
             }
 
         if space.get("in_space") is True:
+            imeta_sp = inv_state.get("item_metadata_by_id") if isinstance(inv_state.get("item_metadata_by_id"), dict) else {}
+            if str(req_id) in imeta_sp:
+                return False, None
             raw_nearby = space.get("nearby_balls")
             if not isinstance(raw_nearby, list):
                 return False, None
@@ -9792,17 +9786,30 @@ class PlaytesterBugOracle:
                 and req_id in {cls._coerce_positive_int(x) for x in space["ballpark_item_ids"]}
             )
             if matched_ball is None:
-                if in_grid_ids or not cls._is_space_grid_complete(space, by_id=True):
+                if (
+                    in_grid_ids
+                    or not cls._is_space_grid_complete(space, by_id=True)
+                    or inv_state.get("active_ship_inventory_complete") is not True
+                    or bool(inv_state.get("item_metadata_truncated"))
+                ):
                     return False, None
                 precond = "container_absent_from_grid"
             else:
                 dist_m = cls._coerce_finite_float(matched_ball.get("distance_m"))
                 b_owner = cls._coerce_positive_int(matched_ball.get("owner_id"))
+                b_cat = cls._coerce_positive_int(matched_ball.get("category_id"))
+                b_grp = cls._coerce_positive_int(matched_ball.get("group_id"))
                 if matched_ball.get("acl_denied") is True:
                     precond = "container_acl_denied"
                 elif dist_m is not None and dist_m > cls._MAX_PERIMETER_DISTANCE_M:
                     precond = "container_outside_2500m"
-                elif b_owner is not None and char_id is not None and b_owner != char_id:
+                elif (
+                    b_owner is not None
+                    and char_id is not None
+                    and b_owner != char_id
+                    and b_grp in (340, 448)
+                    and b_cat != 6
+                ):
                     precond = "foreign_container"
                 else:
                     return False, None
@@ -9896,9 +9903,7 @@ class PlaytesterBugOracle:
         if ball is not None:
             b_cat = cls._coerce_positive_int(ball.get("category_id"))
             b_grp = cls._coerce_positive_int(ball.get("group_id"))
-            if b_cat == 65 and (
-                ball.get("dockable") is False or ball.get("acl_denied") is True or ball.get("reinforced") is True
-            ):
+            if b_cat == 65 and (ball.get("dockable") is False or ball.get("acl_denied") is True):
                 return True, {
                     "key": "DockingRequestDenied",
                     "mechanism": "precondition_verified",
@@ -10033,9 +10038,10 @@ class PlaytesterBugOracle:
         ego = space.get("ego") if isinstance(space.get("ego"), dict) else {}
         if ego.get("is_cloaked") is True or ego.get("decloak_delay_active") is True:
             return True, {"key": "TargetingFailed", "mechanism": "precondition_verified", "precondition": "self_cloaked", "verified": True, "detail": raw_err[:240]}
-        if ego.get("is_tethered") is True:
-            return True, {"key": "TargetingFailed", "mechanism": "precondition_verified", "precondition": "self_tethered", "verified": True, "detail": raw_err[:240]}
-        if ego.get("is_ecm_jammed") is True:
+        raw_jammers = ego.get("ecm_jammer_ids")
+        jammer_ids = {cls._coerce_positive_int(x) for x in raw_jammers} if isinstance(raw_jammers, list) else set()
+        jammer_ids.discard(None)
+        if jammer_ids and tgt_id is not None and tgt_id not in jammer_ids:
             return True, {"key": "TargetingFailed", "mechanism": "precondition_verified", "precondition": "self_ecm_jammed", "verified": True, "detail": raw_err[:240]}
         if cls._coerce_int(ego.get("mode")) == 3:
             return True, {"key": "TargetingFailed", "mechanism": "precondition_verified", "precondition": "self_in_warp", "verified": True, "detail": raw_err[:240]}
@@ -10122,8 +10128,18 @@ class PlaytesterBugOracle:
                 return True, {"key": "InvalidTarget", "mechanism": "precondition_verified", "precondition": "non_asteroid_for_mining_module", "verified": True, "target_id": tgt_id, "detail": raw_err[:240]}
             if (m_grp == 1122 or "salvager" in m_name) and b_grp is not None and b_grp != 186:
                 return True, {"key": "InvalidTarget", "mechanism": "precondition_verified", "precondition": "non_wreck_for_salvager", "verified": True, "target_id": tgt_id, "detail": raw_err[:240]}
-            if (m_grp == 588 or (re.search(r"\bdoomsday\b", m_name) and not re.search(r"\blance\b", m_name))) and (
-                (b_cat is not None and b_cat != 6) or b_grp in (25, 26, 28, 29, 237, 324, 420, 541, 830, 831, 834, 893, 1283, 1305, 1527, 1534)
+            m_tid = cls._coerce_positive_int(m.get("type_id"))
+            is_aoe_or_lance = bool(
+                re.search(r"\b(?:lance|bosonic|reaper|gtfo|gravitational|disruptive)\b", m_name)
+            )
+            is_single_doomsday = bool(
+                ((m_grp == 588 and bool(m_name)) or re.search(r"\bdoomsday\b", m_name))
+                and m_tid not in (77398, 77399, 77400, 77401)
+                and not is_aoe_or_lance
+            )
+            if is_single_doomsday and (
+                (b_cat is not None and b_cat not in (6, 65))
+                or b_grp in (25, 26, 28, 29, 237, 324, 420, 541, 830, 831, 834, 893, 1283, 1305, 1527, 1534)
             ):
                 return True, {"key": "InvalidTarget", "mechanism": "precondition_verified", "precondition": "subcapital_or_non_ship_for_superweapon", "verified": True, "target_id": tgt_id, "detail": raw_err[:240]}
         return False, None
@@ -10164,6 +10180,8 @@ class PlaytesterBugOracle:
         tgt_id, tgt_name, _, in_nearby, in_ov, _, _ = cls._resolve_space_target_ball(
             ui_state, ctx, extra_id_keys=("destinationid", "warpdestinationid")
         )
+        if tgt_id is not None and 750_000_000 <= tgt_id < 860_000_000:
+            return False, None
         by_id = tgt_id is not None and not tgt_name
         if not cls._is_space_grid_complete(space, by_id=by_id) or (tgt_id is None and not tgt_name):
             return False, None
@@ -10243,7 +10261,7 @@ class PlaytesterBugOracle:
         mod_locked = any(
             isinstance(m, dict)
             and m.get("is_active") is True
-            and bool(re.search(r"\b(?:lance|doomsday)\b", str(m.get("name") or "").lower()))
+            and bool(re.search(r"\blance\b", str(m.get("name") or "").lower()))
             for m in ((ui_state.get("ship_state") or {}).get("modules") or ())
         )
         if timers.get("lance_firing_lock_active") is True or ego.get("lance_caster_lock") is True or mod_locked:
@@ -10361,6 +10379,16 @@ class PlaytesterBugOracle:
             if max_active is None:
                 return False, None
         else:
+            mods_chk = ship_state.get("modules")
+            if not isinstance(mods_chk, list) or any(
+                isinstance(m, dict)
+                and (
+                    cls._coerce_positive_int(m.get("group_id")) == 407
+                    or "drone control unit" in str(m.get("name") or "").lower()
+                )
+                for m in mods_chk
+            ):
+                return False, None
             t_skills = cls._extract_trained_skill_levels_or_empty(ui_state)
             if t_skills is None:
                 return False, None
@@ -10533,45 +10561,86 @@ class PlaytesterBugOracle:
         if not isinstance(ship_state, dict):
             return False, None
         err_low = str(raw_err or "").lower()
+        dvals = ctx["dict_vals"]
+        reason_raw = dvals.get("reason")
+        if isinstance(reason_raw, str) and reason_raw.strip():
+            reason_low = reason_raw.strip().lower()
+        elif isinstance(dvals.get("info"), str) and dvals["info"].strip():
+            info_l = dvals["info"].strip().lower()
+            reason_low = info_l.split("fittingvalidationfailed:", 1)[1].strip() if "fittingvalidationfailed:" in info_l else info_l
+        elif "modulename" in dvals:
+            return False, None
+        else:
+            m_fvf = re.search(r"fittingvalidationfailed\s*:\s*([^\n]+)", err_low)
+            if not m_fvf:
+                return False, None
+            reason_low = m_fvf.group(1).strip()
 
-        if "skill" in err_low:
-            req_sk = cls._extract_required_skills_mapping(raw_err, ui_state, ctx)
+        mods_hit, mods_spec = cls._find_matching_ship_modules(
+            ui_state, module_id=ctx.get("module_id"), target_hint=ctx.get("module_hint") or ""
+        )
+        m0 = mods_hit[0] if (mods_hit and mods_spec and len(mods_hit) == 1) else None
+
+        if re.search(
+            r"\b(?:missing\s+(?:required\s+)?skill|skill\s+prerequisite|requires?\s+(?:the\s+)?skill|does\s+not\s+have\s+(?:the\s+)?(?:required\s+)?skills?)\b",
+            reason_low,
+        ):
+            req_sk = cls._extract_required_skills_mapping(raw_err, ui_state, ctx, matched_mod=m0)
             missing, _ = cls._verify_skill_prerequisites_against_live_skills(req_sk, ui_state)
             if missing:
                 return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": "missing_fitting_skill", "verified": True, "missing_skills": missing, "detail": raw_err[:240]}
             return False, None
 
-        if "turret" in err_low:
+        if re.search(r"\b(?:turret\s+hardpoints?|no\s+(?:free\s+)?turret\s+slots?(?:\s+left)?|insufficient\s+turrets?)\b", reason_low):
             t_left = cls._coerce_int(ship_state.get("turret_slots_left"))
             if t_left is not None and t_left <= 0:
                 return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": "no_turret_hardpoints", "verified": True, "detail": raw_err[:240]}
             return False, None
 
-        if "launcher" in err_low:
+        if re.search(r"\b(?:launcher\s+hardpoints?|no\s+(?:free\s+)?launcher\s+slots?(?:\s+left)?|insufficient\s+launchers?)\b", reason_low):
             l_left = cls._coerce_int(ship_state.get("launcher_slots_left"))
             if l_left is not None and l_left <= 0:
                 return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": "no_launcher_hardpoints", "verified": True, "detail": raw_err[:240]}
             return False, None
 
-        if "calibration" in err_low or "upgrade" in err_low:
+        if re.search(r"\bcalibration\b|\bupgrade\s+(?:capacity|load)\b", reason_low):
             u_cap = cls._coerce_finite_float(ship_state.get("upgrade_capacity"))
             u_load = cls._coerce_finite_float(ship_state.get("upgrade_load"))
             if u_cap is None or u_load is None:
                 return False, None
             rem_u = u_cap - u_load
-            need_u = cls._coerce_finite_float(ctx["dict_vals"].get("calibration") or (ctx.get("action") or {}).get("upgrade_cost"))
+            inv_state = ui_state.get("inventory_state") if isinstance(ui_state.get("inventory_state"), dict) else {}
+            imeta = inv_state.get("item_metadata_by_id") if isinstance(inv_state.get("item_metadata_by_id"), dict) else {}
+            meta_cost = None
+            if ctx.get("item_id") is not None and isinstance(imeta.get(str(ctx["item_id"])), dict):
+                meta_cost = imeta[str(ctx["item_id"])].get("upgrade_cost")
+            need_u = cls._coerce_finite_float(
+                meta_cost if meta_cost is not None else ((m0 or {}).get("upgrade_cost") if (m0 or {}).get("upgrade_cost") is not None else (ctx.get("action") or {}).get("upgrade_cost"))
+            )
             if (need_u is not None and rem_u + 1e-6 < need_u) or (need_u is None and rem_u <= 0.1):
                 return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": "insufficient_calibration", "verified": True, "detail": raw_err[:240]}
             return False, None
 
-        if "cpu" in err_low or "power" in err_low:
+        is_cpu_err = bool(
+            re.search(
+                r"\b(?:insufficient|not\s+enough|exceed(?:s|ed)?|more|need(?:s|ed)?|require(?:s|d)?|shortfall|limit|overload(?:ed)?|low)\s+(?:ship\s+)?cpu\b|\bcpu\s+(?:output\s+)?(?:limit|exceed(?:s|ed)?|shortfall|overload(?:ed)?|insufficient|needed)\b",
+                reason_low,
+            )
+        )
+        is_pg_err = bool(
+            re.search(
+                r"\b(?:insufficient|not\s+enough|exceed(?:s|ed)?|more|need(?:s|ed)?|require(?:s|d)?|shortfall|limit|overload(?:ed)?|low)\s+(?:power\s*grid|powergrid)\b|\b(?:power\s*grid|powergrid)\s+(?:output\s+)?(?:limit|exceed(?:s|ed)?|shortfall|overload(?:ed)?|insufficient|needed)\b",
+                reason_low,
+            )
+        )
+        if is_cpu_err or is_pg_err:
             cpu_out = cls._coerce_finite_float(ship_state.get("cpu_output"))
             cpu_ld = cls._coerce_finite_float(ship_state.get("cpu_load"))
             pg_out = cls._coerce_finite_float(ship_state.get("power_output"))
             pg_ld = cls._coerce_finite_float(ship_state.get("power_load"))
-            if "cpu" in err_low and cpu_out is not None and cpu_ld is not None and cpu_out - cpu_ld <= 0.1:
+            if is_cpu_err and cpu_out is not None and cpu_ld is not None and cpu_out - cpu_ld <= 0.1:
                 return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": "insufficient_cpu", "verified": True, "detail": raw_err[:240]}
-            if "power" in err_low and pg_out is not None and pg_ld is not None and pg_out - pg_ld <= 0.1:
+            if is_pg_err and pg_out is not None and pg_ld is not None and pg_out - pg_ld <= 0.1:
                 return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": "insufficient_powergrid", "verified": True, "detail": raw_err[:240]}
             return False, None
 
@@ -10614,7 +10683,7 @@ class PlaytesterBugOracle:
 
         req_rack = None
         for rname in ("hi", "med", "low", "rig"):
-            if re.search(rf"\b{rname}\w*\s+slot", err_low):
+            if re.search(rf"\b{rname}\w*\s+slot", reason_low):
                 req_rack = rname
                 break
         if req_rack is None and ctx.get("bay_flag") is not None:
@@ -10633,7 +10702,7 @@ class PlaytesterBugOracle:
             if cap_v is not None and (cap_v == 0 or rack_counts[req_rack] >= cap_v):
                 return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": f"{req_rack}_slots_full", "verified": True, "detail": raw_err[:240]}
             item_rack = str((ctx.get("action") or {}).get("item_rack") or "").strip().lower()
-            if "invalid slot" in err_low and item_rack in rack_counts and item_rack != req_rack:
+            if "invalid slot" in reason_low and item_rack in rack_counts and item_rack != req_rack:
                 return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": "incompatible_slot_rack", "verified": True, "detail": raw_err[:240]}
             return False, None
 
@@ -10644,12 +10713,12 @@ class PlaytesterBugOracle:
                 return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": f"{item_rack}_slots_full", "verified": True, "detail": raw_err[:240]}
             return False, None
 
-        if "invalid slot" in err_low:
+        if "invalid slot" in reason_low:
             return False, None
 
         has_slot_cue = (
-            any(tok in err_low for tok in ("no slots", "no free", "no available", "slots full", "nofreeslot"))
-            or bool(re.search(r"\bno\s+\w*\s*slot", err_low))
+            any(tok in reason_low for tok in ("no slots", "no free", "no available", "slots full", "nofreeslot"))
+            or bool(re.search(r"\bno\s+\w*\s*slot", reason_low))
         )
         if not has_slot_cue:
             return False, None
