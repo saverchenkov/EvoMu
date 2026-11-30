@@ -641,6 +641,22 @@ fn sweep_expired_order_notifications_and_handle_edge_mutants() {
     );
 }
 
+fn drain_balance_changed_notices(
+    rx: &mut tokio::sync::mpsc::Receiver<eve_proto::quasar::EvePublicNotice>,
+) -> Vec<eve_proto::quasar::EvePublicNotice> {
+    let mut out = Vec::new();
+    while let Ok(notice) = rx.try_recv() {
+        if notice
+            .payload
+            .as_ref()
+            .is_some_and(|p| p.type_url.ends_with("BalanceChangedNotice"))
+        {
+            out.push(notice);
+        }
+    }
+    out
+}
+
 fn decode_balance_changed_notice_cents(
     notice: &eve_proto::quasar::EvePublicNotice,
 ) -> (i64, i64) {
@@ -834,7 +850,7 @@ fn issue_1630_place_plex_sell_order_prefers_hangar_over_vault_and_emits_item_cha
         );
     });
     assert!(
-        notice_rx.try_recv().is_err(),
+        drain_balance_changed_notices(&mut notice_rx).is_empty(),
         "Hangar PLEX sale must not emit BalanceChangedNotice"
     );
     let full_item_notifs = parse_item_change_notifications(&ctx.drain_notifications_for_char(char_id));
@@ -900,7 +916,7 @@ fn issue_1630_place_plex_sell_order_prefers_hangar_over_vault_and_emits_item_cha
         assert_eq!(s.items[&hid_part].quantity, 100);
         assert_eq!(s.quasar_commerce.plex_tx_logs.len(), 2);
     });
-    assert!(notice_rx.try_recv().is_err());
+    assert!(drain_balance_changed_notices(&mut notice_rx).is_empty());
     let part_item_notifs = parse_item_change_notifications(&ctx.drain_notifications_for_char(char_id));
     assert_eq!(part_item_notifs.len(), 1, "expected 1 partial OnItemChange: {part_item_notifs:?}");
     assert_eq!(part_item_notifs[0].0, hid_part);
@@ -933,6 +949,7 @@ fn issue_1630_place_plex_sell_order_prefers_hangar_over_vault_and_emits_item_cha
         let _ = s.adjust_plex_vault(char_id, -cur);
         s.items.get_mut(&hid_part).unwrap().flag = InventoryFlag::Locked;
     });
+    let _ = ctx.drain_notifications_for_char(char_id);
     let locked_err = handle(
         &ctx,
         &mut sess,
@@ -1077,5 +1094,5 @@ fn issue_1630_place_plex_sell_order_falls_back_to_vault_with_tx_log_and_balance_
         assert_eq!(s.plex_vault_balance(char_id), 300);
         assert_eq!(s.quasar_commerce.plex_tx_logs.len(), 2);
     });
-    assert!(notice_rx.try_recv().is_err());
+    assert!(drain_balance_changed_notices(&mut notice_rx).is_empty());
 }
