@@ -4981,12 +4981,16 @@ def _extract_inv_container_payload(iv):
     if has_v24_fields:
         if not isinstance(cached_attr, dict):
             return False, [], None
-        listed_flags = set(listed_val) if isinstance(listed_val, (set, frozenset, list, tuple)) else None
-        if listed_flags is not None:
+        if isinstance(listed_val, (set, frozenset, list, tuple)):
+            listed_flags = set(listed_val)
             if not listed_flags and not cached_attr:
                 return False, [], None
-        elif not listed_val and not cached_attr:
-            return False, [], None
+        elif listed_val is True:
+            listed_flags = None
+        else:
+            if not cached_attr:
+                return False, [], None
+            listed_flags = set()
         return True, list(cached_attr.values()), listed_flags
     items_attr = (
         own_d.get("items")
@@ -6040,8 +6044,9 @@ def _get_state_snapshot(sm):
 
     # Snapshot skills & queue state for UI-state expectation verification
     skills_state = {
-        "queue_len": 0,
-        "queue_items": [],
+        "queue_loaded": False,
+        "queue_len": None,
+        "queue_items": None,
         "total_trained_skills": 0,
         "total_sp": 0.0,
     }
@@ -6054,12 +6059,15 @@ def _get_state_snapshot(sm):
         )
         if sq_svc is not None and hasattr(sq_svc, "GetQueue"):
             q = list(sq_svc.GetQueue() or [])
-            skills_state["queue_len"] = len(q)
+            q_entries = []
             for qitem in q[:50]:
                 tid = getattr(qitem, "trainingTypeID", None)
                 lvl = getattr(qitem, "trainingToLevel", None)
                 if tid is not None:
-                    skills_state["queue_items"].append({"type_id": int(tid), "level": int(lvl or 0)})
+                    q_entries.append({"type_id": int(tid), "level": int(lvl or 0)})
+            skills_state["queue_len"] = len(q)
+            skills_state["queue_items"] = q_entries
+            skills_state["queue_loaded"] = True
     except Exception:
         pass
     try:
@@ -6090,7 +6098,7 @@ def _get_state_snapshot(sm):
                 if g_mgr_sk is not None and hasattr(g_mgr_sk, "GetType"):
                     sk_reqs_map = {}
                     cand_sk_ids = set(skills_state["injected_skill_types"][:40])
-                    for qi in skills_state["queue_items"]:
+                    for qi in (skills_state.get("queue_items") or ()):
                         if qi.get("type_id"):
                             cand_sk_ids.add(int(qi["type_id"]))
                     for stid_r in sorted(cand_sk_ids)[:60]:
@@ -6715,17 +6723,60 @@ def _get_state_snapshot(sm):
                 if muv is not None:
                     ment["unit_volume_m3"] = round(muv, 4)
                 mcsize = _read_godma_attr(None, g_mgr_im, d_loc_im, miid, "chargeSize", 128)
-                if mcsize is None and mtid is not None and g_mgr_im is not None and hasattr(g_mgr_im, "GetType"):
+                t_obj_im = None
+                if mtid is not None and g_mgr_im is not None and hasattr(g_mgr_im, "GetType"):
                     sup_tid_cs = _push_hygiene_flight_suppress()
                     try:
-                        t_obj_cs = g_mgr_im.GetType(int(mtid))
-                        mcsize = _read_godma_attr(t_obj_cs, g_mgr_im, None, None, "chargeSize", 128)
+                        t_obj_im = g_mgr_im.GetType(int(mtid))
+                        if mcsize is None and t_obj_im is not None:
+                            mcsize = _read_godma_attr(t_obj_im, g_mgr_im, None, None, "chargeSize", 128)
                     except Exception:
-                        mcsize = None
+                        t_obj_im = None
                     finally:
                         _pop_hygiene_flight_suppress(sup_tid_cs)
                 if mcsize is not None and mcsize >= 0.0:
                     ment["charge_size"] = int(mcsize)
+                _SLOT_EFFECT_TO_RACK = {12: "hi", 13: "med", 11: "low", 2663: "rig", 3772: "sub"}
+                _SLOT_NAME_TO_RACK = {"hipower": "hi", "medpower": "med", "lopower": "low", "rigslot": "rig", "subsystem": "sub"}
+                slot_rack_val = None
+                eff_sources = []
+                if t_obj_im is not None:
+                    for e_attr in ("effects", "effectIDs", "typeEffects"):
+                        raw_es = getattr(t_obj_im, e_attr, None)
+                        if isinstance(raw_es, dict):
+                            eff_sources.extend(list(raw_es.keys()))
+                            eff_sources.extend(list(raw_es.values()))
+                        elif isinstance(raw_es, (list, tuple, set, frozenset)):
+                            eff_sources.extend(list(raw_es))
+                cfg_obj_im = getattr(__builtin__, "cfg", None)
+                dgm_te = getattr(cfg_obj_im, "dgmtypeeffects", None) if cfg_obj_im is not None else None
+                if mtid is not None and isinstance(dgm_te, dict):
+                    raw_te = dgm_te.get(int(mtid)) or dgm_te.get(str(mtid))
+                    if isinstance(raw_te, (list, tuple, set, frozenset)):
+                        eff_sources.extend(list(raw_te))
+                    elif isinstance(raw_te, dict):
+                        eff_sources.extend(list(raw_te.keys()))
+                        eff_sources.extend(list(raw_te.values()))
+                for e_entry in eff_sources:
+                    eid_cand = _coerce_optional_int(
+                        e_entry if isinstance(e_entry, (int, float)) else (
+                            e_entry.get("effectID") if isinstance(e_entry, dict) else getattr(e_entry, "effectID", None)
+                        )
+                    )
+                    if eid_cand in _SLOT_EFFECT_TO_RACK:
+                        slot_rack_val = _SLOT_EFFECT_TO_RACK[eid_cand]
+                        break
+                    ename_raw = (
+                        e_entry
+                        if (isinstance(e_entry, str) or type(e_entry).__name__ == "unicode")
+                        else (e_entry.get("effectName") if isinstance(e_entry, dict) else getattr(e_entry, "effectName", ""))
+                    )
+                    ename_cand = str(ename_raw or "").strip().lower()
+                    if ename_cand in _SLOT_NAME_TO_RACK:
+                        slot_rack_val = _SLOT_NAME_TO_RACK[ename_cand]
+                        break
+                if slot_rack_val:
+                    ment["slot_rack"] = slot_rack_val
                 mreqs = _read_required_skills_for_source(None, g_mgr_im, d_loc_im, miid, type_id=mtid)
                 if mreqs:
                     ment["required_skills"] = mreqs
@@ -7512,6 +7563,7 @@ def _has_cached_unstacked_cargo(ic_svc, sess, ship_id):
     safe_invs = _filter_session_safe_inventories(ship_entries, sess)
     seen_ids = set()
     counts = {}
+    _NO_LISTED = object()
     for key in keys:
         iv = safe_invs.get(key)
         if iv is None:
@@ -7519,8 +7571,11 @@ def _has_cached_unstacked_cargo(ic_svc, sess, ship_id):
         has_data, cached_items, listed_flags = _extract_inv_container_payload(iv)
         if not has_data:
             continue
-        if listed_flags is not None and (None not in listed_flags) and (5 not in listed_flags):
-            continue
+        if listed_flags is not None:
+            if listed_flags and (None not in listed_flags) and (5 not in listed_flags):
+                continue
+            if (not listed_flags) and (getattr(iv, "listed", _NO_LISTED) is not _NO_LISTED):
+                continue
         for it in cached_items:
             iid = _coerce_optional_int(_row_field(it, "itemID", "item_id"))
             if iid is not None:

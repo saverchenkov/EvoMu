@@ -2516,6 +2516,7 @@ class TestSpeedupOptimizations(unittest.TestCase):
                     "space": {"in_space": True, "nearby_balls": [{"item_id": 5001, "distance_m": 45000.0}]},
                     "ship_state": {"modules": [{"item_id": 434, "optimal_range_m": 5000.0, "falloff_m": 2500.0}]},
                 },
+                None,
             ),
             (
                 "WarpDestinationGone",
@@ -2537,6 +2538,7 @@ class TestSpeedupOptimizations(unittest.TestCase):
                     },
                     "bookmarks_state": {"count": 0, "names": [], "items": [], "truncated": False},
                 },
+                {"type": "warp_to", "target_id": 44001},
             ),
             (
                 "WindowBlockedFromOpening",
@@ -2547,20 +2549,24 @@ class TestSpeedupOptimizations(unittest.TestCase):
                     "UserError: User error, msg=WindowBlockedFromOpening, dict={'window_name': u'Inventory'}\n"
                 ),
                 None,
+                None,
             ),
         )
-        for label, err_obj, headline, trace, state in cases:
+        for item in cases:
+            label, err_obj, headline, trace, state = item[:5]
+            act = item[5] if len(item) > 5 else None
             self.assertTrue(
-                oracle.is_expected_user_error(err_obj, "", ui_state=state),
+                oracle.is_expected_user_error(err_obj, "", ui_state=state, action=act),
                 f"Expected is_expected_user_error=True for {label}",
             )
             self.assertTrue(
-                oracle.is_ignorable_client_traceback(headline, trace, ui_state=state),
+                oracle.is_ignorable_client_traceback(headline, trace, ui_state=state, action=act),
                 f"Expected is_ignorable_client_traceback=True for {label}",
             )
         for idx_sc in (0, 1, 2):
-            self.assertFalse(oracle.is_expected_user_error(cases[idx_sc][1], "", ui_state=None))
-            self.assertFalse(oracle.is_ignorable_client_traceback(cases[idx_sc][2], cases[idx_sc][3], ui_state=None))
+            act_sc = cases[idx_sc][5] if len(cases[idx_sc]) > 5 else None
+            self.assertFalse(oracle.is_expected_user_error(cases[idx_sc][1], "", ui_state=None, action=act_sc))
+            self.assertFalse(oracle.is_ignorable_client_traceback(cases[idx_sc][2], cases[idx_sc][3], ui_state=None, action=act_sc))
 
     def test_load_pending_verifications_accepts_pending_verification_status(self):
         with tempfile.TemporaryDirectory() as tmpdir:

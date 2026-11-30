@@ -7522,13 +7522,17 @@ class PlaytesterBugOracle:
                         bf = cls._coerce_positive_int(args_tuple[2])
                         if bf is not None and bf >= 4:
                             bay_flag = bay_flag or bf
+                    if meth_low == "add" and len(args_tuple) >= 4:
+                        mq = cls._coerce_positive_int(args_tuple[3])
+                        if mq is not None:
+                            move_quantity = move_quantity or mq
             elif meth_low in ("tryfit", "fit", "fitdrone"):
                 fids = _collect_id_list(args_tuple[0])
                 if fids:
                     item_ids.extend(fids)
                     item_id = item_id or fids[0]
-            elif meth_low == "launchdrones":
-                dids = _collect_id_list(args_tuple[0])
+            elif meth_low in ("launchdrones", "cmdlaunchdrones", "launchdronesfrombay"):
+                dids = _collect_id_list(args_tuple[0]) if args_tuple else []
                 if dids:
                     item_ids.extend(dids)
                     item_id = item_id or dids[0]
@@ -7593,9 +7597,19 @@ class PlaytesterBugOracle:
                 skill_type_id = cls._coerce_positive_int(act.get("skill_type_id"))
             if charge_type_id is None:
                 charge_type_id = cls._coerce_positive_int(act.get("charge_type_id"))
+            if launch_count is None:
+                act_lcnt = cls._coerce_positive_int(act.get("launch_count"))
+                if act_lcnt is not None:
+                    launch_count = act_lcnt
+                elif isinstance(act.get("drone_ids"), (list, tuple, set)):
+                    d_act = _collect_id_list(act.get("drone_ids"))
+                    if d_act:
+                        launch_count = len(d_act)
             if target_id is None:
                 if canonical_key in ("WarpTooShort", "WarpDistanceTooClose", "WarpDestinationGone"):
-                    target_id = cls._coerce_positive_int(act.get("warp_target_id") or act.get("item_id"))
+                    target_id = cls._coerce_positive_int(
+                        act.get("warp_target_id") or act.get("item_id") or act.get("target_id")
+                    )
                 elif act_type in (
                     "warp_to",
                     "space_command",
@@ -7908,9 +7922,7 @@ class PlaytesterBugOracle:
         local_req_vol: Optional[float] = None
         local_max_vol: Optional[float] = None
         if target_iids:
-            explicit_qty = cls._coerce_positive_int(
-                ctx.get("move_quantity") or dvals.get("qty") or dvals.get("quantity")
-            )
+            explicit_qty = cls._coerce_positive_int(ctx.get("move_quantity"))
             all_known = True
             exact_known = True
             tot_max = 0.0
@@ -7928,6 +7940,8 @@ class PlaytesterBugOracle:
                     exact_known = False
                     break
                 if len(target_iids) == 1 and explicit_qty is not None:
+                    if src_qty is not None and explicit_qty > src_qty:
+                        return False, None
                     v_item = uvol * float(explicit_qty)
                     tot_max += v_item
                     tot_req += v_item
@@ -9560,22 +9574,15 @@ class PlaytesterBugOracle:
         ui_state: Dict[str, Any],
         ctx: Dict[str, Any],
         *,
-        extra_id_keys: Tuple[str, ...] = (),
         fallback_active_target: bool = False,
     ) -> Tuple[Optional[int], str, Optional[Dict[str, Any]], bool, bool, bool, bool]:
         """Resolve `(target_id, target_name, matched_ball, in_nearby, in_overview, in_locked, has_nearby_list)`."""
         space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
-        dvals = ctx["dict_vals"]
         target_id = ctx.get("target_id")
-        if target_id is None:
-            for idk in extra_id_keys + ("targetid", "itemid", "shipid"):
-                target_id = cls._coerce_positive_int(dvals.get(idk))
-                if target_id is not None:
-                    break
         if target_id is None and fallback_active_target:
             target_id = cls._coerce_positive_int(space.get("active_target_id"))
 
-        target_name = str(dvals.get("targetname") or dvals.get("destination") or ctx.get("target_name") or "").strip()
+        target_name = str(ctx.get("target_name") or "").strip()
         raw_nearby = space.get("nearby_balls")
         has_nearby_list = isinstance(raw_nearby, list)
         nearby_list = [b for b in raw_nearby if isinstance(b, dict)] if has_nearby_list else []
@@ -9766,16 +9773,10 @@ class PlaytesterBugOracle:
             if not is_inv_op:
                 return False, None
 
-        dvals = ctx["dict_vals"]
         is_add_move_rpc = meth_low in ("add", "multiadd", "mergeitemsintocontainers")
-        cands: List[Any] = [
-            ctx.get("container_id"),
-            dvals.get("containerid"),
-            dvals.get("inventoryid"),
-            dvals.get("locationid"),
-        ]
+        cands: List[Any] = [ctx.get("container_id")]
         if not is_add_move_rpc:
-            cands.extend([ctx.get("item_id"), ctx.get("target_id"), dvals.get("itemid")])
+            cands.extend([ctx.get("item_id"), ctx.get("target_id")])
         req_id = None
         for cid in cands:
             c_int = cls._coerce_positive_int(cid)
@@ -9915,9 +9916,7 @@ class PlaytesterBugOracle:
 
         ship_state = ui_state.get("ship_state") if isinstance(ui_state.get("ship_state"), dict) else {}
         ship_group = cls._coerce_positive_int(ship_state.get("ship_group_id") or (space.get("ego") or {}).get("group_id"))
-        tgt_id, _, ball, _, _, _, _ = cls._resolve_space_target_ball(
-            ui_state, ctx, extra_id_keys=("stationid", "structureid")
-        )
+        tgt_id, _, ball, _, _, _, _ = cls._resolve_space_target_ball(ui_state, ctx)
 
         timers = ui_state.get("timers_state") if isinstance(ui_state.get("timers_state"), dict) else {}
         if timers.get("criminal_timer_active") is True and ship_group is not None and ship_group != 29:
@@ -10159,35 +10158,36 @@ class PlaytesterBugOracle:
         if b_cat == 3 or b_grp in (6, 7, 8, 9, 10, 15):
             return True, {"key": "InvalidTarget", "mechanism": "precondition_verified", "precondition": "untargetable_celestial_or_station", "verified": True, "target_id": tgt_id, "category_id": b_cat, "group_id": b_grp, "detail": raw_err[:240]}
 
-        mods, is_spec = cls._find_matching_ship_modules(
-            ui_state, module_id=ctx.get("module_id"), target_hint=ctx.get("module_hint") or ""
-        )
-        if mods and (is_spec or len(mods) == 1):
-            m = mods[0]
-            m_grp = cls._coerce_positive_int(m.get("group_id"))
-            m_name = str(m.get("name") or "").lower()
-            is_gas_harvester = m_grp == 737 or ("gas" in m_name and ("harvester" in m_name or "scoop" in m_name))
-            if is_gas_harvester:
-                if b_grp is not None and b_grp != 711:
-                    return True, {"key": "InvalidTarget", "mechanism": "precondition_verified", "precondition": "non_gas_cloud_for_gas_harvester", "verified": True, "target_id": tgt_id, "detail": raw_err[:240]}
-            elif (m_grp in (54, 464) or "miner" in m_name or "harvester" in m_name) and b_cat is not None and b_cat != 25:
-                return True, {"key": "InvalidTarget", "mechanism": "precondition_verified", "precondition": "non_asteroid_for_mining_module", "verified": True, "target_id": tgt_id, "detail": raw_err[:240]}
-            if (m_grp == 1122 or "salvager" in m_name) and b_grp is not None and b_grp != 186:
-                return True, {"key": "InvalidTarget", "mechanism": "precondition_verified", "precondition": "non_wreck_for_salvager", "verified": True, "target_id": tgt_id, "detail": raw_err[:240]}
-            m_tid = cls._coerce_positive_int(m.get("type_id"))
-            is_aoe_or_lance = bool(
-                re.search(r"\b(?:lance|bosonic|reaper|gtfo|gravitational|disruptive)\b", m_name)
+        if bool(ctx.get("is_module_context")) and not bool(ctx.get("is_lock_call")):
+            mods, is_spec = cls._find_matching_ship_modules(
+                ui_state, module_id=ctx.get("module_id"), target_hint=ctx.get("module_hint") or ""
             )
-            is_single_doomsday = bool(
-                ((m_grp == 588 and bool(m_name)) or re.search(r"\bdoomsday\b", m_name))
-                and m_tid not in (77398, 77399, 77400, 77401)
-                and not is_aoe_or_lance
-            )
-            if is_single_doomsday and (
-                (b_cat is not None and b_cat not in (6, 65))
-                or b_grp in (25, 26, 28, 29, 237, 324, 420, 541, 830, 831, 834, 893, 1283, 1305, 1527, 1534)
-            ):
-                return True, {"key": "InvalidTarget", "mechanism": "precondition_verified", "precondition": "subcapital_or_non_ship_for_superweapon", "verified": True, "target_id": tgt_id, "detail": raw_err[:240]}
+            if mods and (is_spec or len(mods) == 1):
+                m = mods[0]
+                m_grp = cls._coerce_positive_int(m.get("group_id"))
+                m_name = str(m.get("name") or "").lower()
+                is_gas_harvester = m_grp == 737 or ("gas" in m_name and ("harvester" in m_name or "scoop" in m_name))
+                if is_gas_harvester:
+                    if b_grp is not None and b_grp != 711:
+                        return True, {"key": "InvalidTarget", "mechanism": "precondition_verified", "precondition": "non_gas_cloud_for_gas_harvester", "verified": True, "target_id": tgt_id, "detail": raw_err[:240]}
+                elif (m_grp in (54, 464) or "miner" in m_name or "harvester" in m_name) and b_cat is not None and b_cat != 25:
+                    return True, {"key": "InvalidTarget", "mechanism": "precondition_verified", "precondition": "non_asteroid_for_mining_module", "verified": True, "target_id": tgt_id, "detail": raw_err[:240]}
+                if (m_grp == 1122 or "salvager" in m_name) and b_grp is not None and b_grp != 186:
+                    return True, {"key": "InvalidTarget", "mechanism": "precondition_verified", "precondition": "non_wreck_for_salvager", "verified": True, "target_id": tgt_id, "detail": raw_err[:240]}
+                m_tid = cls._coerce_positive_int(m.get("type_id"))
+                is_aoe_or_lance = bool(
+                    re.search(r"\b(?:lance|bosonic|reaper|gtfo|gravitational|disruptive)\b", m_name)
+                )
+                is_single_doomsday = bool(
+                    ((m_grp == 588 and bool(m_name)) or re.search(r"\bdoomsday\b", m_name))
+                    and m_tid not in (77398, 77399, 77400, 77401)
+                    and not is_aoe_or_lance
+                )
+                if is_single_doomsday and (
+                    (b_cat is not None and b_cat not in (6, 65))
+                    or b_grp in (25, 26, 28, 29, 237, 324, 420, 541, 830, 831, 834, 893, 1283, 1305, 1527, 1534)
+                ):
+                    return True, {"key": "InvalidTarget", "mechanism": "precondition_verified", "precondition": "subcapital_or_non_ship_for_superweapon", "verified": True, "target_id": tgt_id, "detail": raw_err[:240]}
         return False, None
 
     @classmethod
@@ -10223,9 +10223,7 @@ class PlaytesterBugOracle:
             if act_type not in ("warp_to", "warp_to_bookmark") and not is_local_trace:
                 return False, None
 
-        tgt_id, tgt_name, _, in_nearby, in_ov, _, _ = cls._resolve_space_target_ball(
-            ui_state, ctx, extra_id_keys=("destinationid", "warpdestinationid")
-        )
+        tgt_id, tgt_name, _, in_nearby, in_ov, _, _ = cls._resolve_space_target_ball(ui_state, ctx)
         if tgt_id is not None and 750_000_000 <= tgt_id < 860_000_000:
             return False, None
         by_id = tgt_id is not None and not tgt_name
@@ -10272,7 +10270,7 @@ class PlaytesterBugOracle:
         ship_id = cls._coerce_positive_int(sess.get("shipid"))
         if ship_id is None or sess.get("stationid") or sess.get("structureid") or space.get("in_space") is not True:
             return False, None
-        tgt_id = ctx.get("target_id") or cls._coerce_positive_int(ctx["dict_vals"].get("targetid"))
+        tgt_id = ctx.get("target_id")
         if tgt_id is None and ctx.get("is_module_context"):
             tgt_id = cls._coerce_positive_int(space.get("active_target_id"))
         if tgt_id != ship_id:
@@ -10366,18 +10364,10 @@ class PlaytesterBugOracle:
         special_bays = inv_state.get("special_bays") if isinstance(inv_state.get("special_bays"), dict) else {}
         if not special_bays:
             return False, None
-        dvals = ctx["dict_vals"]
-        bay_flag = ctx.get("bay_flag") or cls._coerce_positive_int(dvals.get("flag") or dvals.get("bayflag"))
-        bay_entry = None
-        if bay_flag is not None:
-            bay_entry = special_bays.get(str(bay_flag))
-            if not isinstance(bay_entry, dict):
-                return False, None
-        elif len(special_bays) == 1:
-            only_k, only_v = next(iter(special_bays.items()))
-            if isinstance(only_v, dict):
-                bay_entry = only_v
-                bay_flag = cls._coerce_positive_int(only_v.get("flag_id") or only_k)
+        bay_flag = cls._coerce_positive_int(ctx.get("bay_flag"))
+        if bay_flag is None:
+            return False, None
+        bay_entry = special_bays.get(str(bay_flag))
         if not isinstance(bay_entry, dict):
             return False, None
 
@@ -10439,7 +10429,7 @@ class PlaytesterBugOracle:
                 return False, None
             max_active = min(5, cls._coerce_nonneg_int(t_skills.get("3436")) or 0)
 
-        req_cnt = cls._coerce_positive_int(ctx.get("launch_count") or ctx["dict_vals"].get("count")) or 1
+        req_cnt = cls._coerce_positive_int(ctx.get("launch_count")) or 1
         if max_active > 0 and active_cnt + req_cnt <= max_active:
             return False, None
         return True, {
@@ -10739,9 +10729,19 @@ class PlaytesterBugOracle:
             elif 125 <= bf <= 132:
                 bay_rack = "sub"
 
-        item_rack = str((ctx.get("action") or {}).get("item_rack") or "").strip().lower()
-        if item_rack not in rack_counts:
-            item_rack = ""
+        inv_state_f = ui_state.get("inventory_state") if isinstance(ui_state.get("inventory_state"), dict) else {}
+        imeta_f = inv_state_f.get("item_metadata_by_id") if isinstance(inv_state_f.get("item_metadata_by_id"), dict) else {}
+        meta_item_rack = ""
+        if ctx.get("item_id") is not None:
+            mf_rec = imeta_f.get(str(ctx["item_id"]))
+            if isinstance(mf_rec, dict):
+                mr_s = str(mf_rec.get("slot_rack") or "").strip().lower()
+                if mr_s in rack_counts:
+                    meta_item_rack = mr_s
+        act_item_rack = str((ctx.get("action") or {}).get("item_rack") or "").strip().lower()
+        if act_item_rack not in rack_counts:
+            act_item_rack = ""
+        item_rack = act_item_rack or meta_item_rack
 
         err_rack = None
         for rname in ("hi", "med", "low", "rig", "sub"):
@@ -10755,14 +10755,12 @@ class PlaytesterBugOracle:
             return False, None
 
         client_rack = bay_rack or (item_rack if item_rack else None)
-        if client_rack is not None and err_rack is not None and err_rack != client_rack:
-            return False, None
-        req_rack = client_rack if client_rack is not None else err_rack
-
-        if req_rack is not None:
-            cap_v = cls._coerce_nonneg_int(rack_caps.get(req_rack))
-            if cap_v is not None and (cap_v == 0 or rack_counts[req_rack] >= cap_v):
-                return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": f"{req_rack}_slots_full", "verified": True, "detail": raw_err[:240]}
+        if client_rack is not None:
+            if err_rack is not None and err_rack != client_rack:
+                return False, None
+            cap_v = cls._coerce_nonneg_int(rack_caps.get(client_rack))
+            if cap_v is not None and (cap_v == 0 or rack_counts[client_rack] >= cap_v):
+                return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": f"{client_rack}_slots_full", "verified": True, "detail": raw_err[:240]}
             return False, None
 
         if "invalid slot" in reason_low:
@@ -10863,15 +10861,6 @@ class PlaytesterBugOracle:
         if trained is None:
             return False, None
 
-        q_items = [qi for qi in (skills_state.get("queue_items") or ()) if isinstance(qi, dict)]
-        q_len_raw = skills_state.get("queue_len")
-        if q_len_raw is not None:
-            q_len = cls._coerce_nonneg_int(q_len_raw)
-            if q_len is None:
-                return False, None
-            queue_truncated = q_len > len(q_items)
-        else:
-            queue_truncated = False
         sk_reqs_map = skills_state.get("skill_required_skills") if isinstance(skills_state.get("skill_required_skills"), dict) else {}
 
         def _reqs_for_tid(tid_int: int) -> Dict[str, int]:
@@ -10914,6 +10903,15 @@ class PlaytesterBugOracle:
                 if pr and _prereq_missing_before(pr, prop_dicts[:idx]):
                     return True, {"key": "QueueCannotPlaceSkillBeforeRequirements", "mechanism": "precondition_verified", "precondition": "proposed_queue_before_prerequisite", "verified": True, "skill_type_id": pt, "detail": raw_err[:240]}
             return False, None
+
+        if skills_state.get("queue_loaded") is False:
+            return False, None
+        raw_q_items = skills_state.get("queue_items")
+        q_len = cls._coerce_nonneg_int(skills_state.get("queue_len"))
+        if not isinstance(raw_q_items, list) or q_len is None:
+            return False, None
+        q_items = [qi for qi in raw_q_items if isinstance(qi, dict)]
+        queue_truncated = q_len > len(raw_q_items)
 
         req_sk = cls._extract_required_skills_mapping(raw_err, ui_state, ctx)
         tgt_pos = cls._coerce_nonneg_int((ctx.get("action") or {}).get("queue_position"))
