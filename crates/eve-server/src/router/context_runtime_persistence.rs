@@ -895,13 +895,16 @@ impl ServerContext {
         let live_probes = self.systems.snapshot_all_scanner_probes();
         let probes_differ = self.db.with_snapshot(|snap| {
             let persisted = &snap.sp6_lifecycle.active_scanner_probes;
-            let live_count = live_probes.values().filter(|p| p.state >= 0).count();
+            let live_count = live_probes
+                .values()
+                .filter(|p| p.probe_id > 0 && p.state >= 0)
+                .count();
             if persisted.len() != live_count {
                 return true;
             }
             live_probes
                 .iter()
-                .filter(|(_, p)| p.state >= 0)
+                .filter(|(_, p)| p.probe_id > 0 && p.state >= 0)
                 .any(|(id, p)| persisted.get(id) != Some(p))
         });
         if probes_differ {
@@ -909,7 +912,7 @@ impl ServerContext {
             crate::sp6_lifecycle::with_mut_sp6_state(&self.db, |st| {
                 st.active_scanner_probes = live_probes
                     .into_iter()
-                    .filter(|(_, p)| p.state >= 0)
+                    .filter(|(_, p)| p.probe_id > 0 && p.state >= 0)
                     .collect();
             });
         }

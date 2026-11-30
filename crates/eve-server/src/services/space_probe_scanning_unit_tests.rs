@@ -3849,14 +3849,17 @@ async fn activate_scan_probe_launcher_rolls_back_db_charges_and_reservations_on_
         });
         ctx.invalidate_ship_fitting(ship_id);
 
+        let before_next_entity_id = ctx.db.with_snapshot(|s| s.next_entity_id);
         let session_snapshot = SessionState::new(92_099);
-        // Drain any startup actor commands before arming countdown=3:
-        // Command 1: get_ball_snapshot; Command 2: reserve_scanner_probe_slots_for_system_sync;
-        // Command 3: commit_scanner_probe_launch_for_system_sync -> inject panic so commit fails!
+        // Drain any startup/fit actor commands before arming countdown=5:
+        // Cmd 1: expire_overdue_probes_for_char; Cmd 2: get_ball_snapshot;
+        // Cmd 3: reserve_scanner_probe_slots_for_system_sync;
+        // Cmd 4: invalidate_ship_fitting -> try_send_fit_projection;
+        // Cmd 5: commit_scanner_probe_launch_with_state_for_system_sync -> panic so commit fails!
         let _ = sys_handle.get_ball_snapshot(0).await;
         sys_handle
             .panic_on_command_countdown_for_test
-            .store(3, std::sync::atomic::Ordering::SeqCst);
+            .store(5, std::sync::atomic::Ordering::SeqCst);
 
         let mut sess = session_snapshot;
         sess.user_id = Some(1);
@@ -3882,6 +3885,15 @@ async fn activate_scan_probe_launcher_rolls_back_db_charges_and_reservations_on_
         .await
         .expect_err("commit failure must return Err instead of consuming charges silently");
         assert_eq!(err.code, "SystemUnavailable");
+        assert!(
+            err.client_error.is_some(),
+            "commit failure must return probe_system_unavailable_err (not early reserve error)"
+        );
+        let after_next_entity_id = ctx.db.with_snapshot(|s| s.next_entity_id);
+        assert!(
+            after_next_entity_id >= before_next_entity_id + 8,
+            "DB consumption and entity ID allocation must have executed before rollback ({before_next_entity_id} -> {after_next_entity_id})"
+        );
 
         let restored_qty = ctx.db.with_snapshot(|snap| {
             snap.items
@@ -3954,10 +3966,11 @@ async fn activate_scan_probe_launcher_rolls_back_db_charges_and_reservations_on_
     // `try_mutate_scanner_probes_for_system_sync` without emitting `OnSystemScanStarted`.
     let _ = ctx.drain_notifications_for_char(char_id);
     let _ = crate::services::space_destiny::ensure_system_signatures_and_anomalies(&ctx, sys_id).await;
-    // Command 1: list_balls(); Command 2: try_mutate_scanner_probes_for_system_sync (PROBE_STATE_SCANNING).
+    // Cmd 1: expire_overdue_probes_for_char; Cmd 2: stage_probe_scan_updates;
+    // Cmd 3: list_balls; Cmd 4: try_mutate_scanner_probes_for_system_sync (PROBE_STATE_SCANNING).
     sys_handle
         .panic_on_command_countdown_for_test
-        .store(2, std::sync::atomic::Ordering::SeqCst);
+        .store(4, std::sync::atomic::Ordering::SeqCst);
     let scan_err = handle_scan_and_wormhole_extras(
         &ctx,
         &mut sess_ok,
@@ -3971,6 +3984,13 @@ async fn activate_scan_probe_launcher_rolls_back_db_charges_and_reservations_on_
     .expect("RequestScans handled")
     .expect_err("RequestScans must fail cleanly when PROBE_STATE_SCANNING commit fails");
     assert_eq!(scan_err.code, "SystemUnavailable");
+    assert!(
+        ctx.systems
+            .snapshot_all_scanner_probes()
+            .values()
+            .all(|p| p.state == PROBE_STATE_IDLE),
+        "all probes must remain PROBE_STATE_IDLE after failed RequestScans state commit"
+    );
     let scan_notifs = ctx.drain_notifications_for_char(char_id);
     assert!(
         !scan_notifs
@@ -3978,4 +3998,79 @@ async fn activate_scan_probe_launcher_rolls_back_db_charges_and_reservations_on_
             .any(|n| n.event == "OnSystemScanStarted" || n.event == "OnProbeStateChanged"),
         "failed RequestScans must not emit scan start or state notifications"
     );
+}
+
+#[tokio::test]
+async fn g3q_r4_p1_02_aborted_commit_skips_late_insert_and_rollback_returns_exact_removed_count() {
+    let (ctx, _) = make_scan_ctx_and_session();
+    let sys_id = 30_000_142_u32;
+    let now_unix = ctx.now_unix();
+    let _live = ctx.systems.get_or_spawn(sys_id);
+    let make_p = move |probe_id: i64| ActiveScannerProbe {
+        probe_id,
+        probe_type_id: 30_013,
+        owner_char_id: 90_000_001,
+        ship_id: 100_000_001,
+        launcher_module_id: 710_881,
+        solar_system_id: sys_id,
+        position: [0.0; 3],
+        destination: [0.0; 3],
+        range_step: 4,
+        scan_range_m: 1_000.0,
+        base_sensor_strength: 40.0,
+        max_flight_time_s: 3_600.0,
+        launched_at_unix: now_unix,
+        state: PROBE_STATE_IDLE,
+        warp_end_ft: None,
+    };
+
+    // 1. Pre-aborted commit (state=3) removes reservation IDs without inserting positive probes.
+    let res_ids = vec![-901_i64, -902];
+    let seed_aborted: Vec<ActiveScannerProbe> = res_ids.iter().copied().map(&make_p).collect();
+    ctx.systems.mutate_scanner_probes_for_system_sync(sys_id, move |m| {
+        for p in seed_aborted {
+            m.insert(p.probe_id, p);
+        }
+    });
+    let aborted_state = Arc::new(std::sync::atomic::AtomicU8::new(3));
+    ctx.systems
+        .commit_scanner_probe_launch_with_state_for_system_sync(
+            sys_id,
+            res_ids.clone(),
+            vec![make_p(990_001), make_p(990_002)],
+            aborted_state,
+        )
+        .unwrap();
+    assert!(ctx.systems.snapshot_all_scanner_probes().is_empty());
+
+    // 2. Sync DB filter never persists negative reservation IDs even if present briefly.
+    let seed_neg = make_p(-903);
+    ctx.systems.mutate_scanner_probes_for_system_sync(sys_id, move |m| {
+        m.insert(seed_neg.probe_id, seed_neg);
+    });
+    sync_scanner_probes_to_db(&ctx);
+    assert!(ctx.db.with_snapshot(|s| s.sp6_lifecycle.active_scanner_probes.is_empty()));
+
+    // 3. Committed state (0 -> 2): rollback removes committed positive IDs and returns exact removed count.
+    let ok_state = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    ctx.systems
+        .commit_scanner_probe_launch_with_state_for_system_sync(
+            sys_id,
+            vec![-903],
+            vec![make_p(990_003), make_p(990_004)],
+            Arc::clone(&ok_state),
+        )
+        .unwrap();
+    assert_eq!(ok_state.load(std::sync::atomic::Ordering::Acquire), 2);
+    let removed = ctx
+        .systems
+        .rollback_scanner_probe_launch_for_system_sync(sys_id, vec![-903], vec![990_003, 990_004])
+        .unwrap();
+    assert_eq!(removed, 2);
+    assert!(ctx.systems.snapshot_all_scanner_probes().is_empty());
+    let removed_again = ctx
+        .systems
+        .rollback_scanner_probe_launch_for_system_sync(sys_id, vec![-903], vec![990_003, 990_004])
+        .unwrap();
+    assert_eq!(removed_again, 0, "second rollback / post-recovery must return 0");
 }

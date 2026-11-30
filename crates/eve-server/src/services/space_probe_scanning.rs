@@ -578,34 +578,56 @@ pub async fn activate_scan_probe_launcher(
         };
         spawned_probes.push(probe);
     }
-    if let Err(err) = ctx.systems.commit_scanner_probe_launch_for_system_sync(
+    let commit_state = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    if let Err(err) = ctx.systems.commit_scanner_probe_launch_with_state_for_system_sync(
         sys_id,
         reservation_ids.clone(),
         spawned_probes.clone(),
+        Arc::clone(&commit_state),
     ) {
-        if let Err(rel_err) = ctx
-            .systems
-            .release_scanner_probe_reservations_for_system_sync(sys_id, reservation_ids)
-        {
+        let aborted_before_run = commit_state
+            .compare_exchange(
+                0,
+                3,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok();
+        let rb_res = ctx.systems.rollback_scanner_probe_launch_for_system_sync(
+            sys_id,
+            reservation_ids,
+            allocated_probe_ids.clone(),
+        );
+        if let Err(ref rel_err) = rb_res {
             tracing::warn!(
                 solar_system_id = sys_id,
                 char_id,
                 ship_id,
                 error = %rel_err,
-                "failed to release scanner probe slot reservations after commit failure"
+                "failed to roll back scanner probe reservations/launches after commit failure"
             );
         }
-        if let Err(rb_err) = ctx.db.try_with_mut_snapshot(|snap| -> Result<(), String> {
-            let _ = snap.rollback_restore_consumed_stacks(&[(pre_charge_item.clone(), to_launch)]);
-            Ok(())
-        }) {
-            tracing::warn!(
-                solar_system_id = sys_id,
-                char_id,
-                ship_id,
-                error = %rb_err,
-                "failed to roll back consumed scanner probe charge stack after commit failure"
-            );
+        let restore_count = if aborted_before_run {
+            to_launch
+        } else if let Ok(removed) = rb_res {
+            (removed as i32).min(to_launch)
+        } else {
+            0
+        };
+        if restore_count > 0 {
+            if let Err(rb_err) = ctx.db.try_with_mut_snapshot(|snap| -> Result<(), String> {
+                let _ = snap
+                    .rollback_restore_consumed_stacks(&[(pre_charge_item.clone(), restore_count)]);
+                Ok(())
+            }) {
+                tracing::warn!(
+                    solar_system_id = sys_id,
+                    char_id,
+                    ship_id,
+                    error = %rb_err,
+                    "failed to roll back consumed scanner probe charge stack after commit failure"
+                );
+            }
         }
         ctx.invalidate_ship_fitting(ship_id);
         return Err(probe_system_unavailable_err(err));
@@ -3472,11 +3494,14 @@ pub(crate) fn sync_scanner_probes_to_db(ctx: &ServerContext) {
     let live_map = ctx.systems.snapshot_all_scanner_probes();
     let probes_differ = ctx.db.with_snapshot(|snap| {
         let persisted = &snap.sp6_lifecycle.active_scanner_probes;
-        let live_count = live_map.values().filter(|p| p.state >= 0).count();
+        let live_count = live_map
+            .values()
+            .filter(|p| p.probe_id > 0 && p.state >= 0)
+            .count();
         persisted.len() != live_count
             || live_map
                 .iter()
-                .filter(|(_, p)| p.state >= 0)
+                .filter(|(_, p)| p.probe_id > 0 && p.state >= 0)
                 .any(|(id, p)| persisted.get(id) != Some(p))
     });
     if probes_differ {
@@ -3484,7 +3509,7 @@ pub(crate) fn sync_scanner_probes_to_db(ctx: &ServerContext) {
         crate::sp6_lifecycle::with_mut_sp6_state(&ctx.db, |st| {
             st.active_scanner_probes = live_map
                 .into_iter()
-                .filter(|(_, p)| p.state >= 0)
+                .filter(|(_, p)| p.probe_id > 0 && p.state >= 0)
                 .collect();
         });
         ctx.persist_server_runtime_to_db();

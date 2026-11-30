@@ -231,6 +231,10 @@ impl LifecycleGate {
         self.needs_handle_flush.load(Ordering::Acquire)
     }
 
+    pub(in crate::system_actor) fn is_pending(&self) -> bool {
+        matches!(self.current_resolution(), GateResolution::Pending)
+    }
+
     fn current_resolution(&self) -> GateResolution {
         *self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1909,13 +1913,7 @@ impl SystemRegistry {
             }
             self.commit_staged_seed_claims(solar_system_id, staged_claims);
             self.fighter_persist.slot_for(solar_system_id).mark_live(generation);
-            let scanner_epoch = self
-                .scanner_probe_replace_epoch
-                .load(std::sync::atomic::Ordering::Acquire);
-            let moon_epoch = self
-                .moon_probe_replace_epoch
-                .load(std::sync::atomic::Ordering::Acquire);
-            let (cold_scanner, cold_moon, cold_scan_contexts) =
+            let (cold_scanner, cold_moon, cold_scan_contexts, scanner_epoch, moon_epoch) =
                 self.drain_cold_probes_for_publish(solar_system_id);
             let adopted = crate::system_actor::types::AdoptedColdProbes {
                 scanner: cold_scanner,
@@ -1956,6 +1954,8 @@ impl SystemRegistry {
                     adopted.scanner,
                     adopted.moon,
                     adopted.scan_contexts,
+                    adopted.scanner_epoch,
+                    adopted.moon_epoch,
                 );
             }
             let published_handle = (*handle_arc).clone();

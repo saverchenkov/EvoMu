@@ -503,8 +503,12 @@ pub struct SystemRegistry {
     >,
     /// Monotonic bulk-replacement epoch for scanner probes (`#1541`, `G3Q-R2-P1-03`).
     pub(in crate::system_actor) scanner_probe_replace_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// Committed Cold map epoch for scanner probes (`#1541`, `G3Q-R4-P1-04`).
+    pub(in crate::system_actor) cold_scanner_probe_epoch: Arc<std::sync::atomic::AtomicU64>,
     /// Monotonic bulk-replacement epoch for moon probes (`#1541`, `G3Q-R2-P1-03`).
     pub(in crate::system_actor) moon_probe_replace_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// Committed Cold map epoch for moon probes (`#1541`, `G3Q-R4-P1-04`).
+    pub(in crate::system_actor) cold_moon_probe_epoch: Arc<std::sync::atomic::AtomicU64>,
     pending_notifications_opt: Option<Arc<RankedRwLock<HashMap<i64, Vec<crate::router::PendingMachoNotification>>, RANK_LEAF>>>,
     notify_tx_opt: Option<broadcast::Sender<(i64, crate::router::PendingMachoNotification)>>,
     pub cluster_nodes: Arc<RankedRwLock<ClusterNodeRegistry, RANK_SERVICE_STATE>>,
@@ -2431,16 +2435,31 @@ impl Drop for PhysicsStepGuard {
 
 pub(in crate::system_actor) use lifecycle_sm::PreparedSystemActivation;
 
+#[allow(clippy::too_many_arguments)]
 fn write_non_live_cold_probes<V>(
     sys_guard: &lifecycle_sm::SystemsReadGuard<'_>,
     cold_lock: &RankedRwLock<HashMap<SolarSystemId, V>, RANK_LEAF>,
+    epoch_atomic: &std::sync::atomic::AtomicU64,
+    cold_epoch_atomic: &std::sync::atomic::AtomicU64,
+    replace_epoch: u64,
+    dispatched_live: &HashMap<SolarSystemId, u64>,
     by_sys: HashMap<SolarSystemId, V>,
     is_empty_fn: fn(&V) -> bool,
 ) {
     let mut cold = cold_lock.write().unwrap_or_else(|e| e.into_inner());
-    cold.clear();
+    if epoch_atomic.load(std::sync::atomic::Ordering::Acquire) != replace_epoch {
+        return;
+    }
+    cold.retain(|sys_id, _| {
+        dispatched_live.contains_key(sys_id)
+            || sys_guard
+                .get(sys_id)
+                .and_then(|s| s.live_handle())
+                .is_some()
+    });
     for (sys_id, sys_probes) in by_sys {
         if !is_empty_fn(&sys_probes)
+            && !dispatched_live.contains_key(&sys_id)
             && sys_guard
                 .get(&sys_id)
                 .and_then(|s| s.live_handle())
@@ -2449,6 +2468,7 @@ fn write_non_live_cold_probes<V>(
             cold.insert(sys_id, sys_probes);
         }
     }
+    cold_epoch_atomic.store(replace_epoch, std::sync::atomic::Ordering::Release);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2698,7 +2718,9 @@ impl SystemRegistry {
             cold_moon_probes: Arc::new(RankedRwLock::new(HashMap::new())),
             cold_probe_scan_contexts: Arc::new(RankedRwLock::new(HashMap::new())),
             scanner_probe_replace_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            cold_scanner_probe_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             moon_probe_replace_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            cold_moon_probe_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             pending_notifications_opt: None,
             notify_tx_opt: None,
             cluster_nodes: Arc::new(RankedRwLock::new(ClusterNodeRegistry::default())),
@@ -3257,26 +3279,38 @@ impl SystemRegistry {
         HashMap<i64, crate::router::ActiveScannerProbe>,
         Vec<crate::router::ActiveMoonSurveyProbe>,
         HashMap<i64, Vec<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>>,
+        u64,
+        u64,
     ) {
-        let scanner = self
-            .cold_scanner_probes
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&solar_system_id)
-            .unwrap_or_default();
-        let moon = self
-            .cold_moon_probes
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&solar_system_id)
-            .unwrap_or_default();
+        let (scanner, scanner_epoch) = {
+            let mut guard = self
+                .cold_scanner_probes
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let probes = guard.remove(&solar_system_id).unwrap_or_default();
+            let epoch = self
+                .cold_scanner_probe_epoch
+                .load(std::sync::atomic::Ordering::Acquire);
+            (probes, epoch)
+        };
+        let (moon, moon_epoch) = {
+            let mut guard = self
+                .cold_moon_probes
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let probes = guard.remove(&solar_system_id).unwrap_or_default();
+            let epoch = self
+                .cold_moon_probe_epoch
+                .load(std::sync::atomic::Ordering::Acquire);
+            (probes, epoch)
+        };
         let scan_contexts = self
             .cold_probe_scan_contexts
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&solar_system_id)
             .unwrap_or_default();
-        (scanner, moon, scan_contexts)
+        (scanner, moon, scan_contexts, scanner_epoch, moon_epoch)
     }
 
     pub(in crate::system_actor) fn restore_cold_probes_after_closed_publish(
@@ -3288,25 +3322,41 @@ impl SystemRegistry {
             i64,
             Vec<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>,
         >,
+        scanner_epoch: u64,
+        moon_epoch: u64,
     ) {
         scanner.retain(|&pid, _| pid > 0);
         if !scanner.is_empty() {
-            self.cold_scanner_probes
+            let mut guard = self
+                .cold_scanner_probes
                 .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry(solar_system_id)
-                .or_default()
-                .extend(scanner);
+                .unwrap_or_else(|e| e.into_inner());
+            if self
+                .cold_scanner_probe_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+                == scanner_epoch
+            {
+                guard
+                    .entry(solar_system_id)
+                    .or_default()
+                    .extend(scanner);
+            }
         }
         if !moon.is_empty() {
             let mut guard = self
                 .cold_moon_probes
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            let entry = guard.entry(solar_system_id).or_default();
-            for mp in moon {
-                if !entry.iter().any(|existing| existing.probe_id == mp.probe_id) {
-                    entry.push(mp);
+            if self
+                .cold_moon_probe_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+                == moon_epoch
+            {
+                let entry = guard.entry(solar_system_id).or_default();
+                for mp in moon {
+                    if !entry.iter().any(|existing| existing.probe_id == mp.probe_id) {
+                        entry.push(mp);
+                    }
                 }
             }
         }
@@ -3320,6 +3370,50 @@ impl SystemRegistry {
                 entry.entry(cid).or_default().extend(ctxs);
             }
         }
+    }
+
+    fn collect_live_probe_targets_and_stopping_gates(
+        sys_guard: &lifecycle_sm::SystemsReadGuard<'_>,
+        visited_live: &HashMap<SolarSystemId, u64>,
+    ) -> (
+        Vec<(SolarSystemId, u64, SystemHandle)>,
+        Vec<(SolarSystemId, Arc<lifecycle_sm::LifecycleGate>)>,
+    ) {
+        let mut targets = Vec::new();
+        let mut stopping_gates = Vec::new();
+        for (&sys_id, slot) in sys_guard.iter() {
+            match slot {
+                lifecycle_sm::SystemLifecycleSlot::Live { generation, handle } => {
+                    if !handle.cmd_tx.is_closed() && visited_live.get(&sys_id) != Some(generation)
+                    {
+                        targets.push((sys_id, *generation, (**handle).clone()));
+                    }
+                }
+                lifecycle_sm::SystemLifecycleSlot::Stopping {
+                    generation, gate, ..
+                } => {
+                    if visited_live.get(&sys_id) != Some(generation) && gate.is_pending() {
+                        stopping_gates.push((sys_id, Arc::clone(gate)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        (targets, stopping_gates)
+    }
+
+    fn wait_pending_stopping_probe_gates(
+        &self,
+        mut stopping_gates: Vec<(SolarSystemId, Arc<lifecycle_sm::LifecycleGate>)>,
+    ) -> bool {
+        if stopping_gates.is_empty() || !held_lock_ranks().is_empty() {
+            return false;
+        }
+        stopping_gates.sort_by_key(|(sys_id, _)| *sys_id);
+        for (sys_id, gate) in stopping_gates {
+            let _ = self.wait_fighter_gate_sync(sys_id, &gate);
+        }
+        true
     }
 
     fn with_probe_slot_views<R>(
@@ -3360,17 +3454,14 @@ impl SystemRegistry {
         let mut visited_live: HashMap<SolarSystemId, u64> = HashMap::new();
         for _ in 0..8 {
             let sys_guard = self.read_systems_slot_map();
-            let mut targets: Vec<(SolarSystemId, u64, SystemHandle)> = Vec::new();
-            for (&sys_id, slot) in sys_guard.iter() {
-                if let lifecycle_sm::SystemLifecycleSlot::Live { generation, handle } = slot {
-                    if !handle.cmd_tx.is_closed()
-                        && visited_live.get(&sys_id) != Some(generation)
-                    {
-                        targets.push((sys_id, *generation, (**handle).clone()));
-                    }
-                }
-            }
+            let (mut targets, stopping_gates) =
+                Self::collect_live_probe_targets_and_stopping_gates(&sys_guard, &visited_live);
             if targets.is_empty() {
+                if !stopping_gates.is_empty() && held_lock_ranks().is_empty() {
+                    drop(sys_guard);
+                    let _ = self.wait_pending_stopping_probe_gates(stopping_gates);
+                    continue;
+                }
                 cold_op(state, &sys_guard, &visited_live);
                 return;
             }
@@ -3413,11 +3504,13 @@ impl SystemRegistry {
             && !visited_live.contains_key(&sys_id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn replace_all_probes_in_registry<V: Clone + Send + 'static>(
         &self,
         by_sys: HashMap<SolarSystemId, V>,
         cold_lock: &Arc<RankedRwLock<HashMap<SolarSystemId, V>, RANK_LEAF>>,
         epoch_atomic: &Arc<std::sync::atomic::AtomicU64>,
+        cold_epoch_atomic: &Arc<std::sync::atomic::AtomicU64>,
         empty_val: fn() -> V,
         is_empty_fn: fn(&V) -> bool,
         make_recovery: fn(
@@ -3445,18 +3538,24 @@ impl SystemRegistry {
         let mut dispatched_live: HashMap<SolarSystemId, u64> = HashMap::new();
         for _ in 0..8 {
             let sys_guard = self.read_systems_slot_map();
-            let mut targets: Vec<(SolarSystemId, u64, SystemHandle)> = Vec::new();
-            for (&sys_id, slot) in sys_guard.iter() {
-                if let lifecycle_sm::SystemLifecycleSlot::Live { generation, handle } = slot {
-                    if !handle.cmd_tx.is_closed()
-                        && dispatched_live.get(&sys_id) != Some(generation)
-                    {
-                        targets.push((sys_id, *generation, (**handle).clone()));
-                    }
-                }
-            }
+            let (mut targets, stopping_gates) =
+                Self::collect_live_probe_targets_and_stopping_gates(&sys_guard, &dispatched_live);
             if targets.is_empty() {
-                write_non_live_cold_probes(&sys_guard, cold_lock, orig_by_sys, is_empty_fn);
+                if !stopping_gates.is_empty() && held_lock_ranks().is_empty() {
+                    drop(sys_guard);
+                    let _ = self.wait_pending_stopping_probe_gates(stopping_gates);
+                    continue;
+                }
+                write_non_live_cold_probes(
+                    &sys_guard,
+                    cold_lock,
+                    epoch_atomic,
+                    cold_epoch_atomic,
+                    replace_epoch,
+                    &dispatched_live,
+                    orig_by_sys,
+                    is_empty_fn,
+                );
                 return;
             }
             drop(sys_guard);
@@ -3482,7 +3581,16 @@ impl SystemRegistry {
             }
         }
         let sys_guard = self.read_systems_slot_map();
-        write_non_live_cold_probes(&sys_guard, cold_lock, orig_by_sys, is_empty_fn);
+        write_non_live_cold_probes(
+            &sys_guard,
+            cold_lock,
+            epoch_atomic,
+            cold_epoch_atomic,
+            replace_epoch,
+            &dispatched_live,
+            orig_by_sys,
+            is_empty_fn,
+        );
     }
 
     fn execute_on_probe_system<P, R>(
@@ -3840,6 +3948,34 @@ impl SystemRegistry {
         .unwrap_or_else(|err| Err(("SystemUnavailable".into(), err)))
     }
 
+    /// Commits launched probes and drops reservation IDs with atomic state tracking for rollback (`#1541`, `G3Q-R4-P1-02`).
+    pub fn commit_scanner_probe_launch_with_state_for_system_sync(
+        &self,
+        solar_system_id: SolarSystemId,
+        rollback_res_ids: Vec<i64>,
+        new_probes: Vec<crate::router::ActiveScannerProbe>,
+        state: Arc<std::sync::atomic::AtomicU8>,
+    ) -> Result<(), String> {
+        self.try_mutate_scanner_probes_for_system_sync(solar_system_id, move |probes| {
+            if state
+                .compare_exchange(
+                    0,
+                    1,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_err()
+            {
+                for id in &rollback_res_ids {
+                    probes.remove(id);
+                }
+                return;
+            }
+            handle_cmds::commit_scanner_probe_launch_in_map(probes, &rollback_res_ids, new_probes);
+            state.store(2, std::sync::atomic::Ordering::Release);
+        })
+    }
+
     /// Commits launched probes and drops reservation IDs for `solar_system_id` (`#1541`).
     pub fn commit_scanner_probe_launch_for_system_sync(
         &self,
@@ -3847,8 +3983,33 @@ impl SystemRegistry {
         rollback_res_ids: Vec<i64>,
         new_probes: Vec<crate::router::ActiveScannerProbe>,
     ) -> Result<(), String> {
+        self.commit_scanner_probe_launch_with_state_for_system_sync(
+            solar_system_id,
+            rollback_res_ids,
+            new_probes,
+            Arc::new(std::sync::atomic::AtomicU8::new(0)),
+        )
+    }
+
+    /// Rolls back scanner probe slot reservations AND any positive `allocated_probe_ids` for `solar_system_id`,
+    /// returning how many `allocated_probe_ids` were removed (`#1541`, `G3Q-R4-P1-02`).
+    pub fn rollback_scanner_probe_launch_for_system_sync(
+        &self,
+        solar_system_id: SolarSystemId,
+        rollback_res_ids: Vec<i64>,
+        allocated_probe_ids: Vec<i64>,
+    ) -> Result<usize, String> {
         self.try_mutate_scanner_probes_for_system_sync(solar_system_id, move |probes| {
-            handle_cmds::commit_scanner_probe_launch_in_map(probes, &rollback_res_ids, new_probes);
+            for id in &rollback_res_ids {
+                probes.remove(id);
+            }
+            let mut removed = 0_usize;
+            for pid in &allocated_probe_ids {
+                if probes.remove(pid).is_some() {
+                    removed += 1;
+                }
+            }
+            removed
         })
     }
 
@@ -3858,11 +4019,12 @@ impl SystemRegistry {
         solar_system_id: SolarSystemId,
         rollback_res_ids: Vec<i64>,
     ) -> Result<(), String> {
-        self.commit_scanner_probe_launch_for_system_sync(
+        self.rollback_scanner_probe_launch_for_system_sync(
             solar_system_id,
             rollback_res_ids,
             Vec::new(),
         )
+        .map(|_| ())
     }
 
     /// Replaces all scanner probes across live actors and Cold maps without waking Cold systems (`#1541`).
@@ -3879,6 +4041,7 @@ impl SystemRegistry {
             by_sys,
             &self.cold_scanner_probes,
             &self.scanner_probe_replace_epoch,
+            &self.cold_scanner_probe_epoch,
             HashMap::new,
             HashMap::is_empty,
             make_scanner_probe_replace_recovery,
@@ -4473,6 +4636,7 @@ impl SystemRegistry {
             by_sys,
             &self.cold_moon_probes,
             &self.moon_probe_replace_epoch,
+            &self.cold_moon_probe_epoch,
             Vec::new,
             Vec::is_empty,
             make_moon_probe_replace_recovery,
@@ -5455,7 +5619,7 @@ impl SystemRegistry {
                 let mut scanner = std::mem::take(&mut self.actor_state.active_scanner_probes);
                 // Strip negative launch-reservation IDs if an actor stopped mid-launch (`G3Q-04`).
                 scanner.retain(|&pid, _| pid > 0);
-                if !scanner.is_empty() {
+                {
                     let mut guard = meta
                         .cold_scanner_probes
                         .write()
@@ -5465,14 +5629,15 @@ impl SystemRegistry {
                             .scanner_probe_replace_epoch
                             .load(std::sync::atomic::Ordering::Acquire)
                     {
-                        guard
-                            .entry(meta.solar_system_id)
-                            .or_default()
-                            .extend(scanner);
+                        if scanner.is_empty() {
+                            guard.remove(&meta.solar_system_id);
+                        } else {
+                            guard.insert(meta.solar_system_id, scanner);
+                        }
                     }
                 }
                 let moon = std::mem::take(&mut self.actor_state.active_moon_probes);
-                if !moon.is_empty() {
+                {
                     let mut guard = meta
                         .cold_moon_probes
                         .write()
@@ -5482,11 +5647,10 @@ impl SystemRegistry {
                             .moon_probe_replace_epoch
                             .load(std::sync::atomic::Ordering::Acquire)
                     {
-                        let entry = guard.entry(meta.solar_system_id).or_default();
-                        for mp in moon {
-                            if !entry.iter().any(|existing| existing.probe_id == mp.probe_id) {
-                                entry.push(mp);
-                            }
+                        if moon.is_empty() {
+                            guard.remove(&meta.solar_system_id);
+                        } else {
+                            guard.insert(meta.solar_system_id, moon);
                         }
                     }
                 }

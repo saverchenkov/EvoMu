@@ -2848,3 +2848,94 @@ async fn g3q_r3_p1_02_cold_to_live_wake_and_closed_respawn_retry_across_mutators
     assert!(reg.stop_system(SYS_B).await);
     assert!(reg.stop_system(SYS_C).await);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g3q_r4_p1_03_04_stopping_gate_waited_cold_epoch_handoff_and_empty_shutdown_replace() {
+    const SYS_B: SolarSystemId = 30_000_144;
+    let db = Arc::new(eve_db::WorldRepository::new_empty());
+    let reg = new_test_registry_with_db(Arc::clone(&db));
+
+    // Part A (G3Q-R4-P1-03): Stopping system gate is awaited before cold_op runs.
+    let h_a = reg
+        .wake_for_session_arrival_async(JITA_SYSTEM_ID, SessionArrivalWakeReason::Undock)
+        .await
+        .expect("wake Jita");
+    let mut m = make_moon_for_lifecycle_test(998_401, JITA_SYSTEM_ID);
+    m.arrival_unix_secs = 50;
+    assert!(h_a.replace_moon_probes_sync(vec![m]));
+
+    let stop_gate = TestGate::new();
+    let stop_hook = Arc::clone(&stop_gate);
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    h_a.cmd_tx
+        .send(SystemCommand::TestAccess {
+            op: super::commands::TestAccessOp::new(move |_, _| {
+                stop_hook.enter_and_wait();
+            }),
+            mutated: false,
+            reply: tx,
+        })
+        .await
+        .unwrap();
+    let wait_stop = Arc::clone(&stop_gate);
+    tokio::task::spawn_blocking(move || wait_stop.wait_until_entered())
+        .await
+        .unwrap();
+    drop(h_a);
+
+    let reg_stop = Arc::clone(&reg);
+    let stop_task = tokio::spawn(async move { reg_stop.stop_system(JITA_SYSTEM_ID).await });
+    for _ in 0..100 {
+        if reg.system_lifecycle_state(JITA_SYSTEM_ID) == SystemLifecycleState::Stopping {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let reg_drain = Arc::clone(&reg);
+    let drain_task =
+        tokio::task::spawn_blocking(move || reg_drain.drain_all_arrived_moon_probes_sync(1_000));
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(!drain_task.is_finished(), "drain must wait for pending Stopping gate before cold_op");
+    stop_gate.release();
+    assert!(stop_task.await.unwrap());
+    let drained = drain_task.await.unwrap();
+    assert_eq!(drained.iter().map(|p| p.probe_id).collect::<Vec<_>>(), vec![998_401]);
+
+    // Part B (G3Q-R4-P1-04): drain_cold_probes_for_publish uses committed Cold epoch (not bumped in-flight epoch),
+    // and empty flush_shutdown_probes removes any pre-existing Cold entry rather than resurrecting via extend.
+    reg.replace_all_scanner_probes_sync(HashMap::from([(
+        998_402,
+        make_probe_for_lifecycle_test(998_402, SYS_B),
+    )]));
+    let committed_epoch = reg.cold_scanner_probe_epoch.load(std::sync::atomic::Ordering::Acquire);
+    assert!(committed_epoch >= 1);
+    reg.scanner_probe_replace_epoch
+        .store(committed_epoch + 5, std::sync::atomic::Ordering::Release);
+    let (_, _, _, drained_scanner_epoch, _) = reg.drain_cold_probes_for_publish(SYS_B);
+    assert_eq!(
+        drained_scanner_epoch, committed_epoch,
+        "publish must adopt committed Cold epoch rather than in-flight replace_epoch"
+    );
+    reg.scanner_probe_replace_epoch
+        .store(committed_epoch, std::sync::atomic::Ordering::Release);
+    reg.replace_all_scanner_probes_sync(HashMap::from([(
+        998_402,
+        make_probe_for_lifecycle_test(998_402, SYS_B),
+    )]));
+    let h_b = reg
+        .wake_for_session_arrival_async(SYS_B, SessionArrivalWakeReason::Undock)
+        .await
+        .expect("wake SYS_B");
+    reg.cold_scanner_probes
+        .write()
+        .unwrap()
+        .insert(SYS_B, HashMap::from([(998_403, make_probe_for_lifecycle_test(998_403, SYS_B))]));
+    assert!(h_b.replace_scanner_probes_sync(HashMap::new()));
+    let _ = h_b.step_manual(0.1).await;
+    drop(h_b);
+    assert!(reg.stop_system(SYS_B).await);
+    assert!(
+        !reg.cold_scanner_probes.read().unwrap().contains_key(&SYS_B),
+        "empty flush_shutdown_probes at >= replace_epoch must remove Cold entry instead of resurrecting 998_403"
+    );
+}
