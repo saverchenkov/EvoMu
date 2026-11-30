@@ -13,7 +13,10 @@ use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, ItemQty, PyRep};
 use eve_sde::{InvType, SdeRegistry};
 use crate::router::ServerContext;
-use crate::services::combat_crimewatch::{with_mut_combat_runtime_with_locks, CombatRuntimeState, ExtendedNpcEntity};
+use crate::services::combat_crimewatch::{
+    insert_extended_npcs, insert_extended_npcs_with_locks, remove_extended_npcs_with_locks,
+    CombatRuntimeState, ExtendedNpcEntity,
+};
 use crate::services::pve_exploration::{
     drop_site_loot_into_space, drop_site_loot_into_space_core,
     expire_and_prune_site_in_reg, finalize_expired_site_prune_core, find_site_by_canonical_id,
@@ -522,11 +525,7 @@ pub(crate) fn spawn_prepared_sleeper_waves_in_activation(
         all_entities.extend(plan.entities);
     }
     if !all_entities.is_empty() {
-        with_mut_combat_runtime_with_locks(db, combat_ephemeral, |rt| {
-            for entity in all_entities {
-                rt.npc_entities.insert(entity.ball_id, entity);
-            }
-        });
+        insert_extended_npcs_with_locks(db, combat_ephemeral, target.solar_system_id(), all_entities);
     }
 }
 
@@ -554,11 +553,7 @@ pub(crate) async fn spawn_prepared_sleeper_waves_in_system(
         all_entities.extend(plan.entities);
     }
     if !all_entities.is_empty() {
-        with_mut_combat_runtime_with_locks(&ctx.db, &*ctx.combat_ephemeral, |rt| {
-            for entity in all_entities {
-                rt.npc_entities.insert(entity.ball_id, entity);
-            }
-        });
+        insert_extended_npcs(ctx, solar_system_id, all_entities);
     }
 }
 
@@ -593,11 +588,7 @@ pub async fn spawn_sleeper_wave_core(
         ball_ids.push(bid);
     }
     if !entities.is_empty() {
-        with_mut_combat_runtime_with_locks(db, combat_ephemeral, |rt| {
-            for entity in entities {
-                rt.npc_entities.insert(entity.ball_id, entity);
-            }
-        });
+        insert_extended_npcs_with_locks(db, combat_ephemeral, solar_system_id, entities);
     }
     if wave == 1 {
         let sentry_bid = crate::services::wormhole_pve_escalations::spawn_sleeper_sentry_tower_for_class(
@@ -844,11 +835,7 @@ async fn cleanup_unclaimed_wave_balls(
         }
     }
     if remove_from_combat_rt {
-        with_mut_combat_runtime_with_locks(db, combat_ephemeral, |rt| {
-            for bid in balls {
-                rt.npc_entities.remove(bid);
-            }
-        });
+        remove_extended_npcs_with_locks(db, combat_ephemeral, solar_system_id, balls);
     }
 }
 

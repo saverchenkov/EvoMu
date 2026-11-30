@@ -632,6 +632,7 @@ pub(crate) fn hydrate_pochven_wormholes_in_activation(
         crate::services::pve_content_providers::sync_and_update_ephemeral_npc_entities_no_db_write(
             &db_cl,
             combat_cl.as_ref(),
+            sys_id,
             candidate_entities,
             &[],
         );
@@ -684,9 +685,7 @@ pub async fn ensure_pochven_side_guards(
         let (ball, cs, guard_meta, entity) =
             build_pochven_guard_spawn(&ctx.sde, sys_id, gid, npc_tid, g_pos, rng_seed);
         let _ = sys_handle.spawn_ball_with_meta(ball, cs, guard_meta).await;
-        crate::services::combat_crimewatch::with_mut_combat_runtime(ctx, |rt| {
-            rt.npc_entities.insert(gid, entity);
-        });
+        crate::services::combat_crimewatch::insert_extended_npc(ctx, sys_id, entity);
     }
     guard_ids
 }

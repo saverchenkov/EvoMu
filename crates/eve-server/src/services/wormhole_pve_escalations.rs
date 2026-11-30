@@ -9,7 +9,8 @@
 
 use crate::router::ServerContext;
 use crate::services::combat_crimewatch::{
-    with_mut_combat_runtime, with_mut_combat_runtime_with_locks, CombatRuntimeState, ExtendedNpcEntity,
+    insert_extended_npc, insert_extended_npcs, insert_extended_npcs_with_locks,
+    mutate_extended_npc, remove_extended_npcs, CombatRuntimeState, ExtendedNpcEntity,
 };
 use crate::services::pve_exploration::{
     with_pve_exploration_reg, with_pve_exploration_reg_db, ItemId,
@@ -39,11 +40,7 @@ pub(crate) async fn cleanup_unclaimed_wh_balls(
             let _ = sys_handle.remove_ball(bid).await;
         }
     }
-    with_mut_combat_runtime(ctx, |rt| {
-        for bid in ids {
-            rt.npc_entities.remove(bid);
-        }
-    });
+    remove_extended_npcs(ctx, solar_system_id, ids);
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -185,11 +182,7 @@ pub async fn spawn_upgraded_avengers_core(
         ids.push(bid);
     }
     if !entities.is_empty() {
-        with_mut_combat_runtime_with_locks(db, combat_ephemeral, |rt| {
-            for entity in entities {
-                rt.npc_entities.insert(entity.ball_id, entity);
-            }
-        });
+        insert_extended_npcs_with_locks(db, combat_ephemeral, solar_system_id, entities);
     }
     ids
 }
@@ -305,9 +298,7 @@ pub async fn spawn_decloaked_transmission_relay_core(
         sleeper_wh_class: 6,
         custom_cargo_loot: None,
     };
-    with_mut_combat_runtime_with_locks(db, combat_ephemeral, |rt| {
-        rt.npc_entities.insert(relay_bid, entity);
-    });
+    insert_extended_npcs_with_locks(db, combat_ephemeral, solar_system_id, [entity]);
 
     with_pve_exploration_reg_db(db, now_unix, |reg| {
         reg.active_relays.insert(
@@ -425,9 +416,7 @@ pub fn on_decloaked_relay_attacked_sync(
         &ctx.sde,
         &mut entity,
     );
-    with_mut_combat_runtime(ctx, |rt| {
-        rt.npc_entities.insert(drifter_bid, entity);
-    });
+    insert_extended_npc(ctx, solar_system_id, entity);
 
     let now_unix = ctx.now_unix_secs();
     let now_sim = sys_handle.sim_elapsed_secs();
@@ -744,11 +733,7 @@ pub async fn step_wormhole_pve_system(
         let _ = sys_handle.remove_ball(bid).await;
     }
     if !avengers_to_despawn.is_empty() {
-        with_mut_combat_runtime(ctx, |rt| {
-            for bid in &avengers_to_despawn {
-                rt.npc_entities.remove(bid);
-            }
-        });
+        remove_extended_npcs(ctx, solar_system_id, &avengers_to_despawn);
     }
 
     for (site_id, ship_id, wh_c, site_pos, batch) in avengers_to_spawn {
@@ -838,13 +823,9 @@ pub async fn step_wormhole_pve_system(
             .await;
         warped_positions.push((drifter_bid, next_pos));
     }
-    if !warped_positions.is_empty() {
-        with_mut_combat_runtime(ctx, |rt| {
-            for (drifter_bid, next_pos) in warped_positions {
-                if let Some(npc) = rt.npc_entities.get_mut(&drifter_bid) {
-                    npc.spawn_position = next_pos;
-                }
-            }
+    for (drifter_bid, next_pos) in warped_positions {
+        mutate_extended_npc(ctx, solar_system_id, drifter_bid, |npc| {
+            npc.spawn_position = next_pos;
         });
     }
     if had_drifter_warp_or_despawn {
@@ -1014,11 +995,7 @@ pub fn on_asteroid_mined_in_system(
         let sentry_meta = build_wh_npc_slim_meta(&ctx.sde, sentry_tid, 500_005, 383);
         sys_handle.try_spawn_ball_with_meta(sball, scs, sentry_meta);
         spawned_entities.push(sentity);
-        with_mut_combat_runtime(ctx, |rt| {
-            for entity in spawned_entities {
-                rt.npc_entities.insert(entity.ball_id, entity);
-            }
-        });
+        insert_extended_npcs(ctx, solar_system_id, spawned_entities);
         spawned_ids.push(sbid);
 
         with_pve_exploration_reg(ctx, |reg| {
@@ -1160,11 +1137,13 @@ pub fn process_wormhole_sites_on_downtime(ctx: &ServerContext) -> usize {
     });
 
     if !all_removed_balls.is_empty() || !removed_ast_balls.is_empty() {
-        with_mut_combat_runtime(ctx, |rt| {
-            for (_, bid) in all_removed_balls.iter().chain(removed_ast_balls.iter()) {
-                rt.npc_entities.remove(bid);
-            }
-        });
+        let mut by_sys: HashMap<SolarSystemId, Vec<i64>> = HashMap::new();
+        for &(sys_id, bid) in all_removed_balls.iter().chain(removed_ast_balls.iter()) {
+            by_sys.entry(sys_id).or_default().push(bid);
+        }
+        for (sys_id, bids) in by_sys {
+            remove_extended_npcs(ctx, sys_id, &bids);
+        }
     }
 
     for (sys_id, bid) in all_removed_balls.iter().chain(removed_ast_balls.iter()) {

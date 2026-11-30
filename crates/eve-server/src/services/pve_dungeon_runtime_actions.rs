@@ -11,7 +11,8 @@ use super::{
 use crate::router::ServerContext;
 use crate::services::combat_crimewatch::combat_npc_ai::build_specialized_npc_spawn_item;
 use crate::services::combat_crimewatch::{
-    with_mut_combat_runtime_with_locks, CombatRuntimeState, ExtendedNpcEntity,
+    insert_extended_npcs_with_locks, remove_extended_npcs_with_locks, CombatRuntimeState,
+    ExtendedNpcEntity,
 };
 use crate::services::pve_expeditions::{create_escalation_expedition_with_options_core, expedition_sig_id};
 use eve_db::lock_rank::AnyRwLock;
@@ -153,14 +154,16 @@ fn build_dungeon_npc_spawn_tuple(
 
 fn record_spawned_dungeon_npc_entities(
     deps: DungeonRuntimeDeps<'_>,
+    sys_id: SolarSystemId,
     entities: Vec<(i64, ExtendedNpcEntity)>,
 ) {
     if let (Some(combat_eph), false) = (deps.combat_ephemeral, entities.is_empty()) {
-        with_mut_combat_runtime_with_locks(deps.db, combat_eph, |rt| {
-            for (bid, ent) in entities {
-                rt.npc_entities.insert(bid, ent);
-            }
-        });
+        insert_extended_npcs_with_locks(
+            deps.db,
+            combat_eph,
+            sys_id,
+            entities.into_iter().map(|(_, ent)| ent),
+        );
     }
 }
 
@@ -178,7 +181,7 @@ pub(crate) async fn spawn_dungeon_npc_orders(
         let _ = sys_handle.spawn_ball_with_meta(ball, cs, meta).await;
         entities.push((ball_id, entity));
     }
-    record_spawned_dungeon_npc_entities(deps, entities);
+    record_spawned_dungeon_npc_entities(deps, sys_id, entities);
 }
 
 pub(crate) fn spawn_dungeon_npc_orders_sync(
@@ -196,33 +199,39 @@ pub(crate) fn spawn_dungeon_npc_orders_sync(
             entities.push((ball_id, entity));
         }
     }
-    record_spawned_dungeon_npc_entities(deps, entities);
+    record_spawned_dungeon_npc_entities(deps, sys_id, entities);
 }
 
-fn remove_despawned_dungeon_npc_entities(deps: DungeonRuntimeDeps<'_>, npc_ids: &[i64]) {
+fn remove_despawned_dungeon_npc_entities(
+    deps: DungeonRuntimeDeps<'_>,
+    sys_id: SolarSystemId,
+    npc_ids: &[i64],
+) {
     if let (Some(combat_eph), false) = (deps.combat_ephemeral, npc_ids.is_empty()) {
-        with_mut_combat_runtime_with_locks(deps.db, combat_eph, |rt| {
-            for bid in npc_ids {
-                rt.npc_entities.remove(bid);
-            }
-        });
+        remove_extended_npcs_with_locks(deps.db, combat_eph, sys_id, npc_ids);
     }
 }
 
 pub(crate) async fn despawn_dungeon_npc_ids(
-    deps: DungeonRuntimeDeps<'_>, sys_handle_opt: Option<&crate::system_actor::SystemHandle>, npc_ids: &[i64],
+    deps: DungeonRuntimeDeps<'_>,
+    sys_id: SolarSystemId,
+    sys_handle_opt: Option<&crate::system_actor::SystemHandle>,
+    npc_ids: &[i64],
 ) {
     if npc_ids.is_empty() { return; }
     if let Some(sh) = sys_handle_opt { for &bid in npc_ids { let _ = sh.remove_ball(bid).await; } }
-    remove_despawned_dungeon_npc_entities(deps, npc_ids);
+    remove_despawned_dungeon_npc_entities(deps, sys_id, npc_ids);
 }
 
 pub(crate) fn despawn_dungeon_npc_ids_sync(
-    deps: DungeonRuntimeDeps<'_>, sys_handle_opt: Option<&crate::system_actor::SystemHandle>, npc_ids: &[i64],
+    deps: DungeonRuntimeDeps<'_>,
+    sys_id: SolarSystemId,
+    sys_handle_opt: Option<&crate::system_actor::SystemHandle>,
+    npc_ids: &[i64],
 ) {
     if npc_ids.is_empty() { return; }
     if let Some(sh) = sys_handle_opt { for &bid in npc_ids { let _ = sh.remove_ball_sync(bid); } }
-    remove_despawned_dungeon_npc_entities(deps, npc_ids);
+    remove_despawned_dungeon_npc_entities(deps, sys_id, npc_ids);
 }
 
 pub(crate) fn finish_instance_entities_in_snap(
@@ -776,7 +785,7 @@ pub(crate) fn flush_trigger_effects_sync(deps: DungeonRuntimeDeps<'_>, sys_id: S
         });
     }
     let sys_handle_opt = deps.systems.get_handle(sys_id);
-    despawn_dungeon_npc_ids_sync(deps, sys_handle_opt.as_ref(), &effects.despawn_npc_ids);
+    despawn_dungeon_npc_ids_sync(deps, sys_id, sys_handle_opt.as_ref(), &effects.despawn_npc_ids);
     if let Some(sh) = sys_handle_opt.as_ref() { for bid in &effects.despawn_other_balls { let _ = sh.remove_ball_sync(*bid); } }
     if !effects.spawn_gates.is_empty() || !effects.spawn_objects.is_empty() || !effects.spawn_npcs.is_empty() {
         if let Some(sh) = sys_handle_opt.as_ref() {
@@ -795,7 +804,7 @@ pub(crate) fn flush_trigger_effects_sync(deps: DungeonRuntimeDeps<'_>, sys_id: S
 pub(crate) async fn flush_trigger_effects(deps: DungeonRuntimeDeps<'_>, sys_id: SolarSystemId, mut effects: TriggerTxEffects) {
     effects.cancel_dead_spawns();
     let sys_handle_opt = deps.systems.get_handle(sys_id);
-    despawn_dungeon_npc_ids(deps, sys_handle_opt.as_ref(), &effects.despawn_npc_ids).await;
+    despawn_dungeon_npc_ids(deps, sys_id, sys_handle_opt.as_ref(), &effects.despawn_npc_ids).await;
     if let Some(sh) = sys_handle_opt.as_ref() { for bid in &effects.despawn_other_balls { let _ = sh.remove_ball(*bid).await; } }
     if !effects.spawn_gates.is_empty() || !effects.spawn_objects.is_empty() || !effects.spawn_npcs.is_empty() {
         if let Some(sh) = sys_handle_opt.as_ref() {

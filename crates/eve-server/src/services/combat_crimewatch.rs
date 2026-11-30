@@ -1320,6 +1320,318 @@ pub fn with_mut_combat_ephemeral<R>(
     with_mut_combat_runtime(ctx, f)
 }
 
+// System-keyed facade over ExtendedNpcEntity storage (temporarily backed by
+// CombatRuntimeState::npc_entities until G3s-3b flips ownership into SystemActorState).
+//
+// Lock-ordering invariant (`#1541`): NEVER call any `*_extended_npc*` facade helper from
+// inside an already-open `with_combat_runtime` or `with_mut_combat_runtime` closure; doing so
+// would re-acquire `combat_ephemeral`'s `RwLock` and deadlock.
+
+/// Inserts or replaces an [`ExtendedNpcEntity`] scoped to `solar_system_id`.
+pub fn insert_extended_npc(
+    ctx: &ServerContext,
+    solar_system_id: u32,
+    mut entity: ExtendedNpcEntity,
+) {
+    entity.solar_system_id = solar_system_id;
+    with_mut_combat_runtime(ctx, |rt| {
+        rt.npc_entities.insert(entity.ball_id, entity);
+    });
+}
+
+/// Inserts or replaces a batch of [`ExtendedNpcEntity`] records scoped to `solar_system_id`.
+pub fn insert_extended_npcs(
+    ctx: &ServerContext,
+    solar_system_id: u32,
+    entities: impl IntoIterator<Item = ExtendedNpcEntity>,
+) {
+    insert_extended_npcs_with_locks(&ctx.db, &*ctx.combat_ephemeral, solar_system_id, entities);
+}
+
+/// Lock-explicit counterpart to [`insert_extended_npcs`] for callers operating outside `&ServerContext`.
+pub(crate) fn insert_extended_npcs_with_locks(
+    db: &eve_db::WorldRepository,
+    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<CombatRuntimeState>,
+    solar_system_id: u32,
+    entities: impl IntoIterator<Item = ExtendedNpcEntity>,
+) {
+    let mut iter = entities.into_iter().peekable();
+    if iter.peek().is_none() {
+        return;
+    }
+    with_mut_combat_runtime_with_locks(db, combat_ephemeral, |rt| {
+        for mut entity in iter {
+            entity.solar_system_id = solar_system_id;
+            rt.npc_entities.insert(entity.ball_id, entity);
+        }
+    });
+}
+
+/// Removes and returns the [`ExtendedNpcEntity`] for `ball_id` in `solar_system_id`, if present.
+pub fn remove_extended_npc(
+    ctx: &ServerContext,
+    solar_system_id: u32,
+    ball_id: i64,
+) -> Option<ExtendedNpcEntity> {
+    with_mut_combat_runtime(ctx, |rt| {
+        if rt
+            .npc_entities
+            .get(&ball_id)
+            .is_some_and(|e| e.solar_system_id == solar_system_id)
+        {
+            rt.npc_entities.remove(&ball_id)
+        } else {
+            None
+        }
+    })
+}
+
+/// Removes all [`ExtendedNpcEntity`] records matching `ball_ids` in `solar_system_id`.
+pub fn remove_extended_npcs(ctx: &ServerContext, solar_system_id: u32, ball_ids: &[i64]) {
+    remove_extended_npcs_with_locks(&ctx.db, &*ctx.combat_ephemeral, solar_system_id, ball_ids);
+}
+
+/// Lock-explicit counterpart to [`remove_extended_npcs`] for callers operating outside `&ServerContext`.
+pub(crate) fn remove_extended_npcs_with_locks(
+    db: &eve_db::WorldRepository,
+    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<CombatRuntimeState>,
+    solar_system_id: u32,
+    ball_ids: &[i64],
+) {
+    if ball_ids.is_empty() {
+        return;
+    }
+    with_mut_combat_runtime_with_locks(db, combat_ephemeral, |rt| {
+        for bid in ball_ids {
+            if rt
+                .npc_entities
+                .get(bid)
+                .is_some_and(|e| e.solar_system_id == solar_system_id)
+            {
+                rt.npc_entities.remove(bid);
+            }
+        }
+    });
+}
+
+/// Returns a cloned [`ExtendedNpcEntity`] for `ball_id` in `solar_system_id`, if present.
+pub fn get_extended_npc(
+    ctx: &ServerContext,
+    solar_system_id: u32,
+    ball_id: i64,
+) -> Option<ExtendedNpcEntity> {
+    get_extended_npc_with_locks(&ctx.db, &*ctx.combat_ephemeral, solar_system_id, ball_id)
+}
+
+/// Lock-explicit counterpart to [`get_extended_npc`] for callers operating outside `&ServerContext`.
+pub(crate) fn get_extended_npc_with_locks(
+    db: &eve_db::WorldRepository,
+    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<CombatRuntimeState>,
+    solar_system_id: u32,
+    ball_id: i64,
+) -> Option<ExtendedNpcEntity> {
+    with_combat_runtime_with_locks(db, combat_ephemeral, |rt| {
+        rt.npc_entities
+            .get(&ball_id)
+            .filter(|e| e.solar_system_id == solar_system_id)
+            .cloned()
+    })
+}
+
+/// Returns `true` when an [`ExtendedNpcEntity`] exists for `ball_id` in `solar_system_id`.
+pub fn has_extended_npc(ctx: &ServerContext, solar_system_id: u32, ball_id: i64) -> bool {
+    with_combat_runtime(ctx, |rt| {
+        rt.npc_entities
+            .get(&ball_id)
+            .is_some_and(|e| e.solar_system_id == solar_system_id)
+    })
+}
+
+/// Returns cloned [`ExtendedNpcEntity`] records belonging to `solar_system_id`.
+pub fn extended_npcs_in_system(
+    ctx: &ServerContext,
+    solar_system_id: u32,
+) -> Vec<ExtendedNpcEntity> {
+    extended_npcs_in_system_with_locks(&ctx.db, &*ctx.combat_ephemeral, solar_system_id)
+}
+
+/// Lock-explicit counterpart to [`extended_npcs_in_system`] for callers operating outside `&ServerContext`.
+pub(crate) fn extended_npcs_in_system_with_locks(
+    db: &eve_db::WorldRepository,
+    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<CombatRuntimeState>,
+    solar_system_id: u32,
+) -> Vec<ExtendedNpcEntity> {
+    with_combat_runtime_with_locks(db, combat_ephemeral, |rt| {
+        rt.npc_entities
+            .values()
+            .filter(|e| e.solar_system_id == solar_system_id)
+            .cloned()
+            .collect()
+    })
+}
+
+/// Mutates the [`ExtendedNpcEntity`] for `ball_id` in `solar_system_id` in place if present.
+pub fn mutate_extended_npc<R>(
+    ctx: &ServerContext,
+    solar_system_id: u32,
+    ball_id: i64,
+    f: impl FnOnce(&mut ExtendedNpcEntity) -> R,
+) -> Option<R> {
+    with_mut_combat_runtime(ctx, |rt| {
+        rt.npc_entities
+            .get_mut(&ball_id)
+            .filter(|e| e.solar_system_id == solar_system_id)
+            .map(f)
+    })
+}
+
+/// Retains only [`ExtendedNpcEntity`] records in `solar_system_id` satisfying `keep`, leaving
+/// entities in all other solar systems untouched.
+pub fn retain_extended_npcs_in_system(
+    ctx: &ServerContext,
+    solar_system_id: u32,
+    mut keep: impl FnMut(&i64, &mut ExtendedNpcEntity) -> bool,
+) {
+    with_mut_combat_runtime(ctx, |rt| {
+        rt.npc_entities.retain(|bid, npc| {
+            if npc.solar_system_id != solar_system_id {
+                return true;
+            }
+            keep(bid, npc)
+        });
+    });
+}
+
+/// Syncs `combat_ephemeral` with persisted DB state (`0` DB writes) and applies in-memory
+/// insert-if-absent / removal mutations scoped to `solar_system_id` (`#1541`, `#1542`).
+pub(crate) fn sync_and_update_extended_npcs_no_db_write(
+    db: &eve_db::WorldRepository,
+    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<CombatRuntimeState>,
+    solar_system_id: u32,
+    inserts: impl IntoIterator<Item = ExtendedNpcEntity>,
+    removals: &[i64],
+) {
+    rehydrate_combat_runtime_locks_with_hook(db, combat_ephemeral, false, || {});
+    let mut iter = inserts.into_iter().peekable();
+    if iter.peek().is_none() && removals.is_empty() {
+        return;
+    }
+    let mut rt = combat_ephemeral.write().unwrap_or_else(|e| e.into_inner());
+    for mut ent in iter {
+        ent.solar_system_id = solar_system_id;
+        rt.npc_entities.entry(ent.ball_id).or_insert(ent);
+    }
+    for bid in removals {
+        if rt
+            .npc_entities
+            .get(bid)
+            .is_some_and(|e| e.solar_system_id == solar_system_id)
+        {
+            rt.npc_entities.remove(bid);
+        }
+    }
+}
+
+/// Decodes persisted [`ExtendedNpcEntity`] records for `solar_system_id` from `snap`.
+pub(crate) fn persisted_extended_npcs_in_system_in_snap(
+    snap: &eve_db::WorldStateSnapshot,
+    solar_system_id: u32,
+) -> Vec<ExtendedNpcEntity> {
+    let mut persisted = CombatRuntimeState::default();
+    persisted.sync_from_persisted(&snap.combat_crimewatch_state);
+    persisted
+        .npc_entities
+        .into_values()
+        .filter(|e| e.solar_system_id == solar_system_id)
+        .collect()
+}
+
+/// Removes persisted [`ExtendedNpcEntity`] entries matching `ball_ids` in `solar_system_id`
+/// directly inside an open DB snapshot transaction (`#1541`).
+pub(crate) fn remove_extended_npcs_in_snap(
+    snap: &mut eve_db::WorldStateSnapshot,
+    solar_system_id: u32,
+    ball_ids: &[i64],
+) {
+    if ball_ids.is_empty() {
+        return;
+    }
+    with_mut_combat_runtime_in_snap(snap, |rt| {
+        for bid in ball_ids {
+            if rt
+                .npc_entities
+                .get(bid)
+                .is_some_and(|e| e.solar_system_id == solar_system_id)
+            {
+                rt.npc_entities.remove(bid);
+            }
+        }
+    });
+}
+
+/// Read-only presence check against `combat_ephemeral` without rehydrating (`#1541`).
+pub(crate) fn needs_extended_npc_sync_no_rehydrate(
+    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<CombatRuntimeState>,
+    solar_system_id: u32,
+    expected_present: &[i64],
+    expected_absent: &[i64],
+) -> bool {
+    let rt = combat_ephemeral.read().unwrap_or_else(|e| e.into_inner());
+    let has = |bid: &i64| {
+        rt.npc_entities
+            .get(bid)
+            .is_some_and(|e| e.solar_system_id == solar_system_id)
+    };
+    expected_present.iter().any(|bid| !has(bid)) || expected_absent.iter().any(has)
+}
+
+/// System-scoped view over extended NPC entries during an atomic DB+runtime transaction (`#1541`).
+pub(crate) struct SystemExtendedNpcsTx<'a> {
+    solar_system_id: u32,
+    npc_entities: &'a mut HashMap<i64, ExtendedNpcEntity>,
+}
+
+impl SystemExtendedNpcsTx<'_> {
+    pub(crate) fn contains(&self, ball_id: i64) -> bool {
+        self.npc_entities
+            .get(&ball_id)
+            .is_some_and(|e| e.solar_system_id == self.solar_system_id)
+    }
+
+    pub(crate) fn remove(&mut self, ball_id: i64) -> Option<ExtendedNpcEntity> {
+        if self
+            .npc_entities
+            .get(&ball_id)
+            .is_some_and(|e| e.solar_system_id == self.solar_system_id)
+        {
+            self.npc_entities.remove(&ball_id)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn insert_if_absent(&mut self, mut entity: ExtendedNpcEntity) {
+        entity.solar_system_id = self.solar_system_id;
+        self.npc_entities.entry(entity.ball_id).or_insert(entity);
+    }
+}
+
+/// Executes `f` atomically against an open DB snapshot transaction and system-scoped extended NPCs.
+pub(crate) fn with_mut_extended_npcs_tx_locks<R>(
+    db: &eve_db::WorldRepository,
+    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<CombatRuntimeState>,
+    solar_system_id: u32,
+    f: impl FnOnce(&mut eve_db::WorldStateSnapshot, &mut SystemExtendedNpcsTx<'_>) -> R,
+) -> R {
+    with_mut_combat_runtime_tx_locks(db, combat_ephemeral, |snap, rt| {
+        let mut tx = SystemExtendedNpcsTx {
+            solar_system_id,
+            npc_entities: &mut rt.npc_entities,
+        };
+        f(snap, &mut tx)
+    })
+}
+
 /// Evaluates the effective signature radius of a ship in space (`feat:dogma.signature-radius`),
 /// combining base hull signature radius (`attr 552`), active Microwarpdrive bloom (`attr 554`),
 /// shield extender bonuses, and projected Target Painter effects (`group_id == 379`).
@@ -2149,4 +2461,177 @@ pub(crate) const RPCS: &[RpcEntry] = &[rpc_entry(
 #[path = "combat_crimewatch_tests.rs"] mod combat_crimewatch_tests;
 #[cfg(test)]
 #[path = "combat_crimewatch_edges_tests.rs"] mod combat_crimewatch_edges_tests;
+
+#[cfg(test)]
+mod extended_npc_facade_tests {
+    use super::*;
+    use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::make_fighter_ctx_and_session;
+
+    fn sample_npc(ball_id: i64, solar_system_id: u32, type_id: u32) -> ExtendedNpcEntity {
+        ExtendedNpcEntity {
+            ball_id,
+            type_id,
+            faction_id: 500_010,
+            archetype: "Pirate".into(),
+            solar_system_id,
+            spawn_group_id: 1,
+            target_id: None,
+            aggression_threat: HashMap::new(),
+            threat_table: HashMap::new(),
+            bounty_isk: 1_000.0,
+            optimal_range: 15_000.0,
+            orbit_range: 5_000.0,
+            damage_vector: DamageVector::default(),
+            entropic_cycles: 0,
+            drifter_overshield_hp: 0.0,
+            drifter_doomsday_fired: false,
+            web_speed_factor: 0.0,
+            web_range: 0.0,
+            scram_strength: 0.0,
+            scram_range: 0.0,
+            neut_amount: 0.0,
+            ecm_jammed: false,
+            remote_shield_rep: 0.0,
+            remote_armor_rep: 0.0,
+            remote_rep_range: 0.0,
+            tag_drop_type_id: None,
+            spawn_position: DVec3::ZERO,
+            sleeper_wh_class: 0,
+            custom_cargo_loot: None,
+        }
+    }
+
+    #[test]
+    fn extended_npc_facade_crud_system_scoping_and_retain() {
+        let (ctx, _session, _char_id, _ship_id, sys_a) = make_fighter_ctx_and_session();
+        let sys_b = sys_a + 1;
+
+        assert!(!has_extended_npc(&ctx, sys_a, 101));
+        assert_eq!(get_extended_npc(&ctx, sys_a, 101), None);
+        assert!(extended_npcs_in_system(&ctx, sys_a).is_empty());
+
+        insert_extended_npc(&ctx, sys_a, sample_npc(101, sys_a, 16_981));
+        insert_extended_npcs(
+            &ctx,
+            sys_a,
+            [sample_npc(102, sys_a, 16_982), sample_npc(103, sys_a, 16_983)],
+        );
+        insert_extended_npcs(&ctx, sys_a, Vec::new());
+        insert_extended_npc(&ctx, sys_b, sample_npc(201, sys_b, 16_984));
+
+        assert!(has_extended_npc(&ctx, sys_a, 101));
+        assert!(!has_extended_npc(&ctx, sys_b, 101));
+        assert!(has_extended_npc(&ctx, sys_b, 201));
+        assert_eq!(
+            get_extended_npc(&ctx, sys_a, 102).map(|e| e.type_id),
+            Some(16_982)
+        );
+        assert_eq!(get_extended_npc(&ctx, sys_b, 102), None);
+        assert_eq!(extended_npcs_in_system(&ctx, sys_a).len(), 3);
+        assert_eq!(extended_npcs_in_system(&ctx, sys_b).len(), 1);
+
+        let mutated = mutate_extended_npc(&ctx, sys_a, 101, |npc| {
+            npc.target_id = Some(999);
+            npc.type_id
+        });
+        assert_eq!(mutated, Some(16_981));
+        assert_eq!(
+            mutate_extended_npc(&ctx, sys_b, 101, |npc| npc.target_id = Some(888)),
+            None
+        );
+        assert_eq!(
+            get_extended_npc(&ctx, sys_a, 101).and_then(|e| e.target_id),
+            Some(999)
+        );
+
+        retain_extended_npcs_in_system(&ctx, sys_a, |&bid, _| bid != 103);
+        assert!(!has_extended_npc(&ctx, sys_a, 103));
+        assert!(has_extended_npc(&ctx, sys_b, 201));
+
+        assert_eq!(remove_extended_npc(&ctx, sys_b, 101), None);
+        let removed_101 = remove_extended_npc(&ctx, sys_a, 101).expect("removed 101 from sys_a");
+        assert_eq!(removed_101.ball_id, 101);
+        assert!(!has_extended_npc(&ctx, sys_a, 101));
+
+        remove_extended_npcs(&ctx, sys_b, &[102]);
+        assert!(has_extended_npc(&ctx, sys_a, 102));
+        remove_extended_npcs(&ctx, sys_a, &[102]);
+        assert!(extended_npcs_in_system(&ctx, sys_a).is_empty());
+        assert_eq!(extended_npcs_in_system(&ctx, sys_b).len(), 1);
+    }
+
+    #[test]
+    fn extended_npc_facade_no_db_write_tx_locks_and_snap_helpers() {
+        let (ctx, _session, _char_id, _ship_id, sys_a) = make_fighter_ctx_and_session();
+        let sys_b = sys_a + 1;
+
+        let mut live_a = sample_npc(301, sys_a, 17_001);
+        live_a.target_id = Some(777);
+        insert_extended_npc(&ctx, sys_a, live_a);
+        insert_extended_npc(&ctx, sys_b, sample_npc(302, sys_b, 17_002));
+
+        let commits_before = ctx.db.tx_commit_count();
+        sync_and_update_extended_npcs_no_db_write(
+            &ctx.db,
+            ctx.combat_ephemeral.as_ref(),
+            sys_a,
+            [sample_npc(301, sys_a, 99_999), sample_npc(303, sys_a, 17_003)],
+            &[302],
+        );
+        assert_eq!(ctx.db.tx_commit_count(), commits_before);
+        // `or_insert` preserves live 301 while inserting 303 and leaving sys_b's 302 untouched.
+        assert_eq!(
+            get_extended_npc(&ctx, sys_a, 301).map(|e| (e.type_id, e.target_id)),
+            Some((17_001, Some(777)))
+        );
+        assert!(has_extended_npc(&ctx, sys_a, 303));
+        assert!(has_extended_npc(&ctx, sys_b, 302));
+
+        assert!(!needs_extended_npc_sync_no_rehydrate(
+            ctx.combat_ephemeral.as_ref(),
+            sys_a,
+            &[301, 303],
+            &[302],
+        ));
+        assert!(needs_extended_npc_sync_no_rehydrate(
+            ctx.combat_ephemeral.as_ref(),
+            sys_a,
+            &[301, 304],
+            &[],
+        ));
+
+        with_mut_extended_npcs_tx_locks(&ctx.db, ctx.combat_ephemeral.as_ref(), sys_a, |_, tx| {
+            assert!(tx.contains(301));
+            assert!(!tx.contains(302));
+            assert_eq!(tx.remove(302), None);
+            assert!(tx.remove(303).is_some());
+            tx.insert_if_absent(sample_npc(304, sys_a, 17_004));
+        });
+        assert!(!has_extended_npc(&ctx, sys_a, 303));
+        assert!(has_extended_npc(&ctx, sys_a, 304));
+        assert!(has_extended_npc(&ctx, sys_b, 302));
+
+        let snap_ids: Vec<i64> = ctx.db.with_snapshot(|snap| {
+            persisted_extended_npcs_in_system_in_snap(snap, sys_a)
+                .into_iter()
+                .map(|e| e.ball_id)
+                .collect()
+        });
+        assert!(snap_ids.contains(&301) && snap_ids.contains(&304));
+        assert!(!snap_ids.contains(&302));
+
+        ctx.db.with_mut_snapshot(|snap| {
+            remove_extended_npcs_in_snap(snap, sys_a, &[301, 302]);
+        });
+        let snap_after: Vec<i64> = ctx.db.with_snapshot(|snap| {
+            persisted_extended_npcs_in_system_in_snap(snap, sys_a)
+                .into_iter()
+                .map(|e| e.ball_id)
+                .collect()
+        });
+        assert!(!snap_after.contains(&301));
+        assert!(snap_after.contains(&304));
+        assert!(has_extended_npc(&ctx, sys_b, 302));
+    }
+}
 

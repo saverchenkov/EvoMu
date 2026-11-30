@@ -395,20 +395,18 @@ async fn live_tick_seasonal_rehydration_publishes_view_and_registers_ai_f01() {
     let handle = ctx.systems.get_handle(jita).expect("live jita handle");
     handle.try_remove_ball(boss_bid);
     for &ebid in &escort_bids { handle.try_remove_ball(ebid); }
-    {
-        let mut rt = ctx.combat_ephemeral.write().unwrap_or_else(|e| e.into_inner());
-        rt.npc_entities.remove(&boss_bid);
-        for &ebid in &escort_bids { rt.npc_entities.remove(&ebid); }
-    }
+    crate::services::combat_crimewatch::remove_extended_npc(&ctx, jita, boss_bid);
+    crate::services::combat_crimewatch::remove_extended_npcs(&ctx, jita, &escort_bids);
     assert!(!handle.view().balls.contains_key(&boss_bid));
 
     assert_eq!(ctx.systems.run_content_maintenance_for_active_systems(t0 + 60), Ok(1));
     let view = handle.view();
     assert!(view.balls.contains_key(&boss_bid));
     for &ebid in &escort_bids { assert!(view.balls.contains_key(&ebid)); }
-    let rt = ctx.combat_ephemeral.read().unwrap_or_else(|e| e.into_inner());
-    assert!(rt.npc_entities.contains_key(&boss_bid));
-    for &ebid in &escort_bids { assert!(rt.npc_entities.contains_key(&ebid)); }
+    assert!(crate::services::combat_crimewatch::has_extended_npc(&ctx, jita, boss_bid));
+    for &ebid in &escort_bids {
+        assert!(crate::services::combat_crimewatch::has_extended_npc(&ctx, jita, ebid));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -477,24 +475,34 @@ async fn pochven_reactivation_prunes_stale_hypnosian_ai_f06_and_dead_live_stop_c
     });
 
     let _h1 = ctx.systems.get_or_spawn(pochven_sys);
-    assert!(ctx.combat_ephemeral.read().unwrap_or_else(|e| e.into_inner()).npc_entities.values().any(|n| n.solar_system_id == pochven_sys && n.archetype == "PochvenHypnosianSleeper"));
+    assert!(crate::services::combat_crimewatch::extended_npcs_in_system(&ctx, pochven_sys)
+        .iter()
+        .any(|n| n.archetype == "PochvenHypnosianSleeper"));
     assert!(ctx.systems.stop_system(pochven_sys).await);
     let stale_bid: i64 = 1_899_542_999;
+    if let Some(mut stale) =
+        crate::services::combat_crimewatch::extended_npcs_in_system(&ctx, pochven_sys)
+            .into_iter()
+            .next()
     {
-        let mut rt = ctx.combat_ephemeral.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(mut stale) = rt.npc_entities.values().next().cloned() {
-            stale.ball_id = stale_bid;
-            stale.solar_system_id = pochven_sys;
-            stale.archetype = "PochvenHypnosianSleeper".to_string();
-            rt.npc_entities.insert(stale_bid, stale);
-        }
+        stale.ball_id = stale_bid;
+        stale.solar_system_id = pochven_sys;
+        stale.archetype = "PochvenHypnosianSleeper".to_string();
+        crate::services::combat_crimewatch::insert_extended_npc(&ctx, pochven_sys, stale);
     }
 
     let h2 = ctx.systems.get_or_spawn(pochven_sys);
     {
-        let rt = ctx.combat_ephemeral.read().unwrap_or_else(|e| e.into_inner());
-        assert!(!rt.npc_entities.contains_key(&stale_bid), "F-06: reactivation must prune stale Hypnosian AI");
-        let live_ids: Vec<i64> = rt.npc_entities.iter().filter(|(_, n)| n.solar_system_id == pochven_sys && n.archetype == "PochvenHypnosianSleeper").map(|(&bid, _)| bid).collect();
+        assert!(
+            !crate::services::combat_crimewatch::has_extended_npc(&ctx, pochven_sys, stale_bid),
+            "F-06: reactivation must prune stale Hypnosian AI"
+        );
+        let live_ids: Vec<i64> =
+            crate::services::combat_crimewatch::extended_npcs_in_system(&ctx, pochven_sys)
+                .into_iter()
+                .filter(|n| n.archetype == "PochvenHypnosianSleeper")
+                .map(|n| n.ball_id)
+                .collect();
         assert!(!live_ids.is_empty());
         for bid in live_ids { assert!(h2.view().balls.contains_key(&bid)); }
     }
@@ -583,24 +591,21 @@ async fn bf03_cold_pochven_mining_seed_stays_cold_and_spawns_single_hypnosian_wa
     let ore_site_count = ctx.db.with_snapshot(|snap| snap.cosmic_anomalies.get(&pochven_sys).map(|l| l.iter().filter(|a| a.anomaly_type == "OreAnomaly").count()).unwrap_or(0));
     assert!(ore_site_count > 0);
     let h = ctx.systems.get_or_spawn(pochven_sys);
-    let rt = ctx.combat_ephemeral.read().unwrap_or_else(|e| e.into_inner());
-    let ore_hyp: Vec<i64> = rt
-        .npc_entities
+    let poch_npcs = crate::services::combat_crimewatch::extended_npcs_in_system(&ctx, pochven_sys);
+    let ore_hyp: Vec<i64> = poch_npcs
         .iter()
-        .filter(|(_, n)| {
-            n.solar_system_id == pochven_sys
-                && n.archetype == "PochvenHypnosianSleeper"
+        .filter(|n| {
+            n.archetype == "PochvenHypnosianSleeper"
                 && n.spawn_group_id != 9006
                 && n.spawn_group_id != 0
         })
-        .map(|(&b, _)| b)
+        .map(|n| n.ball_id)
         .collect();
     assert_eq!(ore_hyp.len(), ore_site_count * 3);
-    for bid in rt
-        .npc_entities
+    for bid in poch_npcs
         .iter()
-        .filter(|(_, n)| n.solar_system_id == pochven_sys && n.archetype == "PochvenHypnosianSleeper")
-        .map(|(&b, _)| b)
+        .filter(|n| n.archetype == "PochvenHypnosianSleeper")
+        .map(|n| n.ball_id)
     {
         assert!(h.view().balls.contains_key(&bid));
     }
@@ -755,16 +760,13 @@ async fn p1_02_seasonal_maintenance_clock_override_respects_season_boundary() {
     let handle = ctx.systems.get_handle(jita).expect("live jita");
     handle.try_remove_ball(boss_bid);
     for &ebid in &escort_bids { handle.try_remove_ball(ebid); }
-    {
-        let mut rt = ctx.combat_ephemeral.write().unwrap_or_else(|e| e.into_inner());
-        rt.npc_entities.remove(&boss_bid);
-        for &ebid in &escort_bids { rt.npc_entities.remove(&ebid); }
-    }
+    crate::services::combat_crimewatch::remove_extended_npc(&ctx, jita, boss_bid);
+    crate::services::combat_crimewatch::remove_extended_npcs(&ctx, jita, &escort_bids);
     // Advance db.clock() past season end_time_ft, while passing active maintenance timestamp (t0 + 60).
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(t0 + 1_200)));
     assert_eq!(ctx.systems.run_content_maintenance_for_active_systems(t0 + 60), Ok(1));
     assert!(handle.view().balls.contains_key(&boss_bid), "P1-02: post-spawn reconcile must use maintenance timestamp");
-    assert!(ctx.combat_ephemeral.read().unwrap_or_else(|e| e.into_inner()).npc_entities.contains_key(&boss_bid));
+    assert!(crate::services::combat_crimewatch::has_extended_npc(&ctx, jita, boss_bid));
 
     // Advance maintenance override past season end -> expires active site cleanly even when db.clock() stays inside window;
     // then test cooldown-block and respawn boundaries under maintenance override when db.clock() disagrees.
@@ -1733,11 +1735,14 @@ async fn exploration_pochven_activation_seeds_hypnosian_sleepers_and_hive_withou
         hive.active_npc_ball_ids.clone()
     });
     let (celestial_ids, hive_ids): (Vec<i64>, Vec<i64>) = {
-        let rt = ctx.combat_ephemeral.read().unwrap_or_else(|e| e.into_inner());
+        let poch_npcs =
+            crate::services::combat_crimewatch::extended_npcs_in_system(&ctx, pochven_sys);
         let match_ids = |gid: u32| -> Vec<i64> {
-            rt.npc_entities.iter()
-                .filter(|(_, n)| n.solar_system_id == pochven_sys && n.archetype == "PochvenHypnosianSleeper" && n.spawn_group_id == gid)
-                .map(|(&bid, _)| bid).collect()
+            poch_npcs
+                .iter()
+                .filter(|n| n.archetype == "PochvenHypnosianSleeper" && n.spawn_group_id == gid)
+                .map(|n| n.ball_id)
+                .collect()
         };
         (match_ids(0), match_ids(9006))
     };
@@ -1780,14 +1785,17 @@ async fn aborted_pochven_wake_performs_zero_db_ephemeral_or_anomaly_side_effects
     });
     assert!(ctx.drain_notifications_for_char(char_id).is_empty());
     assert_eq!(
-        ctx.combat_ephemeral.read().unwrap().npc_entities.values().filter(|n| n.solar_system_id == pochven_sys).count(),
+        crate::services::combat_crimewatch::extended_npcs_in_system(&ctx, pochven_sys).len(),
         0
     );
 
     let h = ctx.systems.wake_for_session_arrival_async(pochven_sys, SessionArrivalWakeReason::Jump).await.expect("recovery wake");
     assert!(crate::services::pve_exploration::read_pve_exploration_reg(&ctx, |reg| reg.seeded_systems.get(&pochven_sys).copied().unwrap_or(false)));
-    let live_poch_npcs: Vec<i64> = ctx.combat_ephemeral.read().unwrap().npc_entities.values()
-        .filter(|n| n.solar_system_id == pochven_sys).map(|n| n.ball_id).collect();
+    let live_poch_npcs: Vec<i64> =
+        crate::services::combat_crimewatch::extended_npcs_in_system(&ctx, pochven_sys)
+            .into_iter()
+            .map(|n| n.ball_id)
+            .collect();
     assert!(!live_poch_npcs.is_empty());
     let balls = &h.view().balls;
     for bid in live_poch_npcs {
@@ -1821,8 +1829,10 @@ async fn wormhole_provider_cold_kspace_wake_hydrates_k162_pochven_wormhole_and_g
     assert_eq!(balls.get(&anchor_id).map(|b| b.type_id), Some(26_272));
     assert_eq!(balls.get(&g0).map(|b| b.type_id), Some(48_087));
     assert_eq!(balls.get(&g1).map(|b| b.type_id), Some(48_092));
-    let rt = ctx.combat_ephemeral.read().unwrap();
-    assert!(rt.npc_entities.contains_key(&g0) && rt.npc_entities.contains_key(&g1));
+    assert!(
+        crate::services::combat_crimewatch::has_extended_npc(&ctx, k_sys, g0)
+            && crate::services::combat_crimewatch::has_extended_npc(&ctx, k_sys, g1)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

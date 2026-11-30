@@ -463,9 +463,7 @@ fn register_abyssal_room_npc(
         sleeper_wh_class: 0,
         custom_cargo_loot: None,
     };
-    crate::services::combat_crimewatch::with_mut_combat_runtime(ctx, |rt| {
-        rt.npc_entities.insert(bid, entity);
-    });
+    crate::services::combat_crimewatch::insert_extended_npc(ctx, sys_id, entity);
 }
 
 #[derive(Debug, Clone, Copy)]

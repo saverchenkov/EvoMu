@@ -85,31 +85,21 @@ pub(crate) fn spawn_npc_entity_ball_in_sink(
 }
 
 /// Syncs `combat_ephemeral` with persisted DB state (`0` DB writes) and applies in-memory
-/// `npc_entities` insertions/removals for read-pure rehydration (`#1542` `BF-05`/`BF-06`).
+/// extended NPC insertions/removals for read-pure rehydration (`#1541`, `#1542` `BF-05`/`BF-06`).
 pub(crate) fn sync_and_update_ephemeral_npc_entities_no_db_write(
     db: &WorldRepository,
     combat_ephemeral: &dyn AnyRwLock<CombatRuntimeState>,
+    solar_system_id: SolarSystemId,
     inserts: Vec<(i64, ExtendedNpcEntity)>,
     removals: &[i64],
 ) {
-    super::combat_crimewatch::rehydrate_combat_runtime_locks_with_hook(
+    super::combat_crimewatch::sync_and_update_extended_npcs_no_db_write(
         db,
         combat_ephemeral,
-        false,
-        || {},
+        solar_system_id,
+        inserts.into_iter().map(|(_, ent)| ent),
+        removals,
     );
-    if inserts.is_empty() && removals.is_empty() {
-        return;
-    }
-    let mut rt = combat_ephemeral
-        .write()
-        .unwrap_or_else(|e| e.into_inner());
-    for (bid, ent) in inserts {
-        rt.npc_entities.entry(bid).or_insert(ent);
-    }
-    for bid in removals {
-        rt.npc_entities.remove(bid);
-    }
 }
 
 /// Builds default [`SlimItemMeta`] from SDE type metadata for activation/lifecycle static balls

@@ -1363,8 +1363,10 @@ pub async fn ensure_drifter_kspace_guards(
             radius: sde_type.map(|t| t.radius).unwrap_or(350.0),
             speed_fraction: 0.0, mode: MovementMode::Stop,
         }, ctx.build_type_combat_state(npc_tid)).await;
-        crate::services::combat_crimewatch::with_mut_combat_runtime(ctx, |rt| {
-            rt.npc_entities.insert(gid, crate::services::combat_crimewatch::ExtendedNpcEntity {
+        crate::services::combat_crimewatch::insert_extended_npc(
+            ctx,
+            sys_id,
+            crate::services::combat_crimewatch::ExtendedNpcEntity {
                 ball_id: gid, type_id: npc_tid, faction_id: 500_024, archetype: "Drifter".into(),
                 solar_system_id: sys_id, spawn_group_id: 888_014, target_id: None,
                 aggression_threat: HashMap::new(), threat_table: HashMap::new(), bounty_isk: 0.0,
@@ -1380,8 +1382,8 @@ pub async fn ensure_drifter_kspace_guards(
                 scram_range: attr(103).unwrap_or(150_000.0), neut_amount: attr(97).unwrap_or(60.0),
                 ecm_jammed: false, remote_shield_rep: 0.0, remote_armor_rep: 0.0, remote_rep_range: 0.0,
                 tag_drop_type_id: None, spawn_position: g_pos, sleeper_wh_class: 0, custom_cargo_loot: None,
-            });
-        });
+            },
+        );
     }
     guard_ids
 }

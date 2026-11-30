@@ -9,7 +9,9 @@
 
 use crate::router::notify_registry::OnLPChange;
 use crate::router::{NotificationTarget, ServerContext};
-use crate::services::combat_crimewatch::{with_mut_combat_ephemeral, ExtendedNpcEntity};
+use crate::services::combat_crimewatch::{
+    insert_extended_npc, mutate_extended_npc, remove_extended_npcs, ExtendedNpcEntity,
+};
 use crate::services::pve_exploration_seeding::build_type_combat_state_from_sde;
 use crate::services::pve_hacking_board::resolve_fitted_analyzer_virus_stats;
 use crate::services::pve_special_sites::PveSpecialSitesRegistry;
@@ -1307,9 +1309,7 @@ pub(super) fn register_homefront_npc_entity(
         sleeper_wh_class: 0,
         custom_cargo_loot: None,
     };
-    with_mut_combat_ephemeral(ctx, |rt| {
-        rt.npc_entities.insert(ball_id, ent);
-    });
+    insert_extended_npc(ctx, sys_id, ent);
 }
 
 fn spawn_ball_db_with_claim(
@@ -1604,14 +1604,12 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_handle(
         _ => None,
     };
     if let Some(ally_id) = ally_target_opt {
-        with_mut_combat_ephemeral(ctx, |rt| {
-            for nid in std::iter::once(boss_id).chain(escort_ids.iter().copied()) {
-                if let Some(npc) = rt.npc_entities.get_mut(&nid) {
-                    npc.aggression_threat.entry(ally_id).or_insert(500.0);
-                    npc.threat_table.entry(ally_id).or_insert(500.0);
-                }
-            }
-        });
+        for nid in std::iter::once(boss_id).chain(escort_ids.iter().copied()) {
+            mutate_extended_npc(ctx, sys_id, nid, |npc| {
+                npc.aggression_threat.entry(ally_id).or_insert(500.0);
+                npc.threat_table.entry(ally_id).or_insert(500.0);
+            });
+        }
     }
 
     // 3. Archetype-specific pocket objectives
@@ -3911,11 +3909,7 @@ pub(super) fn despawn_homefront_balls_sync(
     instance_id: i64,
     balls: &[i64],
 ) {
-    with_mut_combat_ephemeral(ctx, |rt| {
-        for bid in balls {
-            rt.npc_entities.remove(bid);
-        }
-    });
+    remove_extended_npcs(ctx, sys_id, balls);
     despawn_homefront_balls_db(&ctx.systems, sys_id, instance_id, balls);
 }
 
@@ -4140,11 +4134,7 @@ fn settle_homefront_completion_atomic_sync(
         instance_id,
         require_pilot_entered,
     )?;
-    with_mut_combat_ephemeral(ctx, |rt| {
-        for bid in &balls {
-            rt.npc_entities.remove(bid);
-        }
-    });
+    remove_extended_npcs(ctx, sys_id, &balls);
     emit_payout_notifications(ctx, &emitted);
     Ok((summary, sys_id, balls))
 }
@@ -4392,11 +4382,17 @@ pub(super) fn spawn_next_aar_wave_in_space(ctx: &ServerContext, instance_id: i64
     let (despawned, spawned) =
         spawn_next_aar_wave_db_with_despawns(&ctx.systems, &ctx.db, &ctx.sde, instance_id, next_wave);
     if !despawned.is_empty() {
-        with_mut_combat_ephemeral(ctx, |rt| {
-            for bid in &despawned {
-                rt.npc_entities.remove(bid);
-            }
+        let sys_id_opt = spawned.first().map(|(sys_id, ..)| *sys_id).or_else(|| {
+            ctx.db.with_snapshot(|snap| {
+                snap.dungeon_runtime
+                    .homefront_runtimes
+                    .get(&instance_id)
+                    .map(|rec| rec.solar_system_id)
+            })
         });
+        if let Some(sys_id) = sys_id_opt {
+            remove_extended_npcs(ctx, sys_id, &despawned);
+        }
     }
     for (sys_id, eid, etid, epos) in spawned {
         register_homefront_npc_entity(

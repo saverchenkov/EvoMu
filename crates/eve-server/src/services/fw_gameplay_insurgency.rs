@@ -849,7 +849,9 @@ async fn sync_insurgency_system_npcs(
     s_st: u8,
 ) {
     use crate::services::combat_crimewatch::combat_npc_ai::spawn_specialized_npc_batch_with_start_id;
-    use crate::services::combat_crimewatch::{with_combat_runtime, with_mut_combat_ephemeral};
+    use crate::services::combat_crimewatch::{
+        extended_npcs_in_system, insert_extended_npcs, mutate_extended_npc, remove_extended_npcs,
+    };
 
     let desired_pirate: Option<u32> =
         crate::services::insurgency_complex_ops::select_named_or_regular_roamer_type(
@@ -874,44 +876,41 @@ async fn sync_insurgency_system_npcs(
             .ci_sentry_deployed_systems
             .contains(&sys_id)
     });
-    let (stale_balls, has_pirate, has_enforcer, has_ci_sentry, idle_roamers) =
-        with_combat_runtime(ctx, |rt| {
-            let mut stale = Vec::new();
-            let mut hp = false;
-            let mut he = false;
-            let mut hs = false;
-            let mut idle = Vec::new();
-            for (&bid, npc) in &rt.npc_entities {
-                if npc.solar_system_id != sys_id {
-                    continue;
-                }
-                if npc.type_id == 79_507 {
-                    hs = true;
-                    continue;
-                }
-                let gid = ctx.sde.types.get(&npc.type_id).map(|t| t.group_id).unwrap_or(0);
-                if gid == 4637 {
-                    if desired_pirate == Some(npc.type_id) {
-                        hp = true;
-                        if npc.target_id.is_none() {
-                            idle.push((bid, true, npc.spawn_position));
-                        }
-                    } else {
-                        stale.push(bid);
+    let (stale_balls, has_pirate, has_enforcer, has_ci_sentry, idle_roamers) = {
+        let mut stale = Vec::new();
+        let mut hp = false;
+        let mut he = false;
+        let mut hs = false;
+        let mut idle = Vec::new();
+        for npc in extended_npcs_in_system(ctx, sys_id) {
+            let bid = npc.ball_id;
+            if npc.type_id == 79_507 {
+                hs = true;
+                continue;
+            }
+            let gid = ctx.sde.types.get(&npc.type_id).map(|t| t.group_id).unwrap_or(0);
+            if gid == 4637 {
+                if desired_pirate == Some(npc.type_id) {
+                    hp = true;
+                    if npc.target_id.is_none() {
+                        idle.push((bid, true, npc.spawn_position));
                     }
-                } else if gid == 4638 {
-                    if desired_enforcer == Some(npc.type_id) {
-                        he = true;
-                        if npc.target_id.is_none() {
-                            idle.push((bid, false, npc.spawn_position));
-                        }
-                    } else {
-                        stale.push(bid);
+                } else {
+                    stale.push(bid);
+                }
+            } else if gid == 4638 {
+                if desired_enforcer == Some(npc.type_id) {
+                    he = true;
+                    if npc.target_id.is_none() {
+                        idle.push((bid, false, npc.spawn_position));
                     }
+                } else {
+                    stale.push(bid);
                 }
             }
-            (stale, hp, he, hs, idle)
-        });
+        }
+        (stale, hp, he, hs, idle)
+    };
 
     let need_pirate = desired_pirate.is_some() && !has_pirate;
     let need_enforcer = desired_enforcer.is_some() && !has_enforcer;
@@ -1021,20 +1020,20 @@ async fn sync_insurgency_system_npcs(
         .await;
     }
 
-    if !stale_balls.is_empty() || !arrived_positions.is_empty() || !built_entities.is_empty() {
-        with_mut_combat_ephemeral(ctx, |rt| {
-            for &bid in &stale_balls {
-                rt.npc_entities.remove(&bid);
-            }
-            for (bid, pos) in arrived_positions {
-                if let Some(npc) = rt.npc_entities.get_mut(&bid) {
-                    npc.spawn_position = pos;
-                }
-            }
-            for (bid, entity) in built_entities {
-                rt.npc_entities.insert(bid, entity);
-            }
+    if !stale_balls.is_empty() {
+        remove_extended_npcs(ctx, sys_id, &stale_balls);
+    }
+    for (bid, pos) in arrived_positions {
+        mutate_extended_npc(ctx, sys_id, bid, |npc| {
+            npc.spawn_position = pos;
         });
+    }
+    if !built_entities.is_empty() {
+        insert_extended_npcs(
+            ctx,
+            sys_id,
+            built_entities.into_iter().map(|(_, entity)| entity),
+        );
     }
     if need_ci_flag_update {
         ctx.db.with_mut_snapshot(|snap| {
@@ -1077,7 +1076,7 @@ async fn cleanup_ended_campaign_sites_and_roamers(
     pirate_fac: i64,
     ended_systems: &[u32],
 ) {
-    use crate::services::combat_crimewatch::with_mut_combat_ephemeral;
+    use crate::services::combat_crimewatch::retain_extended_npcs_in_system;
 
     let orphan_systems: Vec<u32> = ctx.db.with_mut_snapshot(|snap| {
         let still_covered: std::collections::HashSet<u32> = snap.insurgency_runtime.campaigns.values().flat_map(|c| c.systems.iter().copied()).collect();
@@ -1102,22 +1101,21 @@ async fn cleanup_ended_campaign_sites_and_roamers(
     });
 
     // Despawn roaming Pirate & Enforcer NPCs in ended systems, while keeping Counter-Insurgency Sentry Guns (`79507`) until destroyed.
-    let to_remove: Vec<(u32, i64)> = with_mut_combat_ephemeral(ctx, |rt| {
-        let mut out = Vec::new();
-        rt.npc_entities.retain(|&bid, npc| {
-            if !orphan_systems.contains(&npc.solar_system_id) || npc.type_id == 79_507 {
+    let mut to_remove: Vec<(u32, i64)> = Vec::new();
+    for &osys in &orphan_systems {
+        retain_extended_npcs_in_system(ctx, osys, |&bid, npc| {
+            if npc.type_id == 79_507 {
                 return true;
             }
             let gid = ctx.sde.types.get(&npc.type_id).map(|t| t.group_id).unwrap_or(0);
             if gid == 4637 || gid == 4638 {
-                out.push((npc.solar_system_id, bid));
+                to_remove.push((osys, bid));
                 false
             } else {
                 true
             }
         });
-        out
-    });
+    }
     for (sys_id, bid) in to_remove {
         if let Some(h) = ctx.systems.get_handle(sys_id) {
             let _ = h.remove_ball(bid).await;

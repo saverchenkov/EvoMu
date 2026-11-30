@@ -364,9 +364,7 @@ pub async fn spawn_battlefield_wave_npc(
         sleeper_wh_class: 0,
         custom_cargo_loot: None,
     };
-    crate::services::combat_crimewatch::with_mut_combat_runtime(ctx, |rt| {
-        rt.npc_entities.insert(nid, entity);
-    });
+    crate::services::combat_crimewatch::insert_extended_npc(ctx, sys_id, entity);
 }
 
 /// Donates militia-corp Loyalty Points to a warzone system's I-Hub (`facWarMgr.DonateLPsToSolarSystem`),

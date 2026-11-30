@@ -103,9 +103,7 @@ pub async fn ensure_campaign_pirate_fob(ctx: &ServerContext, campaign_id: i64) -
             sleeper_wh_class: 0,
             custom_cargo_loot: None,
         };
-        crate::services::combat_crimewatch::with_mut_combat_runtime(ctx, |rt| {
-            rt.npc_entities.insert(fob_id, entity);
-        });
+        crate::services::combat_crimewatch::insert_extended_npc(ctx, fob_sys, entity);
     }
     Some(fob_id)
 }

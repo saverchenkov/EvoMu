@@ -5,8 +5,8 @@
 use crate::rng::MechanicRng;
 use crate::router::ServerContext;
 use crate::services::combat_crimewatch::{
-    with_combat_runtime_with_locks, with_mut_combat_runtime_with_locks, CombatRuntimeState,
-    ExtendedNpcEntity,
+    extended_npcs_in_system_with_locks, insert_extended_npcs, insert_extended_npcs_with_locks,
+    persisted_extended_npcs_in_system_in_snap, CombatRuntimeState, ExtendedNpcEntity,
 };
 use crate::services::pve_content_providers::{
     build_default_slim_meta_from_sde, spawn_npc_entity_ball_in_sink, ActivationBallSink,
@@ -983,11 +983,11 @@ pub async fn ensure_system_pve_sites_seeded(ctx: &ServerContext, solar_system_id
                 let _ = sys_handle.spawn_ball_with_meta(ball, cs, meta).await;
                 built_entities.push((ball_id, entity));
             }
-            with_mut_combat_runtime_with_locks(&ctx.db, ctx.combat_ephemeral.as_ref(), |rt| {
-                for (bid, ent) in built_entities {
-                    rt.npc_entities.insert(bid, ent);
-                }
-            });
+            insert_extended_npcs(
+                ctx,
+                solar_system_id,
+                built_entities.into_iter().map(|(_, ent)| ent),
+            );
         }
     }
 
@@ -1744,14 +1744,10 @@ pub(crate) fn rehydrate_exploration_sites_in_activation(
         };
 
         let persisted_hyp_ids: HashSet<i64> = if is_pochven {
-            let mut persisted = CombatRuntimeState::default();
-            persisted.sync_from_persisted(&snap.combat_crimewatch_state);
-            persisted
-                .npc_entities
-                .values()
+            persisted_extended_npcs_in_system_in_snap(snap, sys_id)
+                .into_iter()
                 .filter(|n| {
-                    n.solar_system_id == sys_id
-                        && n.archetype == "PochvenHypnosianSleeper"
+                    n.archetype == "PochvenHypnosianSleeper"
                         && matches!(n.spawn_group_id, 0 | TORPID_SLEEPER_HIVE_DUNGEON_ID)
                 })
                 .map(|n| n.ball_id)
@@ -1848,19 +1844,24 @@ pub(crate) fn rehydrate_exploration_sites_in_activation(
         HashMap<i64, ExtendedNpcEntity>,
         Vec<ExtendedNpcEntity>,
         HashSet<i64>,
-    ) = with_combat_runtime_with_locks(db.as_ref(), combat_ephemeral.as_ref(), |rt| {
+    ) = {
+        let sys_entities =
+            extended_npcs_in_system_with_locks(db.as_ref(), combat_ephemeral.as_ref(), sys_id);
+        let by_id: HashMap<i64, ExtendedNpcEntity> = sys_entities
+            .into_iter()
+            .map(|e| (e.ball_id, e))
+            .collect();
         let mut site_ents = HashMap::new();
         for &bid in &wanted_npc_ids {
-            if let Some(ent) = rt.npc_entities.get(&bid) {
+            if let Some(ent) = by_id.get(&bid) {
                 site_ents.insert(bid, ent.clone());
             }
         }
         let poch_ents = if is_pochven {
-            rt.npc_entities
+            by_id
                 .values()
                 .filter(|n| {
-                    n.solar_system_id == sys_id
-                        && n.archetype == "PochvenHypnosianSleeper"
+                    n.archetype == "PochvenHypnosianSleeper"
                         && matches!(n.spawn_group_id, 0 | TORPID_SLEEPER_HIVE_DUNGEON_ID)
                 })
                 .cloned()
@@ -1870,11 +1871,11 @@ pub(crate) fn rehydrate_exploration_sites_in_activation(
         };
         let dsg_present: HashSet<i64> = dsg_npcs
             .iter()
-            .filter(|o| rt.npc_entities.contains_key(&o.ball_id))
+            .filter(|o| by_id.contains_key(&o.ball_id))
             .map(|o| o.ball_id)
             .collect();
         (site_ents, poch_ents, dsg_present)
-    });
+    };
 
     let mut entities_to_register: Vec<(i64, ExtendedNpcEntity)> = Vec::new();
     for order in &dsg_npcs {
@@ -1982,6 +1983,7 @@ pub(crate) fn rehydrate_exploration_sites_in_activation(
             crate::services::pve_content_providers::sync_and_update_ephemeral_npc_entities_no_db_write(
                 db_cl.as_ref(),
                 combat_cl.as_ref(),
+                sys_id,
                 entities_to_register,
                 &stale_hyp_ids,
             );
@@ -2064,11 +2066,12 @@ pub(crate) fn seed_exploration_sites_in_activation(
         let db_cl = Arc::clone(db);
         let combat_cl = Arc::clone(combat_ephemeral);
         target.stage_post_commit(move || {
-            with_mut_combat_runtime_with_locks(&db_cl, combat_cl.as_ref(), |rt| {
-                for (bid, ent) in built_entities {
-                    rt.npc_entities.insert(bid, ent);
-                }
-            });
+            insert_extended_npcs_with_locks(
+                &db_cl,
+                combat_cl.as_ref(),
+                solar_system_id,
+                built_entities.into_iter().map(|(_, ent)| ent),
+            );
         });
     }
     target.emit_signal_tracker_deltas(
@@ -2124,11 +2127,11 @@ async fn seed_pochven_hypnosian_sites_and_celestials_locked(
         )
         .await;
     if !built.is_empty() {
-        with_mut_combat_runtime_with_locks(&ctx.db, ctx.combat_ephemeral.as_ref(), |rt| {
-            for (ball_id, entity) in built {
-                rt.npc_entities.insert(ball_id, entity);
-            }
-        });
+        insert_extended_npcs(
+            ctx,
+            solar_system_id,
+            built.into_iter().map(|(_, entity)| entity),
+        );
     }
     if !added_anoms.is_empty() {
         crate::services::fleet_social::fleet_social_scanning::emit_signal_tracker_anomaly_delta(

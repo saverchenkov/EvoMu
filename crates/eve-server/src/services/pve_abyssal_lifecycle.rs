@@ -196,11 +196,7 @@ pub fn collapse_abyssal_pocket_and_pod_pilot_at(
                     handle.try_remove_ball(nid);
                 }
             }
-            crate::services::combat_crimewatch::with_mut_combat_runtime(ctx, |rt| {
-                for nid in npcs {
-                    rt.npc_entities.remove(nid);
-                }
-            });
+            crate::services::combat_crimewatch::remove_extended_npcs(ctx, eff_pocket_sys, npcs);
         }
     }
     let pilots_to_pod: Vec<(CharacterId, ItemId)> = pocket_cleanup
@@ -424,11 +420,7 @@ pub fn evacuate_abyssal_pockets_for_downtime(ctx: &ServerContext) -> i64 {
                 abyss_handle.try_remove_ball(nid);
             }
         }
-        crate::services::combat_crimewatch::with_mut_combat_runtime(ctx, |rt| {
-            for &nid in &npcs {
-                rt.npc_entities.remove(&nid);
-            }
-        });
+        crate::services::combat_crimewatch::remove_extended_npcs(ctx, abyss_sys, &npcs);
         for r in 1..=3_i64 {
             let marker_id = 1_895_000_000 + pid * 10 + r;
             let cache_id = 1_896_000_000 + pid * 10 + r;

@@ -276,12 +276,8 @@ async fn spawn_sleeper_sentry_tower_on_cold_system_returns_zero_without_waking_o
     assert!(!ctx.systems.is_system_loaded(cold_sys));
     assert!(ctx.systems.get_handle(cold_sys).is_none());
     let next_id_before = ctx.db.with_snapshot(|snap| snap.next_entity_id);
-    let npc_count_before = ctx
-        .combat_ephemeral
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .npc_entities
-        .len();
+    let npc_count_before =
+        crate::services::combat_crimewatch::extended_npcs_in_system(&ctx, cold_sys).len();
 
     let sentry_bid =
         spawn_sleeper_sentry_tower(&ctx, cold_sys, 3, DVec3::new(1_000.0, 0.0, 0.0)).await;
@@ -293,11 +289,7 @@ async fn spawn_sleeper_sentry_tower_on_cold_system_returns_zero_without_waking_o
         next_id_before
     );
     assert_eq!(
-        ctx.combat_ephemeral
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .npc_entities
-            .len(),
+        crate::services::combat_crimewatch::extended_npcs_in_system(&ctx, cold_sys).len(),
         npc_count_before
     );
 }

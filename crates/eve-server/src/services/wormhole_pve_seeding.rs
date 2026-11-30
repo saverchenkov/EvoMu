@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 
 use crate::router::ServerContext;
-use crate::services::combat_crimewatch::{with_mut_combat_runtime_with_locks, CombatRuntimeState, ExtendedNpcEntity};
+use crate::services::combat_crimewatch::{insert_extended_npcs_with_locks, CombatRuntimeState, ExtendedNpcEntity};
 use crate::services::pve_exploration::{
     read_pve_exploration_reg_db, with_pve_exploration_reg, with_pve_exploration_reg_db,
     with_pve_exploration_reg_snap_db, CharacterId, ExplorationSiteId, PveSiteInstance,
@@ -183,9 +183,7 @@ pub async fn spawn_sleeper_sentry_tower_for_class(
     {
         return 0;
     }
-    with_mut_combat_runtime_with_locks(db, combat_ephemeral, |rt| {
-        rt.npc_entities.insert(bid, entity);
-    });
+    insert_extended_npcs_with_locks(db, combat_ephemeral, solar_system_id, [entity]);
     bid
 }
 
