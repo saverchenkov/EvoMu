@@ -2,7 +2,7 @@
 
 pub use crate::cow::*;
 pub use crate::durable_domain_types::*;
-use crate::indexed_tables::{IndexedCharacterTable, IndexedItemTable, ItemMut};
+use crate::indexed_tables::{IndexedCharacterTable, IndexedItemTable};
 use crate::types::*;
 use eve_sde::{SolarSystemId, TypeId};
 use serde::{Deserialize, Serialize};
@@ -1143,35 +1143,6 @@ mod cow_cell_tuple3_map_serde {
     }
 }
 
-/// Drop-guarded mutable handle returned by [`WorldStateSnapshot::get_any_item_mut`] (`#1543`).
-#[derive(Debug)]
-pub enum AnyItemMut<'a> {
-    Persistent(ItemMut<'a>),
-    Transient(&'a mut InventoryItemRecord),
-}
-
-impl std::ops::Deref for AnyItemMut<'_> {
-    type Target = InventoryItemRecord;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Persistent(item) => item,
-            Self::Transient(item) => item,
-        }
-    }
-}
-
-impl std::ops::DerefMut for AnyItemMut<'_> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        match self {
-            Self::Persistent(item) => item,
-            Self::Transient(item) => item,
-        }
-    }
-}
-
 impl WorldStateSnapshot {
     /// Persists a killmail stamped with the kill time and the victim's and final-blow attacker's
     /// corporation/alliance as they are at the moment of the kill. Affiliations already set on
@@ -2270,15 +2241,36 @@ impl WorldStateSnapshot {
             .or_else(|| self.transient_items.get(&item_id))
     }
 
+    /// Settles any pending single-row secondary-index re-index on `items` and `characters`
+    /// and ensures both indexes are materialized before cloning or publishing a snapshot (`D7`).
+    #[inline]
+    pub(crate) fn settle_secondary_indexes(&mut self) {
+        self.items.settle_and_ensure_index();
+        self.characters.settle_and_ensure_index();
+        debug_assert!(self.items.is_settled_with_index());
+        debug_assert!(self.characters.is_settled_with_index());
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    #[inline]
+    pub(crate) fn assert_secondary_indexes_settled(&self) {
+        debug_assert!(
+            self.items.is_settled_with_index(),
+            "published/before WorldStateSnapshot has pending or unindexed items"
+        );
+        debug_assert!(
+            self.characters.is_settled_with_index(),
+            "published/before WorldStateSnapshot has pending or unindexed characters"
+        );
+    }
+
     /// Mutably looks up an item across persistent `items` and non-persisted `transient_items` (`#1087`).
     #[inline]
-    pub fn get_any_item_mut(&mut self, item_id: i64) -> Option<AnyItemMut<'_>> {
+    pub fn get_any_item_mut(&mut self, item_id: i64) -> Option<&mut InventoryItemRecord> {
         if self.items.contains_key(&item_id) {
-            self.items.get_mut(&item_id).map(AnyItemMut::Persistent)
+            self.items.get_mut(&item_id)
         } else {
-            self.transient_items
-                .get_mut(&item_id)
-                .map(AnyItemMut::Transient)
+            self.transient_items.get_mut(&item_id)
         }
     }
 
@@ -2398,10 +2390,11 @@ impl WorldStateSnapshot {
     /// Intended for the death/loot pipeline when surviving NPC or scene items become persistent drops.
     /// Returns `None` if `item_id` was not present in `self.transient_items` (or if already in `self.items`,
     /// returns `self.items.get_mut(&item_id)`).
-    pub fn materialize_transient_item(&mut self, item_id: i64) -> Option<ItemMut<'_>> {
+    pub fn materialize_transient_item(&mut self, item_id: i64) -> Option<&mut InventoryItemRecord> {
         if let Some(mut item) = self.transient_items.remove(&item_id) {
             item.version = item.version.saturating_add(1);
             self.items.insert(item_id, item);
+            return self.items.get_mut(&item_id);
         }
         self.items.get_mut(&item_id)
     }

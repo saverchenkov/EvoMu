@@ -1185,6 +1185,7 @@ impl crate::WorldRepository {
     {
         let mut writer = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut writer.working);
+        writer.working.settle_secondary_indexes();
         *self.inner.published.write().unwrap_or_else(|e| e.into_inner()) =
             std::sync::Arc::new(writer.working.clone());
     }

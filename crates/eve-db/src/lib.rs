@@ -69,7 +69,7 @@ pub use cow::{
     CowDiffItem, CowDiffIter, CowIdVec, CowIdVecIter, CowInlineDiffItem, CowInlineDiffIter,
     CowLpLogs, CowMap, CowMapInline, CowVecDiff, HasEntityId, IMBL_ORD_CHUNK_SIZE,
 };
-pub use indexed_tables::{CharacterMut, IndexedCharacterTable, IndexedItemTable, ItemMut};
+pub use indexed_tables::{IndexedCharacterTable, IndexedItemTable};
 pub use missions::*;
 pub use fw_seed::DEFAULT_FW_WARZONE_SYSTEMS;
 pub use gateway_tokens::QuasarVerifiedToken;
