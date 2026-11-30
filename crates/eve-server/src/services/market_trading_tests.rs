@@ -377,7 +377,7 @@ fn place_buy_order_resting_and_immediate_matching_execution() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(vis_err.code, "VisibilitySkillRequired");
+    assert_eq!(vis_err.code, "InvalidState");
 
     // Place buy order for 120 units @ 12 ISK (matches 50 @ 10 ISK immediately, leaves 70 resting @ 12 ISK with 75% Margin Trading escrow)
     let seller_bal_before = ctx.db.with_snapshot(|s| s.characters[&seller_id].balance);
@@ -567,7 +567,7 @@ fn issue_601_611_612_market_tick_same_system_buy_and_wallet_item_notifications()
         "expected OnAccountChange for seller"
     );
 
-    // Resting order (duration=90) at remote Perimeter station (60003766) with Procurement=0 still fails with StationMismatch
+    // Resting order (duration=90) at remote Niyabainen station (60003766) with Procurement=0 fails with InvalidState
     assert_eq!(
         handle(
             &ctx,
@@ -588,7 +588,7 @@ fn issue_601_611_612_market_tick_same_system_buy_and_wallet_item_notifications()
         .unwrap()
         .unwrap_err()
         .code,
-        "StationMismatch"
+        "InvalidState"
     );
 }
 
@@ -645,7 +645,7 @@ fn remote_station_immediate_buy_duration_zero_succeeds_and_emits_wallet_item_not
     let mut buyer_sess = jita_session(buyer_id, 1_000_009);
     ctx.db.acquire_online_lock(1, 9201, Some(buyer_id), true, ctx.now_unix()).unwrap();
     ctx.db.acquire_online_lock(2, 9202, Some(seller_id), true, ctx.now_unix()).unwrap();
-    // Remote non-immediate limit buy order (duration=90) without Procurement still rejects with StationMismatch
+    // Remote non-immediate limit buy order (duration=90) without Procurement rejects with InvalidState
     let limit_err = handle(
         &ctx,
         &mut buyer_sess,
@@ -666,7 +666,7 @@ fn remote_station_immediate_buy_duration_zero_succeeds_and_emits_wallet_item_not
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(limit_err.code, "StationMismatch");
+    assert_eq!(limit_err.code, "InvalidState");
 
     let _ = ctx.drain_notifications_for_char(buyer_id);
     let _ = ctx.drain_notifications_for_char(seller_id);
@@ -1503,7 +1503,7 @@ fn place_multi_sell_order_full_stack_emits_ixflag_and_ixsingleton_in_tombstone()
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(err.code, "CannotSellAssembledItem");
+    assert_eq!(err.code, "RepackageBeforeSelling");
     assert!(ctx
         .drain_notifications_for_char(char_id)
         .into_iter()
@@ -1573,7 +1573,7 @@ fn place_buy_order_immediate_non_buy_stuff_enforces_visibility_skill() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(err.code, "VisibilitySkillRequired");
+    assert_eq!(err.code, "InvalidState");
 
     // 2. BuyStuff 9-arg signature with duration = 1 (> 0) and range = 32767 also enforces VisibilitySkillRequired.
     let err_bs_dur = handle(
@@ -1596,7 +1596,7 @@ fn place_buy_order_immediate_non_buy_stuff_enforces_visibility_skill() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(err_bs_dur.code, "VisibilitySkillRequired");
+    assert_eq!(err_bs_dur.code, "InvalidState");
 
     // 3. BuyStuff 9-arg signature with duration = 0 exempts VisibilitySkillRequired even with Visibility = 0.
     let ok_bs = handle(
@@ -1793,10 +1793,10 @@ fn rejected_place_buy_order_does_not_sweep_expired_orders() {
         .unwrap()
         .unwrap_err()
         .code,
-        "CorpRoleRequired"
+        "CrpAccessDenied"
     );
 
-    // 2. Bogus stationID with PLEX bypass rejects as InvalidMarketStation before sweep
+    // 2. Bogus stationID with PLEX bypass rejects as NotFound before sweep
     assert_eq!(
         handle(
             &ctx,
@@ -1818,10 +1818,10 @@ fn rejected_place_buy_order_does_not_sweep_expired_orders() {
         .unwrap()
         .unwrap_err()
         .code,
-        "InvalidMarketStation"
+        "NotFound"
     );
 
-    // 3. Offline Upwell structure rejects as MarketHubOffline before sweep
+    // 3. Offline Upwell structure rejects as MarketUnavailableToYou before sweep
     sess.station_id = Some(offline_fort_id);
     assert_eq!(
         handle(
@@ -1844,10 +1844,10 @@ fn rejected_place_buy_order_does_not_sweep_expired_orders() {
         .unwrap()
         .unwrap_err()
         .code,
-        "MarketHubOffline"
+        "MarketUnavailableToYou"
     );
 
-    // 4. ACL-denied Upwell structure rejects as StructureServiceAccessDenied before sweep
+    // 4. ACL-denied Upwell structure rejects as StructureServiceUnavailable before sweep
     sess.station_id = Some(acl_denied_fort_id);
     assert_eq!(
         handle(
@@ -1870,7 +1870,7 @@ fn rejected_place_buy_order_does_not_sweep_expired_orders() {
         .unwrap()
         .unwrap_err()
         .code,
-        "StructureServiceAccessDenied"
+        "StructureServiceUnavailable"
     );
 
     ctx.db.with_snapshot(|s| {

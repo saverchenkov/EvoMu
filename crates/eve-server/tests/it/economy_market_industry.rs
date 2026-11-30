@@ -866,7 +866,7 @@ pub(crate) mod market_orders_limit_escrow_queries {
                 None,
             )
             .await;
-        assert_eq!(assembled_err.unwrap_err().code, "CannotSellAssembledItem");
+        assert_eq!(assembled_err.unwrap_err().code, "RepackageBeforeSelling");
 
         let sell_price = 25.0;
         let sell_qty = 2_000;
@@ -971,7 +971,7 @@ pub(crate) mod market_orders_limit_escrow_queries {
                 None,
             )
             .await;
-        assert_eq!(atomic_fail.unwrap_err().code, "CannotSellAssembledItem");
+        assert_eq!(atomic_fail.unwrap_err().code, "RepackageBeforeSelling");
         let pye_qty_after_rollback = ctx
             .db
             .with_snapshot(|snap| snap.items[&pye_item_id].quantity);
@@ -1001,7 +1001,7 @@ pub(crate) mod market_orders_limit_escrow_queries {
             .await;
         assert!(matches!(
             corp_err.unwrap_err().code.as_str(),
-            "CorporationNotFound" | "CorpRoleRequired"
+            "NotFound" | "CrpAccessDenied"
         ));
 
         let fee_exceeded_err = ctx
@@ -1026,7 +1026,7 @@ pub(crate) mod market_orders_limit_escrow_queries {
                 None,
             )
             .await;
-        assert_eq!(fee_exceeded_err.unwrap_err().code, "BrokerFeeExceeded");
+        assert_eq!(fee_exceeded_err.unwrap_err().code, "InvalidState");
 
         let multi_sell = ctx
             .dispatch_rpc(
@@ -1085,7 +1085,7 @@ pub(crate) mod market_orders_limit_escrow_queries {
                 None,
             )
             .await;
-        assert_eq!(limit_err.unwrap_err().code, "MaxOpenOrdersReached");
+        assert_eq!(limit_err.unwrap_err().code, "MarketExceededOrderCount");
 
         let cancel_buy = ctx
             .dispatch_rpc(

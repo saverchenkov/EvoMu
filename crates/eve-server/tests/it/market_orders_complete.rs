@@ -108,7 +108,7 @@ async fn test_tick_size_relist_fee_broker_minimum_scc_surcharge_and_durations() 
     )
     .await
     .unwrap_err();
-    assert_eq!(bad_buy_tick.code, "InvalidPriceTickSize");
+    assert_eq!(bad_buy_tick.code, "InvalidArgument");
 
     let sub_cent_tick = rpc(
         &ctx,
@@ -128,7 +128,7 @@ async fn test_tick_size_relist_fee_broker_minimum_scc_surcharge_and_durations() 
     )
     .await
     .unwrap_err();
-    assert_eq!(sub_cent_tick.code, "InvalidPriceTickSize");
+    assert_eq!(sub_cent_tick.code, "InvalidArgument");
 
     let bad_sell_tick = rpc(
         &ctx,
@@ -150,7 +150,7 @@ async fn test_tick_size_relist_fee_broker_minimum_scc_surcharge_and_durations() 
     )
     .await
     .unwrap_err();
-    assert_eq!(bad_sell_tick.code, "InvalidPriceTickSize");
+    assert_eq!(bad_sell_tick.code, "InvalidArgument");
 
     // Minimum 0.01 ISK price is valid AND triggers the 100.00 ISK minimum broker fee (`feat:market.broker-fee-minimum-and-scc-surcharge`)
     let min_tick_buy = rpc(
@@ -321,7 +321,7 @@ async fn test_tick_size_relist_fee_broker_minimum_scc_surcharge_and_durations() 
     )
     .await
     .unwrap_err();
-    assert_eq!(dur_365_err.code, "InvalidMarketOrder");
+    assert_eq!(dur_365_err.code, "InvalidArgument");
 
     let sell_365_err = rpc(
         &ctx,
@@ -343,7 +343,7 @@ async fn test_tick_size_relist_fee_broker_minimum_scc_surcharge_and_durations() 
     )
     .await
     .unwrap_err();
-    assert_eq!(sell_365_err.code, "InvalidMarketOrder");
+    assert_eq!(sell_365_err.code, "InvalidArgument");
 
     for &dur in &[1_i64, 3, 7, 14, 30, 90] {
         let r = rpc(
@@ -587,7 +587,7 @@ async fn test_tick_size_relist_fee_broker_minimum_scc_surcharge_and_durations() 
     )
     .await
     .unwrap_err();
-    assert_eq!(offline_err.code, "MarketHubOffline");
+    assert_eq!(offline_err.code, "MarketUnavailableToYou");
 }
 
 #[tokio::test]
@@ -637,7 +637,7 @@ async fn test_ranged_buy_orders_corp_divisions_multisell_multibuy_expiry_and_his
     )
     .await
     .unwrap_err();
-    assert_eq!(vis_err.code, "VisibilitySkillRequired");
+    assert_eq!(vis_err.code, "InvalidState");
 
     // Train Visibility (3447) to level 2 (allows up to 5 jumps) and place 1-jump buy order at Jita
     let s2_perim_item = ctx.db.with_mut_snapshot(|snap| {
@@ -1044,7 +1044,7 @@ async fn test_ranged_buy_orders_corp_divisions_multisell_multibuy_expiry_and_his
     )
     .await
     .unwrap_err();
-    assert_eq!(non_mkt_err.code, "ItemNotMarketEligible");
+    assert_eq!(non_mkt_err.code, "MktInvalidMarketType");
     assert!(
         ctx.db.with_snapshot(|s| s.items.contains_key(&batch_trit_id)),
         "Atomic multi-sell rejection must leave valid items in seller hangar"
@@ -1530,7 +1530,7 @@ async fn get_orders_dbrow_descriptor_types() {
     let missing_type_err = rpc(&ctx, &mut s1, "marketProxy", "GetOrders", &[])
         .await
         .unwrap_err();
-    assert_eq!(missing_type_err.code, "InvalidMarketOrder");
+    assert_eq!(missing_type_err.code, "InvalidArgument");
 
     // 3. Session without an active region returns NoRegion without panicking.
     //    Remove the DB character record so dispatch_rpc::sync_session cannot re-populate region_id.
@@ -1547,5 +1547,5 @@ async fn get_orders_dbrow_descriptor_types() {
     )
     .await
     .unwrap_err();
-    assert_eq!(no_region_err.code, "NoRegion");
+    assert_eq!(no_region_err.code, "InvalidState");
 }

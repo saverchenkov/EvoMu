@@ -1770,7 +1770,7 @@ async fn reprocess_ship_ore_hold_flag_resolution_and_place_multi_sell_tombstones
         &[PyRep::List(vec![mk_sell(sell_single_id, 587, 250_000.0, 1)]), PyRep::Bool(false), PyRep::Integer(14)],
         &HashMap::new(),
     ).unwrap().unwrap_err();
-    assert_eq!(assembled_err.code, "CannotSellAssembledItem");
+    assert_eq!(assembled_err.code, "RepackageBeforeSelling");
 
     let sell_entries = PyRep::List(vec![mk_sell(sell_stack_id, 34, 10.0, 50), mk_sell(sell_part_id, 34, 10.0, 8)]);
     handle_orders_escrow(&ctx, &mut sess, "marketProxy", "PlaceMultiSellOrder", &[sell_entries, PyRep::Bool(false), PyRep::Integer(14)], &HashMap::new())

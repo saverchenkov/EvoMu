@@ -88,8 +88,6 @@
     "keeper.ActivateAccelerationGate:StandingAccessDenied",
     "loginCampaignManager.claim_reward:DailyRewardAlreadyClaimedToday",
     "loginCampaignManager.get_client_campaign_state:Unauthorized",
-    "marketProxy.PlaceMultiSellOrder:CannotSellAssembledItem",
-    "marketProxy.PlaceMultiSellOrder:ItemCannotBeSold",
     "moonExtractions.GetMoonResourcesForStructure:NotStructureOwnerCorp",
     "petitioner.CreatePetition:InvalidArgument",
     "posMgr.AnchorOrbital:AlreadyAnchored",

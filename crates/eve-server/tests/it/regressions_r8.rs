@@ -1609,7 +1609,7 @@ pub(crate) async fn run_fitting_and_combat_regressions(
             None,
         )
         .await;
-    assert_eq!(empty_multi_buy.unwrap_err().code, "InvalidBuyMultipleItems");
+    assert_eq!(empty_multi_buy.unwrap_err().code, "InvalidArgument");
 
     let multi_buy_res = ctx
         .dispatch_rpc(
@@ -1654,7 +1654,7 @@ pub(crate) async fn run_fitting_and_combat_regressions(
             None,
         )
         .await;
-    assert_eq!(remote_station_order.unwrap_err().code, "StationMismatch");
+    assert_eq!(remote_station_order.unwrap_err().code, "InvalidState");
 
     // s1 is currently in space in Jita (30_000_142) after undocking earlier in this test
     let in_space_order = ctx
@@ -1675,7 +1675,7 @@ pub(crate) async fn run_fitting_and_combat_regressions(
             None,
         )
         .await;
-    assert_eq!(in_space_order.unwrap_err().code, "NotDockedAtStation");
+    assert_eq!(in_space_order.unwrap_err().code, "InvalidState");
 
     // R20-P1-3: Verify PlaceBuyOrder resolves station-specific owner_corporation_id (1000035) and owner_faction_id (500001)
     // standings separately for Jita 4-4 (60003760) instead of passing corp standing as both faction and corp standing
@@ -2137,7 +2137,7 @@ pub(crate) async fn run_planetary_industry_and_structure_regressions(
             None,
         )
         .await;
-    assert_eq!(sell_assembled.unwrap_err().code, "CannotSellAssembledItem");
+    assert_eq!(sell_assembled.unwrap_err().code, "RepackageBeforeSelling");
 
     // 100_000_002 (type 587 Rifter) is in Jita 4-4 hangar and contains fitted modules (100_009_901..903)
     ctx.db.with_mut_snapshot(|snap| {
@@ -2167,7 +2167,7 @@ pub(crate) async fn run_planetary_industry_and_structure_regressions(
         .await;
     assert_eq!(
         sell_with_contents.unwrap_err().code,
-        "CannotSellItemWithContents"
+        "InvalidState"
     );
 
     // R22-P1-2: Place a resting player bid order for 2x Overdrive Injector System II (1236) at 500,000.00 ISK (50_000_000 cents, above the 329,000.00 ISK NPC bid),

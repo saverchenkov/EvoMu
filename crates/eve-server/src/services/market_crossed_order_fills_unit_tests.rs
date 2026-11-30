@@ -173,9 +173,9 @@ fn execute_crossed_order_fills_on_modify_buy_and_sell_margin_and_plex_branches()
             now_unix,
             &mut meta_8003,
         ) else {
-            panic!("expected InsufficientFunds error");
+            panic!("expected NotEnoughMoney error");
         };
-        assert_eq!(err_shortfall.code, "InsufficientFunds");
+        assert_eq!(err_shortfall.code, "NotEnoughMoney");
 
         // Switch owner to buyer_char (who has 100_000 cents) -> covers 750 shortfall and settles PLEX to vault!
         snap.market_orders.get_mut(&8003).unwrap().owner_id = buyer_char;

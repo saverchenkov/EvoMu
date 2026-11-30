@@ -877,7 +877,7 @@ async fn test_market_contracts_lp_and_hypernet_edges() {
         .await
         .unwrap_err()
         .code,
-        "InvalidMarketOrder"
+        "InvalidArgument"
     );
     // Negative price
     assert_eq!(
@@ -897,7 +897,7 @@ async fn test_market_contracts_lp_and_hypernet_edges() {
         .await
         .unwrap_err()
         .code,
-        "InvalidMarketOrder"
+        "InvalidArgument"
     );
     // 5-significant-figure price violates tick size rule
     assert_eq!(
@@ -917,7 +917,7 @@ async fn test_market_contracts_lp_and_hypernet_edges() {
         .await
         .unwrap_err()
         .code,
-        "InvalidPriceTickSize"
+        "InvalidArgument"
     );
     // StationMismatch
     assert_eq!(
@@ -937,7 +937,7 @@ async fn test_market_contracts_lp_and_hypernet_edges() {
         .await
         .unwrap_err()
         .code,
-        "StationMismatch"
+        "MktInvalidRegion"
     );
     // VisibilitySkillRequired (fresh pilot has Visibility 0, range 40 > 0)
     let fresh_station = fresh_sess.station_id.expect("fresh_sess starter station");
@@ -960,7 +960,7 @@ async fn test_market_contracts_lp_and_hypernet_edges() {
         .await
         .unwrap_err()
         .code,
-        "VisibilitySkillRequired"
+        "InvalidState"
     );
     // Overflow check
     assert_eq!(
@@ -980,7 +980,7 @@ async fn test_market_contracts_lp_and_hypernet_edges() {
         .await
         .unwrap_err()
         .code,
-        "MarketOrderOverflow"
+        "InvalidArgument"
     );
     // InsufficientFunds (s1 has 1B ISK, try placing 2B ISK buy order on an item without NPC sell orders)
     assert_eq!(
@@ -1002,7 +1002,7 @@ async fn test_market_contracts_lp_and_hypernet_edges() {
         .await
         .unwrap_err()
         .code,
-        "InsufficientFunds"
+        "MktNotEnoughCash"
     );
     assert!(rpc(&ctx, &mut s1, "marketProxy", "StartupCheck", &[]).await.is_ok());
     assert!(rpc(&ctx, &mut s1, "marketProxy", "GetCharOrders", &[]).await.is_ok());
@@ -1282,7 +1282,7 @@ async fn test_market_contracts_lp_and_hypernet_edges() {
         .await
         .unwrap_err()
         .code,
-        "NotDockedAtStation"
+        "InvalidState"
     );
     assert_eq!(
         rpc(&ctx, &mut s1, "LPStoreMgr", "TakeOfferForCharacter", &[PyRep::Integer(3414), PyRep::Integer(1)])
