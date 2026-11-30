@@ -308,7 +308,7 @@ fn test_408_market_buy_order_skill_range_and_immediate_fill_broker_fee() {
         &[PyRep::Integer(JITA_STATION), PyRep::Integer(34), PyRep::Real(1_000.0), PyRep::Integer(10), PyRep::Integer(32_767), PyRep::Integer(1), PyRep::Integer(1)],
         &kw,
     ).unwrap().unwrap_err();
-    assert_eq!(vis_err.code, "VisibilitySkillRequired");
+    assert_eq!(vis_err.code, "InvalidState");
 
     // BuyMultipleItems enforces Visibility skill for solar-system range (0) and Procurement for remote station
     let bmulti_vis = crate::services::market_trading::handle(
@@ -316,7 +316,7 @@ fn test_408_market_buy_order_skill_range_and_immediate_fill_broker_fee() {
         &[PyRep::List(vec![PyRep::keyval([("typeID", PyRep::Integer(34)), ("quantity", PyRep::Integer(5)), ("orderRange", PyRep::Integer(0))])])],
         &kw,
     ).unwrap().unwrap_err();
-    assert_eq!(bmulti_vis.code, "InsufficientVisibilitySkill");
+    assert_eq!(bmulti_vis.code, "InvalidState");
 
     let remote_station = ctx
         .sde
@@ -330,7 +330,7 @@ fn test_408_market_buy_order_skill_range_and_immediate_fill_broker_fee() {
         &[PyRep::List(vec![PyRep::keyval([("typeID", PyRep::Integer(34)), ("quantity", PyRep::Integer(5)), ("stationID", PyRep::Integer(remote_station))])])],
         &kw,
     ).unwrap().unwrap_err();
-    assert_eq!(bmulti_proc.code, "InsufficientProcurementSkill");
+    assert_eq!(bmulti_proc.code, "InvalidState");
 
     // Partial immediate fill (60 immediate @ 1,000 ISK + 40 resting @ 1,000 ISK):
     // broker fee is charged ONLY on the resting 40,000 ISK (= 1,200.0 ISK at 3%),

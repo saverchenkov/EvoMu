@@ -10,7 +10,7 @@ use eve_db::{
     OwnerNoteRecord, UpwellStructureRecord,
 };
 use eve_machonet::SessionState;
-use eve_proto::PyRep;
+use eve_proto::{BridgeRpcError, PyRep, V24ClientErrorCatalogue};
 use eve_sde::SdeRegistry;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -342,19 +342,19 @@ fn market_proxy_error_guards_and_corporate_buy_order_matching() {
     assert!(mg_groups.row_count().is_some());
 
     // Session error guards on GetOrders, GetStationAsks, GetRegionBest, PlaceBuyOrder
-    assert_eq!(call_mp(&mut sess, "GetOrders", &[]).unwrap_err().code, "InvalidMarketOrder");
+    assert_eq!(call_mp(&mut sess, "GetOrders", &[]).unwrap_err().code, "InvalidArgument");
     sess.region_id = None;
     for m in ["GetOrders", "GetStationAsks", "GetRegionBest", "PlaceBuyOrder"] {
-        assert_eq!(call_mp(&mut sess, m, &[PyRep::Integer(34)]).unwrap_err().code, "NoRegion");
+        assert_eq!(call_mp(&mut sess, m, &[PyRep::Integer(34)]).unwrap_err().code, "InvalidState");
     }
     sess.region_id = Some(THE_FORGE_REGION_ID);
     sess.station_id = None;
     for m in ["GetStationAsks", "PlaceBuyOrder"] {
-        assert_eq!(call_mp(&mut sess, m, &[]).unwrap_err().code, "NotDockedAtStation");
+        assert_eq!(call_mp(&mut sess, m, &[]).unwrap_err().code, "InvalidState");
     }
     sess.station_id = Some(JITA_STATION_ID);
 
-    // PlaceBuyOrder parameter validation: missing typeID, invalid duration, invalid range, 5-sig-fig tick size, station mismatch
+    // PlaceBuyOrder parameter validation: missing typeID, invalid duration, 5-sig-fig tick size, unknown station
     assert_eq!(
         handle(
             &ctx,
@@ -367,7 +367,7 @@ fn market_proxy_error_guards_and_corporate_buy_order_matching() {
         .unwrap()
         .unwrap_err()
         .code,
-        "InvalidMarketOrder"
+        "InvalidArgument"
     );
     assert_eq!(
         handle(
@@ -389,7 +389,7 @@ fn market_proxy_error_guards_and_corporate_buy_order_matching() {
         .unwrap()
         .unwrap_err()
         .code,
-        "InvalidMarketOrder"
+        "InvalidArgument"
     );
     assert_eq!(
         handle(
@@ -411,7 +411,7 @@ fn market_proxy_error_guards_and_corporate_buy_order_matching() {
         .unwrap()
         .unwrap_err()
         .code,
-        "InvalidPriceTickSize"
+        "InvalidArgument"
     );
     assert_eq!(
         handle(
@@ -433,10 +433,10 @@ fn market_proxy_error_guards_and_corporate_buy_order_matching() {
         .unwrap()
         .unwrap_err()
         .code,
-        "StationMismatch"
+        "NotFound"
     );
 
-    // Immediate order (duration=0) when no matching sell order exists -> ImmediateOrderUnfilled
+    // Immediate order (duration=0) when no matching sell order exists -> MktOrderDidNotMatch
     ctx.db.with_mut_snapshot(|s| {
         s.market_orders.clear();
         if let Some(ch) = s.characters.get_mut(&buyer_id) {
@@ -464,10 +464,10 @@ fn market_proxy_error_guards_and_corporate_buy_order_matching() {
         .unwrap()
         .unwrap_err()
         .code,
-        "ImmediateOrderUnfilled"
+        "MktOrderDidNotMatch"
     );
 
-    // Corporate buy order: CorporationNotFound -> CorpRoleRequired -> success with ROLE_TRADER
+    // Corporate buy order: NotFound -> CrpAccessDenied -> success with ROLE_TRADER
     assert_eq!(
         handle(
             &ctx,
@@ -490,7 +490,7 @@ fn market_proxy_error_guards_and_corporate_buy_order_matching() {
         .unwrap()
         .unwrap_err()
         .code,
-        "CorporationNotFound"
+        "NotFound"
     );
 
     ctx.db.with_mut_snapshot(|s| {
@@ -526,7 +526,7 @@ fn market_proxy_error_guards_and_corporate_buy_order_matching() {
         .unwrap()
         .unwrap_err()
         .code,
-        "CorpRoleRequired"
+        "CrpAccessDenied"
     );
 
     // Grant ROLE_TRADER and seed a PLEX sell order to verify immediate fill into PLEX Vault for character
@@ -665,7 +665,7 @@ fn market_proxy_error_guards_and_corporate_buy_order_matching() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(space_rest_err.code, "NotDockedAtStation");
+    assert_eq!(space_rest_err.code, "InvalidState");
 
     // With Procurement >= 1, resting buy order in same solar system succeeds from space
     ctx.db.with_mut_snapshot(|s| {
@@ -963,4 +963,189 @@ fn issue_789_partial_self_fill_resting_buy_emits_single_final_account_change() {
         .collect();
     assert_eq!(other_bals.len(), 1);
     assert!((other_bals[0] - other_bal).abs() < 1e-2);
+}
+
+#[test]
+fn market_proxy_never_hits_unmapped_custom_info_fallback() {
+    let ctx = test_ctx();
+    let catalogue = V24ClientErrorCatalogue::load_embedded().expect("embedded V24 catalogue");
+    let char_id = 90_000_001_i64;
+    let corp_id = 98_900_001_i64;
+    let other_id = 90_000_002_i64;
+    let kw = HashMap::new();
+    let mut sess = jita_session(char_id, corp_id);
+    let mut unauth_sess = SessionState::default();
+    let mut no_char_sess = SessionState::default();
+    no_char_sess.user_id = Some(1);
+
+    let assert_no_fallback = |meth: &str, err: BridgeRpcError| {
+        assert!(
+            err.client_error.is_some(),
+            "marketProxy.{meth} returned BridgeRpcError with client_error: None -> {err:?}"
+        );
+        let mapped = err.to_client_error_mapped("marketProxy", meth);
+        assert!(
+            !mapped.used_unmapped_custom_info_fallback,
+            "marketProxy.{meth} hit unmapped CustomInfo fallback: err={err:?}, mapped={mapped:?}"
+        );
+        catalogue
+            .validate_client_error(&mapped.client_error)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "marketProxy.{meth} failed V24 validation: {e:?} (mapped={:?})",
+                    mapped.client_error
+                )
+            });
+    };
+
+    ctx.db.with_mut_snapshot(|s| {
+        s.market_orders.clear();
+        if let Some(ch) = s.characters.get_mut(&char_id) {
+            ch.corporation_id = corp_id;
+            ch.balance = IskCents(50);
+        }
+        let mut corp = CorporationRecord::default();
+        corp.corporation_id = corp_id;
+        corp.name = "MktRegCorp".into();
+        corp.ticker = "MKTR".into();
+        corp.ceo_id = other_id;
+        corp.members.insert(char_id);
+        s.corporations.insert(corp_id, corp);
+        s.market_orders.insert(
+            990_001,
+            MarketOrderRecord {
+                order_id: 990_001,
+                owner_id: other_id,
+                station_id: JITA_STATION_ID,
+                region_id: THE_FORGE_REGION_ID,
+                type_id: 34,
+                is_bid: false,
+                price: IskCents::from_isk(100),
+                vol_entered: 10,
+                vol_remaining: 10,
+                min_volume: 1,
+                is_npc: false,
+                escrow: IskCents(0),
+            },
+        );
+    });
+
+    for (meth, args) in [
+        ("GetOrders", vec![]),
+        ("GetStationAsks", vec![]),
+        ("GetRegionBest", vec![]),
+        ("GetCharOrders", vec![]),
+        ("GetCharEscrow", vec![]),
+        ("PlaceBuyOrder", vec![]),
+        ("PlaceMultiSellOrder", vec![]),
+        ("CancelCharOrder", vec![]),
+        ("BuyMultipleItems", vec![]),
+        ("CharGetTransactions", vec![]),
+        ("CorpGetTransactions", vec![]),
+    ] {
+        let err_unauth = handle(&ctx, &mut unauth_sess, "marketProxy", meth, &args, &kw)
+            .expect("handled")
+            .expect_err("unauth error");
+        assert_no_fallback(meth, err_unauth);
+
+        let err_no_char = handle(&ctx, &mut no_char_sess, "marketProxy", meth, &args, &kw)
+            .expect("handled")
+            .expect_err("no char error");
+        assert_no_fallback(meth, err_no_char);
+    }
+
+    for (meth, args, expected_code) in [
+        ("GetMarketGroupTypes", vec![], "InvalidArgument"), // rpc-lint: allow test fixture
+        ("GetTypesInMarketGroup", vec![], "InvalidArgument"),
+        ("GetOrders", vec![], "InvalidArgument"),
+        ("GetOldPriceHistory", vec![], "InvalidArgument"),
+        ("GetNewPriceHistory", vec![], "InvalidArgument"),
+        ("CorpGetTransactions", vec![], "CrpAccessDenied"),
+        ("CancelCharOrder", vec![], "InvalidArgument"),
+        ("CancelCharOrder", vec![PyRep::Integer(999_999_111)], "MktNonExistingOrder"),
+        ("CancelCharOrder", vec![PyRep::Integer(990_001)], "MktNotOwner"),
+        ("BuyMultipleItems", vec![], "InvalidArgument"),
+        (
+            "PlaceBuyOrder",
+            vec![
+                PyRep::Integer(60_011_866),
+                PyRep::Integer(34),
+                PyRep::Real(10.0),
+                PyRep::Integer(1),
+                PyRep::Integer(-1),
+                PyRep::Integer(1),
+                PyRep::Integer(0),
+            ],
+            "MktInvalidRegion",
+        ),
+        (
+            "PlaceBuyOrder",
+            vec![
+                PyRep::Integer(JITA_STATION_ID),
+                PyRep::Integer(34),
+                PyRep::Real(100.0),
+                PyRep::Integer(1),
+                PyRep::Integer(-1),
+                PyRep::Integer(1),
+                PyRep::Integer(0),
+            ],
+            "NotEnoughMoney",
+        ),
+        (
+            "PlaceBuyOrder",
+            vec![
+                PyRep::Integer(JITA_STATION_ID),
+                PyRep::Integer(34),
+                PyRep::Real(1.0),
+                PyRep::Integer(1),
+                PyRep::Integer(-1),
+                PyRep::Integer(1),
+                PyRep::Integer(0),
+            ],
+            "MktOrderDidNotMatch",
+        ),
+        (
+            "PlaceBuyOrder",
+            vec![
+                PyRep::Integer(JITA_STATION_ID),
+                PyRep::Integer(34),
+                PyRep::Real(1.0),
+                PyRep::Integer(1),
+                PyRep::Integer(-1),
+                PyRep::Integer(1),
+                PyRep::Integer(90),
+            ],
+            "MktNotEnoughCash",
+        ),
+        (
+            "PlaceMultiSellOrder",
+            vec![PyRep::List(vec![PyRep::keyval([
+                ("stationID", PyRep::Integer(JITA_STATION_ID)),
+                ("typeID", PyRep::Integer(3468)),
+                ("itemID", PyRep::Integer(0)),
+                ("price", PyRep::Real(10.0)),
+                ("quantity", PyRep::Integer(1)),
+            ])])],
+            "MktInvalidMarketType",
+        ),
+    ] {
+        let err = handle(&ctx, &mut sess, "marketProxy", meth, &args, &kw)
+            .expect("handled")
+            .expect_err("expected error");
+        assert_eq!(err.code, expected_code, "unexpected code for {meth}");
+        assert_no_fallback(meth, err);
+    }
+
+    sess.station_id = None;
+    for (meth, expected_code) in [
+        ("GetStationAsks", "InvalidState"),
+        ("PlaceMultiSellOrder", "MarketNotAccessibleInSpace"),
+        ("BuyMultipleItems", "InvalidState"),
+    ] {
+        let err = handle(&ctx, &mut sess, "marketProxy", meth, &[], &kw)
+            .expect("handled")
+            .expect_err("expected error");
+        assert_eq!(err.code, expected_code, "unexpected space code for {meth}");
+        assert_no_fallback(meth, err);
+    }
 }

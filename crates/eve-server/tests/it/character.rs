@@ -543,7 +543,7 @@ async fn test_p1_p2_wire_row_encoders_and_service_crowsets() {
         .dispatch_rpc(&mut sess, "marketProxy", None, "GetStationAsks", &[], &kw, None)
         .await
         .expect_err("GetStationAsks requires station_id");
-    assert_eq!(undocked_err.code, "NotDockedAtStation");
+    assert_eq!(undocked_err.code, "InvalidState");
 }
 
 

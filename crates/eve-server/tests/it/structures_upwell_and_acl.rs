@@ -3525,7 +3525,7 @@ async fn test_upwell_market_acl_offline_filter_and_corp_div1_ledger() {
         PyRep::Integer(-1), PyRep::Integer(1), PyRep::Integer(90), PyRep::Bool(false),
     ];
     // Negative (BF-01): Pilot with docking access only is denied market orders
-    assert_eq!(rpc(&ctx, &mut sess_dock_only, "marketProxy", "PlaceBuyOrder", &buy_args).await.unwrap_err().code, "StructureServiceAccessDenied");
+    assert_eq!(rpc(&ctx, &mut sess_dock_only, "marketProxy", "PlaceBuyOrder", &buy_args).await.unwrap_err().code, "StructureServiceUnavailable");
 
     // Positive (BF-01 + BF-02): VIP (1% + 0.5% SCC = 15,000 ISK) and STD (5% + 0.5% SCC = 55,000 ISK) pay distinct per-ACL rates
     let corp_div1_before = ctx.db.with_snapshot(|s| s.corporations[&corp_id].division_balance(1).0);
@@ -3614,7 +3614,7 @@ async fn test_upwell_market_acl_offline_filter_and_corp_div1_ledger() {
         ext.access_profiles.entry(st_id).or_default().general_settings.insert(svc_acl::SETTING_MARKET_TAX, false);
         ops::save_ext_state(snap, &ext);
     });
-    assert_eq!(rpc(&ctx, &mut sess_vip, "marketProxy", "PlaceBuyOrder", &buy_args).await.unwrap_err().code, "StructureServiceAccessDenied");
+    assert_eq!(rpc(&ctx, &mut sess_vip, "marketProxy", "PlaceBuyOrder", &buy_args).await.unwrap_err().code, "StructureServiceUnavailable");
     ctx.db.with_mut_snapshot(|snap| {
         let mut ext = ops::load_ext_state(snap);
         ext.access_profiles.entry(st_id).or_default().general_settings.remove(&svc_acl::SETTING_MARKET_TAX);
@@ -3623,7 +3623,7 @@ async fn test_upwell_market_acl_offline_filter_and_corp_div1_ledger() {
     });
     let asks_offline = rpc(&ctx, &mut sess_vip, "marketProxy", "GetStationAsks", &[PyRep::Integer(st_id)]).await.unwrap();
     assert_eq!(rowset_len(&asks_offline), 0, "Offline market hub asks must be filtered from GetStationAsks");
-    assert_eq!(rpc(&ctx, &mut sess_vip, "marketProxy", "PlaceBuyOrder", &buy_args).await.unwrap_err().code, "MarketHubOffline");
+    assert_eq!(rpc(&ctx, &mut sess_vip, "marketProxy", "PlaceBuyOrder", &buy_args).await.unwrap_err().code, "MarketUnavailableToYou");
 
     // R-MKT-UPWELL-ELIGIBILITY-02: Tatara (35836) is market-capable; HullReinforced is treated as offline in GetStationAsks/GetSystemAsks/PlaceBuyOrder;
     // and external NPC station sellers without structure market ACL can fill ranged Upwell buy orders when online (and not when HullReinforced).
@@ -3641,7 +3641,7 @@ async fn test_upwell_market_acl_offline_filter_and_corp_div1_ledger() {
     rpc(&ctx, &mut sess_vip, "marketProxy", "PlaceBuyOrder", &ranged_buy).await.expect("Tatara PlaceBuyOrder");
     ctx.db.with_mut_snapshot(|snap| snap.structures.get_mut(&st_id).unwrap().state = "HullReinforced".into());
     assert_eq!(rowset_len(&rpc(&ctx, &mut sess_vip, "marketProxy", "GetStationAsks", &[PyRep::Integer(st_id)]).await.unwrap()), 0, "HullReinforced structure market must be offline");
-    assert_eq!(rpc(&ctx, &mut sess_vip, "marketProxy", "PlaceBuyOrder", &ranged_buy).await.unwrap_err().code, "MarketHubOffline");
+    assert_eq!(rpc(&ctx, &mut sess_vip, "marketProxy", "PlaceBuyOrder", &ranged_buy).await.unwrap_err().code, "MarketUnavailableToYou");
     ctx.db.with_mut_snapshot(|snap| {
         snap.structures.get_mut(&st_id).unwrap().state = life::STATE_SHIELD_VULNERABLE.into();
         let ch = snap.characters.get_mut(&dock_only_cid).unwrap();
@@ -4256,7 +4256,7 @@ async fn test_bf02_per_service_acl_bindings_preserve_docking_and_enforce_group_t
         ("activityID", PyRep::Integer(1)),
         ("runs", PyRep::Integer(1)),
     ])];
-    assert_eq!(rpc(&ctx, &mut sess_dock_only, "marketProxy", "PlaceBuyOrder", &buy_args).await.unwrap_err().code, "StructureServiceAccessDenied");
+    assert_eq!(rpc(&ctx, &mut sess_dock_only, "marketProxy", "PlaceBuyOrder", &buy_args).await.unwrap_err().code, "StructureServiceUnavailable");
     assert_eq!(rpc(&ctx, &mut sess_dock_only, "reprocessingSvc", "Reprocess", &[PyRep::Integer(890_002_400)]).await.unwrap_err().code, "AccessDenied");
     assert_eq!(rpc(&ctx, &mut sess_dock_only, "jumpCloneSvc", "InstallCloneInStructure", &[PyRep::Integer(hub_id)]).await.unwrap_err().code, "StructureAccessDenied");
     assert_eq!(rpc(&ctx, &mut sess_dock_only, "industryManager", "InstallJob", &mfg_args).await.unwrap_err().code, "StructureServiceAccessDenied");

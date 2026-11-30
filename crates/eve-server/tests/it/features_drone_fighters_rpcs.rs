@@ -924,7 +924,7 @@ async fn test_b30_market_order_expiry_and_lp_durability() {
         (PyRep::String("price".into()), PyRep::Real(100.0)), (PyRep::String("quantity".into()), PyRep::Integer(10)),
         (PyRep::String("stationID".into()), PyRep::Integer(AMARR_STATION_ID)), (PyRep::String("duration".into()), PyRep::Integer(0)),
     ])]), PyRep::Bool(false)]).await.unwrap_err();
-    assert_eq!(sell_err.code, "ImmediateOrderUnfilled");
+    assert_eq!(sell_err.code, "MktOrderDidNotMatch");
     let buy_multi_rep = rpc(&ctx, &mut s1, "marketProxy", "BuyMultipleItems", &[PyRep::List(vec![PyRep::Tuple(vec![PyRep::Integer(36), PyRep::Integer(10), PyRep::Real(100.0)])])]).await.unwrap();
     assert_eq!(buy_multi_rep.dict_get("purchasedCount").and_then(|v| v.as_i64()), Some(0));
     assert_eq!(ctx.db.get_character(P1).unwrap().balance.0, bal_before);

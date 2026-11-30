@@ -122,20 +122,20 @@ fn market_group_types_and_place_buy_order_corporate_and_error_branches() {
     let kw = HashMap::new();
 
     // GetOrders, GetStationAsks, GetRegionBest error branches (missing typeID, NoRegion, NotDockedAtStation)
-    assert_eq!(handle_trading(&ctx, &mut sess, "marketProxy", "GetOrders", &[], &kw).unwrap().unwrap_err().code, "InvalidMarketOrder");
+    assert_eq!(handle_trading(&ctx, &mut sess, "marketProxy", "GetOrders", &[], &kw).unwrap().unwrap_err().code, "InvalidArgument");
     sess.region_id = None;
-    assert_eq!(handle_trading(&ctx, &mut sess, "marketProxy", "GetOrders", &[PyRep::Integer(34)], &kw).unwrap().unwrap_err().code, "NoRegion");
-    assert_eq!(handle_trading(&ctx, &mut sess, "marketProxy", "GetStationAsks", &[], &kw).unwrap().unwrap_err().code, "NoRegion");
-    assert_eq!(handle_trading(&ctx, &mut sess, "marketProxy", "GetRegionBest", &[], &kw).unwrap().unwrap_err().code, "NoRegion");
+    assert_eq!(handle_trading(&ctx, &mut sess, "marketProxy", "GetOrders", &[PyRep::Integer(34)], &kw).unwrap().unwrap_err().code, "InvalidState");
+    assert_eq!(handle_trading(&ctx, &mut sess, "marketProxy", "GetStationAsks", &[], &kw).unwrap().unwrap_err().code, "InvalidState");
+    assert_eq!(handle_trading(&ctx, &mut sess, "marketProxy", "GetRegionBest", &[], &kw).unwrap().unwrap_err().code, "InvalidState");
     sess.region_id = Some(THE_FORGE_REGION_ID);
     sess.station_id = None;
-    assert_eq!(handle_trading(&ctx, &mut sess, "marketProxy", "GetStationAsks", &[], &kw).unwrap().unwrap_err().code, "NotDockedAtStation");
+    assert_eq!(handle_trading(&ctx, &mut sess, "marketProxy", "GetStationAsks", &[], &kw).unwrap().unwrap_err().code, "InvalidState");
     sess.station_id = Some(JITA_STATION_ID);
 
     for (args, expected_code) in [
-        (vec![PyRep::Integer(JITA_STATION_ID)], "InvalidMarketOrder"),
-        (vec![PyRep::Integer(JITA_STATION_ID), PyRep::Integer(34), PyRep::Real(10.0), PyRep::Integer(5), PyRep::Integer(99), PyRep::Integer(1), PyRep::Integer(90)], "InvalidMarketOrder"),
-        (vec![PyRep::Integer(JITA_STATION_ID + 1), PyRep::Integer(34), PyRep::Real(10.0), PyRep::Integer(5), PyRep::Integer(-1), PyRep::Integer(1), PyRep::Integer(90)], "StationMismatch"),
+        (vec![PyRep::Integer(JITA_STATION_ID)], "InvalidArgument"),
+        (vec![PyRep::Integer(JITA_STATION_ID), PyRep::Integer(34), PyRep::Real(10.0), PyRep::Integer(5), PyRep::Integer(99), PyRep::Integer(1), PyRep::Integer(90)], "InvalidArgument"),
+        (vec![PyRep::Integer(JITA_STATION_ID + 1), PyRep::Integer(34), PyRep::Real(10.0), PyRep::Integer(5), PyRep::Integer(-1), PyRep::Integer(1), PyRep::Integer(90)], "NotFound"),
     ] {
         assert_eq!(handle_trading(&ctx, &mut sess, "marketProxy", "PlaceBuyOrder", &args, &kw).unwrap().unwrap_err().code, expected_code);
     }
@@ -175,7 +175,7 @@ fn market_group_types_and_place_buy_order_corporate_and_error_branches() {
             &ctx, &mut sess, "marketProxy", "PlaceBuyOrder",
             &[PyRep::Integer(JITA_STATION_ID), PyRep::Integer(34), PyRep::Real(25.0), PyRep::Integer(50), PyRep::Integer(-1), PyRep::Integer(1), PyRep::Integer(0)], &kw,
         ).unwrap().unwrap_err().code,
-        "ImmediateOrderUnfilled"
+        "MktOrderDidNotMatch"
     );
 
     assert_eq!(
@@ -183,7 +183,7 @@ fn market_group_types_and_place_buy_order_corporate_and_error_branches() {
             &ctx, &mut sess, "marketProxy", "PlaceBuyOrder",
             &[PyRep::Integer(JITA_STATION_ID), PyRep::Integer(34), PyRep::Real(25.0), PyRep::Integer(20), PyRep::Integer(-1), PyRep::Integer(1), PyRep::Integer(90), PyRep::Bool(true), PyRep::Integer(1000)], &kw,
         ).unwrap().unwrap_err().code,
-        "CorpRoleRequired"
+        "CrpAccessDenied"
     );
 
     ctx.db.with_mut_snapshot(|s| {
@@ -194,7 +194,7 @@ fn market_group_types_and_place_buy_order_corporate_and_error_branches() {
             &ctx, &mut sess, "marketProxy", "PlaceBuyOrder",
             &[PyRep::Integer(JITA_STATION_ID), PyRep::Integer(34), PyRep::Real(25.0), PyRep::Integer(20), PyRep::Integer(-1), PyRep::Integer(1), PyRep::Integer(90), PyRep::Bool(true), PyRep::Integer(1000)], &kw,
         ).unwrap().unwrap_err().code,
-        "CorpRoleRequired"
+        "CrpAccessDenied"
     );
 
     ctx.db.with_mut_snapshot(|s| {

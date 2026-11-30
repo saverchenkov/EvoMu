@@ -848,7 +848,7 @@ pub(crate) mod market_instant_matching {
             ],
         )
         .await;
-        assert_eq!(under_min_err.unwrap_err().code, "ImmediateOrderUnfilled");
+        assert_eq!(under_min_err.unwrap_err().code, "MktOrderDidNotMatch");
 
         // Selling from another station (other_jita_st) into a station-only (-1) buy order at JITA_STATION_ID is rejected by range
         let s2_other_trit = ctx.db.with_mut_snapshot(|snap| {
@@ -868,7 +868,7 @@ pub(crate) mod market_instant_matching {
             &ctx, &mut s2, "marketProxy", "PlaceMultiSellOrder",
             &[PyRep::List(vec![PyRep::keyval([("stationID", PyRep::Integer(other_jita_st)), ("typeID", PyRep::Integer(TRITANIUM_TYPE_ID as i64)), ("itemID", PyRep::Integer(s2_other_trit)), ("price", PyRep::Real(1.0)), ("quantity", PyRep::Integer(400))])]), PyRep::Bool(false), PyRep::Integer(0), PyRep::Real(0.0)],
         ).await;
-        assert_eq!(out_of_range_sell.unwrap_err().code, "ImmediateOrderUnfilled");
+        assert_eq!(out_of_range_sell.unwrap_err().code, "MktOrderDidNotMatch");
         ctx.db.with_mut_snapshot(|snap| {
             if let Some(ch2) = snap.characters.get_mut(&90_000_002) {
                 ch2.station_id = Some(JITA_STATION_ID);
@@ -1780,8 +1780,8 @@ pub(crate) mod market_modify_relist_tick_size {
             &[PyRep::Integer(TRITANIUM_TYPE_ID as i64)],
         )
         .await
-        .expect_err("GetOldPriceHistory(Tritanium) with region=None must fail with NoRegion");
-        assert_eq!(non_plex_noreg_err.code, "NoRegion");
+        .expect_err("GetOldPriceHistory(Tritanium) with region=None must fail with InvalidState");
+        assert_eq!(non_plex_noreg_err.code, "InvalidState");
 
         let many_plex = rpc(
             &ctx,
@@ -1869,7 +1869,7 @@ pub(crate) mod market_modify_relist_tick_size {
             PyRep::Integer(JITA_STATION_ID), PyRep::Integer(TRITANIUM_TYPE_ID as i64), PyRep::Real(1.60),
             PyRep::Integer(10), PyRep::Integer(-1), PyRep::Integer(1), PyRep::Integer(90), PyRep::Bool(false),
         ]).await.unwrap_err();
-        assert_eq!(sixth_err.code, "MaxOpenOrdersReached");
+        assert_eq!(sixth_err.code, "MarketExceededOrderCount");
 
         // Train Trade (3443) = 1 (+4 orders -> 9 max) and place order at Upwell structure (`feat:market.structure-markets`)
         s1.station_id = None;
@@ -2581,7 +2581,7 @@ pub(crate) mod market_price_history_aggregates_empty {
         });
 
         // 3. Buyer attempts to modify order to 100.00 ISK (crossing the 100.00 ISK ask).
-        // Buyer has 0 ISK in wallet, so modification must fail with InsufficientFunds!
+        // Buyer has 0 ISK in wallet, so modification must fail with NotEnoughMoney!
         let err = ctx
             .dispatch_rpc(
                 &mut buyer_sess, "marketProxy", None, "ModifyCharOrder",
@@ -2589,7 +2589,7 @@ pub(crate) mod market_price_history_aggregates_empty {
             )
             .await
             .unwrap_err();
-        assert_eq!(err.code, "InsufficientFunds");
+        assert_eq!(err.code, "NotEnoughMoney");
     }
 }
 
@@ -2763,12 +2763,12 @@ async fn test_e2_structure_market_service_and_order_expiry() {
     ])]);
     let no_hub_sell_err = rpc(&ctx, &mut sess, "marketProxy", "PlaceMultiSellOrder", &[sell_entry_at_struct.clone(), PyRep::Bool(false)])
         .await.expect_err("PlaceMultiSellOrder at structure with zero service modules must fail");
-    assert_eq!(no_hub_sell_err.code, "MarketHubOffline");
+    assert_eq!(no_hub_sell_err.code, "MarketUnavailableToYou");
     let no_hub_buy_err = rpc(&ctx, &mut sess, "marketProxy", "PlaceBuyOrder", &[
         PyRep::Integer(struct_id), PyRep::Integer(34), PyRep::Real(10.0), PyRep::Integer(100),
         PyRep::Integer(-1), PyRep::Integer(1), PyRep::Integer(90), PyRep::Bool(false),
     ]).await.expect_err("PlaceBuyOrder at structure with zero service modules must fail");
-    assert_eq!(no_hub_buy_err.code, "MarketHubOffline");
+    assert_eq!(no_hub_buy_err.code, "MarketUnavailableToYou");
 
     // Medium Astrahus also rejects PlaceBuyOrder
     ctx.db.with_mut_snapshot(|snap| { if let Some(ch) = snap.characters.get_mut(&P1) { ch.structure_id = Some(struct_id + 1); } });
@@ -2777,7 +2777,7 @@ async fn test_e2_structure_market_service_and_order_expiry() {
         PyRep::Integer(struct_id + 1), PyRep::Integer(34), PyRep::Real(10.0), PyRep::Integer(100),
         PyRep::Integer(-1), PyRep::Integer(1), PyRep::Integer(90), PyRep::Bool(false),
     ]).await.expect_err("PlaceBuyOrder at Medium Astrahus must fail");
-    assert_eq!(med_buy_err.code, "MarketHubOffline");
+    assert_eq!(med_buy_err.code, "MarketUnavailableToYou");
     ctx.db.with_mut_snapshot(|snap| { if let Some(ch) = snap.characters.get_mut(&P1) { ch.structure_id = Some(struct_id); } });
     sess.structure_id = Some(struct_id);
 
@@ -2807,7 +2807,7 @@ async fn test_e2_structure_market_service_and_order_expiry() {
         PyRep::Integer(struct_id), PyRep::Integer(34), PyRep::Real(10.0), PyRep::Integer(100),
         PyRep::Integer(-1), PyRep::Integer(1), PyRep::Integer(90), PyRep::Bool(false),
     ]).await.expect_err("ACL-blocked character must be rejected by PlaceBuyOrder");
-    assert_eq!(acl_buy_err.code, "StructureServiceAccessDenied");
+    assert_eq!(acl_buy_err.code, "StructureServiceUnavailable");
     let acl_sell_err = rpc(&ctx, &mut sess_p2, "marketProxy", "PlaceMultiSellOrder", &[
         PyRep::List(vec![PyRep::Dict(vec![
             (PyRep::String("itemID".into()), PyRep::Integer(struct_trit_item_id + 1)),
@@ -2819,7 +2819,7 @@ async fn test_e2_structure_market_service_and_order_expiry() {
         ])]),
         PyRep::Bool(false),
     ]).await.expect_err("ACL-blocked character must be rejected by PlaceMultiSellOrder");
-    assert_eq!(acl_sell_err.code, "StructureServiceAccessDenied");
+    assert_eq!(acl_sell_err.code, "StructureServiceUnavailable");
 
     let struct_sell_rep = rpc(&ctx, &mut sess, "marketProxy", "PlaceMultiSellOrder", &[sell_entry_at_struct, PyRep::Bool(false)])
         .await.expect("PlaceMultiSellOrder at structure with online Standup Market Hub");
@@ -2965,7 +2965,7 @@ async fn test_e2_structure_market_service_and_order_expiry() {
     )
     .await
     .expect_err("Immediate PlaceMultiSellOrder must not fill against expired bid order");
-    assert_eq!(sell_match_err.code, "ImmediateOrderUnfilled");
+    assert_eq!(sell_match_err.code, "MktOrderDidNotMatch");
 
     // (iii) BuyMultipleItems (@ 100 ISK against expired ask @ 50 ISK)
     seed_p2_expired(&ctx);
@@ -4047,7 +4047,7 @@ async fn broker_fee_minimum_and_modify_discount_values() {
     )
     .await
     .expect_err("PlaceBuyOrder with 10 ISK (< 100 ISK min broker fee) must fail");
-    assert_eq!(buy_broke.code, "InsufficientFunds");
+    assert_eq!(buy_broke.code, "MktNotEnoughCash");
 
     let (bal_after_fail, order_after_fail) = ctx.db.with_snapshot(|s| {
         (

@@ -56,7 +56,7 @@ fn corporate_sell_and_cancel_orders_and_margin_trading_insolvency() {
         )
         .unwrap_err()
         .code,
-        "CorpRoleRequired"
+        "CrpAccessDenied"
     );
 
     // Grant accountant + trader roles and place corporate resting sell order using division 1001 (div 2)
@@ -96,7 +96,7 @@ fn corporate_sell_and_cancel_orders_and_margin_trading_insolvency() {
         call_escrow(&ctx, &mut other_sess, "CancelCharOrder", &[PyRep::Integer(corp_sell_oid)])
             .unwrap_err()
             .code,
-        "CorpRoleRequired"
+        "CrpAccessDenied"
     );
 
     call_escrow(&ctx, &mut sess, "CancelCharOrder", &[PyRep::Integer(corp_sell_oid)]).unwrap();
@@ -197,7 +197,7 @@ fn corporate_sell_and_cancel_orders_and_margin_trading_insolvency() {
         )
         .unwrap_err()
         .code,
-        "ImmediateOrderUnfilled"
+        "MktOrderDidNotMatch"
     );
 }
 
@@ -258,7 +258,7 @@ fn buy_multiple_items_plex_npc_infinite_supply_visibility_and_history_errors() {
         )
         .unwrap_err()
         .code,
-        "StationMismatch"
+        "InvalidState"
     );
 
     let entries = PyRep::List(vec![
@@ -303,19 +303,19 @@ fn buy_multiple_items_plex_npc_infinite_supply_visibility_and_history_errors() {
         )
         .unwrap_err()
         .code,
-        "InsufficientVisibilitySkill"
+        "InvalidState"
     );
 
-    // Price history NoRegion and InvalidMarketOrder errors + kwargs typeID
+    // Price history InvalidState and InvalidArgument errors + kwargs typeID
     sess.region_id = None;
     assert_eq!(
         call_escrow(&ctx, &mut sess, "GetOldPriceHistory", &[]).unwrap_err().code,
-        "NoRegion"
+        "InvalidState"
     );
     sess.region_id = Some(THE_FORGE_REGION_ID);
     assert_eq!(
         call_escrow(&ctx, &mut sess, "GetNewPriceHistory", &[]).unwrap_err().code,
-        "InvalidMarketOrder"
+        "InvalidArgument"
     );
     let mut hist_kw = HashMap::new();
     hist_kw.insert("typeID".to_string(), PyRep::Integer(34));

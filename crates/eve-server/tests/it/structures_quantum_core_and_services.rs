@@ -436,7 +436,7 @@ async fn test_structure_market_clone_bay_and_reprocessing_services() {
         (PyRep::String("duration".into()), PyRep::Integer(14)),
     ])]);
     let no_hub_err = rpc(&ctx, &mut sess, "marketProxy", "PlaceMultiSellOrder", &[sell_entry.clone(), PyRep::Bool(false)]).await.expect_err("no hub");
-    assert_eq!(no_hub_err.code, "MarketHubOffline");
+    assert_eq!(no_hub_err.code, "MarketUnavailableToYou");
 
     // Medium Astrahus cannot host Standup Market Hub
     ctx.db.with_mut_snapshot(|snap| { if let Some(ch) = snap.characters.get_mut(&OWNER) { ch.structure_id = Some(ast_id); } });
@@ -445,7 +445,7 @@ async fn test_structure_market_clone_bay_and_reprocessing_services() {
         PyRep::Integer(ast_id), PyRep::Integer(34), PyRep::Real(10.0), PyRep::Integer(100),
         PyRep::Integer(-1), PyRep::Integer(1), PyRep::Integer(14), PyRep::Bool(false),
     ]).await.expect_err("astrahus market");
-    assert_eq!(ast_hub_err.code, "MarketHubOffline");
+    assert_eq!(ast_hub_err.code, "MarketUnavailableToYou");
     ctx.db.with_mut_snapshot(|snap| { if let Some(ch) = snap.characters.get_mut(&OWNER) { ch.structure_id = Some(fort_id); } });
     sess.structure_id = Some(fort_id);
 
