@@ -2801,5 +2801,454 @@ class TestTelemetryPropagationEndToEnd(unittest.TestCase):
             self.assertFalse(empty_result["journeys"]["launch_login"]["client_guards_off"])
 
 
+class TestTrack3StateCheckedUserErrorRejections(unittest.TestCase):
+    """State-verified UserError oracle + client telemetry tests for #1539 Track 3."""
+
+    @staticmethod
+    def _eval_step_for(
+        *,
+        action,
+        exec_res,
+        ui_snapshot,
+    ):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            qdir = root / "queue"
+            sdir = root / "step_1"
+            qdir.mkdir()
+            sdir.mkdir()
+            shot = root / "shot.png"
+            shot.write_bytes(b"png")
+            tb = root / "client_tracebacks.log"
+            tb.write_text("", encoding="utf-8")
+            srv = root / "server.log"
+            srv.write_text("", encoding="utf-8")
+            mem = playtester.PlaytesterMemory(root, git_head="deadbeef")
+            oracle = playtester.PlaytesterBugOracle(root, qdir, mem, sync_github=False)
+            queued = oracle.evaluate_step(
+                step_num=1,
+                git_head="deadbeef",
+                decision={"action": action, "bug_report": {"should_file": False}},
+                exec_res=exec_res,
+                ui_snapshot=ui_snapshot,
+                screenshot_path=shot,
+                burst_paths=[],
+                traceback_log=tb,
+                server_log=srv,
+                step_dir=sdir,
+            )
+            return queued, list(oracle.last_user_error_exemptions or [])
+
+    def test_retired_markers_and_ratchet_constants(self):
+        retired = (
+            "targettoofar",
+            "targetoutofrange",
+            "targetnotlocked",
+            "warpdistancetooshort",
+            "warptooshort",
+            "shipalreadyinwarp",
+            "shipinwarp",
+            "notenoughcapacitor",
+            "notenoughcargospace",
+            "noammoloaded",
+        )
+        oracle = playtester.PlaytesterBugOracle
+        self.assertEqual(guard_registry.MAX_BENIGN_USER_ERROR_MARKERS, 65)
+        self.assertEqual(len(oracle.BENIGN_USER_ERROR_MARKERS), 65)
+        for marker in retired:
+            self.assertNotIn(marker, oracle.BENIGN_USER_ERROR_MARKERS)
+            self.assertNotIn(marker, oracle.BENIGN_FLIGHT_FLOW_MARKERS)
+        # Unrelated markers stay intact without colliding with NotEnoughCapacitor state verifier.
+        self.assertIn("notenoughcapacitortoonline", oracle.BENIGN_USER_ERROR_MARKERS)
+        self.assertTrue(
+            oracle.is_expected_user_error("UserError('NotEnoughCapacitorToOnline', {})", "")
+        )
+
+    def test_gh1208_warp_too_short_fails_closed_at_293316km_and_exempts_under_150km(self):
+        oracle = playtester.PlaytesterBugOracle
+        warp_action = {
+            "type": "space_command",
+            "target": "warp_to Caldari Navy Assembly Plant",
+            "expected_ui_and_state_change": "UserError reject cleanly if < 150 km",
+        }
+        far_ui_state = {
+            "session": {"charid": 90000001, "solarsystemid": 30000142, "shipid": 2002},
+            "space": {
+                "in_space": True,
+                "nearby_balls": [
+                    {
+                        "item_id": 60003760,
+                        "name": "Caldari Navy Assembly Plant",
+                        "distance_m": 293316000.0,
+                    }
+                ],
+            },
+        }
+        for err_key in ("WarpTooShort", "WarpDistanceTooShort"):
+            far_exc = {
+                "service": "beyonce",
+                "method": "CmdWarpToStuff",
+                "args": "('item', 60003760, 0.0)",
+                "status": "ERR",
+                "error": f"UserError('{err_key}', {{}})",
+            }
+            far_exec = {
+                "action_ok": False,
+                "action_error": f"Client action rejected with {far_exc['error']}",
+                "warp_target_id": 60003760,
+                "flight_recorder": {
+                    "log_exceptions": [],
+                    "quasar_errors": [],
+                    "macho_exceptions": [far_exc],
+                    "macho_calls": [far_exc],
+                },
+            }
+            # Direct oracle: contradicting 293,316 km and missing state both fail closed.
+            self.assertFalse(
+                oracle.is_expected_user_error(far_exc, warp_action["expected_ui_and_state_change"], ui_state=far_ui_state, action=warp_action)
+            )
+            self.assertFalse(
+                oracle.is_expected_user_error(far_exc, warp_action["expected_ui_and_state_change"], ui_state={}, action=warp_action)
+            )
+            # evaluate_step queues protocol_error even though expected_ui_and_state_change mentions "reject".
+            queued, exs = self._eval_step_for(action=warp_action, exec_res=far_exec, ui_snapshot=far_ui_state)
+            self.assertEqual(len(queued), 1)
+            self.assertEqual(exs, [])
+            # evaluate_scenario_checks rejects false WarpTooShort when distance >= 150,000 m.
+            ok_s, fail_k, _ = playtester.evaluate_scenario_checks(
+                {"no_error_reply": True},
+                far_ui_state,
+                far_ui_state,
+                {"action_ok": True, "warp_target_id": 60003760, "flight_recorder": {"macho_exceptions": [far_exc], "macho_calls": [far_exc]}},
+                context={"expected_text": "", "action": warp_action},
+            )
+            self.assertFalse(ok_s)
+            self.assertEqual(fail_k, "no_error_reply")
+            # analyze_flight_recorder_anomalies flags repeated false WarpTooShort/WarpDistanceTooShort calls.
+            anoms = oracle.analyze_flight_recorder_anomalies(
+                [dict(far_exc, seq=i) for i in range(1, 4)],
+                ui_state=far_ui_state,
+                action=warp_action,
+            )
+            self.assertEqual(len(anoms), 1)
+            self.assertEqual(anoms[0]["kind"], "flight_recorder_rpc_anomaly")
+            self.assertEqual(anoms[0]["non_ok_calls"], 3)
+
+        # Confirming < 150,000 m state exempts cleanly AND recovers warp_target_id from exec_res.
+        short_ui_state = {
+            "session": {"charid": 90000001, "solarsystemid": 30000142, "shipid": 2002},
+            "space": {
+                "in_space": True,
+                "nearby_balls": [
+                    {"item_id": 60003760, "name": "Caldari Navy Assembly Plant", "distance_m": 120000.0}
+                ],
+            },
+        }
+        short_exc = {
+            "service": "beyonce",
+            "method": "WarpToObject",
+            "error": "UserError('WarpTooShort', {})",
+        }
+        short_exec = {
+            "action_ok": False,
+            "action_error": "UserError('WarpTooShort', {})",
+            "warp_target_id": 60003760,
+            "flight_recorder": {
+                "log_exceptions": [],
+                "quasar_errors": [],
+                "macho_exceptions": [short_exc],
+                "macho_calls": [dict(short_exc, status="ERR")],
+            },
+        }
+        queued_short, exs_short = self._eval_step_for(
+            action={"type": "warp_to", "target": "Caldari Navy Assembly Plant"},
+            exec_res=short_exec,
+            ui_snapshot=short_ui_state,
+        )
+        self.assertEqual(queued_short, [])
+        self.assertTrue(any(e.get("key") == "WarpTooShort" and e.get("verified") is True for e in exs_short))
+
+    def test_gh1336_overload_target_not_locked_fails_closed_even_when_target_locked(self):
+        oracle = playtester.PlaytesterBugOracle
+        locked_ui = {"locked_targets": [90001234]}
+        unlocked_ui = {"locked_targets": []}
+        overload_exc = {
+            "service": "dogmaIM",
+            "method": "Overload",
+            "args": "(100234567, 27)",
+            "status": "ERR",
+            "error": "UserError('TargetNotLocked', {})",
+        }
+        overload_exec = {
+            "action_ok": False,
+            "action_error": "Client action rejected with UserError('TargetNotLocked', {})",
+            "flight_recorder": {
+                "log_exceptions": [],
+                "quasar_errors": [],
+                "macho_exceptions": [overload_exc],
+                "macho_calls": [overload_exc],
+            },
+        }
+        overload_tb = (
+            "Unhandled exception in <TaskletExt ctxt='ModuleButton.OnStateChange'>\n"
+            "  File \"packages/dogma/client/dogmaLocation.py\", line 140, in Overload\n"
+            "UserError: User error, msg=TargetNotLocked, dict={}\n"
+        )
+        # Never exempt TargetNotLocked from Overload (#1336), even if no targets are locked!
+        for st in (locked_ui, unlocked_ui, {}):
+            self.assertFalse(oracle.is_expected_user_error(overload_exc, "UserError reject", ui_state=st))
+            self.assertTrue(oracle._is_unhandled_tasklet_traceback("Unhandled", overload_tb, ui_state=st))
+            self.assertFalse(oracle.is_ignorable_client_traceback("Unhandled", overload_tb, "reject", ui_state=st))
+
+        queued_ov, _ = self._eval_step_for(
+            action={"type": "click_widget", "target": "ModuleButton_100234567", "expected_ui_and_state_change": "UserError reject"},
+            exec_res=overload_exec,
+            ui_snapshot=unlocked_ui,
+        )
+        self.assertEqual(len(queued_ov), 1)
+        ok_ov, fail_ov, _ = playtester.evaluate_scenario_checks(
+            {"no_error_reply": True},
+            unlocked_ui,
+            unlocked_ui,
+            {"action_ok": True, "flight_recorder": overload_exec["flight_recorder"]},
+            context={"expected_text": "reject"},
+        )
+        self.assertFalse(ok_ov)
+        self.assertEqual(fail_ov, "no_error_reply")
+        anoms_ov = oracle.analyze_flight_recorder_anomalies(
+            [dict(overload_exc, seq=i) for i in range(1, 4)],
+            ui_state=unlocked_ui,
+        )
+        self.assertEqual(len(anoms_ov), 1)
+
+        # Normal Activate(mod, eff, target) exempts ONLY when target_id is genuinely not locked.
+        act_exc = {
+            "service": "dogmaIM",
+            "method": "Activate",
+            "args": "(100234567, 16, 90009999)",
+            "status": "ERR",
+            "error": "UserError('TargetNotLocked', {})",
+        }
+        ok_un, det_un = oracle.classify_expected_user_error(act_exc, "", ui_state={"locked_targets": [90001234]})
+        self.assertTrue(ok_un)
+        self.assertTrue(det_un["verified"])
+        self.assertFalse(
+            oracle.is_expected_user_error(act_exc, "", ui_state={"locked_targets": [90009999]})
+        )
+
+    def test_remaining_five_state_checked_errors_confirming_and_contradicting_states(self):
+        oracle = playtester.PlaytesterBugOracle
+        cases = (
+            (
+                "NotEnoughCargoSpace",
+                {"error": "UserError('NotEnoughCargoSpace', {'volume': 50.0, 'available': 10.0})"},
+                {"inventory_state": {"cargo_capacity_m3": 100.0, "cargo_used_m3": 90.0, "cargo_free_m3": 10.0}},
+                {"inventory_state": {"cargo_capacity_m3": 100.0, "cargo_used_m3": 20.0, "cargo_free_m3": 80.0}},
+                None,
+            ),
+            (
+                "NoAmmoLoaded",
+                {"service": "dogmaIM", "method": "Activate", "args": "(55001, 16, 9001)", "error": "UserError('NoCharges', {})"},
+                {"ship_state": {"modules": [{"item_id": 55001, "takes_charge": True, "has_charge": False, "charge_quantity": 0}]}},
+                {"ship_state": {"modules": [{"item_id": 55001, "takes_charge": True, "has_charge": True, "charge_quantity": 40}]}},
+                None,
+            ),
+            (
+                "TargetTooFar_module",
+                {"service": "dogmaIM", "method": "Activate", "args": "(55001, 16, 9001)", "error": "UserError('TargetOutOfRange', {})"},
+                {
+                    "space": {"in_space": True, "nearby_balls": [{"item_id": 9001, "distance_m": 25000.0}]},
+                    "ship_state": {"modules": [{"item_id": 55001, "optimal_range_m": 8000.0, "falloff_m": 2000.0}]},
+                },
+                {
+                    "space": {"in_space": True, "nearby_balls": [{"item_id": 9001, "distance_m": 10000.0}]},
+                    "ship_state": {"modules": [{"item_id": 55001, "optimal_range_m": 8000.0, "falloff_m": 2000.0}]},
+                },
+                None,
+            ),
+            (
+                "TargetTooFar_lock",
+                {"service": "dogmaIM", "method": "AddTarget", "args": "(9001,)", "error": "UserError('TargetTooFar', {})"},
+                {
+                    "space": {"in_space": True, "nearby_balls": [{"item_id": 9001, "distance_m": 55000.0}]},
+                    "ship_state": {"max_target_range_m": 40000.0},
+                },
+                {
+                    "space": {"in_space": True, "nearby_balls": [{"item_id": 9001, "distance_m": 30000.0}]},
+                    "ship_state": {"max_target_range_m": 40000.0},
+                },
+                None,
+            ),
+            (
+                "NotEnoughCapacitor",
+                {"service": "dogmaIM", "method": "Activate", "args": "(55001, 16, 9001)", "error": "UserError('NotEnoughEnergy', {})"},
+                {
+                    "ship_state": {
+                        "capacitor_gj": 15.0,
+                        "max_capacitor_gj": 300.0,
+                        "modules": [{"item_id": 55001, "capacitor_need_gj": 35.0}],
+                    }
+                },
+                {
+                    "ship_state": {
+                        "capacitor_gj": 200.0,
+                        "max_capacitor_gj": 300.0,
+                        "modules": [{"item_id": 55001, "capacitor_need_gj": 35.0}],
+                    }
+                },
+                None,
+            ),
+            (
+                "ShipInWarp",
+                {"error": "UserError('ShipAlreadyInWarp', {})"},
+                {"space": {"in_space": True, "ego": {"mode": 3, "fx_activations": ["effects.Warping"]}}},
+                {"space": {"in_space": True, "ego": {"mode": 0, "fx_activations": []}}},
+                None,
+            ),
+        )
+        for label, err_obj, ok_state, bad_state, act in cases:
+            with self.subTest(case=label):
+                ok_hit, ok_det = oracle.classify_expected_user_error(
+                    err_obj, "UserError reject", ui_state=ok_state, action=act
+                )
+                self.assertTrue(ok_hit, label)
+                self.assertIsNotNone(ok_det)
+                self.assertTrue(ok_det["verified"], label)
+                self.assertFalse(
+                    oracle.is_expected_user_error(err_obj, "UserError reject", ui_state=bad_state, action=act),
+                    f"{label} contradicting state should fail closed",
+                )
+                self.assertFalse(
+                    oracle.is_expected_user_error(err_obj, "UserError reject", ui_state=None, action=act),
+                    f"{label} missing state should fail closed",
+                )
+
+    def test_select_live_skill_state_preserves_telemetry_when_merging(self):
+        full_snap = {
+            "space": {"in_space": True, "nearby_balls": [{"item_id": 60003760, "distance_m": 293316000.0}]},
+            "ship_state": {"capacitor_gj": 120.0, "max_target_range_m": 45000.0, "modules": []},
+            "inventory_state": {"cargo_capacity_m3": 150.0, "cargo_used_m3": 50.0, "cargo_free_m3": 100.0},
+            "locked_targets": [9001],
+            "skills_state": {"trained_skill_levels": {"3300": 3}},
+        }
+        skills_only = {"skills_state": {"trained_skill_levels": {"3300": 4}}}
+        merged = playtester._select_live_skill_state(skills_only, full_snap)
+        self.assertEqual(merged["skills_state"]["trained_skill_levels"]["3300"], 4)
+        self.assertEqual(merged["locked_targets"], [9001])
+        self.assertEqual(merged["inventory_state"]["cargo_free_m3"], 100.0)
+        self.assertEqual(merged["ship_state"]["capacitor_gj"], 120.0)
+        self.assertEqual(merged["space"]["nearby_balls"][0]["item_id"], 60003760)
+
+    def test_hook_collects_ship_dogma_cargo_and_retains_warp_target_id_on_error(self):
+        hook = _load_py2_harness_module("evomu_playtester_hook.py", stub_helpers=True)
+
+        class _FakeGodmaItem:
+            def __init__(self, itemID, typeID, locationID, flagID, attrs, charge=None):
+                self.itemID = itemID
+                self.typeID = typeID
+                self.locationID = locationID
+                self.flagID = flagID
+                self.charge = charge
+                for k, v in attrs.items():
+                    setattr(self, k, v)
+
+        ship_id = 2002
+        mod_gun = _FakeGodmaItem(
+            55001,
+            561,
+            ship_id,
+            27,
+            {"capacitorNeed": 12.5, "maxRange": 6000.0, "falloff": 2000.0, "capacity": 10.0},
+            charge=None,
+        )
+        mod_ab = _FakeGodmaItem(
+            55002,
+            434,
+            ship_id,
+            19,
+            {"capacitorNeed": 40.0, "capacity": 0.0},
+            charge=None,
+        )
+        ship_item = _FakeGodmaItem(
+            ship_id,
+            603,
+            30000142,
+            0,
+            {"charge": 95.0, "capacitorCapacity": 300.0, "maxTargetRange": 42000.0},
+        )
+        fake_state_mgr = types.SimpleNamespace(
+            invItems={ship_id: ship_item, 55001: mod_gun, 55002: mod_ab}
+        )
+        fake_godma = types.SimpleNamespace(stateManager=fake_state_mgr)
+        fake_inv_cont = types.SimpleNamespace(
+            List=lambda flag=None: [],
+            listed=False,
+            GetCapacity=lambda flag=5: {"capacity": 250.0, "used": 240.0},
+        )
+        fake_ic = types.SimpleNamespace(
+            inventories={(ship_id, 5): fake_inv_cont},
+            GetInventoryFromId=lambda _id: fake_inv_cont,
+        )
+        fake_beyonce = types.SimpleNamespace(
+            CmdWarpToStuff=mock.Mock(side_effect=RuntimeError("UserError('WarpTooShort', {})"))
+        )
+        fake_sm = mock.Mock()
+        fake_sm.services = {"godma": fake_godma, "invCache": fake_ic}
+        fake_sm.IsServiceRunning.return_value = False
+        fake_sm.GetService.side_effect = lambda name: {"godma": fake_godma, "invCache": fake_ic}.get(name)
+
+        sess_dict = {"charid": 90000001, "solarsystemid": 30000142, "shipid": ship_id}
+        ship_state = hook._collect_ship_dogma_state(fake_sm, sess_dict, True)
+        self.assertEqual(ship_state["ship_id"], ship_id)
+        self.assertEqual(ship_state["capacitor_gj"], 95.0)
+        self.assertEqual(ship_state["max_capacitor_gj"], 300.0)
+        self.assertEqual(ship_state["max_target_range_m"], 42000.0)
+        self.assertEqual(len(ship_state["modules"]), 2)
+        gun = [m for m in ship_state["modules"] if m["item_id"] == 55001][0]
+        self.assertTrue(gun["takes_charge"])
+        self.assertFalse(gun["has_charge"])
+        self.assertEqual(gun["max_range_m"], 12000.0)
+        ab = [m for m in ship_state["modules"] if m["item_id"] == 55002][0]
+        self.assertFalse(ab["takes_charge"])
+        self.assertEqual(ab["capacitor_need_gj"], 40.0)
+
+        fake_sess = _make_fake_session(
+            charid=90000001, solarsystemid=30000142, shipid=ship_id, stationid=None, structureid=None
+        )
+        with (
+            mock.patch.object(hook.__builtin__, "session", fake_sess, create=True),
+            mock.patch.object(hook, "_get_uicore", return_value=None),
+        ):
+            snap = hook._get_state_snapshot(fake_sm)
+        self.assertEqual(snap["inventory_state"]["cargo_capacity_m3"], 250.0)
+        self.assertEqual(snap["inventory_state"]["cargo_used_m3"], 240.0)
+        self.assertEqual(snap["inventory_state"]["cargo_free_m3"], 10.0)
+        self.assertEqual(snap["ship_state"]["capacitor_gj"], 95.0)
+
+        with (
+            _isolated_evomu_site_env(
+                env_overrides={guard_registry.DISABLE_SERVER_GUARDS_ENV: "0"}
+            ),
+            mock.patch.object(hook.__builtin__, "session", fake_sess, create=True),
+            mock.patch.object(hook, "_get_uicore", return_value=None),
+            mock.patch.object(hook, "_get_state_snapshot", return_value=snap),
+            mock.patch.object(hook, "_compute_state_diff", return_value={}),
+            mock.patch.object(hook, "_install_flight_recorder_hooks"),
+            mock.patch.object(hook, "_install_warp_telemetry"),
+            mock.patch.object(hook, "_ensure_windowed_mode"),
+            mock.patch.object(hook, "_settle_secondary_view_transition"),
+            mock.patch.object(hook, "_wait_active_warp_before_command"),
+            mock.patch.object(hook.H, "_sleep_sim_ms", create=True),
+            mock.patch.object(hook.H, "_sleep_ms", create=True),
+            mock.patch.object(hook.H, "_get_beyonce", return_value=fake_beyonce, create=True),
+        ):
+            res_warp = hook._execute_action(
+                fake_sm,
+                {"type": "space_command", "target": "warp_to", "item_id": 60003760, "distance": 0.0},
+            )
+        self.assertFalse(res_warp["ok"])
+        self.assertEqual(res_warp["warp_target_id"], 60003760)
+
+
 if __name__ == "__main__":
     unittest.main()
