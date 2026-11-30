@@ -2842,19 +2842,61 @@ class TestSpeedupOptimizations(unittest.TestCase):
         for msg, state in ((unfit_msg, in_space_no_depot), (fit_msg, in_space_no_depot), (sess_msg, session_timer_state)):
             self.assertFalse(playtester.PlaytesterBugOracle.is_expected_user_error(msg, ui_state=None))
             self.assertTrue(playtester.PlaytesterBugOracle.is_expected_user_error(msg, ui_state=state))
+        too_close_msg = "UserError('CustomInfo', {'info': 'TooCloseToStructureOrStation: Anchoring position violates minimum clearance'})"
+        self.assertFalse(playtester.PlaytesterBugOracle.is_expected_user_error(too_close_msg, ui_state=None))
         self.assertTrue(
             playtester.PlaytesterBugOracle.is_expected_user_error(
-                "UserError('CustomInfo', {'info': 'TooCloseToStructureOrStation: Anchoring position violates minimum clearance'})"
+                too_close_msg,
+                ui_state={
+                    "session": {"charid": 90000001, "solarsystemid": 30000144, "shipid": 2002},
+                    "space": {"in_space": True, "deployment_min_distances": {"station_center_m": 250000.0}},
+                },
+                action={"type": "anchor_structure", "type_id": 35832},
             )
         )
+        not_op_msg = "UserError('CustomInfo', {'info': \"StructureNotOperational: Structure 1001897205354 is in state 'ShieldVulnerable' (cored=false) and cannot be controlled\"})"
+        self.assertFalse(playtester.PlaytesterBugOracle.is_expected_user_error(not_op_msg, ui_state=None))
         self.assertTrue(
             playtester.PlaytesterBugOracle.is_expected_user_error(
-                "UserError('CustomInfo', {'info': \"StructureNotOperational: Structure 1001897205354 is in state 'ShieldVulnerable' (cored=false) and cannot be controlled\"})"
+                not_op_msg,
+                ui_state={
+                    "session": {"charid": 90000001, "solarsystemid": 30000144, "shipid": 2002},
+                    "structures_state": {
+                        "structures_by_id": {
+                            "1001897205354": {
+                                "structure_id": 1001897205354,
+                                "state": "ShieldVulnerable",
+                                "quantum_core_installed": False,
+                            }
+                        }
+                    },
+                },
+                action={"type": "take_control", "structure_id": 1001897205354},
             )
         )
+        keepstar_msg = "UserError('CustomInfo', {'info': 'KeepstarPerSystemLimit: Only one Keepstar-sized Citadel may be anchored in solar system 30004759'})"
+        self.assertFalse(playtester.PlaytesterBugOracle.is_expected_user_error(keepstar_msg, ui_state=None))
         self.assertTrue(
             playtester.PlaytesterBugOracle.is_expected_user_error(
-                "UserError('CustomInfo', {'info': 'KeepstarPerSystemLimit: Only one Keepstar-sized Citadel may be anchored in solar system 30004759'})"
+                keepstar_msg,
+                ui_state={
+                    "session": {"charid": 90000001, "solarsystemid": 30004759, "shipid": 2002},
+                    "space": {"in_space": True, "solar_system_id": 30004759},
+                    "structures_state": {
+                        "solar_system_id": 30004759,
+                        "xlarge_citadel_ids_in_system": [1001897209999],
+                        "structures_by_id": {
+                            "1001897209999": {
+                                "structure_id": 1001897209999,
+                                "type_id": 35834,
+                                "group_id": 1657,
+                                "solar_system_id": 30004759,
+                                "state": "ShieldVulnerable",
+                            }
+                        },
+                    },
+                },
+                action={"type": "anchor_structure", "type_id": 35834},
             )
         )
 
@@ -2913,22 +2955,47 @@ class TestSpeedupOptimizations(unittest.TestCase):
                 )
                 return [json.loads(p.read_text(encoding="utf-8")) for p in queued]
 
-        benign_cases = (
+        verified_cases = (
             (
                 "N=888444:10057",
                 "MultiAdd",
                 "UserError('CustomInfo', {'info': 'QuantumCoreRequired: Ship fitting service is disabled at structure 1001897528498 until its Quantum Core is online'})",
                 "Miner I fits into high power slot",
                 "",
-                {},
+                {
+                    "session": {"charid": 90000001, "structureid": 1001897528498},
+                    "structures_state": {
+                        "current_structure_id": 1001897528498,
+                        "structures_by_id": {
+                            "1001897528498": {
+                                "structure_id": 1001897528498,
+                                "state": "NoCore",
+                                "state_id": 101,
+                                "quantum_core_installed": False,
+                            }
+                        },
+                    },
+                },
             ),
             (
                 "stationSvc",
                 "Dock",
                 "UserError('CustomInfo', {'info': \"StructureNotDockable: Structure 1001897542825 is in state 'Anchoring' and cannot be docked at\"})",
                 "Ship docks at Upwell structure",
-                "",
-                {},
+                "(1001897542825,)",
+                {
+                    "session": {"charid": 90000001, "solarsystemid": 30000144, "shipid": 2002},
+                    "space": {"in_space": True},
+                    "structures_state": {
+                        "structures_by_id": {
+                            "1001897542825": {
+                                "structure_id": 1001897542825,
+                                "state": "Anchoring",
+                                "state_id": 2,
+                            }
+                        }
+                    },
+                },
             ),
             (
                 "beyonce",
@@ -2943,35 +3010,84 @@ class TestSpeedupOptimizations(unittest.TestCase):
                 "Dock",
                 "UserError('StructureNotDockable', {})",
                 "Ship docks at structure",
-                "",
-                {},
+                "(1001897542826,)",
+                {
+                    "session": {"charid": 90000001, "solarsystemid": 30000144, "shipid": 2002},
+                    "space": {"in_space": True},
+                    "structures_state": {
+                        "structures_by_id": {
+                            "1001897542826": {
+                                "structure_id": 1001897542826,
+                                "state": "AnchorVulnerable",
+                                "state_id": 115,
+                            }
+                        }
+                    },
+                },
             ),
             (
                 "repairSvc",
                 "RepairItemsInStructure",
                 "UserError('QuantumCoreRequired', {})",
                 "Items repaired in structure",
-                "",
-                {},
+                "([777001],)",
+                {
+                    "session": {"charid": 90000001, "structureid": 1001897528498},
+                    "structures_state": {
+                        "current_structure_id": 1001897528498,
+                        "structures_by_id": {
+                            "1001897528498": {
+                                "structure_id": 1001897528498,
+                                "state": "NoCore",
+                                "state_id": 101,
+                                "quantum_core_installed": False,
+                            }
+                        },
+                    },
+                },
             ),
             (
                 "structureSettings",
                 "CharacterCheckService",
                 "UserError('CustomInfo', {'info': 'StructureServiceAccessDenied: Character is denied structure service access'})",
                 "Access structure service",
-                "",
-                {},
+                "(90000001, 1001897542900, 'fitting')",
+                {
+                    "session": {"charid": 90000001, "structureid": 1001897542900},
+                    "structures_state": {
+                        "current_structure_id": 1001897542900,
+                        "structures_by_id": {
+                            "1001897542900": {
+                                "structure_id": 1001897542900,
+                                "state": "ShieldVulnerable",
+                                "acl_denied": True,
+                            }
+                        },
+                    },
+                },
             ),
             (
                 "structureSettings",
                 "CharacterCheckService",
                 "UserError('StructureServiceAccessDenied', {})",
                 "Access structure service",
-                "",
-                {},
+                "(90000001, 1001897542900, 'fitting')",
+                {
+                    "session": {"charid": 90000001, "structureid": 1001897542900},
+                    "structures_state": {
+                        "current_structure_id": 1001897542900,
+                        "structures_by_id": {
+                            "1001897542900": {
+                                "structure_id": 1001897542900,
+                                "state": "ShieldVulnerable",
+                                "denied_services": ["fitting"],
+                            }
+                        },
+                    },
+                },
             ),
         )
-        for svc, meth, err_str, expected_ui, args_str, snap in benign_cases:
+        for svc, meth, err_str, expected_ui, args_str, snap in verified_cases:
             with self.subTest(err=err_str):
                 self.assertTrue(oracle_cls.is_expected_user_error({"error": err_str, "service": svc, "method": meth, "args": args_str}, expected_ui, ui_state=snap))
                 self.assertTrue(
@@ -2980,6 +3096,12 @@ class TestSpeedupOptimizations(unittest.TestCase):
                 self.assertEqual(
                     _eval_macho(svc, meth, err_str, expected_ui, f"Client action rejected with {err_str}", args_tuple=args_str, ui_snapshot=snap),
                     [],
+                )
+                # Retired structure errors fail closed without confirming state.
+                self.assertFalse(oracle_cls.is_expected_user_error({"error": err_str, "service": svc, "method": meth, "args": args_str}, expected_ui, ui_state={}))
+                self.assertEqual(
+                    len(_eval_macho(svc, meth, err_str, expected_ui, f"Client action rejected with {err_str}", args_tuple=args_str, ui_snapshot={})),
+                    1,
                 )
         # WarpTooShort without confirming < 150km state must NOT be exempted.
         self.assertFalse(oracle_cls.is_expected_user_error("UserError('WarpTooShort', {})", "Ship warps"))

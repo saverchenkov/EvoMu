@@ -2853,8 +2853,8 @@ class TestTrack3StateCheckedUserErrorRejections(unittest.TestCase):
             "noammoloaded",
         )
         oracle = playtester.PlaytesterBugOracle
-        self.assertEqual(guard_registry.MAX_BENIGN_USER_ERROR_MARKERS, 23)
-        self.assertEqual(len(oracle.BENIGN_USER_ERROR_MARKERS), 23)
+        self.assertEqual(guard_registry.MAX_BENIGN_USER_ERROR_MARKERS, 10)
+        self.assertEqual(len(oracle.BENIGN_USER_ERROR_MARKERS), 10)
         retired_t3b = (
             "notenoughcpu",
             "notenoughpower",
@@ -2901,12 +2901,37 @@ class TestTrack3StateCheckedUserErrorRejections(unittest.TestCase):
             "queuecannotplaceskillbeforerequirements",
             "skillalreadyknown",
         )
-        for marker in retired + retired_t3b + retired_t3c:
+        retired_t3d = (
+            "cantdeployblocked",
+            "corporationtooyoungtoanchor",
+            "tooclosetostructureorstation",
+            "deploymenttooclosetogate",
+            "deploymenttooclosetostation",
+            "deploymenttooclosetostructure",
+            "deploymenttooclosetosametype",
+            "deploymenttooclosetocelestial",
+            "structurenotoperational",
+            "structurenotdockable",
+            "structureserviceaccessdenied",
+            "quantumcorerequired",
+            "keepstarpersystemlimit",
+        )
+        v24_wire_aliases_t3d = {
+            "notdockable": "StructureNotDockable",
+            "cannotusefittinginstructurewithoutdeed": "QuantumCoreRequired",
+            "cannotrepairinstructurewithoutdeed": "QuantumCoreRequired",
+            "structuredockingdenied": "StructureServiceAccessDenied",
+            "structureserviceunavailable": "StructureServiceUnavailable",
+        }
+        for marker in retired + retired_t3b + retired_t3c + retired_t3d:
             self.assertNotIn(marker, oracle.BENIGN_USER_ERROR_MARKERS)
             self.assertNotIn(marker, oracle.BENIGN_FLIGHT_FLOW_MARKERS)
-        for marker in retired_t3c:
+        for marker in retired_t3c + retired_t3d:
             self.assertIn(marker, oracle._STATE_CHECKED_USER_ERROR_ALIASES)
             self.assertIn(oracle._STATE_CHECKED_USER_ERROR_ALIASES[marker], oracle._TRANSIENT_STATE_CHECKED_KEYS)
+        for wire_k, canon_k in v24_wire_aliases_t3d.items():
+            self.assertEqual(oracle._STATE_CHECKED_USER_ERROR_ALIASES.get(wire_k), canon_k)
+            self.assertIn(canon_k, oracle._TRANSIENT_STATE_CHECKED_KEYS)
         self.assertNotIn("cantdockwhile", oracle.BENIGN_FLIGHT_FLOW_MARKERS)
         # Retired markers fail closed when ui_state is absent or empty.
         self.assertFalse(
@@ -2914,6 +2939,13 @@ class TestTrack3StateCheckedUserErrorRejections(unittest.TestCase):
         )
         self.assertFalse(
             oracle.is_expected_user_error("UserError('NotEnoughCapacitorToOnline', {})", "", ui_state={})
+        )
+        self.assertFalse(
+            oracle.is_expected_user_error(
+                "UserError('CustomInfo', {'info': \"StructureNotOperational: Structure 1001 is in state 'NoCore' and cannot be controlled\"})",
+                "",
+                ui_state=None,
+            )
         )
 
     def test_gh1208_warp_too_short_fails_closed_at_293316km_and_exempts_under_150km(self):
@@ -8442,6 +8474,420 @@ class TestTrack3cStateCheckedUserErrorVerifiers(unittest.TestCase):
                 },
                 action={"type": "queue_skill", "skill_type_id": 3301, "queue_position": 1},
             )
+        )
+
+
+class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
+    def setUp(self) -> None:
+        self.oracle = playtester.PlaytesterBugOracle
+
+    def _assert_verified(self, err_obj, ui_state, *, action=None, expected_key=None) -> dict:
+        ok, det = self.oracle.classify_expected_user_error(err_obj, "", ui_state=ui_state, action=action)
+        self.assertTrue(ok, f"Expected exemption for {err_obj} with ui_state={ui_state}")
+        self.assertIsInstance(det, dict)
+        self.assertEqual(det.get("mechanism"), "precondition_verified")
+        self.assertTrue(det.get("verified"))
+        if expected_key is not None:
+            self.assertEqual(det.get("key"), expected_key)
+        return det
+
+    def test_cant_deploy_blocked_trade_hub_highsec_and_conflict(self):
+        err = {"service": "structureDeployment", "method": "Anchor", "args": "(70001,)", "error": "UserError('CantDeployBlocked', {'typeID': 35832})"}
+        # Positive 1: Jita trade hub with deploy item
+        self._assert_verified(
+            err,
+            ui_state={
+                "session": {"charid": 42, "solarsystemid": 30000142, "shipid": 2002},
+                "space": {"in_space": True, "solar_system_id": 30000142, "security_status": 0.9},
+                "inventory_state": {"item_metadata_by_id": {"70001": {"type_id": 35832, "group_id": 1657, "category_id": 65, "disallow_in_highsec": False}}},
+            },
+            expected_key="CantDeployBlocked",
+        )
+        # Positive 2: Highsec disallowed FLEX structure in Perimeter (0.9)
+        self._assert_verified(
+            err,
+            ui_state={
+                "session": {"charid": 42, "solarsystemid": 30000144, "shipid": 2002},
+                "space": {"in_space": True, "solar_system_id": 30000144, "security_status": 0.9},
+                "inventory_state": {"item_metadata_by_id": {"70001": {"type_id": 35841, "group_id": 2017, "category_id": 65, "disallow_in_highsec": True}}},
+            },
+            expected_key="CantDeployBlocked",
+        )
+        # Negative 1: Regular Astrahus in Maurasi (0.65) fails closed
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                err,
+                "",
+                ui_state={
+                    "session": {"charid": 42, "solarsystemid": 30000140, "shipid": 2002},
+                    "space": {"in_space": True, "solar_system_id": 30000140, "security_status": 0.65},
+                    "inventory_state": {"item_metadata_by_id": {"70001": {"type_id": 35832, "group_id": 1657, "category_id": 65, "disallow_in_highsec": False}}},
+                },
+            )
+        )
+        # Negative 2: FLEX in lowsec/nullsec (-0.2) fails closed
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                err,
+                "",
+                ui_state={
+                    "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                    "space": {"in_space": True, "solar_system_id": 30004759, "security_status": -0.2},
+                    "inventory_state": {"item_metadata_by_id": {"70001": {"type_id": 35841, "group_id": 2017, "category_id": 65, "disallow_in_highsec": True}}},
+                },
+            )
+        )
+        # Negative 3: Docked or missing state fails closed
+        self.assertFalse(self.oracle.is_expected_user_error(err, "", ui_state={}))
+
+    def test_corporation_too_young_to_anchor(self):
+        err = {"service": "structureDeployment", "method": "Anchor", "args": "(70001,)", "error": "UserError('CorporationTooYoungToAnchor', {'days': 7})"}
+        # Positive: player corp 2 days old
+        self._assert_verified(
+            err,
+            ui_state={
+                "ts": 2000000.0,
+                "session": {"charid": 42, "corpid": 98000123, "solarsystemid": 30000144, "shipid": 2002},
+                "space": {"in_space": True},
+                "corp_state": {"corp_id": 98000123, "is_player_corp": True, "created_unix": 2000000 - 172800},
+            },
+            expected_key="CorporationTooYoungToAnchor",
+        )
+        # Negative 1: player corp >= 7 days (604800s) fails closed
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                err,
+                "",
+                ui_state={
+                    "ts": 2000000.0,
+                    "session": {"charid": 42, "corpid": 98000123, "solarsystemid": 30000144, "shipid": 2002},
+                    "space": {"in_space": True},
+                    "corp_state": {"corp_id": 98000123, "is_player_corp": True, "corp_age_s": 604800.0},
+                },
+            )
+        )
+        # Negative 2: NPC corp fails closed
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                err,
+                "",
+                ui_state={
+                    "session": {"charid": 42, "corpid": 1000125, "solarsystemid": 30000144, "shipid": 2002},
+                    "space": {"in_space": True},
+                    "corp_state": {"corp_id": 1000125, "is_player_corp": False, "corp_age_s": 10.0},
+                },
+            )
+        )
+
+    def test_keepstar_per_system_limit(self):
+        err = "UserError('KeepstarPerSystemLimit', {})"
+        # Positive: deploying Keepstar (35834) when non-destroyed Keepstar exists in same system
+        self._assert_verified(
+            err,
+            ui_state={
+                "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                "space": {"in_space": True, "solar_system_id": 30004759},
+                "structures_state": {
+                    "solar_system_id": 30004759,
+                    "xlarge_citadel_ids_in_system": [1001000000001],
+                    "structures_by_id": {
+                        "1001000000001": {"structure_id": 1001000000001, "type_id": 35834, "group_id": 1657, "solar_system_id": 30004759, "state": "ShieldVulnerable"}
+                    },
+                },
+            },
+            action={"type": "anchor_structure", "type_id": 35834},
+            expected_key="KeepstarPerSystemLimit",
+        )
+        # Negative 1: deploying Astrahus (35832) fails closed even if Keepstar exists
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                err,
+                "",
+                ui_state={
+                    "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                    "space": {"in_space": True, "solar_system_id": 30004759},
+                    "inventory_state": {"item_metadata_by_id": {"70002": {"type_id": 35832, "group_id": 1656, "category_id": 65}}},
+                    "structures_state": {
+                        "solar_system_id": 30004759,
+                        "xlarge_citadel_ids_in_system": [1001000000001],
+                    },
+                },
+                action={"type": "anchor_structure", "item_id": 70002, "type_id": 35832},
+            )
+        )
+        # Negative 2: Existing Keepstar is Destroyed -> fails closed
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                err,
+                "",
+                ui_state={
+                    "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                    "space": {"in_space": True, "solar_system_id": 30004759},
+                    "structures_state": {
+                        "solar_system_id": 30004759,
+                        "structures_by_id": {
+                            "1001000000001": {"structure_id": 1001000000001, "type_id": 35834, "group_id": 1657, "solar_system_id": 30004759, "state": "Destroyed", "state_id": 116}
+                        },
+                    },
+                },
+                action={"type": "anchor_structure", "type_id": 35834},
+            )
+        )
+
+    def test_too_close_to_structure_or_station_all_variants(self):
+        # 1. Ansiblex (35841) near gate (< 100,000 km) via anchor_min_distances
+        self._assert_verified(
+            {"service": "structureDeployment", "method": "Anchor", "args": "(70010,)", "error": "UserError('TooCloseToStructureOrStation', {})"},
+            ui_state={
+                "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                "space": {
+                    "in_space": True,
+                    "deployment_entity": {"is_deploying": True, "type_id": 35841, "anchor_min_distances": {"gate_surface_m": 25000000.0}},
+                },
+            },
+            expected_key="TooCloseToStructureOrStation",
+        )
+        # 2. FLEX-to-FLEX (35840 near 35841): 700 km >= 500 km fails closed; 300 km < 500 km exempts
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDeployment", "method": "Anchor", "error": "UserError('TooCloseToStructureOrStation', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                    "space": {
+                        "in_space": True,
+                        "deployment_entity": {"is_deploying": True, "type_id": 35840, "anchor_min_distances": {"structure_center_m": 700000.0, "flex_structure_center_m": 700000.0}},
+                    },
+                },
+            )
+        )
+        self._assert_verified(
+            {"service": "structureDeployment", "method": "Anchor", "error": "UserError('TooCloseToStructureOrStation', {})"},
+            ui_state={
+                "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                "space": {
+                    "in_space": True,
+                    "deployment_entity": {"is_deploying": True, "type_id": 35840, "anchor_min_distances": {"structure_center_m": 300000.0, "flex_structure_center_m": 300000.0}},
+                },
+            },
+            expected_key="TooCloseToStructureOrStation",
+        )
+        # 3. Filament (group 4087 / ActivateRandomJumpFilament): exact ship center < 1000 km
+        self._assert_verified(
+            {"service": "invbroker", "method": "ActivateRandomJumpFilament", "args": "(70020,)", "error": "UserError('TooCloseToStructureOrStation', {})"},
+            ui_state={
+                "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                "space": {"in_space": True, "deployment_min_distances": {"gate_center_m": 990000.0}},
+                "inventory_state": {"item_metadata_by_id": {"70020": {"type_id": 54442, "group_id": 4087, "category_id": 91}}},
+            },
+            expected_key="TooCloseToStructureOrStation",
+        )
+        # 4. Ship-only fallback without anchor_min_distances fails closed in ambiguous [850..1000] km offset band
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDeployment", "method": "Anchor", "error": "UserError('TooCloseToStructureOrStation', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                    "space": {"in_space": True, "deployment_min_distances": {"station_center_m": 920000.0}},
+                },
+                action={"type": "anchor_structure", "type_id": 35832},
+            )
+        )
+
+    def test_deployment_too_close_all_five_deployable_verifiers(self):
+        # Scan Inhibitor (group 1275) 75 km gate/station/structure & 100 km same-type
+        scan_meta = {"70030": {"type_id": 33477, "group_id": 1275, "category_id": 22}}
+        depot_meta = {"70031": {"type_id": 33474, "group_id": 1246, "category_id": 22}}
+        siphon_meta = {"70032": {"type_id": 33475, "group_id": 1247, "category_id": 22}}
+        mmju_meta = {"70033": {"type_id": 43691, "group_id": 1274, "category_id": 22}}
+
+        base_sess = {"charid": 42, "solarsystemid": 30000144, "shipid": 2002}
+        # Gate: 65 km exempts for Scan Inhib (75 km) but fails closed for Depot (50 km)
+        self._assert_verified(
+            {"service": "stationSvc", "method": "DeployItem", "args": "(70030,)", "error": "UserError('DeploymentTooCloseToGate', {})"},
+            ui_state={"session": base_sess, "space": {"in_space": True, "deployment_min_distances": {"gate_center_m": 65000.0}}, "inventory_state": {"item_metadata_by_id": scan_meta}},
+            expected_key="DeploymentTooCloseToGate",
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "stationSvc", "method": "DeployItem", "args": "(70031,)", "error": "UserError('DeploymentTooCloseToGate', {})"},
+                "",
+                ui_state={"session": base_sess, "space": {"in_space": True, "deployment_min_distances": {"gate_center_m": 65000.0}}, "inventory_state": {"item_metadata_by_id": depot_meta}},
+            )
+        )
+        # Station: nearby_balls surface-only without radius fails closed (could be huge station center >= 50km); explicit radius passes
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "stationSvc", "method": "DeployItem", "args": "(70031,)", "error": "UserError('DeploymentTooCloseToStation', {})"},
+                "",
+                ui_state={"session": base_sess, "space": {"in_space": True, "nearby_balls": [{"item_id": 60003760, "category_id": 3, "distance_m": 1000.0}]}, "inventory_state": {"item_metadata_by_id": depot_meta}},
+            )
+        )
+        self._assert_verified(
+            {"service": "stationSvc", "method": "DeployItem", "args": "(70031,)", "error": "UserError('DeploymentTooCloseToStation', {})"},
+            ui_state={"session": base_sess, "space": {"in_space": True, "nearby_balls": [{"item_id": 60003760, "category_id": 3, "distance_m": 1000.0, "radius_m": 12000.0}]}, "inventory_state": {"item_metadata_by_id": depot_meta}},
+            expected_key="DeploymentTooCloseToStation",
+        )
+        # Structure: Siphon (1247) allows 5 km to refinery (35835) -> 20 km near refinery FAILS CLOSED; 3 km EXEMPTS
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "stationSvc", "method": "DeployItem", "args": "(70032,)", "error": "UserError('DeploymentTooCloseToStructure', {})"},
+                "",
+                ui_state={"session": base_sess, "space": {"in_space": True, "deployment_min_distances": {"structure_center_m": 20000.0, "refinery_center_m": 20000.0}}, "inventory_state": {"item_metadata_by_id": siphon_meta}},
+            )
+        )
+        self._assert_verified(
+            {"service": "stationSvc", "method": "DeployItem", "args": "(70032,)", "error": "UserError('DeploymentTooCloseToStructure', {})"},
+            ui_state={"session": base_sess, "space": {"in_space": True, "deployment_min_distances": {"structure_center_m": 3000.0, "refinery_center_m": 3000.0}}, "inventory_state": {"item_metadata_by_id": siphon_meta}},
+            expected_key="DeploymentTooCloseToStructure",
+        )
+        # SameType: MMJU (1274/1276) 6 km threshold (4.5 km + 250 m = 4.75 km < 6 km -> exempts; missing group fails closed)
+        self._assert_verified(
+            {"service": "stationSvc", "method": "DeployItem", "args": "(70033,)", "error": "UserError('DeploymentTooCloseToSameType', {})"},
+            ui_state={"session": base_sess, "space": {"in_space": True, "deployment_min_distances": {"group_min_center_m": {"1276": 4500.0}}}, "inventory_state": {"item_metadata_by_id": mmju_meta}},
+            expected_key="DeploymentTooCloseToSameType",
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "stationSvc", "method": "DeployItem", "args": "(70031,)", "error": "UserError('DeploymentTooCloseToSameType', {})"},
+                "",
+                ui_state={"session": base_sess, "space": {"in_space": True, "deployment_min_distances": {"group_min_center_m": {"1250": 1000.0}}}, "inventory_state": {"item_metadata_by_id": depot_meta}},
+            )
+        )
+        # Celestial: Mobile Depot (1246) < 5 km center; MTU (1250) fails closed
+        self._assert_verified(
+            {"service": "stationSvc", "method": "DeployItem", "args": "(70031,)", "error": "UserError('DeploymentTooCloseToCelestial', {})"},
+            ui_state={"session": base_sess, "space": {"in_space": True, "deployment_min_distances": {"celestial_center_m": 3200.0}}, "inventory_state": {"item_metadata_by_id": depot_meta}},
+            expected_key="DeploymentTooCloseToCelestial",
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "stationSvc", "method": "DeployItem", "args": "(70033,)", "error": "UserError('DeploymentTooCloseToCelestial', {})"},
+                "",
+                ui_state={"session": base_sess, "space": {"in_space": True, "deployment_min_distances": {"celestial_center_m": 3200.0}}, "inventory_state": {"item_metadata_by_id": mmju_meta}},
+            )
+        )
+
+    def test_structure_operational_dockable_core_and_service_access_with_v24_and_poisoned_dvals(self):
+        # 1. Poisoned server dvals MUST be ignored (client RPC targets healthy cored operational structure 1001)
+        healthy_state = {
+            "session": {"charid": 42, "structureid": 1001000001001},
+            "structures_state": {
+                "current_structure_id": 1001000001001,
+                "dockable_structures_loaded": True,
+                "dockable_structure_ids": [1001000001001],
+                "structures_by_id": {
+                    "1001000001001": {
+                        "structure_id": 1001000001001,
+                        "type_id": 35832,
+                        "group_id": 1657,
+                        "state": "ShieldVulnerable",
+                        "state_id": 110,
+                        "quantum_core_installed": True,
+                        "online_services": ["fitting", "repair", "market"],
+                        "docking_allowed": True,
+                    }
+                },
+            },
+        }
+        poisoned_errors = (
+            "UserError('StructureNotOperational', {'structure_id': 9999999999999, 'state': 'NoCore'})",
+            "UserError('CustomInfo', {'info': \"StructureNotOperational: Structure 9999999999999 is in state 'NoCore' and cannot be controlled\"})",
+            "UserError('QuantumCoreRequired', {'structure_id': 9999999999999})",
+            "UserError('CannotUseFittingInStructureWithoutDeed', {'structureName': 'Fake'})",
+            "UserError('CannotRepairInStructureWithoutDeed', {'structureName': 'Fake'})",
+            "UserError('StructureNotDockable', {'structure_id': 9999999999999})",
+            "UserError('NotDockable', {})",
+            "UserError('StructureServiceAccessDenied', {'structure_id': 9999999999999})",
+            "UserError('StructureDockingDenied', {'structureName': 'Fake'})",
+            "UserError('StructureServiceUnavailable', {'serviceName': 'Fitting', 'structureName': 'Fake'})",
+        )
+        for p_err in poisoned_errors:
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "structureDocking", "method": "Dock", "args": "(1001000001001,)", "error": p_err},
+                    "",
+                    ui_state=healthy_state,
+                ),
+                f"Poisoned server error falsely exempted against healthy state: {p_err}",
+            )
+
+        # 2. V24 wire keys verify cleanly when live structure state confirms the blocker
+        nocore_state = {
+            "session": {"charid": 42, "structureid": 1001000001002},
+            "structures_state": {
+                "current_structure_id": 1001000001002,
+                "structures_by_id": {
+                    "1001000001002": {
+                        "structure_id": 1001000001002,
+                        "type_id": 35832,
+                        "group_id": 1657,
+                        "state": "NoCore",
+                        "state_id": 101,
+                        "quantum_core_installed": False,
+                    }
+                },
+            },
+        }
+        self._assert_verified({"service": "dogmaIM", "method": "MultiAdd", "error": "UserError('CannotUseFittingInStructureWithoutDeed', {'structureName': 'Hub'})"}, nocore_state, expected_key="QuantumCoreRequired")
+        self._assert_verified({"service": "repairSvc", "method": "RepairItemsInStructure", "error": "UserError('CannotRepairInStructureWithoutDeed', {'structureName': 'Hub'})"}, nocore_state, expected_key="QuantumCoreRequired")
+        self._assert_verified({"service": "marketQuote", "method": "PlaceOrder", "error": "UserError('StructureServiceUnavailable', {'serviceName': 'Market'})"}, nocore_state, expected_key="StructureServiceUnavailable")
+        self._assert_verified(
+            {"service": "structureControl", "method": "TakeControl", "args": "(1001000001002,)", "error": "UserError('CustomInfo', {'info': \"StructureNotOperational: Structure 1001000001002 is in state 'NoCore' and cannot be controlled\"})"},
+            nocore_state,
+            expected_key="StructureNotOperational",
+        )
+        # DropOffItems in NoCore is allowed by server -> StructureNotOperational fails closed on DropOffItems unless Anchoring/Unanchored/Destroyed
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureLifecycle", "method": "DropOffItems", "args": "(1001000001002,)", "error": "UserError('StructureNotOperational', {})"},
+                "",
+                ui_state=nocore_state,
+            )
+        )
+        # V24 NotDockable on FLEX (35841) or Anchoring, and StructureDockingDenied via dockable_structure_ids miss
+        flex_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {"in_space": True},
+            "structures_state": {
+                "structures_by_id": {"1001000001003": {"structure_id": 1001000001003, "type_id": 35841, "group_id": 2017, "state": "ShieldVulnerable"}}
+            },
+        }
+        self._assert_verified({"service": "structureDocking", "method": "Dock", "args": "(1001000001003,)", "error": "UserError('NotDockable', {})"}, flex_state, expected_key="StructureNotDockable")
+        acl_dock_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {"in_space": True},
+            "structures_state": {
+                "dockable_structures_loaded": True,
+                "dockable_structure_ids": [],
+                "structures_by_id": {"1001000001004": {"structure_id": 1001000001004, "type_id": 35832, "group_id": 1657, "state": "ShieldVulnerable"}},
+            },
+        }
+        self._assert_verified({"service": "structureDocking", "method": "Dock", "args": "(1001000001004,)", "error": "UserError('StructureDockingDenied', {'structureName': 'Priv'})"}, acl_dock_state, expected_key="StructureServiceAccessDenied")
+        # NotDockable does NOT exempt merely because ACL docking_allowed is False
+        self.assertFalse(
+            self.oracle.is_expected_user_error({"service": "structureDocking", "method": "Dock", "args": "(1001000001004,)", "error": "UserError('NotDockable', {})"}, "", ui_state=acl_dock_state)
+        )
+
+    def test_merge_ui_state_preserves_pre_confirm_deployment_entity_and_corp_age(self):
+        pre = {
+            "session": {"charid": 42, "corpid": 98000123, "solarsystemid": 30000144, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30000144, "deployment_entity": {"is_deploying": True, "type_id": 35832, "anchor_min_distances": {"station_center_m": 200000.0}}},
+            "corp_state": {"corp_id": 98000123, "is_player_corp": True, "created_unix": 1990000, "corp_age_s": 10000.0},
+        }
+        post = {
+            "session": {"charid": 42, "corpid": 98000123, "solarsystemid": 30000144, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30000144, "deployment_min_distances": {"station_center_m": 910000.0}},
+            "corp_state": {"corp_id": 98000123, "is_player_corp": True},
+        }
+        merged = playtester._merge_ui_state_snapshots(post, pre)
+        self.assertIn("deployment_entity", merged["space"])
+        self.assertEqual(merged["corp_state"]["corp_age_s"], 10000.0)
+        self._assert_verified(
+            {"service": "structureDeployment", "method": "Anchor", "error": "UserError('TooCloseToStructureOrStation', {})"},
+            merged,
+            expected_key="TooCloseToStructureOrStation",
         )
 
 

@@ -10115,5 +10115,154 @@ class TestDisconnectAndDowntimeModalGuards(unittest.TestCase):
             self.assertEqual(exc_pair_log, [("down", 0), ("up", (0,))])
 
 
+class TestHookTrack3dStructureAndDeployTelemetry(unittest.TestCase):
+    def test_get_state_snapshot_emits_deploy_distances_structures_corp_and_item_meta(self):
+        hook = _load_hook_with_py2_stubs()
+        fake_sess = types.SimpleNamespace(
+            userid=1,
+            charid=90000001,
+            corpid=98000555,
+            solarsystemid=30000144,
+            solarsystemid2=30000144,
+            regionid=10000002,
+            shipid=2002,
+            stationid=None,
+            structureid=None,
+            mutating=0,
+        )
+        ego_ball = types.SimpleNamespace(x=0.0, y=0.0, z=0.0, radius=100.0)
+        balls = {
+            2002: ego_ball,
+            50001: types.SimpleNamespace(x=40000.0, y=0.0, z=0.0, radius=5000.0),      # gate
+            60003760: types.SimpleNamespace(x=120000.0, y=0.0, z=0.0, radius=15000.0), # station
+            1001001: types.SimpleNamespace(x=200000.0, y=0.0, z=0.0, radius=2000.0),   # FLEX structure
+            1001002: types.SimpleNamespace(x=4000.0, y=0.0, z=0.0, radius=1000.0),     # Refinery structure
+            400001: types.SimpleNamespace(x=600000.0, y=0.0, z=0.0, radius=500000.0),  # planet
+            700099: types.SimpleNamespace(x=3000.0, y=0.0, z=0.0, radius=50.0),        # MTU
+        }
+        slims = {
+            2002: types.SimpleNamespace(itemID=2002, typeID=587, groupID=25, categoryID=6),
+            50001: types.SimpleNamespace(itemID=50001, typeID=16, groupID=10, categoryID=2, name="Jita Gate"),
+            60003760: types.SimpleNamespace(itemID=60003760, typeID=1529, groupID=15, categoryID=3, name="Station"),
+            1001001: types.SimpleNamespace(itemID=1001001, typeID=35841, groupID=2017, categoryID=65, name="Ansiblex", state=110, quantumCoreInstalled=True),
+            1001002: types.SimpleNamespace(itemID=1001002, typeID=35835, groupID=1406, categoryID=65, name="Athanor", state=101, quantumCoreInstalled=False),
+            400001: types.SimpleNamespace(itemID=400001, typeID=11, groupID=7, categoryID=2, name="Planet I"),
+            700099: types.SimpleNamespace(itemID=700099, typeID=33700, groupID=1250, categoryID=22, name="Mobile Tractor Unit"),
+        }
+
+        class _FakeBallpark:
+            def __init__(self):
+                self.balls = balls
+                self.slimItems = slims
+                self.solarsystemID = 30000144
+
+            def GetBall(self, bid):
+                return self.balls.get(bid)
+
+        class _FakeMichelle:
+            def GetBallpark(self):
+                return _FakeBallpark()
+
+        fake_deploy_ent = types.SimpleNamespace(
+            typeID=35834,
+            model_valid=types.SimpleNamespace(translationCurve=types.SimpleNamespace(value=(1000.0, 0.0, 0.0))),
+            FindDeploymentConflict=lambda: None,
+        )
+        fake_sd_deploy = types.SimpleNamespace(entity=fake_deploy_ent)
+        fake_struct_dir = types.SimpleNamespace(
+            structures={
+                1001003: {
+                    "structureID": 1001003,
+                    "typeID": 35834,
+                    "groupID": 1657,
+                    "solarSystemID": 30000144,
+                    "state": "ShieldVulnerable",
+                    "quantumCoreInstalled": True,
+                }
+            },
+            dockableStructures={30000144: [1001003]},
+        )
+        # 2 days ago in Windows FILETIME ticks (100ns since 1601-01-01)
+        import time as _t
+        created_unix = int(_t.time()) - 172800
+        created_ft = (created_unix + 11644473600) * 10000000
+        fake_corp_svc = types.SimpleNamespace(corporation={"corporationID": 98000555, "createDate": created_ft})
+
+        cargo_inv = types.SimpleNamespace(
+            items={
+                80001: {"itemID": 80001, "typeID": 35841, "groupID": 2017, "categoryID": 65, "flagID": 5, "stacksize": 1},
+            }
+        )
+        fake_inv_cache = types.SimpleNamespace(inventories={(2002, 5): cargo_inv})
+
+        class _FakeGodmaMgr:
+            def GetType(self, tid):
+                if tid == 35841:
+                    return types.SimpleNamespace(disallowInHighSec=1.0, requiresDeedTypeID=56208, rigSize=2.0, effects={})
+                return None
+
+        fake_godma = types.SimpleNamespace(stateManager=_FakeGodmaMgr())
+        fake_cfg = types.SimpleNamespace(mapSystemCache={30000144: {"securityStatus": 0.902, "regionID": 10000002}})
+
+        fake_sm = types.SimpleNamespace(
+            services={
+                "michelle": _FakeMichelle(),
+                "structureDeployment": fake_sd_deploy,
+                "structureDirectory": fake_struct_dir,
+                "corp": fake_corp_svc,
+                "invCache": fake_inv_cache,
+                "godma": fake_godma,
+            }
+        )
+        fake_blue = types.SimpleNamespace(os=types.SimpleNamespace(GetSimTime=lambda: 1000))
+
+        with mock.patch.dict(builtins.__dict__, {"session": fake_sess, "sm": fake_sm, "cfg": fake_cfg}), \
+             mock.patch.dict(sys.modules, {"blue": fake_blue}), \
+             mock.patch.object(hook, "_ensure_windowed_mode"), \
+             mock.patch.object(hook, "_install_flight_recorder_hooks"), \
+             mock.patch.object(hook, "_install_warp_telemetry"), \
+             mock.patch.object(hook, "_inspect_uicore_tree", return_value={"open_windows": [], "modals": []}):
+            snap = hook._get_state_snapshot(fake_sm)
+
+        sp = snap["space"]
+        self.assertEqual(sp["solar_system_id"], 30000144)
+        self.assertAlmostEqual(sp["security_status"], 0.902, places=3)
+        self.assertEqual(sp["region_id"], 10000002)
+        dmin = sp["deployment_min_distances"]
+        self.assertEqual(dmin["gate_center_m"], 40000.0)
+        self.assertEqual(dmin["gate_surface_m"], 35000.0)
+        self.assertEqual(dmin["station_center_m"], 120000.0)
+        self.assertEqual(dmin["refinery_center_m"], 4000.0)
+        self.assertEqual(dmin["flex_structure_center_m"], 200000.0)
+        self.assertEqual(dmin["structure_center_m"], 4000.0)
+        self.assertEqual(dmin["celestial_center_m"], 600000.0)
+        self.assertEqual(dmin["celestial_surface_m"], 100000.0)
+        self.assertEqual(dmin["deployable_center_m"], 3000.0)
+        self.assertEqual(dmin["group_min_center_m"]["1250"], 3000.0)
+
+        dent = sp["deployment_entity"]
+        self.assertTrue(dent["is_deploying"])
+        self.assertFalse(dent["has_conflict"])
+        self.assertEqual(dent["type_id"], 35834)
+        self.assertEqual(dent["anchor_min_distances"]["gate_center_m"], 39000.0)
+
+        st = snap["structures_state"]
+        self.assertTrue(st["dockable_structures_loaded"])
+        self.assertEqual(st["dockable_structure_ids"], [1001003])
+        self.assertEqual(st["xlarge_citadel_ids_in_system"], [1001003])
+        self.assertEqual(st["structures_by_id"]["1001002"]["state"], "NoCore")
+        self.assertFalse(st["structures_by_id"]["1001002"]["quantum_core_installed"])
+
+        corp = snap["corp_state"]
+        self.assertEqual(corp["corp_id"], 98000555)
+        self.assertTrue(corp["is_player_corp"])
+        self.assertLess(abs(corp["corp_age_s"] - 172800.0), 30.0)
+
+        meta = snap["inventory_state"]["item_metadata_by_id"]["80001"]
+        self.assertTrue(meta["disallow_in_highsec"])
+        self.assertTrue(meta["requires_quantum_core"])
+        self.assertEqual(meta["rig_size"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()

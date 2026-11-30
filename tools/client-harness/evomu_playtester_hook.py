@@ -5691,11 +5691,36 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
     return ship_state
 
 
-def _sample_static_system_security(sm, sys_id):
-    """Read static local solar-system security status (no RPC) from client map cache."""
+_V24_STRUCTURE_STATES = {
+    1: "Unanchored",
+    2: "Anchoring",
+    100: "OnlineDeprecated",
+    101: "NoCore",
+    102: "Onlining",
+    110: "ShieldVulnerable",
+    111: "ArmorReinforced",
+    112: "ArmorVulnerable",
+    113: "HullReinforced",
+    114: "HullVulnerable",
+    115: "AnchorVulnerable",
+    116: "DeployVulnerable",
+    118: "FobInvulnerable",
+}
+_V24_STRUCTURE_STATE_CODES = dict((v.lower(), k) for (k, v) in _V24_STRUCTURE_STATES.items())
+_XLARGE_CITADEL_TYPES = frozenset((35834, 40340, 47512, 47513, 47514, 47515, 47516))
+_FLEX_STRUCTURE_TYPES = frozenset((35840, 35841, 37534, 81826))
+_FLEX_STRUCTURE_GROUPS = frozenset((1408, 2016, 2017, 4744))
+_REFINERY_STRUCTURE_TYPES = frozenset((35835, 35836, 81826))
+_DEPLOYABLE_DIST_GROUPS = frozenset((1246, 1247, 1249, 1250, 1274, 1275, 1276, 4093, 4107, 4137))
+
+
+def _sample_static_system_context(sm, sys_id):
+    """Read static solar-system (security_status, region_id) from client map cache without RPC."""
     sys_int = _coerce_optional_int(sys_id)
     if sys_int is None or sys_int <= 0:
-        return None
+        return None, None
+    sec_out = None
+    reg_out = None
     try:
         cfg_obj = getattr(__builtin__, "cfg", None)
         if cfg_obj is not None:
@@ -5716,19 +5741,296 @@ def _sample_static_system_security(sm, sys_id):
                 if rec is not None:
                     raw_s = rec.get("securityStatus") if isinstance(rec, dict) else getattr(rec, "securityStatus", None)
                     val_s = _coerce_finite_float(raw_s)
-                    if val_s is not None and -1.5 <= val_s <= 1.5:
-                        return round(val_s, 4)
+                    if val_s is not None and -1.5 <= val_s <= 1.5 and sec_out is None:
+                        sec_out = round(val_s, 4)
+                    raw_r = rec.get("regionID") if isinstance(rec, dict) else getattr(rec, "regionID", None)
+                    val_r = _coerce_optional_int(raw_r)
+                    if val_r is not None and val_r > 0 and reg_out is None:
+                        reg_out = val_r
+                    if sec_out is not None and reg_out is not None:
+                        break
     except Exception:
         pass
-    try:
-        map_svc = getattr(sm, "services", {}).get("map") if sm is not None else None
-        if map_svc is not None and hasattr(map_svc, "GetSecurityStatus"):
-            val_m = _coerce_finite_float(map_svc.GetSecurityStatus(sys_int))
-            if val_m is not None and -1.5 <= val_m <= 1.5:
-                return round(val_m, 4)
-    except Exception:
-        pass
+    if sec_out is None:
+        try:
+            map_svc = getattr(sm, "services", {}).get("map") if sm is not None else None
+            if map_svc is not None and hasattr(map_svc, "GetSecurityStatus"):
+                val_m = _coerce_finite_float(map_svc.GetSecurityStatus(sys_int))
+                if val_m is not None and -1.5 <= val_m <= 1.5:
+                    sec_out = round(val_m, 4)
+        except Exception:
+            pass
+    return sec_out, reg_out
+
+
+def _sample_static_system_security(sm, sys_id):
+    """Read static local solar-system security status (no RPC) from client map cache."""
+    return _sample_static_system_context(sm, sys_id)[0]
+
+
+def _extract_ball_xyz_radius(ball):
+    if ball is None:
+        return None
+    bx = _coerce_finite_float(getattr(ball, "x", None))
+    by = _coerce_finite_float(getattr(ball, "y", None))
+    bz = _coerce_finite_float(getattr(ball, "z", None))
+    if bx is None or by is None or bz is None:
+        return None
+    brad = _coerce_finite_float(getattr(ball, "radius", 0.0))
+    if brad is None or brad < 0.0:
+        brad = 0.0
+    return (bx, by, bz, brad)
+
+
+def _record_deploy_min_dist(dist_map, key, dist_val):
+    cur = dist_map.get(key)
+    dv = round(float(dist_val), 1)
+    if cur is None or dv < cur:
+        dist_map[key] = dv
+
+
+def _accumulate_deploy_distances(dist_map, origin_xyz, b_xyz_r, b_type, b_grp, b_cat):
+    if origin_xyz is None or b_xyz_r is None:
+        return
+    dx = b_xyz_r[0] - origin_xyz[0]
+    dy = b_xyz_r[1] - origin_xyz[1]
+    dz = b_xyz_r[2] - origin_xyz[2]
+    center_d = math.sqrt(dx * dx + dy * dy + dz * dz)
+    surf_d = max(0.0, center_d - b_xyz_r[3])
+    if b_grp == 10:
+        _record_deploy_min_dist(dist_map, "gate_center_m", center_d)
+        _record_deploy_min_dist(dist_map, "gate_surface_m", surf_d)
+    if b_cat == 3 or b_grp == 15:
+        _record_deploy_min_dist(dist_map, "station_center_m", center_d)
+    if b_cat == 65:
+        _record_deploy_min_dist(dist_map, "structure_center_m", center_d)
+        if b_type in _FLEX_STRUCTURE_TYPES or b_grp in _FLEX_STRUCTURE_GROUPS:
+            _record_deploy_min_dist(dist_map, "flex_structure_center_m", center_d)
+        if b_type in _REFINERY_STRUCTURE_TYPES:
+            _record_deploy_min_dist(dist_map, "refinery_center_m", center_d)
+    if b_grp in (6, 7, 8, 9):
+        _record_deploy_min_dist(dist_map, "celestial_center_m", center_d)
+        if b_grp in (7, 8, 9):
+            _record_deploy_min_dist(dist_map, "celestial_surface_m", surf_d)
+    if b_cat == 22:
+        _record_deploy_min_dist(dist_map, "deployable_center_m", center_d)
+    if b_grp > 0 and (b_cat == 22 or b_grp in _DEPLOYABLE_DIST_GROUPS):
+        gmap = dist_map.get("group_min_center_m")
+        if gmap is None:
+            gmap = {}
+            dist_map["group_min_center_m"] = gmap
+        _record_deploy_min_dist(gmap, str(b_grp), center_d)
+
+
+def _extract_structure_field(rec, *names):
+    own = _safe_own_dict(rec) if not isinstance(rec, dict) else rec
+    if isinstance(own, dict):
+        for n in names:
+            if n in own:
+                return own[n]
+    for n in names:
+        val = _safe_own_slot_attr(rec, n, None)
+        if val is not None:
+            return val
     return None
+
+
+def _normalize_structure_record(raw_rec, fallback_sid=None):
+    if raw_rec is None:
+        return None
+    sid = _coerce_optional_int(_extract_structure_field(raw_rec, "structureID", "structure_id", "itemID", "item_id"))
+    if sid is None:
+        sid = _coerce_optional_int(fallback_sid)
+    if sid is None or sid <= 0:
+        return None
+    out = {"structure_id": sid}
+    tid = _coerce_optional_int(_extract_structure_field(raw_rec, "typeID", "type_id"))
+    if tid is not None and tid > 0:
+        out["type_id"] = tid
+    gid = _coerce_optional_int(_extract_structure_field(raw_rec, "groupID", "group_id"))
+    if gid is not None and gid > 0:
+        out["group_id"] = gid
+    oid = _coerce_optional_int(_extract_structure_field(raw_rec, "ownerID", "owner_id", "corpID", "corp_id"))
+    if oid is not None and oid > 0:
+        out["owner_id"] = oid
+    sys_id = _coerce_optional_int(_extract_structure_field(raw_rec, "solarSystemID", "solar_system_id"))
+    if sys_id is not None and sys_id > 0:
+        out["solar_system_id"] = sys_id
+    st_raw = _extract_structure_field(raw_rec, "state", "upwellState", "structureState")
+    if isinstance(st_raw, _PY_INT_TYPES) and not isinstance(st_raw, bool):
+        st_code = int(st_raw)
+        out["state_id"] = st_code
+        if st_code in _V24_STRUCTURE_STATES:
+            out["state"] = _V24_STRUCTURE_STATES[st_code]
+    elif isinstance(st_raw, _TEXT_TYPES):
+        st_str = _safe_str(st_raw, 48).strip()
+        if st_str:
+            out["state"] = st_str
+            st_code = _V24_STRUCTURE_STATE_CODES.get(st_str.lower())
+            if st_code is not None:
+                out["state_id"] = st_code
+    upkeep_raw = _coerce_optional_int(_extract_structure_field(raw_rec, "upkeepState", "upkeep_state"))
+    if upkeep_raw is not None:
+        out["upkeep_state"] = upkeep_raw
+    pwr_raw = _extract_structure_field(raw_rec, "powerState", "power_state")
+    if isinstance(pwr_raw, _TEXT_TYPES) and str(pwr_raw).strip():
+        out["power_state"] = _safe_str(pwr_raw, 32).strip()
+    qc_raw = _extract_structure_field(raw_rec, "quantumCoreInstalled", "quantum_core_installed")
+    if isinstance(qc_raw, bool):
+        out["quantum_core_installed"] = qc_raw
+    svcs_raw = _extract_structure_field(raw_rec, "services", "onlineServices", "online_services")
+    if isinstance(svcs_raw, dict):
+        svc_keys = []
+        for sk, sv in svcs_raw.items():
+            if sv:
+                svc_keys.append(_safe_str(sk, 32) if not isinstance(sk, _PY_INT_TYPES) else str(int(sk)))
+        out["online_services"] = sorted(svc_keys)
+    elif isinstance(svcs_raw, (list, tuple, set, frozenset)):
+        out["online_services"] = sorted(_safe_str(s, 32) for s in svcs_raw)
+    ost_raw = _extract_structure_field(raw_rec, "onlineServiceTypeIDs", "online_service_type_ids")
+    if isinstance(ost_raw, (list, tuple, set, frozenset)):
+        out["online_service_type_ids"] = sorted(int(x) for x in ost_raw if _coerce_optional_int(x) is not None)
+    in_sp_raw = _extract_structure_field(raw_rec, "inSpace", "in_space")
+    if isinstance(in_sp_raw, bool):
+        out["in_space"] = in_sp_raw
+    dock_raw = _extract_structure_field(raw_rec, "dockable", "dockingAllowed", "docking_allowed")
+    if isinstance(dock_raw, bool):
+        out["docking_allowed"] = dock_raw
+    acl_raw = _extract_structure_field(raw_rec, "aclDenied", "acl_denied")
+    if isinstance(acl_raw, bool):
+        out["acl_denied"] = acl_raw
+    den_raw = _extract_structure_field(raw_rec, "deniedServices", "denied_services")
+    if isinstance(den_raw, dict):
+        out["denied_services"] = sorted(
+            (_safe_str(sk, 32).lower() if not isinstance(sk, _PY_INT_TYPES) else str(int(sk)))
+            for sk, sv in den_raw.items()
+            if sv
+        )
+    elif isinstance(den_raw, (list, tuple, set, frozenset)):
+        out["denied_services"] = sorted(_safe_str(s, 32).lower() for s in den_raw)
+    return out
+
+
+def _collect_cached_structures_and_corp_state(sm, sess_dict, bp_structs):
+    structures_by_id = {}
+    for k, rec in (bp_structs or {}).items():
+        structures_by_id[k] = dict(rec)
+    svcs = getattr(sm, "services", {}) if sm is not None else {}
+    if not isinstance(svcs, dict):
+        svcs = {}
+
+    def _merge_st_rec(rec):
+        if not isinstance(rec, dict) or "structure_id" not in rec:
+            return
+        key = str(rec["structure_id"])
+        cur = structures_by_id.get(key)
+        if cur is None:
+            if len(structures_by_id) >= 64:
+                return
+            structures_by_id[key] = dict(rec)
+        else:
+            for rk, rv in rec.items():
+                if rv is not None:
+                    cur[rk] = rv
+
+    sd_svc = svcs.get("structureDirectory")
+    dockable_set = None
+    if sd_svc is not None:
+        sd_dict = _safe_own_dict(sd_svc) or {}
+        for attr_name in ("structures", "_structures", "structuresByID", "_structuresByID", "myStructures", "corpStructures", "characterStructures"):
+            cand = sd_dict.get(attr_name)
+            if cand is None:
+                cand = _safe_own_slot_attr(sd_svc, attr_name, None)
+            if isinstance(cand, dict):
+                for sk, srec in list(cand.items())[:64]:
+                    norm = _normalize_structure_record(srec, fallback_sid=sk)
+                    if norm is not None:
+                        _merge_st_rec(norm)
+        cur_sys = _coerce_optional_int(sess_dict.get("solarsystemid") or sess_dict.get("solarsystemid2"))
+        for d_attr in ("dockableStructures", "_dockableStructures", "myDockableStructures"):
+            dcand = sd_dict.get(d_attr)
+            if dcand is None:
+                dcand = _safe_own_slot_attr(sd_svc, d_attr, None)
+            if isinstance(dcand, dict) and cur_sys is not None and cur_sys in dcand:
+                dcand = dcand.get(cur_sys)
+            if isinstance(dcand, (list, tuple, set, frozenset, dict)):
+                dockable_set = set()
+                seq = dcand.keys() if isinstance(dcand, dict) else dcand
+                for did in seq:
+                    d_i = _coerce_optional_int(did)
+                    if d_i is not None and d_i > 0:
+                        dockable_set.add(d_i)
+                break
+
+    cur_sid = _coerce_optional_int(sess_dict.get("structureid"))
+    if cur_sid is not None and cur_sid > 0:
+        for svc_name in ("structureServices", "structureControl", "structureDocking", "station"):
+            st_svc = svcs.get(svc_name)
+            if st_svc is None:
+                continue
+            st_d = _safe_own_dict(st_svc) or {}
+            cand_raw = st_d.get("currentStructure") or st_d.get("structureInfo") or st_d.get("_currentStructure")
+            if isinstance(cand_raw, dict) and cur_sid in cand_raw and isinstance(cand_raw.get(cur_sid), dict):
+                cand_raw = cand_raw.get(cur_sid)
+            if cand_raw is not None:
+                norm_c = _normalize_structure_record(cand_raw, fallback_sid=cur_sid)
+                if norm_c is not None:
+                    _merge_st_rec(norm_c)
+            qc_s = st_d.get("quantumCoreInstalled") if "quantumCoreInstalled" in st_d else st_d.get("quantum_core_installed")
+            if isinstance(qc_s, bool):
+                _merge_st_rec({"structure_id": cur_sid, "quantum_core_installed": qc_s})
+
+    if dockable_set is not None:
+        for sid_s, srec in structures_by_id.items():
+            if "docking_allowed" not in srec and srec.get("structure_id") is not None:
+                srec["docking_allowed"] = bool(srec["structure_id"] in dockable_set)
+
+    cur_sys_i = _coerce_optional_int(sess_dict.get("solarsystemid") or sess_dict.get("solarsystemid2"))
+    xlarge_ids = []
+    for srec in structures_by_id.values():
+        stid = _coerce_optional_int(srec.get("type_id"))
+        st_sys = _coerce_optional_int(srec.get("solar_system_id"))
+        st_state = str(srec.get("state") or "").strip().lower()
+        if (
+            stid in _XLARGE_CITADEL_TYPES
+            and st_state != "destroyed"
+            and (cur_sys_i is None or st_sys is None or st_sys == cur_sys_i)
+        ):
+            xlarge_ids.append(int(srec["structure_id"]))
+    xlarge_ids.sort()
+
+    structures_state = {
+        "current_structure_id": cur_sid,
+        "solar_system_id": cur_sys_i,
+        "dockable_structures_loaded": bool(dockable_set is not None),
+        "dockable_structure_ids": sorted(dockable_set) if dockable_set is not None else [],
+        "structures_by_id": structures_by_id,
+        "xlarge_citadel_ids_in_system": xlarge_ids,
+    }
+
+    corp_id_i = _coerce_optional_int(sess_dict.get("corpid"))
+    corp_state = {
+        "corp_id": corp_id_i,
+        "is_player_corp": bool(corp_id_i is not None and corp_id_i >= 98000000),
+    }
+    corp_svc = svcs.get("corp") or svcs.get("corpRegistry")
+    if corp_svc is not None and corp_id_i is not None:
+        c_dict = _safe_own_dict(corp_svc) or {}
+        c_row = c_dict.get("corporation") or c_dict.get("_corporation") or c_dict.get("corpInfo")
+        if c_row is None and isinstance(c_dict.get("corporationsByID"), dict):
+            c_row = c_dict["corporationsByID"].get(corp_id_i)
+        if c_row is not None:
+            raw_cdate = _extract_structure_field(c_row, "createDate", "createDateTime", "createdUnix", "created_unix")
+            cdate_i = _coerce_optional_int(raw_cdate)
+            if cdate_i is not None and cdate_i > 0:
+                if cdate_i >= 10000000000:
+                    cdate_unix = (cdate_i // 10000000) - 11644473600
+                else:
+                    cdate_unix = cdate_i
+                if cdate_unix > 0:
+                    corp_state["created_unix"] = int(cdate_unix)
+                    corp_state["corp_age_s"] = round(max(0.0, time.time() - float(cdate_unix)), 1)
+    return structures_state, corp_state
 
 
 def _get_state_snapshot(sm):
@@ -5778,17 +6080,56 @@ def _get_state_snapshot(sm):
         pass
 
     space_info = {"in_space": False}
+    bp_structures = {}
     if sess_dict.get("solarsystemid") and not sess_dict.get("stationid") and not sess_dict.get("structureid"):
         space_info["in_space"] = True
-        sys_sec = _sample_static_system_security(sm, sess_dict.get("solarsystemid"))
+        space_info["solar_system_id"] = int(sess_dict["solarsystemid"])
+        sys_sec, sys_reg = _sample_static_system_context(sm, sess_dict.get("solarsystemid"))
         if sys_sec is not None:
             space_info["security_status"] = sys_sec
+        if sys_reg is not None:
+            space_info["region_id"] = sys_reg
+        elif sess_dict.get("regionid"):
+            reg_s = _coerce_optional_int(sess_dict.get("regionid"))
+            if reg_s is not None and reg_s > 0:
+                space_info["region_id"] = reg_s
         space_info["ego"] = _sample_ego_warp_state(sm)
         nearby = []
         slims_by_id = {}
         nearby_by_id = {}
         ballpark_ready = False
         all_ball_ids = []
+        dep_dists = {}
+        anchor_origin = None
+        anchor_dists = {}
+        dep_entity_info = None
+        try:
+            sd_svc = (getattr(sm, "services", {}) or {}).get("structureDeployment") if sm is not None else None
+            ent_sd = getattr(sd_svc, "entity", None) if sd_svc is not None else None
+            if ent_sd is not None:
+                dep_entity_info = {"is_deploying": True}
+                try:
+                    if hasattr(ent_sd, "FindDeploymentConflict"):
+                        dep_entity_info["has_conflict"] = bool(ent_sd.FindDeploymentConflict() is not None)
+                except Exception:
+                    pass
+                etid = _coerce_optional_int(getattr(ent_sd, "typeID", None))
+                if etid is not None and etid > 0:
+                    dep_entity_info["type_id"] = etid
+                for m_attr in ("model_valid", "model_invalid", "model_refinary_invalid", "model"):
+                    m_obj = getattr(ent_sd, m_attr, None)
+                    tc = getattr(m_obj, "translationCurve", None) if m_obj is not None else None
+                    pos_v = getattr(tc, "value", None) if tc is not None else None
+                    if isinstance(pos_v, (tuple, list)) and len(pos_v) >= 3:
+                        ax = _coerce_finite_float(pos_v[0])
+                        ay = _coerce_finite_float(pos_v[1])
+                        az = _coerce_finite_float(pos_v[2])
+                        if ax is not None and ay is not None and az is not None:
+                            anchor_origin = (ax, ay, az)
+                            break
+        except Exception:
+            dep_entity_info = None
+            anchor_origin = None
         try:
             michelle = getattr(sm, "services", {}).get("michelle")
             bp = michelle.GetBallpark() if michelle is not None else None
@@ -5811,6 +6152,8 @@ def _get_state_snapshot(sm):
                         ego_ball.GetVectorAt(now_sim)
                     except Exception:
                         pass
+                ego_xyz_r = _extract_ball_xyz_radius(ego_ball)
+                ego_xyz = ego_xyz_r[:3] if ego_xyz_r is not None else None
                 slims = getattr(bp, "slimItems", {}) or {}
                 char_id_i = _coerce_optional_int(sess_dict.get("charid"))
                 active_drones_count = 0
@@ -5868,17 +6211,46 @@ def _get_state_snapshot(sm):
                                 active_bw_known = True
                                 active_drones_bw_mb += dbw
                     b = bp.GetBall(bid)
+                    b_tid = int(getattr(slim, "typeID", 0) or 0)
+                    b_grp = int(getattr(slim, "groupID", 0) or 0)
+                    b_xyz_r = _extract_ball_xyz_radius(b)
+                    _accumulate_deploy_distances(dep_dists, ego_xyz, b_xyz_r, b_tid, b_grp, b_cat)
+                    if anchor_origin is not None:
+                        _accumulate_deploy_distances(anchor_dists, anchor_origin, b_xyz_r, b_tid, b_grp, b_cat)
                     dist = _resolve_ball_surface_dist(bp, sid, bid, ball=b, now_sim=now_sim, ego_ball=ego_ball)
                     raw_bname = _resolve_ball_name(slim, bid)
                     ball_entry = {
                         "item_id": bid_int,
-                        "type_id": int(getattr(slim, "typeID", 0) or 0),
-                        "group_id": int(getattr(slim, "groupID", 0) or 0),
+                        "type_id": b_tid,
+                        "group_id": b_grp,
                         "category_id": b_cat,
                         "name": _safe_str(raw_bname, 128),
                         "distance_m": round(dist, 1),
                         "mode": int(getattr(b, "mode", -1)) if b is not None else -1,
                     }
+                    if b_xyz_r is not None and ego_xyz is not None:
+                        dx_c = b_xyz_r[0] - ego_xyz[0]
+                        dy_c = b_xyz_r[1] - ego_xyz[1]
+                        dz_c = b_xyz_r[2] - ego_xyz[2]
+                        ball_entry["center_distance_m"] = round(math.sqrt(dx_c * dx_c + dy_c * dy_c + dz_c * dz_c), 1)
+                        if b_xyz_r[3] > 0.0:
+                            ball_entry["radius_m"] = round(b_xyz_r[3], 1)
+                    if b_cat == 65 or b_tid in (2233, 3962):
+                        s_norm = _normalize_structure_record(slim, fallback_sid=bid_int)
+                        if s_norm is not None:
+                            s_norm["solar_system_id"] = int(sess_dict["solarsystemid"])
+                            s_norm["in_space"] = True
+                            if "state" in s_norm:
+                                ball_entry["state"] = s_norm["state"]
+                            if "state_id" in s_norm:
+                                ball_entry["state_id"] = s_norm["state_id"]
+                            if "quantum_core_installed" in s_norm:
+                                ball_entry["quantum_core_installed"] = s_norm["quantum_core_installed"]
+                            if "docking_allowed" in s_norm:
+                                ball_entry["dockable"] = s_norm["docking_allowed"]
+                            if "acl_denied" in s_norm:
+                                ball_entry["acl_denied"] = s_norm["acl_denied"]
+                            bp_structures[str(bid_int)] = s_norm
                     if (b is not None and bool(getattr(b, "isCloaked", False))) or bool(getattr(slim, "isCloaked", False)):
                         ball_entry["is_cloaked"] = True
                     if (b is not None and bool(getattr(b, "isTethered", False))) or bool(getattr(slim, "isTethered", False)):
@@ -5929,6 +6301,12 @@ def _get_state_snapshot(sm):
             space_info["ballpark_item_ids"] = all_ball_ids[:500]
             space_info["ballpark_ids_truncated"] = bool(len(all_ball_ids) > 500)
             space_info["nearby_balls_truncated"] = bool(len(all_ball_ids) > len(nearby))
+            if dep_dists:
+                space_info["deployment_min_distances"] = dep_dists
+        if dep_entity_info is not None:
+            if anchor_dists:
+                dep_entity_info["anchor_min_distances"] = anchor_dists
+            space_info["deployment_entity"] = dep_entity_info
         selected_id = None
         active_target_id = None
         try:
@@ -6712,10 +7090,12 @@ def _get_state_snapshot(sm):
                 if miid is None or str(miid) in item_meta:
                     continue
                 mtid = _coerce_optional_int(m_it.get("typeID") if isinstance(m_it, dict) else getattr(m_it, "typeID", None))
+                mgrp = _item_group_id(m_it)
+                mcat = _item_category_id(m_it)
                 ment = {
                     "type_id": mtid,
-                    "group_id": _item_group_id(m_it),
-                    "category_id": _item_category_id(m_it),
+                    "group_id": mgrp,
+                    "category_id": mcat,
                     "flag_id": _item_flag_id(m_it),
                     "quantity": _item_qty(m_it),
                 }
@@ -6780,6 +7160,26 @@ def _get_state_snapshot(sm):
                 mreqs = _read_required_skills_for_source(t_obj_im, g_mgr_im, d_loc_im, miid, type_id=mtid)
                 if mreqs:
                     ment["required_skills"] = mreqs
+                if (mcat in (22, 65)) or (mtid in (2233, 3962)):
+                    dih_v = _read_godma_attr(None, g_mgr_im, d_loc_im, miid, "disallowInHighSec", 1970)
+                    if dih_v is None and t_obj_im is not None:
+                        dih_v = _read_godma_attr(t_obj_im, g_mgr_im, None, None, "disallowInHighSec", 1970)
+                    if dih_v is not None:
+                        ment["disallow_in_highsec"] = bool(dih_v > 0.0)
+                    core_v = _read_godma_attr(None, g_mgr_im, d_loc_im, miid, "requiresDeedTypeID", 3101)
+                    if core_v is None and t_obj_im is not None:
+                        core_v = _read_godma_attr(t_obj_im, g_mgr_im, None, None, "requiresDeedTypeID", 3101)
+                    if core_v is None:
+                        core_v = _read_godma_attr(t_obj_im, g_mgr_im, d_loc_im, miid, None, 5701)
+                    if core_v is not None:
+                        ment["requires_quantum_core"] = bool(core_v > 0.0)
+                    elif mtid == 81826 or mgrp == 4744:
+                        ment["requires_quantum_core"] = True
+                    rsz_v = _read_godma_attr(None, g_mgr_im, d_loc_im, miid, "rigSize", 1547)
+                    if rsz_v is None and t_obj_im is not None:
+                        rsz_v = _read_godma_attr(t_obj_im, g_mgr_im, None, None, "rigSize", 1547)
+                    if rsz_v is not None and rsz_v > 0.0:
+                        ment["rig_size"] = int(rsz_v)
                 item_meta[str(miid)] = ment
             if item_meta or hangar_seen or active_cargo_seen or active_ship_full_scanned:
                 inventory_state["item_metadata_truncated"] = bool(len(all_meta_items) > 120)
@@ -7060,6 +7460,8 @@ def _get_state_snapshot(sm):
     except Exception:
         pass
 
+    structures_state, corp_state = _collect_cached_structures_and_corp_state(sm, sess_dict, bp_structures)
+
     return {
         "ts": round(time.time(), 3),
         "client_build": client_build,
@@ -7080,6 +7482,8 @@ def _get_state_snapshot(sm):
         "market_state": market_state,
         "bookmarks_state": bookmarks_state,
         "autopilot_state": autopilot_state,
+        "structures_state": structures_state,
+        "corp_state": corp_state,
         "locked_targets": locked_targets,
         "active_target_id": space_info.get("active_target_id"),
         "space": space_info,
