@@ -7991,6 +7991,219 @@ class TestTrack3cStateCheckedUserErrorVerifiers(unittest.TestCase):
         self.assertFalse(hook._has_cached_unstacked_cargo(ic_dup_false, sess_dk, ship_id))
         get_inv_mock.assert_not_called()
 
+    def test_track3c_r6_review_regressions_bf_t3c_r6_01_to_03(self):
+        # BF-T3C-R6-01: _verify_fitting_validation_failed fails closed on non-slot reasons even when client_rack is full
+        full_hi_ship = {
+            "ship_state": {
+                "hi_slots": 2,
+                "med_slots": 2,
+                "low_slots": 2,
+                "rig_slots": 2,
+                "modules": [
+                    {"item_id": 11, "flag_id": 27},
+                    {"item_id": 12, "flag_id": 28},
+                ],
+            },
+            "inventory_state": {
+                "item_metadata_by_id": {
+                    "701": {"type_id": 519, "group_id": 53, "slot_rack": "hi"},
+                }
+            },
+        }
+        for bad_reason in (
+            "Internal error",
+            "Rig size mismatch",
+            "MaxTypeFittedExceeded",
+            "SubsystemSlotMismatch",
+            "Invalid slot",
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "invbroker", "method": "Add", "args": "(701, 1001, 27)", "error": f"UserError('CustomInfo', {{'info': 'FittingValidationFailed: {bad_reason}'}})"},
+                    "",
+                    ui_state=full_hi_ship,
+                ),
+                bad_reason,
+            )
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "dogmaIM", "method": "TryFit", "args": "([701],)", "error": f"UserError('CustomInfo', {{'info': 'FittingValidationFailed: {bad_reason}'}})"},
+                    "",
+                    ui_state=full_hi_ship,
+                ),
+                bad_reason,
+            )
+        # Real slot-shortfall cue on populated full rack STILL passes
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                {"service": "dogmaIM", "method": "TryFit", "args": "([701],)", "error": "UserError('CustomInfo', {'info': 'FittingValidationFailed: No slots'})"},
+                "",
+                ui_state=full_hi_ship,
+            )
+        )
+        # Zero-slot rack with 'Invalid slot' STILL passes
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "Add", "args": "(701, 1001, 92)", "error": "UserError('CustomInfo', {'info': 'FittingValidationFailed: Invalid slot'})"},
+                "",
+                ui_state={"ship_state": {"hi_slots": 2, "med_slots": 2, "low_slots": 2, "rig_slots": 0, "modules": []}},
+            )
+        )
+
+        # BF-T3C-R6-02: _merge_ui_state_snapshots never clobbers live queue_loaded/queue_len/queue_items with stale fallback
+        stale_fb = {
+            "session": {"charid": 42, "shipid": 1001, "stationid": 60003760},
+            "skills_state": {
+                "trained_skill_levels": {"3300": 2},
+                "injected_skill_types": [3300],
+                "skill_required_skills": {"3301": {"3300": 3}},
+                "queue_loaded": True,
+                "queue_len": 55,
+                "queue_items": [{"type_id": 3400, "level": 1}],
+            },
+        }
+        # 1) Primary lacks trained_skill_levels & reports queue_loaded=False
+        p_qfail = {
+            "session": {"charid": 42, "shipid": 1001, "stationid": 60003760},
+            "skills_state": {
+                "trained_skill_levels": {},
+                "queue_loaded": False,
+                "queue_len": None,
+                "queue_items": None,
+            },
+        }
+        m_qfail = playtester._merge_ui_state_snapshots(p_qfail, stale_fb)
+        self.assertEqual(m_qfail["skills_state"]["trained_skill_levels"], {"3300": 2})
+        self.assertIs(m_qfail["skills_state"]["queue_loaded"], False)
+        self.assertIsNone(m_qfail["skills_state"]["queue_items"])
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "skillqueue", "method": "AddToEndOfSkillQueue", "args": "(3301, 1)", "error": "UserError('QueueCannotPlaceSkillBeforeRequirements', {})"},
+                "",
+                ui_state=m_qfail,
+            )
+        )
+        # 2) Primary has live queue_len=2, queue_items=[]; never copy fallback's queue_items or mismatch lengths
+        p_qpartial = {
+            "session": {"charid": 42, "shipid": 1001, "stationid": 60003760},
+            "skills_state": {
+                "trained_skill_levels": {"3300": 2},
+                "queue_loaded": True,
+                "queue_len": 2,
+                "queue_items": [],
+            },
+        }
+        m_qpartial = playtester._merge_ui_state_snapshots(p_qpartial, stale_fb)
+        self.assertEqual(m_qpartial["skills_state"]["queue_len"], 2)
+        self.assertEqual(m_qpartial["skills_state"]["queue_items"], [])
+        # 3) Incompatible session (docked -> space) preserves primary live queue_loaded=False & backfills static skills only
+        p_incompat = {
+            "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+            "space": {"in_space": True},
+            "skills_state": {
+                "trained_skill_levels": {},
+                "queue_loaded": False,
+                "queue_len": None,
+                "queue_items": None,
+            },
+        }
+        m_incompat = playtester._merge_ui_state_snapshots(p_incompat, stale_fb)
+        self.assertEqual(m_incompat["skills_state"]["trained_skill_levels"], {"3300": 2})
+        self.assertIs(m_incompat["skills_state"]["queue_loaded"], False)
+        self.assertIsNone(m_incompat["skills_state"]["queue_items"])
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "skillqueue", "method": "AddToEndOfSkillQueue", "args": "(3301, 1)", "error": "UserError('QueueCannotPlaceSkillBeforeRequirements', {})"},
+                "",
+                ui_state=m_incompat,
+            )
+        )
+        # P2: item_metadata_truncated clears active_ship_inventory_complete as well as station_inventory_complete
+        m_trunc = playtester._merge_ui_state_snapshots(
+            {"session": {"charid": 42, "shipid": 1001, "stationid": 60003760}, "inventory_state": {"active_ship_inventory_complete": True, "station_inventory_complete": True, "item_metadata_truncated": True}},
+            {"session": {"charid": 42, "shipid": 1001, "stationid": 60003760}, "inventory_state": {"active_ship_inventory_complete": True, "station_inventory_complete": True, "item_metadata_truncated": False}},
+        )
+        self.assertIs(m_trunc["inventory_state"]["station_inventory_complete"], False)
+        self.assertIs(m_trunc["inventory_state"]["active_ship_inventory_complete"], False)
+
+        # BF-T3C-R6-03: WarpDestinationGone fails closed on string anomaly IDs, generic name-only warps, >=48-char names, and self-ship ID
+        long_station_name = "Jita IV - Moon 4 - Caldari Business Tribunal Bureau Offices"  # 59 chars
+        long_bookmark_name = "B" * 65
+        warp_absent_ui = {
+            "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+            "space": {
+                "in_space": True,
+                "ballpark_ready": True,
+                "nearby_balls": [{"item_id": 60003760, "name": long_station_name[:48], "distance_m": 250000.0}],
+            },
+            "bookmarks_state": {"count": 1, "names": [long_bookmark_name[:64]], "items": [{"bookmark_id": 77702, "name": long_bookmark_name[:64]}], "truncated": False},
+        }
+        for bad_warp_err, bad_warp_act in (
+            ({"service": "michelle", "method": "CmdWarpToStuff", "args": "('item', 'ABC-123', 0.0)", "error": "UserError('InvalidWarpDestination', {})"}, {"type": "warp_to", "target_id": 44001}),
+            ({"service": "michelle", "method": "WarpToObject", "args": "('XYZ-999', 0.0)", "error": "UserError('WarpDestinationGone', {})"}, None),
+            ("UserError('WarpDestinationGone', {})", {"type": "warp_to", "target": "ABC-123"}),
+            ("UserError('WarpDestinationGone', {})", {"type": "warp_to", "target": long_station_name}),
+            ({"service": "michelle", "method": "CmdWarpToStuff", "args": f"('bookmark', '{long_bookmark_name}', 0.0)", "error": "UserError('WarpDestinationGone', {})"}, None),
+            ("UserError('WarpDestinationGone', {})", {"type": "warp_to_bookmark", "target": long_bookmark_name}),
+            ({"service": "michelle", "method": "CmdWarpToStuff", "args": "(1001, 0.0)", "error": "UserError('WarpDestinationGone', {})"}, None),
+            ({"service": "michelle", "method": "CmdWarpToStuff", "args": "('item', 1001, 0.0)", "error": "UserError('WarpDestinationGone', {})"}, None),
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(bad_warp_err, "", ui_state=warp_absent_ui, action=bad_warp_act),
+                (bad_warp_err, bad_warp_act),
+            )
+        # Also verify self-ship check in trace/action form (WarpToObject(1001))
+        self.assertFalse(
+            playtester.PlaytesterBugOracle.is_ignorable_client_traceback(
+                "NotifyOnWarpCancelled",
+                "  File \"eve/client/script/ui/services/menuSvc.py\", line 1120, in WarpToItem\nUserError: User error, msg=WarpDestinationGone, dict={}\n",
+                ui_state=warp_absent_ui,
+                action={"type": "warp_to", "target_id": 1001},
+            )
+        )
+        # Valid short absent bookmark & absent numeric local item still pass
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                {"service": "michelle", "method": "CmdWarpToStuff", "args": "('bookmark', 'My Safe', 0.0)", "error": "UserError('WarpDestinationGone', {})"},
+                "",
+                ui_state=warp_absent_ui,
+            )
+        )
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                {"service": "michelle", "method": "CmdWarpToStuff", "args": "('item', 44001, 0.0)", "error": "UserError('WarpDestinationGone', {})"},
+                "",
+                ui_state=warp_absent_ui,
+            )
+        )
+        # Hook emits full >48-char station name and >64-char bookmark memo (up to 128 chars)
+        hook = _load_py2_harness_module("evomu_playtester_hook.py", stub_helpers=True)
+        ship_id = 1001
+        sess_sp = types.SimpleNamespace(userid=1, charid=42, corpid=1000125, shipid=ship_id, stationid=None, structureid=None, solarsystemid=30000142, mutating=False)
+        ego_ball = types.SimpleNamespace(x=0.0, y=0.0, z=0.0, vx=0.0, vy=0.0, vz=0.0, mode=0)
+        st_ball = types.SimpleNamespace(x=500000.0, y=0.0, z=0.0, vx=0.0, vy=0.0, vz=0.0, mode=0, radius=1000.0)
+        st_slim = types.SimpleNamespace(itemID=60003760, typeID=1531, groupID=15, categoryID=3, name=long_station_name)
+        fake_bp = types.SimpleNamespace(
+            balls={ship_id: ego_ball, 60003760: st_ball},
+            slimItems={ship_id: types.SimpleNamespace(itemID=ship_id, typeID=588, groupID=25, categoryID=6, name="MyShip"), 60003760: st_slim},
+            GetBall=lambda bid: fake_bp.balls.get(bid),
+            GetInvItem=lambda bid: fake_bp.slimItems.get(bid),
+        )
+        fake_michelle = types.SimpleNamespace(GetBallpark=lambda: fake_bp)
+        fake_bm = types.SimpleNamespace(bookmarkMap={77702: types.SimpleNamespace(memo=long_bookmark_name)})
+        fake_sm_sp = types.SimpleNamespace(
+            services={"michelle": fake_michelle, "bookmarkSvc": fake_bm},
+            GetService=lambda n: fake_sm_sp.services.get(n),
+        )
+        with mock.patch.dict(builtins.__dict__, {"session": sess_sp, "sm": fake_sm_sp, "cfg": types.SimpleNamespace()}, clear=False), \
+             mock.patch.dict(sys.modules, {"blue": None, "uthread": None}, clear=False), \
+             mock.patch.object(hook, "__builtin__", types.SimpleNamespace(session=sess_sp, sm=fake_sm_sp, cfg=types.SimpleNamespace())), \
+             mock.patch.object(hook, "_get_uicore", return_value=None):
+            snap_sp = hook._get_state_snapshot(fake_sm_sp)
+        nb_names = [b["name"] for b in snap_sp["space"]["nearby_balls"]]
+        self.assertIn(long_station_name, nb_names)
+        self.assertIn(long_bookmark_name, snap_sp["bookmarks_state"]["names"])
+
 
 if __name__ == "__main__":
     unittest.main()

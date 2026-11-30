@@ -5875,7 +5875,7 @@ def _get_state_snapshot(sm):
                         "type_id": int(getattr(slim, "typeID", 0) or 0),
                         "group_id": int(getattr(slim, "groupID", 0) or 0),
                         "category_id": b_cat,
-                        "name": _safe_str(raw_bname, 48),
+                        "name": _safe_str(raw_bname, 128),
                         "distance_m": round(dist, 1),
                         "mode": int(getattr(b, "mode", -1)) if b is not None else -1,
                     }
@@ -6855,7 +6855,7 @@ def _get_state_snapshot(sm):
             if isinstance(bmap, dict):
                 bm_items = []
                 for bmid, bm in list(bmap.items())[:200]:
-                    bm_memo = _safe_str(getattr(bm, "memo", None) or getattr(bm, "name", "") or "", 64)
+                    bm_memo = _safe_str(getattr(bm, "memo", None) or getattr(bm, "name", "") or "", 128)
                     bm_items.append({"bookmark_id": int(bmid) if str(bmid).isdigit() else str(bmid), "name": bm_memo})
                 bookmarks_state["count"] = len(bmap)
                 bookmarks_state["items"] = bm_items

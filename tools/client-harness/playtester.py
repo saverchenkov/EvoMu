@@ -458,7 +458,8 @@ def _merge_ui_state_snapshots(
         return dict(fallback)
     if not _sessions_compatible_for_telemetry(primary, fallback):
         merged_compat: Dict[str, Any] = dict(primary)
-        p_skills = merged_compat.get("skills_state") if isinstance(merged_compat.get("skills_state"), dict) else {}
+        p_skills_raw = merged_compat.get("skills_state")
+        p_skills = dict(p_skills_raw) if isinstance(p_skills_raw, dict) else {}
         f_skills = fallback.get("skills_state") if isinstance(fallback.get("skills_state"), dict) else {}
         p_levels = p_skills.get("trained_skill_levels")
         f_levels = f_skills.get("trained_skill_levels")
@@ -466,7 +467,14 @@ def _merge_ui_state_snapshots(
             p_cid = _extract_snapshot_session_ids(primary).get("charid")
             f_cid = _extract_snapshot_session_ids(fallback).get("charid")
             if p_cid is None or f_cid is None or p_cid == f_cid:
-                merged_compat["skills_state"] = dict(f_skills)
+                for static_sk in ("trained_skill_levels", "injected_skill_types", "skill_required_skills"):
+                    p_sv = p_skills.get(static_sk)
+                    f_sv = f_skills.get(static_sk)
+                    p_empty = (not p_sv) if not isinstance(p_sv, dict) else (len(p_sv) == 0)
+                    f_pop = bool(f_sv) if not isinstance(f_sv, dict) else (len(f_sv) > 0)
+                    if p_empty and f_pop:
+                        p_skills[static_sk] = f_sv
+                merged_compat["skills_state"] = p_skills
         return merged_compat
 
     merged: Dict[str, Any] = dict(fallback)
@@ -532,6 +540,7 @@ def _merge_ui_state_snapshots(
                         p_inv[hk] = f_inv[hk]
             if bool(p_inv.get("item_metadata_truncated")):
                 p_inv["station_inventory_complete"] = False
+                p_inv["active_ship_inventory_complete"] = False
             for extra_ik in (
                 "drone_bay_capacity_m3",
                 "drone_bay_used_m3",
@@ -547,26 +556,13 @@ def _merge_ui_state_snapshots(
         if k == "skills_state" and isinstance(v, dict) and isinstance(fallback.get("skills_state"), dict):
             p_sk = dict(v)
             f_sk = fallback["skills_state"]
-            p_has_levels = (
-                isinstance(p_sk.get("trained_skill_levels"), dict)
-                and bool(p_sk.get("trained_skill_levels"))
-            )
-            f_has_levels = (
-                isinstance(f_sk.get("trained_skill_levels"), dict)
-                and bool(f_sk.get("trained_skill_levels"))
-            )
-            if f_has_levels and not p_has_levels:
-                continue
-            for extra_sk in ("injected_skill_types", "skill_required_skills"):
-                if not p_sk.get(extra_sk) and f_sk.get(extra_sk):
-                    p_sk[extra_sk] = f_sk[extra_sk]
-            if (
-                p_sk.get("queue_items") is None
-                or ((p_sk.get("queue_len") or 0) > 0 and not p_sk.get("queue_items"))
-            ) and f_sk.get("queue_items"):
-                p_sk["queue_items"] = f_sk["queue_items"]
-                if not p_sk.get("queue_len") and f_sk.get("queue_len"):
-                    p_sk["queue_len"] = f_sk["queue_len"]
+            for static_sk in ("trained_skill_levels", "injected_skill_types", "skill_required_skills"):
+                p_sv = p_sk.get(static_sk)
+                f_sv = f_sk.get(static_sk)
+                p_empty = (not p_sv) if not isinstance(p_sv, dict) else (len(p_sv) == 0)
+                f_pop = bool(f_sv) if not isinstance(f_sv, dict) else (len(f_sv) > 0)
+                if p_empty and f_pop:
+                    p_sk[static_sk] = f_sv
             merged[k] = p_sk
             continue
         merged[k] = v
@@ -7582,7 +7578,18 @@ class PlaytesterBugOracle:
 
         act = action if isinstance(action, dict) else {}
         act_type = str(act.get("type") or "").strip().lower() if act else ""
-        if canonical_key in ("WarpTooShort", "WarpDistanceTooClose", "WarpDestinationGone") and isinstance(flight_recorder, dict) and target_id is None:
+        has_explicit_warp_str_dest = bool(
+            meth_low in ("cmdwarptostuff", "cmdwarptostuffautopilot", "warptoobject", "warptolocation", "warptomember", "warptoagentinspace")
+            and args_tuple
+            and target_id is None
+            and bool(target_name)
+        )
+        if (
+            canonical_key in ("WarpTooShort", "WarpDistanceTooClose", "WarpDestinationGone")
+            and isinstance(flight_recorder, dict)
+            and target_id is None
+            and not has_explicit_warp_str_dest
+        ):
             target_id = cls._coerce_positive_int(flight_recorder.get("warp_target_id"))
         if act:
             if item_id is None:
@@ -7605,13 +7612,14 @@ class PlaytesterBugOracle:
                     d_act = _collect_id_list(act.get("drone_ids"))
                     if d_act:
                         launch_count = len(d_act)
-            if target_id is None:
+            if target_id is None and not has_explicit_warp_str_dest:
                 if canonical_key in ("WarpTooShort", "WarpDistanceTooClose", "WarpDestinationGone"):
                     target_id = cls._coerce_positive_int(
                         act.get("warp_target_id") or act.get("item_id") or act.get("target_id")
                     )
                 elif act_type in (
                     "warp_to",
+                    "warp_to_bookmark",
                     "space_command",
                     "lock_target",
                     "add_target",
@@ -7626,8 +7634,8 @@ class PlaytesterBugOracle:
                     target_id = cls._coerce_positive_int(act.get("item_id") or act.get("target_id"))
                 elif act.get("target_id") is not None:
                     target_id = cls._coerce_positive_int(act.get("target_id"))
-            act_target = str(act.get("target") or "").strip()
-            if canonical_key in ("WarpTooShort", "WarpDistanceTooClose", "WarpDestinationGone") and act_type in ("warp_to", "space_command", "click_widget", ""):
+            act_target = str(act.get("target") or act.get("target_name") or "").strip()
+            if canonical_key in ("WarpTooShort", "WarpDistanceTooClose", "WarpDestinationGone") and act_type in ("warp_to", "warp_to_bookmark", "space_command", "click_widget", ""):
                 act_dist = cls._coerce_finite_float(act.get("distance"))
                 if act_dist is not None and act_dist >= 0.0 and warp_min_range_m == 0.0:
                     warp_min_range_m = act_dist
@@ -7746,7 +7754,6 @@ class PlaytesterBugOracle:
             is_explicit_module_rpc
             or (module_id is not None)
             or bool(module_hint)
-            or ("launcher" in dict_vals)
             or is_module_frame
             or act_type == "activate_module"
         )
@@ -10207,7 +10214,8 @@ class PlaytesterBugOracle:
 
         meth_low = str(ctx.get("method") or "").strip().lower()
         w_kind = str(ctx.get("warp_stuff_kind") or "").strip().lower()
-        act_type = str((ctx.get("action") or {}).get("type") or "").strip().lower()
+        act = ctx.get("action") if isinstance(ctx.get("action"), dict) else {}
+        act_type = str(act.get("type") or "").strip().lower()
         trace_low = str(ctx.get("raw_trace_low") or "")
         if meth_low in ("warptomember", "warptoagentinspace", "warptolocation"):
             return False, None
@@ -10223,9 +10231,32 @@ class PlaytesterBugOracle:
             if act_type not in ("warp_to", "warp_to_bookmark") and not is_local_trace:
                 return False, None
 
+        ship_id = cls._coerce_positive_int(sess.get("shipid"))
         tgt_id, tgt_name, _, in_nearby, in_ov, _, _ = cls._resolve_space_target_ball(ui_state, ctx)
+        if tgt_id is not None and ship_id is not None and tgt_id == ship_id:
+            return False, None
         if tgt_id is not None and 750_000_000 <= tgt_id < 860_000_000:
             return False, None
+
+        has_bookmark_trace = (not meth_low) and bool(re.search(r"(?:\bin\s+|\(\d+\)\s+)warptobookmark\b", trace_low))
+        is_bookmark_source = bool(
+            (meth_low in ("cmdwarptostuff", "cmdwarptostuffautopilot") and w_kind == "bookmark")
+            or (
+                (not meth_low)
+                and (
+                    act_type == "warp_to_bookmark"
+                    or act.get("bookmark_id") is not None
+                    or str(act.get("target_kind") or "").strip().lower() == "bookmark"
+                    or has_bookmark_trace
+                )
+            )
+        )
+        if tgt_id is None:
+            if not is_bookmark_source:
+                return False, None
+            if not tgt_name or len(tgt_name.strip()) >= 48:
+                return False, None
+
         by_id = tgt_id is not None and not tgt_name
         if not cls._is_space_grid_complete(space, by_id=by_id) or (tgt_id is None and not tgt_name):
             return False, None
@@ -10754,22 +10785,27 @@ class PlaytesterBugOracle:
                 return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": "incompatible_slot_rack", "verified": True, "detail": raw_err[:240]}
             return False, None
 
+        has_slot_cue = (
+            any(tok in reason_low for tok in ("no slots", "no free", "no available", "slots full", "nofreeslot"))
+            or bool(re.search(r"\bno\s+\w*\s*slot", reason_low))
+        )
+
         client_rack = bay_rack or (item_rack if item_rack else None)
         if client_rack is not None:
             if err_rack is not None and err_rack != client_rack:
                 return False, None
             cap_v = cls._coerce_nonneg_int(rack_caps.get(client_rack))
-            if cap_v is not None and (cap_v == 0 or rack_counts[client_rack] >= cap_v):
+            if (
+                cap_v is not None
+                and (has_slot_cue or ("invalid slot" in reason_low and cap_v == 0))
+                and (cap_v == 0 or rack_counts[client_rack] >= cap_v)
+            ):
                 return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": f"{client_rack}_slots_full", "verified": True, "detail": raw_err[:240]}
             return False, None
 
         if "invalid slot" in reason_low:
             return False, None
 
-        has_slot_cue = (
-            any(tok in reason_low for tok in ("no slots", "no free", "no available", "slots full", "nofreeslot"))
-            or bool(re.search(r"\bno\s+\w*\s*slot", reason_low))
-        )
         if not has_slot_cue:
             return False, None
         req_racks = ["hi", "med", "low", "rig"]
