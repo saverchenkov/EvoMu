@@ -324,7 +324,13 @@ pub fn seed_incursion_for_constellation(
             ended_at_sec: None,
         },
     );
+    if let Some(prev) = reg.incursions.get(&constellation_id) {
+        for s in &prev.sites {
+            reg.incursion_site_participants.remove(&s.site_id);
+        }
+    }
     for s in &sites {
+        reg.incursion_site_participants.remove(&s.site_id);
         reg.incursion_site_waves.insert(
             s.site_id.clone(),
             crate::services::pve_incursion_lifecycle::IncursionSiteWaveMeta {
@@ -423,6 +429,10 @@ pub async fn process_incursion_site_completion_and_payout_core(
     }
     let now_unix = db.clock().now_unix_secs();
     let now_ft = ((now_unix + 11_644_473_600) * 10_000_000) as i64;
+    let caller_db_fleet_id = caller_char_id.and_then(|cid| {
+        db.with_snapshot(|s| s.characters.get(&cid).and_then(|c| c.fleet_id))
+    });
+    let eff_caller_fleet_id = caller_fleet_id.or(caller_db_fleet_id);
     let incursion_found = with_pve_special_reg_db(db, now_unix, |reg| {
         for (&cid, inc) in reg.incursions.iter_mut() {
             if inc.state == "Ended" || inc.state == "Withdrawing" {
@@ -478,14 +488,16 @@ pub async fn process_incursion_site_completion_and_payout_core(
                         ));
                     }
                     if let Some(killer_cid) = site.killer_char_id {
-                        let participant_allowed = caller_char_id.is_some_and(|cid_caller| {
-                            reg.incursion_site_participants
-                                .get(&site.site_id)
-                                .is_some_and(|ps| ps.contains(&cid_caller))
-                        });
+                        let participant_allowed = site.killer_fleet_id.is_none()
+                            && eff_caller_fleet_id.is_none()
+                            && caller_char_id.is_some_and(|cid_caller| {
+                                reg.incursion_site_participants
+                                    .get(&site.site_id)
+                                    .is_some_and(|ps| ps.contains(&cid_caller))
+                            });
                         let allowed = caller_char_id == Some(killer_cid)
                             || (site.killer_fleet_id.is_some()
-                                && site.killer_fleet_id == caller_fleet_id)
+                                && site.killer_fleet_id == eff_caller_fleet_id)
                             || participant_allowed;
                         if !allowed {
                             return Err(rpc_err(
@@ -548,23 +560,12 @@ pub async fn process_incursion_site_completion_and_payout_core(
         ));
     }
 
-    // Determine the participating fleet ID
-    let effective_fleet_id = caller_fleet_id
-        .or(site_killer_fleet_id)
-        .or_else(|| {
-            caller_char_id.and_then(|cid| {
-                db.with_snapshot(|s| s.characters.get(&cid).and_then(|c| c.fleet_id))
-            })
-        })
-        .or_else(|| {
-            db.with_snapshot(|s| {
-                recorded_participants
-                    .iter()
-                    .find_map(|pid| s.characters.get(pid).and_then(|c| c.fleet_id))
-            })
-        });
+    // Determine the participating fleet ID, prioritizing the attributed boss killer's fleet.
+    let effective_fleet_id = site_killer_fleet_id
+        .or(caller_fleet_id)
+        .or(caller_db_fleet_id);
 
-    // Determine raw pilots: candidate pilots or undocked characters in site_sys + recorded site participants
+    // Determine raw pilots: candidate pilots or all undocked characters in site_sys
     let raw_pilots: Vec<CharacterId> = if let Some(p) = candidate_pilots {
         if p.is_empty() {
             caller_char_id.map(|c| vec![c]).unwrap_or_default()
@@ -573,18 +574,11 @@ pub async fn process_incursion_site_completion_and_payout_core(
         }
     } else {
         db.with_snapshot(|snap| {
-            let mut pilots: Vec<CharacterId> = snap
-                .characters
+            snap.characters
                 .values()
                 .filter(|c| c.solar_system_id == target_sys && c.station_id.is_none() && c.structure_id.is_none())
                 .map(|c| c.character_id)
-                .collect();
-            for &pid in &recorded_participants {
-                if !pilots.contains(&pid) {
-                    pilots.push(pid);
-                }
-            }
-            pilots
+                .collect()
         })
     };
 
@@ -592,7 +586,7 @@ pub async fn process_incursion_site_completion_and_payout_core(
     unique_pilots.sort_unstable();
     unique_pilots.dedup();
 
-    // Verify each pilot: in space in site_sys, in the participating fleet or recorded site contributors, and on-grid with site
+    // Verify each pilot: in space in site_sys, in the winning fleet (or un-fleeted site contributors), and on-grid (`<= 500 km`)
     let mut verified_pilots: Vec<CharacterId> = Vec::new();
 
     for pid in unique_pilots {
@@ -604,14 +598,16 @@ pub async fn process_incursion_site_completion_and_payout_core(
             continue;
         }
 
-        // Fleet / participant membership check:
-        // If a fleet is active, reward fleet members or recorded site contributors.
-        // If un-fleeted, reward the caller or recorded site contributors.
-        // Unaffiliated third-party bystanders with no recorded site participation receive no payout.
-        let participant_member =
-            candidate_pilots.is_none() && recorded_participants.contains(&pid);
+        // Fleet / un-fleeted contributor membership check:
+        // When a fleet won the site, reward strictly on-grid members of that fleet.
+        // When un-fleeted, reward only the un-fleeted caller or un-fleeted recorded contributors.
+        // Rival fleets and unaffiliated zero-participation bystanders receive no payout.
+        let participant_member = effective_fleet_id.is_none()
+            && candidate_pilots.is_none()
+            && ch.fleet_id.is_none()
+            && recorded_participants.contains(&pid);
         if let Some(fid) = effective_fleet_id {
-            if ch.fleet_id != Some(fid) && !participant_member {
+            if ch.fleet_id != Some(fid) {
                 continue;
             }
         } else if let Some(cid) = caller_char_id {
@@ -643,28 +639,8 @@ pub async fn process_incursion_site_completion_and_payout_core(
         }
     }
 
-    // If all recorded contributors warped off-grid while remaining undocked in-system before the
-    // final kill settled, still credit eligible recorded site contributors rather than zeroing payout.
-    if verified_pilots.is_empty()
-        && candidate_pilots.is_none()
-        && !recorded_participants.is_empty()
-    {
-        for &pid in &recorded_participants {
-            let eligible = db.with_snapshot(|snap| {
-                snap.characters.get(&pid).is_some_and(|ch| {
-                    ch.solar_system_id == target_sys
-                        && ch.station_id.is_none()
-                        && ch.structure_id.is_none()
-                })
-            });
-            if eligible && !verified_pilots.contains(&pid) {
-                verified_pilots.push(pid);
-            }
-        }
-    }
-
-    // Even if verified_pilots is empty (e.g. off-grid killer or unattributed with no recorded
-    // contributors), advance/respawn wave with 0 ISK / 0 LP payout so the site does not stall.
+    // Even if verified_pilots is empty (e.g. off-grid kill or no eligible on-grid pilots),
+    // advance/respawn the wave with 0 ISK / 0 LP payout so the site does not stall.
     let concord_corp_id: i64 = 1_000_125;
     let effective_site_id = if !site_id.is_empty() {
         site_id.to_string()
@@ -793,6 +769,9 @@ pub async fn process_incursion_site_completion_and_payout_core(
                     sim_now
                         + crate::services::pve_incursion_lifecycle::INCURSION_WITHDRAWAL_DURATION_SEC,
                 );
+                for s in &inc.sites {
+                    reg.incursion_site_participants.remove(&s.site_id);
+                }
                 (None, None)
             } else {
                 let next_inf = (inc.influence - delta).max(0.0);

@@ -426,12 +426,16 @@ pub async fn handle_ess_link(
 
     enum AttemptLinkTxOutcome {
         ExpiredReserveLinkSevered,
-        DeferredError(BridgeRpcError),
+        DeferredError {
+            err: BridgeRpcError,
+            severed_other_char: Option<i64>,
+        },
         LinkedOrPaid {
             payout: f64,
             link_started_only: bool,
             unlocked_until_new: Option<u64>,
             reserve_terminated: bool,
+            severed_other_char: Option<i64>,
         },
     }
 
@@ -450,6 +454,8 @@ pub async fn handle_ess_link(
         // stale `pulses_remaining > 0` with `unlocked_until_unix == 0` to keep it permanently open.
         let mut is_unlocked = eff_unlocked_until > now_unix;
         let mut cleared_stale_unlock = false;
+        let mut severed_other_char: Option<i64> = None;
+        let mut consumed_new_key = false;
         if is_reserve {
             if let Some(other) = pulse_st.reserve_linked_character_id {
                 if other != char_id {
@@ -468,6 +474,7 @@ pub async fn handle_ess_link(
                         eff_unlocked_until = 0;
                         is_unlocked = false;
                         cleared_stale_unlock = true;
+                        severed_other_char = Some(other);
                     } else {
                         return Err(BridgeRpcError {
                             code: "EssReserveAlreadyLinked".into(),
@@ -554,7 +561,10 @@ pub async fn handle_ess_link(
                     Ok(v) => v,
                     Err(e) => {
                         if cleared_stale_unlock {
-                            return Ok(AttemptLinkTxOutcome::DeferredError(e));
+                            return Ok(AttemptLinkTxOutcome::DeferredError {
+                                err: e,
+                                severed_other_char,
+                            });
                         }
                         return Err(e);
                     }
@@ -573,6 +583,7 @@ pub async fn handle_ess_link(
                             message: e.to_string(),
                             client_error: None,
                         })?;
+                    consumed_new_key = true;
                 }
                 let new_until = now_unix + dur_mins * 60;
                 unlocked_until_new = Some(new_until);
@@ -598,11 +609,18 @@ pub async fn handle_ess_link(
             st.ess_main_bank.0
         };
         if bank_available <= 0 {
-            return Err(BridgeRpcError {
+            let err = BridgeRpcError {
                 code: "EssBankEmpty".into(),
                 message: format!("ESS Bank in system {sys_id} is empty"),
                 client_error: None,
-            });
+            };
+            if cleared_stale_unlock && !consumed_new_key {
+                return Ok(AttemptLinkTxOutcome::DeferredError {
+                    err,
+                    severed_other_char,
+                });
+            }
+            return Err(err);
         };
 
         if !already_linked {
@@ -623,6 +641,7 @@ pub async fn handle_ess_link(
                 link_started_only: true,
                 unlocked_until_new,
                 reserve_terminated: false,
+                severed_other_char,
             });
         }
         let start_tick = if is_reserve {
@@ -726,6 +745,7 @@ pub async fn handle_ess_link(
             link_started_only: false,
             unlocked_until_new,
             reserve_terminated,
+            severed_other_char,
         })
     })?;
 
@@ -744,13 +764,37 @@ pub async fn handle_ess_link(
                 eve_proto::ClientError::CustomInfo(msg),
             ));
         }
-        AttemptLinkTxOutcome::DeferredError(err) => return Err(err),
+        AttemptLinkTxOutcome::DeferredError {
+            err,
+            severed_other_char,
+        } => {
+            if let Some(other_cid) = severed_other_char {
+                super::notify_emitters_combat_ess_progression::emit_reserve_bank_player_link_disconnected(
+                    ctx,
+                    other_cid,
+                    sys_id,
+                    0,
+                );
+            }
+            return Err(err);
+        }
         AttemptLinkTxOutcome::LinkedOrPaid {
             payout,
             link_started_only,
             unlocked_until_new,
             reserve_terminated,
-        } => (payout, link_started_only, unlocked_until_new, reserve_terminated),
+            severed_other_char,
+        } => {
+            if let Some(other_cid) = severed_other_char {
+                super::notify_emitters_combat_ess_progression::emit_reserve_bank_player_link_disconnected(
+                    ctx,
+                    other_cid,
+                    sys_id,
+                    0,
+                );
+            }
+            (payout, link_started_only, unlocked_until_new, reserve_terminated)
+        }
     };
 
     if unlocked_until_new.is_some() {
