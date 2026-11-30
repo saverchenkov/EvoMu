@@ -855,6 +855,30 @@ pub struct AtomicActivateCycleOutcome {
     pub target_shield_boosted: f64,
 }
 
+#[derive(Clone, Debug, Default)]
+pub(in crate::system_actor) struct AdoptedColdProbes {
+    pub scanner: HashMap<i64, crate::router::ActiveScannerProbe>,
+    pub moon: Vec<crate::router::ActiveMoonSurveyProbe>,
+    pub scan_contexts: HashMap<
+        i64,
+        Vec<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>,
+    >,
+    pub scanner_epoch: u64,
+    pub moon_epoch: u64,
+}
+
+#[derive(Debug)]
+pub(in crate::system_actor) enum ColdProbeHandoffState {
+    Open(Option<AdoptedColdProbes>),
+    Closed,
+}
+
+impl Default for ColdProbeHandoffState {
+    fn default() -> Self {
+        Self::Open(None)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct SystemActorState {
     pub active_module_cycles: Vec<ActiveModuleCycle>,
@@ -863,6 +887,8 @@ pub(crate) struct SystemActorState {
     pub mining_cycles: HashMap<i64, crate::services::mining_cycle::ActiveMiningCycle>,
     /// Live scanner probes launched in this solar system (`#1541`).
     pub active_scanner_probes: HashMap<i64, crate::router::ActiveScannerProbe>,
+    /// Monotonic bulk-replacement epoch applied to `active_scanner_probes` (`#1541`, `G3Q-R2-P1-03`).
+    pub scanner_probe_epoch: u64,
     /// Ephemeral (`crash-lost`) per-character probe scan contexts in this solar system (`#1541`).
     pub(crate) active_probe_scan_contexts: HashMap<
         i64,
@@ -870,6 +896,10 @@ pub(crate) struct SystemActorState {
     >,
     /// Live moon survey probes launched in this solar system (`#1541`).
     pub active_moon_probes: Vec<crate::router::ActiveMoonSurveyProbe>,
+    /// Monotonic bulk-replacement epoch applied to `active_moon_probes` (`#1541`, `G3Q-R2-P1-03`).
+    pub moon_probe_epoch: u64,
+    /// Shared Cold -> Live handoff slot read inside `view_tx.send_modify` (`G3Q-R2-P1-01`).
+    pub(in crate::system_actor) pending_cold_probes: Option<Arc<std::sync::Mutex<ColdProbeHandoffState>>>,
     pub protection_registry: HashMap<BallId, ActorShipProtection>,
     pub pending_anchoring_disruptors: Vec<PendingAnchoringDisruptor>,
     pub active_nanite_repairs: Vec<ActiveNaniteRepair>,

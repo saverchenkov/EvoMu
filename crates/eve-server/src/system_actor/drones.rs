@@ -530,7 +530,12 @@ fn refresh_view_and_hibernation(
     super::celestials::update_system_hibernation_flag(st, bp, active_subscribers);
     let tidi = super::celestials::clamp_tidi_factor_bits(tidi_factor_bits);
     let next = super::SystemView::from_ballpark(bp, Some(st), tidi, None);
-    super::celestials::send_view_preserving_atomic_tidi(view_tx, tidi_factor_bits, next);
+    super::celestials::send_view_preserving_atomic_tidi(
+        view_tx,
+        tidi_factor_bits,
+        st.pending_cold_probes.as_deref(),
+        next,
+    );
 }
 
 #[inline]

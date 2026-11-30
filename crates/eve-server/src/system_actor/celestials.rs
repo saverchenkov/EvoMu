@@ -112,10 +112,36 @@ pub(crate) fn clamp_tidi_factor_bits(bits: &std::sync::atomic::AtomicU64) -> f64
 pub(in crate::system_actor) fn send_view_preserving_atomic_tidi(
     view_tx: &tokio::sync::watch::Sender<Arc<super::SystemView>>,
     tidi_factor_bits: &std::sync::atomic::AtomicU64,
+    pending_cold_probes: Option<&std::sync::Mutex<super::types::ColdProbeHandoffState>>,
     mut next: super::SystemView,
 ) {
     view_tx.send_modify(|v| {
         next.tidi_factor = clamp_tidi_factor_bits(tidi_factor_bits);
+        if let Some(handoff) = pending_cold_probes {
+            let guard = handoff.lock().unwrap_or_else(|e| e.into_inner());
+            if let super::types::ColdProbeHandoffState::Open(Some(ref pending)) = *guard {
+                for (&pid, probe) in &pending.scanner {
+                    next.active_scanner_probes
+                        .entry(pid)
+                        .or_insert_with(|| probe.clone());
+                }
+                for mp in &pending.moon {
+                    if !next
+                        .active_moon_probes
+                        .iter()
+                        .any(|existing| existing.probe_id == mp.probe_id)
+                    {
+                        next.active_moon_probes.push(mp.clone());
+                    }
+                }
+                for (&cid, ctxs) in &pending.scan_contexts {
+                    next.active_probe_scan_contexts
+                        .entry(cid)
+                        .or_default()
+                        .extend(ctxs.iter().cloned());
+                }
+            }
+        }
         *v = Arc::new(next);
     });
 }
@@ -2130,8 +2156,8 @@ impl SystemHandle {
             Ok(()) => true,
             Err(mpsc::error::TrySendError::Closed(_)) => false,
             Err(mpsc::error::TrySendError::Full(c)) => {
-                let _ = self.try_send_fire_and_forget_while_locked(label, c, &held);
-                true
+                self.try_send_fire_and_forget_while_locked(label, c, &held)
+                    .is_ok()
             }
         }
     }
@@ -2293,6 +2319,8 @@ pub struct SystemHandle {
     pub(crate) dynamic_ball_count: Arc<std::sync::atomic::AtomicUsize>,
     pub command_panics: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) pending_destroyed_balls: super::PendingDestroyedOutbox,
+    pub(in crate::system_actor) pending_cold_probes:
+        Arc<std::sync::Mutex<super::types::ColdProbeHandoffState>>,
     #[cfg(test)]
     pub(crate) panic_next_command_for_test: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]

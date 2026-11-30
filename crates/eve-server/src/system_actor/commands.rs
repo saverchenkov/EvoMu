@@ -1148,6 +1148,12 @@ pub enum SystemCommand {
         op: ScannerProbeMutOp,
         reply: oneshot::Sender<()>,
     },
+    /// Replaces this system's scanner probes with monotonic epoch guarding (`#1541`).
+    ReplaceScannerProbes {
+        probes: HashMap<i64, crate::router::ActiveScannerProbe>,
+        epoch: u64,
+        reply: oneshot::Sender<()>,
+    },
     /// Records an ephemeral per-character probe scan context on this live system actor (`#1541`).
     PushProbeScanContext {
         char_id: i64,
@@ -1191,19 +1197,11 @@ pub enum SystemCommand {
         now_unix: u64,
         reply: oneshot::Sender<Vec<crate::router::ActiveMoonSurveyProbe>>,
     },
-    /// Replaces this system's moon survey probes (rehydration / checkpoint restore, `#1541`).
+    /// Replaces this system's moon survey probes with monotonic epoch guarding (`#1541`).
     ReplaceMoonProbes {
         probes: Vec<crate::router::ActiveMoonSurveyProbe>,
+        epoch: u64,
         reply: oneshot::Sender<()>,
-    },
-    /// Atomically installs Cold probe maps drained into this actor upon `Live` slot publication (`#1541`).
-    AdoptColdProbes {
-        scanner: HashMap<i64, crate::router::ActiveScannerProbe>,
-        moon: Vec<crate::router::ActiveMoonSurveyProbe>,
-        scan_contexts: HashMap<
-            i64,
-            Vec<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>,
-        >,
     },
     /// Test-only exclusive access to actor `Ballpark` and `SystemActorState` through the mailbox (`#1342`).
     #[cfg(any(test, feature = "testkit"))]
@@ -1406,8 +1404,7 @@ impl SystemCommand {
                         park_optional_oneshot(reply)
                     }
                     Self::TrackModuleReloadSim { .. }
-                    | Self::CancelShipNaniteRepairs { .. }
-                    | Self::AdoptColdProbes { .. } => {
+                    | Self::CancelShipNaniteRepairs { .. } => {
                         None
                     }
                     #[cfg(any(test, feature = "testkit"))]
@@ -1633,6 +1630,7 @@ impl SystemCommand {
             RemoveMiningCycle,
             ClearMiningCycles,
             MutateScannerProbes,
+            ReplaceScannerProbes,
             PushProbeScanContext,
             TakeMatchingProbeScanContext,
             PruneProbeIdsFromScanContexts,

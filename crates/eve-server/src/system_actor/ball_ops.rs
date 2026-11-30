@@ -2317,6 +2317,9 @@ mod tests {
             dynamic_ball_count: Arc::new(AtomicUsize::new(0)),
             command_panics: Arc::new(AtomicU64::new(0)),
             pending_destroyed_balls: PendingDestroyedOutbox::default(),
+            pending_cold_probes: Arc::new(std::sync::Mutex::new(
+                crate::system_actor::types::ColdProbeHandoffState::default(),
+            )),
             panic_next_command_for_test: Arc::new(AtomicBool::new(false)),
             panic_on_command_countdown_for_test: Arc::new(AtomicUsize::new(0)),
             panic_after_destruction_for_test: Arc::new(AtomicBool::new(false)),

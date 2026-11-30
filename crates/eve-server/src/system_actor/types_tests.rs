@@ -621,6 +621,7 @@ fn system_command_all_variants_construct_and_match() {
             SystemCommand::RemoveMiningCycle { .. } => "RemoveMiningCycle",
             SystemCommand::ClearMiningCycles { .. } => "ClearMiningCycles",
             SystemCommand::MutateScannerProbes { .. } => "MutateScannerProbes",
+            SystemCommand::ReplaceScannerProbes { .. } => "ReplaceScannerProbes",
             SystemCommand::PushProbeScanContext { .. } => "PushProbeScanContext",
             SystemCommand::TakeMatchingProbeScanContext { .. } => "TakeMatchingProbeScanContext",
             SystemCommand::PruneProbeIdsFromScanContexts { .. } => "PruneProbeIdsFromScanContexts",
@@ -629,7 +630,6 @@ fn system_command_all_variants_construct_and_match() {
             SystemCommand::PushMoonProbe { .. } => "PushMoonProbe",
             SystemCommand::DrainArrivedMoonProbes { .. } => "DrainArrivedMoonProbes",
             SystemCommand::ReplaceMoonProbes { .. } => "ReplaceMoonProbes",
-            SystemCommand::AdoptColdProbes { .. } => "AdoptColdProbes",
             #[cfg(any(test, feature = "testkit"))]
             SystemCommand::TestAccess { .. } => "TestAccess",
         }
@@ -1654,12 +1654,13 @@ fn system_command_all_variants_construct_and_match() {
         },
         SystemCommand::ReplaceMoonProbes {
             probes: Vec::new(),
+            epoch: 0,
             reply: oneshot::channel().0,
         },
-        SystemCommand::AdoptColdProbes {
-            scanner: HashMap::new(),
-            moon: Vec::new(),
-            scan_contexts: HashMap::new(),
+        SystemCommand::ReplaceScannerProbes {
+            probes: std::collections::HashMap::new(),
+            epoch: 0,
+            reply: oneshot::channel().0,
         },
         #[cfg(any(test, feature = "testkit"))]
         SystemCommand::TestAccess {
@@ -1745,7 +1746,7 @@ fn system_command_all_variants_construct_and_match() {
     assert_eq!(tags[209], "PushMoonProbe");
     assert_eq!(tags[210], "DrainArrivedMoonProbes");
     assert_eq!(tags[211], "ReplaceMoonProbes");
-    assert_eq!(tags[212], "AdoptColdProbes");
+    assert_eq!(tags[212], "ReplaceScannerProbes");
     #[cfg(any(test, feature = "testkit"))]
     assert_eq!(tags[213], "TestAccess");
 }
@@ -1935,13 +1936,14 @@ fn system_command_may_mutate_system_view_classifies_reads_vs_writes() {
     .may_mutate_system_view());
     assert!(SystemCommand::ReplaceMoonProbes {
         probes: Vec::new(),
+        epoch: 0,
         reply: oneshot::channel().0,
     }
     .may_mutate_system_view());
-    assert!(SystemCommand::AdoptColdProbes {
-        scanner: std::collections::HashMap::new(),
-        moon: Vec::new(),
-        scan_contexts: std::collections::HashMap::new(),
+    assert!(SystemCommand::ReplaceScannerProbes {
+        probes: std::collections::HashMap::new(),
+        epoch: 0,
+        reply: oneshot::channel().0,
     }
     .may_mutate_system_view());
     assert!(SystemCommand::CleanupDestroyedFighter {
