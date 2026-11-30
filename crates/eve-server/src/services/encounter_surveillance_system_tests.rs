@@ -758,6 +758,180 @@ async fn cold_system_tick_ess_main_bank_links_severs_stale_link_without_spawning
     );
 }
 
+#[tokio::test]
+async fn test_reserve_bank_expiry_blocks_keyless_link_and_already_linked_payout() {
+    let (ctx, sess, char_id, ship_id, null_sys_id, ess_ball_id) = setup_nullsec_ess_ctx();
+    let base_now = 1_780_000_000_u64;
+    ctx.set_clock(Arc::new(eve_db::clock::VirtualServerClock::with_fixed_base(
+        base_now,
+    )));
+
+    let sys = ctx.systems.get_or_spawn(null_sys_id);
+    let _ = sys
+        .spawn_ball_with_combat(
+            Ball {
+                id: ship_id,
+                type_id: 600,
+                position: DVec3::new(1_000.0, 0.0, 0.0),
+                velocity: DVec3::ZERO,
+                max_velocity: 200.0,
+                inertia: 1.0,
+                mass: 10_000_000.0,
+                radius: 50.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            CombatState::new(),
+        )
+        .await;
+    let _ = sys
+        .spawn_ball_with_combat(
+            Ball {
+                id: ess_ball_id,
+                type_id: 32882,
+                position: DVec3::ZERO,
+                velocity: DVec3::ZERO,
+                max_velocity: 0.0,
+                inertia: 1.0,
+                mass: 1_000_000_000.0,
+                radius: 500.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            CombatState::new(),
+        )
+        .await;
+
+    // 1. Stale `unlocked_until_unix == 0 && pulses_remaining > 0` must NOT allow keyless linking.
+    ctx.db.with_mut_snapshot(|snap| {
+        crate::services::space_destiny::set_ess_reserve_pulses(
+            snap,
+            null_sys_id,
+            &crate::services::space_destiny::EssReservePulseState {
+                pulses_total: 15,
+                pulses_remaining: 5,
+                unlocked_until_unix: 0,
+                ..Default::default()
+            },
+        );
+    });
+    let stale_err = handle_ess_link(
+        &ctx,
+        &sess,
+        "AttemptLinkToReserveBank",
+        &[PyRep::Integer(ess_ball_id)],
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(stale_err.code, "MissingEssReserveSecurityKey");
+    ctx.db.with_snapshot(|snap| {
+        let pst = crate::services::space_destiny::get_ess_reserve_pulses(snap, null_sys_id);
+        assert_eq!(pst.pulses_remaining, 0);
+        assert_eq!(pst.pulses_total, 0);
+    });
+
+    // 2. Unlock with matching Sw 15m key, complete Pulse #1, expire window, tick, verify keyless rejection.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            992_001,
+            make_fighter_item(992_001, 57720, char_id, ship_id, InventoryFlag::Cargo, 1),
+        );
+    });
+    let start_ok = handle_ess_link(
+        &ctx,
+        &sess,
+        "AttemptLinkToReserveBank",
+        &[PyRep::Integer(ess_ball_id)],
+    )
+    .await
+    .expect("start reserve link with valid key");
+    assert_eq!(start_ok.dict_get("linkStartedOnly").and_then(|v| v.as_bool()), Some(true));
+    for _ in 0..6 {
+        let _ = sys.try_step_full_tick(1.0);
+    }
+    let pulse_1 = handle_ess_link(
+        &ctx,
+        &sess,
+        "AttemptLinkToReserveBank",
+        &[PyRep::Integer(ess_ball_id)],
+    )
+    .await
+    .expect("Pulse #1 completes after 5 ticks");
+    assert!(pulse_1.dict_get("stolenISK").and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0);
+
+    // Advance past the 15-minute unlock window and run the background sweep.
+    ctx.db.clock().advance_secs(16 * 60);
+    let _ = crate::services::pve_ess_reserve_banks::tick_ess_reserve_bank_links(
+        &ctx,
+        ctx.now_unix(),
+    )
+    .await;
+    let after_expiry_err = handle_ess_link(
+        &ctx,
+        &sess,
+        "AttemptLinkToReserveBank",
+        &[PyRep::Integer(ess_ball_id)],
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(after_expiry_err.code, "MissingEssReserveSecurityKey");
+
+    // 3. Already-linked pilot calling AttemptLinkToReserveBank after expiry is rejected and severed
+    //    without paying out or burning bank funds.
+    let exp_now = ctx.now_unix();
+    let bal_before = ctx.db.with_snapshot(|s| s.characters[&char_id].balance);
+    let bank_before = ctx.db.with_snapshot(|s| s.system_states[&null_sys_id].ess_reserve_bank);
+    ctx.db.with_mut_snapshot(|snap| {
+        crate::services::space_destiny::set_ess_reserve_pulses(
+            snap,
+            null_sys_id,
+            &crate::services::space_destiny::EssReservePulseState {
+                pulses_total: 15,
+                pulses_remaining: 4,
+                last_pulse_sec: None,
+                reserve_linked_character_id: Some(char_id),
+                reserve_link_started_tick: Some(0),
+                link_started_unix: Some(exp_now.saturating_sub(300)),
+                unlocked_until_unix: exp_now.saturating_sub(5),
+            },
+        );
+        snap.combat_crimewatch_state
+            .ess_reserve_unlocked_until
+            .insert(null_sys_id, exp_now.saturating_sub(5));
+    });
+    let expired_link_err = handle_ess_link(
+        &ctx,
+        &sess,
+        "AttemptLinkToReserveBank",
+        &[PyRep::Integer(ess_ball_id)],
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(expired_link_err.code, "EssReserveWindowExpired");
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.characters[&char_id].balance, bal_before);
+        assert_eq!(snap.system_states[&null_sys_id].ess_reserve_bank, bank_before);
+        let pst = crate::services::space_destiny::get_ess_reserve_pulses(snap, null_sys_id);
+        assert_eq!(pst.reserve_linked_character_id, None);
+        assert_eq!(pst.unlocked_until_unix, 0);
+        assert_eq!(pst.pulses_remaining, 0);
+        assert_eq!(
+            snap.combat_crimewatch_state
+                .ess_reserve_unlocked_until
+                .get(&null_sys_id)
+                .copied(),
+            None
+        );
+        assert!(crate::services::pve_ess_reserve_banks::ensure_ess_reserve_bank_not_already_unlocked(
+            snap,
+            null_sys_id,
+            exp_now,
+            0,
+        )
+        .is_ok());
+    });
+}
+
 #[cfg(test)]
 #[path = "encounter_surveillance_system_extra_unit_tests.rs"]
 mod encounter_surveillance_system_extra_unit_tests;

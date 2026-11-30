@@ -687,3 +687,153 @@ async fn call_component_from_client_item_trader_validation_and_trade_execution()
         .expect("ProcessTrade succeeds");
     assert!(matches!(trade_ok, PyRep::Tuple(_)));
 }
+
+#[tokio::test]
+async fn request_unlock_reserve_bank_empty_bank_preserves_key() {
+    let mut ctx = test_ctx();
+    let null_sys = ctx
+        .sde
+        .solar_systems
+        .values()
+        .find(|s| s.security_status <= -0.5 && s.solar_system_id < 31_000_000)
+        .map(|s| s.solar_system_id)
+        .expect("null-sec system in sde");
+    let key_tid = match crate::services::encounter_surveillance_system::system_ess_quadrant(
+        &ctx.sde, null_sys,
+    ) {
+        crate::services::encounter_surveillance_system::EssQuadrant::Nw => 57714_u32,
+        crate::services::encounter_surveillance_system::EssQuadrant::Ne => 57716_u32,
+        crate::services::encounter_surveillance_system::EssQuadrant::Se => 57717_u32,
+        crate::services::encounter_surveillance_system::EssQuadrant::Sw => 57720_u32,
+    };
+    let mut key_type = ctx
+        .sde
+        .types
+        .values()
+        .next()
+        .cloned()
+        .expect("SDE has base type");
+    key_type.type_id = key_tid;
+    key_type.group_id = 4102;
+    key_type.category_id = 17;
+    key_type.name = "ESS Reserve Security Key".into();
+    Arc::make_mut(&mut ctx.sde).types.insert(key_tid, key_type);
+
+    let char_id = 90_000_001_i64;
+    let ship_id = 889_101_i64;
+    let key_item_id = 889_102_i64;
+    let sys_h = ctx.systems.get_or_spawn(null_sys);
+    let beacon_id = 820_000_000 + i64::from(null_sys);
+    let ess_ball = sys_h
+        .list_balls()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .find(|b| b.id == beacon_id || b.type_id == 32882 || b.type_id == 56002);
+    let ess_pos = match ess_ball {
+        Some(b) => b.position,
+        None => {
+            let _ = sys_h
+                .spawn_ball(Ball {
+                    id: beacon_id,
+                    type_id: 32882,
+                    position: DVec3::ZERO,
+                    velocity: DVec3::ZERO,
+                    max_velocity: 0.0,
+                    inertia: 1.0,
+                    mass: 1_000_000_000.0,
+                    radius: 500.0,
+                    speed_fraction: 0.0,
+                    mode: MovementMode::Stop,
+                })
+                .await;
+            DVec3::ZERO
+        }
+    };
+    let _ = sys_h
+        .spawn_ball(Ball {
+            id: ship_id,
+            type_id: 587,
+            position: ess_pos + DVec3::new(1_000.0, 0.0, 0.0),
+            velocity: DVec3::ZERO,
+            max_velocity: 300.0,
+            inertia: 1.0,
+            mass: 1_000_000.0,
+            radius: 40.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Stop,
+        })
+        .await;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = null_sys;
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.active_ship_id = ship_id;
+        }
+        snap.system_states.insert(
+            null_sys,
+            eve_db::SystemDynamicState {
+                solar_system_id: null_sys,
+                ess_main_bank: IskCents::from_isk(10_000_000),
+                ess_reserve_bank: IskCents(0),
+                ..eve_db::SystemDynamicState::default()
+            },
+        );
+        set_ess_reserve_pulses(snap, null_sys, &EssReservePulseState::default());
+        snap.combat_crimewatch_state
+            .ess_reserve_unlocked_until
+            .remove(&null_sys);
+        put_item(
+            snap,
+            ship_id,
+            587,
+            char_id,
+            i64::from(null_sys),
+            InventoryFlag::None,
+            1,
+            true,
+        );
+        put_item(
+            snap,
+            key_item_id,
+            key_tid,
+            char_id,
+            ship_id,
+            InventoryFlag::Cargo,
+            1,
+            false,
+        );
+    });
+
+    let mut null_sess = make_session(char_id, 98_000_001, Some(null_sys), Some(ship_id), 0);
+    let err = handle(
+        &ctx,
+        &mut null_sess,
+        None,
+        "essMgr",
+        "RequestUnlockReserveBank",
+        &[PyRep::Integer(key_item_id)],
+        &HashMap::new(),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(err.code, "EssBankEmpty");
+
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.items.get(&key_item_id).map(|i| i.quantity), Some(1));
+        let pst = get_ess_reserve_pulses(snap, null_sys);
+        assert_eq!(pst.unlocked_until_unix, 0);
+        assert_eq!(pst.pulses_remaining, 0);
+        assert_eq!(pst.pulses_total, 0);
+        assert_eq!(
+            snap.combat_crimewatch_state
+                .ess_reserve_unlocked_until
+                .get(&null_sys)
+                .copied(),
+            None
+        );
+    });
+}

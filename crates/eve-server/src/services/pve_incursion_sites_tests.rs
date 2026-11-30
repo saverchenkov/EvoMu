@@ -811,3 +811,393 @@ async fn incursion_mothership_unlock_leaves_cold_hq_system_cold_without_preclaim
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_incursion_completion_rejects_ended_or_withdrawing_without_panicking_or_mutating() {
+    let ctx = build_test_ctx();
+    let cid = eligible_incursion_constellations(&ctx)[0].0;
+    let inc = with_pve_special_reg(&ctx, |reg| {
+        reg.initialized = true;
+        seed_incursion_for_constellation(&ctx, reg, cid);
+        reg.incursions[&cid].clone()
+    });
+    let vg_site = inc.sites.iter().find(|s| s.tier == "Vanguard").unwrap().clone();
+    let ms_site = inc.sites.iter().find(|s| s.tier == "Mothership").unwrap().clone();
+
+    let pilot_id = 92_910_001_i64;
+    insert_in_space_pilot(
+        &ctx,
+        pilot_id,
+        vg_site.solar_system_id,
+        None,
+        DVec3::from_array(vg_site.position),
+        0.0,
+    );
+    let _vg_handle = ctx.systems.get_or_spawn(vg_site.solar_system_id);
+    let _ms_handle = ctx.systems.get_or_spawn(ms_site.solar_system_id);
+
+    // 1. Ended / Withdrawing incursions reject cleanly without panic or wallet/LP mutation.
+    with_pve_special_reg(&ctx, |reg| {
+        let inc_m = reg.incursions.get_mut(&cid).unwrap();
+        inc_m.state = "Withdrawing".into();
+        let site = inc_m
+            .sites
+            .iter_mut()
+            .find(|s| s.site_id == vg_site.site_id)
+            .unwrap();
+        site.boss_destroyed = true;
+        for e in &mut site.escort_spawns {
+            e.destroyed = true;
+        }
+        reg.incursion_site_waves
+            .get_mut(&vg_site.site_id)
+            .unwrap()
+            .current_wave = 3;
+    });
+    let withdraw_err = process_incursion_site_completion_and_payout(
+        &ctx,
+        Some(pilot_id),
+        None,
+        vg_site.solar_system_id,
+        &vg_site.site_id,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(withdraw_err.code, "IncursionSiteNotFound");
+
+    with_pve_special_reg(&ctx, |reg| {
+        reg.incursions.get_mut(&cid).unwrap().state = "Ended".into();
+    });
+    let ended_err = process_incursion_site_completion_and_payout(
+        &ctx,
+        Some(pilot_id),
+        None,
+        vg_site.solar_system_id,
+        &vg_site.site_id,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(ended_err.code, "IncursionSiteNotFound");
+
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.characters[&pilot_id].balance, IskCents::from_isk(1_000_000));
+        assert!(snap.wallet_journal.is_empty());
+        assert!(snap.pve_special_sites.incursion_lp_logs.is_empty());
+    });
+
+    // 2. Concurrent Mothership completion attempts credit exactly once; second call fails cleanly
+    //    inside commit TX (`IncursionEnded`) or pre-check (`IncursionSiteNotFound`) without double-pay.
+    let ms_pilot = 92_910_002_i64;
+    insert_in_space_pilot(
+        &ctx,
+        ms_pilot,
+        ms_site.solar_system_id,
+        None,
+        DVec3::from_array(ms_site.position),
+        0.0,
+    );
+    with_pve_special_reg(&ctx, |reg| {
+        let inc_m = reg.incursions.get_mut(&cid).unwrap();
+        inc_m.state = "Established".into();
+        inc_m.influence = 0.0;
+        inc_m.mothership_spawned = true;
+        inc_m.lockout_until_filetime = None;
+        let ms = inc_m
+            .sites
+            .iter_mut()
+            .find(|s| s.site_id == ms_site.site_id)
+            .unwrap();
+        ms.boss_destroyed = true;
+        for e in &mut ms.escort_spawns {
+            e.destroyed = true;
+        }
+    });
+    let (res_a, res_b) = tokio::join!(
+        process_incursion_site_completion_and_payout(
+            &ctx,
+            Some(ms_pilot),
+            None,
+            ms_site.solar_system_id,
+            &ms_site.site_id,
+            None,
+        ),
+        process_incursion_site_completion_and_payout(
+            &ctx,
+            Some(ms_pilot),
+            None,
+            ms_site.solar_system_id,
+            &ms_site.site_id,
+            None,
+        ),
+    );
+    let (ok_res, err_res) = match (res_a, res_b) {
+        (Ok(ok), Err(e)) | (Err(e), Ok(ok)) => (ok, e),
+        other => panic!("expected exactly one Ok and one Err on concurrent finale, got {other:?}"),
+    };
+    assert!(matches!(
+        err_res.code.as_str(),
+        "IncursionEnded" | "IncursionSiteNotFound"
+    ));
+    assert!(ok_res.isk_per_pilot > 0);
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(
+            snap.characters[&ms_pilot].balance,
+            IskCents::from_isk(1_000_000 + ok_res.isk_per_pilot)
+        );
+        assert_eq!(snap.wallet_journal.len(), 1);
+        assert_eq!(
+            snap.pve_special_sites
+                .incursion_lp_logs
+                .get(&ms_pilot)
+                .map(|v| v.len()),
+            Some(1)
+        );
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_incursion_atomic_single_tx_journal_timestamps_lp_logs_and_auto_account_change() {
+    let ctx = build_test_ctx();
+    let cid = eligible_incursion_constellations(&ctx)[0].0;
+    let inc = with_pve_special_reg(&ctx, |reg| {
+        reg.initialized = true;
+        seed_incursion_for_constellation(&ctx, reg, cid);
+        reg.incursions[&cid].clone()
+    });
+    let vg_site = inc.sites.iter().find(|s| s.tier == "Vanguard").unwrap().clone();
+    let pilot_id = 92_920_001_i64;
+    let fleet_id = 888_i64;
+    insert_in_space_pilot(
+        &ctx,
+        pilot_id,
+        vg_site.solar_system_id,
+        Some(fleet_id),
+        DVec3::from_array(vg_site.position),
+        0.0,
+    );
+    let uid = ctx.db.with_snapshot(|s| s.characters[&pilot_id].user_id);
+    ctx.db
+        .acquire_online_lock(uid, 94_001, Some(pilot_id), true, 1_800_000_000)
+        .expect("register online session for OnAccountChange");
+    let _ = ctx.drain_notifications_for_char(pilot_id);
+
+    let _vg_handle = ctx.systems.get_or_spawn(vg_site.solar_system_id);
+    with_pve_special_reg(&ctx, |reg| {
+        let s = reg
+            .incursions
+            .get_mut(&cid)
+            .unwrap()
+            .sites
+            .iter_mut()
+            .find(|s| s.site_id == vg_site.site_id)
+            .unwrap();
+        s.boss_destroyed = true;
+        for e in &mut s.escort_spawns {
+            e.destroyed = true;
+        }
+        reg.incursion_site_waves
+            .get_mut(&vg_site.site_id)
+            .unwrap()
+            .current_wave = 3;
+        reg.incursion_site_participants
+            .insert(vg_site.site_id.clone(), vec![pilot_id]);
+    });
+
+    let res = process_incursion_site_completion_and_payout(
+        &ctx,
+        Some(pilot_id),
+        Some(fleet_id),
+        vg_site.solar_system_id,
+        &vg_site.site_id,
+        None,
+    )
+    .await
+    .expect("incursion site completion succeeds");
+    assert!(res.isk_per_pilot > 0);
+    assert!(res.concord_lp_per_pilot > 0);
+
+    let expected_ts = ctx.db.clock().now_unix_secs();
+    ctx.db.with_snapshot(|snap| {
+        let ch = &snap.characters[&pilot_id];
+        assert_eq!(ch.balance, IskCents::from_isk(1_000_000 + res.isk_per_pilot));
+        assert_eq!(ch.loyalty_points.get(&1_000_125).copied(), Some(res.concord_lp_per_pilot));
+        assert_eq!(snap.wallet_journal.len(), 1);
+        let j_entry = &snap.wallet_journal[0];
+        assert_eq!(j_entry.character_id, pilot_id);
+        assert_eq!(j_entry.entry_type, "CorporateRewardPayout");
+        assert_eq!(
+            snap.wallet_journal_timestamps.get(&j_entry.entry_id).copied(),
+            Some(expected_ts)
+        );
+        let logs = snap
+            .pve_special_sites
+            .incursion_lp_logs
+            .get(&pilot_id)
+            .expect("LP log recorded atomically");
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].isk_earned, res.isk_per_pilot);
+        assert_eq!(logs[0].concord_lp_earned, res.concord_lp_per_pilot);
+        assert!(
+            !snap
+                .pve_special_sites
+                .incursion_site_participants
+                .contains_key(&vg_site.site_id),
+            "site participant registry must be cleared after completion"
+        );
+        assert!(snap.incursions.contains_key(&cid));
+    });
+
+    let notifs = ctx.drain_notifications_for_char(pilot_id);
+    assert!(
+        notifs.iter().any(|n| n.event == "OnAccountChange"),
+        "DeltaProjection listener must deliver OnAccountChange on committed ISK credit: {notifs:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_incursion_participant_tracking_credits_contributors_and_excludes_bystanders() {
+    let ctx = build_test_ctx();
+    let cid = eligible_incursion_constellations(&ctx)[0].0;
+    let inc = with_pve_special_reg(&ctx, |reg| {
+        reg.initialized = true;
+        seed_incursion_for_constellation(&ctx, reg, cid);
+        reg.incursions[&cid].clone()
+    });
+    let vg_site = inc.sites.iter().find(|s| s.tier == "Vanguard").unwrap().clone();
+    let sys_id = vg_site.solar_system_id;
+    let site_pos = DVec3::from_array(vg_site.position);
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+
+    with_pve_special_reg(&ctx, |reg| {
+        reg.incursion_site_waves
+            .get_mut(&vg_site.site_id)
+            .unwrap()
+            .current_wave = 3;
+    });
+
+    let boss_killer = 92_930_001_i64;
+    let escort_killer = 92_930_002_i64;
+    let bystander = 92_930_003_i64;
+    let boss_ship = insert_in_space_pilot(&ctx, boss_killer, sys_id, None, site_pos, 0.0);
+    let _escort_ship = insert_in_space_pilot(&ctx, escort_killer, sys_id, None, site_pos, 0.0);
+    let _bystander_ship = insert_in_space_pilot(&ctx, bystander, sys_id, None, site_pos, 0.0);
+
+    // 1. Boss killed first by non-fleeted `boss_killer`, then `boss_killer` warps off-grid
+    //    while remaining undocked in system, and `escort_killer` clears remaining escorts.
+    assert!(
+        on_incursion_boss_destroyed(&ctx, sys_id, vg_site.boss_npc_ball_id, Some(boss_killer))
+            .await
+            .is_none()
+    );
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(
+            snap.pve_special_sites
+                .incursion_site_participants
+                .get(&vg_site.site_id)
+                .cloned(),
+            Some(vec![boss_killer])
+        );
+    });
+    ctx.db.with_mut_snapshot(|snap| {
+        let off = site_pos + DVec3::new(600_000.0, 0.0, 0.0);
+        snap.item_positions.insert(boss_ship, [off.x, off.y, off.z]);
+    });
+
+    let esc_count = vg_site.escort_spawns.len();
+    assert!(esc_count >= 2, "Vanguard encounter has multiple escorts");
+    let mut final_res = None;
+    for (idx, esc) in vg_site.escort_spawns.iter().enumerate() {
+        let _ = sys_handle.remove_ball(esc.npc_ball_id).await;
+        let out = on_incursion_boss_destroyed(&ctx, sys_id, esc.npc_ball_id, Some(escort_killer)).await;
+        if idx + 1 < esc_count {
+            assert!(out.is_none());
+        } else {
+            final_res = Some(out.expect("last escort completes site").expect("payout ok"));
+        }
+    }
+    let fin = final_res.expect("completion result");
+    assert!(fin.isk_per_pilot > 0);
+    assert!(fin.concord_lp_per_pilot > 0);
+    ctx.db.with_snapshot(|snap| {
+        assert!(
+            snap.characters[&escort_killer].balance > IskCents::from_isk(1_000_000),
+            "on-grid escort contributor must receive payout"
+        );
+        assert_eq!(
+            snap.characters[&bystander].balance,
+            IskCents::from_isk(1_000_000),
+            "unaffiliated bystander must receive 0 ISK"
+        );
+        assert!(snap.characters[&bystander].loyalty_points.is_empty());
+        assert!(
+            !snap
+                .pve_special_sites
+                .incursion_site_participants
+                .contains_key(&vg_site.site_id)
+        );
+    });
+
+    // 2. If all contributors warped off-grid (still undocked in-system) when final kill settles,
+    //    contributor still receives payout instead of 0 ISK / 0 LP while bystander gets 0.
+    let vg_site_2 = with_pve_special_reg(&ctx, |reg| {
+        reg.incursions[&cid]
+            .sites
+            .iter()
+            .find(|s| s.tier == "Vanguard")
+            .unwrap()
+            .clone()
+    });
+    with_pve_special_reg(&ctx, |reg| {
+        reg.incursion_site_waves
+            .get_mut(&vg_site_2.site_id)
+            .unwrap()
+            .current_wave = 3;
+        let s = reg
+            .incursions
+            .get_mut(&cid)
+            .unwrap()
+            .sites
+            .iter_mut()
+            .find(|s| s.site_id == vg_site_2.site_id)
+            .unwrap();
+        for (i, e) in s.escort_spawns.iter_mut().enumerate() {
+            if i + 1 < vg_site_2.escort_spawns.len() {
+                e.destroyed = true;
+            }
+        }
+    });
+    let solo_contributor = 92_930_004_i64;
+    let solo_bystander = 92_930_005_i64;
+    let pos2 = DVec3::from_array(vg_site_2.position);
+    let solo_ship = insert_in_space_pilot(&ctx, solo_contributor, sys_id, None, pos2, 0.0);
+    let _byst_ship2 = insert_in_space_pilot(&ctx, solo_bystander, sys_id, None, pos2, 0.0);
+    assert!(
+        on_incursion_boss_destroyed(
+            &ctx,
+            sys_id,
+            vg_site_2.boss_npc_ball_id,
+            Some(solo_contributor)
+        )
+        .await
+        .is_none()
+    );
+    ctx.db.with_mut_snapshot(|snap| {
+        let off = pos2 + DVec3::new(650_000.0, 0.0, 0.0);
+        snap.item_positions.insert(solo_ship, [off.x, off.y, off.z]);
+    });
+    let last_esc_2 = vg_site_2.escort_spawns.last().unwrap().npc_ball_id;
+    let offgrid_fin = on_incursion_boss_destroyed(&ctx, sys_id, last_esc_2, None)
+        .await
+        .expect("last escort completes site")
+        .expect("off-grid contributor fallback pays out");
+    assert!(offgrid_fin.isk_per_pilot > 0);
+    ctx.db.with_snapshot(|snap| {
+        assert!(snap.characters[&solo_contributor].balance > IskCents::from_isk(1_000_000));
+        assert_eq!(
+            snap.characters[&solo_bystander].balance,
+            IskCents::from_isk(1_000_000)
+        );
+    });
+}
