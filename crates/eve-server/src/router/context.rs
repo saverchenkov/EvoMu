@@ -397,6 +397,7 @@ impl ServerContext {
         self.next_fighter_res_id.fetch_sub(1, Ordering::Relaxed)
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn next_probe_reservation_id(&self) -> i64 {
         self.next_probe_res_id.fetch_sub(1, Ordering::Relaxed)

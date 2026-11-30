@@ -64,12 +64,15 @@ pub fn probes_snapshot(ctx: &ServerContext) -> HashMap<i64, ActiveScannerProbe> 
     ctx.systems.snapshot_all_scanner_probes()
 }
 
-/// Returns all currently tracked scanner probe IDs.
+/// Returns the sorted IDs of all tracked active scanner probes.
 pub fn probe_ids(ctx: &ServerContext) -> Vec<i64> {
-    ctx.systems
+    let mut ids: Vec<i64> = ctx
+        .systems
         .snapshot_all_scanner_probes()
         .into_keys()
-        .collect()
+        .collect();
+    ids.sort_unstable();
+    ids
 }
 
 /// Mutates an existing [`ActiveScannerProbe`] in place if present, returning `true` if found.

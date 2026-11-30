@@ -2060,26 +2060,12 @@ impl SystemHandle {
         .await
     }
 
-    fn send_cmd_sync_or_fire_and_forget<P>(
+    fn try_send_fire_and_forget_while_locked(
         &self,
         label: &'static str,
-        payload: P,
-        make_cmd: impl FnOnce(P, oneshot::Sender<Result<(), String>>) -> SystemCommand,
-        direct_fn: impl FnOnce(&mut super::ball_ops::BallOpsCtx<'_>, P) -> Result<(), String>,
+        cmd: SystemCommand,
+        held: &[u16],
     ) -> Result<(), String> {
-        let held = eve_db::lock_rank::held_lock_ranks();
-        if held.is_empty() {
-            return super::ball_ops::dispatch_actor_sync_with_deadline(
-                self,
-                label,
-                ACTOR_CMD_TIMEOUT,
-                payload,
-                make_cmd,
-                direct_fn,
-            );
-        }
-        let (reply_tx, _reply_rx) = oneshot::channel();
-        let cmd = make_cmd(payload, reply_tx);
         match self.try_send_actor_cmd(cmd) {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -2116,6 +2102,53 @@ impl SystemHandle {
                 }
             }
         }
+    }
+
+    pub(in crate::system_actor) fn send_unit_cmd_sync_or_fire_and_forget<P>(
+        &self,
+        label: &'static str,
+        payload: P,
+        make_cmd: impl FnOnce(P, oneshot::Sender<()>) -> SystemCommand,
+        direct_fn: impl FnOnce(&mut super::ball_ops::BallOpsCtx<'_>, P),
+    ) {
+        let held = eve_db::lock_rank::held_lock_ranks();
+        if held.is_empty() {
+            let _ = super::ball_ops::dispatch_actor_sync_reply_with_deadline(
+                self,
+                label,
+                ACTOR_CMD_TIMEOUT,
+                payload,
+                make_cmd,
+                direct_fn,
+            );
+            return;
+        }
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        let cmd = make_cmd(payload, reply_tx);
+        let _ = self.try_send_fire_and_forget_while_locked(label, cmd, &held);
+    }
+
+    fn send_cmd_sync_or_fire_and_forget<P>(
+        &self,
+        label: &'static str,
+        payload: P,
+        make_cmd: impl FnOnce(P, oneshot::Sender<Result<(), String>>) -> SystemCommand,
+        direct_fn: impl FnOnce(&mut super::ball_ops::BallOpsCtx<'_>, P) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let held = eve_db::lock_rank::held_lock_ranks();
+        if held.is_empty() {
+            return super::ball_ops::dispatch_actor_sync_with_deadline(
+                self,
+                label,
+                ACTOR_CMD_TIMEOUT,
+                payload,
+                make_cmd,
+                direct_fn,
+            );
+        }
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        let cmd = make_cmd(payload, reply_tx);
+        self.try_send_fire_and_forget_while_locked(label, cmd, &held)
     }
 
     pub fn clear_tactical_runtime_sync(&self) -> Result<(), String> {

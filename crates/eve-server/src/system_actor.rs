@@ -63,7 +63,7 @@ pub(in crate::system_actor) use eve_destiny::{Ball, BallId, Ballpark, DestinyEve
 pub(in crate::system_actor) use eve_proto::PyRep;
 pub(in crate::system_actor) use eve_sde::{SdeRegistry, SolarSystemId};
 pub(in crate::system_actor) use glam::DVec3;
-pub(in crate::system_actor) use std::collections::HashMap;
+pub(in crate::system_actor) use std::collections::{HashMap, HashSet};
 pub(in crate::system_actor) use std::sync::Arc;
 pub(in crate::system_actor) use tokio::sync::{broadcast, mpsc};
 
@@ -3515,7 +3515,9 @@ impl SystemRegistry {
     /// Clears all ephemeral probe scan contexts across live system actors (`#1541`).
     pub fn clear_all_probe_scan_contexts_sync(&self) {
         for (_, handle) in self.active_system_handles() {
-            handle.clear_probe_scan_contexts_sync();
+            if !handle.view().active_probe_scan_contexts.is_empty() {
+                handle.clear_probe_scan_contexts_sync();
+            }
         }
     }
 
@@ -3607,7 +3609,10 @@ impl SystemRegistry {
         let mut live_sys_ids = HashSet::with_capacity(handles.len());
         for (sys_id, handle) in handles {
             live_sys_ids.insert(sys_id);
-            handle.replace_moon_probes_sync(by_sys.remove(&sys_id).unwrap_or_default());
+            let next = by_sys.remove(&sys_id).unwrap_or_default();
+            if !next.is_empty() || !handle.view().active_moon_probes.is_empty() {
+                handle.replace_moon_probes_sync(next);
+            }
         }
         let mut cold = self
             .cold_moon_probes
@@ -4292,8 +4297,9 @@ impl SystemRegistry {
             actor_state.active_scanner_probes = cold_scanner;
             actor_state.active_moon_probes = cold_moon;
             view_tx.send_modify(|v| {
-                v.active_scanner_probes = actor_state.active_scanner_probes.clone();
-                v.active_moon_probes = actor_state.active_moon_probes.clone();
+                let view = Arc::make_mut(v);
+                view.active_scanner_probes = actor_state.active_scanner_probes.clone();
+                view.active_moon_probes = actor_state.active_moon_probes.clone();
             });
         }
         let (ct_driver, actor_rt_handle, ct_sentinel) = match rt_handle.runtime_flavor() {

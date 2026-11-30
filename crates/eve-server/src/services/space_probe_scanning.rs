@@ -16,6 +16,7 @@ use eve_proto::{BridgeRpcError, PyRep};
 use eve_sde::SolarSystemId;
 use glam::DVec3;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 pub const PROBE_STATE_INACTIVE: i32 = 0; pub const PROBE_STATE_IDLE: i32 = 1; pub const PROBE_STATE_MOVING: i32 = 2;
 pub const PROBE_STATE_WARPING: i32 = 3; pub const PROBE_STATE_SCANNING: i32 = 4; pub const PROBE_STATE_RETURNING: i32 = 5;
@@ -2399,21 +2400,11 @@ async fn handle_recover_probes(
             }
             if list.is_empty() {
                 explicit_empty_list = true;
-            } else if let Some(not_found_pid) =
-                ctx.systems.read_scanner_probes_for_system_with(sys_id, |map| {
-                    for &pid in &target_probe_ids {
-                        if let Some(p) = map.get(&pid) {
-                            if p.owner_char_id != char_id
-                                || p.solar_system_id != sys_id
-                                || p.state <= 0
-                            {
-                                return Some(pid);
-                            }
-                        }
-                    }
-                    None
+            } else if let Some(not_found_pid) = target_probe_ids.iter().copied().find(|&pid| {
+                ctx.systems.get_scanner_probe(pid).is_some_and(|p| {
+                    p.owner_char_id != char_id || p.solar_system_id != sys_id || p.state <= 0
                 })
-            {
+            }) {
                 let msg = format!("Scanner probe {not_found_pid} not found");
                 return Some(Err(BridgeRpcError::with_client_error(
                     "ProbeNotFound",
@@ -2853,19 +2844,17 @@ async fn handle_destroy_probe(
             RejectNotFound,
             NotInTracker,
         }
-        let check = ctx.systems.read_scanner_probes_for_system_with(sys_id, |map| {
-            match map.get(&pid) {
-                Some(p) if p.owner_char_id == char_id && p.solar_system_id == sys_id => {
-                    if p.state >= 0 {
-                        ProbeTargetCheck::OwnedDestroyable
-                    } else {
-                        ProbeTargetCheck::OwnedCargoSentinel
-                    }
+        let check = match ctx.systems.get_scanner_probe(pid) {
+            Some(p) if p.owner_char_id == char_id && p.solar_system_id == sys_id => {
+                if p.state >= 0 {
+                    ProbeTargetCheck::OwnedDestroyable
+                } else {
+                    ProbeTargetCheck::OwnedCargoSentinel
                 }
-                Some(_) => ProbeTargetCheck::RejectNotFound,
-                None => ProbeTargetCheck::NotInTracker,
             }
-        });
+            Some(_) => ProbeTargetCheck::RejectNotFound,
+            None => ProbeTargetCheck::NotInTracker,
+        };
         match check {
             ProbeTargetCheck::OwnedDestroyable | ProbeTargetCheck::OwnedCargoSentinel => {}
             ProbeTargetCheck::RejectNotFound => {
@@ -2949,7 +2938,7 @@ async fn handle_destroy_probe(
 
 /// Emits `OnProbeWarpEnd`, `OnProbeStateChanged`, and `OnSystemScanStopped` as probe timers elapse.
 #[derive(Clone, Debug)]
-pub(crate) struct ActiveProbeScanContext {
+pub struct ActiveProbeScanContext {
     pub(crate) probe_ids: Vec<i64>,
     pub(crate) sys_id: u32,
     pub(crate) ship_id: i64,
@@ -2959,7 +2948,7 @@ pub(crate) struct ActiveProbeScanContext {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct CharSpaceSessionState {
+pub struct CharSpaceSessionState {
     pub(crate) in_space: bool,
     pub(crate) solar_system_id: u32,
     pub(crate) active_ship_id: i64,

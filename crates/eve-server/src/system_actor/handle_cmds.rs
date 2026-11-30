@@ -7,15 +7,15 @@ use super::{
     belts, celestials, cycles, cycles_tackle, defer_barrier_cmd_reply, defer_reply, drones,
     ewar_cooldowns, missiles, post_unlock, protection, sync_ball_positions, ActiveNaniteRepair,
     ActorExecCtx, AsteroidState, CharacterId, CooldownPersistGate, ExternalActiveModuleOp,
-    PendingCycleAction, PendingDestroyedOutbox, StepFullTickOutput, SystemActorState,
-    SystemCommand, SystemHandle, SystemView, TargetLockCompletedHook, TickBroadcast,
-    TryRepairCombatOutcome, WarpStateMutOp,
+    PendingCycleAction, PendingDestroyedOutbox, ScannerProbeMutOp, StepFullTickOutput,
+    SystemActorState, SystemCommand, SystemHandle, SystemView, TargetLockCompletedHook,
+    TickBroadcast, TryRepairCombatOutcome, WarpStateMutOp,
 };
 use eve_db::lock_rank::{held_lock_ranks, AnyRwLock, RankedRwLock, RANK_LEAF};
 use eve_destiny::{Ball, BallId, Ballpark, CombatState, DestinyEvent, MovementMode, SlimItemMeta};
 use eve_sde::SolarSystemId;
 use glam::DVec3;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -1993,7 +1993,8 @@ impl SystemHandle {
         if res.is_err() {
             return None;
         }
-        slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+        let out = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        out
     }
 
     pub fn reserve_scanner_probe_slots_sync(
@@ -2180,10 +2181,8 @@ impl SystemHandle {
     }
 
     pub fn clear_probe_scan_contexts_sync(&self) {
-        let _ = ball_ops::dispatch_actor_sync_reply_with_deadline(
-            self,
+        self.send_unit_cmd_sync_or_fire_and_forget(
             "ClearProbeScanContexts",
-            ACTOR_CMD_TIMEOUT,
             (),
             |(), reply| SystemCommand::ClearProbeScanContexts { reply },
             |ctx, ()| {
@@ -2223,10 +2222,8 @@ impl SystemHandle {
     }
 
     pub fn replace_moon_probes_sync(&self, probes: Vec<crate::router::ActiveMoonSurveyProbe>) {
-        let _ = ball_ops::dispatch_actor_sync_reply_with_deadline(
-            self,
+        self.send_unit_cmd_sync_or_fire_and_forget(
             "ReplaceMoonProbes",
-            ACTOR_CMD_TIMEOUT,
             probes,
             |probes, reply| SystemCommand::ReplaceMoonProbes { probes, reply },
             |ctx, probes| {

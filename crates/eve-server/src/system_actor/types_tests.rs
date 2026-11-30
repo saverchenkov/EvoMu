@@ -3,9 +3,11 @@
 use super::{
     ActiveModuleCycle, ActiveNaniteRepair, AsteroidState, ClusterNodeRegistry,
     MiningExtractionResult, PendingAnchoringDisruptor, PendingCycleAction, SystemActorState,
-    ScannerProbeMutOp, SystemCommand, TestAccessOp, TickBroadcast, DEFAULT_NODE_LOAD_TIDI_THRESHOLD,
+    SystemCommand, TestAccessOp, TickBroadcast, DEFAULT_NODE_LOAD_TIDI_THRESHOLD,
 };
+use crate::system_actor::ScannerProbeMutOp;
 use glam::DVec3;
+use std::collections::HashSet;
 use tokio::sync::oneshot;
 
 #[test]
