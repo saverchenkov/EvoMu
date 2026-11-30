@@ -4,6 +4,7 @@ use crate::router::{cache_notifications::NotificationTarget, ServerContext};
 use eve_db::{ChatChannelRecord, IskCents};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::{classify_system, is_abyssal_system, SystemClass};
 use std::collections::{HashMap, HashSet};
 
 #[path = "fleet_social_chat_auth_ops.rs"]
@@ -154,7 +155,7 @@ fn handle_chat_rpc(
             ) {
                 return Some(Err(e));
             }
-            let is_delayed = is_delayed_local_channel(&resolved_chan_key);
+            let is_delayed = is_delayed_local_channel(&ctx.sde, &resolved_chan_key);
             let sys_id_opt = parse_channel_system_id(&resolved_chan_key);
             let blocked_in_social_chan = is_character_blocked_in_social_extras(ctx, chan_id, target_char)
                 || is_character_blocked_in_social_extras(ctx, &resolved_chan_key, target_char);
@@ -293,7 +294,7 @@ fn handle_chat_rpc(
                         .unwrap_or_else(|| format!("solarsystemid2:{sys_id}"))
                 };
                 let corp_chan = format!("corpid:{corp_id}");
-                let mut target_chans = if (32_000_000..=32_999_999).contains(&sys_id) && method != "EnsureResourceWarsChannelExists" {
+                let mut target_chans = if is_abyssal_system(&ctx.sde, sys_id) && method != "EnsureResourceWarsChannelExists" {
                     vec![corp_chan]
                 } else {
                     vec![local_id.clone(), corp_chan]
@@ -334,7 +335,7 @@ fn handle_chat_rpc(
                     {
                         continue;
                     }
-                    let delayed = is_delayed_local_channel(cid);
+                    let delayed = is_delayed_local_channel(&ctx.sde, cid);
                     let sys_opt = parse_channel_system_id(cid);
                     let chan = snap
                         .chat_channels
@@ -349,7 +350,7 @@ fn handle_chat_rpc(
                     }
                     chan.members.insert(char_id);
                 }
-                let is_del = is_delayed_local_channel(&local_id);
+                let is_del = is_delayed_local_channel(&ctx.sde, &local_id);
                 (local_id, target_chans, is_del, dropped_by_channel)
             });
             for (lcid, dropped) in dropped_by_channel {
@@ -715,7 +716,7 @@ fn handle_chat_rpc(
             let password_arg = args.get(1).and_then(|a| a.as_str());
             let motd_arg = args.get(2).and_then(|a| a.as_str()).unwrap_or("");
 
-            let is_delayed = is_delayed_local_channel(&resolved_chan_key);
+            let is_delayed = is_delayed_local_channel(&ctx.sde, &resolved_chan_key);
             let sys_id_opt = parse_channel_system_id(&resolved_chan_key);
             let blocked_in_social_chan = is_character_blocked_in_social_extras(ctx, chan_id, char_id)
                 || is_character_blocked_in_social_extras(ctx, &resolved_chan_key, char_id);
@@ -824,7 +825,7 @@ fn handle_chat_rpc(
                 return Some(Err(BridgeRpcError { code: "InvalidArgument".into(), message: "LeaveChannel requires channelID string".into(), client_error: None }));
             };
             let chan_key = ctx.db.with_snapshot(|snap| resolve_channel_key(snap, chan_id));
-            let is_delayed = is_delayed_local_channel(&chan_key);
+            let is_delayed = is_delayed_local_channel(&ctx.sde, &chan_key);
             let candidate_speakers = if is_delayed {
                 get_delayed_local_speakers(ctx, &chan_key)
             } else {
@@ -942,7 +943,7 @@ fn handle_chat_rpc(
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            let is_delayed = is_delayed_local_channel(&chan_key);
+            let is_delayed = is_delayed_local_channel(&ctx.sde, &chan_key);
             {
                 let mut s = ctx.social_extras.lock().unwrap_or_else(|e| e.into_inner());
                 let entry = s.chat_rate_window.entry(char_id).or_insert((now_unix, 0));
@@ -1433,14 +1434,18 @@ fn handle_chat_rpc(
     }
 }
 
-fn is_delayed_local_channel(chan_id: &str) -> bool {
+fn is_delayed_local_channel(sde: &eve_sde::SdeRegistry, chan_id: &str) -> bool {
     let Some(sys_id) = parse_channel_system_id(chan_id) else {
         return false;
     };
-    sys_id >= 31_000_000
-        || (30_000_140..=30_000_141).contains(&sys_id)
+    matches!(
+        classify_system(sde, sys_id),
+        SystemClass::Wormhole(_)
+            | SystemClass::Abyssal
+            | SystemClass::Void
+            | SystemClass::Zarzakh
+    ) || (30_000_140..=30_000_141).contains(&sys_id)
         || sys_id == 30_002_086
-        || sys_id == 30_100_000
         || crate::services::wormhole_lifecycle_ops::system_wormhole_profile(sys_id).0 > 0
 }
 
@@ -2810,3 +2815,38 @@ pub(crate) mod fleet_social_chat_tests;
 #[cfg(test)]
 #[path = "fleet_social_chat_edges_tests.rs"]
 mod fleet_social_chat_edges_tests;
+
+#[cfg(test)]
+mod location_classification_regression_tests {
+    use super::*;
+
+    fn real_v24_sde() -> eve_sde::SdeRegistry {
+        let def = eve_sde::SdeRegistry::default_db_path();
+        if def.exists() {
+            return eve_sde::SdeRegistry::open(&def).expect("open default V24 evomu_sde.sqlite");
+        }
+        let mut dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for _ in 0..6 {
+            let candidate = dir.join("data/evomu_sde.sqlite");
+            if candidate.exists() {
+                return eve_sde::SdeRegistry::open(&candidate).expect("open V24 evomu_sde.sqlite");
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+        panic!("data/evomu_sde.sqlite not found");
+    }
+
+    #[test]
+    fn delayed_local_channel_preserves_v24_system_semantics() {
+        let sde = real_v24_sde();
+        assert!(!is_delayed_local_channel(&sde, "solarsystemid2:30000142")); // Jita
+        assert!(is_delayed_local_channel(&sde, "solarsystemid2:30000021"));  // Pochven (via wh profile 25)
+        assert!(is_delayed_local_channel(&sde, "solarsystemid2:30100000"));  // Zarzakh
+        assert!(is_delayed_local_channel(&sde, "solarsystemid2:31000001"));  // Wormhole
+        assert!(is_delayed_local_channel(&sde, "solarsystemid2:32000001"));  // Abyssal
+        assert!(is_delayed_local_channel(&sde, "solarsystemid2:34000001"));  // Void V-001
+        assert!(is_delayed_local_channel(&sde, "solarsystemid2:36000001"));  // Void GPMS-01
+    }
+}

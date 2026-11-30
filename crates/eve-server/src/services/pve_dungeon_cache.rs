@@ -28,6 +28,9 @@ use crate::services::pve_dungeon_editor::{
 };
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::{
+    classify_system, is_wormhole_system, SystemClass, SOLAR_SYSTEM_ID_MIN,
+};
 use eve_sde::{SdeRegistry, SolarSystemId, TypeId};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -118,7 +121,11 @@ pub fn eligible_ice_belts(sde: &SdeRegistry, displayed_sec: f64) -> Vec<(u32, f6
 /// `tick_ice_belt_respawn_sync`) expose an ice belt; non-designated systems (including Jita) and
 /// wormhole/abyssal/unbacked systems receive none.
 pub fn ice_belt_dungeon_for_system(ctx: &ServerContext, sys_id: SolarSystemId) -> Option<u32> {
-    if sys_id >= 31_000_000 || !crate::services::mining_sites::is_designated_ice_system(sys_id) {
+    if matches!(
+        classify_system(&ctx.sde, sys_id),
+        SystemClass::Wormhole(_) | SystemClass::Abyssal | SystemClass::Void
+    ) || !crate::services::mining_sites::is_designated_ice_system(sys_id)
+    {
         return None;
     }
     let Ok(site) = crate::services::mining_sites::resolve_regional_ice_belt(&ctx.sde, sys_id)?
@@ -412,8 +419,7 @@ fn is_wormhole_mining_system(
     sys: &eve_sde::SolarSystem,
 ) -> (bool, Option<u8>) {
     let wh_class_opt = system_wormhole_class_opt(sde, sys);
-    let is_wh = (31_000_000..32_000_000).contains(&sys_id)
-        || wh_class_opt.is_some_and(|c| matches!(c, 1..=6 | 12..=18));
+    let is_wh = is_wormhole_system(sde, sys_id);
     (is_wh, wh_class_opt)
 }
 
@@ -1263,7 +1269,7 @@ pub async fn handle(
             } else {
                 args.first()
                     .and_then(|a| a.as_i64())
-                    .filter(|&id| id > 0 && id < 30_000_000)
+                    .filter(|&id| id > 0 && id < i64::from(SOLAR_SYSTEM_ID_MIN))
             };
             let sys_opt =
                 crate::services::operations_manager::resolve_operation_spawnpoint_solar_system(

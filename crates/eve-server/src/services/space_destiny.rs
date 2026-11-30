@@ -8,8 +8,20 @@ use eve_destiny::MovementMode;
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_sde::attr_ids;
+use eve_sde::classification::{classify_system, SystemClass};
 use glam::DVec3;
 use std::collections::HashMap;
+
+fn is_ess_eligible_nullsec(sde: &eve_sde::SdeRegistry, sys_id: u32) -> bool {
+    sde.solar_systems.contains_key(&sys_id)
+        && matches!(
+            classify_system(sde, sys_id),
+            SystemClass::NullSec
+                | SystemClass::Pochven
+                | SystemClass::Zarzakh
+                | SystemClass::Special
+        )
+}
 
 const UPDATE_STATE_COOLDOWN_TICKS: u64 = 5;
 
@@ -288,13 +300,7 @@ pub async fn handle(
             let Some(sys_id) = session.solar_system_id else {
                 return Some(Ok(PyRep::None));
             };
-            let sys_sec = ctx
-                .sde
-                .solar_systems
-                .get(&sys_id)
-                .map(|s| s.security_status)
-                .unwrap_or(1.0);
-            if !(sys_sec <= 0.0 && sys_id < 31_000_000) {
+            if !is_ess_eligible_nullsec(&ctx.sde, sys_id) {
                 return Some(Ok(PyRep::None));
             }
             crate::services::pve_ess_reserve_banks::ensure_ess_intrusion_site_balls(ctx, sys_id).await;
@@ -431,7 +437,7 @@ pub async fn handle(
                 .get(&sys_id)
                 .map(|s| s.security_status)
                 .unwrap_or(1.0);
-            if !(sys_sec <= 0.0 && sys_id < 31_000_000) {
+            if !is_ess_eligible_nullsec(&ctx.sde, sys_id) {
                 return Some(Err(BridgeRpcError {
                     code: "EssOnlyInNullSec".into(),
                     message: format!(
@@ -1599,4 +1605,42 @@ pub(crate) const RPCS: &[RpcEntry] = &[
 #[cfg(test)]
 #[path = "space_destiny_tests.rs"]
 mod space_destiny_tests;
+
+#[cfg(test)]
+mod location_classification_regression_tests {
+    use super::*;
+
+    fn real_v24_sde() -> eve_sde::SdeRegistry {
+        let def = eve_sde::SdeRegistry::default_db_path();
+        if def.exists() {
+            return eve_sde::SdeRegistry::open(&def).expect("open default V24 evomu_sde.sqlite");
+        }
+        let mut dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for _ in 0..6 {
+            let candidate = dir.join("data/evomu_sde.sqlite");
+            if candidate.exists() {
+                return eve_sde::SdeRegistry::open(&candidate).expect("open V24 evomu_sde.sqlite");
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+        panic!("data/evomu_sde.sqlite not found");
+    }
+
+    #[test]
+    fn space_destiny_ess_eligibility_preserves_legacy_v24_boundaries() {
+        let sde = real_v24_sde();
+        assert!(!is_ess_eligible_nullsec(&sde, 30_000_142)); // HighSec
+        assert!(!is_ess_eligible_nullsec(&sde, 30_002_086)); // LowSec
+        assert!(is_ess_eligible_nullsec(&sde, 30_004_759));  // NullSec
+        assert!(is_ess_eligible_nullsec(&sde, 30_000_021));  // Pochven (preserved)
+        assert!(is_ess_eligible_nullsec(&sde, 30_100_000));  // Zarzakh (preserved)
+        assert!(is_ess_eligible_nullsec(&sde, 30_000_420));  // Special UUA-F4 (preserved)
+        assert!(!is_ess_eligible_nullsec(&sde, 31_000_001)); // Wormhole
+        assert!(!is_ess_eligible_nullsec(&sde, 32_000_001)); // Abyssal
+        assert!(!is_ess_eligible_nullsec(&sde, 34_000_001)); // Void V-001
+        assert!(!is_ess_eligible_nullsec(&sde, 36_000_001)); // Void GPMS-01
+    }
+}
 

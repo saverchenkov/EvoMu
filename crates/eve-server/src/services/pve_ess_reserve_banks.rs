@@ -15,6 +15,7 @@ use eve_db::{
 };
 use eve_destiny::{Ball, MovementMode, SlimItemMeta};
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::{classify_system, SystemClass};
 use eve_sde::{AgentInfo, MissionTemplate, SdeRegistry, TypeId};
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
@@ -606,11 +607,14 @@ pub fn select_storyline_mission_for_level<'a>(
 }
 
 fn is_kspace_nullsec(sde: &SdeRegistry, sys_id: SolarSystemId) -> bool {
-    sys_id < 31_000_000
-        && sde
-            .solar_systems
-            .get(&sys_id)
-            .is_some_and(|s| s.security_status <= 0.0)
+    sde.solar_systems.contains_key(&sys_id)
+        && matches!(
+            classify_system(sde, sys_id),
+            SystemClass::NullSec
+                | SystemClass::Pochven
+                | SystemClass::Zarzakh
+                | SystemClass::Special
+        )
 }
 
 fn is_ess_beacon_ball(b: &Ball, sys_id: SolarSystemId) -> bool {
@@ -1701,11 +1705,6 @@ pub fn credit_ballpark_npc_bounty_with_ess_split(
     npc_type_id: TypeId,
     now_unix: u64,
 ) {
-    let sys_sec = sde
-        .solar_systems
-        .get(&sys_id)
-        .map(|s| s.security_status)
-        .unwrap_or(0.5);
     let apply_sec_gain = |snap: &mut WorldStateSnapshot| {
         let Some(old_sec) = snap.characters.get(&killer_char_id).map(|c| c.security_status) else {
             return;
@@ -1727,7 +1726,7 @@ pub fn credit_ballpark_npc_bounty_with_ess_split(
             }
         }
     };
-    let is_kspace_nullsec = sys_sec <= 0.0 && sys_id < 31_000_000;
+    let is_kspace_nullsec = is_kspace_nullsec(sde, sys_id);
     if !is_kspace_nullsec {
         let bounty_cents = IskCents::from_f64_isk(raw_bounty_isk);
         if let Some(ch) = snap.characters.get_mut(&killer_char_id) {
@@ -1820,3 +1819,41 @@ mod pve_ess_reserve_banks_tests;
 #[cfg(test)]
 #[path = "pve_ess_reserve_banks_edges2_tests.rs"]
 mod pve_ess_reserve_banks_edges2_tests;
+
+#[cfg(test)]
+mod location_classification_regression_tests {
+    use super::*;
+
+    fn real_v24_sde() -> SdeRegistry {
+        let def = SdeRegistry::default_db_path();
+        if def.exists() {
+            return SdeRegistry::open(&def).expect("open default V24 evomu_sde.sqlite");
+        }
+        let mut dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for _ in 0..6 {
+            let candidate = dir.join("data/evomu_sde.sqlite");
+            if candidate.exists() {
+                return SdeRegistry::open(&candidate).expect("open V24 evomu_sde.sqlite");
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+        panic!("data/evomu_sde.sqlite not found");
+    }
+
+    #[test]
+    fn ess_reserve_bank_nullsec_preserves_legacy_v24_boundaries() {
+        let sde = real_v24_sde();
+        assert!(!is_kspace_nullsec(&sde, 30_000_142)); // HighSec
+        assert!(!is_kspace_nullsec(&sde, 30_002_086)); // LowSec
+        assert!(is_kspace_nullsec(&sde, 30_004_759));  // NullSec
+        assert!(is_kspace_nullsec(&sde, 30_000_021));  // Pochven (preserved)
+        assert!(is_kspace_nullsec(&sde, 30_100_000));  // Zarzakh (preserved)
+        assert!(is_kspace_nullsec(&sde, 30_000_420));  // Special UUA-F4 (preserved)
+        assert!(!is_kspace_nullsec(&sde, 31_000_001)); // Wormhole
+        assert!(!is_kspace_nullsec(&sde, 32_000_001)); // Abyssal
+        assert!(!is_kspace_nullsec(&sde, 34_000_001)); // Void V-001
+        assert!(!is_kspace_nullsec(&sde, 36_000_001)); // Void GPMS-01
+    }
+}
