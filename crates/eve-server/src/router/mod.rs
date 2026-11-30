@@ -9,6 +9,8 @@ mod binding_effects;
 pub(crate) mod binding_transition_policy;
 pub mod cache_notifications;
 #[cfg(test)]
+mod canonical_wire_cov_unit_tests;
+#[cfg(test)]
 mod canonical_wire_regression_tests;
 pub mod client_wire;
 pub mod context;
