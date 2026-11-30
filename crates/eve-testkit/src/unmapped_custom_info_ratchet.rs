@@ -185,7 +185,8 @@ mod tests {
             "charUnboundMgr.SelectCharacterID:InvalidArgument"
         );
         assert!(ratchet.is_allowed("charUnboundMgr", "SelectCharacterID", "InvalidArgument"));
-        assert!(ratchet.is_allowed("planetMgr", "UserLaunchCommodities", "NotInSpace"));
+        assert!(!ratchet.is_allowed("planetMgr", "UserLaunchCommodities", "NotInSpace"));
+        assert!(ratchet.is_allowed("posMgr", "AnchorOrbital", "AlreadyAnchored"));
         assert!(!ratchet.is_allowed("dogmaIM", "LoadAmmo", "ItemNotFound"));
         assert!(!ratchet.is_allowed("beyonce", "CmdWarpToStuff", "ShipAlreadyInWarp"));
     }

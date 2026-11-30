@@ -59,7 +59,7 @@ async fn test_review_r6_np0_np1_regressions() {
             None,
         )
         .await;
-    assert_eq!(bad_planet.unwrap_err().code, "InvalidPlanetID");
+    assert_eq!(bad_planet.unwrap_err().code, "InvalidArgument");
     let wrong_sys_planet = ctx
         .dispatch_rpc(
             &mut s1,
@@ -73,7 +73,7 @@ async fn test_review_r6_np0_np1_regressions() {
         .await;
     assert_eq!(
         wrong_sys_planet.unwrap_err().code,
-        "PlanetNotInCurrentSystem"
+        "CannotDeployCommandCenterFromAfar"
     );
 
     // UserUpdateNetwork on Jita planet 40009082 and verify Flush deducts POCO export tax from wallet

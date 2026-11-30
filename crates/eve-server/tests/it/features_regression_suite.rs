@@ -361,7 +361,9 @@ async fn test_blocking_findings_b01_to_b15_regressions() {
             None,
         )
         .await;
-    assert_eq!(inv1_fail.unwrap_err().code, "InventionAttemptFailed");
+    let inv1_fail_err = inv1_fail.unwrap_err();
+    assert_eq!(inv1_fail_err.code, "RamInventionJobFailed");
+    assert!(!inv1_fail_err.to_client_error_mapped("industryManager", "CompleteJob").used_unmapped_custom_info_fallback);
 
     // Install invention 2 and test success roll (server-side override = 0.10 < 0.4100)
     let inv2 = ctx

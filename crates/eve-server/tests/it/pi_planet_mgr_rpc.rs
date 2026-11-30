@@ -165,7 +165,7 @@ async fn test_pi_planet_mgr_rpc() {
         .dispatch_rpc(&mut sess, "planetMgr", None, "GetCommandPinsForPlanet", &[], &kw, None)
         .await
         .expect_err("Missing planetID must fail");
-    assert_eq!(cmd_err.code, "InvalidPlanetID");
+    assert_eq!(cmd_err.code, "InvalidArgument");
 
     // 3. rpc:planetMgr.GetExtractorsForPlanet
     let ext_pins_rep = ctx
@@ -184,7 +184,7 @@ async fn test_pi_planet_mgr_rpc() {
         .dispatch_rpc(&mut sess, "planetMgr", None, "GetExtractorsForPlanet", &[], &kw, None)
         .await
         .expect_err("Missing planetID must fail");
-    assert_eq!(ext_err.code, "InvalidPlanetID");
+    assert_eq!(ext_err.code, "InvalidArgument");
 
     // 4. rpc:planetMgr.GetPin: queries across pin types
     let pin_cc = ctx
@@ -216,19 +216,20 @@ async fn test_pi_planet_mgr_rpc() {
     assert_eq!(get_i64(&pin_lp, "pinID"), Some(lp_pin_id));
     assert_eq!(get_i64(&pin_lp, "typeID"), Some(GAS_LP_TYPE as i64));
 
-    // Error path: PinNotFound
+    // Error path: PinDoesNotExist
     let pin_not_found = ctx
         .dispatch_rpc(&mut sess, "planetMgr", None, "GetPin", &[PyRep::Integer(JITA_PLANET_ID), PyRep::Integer(999_999)], &kw, None)
         .await
         .expect_err("Unknown pin must fail");
-    assert_eq!(pin_not_found.code, "PinNotFound");
+    assert_eq!(pin_not_found.code, "PinDoesNotExist");
+    assert!(pin_not_found.client_error.is_some());
 
-    // Error path: ColonyNotFound
+    // Error path: NotFound
     let no_colony_err = ctx
         .dispatch_rpc(&mut sess, "planetMgr", None, "GetPin", &[PyRep::Integer(49_999_999), PyRep::Integer(101)], &kw, None)
         .await
         .expect_err("Missing colony must fail");
-    assert_eq!(no_colony_err.code, "ColonyNotFound");
+    assert_eq!(no_colony_err.code, "NotFound");
 
     // 5. rpc:planetMgr.RevertChanges
     let revert_ok = ctx
@@ -242,7 +243,7 @@ async fn test_pi_planet_mgr_rpc() {
         .dispatch_rpc(&mut sess, "planetMgr", None, "RevertChanges", &[PyRep::Integer(49_999_999)], &kw, None)
         .await
         .expect_err("RevertChanges on missing colony must fail");
-    assert_eq!(revert_err.code, "ColonyNotFound");
+    assert_eq!(revert_err.code, "NotFound");
 }
 
 #[tokio::test]
@@ -287,7 +288,9 @@ async fn test_parity_gap_remediations() {
         )
         .await
         .expect_err("Import exceeding Launchpad capacity must fail");
-    assert_eq!(cap_err.code, "LaunchpadCapacityExceeded");
+    assert_eq!(cap_err.code, "CannotImportNotEnoughWarehouseSpace");
+    assert!(cap_err.client_error.is_some());
+    assert!(!cap_err.to_client_error_mapped("planetMgr", "UserLaunchCommodities").used_unmapped_custom_info_fallback);
 
     // Verify inventory cargo was NOT debited and wallet was NOT charged
     ctx.db.with_snapshot(|snap| {
@@ -734,7 +737,7 @@ async fn test_pi_planet_mgr_open_rpcs_bound_and_unbound() {
     let err_not_found = rpc(&ctx, &mut sess, "planetMgr", "DeleteLaunch", &[PyRep::Integer(999_999)])
         .await
         .expect_err("non-existent launch ID must fail");
-    assert_eq!(err_not_found.code, "LaunchNotFound");
+    assert_eq!(err_not_found.code, "NotFound");
 
     let foreign_launch_id = 888_001;
     ctx.db.with_mut_snapshot(|snap| {
@@ -746,7 +749,7 @@ async fn test_pi_planet_mgr_open_rpcs_bound_and_unbound() {
     let err_foreign = rpc(&ctx, &mut sess, "planetMgr", "DeleteLaunch", &[PyRep::Integer(foreign_launch_id)])
         .await
         .expect_err("foreign launch ID must fail");
-    assert_eq!(err_foreign.code, "LaunchAccessDenied");
+    assert_eq!(err_foreign.code, "CannotDestroyLaunchNotYours");
 
     let non_launch_id = 888_002;
     ctx.db.with_mut_snapshot(|snap| {
@@ -758,7 +761,7 @@ async fn test_pi_planet_mgr_open_rpcs_bound_and_unbound() {
     let err_non_launch = rpc(&ctx, &mut sess, "planetMgr", "DeleteLaunch", &[PyRep::Integer(non_launch_id)])
         .await
         .expect_err("non-launch item must fail");
-    assert_eq!(err_non_launch.code, "InvalidLaunchID");
+    assert_eq!(err_non_launch.code, "InvalidArgument");
 
     // Delete launch container
     let del_rep = rpc(
@@ -1061,9 +1064,9 @@ async fn test_p1_launch_non_storage_pin_and_no_double_deduction() {
     )
     .await
     .expect_err("launch from extractor must be rejected");
-    assert_eq!(ext_launch_err.code, "InvalidPinTypeForLaunch");
+    assert_eq!(ext_launch_err.code, "InvalidPinType");
 
-    // 2. Explicitly launch from Processor pin 502 -> Expect InvalidPinTypeForLaunch
+    // 2. Explicitly launch from Processor pin 502 -> Expect InvalidPinType
     let proc_launch_err = rpc(
         &ctx,
         &mut sess,
@@ -1078,7 +1081,7 @@ async fn test_p1_launch_non_storage_pin_and_no_double_deduction() {
     )
     .await
     .expect_err("launch from processor must be rejected");
-    assert_eq!(proc_launch_err.code, "InvalidPinTypeForLaunch");
+    assert_eq!(proc_launch_err.code, "InvalidPinType");
 
     // 3. Launch from valid Launchpad pin 503 -> verify no double deduction
     let launch_rep = rpc(
@@ -1250,11 +1253,11 @@ async fn test_pi_multi_colony_bound_moniker_isolation() {
         save_pi_network(snap, char_id, PLANET_B_ID, &net_b);
     });
 
-    // 1. Unbound UserAbandonPlanet with 0 arguments must fail with InvalidPlanetID without deleting either colony
+    // 1. Unbound UserAbandonPlanet with 0 arguments must fail with InvalidArgument without deleting either colony
     let unbound_abandon_err = rpc(&ctx, &mut sess, "planetMgr", "UserAbandonPlanet", &[])
         .await
         .expect_err("unbound UserAbandonPlanet with 0 args must fail");
-    assert_eq!(unbound_abandon_err.code, "InvalidPlanetID");
+    assert_eq!(unbound_abandon_err.code, "InvalidArgument");
     ctx.db.with_snapshot(|snap| {
         assert!(snap.planetary_colonies.contains_key(&(char_id, PLANET_A_ID)), "Planet A colony preserved");
         assert!(snap.planetary_colonies.contains_key(&(char_id, PLANET_B_ID)), "Planet B colony preserved");
@@ -1264,7 +1267,7 @@ async fn test_pi_multi_colony_bound_moniker_isolation() {
     let bound_b = ctx.bind_object(&mut sess, "planetMgr", PLANET_B_ID).expect("bind Planet B");
 
     // 3. CancelInstallProgram on Planet B moniker with non-existent pin ID 999
-    // Must return PinNotFound and must NOT mutate net.pins[0] or any pin on Planet B or Planet A
+    // Must return PinDoesNotExist and must NOT mutate net.pins[0] or any pin on Planet B or Planet A
     let cancel_err = ctx.dispatch_rpc(
         &mut sess,
         "planetMgr",
@@ -1276,7 +1279,7 @@ async fn test_pi_multi_colony_bound_moniker_isolation() {
     )
     .await
     .expect_err("CancelInstallProgram with invalid pinID must fail");
-    assert_eq!(cancel_err.code, "PinNotFound");
+    assert_eq!(cancel_err.code, "PinDoesNotExist");
 
     ctx.db.with_snapshot(|snap| {
         let net_b = load_pi_network(snap, char_id, PLANET_B_ID, 2);
@@ -1587,7 +1590,7 @@ pub(crate) mod planet_bpc_laundering_1177 {
             )
             .await
             .expect_err("importing a BPC via UserLaunchCommodities must return BridgeRpcError");
-        assert_eq!(err.code, "InvalidCommodity");
+        assert_eq!(err.code, "InvalidArgument");
 
         for dest in ["ImportToColony", "CustomsOffice", "Storage"] {
             let e = ctx
@@ -1607,7 +1610,7 @@ pub(crate) mod planet_bpc_laundering_1177 {
                 )
                 .await
                 .expect_err("non-PI blueprint type rejected on all UserLaunchCommodities paths");
-            assert_eq!(e.code, "InvalidCommodity");
+            assert_eq!(e.code, "InvalidArgument");
         }
 
         let transfer_err = ctx
@@ -1632,7 +1635,7 @@ pub(crate) mod planet_bpc_laundering_1177 {
             )
             .await
             .expect_err("UserTransferCommodities must reject non-PI BPC type");
-        assert_eq!(transfer_err.code, "InvalidCommodity");
+        assert_eq!(transfer_err.code, "InvalidArgument");
 
         let route_err = ctx
             .dispatch_rpc(
@@ -1658,7 +1661,7 @@ pub(crate) mod planet_bpc_laundering_1177 {
             )
             .await
             .expect_err("UserUpdateNetwork route creation must reject non-PI BPC type");
-        assert_eq!(route_err.code, "InvalidCommodity");
+        assert_eq!(route_err.code, "InvalidArgument");
 
         ctx.db.with_snapshot(|snap| {
             let bpc = snap
@@ -1723,10 +1726,10 @@ pub(crate) mod planet_bpc_laundering_1177 {
             });
 
         for (tid, expected_code) in [
-            (SHIP_TYPE_ID, "InvalidCommodity"),
-            (MODULE_TYPE_ID, "InvalidCommodity"),
-            (WATER_P1_TYPE, "InvalidCommodityItemState"),
-            (AQUEOUS_LIQUIDS_P0_TYPE, "InvalidCommodityItemState"),
+            (SHIP_TYPE_ID, "InvalidArgument"),
+            (MODULE_TYPE_ID, "InvalidArgument"),
+            (WATER_P1_TYPE, "InvalidState"),
+            (AQUEOUS_LIQUIDS_P0_TYPE, "InvalidState"),
         ] {
             let err = ctx
                 .dispatch_rpc(
@@ -1785,7 +1788,9 @@ pub(crate) mod planet_bpc_laundering_1177 {
             )
             .await
             .expect_err("import exceeding wallet balance must fail atomically");
-        assert_eq!(funds_err.code, "InsufficientFunds");
+        assert_eq!(funds_err.code, "NotEnoughMoney");
+        assert!(funds_err.client_error.is_some());
+        assert!(!funds_err.to_client_error_mapped("planetMgr", "UserLaunchCommodities").used_unmapped_custom_info_fallback);
 
         ctx.db.with_snapshot(|snap| {
             assert_eq!(

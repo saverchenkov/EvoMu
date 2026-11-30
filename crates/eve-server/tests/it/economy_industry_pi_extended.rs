@@ -754,7 +754,7 @@ pub(crate) mod pi_command_center_budget_launchpads {
             .dispatch_rpc(&mut sess, "planetMgr", None, "UpgradeCommandCenter", &[PyRep::Integer(JITA_PLANET_ID), PyRep::Integer(3)], &kw, None)
             .await
             .expect_err("Upgrade above skill level must fail");
-        assert_eq!(skill_err.code, "MissingSkillForCommandCenterUpgrade");
+        assert_eq!(skill_err.code, "CantUpgradeCommandCenterSkillRequired");
 
         let pg_err = ctx
             .dispatch_rpc(
@@ -775,7 +775,7 @@ pub(crate) mod pi_command_center_budget_launchpads {
             )
             .await
             .expect_err("Exceeding Command Center PG budget must fail");
-        assert_eq!(pg_err.code, "InsufficientColonyCpuOrPowergrid");
+        assert_eq!(pg_err.code, "CannotAddToColonyPowerUsageExceeded");
 
         ctx.db.with_mut_snapshot(|snap| {
             snap.skills.entry(char_id).or_default().insert(
@@ -808,7 +808,7 @@ pub(crate) mod pi_command_center_budget_launchpads {
             )
             .await
             .expect_err("Extracting non-native P0 resource must fail");
-        assert_eq!(non_native_err.code, "ClientSchematicOverrideForbidden");
+        assert_eq!(non_native_err.code, "InvalidArgument");
 
         // 3. Command Center 500 m3 one-way orbital launch (flat 15% NPC export fee, independent of POCO rates) vs Spaceport Launchpad 10,000 m3 bidirectional transfer
         ctx.db.with_mut_snapshot(|snap| {
@@ -831,7 +831,7 @@ pub(crate) mod pi_command_center_budget_launchpads {
             )
             .await
             .expect_err("Command Center launch > 500 m3 must fail");
-        assert_eq!(cc_cap_err.code, "CommandCenterLaunchCapacityExceeded");
+        assert_eq!(cc_cap_err.code, "CannotExportNotEnoughSpace");
 
         let cc_launch = ctx
             .dispatch_rpc(
@@ -859,7 +859,7 @@ pub(crate) mod pi_command_center_budget_launchpads {
             )
             .await
             .expect_err("Launchpad transfer > 10,000 m3 must fail");
-        assert_eq!(lp_cap_err.code, "LaunchpadCapacityExceeded");
+        assert_eq!(lp_cap_err.code, "CannotExportNotEnoughSpace");
 
         let lp_export = ctx
             .dispatch_rpc(
@@ -977,7 +977,7 @@ pub(crate) mod pi_command_center_budget_launchpads {
             )
             .await
             .expect_err("> 10 extractor heads must fail");
-        assert_eq!(over_10_err.code, "InvalidExtractorHeadCount");
+        assert_eq!(over_10_err.code, "CannotPlaceHeadLimitReached");
 
         let out_of_range_err = ctx
             .dispatch_rpc(
@@ -1000,7 +1000,7 @@ pub(crate) mod pi_command_center_budget_launchpads {
             )
             .await
             .expect_err("Head outside ECU radius must fail");
-        assert_eq!(out_of_range_err.code, "ExtractorHeadOutOfRange");
+        assert_eq!(out_of_range_err.code, "CannotPlaceHeadTooFarAway");
 
         ctx.dispatch_rpc(
             &mut sess,
@@ -1079,7 +1079,7 @@ pub(crate) mod pi_command_center_budget_launchpads {
             )
             .await
             .expect_err("Installing schematic on Storage pin must fail");
-        assert_eq!(non_fac_err.code, "InvalidSchematic");
+        assert_eq!(non_fac_err.code, "CannotAssignSchematicToPinType");
 
         let find_schem = |out_tid: u32, pin_tid: u32| -> i64 {
             ctx.sde
@@ -1422,7 +1422,7 @@ pub(crate) mod pi_poco_gantry_deploy_reinforce {
                 .await;
             match expected_rate {
                 Some(r) => assert_eq!(rate_res.unwrap(), PyRep::Real(r)),
-                None => assert_eq!(rate_res.unwrap_err().code, "CustomsOfficeAccessDenied"),
+                None => assert_eq!(rate_res.unwrap_err().code, "PortStandingCheckFail"),
             }
         }
 
@@ -2393,8 +2393,10 @@ pub(crate) mod industry_eiv_scc_surcharge_alpha {
                 None,
             )
             .await
-            .expect_err("Failed invention roll returns InventionAttemptFailed");
-        assert_eq!(done_fail.code, "InventionAttemptFailed");
+            .expect_err("Failed invention roll returns RamInventionJobFailed");
+        assert_eq!(done_fail.code, "RamInventionJobFailed");
+        assert!(done_fail.client_error.is_some());
+        assert!(!done_fail.to_client_error_mapped("industryManager", "CompleteJob").used_unmapped_custom_info_fallback);
 
         // 3. Job pause on structure service offline
         let pause_job = ctx

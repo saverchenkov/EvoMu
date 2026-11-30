@@ -3563,7 +3563,7 @@ async fn test_e6_pi_extractor_expiry_and_launch_canister() {
     let flush_early_err = rpc(&ctx, &mut sess, "planetMgr", "Flush", &[PyRep::Integer(planet_single)])
         .await
         .expect_err("Flush before cycle elapses must fail");
-    assert_eq!(flush_early_err.code, "ExtractorCycleNotReady");
+    assert_eq!(flush_early_err.code, "CannotInstallExtractorNotReady");
 
     // 2. Active extractor output beyond storage capacity is lost AND offline owner receives
     // PlanetExtractorFinished + PlanetStorageFull notifications on next login (SelectCharacterID)
@@ -3698,7 +3698,7 @@ async fn test_e6_pi_extractor_expiry_and_launch_canister() {
     )
     .await
     .expect_err("Expedited transfer within cooldown must fail");
-    assert_eq!(cd_err.code, "ExpeditedTransferOnCooldown");
+    assert_eq!(cd_err.code, "CannotImportExportActionsThrottled");
 
     // 3. POCO export tax charged & journaled on CustomsOffice export, and Launch Canister lifecycle (DeleteLaunch + 5-day expiry)
     ctx.db.with_mut_snapshot(|snap| {
@@ -3745,11 +3745,11 @@ async fn test_e6_pi_extractor_expiry_and_launch_canister() {
         "DeleteLaunch removes the launch canister item from space"
     );
 
-    // DeleteLaunch on a non-launch item ID is rejected with InvalidLaunchID
+    // DeleteLaunch on a non-launch item ID is rejected with InvalidArgument
     let del_err = rpc(&ctx, &mut sess_relogin, "planetMgr", "DeleteLaunch", &[PyRep::Integer(100_000_001)])
         .await
         .expect_err("DeleteLaunch must reject non-launch ID");
-    assert_eq!(del_err.code, "InvalidLaunchID");
+    assert_eq!(del_err.code, "InvalidArgument");
 
     // Command Center launch creates a real Planetary Launch Container item and Ball in space near the planet
     // (never in station hangar), places commodities inside the container, preserves launchTime, and expires after 5 days

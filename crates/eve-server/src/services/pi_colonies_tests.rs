@@ -555,7 +555,7 @@ fn rejects_non_finite_and_out_of_bounds_extractor_head_coords_without_corrupting
         )
         .expect("UserUpdateNetwork handled")
         .expect_err(label);
-        assert_eq!(err.code, "InvalidPinCoordinates", "{label}");
+        assert_eq!(err.code, "InvalidArgument", "{label}");
 
         ctx.db.with_snapshot(|snap| {
             let note = snap

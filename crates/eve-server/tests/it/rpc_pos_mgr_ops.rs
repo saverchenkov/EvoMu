@@ -1787,12 +1787,12 @@ async fn test_pos_mgr_unanchor_orbital_e2e_lifecycle_and_security() {
         let del_err = rpc(&ctx, &mut dir_sess, "planetMgr", "DeleteLaunch", &[PyRep::Integer(target_id)])
             .await
             .expect_err(&format!("planetMgr.DeleteLaunch must reject {label}"));
-        assert_eq!(del_err.code, "InvalidLaunchID", "{label}");
+        assert_eq!(del_err.code, "InvalidArgument", "{label}");
     }
     let del_corp_poco_err = rpc(&ctx, &mut dir_sess, "planetMgr", "DeleteLaunch", &[PyRep::Integer(gantry2_id)])
         .await
         .expect_err("planetMgr.DeleteLaunch must reject corp Customs Office");
-    assert_eq!(del_corp_poco_err.code, "LaunchAccessDenied");
+    assert_eq!(del_corp_poco_err.code, "CannotDestroyLaunchNotYours");
 }
 
 #[tokio::test]

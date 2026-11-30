@@ -329,7 +329,20 @@ async fn test_authentication_and_ownership_enforcement() {
             None,
         )
         .await;
-    assert_eq!(inv_failed.unwrap_err().code, "InventionAttemptFailed");
+    let inv_failed_err = inv_failed.unwrap_err();
+    assert_eq!(inv_failed_err.code, "RamInventionJobFailed");
+    assert_eq!(
+        inv_failed_err.to_client_error("industryManager", "CompleteJob"),
+        eve_proto::ClientError::user_with_args(
+            eve_proto::UserErrorKey::RamInventionJobFailed,
+            [(
+                "info",
+                eve_proto::UserErrorArg::Str(
+                    "Invention roll failed to produce a tech II blueprint".to_owned(),
+                ),
+            )],
+        )
+    );
 
     // Second T2 Invention job: deterministic successful roll (override 0.10 < inv_prob) yields Wolf Blueprint (11372)
     let inv_job_2 = ctx

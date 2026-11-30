@@ -310,7 +310,7 @@ async fn test_e5_planetary_interaction_lifecycle() {
     )
     .await
     .unwrap_err();
-    assert_eq!(upgrade_err.code, "MissingSkillForCommandCenterUpgrade");
+    assert_eq!(upgrade_err.code, "CantUpgradeCommandCenterSkillRequired");
 
     ctx.db.with_mut_snapshot(|snap| {
         snap.skills
@@ -955,7 +955,7 @@ async fn test_pi_colony_command_center_pins_and_links() {
     )
     .await
     .unwrap_err();
-    assert_eq!(docked_cc_err.code, "CannotPlaceCommandCenterWhileDocked");
+    assert_eq!(docked_cc_err.code, "CannotBuildCommandPinWithoutShip");
 
     let s1_ship_id = s1.ship_id.expect("s1 active ship");
     s1.station_id = None;
@@ -980,7 +980,7 @@ async fn test_pi_colony_command_center_pins_and_links() {
     )
     .await
     .unwrap_err();
-    assert_eq!(missing_cc_err.code, "CommandCenterItemRequired");
+    assert_eq!(missing_cc_err.code, "CannotBuildCommandPin");
 
     let mismatch_cc_err = rpc(
         &ctx,
@@ -1000,7 +1000,7 @@ async fn test_pi_colony_command_center_pins_and_links() {
     )
     .await
     .unwrap_err();
-    assert_eq!(mismatch_cc_err.code, "IncompatibleCommandCenterPlanetType");
+    assert_eq!(mismatch_cc_err.code, "CannotCreatePinWrongPlanetType");
 
     let cc_item_id = ctx.db.with_mut_snapshot(|snap| {
         snap.next_entity_id += 1;
@@ -1077,7 +1077,7 @@ async fn test_pi_colony_command_center_pins_and_links() {
     )
     .await
     .unwrap_err();
-    assert_eq!(col_limit_err.code, "MaxColoniesReached");
+    assert_eq!(col_limit_err.code, "CannotPlaceCommandCenterNotEnoughSkill");
 
     s1.station_id = Some(JITA_STATION_ID);
     ctx.db.with_mut_snapshot(|snap| {
@@ -1111,7 +1111,7 @@ async fn test_pi_colony_command_center_pins_and_links() {
     )
     .await
     .unwrap_err();
-    assert_eq!(up_skill_err.code, "MissingSkillForCommandCenterUpgrade");
+    assert_eq!(up_skill_err.code, "CantUpgradeCommandCenterSkillRequired");
 
     let s1_bal_before_up1 = ctx.db.get_character(90_000_001).unwrap().balance;
     let up1_res = rpc(
@@ -1268,7 +1268,7 @@ async fn test_pi_colony_command_center_pins_and_links() {
     )
     .await
     .unwrap_err();
-    assert_eq!(budget_err.code, "InsufficientColonyCpuOrPowergrid");
+    assert_eq!(budget_err.code, "CannotAddToColonyPowerUsageExceeded");
 
     let full_net = rpc(
         &ctx,
@@ -1388,7 +1388,7 @@ async fn test_pi_colony_command_center_pins_and_links() {
     )
     .await
     .unwrap_err();
-    assert_eq!(cap_err.code, "PinNotFound");
+    assert_eq!(cap_err.code, "PinDoesNotExist");
 
     ctx.db.with_mut_snapshot(|snap| {
         let mut net = eve_server::services::industry_pi::load_pi_network(snap, 90_000_001, JITA_PLANET_ID, 5);

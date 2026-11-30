@@ -57,27 +57,27 @@ fn query_methods_bound_moniker_error_paths_and_simulation_advancement() {
 
     assert_eq!(
         handle_pi_colonies(&ctx, &mut sess, "planetMgr", "GetColony", &[], &kw, None).unwrap().unwrap_err().code,
-        "InvalidPlanetID"
+        "InvalidArgument"
     );
     assert_eq!(
         handle_pi_colonies(&ctx, &mut sess, "planetMgr", "GetCommandPinsForPlanet", &[], &kw, None).unwrap().unwrap_err().code,
-        "InvalidPlanetID"
+        "InvalidArgument"
     );
     assert_eq!(
         handle_pi_colonies(&ctx, &mut sess, "planetMgr", "GetExtractorsForPlanet", &[], &kw, None).unwrap().unwrap_err().code,
-        "InvalidPlanetID"
+        "InvalidArgument"
     );
     assert_eq!(
         handle_pi_colonies(&ctx, &mut sess, "planetMgr", "GetCommandCenterLevel", &[], &kw, None).unwrap().unwrap_err().code,
-        "InvalidPlanetID"
+        "InvalidArgument"
     );
     assert_eq!(
         handle_pi_colonies(&ctx, &mut sess, "planetMgr", "GetPin", &[], &kw, None).unwrap().unwrap_err().code,
-        "InvalidPlanetID"
+        "InvalidArgument"
     );
     assert_eq!(
         handle_pi_colonies(&ctx, &mut sess, "planetMgr", "UserAbandonPlanet", &[], &kw, None).unwrap().unwrap_err().code,
-        "InvalidPlanetID"
+        "InvalidArgument"
     );
 
     let bound = BoundObjectEntry {
@@ -95,7 +95,7 @@ fn query_methods_bound_moniker_error_paths_and_simulation_advancement() {
             .unwrap()
             .unwrap_err()
             .code,
-        "ColonyNotFound"
+        "NotFound"
     );
     assert_eq!(
         handle_pi_colonies(&ctx, &mut sess, "planetMgr", "GetCommandPinsForPlanet", &[], &kw, Some(&bound))
@@ -120,14 +120,14 @@ fn query_methods_bound_moniker_error_paths_and_simulation_advancement() {
             .unwrap()
             .unwrap_err()
             .code,
-        "ColonyNotFound"
+        "NotFound"
     );
     assert_eq!(
         handle_pi_colonies(&ctx, &mut sess, "planetMgr", "UserAbandonPlanet", &[], &kw, Some(&bound))
             .unwrap()
             .unwrap_err()
             .code,
-        "ColonyNotFound"
+        "NotFound"
     );
 
     ctx.db.with_mut_snapshot(|snap| {
@@ -179,7 +179,7 @@ fn query_methods_bound_moniker_error_paths_and_simulation_advancement() {
             .unwrap()
             .unwrap_err()
             .code,
-        "PinNotFound"
+        "PinDoesNotExist"
     );
 
     let full_net = handle_pi_colonies(&ctx, &mut sess, "planetMgr", "GetFullNetworkForOwner", &[], &kw, None)
@@ -224,10 +224,10 @@ fn user_update_network_validation_errors_rollback_and_keyval_commands() {
         handle_pi_colonies(&ctx, s, "planetMgr", "UserUpdateNetwork", &[PyRep::Integer(pid), second], &kw, None).unwrap()
     };
 
-    assert_eq!(call_upd(&mut sess, planet_id, PyRep::Integer(99)).unwrap_err().code, "ClientSchematicOverrideForbidden");
-    assert_eq!(call_upd(&mut sess, 30_000_142, PyRep::List(vec![])).unwrap_err().code, "InvalidPlanetID");
-    assert_eq!(call_upd(&mut sess, 40_009_999, PyRep::List(vec![])).unwrap_err().code, "PlanetNotInCurrentSystem");
-    assert_eq!(call_upd(&mut sess, planet_id, PyRep::List(vec![])).unwrap_err().code, "InvalidCommandStream");
+    assert_eq!(call_upd(&mut sess, planet_id, PyRep::Integer(99)).unwrap_err().code, "InvalidArgument");
+    assert_eq!(call_upd(&mut sess, 30_000_142, PyRep::List(vec![])).unwrap_err().code, "InvalidArgument");
+    assert_eq!(call_upd(&mut sess, 40_009_999, PyRep::List(vec![])).unwrap_err().code, "CannotDeployCommandCenterFromAfar");
+    assert_eq!(call_upd(&mut sess, planet_id, PyRep::List(vec![])).unwrap_err().code, "InvalidArgument");
 
     sess.station_id = Some(60_003_760);
     let place_cc_kv = PyRep::keyval([
@@ -239,7 +239,7 @@ fn user_update_network_validation_errors_rollback_and_keyval_commands() {
     ]);
     assert_eq!(
         call_upd(&mut sess, planet_id, PyRep::List(vec![place_cc_kv.clone()])).unwrap_err().code,
-        "CannotPlaceCommandCenterWhileDocked"
+        "CannotBuildCommandPinWithoutShip"
     );
     sess.station_id = None;
 
@@ -250,11 +250,11 @@ fn user_update_network_validation_errors_rollback_and_keyval_commands() {
         PyRep::Real(2.5),
         PyRep::Real(0.1),
     ]);
-    assert_eq!(call_upd(&mut sess, planet_id, PyRep::List(vec![bad_coords])).unwrap_err().code, "InvalidPinCoordinates");
+    assert_eq!(call_upd(&mut sess, planet_id, PyRep::List(vec![bad_coords])).unwrap_err().code, "InvalidArgument");
 
-    // Transactional rollback: deploy CC (cmd 1) followed by UnsupportedPlanetCommand (cmd 99)
+    // Transactional rollback: deploy CC (cmd 1) followed by NotSupported (cmd 99)
     let rollback_cmds = PyRep::List(vec![place_cc_kv.clone(), PyRep::Tuple(vec![PyRep::Integer(99)])]);
-    assert_eq!(call_upd(&mut sess, planet_id, rollback_cmds).unwrap_err().code, "UnsupportedPlanetCommand");
+    assert_eq!(call_upd(&mut sess, planet_id, rollback_cmds).unwrap_err().code, "NotSupported");
     ctx.db.with_snapshot(|snap| {
         assert!(!snap.planetary_colonies.contains_key(&(char_id, planet_id)));
         assert_eq!(snap.items.get(&600_002).map(|i| i.quantity), Some(2));
@@ -351,18 +351,18 @@ fn user_update_network_pin_link_route_head_and_upgrade_edge_cases() {
     };
 
     for (cmd, expected) in [
-        (PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Integer(20), PyRep::Integer(2469), PyRep::Real(0.2), PyRep::Real(0.2)]), "DuplicatePinID"),
-        (PyRep::Tuple(vec![PyRep::Integer(3), PyRep::Integer(20), PyRep::Integer(20), PyRep::Integer(0)]), "InvalidLinkParameters"),
+        (PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Integer(20), PyRep::Integer(2469), PyRep::Real(0.2), PyRep::Real(0.2)]), "InvalidArgument"),
+        (PyRep::Tuple(vec![PyRep::Integer(3), PyRep::Integer(20), PyRep::Integer(20), PyRep::Integer(0)]), "CannotLinkPinsToThemselves"),
         (PyRep::Tuple(vec![PyRep::Integer(3), PyRep::Integer(30), PyRep::Integer(20), PyRep::Integer(0)]), "LinkAlreadyExists"),
-        (PyRep::Tuple(vec![PyRep::Integer(5), PyRep::Integer(20), PyRep::Integer(30), PyRep::Integer(1)]), "InvalidLinkLevel"),
-        (PyRep::Tuple(vec![PyRep::Integer(6), PyRep::Integer(501), PyRep::List(vec![PyRep::Integer(20)]), PyRep::Integer(2268), PyRep::Integer(100)]), "InvalidRoutePath"),
-        (PyRep::Tuple(vec![PyRep::Integer(6), PyRep::Integer(501), PyRep::List(vec![PyRep::Integer(10), PyRep::Integer(30)]), PyRep::Integer(2268), PyRep::Integer(100)]), "RouteLinkNotFound"),
-        (PyRep::Tuple(vec![PyRep::Integer(6), PyRep::Integer(501), PyRep::List(vec![PyRep::Integer(20), PyRep::Integer(30)]), PyRep::Integer(2268), PyRep::Integer(1_000_000)]), "InsufficientLinkBandwidth"),
+        (PyRep::Tuple(vec![PyRep::Integer(5), PyRep::Integer(20), PyRep::Integer(30), PyRep::Integer(1)]), "InvalidArgument"),
+        (PyRep::Tuple(vec![PyRep::Integer(6), PyRep::Integer(501), PyRep::List(vec![PyRep::Integer(20)]), PyRep::Integer(2268), PyRep::Integer(100)]), "CreateRouteTooShort"),
+        (PyRep::Tuple(vec![PyRep::Integer(6), PyRep::Integer(501), PyRep::List(vec![PyRep::Integer(10), PyRep::Integer(30)]), PyRep::Integer(2268), PyRep::Integer(100)]), "RouteFailedValidationLinkDoesNotExist"),
+        (PyRep::Tuple(vec![PyRep::Integer(6), PyRep::Integer(501), PyRep::List(vec![PyRep::Integer(20), PyRep::Integer(30)]), PyRep::Integer(2268), PyRep::Integer(1_000_000)]), "RouteFailedValidationNoBandwidthAvailable"),
         (PyRep::Tuple(vec![PyRep::Integer(8), PyRep::Integer(30), PyRep::Integer(9999)]), "InvalidSchematic"),
-        (PyRep::Tuple(vec![PyRep::Integer(8), PyRep::Integer(20), PyRep::Integer(65)]), "InvalidSchematic"),
-        (PyRep::Tuple(vec![PyRep::Integer(9), PyRep::Integer(2)]), "InvalidCommandCenterLevel"),
-        (PyRep::Tuple(vec![PyRep::Integer(9), PyRep::Integer(5)]), "MissingSkillForCommandCenterUpgrade"),
-        (PyRep::Tuple(vec![PyRep::Integer(14), PyRep::Integer(20), PyRep::Integer(1), PyRep::Real(0.95), PyRep::Real(0.95)]), "ExtractorHeadOutOfRange"),
+        (PyRep::Tuple(vec![PyRep::Integer(8), PyRep::Integer(20), PyRep::Integer(65)]), "CannotAssignSchematicToPinType"),
+        (PyRep::Tuple(vec![PyRep::Integer(9), PyRep::Integer(2)]), "InvalidArgument"),
+        (PyRep::Tuple(vec![PyRep::Integer(9), PyRep::Integer(5)]), "CantUpgradeCommandCenterSkillRequired"),
+        (PyRep::Tuple(vec![PyRep::Integer(14), PyRep::Integer(20), PyRep::Integer(1), PyRep::Real(0.95), PyRep::Real(0.95)]), "CannotPlaceHeadTooFarAway"),
     ] {
         assert_eq!(run_one(&mut sess, cmd).unwrap_err().code, expected);
     }
@@ -414,24 +414,24 @@ fn unauth_network_args_and_remaining_command_error_branches() {
     // Arg permutations for UserUpdateNetwork (`L350-372`)
     assert_eq!(
         handle_pi_colonies(&ctx, &mut sess, "planetMgr", "UserUpdateNetwork", &[], &kw, None).unwrap().unwrap_err().code,
-        "InvalidPlanetID"
+        "InvalidArgument"
     );
     assert_eq!(
         handle_pi_colonies(&ctx, &mut sess, "planetMgr", "UserUpdateNetwork", &[PyRep::Integer(123), PyRep::List(vec![])], &kw, None).unwrap().unwrap_err().code,
-        "InvalidPlanetID"
+        "InvalidArgument"
     );
     sess.solar_system_id = None;
     assert_eq!(
         handle_pi_colonies(&ctx, &mut sess, "planetMgr", "UserUpdateNetwork", &[PyRep::Integer(planet_id)], &kw, None).unwrap().unwrap_err().code,
-        "NoSolarSystem"
+        "InvalidState"
     );
     sess.solar_system_id = Some(sys_id);
 
-    // No colony yet -> ColonyNotFound across cmds 1, 2, 3, 4, 5, 6, 10, 14 (`L442`, `587`, `656`, `700`, `770`, `811`, `876`, `1083`, `1143`)
+    // No colony yet -> CannotManagePlanetWithoutCommandCenter across cmds 1, 2, 3, 4, 5, 6, 10, 14
     let run_upd = |s: &mut SessionState, cmds: Vec<PyRep>| {
         handle_pi_colonies(&ctx, s, "planetMgr", "UserUpdateNetwork", &[PyRep::List(cmds), PyRep::Integer(planet_id)], &kw, Some(&bound)).unwrap()
     };
-    assert_eq!(run_upd(&mut sess, vec![PyRep::Integer(1)]).unwrap_err().code, "InvalidCommandStream");
+    assert_eq!(run_upd(&mut sess, vec![PyRep::Integer(1)]).unwrap_err().code, "InvalidArgument");
     for cmd in [
         PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Integer(2469), PyRep::Real(0.1), PyRep::Real(0.1)]),
         PyRep::Tuple(vec![PyRep::Integer(2), PyRep::Integer(10)]),
@@ -442,7 +442,7 @@ fn unauth_network_args_and_remaining_command_error_branches() {
         PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(10), PyRep::Integer(2268), PyRep::Real(0.02), PyRep::Integer(1)]),
         PyRep::Tuple(vec![PyRep::Integer(14), PyRep::Integer(10), PyRep::Integer(1), PyRep::Real(0.0), PyRep::Real(0.0)]),
     ] {
-        assert_eq!(run_upd(&mut sess, vec![cmd]).unwrap_err().code, "ColonyNotFound");
+        assert_eq!(run_upd(&mut sess, vec![cmd]).unwrap_err().code, "CannotManagePlanetWithoutCommandCenter");
     }
 
     // Seed colony + tight CPU/PG + 0 ISK -> exercise PinNotFound, InsufficientColonyCpuOrPowergrid, InsufficientFunds, Route retention & Head commands
@@ -497,18 +497,18 @@ fn unauth_network_args_and_remaining_command_error_branches() {
     });
 
     for (cmd, expected) in [
-        (PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Integer(99), PyRep::Integer(2469), PyRep::Real(0.3), PyRep::Real(0.3)]), "InsufficientColonyCpuOrPowergrid"),
-        (PyRep::Tuple(vec![PyRep::Integer(2), PyRep::Integer(999)]), "PinNotFound"),
-        (PyRep::Tuple(vec![PyRep::Integer(3), PyRep::Integer(999), PyRep::Integer(30), PyRep::Integer(0)]), "PinNotFound"),
-        (PyRep::Tuple(vec![PyRep::Integer(3), PyRep::Integer(20), PyRep::Integer(999), PyRep::Integer(0)]), "PinNotFound"),
-        (PyRep::Tuple(vec![PyRep::Integer(5), PyRep::Integer(20), PyRep::Integer(30), PyRep::Integer(0)]), "InvalidLinkLevel"),
-        (PyRep::Tuple(vec![PyRep::Integer(5), PyRep::Integer(20), PyRep::Integer(999), PyRep::Integer(3)]), "LinkNotFound"),
-        (PyRep::Tuple(vec![PyRep::Integer(5), PyRep::Integer(20), PyRep::Integer(30), PyRep::Integer(2)]), "InvalidLinkLevel"),
-        (PyRep::Tuple(vec![PyRep::Integer(5), PyRep::Integer(20), PyRep::Integer(30), PyRep::Integer(8)]), "InsufficientColonyCpuOrPowergrid"),
-        (PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(999), PyRep::Integer(2268), PyRep::Real(0.02), PyRep::Integer(1)]), "PinNotFound"),
-        (PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(20), PyRep::Integer(2268), PyRep::Real(0.02), PyRep::Integer(0)]), "InvalidExtractorHeadCount"),
-        (PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(20), PyRep::Integer(2268), PyRep::Integer(300), PyRep::Integer(1), PyRep::List(vec![PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Real(0.95), PyRep::Real(0.95)])])]), "ExtractorHeadOutOfRange"),
-        (PyRep::Tuple(vec![PyRep::Integer(14), PyRep::Integer(999), PyRep::Integer(1), PyRep::Real(0.0), PyRep::Real(0.0)]), "PinNotFound"),
+        (PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Integer(99), PyRep::Integer(2469), PyRep::Real(0.3), PyRep::Real(0.3)]), "CannotAddToColonyCPUUsageExceeded"),
+        (PyRep::Tuple(vec![PyRep::Integer(2), PyRep::Integer(999)]), "PinDoesNotExist"),
+        (PyRep::Tuple(vec![PyRep::Integer(3), PyRep::Integer(999), PyRep::Integer(30), PyRep::Integer(0)]), "PinDoesNotExist"),
+        (PyRep::Tuple(vec![PyRep::Integer(3), PyRep::Integer(20), PyRep::Integer(999), PyRep::Integer(0)]), "PinDoesNotExist"),
+        (PyRep::Tuple(vec![PyRep::Integer(5), PyRep::Integer(20), PyRep::Integer(30), PyRep::Integer(0)]), "InvalidArgument"),
+        (PyRep::Tuple(vec![PyRep::Integer(5), PyRep::Integer(20), PyRep::Integer(999), PyRep::Integer(3)]), "NotFound"),
+        (PyRep::Tuple(vec![PyRep::Integer(5), PyRep::Integer(20), PyRep::Integer(30), PyRep::Integer(2)]), "InvalidArgument"),
+        (PyRep::Tuple(vec![PyRep::Integer(5), PyRep::Integer(20), PyRep::Integer(30), PyRep::Integer(8)]), "CannotAddToColonyCPUUsageExceeded"),
+        (PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(999), PyRep::Integer(2268), PyRep::Real(0.02), PyRep::Integer(1)]), "PinDoesNotExist"),
+        (PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(20), PyRep::Integer(2268), PyRep::Real(0.02), PyRep::Integer(0)]), "InvalidArgument"),
+        (PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(20), PyRep::Integer(2268), PyRep::Integer(300), PyRep::Integer(1), PyRep::List(vec![PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Real(0.95), PyRep::Real(0.95)])])]), "CannotPlaceHeadTooFarAway"),
+        (PyRep::Tuple(vec![PyRep::Integer(14), PyRep::Integer(999), PyRep::Integer(1), PyRep::Real(0.0), PyRep::Real(0.0)]), "PinDoesNotExist"),
     ] {
         assert_eq!(run_upd(&mut sess, vec![cmd]).unwrap_err().code, expected);
     }
@@ -538,10 +538,10 @@ fn unauth_network_args_and_remaining_command_error_branches() {
         run_upd(&mut sess, vec![PyRep::Tuple(vec![PyRep::Integer(14), PyRep::Integer(20), PyRep::Integer(99), PyRep::Real(0.01), PyRep::Real(0.01)])])
             .unwrap_err()
             .code,
-        "InvalidExtractorHeadCount"
+        "CannotPlaceHeadLimitReached"
     );
 
-    // Raise CPU/PG max, keep 0 ISK -> InsufficientFunds on AddPin (cmd 1) & UpgradeLink (cmd 5); then fund and test RemoveLink (cmd 4) pruning route (`L789-793`) & RemovePin (cmd 2) pruning links
+    // Raise CPU/PG max, keep 0 ISK -> CannotBuildNotEnoughCash on AddPin (cmd 1) & UpgradeLink (cmd 5); then fund and test RemoveLink (cmd 4) pruning route & RemovePin (cmd 2) pruning links
     ctx.db.with_mut_snapshot(|snap| {
         if let Some(ch) = snap.characters.get_mut(&char_id) {
             ch.balance = IskCents(0);
@@ -555,13 +555,13 @@ fn unauth_network_args_and_remaining_command_error_branches() {
         run_upd(&mut sess, vec![PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Integer(88), PyRep::Integer(2469), PyRep::Real(0.3), PyRep::Real(0.3)])])
             .unwrap_err()
             .code,
-        "InsufficientFunds"
+        "CannotBuildNotEnoughCash"
     );
     assert_eq!(
         run_upd(&mut sess, vec![PyRep::Tuple(vec![PyRep::Integer(5), PyRep::Integer(20), PyRep::Integer(30), PyRep::Integer(4)])])
             .unwrap_err()
             .code,
-        "InsufficientFunds"
+        "CannotBuildNotEnoughCash"
     );
 
     // Give ISK and test CreateLink InsufficientColonyCpuOrPowergrid & RemoveLink pruning route

@@ -442,7 +442,8 @@ fn invention_relics_decryptors_failed_rolls_and_bpc_depletion() {
         save_job_cost_meta(snap, inv_jid, &m);
     });
     let inv_fail_err = handle_industry_jobs(&ctx, &mut sess, "industryManager", "CompleteJob", &[PyRep::Integer(inv_jid)], &kw).unwrap().unwrap_err();
-    assert_eq!(inv_fail_err.code, "InventionAttemptFailed");
+    assert_eq!(inv_fail_err.code, "RamInventionJobFailed");
+    assert!(!inv_fail_err.to_client_error_mapped("industryManager", "CompleteJob").used_unmapped_custom_info_fallback);
     ctx.db.with_snapshot(|snap| {
         assert!(!snap.items.contains_key(&72_001));
         assert_eq!(snap.industry_jobs[&inv_jid].status, "Failed");

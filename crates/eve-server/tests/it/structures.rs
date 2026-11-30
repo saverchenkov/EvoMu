@@ -114,7 +114,7 @@ async fn test_phase_0_s7_no_hardcoded_fallbacks_and_in_space_range_checks() {
             None,
         )
         .await;
-    assert_eq!(invalid_planet.unwrap_err().code, "InvalidPlanetID");
+    assert_eq!(invalid_planet.unwrap_err().code, "InvalidArgument");
 
     let invalid_pin_planet = ctx
         .dispatch_rpc(
@@ -136,9 +136,9 @@ async fn test_phase_0_s7_no_hardcoded_fallbacks_and_in_space_range_checks() {
             None,
         )
         .await;
-    assert_eq!(invalid_pin_planet.unwrap_err().code, "InvalidPlanetID");
+    assert_eq!(invalid_pin_planet.unwrap_err().code, "InvalidArgument");
 
-    // Real SDE planet in Perimeter (30000144, e.g. 40009148) while character is in Jita (30000142) -> PlanetNotInCurrentSystem
+    // Real SDE planet in Perimeter (30000144, e.g. 40009148) while character is in Jita (30000142) -> CannotDeployCommandCenterFromAfar
     let perimeter_planet_id = ctx
         .sde
         .celestials_in_system(30_000_144)
@@ -159,7 +159,7 @@ async fn test_phase_0_s7_no_hardcoded_fallbacks_and_in_space_range_checks() {
         .await;
     assert_eq!(
         wrong_sys_planet.unwrap_err().code,
-        "PlanetNotInCurrentSystem"
+        "CannotDeployCommandCenterFromAfar"
     );
     let wrong_sys_pin = ctx
         .dispatch_rpc(
@@ -183,7 +183,7 @@ async fn test_phase_0_s7_no_hardcoded_fallbacks_and_in_space_range_checks() {
         .await;
     assert_eq!(
         wrong_sys_pin.unwrap_err().code,
-        "PlanetNotInCurrentSystem"
+        "CannotDeployCommandCenterFromAfar"
     );
     let flush_override = ctx
         .dispatch_rpc(
@@ -198,7 +198,7 @@ async fn test_phase_0_s7_no_hardcoded_fallbacks_and_in_space_range_checks() {
         .await;
     assert_eq!(
         flush_override.unwrap_err().code,
-        "ClientSchematicOverrideForbidden"
+        "InvalidArgument"
     );
 
     // 3. Weapon activation against structures, ClaimSovereignty, AcquireSkyhooks, and CaptureComplex enforce in-space and proximity/system checks

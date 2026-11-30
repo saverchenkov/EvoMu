@@ -99,13 +99,14 @@ fn ptv_multiplier_fw_tier_bonus_decryptor_and_flag_restoration_formulas() {
     );
 
     // 4. resolve_decryptor_modifiers: invalid item, non-decryptor group, and valid SDE decryptor
+    let missing_dec_err = resolve_decryptor_modifiers(&ctx, 999_999_999).unwrap_err();
+    assert_eq!(missing_dec_err.code, "InvalidArgument");
+    assert!(!missing_dec_err.to_client_error_mapped("industryManager", "InstallJob").used_unmapped_custom_info_fallback);
+    let wrong_dec_err = resolve_decryptor_modifiers(&ctx, 34).unwrap_err();
+    assert_eq!(wrong_dec_err.code, "RamInventionWrongDecryptor");
     assert_eq!(
-        resolve_decryptor_modifiers(&ctx, 999_999_999).unwrap_err().code,
-        "InvalidDecryptor"
-    );
-    assert_eq!(
-        resolve_decryptor_modifiers(&ctx, 34).unwrap_err().code,
-        "InvalidDecryptor"
+        wrong_dec_err.to_client_error("industryManager", "InstallJob").as_user_error().map(|(k, _)| k),
+        Some(eve_proto::UserErrorKey::RamInventionWrongDecryptor)
     );
     let dec_tid = ctx
         .sde

@@ -206,8 +206,8 @@ async fn test_planet_mgr_launches_commodities_and_lifecycle() {
     });
     let wrong_sys_err = rpc(&ctx, &mut sess, "planetMgr", "Flush", &[PyRep::Integer(JITA_PLANET_ID)])
         .await
-        .expect_err("ColonyNotInCurrentSystem");
-    assert_eq!(wrong_sys_err.code, "ColonyNotInCurrentSystem");
+        .expect_err("CannotExportNotInSameSolarSystem");
+    assert_eq!(wrong_sys_err.code, "CannotExportNotInSameSolarSystem");
     ctx.db.with_mut_snapshot(|snap| {
         if let Some(ch) = snap.characters.get_mut(&char_id) {
             ch.solar_system_id = JITA_SOLAR_SYSTEM_ID;
@@ -412,7 +412,7 @@ async fn test_planet_mgr_gm_tools_and_properties() {
             .await
             .expect_err(method);
         // rpc-lint: allow GM authorization rejection error code assertion
-        assert_eq!(err.code, "AdminAccessDenied");
+        assert_eq!(err.code, "PermissionDenied");
     }
 
     // 2. Deploy colony before GM modifications

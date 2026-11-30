@@ -921,7 +921,7 @@ async fn test_s7_structures_skyhooks_pi_range_checks() {
             None,
         )
         .await;
-    assert_eq!(invalid_planet.unwrap_err().code, "InvalidPlanetID");
+    assert_eq!(invalid_planet.unwrap_err().code, "InvalidArgument");
 
     let invalid_pin_planet = ctx
         .dispatch_rpc(
@@ -943,7 +943,7 @@ async fn test_s7_structures_skyhooks_pi_range_checks() {
             None,
         )
         .await;
-    assert_eq!(invalid_pin_planet.unwrap_err().code, "InvalidPlanetID");
+    assert_eq!(invalid_pin_planet.unwrap_err().code, "InvalidArgument");
 
     // Colony and pin creation on planet in a different system (Perimeter 30000144 while in Jita 30000142) fails
     let perimeter_planet_id = ctx
@@ -964,7 +964,7 @@ async fn test_s7_structures_skyhooks_pi_range_checks() {
             None,
         )
         .await;
-    assert_eq!(wrong_sys_planet.unwrap_err().code, "PlanetNotInCurrentSystem");
+    assert_eq!(wrong_sys_planet.unwrap_err().code, "CannotDeployCommandCenterFromAfar");
 
     let wrong_sys_pin = ctx
         .dispatch_rpc(
@@ -986,7 +986,7 @@ async fn test_s7_structures_skyhooks_pi_range_checks() {
             None,
         )
         .await;
-    assert_eq!(wrong_sys_pin.unwrap_err().code, "PlanetNotInCurrentSystem");
+    assert_eq!(wrong_sys_pin.unwrap_err().code, "CannotDeployCommandCenterFromAfar");
 
     // 3. sovMgr.AcquireSkyhooks docked check
     let claim_docked = ctx

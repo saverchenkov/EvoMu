@@ -688,8 +688,8 @@ async fn test_pi_orbitals_gm_and_colony_validation_paths() {
         .unwrap_or(2524);
     let (planet_id, planet_sys) = find_any_planet_by_type(&ctx, 11);
 
-    // 1. All 9 planetMgr.GM* RPCs must reject non-GM with AdminAccessDenied
-    let expected_admin_code = String::from("AdminAccessDenied");
+    // 1. All 9 planetMgr.GM* RPCs must reject non-GM with PermissionDenied
+    let expected_admin_code = String::from("PermissionDenied");
     for (method, args) in [
         ("GMAddCommodity", vec![PyRep::Integer(1), PyRep::Integer(2393), PyRep::Integer(10)]),
         ("GMConvertCommandCenter", vec![PyRep::Integer(1)]),
@@ -717,7 +717,7 @@ async fn test_pi_orbitals_gm_and_colony_validation_paths() {
     )
     .await
     .expect_err("GMGetLocalDistributionReport invalid planet");
-    assert_eq!(gm_bad_planet.code, "InvalidPlanetID");
+    assert_eq!(gm_bad_planet.code, "InvalidArgument");
 
     let gm_convert_empty = rpc(
         &ctx,
@@ -818,9 +818,9 @@ async fn test_pi_orbitals_gm_and_colony_validation_paths() {
     )
     .await
     .expect_err("GetColony before setup must fail");
-    assert_eq!(colony_missing.code, "ColonyNotFound");
+    assert_eq!(colony_missing.code, "NotFound");
 
-    // Different solar system -> PlanetNotInCurrentSystem
+    // Different solar system -> CannotDeployCommandCenterFromAfar
     let wrong_sys_err = rpc(
         &ctx,
         &mut gm,
@@ -839,7 +839,7 @@ async fn test_pi_orbitals_gm_and_colony_validation_paths() {
     )
     .await
     .expect_err("Planet in different system must fail");
-    assert_eq!(wrong_sys_err.code, "PlanetNotInCurrentSystem");
+    assert_eq!(wrong_sys_err.code, "CannotDeployCommandCenterFromAfar");
 
     // Teleport GM into planet's system (undocked in space), then bind planetMgr
     common::slash_cmd(&ctx, &mut gm, &format!("/tr {planet_sys}")).await;
@@ -872,10 +872,10 @@ async fn test_pi_orbitals_gm_and_colony_validation_paths() {
         )
         .await
         .expect_err("Docked CC placement must fail");
-        assert_eq!(docked_cc_err.code, "CannotPlaceCommandCenterWhileDocked");
+        assert_eq!(docked_cc_err.code, "CannotBuildCommandPinWithoutShip");
     }
 
-    // Missing CC item in ship cargo -> CommandCenterItemRequired
+    // Missing CC item in ship cargo -> CannotBuildCommandPin
     let missing_cc_err = rpc_bound(
         &ctx,
         &mut gm,
@@ -892,9 +892,9 @@ async fn test_pi_orbitals_gm_and_colony_validation_paths() {
     )
     .await
     .expect_err("Missing CC item must fail");
-    assert_eq!(missing_cc_err.code, "CommandCenterItemRequired");
+    assert_eq!(missing_cc_err.code, "CannotBuildCommandPin");
 
-    // Wrong CC planet type (Barren CC on Temperate planet) -> IncompatibleCommandCenterPlanetType
+    // Wrong CC planet type (Barren CC on Temperate planet) -> CannotCreatePinWrongPlanetType
     gm_create_item(&ctx, &mut gm, barren_cc_tid, 1).await;
     let bad_cc_type = rpc_bound(
         &ctx,
@@ -912,7 +912,7 @@ async fn test_pi_orbitals_gm_and_colony_validation_paths() {
     )
     .await
     .expect_err("Incompatible CC type must fail");
-    assert_eq!(bad_cc_type.code, "IncompatibleCommandCenterPlanetType");
+    assert_eq!(bad_cc_type.code, "CannotCreatePinWrongPlanetType");
 
     // Place valid Temperate CC
     gm_create_item(&ctx, &mut gm, temp_cc_tid, 2).await;
@@ -950,7 +950,7 @@ async fn test_pi_orbitals_gm_and_colony_validation_paths() {
     )
     .await
     .expect_err("Second CC on same planet must fail");
-    assert_eq!(dup_cc_err.code, "ColonyAlreadyExists");
+    assert_eq!(dup_cc_err.code, "CannotBuildMultipleCommandPins");
 
     // Invalid coordinates & unsupported command code
     let bad_coord_err = rpc_bound(
@@ -969,7 +969,7 @@ async fn test_pi_orbitals_gm_and_colony_validation_paths() {
     )
     .await
     .expect_err("NaN coordinates must fail");
-    assert_eq!(bad_coord_err.code, "InvalidPinCoordinates");
+    assert_eq!(bad_coord_err.code, "InvalidArgument");
 
     let bad_cmd_err = rpc_bound(
         &ctx,
@@ -981,7 +981,7 @@ async fn test_pi_orbitals_gm_and_colony_validation_paths() {
     )
     .await
     .expect_err("Unsupported command code must fail");
-    assert_eq!(bad_cmd_err.code, "UnsupportedPlanetCommand");
+    assert_eq!(bad_cmd_err.code, "NotSupported");
 
     // Upgrade Command Center without Command Center Upgrades skill -> MissingSkillForCommandCenterUpgrade
     let pins = rpc_bound(&ctx, &mut gm, "planetMgr", bound_pm, "GetCommandPinsForPlanet", &[])
@@ -1006,7 +1006,7 @@ async fn test_pi_orbitals_gm_and_colony_validation_paths() {
     )
     .await
     .expect_err("UpgradeCommandCenter without skill must fail");
-    assert_eq!(upgrade_skill_err.code, "MissingSkillForCommandCenterUpgrade");
+    assert_eq!(upgrade_skill_err.code, "CantUpgradeCommandCenterSkillRequired");
 
     // Invalid link level & missing route link
     let bad_link_err = rpc_bound(
@@ -1024,7 +1024,7 @@ async fn test_pi_orbitals_gm_and_colony_validation_paths() {
     )
     .await
     .expect_err("Link to missing pin must fail");
-    assert_eq!(bad_link_err.code, "PinNotFound");
+    assert_eq!(bad_link_err.code, "PinDoesNotExist");
 
     // 4. planetOrbitalRegistryBroker defaults, RBAC, and validation
     let orb_info = rpc(

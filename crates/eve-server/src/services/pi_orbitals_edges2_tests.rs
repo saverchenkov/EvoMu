@@ -298,7 +298,7 @@ async fn launch_details_delete_launch_cancel_auto_revert_start_ticking_and_monik
         call_pi(&ctx, &mut sess, "planetID", &[PyRep::Integer(999_888_777)], None)
             .unwrap_err()
             .code,
-        "InvalidPlanetID"
+        "InvalidArgument"
     );
     assert!(handle_pi_orbitals(
         &ctx,

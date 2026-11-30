@@ -1330,14 +1330,14 @@ async fn test_industry_pi_and_moon_extractions_edges() {
             .await
             .unwrap_err()
             .code,
-        "JobNotFound"
+        "IndustryJobNotFound"
     );
     assert_eq!(
         rpc(&ctx, &mut s1, "industryManager", "GetJobsByOwner", &[PyRep::Integer(PILOT2)])
             .await
             .unwrap_err()
             .code,
-        "OwnerAccessDenied"
+        "IndustryJobAccessDenied"
     );
     assert_eq!(
         rpc(&ctx, &mut s1, "industryManager", "GetJobsByOwner", &[PyRep::Integer(PILOT1)])
@@ -1352,14 +1352,14 @@ async fn test_industry_pi_and_moon_extractions_edges() {
             .await
             .unwrap_err()
             .code,
-        "InvalidArguments"
+        "InvalidArgument"
     );
     assert_eq!(
         rpc(&ctx, &mut s1, "industryMonitor", "ConnectJob", &[PyRep::Integer(999_999)])
             .await
             .unwrap_err()
             .code,
-        "JobNotFound"
+        "IndustryJobNotFound"
     );
 
     // --- planetMgr (unbound and bound via MachoBindObject) ---
@@ -1368,7 +1368,7 @@ async fn test_industry_pi_and_moon_extractions_edges() {
             .await
             .unwrap_err()
             .code,
-        "InvalidPlanetID"
+        "InvalidArgument"
     );
     let planet_oid = bind_oid(&ctx, &mut s1, "planetMgr", PyRep::Integer(40_009_082)).await;
     assert_eq!(
@@ -1376,21 +1376,21 @@ async fn test_industry_pi_and_moon_extractions_edges() {
             .await
             .unwrap_err()
             .code,
-        "ColonyNotFound"
+        "NotFound"
     );
     assert_eq!(
         rpc_bound(&ctx, &mut s1, "planetMgr", planet_oid, "GetPin", &[PyRep::Integer(1)])
             .await
             .unwrap_err()
             .code,
-        "ColonyNotFound"
+        "NotFound"
     );
     assert_eq!(
         rpc_bound(&ctx, &mut s1, "planetMgr", planet_oid, "UserAbandonPlanet", &[])
             .await
             .unwrap_err()
             .code,
-        "ColonyNotFound"
+        "NotFound"
     );
     assert!(rpc_bound(&ctx, &mut s1, "planetMgr", planet_oid, "GetCommandPinsForPlanet", &[]).await.is_ok());
     assert!(rpc_bound(&ctx, &mut s1, "planetMgr", planet_oid, "GetExtractorsForPlanet", &[]).await.is_ok());
