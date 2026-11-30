@@ -23,7 +23,7 @@ use eve_db::{
 };
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
-use eve_sde::classification::is_player_corporation;
+use eve_sde::classification::is_npc_corporation;
 use std::collections::{HashMap, HashSet};
 #[path = "social_corp_projects.rs"]
 pub mod social_corp_projects;
@@ -338,7 +338,7 @@ pub async fn handle(
                         client_error: None,
                     });
                 }
-                if !is_player_corporation(&ctx.sde, corp_id) {
+                if is_npc_corporation(&ctx.sde, corp_id) {
                     return Err(BridgeRpcError { code: "CorpRoleDenied".into(), message: "NPC corporations cannot create alliances".into(), client_error: None });
                 }
                 let Some(corp) = snap.corporations.get_mut(&corp_id) else {
