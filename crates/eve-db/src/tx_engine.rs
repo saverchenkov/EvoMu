@@ -211,8 +211,8 @@ impl ChangeSet {
             || before.wal_seq != after.wal_seq
             || before.markets_seeded != after.markets_seeded;
 
-        let items = diff_cow_map(&before.items, &after.items);
-        let characters = diff_cow_map(&before.characters, &after.characters);
+        let items = diff_cow_map(before.items.as_cow_map(), after.items.as_cow_map());
+        let characters = diff_cow_map(before.characters.as_cow_map(), after.characters.as_cow_map());
         let skills = diff_cow_map(&before.skills, &after.skills);
         let skill_queues = diff_cow_map(&before.skill_queues, &after.skill_queues);
         let market_orders = diff_cow_map(&before.market_orders, &after.market_orders);

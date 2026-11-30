@@ -85,7 +85,7 @@ impl WorldRepository {
             },
         );
 
-        let mut characters = CowMap::new();
+        let mut characters = crate::indexed_tables::IndexedCharacterTable::new();
         characters.insert(
             90_000_001,
             CharacterRecord {
@@ -175,7 +175,7 @@ impl WorldRepository {
             },
         );
 
-        let mut items = CowMap::new();
+        let mut items = crate::indexed_tables::IndexedItemTable::new();
         items.insert(
             100_000_001,
             InventoryItemRecord {
