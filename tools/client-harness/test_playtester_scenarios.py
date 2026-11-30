@@ -264,6 +264,18 @@ class TestScenarioChecks(unittest.TestCase):
         }
         ok6, fail_k6, msg6 = playtester.evaluate_scenario_checks({"no_client_exception": True}, pre, post_full_fit, fr_benign_fit)
         self.assertTrue(ok6, (fail_k6, msg6))
+        # Fail closed when another rack has open capacity and rack isn't narrowed (#1539 Track 3c BF-T3C-03)
+        post_open_med = {
+            **post,
+            "ship_state": {
+                "hi_slots": 2,
+                "med_slots": 2,
+                "modules": [{"item_id": 1, "flag_id": 27}, {"item_id": 2, "flag_id": 28}],
+            },
+        }
+        ok6b, fail_k6b, _ = playtester.evaluate_scenario_checks({"no_client_exception": True}, pre, post_open_med, fr_benign_fit)
+        self.assertFalse(ok6b)
+        self.assertEqual(fail_k6b, "no_client_exception")
         # Fail closed when fitting telemetry is absent (#1539 Track 3c)
         ok7, fail_k7, _ = playtester.evaluate_scenario_checks({"no_client_exception": True}, pre, post, fr_benign_fit)
         self.assertFalse(ok7)
@@ -846,10 +858,34 @@ class TestScenarioReviewFixes(unittest.TestCase):
         )
         full_slots_state = {"ship_state": {"hi_slots": 2, "modules": [{"item_id": 1, "flag_id": 27}, {"item_id": 2, "flag_id": 28}]}}
         open_slots_state = {"ship_state": {"hi_slots": 3, "med_slots": 2, "low_slots": 2, "modules": [{"item_id": 1, "flag_id": 27}]}}
-        self.assertFalse(playtester.PlaytesterBugOracle._is_unhandled_tasklet_traceback(fit_hl, fit_tb, ui_state=full_slots_state))
-        self.assertTrue(playtester.PlaytesterBugOracle.is_ignorable_client_traceback(fit_hl, fit_tb, ui_state=full_slots_state))
+        invalid_rack_action = {"type": "fit", "item_rack": "rig"}
+        full_slots_with_rig_zero = {
+            "ship_state": {"hi_slots": 2, "rig_slots": 0, "modules": [{"item_id": 1, "flag_id": 27}, {"item_id": 2, "flag_id": 28}]}
+        }
+        self.assertFalse(
+            playtester.PlaytesterBugOracle._is_unhandled_tasklet_traceback(
+                fit_hl, fit_tb, ui_state=full_slots_with_rig_zero, action=invalid_rack_action
+            )
+        )
+        self.assertTrue(
+            playtester.PlaytesterBugOracle.is_ignorable_client_traceback(
+                fit_hl, fit_tb, ui_state=full_slots_with_rig_zero, action=invalid_rack_action
+            )
+        )
+        # Rack-mismatched flag_id vs item_rack also confirms 'Invalid slot'
+        self.assertFalse(
+            playtester.PlaytesterBugOracle._is_unhandled_tasklet_traceback(
+                fit_hl, fit_tb, ui_state=open_slots_state, action={"type": "fit", "flag_id": 27, "item_rack": "med"}
+            )
+        )
+        # Fail closed on 'Invalid slot' without bay_flag / item_rack (#1539 Track 3c BF-T3C-03)
+        self.assertTrue(playtester.PlaytesterBugOracle._is_unhandled_tasklet_traceback(fit_hl, fit_tb, ui_state=full_slots_state))
         self.assertTrue(playtester.PlaytesterBugOracle._is_unhandled_tasklet_traceback(fit_hl, fit_tb, ui_state=None))
-        self.assertTrue(playtester.PlaytesterBugOracle._is_unhandled_tasklet_traceback(fit_hl, fit_tb, ui_state=open_slots_state))
+        self.assertTrue(
+            playtester.PlaytesterBugOracle._is_unhandled_tasklet_traceback(
+                fit_hl, fit_tb, ui_state=open_slots_state, action={"type": "fit", "item_rack": "hi"}
+            )
+        )
 
         generic_hl = "Unhandled exception in <TaskletExt ctxt='genericSvc.DoThing'>"
         generic_tb = (

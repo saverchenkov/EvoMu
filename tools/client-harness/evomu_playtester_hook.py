@@ -5032,6 +5032,8 @@ _REQUIRED_SKILL_ATTR_PAIRS = (
     ("requiredSkill2", 183, "requiredSkill2Level", 278),
     ("requiredSkill3", 184, "requiredSkill3Level", 279),
     ("requiredSkill4", 1285, "requiredSkill4Level", 1286),
+    ("requiredSkill5", 1289, "requiredSkill5Level", 1287),
+    ("requiredSkill6", 1290, "requiredSkill6Level", 1288),
 )
 
 
@@ -5220,7 +5222,7 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
     upg_cap = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "upgradeCapacity", 1132)
     if upg_cap is not None and upg_cap >= 0.0:
         ship_state["upgrade_capacity"] = round(upg_cap, 3)
-    upg_load = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "upgradeLoad", 1153)
+    upg_load = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "upgradeLoad", 1152)
     if upg_load is not None and upg_load >= 0.0:
         ship_state["upgrade_load"] = round(upg_load, 3)
 
@@ -5719,6 +5721,8 @@ def _get_state_snapshot(sm):
         nearby = []
         slims_by_id = {}
         nearby_by_id = {}
+        ballpark_ready = False
+        all_ball_ids = []
         try:
             michelle = getattr(sm, "services", {}).get("michelle")
             bp = michelle.GetBallpark() if michelle is not None else None
@@ -5766,6 +5770,7 @@ def _get_state_snapshot(sm):
                     slims_by_id[bid_int] = slim
                     if sid_int is not None and bid_int == sid_int:
                         continue
+                    all_ball_ids.append(bid_int)
                     b_cat = int(getattr(slim, "categoryID", 0) or 0)
                     if b_cat == 18:
                         d_owner = _coerce_optional_int(getattr(slim, "ownerID", None))
@@ -5825,6 +5830,7 @@ def _get_state_snapshot(sm):
                         pass
                     nearby.append(ball_entry)
                     nearby_by_id[bid_int] = ball_entry
+                ballpark_ready = True
                 space_info["active_drones_count"] = active_drones_count
                 if active_bw_known:
                     space_info["active_drones_bandwidth_mb"] = round(active_drones_bw_mb, 3)
@@ -5833,17 +5839,30 @@ def _get_state_snapshot(sm):
                 stations = [b for b in nearby if int(b.get("category_id") or 0) in (3, 65)][:8]
                 depots = [b for b in nearby if int(b.get("group_id") or 0) == 1246][:4]
                 locked_balls = [b for b in nearby if int(b.get("item_id") or 0) in locked_set][:12]
-                priority = stargates + stations + depots + locked_balls
+                priority = []
+                keep_ids = set()
+                for b_pri in stargates + stations + depots + locked_balls:
+                    bid_pri = b_pri["item_id"]
+                    if bid_pri in keep_ids:
+                        continue
+                    keep_ids.add(bid_pri)
+                    priority.append(b_pri)
                 priority.sort(key=lambda x: x["distance_m"])
-                keep_ids = set(b["item_id"] for b in priority)
                 rem_slots = max(0, 38 - len(priority))
                 others = [b for b in nearby if b["item_id"] not in keep_ids][:rem_slots]
                 preserved = priority + others
                 preserved.sort(key=lambda x: x["distance_m"])
                 nearby = preserved
         except Exception:
-            pass
+            ballpark_ready = False
+            nearby = []
         space_info["nearby_balls"] = nearby
+        space_info["ballpark_ready"] = bool(ballpark_ready)
+        if ballpark_ready:
+            space_info["ballpark_total_count"] = len(all_ball_ids)
+            space_info["ballpark_item_ids"] = all_ball_ids[:500]
+            space_info["ballpark_ids_truncated"] = bool(len(all_ball_ids) > 500)
+            space_info["nearby_balls_truncated"] = bool(len(all_ball_ids) > len(nearby))
         selected_id = None
         active_target_id = None
         try:
@@ -6389,7 +6408,10 @@ def _get_state_snapshot(sm):
                                     try:
                                         b_info = b_get_cap(bay_flag_i)
                                     except TypeError:
-                                        b_info = b_get_cap()
+                                        if bay_flag_i == 5 or (isinstance(bkey, tuple) and len(bkey) > 1 and bkey[1] == bay_flag_i):
+                                            b_info = b_get_cap()
+                                        else:
+                                            b_info = None
                                     except Exception:
                                         b_info = None
                                 except Exception:
@@ -6530,13 +6552,23 @@ def _get_state_snapshot(sm):
                 if muv is not None:
                     ment["unit_volume_m3"] = round(muv, 4)
                 mcsize = _read_godma_attr(None, g_mgr_im, d_loc_im, miid, "chargeSize", 128)
+                if mcsize is None and mtid is not None and g_mgr_im is not None and hasattr(g_mgr_im, "GetType"):
+                    sup_tid_cs = _push_hygiene_flight_suppress()
+                    try:
+                        t_obj_cs = g_mgr_im.GetType(int(mtid))
+                        mcsize = _read_godma_attr(t_obj_cs, g_mgr_im, None, None, "chargeSize", 128)
+                    except Exception:
+                        mcsize = None
+                    finally:
+                        _pop_hygiene_flight_suppress(sup_tid_cs)
                 if mcsize is not None and mcsize >= 0.0:
                     ment["charge_size"] = int(mcsize)
                 mreqs = _read_required_skills_for_source(None, g_mgr_im, d_loc_im, miid, type_id=mtid)
                 if mreqs:
                     ment["required_skills"] = mreqs
                 item_meta[str(miid)] = ment
-            if item_meta:
+            if item_meta or hangar_seen or explicit_cargo_seen or unified_cargo_seen:
+                inventory_state["item_metadata_truncated"] = bool(len(all_meta_items) > 120)
                 inventory_state["item_metadata_by_id"] = item_meta
     except Exception:
         pass
@@ -6598,12 +6630,13 @@ def _get_state_snapshot(sm):
                 bmap = bm_svc.GetBookmarks()
             if isinstance(bmap, dict):
                 bm_items = []
-                for bmid, bm in list(bmap.items())[:50]:
+                for bmid, bm in list(bmap.items())[:200]:
                     bm_memo = _safe_str(getattr(bm, "memo", None) or getattr(bm, "name", "") or "", 64)
                     bm_items.append({"bookmark_id": int(bmid) if str(bmid).isdigit() else str(bmid), "name": bm_memo})
                 bookmarks_state["count"] = len(bmap)
                 bookmarks_state["items"] = bm_items
                 bookmarks_state["names"] = [b["name"] for b in bm_items if b.get("name")]
+                bookmarks_state["truncated"] = bool(len(bmap) > len(bm_items))
     except Exception:
         pass
 
@@ -6797,8 +6830,9 @@ def _get_state_snapshot(sm):
         if space_info.get("in_space"):
             ego_lock = bool((space_info.get("ego") or {}).get("lance_caster_lock"))
             sp_svc_t = (getattr(sm, "services", {}) or {}).get("space") if sm is not None else None
-            if ego_lock or (sp_svc_t is not None and bool(getattr(sp_svc_t, "lanceFiringLockActive", False))):
-                timers_state["lance_firing_lock_active"] = True
+            timers_state["lance_firing_lock_active"] = bool(
+                ego_lock or (sp_svc_t is not None and bool(getattr(sp_svc_t, "lanceFiringLockActive", False)))
+            )
     except Exception:
         pass
 

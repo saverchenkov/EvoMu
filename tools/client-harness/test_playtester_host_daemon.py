@@ -2527,7 +2527,15 @@ class TestSpeedupOptimizations(unittest.TestCase):
                 ),
                 {
                     "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
-                    "space": {"in_space": True, "nearby_balls": []},
+                    "space": {
+                        "in_space": True,
+                        "ballpark_ready": True,
+                        "nearby_balls_truncated": False,
+                        "ballpark_item_ids": [],
+                        "ballpark_ids_truncated": False,
+                        "nearby_balls": [],
+                    },
+                    "bookmarks_state": {"count": 0, "names": [], "items": [], "truncated": False},
                 },
             ),
             (
@@ -2679,7 +2687,12 @@ class TestSpeedupOptimizations(unittest.TestCase):
             }
             stale_inv_state = {
                 "session": {"charid": 90000001, "stationid": 60003760, "shipid": 2002},
-                "inventory_state": {"hangar_item_count": 1},
+                "inventory_state": {
+                    "hangar_item_count": 1,
+                    "hangar_containers_seen": ["StationHangar"],
+                    "item_metadata_by_id": {},
+                    "item_metadata_truncated": False,
+                },
             }
             queued = oracle.evaluate_step(
                 step_num=36225,
@@ -2718,7 +2731,14 @@ class TestSpeedupOptimizations(unittest.TestCase):
                 step_num=36225,
                 screenshot_path=shot,
                 burst_paths=[],
-                ui_snapshot={"session": {"charid": 90000001, "stationid": 60003760, "shipid": 2002}},
+                ui_snapshot={
+                    "session": {"charid": 90000001, "stationid": 60003760, "shipid": 2002},
+                    "inventory_state": {
+                        "hangar_containers_seen": ["StationHangar"],
+                        "item_metadata_by_id": {},
+                        "item_metadata_truncated": False,
+                    },
+                },
                 last_flight_recorder=raw_fr,
                 memory=mem,
                 git_head="66c9ccfe7",
@@ -2726,17 +2746,29 @@ class TestSpeedupOptimizations(unittest.TestCase):
             self.assertEqual(len(raw_fr["macho_exceptions"]), 1)
             self.assertIn('"benign_macho_exceptions":', prompt)
             self.assertIn('"macho_exceptions":[]', prompt.replace(" ", ""))
-            # Missing session/state fails closed in prompt partitioning (#1539 Track 3c)
-            prompt_no_state = playtester.build_reasoning_prompt(
-                step_num=36226,
-                screenshot_path=shot,
-                burst_paths=[],
-                ui_snapshot={},
-                last_flight_recorder=raw_fr,
-                memory=mem,
-                git_head="66c9ccfe7",
-            )
-            self.assertNotIn('"benign_macho_exceptions":', prompt_no_state)
+            # Missing session/state, missing hangar visibility, or truncated item metadata fails closed (#1539 Track 3c)
+            for fail_closed_ui in (
+                {},
+                {"session": {"charid": 90000001, "stationid": 60003760, "shipid": 2002}},
+                {
+                    "session": {"charid": 90000001, "stationid": 60003760, "shipid": 2002},
+                    "inventory_state": {
+                        "hangar_containers_seen": ["StationHangar"],
+                        "item_metadata_by_id": {},
+                        "item_metadata_truncated": True,
+                    },
+                },
+            ):
+                prompt_no_state = playtester.build_reasoning_prompt(
+                    step_num=36226,
+                    screenshot_path=shot,
+                    burst_paths=[],
+                    ui_snapshot=fail_closed_ui,
+                    last_flight_recorder=raw_fr,
+                    memory=mem,
+                    git_head="66c9ccfe7",
+                )
+                self.assertNotIn('"benign_macho_exceptions":', prompt_no_state)
 
     def test_evaluate_step_flags_destiny_stale_at_action_via_classify_client_log(self):
         with tempfile.TemporaryDirectory() as tmp:
