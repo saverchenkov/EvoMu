@@ -40,7 +40,8 @@ pub const RPC_VOID_SPACE_END_GATE_ACTIVATION: &str = "VoidSpaceEndGateActivation
 
 pub const VOID_SPACE_SYSTEM_ID: SolarSystemId = 32_000_002;
 pub const ABYSSAL_SPACE_SYSTEM_ID: SolarSystemId = 32_000_001;
-pub const ABYSSAL_SYSTEM_RANGE: std::ops::RangeInclusive<u32> = 32_000_000..=32_999_999;
+pub const ABYSSAL_SYSTEM_RANGE: std::ops::RangeInclusive<u32> =
+    eve_sde::classification::ABYSSAL_SYSTEM_ID_RANGE;
 /// V24 Void Space encounter lifetime (`voidspace/common/constants.pyj`: `ENCOUNTER_LIFE_TIME = 1800 * SEC`, 30 minutes).
 pub const VOID_SPACE_ENCOUNTER_LIFE_TIME_SECS: u64 = 1_800;
 /// V24 Void Space filament jump delay (`voidspace/common/constants.pyj`: `VOID_SPACE_JUMP_DELAY = 8000` ms).

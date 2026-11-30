@@ -515,7 +515,10 @@ pub(crate) async fn handle_ext_tail(
                 .first()
                 .and_then(|a| a.as_i64())
                 .or_else(|| bound_entry.map(|b| b.object_id))
-                .filter(|&id| id >= 60_000_000);
+                .filter(|&id| {
+                    eve_sde::classification::is_station_id(&ctx.sde, id)
+                        || eve_sde::classification::is_structure_id(id)
+                });
             let items = ctx.db.get_items_for_character(char_id);
             let rows: Vec<Vec<PyRep>> = items
                 .iter()
@@ -1630,7 +1633,7 @@ pub(crate) fn verify_ship_proximity_in_snap(
         }
         return Ok(true);
     }
-    if (30_000_000..=39_999_999).contains(&ship.location_id) {
+    if eve_sde::classification::is_solar_system_id(&ctx.sde, ship.location_id) {
         let sys_id = session.solar_system_id.unwrap_or(0);
         if sys_id == 0 || ship.location_id != sys_id as i64 {
             let msg = if is_host_ship {

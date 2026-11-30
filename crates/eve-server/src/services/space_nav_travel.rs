@@ -12,6 +12,7 @@ use eve_db::types::UpwellStructureRecord;
 use eve_destiny::{DestinyEvent, MovementMode};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::{is_abyssal_system, is_wormhole_system};
 use glam::DVec3;
 use std::collections::HashMap;
 
@@ -522,13 +523,13 @@ pub fn plan_jump_drive(
     cur_sys: u32,
     tgt_sys: u32,
 ) -> Result<JumpDrivePlan, BridgeRpcError> {
-    if (31_000_000..32_000_000).contains(&cur_sys) || (31_000_000..32_000_000).contains(&tgt_sys) {
+    if is_wormhole_system(&ctx.sde, cur_sys) || is_wormhole_system(&ctx.sde, tgt_sys) {
         return Err(err(
             "JumpDriveForbiddenInWormholeSpace",
             format!("Jump drives cannot operate in or into wormhole space ({cur_sys} -> {tgt_sys})"),
         ));
     }
-    if (32_000_000..=32_999_999).contains(&cur_sys) || (32_000_000..=32_999_999).contains(&tgt_sys) {
+    if is_abyssal_system(&ctx.sde, cur_sys) || is_abyssal_system(&ctx.sde, tgt_sys) {
         return Err(err(
             "JumpDriveForbiddenInAbyssalSpace",
             format!("Jump drives cannot operate in or into Abyssal Deadspace ({cur_sys} -> {tgt_sys})"),
@@ -1341,7 +1342,7 @@ pub(crate) async fn handle_cmd_align_to(
     };
     crate::services::nav_warp_interdiction::ensure_not_in_active_warp(&current_ball.mode)?;
     let target_pos_opt = if let Some(bm_id) = bookmark_id {
-        if (32_000_000..=32_999_999).contains(&sys_id) {
+        if is_abyssal_system(&ctx.sde, sys_id) {
             return Err(BridgeRpcError {
                 code: "CannotWarpInAbyssalSpace".into(),
                 message: "Bookmarks and warp navigation are disabled inside Abyssal Deadspace".into(),
@@ -1460,7 +1461,7 @@ pub(crate) async fn sync_ship_cloak_and_mjfg_from_fitting(
     let cloak_before = cs.is_cloaked;
     let ship_type_id = db_ship_type_id.unwrap_or(ball.type_id);
 
-    let in_abyssal = (32_000_000..=32_999_999).contains(&sys_id);
+    let in_abyssal = is_abyssal_system(&ctx.sde, sys_id);
     if let Some((cloak_item_id, cloak_type_id)) = active_cloak.filter(|_| !in_abyssal) {
         let is_covert = ctx
             .sde

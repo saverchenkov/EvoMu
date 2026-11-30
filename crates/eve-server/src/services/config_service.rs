@@ -5,7 +5,7 @@
 use crate::router::ServerContext;
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, DBRowDescriptor, PyRep};
-use eve_sde::classification::{classify_owner, OwnerKind};
+use eve_sde::classification::{classify_owner, is_solar_system_id, OwnerKind};
 use eve_sde::SdeRegistry;
 use std::collections::{HashMap, HashSet};
 
@@ -402,7 +402,7 @@ pub fn handle(
                                 .get(&item.type_id)
                                 .map(|t| t.name.clone())
                                 .unwrap_or_else(|| format!("Item {id}"));
-                            let sol_rep = if (30_000_000..=39_999_999).contains(&item.location_id) {
+                            let sol_rep = if is_solar_system_id(&ctx.sde, item.location_id) {
                                 PyRep::Integer(item.location_id)
                             } else if let Some(sys_id) = session.solar_system_id {
                                 PyRep::Integer(i64::from(sys_id))

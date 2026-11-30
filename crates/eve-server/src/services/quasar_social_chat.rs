@@ -16,6 +16,7 @@ use eve_db::lock_rank::AnyRwLock;
 use eve_db::WorldRepository;
 use eve_proto::pb;
 use eve_proto::quasar::{AuthoritativeContext, DynamicQuasarMessage, DynamicValue, GoogleAny};
+use eve_sde::classification::{is_abyssal_system_id_range, is_wormhole_system_id_range};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
@@ -217,7 +218,7 @@ pub fn encode_chat_member(
 }
 
 pub fn is_wormhole_system(sys_id: u32) -> bool {
-    (31_000_000..32_000_000).contains(&sys_id)
+    is_wormhole_system_id_range(sys_id)
 }
 
 pub fn is_delayed_local_system(sys_id: u32) -> bool {
@@ -343,7 +344,7 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
                 }
             };
 
-            if (32_000_000..=32_999_999).contains(&sys_id) {
+            if is_abyssal_system_id_range(sys_id) {
                 return Err((STATUS_FORBIDDEN, "Local chat is disabled in Abyssal Deadspace".into()));
             }
             let (member_bytes_list, _) = get_solar_system_members(
@@ -416,7 +417,7 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
             };
 
             let sys_id = caller_sys;
-            if (32_000_000..=32_999_999).contains(&sys_id) {
+            if is_abyssal_system_id_range(sys_id) {
                 return Err((STATUS_FORBIDDEN, "Local chat is disabled in Abyssal Deadspace".into()));
             }
 

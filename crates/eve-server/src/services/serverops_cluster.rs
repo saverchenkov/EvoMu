@@ -10,6 +10,7 @@ use super::wallet_serverops::process_due_automatic_bills;
 use eve_db::{MarketHistoryDayRecord, WorldStateSnapshot};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::{is_solar_system_id, is_void_system};
 use eve_sde::SolarSystemId;
 use std::collections::{BTreeSet, HashMap};
 
@@ -1499,6 +1500,14 @@ pub fn complete_cluster_downtime_restart(ctx: &ServerContext) -> u64 {
     })
 }
 
+fn resolve_non_void_system_region(sde: &eve_sde::SdeRegistry, location_id: i64) -> Option<u32> {
+    let sys_u32 = u32::try_from(location_id).ok()?;
+    if is_solar_system_id(sde, location_id) && !is_void_system(sde, sys_u32) {
+        return sde.solar_systems.get(&sys_u32).map(|s| s.region_id);
+    }
+    None
+}
+
 fn resolve_tx_region_id(ctx: &ServerContext, snap: &WorldStateSnapshot, location_id: i64) -> Option<u32> {
     if let Some(station) = ctx.sde.stations.get(&location_id) {
         if station.region_id > 0 {
@@ -1506,10 +1515,8 @@ fn resolve_tx_region_id(ctx: &ServerContext, snap: &WorldStateSnapshot, location
         }
         return ctx.sde.solar_systems.get(&station.solar_system_id).map(|s| s.region_id);
     }
-    if let Ok(sys_u32) = u32::try_from(location_id) {
-        if (30_000_000..=34_000_000).contains(&sys_u32) {
-            return ctx.sde.solar_systems.get(&sys_u32).map(|s| s.region_id);
-        }
+    if let Some(region_id) = resolve_non_void_system_region(&ctx.sde, location_id) {
+        return Some(region_id);
     }
     if let Some(st) = snap.structures.get(&location_id) {
         return ctx
@@ -1707,7 +1714,7 @@ pub fn execute_daily_maintenance_jobs(ctx: &ServerContext) -> HashMap<String, i6
 
         // Also replenish in-space ore & ice inventory items (`category_id == 25`, including Ice `group_id == 465`)
         for item in snap.items.values_mut() {
-            if (30_000_000..=50_000_000).contains(&item.location_id)
+            if is_solar_system_id(&ctx.sde, item.location_id)
                 && ctx
                     .sde
                     .types
@@ -2195,4 +2202,38 @@ fn unix_to_filetime(unix_secs: u64) -> i64 {
 }
 
 #[cfg(test)] #[path = "serverops_cluster_tests.rs"] mod serverops_cluster_tests;
+
+#[cfg(test)]
+mod location_classification_regression_tests {
+    use super::*;
+
+    fn real_v24_sde() -> eve_sde::SdeRegistry {
+        let def = eve_sde::SdeRegistry::default_db_path();
+        if def.exists() {
+            return eve_sde::SdeRegistry::open(&def).expect("open default V24 evomu_sde.sqlite");
+        }
+        let mut dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for _ in 0..6 {
+            let candidate = dir.join("data/evomu_sde.sqlite");
+            if candidate.exists() {
+                return eve_sde::SdeRegistry::open(&candidate).expect("open V24 evomu_sde.sqlite");
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+        panic!("data/evomu_sde.sqlite not found");
+    }
+
+    #[test]
+    fn resolve_non_void_system_region_excludes_void_systems() {
+        let sde = real_v24_sde();
+        assert_eq!(resolve_non_void_system_region(&sde, 30_000_021), Some(10_000_070)); // Pochven
+        assert_eq!(resolve_non_void_system_region(&sde, 30_100_000), Some(10_001_000)); // Zarzakh
+        assert_eq!(resolve_non_void_system_region(&sde, 31_000_001), Some(11_000_033)); // Wormhole
+        assert_eq!(resolve_non_void_system_region(&sde, 32_000_001), Some(12_000_001)); // Abyssal
+        assert_eq!(resolve_non_void_system_region(&sde, 34_000_001), None); // Void V-001
+        assert_eq!(resolve_non_void_system_region(&sde, 36_000_001), None); // Void GPMS-01
+    }
+}
 

@@ -11,6 +11,10 @@
 use super::*;
 use crate::router::notify_registry::{OnFleetJumpBeaconModuleChange, OnJumpTimersUpdated};
 use eve_destiny::{Ball, MovementMode};
+use eve_sde::classification::{
+    classify_system, is_abyssal_system, is_solar_system_id, is_void_system, is_wormhole_system,
+    SystemClass,
+};
 use std::sync::RwLock;
 
 #[path = "fitting_conduit_jump.rs"]
@@ -1426,13 +1430,13 @@ pub(crate) async fn caller_in_space(
     let (_, char_id) = ServerContext::require_character(session)?;
     let ship_id = session.ship_id.ok_or_else(|| err("NoActiveShip", "Session has no active ship"))?;
     let sys_id = session.solar_system_id.ok_or_else(|| err("NoSolarSystem", "Session has no solarSystemID"))?;
-    if (31_000_000..32_000_000).contains(&sys_id) {
+    if is_wormhole_system(&ctx.sde, sys_id) {
         return Err(err(
             "JumpDriveForbiddenInWormholeSpace",
             format!("Jump drives and jump portals cannot operate in wormhole system {sys_id}"),
         ));
     }
-    if (32_000_000..=32_999_999).contains(&sys_id) {
+    if is_abyssal_system(&ctx.sde, sys_id) {
         return Err(err(
             "JumpDriveForbiddenInAbyssalSpace",
             format!("Jump drives and jump portals cannot operate in Abyssal Deadspace system {sys_id}"),
@@ -1537,19 +1541,33 @@ fn require_same_fleet(ctx: &ServerContext, a: i64, b: i64) -> Result<(), BridgeR
     }
 }
 
+fn is_cyno_jammer_exempt_system(sde: &eve_sde::SdeRegistry, dest_sys: u32) -> bool {
+    let class = classify_system(sde, dest_sys);
+    matches!(
+        class,
+        SystemClass::HighSec
+            | SystemClass::Wormhole(_)
+            | SystemClass::Abyssal
+            | SystemClass::Pochven
+            | SystemClass::Zarzakh
+    ) || (class.is_void()
+        && sde
+            .solar_systems
+            .get(&dest_sys)
+            .is_some_and(|s| s.security_status >= 0.45))
+}
+
+fn is_non_void_beacon_system_location(sde: &eve_sde::SdeRegistry, location_id: i64) -> bool {
+    is_solar_system_id(sde, location_id)
+        && !u32::try_from(location_id).is_ok_and(|sid| is_void_system(sde, sid))
+}
+
 pub(crate) fn check_cyno_jammer_for_beacon(
     ctx: &ServerContext,
     beacon: &FleetModuleBeacon,
 ) -> Result<(), BridgeRpcError> {
     let dest_sys = beacon.solar_system_id;
-    let is_special = (31_000_000..33_000_000).contains(&dest_sys)
-        || dest_sys == 30_100_000
-        || ctx
-            .sde
-            .solar_systems
-            .get(&dest_sys)
-            .is_some_and(|s| s.region_id == 10_000_070 || s.security_status >= 0.45);
-    if is_special {
+    if is_cyno_jammer_exempt_system(&ctx.sde, dest_sys) {
         return Ok(());
     }
     let eff = effective_beacon_field_type(ctx, beacon.beacon_type_id);
@@ -1626,7 +1644,7 @@ pub(crate) async fn resolve_fleet_beacon(
                 return false;
             }
             if !matches!(it.flag, eve_db::InventoryFlag::None | eve_db::InventoryFlag::Hangar)
-                || !(30_000_000..=33_000_000).contains(&it.location_id)
+                || !is_non_void_beacon_system_location(&ctx.sde, it.location_id)
             {
                 return false;
             }
@@ -1799,13 +1817,13 @@ pub(super) async fn jump_to_fleet_beacon(
     let cyno_char = args.first().and_then(|a| a.as_i64()).unwrap_or(0);
     let target_sys = args.get(1).and_then(|a| a.as_i64()).unwrap_or(0) as u32;
     let beacon_id = args.get(2).and_then(|a| a.as_i64()).unwrap_or(0);
-    if (31_000_000..32_000_000).contains(&target_sys) {
+    if is_wormhole_system(&ctx.sde, target_sys) {
         return Err(err(
             "JumpDriveForbiddenInWormholeSpace",
             format!("Jump drives cannot target wormhole system {target_sys}"),
         ));
     }
-    if (32_000_000..=32_999_999).contains(&target_sys) {
+    if is_abyssal_system(&ctx.sde, target_sys) {
         return Err(err(
             "JumpDriveForbiddenInAbyssalSpace",
             format!("Jump drives cannot target Abyssal Deadspace system {target_sys}"),
@@ -1845,13 +1863,13 @@ pub(super) async fn jump_to_fleet_beacon(
             format!("Jump drives cannot target high-security system {}", beacon.solar_system_id),
         ));
     }
-    if (31_000_000..32_000_000).contains(&beacon.solar_system_id) {
+    if is_wormhole_system(&ctx.sde, beacon.solar_system_id) {
         return Err(err(
             "JumpDriveForbiddenInWormholeSpace",
             format!("Jump drives cannot target wormhole system {}", beacon.solar_system_id),
         ));
     }
-    if (32_000_000..=32_999_999).contains(&beacon.solar_system_id) {
+    if is_abyssal_system(&ctx.sde, beacon.solar_system_id) {
         return Err(err(
             "JumpDriveForbiddenInAbyssalSpace",
             format!("Jump drives cannot target Abyssal Deadspace system {}", beacon.solar_system_id),
@@ -1960,3 +1978,58 @@ pub(super) async fn jump_to_fleet_beacon(
 #[cfg(test)]
 #[path = "fitting_cyno_portal_tests.rs"]
 mod fitting_cyno_portal_tests;
+
+#[cfg(test)]
+mod location_classification_regression_tests {
+    use super::*;
+    use std::sync::{Arc, OnceLock};
+
+    fn real_v24_sde() -> Arc<eve_sde::SdeRegistry> {
+        static SDE: OnceLock<Arc<eve_sde::SdeRegistry>> = OnceLock::new();
+        Arc::clone(SDE.get_or_init(|| {
+            let def = eve_sde::SdeRegistry::default_db_path();
+            if def.exists() {
+                return Arc::new(
+                    eve_sde::SdeRegistry::open(&def).expect("open default V24 evomu_sde.sqlite"),
+                );
+            }
+            let mut dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            for _ in 0..6 {
+                let candidate = dir.join("data/evomu_sde.sqlite");
+                if candidate.exists() {
+                    return Arc::new(
+                        eve_sde::SdeRegistry::open(&candidate).expect("open V24 evomu_sde.sqlite"),
+                    );
+                }
+                if !dir.pop() {
+                    break;
+                }
+            }
+            panic!("data/evomu_sde.sqlite not found");
+        }))
+    }
+
+    #[test]
+    fn cyno_jammer_bypass_and_beacon_space_preserve_exact_v24_semantics() {
+        let sde = real_v24_sde();
+        // HighSec, Pochven, Zarzakh, Wormhole, Abyssal, and Void GPMS-01 (sec 1.0) exempt;
+        // NullSec, LowSec, Special (UUA-F4), and Void V-001 (sec -0.99) NOT exempt.
+        assert!(is_cyno_jammer_exempt_system(&sde, 30_000_142)); // Jita (HighSec)
+        assert!(!is_cyno_jammer_exempt_system(&sde, 30_002_086)); // Turnur (LowSec)
+        assert!(!is_cyno_jammer_exempt_system(&sde, 30_004_759)); // 1DQ1-A (NullSec)
+        assert!(!is_cyno_jammer_exempt_system(&sde, 30_000_420)); // VM-QFU (Special UUA-F4)
+        assert!(is_cyno_jammer_exempt_system(&sde, 30_000_021)); // Kuharah (Pochven)
+        assert!(is_cyno_jammer_exempt_system(&sde, 30_100_000)); // Zarzakh
+        assert!(is_cyno_jammer_exempt_system(&sde, 31_000_001)); // Sentinel MZ (Wormhole)
+        assert!(is_cyno_jammer_exempt_system(&sde, 32_000_001)); // AD001 (Abyssal)
+        assert!(!is_cyno_jammer_exempt_system(&sde, 34_000_001)); // V-001 (Void)
+        assert!(is_cyno_jammer_exempt_system(&sde, 36_000_001)); // GPMS-01 (Void with sec 1.0)
+
+        assert!(is_non_void_beacon_system_location(&sde, 30_000_021)); // Pochven
+        assert!(is_non_void_beacon_system_location(&sde, 30_100_000)); // Zarzakh
+        assert!(is_non_void_beacon_system_location(&sde, 31_000_001)); // Wormhole
+        assert!(is_non_void_beacon_system_location(&sde, 32_000_001)); // Abyssal
+        assert!(!is_non_void_beacon_system_location(&sde, 34_000_001)); // Void V-001
+        assert!(!is_non_void_beacon_system_location(&sde, 36_000_001)); // Void GPMS-01
+    }
+}

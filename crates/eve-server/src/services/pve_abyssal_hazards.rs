@@ -9,6 +9,9 @@ use crate::router::ServerContext;
 use crate::services::pve_special_sites::read_abyssal_state;
 use crate::services::pve_special_sites_abyssal::AbyssalWeatherKind;
 use eve_proto::BridgeRpcError;
+use eve_sde::classification::{
+    is_abyssal_system as sde_is_abyssal_system, is_abyssal_system_id_range,
+};
 use eve_sde::{AttributeId, SolarSystemId, TypeId};
 use glam::DVec3;
 use std::collections::HashMap;
@@ -77,7 +80,7 @@ pub fn resolve_character_home_station_and_system(
         .or_else(|| {
             ch_opt
                 .map(|c| c.solar_system_id)
-                .filter(|&sys| !(32_000_000..33_000_000).contains(&sys) && sde.solar_systems.contains_key(&sys))
+                .filter(|&sys| !sde_is_abyssal_system(sde, sys) && sde.solar_systems.contains_key(&sys))
         })
         .or_else(|| sde.solar_systems.keys().copied().min())
         .unwrap_or(0);
@@ -153,7 +156,7 @@ pub async fn check_not_in_deadspace_pocket(
     cur_sys: SolarSystemId,
     ship_pos: DVec3,
 ) -> Result<(), BridgeRpcError> {
-    if (32_000_000..=32_999_999).contains(&cur_sys) {
+    if sde_is_abyssal_system(&ctx.sde, cur_sys) {
         return Err(rpc_err(
             "ShipInDungeon",
             "Cannot activate filament while inside Abyssal or Void deadspace",
@@ -206,7 +209,7 @@ pub async fn check_not_in_deadspace_pocket(
 
 /// Returns `true` if `sys_id` is an Abyssal or Void deadspace system (`32_000_000..=32_999_999`).
 pub fn is_abyssal_system(sys_id: u32) -> bool {
-    (32_000_000..=32_999_999).contains(&sys_id)
+    is_abyssal_system_id_range(sys_id)
 }
 
 /// Returns `true` if `chan_id` targets a disabled Abyssal Deadspace local chat channel.

@@ -8,6 +8,7 @@ use eve_db::InventoryFlag;
 use eve_dogma::{DogmaItemState, ShipFittingEngine};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::{is_abyssal_system, is_solar_system_id, is_void_system};
 use eve_sde::{attr_ids, InvType};
 use glam::DVec3;
 use std::collections::HashMap;
@@ -15,6 +16,11 @@ use std::collections::HashMap;
 #[path = "fitting_module_cycles_pending_actions.rs"]
 mod pending_actions;
 pub(crate) use pending_actions::*;
+
+fn is_non_void_system_location(sde: &eve_sde::SdeRegistry, location_id: i64) -> bool {
+    is_solar_system_id(sde, location_id)
+        && !u32::try_from(location_id).is_ok_and(|sys| is_void_system(sde, sys))
+}
 
 pub(crate) fn resolve_snapshot_fitted_module(
     ctx: &ServerContext,
@@ -117,8 +123,7 @@ pub(crate) fn set_modules_reload_until(
                 .map(|c| c.solar_system_id)
                 .or_else(|| {
                     snap.items.get(&sid).and_then(|it| {
-                        (30_000_000..=33_000_000)
-                            .contains(&it.location_id)
+                        is_non_void_system_location(&ctx.sde, it.location_id)
                             .then_some(it.location_id as u32)
                     })
                 })
@@ -2215,7 +2220,7 @@ pub(crate) async fn evaluate_module_cycle_aggression_or_assistance(
                     .copied()
             })
             .unwrap_or_else(|| ctx.sde.solar_systems.get(&sys_id).map(|s| s.security_status).unwrap_or(1.0));
-        let trigger_lowsec_sentry = !(32_000_000..=33_000_000).contains(&sys_id)
+        let trigger_lowsec_sentry = !is_abyssal_system(&ctx.sde, sys_id)
             && sys_sec > 0.0
             && sys_sec < 0.45
             && {
@@ -2606,3 +2611,38 @@ mod fitting_module_cycles_helpers_tests;
 #[cfg(test)]
 #[path = "fitting_module_cycles_helpers_edges_tests.rs"]
 mod fitting_module_cycles_helpers_edges_tests;
+
+#[cfg(test)]
+mod location_classification_regression_tests {
+    use super::*;
+
+    fn real_v24_sde() -> eve_sde::SdeRegistry {
+        let def = eve_sde::SdeRegistry::default_db_path();
+        if def.exists() {
+            return eve_sde::SdeRegistry::open(&def).expect("open default V24 evomu_sde.sqlite");
+        }
+        let mut dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for _ in 0..6 {
+            let candidate = dir.join("data/evomu_sde.sqlite");
+            if candidate.exists() {
+                return eve_sde::SdeRegistry::open(&candidate).expect("open V24 evomu_sde.sqlite");
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+        panic!("data/evomu_sde.sqlite not found");
+    }
+
+    #[test]
+    fn non_void_system_location_preserves_exact_v24_boundaries() {
+        let sde = real_v24_sde();
+        assert!(is_non_void_system_location(&sde, 30_000_021)); // Pochven
+        assert!(is_non_void_system_location(&sde, 30_100_000)); // Zarzakh
+        assert!(is_non_void_system_location(&sde, 31_000_001)); // Wormhole
+        assert!(is_non_void_system_location(&sde, 32_000_001)); // Abyssal
+        assert!(!is_non_void_system_location(&sde, 34_000_001)); // Void V-001
+        assert!(!is_non_void_system_location(&sde, 36_000_001)); // Void GPMS-01
+        assert!(!is_non_void_system_location(&sde, 60_003_760)); // Station
+    }
+}
