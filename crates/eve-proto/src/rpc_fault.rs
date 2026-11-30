@@ -111,6 +111,11 @@ impl RpcFault {
             method: method.into(),
         }
     }
+
+    /// Converts this [`RpcFault`] into a [`BridgeRpcError`] via [`BridgeRpcError::from_rpc_fault`].
+    pub fn into_bridge_rpc_error(self) -> BridgeRpcError {
+        BridgeRpcError::from_rpc_fault(self)
+    }
 }
 
 impl fmt::Display for RpcFault {
@@ -144,6 +149,11 @@ impl BridgeRpcError {
     /// Converts a closed [`RpcFault`] into a [`BridgeRpcError`] carrying a populated
     /// `client_error: Some(...)` so [`Self::to_client_error_mapped`] never falls back to
     /// unmapped `CustomInfo` (`#1659`).
+    ///
+    /// Note: intentionally exposed as `from_rpc_fault` / [`RpcFault::into_bridge_rpc_error`]
+    /// rather than `impl From<RpcFault> for BridgeRpcError` during Track 1 because adding any
+    /// second `From` impl on `BridgeRpcError` causes `?` type-inference ambiguity (`E0283`) on
+    /// legacy `WorldRepository::try_with_mut_snapshot(...)?` call sites across `eve-server`.
     pub fn from_rpc_fault(fault: RpcFault) -> Self {
         match fault {
             RpcFault::Client(client_error) => Self::from_client_error(client_error),
@@ -171,12 +181,6 @@ impl BridgeRpcError {
     }
 }
 
-impl From<RpcFault> for BridgeRpcError {
-    fn from(fault: RpcFault) -> Self {
-        Self::from_rpc_fault(fault)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,13 +188,14 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn rpc_fault_variants_and_internal_codes_convert_without_custom_info_fallback() {
+    fn rpc_fault_variants_and_internal_codes_convert_without_unmapped_custom_info_fallback() {
         assert_eq!(InternalFaultKind::ALL.len(), 11);
         let mut codes = HashSet::new();
         for &kind in InternalFaultKind::ALL {
             assert!(codes.insert(kind.as_code()), "duplicate code for {kind:?}");
             let fault = RpcFault::internal(kind, "internal detail");
-            let rpc: BridgeRpcError = fault.clone().into();
+            let rpc = fault.clone().into_bridge_rpc_error();
+            assert_eq!(rpc, BridgeRpcError::from_rpc_fault(fault.clone()));
             assert_eq!(rpc.code, kind.as_code());
             assert_eq!(rpc.message, "internal detail");
             assert!(rpc.client_error.is_some());
