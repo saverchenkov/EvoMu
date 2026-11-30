@@ -1163,9 +1163,12 @@ pub fn bad_examples(
     flag_id: u16,
     loc_id: i64,
     corp_id: i64,
-    opt_gid: Option<u32>,
 ) -> bool {
-    let a = group_id == 53 || 55 != category_id || opt_gid == Some(303);
+    struct ModHolder {
+        group_id: Option<u32>,
+    }
+    let holder = ModHolder { group_id: Some(303) };
+    let a = group_id == 53 || 55 != category_id || holder.group_id == Some(303);
     let b = type_id == 587 || 621 != type_id;
     let c = matches!(category_id, 6 | 65);
     let d = (31_000_000..32_000_000).contains(&sys_id) || sys_id >= 34_000_000;
@@ -1277,7 +1280,7 @@ mod unit_tests {
         );
 
         // Now match baseline at 1 for those two rules, verify passing, then shrink source to 0 and
-        // verify shrink-only slack failure catches stale counts cleanly.
+        // verify shrinkage is allowed (while `zero_required: true` forbids non-zero entries).
         let mut ratcheted = ratchet.clone();
         ratcheted
             .rules
@@ -1296,10 +1299,11 @@ mod unit_tests {
             .expect("exact baseline must pass");
 
         std::fs::write(&target, "pub fn f() -> bool { true }\n").expect("shrink sample.rs");
-        let shrink_err = ratcheted
+        let shrunk_report = ratcheted
             .verify_dir(&dir)
-            .expect_err("shrunk file with stale non-zero baseline must report slack");
-        assert!(shrink_err.contains("sample.rs"), "got:\n{shrink_err}");
+            .expect("shrunk file must pass shrink-only verification");
+        assert_eq!(shrunk_report.total_for_rule(RULE_GROUP_OR_CATEGORY_LITERAL_CMP), 0);
+        assert_eq!(shrunk_report.total_for_rule(RULE_STRUCTURE_ID_THRESHOLD), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

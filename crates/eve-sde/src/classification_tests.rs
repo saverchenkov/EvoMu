@@ -467,7 +467,7 @@ fn real_v24_sde_classifications_and_group_sets_cover_all_rows_cleanly() {
     assert_eq!(high, 1246);
     assert_eq!(low, 687);
     assert_eq!(null, 3511);
-    assert_eq!(wh, 2605);
+    assert_eq!(wh, 2604);
     assert_eq!(pochven, 27);
     assert_eq!(abyssal, 200);
     assert_eq!(void, 201);

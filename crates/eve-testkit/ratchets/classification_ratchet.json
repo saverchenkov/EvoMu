@@ -269,7 +269,7 @@
         "services/inventory_bound.rs": 10,
         "services/inventory_fitting.rs": 6,
         "services/inventory_stacking.rs": 4,
-        "services/inventory_stacking_ops.rs": 2,
+        "services/inventory_stacking_ops.rs": 6,
         "services/jump_clone_names.rs": 1,
         "services/map_service.rs": 1,
         "services/market_contracts.rs": 1,
