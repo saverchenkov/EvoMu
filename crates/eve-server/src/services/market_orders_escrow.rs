@@ -10,7 +10,10 @@ use crate::formulas::compute_broker_fee_rate;
 use crate::router::{RpcArgs, ServerContext};
 use eve_db::{InventoryFlag, InventoryItemRecord, IskCents, MarketOrderRecord};
 use eve_machonet::SessionState;
-use eve_proto::{BridgeRpcError, DBRowDescriptor, ItemQty, PyRep};
+use eve_proto::{
+    BridgeRpcError, ClientError, DBRowDescriptor, InternalFaultKind, ItemQty, PyRep, RpcFault,
+    UserErrorArg, UserErrorKey,
+};
 use eve_sde::TypeId;
 use std::collections::HashMap;
 
@@ -26,13 +29,14 @@ fn is_container_item(ctx: &ServerContext, snap: &eve_db::WorldStateSnapshot, ite
     })
 }
 
-fn checked_order_total(order_price: IskCents, quantity_i32: i32) -> Result<IskCents, BridgeRpcError> {
+fn checked_order_total_fault(order_price: IskCents, quantity_i32: i32) -> Result<IskCents, RpcFault> {
     order_price
         .checked_mul_qty(quantity_i32 as i64)
-        .ok_or_else(|| BridgeRpcError {
-            code: "MarketOrderOverflow".into(),
-            message: "Order total cost overflows 64-bit ISK cents".into(),
-            client_error: None,
+        .ok_or_else(|| {
+            RpcFault::internal(
+                InternalFaultKind::InvalidArgument,
+                "Order total cost overflows 64-bit ISK cents",
+            )
         })
 }
 
@@ -52,8 +56,46 @@ pub(crate) fn resolve_multi_sell_entry_source(
     quantity_i32: i32,
     sim_vault_plex: &mut i64,
     sim_item_qty: &mut HashMap<i64, i32>,
-    mut sim_expired_pool: Option<&mut HashMap<(i64, TypeId), i64>>,
+    sim_expired_pool: Option<&mut HashMap<(i64, TypeId), i64>>,
 ) -> Result<Option<InventoryItemRecord>, BridgeRpcError> {
+    resolve_multi_sell_entry_source_fault(
+        ctx,
+        snap,
+        ext,
+        char_id,
+        caller_corp_id,
+        use_corp,
+        session_ship_id,
+        now_unix,
+        station_id,
+        type_id,
+        raw_item_id,
+        quantity_i32,
+        sim_vault_plex,
+        sim_item_qty,
+        sim_expired_pool,
+    )
+    .map_err(RpcFault::into_bridge_rpc_error)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_multi_sell_entry_source_fault(
+    ctx: &ServerContext,
+    snap: &eve_db::WorldStateSnapshot,
+    ext: &crate::services::station_structure::structure_upwell_ops::StructureExtendedState,
+    char_id: i64,
+    caller_corp_id: i64,
+    use_corp: bool,
+    session_ship_id: Option<i64>,
+    now_unix: u64,
+    station_id: i64,
+    type_id: TypeId,
+    raw_item_id: i64,
+    quantity_i32: i32,
+    sim_vault_plex: &mut i64,
+    sim_item_qty: &mut HashMap<i64, i32>,
+    mut sim_expired_pool: Option<&mut HashMap<(i64, TypeId), i64>>,
+) -> Result<Option<InventoryItemRecord>, RpcFault> {
     let is_sellable_item = |i: &InventoryItemRecord| {
         market_orders_corp_auth::is_item_sellable_on_market(
             snap, ext, i, char_id, caller_corp_id, use_corp, station_id, session_ship_id, now_unix,
@@ -143,11 +185,9 @@ pub(crate) fn resolve_multi_sell_entry_source(
                 .values()
                 .any(|i| i.type_id == type_id && is_sellable_item(i) && is_courier_item(i.item_id))
             {
-                return Err(BridgeRpcError {
-                    code: "ItemCannotBeSold".into(),
-                    message: "Courier mission items cannot be sold on the market".into(),
-                    client_error: None,
-                });
+                return Err(RpcFault::client(ClientError::user(
+                    UserErrorKey::MktAsksMustSpecifyItems,
+                )));
             }
             if snap.items.values().any(|i| {
                 i.type_id == type_id
@@ -156,86 +196,75 @@ pub(crate) fn resolve_multi_sell_entry_source(
                         other.item_id != i.item_id && other.location_id == i.item_id && other.quantity > 0
                     })
             }) {
-                return Err(BridgeRpcError {
-                    code: "CannotSellItemWithContents".into(),
-                    message: format!("Cannot sell ship or container of type {type_id} while it contains fitted modules, rigs, or cargo"),
-                    client_error: None,
-                });
+                return Err(RpcFault::internal(
+                    InternalFaultKind::InvalidState,
+                    format!("Cannot sell ship or container of type {type_id} while it contains fitted modules, rigs, or cargo"),
+                ));
             }
             if snap
                 .items
                 .values()
                 .any(|i| i.type_id == type_id && i.singleton && is_sellable_item(i))
             {
-                return Err(BridgeRpcError {
-                    code: "CannotSellAssembledItem".into(),
-                    message: format!("Item of type {type_id} in station {station_id} hangar must be repackaged before selling on the market"),
-                    client_error: None,
-                });
+                return Err(RpcFault::client(ClientError::user_with_args(
+                    UserErrorKey::RepackageBeforeSelling,
+                    [("item", UserErrorArg::Int(i64::from(type_id)))],
+                )));
             }
             if let Some(cand) = snap
                 .items
                 .values()
                 .find(|i| i.type_id == type_id && i.owner_id == char_id && is_container_item(ctx, snap, i))
             {
-                return Err(BridgeRpcError {
-                    code: "ItemInsideContainer".into(),
-                    message: format!("Item {} is inside a container and must be moved to item hangar before selling", cand.item_id),
-                    client_error: None,
-                });
+                return Err(RpcFault::internal(
+                    InternalFaultKind::InvalidState,
+                    format!("Item {} is inside a container and must be moved to item hangar before selling", cand.item_id),
+                ));
             }
-            return Err(BridgeRpcError {
-                code: "InsufficientInventoryForSellOrder".into(),
-                message: format!("Seller does not have {quantity_i32}x repackaged consumable type {type_id} in station {station_id} hangar"),
-                client_error: None,
-            });
+            return Err(RpcFault::internal(
+                InternalFaultKind::InvalidState,
+                format!("Seller does not have {quantity_i32}x repackaged consumable type {type_id} in station {station_id} hangar"),
+            ));
         };
         fid
     };
 
     let Some(item) = snap.items.get(&item_id) else {
-        return Err(BridgeRpcError {
-            code: "InsufficientInventoryForSellOrder".into(),
-            message: format!("Item {item_id} not found in seller inventory"),
-            client_error: None,
-        });
+        return Err(RpcFault::internal(
+            InternalFaultKind::NotFound,
+            format!("Item {item_id} not found in seller inventory"),
+        ));
     };
     if is_container_item(ctx, snap, item) {
-        return Err(BridgeRpcError {
-            code: "ItemInsideContainer".into(),
-            message: format!("Item {item_id} is inside a container and must be moved to item hangar before selling"),
-            client_error: None,
-        });
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidState,
+            format!("Item {item_id} is inside a container and must be moved to item hangar before selling"),
+        ));
     }
     if is_courier_item(item_id) {
-        return Err(BridgeRpcError {
-            code: "ItemCannotBeSold".into(),
-            message: "Courier mission items cannot be sold on the market".into(),
-            client_error: None,
-        });
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::MktAsksMustSpecifyItems,
+        )));
     }
     if item.type_id != type_id || !is_sellable_ignoring_contents(item) {
-        return Err(BridgeRpcError {
-            code: "InsufficientInventoryForSellOrder".into(),
-            message: format!("Item {item_id} (type {type_id}) is not reachable in station {station_id} hangar"),
-            client_error: None,
-        });
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidState,
+            format!("Item {item_id} (type {type_id}) is not reachable in station {station_id} hangar"),
+        ));
     }
     if snap.items.values().any(|other| {
         other.item_id != item_id && other.location_id == item_id && other.quantity > 0
     }) {
-        return Err(BridgeRpcError {
-            code: "CannotSellItemWithContents".into(),
-            message: format!("Cannot sell container/ship {item_id} while it contains items"),
-            client_error: None,
-        });
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidState,
+            format!("Cannot sell container/ship {item_id} while it contains items"),
+        ));
     }
     if item.singleton {
-        return Err(BridgeRpcError {
-            code: "CannotSellAssembledItem".into(),
-            message: format!("Item {item_id} of type {type_id} must be repackaged before selling"),
-            client_error: None,
-        });
+        return Err(RpcFault::client(ClientError::user_with_args(
+            UserErrorKey::RepackageBeforeSelling,
+            [("item", UserErrorArg::Int(i64::from(type_id)))],
+        )));
     }
     let rem_qty = effective_qty(item);
     if rem_qty < quantity_i32 {
@@ -268,20 +297,19 @@ pub(crate) fn resolve_multi_sell_entry_source(
                 }
             }
         }
-        return Err(BridgeRpcError {
-            code: "InsufficientInventoryForSellOrder".into(),
-            message: format!(
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidState,
+            format!(
                 "Item {item_id} has quantity {rem_qty}, less than requested {quantity_i32}"
             ),
-            client_error: None,
-        });
+        ));
     }
     sim_item_qty.insert(item_id, rem_qty - quantity_i32);
     Ok(Some(item.clone()))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resolve_multi_sell_station_corp_and_damage(
+fn resolve_multi_sell_station_corp_and_damage_fault(
     ctx: &ServerContext,
     snap: &eve_db::WorldStateSnapshot,
     upwell_opt: Option<(i64, f64, Option<i64>)>,
@@ -295,7 +323,8 @@ fn resolve_multi_sell_station_corp_and_damage(
     now_unix: u64,
     damaged_fitted_ships: &std::collections::HashSet<i64>,
     parsed_items: &[(i64, TypeId, i64, IskCents, i32, i64)],
-) -> Result<(i64, Option<i64>, i64), BridgeRpcError> {
+    out_damaged_count: &mut Option<i64>,
+) -> Result<(i64, Option<i64>, i64), RpcFault> {
     let (owner_corp_id, pilot_bps_opt) = if !is_structure {
         (station_owner_corp, None)
     } else if let Some((st_corp_id, _, pilot_bps)) = upwell_opt.filter(|_| {
@@ -306,11 +335,11 @@ fn resolve_multi_sell_station_corp_and_damage(
     }) {
         (st_corp_id, pilot_bps)
     } else {
-        return Err(BridgeRpcError {
-            code: "InvalidMarketStation".into(),
-            message: format!("Station {docked_station_id} is not in region {region_id}"),
-            client_error: None,
-        });
+        return Err(super::invalid_market_station_fault(
+            super::resolve_station_solar_system(ctx, snap, docked_station_id).is_some(),
+            docked_station_id,
+            format!("Station {docked_station_id} is not in region {region_id}"),
+        ));
     };
     let caller_corp_id = snap.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
     if use_corp {
@@ -320,7 +349,8 @@ fn resolve_multi_sell_station_corp_and_damage(
             char_id,
             account_key,
             now_unix,
-        )?;
+        )
+        .map_err(super::corp_market_role_fault)?;
     }
     let damaged_count = crate::services::notify_emitters_skills_trade_godma::count_damaged_sell_items(
         snap,
@@ -331,17 +361,16 @@ fn resolve_multi_sell_station_corp_and_damage(
         parsed_items,
     );
     if damaged_count > 0 {
-        return Err(BridgeRpcError {
-            code: "CantRepackageDamagedItem".into(),
-            message: damaged_count.to_string(),
-            client_error: None,
-        });
+        *out_damaged_count = Some(damaged_count);
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::CantRepackageDamagedItem,
+        )));
     }
     Ok((owner_corp_id, pilot_bps_opt, caller_corp_id))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn validate_multi_sell_station_and_items(
+fn validate_multi_sell_station_and_items_fault(
     ctx: &ServerContext,
     snap: &eve_db::WorldStateSnapshot,
     docked_station_id: i64,
@@ -355,11 +384,13 @@ fn validate_multi_sell_station_and_items(
     now_unix: u64,
     damaged_fitted_ships: &std::collections::HashSet<i64>,
     parsed_items: &[(i64, TypeId, i64, IskCents, i32, i64)],
-) -> Result<(), BridgeRpcError> {
+    out_damaged_count: &mut Option<i64>,
+) -> Result<(), RpcFault> {
     let upwell_opt = crate::services::structure_profile_services::check_upwell_market_access_and_rate(
         ctx, snap, docked_station_id, char_id, now_unix, "MarketHubOffline",
-    )?;
-    let (_, _, caller_corp_id) = resolve_multi_sell_station_corp_and_damage(
+    )
+    .map_err(super::upwell_market_fault)?;
+    let (_, _, caller_corp_id) = resolve_multi_sell_station_corp_and_damage_fault(
         ctx,
         snap,
         upwell_opt,
@@ -373,6 +404,7 @@ fn validate_multi_sell_station_and_items(
         now_unix,
         damaged_fitted_ships,
         parsed_items,
+        out_damaged_count,
     )?;
     let ext = crate::services::station_structure::structure_upwell_ops::load_ext_state(snap);
     let mut sim_vault_plex = snap.plex_vault_balance(char_id);
@@ -416,8 +448,8 @@ fn validate_multi_sell_station_and_items(
     }
     let mut sim_item_qty = HashMap::new();
     for &(station_id, type_id, raw_item_id, order_price, quantity_i32, _) in parsed_items {
-        let _ = checked_order_total(order_price, quantity_i32)?;
-        let _ = resolve_multi_sell_entry_source(
+        let _ = checked_order_total_fault(order_price, quantity_i32)?;
+        let _ = resolve_multi_sell_entry_source_fault(
             ctx,
             snap,
             &ext,
@@ -439,7 +471,7 @@ fn validate_multi_sell_station_and_items(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn validate_buy_multiple_preconditions(
+fn validate_buy_multiple_preconditions_fault(
     ctx: &ServerContext,
     snap: &eve_db::WorldStateSnapshot,
     char_id: i64,
@@ -449,27 +481,29 @@ fn validate_buy_multiple_preconditions(
     station_id: i64,
     now_unix: u64,
     parsed_requests: &[(TypeId, i32, Option<IskCents>, i64, i64)],
-) -> Result<(u32, IskCents), BridgeRpcError> {
+) -> Result<(u32, IskCents), RpcFault> {
     let _ = crate::services::structure_profile_services::check_upwell_market_access_and_rate(
         ctx, snap, station_id, char_id, now_unix, "MarketServiceOffline",
-    )?;
+    )
+    .map_err(super::upwell_market_fault)?;
     let st_sys = super::resolve_station_solar_system(ctx, snap, station_id);
     let st_reg = st_sys.and_then(|s| ctx.sde.solar_systems.get(&s).map(|sys| sys.region_id));
     let region_id = match session_region_id {
         Some(reg) => {
             if st_reg != Some(reg) {
-                return Err(BridgeRpcError {
-                    code: "InvalidMarketStation".into(),
-                    message: format!("Station {station_id} is not in region {reg}"),
-                    client_error: None,
-                });
+                return Err(super::invalid_market_station_fault(
+                    st_sys.is_some(),
+                    station_id,
+                    format!("Station {station_id} is not in region {reg}"),
+                ));
             }
             reg
         }
-        None => st_reg.ok_or_else(|| BridgeRpcError {
-            code: "InvalidMarketStation".into(),
-            message: format!("Could not resolve region for station {station_id}"),
-            client_error: None,
+        None => st_reg.ok_or_else(|| {
+            RpcFault::internal(
+                InternalFaultKind::NotFound,
+                format!("Could not resolve region for station {station_id}"),
+            )
         })?,
     };
     let sk = snap.skills.get(&char_id);
@@ -484,24 +518,24 @@ fn validate_buy_multiple_preconditions(
     };
     for (req_tid, _, _, ent_st, ord_rng) in parsed_requests {
         if !matches!(*ord_rng, -1 | 0 | 1..=40 | 32767) {
-            return Err(BridgeRpcError {
-                code: "InvalidBuyMultipleItems".into(),
-                message: format!("Invalid orderRange {ord_rng} in BuyMultipleItems"),
-                client_error: None,
-            });
+            return Err(RpcFault::internal(
+                InternalFaultKind::InvalidArgument,
+                format!("Invalid orderRange {ord_rng} in BuyMultipleItems"),
+            ));
         }
         if *ent_st != station_id {
             let _ = crate::services::structure_profile_services::check_upwell_market_access_and_rate(
                 ctx, snap, *ent_st, char_id, now_unix, "MarketServiceOffline",
-            )?;
+            )
+            .map_err(super::upwell_market_fault)?;
             let ent_sys = super::resolve_station_solar_system(ctx, snap, *ent_st);
             let ent_reg = ent_sys.and_then(|s| ctx.sde.solar_systems.get(&s).map(|sys| sys.region_id));
             if ent_reg != Some(region_id) {
-                return Err(BridgeRpcError {
-                    code: "InvalidMarketStation".into(),
-                    message: format!("Station {ent_st} is not in region {region_id}"),
-                    client_error: None,
-                });
+                return Err(super::invalid_market_station_fault(
+                    ent_sys.is_some(),
+                    *ent_st,
+                    format!("Station {ent_st} is not in region {region_id}"),
+                ));
             }
             let proc_ok = proc_lvl > 0
                 && (max_proc_jumps >= 32_767
@@ -514,25 +548,24 @@ fn validate_buy_multiple_preconditions(
                         _ => false,
                     });
             if !proc_ok {
-                return Err(BridgeRpcError {
-                    code: "InsufficientProcurementSkill".into(),
-                    message: format!("Procurement skill level {proc_lvl} is insufficient for remote station {ent_st}"),
-                    client_error: None,
-                });
+                return Err(RpcFault::internal(
+                    InternalFaultKind::InvalidState,
+                    format!("Procurement skill level {proc_lvl} is insufficient for remote station {ent_st}"),
+                ));
             }
         }
         if *req_tid != super::PLEX_TYPE_ID && *ord_rng > max_vis_jumps {
-            return Err(BridgeRpcError {
-                code: "InsufficientVisibilitySkill".into(),
-                message: format!("Order range {ord_rng} exceeds Visibility skill limit {max_vis_jumps}"),
-                client_error: None,
-            });
+            return Err(RpcFault::internal(
+                InternalFaultKind::InvalidState,
+                format!("Order range {ord_rng} exceeds Visibility skill limit {max_vis_jumps}"),
+            ));
         }
     }
-    let avail_isk = snap.characters.get(&char_id).map(|c| c.balance).ok_or_else(|| BridgeRpcError {
-        code: "CharacterNotFound".into(),
-        message: format!("Character {char_id} not found"),
-        client_error: None,
+    let avail_isk = snap.characters.get(&char_id).map(|c| c.balance).ok_or_else(|| {
+        RpcFault::internal(
+            InternalFaultKind::NotFound,
+            format!("Character {char_id} not found"),
+        )
     })?;
     Ok((region_id, avail_isk))
 }
@@ -553,8 +586,20 @@ pub fn handle_orders_escrow(
     service: &str,
     method: &str,
     args: &[PyRep],
-    _kwargs: &HashMap<String, PyRep>,
+    kwargs: &HashMap<String, PyRep>,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
+    handle_orders_escrow_fault(ctx, session, service, method, args, kwargs)
+        .map(|res| res.map_err(RpcFault::into_bridge_rpc_error))
+}
+
+pub(crate) fn handle_orders_escrow_fault(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    service: &str,
+    method: &str,
+    args: &[PyRep],
+    _kwargs: &HashMap<String, PyRep>,
+) -> Option<Result<PyRep, RpcFault>> {
     if service != "marketProxy" {
         return None;
     }
@@ -565,55 +610,49 @@ pub fn handle_orders_escrow(
         // `marketProxy.PlaceMultiSellOrder(itemList, useCorp, duration, expectedBrokersFee)`
         // where each entry in `itemList` is a KeyVal/dict with `(stationID, typeID, itemID, price, quantity[, officeID, delta, rawBrokerFeePercentage])`.
         "PlaceMultiSellOrder" => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match super::require_market_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
             let Some(docked_station_id) = session.station_id.or(session.structure_id) else {
-                return Some(Err(BridgeRpcError {
-                    code: "NotDockedAtStation".into(),
-                    message: "Character must be docked at a station or structure to PlaceMultiSellOrder".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::client(ClientError::user(
+                    UserErrorKey::MarketNotAccessibleInSpace,
+                ))));
             };
             let Some(region_id) = session.region_id else {
-                return Some(Err(BridgeRpcError {
-                    code: "NoRegion".into(),
-                    message: "Session has no active region".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidState,
+                    "Session has no active region",
+                )));
             };
             let Some(PyRep::List(entries) | PyRep::Tuple(entries)) = args.first() else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidMultiSellOrder".into(),
-                    message: "PlaceMultiSellOrder requires itemList as first argument".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "PlaceMultiSellOrder requires itemList as first argument",
+                )));
             };
             if entries.is_empty() {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidMultiSellOrder".into(),
-                    message: "PlaceMultiSellOrder requires at least one item entry".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "PlaceMultiSellOrder requires at least one item entry",
+                )));
             }
             let rpc = RpcArgs::new(args, _kwargs);
             let use_corp = match rpc.opt_boolish(1, "useCorp") {
                 Ok(v) => v.unwrap_or(false),
-                Err(e) => return Some(Err(e)),
+                Err(e) => return Some(Err(super::market_arg_fault(e))),
             };
             let duration_days = match rpc.opt_i64(2, "duration") {
                 Ok(v) => v.unwrap_or(90),
-                Err(e) => return Some(Err(e)),
+                Err(e) => return Some(Err(super::market_arg_fault(e))),
             };
             if ![0, 1, 3, 7, 14, 30, 90].contains(&duration_days) {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidMarketOrder".into(),
-                    message: format!(
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    format!(
                         "Invalid market order duration {duration_days}; expected one of [0, 1, 3, 7, 14, 30, 90]"
                     ),
-                    client_error: None,
-                }));
+                )));
             }
             let account_key = args
                 .get(4)
@@ -627,11 +666,10 @@ pub fn handle_orders_escrow(
                     Some(f) if f.is_finite() && f > 0.0 => Some(f),
                     Some(f) if f == 0.0 => None,
                     _ => {
-                        return Some(Err(BridgeRpcError {
-                            code: "InvalidMultiSellOrder".into(),
-                            message: "PlaceMultiSellOrder expectedBrokersFee must be non-negative and finite".into(),
-                            client_error: None,
-                        }));
+                        return Some(Err(RpcFault::internal(
+                            InternalFaultKind::InvalidArgument,
+                            "PlaceMultiSellOrder expectedBrokersFee must be non-negative and finite",
+                        )));
                     }
                 },
             };
@@ -667,14 +705,16 @@ pub fn handle_orders_escrow(
                             find_key("duration").and_then(|e| e.as_i64()).unwrap_or(duration_days),
                         )
                     }
-                    _ => return Some(Err(BridgeRpcError {
-                        code: "InvalidMultiSellOrder".into(),
-                        message: "Each PlaceMultiSellOrder entry must be a KeyVal/dict with stationID, typeID, itemID, price, quantity".into(),
-                        client_error: None,
-                    })),
+                    _ => return Some(Err(RpcFault::internal(
+                        InternalFaultKind::InvalidArgument,
+                        "Each PlaceMultiSellOrder entry must be a KeyVal/dict with stationID, typeID, itemID, price, quantity",
+                    ))),
                 };
                 if st_id != docked_station_id {
-                    return Some(Err(BridgeRpcError { code: "StationMismatch".into(), message: format!("Cannot place sell order at station {st_id} while docked at {docked_station_id}"), client_error: None }));
+                    return Some(Err(RpcFault::internal(
+                        InternalFaultKind::InvalidState,
+                        format!("Cannot place sell order at station {st_id} while docked at {docked_station_id}"),
+                    )));
                 }
                 let Some((tid, item_qty_i32)) = TypeId::try_from(raw_tid)
                     .ok()
@@ -691,13 +731,22 @@ pub fn handle_orders_escrow(
                             .map(|q| (t, q))
                     })
                 else {
-                    return Some(Err(BridgeRpcError { code: "InvalidMultiSellOrder".into(), message: "PlaceMultiSellOrder entry requires valid positive typeID, price, quantity, and duration".into(), client_error: None }));
+                    return Some(Err(RpcFault::internal(
+                        InternalFaultKind::InvalidArgument,
+                        "PlaceMultiSellOrder entry requires valid positive typeID, price, quantity, and duration",
+                    )));
                 };
                 if !super::super::market_contracts::is_valid_4_sig_fig_price(price_isk) {
-                    return Some(Err(BridgeRpcError { code: "InvalidPriceTickSize".into(), message: format!("Sell order price {price_isk} violates EVE 4-significant-figure tick size rule"), client_error: None }));
+                    return Some(Err(RpcFault::internal(
+                        InternalFaultKind::InvalidArgument,
+                        format!("Sell order price {price_isk} violates EVE 4-significant-figure tick size rule"),
+                    )));
                 }
                 if ctx.sde.types.get(&tid).and_then(|t| t.market_group_id).is_none() {
-                    return Some(Err(BridgeRpcError { code: "ItemNotMarketEligible".into(), message: format!("Type {tid} has no marketGroupID and cannot be sold on the market"), client_error: None }));
+                    return Some(Err(RpcFault::client(ClientError::user_with_args(
+                        UserErrorKey::MktInvalidMarketType,
+                        [("item", UserErrorArg::Int(i64::from(tid)))],
+                    ))));
                 }
                 parsed_items.push((st_id, tid, item_id, IskCents::from_f64_isk(price_isk), item_qty_i32, item_dur));
             }
@@ -714,8 +763,9 @@ pub fn handle_orders_escrow(
                 })
                 .map(|(&ship_id, _)| ship_id)
                 .collect();
+            let mut damaged_count_opt = None;
             if let Err(e) = ctx.db.with_snapshot(|snap| {
-                validate_multi_sell_station_and_items(
+                validate_multi_sell_station_and_items_fault(
                     ctx,
                     snap,
                     docked_station_id,
@@ -729,10 +779,10 @@ pub fn handle_orders_escrow(
                     now_unix,
                     &damaged_fitted_ships,
                     &parsed_items,
+                    &mut damaged_count_opt,
                 )
             }) {
-                if e.code == "CantRepackageDamagedItem" {
-                    let count = e.message.parse::<i64>().unwrap_or(1).max(1);
+                if let Some(count) = damaged_count_opt {
                     crate::services::notify_emitters_skills_trade_godma::emit_sell_repackage_errors(
                         ctx,
                         char_id,
@@ -745,11 +795,13 @@ pub fn handle_orders_escrow(
             super::sweep_and_notify_expired(ctx);
             let tax_collector = crate::services::wallet_serverops::tax_collector_id(ctx);
             // Execute the entire multi-sell batch atomically inside a single snapshot transaction
-            let res = ctx.db.try_with_mut_snapshot(|snap| {
+            let mut mut_damaged_count_opt = None;
+            let res = super::try_market_mut_snapshot(&ctx.db, |snap| {
                 let upwell_opt = crate::services::structure_profile_services::apply_due_profiles_and_check_upwell_market(
                     ctx, snap, docked_station_id, char_id, now_unix, "MarketHubOffline",
-                )?;
-                let (owner_corp_id, pilot_bps_opt, caller_corp_id) = resolve_multi_sell_station_corp_and_damage(
+                )
+                .map_err(super::upwell_market_fault)?;
+                let (owner_corp_id, pilot_bps_opt, caller_corp_id) = resolve_multi_sell_station_corp_and_damage_fault(
                     ctx,
                     snap,
                     upwell_opt,
@@ -763,6 +815,7 @@ pub fn handle_orders_escrow(
                     now_unix,
                     &damaged_fitted_ships,
                     &parsed_items,
+                    &mut mut_damaged_count_opt,
                 )?;
                 let div_id = (account_key.saturating_sub(999)).clamp(1, 7) as u8;
                 if use_corp {
@@ -815,8 +868,8 @@ pub fn handle_orders_escrow(
                 let mut live_vault_unused = snap.plex_vault_balance(char_id);
                 let mut empty_sim = HashMap::new();
                 for (station_id, type_id, raw_item_id, order_price, quantity_i32, item_dur) in parsed_items {
-                    let _ = checked_order_total(order_price, quantity_i32)?;
-                    let resolved_item = resolve_multi_sell_entry_source(
+                    let _ = checked_order_total_fault(order_price, quantity_i32)?;
+                    let resolved_item = resolve_multi_sell_entry_source_fault(
                         ctx,
                         snap,
                         &ext,
@@ -844,11 +897,10 @@ pub fn handle_orders_escrow(
                                 consumed_item_ids.push(item_id);
                             }
                             Err(e) => {
-                                return Err(BridgeRpcError {
-                                    code: "ItemLocked".into(),
-                                    message: e.to_string(),
-                                    client_error: None,
-                                });
+                                return Err(RpcFault::client(ClientError::user_with_args(
+                                    UserErrorKey::ItemLocked,
+                                    [("item", UserErrorArg::Str(e.to_string()))],
+                                )));
                             }
                         }
                     } else {
@@ -860,9 +912,12 @@ pub fn handle_orders_escrow(
                             now_unix,
                         )
                         .ok_or_else(|| {
-                            crate::services::market_contracts::insufficient_plex_balance_error(
-                                snap.plex_vault_balance(char_id),
-                                quantity_i32 as i64,
+                            RpcFault::internal(
+                                InternalFaultKind::InvalidState,
+                                format!(
+                                    "Insufficient PLEX in vault ({}) or hangar to sell {quantity_i32} PLEX",
+                                    snap.plex_vault_balance(char_id)
+                                ),
                             )
                         })?;
                         vault_plex_txs.push(tx);
@@ -1101,20 +1156,19 @@ pub fn handle_orders_escrow(
                     all_filled_immediately = false;
 
                     if item_dur == 0 {
-                        return Err(BridgeRpcError {
-                            code: "ImmediateOrderUnfilled".into(),
-                            message: "Immediate sell order (duration=0) could not be completely filled".into(),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user(
+                            UserErrorKey::MktOrderDidNotMatch,
+                        )));
                     }
 
                     // Broker fee applies only to the resting portion (`remaining_qty`) with a 100.00 ISK minimum floor
                     let resting_cost = order_price
                         .checked_mul_qty(remaining_qty as i64)
-                        .ok_or_else(|| BridgeRpcError {
-                            code: "MarketOrderOverflow".into(),
-                            message: "Order resting cost overflows 64-bit ISK cents".into(),
-                            client_error: None,
+                        .ok_or_else(|| {
+                            RpcFault::internal(
+                                InternalFaultKind::InvalidArgument,
+                                "Order resting cost overflows 64-bit ISK cents",
+                            )
                         })?;
                     let raw_broker_fee = IskCents(
                         (((resting_cost.0 as i128) * broker_ppm + 500_000) / 1_000_000) as i64,
@@ -1128,11 +1182,7 @@ pub fn handle_orders_escrow(
                             .map(|c| c.division_balance(div_id))
                             .unwrap_or(IskCents(0));
                         let Some(bal_after) = corp_bal.checked_sub(broker_fee) else {
-                            return Err(BridgeRpcError {
-                                code: "InsufficientFunds".into(),
-                                message: "Not enough corporation ISK for market broker fee".into(),
-                                client_error: None,
-                            });
+                            return Err(super::not_enough_money_fault(corp_bal, broker_fee));
                         };
                         if let Some(corp_mut) = snap.corporations.get_mut(&caller_corp_id) {
                             corp_mut.set_division_balance(div_id, bal_after);
@@ -1151,11 +1201,7 @@ pub fn handle_orders_escrow(
                             .map(|c| c.balance)
                             .unwrap_or(IskCents(0));
                         if caller_balance.checked_sub(broker_fee).is_none() {
-                            return Err(BridgeRpcError {
-                                code: "InsufficientFunds".into(),
-                                message: "Not enough ISK for market broker fee".into(),
-                                client_error: None,
-                            });
+                            return Err(super::not_enough_money_fault(caller_balance, broker_fee));
                         }
                         if let Some(ch_mut) = snap.characters.get_mut(&char_id) {
                             ch_mut.balance = ch_mut
@@ -1208,9 +1254,9 @@ pub fn handle_orders_escrow(
                         .filter(|o| o.owner_id == order_owner_id && !o.is_npc && o.vol_remaining > 0)
                         .count();
                     if active_open_orders >= max_open_orders {
-                        return Err(BridgeRpcError::max_open_orders_reached(
-                            active_open_orders as i64,
-                            max_open_orders as i64,
+                        return Err(super::market_exceeded_order_count_fault(
+                            active_open_orders,
+                            max_open_orders,
                         ));
                     }
 
@@ -1255,20 +1301,18 @@ pub fn handle_orders_escrow(
                 if let Some(expected_fee_raw) = expected_brokers_fee {
                     if expected_fee_raw <= 1.0 {
                         if broker_rate > expected_fee_raw + 1e-6 {
-                            return Err(BridgeRpcError {
-                                code: "BrokerFeeExceeded".into(),
-                                message: format!("Actual broker fee rate {broker_rate:.4} exceeds expectedBrokersFee {expected_fee_raw:.4}"),
-                                client_error: None,
-                            });
+                            return Err(RpcFault::internal(
+                                InternalFaultKind::InvalidState,
+                                format!("Actual broker fee rate {broker_rate:.4} exceeds expectedBrokersFee {expected_fee_raw:.4}"),
+                            ));
                         }
                     } else {
                         let expected_fee = IskCents::from_f64_isk(expected_fee_raw);
                         if total_broker_fee.0 > expected_fee.0.saturating_add(1) {
-                            return Err(BridgeRpcError {
-                                code: "BrokerFeeExceeded".into(),
-                                message: format!("Actual broker fee {:.2} ISK exceeds expectedBrokersFee {:.2} ISK", total_broker_fee.to_wire_f64(), expected_fee.to_wire_f64()),
-                                client_error: None,
-                            });
+                            return Err(RpcFault::internal(
+                                InternalFaultKind::InvalidState,
+                                format!("Actual broker fee {:.2} ISK exceeds expectedBrokersFee {:.2} ISK", total_broker_fee.to_wire_f64(), expected_fee.to_wire_f64()),
+                            ));
                         }
                     }
                 }
@@ -1319,8 +1363,7 @@ pub fn handle_orders_escrow(
                     ])))
                 }
                 Err(e) => {
-                    if e.code == "CantRepackageDamagedItem" {
-                        let count = e.message.parse::<i64>().unwrap_or(1).max(1);
+                    if let Some(count) = mut_damaged_count_opt {
                         crate::services::notify_emitters_skills_trade_godma::emit_sell_repackage_errors(ctx, char_id, "CantRepackageDamagedItem", count);
                     }
                     Some(Err(e))
@@ -1329,16 +1372,15 @@ pub fn handle_orders_escrow(
         }
 
         "CancelCharOrder" => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match super::require_market_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
             let Some(order_id) = args.first().and_then(|a| a.as_i64()) else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidMarketOrder".into(),
-                    message: "CancelCharOrder requires an explicit orderID".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "CancelCharOrder requires an explicit orderID",
+                )));
             };
             let now_unix = ctx.now_unix();
             let should_sweep = ctx.db.with_snapshot(|snap| {
@@ -1386,13 +1428,11 @@ pub fn handle_orders_escrow(
             if should_sweep {
                 super::sweep_and_notify_expired(ctx);
             }
-            let res = ctx.db.try_with_mut_snapshot(|snap| {
+            let res = super::try_market_mut_snapshot(&ctx.db, |snap| {
                 let Some(order) = snap.market_orders.get(&order_id).cloned() else {
-                    return Err(BridgeRpcError {
-                        code: "OrderNotFound".into(),
-                        message: format!("Market order {order_id} not found"),
-                        client_error: None,
-                    });
+                    return Err(RpcFault::client(ClientError::user(
+                        UserErrorKey::MktNonExistingOrder,
+                    )));
                 };
                 let caller_corp_id = snap
                     .characters
@@ -1401,20 +1441,17 @@ pub fn handle_orders_escrow(
                     .unwrap_or(0);
                 let is_corp_order = order.owner_id != char_id && order.owner_id == caller_corp_id;
                 if order.owner_id != char_id && !is_corp_order {
-                    return Err(BridgeRpcError {
-                        code: "OrderOwnershipViolation".into(),
-                        message: format!("Order {order_id} does not belong to character {char_id}"),
-                        client_error: None,
-                    });
+                    return Err(RpcFault::client(ClientError::user(
+                        UserErrorKey::MktNotOwner,
+                    )));
                 }
                 let mut meta = load_market_order_meta(snap, &order, now_unix);
                 if is_corp_order {
                     if !snap.corporations.contains_key(&caller_corp_id) {
-                        return Err(BridgeRpcError {
-                            code: "CorporationNotFound".into(),
-                            message: "Corporation not found".into(),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::internal(
+                            InternalFaultKind::NotFound,
+                            "Corporation not found",
+                        ));
                     }
                     let issued_by = snap.market_order_meta.get(&order_id).and_then(|m| m.issued_by);
                     if issued_by != Some(char_id) {
@@ -1431,15 +1468,15 @@ pub fn handle_orders_escrow(
                             char_id,
                             order_acct_key,
                             now_unix,
-                        )?;
+                        )
+                        .map_err(super::corp_market_role_fault)?;
                     }
                 }
                 if order.vol_remaining <= 0 {
-                    return Err(BridgeRpcError {
-                        code: "OrderAlreadyFilled".into(),
-                        message: format!("Order {order_id} is already filled or cancelled"),
-                        client_error: None,
-                    });
+                    return Err(RpcFault::internal(
+                        InternalFaultKind::InvalidState,
+                        format!("Order {order_id} is already filled or cancelled"),
+                    ));
                 }
                 let remaining_qty = order.vol_remaining;
                 if order.is_bid {
@@ -1541,47 +1578,52 @@ pub fn handle_orders_escrow(
         }
 
         "BuyMultipleItems" => {
-            let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+            let (_, char_id) = match super::require_market_character(session) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
             let docked_station_id = session.station_id.or(session.structure_id);
             let (station_id, raw_entries) = match (args.first(), args.get(1)) {
                 (Some(PyRep::List(entries) | PyRep::Tuple(entries)), _) => {
                     let Some(sid) = docked_station_id else {
-                        return Some(Err(BridgeRpcError { code: "NotDockedAtStation".into(), message: "Character must be docked at a station or structure to BuyMultipleItems".into(), client_error: None }));
+                        return Some(Err(RpcFault::internal(
+                            InternalFaultKind::InvalidState,
+                            "Character must be docked at a station or structure to BuyMultipleItems",
+                        )));
                     };
                     (sid, entries.as_slice())
                 }
                 (Some(PyRep::Integer(sid)), Some(PyRep::List(entries) | PyRep::Tuple(entries))) => {
                     if let Some(docked) = docked_station_id {
                         if *sid != docked {
-                            return Some(Err(BridgeRpcError {
-                                code: "StationMismatch".into(),
-                                message: format!(
+                            return Some(Err(RpcFault::internal(
+                                InternalFaultKind::InvalidState,
+                                format!(
                                     "BuyMultipleItems station {sid} does not match docked station {docked}"
                                 ),
-                                client_error: None,
-                            }));
+                            )));
                         }
                     }
                     (*sid, entries.as_slice())
                 }
                 _ => {
                     if docked_station_id.is_none() && args.is_empty() {
-                        return Some(Err(BridgeRpcError { code: "NotDockedAtStation".into(), message: "Character must be docked at a station or structure to BuyMultipleItems".into(), client_error: None }));
+                        return Some(Err(RpcFault::internal(
+                            InternalFaultKind::InvalidState,
+                            "Character must be docked at a station or structure to BuyMultipleItems",
+                        )));
                     }
-                    return Some(Err(BridgeRpcError {
-                        code: "InvalidBuyMultipleItems".into(),
-                        message: "BuyMultipleItems requires a non-empty list of (type_id, quantity[, max_price_isk]) entries".into(),
-                        client_error: None,
-                    }));
+                    return Some(Err(RpcFault::internal(
+                        InternalFaultKind::InvalidArgument,
+                        "BuyMultipleItems requires a non-empty list of (type_id, quantity[, max_price_isk]) entries",
+                    )));
                 }
             };
             if raw_entries.is_empty() {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidBuyMultipleItems".into(),
-                    message: "BuyMultipleItems requires a non-empty list of items to purchase"
-                        .into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "BuyMultipleItems requires a non-empty list of items to purchase",
+                )));
             }
 
             let mut parsed_requests: Vec<(TypeId, i32, Option<IskCents>, i64, i64)> =
@@ -1615,18 +1657,16 @@ pub fn handle_orders_escrow(
                     _ => (0, 0, None, station_id, -1),
                 };
                 let Ok(tid_u32) = u32::try_from(tid_i64) else {
-                    return Some(Err(BridgeRpcError {
-                        code: "InvalidBuyMultipleItems".into(),
-                        message: format!("Invalid type_id {tid_i64} in BuyMultipleItems"),
-                        client_error: None,
-                    }));
+                    return Some(Err(RpcFault::internal(
+                        InternalFaultKind::InvalidArgument,
+                        format!("Invalid type_id {tid_i64} in BuyMultipleItems"),
+                    )));
                 };
                 let Ok(qty_i32) = i32::try_from(qty_i64) else {
-                    return Some(Err(BridgeRpcError {
-                        code: "InvalidBuyMultipleItems".into(),
-                        message: format!("Invalid quantity {qty_i64} in BuyMultipleItems"),
-                        client_error: None,
-                    }));
+                    return Some(Err(RpcFault::internal(
+                        InternalFaultKind::InvalidArgument,
+                        format!("Invalid quantity {qty_i64} in BuyMultipleItems"),
+                    )));
                 };
                 if tid_u32 == 0
                     || qty_i32 <= 0
@@ -1637,21 +1677,19 @@ pub fn handle_orders_escrow(
                         .map(|t| t.published)
                         .unwrap_or(false)
                 {
-                    return Some(Err(BridgeRpcError {
-                        code: "InvalidBuyMultipleItems".into(),
-                        message: format!(
+                    return Some(Err(RpcFault::internal(
+                        InternalFaultKind::InvalidArgument,
+                        format!(
                             "BuyMultipleItems entry ({tid_u32}, {qty_i32}) must reference a published type and positive quantity"
                         ),
-                        client_error: None,
-                    }));
+                    )));
                 }
                 let max_price_cents = match max_price_f64 {
                     Some(p) if !p.is_finite() || p <= 0.0 => {
-                        return Some(Err(BridgeRpcError {
-                            code: "InvalidBuyMultipleItems".into(),
-                            message: "BuyMultipleItems max_price must be finite and positive".into(),
-                            client_error: None,
-                        }));
+                        return Some(Err(RpcFault::internal(
+                            InternalFaultKind::InvalidArgument,
+                            "BuyMultipleItems max_price must be finite and positive",
+                        )));
                     }
                     Some(p) => Some(IskCents::from_f64_isk(p)),
                     None => None,
@@ -1661,7 +1699,7 @@ pub fn handle_orders_escrow(
 
             let now_unix = ctx.now_unix();
             if let Err(e) = ctx.db.with_snapshot(|snap| {
-                validate_buy_multiple_preconditions(
+                validate_buy_multiple_preconditions_fault(
                     ctx,
                     snap,
                     char_id,
@@ -1677,11 +1715,12 @@ pub fn handle_orders_escrow(
                 return Some(Err(e));
             }
             super::sweep_and_notify_expired(ctx);
-            let res: Result<_, BridgeRpcError> = ctx.db.try_with_mut_snapshot(|snap| {
+            let res = super::try_market_mut_snapshot(&ctx.db, |snap| {
                 let _ = crate::services::structure_profile_services::apply_due_profiles_and_check_upwell_market(
                     ctx, snap, station_id, char_id, now_unix, "MarketServiceOffline",
-                )?;
-                let (region_id, mut avail_isk) = validate_buy_multiple_preconditions(
+                )
+                .map_err(super::upwell_market_fault)?;
+                let (region_id, mut avail_isk) = validate_buy_multiple_preconditions_fault(
                     ctx,
                     snap,
                     char_id,
@@ -1761,12 +1800,13 @@ pub fn handle_orders_escrow(
                         let desired = rem.min(avail);
                         let fill_qty = desired.min(max_affordable);
                         if fill_qty < desired { stopped_by_isk = true; }
-                        let fill_gross = checked_order_total(ask_price, fill_qty)?;
+                        let fill_gross = checked_order_total_fault(ask_price, fill_qty)?;
                         avail_isk = avail_isk.checked_sub(fill_gross).unwrap_or(IskCents(0));
-                        total_cost = total_cost.checked_add(fill_gross).ok_or_else(|| BridgeRpcError {
-                            code: "MarketOrderOverflow".into(),
-                            message: "Total BuyMultipleItems cost overflowed ISK bounds".into(),
-                            client_error: None,
+                        total_cost = total_cost.checked_add(fill_gross).ok_or_else(|| {
+                            RpcFault::internal(
+                                InternalFaultKind::InvalidArgument,
+                                "Total BuyMultipleItems cost overflowed ISK bounds",
+                            )
                         })?;
                         if let Some(vr) = virtual_rem.get_mut(&oid) { *vr -= fill_qty; }
                         rem -= fill_qty;
@@ -1911,13 +1951,7 @@ pub fn handle_orders_escrow(
                         ])))
                     }
                 }
-                Err(e) => {
-                    if e.code == "CantRepackageDamagedItem" {
-                        let count = e.message.parse::<i64>().unwrap_or(1).max(1);
-                        crate::services::notify_emitters_skills_trade_godma::emit_sell_repackage_errors(ctx, char_id, "CantRepackageDamagedItem", count);
-                    }
-                    Some(Err(e))
-                }
+                Err(e) => Some(Err(e)),
             }
         }
 
@@ -1932,20 +1966,18 @@ pub fn handle_orders_escrow(
                 0
             } else {
                 let Some(region_id) = session.region_id else {
-                    return Some(Err(BridgeRpcError {
-                        code: "NoRegion".into(),
-                        message: "Session has no active region".into(),
-                        client_error: None,
-                    }));
+                    return Some(Err(RpcFault::internal(
+                        InternalFaultKind::InvalidState,
+                        "Session has no active region",
+                    )));
                 };
                 region_id
             };
             let Some(raw_type_id) = raw_type_id_opt else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidMarketOrder".into(),
-                    message: "GetPriceHistory requires typeID".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "GetPriceHistory requires typeID",
+                )));
             };
             let Ok(type_id) = TypeId::try_from(raw_type_id) else {
                 return Some(Ok(DBRowDescriptor::market_history_header().build_crowset(Vec::new())));
