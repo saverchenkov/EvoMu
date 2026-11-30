@@ -701,12 +701,7 @@ pub async fn tick_insurgency_campaigns(ctx: &ServerContext, now_unix: u64) {
                             .sde
                             .solar_systems
                             .get(s)
-                            .is_some_and(|sys| {
-                                matches!(
-                                    classify_system(&ctx.sde, sys.solar_system_id),
-                                    SystemClass::HighSec | SystemClass::LowSec
-                                ) && sys.security_status <= 0.8
-                            })
+                            .is_some_and(|sys| is_insurgency_spillover_system(&ctx.sde, sys))
                 })
                 .collect();
             adj.sort_by_key(|s| (if snap.fw_system_occupations.contains_key(s) { 0u8 } else { 1u8 }, *s));
@@ -952,7 +947,59 @@ pub async fn tick_insurgency_campaigns(ctx: &ServerContext, now_unix: u64) {
     }
 }
 
+fn is_insurgency_spillover_system(
+    sde: &eve_sde::SdeRegistry,
+    sys: &eve_sde::SolarSystem,
+) -> bool {
+    matches!(
+        classify_system(sde, sys.solar_system_id),
+        SystemClass::HighSec | SystemClass::LowSec
+    ) && sys.security_status <= 0.8
+}
+
 #[path = "fw_gameplay_insurgency_lifecycle_cov_unit_tests.rs"]
 #[cfg(test)]
 mod fw_gameplay_insurgency_lifecycle_cov_unit_tests;
+
+#[cfg(test)]
+mod location_classification_regression_tests {
+    use super::*;
+
+    fn real_v24_sde() -> eve_sde::SdeRegistry {
+        if let Some(sde) = crate::with_default_sde_db_path(|def| {
+            def.exists().then(|| {
+                eve_sde::SdeRegistry::open(def).expect("open default V24 evomu_sde.sqlite")
+            })
+        }) {
+            return sde;
+        }
+        let mut dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for _ in 0..6 {
+            let candidate = dir.join("data/evomu_sde.sqlite");
+            if candidate.exists() {
+                return eve_sde::SdeRegistry::open(&candidate).expect("open V24 evomu_sde.sqlite");
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+        panic!("data/evomu_sde.sqlite not found");
+    }
+
+    #[test]
+    fn insurgency_spillover_filter_preserves_exact_v24_system_boundaries() {
+        let sde = real_v24_sde();
+        let get = |id: u32| sde.solar_systems.get(&id).expect("v24 system");
+        assert!(is_insurgency_spillover_system(&sde, get(30_002_086)));  // LowSec (Turnur)
+        assert!(!is_insurgency_spillover_system(&sde, get(30_000_142))); // HighSec Jita (> 0.8)
+        assert!(!is_insurgency_spillover_system(&sde, get(30_004_759))); // NullSec
+        assert!(!is_insurgency_spillover_system(&sde, get(30_000_021))); // Pochven
+        assert!(!is_insurgency_spillover_system(&sde, get(30_100_000))); // Zarzakh
+        assert!(!is_insurgency_spillover_system(&sde, get(30_000_420))); // Special UUA-F4
+        assert!(!is_insurgency_spillover_system(&sde, get(31_000_001))); // Wormhole
+        assert!(!is_insurgency_spillover_system(&sde, get(32_000_001))); // Abyssal
+        assert!(!is_insurgency_spillover_system(&sde, get(34_000_001))); // Void V-001
+        assert!(!is_insurgency_spillover_system(&sde, get(36_000_001))); // Void GPMS-01
+    }
+}
 

@@ -845,9 +845,11 @@ mod location_classification_regression_tests {
     use super::*;
 
     fn real_v24_sde() -> SdeRegistry {
-        let def = SdeRegistry::default_db_path();
-        if def.exists() {
-            return SdeRegistry::open(&def).expect("open default V24 evomu_sde.sqlite");
+        if let Some(sde) = crate::with_default_sde_db_path(|def| {
+            def.exists()
+                .then(|| SdeRegistry::open(def).expect("open default V24 evomu_sde.sqlite"))
+        }) {
+            return sde;
         }
         let mut dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         for _ in 0..6 {

@@ -1987,11 +1987,14 @@ mod location_classification_regression_tests {
     fn real_v24_sde() -> Arc<eve_sde::SdeRegistry> {
         static SDE: OnceLock<Arc<eve_sde::SdeRegistry>> = OnceLock::new();
         Arc::clone(SDE.get_or_init(|| {
-            let def = eve_sde::SdeRegistry::default_db_path();
-            if def.exists() {
-                return Arc::new(
-                    eve_sde::SdeRegistry::open(&def).expect("open default V24 evomu_sde.sqlite"),
-                );
+            if let Some(sde) = crate::with_default_sde_db_path(|def| {
+                def.exists().then(|| {
+                    Arc::new(
+                        eve_sde::SdeRegistry::open(def).expect("open default V24 evomu_sde.sqlite"),
+                    )
+                })
+            }) {
+                return sde;
             }
             let mut dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
             for _ in 0..6 {
