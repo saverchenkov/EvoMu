@@ -9,7 +9,9 @@
 
 use crate::arch_debt_ratchet::{validate_per_file_baseline, validate_per_file_counts};
 use crate::client_harness::{is_ident_byte, strip_rust_comments_and_literals};
-use crate::notify_ratchet::{collect_rs_files_recursive, is_test_only_rel_path};
+use crate::notify_ratchet::{
+    collect_rs_files_recursive, find_cfg_test_attr_end, is_test_only_rel_path,
+};
 use crate::process_global_ratchet::cfg_test_item_ranges;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,6 +41,7 @@ pub const CLASSIFICATION_RATCHET_RULE_KEYS: [&str; 9] = [
 
 /// Single rule entry loaded from `crates/eve-testkit/ratchets/classification_ratchet.json` (v2).
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClassificationRuleSpec {
     pub zero_required: bool,
     pub owning_issue: u64,
@@ -49,6 +52,7 @@ pub struct ClassificationRuleSpec {
 
 /// Version-2 per-file ratchet document for literal SDE/classification checks (`#1544`).
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClassificationRatchet {
     pub version: u32,
     #[serde(default)]
@@ -163,8 +167,9 @@ impl ClassificationRatchet {
         self.verify_dir(&default_server_src_dir())
     }
 
-    /// Verifies every rule against non-test Rust files under `server_src_dir`, failing with
-    /// actionable `crates/eve-server/src/<file>:<line>` locations on regressions or slack.
+    /// Verifies every rule against non-test Rust files under `server_src_dir`, enforcing
+    /// shrink-only bounds (`observed <= baseline`, shrinkage permitted per `#1538`) and failing
+    /// with actionable `crates/eve-server/src/<file>:<line>` locations on regressions.
     pub fn verify_dir(&self, server_src_dir: &Path) -> Result<ClassificationScanReport, String> {
         self.validate_schema()?;
         let report = scan_server_src_dir(server_src_dir)?;
@@ -209,7 +214,8 @@ impl ClassificationRatchet {
     }
 }
 
-/// Loads `classification_ratchet.json` and panics with diagnostics if any rule regresses or has slack.
+/// Loads `classification_ratchet.json` and panics with diagnostics if any rule regresses above
+/// its shrink-only baseline.
 pub fn assert_ratchet() {
     let ratchet =
         ClassificationRatchet::load_default().expect("load classification_ratchet.json");
@@ -261,10 +267,7 @@ pub fn scan_server_src_dir(server_src_dir: &Path) -> Result<ClassificationScanRe
 }
 
 fn is_excluded_rel_path(rel_unix: &str, cfg_test_targets: &BTreeSet<String>) -> bool {
-    is_test_only_rel_path(rel_unix)
-        || cfg_test_targets.contains(rel_unix)
-        || rel_unix == "classification.rs"
-        || rel_unix.ends_with("/classification.rs")
+    is_test_only_rel_path(rel_unix) || cfg_test_targets.contains(rel_unix)
 }
 
 /// Strips comments, string/char literals, and `#[cfg(test)]` items while preserving 1-based lines.
@@ -973,15 +976,12 @@ fn scan_threshold_rules(
                 vec.push(line);
             }
         } else if lit.value == 2_000_000 {
-            // `1_000_000..2_000_000` belongs exclusively to `npc_corp_id_literal_range`.
+            // `1_000_000..2_000_000` belongs exclusively to `npc_corp_id_literal_range`;
+            // any other adjacent cmp/range/match-arm on `2_000_000` is a corp threshold check.
             let is_npc_range_end = matches!(left, Some((AdjOp::Range, Some(1_000_000))));
             if !is_npc_range_end {
-                let qualifies = matches!(left, Some((AdjOp::Cmp | AdjOp::Range, _)))
-                    || matches!(right, Some(AdjOp::Cmp | AdjOp::Range | AdjOp::MatchArm));
-                if qualifies {
-                    if let Some(vec) = out.get_mut(RULE_PLAYER_CORP_ID_THRESHOLD) {
-                        vec.push(line);
-                    }
+                if let Some(vec) = out.get_mut(RULE_PLAYER_CORP_ID_THRESHOLD) {
+                    vec.push(line);
                 }
             }
         }
@@ -1006,26 +1006,164 @@ fn collect_cfg_test_module_targets(
     raw: &str,
     targets: &mut BTreeSet<String>,
 ) {
+    if !raw.contains("cfg") || !raw.contains("test") || !raw.contains("mod") {
+        return;
+    }
     let stripped = strip_rust_comments_and_literals(raw);
-    let ranges = cfg_test_item_ranges(&stripped);
+    let raw_bytes = raw.as_bytes();
+    let bytes = stripped.as_bytes();
     let mod_base = external_module_base_dir(rel_unix);
+    let file_dir = Path::new(rel_unix)
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
 
-    for (start, item_end) in ranges {
-        let stripped_slice = &stripped[start..item_end];
-        if stripped_slice.contains('{') || !stripped_slice.trim_end().ends_with(';') {
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'#' && bytes[i + 1] == b'[' {
+            let (has_cfg_test, path_override, after_attrs) =
+                collect_contiguous_outer_attrs(bytes, raw_bytes, i);
+            if has_cfg_test {
+                if let Some((mod_name, end_pos)) = parse_external_mod_item(bytes, after_attrs) {
+                    if let Some(explicit_path) = path_override {
+                        // Under Rust's `#[path]` rules on an external `mod` item, `#[path = "..."]`
+                        // resolves relative to the directory containing the declaring file (even
+                        // for non-`mod.rs` files such as `services/station_structure.rs`).
+                        targets.insert(join_rel_unix(&file_dir, &explicit_path));
+                    } else {
+                        targets.insert(join_rel_unix(&mod_base, &format!("{mod_name}.rs")));
+                        targets.insert(join_rel_unix(&mod_base, &format!("{mod_name}/mod.rs")));
+                    }
+                    i = end_pos;
+                    continue;
+                }
+            }
+            i = after_attrs;
             continue;
         }
-        let Some(mod_name) = extract_external_mod_name(stripped_slice) else {
+        i += 1;
+    }
+}
+
+fn collect_contiguous_outer_attrs(
+    clean_bytes: &[u8],
+    raw_bytes: &[u8],
+    mut pos: usize,
+) -> (bool, Option<String>, usize) {
+    let mut has_cfg_test = false;
+    let mut path_override: Option<String> = None;
+
+    loop {
+        pos = skip_ws(clean_bytes, pos);
+        if pos + 1 < clean_bytes.len() && clean_bytes[pos] == b'#' && clean_bytes[pos + 1] == b'[' {
+            let attr_start = pos;
+            if find_cfg_test_attr_end(clean_bytes, attr_start).is_some() {
+                has_cfg_test = true;
+            }
+            let attr_end = find_bracket_attr_end(clean_bytes, attr_start + 2);
+            let slice_start = (attr_start + 2).min(raw_bytes.len());
+            let slice_end = attr_end
+                .saturating_sub(1)
+                .min(raw_bytes.len())
+                .max(slice_start);
+            if let Ok(raw_attr) = std::str::from_utf8(&raw_bytes[slice_start..slice_end]) {
+                if let Some(p) = extract_path_attr_value(raw_attr) {
+                    path_override = Some(p);
+                }
+            }
+            pos = attr_end;
             continue;
-        };
-        if let Some(explicit_path) = extract_cfg_attr_path(&raw[start..item_end]) {
-            let resolved = join_rel_unix(&mod_base, &explicit_path);
-            targets.insert(resolved);
-        } else {
-            targets.insert(join_rel_unix(&mod_base, &format!("{mod_name}.rs")));
-            targets.insert(join_rel_unix(&mod_base, &format!("{mod_name}/mod.rs")));
+        }
+        break;
+    }
+
+    (has_cfg_test, path_override, pos)
+}
+
+fn find_bracket_attr_end(bytes: &[u8], mut pos: usize) -> usize {
+    let mut depth = 1usize;
+    while pos < bytes.len() && depth > 0 {
+        if bytes[pos] == b'[' {
+            depth += 1;
+        } else if bytes[pos] == b']' {
+            depth -= 1;
+        }
+        pos += 1;
+    }
+    pos
+}
+
+fn starts_with_word(bytes: &[u8], idx: usize, word: &[u8]) -> bool {
+    if idx + word.len() > bytes.len() || &bytes[idx..idx + word.len()] != word {
+        return false;
+    }
+    let left_ok = idx == 0 || !is_ident_byte(bytes[idx - 1]);
+    let right_ok = idx + word.len() == bytes.len() || !is_ident_byte(bytes[idx + word.len()]);
+    left_ok && right_ok
+}
+
+fn skip_visibility_prefix(bytes: &[u8], mut pos: usize) -> usize {
+    pos = skip_ws(bytes, pos);
+    if !starts_with_word(bytes, pos, b"pub") {
+        return pos;
+    }
+    pos = skip_ws(bytes, pos + 3);
+    if bytes.get(pos) == Some(&b'(') {
+        let mut depth = 1usize;
+        pos += 1;
+        while pos < bytes.len() && depth > 0 {
+            if bytes[pos] == b'(' {
+                depth += 1;
+            } else if bytes[pos] == b')' {
+                depth -= 1;
+            }
+            pos += 1;
         }
     }
+    pos
+}
+
+fn parse_external_mod_item(clean_bytes: &[u8], mut pos: usize) -> Option<(String, usize)> {
+    pos = skip_visibility_prefix(clean_bytes, pos);
+    pos = skip_ws(clean_bytes, pos);
+    if !starts_with_word(clean_bytes, pos, b"mod") {
+        return None;
+    }
+    pos = skip_ws(clean_bytes, pos + 3);
+    let first = *clean_bytes.get(pos)?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    let name_start = pos;
+    pos += 1;
+    while pos < clean_bytes.len() && is_ident_byte(clean_bytes[pos]) {
+        pos += 1;
+    }
+    let mod_name = std::str::from_utf8(&clean_bytes[name_start..pos]).ok()?;
+    let semi = skip_ws(clean_bytes, pos);
+    if clean_bytes.get(semi) != Some(&b';') {
+        return None;
+    }
+    Some((mod_name.to_string(), semi + 1))
+}
+
+fn extract_path_attr_value(raw_attr: &str) -> Option<String> {
+    let compact = raw_attr.trim();
+    let rest = compact.strip_prefix("path")?;
+    if !rest
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_whitespace() || c == '=')
+    {
+        return None;
+    }
+    let after_key = rest.trim_start();
+    let after_eq = after_key.strip_prefix('=')?;
+    let rhs = after_eq.trim();
+    rhs.strip_prefix("r\"")
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| rhs.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+        .map(str::to_string)
 }
 
 fn external_module_base_dir(rel_unix: &str) -> String {
@@ -1070,57 +1208,6 @@ fn join_rel_unix(base: &str, sub: &str) -> String {
         }
     }
     parts.join("/")
-}
-
-fn extract_external_mod_name(item_src: &str) -> Option<String> {
-    let bytes = item_src.as_bytes();
-    let n = bytes.len();
-    let mut i = 0usize;
-    while i + 3 < n {
-        if &bytes[i..i + 3] == b"mod"
-            && (i == 0 || !is_ident_byte(bytes[i - 1]))
-            && bytes.get(i + 3).is_some_and(|b| b.is_ascii_whitespace())
-        {
-            let name_start = skip_ws(bytes, i + 3);
-            let mut name_end = name_start;
-            while name_end < n && is_ident_byte(bytes[name_end]) {
-                name_end += 1;
-            }
-            if name_end > name_start {
-                let semi = skip_ws(bytes, name_end);
-                if bytes.get(semi) == Some(&b';') {
-                    return std::str::from_utf8(&bytes[name_start..name_end])
-                        .ok()
-                        .map(str::to_string);
-                }
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn extract_cfg_attr_path(raw_slice: &str) -> Option<String> {
-    let bytes = raw_slice.as_bytes();
-    let mut i = 0usize;
-    while i + 4 < bytes.len() {
-        if &bytes[i..i + 4] == b"path"
-            && (i == 0 || !is_ident_byte(bytes[i - 1]))
-            && !is_ident_byte(bytes[i + 4])
-        {
-            let eq = skip_ws(bytes, i + 4);
-            if bytes.get(eq) == Some(&b'=') {
-                let q = skip_ws(bytes, eq + 1);
-                if bytes.get(q) == Some(&b'"') {
-                    if let Some(rel_end) = raw_slice[q + 1..].find('"') {
-                        return Some(raw_slice[q + 1..q + 1 + rel_end].to_string());
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-    None
 }
 
 #[cfg(test)]
@@ -1309,12 +1396,12 @@ mod unit_tests {
     }
 
     #[test]
-    fn excludes_classification_rs_and_cfg_test_external_modules() {
+    fn scans_classification_rs_in_eve_server_and_resolves_cfg_test_path_attrs() {
         let dir = temp_dir("exclusions");
-        std::fs::create_dir_all(dir.join("sub")).expect("mkdir sub");
+        std::fs::create_dir_all(dir.join("sub/host")).expect("mkdir sub/host");
         std::fs::write(
             dir.join("lib.rs"),
-            "#[cfg(test)]\nmod external_test_mod;\n",
+            "#[cfg(test)]\nmod external_test_mod;\npub mod sub;\n",
         )
         .expect("write lib.rs");
         std::fs::write(
@@ -1323,21 +1410,46 @@ mod unit_tests {
         )
         .expect("write external_test_mod.rs");
         std::fs::write(
+            dir.join("sub/host.rs"),
+            concat!(
+                "#[cfg(test)]\nmod sibling_shim;\n",
+                "#[cfg(test)]\n#[path = \"non_test_suffix_after.rs\"]\nmod after_mod;\n",
+                "#[path = \"../top_non_test_before.rs\"]\n#[cfg(test)]\nmod before_mod;\n",
+            ),
+        )
+        .expect("write sub/host.rs");
+        std::fs::write(
+            dir.join("sub/host/sibling_shim.rs"),
+            "pub fn shim(type_id: u32) -> bool { type_id == 587 }\n",
+        )
+        .expect("write sub/host/sibling_shim.rs");
+        std::fs::write(
+            dir.join("sub/non_test_suffix_after.rs"),
+            "pub fn test_after(group_id: u32) -> bool { group_id == 53 }\n",
+        )
+        .expect("write sub/non_test_suffix_after.rs");
+        std::fs::write(
+            dir.join("top_non_test_before.rs"),
+            "pub fn test_before(loc_id: i64) -> bool { loc_id >= 1_000_000_000_000 }\n",
+        )
+        .expect("write top_non_test_before.rs");
+        // Files named `classification.rs` under `eve-server/src` must NOT be exempted.
+        std::fs::write(
             dir.join("classification.rs"),
-            "pub fn ok(group_id: u32) -> bool { group_id == 53 }\n",
+            "pub fn leaked1(group_id: u32) -> bool { group_id == 53 }\n",
         )
         .expect("write classification.rs");
         std::fs::write(
             dir.join("sub/classification.rs"),
-            "pub fn ok2(type_id: u32) -> bool { type_id == 587 }\n",
+            "pub fn leaked2(type_id: u32) -> bool { type_id == 587 }\n",
         )
         .expect("write sub/classification.rs");
 
         let report = scan_server_src_dir(&dir).expect("scan dir");
-        assert_eq!(report.files_scanned, 1);
-        for &key in &CLASSIFICATION_RATCHET_RULE_KEYS {
-            assert_eq!(report.total_for_rule(key), 0);
-        }
+        assert_eq!(report.files_scanned, 4);
+        assert_eq!(report.total_for_rule(RULE_GROUP_OR_CATEGORY_LITERAL_CMP), 1);
+        assert_eq!(report.total_for_rule(RULE_TYPE_ID_LITERAL_CMP), 1);
+        assert_eq!(report.total_for_rule(RULE_STRUCTURE_ID_THRESHOLD), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

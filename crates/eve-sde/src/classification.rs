@@ -49,6 +49,8 @@ pub mod cat_ids {
     pub const ORBITALS: CategoryId = 46;
     pub const PLACEABLES: CategoryId = 49;
     pub const EFFECTS: CategoryId = 53;
+    pub const LIGHTS: CategoryId = 54;
+    pub const CELLS: CategoryId = 59;
     pub const SPECIAL_EDITION_ASSETS: CategoryId = 63;
     pub const STRUCTURE: CategoryId = 65;
     pub const STRUCTURE_MODULE: CategoryId = 66;
@@ -58,6 +60,60 @@ pub mod cat_ids {
     pub const MINING: CategoryId = 2107;
     pub const PERSONALIZATION: CategoryId = 2118;
     pub const COLONY_RESOURCES: CategoryId = 2143;
+    pub const QA_AND_DEV_GROUPS: CategoryId = 2152;
+    pub const INFANTRY: CategoryId = 350_001;
+
+    /// Exhaustive slice of all 48 V24.01 `sde_categories` category IDs (`#1544`).
+    pub const ALL: &[CategoryId] = &[
+        SYSTEM,
+        OWNER,
+        CELESTIAL,
+        STATION,
+        MATERIAL,
+        ACCESSORIES,
+        SHIP,
+        MODULE,
+        CHARGE,
+        BLUEPRINT,
+        TRADING,
+        ENTITY,
+        BONUS,
+        SKILL,
+        COMMODITY,
+        DRONE,
+        IMPLANT,
+        DEPLOYABLE,
+        STARBASE,
+        REACTION,
+        ASTEROID,
+        WORLD_SPACE,
+        ABSTRACT,
+        APPAREL,
+        SUBSYSTEM,
+        ANCIENT_RELICS,
+        DECRYPTORS,
+        INFRASTRUCTURE_UPGRADES,
+        SOVEREIGNTY_STRUCTURES,
+        PLANETARY_INDUSTRY,
+        PLANETARY_RESOURCES,
+        PLANETARY_COMMODITIES,
+        ORBITALS,
+        PLACEABLES,
+        EFFECTS,
+        LIGHTS,
+        CELLS,
+        SPECIAL_EDITION_ASSETS,
+        STRUCTURE,
+        STRUCTURE_MODULE,
+        FIGHTER,
+        SKINS,
+        EXPERT_SYSTEMS,
+        MINING,
+        PERSONALIZATION,
+        COLONY_RESOURCES,
+        QA_AND_DEV_GROUPS,
+        INFANTRY,
+    ];
 }
 
 const POCHVEN_REGION_ID: u32 = 10_000_070;
@@ -118,7 +174,9 @@ pub fn classify_owner(sde: &SdeRegistry, owner_id: i64) -> OwnerKind {
         return OwnerKind::Character;
     }
 
-    if (90_000_000..98_000_000).contains(&owner_id) || owner_id >= 2_100_000_000 {
+    if (90_000_000..98_000_000).contains(&owner_id)
+        || (2_100_000_000..=i64::from(i32::MAX)).contains(&owner_id)
+    {
         return OwnerKind::Character;
     }
 
@@ -440,15 +498,19 @@ pub enum NpcKind {
     CombatPirate,
     IndustrialOrHauler,
     SentryOrFactionNavy,
+    AuthoritySentry,
     ConcordOrPolice,
     NonCombatEntity,
 }
 
 impl NpcKind {
-    /// Returns `true` when entities of this kind are normal attackable targets (not law enforcement
-    /// or non-combat props).
+    /// Returns `true` when entities of this kind are normal attackable targets (not law
+    /// enforcement, authority/allied sentries, or non-combat props).
     pub const fn is_attackable(self) -> bool {
-        !matches!(self, Self::ConcordOrPolice | Self::NonCombatEntity)
+        !matches!(
+            self,
+            Self::AuthoritySentry | Self::ConcordOrPolice | Self::NonCombatEntity
+        )
     }
 }
 
@@ -710,6 +772,12 @@ pub fn is_container_type(sde: &SdeRegistry, type_id: TypeId) -> bool {
         .is_some_and(|ty| sde.group_sets().is_container_group(ty.group_id))
 }
 
+/// Classifies a Category `11` (`Entity`) group into [`NpcKind`], returning `None` for non-`Entity`
+/// or unknown `group_id`s.
+pub fn classify_npc_group(sde: &SdeRegistry, group_id: GroupId) -> Option<NpcKind> {
+    sde.group_sets().npc_kind_for_group(group_id)
+}
+
 /// Classifies a Category `11` (`Entity`) type into [`NpcKind`], returning `None` for non-`Entity`
 /// types or unknown `type_id`s.
 pub fn classify_npc_type(sde: &SdeRegistry, type_id: TypeId) -> Option<NpcKind> {
@@ -726,8 +794,7 @@ pub fn classify_npc_type(sde: &SdeRegistry, type_id: TypeId) -> Option<NpcKind> 
         .map(|g| g.name.as_str())
         .unwrap_or(ty.name.as_str())
         .to_ascii_lowercase();
-    let (kind, _) = classify_npc_group_name(&name_lower);
-    Some(kind)
+    Some(classify_npc_group_name(&name_lower))
 }
 
 fn is_module_category(category_id: CategoryId) -> bool {
@@ -809,7 +876,7 @@ struct EntityGroupStats {
     type_count: usize,
     has_any_attributes: bool,
     has_positive_hp: bool,
-    fallback_name: Option<String>,
+    fallback_type_and_name: Option<(TypeId, String)>,
 }
 
 fn derive_npc_classification(sde: &SdeRegistry) -> (HashSet<GroupId>, HashMap<GroupId, NpcKind>) {
@@ -839,8 +906,12 @@ fn derive_npc_classification(sde: &SdeRegistry) -> (HashSet<GroupId>, HashMap<Gr
                 entry.has_positive_hp = true;
             }
         }
-        if entry.fallback_name.is_none() {
-            entry.fallback_name = Some(ty.name.clone());
+        let take_fallback = match &entry.fallback_type_and_name {
+            None => true,
+            Some((prev_tid, _)) => ty.type_id < *prev_tid,
+        };
+        if take_fallback {
+            entry.fallback_type_and_name = Some((ty.type_id, ty.name.clone()));
         }
     }
 
@@ -856,7 +927,7 @@ fn derive_npc_classification(sde: &SdeRegistry) -> (HashSet<GroupId>, HashMap<Gr
         .collect();
     for (&gid, stats) in &stats_by_group {
         if !sde.groups.contains_key(&gid) {
-            if let Some(name) = &stats.fallback_name {
+            if let Some((_, name)) = &stats.fallback_type_and_name {
                 all_entity_groups.push((gid, name.clone()));
             }
         }
@@ -864,21 +935,24 @@ fn derive_npc_classification(sde: &SdeRegistry) -> (HashSet<GroupId>, HashMap<Gr
 
     for (gid, name) in all_entity_groups {
         let lower = name.to_ascii_lowercase();
-        let (mut kind, mut is_attackable) = classify_npc_group_name(&lower);
+        let mut kind = classify_npc_group_name(&lower);
         let stats = stats_by_group.get(&gid);
         let has_types = stats.is_some_and(|s| s.type_count > 0);
         let zero_hp_with_attrs =
             stats.is_some_and(|s| s.has_any_attributes && !s.has_positive_hp);
 
         if zero_hp_with_attrs || (require_populated_group && !has_types) {
-            is_attackable = false;
-            if kind != NpcKind::ConcordOrPolice && kind != NpcKind::SentryOrFactionNavy {
-                kind = NpcKind::NonCombatEntity;
-            }
+            kind = match kind {
+                NpcKind::ConcordOrPolice => NpcKind::ConcordOrPolice,
+                NpcKind::SentryOrFactionNavy | NpcKind::AuthoritySentry => NpcKind::AuthoritySentry,
+                NpcKind::CombatPirate
+                | NpcKind::IndustrialOrHauler
+                | NpcKind::NonCombatEntity => NpcKind::NonCombatEntity,
+            };
         }
 
         kinds.insert(gid, kind);
-        if is_attackable && kind.is_attackable() {
+        if kind.is_attackable() {
             attackable.insert(gid);
         }
     }
@@ -886,7 +960,7 @@ fn derive_npc_classification(sde: &SdeRegistry) -> (HashSet<GroupId>, HashMap<Gr
     (attackable, kinds)
 }
 
-fn classify_npc_group_name(lower: &str) -> (NpcKind, bool) {
+fn classify_npc_group_name(lower: &str) -> NpcKind {
     if lower.contains("noncombatant")
         || lower.contains("container")
         || lower.contains("precursor cache")
@@ -903,18 +977,18 @@ fn classify_npc_group_name(lower: &str) -> (NpcKind, bool) {
         || lower.contains("effect beacon")
         || lower.contains("ambient")
     {
-        return (NpcKind::NonCombatEntity, false);
+        return NpcKind::NonCombatEntity;
     }
 
     if (lower.contains("concord") && !lower.contains("mission"))
         || lower.contains("police")
         || lower.contains("customs official")
     {
-        return (NpcKind::ConcordOrPolice, false);
+        return NpcKind::ConcordOrPolice;
     }
 
     if lower == "sentry gun" || lower == "protective sentry gun" || lower.contains("allied") {
-        return (NpcKind::SentryOrFactionNavy, false);
+        return NpcKind::AuthoritySentry;
     }
 
     if lower.contains("sentry")
@@ -924,7 +998,7 @@ fn classify_npc_group_name(lower: &str) -> (NpcKind, bool) {
         || lower.contains("federation")
         || lower.contains("republic")
     {
-        return (NpcKind::SentryOrFactionNavy, true);
+        return NpcKind::SentryOrFactionNavy;
     }
 
     if lower.contains("hauler")
@@ -934,8 +1008,8 @@ fn classify_npc_group_name(lower: &str) -> (NpcKind, bool) {
         || lower.contains("convoy")
         || lower.contains("transports")
     {
-        return (NpcKind::IndustrialOrHauler, true);
+        return NpcKind::IndustrialOrHauler;
     }
 
-    (NpcKind::CombatPirate, true)
+    NpcKind::CombatPirate
 }

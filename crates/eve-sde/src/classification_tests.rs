@@ -1,6 +1,6 @@
 use crate::classification::{
-    cat_ids, classify_location, classify_npc_type, classify_owner, classify_slot_flag,
-    classify_system, is_abyssal_system, is_alliance, is_attackable_npc_group,
+    cat_ids, classify_location, classify_npc_group, classify_npc_type, classify_owner,
+    classify_slot_flag, classify_system, is_abyssal_system, is_alliance, is_attackable_npc_group,
     is_attackable_npc_type, is_character, is_cloak_group, is_cloak_type, is_container_group,
     is_faction, is_fitted_slot_flag_id, is_high_sec_system, is_kspace_system, is_low_sec_system,
     is_mining_module_group, is_mining_module_type, is_npc_corporation, is_null_sec_system,
@@ -13,7 +13,7 @@ use crate::{
     InvType, NpcCorporationInfo, RegionInfo, SdeRegistry, SolarSystem, StationInfo, TypeId,
 };
 use glam::DVec3;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 fn make_group(group_id: GroupId, category_id: CategoryId, name: &str, published: bool) -> GroupInfo {
     GroupInfo {
@@ -198,9 +198,25 @@ fn synthetic_owner_and_location_classification_covers_all_ranges_and_sde_tables(
     assert_eq!(classify_owner(&sde, 99_000_001), OwnerKind::Alliance);
     assert!(is_alliance(&sde, 99_000_001));
 
-    // Non-owner spatial IDs must not falsely classify as characters/corps.
+    // Non-owner spatial, Upwell structure, and 64-bit dynamic IDs must classify as Unknown.
+    assert_eq!(
+        classify_owner(&sde, i64::from(i32::MAX)),
+        OwnerKind::Character
+    );
+    assert!(is_character(&sde, i64::from(i32::MAX)));
     assert_eq!(classify_owner(&sde, 30_000_142), OwnerKind::Unknown);
     assert_eq!(classify_owner(&sde, 60_003_760), OwnerKind::Unknown);
+    assert_eq!(
+        classify_owner(&sde, i64::from(i32::MAX) + 1),
+        OwnerKind::Unknown
+    );
+    assert!(!is_character(&sde, i64::from(i32::MAX) + 1));
+    assert_eq!(classify_owner(&sde, 1_000_000_000_000), OwnerKind::Unknown);
+    assert!(!is_character(&sde, 1_000_000_000_000));
+    assert_eq!(classify_owner(&sde, 1_000_000_000_001), OwnerKind::Unknown);
+    assert!(!is_character(&sde, 1_000_000_000_001));
+    assert_eq!(classify_owner(&sde, i64::MAX), OwnerKind::Unknown);
+    assert!(!is_character(&sde, i64::MAX));
 
     assert_eq!(classify_location(&sde, 0), LocationKind::Invalid);
     assert_eq!(classify_location(&sde, -42), LocationKind::Invalid);
@@ -398,6 +414,16 @@ fn real_v24_sde_classifications_and_group_sets_cover_all_rows_cleanly() {
     let sde = SdeRegistry::open(&SdeRegistry::default_db_path())
         .expect("data/evomu_sde.sqlite must open cleanly");
 
+    // 0. Exhaustive cat_ids bijection against all 48 sde_categories rows.
+    assert_eq!(cat_ids::ALL.len(), 48);
+    let declared_cats: HashSet<CategoryId> = cat_ids::ALL.iter().copied().collect();
+    assert_eq!(declared_cats.len(), cat_ids::ALL.len());
+    let loaded_cats: HashSet<CategoryId> = sde.categories.keys().copied().collect();
+    assert_eq!(
+        declared_cats, loaded_cats,
+        "cat_ids::ALL must form an exact bijection with sde.categories"
+    );
+
     // 1. Owners: every faction, NPC corp, and agent classifies accurately.
     for &fid in sde.factions.keys() {
         assert_eq!(
@@ -558,8 +584,13 @@ fn real_v24_sde_classifications_and_group_sets_cover_all_rows_cleanly() {
         Some(NpcKind::SentryOrFactionNavy)
     );
 
-    // CONCORD / Police / Customs / Sentry Gun / Non-Combat Props must NOT be attackable.
+    // CONCORD / Police / Customs / Authority Sentry / Non-Combat Props must NOT be attackable.
     assert!(!is_attackable_npc_group(&sde, 99)); // Sentry Gun
+    assert_eq!(classify_npc_group(&sde, 99), Some(NpcKind::AuthoritySentry));
+    assert!(!is_attackable_npc_group(&sde, 180)); // Protective Sentry Gun
+    assert_eq!(classify_npc_group(&sde, 180), Some(NpcKind::AuthoritySentry));
+    assert!(!is_attackable_npc_group(&sde, 4572)); // Homefront Operations Allied Dreadnought
+    assert_eq!(classify_npc_group(&sde, 4572), Some(NpcKind::AuthoritySentry));
     assert!(!is_attackable_npc_group(&sde, 182)); // Police Drone
     assert_eq!(classify_npc_type(&sde, 9959), Some(NpcKind::ConcordOrPolice));
     assert!(!is_attackable_npc_group(&sde, 301)); // Concord Drone
@@ -576,4 +607,27 @@ fn real_v24_sde_classifications_and_group_sets_cover_all_rows_cleanly() {
     );
     assert!(!is_attackable_npc_group(&sde, 4771)); // Homefront Operations Noncombatant
     assert_eq!(classify_npc_type(&sde, 587), None); // Non-Entity (Rifter)
+
+    // Exhaustive invariant: NpcKind::is_attackable agrees with is_attackable_npc_group / _type
+    // across EVERY Entity group and EVERY Entity type in the SDE.
+    for (&gid, group) in sde.groups.iter() {
+        if group.category_id == cat_ids::ENTITY {
+            assert_eq!(
+                classify_npc_group(&sde, gid).is_some_and(NpcKind::is_attackable),
+                is_attackable_npc_group(&sde, gid),
+                "NpcKind::is_attackable diverged from is_attackable_npc_group for Entity group {gid} ({})",
+                group.name
+            );
+        }
+    }
+    for (&tid, ty) in sde.types.iter() {
+        if ty.category_id == cat_ids::ENTITY {
+            assert_eq!(
+                classify_npc_type(&sde, tid).is_some_and(NpcKind::is_attackable),
+                is_attackable_npc_type(&sde, tid),
+                "NpcKind::is_attackable diverged from is_attackable_npc_type for Entity type {tid} ({})",
+                ty.name
+            );
+        }
+    }
 }
