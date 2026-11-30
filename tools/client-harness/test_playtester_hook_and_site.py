@@ -10175,12 +10175,24 @@ class TestHookTrack3dStructureAndDeployTelemetry(unittest.TestCase):
                     "structureID": 1001003,
                     "typeID": 35834,
                     "groupID": 1657,
+                    "rigSize": 4,
                     "solarSystemID": 30000144,
                     "state": "ShieldVulnerable",
                     "quantumCoreInstalled": True,
-                }
+                    "services": {5: 1},
+                },
+                1001004: {
+                    "structureID": 1001004,
+                    "typeID": 47512,
+                    "groupID": 1657,
+                    "rigSize": 3,
+                    "solarSystemID": 30000144,
+                    "state": "ShieldVulnerable",
+                    "quantumCoreInstalled": True,
+                    "services": {},
+                },
             },
-            dockableStructures={30000144: [1001003]},
+            dockableStructures={30000144: [1001003, 1001004]},
         )
         # 2 days ago in Windows FILETIME ticks (100ns since 1601-01-01)
         import time as _t
@@ -10248,10 +10260,32 @@ class TestHookTrack3dStructureAndDeployTelemetry(unittest.TestCase):
 
         st = snap["structures_state"]
         self.assertTrue(st["dockable_structures_loaded"])
-        self.assertEqual(st["dockable_structure_ids"], [1001003])
+        self.assertEqual(st["dockable_structure_ids"], [1001003, 1001004])
         self.assertEqual(st["xlarge_citadel_ids_in_system"], [1001003])
+        self.assertEqual(st["structures_by_id"]["1001003"]["online_services"], ["market"])
+        self.assertEqual(st["structures_by_id"]["1001004"]["online_services"], [])
         self.assertEqual(st["structures_by_id"]["1001002"]["state"], "NoCore")
         self.assertFalse(st["structures_by_id"]["1001002"]["quantum_core_installed"])
+
+        # End-to-end hook -> oracle integration on real V24 {5: 1} & {} services dicts
+        import playtester as _playtester
+        docked_snap = dict(snap)
+        docked_snap["session"] = {"charid": 90000001, "structureid": 1001003, "solarsystemid": 30000144}
+        docked_snap["structures_state"] = dict(st, current_structure_id=1001003)
+        self.assertFalse(
+            _playtester.PlaytesterBugOracle.is_expected_user_error(
+                {"service": "dogmaIM", "method": "MultiAdd", "error": "UserError('StructureServiceUnavailable', {})"},
+                "",
+                ui_state=docked_snap,
+            )
+        )
+        self.assertTrue(
+            _playtester.PlaytesterBugOracle.is_expected_user_error(
+                {"service": "structureSettings", "method": "CharacterCheckService", "args": "(1001003, 4)", "error": "UserError('StructureServiceAccessDenied', {})"},
+                "",
+                ui_state=docked_snap,
+            )
+        )
 
         corp = snap["corp_state"]
         self.assertEqual(corp["corp_id"], 98000555)

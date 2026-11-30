@@ -3051,7 +3051,7 @@ class TestSpeedupOptimizations(unittest.TestCase):
                 "CharacterCheckService",
                 "UserError('CustomInfo', {'info': 'StructureServiceAccessDenied: Character is denied structure service access'})",
                 "Access structure service",
-                "(90000001, 1001897542900, 'fitting')",
+                "(1001897542900, 2)",
                 {
                     "session": {"charid": 90000001, "structureid": 1001897542900},
                     "structures_state": {
@@ -3071,7 +3071,7 @@ class TestSpeedupOptimizations(unittest.TestCase):
                 "CharacterCheckService",
                 "UserError('StructureServiceAccessDenied', {})",
                 "Access structure service",
-                "(90000001, 1001897542900, 'fitting')",
+                "(1001897542900, 2)",
                 {
                     "session": {"charid": 90000001, "structureid": 1001897542900},
                     "structures_state": {

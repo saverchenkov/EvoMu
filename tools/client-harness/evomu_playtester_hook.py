@@ -5692,6 +5692,7 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
 
 
 _V24_STRUCTURE_STATES = {
+    0: "Destroyed",
     1: "Unanchored",
     2: "Anchoring",
     100: "OnlineDeprecated",
@@ -5707,7 +5708,65 @@ _V24_STRUCTURE_STATES = {
     118: "FobInvulnerable",
 }
 _V24_STRUCTURE_STATE_CODES = dict((v.lower(), k) for (k, v) in _V24_STRUCTURE_STATES.items())
-_XLARGE_CITADEL_TYPES = frozenset((35834, 40340, 47512, 47513, 47514, 47515, 47516))
+_V24_STRUCTURE_SERVICE_NAMES = {
+    1: "docking",
+    2: "fitting",
+    3: "offices",
+    4: "reprocessing",
+    5: "market",
+    6: "medical",
+    8: "repair",
+    10: "cloning",
+    14: "moonmining",
+    15: "jump_bridge",
+    16: "cyno_beacon",
+    18: "automoonmining",
+    20: "industry",
+    21: "industry",
+    22: "industry",
+    23: "industry",
+    24: "industry",
+    30: "industry",
+    31: "industry",
+    32: "industry",
+    33: "industry",
+    34: "industry",
+    40: "industry",
+    41: "industry",
+    42: "industry",
+    43: "industry",
+}
+_V24_SERVICE_MODULE_TYPE_NAMES = {
+    35892: "market",
+    35894: "cloning",
+    35899: "reprocessing",
+    35878: "industry",
+    35891: "industry",
+    35886: "industry",
+    45537: "industry",
+    45538: "industry",
+    45539: "industry",
+    45009: "moonmining",
+    35913: "jump_bridge",
+}
+_XLARGE_CITADEL_TYPES = frozenset((35834, 40340))
+
+
+def _normalize_v24_service_token(tok):
+    if isinstance(tok, _PY_INT_TYPES) and not isinstance(tok, bool):
+        mapped = _V24_STRUCTURE_SERVICE_NAMES.get(int(tok))
+        return mapped if mapped is not None else str(int(tok))
+    raw_s = _safe_str(tok, 48).strip().lower()
+    if not raw_s:
+        return ""
+    if raw_s.isdigit():
+        mapped = _V24_STRUCTURE_SERVICE_NAMES.get(int(raw_s))
+        return mapped if mapped is not None else raw_s
+    if raw_s in ("jump_clone", "jumpclone", "cloningbay"):
+        return "cloning"
+    if raw_s.startswith("manufacturing") or raw_s.startswith("research") or raw_s in ("invention", "copying", "reactions", "laboratory"):
+        return "industry"
+    return raw_s
 _FLEX_STRUCTURE_TYPES = frozenset((35840, 35841, 37534, 81826))
 _FLEX_STRUCTURE_GROUPS = frozenset((1408, 2016, 2017, 4744))
 _REFINERY_STRUCTURE_TYPES = frozenset((35835, 35836, 81826))
@@ -5814,6 +5873,8 @@ def _accumulate_deploy_distances(dist_map, origin_xyz, b_xyz_r, b_type, b_grp, b
             _record_deploy_min_dist(dist_map, "celestial_surface_m", surf_d)
     if b_cat == 22:
         _record_deploy_min_dist(dist_map, "deployable_center_m", center_d)
+        if b_grp != 1246:
+            _record_deploy_min_dist(dist_map, "non_depot_deployable_center_m", center_d)
     if b_grp > 0 and (b_cat == 22 or b_grp in _DEPLOYABLE_DIST_GROUPS):
         gmap = dist_map.get("group_min_center_m")
         if gmap is None:
@@ -5879,17 +5940,35 @@ def _normalize_structure_record(raw_rec, fallback_sid=None):
     if isinstance(qc_raw, bool):
         out["quantum_core_installed"] = qc_raw
     svcs_raw = _extract_structure_field(raw_rec, "services", "onlineServices", "online_services")
+    online_svc_set = None
     if isinstance(svcs_raw, dict):
-        svc_keys = []
+        online_svc_set = set()
         for sk, sv in svcs_raw.items():
             if sv:
-                svc_keys.append(_safe_str(sk, 32) if not isinstance(sk, _PY_INT_TYPES) else str(int(sk)))
-        out["online_services"] = sorted(svc_keys)
+                norm_s = _normalize_v24_service_token(sk)
+                if norm_s:
+                    online_svc_set.add(norm_s)
     elif isinstance(svcs_raw, (list, tuple, set, frozenset)):
-        out["online_services"] = sorted(_safe_str(s, 32) for s in svcs_raw)
+        online_svc_set = set()
+        for s in svcs_raw:
+            norm_s = _normalize_v24_service_token(s)
+            if norm_s:
+                online_svc_set.add(norm_s)
     ost_raw = _extract_structure_field(raw_rec, "onlineServiceTypeIDs", "online_service_type_ids")
     if isinstance(ost_raw, (list, tuple, set, frozenset)):
-        out["online_service_type_ids"] = sorted(int(x) for x in ost_raw if _coerce_optional_int(x) is not None)
+        ost_ids = sorted(int(x) for x in ost_raw if _coerce_optional_int(x) is not None)
+        out["online_service_type_ids"] = ost_ids
+        if online_svc_set is None:
+            online_svc_set = set()
+        for mtid_s in ost_ids:
+            mname = _V24_SERVICE_MODULE_TYPE_NAMES.get(mtid_s)
+            if mname:
+                online_svc_set.add(mname)
+    if online_svc_set is not None:
+        out["online_services"] = sorted(online_svc_set)
+    rig_raw = _coerce_optional_int(_extract_structure_field(raw_rec, "rigSize", "rig_size"))
+    if rig_raw is not None and rig_raw > 0:
+        out["rig_size"] = rig_raw
     in_sp_raw = _extract_structure_field(raw_rec, "inSpace", "in_space")
     if isinstance(in_sp_raw, bool):
         out["in_space"] = in_sp_raw
@@ -5902,12 +5981,12 @@ def _normalize_structure_record(raw_rec, fallback_sid=None):
     den_raw = _extract_structure_field(raw_rec, "deniedServices", "denied_services")
     if isinstance(den_raw, dict):
         out["denied_services"] = sorted(
-            (_safe_str(sk, 32).lower() if not isinstance(sk, _PY_INT_TYPES) else str(int(sk)))
-            for sk, sv in den_raw.items()
-            if sv
+            ns for ns in (_normalize_v24_service_token(sk) for sk, sv in den_raw.items() if sv) if ns
         )
     elif isinstance(den_raw, (list, tuple, set, frozenset)):
-        out["denied_services"] = sorted(_safe_str(s, 32).lower() for s in den_raw)
+        out["denied_services"] = sorted(
+            ns for ns in (_normalize_v24_service_token(s) for s in den_raw) if ns
+        )
     return out
 
 
@@ -5989,11 +6068,16 @@ def _collect_cached_structures_and_corp_state(sm, sess_dict, bp_structs):
     xlarge_ids = []
     for srec in structures_by_id.values():
         stid = _coerce_optional_int(srec.get("type_id"))
+        sgrp = _coerce_optional_int(srec.get("group_id"))
+        srig = _coerce_optional_int(srec.get("rig_size"))
         st_sys = _coerce_optional_int(srec.get("solar_system_id"))
         st_state = str(srec.get("state") or "").strip().lower()
+        st_sid = _coerce_optional_int(srec.get("state_id"))
+        is_xl = (stid in _XLARGE_CITADEL_TYPES) or (sgrp == 1657 and srig == 4)
         if (
-            stid in _XLARGE_CITADEL_TYPES
+            is_xl
             and st_state != "destroyed"
+            and st_sid != 0
             and (cur_sys_i is None or st_sys is None or st_sys == cur_sys_i)
         ):
             xlarge_ids.append(int(srec["structure_id"]))
