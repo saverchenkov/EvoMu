@@ -70,27 +70,71 @@ impl ServerContext {
         )
     }
 
-    fn resolve_best_active_cooldown(&self, ship_id: i64, module_id: i64, type_id: u32, now_unix_f64: f64) -> Option<(Option<u32>, ModuleCooldownEntry, f64, f64, bool)> {
-        let key = (ship_id, module_id, type_id);
-        let mut best: Option<(Option<u32>, ModuleCooldownEntry, f64, f64, bool)> = None;
-        let mut consider = |sys_opt: Option<u32>, entry: ModuleCooldownEntry, cur_sys_sim_s: f64, tidi_factor: f64, has_tidi_history: bool| {
-            let rem = Self::remaining_cooldown_secs_with_tidi(&entry, now_unix_f64, sys_opt, cur_sys_sim_s, tidi_factor, has_tidi_history);
-            if rem > 1e-6 && best.as_ref().is_none_or(|(_, _, best_rem, _, _)| rem > *best_rem) {
-                best = Some((sys_opt, entry, rem, tidi_factor, has_tidi_history));
+    #[inline]
+    fn clamp_eval_now_against_ctx(&self, now_unix_f64: f64) -> f64 {
+        if !now_unix_f64.is_finite() {
+            return now_unix_f64;
+        }
+        now_unix_f64.max(self.now_unix_secs() as f64)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_best_cooldown_candidate(
+        &self,
+        eval_now: &mut f64,
+        best: &mut Option<(Option<u32>, ModuleCooldownEntry, f64, f64, bool, f64)>,
+        sys_opt: Option<u32>,
+        entry: ModuleCooldownEntry,
+        cur_sys_sim_s: f64,
+        tidi_factor: f64,
+        has_tidi_history: bool,
+    ) {
+        let cur_now = self.clamp_eval_now_against_ctx(*eval_now);
+        if cur_now.is_finite() && cur_now > *eval_now {
+            *eval_now = cur_now;
+            if let Some((b_sys, b_entry, b_rem, b_tf, b_hist, b_sim)) = best.as_mut() {
+                *b_rem = Self::remaining_cooldown_secs_with_tidi(
+                    b_entry, *eval_now, *b_sys, *b_sim, *b_tf, *b_hist,
+                );
+                if *b_rem <= 1e-6 {
+                    *best = None;
+                }
             }
-        };
+        }
+        let rem = Self::remaining_cooldown_secs_with_tidi(
+            &entry, *eval_now, sys_opt, cur_sys_sim_s, tidi_factor, has_tidi_history,
+        );
+        if rem > 1e-6 && best.as_ref().is_none_or(|(_, _, best_rem, _, _, _)| rem > *best_rem) {
+            *best = Some((sys_opt, entry, rem, tidi_factor, has_tidi_history, cur_sys_sim_s));
+        }
+    }
+
+    pub(in crate::router) fn resolve_best_active_cooldown(
+        &self,
+        ship_id: i64,
+        module_id: i64,
+        type_id: u32,
+        now_unix_f64: f64,
+    ) -> Option<(Option<u32>, ModuleCooldownEntry, f64, f64, bool, f64)> {
+        let key = (ship_id, module_id, type_id);
+        let mut eval_now = self.clamp_eval_now_against_ctx(now_unix_f64);
+        let mut best: Option<(Option<u32>, ModuleCooldownEntry, f64, f64, bool, f64)> = None;
 
         for (sid, handle) in self.systems.active_system_handles() {
             if let Some(entry) = handle.module_reactivation_cooldown(&key) {
                 let (tf, hist) = self.resolve_sys_tidi_mode(Some(sid));
-                consider(Some(sid), entry, handle.sim_elapsed_secs(), tf, hist);
+                self.update_best_cooldown_candidate(
+                    &mut eval_now, &mut best, Some(sid), entry, handle.sim_elapsed_secs(), tf, hist,
+                );
             }
         }
         for (dead_sid, dead_handle) in self.systems.dead_live_system_handles() {
             if !self.systems.try_reclaim_dead_live_slot_to_cold(dead_sid) {
                 if let Some(entry) = dead_handle.module_reactivation_cooldown(&key) {
                     let (tf, hist) = self.resolve_sys_tidi_mode(Some(dead_sid));
-                    consider(Some(dead_sid), entry, dead_handle.sim_elapsed_secs(), tf, hist);
+                    self.update_best_cooldown_candidate(
+                        &mut eval_now, &mut best, Some(dead_sid), entry, dead_handle.sim_elapsed_secs(), tf, hist,
+                    );
                 }
             }
         }
@@ -112,17 +156,19 @@ impl ServerContext {
             };
             if let Some(entry) = effective {
                 let (tf, hist) = self.resolve_sys_tidi_mode(cand_sys);
-                consider(cand_sys, entry, 0.0, tf, hist);
+                self.update_best_cooldown_candidate(&mut eval_now, &mut best, cand_sys, entry, 0.0, tf, hist);
             }
         }
         for trans_sid in self.systems.transitioning_system_ids(None) {
             if seen_non_live.contains(&trans_sid) || self.systems.get_handle(trans_sid).is_some() { continue; }
             if let Some(entry) = self.systems.overlay_transition_cooldown_for_system(trans_sid, key, None) {
                 let (tf, hist) = self.resolve_sys_tidi_mode(Some(trans_sid));
-                consider(Some(trans_sid), entry, 0.0, tf, hist);
+                self.update_best_cooldown_candidate(&mut eval_now, &mut best, Some(trans_sid), entry, 0.0, tf, hist);
             }
         }
-        best
+        best.map(|(sys_opt, entry, rem, tidi_factor, has_tidi_history, _)| {
+            (sys_opt, entry, rem, tidi_factor, has_tidi_history, eval_now)
+        })
     }
 
     #[cfg(any(test, feature = "testkit"))]
@@ -134,7 +180,7 @@ impl ServerContext {
         sys_opt: Option<u32>,
     ) -> Option<ModuleCooldownEntry> {
         let now = self.now_unix_secs() as f64;
-        if let Some((_, entry, _, _, _)) =
+        if let Some((_, entry, _, _, _, _)) =
             self.resolve_best_active_cooldown(ship_id, module_id, type_id, now)
         {
             return Some(entry);
@@ -160,13 +206,13 @@ impl ServerContext {
     ) -> Option<f64> {
         let now = self.now_unix_secs() as f64;
         let (type_id, _sys_opt, _) = self.resolve_ship_cooldown_clock(ship_id, module_id);
-        let (_, entry, rem, tidi_factor, has_tidi_history) =
+        let (_, entry, rem, tidi_factor, has_tidi_history, eff_now) =
             self.resolve_best_active_cooldown(ship_id, module_id, type_id, now)?;
         let eff_tidi = tidi_factor.clamp(0.10, 1.0);
         if eff_tidi < 0.999_999 {
-            Some(now + rem / eff_tidi)
+            Some(eff_now + rem / eff_tidi)
         } else if has_tidi_history {
-            Some(now + rem)
+            Some(eff_now + rem)
         } else {
             Some(entry.recorded_unix_f64 + entry.delay_s)
         }
@@ -191,8 +237,9 @@ impl ServerContext {
 
     /// Enforces single-system cooldown ownership by purging `key` from every other live system
     /// actor and non-owning cold SQLite system checkpoint (`G1A-01`), returning the maximum active
-    /// remaining cooldown across those other systems before purge.
-    fn collect_and_purge_other_systems_cooldown(
+    /// remaining cooldown across those other systems before purge together with the clamped
+    /// evaluation timestamp (`#1676`).
+    pub(in crate::router) fn collect_and_purge_other_systems_cooldown(
         &self,
         keep_sys_id: u32,
         ship_id: i64,
@@ -200,9 +247,10 @@ impl ServerContext {
         type_id: u32,
         now_unix_f64: f64,
         measure_remaining: bool,
-    ) -> f64 {
+    ) -> (f64, f64) {
         let key = (ship_id, module_id, type_id);
-        let mut max_other_rem = 0.0_f64;
+        let mut eval_now = self.clamp_eval_now_against_ctx(now_unix_f64);
+        let mut best_other: Option<(Option<u32>, ModuleCooldownEntry, f64, f64, bool, f64)> = None;
         let mut retry_non_live = self.systems.transitioning_system_ids(Some(keep_sys_id));
         for (other_sid, handle) in self.systems.active_system_handles() {
             if other_sid == keep_sys_id { continue; }
@@ -210,8 +258,9 @@ impl ServerContext {
             if let Some(entry) = view.module_cooldowns.reactivation_cooldowns.get(&key) {
                 if measure_remaining {
                     let (tidi, has_tidi) = self.resolve_sys_tidi_mode(Some(other_sid));
-                    let rem = Self::remaining_cooldown_secs_with_tidi(entry, now_unix_f64, Some(other_sid), handle.sim_elapsed_secs(), tidi, has_tidi);
-                    max_other_rem = max_other_rem.max(rem);
+                    self.update_best_cooldown_candidate(
+                        &mut eval_now, &mut best_other, Some(other_sid), *entry, handle.sim_elapsed_secs(), tidi, has_tidi,
+                    );
                 }
                 if handle.remove_module_cooldown_sync(key).is_err() { retry_non_live.push(other_sid); }
             } else if view.module_cooldowns.boot_db_pending_merge && handle.remove_module_cooldown_sync(key).is_err() {
@@ -222,7 +271,9 @@ impl ServerContext {
             if dead_sid != keep_sys_id && !self.systems.try_reclaim_dead_live_slot_to_cold(dead_sid) && measure_remaining {
                 if let Some(entry) = dead_handle.module_reactivation_cooldown(&key) {
                     let (tidi, has_tidi) = self.resolve_sys_tidi_mode(Some(dead_sid));
-                    max_other_rem = max_other_rem.max(Self::remaining_cooldown_secs_with_tidi(&entry, now_unix_f64, Some(dead_sid), dead_handle.sim_elapsed_secs(), tidi, has_tidi));
+                    self.update_best_cooldown_candidate(
+                        &mut eval_now, &mut best_other, Some(dead_sid), entry, dead_handle.sim_elapsed_secs(), tidi, has_tidi,
+                    );
                 }
             }
         }
@@ -232,21 +283,21 @@ impl ServerContext {
                 if cold_sid == keep_sys_id || self.systems.get_handle(cold_sid).is_some() { continue; }
                 seen_non_live.insert(cold_sid);
                 let cand_sys = (cold_sid > 0).then_some(cold_sid);
-                let eff_entry = if cold_sid > 0 {
+                let effective = if cold_sid > 0 {
                     self.systems.overlay_transition_cooldown_for_system(cold_sid, key, Some(entry))
                 } else {
                     Some(entry)
                 };
-                if let Some(entry) = eff_entry {
+                if let Some(entry) = effective {
                     let (tidi, has_tidi) = self.resolve_sys_tidi_mode(cand_sys);
-                    max_other_rem = max_other_rem.max(Self::remaining_cooldown_secs_with_tidi(&entry, now_unix_f64, cand_sys, 0.0, tidi, has_tidi));
+                    self.update_best_cooldown_candidate(&mut eval_now, &mut best_other, cand_sys, entry, 0.0, tidi, has_tidi);
                 }
             }
             for trans_sid in self.systems.transitioning_system_ids(Some(keep_sys_id)) {
                 if seen_non_live.contains(&trans_sid) || self.systems.get_handle(trans_sid).is_some() { continue; }
                 if let Some(entry) = self.systems.overlay_transition_cooldown_for_system(trans_sid, key, None) {
                     let (tidi, has_tidi) = self.resolve_sys_tidi_mode(Some(trans_sid));
-                    max_other_rem = max_other_rem.max(Self::remaining_cooldown_secs_with_tidi(&entry, now_unix_f64, Some(trans_sid), 0.0, tidi, has_tidi));
+                    self.update_best_cooldown_candidate(&mut eval_now, &mut best_other, Some(trans_sid), entry, 0.0, tidi, has_tidi);
                 }
             }
         }
@@ -256,7 +307,8 @@ impl ServerContext {
             &retry_non_live,
             key,
         );
-        max_other_rem
+        let max_other_rem = best_other.map(|(_, _, rem, _, _, _)| rem).unwrap_or(0.0);
+        (max_other_rem, eval_now)
     }
 
     pub(crate) fn purge_module_cooldown_other_systems(
@@ -338,7 +390,7 @@ impl ServerContext {
             return;
         };
         let now = self.now_unix_secs() as f64;
-        let other_max = self.collect_and_purge_other_systems_cooldown(
+        let (other_max, eff_now) = self.collect_and_purge_other_systems_cooldown(
             sys_id, ship_id, module_id, type_id, now, true,
         );
         let effective_delay = delay_s.max(other_max);
@@ -349,7 +401,7 @@ impl ServerContext {
             ship_id,
             module_id,
             type_id,
-            now,
+            eff_now,
             effective_delay,
             tidi_factor,
             has_tidi_history,

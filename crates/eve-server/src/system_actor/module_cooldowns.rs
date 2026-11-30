@@ -182,6 +182,7 @@ impl CooldownPersistGate {
         solar_system_id: SolarSystemId,
         tidi_factor: f64,
         has_tidi_history: bool,
+        db_now_unix_opt: Option<f64>,
     ) -> Option<ModuleCooldownEntry> {
         let mut cur = base_entry;
         for tr in guard.in_flight_loading_transitions.iter().chain(&guard.pending_transitions) {
@@ -194,8 +195,9 @@ impl CooldownPersistGate {
                     ship_id, module_id, module_type_id, now_unix_f64, delay_s,
                     tidi_factor: rec_tidi, has_tidi_history: rec_hist,
                 } if (ship_id, module_id, module_type_id) == key => {
+                    let prune_now_unix_f64 = clamp_prune_now_value(db_now_unix_opt, now_unix_f64);
                     cur = Some(compute_recorded_cooldown_entry(
-                        solar_system_id, cur.as_ref(), now_unix_f64, delay_s, 0.0,
+                        solar_system_id, cur.as_ref(), now_unix_f64, prune_now_unix_f64, delay_s, 0.0,
                         tidi_factor, rec_tidi, has_tidi_history, rec_hist,
                     ).0);
                 }
@@ -207,9 +209,10 @@ impl CooldownPersistGate {
                     if let Some(entry) = cur {
                         let eff_tidi = if tidi_factor < 0.999_999 { tidi_factor } else { prune_tidi };
                         let eff_hist = has_tidi_history || prune_hist || eff_tidi < 0.999_999;
+                        let prune_now_unix_f64 = clamp_prune_now_value(db_now_unix_opt, now_unix_f64);
                         if remaining_cooldown_secs_with_tidi(
                             &entry,
-                            now_unix_f64,
+                            prune_now_unix_f64,
                             Some(solar_system_id),
                             0.0,
                             eff_tidi,
@@ -226,10 +229,11 @@ impl CooldownPersistGate {
         cur
     }
 
-    pub(in crate::system_actor) fn overlay_key(&self, key: (i64, i64, u32), base_entry: Option<ModuleCooldownEntry>, solar_system_id: SolarSystemId, tidi_factor: f64, has_tidi_history: bool) -> Option<ModuleCooldownEntry> {
+    pub(in crate::system_actor) fn overlay_key(&self, key: (i64, i64, u32), base_entry: Option<ModuleCooldownEntry>, solar_system_id: SolarSystemId, tidi_factor: f64, has_tidi_history: bool, db_opt: Option<&WorldRepository>) -> Option<ModuleCooldownEntry> {
         if !self.has_pending_transitions() { return base_entry; }
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Self::overlay_key_in_state(&guard, key, base_entry, solar_system_id, tidi_factor, has_tidi_history)
+        let db_now_unix_opt = db_opt.map(|db| db.clock().now_unix_secs() as f64);
+        Self::overlay_key_in_state(&guard, key, base_entry, solar_system_id, tidi_factor, has_tidi_history, db_now_unix_opt)
     }
 }
 
@@ -279,11 +283,101 @@ pub(in crate::system_actor) struct RecordModuleCooldownReq {
     pub now_unix_f64: f64, pub delay_s: f64, pub tidi_factor: f64, pub has_tidi_history: bool,
 }
 
-fn compute_recorded_cooldown_entry(solar_system_id: SolarSystemId, prev: Option<&ModuleCooldownEntry>, now_unix_f64: f64, delay_s: f64, cur_sim_s: f64, sys_tidi: f64, rec_tidi: f64, sys_hist: bool, rec_hist: bool) -> (ModuleCooldownEntry, f64, bool) {
+#[inline]
+fn clamp_prune_now_value(db_now_unix_opt: Option<f64>, now_unix_f64: f64) -> f64 {
+    if !now_unix_f64.is_finite() {
+        return now_unix_f64;
+    }
+    db_now_unix_opt
+        .filter(|db_now| db_now.is_finite())
+        .map(|db_now| db_now.max(now_unix_f64))
+        .unwrap_or(now_unix_f64)
+}
+
+#[inline]
+fn clamp_prune_now_against_db(db_opt: Option<&WorldRepository>, now_unix_f64: f64) -> f64 {
+    clamp_prune_now_value(
+        db_opt.map(|db| db.clock().now_unix_secs() as f64),
+        now_unix_f64,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_recorded_cooldown_entry(
+    solar_system_id: SolarSystemId,
+    prev: Option<&ModuleCooldownEntry>,
+    now_unix_f64: f64,
+    prune_now_unix_f64: f64,
+    delay_s: f64,
+    cur_sim_s: f64,
+    sys_tidi: f64,
+    rec_tidi: f64,
+    sys_hist: bool,
+    rec_hist: bool,
+) -> (ModuleCooldownEntry, f64, bool) {
     let eff_tidi = if sys_tidi < 0.999_999 { sys_tidi } else { rec_tidi };
     let eff_hist = sys_hist || rec_hist || eff_tidi < 0.999_999;
-    let prev_rem = prev.map(|e| remaining_cooldown_secs_with_tidi(e, now_unix_f64, Some(solar_system_id), cur_sim_s, eff_tidi, eff_hist)).unwrap_or(0.0);
-    (ModuleCooldownEntry { recorded_unix_f64: now_unix_f64, delay_s: prev_rem.max(delay_s), solar_system_id: Some(solar_system_id), recorded_sys_sim_s: cur_sim_s }, eff_tidi, eff_hist)
+    // Preserve entries that survived `#1036` pruning against `db.clock()` when a stale caller or
+    // queued transition sampled `now_unix_f64` just before a clock tick, evaluating incoming
+    // `delay_s` at `prune_now_unix_f64` so re-anchoring never extends or resurrects (#1676).
+    let (recorded_unix_f64, prev_rem, incoming_delay) = match prev {
+        Some(e)
+            if e.recorded_unix_f64 > now_unix_f64
+                && e.recorded_unix_f64 <= prune_now_unix_f64 + 1e-6 =>
+        {
+            let rem = remaining_cooldown_secs_with_tidi(
+                e,
+                prune_now_unix_f64,
+                Some(solar_system_id),
+                cur_sim_s,
+                eff_tidi,
+                eff_hist,
+            );
+            if rem > 1e-6 {
+                // Evaluate incoming decay by wall clock (weighted by `eff_tidi` when TiDi/history
+                // applies) rather than `cur_sim_s`, which would yield `sim_elapsed == 0.0`.
+                let incoming_rem = remaining_cooldown_secs_with_tidi(
+                    &ModuleCooldownEntry {
+                        recorded_unix_f64: now_unix_f64,
+                        delay_s,
+                        solar_system_id: None,
+                        recorded_sys_sim_s: 0.0,
+                    },
+                    prune_now_unix_f64,
+                    None,
+                    0.0,
+                    eff_tidi,
+                    eff_hist,
+                );
+                (prune_now_unix_f64, rem, incoming_rem)
+            } else {
+                (now_unix_f64, 0.0, delay_s)
+            }
+        }
+        Some(e) => (
+            now_unix_f64,
+            remaining_cooldown_secs_with_tidi(
+                e,
+                now_unix_f64,
+                Some(solar_system_id),
+                cur_sim_s,
+                eff_tidi,
+                eff_hist,
+            ),
+            delay_s,
+        ),
+        None => (now_unix_f64, 0.0, delay_s),
+    };
+    (
+        ModuleCooldownEntry {
+            recorded_unix_f64,
+            delay_s: prev_rem.max(incoming_delay),
+            solar_system_id: Some(solar_system_id),
+            recorded_sys_sim_s: cur_sim_s,
+        },
+        eff_tidi,
+        eff_hist,
+    )
 }
 
 /// Pure remaining-cooldown calculation accounting for per-system TiDi dilation (`#1036`, `#1541`).
@@ -643,7 +737,7 @@ pub(crate) fn find_cold_module_cooldown_entry_in_db(
         .next()
 }
 
-pub(in crate::system_actor) fn apply_pending_transitions_to_actor_state(
+pub(crate) fn apply_pending_transitions_to_actor_state(
     solar_system_id: SolarSystemId,
     st: &mut SystemActorState,
     tidi_factor: f64,
@@ -696,7 +790,8 @@ pub(in crate::system_actor) fn apply_pending_transitions_to_actor_state(
                 let eff_tidi = if tidi_factor < 0.999_999 { tidi_factor } else { prune_tidi };
                 let eff_hist = st.has_tidi_history || has_tidi_history || prune_hist || eff_tidi < 0.999_999;
                 let cur_sim_s = st.sim_elapsed_secs;
-                let _ = prune_expired_module_cooldowns_in_state(&mut st.module_cooldowns, solar_system_id, now_unix_f64, cur_sim_s, eff_tidi, eff_hist);
+                let prune_now_unix_f64 = clamp_prune_now_against_db(st.db_opt.as_deref(), now_unix_f64);
+                let _ = prune_expired_module_cooldowns_in_state(&mut st.module_cooldowns, solar_system_id, prune_now_unix_f64, cur_sim_s, eff_tidi, eff_hist);
             }
             PendingCooldownTransition::ClearAll => {
                 st.module_cooldowns.reactivation_cooldowns.clear();
@@ -718,6 +813,7 @@ pub(in crate::system_actor) fn apply_pending_transitions_to_cold_map(
     tidi_factor: f64,
     has_tidi_history: bool,
     transitions: &[PendingCooldownTransition],
+    db_now_unix_opt: Option<f64>,
 ) -> bool {
     let mut changed = false;
     for tr in transitions {
@@ -725,8 +821,9 @@ pub(in crate::system_actor) fn apply_pending_transitions_to_cold_map(
             PendingCooldownTransition::Record { ship_id, module_id, module_type_id, now_unix_f64, delay_s, tidi_factor: tr_tidi, has_tidi_history: tr_hist } => {
                 if !delay_s.is_finite() || delay_s <= 0.0 || solar_system_id == 0 { continue; }
                 let key = (ship_id, module_id, module_type_id);
-                let (entry, eff_tidi, eff_hist) = compute_recorded_cooldown_entry(solar_system_id, map.get(&key), now_unix_f64, delay_s, 0.0, tidi_factor, tr_tidi, has_tidi_history, tr_hist);
-                map.retain(|_, e| remaining_cooldown_secs_with_tidi(e, now_unix_f64, Some(solar_system_id), 0.0, eff_tidi, eff_hist) > 1e-6);
+                let prune_now_unix_f64 = clamp_prune_now_value(db_now_unix_opt, now_unix_f64);
+                let (entry, eff_tidi, eff_hist) = compute_recorded_cooldown_entry(solar_system_id, map.get(&key), now_unix_f64, prune_now_unix_f64, delay_s, 0.0, tidi_factor, tr_tidi, has_tidi_history, tr_hist);
+                map.retain(|_, e| remaining_cooldown_secs_with_tidi(e, prune_now_unix_f64, Some(solar_system_id), 0.0, eff_tidi, eff_hist) > 1e-6);
                 map.insert(key, entry);
                 changed = true;
             }
@@ -740,8 +837,9 @@ pub(in crate::system_actor) fn apply_pending_transitions_to_cold_map(
             PendingCooldownTransition::PruneExpired { now_unix_f64, tidi_factor: prune_tidi, has_tidi_history: prune_hist } => {
                 let eff_tidi = if tidi_factor < 0.999_999 { tidi_factor } else { prune_tidi };
                 let eff_hist = has_tidi_history || prune_hist || eff_tidi < 0.999_999;
+                let prune_now_unix_f64 = clamp_prune_now_value(db_now_unix_opt, now_unix_f64);
                 let before = map.len();
-                map.retain(|_, e| remaining_cooldown_secs_with_tidi(e, now_unix_f64, Some(solar_system_id), 0.0, eff_tidi, eff_hist) > 1e-6);
+                map.retain(|_, e| remaining_cooldown_secs_with_tidi(e, prune_now_unix_f64, Some(solar_system_id), 0.0, eff_tidi, eff_hist) > 1e-6);
                 changed |= map.len() != before;
             }
             PendingCooldownTransition::ClearAll => if !map.is_empty() { map.clear(); changed = true; },
@@ -765,7 +863,14 @@ pub(in crate::system_actor) fn flush_cold_transitions_under_gate(
         return false;
     }
     let mut map = load_cold_system_module_cooldowns_from_db(db, solar_system_id);
-    if !apply_pending_transitions_to_cold_map(solar_system_id, &mut map, tidi_factor, has_tidi_history, transitions) {
+    if !apply_pending_transitions_to_cold_map(
+        solar_system_id,
+        &mut map,
+        tidi_factor,
+        has_tidi_history,
+        transitions,
+        Some(db.clock().now_unix_secs() as f64),
+    ) {
         return false;
     }
     let cur_epoch = gate.current_epoch();
@@ -830,10 +935,12 @@ fn commit_migrated_cooldown_map_with_gate(
         match cg.phase {
             CooldownGatePhase::Cold => {
                 let mut cur_map = load_cold_system_module_cooldowns_from_db(db, sys_id);
+                let eff_eval_now = clamp_prune_now_against_db(Some(db), eval_now);
                 let mut changed = false;
                 if let Some((p_now, p_tidi, p_hist)) = prune_cfg {
+                    let eff_p_now = clamp_prune_now_against_db(Some(db), p_now).max(eff_eval_now);
                     let before = cur_map.len();
-                    cur_map.retain(|_, e| remaining_cooldown_secs_with_tidi(e, p_now, Some(sys_id), 0.0, p_tidi, p_hist) > 1e-6);
+                    cur_map.retain(|_, e| remaining_cooldown_secs_with_tidi(e, eff_p_now, Some(sys_id), 0.0, p_tidi, p_hist) > 1e-6);
                     changed |= cur_map.len() != before;
                     for entry in cur_map.values_mut() {
                         if entry.solar_system_id.is_none() {
@@ -844,9 +951,9 @@ fn commit_migrated_cooldown_map_with_gate(
                 }
                 for (&k, &entry) in &migrated {
                     let norm = ModuleCooldownEntry { solar_system_id: entry.solar_system_id.or(Some(sys_id)), ..entry };
-                    let inc_rem = remaining_cooldown_secs_with_tidi(&norm, eval_now, Some(sys_id), 0.0, eval_tidi, eval_hist);
+                    let inc_rem = remaining_cooldown_secs_with_tidi(&norm, eff_eval_now, Some(sys_id), 0.0, eval_tidi, eval_hist);
                     if inc_rem <= 1e-6 { continue; }
-                    let cur_rem = cur_map.get(&k).map(|cur| remaining_cooldown_secs_with_tidi(cur, eval_now, Some(sys_id), 0.0, eval_tidi, eval_hist));
+                    let cur_rem = cur_map.get(&k).map(|cur| remaining_cooldown_secs_with_tidi(cur, eff_eval_now, Some(sys_id), 0.0, eval_tidi, eval_hist));
                     if cur_rem.is_none_or(|rem| inc_rem > rem + 1e-6) {
                         cur_map.insert(k, norm);
                         changed = true;
@@ -866,16 +973,18 @@ fn commit_migrated_cooldown_map_with_gate(
             }
             CooldownGatePhase::Loading | CooldownGatePhase::Stopping => {
                 if let Some((now_unix_f64, tidi_factor, has_tidi_history)) = prune_cfg {
+                    let eff_p_now = clamp_prune_now_against_db(Some(db), now_unix_f64);
                     if tidi_factor < 0.999_999 || has_tidi_history { gate.mark_tidi_history(); }
-                    cg.pending_transitions.push(PendingCooldownTransition::PruneExpired { now_unix_f64, tidi_factor, has_tidi_history });
+                    cg.pending_transitions.push(PendingCooldownTransition::PruneExpired { now_unix_f64: eff_p_now, tidi_factor, has_tidi_history });
                     gate.mark_pending_transitions();
                 }
+                let eff_eval_now = clamp_prune_now_against_db(Some(db), eval_now);
                 for (&(ship_id, module_id, module_type_id), &entry) in &migrated {
-                    let rem = remaining_cooldown_secs_with_tidi(&entry, eval_now, Some(sys_id), 0.0, eval_tidi, eval_hist);
+                    let rem = remaining_cooldown_secs_with_tidi(&entry, eff_eval_now, Some(sys_id), 0.0, eval_tidi, eval_hist);
                     if rem <= 1e-6 { continue; }
                     if eval_tidi < 0.999_999 || eval_hist { gate.mark_tidi_history(); }
                     cg.pending_transitions.push(PendingCooldownTransition::Record {
-                        ship_id, module_id, module_type_id, now_unix_f64: eval_now, delay_s: rem, tidi_factor: eval_tidi, has_tidi_history: eval_hist,
+                        ship_id, module_id, module_type_id, now_unix_f64: eff_eval_now, delay_s: rem, tidi_factor: eval_tidi, has_tidi_history: eval_hist,
                     });
                     gate.mark_pending_transitions();
                 }
@@ -890,12 +999,14 @@ fn commit_migrated_cooldown_map_with_gate(
                     continue;
                 };
                 if let Some((p_now, p_tidi, p_hist)) = prune_cfg {
-                    if handle.prune_expired_module_cooldowns_sync(p_now, p_tidi, p_hist, migrated.is_empty()).is_err() { std::thread::yield_now(); continue; }
+                    let eff_p_now = clamp_prune_now_against_db(Some(db), p_now);
+                    if handle.prune_expired_module_cooldowns_sync(eff_p_now, p_tidi, p_hist, migrated.is_empty()).is_err() { std::thread::yield_now(); continue; }
                 }
+                let eff_eval_now = clamp_prune_now_against_db(Some(db), eval_now);
                 for (&(ship_id, module_id, module_type_id), &entry) in &migrated {
-                    let rem = remaining_cooldown_secs_with_tidi(&entry, eval_now, Some(sys_id), 0.0, eval_tidi, eval_hist);
-                    if rem > 1e-6 && handle.record_module_cooldown_sync(ship_id, module_id, module_type_id, eval_now, rem, eval_tidi, eval_hist).is_err() {
-                        systems.record_cold_system_module_cooldown_in_db(db, sys_id, ship_id, module_id, module_type_id, eval_now, rem, eval_tidi, eval_hist);
+                    let rem = remaining_cooldown_secs_with_tidi(&entry, eff_eval_now, Some(sys_id), 0.0, eval_tidi, eval_hist);
+                    if rem > 1e-6 && handle.record_module_cooldown_sync(ship_id, module_id, module_type_id, eff_eval_now, rem, eval_tidi, eval_hist).is_err() {
+                        systems.record_cold_system_module_cooldown_in_db(db, sys_id, ship_id, module_id, module_type_id, eff_eval_now, rem, eval_tidi, eval_hist);
                     }
                 }
                 break;
@@ -909,6 +1020,7 @@ fn commit_migrated_cooldown_map_with_gate(
 /// serialized per system through [`CooldownPersistGate`] (`#1541`).
 pub(crate) fn migrate_and_prune_module_cooldowns_in_db(systems: &SystemRegistry, db: &WorldRepository, now_unix_f64: f64) {
     if !can_write_sqlite_safely() { return; }
+    let now_unix_f64 = clamp_prune_now_against_db(Some(db), now_unix_f64);
     let Ok(all_rows) = db.with_sqlite_conn(|conn| {
         ensure_system_checkpoint_schema(conn)?;
         load_all_checkpoints_for_kind::<((i64, i64, u32), ModuleCooldownEntry)>(conn, KIND_MODULE_COOLDOWNS)
@@ -983,6 +1095,7 @@ pub(crate) fn import_legacy_monolith_module_cooldowns_in_db(
     legacy_entries: Vec<((i64, i64, u32), ModuleCooldownEntry)>,
 ) {
     if legacy_entries.is_empty() || !can_write_sqlite_safely() { return; }
+    let now_unix_f64 = clamp_prune_now_against_db(Some(db), now_unix_f64);
     let mut staged = Vec::with_capacity(legacy_entries.len());
     db.with_snapshot(|snap| {
         for (key @ (ship_id, _, _), entry) in legacy_entries {
@@ -1058,14 +1171,29 @@ pub(in crate::system_actor) fn record_module_cooldown_in_actor_state(
         return None;
     }
     let cur_sys_sim_s = actor_st.sim_elapsed_secs;
-    let _ = prune_expired_module_cooldowns_in_state(&mut actor_st.module_cooldowns, solar_system_id, now_unix_f64, cur_sys_sim_s, tidi_factor, has_tidi_history);
+    let prune_now_unix_f64 = clamp_prune_now_against_db(actor_st.db_opt.as_deref(), now_unix_f64);
+    let _ = prune_expired_module_cooldowns_in_state(
+        &mut actor_st.module_cooldowns,
+        solar_system_id,
+        prune_now_unix_f64,
+        cur_sys_sim_s,
+        tidi_factor,
+        has_tidi_history,
+    );
     let key = (ship_id, module_id, module_type_id);
-    let effective_delay = actor_st.module_cooldowns.reactivation_cooldowns.get(&key)
-        .map(|e| remaining_cooldown_secs_with_tidi(e, now_unix_f64, Some(solar_system_id), cur_sys_sim_s, tidi_factor, has_tidi_history).max(delay_s))
-        .unwrap_or(delay_s);
-    actor_st.module_cooldowns.reactivation_cooldowns.insert(key, ModuleCooldownEntry {
-        recorded_unix_f64: now_unix_f64, delay_s: effective_delay, solar_system_id: Some(solar_system_id), recorded_sys_sim_s: cur_sys_sim_s,
-    });
+    let (entry, _, _) = compute_recorded_cooldown_entry(
+        solar_system_id,
+        actor_st.module_cooldowns.reactivation_cooldowns.get(&key),
+        now_unix_f64,
+        prune_now_unix_f64,
+        delay_s,
+        cur_sys_sim_s,
+        tidi_factor,
+        tidi_factor,
+        has_tidi_history,
+        has_tidi_history,
+    );
+    actor_st.module_cooldowns.reactivation_cooldowns.insert(key, entry);
     actor_st.module_cooldown_checkpoint_dirty = true;
     actor_st.module_cooldown_checkpoint_seq = actor_st.module_cooldown_checkpoint_seq.saturating_add(1);
     Some(build_persist_payload_from_actor_state(actor_st, tidi_factor, has_tidi_history))
@@ -1252,8 +1380,9 @@ pub(in crate::system_actor) fn prune_expired_module_cooldowns_in_actor(
             normalized = true;
         }
     }
+    let prune_now_unix_f64 = clamp_prune_now_against_db(ctx.actor_st.db_opt.as_deref(), now_unix_f64);
     let pruned = prune_expired_module_cooldowns_in_state(
-        &mut ctx.actor_st.module_cooldowns, ctx.solar_system_id, now_unix_f64,
+        &mut ctx.actor_st.module_cooldowns, ctx.solar_system_id, prune_now_unix_f64,
         ctx.actor_st.sim_elapsed_secs, eff_tidi, eff_hist,
     );
     if !pruned && !force_persist && !normalized {
@@ -1529,7 +1658,16 @@ impl SystemRegistry {
                     let matched = match &op {
                         PendingCooldownTransition::Remove { key } => {
                             let db_entry = load_cold_system_module_cooldowns_from_db(db, solar_system_id).get(key).copied();
-                            CooldownPersistGate::overlay_key_in_state(&gate_guard, *key, db_entry, solar_system_id, eff_tidi, eff_hist).is_some()
+                            CooldownPersistGate::overlay_key_in_state(
+                                &gate_guard,
+                                *key,
+                                db_entry,
+                                solar_system_id,
+                                eff_tidi,
+                                eff_hist,
+                                Some(db.clock().now_unix_secs() as f64),
+                            )
+                            .is_some()
                         }
                         _ => true,
                     };
@@ -1547,7 +1685,7 @@ impl SystemRegistry {
         let Some(gate) = self.get_existing_cooldown_persist_gate(solar_system_id) else { return base_entry; };
         if !gate.has_pending_transitions() { return base_entry; }
         let (tidi, hist) = self.resolve_effective_tidi_mode(solar_system_id, true);
-        gate.overlay_key(key, base_entry, solar_system_id, tidi, hist)
+        gate.overlay_key(key, base_entry, solar_system_id, tidi, hist, self.db.as_deref())
     }
 
     #[allow(clippy::too_many_arguments)]
