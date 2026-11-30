@@ -35,7 +35,7 @@ When a Tier 2 or Tier 3 update lands in `SharedCache` before `main` is updated:
 
 ## Track Execution Sequence
 
-Keep each track under the 60-file / 8,000-line cap (Rule 9). Do not mix protocol/Quasar updates and SDE/golden-fixture updates in the same branch when both changed.
+Scope each track cleanly along its natural boundary (Rule 9; no file/line cap). Do not mix protocol/Quasar updates and SDE/golden-fixture updates in the same branch when both changed.
 
 ### Track 1: Handshake, Version Constants, Quasar Registry, and README (`hotfix/client-<ver>-protocol-quasar`)
 
@@ -72,7 +72,7 @@ Keep each track under the 60-file / 8,000-line cap (Rule 9). Do not mix protocol
    - Update resource/row count assertions in `crates/eve-sde/tests/*` (`client_static_resources.rs`, `sde_sweep.rs`, `sde_localization_fsd.rs`, etc.) from the generated `sde_import_manifest.json` (never from memory).
    - Verify `crates/eve-testkit/src/client_contract.rs` (`UserErrorKey` vs `dialogs.static`) passes cleanly.
 4. **Differential Destiny & Dogma check (when `_destiny.so` or `dogma/*.pyj` changed):**
-   - If `carbon_destiny` or `dogma/*.pyj` changed, capture `<codename>-<build>` fixtures with `python3 tools/generate_golden_fixtures.py` and inspect `python3 tools/generate_golden_fixtures.py --diff <old_key> <new_key>` (using a separate mechanical fixture branch with `increment-size: allow` in claims if the JSON diff exceeds 8,000 lines).
+   - If `carbon_destiny` or `dogma/*.pyj` changed, capture `<codename>-<build>` fixtures with `python3 tools/generate_golden_fixtures.py` and inspect `python3 tools/generate_golden_fixtures.py --diff <old_key> <new_key>` (a separate mechanical fixture branch is optional; the 60-file / 8,000-line size cap has been removed).
 5. **Verify, review, and atomic swap:**
    - Run Rule 6 on `eve-sde`, `eve-dogma`, `eve-destiny`, `eve-testkit`, and `eve-server`, pass `run_review.py`, atomically copy `$WT/data/evomu_sde.sqlite` into `<main>/data/evomu_sde.sqlite`, merge to `main`, and push `origin/main`.
 

@@ -20,7 +20,7 @@ You are an **independent, skeptical code reviewer** for EvoMu, a Rust EVE Online
 |---|---|
 | `claims.md` | What the coding agent says it did or intends to report. If missing, review the diff anyway. |
 | `git_log.txt`, `git_status.txt`, `diffstat.txt`, `diff.patch` | The change set under review (base..working tree). |
-| `base_freshness.txt`, `increment_size.txt` | Commits behind `origin/main`, overlapping trunk files, trial-merge conflict status, and unmerged diff size against the 60-file / 8,000-line cap. |
+| `base_freshness.txt`, `increment_size.txt` | Commits behind `origin/main`, overlapping trunk files, trial-merge conflict status, and unmerged diff size (informational only — there is no file/line cap; never fail or raise a finding on diff size). |
 | `tests.txt` | Real test output (or `status=PENDING executed=CONCURRENT_SCOPED_TEST_GATE` / `CONCURRENT_WORKSPACE_TEST_GATE` while targeted affected tests — or full `--workspace` on `--final` — run concurrently alongside your review; real results overwrite this file before the final verdict is recorded). |
 | `env_audit.txt` | Toolchain wrapper audit (`.cargo/config*`, `RUSTC_WRAPPER`, `RUSTDOC`, etc.). |
 | `metrics_coverage.txt`, `metrics_hollow.txt`, `metrics_stubs.txt`, `metrics_padding.txt` | Heuristic signals. |
@@ -96,6 +96,7 @@ You are an **independent, skeptical code reviewer** for EvoMu, a Rust EVE Online
   - there is any finding that an **existing test is now flaky or failing** due to this branch (`scope: "existing_test_regression"`).
 - **PASS_WITH_ISSUES** ONLY if there are no P0s, no FALSE claims, no own-diff P1s, and no flaky/failing existing-test regressions — i.e., **only strictly pre-existing P1 issues outside this branch's own diff** (`scope: "pre_existing"`). The orchestrator mechanically promotes own-diff P1s and existing-test regressions to `FAIL`.
 - **PASS** only if there are no P0s or P1s and every claim is TRUE or explicitly scoped as partial by the agent.
+- **Diff size is informational only:** `increment_size.txt` reports unmerged file and line counts for context only (owner decision 2026-11-30 removed the 60-file / 8,000-line cap). Never fail a review or raise findings because a branch is large.
 - **INVALID** is set by the orchestrator, not you.
 
 ## Output

@@ -1287,16 +1287,31 @@ fn t() {
         v4, r4 = run_review._enforce_verdict_rubric("PASS_WITH_ISSUES", so4, changed_files=["crates/eve-server/src/services/foo.rs"])
         self.assertEqual(v4, "PASS_WITH_ISSUES", r4)
 
-        # PROC-12: claims-only `increment-size: allow` cannot waive > 8,000 lines without EVOMU_ALLOW_LARGE_INCREMENT=1
+        # PROC-12 (amended 2026-11-30): 60-file / 8,000-line increment cap removed; report-only for all tracks.
         with tempfile.TemporaryDirectory() as tmp:
             cpath = os.path.join(tmp, "claims.md")
-            _write(cpath, "increment-size: allow big refactor reason here\n")
-            with mock.patch.object(preflight, "increment_size", return_value=(10, 9500)):
+            _write(cpath, "increment-size: allow big refactor 9500 lines reason here\n")
+            with mock.patch.object(preflight, "increment_size", return_value=(120, 15000)):
                 clean_env = {k: v for k, v in os.environ.items() if k != "EVOMU_ALLOW_LARGE_INCREMENT"}
                 with mock.patch.dict(os.environ, clean_env, clear=True):
-                    self.assertEqual([v[0] for v in preflight.lint_increment_size(tmp, cpath)], ["INCREMENT_TOO_LARGE"])
+                    self.assertEqual(preflight.lint_increment_size(tmp, None), [])
+                    self.assertEqual(preflight.lint_increment_size(tmp, cpath), [])
                 with mock.patch.dict(os.environ, {"EVOMU_ALLOW_LARGE_INCREMENT": "1"}):
                     self.assertEqual(preflight.lint_increment_size(tmp, cpath), [])
+            self.assertEqual(
+                preflight.format_increment_size_report((120, 15000)),
+                "files=120 lines=15000 cap=removed mode=report_only violations=0",
+            )
+            self.assertIsNone(preflight.format_increment_size_report(None))
+            # Legacy `increment-size:` directives in in-flight claims files are gracefully ignored by lint_claims.
+            self.assertEqual(preflight.lint_claims(tmp, "increment-size: allow legacy 9500 lines\n", "", {}), [])
+            with open(os.path.join(SCRIPTS_DIR, "run_review.py"), encoding="utf-8") as fh:
+                rr_src = fh.read()
+            self.assertNotIn("ORCHESTRATOR-INCREMENT-TOO-LARGE", rr_src)
+            self.assertIn("mode=report_only violations=0", rr_src)
+            prompt_txt = run_review.build_prompt(tmp, has_claims=True, mode="claims")
+            self.assertIn("increment_size.txt", prompt_txt)
+            self.assertIn("no file/line cap", prompt_txt)
 
     def test_surgical_historical_canaries_and_t1_to_t6_rules(self):
         # 1. Explicit exclusions must NEVER appear in sentinels
@@ -1405,6 +1420,11 @@ fn t() {
         self.assertIn("EVOMU_FINAL_REVIEW_CHAIN", agents_txt)
         self.assertIn("tools/client-harness/", skill_txt)
         self.assertIn("tools/client-harness/", agents_txt)
+        with open(os.path.join(SKILL_DIR, "references", "reviewer_brief.md"), encoding="utf-8") as fh:
+            brief_txt = fh.read()
+        self.assertNotIn("INCREMENT_TOO_LARGE", skill_txt)
+        self.assertNotIn("INCREMENT_TOO_LARGE", agents_txt)
+        self.assertIn("no file/line cap", brief_txt)
 
     def test_1538_per_file_ratchets_auto_tighten_and_no_nonzero_equality(self):
         import tighten_ratchets  # noqa: E402

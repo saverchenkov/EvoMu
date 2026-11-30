@@ -2639,7 +2639,8 @@ def build_prompt(ctx_dir, has_claims, mode="claims"):
         "code (`scope: \"own_diff\"`), or ANY finding that an existing test is now flaky/failing "
         "(`scope: \"existing_test_regression\"`). Return `PASS_WITH_ISSUES` ONLY for strictly pre-existing P1 issues "
         "outside this branch's own changes (`scope: \"pre_existing\"`). The orchestrator mechanically promotes "
-        "own-diff P1s and existing-test regressions to `FAIL`.\n",
+        "own-diff P1s and existing-test regressions to `FAIL`. Note: `increment_size.txt` is strictly informational "
+        "(there is no file/line cap); never fail a review or raise a finding on diff size.\n",
         "- IMPORTANT (headless mode): any message that contains text without a tool call ends your session. "
         "Work silently: call tools back-to-back with no narration, and emit text only once, as the final JSON.\n",
         "- IMPORTANT: shell/terminal commands are auto-denied in this headless session, and a denied command "
@@ -3178,19 +3179,23 @@ def main():
             flush=True,
         )
 
-    # PROC-12: Enforce 60-file / 8,000-line increment-size cap directly inside run_review.py.
+    # PROC-12 (amended 2026-11-30): Report unmerged diff size as information only (no file/line cap; never blocks).
     inc_size = None
-    inc_viols = []
+    inc_report = None
     try:
         import preflight as pf_mod  # noqa: E402
         inc_size = pf_mod.increment_size(root)
-        inc_viols = pf_mod.lint_increment_size(root, a.claims_file)
+        inc_report = pf_mod.format_increment_size_report(inc_size)
     except Exception:  # noqa: BLE001
-        inc_size, inc_viols = None, []
+        inc_size, inc_report = None, None
     if inc_size is not None:
         write(
             os.path.join(ctx, "increment_size.txt"),
-            "files=%d lines=%d cap_files=60 cap_lines=8000 violations=%d\n" % (inc_size[0], inc_size[1], len(inc_viols)),
+            (inc_report or ("files=%d lines=%d cap=removed mode=report_only violations=0" % inc_size)) + "\n",
+        )
+        print(
+            "[review] increment size (info only): %d files / %d changed lines" % (inc_size[0], inc_size[1]),
+            flush=True,
         )
 
     agents_ref = base
@@ -3348,7 +3353,7 @@ def main():
         print("[review] report: %s" % rpath)
         return rpath
 
-    # Mechanical pre-reviewer hard gates for claims mode (TT-04 merge conflict, PROC-12 increment cap)
+    # Mechanical pre-reviewer hard gate for claims mode (TT-04 merge conflict; PROC-12 increment size is report-only)
     if a.mode == "claims" and not a.dry_run:
         pre_blockers = []
         if freshness.get("merge_conflict"):
@@ -3359,15 +3364,6 @@ def main():
                 "title": "Branch has merge conflict against %s" % (freshness.get("trunk_ref") or "origin/main"),
                 "evidence": "%s/base_freshness.txt (conflicts: %s)" % (ctx, ", ".join(freshness.get("conflict_files") or ["(see git merge-tree)"])),
                 "fix": "Rebase onto latest %s, resolve conflicts, re-run preflight and targeted tests, then re-run run_review.py." % (freshness.get("trunk_ref") or "origin/main"),
-            })
-        if inc_viols:
-            pre_blockers.append({
-                "id": "ORCHESTRATOR-INCREMENT-TOO-LARGE",
-                "severity": "P0",
-                "scope": "own_diff",
-                "title": "Unmerged diff exceeds 60-file / 8,000-line increment cap (PROC-12)",
-                "evidence": "%s/increment_size.txt (%s)" % (ctx, inc_viols[0][1]),
-                "fix": "Split the branch into smaller increments (<= 60 files and <= 8,000 changed lines) and land separately.",
             })
         if pre_blockers:
             so_block = {
