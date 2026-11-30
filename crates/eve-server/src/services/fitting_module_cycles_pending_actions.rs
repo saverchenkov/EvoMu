@@ -543,9 +543,8 @@ fn handle_lance_beam_fired_action(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-async fn handle_cycle_weapon_damage_action(
+fn handle_cycle_weapon_damage_action(
     ctx: &ServerContext,
-    sys: &SystemHandle,
     sys_id: u32,
     attacker_char_id: Option<i64>,
     attacker_ship_id: i64,
@@ -576,42 +575,6 @@ async fn handle_cycle_weapon_damage_action(
         );
     }
     if !notified && applied_dmg > 0.0 {
-        let owner_cid = attacker_char_id.unwrap_or(0);
-        let (sr, ar, hr) = if let Ok(Some(t_cs)) = sys.get_combat_state(target_id).await {
-            (
-                (t_cs.shield_hp / t_cs.max_shield_hp.max(1.0)).clamp(0.0, 1.0),
-                (t_cs.armor_hp / t_cs.max_armor_hp.max(1.0)).clamp(0.0, 1.0),
-                (t_cs.structure_hp / t_cs.max_structure_hp.max(1.0)).clamp(0.0, 1.0),
-            )
-        } else {
-            (0.0, 0.0, 0.0)
-        };
-        if let Some(acid) = attacker_char_id.filter(|&c| c > 0) {
-            if let Some(attacker_scene) = ctx.ballpark_scene_for_char(acid, sys_id) {
-                crate::services::notify_emitters_combat_ess_progression::emit_damage_state_change_in_scene(
-                    ctx,
-                    acid,
-                    target_id,
-                    sr,
-                    ar,
-                    hr,
-                    attacker_scene,
-                );
-            }
-        }
-        if let Some(vcid) = target_char_id.filter(|&c| c > 0 && c != owner_cid) {
-            if let Some(victim_scene) = ctx.ballpark_scene_for_char(vcid, sys_id) {
-                crate::services::notify_emitters_combat_ess_progression::emit_damage_state_change_in_scene(
-                    ctx,
-                    vcid,
-                    target_id,
-                    sr,
-                    ar,
-                    hr,
-                    victim_scene,
-                );
-            }
-        }
         emit_cycle_weapon_log_entries(
             ctx,
             sys_id,
@@ -945,7 +908,6 @@ pub(crate) async fn execute_pending_cycle_actions_list(
             } => {
                 handle_cycle_weapon_damage_action(
                     ctx,
-                    &sys,
                     sys_id,
                     attacker_char_id,
                     attacker_ship_id,
@@ -955,8 +917,7 @@ pub(crate) async fn execute_pending_cycle_actions_list(
                     module_type_id,
                     applied_dmg,
                     notified,
-                )
-                .await;
+                );
             }
             PendingCycleAction::CycleWeaponMiss {
                 attacker_char_id,

@@ -1831,29 +1831,26 @@ async fn test_z2_systematic_notification_emission_pipelines_and_scope_multicast(
     );
 
     // =========================================================================
-    // Pipeline 4: OnDamageStateChange (SolarSystem multicast scope)
+    // Pipeline 4: OnSystemCriminalFlagUpdates (SolarSystem multicast scope)
     // =========================================================================
-    let notifs4 = ctx.notify_damage_state_change(
-        NotificationTarget::SolarSystem(30_000_142),
-        eve_server::router::notify_registry::BallparkScene::try_solar_system(30_000_142)
-            .expect("non-zero scene"),
-        100_001,
-        0.80,
-        0.95,
-        1.0,
+    let notifs4 = ctx.notify_system_criminal_flag_updates(
+        30_000_142,
+        &[],
+        &[90_000_001],
+        &[],
     );
     // Pilot 1 and Pilot 2 are in 30000142, Pilot 3 is in 30000144
     assert_eq!(
         notifs4.len(),
         2,
-        "Both pilots in system 30000142 must receive OnDamageStateChange"
+        "Both pilots in system 30000142 must receive OnSystemCriminalFlagUpdates"
     );
     let recipients4: BTreeSet<i64> = notifs4.iter().map(|n| n.recipient_char_id).collect();
     assert!(recipients4.contains(&90_000_001));
     assert!(recipients4.contains(&90_000_002));
     assert!(!recipients4.contains(&p3_char_id), "Pilot 3 in other system must NOT receive it");
-    assert_eq!(notifs4[0].event, "OnDamageStateChange");
-    assert_eq!(notifs4[0].id_type, "itemid");
+    assert_eq!(notifs4[0].event, "OnSystemCriminalFlagUpdates");
+    assert_eq!(notifs4[0].id_type, "solarsystemid");
 
     // =========================================================================
     // Pipeline 5: OnGodmaShipEffect

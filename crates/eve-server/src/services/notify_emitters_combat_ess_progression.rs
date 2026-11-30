@@ -6,9 +6,9 @@
 use crate::router::cache_notifications::PendingMachoNotification;
 use crate::router::notify_registry::{
     emit_typed_char_with_db, OnCargoScanComplete, OnCharNoLongerInStation, OnCharNowInStation,
-    OnDamageStateChange, OnESSMainBankLinkNotification, OnESSReserveBankLinkNotification,
-    OnKillNotification, OnMainBankPlayerHackSuccess, OnMainBankPlayerLinkDisconnected, OnOreMined,
-    OnPlayerPodDeath, OnPlayerPodRespawn, OnPodDeath, OnPodKilled, OnProgressionAdvanced,
+    OnESSMainBankLinkNotification, OnESSReserveBankLinkNotification, OnKillNotification,
+    OnMainBankPlayerHackSuccess, OnMainBankPlayerLinkDisconnected, OnOreMined, OnPlayerPodDeath,
+    OnPlayerPodRespawn, OnPodDeath, OnPodKilled, OnProgressionAdvanced,
     OnProgressionTaskCompleted, OnReserveBankPlayerLinkDisconnected, OnReserveBankUnlock,
     OnSecurityModified, OnShipDeath, OnShipScanCompleted, OnSystemCriminalFlagUpdates,
     OnSystemDisapprovalFlagUpdates, OnSystemDynamicBountyStateChanged, OnSystemESSDataChanged,
@@ -184,42 +184,6 @@ pub fn emit_ore_mined(
                 (PyRep::String("itemID".into()), PyRep::Integer(target_id)),
                 (PyRep::String("moduleItemID".into()), PyRep::Integer(module_id)),
             ]),
-        },
-    );
-}
-
-/// Emits `OnDamageStateChange(itemID, ((shield, tau, ft), armor, struct))` (`id_type = "charid"`).
-pub fn emit_damage_state_change(
-    ctx: &ServerContext,
-    char_id: i64,
-    ship_id: i64,
-    shield: f64,
-    armor: f64,
-    structure: f64,
-    scene: crate::router::notify_registry::BallparkScene,
-) {
-    emit_damage_state_change_in_scene(ctx, char_id, ship_id, shield, armor, structure, scene);
-}
-
-/// Scene-scoped variant of [`emit_damage_state_change`] carrying [`crate::router::notify_registry::BallparkScene`].
-pub fn emit_damage_state_change_in_scene(
-    ctx: &ServerContext,
-    char_id: i64,
-    ship_id: i64,
-    shield: f64,
-    armor: f64,
-    structure: f64,
-    scene: crate::router::notify_registry::BallparkScene,
-) {
-    let damage_tuple = super::notify_emitters_space_dungeons::build_damage_state_tuple(
-        ctx, ship_id, shield, armor, structure,
-    );
-    ctx.emit_typed(
-        NotificationTarget::Character(char_id),
-        OnDamageStateChange {
-            scene,
-            ship_id,
-            damage_state: damage_tuple,
         },
     );
 }

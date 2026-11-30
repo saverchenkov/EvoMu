@@ -489,16 +489,14 @@ fn notification_queue_eviction_login_dedup_local_chat_and_emitters() {
     let entry = as_tuple(&as_list(&offline_mod[0].args[0])[0]);
     assert_eq!((&entry[5], &entry[6]), (&PyRep::Real(0.0), &PyRep::Real(1.0)));
 
-    let dmg = ctx.notify_damage_state_change(
-        NotificationTarget::Character(char_id),
-        crate::router::notify_registry::BallparkScene::try_solar_system(31_000_005)
-            .expect("non-zero scene"),
+    let dmg = crate::services::notify_emitters_space_dungeons::build_damage_state_tuple(
+        &ctx,
         700_001,
         -0.25,
         1.5,
         0.5,
     );
-    let dmg_tuple = as_tuple(&dmg[0].args[1]);
+    let dmg_tuple = as_tuple(&dmg);
     assert_eq!((&as_tuple(&dmg_tuple[0])[0], &dmg_tuple[1], &dmg_tuple[2]), (&PyRep::Real(0.0), &PyRep::Real(1.0), &PyRep::Real(0.5)));
 }
 

@@ -1062,6 +1062,11 @@ async fn step_active_breacher_dots_total_hp_damage_ratios_and_zero_gates_pin_mut
     assert!((cs_partial.structure_hp - 100.0).abs() < 1e-6);
 
     let notifs = ctx.drain_notifications_for_char(attacker_id);
+    assert!(
+        !notifs.iter().any(|n| n.event == "OnDamageStateChange"),
+        "breacher ticks must not emit standalone MachoNet OnDamageStateChange: {notifs:?}"
+    );
+    let (_, obs_evs, _) = sys_handle.drain_observer_updates(t_layered).await.unwrap();
     let check_dmg_ratios = |ball_id: i64, expected_dmg: f64, exp_s: f64, exp_a: f64, exp_h: f64| {
         let has_msg = notifs.iter().any(|n| {
             let dict_opt = n.args.first().filter(|d| d.dict_get("target").is_some()).or_else(|| n.args.get(1));
@@ -1074,19 +1079,18 @@ async fn step_active_breacher_dots_total_hp_damage_ratios_and_zero_gates_pin_mut
         });
         assert!(has_msg, "expected OnDamageMessage({ball_id}, dmg={expected_dmg}) in {notifs:?}");
 
-        let state_notif = notifs
+        let (s, a, h) = obs_evs
             .iter()
-            .find(|n| n.event == "OnDamageStateChange" && n.args.first() == Some(&PyRep::Integer(ball_id)))
-            .unwrap_or_else(|| panic!("expected OnDamageStateChange for {ball_id}: {notifs:?}"));
-        let PyRep::Tuple(parts) = &state_notif.args[1] else {
-            panic!("expected tuple damage state, got {:?}", state_notif.args[1]);
-        };
-        let PyRep::Tuple(shield_parts) = &parts[0] else {
-            panic!("expected inner shield tuple, got {:?}", parts[0]);
-        };
-        let s = shield_parts[0].as_f64().unwrap();
-        let a = parts[1].as_f64().unwrap();
-        let h = parts[2].as_f64().unwrap();
+            .find_map(|e| match e {
+                eve_destiny::DestinyEvent::OnDamageStateChange {
+                    ball_id: bid,
+                    shield_ratio,
+                    armor_ratio,
+                    structure_ratio,
+                } if *bid == ball_id => Some((*shield_ratio, *armor_ratio, *structure_ratio)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected DestinyEvent::OnDamageStateChange for {ball_id}: {obs_evs:?}"));
         assert!((s - exp_s).abs() < 1e-6, "shield ratio mismatch for {ball_id}: {s} vs {exp_s}");
         assert!((a - exp_a).abs() < 1e-6, "armor ratio mismatch for {ball_id}: {a} vs {exp_a}");
         assert!((h - exp_h).abs() < 1e-6, "hull ratio mismatch for {ball_id}: {h} vs {exp_h}");

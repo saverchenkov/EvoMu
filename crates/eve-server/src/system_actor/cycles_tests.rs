@@ -2460,7 +2460,7 @@ fn cycle_damage_and_target_lost_notifications_stamp_active_scene_epoch_and_drop_
     let notifs = q_p.write().unwrap().remove(&char_atk).unwrap_or_default();
     assert!(notifs.iter().any(|n| n.event == "OnTarget"));
     assert!(notifs.iter().any(|n| n.event == "OnDamageMessage"));
-    assert!(notifs.iter().any(|n| n.event == "OnDamageStateChange"));
+    assert!(!notifs.iter().any(|n| n.event == "OnDamageStateChange"));
     for n in &notifs {
         assert_eq!(
             n.scene_scope,

@@ -2300,6 +2300,55 @@ async fn get_container_contents_on_cold_system_returns_err_without_spawning_syst
     );
 }
 
+#[test]
+fn dogma_station_or_structure_accessible_checks_all_sources() {
+    use crate::router::binding_auth::is_dogma_station_or_structure_accessible;
+    use eve_db::UpwellStructureRecord;
+
+    let ctx = test_ctx();
+    let char_id = 90_000_001_i64;
+    let struct_id = 1_055_000_001_i64;
+    let home_station_id = ctx.db.with_mut_snapshot(|snap| {
+        snap.structures.insert(
+            struct_id,
+            UpwellStructureRecord {
+                structure_id: struct_id,
+                owner_corp_id: 98_000_001,
+                type_id: 35832,
+                name: "Astrahus".into(),
+                solar_system_id: 30_000_142,
+                position: [0.0, 0.0, 0.0],
+                state: "ShieldVulnerable".into(),
+                quantum_core_installed: true,
+                fuel_blocks: 100,
+                shield_hp: 1000.0,
+                armor_hp: 1000.0,
+                hull_hp: 1000.0,
+                reinforced_until_unix: 0,
+                last_damage_tick: 0,
+                last_damage_unix: 0,
+                self_destruct_at_unix: None,
+            },
+        );
+        snap.characters
+            .get(&char_id)
+            .map(|c| c.home_station_id)
+            .unwrap_or(60_003_760)
+    });
+
+    let mut session = SessionState::new(77);
+    session.solar_system_id = Some(30_000_142);
+
+    // SDE station in system (Jita 4-4)
+    assert!(is_dogma_station_or_structure_accessible(&ctx, &session, char_id, 60_003_760));
+    // Structure in system
+    assert!(is_dogma_station_or_structure_accessible(&ctx, &session, char_id, struct_id));
+    // Character's home station
+    assert!(is_dogma_station_or_structure_accessible(&ctx, &session, char_id, home_station_id));
+    // Unrelated ID in another system or nonexistent
+    assert!(!is_dogma_station_or_structure_accessible(&ctx, &session, char_id, 999_999_999));
+}
+
 #[cfg(test)]
 #[path = "binding_auth_unit_tests.rs"]
 mod binding_auth_unit_tests;

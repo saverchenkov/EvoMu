@@ -734,19 +734,18 @@ async fn watchlist_damage_updates_scope_on_damage_state_change_to_same_space_sys
         reg_notifs.iter().filter(|n| n.event == "OnFleetStateChange").count(),
         4
     );
-    let reg_dmg: Vec<_> = reg_notifs
-        .iter()
-        .filter(|n| n.event == "OnDamageStateChange")
-        .collect();
-    assert_eq!(
-        reg_dmg.len(),
-        1,
-        "only same-system in-space member emits OnDamageStateChange: {reg_dmg:?}"
+    assert!(
+        !reg_notifs.iter().any(|n| n.event == "OnDamageStateChange"),
+        "watchlist registration must not emit standalone MachoNet OnDamageStateChange: {reg_notifs:?}"
     );
-    assert_eq!(reg_dmg[0].args.first(), Some(&PyRep::Integer(100_000_002)));
-    assert_eq!(
-        reg_dmg[0].scene_scope.and_then(|s| s.scene_sys_id),
-        Some(30_000_142)
+    assert!(
+        reg_notifs.iter().any(|n| {
+            n.event == "OnFleetStateChange"
+                && n.args.first().and_then(|d| d.dict_get("characterID")).and_then(|v| v.as_i64())
+                    == Some(90_000_002)
+                && n.scene_scope.and_then(|s| s.scene_sys_id) == Some(30_000_142)
+        }),
+        "same-system in-space member must emit scoped OnFleetStateChange: {reg_notifs:?}"
     );
 
     let non_local = PyRep::List(vec![
@@ -782,14 +781,20 @@ async fn watchlist_damage_updates_scope_on_damage_state_change_to_same_space_sys
         add_local.iter().filter(|n| n.event == "OnFleetStateChange").count(),
         1
     );
-    let local_dmg: Vec<_> = add_local
-        .iter()
-        .filter(|n| n.event == "OnDamageStateChange")
-        .collect();
-    assert_eq!(local_dmg.len(), 1);
-    assert_eq!(local_dmg[0].args.first(), Some(&PyRep::Integer(100_000_002)));
+    assert!(
+        !add_local.iter().any(|n| n.event == "OnDamageStateChange"),
+        "local AddToWatchlist must not emit standalone MachoNet OnDamageStateChange: {add_local:?}"
+    );
     assert_eq!(
-        local_dmg[0].scene_scope.and_then(|s| s.scene_sys_id),
+        add_local[0]
+            .args
+            .first()
+            .and_then(|d| d.dict_get("characterID"))
+            .and_then(|v| v.as_i64()),
+        Some(90_000_002)
+    );
+    assert_eq!(
+        add_local[0].scene_scope.and_then(|s| s.scene_sys_id),
         Some(30_000_142)
     );
 

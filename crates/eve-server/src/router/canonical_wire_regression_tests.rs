@@ -1,9 +1,7 @@
-//! Comprehensive deterministic unit tests covering all RPC/notification normalizers
-//! and helper functions in `router::client_compat`.
+//! Deterministic canonical MachoNet wire regression tests preserved from `#933`.
 
 #![forbid(unsafe_code)]
 
-use super::*;
 use crate::router::ServerContext;
 use crate::services::mission_fixture::{self, MissionFixture};
 use eve_db::{UpwellStructureRecord, WorldRepository};
@@ -28,67 +26,6 @@ fn test_ctx() -> ServerContext {
         ctx
     }
 }
-
-#[test]
-fn destiny_and_notification_normalizers_and_suppression_branches() {
-    // should_suppress_macho_notification
-    assert!(should_suppress_macho_notification("OnDamageStateChange", &[]));
-    assert!(should_suppress_macho_notification("OnSessionChanged", &[]));
-    // #1188: OnTradeInitiate suppress rule removed; never suppressed regardless of arg1 shape.
-    assert!(!should_suppress_macho_notification(
-        "OnTradeInitiate",
-        &[PyRep::Integer(1), PyRep::Integer(2)]
-    ));
-    assert!(!should_suppress_macho_notification(
-        "OnTradeInitiate",
-        &[PyRep::Integer(1), PyRep::String("ok".into())]
-    ));
-    assert!(!should_suppress_macho_notification("OnAccountChange", &[]));
-}
-
-#[test]
-fn dogma_station_or_structure_accessible_checks_all_sources() {
-    let ctx = test_ctx();
-    let char_id = 90_000_001_i64;
-    let struct_id = 1_055_000_001_i64;
-    let home_station_id = ctx.db.with_mut_snapshot(|snap| {
-        snap.structures.insert(
-            struct_id,
-            UpwellStructureRecord {
-                structure_id: struct_id,
-                owner_corp_id: 98_000_001,
-                type_id: 35832,
-                name: "Astrahus".into(),
-                solar_system_id: 30_000_142,
-                position: [0.0, 0.0, 0.0],
-                state: "ShieldVulnerable".into(),
-                quantum_core_installed: true,
-                fuel_blocks: 100,
-                shield_hp: 1000.0,
-                armor_hp: 1000.0,
-                hull_hp: 1000.0,
-                reinforced_until_unix: 0,
-                last_damage_tick: 0,
-                last_damage_unix: 0,
-                self_destruct_at_unix: None,
-            },
-        );
-        snap.characters.get(&char_id).map(|c| c.home_station_id).unwrap_or(60_003_760)
-    });
-
-    let mut session = SessionState::new(77);
-    session.solar_system_id = Some(30_000_142);
-
-    // SDE station in system (Jita 4-4)
-    assert!(is_dogma_station_or_structure_accessible(&ctx, &session, char_id, 60_003_760));
-    // Structure in system
-    assert!(is_dogma_station_or_structure_accessible(&ctx, &session, char_id, struct_id));
-    // Character's home station
-    assert!(is_dogma_station_or_structure_accessible(&ctx, &session, char_id, home_station_id));
-    // Unrelated ID in another system or nonexistent
-    assert!(!is_dogma_station_or_structure_accessible(&ctx, &session, char_id, 999_999_999));
-}
-
 #[test]
 fn wave2_wave4_normalizer_and_effect_id_helper_edges() {
     let ctx = test_ctx();
@@ -225,122 +162,6 @@ fn wave2_wave4_normalizer_and_effect_id_helper_edges() {
     assert_eq!(eff_map.len(), 3, "None + 25 + deduplicated typeID 1228");
     let PyRep::Dict(q_dict) = &q_parts[2] else { panic!("expected quotes dict") };
     assert_eq!(q_dict.len(), 2);
-}
-
-#[test]
-fn w4_mutant_killers_untouched_services_helpers_and_defaults() {
-    // Untouched service/method pairs: paperDollServer.GetPaperDollData
-    // (`agentMgr.GetOffer` now emits canonical V24 tuples directly at the producer).
-
-    let female_doll = PyRep::keyval([
-        ("gender", PyRep::Integer(0)),
-        ("modifiers", PyRep::List(Vec::new())),
-        ("colors", PyRep::List(Vec::new())),
-    ]);
-    assert_eq!(
-        normalize_macho_rpc_reply(
-            "paperDollServer",
-            "GetPaperDollData",
-            Ok(female_doll.clone()),
-        )
-        .unwrap(),
-        female_doll
-    );
-    let male_doll = PyRep::keyval([
-        ("gender", PyRep::Integer(1)),
-        ("modifiers", PyRep::List(Vec::new())),
-        ("colors", PyRep::List(Vec::new())),
-    ]);
-    assert_eq!(
-        normalize_macho_rpc_reply(
-            "paperDollServer",
-            "GetPaperDollData",
-            Ok(male_doll.clone()),
-        )
-        .unwrap(),
-        male_doll
-    );
-
-    let offer = crate::services::agents_missions::build_agent_do_action_reply(
-        PyRep::keyval([("state", PyRep::String("Offered".into())), ("missionID", PyRep::Integer(9))]),
-    );
-    assert!(matches!(offer, PyRep::Tuple(t) if t.len() == 2));
-}
-
-#[test]
-fn w4_mutant_killers_all_remaining_notifications() {
-    // Track 7i: OnSharedBookmarksFolderUpdated rule retired; canonical V24 payloads and arbitrary args pass through unchanged.
-    let bm_kv = PyRep::keyval([
-        ("bookmarkID", PyRep::Integer(10)),
-        ("folderID", PyRep::Integer(1)),
-        ("locationID", PyRep::Integer(30_000_142)),
-        ("typeID", PyRep::Integer(5)),
-        ("itemID", PyRep::None),
-        ("expiry", PyRep::None),
-        ("subfolderID", PyRep::None),
-    ]);
-    let bm_cases = [
-        vec![PyRep::List(vec![PyRep::Tuple(vec![
-            PyRep::Tuple(vec![PyRep::Integer(1)]),
-            PyRep::String("bookmarksAdded".into()),
-            PyRep::List(vec![bm_kv.clone()]),
-        ])])],
-        vec![PyRep::List(vec![PyRep::Tuple(vec![
-            PyRep::Tuple(vec![PyRep::Integer(1)]),
-            PyRep::String("bookmarksMoved".into()),
-            PyRep::Tuple(vec![
-                PyRep::List(vec![bm_kv]),
-                PyRep::Integer(1),
-                PyRep::Integer(2),
-            ]),
-        ])])],
-        vec![PyRep::List(vec![PyRep::Tuple(vec![
-            PyRep::Tuple(vec![PyRep::Integer(1)]),
-            PyRep::String("folderUpdated".into()),
-            PyRep::Tuple(vec![PyRep::String("Shared".into()), PyRep::String("".into())]),
-        ])])],
-        vec![PyRep::List(vec![PyRep::Tuple(vec![
-            PyRep::Tuple(vec![PyRep::Integer(1)]),
-            PyRep::String("subfolderRemoved".into()),
-            PyRep::Integer(99),
-        ])])],
-        vec![PyRep::List(vec![PyRep::Tuple(vec![
-            PyRep::Integer(1),
-            PyRep::Integer(3),
-            PyRep::None,
-        ])])],
-    ];
-    for bm_in in bm_cases {
-        assert_eq!(
-            normalize_macho_notification("OnSharedBookmarksFolderUpdated", bm_in.clone()),
-            bm_in,
-            "OnSharedBookmarksFolderUpdated must pass through client_compat unchanged"
-        );
-    }
-
-    // #1188: OnBeanPrime rule removed; typed List[KeyVal] and arbitrary args pass through unchanged.
-    let bean_in = vec![PyRep::List(vec![PyRep::keyval([
-        ("errorID", PyRep::Integer(99)),
-        ("errorKeyHash", PyRep::Integer(0x1234)),
-        ("logMode", PyRep::String("B".into())),
-    ])])];
-    assert_eq!(normalize_macho_notification("OnBeanPrime", bean_in.clone()), bean_in);
-    assert_eq!(
-        normalize_macho_notification("OnBeanPrime", vec![PyRep::Integer(1), PyRep::Integer(2)]),
-        vec![PyRep::Integer(1), PyRep::Integer(2)]
-    );
-
-    assert_eq!(normalize_macho_notification("OnHeatAdded", vec![PyRep::Integer(1175), PyRep::Integer(55)]), vec![PyRep::Integer(1175), PyRep::Integer(55)]);
-    assert_eq!(normalize_macho_notification("OnHeatRemoved", vec![PyRep::Integer(1176), PyRep::Integer(55)]), vec![PyRep::Integer(1176), PyRep::Integer(55)]);
-
-    let ddu_dock_in = vec![PyRep::List(vec![PyRep::Tuple(vec![
-        PyRep::String("OnDockingAccepted".into()),
-        PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Integer(2), PyRep::Integer(60_003_760)]),
-    ])])];
-    assert_eq!(
-        normalize_macho_notification("DoDestinyUpdate", ddu_dock_in.clone()),
-        ddu_dock_in
-    );
 }
 
 #[tokio::test]
@@ -1404,7 +1225,7 @@ async fn arch_933_t3_migrated_rpcs_and_notifies_direct_equals_wire_native() {
 }
 
 #[tokio::test]
-async fn arch_933_t7b_canonical_emitters_shape_checked_and_compat_noop() {
+async fn arch_933_t7b_canonical_emitters_shape_checked() {
     use crate::router::notify_registry::all_registered_notifications;
     use crate::router::notify_shape_check::check_notification_shape;
     use eve_db::{CorporationRecord, InventoryFlag, InventoryItemRecord, IskCents};
@@ -1976,12 +1797,6 @@ async fn arch_933_t7b_canonical_emitters_shape_checked_and_compat_noop() {
         for n in matched {
             check_notification_shape(entry, &n.args)
                 .unwrap_or_else(|e| panic!("{ev} failed notify_shape_check: {e}"));
-            let normalized =
-                normalize_macho_notification_with_sde(&n.event, n.args.clone(), Some(&ctx.sde));
-            assert_eq!(
-                normalized, n.args,
-                "{ev} args mutated across normalize_macho_notification_with_sde"
-            );
             let recipient_uid = if n.recipient_char_id == char_a {
                 Some(uid_a)
             } else {
@@ -1992,11 +1807,11 @@ async fn arch_933_t7b_canonical_emitters_shape_checked_and_compat_noop() {
                 recipient_uid,
                 &n.event,
                 &n.id_type,
-                normalized,
+                n.args.clone(),
             );
             assert_eq!(
                 re_encoded, n.marshaled_packet,
-                "{ev} wire bytes mutated across normalize_macho_notification_with_sde"
+                "{ev} wire bytes mismatch"
             );
         }
     }

@@ -901,7 +901,7 @@ pub fn build_fleet_state_keyval(
     ])
 }
 
-/// Streams damage updates (`OnDamageStateChange` and `OnFleetStateChange`) to characters watching `target_char_id`.
+/// Streams damage updates (`OnFleetStateChange`) to characters watching `target_char_id`.
 pub fn stream_fleet_watchlist_damage(
     ctx: &ServerContext,
     target_char_id: i64,
@@ -926,10 +926,9 @@ pub fn stream_fleet_watchlist_damage(
     if watchers.is_empty() {
         return;
     }
-    let (fleet_id, target_ship_id, target_space_sys, valid_watchers) = ctx.db.with_snapshot(|snap| {
+    let (fleet_id, target_space_sys, valid_watchers) = ctx.db.with_snapshot(|snap| {
         let ch_opt = snap.characters.get(&target_char_id);
         let space_sys = ch_opt.and_then(|_| ctx.space_char_sys_in_snapshot(snap, target_char_id));
-        let ship_id = ch_opt.map(|c| c.active_ship_id).filter(|&id| id > 0);
         let fid_opt = snap
             .fleets
             .values()
@@ -951,7 +950,7 @@ pub fn stream_fleet_watchlist_damage(
         } else {
             Vec::new()
         };
-        (fid_opt, ship_id, space_sys, valid)
+        (fid_opt, space_sys, valid)
     });
     let Some(target_sys) = target_space_sys else {
         return;
@@ -973,17 +972,6 @@ pub fn stream_fleet_watchlist_damage(
         hull_ratio,
     );
     for watcher_id in valid_watchers {
-        if let Some(ship_id) = target_ship_id {
-            crate::services::notify_emitters_combat_ess_progression::emit_damage_state_change_in_scene(
-                ctx,
-                watcher_id,
-                ship_id,
-                shield_ratio,
-                armor_ratio,
-                hull_ratio,
-                fleet_scene,
-            );
-        }
         ctx.emit_typed_in_ballpark(
             NotificationTarget::Character(watcher_id),
             fleet_scene,

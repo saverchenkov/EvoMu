@@ -322,12 +322,18 @@ async fn npc_ai_orbit_attack_cooldown_and_destruction_factions_and_abyssal() {
         "step_ai_sync attack must emit OnDamageMessage to victim"
     );
     assert!(
-        hit_notifs.iter().any(|n| n.event == "OnDamageStateChange"),
-        "step_ai_sync attack must emit OnDamageStateChange to victim"
+        !hit_notifs.iter().any(|n| n.event == "OnDamageStateChange"),
+        "step_ai_sync attack must not emit standalone MachoNet OnDamageStateChange"
     );
     let obs_evs = sys_handle
         .test_with_ballpark_mut_async(move |bp| bp.drain_observer_events(player_ship))
         .await;
+    assert!(
+        obs_evs
+            .iter()
+            .any(|e| matches!(e, eve_destiny::DestinyEvent::OnDamageStateChange { ball_id, shield_ratio, .. } if *ball_id == player_ship && *shield_ratio < 1.0)),
+        "step_ai_sync attack must queue DestinyEvent::OnDamageStateChange on ballpark"
+    );
     assert!(
         obs_evs
             .iter()

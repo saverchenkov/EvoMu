@@ -993,6 +993,7 @@ async fn fit_projection_actor_parity_active_hardener_no_skill_queue_and_deactiva
         cs.armor_hp = full_armor;
         sys.set_combat_state(def_ship, cs).await.unwrap();
         let _ = ctx.drain_notifications_for_char(def_char);
+        let mut tick_rx = sys.subscribe();
         rpc_ok(ctx, atk_sess, "dogmaIM", None, "Activate", &[
             PyRep::Integer(launcher_id),
             PyRep::String("useMissiles".into()),
@@ -1006,10 +1007,27 @@ async fn fit_projection_actor_parity_active_hardener_no_skill_queue_and_deactiva
             ctx.advance_secs(1);
             sys.step_manual(1.0).await.unwrap();
             ticks_stepped += 1;
-            let notifs = ctx.drain_notifications_for_char(def_char);
-            if notifs.iter().any(|n| n.event == "OnDamageStateChange") {
-                has_dsc = true;
+            while let Ok(tb) = tick_rx.try_recv() {
+                if tb
+                    .events
+                    .iter()
+                    .chain(tb.observer_events.values().flatten())
+                    .any(|e| {
+                        matches!(
+                            e,
+                            eve_destiny::DestinyEvent::OnDamageStateChange { ball_id, .. }
+                                if *ball_id == def_ship
+                        )
+                    })
+                {
+                    has_dsc = true;
+                }
             }
+            let notifs = ctx.drain_notifications_for_char(def_char);
+            assert!(
+                !notifs.iter().any(|n| n.event == "OnDamageStateChange"),
+                "combat hit must not emit standalone MachoNet OnDamageStateChange"
+            );
             let cs_now = sys.get_combat_state(def_ship).await.unwrap().unwrap();
             let cur_dmg = if test_armor {
                 full_armor - cs_now.armor_hp

@@ -804,10 +804,11 @@ async fn emit_combat_log_and_damage_state_blocks_docked_other_system_and_abandon
     emit_combat_log_and_damage_state(&ctx, npc_att_id, None, npc_ship_id, active_fighter_ball, 2_905, 25.0, false, 0.8, 1.0, 1.0, Some(sys_a));
     let raw_fighter_notifs = ctx.drain_notifications_for_char(vic_id);
     assert!(raw_fighter_notifs.iter().any(|n| {
-        n.event == "OnDamageStateChange"
+        n.event == "OnDamageMessage"
             && n.scene_scope
                 .is_some_and(|sc| sc.requires_in_space && sc.scene_sys_id == Some(sys_a))
     }));
+    assert!(!raw_fighter_notifs.iter().any(|n| n.event == "OnDamageStateChange"));
     emit_combat_log_and_damage_state(&ctx, npc_att_id, None, npc_ship_id, active_fighter_ball, 2_905, 25.0, false, 0.8, 1.0, 1.0, Some(sys_a));
     let (ev_fighter, _) = drain_vic_wire_combat_events();
     assert!(ev_fighter.contains(&"OnDamageMessage".to_string()));
@@ -1279,10 +1280,7 @@ async fn emit_combat_log_and_passive_recharge_isolate_drone_fighter_and_docked_w
     let _ = ctx.drain_notifications_for_char(watcher_id);
     emit_combat_log_and_damage_state(&ctx, att_id, None, att_ship, vic_ship, 2_905, 50.0, false, 0.7, 1.0, 1.0, Some(sys_a));
     let w_ship_hits = ctx.drain_notifications_for_char(watcher_id);
-    assert!(w_ship_hits.iter().any(|n| {
-        n.event == "OnDamageStateChange"
-            && n.scene_scope.is_some_and(|s| s.requires_in_space && s.scene_sys_id == Some(sys_a))
-    }));
+    assert!(!w_ship_hits.iter().any(|n| n.event == "OnDamageStateChange"));
     assert!(w_ship_hits.iter().any(|n| {
         n.event == "OnFleetStateChange"
             && n.scene_scope.is_some_and(|s| s.requires_in_space && s.scene_sys_id == Some(sys_a))

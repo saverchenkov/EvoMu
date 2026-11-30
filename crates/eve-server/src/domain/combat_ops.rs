@@ -10,8 +10,7 @@ use crate::combat::npc_ai::{
     spawn_npc_wreck_and_loot_in_snap, DestroyedNpcOutcome, NpcDestroyedOptions,
 };
 use crate::domain::DomainError;
-use crate::router::notify_registry::BallparkScene;
-use crate::router::{NotificationTarget, ServerContext};
+use crate::router::ServerContext;
 use crate::system_actor::{AsteroidState, SystemHandle};
 use eve_db::{
     AsteroidRecord, InventoryItemRecord, KillmailRecord, MintItemSpec, WorldStateSnapshot,
@@ -802,16 +801,6 @@ pub async fn restore_ship_vital_state(
                 final_cap,
                 eff_max_cap,
                 Some(old_cap),
-            );
-        }
-        if let Some(scene) = BallparkScene::try_solar_system(req.sys_id) {
-            let _ = ctx.notify_damage_state_change(
-                NotificationTarget::Character(req.target_char_id),
-                scene,
-                req.target_ship_id,
-                1.0,
-                1.0,
-                1.0,
             );
         }
     }

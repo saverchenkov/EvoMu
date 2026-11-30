@@ -126,7 +126,6 @@
         "combat/drones_salvage_tractor.rs": 7,
         "combat/npc_ai.rs": 2,
         "living_world.rs": 4,
-        "router/client_compat.rs": 1,
         "router/context.rs": 1,
         "router/context_charges.rs": 9,
         "router/session_transition.rs": 1,
@@ -389,7 +388,6 @@
       "files": {
         "combat/death_pipeline.rs": 12,
         "combat/drones_salvage_tractor.rs": 1,
-        "router/client_compat.rs": 1,
         "router/context.rs": 1,
         "router/context_charges.rs": 2,
         "services/abyssal_void_gates.rs": 4,
@@ -548,7 +546,6 @@
         "outbound_sequencer.rs": 1,
         "quasar_gateway_helpers.rs": 4,
         "router/cache_notifications.rs": 3,
-        "router/client_compat.rs": 10,
         "router/dispatch.rs": 4,
         "sequencer_invariants.rs": 7,
         "services/abyssal_void_gates.rs": 2,

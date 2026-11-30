@@ -6,7 +6,6 @@ use eve_testkit::client_contract::{
 use eve_testkit::notify_ratchet::RawNotifyRatchet;
 use serde_json::Value;
 
-use super::client_compat::normalize_macho_notification_with_sde;
 use super::notify_registry::{
     all_registered_notifications, BallparkScene, OnCapitalSystemChanged,
     OnCrimewatchEngagementEnded, OnMailSent, OnNpcTimerUpdate, OnSeasonStarted, ToNotifyArg,
@@ -35,8 +34,7 @@ fn check_normalized_notification_contract(
     event: &str,
     args: Vec<PyRep>,
 ) -> (Vec<String>, bool) {
-    let normalized = normalize_macho_notification_with_sde(event, args, None);
-    validate_notification_contract_with_metrics(None, notify_map, event, &normalized)
+    validate_notification_contract_with_metrics(None, notify_map, event, &args)
 }
 
 #[test]

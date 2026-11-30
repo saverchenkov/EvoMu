@@ -10,6 +10,29 @@ fn is_direct_location_or_ship(session: &SessionState, object_id: i64) -> bool {
         || session.solar_system_id.map(i64::from) == Some(object_id)
 }
 
+/// Checks whether a session's `dogmaIM` moniker may also bind a station, Upwell structure,
+/// or character home station in the current solar system.
+pub(crate) fn is_dogma_station_or_structure_accessible(
+    ctx: &ServerContext,
+    session: &SessionState,
+    char_id: i64,
+    object_id: i64,
+) -> bool {
+    ctx.sde
+        .stations
+        .get(&object_id)
+        .is_some_and(|st| Some(st.solar_system_id) == session.solar_system_id)
+        || ctx.db.with_snapshot(|snap| {
+            snap.structures
+                .get(&object_id)
+                .is_some_and(|st| Some(st.solar_system_id) == session.solar_system_id)
+                || snap
+                    .characters
+                    .get(&char_id)
+                    .is_some_and(|c| c.home_station_id == object_id)
+        })
+}
+
 /// All `36` service names handled by [`authorize_service_binding`].
 pub const BINDABLE_SERVICES: &[&str] = &[
     "populationCap",
@@ -70,9 +93,7 @@ pub(super) fn authorize_service_binding(
         "ship" => is_direct_location_or_ship(session, object_id),
         "dogmaIM" => {
             is_direct_location_or_ship(session, object_id)
-                || crate::router::client_compat::is_dogma_station_or_structure_accessible(
-                    ctx, session, char_id, object_id,
-                )
+                || is_dogma_station_or_structure_accessible(ctx, session, char_id, object_id)
         }
         "invbroker" => authorize_invbroker_binding(ctx, session, char_id, object_id, false),
         "station" | "stationSvc" | "corpStationMgr" | "repairSvc" | "reprocessingSvc"
@@ -152,7 +173,7 @@ pub(super) fn verify_service_binding_context(
         "dogmaIM" => {
             is_direct_location_or_ship(session, entry.object_id)
                 || (Some(entry.character_id) == session.character_id
-                    && crate::router::client_compat::is_dogma_station_or_structure_accessible(
+                    && is_dogma_station_or_structure_accessible(
                         ctx,
                         session,
                         entry.character_id,

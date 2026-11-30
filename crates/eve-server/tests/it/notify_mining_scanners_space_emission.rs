@@ -14,7 +14,7 @@ use std::collections::HashMap;
 // parity: notify:OnOreMined, notify:OnAsteroidTerminated, notify:OnNewMoonProbe
 // parity: notify:OnMoonScanComplete, notify:OnRemoveMoonProbe, notify:OnScanNoMaterials
 // parity: notify:OnRemoveProbe, notify:OnCargoScanComplete, notify:OnShipScanCompleted
-// parity: notify:OnDamageStateChange, notify:OnMachoObjectDisconnect
+// parity: destiny:OnDamageStateChange, notify:OnMachoObjectDisconnect
 // parity: notify:OnWormholeJumpCancel, notify:OnRemoteMessage
 #[tokio::test]
 async fn notify_mining_probes_scanners_and_space_emission() {
@@ -28,7 +28,7 @@ async fn notify_mining_probes_scanners_and_space_emission() {
         "notify:OnRemoveProbe",
         "notify:OnCargoScanComplete",
         "notify:OnShipScanCompleted",
-        "notify:OnDamageStateChange",
+        "destiny:OnDamageStateChange",
         "notify:OnMachoObjectDisconnect",
         "notify:OnWormholeJumpCancel",
         "notify:OnRemoteMessage",
@@ -314,14 +314,50 @@ async fn notify_mining_probes_scanners_and_space_emission() {
         .expect("online autocannon");
     let _ = drain_all(&ctx, &mut sess_a, PILOT_A);
     let _ = drain_all(&ctx, &mut sess_b, PILOT_B);
+    let _ = jita.drain_observer_updates(ship_a).await;
+    let _ = jita.drain_observer_updates(ship_b).await;
     rpc(&ctx, &mut sess_a, "dogmaIM", "Activate", &[PyRep::Integer(a_gun_id), PyRep::String("projectileFired".into()), PyRep::Integer(ship_b)])
         .await
         .expect("fire at ship_b");
-    assert_eq!(ctx.drain_notifications_for_char(PILOT_A).iter().filter(|n| n.event == "OnDamageStateChange").count(), 1);
-    assert_eq!(sess_a.drain_notifications().iter().filter(|(e, _)| e == "OnDamageStateChange").count(), 1);
+    assert_eq!(ctx.drain_notifications_for_char(PILOT_A).iter().filter(|n| n.event == "OnDamageStateChange").count(), 0);
+    assert_eq!(sess_a.drain_notifications().iter().filter(|(e, _)| e == "OnDamageStateChange").count(), 0);
     let dmg_notifs_b = drain_all(&ctx, &mut sess_b, PILOT_B);
-    assert_eq!(dmg_notifs_b.iter().filter(|(e, _)| e == "OnDamageStateChange").count(), 1);
-    let dmg_args = find_notif(&dmg_notifs_b, "OnDamageStateChange");
+    assert_eq!(dmg_notifs_b.iter().filter(|(e, _)| e == "OnDamageStateChange").count(), 0);
+
+    let (_, obs_a_evs, _) = jita.drain_observer_updates(ship_a).await.expect("ship_a observer updates");
+    assert!(
+        obs_a_evs.iter().any(|e| matches!(
+            e,
+            eve_destiny::DestinyEvent::OnDamageStateChange { ball_id, shield_ratio, armor_ratio, structure_ratio }
+                if *ball_id == ship_b && (0.0..1.0).contains(shield_ratio) && *armor_ratio == 1.0 && *structure_ratio == 1.0
+        )),
+        "attacker observer must receive DestinyEvent::OnDamageStateChange for ship_b: {obs_a_evs:?}"
+    );
+    let (_, obs_b_evs, obs_b_updates) = jita.drain_observer_updates(ship_b).await.expect("ship_b observer updates");
+    assert!(
+        obs_b_evs.iter().any(|e| matches!(
+            e,
+            eve_destiny::DestinyEvent::OnDamageStateChange { ball_id, shield_ratio, armor_ratio, structure_ratio }
+                if *ball_id == ship_b && (0.0..1.0).contains(shield_ratio) && *armor_ratio == 1.0 && *structure_ratio == 1.0
+        )),
+        "victim observer must receive DestinyEvent::OnDamageStateChange for ship_b: {obs_b_evs:?}"
+    );
+    let PyRep::List(destiny_entries) = obs_b_updates else {
+        panic!("expected PyRep::List of Destiny updates, got {obs_b_updates:?}");
+    };
+    let dmg_args = destiny_entries
+        .iter()
+        .find_map(|entry| {
+            let PyRep::Tuple(outer) = entry else { return None };
+            let PyRep::Tuple(action) = outer.get(1)? else { return None };
+            if action.first()?.as_str()? == "OnDamageStateChange" {
+                let PyRep::Tuple(args) = action.get(1)? else { return None };
+                Some(args.clone())
+            } else {
+                None
+            }
+        })
+        .expect("expected OnDamageStateChange inside Destiny observer updates");
     assert_eq!(dmg_args.len(), 2);
     assert_eq!(dmg_args[0], PyRep::Integer(ship_b));
     let PyRep::Tuple(ds) = &dmg_args[1] else { panic!("expected damageState tuple") };

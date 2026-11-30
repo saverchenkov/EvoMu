@@ -19,7 +19,7 @@ use eve_dogma::*;
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
 use eve_server::formulas::*;
-use eve_server::router::{NotificationTarget, ServerContext};
+use eve_server::router::ServerContext;
 use std::collections::HashMap;
 
 fn seed_test_item(
@@ -617,16 +617,42 @@ async fn test_c1_c2_turret_tracking_missiles_and_damage_pipeline() {
         assert_eq!(*structure_ratio, 1.0);
     }
 
-    // Verify ServerContext notify_damage_state_change
-    let notifs = ctx.notify_damage_state_change(
-        NotificationTarget::Character(char_id),
-        eve_server::router::notify_registry::BallparkScene::try_solar_system(30_000_142)
-            .expect("non-zero scene"),
+    // Verify V24 OnDamageStateChange damage tuple builder + Destiny wire encoding (no standalone MachoNet notify)
+    assert!(!ctx.drain_notifications_for_char(char_id).iter().any(|n| n.event == "OnDamageStateChange"));
+    let dmg_tuple = eve_server::services::notify_emitters_space_dungeons::build_damage_state_tuple(
+        &ctx,
         target_ball_id,
         0.77,
         1.0,
         1.0,
     );
-    assert_eq!(notifs.len(), 1);
-    assert_eq!(notifs[0].event, "OnDamageStateChange");
+    let PyRep::Tuple(parts) = dmg_tuple else {
+        panic!("expected damage tuple");
+    };
+    assert_eq!(parts.len(), 3);
+    let PyRep::Tuple(shield_parts) = &parts[0] else {
+        panic!("expected inner shield tuple");
+    };
+    assert_eq!(shield_parts[0], PyRep::Real(0.77));
+    assert_eq!(parts[1], PyRep::Real(1.0));
+    assert_eq!(parts[2], PyRep::Real(1.0));
+
+    let wire = eve_destiny::wire::encode_destiny_event(
+        10,
+        &DestinyEvent::OnDamageStateChange {
+            ball_id: target_ball_id,
+            shield_ratio: 0.77,
+            armor_ratio: 1.0,
+            structure_ratio: 1.0,
+        },
+        Some(&ballpark),
+    );
+    let PyRep::Tuple(outer) = wire else {
+        panic!("expected Destiny wire tuple");
+    };
+    assert_eq!(outer[0], PyRep::String("OnDamageStateChange".into()));
+    let PyRep::Tuple(args) = &outer[1] else {
+        panic!("expected Destiny OnDamageStateChange args tuple");
+    };
+    assert_eq!(args[0], PyRep::Integer(target_ball_id));
 }

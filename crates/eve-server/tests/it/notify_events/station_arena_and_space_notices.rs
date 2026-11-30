@@ -107,22 +107,40 @@ async fn test_batch5_station_damage_crimewatch_shutdown_scanners() {
         panic!("expected PyRep::Tuple for guest row");
     }
 
-    // 3. OnDamageStateChange: Emit V24 damage tuple
-    emit_damage_state_change(
-        &ctx,
-        P1,
-        7001,
-        0.65,
-        0.85,
-        1.0,
-        eve_server::router::notify_registry::BallparkScene::try_solar_system(JITA_SYSTEM)
-            .expect("non-zero scene"),
+    // 3. OnDamageStateChange: Verify V24 damage tuple builder + Destiny wire encoding (no MachoNet emission)
+    assert!(events(&ctx, P1, "OnDamageStateChange").is_empty());
+    let dt_rep = build_damage_state_tuple(&ctx, 7001, 0.65, 0.85, 1.0);
+    if let PyRep::Tuple(ref dt) = dt_rep {
+        assert_eq!(dt.len(), 3);
+        let PyRep::Tuple(ref sh) = dt[0] else {
+            panic!("expected inner shield tuple");
+        };
+        assert_eq!(sh[0], PyRep::Real(0.65));
+        assert_eq!(dt[1], PyRep::Real(0.85));
+        assert_eq!(dt[2], PyRep::Real(1.0));
+    } else {
+        panic!("expected PyRep::Tuple for damage state");
+    }
+    let destiny_wire = eve_destiny::wire::encode_destiny_event(
+        1,
+        &eve_destiny::DestinyEvent::OnDamageStateChange {
+            ball_id: 7001,
+            shield_ratio: 0.65,
+            armor_ratio: 0.85,
+            structure_ratio: 1.0,
+        },
+        None,
     );
-    let ev_dmg = events(&ctx, P1, "OnDamageStateChange");
-    assert_eq!(ev_dmg.len(), 1, "P1 must receive OnDamageStateChange");
-    assert_eq!(ev_dmg[0].len(), 2, "OnDamageStateChange expects [shipID, damageTuple]");
-    assert_eq!(ev_dmg[0][0], PyRep::Integer(7001));
-    if let PyRep::Tuple(ref dt) = ev_dmg[0][1] {
+    let PyRep::Tuple(ref dw_parts) = destiny_wire else {
+        panic!("expected Destiny wire tuple");
+    };
+    assert_eq!(dw_parts[0], PyRep::String("OnDamageStateChange".into()));
+    let PyRep::Tuple(ref ev_dmg) = dw_parts[1] else {
+        panic!("expected OnDamageStateChange args tuple");
+    };
+    assert_eq!(ev_dmg.len(), 2, "OnDamageStateChange expects [shipID, damageTuple]");
+    assert_eq!(ev_dmg[0], PyRep::Integer(7001));
+    if let PyRep::Tuple(ref dt) = ev_dmg[1] {
         assert_eq!(dt.len(), 3);
         assert_eq!(dt[1], PyRep::Real(0.85));
         assert_eq!(dt[2], PyRep::Real(1.0));

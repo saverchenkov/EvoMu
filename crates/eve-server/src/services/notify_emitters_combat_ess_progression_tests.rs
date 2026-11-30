@@ -67,16 +67,6 @@ fn station_scanner_mining_damage_and_ess_notifications() {
     emit_cargo_scan_complete(&ctx, char_id, 800_001, vec![(34, 1000), (35, 500)]);
     emit_ship_scan_completed(&ctx, char_id, 800_001, 450.0, 1000.0, vec![(2456, 1)]);
     emit_ore_mined(&ctx, char_id, 1230, 800, 1000, 200, 50, 700_001, 600_001);
-    emit_damage_state_change(
-        &ctx,
-        char_id,
-        100_000_001,
-        0.75,
-        0.9,
-        1.0,
-        crate::router::notify_registry::BallparkScene::try_solar_system(sys_id)
-            .expect("non-zero scene"),
-    );
     emit_system_ess_data_changed(
         &ctx,
         i64::from(sys_id),
@@ -95,7 +85,7 @@ fn station_scanner_mining_damage_and_ess_notifications() {
     emit_reserve_bank_unlock(&ctx, sys_id, 10_000_002);
 
     let drained = ctx.drain_notifications_for_char(char_id);
-    assert_eq!(drained.len(), 14);
+    assert_eq!(drained.len(), 13);
     assert_eq!(drained[0].event, "OnCharNowInStation");
     assert_eq!(
         drained[0].args,
@@ -120,20 +110,19 @@ fn station_scanner_mining_damage_and_ess_notifications() {
     );
     assert_eq!(drained[3].event, "OnShipScanCompleted");
     assert_eq!(drained[4].event, "OnOreMined");
-    assert_eq!(drained[5].event, "OnDamageStateChange");
-    assert_eq!(drained[6].event, "OnSystemESSDataChanged");
-    assert_eq!(drained[6].id_type, "solarsystemid");
-    assert_eq!(drained[7].event, "OnSystemDynamicBountyStateChanged");
+    assert_eq!(drained[5].event, "OnSystemESSDataChanged");
+    assert_eq!(drained[5].id_type, "solarsystemid");
+    assert_eq!(drained[6].event, "OnSystemDynamicBountyStateChanged");
     assert_eq!(
-        drained[7].args,
+        drained[6].args,
         vec![PyRep::Integer(i64::from(sys_id)), PyRep::Real(1.35)]
     );
-    assert_eq!(drained[8].event, "OnESSMainBankLinkNotification");
-    assert_eq!(drained[9].event, "OnESSReserveBankLinkNotification");
-    assert_eq!(drained[10].event, "OnMainBankPlayerLinkDisconnected");
-    assert_eq!(drained[11].event, "OnReserveBankPlayerLinkDisconnected");
-    assert_eq!(drained[12].event, "OnMainBankPlayerHackSuccess");
-    assert_eq!(drained[13].event, "OnReserveBankUnlock");
+    assert_eq!(drained[7].event, "OnESSMainBankLinkNotification");
+    assert_eq!(drained[8].event, "OnESSReserveBankLinkNotification");
+    assert_eq!(drained[9].event, "OnMainBankPlayerLinkDisconnected");
+    assert_eq!(drained[10].event, "OnReserveBankPlayerLinkDisconnected");
+    assert_eq!(drained[11].event, "OnMainBankPlayerHackSuccess");
+    assert_eq!(drained[12].event, "OnReserveBankUnlock");
 }
 
 #[test]

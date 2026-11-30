@@ -216,7 +216,18 @@ impl ClientCompatRatchet {
 }
 
 fn is_zero_required_compat_counter(key: &str) -> bool {
-    key == "service_caller_trace_comparisons"
+    matches!(
+        key,
+        "rpc_rules"
+            | "suppress_rules"
+            | "notify_arms"
+            | "destiny_rewrites"
+            | "production_lines"
+            | "sequencer_set_state_rewrites"
+            | "direct_layer_test_calls"
+            | "service_caller_trace_comparisons"
+            | "service_caller_trace_params"
+    )
 }
 
 fn assert_allowlist_subset(
@@ -256,24 +267,26 @@ pub fn scan_client_compat_in_dirs(
     }
 
     let compat_path = server_dir.join("src/router/client_compat.rs");
-    let compat_raw = std::fs::read_to_string(&compat_path)
-        .map_err(|e| format!("failed to read {}: {e}", compat_path.display()))?;
-    scan_client_compat_source(&compat_raw, &mut report)?;
+    if compat_path.is_file() {
+        let compat_raw = std::fs::read_to_string(&compat_path)
+            .map_err(|e| format!("failed to read {}: {e}", compat_path.display()))?;
+        scan_client_compat_source(&compat_raw, &mut report)?;
 
-    let compat_rel = "crates/eve-server/src/router/client_compat.rs";
-    for (key, val) in [
-        ("rpc_rules", report.rpc_rules),
-        ("suppress_rules", report.suppress_rules),
-        ("notify_arms", report.notify_arms),
-        ("destiny_rewrites", report.destiny_rewrites),
-        ("production_lines", report.production_lines),
-    ] {
-        if val > 0 {
-            report
-                .counters
-                .get_mut(key)
-                .expect("initialized counter")
-                .insert(compat_rel.to_string(), val);
+        let compat_rel = "crates/eve-server/src/router/client_compat.rs";
+        for (key, val) in [
+            ("rpc_rules", report.rpc_rules),
+            ("suppress_rules", report.suppress_rules),
+            ("notify_arms", report.notify_arms),
+            ("destiny_rewrites", report.destiny_rewrites),
+            ("production_lines", report.production_lines),
+        ] {
+            if val > 0 {
+                report
+                    .counters
+                    .get_mut(key)
+                    .expect("initialized counter")
+                    .insert(compat_rel.to_string(), val);
+            }
         }
     }
 
@@ -1379,10 +1392,11 @@ mod tests {{
         let err = ratchet.assert_ratchet(&unlisted).unwrap_err();
         assert!(err.contains("Unlisted client_compat rules"), "err={err}");
 
-        let mut deleted_rule = base_report.clone();
-        let first_rule = deleted_rule.known_rules.iter().next().unwrap().clone();
-        deleted_rule.known_rules.remove(&first_rule);
-        ratchet
+        // Deleting an allowlisted rule passes without modifying baseline.
+        let mut synthetic_ratchet = ratchet.clone();
+        synthetic_ratchet.known_rules = vec!["rpc:svcA.actOne".into()];
+        let deleted_rule = base_report.clone();
+        synthetic_ratchet
             .assert_ratchet(&deleted_rule)
             .expect("deleting an allowlisted rule must pass (subset-only)");
 
@@ -1583,5 +1597,32 @@ pub fn normalize_macho_notification_with_sde(event: &str) {
         assert!(legacy_report
             .known_rules
             .contains("destiny:payload:CloakBall"));
+    }
+
+    #[test]
+    fn scan_client_compat_succeeds_when_client_compat_rs_is_absent() {
+        let root = make_temp_tree("absent_compat");
+        let report = scan_client_compat_in_dirs(&root, &root.join("tests/it"))
+            .expect("scan without client_compat.rs must succeed");
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(report.rpc_rules, 0);
+        assert_eq!(report.suppress_rules, 0);
+        assert_eq!(report.notify_arms, 0);
+        assert_eq!(report.destiny_rewrites, 0);
+        assert_eq!(report.production_lines, 0);
+        assert!(report.known_rules.is_empty());
+        for key in [
+            "rpc_rules",
+            "suppress_rules",
+            "notify_arms",
+            "destiny_rewrites",
+            "production_lines",
+        ] {
+            assert!(
+                report.counters[key].is_empty(),
+                "expected empty counter '{key}' when client_compat.rs is absent"
+            );
+        }
     }
 }

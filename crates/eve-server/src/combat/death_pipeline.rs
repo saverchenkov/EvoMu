@@ -1564,17 +1564,6 @@ pub(crate) fn execute_death_pipeline_sync_with_guard(
 
     if let Some(cid) = ejected_cap_id {
         ctx.invalidate_ship_fitting(cid);
-        if let Some(scene) = ctx.ballpark_scene_for_char(victim_char_id, sys_id) {
-            crate::services::notify_emitters_combat_ess_progression::emit_damage_state_change_in_scene(
-                ctx,
-                victim_char_id,
-                cid,
-                1.0,
-                1.0,
-                1.0,
-                scene,
-            );
-        }
     }
 
     for mid in &cleanup_capture.active_mod_ids {

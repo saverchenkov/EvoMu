@@ -1592,23 +1592,6 @@ impl ServerContext {
         }
     }
 
-    /// Emits an `OnDamageStateChange` notification (`itemID`, `(shield, armor, structure)`) (`Z-2`).
-    /// Emits an `OnDamageStateChange` notification for `item_id` (`R33-2`).
-    pub fn notify_damage_state_change(
-        &self,
-        target: NotificationTarget,
-        scene: crate::outbound_scene_scope::BallparkScene,
-        item_id: i64,
-        shield: f64,
-        armor: f64,
-        structure: f64,
-    ) -> Vec<PendingMachoNotification> {
-        let dmg = crate::services::notify_emitters_space_dungeons::build_damage_state_tuple(
-            self, item_id, shield, armor, structure,
-        );
-        self.notify_damage_state_change_in_scene(target, scene, item_id, dmg)
-    }
-
     /// Emits an `OnGodmaShipEffect` notification for active module cycle events (`Z-2`).
     pub fn notify_godma_ship_effect(
         &self,

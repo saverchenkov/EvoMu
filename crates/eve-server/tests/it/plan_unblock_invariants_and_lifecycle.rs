@@ -121,7 +121,7 @@ async fn test_c2_dogma_shield_recharge_curve_and_damage_state() {
     assert!(delta_hp > 0.0 && after_hp > start_shield);
     let cs_after = handle.get_combat_state(ship_id).await.unwrap().expect("combat state");
     assert!((cs_after.shield_hp - after_hp).abs() < 1e-6);
-    assert!(ctx.drain_notifications_for_char(90_000_001).iter().any(|n| n.event == "OnDamageStateChange"));
+    assert!(!ctx.drain_notifications_for_char(90_000_001).iter().any(|n| n.event == "OnDamageStateChange"));
 
     eve_server::sp6_lifecycle::persist_ship_combat_hp_in_db(&ctx.db, ship_id, &cs_after);
     drop(ctx);

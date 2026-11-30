@@ -5,8 +5,7 @@
 use crate::router::notify_registry::{
     build_pending_typed_notification_in_ballpark, BallparkScene, FailLockTarget,
     OnCapacitorChange, OnChargeBeingLoadedToModule, OnDamageMessage, OnDamageMessages,
-    OnDamageStateChange, OnModuleAttributeChanges, OnMultiEvent, OnRemoteMessage, OnTarget,
-    TypedNotification,
+    OnModuleAttributeChanges, OnMultiEvent, OnRemoteMessage, OnTarget, TypedNotification,
 };
 use crate::system_actor::*;
 #[cfg(test)]
@@ -2553,7 +2552,7 @@ fn enqueue_cycle_char_notification_with_scope<N: TypedNotification>(
 
 pub(crate) fn flush_pending_cycle_damage_notifications_with_ballpark(
     ballpark: &Ballpark,
-    sde_opt: Option<&eve_sde::SdeRegistry>,
+    _sde_opt: Option<&eve_sde::SdeRegistry>,
     db_opt: Option<&std::sync::Arc<eve_db::WorldRepository>>,
     pending_opt: Option<
         &dyn AnyRwLock<
@@ -2566,76 +2565,6 @@ pub(crate) fn flush_pending_cycle_damage_notifications_with_ballpark(
     pending_cycle_actions: &mut [super::PendingCycleAction],
 ) {
     let scene_opt = BallparkScene::try_solar_system(ballpark.solar_system_id);
-    if let (Some(pending), Some(scene)) = (pending_opt, scene_opt) {
-        let now = db_opt
-            .map(|db| db.clock().now_blueos_filetime_ticks())
-            .unwrap_or(133_500_000_000_000_000);
-        for action in pending_cycle_actions.iter() {
-            let super::PendingCycleAction::CycleWeaponDamage {
-                attacker_char_id,
-                target_id,
-                target_char_id,
-                applied_dmg,
-                notified,
-                ..
-            } = action
-            else {
-                continue;
-            };
-            if *notified || *applied_dmg <= 0.0 {
-                continue;
-            }
-            let (sr, ar, hr) = if let Some(t_cs) = ballpark.combat_states.get(target_id) {
-                (
-                    (t_cs.shield_hp / t_cs.max_shield_hp.max(1.0)).clamp(0.0, 1.0),
-                    (t_cs.armor_hp / t_cs.max_armor_hp.max(1.0)).clamp(0.0, 1.0),
-                    (t_cs.structure_hp / t_cs.max_structure_hp.max(1.0)).clamp(0.0, 1.0),
-                )
-            } else {
-                (0.0, 0.0, 0.0)
-            };
-            let damage_tuple =
-                crate::services::notify_emitters_space_dungeons::build_damage_state_tuple_raw(
-                    db_opt.map(|d| d.as_ref()),
-                    sde_opt,
-                    *target_id,
-                    sr,
-                    ar,
-                    hr,
-                );
-            let owner_cid = attacker_char_id.unwrap_or(0);
-            if let Some(acid) = attacker_char_id.filter(|&c| c > 0) {
-                enqueue_cycle_char_notification_with_scope(
-                    db_opt,
-                    pending,
-                    notify_tx_opt,
-                    now,
-                    acid,
-                    Some(scene),
-                    OnDamageStateChange {
-                        scene,
-                        ship_id: *target_id,
-                        damage_state: damage_tuple.clone(),
-                    },
-                );
-            }
-            if let Some(vcid) = target_char_id.filter(|&c| c > 0 && c != owner_cid) {
-                enqueue_cycle_char_notification_with_scope(
-                    db_opt,
-                    pending,
-                    notify_tx_opt,
-                    now,
-                    vcid,
-                    Some(scene),
-                    OnDamageStateChange {
-                        scene,
-                        ship_id: *target_id,
-                        damage_state: damage_tuple,
-                    },
-                );
-            }
-        }
-    }
     flush_pending_cycle_damage_notifications_in_scene(
         db_opt,
         pending_opt,

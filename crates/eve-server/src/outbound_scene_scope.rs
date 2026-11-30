@@ -767,24 +767,6 @@ impl ServerContext {
             .filter(|&id| id > 0)
     }
 
-    pub(crate) fn notify_damage_state_change_in_scene(
-        &self,
-        target: NotificationTarget,
-        scene: BallparkScene,
-        item_id: i64,
-        dmg: PyRep,
-    ) -> Vec<PendingMachoNotification> {
-        self.emit_typed_with_id_type(
-            target,
-            "itemid",
-            crate::router::notify_registry::OnDamageStateChange {
-                scene,
-                ship_id: item_id,
-                damage_state: dmg,
-            },
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn notify_godma_ship_effect_in_scene(
         &self,

@@ -2268,13 +2268,12 @@ async fn test_all_client_rpc_call_sites_and_reply_shape_contracts() {
     };
     let mut notify_violations = Vec::new();
     for (ev, nargs) in &all_emitted_notifs {
-        let nargs = eve_server::router::client_compat::normalize_macho_notification(ev, nargs.clone());
         notify_violations.extend(
             eve_testkit::client_contract::validate_notification_contract(
                 Some(&sem),
                 notify_map,
                 ev,
-                &nargs,
+                nargs,
             ),
         );
     }

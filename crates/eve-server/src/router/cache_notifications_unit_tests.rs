@@ -221,19 +221,6 @@ fn macho_packets_notification_targets_and_helper_emitters_work_end_to_end() {
     assert_eq!(ctx.notify_skill_queue_paused(char_id).len(), 1);
     assert_eq!(ctx.notify_skill_queue_changed(char_id).len(), 1);
     assert_eq!(
-        ctx.notify_damage_state_change(
-            NotificationTarget::Character(char_id),
-            crate::router::notify_registry::BallparkScene::try_solar_system(sys_id)
-                .expect("non-zero scene"),
-            100,
-            0.9,
-            0.8,
-            1.0
-        )
-            .len(),
-        1
-    );
-    assert_eq!(
         ctx.notify_godma_ship_effect(NotificationTarget::Character(char_id), 100, 10, true, 5000, 1)
             .len(),
         1

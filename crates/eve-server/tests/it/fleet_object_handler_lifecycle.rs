@@ -440,6 +440,7 @@ async fn test_fleet_object_and_manager_lifecycle() {
 
     let _ = sys_handle.add_target_lock(ship3_id, eve_destiny::TargetLock { target_id: ship1_id, lock_time_ms: 0.0, remaining_lock_ms: 0.0, locked: true, max_range_m: Some(50_000.0) }).await;
     let _ = ctx.drain_notifications_for_char(PILOT2);
+    let _ = sys_handle.drain_observer_updates(ship1_id).await;
     ctx.set_invention_roll_override(Some(0.50));
     eve_server::services::combat_crimewatch::dispatch_combat_rpc(
         &ctx,
@@ -452,10 +453,22 @@ async fn test_fleet_object_and_manager_lifecycle() {
     .await
     .expect("dogmaIM.Activate real weapon damage against watched Pilot 1");
 
-    let mut notifs = ctx.drain_notifications_for_char(PILOT2);
+    let notifs = ctx.drain_notifications_for_char(PILOT2);
     assert!(
-        notifs.iter().any(|n| n.event == "OnDamageStateChange" && n.args.first() == Some(&PyRep::Integer(ship1_id))),
-        "Watcher Pilot 2 must receive OnDamageStateChange for watched ship"
+        !notifs.iter().any(|n| n.event == "OnDamageStateChange"),
+        "Watcher Pilot 2 must not receive standalone MachoNet OnDamageStateChange"
+    );
+    let (_, obs_evs, _) = sys_handle
+        .drain_observer_updates(ship1_id)
+        .await
+        .expect("drain_observer_updates for Pilot 1 ship");
+    assert!(
+        obs_evs.iter().any(|e| matches!(
+            e,
+            eve_destiny::DestinyEvent::OnDamageStateChange { ball_id, shield_ratio, .. }
+                if *ball_id == ship1_id && *shield_ratio < 1.0
+        )),
+        "Watched ship hit must emit DestinyEvent::OnDamageStateChange on Ballpark: {obs_evs:?}"
     );
     let dam_notif = notifs.into_iter().find(|n| n.event == "OnFleetStateChange").expect("Pilot 2 must receive OnFleetStateChange on combat damage");
     assert_eq!(dam_notif.args.len(), 1, "OnFleetStateChange must carry 1 argument (fleetState KeyVal)");

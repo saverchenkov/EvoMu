@@ -435,7 +435,7 @@ async fn stream_fleet_watchlist_damage_skips_docked_target_and_scopes_watcher_wi
         .unwrap();
     stream_fleet_watchlist_damage(&ctx, c2, 0.5, 0.8, 1.0);
     let notifs = ctx.drain_notifications_for_char(c1);
-    assert!(notifs.iter().any(|n| n.event == "OnDamageStateChange"));
+    assert!(!notifs.iter().any(|n| n.event == "OnDamageStateChange"));
     assert!(notifs.iter().any(|n| n.event == "OnFleetStateChange"));
     for n in &notifs {
         assert_eq!(

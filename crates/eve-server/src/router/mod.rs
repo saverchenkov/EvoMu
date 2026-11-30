@@ -8,7 +8,8 @@ pub mod binding_auth;
 mod binding_effects;
 pub(crate) mod binding_transition_policy;
 pub mod cache_notifications;
-pub mod client_compat;
+#[cfg(test)]
+mod canonical_wire_regression_tests;
 pub mod client_wire;
 pub mod context;
 mod context_charges;

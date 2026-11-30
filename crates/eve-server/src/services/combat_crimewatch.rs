@@ -1861,8 +1861,7 @@ pub fn compute_probe_scan_signal_strength(
 }
 
 /// Steps passive shield recharge on `ball_id` over `dt` seconds (`feat:dogma.shield-recharge`),
-/// peaking at ~25% shield capacity per EVE's non-linear recharge differential equation,
-/// and emits `OnDamageStateChange`.
+/// peaking at ~25% shield capacity per EVE's non-linear recharge differential equation.
 pub async fn step_passive_shield_recharge(
     ctx: &ServerContext,
     solar_system_id: u32,
@@ -1909,27 +1908,14 @@ pub async fn step_passive_shield_recharge(
                         .is_some_and(|ch| ball_id == ch.active_ship_id || ball_id == ch.character_id);
                 (in_sys, piloted)
             });
-            if in_combat_space {
-                if let Some(scene) = ctx.ballpark_scene_for_char(cid, solar_system_id) {
-                    crate::services::notify_emitters_combat_ess_progression::emit_damage_state_change_in_scene(
-                        ctx,
-                        cid,
-                        ball_id,
-                        shield_ratio,
-                        armor_ratio,
-                        hull_ratio,
-                        scene,
-                    );
-                }
-                if hit_piloted_ship {
-                    crate::services::fleet_social::stream_fleet_watchlist_damage(
-                        ctx,
-                        cid,
-                        shield_ratio,
-                        armor_ratio,
-                        hull_ratio,
-                    );
-                }
+            if in_combat_space && hit_piloted_ship {
+                crate::services::fleet_social::stream_fleet_watchlist_damage(
+                    ctx,
+                    cid,
+                    shield_ratio,
+                    armor_ratio,
+                    hull_ratio,
+                );
             }
         }
     }

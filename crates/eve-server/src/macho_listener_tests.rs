@@ -7225,3 +7225,195 @@ async fn test_1542_docked_wire_drain_and_post_rpc_never_wake_cold_system() {
         "cold system must record zero lifecycle transitions for docked wire session"
     );
 }
+
+#[tokio::test]
+async fn arch_933_t7kd_on_session_changed_wakeup_never_emits_standalone_notification() {
+    use crate::outbound_sequencer::{OutFrame, SessionWireState};
+
+    let ctx = Arc::new(ServerContext::new());
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
+    let sys_id = 30_000_142_u32;
+    let station_id = 60_003_760_i64;
+    let char_id = 90_000_001_i64;
+    let ship_id = 100_000_001_i64;
+    let session_id = 933_704_u64;
+    let client_id = 1_000_000_000_000_u64 + session_id;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = sys_id;
+            ch.station_id = Some(station_id);
+            ch.structure_id = None;
+            ch.active_ship_id = ship_id;
+        }
+    });
+    ctx.db
+        .acquire_online_lock(1, session_id, Some(char_id), true, ctx.now_unix_secs())
+        .expect("acquire_online_lock");
+
+    let mut session = SessionState::new(session_id);
+    session.user_id = Some(1);
+    session.character_id = Some(char_id);
+    session.solar_system_id = Some(sys_id);
+    session.station_id = Some(station_id);
+    session.ship_id = Some(ship_id);
+    session.live_notify_listener = true;
+    ctx.sync_session(&mut session);
+
+    let (_closed_tx, mut sys_rx) = tokio::sync::broadcast::channel(1);
+    let mut subscribed_sys_id = None;
+    let mut wire_state = SessionWireState::new(session_id, client_id);
+    let mut deferred_ship_id = None;
+
+    // 1. Tick drain with OnSessionChanged queued when session matches DB: no standalone Notification
+    //    and no empty SessionChangeNotification, while regular notifications pass through.
+    ctx.notify(
+        NotificationTarget::Character(char_id),
+        "OnSessionChanged",
+        "charid",
+        vec![],
+    );
+    ctx.notify(
+        NotificationTarget::Character(char_id),
+        "OnSkillQueueChanged",
+        "charid",
+        vec![],
+    );
+    session
+        .notifications
+        .push(("OnSessionChanged".to_string(), vec![PyRep::None]));
+    let (frames_noop, pkts_noop) = {
+        let mut wire_refs = CallReqWireRefs {
+            client_id,
+            sys_rx: &mut sys_rx,
+            subscribed_sys_id: &mut subscribed_sys_id,
+            wire_state: &mut wire_state,
+            deferred_ship_id: &mut deferred_ship_id,
+        };
+        drain_pending_tick_frames_for_wire_session(&ctx, &mut session, &mut wire_refs)
+    };
+    assert!(
+        !frames_noop
+            .iter()
+            .any(|f| matches!(f, OutFrame::Notification { event, .. } if event == "OnSessionChanged")),
+        "tick drain must never emit standalone OnSessionChanged notification: {frames_noop:?}"
+    );
+    assert!(
+        !frames_noop
+            .iter()
+            .any(|f| matches!(f, OutFrame::SessionChange { .. })),
+        "unchanged session must not emit empty SessionChangeNotification: {frames_noop:?}"
+    );
+    assert!(
+        frames_noop
+            .iter()
+            .any(|f| matches!(f, OutFrame::Notification { event, .. } if event == "OnSkillQueueChanged")),
+        "non-session notifications must pass through alongside intercepted OnSessionChanged: {frames_noop:?}"
+    );
+    assert!(
+        pkts_noop.iter().all(|raw| {
+            MachoPacket::from_pyrep(raw)
+                .is_ok_and(|p| p.packet_type != MachoPacketType::SessionChangeNotification)
+        }),
+        "no SessionChangeNotification packet expected when session did not change"
+    );
+
+    // 2. Tick drain when DB changed + OnSessionChanged wakeup: emits SessionChangeNotification, never Notification.
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = 1_000_035;
+        }
+    });
+    ctx.notify(
+        NotificationTarget::Character(char_id),
+        "OnSessionChanged",
+        "charid",
+        vec![],
+    );
+    let (frames_chg, pkts_chg) = {
+        let mut wire_refs = CallReqWireRefs {
+            client_id,
+            sys_rx: &mut sys_rx,
+            subscribed_sys_id: &mut subscribed_sys_id,
+            wire_state: &mut wire_state,
+            deferred_ship_id: &mut deferred_ship_id,
+        };
+        drain_pending_tick_frames_for_wire_session(&ctx, &mut session, &mut wire_refs)
+    };
+    assert!(
+        frames_chg
+            .iter()
+            .any(|f| matches!(f, OutFrame::SessionChange { .. })),
+        "session change wakeup with DB diff must emit OutFrame::SessionChange: {frames_chg:?}"
+    );
+    assert!(
+        !frames_chg
+            .iter()
+            .any(|f| matches!(f, OutFrame::Notification { event, .. } if event == "OnSessionChanged")),
+        "tick drain must never emit standalone Notification(\"OnSessionChanged\"): {frames_chg:?}"
+    );
+    assert!(
+        pkts_chg.iter().any(|raw| {
+            MachoPacket::from_pyrep(raw)
+                .is_ok_and(|p| p.packet_type == MachoPacketType::SessionChangeNotification)
+        }),
+        "expected wire SessionChangeNotification packet"
+    );
+
+    // 3. Post-RPC drain with OnSessionChanged queued in both char queue and session.notifications.
+    ctx.notify(
+        NotificationTarget::Character(char_id),
+        "OnSessionChanged",
+        "charid",
+        vec![],
+    );
+    session
+        .notifications
+        .push(("OnSessionChanged".to_string(), vec![PyRep::None]));
+    let req_source = MachoAddress::Client {
+        client_id,
+        call_id: 99,
+        service: None,
+    };
+    let account_dest = MachoAddress::Node {
+        node_id: MACHO_PROXY_NODE_ID,
+        service: Some("account".into()),
+        call_id: 0,
+    };
+    let kw = HashMap::new();
+    let rpc_out = {
+        let mut wire_refs = CallReqWireRefs {
+            client_id,
+            sys_rx: &mut sys_rx,
+            subscribed_sys_id: &mut subscribed_sys_id,
+            wire_state: &mut wire_state,
+            deferred_ship_id: &mut deferred_ship_id,
+        };
+        execute_call_req_wire(
+            &ctx,
+            &mut session,
+            &mut wire_refs,
+            &req_source,
+            &account_dest,
+            "account",
+            None,
+            "GetCashBalance",
+            &[PyRep::Integer(0)],
+            &kw,
+        )
+        .await
+    };
+    assert!(rpc_out.rpc_result.is_ok());
+    assert!(
+        rpc_out.notifications.iter().all(|(ev, _)| ev != "OnSessionChanged"),
+        "post-RPC drain must never emit standalone OnSessionChanged notification: {:?}",
+        rpc_out.notifications
+    );
+    assert!(
+        !rpc_out
+            .out_frames
+            .iter()
+            .any(|f| matches!(f, OutFrame::Notification { event, .. } if event == "OnSessionChanged")),
+        "post-RPC out_frames must never contain standalone Notification(\"OnSessionChanged\")"
+    );
+}

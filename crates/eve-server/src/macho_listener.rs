@@ -1079,7 +1079,7 @@ pub(crate) fn strip_self_non_dock_warp_stop_fx(
 }
 
 fn build_destiny_batch(
-    ctx: &ServerContext,
+    _ctx: &ServerContext,
     epoch: u32,
     stamp: u64,
     events: &[eve_destiny::DestinyEvent],
@@ -1104,26 +1104,11 @@ fn build_destiny_batch(
     let has_set_state = events
         .iter()
         .any(|ev| matches!(ev, eve_destiny::DestinyEvent::SetState { .. }));
-    let mut norm_args = crate::router::client_compat::normalize_macho_notification_with_sde(
-        "DoDestinyUpdate",
-        vec![updates_pyrep, PyRep::Bool(false)],
-        Some(&ctx.sde),
-    );
-    if matches!(norm_args.first(), Some(PyRep::List(items)) if items.is_empty()) {
+    if matches!(&updates_pyrep, PyRep::List(items) if items.is_empty()) {
         return None;
     }
-    let updates = if norm_args.is_empty() {
-        return None;
-    } else {
-        norm_args.swap_remove(0)
-    };
-    let wait_for_bubble = norm_args
-        .first()
-        .and_then(|v| match v {
-            PyRep::Bool(b) => Some(*b),
-            _ => None,
-        })
-        .unwrap_or(false);
+    let updates = updates_pyrep;
+    let wait_for_bubble = false;
     let base_stamp = stamp as u32;
     let batch_stamp = if !has_set_state {
         let mut inferred: Option<u32> = None;
@@ -1163,28 +1148,19 @@ fn build_destiny_batch(
 }
 
 fn build_typed_notification(
-    ctx: &ServerContext,
     event: String,
     id_type: Option<&str>,
     args: Vec<PyRep>,
     scene_scope: Option<crate::outbound_sequencer::OutboundSceneScope>,
-) -> Option<crate::outbound_sequencer::TypedNotification> {
-    if crate::router::client_compat::should_suppress_macho_notification(&event, &args) {
-        return None;
-    }
-    let norm_args = crate::router::client_compat::normalize_macho_notification_with_sde(
-        &event,
-        args,
-        Some(&ctx.sde),
-    );
-    Some(crate::outbound_sequencer::TypedNotification {
+) -> crate::outbound_sequencer::TypedNotification {
+    crate::outbound_sequencer::TypedNotification {
         event,
-        args: norm_args,
+        args,
         service: id_type
             .and_then(|s| s.strip_prefix("service:"))
             .map(ToOwned::to_owned),
         scene_scope,
-    })
+    }
 }
 
 /// Active solar-system tick broadcast receiver handle for a session (`#1237` / `HP-10`).
@@ -2472,30 +2448,56 @@ async fn execute_call_req_wire_inner(
             }
         }
     }
-    let sess_change_sent = session_change_frame.is_some();
     let mut typed_notifications =
         Vec::with_capacity(pre_rpc_notifs.len() + session.notifications.len());
     for notif in pre_rpc_notifs {
-        if sess_change_sent && notif.event == "OnSessionChanged" {
+        if notif.event == "OnSessionChanged" {
+            if session_change_frame.is_none() {
+                let (frame_opt, flush_opt) = sync_session_change_wakeup_frame(
+                    ctx,
+                    wire.client_id,
+                    wire.deferred_ship_id,
+                    session,
+                    is_dock_hangar_flush,
+                    bootstrap_elapsed_ms,
+                );
+                if let Some(frame) = frame_opt {
+                    session_change_frame = Some(frame);
+                }
+                if deferred_flush_frame.is_none() {
+                    deferred_flush_frame = flush_opt;
+                }
+            }
             continue;
         }
-        if let Some(tn) = build_typed_notification(
-            ctx,
+        typed_notifications.push(build_typed_notification(
             notif.event,
             Some(&notif.id_type),
             notif.args,
             notif.scene_scope,
-        ) {
-            typed_notifications.push(tn);
-        }
+        ));
     }
     for (event, args) in session.drain_notifications() {
-        if sess_change_sent && event == "OnSessionChanged" {
+        if event == "OnSessionChanged" {
+            if session_change_frame.is_none() {
+                let (frame_opt, flush_opt) = sync_session_change_wakeup_frame(
+                    ctx,
+                    wire.client_id,
+                    wire.deferred_ship_id,
+                    session,
+                    is_dock_hangar_flush,
+                    bootstrap_elapsed_ms,
+                );
+                if let Some(frame) = frame_opt {
+                    session_change_frame = Some(frame);
+                }
+                if deferred_flush_frame.is_none() {
+                    deferred_flush_frame = flush_opt;
+                }
+            }
             continue;
         }
-        if let Some(tn) = build_typed_notification(ctx, event, None, args, None) {
-            typed_notifications.push(tn);
-        }
+        typed_notifications.push(build_typed_notification(event, None, args, None));
     }
     if let Some(timeout_err) = post_rpc_timeout_err {
         pre_dock_destiny = None;
@@ -2916,9 +2918,8 @@ async fn handle_safe_logoff_to_charsel<W: AsyncWriteExt + Unpin>(
         ctx.drain_notifications_for_char(cid)
             .into_iter()
             .filter(|notif| notif.event != "OnSessionChanged")
-            .filter_map(|notif| {
+            .map(|notif| {
                 build_typed_notification(
-                    ctx,
                     notif.event,
                     Some(&notif.id_type),
                     notif.args,
@@ -3464,15 +3465,12 @@ pub async fn handle_macho_client_with_tracker(
                                     ctx.sync_transition_grace_on_session_change(&notif_prev, &session);
                                     continue;
                                 }
-                                if let Some(typed_notif) = build_typed_notification(
-                                    &ctx,
+                                pending_notifs.push(build_typed_notification(
                                     notif.event,
                                     Some(&notif.id_type),
                                     notif.args,
                                     notif.scene_scope,
-                                ) {
-                                    pending_notifs.push(typed_notif);
-                                }
+                                ));
                             }
                         }
                         if !session_owns_char_notifications(&ctx, &session) {
@@ -4848,6 +4846,28 @@ fn resolve_deferred_session_change_frame_with_elapsed(
     (sess_frame, deferred_flush_frame)
 }
 
+fn sync_session_change_wakeup_frame(
+    ctx: &ServerContext,
+    client_id: u64,
+    deferred_ship_id: &mut Option<PendingDeferredShipId>,
+    session: &mut SessionState,
+    is_dock_hangar_flush: bool,
+    elapsed_since_request_ms: Option<u64>,
+) -> (Option<PyRep>, Option<PyRep>) {
+    let notif_prev = session.clone();
+    ctx.sync_session(session);
+    ctx.sync_transition_grace_on_session_change(&notif_prev, session);
+    resolve_deferred_session_change_frame_with_elapsed(
+        ctx,
+        client_id,
+        &notif_prev,
+        session,
+        deferred_ship_id,
+        is_dock_hangar_flush,
+        elapsed_since_request_ms,
+    )
+}
+
 fn flush_deferred_ship_id_slot(
     ctx: &ServerContext,
     session: &SessionState,
@@ -4914,7 +4934,7 @@ pub(crate) fn drain_pending_tick_frames_for_wire_session(
         wire.deferred_ship_id,
         false,
     );
-    let sess_change_sent = session_change_frame.is_some();
+    let mut sess_change_sent = session_change_frame.is_some();
     if let Some(frame) = session_change_frame {
         out_frames.push(crate::outbound_sequencer::OutFrame::SessionChange { frame });
     }
@@ -5034,20 +5054,31 @@ pub(crate) fn drain_pending_tick_frames_for_wire_session(
         }
     }
     for (event, id_type, args, scene_scope) in notifs {
-        if sess_change_sent && event == "OnSessionChanged" {
+        if event == "OnSessionChanged" {
+            if !sess_change_sent {
+                let (frame_opt, _) = sync_session_change_wakeup_frame(
+                    ctx,
+                    wire.client_id,
+                    wire.deferred_ship_id,
+                    session,
+                    false,
+                    None,
+                );
+                if let Some(frame) = frame_opt {
+                    out_frames.push(crate::outbound_sequencer::OutFrame::SessionChange { frame });
+                    sess_change_sent = true;
+                }
+            }
             continue;
         }
-        if let Some(tn) =
-            build_typed_notification(ctx, event, id_type.as_deref(), args, scene_scope)
-        {
-            let (frame_opt, ev_opt) =
-                crate::outbound_scene_scope::gate_typed_notification_to_out_frame(wire.wire_state, tn);
-            if let Some(ev) = ev_opt {
-                record_sequencer_events(ctx, session.session_id, &[ev], None, false);
-            }
-            if let Some(frame) = frame_opt {
-                out_frames.push(frame);
-            }
+        let tn = build_typed_notification(event, id_type.as_deref(), args, scene_scope);
+        let (frame_opt, ev_opt) =
+            crate::outbound_scene_scope::gate_typed_notification_to_out_frame(wire.wire_state, tn);
+        if let Some(ev) = ev_opt {
+            record_sequencer_events(ctx, session.session_id, &[ev], None, false);
+        }
+        if let Some(frame) = frame_opt {
+            out_frames.push(frame);
         }
     }
     ctx.flight_recorder.record_wire_state(wire.wire_state);

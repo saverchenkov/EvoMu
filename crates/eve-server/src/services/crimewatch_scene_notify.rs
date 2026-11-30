@@ -5,7 +5,6 @@
 use crate::router::notify_registry::{BallparkScene, OnDamageMessage, OnDamageMessages};
 use crate::router::{NotificationTarget, ServerContext};
 use crate::services::fleet_social::stream_fleet_watchlist_damage;
-use crate::services::notify_emitters_combat_ess_progression::emit_damage_state_change_in_scene;
 use eve_proto::PyRep;
 
 #[allow(clippy::too_many_arguments)]
@@ -60,7 +59,7 @@ fn emit_damage_log_pair(
     );
 }
 
-/// Emits `OnDamageMessage`, `OnDamageMessages`, and `OnDamageStateChange` notifications to both attacker and victim (`feat:combat.damage-log`).
+/// Emits `OnDamageMessage` and `OnDamageMessages` notifications to both attacker and victim (`feat:combat.damage-log`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_combat_log_and_damage_state(
     ctx: &ServerContext,
@@ -156,15 +155,6 @@ pub(crate) fn emit_combat_log_and_damage_state(
                 "me",
             );
             emit_damage_log_pair(ctx, attacker_char_id, attacker_scene, hit_quality, attacker_dict);
-            emit_damage_state_change_in_scene(
-                ctx,
-                attacker_char_id,
-                target_ball_id,
-                shield_ratio,
-                armor_ratio,
-                hull_ratio,
-                attacker_scene,
-            );
         }
     }
     // Resolve active craft owner/pilot (`#1565`) only when the victim is currently undocked in
@@ -207,19 +197,6 @@ pub(crate) fn emit_combat_log_and_damage_state(
     };
     if let Some((vic_id, vic_sys, hit_piloted_ship)) = resolved_victim {
         let victim_scene_opt = ctx.ballpark_scene_for_char(vic_id, vic_sys);
-        if vic_id != attacker_char_id {
-            if let Some(victim_scene) = victim_scene_opt {
-                emit_damage_state_change_in_scene(
-                    ctx,
-                    vic_id,
-                    target_ball_id,
-                    shield_ratio,
-                    armor_ratio,
-                    hull_ratio,
-                    victim_scene,
-                );
-            }
-        }
         if hit_piloted_ship {
             stream_fleet_watchlist_damage(ctx, vic_id, shield_ratio, armor_ratio, hull_ratio);
         }

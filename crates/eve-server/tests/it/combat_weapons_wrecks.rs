@@ -620,10 +620,14 @@ async fn test_c2_missiles_drf_smartbombs_bombs_breacher_pods_damage_layers_and_s
     step_combat_system(&ctx, lowsec_sys_id, 5.0).await;
 
     // 5. Damage application layers (`feat:combat.damage-application-layers`) & Passive Shield Recharge (`feat:dogma.shield-recharge`)
-    // Verify combat log notifications (`OnDamageMessage`, `OnDamageMessages`, `OnDamageStateChange`) on attacker session
+    // Verify combat log notifications (`OnDamageMessage`) on attacker session and no standalone `OnDamageStateChange`
     assert!(
-        sess.notifications.iter().any(|(m, _)| m == "OnDamageMessage" || m == "OnDamageStateChange"),
-        "Attacker session must receive OnDamageMessage / OnDamageStateChange"
+        sess.notifications.iter().any(|(m, _)| m == "OnDamageMessage" || m == "OnDamageMessages"),
+        "Attacker session must receive OnDamageMessage / OnDamageMessages"
+    );
+    assert!(
+        !sess.notifications.iter().any(|(m, _)| m == "OnDamageStateChange"),
+        "Attacker session must not receive standalone MachoNet OnDamageStateChange"
     );
 
     // Verify non-linear passive shield recharge peaks around 25% shield capacity
@@ -1562,14 +1566,14 @@ pub(crate) mod gh1082_weapons_and_death {
 
     #[tokio::test]
     async fn turret_consumes_ammo_hits_on_activation_stops_when_empty() {
-        // parity: feat:modules.turret-projectile, feat:modules.turret-hybrid, feat:modules.turret-laser, notify:OnSpecialFX, notify:OnDamageMessage, notify:OnDamageStateChange, notify:OnGodmaShipEffect
+        // parity: feat:modules.turret-projectile, feat:modules.turret-hybrid, feat:modules.turret-laser, notify:OnSpecialFX, notify:OnDamageMessage, destiny:OnDamageStateChange, notify:OnGodmaShipEffect
         eve_testkit::attest(&[
             "feat:modules.turret-projectile",
             "feat:modules.turret-hybrid",
             "feat:modules.turret-laser",
             "notify:OnSpecialFX",
             "notify:OnDamageMessage",
-            "notify:OnDamageStateChange",
+            "destiny:OnDamageStateChange",
             "notify:OnGodmaShipEffect",
         ]);
 
@@ -1608,6 +1612,7 @@ pub(crate) mod gh1082_weapons_and_death {
         let _ = ctx.drain_notifications_for_char(ATT_CHAR);
         let _ = ctx.drain_notifications_for_char(VIC_CHAR);
         let _ = ctx.drain_notifications_for_char(OBS_CHAR);
+        let _ = sys.drain_observer_updates(vic_ship).await;
 
         // 2. Projectile AutoCannon with 1 round: immediate volley damage, start FX (repeat=1000, effects.ProjectileFired),
         //    and EffectAlreadyActive2 on duplicate activation.
@@ -1635,8 +1640,17 @@ pub(crate) mod gh1082_weapons_and_death {
         let att_n = ctx.drain_notifications_for_char(ATT_CHAR);
         let vic_n = ctx.drain_notifications_for_char(VIC_CHAR);
         let obs_n = ctx.drain_notifications_for_char(OBS_CHAR);
+        let (_, vic_destiny, _) = sys.drain_observer_updates(vic_ship).await.expect("victim destiny updates");
         assert!(att_n.iter().any(|n| n.event == "OnDamageMessage"), "shooter must receive OnDamageMessage");
-        assert!(vic_n.iter().any(|n| n.event == "OnDamageStateChange"), "target must receive OnDamageStateChange");
+        assert!(!vic_n.iter().any(|n| n.event == "OnDamageStateChange"), "target must not receive standalone MachoNet OnDamageStateChange");
+        assert!(
+            vic_destiny.iter().any(|e| matches!(
+                e,
+                eve_destiny::DestinyEvent::OnDamageStateChange { ball_id, shield_ratio, .. }
+                    if *ball_id == vic_ship && *shield_ratio < 1.0
+            )),
+            "target must receive DestinyEvent::OnDamageStateChange via Ballpark observer updates: {vic_destiny:?}"
+        );
         let start_fx = att_n.iter().find(|n| is_fx(n, ac_id, 1, Some("effects.ProjectileFired"), Some(185)))
             .expect("shooter must receive ProjectileFired start FX");
         assert_eq!(start_fx.args[10], PyRep::Integer(1000), "start FX repeat must be 1000");
