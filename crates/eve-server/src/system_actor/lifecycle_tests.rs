@@ -2319,6 +2319,7 @@ async fn g3q_r2_p1_01_pending_cold_probes_atomic_publish_view_guard_and_closed_r
         reg.cold_scanner_probes
             .read()
             .unwrap()
+            .by_system
             .get(&JITA_SYSTEM_ID)
             .is_some_and(|m| m.contains_key(&998_006)),
         "Closed handoff slot must immediately restore Cold probes into cold_scanner_probes"
@@ -2929,13 +2930,14 @@ async fn g3q_r4_p1_03_04_stopping_gate_waited_cold_epoch_handoff_and_empty_shutd
     reg.cold_scanner_probes
         .write()
         .unwrap()
+        .by_system
         .insert(SYS_B, HashMap::from([(998_403, make_probe_for_lifecycle_test(998_403, SYS_B))]));
     assert!(h_b.replace_scanner_probes_sync(HashMap::new()));
     let _ = h_b.step_manual(0.1).await;
     drop(h_b);
     assert!(reg.stop_system(SYS_B).await);
     assert!(
-        !reg.cold_scanner_probes.read().unwrap().contains_key(&SYS_B),
+        !reg.cold_scanner_probes.read().unwrap().by_system.contains_key(&SYS_B),
         "empty flush_shutdown_probes at >= replace_epoch must remove Cold entry instead of resurrecting 998_403"
     );
 }
@@ -2949,17 +2951,80 @@ async fn g3q_r6_p1_01_awaiting_publish_exit_after_published_live_preserves_cold_
     reg.cold_moon_probes
         .write()
         .unwrap()
+        .by_system
         .insert(JITA_SYSTEM_ID, vec![make_moon_for_lifecycle_test(998_502, JITA_SYSTEM_ID)]);
 
     reg.publish_closed_handle_with_mode_for_probe_test(JITA_SYSTEM_ID, true)
         .await;
 
     assert!(
-        reg.cold_scanner_probes.read().unwrap().get(&JITA_SYSTEM_ID).is_some_and(|m| m.contains_key(&998_501)),
+        reg.cold_scanner_probes.read().unwrap().by_system.get(&JITA_SYSTEM_ID).is_some_and(|m| m.contains_key(&998_501)),
         "AwaitingPublish exit after published_live=true must preserve Cold scanner probes"
     );
     assert!(
-        reg.cold_moon_probes.read().unwrap().get(&JITA_SYSTEM_ID).is_some_and(|v| v.iter().any(|p| p.probe_id == 998_502)),
+        reg.cold_moon_probes.read().unwrap().by_system.get(&JITA_SYSTEM_ID).is_some_and(|v| v.iter().any(|p| p.probe_id == 998_502)),
         "AwaitingPublish exit after published_live=true must preserve Cold moon probes"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g3q_r7_p1_01_mid_pass_rewake_restop_and_stopping_recovery() {
+    const SYS_B: SolarSystemId = 30_000_144;
+    let reg = new_test_registry_with_db(Arc::new(eve_db::WorldRepository::new_empty()));
+    let h_b = reg.wake_for_session_arrival_async(SYS_B, SessionArrivalWakeReason::Undock).await.unwrap();
+    let pause_b = |h: &SystemHandle| {
+        let g = TestGate::new();
+        let hook = Arc::clone(&g);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        h.cmd_tx.try_send(SystemCommand::TestAccess { op: super::commands::TestAccessOp::new(move |_, _| hook.enter_and_wait()), mutated: false, reply: tx }).unwrap();
+        (g, rx)
+    };
+    for clear in [false, true] {
+        let h_a = reg.wake_for_session_arrival_async(JITA_SYSTEM_ID, SessionArrivalWakeReason::Undock).await.unwrap();
+        let (g, rx) = pause_b(&h_b);
+        let gw = Arc::clone(&g);
+        tokio::task::spawn_blocking(move || gw.wait_until_entered()).await.unwrap();
+        let (r1, r2) = (Arc::clone(&reg), Arc::clone(&reg));
+        let t1 = tokio::task::spawn_blocking(move || {
+            let mut m = HashMap::from([(998_602, make_probe_for_lifecycle_test(998_602, SYS_B))]);
+            if !clear { m.insert(998_601, make_probe_for_lifecycle_test(998_601, JITA_SYSTEM_ID)); }
+            r1.replace_all_scanner_probes_sync(m);
+        });
+        for _ in 0..200 { if h_a.view().active_scanner_probes.contains_key(&998_601) != clear { break; } tokio::time::sleep(std::time::Duration::from_millis(5)).await; }
+        drop(h_a); assert!(reg.stop_system(JITA_SYSTEM_ID).await);
+        drop(reg.wake_for_session_arrival_async(JITA_SYSTEM_ID, SessionArrivalWakeReason::Undock).await.unwrap());
+        assert!(reg.stop_system(JITA_SYSTEM_ID).await);
+        g.release(); rx.await.unwrap(); t1.await.unwrap();
+        assert_eq!(reg.cold_scanner_probes.read().unwrap().by_system.get(&JITA_SYSTEM_ID).is_some_and(|m| m.contains_key(&998_601)), !clear);
+
+        let h_m = reg.wake_for_session_arrival_async(JITA_SYSTEM_ID, SessionArrivalWakeReason::Undock).await.unwrap();
+        let (gm, rxm) = pause_b(&h_b);
+        let gmw = Arc::clone(&gm);
+        tokio::task::spawn_blocking(move || gmw.wait_until_entered()).await.unwrap();
+        let t2 = tokio::task::spawn_blocking(move || {
+            let mut v = vec![make_moon_for_lifecycle_test(998_605, SYS_B)];
+            if !clear { v.push(make_moon_for_lifecycle_test(998_604, JITA_SYSTEM_ID)); }
+            r2.replace_all_moon_probes_sync(v);
+        });
+        for _ in 0..200 { if h_m.view().active_moon_probes.iter().any(|p| p.probe_id == 998_604) != clear { break; } tokio::time::sleep(std::time::Duration::from_millis(5)).await; }
+        drop(h_m); assert!(reg.stop_system(JITA_SYSTEM_ID).await);
+        drop(reg.wake_for_session_arrival_async(JITA_SYSTEM_ID, SessionArrivalWakeReason::Undock).await.unwrap());
+        assert!(reg.stop_system(JITA_SYSTEM_ID).await);
+        gm.release(); rxm.await.unwrap(); t2.await.unwrap();
+        assert_eq!(reg.cold_moon_probes.read().unwrap().by_system.get(&JITA_SYSTEM_ID).is_some_and(|v| v.iter().any(|p| p.probe_id == 998_604)), !clear);
+    }
+    reg.replace_all_scanner_probes_sync(HashMap::new());
+    let (sg, _srx) = pause_b(&h_b);
+    let sgw = Arc::clone(&sg);
+    tokio::task::spawn_blocking(move || sgw.wait_until_entered()).await.unwrap();
+    drop(h_b);
+    let r_stop = Arc::clone(&reg);
+    let stop_task = tokio::spawn(async move { r_stop.stop_system(SYS_B).await });
+    for _ in 0..100 { if reg.system_lifecycle_state(SYS_B) == SystemLifecycleState::Stopping { break; } tokio::time::sleep(std::time::Duration::from_millis(5)).await; }
+    let epoch = reg.scanner_probe_replace_epoch.load(std::sync::atomic::Ordering::Acquire);
+    make_scanner_probe_replace_recovery(SYS_B, Arc::downgrade(&reg.systems), Arc::clone(&reg.cold_scanner_probes), Arc::clone(&reg.scanner_probe_replace_epoch), Some(reg.scanner_probe_seq_refs()), 8)(make_scanner_probe_replace_cmd(HashMap::from([(998_610, make_probe_for_lifecycle_test(998_610, SYS_B))]), epoch));
+    assert!(!reg.cold_scanner_probes.read().unwrap().by_system.contains_key(&SYS_B));
+    sg.release(); assert!(stop_task.await.unwrap());
+    for _ in 0..100 { if reg.get_scanner_probe(998_610).is_some() { break; } tokio::time::sleep(std::time::Duration::from_millis(5)).await; }
+    assert!(reg.get_scanner_probe(998_610).is_some(), "Stopping gate wait must keep 998_610 after empty shutdown flush");
 }

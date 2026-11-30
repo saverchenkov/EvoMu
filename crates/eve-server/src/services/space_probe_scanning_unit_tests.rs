@@ -3441,8 +3441,8 @@ async fn probe_live_to_cold_to_live_continuity_and_zero_cold_wakes() {
 
     assert!(sys_h.view().active_scanner_probes.contains_key(&995_001));
     assert!(sys_h.view().active_moon_probes.iter().any(|p| p.probe_id == 995_002));
-    assert!(!ctx.systems.cold_scanner_probes.read().unwrap().contains_key(&live_sys));
-    assert!(!ctx.systems.cold_moon_probes.read().unwrap().contains_key(&live_sys));
+    assert!(!ctx.systems.cold_scanner_probes.read().unwrap().by_system.contains_key(&live_sys));
+    assert!(!ctx.systems.cold_moon_probes.read().unwrap().by_system.contains_key(&live_sys));
     assert!(ctx.systems.get_handle(cold_sys).is_none());
 
     // Snapshots and runtime persistence must not wake cold_sys.
@@ -3455,8 +3455,8 @@ async fn probe_live_to_cold_to_live_continuity_and_zero_cold_wakes() {
     drop(sys_h);
     assert!(ctx.systems.stop_system(live_sys).await);
     assert!(ctx.systems.get_handle(live_sys).is_none());
-    assert!(ctx.systems.cold_scanner_probes.read().unwrap().contains_key(&live_sys));
-    assert!(ctx.systems.cold_moon_probes.read().unwrap().contains_key(&live_sys));
+    assert!(ctx.systems.cold_scanner_probes.read().unwrap().by_system.contains_key(&live_sys));
+    assert!(ctx.systems.cold_moon_probes.read().unwrap().by_system.contains_key(&live_sys));
     assert_eq!(ctx.systems.snapshot_all_scanner_probes().len(), 2);
     assert_eq!(ctx.systems.snapshot_all_moon_probes().len(), 2);
     assert!(ctx.systems.get_handle(cold_sys).is_none());
@@ -3465,8 +3465,8 @@ async fn probe_live_to_cold_to_live_continuity_and_zero_cold_wakes() {
     let sys_h2 = ctx.systems.get_or_spawn(live_sys);
     assert!(sys_h2.view().active_scanner_probes.contains_key(&995_001));
     assert!(sys_h2.view().active_moon_probes.iter().any(|p| p.probe_id == 995_002));
-    assert!(!ctx.systems.cold_scanner_probes.read().unwrap().contains_key(&live_sys));
-    assert!(!ctx.systems.cold_moon_probes.read().unwrap().contains_key(&live_sys));
+    assert!(!ctx.systems.cold_scanner_probes.read().unwrap().by_system.contains_key(&live_sys));
+    assert!(!ctx.systems.cold_moon_probes.read().unwrap().by_system.contains_key(&live_sys));
     assert!(ctx.systems.get_handle(cold_sys).is_none());
 }
 
@@ -4104,6 +4104,7 @@ async fn g3q_r6_p0_01_negative_reservations_ignored_by_expiry_recovery_and_count
     assert!(ctx.systems.active_scanner_probes_for_char(char_id).is_empty());
     assert!(!ctx.systems.has_active_tracked_probes_for_char(char_id));
     assert!(!ctx.systems.has_scanner_probes_for_char_or_ship(char_id, Some(ship_id)));
+    assert!(ctx.systems.get_scanner_probe(res_ids[0]).is_none());
 
     // Overdue sweeps (per-char & cluster) must not claim reservations or mint cargo probes.
     let (ret1, lost1) = expire_overdue_probes_for_char(&ctx, char_id, now_unix).await;
@@ -4154,4 +4155,45 @@ async fn g3q_r6_p0_01_negative_reservations_ignored_by_expiry_recovery_and_count
     // Downtime drain clears reservations from map without returning negative IDs for persistence/cargo.
     assert!(ctx.systems.take_all_scanner_probes_sync().is_empty());
     assert!(ctx.systems.snapshot_all_scanner_probes().is_empty());
+
+    let pos_probe = |probe_id: i64, solar_system_id: u32, pos: [f64; 3]| ActiveScannerProbe {
+        probe_id, probe_type_id: 30_013, owner_char_id: char_id, ship_id, launcher_module_id: 710_881,
+        solar_system_id, position: pos, destination: [0.0; 3], range_step: 4, scan_range_m: 1_000_000.0,
+        base_sensor_strength: 40.0, max_flight_time_s: 3600.0, launched_at_unix: now_unix, state: 1, warp_end_ft: None,
+    };
+    let _ = ctx.systems.reserve_scanner_probe_slots_for_system_sync(sys_id, char_id, ship_id, 710_881, 30_013, 1, 8, Arc::clone(&ctx.next_probe_res_id)).unwrap();
+    crate::probe_test_helpers::seed_probe(&ctx, pos_probe(990_201, sys_id, [0.0; 3]));
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let bound = BoundObjectEntry {
+        bound_id: 993, session_id: sess.session_id, user_id: sess.user_id.unwrap_or(1),
+        character_id: char_id, service: "scanMgr".into(), object_id: sys_id as i64, oid_str: format!("scanMgr:{sys_id}"), ref_id: 993,
+    };
+    ctx.db.acquire_online_lock(1, sess.session_id, Some(char_id), true, ctx.now_unix_secs()).expect("online lock");
+    assert!(handle_scan_and_wormhole_extras(&ctx, &mut sess, Some(&bound), "scanMgr", "DestroyProbe", &[PyRep::Integer(990_201)], &kw).await.unwrap().is_ok());
+    assert!(ctx.drain_notifications_for_char(char_id).iter().any(|n| n.event == "OnScannerInfoRemoved"));
+    assert!(ctx.systems.take_all_scanner_probes_sync().is_empty());
+
+    let ab_sys = 32_000_001;
+    let ab_res = ctx.systems.reserve_scanner_probe_slots_for_system_sync(ab_sys, char_id, ship_id, 710_881, 30_013, 1, 8, Arc::clone(&ctx.next_probe_res_id)).unwrap()[0];
+    ctx.systems.mutate_scanner_probes_for_system_sync(ab_sys, move |m| { if let Some(p) = m.get_mut(&ab_res) { p.position = [0.0, 0.0, 200_000.0]; } });
+    crate::probe_test_helpers::seed_probe(&ctx, pos_probe(990_209, ab_sys, [0.0, 0.0, 200_000.0]));
+    crate::services::pve_abyssal_pylons::prune_out_of_bounds_abyssal_probes(&ctx, ab_sys);
+    let ab_snap = ctx.systems.snapshot_all_scanner_probes();
+    assert!(ab_snap.contains_key(&ab_res) && !ab_snap.contains_key(&990_209));
+    assert!(ctx.systems.take_all_scanner_probes_sync().is_empty());
+
+    crate::probe_test_helpers::seed_probe(&ctx, pos_probe(990_201, sys_id, [0.0; 3]));
+    let (stale_seq, ok1, stale_map) = ctx.systems.snapshot_all_scanner_probes_with_seq();
+    assert!(ok1 && stale_map.contains_key(&990_201));
+    ctx.systems.clear_all_scanner_probes_sync();
+    sync_scanner_probes_to_db(&ctx);
+    assert_eq!(apply_scanner_probe_snapshot_to_sp6_state(&ctx, stale_seq, true, stale_map), (false, false));
+    assert!(ctx.db.with_snapshot(|s| s.sp6_lifecycle.active_scanner_probes.is_empty()));
+
+    let (empty_seq, ok2, empty_map) = ctx.systems.snapshot_all_scanner_probes_with_seq();
+    assert!(ok2 && empty_map.is_empty());
+    crate::probe_test_helpers::seed_probe(&ctx, pos_probe(990_202, sys_id, [0.0; 3]));
+    sync_scanner_probes_to_db(&ctx);
+    assert_eq!(apply_scanner_probe_snapshot_to_sp6_state(&ctx, empty_seq, true, empty_map), (false, false));
+    assert!(ctx.db.with_snapshot(|s| s.sp6_lifecycle.active_scanner_probes.contains_key(&990_202)));
 }

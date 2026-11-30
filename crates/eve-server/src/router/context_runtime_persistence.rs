@@ -889,33 +889,8 @@ impl ServerContext {
         if self.db.is_write_locked_by_current_thread() {
             return;
         }
-        // Keep `sp6_lifecycle.active_scanner_probes` synchronized even when callers invoke
-        // `persist_server_runtime_to_db`/`sync_runtime_to_db` directly without `sync_scanner_probes_to_db`.
-        // Snapshot actor/Cold probe state BEFORE acquiring `self.db` to avoid `db (40) -> systems (10)` rank inversion.
-        let live_probes = self.systems.snapshot_all_scanner_probes();
-        let probes_differ = self.db.with_snapshot(|snap| {
-            let persisted = &snap.sp6_lifecycle.active_scanner_probes;
-            let live_count = live_probes
-                .values()
-                .filter(|p| p.probe_id > 0 && p.state >= 0)
-                .count();
-            if persisted.len() != live_count {
-                return true;
-            }
-            live_probes
-                .iter()
-                .filter(|(_, p)| p.probe_id > 0 && p.state >= 0)
-                .any(|(id, p)| persisted.get(id) != Some(p))
-        });
-        if probes_differ {
-            let live_probes = self.systems.snapshot_all_scanner_probes();
-            crate::sp6_lifecycle::with_mut_sp6_state(&self.db, |st| {
-                st.active_scanner_probes = live_probes
-                    .into_iter()
-                    .filter(|(_, p)| p.probe_id > 0 && p.state >= 0)
-                    .collect();
-            });
-        }
+        // Keep `sp6_lifecycle.active_scanner_probes` synchronized cleanly via shared sequence-guarded helper (`G3Q-R6-P1-03`).
+        let _ = crate::services::space_probe_scanning::sync_scanner_probes_into_sp6_state(self);
 
         let batch = collect_checkpoint_batch_from_ctx(self);
         let now_unix = current_unix_secs();

@@ -3028,8 +3028,9 @@ async fn handle_destroy_probe(
         prune_probe_ids_from_pending_scans(ctx, char_id, &destroyed_ids);
         sync_scanner_probes_to_db(ctx);
         let any_left = ctx.systems.read_scanner_probes_for_system_with(sys_id, |map| {
-            map.values()
-                .any(|p| p.owner_char_id == char_id && p.solar_system_id == sys_id && p.state >= 0)
+            map.values().any(|p| {
+                p.probe_id > 0 && p.owner_char_id == char_id && p.solar_system_id == sys_id && p.state >= 0
+            })
         });
         if !any_left {
             let _ = ctx.emit_typed(
@@ -3527,30 +3528,59 @@ pub fn tick_probe_warp_end(ctx: &ServerContext) {
     }
 }
 
+/// Applies `live_map` (captured at `snap_seq`) into `Sp6PersistedState` when not superseded.
+/// Returns `(applied, db_changed)` under `ctx.db` write lock (`G3Q-R6-P1-03`).
+pub(crate) fn apply_scanner_probe_snapshot_to_sp6_state(
+    ctx: &ServerContext,
+    snap_seq: u64,
+    quiescent: bool,
+    live_map: HashMap<i64, crate::router::ActiveScannerProbe>,
+) -> (bool, bool) {
+    let filtered: HashMap<i64, crate::router::ActiveScannerProbe> =
+        live_map.into_iter().filter(|(_, p)| p.probe_id > 0 && p.state >= 0).collect();
+    crate::sp6_lifecycle::with_mut_sp6_state(&ctx.db, |st| {
+        let prev = ctx.systems.last_persisted_scanner_probe_seq.load(std::sync::atomic::Ordering::Acquire);
+        if snap_seq < prev || (!quiescent && snap_seq == prev) {
+            return (false, false);
+        }
+        let changed = st.active_scanner_probes.len() != filtered.len()
+            || filtered.iter().any(|(id, p)| st.active_scanner_probes.get(id) != Some(p));
+        if changed {
+            st.active_scanner_probes = filtered.into();
+        }
+        ctx.systems.last_persisted_scanner_probe_seq.store(snap_seq, std::sync::atomic::Ordering::Release);
+        (true, changed)
+    })
+}
+
+/// Persists non-expired tracked scanner probes (`state >= 0`, `probe_id > 0`) into `Sp6PersistedState` (`G3Q-R6-P1-03`).
+pub(crate) fn sync_scanner_probes_into_sp6_state(ctx: &ServerContext) -> bool {
+    let mut any_changed = false;
+    for _ in 0..8 {
+        let (snap_seq, quiescent, live_map) = ctx.systems.snapshot_all_scanner_probes_with_seq();
+        let probes_differ = ctx.db.with_snapshot(|snap| {
+            let p = &snap.sp6_lifecycle.active_scanner_probes;
+            let live_count = live_map.values().filter(|pr| pr.probe_id > 0 && pr.state >= 0).count();
+            p.len() != live_count || live_map.iter().filter(|(_, pr)| pr.probe_id > 0 && pr.state >= 0).any(|(id, pr)| p.get(id) != Some(pr))
+        });
+        let prev_seq = ctx.systems.last_persisted_scanner_probe_seq.load(std::sync::atomic::Ordering::Acquire);
+        if probes_differ || (quiescent && snap_seq > prev_seq) {
+            let (applied, changed) = apply_scanner_probe_snapshot_to_sp6_state(ctx, snap_seq, quiescent, live_map);
+            any_changed |= changed;
+            if applied && ctx.systems.scanner_probe_mutation_seq.load(std::sync::atomic::Ordering::SeqCst) == snap_seq {
+                return any_changed;
+            }
+        } else if quiescent && ctx.systems.scanner_probe_mutation_seq.load(std::sync::atomic::Ordering::SeqCst) == snap_seq {
+            return any_changed;
+        }
+    }
+    any_changed
+}
+
 /// Persists non-expired tracked scanner probes (`state >= 0`) to `Sp6PersistedState`.
 /// Snapshots actor/Cold probe state outside `db` locks to preserve `systems (10) -> db (40)` rank order.
 pub(crate) fn sync_scanner_probes_to_db(ctx: &ServerContext) {
-    let live_map = ctx.systems.snapshot_all_scanner_probes();
-    let probes_differ = ctx.db.with_snapshot(|snap| {
-        let persisted = &snap.sp6_lifecycle.active_scanner_probes;
-        let live_count = live_map
-            .values()
-            .filter(|p| p.probe_id > 0 && p.state >= 0)
-            .count();
-        persisted.len() != live_count
-            || live_map
-                .iter()
-                .filter(|(_, p)| p.probe_id > 0 && p.state >= 0)
-                .any(|(id, p)| persisted.get(id) != Some(p))
-    });
-    if probes_differ {
-        let live_map = ctx.systems.snapshot_all_scanner_probes();
-        crate::sp6_lifecycle::with_mut_sp6_state(&ctx.db, |st| {
-            st.active_scanner_probes = live_map
-                .into_iter()
-                .filter(|(_, p)| p.probe_id > 0 && p.state >= 0)
-                .collect();
-        });
+    if sync_scanner_probes_into_sp6_state(ctx) {
         ctx.persist_server_runtime_to_db();
     }
 }

@@ -581,7 +581,7 @@ pub fn prune_out_of_bounds_abyssal_probes(ctx: &ServerContext, sys_id: SolarSyst
     let removed_probes: Vec<i64> = ctx.systems.mutate_scanner_probes_for_system_sync(sys_id, move |probes| {
         let mut removed = Vec::new();
         probes.retain(|&pid, pr| {
-            if pr.solar_system_id != sys_id {
+            if pid <= 0 || pr.solar_system_id != sys_id {
                 return true;
             }
             let center = room_centers.get(&pr.owner_char_id).copied().unwrap_or(DVec3::ZERO);

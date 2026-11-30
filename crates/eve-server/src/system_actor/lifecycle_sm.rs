@@ -180,7 +180,7 @@ enum GateKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GateResolution {
+pub(in crate::system_actor) enum GateResolution {
     Pending,
     Ready,
     SettledToCold,
@@ -297,7 +297,7 @@ impl LifecycleGate {
     /// Must only be invoked AFTER releasing `SystemRegistry::systems` and never while holding
     /// ranked locks or DB write locks (`R1-03`). Uses `block_in_place` on Tokio multi-thread
     /// workers and fails closed on `current_thread` runtimes (`BF-02`).
-    fn wait_for_slot_with_timeout(
+    pub(in crate::system_actor) fn wait_for_slot_with_timeout(
         &self,
         solar_system_id: SolarSystemId,
         timeout: Duration,
@@ -326,7 +326,7 @@ impl LifecycleGate {
         }
     }
 
-    async fn wait_async_with_timeout(
+    pub(in crate::system_actor) async fn wait_async_with_timeout(
         &self,
         solar_system_id: SolarSystemId,
         timeout: Duration,
@@ -1913,6 +1913,7 @@ impl SystemRegistry {
             }
             self.commit_staged_seed_claims(solar_system_id, staged_claims);
             self.fighter_persist.slot_for(solar_system_id).mark_live(generation);
+            let _probe_seq_guard = self.enter_scanner_probe_mutation_guard();
             let (cold_scanner, cold_moon, cold_scan_contexts, scanner_epoch, moon_epoch) =
                 self.drain_cold_probes_for_publish(solar_system_id);
             let adopted = crate::system_actor::types::AdoptedColdProbes {
