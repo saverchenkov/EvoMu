@@ -13,7 +13,7 @@ TRUTHY_ENV_VALUES = ("1", "true", "yes", "on")
 
 # Ratchet ceilings from #1539: both counts may only fall.
 MAX_BEHAVIOUR_GUARDS = 15
-MAX_BENIGN_USER_ERROR_MARKERS = 44
+MAX_BENIGN_USER_ERROR_MARKERS = 23
 
 CLASSIFICATION_SERVER_CAUSED = "server-caused"
 CLASSIFICATION_CLIENT_ONLY = "client-only"

@@ -244,7 +244,7 @@ class TestScenarioChecks(unittest.TestCase):
         self.assertFalse(ok5)
         self.assertEqual(fail_k5, "no_client_exception")
 
-        # Benign V24 fitting validation drag rejection does not fail no_client_exception
+        # Benign V24 fitting validation drag rejection does not fail no_client_exception when slots are confirmed full
         fr_benign_fit = {
             "action_ok": True,
             "flight_recorder": {
@@ -258,8 +258,59 @@ class TestScenarioChecks(unittest.TestCase):
                 }],
             },
         }
-        ok6, fail_k6, msg6 = playtester.evaluate_scenario_checks({"no_client_exception": True}, pre, post, fr_benign_fit)
+        post_full_fit = {
+            **post,
+            "ship_state": {
+                "hi_slots": 2,
+                "med_slots": 0,
+                "low_slots": 0,
+                "rig_slots": 0,
+                "modules": [{"item_id": 1, "flag_id": 27}, {"item_id": 2, "flag_id": 28}],
+            },
+        }
+        ok6, fail_k6, msg6 = playtester.evaluate_scenario_checks({"no_client_exception": True}, pre, post_full_fit, fr_benign_fit)
         self.assertTrue(ok6, (fail_k6, msg6))
+        # Fail closed when core rack capacities are incomplete/partial (#1539 Track 3c BF-T3C-R2-03)
+        post_partial_fit = {
+            **post,
+            "ship_state": {"hi_slots": 2, "modules": [{"item_id": 1, "flag_id": 27}, {"item_id": 2, "flag_id": 28}]},
+        }
+        ok6_partial, fail_k6_partial, _ = playtester.evaluate_scenario_checks({"no_client_exception": True}, pre, post_partial_fit, fr_benign_fit)
+        self.assertFalse(ok6_partial)
+        self.assertEqual(fail_k6_partial, "no_client_exception")
+        # Fail closed on non-slot FittingValidationFailed even when all racks are full (#1539 Track 3c BF-T3C-R2-03)
+        fr_non_slot_fit = {
+            "action_ok": True,
+            "flight_recorder": {
+                "macho_calls": [],
+                "log_exceptions": [{
+                    "headline": "Unhandled exception in <TaskletExt ctxt='fittingSlotController.OnDropData'>",
+                    "trace": (
+                        '  File "eve/client/script/ui/shared/fitting/fittingSlotController.py", line 10, in OnDropData\n'
+                        "UserError: ('CustomInfo', {'info': 'FittingValidationFailed: Rig size mismatch'})\n"
+                    ),
+                }],
+            },
+        }
+        ok6_nonslot, fail_k6_nonslot, _ = playtester.evaluate_scenario_checks({"no_client_exception": True}, pre, post_full_fit, fr_non_slot_fit)
+        self.assertFalse(ok6_nonslot)
+        self.assertEqual(fail_k6_nonslot, "no_client_exception")
+        # Fail closed when another rack has open capacity and rack isn't narrowed (#1539 Track 3c BF-T3C-03)
+        post_open_med = {
+            **post,
+            "ship_state": {
+                "hi_slots": 2,
+                "med_slots": 2,
+                "modules": [{"item_id": 1, "flag_id": 27}, {"item_id": 2, "flag_id": 28}],
+            },
+        }
+        ok6b, fail_k6b, _ = playtester.evaluate_scenario_checks({"no_client_exception": True}, pre, post_open_med, fr_benign_fit)
+        self.assertFalse(ok6b)
+        self.assertEqual(fail_k6b, "no_client_exception")
+        # Fail closed when fitting telemetry is absent (#1539 Track 3c)
+        ok7, fail_k7, _ = playtester.evaluate_scenario_checks({"no_client_exception": True}, pre, post, fr_benign_fit)
+        self.assertFalse(ok7)
+        self.assertEqual(fail_k7, "no_client_exception")
 
     def test_state_value_window_populated_charsel_and_space_navigation_checks(self):
         pre = {
@@ -836,8 +887,36 @@ class TestScenarioReviewFixes(unittest.TestCase):
             '  File "eve/client/script/ui/shared/fitting/fittingSlotController.py", line 188, in OnDropData\n'
             "UserError: ('CustomInfo', {'info': 'FittingValidationFailed: Invalid slot'})\n"
         )
-        self.assertFalse(playtester.PlaytesterBugOracle._is_unhandled_tasklet_traceback(fit_hl, fit_tb))
-        self.assertTrue(playtester.PlaytesterBugOracle.is_ignorable_client_traceback(fit_hl, fit_tb))
+        full_slots_state = {"ship_state": {"hi_slots": 2, "modules": [{"item_id": 1, "flag_id": 27}, {"item_id": 2, "flag_id": 28}]}}
+        open_slots_state = {"ship_state": {"hi_slots": 3, "med_slots": 2, "low_slots": 2, "modules": [{"item_id": 1, "flag_id": 27}]}}
+        invalid_rack_action = {"type": "fit", "item_rack": "rig"}
+        full_slots_with_rig_zero = {
+            "ship_state": {"hi_slots": 2, "rig_slots": 0, "modules": [{"item_id": 1, "flag_id": 27}, {"item_id": 2, "flag_id": 28}]}
+        }
+        self.assertFalse(
+            playtester.PlaytesterBugOracle._is_unhandled_tasklet_traceback(
+                fit_hl, fit_tb, ui_state=full_slots_with_rig_zero, action=invalid_rack_action
+            )
+        )
+        self.assertTrue(
+            playtester.PlaytesterBugOracle.is_ignorable_client_traceback(
+                fit_hl, fit_tb, ui_state=full_slots_with_rig_zero, action=invalid_rack_action
+            )
+        )
+        # Rack-mismatched flag_id vs item_rack also confirms 'Invalid slot'
+        self.assertFalse(
+            playtester.PlaytesterBugOracle._is_unhandled_tasklet_traceback(
+                fit_hl, fit_tb, ui_state=open_slots_state, action={"type": "fit", "flag_id": 27, "item_rack": "med"}
+            )
+        )
+        # Fail closed on 'Invalid slot' without bay_flag / item_rack (#1539 Track 3c BF-T3C-03)
+        self.assertTrue(playtester.PlaytesterBugOracle._is_unhandled_tasklet_traceback(fit_hl, fit_tb, ui_state=full_slots_state))
+        self.assertTrue(playtester.PlaytesterBugOracle._is_unhandled_tasklet_traceback(fit_hl, fit_tb, ui_state=None))
+        self.assertTrue(
+            playtester.PlaytesterBugOracle._is_unhandled_tasklet_traceback(
+                fit_hl, fit_tb, ui_state=open_slots_state, action={"type": "fit", "item_rack": "hi"}
+            )
+        )
 
         generic_hl = "Unhandled exception in <TaskletExt ctxt='genericSvc.DoThing'>"
         generic_tb = (
@@ -969,6 +1048,13 @@ class TestScenarioReviewFixes(unittest.TestCase):
                         "client_build": "9990001",
                         "session": {"charid": 90000001},
                         "inventory_state": {"cargo_capacity_m3": 100.0, "cargo_used_m3": 100.0, "cargo_free_m3": 0.0},
+                        "ship_state": {
+                            "hi_slots": 2,
+                            "med_slots": 0,
+                            "low_slots": 0,
+                            "rig_slots": 0,
+                            "modules": [{"item_id": 1, "flag_id": 27}, {"item_id": 2, "flag_id": 28}],
+                        },
                     },
                     "flight_recorder": {"macho_calls": [], "scatters_observed": [], "log_exceptions": [], "quasar_errors": [], "macho_exceptions": []},
                 }
@@ -1059,6 +1145,13 @@ class TestScenarioReviewFixes(unittest.TestCase):
                         "client_build": "9990001",
                         "session": {"charid": 90000001},
                         "inventory_state": {"cargo_capacity_m3": 100.0, "cargo_used_m3": 100.0, "cargo_free_m3": 0.0},
+                        "ship_state": {
+                            "hi_slots": 2,
+                            "med_slots": 0,
+                            "low_slots": 0,
+                            "rig_slots": 0,
+                            "modules": [{"item_id": 1, "flag_id": 27}, {"item_id": 2, "flag_id": 28}],
+                        },
                     },
                     "flight_recorder": {"macho_calls": [], "scatters_observed": [], "log_exceptions": [], "quasar_errors": [], "macho_exceptions": []},
                 }

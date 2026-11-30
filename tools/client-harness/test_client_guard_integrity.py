@@ -2853,8 +2853,8 @@ class TestTrack3StateCheckedUserErrorRejections(unittest.TestCase):
             "noammoloaded",
         )
         oracle = playtester.PlaytesterBugOracle
-        self.assertEqual(guard_registry.MAX_BENIGN_USER_ERROR_MARKERS, 44)
-        self.assertEqual(len(oracle.BENIGN_USER_ERROR_MARKERS), 44)
+        self.assertEqual(guard_registry.MAX_BENIGN_USER_ERROR_MARKERS, 23)
+        self.assertEqual(len(oracle.BENIGN_USER_ERROR_MARKERS), 23)
         retired_t3b = (
             "notenoughcpu",
             "notenoughpower",
@@ -2878,9 +2878,35 @@ class TestTrack3StateCheckedUserErrorRejections(unittest.TestCase):
             "outsidedockingperimeter",
             "dockingapproach",
         )
-        for marker in retired + retired_t3b:
+        retired_t3c = (
+            "inventorynotaccessible",
+            "dockingrequestdenied",
+            "alreadyhaveshipinstation",
+            "cannotplaceactiveshipinanotherhangar",
+            "targetnotfound",
+            "targetingfailed",
+            "invalidtarget",
+            "warpdestinationgone",
+            "cannot fire doomsday at own ship",
+            "lancefiringlockactive",
+            "notenoughdronebayspace",
+            "notenoughspecialbayspace",
+            "nodronemanagementabilitiesleft",
+            "incompatibleammo",
+            "cantfittomany",
+            "fittingvalidationfailed",
+            "fittinghasskillprerequisites",
+            "cannotrefitwithweaponstimer",
+            "skillprerequisitenotmet",
+            "queuecannotplaceskillbeforerequirements",
+            "skillalreadyknown",
+        )
+        for marker in retired + retired_t3b + retired_t3c:
             self.assertNotIn(marker, oracle.BENIGN_USER_ERROR_MARKERS)
             self.assertNotIn(marker, oracle.BENIGN_FLIGHT_FLOW_MARKERS)
+        for marker in retired_t3c:
+            self.assertIn(marker, oracle._STATE_CHECKED_USER_ERROR_ALIASES)
+            self.assertIn(oracle._STATE_CHECKED_USER_ERROR_ALIASES[marker], oracle._TRANSIENT_STATE_CHECKED_KEYS)
         self.assertNotIn("cantdockwhile", oracle.BENIGN_FLIGHT_FLOW_MARKERS)
         # Retired markers fail closed when ui_state is absent or empty.
         self.assertFalse(
@@ -3070,7 +3096,7 @@ class TestTrack3StateCheckedUserErrorRejections(unittest.TestCase):
                 {"error": "UserError('NotEnoughCargoSpace', {'volume': 50.0, 'available': 10.0})"},
                 {"inventory_state": {"cargo_capacity_m3": 100.0, "cargo_used_m3": 90.0, "cargo_free_m3": 10.0}},
                 {"inventory_state": {"cargo_capacity_m3": 100.0, "cargo_used_m3": 20.0, "cargo_free_m3": 80.0}},
-                None,
+                {"type": "move_cargo", "volume_m3": 50.0},
             ),
             (
                 "NoAmmoLoaded",
@@ -5175,6 +5201,3246 @@ class TestTrack3bStateCheckedUserErrorVerifiers(unittest.TestCase):
                 "UserError('CannotLoadNotEnoughCharges', {'chargeTypeID': 218})",
                 "",
                 ui_state={"inventory_state": {"cargo_item_quantities": {}}},
+            )
+        )
+
+
+class TestTrack3cStateCheckedUserErrorVerifiers(unittest.TestCase):
+    """Fail-closed Track 3c verifiers & zero-RPC Py2.7 hook telemetry checks (#1539)."""
+
+    def setUp(self) -> None:
+        self.oracle = playtester.PlaytesterBugOracle
+
+    def _assert_fail_closed(self, err_obj, confirming_state, neg_states, *, action=None, flight_recorder=None):
+        self.assertFalse(
+            self.oracle.is_expected_user_error(err_obj, "", ui_state=None, action=action, flight_recorder=flight_recorder),
+            f"Expected ui_state=None fail-closed for {err_obj!r}",
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(err_obj, "", ui_state={}, action=action, flight_recorder=flight_recorder),
+            f"Expected empty ui_state fail-closed for {err_obj!r}",
+        )
+        for idx, neg in enumerate(neg_states):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(err_obj, "", ui_state=neg, action=action, flight_recorder=flight_recorder),
+                f"Expected negative state #{idx} fail-closed for {err_obj!r}",
+            )
+        ok, det = self.oracle.classify_expected_user_error(
+            err_obj, "", ui_state=confirming_state, action=action, flight_recorder=flight_recorder
+        )
+        self.assertTrue(ok, f"Expected confirming state pass for {err_obj!r}: det={det!r}")
+        self.assertIsInstance(det, dict)
+        self.assertIs(det.get("verified"), True, det)
+        return det
+
+    def test_track3c_inventory_docking_and_ship_state_verifiers(self):
+        # 1. InventoryNotAccessible & inventory-RPC AccessDenied (non-inventory AccessDenied stays rejected!)
+        inacc_err = {
+            "service": "invbroker",
+            "method": "GetInventoryFromId",
+            "args": "(88001,)",
+            "error": "UserError('AccessDenied', {})",
+        }
+        self._assert_fail_closed(
+            inacc_err,
+            {
+                "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                "space": {"in_space": True, "nearby_balls": [{"item_id": 88001, "category_id": 2, "group_id": 12, "distance_m": 4500.0}]},
+            },
+            [
+                # Active ship itself MUST fail closed!
+                {
+                    "session": {"charid": 42, "shipid": 88001, "solarsystemid": 30000142},
+                    "space": {"in_space": True, "ballpark_ready": True, "nearby_balls": []},
+                },
+                # Own container within 2500m MUST fail closed!
+                {
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {"in_space": True, "ballpark_ready": True, "nearby_balls": [{"item_id": 88001, "owner_id": 42, "distance_m": 1200.0}]},
+                },
+            ],
+        )
+        non_inv_access_denied = {
+            "service": "walletMgr",
+            "method": "GiveCash",
+            "args": "(88001, 100.0)",
+            "error": "UserError('AccessDenied', {})",
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                non_inv_access_denied,
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {"in_space": True, "ballpark_ready": True, "nearby_balls": [{"item_id": 88001, "distance_m": 4500.0}]},
+                },
+            )
+        )
+        self._assert_fail_closed(
+            {"service": "invbroker", "method": "GetInventoryFromId", "args": "(88002,)", "error": "UserError('InventoryNotAccessible', {})"},
+            {
+                "session": {"charid": 42, "stationid": 60003760},
+                "inventory_state": {
+                    "hangar_item_count": 1,
+                    "hangar_containers_seen": ["StationHangar"],
+                    "station_inventory_complete": True,
+                    "item_metadata_truncated": False,
+                    "item_metadata_by_id": {"555": {"type_id": 34}},
+                },
+            },
+            [
+                {"session": {"charid": 42, "stationid": 60003760, "shipid": 88002}},
+                {"session": {"charid": 42, "stationid": 88002}},
+            ],
+        )
+
+        # 2. DockingRequestDenied
+        dock_err = {"service": "station", "method": "Dock", "args": "(60003760,)", "error": "UserError('DockingRequestDenied', {})"}
+        self._assert_fail_closed(
+            dock_err,
+            {
+                "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                "space": {
+                    "in_space": True,
+                    "security_status": 0.9,
+                    "nearby_balls": [{"item_id": 60003760, "category_id": 3, "group_id": 15, "distance_m": 1000.0}],
+                },
+                "ship_state": {"ship_group_id": 25},
+                "timers_state": {"criminal_timer_active": True},
+            },
+            [
+                # Normal subcap without timers at NPC station MUST fail closed
+                {
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {
+                        "in_space": True,
+                        "nearby_balls": [{"item_id": 60003760, "category_id": 3, "group_id": 15, "distance_m": 1000.0}],
+                    },
+                    "ship_state": {"ship_group_id": 25},
+                    "timers_state": {"criminal_timer_active": False, "weapons_timer_active": False},
+                },
+            ],
+        )
+        # Capital ship at NPC station is also confirmed denial
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                dock_err,
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {
+                        "in_space": True,
+                        "nearby_balls": [{"item_id": 60003760, "category_id": 3, "group_id": 15, "distance_m": 1000.0}],
+                    },
+                    "ship_state": {"ship_group_id": 659},
+                },
+            )
+        )
+
+        # 3. AlreadyHaveShipInStation
+        self._assert_fail_closed(
+            "UserError('AlreadyHaveShipInStation', {})",
+            {
+                "session": {"charid": 42, "stationid": 60003760, "shipid": 1001},
+                "space": {"in_space": False},
+                "inventory_state": {"hangar_has_corvette": True, "hangar_ship_group_ids": [237]},
+            },
+            [
+                {
+                    "session": {"charid": 42, "stationid": 60003760, "shipid": 1001},
+                    "space": {"in_space": False},
+                    "inventory_state": {"hangar_has_corvette": False, "hangar_ship_group_ids": [25]},
+                },
+            ],
+        )
+
+        # 4. CannotPlaceActiveShipInAnotherHangar
+        self._assert_fail_closed(
+            {"service": "invbroker", "method": "Add", "args": "(1001,)", "error": "UserError('CannotPlaceActiveShipInAnotherHangar', {})"},
+            {"session": {"charid": 42, "shipid": 1001, "stationid": 60003760}},
+            [
+                {"session": {"charid": 42, "shipid": 2002, "stationid": 60003760}},
+            ],
+        )
+
+    def test_track3c_targeting_warp_and_combat_verifiers(self):
+        # 5. TargetNotFound
+        self._assert_fail_closed(
+            {"service": "target", "method": "AddTarget", "args": "(99001,)", "error": "UserError('TargetNotFound', {})"},
+            {
+                "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                "space": {"in_space": True, "ballpark_ready": True, "nearby_balls": []},
+                "locked_targets": [],
+            },
+            [
+                # Still present in grid -> fail closed
+                {
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {"in_space": True, "ballpark_ready": True, "nearby_balls": [{"item_id": 99001, "distance_m": 8000.0}]},
+                    "locked_targets": [],
+                },
+            ],
+        )
+
+        # 6. TargetingFailed + wire alias UnableToTarget (must reject if already locked #749!)
+        self._assert_fail_closed(
+            {"service": "target", "method": "AddTarget", "args": "(99002,)", "error": "UserError('UnableToTarget', {})"},
+            {
+                "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                "space": {
+                    "in_space": True,
+                    "ego": {},
+                    "nearby_balls": [{"item_id": 99002, "distance_m": 12000.0}],
+                },
+                "ship_state": {"max_locked_targets": 2, "max_target_range_m": 40000.0},
+                "locked_targets": [9001, 9002],
+            },
+            [
+                {
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {
+                        "in_space": True,
+                        "ego": {},
+                        "nearby_balls": [{"item_id": 99002, "distance_m": 12000.0}],
+                    },
+                    "ship_state": {"max_locked_targets": 4, "max_target_range_m": 40000.0},
+                    "locked_targets": [9001],
+                },
+                # Already locked MUST fail closed (#749)
+                {
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {
+                        "in_space": True,
+                        "ego": {"is_cloaked": True},
+                        "nearby_balls": [{"item_id": 99002, "distance_m": 12000.0}],
+                    },
+                    "ship_state": {"max_locked_targets": 4, "max_target_range_m": 40000.0},
+                    "locked_targets": [99002],
+                },
+            ],
+        )
+
+        # 7. InvalidTarget (including self-target / mining laser on non-asteroid)
+        self._assert_fail_closed(
+            {"error": "UserError('InvalidTargetForModule', {'targetID': 7701})"},
+            {
+                "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                "space": {"in_space": True, "nearby_balls": [{"item_id": 7701, "category_id": 6, "group_id": 25, "distance_m": 5000.0}]},
+                "ship_state": {"modules": [{"item_id": 501, "group_id": 54, "name": "Miner I"}]},
+            },
+            [
+                {
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {"in_space": True, "nearby_balls": [{"item_id": 7701, "category_id": 25, "group_id": 450, "distance_m": 5000.0}]},
+                    "ship_state": {"modules": [{"item_id": 501, "group_id": 54, "name": "Miner I"}]},
+                },
+            ],
+            action={"type": "activate_module", "target": "ModuleButton_501", "target_id": 7701},
+        )
+
+        # 8. WarpDestinationGone & wire InvalidWarpDestination
+        self._assert_fail_closed(
+            {"service": "michelle", "method": "CmdWarpToStuff", "args": "('item', 44001, 0.0)", "error": "UserError('InvalidWarpDestination', {})"},
+            {
+                "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                "space": {"in_space": True, "ballpark_ready": True, "nearby_balls": []},
+                "bookmarks_state": {"count": 0, "names": [], "items": [], "truncated": False},
+            },
+            [
+                {
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {"in_space": True, "ballpark_ready": True, "nearby_balls": [{"item_id": 44001, "distance_m": 250000.0}]},
+                    "bookmarks_state": {"count": 0, "names": [], "items": [], "truncated": False},
+                },
+            ],
+        )
+
+        # 9. CannotFireDoomsdayAtOwnShip ("Cannot fire doomsday at own ship")
+        self._assert_fail_closed(
+            {"service": "dogmaIM", "method": "Activate", "args": "(501, 'doomsday', 1001)", "error": "UserError('CustomInfo', {'info': 'Cannot fire doomsday at own ship'})"},
+            {"session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142}, "space": {"in_space": True}},
+            [{"session": {"charid": 42, "shipid": 2002, "solarsystemid": 30000142}, "space": {"in_space": True}}],
+        )
+
+        # 10. LanceFiringLockActive
+        self._assert_fail_closed(
+            "UserError('LanceFiringLockActive', {})",
+            {"session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142}, "space": {"in_space": True, "ego": {"lance_caster_lock": True}}, "timers_state": {"lance_firing_lock_active": True}},
+            [{"session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142}, "space": {"in_space": True, "ego": {"lance_caster_lock": True}}, "timers_state": {"lance_firing_lock_active": False}}],
+        )
+
+    def test_track3c_fitting_drone_bay_and_refit_verifiers(self):
+        # 11. NotEnoughDroneBaySpace
+        self._assert_fail_closed(
+            "UserError('NotEnoughDroneBaySpace', {'volume': 25.0, 'available': 10.0})",
+            {"inventory_state": {"drone_bay_capacity_m3": 25.0, "drone_bay_used_m3": 15.0, "drone_bay_free_m3": 10.0}},
+            [{"inventory_state": {"drone_bay_capacity_m3": 50.0, "drone_bay_used_m3": 15.0, "drone_bay_free_m3": 35.0}}],
+            action={"type": "move_drone", "volume_m3": 25.0},
+        )
+
+        # 12. NotEnoughSpecialBaySpace
+        self._assert_fail_closed(
+            {"service": "invbroker", "method": "Add", "args": "(701, 1001, 134)", "error": "UserError('NotEnoughSpecialBaySpace', {'volume': 6000.0, 'available': 5000.0})"},
+            {
+                "inventory_state": {
+                    "special_bays": {"134": {"flag_id": 134, "capacity_m3": 10000.0, "used_m3": 5000.0, "free_m3": 5000.0}},
+                    "item_metadata_by_id": {"701": {"type_id": 34, "unit_volume_m3": 6000.0, "quantity": 1}},
+                }
+            },
+            [
+                {
+                    "inventory_state": {
+                        "special_bays": {"134": {"flag_id": 134, "capacity_m3": 15000.0, "used_m3": 5000.0, "free_m3": 10000.0}},
+                        "item_metadata_by_id": {"701": {"type_id": 34, "unit_volume_m3": 6000.0, "quantity": 1}},
+                    }
+                }
+            ],
+        )
+
+        # 13. NoDroneManagementAbilitiesLeft (including launch_count exceeding remaining slots)
+        self._assert_fail_closed(
+            {"service": "michelle", "method": "LaunchDrones", "args": "([801, 802, 803],)", "error": "UserError('NoDroneManagementAbilitiesLeft', {})"},
+            {
+                "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                "space": {"in_space": True, "active_drones_count": 3},
+                "ship_state": {"ship_id": 1001, "max_active_drones": 5},
+            },
+            [
+                {
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {"in_space": True, "active_drones_count": 1},
+                    "ship_state": {"ship_id": 1001, "max_active_drones": 5},
+                },
+            ],
+        )
+
+        # 14. IncompatibleAmmo
+        self._assert_fail_closed(
+            {"service": "dogmaIM", "method": "LoadAmmo", "args": "(1001, [501], 24519)", "error": "UserError('IncompatibleAmmo', {})"},
+            {
+                "ship_state": {"modules": [{"item_id": 501, "takes_charge": True, "charge_size": 1, "charge_group_ids": [85]}]},
+            },
+            [
+                {
+                    "ship_state": {"modules": [{"item_id": 501, "takes_charge": True, "charge_size": 3, "charge_group_ids": [85]}]},
+                },
+            ],
+            action={"type": "load_ammo", "charge_group_id": 85, "charge_size": 3},
+        )
+        # Also confirm incompatible charge group rejects cleanly and compatible charge fails closed
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                {"service": "dogmaIM", "method": "LoadAmmo", "args": "(1001, [501], 24519)", "error": "UserError('IncompatibleAmmo', {})"},
+                "",
+                ui_state={"ship_state": {"modules": [{"item_id": 501, "takes_charge": True, "charge_size": 1, "charge_group_ids": [85]}]}},
+                action={"type": "load_ammo", "charge_group_id": 86, "charge_size": 1},
+            )
+        )
+
+        # 15. CantFitToMany
+        self._assert_fail_closed(
+            {"error": "UserError('MaxGroupFittedExceeded', {'groupID': 60})"},
+            {"ship_state": {"modules": [{"item_id": 501, "group_id": 60, "max_group_fitted": 1}]}},
+            [{"ship_state": {"modules": [{"item_id": 501, "group_id": 60, "max_group_fitted": 2}]}}],
+            action={"type": "fit", "group_id": 60},
+        )
+
+        # 16. FittingValidationFailed (calibration + slots)
+        self._assert_fail_closed(
+            "UserError('CustomInfo', {'info': 'FittingValidationFailed: Insufficient calibration'})",
+            {"ship_state": {"upgrade_capacity": 400.0, "upgrade_load": 400.0, "modules": []}},
+            [{"ship_state": {"upgrade_capacity": 400.0, "upgrade_load": 100.0, "modules": []}}],
+        )
+
+        # 17. FittingHasSkillPrerequisites
+        self._assert_fail_closed(
+            "UserError('FittingHasSkillPrerequisites', {})",
+            {"fitting_item_required_skills": {"3300": 4}, "skills_state": {"trained_skill_levels": {"3300": 2}}},
+            [{"fitting_item_required_skills": {"3300": 4}, "skills_state": {"trained_skill_levels": {"3300": 5}}}],
+        )
+
+        # 18. CannotRefitWithWeaponsTimer (must fail closed docked or idle!)
+        self._assert_fail_closed(
+            "UserError('CannotRefitWithWeaponsTimer', {})",
+            {
+                "session": {"charid": 42, "solarsystemid": 30000142, "shipid": 1001},
+                "space": {"in_space": True},
+                "timers_state": {"weapons_timer_active": True, "weapons_timer_state": 102},
+            },
+            [
+                {
+                    "session": {"charid": 42, "stationid": 60003760, "shipid": 1001},
+                    "space": {"in_space": False},
+                    "timers_state": {"weapons_timer_active": True, "weapons_timer_state": 102},
+                },
+                {
+                    "session": {"charid": 42, "solarsystemid": 30000142, "shipid": 1001},
+                    "space": {"in_space": True},
+                    "timers_state": {"weapons_timer_active": True, "weapons_timer_state": 100},
+                },
+            ],
+        )
+
+    def test_track3c_skills_verifiers_and_flight_recorder_enforcement(self):
+        # 19. SkillPrerequisiteNotMet
+        self._assert_fail_closed(
+            "UserError('SkillPrerequisiteNotMet', {})",
+            {"skills_state": {"trained_skill_levels": {"3300": 2}, "skill_required_skills": {"3301": {"3300": 3}}}},
+            [{"skills_state": {"trained_skill_levels": {"3300": 4}, "skill_required_skills": {"3301": {"3300": 3}}}}],
+            action={"skill_type_id": 3301},
+        )
+
+        # 20. QueueCannotPlaceSkillBeforeRequirements
+        self._assert_fail_closed(
+            "UserError('QueueCannotPlaceSkillBeforeRequirements', {})",
+            {
+                "skills_state": {
+                    "trained_skill_levels": {"3300": 1},
+                    "queue_len": 0,
+                    "queue_items": [],
+                    "skill_required_skills": {"3301": {"3300": 3}},
+                }
+            },
+            [
+                {
+                    "skills_state": {
+                        "trained_skill_levels": {"3300": 1},
+                        "queue_len": 1,
+                        "queue_items": [{"type_id": 3300, "level": 3}],
+                        "skill_required_skills": {"3301": {"3300": 3}},
+                    }
+                },
+            ],
+            action={"skill_type_id": 3301, "queue_position": 1},
+        )
+
+        # 21. SkillAlreadyKnown (and SkillAlreadyInjected alias)
+        self._assert_fail_closed(
+            {"service": "skills", "method": "InjectSkillIntoBrain", "args": "([701],)", "error": "UserError('SkillAlreadyInjected', {})"},
+            {
+                "skills_state": {"trained_skill_levels": {"3300": 1}, "injected_skill_types": [3300]},
+                "inventory_state": {"item_metadata_by_id": {"701": {"type_id": 3300}}},
+            },
+            [
+                {
+                    "skills_state": {"trained_skill_levels": {"3300": 1}, "injected_skill_types": [3300]},
+                    "inventory_state": {"item_metadata_by_id": {"701": {"type_id": 3305}}},
+                },
+            ],
+        )
+
+        # Flight recorder analyzer MUST flag unverified retired errors (no BENIGN_FLIGHT_FLOW_MARKERS leak)
+        for unv_code in (
+            "SkillAlreadyKnown",
+            "TargetNotFound",
+            "DockingRequestDenied",
+            "CantFitToMany",
+        ):
+            calls = [
+                {"service": "svc", "method": "Op", "seq": 50 + idx, "ts": 500.0 + idx, "status": "ERR", "error": f"UserError('{unv_code}', {{}})"}
+                for idx in range(4)
+            ]
+            anoms = self.oracle.analyze_flight_recorder_anomalies(calls, ui_state=None)
+            self.assertEqual(len(anoms), 1, unv_code)
+            self.assertEqual(anoms[0]["kind"], "flight_recorder_rpc_anomaly", unv_code)
+
+    def test_track3c_hook_collects_drone_special_bay_hangar_ship_and_dogma_fields(self):
+        hook = _load_py2_harness_module("evomu_playtester_hook.py", stub_helpers=True)
+        get_inv_mock = mock.Mock(side_effect=AssertionError("GetInventoryFromId must never be called"))
+
+        ship_id = 2002
+        char_id = 42
+
+        class _FakeItem(object):
+            def __init__(self, itemID, typeID, locationID, flagID, categoryID=None, groupID=None, quantity=1, attrs=None):
+                self.itemID = itemID
+                self.typeID = typeID
+                self.locationID = locationID
+                self.flagID = flagID
+                if categoryID is not None:
+                    self.categoryID = categoryID
+                if groupID is not None:
+                    self.groupID = groupID
+                self.quantity = quantity
+                for k, v in (attrs or {}).items():
+                    setattr(self, k, v)
+
+        ship_obj = _FakeItem(
+            ship_id,
+            587,
+            30000142,
+            0,
+            categoryID=6,
+            groupID=25,
+            attrs={
+                "charge": 100.0,
+                "capacitorCapacity": 200.0,
+                "maxLockedTargets": 6,
+                "hiSlots": 4,
+                "medSlots": 3,
+                "lowSlots": 3,
+                "rigSlots": 3,
+                "turretSlotsLeft": 1,
+                "launcherSlotsLeft": 1,
+                "upgradeCapacity": 400.0,
+                "upgradeLoad": 150.0,
+                "droneCapacity": 25.0,
+                "droneBandwidth": 25.0,
+                "droneBandwidthUsed": 10.0,
+            },
+        )
+        char_obj = _FakeItem(char_id, 1373, 60003760, 0, attrs={"maxLockedTargets": 4, "maxActiveDrones": 3})
+        dcu_mod = _FakeItem(
+            5501,
+            2048,
+            ship_id,
+            11,
+            categoryID=7,
+            groupID=60,
+            attrs={"maxGroupFitted": 1, "maxTypeFitted": 1, "requiredSkill1": 3392, "requiredSkill1Level": 1},
+        )
+        turret_mod = _FakeItem(
+            5502,
+            561,
+            ship_id,
+            27,
+            categoryID=7,
+            groupID=55,
+            attrs={"capacity": 10.0, "chargeSize": 1, "chargeGroup1": 85},
+        )
+        rig_mod = _FakeItem(5503, 31790, ship_id, 92, categoryID=7, groupID=773, attrs={})
+
+        class _StateMgr:
+            invItems = {ship_id: ship_obj, char_id: char_obj, 5501: dcu_mod, 5502: turret_mod, 5503: rig_mod}
+
+            def GetAttribute(self, iid, attr_name):
+                rec = self.invItems.get(iid)
+                return getattr(rec, attr_name, None) if rec is not None else None
+
+            def GetType(self, tid):
+                if tid == 3301:
+                    return types.SimpleNamespace(requiredSkill1=3300, requiredSkill1Level=3)
+                return None
+
+        sm_mgr = _StateMgr()
+        fake_godma = types.SimpleNamespace(stateManager=sm_mgr)
+
+        class _ListedCont(object):
+            def __init__(self, listed, items, caps_by_flag):
+                self.listed = listed
+                self.cachedItems = {i.itemID: i for i in items}
+                self._caps = caps_by_flag
+
+            def GetCapacity(self, flag=None):
+                c, u = self._caps[flag]
+                return types.SimpleNamespace(capacity=c, used=u)
+
+        cargo_cont = _ListedCont({5, 87, 134}, [
+            _FakeItem(701, 218, ship_id, 5, categoryID=8, groupID=85, quantity=10, attrs={"volume": 0.01}),
+            _FakeItem(702, 2454, ship_id, 87, categoryID=18, groupID=100, quantity=2, attrs={"volume": 5.0}),
+            _FakeItem(703, 1230, ship_id, 134, categoryID=25, groupID=450, quantity=100, attrs={"volume": 0.1}),
+        ], {5: (100.0, 0.1), 87: (25.0, 10.0), 134: (5000.0, 10.0)})
+        hangar_cont = _ListedCont({4}, [
+            _FakeItem(801, 588, 60003760, 4, categoryID=6, groupID=237, quantity=1),
+        ], {})
+        fake_ic = types.SimpleNamespace(
+            inventories={(ship_id, None): cargo_cont, (60003760, 4): hangar_cont},
+            GetInventoryFromId=get_inv_mock,
+        )
+        fake_slims = {
+            ship_id: types.SimpleNamespace(itemID=ship_id, typeID=587, groupID=25, categoryID=6),
+            9001: types.SimpleNamespace(itemID=9001, typeID=2454, groupID=100, categoryID=18, ownerID=char_id, controllerID=ship_id),
+            9002: types.SimpleNamespace(itemID=9002, typeID=2454, groupID=100, categoryID=18, ownerID=99999),
+            9003: types.SimpleNamespace(itemID=9003, typeID=587, groupID=25, categoryID=6, name="CloakedShip", isCloaked=True),
+        }
+        fake_balls = {k: types.SimpleNamespace(id=k, mode=0, radius=20.0, x=100.0, y=0.0, z=0.0, isCloaked=(k == 9003)) for k in fake_slims}
+        fake_michelle = types.SimpleNamespace(
+            GetBallpark=lambda: types.SimpleNamespace(balls=fake_balls, slimItems=fake_slims, ego=ship_id, GetBall=lambda k: fake_balls.get(k))
+        )
+        fake_queue = [types.SimpleNamespace(trainingTypeID=3301 if i == 11 else 3300, trainingToLevel=1) for i in range(15)]
+        fake_sk = types.SimpleNamespace(GetSkills=lambda: {3300: types.SimpleNamespace(trainedSkillLevel=2, trainedSkillPoints=1415.0)})
+        fake_sq = types.SimpleNamespace(GetQueue=lambda: fake_queue)
+        fake_fx = types.SimpleNamespace(GetAllBallActivationNames=lambda _sid: ["effects.Cloaking", "effects.Lance"])
+        fake_cw = types.SimpleNamespace(HaveWeaponsTimer=lambda: True, GetWeaponsTimers=lambda: (101, 0), IsCriminal=lambda: True)
+        fake_blue = types.SimpleNamespace(os=types.SimpleNamespace(GetSimTime=lambda: 100000000))
+        fake_sm = types.SimpleNamespace(
+            services={
+                "godma": fake_godma,
+                "invCache": fake_ic,
+                "michelle": fake_michelle,
+                "skills": fake_sk,
+                "skillqueue": fake_sq,
+                "fxSequencer": fake_fx,
+                "crimewatchSvc": fake_cw,
+            },
+            GetService=lambda name: fake_sm.services.get(name),
+        )
+        sess = types.SimpleNamespace(
+            userid=1, charid=char_id, shipid=ship_id, stationid=None, structureid=None, solarsystemid=30000142, mutating=False
+        )
+        # Re-point hangar container key to active ship/station so hangar check runs when stationid set too, first in-space snapshot:
+        with mock.patch.dict(builtins.__dict__, {"session": sess, "sm": fake_sm}, clear=False), \
+             mock.patch.dict(sys.modules, {"blue": fake_blue, "uthread": None}, clear=False), \
+             mock.patch.object(hook, "__builtin__", types.SimpleNamespace(session=sess, sm=fake_sm)), \
+             mock.patch.object(hook, "_get_uicore", return_value=None):
+            snap = hook._get_state_snapshot(fake_sm)
+
+        get_inv_mock.assert_not_called()
+        ss = snap["ship_state"]
+        self.assertEqual(ss["ship_group_id"], 25)
+        self.assertEqual(ss["max_locked_targets"], 4)
+        self.assertEqual(ss["max_active_drones"], 3)
+        self.assertEqual(ss["hi_slots"], 4)
+        self.assertEqual(ss["rig_slots"], 3)
+        self.assertEqual(ss["upgrade_capacity"], 400.0)
+        self.assertEqual(ss["upgrade_load"], 150.0)
+        mods = {m["item_id"]: m for m in ss["modules"]}
+        self.assertEqual(mods[5501]["max_group_fitted"], 1)
+        self.assertEqual(mods[5501]["required_skills"], {"3392": 1})
+        self.assertEqual(mods[5502]["charge_size"], 1)
+        self.assertEqual(mods[5502]["charge_group_ids"], [85])
+        self.assertIn(5503, mods)
+        self.assertEqual(snap["space"]["active_drones_count"], 1)
+        self.assertIs(snap["space"]["ego"]["is_cloaked"], True)
+        self.assertIs(snap["space"]["ego"]["lance_caster_lock"], True)
+        self.assertIs(snap["timers_state"]["criminal_timer_active"], True)
+        self.assertIs(snap["timers_state"]["lance_firing_lock_active"], True)
+        self.assertEqual(len(snap["skills_state"]["queue_items"]), 15)
+        self.assertIn(3300, snap["skills_state"]["injected_skill_types"])
+        self.assertEqual(snap["skills_state"]["skill_required_skills"]["3301"], {"3300": 3})
+        inv = snap["inventory_state"]
+        self.assertEqual(inv["drone_bay_free_m3"], 15.0)
+        self.assertEqual(inv["special_bays"]["134"]["free_m3"], 4990.0)
+
+        # Docked snapshot collects hangar_has_corvette and hangar_ship_group_ids
+        sess_dock = types.SimpleNamespace(userid=1, charid=char_id, shipid=ship_id, stationid=60003760, structureid=None, solarsystemid=None, mutating=False)
+        with mock.patch.dict(builtins.__dict__, {"session": sess_dock, "sm": fake_sm}, clear=False), \
+             mock.patch.dict(sys.modules, {"blue": fake_blue, "uthread": None}, clear=False), \
+             mock.patch.object(hook, "__builtin__", types.SimpleNamespace(session=sess_dock, sm=fake_sm)), \
+             mock.patch.object(hook, "_get_uicore", return_value=None):
+            snap_dock = hook._get_state_snapshot(fake_sm)
+        self.assertIs(snap_dock["inventory_state"]["hangar_has_corvette"], True)
+        self.assertIn(237, snap_dock["inventory_state"]["hangar_ship_group_ids"])
+
+    def test_track3c_r1_review_regressions_bf_t3c_01_to_08_and_p2(self):
+        # BF-T3C-01 + P2-8: DockingRequestDenied requires active blocking module (not passive/offline),
+        # excludes Capsules (group 29), and checks security_status >= 0.45 for criminal timers.
+        dock_err = {"service": "station", "method": "Dock", "args": "(60003760,)", "error": "UserError('DockingRequestDenied', {})"}
+        base_dock_space = {
+            "in_space": True,
+            "ballpark_ready": True,
+            "nearby_balls": [{"item_id": 60003760, "category_id": 3, "group_id": 15, "distance_m": 1000.0}],
+        }
+        self._assert_fail_closed(
+            dock_err,
+            {
+                "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                "space": base_dock_space,
+                "ship_state": {"ship_group_id": 25, "modules": [{"item_id": 501, "blocks_dock": True, "is_active": True}]},
+            },
+            [
+                {
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": base_dock_space,
+                    "ship_state": {"ship_group_id": 25, "modules": [{"item_id": 501, "blocks_dock": True, "is_active": False}]},
+                },
+                {
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {
+                        "in_space": True,
+                        "ballpark_ready": True,
+                        "nearby_balls": [{"item_id": 60003760, "category_id": 3, "group_id": 15, "distance_m": 1000.0, "security_status": 0.9}],
+                    },
+                    "ship_state": {"ship_group_id": 29},
+                    "timers_state": {"criminal_timer_active": True, "weapons_timer_active": False},
+                },
+                {
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {
+                        "in_space": True,
+                        "ballpark_ready": True,
+                        "nearby_balls": [{"item_id": 60003760, "category_id": 3, "group_id": 15, "distance_m": 1000.0, "security_status": 0.0}],
+                    },
+                    "ship_state": {"ship_group_id": 25},
+                    "timers_state": {"criminal_timer_active": True},
+                },
+            ],
+        )
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                dock_err,
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {
+                        "in_space": True,
+                        "ballpark_ready": True,
+                        "nearby_balls": [{"item_id": 60003760, "category_id": 3, "group_id": 15, "distance_m": 1000.0, "security_status": 0.9}],
+                    },
+                    "ship_state": {"ship_group_id": 25},
+                    "timers_state": {"criminal_timer_active": True},
+                },
+            )
+        )
+
+        # BF-T3C-02: InvalidTarget keeps Upwell Structures (cat 65) and Wrecks/Containers (cat 2) targetable,
+        # and separates Gas Cloud Harvesters (group 737 -> target group 711) from ore/ice miners.
+        self._assert_fail_closed(
+            {"error": "UserError('InvalidTargetForModule', {'targetID': 7701})"},
+            {
+                "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                "space": {"in_space": True, "ballpark_ready": True, "nearby_balls": [{"item_id": 7701, "category_id": 25, "group_id": 450, "distance_m": 5000.0}]},
+                "ship_state": {"modules": [{"item_id": 501, "group_id": 737, "name": "Gas Cloud Scoop I"}]},
+            },
+            [
+                {
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {"in_space": True, "ballpark_ready": True, "nearby_balls": [{"item_id": 7701, "category_id": 2, "group_id": 711, "distance_m": 5000.0}]},
+                    "ship_state": {"modules": [{"item_id": 501, "group_id": 737, "name": "Gas Cloud Scoop I"}]},
+                },
+                {
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {"in_space": True, "ballpark_ready": True, "nearby_balls": [{"item_id": 7701, "category_id": 65, "group_id": 1657, "distance_m": 5000.0}]},
+                    "ship_state": {"modules": [{"item_id": 501, "group_id": 55, "name": "125mm Gatling AutoCannon I"}]},
+                },
+                {
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {"in_space": True, "ballpark_ready": True, "nearby_balls": [{"item_id": 7701, "category_id": 2, "group_id": 12, "distance_m": 5000.0}]},
+                    "ship_state": {"modules": [{"item_id": 501, "group_id": 55, "name": "125mm Gatling AutoCannon I"}]},
+                },
+            ],
+            action={"type": "activate_module", "target": "ModuleButton_501", "target_id": 7701},
+        )
+
+        # BF-T3C-04 & BF-T3C-05: Add(moved_item, ship_id, 5) does not treat moved_item as inaccessible container;
+        # docked requires hangar_containers_seen & untruncated item_metadata_by_id; space absence fails closed on
+        # ballpark_ready=False, truncated flags, or membership in ballpark_item_ids; bookmarks_state.truncated fails closed.
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "Add", "args": "(9901, 1001, 5)", "error": "UserError('InventoryNotAccessible', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "stationid": 60003760},
+                    "inventory_state": {
+                        "hangar_containers_seen": ["StationHangar"],
+                        "item_metadata_by_id": {},
+                        "item_metadata_truncated": False,
+                    },
+                },
+            )
+        )
+        for bad_space in (
+            {"in_space": True, "ballpark_ready": False, "nearby_balls": []},
+            {"in_space": True, "ballpark_ready": True, "nearby_balls_truncated": True, "nearby_balls": []},
+            {"in_space": True, "ballpark_ready": True, "nearby_balls_truncated": True, "ballpark_ids_truncated": True, "ballpark_item_ids": [], "nearby_balls": []},
+            {"in_space": True, "ballpark_ready": True, "ballpark_item_ids": [99001], "nearby_balls": []},
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "target", "method": "AddTarget", "args": "(99001,)", "error": "UserError('TargetNotFound', {})"},
+                    "",
+                    ui_state={"session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142}, "space": bad_space, "locked_targets": []},
+                )
+            )
+        # 120..500 balls: nearby_balls truncated, untruncated ballpark_item_ids still proves absence!
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                {"service": "target", "method": "AddTarget", "args": "(99001,)", "error": "UserError('TargetNotFound', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {
+                        "in_space": True,
+                        "ballpark_ready": True,
+                        "nearby_balls_truncated": True,
+                        "ballpark_ids_truncated": False,
+                        "ballpark_item_ids": [1001],
+                        "nearby_balls": [],
+                    },
+                    "locked_targets": [],
+                },
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "michelle", "method": "CmdWarpToStuff", "args": "('item', 44001, 0.0)", "error": "UserError('WarpDestinationGone', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {"in_space": True, "ballpark_ready": True, "nearby_balls": []},
+                    "bookmarks_state": {"count": 1, "names": ["Safe"], "items": [], "truncated": True},
+                },
+            )
+        )
+        merged = playtester._merge_ui_state_snapshots(
+            {
+                "inventory_state": {"hangar_item_count": 0},
+                "skills_state": {"queue_items": []},
+            },
+            {
+                "inventory_state": {"hangar_containers_seen": ["StationHangar"], "item_metadata_truncated": True},
+                "skills_state": {"queue_items": [{"type_id": 3300, "level": 1}]},
+            },
+        )
+        self.assertEqual(merged["inventory_state"]["hangar_containers_seen"], ["StationHangar"])
+        self.assertIs(merged["inventory_state"]["item_metadata_truncated"], True)
+        self.assertEqual(merged["skills_state"]["queue_items"], [])
+
+        # BF-T3C-06 & BF-T3C-07: QueueCannotPlaceSkillBeforeRequirements SaveSkillQueue + unknown position + empty trained_skill_levels
+        self._assert_fail_closed(
+            {"service": "skillqueue", "method": "SaveSkillQueue", "args": "([(3301, 1), (3300, 3)],)", "error": "UserError('QueueCannotPlaceSkillBeforeRequirements', {})"},
+            {
+                "skills_state": {
+                    "trained_skill_levels": {"3300": 2},
+                    "queue_items": [{"type_id": 3300, "level": 3}, {"type_id": 3301, "level": 1}],
+                    "skill_required_skills": {"3301": {"3300": 3}},
+                },
+            },
+            [
+                {
+                    "skills_state": {
+                        "trained_skill_levels": {"3300": 3},
+                        "queue_items": [{"type_id": 3300, "level": 3}],
+                        "skill_required_skills": {"3301": {"3300": 3}},
+                    },
+                },
+            ],
+        )
+        # Unknown queue_position MUST fail closed instead of assuming position 0; explicit position 0 passes
+        unk_pos_state = {
+            "skills_state": {
+                "trained_skill_levels": {"3300": 2},
+                "queue_len": 1,
+                "queue_items": [{"type_id": 3300, "level": 3}],
+                "skill_required_skills": {"3301": {"3300": 3}},
+            },
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "skillqueue", "method": "AddSkill", "args": "(3301, 1)", "error": "UserError('QueueCannotPlaceSkillBeforeRequirements', {})"},
+                "",
+                ui_state=unk_pos_state,
+                action={"type": "queue_skill", "skill_type_id": 3301},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "skillqueue", "method": "AddSkill", "args": "(3301, 1)", "error": "UserError('QueueCannotPlaceSkillBeforeRequirements', {})"},
+                "",
+                ui_state=unk_pos_state,
+                action={"type": "queue_skill", "skill_type_id": 3301, "queue_position": 1},
+            )
+        )
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                {"service": "skillqueue", "method": "AddSkill", "args": "(3301, 1)", "error": "UserError('QueueCannotPlaceSkillBeforeRequirements', {})"},
+                "",
+                ui_state=unk_pos_state,
+                action={"type": "queue_skill", "skill_type_id": 3301, "queue_position": 0},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "skillqueue", "method": "SaveSkillQueue", "args": "([(3300, 3), (3301, 1)],)", "error": "UserError('QueueCannotPlaceSkillBeforeRequirements', {})"},
+                "",
+                ui_state={
+                    "skills_state": {
+                        "trained_skill_levels": {"3300": 2},
+                        "queue_len": 0,
+                        "queue_items": [],
+                        "skill_required_skills": {"3301": {"3300": 3}},
+                    },
+                },
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "skillqueue", "method": "AddToEndOfSkillQueue", "args": "(3301, 1)", "error": "UserError('QueueCannotPlaceSkillBeforeRequirements', {})"},
+                "",
+                ui_state={
+                    "skills_state": {
+                        "trained_skill_levels": {},
+                        "total_trained_skills": 5,
+                        "queue_len": 1,
+                        "queue_items": [{"type_id": 3300, "level": 3}],
+                        "skill_required_skills": {"3301": {"3300": 3}},
+                    },
+                },
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "skillqueue", "method": "AddToEndOfSkillQueue", "args": "(3301, 1)", "error": "UserError('QueueCannotPlaceSkillBeforeRequirements', {})"},
+                "",
+                ui_state={
+                    "skills_state": {
+                        "trained_skill_levels": {"3300": 2},
+                        "total_trained_skills": 1,
+                        "queue_len": 1,
+                        "queue_items": [{"type_id": 3300, "level": 3}],
+                        "skill_required_skills": {"3301": {"3300": 3}},
+                    },
+                },
+            )
+        )
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                {"service": "skillqueue", "method": "AddToEndOfSkillQueue", "args": "(3301, 1)", "error": "UserError('QueueCannotPlaceSkillBeforeRequirements', {})"},
+                "",
+                ui_state={
+                    "skills_state": {
+                        "trained_skill_levels": {},
+                        "total_trained_skills": 0,
+                        "queue_len": 0,
+                        "queue_items": [],
+                        "skill_required_skills": {"3301": {"3300": 3}},
+                    },
+                },
+            )
+        )
+
+        # BF-T3C-08: IncompatibleAmmo metadata lookup & BayCapacityShortfall split-stack safety
+        self._assert_fail_closed(
+            {"service": "dogmaIM", "method": "LoadAmmo", "args": "(1001, [501], 24519)", "error": "UserError('IncompatibleAmmo', {})"},
+            {
+                "ship_state": {"modules": [{"item_id": 501, "takes_charge": True, "charge_size": 1, "charge_group_ids": [85]}]},
+                "inventory_state": {"item_metadata_by_id": {"901": {"type_id": 24519, "group_id": 85, "charge_size": 3}}},
+            },
+            [
+                {
+                    "ship_state": {"modules": [{"item_id": 501, "takes_charge": True, "charge_size": 1, "charge_group_ids": [85]}]},
+                    "inventory_state": {"item_metadata_by_id": {"901": {"type_id": 24519, "group_id": 85, "charge_size": 1}}},
+                },
+            ],
+        )
+        self._assert_fail_closed(
+            {"service": "invbroker", "method": "Add", "args": "(701, 1001, 5)", "error": "UserError('NotEnoughCargoSpace', {})"},
+            {
+                "inventory_state": {
+                    "cargo_free_m3": 5.0,
+                    "item_metadata_by_id": {"701": {"type_id": 34, "unit_volume_m3": 2.0, "quantity": 10}},
+                },
+            },
+            [
+                {
+                    "inventory_state": {
+                        "cargo_free_m3": 20.0,
+                        "item_metadata_by_id": {"701": {"type_id": 34, "unit_volume_m3": 2.0, "quantity": 10}},
+                    },
+                },
+            ],
+            action={"type": "move_cargo", "item_id": 701, "quantity": 5},
+        )
+        # Missing move quantity on multi-unit stack MUST fail closed, while singleton quantity == 1 still confirms
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "Add", "args": "(701, 1001, 5)", "error": "UserError('NotEnoughCargoSpace', {})"},
+                "",
+                ui_state={
+                    "inventory_state": {
+                        "cargo_free_m3": 5.0,
+                        "item_metadata_by_id": {"701": {"type_id": 34, "unit_volume_m3": 2.0, "quantity": 10}},
+                    },
+                },
+            )
+        )
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "Add", "args": "(701, 1001, 5)", "error": "UserError('NotEnoughCargoSpace', {})"},
+                "",
+                ui_state={
+                    "inventory_state": {
+                        "cargo_free_m3": 5.0,
+                        "item_metadata_by_id": {"701": {"type_id": 34, "unit_volume_m3": 8.0, "quantity": 1}},
+                    },
+                },
+            )
+        )
+
+        # P2-1, P2-2, P2-3, P2-7 regressions
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"error": "UserError('MaxGroupFittedExceeded', {'groupID': 60, 'maxgroupfitted': 0})"},
+                "",
+                ui_state={"ship_state": {"modules": [{"item_id": 501, "group_id": 60, "max_group_fitted": 1}]}},
+                action={"type": "fit", "item_id": 501, "group_id": 60},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                "UserError('LanceFiringLockActive', {})",
+                "",
+                ui_state={"session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142}, "space": {"in_space": True, "ego": {"in_reactivation_delay": True}}},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                "UserError('FittingHasSkillPrerequisites', {})",
+                "",
+                ui_state={
+                    "ship_state": {"modules": [{"item_id": 501, "type_id": 2048, "required_skills": {"3392": 1}}, {"item_id": 502, "type_id": 2048, "required_skills": {"3392": 1}}]},
+                    "skills_state": {"trained_skill_levels": {"3392": 0}, "total_trained_skills": 1},
+                },
+            )
+        )
+        doomsday_hl = "Unhandled exception in <TaskletExt ctxt='moduleButton.OnStateChange'>"
+        doomsday_tb = (
+            "  File \"eve/client/script/ui/inflight/shipModuleButton.py\", line 90, in OnStateChange\n"
+            "  File \"eve/client/script/ui/inflight/shipModuleButton.py\", line 120, in ActivateEffect\n"
+            "UserError: ('CustomInfo', {'info': 'Cannot fire doomsday at own ship'})\n"
+        )
+        self.assertFalse(
+            playtester.PlaytesterBugOracle._is_unhandled_tasklet_traceback(
+                doomsday_hl,
+                doomsday_tb,
+                ui_state={"session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142}, "space": {"in_space": True}},
+                action={"type": "activate_module", "target_id": 1001},
+            )
+        )
+        self.assertTrue(
+            playtester.PlaytesterBugOracle._is_unhandled_tasklet_traceback(
+                doomsday_hl,
+                doomsday_tb,
+                ui_state={"session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142}, "space": {"in_space": True}},
+                action={"type": "activate_module", "target_id": 9999},
+            )
+        )
+
+        # Hook regressions: BF-T3C-05/08, P2-4, P2-5, P2-9
+        hook = _load_py2_harness_module("evomu_playtester_hook.py", stub_helpers=True)
+        get_inv_mock = mock.Mock(side_effect=AssertionError("GetInventoryFromId must never be called"))
+        ship_id = 2002
+        char_id = 42
+
+        class _HookItem(object):
+            def __init__(self, itemID, typeID, locationID, flagID, attr_map=None, quantity=1):
+                self.itemID = itemID
+                self.typeID = typeID
+                self.locationID = locationID
+                self.flagID = flagID
+                self.quantity = quantity
+                self._attr_map = dict(attr_map or {})
+
+        h_ship = _HookItem(ship_id, 587, 30000142, 0, attr_map={1152: 225.0, 1153: 999.0, "upgradeCapacity": 400.0, "hiSlots": 4})
+        h_mod = _HookItem(5501, 2048, ship_id, 11, attr_map={"requiredSkill5": 3395, "requiredSkill5Level": 2, "requiredSkill6": 3396, "requiredSkill6Level": 4})
+        h_cargo = _HookItem(701, 218, ship_id, 5, quantity=1, attr_map={"volume": 0.01})
+
+        class _HookStateMgr(object):
+            invItems = {ship_id: h_ship, 5501: h_mod}
+
+            def GetAttribute(self, iid, attr_key):
+                rec = self.invItems.get(iid)
+                return rec._attr_map.get(attr_key) if rec is not None else None
+
+            def GetType(self, tid):
+                if tid == 218:
+                    return types.SimpleNamespace(chargeSize=2)
+                return None
+
+        class _HookCont(object):
+            def __init__(self, listed, items):
+                self.listed = listed
+                self.cachedItems = {i.itemID: i for i in items}
+
+            def GetCapacity(self, flag=None):
+                if flag is None:
+                    return types.SimpleNamespace(capacity=150.0, used=10.0)
+                return types.SimpleNamespace(capacity=150.0, used=10.0)
+
+        fake_ic = types.SimpleNamespace(
+            inventories={(ship_id, None): _HookCont({5}, [h_cargo])},
+            GetInventoryFromId=get_inv_mock,
+        )
+        fake_slims = {ship_id: types.SimpleNamespace(itemID=ship_id, typeID=587, groupID=25, categoryID=6)}
+        fake_balls = {ship_id: types.SimpleNamespace(id=ship_id, mode=0, radius=20.0, x=0.0, y=0.0, z=0.0)}
+        for idx in range(520):
+            bid = 10000 + idx
+            fake_slims[bid] = types.SimpleNamespace(itemID=bid, typeID=587, groupID=25, categoryID=6, ownerID=9999)
+            fake_balls[bid] = types.SimpleNamespace(id=bid, mode=0, radius=20.0, x=1000.0 + idx, y=0.0, z=0.0)
+        fake_michelle = types.SimpleNamespace(
+            GetBallpark=lambda: types.SimpleNamespace(balls=fake_balls, slimItems=fake_slims, ego=ship_id, GetBall=lambda k: fake_balls.get(k))
+        )
+        fake_fx = types.SimpleNamespace(GetAllBallActivationNames=lambda _sid: [])
+        fake_blue = types.SimpleNamespace(os=types.SimpleNamespace(GetSimTime=lambda: 100000000))
+        fake_bms = [types.SimpleNamespace(bookmarkID=i, memo="BM %d" % i, itemID=30000142) for i in range(210)]
+        fake_bm_svc = types.SimpleNamespace(GetBookmarks=lambda: {b.bookmarkID: b for b in fake_bms})
+        fake_dloc = types.SimpleNamespace(
+            GetAccurateAttributeValue=lambda iid, aid: (
+                _HookStateMgr.invItems[iid]._attr_map.get(aid) if iid in _HookStateMgr.invItems else None
+            )
+        )
+        fake_sm = types.SimpleNamespace(
+            services={
+                "godma": types.SimpleNamespace(stateManager=_HookStateMgr()),
+                "clientDogmaIM": types.SimpleNamespace(GetDogmaLocation=lambda: fake_dloc),
+                "invCache": fake_ic,
+                "michelle": fake_michelle,
+                "fxSequencer": fake_fx,
+                "bookmarkSvc": fake_bm_svc,
+            },
+            GetService=lambda name: fake_sm.services.get(name),
+        )
+        sess = types.SimpleNamespace(userid=1, charid=char_id, shipid=ship_id, stationid=None, structureid=None, solarsystemid=30000142, mutating=False)
+        with mock.patch.dict(builtins.__dict__, {"session": sess, "sm": fake_sm}, clear=False), \
+             mock.patch.dict(sys.modules, {"blue": fake_blue, "uthread": None}, clear=False), \
+             mock.patch.object(hook, "__builtin__", types.SimpleNamespace(session=sess, sm=fake_sm)), \
+             mock.patch.object(hook, "_get_uicore", return_value=None):
+            snap = hook._get_state_snapshot(fake_sm)
+        get_inv_mock.assert_not_called()
+        self.assertEqual(snap["ship_state"]["upgrade_load"], 225.0)
+        mod5501 = {m["item_id"]: m for m in snap["ship_state"]["modules"]}[5501]
+        self.assertEqual(mod5501["required_skills"], {"3395": 2, "3396": 4})
+        self.assertEqual(snap["inventory_state"]["item_metadata_by_id"]["701"]["charge_size"], 2)
+        self.assertIs(snap["inventory_state"]["item_metadata_truncated"], False)
+        self.assertIs(snap["timers_state"]["lance_firing_lock_active"], False)
+        self.assertIs(snap["space"]["ballpark_ready"], True)
+        self.assertIs(snap["space"]["ballpark_ids_truncated"], True)
+        self.assertIs(snap["space"]["nearby_balls_truncated"], True)
+        self.assertEqual(len(snap["space"]["ballpark_item_ids"]), 500)
+        self.assertIs(snap["bookmarks_state"]["truncated"], True)
+        self.assertEqual(len(snap["bookmarks_state"]["items"]), 200)
+
+    def test_track3c_r2_review_regressions_bf_t3c_r2_01_to_05_and_p2(self):
+        # BF-T3C-R2-01: Criminal DockingRequestDenied fails closed when security_status or ship_group_id is absent,
+        # and accepts space["security_status"] >= 0.45 when ball omits it.
+        dock_err = {"service": "station", "method": "Dock", "args": "(60003760,)", "error": "UserError('DockingRequestDenied', {})"}
+        for bad_ui in (
+            {
+                "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                "space": {"in_space": True, "nearby_balls": [{"item_id": 60003760, "category_id": 3, "group_id": 15, "distance_m": 1000.0}]},
+                "ship_state": {"ship_group_id": 25},
+                "timers_state": {"criminal_timer_active": True},
+            },
+            {
+                "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                "space": {"in_space": True, "security_status": 0.9, "nearby_balls": [{"item_id": 60003760, "category_id": 3, "group_id": 15, "distance_m": 1000.0}]},
+                "ship_state": {},
+                "timers_state": {"criminal_timer_active": True},
+            },
+            {
+                "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                "space": {"in_space": True, "security_status": 0.4, "nearby_balls": [{"item_id": 60003760, "category_id": 3, "group_id": 15, "distance_m": 1000.0}]},
+                "ship_state": {"ship_group_id": 25},
+                "timers_state": {"criminal_timer_active": True},
+            },
+        ):
+            self.assertFalse(self.oracle.is_expected_user_error(dock_err, "", ui_state=bad_ui))
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                dock_err,
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {"in_space": True, "security_status": 0.9, "nearby_balls": [{"item_id": 60003760, "category_id": 3, "group_id": 15, "distance_m": 1000.0}]},
+                    "ship_state": {"ship_group_id": 25},
+                    "timers_state": {"criminal_timer_active": True},
+                },
+            )
+        )
+
+        # BF-T3C-R2-02: Atomic hangar merge in _merge_ui_state_snapshots + own_locs char_id + docked AccessDenied / incomplete station fail closed
+        merged_atomic = playtester._merge_ui_state_snapshots(
+            {
+                "inventory_state": {
+                    "cargo_item_count": 1,
+                    "item_metadata_by_id": {"701": {"type_id": 218}},
+                    "item_metadata_truncated": False,
+                },
+            },
+            {
+                "inventory_state": {
+                    "hangar_containers_seen": ["StationHangar"],
+                    "station_inventory_complete": True,
+                    "item_metadata_by_id": {"88002": {"type_id": 23}},
+                    "item_metadata_truncated": False,
+                },
+            },
+        )
+        self.assertIn("701", merged_atomic["inventory_state"]["item_metadata_by_id"])
+        self.assertIn("88002", merged_atomic["inventory_state"]["item_metadata_by_id"])
+        # Container present in fallback hangar metadata must NOT be falsely exempted after merge
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                "UserError('InventoryNotAccessible', {'itemID': 88002})",
+                "",
+                ui_state={"session": {"charid": 42, "stationid": 60003760}, **merged_atomic},
+            )
+        )
+        # Truncated fallback forces truncated=True and station_inventory_complete=False after merge
+        merged_trunc = playtester._merge_ui_state_snapshots(
+            {
+                "inventory_state": {
+                    "cargo_item_count": 1,
+                    "item_metadata_by_id": {"701": {"type_id": 218}},
+                    "item_metadata_truncated": False,
+                },
+            },
+            {
+                "inventory_state": {
+                    "hangar_containers_seen": ["StationHangar"],
+                    "station_inventory_complete": True,
+                    "item_metadata_by_id": {"555": {"type_id": 34}},
+                    "item_metadata_truncated": True,
+                },
+            },
+        )
+        self.assertIs(merged_trunc["inventory_state"]["item_metadata_truncated"], True)
+        self.assertIs(merged_trunc["inventory_state"]["station_inventory_complete"], False)
+        # Fallback hangar_containers_seen WITHOUT item_metadata_by_id or truncation fails closed cleanly
+        merged_no_fmeta = playtester._merge_ui_state_snapshots(
+            {
+                "inventory_state": {
+                    "cargo_item_count": 1,
+                    "item_metadata_by_id": {"701": {"type_id": 218}},
+                    "item_metadata_truncated": False,
+                },
+            },
+            {"inventory_state": {"hangar_containers_seen": ["StationHangar"]}},
+        )
+        self.assertIsNone(merged_no_fmeta["inventory_state"].get("hangar_containers_seen"))
+
+        complete_docked_inv = {
+            "session": {"charid": 42, "stationid": 60003760},
+            "inventory_state": {
+                "hangar_containers_seen": ["StationHangar"],
+                "station_inventory_complete": True,
+                "item_metadata_truncated": False,
+                "item_metadata_by_id": {"555": {"type_id": 34}},
+            },
+        }
+        # char_id in own_locs fails closed; AccessDenied while docked fails closed unless explicitly inaccessible; missing station_inventory_complete fails closed
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "GetInventoryFromId", "args": "(42,)", "error": "UserError('InventoryNotAccessible', {})"},
+                "",
+                ui_state=complete_docked_inv,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "GetInventoryFromId", "args": "(88002,)", "error": "UserError('AccessDenied', {})"},
+                "",
+                ui_state=complete_docked_inv,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "GetInventoryFromId", "args": "(88002,)", "error": "UserError('InventoryNotAccessible', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "stationid": 60003760},
+                    "inventory_state": {
+                        "hangar_containers_seen": ["StationHangar"],
+                        "station_inventory_complete": False,
+                        "item_metadata_truncated": False,
+                        "item_metadata_by_id": {"555": {"type_id": 34}},
+                    },
+                },
+            )
+        )
+
+        # BF-T3C-R2-03: FittingValidationFailed requires explicit slot-exhaustion cue AND complete core racks (hi/med/low)
+        full_racks_ui = {
+            "ship_state": {
+                "hi_slots": 2,
+                "med_slots": 1,
+                "low_slots": 1,
+                "rig_slots": 1,
+                "modules": [
+                    {"item_id": 1, "flag_id": 27},
+                    {"item_id": 2, "flag_id": 28},
+                    {"item_id": 3, "flag_id": 19},
+                    {"item_id": 4, "flag_id": 11},
+                    {"item_id": 5, "flag_id": 92},
+                ],
+            },
+        }
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                "UserError('CustomInfo', {'info': 'FittingValidationFailed: No free fitting slot available'})",
+                "",
+                ui_state=full_racks_ui,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                "UserError('CustomInfo', {'info': 'FittingValidationFailed: Internal error'})",
+                "",
+                ui_state=full_racks_ui,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                "UserError('CustomInfo', {'info': 'FittingValidationFailed: No slots'})",
+                "",
+                ui_state={"ship_state": {"hi_slots": 2, "modules": [{"item_id": 1, "flag_id": 27}, {"item_id": 2, "flag_id": 28}]}},
+            )
+        )
+
+        # BF-T3C-R2-04: WarpDestinationGone fails closed for off-grid / non-local warp RPCs & subkinds
+        absent_grid_ui = {
+            "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+            "space": {"in_space": True, "ballpark_ready": True, "nearby_balls": []},
+            "bookmarks_state": {"count": 0, "names": [], "items": [], "truncated": False},
+        }
+        for offgrid_rpc in (
+            {"service": "michelle", "method": "WarpToMember", "args": "(90000099, 0.0)", "error": "UserError('WarpDestinationGone', {})"},
+            {"service": "michelle", "method": "WarpToAgentInSpace", "args": "(3008416, 0.0)", "error": "UserError('WarpDestinationGone', {})"},
+            {"service": "michelle", "method": "WarpToLocation", "args": "(50001, 0.0)", "error": "UserError('WarpDestinationGone', {})"},
+            {"service": "michelle", "method": "CmdWarpToStuff", "args": "('fleet', 90000099, 0.0)", "error": "UserError('WarpDestinationGone', {})"},
+            {"service": "michelle", "method": "CmdWarpToStuff", "args": "('anomaly', 50002, 0.0)", "error": "UserError('WarpDestinationGone', {})"},
+            {"service": "michelle", "method": "CmdWarpToStuff", "args": "('mission', 50003, 0.0)", "error": "UserError('WarpDestinationGone', {})"},
+        ):
+            self.assertFalse(self.oracle.is_expected_user_error(offgrid_rpc, "", ui_state=absent_grid_ui))
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                {"service": "michelle", "method": "CmdWarpToStuff", "args": "('bookmark', 77701, 0.0)", "error": "UserError('WarpDestinationGone', {})"},
+                "",
+                ui_state=absent_grid_ui,
+            )
+        )
+        self.assertTrue(
+            playtester.PlaytesterBugOracle.is_ignorable_client_traceback(
+                "NotifyOnWarpCancelled",
+                "  File \"eve/client/script/ui/services/menuSvc.py\", line 1120, in WarpToItem\nUserError: User error, msg=WarpDestinationGone, dict={'targetID': 44001}\n",
+                ui_state=absent_grid_ui,
+                action={"type": "warp_to", "target_id": 44001},
+            )
+        )
+        self.assertFalse(
+            playtester.PlaytesterBugOracle.is_ignorable_client_traceback(
+                "NotifyOnWarpCancelled",
+                "  File \"eve/client/script/ui/services/menuSvc.py\", line 1120, in WarpToItem\nUserError: User error, msg=WarpDestinationGone, dict={'targetID': 44001}\n",
+                ui_state=absent_grid_ui,
+            )
+        )
+        for offgrid_fn in ("WarpToMember", "WarpToLocation"):
+            self.assertFalse(
+                playtester.PlaytesterBugOracle.is_ignorable_client_traceback(
+                    "NotifyOnWarpCancelled",
+                    f"  File \"eve/client/script/ui/services/menuSvc.py\", line 1120, in {offgrid_fn}\nUserError: User error, msg=WarpDestinationGone, dict={{'targetID': 44001}}\n",
+                    ui_state=absent_grid_ui,
+                )
+            )
+
+        # BF-T3C-R2-05: Skill queue truncation (>50 items) fails closed on append/tail/scan; SaveSkillQueue doesn't misattribute error reqs to idx 0
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "skillqueue", "method": "AddToEndOfSkillQueue", "args": "(3301, 1)", "error": "UserError('QueueCannotPlaceSkillBeforeRequirements', {})"},
+                "",
+                ui_state={
+                    "skills_state": {
+                        "trained_skill_levels": {"3300": 2},
+                        "queue_len": 55,
+                        "queue_items": [{"type_id": 3400, "level": 1}],
+                        "skill_required_skills": {"3301": {"3300": 3}},
+                    },
+                },
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {
+                    "service": "skillqueue",
+                    "method": "SaveSkillQueue",
+                    "args": "([(3300, 3), (3301, 1)],)",
+                    "error": "UserError('QueueCannotPlaceSkillBeforeRequirements', {'requiredSkills': {'3300': 3}})",
+                },
+                "",
+                ui_state={
+                    "skills_state": {
+                        "trained_skill_levels": {"3300": 2},
+                        "queue_items": [],
+                        "skill_required_skills": {},
+                    },
+                },
+            )
+        )
+
+        # R2 P2 regressions: CannotPlaceActiveShip explicit item_id vs dvals.shipid; HeavyStasisGrappler 1672 & lance targetable on subcap;
+        # Titan Doomsday 588 rejects subcap; TargetingFailed self-target & bool False==0 guards; skill level 1..5 clamp
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {
+                    "service": "invbroker",
+                    "method": "Add",
+                    "args": "(9999, 60003760, 4)",
+                    "error": "UserError('CannotPlaceActiveShipInAnotherHangar', {'shipID': 1001})",
+                },
+                "",
+                ui_state={"session": {"charid": 42, "shipid": 1001, "stationid": 60003760}},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"error": "UserError('InvalidTargetForModule', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {"in_space": True, "ballpark_ready": True, "nearby_balls": [{"item_id": 7701, "category_id": 6, "group_id": 25, "distance_m": 5000.0}]},
+                    "ship_state": {"modules": [{"item_id": 501, "group_id": 1672, "name": "Heavy Stasis Grappler II"}]},
+                },
+                action={"type": "activate_module", "target": "ModuleButton_501", "target_id": 7701},
+            )
+        )
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                {"error": "UserError('InvalidTargetForModule', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {"in_space": True, "ballpark_ready": True, "nearby_balls": [{"item_id": 7701, "category_id": 6, "group_id": 25, "distance_m": 5000.0}]},
+                    "ship_state": {"modules": [{"item_id": 501, "group_id": 588, "name": "Aurora Ominae"}]},
+                },
+                action={"type": "activate_module", "target": "ModuleButton_501", "target_id": 7701},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "target", "method": "AddTarget", "args": "(1001,)", "error": "UserError('TargetingFailed', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {"in_space": True, "ballpark_ready": True, "nearby_balls": []},
+                    "locked_targets": [],
+                },
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "target", "method": "AddTarget", "args": "(99002,)", "error": "UserError('TargetingFailed', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {"in_space": True, "ballpark_ready": True, "nearby_balls": [{"item_id": 99002, "distance_m": 5000.0}]},
+                    "ship_state": {"max_locked_targets": False},
+                    "locked_targets": [],
+                },
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                "UserError('SkillPrerequisiteNotMet', {'skill': 3300, 'level': 9})",
+                "",
+                ui_state={"skills_state": {"trained_skill_levels": {"3300": 5}, "total_trained_skills": 1}},
+            )
+        )
+
+        # Hook R2 regressions: outgoing ECM FX not is_ecm_jammed, static security_status emitted,
+        # bay dedup in _collect_cached_bay_capacity, deliveries + nested container -> station_inventory_complete
+        hook = _load_py2_harness_module("evomu_playtester_hook.py", stub_helpers=True)
+        get_inv_mock = mock.Mock(side_effect=AssertionError("GetInventoryFromId must never be called"))
+        ship_id = 2002
+        char_id = 42
+        drone_item = types.SimpleNamespace(itemID=702, typeID=2454, locationID=ship_id, flagID=87, categoryID=18, groupID=100, quantity=2, volume=5.0)
+        sub_item = types.SimpleNamespace(itemID=802, typeID=34, locationID=801, flagID=4, categoryID=4, groupID=18, quantity=10)
+        cont_item = types.SimpleNamespace(itemID=801, typeID=17366, locationID=60003760, flagID=4, categoryID=2, groupID=448, quantity=-1, singleton=1)
+
+        class _R2Cont(object):
+            def __init__(self, listed, items):
+                self.listed = listed
+                self.cachedItems = {i.itemID: i for i in items}
+
+        fake_ic_space = types.SimpleNamespace(
+            inventories={(ship_id, 87): _R2Cont({87}, [drone_item]), (ship_id, None): _R2Cont({87}, [drone_item])},
+            GetInventoryFromId=get_inv_mock,
+        )
+        fake_cfg = types.SimpleNamespace(mapSystemCache={30000142: types.SimpleNamespace(securityStatus=0.9459)})
+        fake_fx = types.SimpleNamespace(GetAllBallActivationNames=lambda _sid: ["effects.ECM"])
+        fake_slims = {ship_id: types.SimpleNamespace(itemID=ship_id, typeID=587, groupID=25, categoryID=6)}
+        fake_balls = {ship_id: types.SimpleNamespace(id=ship_id, mode=0, radius=20.0, x=0.0, y=0.0, z=0.0)}
+        fake_michelle = types.SimpleNamespace(
+            GetBallpark=lambda: types.SimpleNamespace(balls=fake_balls, slimItems=fake_slims, ego=ship_id, GetBall=lambda k: fake_balls.get(k))
+        )
+        fake_sm = types.SimpleNamespace(
+            services={
+                "godma": types.SimpleNamespace(stateManager=types.SimpleNamespace(invItems={})),
+                "invCache": fake_ic_space,
+                "michelle": fake_michelle,
+                "fxSequencer": fake_fx,
+            },
+            GetService=lambda name: fake_sm.services.get(name),
+        )
+        sess_sp = types.SimpleNamespace(userid=1, charid=char_id, corpid=1000125, shipid=ship_id, stationid=None, structureid=None, solarsystemid=30000142, mutating=False)
+        with mock.patch.dict(builtins.__dict__, {"session": sess_sp, "sm": fake_sm, "cfg": fake_cfg}, clear=False), \
+             mock.patch.dict(sys.modules, {"blue": types.SimpleNamespace(os=types.SimpleNamespace(GetSimTime=lambda: 1000)), "uthread": None}, clear=False), \
+             mock.patch.object(hook, "__builtin__", types.SimpleNamespace(session=sess_sp, sm=fake_sm, cfg=fake_cfg)), \
+             mock.patch.object(hook, "_get_uicore", return_value=None):
+            snap_sp = hook._get_state_snapshot(fake_sm)
+        self.assertEqual(snap_sp["space"]["security_status"], 0.9459)
+        self.assertNotIn("is_ecm_jammed", snap_sp["space"]["ego"])
+
+        fake_ic_dock = types.SimpleNamespace(
+            inventories={
+                (60003760, 4): _R2Cont({4}, [cont_item]),
+                (60003760, 62): _R2Cont({62}, []),
+                (10004, 4): _R2Cont({4}, []),
+                (ship_id, None): _R2Cont({None}, []),
+                (801, None): _R2Cont({None}, [sub_item]),
+            },
+            GetInventoryFromId=get_inv_mock,
+        )
+        fake_sm_dock = types.SimpleNamespace(
+            services={"invCache": fake_ic_dock},
+            GetService=lambda name: fake_sm_dock.services.get(name),
+        )
+        sess_dk = types.SimpleNamespace(userid=1, charid=char_id, corpid=1000125, shipid=ship_id, stationid=60003760, structureid=None, solarsystemid=None, mutating=False)
+        with mock.patch.dict(builtins.__dict__, {"session": sess_dk, "sm": fake_sm_dock, "cfg": fake_cfg}, clear=False), \
+             mock.patch.dict(sys.modules, {"blue": None, "uthread": None}, clear=False), \
+             mock.patch.object(hook, "__builtin__", types.SimpleNamespace(session=sess_dk, sm=fake_sm_dock, cfg=fake_cfg)), \
+             mock.patch.object(hook, "_get_uicore", return_value=None):
+            snap_dk = hook._get_state_snapshot(fake_sm_dock)
+        self.assertIn("802", snap_dk["inventory_state"]["item_metadata_by_id"])
+        self.assertIs(snap_dk["inventory_state"]["station_inventory_complete"], True)
+        get_inv_mock.assert_not_called()
+
+    def test_track3c_r3_review_regressions_bf_t3c_r3_01_to_07_and_p2(self):
+        # BF-T3C-R3-01: Skill requirements come strictly from local telemetry, never uncorroborated server dvals/error text
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                "UserError('SkillPrerequisiteNotMet', {'skill': 99999, 'level': 5})",
+                "",
+                ui_state={"skills_state": {"trained_skill_levels": {"3300": 5}}},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                "UserError('SkillPrerequisiteNotMet', {'requiredSkills': {'99999': 5}})",
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "ship_state": {"modules": [{"item_id": 501, "type_id": 3100, "name": "Blaster II"}]},
+                    "inventory_state": {"item_metadata_by_id": {"501": {"type_id": 3100, "required_skills": {"3300": 1}}}},
+                    "skills_state": {"trained_skill_levels": {"3300": 5}},
+                },
+                action={"type": "activate_module", "target": "ModuleButton_501"},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                "UserError('FittingHasSkillPrerequisites', {'moduleName': 'Light Neutron Blaster II', 'skill': 99999, 'level': 5})",
+                "",
+                ui_state={
+                    "ship_state": {
+                        "modules": [{"item_id": 501, "type_id": 3100, "name": "Light Neutron Blaster II", "required_skills": {"3300": 1}}],
+                    },
+                    "skills_state": {"trained_skill_levels": {"3300": 5}},
+                },
+                action={"type": "activate_module", "target": "ModuleButton_501"},
+            )
+        )
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                "UserError('FittingHasSkillPrerequisites', {'moduleName': 'Light Neutron Blaster II'})",
+                "",
+                ui_state={
+                    "ship_state": {"modules": [{"item_id": 501, "type_id": 3100, "name": "Light Neutron Blaster II"}]},
+                    "skills_state": {
+                        "trained_skill_levels": {"3300": 3},
+                        "item_required_skills": {"3100": {"3300": 5}},
+                    },
+                },
+                action={"type": "activate_module", "target": "ModuleButton_501"},
+            )
+        )
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                "UserError('CustomInfo', {'info': 'FittingValidationFailed: Missing required skill'})",
+                "",
+                ui_state={
+                    "ship_state": {
+                        "hi_slots": 2,
+                        "med_slots": 1,
+                        "low_slots": 1,
+                        "modules": [{"item_id": 501, "type_id": 3100, "name": "Light Neutron Blaster II"}],
+                    },
+                    "skills_state": {
+                        "trained_skill_levels": {"3300": 3},
+                        "item_required_skills": {"3100": {"3300": 5}},
+                    },
+                },
+                action={"type": "activate_module", "target": "ModuleButton_501"},
+            )
+        )
+
+        # BF-T3C-R3-02: TargetingFailed rejects ego.is_tethered, rejects ECM target == jammer ID or missing ecm_jammer_ids
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "target", "method": "AddTarget", "args": "(99002,)", "error": "UserError('TargetingFailed', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {
+                        "in_space": True,
+                        "ballpark_ready": True,
+                        "ego": {"is_tethered": True},
+                        "nearby_balls": [{"item_id": 99002, "distance_m": 5000.0}],
+                    },
+                    "ship_state": {"max_locked_targets": 5},
+                    "locked_targets": [],
+                },
+            )
+        )
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                {"service": "target", "method": "AddTarget", "args": "(99002,)", "error": "UserError('TargetingFailed', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {
+                        "in_space": True,
+                        "ballpark_ready": True,
+                        "ego": {},
+                        "nearby_balls": [{"item_id": 99002, "distance_m": 5000.0, "is_tethered": True}],
+                    },
+                    "ship_state": {"max_locked_targets": 5},
+                    "locked_targets": [],
+                },
+            )
+        )
+        for bad_ecm_ui in (
+            {"is_ecm_jammed": True, "ecm_jammer_ids": [99002]},
+            {"is_ecm_jammed": True},
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "target", "method": "AddTarget", "args": "(99002,)", "error": "UserError('TargetingFailed', {})"},
+                    "",
+                    ui_state={
+                        "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                        "space": {
+                            "in_space": True,
+                            "ballpark_ready": True,
+                            "ego": bad_ecm_ui,
+                            "nearby_balls": [{"item_id": 99002, "distance_m": 5000.0}],
+                        },
+                        "ship_state": {"max_locked_targets": 5},
+                        "locked_targets": [],
+                    },
+                )
+            )
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                {"service": "target", "method": "AddTarget", "args": "(99003,)", "error": "UserError('TargetingFailed', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {
+                        "in_space": True,
+                        "ballpark_ready": True,
+                        "ego": {"is_ecm_jammed": True, "ecm_jammer_ids": [99002]},
+                        "nearby_balls": [{"item_id": 99003, "distance_m": 5000.0}],
+                    },
+                    "ship_state": {"max_locked_targets": 5},
+                    "locked_targets": [],
+                },
+            )
+        )
+
+        # BF-T3C-R3-03: InvalidTargetForModule rejects group 588 vs Upwell structures (cat 65), Lances/AoE, and unnamed group 588
+        for mod_dict, tgt_ball in (
+            ({"item_id": 501, "group_id": 588, "type_id": 24550, "name": "Aurora Ominae"}, {"item_id": 7701, "category_id": 65, "group_id": 1657, "distance_m": 5000.0}),
+            ({"item_id": 501, "group_id": 588, "type_id": 77398, "name": "Valkyrie Disruptive Lance"}, {"item_id": 7701, "category_id": 6, "group_id": 25, "distance_m": 5000.0}),
+            ({"item_id": 501, "group_id": 588, "name": "Bosonic Field Generator"}, {"item_id": 7701, "category_id": 6, "group_id": 25, "distance_m": 5000.0}),
+            ({"item_id": 501, "group_id": 588, "name": ""}, {"item_id": 7701, "category_id": 6, "group_id": 25, "distance_m": 5000.0}),
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"error": "UserError('InvalidTargetForModule', {})"},
+                    "",
+                    ui_state={
+                        "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                        "space": {"in_space": True, "ballpark_ready": True, "nearby_balls": [tgt_ball]},
+                        "ship_state": {"modules": [mod_dict]},
+                    },
+                    action={"type": "activate_module", "target": "ModuleButton_501", "target_id": 7701},
+                )
+            )
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                {"error": "UserError('InvalidTargetForModule', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {"in_space": True, "ballpark_ready": True, "nearby_balls": [{"item_id": 7701, "category_id": 6, "group_id": 25, "distance_m": 5000.0}]},
+                    "ship_state": {"modules": [{"item_id": 501, "group_id": 588, "type_id": 24550, "name": "Aurora Ominae"}]},
+                },
+                action={"type": "activate_module", "target": "ModuleButton_501", "target_id": 7701},
+            )
+        )
+
+        # BF-T3C-R3-04: InventoryNotAccessible space metadata/completeness & foreign non-anchored containers
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "GetInventoryFromId", "args": "(77001,)", "error": "UserError('InventoryNotAccessible', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {"in_space": True, "ballpark_ready": True, "nearby_balls": []},
+                    "inventory_state": {
+                        "active_ship_inventory_complete": True,
+                        "item_metadata_truncated": False,
+                        "item_metadata_by_id": {"77001": {"type_id": 34}},
+                    },
+                },
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "GetInventoryFromId", "args": "(77001,)", "error": "UserError('InventoryNotAccessible', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {"in_space": True, "ballpark_ready": True, "nearby_balls": []},
+                    "inventory_state": {
+                        "active_ship_inventory_complete": False,
+                        "item_metadata_truncated": False,
+                        "item_metadata_by_id": {},
+                    },
+                },
+            )
+        )
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "GetInventoryFromId", "args": "(77001,)", "error": "UserError('InventoryNotAccessible', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {"in_space": True, "ballpark_ready": True, "nearby_balls": []},
+                    "inventory_state": {
+                        "active_ship_inventory_complete": True,
+                        "item_metadata_truncated": False,
+                        "item_metadata_by_id": {},
+                    },
+                },
+            )
+        )
+        for foreign_ball, expected in (
+            ({"item_id": 88010, "category_id": 2, "group_id": 186, "owner_id": 999}, False),
+            ({"item_id": 88010, "category_id": 2, "group_id": 12, "owner_id": 999}, False),
+            ({"item_id": 88010, "category_id": 6, "group_id": 25, "owner_id": 999}, False),
+            ({"item_id": 88010, "category_id": 2, "group_id": 340, "owner_id": 999}, False),
+            ({"item_id": 88010, "category_id": 2, "group_id": 340, "owner_id": 999, "password_locked": True}, True),
+        ):
+            self.assertIs(
+                self.oracle.is_expected_user_error(
+                    {"service": "invbroker", "method": "GetInventoryFromId", "args": "(88010,)", "error": "UserError('InventoryNotAccessible', {})"},
+                    "",
+                    ui_state={
+                        "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                        "space": {"in_space": True, "nearby_balls": [foreign_ball]},
+                        "inventory_state": {"active_ship_inventory_complete": False, "item_metadata_by_id": {}},
+                    },
+                ),
+                expected,
+            )
+
+        # BF-T3C-R3-05: DockingRequestDenied rejects reinforced Upwell structure (cat 65, reinforced=True)
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDocking", "method": "Dock", "args": "(1000001, 1001)", "error": "UserError('DockingRequestDenied', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {
+                        "in_space": True,
+                        "security_status": 0.9,
+                        "nearby_balls": [{"item_id": 1000001, "category_id": 65, "group_id": 1657, "reinforced": True, "distance_m": 1000.0}],
+                    },
+                    "ship_state": {"ship_group_id": 25},
+                    "timers_state": {},
+                },
+            )
+        )
+
+        # BF-T3C-R3-06: IncompatibleAmmo fails closed when takes_charge is None (unknown)
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "dogmaIM", "method": "LoadAmmo", "args": "(1001, [501], 24519)", "error": "UserError('IncompatibleAmmo', {})"},
+                "",
+                ui_state={
+                    "ship_state": {"modules": [{"item_id": 501, "takes_charge": None}]},
+                    "inventory_state": {"item_metadata_by_id": {"901": {"type_id": 24519, "group_id": 85, "charge_size": 1}}},
+                },
+            )
+        )
+
+        # BF-T3C-R3-07: FittingValidationFailed isolates reason_low, requires specific rejection phrase & matched_mod upgrade_cost
+        fit_racks = [
+            {"item_id": 1, "flag_id": 27},
+            {"item_id": 2, "flag_id": 28},
+            {"item_id": 3, "flag_id": 19},
+            {"item_id": 4, "flag_id": 11},
+            {"item_id": 5, "flag_id": 92},
+        ]
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                "UserError('FittingValidationFailed', {'moduleName': 'Mining Laser Upgrade I', 'reason': 'Internal error'})",
+                "",
+                ui_state={
+                    "ship_state": {
+                        "hi_slots": 2,
+                        "med_slots": 1,
+                        "low_slots": 2,
+                        "rig_slots": 1,
+                        "upgrade_capacity": 400.0,
+                        "upgrade_load": 400.0,
+                        "modules": fit_racks + [{"item_id": 501, "name": "Mining Laser Upgrade I", "upgrade_cost": 50.0}],
+                    },
+                },
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                "UserError('FittingValidationFailed', {'moduleName': 'Mining Laser Upgrade I'})",
+                "",
+                ui_state={
+                    "ship_state": {
+                        "hi_slots": 2,
+                        "med_slots": 1,
+                        "low_slots": 2,
+                        "rig_slots": 1,
+                        "upgrade_capacity": 400.0,
+                        "upgrade_load": 400.0,
+                        "modules": fit_racks + [{"item_id": 501, "name": "Mining Laser Upgrade I", "upgrade_cost": 50.0}],
+                    },
+                },
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                "UserError('FittingValidationFailed', {'moduleName': 'CPU Co-Processor I', 'reason': 'MaxTypeFittedExceeded'})",
+                "",
+                ui_state={
+                    "ship_state": {
+                        "hi_slots": 2,
+                        "med_slots": 1,
+                        "low_slots": 2,
+                        "rig_slots": 1,
+                        "cpu_output": 100.0,
+                        "cpu_load": 100.0,
+                        "modules": fit_racks + [{"item_id": 501, "name": "CPU Co-Processor I"}],
+                    },
+                },
+            )
+        )
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                "UserError('FittingValidationFailed', {'moduleName': 'Mining Laser Upgrade I', 'reason': 'Insufficient calibration'})",
+                "",
+                ui_state={
+                    "ship_state": {
+                        "hi_slots": 2,
+                        "med_slots": 1,
+                        "low_slots": 2,
+                        "rig_slots": 1,
+                        "upgrade_capacity": 400.0,
+                        "upgrade_load": 400.0,
+                        "modules": fit_racks + [{"item_id": 501, "name": "Mining Laser Upgrade I", "upgrade_cost": 50.0}],
+                    },
+                },
+            )
+        )
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                "UserError('CustomInfo', {'info': 'FittingValidationFailed: Insufficient CPU'})",
+                "",
+                ui_state={
+                    "ship_state": {
+                        "hi_slots": 2,
+                        "med_slots": 1,
+                        "low_slots": 2,
+                        "rig_slots": 1,
+                        "cpu_output": 100.0,
+                        "cpu_load": 100.0,
+                        "modules": fit_racks,
+                    },
+                },
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                "UserError('CustomInfo', {'info': 'FittingValidationFailed: Internal error'})",
+                "",
+                ui_state={
+                    "ship_state": {
+                        "hi_slots": 2,
+                        "med_slots": 1,
+                        "low_slots": 2,
+                        "rig_slots": 1,
+                        "cpu_output": 100.0,
+                        "cpu_load": 100.0,
+                        "modules": fit_racks,
+                    },
+                },
+            )
+        )
+
+        # R3 P2 regressions: P2-1 LanceFiringLockActive ignores doomsday; P2-2 NotEnoughCargoSpace rejects inflated dvals;
+        # P2-3 WarpDestinationGone rejects signature/WH ID range; P2-4 NoDroneManagementAbilitiesLeft DCU fails closed without max_active_drones
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                "UserError('LanceFiringLockActive', {})",
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {"in_space": True},
+                    "ship_state": {"modules": [{"item_id": 501, "name": "Doomsday Weapon", "is_active": True}]},
+                },
+            )
+        )
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                "UserError('LanceFiringLockActive', {})",
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {"in_space": True},
+                    "ship_state": {"modules": [{"item_id": 501, "name": "Valkyrie Disruptive Lance I", "is_active": True}]},
+                },
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "Add", "args": "(901, 1001, 5)", "error": "UserError('NotEnoughCargoSpace', {'volume': 9999.0})"},
+                "",
+                ui_state={
+                    "inventory_state": {
+                        "cargo_capacity_m3": 100.0,
+                        "cargo_used_m3": 50.0,
+                        "item_metadata_by_id": {"901": {"type_id": 34, "unit_volume_m3": 10.0, "quantity": 1}},
+                    },
+                },
+            )
+        )
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "Add", "args": "(901, 1001, 5)", "error": "UserError('NotEnoughCargoSpace', {'volume': 10.0})"},
+                "",
+                ui_state={
+                    "inventory_state": {
+                        "cargo_capacity_m3": 100.0,
+                        "cargo_used_m3": 95.0,
+                        "item_metadata_by_id": {"901": {"type_id": 34, "unit_volume_m3": 10.0, "quantity": 1}},
+                    },
+                },
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "michelle", "method": "CmdWarpToStuff", "args": "('bookmark', 760000001, 0.0)", "error": "UserError('WarpDestinationGone', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {"in_space": True, "ballpark_ready": True, "nearby_balls": []},
+                    "bookmarks_state": {"count": 0, "names": [], "items": [], "truncated": False},
+                },
+            )
+        )
+        # BF-T3C-R4-06: Genuine DCU check exercises space.in_space + active_drones_count + DroneSkill(3436)
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "michelle", "method": "CmdLaunchDrones", "args": "([701],)", "error": "UserError('NoDroneManagementAbilitiesLeft', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {"in_space": True, "active_drones_count": 5},
+                    "ship_state": {"modules": [{"item_id": 501, "group_id": 407, "name": "Drone Control Unit I"}]},
+                    "skills_state": {"trained_skill_levels": {"3436": 5}},
+                },
+            )
+        )
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                {"service": "michelle", "method": "CmdLaunchDrones", "args": "([701],)", "error": "UserError('NoDroneManagementAbilitiesLeft', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {"in_space": True, "active_drones_count": 5},
+                    "ship_state": {"modules": []},
+                    "skills_state": {"trained_skill_levels": {"3436": 5}},
+                },
+            )
+        )
+
+        # Hook R3 regressions: ecm_jammer_ids extraction, lance-only lance_caster_lock, tri-state takes_charge,
+        # Upwell 173 deliveries + StationItems 10004 + non-active ship flag completeness + space active_ship_inventory_complete
+        hook = _load_py2_harness_module("evomu_playtester_hook.py", stub_helpers=True)
+        get_inv_mock = mock.Mock(side_effect=AssertionError("GetInventoryFromId must never be called"))
+        ship_id = 2002
+        char_id = 42
+
+        class _R3Cont(object):
+            def __init__(self, listed, items):
+                self.listed = listed
+                self.cachedItems = {i.itemID: i for i in items}
+
+        cargo_cont = types.SimpleNamespace(itemID=810, typeID=17366, locationID=ship_id, flagID=5, categoryID=2, groupID=448, quantity=-1, singleton=1)
+        cargo_sub = types.SimpleNamespace(itemID=811, typeID=34, locationID=810, flagID=5, categoryID=4, groupID=18, quantity=5)
+        fake_cfg = types.SimpleNamespace(mapSystemCache={30000142: types.SimpleNamespace(securityStatus=0.9)})
+        fake_fx = types.SimpleNamespace(GetAllBallActivationNames=lambda _sid: ["effects.SuperweaponDoomsday"])
+        fake_target = types.SimpleNamespace(jammers={99004: set(), 99002: set()})
+        fake_michelle = types.SimpleNamespace(
+            GetBallpark=lambda: types.SimpleNamespace(
+                balls={ship_id: types.SimpleNamespace(id=ship_id, mode=0, radius=20.0, x=0.0, y=0.0, z=0.0)},
+                slimItems={ship_id: types.SimpleNamespace(itemID=ship_id, typeID=587, groupID=25, categoryID=6)},
+                ego=ship_id,
+                GetBall=lambda k: None,
+            )
+        )
+        fake_godma_items = {
+            501: types.SimpleNamespace(itemID=501, locationID=ship_id, typeID=587, flagID=27, groupID=25, categoryID=7, name="Mystery Mod", capacity=None, chargeGroup1=None),
+            502: types.SimpleNamespace(itemID=502, locationID=ship_id, typeID=2048, flagID=11, groupID=328, categoryID=7, name="Damage Control II", capacity=0.0, chargeGroup1=None),
+        }
+        drone_in_bay = types.SimpleNamespace(itemID=702, typeID=2454, locationID=ship_id, flagID=87, categoryID=18, groupID=100, quantity=2)
+        fake_ic_incomplete_sp = types.SimpleNamespace(
+            inventories={(ship_id, 87): _R3Cont({87}, [drone_in_bay])},
+            GetInventoryFromId=get_inv_mock,
+        )
+        fake_sm_sp1 = types.SimpleNamespace(
+            services={
+                "godma": types.SimpleNamespace(stateManager=types.SimpleNamespace(invItems=fake_godma_items)),
+                "invCache": fake_ic_incomplete_sp,
+                "michelle": fake_michelle,
+                "fxSequencer": fake_fx,
+                "target": fake_target,
+            },
+            GetService=lambda name: fake_sm_sp1.services.get(name),
+        )
+        sess_sp = types.SimpleNamespace(userid=1, charid=char_id, corpid=1000125, shipid=ship_id, stationid=None, structureid=None, solarsystemid=30000142, mutating=False)
+        with mock.patch.dict(builtins.__dict__, {"session": sess_sp, "sm": fake_sm_sp1, "cfg": fake_cfg}, clear=False), \
+             mock.patch.dict(sys.modules, {"blue": types.SimpleNamespace(os=types.SimpleNamespace(GetSimTime=lambda: 1000)), "uthread": None}, clear=False), \
+             mock.patch.object(hook, "__builtin__", types.SimpleNamespace(session=sess_sp, sm=fake_sm_sp1, cfg=fake_cfg)), \
+             mock.patch.object(hook, "_get_uicore", return_value=None):
+            snap_sp1 = hook._get_state_snapshot(fake_sm_sp1)
+        self.assertEqual(snap_sp1["space"]["ego"].get("ecm_jammer_ids"), [99002, 99004])
+        self.assertFalse(snap_sp1["space"]["ego"].get("lance_caster_lock", False))
+        self.assertIs(snap_sp1["inventory_state"]["active_ship_inventory_complete"], False)
+        mods_by_id = {m["item_id"]: m for m in snap_sp1["ship_state"]["modules"]}
+        self.assertIsNone(mods_by_id[501]["takes_charge"])
+        self.assertIs(mods_by_id[502]["takes_charge"], False)
+
+        # In space with active cargo + nested container complete, jammedBy fallback & lance FX
+        fake_sm_sp1.services["target"] = types.SimpleNamespace(jammers=None, jammedBy=[99005])
+        fake_sm_sp1.services["fxSequencer"] = types.SimpleNamespace(GetAllBallActivationNames=lambda _sid: ["effects.SuperweaponLance"])
+        fake_sm_sp1.services["invCache"] = types.SimpleNamespace(
+            inventories={(ship_id, None): _R3Cont({None}, [cargo_cont]), (810, None): _R3Cont({None}, [cargo_sub])},
+            GetInventoryFromId=get_inv_mock,
+        )
+        with mock.patch.dict(builtins.__dict__, {"session": sess_sp, "sm": fake_sm_sp1, "cfg": fake_cfg}, clear=False), \
+             mock.patch.dict(sys.modules, {"blue": types.SimpleNamespace(os=types.SimpleNamespace(GetSimTime=lambda: 1000)), "uthread": None}, clear=False), \
+             mock.patch.object(hook, "__builtin__", types.SimpleNamespace(session=sess_sp, sm=fake_sm_sp1, cfg=fake_cfg)), \
+             mock.patch.object(hook, "_get_uicore", return_value=None):
+            snap_sp2 = hook._get_state_snapshot(fake_sm_sp1)
+        self.assertEqual(snap_sp2["space"]["ego"].get("ecm_jammer_ids"), [99005])
+        self.assertIs(snap_sp2["space"]["ego"].get("lance_caster_lock"), True)
+        self.assertIs(snap_sp2["inventory_state"]["active_ship_inventory_complete"], True)
+        self.assertIn("811", snap_sp2["inventory_state"]["item_metadata_by_id"])
+
+        # Upwell structure with deliveries flags 173+187 + unscoped active ship completes (StationItems 10004 not required for structure)
+        fake_ic_upwell = types.SimpleNamespace(
+            inventories={
+                (1000001, 4): _R3Cont({4}, []),
+                (1000001, 173): _R3Cont({173}, []),
+                (1000001, 187): _R3Cont({187}, []),
+                (ship_id, None): _R3Cont({None}, []),
+            },
+            GetInventoryFromId=get_inv_mock,
+        )
+        sess_upwell = types.SimpleNamespace(userid=1, charid=char_id, corpid=1000125, shipid=ship_id, stationid=None, structureid=1000001, solarsystemid=30000142, mutating=False)
+        fake_sm_upwell = types.SimpleNamespace(services={"invCache": fake_ic_upwell}, GetService=lambda name: fake_sm_upwell.services.get(name))
+        with mock.patch.dict(builtins.__dict__, {"session": sess_upwell, "sm": fake_sm_upwell, "cfg": fake_cfg}, clear=False), \
+             mock.patch.dict(sys.modules, {"blue": None, "uthread": None}, clear=False), \
+             mock.patch.object(hook, "__builtin__", types.SimpleNamespace(session=sess_upwell, sm=fake_sm_upwell, cfg=fake_cfg)), \
+             mock.patch.object(hook, "_get_uicore", return_value=None):
+            snap_up = hook._get_state_snapshot(fake_sm_upwell)
+        self.assertIs(snap_up["inventory_state"]["station_inventory_complete"], True)
+
+        # NPC station missing StationItems (10004) forces station_inventory_complete=False
+        fake_ic_no_items = types.SimpleNamespace(
+            inventories={
+                (60003760, 4): _R3Cont({4}, []),
+                (60003760, 62): _R3Cont({62}, []),
+                (ship_id, None): _R3Cont({None}, []),
+            },
+            GetInventoryFromId=get_inv_mock,
+        )
+        sess_dk = types.SimpleNamespace(userid=1, charid=char_id, corpid=1000125, shipid=ship_id, stationid=60003760, structureid=None, solarsystemid=None, mutating=False)
+        fake_sm_dk0 = types.SimpleNamespace(services={"invCache": fake_ic_no_items}, GetService=lambda name: fake_sm_dk0.services.get(name))
+        with mock.patch.dict(builtins.__dict__, {"session": sess_dk, "sm": fake_sm_dk0, "cfg": fake_cfg}, clear=False), \
+             mock.patch.dict(sys.modules, {"blue": None, "uthread": None}, clear=False), \
+             mock.patch.object(hook, "__builtin__", types.SimpleNamespace(session=sess_dk, sm=fake_sm_dk0, cfg=fake_cfg)), \
+             mock.patch.object(hook, "_get_uicore", return_value=None):
+            snap_dk_no_items = hook._get_state_snapshot(fake_sm_dk0)
+        self.assertIs(snap_dk_no_items["inventory_state"]["station_inventory_complete"], False)
+
+        # Single-flag non-active ship (805, 5) forces station_inventory_complete=False
+        non_active_ship = types.SimpleNamespace(itemID=805, typeID=587, locationID=60003760, flagID=4, categoryID=6, groupID=25, quantity=-1, singleton=1)
+        fake_ic_partial_dock = types.SimpleNamespace(
+            inventories={
+                (60003760, 4): _R3Cont({4}, [non_active_ship]),
+                (60003760, 62): _R3Cont({62}, []),
+                (10004, 4): _R3Cont({4}, []),
+                (ship_id, None): _R3Cont({None}, []),
+                (805, 5): _R3Cont({5}, []),
+            },
+            GetInventoryFromId=get_inv_mock,
+        )
+        fake_sm_dk = types.SimpleNamespace(services={"invCache": fake_ic_partial_dock}, GetService=lambda name: fake_sm_dk.services.get(name))
+        with mock.patch.dict(builtins.__dict__, {"session": sess_dk, "sm": fake_sm_dk, "cfg": fake_cfg}, clear=False), \
+             mock.patch.dict(sys.modules, {"blue": None, "uthread": None}, clear=False), \
+             mock.patch.object(hook, "__builtin__", types.SimpleNamespace(session=sess_dk, sm=fake_sm_dk, cfg=fake_cfg)), \
+             mock.patch.object(hook, "_get_uicore", return_value=None):
+            snap_dk_bad = hook._get_state_snapshot(fake_sm_dk)
+        self.assertIs(snap_dk_bad["inventory_state"]["station_inventory_complete"], False)
+        get_inv_mock.assert_not_called()
+
+    def test_track3c_r4_review_regressions_bf_t3c_r4_01_to_06_and_p2(self):
+        # BF-T3C-R4-01: Remove all uncorroborated server dvals/error-text fallbacks across skill, ammo, and fitting verifiers
+        poisoned_skills_ui = {
+            "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+            "inventory_state": {"item_metadata_by_id": {"701": {"type_id": 3305}}},
+            "ship_state": {
+                "hi_slots": 2,
+                "med_slots": 1,
+                "low_slots": 1,
+                "rig_slots": 1,
+                "modules": [{"item_id": 501, "type_id": 3100, "name": "Blaster II", "required_skills": {"3300": 1}}],
+            },
+            "skills_state": {
+                "trained_skill_levels": {"3300": 5},
+                "injected_skill_types": [3300],
+                "skill_required_skills": {"99999": {"3300": 9}, "3305": {"3300": 1}},
+                "item_required_skills": {"99999": {"88888": 5}, "3100": {"3300": 1}},
+                "queue_items": [],
+            },
+        }
+        for bad_skill_err in (
+            {"service": "skills", "method": "AddSkill", "args": "(3305, 1)", "error": "UserError('SkillPrerequisiteNotMet', {'typeID': 99999})"},
+            "UserError('FittingHasSkillPrerequisites', {'typeID': 99999})",
+            "UserError('FittingValidationFailed', {'moduleName': 'Blaster II', 'reason': 'Missing required skill', 'moduleTypeID': 99999})",
+            {"service": "skillqueue", "method": "AddToEndOfSkillQueue", "args": "(3305, 1)", "error": "UserError('QueueCannotPlaceSkillBeforeRequirements', {'skillTypeID': 99999})"},
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    bad_skill_err,
+                    "",
+                    ui_state=poisoned_skills_ui,
+                    action={"type": "activate_module", "target": "ModuleButton_501", "skill_type_id": 3305, "item_id": 701},
+                )
+            )
+
+        # BF-T3C-R4-01(a): SkillAlreadyKnown resolves InjectSkillIntoBrain item_id via imeta; dvals cannot override or invent
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "skills", "method": "InjectSkillIntoBrain", "args": "([701],)", "error": "UserError('SkillAlreadyKnown', {'typeID': 3300, 'skillTypeID': 3300})"},
+                "",
+                ui_state=poisoned_skills_ui,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                "UserError('SkillAlreadyKnown', {'skill': 3300, 'typeID': 3300})",
+                "",
+                ui_state=poisoned_skills_ui,
+            )
+        )
+
+        # BF-T3C-R4-01(b): IncompatibleAmmo never trusts server dvals charge_category_id/charge_group_id/charge_size
+        for ammo_dvals in (
+            "{'charge_category_id': 4}",
+            "{'charge_group_id': 999}",
+            "{'charge_size': 4}",
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "dogmaIM", "method": "LoadAmmo", "args": "(1001, [501], 24519)", "error": f"UserError('IncompatibleAmmo', {ammo_dvals})"},
+                    "",
+                    ui_state={"ship_state": {"modules": [{"item_id": 501, "takes_charge": True, "charge_size": 1, "charge_group_ids": [85]}]}},
+                )
+            )
+
+        # BF-T3C-R4-01(c): CantFitToMany never trusts server dvals groupID/typeID or raw_err regex 'group 60'
+        for cant_err in (
+            {"service": "dogmaIM", "method": "TryFit", "args": "([701],)", "error": "UserError('MaxGroupFittedExceeded', {'groupID': 60, 'typeID': 2048})"},
+            {"service": "dogmaIM", "method": "TryFit", "args": "([701],)", "error": "UserError('CustomInfo', {'info': 'CantFitToMany: Only 1 allowed in group 60'})"},
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    cant_err,
+                    "",
+                    ui_state={
+                        "ship_state": {"modules": [{"item_id": 501, "group_id": 60, "type_id": 2048, "max_group_fitted": 1, "max_type_fitted": 1}]},
+                        "inventory_state": {"item_metadata_by_id": {}},
+                    },
+                )
+            )
+
+        # BF-T3C-R4-02: Partial ship bay listing, partial Upwell deliveries (173 only), stale merge & own_locs
+        hook = _load_py2_harness_module("evomu_playtester_hook.py", stub_helpers=True)
+        get_inv_mock = mock.Mock(side_effect=AssertionError("GetInventoryFromId must never be called"))
+        ship_id = 2002
+        char_id = 42
+
+        class _R4Cont(object):
+            def __init__(self, listed, items):
+                self.listed = listed
+                self.cachedItems = {i.itemID: i for i in items}
+
+        fake_cfg = types.SimpleNamespace(mapSystemCache={30000142: types.SimpleNamespace(securityStatus=0.9)})
+        # Partial cargo-only listing listed={5} on (ship_id, None) keeps active_ship_inventory_complete & station_inventory_complete False
+        cargo_it = types.SimpleNamespace(itemID=812, typeID=34, locationID=ship_id, flagID=5, categoryID=4, groupID=18, quantity=1)
+        fake_ic_partial_ship = types.SimpleNamespace(
+            inventories={
+                (60003760, 4): _R4Cont({4}, []),
+                (60003760, 62): _R4Cont({62}, []),
+                (10004, 4): _R4Cont({4}, []),
+                (ship_id, None): _R4Cont({5}, [cargo_it]),
+            },
+            GetInventoryFromId=get_inv_mock,
+        )
+        sess_dk = types.SimpleNamespace(userid=1, charid=char_id, corpid=1000125, shipid=ship_id, stationid=60003760, structureid=None, solarsystemid=None, mutating=False)
+        fake_sm_p = types.SimpleNamespace(services={"invCache": fake_ic_partial_ship}, GetService=lambda name: fake_sm_p.services.get(name))
+        with mock.patch.dict(builtins.__dict__, {"session": sess_dk, "sm": fake_sm_p, "cfg": fake_cfg}, clear=False), \
+             mock.patch.dict(sys.modules, {"blue": None, "uthread": None}, clear=False), \
+             mock.patch.object(hook, "__builtin__", types.SimpleNamespace(session=sess_dk, sm=fake_sm_p, cfg=fake_cfg)), \
+             mock.patch.object(hook, "_get_uicore", return_value=None):
+            snap_p_ship = hook._get_state_snapshot(fake_sm_p)
+        self.assertIs(snap_p_ship["inventory_state"]["active_ship_inventory_complete"], False)
+        self.assertIs(snap_p_ship["inventory_state"]["station_inventory_complete"], False)
+
+        # Upwell structure with ONLY flag 173 (missing 187) keeps station_inventory_complete=False even when active ship is unscoped
+        fake_ic_173_only = types.SimpleNamespace(
+            inventories={
+                (1000001, 4): _R4Cont({4}, []),
+                (1000001, 173): _R4Cont({173}, []),
+                (ship_id, None): _R4Cont({None}, []),
+            },
+            GetInventoryFromId=get_inv_mock,
+        )
+        sess_up = types.SimpleNamespace(userid=1, charid=char_id, corpid=1000125, shipid=ship_id, stationid=None, structureid=1000001, solarsystemid=30000142, mutating=False)
+        fake_sm_up = types.SimpleNamespace(services={"invCache": fake_ic_173_only}, GetService=lambda name: fake_sm_up.services.get(name))
+        with mock.patch.dict(builtins.__dict__, {"session": sess_up, "sm": fake_sm_up, "cfg": fake_cfg}, clear=False), \
+             mock.patch.dict(sys.modules, {"blue": None, "uthread": None}, clear=False), \
+             mock.patch.object(hook, "__builtin__", types.SimpleNamespace(session=sess_up, sm=fake_sm_up, cfg=fake_cfg)), \
+             mock.patch.object(hook, "_get_uicore", return_value=None):
+            snap_173 = hook._get_state_snapshot(fake_sm_up)
+        self.assertIs(snap_173["inventory_state"]["active_ship_inventory_complete"], True)
+        self.assertIs(snap_173["inventory_state"]["station_inventory_complete"], False)
+
+        # Hook subsystem_slots attr 1367 on ship
+        t3c_godma = types.SimpleNamespace(
+            itemID=ship_id,
+            maxSubSystems=4,
+            invItems={},
+        )
+        fake_sm_t3c = types.SimpleNamespace(
+            services={
+                "godma": types.SimpleNamespace(stateManager=types.SimpleNamespace(invItems={ship_id: t3c_godma})),
+            },
+            GetService=lambda name: fake_sm_t3c.services.get(name),
+        )
+        with mock.patch.dict(builtins.__dict__, {"session": sess_dk, "sm": fake_sm_t3c, "cfg": fake_cfg}, clear=False), \
+             mock.patch.dict(sys.modules, {"blue": None, "uthread": None}, clear=False), \
+             mock.patch.object(hook, "__builtin__", types.SimpleNamespace(session=sess_dk, sm=fake_sm_t3c, cfg=fake_cfg)), \
+             mock.patch.object(hook, "_get_uicore", return_value=None):
+            snap_t3c = hook._get_state_snapshot(fake_sm_t3c)
+        self.assertEqual(snap_t3c["ship_state"].get("subsystem_slots"), 4)
+
+        # Merge must NEVER propagate stale fallback station_inventory_complete=True when primary omitted hangar scan
+        merged_no_stale = playtester._merge_ui_state_snapshots(
+            {"inventory_state": {"active_ship_inventory_complete": False, "cargo_item_count": 1}},
+            {"inventory_state": {"hangar_containers_seen": ["StationHangar"], "station_inventory_complete": True, "item_metadata_by_id": {"555": {"type_id": 34}}, "item_metadata_truncated": False}},
+        )
+        self.assertIsNot(merged_no_stale["inventory_state"].get("station_inventory_complete"), True)
+
+        # own_locs includes solarsystemid in space + built-ins 10002, 10012, 10014, 10015
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "GetInventoryFromId", "args": "(30000142,)", "error": "UserError('InventoryNotAccessible', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {"in_space": True, "ballpark_ready": True, "nearby_balls": []},
+                    "inventory_state": {"active_ship_inventory_complete": True, "item_metadata_truncated": False, "item_metadata_by_id": {}},
+                },
+            )
+        )
+        for builtin_cid in (10002, 10012, 10014, 10015):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "invbroker", "method": "GetInventoryFromId", "args": f"({builtin_cid},)", "error": "UserError('InventoryNotAccessible', {})"},
+                    "",
+                    ui_state={
+                        "session": {"charid": 42, "shipid": 1001, "stationid": 60003760},
+                        "inventory_state": {
+                            "hangar_containers_seen": ["StationHangar"],
+                            "station_inventory_complete": True,
+                            "item_metadata_truncated": False,
+                            "item_metadata_by_id": {},
+                        },
+                    },
+                )
+            )
+
+        # BF-T3C-R4-03: InventoryNotAccessible category-aware access radii (3000m ships, 5000m structures, 2500m cargo/wreck)
+        for ball, expected in (
+            ({"item_id": 88020, "category_id": 6, "group_id": 27, "distance_m": 2700.0}, False),
+            ({"item_id": 88020, "category_id": 6, "group_id": 27, "distance_m": 3200.0}, True),
+            ({"item_id": 88020, "category_id": 22, "group_id": 1246, "distance_m": 4000.0}, False),
+            ({"item_id": 88020, "category_id": 65, "group_id": 1657, "distance_m": 4000.0}, False),
+            ({"item_id": 88020, "category_id": 65, "group_id": 1657, "distance_m": 5200.0}, True),
+            ({"item_id": 88020, "category_id": 2, "group_id": 12, "distance_m": 2700.0}, True),
+            ({"item_id": 88020, "distance_m": 4500.0}, False),
+            ({"item_id": 88020, "distance_m": 5200.0}, True),
+        ):
+            self.assertIs(
+                self.oracle.is_expected_user_error(
+                    {"service": "invbroker", "method": "GetInventoryFromId", "args": "(88020,)", "error": "UserError('InventoryNotAccessible', {})"},
+                    "",
+                    ui_state={
+                        "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                        "space": {"in_space": True, "nearby_balls": [ball]},
+                    },
+                ),
+                expected,
+                ball,
+            )
+
+        # BF-T3C-R4-04: Stack upper bound (uvol * src_qty), missing imeta fail-closed when free_m3 > 0.1, MultiAdd summing
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "Add", "args": "(701, 1001, 5)", "error": "UserError('NotEnoughCargoSpace', {'volume': 9999.0})"},
+                "",
+                ui_state={
+                    "inventory_state": {
+                        "cargo_free_m3": 50.0,
+                        "item_metadata_by_id": {"701": {"type_id": 34, "unit_volume_m3": 2.0, "quantity": 10}},
+                    },
+                },
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "Add", "args": "(701, 1001, 5)", "error": "UserError('NotEnoughCargoSpace', {'volume': 9999.0})"},
+                "",
+                ui_state={"inventory_state": {"cargo_free_m3": 5.0, "item_metadata_by_id": {}}},
+            )
+        )
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "MultiAdd", "args": "([701, 702], 1001, 5)", "error": "UserError('NotEnoughCargoSpace', {'volume': 8.0})"},
+                "",
+                ui_state={
+                    "inventory_state": {
+                        "cargo_free_m3": 5.0,
+                        "item_metadata_by_id": {
+                            "701": {"type_id": 34, "unit_volume_m3": 4.0, "quantity": 1},
+                            "702": {"type_id": 34, "unit_volume_m3": 4.0, "quantity": 1},
+                        },
+                    },
+                },
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "MultiAdd", "args": "([701, 702], 1001, 5)", "error": "UserError('NotEnoughCargoSpace', {'volume': 99.0})"},
+                "",
+                ui_state={
+                    "inventory_state": {
+                        "cargo_free_m3": 5.0,
+                        "item_metadata_by_id": {
+                            "701": {"type_id": 34, "unit_volume_m3": 2.0, "quantity": 1},
+                            "702": {"type_id": 34, "unit_volume_m3": 2.0, "quantity": 1},
+                        },
+                    },
+                },
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "MultiAdd", "args": "([701, 702], 1001, 5)", "error": "UserError('NotEnoughCargoSpace', {'volume': 99.0})"},
+                "",
+                ui_state={
+                    "inventory_state": {
+                        "cargo_free_m3": 5.0,
+                        "item_metadata_by_id": {"701": {"type_id": 34, "unit_volume_m3": 4.0, "quantity": 1}},
+                    },
+                },
+            )
+        )
+
+        # BF-T3C-R4-05 + P2-3: Client bay_flag priority over error text, mandatory rig_slots & T3C subsystem_slots, 'rig' slot_name fallback
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "Add", "args": "(701, 1001, 11)", "error": "UserError('CustomInfo', {'info': 'FittingValidationFailed: No high slots available'})"},
+                "",
+                ui_state={
+                    "ship_state": {
+                        "hi_slots": 1,
+                        "med_slots": 1,
+                        "low_slots": 2,
+                        "rig_slots": 1,
+                        "modules": [{"item_id": 1, "flag_id": 27}],
+                    },
+                },
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                "UserError('CustomInfo', {'info': 'FittingValidationFailed: No slots'})",
+                "",
+                ui_state={
+                    "ship_state": {
+                        "hi_slots": 1,
+                        "med_slots": 1,
+                        "low_slots": 1,
+                        "modules": [{"item_id": 1, "flag_id": 27}, {"item_id": 2, "flag_id": 19}, {"item_id": 3, "flag_id": 11}],
+                    },
+                },
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                "UserError('CustomInfo', {'info': 'FittingValidationFailed: No slots'})",
+                "",
+                ui_state={
+                    "ship_state": {
+                        "ship_group_id": 963,
+                        "hi_slots": 1,
+                        "med_slots": 1,
+                        "low_slots": 1,
+                        "rig_slots": 1,
+                        "modules": [
+                            {"item_id": 1, "flag_id": 27},
+                            {"item_id": 2, "flag_id": 19},
+                            {"item_id": 3, "flag_id": 11},
+                            {"item_id": 4, "slot_name": "Rig Slot 1"},
+                        ],
+                    },
+                },
+            )
+        )
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                "UserError('CustomInfo', {'info': 'FittingValidationFailed: No slots'})",
+                "",
+                ui_state={
+                    "ship_state": {
+                        "ship_group_id": 963,
+                        "hi_slots": 1,
+                        "med_slots": 1,
+                        "low_slots": 1,
+                        "rig_slots": 1,
+                        "subsystem_slots": 2,
+                        "modules": [
+                            {"item_id": 1, "flag_id": 27},
+                            {"item_id": 2, "flag_id": 19},
+                            {"item_id": 3, "flag_id": 11},
+                            {"item_id": 4, "slot_name": "Rig Slot 1"},
+                            {"item_id": 5, "flag_id": 125},
+                            {"item_id": 6, "slot_name": "Subsystem Slot 2"},
+                        ],
+                    },
+                },
+            )
+        )
+
+        # R4 P2-2 & P2-4: CannotPlaceActiveShip never trusts dvals.shipid; QueueCannotPlaceSkill never falls back to stale q_items
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                "UserError('CannotPlaceActiveShipInAnotherHangar', {'shipID': 1001, 'itemID': 1001})",
+                "",
+                ui_state={"session": {"charid": 42, "shipid": 1001, "stationid": 60003760}},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "skillqueue", "method": "AddSkill", "args": "(3302, 1)", "error": "UserError('QueueCannotPlaceSkillBeforeRequirements', {})"},
+                "",
+                ui_state={
+                    "skills_state": {
+                        "trained_skill_levels": {"3300": 1},
+                        "queue_items": [{"type_id": 3301, "level": 1}, {"type_id": 3300, "level": 3}],
+                        "skill_required_skills": {"3301": {"3300": 3}},
+                    },
+                },
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                "UserError('QueueCannotPlaceSkillBeforeRequirements', {})",
+                "",
+                ui_state={
+                    "skills_state": {
+                        "trained_skill_levels": {"3300": 1},
+                        "queue_items": [{"type_id": 3301, "level": 1}, {"type_id": 3300, "level": 3}],
+                        "skill_required_skills": {"3301": {"3300": 3}},
+                    },
+                },
+            )
+        )
+
+    def test_track3c_r5_review_regressions_bf_t3c_r5_01_to_08(self):
+        # BF-T3C-R5-01: Never trust server dvals['qty']/['quantity'] in _verify_bay_capacity_shortfall;
+        # extract Add args_tuple[3] (qty) and reject explicit_qty > src_qty
+        stack_imeta = {"701": {"type_id": 34, "unit_volume_m3": 2.0, "quantity": 10}}
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "Add", "args": "(701, 1001, 5)", "error": "UserError('NotEnoughCargoSpace', {'qty': 100, 'volume': 200.0})"},
+                "",
+                ui_state={"inventory_state": {"cargo_free_m3": 50.0, "item_metadata_by_id": stack_imeta}},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "Add", "args": "(701, 1001, 87)", "error": "UserError('NotEnoughDroneBaySpace', {'quantity': 100, 'volume': 200.0})"},
+                "",
+                ui_state={"inventory_state": {"drone_bay_free_m3": 50.0, "item_metadata_by_id": stack_imeta}},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "Add", "args": "(701, 1001, 134)", "error": "UserError('NotEnoughSpecialBaySpace', {'qty': 100, 'volume': 200.0})"},
+                "",
+                ui_state={
+                    "inventory_state": {
+                        "special_bays": {"134": {"flag_id": 134, "free_m3": 50.0}},
+                        "item_metadata_by_id": stack_imeta,
+                    },
+                },
+            )
+        )
+        # Valid 4th arg qty=10 (20.0 m3) with free_m3=10.0 passes; qty=11 (> src_qty=10) fails closed
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "Add", "args": "(701, 1001, 5, 10)", "error": "UserError('NotEnoughCargoSpace', {})"},
+                "",
+                ui_state={"inventory_state": {"cargo_free_m3": 10.0, "item_metadata_by_id": stack_imeta}},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "Add", "args": "(701, 1001, 5, 11)", "error": "UserError('NotEnoughCargoSpace', {})"},
+                "",
+                ui_state={"inventory_state": {"cargo_free_m3": 10.0, "item_metadata_by_id": stack_imeta}},
+            )
+        )
+
+        # BF-T3C-R5-02: Untrusted server dvals must never override client target_name/active_target_id or invent absent IDs
+        warp_grid_ui = {
+            "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+            "space": {
+                "in_space": True,
+                "ballpark_ready": True,
+                "nearby_balls": [{"item_id": 60003760, "name": "Jita 4-4", "distance_m": 500000.0}],
+            },
+            "bookmarks_state": {"count": 0, "names": [], "items": [], "truncated": False},
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                "UserError('WarpDestinationGone', {'destination': 'Bogus', 'destinationID': 999999})",
+                "",
+                ui_state=warp_grid_ui,
+                action={"type": "warp_to", "target": "Jita 4-4"},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "dogmaIM", "method": "Activate", "args": "(501, 'proj')", "error": "UserError('InvalidTarget', {'shipID': 1001, 'targetID': 1001})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {
+                        "in_space": True,
+                        "active_target_id": 99001,
+                        "nearby_balls": [{"item_id": 99001, "category_id": 11, "group_id": 550, "distance_m": 8000.0}],
+                    },
+                    "ship_state": {"modules": [{"item_id": 501, "group_id": 74, "name": "Light Neutron Blaster II"}]},
+                },
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "dogmaIM", "method": "Activate", "args": "(501, 'doomsday')", "error": "UserError('CannotFireDoomsdayAtOwnShip', {'targetID': 1001})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {"in_space": True, "active_target_id": 99001},
+                },
+            )
+        )
+        # Circular absence checks fail closed when no client target/container ID is provided (server dvals ignored)
+        for abs_err, abs_ui in (
+            (
+                {"service": "invbroker", "method": "Add", "args": "(701, 1001, 5)", "error": "UserError('InventoryNotAccessible', {'containerID': 999999, 'inventoryID': 999999, 'locationID': 999999})"},
+                {
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {"in_space": True, "ballpark_ready": True, "nearby_balls": []},
+                    "inventory_state": {"active_ship_inventory_complete": True, "item_metadata_truncated": False, "item_metadata_by_id": {}},
+                },
+            ),
+            (
+                {"service": "target", "method": "ClearTargets", "args": "()", "error": "UserError('TargetNotFound', {'targetID': 999999})"},
+                {
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {"in_space": True, "ballpark_ready": True, "nearby_balls": []},
+                    "locked_targets": [],
+                },
+            ),
+            (
+                {"service": "dogmaIM", "method": "Activate", "args": "(501, 'eff')", "error": "UserError('TargetingFailed', {'targetID': 999999})"},
+                {
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {"in_space": True, "ballpark_ready": True, "nearby_balls": []},
+                    "ship_state": {"max_locked_targets": 5},
+                    "locked_targets": [],
+                },
+            ),
+            (
+                {"service": "michelle", "method": "WarpToStuff", "args": "()", "error": "UserError('WarpDestinationGone', {'destinationID': 999999})"},
+                {
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {"in_space": True, "ballpark_ready": True, "nearby_balls": []},
+                    "bookmarks_state": {"count": 0, "names": [], "items": [], "truncated": False},
+                },
+            ),
+        ):
+            self.assertFalse(self.oracle.is_expected_user_error(abs_err, "", ui_state=abs_ui), abs_err)
+
+        # BF-T3C-R5-03: Non-module RPCs (AddTarget, CmdOrbit) must never trigger single-module compatibility rules
+        miner_ui = {
+            "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+            "space": {
+                "in_space": True,
+                "nearby_balls": [{"item_id": 99001, "category_id": 11, "group_id": 550, "distance_m": 8000.0}],
+            },
+            "ship_state": {"modules": [{"item_id": 501, "group_id": 54, "name": "Civilian Miner"}]},
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "target", "method": "AddTarget", "args": "(99001,)", "error": "UserError('InvalidTarget', {})"},
+                "",
+                ui_state=miner_ui,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "michelle", "method": "CmdOrbit", "args": "(99001, 5000.0)", "error": "UserError('InvalidTarget', {})"},
+                "",
+                ui_state=miner_ui,
+            )
+        )
+
+        # BF-T3C-R5-04: NoDroneManagementAbilitiesLeft ignores forged dvals['count'] and extracts CmdLaunchDrones / action drone_ids
+        drone_cap_ui = {
+            "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+            "space": {"in_space": True, "active_drones_count": 1},
+            "ship_state": {"max_active_drones": 5, "modules": []},
+            "skills_state": {"trained_skill_levels": {"3436": 5}},
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "michelle", "method": "CmdLaunchDrones", "args": "([801],)", "error": "UserError('NoDroneManagementAbilitiesLeft', {'count': 5})"},
+                "",
+                ui_state=drone_cap_ui,
+            )
+        )
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                {"service": "michelle", "method": "CmdLaunchDrones", "args": "([801, 802, 803, 804, 805],)", "error": "UserError('NoDroneManagementAbilitiesLeft', {})"},
+                "",
+                ui_state=drone_cap_ui,
+            )
+        )
+
+        # BF-T3C-R5-05: NotEnoughSpecialBaySpace requires client bay_flag (never trusts dvals['flag'] or sole cached bay)
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "Add", "args": "(701, 1001)", "error": "UserError('NotEnoughSpecialBaySpace', {'flag': 134, 'bayFlag': 134, 'volume': 50.0})"},
+                "",
+                ui_state={
+                    "inventory_state": {
+                        "special_bays": {"134": {"flag_id": 134, "free_m3": 0.0}},
+                        "item_metadata_by_id": {"701": {"type_id": 34, "unit_volume_m3": 50.0, "quantity": 1}},
+                    },
+                },
+            )
+        )
+
+        # BF-T3C-R5-06: FittingValidationFailed never trusts server err_rack when client rack is absent/different; uses imeta.slot_rack
+        fit_r5_ui = {
+            "ship_state": {
+                "hi_slots": 2,
+                "med_slots": 2,
+                "low_slots": 3,
+                "rig_slots": 2,
+                "subsystem_slots": 0,
+                "modules": [{"item_id": 1, "flag_id": 27}, {"item_id": 2, "flag_id": 28}],
+            },
+            "inventory_state": {
+                "item_metadata_by_id": {"701": {"type_id": 2048, "slot_rack": "low"}},
+            },
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "dogmaIM", "method": "TryFit", "args": "([701],)", "error": "UserError('CustomInfo', {'info': 'FittingValidationFailed: No high slots available'})"},
+                "",
+                ui_state=fit_r5_ui,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "dogmaIM", "method": "TryFit", "args": "([701],)", "error": "UserError('CustomInfo', {'info': 'FittingValidationFailed: No subsystem slot available'})"},
+                "",
+                ui_state=fit_r5_ui,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "dogmaIM", "method": "TryFit", "args": "([999],)", "error": "UserError('CustomInfo', {'info': 'FittingValidationFailed: No high slots available'})"},
+                "",
+                ui_state=fit_r5_ui,
+            )
+        )
+
+        # BF-T3C-R5-07 + BF-T3C-R5-06(hook) + BF-T3C-R5-08: Skill queue missing/failed fails closed; hook slot_rack & listed=False guard
+        for bad_q_ui in (
+            {"skills_state": {"trained_skill_levels": {"3300": 1}, "queue_loaded": False, "queue_len": 0, "queue_items": [], "skill_required_skills": {"3301": {"3300": 3}}}},
+            {"skills_state": {"trained_skill_levels": {"3300": 1}, "queue_loaded": True, "queue_len": None, "queue_items": [], "skill_required_skills": {"3301": {"3300": 3}}}},
+            {"skills_state": {"trained_skill_levels": {"3300": 1}, "queue_loaded": True, "queue_len": 0, "queue_items": None, "skill_required_skills": {"3301": {"3300": 3}}}},
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "skillqueue", "method": "AddToEndOfSkillQueue", "args": "(3301, 1)", "error": "UserError('QueueCannotPlaceSkillBeforeRequirements', {})"},
+                    "",
+                    ui_state=bad_q_ui,
+                )
+            )
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "skillqueue", "method": "AddSkill", "args": "(3301, 1)", "error": "UserError('QueueCannotPlaceSkillBeforeRequirements', {})"},
+                    "",
+                    ui_state=bad_q_ui,
+                    action={"type": "queue_skill", "skill_type_id": 3301, "queue_position": 0},
+                )
+            )
+
+        hook = _load_py2_harness_module("evomu_playtester_hook.py", stub_helpers=True)
+        get_inv_mock = mock.Mock(side_effect=AssertionError("GetInventoryFromId must never be called"))
+        ship_id = 2002
+        char_id = 42
+
+        class _R5Cont(object):
+            def __init__(self, listed, items):
+                self.listed = listed
+                self.cachedItems = {i.itemID: i for i in items}
+
+        # Failing skillqueue.GetQueue leaves queue_loaded=False, queue_len=None, queue_items=None
+        low_mod_cargo = types.SimpleNamespace(itemID=701, typeID=2048, locationID=ship_id, flagID=5, categoryID=7, groupID=328, quantity=1, singleton=1)
+        fake_cfg = types.SimpleNamespace(dgmtypeeffects={2048: [types.SimpleNamespace(effectID=11)]})
+        bad_sq = types.SimpleNamespace(GetQueue=mock.Mock(side_effect=RuntimeError("sq unavailable")))
+        fake_ic_listed = types.SimpleNamespace(
+            inventories={(ship_id, None): _R5Cont({None}, [low_mod_cargo])},
+            GetInventoryFromId=get_inv_mock,
+        )
+        sess_dk = types.SimpleNamespace(userid=1, charid=char_id, corpid=1000125, shipid=ship_id, stationid=60003760, structureid=None, solarsystemid=None, mutating=False)
+        fake_sm_r5 = types.SimpleNamespace(
+            services={"invCache": fake_ic_listed, "skillqueue": bad_sq},
+            GetService=lambda name: fake_sm_r5.services.get(name),
+        )
+        with mock.patch.dict(builtins.__dict__, {"session": sess_dk, "sm": fake_sm_r5, "cfg": fake_cfg}, clear=False), \
+             mock.patch.dict(sys.modules, {"blue": None, "uthread": None}, clear=False), \
+             mock.patch.object(hook, "__builtin__", types.SimpleNamespace(session=sess_dk, sm=fake_sm_r5, cfg=fake_cfg)), \
+             mock.patch.object(hook, "_get_uicore", return_value=None):
+            snap_r5_qfail = hook._get_state_snapshot(fake_sm_r5)
+        self.assertIs(snap_r5_qfail["skills_state"]["queue_loaded"], False)
+        self.assertIsNone(snap_r5_qfail["skills_state"]["queue_len"])
+        self.assertIsNone(snap_r5_qfail["skills_state"]["queue_items"])
+        self.assertEqual(snap_r5_qfail["inventory_state"]["item_metadata_by_id"]["701"].get("slot_rack"), "low")
+
+        # listed=False with partial scatter cachedItems MUST keep active_ship_inventory_complete & station_inventory_complete False
+        nest_it = types.SimpleNamespace(itemID=802, typeID=34, locationID=801, flagID=4, categoryID=4, groupID=18, quantity=5)
+        cont_dk = types.SimpleNamespace(itemID=801, typeID=17366, locationID=60003760, flagID=4, categoryID=2, groupID=448, quantity=-1, singleton=1)
+        fake_ic_unlisted = types.SimpleNamespace(
+            inventories={
+                (ship_id, None): _R5Cont(False, [low_mod_cargo]),
+                (60003760, 4): _R5Cont(False, [cont_dk]),
+                (60003760, 62): _R5Cont(False, []),
+                (10004, 4): _R5Cont(False, []),
+                (801, None): _R5Cont(False, [nest_it]),
+            },
+            GetInventoryFromId=get_inv_mock,
+        )
+        fake_sm_r5.services["invCache"] = fake_ic_unlisted
+        fake_sm_r5.services["skillqueue"] = types.SimpleNamespace(GetQueue=lambda: [])
+        with mock.patch.dict(builtins.__dict__, {"session": sess_dk, "sm": fake_sm_r5, "cfg": fake_cfg}, clear=False), \
+             mock.patch.dict(sys.modules, {"blue": None, "uthread": None}, clear=False), \
+             mock.patch.object(hook, "__builtin__", types.SimpleNamespace(session=sess_dk, sm=fake_sm_r5, cfg=fake_cfg)), \
+             mock.patch.object(hook, "_get_uicore", return_value=None):
+            snap_r5_unl = hook._get_state_snapshot(fake_sm_r5)
+        self.assertIs(snap_r5_unl["skills_state"]["queue_loaded"], True)
+        self.assertEqual(snap_r5_unl["skills_state"]["queue_len"], 0)
+        self.assertEqual(snap_r5_unl["skills_state"]["queue_items"], [])
+        self.assertIsNot(snap_r5_unl["inventory_state"].get("active_ship_inventory_complete"), True)
+        self.assertIsNot(snap_r5_unl["inventory_state"].get("station_inventory_complete"), True)
+        # V24 container with listed=False and unstacked cargo must NOT trigger _has_cached_unstacked_cargo
+        dup1 = {"itemID": 1, "typeID": 34, "flagID": 5, "singleton": 0}
+        dup2 = {"itemID": 2, "typeID": 34, "flagID": 5, "singleton": 0}
+        ic_dup_false = types.SimpleNamespace(inventories={(ship_id, 5): _R5Cont(False, [types.SimpleNamespace(**dup1), types.SimpleNamespace(**dup2)])})
+        self.assertFalse(hook._has_cached_unstacked_cargo(ic_dup_false, sess_dk, ship_id))
+        get_inv_mock.assert_not_called()
+
+    def test_track3c_r6_review_regressions_bf_t3c_r6_01_to_03(self):
+        # BF-T3C-R6-01: _verify_fitting_validation_failed fails closed on non-slot reasons even when client_rack is full
+        full_hi_ship = {
+            "ship_state": {
+                "hi_slots": 2,
+                "med_slots": 2,
+                "low_slots": 2,
+                "rig_slots": 2,
+                "modules": [
+                    {"item_id": 11, "flag_id": 27},
+                    {"item_id": 12, "flag_id": 28},
+                ],
+            },
+            "inventory_state": {
+                "item_metadata_by_id": {
+                    "701": {"type_id": 519, "group_id": 53, "slot_rack": "hi"},
+                }
+            },
+        }
+        for bad_reason in (
+            "Internal error",
+            "Rig size mismatch",
+            "MaxTypeFittedExceeded",
+            "SubsystemSlotMismatch",
+            "Invalid slot",
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "invbroker", "method": "Add", "args": "(701, 1001, 27)", "error": f"UserError('CustomInfo', {{'info': 'FittingValidationFailed: {bad_reason}'}})"},
+                    "",
+                    ui_state=full_hi_ship,
+                ),
+                bad_reason,
+            )
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "dogmaIM", "method": "TryFit", "args": "([701],)", "error": f"UserError('CustomInfo', {{'info': 'FittingValidationFailed: {bad_reason}'}})"},
+                    "",
+                    ui_state=full_hi_ship,
+                ),
+                bad_reason,
+            )
+        # Real slot-shortfall cue on populated full rack STILL passes
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                {"service": "dogmaIM", "method": "TryFit", "args": "([701],)", "error": "UserError('CustomInfo', {'info': 'FittingValidationFailed: No slots'})"},
+                "",
+                ui_state=full_hi_ship,
+            )
+        )
+        # Zero-slot rack with 'Invalid slot' STILL passes
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "Add", "args": "(701, 1001, 92)", "error": "UserError('CustomInfo', {'info': 'FittingValidationFailed: Invalid slot'})"},
+                "",
+                ui_state={"ship_state": {"hi_slots": 2, "med_slots": 2, "low_slots": 2, "rig_slots": 0, "modules": []}},
+            )
+        )
+
+        # BF-T3C-R6-02: _merge_ui_state_snapshots never clobbers live queue_loaded/queue_len/queue_items with stale fallback
+        stale_fb = {
+            "session": {"charid": 42, "shipid": 1001, "stationid": 60003760},
+            "skills_state": {
+                "trained_skill_levels": {"3300": 2},
+                "injected_skill_types": [3300],
+                "skill_required_skills": {"3301": {"3300": 3}},
+                "queue_loaded": True,
+                "queue_len": 55,
+                "queue_items": [{"type_id": 3400, "level": 1}],
+            },
+        }
+        # 1) Primary lacks trained_skill_levels & reports queue_loaded=False
+        p_qfail = {
+            "session": {"charid": 42, "shipid": 1001, "stationid": 60003760},
+            "skills_state": {
+                "trained_skill_levels": {},
+                "queue_loaded": False,
+                "queue_len": None,
+                "queue_items": None,
+            },
+        }
+        m_qfail = playtester._merge_ui_state_snapshots(p_qfail, stale_fb)
+        self.assertEqual(m_qfail["skills_state"]["trained_skill_levels"], {"3300": 2})
+        self.assertIs(m_qfail["skills_state"]["queue_loaded"], False)
+        self.assertIsNone(m_qfail["skills_state"]["queue_items"])
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "skillqueue", "method": "AddToEndOfSkillQueue", "args": "(3301, 1)", "error": "UserError('QueueCannotPlaceSkillBeforeRequirements', {})"},
+                "",
+                ui_state=m_qfail,
+            )
+        )
+        # 2) Primary has live queue_len=2, queue_items=[]; never copy fallback's queue_items or mismatch lengths
+        p_qpartial = {
+            "session": {"charid": 42, "shipid": 1001, "stationid": 60003760},
+            "skills_state": {
+                "trained_skill_levels": {"3300": 2},
+                "queue_loaded": True,
+                "queue_len": 2,
+                "queue_items": [],
+            },
+        }
+        m_qpartial = playtester._merge_ui_state_snapshots(p_qpartial, stale_fb)
+        self.assertEqual(m_qpartial["skills_state"]["queue_len"], 2)
+        self.assertEqual(m_qpartial["skills_state"]["queue_items"], [])
+        # 3) Incompatible session (docked -> space) preserves primary live queue_loaded=False & backfills static skills only
+        p_incompat = {
+            "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+            "space": {"in_space": True},
+            "skills_state": {
+                "trained_skill_levels": {},
+                "queue_loaded": False,
+                "queue_len": None,
+                "queue_items": None,
+            },
+        }
+        m_incompat = playtester._merge_ui_state_snapshots(p_incompat, stale_fb)
+        self.assertEqual(m_incompat["skills_state"]["trained_skill_levels"], {"3300": 2})
+        self.assertIs(m_incompat["skills_state"]["queue_loaded"], False)
+        self.assertIsNone(m_incompat["skills_state"]["queue_items"])
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "skillqueue", "method": "AddToEndOfSkillQueue", "args": "(3301, 1)", "error": "UserError('QueueCannotPlaceSkillBeforeRequirements', {})"},
+                "",
+                ui_state=m_incompat,
+            )
+        )
+        # P2: item_metadata_truncated clears active_ship_inventory_complete as well as station_inventory_complete
+        m_trunc = playtester._merge_ui_state_snapshots(
+            {"session": {"charid": 42, "shipid": 1001, "stationid": 60003760}, "inventory_state": {"active_ship_inventory_complete": True, "station_inventory_complete": True, "item_metadata_truncated": True}},
+            {"session": {"charid": 42, "shipid": 1001, "stationid": 60003760}, "inventory_state": {"active_ship_inventory_complete": True, "station_inventory_complete": True, "item_metadata_truncated": False}},
+        )
+        self.assertIs(m_trunc["inventory_state"]["station_inventory_complete"], False)
+        self.assertIs(m_trunc["inventory_state"]["active_ship_inventory_complete"], False)
+
+        # BF-T3C-R6-03: WarpDestinationGone fails closed on string anomaly IDs, generic name-only warps, >=48-char names, and self-ship ID
+        long_station_name = "Jita IV - Moon 4 - Caldari Business Tribunal Bureau Offices"  # 59 chars
+        long_bookmark_name = "B" * 65
+        warp_absent_ui = {
+            "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+            "space": {
+                "in_space": True,
+                "ballpark_ready": True,
+                "nearby_balls": [{"item_id": 60003760, "name": long_station_name[:48], "distance_m": 250000.0}],
+            },
+            "bookmarks_state": {"count": 1, "names": [long_bookmark_name[:64]], "items": [{"bookmark_id": 77702, "name": long_bookmark_name[:64]}], "truncated": False},
+        }
+        for bad_warp_err, bad_warp_act in (
+            ({"service": "michelle", "method": "CmdWarpToStuff", "args": "('item', 'ABC-123', 0.0)", "error": "UserError('InvalidWarpDestination', {})"}, {"type": "warp_to", "target_id": 44001}),
+            ({"service": "michelle", "method": "WarpToObject", "args": "('XYZ-999', 0.0)", "error": "UserError('WarpDestinationGone', {})"}, None),
+            ("UserError('WarpDestinationGone', {})", {"type": "warp_to", "target": "ABC-123"}),
+            ("UserError('WarpDestinationGone', {})", {"type": "warp_to", "target": long_station_name}),
+            ({"service": "michelle", "method": "CmdWarpToStuff", "args": f"('bookmark', '{long_bookmark_name}', 0.0)", "error": "UserError('WarpDestinationGone', {})"}, None),
+            ("UserError('WarpDestinationGone', {})", {"type": "warp_to_bookmark", "target": long_bookmark_name}),
+            ({"service": "michelle", "method": "CmdWarpToStuff", "args": "(1001, 0.0)", "error": "UserError('WarpDestinationGone', {})"}, None),
+            ({"service": "michelle", "method": "CmdWarpToStuff", "args": "('item', 1001, 0.0)", "error": "UserError('WarpDestinationGone', {})"}, None),
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(bad_warp_err, "", ui_state=warp_absent_ui, action=bad_warp_act),
+                (bad_warp_err, bad_warp_act),
+            )
+        # Also verify self-ship check in trace/action form (WarpToObject(1001))
+        self.assertFalse(
+            playtester.PlaytesterBugOracle.is_ignorable_client_traceback(
+                "NotifyOnWarpCancelled",
+                "  File \"eve/client/script/ui/services/menuSvc.py\", line 1120, in WarpToItem\nUserError: User error, msg=WarpDestinationGone, dict={}\n",
+                ui_state=warp_absent_ui,
+                action={"type": "warp_to", "target_id": 1001},
+            )
+        )
+        # Valid short absent bookmark & absent numeric local item still pass
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                {"service": "michelle", "method": "CmdWarpToStuff", "args": "('bookmark', 'My Safe', 0.0)", "error": "UserError('WarpDestinationGone', {})"},
+                "",
+                ui_state=warp_absent_ui,
+            )
+        )
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                {"service": "michelle", "method": "CmdWarpToStuff", "args": "('item', 44001, 0.0)", "error": "UserError('WarpDestinationGone', {})"},
+                "",
+                ui_state=warp_absent_ui,
+            )
+        )
+        # Hook emits full >48-char station name and >64-char bookmark memo (up to 128 chars)
+        hook = _load_py2_harness_module("evomu_playtester_hook.py", stub_helpers=True)
+        ship_id = 1001
+        sess_sp = types.SimpleNamespace(userid=1, charid=42, corpid=1000125, shipid=ship_id, stationid=None, structureid=None, solarsystemid=30000142, mutating=False)
+        ego_ball = types.SimpleNamespace(x=0.0, y=0.0, z=0.0, vx=0.0, vy=0.0, vz=0.0, mode=0)
+        st_ball = types.SimpleNamespace(x=500000.0, y=0.0, z=0.0, vx=0.0, vy=0.0, vz=0.0, mode=0, radius=1000.0)
+        st_slim = types.SimpleNamespace(itemID=60003760, typeID=1531, groupID=15, categoryID=3, name=long_station_name)
+        fake_bp = types.SimpleNamespace(
+            balls={ship_id: ego_ball, 60003760: st_ball},
+            slimItems={ship_id: types.SimpleNamespace(itemID=ship_id, typeID=588, groupID=25, categoryID=6, name="MyShip"), 60003760: st_slim},
+            GetBall=lambda bid: fake_bp.balls.get(bid),
+            GetInvItem=lambda bid: fake_bp.slimItems.get(bid),
+        )
+        fake_michelle = types.SimpleNamespace(GetBallpark=lambda: fake_bp)
+        fake_bm = types.SimpleNamespace(bookmarkMap={77702: types.SimpleNamespace(memo=long_bookmark_name)})
+        fake_sm_sp = types.SimpleNamespace(
+            services={"michelle": fake_michelle, "bookmarkSvc": fake_bm},
+            GetService=lambda n: fake_sm_sp.services.get(n),
+        )
+        with mock.patch.dict(builtins.__dict__, {"session": sess_sp, "sm": fake_sm_sp, "cfg": types.SimpleNamespace()}, clear=False), \
+             mock.patch.dict(sys.modules, {"blue": None, "uthread": None}, clear=False), \
+             mock.patch.object(hook, "__builtin__", types.SimpleNamespace(session=sess_sp, sm=fake_sm_sp, cfg=types.SimpleNamespace())), \
+             mock.patch.object(hook, "_get_uicore", return_value=None):
+            snap_sp = hook._get_state_snapshot(fake_sm_sp)
+        nb_names = [b["name"] for b in snap_sp["space"]["nearby_balls"]]
+        self.assertIn(long_station_name, nb_names)
+        self.assertIn(long_bookmark_name, snap_sp["bookmarks_state"]["names"])
+
+    def test_track3c_r7_review_regressions_bf_t3c_r7_01_and_02(self):
+        # BF-T3C-R7-01: WarpToObject/blank/non-local CmdWarpToStuff must never be overwritten by fallback warp_target_id or action.target_id
+        warp_grid_with_ball = {
+            "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+            "space": {
+                "in_space": True,
+                "ballpark_ready": True,
+                "nearby_balls": [{"item_id": 60003760, "name": "Jita 4-4", "distance_m": 10000.0}],
+            },
+            "bookmarks_state": {"count": 0, "names": [], "items": [], "truncated": False},
+        }
+        stale_warp_act = {"type": "warp_to", "target_id": 60003760}
+        stale_warp_fr = {"warp_target_id": 60003760}
+        for bad_rpc in (
+            {"service": "michelle", "method": "WarpToObject", "args": "('XYZ-999', 0.0)", "error": "UserError('WarpDestinationGone', {})"},
+            {"service": "michelle", "method": "CmdWarpToStuff", "args": "('item', '   ', 0.0)", "error": "UserError('WarpDestinationGone', {})"},
+            {"service": "michelle", "method": "CmdWarpToStuff", "args": "('anomaly', 'ABC-123', 0.0)", "error": "UserError('WarpDestinationGone', {})"},
+            {"service": "michelle", "method": "CmdWarpToStuff", "args": "('anomaly', 'ABC-123', 0.0)", "error": "UserError('WarpTooShort', {})"},
+            {"service": "michelle", "method": "WarpToObject", "args": "('XYZ-999', 0.0)", "error": "UserError('WarpTooShort', {})"},
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    bad_rpc,
+                    "",
+                    ui_state=warp_grid_with_ball,
+                    action=stale_warp_act,
+                    flight_recorder=stale_warp_fr,
+                ),
+                bad_rpc,
+            )
+
+        # BF-T3C-R7-02: has_slot_cue must require 'slot'/'slots', rejecting bare 'no free' / 'no available' non-slot errors
+        full_all_ship = {
+            "ship_state": {
+                "hi_slots": 2,
+                "med_slots": 1,
+                "low_slots": 1,
+                "rig_slots": 1,
+                "modules": [
+                    {"item_id": 11, "flag_id": 27},
+                    {"item_id": 12, "flag_id": 28},
+                    {"item_id": 13, "flag_id": 19},
+                    {"item_id": 14, "flag_id": 11},
+                    {"item_id": 15, "flag_id": 92},
+                ],
+            },
+            "inventory_state": {
+                "item_metadata_by_id": {
+                    "701": {"type_id": 519, "group_id": 53, "slot_rack": "hi"},
+                }
+            },
+        }
+        for non_slot_reason in (
+            "No available fitting service in space",
+            "No free drone bandwidth",
+            "No available bay",
+        ):
+            for rpc in (
+                {"service": "invbroker", "method": "Add", "args": "(701, 1001, 27)", "error": f"UserError('CustomInfo', {{'info': 'FittingValidationFailed: {non_slot_reason}'}})"},
+                {"service": "dogmaIM", "method": "TryFit", "args": "([701],)", "error": f"UserError('CustomInfo', {{'info': 'FittingValidationFailed: {non_slot_reason}'}})"},
+                f"UserError('CustomInfo', {{'info': 'FittingValidationFailed: {non_slot_reason}'}})",
+            ):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(rpc, "", ui_state=full_all_ship),
+                    (non_slot_reason, rpc),
+                )
+        for real_slot_reason in ("No free fitting slot", "No available high slots"):
+            self.assertTrue(
+                self.oracle.is_expected_user_error(
+                    {"service": "dogmaIM", "method": "TryFit", "args": "([701],)", "error": f"UserError('CustomInfo', {{'info': 'FittingValidationFailed: {real_slot_reason}'}})"},
+                    "",
+                    ui_state=full_all_ship,
+                ),
+                real_slot_reason,
+            )
+
+        # P2 checks: sticky skills & omitted/empty primary skills_state drop queue fields; zero src_qty fails closed; malformed queue_items fail closed
+        full_with_q = {
+            "session": {"charid": 42, "shipid": 1001, "stationid": 60003760},
+            "skills_state": {
+                "trained_skill_levels": {"3300": 2},
+                "injected_skill_types": [3300],
+                "skill_required_skills": {"3301": {"3300": 3}},
+                "queue_loaded": True,
+                "queue_len": 1,
+                "queue_items": [{"type_id": 3400, "level": 1}],
+            },
+        }
+        sticky = playtester._extract_sticky_skills_snapshot(full_with_q)
+        self.assertEqual(sticky["skills_state"].get("trained_skill_levels"), {"3300": 2})
+        self.assertNotIn("queue_loaded", sticky["skills_state"])
+        self.assertNotIn("queue_items", sticky["skills_state"])
+        for empty_primary in (
+            {"session": {"charid": 42, "shipid": 1001, "stationid": 60003760}},
+            {"session": {"charid": 42, "shipid": 1001, "stationid": 60003760}, "skills_state": {}},
+        ):
+            m_no_q = playtester._merge_ui_state_snapshots(empty_primary, full_with_q)
+            self.assertEqual(m_no_q["skills_state"].get("trained_skill_levels"), {"3300": 2})
+            self.assertNotIn("queue_loaded", m_no_q["skills_state"])
+            self.assertNotIn("queue_items", m_no_q["skills_state"])
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "skillqueue", "method": "AddToEndOfSkillQueue", "args": "(3301, 1)", "error": "UserError('QueueCannotPlaceSkillBeforeRequirements', {})"},
+                    "",
+                    ui_state=m_no_q,
+                )
+            )
+        # P2 zero source quantity & malformed queue_items fail closed
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "Add", "args": "(701, 1001, 5, 1)", "error": "UserError('NotEnoughCargoSpace', {})"},
+                "",
+                ui_state={
+                    "inventory_state": {
+                        "cargo_free_m3": 1.0,
+                        "item_metadata_by_id": {"701": {"type_id": 34, "unit_volume_m3": 5.0, "quantity": 0}},
+                    }
+                },
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "skillqueue", "method": "AddToEndOfSkillQueue", "args": "(3301, 1)", "error": "UserError('QueueCannotPlaceSkillBeforeRequirements', {})"},
+                "",
+                ui_state={
+                    "skills_state": {
+                        "trained_skill_levels": {"3300": 2},
+                        "skill_required_skills": {"3301": {"3300": 3}},
+                        "queue_loaded": True,
+                        "queue_len": 1,
+                        "queue_items": ["malformed"],
+                    }
+                },
+            )
+        )
+
+    def test_track3c_r8_review_regressions_bf_t3c_r8_01_and_02(self):
+        # BF-T3C-R8-01: explicit warp RPC destination arg blocks action.target target_name backfill too
+        warp_grid_with_ball = {
+            "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+            "space": {
+                "in_space": True,
+                "ballpark_ready": True,
+                "nearby_balls": [{"item_id": 60003760, "name": "Jita 4-4", "distance_m": 10000.0}],
+            },
+            "bookmarks_state": {"count": 0, "names": [], "items": [], "truncated": False},
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "michelle", "method": "CmdWarpToStuff", "args": "('bookmark', '   ', 0.0)", "error": "UserError('WarpDestinationGone', {})"},
+                "",
+                ui_state=warp_grid_with_ball,
+                action={"type": "warp_to_bookmark", "target": "GoneSafe"},
+            )
+        )
+        for bad_short_rpc in (
+            {"service": "michelle", "method": "CmdWarpToStuff", "args": "('anomaly', 'ABC-123', 0.0)", "error": "UserError('WarpTooShort', {})"},
+            {"service": "michelle", "method": "WarpToObject", "args": "('   ', 0.0)", "error": "UserError('WarpTooShort', {})"},
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    bad_short_rpc,
+                    "",
+                    ui_state=warp_grid_with_ball,
+                    action={"type": "warp_to", "target": "Jita 4-4"},
+                ),
+                bad_short_rpc,
+            )
+        # Action-only bookmark warp without warp RPC still resolves action.target when bookmark absent
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                "UserError('WarpDestinationGone', {})",
+                "",
+                ui_state=warp_grid_with_ball,
+                action={"type": "warp_to_bookmark", "target": "GoneSafe"},
+            )
+        )
+
+        # BF-T3C-R8-02: CustomInfo:AccessDenied obeys non-inventory RPC & docked fail-closed guards
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "walletMgr", "method": "GiveCash", "args": "()", "error": "UserError('CustomInfo', {'info': 'AccessDenied: forbidden'})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {"in_space": True, "ballpark_ready": True, "nearby_balls": []},
+                    "inventory_state": {"active_ship_inventory_complete": True, "item_metadata_truncated": False, "item_metadata_by_id": {}},
+                },
+                action={"type": "give_cash", "target_id": 88002},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "GetInventoryFromId", "args": "(88002,)", "error": "UserError('CustomInfo', {'info': 'AccessDenied: forbidden'})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "stationid": 60003760},
+                    "inventory_state": {
+                        "hangar_containers_seen": ["StationHangar"],
+                        "station_inventory_complete": True,
+                        "item_metadata_truncated": False,
+                        "item_metadata_by_id": {},
+                    },
+                },
+            )
+        )
+        # Legitimate space invbroker CustomInfo:AccessDenied on out-of-range container still exempts
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "GetInventoryFromId", "args": "(88002,)", "error": "UserError('CustomInfo', {'info': 'AccessDenied: out of reach'})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+                    "space": {
+                        "in_space": True,
+                        "ballpark_ready": True,
+                        "nearby_balls": [{"item_id": 88002, "category_id": 2, "group_id": 12, "distance_m": 3000.0}],
+                    },
+                    "inventory_state": {"active_ship_inventory_complete": True, "item_metadata_truncated": False, "item_metadata_by_id": {}},
+                },
+            )
+        )
+        # P2-2: Non-dict queue entry preceding queue_position fails closed rather than shifting indices
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "skillqueue", "method": "AddSkill", "args": "(3301, 1)", "error": "UserError('QueueCannotPlaceSkillBeforeRequirements', {})"},
+                "",
+                ui_state={
+                    "skills_state": {
+                        "trained_skill_levels": {"3300": 2},
+                        "skill_required_skills": {"3301": {"3300": 3}},
+                        "queue_loaded": True,
+                        "queue_len": 2,
+                        "queue_items": ["malformed", {"type_id": 3300, "level": 3}],
+                    }
+                },
+                action={"type": "queue_skill", "skill_type_id": 3301, "queue_position": 1},
             )
         )
 
