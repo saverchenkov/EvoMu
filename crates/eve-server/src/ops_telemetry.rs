@@ -199,13 +199,7 @@ pub fn compute_startup_presence_summary(
         (structures, anchors_beacons)
     });
 
-    let mut live_npc_ids: HashSet<i64> = {
-        let guard = ctx.npc_spawns.read().unwrap_or_else(|e| e.into_inner());
-        guard
-            .values()
-            .flat_map(|mgr| mgr.entities.keys().copied())
-            .collect()
-    };
+    let mut live_npc_ids: HashSet<i64> = ctx.systems.all_npc_spawn_entity_ids();
     live_npc_ids.extend(crate::services::combat_crimewatch::extended_npc_ball_ids(ctx));
     let npc_live = live_npc_ids.len();
     let (lw_live, lw_abstract) = ctx
@@ -437,7 +431,7 @@ mod tests {
 
     #[test]
     fn startup_presence_summary_includes_starbases_and_dedups_npc_entities() {
-        use crate::combat::npc_ai::{NpcAiState, NpcCombatEntity, NpcSpawnManager};
+        use crate::combat::npc_ai::{NpcAiState, NpcCombatEntity};
         use crate::services::combat_crimewatch::{insert_extended_npcs, ExtendedNpcEntity};
         use eve_destiny::DamageVector;
         use glam::DVec3;
@@ -504,14 +498,14 @@ mod tests {
             custom_cargo_loot: None,
         };
 
-        {
-            let mut spawns = ctx.npc_spawns.write().unwrap_or_else(|e| e.into_inner());
-            let mgr = spawns
-                .entry(sys_id)
-                .or_insert_with(NpcSpawnManager::default);
-            mgr.entities.insert(shared_id, mk_belt_npc(shared_id));
-            mgr.entities.insert(belt_only_id, mk_belt_npc(belt_only_id));
-        }
+        crate::combat::npc_ai::npc_test_helpers::with_or_insert_npc_spawn_manager(
+            &ctx,
+            sys_id,
+            |mgr| {
+                mgr.entities.insert(shared_id, mk_belt_npc(shared_id));
+                mgr.entities.insert(belt_only_id, mk_belt_npc(belt_only_id));
+            },
+        );
         insert_extended_npcs(
             &ctx,
             sys_id,

@@ -1695,13 +1695,7 @@ pub fn on_advance_secs_internal(
                 for (&sys_id, handle) in &active_systems {
                     let sync_start = std::time::Instant::now();
                     crate::services::combat_crimewatch::combat_npc_ai::step_extended_npc_ai_sync(ctx, sys_id);
-                    let has_spawns = {
-                        ctx.npc_spawns
-                            .read()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .get(&sys_id)
-                            .is_some_and(|mgr| !mgr.entities.is_empty())
-                    };
+                    let has_spawns = !handle.view().npc_spawn_entity_ids.is_empty();
                     if has_spawns {
                         let tick = handle.view().current_tick;
                         crate::combat::npc_ai::step_system_npc_spawns_ai_sync(ctx, sys_id, tick, 1.0);
@@ -2558,48 +2552,35 @@ async fn tick_background_cluster_with_step_inner(ctx: &ServerContext, explicit_s
                 navy_plans.push(plan);
             }
         }
-        // Plan belt rats in-place under `ctx.npc_spawns` without removing `NpcSpawnManager`
-        // across `.await` points (`#869`).
+        // Plan belt rats inside each live system actor without blocking or holding cross-system locks (`#869`, `#1541`).
         let mut belt_plans = Vec::new();
         let mut belt_id_total: i64 = 0;
-        {
-            let mut guard = ctx.npc_spawns.write().unwrap_or_else(|e| e.into_inner());
-            for &(sys_id, ref handle) in &active_handles {
-                let mgr = guard.entry(sys_id).or_default();
-                if handle.is_hibernated()
-                    && !chars_in_system.contains(&sys_id)
-                    && handle.idle_ticks() > 0
-                {
-                    let has_due_timer = mgr
-                        .clone_soldier_respawn_timers
-                        .get(&sys_id)
-                        .is_some_and(|&until| now_unix >= until)
-                        || mgr
-                            .respawn_timers
-                            .iter()
-                            .any(|(&(s, _), &until)| s == sys_id && now_unix >= until);
-                    if !has_due_timer {
-                        continue;
-                    }
-                }
-                let (planned_groups, special_specs) = mgr.plan_belt_rats_for_system(
-                    ctx,
-                    sys_id,
+        for &(sys_id, ref handle) in &active_handles {
+            let skip_if_hibernated_no_due_timer = handle.is_hibernated()
+                && !chars_in_system.contains(&sys_id)
+                && handle.idle_ticks() > 0;
+            let Some((planned_groups, special_specs)) = handle
+                .npc_spawns_plan_belt_rats(
+                    now_unix,
+                    skip_if_hibernated_no_due_timer,
                     drifter_present.contains(&sys_id),
                     cs_cooldowns.get(&sys_id).copied(),
                     cs_alive_set.contains(&sys_id),
                     mordu_alive_set.contains(&sys_id),
                     officer_alive_set.contains(&sys_id),
-                );
-                let group_npcs: i64 = planned_groups
-                    .iter()
-                    .map(|(_, sg, _)| sg.npc_type_ids.len() as i64)
-                    .sum();
-                let count = group_npcs + special_specs.len() as i64;
-                if count > 0 {
-                    belt_id_total += count;
-                    belt_plans.push((sys_id, planned_groups, special_specs, count));
-                }
+                )
+                .await
+            else {
+                continue;
+            };
+            let group_npcs: i64 = planned_groups
+                .iter()
+                .map(|(_, sg, _)| sg.npc_type_ids.len() as i64)
+                .sum();
+            let count = group_npcs + special_specs.len() as i64;
+            if count > 0 {
+                belt_id_total += count;
+                belt_plans.push((sys_id, planned_groups, special_specs, count));
             }
         }
         let navy_id_total: i64 = navy_plans.iter().map(|p| p.specs.len() as i64).sum();
@@ -2640,11 +2621,9 @@ async fn tick_background_cluster_with_step_inner(ctx: &ServerContext, explicit_s
                 next_start_id += count;
             }
             if !spawned_belt_entities_by_sys.is_empty() {
-                let mut guard = ctx.npc_spawns.write().unwrap_or_else(|e| e.into_inner());
                 for (sys_id, entities) in spawned_belt_entities_by_sys {
-                    let mgr = guard.entry(sys_id).or_default();
-                    for (ball_id, entity) in entities {
-                        mgr.entities.insert(ball_id, entity);
+                    if let Some(handle) = ctx.systems.get_handle(sys_id) {
+                        let _ = handle.npc_spawns_commit_entities(entities).await;
                     }
                 }
             }

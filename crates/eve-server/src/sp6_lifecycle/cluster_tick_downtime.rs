@@ -520,12 +520,7 @@ pub(super) async fn step_system_ai_and_combat_bounded(
             crate::services::combat_crimewatch::combat_npc_ai::step_extended_npc_ai_sync(
                 &ctx_ai, sys_id,
             );
-            let has_spawns = ctx_ai
-                .npc_spawns
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&sys_id)
-                .is_some_and(|mgr| !mgr.entities.is_empty());
+            let has_spawns = !handle_ai.view().npc_spawn_entity_ids.is_empty();
             if has_spawns {
                 let tick = handle_ai.view().current_tick;
                 let tidi =

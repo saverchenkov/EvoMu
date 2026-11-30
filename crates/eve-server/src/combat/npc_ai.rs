@@ -1658,7 +1658,7 @@ pub(crate) fn finalize_clone_soldier_cooldown_and_npc_death(
     finalize_destroyed_npc_side_effects(ctx, sys_id, entity, killer_char_id, now_unix, opts)
 }
 
-/// Steps the system's `ServerContext::npc_spawns` AI without holding `RANK_NPC_SPAWNS` across
+/// Steps the system's actor-owned `NpcSpawnManager` AI without blocking the actor loop across
 /// `ballpark`, `db`, `combat_ephemeral`, or `death_pipeline` (`cmd_sender` / `try_send_fit_projection`).
 pub(crate) fn step_system_npc_spawns_ai_sync(
     ctx: &ServerContext,
@@ -1666,33 +1666,26 @@ pub(crate) fn step_system_npc_spawns_ai_sync(
     current_tick: u64,
     dt: f64,
 ) {
-    let npc_ids: HashSet<i64> = {
-        let spawns = ctx.npc_spawns.read().unwrap_or_else(|e| e.into_inner());
-        let Some(mgr) = spawns.get(&sys_id) else {
-            return;
-        };
-        if mgr.entities.is_empty() {
-            return;
-        }
-        mgr.entities.keys().copied().collect()
+    let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+        return;
     };
+    let npc_ids_arc = sys_handle.view().npc_spawn_entity_ids;
+    if npc_ids_arc.is_empty() {
+        return;
+    }
+    let npc_ids: HashSet<i64> = (*npc_ids_arc).clone();
     let Some((ball_kinematics, player_targets)) = collect_ai_step_inputs(ctx, sys_id, &npc_ids)
     else {
         return;
     };
-    let plan = {
-        let mut spawns = ctx.npc_spawns.write().unwrap_or_else(|e| e.into_inner());
-        let Some(mgr) = spawns.get_mut(&sys_id) else {
-            return;
-        };
-        mgr.plan_ai_step_for_ids(
-            Some(&npc_ids),
-            &ctx.sde,
-            &ball_kinematics,
-            &player_targets,
-            current_tick,
-            dt,
-        )
+    let Some(plan) = sys_handle.npc_spawns_plan_ai_step_sync(
+        npc_ids,
+        ball_kinematics.clone(),
+        player_targets,
+        current_tick,
+        dt,
+    ) else {
+        return;
     };
     let destroyed_balls = apply_ai_step_world_effects(
         ctx,
@@ -1702,19 +1695,38 @@ pub(crate) fn step_system_npc_spawns_ai_sync(
         &ball_kinematics,
     );
     let now_unix = ctx.now_unix();
-    let actions = {
-        let mut spawns = ctx.npc_spawns.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(mgr) = spawns.get_mut(&sys_id) {
-            mgr.apply_ai_step_cleanup(ctx, sys_id, plan.to_remove, destroyed_balls, now_unix)
-        } else {
-            AiCleanupActions {
-                clone_soldier_cooldowns: Vec::new(),
-                destroyed_tracked_npcs: Vec::new(),
-                remaining_destructions: destroyed_balls,
-            }
-        }
+    let Some(actions) = sys_handle.npc_spawns_apply_ai_cleanup_sync(
+        plan.to_remove,
+        destroyed_balls,
+        now_unix,
+    ) else {
+        return;
     };
     finalize_ai_step_cleanup(ctx, sys_id, actions, now_unix);
+}
+
+/// Removes `npc_ball_id` from `sys_id`'s live actor-owned `NpcSpawnManager` (without waking Cold
+/// systems) and finalizes Clone Soldier DB cooldown, wreck, bounty, sec status, and killmail side
+/// effects (`R4`, `R6`, `#1541`).
+pub(crate) fn handle_tracked_npc_destroyed_sync(
+    ctx: &ServerContext,
+    sys_id: u32,
+    npc_ball_id: i64,
+    killer_char_id: i64,
+    now_unix: u64,
+    opts: NpcDestroyedOptions,
+) -> Option<Result<DestroyedNpcOutcome, String>> {
+    let handle = ctx.systems.get_handle(sys_id)?;
+    let (entity, cs_until) = handle.npc_spawns_remove_and_cooldown_sync(npc_ball_id, now_unix)?;
+    Some(finalize_clone_soldier_cooldown_and_npc_death(
+        ctx,
+        sys_id,
+        &entity,
+        cs_until,
+        killer_char_id,
+        now_unix,
+        opts,
+    ))
 }
 
 fn collect_ai_step_inputs(
@@ -1788,7 +1800,7 @@ fn collect_ai_step_inputs(
         cand_targets.retain(|(id, _, _, _, _, _)| !ext_npc_ids.contains(id));
     }
 
-    // Resolve effective target signature radius (with fit / MWD / TP bloom) outside ballpark & npc_spawns locks.
+    // Resolve effective target signature radius (with fit / MWD / TP bloom) outside ballpark & actor locks.
     let mut target_sigs: HashMap<i64, f64> = HashMap::with_capacity(cand_targets.len());
     for &(bid, type_id, pos, radius, cs_sig_opt, cs_base_sig_opt) in &cand_targets {
         let raw_sde_sig = ctx
@@ -2520,7 +2532,7 @@ pub mod npc_test_helpers {
     //!
     //! Compiled under `#[cfg(any(test, feature = "testkit"))]` so both unit tests (`--lib`) and
     //! integration tests (`--test it`) access NPC runtime state without reaching directly into
-    //! `ServerContext::npc_spawns` or `CombatRuntimeState`.
+    //! `SystemActorState::npc_spawns` (`SystemRegistry::parked_npc_spawns` when Cold) or `CombatRuntimeState`.
 
     use super::NpcSpawnManager;
     use crate::router::ServerContext;
@@ -2644,13 +2656,54 @@ pub mod npc_test_helpers {
             .any(|n| pred(&n))
     }
 
+    struct RestoreNpcSpawnManagerGuard<'a> {
+        ctx: &'a ServerContext,
+        solar_system_id: u32,
+        mgr: Option<NpcSpawnManager>,
+        keep_if_empty_on_cold: bool,
+    }
+
+    impl Drop for RestoreNpcSpawnManagerGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(mgr) = self.mgr.take() {
+                self.ctx.systems.test_restore_npc_spawn_manager(
+                    self.solar_system_id,
+                    mgr,
+                    self.keep_if_empty_on_cold,
+                );
+            }
+        }
+    }
+
+    fn with_mut_npc_spawn_manager_inner<R>(
+        ctx: &ServerContext,
+        solar_system_id: u32,
+        create_if_missing: bool,
+        f: impl FnOnce(&mut NpcSpawnManager) -> R,
+    ) -> Option<R> {
+        let mgr = ctx
+            .systems
+            .test_take_npc_spawn_manager(solar_system_id, create_if_missing)?;
+        let mut guard = RestoreNpcSpawnManagerGuard {
+            ctx,
+            solar_system_id,
+            mgr: Some(mgr),
+            keep_if_empty_on_cold: true,
+        };
+        let out = f(guard.mgr.as_mut().expect("taken NpcSpawnManager"));
+        let mgr = guard.mgr.take().expect("taken NpcSpawnManager");
+        ctx.systems
+            .test_restore_npc_spawn_manager(solar_system_id, mgr, true);
+        Some(out)
+    }
+
     /// Inserts or replaces the [`NpcSpawnManager`] for `solar_system_id`.
     pub fn insert_npc_spawn_manager(
         ctx: &ServerContext,
         solar_system_id: u32,
         mgr: NpcSpawnManager,
     ) {
-        ctx.npc_spawns.write().unwrap().insert(solar_system_id, mgr);
+        ctx.systems.test_insert_npc_spawn_manager(solar_system_id, mgr);
     }
 
     /// Runs `f` with a shared reference to `solar_system_id`'s [`NpcSpawnManager`], if present.
@@ -2659,8 +2712,8 @@ pub mod npc_test_helpers {
         solar_system_id: u32,
         f: impl FnOnce(&NpcSpawnManager) -> R,
     ) -> Option<R> {
-        let spawns = ctx.npc_spawns.read().unwrap();
-        spawns.get(&solar_system_id).map(f)
+        let mgr = ctx.systems.test_snapshot_npc_spawn_manager(solar_system_id)?;
+        Some(f(&mgr))
     }
 
     /// Runs `f` with a mutable reference to `solar_system_id`'s [`NpcSpawnManager`], if present.
@@ -2669,8 +2722,7 @@ pub mod npc_test_helpers {
         solar_system_id: u32,
         f: impl FnOnce(&mut NpcSpawnManager) -> R,
     ) -> Option<R> {
-        let mut spawns = ctx.npc_spawns.write().unwrap();
-        spawns.get_mut(&solar_system_id).map(f)
+        with_mut_npc_spawn_manager_inner(ctx, solar_system_id, false, f)
     }
 
     /// Runs `f` with a mutable reference to `solar_system_id`'s [`NpcSpawnManager`],
@@ -2680,11 +2732,8 @@ pub mod npc_test_helpers {
         solar_system_id: u32,
         f: impl FnOnce(&mut NpcSpawnManager) -> R,
     ) -> R {
-        let mut spawns = ctx.npc_spawns.write().unwrap();
-        let mgr = spawns
-            .entry(solar_system_id)
-            .or_insert_with(NpcSpawnManager::new);
-        f(mgr)
+        with_mut_npc_spawn_manager_inner(ctx, solar_system_id, true, f)
+            .expect("create_if_missing=true always yields NpcSpawnManager")
     }
 
     /// Marks `npc_ball_id` as active in runtime NPC behavior debugging.

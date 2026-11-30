@@ -379,6 +379,8 @@ async fn drops_convoys_spawn_groups_cycle_finalize_and_kill_progression_all_bran
     }
 
     // 1. NpcSpawnManager respawn timer: 2 entities in group 9 -> 1st kill keeps timer empty, 2nd kill sets +1200s!
+    // Production turret-kill tracking only mutates live systems without waking Cold actors (R4).
+    let _ = ctx.systems.get_or_spawn(sys_id);
     with_or_insert_npc_spawn_manager(&ctx, sys_id, |mgr| {
         for bid in [960_001_i64, 960_002] {
             mgr.entities.insert(

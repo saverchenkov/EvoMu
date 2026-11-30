@@ -4,7 +4,7 @@ use super::notify_registry::{OnMoonScanComplete, OnRemoveMoonProbe, OnScanNoMate
 use crate::living_world::LivingWorldDirector;
 use crate::system_actor::SystemRegistry;
 use crate::world_seeder;
-use eve_db::lock_rank::{AnyRwLock, RankedMutex, RankedRwLock, RANK_CLOCK, RANK_LEAF, RANK_NPC_SPAWNS};
+use eve_db::lock_rank::{AnyRwLock, RankedMutex, RankedRwLock, RANK_CLOCK, RANK_LEAF};
 use eve_db::WorldRepository;
 use eve_dogma::ShipFittingEngine;
 use eve_proto::BridgeRpcError;
@@ -102,7 +102,6 @@ pub struct ServerContext {
     pub alert_telemetry: Arc<RankedMutex<crate::services::client_login::AlertTelemetryState, RANK_LEAF>>,
     pub flight_recorder: Arc<crate::flight_recorder::FlightRecorder>,
     pub bug_reporting: Arc<crate::bug_reporting::BugReportingRuntime>,
-    pub npc_spawns: Arc<RankedRwLock<HashMap<u32, crate::combat::npc_ai::NpcSpawnManager>, RANK_NPC_SPAWNS>>,
     pub combat_rng_seq: Arc<AtomicU64>,
     pub cluster_tick_last_unix: Arc<AtomicU64>,
     pub cluster_tick_persisted_unix: Arc<AtomicU64>,
@@ -190,7 +189,6 @@ pub(crate) struct ServerContextWeak {
     alert_telemetry: std::sync::Weak<RankedMutex<crate::services::client_login::AlertTelemetryState, RANK_LEAF>>,
     flight_recorder: std::sync::Weak<crate::flight_recorder::FlightRecorder>,
     bug_reporting: std::sync::Weak<crate::bug_reporting::BugReportingRuntime>,
-    npc_spawns: std::sync::Weak<RankedRwLock<HashMap<u32, crate::combat::npc_ai::NpcSpawnManager>, RANK_NPC_SPAWNS>>,
     combat_rng_seq: std::sync::Weak<AtomicU64>,
     cluster_tick_last_unix: std::sync::Weak<AtomicU64>,
     cluster_tick_persisted_unix: std::sync::Weak<AtomicU64>,
@@ -263,7 +261,6 @@ impl ServerContextWeak {
             alert_telemetry: self.alert_telemetry.upgrade()?,
             flight_recorder: self.flight_recorder.upgrade()?,
             bug_reporting: self.bug_reporting.upgrade()?,
-            npc_spawns: self.npc_spawns.upgrade()?,
             combat_rng_seq: self.combat_rng_seq.upgrade()?,
             cluster_tick_last_unix: self.cluster_tick_last_unix.upgrade()?,
             cluster_tick_persisted_unix: self.cluster_tick_persisted_unix.upgrade()?,
@@ -513,7 +510,6 @@ impl ServerContext {
             alert_telemetry: Arc::downgrade(&self.alert_telemetry),
             flight_recorder: Arc::downgrade(&self.flight_recorder),
             bug_reporting: Arc::downgrade(&self.bug_reporting),
-            npc_spawns: Arc::downgrade(&self.npc_spawns),
             combat_rng_seq: Arc::downgrade(&self.combat_rng_seq),
             cluster_tick_last_unix: Arc::downgrade(&self.cluster_tick_last_unix),
             cluster_tick_persisted_unix: Arc::downgrade(&self.cluster_tick_persisted_unix),
@@ -691,7 +687,6 @@ impl ServerContext {
             alert_telemetry: Arc::new(RankedMutex::new(crate::services::client_login::AlertTelemetryState::default())),
             flight_recorder: Arc::new(crate::flight_recorder::FlightRecorder::new()),
             bug_reporting: Arc::new(crate::bug_reporting::BugReportingRuntime::new()),
-            npc_spawns: Arc::new(RankedRwLock::new(HashMap::new())),
             combat_rng_seq: Arc::new(AtomicU64::new(1)),
             cluster_tick_last_unix: Arc::new(AtomicU64::new(0)),
             cluster_tick_persisted_unix: Arc::new(AtomicU64::new(0)),
@@ -854,11 +849,12 @@ impl ServerContext {
                 crate::services::combat_crimewatch::step_system_weapon_effects_from_actor(&ctx, sys_id, dt).await;
                 crate::services::inventory_fitting::execute_pending_cycle_actions(&ctx, sys_id).await;
                 if !destroyed_balls.is_empty() {
-                    let now_unix = ctx.now_unix();
-                    if let Ok(mut spawns) = ctx.npc_spawns.write() {
-                        if let Some(mgr) = spawns.get_mut(&sys_id) {
+                    if let Some(handle) = ctx.systems.get_handle(sys_id) {
+                        let tracked_ids = handle.view().npc_spawn_entity_ids;
+                        if !tracked_ids.is_empty() {
+                            let now_unix = ctx.now_unix();
                             for (tid, killer_opt) in destroyed_balls {
-                                if mgr.entities.contains_key(&tid) {
+                                if tracked_ids.contains(&tid) {
                                     let killer_char_id = killer_opt
                                         .and_then(|kid| {
                                             ctx.db.with_snapshot(|s| {
@@ -873,7 +869,14 @@ impl ServerContext {
                                             })
                                         })
                                         .unwrap_or(0);
-                                    let _ = mgr.handle_npc_destroyed(&ctx, sys_id, tid, killer_char_id, now_unix);
+                                    let _ = crate::combat::npc_ai::handle_tracked_npc_destroyed_sync(
+                                        &ctx,
+                                        sys_id,
+                                        tid,
+                                        killer_char_id,
+                                        now_unix,
+                                        crate::combat::npc_ai::NpcDestroyedOptions::default(),
+                                    );
                                 }
                             }
                         }

@@ -1183,20 +1183,18 @@ fn cold_system_npc_ai_step_preserves_tracked_npcs_and_records_no_cooldowns() {
     assert_eq!(ctx.systems.system_lifecycle_state(cold_sys), SystemLifecycleState::Cold);
     assert!(!ctx.systems.is_system_loaded(cold_sys));
 
-    ctx.npc_spawns
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(cold_sys, mgr);
+    super::npc_test_helpers::insert_npc_spawn_manager(&ctx, cold_sys, mgr);
     step_system_npc_spawns_ai_sync(&ctx, cold_sys, 20, 1.0);
 
-    let spawns = ctx.npc_spawns.read().unwrap_or_else(|e| e.into_inner());
-    let stored = spawns.get(&cold_sys).expect("cold system spawn manager preserved");
-    assert_eq!(stored.entities.len(), 2);
-    assert!(stored.entities.contains_key(&belt_npc_id));
-    assert!(stored.entities.contains_key(&clone_npc_id));
-    assert!(stored.belt_slot_respawn_timers.is_empty());
-    assert!(stored.respawn_timers.is_empty());
-    assert!(stored.clone_soldier_respawn_timers.is_empty());
+    super::npc_test_helpers::with_npc_spawn_manager(&ctx, cold_sys, |stored| {
+        assert_eq!(stored.entities.len(), 2);
+        assert!(stored.entities.contains_key(&belt_npc_id));
+        assert!(stored.entities.contains_key(&clone_npc_id));
+        assert!(stored.belt_slot_respawn_timers.is_empty());
+        assert!(stored.respawn_timers.is_empty());
+        assert!(stored.clone_soldier_respawn_timers.is_empty());
+    })
+    .expect("cold system spawn manager preserved");
     assert!(ctx.db.with_snapshot(|s| {
         s.combat_crimewatch_state
             .clone_soldier_cooldown_until

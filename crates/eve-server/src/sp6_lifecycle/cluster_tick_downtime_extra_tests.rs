@@ -883,16 +883,44 @@ async fn step_system_ai_and_combat_bounded_enforces_deadline_when_sync_npc_ai_st
     let sys_id = 30_000_142_u32;
     let handle = ctx.systems.get_or_spawn(sys_id);
 
-    // Hold `npc_spawns` write lock on a background thread so `step_system_ai_and_combat_bounded`'s
-    // synchronous `spawn_blocking` AI/spawns check stalls until released (`step_combat_system`
-    // does not touch `npc_spawns`), verifying the bounded timeout returns promptly at `deadline`.
+    // Seed a tracked NPC on the live actor and block its actor mailbox behind `TestAccess` on a
+    // background thread so `step_system_ai_and_combat_bounded`'s synchronous `spawn_blocking` AI
+    // step stalls until released, verifying the bounded timeout returns promptly at `deadline`.
+    crate::combat::npc_ai::npc_test_helpers::with_or_insert_npc_spawn_manager(
+        &ctx,
+        sys_id,
+        |mgr| {
+            mgr.entities.insert(
+                880_901,
+                crate::combat::npc_ai::NpcCombatEntity {
+                    ball_id: 880_901,
+                    type_id: 597,
+                    faction_id: 500_010,
+                    state: crate::combat::npc_ai::NpcAiState::Idle,
+                    spawn_group_id: 1,
+                    spawn_pos: glam::DVec3::ZERO,
+                    target_id: None,
+                    bounty_isk: 1_000.0,
+                    optimal_range: 5_000.0,
+                    orbit_range: 2_500.0,
+                    base_dps: 10.0,
+                    damage_vector: eve_destiny::DamageVector::default(),
+                    last_attack_tick: 0,
+                    has_shield_rep: false,
+                    has_armor_rep: false,
+                },
+            );
+        },
+    );
+    assert!(handle.view().npc_spawn_entity_ids.contains(&880_901));
     let (held_tx, held_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
-    let npc_spawns = Arc::clone(&ctx.npc_spawns);
+    let handle_bg = handle.clone();
     let lock_thread = std::thread::spawn(move || {
-        let _guard = npc_spawns.write().unwrap();
-        held_tx.send(()).unwrap();
-        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        handle_bg.test_with_actor_state(move |_st| {
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
     });
     held_rx.recv().unwrap();
 
