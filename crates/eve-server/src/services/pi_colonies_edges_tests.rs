@@ -597,7 +597,7 @@ fn user_update_network_validation_commands_and_atomic_rollback() {
         .unwrap()
         .unwrap_err()
         .code,
-        "NotSupported"
+        "CannotPlaceHeadLimitReached"
     );
     ctx.db.with_snapshot(|s| {
         assert_eq!(s.items.get(&850_001).unwrap().quantity, 2);
@@ -795,7 +795,7 @@ fn user_update_network_validation_commands_and_atomic_rollback() {
         "NotFound"
     );
 
-    // Command 14/15: out-of-range head, update existing head 0, add heads 1..=9, 10th new (cmd 15) -> NotSupported
+    // Command 14/15: out-of-range head, update existing head 0, add heads 1..=9, 10th new (cmd 15) -> CannotPlaceHeadLimitReached
     assert_eq!(
         handle_pi_colonies(
             &ctx,
@@ -853,7 +853,7 @@ fn user_update_network_validation_commands_and_atomic_rollback() {
         .unwrap()
         .unwrap_err()
         .code,
-        "NotSupported"
+        "CannotPlaceHeadLimitReached"
     );
 
     // Command 4 deletes link ecu->fac and prunes route 500; Command 2 deletes storage pin & its remaining link

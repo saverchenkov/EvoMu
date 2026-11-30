@@ -143,7 +143,7 @@ fn decryptor_overlap_schematics_restore_flag_and_finalize_job_branches() {
     }
     ctx.sde = Arc::new(sde);
 
-    assert_eq!(resolve_decryptor_modifiers(&ctx, 950_001).unwrap_err().code, "InvalidArgument");
+    assert_eq!(resolve_decryptor_modifiers(&ctx, 950_001).unwrap_err().code, "RamInventionWrongDecryptor");
     assert_eq!(resolve_decryptor_modifiers(&ctx, 950_002).unwrap(), (1.0, 0.0, 0.0, 3));
 
     assert_eq!(pi_schematic_recipe(&ctx.sde, 901), None);
