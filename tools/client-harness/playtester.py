@@ -308,11 +308,121 @@ class _SimTimeTracker:
         }
 
 
+def _extract_snapshot_session_ids(snap: Any) -> Dict[str, Optional[int]]:
+    """Extract comparable session, ship, and location identifiers from a UI snapshot."""
+    ids: Dict[str, Optional[int]] = {}
+    if not isinstance(snap, dict):
+        return ids
+    sess = snap.get("session") if isinstance(snap.get("session"), dict) else {}
+    ship = snap.get("ship_state") if isinstance(snap.get("ship_state"), dict) else {}
+    space = snap.get("space") if isinstance(snap.get("space"), dict) else {}
+    sess_populated = any(val is not None for val in sess.values())
+
+    def _pick_int(*vals: Any) -> Optional[int]:
+        for val in vals:
+            if val is None or isinstance(val, bool):
+                continue
+            try:
+                return int(val)
+            except (TypeError, ValueError):
+                continue
+        return None
+
+    def _record(key: str, val: Optional[int], present_in_sess: bool) -> None:
+        if (sess_populated and present_in_sess) or val is not None:
+            ids[key] = val
+
+    _record(
+        "charid",
+        _pick_int(sess.get("charid"), sess.get("char_id"), snap.get("charid"), snap.get("char_id")),
+        "charid" in sess or "char_id" in sess,
+    )
+    _record(
+        "shipid",
+        _pick_int(
+            sess.get("shipid"),
+            sess.get("ship_id"),
+            ship.get("ship_id"),
+            ship.get("shipid"),
+            snap.get("ship_id"),
+            snap.get("shipid"),
+        ),
+        "shipid" in sess or "ship_id" in sess,
+    )
+    ship_type_val = _pick_int(ship.get("ship_type_id"), snap.get("ship_type_id"))
+    if ship_type_val is not None:
+        ids["ship_type_id"] = ship_type_val
+    _record(
+        "stationid",
+        _pick_int(sess.get("stationid"), sess.get("station_id"), snap.get("stationid"), snap.get("station_id")),
+        "stationid" in sess or "station_id" in sess,
+    )
+    _record(
+        "structureid",
+        _pick_int(sess.get("structureid"), sess.get("structure_id"), snap.get("structureid"), snap.get("structure_id")),
+        "structureid" in sess or "structure_id" in sess,
+    )
+    _record(
+        "solarsystemid",
+        _pick_int(
+            sess.get("solarsystemid"),
+            sess.get("solar_system_id"),
+            sess.get("solarsystemid2"),
+            space.get("solarsystemid"),
+            space.get("solar_system_id"),
+            snap.get("solarsystemid"),
+            snap.get("solar_system_id"),
+        ),
+        "solarsystemid" in sess or "solar_system_id" in sess or "solarsystemid2" in sess,
+    )
+    return ids
+
+
+def _sessions_compatible_for_telemetry(primary: Any, fallback: Any) -> bool:
+    """Return True if fallback telemetry matches primary's character, ship, and location."""
+    if not isinstance(primary, dict) or not isinstance(fallback, dict):
+        return False
+    p_ids = _extract_snapshot_session_ids(primary)
+    f_ids = _extract_snapshot_session_ids(fallback)
+    for key in ("charid", "shipid", "ship_type_id", "stationid", "structureid", "solarsystemid"):
+        if key in p_ids and key in f_ids and p_ids[key] != f_ids[key]:
+            return False
+    return True
+
+
+def _extract_sticky_skills_snapshot(snapshot: Any) -> Dict[str, Any]:
+    """Return a minimal snapshot carrying only skills_state (never transient ship/cargo/space state)."""
+    if not isinstance(snapshot, dict):
+        return {}
+    skills_state = snapshot.get("skills_state")
+    if not isinstance(skills_state, dict):
+        return {}
+    levels = skills_state.get("trained_skill_levels")
+    if not isinstance(levels, dict) or not levels:
+        return {}
+    return {
+        "skills_state": {
+            **skills_state,
+            "trained_skill_levels": dict(levels),
+        }
+    }
+
+
 def _is_unpopulated_telemetry_subdict(key: str, primary_sub: Dict[str, Any], fallback_sub: Any) -> bool:
     """Return True if an initialized placeholder subdict lacks telemetry that fallback already has."""
     if not isinstance(primary_sub, dict) or not isinstance(fallback_sub, dict):
         return False
     if key == "inventory_state":
+        p_cargo = any(
+            primary_sub.get(ck) is not None
+            for ck in ("cargo_capacity_m3", "cargo_used_m3", "cargo_free_m3", "cargo_item_count")
+        )
+        f_cargo = any(
+            fallback_sub.get(ck) is not None
+            for ck in ("cargo_capacity_m3", "cargo_used_m3", "cargo_free_m3", "cargo_item_count")
+        )
+        if (not p_cargo) and f_cargo:
+            return True
         p_populated = any(val is not None and val != [] and val != {} for val in primary_sub.values())
         f_populated = any(val is not None and val != [] and val != {} for val in fallback_sub.values())
         return (not p_populated) and f_populated
@@ -348,9 +458,24 @@ def _merge_ui_state_snapshots(
         return dict(primary)
     if not p_ok:
         return dict(fallback)
+    if not _sessions_compatible_for_telemetry(primary, fallback):
+        merged_compat: Dict[str, Any] = dict(primary)
+        p_skills = merged_compat.get("skills_state") if isinstance(merged_compat.get("skills_state"), dict) else {}
+        f_skills = fallback.get("skills_state") if isinstance(fallback.get("skills_state"), dict) else {}
+        p_levels = p_skills.get("trained_skill_levels")
+        f_levels = f_skills.get("trained_skill_levels")
+        if (not isinstance(p_levels, dict) or not p_levels) and isinstance(f_levels, dict) and f_levels:
+            p_cid = _extract_snapshot_session_ids(primary).get("charid")
+            f_cid = _extract_snapshot_session_ids(fallback).get("charid")
+            if p_cid is None or f_cid is None or p_cid == f_cid:
+                merged_compat["skills_state"] = dict(f_skills)
+        return merged_compat
 
     merged: Dict[str, Any] = dict(fallback)
     for k, v in primary.items():
+        if k == "active_target_id":
+            merged[k] = v
+            continue
         if v is None or v == {}:
             continue
         if isinstance(v, dict) and _is_unpopulated_telemetry_subdict(k, v, fallback.get(k)):
@@ -7063,7 +7188,10 @@ class PlaytesterBugOracle:
         )
 
         # Recover RPC call details from step flight_recorder when evaluating a traceback or action_error string.
-        if (not service or not method or raw_args is None) and isinstance(flight_recorder, dict):
+        picked_raw_err = ""
+        need_rpc_meta = (not service or not method or raw_args is None)
+        has_dict_vals = bool(cls._extract_user_error_dict(raw_err))
+        if (need_rpc_meta or not has_dict_vals) and isinstance(flight_recorder, dict):
             candidates: List[Dict[str, Any]] = []
             for seq_list in (
                 flight_recorder.get("macho_exceptions") or (),
@@ -7080,12 +7208,17 @@ class PlaytesterBugOracle:
                     e_canon = cls._resolve_state_checked_canonical_key(e_key, str(entry.get("error") or ""))
                     if e_canon == canonical_key:
                         candidates.append(entry)
-            populated_cands = [c for c in candidates if c.get("service") or c.get("method")]
+            populated_cands = [
+                c
+                for c in candidates
+                if (c.get("service") or c.get("method") or (not has_dict_vals and cls._extract_user_error_dict(str(c.get("error") or ""))))
+            ]
             uniq_sigs = {
                 (
                     str(c.get("service") or "").strip(),
                     str(c.get("method") or "").strip(),
                     str(c.get("args") if c.get("args") is not None else (c.get("args_summary") or "")),
+                    str(c.get("error") or ""),
                 )
                 for c in populated_cands
             }
@@ -7097,6 +7230,7 @@ class PlaytesterBugOracle:
                     method = str(pick.get("method") or "").strip()
                 if raw_args is None:
                     raw_args = pick.get("args") if pick.get("args") is not None else pick.get("args_summary")
+                picked_raw_err = str(pick.get("error") or "")
 
         args_tuple = cls._parse_rpc_args_tuple(raw_args)
         svc_low = service.lower()
@@ -7108,14 +7242,19 @@ class PlaytesterBugOracle:
             (overload_svc_ok and meth_low in ("overload", "stopoverload", "overloadrack", "stopoverloadrack"))
             or (
                 bool(stripped_trace_low)
-                and bool(re.search(r"\bin\s+(?:overload|stopoverload|overloadrack|stopoverloadrack)\b", stripped_trace_low))
-                and not re.search(r"\bin\s+activate(?:effect)?\b", stripped_trace_low)
+                and bool(re.search(r"(?:\bin\s+|\(\d+\)\s+)(?:overload|stopoverload|overloadrack|stopoverloadrack)\b", stripped_trace_low))
+                and not re.search(r"(?:\bin\s+|\(\d+\)\s+)activate(?:effect)?\b", stripped_trace_low)
             )
         )
 
         module_id: Optional[int] = cls._coerce_positive_int(ctx_err.get("module_id") if ctx_err else None)
         target_id: Optional[int] = cls._coerce_positive_int(
-            (ctx_err.get("warp_target_id") or ctx_err.get("target_id")) if ctx_err else None
+            (
+                (ctx_err.get("warp_target_id") if canonical_key == "WarpTooShort" else None)
+                or ctx_err.get("target_id")
+            )
+            if ctx_err
+            else None
         )
         warp_min_range_m = 0.0
         target_name = ""
@@ -7148,13 +7287,25 @@ class PlaytesterBugOracle:
                 target_id = target_id or cls._coerce_positive_int(args_tuple[0])
 
         act = action if isinstance(action, dict) else {}
-        if isinstance(flight_recorder, dict) and target_id is None:
+        act_type = str(act.get("type") or "").strip().lower() if act else ""
+        if canonical_key == "WarpTooShort" and isinstance(flight_recorder, dict) and target_id is None:
             target_id = cls._coerce_positive_int(flight_recorder.get("warp_target_id"))
         if act:
             if target_id is None:
-                target_id = cls._coerce_positive_int(act.get("warp_target_id") or act.get("item_id"))
+                if canonical_key == "WarpTooShort":
+                    target_id = cls._coerce_positive_int(act.get("warp_target_id") or act.get("item_id"))
+                elif act_type in (
+                    "warp_to",
+                    "space_command",
+                    "lock_target",
+                    "add_target",
+                    "align_to",
+                    "approach",
+                    "orbit",
+                    "keep_at_range",
+                ):
+                    target_id = cls._coerce_positive_int(act.get("item_id"))
             act_target = str(act.get("target") or "").strip()
-            act_type = str(act.get("type") or "").strip().lower()
             if canonical_key == "WarpTooShort" and act_type in ("warp_to", "space_command", "click_widget", ""):
                 act_dist = cls._coerce_finite_float(act.get("distance"))
                 if act_dist is not None and act_dist >= 0.0 and warp_min_range_m == 0.0:
@@ -7180,31 +7331,41 @@ class PlaytesterBugOracle:
                     target_name = act_space_name
 
         dict_vals = cls._extract_user_error_dict(raw_err)
+        if not dict_vals and picked_raw_err:
+            dict_vals = cls._extract_user_error_dict(picked_raw_err)
+        is_explicit_module_rpc = bool(
+            meth_low in ("activate", "activateeffect", "overload", "stopoverload", "overloadrack", "stopoverloadrack", "loadammo")
+        )
+        is_explicit_lock_rpc = bool(meth_low in ("addtarget", "locktarget"))
+        is_lock_call = bool(
+            is_explicit_lock_rpc
+            or (
+                (not is_explicit_module_rpc)
+                and bool(stripped_trace_low)
+                and bool(re.search(r"(?:\bin\s+|\(\d+\)\s+)(?:addtarget|locktarget)\b", stripped_trace_low))
+            )
+        )
         is_module_frame = bool(
             stripped_trace_low
             and (
                 any(tok in stripped_trace_low for tok in ("modulebutton", "activateeffect", "shipmodulebutton"))
-                or re.search(r"\bin\s+activate\b", stripped_trace_low)
+                or re.search(r"(?:\bin\s+|\(\d+\)\s+)activate\b", stripped_trace_low)
             )
         )
-        is_module_context = bool(
-            meth_low in ("activate", "activateeffect", "overload", "stopoverload", "overloadrack", "stopoverloadrack", "loadammo")
+        is_module_context = (not is_lock_call) and bool(
+            is_explicit_module_rpc
             or (module_id is not None)
             or bool(module_hint)
-            or ("module" in dict_vals)
             or ("launcher" in dict_vals)
             or is_module_frame
-            or str(act.get("type") or "").strip().lower() == "activate_module"
+            or act_type == "activate_module"
         )
-        is_lock_call = bool(
-            meth_low in ("addtarget", "locktarget")
-            or (
-                bool(stripped_trace_low)
-                and bool(re.search(r"\bin\s+(?:addtarget|locktarget)\b", stripped_trace_low))
-                and not is_module_context
-            )
-        )
-        raw_ue_key = str(cls.extract_user_error_key(err_obj) or cls.extract_user_error_key({"error": raw_err}) or "").strip().lower()
+        raw_ue_key = str(
+            cls.extract_user_error_key(err_obj)
+            or cls.extract_user_error_key({"error": raw_err})
+            or (cls.extract_user_error_key({"error": picked_raw_err}) if picked_raw_err else "")
+            or ""
+        ).strip().lower()
 
         return {
             "service": service,
@@ -7477,20 +7638,51 @@ class PlaytesterBugOracle:
             return False, None
 
         dvals = ctx["dict_vals"]
-        mod_from_err = None
+        ship_state = ui_state.get("ship_state") if isinstance(ui_state.get("ship_state"), dict) else ui_state
+        ship_type_id = cls._coerce_positive_int(ship_state.get("ship_type_id") or ui_state.get("ship_type_id"))
+        max_tgt_range = cls._coerce_finite_float(ship_state.get("max_target_range_m"))
+        is_lock_call = bool(ctx.get("is_lock_call"))
+
+        raw_mod_from_err = None
         mod_val = dvals.get("module")
         if isinstance(mod_val, (list, tuple)) and len(mod_val) >= 2:
-            mod_from_err = cls._coerce_positive_int(mod_val[1])
+            raw_mod_from_err = cls._coerce_positive_int(mod_val[1])
         else:
-            mod_from_err = cls._coerce_positive_int(mod_val)
+            raw_mod_from_err = cls._coerce_positive_int(mod_val)
+
+        mod_type_from_err: Optional[int] = None
+        mod_id_from_err: Optional[int] = None
+        if (not is_lock_call) and raw_mod_from_err is not None and raw_mod_from_err > 0:
+            if ship_type_id is None or raw_mod_from_err != ship_type_id:
+                ship_mods = ship_state.get("modules") if isinstance(ship_state.get("modules"), list) else []
+                for m in ship_mods:
+                    if not isinstance(m, dict):
+                        continue
+                    if cls._coerce_positive_int(m.get("item_id")) == raw_mod_from_err:
+                        mod_id_from_err = raw_mod_from_err
+                        break
+                    if cls._coerce_positive_int(m.get("type_id")) == raw_mod_from_err:
+                        mod_type_from_err = raw_mod_from_err
+                        break
+
+        mod_from_err = mod_id_from_err if mod_id_from_err is not None else mod_type_from_err
+        is_module_context = (not is_lock_call) and bool(ctx.get("is_module_context") or mod_from_err is not None)
 
         target_id = ctx["target_id"]
-        target_name = str(dvals.get("targetname") or ctx["target_name"] or "").strip()
+        err_target_name = str(dvals.get("targetname") or "").strip()
+        if err_target_name.lower() == "target":
+            err_target_name = ""
+        target_name = str(err_target_name or ctx["target_name"] or "").strip()
         if target_id is None and not target_name:
-            sel = space.get("selected_item") if isinstance(space.get("selected_item"), dict) else {}
-            target_id = cls._coerce_positive_int(sel.get("item_id"))
-            if target_id is None and isinstance(ui_state.get("locked_targets"), list) and len(ui_state["locked_targets"]) == 1:
-                target_id = cls._coerce_positive_int(ui_state["locked_targets"][0])
+            if is_module_context:
+                target_id = cls._coerce_positive_int(ui_state.get("active_target_id"))
+                if target_id is None:
+                    target_id = cls._coerce_positive_int(space.get("active_target_id"))
+                if target_id is None and isinstance(ui_state.get("locked_targets"), list) and len(ui_state["locked_targets"]) == 1:
+                    target_id = cls._coerce_positive_int(ui_state["locked_targets"][0])
+            elif is_lock_call:
+                sel = space.get("selected_item") if isinstance(space.get("selected_item"), dict) else {}
+                target_id = cls._coerce_positive_int(sel.get("item_id"))
 
         resolved_dist = cls._resolve_space_ball_distance_m(
             ui_state, target_id=target_id, target_name=target_name
@@ -7503,11 +7695,6 @@ class PlaytesterBugOracle:
                 return False, None
             resolved_tid, target_dist_m = target_id, explicit_dist
 
-        ship_state = ui_state.get("ship_state") if isinstance(ui_state.get("ship_state"), dict) else ui_state
-        max_tgt_range = cls._coerce_finite_float(ship_state.get("max_target_range_m"))
-        is_lock_call = bool(ctx.get("is_lock_call"))
-        is_module_context = bool(ctx.get("is_module_context") or mod_from_err is not None)
-
         allowed_range_m: Optional[float] = None
         range_source = ""
         if is_lock_call or not is_module_context:
@@ -7516,8 +7703,8 @@ class PlaytesterBugOracle:
         else:
             mods, is_specific = cls._find_matching_ship_modules(
                 ui_state,
-                module_id=ctx["module_id"],
-                type_id=mod_from_err,
+                module_id=(ctx["module_id"] or mod_id_from_err),
+                type_id=mod_type_from_err,
                 target_hint=ctx.get("module_hint") or "",
             )
             def _mod_range_m(m: Dict[str, Any]) -> Optional[float]:
@@ -7601,8 +7788,8 @@ class PlaytesterBugOracle:
         target_id = ctx["target_id"]
         if target_id is None:
             target_id = cls._coerce_positive_int(ui_state.get("active_target_id"))
-        if target_id is None and isinstance(space.get("selected_item"), dict):
-            target_id = cls._coerce_positive_int(space["selected_item"].get("item_id"))
+        if target_id is None:
+            target_id = cls._coerce_positive_int(space.get("active_target_id"))
 
         if target_id is not None:
             if target_id in locked_set:
@@ -7671,6 +7858,9 @@ class PlaytesterBugOracle:
                 return False, None
 
         mod_need: Optional[float] = None
+        mods: List[Dict[str, Any]] = []
+        is_specific = False
+        mod_needs_opt: List[Optional[float]] = []
         if not is_jump_cap:
             mods, is_specific = cls._find_matching_ship_modules(
                 ui_state,
@@ -7685,23 +7875,56 @@ class PlaytesterBugOracle:
                 if len({round(n, 3) for n in mod_needs_opt if n is not None}) == 1:
                     mod_need = mod_needs_opt[0]
 
-        if mod_need is not None and rep_need is not None:
-            if abs(mod_need - rep_need) > max(1.0, 0.25 * max(mod_need, rep_need)):
-                return False, None
+        if mod_need is not None and mod_need <= 0.0:
+            return False, None
 
-        required_gj = mod_need if mod_need is not None else rep_need
-        if required_gj is None:
+        if rep_need is None:
             m_gj = cls._RE_CAP_NEED_GJ.search(raw_err or "")
             if m_gj:
                 cand_re = cls._coerce_finite_float(m_gj.group(1))
                 if cand_re is not None and cand_re > 0.0:
-                    required_gj = cand_re
+                    rep_need = cand_re
 
+        if mod_need is not None and rep_need is not None:
+            if abs(mod_need - rep_need) > max(1.0, 0.25 * max(mod_need, rep_need)):
+                return False, None
+
+        if (not is_jump_cap) and (not is_specific) and mods and mod_need is None:
+            if not all(n is not None for n in mod_needs_opt):
+                known_pos = [n for n in mod_needs_opt if n is not None and n > 0.0]
+                if rep_need is None or rep_need <= 0.0 or not any(
+                    abs(n - rep_need) <= max(1.0, 0.25 * max(n, rep_need))
+                    for n in known_pos
+                ):
+                    return False, None
+                if cap_gj is None or cap_gj + 1e-6 >= rep_need:
+                    return False, None
+            else:
+                known_needs = [n for n in mod_needs_opt if n is not None]
+                pos_needs = [n for n in known_needs if n > 0.0]
+                if not pos_needs:
+                    return False, None
+                if cap_gj is None or cap_gj + 1e-6 >= max(pos_needs):
+                    return False, None
+                if rep_need is not None:
+                    if rep_need <= 0.0 or not any(
+                        abs(n - rep_need) <= max(1.0, 0.25 * max(n, rep_need))
+                        for n in pos_needs
+                    ):
+                        return False, None
+                    if cap_gj + 1e-6 >= rep_need:
+                        return False, None
+                else:
+                    if cap_gj + 1e-6 >= min(pos_needs):
+                        return False, None
+
+        required_gj = mod_need if mod_need is not None else rep_need
         if required_gj is not None and required_gj > 0.0:
             if cap_gj is None or cap_gj + 1e-6 >= required_gj:
                 return False, None
-        elif (cap_gj is None or cap_gj > 1.0) and (cap_pct is None or cap_pct > 1.0):
-            return False, None
+        elif not ((not is_jump_cap) and (not is_specific) and mods):
+            if (cap_gj is None or cap_gj > 1.0) and (cap_pct is None or cap_pct > 1.0):
+                return False, None
 
         return True, {
             "key": "NotEnoughCapacitor",
@@ -13527,8 +13750,11 @@ def evaluate_scenario_checks(
     post = post_state if isinstance(post_state, dict) else {}
     expected_text = str(ctx.get("expected_text") or "")
     scen_action = ctx.get("action") if isinstance(ctx.get("action"), dict) else None
-    scen_ui_state = _select_live_skill_state(
-        post, _select_live_skill_state(pre, ctx.get("ui_state"))
+    scen_ui_state = _merge_ui_state_snapshots(
+        _merge_ui_state_snapshots(post, pre),
+        _extract_sticky_skills_snapshot(ctx.get("ui_state"))
+        if (post_state is not None or pre_state is not None)
+        else ctx.get("ui_state"),
     )
 
     # 1. Existing scene-graph / window / modal / ball / session assertions
@@ -15160,7 +15386,7 @@ class ScenarioRunner(PlaytesterRunner):
                     if startup_calls:
                         self._record_session_flight_calls(startup_calls)
                     pre_state = dict(boot_state)
-                    last_live_skill_state = dict(boot_state) if isinstance(boot_state, dict) else {}
+                    last_live_skill_state = _extract_sticky_skills_snapshot(boot_state)
                     recent_rpcs: List[str] = [_format_rpc_name(c) for c in startup_calls if _format_rpc_name(c)]
                     user_cfg, _, _, _ = self._scenario_auth_params()
                     primary_char_name = str(
@@ -15300,13 +15526,15 @@ class ScenarioRunner(PlaytesterRunner):
                                 fail_msg = f"Client cache diverged from server SQLite after 2.0s without relog: {delta_msg}"
                         cur_logs, cur_tb_path = _gather_client_logs()
                         step_log_exemptions: List[Dict[str, Any]] = []
-                        scen_step_state = _select_live_skill_state(
-                            post_state,
-                            _select_live_skill_state(pre_state, last_live_skill_state),
+                        scen_step_state = _merge_ui_state_snapshots(
+                            _merge_ui_state_snapshots(post_state, pre_state),
+                            _extract_sticky_skills_snapshot(last_live_skill_state),
                         )
                         last_live_skill_state = (
-                            _select_live_skill_state(scen_step_state, last_live_skill_state)
-                            or last_live_skill_state
+                            _extract_sticky_skills_snapshot(
+                                _merge_ui_state_snapshots(scen_step_state, last_live_skill_state)
+                            )
+                            or _extract_sticky_skills_snapshot(last_live_skill_state)
                         )
                         scen_fr_ctx = PlaytesterBugOracle._enrich_fr_with_exec_res(
                             exec_res.get("flight_recorder") if isinstance(exec_res, dict) else None,
@@ -15409,9 +15637,11 @@ class ScenarioRunner(PlaytesterRunner):
                 f"[classify_client_log] destiny desync detected: stale_at_action={destiny_cls.get('stale_at_action')}"
             )
         tail_log_exemptions: List[Dict[str, Any]] = []
-        tail_ui_state = _select_live_skill_state(
-            pre_state if "pre_state" in locals() else None,
-            last_live_skill_state if "last_live_skill_state" in locals() else None,
+        tail_ui_state = _extract_sticky_skills_snapshot(
+            _merge_ui_state_snapshots(
+                pre_state if "pre_state" in locals() else None,
+                last_live_skill_state if "last_live_skill_state" in locals() else None,
+            )
         )
         log_errors.extend(
             scan_scenario_logs_for_errors(

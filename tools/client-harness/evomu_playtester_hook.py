@@ -5071,6 +5071,7 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
 
     ship_state = {
         "ship_id": ship_id,
+        "ship_type_id": None,
         "capacitor_gj": None,
         "max_capacitor_gj": None,
         "capacitor_pct": None,
@@ -5094,6 +5095,9 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
             dogma_loc = None
 
     ship_item = inv_items.get(ship_id) if isinstance(inv_items, dict) else None
+    ship_type_id = _coerce_optional_int(getattr(ship_item, "typeID", None)) if ship_item is not None else None
+    if ship_type_id is not None and ship_type_id > 0:
+        ship_state["ship_type_id"] = ship_type_id
     cap_gj = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "charge", 18)
     max_cap_gj = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "capacitorCapacity", 482)
     max_tgt_range = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "maxTargetRange", 76)
@@ -5213,7 +5217,8 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
             or getattr(mod, "charge", None)
             or (getattr(btn, "charge", None) if btn is not None else None)
         )
-        charge_item_id = _coerce_optional_int(getattr(charge_obj, "itemID", None)) if charge_obj is not None else None
+        charge_item_key = getattr(charge_obj, "itemID", None) if charge_obj is not None else None
+        charge_item_id = _coerce_optional_int(charge_item_key)
         charge_type_id = _coerce_optional_int(getattr(charge_obj, "typeID", None)) if charge_obj is not None else None
         charge_qty = 0
         if charge_obj is not None:
@@ -5262,10 +5267,10 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
                     c_type_obj = state_mgr.GetType(int(charge_type_id))
                 except Exception:
                     c_type_obj = None
-            m_vel = _read_godma_attr(charge_obj, state_mgr, dogma_loc, charge_item_id, "maxVelocity", 37)
+            m_vel = _read_godma_attr(charge_obj, state_mgr, dogma_loc, charge_item_key, "maxVelocity", 37)
             if (m_vel is None or m_vel <= 0.0) and c_type_obj is not None:
                 m_vel = _coerce_finite_float(getattr(c_type_obj, "maxVelocity", None))
-            m_delay = _read_godma_attr(charge_obj, state_mgr, dogma_loc, charge_item_id, "explosionDelay", 281)
+            m_delay = _read_godma_attr(charge_obj, state_mgr, dogma_loc, charge_item_key, "explosionDelay", 281)
             if (m_delay is None or m_delay <= 0.0) and c_type_obj is not None:
                 m_delay = _coerce_finite_float(getattr(c_type_obj, "explosionDelay", None))
             if m_vel is not None and m_vel > 0.0 and m_delay is not None and m_delay > 0.0:
@@ -5420,13 +5425,18 @@ def _get_state_snapshot(sm):
             pass
         space_info["nearby_balls"] = nearby[:38]
         selected_id = None
+        active_target_id = None
         try:
             st_svc = getattr(sm, "services", {}).get("stateSvc")
             if st_svc is not None and hasattr(st_svc, "GetExclState"):
                 from eve.client.script.parklife import states as _park_states
                 selected_id = st_svc.GetExclState(_park_states.selected)
+                active_target_id = _coerce_optional_int(st_svc.GetExclState(_park_states.activeTarget))
         except Exception:
             selected_id = None
+            active_target_id = None
+        if active_target_id is not None and active_target_id > 0:
+            space_info["active_target_id"] = active_target_id
         if selected_id is not None:
             try:
                 sel_id_i = int(selected_id)
@@ -5759,6 +5769,10 @@ def _get_state_snapshot(sm):
                                     cap_info = get_cap_fn(5)
                                 except TypeError:
                                     cap_info = get_cap_fn()
+                                except Exception:
+                                    cap_info = None
+                            except Exception:
+                                cap_info = None
                             finally:
                                 _pop_hygiene_flight_suppress(sup_tid)
                             if cap_info is not None:
@@ -5994,6 +6008,7 @@ def _get_state_snapshot(sm):
         "bookmarks_state": bookmarks_state,
         "autopilot_state": autopilot_state,
         "locked_targets": locked_targets,
+        "active_target_id": space_info.get("active_target_id"),
         "space": space_info,
         "warp_telemetry": dict(_WARP_TELEMETRY),
         "ui": ui_tree,

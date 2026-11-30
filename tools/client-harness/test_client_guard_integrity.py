@@ -3611,5 +3611,565 @@ class TestTrack3StateCheckedUserErrorRejections(unittest.TestCase):
         self.assertEqual(len(merged_keep["ship_state"]["modules"]), 1)
 
 
+class TestR4ReviewRegressions(unittest.TestCase):
+    """Regression coverage for R4 adversarial review findings (BF-T3R3-01..04, P2-1..P2-5)."""
+
+    def test_bf_t3r3_01_target_too_far_addtarget_and_default_wire_args(self):
+        oracle_cls = playtester.PlaytesterBugOracle
+        ui_state = {
+            "active_target_id": 7001,
+            "locked_targets": [7001],
+            "ship_state": {
+                "ship_id": 1001,
+                "ship_type_id": 587,
+                "max_target_range_m": 22500.0,
+                "modules": [
+                    {
+                        "item_id": 9001,
+                        "type_id": 492,
+                        "takes_charge": True,
+                        "optimal_range_m": 1500.0,
+                        "falloff_m": 300.0,
+                        "max_range_m": 2500.0,
+                    }
+                ],
+            },
+            "space": {
+                "in_space": True,
+                "active_target_id": 7001,
+                "nearby_balls": [
+                    {"item_id": 7001, "name": "Serpentis Rat", "distance_m": 5000.0},
+                    {"item_id": 7002, "name": "Distant Asteroid", "distance_m": 30000.0},
+                ],
+            },
+        }
+        # 1a. AddTarget with server wire {'targetname': 'Target', 'module': <ship_type_id>} at 5000m <= 22500m fails closed.
+        fr_add_near = {
+            "macho_exceptions": [
+                {
+                    "service": "dogmaIM",
+                    "method": "AddTarget",
+                    "args": "(7001,)",
+                    "error": "UserError: ('TargetTooFar', {'targetname': 'Target', 'module': 587, 'distance': 0.0})",
+                }
+            ]
+        }
+        self.assertFalse(
+            oracle_cls.is_expected_user_error(
+                fr_add_near["macho_exceptions"][0],
+                "",
+                ui_state=ui_state,
+                flight_recorder=fr_add_near,
+            )
+        )
+        # 1b. AddTarget traceback without RPC metadata must not let 'module' dict key suppress is_lock_call.
+        self.assertFalse(
+            oracle_cls.is_ignorable_client_traceback(
+                "Exception in AddTarget",
+                "  File \"targetSvc.py\", line 88, in AddTarget\n"
+                "UserError: ('TargetTooFar', {'targetname': 'Target', 'module': 587})\n",
+                "",
+                ui_state=ui_state,
+            )
+        )
+        # 1c. AddTarget at 30000m > max_target_range_m 22500m is benign.
+        fr_add_far = {
+            "macho_exceptions": [
+                {
+                    "service": "dogmaIM",
+                    "method": "AddTarget",
+                    "args": "(7002,)",
+                    "error": "UserError: ('TargetTooFar', {'targetname': 'Target', 'module': 587, 'distance': 0.0})",
+                }
+            ]
+        }
+        self.assertTrue(
+            oracle_cls.is_expected_user_error(
+                fr_add_far["macho_exceptions"][0],
+                "",
+                ui_state=ui_state,
+                flight_recorder=fr_add_far,
+            )
+        )
+        # 1d. Raw TargetTooFar with server default module=0 and no module context checks max_target_range_m -> fails at 5000m.
+        self.assertFalse(
+            oracle_cls.is_expected_user_error(
+                "UserError: ('TargetTooFar', {'targetname': 'Target', 'module': 0})",
+                "",
+                ui_state=ui_state,
+            )
+        )
+        # 1e. Activate with server default {'targetname': 'Target', 'module': 0} ignores 'Target' placeholder and resolves active_target_id 7001.
+        fr_act = {
+            "macho_exceptions": [
+                {
+                    "service": "dogmaIM",
+                    "method": "Activate",
+                    "args": "(9001, 'online', 7001)",
+                    "error": "UserError: ('TargetTooFar', {'targetname': 'Target', 'module': 0, 'distance': 0.0})",
+                }
+            ]
+        }
+        self.assertTrue(
+            oracle_cls.is_expected_user_error(
+                fr_act["macho_exceptions"][0],
+                "",
+                ui_state=ui_state,
+                flight_recorder=fr_act,
+            )
+        )
+        # 1f. Matched fitted module type_id=(4, 492) enables module context even without RPC metadata.
+        self.assertTrue(
+            oracle_cls.is_expected_user_error(
+                "UserError: ('TargetTooFar', {'targetname': 'Target', 'module': (4, 492)})",
+                "",
+                ui_state=ui_state,
+            )
+        )
+        # 1g. Unmatched ship_type_id=587 in module dict without RPC metadata never enables blaster module range.
+        self.assertFalse(
+            oracle_cls.is_expected_user_error(
+                "UserError: ('TargetTooFar', {'targetname': 'Target', 'module': 587})",
+                "",
+                ui_state=ui_state,
+            )
+        )
+
+    def test_bf_t3r3_02_and_p2_5_snapshot_isolation_and_sticky_skills(self):
+        ship_a = {
+            "session": {"charid": 42, "shipid": 1001, "stationid": None, "solarsystemid": 30000142},
+            "skills_state": {"trained_skill_levels": {3402: 5}},
+            "inventory_state": {"cargo_hold_id": 1001, "cargo_capacity_m3": 100.0, "cargo_used_m3": 100.0, "cargo_free_m3": 0.0, "cargo_item_count": 2},
+            "ship_state": {"ship_id": 1001, "ship_type_id": 587, "capacitor_gj": 0.0, "max_target_range_m": 20000.0},
+            "locked_targets": [7001],
+            "active_target_id": 7001,
+            "space": {"in_space": True, "active_target_id": 7001, "nearby_balls": [{"item_id": 7001, "distance_m": 50000.0}]},
+        }
+        ship_b = {
+            "session": {"charid": 42, "shipid": 2002, "stationid": None, "solarsystemid": 30000142},
+            "ship_state": {"ship_id": 2002, "ship_type_id": 597, "capacitor_gj": 200.0},
+            "inventory_state": {"cargo_hold_id": 2002, "cargo_capacity_m3": 500.0, "cargo_used_m3": 10.0, "cargo_free_m3": 490.0, "cargo_item_count": 1},
+            "locked_targets": [],
+            "active_target_id": None,
+            "space": {"in_space": True, "active_target_id": None, "nearby_balls": []},
+        }
+        merged_swap = playtester._merge_ui_state_snapshots(ship_b, ship_a)
+        self.assertEqual(merged_swap["inventory_state"]["cargo_free_m3"], 490.0)
+        self.assertEqual(merged_swap["locked_targets"], [])
+        self.assertIsNone(merged_swap["active_target_id"])
+        self.assertEqual(merged_swap["skills_state"]["trained_skill_levels"], {3402: 5})
+
+        docked = {
+            "session": {"charid": 42, "shipid": 1001, "stationid": 60003760, "solarsystemid": None},
+            "ship_state": {"ship_id": 1001, "ship_type_id": 587},
+        }
+        merged_dock = playtester._merge_ui_state_snapshots(docked, ship_a)
+        self.assertNotIn("space", merged_dock)
+        self.assertNotIn("locked_targets", merged_dock)
+        self.assertEqual(merged_dock["skills_state"]["trained_skill_levels"], {3402: 5})
+
+        # Same-session active_target_id: None must clear stale fallback active_target_id.
+        deselected = {
+            "session": {"charid": 42, "shipid": 1001, "stationid": None, "solarsystemid": 30000142},
+            "active_target_id": None,
+        }
+        merged_desel = playtester._merge_ui_state_snapshots(deselected, ship_a)
+        self.assertIsNone(merged_desel["active_target_id"])
+
+        # P2-5: inventory_state carrying metadata key cargo_hold_id with None cargo telemetry must not wipe fallback.
+        inv_placeholder = {
+            "session": {"charid": 42, "shipid": 1001, "stationid": None, "solarsystemid": 30000142},
+            "inventory_state": {
+                "cargo_hold_id": 1001,
+                "cargo_capacity_m3": None,
+                "cargo_used_m3": None,
+                "cargo_free_m3": None,
+                "cargo_item_count": None,
+            },
+        }
+        merged_p25 = playtester._merge_ui_state_snapshots(inv_placeholder, ship_a)
+        self.assertEqual(merged_p25["inventory_state"]["cargo_free_m3"], 0.0)
+
+        # Sticky skills snapshot must omit transient ship/cargo/space/locked_targets.
+        sticky = playtester._extract_sticky_skills_snapshot(ship_a)
+        self.assertEqual(set(sticky.keys()), {"skills_state"})
+        ok, fail_k, _ = playtester.evaluate_scenario_checks(
+            checks={"no_error_reply": True},
+            pre_state=ship_b,
+            post_state={},
+            exec_res={
+                "flight_recorder": {
+                    "macho_exceptions": [
+                        {"error": "UserError: ('NotEnoughCargoSpace', {'volume': 5.0})"}
+                    ]
+                }
+            },
+            context={"ui_state": ship_a},
+        )
+        self.assertFalse(ok)
+        self.assertEqual(fail_k, "no_error_reply")
+
+        # Even if both pre_state and post_state are empty, evaluate_scenario_checks must not borrow ship_a cargo state from ctx['ui_state'].
+        ok_empty, fail_k_empty, _ = playtester.evaluate_scenario_checks(
+            checks={"no_error_reply": True},
+            pre_state={},
+            post_state={},
+            exec_res={
+                "flight_recorder": {
+                    "macho_exceptions": [
+                        {"error": "UserError: ('NotEnoughCargoSpace', {'volume': 5.0})"}
+                    ]
+                }
+            },
+            context={"ui_state": ship_a},
+        )
+        self.assertFalse(ok_empty)
+        self.assertEqual(fail_k_empty, "no_error_reply")
+
+    def test_bf_t3r3_03_target_id_scoping_and_no_selected_item_for_locks_or_modules(self):
+        oracle_cls = playtester.PlaytesterBugOracle
+        ui_state = {
+            "active_target_id": None,
+            "locked_targets": [],
+            "ship_state": {
+                "ship_id": 1001,
+                "ship_type_id": 587,
+                "modules": [{"item_id": 9001, "type_id": 492, "takes_charge": True, "max_range_m": 2500.0}],
+            },
+            "space": {
+                "in_space": True,
+                "selected_item": {"item_id": 7001, "name": "Overview Rat", "distance_m": 5000.0},
+                "nearby_balls": [{"item_id": 7001, "name": "Overview Rat", "distance_m": 5000.0}],
+            },
+        }
+        # 3a. Non-warp calls must ignore flight_recorder['warp_target_id'] and non-space action['item_id'].
+        ctx_lock = oracle_cls._extract_rpc_and_action_context(
+            {"service": "dogmaIM", "method": "Activate", "args": "(9001,)"},
+            "TargetNotLocked",
+            "UserError: ('TargetNotLocked', {})",
+            action={"type": "fit_module", "item_id": 888001},
+            flight_recorder={"warp_target_id": 500001},
+        )
+        self.assertIsNone(ctx_lock["target_id"])
+        ctx_warp = oracle_cls._extract_rpc_and_action_context(
+            None,
+            "WarpTooShort",
+            "UserError: ('WarpTooShort', {})",
+            flight_recorder={"warp_target_id": 500001},
+        )
+        self.assertEqual(ctx_warp["target_id"], 500001)
+
+        # 3b. TargetNotLocked must not fall back to unlocked Overview selected_item when another target IS locked.
+        ui_locked_other = dict(ui_state, locked_targets=[7001], active_target_id=None)
+        ui_locked_other["space"] = dict(
+            ui_state["space"],
+            selected_item={"item_id": 7002, "name": "Other Rat", "distance_m": 5000.0},
+        )
+        self.assertFalse(
+            oracle_cls.is_expected_user_error(
+                "UserError: ('TargetNotLocked', {})",
+                "",
+                ui_state=ui_locked_other,
+                action={"type": "activate_module", "target": "ModuleButton_9001"},
+            )
+        )
+        # 3b-bis. When zero targets are locked and no explicit target_id/active_target_id, no_targets_locked holds.
+        self.assertTrue(
+            oracle_cls.is_expected_user_error(
+                "UserError: ('TargetNotLocked', {})",
+                "",
+                ui_state=ui_state,
+                action={"type": "activate_module", "target": "ModuleButton_9001"},
+            )
+        )
+        # 3c. TargetNotLocked DOES use active_target_id when unlocked, and rejects when active_target_id IS locked.
+        ui_active_unlocked = dict(ui_state, active_target_id=7002, locked_targets=[7001])
+        self.assertTrue(
+            oracle_cls.is_expected_user_error(
+                "UserError: ('TargetNotLocked', {})",
+                "",
+                ui_state=ui_active_unlocked,
+                action={"type": "activate_module", "target": "ModuleButton_9001"},
+            )
+        )
+        ui_active_locked = dict(ui_state, active_target_id=7002, locked_targets=[7002])
+        self.assertFalse(
+            oracle_cls.is_expected_user_error(
+                "UserError: ('TargetNotLocked', {})",
+                "",
+                ui_state=ui_active_locked,
+                action={"type": "activate_module", "target": "ModuleButton_9001"},
+            )
+        )
+        # 3d. Module-context TargetTooFar must not fall back to Overview selected_item when unlocked/unactive.
+        self.assertFalse(
+            oracle_cls.is_expected_user_error(
+                "UserError: ('TargetTooFar', {'targetname': 'Target', 'module': 0})",
+                "",
+                ui_state=ui_state,
+                action={"type": "activate_module", "target": "ModuleButton_9001"},
+            )
+        )
+        ui_mod_active = dict(ui_state, active_target_id=7001)
+        self.assertTrue(
+            oracle_cls.is_expected_user_error(
+                "UserError: ('TargetTooFar', {'targetname': 'Target', 'module': 0})",
+                "",
+                ui_state=ui_mod_active,
+                action={"type": "activate_module", "target": "ModuleButton_9001"},
+            )
+        )
+
+    def test_bf_t3r3_04_capacitor_heterogeneous_and_zero_gj_modules(self):
+        oracle_cls = playtester.PlaytesterBugOracle
+        # 4a. 0-GJ module never triggers NotEnoughEnergy even at cap_gj=0.5 / cap_pct=1.0.
+        ui_zero = {
+            "ship_state": {
+                "ship_id": 1001,
+                "capacitor_gj": 0.5,
+                "capacitor_pct": 1.0,
+                "modules": [{"item_id": 9001, "type_id": 492, "capacitor_need_gj": 0.0}],
+            }
+        }
+        self.assertFalse(
+            oracle_cls.is_expected_user_error(
+                "UserError: ('NotEnoughEnergy', {'need': 0.0})",
+                "",
+                ui_state=ui_zero,
+                action={"type": "activate_module", "target": "ModuleButton_9001"},
+            )
+        )
+        self.assertFalse(
+            oracle_cls.is_expected_user_error(
+                "UserError: ('NotEnoughEnergy', {'need': 0.0})",
+                "",
+                ui_state=ui_zero,
+            )
+        )
+
+        # 4b/c/d. Heterogeneous modules [1.0, 50.0] without specific module ID/hint.
+        ui_het_20 = {
+            "ship_state": {
+                "ship_id": 1001,
+                "capacitor_gj": 20.0,
+                "capacitor_pct": 20.0,
+                "modules": [
+                    {"item_id": 9001, "type_id": 492, "capacitor_need_gj": 1.0},
+                    {"item_id": 9002, "type_id": 597, "capacitor_need_gj": 50.0},
+                ],
+            }
+        }
+        # rep_need=None at cap_gj=20.0 >= min(1.0, 50.0) fails closed.
+        self.assertFalse(oracle_cls.is_expected_user_error("UserError: ('NotEnoughEnergy', {})", "", ui_state=ui_het_20))
+        # Bogus large rep_need=5000.0 unmatched on ship fails closed.
+        self.assertFalse(
+            oracle_cls.is_expected_user_error("UserError: ('NotEnoughEnergy', {'need': 5000.0})", "", ui_state=ui_het_20)
+        )
+        # Matched rep_need=50.0 at cap_gj=20.0 < 50.0 is benign.
+        self.assertTrue(
+            oracle_cls.is_expected_user_error("UserError: ('NotEnoughEnergy', {'need': 50.0})", "", ui_state=ui_het_20)
+        )
+        # rep_need=None at cap_gj=0.5 < min(1.0, 50.0) is benign.
+        ui_het_low = dict(ui_het_20, ship_state=dict(ui_het_20["ship_state"], capacitor_gj=0.5, capacitor_pct=0.5))
+        self.assertTrue(oracle_cls.is_expected_user_error("UserError: ('NotEnoughEnergy', {})", "", ui_state=ui_het_low))
+        # rep_need=50.0 when cap_gj=60.0 >= max(pos_needs)=50.0 fails closed.
+        ui_het_high = dict(ui_het_20, ship_state=dict(ui_het_20["ship_state"], capacitor_gj=60.0, capacitor_pct=60.0))
+        self.assertFalse(
+            oracle_cls.is_expected_user_error("UserError: ('NotEnoughEnergy', {'need': 50.0})", "", ui_state=ui_het_high)
+        )
+
+    def test_p2_2_and_p2_3_pre_trace_frames_and_pick_dict_vals_recovery(self):
+        oracle_cls = playtester.PlaytesterBugOracle
+        # P2-3: EVE <pre> line-numbered frames path.py(line) Method
+        ctx_act = oracle_cls._extract_rpc_and_action_context(
+            None,
+            "TargetNotLocked",
+            "UserError: ('TargetNotLocked', {})",
+            raw_trace="eve/client/script/ui/inflight/shipmodulebutton.py(412) Activate",
+        )
+        self.assertTrue(ctx_act["is_module_context"])
+        self.assertFalse(ctx_act["is_lock_call"])
+
+        ctx_lock = oracle_cls._extract_rpc_and_action_context(
+            None,
+            "TargetTooFar",
+            "UserError: ('TargetTooFar', {'module': 587})",
+            raw_trace="eve/client/script/parklife/targetSvc.py(88) AddTarget",
+        )
+        self.assertTrue(ctx_lock["is_lock_call"])
+        self.assertFalse(ctx_lock["is_module_context"])
+
+        ctx_ovl = oracle_cls._extract_rpc_and_action_context(
+            None,
+            "NotEnoughCapacitor",
+            "UserError: ('NotEnoughEnergy', {})",
+            raw_trace="dogma/dogmaim.py(77) Overload",
+        )
+        self.assertTrue(ctx_ovl["is_overload_rpc"])
+
+        # P2-2: dict_vals recovered from unique matching flight_recorder exception even when error string lacks dict.
+        ui_het_20 = {
+            "ship_state": {
+                "ship_id": 1001,
+                "capacitor_gj": 20.0,
+                "capacitor_pct": 20.0,
+                "modules": [
+                    {"item_id": 9001, "capacitor_need_gj": 1.0},
+                    {"item_id": 9002, "capacitor_need_gj": 50.0},
+                ],
+            }
+        }
+        fr_cap = {
+            "macho_exceptions": [
+                {
+                    "service": "dogmaIM",
+                    "method": "Activate",
+                    "args": "(9009,)",
+                    "error": "UserError: ('NotEnoughEnergy', {'need': 50.0})",
+                }
+            ]
+        }
+        self.assertTrue(
+            oracle_cls.is_expected_user_error(
+                "UserError: ('NotEnoughEnergy', {})",
+                "",
+                ui_state=ui_het_20,
+                flight_recorder=fr_cap,
+            )
+        )
+
+    def test_hook_p2_1_p2_4_ship_type_active_target_missile_tuple_and_getcapacity(self):
+        import builtins
+        import types
+        from unittest import mock
+        from test_playtester_hook_and_site import _load_hook_with_py2_stubs
+
+        hook = _load_hook_with_py2_stubs()
+        tuple_key = (1001, 27, 24445)
+        launcher_item = types.SimpleNamespace(itemID=9001, typeID=2410, flagID=27, locationID=1001, categoryID=7)
+        charge_item = types.SimpleNamespace(itemID=tuple_key, typeID=24445, flagID=27, quantity=40)
+        ship_item = types.SimpleNamespace(
+            itemID=1001,
+            typeID=587,
+            modules=[launcher_item],
+            sublocations={27: charge_item},
+        )
+
+        class FakeStateManager(object):
+            invItems = {1001: ship_item, 9001: launcher_item}
+
+            def GetItem(self, item_id):
+                if item_id in self.invItems:
+                    return self.invItems[item_id]
+                raise KeyError(item_id)
+
+            def GetSublocation(self, sid, fid):
+                if sid == 1001 and fid == 27:
+                    return charge_item
+                return None
+
+            def GetAttribute(self, key, attr_name):
+                # Require tuple sublocation key (not int-coerced) for missile maxVelocity / explosionDelay!
+                if key == tuple_key:
+                    return {
+                        "maxVelocity": 5000.0,
+                        "explosionDelay": 4000.0,
+                        37: 5000.0,
+                        281: 4000.0,
+                    }.get(attr_name)
+                if key == 9001:
+                    return {"charge": 24445, "maxRange": None}.get(attr_name)
+                if key == 1001:
+                    return {"maxTargetRange": 22500.0, "charge": 100.0, "capacitorCapacity": 100.0}.get(attr_name)
+                return None
+
+            def GetTypeAttribute2(self, type_id, attr_id):
+                if type_id == 24445:
+                    return {37: 5000.0, 281: 4000.0}.get(attr_id)
+                return None
+
+        fake_state_mgr = FakeStateManager()
+        fake_godma = types.SimpleNamespace(
+            stateManager=fake_state_mgr,
+            GetItem=fake_state_mgr.GetItem,
+            GetStateManager=lambda: fake_state_mgr,
+        )
+
+        # P2-1 container 1 raises inside GetCapacity, container 2 returns real cargo capacity.
+        class FlakyCapInv(object):
+            def __init__(self, fail=False, cap=400.0, used=125.0):
+                self._fail = fail
+                self._cap = cap
+                self._used = used
+                self.items = [types.SimpleNamespace(itemID=701, typeID=34, quantity=10, flagID=5)]
+
+            def GetCapacity(self, flag=None):
+                if self._fail:
+                    raise RuntimeError("transient GetCapacity failure")
+                return types.SimpleNamespace(capacity=self._cap, used=self._used)
+
+        fake_inv_svc = types.SimpleNamespace(
+            inventories={
+                (1001, None): FlakyCapInv(fail=True),
+                (1001, 5): FlakyCapInv(fail=False, cap=400.0, used=125.0),
+            }
+        )
+        fake_state_svc = types.SimpleNamespace(GetExclState=lambda key: 7001 if key == 99 else (7002 if key == 1 else None))
+        fake_target_svc = types.SimpleNamespace(GetTargets=lambda: [7001])
+        fake_michelle = types.SimpleNamespace(GetBallpark=lambda: types.SimpleNamespace(balls={}, slimItems={}, ego=1001))
+        fake_sm = types.SimpleNamespace(
+            services={
+                "godma": fake_godma,
+                "invCache": fake_inv_svc,
+                "stateSvc": fake_state_svc,
+                "target": fake_target_svc,
+                "michelle": fake_michelle,
+            },
+            GetService=lambda name: fake_sm.services.get(name),
+        )
+        sess = types.SimpleNamespace(
+            clientID=0,
+            userid=1,
+            charid=42,
+            shipid=1001,
+            stationid=None,
+            structureid=None,
+            solarsystemid=30000142,
+            solarsystemid2=30000142,
+        )
+        park_mod = types.ModuleType("eve.client.script.parklife.states")
+        park_mod.selected = 1
+        park_mod.activeTarget = 99
+        eve_mod = types.ModuleType("eve")
+        eve_client = types.ModuleType("eve.client")
+        eve_script = types.ModuleType("eve.client.script")
+        eve_park = types.ModuleType("eve.client.script.parklife")
+        eve_park.states = park_mod
+        with mock.patch.dict(builtins.__dict__, {"session": sess, "sm": fake_sm}, clear=False), \
+             mock.patch.object(hook, "__builtin__", types.SimpleNamespace(session=sess, sm=fake_sm)), \
+             mock.patch.dict(
+                 sys.modules,
+                 {
+                     "eve": eve_mod,
+                     "eve.client": eve_client,
+                     "eve.client.script": eve_script,
+                     "eve.client.script.parklife": eve_park,
+                     "eve.client.script.parklife.states": park_mod,
+                     "uthread": None,
+                 },
+             ), \
+             mock.patch.object(hook, "_get_uicore", return_value=None):
+            snap = hook._get_state_snapshot(fake_sm)
+        self.assertEqual(snap["ship_state"]["ship_type_id"], 587)
+        mods = snap["ship_state"]["modules"]
+        self.assertEqual(len(mods), 1)
+        self.assertEqual(mods[0]["max_range_m"], 20000.0)
+        self.assertEqual(snap["active_target_id"], 7001)
+        self.assertEqual(snap["space"]["active_target_id"], 7001)
+        self.assertEqual(snap["inventory_state"]["cargo_capacity_m3"], 400.0)
+        self.assertEqual(snap["inventory_state"]["cargo_used_m3"], 125.0)
+        self.assertEqual(snap["inventory_state"]["cargo_free_m3"], 275.0)
+
+
 if __name__ == "__main__":
     unittest.main()
