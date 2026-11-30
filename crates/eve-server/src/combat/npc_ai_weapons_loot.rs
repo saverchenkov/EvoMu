@@ -1681,10 +1681,6 @@ pub(crate) fn finalize_system_weapon_runtime_step(
     destroyed_in_call: &HashSet<i64>,
     attacked_npc_ids: &HashSet<i64>,
 ) {
-    let live_in_sys: HashMap<i64, u32> = extended_npcs_in_system(ctx, solar_system_id)
-        .into_iter()
-        .map(|n| (n.ball_id, n.type_id))
-        .collect();
     let (shared, seq) = {
         let guard = ctx.combat_ephemeral.read().unwrap_or_else(|e| e.into_inner());
         let seq = guard
@@ -1693,6 +1689,10 @@ pub(crate) fn finalize_system_weapon_runtime_step(
             .load(std::sync::atomic::Ordering::Acquire);
         (guard.extended_npc_weapon_runtime.clone(), seq)
     };
+    let live_in_sys: HashMap<i64, u32> = extended_npcs_in_system(ctx, solar_system_id)
+        .into_iter()
+        .map(|n| (n.ball_id, n.type_id))
+        .collect();
     let mut wrt = shared.map.write().unwrap_or_else(|e| e.into_inner());
     for bid in cleared_ids {
         wrt.remove(&(solar_system_id, *bid));
