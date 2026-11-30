@@ -15,6 +15,7 @@ use eve_db::{
     IskCents, PersistedNegKind, PersistedPeaceTreaty, PersistedWarMeta, PersistedWarNegotiation,
     WarRecord, WorldStateSnapshot,
 };
+use eve_sde::classification::is_npc_corp_id_range;
 
 /// War declaration ISK fee charged to the aggressor corporation's master wallet (`#506`).
 pub const WAR_DECLARATION_FEE_ISK: i64 = 100_000_000;
@@ -489,7 +490,7 @@ pub fn is_war_killmail_authorized(
     attackers: &[(i64, Option<i64>)],
     kill_time_unix: u64,
 ) -> bool {
-    if caller_corp <= 0 || (1_000_000..2_000_000).contains(&caller_corp) {
+    if caller_corp <= 0 || is_npc_corp_id_range(caller_corp) {
         return false;
     }
     snap.wars.iter().any(|(&war_id, w)| {

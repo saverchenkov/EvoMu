@@ -11,6 +11,7 @@ use crate::quasar_gateway::{
 use eve_db::{CorporationRecord, WorldRepository};
 use eve_proto::pb::{self, ProtoBuilder};
 use eve_proto::quasar::{DynamicQuasarMessage, DynamicValue, GoogleTimestamp};
+use eve_sde::classification::{classify_owner, OwnerKind};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -943,7 +944,13 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
     {
         let sde_npc = Arc::clone(&sde);
         router.register_handler("eve.corporation.npc.GetAllRequest", Arc::new(move |_ctx, _any, _msg| {
-            let mut npc_corps: Vec<u32> = sde_npc.stations.values().map(|st| st.owner_corporation_id).filter(|&cid| cid > 0 && cid < 2_000_000).map(|cid| cid as u32).collect();
+            let mut npc_corps: Vec<u32> = sde_npc
+                .stations
+                .values()
+                .map(|st| st.owner_corporation_id)
+                .filter(|&cid| classify_owner(&sde_npc, cid) == OwnerKind::NpcCorporation)
+                .map(|cid| cid as u32)
+                .collect();
             npc_corps.sort_unstable();
             npc_corps.dedup();
             let mut resp = pb::message("eve.corporation.npc.GetAllResponse");
@@ -954,19 +961,25 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
         }));
     }
 
-    router.register_handler("eve.corporation.npc.IsNPCCorporationRequest", Arc::new(move |_ctx, _any, msg| {
-        let corpid = extract_id(msg, 1).unwrap_or(0);
-        pb::message("eve.corporation.npc.IsNPCCorporationResponse")
-            .set("is_npc", corpid > 0 && corpid < 2_000_000)
-            .to_any()
-            .map_err(|e| (STATUS_INTERNAL_ERROR, e.to_string()))
-    }));
+    {
+        let sde_is_npc = Arc::clone(&sde);
+        router.register_handler("eve.corporation.npc.IsNPCCorporationRequest", Arc::new(move |_ctx, _any, msg| {
+            let corpid = extract_id(msg, 1).unwrap_or(0);
+            pb::message("eve.corporation.npc.IsNPCCorporationResponse")
+                .set("is_npc", classify_owner(&sde_is_npc, i64::from(corpid)) == OwnerKind::NpcCorporation)
+                .to_any()
+                .map_err(|e| (STATUS_INTERNAL_ERROR, e.to_string()))
+        }));
+    }
 
     {
+        let sde_logo = Arc::clone(&sde);
         router.register_db_handler("eve.corporation.logo.api.GetRequest", Arc::new(move |ctx, d, _any, msg| {
             let corpid = extract_id(msg, 1).or_else(|| ctx.effective_corporation_id()).ok_or_else(|| (STATUS_BAD_REQUEST, "Missing corporation identifier".into()))? as i64;
             let ((s1, s2, s3, c1), (c2, c3)) = d.with_snapshot(|s| {
-                if !s.corporations.contains_key(&corpid) && corpid >= 2_000_000 {
+                if !s.corporations.contains_key(&corpid)
+                    && classify_owner(&sde_logo, corpid) != OwnerKind::NpcCorporation
+                {
                     return Err((STATUS_NOT_FOUND, format!("Corporation {corpid} not found")));
                 }
                 Ok(s.corp_governance.get(&corpid).map(|g| (g.logo, g.logo_extra_colors)).unwrap_or(((415, 0, 0, 671), (0, 0))))
@@ -1279,6 +1292,7 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
     }
 
     {
+        let sde_standing = Arc::clone(&sde);
         router.register_db_handler("eve.corporation.standing.npc.GetAllRequest", Arc::new(move |ctx, d, _any, msg| {
             let corpid = resolve_authorized_corp(ctx, msg, 1, &d)?;
             let standings = d.with_snapshot(|s| {
@@ -1299,14 +1313,11 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
             let mut resp = pb::message("eve.corporation.standing.npc.GetAllResponse");
             for (npc_id, val) in standings {
                 resp = resp.add_with("npc_standings", |b| {
-                    let b = if (500_000..600_000).contains(&npc_id) {
-                        b.set("faction.sequential", npc_id as u64)
-                    } else if (1_000_000..2_000_000).contains(&npc_id) {
-                        b.set("corporation.sequential", npc_id as u32)
-                    } else if (3_000_000..4_000_000).contains(&npc_id) {
-                        b.set("agent.sequential", npc_id as u32)
-                    } else {
-                        b.set("unknown", npc_id as u64)
+                    let b = match classify_owner(&sde_standing, npc_id) {
+                        OwnerKind::Faction => b.set("faction.sequential", npc_id as u64),
+                        OwnerKind::NpcCorporation => b.set("corporation.sequential", npc_id as u32),
+                        OwnerKind::Character => b.set("agent.sequential", npc_id as u32),
+                        _ => b.set("unknown", npc_id as u64),
                     };
                     b.set("standing", build_standing_value(val.clamp(-10.0, 10.0)))
                 });

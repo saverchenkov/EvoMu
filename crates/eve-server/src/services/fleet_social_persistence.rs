@@ -7,6 +7,7 @@ use crate::esi::runtime_state::{EsiContactEntry, EsiMailLabel, EsiRuntimeState};
 use crate::router::ServerContext;
 use eve_db::IskCents;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::{classify_owner, OwnerKind};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, Default)]
@@ -215,8 +216,13 @@ pub fn record_contact_notification_entry(
 ) -> Result<bool, eve_proto::BridgeRpcError> {
     if target_contact_id <= 0
         || target_contact_id == sender_char_id
-        || (500_000..2_000_000).contains(&target_contact_id)
-        || (98_000_000..100_000_000).contains(&target_contact_id)
+        || matches!(
+            classify_owner(&ctx.sde, target_contact_id),
+            OwnerKind::Faction
+                | OwnerKind::NpcCorporation
+                | OwnerKind::PlayerCorporation
+                | OwnerKind::Alliance
+        )
         || ctx.sde.agents.contains_key(&target_contact_id)
         || is_blocked_by(ctx, target_contact_id, sender_char_id)
     {

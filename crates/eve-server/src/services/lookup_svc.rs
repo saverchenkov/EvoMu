@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use crate::router::ServerContext;
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::is_player_corporation;
 
 fn matches_query(text: &str, query: &str, exact: bool) -> bool {
     if exact {
@@ -485,7 +486,9 @@ pub fn handle(
                 }
                 // Player corporations (group 2)
                 for corp in snap.corporations.values() {
-                    if corp.corporation_id >= 98_000_000 && matches_query(&corp.name, &query, exact) {
+                    if is_player_corporation(&ctx.sde, corp.corporation_id)
+                        && matches_query(&corp.name, &query, exact)
+                    {
                         results.push(PyRep::keyval([
                             ("ownerID", PyRep::Integer(corp.corporation_id)),
                             ("ownerName", PyRep::String(corp.name.clone())),
@@ -576,7 +579,9 @@ pub fn handle(
                 }
                 // Player corporations (group 2)
                 for corp in snap.corporations.values() {
-                    if corp.corporation_id >= 98_000_000 && matches_query(&corp.name, &query, exact) {
+                    if is_player_corporation(&ctx.sde, corp.corporation_id)
+                        && matches_query(&corp.name, &query, exact)
+                    {
                         results.push(PyRep::keyval([
                             ("ownerID", PyRep::Integer(corp.corporation_id)),
                             ("ownerName", PyRep::String(corp.name.clone())),
@@ -625,7 +630,7 @@ pub fn handle(
                 // Standalone player corporations (group 2): must be war-eligible (own >= 1 non-destroyed Upwell structure),
                 // not in an alliance, and not the caller's own corporation.
                 for corp in snap.corporations.values() {
-                    if corp.corporation_id >= 98_000_000
+                    if is_player_corporation(&ctx.sde, corp.corporation_id)
                         && Some(corp.corporation_id) != caller_corp_id
                         && corp.alliance_id.is_none()
                         && (effective_caller_alliance.is_none()

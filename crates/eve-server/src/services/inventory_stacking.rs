@@ -9,6 +9,7 @@ use crate::services::inventory_fitting::{
 use eve_db::InventoryFlag;
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, DBRowDescriptor, PyRep};
+use eve_sde::classification::{is_player_corporation, is_station_id, is_structure_id};
 use std::collections::{HashMap, HashSet};
 
 #[path = "inventory_stacking_ops.rs"]
@@ -1288,8 +1289,8 @@ pub(crate) fn evaluate_space_wreck_or_jetcan_loot(
         };
         let c1 = snap.characters.get(&char_id).map(|c| c.corporation_id);
         let c2 = snap.characters.get(&owner_id).map(|c| c.corporation_id);
-        let same_player_corp = (c1.is_some() && c1 == c2 && c1.unwrap_or(0) > 2_000_000)
-            || (owner_id > 2_000_000 && c1 == Some(owner_id));
+        let same_player_corp = (c1 == c2 && c1.is_some_and(|cid| is_player_corporation(&ctx.sde, cid)))
+            || (is_player_corporation(&ctx.sde, owner_id) && c1 == Some(owner_id));
         let same_fleet = snap
             .fleets
             .values()
@@ -1524,7 +1525,7 @@ fn handle_list_impl(
             client_error: None,
         });
     };
-    if ((60_000_000..=69_999_999).contains(&bound_loc_id) || bound_loc_id >= 1_000_000_000_000)
+    if (is_station_id(&ctx.sde, bound_loc_id) || is_structure_id(bound_loc_id))
         && session.station_id != Some(bound_loc_id)
         && session.structure_id != Some(bound_loc_id)
     {

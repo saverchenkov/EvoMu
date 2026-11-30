@@ -6,6 +6,9 @@ use crate::esi::runtime_state::EsiContactEntry;
 use crate::router::{NotificationTarget, ServerContext};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::{
+    classify_owner, is_player_corporation, is_station_id, is_structure_id, OwnerKind,
+};
 use std::collections::HashMap;
 
 pub use crate::services::fleet_social::fleet_social_persistence::{
@@ -242,7 +245,7 @@ pub fn handle_contacts(
             let mut rows = Vec::new();
             ctx.db.with_snapshot(|snap| {
                 let is_corp_deleted = |corp_id: i64| -> i64 {
-                    i64::from(corp_id >= 98_000_000 && !snap.corporations.contains_key(&corp_id))
+                    i64::from(is_player_corporation(&ctx.sde, corp_id) && !snap.corporations.contains_key(&corp_id))
                 };
                 if let Some(hist) = snap.employment_history.get(&cid) {
                     if !hist.is_empty() {
@@ -614,12 +617,10 @@ pub fn handle_contacts(
                 .or_else(|| kwargs.get("label_mask"))
                 .and_then(|a| a.as_i64())
                 .map(|m| m.max(0) as u64);
-            let contact_type = if (99_000_000..100_000_000).contains(&contact_id) {
-                "alliance"
-            } else if (1_000_000..2_000_000).contains(&contact_id) || (98_000_000..99_000_000).contains(&contact_id) {
-                "corporation"
-            } else {
-                "character"
+            let contact_type = match classify_owner(&ctx.sde, contact_id) {
+                OwnerKind::Alliance => "alliance",
+                OwnerKind::NpcCorporation | OwnerKind::PlayerCorporation => "corporation",
+                _ => "character",
             };
 
             let Ok(mut guard) = ctx.esi_state.char_contacts.write() else {
@@ -1421,7 +1422,10 @@ pub fn handle_contacts(
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            let st_filter = args.first().and_then(|a| a.as_i64()).filter(|&id| id >= 60_000_000);
+            let st_filter = args
+                .first()
+                .and_then(|a| a.as_i64())
+                .filter(|&id| is_station_id(&ctx.sde, id) || is_structure_id(id));
             let include_containers = method == "ListIncludingContainers";
             let items = ctx.db.get_items_for_character(char_id);
             let mut rows: Vec<Vec<PyRep>> = items

@@ -15,6 +15,7 @@ use crate::services::quasar_daily_goals::{
 };
 use eve_db::{IskCents, WorldRepository};
 use eve_proto::pb::{self, ProtoBuilder};
+use eve_sde::classification::is_player_corporation;
 use eve_proto::quasar::{
     DynamicQuasarMessage, DynamicValue, GoogleAny, GoogleTimestamp, WireMessage, WireValue,
     TYPE_GOOGLEAPIS_PREFIX,
@@ -755,6 +756,7 @@ pub fn register_handlers(
     // 6. eve.loyaltypoints.assetholding.operation.api.DepositRequest -> DepositResponse
     let desc_dep = Arc::clone(&router.descriptors);
     let q_dep = Arc::clone(&router.queued_notices);
+    let sde_dep = Arc::clone(&router.sde);
     router.register_db_handler(
         "eve.loyaltypoints.assetholding.operation.api.DepositRequest",
         Arc::new(move |ctx, db, _any, dyn_msg| {
@@ -787,7 +789,7 @@ pub fn register_handlers(
                             if !already_done
                                 && op.amount > 0
                                 && i64::from(op.issuer_corp_id) == crate::services::lp_store::PARAGON_CORP_ID
-                                && corp_id >= 98_000_000
+                                && is_player_corporation(&sde_dep, corp_id)
                             {
                                 let corp_entry = snap
                                     .corp_lp_balances

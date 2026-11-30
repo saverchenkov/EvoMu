@@ -5,6 +5,7 @@ pub use eve_db::CorpGovState;
 use eve_db::{corp_roles, CorpApplicationRecord, MailRecord};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, DBRowDescriptor, DbColumnType, PyRep};
+use eve_sde::classification::classify_owner;
 use std::collections::{HashMap, HashSet};
 
 pub(super) fn corp_typeface_to_pyrep(tf: &eve_db::CorpTypeface) -> PyRep {
@@ -576,7 +577,10 @@ fn handle_get_members_rpc(
     session: &mut SessionState,
     args: &[PyRep],
 ) -> Option<Result<PyRep, BridgeRpcError>> {
-    let target_cid = args.first().and_then(|a| a.as_i64()).filter(|&id| id >= 98_000_000 || (1_000_000..2_000_000).contains(&id));
+    let target_cid = args
+        .first()
+        .and_then(|a| a.as_i64())
+        .filter(|&id| classify_owner(&ctx.sde, id).is_corporation());
     let (corp_id, viewer_id, has_director) = match require_corp_caller(ctx, session, target_cid) {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
@@ -594,9 +598,8 @@ fn handle_get_members_paged(
     const DEFAULT_MEMBER_PAGE_SIZE: i64 = 50;
     const MAX_MEMBER_PAGE_SIZE: usize = 1_000;
     let first_arg_is_corp_id = |id: i64| -> bool {
-        (1_000_000..2_000_000).contains(&id)
-            || (98_000_000..2_000_000_000).contains(&id)
-            || (id >= 98_000_000 && ctx.db.with_snapshot(|s| s.corporations.contains_key(&id)))
+        classify_owner(&ctx.sde, id).is_corporation()
+            || (id > 0 && ctx.db.with_snapshot(|s| s.corporations.contains_key(&id)))
     };
     let parse_page_arg = |rep: Option<&PyRep>| -> usize {
         let raw = rep.and_then(|a| a.as_i64()).unwrap_or(1).max(1);
@@ -685,7 +688,10 @@ fn handle_get_members_by_ids(
     session: &mut SessionState,
     args: &[PyRep],
 ) -> Option<Result<PyRep, BridgeRpcError>> {
-    let target_cid = args.first().and_then(|a| a.as_i64()).filter(|&id| id >= 98_000_000 || (1_000_000..2_000_000).contains(&id));
+    let target_cid = args
+        .first()
+        .and_then(|a| a.as_i64())
+        .filter(|&id| classify_owner(&ctx.sde, id).is_corporation());
     let (corp_id, viewer_id, has_director) = match require_corp_caller(ctx, session, target_cid) {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
@@ -780,7 +786,10 @@ fn handle_get_member_ids_by_query(
     args: &[PyRep],
     kwargs: &HashMap<String, PyRep>,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
-    let target_cid = args.first().and_then(|a| a.as_i64()).filter(|&id| id >= 98_000_000 || (1_000_000..2_000_000).contains(&id));
+    let target_cid = args
+        .first()
+        .and_then(|a| a.as_i64())
+        .filter(|&id| classify_owner(&ctx.sde, id).is_corporation());
     let (corp_id, viewer_id, has_director) = match require_corp_caller(ctx, session, target_cid) {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
@@ -1381,7 +1390,12 @@ pub(crate) fn handle_corps(
             }
         }
 
-        ("corpRegistry", "GetMember") if !args.first().and_then(|a| a.as_i64()).is_some_and(|id| id >= 98_000_000 || (1_000_000..2_000_000).contains(&id)) => {
+        ("corpRegistry", "GetMember")
+            if !args
+                .first()
+                .and_then(|a| a.as_i64())
+                .is_some_and(|id| classify_owner(&ctx.sde, id).is_corporation()) =>
+        {
             crate::services::corp_registry_ops::handle_get_member(ctx, session, args)
         }
         ("corpRegistry", "GetMemberTrackingInfo")

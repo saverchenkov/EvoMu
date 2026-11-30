@@ -22,6 +22,7 @@ use crate::router::{BoundObjectEntry, ServerContext};
 use eve_db::InventoryFlag;
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, DBRowDescriptor, PyRep};
+use eve_sde::classification::{is_player_corporation, is_station_id, is_structure_id};
 use std::collections::HashMap;
 
 /// `inventorycommon/const.pyj: containerGlobal` — global / asset-safety station container.
@@ -1113,7 +1114,7 @@ pub(crate) fn validate_corp_source_item_take_access_in_snap(
     let (mut root_loc, mut root_flag) = (src_item.location_id, src_item.flag);
     let mut inside_corp_container = false;
     for _ in 0..8 {
-        if (60_000_000..=69_999_999).contains(&root_loc) || root_loc >= 1_000_000_000_000 {
+        if is_station_id(&ctx.sde, root_loc) || is_structure_id(root_loc) {
             break;
         }
         let Some(parent) = snap.items.get(&root_loc) else {
@@ -1702,7 +1703,7 @@ pub(crate) fn recheck_invbroker_add_auth_in_snap(
                 });
             }
         } else if dest_is_fuel_flag && !session.has_gm_role() {
-            let is_player_corp = st_dest.owner_corp_id >= 98_000_000
+            let is_player_corp = is_player_corporation(&ctx.sde, st_dest.owner_corp_id)
                 || snap.corporations.contains_key(&st_dest.owner_corp_id);
             if is_player_corp && st_dest.owner_corp_id != live_corp_id {
                 return Err(BridgeRpcError {

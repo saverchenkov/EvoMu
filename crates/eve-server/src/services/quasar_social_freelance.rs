@@ -19,6 +19,7 @@ use crate::quasar_gateway::{
 };
 use eve_db::WorldRepository;
 use eve_proto::pb;
+use eve_sde::classification::is_npc_corp_id_range;
 use eve_proto::quasar::{
     AuthoritativeContext, DynamicValue, GoogleAny, TYPE_GOOGLEAPIS_PREFIX,
 };
@@ -248,7 +249,7 @@ fn check_corp_admin_role(
             let corp_i64 = corpid as i64;
             let in_corp = match snap.characters.get(&cid_i64) {
                 Some(ch) if ch.corporation_id == corp_i64 => true,
-                Some(ch) if (1_000_000..2_000_000).contains(&ch.corporation_id) => snap
+                Some(ch) if is_npc_corp_id_range(ch.corporation_id) => snap
                     .corporations
                     .get(&corp_i64)
                     .is_some_and(|c| c.ceo_id == cid_i64 || c.members.contains(&cid_i64)),

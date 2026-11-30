@@ -19,6 +19,7 @@ use eve_db::WorldStateSnapshot;
 use eve_destiny::{DamageVector, TargetLock};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::is_npc_corp_id_range;
 use glam::DVec3;
 
 /// Maximum boarding proximity (m) beyond structure radius for FLEX structures (`2,500 m`).
@@ -96,7 +97,7 @@ fn resolve_verified_defense_acl_corp_and_alliance(
     }
     let Some(ch) = snap.characters.get(&char_id) else { return (0, 0); };
     let corp_id = ch.corporation_id;
-    if corp_id <= 0 || (1_000_000..2_000_000).contains(&corp_id) { return (0, 0); }
+    if corp_id <= 0 || is_npc_corp_id_range(corp_id) { return (0, 0); }
     let Some(corp) = snap.corporations.get(&corp_id) else { return (0, 0); };
     if eve_db::is_excluded_corp_member(corp, char_id) { return (0, 0); }
     let ally = corp.alliance_id

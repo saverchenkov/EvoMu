@@ -3,8 +3,9 @@ use crate::classification::{
     classify_slot_flag, classify_system, is_abyssal_system, is_alliance, is_attackable_npc_group,
     is_attackable_npc_type, is_character, is_cloak_group, is_cloak_type, is_container_group,
     is_faction, is_fitted_slot_flag_id, is_high_sec_system, is_kspace_system, is_low_sec_system,
-    is_mining_module_group, is_mining_module_type, is_npc_corporation, is_null_sec_system,
-    is_player_corporation, is_pochven_system, is_solar_system_id, is_station_id, is_structure_id,
+    is_mining_module_group, is_mining_module_type, is_npc_corp_id_range, is_npc_corporation,
+    is_null_sec_system, is_player_corp_id_range, is_player_corporation, is_pochven_system,
+    is_solar_system_id, is_station_id, is_structure_id,
     is_void_system, is_weapon_group, is_weapon_type, is_wormhole_system, is_zarzakh_system,
     LocationKind, NpcKind, OwnerKind, SdeGroupSets, SlotKind, SystemClass,
 };
@@ -245,6 +246,29 @@ fn synthetic_owner_and_location_classification_covers_all_ranges_and_sde_tables(
     assert_eq!(classify_location(&sde, 40_000_001), LocationKind::OtherItem);
     assert_eq!(classify_location(&sde, 50_000_001), LocationKind::OtherItem);
     assert_eq!(classify_location(&sde, 500_000_001), LocationKind::OtherItem);
+}
+
+#[test]
+fn range_only_corp_helpers_cover_exact_boundaries() {
+    assert!(!is_npc_corp_id_range(-1));
+    assert!(!is_npc_corp_id_range(0));
+    assert!(!is_npc_corp_id_range(999_999));
+    assert!(is_npc_corp_id_range(1_000_000));
+    assert!(is_npc_corp_id_range(1_000_125));
+    assert!(is_npc_corp_id_range(1_999_999));
+    assert!(!is_npc_corp_id_range(2_000_000));
+    assert!(!is_npc_corp_id_range(98_000_001));
+
+    assert!(!is_player_corp_id_range(0));
+    assert!(!is_player_corp_id_range(1_999_999));
+    assert!(is_player_corp_id_range(2_000_000));
+    assert!(is_player_corp_id_range(2_999_999));
+    assert!(!is_player_corp_id_range(3_000_000));
+    assert!(!is_player_corp_id_range(97_999_999));
+    assert!(is_player_corp_id_range(98_000_000));
+    assert!(is_player_corp_id_range(98_999_999));
+    assert!(!is_player_corp_id_range(99_000_000));
+    assert!(!is_player_corp_id_range(2_100_000_001));
 }
 
 #[test]

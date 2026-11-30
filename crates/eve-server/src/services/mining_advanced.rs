@@ -22,6 +22,7 @@ use eve_db::{
 use eve_destiny::{Ball, MovementMode};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, ItemQty, PyRep};
+use eve_sde::classification::{classify_owner, OwnerKind};
 use eve_sde::{SdeRegistry, TypeId};
 use glam::DVec3;
 use std::collections::HashMap;
@@ -969,9 +970,7 @@ pub async fn handle(
                                 "Querying corporate moon extractions requires Station Manager or Director role",
                             ));
                         }
-                    } else if (1_000_000..2_000_000).contains(&corp_id)
-                        || ctx.sde.npc_corporations.contains_key(&corp_id)
-                    {
+                    } else if classify_owner(&ctx.sde, corp_id) == OwnerKind::NpcCorporation {
                         return Err(crate::services::account_services::err(
                             "AccessDenied",
                             "NPC corporations cannot manage moon extractions",

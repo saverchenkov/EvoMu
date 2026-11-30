@@ -3,6 +3,7 @@
 use crate::quasar_gateway::{NoticeScope, PublicGatewayRouter};
 use eve_db::WorldRepository;
 use eve_proto::pb;
+use eve_sde::classification::{classify_owner, OwnerKind};
 use eve_proto::quasar::{
     DynamicValue, GoogleAny, GoogleEmpty, GoogleTimestamp, QuasarMessage, WireField, WireMessage,
     WireValue, TYPE_GOOGLEAPIS_PREFIX,
@@ -955,6 +956,7 @@ fn register_federated_and_transfer_handlers(
         ),
     ] {
         let pending_xfer = Arc::clone(&router.pending_notices);
+        let sde_xfer = Arc::clone(&router.sde);
         router.register_db_handler(
             req_name,
             Arc::new(move |ctx, db, any, dyn_msg| {
@@ -1040,8 +1042,9 @@ fn register_federated_and_transfer_handlers(
                             ));
                         }
                     }
-                    // Must be in an NPC corporation (1_000_000..2_000_000) and not a player corp CEO
-                    let is_npc_corp = (1_000_000..2_000_000).contains(&ch.corporation_id);
+                    // Must be in an NPC corporation and not a player corp CEO
+                    let is_npc_corp =
+                        classify_owner(&sde_xfer, ch.corporation_id) == OwnerKind::NpcCorporation;
                     let is_ceo = snap.corporations.get(&ch.corporation_id).is_some_and(|c| c.ceo_id == char_id);
                     if !is_npc_corp || is_ceo {
                         return Err((

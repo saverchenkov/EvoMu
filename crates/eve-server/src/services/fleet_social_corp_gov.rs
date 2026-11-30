@@ -7,6 +7,7 @@ use eve_db::{
 };
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::{is_player_corporation, is_station_id};
 use std::collections::{HashMap, HashSet};
 use crate::services::corp_gov_delegation::{
     handle_corp_rec_queries, handle_get_recruiters, handle_get_shares_by_shareholder,
@@ -992,7 +993,7 @@ pub(super) fn handle_corp_gov(
                     .filter(|&(_, &cnt)| cnt > 0)
                     .map(|(&sid, &cnt)| eve_db::snapshot_ext::CorpShareholderEntry {
                         shareholder_id: sid,
-                        shareholder_type: if (98_000_000..99_000_000).contains(&sid) || sid == corp_id || snap.corporations.contains_key(&sid) {
+                        shareholder_type: if is_player_corporation(&ctx.sde, sid) || sid == corp_id || snap.corporations.contains_key(&sid) {
                             "corporation".into()
                         } else {
                             "character".into()
@@ -1083,7 +1084,7 @@ pub(super) fn handle_corp_gov(
                     .filter(|&(_, &cnt)| cnt > 0)
                     .map(|(&sid, &cnt)| eve_db::snapshot_ext::CorpShareholderEntry {
                         shareholder_id: sid,
-                        shareholder_type: if (98_000_000..99_000_000).contains(&sid) || sid == target_corp_id || snap.corporations.contains_key(&sid) {
+                        shareholder_type: if is_player_corporation(&ctx.sde, sid) || sid == target_corp_id || snap.corporations.contains_key(&sid) {
                             "corporation".into()
                         } else {
                             "character".into()
@@ -1755,11 +1756,11 @@ pub(super) fn handle_corp_gov(
                                         return Err(err);
                                     }
                                 }
-                                let loc_safe = (60_000_000..=69_999_999).contains(&it.location_id)
+                                let loc_safe = is_station_id(&ctx.sde, it.location_id)
                                     || snap.structures.contains_key(&it.location_id)
                                     || snap.items.get(&it.location_id).is_some_and(|p| {
                                         p.owner_id == corp_id
-                                            && (p.type_id == 27 || (60_000_000..=69_999_999).contains(&p.location_id) || snap.structures.contains_key(&p.location_id))
+                                            && (p.type_id == 27 || is_station_id(&ctx.sde, p.location_id) || snap.structures.contains_key(&p.location_id))
                                     });
                                 if !loc_safe {
                                     return Err(BridgeRpcError {

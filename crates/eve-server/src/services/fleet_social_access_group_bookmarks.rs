@@ -18,6 +18,7 @@ use crate::router::{cache_notifications::NotificationTarget, ServerContext};
 use eve_db::BookmarkFolderRecord;
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::is_npc_corp_id_range;
 use std::collections::HashMap;
 
 /// Resolve a character's effective corporation and alliance IDs from live snapshot state,
@@ -28,7 +29,7 @@ pub(crate) fn effective_char_corp_and_alliance(
     char_id: i64,
 ) -> (Option<i64>, Option<i64>) {
     let corp_id = if let Some(ch) = snap.characters.get(&char_id) {
-        if !(1_000_000..2_000_000).contains(&ch.corporation_id) {
+        if !is_npc_corp_id_range(ch.corporation_id) {
             Some(ch.corporation_id)
         } else if let Some(scid) = session.corporation_id {
             if scid != ch.corporation_id

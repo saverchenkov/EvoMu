@@ -8,6 +8,7 @@ use crate::router::ServerContext;
 use eve_db::WorldStateSnapshot;
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, ItemQty, PyRep};
+use eve_sde::classification::{is_player_corporation, is_structure_id};
 use glam::DVec3;
 use std::collections::HashMap;
 
@@ -1286,7 +1287,10 @@ pub fn validate_structure_fuel_bay_transfer(
         .map(|c| c.corporation_id)
         .or(session.corporation_id)
         .unwrap_or(0);
-    if st.owner_corp_id >= 98_000_000 || snap.corporations.contains_key(&st.owner_corp_id) || !is_deposit {
+    if is_player_corporation(&ctx.sde, st.owner_corp_id)
+        || snap.corporations.contains_key(&st.owner_corp_id)
+        || !is_deposit
+    {
         if caller_corp != st.owner_corp_id {
             return Err(err(
                 "StructureOwnershipViolation",
@@ -1396,7 +1400,7 @@ pub fn validate_docked_ship_fitting_facility_in_snap(
     if dock_id <= 0 {
         return Ok(());
     }
-    if dock_id < 1_000_000_000_000 {
+    if !is_structure_id(dock_id) {
         if !crate::services::station_structure::npc_station_offers_service(&ctx.sde, dock_id, 17) {
             return Err(err(
                 "StationServiceUnavailable",

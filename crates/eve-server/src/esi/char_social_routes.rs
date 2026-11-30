@@ -7,6 +7,7 @@ use crate::esi::openapi::{MatchedOperation, OperationSpec, ResponseSpec, VERSION
 use crate::esi::sample_routes::{format_iso8601_utc, RouteExecutionResult};
 use crate::router::ServerContext;
 use eve_db::IskCents;
+use eve_sde::classification::{classify_owner, OwnerKind};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -34,15 +35,12 @@ fn parse_path_i64(
 }
 
 pub(crate) fn infer_contact_type(ctx: &ServerContext, snap: &eve_db::WorldStateSnapshot, id: i64) -> &'static str {
-    if (500_000..600_000).contains(&id) || ctx.sde.factions.contains_key(&(id as u32)) {
+    let owner_kind = classify_owner(&ctx.sde, id);
+    if owner_kind == OwnerKind::Faction {
         "faction"
-    } else if snap.alliances.contains_key(&id) || (99_000_000..100_000_000).contains(&id) {
+    } else if snap.alliances.contains_key(&id) || owner_kind == OwnerKind::Alliance {
         "alliance"
-    } else if snap.corporations.contains_key(&id)
-        || ctx.sde.npc_corporations.contains_key(&id)
-        || (1_000_000..2_000_000).contains(&id)
-        || (98_000_000..99_000_000).contains(&id)
-    {
+    } else if snap.corporations.contains_key(&id) || owner_kind.is_corporation() {
         "corporation"
     } else {
         "character"

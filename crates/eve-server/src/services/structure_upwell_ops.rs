@@ -7,6 +7,7 @@ use crate::router::ServerContext;
 use eve_db::{InventoryFlag, UpwellStructureRecord, WorldStateSnapshot};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::{is_npc_corp_id_range, is_npc_corporation, is_player_corp_id_range};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -678,10 +679,7 @@ fn db_corp_roles_for_member(
     loc_id: Option<i64>,
     now_unix: u64,
 ) -> Option<(bool, u64)> {
-    if corp_id <= 0
-        || (1_000_000..2_000_000).contains(&corp_id)
-        || ctx.sde.npc_corporations.contains_key(&corp_id)
-    {
+    if is_npc_corporation(&ctx.sde, corp_id) {
         return None;
     }
     let corp = snap.corporations.get(&corp_id)?;
@@ -752,10 +750,7 @@ fn handle_get_items_in_safety(ctx: &ServerContext, session: &mut SessionState, i
                 .map(|c| c.corporation_id)
                 .or(session.corporation_id)
                 .unwrap_or(0);
-            if owner_id <= 0
-                || (1_000_000..2_000_000).contains(&owner_id)
-                || ctx.sde.npc_corporations.contains_key(&owner_id)
-            {
+            if is_npc_corporation(&ctx.sde, owner_id) {
                 return Err(err(
                     "CorpRoleDenied",
                     "Viewing corporate asset safety requires a player corporation",
@@ -1038,7 +1033,7 @@ fn structure_control_role_denial_reason(
     st: &UpwellStructureRecord,
     now_unix: u64,
 ) -> Option<String> {
-    if st.owner_corp_id <= 0 || (1_000_000..2_000_000).contains(&st.owner_corp_id) {
+    if st.owner_corp_id <= 0 || is_npc_corp_id_range(st.owner_corp_id) {
         return Some(format!(
             "Structure {} has no registered player owner corporation",
             st.structure_id
@@ -1525,7 +1520,7 @@ pub fn evaluate_character_structure_access_in_snap_at(snap: &WorldStateSnapshot,
         if has_allow && char_corp != owner_corp && !prof.allowed_characters.contains(&char_id) && !prof.allowed_corporations.contains(&char_corp) && (char_ally <= 0 || !prof.allowed_alliances.contains(&char_ally)) && !in_group { return false; }
         return true;
     }
-    let is_player_corp = owner_corp >= 98_000_000 || snap.corporations.get(&owner_corp).is_some_and(|c| c.ceo_id != 0 || !c.members.is_empty());
+    let is_player_corp = is_player_corp_id_range(owner_corp) || snap.corporations.get(&owner_corp).is_some_and(|c| c.ceo_id != 0 || !c.members.is_empty());
     !is_player_corp || owner_corp == char_corp
 }
 

@@ -10,6 +10,10 @@ use std::collections::HashMap;
 use crate::router::{BoundObjectEntry, ServerContext};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, DBRowDescriptor, PyRep};
+use eve_sde::classification::{
+    classify_owner, is_npc_corporation, is_player_corporation, is_station_id, is_structure_id,
+    OwnerKind,
+};
 
 #[path = "corp_registry_burst_fallback.rs"]
 mod corp_registry_burst_fallback;
@@ -73,8 +77,7 @@ pub async fn handle_corp_hangar_invbroker(
                 client_error: None,
             }));
         };
-        if ((60_000_000..=69_999_999).contains(&bound_loc_id)
-            || bound_loc_id >= 1_000_000_000_000)
+        if (is_station_id(&ctx.sde, bound_loc_id) || is_structure_id(bound_loc_id))
             && session.station_id != Some(bound_loc_id)
             && session.structure_id != Some(bound_loc_id)
         {
@@ -434,7 +437,7 @@ pub fn handle(
             let first_is_corp = args
                 .first()
                 .and_then(|a| a.as_i64())
-                .filter(|&id| id >= 98_000_000 || (1_000_000..2_000_000).contains(&id));
+                .filter(|&id| classify_owner(&ctx.sde, id).is_corporation());
             let target_corp = first_is_corp.or(session.corporation_id);
             let (corp_id, char_id, has_director) =
                 match crate::services::fleet_social::fleet_social_corps::require_corp_caller(
@@ -1128,8 +1131,7 @@ pub(crate) fn handle_get_corp_market_info(
     let (_, caller_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
     let corp_id = args.first().and_then(|a| a.as_i64()).or(session.corporation_id).unwrap_or(0);
     let now_unix = ctx.now_unix();
-    let is_npc_corp =
-        (1_000_000..2_000_000).contains(&corp_id) || ctx.sde.npc_corporations.contains_key(&corp_id);
+    let is_npc_corp = classify_owner(&ctx.sde, corp_id) == OwnerKind::NpcCorporation;
     let rows_res: Result<Vec<Vec<PyRep>>, BridgeRpcError> = ctx.db.with_snapshot(|snap| {
         if !is_npc_corp {
             let allowed = eve_db::corp_roles::ROLE_DIRECTOR
@@ -1208,16 +1210,17 @@ pub(crate) fn handle_get_info_window_data_for_char(
     let (_, caller_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
     let arg_id = args.first().and_then(|a| a.as_i64()).unwrap_or(caller_id);
     let res = ctx.db.with_snapshot(|snap| {
-        let (target_char_id, corp_id_override) = if arg_id >= 98_000_000 && snap.corporations.contains_key(&arg_id) {
-            (caller_id, Some(arg_id))
-        } else {
-            (arg_id, None)
-        };
+        let (target_char_id, corp_id_override) =
+            if is_player_corporation(&ctx.sde, arg_id) && snap.corporations.contains_key(&arg_id) {
+                (caller_id, Some(arg_id))
+            } else {
+                (arg_id, None)
+            };
         let Some(ch) = snap.characters.get(&target_char_id) else {
             return Err(BridgeRpcError { code: "CharacterNotFound".into(), message: format!("Character {target_char_id} not found"), client_error: None });
         };
         let corp_id = corp_id_override.unwrap_or(ch.corporation_id);
-        let is_npc_corp = corp_id < 98_000_000 || ctx.sde.npc_corporations.contains_key(&corp_id);
+        let is_npc_corp = is_npc_corporation(&ctx.sde, corp_id);
         let alliance_id = if is_npc_corp { None } else { snap.corporations.get(&corp_id).and_then(|c| c.alliance_id).or(ch.alliance_id) };
         let ticker = snap
             .corporations
@@ -1262,7 +1265,7 @@ pub(crate) fn handle_get_member(
     if args
         .first()
         .and_then(|a| a.as_i64())
-        .is_some_and(|id| id >= 98_000_000 || (1_000_000..2_000_000).contains(&id))
+        .is_some_and(|id| classify_owner(&ctx.sde, id).is_corporation())
     {
         return None;
     }
@@ -1381,8 +1384,14 @@ pub(crate) fn handle_get_member_tracking_info(
     method: &str,
     args: &[PyRep],
 ) -> Option<Result<PyRep, BridgeRpcError>> {
-    let target_cid = args.first().and_then(|a| a.as_i64()).filter(|&id| id >= 98_000_000 || (1_000_000..2_000_000).contains(&id));
-    let filter_char_id = args.first().and_then(|a| a.as_i64()).filter(|&id| id > 0 && id < 98_000_000 && !(1_000_000..2_000_000).contains(&id));
+    let target_cid = args
+        .first()
+        .and_then(|a| a.as_i64())
+        .filter(|&id| classify_owner(&ctx.sde, id).is_corporation());
+    let filter_char_id = args
+        .first()
+        .and_then(|a| a.as_i64())
+        .filter(|&id| id > 0 && !classify_owner(&ctx.sde, id).is_corporation());
     let (corp_id, _viewer_id, has_director) = match crate::services::fleet_social::fleet_social_corps::require_corp_caller(ctx, session, target_cid) {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
