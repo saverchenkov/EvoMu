@@ -10,7 +10,7 @@ use crate::services::pve_special_sites::{
     read_pve_special_reg, with_pve_special_reg, with_pve_special_reg_db, PveSpecialSitesRegistry,
 };
 use crate::system_actor::SystemRegistry;
-use eve_db::{IskCents, WalletJournalEntry, WorldRepository};
+use eve_db::{IskCents, WorldRepository};
 use eve_destiny::{Ball, MovementMode};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
@@ -324,7 +324,13 @@ pub fn seed_incursion_for_constellation(
             ended_at_sec: None,
         },
     );
+    if let Some(prev) = reg.incursions.get(&constellation_id) {
+        for s in &prev.sites {
+            reg.incursion_site_participants.remove(&s.site_id);
+        }
+    }
     for s in &sites {
+        reg.incursion_site_participants.remove(&s.site_id);
         reg.incursion_site_waves.insert(
             s.site_id.clone(),
             crate::services::pve_incursion_lifecycle::IncursionSiteWaveMeta {
@@ -423,6 +429,10 @@ pub async fn process_incursion_site_completion_and_payout_core(
     }
     let now_unix = db.clock().now_unix_secs();
     let now_ft = ((now_unix + 11_644_473_600) * 10_000_000) as i64;
+    let caller_db_fleet_id = caller_char_id.and_then(|cid| {
+        db.with_snapshot(|s| s.characters.get(&cid).and_then(|c| c.fleet_id))
+    });
+    let eff_caller_fleet_id = caller_fleet_id.or(caller_db_fleet_id);
     let incursion_found = with_pve_special_reg_db(db, now_unix, |reg| {
         for (&cid, inc) in reg.incursions.iter_mut() {
             if inc.state == "Ended" || inc.state == "Withdrawing" {
@@ -478,8 +488,17 @@ pub async fn process_incursion_site_completion_and_payout_core(
                         ));
                     }
                     if let Some(killer_cid) = site.killer_char_id {
+                        let participant_allowed = site.killer_fleet_id.is_none()
+                            && eff_caller_fleet_id.is_none()
+                            && caller_char_id.is_some_and(|cid_caller| {
+                                reg.incursion_site_participants
+                                    .get(&site.site_id)
+                                    .is_some_and(|ps| ps.contains(&cid_caller))
+                            });
                         let allowed = caller_char_id == Some(killer_cid)
-                            || (site.killer_fleet_id.is_some() && site.killer_fleet_id == caller_fleet_id);
+                            || (site.killer_fleet_id.is_some()
+                                && site.killer_fleet_id == eff_caller_fleet_id)
+                            || participant_allowed;
                         if !allowed {
                             return Err(rpc_err(
                                 "KillerAttributionMismatch",
@@ -487,12 +506,19 @@ pub async fn process_incursion_site_completion_and_payout_core(
                             ));
                         }
                     }
+                    let recorded_participants = reg
+                        .incursion_site_participants
+                        .get(&site.site_id)
+                        .cloned()
+                        .unwrap_or_default();
                     return Ok((
                         cid,
                         site.solar_system_id,
                         site.boss_npc_ball_id,
                         site.site_id.clone(),
                         DVec3::from_array(site.position),
+                        site.killer_fleet_id,
+                        recorded_participants,
                     ));
                 }
             }
@@ -503,7 +529,15 @@ pub async fn process_incursion_site_completion_and_payout_core(
         ))
     })?;
 
-    let (target_cid, target_sys, boss_ball_id, matched_site_id, site_pos) = incursion_found;
+    let (
+        target_cid,
+        target_sys,
+        boss_ball_id,
+        matched_site_id,
+        site_pos,
+        site_killer_fleet_id,
+        recorded_participants,
+    ) = incursion_found;
 
     let sys_handle = systems.get_handle(target_sys).ok_or_else(|| {
         let msg = format!("Incursion site {site_id} system {target_sys} is not loaded");
@@ -526,12 +560,10 @@ pub async fn process_incursion_site_completion_and_payout_core(
         ));
     }
 
-    // Determine the participating fleet ID
-    let effective_fleet_id = caller_fleet_id.or_else(|| {
-        caller_char_id.and_then(|cid| {
-            db.with_snapshot(|s| s.characters.get(&cid).and_then(|c| c.fleet_id))
-        })
-    });
+    // Determine the participating fleet ID, prioritizing the attributed boss killer's fleet.
+    let effective_fleet_id = site_killer_fleet_id
+        .or(caller_fleet_id)
+        .or(caller_db_fleet_id);
 
     // Determine raw pilots: candidate pilots or all undocked characters in site_sys
     let raw_pilots: Vec<CharacterId> = if let Some(p) = candidate_pilots {
@@ -554,7 +586,7 @@ pub async fn process_incursion_site_completion_and_payout_core(
     unique_pilots.sort_unstable();
     unique_pilots.dedup();
 
-    // Verify each pilot: in space in site_sys, in the participating fleet, and on-grid with site
+    // Verify each pilot: in space in site_sys, in the winning fleet (or un-fleeted site contributors), and on-grid (`<= 500 km`)
     let mut verified_pilots: Vec<CharacterId> = Vec::new();
 
     for pid in unique_pilots {
@@ -566,19 +598,23 @@ pub async fn process_incursion_site_completion_and_payout_core(
             continue;
         }
 
-        // Fleet membership check:
-        // If caller/contributor is in a fleet, rewarded pilot must share that fleet.
-        // If caller/contributor is not in a fleet, only the caller themselves can be rewarded.
-        // If no contributing fleet or killer is identified, unaffiliated third-parties receive no payout.
+        // Fleet / un-fleeted contributor membership check:
+        // When a fleet won the site, reward strictly on-grid members of that fleet.
+        // When un-fleeted, reward only the un-fleeted caller or un-fleeted recorded contributors.
+        // Rival fleets and unaffiliated zero-participation bystanders receive no payout.
+        let participant_member = effective_fleet_id.is_none()
+            && candidate_pilots.is_none()
+            && ch.fleet_id.is_none()
+            && recorded_participants.contains(&pid);
         if let Some(fid) = effective_fleet_id {
             if ch.fleet_id != Some(fid) {
                 continue;
             }
         } else if let Some(cid) = caller_char_id {
-            if pid != cid {
+            if pid != cid && !participant_member {
                 continue;
             }
-        } else {
+        } else if !participant_member {
             continue;
         }
 
@@ -603,155 +639,385 @@ pub async fn process_incursion_site_completion_and_payout_core(
         }
     }
 
-    // NF-INC-OFFGRID-KILL-01:
-    // Even if verified_pilots is empty (e.g. off-grid killer or unattributed), advance/respawn wave
-    // with 0 ISK / 0 LP payout so the site does not stall without a boss ball in space!
+    // Even if verified_pilots is empty (e.g. off-grid kill or no eligible on-grid pilots),
+    // advance/respawn the wave with 0 ISK / 0 LP payout so the site does not stall.
+    let concord_corp_id: i64 = 1_000_125;
+    let effective_site_id = if !site_id.is_empty() {
+        site_id.to_string()
+    } else {
+        matched_site_id.clone()
+    };
 
-    let step_res = with_pve_special_reg_db(db, now_unix, |reg| {
-        let sim_now = crate::services::pve_special_sites::spec_now_sec(reg);
-        let inc = reg.incursions.get_mut(&target_cid).unwrap();
-        let site_idx = inc
-            .sites
-            .iter()
-            .position(|s| s.site_id == matched_site_id)
-            .unwrap();
-        if !inc.sites[site_idx].boss_destroyed
-            || reg
-                .incursion_site_waves
-                .get(&inc.sites[site_idx].site_id)
-                .is_some_and(|w| w.current_wave < w.total_waves)
-            || inc.sites[site_idx].escort_spawns.iter().any(|e| !e.destroyed)
-        {
-            return None;
+    let step_res = db.try_with_mut_snapshot(|snap| -> Result<_, BridgeRpcError> {
+        if snap.pve_special_sites.sim_clock_sec < now_unix {
+            snap.pve_special_sites.sim_clock_sec = now_unix;
         }
-        inc.sites[site_idx].boss_destroyed = false;
-        inc.sites[site_idx].killer_char_id = None;
-        inc.sites[site_idx].killer_fleet_id = None;
-        inc.sites[site_idx].completed_count += 1;
-        let stale_escorts: Vec<i64> = inc.sites[site_idx]
-            .escort_spawns
-            .iter()
-            .filter(|e| !e.destroyed)
-            .map(|e| e.npc_ball_id)
-            .collect();
-        let (b_isk, b_lp, min_pilots, opt, s_tier, delta, s_did) = (
-            inc.sites[site_idx].base_isk,
-            inc.sites[site_idx].base_concord_lp,
-            inc.sites[site_idx].min_pilots,
-            inc.sites[site_idx].max_optimal_pilots,
-            inc.sites[site_idx].tier.clone(),
-            inc.sites[site_idx].influence_delta,
-            inc.sites[site_idx].dungeon_id,
-        );
-        let meta = reg
-            .incursion_lifecycle
-            .entry(target_cid)
-            .or_insert_with(|| crate::services::pve_incursion_lifecycle::IncursionLifecycleMeta {
-                spawned_at_sec: sim_now,
-                last_site_completed_sec: sim_now,
-                last_regen_sec: sim_now,
-                withdraw_until_sec: None,
-                ended_at_sec: None,
-            });
-        meta.last_site_completed_sec = sim_now;
-        meta.last_regen_sec = sim_now;
+        let sim_now = crate::services::pve_special_sites::spec_now_sec(&snap.pve_special_sites);
 
-        let pre_state = inc.state.clone();
-        let (next_boss_ball, ms_to_spawn) = if s_tier == "Mothership" {
-            inc.influence = 0.0;
-            inc.mothership_defeated = true;
-            inc.state = "Withdrawing".into();
-            inc.lockout_until_filetime = Some(
-                now_ft
-                    + (crate::services::pve_incursion_lifecycle::INCURSION_WITHDRAWAL_DURATION_SEC
-                        as i64)
-                        * 10_000_000,
-            );
-            meta.withdraw_until_sec = Some(
-                sim_now
-                    + crate::services::pve_incursion_lifecycle::INCURSION_WITHDRAWAL_DURATION_SEC,
-            );
-            (None, None)
-        } else {
-            let next_inf = (inc.influence - delta).max(0.0);
-            inc.influence = if next_inf <= 1e-6 { 0.0 } else { next_inf };
-            let ms = if inc.influence <= 0.0 && !inc.mothership_spawned {
-                inc.mothership_spawned = true;
-                inc.state = "Mobilizing".into();
-                inc.lockout_until_filetime = Some(now_ft + 864_000_000_000);
-                inc.sites.iter().find(|s| s.tier == "Mothership").map(|s| {
-                    let escorts = s.escort_spawns.iter().map(|e| (e.npc_ball_id, e.type_id, e.offset)).collect::<Vec<_>>();
-                    (s.solar_system_id, s.boss_npc_ball_id, s.boss_type_id, DVec3::from_array(s.position), escorts)
-                })
-            } else {
-                None
-            };
-            inc.sites[site_idx].boss_npc_ball_id += 1_000;
-            let next_boss_bid = inc.sites[site_idx].boss_npc_ball_id;
-            let (next_b_tid, fresh_escorts) =
-                crate::services::pve_incursion_sites_ops::resolve_sansha_encounter_from_sde(
-                    sde,
-                    next_boss_bid,
-                    s_did,
-                    &s_tier,
-                )
-                .unwrap_or_else(|| get_sansha_encounter_composition(next_boss_bid, s_did, &s_tier));
-            inc.sites[site_idx].boss_type_id = next_b_tid;
-            let escorts: Vec<(i64, u32, [f64; 3])> = fresh_escorts
-                .iter()
-                .map(|e| (e.npc_ball_id, e.type_id, e.offset))
-                .collect();
-            inc.sites[site_idx].escort_spawns = fresh_escorts;
-            let has_wave_tracker = reg.incursion_site_waves.contains_key(&inc.sites[site_idx].site_id);
-            if has_wave_tracker {
-                reg.incursion_site_waves.insert(
-                    inc.sites[site_idx].site_id.clone(),
-                    crate::services::pve_incursion_lifecycle::IncursionSiteWaveMeta {
-                        current_wave: 1,
-                        total_waves: if s_tier == "Staging" { 2 } else { 3 },
-                    },
-                );
-            }
-            (Some((next_boss_bid, next_b_tid, escorts, !has_wave_tracker)), ms)
-        };
-        Some((
-            b_isk,
-            b_lp,
+        let (
+            base_isk,
+            base_lp,
             min_pilots,
-            opt,
-            s_tier,
-            inc.influence,
-            inc.state.clone(),
+            max_opt,
+            tier,
+            new_influence,
+            new_state,
             pre_state,
-            inc.mothership_spawned,
-            inc.mothership_defeated,
+            mothership_unlocked,
+            incursion_ended,
             next_boss_ball,
             ms_to_spawn,
             stale_escorts,
-        ))
-    });
+            ended_escort_bids,
+            const_systems,
+        ) = {
+            let reg: &mut PveSpecialSitesRegistry = &mut *snap.pve_special_sites;
+            let inc = reg.incursions.get_mut(&target_cid).ok_or_else(|| {
+                let msg = format!("Incursion constellation {target_cid} no longer exists");
+                BridgeRpcError::with_client_error(
+                    "IncursionNotFound",
+                    msg.clone(),
+                    eve_proto::ClientError::CustomInfo(msg),
+                )
+            })?;
+            if inc.state == "Ended" || inc.state == "Withdrawing" {
+                let msg = format!(
+                    "Incursion in constellation {target_cid} is already {}",
+                    inc.state
+                );
+                return Err(BridgeRpcError::with_client_error(
+                    "IncursionEnded",
+                    msg.clone(),
+                    eve_proto::ClientError::CustomInfo(msg),
+                ));
+            }
+            let site_idx = inc
+                .sites
+                .iter()
+                .position(|s| s.site_id == matched_site_id)
+                .ok_or_else(|| {
+                    let msg = format!(
+                        "Incursion site {matched_site_id} not found in constellation {target_cid}"
+                    );
+                    BridgeRpcError::with_client_error(
+                        "IncursionSiteNotFound",
+                        msg.clone(),
+                        eve_proto::ClientError::CustomInfo(msg),
+                    )
+                })?;
+            if !inc.sites[site_idx].boss_destroyed
+                || reg
+                    .incursion_site_waves
+                    .get(&inc.sites[site_idx].site_id)
+                    .is_some_and(|w| w.current_wave < w.total_waves)
+                || inc.sites[site_idx].escort_spawns.iter().any(|e| !e.destroyed)
+            {
+                let msg = format!(
+                    "Incursion site {site_id} boss wave already completed or NPC still alive"
+                );
+                return Err(BridgeRpcError::with_client_error(
+                    "IncursionSiteNpcsRemaining",
+                    msg.clone(),
+                    eve_proto::ClientError::CustomInfo(msg),
+                ));
+            }
+            inc.sites[site_idx].boss_destroyed = false;
+            inc.sites[site_idx].killer_char_id = None;
+            inc.sites[site_idx].killer_fleet_id = None;
+            inc.sites[site_idx].completed_count += 1;
+            reg.incursion_site_participants.remove(&matched_site_id);
+            let stale_escorts: Vec<i64> = inc.sites[site_idx]
+                .escort_spawns
+                .iter()
+                .filter(|e| !e.destroyed)
+                .map(|e| e.npc_ball_id)
+                .collect();
+            let (b_isk, b_lp, min_pilots, opt, s_tier, delta, s_did) = (
+                inc.sites[site_idx].base_isk,
+                inc.sites[site_idx].base_concord_lp,
+                inc.sites[site_idx].min_pilots,
+                inc.sites[site_idx].max_optimal_pilots,
+                inc.sites[site_idx].tier.clone(),
+                inc.sites[site_idx].influence_delta,
+                inc.sites[site_idx].dungeon_id,
+            );
+            let meta = reg
+                .incursion_lifecycle
+                .entry(target_cid)
+                .or_insert_with(|| crate::services::pve_incursion_lifecycle::IncursionLifecycleMeta {
+                    spawned_at_sec: sim_now,
+                    last_site_completed_sec: sim_now,
+                    last_regen_sec: sim_now,
+                    withdraw_until_sec: None,
+                    ended_at_sec: None,
+                });
+            meta.last_site_completed_sec = sim_now;
+            meta.last_regen_sec = sim_now;
 
-    let Some(step_res) = step_res else {
-        return Err(rpc_err(
-            "IncursionSiteNpcsRemaining",
-            format!("Incursion site {site_id} boss wave already completed or NPC still alive"),
-        ));
-    };
+            let pre_state = inc.state.clone();
+            let (next_boss_ball, ms_to_spawn) = if s_tier == "Mothership" {
+                inc.influence = 0.0;
+                inc.mothership_defeated = true;
+                inc.state = "Withdrawing".into();
+                inc.lockout_until_filetime = Some(
+                    now_ft
+                        + (crate::services::pve_incursion_lifecycle::INCURSION_WITHDRAWAL_DURATION_SEC
+                            as i64)
+                            * 10_000_000,
+                );
+                meta.withdraw_until_sec = Some(
+                    sim_now
+                        + crate::services::pve_incursion_lifecycle::INCURSION_WITHDRAWAL_DURATION_SEC,
+                );
+                for s in &inc.sites {
+                    reg.incursion_site_participants.remove(&s.site_id);
+                }
+                (None, None)
+            } else {
+                let next_inf = (inc.influence - delta).max(0.0);
+                inc.influence = if next_inf <= 1e-6 { 0.0 } else { next_inf };
+                let ms = if inc.influence <= 0.0 && !inc.mothership_spawned {
+                    inc.mothership_spawned = true;
+                    inc.state = "Mobilizing".into();
+                    inc.lockout_until_filetime = Some(now_ft + 864_000_000_000);
+                    inc.sites.iter().find(|s| s.tier == "Mothership").map(|s| {
+                        let escorts = s
+                            .escort_spawns
+                            .iter()
+                            .map(|e| (e.npc_ball_id, e.type_id, e.offset))
+                            .collect::<Vec<_>>();
+                        (
+                            s.solar_system_id,
+                            s.boss_npc_ball_id,
+                            s.boss_type_id,
+                            DVec3::from_array(s.position),
+                            escorts,
+                        )
+                    })
+                } else {
+                    None
+                };
+                inc.sites[site_idx].boss_npc_ball_id += 1_000;
+                let next_boss_bid = inc.sites[site_idx].boss_npc_ball_id;
+                let (next_b_tid, fresh_escorts) =
+                    crate::services::pve_incursion_sites_ops::resolve_sansha_encounter_from_sde(
+                        sde,
+                        next_boss_bid,
+                        s_did,
+                        &s_tier,
+                    )
+                    .unwrap_or_else(|| {
+                        get_sansha_encounter_composition(next_boss_bid, s_did, &s_tier)
+                    });
+                inc.sites[site_idx].boss_type_id = next_b_tid;
+                let escorts: Vec<(i64, u32, [f64; 3])> = fresh_escorts
+                    .iter()
+                    .map(|e| (e.npc_ball_id, e.type_id, e.offset))
+                    .collect();
+                inc.sites[site_idx].escort_spawns = fresh_escorts;
+                let has_wave_tracker =
+                    reg.incursion_site_waves.contains_key(&inc.sites[site_idx].site_id);
+                if has_wave_tracker {
+                    reg.incursion_site_waves.insert(
+                        inc.sites[site_idx].site_id.clone(),
+                        crate::services::pve_incursion_lifecycle::IncursionSiteWaveMeta {
+                            current_wave: 1,
+                            total_waves: if s_tier == "Staging" { 2 } else { 3 },
+                        },
+                    );
+                }
+                (Some((next_boss_bid, next_b_tid, escorts, !has_wave_tracker)), ms)
+            };
+            let (ended_escort_bids, const_systems) = if inc.mothership_defeated {
+                let bids: Vec<i64> = inc
+                    .sites
+                    .iter()
+                    .filter(|s| s.solar_system_id == target_sys)
+                    .flat_map(|s| s.escort_spawns.iter().map(|e| e.npc_ball_id))
+                    .collect();
+                let mut sys_ids = vec![inc.staging_solar_system_id, inc.hq_solar_system_id];
+                sys_ids.extend_from_slice(&inc.vanguard_solar_system_ids);
+                sys_ids.extend_from_slice(&inc.assault_solar_system_ids);
+                (bids, sys_ids)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            (
+                b_isk,
+                b_lp,
+                min_pilots,
+                opt,
+                s_tier,
+                inc.influence,
+                inc.state.clone(),
+                pre_state,
+                inc.mothership_spawned,
+                inc.mothership_defeated,
+                next_boss_ball,
+                ms_to_spawn,
+                stale_escorts,
+                ended_escort_bids,
+                const_systems,
+            )
+        };
+
+        if incursion_ended {
+            let stale: Vec<i64> = snap
+                .items
+                .iter()
+                .filter_map(|(&iid, item)| {
+                    if matches!(
+                        item.type_id,
+                        crate::services::pve_incursion_lifecycle::INCURSION_EFFECT_BEACON_VANGUARD
+                            | crate::services::pve_incursion_lifecycle::INCURSION_EFFECT_BEACON_ASSAULT
+                            | crate::services::pve_incursion_lifecycle::INCURSION_EFFECT_BEACON_HQ
+                    ) && u32::try_from(item.location_id)
+                        .is_ok_and(|sid| const_systems.contains(&sid))
+                    {
+                        Some(iid)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for iid in stale {
+                snap.items.remove(&iid);
+                snap.item_positions.remove(&iid);
+            }
+        }
+
+        for (&cid, inc) in &snap.pve_special_sites.incursions {
+            if inc.state == "Ended" {
+                snap.incursions.remove(&cid);
+            } else {
+                let mut infested = vec![inc.staging_solar_system_id];
+                for &s in &inc.vanguard_solar_system_ids {
+                    if !infested.contains(&s) {
+                        infested.push(s);
+                    }
+                }
+                for &s in &inc.assault_solar_system_ids {
+                    if !infested.contains(&s) {
+                        infested.push(s);
+                    }
+                }
+                if !infested.contains(&inc.hq_solar_system_id) {
+                    infested.push(inc.hq_solar_system_id);
+                }
+                snap.incursions.insert(
+                    cid,
+                    eve_db::IncursionRecord {
+                        constellation_id: cid,
+                        faction_id: 500_019,
+                        has_boss: inc.mothership_spawned && !inc.mothership_defeated,
+                        infested_solar_systems: infested,
+                        influence: inc.influence,
+                        staging_solar_system_id: inc.staging_solar_system_id,
+                        state: inc.state.to_lowercase(),
+                        incursion_type: "Incursion".to_string(),
+                    },
+                );
+            }
+        }
+
+        // Payout scales only with on-grid fleet size (wiki:Incursion_sites); influence does not change payouts.
+        let (pilot_isk, pilot_lp, fleet_count, fleet_scale) = if verified_pilots.is_empty() {
+            (0, 0, 0, 0.0)
+        } else {
+            let count = verified_pilots.len();
+            let eff_state = if tier == "Mothership" {
+                "Establishing"
+            } else {
+                pre_state.as_str()
+            };
+            let scale =
+                crate::services::pve_incursion_sites_ops::compute_incursion_fleet_payout_scale(
+                    count,
+                    min_pilots,
+                    max_opt,
+                    eff_state,
+                );
+            let isk = ((base_isk as f64) * scale).round() as i64;
+            let lp = ((base_lp as f64) * scale).round() as i64;
+            (isk, lp, count, scale)
+        };
+
+        if pilot_isk > 0 || pilot_lp > 0 {
+            for &pid in &verified_pilots {
+                if let Some(ch) = snap.characters.get_mut(&pid) {
+                    ch.balance = ch
+                        .balance
+                        .checked_add(IskCents::from_isk(pilot_isk))
+                        .unwrap_or(ch.balance);
+                    let new_bal = ch.balance;
+                    *ch.loyalty_points.entry(concord_corp_id).or_insert(0) += pilot_lp;
+                    let j_id = snap.append_journal(
+                        pid,
+                        "CorporateRewardPayout",
+                        IskCents::from_isk(pilot_isk),
+                        new_bal,
+                        format!("Sansha Incursion {tier} Payout ({effective_site_id})"),
+                    );
+                    snap.wallet_journal_timestamps.insert(j_id, now_unix);
+                }
+            }
+        }
+
+        {
+            let reg: &mut PveSpecialSitesRegistry = &mut *snap.pve_special_sites;
+            for &pid in &verified_pilots {
+                let next_log_id =
+                    (reg.incursion_lp_logs.values().map(|l| l.len()).sum::<usize>() as i64) + 1;
+                reg.incursion_lp_logs
+                    .entry(pid)
+                    .or_default()
+                    .push(IncursionLPLogEntry {
+                        log_id: next_log_id,
+                        character_id: pid,
+                        site_id: effective_site_id.clone(),
+                        tier: tier.clone(),
+                        constellation_id: target_cid,
+                        solar_system_id: target_sys,
+                        isk_earned: pilot_isk,
+                        concord_lp_earned: pilot_lp,
+                        fleet_size: fleet_count,
+                        fleet_scale_factor: fleet_scale,
+                        timestamp_filetime: now_ft,
+                    });
+            }
+        }
+
+        Ok((
+            pilot_isk,
+            pilot_lp,
+            fleet_count,
+            fleet_scale,
+            tier,
+            new_influence,
+            new_state,
+            mothership_unlocked,
+            incursion_ended,
+            next_boss_ball,
+            ms_to_spawn,
+            stale_escorts,
+            ended_escort_bids,
+        ))
+    })?;
 
     let (
-        base_isk,
-        base_lp,
-        min_pilots,
-        max_opt,
+        pilot_isk,
+        pilot_lp,
+        fleet_count,
+        fleet_scale,
         tier,
         new_influence,
         new_state,
-        pre_state,
         mothership_unlocked,
         incursion_ended,
         next_boss_ball,
         ms_to_spawn,
         stale_escorts,
+        ended_escort_bids,
     ) = step_res;
 
     for bid in stale_escorts {
@@ -806,124 +1072,10 @@ pub async fn process_incursion_site_completion_and_payout_core(
     }
 
     if incursion_ended {
-        let (escort_bids, const_systems): (Vec<i64>, Vec<SolarSystemId>) =
-            with_pve_special_reg_db(db, now_unix, |reg| {
-                reg.incursions
-                    .get(&target_cid)
-                    .map(|inc| {
-                        let bids = inc
-                            .sites
-                            .iter()
-                            .filter(|s| s.solar_system_id == target_sys)
-                            .flat_map(|s| s.escort_spawns.iter().map(|e| e.npc_ball_id))
-                            .collect();
-                        let mut sys_ids = vec![inc.staging_solar_system_id, inc.hq_solar_system_id];
-                        sys_ids.extend_from_slice(&inc.vanguard_solar_system_ids);
-                        sys_ids.extend_from_slice(&inc.assault_solar_system_ids);
-                        (bids, sys_ids)
-                    })
-                    .unwrap_or_default()
-            });
-        for bid in escort_bids {
+        for bid in ended_escort_bids {
             let _ = sys_handle.remove_ball(bid).await;
         }
-        db.with_mut_snapshot(|snap| {
-            let stale: Vec<i64> = snap
-                .items
-                .iter()
-                .filter_map(|(&iid, item)| {
-                    if matches!(
-                        item.type_id,
-                        crate::services::pve_incursion_lifecycle::INCURSION_EFFECT_BEACON_VANGUARD
-                            | crate::services::pve_incursion_lifecycle::INCURSION_EFFECT_BEACON_ASSAULT
-                            | crate::services::pve_incursion_lifecycle::INCURSION_EFFECT_BEACON_HQ
-                    ) && u32::try_from(item.location_id)
-                        .is_ok_and(|sid| const_systems.contains(&sid))
-                    {
-                        Some(iid)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            for iid in stale {
-                snap.items.remove(&iid);
-                snap.item_positions.remove(&iid);
-            }
-        });
     }
-
-    // Payout scales only with on-grid fleet size (wiki:Incursion_sites); influence does not change payouts.
-    let (pilot_isk, pilot_lp, fleet_count, fleet_scale) = if verified_pilots.is_empty() {
-        (0, 0, 0, 0.0)
-    } else {
-        let count = verified_pilots.len();
-        let eff_state = if tier == "Mothership" { "Establishing" } else { pre_state.as_str() };
-        let scale =
-            crate::services::pve_incursion_sites_ops::compute_incursion_fleet_payout_scale(
-                count,
-                min_pilots,
-                max_opt,
-                eff_state,
-            );
-        let isk = ((base_isk as f64) * scale).round() as i64;
-        let lp = ((base_lp as f64) * scale).round() as i64;
-        (isk, lp, count, scale)
-    };
-    let concord_corp_id: i64 = 1_000_125;
-
-    let effective_site_id = if !site_id.is_empty() {
-        site_id.to_string()
-    } else {
-        matched_site_id.clone()
-    };
-
-    if pilot_isk > 0 || pilot_lp > 0 {
-        db.with_mut_snapshot(|snap| {
-            for &pid in &verified_pilots {
-                let j_id = (snap.wallet_journal.len() as i64) + 950_000;
-                if let Some(ch) = snap.characters.get_mut(&pid) {
-                    ch.balance = ch
-                        .balance
-                        .checked_add(IskCents::from_isk(pilot_isk))
-                        .unwrap_or(ch.balance);
-                    let new_bal = ch.balance;
-                    *ch.loyalty_points.entry(concord_corp_id).or_insert(0) += pilot_lp;
-                    snap.wallet_journal.push(WalletJournalEntry {
-                        entry_id: j_id,
-                        character_id: pid,
-                        entry_type: "CorporateRewardPayout".into(),
-                        amount: IskCents::from_isk(pilot_isk),
-                        balance_after: new_bal,
-                        reason: format!("Sansha Incursion {tier} Payout ({effective_site_id})"),
-                    });
-                }
-            }
-        });
-    }
-
-    with_pve_special_reg_db(db, now_unix, |reg| {
-        for &pid in &verified_pilots {
-            let next_log_id =
-                (reg.incursion_lp_logs.values().map(|l| l.len()).sum::<usize>() as i64) + 1;
-            reg.incursion_lp_logs
-                .entry(pid)
-                .or_default()
-                .push(IncursionLPLogEntry {
-                    log_id: next_log_id,
-                    character_id: pid,
-                    site_id: effective_site_id.clone(),
-                    tier: tier.clone(),
-                    constellation_id: target_cid,
-                    solar_system_id: target_sys,
-                    isk_earned: pilot_isk,
-                    concord_lp_earned: pilot_lp,
-                    fleet_size: fleet_count,
-                    fleet_scale_factor: fleet_scale,
-                    timestamp_filetime: now_ft,
-                });
-        }
-    });
 
     Ok(IncursionCompletionResult {
         site_id: effective_site_id,
@@ -1129,7 +1281,7 @@ async fn on_incursion_boss_destroyed_core_inner(
     let now_sec = db.clock().now_unix_secs();
     let site_found = with_pve_special_reg_db(db, now_sec, |reg| {
         for inc in reg.incursions.values_mut() {
-            if inc.state == "Ended" {
+            if inc.state == "Ended" || inc.state == "Withdrawing" {
                 continue;
             }
             for site in &mut inc.sites {
@@ -1149,6 +1301,15 @@ async fn on_incursion_boss_destroyed_core_inner(
                     site.boss_destroyed = true;
                     site.killer_char_id = killer_char_id;
                     site.killer_fleet_id = killer_fleet_id;
+                    if let Some(kcid) = killer_char_id.filter(|&k| k > 0) {
+                        let participants = reg
+                            .incursion_site_participants
+                            .entry(site.site_id.clone())
+                            .or_default();
+                        if !participants.contains(&kcid) {
+                            participants.push(kcid);
+                        }
+                    }
                     if site.escort_spawns.iter().any(|e| !e.destroyed) {
                         return Some((site.site_id.clone(), false, false, true, None, killed_tid));
                     }
@@ -1158,6 +1319,15 @@ async fn on_incursion_boss_destroyed_core_inner(
                     if site.solar_system_id == solar_system_id && esc.npc_ball_id == npc_ball_id {
                         let killed_tid = (!esc.destroyed).then_some(esc.type_id);
                         esc.destroyed = true;
+                        if let Some(kcid) = killer_char_id.filter(|&k| k > 0) {
+                            let participants = reg
+                                .incursion_site_participants
+                                .entry(site.site_id.clone())
+                                .or_default();
+                            if !participants.contains(&kcid) {
+                                participants.push(kcid);
+                            }
+                        }
                         let waves_done = reg
                             .incursion_site_waves
                             .get(&site.site_id)

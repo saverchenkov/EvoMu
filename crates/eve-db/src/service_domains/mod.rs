@@ -190,6 +190,7 @@ pub fn migrate_legacy_service_state(snap: &mut WorldStateSnapshot) {
                     incursions: legacy.incursions,
                     incursion_lifecycle: legacy.incursion_lifecycle,
                     incursion_site_waves: legacy.incursion_site_waves,
+                    incursion_site_participants: Default::default(),
                     world_event_tales: legacy.world_event_tales,
                     incursion_lp_logs: legacy.incursion_lp_logs,
                     homefront_sites: legacy.homefront_sites,

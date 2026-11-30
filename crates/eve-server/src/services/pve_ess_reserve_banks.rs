@@ -1364,8 +1364,13 @@ pub fn ensure_ess_reserve_bank_not_already_unlocked(
 ) -> Result<(), BridgeRpcError> {
     let pulse_st = super::space_destiny::get_ess_reserve_pulses(snap, sys_id);
     let eff_until = pulse_st.unlocked_until_unix.max(rt_until);
-    if pulse_st.reserve_linked_character_id.is_some()
-        || (eff_until > now_unix && pulse_st.pulses_remaining > 0)
+    let window_active = eff_until > now_unix;
+    // An expired unlock window does not count as an active link even before the periodic
+    // tick sweeps stale link state.
+    let active_link =
+        pulse_st.reserve_linked_character_id.is_some() && (eff_until == 0 || window_active);
+    if active_link
+        || (window_active && pulse_st.pulses_remaining > 0)
         || (rt_until > now_unix && pulse_st.unlocked_until_unix == 0)
     {
         return Err(BridgeRpcError {
@@ -1425,6 +1430,67 @@ pub fn compute_ess_reserve_pulse_payout_cents(
 /// strictly upon link termination (`feat:pve.ess-reserve-bank-key-tiers`).
 pub async fn tick_ess_reserve_bank_links(ctx: &ServerContext, now_unix: u64) -> usize {
     let _ = super::encounter_surveillance_system::tick_ess_main_bank_links(ctx).await;
+    // Sweep expired unlocked Reserve Bank windows even when no pilot is currently linked so
+    // stale pulse/unlock fields cannot persist across window boundaries.
+    let expired_unlinked: Vec<SolarSystemId> = ctx.db.with_snapshot(|snap| {
+        let mut sids = Vec::new();
+        for (&sid, st) in &snap.mining_and_ess_state.ess_reserve_pulses {
+            if st.reserve_linked_character_id.is_some() {
+                continue;
+            }
+            let rt_until = snap
+                .combat_crimewatch_state
+                .ess_reserve_unlocked_until
+                .get(&sid)
+                .copied()
+                .unwrap_or(0);
+            let eff_until = st.unlocked_until_unix.max(rt_until);
+            if eff_until > 0 && now_unix >= eff_until {
+                sids.push(sid);
+            }
+        }
+        for (&sid, &rt_until) in &snap.combat_crimewatch_state.ess_reserve_unlocked_until {
+            if rt_until > 0
+                && now_unix >= rt_until
+                && !sids.contains(&sid)
+                && snap
+                    .mining_and_ess_state
+                    .ess_reserve_pulses
+                    .get(&sid)
+                    .map_or(true, |st| st.reserve_linked_character_id.is_none())
+            {
+                sids.push(sid);
+            }
+        }
+        sids
+    });
+    if !expired_unlinked.is_empty() {
+        ctx.db.with_mut_snapshot(|snap| {
+            for sid in expired_unlinked {
+                let mut pulse_st = super::space_destiny::get_ess_reserve_pulses(snap, sid);
+                let rt_until = snap
+                    .combat_crimewatch_state
+                    .ess_reserve_unlocked_until
+                    .get(&sid)
+                    .copied()
+                    .unwrap_or(0);
+                let eff_until = pulse_st.unlocked_until_unix.max(rt_until);
+                if pulse_st.reserve_linked_character_id.is_none()
+                    && eff_until > 0
+                    && now_unix >= eff_until
+                {
+                    pulse_st.unlocked_until_unix = 0;
+                    pulse_st.pulses_remaining = 0;
+                    pulse_st.pulses_total = 0;
+                    pulse_st.last_pulse_sec = None;
+                    super::space_destiny::set_ess_reserve_pulses(snap, sid, &pulse_st);
+                    snap.combat_crimewatch_state
+                        .ess_reserve_unlocked_until
+                        .remove(&sid);
+                }
+            }
+        });
+    }
     let active_systems: Vec<(SolarSystemId, CharacterId)> = ctx.db.with_snapshot(|snap| {
         snap.mining_and_ess_state
             .ess_reserve_pulses
@@ -1457,19 +1523,37 @@ pub async fn tick_ess_reserve_bank_links(ctx: &ServerContext, now_unix: u64) -> 
             }
         }
         if !range_ok {
-            let severed = ctx.db.with_mut_snapshot(|snap| {
+            let (severed, expired_cleared) = ctx.db.with_mut_snapshot(|snap| {
                 let mut pulse_st = super::space_destiny::get_ess_reserve_pulses(snap, sys_id);
                 if pulse_st.reserve_linked_character_id != Some(char_id) {
-                    return false;
+                    return (false, false);
                 }
+                let rt_until = snap
+                    .combat_crimewatch_state
+                    .ess_reserve_unlocked_until
+                    .get(&sys_id)
+                    .copied()
+                    .unwrap_or(0);
+                let eff_until = pulse_st.unlocked_until_unix.max(rt_until);
+                let window_expired = eff_until > 0 && now_unix >= eff_until;
                 pulse_st.reserve_linked_character_id = None;
                 pulse_st.reserve_link_started_tick = None;
                 pulse_st.link_started_unix = None;
+                if pulse_st.pulses_remaining == 0 || window_expired {
+                    pulse_st.unlocked_until_unix = 0;
+                    pulse_st.pulses_remaining = 0;
+                    pulse_st.pulses_total = 0;
+                    pulse_st.last_pulse_sec = None;
+                    snap.combat_crimewatch_state
+                        .ess_reserve_unlocked_until
+                        .remove(&sys_id);
+                }
                 super::space_destiny::set_ess_reserve_pulses(snap, sys_id, &pulse_st);
-                true
+                (true, window_expired)
             });
             if severed {
-                super::notify_emitters_combat_ess_progression::emit_reserve_bank_player_link_disconnected(ctx, char_id, sys_id, 1);
+                let disconnect_reason = if expired_cleared { 0 } else { 1 };
+                super::notify_emitters_combat_ess_progression::emit_reserve_bank_player_link_disconnected(ctx, char_id, sys_id, disconnect_reason);
             }
             continue;
         }
@@ -1522,13 +1606,14 @@ pub async fn tick_ess_reserve_bank_links(ctx: &ServerContext, now_unix: u64) -> 
                         ch.balance = ch.balance.checked_add(IskCents(p)).unwrap_or(ch.balance);
                         let bal_after = ch.balance;
                         last_bal_wire = Some(bal_after.to_wire_f64());
-                        snap.append_journal(
+                        let j_id = snap.append_journal(
                             char_id,
                             "ESSReserveBankPayout",
                             IskCents(p),
                             bal_after,
                             format!("ESS Reserve Bank pulse payout in system {sys_id}"),
                         );
+                        snap.wallet_journal_timestamps.insert(j_id, anchor);
                     }
                     payouts.push((IskCents(p).to_wire_f64(), anchor));
                 }
@@ -1545,6 +1630,9 @@ pub async fn tick_ess_reserve_bank_links(ctx: &ServerContext, now_unix: u64) -> 
                     pulse_st.link_started_unix = None;
                     if pulse_st.pulses_remaining == 0 || window_expired {
                         pulse_st.unlocked_until_unix = 0;
+                        pulse_st.pulses_remaining = 0;
+                        pulse_st.pulses_total = 0;
+                        pulse_st.last_pulse_sec = None;
                         snap.combat_crimewatch_state
                             .ess_reserve_unlocked_until
                             .remove(&sys_id);

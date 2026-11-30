@@ -483,6 +483,19 @@ pub async fn handle(
                 crate::services::pve_ess_reserve_banks::ensure_ess_reserve_bank_not_already_unlocked(
                     snap, sys_id, now_unix, rt_until,
                 )?;
+                let reserve_bal_cents = snap
+                    .system_states
+                    .get(&sys_id)
+                    .map(|s| s.ess_reserve_bank.0)
+                    .unwrap_or(0);
+                if reserve_bal_cents <= 0 {
+                    let msg = format!("ESS Reserve Bank in system {sys_id} is empty");
+                    return Err(BridgeRpcError::with_client_error(
+                        "EssBankEmpty",
+                        msg.clone(),
+                        eve_proto::ClientError::CustomInfo(msg),
+                    ));
+                }
                 let (key_item_id, key_type_id, duration_mins) =
                     crate::services::encounter_surveillance_system::select_valid_ess_reserve_key_in_cargo(
                         &ctx.sde, snap, char_id, ship_id, sys_id, key_item_id_arg,
@@ -503,6 +516,7 @@ pub async fn handle(
                 })?;
                 let pulses = duration_mins as u32;
                 let unlock_until = now_unix + (duration_mins as u64) * 60;
+                let prev_linked_char = get_ess_reserve_pulses(snap, sys_id).reserve_linked_character_id;
                 let pulse_st = EssReservePulseState {
                     pulses_total: pulses,
                     pulses_remaining: pulses,
@@ -516,10 +530,18 @@ pub async fn handle(
                 snap.combat_crimewatch_state
                     .ess_reserve_unlocked_until
                     .insert(sys_id, unlock_until);
-                Ok((key_type_id, duration_mins, unlock_until))
+                Ok((key_type_id, duration_mins, unlock_until, prev_linked_char))
             });
             match res {
-                Ok((key_type_id, duration_mins, unlock_until)) => {
+                Ok((key_type_id, duration_mins, unlock_until, prev_linked_char)) => {
+                    if let Some(prev_cid) = prev_linked_char {
+                        crate::services::notify_emitters_combat_ess_progression::emit_reserve_bank_player_link_disconnected(
+                            ctx,
+                            prev_cid,
+                            sys_id,
+                            0,
+                        );
+                    }
                     let reg_id = ctx.sde.solar_systems.get(&sys_id).map(|s| s.region_id as i64).unwrap_or(0);
                     let unlock_payload = PyRep::keyval([
                         ("regionID", PyRep::Integer(reg_id)),

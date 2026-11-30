@@ -312,6 +312,7 @@ pub fn spawn_incursion_site_in_role_system(
             locked,
             pos,
         );
+        reg.incursion_site_participants.remove(&entry.site_id);
         reg.incursion_site_waves.insert(
             entry.site_id.clone(),
             IncursionSiteWaveMeta {
@@ -625,6 +626,7 @@ pub fn advance_incursion_lifecycles(ctx: &ServerContext) {
             let mut despawn = Vec::new();
             let mut ended_list = Vec::new();
             let mut regen_list = Vec::new();
+            let mut participant_sites_to_clear = Vec::new();
             let mut latest_ended_sec: u64 = 0;
             let mut latest_spawned_sec: u64 = 0;
 
@@ -665,6 +667,7 @@ pub fn advance_incursion_lifecycles(ctx: &ServerContext) {
                         latest_ended_sec = latest_ended_sec.max(now_sec);
                         ended_list.push((cid, inc.tale_id));
                         for s in &inc.sites {
+                            participant_sites_to_clear.push(s.site_id.clone());
                             despawn.push((s.solar_system_id, s.boss_npc_ball_id));
                             for esc in &s.escort_spawns {
                                 despawn.push((s.solar_system_id, esc.npc_ball_id));
@@ -689,6 +692,7 @@ pub fn advance_incursion_lifecycles(ctx: &ServerContext) {
                         inc.mothership_spawned = false;
                         inc.state = "Established".into();
                         if let Some(ms) = inc.sites.iter_mut().find(|s| s.tier == "Mothership") {
+                            participant_sites_to_clear.push(ms.site_id.clone());
                             despawn.push((ms.solar_system_id, ms.boss_npc_ball_id));
                             for esc in &ms.escort_spawns {
                                 despawn.push((ms.solar_system_id, esc.npc_ball_id));
@@ -706,6 +710,9 @@ pub fn advance_incursion_lifecycles(ctx: &ServerContext) {
                         }
                     }
                 }
+            }
+            for sid in participant_sites_to_clear {
+                reg.incursion_site_participants.remove(&sid);
             }
 
         // Respawn cadence: maintain TARGET_ACTIVE_INCURSIONS once cooldown elapses after an incursion ends

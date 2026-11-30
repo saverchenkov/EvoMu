@@ -2892,3 +2892,159 @@ async fn ess_gate_force_decloak_preserves_concurrent_shield_armor_cap_tackle_and
     assert_eq!(post_invuln_cs.undock_invulnerable_remaining_ticks, 19);
     assert_eq!(post_invuln_cs.warp_exit_invulnerable_remaining_ticks, 7);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ess_reserve_bank_expiry_clears_unlock_window_and_unlinked_state() {
+    let sde = shared_sde();
+    let null_sys: SolarSystemId = sde
+        .solar_systems
+        .values()
+        .filter(|s| s.solar_system_id < 31_000_000 && s.security_status <= 0.0)
+        .min_by_key(|s| s.solar_system_id)
+        .map(|s| s.solar_system_id)
+        .expect("SDE has K-space null-sec system");
+    let char_id: i64 = 90_050_399;
+    let ship_id: i64 = 1_050_300_399;
+    let beacon_id = ESS_BEACON_ID_BASE + i64::from(null_sys);
+    let now_unix = 1_775_800_000_u64;
+
+    let db = Arc::new(WorldRepository::new_empty());
+    db.provision_gm_account("ess_expiry_pilot", "pw", char_id, "EssExpiryPilot");
+    db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = null_sys;
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.active_ship_id = ship_id;
+            ch.balance = eve_db::IskCents::from_isk(10_000);
+        }
+        snap.system_states.insert(
+            null_sys,
+            SystemDynamicState {
+                solar_system_id: null_sys,
+                ess_reserve_bank: eve_db::IskCents(1_500_000_000),
+                ..SystemDynamicState::default()
+            },
+        );
+        let unlock_until = now_unix + 100;
+        let pulse_st = crate::services::space_destiny::EssReservePulseState {
+            pulses_total: 15,
+            pulses_remaining: 15,
+            last_pulse_sec: None,
+            reserve_linked_character_id: Some(char_id),
+            reserve_link_started_tick: Some(1),
+            link_started_unix: Some(now_unix),
+            unlocked_until_unix: unlock_until,
+        };
+        crate::services::space_destiny::set_ess_reserve_pulses(snap, null_sys, &pulse_st);
+        snap.combat_crimewatch_state
+            .ess_reserve_unlocked_until
+            .insert(null_sys, unlock_until);
+    });
+
+    let ctx = ServerContext::with_sde_and_repository(sde, db);
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(now_unix)));
+    let uid = ctx.db.with_snapshot(|s| s.characters[&char_id].user_id);
+    ctx.db
+        .acquire_online_lock(uid, 93_399, Some(char_id), true, now_unix)
+        .expect("register online session for disconnect notification");
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let sys_handle = ctx.systems.get_or_spawn(null_sys);
+    let _ = sys_handle
+        .spawn_ball(Ball {
+            id: beacon_id,
+            type_id: ESS_BEACON_TYPE_ID,
+            position: glam::DVec3::ZERO,
+            velocity: glam::DVec3::ZERO,
+            max_velocity: 0.0,
+            inertia: 1.0,
+            mass: 10_000_000.0,
+            radius: 1_500.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Stop,
+        })
+        .await;
+    let _ = sys_handle
+        .spawn_ball(Ball {
+            id: ship_id,
+            type_id: 587,
+            position: glam::DVec3::new(1_000.0, 0.0, 0.0),
+            velocity: glam::DVec3::ZERO,
+            max_velocity: 300.0,
+            inertia: 1.0,
+            mass: 1_000_000.0,
+            radius: 40.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Stop,
+        })
+        .await;
+
+    // 1. One pulse completes cleanly before the unlock window expires.
+    assert_eq!(tick_ess_reserve_bank_links(&ctx, now_unix + 60).await, 1);
+    let _ = ctx.drain_notifications_for_char(char_id);
+    ctx.db.with_snapshot(|snap| {
+        let pst = crate::services::space_destiny::get_ess_reserve_pulses(snap, null_sys);
+        assert_eq!(pst.pulses_remaining, 14);
+        assert_eq!(pst.unlocked_until_unix, now_unix + 100);
+    });
+
+    // 2. Advancing past expiry sweeps link & zeros all unlock/pulse fields cleanly.
+    assert_eq!(tick_ess_reserve_bank_links(&ctx, now_unix + 105).await, 0);
+    let notices = ctx.drain_notifications_for_char(char_id);
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.event == "OnReserveBankPlayerLinkDisconnected"),
+        "expected disconnect notice on expired reserve link: {notices:?}"
+    );
+    ctx.db.with_snapshot(|snap| {
+        let pst = crate::services::space_destiny::get_ess_reserve_pulses(snap, null_sys);
+        assert_eq!(pst.reserve_linked_character_id, None);
+        assert_eq!(pst.unlocked_until_unix, 0);
+        assert_eq!(pst.pulses_remaining, 0);
+        assert_eq!(pst.pulses_total, 0);
+        assert_eq!(pst.last_pulse_sec, None);
+        assert_eq!(
+            snap.combat_crimewatch_state
+                .ess_reserve_unlocked_until
+                .get(&null_sys)
+                .copied(),
+            None
+        );
+        assert!(
+            ensure_ess_reserve_bank_not_already_unlocked(snap, null_sys, now_unix + 105, 0).is_ok()
+        );
+    });
+
+    // 3. Expired unlinked unlock state is also swept when nobody is linked.
+    ctx.db.with_mut_snapshot(|snap| {
+        let unlock_until = now_unix + 200;
+        let pulse_st = crate::services::space_destiny::EssReservePulseState {
+            pulses_total: 15,
+            pulses_remaining: 9,
+            last_pulse_sec: None,
+            reserve_linked_character_id: None,
+            reserve_link_started_tick: None,
+            link_started_unix: None,
+            unlocked_until_unix: unlock_until,
+        };
+        crate::services::space_destiny::set_ess_reserve_pulses(snap, null_sys, &pulse_st);
+        snap.combat_crimewatch_state
+            .ess_reserve_unlocked_until
+            .insert(null_sys, unlock_until);
+    });
+    let _ = tick_ess_reserve_bank_links(&ctx, now_unix + 205).await;
+    ctx.db.with_snapshot(|snap| {
+        let pst = crate::services::space_destiny::get_ess_reserve_pulses(snap, null_sys);
+        assert_eq!(pst.unlocked_until_unix, 0);
+        assert_eq!(pst.pulses_remaining, 0);
+        assert_eq!(pst.pulses_total, 0);
+        assert_eq!(
+            snap.combat_crimewatch_state
+                .ess_reserve_unlocked_until
+                .get(&null_sys)
+                .copied(),
+            None
+        );
+    });
+}
