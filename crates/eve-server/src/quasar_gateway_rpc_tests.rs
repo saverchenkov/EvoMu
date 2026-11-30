@@ -680,3 +680,928 @@ fn get_names_by_user_encodes_descriptor_checked_characters_empty_and_rejects_una
     .expect_err("missing descriptor must surface internal error tuple");
     assert_eq!(missing_desc_err.0, STATUS_INTERNAL_ERROR);
 }
+
+#[test]
+fn with_db_routes_per_request_db_across_handlers_progression_cosmetics_and_sinks() {
+    let reg = QuasarDescriptorRegistry::open_default().expect("open default descriptor DB");
+    let root_db = Arc::new(WorldRepository::with_demo_seed());
+    let alt_db = Arc::new(WorldRepository::with_demo_seed());
+    let router = PublicGatewayRouter::new(Arc::clone(&reg), Arc::clone(&root_db), shared_sde());
+    let now = 1_760_000_000u64;
+
+    // Seed a character, active ship, and corp logo entitlement exclusively in `alt_db`.
+    let uid = 77_701_u64;
+    let cid = 90_777_001_i64;
+    let ship_id = 10_777_001_i64;
+    let (corp_id, ship_tid) = alt_db.with_mut_snapshot(|snap| {
+        let mut ch = snap
+            .characters
+            .get(&90_000_001)
+            .expect("demo character 90_000_001")
+            .clone();
+        let mut ship = snap
+            .items
+            .get(&ch.active_ship_id)
+            .expect("demo active ship")
+            .clone();
+        let corp = ch.corporation_id;
+        let tid = ship.type_id;
+        ch.character_id = cid;
+        ch.user_id = uid;
+        ch.name = "AltDbPilot".into();
+        ch.active_ship_id = ship_id;
+        ship.item_id = ship_id;
+        ship.owner_id = cid;
+        snap.characters.insert(cid, ch);
+        snap.items.insert(ship_id, ship);
+        (corp, tid)
+    });
+    crate::services::quasar_auth_user::with_identity_store(&alt_db, |id| {
+        id.char_corp_logo_ships
+            .entry(cid as u64)
+            .or_default()
+            .push(ship_tid as u64);
+    });
+
+    // Install DB sinks and a custom `register_db_handler` on `router` before cloning with `with_db`.
+    let macho_events: Arc<std::sync::Mutex<Vec<(bool, String, usize)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    {
+        let events = Arc::clone(&macho_events);
+        let alt_ref = Arc::clone(&alt_db);
+        *router.macho_notify_db_sink.write().unwrap() = Some(Arc::new(
+            move |db, _target, event, _id_type, args| {
+                events.lock().unwrap().push((
+                    Arc::ptr_eq(db, &alt_ref),
+                    event.to_string(),
+                    args.len(),
+                ));
+            },
+        ));
+    }
+
+    let ui_events: Arc<std::sync::Mutex<Vec<(bool, String)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    {
+        let events = Arc::clone(&ui_events);
+        let alt_ref = Arc::clone(&alt_db);
+        *router.ui_view_activated_db_sink.write().unwrap() = Some(Arc::new(
+            move |db, _session, view| {
+                events
+                    .lock()
+                    .unwrap()
+                    .push((Arc::ptr_eq(db, &alt_ref), view.to_string()));
+            },
+        ));
+    }
+
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+    let probe_saw_alt_db = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let calls = Arc::clone(&probe_calls);
+        let saw_alt = Arc::clone(&probe_saw_alt_db);
+        let alt_ref = Arc::clone(&alt_db);
+        router.register_db_handler(
+            "eve_public.test.PerRequestDbProbeRequest",
+            Arc::new(move |_ctx, req_db, _any, _dyn_msg| {
+                calls.fetch_add(1, AtomicOrdering::SeqCst);
+                if Arc::ptr_eq(req_db, &alt_ref) {
+                    saw_alt.store(true, AtomicOrdering::SeqCst);
+                }
+                req_db.with_mut_snapshot(|s| {
+                    s.quasar_state_blobs
+                        .insert("t16a_probe_blob".into(), "written_to_req_db".into());
+                });
+                Ok(GoogleEmpty.to_any())
+            }),
+        );
+    }
+
+    let alt_router = router.with_db(Arc::clone(&alt_db));
+
+    // O(1) shallow handle sharing across `router` and `alt_router`.
+    assert!(Arc::ptr_eq(&alt_router.db, &alt_db));
+    assert!(!Arc::ptr_eq(&alt_router.db, &root_db));
+    assert!(Arc::ptr_eq(&alt_router.db_handlers, &router.db_handlers));
+    assert!(Arc::ptr_eq(&alt_router.handlers, &router.handlers));
+    assert!(Arc::ptr_eq(&alt_router.idempotency_cache, &router.idempotency_cache));
+    assert!(Arc::ptr_eq(&alt_router.macho_notify_db_sink, &router.macho_notify_db_sink));
+    assert!(Arc::ptr_eq(&alt_router.ui_view_activated_db_sink, &router.ui_view_activated_db_sink));
+    assert!(Arc::ptr_eq(&alt_router.rehydrate_hooks, &router.rehydrate_hooks));
+    assert!(Arc::ptr_eq(&alt_router.sync_hooks, &router.sync_hooks));
+
+    let sess_pre = make_session(Some(uid), None, None, service_roles::ROLE_PLAYER_DEFAULT);
+    let sess_char = make_session(
+        Some(uid),
+        Some(cid),
+        Some(corp_id),
+        service_roles::ROLE_PLAYER_DEFAULT,
+    );
+
+    // 1. Direct `register_db_handler` on `router` dispatches with `&alt_db` when called on `alt_router`,
+    //    and shares `idempotency_cache` across `router` and `alt_router`.
+    let probe_rsp = alt_router.handle_public_request(
+        &sess_char,
+        &make_pub_req("eve_public.test.PerRequestDbProbeRequest", Vec::new(), None),
+        Some(b"t16a-idem-1".to_vec()),
+        false,
+        now,
+    );
+    assert_eq!(probe_rsp.status_code, STATUS_OK);
+    assert!(probe_saw_alt_db.load(AtomicOrdering::SeqCst));
+    assert_eq!(probe_calls.load(AtomicOrdering::SeqCst), 1);
+    assert_eq!(
+        alt_db.with_snapshot(|s| s.quasar_state_blobs.get("t16a_probe_blob").cloned()),
+        Some("written_to_req_db".to_string())
+    );
+    assert_eq!(
+        root_db.with_snapshot(|s| s.quasar_state_blobs.get("t16a_probe_blob").cloned()),
+        None
+    );
+    let cached_rsp = router.handle_public_request(
+        &sess_char,
+        &make_pub_req("eve_public.test.PerRequestDbProbeRequest", Vec::new(), None),
+        Some(b"t16a-idem-1".to_vec()),
+        false,
+        now,
+    );
+    assert_eq!(cached_rsp.status_code, STATUS_OK);
+    assert_eq!(
+        probe_calls.load(AtomicOrdering::SeqCst),
+        1,
+        "shared idempotency_cache must deduplicate replay across root and alt routers"
+    );
+
+    // 2. Builtin `GetNamesByUserRequest` reads from `alt_db` on `alt_router` while `router` sees empty `root_db`.
+    let alt_names_rsp = alt_router.handle_public_request(
+        &sess_pre,
+        &make_pub_req("eve_public.character.GetNamesByUserRequest", Vec::new(), None),
+        None,
+        false,
+        now,
+    );
+    assert_eq!(alt_names_rsp.status_code, STATUS_OK);
+    let alt_names_payload = alt_names_rsp.payload.expect("alt GetNamesByUserResponse");
+    let alt_names_decoded = reg
+        .decode_dynamic("eve_public.character.GetNamesByUserResponse", &alt_names_payload.value)
+        .expect("decode alt GetNamesByUserResponse");
+    let DynamicValue::Repeated(entries) = alt_names_decoded
+        .get(1)
+        .expect("alt_db character list present")
+    else {
+        panic!("expected repeated characters in alt GetNamesByUserResponse");
+    };
+    assert_eq!(entries.len(), 1);
+    let root_names_rsp = router.handle_public_request(
+        &sess_pre,
+        &make_pub_req("eve_public.character.GetNamesByUserRequest", Vec::new(), None),
+        None,
+        false,
+        now,
+    );
+    assert_eq!(root_names_rsp.status_code, STATUS_OK);
+    let root_names_payload = root_names_rsp.payload.expect("root GetNamesByUserResponse");
+    let root_names_decoded = reg
+        .decode_dynamic("eve_public.character.GetNamesByUserResponse", &root_names_payload.value)
+        .expect("decode root GetNamesByUserResponse");
+    assert_eq!(root_names_decoded.get(1), None);
+
+    // 3. Progression handler (`dailygoal.api.GetAllCurrentRequest`) writes to `alt_db` only
+    //    while sharing in-memory `DailyGoalManager` state across `router` and `alt_router`.
+    let goals_rsp = alt_router.handle_public_request(
+        &sess_char,
+        &make_pub_req("eve_public.dailygoal.api.GetAllCurrentRequest", Vec::new(), None),
+        None,
+        false,
+        now,
+    );
+    assert_eq!(goals_rsp.status_code, STATUS_OK);
+    assert!(
+        router
+            .progression
+            .daily_goals
+            .character_goals
+            .read()
+            .unwrap()
+            .contains_key(&(cid as u32)),
+        "ProgressionManagers::with_db must share character_goals memory with root router"
+    );
+    let cid_str = cid.to_string();
+    assert!(alt_db.with_snapshot(|s| {
+        s.quasar_state_blobs
+            .get("quasar_daily_goals")
+            .is_some_and(|j| j.contains(&cid_str))
+    }));
+    assert!(!root_db.with_snapshot(|s| {
+        s.quasar_state_blobs
+            .get("quasar_daily_goals")
+            .is_some_and(|j| j.contains(&cid_str))
+    }));
+
+    // 4. Cosmetics handler (`cosmetic.ship.logo.DisplayRequest`) writes to `alt_db` only
+    //    and routes Macho notifications through `macho_notify_db_sink` with `&alt_db`.
+    let disp_req = eve_proto::pb::message("eve_public.cosmetic.ship.logo.DisplayRequest")
+        .set("id.ship.sequential", ship_id as u64)
+        .set("id.index", 0i32)
+        .set(
+            "attr.corporation",
+            eve_proto::pb::message("eve_public.cosmetic.ship.logo.Corporation"),
+        )
+        .must_encode();
+    let logo_rsp = alt_router.handle_public_request(
+        &sess_char,
+        &make_pub_req("eve_public.cosmetic.ship.logo.DisplayRequest", disp_req, None),
+        None,
+        false,
+        now,
+    );
+    assert_eq!(logo_rsp.status_code, STATUS_OK);
+    let ship_str = ship_id.to_string();
+    assert!(alt_db.with_snapshot(|s| {
+        s.quasar_state_blobs
+            .get("quasar_cosmetics_live")
+            .is_some_and(|j| j.contains(&ship_str))
+    }));
+    assert!(!root_db.with_snapshot(|s| {
+        s.quasar_state_blobs
+            .get("quasar_cosmetics_live")
+            .is_some_and(|j| j.contains(&ship_str))
+    }));
+    {
+        let recorded = macho_events.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded.iter().all(|(is_alt, _, _)| *is_alt));
+        assert_eq!(recorded[0].1, "OnShipCosmeticChanged");
+        assert_eq!(recorded[1].1, "OnShipCosmeticsChanged");
+    }
+
+    // 5. `publish_event` routes `generic_ui.view.Activated` through `ui_view_activated_db_sink` with `&alt_db`.
+    let activated_wire = WireMessage {
+        fields: vec![WireField {
+            field_number: 1,
+            value: WireValue::LengthDelimited(b"hangar".to_vec()),
+        }],
+    }
+    .encode();
+    let activated_event = EvePublicEvent {
+        payload: Some(GoogleAny {
+            type_url: format!("{TYPE_GOOGLEAPIS_PREFIX}eve_public.app.eveonline.generic_ui.view.Activated"),
+            value: activated_wire,
+        }),
+        ..Default::default()
+    };
+    alt_router.publish_event(&sess_char, activated_event, now);
+    assert_eq!(*ui_events.lock().unwrap(), vec![(true, "hangar".to_string())]);
+
+    // 6. `sync_all_to_db` and `rehydrate_all_from_db` execute `sync_hooks` and `rehydrate_hooks`
+    //    against `alt_router.db` (`alt_db`) rather than startup `root_db`.
+    root_db.with_mut_snapshot(|s| {
+        s.quasar_state_blobs.remove("quasar_cosmetics_live");
+    });
+    alt_db.with_mut_snapshot(|s| {
+        s.quasar_state_blobs.remove("quasar_cosmetics_live");
+    });
+    alt_router.sync_all_to_db();
+    assert!(
+        alt_db.with_snapshot(|s| {
+            s.quasar_state_blobs
+                .get("quasar_cosmetics_live")
+                .is_some_and(|j| j.contains(&ship_str))
+        }),
+        "sync_all_to_db must flush live cosmetics state through sync_hooks to alt_db"
+    );
+    assert!(
+        !root_db.with_snapshot(|s| s.quasar_state_blobs.contains_key("quasar_cosmetics_live")),
+        "alt_router.sync_all_to_db must not touch root_db"
+    );
+
+    let mut root_cos = crate::services::quasar_cosmetics_services::QuasarCosmeticsStateData::default();
+    root_cos.equipped_titles.insert(cid as u32, 0x1122_3344_u64);
+    let root_cos_json = serde_json::to_string(&root_cos).unwrap();
+    let mut alt_cos = crate::services::quasar_cosmetics_services::QuasarCosmeticsStateData::default();
+    alt_cos.equipped_titles.insert(cid as u32, 0x7788_99AA_u64);
+    let alt_cos_json = serde_json::to_string(&alt_cos).unwrap();
+    root_db.with_mut_snapshot(|s| {
+        s.quasar_state_blobs.insert("quasar_cosmetics".into(), root_cos_json.clone());
+    });
+    alt_db.with_mut_snapshot(|s| {
+        s.quasar_state_blobs.insert("quasar_cosmetics".into(), alt_cos_json);
+    });
+    alt_router.rehydrate_all_from_db();
+    let title_rsp = alt_router.handle_public_request(
+        &sess_char,
+        &make_pub_req(
+            "eve_public.cosmetic.character.title.api.GetEquippedForCharacterRequest",
+            Vec::new(),
+            None,
+        ),
+        None,
+        false,
+        now,
+    );
+    assert_eq!(title_rsp.status_code, STATUS_OK);
+    let title_bytes = title_rsp.payload.expect("GetEquippedForCharacterResponse payload").value;
+    let alt_title_tail = 0x7788_99AA_u64.to_be_bytes();
+    let root_title_tail = 0x1122_3344_u64.to_be_bytes();
+    assert!(
+        title_bytes.windows(alt_title_tail.len()).any(|w| w == alt_title_tail),
+        "rehydrate_all_from_db must load quasar_cosmetics from alt_db"
+    );
+    assert!(
+        !title_bytes.windows(root_title_tail.len()).any(|w| w == root_title_tail),
+        "rehydrate_all_from_db must not load quasar_cosmetics from root_db"
+    );
+    assert_eq!(
+        root_db.with_snapshot(|s| s.quasar_state_blobs.get("quasar_cosmetics").cloned()),
+        Some(root_cos_json),
+        "alt_router.rehydrate_all_from_db must leave root_db untouched"
+    );
+
+    // 7. Paired legacy sink override compatibility (`install_macho_notify_sink` + legacy test spy / None):
+    //    when `macho_notify_sink` equals `paired_legacy_macho_notify_sink`, `db_sink` handles delivery;
+    //    overriding `macho_notify_sink` with `Some(spy)` routes to `spy`, and `None` disables emission.
+    macho_events.lock().unwrap().clear();
+    let paired_legacy: MachoNotifySink = Arc::new(|_, _, _, _| {});
+    *router.paired_legacy_macho_notify_sink.write().unwrap() = Some(Arc::clone(&paired_legacy));
+    *router.macho_notify_sink.write().unwrap() = Some(paired_legacy);
+    emit_macho_notification_with_db(
+        &alt_router.macho_notify_db_sink,
+        &alt_router.macho_notify_sink,
+        &alt_router.paired_legacy_macho_notify_sink,
+        &alt_router.db,
+        crate::router::NotificationTarget::Character(cid),
+        "OnShipCosmeticChanged",
+        "charid",
+        vec![PyRep::Integer(1)],
+    );
+    assert_eq!(macho_events.lock().unwrap().len(), 1);
+
+    let spy_events: Arc<std::sync::Mutex<Vec<(String, Vec<PyRep>)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let spy_events_cl = Arc::clone(&spy_events);
+    *router.macho_notify_sink.write().unwrap() = Some(Arc::new(move |_t, ev, _id_ty, args| {
+        spy_events_cl.lock().unwrap().push((ev.to_string(), args));
+    }));
+    emit_macho_notification_with_db(
+        &alt_router.macho_notify_db_sink,
+        &alt_router.macho_notify_sink,
+        &alt_router.paired_legacy_macho_notify_sink,
+        &alt_router.db,
+        crate::router::NotificationTarget::Character(cid),
+        "OnShipCosmeticChanged",
+        "charid",
+        vec![PyRep::Integer(2)],
+    );
+    assert_eq!(macho_events.lock().unwrap().len(), 1);
+    assert_eq!(
+        *spy_events.lock().unwrap(),
+        vec![("OnShipCosmeticChanged".to_string(), vec![PyRep::Integer(2)])]
+    );
+
+    *router.macho_notify_sink.write().unwrap() = None;
+    emit_macho_notification_with_db(
+        &alt_router.macho_notify_db_sink,
+        &alt_router.macho_notify_sink,
+        &alt_router.paired_legacy_macho_notify_sink,
+        &alt_router.db,
+        crate::router::NotificationTarget::Character(cid),
+        "OnShipCosmeticChanged",
+        "charid",
+        vec![PyRep::Integer(3)],
+    );
+    assert_eq!(macho_events.lock().unwrap().len(), 1);
+    assert_eq!(spy_events.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn with_db_preserves_cosmetics_revocations_strips_redemptions_settlements_and_purges_across_dbs() {
+    use crate::services::quasar_cosmetics_live::{
+        enabled_cosmetics_dict_from_snapshot, prune_revoked_logo_entitlement_with_db,
+        strip_ship_cosmetics_for_ships, CosmeticsLiveData,
+    };
+    const LIVE_BLOB_KEY: &str = "quasar_cosmetics_live";
+    use crate::services::quasar_cosmetics_market::BLOB_KEY as MARKET_BLOB_KEY;
+    use crate::services::quasar_cosmetics_market_types::CosmeticsMarketData;
+    use crate::services::quasar_cosmetics_skinr::{
+        settle_completed_skinr_jobs_for_db, SkinrCosmeticsData, SkinrCosmeticsState,
+        SkinrStaticCatalog, SKINR_BLOB_KEY,
+    };
+    use eve_db::{InventoryFlag, InventoryItemRecord, TrainedSkillRecord};
+
+    let reg = QuasarDescriptorRegistry::open_default().expect("open default descriptor DB");
+    let root_db = Arc::new(WorldRepository::with_demo_seed());
+    let alt_db = Arc::new(WorldRepository::with_demo_seed());
+    let sde = shared_sde();
+    let router = PublicGatewayRouter::new(Arc::clone(&reg), Arc::clone(&root_db), Arc::clone(&sde));
+    let alt_router = router.with_db(Arc::clone(&alt_db));
+    let now = 1_760_000_000u64;
+
+    let uid_alt = 77_801_u64;
+    let cid_alt = 90_778_001_i64;
+    let ship_alt = 10_778_001_i64;
+    let (corp_alt, ship_tid) = alt_db.with_mut_snapshot(|snap| {
+        let mut ch = snap
+            .characters
+            .get(&90_000_001)
+            .expect("demo character 90_000_001")
+            .clone();
+        let mut ship = snap
+            .items
+            .get(&ch.active_ship_id)
+            .expect("demo active ship")
+            .clone();
+        let corp = ch.corporation_id;
+        ch.character_id = cid_alt;
+        ch.user_id = uid_alt;
+        ch.name = "CosmeticsAltPilot".into();
+        ch.alliance_id = Some(99_000_001);
+        ch.active_ship_id = ship_alt;
+        ch.balance = eve_db::IskCents::from_isk(50_000_000);
+        ship.item_id = ship_alt;
+        ship.owner_id = cid_alt;
+        ship.type_id = 587;
+        snap.characters.insert(cid_alt, ch);
+        snap.items.insert(ship_alt, ship);
+        snap.adjust_unified_plex(cid_alt, 50_000);
+        for sk in [81_368u32, 82_478, 82_479, 82_480, 82_481, 82_482, 82_483] {
+            snap.skills.entry(cid_alt).or_default().insert(
+                sk,
+                TrainedSkillRecord {
+                    type_id: sk,
+                    level: 5,
+                    skill_points: 256_000.0,
+                },
+            );
+        }
+        (corp, 587i32)
+    });
+    crate::services::quasar_auth_user::with_identity_store(&alt_db, |id| {
+        id.char_corp_logo_ships
+            .entry(cid_alt as u64)
+            .or_default()
+            .push(ship_tid as u64);
+        id.char_alliance_logo_ships
+            .entry(cid_alt as u64)
+            .or_default()
+            .push(ship_tid as u64);
+    });
+
+    let uid_root = 77_802_u64;
+    let cid_root = 90_778_002_i64;
+    let corp_root = root_db.with_mut_snapshot(|snap| {
+        let mut ch = snap
+            .characters
+            .get(&90_000_001)
+            .expect("demo character 90_000_001")
+            .clone();
+        let corp = ch.corporation_id;
+        ch.character_id = cid_root;
+        ch.user_id = uid_root;
+        ch.name = "CosmeticsRootPilot".into();
+        snap.characters.insert(cid_root, ch);
+        corp
+    });
+
+    let alt_player = make_session(
+        Some(uid_alt),
+        Some(cid_alt),
+        Some(corp_alt),
+        service_roles::ROLE_PLAYER_DEFAULT,
+    );
+    let alt_gm = make_session(
+        Some(uid_alt),
+        Some(cid_alt),
+        Some(corp_alt),
+        service_roles::ROLE_GM_DEFAULT | service_roles::ROLE_GM_MASK,
+    );
+    let root_player = make_session(
+        Some(uid_root),
+        Some(cid_root),
+        Some(corp_root),
+        service_roles::ROLE_PLAYER_DEFAULT,
+    );
+    let root_gm = make_session(
+        Some(uid_root),
+        Some(cid_root),
+        Some(corp_root),
+        service_roles::ROLE_GM_DEFAULT | service_roles::ROLE_GM_MASK,
+    );
+
+    // 1. F-T16A-01: Logo entitlement pruning on `alt_db` updates per-DB logo generation and stays removed across `sync_all_to_db`.
+    for (idx, field, msg_name) in [
+        (0i32, "attr.corporation", "eve_public.cosmetic.ship.logo.Corporation"),
+        (1i32, "attr.alliance", "eve_public.cosmetic.ship.logo.Alliance"),
+    ] {
+        let req = eve_proto::pb::message("eve_public.cosmetic.ship.logo.DisplayRequest")
+            .set("id.ship.sequential", ship_alt as u64)
+            .set("id.index", idx)
+            .set(field, eve_proto::pb::message(msg_name))
+            .must_encode();
+        let rsp = alt_router.handle_public_request(
+            &alt_player,
+            &make_pub_req("eve_public.cosmetic.ship.logo.DisplayRequest", req, None),
+            None,
+            false,
+            now,
+        );
+        assert_eq!(rsp.status_code, STATUS_OK);
+    }
+    prune_revoked_logo_entitlement_with_db(
+        &alt_db,
+        &alt_router.macho_notify_db_sink,
+        &alt_router.macho_notify_sink,
+        &alt_router.paired_legacy_macho_notify_sink,
+        cid_alt as u64,
+        ship_tid as u32,
+        true,
+    );
+    alt_router.sync_all_to_db();
+    let dict_after_prune = alt_db.with_snapshot(|s| enabled_cosmetics_dict_from_snapshot(s, ship_alt as u64));
+    assert_eq!(
+        dict_after_prune,
+        PyRep::Dict(vec![(PyRep::Integer(0), PyRep::Integer(1))]),
+        "alliance logo slot 1 must stay pruned across alt_router.sync_all_to_db"
+    );
+    assert!(root_db.with_snapshot(|s| {
+        s.quasar_state_blobs
+            .get(LIVE_BLOB_KEY)
+            .and_then(|j| serde_json::from_str::<CosmeticsLiveData>(j).ok())
+            .is_none_or(|d| !d.ship_logos.contains_key(&(ship_alt as u64)))
+    }));
+
+    // 2. F-T16A-01 + F-T16A-02: `strip_ship_cosmetics_for_ships(&alt_db, ...)` clears both ship logos and 3rd-party SKINs
+    //    and prevents stale in-memory state from resurrecting them on subsequent `sync_all_to_db`.
+    let strip_hex = "skin_t16a_strip";
+    let grant_req = eve_proto::pb::message(
+        "eve_public.cosmetic.ship.skin.thirdparty.license.api.admin.GrantRequest",
+    )
+    .set("skin.hex", strip_hex)
+    .set("unactivated", 3u64)
+    .must_encode();
+    assert_eq!(
+        alt_router
+            .handle_public_request(
+                &alt_gm,
+                &make_pub_req(
+                    "eve_public.cosmetic.ship.skin.thirdparty.license.api.admin.GrantRequest",
+                    grant_req,
+                    None,
+                ),
+                None,
+                false,
+                now,
+            )
+            .status_code,
+        STATUS_OK
+    );
+    let lic_req = eve_proto::pb::message(
+        "eve_public.cosmetic.ship.skin.thirdparty.license.api.ActivateRequest",
+    )
+    .set("license.character.sequential", cid_alt as u32)
+    .set("license.skin.hex", strip_hex)
+    .must_encode();
+    assert_eq!(
+        alt_router
+            .handle_public_request(
+                &alt_player,
+                &make_pub_req(
+                    "eve_public.cosmetic.ship.skin.thirdparty.license.api.ActivateRequest",
+                    lic_req,
+                    None,
+                ),
+                None,
+                false,
+                now,
+            )
+            .status_code,
+        STATUS_OK
+    );
+    let apply_req = eve_proto::pb::message(
+        "eve_public.cosmetic.ship.skin.thirdparty.license.api.ApplyRequest",
+    )
+    .set("license.character.sequential", cid_alt as u32)
+    .set("license.skin.hex", strip_hex)
+    .set("ship.sequential", ship_alt as u64)
+    .must_encode();
+    assert_eq!(
+        alt_router
+            .handle_public_request(
+                &alt_player,
+                &make_pub_req(
+                    "eve_public.cosmetic.ship.skin.thirdparty.license.api.ApplyRequest",
+                    apply_req,
+                    None,
+                ),
+                None,
+                false,
+                now,
+            )
+            .status_code,
+        STATUS_OK
+    );
+    strip_ship_cosmetics_for_ships(&alt_db, &[ship_alt]);
+    alt_router.sync_all_to_db();
+    assert_eq!(
+        alt_db.with_snapshot(|s| enabled_cosmetics_dict_from_snapshot(s, ship_alt as u64)),
+        PyRep::Dict(Vec::new()),
+        "ship logos must remain stripped in alt_db after sync_all_to_db"
+    );
+    assert!(alt_db.with_snapshot(|s| {
+        s.quasar_state_blobs
+            .get(SKINR_BLOB_KEY)
+            .and_then(|j| serde_json::from_str::<SkinrCosmeticsData>(j).ok())
+            .is_none_or(|d| !d.applied_thirdparty_skins.contains_key(&(ship_alt as u64)))
+    }));
+    let ship_get_req = eve_proto::pb::message("eve_public.cosmetic.ship.api.GetRequest")
+        .set("ship.sequential", ship_alt as u64)
+        .must_encode();
+    let ship_get_rsp = alt_router.handle_public_request(
+        &alt_player,
+        &make_pub_req("eve_public.cosmetic.ship.api.GetRequest", ship_get_req, None),
+        None,
+        false,
+        now,
+    );
+    assert_eq!(ship_get_rsp.status_code, STATUS_OK);
+    assert!(!String::from_utf8_lossy(&ship_get_rsp.payload.unwrap().value).contains(strip_hex));
+
+    // 3. F-T16A-02: Per-DB redeemed SKIN generation tracking prevents gen=1 on `root_db` from masking gen=1 on `alt_db`.
+    let redeem_skin = |target_router: &PublicGatewayRouter,
+                       gm_sess: &SessionState,
+                       holder_sess: &SessionState,
+                       holder_cid: i64,
+                       skin_hex: &str| {
+        let hold_bytes = eve_proto::pb::message("eve.assetholding.asset.api.HoldRequest")
+            .set("ship_skin_license.license.skin.hex", skin_hex)
+            .set("ship_skin_license.capacity", 2u64)
+            .must_encode();
+        let hold_rsp = target_router.handle_public_request(
+            gm_sess,
+            &make_pub_req("eve.assetholding.asset.api.HoldRequest", hold_bytes, None),
+            None,
+            false,
+            now,
+        );
+        assert_eq!(hold_rsp.status_code, STATUS_OK);
+        let hold_dyn = reg
+            .decode_dynamic_or_wire(
+                "eve.assetholding.asset.api.HoldResponse",
+                &hold_rsp.payload.unwrap().value,
+            )
+            .expect("decode HoldResponse");
+        let asset_uuid = match hold_dyn.get(1) {
+            Some(DynamicValue::Message(m)) => match m.get(1) {
+                Some(DynamicValue::Bytes(b)) if b.len() == 16 => b.clone(),
+                other => panic!("expected 16-byte HoldResponse asset uuid, got {other:?}"),
+            },
+            other => panic!("expected HoldResponse identifier message, got {other:?}"),
+        };
+        let ent_id = eve_proto::pb::message("eve_public.assetholding.entitlement.Identifier")
+            .set("holder.character.sequential", holder_cid as u32)
+            .set("asset.uuid", asset_uuid.as_slice())
+            .set("group_by.name", "t16a")
+            .must_encode();
+        let dd_bytes = eve_proto::pb::message("eve.assetholding.entitlement.api.DirectDeliveryRequest")
+            .add_with("entitlements", |e| {
+                e.set_raw_message("entitlement", ent_id.clone())
+                    .set("quantity", 1u64)
+            })
+            .must_encode();
+        assert_eq!(
+            target_router
+                .handle_public_request(
+                    gm_sess,
+                    &make_pub_req("eve.assetholding.entitlement.api.DirectDeliveryRequest", dd_bytes, None),
+                    None,
+                    false,
+                    now,
+                )
+                .status_code,
+            STATUS_OK
+        );
+        let red_bytes = eve_proto::pb::message("eve_public.assetholding.entitlement.api.RedeemRequest")
+            .set_raw_message("entitlement", ent_id)
+            .must_encode();
+        assert_eq!(
+            target_router
+                .handle_public_request(
+                    holder_sess,
+                    &make_pub_req("eve_public.assetholding.entitlement.api.RedeemRequest", red_bytes, None),
+                    None,
+                    false,
+                    now,
+                )
+                .status_code,
+            STATUS_OK
+        );
+    };
+
+    redeem_skin(&router, &root_gm, &root_player, cid_root, "skin_t16a_red_root");
+    let root_owned = router.handle_public_request(
+        &root_player,
+        &make_pub_req(
+            "eve_public.cosmetic.ship.skin.thirdparty.license.api.GetOwnedRequest",
+            Vec::new(),
+            None,
+        ),
+        None,
+        false,
+        now,
+    );
+    assert_eq!(root_owned.status_code, STATUS_OK);
+
+    redeem_skin(&alt_router, &alt_gm, &alt_player, cid_alt, "skin_t16a_red_alt");
+    let alt_owned = alt_router.handle_public_request(
+        &alt_player,
+        &make_pub_req(
+            "eve_public.cosmetic.ship.skin.thirdparty.license.api.GetOwnedRequest",
+            Vec::new(),
+            None,
+        ),
+        None,
+        false,
+        now,
+    );
+    assert_eq!(alt_owned.status_code, STATUS_OK);
+    assert!(
+        String::from_utf8_lossy(&alt_owned.payload.unwrap().value).contains("skin_t16a_red_alt"),
+        "alt_router GetOwnedRequest must observe alt_db SKIN redemption despite root_db sharing generation 1"
+    );
+    alt_router.sync_all_to_db();
+    assert!(alt_db.with_snapshot(|s| {
+        s.quasar_state_blobs
+            .get(SKINR_BLOB_KEY)
+            .and_then(|j| serde_json::from_str::<SkinrCosmeticsData>(j).ok())
+            .is_some_and(|d| {
+                d.skin_licenses
+                    .contains_key(&SkinrCosmeticsState::skin_lic_key(cid_alt as u32, "skin_t16a_red_alt"))
+            })
+    }));
+
+    // 4. F-T16A-02: `purge_revoked_skin_listings` on `alt_db` stays purged across `alt_router.sync_all_to_db`,
+    //    and `settle_completed_skinr_jobs_for_db(&alt_db, ...)` settles jobs on `alt_db` only.
+    let create_listing = eve_proto::pb::message(
+        "eve_public.cosmetic.market.skin.listing.api.InitiateCreateListingRequest",
+    )
+    .set("price_isk.units", 500_000i64)
+    .set("price_isk.nanos", 0i32)
+    .set("skin.character.sequential", cid_alt as u32)
+    .set("skin.skin.hex", strip_hex)
+    .set("duration", eve_proto::quasar::GoogleDuration { seconds: 86_400, nanos: 0 })
+    .set("quantity", 1u32)
+    .must_encode();
+    assert_eq!(
+        alt_router
+            .handle_public_request(
+                &alt_player,
+                &make_pub_req(
+                    "eve_public.cosmetic.market.skin.listing.api.InitiateCreateListingRequest",
+                    create_listing,
+                    None,
+                ),
+                None,
+                false,
+                now,
+            )
+            .status_code,
+        STATUS_OK
+    );
+    let revoke_req = eve_proto::pb::message(
+        "eve_public.cosmetic.ship.skin.thirdparty.license.api.admin.RevokeRequest",
+    )
+    .set("license.character.sequential", cid_alt as u32)
+    .set("license.skin.hex", strip_hex)
+    .must_encode();
+    assert_eq!(
+        alt_router
+            .handle_public_request(
+                &alt_gm,
+                &make_pub_req(
+                    "eve_public.cosmetic.ship.skin.thirdparty.license.api.admin.RevokeRequest",
+                    revoke_req,
+                    None,
+                ),
+                None,
+                false,
+                now,
+            )
+            .status_code,
+        STATUS_OK
+    );
+    alt_router.sync_all_to_db();
+    assert!(alt_db.with_snapshot(|s| {
+        s.quasar_state_blobs
+            .get(MARKET_BLOB_KEY)
+            .and_then(|j| serde_json::from_str::<CosmeticsMarketData>(j).ok())
+            .is_none_or(|d| !d.skin_listings.values().any(|l| l.skin_hex == strip_hex))
+    }));
+    let all_listings = alt_router.handle_public_request(
+        &alt_player,
+        &make_pub_req(
+            "eve_public.cosmetic.market.skin.listing.api.GetAllRequest",
+            Vec::new(),
+            None,
+        ),
+        None,
+        false,
+        now,
+    );
+    assert_eq!(all_listings.status_code, STATUS_OK);
+    assert!(!String::from_utf8_lossy(&all_listings.payload.unwrap().value).contains(strip_hex));
+
+    let (coat_id, coat_binder_tid, coat_binder_cnt) = SkinrStaticCatalog::load(&sde)
+        .components
+        .iter()
+        .find(|(_, c)| {
+            !c.is_pattern() && !c.disallowed_slots.contains(&1) && c.binder_type_id > 0 && c.binder_count > 0
+        })
+        .map(|(&id, c)| (id, c.binder_type_id, c.binder_count))
+        .expect("coating component with sequence binder");
+    alt_db.with_mut_snapshot(|s| {
+        let station_id = s.characters.get(&cid_alt).and_then(|c| c.station_id).unwrap_or(60_003_760);
+        s.next_entity_id += 1;
+        let iid = s.next_entity_id;
+        s.items.insert(
+            iid,
+            InventoryItemRecord {
+                item_id: iid,
+                type_id: coat_binder_tid,
+                owner_id: cid_alt,
+                location_id: station_id,
+                flag: InventoryFlag::Hangar,
+                quantity: coat_binder_cnt as i32,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+    let inf_grant = eve_proto::pb::message(
+        "eve_public.cosmetic.ship.skin.thirdparty.component.license.infinite.api.admin.GrantRequest",
+    )
+    .set("component.coating.sequential", coat_id as u64)
+    .must_encode();
+    assert_eq!(
+        alt_router
+            .handle_public_request(
+                &alt_gm,
+                &make_pub_req(
+                    "eve_public.cosmetic.ship.skin.thirdparty.component.license.infinite.api.admin.GrantRequest",
+                    inf_grant,
+                    None,
+                ),
+                None,
+                false,
+                now,
+            )
+            .status_code,
+        STATUS_OK
+    );
+    let init_req = eve_proto::pb::message(
+        "eve_public.cosmetic.ship.skin.thirdparty.sequencing.job.api.InitiateRequest",
+    )
+    .set("name", "SettleAltRifter")
+    .set("line_name", "AltTick")
+    .set_with("layout", |l| {
+        l.add_with("slots", |sl| {
+            sl.set("id.sequential", 1u64)
+                .set("configuration.coating.coating.sequential", coat_id as u64)
+        })
+        .set("ship_type.sequential", 587u64)
+        .set("pattern_blend_mode", 1i32)
+    })
+    .set("licenses", 1u32)
+    .must_encode();
+    assert_eq!(
+        alt_router
+            .handle_public_request(
+                &alt_player,
+                &make_pub_req(
+                    "eve_public.cosmetic.ship.skin.thirdparty.sequencing.job.api.InitiateRequest",
+                    init_req,
+                    None,
+                ),
+                None,
+                false,
+                now,
+            )
+            .status_code,
+        STATUS_OK
+    );
+    settle_completed_skinr_jobs_for_db(&alt_db, now + 7 * 86_400);
+    assert!(alt_db.with_snapshot(|s| {
+        s.quasar_state_blobs
+            .get(SKINR_BLOB_KEY)
+            .and_then(|j| serde_json::from_str::<SkinrCosmeticsData>(j).ok())
+            .is_some_and(|d| {
+                !d.sequencing_jobs.is_empty()
+                    && d.sequencing_jobs.values().all(|j| j.completed_unix.is_some())
+            })
+    }));
+    assert!(root_db.with_snapshot(|s| {
+        s.quasar_state_blobs
+            .get(SKINR_BLOB_KEY)
+            .and_then(|j| serde_json::from_str::<SkinrCosmeticsData>(j).ok())
+            .is_none_or(|d| d.sequencing_jobs.is_empty())
+    }));
+}

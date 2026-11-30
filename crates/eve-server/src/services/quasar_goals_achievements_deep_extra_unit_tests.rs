@@ -340,7 +340,7 @@ fn achievement_ops_progress_milestones_rewards_claim_and_admin_resets() {
     ));
 
     let mut mgr = AchievementManager::new_with_sde(Some(Arc::clone(&db)), Some(Arc::clone(&sde)));
-    mgr.definitions = vec![
+    mgr.definitions = Arc::new(vec![
         AchievementDef {
             id: 5001,
             is_client_achievement: false,
@@ -379,7 +379,7 @@ fn achievement_ops_progress_milestones_rewards_claim_and_admin_resets() {
             reward_isk: 0,
             reward_sp: 0,
         },
-    ];
+    ]);
     let mgr = Arc::new(mgr);
     register_achievement_handlers(&router, Arc::clone(&db), Arc::clone(&mgr));
 

@@ -294,16 +294,15 @@ fn extract_u64_id(raw_bytes: &[u8], dyn_msg: &DynamicQuasarMessage) -> Option<u6
 
 pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     // 1. eve_public.plex.vault.api.BalanceRequest -> eve_public.plex.vault.api.BalanceResponse
-    let db_plex_bal = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.plex.vault.api.BalanceRequest",
-        Arc::new(move |ctx, _any, _dyn_msg| {
+        Arc::new(move |ctx, db, _any, _dyn_msg| {
             let uid = ctx
                 .effective_user_id()
                 .filter(|&u| u > 0)
                 .ok_or_else(|| (STATUS_UNAUTHORIZED, "Authentication required".to_string()))?
                 as u64;
-            let bal = db_plex_bal.with_snapshot(|snap| snap.unified_plex_balance_for_user(uid));
+            let bal = db.with_snapshot(|snap| snap.unified_plex_balance_for_user(uid));
 
             pb::message("eve_public.plex.vault.api.BalanceResponse")
                 .set("balance.total_in_cents", bal * 100)
@@ -313,11 +312,10 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
     );
 
     // 2. eve.plex.vault.assetholding.operation.api.DepositRequest -> updates balance and enqueues BalanceChangedNotice
-    let db_plex_dep = Arc::clone(&db);
     let router_pending_dep = Arc::clone(&router.pending_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve.plex.vault.assetholding.operation.api.DepositRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             require_admin_role(ctx)?;
             let uid = ctx.effective_user_id().filter(|&u| u > 0).ok_or_else(|| (STATUS_UNAUTHORIZED, "Authentication required".to_string()))? as u64;
             let deposit_amount = if let Some(DynamicValue::Message(c)) = dyn_msg.get(3) {
@@ -348,7 +346,7 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
             }
 
             let now_unix = ctx.now_unix();
-            let (new_bal, tx_id) = db_plex_dep
+            let (new_bal, tx_id) = db
                 .try_with_mut_snapshot(|snap| -> Result<(i64, u64), ()> {
                     let bal = snap.adjust_unified_plex_for_user(uid, deposit_amount).ok_or(())?;
                     snap.next_entity_id += 1;
@@ -378,11 +376,10 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
     );
 
     // 3. eve.plex.vault.assetholding.operation.api.WithdrawRequest -> updates balance and enqueues BalanceChangedNotice
-    let db_plex_with = Arc::clone(&db);
     let router_pending_with = Arc::clone(&router.pending_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve.plex.vault.assetholding.operation.api.WithdrawRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             require_admin_role(ctx)?;
             let uid = ctx.effective_user_id().filter(|&u| u > 0).ok_or_else(|| (STATUS_UNAUTHORIZED, "Authentication required".to_string()))? as u64;
             let withdraw_amount = if let Some(DynamicValue::Message(c)) = dyn_msg.get(3) {
@@ -413,7 +410,7 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
             }
 
             let now_unix = ctx.now_unix();
-            let (new_bal, tx_id) = db_plex_with
+            let (new_bal, tx_id) = db
                 .try_with_mut_snapshot(|snap| -> Result<(i64, u64), ()> {
                     let bal = snap.adjust_unified_plex_for_user(uid, -withdraw_amount).ok_or(())?;
                     snap.next_entity_id += 1;
@@ -451,11 +448,10 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
     );
 
     // 4. eve_public.store.category.api.GetAllRequest -> GetAllResponse
-    let db_cat_all = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.store.category.api.GetAllRequest",
-        Arc::new(move |_ctx, _any, _dyn_msg| {
-            let cat = db_cat_all.with_snapshot(read_store_catalog);
+        Arc::new(move |_ctx, db, _any, _dyn_msg| {
+            let cat = db.with_snapshot(read_store_catalog);
             let mut msg = pb::message("eve_public.store.category.api.GetAllResponse");
             for c in &cat.categories {
                 msg = msg.add_with("categories", |cat_id| {
@@ -469,10 +465,9 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
     );
 
     // 4b. eve_public.store.category.api.GetRequest -> GetResponse
-    let db_cat_get = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.store.category.api.GetRequest",
-        Arc::new(move |_ctx, _any, dyn_msg| {
+        Arc::new(move |_ctx, db, _any, dyn_msg| {
             let cat_id = dyn_msg
                 .get(1)
                 .and_then(|v| match v {
@@ -487,7 +482,7 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
                 })
                 .filter(|&id| id > 0)
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing or invalid category ID".to_string()))?;
-            let cat = db_cat_get.with_snapshot(read_store_catalog);
+            let cat = db.with_snapshot(read_store_catalog);
             let category = cat
                 .categories
                 .iter()
@@ -504,10 +499,9 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
     );
 
     // 5. eve_public.store.product.api.GetRequest -> GetResponse
-    let db_prod_get = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.store.product.api.GetRequest",
-        Arc::new(move |_ctx, _any, dyn_msg| {
+        Arc::new(move |_ctx, db, _any, dyn_msg| {
             let prod_id = dyn_msg
                 .get(1)
                 .and_then(|v| match v {
@@ -523,7 +517,7 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
                 .filter(|&id| id > 0)
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing or invalid product ID".to_string()))?;
 
-            let cat = db_prod_get.with_snapshot(read_store_catalog);
+            let cat = db.with_snapshot(read_store_catalog);
             let product = cat
                 .products
                 .iter()
@@ -536,13 +530,12 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
     );
 
     // 6. eve_public.store.offer.api.GetAllRequest -> GetAllResponse
-    let db_off_all = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.store.offer.api.GetAllRequest",
-        Arc::new(move |_ctx, _any, dyn_msg| {
+        Arc::new(move |_ctx, db, _any, dyn_msg| {
             let catalog = parse_catalog_field(dyn_msg, 1);
             let (page_size, offset) = parse_page_request(dyn_msg, 2, usize::MAX);
-            let cat = db_off_all.with_snapshot(read_store_catalog);
+            let cat = db.with_snapshot(read_store_catalog);
             let matching: Vec<&StoreOffer> = cat
                 .offers
                 .iter()
@@ -559,10 +552,9 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
     );
 
     // 6b. eve_public.store.offer.api.GetRequest -> GetResponse
-    let db_off_get = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.store.offer.api.GetRequest",
-        Arc::new(move |_ctx, _any, dyn_msg| {
+        Arc::new(move |_ctx, db, _any, dyn_msg| {
             let offer_id = dyn_msg
                 .get(1)
                 .and_then(|v| match v {
@@ -580,7 +572,7 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
                 .filter(|&id| id > 0)
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing or invalid offer ID".to_string()))?;
 
-            let (cat, offer_tags) = db_off_get.with_snapshot(|s| (read_store_catalog(s), read_store_offer_tags(s)));
+            let (cat, offer_tags) = db.with_snapshot(|s| (read_store_catalog(s), read_store_offer_tags(s)));
             let offer = cat
                 .offers
                 .iter()
@@ -594,13 +586,12 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
     );
 
     // 7. eve_public.store.offer.api.GetAllTargetedRequest -> GetAllTargetedResponse
-    let db_off_tgt = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.store.offer.api.GetAllTargetedRequest",
-        Arc::new(move |_ctx, _any, dyn_msg| {
+        Arc::new(move |_ctx, db, _any, dyn_msg| {
             let catalog = parse_catalog_field(dyn_msg, 1);
             let (page_size, offset) = parse_page_request(dyn_msg, 2, usize::MAX);
-            let cat = db_off_tgt.with_snapshot(read_store_catalog);
+            let cat = db.with_snapshot(read_store_catalog);
             let matching: Vec<&StoreOffer> = cat
                 .offers
                 .iter()
@@ -617,17 +608,16 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
     );
 
     // 8. eve_public.store.targetaudience.offer.api.ListRequest -> ListResponse
-    let db_ta_list = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.store.targetaudience.offer.api.ListRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let uid = ctx
                 .effective_user_id()
                 .filter(|&u| u > 0)
                 .ok_or_else(|| (STATUS_UNAUTHORIZED, "Authentication required".to_string()))?
                 as u64;
             let now_unix = ctx.now_unix();
-            let out = db_ta_list.with_snapshot(|snap| {
+            let out = db.with_snapshot(|snap| {
                 encode_eligible_targeted_offer_list_response(snap, uid, dyn_msg, now_unix)
             });
             Ok(GoogleAny {
@@ -640,10 +630,9 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
     );
 
     // 8b. eve_public.store.targetaudience.offer.api.GetRequest -> GetResponse
-    let db_ta_get = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.store.targetaudience.offer.api.GetRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let caller_uid = ctx
                 .effective_user_id()
                 .filter(|&u| u > 0)
@@ -707,7 +696,7 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
                 .strip_prefix("VEVC-")
                 .or_else(|| offer_key.strip_prefix("vevc-"))
                 .unwrap_or(&offer_key);
-            let offer = db_ta_get
+            let offer = db
                 .with_snapshot(|snap| {
                     let cat = read_store_catalog(snap);
                     cat.offers.into_iter().find(|o| {
@@ -753,16 +742,15 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
     );
 
     // 10. eve_public.payment.schedule.api.GetRequest -> GetResponse
-    let db_sched_get = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.payment.schedule.api.GetRequest",
-        Arc::new(move |ctx, any, dyn_msg| {
+        Arc::new(move |ctx, db, any, dyn_msg| {
             let uid = ctx.effective_user_id().filter(|&u| u > 0).ok_or_else(|| (STATUS_UNAUTHORIZED, "Authentication required".to_string()))? as u64;
             let sched_id = extract_u64_id(&any.value, dyn_msg).filter(|id| *id > 0).ok_or_else(|| {
                 (STATUS_BAD_REQUEST, "Missing schedule ID".to_string())
             })?;
 
-            let sched_opt: Option<PaymentScheduleRecord> = db_sched_get.with_snapshot(|snap| {
+            let sched_opt: Option<PaymentScheduleRecord> = db.with_snapshot(|snap| {
                 snap.quasar_commerce
                     .payment_schedules
                     .iter()
@@ -787,10 +775,9 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
     );
 
     // 10b. eve_public.payment.schedule.api.GetActiveByTypeRequest -> GetActiveByTypeResponse
-    let db_sched_type = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.payment.schedule.api.GetActiveByTypeRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let uid = ctx.effective_user_id().filter(|&u| u > 0).ok_or_else(|| (STATUS_UNAUTHORIZED, "Authentication required".to_string()))? as u64;
             let stype = dyn_msg
                 .get(1)
@@ -801,7 +788,7 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
                 })
                 .unwrap_or(1);
 
-            let sched_opt: Option<PaymentScheduleRecord> = db_sched_type.with_snapshot(|snap| {
+            let sched_opt: Option<PaymentScheduleRecord> = db.with_snapshot(|snap| {
                 snap.quasar_commerce
                     .payment_schedules
                     .iter()
@@ -831,12 +818,11 @@ fn register_payment_token_and_purchase_handlers(
     db: Arc<WorldRepository>,
 ) {
     // 11. eve_public.payment.token.api.GetQuickPayRequest -> GetQuickPayResponse
-    let db_quick_pay = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.payment.token.api.GetQuickPayRequest",
-        Arc::new(move |ctx, _any, _dyn_msg| {
+        Arc::new(move |ctx, db, _any, _dyn_msg| {
             let uid = ctx.effective_user_id().filter(|&u| u > 0).ok_or_else(|| (STATUS_UNAUTHORIZED, "Authentication required".to_string()))? as u64;
-            let tokens: Vec<PaymentTokenRecord> = db_quick_pay.with_snapshot(|snap| {
+            let tokens: Vec<PaymentTokenRecord> = db.with_snapshot(|snap| {
                 snap.quasar_commerce
                     .payment_tokens
                     .iter()
@@ -854,10 +840,9 @@ fn register_payment_token_and_purchase_handlers(
     );
 
     // 11b. eve_public.payment.token.api.GetRequest -> GetResponse
-    let db_token_get = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.payment.token.api.GetRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let uid = ctx.effective_user_id().filter(|&u| u > 0).ok_or_else(|| (STATUS_UNAUTHORIZED, "Authentication required".to_string()))? as u64;
             let tok_id = dyn_msg
                 .get(1)
@@ -878,7 +863,7 @@ fn register_payment_token_and_purchase_handlers(
                 .filter(|id| *id > 0)
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing token ID".to_string()))?;
 
-            let token_opt: Option<PaymentTokenRecord> = db_token_get.with_snapshot(|snap| {
+            let token_opt: Option<PaymentTokenRecord> = db.with_snapshot(|snap| {
                 snap.quasar_commerce
                     .payment_tokens
                     .iter()
@@ -902,13 +887,12 @@ fn register_payment_token_and_purchase_handlers(
     );
 
     // 11c. eve_public.payment.token.api.DisableAllRequest -> DisableAllResponse
-    let db_token_disable = Arc::clone(&db);
     let router_pending_dis = Arc::clone(&router.pending_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.payment.token.api.DisableAllRequest",
-        Arc::new(move |ctx, _any, _dyn_msg| {
+        Arc::new(move |ctx, db, _any, _dyn_msg| {
             let uid = ctx.effective_user_id().filter(|&u| u > 0).ok_or_else(|| (STATUS_UNAUTHORIZED, "Authentication required".to_string()))? as u64;
-            let disabled_ids = db_token_disable.with_mut_snapshot(|snap| {
+            let disabled_ids = db.with_mut_snapshot(|snap| {
                 let mut ids = Vec::new();
                 for t in snap
                     .quasar_commerce
@@ -950,10 +934,9 @@ fn register_payment_token_and_purchase_handlers(
     );
 
     // 12. eve.fulfillment.api.DeliverItemRequest -> DeliverItemResponse
-    let db_fulfill = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.fulfillment.api.DeliverItemRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             require_admin_role(ctx)?;
             let uid = ctx.effective_user_id().filter(|&u| u > 0).ok_or_else(|| (STATUS_UNAUTHORIZED, "Authentication required".to_string()))? as u64;
             let type_id = if let Some(DynamicValue::Message(item_type)) = dyn_msg.get(2) {
@@ -991,13 +974,13 @@ fn register_payment_token_and_purchase_handlers(
             } else if let Some(cid) = ctx.effective_character_id() {
                 cid as i64
             } else {
-                let mut chars = db_fulfill.get_characters_for_user(uid);
+                let mut chars = db.get_characters_for_user(uid);
                 chars.sort_by_key(|c| c.character_id);
                 chars.first().map(|c| c.character_id).ok_or_else(|| {
                     (STATUS_NOT_FOUND, "Target character not found".to_string())
                 })?
             };
-            db_fulfill
+            db
                 .try_with_mut_snapshot(|snap| {
                     let ch = snap.characters.get(&target_cid).ok_or_else(|| {
                         format!("{STATUS_NOT_FOUND}:Target character {target_cid} not found")
@@ -1062,10 +1045,9 @@ fn register_payment_token_and_purchase_handlers(
 
 
     // 14. eve_public.payment.purchase.api handlers
-    let db_cost = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.payment.purchase.api.CostRequest",
-        Arc::new(move |_ctx, any, dyn_msg| {
+        Arc::new(move |_ctx, db, any, dyn_msg| {
             let offer_id_opt = dyn_msg.get(1).and_then(|v| match v {
                 DynamicValue::Uint32(u) => Some(*u as u64),
                 DynamicValue::Uint64(u) => Some(*u),
@@ -1083,7 +1065,7 @@ fn register_payment_token_and_purchase_handlers(
                 _ => None,
             }).or_else(|| parse_raw_varints(&any.value).get(&1).copied());
             let offer_id = offer_id_opt.ok_or_else(|| (STATUS_BAD_REQUEST, "Missing offer ID".to_string()))?;
-            let offer = db_cost.with_snapshot(|snap| {
+            let offer = db.with_snapshot(|snap| {
                 let catalog = read_store_catalog(snap);
                 catalog.offers.into_iter().find(|o| o.id as u64 == offer_id)
             }).ok_or_else(|| (STATUS_NOT_FOUND, format!("Store offer {offer_id} not found")))?;
@@ -1108,11 +1090,10 @@ fn register_payment_token_and_purchase_handlers(
         }),
     );
 
-    let db_purchase = Arc::clone(&db);
     let router_pending_purchase = Arc::clone(&router.pending_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.payment.purchase.api.TokenRequest",
-        Arc::new(move |ctx, any, dyn_msg| {
+        Arc::new(move |ctx, db, any, dyn_msg| {
             let uid = ctx
                 .effective_user_id()
                 .filter(|&u| u > 0)
@@ -1179,7 +1160,7 @@ fn register_payment_token_and_purchase_handlers(
                 idempotency_key: idem_key.as_deref(),
             };
 
-            let outcome = db_purchase
+            let outcome = db
                 .try_with_mut_snapshot(|snap| purchase_store_offer_in_snapshot(snap, &input))
                 .map_err(store_purchase_error_to_quasar)?;
 
@@ -1198,12 +1179,11 @@ fn register_payment_token_and_purchase_handlers(
     );
 
     // 15. eve_public.plex.vault.transaction.api handlers
-    let db_tx_all = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.plex.vault.transaction.api.GetAllLoggedForUserRequest",
-        Arc::new(move |ctx, _any, _dyn_msg| {
+        Arc::new(move |ctx, db, _any, _dyn_msg| {
             let uid = ctx.effective_user_id().filter(|&u| u > 0).ok_or_else(|| (STATUS_UNAUTHORIZED, "Authentication required".to_string()))? as u64;
-            let txs = db_tx_all.with_snapshot(|snap| {
+            let txs = db.with_snapshot(|snap| {
                 get_plex_transactions(snap)
                     .into_iter()
                     .filter(|t| t.user_id == uid)
@@ -1218,16 +1198,15 @@ fn register_payment_token_and_purchase_handlers(
         }),
     );
 
-    let db_tx_get = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.plex.vault.transaction.api.GetLogRequest",
-        Arc::new(move |ctx, any, dyn_msg| {
+        Arc::new(move |ctx, db, any, dyn_msg| {
             let uid = ctx.effective_user_id().filter(|&u| u > 0).ok_or_else(|| (STATUS_UNAUTHORIZED, "Authentication required".to_string()))? as u64;
             let tx_id = extract_u64_id(&any.value, dyn_msg).filter(|id| *id > 0).ok_or_else(|| {
                 (STATUS_BAD_REQUEST, "Missing transaction ID".to_string())
             })?;
 
-            let tx_opt = db_tx_get.with_snapshot(|snap| {
+            let tx_opt = db.with_snapshot(|snap| {
                 get_plex_transactions(snap)
                     .into_iter()
                     .find(|t| t.id == tx_id && t.user_id == uid)
@@ -1255,12 +1234,11 @@ fn register_payment_token_and_purchase_handlers(
         }),
     );
 
-    let db_stats = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.plex.vault.transaction.api.GetStatisticsRequest",
-        Arc::new(move |ctx, _any, _dyn_msg| {
+        Arc::new(move |ctx, db, _any, _dyn_msg| {
             let uid = ctx.effective_user_id().filter(|&u| u > 0).ok_or_else(|| (STATUS_UNAUTHORIZED, "Authentication required".to_string()))? as u64;
-            let (earliest, count, incomes, expenses) = db_stats.with_snapshot(|snap| {
+            let (earliest, count, incomes, expenses) = db.with_snapshot(|snap| {
                 let txs: Vec<_> = get_plex_transactions(snap)
                     .into_iter()
                     .filter(|t| t.user_id == uid)

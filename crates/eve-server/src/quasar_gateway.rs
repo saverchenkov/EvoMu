@@ -531,10 +531,62 @@ pub type QuasarHandlerFn = Arc<
         + Send
         + Sync,
 >;
+pub type QuasarDbHandlerFn = Arc<
+    dyn Fn(
+            &AuthoritativeContext,
+            &Arc<WorldRepository>,
+            &GoogleAny,
+            &DynamicQuasarMessage,
+        ) -> Result<GoogleAny, (u32, String)>
+        + Send
+        + Sync,
+>;
 pub type MachoNotifySink =
     Arc<dyn Fn(crate::router::NotificationTarget, &str, &str, Vec<PyRep>) + Send + Sync>;
+pub type MachoNotifyDbSink = Arc<
+    dyn Fn(&Arc<WorldRepository>, crate::router::NotificationTarget, &str, &str, Vec<PyRep>)
+        + Send
+        + Sync,
+>;
 /// Callback invoked when a client publishes `eve_public.app.eveonline.generic_ui.view.Activated`.
 pub type UiViewActivatedSink = Arc<dyn Fn(&SessionState, &str) + Send + Sync>;
+/// DB-aware callback invoked when a client publishes `eve_public.app.eveonline.generic_ui.view.Activated`.
+pub type UiViewActivatedDbSink =
+    Arc<dyn Fn(&Arc<WorldRepository>, &SessionState, &str) + Send + Sync>;
+
+pub(crate) fn emit_macho_notification_with_db(
+    db_sink_lock: &Arc<RankedRwLock<Option<MachoNotifyDbSink>, RANK_LEAF>>,
+    legacy_sink_lock: &Arc<RankedRwLock<Option<MachoNotifySink>, RANK_LEAF>>,
+    paired_legacy_lock: &Arc<RankedRwLock<Option<MachoNotifySink>, RANK_LEAF>>,
+    db: &Arc<WorldRepository>,
+    target: crate::router::NotificationTarget,
+    event: &str,
+    id_type: &str,
+    args: Vec<PyRep>,
+) {
+    let db_sink = db_sink_lock.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let legacy_sink = legacy_sink_lock
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let paired_legacy = paired_legacy_lock
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let legacy_overridden = matches!(
+        &paired_legacy,
+        Some(pl) if !legacy_sink.as_ref().is_some_and(|ls| Arc::ptr_eq(ls, pl))
+    );
+    if !legacy_overridden {
+        if let Some(sink) = db_sink {
+            sink(db, target, event, id_type, args);
+            return;
+        }
+    }
+    if let Some(sink) = legacy_sink {
+        sink(target, event, id_type, args);
+    }
+}
 
 #[cfg(any(test, feature = "demo-seed"))]
 pub type QuasarTapHookFn = fn(
@@ -583,18 +635,23 @@ pub struct PublicGatewayRouter {
     pub sde: Arc<eve_sde::SdeRegistry>,
     pub gateway_instance_uuid: Vec<u8>,
     pub tenant: String,
-    pub handlers: RwLock<HashMap<String, QuasarHandlerFn>>,
-    pub idempotency_cache: RankedRwLock<BoundedIdempotencyCache, RANK_LEAF>,
+    pub handlers: Arc<RwLock<HashMap<String, QuasarHandlerFn>>>,
+    pub db_handlers: Arc<RwLock<HashMap<String, QuasarDbHandlerFn>>>,
+    pub idempotency_cache: Arc<RankedRwLock<BoundedIdempotencyCache, RANK_LEAF>>,
     pub subscribers: Arc<RankedRwLock<HashMap<u64, GatewaySubscriber>, RANK_LEAF>>,
-    pub stream_receivers: RankedRwLock<HashMap<u64, mpsc::Receiver<EvePublicNotice>>, RANK_LEAF>,
-    pub routing_cache: RankedRwLock<NoticeRoutingCache, RANK_LEAF>,
+    pub stream_receivers: Arc<RankedRwLock<HashMap<u64, mpsc::Receiver<EvePublicNotice>>, RANK_LEAF>>,
+    pub routing_cache: Arc<RankedRwLock<NoticeRoutingCache, RANK_LEAF>>,
     pub published_events: Arc<RankedRwLock<VecDeque<EvePublicEvent>, RANK_LEAF>>,
-    pub server_hijack_state: RankedRwLock<QuasarHijackState, RANK_LEAF>,
-    pub next_notice_seq: AtomicU64,
+    pub server_hijack_state: Arc<RankedRwLock<QuasarHijackState, RANK_LEAF>>,
+    pub next_notice_seq: Arc<AtomicU64>,
     pub pending_notices: Arc<RwLock<Vec<(NoticeScope, GoogleAny)>>>,
     pub queued_notices: TimestampedNoticeQueue,
     pub macho_notify_sink: Arc<RankedRwLock<Option<MachoNotifySink>, RANK_LEAF>>,
+    pub macho_notify_db_sink: Arc<RankedRwLock<Option<MachoNotifyDbSink>, RANK_LEAF>>,
+    pub(crate) paired_legacy_macho_notify_sink:
+        Arc<RankedRwLock<Option<MachoNotifySink>, RANK_LEAF>>,
     pub ui_view_activated_sink: Arc<RankedRwLock<Option<UiViewActivatedSink>, RANK_LEAF>>,
+    pub ui_view_activated_db_sink: Arc<RankedRwLock<Option<UiViewActivatedDbSink>, RANK_LEAF>>,
     pub free_fast_checkout_plex: Arc<std::sync::atomic::AtomicBool>,
     pub has_persisted_free_fast_checkout_plex: Arc<std::sync::atomic::AtomicBool>,
     /// Shared HTTP/CDN (`EsiServer`) listen port, aliased with `ServerContext::esi_port`.
@@ -602,10 +659,14 @@ pub struct PublicGatewayRouter {
     pub progression: Arc<crate::services::quasar_progression::ProgressionManagers>,
     pub chat_moderation: Arc<crate::services::quasar_social_chat::ChatModerationState>,
     // rollback_epoch removed by CoW tx_engine (#915)
-    pub rehydrate_hooks: RankedRwLock<Vec<Arc<dyn Fn() + Send + Sync>>, RANK_LEAF>,
-    pub sync_hooks: RankedRwLock<Vec<Arc<dyn Fn() + Send + Sync>>, RANK_LEAF>,
+    pub rehydrate_hooks:
+        Arc<RankedRwLock<Vec<Arc<dyn Fn(&Arc<WorldRepository>) + Send + Sync>>, RANK_LEAF>>,
+    pub sync_hooks:
+        Arc<RankedRwLock<Vec<Arc<dyn Fn(&Arc<WorldRepository>) + Send + Sync>>, RANK_LEAF>>,
+    pub(crate) with_db_hooks:
+        Arc<RankedRwLock<Vec<Arc<dyn Fn(&Arc<WorldRepository>) + Send + Sync>>, RANK_LEAF>>,
     #[cfg(any(test, feature = "demo-seed"))]
-    tap_state: std::sync::Mutex<QuasarTapState>,
+    tap_state: Arc<std::sync::Mutex<QuasarTapState>>,
 }
 
 impl PublicGatewayRouter {
@@ -700,26 +761,31 @@ impl PublicGatewayRouter {
             chat_moderation,
             gateway_instance_uuid: b"evomu-quasar-gw1".to_vec(),
             tenant: "tranquility".to_string(),
-            handlers: RwLock::new(HashMap::new()),
-            idempotency_cache: RankedRwLock::new(BoundedIdempotencyCache::default()),
+            handlers: Arc::new(RwLock::new(HashMap::new())),
+            db_handlers: Arc::new(RwLock::new(HashMap::new())),
+            idempotency_cache: Arc::new(RankedRwLock::new(BoundedIdempotencyCache::default())),
             subscribers: Arc::new(RankedRwLock::new(HashMap::new())),
-            stream_receivers: RankedRwLock::new(HashMap::new()),
-            routing_cache: RankedRwLock::new(NoticeRoutingCache::new(NOTICE_CACHE_MAX_SIZE_BYTES)),
+            stream_receivers: Arc::new(RankedRwLock::new(HashMap::new())),
+            routing_cache: Arc::new(RankedRwLock::new(NoticeRoutingCache::new(NOTICE_CACHE_MAX_SIZE_BYTES))),
             published_events: Arc::new(RankedRwLock::new(VecDeque::new())),
-            server_hijack_state: RankedRwLock::new(QuasarHijackState::default()),
-            next_notice_seq: AtomicU64::new(1),
+            server_hijack_state: Arc::new(RankedRwLock::new(QuasarHijackState::default())),
+            next_notice_seq: Arc::new(AtomicU64::new(1)),
             pending_notices: Arc::new(RwLock::new(Vec::new())),
             queued_notices: Arc::new(RwLock::new(Vec::new())),
             macho_notify_sink: Arc::new(RankedRwLock::new(None)),
+            macho_notify_db_sink: Arc::new(RankedRwLock::new(None)),
+            paired_legacy_macho_notify_sink: Arc::new(RankedRwLock::new(None)),
             ui_view_activated_sink: Arc::new(RankedRwLock::new(None)),
+            ui_view_activated_db_sink: Arc::new(RankedRwLock::new(None)),
             free_fast_checkout_plex: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             has_persisted_free_fast_checkout_plex: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             esi_port: Arc::new(AtomicU16::new(DEFAULT_CDN_HTTP_PORT)),
             // synced_rollback_epoch removed (#915)
-            rehydrate_hooks: RankedRwLock::new(Vec::new()),
-            sync_hooks: RankedRwLock::new(Vec::new()),
+            rehydrate_hooks: Arc::new(RankedRwLock::new(Vec::new())),
+            sync_hooks: Arc::new(RankedRwLock::new(Vec::new())),
+            with_db_hooks: Arc::new(RankedRwLock::new(Vec::new())),
             #[cfg(any(test, feature = "demo-seed"))]
-            tap_state: std::sync::Mutex::new(QuasarTapState::default()),
+            tap_state: Arc::new(std::sync::Mutex::new(QuasarTapState::default())),
         };
         router.hydrate_meta_from_db();
         crate::router::startup_seeds::seed_gateway_startup_globals(&db, &sde);
@@ -739,13 +805,78 @@ impl PublicGatewayRouter {
         router
     }
 
+    pub fn with_db(&self, db: Arc<WorldRepository>) -> Self {
+        let out = Self {
+            descriptors: Arc::clone(&self.descriptors),
+            db: Arc::clone(&db),
+            sde: Arc::clone(&self.sde),
+            gateway_instance_uuid: self.gateway_instance_uuid.clone(),
+            tenant: self.tenant.clone(),
+            handlers: Arc::clone(&self.handlers),
+            db_handlers: Arc::clone(&self.db_handlers),
+            idempotency_cache: Arc::clone(&self.idempotency_cache),
+            subscribers: Arc::clone(&self.subscribers),
+            stream_receivers: Arc::clone(&self.stream_receivers),
+            routing_cache: Arc::clone(&self.routing_cache),
+            published_events: Arc::clone(&self.published_events),
+            server_hijack_state: Arc::clone(&self.server_hijack_state),
+            next_notice_seq: Arc::clone(&self.next_notice_seq),
+            pending_notices: Arc::clone(&self.pending_notices),
+            queued_notices: Arc::clone(&self.queued_notices),
+            macho_notify_sink: Arc::clone(&self.macho_notify_sink),
+            macho_notify_db_sink: Arc::clone(&self.macho_notify_db_sink),
+            paired_legacy_macho_notify_sink: Arc::clone(&self.paired_legacy_macho_notify_sink),
+            ui_view_activated_sink: Arc::clone(&self.ui_view_activated_sink),
+            ui_view_activated_db_sink: Arc::clone(&self.ui_view_activated_db_sink),
+            free_fast_checkout_plex: Arc::clone(&self.free_fast_checkout_plex),
+            has_persisted_free_fast_checkout_plex: Arc::clone(
+                &self.has_persisted_free_fast_checkout_plex,
+            ),
+            esi_port: Arc::clone(&self.esi_port),
+            progression: Arc::new(self.progression.with_db(Arc::clone(&db))),
+            chat_moderation: Arc::clone(&self.chat_moderation),
+            rehydrate_hooks: Arc::clone(&self.rehydrate_hooks),
+            sync_hooks: Arc::clone(&self.sync_hooks),
+            with_db_hooks: Arc::clone(&self.with_db_hooks),
+            #[cfg(any(test, feature = "demo-seed"))]
+            tap_state: Arc::clone(&self.tap_state),
+        };
+        let attach_hooks = self
+            .with_db_hooks
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for hook in attach_hooks {
+            hook(&db);
+        }
+        out
+    }
+
+    pub fn register_db_attach_hook(&self, hook: Arc<dyn Fn(&Arc<WorldRepository>) + Send + Sync>) {
+        self.with_db_hooks
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(hook);
+    }
+
+    pub fn register_db_persistence_hooks(
+        &self,
+        rehydrate: Arc<dyn Fn(&Arc<WorldRepository>) + Send + Sync>,
+        sync: Arc<dyn Fn(&Arc<WorldRepository>) + Send + Sync>,
+    ) {
+        self.rehydrate_hooks.write().unwrap_or_else(|e| e.into_inner()).push(rehydrate);
+        self.sync_hooks.write().unwrap_or_else(|e| e.into_inner()).push(sync);
+    }
+
     pub fn register_persistence_hooks(
         &self,
         rehydrate: Arc<dyn Fn() + Send + Sync>,
         sync: Arc<dyn Fn() + Send + Sync>,
     ) {
-        self.rehydrate_hooks.write().unwrap_or_else(|e| e.into_inner()).push(rehydrate);
-        self.sync_hooks.write().unwrap_or_else(|e| e.into_inner()).push(sync);
+        self.register_db_persistence_hooks(
+            Arc::new(move |_db| rehydrate()),
+            Arc::new(move |_db| sync()),
+        );
     }
 
     pub fn hydrate_meta_from_db(&self) {
@@ -835,7 +966,7 @@ impl PublicGatewayRouter {
         self.progression.sync_to_db();
         let hooks = self.sync_hooks.read().unwrap_or_else(|e| e.into_inner()).clone();
         for hook in hooks {
-            hook();
+            hook(&self.db);
         }
     }
 
@@ -845,7 +976,7 @@ impl PublicGatewayRouter {
         self.progression.rehydrate_from_db();
         let hooks = self.rehydrate_hooks.read().unwrap_or_else(|e| e.into_inner()).clone();
         for hook in hooks {
-            hook();
+            hook(&self.db);
         }
         // rollback_epoch removed under CoW transactions (#915)
         // (line preserved for lock_rank_ratchet.txt stability)
@@ -872,7 +1003,37 @@ impl PublicGatewayRouter {
 
     pub fn register_handler(&self, full_name_or_type_url: &str, handler: QuasarHandlerFn) {
         let key = QuasarDescriptorRegistry::normalize_type_name(full_name_or_type_url).to_string();
-        self.handlers.write().unwrap_or_else(|e| e.into_inner()).insert(key, handler);
+        let db_wrapped: QuasarDbHandlerFn = Arc::new({
+            let h = Arc::clone(&handler);
+            move |ctx, _db, payload, dyn_msg| h(ctx, payload, dyn_msg)
+        });
+        self.handlers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone(), handler);
+        self.db_handlers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, db_wrapped);
+    }
+
+    pub fn register_db_handler(&self, full_name_or_type_url: &str, handler: QuasarDbHandlerFn) {
+        let key = QuasarDescriptorRegistry::normalize_type_name(full_name_or_type_url).to_string();
+        // Legacy 3-arg test compat mirror (direct `router.handlers` reads without `handle_public_request`).
+        // Runtime `handle_public_request` always dispatches via `db_handlers` with per-request `&self.db`.
+        let compat_db = Arc::clone(&self.db);
+        let compat_fn: QuasarHandlerFn = Arc::new({
+            let h = Arc::clone(&handler);
+            move |ctx, payload, dyn_msg| h(ctx, &compat_db, payload, dyn_msg)
+        });
+        self.db_handlers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone(), handler);
+        self.handlers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, compat_fn);
     }
 
     fn register_builtin_core_handlers(&self, db: Arc<WorldRepository>, sde: Arc<eve_sde::SdeRegistry>) {
@@ -883,15 +1044,14 @@ impl PublicGatewayRouter {
         );
 
         // 2. eve_public.character.GetNamesByUserRequest -> eve_public.character.GetNamesByUserResponse
-        let db_chars = Arc::clone(&db);
         let desc_chars = Arc::clone(&self.descriptors);
-        self.register_handler(
+        self.register_db_handler(
             "eve_public.character.GetNamesByUserRequest",
-            Arc::new(move |ctx, _any, _dyn_msg| {
+            Arc::new(move |ctx, db, _any, _dyn_msg| {
                 let Some(uid) = ctx.effective_user_id() else {
                     return Err((STATUS_UNAUTHORIZED, "Authenticated user required".to_string()));
                 };
-                let chars = db_chars.get_characters_for_user(uid as u64);
+                let chars = db.get_characters_for_user(uid as u64);
                 let mut resp = eve_proto::pb::message_with_registry(
                     Arc::clone(&desc_chars),
                     "eve_public.character.GetNamesByUserResponse",
@@ -1541,7 +1701,16 @@ impl PublicGatewayRouter {
         };
         let norm_type = payload_any.normalized_type_name().to_string();
         let has_descriptor = self.descriptors.get_message(&norm_type).is_some();
-        let has_handler = self.handlers.read().unwrap_or_else(|e| e.into_inner()).contains_key(&norm_type);
+        let has_handler = self
+            .db_handlers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&norm_type)
+            || self
+                .handlers
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&norm_type);
         if !has_descriptor && !has_handler {
             let dec = crate::warn_limiter::check_global_warn(
                 crate::warn_limiter::WarnCategory::NotInCatalog,
@@ -1640,17 +1809,34 @@ impl PublicGatewayRouter {
         .with_service_roles(session.role)
         .with_idempotency_key(forwarded_idem_key);
 
-        let handler_opt = self
-            .handlers
+        let handler_opt: Option<QuasarDbHandlerFn> = self
+            .db_handlers
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(&norm_type)
-            .cloned();
+            .cloned()
+            .or_else(|| {
+                self.handlers
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&norm_type)
+                    .cloned()
+                    .map(|legacy| {
+                        Arc::new(
+                            move |ctx: &AuthoritativeContext,
+                                  _db: &Arc<WorldRepository>,
+                                  payload: &GoogleAny,
+                                  msg: &DynamicQuasarMessage| {
+                                legacy(ctx, payload, msg)
+                            },
+                        ) as QuasarDbHandlerFn
+                    })
+            });
 
         let pre_notice_len = self.pending_notices.read().unwrap_or_else(|e| e.into_inner()).len();
         let (status_code, status_message, rsp_payload) = match handler_opt {
             Some(handler) => match isolate_side_effect("quasar_gateway.handler", || {
-                handler(&auth_ctx, payload_any, &dyn_msg)
+                handler(&auth_ctx, &self.db, payload_any, &dyn_msg)
             }) {
                 Some(Ok(any_out)) if any_out.type_url.is_empty() && any_out.value.is_empty() => {
                     (STATUS_OK, "OK".to_string(), None)
@@ -1838,15 +2024,26 @@ impl PublicGatewayRouter {
                     &payload.value,
                 ) {
                     if let Some(DynamicValue::String(view_name)) = msg.get(1) {
-                        let sink_opt = self
-                            .ui_view_activated_sink
+                        let db_sink_opt = self
+                            .ui_view_activated_db_sink
                             .read()
                             .unwrap_or_else(|e| e.into_inner())
                             .clone();
-                        if let Some(sink) = sink_opt {
-                            isolate_side_effect("quasar_gateway.ui_view_activated_sink", || {
-                                sink(session, view_name.as_str());
+                        if let Some(sink) = db_sink_opt {
+                            isolate_side_effect("quasar_gateway.ui_view_activated_db_sink", || {
+                                sink(&self.db, session, view_name.as_str());
                             });
+                        } else {
+                            let sink_opt = self
+                                .ui_view_activated_sink
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone();
+                            if let Some(sink) = sink_opt {
+                                isolate_side_effect("quasar_gateway.ui_view_activated_sink", || {
+                                    sink(session, view_name.as_str());
+                                });
+                            }
                         }
                     }
                 }

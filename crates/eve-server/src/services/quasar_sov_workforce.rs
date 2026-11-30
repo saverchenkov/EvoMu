@@ -569,12 +569,12 @@ pub(crate) fn with_system_hub_network_reconcile<T, E>(
 }
 
 /// Registers `eve_public.sovereignty.hub.workforce.api` handlers.
-pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>, sde: Arc<SdeRegistry>) {
+pub fn register_handlers(router: &PublicGatewayRouter, _db: Arc<WorldRepository>, sde: Arc<SdeRegistry>) {
     {
-        let (db, sde) = (Arc::clone(&db), Arc::clone(&sde));
-        router.register_handler(
+        let sde = Arc::clone(&sde);
+        router.register_db_handler(
             "eve_public.sovereignty.hub.workforce.api.GetStateRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 let hub_id = required_id(dyn_msg, 1, "Hub")?;
                 db.with_snapshot(|snap| {
                     let c = caller(ctx, snap)?;
@@ -587,10 +587,9 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>,
         );
     }
     {
-        let db = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve_public.sovereignty.hub.workforce.api.GetConfigurationRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 let hub_id = required_id(dyn_msg, 1, "Hub")?;
                 db.with_snapshot(|snap| {
                     let c = caller(ctx, snap)?;
@@ -604,16 +603,16 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>,
         );
     }
     {
-        let (db, sde, pending) = (Arc::clone(&db), Arc::clone(&sde), Arc::clone(&router.pending_notices));
-        router.register_handler(
+        let (sde, pending) = (Arc::clone(&sde), Arc::clone(&router.pending_notices));
+        router.register_db_handler(
             "eve_public.sovereignty.hub.workforce.api.ConfigureRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 let hub_id = required_id(dyn_msg, 1, "Hub")?;
                 let new_mode = match dyn_msg.get(2) {
                     Some(DynamicValue::Message(cfg)) => decode_configuration(cfg)?,
                     _ => return Err((STATUS_BAD_REQUEST, "Workforce configuration is required".into())),
                 };
-                transact(&db, |snap| {
+                transact(db, |snap| {
                     let c = caller(ctx, snap)?;
                     require_caller_roles(&c, HUB_MANAGER_ROLES, "configure sovereignty hub workforce")?;
                     corp_owned_structure(snap, &c, hub_id, &[TYPE_SOVEREIGNTY_HUB], "Sovereignty hub")?;
@@ -647,10 +646,10 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>,
         );
     }
     {
-        let (db, sde) = (Arc::clone(&db), Arc::clone(&sde));
-        router.register_handler(
+        let sde = Arc::clone(&sde);
+        router.register_db_handler(
             "eve_public.sovereignty.hub.workforce.api.GetNetworkableHubsRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 let hub_id = required_id(dyn_msg, 1, "Hub")?;
                 db.with_snapshot(|snap| {
                     let c = caller(ctx, snap)?;

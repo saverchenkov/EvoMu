@@ -78,18 +78,18 @@ fn resolve_track_key(tracks: &HashMap<u32, CommunityTrackState>, id: u32) -> Opt
 
 #[derive(Default)]
 pub struct ProgressionExtraManager {
-    pub community_track_templates: RwLock<HashMap<u32, CommunityTrackTemplateInfo>>,
-    pub community_tracks: RwLock<HashMap<u32, CommunityTrackState>>,
+    pub community_track_templates: Arc<RwLock<HashMap<u32, CommunityTrackTemplateInfo>>>,
+    pub community_tracks: Arc<RwLock<HashMap<u32, CommunityTrackState>>>,
     /// Admin-started tales: tale_id -> (spawn_template_id, solar_system_id, started_at_unix).
-    pub active_tales: RwLock<HashMap<u32, (u32, u32, u64)>>,
-    pub generic_goals: RwLock<HashMap<String, GenericGoalRecord>>,
-    pub campaigns: RwLock<HashMap<u64, CampaignRecord>>,
-    pub campaign_objectives: RwLock<HashMap<u64, CampaignObjectiveRecord>>,
-    pub campaign_tracks: RwLock<HashMap<u64, CampaignTrackRecord>>,
+    pub active_tales: Arc<RwLock<HashMap<u32, (u32, u32, u64)>>>,
+    pub generic_goals: Arc<RwLock<HashMap<String, GenericGoalRecord>>>,
+    pub campaigns: Arc<RwLock<HashMap<u64, CampaignRecord>>>,
+    pub campaign_objectives: Arc<RwLock<HashMap<u64, CampaignObjectiveRecord>>>,
+    pub campaign_tracks: Arc<RwLock<HashMap<u64, CampaignTrackRecord>>>,
     pub corp_state: Option<Arc<crate::services::quasar_social_corp::QuasarCorpState>>,
     pub db: Option<Arc<WorldRepository>>,
     pub sde: Option<Arc<eve_sde::SdeRegistry>>,
-    pub sde_event_tale_templates: std::collections::HashSet<u32>,
+    pub sde_event_tale_templates: Arc<std::collections::HashSet<u32>>,
 }
 
 pub use super::quasar_campaign_state::{CampaignObjectiveRecord, CampaignRecord, CampaignTrackRecord};
@@ -114,6 +114,54 @@ pub struct GenericGoalRecord {
 }
 
 impl ProgressionExtraManager {
+    pub fn with_db(&self, db: Arc<WorldRepository>) -> Self {
+        let swapped_db = self.db.as_ref().map(|_| Arc::clone(&db));
+        let corp_state = self
+            .corp_state
+            .as_ref()
+            .map(|cs| {
+                if self.db.is_some() {
+                    Arc::new(cs.with_db(Arc::clone(&db)))
+                } else {
+                    Arc::clone(cs)
+                }
+            });
+        Self {
+            community_track_templates: Arc::clone(&self.community_track_templates),
+            community_tracks: Arc::clone(&self.community_tracks),
+            active_tales: Arc::clone(&self.active_tales),
+            generic_goals: Arc::clone(&self.generic_goals),
+            campaigns: Arc::clone(&self.campaigns),
+            campaign_objectives: Arc::clone(&self.campaign_objectives),
+            campaign_tracks: Arc::clone(&self.campaign_tracks),
+            corp_state,
+            db: swapped_db,
+            sde: self.sde.clone(),
+            sde_event_tale_templates: Arc::clone(&self.sde_event_tale_templates),
+        }
+    }
+
+    pub fn with_db_and_corp_state(
+        &self,
+        db: Arc<WorldRepository>,
+        corp_state: Arc<crate::services::quasar_social_corp::QuasarCorpState>,
+    ) -> Self {
+        let swapped_db = self.db.as_ref().map(|_| db);
+        Self {
+            community_track_templates: Arc::clone(&self.community_track_templates),
+            community_tracks: Arc::clone(&self.community_tracks),
+            active_tales: Arc::clone(&self.active_tales),
+            generic_goals: Arc::clone(&self.generic_goals),
+            campaigns: Arc::clone(&self.campaigns),
+            campaign_objectives: Arc::clone(&self.campaign_objectives),
+            campaign_tracks: Arc::clone(&self.campaign_tracks),
+            corp_state: Some(corp_state),
+            db: swapped_db,
+            sde: self.sde.clone(),
+            sde_event_tale_templates: Arc::clone(&self.sde_event_tale_templates),
+        }
+    }
+
     pub fn new(db: Option<Arc<WorldRepository>>) -> Self {
         let (tracks_loaded, goals_loaded, tales_loaded, camps_loaded, objs_loaded, camp_tracks_loaded) = db.as_ref().map(|d| {
             d.with_snapshot(|s| {
@@ -140,17 +188,17 @@ impl ProgressionExtraManager {
         }).unwrap_or((None, None, None, None, None, None));
 
         Self {
-            community_track_templates: RwLock::new(HashMap::new()),
-            community_tracks: RwLock::new(tracks_loaded.unwrap_or_default()),
-            active_tales: RwLock::new(tales_loaded.unwrap_or_default()),
-            generic_goals: RwLock::new(goals_loaded.unwrap_or_default()),
-            campaigns: RwLock::new(camps_loaded.unwrap_or_default()),
-            campaign_objectives: RwLock::new(objs_loaded.unwrap_or_default()),
-            campaign_tracks: RwLock::new(camp_tracks_loaded.unwrap_or_default()),
+            community_track_templates: Arc::new(RwLock::new(HashMap::new())),
+            community_tracks: Arc::new(RwLock::new(tracks_loaded.unwrap_or_default())),
+            active_tales: Arc::new(RwLock::new(tales_loaded.unwrap_or_default())),
+            generic_goals: Arc::new(RwLock::new(goals_loaded.unwrap_or_default())),
+            campaigns: Arc::new(RwLock::new(camps_loaded.unwrap_or_default())),
+            campaign_objectives: Arc::new(RwLock::new(objs_loaded.unwrap_or_default())),
+            campaign_tracks: Arc::new(RwLock::new(camp_tracks_loaded.unwrap_or_default())),
             corp_state: None,
             db,
             sde: None,
-            sde_event_tale_templates: std::collections::HashSet::new(),
+            sde_event_tale_templates: Arc::new(std::collections::HashSet::new()),
         }
     }
 
@@ -165,6 +213,7 @@ impl ProgressionExtraManager {
         if let Some(sde) = sde {
             if let Ok(records) = sde.load_cfsd_nested("res:/staticdata/community_track_templates.fsdbinary") {
                 let mut templates = mgr.community_track_templates.write().unwrap_or_else(|e| e.into_inner());
+                let mut tale_set = std::collections::HashSet::new();
                 for (id_str, val) in records {
                     if let Ok(id) = id_str.parse::<u32>() {
                         let name = val.get("name").and_then(|v| v.as_str()).unwrap_or("Community Track").to_string();
@@ -175,10 +224,11 @@ impl ProgressionExtraManager {
                             .and_then(|v| v.as_array())
                             .map(|arr| arr.iter().filter_map(|x| x.as_u64().and_then(|n| u32::try_from(n).ok())).collect())
                             .unwrap_or_default();
-                        mgr.sde_event_tale_templates.extend(tale_templates.iter().copied());
+                        tale_set.extend(tale_templates.iter().copied());
                         templates.insert(id, CommunityTrackTemplateInfo { template_id: id, name, target_progress: target, tale_templates });
                     }
                 }
+                mgr.sde_event_tale_templates = Arc::new(tale_set);
                 let mut tracks = mgr.community_tracks.write().unwrap_or_else(|e| e.into_inner());
                 let had_persisted = !tracks.is_empty();
                 for t in tracks.values_mut() {
@@ -516,12 +566,13 @@ pub fn register_progression_extra_handlers(
             .filter(|&id| id != 0)
     };
 
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.communitytrack.api.GetRequest",
-        Arc::new(move |_ctx, _any, dyn_msg| {
+        Arc::new(move |_ctx, db, _any, dyn_msg| {
             let tid = extract_track_id(dyn_msg)
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing community track Identifier".into()))?;
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let track = mgr
                 .get_community_track(tid)
                 .ok_or_else(|| (STATUS_NOT_FOUND, "Community track not found".into()))?;
@@ -530,12 +581,13 @@ pub fn register_progression_extra_handlers(
         }),
     );
 
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve.communitytrack.api.GetRequest",
-        Arc::new(move |_ctx, _any, dyn_msg| {
+        Arc::new(move |_ctx, db, _any, dyn_msg| {
             let tid = extract_track_id(dyn_msg)
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing community track Identifier".into()))?;
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let track = mgr
                 .get_community_track(tid)
                 .ok_or_else(|| (STATUS_NOT_FOUND, "Community track not found".into()))?;
@@ -544,11 +596,11 @@ pub fn register_progression_extra_handlers(
         }),
     );
 
-    let mgr = Arc::clone(&manager);
+    let mgr_base = Arc::clone(&manager);
     let q_track_add = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve.communitytrack.api.AddProgressRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             require_admin_role(ctx)?;
             if ctx.effective_character_id().is_none() {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
@@ -566,6 +618,7 @@ pub fn register_progression_extra_handlers(
                 })
                 .filter(|&d| d > 0)
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing or non-positive community track progress delta".into()))?;
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let (updated, completed) = mgr
                 .add_community_progress_with_completion(tid, delta)
                 .ok_or_else(|| (STATUS_NOT_FOUND, "Community track not found".into()))?;
@@ -587,13 +640,14 @@ pub fn register_progression_extra_handlers(
         }),
     );
 
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve.communitytrack.api.StartRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             require_admin_role(ctx)?;
             let tid = extract_track_id(dyn_msg)
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing community track Identifier".into()))?;
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let found_existing = {
                 let mut tracks = mgr.community_tracks.write().unwrap_or_else(|e| e.into_inner());
                 if let Some(key) = resolve_track_key(&tracks, tid) {
@@ -615,13 +669,14 @@ pub fn register_progression_extra_handlers(
         }),
     );
 
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve.communitytrack.api.StopRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             require_admin_role(ctx)?;
             let tid = extract_track_id(dyn_msg)
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing community track Identifier".into()))?;
+            let mgr = mgr_base.with_db(Arc::clone(db));
             {
                 let mut tracks = mgr.community_tracks.write().unwrap_or_else(|e| e.into_inner());
                 let key = resolve_track_key(&tracks, tid)
@@ -636,11 +691,11 @@ pub fn register_progression_extra_handlers(
         }),
     );
 
-    let mgr = Arc::clone(&manager);
+    let mgr_base = Arc::clone(&manager);
     let q_track_set = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve.communitytrack.admin.api.SetProgressRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             require_admin_role(ctx)?;
             let tid = extract_track_id(dyn_msg)
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing community track Identifier".into()))?;
@@ -654,6 +709,7 @@ pub fn register_progression_extra_handlers(
                     _ => None,
                 })
                 .unwrap_or(0);
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let completed_track_id = {
                 let mut tracks = mgr.community_tracks.write().unwrap_or_else(|e| e.into_inner());
                 let key = resolve_track_key(&tracks, tid)
@@ -681,11 +737,11 @@ pub fn register_progression_extra_handlers(
     // ------------------------------------------------------------------------
     // 2. Tales Handlers
     // ------------------------------------------------------------------------
-    let mgr = Arc::clone(&manager);
+    let mgr_base = Arc::clone(&manager);
     let q_start_tale = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve.tale.api.StartTaleRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             require_admin_role(ctx)?;
             let Some(_cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
@@ -698,6 +754,7 @@ pub fn register_progression_extra_handlers(
             let system_id = seq_id_of(dyn_msg, 2)
                 .and_then(|v| u32::try_from(v).ok())
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing solar_system identifier".to_string()))?;
+            let mgr = mgr_base.with_db(Arc::clone(db));
             // A tale is anchored to a real solar system from the static data.
             if mgr.sde.as_ref().is_some_and(|sde| !sde.solar_systems.contains_key(&system_id)) {
                 return Err((STATUS_NOT_FOUND, format!("Unknown solar system {system_id}")));
@@ -722,11 +779,11 @@ pub fn register_progression_extra_handlers(
         }),
     );
 
-    let mgr = Arc::clone(&manager);
+    let mgr_base = Arc::clone(&manager);
     let q_stop_tales = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve.tale.api.StopTalesRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             require_admin_role(ctx)?;
             let Some(_cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
@@ -735,6 +792,7 @@ pub fn register_progression_extra_handlers(
             let template_id = seq_id_of(dyn_msg, 1)
                 .and_then(|v| u32::try_from(v).ok())
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing spawn_template identifier".to_string()))?;
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let stopped: Vec<(u32, u32)> = {
                 let mut tales = mgr.active_tales.write().unwrap_or_else(|e| e.into_inner());
                 let ids: Vec<u32> = tales.iter().filter(|(_, t)| t.0 == template_id).map(|(id, _)| *id).collect();
@@ -771,11 +829,12 @@ pub fn register_progression_extra_handlers(
         }),
     );
 
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve.tale.api.GetActiveTalesCountRequest",
-        Arc::new(move |_ctx, _any, dyn_msg| {
+        Arc::new(move |_ctx, db, _any, dyn_msg| {
             // GetActiveTalesCountRequest { spawn_template = 1 }; an absent template counts all tales.
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let filter = seq_id_of(dyn_msg, 1).and_then(|v| u32::try_from(v).ok());
             let count = mgr
                 .active_tales
@@ -944,14 +1003,15 @@ pub fn register_progression_extra_handlers(
         list
     }
 
-    let mgr = Arc::clone(&manager);
+    let mgr_base = Arc::clone(&manager);
     let q_create_goal = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.goal.api.CreateRequest",
-        Arc::new(move |ctx, any, dyn_msg| {
+        Arc::new(move |ctx, db, any, dyn_msg| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let corpid = ctx.effective_corporation_id().or_else(|| {
                 mgr.db.as_ref().and_then(|d| d.with_snapshot(|s| s.characters.get(&(cid as i64)).map(|c| c.corporation_id as u32)))
             });
@@ -1074,13 +1134,14 @@ pub fn register_progression_extra_handlers(
         }),
     );
 
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.goal.api.GetRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let Some(target_uuid) = extract_uuid(dyn_msg, 1) else {
                 return Err((STATUS_BAD_REQUEST, "Missing goal Identifier.uuid".into()));
             };
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let goal_corp = mgr.goal_corp_id(&target_uuid);
             if let (Some(cid), Some(gc)) = (ctx.effective_character_id(), goal_corp) {
                 if let Some(ref db) = mgr.db {
@@ -1114,12 +1175,13 @@ pub fn register_progression_extra_handlers(
         }),
     );
 
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.goal.api.GetAllRequest",
-        Arc::new(move |ctx, _any, _dyn| {
+        Arc::new(move |ctx, db, _any, _dyn| {
             let caller_cid = ctx.effective_character_id();
             let is_admin = crate::quasar_gateway::require_admin_role(ctx).is_ok();
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let caller_corp = caller_cid.and_then(|cid| {
                 mgr.db.as_ref().and_then(|db| {
                     db.with_snapshot(|s| s.characters.get(&(cid as i64)).map(|c| c.corporation_id as u32))
@@ -1181,17 +1243,18 @@ pub fn register_progression_extra_handlers(
         })
     };
 
-    let mgr = Arc::clone(&manager);
+    let mgr_base = Arc::clone(&manager);
     let q_close_goal = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.goal.api.CloseRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let Some(caller_id) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Authentication required".into()));
             };
             let Some(target_uuid) = extract_uuid(dyn_msg, 1) else {
                 return Err((STATUS_BAD_REQUEST, "Missing goal Identifier.uuid".into()));
             };
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let now_u = ctx.now_unix();
             let hex = uuid_to_hex(&target_uuid);
             let goal_corp = mgr.goal_corp_id(&target_uuid);
@@ -1225,11 +1288,11 @@ pub fn register_progression_extra_handlers(
         }),
     );
 
-    let mgr = Arc::clone(&manager);
+    let mgr_base = Arc::clone(&manager);
     let q_set_prog = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.goal.api.SetCurrentProgressRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             require_admin_role(ctx)?;
             let Some(target_uuid) = extract_uuid(dyn_msg, 1) else {
                 return Err((STATUS_BAD_REQUEST, "Missing goal Identifier.uuid".into()));
@@ -1250,6 +1313,7 @@ pub fn register_progression_extra_handlers(
                     _ => None,
                 })
                 .unwrap_or(0);
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let now_u = ctx.now_unix();
             let hex = uuid_to_hex(&target_uuid);
             let (live_g, _) = load_live_goal(&mgr, &target_uuid, now_u)
@@ -1296,17 +1360,18 @@ pub fn register_progression_extra_handlers(
         }),
     );
 
-    let mgr = Arc::clone(&manager);
+    let mgr_base = Arc::clone(&manager);
     let q_del_goal = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.goal.api.DeleteRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let Some(caller_id) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Authentication required".into()));
             };
             let Some(target_uuid) = extract_uuid(dyn_msg, 1) else {
                 return Err((STATUS_BAD_REQUEST, "Missing goal Identifier.uuid".into()));
             };
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let now_u = ctx.now_unix();
             let hex = uuid_to_hex(&target_uuid);
             let goal_corp = mgr.goal_corp_id(&target_uuid);
@@ -1342,11 +1407,11 @@ pub fn register_progression_extra_handlers(
         ("eve.goal.api.SetNameRequest", "eve.goal.api.SetNameResponse", true),
         ("eve.goal.api.SetDescriptionRequest", "eve.goal.api.SetDescriptionResponse", false),
     ] {
-        let mgr = Arc::clone(&manager);
+        let mgr_base = Arc::clone(&manager);
         let q_rename_goal = Arc::clone(&router.queued_notices);
-        router.register_handler(
+        router.register_db_handler(
             req_name,
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 require_admin_role(ctx)?;
                 let Some(target_uuid) = extract_uuid(dyn_msg, 1) else {
                     return Err((STATUS_BAD_REQUEST, "Missing goal Identifier.uuid".into()));
@@ -1358,6 +1423,7 @@ pub fn register_progression_extra_handlers(
                 if is_name && text.trim().is_empty() {
                     return Err((STATUS_BAD_REQUEST, "Goal name must not be empty".into()));
                 }
+                let mgr = mgr_base.with_db(Arc::clone(db));
                 let now_u = ctx.now_unix();
                 let (live_g, _) = load_live_goal(&mgr, &target_uuid, now_u)
                     .ok_or_else(|| (STATUS_NOT_FOUND, "Goal not found".into()))?;
@@ -1392,13 +1458,14 @@ pub fn register_progression_extra_handlers(
         );
     }
 
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.goal.api.GetCapacityRequest",
-        Arc::new(move |ctx, _any, _dyn| {
+        Arc::new(move |ctx, db, _any, _dyn| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let count = collect_all_live_goals(&mgr, ctx.now_unix())
                 .into_iter()
                 .filter(|g| g.creator_id == cid && !g.closed)
@@ -1445,16 +1512,17 @@ pub fn register_progression_extra_handlers(
         }
     };
 
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.goal.contribution.api.GetContributorSummariesForGoalRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
             let Some(target_uuid) = extract_uuid(dyn_msg, 1) else {
                 return Err((STATUS_BAD_REQUEST, "Missing goal Identifier.uuid".into()));
             };
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let (g, _) = load_live_goal(&mgr, &target_uuid, ctx.now_unix())
                 .ok_or_else(|| (STATUS_NOT_FOUND, "Goal not found".into()))?;
             if let Some(gc) = mgr.goal_corp_id(&target_uuid) {
@@ -1481,16 +1549,17 @@ pub fn register_progression_extra_handlers(
         }),
     );
 
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.goal.contribution.api.GetMyContributorSummaryForGoalRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
             let Some(target_uuid) = extract_uuid(dyn_msg, 1) else {
                 return Err((STATUS_BAD_REQUEST, "Missing goal Identifier.uuid".into()));
             };
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let (g, _) = load_live_goal(&mgr, &target_uuid, ctx.now_unix())
                 .ok_or_else(|| (STATUS_NOT_FOUND, "Goal not found".into()))?;
             let prog = resolve_goal_contribs(&mgr, &g)
@@ -1512,13 +1581,14 @@ pub fn register_progression_extra_handlers(
         }),
     );
 
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.goal.contribution.api.GetMyContributorSummariesRequest",
-        Arc::new(move |ctx, _any, _dyn_msg| {
+        Arc::new(move |ctx, db, _any, _dyn_msg| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let mut resp = pb::message("eve_public.goal.contribution.api.GetMyContributorSummariesResponse");
             for g in collect_all_live_goals(&mgr, ctx.now_unix()) {
                 if let Some((_, prog)) = resolve_goal_contribs(&mgr, &g).into_iter().find(|&(c, p)| c == cid && p > 0) {
@@ -1544,10 +1614,10 @@ pub fn register_progression_extra_handlers(
     // ------------------------------------------------------------------------
     // 5. Seasonal Challenges
     // ------------------------------------------------------------------------
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve.seasonalevent.challenge.GetChallengesForCharacterRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let req_cid = extract_track_id(dyn_msg).map(|id| id as i64);
             let effective_cid = ctx.effective_character_id().map(|id| id as i64).unwrap_or(0);
             let is_admin = crate::quasar_gateway::require_admin_role(ctx).is_ok();
@@ -1563,6 +1633,7 @@ pub fn register_progression_extra_handlers(
             if char_id <= 0 {
                 return Err((STATUS_BAD_REQUEST, "Missing character ID".into()));
             }
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let challenges = if let Some(ref db) = mgr.db {
                 let now_ft = db.clock().now_blueos_filetime_ticks();
                 db.with_snapshot(|snap| {

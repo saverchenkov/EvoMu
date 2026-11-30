@@ -1271,17 +1271,33 @@ fn handle_job_complete_early(
 
 pub fn register(router: &PublicGatewayRouter, state: Arc<SkinrCosmeticsState>) {
     register_live_skinr_state(&state);
+    let st_attach = Arc::clone(&state);
+    router.register_db_attach_hook(Arc::new(move |db| {
+        super::quasar_cosmetics_skinr::register_live_skinr_state_for_db(db, &st_attach);
+    }));
     macro_rules! reg {
         ($name:expr, $closure:expr) => {{
-            let s = Arc::clone(&state);
-            router.register_handler($name, Arc::new(move |ctx, any, dyn_msg| ($closure)(&s, ctx, any, dyn_msg)));
+            let s_base = Arc::clone(&state);
+            router.register_db_handler(
+                $name,
+                Arc::new(move |ctx, db, any, dyn_msg| {
+                    let s = Arc::new(s_base.with_db(Arc::clone(db)));
+                    ($closure)(&s, ctx, any, dyn_msg)
+                }),
+            );
         }};
     }
     macro_rules! reg_q {
         ($name:expr, $closure:expr) => {{
-            let s = Arc::clone(&state);
+            let s_base = Arc::clone(&state);
             let q = Arc::clone(&router.queued_notices);
-            router.register_handler($name, Arc::new(move |ctx, any, dyn_msg| ($closure)(&s, &q, ctx, any, dyn_msg)));
+            router.register_db_handler(
+                $name,
+                Arc::new(move |ctx, db, any, dyn_msg| {
+                    let s = Arc::new(s_base.with_db(Arc::clone(db)));
+                    ($closure)(&s, &q, ctx, any, dyn_msg)
+                }),
+            );
         }};
     }
 

@@ -310,8 +310,7 @@ pub fn with_identity_store<R>(
 pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
 
     // 1. eve_public.auth.AuthenticateUsernameRequest -> eve_public.auth.AuthenticateUsernameResponse
-    let db_auth = Arc::clone(&db);
-    let auth_handler: crate::quasar_gateway::QuasarHandlerFn = Arc::new(move |_ctx, _any, dyn_msg| {
+    let auth_handler: crate::quasar_gateway::QuasarDbHandlerFn = Arc::new(move |_ctx, db, _any, dyn_msg| {
         let mut username = String::new();
         let mut password = String::new();
         if let Some(DynamicValue::Message(creds)) = dyn_msg.get(1) {
@@ -348,7 +347,7 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
                 "Invalid username or password".into(),
             ));
         }
-        if db_auth.authenticate(&username, &password).is_err() {
+        if db.authenticate(&username, &password).is_err() {
             return Err((
                 crate::quasar_gateway::STATUS_UNAUTHORIZED,
                 "Invalid username or password".into(),
@@ -363,7 +362,7 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
             .to_any()
             .map_err(|e| (crate::quasar_gateway::STATUS_INTERNAL_ERROR, e.to_string()))
     });
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.auth.AuthenticateUsernameRequest",
         auth_handler,
     );
@@ -391,10 +390,9 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
     );
 
     // 3. eve_public.auth.steam.AuthenticateSteamRequest -> eve_public.auth.steam.AuthenticateSteamResponse
-    let db_steam_auth = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.auth.steam.AuthenticateSteamRequest",
-        Arc::new(move |ctx, any, dyn_msg| {
+        Arc::new(move |ctx, db, any, dyn_msg| {
             let caller_uid = ctx
                 .effective_user_id()
                 .ok_or_else(|| {
@@ -405,7 +403,7 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
                 })? as u64;
             let steam_id = extract_dyn_string(dyn_msg, &any.value, 1).unwrap_or_default();
             let uid = if !steam_id.is_empty() {
-                let linked = read_identity_store(&db_steam_auth, |st| {
+                let linked = read_identity_store(db, |st| {
                     st.steam_links.get(&steam_id).copied()
                 })
                 .ok_or_else(|| {
@@ -436,10 +434,9 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
     );
 
     // 4. eve_public.user.license.api.GetRequest -> eve_public.user.license.api.GetResponse
-    let db_lic_get = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.user.license.api.GetRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let Some(uid_i32) = ctx.effective_user_id() else {
                 return Err((
                     crate::quasar_gateway::STATUS_UNAUTHORIZED,
@@ -467,7 +464,7 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
             }
             let uid = uid_i32 as u64;
             let now = ctx.now_unix();
-            let (expiry, persisted_last_mod) = read_identity_store(&db_lic_get, |guard| {
+            let (expiry, persisted_last_mod) = read_identity_store(db, |guard| {
                 (
                     guard.omega_subscriptions.get(&uid).copied().unwrap_or(0),
                     guard.omega_license_last_modified.get(&uid).copied(),
@@ -485,7 +482,7 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
                 ts as i64
             } else {
                 let stamped = now.max(1);
-                with_identity_store(&db_lic_get, |guard| {
+                with_identity_store(db, |guard| {
                     *guard
                         .omega_license_last_modified
                         .entry(uid)
@@ -515,10 +512,9 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
     // 5. eve.legal.agreement.api.GetLatestRequest -> GetLatestResponse
     // Intentional IT contract deviation (`features_fleet_broadcast_rpcs.rs` reads field 2 of
     // inner agreement submessage as raw UTF-8 string rather than Entry.attributes submessage).
-    let db_latest = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.legal.agreement.api.GetLatestRequest",
-        Arc::new(move |ctx, _any, _dyn_msg| {
+        Arc::new(move |ctx, db, _any, _dyn_msg| {
             let Some(uid_i32) = ctx.effective_user_id() else {
                 return Err((
                     crate::quasar_gateway::STATUS_UNAUTHORIZED,
@@ -526,7 +522,7 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
                 ));
             };
             let uid = uid_i32 as u64;
-            let accepted = read_identity_store(&db_latest, |st| {
+            let accepted = read_identity_store(db, |st| {
                 st.accepted_agreements.get(&uid).cloned().unwrap_or_default()
             });
             let mut doc_fields = vec![WireField {
@@ -554,10 +550,9 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
     );
 
     // 6. eve.user.legal.agreement.api.AcceptRequest -> AcceptResponse
-    let db_accept = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.user.legal.agreement.api.AcceptRequest",
-        Arc::new(move |ctx, any, dyn_msg| {
+        Arc::new(move |ctx, db, any, dyn_msg| {
             let Some(uid_i32) = ctx.effective_user_id() else {
                 return Err((
                     crate::quasar_gateway::STATUS_UNAUTHORIZED,
@@ -575,7 +570,7 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
             } else {
                 "eula_v24".to_string()
             };
-            with_identity_store(&db_accept, |guard| {
+            with_identity_store(db, |guard| {
                 guard
                     .accepted_agreements
                     .entry(uid)
@@ -656,19 +651,18 @@ fn extract_dyn_string(
 
 fn register_federated_and_transfer_handlers(
     router: &PublicGatewayRouter,
-    db: Arc<WorldRepository>,
+    _db: Arc<WorldRepository>,
 ) {
     // Steam / Epic federated account linking & entitlement delivery (`feat:account.steam-epic-accounts`)
-    let db_steam_link = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.vendors.steam.user.api.admin.LinkRequest",
-        Arc::new(move |ctx, any, dyn_msg| {
+        Arc::new(move |ctx, db, any, dyn_msg| {
             crate::quasar_gateway::require_admin_role(ctx)?;
             let steam_id = extract_dyn_string(dyn_msg, &any.value, 1).unwrap_or_else(|| "steam_default".into());
             let uid = extract_dyn_u64(dyn_msg, &any.value, 2)
                 .or_else(|| ctx.effective_user_id().map(|u| u as u64))
                 .unwrap_or(1);
-            with_identity_store(&db_steam_link, |st| {
+            with_identity_store(db, |st| {
                 st.steam_links.insert(steam_id.clone(), uid);
             });
             pb::message("eve.vendors.steam.user.api.admin.LinkResponse")
@@ -677,10 +671,9 @@ fn register_federated_and_transfer_handlers(
         }),
     );
 
-    let db_epic_user = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.vendors.epic.api.GetUserByEpicUserIDRequest",
-        Arc::new(move |ctx, any, dyn_msg| {
+        Arc::new(move |ctx, db, any, dyn_msg| {
             let caller_uid = ctx
                 .effective_user_id()
                 .ok_or_else(|| {
@@ -699,7 +692,7 @@ fn register_federated_and_transfer_handlers(
                     ));
                 }
             }
-            let uid = with_identity_store(&db_epic_user, |st| {
+            let uid = with_identity_store(db, |st| {
                 if let Some(u) = explicit_uid {
                     st.epic_links.insert(epic_id.clone(), u);
                     u
@@ -716,16 +709,15 @@ fn register_federated_and_transfer_handlers(
         }),
     );
 
-    let db_epic_deliv = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.vendors.epic.api.DeliverEntitlementRequest",
-        Arc::new(move |ctx, any, dyn_msg| {
+        Arc::new(move |ctx, db, any, dyn_msg| {
             crate::quasar_gateway::require_admin_role(ctx)?;
             let epic_id = extract_dyn_string(dyn_msg, &any.value, 1).unwrap_or_else(|| "epic_default".into());
             let grant_id = extract_dyn_string(dyn_msg, &any.value, 2).unwrap_or_else(|| format!("epic_grant:{epic_id}"));
             let type_id = extract_dyn_u64(dyn_msg, &any.value, 3).unwrap_or(44992) as u32;
             let qty = extract_dyn_u64(dyn_msg, &any.value, 4).unwrap_or(1) as i32;
-            let (uid, is_new) = with_identity_store(&db_epic_deliv, |st| {
+            let (uid, is_new) = with_identity_store(db, |st| {
                 let u = st
                     .epic_links
                     .get(&epic_id)
@@ -742,7 +734,7 @@ fn register_federated_and_transfer_handlers(
                     format!("External entitlement {grant_id} has already been delivered"),
                 ));
             }
-            let _token_id = db_epic_deliv.with_mut_snapshot(|snap| {
+            let _token_id = db.with_mut_snapshot(|snap| {
                 super::account_services::enqueue_redeem_token_in_snapshot(
                     snap,
                     uid,
@@ -759,10 +751,9 @@ fn register_federated_and_transfer_handlers(
         }),
     );
 
-    let db_epic_ents = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.vendors.epic.api.GetEntitlementsRequest",
-        Arc::new(move |ctx, any, dyn_msg| {
+        Arc::new(move |ctx, db, any, dyn_msg| {
             let caller_uid = ctx
                 .effective_user_id()
                 .ok_or_else(|| {
@@ -772,14 +763,14 @@ fn register_federated_and_transfer_handlers(
                     )
                 })? as u64;
             let epic_id = extract_dyn_string(dyn_msg, &any.value, 1).unwrap_or_default();
-            let uid = read_identity_store(&db_epic_ents, |st| {
+            let uid = read_identity_store(db, |st| {
                 st.epic_links
                     .get(&epic_id)
                     .copied()
                     .filter(|&u| u == caller_uid || crate::quasar_gateway::require_admin_role(ctx).is_ok())
                     .unwrap_or(caller_uid)
             });
-            let tokens = db_epic_ents.with_snapshot(|snap| {
+            let tokens = db.with_snapshot(|snap| {
                 super::account_services::load_store(snap)
                     .redeem_tokens
                     .get(&uid)
@@ -799,10 +790,9 @@ fn register_federated_and_transfer_handlers(
     );
 
     // Twitch account linking & Twitch Drops delivery (`feat:account.twitch-drops`)
-    let db_twitch_link = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.id.federate.twitch.api.CompleteLinkingRequest",
-        Arc::new(move |ctx, any, dyn_msg| {
+        Arc::new(move |ctx, db, any, dyn_msg| {
             let caller_uid = ctx
                 .effective_user_id()
                 .ok_or_else(|| {
@@ -819,7 +809,7 @@ fn register_federated_and_transfer_handlers(
                     "Cannot link Twitch identity for another account".into(),
                 ));
             }
-            with_identity_store(&db_twitch_link, |st| {
+            with_identity_store(db, |st| {
                 st.twitch_links.insert(twitch_id.clone(), uid);
             });
             pb::message("eve.id.federate.twitch.api.CompleteLinkingResponse")
@@ -839,12 +829,11 @@ fn register_federated_and_transfer_handlers(
             "eve.id.federate.twitch.api.GetEveIDResponse",
         ),
     ] {
-        let db_tw_get = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             req_name,
-            Arc::new(move |ctx, any, dyn_msg| {
+            Arc::new(move |ctx, db, any, dyn_msg| {
                 let twitch_id = extract_dyn_string(dyn_msg, &any.value, 1).unwrap_or_default();
-                let uid = read_identity_store(&db_tw_get, |st| {
+                let uid = read_identity_store(db, |st| {
                     if !twitch_id.is_empty() {
                         st.twitch_links.get(&twitch_id).copied()
                     } else {
@@ -893,10 +882,9 @@ fn register_federated_and_transfer_handlers(
             "eve.id.federate.twitch.api.VerifyExternalGrantResponse",
         ),
     ] {
-        let db_tw_drop = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             req_name,
-            Arc::new(move |ctx, any, dyn_msg| {
+            Arc::new(move |ctx, db, any, dyn_msg| {
                 crate::quasar_gateway::require_admin_role(ctx)?;
                 let twitch_id = extract_dyn_string(dyn_msg, &any.value, 1).unwrap_or_default();
                 let drop_id = extract_dyn_string(dyn_msg, &any.value, 2)
@@ -904,7 +892,7 @@ fn register_federated_and_transfer_handlers(
                 let type_id = extract_dyn_u64(dyn_msg, &any.value, 3).unwrap_or(44992) as u32;
                 let qty = extract_dyn_u64(dyn_msg, &any.value, 4).unwrap_or(1) as i32;
                 let grant_key = format!("twitch:{drop_id}");
-                let (uid_opt, is_new) = with_identity_store(&db_tw_drop, |st| {
+                let (uid_opt, is_new) = with_identity_store(db, |st| {
                     let Some(&u) = st.twitch_links.get(&twitch_id) else {
                         return (None, false);
                     };
@@ -923,7 +911,7 @@ fn register_federated_and_transfer_handlers(
                         format!("Twitch drop '{drop_id}' has already been delivered"),
                     ));
                 }
-                let _token_id = db_tw_drop.with_mut_snapshot(|snap| {
+                let _token_id = db.with_mut_snapshot(|snap| {
                     super::account_services::enqueue_redeem_token_in_snapshot(
                         snap,
                         uid,
@@ -966,11 +954,10 @@ fn register_federated_and_transfer_handlers(
             true,
         ),
     ] {
-        let db_xfer = Arc::clone(&db);
         let pending_xfer = Arc::clone(&router.pending_notices);
-        router.register_handler(
+        router.register_db_handler(
             req_name,
-            Arc::new(move |ctx, any, dyn_msg| {
+            Arc::new(move |ctx, db, any, dyn_msg| {
                 let caller_uid = ctx
                     .effective_user_id()
                     .ok_or_else(|| {
@@ -1000,7 +987,7 @@ fn register_federated_and_transfer_handlers(
                 let now_unix = ctx.now_unix();
                 let cooldown_key = format!("char_transfer_last_unix:{char_id}");
 
-                let prev_uid: u64 = db_xfer.try_with_mut_snapshot(|snap| {
+                let prev_uid: u64 = db.try_with_mut_snapshot(|snap| {
                     let Some(ch) = snap.characters.get(&char_id).cloned() else {
                         return Err((
                             crate::quasar_gateway::STATUS_NOT_FOUND,

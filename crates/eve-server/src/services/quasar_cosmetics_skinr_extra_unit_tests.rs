@@ -355,9 +355,7 @@ fn test_consume_item_branches_and_title_definition_versions() {
         .find(|(_, &(_, uses))| uses > 0)
         .expect("finite consumable type");
     let inf_tid = 999_888_777u32;
-    Arc::get_mut(&mut state_inner)
-        .unwrap()
-        .catalog
+    Arc::make_mut(&mut Arc::get_mut(&mut state_inner).unwrap().catalog)
         .item_type_to_component
         .insert(inf_tid, (finite_comp, -1));
     let state = state_inner;
@@ -704,9 +702,7 @@ fn catalog_load_isis_groups_custom_tiers_persistence_and_active_ship_consume_mut
         Arc::clone(&sde),
     );
     let mut state_arc = SkinrCosmeticsState::load_unregistered(Arc::clone(&db), Arc::clone(&sde));
-    Arc::get_mut(&mut state_arc)
-        .unwrap()
-        .catalog
+    Arc::make_mut(&mut Arc::get_mut(&mut state_arc).unwrap().catalog)
         .item_type_to_component
         .insert(587, (701, 5));
     register(&router, state_arc);

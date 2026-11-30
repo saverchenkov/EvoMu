@@ -136,15 +136,14 @@ fn extract_uuid_field(dyn_msg: &DynamicQuasarMessage, raw_bytes: &[u8], field_nu
 /// Registers Batch 22 Quasar protobuf handlers on `router`.
 pub fn register_handlers(
     router: &PublicGatewayRouter,
-    db: Arc<WorldRepository>,
+    _db: Arc<WorldRepository>,
     _sde: Arc<SdeRegistry>,
 ) {
     // 1. eve_public.cosmetic.ship.skin.thirdparty.draft.api.GetSharedRequest -> GetSharedResponse
     {
-        let db_shared = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve_public.cosmetic.ship.skin.thirdparty.draft.api.GetSharedRequest",
-            Arc::new(move |ctx, req_any, dyn_msg| {
+            Arc::new(move |ctx, db, req_any, dyn_msg| {
                 let caller = require_character(ctx)?;
                 let target_char = extract_uint32_field(dyn_msg, &req_any.value, 1)
                     .filter(|&c| c > 0)
@@ -155,7 +154,7 @@ pub fn register_handlers(
                     return Err((STATUS_BAD_REQUEST, "Draft UUID must be 16 bytes".to_string()));
                 }
                 let draft_id = extract_id_from_uuid_bytes(&uuid);
-                let state = QuasarCosmeticsState::from_db(Arc::clone(&db_shared));
+                let state = QuasarCosmeticsState::from_db(Arc::clone(db));
                 let data = state.data.read().unwrap_or_else(|e| e.into_inner());
                 let record = data
                     .saved_drafts
@@ -182,10 +181,9 @@ pub fn register_handlers(
 
     // 2. eve_public.cosmetic.market.transaction.api.GetRequest -> GetResponse
     {
-        let db_tx = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve_public.cosmetic.market.transaction.api.GetRequest",
-            Arc::new(move |ctx, req_any, dyn_msg| {
+            Arc::new(move |ctx, db, req_any, dyn_msg| {
                 let caller = require_character(ctx)?;
                 let uuid = extract_uuid_field(dyn_msg, &req_any.value, 1)
                     .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing transaction UUID".to_string()))?;
@@ -193,7 +191,7 @@ pub fn register_handlers(
                     return Err((STATUS_BAD_REQUEST, "Transaction UUID must be 16 bytes".to_string()));
                 }
                 let tx_key = hex_uuid(&uuid);
-                let tx_opt = db_tx.with_snapshot(|snap| {
+                let tx_opt = db.with_snapshot(|snap| {
                     let market: CosmeticsMarketData = snap
                         .quasar_state_blobs
                         .get("quasar_cosmetics_market")
@@ -223,12 +221,11 @@ pub fn register_handlers(
 
     // 3. eve_public.cosmetic.market.transaction.api.GetAllRequest -> GetAllResponse
     {
-        let db_tx_all = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve_public.cosmetic.market.transaction.api.GetAllRequest",
-            Arc::new(move |ctx, _req_any, _dyn_msg| {
+            Arc::new(move |ctx, db, _req_any, _dyn_msg| {
                 let caller = require_character(ctx)?;
-                let uuids = db_tx_all.with_snapshot(|snap| {
+                let uuids = db.with_snapshot(|snap| {
                     let market: CosmeticsMarketData = snap
                         .quasar_state_blobs
                         .get("quasar_cosmetics_market")
@@ -322,14 +319,13 @@ pub fn register_handlers(
 
     // 6. eve.contacts.GetAllForCharacterRequest & label.GetForAllianceRequest (feat:quasar.contact)
     {
-        let db_contacts = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.contacts.GetAllForCharacterRequest",
-            Arc::new(move |ctx, _req_any, _dyn_msg| {
+            Arc::new(move |ctx, db, _req_any, _dyn_msg| {
                 let Some(char_id) = ctx.effective_character_id().filter(|&v| v > 0).map(i64::from) else {
                     return Err((STATUS_UNAUTHORIZED, "Active character session required".into()));
                 };
-                let resp = db_contacts.with_snapshot(|snap| {
+                let resp = db.with_snapshot(|snap| {
                     let mut r = pb::message("eve.contacts.GetAllForCharacterResponse");
                     if let Some(ch) = snap.characters.get(&char_id) {
                         for (&contact_id, &standing) in &ch.standings {

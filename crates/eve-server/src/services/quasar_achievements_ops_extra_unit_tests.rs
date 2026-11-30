@@ -37,7 +37,7 @@ fn call_ach(
 fn notice_publishers_and_admin_handler_error_and_alias_branches() {
     let (ctx, _clock) = test_ctx_and_clock(1_700_000_000);
     let mut mgr = AchievementManager::new_with_sde(Some(Arc::clone(&ctx.db)), None);
-    mgr.definitions = vec![AchievementDef {
+    mgr.definitions = Arc::new(vec![AchievementDef {
         id: 10,
         is_client_achievement: false,
         category_id: 2,
@@ -55,7 +55,7 @@ fn notice_publishers_and_admin_handler_error_and_alias_branches() {
         }],
         reward_isk: 10_000,
         reward_sp: 250,
-    }];
+    }]);
     let mgr = Arc::new(mgr);
     let router = &ctx.quasar_gateway;
     register_achievement_handlers(router, Arc::clone(&ctx.db), Arc::clone(&mgr));
@@ -216,7 +216,7 @@ fn notice_publishers_and_admin_handler_error_and_alias_branches() {
 fn query_claim_showcase_unclaimed_and_cdn_latest_branches() {
     let (ctx, _clock) = test_ctx_and_clock(1_700_000_000);
     let mut mgr = AchievementManager::new_with_sde(Some(Arc::clone(&ctx.db)), None);
-    mgr.definitions = vec![AchievementDef {
+    mgr.definitions = Arc::new(vec![AchievementDef {
         id: 20,
         is_client_achievement: false,
         category_id: 3,
@@ -229,7 +229,7 @@ fn query_claim_showcase_unclaimed_and_cdn_latest_branches() {
         conditions: Vec::new(),
         reward_isk: 10_000,
         reward_sp: 250,
-    }];
+    }]);
     let mgr = Arc::new(mgr);
     let router = &ctx.quasar_gateway;
     register_achievement_handlers(router, Arc::clone(&ctx.db), Arc::clone(&mgr));

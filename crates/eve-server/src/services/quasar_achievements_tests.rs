@@ -3,7 +3,7 @@ use crate::services::fleet_social::fleet_social_fleet_ops::fleet_social_fleet_op
 
 fn make_test_manager(db: Arc<WorldRepository>) -> AchievementManager {
     let mut mgr = AchievementManager::new_with_sde(Some(db), None);
-    mgr.definitions = vec![
+    mgr.definitions = Arc::new(vec![
         AchievementDef {
             id: 10,
             is_client_achievement: false,
@@ -42,8 +42,8 @@ fn make_test_manager(db: Arc<WorldRepository>) -> AchievementManager {
             reward_isk: 500,
             reward_sp: 5,
         },
-    ];
-    mgr.allowed_client_counter_keys.insert("client_zoom".into());
+    ]);
+    Arc::make_mut(&mut mgr.allowed_client_counter_keys).insert("client_zoom".into());
     mgr
 }
 
@@ -120,7 +120,7 @@ fn achievements_mutant_killers_locks_rehydrate_partial_claims_and_notices() {
     let sde_mgr = AchievementManager::new(None);
     assert!(!sde_mgr.definitions.is_empty());
     let mut seen_cats = std::collections::HashSet::new();
-    for d in &sde_mgr.definitions {
+    for d in &*sde_mgr.definitions {
         assert!((1..=5).contains(&d.category_id), "expected DERIVED category 1..=5 for {}, got {}", d.id, d.category_id);
         seen_cats.insert(d.category_id);
         assert_eq!(d.score, 0);
@@ -135,7 +135,7 @@ fn achievements_mutant_killers_locks_rehydrate_partial_claims_and_notices() {
     // 2. Multi-condition clamping, a.progress.max(total_cond), client-id enforcement, and mark_completed no-reward edge
     let (ctx, _clock) = test_ctx_and_clock(1_750_000_000);
     let mut mgr = AchievementManager::new_with_sde(Some(Arc::clone(&ctx.db)), None);
-    mgr.definitions = vec![
+    mgr.definitions = Arc::new(vec![
         AchievementDef {
             id: 50,
             is_client_achievement: false,
@@ -210,8 +210,8 @@ fn achievements_mutant_killers_locks_rehydrate_partial_claims_and_notices() {
             reward_isk: -10_000,
             reward_sp: -500,
         },
-    ];
-    mgr.allowed_client_counter_keys.insert("client_ping".into());
+    ]);
+    Arc::make_mut(&mut mgr.allowed_client_counter_keys).insert("client_ping".into());
 
     let cid = 90_000_001_u32;
     let cid2 = 90_000_099_u32;
@@ -492,7 +492,7 @@ fn category_milestones_client_task_notices_and_completion_sync() {
     let reg = QuasarDescriptorRegistry::open_default().expect("open descriptors");
     let (ctx, _clock) = test_ctx_and_clock(1_700_000_000);
     let mut mgr = AchievementManager::new_with_sde(Some(Arc::clone(&ctx.db)), None);
-    mgr.definitions = vec![
+    mgr.definitions = Arc::new(vec![
         AchievementDef {
             id: 10,
             is_client_achievement: false,
@@ -554,7 +554,7 @@ fn category_milestones_client_task_notices_and_completion_sync() {
             reward_isk: 0,
             reward_sp: 0,
         },
-    ];
+    ]);
     mgr.set_category_milestones(
         1,
         vec![
@@ -613,7 +613,7 @@ fn category_milestones_client_task_notices_and_completion_sync() {
     // 3. Persistence round-trip + reset_achievement pruning + re-completion + downward set_category_score + reset_category cleanup
     mgr.save_to_db();
     let mut reloaded = AchievementManager::new_with_sde(Some(Arc::clone(&ctx.db)), None);
-    reloaded.definitions = mgr.definitions.clone();
+    reloaded.definitions = Arc::clone(&mgr.definitions);
     reloaded.set_category_milestones(
         1,
         vec![
@@ -635,7 +635,7 @@ fn category_milestones_client_task_notices_and_completion_sync() {
 
     // Pruned milestone stays absent after rehydration from DB
     let mut reloaded_after_reset = AchievementManager::new_with_sde(Some(Arc::clone(&ctx.db)), None);
-    reloaded_after_reset.definitions = mgr.definitions.clone();
+    reloaded_after_reset.definitions = Arc::clone(&mgr.definitions);
     reloaded_after_reset.rehydrate_from_db();
     assert_eq!(reloaded_after_reset.category_score(cid, 1), 25);
     assert_eq!(

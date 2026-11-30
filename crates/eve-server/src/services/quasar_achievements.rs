@@ -358,16 +358,16 @@ pub struct RewardClaimFilter {
 }
 
 pub struct AchievementManager {
-    pub definitions: Vec<AchievementDef>,
-    pub allowed_client_counter_keys: HashSet<String>,
-    pub character_achievements: RwLock<HashMap<u32, Vec<CharacterAchievement>>>,
-    pub category_scores: RwLock<HashMap<(u32, u32), u32>>,
-    pub category_milestone_defs: RwLock<HashMap<u32, Vec<CategoryMilestoneDef>>>,
-    pub reached_category_milestones: RwLock<HashMap<(u32, u32), Vec<ReachedCategoryMilestone>>>,
+    pub definitions: Arc<Vec<AchievementDef>>,
+    pub allowed_client_counter_keys: Arc<HashSet<String>>,
+    pub character_achievements: Arc<RwLock<HashMap<u32, Vec<CharacterAchievement>>>>,
+    pub category_scores: Arc<RwLock<HashMap<(u32, u32), u32>>>,
+    pub category_milestone_defs: Arc<RwLock<HashMap<u32, Vec<CategoryMilestoneDef>>>>,
+    pub reached_category_milestones: Arc<RwLock<HashMap<(u32, u32), Vec<ReachedCategoryMilestone>>>>,
     pub sde_achievement_count: usize,
-    pub sde_achievement_hash: String,
-    pub sde_definitions_json: Vec<u8>,
-    pub sde_definitions_flatbuffer: Vec<u8>,
+    pub sde_achievement_hash: Arc<String>,
+    pub sde_definitions_json: Arc<Vec<u8>>,
+    pub sde_definitions_flatbuffer: Arc<Vec<u8>>,
     db: Option<Arc<WorldRepository>>,
     sde: Option<Arc<eve_sde::SdeRegistry>>,
 }
@@ -416,7 +416,14 @@ impl AchievementManager {
         db: Option<Arc<WorldRepository>>,
         sde: Option<Arc<eve_sde::SdeRegistry>>,
     ) -> Self {
-        type CachedDefs = (Vec<AchievementDef>, HashSet<String>, usize, String, Vec<u8>, Vec<u8>);
+        type CachedDefs = (
+            Arc<Vec<AchievementDef>>,
+            Arc<HashSet<String>>,
+            usize,
+            Arc<String>,
+            Arc<Vec<u8>>,
+            Arc<Vec<u8>>,
+        );
         struct CachedAchievementDefs(CachedDefs);
 
         let (
@@ -430,7 +437,15 @@ impl AchievementManager {
             .as_deref()
             .map(|s| {
                 s.get_or_init_derived::<CachedAchievementDefs>(|| {
-                    CachedAchievementDefs(build_definitions_from_sde(s))
+                    let (d, keys, cnt, hash, json, fb) = build_definitions_from_sde(s);
+                    CachedAchievementDefs((
+                        Arc::new(d),
+                        Arc::new(keys),
+                        cnt,
+                        Arc::new(hash),
+                        Arc::new(json),
+                        Arc::new(fb),
+                    ))
                 })
                 .0
                 .clone()
@@ -444,12 +459,12 @@ impl AchievementManager {
                         &[],
                     );
                 (
-                    Vec::new(),
-                    HashSet::new(),
+                    Arc::new(Vec::new()),
+                    Arc::new(HashSet::new()),
                     0,
-                    sha256_hex(&empty)[..16].to_string(),
-                    empty,
-                    empty_fb,
+                    Arc::new(sha256_hex(&empty)[..16].to_string()),
+                    Arc::new(empty),
+                    Arc::new(empty_fb),
                 )
             });
 
@@ -499,16 +514,33 @@ impl AchievementManager {
         Self {
             definitions: defs,
             allowed_client_counter_keys,
-            character_achievements: RwLock::new(loaded),
-            category_scores: RwLock::new(loaded_cat_scores),
-            category_milestone_defs: RwLock::new(HashMap::new()),
-            reached_category_milestones: RwLock::new(loaded_cat_milestones),
+            character_achievements: Arc::new(RwLock::new(loaded)),
+            category_scores: Arc::new(RwLock::new(loaded_cat_scores)),
+            category_milestone_defs: Arc::new(RwLock::new(HashMap::new())),
+            reached_category_milestones: Arc::new(RwLock::new(loaded_cat_milestones)),
             sde_achievement_count,
             sde_achievement_hash,
             sde_definitions_json,
             sde_definitions_flatbuffer,
             db,
             sde,
+        }
+    }
+
+    pub fn with_db(&self, db: Arc<WorldRepository>) -> Self {
+        Self {
+            definitions: Arc::clone(&self.definitions),
+            allowed_client_counter_keys: Arc::clone(&self.allowed_client_counter_keys),
+            character_achievements: Arc::clone(&self.character_achievements),
+            category_scores: Arc::clone(&self.category_scores),
+            category_milestone_defs: Arc::clone(&self.category_milestone_defs),
+            reached_category_milestones: Arc::clone(&self.reached_category_milestones),
+            sde_achievement_count: self.sde_achievement_count,
+            sde_achievement_hash: Arc::clone(&self.sde_achievement_hash),
+            sde_definitions_json: Arc::clone(&self.sde_definitions_json),
+            sde_definitions_flatbuffer: Arc::clone(&self.sde_definitions_flatbuffer),
+            db: self.db.as_ref().map(|_| db),
+            sde: self.sde.clone(),
         }
     }
 
@@ -528,7 +560,7 @@ impl AchievementManager {
                 cat_labels,
             );
         }
-        self.sde_definitions_flatbuffer.clone()
+        (*self.sde_definitions_flatbuffer).clone()
     }
 
     pub fn save_to_db(&self) {

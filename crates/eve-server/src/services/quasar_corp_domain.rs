@@ -165,17 +165,16 @@ fn structure_state_flag_variant(state: &str) -> &'static str {
     }
 }
 
-pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
+pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
     let sde = Arc::clone(&router.sde);
 
     // ========================================================================
     // ALLIANCE DOMAIN
     // ========================================================================
     {
-        let d = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.alliance.GetRequest",
-            Arc::new(move |ctx, _any, msg| {
+            Arc::new(move |ctx, d, _any, msg| {
                 let all_id = extract_id(msg, 1).map(i64::from).or_else(|| {
                     ctx.effective_character_id().and_then(|cid| {
                         d.with_snapshot(|s| s.characters.get(&(cid as i64)).and_then(|c| c.alliance_id))
@@ -217,10 +216,9 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     }
 
     {
-        let d = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.alliance.GetAllRequest",
-            Arc::new(move |_ctx, _any, _msg| {
+            Arc::new(move |_ctx, d, _any, _msg| {
                 let ids = d.with_snapshot(|s| {
                     let mut v: Vec<i64> = s.alliances.keys().copied().collect();
                     v.sort_unstable();
@@ -236,10 +234,9 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     }
 
     {
-        let d = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.alliance.SearchRequest",
-            Arc::new(move |_ctx, _any, msg| {
+            Arc::new(move |_ctx, d, _any, msg| {
                 let query = match msg.get(1) {
                     Some(DynamicValue::String(s)) => s.to_ascii_lowercase(),
                     Some(DynamicValue::Bytes(b)) => String::from_utf8_lossy(b).to_ascii_lowercase(),
@@ -274,10 +271,9 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     }
 
     {
-        let d = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.alliance.corporation.GetMembersRequest",
-            Arc::new(move |ctx, _any, msg| {
+            Arc::new(move |ctx, d, _any, msg| {
                 let all_id = extract_id(msg, 1).map(i64::from).or_else(|| {
                     ctx.effective_character_id().and_then(|cid| {
                         d.with_snapshot(|s| s.characters.get(&(cid as i64)).and_then(|c| c.alliance_id))
@@ -309,10 +305,9 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     // CORPORATION ACCOUNTING, DIVISIONS, HOMESTATION, ALLIANCE, ALSC, INDUSTRY
     // ========================================================================
     {
-        let d = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.corporation.accounting.wallet.GetAllDivisionBalanceRequest",
-            Arc::new(move |ctx, _any, msg| {
+            Arc::new(move |ctx, d, _any, msg| {
                 let corpid = resolve_authorized_corp(ctx, msg, 2, &d)?;
                 require_corp_roles(
                     ctx,
@@ -353,10 +348,9 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     }
 
     {
-        let d = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.corporation.divisions.GetRequest",
-            Arc::new(move |ctx, _any, msg| {
+            Arc::new(move |ctx, d, _any, msg| {
                 let corpid = resolve_authorized_corp(ctx, msg, 1, &d)?;
                 let (hangar_map, wallet_divs) = d.with_snapshot(|s| {
                     let c = s.corporations.get(&corpid).ok_or_else(|| {
@@ -404,10 +398,9 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     }
 
     {
-        let d = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.corporation.homestation.GetRequest",
-            Arc::new(move |ctx, _any, msg| {
+            Arc::new(move |ctx, d, _any, msg| {
                 let corpid = resolve_authorized_corp(ctx, msg, 1, &d)?;
                 let st_id = d.with_snapshot(|s| {
                     let corp = s.corporations.get(&corpid).ok_or_else(|| {
@@ -429,10 +422,9 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     }
 
     {
-        let d = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.corporation.alliance.api.GetCurrentMembershipRequest",
-            Arc::new(move |ctx, _any, msg| {
+            Arc::new(move |ctx, d, _any, msg| {
                 let corpid = resolve_authorized_corp(ctx, msg, 1, &d)?;
                 let aid = d.with_snapshot(|s| {
                     s.corporations
@@ -452,10 +444,9 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     }
 
     {
-        let d = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.corporation.alliancemembershiprecord.GetAllRequest",
-            Arc::new(move |ctx, _any, msg| {
+            Arc::new(move |ctx, d, _any, msg| {
                 let corpid = resolve_authorized_corp(ctx, msg, 1, &d)?;
                 let history = d.with_snapshot(|s| {
                     s.corp_alliance_history
@@ -486,10 +477,9 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     }
 
     {
-        let d = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.corporation.alsclogs.GetRequest",
-            Arc::new(move |ctx, _any, msg| {
+            Arc::new(move |ctx, d, _any, msg| {
                 let corpid = resolve_authorized_corp(ctx, msg, 1, &d)?;
                 require_corp_roles(
                     ctx,
@@ -560,10 +550,9 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     }
 
     {
-        let d = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.corporation.industry.job.GetActiveRequest",
-            Arc::new(move |ctx, _any, msg| {
+            Arc::new(move |ctx, d, _any, msg| {
                 let corpid = resolve_authorized_corp(ctx, msg, 1, &d)?;
                 require_corp_roles(
                     ctx,
@@ -637,11 +626,10 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     }
 
     {
-        let d = Arc::clone(&db);
         let sde_bp = Arc::clone(&sde);
-        router.register_handler(
+        router.register_db_handler(
             "eve.corporation.industry.blueprints.GetRequest",
-            Arc::new(move |ctx, _any, msg| {
+            Arc::new(move |ctx, d, _any, msg| {
                 let corpid = resolve_authorized_corp(ctx, msg, 1, &d)?;
                 require_corp_roles(
                     ctx,
@@ -705,10 +693,9 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     }
 
     {
-        let d = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.corporation.industry.facilties.GetRequest",
-            Arc::new(move |ctx, _any, msg| {
+            Arc::new(move |ctx, d, _any, msg| {
                 let corpid = resolve_authorized_corp(ctx, msg, 1, &d)?;
                 let structs = d.with_snapshot(|s| {
                     let mut v: Vec<_> = s
@@ -736,10 +723,9 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     }
 
     {
-        let d = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.corporation.industry.observer.GetAllDetailsRequest",
-            Arc::new(move |ctx, _any, msg| {
+            Arc::new(move |ctx, d, _any, msg| {
                 let corpid = resolve_authorized_corp(ctx, msg, 1, &d)?;
                 let obs_ids = d.with_snapshot(|s| {
                     let mut ids: Vec<i64> = s
@@ -771,8 +757,7 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     // CORPORATION MEMBERS, GOVERNANCE, TITLES, VOTES, STARBASES, STANDINGS, PI
     // ========================================================================
     {
-        let d = Arc::clone(&db);
-        router.register_handler("eve.corporation.members.GetRequest", Arc::new(move |ctx, _any, msg| {
+        router.register_db_handler("eve.corporation.members.GetRequest", Arc::new(move |ctx, d, _any, msg| {
             let corpid = resolve_authorized_corp(ctx, msg, 1, &d)?;
             let members = d.with_snapshot(|s| {
                 let mut v: Vec<i64> = s.corporations.get(&corpid).map(|c| c.members.iter().copied().collect()).unwrap_or_default();
@@ -791,8 +776,7 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     }
 
     {
-        let d = Arc::clone(&db);
-        router.register_handler("eve.corporation.members.GetLimitRequest", Arc::new(move |ctx, _any, msg| {
+        router.register_db_handler("eve.corporation.members.GetLimitRequest", Arc::new(move |ctx, d, _any, msg| {
             let corpid = resolve_authorized_corp(ctx, msg, 1, &d)?;
             let limit = d.with_snapshot(|s| {
                 crate::domain::corp_governance::resolve_corp_member_limit(None, s, corpid).unwrap_or(10)
@@ -805,8 +789,7 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     }
 
     {
-        let d = Arc::clone(&db);
-        router.register_handler("eve.corporation.members.roles.GetRequest", Arc::new(move |ctx, _any, msg| {
+        router.register_db_handler("eve.corporation.members.roles.GetRequest", Arc::new(move |ctx, d, _any, msg| {
             let corpid = resolve_authorized_corp(ctx, msg, 1, &d)?;
             let member_roles = d.with_snapshot(|s| {
                 let mut members: Vec<i64> = s.corporations.get(&corpid).map(|c| c.members.iter().copied().collect()).unwrap_or_default();
@@ -836,8 +819,7 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     }
 
     {
-        let d = Arc::clone(&db);
-        router.register_handler("eve.corporation.members.titles.GetRequest", Arc::new(move |ctx, _any, msg| {
+        router.register_db_handler("eve.corporation.members.titles.GetRequest", Arc::new(move |ctx, d, _any, msg| {
             let corpid = resolve_authorized_corp(ctx, msg, 1, &d)?;
             let rows = d.with_snapshot(|s| {
                 let mut map: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
@@ -874,8 +856,7 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     }
 
     {
-        let d = Arc::clone(&db);
-        router.register_handler("eve.corporation.members.tracking.GetRequest", Arc::new(move |ctx, _any, msg| {
+        router.register_db_handler("eve.corporation.members.tracking.GetRequest", Arc::new(move |ctx, d, _any, msg| {
             let (_caller_cid, caller_corpid) = check_corp_admin_role(ctx, &d)?;
             let corpid = extract_id(msg, 1).map(i64::from).unwrap_or(caller_corpid);
             if corpid != caller_corpid && require_admin_role(ctx).is_err() {
@@ -924,8 +905,7 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     }
 
     {
-        let d = Arc::clone(&db);
-        router.register_handler("eve.corporation.members.roles.auditlog.GetRequest", Arc::new(move |ctx, _any, msg| {
+        router.register_db_handler("eve.corporation.members.roles.auditlog.GetRequest", Arc::new(move |ctx, d, _any, msg| {
             let corpid = resolve_authorized_corp(ctx, msg, 1, &d)?;
             require_corp_roles(
                 ctx,
@@ -983,8 +963,7 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     }));
 
     {
-        let d = Arc::clone(&db);
-        router.register_handler("eve.corporation.logo.api.GetRequest", Arc::new(move |ctx, _any, msg| {
+        router.register_db_handler("eve.corporation.logo.api.GetRequest", Arc::new(move |ctx, d, _any, msg| {
             let corpid = extract_id(msg, 1).or_else(|| ctx.effective_corporation_id()).ok_or_else(|| (STATUS_BAD_REQUEST, "Missing corporation identifier".into()))? as i64;
             let ((s1, s2, s3, c1), (c2, c3)) = d.with_snapshot(|s| {
                 if !s.corporations.contains_key(&corpid) && corpid >= 2_000_000 {
@@ -1011,9 +990,8 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     }
 
     {
-        let d = Arc::clone(&db);
         let sde_off = Arc::clone(&sde);
-        router.register_handler("eve.corporation.office.api.GetSolarSystemsRequest", Arc::new(move |ctx, _any, msg| {
+        router.register_db_handler("eve.corporation.office.api.GetSolarSystemsRequest", Arc::new(move |ctx, d, _any, msg| {
             let corpid = resolve_authorized_corp(ctx, msg, 1, &d)?;
             let systems = d.with_snapshot(|s| {
                 let mut v: Vec<u32> = Vec::new();
@@ -1039,8 +1017,7 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     }
 
     {
-        let d = Arc::clone(&db);
-        router.register_handler("eve.corporation.structure.GetAllWithDetailsRequest", Arc::new(move |ctx, _any, msg| {
+        router.register_db_handler("eve.corporation.structure.GetAllWithDetailsRequest", Arc::new(move |ctx, d, _any, msg| {
             let corpid = resolve_authorized_corp(ctx, msg, 1, &d)?;
             let structures = d.with_snapshot(|s| {
                 let mut v: Vec<(i64, String, u32, u32, String)> = s
@@ -1068,8 +1045,7 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     }
 
     {
-        let d = Arc::clone(&db);
-        router.register_handler("eve.corporation.title.GetAllRequest", Arc::new(move |ctx, _any, msg| {
+        router.register_db_handler("eve.corporation.title.GetAllRequest", Arc::new(move |ctx, d, _any, msg| {
             let corpid = resolve_authorized_corp(ctx, msg, 1, &d)?;
             let titles = d.with_snapshot(|s| {
                 let mut list = s.corp_titles.get(&corpid).cloned().unwrap_or_default();
@@ -1109,8 +1085,7 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     }
 
     {
-        let d = Arc::clone(&db);
-        router.register_handler("eve.corporation.vote.GetRequest", Arc::new(move |ctx, _any, msg| {
+        router.register_db_handler("eve.corporation.vote.GetRequest", Arc::new(move |ctx, d, _any, msg| {
             let vote_id = extract_id(msg, 1).ok_or_else(|| (STATUS_BAD_REQUEST, "Missing vote identifier".into()))? as i64;
             let vc = d.with_snapshot(|s| s.corp_vote_cases.get(&vote_id).cloned()).ok_or_else(|| (STATUS_NOT_FOUND, format!("Vote {vote_id} not found")))?;
             let is_admin = require_admin_role(ctx).is_ok();
@@ -1126,8 +1101,7 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     }
 
     {
-        let d = Arc::clone(&db);
-        router.register_handler("eve.corporation.starbase.GetAllRequest", Arc::new(move |ctx, _any, msg| {
+        router.register_db_handler("eve.corporation.starbase.GetAllRequest", Arc::new(move |ctx, d, _any, msg| {
             let corpid = resolve_authorized_corp(ctx, msg, 1, &d)?;
             let starbases = d.with_snapshot(|s| {
                 let mut list: Vec<(i64, u32, u32, u64)> = s.structures.values().filter(|st| st.owner_corp_id == corpid).map(|st| {
@@ -1153,8 +1127,7 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     }
 
     {
-        let d = Arc::clone(&db);
-        router.register_handler("eve.corporation.starbase.GetSettingsAndFuelsRequest", Arc::new(move |ctx, _any, msg| {
+        router.register_db_handler("eve.corporation.starbase.GetSettingsAndFuelsRequest", Arc::new(move |ctx, d, _any, msg| {
             let corpid = resolve_authorized_corp(ctx, msg, 1, &d)?;
             require_corp_roles(
                 ctx,
@@ -1213,8 +1186,7 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     }
 
     {
-        let d = Arc::clone(&db);
-        let medals_fn: crate::quasar_gateway::QuasarHandlerFn = Arc::new(move |ctx, _any, msg| {
+        let medals_fn: crate::quasar_gateway::QuasarDbHandlerFn = Arc::new(move |ctx, d, _any, msg| {
             let corpid = resolve_authorized_corp(ctx, msg, 1, &d)?;
             let medals = d.with_snapshot(|s| s.corp_medals.get(&corpid).cloned().unwrap_or_default());
             let mut resp = pb::message("eve.corporation.medals.GetResponse");
@@ -1228,13 +1200,12 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
             }
             resp.to_any().map_err(|e| (STATUS_INTERNAL_ERROR, e.to_string()))
         });
-        router.register_handler("eve.corporation.medals.GetRequest", Arc::clone(&medals_fn));
-        router.register_handler("eve.corporation.medals.medals.GetRequest", medals_fn);
+        router.register_db_handler("eve.corporation.medals.GetRequest", Arc::clone(&medals_fn));
+        router.register_db_handler("eve.corporation.medals.medals.GetRequest", medals_fn);
     }
 
     {
-        let d = Arc::clone(&db);
-        router.register_handler("eve.corporation.medals.issued.GetRequest", Arc::new(move |ctx, _any, msg| {
+        router.register_db_handler("eve.corporation.medals.issued.GetRequest", Arc::new(move |ctx, d, _any, msg| {
             let corpid = resolve_authorized_corp(ctx, msg, 1, &d)?;
             let issued = d.with_snapshot(|s| s.corp_issued_medals.get(&corpid).cloned().unwrap_or_default());
             let mut resp = pb::message("eve.corporation.medals.issued.GetResponse");
@@ -1251,8 +1222,7 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     }
 
     {
-        let d = Arc::clone(&db);
-        router.register_handler("eve.corporation.market.entry.GetEntriesRequest", Arc::new(move |ctx, _any, msg| {
+        router.register_db_handler("eve.corporation.market.entry.GetEntriesRequest", Arc::new(move |ctx, d, _any, msg| {
             let corpid = resolve_authorized_corp(ctx, msg, 1, &d)?;
             require_corp_roles(
                 ctx,
@@ -1309,8 +1279,7 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     }
 
     {
-        let d = Arc::clone(&db);
-        router.register_handler("eve.corporation.standing.npc.GetAllRequest", Arc::new(move |ctx, _any, msg| {
+        router.register_db_handler("eve.corporation.standing.npc.GetAllRequest", Arc::new(move |ctx, d, _any, msg| {
             let corpid = resolve_authorized_corp(ctx, msg, 1, &d)?;
             let standings = d.with_snapshot(|s| {
                 let mut map: BTreeMap<i64, f64> = BTreeMap::new();
@@ -1347,8 +1316,7 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     }
 
     {
-        let d = Arc::clone(&db);
-        router.register_handler("eve.corporation.planetinteraction.office.GetRequest", Arc::new(move |ctx, _any, msg| {
+        router.register_db_handler("eve.corporation.planetinteraction.office.GetRequest", Arc::new(move |ctx, d, _any, msg| {
             let corpid = resolve_authorized_corp(ctx, msg, 1, &d)?;
             let offices = d.with_snapshot(|s| {
                 s.corp_customs_offices

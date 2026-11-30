@@ -132,12 +132,13 @@ pub fn register_item_delivery_and_definitions(
     state: Arc<QuasarFreelanceState>,
 ) {
     // 18. DeliverRequest -> DeliverResponse (Item Delivery Contribution Method)
-    let state_deliver = Arc::clone(&state);
+    let state_deliver_base = Arc::clone(&state);
     let sde_deliver = Arc::clone(&router.sde);
     let q_deliver = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.freelance.contributionmethod.itemdelivery.api.DeliverRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, req_db, _any, dyn_msg| {
+            let state_deliver = state_deliver_base.with_db(Arc::clone(req_db));
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_UNAUTHORIZED, "Unauthenticated".into()));
             };
@@ -493,10 +494,11 @@ pub fn register_item_delivery_and_definitions(
     );
 
     // 20b. eve_public.freelance.contributionmethod.itemdelivery.api.GetStatusRequest -> GetStatusResponse
-    let state_delivery_status = Arc::clone(&state);
-    router.register_handler(
+    let state_delivery_status_base = Arc::clone(&state);
+    router.register_db_handler(
         "eve_public.freelance.contributionmethod.itemdelivery.api.GetStatusRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, req_db, _any, dyn_msg| {
+            let state_delivery_status = state_delivery_status_base.with_db(Arc::clone(req_db));
             let uuid = extract_uuid(dyn_msg.get(1))
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing delivery UUID".into()))?;
             state_delivery_status.refresh_from_db(ctx_now_unix(ctx));

@@ -271,13 +271,12 @@ pub fn register_handlers(
     {
         let d = Arc::clone(&desc);
         let sde_sys = Arc::clone(&sde);
-        let db_sys = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve_public.solarsystem.api.GetRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 let sys_id = match get_identifier_or_int(dyn_msg, 1) {
                     Some(s) if s > 0 => s as u32,
-                    _ => caller_solar_system(ctx, &db_sys).unwrap_or(0),
+                    _ => caller_solar_system(ctx, db).unwrap_or(0),
                 };
                 if sys_id == 0 {
                     return Err((STATUS_BAD_REQUEST, "SolarSystemId must be positive".into()));
@@ -298,13 +297,12 @@ pub fn register_handlers(
     {
         let d = Arc::clone(&desc);
         let sde_jump = Arc::clone(&sde);
-        let db_jump = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.solarsystem.api.GetSolarSystemsInJumpRangeRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 let origin_sys = match get_identifier_or_int(dyn_msg, 1) {
                     Some(s) if s > 0 => s as u32,
-                    _ => caller_solar_system(ctx, &db_jump).unwrap_or(0),
+                    _ => caller_solar_system(ctx, db).unwrap_or(0),
                 };
                 if origin_sys == 0 {
                     return Err((STATUS_BAD_REQUEST, "Origin system ID must be positive".into()));
@@ -485,13 +483,12 @@ pub fn register_handlers(
     {
         let d = Arc::clone(&desc);
         let sde_j = Arc::clone(&sde);
-        let db_j = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.universe.navigation.GetShortestGateJumpCountRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 let from_sys = match get_identifier_or_int(dyn_msg, 1) {
                     Some(s) if s > 0 => s as u32,
-                    _ => caller_solar_system(ctx, &db_j).unwrap_or(0),
+                    _ => caller_solar_system(ctx, db).unwrap_or(0),
                 };
                 let to_sys = get_identifier_or_int(dyn_msg, 2).unwrap_or(30_000_144) as u32;
                 if from_sys == 0 || to_sys == 0 {
@@ -522,12 +519,11 @@ pub fn register_handlers(
     // 6. eve.bubble.presence.api.GetInBubbleRequest & GetInBubbleByCharacterRequest
     {
         let d = Arc::clone(&desc);
-        let db_b = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.bubble.presence.api.GetInBubbleRequest",
-            Arc::new(move |ctx, _any, _dyn_msg| {
+            Arc::new(move |ctx, db, _any, _dyn_msg| {
                 let cid = require_character(ctx)? as u32;
-                let sys_id = db_b.with_snapshot(|s| {
+                let sys_id = db.with_snapshot(|s| {
                     s.characters
                         .get(&(cid as i64))
                         .map(|c| c.solar_system_id)
@@ -541,10 +537,9 @@ pub fn register_handlers(
     }
     {
         let d = Arc::clone(&desc);
-        let db_b = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.bubble.presence.api.GetInBubbleByCharacterRequest",
-            Arc::new(move |_ctx, _any, dyn_msg| {
+            Arc::new(move |_ctx, db, _any, dyn_msg| {
                 let Some(char_id) = get_identifier_or_int(dyn_msg, 2)
                     .or_else(|| get_identifier_or_int(dyn_msg, 1))
                     .filter(|&v| v > 0)
@@ -552,7 +547,7 @@ pub fn register_handlers(
                 else {
                     return Err((STATUS_BAD_REQUEST, "Character ID must be positive".into()));
                 };
-                let sys_id = db_b.with_snapshot(|s| {
+                let sys_id = db.with_snapshot(|s| {
                     s.characters
                         .get(&(char_id as i64))
                         .map(|c| c.solar_system_id)
@@ -576,15 +571,14 @@ pub fn register_handlers(
     // `insurgency_stage(pts) >= 5`) are derived from persisted `InsurgencyRuntimeState` because CCP's
     // live insurgency campaign FSM is server-authoritative.
     {
-        let db_i = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.pirate.insurgency.api.GetRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 let req_id = get_identifier_or_int(dyn_msg, 1)
                     .filter(|&v| v > 0)
                     .ok_or_else(|| (STATUS_BAD_REQUEST, "Campaign ID must be positive".to_string()))?;
                 let now = ctx.received.as_ref().map(|t| t.seconds.max(0) as u64).unwrap_or(0);
-                let camp = db_i
+                let camp = db
                     .with_snapshot(|snap| snap.insurgency_runtime.campaigns.get(&req_id).cloned())
                     .ok_or_else(|| (STATUS_NOT_FOUND, format!("Insurgency campaign {req_id} not found")))?;
                 let warzone_id: u64 = if matches!(camp.target_faction_id, 500_002 | 500_003) { 2 } else { 1 };
@@ -634,12 +628,11 @@ pub fn register_handlers(
         );
     }
     {
-        let db_i = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.pirate.insurgency.api.GetCurrentRequest",
-            Arc::new(move |ctx, _any, _dyn_msg| {
-                let caller_sys = caller_solar_system(ctx, &db_i).ok();
-                let camp_ids = db_i.with_snapshot(|snap| {
+            Arc::new(move |ctx, db, _any, _dyn_msg| {
+                let caller_sys = caller_solar_system(ctx, db).ok();
+                let camp_ids = db.with_snapshot(|snap| {
                     let mut list: Vec<(bool, i64)> = snap
                         .insurgency_runtime
                         .campaigns
@@ -662,14 +655,13 @@ pub fn register_handlers(
         );
     }
     {
-        let db_i = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.pirate.insurgency.api.GetSystemsRequest",
-            Arc::new(move |_ctx, _any, dyn_msg| {
+            Arc::new(move |_ctx, db, _any, dyn_msg| {
                 let req_cid = get_identifier_or_int(dyn_msg, 1)
                     .filter(|&v| v > 0)
                     .ok_or_else(|| (STATUS_BAD_REQUEST, "Campaign ID must be positive".to_string()))?;
-                let systems = db_i
+                let systems = db
                     .with_snapshot(|snap| snap.insurgency_runtime.campaigns.get(&req_cid).map(|c| c.systems.clone()))
                     .ok_or_else(|| (STATUS_NOT_FOUND, format!("Insurgency campaign {req_cid} not found")))?;
                 let mut msg = pb::message("eve.pirate.insurgency.api.GetSystemsResponse");
@@ -682,15 +674,14 @@ pub fn register_handlers(
         );
     }
     {
-        let db_i = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.pirate.insurgency.api.GetForWarzoneRequest",
-            Arc::new(move |_ctx, _any, dyn_msg| {
+            Arc::new(move |_ctx, db, _any, dyn_msg| {
                 let warzone_id = get_identifier_or_int(dyn_msg, 1)
                     .and_then(|v| u32::try_from(v).ok())
                     .filter(|&v| v > 0)
                     .ok_or_else(|| (STATUS_BAD_REQUEST, "Warzone ID must be positive".to_string()))?;
-                let matched_cid = db_i.with_snapshot(|snap| {
+                let matched_cid = db.with_snapshot(|snap| {
                     let mut camps: Vec<_> = snap.insurgency_runtime.campaigns.values().collect();
                     camps.sort_by_key(|c| c.campaign_id);
                     camps
@@ -716,19 +707,18 @@ pub fn register_handlers(
 
     // 8. eve_public.pirate.corruption.api.GetSystemInfoRequest & GetStageThresholdsRequest
     {
-        let db_c = Arc::clone(&db);
         let sde_c = Arc::clone(&sde);
-        router.register_handler(
+        router.register_db_handler(
             "eve_public.pirate.corruption.api.GetSystemInfoRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 let sys_id = match get_identifier_or_int(dyn_msg, 1) {
                     Some(v) if v > 0 => v as u32,
-                    _ => caller_solar_system(ctx, &db_c)?,
+                    _ => caller_solar_system(ctx, db)?,
                 };
                 if !sde_c.solar_systems.contains_key(&sys_id) {
                     return Err((STATUS_NOT_FOUND, format!("Solar system {sys_id} not found")));
                 }
-                let (c_pts, c_stage) = db_c.with_snapshot(|snap| {
+                let (c_pts, c_stage) = db.with_snapshot(|snap| {
                     let mut pts = 0i64;
                     for camp in snap.insurgency_runtime.campaigns.values() {
                         if let Some(&p) = camp.corruption_points.get(&sys_id) {
@@ -773,19 +763,18 @@ pub fn register_handlers(
 
     // 9. eve_public.pirate.suppression.api.GetSystemInfoRequest & GetStageThresholdsRequest
     {
-        let db_s = Arc::clone(&db);
         let sde_s = Arc::clone(&sde);
-        router.register_handler(
+        router.register_db_handler(
             "eve_public.pirate.suppression.api.GetSystemInfoRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 let sys_id = match get_identifier_or_int(dyn_msg, 1) {
                     Some(v) if v > 0 => v as u32,
-                    _ => caller_solar_system(ctx, &db_s)?,
+                    _ => caller_solar_system(ctx, db)?,
                 };
                 if !sde_s.solar_systems.contains_key(&sys_id) {
                     return Err((STATUS_NOT_FOUND, format!("Solar system {sys_id} not found")));
                 }
-                let (s_pts, s_stage) = db_s.with_snapshot(|snap| {
+                let (s_pts, s_stage) = db.with_snapshot(|snap| {
                     let mut pts = 0i64;
                     for camp in snap.insurgency_runtime.campaigns.values() {
                         if let Some(&p) = camp.suppression_points.get(&sys_id) {
@@ -864,13 +853,12 @@ pub fn register_handlers(
     }
     {
         let d = Arc::clone(&desc);
-        let db_b1 = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.dynamicbountysystem.GetPaidSystemBountiesRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 let sys_id = match get_identifier_or_int(dyn_msg, 1) {
                     Some(s) if s > 0 => s as u64,
-                    _ => caller_solar_system(ctx, &db_b1).unwrap_or(0) as u64,
+                    _ => caller_solar_system(ctx, db).unwrap_or(0) as u64,
                 };
                 encode_domain_message(
                     &d,
@@ -884,13 +872,12 @@ pub fn register_handlers(
     }
     {
         let d = Arc::clone(&desc);
-        let db_b2 = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.dynamicbountysystem.GetAccumulatedSystemShipLossValueRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 let sys_id = match get_identifier_or_int(dyn_msg, 1) {
                     Some(s) if s > 0 => s as u64,
-                    _ => caller_solar_system(ctx, &db_b2).unwrap_or(0) as u64,
+                    _ => caller_solar_system(ctx, db).unwrap_or(0) as u64,
                 };
                 encode_domain_message(
                     &d,
@@ -907,17 +894,16 @@ pub fn register_handlers(
     {
         let d = Arc::clone(&desc);
         let sde_dng = Arc::clone(&sde);
-        let db_dng1 = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.dungeon.sovereignty.api.GetInstancesRequest",
-            Arc::new(move |ctx, _any, _dyn_msg| {
+            Arc::new(move |ctx, db, _any, _dyn_msg| {
                 let dng_id = sde_dng
                     .dungeons
                     .keys()
                     .next()
                     .copied()
                     .unwrap_or(1) as u64;
-                let sys_id = caller_solar_system(ctx, &db_dng1).unwrap_or(0) as u64;
+                let sys_id = caller_solar_system(ctx, db).unwrap_or(0) as u64;
                 encode_domain_message(
                     &d,
                     "eve.dungeon.sovereignty.api.GetInstancesResponse",
@@ -931,17 +917,16 @@ pub fn register_handlers(
     {
         let d = Arc::clone(&desc);
         let sde_dng = Arc::clone(&sde);
-        let db_dng2 = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve_public.dungeon.sovereignty.api.GetVisibleInstancesRequest",
-            Arc::new(move |ctx, _any, _dyn_msg| {
+            Arc::new(move |ctx, db, _any, _dyn_msg| {
                 let dng_id = sde_dng
                     .dungeons
                     .keys()
                     .next()
                     .copied()
                     .unwrap_or(1) as u64;
-                let sys_id = caller_solar_system(ctx, &db_dng2).unwrap_or(0) as u64;
+                let sys_id = caller_solar_system(ctx, db).unwrap_or(0) as u64;
                 encode_domain_message(
                     &d,
                     "eve_public.dungeon.sovereignty.api.GetVisibleInstancesResponse",
@@ -969,14 +954,13 @@ pub fn register_handlers(
 
     // 13. Public stargate lock API
     {
-        let db_lock = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve_public.stargate.lock.api.GetRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 let cid = require_character(ctx)?;
                 let req_sys_id = get_identifier_or_int(dyn_msg, 1).filter(|&v| v > 0);
                 let now = ctx.now_unix();
-                let lock_info = db_lock.with_snapshot(|snap| {
+                let lock_info = db.with_snapshot(|snap| {
                     if let Some(sys) = req_sys_id {
                         if sys != 30_100_000 {
                             return None;
@@ -1003,15 +987,14 @@ pub fn register_handlers(
         );
     }
     {
-        let db_lock = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve_public.stargate.lock.api.GetRestrictedSystemsRequest",
-            Arc::new(move |ctx, _any, _dyn_msg| {
+            Arc::new(move |ctx, db, _any, _dyn_msg| {
                 // Systems whose exit gates are currently restricted for the caller: Zarzakh while
                 // an unexpired `zarzakh_gate_locks` entry (created by `CmdStargateJump`) exists.
                 let cid = require_character(ctx)?;
                 let now = ctx.now_unix();
-                let locked = db_lock.with_snapshot(|snap| {
+                let locked = db.with_snapshot(|snap| {
                     snap.zarzakh_gate_locks.get(&cid).is_some_and(|(_, expires_at)| *expires_at > now)
                 });
                 let msg = pb::message("eve_public.stargate.lock.api.GetRestrictedSystemsResponse")
@@ -1034,11 +1017,10 @@ pub fn register_handlers(
     // 14. AI assistant (SDE-backed & character-context Aura Guidance) & Space CDN map-tag checkpoint
     {
         let sde_ai = Arc::clone(&sde);
-        let db_ai = Arc::clone(&db);
         let pending_ai = Arc::clone(&router.pending_notices);
-        router.register_handler(
+        router.register_db_handler(
             "eve_public.ai.assistant.chat.api.QueryRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 let query = match dyn_msg.get(1) {
                     Some(DynamicValue::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
                     _ => {
@@ -1085,7 +1067,7 @@ pub fn register_handlers(
                     );
                     (msg, false, Some(("type_name", item_type.name.clone())))
                 } else {
-                    let cur_sys_id = caller_solar_system(ctx, &db_ai).unwrap_or(0);
+                    let cur_sys_id = caller_solar_system(ctx, db).unwrap_or(0);
                     let (sys_name, sec) = if cur_sys_id > 0 {
                         sde_ai
                             .solar_systems

@@ -996,16 +996,15 @@ pub(crate) fn emit_store_purchase_notices(
 
 pub fn register_plex_vault_extra_handlers(
     router: &PublicGatewayRouter,
-    db: Arc<WorldRepository>,
+    _db: Arc<WorldRepository>,
     free_fast_checkout_plex: Arc<std::sync::atomic::AtomicBool>,
 ) {
     // 1. eve_public.plex.vault.api.PurchaseRequest -> PurchaseResponse
-    let db_purch = Arc::clone(&db);
     let pending_purch = Arc::clone(&router.pending_notices);
     let allow_free_plex = free_fast_checkout_plex;
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.plex.vault.api.PurchaseRequest",
-        Arc::new(move |ctx, any, dyn_msg| {
+        Arc::new(move |ctx, db, any, dyn_msg| {
             let uid = ctx
                 .effective_user_id()
                 .filter(|&u| u > 0)
@@ -1088,7 +1087,7 @@ pub fn register_plex_vault_extra_handlers(
                 idempotency_key: idem_key.as_deref(),
             };
 
-            let outcome = db_purch
+            let outcome = db
                 .try_with_mut_snapshot(|snap| purchase_store_offer_in_snapshot(snap, &input))
                 .map_err(store_purchase_error_to_quasar)?;
 
@@ -1103,10 +1102,9 @@ pub fn register_plex_vault_extra_handlers(
     );
 
     // 2. eve.plex.vault.assetholding.operation.api.GetRequest -> GetResponse
-    let db_op = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.plex.vault.assetholding.operation.api.GetRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let caller_uid = ctx.effective_user_id().map(|u| u as u64);
             let is_admin = require_admin_role(ctx).is_ok();
             if caller_uid.is_none() && !is_admin {
@@ -1130,7 +1128,7 @@ pub fn register_plex_vault_extra_handlers(
             .filter(|&id| id > 0)
             .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing operation Identifier".to_string()))?;
 
-            let tx = db_op
+            let tx = db
                 .with_snapshot(|snap| get_plex_transactions(snap).into_iter().find(|t| t.id == op_id))
                 .ok_or_else(|| (STATUS_NOT_FOUND, format!("PLEX operation {op_id} not found")))?;
             if !is_admin && caller_uid != Some(tx.user_id) {
@@ -1149,10 +1147,9 @@ pub fn register_plex_vault_extra_handlers(
     );
 
     // 3. eve.plex.vault.transaction.invoice.api.admin.RecordInvoiceRequest -> RecordInvoiceResponse
-    let db_inv = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.plex.vault.transaction.invoice.api.admin.RecordInvoiceRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             require_admin_role(ctx)?;
             let inv_uuid = match dyn_msg.get(1) {
                 Some(DynamicValue::Message(m)) => match m.get(1) {
@@ -1164,7 +1161,7 @@ pub fn register_plex_vault_extra_handlers(
             }
             .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing invoice Identifier.uuid".to_string()))?;
             let hex: String = inv_uuid.iter().map(|b| format!("{b:02x}")).collect();
-            db_inv.with_mut_snapshot(|snap| {
+            db.with_mut_snapshot(|snap| {
                 let list = &mut snap.quasar_commerce.plex_invoices;
                 if !list.contains(&hex) {
                     if list.len() >= 1000 {
@@ -1181,10 +1178,9 @@ pub fn register_plex_vault_extra_handlers(
     );
 
     // 4. eve_public.store.offer.api.GetAllByTagRequest -> GetAllByTagResponse
-    let db_tag_all = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.store.offer.api.GetAllByTagRequest",
-        Arc::new(move |_ctx, _any, dyn_msg| {
+        Arc::new(move |_ctx, db, _any, dyn_msg| {
             let catalog = parse_catalog_field(dyn_msg, 1);
             let tag = match dyn_msg.get(2) {
                 Some(DynamicValue::String(s)) => s.trim().to_string(),
@@ -1194,7 +1190,7 @@ pub fn register_plex_vault_extra_handlers(
                 return Err((STATUS_BAD_REQUEST, "Store offer tag is required".into()));
             }
             let (page_size, offset) = parse_page_request(dyn_msg, 3, usize::MAX);
-            let matching_ids = db_tag_all.with_snapshot(|snap| {
+            let matching_ids = db.with_snapshot(|snap| {
                 let cat = read_store_catalog(snap);
                 let tags_map = read_store_offer_tags(snap);
                 cat.offers
@@ -1223,10 +1219,9 @@ pub fn register_plex_vault_extra_handlers(
     );
 
     // 5. eve.store.admin.api.{CreateCategoryRequest,CreateProductRequest,CreateOfferRequest}
-    let db_adm_cat = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.store.admin.api.CreateCategoryRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             require_admin_role(ctx)?;
             let attrs = match dyn_msg.get(1) {
                 Some(DynamicValue::Message(m)) => m,
@@ -1241,7 +1236,7 @@ pub fn register_plex_vault_extra_handlers(
                 Some(DynamicValue::Uint32(v)) if *v > 0 => *v as u64,
                 _ => 1,
             };
-            let id = db_adm_cat.with_mut_snapshot(|snap| {
+            let id = db.with_mut_snapshot(|snap| {
                 let mut catalog = read_store_catalog(snap);
                 let next_id = catalog.categories.iter().map(|c| c.id).max().unwrap_or(0) + 1;
                 catalog.categories.push(StoreCategory {
@@ -1260,10 +1255,9 @@ pub fn register_plex_vault_extra_handlers(
         }),
     );
 
-    let db_adm_prod = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.store.admin.api.CreateProductRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             require_admin_role(ctx)?;
             let cat_enum = match dyn_msg.get(1) {
                 Some(DynamicValue::Int32(v)) if *v > 0 => *v as u64,
@@ -1316,7 +1310,7 @@ pub fn register_plex_vault_extra_handlers(
                 .or_else(|| attrs.get(3).and_then(parse_dyn_u32))
                 .filter(|&q| q > 0)
                 .unwrap_or(1);
-            let id = db_adm_prod.with_mut_snapshot(|snap| {
+            let id = db.with_mut_snapshot(|snap| {
                 let mut catalog = read_store_catalog(snap);
                 let next_id = catalog.products.iter().map(|p| p.id).max().unwrap_or(100) + 1;
                 catalog.products.push(StoreProduct {
@@ -1337,11 +1331,10 @@ pub fn register_plex_vault_extra_handlers(
         }),
     );
 
-    let db_adm_off = Arc::clone(&db);
     let pending_adm_off = Arc::clone(&router.pending_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve.store.admin.api.CreateOfferRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             require_admin_role(ctx)?;
             let attrs = match dyn_msg.get(1) {
                 Some(DynamicValue::Message(m)) => m,
@@ -1471,7 +1464,7 @@ pub fn register_plex_vault_extra_handlers(
                 Some(single) => extract_prod_id(single).into_iter().collect(),
                 None => Vec::new(),
             };
-            let id = db_adm_off.with_mut_snapshot(|snap| {
+            let id = db.with_mut_snapshot(|snap| {
                 let mut catalog = read_store_catalog(snap);
                 let next_id = catalog.offers.iter().map(|o| o.id).max().unwrap_or(1000) + 1;
                 catalog.offers.push(StoreOffer {

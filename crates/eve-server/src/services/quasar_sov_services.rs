@@ -48,7 +48,7 @@ pub(crate) fn authorize_skyhook(
 
 fn register_skyhook_activation_handler(
     router: &PublicGatewayRouter,
-    db: Arc<WorldRepository>,
+    _db: Arc<WorldRepository>,
     sde: Arc<SdeRegistry>,
     pending: super::quasar_sov_hub::PendingNotices,
     active: bool,
@@ -70,11 +70,11 @@ fn register_skyhook_activation_handler(
             "inactive",
         )
     };
-    router.register_handler(
+    router.register_db_handler(
         rpc_name,
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let structure_id = required_id(dyn_msg, 1, "Skyhook")?;
-            let (sys_id, planet_id) = transact(&db, |snap| {
+            let (sys_id, planet_id) = transact(db, |snap| {
                 let sys = authorize_skyhook(ctx, snap, structure_id, action)?;
                 if snap.sov_runtime.skyhook_active.get(&structure_id).copied().unwrap_or(true) == active {
                     return Err((
@@ -245,13 +245,12 @@ pub fn register_handlers(
                 true,
             ),
         ] {
-            let db_fw = Arc::clone(&db);
-            router.register_handler(
+            router.register_db_handler(
                 req_name,
-                Arc::new(move |ctx, _any, dyn_msg| {
+                Arc::new(move |ctx, db, _any, dyn_msg| {
                     let opt_sys = get_identifier_or_int(dyn_msg, 1).and_then(|v| u32::try_from(v).ok()).or_else(|| {
                         ctx.effective_character_id().and_then(|cid| {
-                            db_fw.with_snapshot(|s| s.characters.get(&(cid as i64)).map(|c| c.solar_system_id))
+                            db.with_snapshot(|s| s.characters.get(&(cid as i64)).map(|c| c.solar_system_id))
                         })
                     });
                     let Some(sys_id) = opt_sys.filter(|&id| id > 0) else {
@@ -260,7 +259,7 @@ pub fn register_handlers(
                             "SolarSystemId is required in GetSolarSystemScoresRequest".to_string(),
                         ));
                     };
-                    let (vp, adv_floor, occ_fac) = db_fw.with_snapshot(|snap| {
+                    let (vp, adv_floor, occ_fac) = db.with_snapshot(|snap| {
                         let occ = snap.fw_system_occupations.get(&sys_id)?;
                         let occ_fac = occ.occupier_faction_id as u64;
                         let vp = snap
@@ -297,11 +296,10 @@ pub fn register_handlers(
             );
         }
         {
-            let db_all = Arc::clone(&db);
-            router.register_handler(
+            router.register_db_handler(
                 "eve.faction.activity.api.GetAllSolarSystemScoresRequest",
-                Arc::new(move |_ctx, _any, _dyn_msg| {
-                    let (rows, ceiling) = db_all.with_snapshot(|snap| {
+                Arc::new(move |_ctx, db, _any, _dyn_msg| {
+                    let (rows, ceiling) = db.with_snapshot(|snap| {
                         let mut sys_ids: Vec<u32> = snap.fw_system_occupations.keys().copied().collect();
                         sys_ids.sort_unstable();
                         let mut max_ceil = 3_000u64;
@@ -365,11 +363,10 @@ pub fn register_handlers(
                 false,
             ),
         ] {
-            let db_fw_adm = Arc::clone(&db);
             let pending_fw = Arc::clone(&router.pending_notices);
-            router.register_handler(
+            router.register_db_handler(
                 req_name,
-                Arc::new(move |ctx, _any, dyn_msg| {
+                Arc::new(move |ctx, db, _any, dyn_msg| {
                     let caller_cid = ctx.effective_character_id().ok_or((
                         STATUS_UNAUTHORIZED,
                         "Authentication required".to_string(),
@@ -377,7 +374,7 @@ pub fn register_handlers(
                     require_admin_role(ctx)?;
                     let opt_sys = get_identifier_or_int(dyn_msg, 1).map(|v| v as u32).or_else(|| {
                         ctx.effective_character_id().and_then(|cid| {
-                            db_fw_adm.with_snapshot(|s| s.characters.get(&(cid as i64)).map(|c| c.solar_system_id))
+                            db.with_snapshot(|s| s.characters.get(&(cid as i64)).map(|c| c.solar_system_id))
                         })
                     });
                     let Some(sys_id) = opt_sys else {
@@ -386,7 +383,7 @@ pub fn register_handlers(
                     let opt_fac_input = get_identifier_or_int(dyn_msg, 2).map(|v| v as u32);
                     let delta_or_val = get_int_field(dyn_msg, 3).unwrap_or(0);
                     let mut resolved_fac_id = 0u64;
-                    let mutate_res = db_fw_adm.with_mut_snapshot(|snap| {
+                    let mutate_res = db.with_mut_snapshot(|snap| {
                         let Some(occ) = snap.fw_system_occupations.get_mut(&sys_id) else {
                             return None;
                         };
@@ -466,18 +463,17 @@ pub fn register_handlers(
     // 7. eve.factionwarfare handlers
     {
         let d = Arc::clone(&desc);
-        let db_fw = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             "eve.factionwarfare.systems.GetRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 let sys_id = get_int_field(dyn_msg, 1)
                     .map(|v| v as u64)
                     .or_else(|| {
                         let cid = ctx.effective_character_id()? as i64;
-                        db_fw.with_snapshot(|s| s.characters.get(&cid).map(|c| c.solar_system_id as u64))
+                        db.with_snapshot(|s| s.characters.get(&cid).map(|c| c.solar_system_id as u64))
                     })
                     .or_else(|| {
-                        db_fw.with_snapshot(|s| s.fw_system_occupations.keys().next().map(|&k| k as u64))
+                        db.with_snapshot(|s| s.fw_system_occupations.keys().next().map(|&k| k as u64))
                     })
                     .unwrap_or(0);
                 encode_domain_message(&d, "eve.factionwarfare.systems.GetResponse", |reg, resp| {
@@ -571,12 +567,11 @@ pub fn register_handlers(
         );
     }
     {
-        let db_wz = Arc::clone(&db);
         let sde_wz = Arc::clone(&sde);
-        router.register_handler(
+        router.register_db_handler(
             "eve.factionwarfare.warzone.api.GetAllRequest",
-            Arc::new(move |_ctx, _any, _dyn_msg| {
-                let warzones = db_wz.with_mut_snapshot(|snap| {
+            Arc::new(move |_ctx, db, _any, _dyn_msg| {
+                let warzones = db.with_mut_snapshot(|snap| {
                     if snap.fw_system_occupations.is_empty() {
                         snap.backfill_fw_system_occupations();
                     }
@@ -606,13 +601,12 @@ pub fn register_handlers(
             }),
         );
 
-        let db_entry = Arc::clone(&db);
         let sde_entry = Arc::clone(&sde);
-        router.register_handler(
+        router.register_db_handler(
             "eve.factionwarfare.warzone.api.GetParticipantsRequest",
-            Arc::new(move |_ctx, _any, dyn_msg| {
+            Arc::new(move |_ctx, db, _any, dyn_msg| {
                 let wz_id = required_id(dyn_msg, 1, "Warzone")? as u64;
-                let (factions, pirate_faction) = db_entry.with_snapshot(|snap| {
+                let (factions, pirate_faction) = db.with_snapshot(|snap| {
                     let (pair, default_pirate): ([u32; 2], u32) = match wz_id {
                         1 => ([500_001, 500_004], 500_010),
                         2 => ([500_002, 500_003], 500_011),
@@ -649,18 +643,17 @@ pub fn register_handlers(
 
     // 8. eve_public.operation.recommendation.GetRequest
     {
-        let db_rec = Arc::clone(&db);
         let sde_rec = Arc::clone(&sde);
-        router.register_handler(
+        router.register_db_handler(
             "eve_public.operation.recommendation.GetRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 let cid = ctx
                     .effective_character_id()
                     .ok_or((STATUS_UNAUTHORIZED, "Authenticated character required".to_string()))?
                     as i64;
                 let amount = get_int_field(dyn_msg, 1).unwrap_or(3).clamp(1, 20) as usize;
                 let allow_old = get_int_field(dyn_msg, 2).unwrap_or(0) != 0;
-                let completed = db_rec.with_snapshot(|snap| {
+                let completed = db.with_snapshot(|snap| {
                     crate::services::operations_manager::completed_operations_for_character(snap, cid)
                 });
                 let mut ops: Vec<u64> = sde_rec

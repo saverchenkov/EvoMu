@@ -16,8 +16,8 @@
 
 use super::quasar_social_chat::ctx_now_unix;
 use crate::quasar_gateway::{
-    PublicGatewayRouter, QuasarHandlerFn, STATUS_BAD_REQUEST, STATUS_FORBIDDEN,
-    STATUS_INTERNAL_ERROR, STATUS_NOT_FOUND, STATUS_UNAUTHORIZED,
+    PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_INTERNAL_ERROR,
+    STATUS_NOT_FOUND, STATUS_UNAUTHORIZED,
 };
 use eve_db::WorldRepository;
 use eve_proto::pb;
@@ -139,12 +139,10 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     let state = Arc::new(QuasarCommunityState::default());
     state.rehydrate_from_db(&db);
     let state_rehydrate = Arc::clone(&state);
-    let db_rehydrate = Arc::clone(&db);
     let state_sync = Arc::clone(&state);
-    let db_sync = Arc::clone(&db);
-    router.register_persistence_hooks(
-        Arc::new(move || state_rehydrate.rehydrate_from_db(&db_rehydrate)),
-        Arc::new(move || state_sync.sync_to_db(&db_sync)),
+    router.register_db_persistence_hooks(
+        Arc::new(move |db| state_rehydrate.rehydrate_from_db(db)),
+        Arc::new(move |db| state_sync.sync_to_db(db)),
     );
 
     // ========================================================================
@@ -152,15 +150,14 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     // ========================================================================
 
     // 1. eve.mail.cspa.GetRequest -> GetResponse
-    let db_cspa_get = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.mail.cspa.GetRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let char_id = extract_id(dyn_msg.get(1))
                 .map(|u| u as i64)
                 .or_else(|| ctx.effective_character_id().map(|c| c as i64))
                 .ok_or_else(|| (STATUS_UNAUTHORIZED, "Authentication required".to_string()))?;
-            let cents = db_cspa_get
+            let cents = db
                 .with_snapshot(|snap| snap.character_cspa_charges.get(&char_id).copied())
                 .unwrap_or(eve_db::IskCents(0));
             let units = (cents.0 / 100).max(0) as u64;
@@ -197,16 +194,15 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     );
 
     // 1b. eve.mail.cspa.SetRequest -> SetResponse
-    let db_cspa_set = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.mail.cspa.SetRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let char_id = ctx
                 .effective_character_id()
                 .map(|c| c as i64)
                 .ok_or_else(|| (STATUS_UNAUTHORIZED, "Authentication required".to_string()))?;
             let units = (extract_id(dyn_msg.get(1)).unwrap_or(0) as i64).clamp(0, 1_000_000);
-            db_cspa_set
+            db
                 .try_with_mut_snapshot(|snap| {
                     snap.character_cspa_charges
                         .insert(char_id, eve_db::IskCents(units.saturating_mul(100)));
@@ -222,10 +218,9 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
 
     // 2. eve.mail.CCPSendMailRequest -> CCPSendMailResponse
     let state_mail = Arc::clone(&state);
-    let db_mail = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.mail.CCPSendMailRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let sender = ctx
                 .effective_character_id()
                 .ok_or_else(|| (STATUS_UNAUTHORIZED, "Authentication required".to_string()))?;
@@ -244,7 +239,7 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
             };
 
             let recipients_for_db = recipients.clone();
-            let mail_id = db_mail
+            let mail_id = db
                 .try_with_mut_snapshot(|snap| {
                     let id = snap.next_entity_id.max(1) as u64;
                     snap.next_entity_id = snap.next_entity_id.max(1) + 1;
@@ -265,7 +260,7 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(mail_id, (sender, recipients, subject, body, ctx_now_unix(ctx)));
-            state_mail.sync_to_db(&db_mail);
+            state_mail.sync_to_db(db);
 
             pb::message("eve.mail.CCPSendMailResponse")
                 .add_with("successes", |m| m.set("sequential", mail_id as u32))
@@ -382,10 +377,9 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     // ========================================================================
 
     // 6. eve.contact.label.GetForCharacterRequest -> GetForCharacterResponse
-    let db_char_labels = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.contact.label.GetForCharacterRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let session_char_id = ctx
                 .effective_character_id()
                 .map(|c| c as i64)
@@ -398,7 +392,7 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
                     ));
                 }
             }
-            let labels: Vec<(u64, String)> = db_char_labels.with_snapshot(|snap| {
+            let labels: Vec<(u64, String)> = db.with_snapshot(|snap| {
                 let mut v = Vec::new();
                 if let Some(cl) = snap.char_contact_labels.get(&session_char_id) {
                     for (id, name) in cl {
@@ -441,15 +435,14 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     );
 
     // 7. eve.contact.label.GetForCorporationRequest -> GetForCorporationResponse
-    let db_corp_labels = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.contact.label.GetForCorporationRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let session_char_id = ctx
                 .effective_character_id()
                 .map(|c| c as i64)
                 .ok_or_else(|| (STATUS_UNAUTHORIZED, "Authentication required".to_string()))?;
-            let session_corp_id = db_corp_labels
+            let session_corp_id = db
                 .with_snapshot(|snap| snap.characters.get(&session_char_id).map(|c| c.corporation_id))
                 .ok_or_else(|| (STATUS_FORBIDDEN, "Character has no corporation".to_string()))?;
             if let Some(req_corp) = extract_id(dyn_msg.get(1)) {
@@ -460,7 +453,7 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
                     ));
                 }
             }
-            let labels: Vec<(u64, String)> = db_corp_labels.with_snapshot(|snap| {
+            let labels: Vec<(u64, String)> = db.with_snapshot(|snap| {
                 snap.corp_contact_labels
                     .get(&session_corp_id)
                     .map(|cl| cl.iter().map(|(id, name, _)| (*id as u64, name.clone())).collect())
@@ -500,8 +493,7 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
 
     // 8. eve.standing.api.IncreaseCommanded & DecreaseCommanded
     let state_st = Arc::clone(&state);
-    let db_st = Arc::clone(&db);
-    let inc_handler: QuasarHandlerFn = Arc::new(move |ctx, _any, dyn_msg| {
+    let inc_handler: crate::quasar_gateway::QuasarDbHandlerFn = Arc::new(move |ctx, db, _any, dyn_msg| {
         let Some(cid) = ctx.effective_character_id().filter(|&v| v > 0) else {
             return Err((STATUS_UNAUTHORIZED, "Active character session required".into()));
         };
@@ -519,17 +511,16 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
             let entry = st.entry((cid, target_id)).or_insert(0.0);
             *entry = (*entry + 1.0).min(10.0);
         }
-        state_st.sync_to_db(&db_st);
+        state_st.sync_to_db(db);
         pb::message("google.protobuf.Empty")
             .to_any()
             .map_err(|e| (STATUS_INTERNAL_ERROR, e.to_string()))
     });
-    router.register_handler("eve.standing.api.IncreaseCommanded", Arc::clone(&inc_handler));
-    router.register_handler("eve.standing.api.commands.IncreaseCommanded", inc_handler);
+    router.register_db_handler("eve.standing.api.IncreaseCommanded", Arc::clone(&inc_handler));
+    router.register_db_handler("eve.standing.api.commands.IncreaseCommanded", inc_handler);
 
     let state_std = Arc::clone(&state);
-    let db_std = Arc::clone(&db);
-    let dec_handler: QuasarHandlerFn = Arc::new(move |ctx, _any, dyn_msg| {
+    let dec_handler: crate::quasar_gateway::QuasarDbHandlerFn = Arc::new(move |ctx, db, _any, dyn_msg| {
         let Some(cid) = ctx.effective_character_id().filter(|&v| v > 0) else {
             return Err((STATUS_UNAUTHORIZED, "Active character session required".into()));
         };
@@ -547,27 +538,26 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
             let entry = st.entry((cid, target_id)).or_insert(0.0);
             *entry = (*entry - 1.0).max(-10.0);
         }
-        state_std.sync_to_db(&db_std);
+        state_std.sync_to_db(db);
         pb::message("google.protobuf.Empty")
             .to_any()
             .map_err(|e| (STATUS_INTERNAL_ERROR, e.to_string()))
     });
-    router.register_handler("eve.standing.api.DecreaseCommanded", Arc::clone(&dec_handler));
-    router.register_handler("eve.standing.api.commands.DecreaseCommanded", dec_handler);
+    router.register_db_handler("eve.standing.api.DecreaseCommanded", Arc::clone(&dec_handler));
+    router.register_db_handler("eve.standing.api.commands.DecreaseCommanded", dec_handler);
 
     // ========================================================================
     // WARS (2 protos)
     // ========================================================================
 
     // 9. eve.war.GetRequest -> GetResponse
-    let db_war_get = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.war.GetRequest",
-        Arc::new(move |_ctx, _any, dyn_msg| {
+        Arc::new(move |_ctx, db, _any, dyn_msg| {
             let war_id = extract_id(dyn_msg.get(1))
                 .map(|u| u as i64)
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "war_id required".to_string()))?;
-            let (agg, def, open_for_allies) = db_war_get
+            let (agg, def, open_for_allies) = db
                 .with_snapshot(|snap| {
                     snap.wars.get(&war_id).map(|w| {
                         let open = snap
@@ -609,11 +599,10 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     );
 
     // 10. eve.war.GetAllRequest -> GetAllResponse
-    let db_war_all = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.war.GetAllRequest",
-        Arc::new(move |_ctx, _any, _dyn_msg| {
-            let mut war_ids: Vec<u64> = db_war_all.with_snapshot(|snap| {
+        Arc::new(move |_ctx, db, _any, _dyn_msg| {
+            let mut war_ids: Vec<u64> = db.with_snapshot(|snap| {
                 snap.wars.keys().map(|&k| k as u64).collect()
             });
             war_ids.sort_unstable();
@@ -627,14 +616,13 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     );
 
     // 11. eve.war.GetDestructionStatisticsRequest -> GetDestructionStatisticsResponse
-    let db_war_stat = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.war.GetDestructionStatisticsRequest",
-        Arc::new(move |_ctx, _any, dyn_msg| {
+        Arc::new(move |_ctx, db, _any, dyn_msg| {
             let war_id = extract_id(dyn_msg.get(1))
                 .map(|u| u as i64)
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "war_id required".to_string()))?;
-            let (k_agg, k_def) = db_war_stat
+            let (k_agg, k_def) = db
                 .with_snapshot(|snap| {
                     snap.wars.get(&war_id).map(|w| {
                         let k_agg = snap
@@ -667,14 +655,13 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
     );
 
     // 12. eve.war.GetAlliesRequest -> GetAlliesResponse
-    let db_war_allies = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.war.GetAlliesRequest",
-        Arc::new(move |_ctx, _any, dyn_msg| {
+        Arc::new(move |_ctx, db, _any, dyn_msg| {
             let war_id = extract_id(dyn_msg.get(1))
                 .map(|u| u as i64)
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "war_id required".to_string()))?;
-            let allies: Vec<u64> = db_war_allies
+            let allies: Vec<u64> = db
                 .with_snapshot(|snap| {
                     if !snap.wars.contains_key(&war_id) {
                         return None;
@@ -724,16 +711,15 @@ pub fn register(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {
 
     // 14. eve.tag.api.RegisterRequest & EditRequest -> RegisterResponse / EditResponse
     let state_tag = Arc::clone(&state);
-    let db_tag = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.tag.api.RegisterRequest",
-        Arc::new(move |_ctx, _any, dyn_msg| {
+        Arc::new(move |_ctx, db, _any, dyn_msg| {
             let name = match dyn_msg.get(1) {
                 Some(DynamicValue::String(s)) => s.clone(),
                 _ => "fleet_doctrine".into(),
             };
             state_tag.tags.write().unwrap_or_else(|e| e.into_inner()).insert(name, "1.0.0".into());
-            state_tag.sync_to_db(&db_tag);
+            state_tag.sync_to_db(db);
             pb::message("eve.tag.api.RegisterResponse")
                 .to_any()
                 .map_err(|e| (STATUS_INTERNAL_ERROR, e.to_string()))

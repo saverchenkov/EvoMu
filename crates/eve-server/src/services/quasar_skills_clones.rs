@@ -62,16 +62,26 @@ pub struct QuasarSkillPlansPersistedState {
 
 #[derive(Default)]
 pub struct SkillPlanManager {
-    pub personal_plans: RwLock<HashMap<u32, Vec<SkillPlan>>>, // char_id -> plans
-    pub corp_plans: RwLock<HashMap<u32, Vec<SkillPlan>>>,     // corp_id -> plans
-    pub active_plans: RwLock<HashMap<u32, [u8; 16]>>,        // char_id -> plan_uuid
-    pub next_seq: AtomicU64,
+    pub personal_plans: Arc<RwLock<HashMap<u32, Vec<SkillPlan>>>>, // char_id -> plans
+    pub corp_plans: Arc<RwLock<HashMap<u32, Vec<SkillPlan>>>>,     // corp_id -> plans
+    pub active_plans: Arc<RwLock<HashMap<u32, [u8; 16]>>>,        // char_id -> plan_uuid
+    pub next_seq: Arc<AtomicU64>,
     pub db: Option<Arc<WorldRepository>>,
 }
 
 impl SkillPlanManager {
     pub fn new() -> Self {
         Self::new_with_db(None)
+    }
+
+    pub fn with_db(&self, db: Arc<WorldRepository>) -> Self {
+        Self {
+            personal_plans: Arc::clone(&self.personal_plans),
+            corp_plans: Arc::clone(&self.corp_plans),
+            active_plans: Arc::clone(&self.active_plans),
+            next_seq: Arc::clone(&self.next_seq),
+            db: self.db.as_ref().map(|_| db),
+        }
     }
 
     pub fn new_with_db(db: Option<Arc<WorldRepository>>) -> Self {
@@ -125,10 +135,10 @@ impl SkillPlanManager {
         let initial_seq = persisted.next_seq.max(max_existing_seq + 1).max(100);
 
         Self {
-            personal_plans: RwLock::new(persisted.personal_plans),
-            corp_plans: RwLock::new(persisted.corp_plans),
-            active_plans: RwLock::new(persisted.active_plans),
-            next_seq: AtomicU64::new(initial_seq),
+            personal_plans: Arc::new(RwLock::new(persisted.personal_plans)),
+            corp_plans: Arc::new(RwLock::new(persisted.corp_plans)),
+            active_plans: Arc::new(RwLock::new(persisted.active_plans)),
+            next_seq: Arc::new(AtomicU64::new(initial_seq)),
             db,
         }
     }
@@ -453,18 +463,19 @@ fn register_personal_plan_delete_handler(
     not_found_msg: &'static str,
 ) {
     let response_type_url = format!("{TYPE_GOOGLEAPIS_PREFIX}{response_type}");
-    router.register_handler(
+    router.register_db_handler(
         request_type,
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
             let target_uuid =
                 extract_uuid(dyn_msg, 1).ok_or_else(|| (STATUS_BAD_REQUEST, missing_uuid_msg.into()))?;
-            if !manager.delete_personal_plan(cid, &target_uuid) {
+            let mgr = manager.with_db(Arc::clone(db));
+            if !mgr.delete_personal_plan(cid, &target_uuid) {
                 return Err((STATUS_NOT_FOUND, not_found_msg.into()));
             }
-            manager.save_to_db();
+            mgr.save_to_db();
             Ok(GoogleAny {
                 type_url: response_type_url.clone(),
                 value: Vec::new(),
@@ -479,18 +490,19 @@ fn register_personal_plan_delete_handler(
 
 pub fn register_skill_handlers(
     router: &PublicGatewayRouter,
-    db: Arc<WorldRepository>,
+    _db: Arc<WorldRepository>,
     manager: Arc<SkillPlanManager>,
 ) {
     // 1. eve_public.skill.plan.GetAllRequest -> GetAllResponse
-    let mgr = Arc::clone(&manager);
+    let mgr_base = Arc::clone(&manager);
     let sde_all = Arc::clone(&router.sde);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.skill.plan.GetAllRequest",
-        Arc::new(move |ctx, _any, _dyn| {
+        Arc::new(move |ctx, db, _any, _dyn| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let plans = mgr.get_personal_plans(cid);
             let cert_plans = mgr.get_certified_plans(&sde_all);
             let mut msg = pb::message("eve_public.skill.plan.GetAllResponse");
@@ -506,17 +518,18 @@ pub fn register_skill_handlers(
     );
 
     // 2. eve_public.skill.plan.GetRequest -> GetResponse
-    let mgr = Arc::clone(&manager);
+    let mgr_base = Arc::clone(&manager);
     let sde_get = Arc::clone(&router.sde);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.skill.plan.GetRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
             let Some(target_uuid) = extract_uuid(dyn_msg, 1) else {
                 return Err((STATUS_BAD_REQUEST, "Missing skill_plan Identifier.uuid".into()));
             };
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let plans = mgr.get_personal_plans(cid);
             let p_opt = plans.into_iter().find(|x| x.uuid == target_uuid);
             let p = match p_opt {
@@ -536,11 +549,11 @@ pub fn register_skill_handlers(
     );
 
     // 3. eve_public.skill.plan.CreateRequest -> CreateResponse
-    let mgr = Arc::clone(&manager);
+    let mgr_base = Arc::clone(&manager);
     let sde_sp_create = Arc::clone(&router.sde);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.skill.plan.CreateRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
@@ -561,6 +574,7 @@ pub fn register_skill_handlers(
                 _ => return Err((STATUS_BAD_REQUEST, "Skill plan name is required".into())),
             };
 
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let seq = mgr.next_seq.fetch_add(1, Ordering::Relaxed);
             let mut plan_uuid = [0u8; 16];
             plan_uuid[0..4].copy_from_slice(b"SPCH");
@@ -598,13 +612,14 @@ pub fn register_skill_handlers(
     );
 
     // 5. eve_public.skill.plan.GetActiveRequest -> GetActiveResponse
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.skill.plan.GetActiveRequest",
-        Arc::new(move |ctx, _any, _dyn| {
+        Arc::new(move |ctx, db, _any, _dyn| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let msg = if let Some(active) = mgr.get_active_plan(cid) {
                 pb::message("eve_public.skill.plan.GetActiveResponse")
                     .set("skill_plan.uuid", active.uuid)
@@ -619,13 +634,14 @@ pub fn register_skill_handlers(
     );
 
     // 6. eve_public.skill.plan.SetActiveRequest -> SetActiveResponse
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.skill.plan.SetActiveRequest",
-        Arc::new(move |ctx, any, dyn_msg| {
+        Arc::new(move |ctx, db, any, dyn_msg| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
+            let mgr = mgr_base.with_db(Arc::clone(db));
             if let Some(target_uuid) = extract_active_plan_uuid(any, dyn_msg) {
                 let plans = mgr.personal_plans.read().unwrap_or_else(|e| e.into_inner());
                 if !plans.get(&cid).map_or(false, |list| list.iter().any(|p| p.uuid == target_uuid)) {
@@ -757,10 +773,9 @@ pub fn register_skill_handlers(
     );
 
     // 13. eve.skill.character.api.GetLevelRequest -> GetLevelResponse
-    let db_lvl = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.skill.character.api.GetLevelRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db_lvl, _any, dyn_msg| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
@@ -820,10 +835,9 @@ pub fn register_skill_handlers(
     );
 
     // 16. eve.character.implant.GetActiveImplantsByCharacterRequest -> GetActiveImplantsByCharacterResponse
-    let db_imp = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.character.implant.GetActiveImplantsByCharacterRequest",
-        Arc::new(move |ctx, any, dyn_msg| {
+        Arc::new(move |ctx, db_imp, any, dyn_msg| {
             let req_char_id = dyn_msg
                 .get(1)
                 .and_then(|v| match v {
@@ -935,11 +949,11 @@ pub fn register_skill_handlers(
     );
 
     // 18. eve_public.character.skill.plan.* distinct handlers backed by SkillPlanManager
-    let mgr = Arc::clone(&manager);
+    let mgr_base = Arc::clone(&manager);
     let sde_ch_create = Arc::clone(&router.sde);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.character.skill.plan.CreateRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
@@ -960,6 +974,7 @@ pub fn register_skill_handlers(
                 _ => return Err((STATUS_BAD_REQUEST, "Skill plan name is required".into())),
             };
 
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let seq = mgr.next_seq.fetch_add(1, Ordering::Relaxed);
             let mut new_uuid = [0u8; 16];
             new_uuid[0..4].copy_from_slice(b"SPCH");
@@ -986,15 +1001,16 @@ pub fn register_skill_handlers(
         }),
     );
 
-    let mgr = Arc::clone(&manager);
+    let mgr_base = Arc::clone(&manager);
     let sde_ch_get = Arc::clone(&router.sde);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.character.skill.plan.GetRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
             let target_uuid = extract_uuid(dyn_msg, 1).ok_or_else(|| (STATUS_BAD_REQUEST, "Missing skill plan Identifier.uuid".into()))?;
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let plans = mgr.personal_plans.read().unwrap_or_else(|e| e.into_inner());
             let plan = plans.get(&cid).and_then(|list| list.iter().find(|p| p.uuid == target_uuid)).cloned();
             drop(plans);
@@ -1014,13 +1030,14 @@ pub fn register_skill_handlers(
         }),
     );
 
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.character.skill.plan.GetAllRequest",
-        Arc::new(move |ctx, _any, _dyn| {
+        Arc::new(move |ctx, db, _any, _dyn| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let plans = mgr.get_personal_plans(cid);
             let mut msg = pb::message("eve_public.character.skill.plan.GetAllResponse");
             for p in &plans {
@@ -1031,14 +1048,15 @@ pub fn register_skill_handlers(
         }),
     );
 
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.character.skill.plan.GetSharedRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let Some(_cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
             let target_uuid = extract_uuid(dyn_msg, 1).ok_or_else(|| (STATUS_BAD_REQUEST, "Missing skill plan Identifier.uuid".into()))?;
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let plans = mgr.personal_plans.read().unwrap_or_else(|e| e.into_inner());
             let plan = plans
                 .values()
@@ -1053,13 +1071,14 @@ pub fn register_skill_handlers(
         }),
     );
 
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.character.skill.plan.GetActiveRequest",
-        Arc::new(move |ctx, _any, _dyn| {
+        Arc::new(move |ctx, db, _any, _dyn| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let active_uuid = mgr.active_plans.read().unwrap_or_else(|e| e.into_inner()).get(&cid).copied();
             let plans = mgr.get_personal_plans(cid);
             let plan = active_uuid.and_then(|u| plans.iter().find(|p| p.uuid == u));
@@ -1081,13 +1100,14 @@ pub fn register_skill_handlers(
         }),
     );
 
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.character.skill.plan.SetActiveRequest",
-        Arc::new(move |ctx, any, dyn_msg| {
+        Arc::new(move |ctx, db, any, dyn_msg| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
+            let mgr = mgr_base.with_db(Arc::clone(db));
             if let Some(target_uuid) = extract_active_plan_uuid(any, dyn_msg) {
                 let plans = mgr.personal_plans.read().unwrap_or_else(|e| e.into_inner());
                 if !plans.get(&cid).map_or(false, |list| list.iter().any(|p| p.uuid == target_uuid)) {
@@ -1106,10 +1126,10 @@ pub fn register_skill_handlers(
         }),
     );
 
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.character.skill.plan.SetNameRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
@@ -1119,6 +1139,7 @@ pub fn register_skill_handlers(
                 _ => None,
             }).ok_or_else(|| (STATUS_BAD_REQUEST, "Skill plan name is required".into()))?;
 
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let mut plans = mgr.personal_plans.write().unwrap_or_else(|e| e.into_inner());
             let plan = plans.get_mut(&cid).and_then(|list| list.iter_mut().find(|p| p.uuid == target_uuid))
                 .ok_or_else(|| (STATUS_NOT_FOUND, "Character skill plan not found".into()))?;
@@ -1132,10 +1153,10 @@ pub fn register_skill_handlers(
         }),
     );
 
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.character.skill.plan.SetDescriptionRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
@@ -1145,6 +1166,7 @@ pub fn register_skill_handlers(
                 _ => None,
             }).unwrap_or_default();
 
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let mut plans = mgr.personal_plans.write().unwrap_or_else(|e| e.into_inner());
             let plan = plans.get_mut(&cid).and_then(|list| list.iter_mut().find(|p| p.uuid == target_uuid))
                 .ok_or_else(|| (STATUS_NOT_FOUND, "Character skill plan not found".into()))?;
@@ -1158,17 +1180,18 @@ pub fn register_skill_handlers(
         }),
     );
 
-    let mgr = Arc::clone(&manager);
+    let mgr_base = Arc::clone(&manager);
     let sde_ch_reqs = Arc::clone(&router.sde);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.character.skill.plan.SetSkillRequirementsRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
             let target_uuid = extract_uuid(dyn_msg, 1).ok_or_else(|| (STATUS_BAD_REQUEST, "Missing skill plan Identifier.uuid".into()))?;
             let reqs = parse_skill_requirements(dyn_msg.get(2), &sde_ch_reqs)?;
 
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let mut plans = mgr.personal_plans.write().unwrap_or_else(|e| e.into_inner());
             let plan = plans.get_mut(&cid).and_then(|list| list.iter_mut().find(|p| p.uuid == target_uuid))
                 .ok_or_else(|| (STATUS_NOT_FOUND, "Character skill plan not found".into()))?;
@@ -1192,15 +1215,16 @@ pub fn register_skill_handlers(
     );
 
     // 19. Character skill plan milestone endpoints
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.character.skill.plan.milestone.GetAllRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
             let target_uuid = extract_uuid(dyn_msg, 1)
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing skill_plan Identifier.uuid".into()))?;
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let plans = mgr.personal_plans.read().unwrap_or_else(|e| e.into_inner());
             let plan = plans
                 .get(&cid)
@@ -1230,10 +1254,10 @@ pub fn register_skill_handlers(
         }),
     );
 
-    let ms_create_fn: crate::quasar_gateway::QuasarHandlerFn = {
-        let mgr = Arc::clone(&manager);
+    let ms_create_fn: crate::quasar_gateway::QuasarDbHandlerFn = {
+        let mgr_base = Arc::clone(&manager);
         let sde_ms = Arc::clone(&router.sde);
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
@@ -1287,6 +1311,7 @@ pub fn register_skill_handlers(
             };
 
             let target_uuid = target_uuid.ok_or_else(|| (STATUS_BAD_REQUEST, "Missing skill plan Identifier.uuid".into()))?;
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let mut plans = mgr.personal_plans.write().unwrap_or_else(|e| e.into_inner());
             let plan = plans.get_mut(&cid).and_then(|list| list.iter_mut().find(|p| p.uuid == target_uuid))
                 .ok_or_else(|| (STATUS_NOT_FOUND, "Character skill plan not found".into()))?;
@@ -1313,16 +1338,17 @@ pub fn register_skill_handlers(
         })
     };
 
-    router.register_handler("eve_public.character.skill.plan.milestone.CreateRequest", ms_create_fn);
+    router.register_db_handler("eve_public.character.skill.plan.milestone.CreateRequest", ms_create_fn);
 
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.character.skill.plan.milestone.DeleteRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
             let target_uuid = extract_uuid(dyn_msg, 1).ok_or_else(|| (STATUS_BAD_REQUEST, "Missing milestone Identifier.uuid".into()))?;
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let mut plans = mgr.personal_plans.write().unwrap_or_else(|e| e.into_inner());
             let list = plans.get_mut(&cid).ok_or_else(|| (STATUS_NOT_FOUND, "Milestone not found".into()))?;
             let mut found = false;
@@ -1345,10 +1371,10 @@ pub fn register_skill_handlers(
         }),
     );
 
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.character.skill.plan.milestone.SetDescriptionRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
@@ -1358,6 +1384,7 @@ pub fn register_skill_handlers(
                 _ => None,
             }).unwrap_or_default();
 
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let mut plans = mgr.personal_plans.write().unwrap_or_else(|e| e.into_inner());
             let list = plans.get_mut(&cid).ok_or_else(|| (STATUS_NOT_FOUND, "Milestone not found".into()))?;
             let mut found = false;

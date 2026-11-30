@@ -517,16 +517,17 @@ pub fn emit_ess_solar_system_persisted(
 
 pub fn register_handlers(
     router: &PublicGatewayRouter,
-    db: Arc<WorldRepository>,
+    _db: Arc<WorldRepository>,
     _sde: Arc<eve_sde::SdeRegistry>,
     daily_goals: Arc<DailyGoalManager>,
 ) {
     // 1. eve.dailygoal.api.admin.RegenerateCurrentGoalsRequest -> RegenerateCurrentGoalsResponse
-    let mgr = Arc::clone(&daily_goals);
+    let mgr_base = Arc::clone(&daily_goals);
     let q_regen = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve.dailygoal.api.admin.RegenerateCurrentGoalsRequest",
-        Arc::new(move |ctx, _any, _dyn| {
+        Arc::new(move |ctx, db, _any, _dyn| {
+            let mgr = mgr_base.with_db(Arc::clone(db));
             require_admin_role(ctx)?;
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_BAD_REQUEST, "Missing character Identifier".into()));
@@ -597,12 +598,12 @@ pub fn register_handlers(
     );
 
     // 3. eve.dailygoal.api.admin.ProgressRequest -> ProgressResponse
-    let mgr = Arc::clone(&daily_goals);
-    let db_prog = Arc::clone(&db);
+    let mgr_base = Arc::clone(&daily_goals);
     let q_prog = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve.dailygoal.api.admin.ProgressRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
+            let mgr = mgr_base.with_db(Arc::clone(db));
             require_admin_role(ctx)?;
             let Some(goal_uuid) = extract_uuid(dyn_msg, 1) else {
                 return Err((STATUS_BAD_REQUEST, "Missing goal Identifier.uuid".into()));
@@ -637,7 +638,6 @@ pub fn register_handlers(
                 }
                 (prev, g.current_progress, !was_completed && g.completed, g.clone())
             };
-            let _ = &db_prog;
             mgr.save_to_db();
 
             queue_encoded_notice(
@@ -665,11 +665,12 @@ pub fn register_handlers(
     );
 
     // 4. eve.dailygoal.api.admin.ExpireRequest -> ExpireResponse
-    let mgr = Arc::clone(&daily_goals);
+    let mgr_base = Arc::clone(&daily_goals);
     let q_exp = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve.dailygoal.api.admin.ExpireRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
+            let mgr = mgr_base.with_db(Arc::clone(db));
             require_admin_role(ctx)?;
             let Some(goal_uuid) = extract_uuid(dyn_msg, 1) else {
                 return Err((STATUS_BAD_REQUEST, "Missing goal Identifier.uuid".into()));
@@ -721,18 +722,18 @@ pub fn register_handlers(
     );
 
     // 5. eve.dailygoal.api.admin.AutoRedeemRequest -> AutoRedeemResponse (with Redeemed event)
-    let mgr = Arc::clone(&daily_goals);
-    let db_auto = Arc::clone(&db);
+    let mgr_base = Arc::clone(&daily_goals);
     let q_auto = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve.dailygoal.api.admin.AutoRedeemRequest",
-        Arc::new(move |ctx, _any, _dyn| {
+        Arc::new(move |ctx, db, _any, _dyn| {
+            let mgr = mgr_base.with_db(Arc::clone(db));
             require_admin_role(ctx)?;
             let now_unix = ctx.now_unix();
             if let Some(cid) = ctx.effective_character_id() {
                 let goals = mgr.get_or_init_goals_at(cid, now_unix);
                 for g in goals.iter().filter(|g| g.completed && !g.claimed) {
-                    if mgr.redeem_goal(cid, &g.uuid, now_unix, &db_auto).is_ok() {
+                    if mgr.redeem_goal(cid, &g.uuid, now_unix, db).is_ok() {
                         queue_encoded_notice(
                             &q_auto,
                             NoticeScope::Character(cid),
@@ -752,18 +753,17 @@ pub fn register_handlers(
     );
 
     // 6. eve.loyaltypoints.assetholding.operation.api.DepositRequest -> DepositResponse
-    let db_dep = Arc::clone(&db);
     let desc_dep = Arc::clone(&router.descriptors);
     let q_dep = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve.loyaltypoints.assetholding.operation.api.DepositRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             crate::quasar_gateway::require_admin_role(ctx)?;
             let op = parse_lp_operation_request(dyn_msg, ctx.effective_character_id(), &desc_dep)?;
             let hex = op_uuid_hex(&op.op_uuid);
             let now_unix = ctx.now_unix();
 
-            let (new_balance, already_done): (u64, bool) = db_dep
+            let (new_balance, already_done): (u64, bool) = db
                 .try_with_mut_snapshot(|snap| -> Result<(u64, bool), (u32, String)> {
                     let already_done = snap
                         .quasar_commerce
@@ -865,18 +865,17 @@ pub fn register_handlers(
     );
 
     // 7. eve.loyaltypoints.assetholding.operation.api.WithdrawRequest -> WithdrawResponse
-    let db_wd = Arc::clone(&db);
     let desc_wd = Arc::clone(&router.descriptors);
     let q_wd = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve.loyaltypoints.assetholding.operation.api.WithdrawRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             crate::quasar_gateway::require_admin_role(ctx)?;
             let op = parse_lp_operation_request(dyn_msg, ctx.effective_character_id(), &desc_wd)?;
             let hex = op_uuid_hex(&op.op_uuid);
             let now_unix = ctx.now_unix();
 
-            let (new_balance, already_done): (u64, bool) = db_wd
+            let (new_balance, already_done): (u64, bool) = db
                 .try_with_mut_snapshot(|snap| -> Result<(u64, bool), (u32, String)> {
                     let already_done = snap
                         .quasar_commerce
@@ -981,11 +980,10 @@ pub fn register_handlers(
     );
 
     // 8. eve.solarsystem.bounty.npc.ApplyMultiplierFactorRequest -> ApplyMultiplierFactorResponse
-    let db_bounty = Arc::clone(&db);
     let q_bounty = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve.solarsystem.bounty.npc.ApplyMultiplierFactorRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             crate::quasar_gateway::require_admin_role(ctx)?;
             let sys_id = extract_nested_u32(dyn_msg, 1, 1)
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing solar_system Identifier".into()))?;
@@ -1009,7 +1007,7 @@ pub fn register_handlers(
             }
             let now_unix = ctx.now_unix();
 
-            let (main_cents, reserve_cents) = db_bounty
+            let (main_cents, reserve_cents) = db
                 .try_with_mut_snapshot(|snap| -> Result<(IskCents, IskCents), (u32, String)> {
                     let st = snap
                         .system_states

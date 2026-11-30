@@ -576,12 +576,12 @@ pub struct CharacterCareerGoal {
 
 #[derive(Default)]
 pub struct CareerGoalManager {
-    pub definitions: RwLock<Vec<CareerGoalDef>>,
-    pub character_career_goals: RwLock<HashMap<u32, Vec<CharacterCareerGoal>>>,
-    pub claimed_milestones: RwLock<HashMap<u32, HashSet<u32>>>,
-    pub seen_regions: RwLock<HashMap<u32, HashMap<String, HashSet<u32>>>>,
-    pub seen_sites: RwLock<HashMap<u32, HashSet<(u32, String)>>>,
-    pub milestones: Vec<CareerMilestoneDef>,
+    pub definitions: Arc<RwLock<Vec<CareerGoalDef>>>,
+    pub character_career_goals: Arc<RwLock<HashMap<u32, Vec<CharacterCareerGoal>>>>,
+    pub claimed_milestones: Arc<RwLock<HashMap<u32, HashSet<u32>>>>,
+    pub seen_regions: Arc<RwLock<HashMap<u32, HashMap<String, HashSet<u32>>>>>,
+    pub seen_sites: Arc<RwLock<HashMap<u32, HashSet<(u32, String)>>>>,
+    pub milestones: Arc<Vec<CareerMilestoneDef>>,
     db: Option<Arc<WorldRepository>>,
     sde: Option<Arc<eve_sde::SdeRegistry>>,
 }
@@ -742,14 +742,27 @@ impl CareerGoalManager {
             });
 
         Self {
-            definitions: RwLock::new(defs),
-            character_career_goals: RwLock::new(loaded),
-            claimed_milestones: RwLock::new(loaded_milestones),
-            seen_regions: RwLock::new(loaded_regions),
-            seen_sites: RwLock::new(loaded_sites),
-            milestones: default_career_milestones(),
+            definitions: Arc::new(RwLock::new(defs)),
+            character_career_goals: Arc::new(RwLock::new(loaded)),
+            claimed_milestones: Arc::new(RwLock::new(loaded_milestones)),
+            seen_regions: Arc::new(RwLock::new(loaded_regions)),
+            seen_sites: Arc::new(RwLock::new(loaded_sites)),
+            milestones: Arc::new(default_career_milestones()),
             db,
             sde,
+        }
+    }
+
+    pub fn with_db(&self, db: Arc<WorldRepository>) -> Self {
+        Self {
+            definitions: Arc::clone(&self.definitions),
+            character_career_goals: Arc::clone(&self.character_career_goals),
+            claimed_milestones: Arc::clone(&self.claimed_milestones),
+            seen_regions: Arc::clone(&self.seen_regions),
+            seen_sites: Arc::clone(&self.seen_sites),
+            milestones: Arc::clone(&self.milestones),
+            db: self.db.as_ref().map(|_| db),
+            sde: self.sde.clone(),
         }
     }
 
@@ -1622,17 +1635,18 @@ pub use super::quasar_career_goals_wire::{
 
 pub fn register_career_goal_handlers(
     router: &PublicGatewayRouter,
-    db: Arc<WorldRepository>,
+    _db: Arc<WorldRepository>,
     manager: Arc<CareerGoalManager>,
 ) {
     // 1. eve_public.career.goal.api.GetAllRequest -> GetAllResponse
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.career.goal.api.GetAllRequest",
-        Arc::new(move |ctx, _any, _dyn| {
+        Arc::new(move |ctx, db, _any, _dyn| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let goals = mgr.get_or_init_goals(cid);
             let mut resp = pb::message("eve_public.career.goal.api.GetAllResponse");
             for g in &goals {
@@ -1666,7 +1680,7 @@ pub fn register_career_goal_handlers(
                     encode_career_goal_definition_wire(def, &mut gw);
                     resp = resp.add("goals", pb::raw_message(&gw));
                 }
-                for ms in &mgr_defs.milestones {
+                for ms in mgr_defs.milestones.iter() {
                     let mut mw = Vec::new();
                     encode_career_milestone_definition_wire(ms, &mut mw);
                     resp = resp.add("goals", pb::raw_message(&mw));
@@ -1677,24 +1691,24 @@ pub fn register_career_goal_handlers(
     }
 
     // 3. eve_public.career.goal.api.ClaimRewardRequest -> ClaimRewardResponse
-    let mgr = Arc::clone(&manager);
-    let db_claim = Arc::clone(&db);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.career.goal.api.ClaimRewardRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
             let Some(target_uuid) = extract_uuid(dyn_msg, 1) else {
                 return Err((STATUS_BAD_REQUEST, "Missing goal Identifier.uuid".into()));
             };
+            let mgr = mgr_base.with_db(Arc::clone(db));
             if target_uuid[0] == 0x43 && target_uuid[1] == 0x4D {
                 let mut mid_bytes = [0u8; 4];
                 mid_bytes.copy_from_slice(&target_uuid[12..16]);
                 let mid = u32::from_be_bytes(mid_bytes);
-                let _ = mgr.claim_milestone_reward(cid, mid, &db_claim)?;
+                let _ = mgr.claim_milestone_reward(cid, mid, db)?;
             } else {
-                let _ = mgr.claim_reward(cid, &target_uuid, &db_claim)?;
+                let _ = mgr.claim_reward(cid, &target_uuid, db)?;
                 mgr.save_to_db();
             }
             pb::message("eve_public.career.goal.api.ClaimRewardResponse").to_any_or_internal_err()
@@ -1702,11 +1716,11 @@ pub fn register_career_goal_handlers(
     );
 
     // 4. eve_public.career.goal.api.admin.ProgressRequest -> ProgressResponse
-    let mgr = Arc::clone(&manager);
+    let mgr_base = Arc::clone(&manager);
     let q_prog = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.career.goal.api.admin.ProgressRequest",
-        Arc::new(move |ctx, any, dyn_msg| {
+        Arc::new(move |ctx, db, any, dyn_msg| {
             crate::quasar_gateway::require_admin_role(ctx)?;
             let Some(target_char) = extract_target_character(dyn_msg, any, 3, true)
                 .or_else(|| extract_target_character(dyn_msg, any, 2, false))
@@ -1739,6 +1753,7 @@ pub fn register_career_goal_handlers(
             if delta == 0 {
                 return Err((STATUS_BAD_REQUEST, "Progress must be positive".into()));
             }
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let Some((goal, just_completed)) =
                 mgr.add_progress(target_char, &target_uuid, delta, ctx.now_unix())
             else {
@@ -1772,11 +1787,11 @@ pub fn register_career_goal_handlers(
     );
 
     // 5. eve_public.career.goal.api.admin.CompleteRequest -> CompleteResponse
-    let mgr = Arc::clone(&manager);
+    let mgr_base = Arc::clone(&manager);
     let q_comp = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.career.goal.api.admin.CompleteRequest",
-        Arc::new(move |ctx, any, dyn_msg| {
+        Arc::new(move |ctx, db, any, dyn_msg| {
             crate::quasar_gateway::require_admin_role(ctx)?;
             let Some(target_char) = extract_target_character(dyn_msg, any, 2, true)
                 .or_else(|| ctx.effective_character_id())
@@ -1786,6 +1801,7 @@ pub fn register_career_goal_handlers(
             let Some(target_uuid) = extract_uuid(dyn_msg, 1) else {
                 return Err((STATUS_BAD_REQUEST, "Missing goal Identifier.uuid".into()));
             };
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let _ = mgr.mark_completed(target_char, &target_uuid, ctx.now_unix())?;
             mgr.save_to_db();
 
@@ -1803,13 +1819,14 @@ pub fn register_career_goal_handlers(
     );
 
     // 6. eve_public.app.eveonline.career.goal.GetAllRequest -> GetAllResponse
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.app.eveonline.career.goal.GetAllRequest",
-        Arc::new(move |ctx, _any, _dyn| {
+        Arc::new(move |ctx, db, _any, _dyn| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let goals = mgr.get_or_init_goals(cid);
             let mut resp = pb::message("eve_public.app.eveonline.career.goal.GetAllResponse");
             for g in &goals {
@@ -1828,24 +1845,24 @@ pub fn register_career_goal_handlers(
     );
 
     // 7. eve_public.app.eveonline.career.goal.ClaimRewardRequest -> ClaimRewardResponse
-    let mgr = Arc::clone(&manager);
-    let db_app_claim = Arc::clone(&db);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.app.eveonline.career.goal.ClaimRewardRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
             let Some(target_uuid) = extract_uuid(dyn_msg, 1) else {
                 return Err((STATUS_BAD_REQUEST, "Missing goal Identifier.uuid".into()));
             };
+            let mgr = mgr_base.with_db(Arc::clone(db));
             if target_uuid[0] == 0x43 && target_uuid[1] == 0x4D {
                 let mut mid_bytes = [0u8; 4];
                 mid_bytes.copy_from_slice(&target_uuid[12..16]);
                 let mid = u32::from_be_bytes(mid_bytes);
-                let _ = mgr.claim_milestone_reward(cid, mid, &db_app_claim)?;
+                let _ = mgr.claim_milestone_reward(cid, mid, db)?;
             } else {
-                let _ = mgr.claim_reward(cid, &target_uuid, &db_app_claim)?;
+                let _ = mgr.claim_reward(cid, &target_uuid, db)?;
                 mgr.save_to_db();
             }
             pb::message("eve_public.app.eveonline.career.goal.ClaimRewardResponse")
@@ -1870,7 +1887,7 @@ pub fn register_career_goal_handlers(
                     encode_internal_career_goal_definition_wire(def, &mut gw);
                     resp = resp.add("goals", pb::raw_message(&gw));
                 }
-                for ms in &mgr_eve_defs.milestones {
+                for ms in mgr_eve_defs.milestones.iter() {
                     let mut mw = Vec::new();
                     encode_internal_career_milestone_definition_wire(ms, &mut mw);
                     resp = resp.add("goals", pb::raw_message(&mw));
@@ -1885,16 +1902,17 @@ pub fn register_career_goal_handlers(
         "eve.career.goal.api.admin.GetAllByCharacterRequest",
         "eve.career.goal.api.admin.requests.GetAllByCharacterRequest",
     ] {
-        let mgr = Arc::clone(&manager);
-        router.register_handler(
+        let mgr_base = Arc::clone(&manager);
+        router.register_db_handler(
             req_name,
-            Arc::new(move |ctx, any, dyn_msg| {
+            Arc::new(move |ctx, db, any, dyn_msg| {
                 crate::quasar_gateway::require_admin_role(ctx)?;
                 let Some(target_char) = extract_target_character(dyn_msg, any, 1, true)
                     .or_else(|| ctx.effective_character_id())
                 else {
                     return Err((STATUS_FORBIDDEN, "Active character required".into()));
                 };
+                let mgr = mgr_base.with_db(Arc::clone(db));
                 let goals = mgr.get_or_init_goals(target_char);
                 let mut resp = pb::message("eve.career.goal.api.admin.GetAllByCharacterResponse");
                 for g in &goals {
@@ -1918,10 +1936,10 @@ pub fn register_career_goal_handlers(
         "eve.career.goal.api.admin.CompleteRequest",
         "eve.career.goal.api.admin.requests.CompleteRequest",
     ] {
-        let mgr = Arc::clone(&manager);
-        router.register_handler(
+        let mgr_base = Arc::clone(&manager);
+        router.register_db_handler(
             req_name,
-            Arc::new(move |ctx, any, dyn_msg| {
+            Arc::new(move |ctx, db, any, dyn_msg| {
                 crate::quasar_gateway::require_admin_role(ctx)?;
                 let Some(target_char) = extract_target_character(dyn_msg, any, 2, true)
                     .or_else(|| ctx.effective_character_id())
@@ -1931,6 +1949,7 @@ pub fn register_career_goal_handlers(
                 let Some(target_uuid) = extract_uuid(dyn_msg, 1) else {
                     return Err((STATUS_BAD_REQUEST, "Missing goal Identifier.uuid".into()));
                 };
+                let mgr = mgr_base.with_db(Arc::clone(db));
                 let _ = mgr.mark_completed(target_char, &target_uuid, ctx.now_unix())?;
                 mgr.save_to_db();
                 pb::message("eve.career.goal.api.admin.CompleteResponse").to_any_or_internal_err()
@@ -1939,10 +1958,10 @@ pub fn register_career_goal_handlers(
     }
 
     // 11. eve.character.career.goal.GetProgressRequest -> GetProgressResponse
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve.character.career.goal.GetProgressRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
@@ -1950,6 +1969,7 @@ pub fn register_career_goal_handlers(
             else {
                 return Err((STATUS_BAD_REQUEST, "Missing goal Identifier.uuid".into()));
             };
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let goals = mgr.get_or_init_goals(cid);
             let g = goals
                 .iter()
@@ -1963,10 +1983,10 @@ pub fn register_career_goal_handlers(
     );
 
     // 12. eve.character.career.goal.HasClaimedRewardRequest -> HasClaimedRewardResponse
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve.character.career.goal.HasClaimedRewardRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
@@ -1974,6 +1994,7 @@ pub fn register_career_goal_handlers(
             else {
                 return Err((STATUS_BAD_REQUEST, "Missing goal Identifier.uuid".into()));
             };
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let goals = mgr.get_or_init_goals(cid);
             let g = goals
                 .iter()

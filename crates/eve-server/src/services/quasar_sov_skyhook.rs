@@ -350,13 +350,12 @@ fn sorted_skyhooks(snap: &WorldStateSnapshot, pred: impl Fn(&eve_db::UpwellStruc
 }
 
 /// Registers skyhook query handlers.
-pub fn register_query_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>, sde: Arc<SdeRegistry>) {
+pub fn register_query_handlers(router: &PublicGatewayRouter, _db: Arc<WorldRepository>, sde: Arc<SdeRegistry>) {
     {
-        let db = Arc::clone(&db);
         let sde = Arc::clone(&sde);
-        router.register_handler(
+        router.register_db_handler(
             "eve_public.sovereignty.skyhook.api.GetRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 let id = required_id(dyn_msg, 1, "Skyhook")?;
                 let now = ctx.now_unix();
                 let body = db.try_with_mut_snapshot(|snap| {
@@ -371,11 +370,10 @@ pub fn register_query_handlers(router: &PublicGatewayRouter, db: Arc<WorldReposi
         );
     }
     {
-        let db = Arc::clone(&db);
         let sde = Arc::clone(&sde);
-        router.register_handler(
+        router.register_db_handler(
             "eve_public.sovereignty.skyhook.api.GetAllLocalRequest",
-            Arc::new(move |ctx, _any, _dyn_msg| {
+            Arc::new(move |ctx, db, _any, _dyn_msg| {
                 let cid = ctx
                     .effective_character_id()
                     .ok_or((STATUS_UNAUTHORIZED, "Authenticated character required".to_string()))? as i64;
@@ -410,11 +408,10 @@ pub fn register_query_handlers(router: &PublicGatewayRouter, db: Arc<WorldReposi
         );
     }
     {
-        let db = Arc::clone(&db);
         let sde = Arc::clone(&sde);
-        router.register_handler(
+        router.register_db_handler(
             "eve_public.sovereignty.skyhook.api.GetAllByCorporationRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 let corp = required_id(dyn_msg, 1, "Corporation")?;
                 let now = ctx.now_unix();
                 let out = db.try_with_mut_snapshot(|snap| {
@@ -457,11 +454,10 @@ pub fn register_query_handlers(router: &PublicGatewayRouter, db: Arc<WorldReposi
         );
     }
     {
-        let db = Arc::clone(&db);
         let sde = Arc::clone(&sde);
-        router.register_handler(
+        router.register_db_handler(
             "eve_public.sovereignty.skyhook.api.GetSolarSystemsWithTheftVulnerableSkyhooksRequest",
-            Arc::new(move |ctx, _any, _dyn_msg| {
+            Arc::new(move |ctx, db, _any, _dyn_msg| {
                 let now = ctx.now_unix();
                 let systems: BTreeSet<u32> = db.with_mut_snapshot(|snap| {
                     let ids = sorted_skyhooks(snap, |_| true);
@@ -482,11 +478,10 @@ pub fn register_query_handlers(router: &PublicGatewayRouter, db: Arc<WorldReposi
         );
     }
     {
-        let db = Arc::clone(&db);
         let sde = Arc::clone(&sde);
-        router.register_handler(
+        router.register_db_handler(
             "eve_public.sovereignty.skyhook.api.GetTheftVulnerableSkyhooksInSolarSystemRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 let sys = required_id(dyn_msg, 1, "Solar system")? as u32;
                 let now = ctx.now_unix();
                 db.with_mut_snapshot(|snap| {

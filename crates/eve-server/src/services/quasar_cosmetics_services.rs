@@ -55,10 +55,17 @@ pub struct QuasarCosmeticsStateData {
 
 pub struct QuasarCosmeticsState {
     pub db: Arc<WorldRepository>,
-    pub data: RwLock<QuasarCosmeticsStateData>,
+    pub data: Arc<RwLock<QuasarCosmeticsStateData>>,
 }
 
 impl QuasarCosmeticsState {
+    pub fn with_db(&self, db: Arc<WorldRepository>) -> Self {
+        Self {
+            db,
+            data: Arc::clone(&self.data),
+        }
+    }
+
     pub fn from_db(db: Arc<WorldRepository>) -> Arc<Self> {
         let loaded = db.with_snapshot(|snap| {
             snap.quasar_state_blobs
@@ -68,7 +75,7 @@ impl QuasarCosmeticsState {
         });
         Arc::new(Self {
             db,
-            data: RwLock::new(loaded),
+            data: Arc::new(RwLock::new(loaded)),
         })
     }
 
@@ -105,9 +112,9 @@ pub fn register_handlers(
     let state = QuasarCosmeticsState::from_db(Arc::clone(&db));
     let st_rehydrate = Arc::clone(&state);
     let st_sync = Arc::clone(&state);
-    router.register_persistence_hooks(
-        Arc::new(move || st_rehydrate.rehydrate_from_db()),
-        Arc::new(move || st_sync.sync_to_db()),
+    router.register_db_persistence_hooks(
+        Arc::new(move |db| st_rehydrate.with_db(Arc::clone(db)).rehydrate_from_db()),
+        Arc::new(move |db| st_sync.with_db(Arc::clone(db)).sync_to_db()),
     );
     let desc = Arc::clone(&router.descriptors);
 
@@ -116,14 +123,14 @@ pub fn register_handlers(
     // 2. eve.cosmetic.ship.api.request.GetRequest & GetAllInBubbleRequest
     {
         let d = Arc::clone(&desc);
-        let st = Arc::clone(&state);
-        let db_ship = Arc::clone(&db);
-        router.register_handler(
+        let st_base = Arc::clone(&state);
+        router.register_db_handler(
             "eve.cosmetic.ship.api.request.GetRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db_ship, _any, dyn_msg| {
                 let Some(ship_id) = get_int_field(dyn_msg, 1).filter(|&v| v > 0).map(|v| v as u64) else {
                     return Err((STATUS_BAD_REQUEST, "Ship ID is required".into()));
                 };
+                let st = st_base.with_db(Arc::clone(db_ship));
                 let stored = {
                     let data = st.data.read().unwrap_or_else(|e| e.into_inner());
                     data.ship_logos.get(&ship_id).copied()
@@ -183,10 +190,10 @@ pub fn register_handlers(
     // 7. eve.cosmetic.corporation.palette.api.requests handlers
     {
         let d = Arc::clone(&desc);
-        let st = Arc::clone(&state);
-        router.register_handler(
+        let st_base = Arc::clone(&state);
+        router.register_db_handler(
             "eve.cosmetic.corporation.palette.api.GetRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 let Some(corp_id) = get_int_field(dyn_msg, 1)
                     .filter(|&v| v > 0)
                     .map(|v| v as u64)
@@ -194,6 +201,7 @@ pub fn register_handlers(
                 else {
                     return Err((STATUS_BAD_REQUEST, "Corporation ID is required".into()));
                 };
+                let st = st_base.with_db(Arc::clone(db));
                 let palette = st
                     .data
                     .read()
@@ -214,13 +222,14 @@ pub fn register_handlers(
     }
     {
         let d = Arc::clone(&desc);
-        let st = Arc::clone(&state);
-        router.register_handler(
+        let st_base = Arc::clone(&state);
+        router.register_db_handler(
             "eve.cosmetic.corporation.palette.api.GetOwnRequest",
-            Arc::new(move |ctx, _any, _dyn_msg| {
+            Arc::new(move |ctx, db, _any, _dyn_msg| {
                 let Some(corp_id) = ctx.effective_corporation_id().filter(|&v| v > 0).map(u64::from) else {
                     return Err((STATUS_UNAUTHORIZED, "Corporation membership required".into()));
                 };
+                let st = st_base.with_db(Arc::clone(db));
                 let palette = st
                     .data
                     .read()
@@ -241,10 +250,10 @@ pub fn register_handlers(
     }
     {
         let d = Arc::clone(&desc);
-        let st = Arc::clone(&state);
-        router.register_handler(
+        let st_base = Arc::clone(&state);
+        router.register_db_handler(
             "eve.cosmetic.corporation.palette.api.SetRequest",
-            Arc::new(move |ctx, _any, _dyn_msg| {
+            Arc::new(move |ctx, db, _any, _dyn_msg| {
                 let role = effective_roles(ctx);
                 if role & 0x01 == 0 && role & 0x02 == 0 {
                     return Err((
@@ -255,6 +264,7 @@ pub fn register_handlers(
                 let Some(corp_id) = ctx.effective_corporation_id().filter(|&v| v > 0).map(u64::from) else {
                     return Err((STATUS_UNAUTHORIZED, "Corporation membership required".into()));
                 };
+                let st = st_base.with_db(Arc::clone(db));
                 st.data
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
@@ -346,18 +356,18 @@ pub fn register_handlers(
         ),
     ] {
         let d = Arc::clone(&desc);
-        let db_cosm = Arc::clone(&db);
         let sde_cosm = Arc::clone(&sde);
-        let st = Arc::clone(&state);
-        router.register_handler(
+        let st_base = Arc::clone(&state);
+        router.register_db_handler(
             req_name,
-            Arc::new(move |ctx, any, _dyn_msg| {
+            Arc::new(move |ctx, db_cosm, any, _dyn_msg| {
                 if req_name.contains(".admin.") {
                     require_admin_role(ctx)?;
                 }
                 let Some(cid_u32) = ctx.effective_character_id().filter(|&v| v > 0) else {
                     return Err((STATUS_UNAUTHORIZED, "Active character session required".into()));
                 };
+                let st = st_base.with_db(Arc::clone(db_cosm));
                 let cid = cid_u32 as i64;
                 let domain_key = req_name.rsplit_once(".api.").map(|(p, _)| p).unwrap_or(req_name);
                 if !req_name.contains(".Get") && !req_name.contains(".List") && !req_name.contains(".Search") {
@@ -408,10 +418,12 @@ pub fn register_handlers(
     // 13. State-backed ship logo / ship SKIN state / palette / structure paintwork handlers.
     super::quasar_cosmetics_live::register(
         router,
-        super::quasar_cosmetics_live::CosmeticsLiveState::load_with_sink(
+        super::quasar_cosmetics_live::CosmeticsLiveState::load_with_sinks(
             Arc::clone(&db),
             Arc::clone(&sde),
             Arc::clone(&router.macho_notify_sink),
+            Arc::clone(&router.macho_notify_db_sink),
+            Arc::clone(&router.paired_legacy_macho_notify_sink),
         ),
         Arc::clone(&skinr_state),
     );

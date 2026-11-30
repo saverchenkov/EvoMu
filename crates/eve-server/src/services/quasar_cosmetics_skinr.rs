@@ -424,28 +424,38 @@ impl Default for SkinrCosmeticsData {
     }
 }
 
+#[derive(Default)]
+pub struct SkinrRepoSyncState {
+    last_redeemed_gens: Vec<(std::sync::Weak<SkinrRepoRuntime>, u64)>,
+    last_strip_gens: Vec<(std::sync::Weak<SkinrRepoRuntime>, u64)>,
+}
+
 pub struct SkinrCosmeticsState {
     pub db: Arc<WorldRepository>,
     pub sde: Arc<SdeRegistry>,
-    pub catalog: SkinrStaticCatalog,
-    pub data: RwLock<SkinrCosmeticsData>,
-    pub last_redeemed_gen: std::sync::atomic::AtomicU64,
+    pub catalog: Arc<SkinrStaticCatalog>,
+    pub data: Arc<RwLock<SkinrCosmeticsData>>,
+    pub repo_sync: Arc<std::sync::Mutex<SkinrRepoSyncState>>,
 }
 
 const SKINR_RUNTIME_SLOT_KEY: &str = "quasar_cosmetics_skinr_runtime";
 
 #[derive(Default)]
-struct SkinrRepoRuntime {
+pub(crate) struct SkinrRepoRuntime {
     live_states: std::sync::Mutex<Vec<std::sync::Weak<SkinrCosmeticsState>>>,
+    strip_gen: std::sync::atomic::AtomicU64,
 }
 
 fn skinr_runtime(db: &WorldRepository) -> Arc<SkinrRepoRuntime> {
     db.get_or_init_transient_runtime_slot(SKINR_RUNTIME_SLOT_KEY, SkinrRepoRuntime::default)
 }
 
-pub(super) fn register_live_skinr_state(state: &Arc<SkinrCosmeticsState>) {
+pub(super) fn register_live_skinr_state_for_db(
+    db: &WorldRepository,
+    state: &Arc<SkinrCosmeticsState>,
+) {
     let weak = Arc::downgrade(state);
-    let runtime = skinr_runtime(&state.db);
+    let runtime = skinr_runtime(db);
     let mut entry = runtime
         .live_states
         .lock()
@@ -456,12 +466,19 @@ pub(super) fn register_live_skinr_state(state: &Arc<SkinrCosmeticsState>) {
     }
 }
 
+pub(super) fn register_live_skinr_state(state: &Arc<SkinrCosmeticsState>) {
+    register_live_skinr_state_for_db(&state.db, state);
+}
+
 pub(crate) fn strip_applied_thirdparty_skins_in_memory(db: &WorldRepository, ship_ids: &[u64]) {
     if ship_ids.is_empty() {
         return;
     }
+    let runtime = skinr_runtime(db);
+    runtime
+        .strip_gen
+        .fetch_add(1, std::sync::atomic::Ordering::Release);
     let live_states: Vec<Arc<SkinrCosmeticsState>> = {
-        let runtime = skinr_runtime(db);
         let mut list = runtime
             .live_states
             .lock()
@@ -492,7 +509,9 @@ fn settle_completed_skinr_jobs_inner(
         list.iter().find_map(|w| w.upgrade())
     };
     if let Some(state) = state_opt {
-        state.settle_completed_jobs(queued_notices, now);
+        state
+            .with_db(Arc::clone(db))
+            .settle_completed_jobs(queued_notices, now);
     }
 }
 
@@ -517,21 +536,81 @@ impl SkinrCosmeticsState {
         st
     }
 
+    pub fn with_db(&self, db: Arc<WorldRepository>) -> Self {
+        Self {
+            db,
+            sde: Arc::clone(&self.sde),
+            catalog: Arc::clone(&self.catalog),
+            data: Arc::clone(&self.data),
+            repo_sync: Arc::clone(&self.repo_sync),
+        }
+    }
+
+    fn record_sync_gens(&self, rt: &Arc<SkinrRepoRuntime>, redeemed: u64, strip: u64) {
+        let mut guard = self.repo_sync.lock().unwrap_or_else(|e| e.into_inner());
+        guard.last_redeemed_gens.retain(|(w, _)| w.strong_count() > 0);
+        if let Some((_, g)) = guard
+            .last_redeemed_gens
+            .iter_mut()
+            .find(|(w, _)| w.upgrade().is_some_and(|r| Arc::ptr_eq(&r, rt)))
+        {
+            *g = redeemed;
+        } else {
+            guard.last_redeemed_gens.push((Arc::downgrade(rt), redeemed));
+        }
+        guard.last_strip_gens.retain(|(w, _)| w.strong_count() > 0);
+        if let Some((_, g)) = guard
+            .last_strip_gens
+            .iter_mut()
+            .find(|(w, _)| w.upgrade().is_some_and(|r| Arc::ptr_eq(&r, rt)))
+        {
+            *g = strip;
+        } else {
+            guard.last_strip_gens.push((Arc::downgrade(rt), strip));
+        }
+    }
+
+    fn recorded_sync_gens(&self, rt: &Arc<SkinrRepoRuntime>) -> (u64, u64) {
+        let mut guard = self.repo_sync.lock().unwrap_or_else(|e| e.into_inner());
+        guard.last_redeemed_gens.retain(|(w, _)| w.strong_count() > 0);
+        guard.last_strip_gens.retain(|(w, _)| w.strong_count() > 0);
+        let redeemed = guard
+            .last_redeemed_gens
+            .iter()
+            .find_map(|(w, g)| w.upgrade().filter(|r| Arc::ptr_eq(r, rt)).map(|_| *g))
+            .unwrap_or(0);
+        let strip = guard
+            .last_strip_gens
+            .iter()
+            .find_map(|(w, g)| w.upgrade().filter(|r| Arc::ptr_eq(r, rt)).map(|_| *g))
+            .unwrap_or(0);
+        (redeemed, strip)
+    }
+
     pub(crate) fn load_unregistered(db: Arc<WorldRepository>, sde: Arc<SdeRegistry>) -> Arc<Self> {
+        let rt = skinr_runtime(&db);
+        let initial_redeemed_gen = super::quasar_entitlement_ledger::redeemed_skin_generation(&db);
+        let initial_strip_gen = rt.strip_gen.load(std::sync::atomic::Ordering::Acquire);
         let data = db.with_snapshot(|s| {
             s.quasar_state_blobs
                 .get(SKINR_BLOB_KEY)
                 .and_then(|j| serde_json::from_str::<SkinrCosmeticsData>(j).ok())
                 .unwrap_or_default()
         });
-        let catalog = SkinrStaticCatalog::load(&sde);
-        let initial_redeemed_gen = super::quasar_entitlement_ledger::redeemed_skin_generation(&db);
+        let catalog = Arc::new(SkinrStaticCatalog::load(&sde));
+        let mut sync_state = SkinrRepoSyncState::default();
+        sync_state
+            .last_redeemed_gens
+            .push((Arc::downgrade(&rt), initial_redeemed_gen));
+        sync_state
+            .last_strip_gens
+            .push((Arc::downgrade(&rt), initial_strip_gen));
         let st = Arc::new(Self {
             db,
             sde,
             catalog,
-            data: RwLock::new(data),
-            last_redeemed_gen: std::sync::atomic::AtomicU64::new(initial_redeemed_gen),
+            data: Arc::new(RwLock::new(data)),
+            repo_sync: Arc::new(std::sync::Mutex::new(sync_state)),
         });
         st
     }
@@ -545,32 +624,46 @@ impl SkinrCosmeticsState {
     }
 
     pub fn sync_redeemed_skins_if_needed(&self) {
-        let cur_gen = super::quasar_entitlement_ledger::redeemed_skin_generation(&self.db);
-        let prev = self
-            .last_redeemed_gen
-            .swap(cur_gen, std::sync::atomic::Ordering::AcqRel);
-        if prev != cur_gen {
-            if let Some((blob_skins, blob_lics)) = self.db.with_snapshot(|s| {
-                s.quasar_state_blobs
-                    .get(SKINR_BLOB_KEY)
-                    .and_then(|j| serde_json::from_str::<SkinrCosmeticsData>(j).ok())
-                    .map(|d| (d.skins, d.skin_licenses))
-            }) {
-                let mut data = self.data.write().unwrap_or_else(|e| e.into_inner());
-                for (k, v) in blob_skins {
-                    data.skins.entry(k).or_insert(v);
-                }
-                for (k, v) in blob_lics {
-                    data.skin_licenses.insert(k, v);
+        let rt = skinr_runtime(&self.db);
+        let cur_redeemed = super::quasar_entitlement_ledger::redeemed_skin_generation(&self.db);
+        let cur_strip = rt.strip_gen.load(std::sync::atomic::Ordering::Acquire);
+        let (prev_redeemed, prev_strip) = self.recorded_sync_gens(&rt);
+        let redeemed_changed = prev_redeemed != cur_redeemed;
+        let strip_changed = prev_strip != cur_strip;
+        if !redeemed_changed && !strip_changed {
+            return;
+        }
+        let blob_opt = self.db.with_snapshot(|s| {
+            s.quasar_state_blobs
+                .get(SKINR_BLOB_KEY)
+                .and_then(|j| serde_json::from_str::<SkinrCosmeticsData>(j).ok())
+        });
+        {
+            let mut data = self.data.write().unwrap_or_else(|e| e.into_inner());
+            if redeemed_changed {
+                if let Some(ref b) = blob_opt {
+                    for (k, v) in &b.skins {
+                        data.skins.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                    for (k, v) in &b.skin_licenses {
+                        data.skin_licenses.insert(k.clone(), v.clone());
+                    }
                 }
             }
+            if strip_changed {
+                data.applied_thirdparty_skins = blob_opt
+                    .map(|b| b.applied_thirdparty_skins)
+                    .unwrap_or_default();
+            }
         }
+        self.record_sync_gens(&rt, cur_redeemed, cur_strip);
     }
 
     pub fn save(&self) {
         if self.db.is_write_locked_by_current_thread() {
             return;
         }
+        self.sync_redeemed_skins_if_needed();
         let mut snapshot_copy = self.data.read().unwrap_or_else(|e| e.into_inner()).clone();
         let mut recovered_skins = Vec::new();
         let _ = self.db.try_with_mut_snapshot(|s| {
@@ -600,6 +693,9 @@ impl SkinrCosmeticsState {
     }
 
     pub fn rehydrate_from_db(&self) {
+        let rt = skinr_runtime(&self.db);
+        let cur_redeemed = super::quasar_entitlement_ledger::redeemed_skin_generation(&self.db);
+        let cur_strip = rt.strip_gen.load(std::sync::atomic::Ordering::Acquire);
         let data = self.db.with_snapshot(|s| {
             s.quasar_state_blobs
                 .get(SKINR_BLOB_KEY)
@@ -607,10 +703,7 @@ impl SkinrCosmeticsState {
                 .unwrap_or_default()
         });
         *self.data.write().unwrap_or_else(|e| e.into_inner()) = data;
-        self.last_redeemed_gen.store(
-            super::quasar_entitlement_ledger::redeemed_skin_generation(&self.db),
-            std::sync::atomic::Ordering::Release,
-        );
+        self.record_sync_gens(&rt, cur_redeemed, cur_strip);
     }
 
     pub fn comp_key(character_id: u32, is_pattern: bool, component_id: u32) -> String {
@@ -1369,23 +1462,33 @@ fn handle_title_version_get_default(state: &SkinrCosmeticsState) -> HandlerResul
 
 pub fn register(router: &PublicGatewayRouter, state: Arc<SkinrCosmeticsState>) {
     register_live_skinr_state(&state);
+    let st_attach = Arc::clone(&state);
+    router.register_db_attach_hook(Arc::new(move |db| {
+        register_live_skinr_state_for_db(db, &st_attach);
+    }));
     let st_rehydrate = Arc::clone(&state);
     let st_sync = Arc::clone(&state);
-    router.register_persistence_hooks(
-        Arc::new(move || st_rehydrate.rehydrate_from_db()),
-        Arc::new(move || st_sync.save()),
+    router.register_db_persistence_hooks(
+        Arc::new(move |db| st_rehydrate.with_db(Arc::clone(db)).rehydrate_from_db()),
+        Arc::new(move |db| st_sync.with_db(Arc::clone(db)).save()),
     );
     macro_rules! reg {
         ($name:expr, $closure:expr) => {{
-            let s = Arc::clone(&state);
-            router.register_handler($name, Arc::new(move |ctx, any, dyn_msg| ($closure)(&s, ctx, any, dyn_msg)));
+            let s_base = Arc::clone(&state);
+            router.register_db_handler($name, Arc::new(move |ctx, db, any, dyn_msg| {
+                let s = Arc::new(s_base.with_db(Arc::clone(db)));
+                ($closure)(&s, ctx, any, dyn_msg)
+            }));
         }};
     }
     macro_rules! reg_q {
         ($name:expr, $closure:expr) => {{
-            let s = Arc::clone(&state);
+            let s_base = Arc::clone(&state);
             let q = Arc::clone(&router.queued_notices);
-            router.register_handler($name, Arc::new(move |ctx, any, dyn_msg| ($closure)(&s, &q, ctx, any, dyn_msg)));
+            router.register_db_handler($name, Arc::new(move |ctx, db, any, dyn_msg| {
+                let s = Arc::new(s_base.with_db(Arc::clone(db)));
+                ($closure)(&s, &q, ctx, any, dyn_msg)
+            }));
         }};
     }
 
@@ -1428,11 +1531,14 @@ pub fn register(router: &PublicGatewayRouter, state: Arc<SkinrCosmeticsState>) {
         "eve_public.cosmetic.character.title.definition.api.GetLatestRequest",
         "eve.cosmetic.character.title.definition.api.GetLatestRequest",
     ] {
-        let s = Arc::clone(&state);
+        let s_base = Arc::clone(&state);
         let esi_port = Arc::clone(&router.esi_port);
-        router.register_handler(
+        router.register_db_handler(
             req_name,
-            Arc::new(move |_ctx, _any, d| handle_title_def_get_latest(&s, req_name, d, &esi_port)),
+            Arc::new(move |_ctx, db, _any, d| {
+                let s = s_base.with_db(Arc::clone(db));
+                handle_title_def_get_latest(&s, req_name, d, &esi_port)
+            }),
         );
     }
     for req_name in [

@@ -251,22 +251,12 @@ pub struct DailyGoalStore {
     pub monthly_progress: HashMap<u32, MonthlyGoalProgress>,
 }
 
+#[derive(Default)]
 pub struct DailyGoalManager {
-    pub templates: RwLock<Vec<DailyGoalTemplate>>,
-    pub character_goals: RwLock<HashMap<u32, Vec<CharacterDailyGoal>>>,
-    pub monthly_progress: RwLock<HashMap<u32, MonthlyGoalProgress>>,
+    pub templates: Arc<RwLock<Vec<DailyGoalTemplate>>>,
+    pub character_goals: Arc<RwLock<HashMap<u32, Vec<CharacterDailyGoal>>>>,
+    pub monthly_progress: Arc<RwLock<HashMap<u32, MonthlyGoalProgress>>>,
     db: Option<Arc<WorldRepository>>,
-}
-
-impl Default for DailyGoalManager {
-    fn default() -> Self {
-        Self {
-            templates: RwLock::new(Vec::new()),
-            character_goals: RwLock::new(HashMap::new()),
-            monthly_progress: RwLock::new(HashMap::new()),
-            db: None,
-        }
-    }
 }
 
 /// Daily goals reset at 11:00 UTC downtime (39_600s offset from 00:00 UTC).
@@ -671,10 +661,19 @@ impl DailyGoalManager {
         }
 
         Self {
-            templates: RwLock::new(store.templates),
-            character_goals: RwLock::new(character_goals),
-            monthly_progress: RwLock::new(store.monthly_progress),
+            templates: Arc::new(RwLock::new(store.templates)),
+            character_goals: Arc::new(RwLock::new(character_goals)),
+            monthly_progress: Arc::new(RwLock::new(store.monthly_progress)),
             db,
+        }
+    }
+
+    pub fn with_db(&self, db: Arc<WorldRepository>) -> Self {
+        Self {
+            templates: Arc::clone(&self.templates),
+            character_goals: Arc::clone(&self.character_goals),
+            monthly_progress: Arc::clone(&self.monthly_progress),
+            db: self.db.as_ref().map(|_| db),
         }
     }
 
@@ -1736,13 +1735,14 @@ pub fn register_daily_goal_handlers(
     manager: Arc<DailyGoalManager>,
 ) {
     // 1. eve_public.dailygoal.api.GetAllCurrentRequest -> GetAllCurrentResponse
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.dailygoal.api.GetAllCurrentRequest",
-        Arc::new(move |ctx, _any, _dyn| {
+        Arc::new(move |ctx, db, _any, _dyn| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let goals = mgr.get_or_init_goals_at(cid, ctx.now_unix());
             let mut out = pb::message("eve_public.dailygoal.api.GetAllCurrentResponse");
             for g in &goals {
@@ -1768,10 +1768,11 @@ pub fn register_daily_goal_handlers(
     );
 
     // 2. eve_public.dailygoal.api.GetRequest -> GetResponse
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.dailygoal.api.GetRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let (resolved, effective_now) = resolve_daily_goal_for_rpc(
                 &mgr,
                 ctx.effective_character_id(),
@@ -1799,13 +1800,14 @@ pub fn register_daily_goal_handlers(
     );
 
     // 3. eve_public.dailygoal.api.GetAllCompletedWithEntitlementsRequest -> GetAllCompletedWithEntitlementsResponse
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.dailygoal.api.GetAllCompletedWithEntitlementsRequest",
-        Arc::new(move |ctx, _any, _dyn| {
+        Arc::new(move |ctx, db, _any, _dyn| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let goals = mgr.get_or_init_goals_at(cid, ctx.now_unix());
             let mut out =
                 pb::message("eve_public.dailygoal.api.GetAllCompletedWithEntitlementsResponse");
@@ -1817,13 +1819,14 @@ pub fn register_daily_goal_handlers(
     );
 
     // 4. eve_public.dailygoal.api.GetAllWithRewardsRequest -> GetAllWithRewardsResponse
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve_public.dailygoal.api.GetAllWithRewardsRequest",
-        Arc::new(move |ctx, _any, _dyn| {
+        Arc::new(move |ctx, db, _any, _dyn| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let goals = mgr.get_or_init_goals_at(cid, ctx.now_unix());
             let mut out = pb::message("eve_public.dailygoal.api.GetAllWithRewardsResponse");
             for g in goals.iter().filter(|g| g.completed && !g.claimed) {
@@ -1834,19 +1837,19 @@ pub fn register_daily_goal_handlers(
     );
 
     // 5. eve_public.dailygoal.api.RedeemRequest -> RedeemResponse
-    let mgr = Arc::clone(&manager);
-    let db_redeem = Arc::clone(&db);
+    let mgr_base = Arc::clone(&manager);
     let q_redeem = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.dailygoal.api.RedeemRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
             let Some(target_uuid) = extract_uuid(dyn_msg, 1) else {
                 return Err((STATUS_BAD_REQUEST, "Missing goal Identifier.uuid".into()));
             };
-            let redeemed = mgr.redeem_goal(cid, &target_uuid, ctx.now_unix(), &db_redeem)?;
+            let mgr = mgr_base.with_db(Arc::clone(db));
+            let redeemed = mgr.redeem_goal(cid, &target_uuid, ctx.now_unix(), db)?;
             mgr.save_to_db();
 
             // Publish RedeemedNotice
@@ -1867,18 +1870,18 @@ pub fn register_daily_goal_handlers(
     );
 
     // 6. eve_public.dailygoal.api.RedeemAllRequest -> RedeemAllResponse
-    let mgr = Arc::clone(&manager);
-    let db_redeem_all = Arc::clone(&db);
+    let mgr_base = Arc::clone(&manager);
     let q_redeem_all = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.dailygoal.api.RedeemAllRequest",
-        Arc::new(move |ctx, _any, _dyn| {
+        Arc::new(move |ctx, db, _any, _dyn| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let goals = mgr.get_or_init_goals_at(cid, ctx.now_unix());
             for g in goals.iter().filter(|g| g.completed && !g.claimed) {
-                if let Ok(redeemed) = mgr.redeem_goal(cid, &g.uuid, ctx.now_unix(), &db_redeem_all) {
+                if let Ok(redeemed) = mgr.redeem_goal(cid, &g.uuid, ctx.now_unix(), db) {
                     crate::quasar_gateway::queue_pb_notice(
                         &q_redeem_all,
                         NoticeScope::Character(cid),
@@ -1898,19 +1901,19 @@ pub fn register_daily_goal_handlers(
     );
 
     // 7. eve_public.dailygoal.api.PayForCompletionRequest -> PayForCompletionResponse
-    let mgr = Arc::clone(&manager);
-    let db_pay = Arc::clone(&db);
+    let mgr_base = Arc::clone(&manager);
     let q_pay = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.dailygoal.api.PayForCompletionRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
             let Some(target_uuid) = extract_uuid(dyn_msg, 1) else {
                 return Err((STATUS_BAD_REQUEST, "Missing goal Identifier.uuid".into()));
             };
-            let goal = mgr.pay_for_completion(cid, &target_uuid, ctx.now_unix(), &db_pay)?;
+            let mgr = mgr_base.with_db(Arc::clone(db));
+            let goal = mgr.pay_for_completion(cid, &target_uuid, ctx.now_unix(), db)?;
             mgr.save_to_db();
 
             // 1. ProgressedNotice
@@ -1942,11 +1945,11 @@ pub fn register_daily_goal_handlers(
     );
 
     // 8. eve_public.dailygoal.api.admin.ProgressRequest -> ProgressResponse
-    let mgr = Arc::clone(&manager);
+    let mgr_base = Arc::clone(&manager);
     let q_prog = Arc::clone(&router.queued_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve_public.dailygoal.api.admin.ProgressRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             crate::quasar_gateway::require_admin_role(ctx)?;
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
@@ -1979,6 +1982,7 @@ pub fn register_daily_goal_handlers(
                     _ => None,
                 })
                 .unwrap_or(1);
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let updated = mgr.add_progress(target_char, &target_uuid, delta, ctx.now_unix());
             mgr.save_to_db();
 
@@ -2013,10 +2017,11 @@ pub fn register_daily_goal_handlers(
     );
 
     // 9. eve.dailygoal.api.GetRequest -> GetResponse
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve.dailygoal.api.GetRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let (resolved, effective_now) = resolve_daily_goal_for_rpc(
                 &mgr,
                 ctx.effective_character_id(),
@@ -2037,13 +2042,14 @@ pub fn register_daily_goal_handlers(
     );
 
     // 10. eve.dailygoal.api.GetAllRequest -> GetAllResponse (repeated eve.dailygoal.Identifier goals = 1)
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve.dailygoal.api.GetAllRequest",
-        Arc::new(move |ctx, _any, _dyn| {
+        Arc::new(move |ctx, db, _any, _dyn| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let goals = mgr.get_or_init_goals_at(cid, ctx.now_unix());
             let mut out = pb::message("eve.dailygoal.api.GetAllResponse");
             for g in &goals {
@@ -2054,16 +2060,17 @@ pub fn register_daily_goal_handlers(
     );
 
     // 11. eve.dailygoal.api.GetProgressRequest -> GetProgressResponse
-    let mgr = Arc::clone(&manager);
-    router.register_handler(
+    let mgr_base = Arc::clone(&manager);
+    router.register_db_handler(
         "eve.dailygoal.api.GetProgressRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let Some(cid) = ctx.effective_character_id() else {
                 return Err((STATUS_FORBIDDEN, "Active character required".into()));
             };
             let Some(target_uuid) = extract_uuid(dyn_msg, 1) else {
                 return Err((STATUS_BAD_REQUEST, "Missing goal Identifier.uuid".into()));
             };
+            let mgr = mgr_base.with_db(Arc::clone(db));
             let goals = mgr.get_or_init_goals_at(cid, ctx.now_unix());
             let g = goals
                 .iter()

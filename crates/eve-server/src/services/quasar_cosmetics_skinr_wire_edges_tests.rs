@@ -162,9 +162,9 @@ fn component_id_license_id_and_sde_validation_cover_all_paths() {
     let state = SkinrCosmeticsState {
         db,
         sde: Arc::clone(&sde),
-        catalog: cat,
-        data: std::sync::RwLock::new(Default::default()),
-        last_redeemed_gen: std::sync::atomic::AtomicU64::new(0),
+        catalog: std::sync::Arc::new(cat),
+        data: std::sync::Arc::new(std::sync::RwLock::new(Default::default())),
+        repo_sync: Default::default(),
     };
     assert_eq!(validate_component_in_sde(&state, 9999, false).unwrap_err().0, STATUS_BAD_REQUEST);
     assert_eq!(validate_component_in_sde(&state, 55, true).unwrap_err().0, STATUS_BAD_REQUEST);

@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 fn make_multi_condition_manager(db: Arc<WorldRepository>) -> AchievementManager {
     let mut mgr = AchievementManager::new_with_sde(Some(db), None);
-    mgr.definitions = vec![
+    mgr.definitions = Arc::new(vec![
         AchievementDef {
             id: 101,
             is_client_achievement: false,
@@ -86,10 +86,10 @@ fn make_multi_condition_manager(db: Arc<WorldRepository>) -> AchievementManager 
             reward_isk: 5_000,
             reward_sp: 250,
         },
-    ];
-    mgr.allowed_client_counter_keys
-        .insert("client_zoom_in".into());
-    mgr.allowed_client_counter_keys.insert("802".into());
+    ]);
+    let allowed = Arc::make_mut(&mut mgr.allowed_client_counter_keys);
+    allowed.insert("client_zoom_in".into());
+    allowed.insert("802".into());
     mgr
 }
 

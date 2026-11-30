@@ -1123,12 +1123,12 @@ impl SovHubSnapshotExt for WorldStateSnapshot {
 pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>, sde: Arc<SdeRegistry>) {
     // eve_public.sovereignty.hub.api.GetResourcesRequest
     {
-        let (db, sde, pending) = (Arc::clone(&db), Arc::clone(&sde), Arc::clone(&router.pending_notices));
-        router.register_handler(
+        let (sde, pending) = (Arc::clone(&sde), Arc::clone(&router.pending_notices));
+        router.register_db_handler(
             "eve_public.sovereignty.hub.api.GetResourcesRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 let hub_id = required_id(dyn_msg, 1, "Hub")?;
-                let r = transact(&db, |snap| {
+                let r = transact(db, |snap| {
                     let c = caller(ctx, snap)?;
                     owned_structure(snap, &c, hub_id, &[TYPE_SOVEREIGNTY_HUB], "Sovereignty hub")?;
                     run_simulation(snap, &sde, &pending, hub_id, ctx.now_unix());
@@ -1153,12 +1153,12 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>,
 
     // eve_public.sovereignty.hub.fuel.api.GetRequest
     {
-        let (db, sde, pending) = (Arc::clone(&db), Arc::clone(&sde), Arc::clone(&router.pending_notices));
-        router.register_handler(
+        let (sde, pending) = (Arc::clone(&sde), Arc::clone(&router.pending_notices));
+        router.register_db_handler(
             "eve_public.sovereignty.hub.fuel.api.GetRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 let hub_id = required_id(dyn_msg, 1, "Hub")?;
-                let hub = transact(&db, |snap| {
+                let hub = transact(db, |snap| {
                     let c = caller(ctx, snap)?;
                     owned_structure(snap, &c, hub_id, &[TYPE_SOVEREIGNTY_HUB], "Sovereignty hub")?;
                     run_simulation(snap, &sde, &pending, hub_id, ctx.now_unix());
@@ -1187,10 +1187,10 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>,
 
     // eve_public.sovereignty.hub.fuel.api.AddRequest
     {
-        let (db, sde, pending) = (Arc::clone(&db), Arc::clone(&sde), Arc::clone(&router.pending_notices));
-        router.register_handler(
+        let (sde, pending) = (Arc::clone(&sde), Arc::clone(&router.pending_notices));
+        router.register_db_handler(
             "eve_public.sovereignty.hub.fuel.api.AddRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 let item_id = required_id(dyn_msg, 1, "Fuel item")?;
                 let amount_raw = get_int_field(dyn_msg, 2).unwrap_or(0);
                 let hub_id = required_id(dyn_msg, 3, "Hub")?;
@@ -1203,7 +1203,7 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>,
                     .try_into_u32()
                     .map_err(|_| (STATUS_BAD_REQUEST, "Fuel amount must be positive".to_string()))?;
                 let amount = fuel_qty.as_i64();
-                transact(&db, |snap| {
+                transact(db, |snap| {
                     let c = caller(ctx, snap)?;
                     let hub_st = snap
                         .structures
@@ -1337,12 +1337,12 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>,
 
     // eve_public.sovereignty.hub.upgrade.api.GetHubUpgradesRequest
     {
-        let (db, sde, pending) = (Arc::clone(&db), Arc::clone(&sde), Arc::clone(&router.pending_notices));
-        router.register_handler(
+        let (sde, pending) = (Arc::clone(&sde), Arc::clone(&router.pending_notices));
+        router.register_db_handler(
             "eve_public.sovereignty.hub.upgrade.api.GetHubUpgradesRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 let hub_id = required_id(dyn_msg, 1, "Hub")?;
-                let hub = transact(&db, |snap| {
+                let hub = transact(db, |snap| {
                     let c = caller(ctx, snap)?;
                     owned_structure(snap, &c, hub_id, &[TYPE_SOVEREIGNTY_HUB], "Sovereignty hub")?;
                     run_simulation(snap, &sde, &pending, hub_id, ctx.now_unix());
@@ -1357,10 +1357,10 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>,
 
     // eve_public.sovereignty.hub.upgrade.api.GetRequest
     {
-        let (db, sde) = (Arc::clone(&db), Arc::clone(&sde));
-        router.register_handler(
+        let sde = Arc::clone(&sde);
+        router.register_db_handler(
             "eve_public.sovereignty.hub.upgrade.api.GetRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 let (hub_id, type_id) = upgrade_identifier(dyn_msg, 1)?;
                 let up = db.with_snapshot(|snap| {
                     let c = caller(ctx, snap)?;
@@ -1380,10 +1380,10 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>,
 
     // eve_public.sovereignty.hub.upgrade.api.ProcessConfigurationRequest
     {
-        let (db, sde, pending) = (Arc::clone(&db), Arc::clone(&sde), Arc::clone(&router.pending_notices));
-        router.register_handler(
+        let (sde, pending) = (Arc::clone(&sde), Arc::clone(&router.pending_notices));
+        router.register_db_handler(
             "eve_public.sovereignty.hub.upgrade.api.ProcessConfigurationRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 let hub_id = required_id(dyn_msg, 3, "Hub")?;
                 let new_items: Vec<i64> = repeated(dyn_msg, 1).into_iter().filter_map(|m| get_int_field(m, 1)).collect();
                 let mut config = Vec::new();
@@ -1391,7 +1391,7 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>,
                     let type_id = required_id(m, 1, "Upgrade type")? as u32;
                     config.push((type_id, matches!(m.get(2), Some(DynamicValue::Bool(true)))));
                 }
-                let hub_upgrades = transact(&db, |snap| {
+                let hub_upgrades = transact(db, |snap| {
                     let c = caller(ctx, snap)?;
                     require_caller_roles(&c, HUB_MANAGER_ROLES, "configure sovereignty hub upgrades")?;
                     let sys = corp_owned_structure(snap, &c, hub_id, &[TYPE_SOVEREIGNTY_HUB], "Sovereignty hub")?.solar_system_id;
@@ -1427,12 +1427,12 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>,
 
     // eve_public.sovereignty.hub.upgrade.api.UninstallRequest
     {
-        let (db, sde, pending) = (Arc::clone(&db), Arc::clone(&sde), Arc::clone(&router.pending_notices));
-        router.register_handler(
+        let (sde, pending) = (Arc::clone(&sde), Arc::clone(&router.pending_notices));
+        router.register_db_handler(
             "eve_public.sovereignty.hub.upgrade.api.UninstallRequest",
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 let (hub_id, type_id) = upgrade_identifier(dyn_msg, 1)?;
-                transact(&db, |snap| {
+                transact(db, |snap| {
                     let c = caller(ctx, snap)?;
                     require_caller_roles(&c, HUB_MANAGER_ROLES, "uninstall sovereignty hub upgrades")?;
                     let st = corp_owned_structure(snap, &c, hub_id, &[TYPE_SOVEREIGNTY_HUB], "Sovereignty hub")?;

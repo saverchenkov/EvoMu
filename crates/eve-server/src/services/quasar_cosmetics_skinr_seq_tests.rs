@@ -896,7 +896,7 @@ fn initiate_rejects_invalid_and_disallowed_pattern_nested_coatings() {
         shared_sde(),
     );
     let base_skinr = SkinrCosmeticsState::load_unregistered(Arc::clone(&db), shared_sde());
-    let mut catalog = base_skinr.catalog.clone();
+    let mut catalog = (*base_skinr.catalog).clone();
 
     let pat_id = 990_001u32;
     let bad_pat_as_coat_id = 990_002u32;
@@ -964,9 +964,9 @@ fn initiate_rejects_invalid_and_disallowed_pattern_nested_coatings() {
     let skinr = Arc::new(SkinrCosmeticsState {
         db: Arc::clone(&db),
         sde: shared_sde(),
-        catalog,
-        data: std::sync::RwLock::new(data),
-        last_redeemed_gen: std::sync::atomic::AtomicU64::new(0),
+        catalog: Arc::new(catalog),
+        data: std::sync::Arc::new(std::sync::RwLock::new(data)),
+        repo_sync: Default::default(),
     });
     crate::services::quasar_cosmetics_skinr::register(&router, Arc::clone(&skinr));
     register(&router, Arc::clone(&skinr));

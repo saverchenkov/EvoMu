@@ -451,15 +451,14 @@ fn authorize_corp_financial_access(
 
 pub fn register_economy_planetary_industry_handlers(
     router: &PublicGatewayRouter,
-    db: Arc<WorldRepository>,
+    _db: Arc<WorldRepository>,
     sde: Arc<SdeRegistry>,
     _descriptors: Arc<QuasarDescriptorRegistry>,
 ) {
     // 1. eve.accounting.character.journal.GetCharacterEntriesRequest
-    let db_clone = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.accounting.character.journal.GetCharacterEntriesRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let req_cid = extract_u64_from_field(dyn_msg, 1) as i64;
             let effective_cid = ctx.effective_character_id().unwrap_or(0) as i64;
             if effective_cid <= 0 {
@@ -478,7 +477,7 @@ pub fn register_economy_planetary_industry_handlers(
             }
             let target_cid = effective_cid;
 
-            let (entries, timestamps) = db_clone.with_snapshot(|snap| {
+            let (entries, timestamps) = db.with_snapshot(|snap| {
                 let list: Vec<_> = snap
                     .wallet_journal
                     .iter()
@@ -528,12 +527,11 @@ pub fn register_economy_planetary_industry_handlers(
     );
 
     // 2. eve.accounting.corporation.journal.GetCorporationEntriesRequest
-    let db_clone = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.accounting.corporation.journal.GetCorporationEntriesRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let req_corp_id = extract_u64_from_field(dyn_msg, 1) as i64;
-            let (entries, timestamps) = db_clone.with_snapshot(|snap| {
+            let (entries, timestamps) = db.with_snapshot(|snap| {
                 let target_corp = authorize_corp_financial_access(ctx, snap, req_corp_id)?;
                 // Filter strictly by owning corporation (`e.character_id == target_corp`, matching
                 // `wallet_ledger.rs`): never include counterparty pilot rows via `wallet_journal_meta`,
@@ -604,13 +602,12 @@ pub fn register_economy_planetary_industry_handlers(
     );
 
     // 6. eve.contract.item_exchange.GetRequest
-    let db_clone = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.contract.item_exchange.GetRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let effective_cid = ctx.effective_character_id().unwrap_or(0) as i64;
             let contract_id = extract_u64_from_field(dyn_msg, 1) as i64;
-            let contract = db_clone.with_snapshot(|snap| -> Result<eve_db::ContractRecord, (u32, String)> {
+            let contract = db.with_snapshot(|snap| -> Result<eve_db::ContractRecord, (u32, String)> {
                 let Some(c) = snap.contracts.get(&contract_id).cloned() else {
                     return Err((
                         STATUS_NOT_FOUND,
@@ -692,13 +689,12 @@ pub fn register_economy_planetary_industry_handlers(
             2u8,
         ),
     ] {
-        let db_jobs = Arc::clone(&db);
-        router.register_handler(
+        router.register_db_handler(
             req_name,
-            Arc::new(move |ctx, _any, dyn_msg| {
+            Arc::new(move |ctx, db, _any, dyn_msg| {
                 let target_cid =
                     resolve_industry_target_char(ctx, extract_u64_from_field(dyn_msg, 1) as i64)?;
-                let mut jobs: Vec<eve_db::IndustryJobRecord> = db_jobs.with_snapshot(|snap| {
+                let mut jobs: Vec<eve_db::IndustryJobRecord> = db.with_snapshot(|snap| {
                     snap.industry_jobs
                         .values()
                         .filter(|j| j.installer_id == target_cid)
@@ -726,14 +722,13 @@ pub fn register_economy_planetary_industry_handlers(
             }),
         );
     }
-    let db_bps = Arc::clone(&db);
     let sde_bps = Arc::clone(&sde);
-    router.register_handler(
+    router.register_db_handler(
         "eve.character.industry.blueprints.GetRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let target_cid =
                 resolve_industry_target_char(ctx, extract_u64_from_field(dyn_msg, 1) as i64)?;
-            let resp = db_bps.with_snapshot(|snap| {
+            let resp = db.with_snapshot(|snap| {
                 let mut resp = pb::message("eve.character.industry.blueprints.GetResponse");
                 let mut bps: Vec<&eve_db::InventoryItemRecord> = snap
                     .items
@@ -807,12 +802,11 @@ pub fn register_economy_planetary_industry_handlers(
     );
 
     // 8. eve.industry.facility.GetRequest
-    let db_fac = Arc::clone(&db);
     let sde_fac = Arc::clone(&sde);
-    router.register_handler(
+    router.register_db_handler(
         "eve.industry.facility.GetRequest",
-        Arc::new(move |ctx, _any, _dyn_msg| {
-            let (station_id, _) = caller_station_and_solar_system(ctx, &db_fac);
+        Arc::new(move |ctx, db, _any, _dyn_msg| {
+            let (station_id, _) = caller_station_and_solar_system(ctx, db);
             let facility_opt = if station_id > 0 {
                 if let Some(st) = sde_fac.station(station_id as i64) {
                     Some((
@@ -823,7 +817,7 @@ pub fn register_economy_planetary_industry_handlers(
                         true,
                     ))
                 } else {
-                    let st_info = db_fac.with_snapshot(|snap| {
+                    let st_info = db.with_snapshot(|snap| {
                         snap.structures.get(&(station_id as i64)).map(|s| {
                             (
                                 s.owner_corp_id,
@@ -876,12 +870,11 @@ pub fn register_economy_planetary_industry_handlers(
     );
 
     // 8b. eve.industry.system.GetCostIndicesRequest
-    let db_cost = Arc::clone(&db);
     let sde_cost = Arc::clone(&sde);
-    router.register_handler(
+    router.register_db_handler(
         "eve.industry.system.GetCostIndicesRequest",
-        Arc::new(move |_ctx, _any, _dyn_msg| {
-            let entries: BTreeMap<u32, BTreeMap<i32, f32>> = db_cost.with_snapshot(|snap| {
+        Arc::new(move |_ctx, db, _any, _dyn_msg| {
+            let entries: BTreeMap<u32, BTreeMap<i32, f32>> = db.with_snapshot(|snap| {
                 let max_start = snap
                     .industry_jobs
                     .values()
@@ -1003,11 +996,10 @@ pub fn register_economy_planetary_industry_handlers(
     );
 
     // 11. eve.planet.skyhook.admin.api.ChangeOwnerRequest
-    let db_sky_owner = Arc::clone(&db);
     let sky_owner_notices = Arc::clone(&router.pending_notices);
-    router.register_handler(
+    router.register_db_handler(
         "eve.planet.skyhook.admin.api.ChangeOwnerRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             require_admin_role(ctx)?;
             let skyhook_id = extract_u64_from_field(dyn_msg, 2) as i64;
             let req_sys = extract_u64_from_field(dyn_msg, 3) as u32;
@@ -1018,7 +1010,7 @@ pub fn register_economy_planetary_industry_handlers(
             if new_corp_id <= 0 {
                 return Err((STATUS_BAD_REQUEST, "Target corporation ID required".into()));
             }
-            let (sys_id, planet_id, old_corp_id) = db_sky_owner.try_with_mut_snapshot(|snap| {
+            let (sys_id, planet_id, old_corp_id) = db.try_with_mut_snapshot(|snap| {
                 if !snap.corporations.contains_key(&new_corp_id) {
                     return Err((
                         STATUS_NOT_FOUND,
@@ -1064,16 +1056,15 @@ pub fn register_economy_planetary_industry_handlers(
     );
 
     // 12. eve.planet.skyhook.api.GetReinforcementExitHourRequest
-    let db_sky_exit = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.planet.skyhook.api.GetReinforcementExitHourRequest",
-        Arc::new(move |_ctx, _any, dyn_msg| {
+        Arc::new(move |_ctx, db, _any, dyn_msg| {
             let skyhook_id = extract_u64_from_field(dyn_msg, 1) as i64;
             let req_sys = extract_u64_from_field(dyn_msg, 2) as u32;
             if skyhook_id <= 0 {
                 return Err((STATUS_NOT_FOUND, "Skyhook not found".into()));
             }
-            let exit_hour = db_sky_exit.with_snapshot(|snap| {
+            let exit_hour = db.with_snapshot(|snap| {
                 let st = snap
                     .structures
                     .get(&skyhook_id)
@@ -1097,15 +1088,14 @@ pub fn register_economy_planetary_industry_handlers(
     );
 
     // 13. eve.planet.skyhook.api.GetStateRequest
-    let db_sky_state = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.planet.skyhook.api.GetStateRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let skyhook_id = extract_u64_from_field(dyn_msg, 1) as i64;
             if skyhook_id <= 0 {
                 return Err((STATUS_NOT_FOUND, "Skyhook not found".into()));
             }
-            let (state_name, reinforced_until) = db_sky_state.with_snapshot(|snap| {
+            let (state_name, reinforced_until) = db.with_snapshot(|snap| {
                 let st = snap
                     .structures
                     .get(&skyhook_id)
@@ -1176,14 +1166,13 @@ pub fn register_economy_planetary_industry_handlers(
     }
 
     // 14. eve.planetinteraction.collector.GetRequest
-    let db_col = Arc::clone(&db);
     let sde_col = Arc::clone(&sde);
-    router.register_handler(
+    router.register_db_handler(
         "eve.planetinteraction.collector.GetRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let col_id = extract_u64_from_field(dyn_msg, 1);
             let (cid, planet_id) =
-                lookup_pi_pin(ctx, &db_col, &sde_col, col_id, &[1026, 1063], "collector")?;
+                lookup_pi_pin(ctx, db, &sde_col, col_id, &[1026, 1063], "collector")?;
             pb::message("eve.planetinteraction.collector.GetResponse")
                 .set_with("collector", |attrs| {
                     attrs
@@ -1196,14 +1185,13 @@ pub fn register_economy_planetary_industry_handlers(
     );
 
     // 15. eve.planetinteraction.factory.GetRequest
-    let db_fact = Arc::clone(&db);
     let sde_fact = Arc::clone(&sde);
-    router.register_handler(
+    router.register_db_handler(
         "eve.planetinteraction.factory.GetRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let fact_id = extract_u64_from_field(dyn_msg, 1);
             let (cid, planet_id) =
-                lookup_pi_pin(ctx, &db_fact, &sde_fact, fact_id, &[1028], "factory")?;
+                lookup_pi_pin(ctx, db, &sde_fact, fact_id, &[1028], "factory")?;
             pb::message("eve.planetinteraction.factory.GetResponse")
                 .set_with("factory", |attrs| {
                     attrs
@@ -1241,14 +1229,13 @@ pub fn register_economy_planetary_industry_handlers(
     );
 
     // 17. eve.planetinteraction.storage.GetRequest
-    let db_stor = Arc::clone(&db);
     let sde_stor = Arc::clone(&sde);
-    router.register_handler(
+    router.register_db_handler(
         "eve.planetinteraction.storage.GetRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let store_id = extract_u64_from_field(dyn_msg, 1);
             let (cid, planet_id) =
-                lookup_pi_pin(ctx, &db_stor, &sde_stor, store_id, &[1029, 1030], "storage")?;
+                lookup_pi_pin(ctx, db, &sde_stor, store_id, &[1029, 1030], "storage")?;
             pb::message("eve.planetinteraction.storage.GetResponse")
                 .set_with("storage", |attrs| {
                     attrs
@@ -1389,12 +1376,10 @@ pub fn register_economy_planetary_industry_handlers(
     );
 
     // 23. eve.isk.wallet.api.TransferByOwnerRequest (admin-only authoritative transfer)
-    let db_isk_xfer = Arc::clone(&db);
     let isk_notices = Arc::clone(&router.pending_notices);
-    let isk_macho_sink = Arc::clone(&router.macho_notify_sink);
-    router.register_handler(
+    router.register_db_handler(
         "eve.isk.wallet.api.TransferByOwnerRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             require_admin_role(ctx)?;
             let (units, nanos, amt) = parse_positive_isk_currency(dyn_msg, 5)?;
             let src_owner = match parse_wallet_owner_field(dyn_msg, 3)? {
@@ -1437,7 +1422,7 @@ pub fn register_economy_planetary_industry_handlers(
             };
             let now_unix = ctx.now_unix();
 
-            let (_src_bal, _dst_bal) = db_isk_xfer.try_with_mut_snapshot(|snap| {
+            let (_src_bal, _dst_bal) = db.try_with_mut_snapshot(|snap| {
                 // Preflight recipient capacity before mutating source balance.
                 let dst_next = match dst_owner {
                     WalletOwnerId::Character(id) => {
@@ -1538,7 +1523,6 @@ pub fn register_economy_planetary_industry_handlers(
                     "failed to encode GrantCommanded notice"
                 ),
             }
-            let _ = &isk_macho_sink;
             pb::message("eve.isk.wallet.api.TransferByOwnerResponse")
                 .to_any()
                 .map_err(|e| (STATUS_INTERNAL_ERROR, e.to_string()))
@@ -1630,10 +1614,9 @@ pub fn register_economy_planetary_industry_handlers(
     );
 
     // 27. eve.id.api.GetRequest & GetByUserRequest
-    let db_id_api = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.id.api.GetRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let caller_uid = ctx
                 .effective_user_id()
                 .filter(|&v| v > 0)
@@ -1654,7 +1637,7 @@ pub fn register_economy_planetary_industry_handlers(
             if target_uid != caller_uid && require_admin_role(ctx).is_err() {
                 return Err((STATUS_FORBIDDEN, "Not authorized to read another account's EVE ID".into()));
             }
-            let exists = db_id_api.with_snapshot(|snap| {
+            let exists = db.with_snapshot(|snap| {
                 snap.accounts.values().any(|a| a.user_id == target_uid)
             });
             if !exists {
@@ -1669,10 +1652,9 @@ pub fn register_economy_planetary_industry_handlers(
         }),
     );
 
-    let db_id_by_user = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.id.api.GetByUserRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let caller_uid = ctx.effective_user_id().filter(|&v| v > 0).map(|v| v as u64);
             let is_admin = require_admin_role(ctx).is_ok();
             let Some(default_uid) = caller_uid else {
@@ -1690,7 +1672,7 @@ pub fn register_economy_planetary_industry_handlers(
             if uid != default_uid && !is_admin {
                 return Err((STATUS_FORBIDDEN, "Not authorized to query another user's EVE ID".into()));
             }
-            let exists = db_id_by_user.with_snapshot(|snap| {
+            let exists = db.with_snapshot(|snap| {
                 snap.accounts.values().any(|a| a.user_id == uid)
             });
             if !exists {
@@ -1705,10 +1687,9 @@ pub fn register_economy_planetary_industry_handlers(
     );
 
     // 28. eve.id.legacy.api.GetUserRequest
-    let db_id_legacy = Arc::clone(&db);
-    router.register_handler(
+    router.register_db_handler(
         "eve.id.legacy.api.GetUserRequest",
-        Arc::new(move |ctx, _any, dyn_msg| {
+        Arc::new(move |ctx, db, _any, dyn_msg| {
             let caller_uid = ctx.effective_user_id().filter(|&v| v > 0).map(|v| v as u64);
             let is_admin = require_admin_role(ctx).is_ok();
             if caller_uid.is_none() && !is_admin {
@@ -1729,7 +1710,7 @@ pub fn register_economy_planetary_industry_handlers(
                     "Not authorized to inspect another user's legacy account".into(),
                 ));
             }
-            let username = db_id_legacy
+            let username = db
                 .with_snapshot(|snap| {
                     snap.accounts
                         .values()

@@ -533,13 +533,14 @@ pub fn register_draft_and_title_handlers(
 
     // 1a. GetAllSavedRequest
     {
-        let st = Arc::clone(&state);
-        router.register_handler(
+        let st_base = Arc::clone(&state);
+        router.register_db_handler(
             "eve_public.cosmetic.ship.skin.thirdparty.draft.api.GetAllSavedRequest",
-            Arc::new(move |ctx, _any, _dyn_msg| {
+            Arc::new(move |ctx, db, _any, _dyn_msg| {
                 let Some(char_id) = ctx.effective_character_id() else {
                     return Err((STATUS_FORBIDDEN, "Active character required".into()));
                 };
+                let st = st_base.with_db(Arc::clone(db));
                 let drafts: Vec<SkinrDraftRecord> = {
                     let mut data = st.data.write().unwrap_or_else(|e| e.into_inner());
                     let legacy: Vec<(u64, String)> = data.skinr_drafts.iter()
@@ -579,13 +580,14 @@ pub fn register_draft_and_title_handlers(
 
     // 1b. GetRequest
     {
-        let st = Arc::clone(&state);
-        router.register_handler(
+        let st_base = Arc::clone(&state);
+        router.register_db_handler(
             "eve_public.cosmetic.ship.skin.thirdparty.draft.api.GetRequest",
-            Arc::new(move |ctx, any, dyn_msg| {
+            Arc::new(move |ctx, db, any, dyn_msg| {
                 let Some(char_id) = ctx.effective_character_id() else {
                     return Err((STATUS_FORBIDDEN, "Active character required".into()));
                 };
+                let st = st_base.with_db(Arc::clone(db));
                 let (opt_uuid, opt_id) = extract_draft_id_or_uuid(dyn_msg, &any.value);
                 if opt_uuid.is_none() && opt_id.is_none() {
                     return Err((STATUS_BAD_REQUEST, "Missing draft identifier".into()));
@@ -632,13 +634,14 @@ pub fn register_draft_and_title_handlers(
 
     // 1c. SaveRequest
     {
-        let st = Arc::clone(&state);
-        router.register_handler(
+        let st_base = Arc::clone(&state);
+        router.register_db_handler(
             "eve_public.cosmetic.ship.skin.thirdparty.draft.api.SaveRequest",
-            Arc::new(move |ctx, any, dyn_msg| {
+            Arc::new(move |ctx, db, any, dyn_msg| {
                 let Some(char_id) = ctx.effective_character_id() else {
                     return Err((STATUS_FORBIDDEN, "Active character required".into()));
                 };
+                let st = st_base.with_db(Arc::clone(db));
 
                 // Capacity check: dynamic capacity from custom_capacity or base 5 + SDE group 4734 Studio Management skills (5..=125)
                 let cap = resolve_save_capacity(&st, char_id);
@@ -723,13 +726,14 @@ pub fn register_draft_and_title_handlers(
 
     // 1d. UpdateRequest
     {
-        let st = Arc::clone(&state);
-        router.register_handler(
+        let st_base = Arc::clone(&state);
+        router.register_db_handler(
             "eve_public.cosmetic.ship.skin.thirdparty.draft.api.UpdateRequest",
-            Arc::new(move |ctx, any, dyn_msg| {
+            Arc::new(move |ctx, db, any, dyn_msg| {
                 let Some(char_id) = ctx.effective_character_id() else {
                     return Err((STATUS_FORBIDDEN, "Active character required".into()));
                 };
+                let st = st_base.with_db(Arc::clone(db));
                 let (opt_uuid, opt_id) = extract_draft_id_or_uuid(dyn_msg, &any.value);
                 if opt_uuid.is_none() && opt_id.is_none() {
                     return Err((STATUS_BAD_REQUEST, "Draft identifier required".into()));
@@ -825,13 +829,14 @@ pub fn register_draft_and_title_handlers(
 
     // 1e. DeleteRequest
     {
-        let st = Arc::clone(&state);
-        router.register_handler(
+        let st_base = Arc::clone(&state);
+        router.register_db_handler(
             "eve_public.cosmetic.ship.skin.thirdparty.draft.api.DeleteRequest",
-            Arc::new(move |ctx, any, dyn_msg| {
+            Arc::new(move |ctx, db, any, dyn_msg| {
                 let Some(char_id) = ctx.effective_character_id() else {
                     return Err((STATUS_FORBIDDEN, "Active character required".into()));
                 };
+                let st = st_base.with_db(Arc::clone(db));
                 let (opt_uuid, opt_id) = extract_draft_id_or_uuid(dyn_msg, &any.value);
                 if opt_uuid.is_none() && opt_id.is_none() {
                     return Err((STATUS_BAD_REQUEST, "Draft identifier required".into()));
@@ -883,13 +888,14 @@ pub fn register_draft_and_title_handlers(
 
     // 1f. GetSaveCapacityRequest
     {
-        let st = Arc::clone(&state);
-        router.register_handler(
+        let st_base = Arc::clone(&state);
+        router.register_db_handler(
             "eve_public.cosmetic.ship.skin.thirdparty.draft.api.GetSaveCapacityRequest",
-            Arc::new(move |ctx, _any, _dyn_msg| {
+            Arc::new(move |ctx, db, _any, _dyn_msg| {
                 let Some(char_id) = ctx.effective_character_id() else {
                     return Err((STATUS_FORBIDDEN, "Active character required".into()));
                 };
+                let st = st_base.with_db(Arc::clone(db));
                 let cap = resolve_save_capacity(&st, char_id);
                 pb::message("eve_public.cosmetic.ship.skin.thirdparty.draft.api.GetSaveCapacityResponse")
                     .set("capacity", cap)
@@ -905,13 +911,14 @@ pub fn register_draft_and_title_handlers(
 
     // 2a. GetOwnedRequest
     {
-        let st = Arc::clone(&state);
-        router.register_handler(
+        let st_base = Arc::clone(&state);
+        router.register_db_handler(
             "eve_public.cosmetic.character.title.api.GetOwnedRequest",
-            Arc::new(move |ctx, _any, _dyn_msg| {
+            Arc::new(move |ctx, db, _any, _dyn_msg| {
                 let Some(char_id) = ctx.effective_character_id() else {
                     return Err((STATUS_FORBIDDEN, "Active character required".into()));
                 };
+                let st = st_base.with_db(Arc::clone(db));
                 let mut titles: Vec<u64> = {
                     let data = st.data.read().unwrap_or_else(|e| e.into_inner());
                     data.owned_titles.get(&char_id).map(|s| s.iter().copied().collect()).unwrap_or_default()
@@ -935,10 +942,11 @@ pub fn register_draft_and_title_handlers(
 
     // 2b. GetEquippedForCharacterRequest
     {
-        let st = Arc::clone(&state);
-        router.register_handler(
+        let st_base = Arc::clone(&state);
+        router.register_db_handler(
             "eve_public.cosmetic.character.title.api.GetEquippedForCharacterRequest",
-            Arc::new(move |ctx, any, dyn_msg| {
+            Arc::new(move |ctx, db, any, dyn_msg| {
+                let st = st_base.with_db(Arc::clone(db));
                 let req_char_id = dyn_msg.get(1)
                     .and_then(|v| match v {
                         DynamicValue::Message(m) => m.get(1).and_then(|seq| match seq {
@@ -990,14 +998,15 @@ pub fn register_draft_and_title_handlers(
 
     // 2c. EquipRequest
     {
-        let st = Arc::clone(&state);
+        let st_base = Arc::clone(&state);
         let q_equip = Arc::clone(&router.queued_notices);
-        router.register_handler(
+        router.register_db_handler(
             "eve_public.cosmetic.character.title.api.EquipRequest",
-            Arc::new(move |ctx, any, dyn_msg| {
+            Arc::new(move |ctx, db, any, dyn_msg| {
                 let Some(char_id) = ctx.effective_character_id() else {
                     return Err((STATUS_FORBIDDEN, "Active character required".into()));
                 };
+                let st = st_base.with_db(Arc::clone(db));
 
                 let (opt_uuid, opt_id) = extract_draft_id_or_uuid(dyn_msg, &any.value);
                 let explicit_clear = opt_uuid.as_ref().map_or(false, |u| u.iter().all(|&b| b == 0));
@@ -1059,14 +1068,15 @@ pub fn register_draft_and_title_handlers(
 
     // 2d. UnequipRequest
     {
-        let st = Arc::clone(&state);
+        let st_base = Arc::clone(&state);
         let q_unequip = Arc::clone(&router.queued_notices);
-        router.register_handler(
+        router.register_db_handler(
             "eve_public.cosmetic.character.title.api.UnequipRequest",
-            Arc::new(move |ctx, _any, _dyn_msg| {
+            Arc::new(move |ctx, db, _any, _dyn_msg| {
                 let Some(char_id) = ctx.effective_character_id() else {
                     return Err((STATUS_FORBIDDEN, "Active character required".into()));
                 };
+                let st = st_base.with_db(Arc::clone(db));
                 {
                     let mut data = st.data.write().unwrap_or_else(|e| e.into_inner());
                     data.equipped_titles.remove(&char_id);
@@ -1097,10 +1107,11 @@ pub fn register_draft_and_title_handlers(
 
     // 2e. Admin GrantRequest
     {
-        let st = Arc::clone(&state);
+        let st_base = Arc::clone(&state);
         let q_grant = Arc::clone(&router.queued_notices);
-        let grant_handler: crate::quasar_gateway::QuasarHandlerFn = Arc::new(move |ctx, any, dyn_msg| {
+        let grant_handler: crate::quasar_gateway::QuasarDbHandlerFn = Arc::new(move |ctx, db, any, dyn_msg| {
             require_admin_role(ctx)?;
+            let st = st_base.with_db(Arc::clone(db));
             let (cid, tid) = extract_target_char_and_title(ctx, dyn_msg, &any.value)?;
 
             {
@@ -1129,11 +1140,11 @@ pub fn register_draft_and_title_handlers(
                 .to_any()
                 .map_err(|e| (STATUS_INTERNAL_ERROR, e.to_string()))
         });
-        router.register_handler(
+        router.register_db_handler(
             "eve_public.cosmetic.character.title.api.admin.GrantRequest",
             Arc::clone(&grant_handler),
         );
-        router.register_handler(
+        router.register_db_handler(
             "eve.cosmetic.character.title.api.admin.GrantRequest",
             grant_handler,
         );
@@ -1141,10 +1152,11 @@ pub fn register_draft_and_title_handlers(
 
     // 2f. Admin RevokeRequest
     {
-        let st = Arc::clone(&state);
+        let st_base = Arc::clone(&state);
         let q_revoke = Arc::clone(&router.queued_notices);
-        let revoke_handler: crate::quasar_gateway::QuasarHandlerFn = Arc::new(move |ctx, any, dyn_msg| {
+        let revoke_handler: crate::quasar_gateway::QuasarDbHandlerFn = Arc::new(move |ctx, db, any, dyn_msg| {
             require_admin_role(ctx)?;
+            let st = st_base.with_db(Arc::clone(db));
             let (cid, tid) = extract_target_char_and_title(ctx, dyn_msg, &any.value)?;
 
             let was_equipped = {
@@ -1190,11 +1202,11 @@ pub fn register_draft_and_title_handlers(
                 .to_any()
                 .map_err(|e| (STATUS_INTERNAL_ERROR, e.to_string()))
         });
-        router.register_handler(
+        router.register_db_handler(
             "eve_public.cosmetic.character.title.api.admin.RevokeRequest",
             Arc::clone(&revoke_handler),
         );
-        router.register_handler(
+        router.register_db_handler(
             "eve.cosmetic.character.title.api.admin.RevokeRequest",
             revoke_handler,
         );
