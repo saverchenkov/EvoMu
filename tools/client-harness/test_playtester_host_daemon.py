@@ -237,12 +237,35 @@ class TestBugOracleSlashErrors(unittest.TestCase):
         self.assertGreaterEqual(len(queued), 1)
 
     def test_benign_capacitor_user_errors_not_queued(self):
-        for err_str in (
-            "UserError('CustomInfo', {'info': 'NotEnoughCapacitor: Insufficient capacitor to activate module'})",
-            "UserError('CustomInfo', {'info': 'NotEnoughCapacitorToOnline: Requires 75% capacitor'})",
-            "UserError('CustomInfo', {'info': 'ShipAlreadyInWarp: Cannot initiate or redirect warp while already in warp'})",
-            "UserError('CustomInfo', {'info': 'ShipInWarp: Cannot eject while warping'})",
-        ):
+        cases = (
+            (
+                "UserError('CustomInfo', {'info': 'NotEnoughCapacitor: Insufficient capacitor to activate module'})",
+                {
+                    "ship_state": {
+                        "capacitor_gj": 5.0,
+                        "max_capacitor_gj": 100.0,
+                        "modules": [{"item_id": 434, "capacitor_need_gj": 20.0}],
+                    }
+                },
+                True,
+            ),
+            (
+                "UserError('CustomInfo', {'info': 'NotEnoughCapacitorToOnline: Requires 75% capacitor'})",
+                {},
+                False,
+            ),
+            (
+                "UserError('CustomInfo', {'info': 'ShipAlreadyInWarp: Cannot initiate or redirect warp while already in warp'})",
+                {"space": {"in_space": True, "ego": {"in_warp": True, "mode": 3, "ball_mode": 3}}},
+                True,
+            ),
+            (
+                "UserError('CustomInfo', {'info': 'ShipInWarp: Cannot eject while warping'})",
+                {"space": {"in_space": True, "ego": {"in_warp": True, "mode": 3, "ball_mode": 3}}},
+                True,
+            ),
+        )
+        for err_str, confirming_state, state_checked in cases:
             with self.subTest(err=err_str):
                 with tempfile.TemporaryDirectory() as td:
                     root = Path(td)
@@ -282,7 +305,7 @@ class TestBugOracleSlashErrors(unittest.TestCase):
                         git_head="deadbeef",
                         decision=decision,
                         exec_res=exec_res,
-                        ui_snapshot={},
+                        ui_snapshot=confirming_state,
                         screenshot_path=shot,
                         burst_paths=[],
                         traceback_log=tb,
@@ -290,6 +313,20 @@ class TestBugOracleSlashErrors(unittest.TestCase):
                         step_dir=sdir,
                     )
                     self.assertEqual(queued, [])
+                    if state_checked:
+                        queued_unverified = oracle.evaluate_step(
+                            step_num=2,
+                            git_head="deadbeef",
+                            decision=decision,
+                            exec_res=exec_res,
+                            ui_snapshot={},
+                            screenshot_path=shot,
+                            burst_paths=[],
+                            traceback_log=tb,
+                            server_log=srv,
+                            step_dir=sdir,
+                        )
+                        self.assertEqual(len(queued_unverified), 1)
 
     def test_benign_docking_approach_user_error_not_queued(self):
         with tempfile.TemporaryDirectory() as td:
@@ -2339,16 +2376,29 @@ class TestSpeedupOptimizations(unittest.TestCase):
             "UserError('CustomInfo', {'info': 'ModuleInReactivationDelay: Module 1 is in reactivation delay'})",
             "UserError('CustomInfo', {'info': 'IncompatibleAmmo: Charge EMP S is incompatible with weapon Light Ion Blaster I'})",
             "UserError('FittingHasSkillPrerequisites', {})",
-            "UserError('TargetNotLocked', {})",
         ):
             self.assertTrue(
                 playtester.PlaytesterBugOracle.is_expected_user_error({"error": msg}, ""),
                 f"Expected benign marker match for {msg}",
             )
+        # TargetNotLocked requires confirming unlocked state and fails closed without state (#1539 Track 3)
+        self.assertFalse(
+            playtester.PlaytesterBugOracle.is_expected_user_error(
+                {"error": "UserError('TargetNotLocked', {})"}, ""
+            )
+        )
+        self.assertTrue(
+            playtester.PlaytesterBugOracle.is_expected_user_error(
+                {"error": "UserError('TargetNotLocked', {})"},
+                "",
+                ui_state={"locked_targets": []},
+            )
+        )
 
     def test_benign_user_error_markers_target_too_far_warp_gone_and_window_blocked(self):
         oracle = playtester.PlaytesterBugOracle
-        for marker in ("targettoofar", "warpdestinationgone", "notcloseenoughtojump", "windowblockedfromopening"):
+        self.assertNotIn("targettoofar", oracle.BENIGN_USER_ERROR_MARKERS)
+        for marker in ("warpdestinationgone", "notcloseenoughtojump", "windowblockedfromopening"):
             self.assertIn(marker, oracle.BENIGN_USER_ERROR_MARKERS)
 
         cases = (
@@ -2360,15 +2410,21 @@ class TestSpeedupOptimizations(unittest.TestCase):
                     "  File \"eve/client/script/ui/services/autoPilot.py\", line 412, in StargateJump\n"
                     "UserError: User error, msg=NotCloseEnoughToJump, dict={'maxdist': 2500}\n"
                 ),
+                None,
             ),
             (
                 "TargetTooFar",
-                {"error": "UserError('CustomInfo', {'info': 'TargetTooFar: Target is out of range'})"},
+                {"error": "UserError('CustomInfo', {'info': 'TargetTooFar: Target is out of range'})", "service": "dogmaIM", "method": "Activate", "args": "(434, 16, 5001)"},
                 "UserError: TargetTooFar",
                 (
                     "  File \"eve/client/script/ui/inflight/shipModuleButton/shipmodulebutton.py\", line 1580, in ActivateEffect\n"
                     "UserError: User error, msg=CustomInfo, dict={'info': 'TargetTooFar'}\n"
                 ),
+                {
+                    "locked_targets": [5001],
+                    "space": {"in_space": True, "nearby_balls": [{"item_id": 5001, "distance_m": 45000.0}]},
+                    "ship_state": {"modules": [{"item_id": 434, "optimal_range_m": 5000.0, "falloff_m": 2500.0}]},
+                },
             ),
             (
                 "WarpDestinationGone",
@@ -2378,6 +2434,7 @@ class TestSpeedupOptimizations(unittest.TestCase):
                     "  File \"eve/client/script/ui/services/menuSvc.py\", line 1120, in WarpToItem\n"
                     "UserError: User error, msg=WarpDestinationGone, dict={}\n"
                 ),
+                None,
             ),
             (
                 "WindowBlockedFromOpening",
@@ -2387,17 +2444,20 @@ class TestSpeedupOptimizations(unittest.TestCase):
                     "  File \"carbonui/control/window.py\", line 410, in Open\n"
                     "UserError: User error, msg=WindowBlockedFromOpening, dict={'window_name': u'Inventory'}\n"
                 ),
+                None,
             ),
         )
-        for label, err_obj, headline, trace in cases:
+        for label, err_obj, headline, trace, state in cases:
             self.assertTrue(
-                oracle.is_expected_user_error(err_obj, ""),
+                oracle.is_expected_user_error(err_obj, "", ui_state=state),
                 f"Expected is_expected_user_error=True for {label}",
             )
             self.assertTrue(
-                oracle.is_ignorable_client_traceback(headline, trace),
+                oracle.is_ignorable_client_traceback(headline, trace, ui_state=state),
                 f"Expected is_ignorable_client_traceback=True for {label}",
             )
+        self.assertFalse(oracle.is_expected_user_error(cases[1][1], "", ui_state=None))
+        self.assertFalse(oracle.is_ignorable_client_traceback(cases[1][2], cases[1][3], ui_state=None))
 
     def test_load_pending_verifications_accepts_pending_verification_status(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2647,7 +2707,16 @@ class TestSpeedupOptimizations(unittest.TestCase):
     def test_benign_user_error_markers_include_quantum_core_dockable_and_warp_short(self):
         oracle_cls = playtester.PlaytesterBugOracle
 
-        def _eval_macho(svc: str, meth: str, err_str: str, expected_ui: str, action_error: str):
+        def _eval_macho(
+            svc: str,
+            meth: str,
+            err_str: str,
+            expected_ui: str,
+            action_error: str,
+            *,
+            args_tuple: str = "",
+            ui_snapshot=None,
+        ):
             with tempfile.TemporaryDirectory() as td:
                 root = Path(td)
                 qdir = root / "queue"
@@ -2662,6 +2731,9 @@ class TestSpeedupOptimizations(unittest.TestCase):
                 srv.write_text("", encoding="utf-8")
                 mem = playtester.PlaytesterMemory(root, git_head="deadbeef")
                 oracle = oracle_cls(root, qdir, mem, sync_github=False)
+                exc_entry = {"service": svc, "method": meth, "error": err_str}
+                if args_tuple:
+                    exc_entry["args"] = args_tuple
                 queued = oracle.evaluate_step(
                     step_num=1,
                     git_head="deadbeef",
@@ -2675,10 +2747,10 @@ class TestSpeedupOptimizations(unittest.TestCase):
                         "flight_recorder": {
                             "log_exceptions": [],
                             "quasar_errors": [],
-                            "macho_exceptions": [{"service": svc, "method": meth, "error": err_str}],
+                            "macho_exceptions": [exc_entry],
                         },
                     },
-                    ui_snapshot={},
+                    ui_snapshot=ui_snapshot or {},
                     screenshot_path=shot,
                     burst_paths=[],
                     traceback_log=tb,
@@ -2693,54 +2765,74 @@ class TestSpeedupOptimizations(unittest.TestCase):
                 "MultiAdd",
                 "UserError('CustomInfo', {'info': 'QuantumCoreRequired: Ship fitting service is disabled at structure 1001897528498 until its Quantum Core is online'})",
                 "Miner I fits into high power slot",
+                "",
+                {},
             ),
             (
                 "stationSvc",
                 "Dock",
                 "UserError('CustomInfo', {'info': \"StructureNotDockable: Structure 1001897542825 is in state 'Anchoring' and cannot be docked at\"})",
                 "Ship docks at Upwell structure",
+                "",
+                {},
             ),
             (
                 "beyonce",
                 "WarpToObject",
                 "UserError('WarpTooShort', {})",
                 "Ship warps to celestial object",
+                "(40009001, 0.0)",
+                {"space": {"in_space": True, "nearby_balls": [{"item_id": 40009001, "distance_m": 85000.0}]}},
             ),
             (
                 "structureDocking",
                 "Dock",
                 "UserError('StructureNotDockable', {})",
                 "Ship docks at structure",
+                "",
+                {},
             ),
             (
                 "repairSvc",
                 "RepairItemsInStructure",
                 "UserError('QuantumCoreRequired', {})",
                 "Items repaired in structure",
+                "",
+                {},
             ),
             (
                 "structureSettings",
                 "CharacterCheckService",
                 "UserError('CustomInfo', {'info': 'StructureServiceAccessDenied: Character is denied structure service access'})",
                 "Access structure service",
+                "",
+                {},
             ),
             (
                 "structureSettings",
                 "CharacterCheckService",
                 "UserError('StructureServiceAccessDenied', {})",
                 "Access structure service",
+                "",
+                {},
             ),
         )
-        for svc, meth, err_str, expected_ui in benign_cases:
+        for svc, meth, err_str, expected_ui, args_str, snap in benign_cases:
             with self.subTest(err=err_str):
-                self.assertTrue(oracle_cls.is_expected_user_error(err_str, expected_ui))
+                self.assertTrue(oracle_cls.is_expected_user_error({"error": err_str, "service": svc, "method": meth, "args": args_str}, expected_ui, ui_state=snap))
                 self.assertTrue(
-                    oracle_cls.is_expected_user_error({"service": svc, "method": meth, "error": err_str}, expected_ui)
+                    oracle_cls.is_expected_user_error({"service": svc, "method": meth, "args": args_str, "error": err_str}, expected_ui, ui_state=snap)
                 )
                 self.assertEqual(
-                    _eval_macho(svc, meth, err_str, expected_ui, f"Client action rejected with {err_str}"),
+                    _eval_macho(svc, meth, err_str, expected_ui, f"Client action rejected with {err_str}", args_tuple=args_str, ui_snapshot=snap),
                     [],
                 )
+        # WarpTooShort without confirming < 150km state must NOT be exempted.
+        self.assertFalse(oracle_cls.is_expected_user_error("UserError('WarpTooShort', {})", "Ship warps"))
+        self.assertEqual(
+            len(_eval_macho("beyonce", "WarpToObject", "UserError('WarpTooShort', {})", "Ship warps", "Client action rejected")),
+            1,
+        )
 
         # Non-UserError failures (even mentioning the marker token) and unknown UserErrors still queue protocol_error.
         non_benign_cases = (
@@ -2853,8 +2945,15 @@ class TestSpeedupOptimizations(unittest.TestCase):
             bundle = json.loads(queued[0].read_text(encoding="utf-8"))
             self.assertEqual(bundle["kind"], "client_traceback")
 
-            # Benign BluepyTasklet::_MoveItems NotEnoughCargoSpace must still be filtered
+            # Benign BluepyTasklet::_MoveItems NotEnoughCargoSpace is filtered ONLY with confirming free volume
             self.assertFalse(
+                oracle._is_unhandled_tasklet_traceback(
+                    "UserError: User error, msg=NotEnoughCargoSpace, dict={'volume': 800000.0, 'available': 0.0}",
+                    "Unhandled exception in <TaskletExt object at 0x1, ctxt='BluepyTasklet::_MoveItems'>\ninvWindow.py",
+                    ui_state={"inventory_state": {"cargo_free_m3": 0.0, "cargo_capacity_m3": 100.0}},
+                )
+            )
+            self.assertTrue(
                 oracle._is_unhandled_tasklet_traceback(
                     "UserError: User error, msg=NotEnoughCargoSpace, dict={'volume': 800000.0, 'available': 0.0}",
                     "Unhandled exception in <TaskletExt object at 0x1, ctxt='BluepyTasklet::_MoveItems'>\ninvWindow.py",
@@ -2877,14 +2976,15 @@ class TestSpeedupOptimizations(unittest.TestCase):
 
             mem = playtester.PlaytesterMemory(root, git_head="7fa41edb3")
             oracle = playtester.PlaytesterBugOracle(root, qdir, mem, sync_github=False)
-            # Step 1: benign-looking log_exception filtered by Channel 1 -> 0 incidents
+            # Step 1: state-verified ShipInWarp filtered by Channel 1 -> 0 incidents
             prev_log_excs = [{"headline": "UserError: User error, msg=ShipInWarp, dict={}"}]
+            in_warp_snap = {"space": {"in_space": True, "ego": {"in_warp": True, "mode": 3}}}
             q1 = oracle.evaluate_step(
                 step_num=44142,
                 git_head="7fa41edb3",
                 decision={"action": {"type": "wait", "target": "1500"}, "bug_report": {"should_file": False}},
                 exec_res={"action_ok": True, "flight_recorder": {"log_exceptions": prev_log_excs, "quasar_errors": [], "macho_exceptions": []}},
-                ui_snapshot={},
+                ui_snapshot=in_warp_snap,
                 screenshot_path=shot,
                 burst_paths=[],
                 traceback_log=tb,
@@ -2964,9 +3064,16 @@ class TestSpeedupOptimizations(unittest.TestCase):
                 '  File "eve/client/script/environment/spaceObject/module.py", line 118, in ActivateEffect\n'
                 "UserError: User error, msg=NoAmmoLoaded, dict={}\n"
             )
-            self.assertIn("noammoloaded", oracle.BENIGN_USER_ERROR_MARKERS)
-            self.assertFalse(oracle._is_unhandled_tasklet_traceback("UserError: NoAmmoLoaded", no_ammo_tb))
-            self.assertTrue(oracle.is_ignorable_client_traceback("Unhandled exception in ModuleButton.OnStateChange", no_ammo_tb))
+            no_ammo_state = {
+                "ship_state": {
+                    "modules": [{"item_id": 434, "takes_charge": True, "has_charge": False, "charge_quantity": 0}]
+                }
+            }
+            self.assertNotIn("noammoloaded", oracle.BENIGN_USER_ERROR_MARKERS)
+            self.assertFalse(oracle._is_unhandled_tasklet_traceback("UserError: NoAmmoLoaded", no_ammo_tb, ui_state=no_ammo_state))
+            self.assertTrue(oracle.is_ignorable_client_traceback("Unhandled exception in ModuleButton.OnStateChange", no_ammo_tb, ui_state=no_ammo_state))
+            self.assertTrue(oracle._is_unhandled_tasklet_traceback("UserError: NoAmmoLoaded", no_ammo_tb))
+            self.assertFalse(oracle.is_ignorable_client_traceback("Unhandled exception in ModuleButton.OnStateChange", no_ammo_tb))
 
             minimap_tb = (
                 '  File "packages/map/client/minimap.py", line 219, in _ResizeSlider\n'
@@ -3024,14 +3131,16 @@ class TestSpeedupOptimizations(unittest.TestCase):
             self.assertTrue(oracle._is_unhandled_tasklet_traceback("Unhandled exception in market.Buy", unexpected_custom_info_tb))
             self.assertFalse(oracle.is_ignorable_client_traceback("Unhandled exception in market.Buy", unexpected_custom_info_tb))
 
-            # GH #1227: invWindow.py in _MoveItems tasklet UserError(NotEnoughCargoSpace)
+            # GH #1227: invWindow.py in _MoveItems tasklet UserError(NotEnoughCargoSpace) with confirming cargo telemetry
             inv_move_tb = (
                 "logmodule.LogException args=(\"Unhandled exception in <TaskletExt object at 0x5, ctxt='invWindow._MoveItems'>\",)\n"
                 '  File "eve/client/script/ui/shared/inventory/invWindow.py", line 812, in _MoveItems\n'
                 "UserError: User error, msg=NotEnoughCargoSpace, dict={'space': 5.0}\n"
             )
-            self.assertFalse(oracle._is_unhandled_tasklet_traceback("Unhandled exception in invWindow._MoveItems", inv_move_tb))
-            self.assertTrue(oracle.is_ignorable_client_traceback("Unhandled exception in invWindow._MoveItems", inv_move_tb))
+            low_cargo_state = {"inventory_state": {"cargo_capacity_m3": 100.0, "cargo_used_m3": 99.0, "cargo_free_m3": 1.0}}
+            self.assertFalse(oracle._is_unhandled_tasklet_traceback("Unhandled exception in invWindow._MoveItems", inv_move_tb, ui_state=low_cargo_state))
+            self.assertTrue(oracle.is_ignorable_client_traceback("Unhandled exception in invWindow._MoveItems", inv_move_tb, ui_state=low_cargo_state))
+            self.assertTrue(oracle._is_unhandled_tasklet_traceback("Unhandled exception in invWindow._MoveItems", inv_move_tb))
 
             inv_move_crash_tb = (
                 "logmodule.LogException args=(\"Unhandled exception in <TaskletExt object at 0x6, ctxt='invWindow._MoveItems'>\",)\n"
@@ -3042,9 +3151,10 @@ class TestSpeedupOptimizations(unittest.TestCase):
             self.assertFalse(oracle.is_ignorable_client_traceback("Unhandled exception in invWindow._MoveItems", inv_move_crash_tb))
 
             # GH #1230 / #1231: ModuleButton.OnStateChange -> ActivateEffect tasklet UserError(InsufficientFuel / NotEnoughCapacitor)
-            for msg_marker in (
-                "InsufficientFuel: Insufficient superweapon fuel (type 16274): need 50000, have 30000",
-                "NotEnoughCapacitor: Insufficient capacitor for Doomsday: need 35000.0 GJ",
+            low_cap_state = {"ship_state": {"capacitor_gj": 5000.0, "max_capacitor_gj": 50000.0}}
+            for msg_marker, cap_st in (
+                ("InsufficientFuel: Insufficient superweapon fuel (type 16274): need 50000, have 30000", None),
+                ("NotEnoughCapacitor: Insufficient capacitor for Doomsday: need 35000.0 GJ", low_cap_state),
             ):
                 doomsday_tb = (
                     "logmodule.LogException args=(\"Unhandled exception in <TaskletExt object at 0x7, ctxt='ModuleButton.OnStateChange'>\",)\n"
@@ -3052,8 +3162,8 @@ class TestSpeedupOptimizations(unittest.TestCase):
                     '  File "eve/client/script/ui/inflight/shipModuleButton/shipmodulebutton.py", line 1580, in ActivateEffect\n'
                     f"UserError: User error, msg=CustomInfo, dict={{'info': '{msg_marker}'}}\n"
                 )
-                self.assertFalse(oracle._is_unhandled_tasklet_traceback("Unhandled exception in ModuleButton.OnStateChange", doomsday_tb))
-                self.assertTrue(oracle.is_ignorable_client_traceback("Unhandled exception in ModuleButton.OnStateChange", doomsday_tb))
+                self.assertFalse(oracle._is_unhandled_tasklet_traceback("Unhandled exception in ModuleButton.OnStateChange", doomsday_tb, ui_state=cap_st))
+                self.assertTrue(oracle.is_ignorable_client_traceback("Unhandled exception in ModuleButton.OnStateChange", doomsday_tb, ui_state=cap_st))
 
             doomsday_unexpected_tb = (
                 "logmodule.LogException args=(\"Unhandled exception in <TaskletExt object at 0x8, ctxt='ModuleButton.OnStateChange'>\",)\n"
@@ -6702,23 +6812,34 @@ class TestMachoClientUserErrorDedup(unittest.TestCase):
             "UserError: User error, msg=ShipInWarp, dict={}\n"
         )
 
+        tasklet_confirming_state = {
+            "locked_targets": [],
+            "space": {"in_space": True, "ego": {"in_warp": True, "mode": 3, "ball_mode": 3}},
+        }
         for label, hl, tb in (
             ("TargetNotLocked", "UserError: User error, msg=TargetNotLocked, dict={}", target_not_locked_tb),
             ("ShipInWarp radial", "UserError: User error, msg=ShipInWarp, dict={}", radial_stop_ship_warp_tb),
             ("WindowBlockedFromOpening", "UserError: User error, msg=WindowBlockedFromOpening, dict={'window_name': u'Active ship'}", window_blocked_tb),
         ):
-            self.assertFalse(oracle_cls._is_unhandled_tasklet_traceback(hl, tb), label)
-            self.assertTrue(oracle_cls.is_ignorable_client_traceback(hl, tb), label)
+            self.assertFalse(oracle_cls._is_unhandled_tasklet_traceback(hl, tb, ui_state=tasklet_confirming_state), label)
+            self.assertTrue(oracle_cls.is_ignorable_client_traceback(hl, tb, ui_state=tasklet_confirming_state), label)
+        # Missing/contradicting state fails closed for state-checked TargetNotLocked and ShipInWarp
+        self.assertTrue(oracle_cls._is_unhandled_tasklet_traceback("UserError: TargetNotLocked", target_not_locked_tb))
+        self.assertTrue(oracle_cls._is_unhandled_tasklet_traceback("UserError: ShipInWarp", radial_stop_ship_warp_tb))
 
-        # Regression guard: autopilot tasklet ShipInWarp must remain unhandled/non-ignorable.
+        # Regression guard: autopilot tasklet ShipInWarp must remain unhandled/non-ignorable even when in warp.
         self.assertTrue(
             oracle_cls._is_unhandled_tasklet_traceback(
-                "UserError: User error, msg=ShipInWarp, dict={}", autopilot_ship_in_warp_tb
+                "UserError: User error, msg=ShipInWarp, dict={}",
+                autopilot_ship_in_warp_tb,
+                ui_state=tasklet_confirming_state,
             )
         )
         self.assertFalse(
             oracle_cls.is_ignorable_client_traceback(
-                "UserError: User error, msg=ShipInWarp, dict={}", autopilot_ship_in_warp_tb
+                "UserError: User error, msg=ShipInWarp, dict={}",
+                autopilot_ship_in_warp_tb,
+                ui_state=tasklet_confirming_state,
             )
         )
 
@@ -6754,7 +6875,9 @@ class TestMachoClientUserErrorDedup(unittest.TestCase):
                 ],
             }
             untrained_snap = {
-                "skills_state": {"total_trained_skills": 1, "trained_skill_levels": {"3300": 4}}
+                "skills_state": {"total_trained_skills": 1, "trained_skill_levels": {"3300": 4}},
+                "locked_targets": [],
+                "space": {"in_space": True, "ego": {"in_warp": True, "mode": 3, "ball_mode": 3}},
             }
             queued_clean = oracle.evaluate_step(
                 step_num=98362,
@@ -6776,7 +6899,7 @@ class TestMachoClientUserErrorDedup(unittest.TestCase):
             )
             self.assertEqual(
                 oracle._exemption_tracker.summary()["precondition_verified_user_error_exemptions"],
-                1,
+                3,
             )
 
             # Empty moduleName on ModuleFitFailed must still file protocol_error (#1568/#1569 guard).
@@ -7714,6 +7837,7 @@ class TestMachoClientUserErrorDedup(unittest.TestCase):
         live_ui_state = {
             "session": {"charid": 90000001},
             "skills_state": {"trained_skill_levels": {"3300": 0}},
+            "locked_targets": [],
         }
 
         with tempfile.TemporaryDirectory() as td:
@@ -7814,12 +7938,23 @@ class TestMachoClientUserErrorDedup(unittest.TestCase):
                     [cli_log],
                     traceback_log_path=tb_log,
                     log_offsets={},
+                    ui_state=live_ui_state,
                     exemptions_out=distinct_hits,
                     step_num=3,
                 ),
                 [],
             )
             self.assertEqual(len(distinct_hits), 2)
+            self.assertTrue(
+                playtester.scan_scenario_logs_for_errors(
+                    srv_log,
+                    [cli_log],
+                    traceback_log_path=tb_log,
+                    log_offsets={},
+                    ui_state={"session": {"charid": 90000001}, "locked_targets": [5001]},
+                    step_num=3,
+                )
+            )
 
             # BF-USERERR-R6-01 (d): standalone [evomu_site] in client.log without client_tracebacks.log -> 1
             cli_log.write_text(f"[evomu_site] {tb_missing_skill}", encoding="utf-8")

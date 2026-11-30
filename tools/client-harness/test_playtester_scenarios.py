@@ -816,8 +816,20 @@ class TestScenarioReviewFixes(unittest.TestCase):
             '  File "eve/client/script/ui/inflight/shipModuleButton/shipModuleButton.py", line 435, in activateeffect\n'
             "UserError: ('NoAmmoLoaded', {})\n"
         )
-        self.assertFalse(playtester.PlaytesterBugOracle._is_unhandled_tasklet_traceback(ammo_hl, ammo_tb))
-        self.assertTrue(playtester.PlaytesterBugOracle.is_ignorable_client_traceback(ammo_hl, ammo_tb))
+        no_ammo_state = {
+            "ship_state": {
+                "modules": [{"item_id": 434, "takes_charge": True, "has_charge": False, "charge_quantity": 0}]
+            }
+        }
+        loaded_ammo_state = {
+            "ship_state": {
+                "modules": [{"item_id": 434, "takes_charge": True, "has_charge": True, "charge_quantity": 20}]
+            }
+        }
+        self.assertFalse(playtester.PlaytesterBugOracle._is_unhandled_tasklet_traceback(ammo_hl, ammo_tb, ui_state=no_ammo_state))
+        self.assertTrue(playtester.PlaytesterBugOracle.is_ignorable_client_traceback(ammo_hl, ammo_tb, ui_state=no_ammo_state))
+        self.assertTrue(playtester.PlaytesterBugOracle._is_unhandled_tasklet_traceback(ammo_hl, ammo_tb))
+        self.assertTrue(playtester.PlaytesterBugOracle._is_unhandled_tasklet_traceback(ammo_hl, ammo_tb, ui_state=loaded_ammo_state))
 
         fit_hl = "Unhandled exception in <TaskletExt ctxt='fittingSlotController.OnDropData'>"
         fit_tb = (
@@ -953,7 +965,11 @@ class TestScenarioReviewFixes(unittest.TestCase):
             def _ok_step(_runner, _cmd, _params):
                 return {
                     "action_ok": True,
-                    "post_state": {"client_build": "9990001", "session": {"charid": 90000001}},
+                    "post_state": {
+                        "client_build": "9990001",
+                        "session": {"charid": 90000001},
+                        "inventory_state": {"cargo_capacity_m3": 100.0, "cargo_used_m3": 100.0, "cargo_free_m3": 0.0},
+                    },
                     "flight_recorder": {"macho_calls": [], "scatters_observed": [], "log_exceptions": [], "quasar_errors": [], "macho_exceptions": []},
                 }
 
@@ -1039,7 +1055,11 @@ class TestScenarioReviewFixes(unittest.TestCase):
             def _ok_step(_runner, _cmd, _params):
                 return {
                     "action_ok": True,
-                    "post_state": {"client_build": "9990001", "session": {"charid": 90000001}},
+                    "post_state": {
+                        "client_build": "9990001",
+                        "session": {"charid": 90000001},
+                        "inventory_state": {"cargo_capacity_m3": 100.0, "cargo_used_m3": 100.0, "cargo_free_m3": 0.0},
+                    },
                     "flight_recorder": {"macho_calls": [], "scatters_observed": [], "log_exceptions": [], "quasar_errors": [], "macho_exceptions": []},
                 }
 

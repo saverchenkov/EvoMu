@@ -4966,6 +4966,347 @@ def _extract_inv_container_payload(iv):
     return False, [], None
 
 
+def _coerce_finite_float(val):
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except Exception:
+        return None
+    if math.isnan(num) or math.isinf(num):
+        return None
+    return num
+
+
+def _read_godma_attr(obj, state_mgr, dogma_loc, item_id, attr_name, attr_id=None):
+    """Safely read a dogma attribute from a godma item, stateManager, or clientDogmaLocation."""
+    if obj is not None:
+        try:
+            val = _coerce_finite_float(getattr(obj, attr_name, None))
+        except Exception:
+            val = None
+        if val is not None:
+            return val
+    if state_mgr is not None and item_id is not None and hasattr(state_mgr, "GetAttribute"):
+        try:
+            val = _coerce_finite_float(state_mgr.GetAttribute(item_id, attr_name))
+            if val is not None:
+                return val
+        except Exception:
+            pass
+    if dogma_loc is not None and item_id is not None and attr_id is not None:
+        for meth_n in ("GetAccurateAttributeValue", "GetAttributeValue"):
+            fn = getattr(dogma_loc, meth_n, None)
+            if callable(fn):
+                try:
+                    val = _coerce_finite_float(fn(item_id, attr_id))
+                    if val is not None:
+                        return val
+                except Exception:
+                    pass
+    return None
+
+
+def _get_static_bound_method(obj, attr_name):
+    """Resolve a callable method from own dict or concrete class MRO without triggering __getattr__."""
+    if obj is None:
+        return None
+    own_d = _safe_own_dict(obj)
+    if own_d is not None and attr_name in own_d:
+        cand = own_d[attr_name]
+        return cand if callable(cand) else None
+
+    if _PY2_INSTANCE_TYPE is not None and type(obj) is _PY2_INSTANCE_TYPE:
+        owner_cls = getattr(obj, "__class__", None)
+    else:
+        try:
+            owner_cls = object.__getattribute__(obj, "__class__")
+        except Exception:
+            owner_cls = type(obj)
+    if owner_cls is None:
+        return None
+
+    mro = getattr(owner_cls, "__mro__", None)
+    if mro is None:
+        seen_cls = set()
+        queue = [owner_cls]
+        mro = []
+        while queue:
+            cur = queue.pop(0)
+            if cur is None or cur in seen_cls:
+                continue
+            seen_cls.add(cur)
+            mro.append(cur)
+            for base in getattr(cur, "__bases__", ()) or ():
+                if base not in seen_cls:
+                    queue.append(base)
+
+    for cls_item in mro:
+        try:
+            cls_dict = object.__getattribute__(cls_item, "__dict__")
+        except Exception:
+            cls_dict = getattr(cls_item, "__dict__", None)
+        if cls_dict is not None and attr_name in cls_dict:
+            raw_member = cls_dict[attr_name]
+            try:
+                getter = object.__getattribute__(raw_member, "__get__")
+            except Exception:
+                getter = getattr(raw_member, "__get__", None)
+            if callable(getter):
+                try:
+                    bound = getter(obj, owner_cls)
+                    return bound if callable(bound) else None
+                except Exception:
+                    return None
+            return raw_member if callable(raw_member) else None
+    return None
+
+
+def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
+    """Collect active ship capacitor, targeting range, and fitted module/charge telemetry (Py2.7 compatible)."""
+    ship_id = None
+    try:
+        raw_sid = sess_dict.get("shipid") if isinstance(sess_dict, dict) else None
+        if raw_sid is not None and not isinstance(raw_sid, bool):
+            ship_id = int(raw_sid)
+    except Exception:
+        ship_id = None
+
+    ship_state = {
+        "ship_id": ship_id,
+        "ship_type_id": None,
+        "capacitor_gj": None,
+        "max_capacitor_gj": None,
+        "capacitor_pct": None,
+        "max_target_range_m": None,
+        "modules": [],
+    }
+    if not has_world_session or not ship_id or sm is None:
+        return ship_state
+
+    services = getattr(sm, "services", None) or {}
+    godma = services.get("godma")
+    state_mgr = getattr(godma, "stateManager", None) if godma is not None else None
+    inv_items = getattr(state_mgr, "invItems", None) if state_mgr is not None else None
+
+    dogma_loc = None
+    cdi = services.get("clientDogmaIM")
+    if cdi is not None and hasattr(cdi, "GetDogmaLocation"):
+        try:
+            dogma_loc = cdi.GetDogmaLocation()
+        except Exception:
+            dogma_loc = None
+
+    ship_item = inv_items.get(ship_id) if isinstance(inv_items, dict) else None
+    ship_type_id = _coerce_optional_int(getattr(ship_item, "typeID", None)) if ship_item is not None else None
+    if ship_type_id is not None and ship_type_id > 0:
+        ship_state["ship_type_id"] = ship_type_id
+    cap_gj = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "charge", 18)
+    max_cap_gj = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "capacitorCapacity", 482)
+    max_tgt_range = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "maxTargetRange", 76)
+
+    cap_pct = None
+    if cap_gj is not None and max_cap_gj is not None and max_cap_gj > 0.0:
+        cap_pct = round(max(0.0, min(100.0, (cap_gj / max_cap_gj) * 100.0)), 2)
+    else:
+        try:
+            uc = _get_uicore()
+            layer_obj = getattr(uc, "layer", None) if uc is not None else None
+            shipui = getattr(layer_obj, "shipui", None) if layer_obj is not None else None
+            cap_cont = getattr(shipui, "capacitorContainer", None) if shipui is not None else None
+            ratio = _coerce_finite_float(getattr(cap_cont, "lastSetCapacitor", None)) if cap_cont is not None else None
+            if ratio is not None and 0.0 <= ratio <= 1.0:
+                cap_pct = round(ratio * 100.0, 2)
+                if cap_gj is None and max_cap_gj is not None and max_cap_gj > 0.0:
+                    cap_gj = max_cap_gj * ratio
+        except Exception:
+            pass
+
+    if cap_gj is not None:
+        ship_state["capacitor_gj"] = round(max(0.0, cap_gj), 3)
+    if max_cap_gj is not None and max_cap_gj > 0.0:
+        ship_state["max_capacitor_gj"] = round(max_cap_gj, 3)
+    if cap_pct is not None:
+        ship_state["capacitor_pct"] = cap_pct
+    if max_tgt_range is not None and max_tgt_range > 0.0:
+        ship_state["max_target_range_m"] = round(max_tgt_range, 1)
+
+    hud_buttons_by_id = {}
+    hud_slot_by_id = {}
+    try:
+        uc = _get_uicore()
+        layers = getattr(uc, "layer", None) if uc is not None else None
+        if layers is not None:
+            for slot_idx in range(1, 9):
+                for prefix in ("inFlightHighSlot", "inFlightMediumSlot", "inFlightLowSlot"):
+                    s_key = "%s%d" % (prefix, slot_idx)
+                    slot_w = _find_widget(s_key, layers)
+                    if slot_w is None:
+                        continue
+                    for ch in list(getattr(slot_w, "children", []) or []):
+                        minfo = getattr(ch, "moduleinfo", None)
+                        mid = _coerce_optional_int(getattr(minfo, "itemID", None)) if minfo is not None else None
+                        if mid is not None:
+                            hud_buttons_by_id[mid] = ch
+                            hud_slot_by_id[mid] = s_key
+    except Exception:
+        pass
+
+    mod_records_by_id = {}
+    slot_charges_by_flag = {}
+    if isinstance(inv_items, dict):
+        for raw_id, item in list(inv_items.items()):
+            try:
+                iid = _coerce_optional_int(getattr(item, "itemID", raw_id))
+                if iid is None or iid == ship_id:
+                    continue
+                loc_id = _coerce_optional_int(getattr(item, "locationID", None))
+                flag_id = _coerce_optional_int(getattr(item, "flagID", None))
+                if flag_id is None:
+                    flag_id = _coerce_optional_int(getattr(item, "flag", None))
+                if loc_id == ship_id and (flag_id is None or 11 <= flag_id <= 34):
+                    # Index singleton charges (categoryID == 8) stored in module slots before skipping (#1539 T3).
+                    cat_id = _coerce_optional_int(getattr(item, "categoryID", None))
+                    if cat_id is None:
+                        item_tid = _coerce_optional_int(getattr(item, "typeID", None))
+                        if item_tid is not None:
+                            try:
+                                import evetypes as _mod_evetypes
+                                if hasattr(_mod_evetypes, "GetCategoryID"):
+                                    cat_id = _coerce_optional_int(_mod_evetypes.GetCategoryID(int(item_tid)))
+                            except Exception:
+                                cat_id = None
+                    if cat_id == 8:
+                        if flag_id is not None and flag_id not in slot_charges_by_flag:
+                            slot_charges_by_flag[flag_id] = item
+                        continue
+                    mod_records_by_id[iid] = item
+            except Exception:
+                continue
+
+    for mid, btn in list(hud_buttons_by_id.items()):
+        if mid not in mod_records_by_id:
+            minfo = getattr(btn, "moduleinfo", None)
+            if minfo is not None:
+                mod_records_by_id[mid] = minfo
+
+    modules_out = []
+    for iid in sorted(mod_records_by_id.keys()):
+        mod = mod_records_by_id[iid]
+        btn = hud_buttons_by_id.get(iid)
+        type_id = _coerce_optional_int(getattr(mod, "typeID", None))
+        flag_id = _coerce_optional_int(getattr(mod, "flagID", None))
+        if flag_id is None:
+            flag_id = _coerce_optional_int(getattr(mod, "flag", None))
+
+        online_val = getattr(btn, "online", None) if btn is not None else None
+        if online_val is None:
+            online_val = getattr(mod, "isOnline", None)
+        if online_val is None and hasattr(mod, "IsOnline"):
+            try:
+                online_val = mod.IsOnline()
+            except Exception:
+                online_val = None
+
+        subloc = None
+        if state_mgr is not None and flag_id is not None and hasattr(state_mgr, "GetSublocation"):
+            try:
+                subloc = state_mgr.GetSublocation(ship_id, flag_id)
+            except Exception:
+                subloc = None
+        charge_obj = (
+            subloc
+            or (slot_charges_by_flag.get(flag_id) if flag_id is not None else None)
+            or getattr(mod, "charge", None)
+            or (getattr(btn, "charge", None) if btn is not None else None)
+        )
+        charge_item_key = getattr(charge_obj, "itemID", None) if charge_obj is not None else None
+        charge_item_id = _coerce_optional_int(charge_item_key)
+        charge_type_id = _coerce_optional_int(getattr(charge_obj, "typeID", None)) if charge_obj is not None else None
+        charge_qty = 0
+        if charge_obj is not None:
+            # Read stacksize before quantity; singleton charges (crystals/scripts) encode quantity=-1, stacksize=1.
+            raw_cq = getattr(charge_obj, "stacksize", None)
+            if raw_cq is not None:
+                cq_int = _coerce_optional_int(raw_cq)
+                charge_qty = max(0, cq_int) if cq_int is not None else 1
+            else:
+                raw_q = getattr(charge_obj, "quantity", None)
+                cq_int = _coerce_optional_int(raw_q)
+                if cq_int is not None:
+                    charge_qty = 1 if cq_int < 0 else cq_int
+                else:
+                    charge_qty = 1
+
+        cap_need = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "capacitorNeed", 6)
+        opt_range = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "maxRange", 54)
+        falloff_eff = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "falloffEffectiveness", 2044)
+        falloff_base = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "falloff", 158)
+        falloff_m = falloff_eff if (falloff_eff is not None and falloff_eff > 0.0) else falloff_base
+        charge_cap = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "capacity", 38)
+        charge_grp1 = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "chargeGroup1", 604)
+        if (charge_cap is None or charge_cap <= 0.0) and type_id is not None:
+            try:
+                import evetypes as _evetypes
+                if hasattr(_evetypes, "GetCapacity"):
+                    et_cap = _coerce_finite_float(_evetypes.GetCapacity(int(type_id)))
+                    if et_cap is not None and et_cap > 0.0:
+                        charge_cap = et_cap
+            except Exception:
+                pass
+        takes_charge = bool(
+            (charge_obj is not None)
+            or (charge_cap is not None and charge_cap > 0.0)
+            or (charge_grp1 is not None and charge_grp1 > 0.0)
+        )
+        max_range_m = None
+        if opt_range is not None and opt_range > 0.0:
+            max_range_m = round(opt_range + (3.0 * max(0.0, falloff_m or 0.0)), 1)
+        elif charge_obj is not None or charge_type_id is not None:
+            # Missile flight range is maxVelocity (attr 37) * explosionDelay (attr 281, ms) / 1000.0.
+            c_type_obj = None
+            if charge_type_id is not None and state_mgr is not None and hasattr(state_mgr, "GetType"):
+                try:
+                    c_type_obj = state_mgr.GetType(int(charge_type_id))
+                except Exception:
+                    c_type_obj = None
+            m_vel = _read_godma_attr(charge_obj, state_mgr, dogma_loc, charge_item_key, "maxVelocity", 37)
+            if (m_vel is None or m_vel <= 0.0) and c_type_obj is not None:
+                m_vel = _coerce_finite_float(getattr(c_type_obj, "maxVelocity", None))
+            m_delay = _read_godma_attr(charge_obj, state_mgr, dogma_loc, charge_item_key, "explosionDelay", 281)
+            if (m_delay is None or m_delay <= 0.0) and c_type_obj is not None:
+                m_delay = _coerce_finite_float(getattr(c_type_obj, "explosionDelay", None))
+            if m_vel is not None and m_vel > 0.0 and m_delay is not None and m_delay > 0.0:
+                max_range_m = round(m_vel * (m_delay / 1000.0), 1)
+
+        mod_name = _module_button_display_name(btn) if btn is not None else _safe_str(getattr(mod, "typeName", "") or "", 128)
+        mod_entry = {
+            "item_id": iid,
+            "type_id": type_id,
+            "name": mod_name,
+            "flag_id": flag_id,
+            "slot_name": hud_slot_by_id.get(iid),
+            "online": bool(online_val) if online_val is not None else None,
+            "takes_charge": takes_charge,
+            "has_charge": bool(charge_qty > 0),
+            "charge_item_id": charge_item_id,
+            "charge_type_id": charge_type_id,
+            "charge_quantity": charge_qty,
+        }
+        if cap_need is not None:
+            mod_entry["capacitor_need_gj"] = round(max(0.0, cap_need), 3)
+        if opt_range is not None and opt_range > 0.0:
+            mod_entry["optimal_range_m"] = round(opt_range, 1)
+        if falloff_m is not None and falloff_m > 0.0:
+            mod_entry["falloff_m"] = round(falloff_m, 1)
+        if max_range_m is not None:
+            mod_entry["max_range_m"] = max_range_m
+        modules_out.append(mod_entry)
+
+    ship_state["modules"] = modules_out
+    return ship_state
+
+
 def _get_state_snapshot(sm):
     global _LAST_OBSERVED_SEQ
     _ensure_windowed_mode(sm)
@@ -5087,13 +5428,18 @@ def _get_state_snapshot(sm):
             pass
         space_info["nearby_balls"] = nearby[:38]
         selected_id = None
+        active_target_id = None
         try:
             st_svc = getattr(sm, "services", {}).get("stateSvc")
             if st_svc is not None and hasattr(st_svc, "GetExclState"):
                 from eve.client.script.parklife import states as _park_states
                 selected_id = st_svc.GetExclState(_park_states.selected)
+                active_target_id = _coerce_optional_int(st_svc.GetExclState(_park_states.activeTarget))
         except Exception:
             selected_id = None
+            active_target_id = None
+        if active_target_id is not None and active_target_id > 0:
+            space_info["active_target_id"] = active_target_id
         if selected_id is not None:
             try:
                 sel_id_i = int(selected_id)
@@ -5257,6 +5603,9 @@ def _get_state_snapshot(sm):
         "hangar_non_ship_total_quantity": None,
         "cargo_item_count": None,
         "cargo_total_quantity": None,
+        "cargo_capacity_m3": None,
+        "cargo_used_m3": None,
+        "cargo_free_m3": None,
         "ship_hangar_count": None,
         "ship_hangar_total_quantity": None,
         "hangar_containers_seen": None,
@@ -5306,13 +5655,20 @@ def _get_state_snapshot(sm):
                     return None
 
             def _item_qty(rec):
-                val = rec.get("stacksize") if isinstance(rec, dict) else getattr(rec, "stacksize", None)
-                if val is None:
-                    val = rec.get("quantity") if isinstance(rec, dict) else getattr(rec, "quantity", None)
-                try:
-                    return max(0, int(val)) if val is not None else 1
-                except Exception:
-                    return 1
+                raw_st = rec.get("stacksize") if isinstance(rec, dict) else getattr(rec, "stacksize", None)
+                if raw_st is not None:
+                    try:
+                        return max(0, int(raw_st))
+                    except Exception:
+                        return 1
+                raw_q = rec.get("quantity") if isinstance(rec, dict) else getattr(rec, "quantity", None)
+                if raw_q is not None:
+                    try:
+                        qv = int(raw_q)
+                        return 1 if qv < 0 else qv
+                    except Exception:
+                        return 1
+                return 1
 
             explicit_cargo_seen = False
             explicit_cargo_items = []
@@ -5321,9 +5677,11 @@ def _get_state_snapshot(sm):
             hangar_seen = False
             hangar_items = []
             hangar_containers = set()
+            payload_by_key = {}
 
             for ik, iv in invs.items():
                 has_payload, item_vals, listed_flags = _extract_inv_container_payload(iv)
+                payload_by_key[ik] = (has_payload, listed_flags)
                 if not has_payload:
                     continue
                 if isinstance(ik, tuple) and len(ik) >= 1:
@@ -5377,6 +5735,7 @@ def _get_state_snapshot(sm):
                     deduped.append(it)
                 return deduped
 
+            cargo_list = []
             if explicit_cargo_seen:
                 cargo_list = _dedup_inv_items(explicit_cargo_items)
                 inventory_state["cargo_item_count"] = len(cargo_list)
@@ -5385,6 +5744,112 @@ def _get_state_snapshot(sm):
                 cargo_list = _dedup_inv_items(unified_cargo_items)
                 inventory_state["cargo_item_count"] = len(cargo_list)
                 inventory_state["cargo_total_quantity"] = sum(_item_qty(it) for it in cargo_list)
+
+            # Collect ship cargo m3 strictly from locally cached, session-safe state (never trigger live invbroker RPCs).
+            if ship_id_i is not None and not isinstance(ship_id_i, bool) and not bool(getattr(sess_live, "mutating", False)):
+                try:
+                    ship_int = int(ship_id_i)
+                    cap_m3 = None
+                    used_m3 = None
+                    for ckey in ((ship_int, 5), (ship_int, None), ship_int):
+                        cargo_cont = invs.get(ckey)
+                        if cargo_cont is None:
+                            continue
+                        if ckey in payload_by_key:
+                            has_c_payload, c_listed_flags = payload_by_key[ckey]
+                        else:
+                            has_c_payload, _, c_listed_flags = _extract_inv_container_payload(cargo_cont)
+                        if not has_c_payload:
+                            continue
+                        if c_listed_flags is not None and (None not in c_listed_flags) and (5 not in c_listed_flags):
+                            continue
+                        get_cap_fn = _get_static_bound_method(cargo_cont, "GetCapacity")
+                        if callable(get_cap_fn):
+                            sup_tid = _push_hygiene_flight_suppress()
+                            cap_info = None
+                            try:
+                                try:
+                                    cap_info = get_cap_fn(5)
+                                except TypeError:
+                                    cap_info = get_cap_fn()
+                                except Exception:
+                                    cap_info = None
+                            except Exception:
+                                cap_info = None
+                            finally:
+                                _pop_hygiene_flight_suppress(sup_tid)
+                            if cap_info is not None:
+                                cand_cap = _coerce_finite_float(
+                                    cap_info.get("capacity") if isinstance(cap_info, dict) else getattr(cap_info, "capacity", None)
+                                )
+                                cand_used = _coerce_finite_float(
+                                    cap_info.get("used") if isinstance(cap_info, dict) else getattr(cap_info, "used", None)
+                                )
+                                if cand_cap is not None and cand_used is not None and cand_cap >= 0.0 and cand_used >= 0.0:
+                                    cap_m3 = cand_cap
+                                    used_m3 = cand_used
+                                    break
+                    if (cap_m3 is None or used_m3 is None) and (explicit_cargo_seen or unified_cargo_seen):
+                        # Pure cached-items fallback: compute capacity via godma attr 38 and used m3 from cached items.
+                        if cap_m3 is None:
+                            try:
+                                g_svc = getattr(sm, "services", {}).get("godma")
+                                g_mgr = getattr(g_svc, "stateManager", None) if g_svc is not None else None
+                                g_items = getattr(g_mgr, "invItems", None) if g_mgr is not None else None
+                                g_ship = g_items.get(ship_int) if isinstance(g_items, dict) else None
+                                cdi_svc = getattr(sm, "services", {}).get("clientDogmaIM")
+                                d_loc = cdi_svc.GetDogmaLocation() if (cdi_svc is not None and hasattr(cdi_svc, "GetDogmaLocation")) else None
+                                ship_cap = _read_godma_attr(g_ship, g_mgr, d_loc, ship_int, "capacity", 38)
+                                if ship_cap is not None and ship_cap >= 0.0:
+                                    cap_m3 = ship_cap
+                            except Exception:
+                                pass
+                        if used_m3 is None and cap_m3 is not None:
+                            calc_used = 0.0
+                            vol_ok = True
+                            for c_item in cargo_list:
+                                qty_f = float(_item_qty(c_item))
+                                raw_vol = c_item.get("volume") if isinstance(c_item, dict) else getattr(c_item, "volume", None)
+                                u_vol = _coerce_finite_float(raw_vol)
+                                if u_vol is None:
+                                    try:
+                                        import inventorycommon.util as _inv_util
+                                        if hasattr(_inv_util, "GetItemVolume"):
+                                            iv_tot = _coerce_finite_float(_inv_util.GetItemVolume(c_item, int(qty_f)))
+                                            if iv_tot is not None and iv_tot >= 0.0:
+                                                calc_used += iv_tot
+                                                continue
+                                    except Exception:
+                                        pass
+                                if u_vol is None:
+                                    c_tid = _coerce_optional_int(
+                                        c_item.get("typeID") if isinstance(c_item, dict) else getattr(c_item, "typeID", None)
+                                    )
+                                    if c_tid is not None:
+                                        raw_sing = c_item.get("singleton") if isinstance(c_item, dict) else getattr(c_item, "singleton", None)
+                                        raw_q = c_item.get("quantity") if isinstance(c_item, dict) else getattr(c_item, "quantity", None)
+                                        raw_st = c_item.get("stacksize") if isinstance(c_item, dict) else getattr(c_item, "stacksize", None)
+                                        is_sing = bool(raw_sing) or (raw_st is None and (_coerce_optional_int(raw_q) or 0) < 0)
+                                        try:
+                                            import evetypes as _cargo_evetypes
+                                            if not is_sing and hasattr(_cargo_evetypes, "GetPackagedVolume"):
+                                                u_vol = _coerce_finite_float(_cargo_evetypes.GetPackagedVolume(int(c_tid)))
+                                            if (u_vol is None or u_vol < 0.0) and hasattr(_cargo_evetypes, "GetVolume"):
+                                                u_vol = _coerce_finite_float(_cargo_evetypes.GetVolume(int(c_tid)))
+                                        except Exception:
+                                            u_vol = None
+                                if u_vol is None or u_vol < 0.0:
+                                    vol_ok = False
+                                    break
+                                calc_used += qty_f * u_vol
+                            if vol_ok:
+                                used_m3 = calc_used
+                    if cap_m3 is not None and used_m3 is not None and cap_m3 >= 0.0 and used_m3 >= 0.0:
+                        inventory_state["cargo_capacity_m3"] = round(cap_m3, 3)
+                        inventory_state["cargo_used_m3"] = round(used_m3, 3)
+                        inventory_state["cargo_free_m3"] = round(max(0.0, cap_m3 - used_m3), 3)
+                except Exception:
+                    pass
 
             if hangar_seen:
                 hangar_list = _dedup_inv_items(hangar_items)
@@ -5524,6 +5989,19 @@ def _get_state_snapshot(sm):
         "height": int(getattr(desktop, "height", 800) or 800),
     }
 
+    try:
+        ship_state = _collect_ship_dogma_state(sm, sess_dict, has_world_session)
+    except Exception:
+        ship_state = {
+            "ship_id": _coerce_optional_int(sess_dict.get("shipid")) if isinstance(sess_dict, dict) else None,
+            "ship_type_id": None,
+            "capacitor_gj": None,
+            "max_capacitor_gj": None,
+            "capacitor_pct": None,
+            "max_target_range_m": None,
+            "modules": [],
+        }
+
     return {
         "ts": round(time.time(), 3),
         "client_build": client_build,
@@ -5538,11 +6016,13 @@ def _get_state_snapshot(sm):
         "skills_state": skills_state,
         "wallet_state": wallet_state,
         "inventory_state": inventory_state,
+        "ship_state": ship_state,
         "clone_state": clone_state,
         "market_state": market_state,
         "bookmarks_state": bookmarks_state,
         "autopilot_state": autopilot_state,
         "locked_targets": locked_targets,
+        "active_target_id": space_info.get("active_target_id"),
         "space": space_info,
         "warp_telemetry": dict(_WARP_TELEMETRY),
         "ui": ui_tree,
@@ -8740,6 +9220,7 @@ def _execute_action(sm, action):
                         _WARP_TELEMETRY["last_warp_saw_signal"] = False
                         _WARP_TELEMETRY["last_warp_peak_speed_mps"] = 0.0
                         _WARP_TELEMETRY["last_warp_samples"] = []
+                        result["warp_target_id"] = int(item_id)
                         beyonce.CmdWarpToStuff("item", int(item_id), float(dist))
                         # Sample real-time warp tunnel & ball mode over 3.2 seconds WITHOUT instant 240s clock skip!
                         _req_bursts = list(action.get("burst_paths") or [])
