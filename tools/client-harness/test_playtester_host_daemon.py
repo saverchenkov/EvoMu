@@ -2690,6 +2690,7 @@ class TestSpeedupOptimizations(unittest.TestCase):
                 "inventory_state": {
                     "hangar_item_count": 1,
                     "hangar_containers_seen": ["StationHangar"],
+                    "station_inventory_complete": True,
                     "item_metadata_by_id": {},
                     "item_metadata_truncated": False,
                 },
@@ -2735,6 +2736,7 @@ class TestSpeedupOptimizations(unittest.TestCase):
                     "session": {"charid": 90000001, "stationid": 60003760, "shipid": 2002},
                     "inventory_state": {
                         "hangar_containers_seen": ["StationHangar"],
+                        "station_inventory_complete": True,
                         "item_metadata_by_id": {},
                         "item_metadata_truncated": False,
                     },
@@ -2746,7 +2748,7 @@ class TestSpeedupOptimizations(unittest.TestCase):
             self.assertEqual(len(raw_fr["macho_exceptions"]), 1)
             self.assertIn('"benign_macho_exceptions":', prompt)
             self.assertIn('"macho_exceptions":[]', prompt.replace(" ", ""))
-            # Missing session/state, missing hangar visibility, or truncated item metadata fails closed (#1539 Track 3c)
+            # Missing session/state, incomplete docked station telemetry, or truncated item metadata fails closed (#1539 Track 3c)
             for fail_closed_ui in (
                 {},
                 {"session": {"charid": 90000001, "stationid": 60003760, "shipid": 2002}},
@@ -2754,6 +2756,16 @@ class TestSpeedupOptimizations(unittest.TestCase):
                     "session": {"charid": 90000001, "stationid": 60003760, "shipid": 2002},
                     "inventory_state": {
                         "hangar_containers_seen": ["StationHangar"],
+                        "station_inventory_complete": False,
+                        "item_metadata_by_id": {},
+                        "item_metadata_truncated": False,
+                    },
+                },
+                {
+                    "session": {"charid": 90000001, "stationid": 60003760, "shipid": 2002},
+                    "inventory_state": {
+                        "hangar_containers_seen": ["StationHangar"],
+                        "station_inventory_complete": True,
                         "item_metadata_by_id": {},
                         "item_metadata_truncated": True,
                     },

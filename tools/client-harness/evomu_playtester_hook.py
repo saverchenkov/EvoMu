@@ -4628,7 +4628,7 @@ def _sample_ego_warp_state(sm):
         res["is_tethered"] = True
     t_svc_w = svcs_w.get("target")
     ecm_jammers = (getattr(t_svc_w, "jammers", None) or getattr(t_svc_w, "jammedBy", None)) if t_svc_w is not None else None
-    if bool(ecm_jammers) or any("ecm" in fn or "jam" in fn for fn in fx_lower):
+    if bool(ecm_jammers):
         res["is_ecm_jammed"] = True
     if any("lance" in fn or "superweapon" in fn or "doomsday" in fn for fn in fx_lower):
         res["lance_caster_lock"] = True
@@ -5065,7 +5065,9 @@ def _read_required_skills_for_source(obj, state_mgr, dogma_loc, item_id, type_id
             continue
         raw_lvl = _read_godma_attr(src_obj, state_mgr, dogma_loc, item_id, lv_name, lv_id)
         lvl_int = _coerce_godma_int(raw_lvl)
-        reqs[str(sid_int)] = max(1, lvl_int if lvl_int is not None else 1)
+        if lvl_int is not None and (lvl_int < 1 or lvl_int > 5):
+            continue
+        reqs[str(sid_int)] = lvl_int if lvl_int is not None else 1
     return reqs
 
 
@@ -5668,6 +5670,46 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
     return ship_state
 
 
+def _sample_static_system_security(sm, sys_id):
+    """Read static local solar-system security status (no RPC) from client map cache."""
+    sys_int = _coerce_optional_int(sys_id)
+    if sys_int is None or sys_int <= 0:
+        return None
+    try:
+        cfg_obj = getattr(__builtin__, "cfg", None)
+        if cfg_obj is not None:
+            for tbl_name in ("mapSystemCache", "solarsystems"):
+                tbl = getattr(cfg_obj, tbl_name, None)
+                if tbl is None:
+                    continue
+                rec = None
+                try:
+                    if hasattr(tbl, "GetIfExists"):
+                        rec = tbl.GetIfExists(sys_int)
+                    elif hasattr(tbl, "get"):
+                        rec = tbl.get(sys_int)
+                    elif sys_int in tbl:
+                        rec = tbl[sys_int]
+                except Exception:
+                    rec = None
+                if rec is not None:
+                    raw_s = rec.get("securityStatus") if isinstance(rec, dict) else getattr(rec, "securityStatus", None)
+                    val_s = _coerce_finite_float(raw_s)
+                    if val_s is not None and -1.5 <= val_s <= 1.5:
+                        return round(val_s, 4)
+    except Exception:
+        pass
+    try:
+        map_svc = getattr(sm, "services", {}).get("map") if sm is not None else None
+        if map_svc is not None and hasattr(map_svc, "GetSecurityStatus"):
+            val_m = _coerce_finite_float(map_svc.GetSecurityStatus(sys_int))
+            if val_m is not None and -1.5 <= val_m <= 1.5:
+                return round(val_m, 4)
+    except Exception:
+        pass
+    return None
+
+
 def _get_state_snapshot(sm):
     global _LAST_OBSERVED_SEQ
     _ensure_windowed_mode(sm)
@@ -5717,6 +5759,9 @@ def _get_state_snapshot(sm):
     space_info = {"in_space": False}
     if sess_dict.get("solarsystemid") and not sess_dict.get("stationid") and not sess_dict.get("structureid"):
         space_info["in_space"] = True
+        sys_sec = _sample_static_system_security(sm, sess_dict.get("solarsystemid"))
+        if sys_sec is not None:
+            space_info["security_status"] = sys_sec
         space_info["ego"] = _sample_ego_warp_state(sm)
         nearby = []
         slims_by_id = {}
@@ -6131,6 +6176,9 @@ def _get_state_snapshot(sm):
             hangar_seen = False
             hangar_items = []
             hangar_containers = set()
+            deliveries_seen = False
+            deliveries_items = []
+            docked_extra_by_loc = {}
             payload_by_key = {}
             ship_bay_explicit_items = {}
             ship_bay_unified_items = {}
@@ -6236,6 +6284,15 @@ def _get_state_snapshot(sm):
                             hangar_items.append(it)
                         elif flag_k is None and _item_flag_id(it) == 4:
                             hangar_items.append(it)
+                elif loc_k in st_locs and flag_k == 62:
+                    if listed_flags is not None and None not in listed_flags and 62 not in listed_flags:
+                        continue
+                    deliveries_seen = True
+                    for it in item_vals:
+                        if _item_flag_id(it) in (None, 62):
+                            deliveries_items.append(it)
+                elif loc_k is not None and loc_k != ship_id_i:
+                    docked_extra_by_loc.setdefault(loc_k, []).extend(list(item_vals))
 
             def _dedup_inv_items(raw_list):
                 deduped = []
@@ -6460,7 +6517,7 @@ def _get_state_snapshot(sm):
                     drone_raw = ship_bay_explicit_items.get(87) if (87 in ship_bay_explicit_items) else ship_bay_unified_items.get(87)
                     drone_list = _dedup_inv_items(drone_raw or [])
                     d_cap, d_used = (
-                        _collect_cached_bay_capacity(87, drone_raw, "droneCapacity", 283)
+                        _collect_cached_bay_capacity(87, drone_list, "droneCapacity", 283)
                         if drone_seen
                         else (None, None)
                     )
@@ -6480,7 +6537,7 @@ def _get_state_snapshot(sm):
                         sb_attr = (
                             ("shipMaintenanceBayCapacity", 908) if sb_flag == 90 else (("fleetHangarCapacity", 912) if sb_flag == 155 else (None, None))
                         )
-                        sb_cap, sb_used = _collect_cached_bay_capacity(sb_flag, sb_raw, sb_attr[0], sb_attr[1])
+                        sb_cap, sb_used = _collect_cached_bay_capacity(sb_flag, sb_list, sb_attr[0], sb_attr[1])
                         if sb_cap is not None and sb_used is not None and sb_cap >= 0.0 and sb_used >= 0.0:
                             special_bays_out[str(sb_flag)] = {
                                 "flag_id": int(sb_flag),
@@ -6521,12 +6578,54 @@ def _get_state_snapshot(sm):
                 inventory_state["hangar_has_corvette"] = bool(237 in h_ship_gids)
 
             # Bounded item metadata index for cached ship cargo/bays and station hangar items.
-            item_meta = {}
-            all_meta_items = list(cargo_list)
+            docked_sub_items = []
+            docked_has_unscanned = False
             if hangar_seen:
-                all_meta_items.extend(hangar_list)
+                deliv_list = _dedup_inv_items(deliveries_items)
+                if not deliveries_seen:
+                    docked_has_unscanned = True
+                corpid_i = _coerce_optional_int(getattr(sess_live, "corpid", None))
+                if corpid_i is None or corpid_i >= 2000000:
+                    docked_has_unscanned = True
+                bfs_queue = list(hangar_list) + list(deliv_list)
+                visited_sub_locs = set()
+                while bfs_queue:
+                    chk_it = bfs_queue.pop(0)
+                    chk_iid = _item_id(chk_it)
+                    chk_cat = _item_category_id(chk_it)
+                    chk_tid = _coerce_optional_int(
+                        chk_it.get("typeID") if isinstance(chk_it, dict) else getattr(chk_it, "typeID", None)
+                    )
+                    chk_sing = bool(
+                        chk_it.get("singleton") if isinstance(chk_it, dict) else getattr(chk_it, "singleton", None)
+                    ) or ((_coerce_optional_int(chk_it.get("quantity") if isinstance(chk_it, dict) else getattr(chk_it, "quantity", None)) or 0) < 0)
+                    needs_sub = bool(
+                        chk_cat == 2
+                        or chk_tid == 27
+                        or (chk_cat == 6 and chk_iid != ship_id_i and chk_sing)
+                    )
+                    if not needs_sub or chk_iid is None:
+                        continue
+                    if chk_iid in docked_extra_by_loc:
+                        if chk_iid not in visited_sub_locs:
+                            visited_sub_locs.add(chk_iid)
+                            sub_vals = _dedup_inv_items(docked_extra_by_loc[chk_iid])
+                            docked_sub_items.extend(sub_vals)
+                            bfs_queue.extend(sub_vals)
+                    else:
+                        docked_has_unscanned = True
+            else:
+                deliv_list = []
+
+            item_meta = {}
+            raw_meta_items = list(cargo_list)
+            if hangar_seen:
+                raw_meta_items.extend(hangar_list)
+                raw_meta_items.extend(deliv_list)
+                raw_meta_items.extend(docked_sub_items)
             for b_fl in sorted(set(ship_bay_explicit_items.keys()) | set(ship_bay_unified_items.keys())):
-                all_meta_items.extend(_dedup_inv_items((ship_bay_explicit_items.get(b_fl) or ship_bay_unified_items.get(b_fl) or [])))
+                raw_meta_items.extend(_dedup_inv_items((ship_bay_explicit_items.get(b_fl) or ship_bay_unified_items.get(b_fl) or [])))
+            all_meta_items = _dedup_inv_items(raw_meta_items)
             g_svc_im = getattr(sm, "services", {}).get("godma")
             g_mgr_im = getattr(g_svc_im, "stateManager", None) if g_svc_im is not None else None
             cdi_im = getattr(sm, "services", {}).get("clientDogmaIM")
@@ -6570,6 +6669,8 @@ def _get_state_snapshot(sm):
             if item_meta or hangar_seen or explicit_cargo_seen or unified_cargo_seen:
                 inventory_state["item_metadata_truncated"] = bool(len(all_meta_items) > 120)
                 inventory_state["item_metadata_by_id"] = item_meta
+            if hangar_seen:
+                inventory_state["station_inventory_complete"] = bool((not docked_has_unscanned) and (len(all_meta_items) <= 120))
     except Exception:
         pass
 

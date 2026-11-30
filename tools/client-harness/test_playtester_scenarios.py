@@ -260,10 +260,41 @@ class TestScenarioChecks(unittest.TestCase):
         }
         post_full_fit = {
             **post,
-            "ship_state": {"hi_slots": 2, "modules": [{"item_id": 1, "flag_id": 27}, {"item_id": 2, "flag_id": 28}]},
+            "ship_state": {
+                "hi_slots": 2,
+                "med_slots": 0,
+                "low_slots": 0,
+                "rig_slots": 0,
+                "modules": [{"item_id": 1, "flag_id": 27}, {"item_id": 2, "flag_id": 28}],
+            },
         }
         ok6, fail_k6, msg6 = playtester.evaluate_scenario_checks({"no_client_exception": True}, pre, post_full_fit, fr_benign_fit)
         self.assertTrue(ok6, (fail_k6, msg6))
+        # Fail closed when core rack capacities are incomplete/partial (#1539 Track 3c BF-T3C-R2-03)
+        post_partial_fit = {
+            **post,
+            "ship_state": {"hi_slots": 2, "modules": [{"item_id": 1, "flag_id": 27}, {"item_id": 2, "flag_id": 28}]},
+        }
+        ok6_partial, fail_k6_partial, _ = playtester.evaluate_scenario_checks({"no_client_exception": True}, pre, post_partial_fit, fr_benign_fit)
+        self.assertFalse(ok6_partial)
+        self.assertEqual(fail_k6_partial, "no_client_exception")
+        # Fail closed on non-slot FittingValidationFailed even when all racks are full (#1539 Track 3c BF-T3C-R2-03)
+        fr_non_slot_fit = {
+            "action_ok": True,
+            "flight_recorder": {
+                "macho_calls": [],
+                "log_exceptions": [{
+                    "headline": "Unhandled exception in <TaskletExt ctxt='fittingSlotController.OnDropData'>",
+                    "trace": (
+                        '  File "eve/client/script/ui/shared/fitting/fittingSlotController.py", line 10, in OnDropData\n'
+                        "UserError: ('CustomInfo', {'info': 'FittingValidationFailed: Rig size mismatch'})\n"
+                    ),
+                }],
+            },
+        }
+        ok6_nonslot, fail_k6_nonslot, _ = playtester.evaluate_scenario_checks({"no_client_exception": True}, pre, post_full_fit, fr_non_slot_fit)
+        self.assertFalse(ok6_nonslot)
+        self.assertEqual(fail_k6_nonslot, "no_client_exception")
         # Fail closed when another rack has open capacity and rack isn't narrowed (#1539 Track 3c BF-T3C-03)
         post_open_med = {
             **post,
@@ -1017,7 +1048,13 @@ class TestScenarioReviewFixes(unittest.TestCase):
                         "client_build": "9990001",
                         "session": {"charid": 90000001},
                         "inventory_state": {"cargo_capacity_m3": 100.0, "cargo_used_m3": 100.0, "cargo_free_m3": 0.0},
-                        "ship_state": {"hi_slots": 2, "modules": [{"item_id": 1, "flag_id": 27}, {"item_id": 2, "flag_id": 28}]},
+                        "ship_state": {
+                            "hi_slots": 2,
+                            "med_slots": 0,
+                            "low_slots": 0,
+                            "rig_slots": 0,
+                            "modules": [{"item_id": 1, "flag_id": 27}, {"item_id": 2, "flag_id": 28}],
+                        },
                     },
                     "flight_recorder": {"macho_calls": [], "scatters_observed": [], "log_exceptions": [], "quasar_errors": [], "macho_exceptions": []},
                 }
@@ -1108,7 +1145,13 @@ class TestScenarioReviewFixes(unittest.TestCase):
                         "client_build": "9990001",
                         "session": {"charid": 90000001},
                         "inventory_state": {"cargo_capacity_m3": 100.0, "cargo_used_m3": 100.0, "cargo_free_m3": 0.0},
-                        "ship_state": {"hi_slots": 2, "modules": [{"item_id": 1, "flag_id": 27}, {"item_id": 2, "flag_id": 28}]},
+                        "ship_state": {
+                            "hi_slots": 2,
+                            "med_slots": 0,
+                            "low_slots": 0,
+                            "rig_slots": 0,
+                            "modules": [{"item_id": 1, "flag_id": 27}, {"item_id": 2, "flag_id": 28}],
+                        },
                     },
                     "flight_recorder": {"macho_calls": [], "scatters_observed": [], "log_exceptions": [], "quasar_errors": [], "macho_exceptions": []},
                 }
