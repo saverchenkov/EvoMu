@@ -3217,3 +3217,583 @@ async fn dead_live_flush_shutdown_probes_exposes_cold_probes_while_cmd_rx_open()
     let _ = reg.stop_system(JITA_SYSTEM_ID).await;
     assert!(reg.get_scanner_probe(998_820).is_some() && reg.snapshot_all_moon_probes().iter().any(|p| p.probe_id == 998_821));
 }
+
+fn make_g3r_npc_entity(
+    ball_id: i64,
+    type_id: u32,
+    faction_id: u32,
+    spawn_group_id: u32,
+    spawn_pos: DVec3,
+) -> crate::combat::npc_ai::NpcCombatEntity {
+    crate::combat::npc_ai::NpcCombatEntity {
+        ball_id,
+        type_id,
+        faction_id,
+        state: crate::combat::npc_ai::NpcAiState::Idle,
+        spawn_group_id,
+        spawn_pos,
+        target_id: None,
+        bounty_isk: 25_000.0,
+        optimal_range: 5_000.0,
+        orbit_range: 2_500.0,
+        base_dps: 50.0,
+        damage_vector: eve_destiny::DamageVector::new(12.5, 12.5, 12.5, 12.5),
+        last_attack_tick: 0,
+        has_shield_rep: false,
+        has_armor_rep: false,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g3r_eviction_keeps_cooldowns_across_stop_and_rewake() {
+    let mut sde = eve_sde::SdeRegistry::with_canonical_seed();
+    let sys_id = JITA_SYSTEM_ID;
+    if !sde.celestials_in_system(sys_id).iter().any(|c| c.group_id == 9) {
+        Arc::make_mut(&mut sde.celestials_by_system)
+            .entry(sys_id)
+            .or_default()
+            .push(eve_sde::CelestialInfo {
+                celestial_id: 40_000_991,
+                solar_system_id: sys_id,
+                type_id: 15,
+                group_id: 9,
+                name: "Jita Test Asteroid Belt 1".to_string(),
+                radius: 1_000.0,
+                position: DVec3::new(120_000.0, 0.0, 0.0),
+                orbit_id: None,
+                orbit_index: None,
+                celestial_index: Some(1),
+            });
+    }
+    if sde.npc_spawn_groups.is_empty() {
+        sde.npc_spawn_groups.insert(
+            991_001,
+            eve_sde::NpcSpawnGroupInfo {
+                spawn_group_id: 991_001,
+                faction_id: 500_010,
+                ship_class: 1,
+                group_id: 550,
+                group_name: "Asteroid Guristas Frigate".to_string(),
+                npc_type_ids: vec![597],
+            },
+        );
+    }
+    let db = Arc::new(eve_db::WorldRepository::with_demo_seed());
+    let ctx = crate::router::ServerContext::with_sde_and_repository(Arc::new(sde), db);
+
+    let t0 = 1_750_000_000_u64;
+    let h1 = ctx
+        .systems
+        .wake_for_session_arrival_async(sys_id, SessionArrivalWakeReason::Undock)
+        .await
+        .expect("wake gen 1");
+    let (planned0, _) = h1
+        .npc_spawns_plan_belt_rats(t0, false, false, None, false, false, false)
+        .await
+        .expect("initial belt rat plan");
+    let (sg_id, sg_info, belt_pos) = planned0.first().cloned().expect("Belt 0 group planned");
+    let npc_tid = sg_info.npc_type_ids.first().copied().unwrap_or(597);
+    let npc_id = 88_900_101_i64;
+    assert!(
+        h1.npc_spawns_commit_entities(vec![(
+            npc_id,
+            make_g3r_npc_entity(npc_id, npc_tid, sg_info.faction_id, sg_id, belt_pos),
+        )])
+        .await
+    );
+    assert!(h1.view().npc_spawn_entity_ids.contains(&npc_id));
+
+    let killed = h1.npc_spawns_remove_and_cooldown(npc_id, t0).await;
+    assert!(killed.is_some(), "tracked belt rat kill must remove entity and record cooldown");
+    assert!(!h1.view().npc_spawn_entity_ids.contains(&npc_id));
+
+    // Evict system: cooldown state must be parked in SystemRegistry without dropping cooldowns.
+    drop(h1);
+    assert!(ctx.systems.stop_system(sys_id).await);
+    assert_eq!(ctx.systems.system_lifecycle_state(sys_id), SystemLifecycleState::Cold);
+
+    // Re-wake before 1200s expires: killed Belt 0 group must stay on cooldown.
+    let h2 = ctx
+        .systems
+        .wake_for_session_arrival_async(sys_id, SessionArrivalWakeReason::Undock)
+        .await
+        .expect("wake gen 2 before cooldown expires");
+    let (planned_early, _) = h2
+        .npc_spawns_plan_belt_rats(t0 + 300, false, false, None, false, false, false)
+        .await
+        .expect("belt plan before 1200s");
+    assert!(
+        !planned_early
+            .iter()
+            .any(|(gid, _, pos)| *gid == sg_id && pos.distance(belt_pos) < 1.0),
+        "eviction and re-wake before 1200s must keep Belt 0 group {sg_id} on cooldown"
+    );
+
+    // Evict again and re-wake once 1200s have elapsed: Belt 0 group must respawn cleanly.
+    drop(h2);
+    assert!(ctx.systems.stop_system(sys_id).await);
+    let h3 = ctx
+        .systems
+        .wake_for_session_arrival_async(sys_id, SessionArrivalWakeReason::Undock)
+        .await
+        .expect("wake gen 3 after cooldown expires");
+    let (planned_ready, _) = h3
+        .npc_spawns_plan_belt_rats(t0 + 1_200, false, false, None, false, false, false)
+        .await
+        .expect("belt plan after 1200s");
+    assert!(
+        planned_ready
+            .iter()
+            .any(|(gid, _, pos)| *gid == sg_id && pos.distance(belt_pos) < 1.0),
+        "Belt 0 group {sg_id} must respawn once 1200s have elapsed after eviction"
+    );
+    drop(h3);
+    assert!(ctx.systems.stop_system(sys_id).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g3r_stopped_and_dead_actor_ops_return_none_or_false_promptly() {
+    let db = Arc::new(eve_db::WorldRepository::new_empty());
+    let reg = new_test_registry_with_db(db);
+    let sys_id = JITA_SYSTEM_ID;
+    let h = reg
+        .wake_for_session_arrival_async(sys_id, SessionArrivalWakeReason::Undock)
+        .await
+        .expect("wake system");
+    let stale_handle = h.clone();
+    drop(h);
+    assert!(reg.stop_system(sys_id).await);
+    assert_eq!(reg.system_lifecycle_state(sys_id), SystemLifecycleState::Cold);
+
+    for (label, dead_h) in [("stopped", stale_handle), ("dummy_dead", dummy_system_handle(0))] {
+        assert!(
+            dead_h
+                .npc_spawns_plan_belt_rats(1_750_000_000, false, false, None, false, false, false)
+                .await
+                .is_none(),
+            "{label}: npc_spawns_plan_belt_rats must return None"
+        );
+        assert!(
+            !dead_h
+                .npc_spawns_commit_entities(vec![(
+                    991_101,
+                    make_g3r_npc_entity(991_101, 597, 500_010, 1, DVec3::ZERO),
+                )])
+                .await,
+            "{label}: npc_spawns_commit_entities must return false"
+        );
+        assert!(
+            dead_h
+                .npc_spawns_plan_ai_step_sync(HashSet::new(), HashMap::new(), Vec::new(), 1, 1.0)
+                .is_none(),
+            "{label}: npc_spawns_plan_ai_step_sync must return None"
+        );
+        assert!(
+            dead_h
+                .npc_spawns_apply_ai_cleanup_sync(Vec::new(), Vec::new(), 1_750_000_000)
+                .is_none(),
+            "{label}: npc_spawns_apply_ai_cleanup_sync must return None"
+        );
+        assert!(
+            dead_h
+                .npc_spawns_remove_and_cooldown(991_101, 1_750_000_000)
+                .await
+                .is_none(),
+            "{label}: npc_spawns_remove_and_cooldown must return None"
+        );
+        assert!(
+            dead_h
+                .npc_spawns_remove_and_cooldown_sync(991_101, 1_750_000_000)
+                .is_none(),
+            "{label}: npc_spawns_remove_and_cooldown_sync must return None"
+        );
+        assert!(
+            dead_h
+                .npc_spawns_remove_with_group_respawn(991_101, 1_750_001_200)
+                .await
+                .is_none(),
+            "{label}: npc_spawns_remove_with_group_respawn must return None"
+        );
+        assert!(
+            !dead_h.npc_spawns_remove_entities(vec![991_101]).await,
+            "{label}: npc_spawns_remove_entities must return false"
+        );
+    }
+    assert_eq!(reg.system_lifecycle_state(sys_id), SystemLifecycleState::Cold);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g3r_stop_racing_npc_spawns_ops_deterministic() {
+    struct GateRelease(Arc<TestGate>);
+    impl Drop for GateRelease {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    let db = Arc::new(eve_db::WorldRepository::new_empty());
+    let ctx = crate::router::ServerContext::with_repository(db);
+    let reg = &ctx.systems;
+    let sys_id = JITA_SYSTEM_ID;
+    let npc_accepted = 991_201_i64;
+    let npc_late_handle = 991_202_i64;
+    let npc_late_raw = 991_203_i64;
+
+    // Part A: Op queued into actor FIFO before ShutdownActor executes and is reflected in parked_npc_spawns.
+    let h1 = reg
+        .wake_for_session_arrival_async(sys_id, SessionArrivalWakeReason::Undock)
+        .await
+        .expect("wake part A");
+    let loop_gate = TestGate::new();
+    let loop_rel = GateRelease(Arc::clone(&loop_gate));
+    let loop_hook = Arc::clone(&loop_gate);
+    let loop_wait = Arc::clone(&loop_gate);
+    let h1_block = h1.clone();
+    let block_fut = tokio::spawn(async move {
+        h1_block
+            .test_with_actor_state_mut_async(move |_| loop_hook.enter_and_wait())
+            .await;
+    });
+    tokio::task::spawn_blocking(move || loop_wait.wait_until_entered())
+        .await
+        .unwrap();
+
+    let (commit_tx, commit_rx) = tokio::sync::oneshot::channel();
+    h1.cmd_tx
+        .send(SystemCommand::NpcSpawnsCommitEntities {
+            entities: vec![(
+                npc_accepted,
+                make_g3r_npc_entity(npc_accepted, 597, 500_010, 7, DVec3::ZERO),
+            )],
+            reply: commit_tx,
+        })
+        .await
+        .unwrap();
+    let (s1_tx, s1_rx) = tokio::sync::oneshot::channel();
+    h1.cmd_tx
+        .send(SystemCommand::ShutdownActor { reply: s1_tx })
+        .await
+        .unwrap();
+    drop(loop_rel);
+    block_fut.await.unwrap();
+    assert!(
+        commit_rx.await.is_ok(),
+        "pre-ShutdownActor CommitEntities must execute before loop exit"
+    );
+    let _ = s1_rx.await;
+    drop(h1);
+    let _ = reg.stop_system(sys_id).await;
+    assert_eq!(reg.system_lifecycle_state(sys_id), SystemLifecycleState::Cold);
+    assert!(reg.npc_spawn_entity_tracked(sys_id, npc_accepted));
+    assert_eq!(
+        crate::combat::npc_ai::npc_test_helpers::with_npc_spawn_manager(&ctx, sys_id, |m| {
+            m.entities.contains_key(&npc_accepted)
+        }),
+        Some(true)
+    );
+
+    // Part B: Ops arriving after actor loop exits reject promptly and never touch already-dropped state.
+    let h2 = reg
+        .wake_for_session_arrival_async(sys_id, SessionArrivalWakeReason::Undock)
+        .await
+        .expect("wake part B");
+    assert!(h2.view().npc_spawn_entity_ids.contains(&npc_accepted));
+    let flush_gate = TestGate::new();
+    let flush_rel = GateRelease(Arc::clone(&flush_gate));
+    let (flush_h, flush_w) = (Arc::clone(&flush_gate), Arc::clone(&flush_gate));
+    reg.set_after_shutdown_view_clear_hook_for_test(Some(Arc::new(move |_| {
+        flush_h.enter_and_wait()
+    })));
+    let (s2_tx, s2_rx) = tokio::sync::oneshot::channel();
+    h2.cmd_tx
+        .send(SystemCommand::ShutdownActor { reply: s2_tx })
+        .await
+        .unwrap();
+    tokio::task::spawn_blocking(move || flush_w.wait_until_entered())
+        .await
+        .unwrap();
+    assert!(h2
+        .actor_shutting_down
+        .load(std::sync::atomic::Ordering::Acquire));
+    assert!(
+        !h2.npc_spawns_commit_entities(vec![(
+            npc_late_handle,
+            make_g3r_npc_entity(npc_late_handle, 597, 500_010, 7, DVec3::ZERO),
+        )])
+        .await,
+        "handle commit after loop exit must return false promptly"
+    );
+    assert!(
+        h2.npc_spawns_remove_and_cooldown(npc_accepted, 1_750_000_000)
+            .await
+            .is_none(),
+        "handle remove after loop exit must return None promptly"
+    );
+    let (late_tx, late_rx) = tokio::sync::oneshot::channel();
+    h2.cmd_tx
+        .send(SystemCommand::NpcSpawnsCommitEntities {
+            entities: vec![(
+                npc_late_raw,
+                make_g3r_npc_entity(npc_late_raw, 597, 500_010, 7, DVec3::ZERO),
+            )],
+            reply: late_tx,
+        })
+        .await
+        .unwrap();
+    drop(flush_rel);
+    let _ = s2_rx.await;
+    assert!(
+        late_rx.await.is_err(),
+        "post-loop command queued before cmd_rx close must be rejected without running"
+    );
+    drop(h2);
+    let _ = reg.stop_system(sys_id).await;
+    assert_eq!(
+        crate::combat::npc_ai::npc_test_helpers::with_npc_spawn_manager(&ctx, sys_id, |m| (
+            m.entities.contains_key(&npc_accepted),
+            !m.entities.contains_key(&npc_late_handle),
+            !m.entities.contains_key(&npc_late_raw),
+        )),
+        Some((true, true, true))
+    );
+
+    // Part C: Unwind (Drop for ActorOwnedState) still parks accepted entity before clearing view.
+    let (u_tx, u_rx) = tokio::sync::oneshot::channel();
+    let reg_u = Arc::clone(reg);
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let h = rt
+            .block_on(reg_u.wake_for_session_arrival_async(sys_id, SessionArrivalWakeReason::Undock))
+            .unwrap();
+        let _ = u_tx.send((rt, h));
+    });
+    let (rt_u, h_u) = u_rx.await.unwrap();
+    assert!(h_u.view().npc_spawn_entity_ids.contains(&npc_accepted));
+    let unwind_gate = TestGate::new();
+    let unwind_rel = GateRelease(Arc::clone(&unwind_gate));
+    let (unwind_h, unwind_w) = (Arc::clone(&unwind_gate), Arc::clone(&unwind_gate));
+    reg.set_after_shutdown_view_clear_hook_for_test(Some(Arc::new(move |_| {
+        unwind_h.enter_and_wait()
+    })));
+    let drop_u = tokio::task::spawn_blocking(move || {
+        std::thread::spawn(move || drop(rt_u)).join().unwrap()
+    });
+    tokio::task::spawn_blocking(move || unwind_w.wait_until_entered())
+        .await
+        .unwrap();
+    assert!(h_u.view().npc_spawn_entity_ids.is_empty());
+    assert!(reg.npc_spawn_entity_tracked(sys_id, npc_accepted));
+    drop(unwind_rel);
+    drop_u.await.unwrap();
+    assert!(!h_u.probes_flushed_gate.is_pending());
+    drop(h_u);
+    let _ = reg.stop_system(sys_id).await;
+    assert!(reg.npc_spawn_entity_tracked(sys_id, npc_accepted));
+}
+
+#[test]
+fn g3r_no_cold_wake_for_npc_paths() {
+    let ctx = crate::router::ServerContext::with_repository(Arc::new(
+        eve_db::WorldRepository::new_empty(),
+    ));
+    let cold_sys = 30_002_187_u32;
+    let npc_ball_id = 991_301_i64;
+
+    let before_summary = crate::ops_telemetry::compute_startup_presence_summary(&ctx, 1);
+
+    let mut mgr = crate::combat::npc_ai::NpcSpawnManager::new();
+    mgr.entities.insert(
+        npc_ball_id,
+        make_g3r_npc_entity(npc_ball_id, 597, 500_010, 12, DVec3::ZERO),
+    );
+    crate::combat::npc_ai::npc_test_helpers::insert_npc_spawn_manager(&ctx, cold_sys, mgr);
+    assert_eq!(ctx.systems.system_lifecycle_state(cold_sys), SystemLifecycleState::Cold);
+    assert!(!ctx.systems.is_system_loaded(cold_sys));
+
+    // 1. Synchronous AI step on Cold system.
+    crate::combat::npc_ai::step_system_npc_spawns_ai_sync(&ctx, cold_sys, 10, 1.0);
+    // 2. Tracked NPC destruction hook on Cold system.
+    assert!(crate::combat::npc_ai::handle_tracked_npc_destroyed_sync(
+        &ctx,
+        cold_sys,
+        npc_ball_id,
+        90_000_001,
+        1_750_000_000,
+        crate::combat::npc_ai::NpcDestroyedOptions::default(),
+    )
+    .is_none());
+    // 3. Telemetry summary includes parked entity without waking Cold system.
+    let after_summary = crate::ops_telemetry::compute_startup_presence_summary(&ctx, 2);
+    assert_eq!(
+        after_summary.npc_entities_live,
+        before_summary.npc_entities_live + 1
+    );
+    // 4. Entosis military-index kill check sees parked entity without waking Cold system.
+    crate::services::sov_gameplay_entosis::record_rat_kill_military_index(
+        &ctx,
+        cold_sys,
+        npc_ball_id,
+        0,
+        false,
+    );
+    assert!(ctx.db.with_snapshot(|snap| {
+        snap.system_kill_events
+            .iter()
+            .any(|e| e.solar_system_id == cold_sys && e.npc_kills == 1)
+    }));
+
+    // Verify zero live slot created and parked entity intact.
+    assert_eq!(ctx.systems.system_lifecycle_state(cold_sys), SystemLifecycleState::Cold);
+    assert!(!ctx.systems.is_system_loaded(cold_sys));
+    assert!(ctx.systems.read_systems_slot_map().get(&cold_sys).is_none());
+    assert!(ctx.systems.npc_spawn_entity_tracked(cold_sys, npc_ball_id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g3r_read_your_writes_npc_spawn_entity_ids_view() {
+    let db = Arc::new(eve_db::WorldRepository::new_empty());
+    let reg = new_test_registry_with_db(db);
+    let sys_id = JITA_SYSTEM_ID;
+    let h = reg
+        .wake_for_session_arrival_async(sys_id, SessionArrivalWakeReason::Undock)
+        .await
+        .expect("wake system");
+    assert!(h.view().npc_spawn_entity_ids.is_empty());
+
+    let (e1, e2, e3, e4) = (991_401_i64, 991_402_i64, 991_403_i64, 991_404_i64);
+    assert!(
+        h.npc_spawns_commit_entities(vec![
+            (e1, make_g3r_npc_entity(e1, 597, 500_010, 1, DVec3::ZERO)),
+            (e2, make_g3r_npc_entity(e2, 597, 500_010, 2, DVec3::ZERO)),
+            (e3, make_g3r_npc_entity(e3, 597, 500_010, 3, DVec3::ZERO)),
+            (e4, make_g3r_npc_entity(e4, 597, 500_010, 4, DVec3::ZERO)),
+        ])
+        .await
+    );
+    let v_after_commit = h.view().npc_spawn_entity_ids;
+    assert_eq!(v_after_commit.len(), 4);
+    for id in [e1, e2, e3, e4] {
+        assert!(v_after_commit.contains(&id), "view must reflect committed entity {id} immediately");
+    }
+
+    assert!(h.npc_spawns_remove_and_cooldown(e1, 1_750_000_000).await.is_some());
+    assert!(!h.view().npc_spawn_entity_ids.contains(&e1));
+    assert!(h.view().npc_spawn_entity_ids.contains(&e2));
+
+    assert!(h.npc_spawns_remove_with_group_respawn(e2, 1_750_001_200).await.is_some());
+    assert!(!h.view().npc_spawn_entity_ids.contains(&e2));
+
+    assert!(h.npc_spawns_remove_entities(vec![e3]).await);
+    assert!(!h.view().npc_spawn_entity_ids.contains(&e3));
+
+    assert!(h
+        .npc_spawns_apply_ai_cleanup_sync(vec![e4], Vec::new(), 1_750_000_000)
+        .is_some());
+    assert!(h.view().npc_spawn_entity_ids.is_empty());
+
+    drop(h);
+    assert!(reg.stop_system(sys_id).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g3r_test_helpers_live_and_parked_parity_and_caller_thread() {
+    use crate::combat::npc_ai::npc_test_helpers::{
+        insert_npc_spawn_manager, with_mut_npc_spawn_manager, with_npc_spawn_manager,
+        with_or_insert_npc_spawn_manager,
+    };
+
+    let ctx = crate::router::ServerContext::with_repository(Arc::new(
+        eve_db::WorldRepository::with_demo_seed(),
+    ));
+    let cold_sys = 30_002_187_u32;
+    let live_sys = JITA_SYSTEM_ID;
+    let empty_sys = 30_002_659_u32;
+    let caller_tid = std::thread::current().id();
+
+    let h_live = ctx
+        .systems
+        .wake_for_session_arrival_async(live_sys, SessionArrivalWakeReason::Undock)
+        .await
+        .expect("wake live_sys");
+
+    for (is_live, sys_id, base_id) in [(false, cold_sys, 991_500_i64), (true, live_sys, 991_600_i64)] {
+        assert!(with_npc_spawn_manager(&ctx, sys_id, |_| ()).is_none());
+        assert!(with_mut_npc_spawn_manager(&ctx, sys_id, |_| ()).is_none());
+
+        let (e1, e2, e3) = (base_id + 1, base_id + 2, base_id + 3);
+        let init_ret = with_or_insert_npc_spawn_manager(&ctx, sys_id, |mgr| {
+            assert_eq!(std::thread::current().id(), caller_tid, "R5: closure must run on caller thread");
+            // Prove closures borrowing `&ctx` can access `ctx.db` cleanly while holding no actor/registry locks.
+            let char_count = ctx.db.with_snapshot(|s| s.characters.len());
+            mgr.entities
+                .insert(e1, make_g3r_npc_entity(e1, 597, 500_010, 10, DVec3::ZERO));
+            mgr.respawn_timers.insert((sys_id, 10), 12_345 + char_count as u64);
+            char_count
+        });
+        assert!(init_ret > 0);
+        if is_live {
+            assert!(h_live.view().npc_spawn_entity_ids.contains(&e1));
+        }
+
+        let snap = with_npc_spawn_manager(&ctx, sys_id, |mgr| {
+            assert_eq!(std::thread::current().id(), caller_tid);
+            (mgr.entities.len(), mgr.respawn_timers.get(&(sys_id, 10)).copied())
+        });
+        assert_eq!(snap, Some((1, Some(12_345 + init_ret as u64))));
+
+        let mut_ret = with_mut_npc_spawn_manager(&ctx, sys_id, |mgr| {
+            assert_eq!(std::thread::current().id(), caller_tid);
+            mgr.entities
+                .insert(e2, make_g3r_npc_entity(e2, 597, 500_010, 11, DVec3::ZERO));
+            mgr.entities.len()
+        });
+        assert_eq!(mut_ret, Some(2));
+        if is_live {
+            assert!(h_live.view().npc_spawn_entity_ids.contains(&e2));
+        }
+
+        let mut replacement = crate::combat::npc_ai::NpcSpawnManager::new();
+        replacement
+            .entities
+            .insert(e3, make_g3r_npc_entity(e3, 597, 500_010, 12, DVec3::ZERO));
+        insert_npc_spawn_manager(&ctx, sys_id, replacement);
+        let after_insert = with_npc_spawn_manager(&ctx, sys_id, |mgr| {
+            assert_eq!(std::thread::current().id(), caller_tid);
+            (mgr.entities.contains_key(&e3), !mgr.entities.contains_key(&e1))
+        });
+        assert_eq!(after_insert, Some((true, true)));
+        if is_live {
+            assert!(h_live.view().npc_spawn_entity_ids.contains(&e3));
+            assert!(!h_live.view().npc_spawn_entity_ids.contains(&e1));
+        } else {
+            assert_eq!(ctx.systems.system_lifecycle_state(cold_sys), SystemLifecycleState::Cold);
+        }
+    }
+
+    // Empty NpcSpawnManager must NOT be parked on eviction (R2).
+    let h_empty = ctx
+        .systems
+        .wake_for_session_arrival_async(empty_sys, SessionArrivalWakeReason::Undock)
+        .await
+        .expect("wake empty_sys");
+    insert_npc_spawn_manager(&ctx, empty_sys, crate::combat::npc_ai::NpcSpawnManager::new());
+    assert!(with_npc_spawn_manager(&ctx, empty_sys, |m| m.is_empty()) == Some(true));
+    drop(h_empty);
+    assert!(ctx.systems.stop_system(empty_sys).await);
+    assert!(
+        !ctx.systems
+            .parked_npc_spawns
+            .read()
+            .unwrap()
+            .contains_key(&empty_sys),
+        "R2: eviction must skip parking when all 5 NpcSpawnManager maps are empty"
+    );
+
+    drop(h_live);
+    assert!(ctx.systems.stop_system(live_sys).await);
+    assert!(ctx.systems.npc_spawn_entity_tracked(live_sys, 991_603));
+}
