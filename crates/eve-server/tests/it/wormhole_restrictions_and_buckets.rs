@@ -529,7 +529,7 @@ async fn test_wormhole_restrictions_and_buckets() {
     assert_eq!(pol_rep, PyRep::None);
 
     // Live query of wormhole stage/bucket metadata via scanMgr.GetSystemScanMgr:
-    let scan_rep = ctx
+    let scan_bound = ctx
         .dispatch_rpc(
             &mut sess,
             "scanMgr",
@@ -541,6 +541,13 @@ async fn test_wormhole_restrictions_and_buckets() {
         )
         .await
         .expect("scanMgr.GetSystemScanMgr");
+    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_bound).is_some());
+    let scan_rep = eve_server::services::space_probe_scanning::get_system_scan_summary_for_test(
+        &ctx,
+        sess.character_id.unwrap_or(90_000_001),
+        30_000_142,
+    )
+    .await;
     let sig_kv = scan_rep
         .dict_get("signatures")
         .and_then(|s| match s {

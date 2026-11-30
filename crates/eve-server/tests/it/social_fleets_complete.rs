@@ -745,7 +745,14 @@ async fn test_so6_wormholes_polarization_lifetime_mass_and_thera() {
             s.signal_strength = 1.0;
         }
     });
-    let thera_scan = ctx.dispatch_rpc(&mut sess, "scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(31_000_005)], &kw, None).await.expect("GetSystemScanMgr in Thera");
+    let thera_scan_bound = ctx.dispatch_rpc(&mut sess, "scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(31_000_005)], &kw, None).await.expect("GetSystemScanMgr in Thera");
+    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&thera_scan_bound).is_some());
+    let thera_scan = eve_server::services::space_probe_scanning::get_system_scan_summary_for_test(
+        &ctx,
+        sess.character_id.unwrap_or(90_000_001),
+        31_000_005,
+    )
+    .await;
     let PyRep::KeyVal(ts_kv) = &thera_scan else { panic!() };
     assert_eq!(ts_kv["isThera"], PyRep::Bool(true));
     let PyRep::List(thera_sigs) = &ts_kv["signatures"] else { panic!() };
@@ -759,7 +766,14 @@ async fn test_so6_wormholes_polarization_lifetime_mass_and_thera() {
         snap.characters.get_mut(&90_000_001).unwrap().solar_system_id = 31_002_585;
     });
     sess.solar_system_id = Some(31_002_585);
-    let shat_scan = ctx.dispatch_rpc(&mut sess, "scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(31_002_585)], &kw, None).await.unwrap();
+    let shat_scan_bound = ctx.dispatch_rpc(&mut sess, "scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(31_002_585)], &kw, None).await.unwrap();
+    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&shat_scan_bound).is_some());
+    let shat_scan = eve_server::services::space_probe_scanning::get_system_scan_summary_for_test(
+        &ctx,
+        sess.character_id.unwrap_or(90_000_001),
+        31_002_585,
+    )
+    .await;
     assert_eq!(shat_scan.dict_get("isShattered"), Some(&PyRep::Bool(true)));
     let shat_anchor_err = ctx.dispatch_rpc(&mut sess, "structureDeployment", None, "Anchor", &[PyRep::Integer(35832), PyRep::String("Shattered Astrahus".into())], &kw, None).await.unwrap_err();
     assert_eq!(shat_anchor_err.code, "AnchoringDisallowedInTheraOrShattered");
@@ -857,7 +871,14 @@ async fn test_so6_wormholes_polarization_lifetime_mass_and_thera() {
             }
         }
     });
-    let c5_scan = ctx.dispatch_rpc(&mut sess, "scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(31_001_886)], &kw, None).await.unwrap();
+    let c5_scan_bound = ctx.dispatch_rpc(&mut sess, "scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(31_001_886)], &kw, None).await.unwrap();
+    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&c5_scan_bound).is_some());
+    let c5_scan = eve_server::services::space_probe_scanning::get_system_scan_summary_for_test(
+        &ctx,
+        sess.character_id.unwrap_or(90_000_001),
+        31_001_886,
+    )
+    .await;
     let Some(PyRep::List(c5_sigs)) = c5_scan.dict_get("signatures") else { panic!() };
     assert!(c5_sigs.iter().any(|s| s.dict_get("signatureID").and_then(|v| v.as_str()).is_some_and(|id| id.starts_with("WST-")) && s.dict_get("typeID").and_then(|v| v.as_i64()).is_some_and(|tid| (30698..=30703).contains(&tid))));
     assert!(c5_sigs.iter().any(|s| s.dict_get("signatureID").and_then(|v| v.as_str()).is_some_and(|id| id.starts_with("WND-")) && s.dict_get("typeID").and_then(|v| v.as_i64()).is_some_and(|tid| (30698..=30706).contains(&tid))));
@@ -872,7 +893,14 @@ async fn test_so6_wormholes_polarization_lifetime_mass_and_thera() {
         snap.characters.get_mut(&90_000_001).unwrap().solar_system_id = 30_000_142;
     });
     sess.solar_system_id = Some(30_000_142);
-    let jita_scan_eol = ctx.dispatch_rpc(&mut sess, "scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(30_000_142)], &kw, None).await.unwrap();
+    let jita_scan_eol_bound = ctx.dispatch_rpc(&mut sess, "scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(30_000_142)], &kw, None).await.unwrap();
+    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&jita_scan_eol_bound).is_some());
+    let jita_scan_eol = eve_server::services::space_probe_scanning::get_system_scan_summary_for_test(
+        &ctx,
+        sess.character_id.unwrap_or(90_000_001),
+        30_000_142,
+    )
+    .await;
     let Some(PyRep::List(jita_sigs_eol)) = jita_scan_eol.dict_get("signatures") else { panic!() };
     let rep_sig_eol = jita_sigs_eol.iter().find(|s| s.dict_get("signatureID") == Some(&PyRep::String(replacement_sig_id.clone()))).expect("Replacement wormhole in EOL stage");
     assert_eq!(rep_sig_eol.dict_get("lifetimeStage"), Some(&PyRep::String("ReachingEndOfLifetime".into())));

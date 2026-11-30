@@ -8,6 +8,7 @@ use crate::services::space_destiny::{
     compute_wormhole_stages_with_sde, derive_wormhole_buckets, ensure_system_signatures_and_anomalies,
     pochven_wormhole_ball_position, wormhole_item_id_for_signature, AU_IN_METERS,
 };
+#[cfg(any(test, feature = "testkit"))]
 use crate::services::wormhole_lifecycle_ops::system_wormhole_profile_sde;
 use eve_db::types::{CosmicAnomalyRecord, CosmicSignatureRecord, InventoryFlag};
 use eve_destiny::{Ball, MovementMode};
@@ -1319,12 +1320,23 @@ async fn handle_get_system_scan_mgr(
         let _ = expire_overdue_probes_for_char(ctx, char_id, now_unix).await;
         prune_stale_pending_scans_for_char(ctx, char_id, session.session_id, None);
     }
-    let (sigs, anomalies) =
-        load_system_signatures_and_anomalies(ctx, session, sys_id, ctx.now_unix()).await;
+    let _ = load_system_signatures_and_anomalies(ctx, session, sys_id, ctx.now_unix()).await;
     let bound_id = match ctx.bind_object(session, service, sys_id as i64) {
         Ok(b) => b,
         Err(e) => return Some(Err(e)),
     };
+    Some(Ok(ctx.bound_object_wire_rep(bound_id)))
+}
+
+#[cfg(any(test, feature = "testkit"))]
+pub async fn get_system_scan_summary_for_test(
+    ctx: &ServerContext,
+    char_id: i64,
+    sys_id: SolarSystemId,
+) -> PyRep {
+    let now_unix = ctx.now_unix();
+    let (sigs, anomalies) =
+        load_system_signatures_and_anomalies_readonly(ctx, sys_id, now_unix).await;
     let (wh_class, is_thera, is_shattered, env_effect) =
         system_wormhole_profile_sde(&ctx.sde, sys_id);
 
@@ -1396,8 +1408,7 @@ async fn handle_get_system_scan_mgr(
         .collect();
 
     let anom_items = format_anomalies(anomalies, now_unix);
-    Some(Ok(PyRep::keyval([
-        ("boundID", PyRep::Integer(bound_id as i64)),
+    PyRep::keyval([
         ("solarSystemID", PyRep::Integer(sys_id as i64)),
         ("wormholeClass", PyRep::Integer(wh_class as i64)),
         ("isThera", PyRep::Bool(is_thera)),
@@ -1407,7 +1418,7 @@ async fn handle_get_system_scan_mgr(
         ("environmentalEffect", PyRep::String(env_effect.into())),
         ("signatures", PyRep::List(sig_items)),
         ("anomalies", PyRep::List(anom_items)),
-    ])))
+    ])
 }
 
 async fn handle_get_anomalies(

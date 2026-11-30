@@ -495,7 +495,7 @@ async fn full_state_qa_rpcs_activity_states_system_scan_mgr_and_anomalies() {
         .await
         .unwrap()
         .unwrap();
-    assert_ne!(mgr_rep, PyRep::None);
+    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&mgr_rep).is_some());
 
     let anom_rep = handle_scan_and_wormhole_extras(&ctx, &mut sess, None, "scanMgr", "GetAnomalies", &[], &kw)
         .await
@@ -1307,7 +1307,7 @@ async fn combat_probe_destination_scanning_launch_offset_and_sov_ore_exclusion_g
     };
     sys.spawn_ball(target_ball).await.expect("spawn target ship");
 
-    // 1. GetSystemScanMgr excludes SovOre and anomaly-colliding signatures
+    // 1. GetSystemScanMgr binds canonically and excludes SovOre and anomaly-colliding signatures
     let scan_mgr = handle_scan_and_wormhole_extras(
         &ctx,
         &mut sess,
@@ -1320,7 +1320,9 @@ async fn combat_probe_destination_scanning_launch_offset_and_sov_ore_exclusion_g
     .await
     .expect("handled")
     .expect("GetSystemScanMgr ok");
-    let PyRep::List(mgr_sigs) = scan_mgr.dict_get("signatures").unwrap() else {
+    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_mgr).is_some());
+    let scan_summary = crate::services::space_probe_scanning::get_system_scan_summary_for_test(&ctx, char_id, sys_id).await;
+    let PyRep::List(mgr_sigs) = scan_summary.dict_get("signatures").unwrap() else {
         panic!("expected signatures list");
     };
     let mgr_sig_ids: Vec<&str> = mgr_sigs

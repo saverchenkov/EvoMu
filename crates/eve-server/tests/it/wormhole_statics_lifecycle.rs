@@ -406,10 +406,17 @@ async fn test_wormhole_statics_decay_stages_respawn_and_k162_materialization() {
             s.signal_strength = 1.0;
         }
     });
-    let scan_early = ctx
+    let scan_early_bound = ctx
         .dispatch_rpc(&mut sess, "scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(decay_sys as i64)], &kw, None)
         .await
         .expect("GetSystemScanMgr early");
+    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_early_bound).is_some());
+    let scan_early = eve_server::services::space_probe_scanning::get_system_scan_summary_for_test(
+        &ctx,
+        sess.character_id.unwrap_or(90_000_001),
+        decay_sys,
+    )
+    .await;
     let PyRep::List(early_sigs) = scan_early.dict_get("signatures").unwrap() else { panic!() };
     let find_sig_desc = |sigs: &[PyRep], sid: &str| -> Option<String> {
         sigs.iter()
@@ -466,10 +473,17 @@ async fn test_wormhole_statics_decay_stages_respawn_and_k162_materialization() {
         ctx.systems.get_or_spawn(decay_dest).get_ball_snapshot(k16_exit_id).await.unwrap().is_some(),
         "Destination exit wormhole ball must spawn when remaining lifetime drops below 15h"
     );
-    let scan_eol = ctx
+    let scan_eol_bound = ctx
         .dispatch_rpc(&mut sess, "scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(decay_sys as i64)], &kw, None)
         .await
         .expect("GetSystemScanMgr eol");
+    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_eol_bound).is_some());
+    let scan_eol = eve_server::services::space_probe_scanning::get_system_scan_summary_for_test(
+        &ctx,
+        sess.character_id.unwrap_or(90_000_001),
+        decay_sys,
+    )
+    .await;
     let PyRep::List(eol_sigs) = scan_eol.dict_get("signatures").unwrap() else { panic!() };
     assert_eq!(
         find_sig_desc(eol_sigs, "WND-DEC-16H").as_deref(),

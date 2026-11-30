@@ -224,7 +224,9 @@ async fn get_system_scan_mgr_reveal_thresholds_and_anomaly_filtering() {
     .await
     .unwrap()
     .unwrap();
-    let PyRep::List(sigs) = rep.dict_get("signatures").unwrap() else {
+    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&rep).is_some());
+    let summary = crate::services::space_probe_scanning::get_system_scan_summary_for_test(&ctx, char_id, sys_id).await;
+    let PyRep::List(sigs) = summary.dict_get("signatures").unwrap() else {
         panic!("expected signatures list");
     };
     assert_eq!(sigs.len(), 4);

@@ -140,10 +140,12 @@ async fn test_wormhole_lifetime_decay_stages_and_expiry_despawn() {
     let ship_id = 910_001i64;
     let mut sess = setup_pilot_in_space(&ctx, 801, char_id, origin_sys, ship_id, 621, DVec3::ZERO, 11_910_000.0).await;
     let kw = HashMap::new();
-    let scan_rep = ctx
+    let scan_bound = ctx
         .dispatch_rpc(&mut sess, "scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(origin_sys as i64)], &kw, None)
         .await
         .expect("GetSystemScanMgr");
+    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_bound).is_some());
+    let scan_rep = eve_server::services::space_probe_scanning::get_system_scan_summary_for_test(&ctx, char_id, origin_sys).await;
     let PyRep::List(scanned) = scan_rep.dict_get("signatures").unwrap() else { panic!() };
     let find_desc = |sid: &str| -> Option<String> {
         scanned.iter().find(|s| s.dict_get("signatureID") == Some(&PyRep::String(sid.into())))

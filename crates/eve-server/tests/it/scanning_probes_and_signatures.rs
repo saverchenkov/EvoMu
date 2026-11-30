@@ -422,7 +422,8 @@ async fn test_scanning_probe_range_deviation_targets_thresholds_and_levels() {
 
     // 2. Live RPC range steps & deviation scaling + difficulty levels + reveal thresholds
     let scan_mgr = ctx.dispatch_rpc(sess, "scanMgr", None, "GetSystemScanMgr", &[], &kw, None).await.unwrap();
-    assert_eq!(scan_mgr.dict_get("solarSystemID").and_then(|v| v.as_i64()), Some(i64::from(sys_id)));
+    let scan_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_mgr).expect("scanMgr bound id");
+    assert_eq!(ctx.verify_bound_object(sess, scan_bid).expect("verified scanMgr bound object").object_id, i64::from(sys_id));
     let sig_pos = [300_000.0, 0.0, 0.0];
     let now_u = ctx.now_unix();
     ctx.db.with_mut_snapshot(|snap| {

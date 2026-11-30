@@ -665,11 +665,24 @@ async fn dispatch_switch_char_dock_undock_charges_and_gas_site_seeding() {
     .await
     .unwrap();
 
-    // 2. scanMgr.GetSystemScanMgr over machoNet:26000 rewrites boundID into bound_object_rep
+    // 2. scanMgr.GetSystemScanMgr returns canonical bound_object_wire_rep regardless of caller_trace
     ctx.advance_virtual_clock(15);
     ctx.dispatch_rpc(&mut sess, "stationSvc", None, "Undock", &[], &kw, None)
         .await
         .unwrap();
+    let scan_rep_raw = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "scanMgr",
+            None,
+            "GetSystemScanMgr",
+            &[],
+            &kw,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(scan_rep_raw, PyRep::SubStruct(_)));
     let scan_rep = ctx
         .dispatch_rpc(
             &mut sess,
@@ -683,6 +696,8 @@ async fn dispatch_switch_char_dock_undock_charges_and_gas_site_seeding() {
         .await
         .unwrap();
     assert!(matches!(scan_rep, PyRep::SubStruct(_)));
+    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_rep_raw).is_some());
+    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_rep).is_some());
 
     // 3. WAL failure during dispatch_rpc overrides Ok result with DatabasePersistenceError
     let wal_err = ctx

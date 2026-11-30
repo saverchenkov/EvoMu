@@ -4905,10 +4905,17 @@ async fn test_p1_track_d_regressions_issues_12_55_56_57() {
     });
 
     // Unscanned signature redacts coordinates, group, type, and destinationSystemID
-    let scan_unscanned = ctx1
+    let scan_unscanned_bound = ctx1
         .dispatch_rpc(&mut sess_a, "scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(30_000_142)], &kw, None)
         .await
         .expect("GetSystemScanMgr");
+    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_unscanned_bound).is_some());
+    let scan_unscanned = eve_server::services::space_probe_scanning::get_system_scan_summary_for_test(
+        &ctx1,
+        sess_a.character_id.unwrap_or(90_000_001),
+        30_000_142,
+    )
+    .await;
     let Some(PyRep::List(sigs_a0)) = scan_unscanned.dict_get("signatures") else { panic!("signatures list") };
     let sec_sig_a0 = sigs_a0.iter().find(|s| s.dict_get("signatureID") == Some(&PyRep::String("SEC-56".into()))).expect("SEC-56");
     assert_eq!(sec_sig_a0.dict_get("x"), Some(&PyRep::None));
@@ -4917,20 +4924,34 @@ async fn test_p1_track_d_regressions_issues_12_55_56_57() {
 
     // Record 100% scan progress for Pilot A only; Pilot B still sees 0.0 and redacted coordinates
     ctx1.record_character_scan_progress(90_000_001, 30_000_142, "SEC-56", 1.0);
-    let scan_a1 = ctx1
+    let scan_a1_bound = ctx1
         .dispatch_rpc(&mut sess_a, "scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(30_000_142)], &kw, None)
         .await
         .unwrap();
+    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_a1_bound).is_some());
+    let scan_a1 = eve_server::services::space_probe_scanning::get_system_scan_summary_for_test(
+        &ctx1,
+        sess_a.character_id.unwrap_or(90_000_001),
+        30_000_142,
+    )
+    .await;
     let Some(PyRep::List(sigs_a1)) = scan_a1.dict_get("signatures") else { panic!() };
     let sec_sig_a1 = sigs_a1.iter().find(|s| s.dict_get("signatureID") == Some(&PyRep::String("SEC-56".into()))).unwrap();
     assert_eq!(sec_sig_a1.dict_get("x"), Some(&PyRep::Real(123_456.0)));
     assert_eq!(sec_sig_a1.dict_get("destinationSystemID"), Some(&PyRep::Integer(31_000_005)));
 
     let mut sess_b = create_in_space_session(&ctx1, 9502, 90_000_002, 30_000_142, 750_000_202, 587).await;
-    let scan_b1 = ctx1
+    let scan_b1_bound = ctx1
         .dispatch_rpc(&mut sess_b, "scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(30_000_142)], &kw, None)
         .await
         .unwrap();
+    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_b1_bound).is_some());
+    let scan_b1 = eve_server::services::space_probe_scanning::get_system_scan_summary_for_test(
+        &ctx1,
+        sess_b.character_id.unwrap_or(90_000_002),
+        30_000_142,
+    )
+    .await;
     let Some(PyRep::List(sigs_b1)) = scan_b1.dict_get("signatures") else { panic!() };
     let sec_sig_b1 = sigs_b1.iter().find(|s| s.dict_get("signatureID") == Some(&PyRep::String("SEC-56".into()))).unwrap();
     assert_eq!(sec_sig_b1.dict_get("x"), Some(&PyRep::None));
@@ -5561,9 +5582,11 @@ async fn test_pve_dungeon_system_authentic_lifecycle() {
     assert_eq!(dsg_did, 98);
 
     // Initially redacted until scanned to 100% via scanMgr.RequestScans
-    let scan_pre = rpc(&ctx, &mut sess, "scanMgr", "GetSystemScanMgr", &[PyRep::Integer(i64::from(JITA))])
+    let scan_pre_bound = rpc(&ctx, &mut sess, "scanMgr", "GetSystemScanMgr", &[PyRep::Integer(i64::from(JITA))])
         .await
         .expect("GetSystemScanMgr");
+    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_pre_bound).is_some());
+    let scan_pre = eve_server::services::space_probe_scanning::get_system_scan_summary_for_test(&ctx, PILOT_A, JITA).await;
     let PyRep::List(pre_sigs) = scan_pre.dict_get("signatures").expect("signatures") else {
         panic!("Expected signatures list");
     };

@@ -2353,7 +2353,7 @@ async fn test_wormhole_lifetime_decay_stages_and_info_buckets() {
         })
         .await;
 
-    let scan_rep = ctx
+    let scan_bound = ctx
         .dispatch_rpc(
             &mut sess,
             "scanMgr",
@@ -2365,6 +2365,8 @@ async fn test_wormhole_lifetime_decay_stages_and_info_buckets() {
         )
         .await
         .expect("scanMgr.GetSystemScanMgr");
+    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_bound).is_some());
+    let scan_rep = eve_server::services::space_probe_scanning::get_system_scan_summary_for_test(&ctx, char_id, sys_id).await;
     let sig_kv = scan_rep
         .dict_get("signatures")
         .and_then(|s| match s {

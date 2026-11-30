@@ -620,18 +620,22 @@ async fn test_wormholes_lifetime_decay_stages_and_despawn_live() {
 
     let mut wh_sigs: Vec<(u32, String, u32)> = Vec::new();
     for (sys_id, char_id, p) in [(long_wh_sys, CHAR_LONG, &mut pilot_long), (C3_SYS, CHAR_C3, &mut pilot_c3)] {
-        let init_scan = rpc(&ctx, &mut p.sess, "scanMgr", "GetSystemScanMgr", &[])
+        let init_scan_bound = rpc(&ctx, &mut p.sess, "scanMgr", "GetSystemScanMgr", &[])
             .await
             .expect("scanMgr.GetSystemScanMgr");
+        assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&init_scan_bound).is_some());
+        let init_scan = eve_server::services::space_probe_scanning::get_system_scan_summary_for_test(&ctx, char_id, sys_id).await;
         let PyRep::List(init_sigs) = init_scan.dict_get("signatures").cloned().unwrap() else { panic!("signatures list"); };
         for s in &init_sigs {
             if let Some(sig_id) = s.dict_get("signatureID").and_then(PyRep::as_str) {
                 ctx.record_character_scan_progress(char_id, sys_id, sig_id, 1.0);
             }
         }
-        let resolved_init = rpc(&ctx, &mut p.sess, "scanMgr", "GetSystemScanMgr", &[])
+        let resolved_init_bound = rpc(&ctx, &mut p.sess, "scanMgr", "GetSystemScanMgr", &[])
             .await
             .expect("resolved scanMgr.GetSystemScanMgr");
+        assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&resolved_init_bound).is_some());
+        let resolved_init = eve_server::services::space_probe_scanning::get_system_scan_summary_for_test(&ctx, char_id, sys_id).await;
         let PyRep::List(resolved_list) = resolved_init.dict_get("signatures").cloned().unwrap() else { panic!("signatures list"); };
         for s in &resolved_list {
             if s.dict_get("group").and_then(PyRep::as_str) == Some("Wormhole") {
@@ -665,9 +669,16 @@ async fn test_wormholes_lifetime_decay_stages_and_despawn_live() {
             elapsed_wh_secs += delta;
         }
         for (sys_id, p) in [(long_wh_sys, &mut pilot_long), (C3_SYS, &mut pilot_c3)] {
-            let scan = rpc(&ctx, &mut p.sess, "scanMgr", "GetSystemScanMgr", &[])
+            let scan_bound = rpc(&ctx, &mut p.sess, "scanMgr", "GetSystemScanMgr", &[])
                 .await
                 .expect("scanMgr.GetSystemScanMgr");
+            assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_bound).is_some());
+            let scan = eve_server::services::space_probe_scanning::get_system_scan_summary_for_test(
+                &ctx,
+                p.sess.character_id.unwrap_or(0),
+                sys_id,
+            )
+            .await;
             let PyRep::List(rows) = scan.dict_get("signatures").cloned().unwrap() else { panic!("signatures list"); };
             for row in &rows {
                 let Some(sig_id) = row.dict_get("signatureID").and_then(PyRep::as_str) else { continue };

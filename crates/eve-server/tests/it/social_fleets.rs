@@ -1168,7 +1168,7 @@ async fn test_so7_wormhole_lifetime_mass_exhaustion_and_jump() {
         })
         .unwrap();
 
-    let scan_destab = ctx
+    let scan_destab_bound = ctx
         .dispatch_rpc(
             &mut sess,
             "scanMgr",
@@ -1180,6 +1180,13 @@ async fn test_so7_wormhole_lifetime_mass_exhaustion_and_jump() {
         )
         .await
         .expect("GetSystemScanMgr destab");
+    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_destab_bound).is_some());
+    let scan_destab = eve_server::services::space_probe_scanning::get_system_scan_summary_for_test(
+        &ctx,
+        sess.character_id.unwrap_or(90_000_001),
+        30_000_142,
+    )
+    .await;
     let sig_destab = scan_destab
         .dict_get("signatures")
         .and_then(|s| match s {
@@ -1203,7 +1210,7 @@ async fn test_so7_wormhole_lifetime_mass_exhaustion_and_jump() {
         })
         .unwrap();
 
-    let scan_crit = ctx
+    let scan_crit_bound = ctx
         .dispatch_rpc(
             &mut sess,
             "scanMgr",
@@ -1215,6 +1222,13 @@ async fn test_so7_wormhole_lifetime_mass_exhaustion_and_jump() {
         )
         .await
         .expect("GetSystemScanMgr crit");
+    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_crit_bound).is_some());
+    let scan_crit = eve_server::services::space_probe_scanning::get_system_scan_summary_for_test(
+        &ctx,
+        sess.character_id.unwrap_or(90_000_001),
+        30_000_142,
+    )
+    .await;
     let sig_crit = scan_crit
         .dict_get("signatures")
         .and_then(|s| match s {
@@ -1239,7 +1253,7 @@ async fn test_so7_wormhole_lifetime_mass_exhaustion_and_jump() {
         })
         .unwrap();
 
-    let scan_eol = ctx
+    let scan_eol_bound = ctx
         .dispatch_rpc(
             &mut sess,
             "scanMgr",
@@ -1251,6 +1265,13 @@ async fn test_so7_wormhole_lifetime_mass_exhaustion_and_jump() {
         )
         .await
         .expect("GetSystemScanMgr EOL");
+    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_eol_bound).is_some());
+    let scan_eol = eve_server::services::space_probe_scanning::get_system_scan_summary_for_test(
+        &ctx,
+        sess.character_id.unwrap_or(90_000_001),
+        30_000_142,
+    )
+    .await;
     if let Some(sig_eol) = scan_eol
         .dict_get("signatures")
         .and_then(|s| match s {

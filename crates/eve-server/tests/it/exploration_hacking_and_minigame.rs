@@ -678,7 +678,8 @@ async fn test_probe_scanning_ranges_deviation_expiry_classes_thresholds_and_leve
     // 2. Live RPC range steps & deviation scaling (untrained Astrometrics 0 vs Astrometrics 4 + Pinpointing 3)
     // and signature reveal thresholds (<25%, 25%..75%, 75%..100%, 100%) + SDE dungeon difficulty levels (I-III: 42, IV: 72, V: 104)
     let scan_mgr_rep = ctx.dispatch_rpc(&mut sess, "scanMgr", None, "GetSystemScanMgr", &[], &kw, None).await.unwrap();
-    assert_eq!(scan_mgr_rep.dict_get("solarSystemID").and_then(|v| v.as_i64()), Some(i64::from(sys_id)));
+    let scan_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_mgr_rep).expect("scanMgr bound id");
+    assert_eq!(ctx.verify_bound_object(&sess, scan_bid).expect("verified scanMgr bound object").object_id, i64::from(sys_id));
     let sig_pos = [300_000.0, 0.0, 0.0];
     let now_u = ctx.now_unix();
     ctx.db.with_mut_snapshot(|snap| {
@@ -1057,7 +1058,8 @@ async fn test_wormhole_decay_stages_propulsion_mass_collapse_and_static_respawn(
     ctx.advance_secs(15);
 
     let wh_scan_mgr = ctx.dispatch_rpc(&mut sess, "scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(wh_sys_id as i64)], &kw, None).await.unwrap();
-    assert_eq!(wh_scan_mgr.dict_get("solarSystemID").and_then(|v| v.as_i64()), Some(i64::from(wh_sys_id)));
+    let wh_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&wh_scan_mgr).expect("wh scanMgr bound id");
+    assert_eq!(ctx.verify_bound_object(&sess, wh_bid).expect("verified wh scanMgr bound object").object_id, i64::from(wh_sys_id));
     let (static_sig_id, wh_pos) = ctx.db.with_mut_snapshot(|snap| {
         let sig = snap.cosmic_signatures.get_mut(&wh_sys_id).unwrap().iter_mut().find(|s| s.signature_id.starts_with("WST-")).unwrap();
         sig.destination_system_id = Some(dest_sys_id);
@@ -1067,7 +1069,9 @@ async fn test_wormhole_decay_stages_propulsion_mass_collapse_and_static_respawn(
         sig.max_jump_mass_kg = 300_000_000.0;
         (sig.signature_id.clone(), sig.position)
     });
-    let scan_initial = ctx.dispatch_rpc(&mut sess, "scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(wh_sys_id as i64)], &kw, None).await.unwrap();
+    let scan_initial_rep = ctx.dispatch_rpc(&mut sess, "scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(wh_sys_id as i64)], &kw, None).await.unwrap();
+    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_initial_rep).is_some());
+    let scan_initial = eve_server::services::space_probe_scanning::get_system_scan_summary_for_test(&ctx, char_id, wh_sys_id).await;
     let PyRep::List(sigs_init) = scan_initial.dict_get("signatures").unwrap() else { panic!() };
     let s_init = sigs_init.iter().find(|s| s.dict_get("signatureID").and_then(|v| v.as_str()) == Some(&static_sig_id)).unwrap();
     assert_eq!(s_init.dict_get("massStabilityDescription").and_then(|v| v.as_str()), Some("This wormhole has not yet had its stability significantly disrupted by ships passing through it."));

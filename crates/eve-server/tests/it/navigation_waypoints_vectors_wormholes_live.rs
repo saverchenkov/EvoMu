@@ -366,7 +366,7 @@ async fn test_navigation_wormhole_statics_live() {
     let mut p = crate::common::gm_pilot_in_space(&ctx, 1003, char_id, 606, c2_sys).await;
     p.sess.solar_system_id = Some(c2_sys);
 
-    let scan_rep = ctx
+    let scan_rep_bound = ctx
         .dispatch_rpc(
             &mut p.sess,
             "scanMgr",
@@ -378,6 +378,8 @@ async fn test_navigation_wormhole_statics_live() {
         )
         .await
         .expect("scanMgr.GetSystemScanMgr");
+    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_rep_bound).is_some());
+    let scan_rep = eve_server::services::space_probe_scanning::get_system_scan_summary_for_test(&ctx, char_id, c2_sys).await;
 
     let sigs = scan_rep
         .dict_get("signatures")
@@ -419,7 +421,7 @@ async fn test_navigation_wormhole_statics_live() {
 
     // 3. Static replacement wormhole respawns automatically on collapse
     ctx.advance_secs(86_401); // Advance past 24h lifetime to expire the static
-    let post_collapse_scan = ctx
+    let post_collapse_bound = ctx
         .dispatch_rpc(
             &mut p.sess,
             "scanMgr",
@@ -431,6 +433,8 @@ async fn test_navigation_wormhole_statics_live() {
         )
         .await
         .expect("scanMgr.GetSystemScanMgr after collapse");
+    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&post_collapse_bound).is_some());
+    let post_collapse_scan = eve_server::services::space_probe_scanning::get_system_scan_summary_for_test(&ctx, char_id, c2_sys).await;
 
     let post_sigs = post_collapse_scan
         .dict_get("signatures")
@@ -585,7 +589,7 @@ async fn test_navigation_wormhole_info_buckets_live() {
     let mut p = crate::common::gm_pilot_in_space(&ctx, 1004, char_id, 606, c3_sys).await;
     p.sess.solar_system_id = Some(c3_sys);
 
-    let initial_scan = ctx
+    let initial_scan_bound = ctx
         .dispatch_rpc(
             &mut p.sess,
             "scanMgr",
@@ -597,6 +601,8 @@ async fn test_navigation_wormhole_info_buckets_live() {
         )
         .await
         .expect("scanMgr.GetSystemScanMgr");
+    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&initial_scan_bound).is_some());
+    let initial_scan = eve_server::services::space_probe_scanning::get_system_scan_summary_for_test(&ctx, char_id, c3_sys).await;
 
     let sigs = initial_scan
         .dict_get("signatures")
@@ -625,7 +631,7 @@ async fn test_navigation_wormhole_info_buckets_live() {
     // Record probe scan resolution for this pilot to reveal full show-info buckets
     ctx.record_character_scan_progress(char_id, c3_sys, &wh_sig_id, 1.0);
 
-    let resolved_scan = ctx
+    let resolved_scan_bound = ctx
         .dispatch_rpc(
             &mut p.sess,
             "scanMgr",
@@ -637,6 +643,8 @@ async fn test_navigation_wormhole_info_buckets_live() {
         )
         .await
         .expect("resolved scanMgr.GetSystemScanMgr");
+    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&resolved_scan_bound).is_some());
+    let resolved_scan = eve_server::services::space_probe_scanning::get_system_scan_summary_for_test(&ctx, char_id, c3_sys).await;
 
     let resolved_sigs = resolved_scan
         .dict_get("signatures")
