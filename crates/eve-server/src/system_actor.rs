@@ -2494,35 +2494,26 @@ fn write_non_live_cold_probes<V>(
     if epoch_atomic.load(std::sync::atomic::Ordering::Acquire) != replace_epoch {
         return;
     }
-    cold.by_system.retain(|sys_id, _| {
-        dispatched_live.contains_key(sys_id)
-            || sys_guard
-                .get(sys_id)
-                .and_then(|s| s.live_handle())
-                .is_some()
-    });
+    let is_slot_live = |sys_id| {
+        sys_guard
+            .get(&sys_id)
+            .is_some_and(|s| matches!(s.probe_slot_access(), lifecycle_sm::ProbeSlotAccess::Live(_)))
+    };
+    cold.by_system
+        .retain(|&sys_id, _| dispatched_live.contains_key(&sys_id) || is_slot_live(sys_id));
     for (sys_id, sys_probes) in by_sys {
-        if !is_empty_fn(&sys_probes)
-            && !dispatched_live.contains_key(&sys_id)
-            && sys_guard
-                .get(&sys_id)
-                .and_then(|s| s.live_handle())
-                .is_none()
-        {
+        if !is_empty_fn(&sys_probes) && !dispatched_live.contains_key(&sys_id) && !is_slot_live(sys_id) {
             cold.by_system.insert(sys_id, sys_probes);
         }
     }
     let prev_global = cold_epoch_atomic.load(std::sync::atomic::Ordering::Acquire);
-    cold.system_epochs.retain(|sys_id, ep| {
-        *ep > replace_epoch
-            || dispatched_live.contains_key(sys_id)
-            || sys_guard.get(sys_id).and_then(|s| s.live_handle()).is_some()
+    cold.system_epochs.retain(|&sys_id, ep| {
+        *ep > replace_epoch || dispatched_live.contains_key(&sys_id) || is_slot_live(sys_id)
     });
-    for &sys_id in dispatched_live.keys().chain(
-        sys_guard
-            .iter()
-            .filter_map(|(id, s)| s.live_handle().map(|_| id)),
-    ) {
+    for &sys_id in dispatched_live
+        .keys()
+        .chain(sys_guard.keys().filter(|&&id| is_slot_live(id)))
+    {
         let prev_eff = cold.system_epochs.get(&sys_id).copied().unwrap_or(prev_global);
         if prev_eff < replace_epoch {
             cold.system_epochs
@@ -2567,7 +2558,10 @@ fn recover_closed_probe_replace_cmd<V: Send + 'static>(
         if replace_epoch.load(std::sync::atomic::Ordering::Acquire) != cmd_epoch {
             return;
         }
-        if let Some(live_handle) = sys_guard.get(&sys_id).and_then(|s| s.live_handle()).cloned() {
+        if let Some(lifecycle_sm::ProbeSlotAccess::Live(handle)) =
+            sys_guard.get(&sys_id).map(|s| s.probe_slot_access())
+        {
+            let live_handle = handle.clone();
             drop(sys_guard);
             drop(systems);
             let cmd = make_cmd(probes, cmd_epoch);
@@ -2636,36 +2630,41 @@ fn recover_closed_probe_replace_cmd<V: Send + 'static>(
                 }
             }
         }
-        if let Some(
-            lifecycle_sm::SystemLifecycleSlot::Loading { gate, .. }
-            | lifecycle_sm::SystemLifecycleSlot::Publishing { gate, .. }
-            | lifecycle_sm::SystemLifecycleSlot::Stopping { gate, .. },
-        ) = sys_guard.get(&sys_id)
-        {
-            if gate.is_pending() {
-                let pending_gate = Arc::clone(gate);
-                drop(sys_guard);
-                drop(systems);
-                if hops_left == 0 {
-                    return;
-                }
-                if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                    let on_settled = make_recovery(
-                        sys_id, systems_weak, cold_map, replace_epoch, cold_epoch_atomic, seq_refs, hops_left - 1,
-                    );
-                    rt.spawn(async move {
-                        let _ = pending_gate.wait_async_with_timeout(sys_id, std::time::Duration::from_secs(5)).await;
-                        on_settled(make_cmd(probes, cmd_epoch));
-                    });
-                    return;
-                }
-                if held_lock_ranks().is_empty() {
-                    let _ = pending_gate.wait_for_slot_with_timeout(sys_id, std::time::Duration::from_secs(5));
-                    hops_left -= 1;
-                    continue;
-                }
+        let pending_gate = match sys_guard.get(&sys_id) {
+            Some(lifecycle_sm::SystemLifecycleSlot::Loading { gate, .. })
+            | Some(lifecycle_sm::SystemLifecycleSlot::Publishing { gate, .. })
+                if gate.is_pending() =>
+            {
+                Some(Arc::clone(gate))
+            }
+            Some(slot) => match slot.probe_slot_access() {
+                lifecycle_sm::ProbeSlotAccess::Flushing(gate) => Some(Arc::clone(gate)),
+                _ => None,
+            },
+            None => None,
+        };
+        if let Some(pending_gate) = pending_gate {
+            drop(sys_guard);
+            drop(systems);
+            if hops_left == 0 {
                 return;
             }
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let on_settled = make_recovery(
+                    sys_id, systems_weak, cold_map, replace_epoch, cold_epoch_atomic, seq_refs, hops_left - 1,
+                );
+                rt.spawn(async move {
+                    let _ = pending_gate.wait_async_with_timeout(sys_id, std::time::Duration::from_secs(5)).await;
+                    on_settled(make_cmd(probes, cmd_epoch));
+                });
+                return;
+            }
+            if held_lock_ranks().is_empty() {
+                let _ = pending_gate.wait_for_slot_with_timeout(sys_id, std::time::Duration::from_secs(5));
+                hops_left -= 1;
+                continue;
+            }
+            return;
         }
         let _seq_guard = seq_refs.as_ref().map(ScannerProbeSeqRefs::enter);
         let mut cold = cold_map.write().unwrap_or_else(|e| e.into_inner());
@@ -3447,18 +3446,17 @@ impl SystemRegistry {
         let mut targets = Vec::new();
         let mut stopping_gates = Vec::new();
         for (&sys_id, slot) in sys_guard.iter() {
-            match slot {
-                lifecycle_sm::SystemLifecycleSlot::Live { generation, handle } => {
-                    if !handle.cmd_tx.is_closed() && !visited_live.contains_key(&sys_id) {
-                        targets.push((sys_id, *generation, (**handle).clone()));
-                    }
+            if visited_live.contains_key(&sys_id) {
+                continue;
+            }
+            match slot.probe_slot_access() {
+                lifecycle_sm::ProbeSlotAccess::Live(handle) => {
+                    targets.push((sys_id, slot.generation(), handle.clone()));
                 }
-                lifecycle_sm::SystemLifecycleSlot::Stopping { gate, .. } => {
-                    if !visited_live.contains_key(&sys_id) && gate.is_pending() {
-                        stopping_gates.push((sys_id, Arc::clone(gate)));
-                    }
+                lifecycle_sm::ProbeSlotAccess::Flushing(gate) => {
+                    stopping_gates.push((sys_id, Arc::clone(gate)));
                 }
-                _ => {}
+                lifecycle_sm::ProbeSlotAccess::ColdReady => {}
             }
         }
         (targets, stopping_gates)
@@ -3561,8 +3559,7 @@ impl SystemRegistry {
     ) -> bool {
         sys_guard
             .get(&sys_id)
-            .and_then(|s| s.live_handle())
-            .is_none()
+            .is_none_or(|s| matches!(s.probe_slot_access(), lifecycle_sm::ProbeSlotAccess::ColdReady))
             && !visited_live.contains_key(&sys_id)
     }
 
@@ -4448,17 +4445,14 @@ impl SystemRegistry {
         let mut dispatched_live: HashMap<SolarSystemId, u64> = HashMap::new();
         for _ in 0..8 {
             let sys_guard = self.read_systems_slot_map();
-            let mut targets: Vec<(SolarSystemId, u64, SystemHandle)> = Vec::new();
-            for (&sys_id, slot) in sys_guard.iter() {
-                if let lifecycle_sm::SystemLifecycleSlot::Live { generation, handle } = slot {
-                    if !handle.cmd_tx.is_closed()
-                        && dispatched_live.get(&sys_id) != Some(generation)
-                    {
-                        targets.push((sys_id, *generation, (**handle).clone()));
-                    }
-                }
-            }
+            let (mut targets, stopping_gates) =
+                Self::collect_live_probe_targets_and_stopping_gates(&sys_guard, &dispatched_live);
             if targets.is_empty() {
+                if !stopping_gates.is_empty() && held_lock_ranks().is_empty() {
+                    drop(sys_guard);
+                    let _ = self.wait_pending_stopping_probe_gates(stopping_gates);
+                    continue;
+                }
                 self.cold_probe_scan_contexts
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
@@ -5295,6 +5289,8 @@ impl SystemRegistry {
         let post_unlock_fallback_actor = Arc::clone(&post_unlock_fallback);
         let actor_shutting_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let actor_shutting_down_actor = Arc::clone(&actor_shutting_down);
+        let probes_flushed_gate = Arc::new(lifecycle_sm::LifecycleGate::new_stopping());
+        let probes_flushed_gate_actor = Arc::clone(&probes_flushed_gate);
         let cooldown_persist_gate_actor = self.cooldown_persist_gate(solar_system_id);
         let post_unlock_actions_for_handle = Arc::clone(&post_unlock_actions_actor);
         let published_live = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -5453,6 +5449,7 @@ impl SystemRegistry {
             solar_system_id: SolarSystemId,
             published_live: Arc<std::sync::atomic::AtomicBool>,
             actor_shutting_down: Arc<std::sync::atomic::AtomicBool>,
+            probes_flushed_gate: Arc<lifecycle_sm::LifecycleGate>,
             cold_scanner_probes: Arc<
                 RankedRwLock<
                     ColdProbeStore<HashMap<i64, crate::router::ActiveScannerProbe>>,
@@ -5566,6 +5563,7 @@ impl SystemRegistry {
                         .any(|&r| r >= eve_db::lock_rank::RANK_LEAF)
                 {
                     meta.actor_shutting_down.store(true, std::sync::atomic::Ordering::SeqCst);
+                    meta.probes_flushed_gate.resolve(lifecycle_sm::GateResolution::SettledToCold);
                     return;
                 }
                 let _probe_seq_guard = meta.scanner_probe_seq_refs.enter();
@@ -5615,6 +5613,7 @@ impl SystemRegistry {
                     view.moon_probe_epoch = 0;
                 });
                 meta.actor_shutting_down.store(true, std::sync::atomic::Ordering::SeqCst);
+                meta.probes_flushed_gate.resolve(lifecycle_sm::GateResolution::SettledToCold);
             }
 
             fn flush_shutdown_cooldowns(&mut self) {
@@ -5722,6 +5721,7 @@ impl SystemRegistry {
                 solar_system_id,
                 published_live: published_live_actor,
                 actor_shutting_down: Arc::clone(&actor_shutting_down_actor),
+                probes_flushed_gate: probes_flushed_gate_actor,
                 cold_scanner_probes: cold_scanner_probes_actor,
                 cold_moon_probes: cold_moon_probes_actor,
                 cold_probe_scan_contexts: cold_probe_scan_contexts_actor,
@@ -6134,6 +6134,7 @@ impl SystemRegistry {
             post_unlock_actions_in_flight,
             post_unlock_fallback,
             actor_shutting_down,
+            probes_flushed_gate,
             published_live,
             cooldown_persist_gate: cooldown_persist_gate_for_handle,
         };

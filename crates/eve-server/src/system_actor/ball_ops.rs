@@ -2336,6 +2336,7 @@ mod tests {
                 crate::system_actor::post_unlock::FallbackCoordinator::new(),
             ),
             actor_shutting_down: Arc::new(AtomicBool::new(false)),
+            probes_flushed_gate: Arc::new(crate::system_actor::lifecycle_sm::LifecycleGate::new_stopping()),
             published_live: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cooldown_persist_gate: Arc::new(crate::system_actor::CooldownPersistGate::default()),
         };

@@ -663,6 +663,7 @@ fn make_dummy_system_handle(cmd_tx: tokio::sync::mpsc::Sender<SystemCommand>) ->
         post_unlock_actions_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         post_unlock_fallback: Arc::new(crate::system_actor::post_unlock::FallbackCoordinator::new()),
         actor_shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        probes_flushed_gate: Arc::new(super::super::lifecycle_sm::LifecycleGate::new_stopping()),
         published_live: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         cooldown_persist_gate: Arc::new(super::super::CooldownPersistGate::default()),
     };

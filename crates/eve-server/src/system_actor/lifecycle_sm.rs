@@ -148,19 +148,40 @@ impl SystemLifecycleSlot {
         }
     }
 
+    pub(in crate::system_actor) fn probe_slot_access(&self) -> ProbeSlotAccess<'_> {
+        match self {
+            Self::Live { handle, .. }
+                if handle.cmd_tx.is_closed() || !handle.probes_flushed_gate.is_pending() =>
+            {
+                ProbeSlotAccess::ColdReady
+            }
+            Self::Live { handle, .. }
+                if handle.actor_shutting_down.load(std::sync::atomic::Ordering::Acquire) =>
+            {
+                ProbeSlotAccess::Flushing(&handle.probes_flushed_gate)
+            }
+            Self::Live { handle, .. } => ProbeSlotAccess::Live(handle.as_ref()),
+            Self::Stopping { gate, .. } if gate.is_pending() => ProbeSlotAccess::Flushing(gate),
+            _ => ProbeSlotAccess::ColdReady,
+        }
+    }
+
     pub(in crate::system_actor) fn probe_view_rx(
         &self,
     ) -> Option<(bool, &tokio::sync::watch::Receiver<Arc<SystemView>>)> {
+        let is_live = matches!(self.probe_slot_access(), ProbeSlotAccess::Live(_));
         match self {
-            Self::Live { handle, .. } => Some((
-                !handle.cmd_tx.is_closed()
-                    && !handle.actor_shutting_down.load(std::sync::atomic::Ordering::Acquire),
-                &handle.view_rx,
-            )),
+            Self::Live { handle, .. } => Some((is_live, &handle.view_rx)),
             Self::Stopping { view_rx, .. } => Some((false, view_rx)),
             _ => None,
         }
     }
+}
+
+pub(in crate::system_actor) enum ProbeSlotAccess<'a> {
+    Live(&'a SystemHandle),
+    Flushing(&'a Arc<LifecycleGate>),
+    ColdReady,
 }
 
 pub(in crate::system_actor) enum FighterColdProbe {
@@ -217,7 +238,7 @@ impl LifecycleGate {
         }
     }
 
-    fn new_stopping() -> Self {
+    pub(in crate::system_actor) fn new_stopping() -> Self {
         Self {
             kind: GateKind::Stopping,
             state: Mutex::new(GateResolution::Pending),
@@ -260,7 +281,7 @@ impl LifecycleGate {
         Ok(())
     }
 
-    fn resolve(&self, resolution: GateResolution) {
+    pub(in crate::system_actor) fn resolve(&self, resolution: GateResolution) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(*guard, GateResolution::Pending) {
             *guard = resolution;
@@ -2407,9 +2428,6 @@ impl SystemRegistry {
             Cold,
         }
         let outcome = match sys_guard.get(&solar_system_id) {
-            Some(SystemLifecycleSlot::Live { handle, .. }) if !handle.cmd_tx.is_closed() => {
-                Outcome::Live((**handle).clone())
-            }
             Some(SystemLifecycleSlot::Loading { gate, .. })
             | Some(SystemLifecycleSlot::Publishing { gate, .. }) => {
                 if locks_held {
@@ -2420,18 +2438,18 @@ impl SystemRegistry {
                     Outcome::Cold
                 }
             }
-            Some(SystemLifecycleSlot::Stopping { gate, .. }) => {
-                if matches!(gate.current_resolution(), GateResolution::Pending) {
+            Some(slot) => match slot.probe_slot_access() {
+                ProbeSlotAccess::Live(handle) => Outcome::Live(handle.clone()),
+                ProbeSlotAccess::Flushing(gate) => {
                     if locks_held {
                         Outcome::PendingLockedStopping
                     } else {
                         Outcome::WaitGate(Arc::clone(gate))
                     }
-                } else {
-                    Outcome::Cold
                 }
-            }
-            Some(SystemLifecycleSlot::Live { .. }) | None => Outcome::Cold,
+                ProbeSlotAccess::ColdReady => Outcome::Cold,
+            },
+            None => Outcome::Cold,
         };
         match outcome {
             Outcome::Live(handle) => {
@@ -2465,12 +2483,14 @@ impl SystemRegistry {
             .filter_map(|(&sys_id, slot)| match slot {
                 SystemLifecycleSlot::Loading { gate, .. }
                 | SystemLifecycleSlot::Publishing { gate, .. }
-                | SystemLifecycleSlot::Stopping { gate, .. }
                     if matches!(gate.current_resolution(), GateResolution::Pending) =>
                 {
                     Some((sys_id, Arc::clone(gate)))
                 }
-                _ => None,
+                _ => match slot.probe_slot_access() {
+                    ProbeSlotAccess::Flushing(gate) => Some((sys_id, Arc::clone(gate))),
+                    _ => None,
+                },
             })
             .collect()
     }

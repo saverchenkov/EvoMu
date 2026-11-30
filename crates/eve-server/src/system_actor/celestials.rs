@@ -2365,6 +2365,7 @@ pub struct SystemHandle {
     pub(in crate::system_actor) post_unlock_actions_in_flight: Arc<std::sync::atomic::AtomicUsize>,
     pub(in crate::system_actor) post_unlock_fallback: Arc<super::post_unlock::FallbackCoordinator>,
     pub(in crate::system_actor) actor_shutting_down: Arc<std::sync::atomic::AtomicBool>,
+    pub(in crate::system_actor) probes_flushed_gate: Arc<super::lifecycle_sm::LifecycleGate>,
     pub(in crate::system_actor) published_live: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) cooldown_persist_gate: Arc<super::CooldownPersistGate>,
 }
