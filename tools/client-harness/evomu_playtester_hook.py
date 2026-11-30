@@ -6771,13 +6771,13 @@ def _get_state_snapshot(sm):
                         if (isinstance(e_entry, str) or type(e_entry).__name__ == "unicode")
                         else (e_entry.get("effectName") if isinstance(e_entry, dict) else getattr(e_entry, "effectName", ""))
                     )
-                    ename_cand = str(ename_raw or "").strip().lower()
+                    ename_cand = _safe_str(ename_raw or "", 64).strip().lower()
                     if ename_cand in _SLOT_NAME_TO_RACK:
                         slot_rack_val = _SLOT_NAME_TO_RACK[ename_cand]
                         break
                 if slot_rack_val:
                     ment["slot_rack"] = slot_rack_val
-                mreqs = _read_required_skills_for_source(None, g_mgr_im, d_loc_im, miid, type_id=mtid)
+                mreqs = _read_required_skills_for_source(t_obj_im, g_mgr_im, d_loc_im, miid, type_id=mtid)
                 if mreqs:
                     ment["required_skills"] = mreqs
                 item_meta[str(miid)] = ment
@@ -7574,8 +7574,14 @@ def _has_cached_unstacked_cargo(ic_svc, sess, ship_id):
         if listed_flags is not None:
             if listed_flags and (None not in listed_flags) and (5 not in listed_flags):
                 continue
-            if (not listed_flags) and (getattr(iv, "listed", _NO_LISTED) is not _NO_LISTED):
-                continue
+            if not listed_flags:
+                own_d_iv = _safe_own_dict(iv)
+                iv_has_listed = (
+                    (own_d_iv is not None and "listed" in own_d_iv)
+                    or (_safe_own_slot_attr(iv, "listed", _NO_LISTED) is not _NO_LISTED)
+                )
+                if iv_has_listed:
+                    continue
         for it in cached_items:
             iid = _coerce_optional_int(_row_field(it, "itemID", "item_id"))
             if iid is not None:

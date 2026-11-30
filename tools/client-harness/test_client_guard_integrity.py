@@ -8204,6 +8204,142 @@ class TestTrack3cStateCheckedUserErrorVerifiers(unittest.TestCase):
         self.assertIn(long_station_name, nb_names)
         self.assertIn(long_bookmark_name, snap_sp["bookmarks_state"]["names"])
 
+    def test_track3c_r7_review_regressions_bf_t3c_r7_01_and_02(self):
+        # BF-T3C-R7-01: WarpToObject/blank/non-local CmdWarpToStuff must never be overwritten by fallback warp_target_id or action.target_id
+        warp_grid_with_ball = {
+            "session": {"charid": 42, "shipid": 1001, "solarsystemid": 30000142},
+            "space": {
+                "in_space": True,
+                "ballpark_ready": True,
+                "nearby_balls": [{"item_id": 60003760, "name": "Jita 4-4", "distance_m": 10000.0}],
+            },
+            "bookmarks_state": {"count": 0, "names": [], "items": [], "truncated": False},
+        }
+        stale_warp_act = {"type": "warp_to", "target_id": 60003760}
+        stale_warp_fr = {"warp_target_id": 60003760}
+        for bad_rpc in (
+            {"service": "michelle", "method": "WarpToObject", "args": "('XYZ-999', 0.0)", "error": "UserError('WarpDestinationGone', {})"},
+            {"service": "michelle", "method": "CmdWarpToStuff", "args": "('item', '   ', 0.0)", "error": "UserError('WarpDestinationGone', {})"},
+            {"service": "michelle", "method": "CmdWarpToStuff", "args": "('anomaly', 'ABC-123', 0.0)", "error": "UserError('WarpDestinationGone', {})"},
+            {"service": "michelle", "method": "CmdWarpToStuff", "args": "('anomaly', 'ABC-123', 0.0)", "error": "UserError('WarpTooShort', {})"},
+            {"service": "michelle", "method": "WarpToObject", "args": "('XYZ-999', 0.0)", "error": "UserError('WarpTooShort', {})"},
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    bad_rpc,
+                    "",
+                    ui_state=warp_grid_with_ball,
+                    action=stale_warp_act,
+                    flight_recorder=stale_warp_fr,
+                ),
+                bad_rpc,
+            )
+
+        # BF-T3C-R7-02: has_slot_cue must require 'slot'/'slots', rejecting bare 'no free' / 'no available' non-slot errors
+        full_all_ship = {
+            "ship_state": {
+                "hi_slots": 2,
+                "med_slots": 1,
+                "low_slots": 1,
+                "rig_slots": 1,
+                "modules": [
+                    {"item_id": 11, "flag_id": 27},
+                    {"item_id": 12, "flag_id": 28},
+                    {"item_id": 13, "flag_id": 19},
+                    {"item_id": 14, "flag_id": 11},
+                    {"item_id": 15, "flag_id": 92},
+                ],
+            },
+            "inventory_state": {
+                "item_metadata_by_id": {
+                    "701": {"type_id": 519, "group_id": 53, "slot_rack": "hi"},
+                }
+            },
+        }
+        for non_slot_reason in (
+            "No available fitting service in space",
+            "No free drone bandwidth",
+            "No available bay",
+        ):
+            for rpc in (
+                {"service": "invbroker", "method": "Add", "args": "(701, 1001, 27)", "error": f"UserError('CustomInfo', {{'info': 'FittingValidationFailed: {non_slot_reason}'}})"},
+                {"service": "dogmaIM", "method": "TryFit", "args": "([701],)", "error": f"UserError('CustomInfo', {{'info': 'FittingValidationFailed: {non_slot_reason}'}})"},
+                f"UserError('CustomInfo', {{'info': 'FittingValidationFailed: {non_slot_reason}'}})",
+            ):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(rpc, "", ui_state=full_all_ship),
+                    (non_slot_reason, rpc),
+                )
+        for real_slot_reason in ("No free fitting slot", "No available high slots"):
+            self.assertTrue(
+                self.oracle.is_expected_user_error(
+                    {"service": "dogmaIM", "method": "TryFit", "args": "([701],)", "error": f"UserError('CustomInfo', {{'info': 'FittingValidationFailed: {real_slot_reason}'}})"},
+                    "",
+                    ui_state=full_all_ship,
+                ),
+                real_slot_reason,
+            )
+
+        # P2 checks: sticky skills & omitted/empty primary skills_state drop queue fields; zero src_qty fails closed; malformed queue_items fail closed
+        full_with_q = {
+            "session": {"charid": 42, "shipid": 1001, "stationid": 60003760},
+            "skills_state": {
+                "trained_skill_levels": {"3300": 2},
+                "injected_skill_types": [3300],
+                "skill_required_skills": {"3301": {"3300": 3}},
+                "queue_loaded": True,
+                "queue_len": 1,
+                "queue_items": [{"type_id": 3400, "level": 1}],
+            },
+        }
+        sticky = playtester._extract_sticky_skills_snapshot(full_with_q)
+        self.assertEqual(sticky["skills_state"].get("trained_skill_levels"), {"3300": 2})
+        self.assertNotIn("queue_loaded", sticky["skills_state"])
+        self.assertNotIn("queue_items", sticky["skills_state"])
+        for empty_primary in (
+            {"session": {"charid": 42, "shipid": 1001, "stationid": 60003760}},
+            {"session": {"charid": 42, "shipid": 1001, "stationid": 60003760}, "skills_state": {}},
+        ):
+            m_no_q = playtester._merge_ui_state_snapshots(empty_primary, full_with_q)
+            self.assertEqual(m_no_q["skills_state"].get("trained_skill_levels"), {"3300": 2})
+            self.assertNotIn("queue_loaded", m_no_q["skills_state"])
+            self.assertNotIn("queue_items", m_no_q["skills_state"])
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "skillqueue", "method": "AddToEndOfSkillQueue", "args": "(3301, 1)", "error": "UserError('QueueCannotPlaceSkillBeforeRequirements', {})"},
+                    "",
+                    ui_state=m_no_q,
+                )
+            )
+        # P2 zero source quantity & malformed queue_items fail closed
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "Add", "args": "(701, 1001, 5, 1)", "error": "UserError('NotEnoughCargoSpace', {})"},
+                "",
+                ui_state={
+                    "inventory_state": {
+                        "cargo_free_m3": 1.0,
+                        "item_metadata_by_id": {"701": {"type_id": 34, "unit_volume_m3": 5.0, "quantity": 0}},
+                    }
+                },
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "skillqueue", "method": "AddToEndOfSkillQueue", "args": "(3301, 1)", "error": "UserError('QueueCannotPlaceSkillBeforeRequirements', {})"},
+                "",
+                ui_state={
+                    "skills_state": {
+                        "trained_skill_levels": {"3300": 2},
+                        "skill_required_skills": {"3301": {"3300": 3}},
+                        "queue_loaded": True,
+                        "queue_len": 1,
+                        "queue_items": ["malformed"],
+                    }
+                },
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

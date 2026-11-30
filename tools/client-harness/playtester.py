@@ -404,12 +404,12 @@ def _extract_sticky_skills_snapshot(snapshot: Any) -> Dict[str, Any]:
     levels = skills_state.get("trained_skill_levels")
     if not isinstance(levels, dict) or not levels:
         return {}
-    return {
-        "skills_state": {
-            **skills_state,
-            "trained_skill_levels": dict(levels),
-        }
-    }
+    sticky_sk: Dict[str, Any] = {"trained_skill_levels": dict(levels)}
+    for static_sk in ("injected_skill_types", "skill_required_skills"):
+        sv = skills_state.get(static_sk)
+        if sv:
+            sticky_sk[static_sk] = dict(sv) if isinstance(sv, dict) else (list(sv) if isinstance(sv, list) else sv)
+    return {"skills_state": sticky_sk}
 
 
 def _is_unpopulated_telemetry_subdict(key: str, primary_sub: Dict[str, Any], fallback_sub: Any) -> bool:
@@ -478,6 +478,15 @@ def _merge_ui_state_snapshots(
         return merged_compat
 
     merged: Dict[str, Any] = dict(fallback)
+    p_sk_raw = primary.get("skills_state")
+    if not isinstance(p_sk_raw, dict) or not p_sk_raw:
+        f_sk_raw = fallback.get("skills_state")
+        if isinstance(f_sk_raw, dict):
+            merged["skills_state"] = {
+                sk: f_sk_raw[sk]
+                for sk in ("trained_skill_levels", "injected_skill_types", "skill_required_skills")
+                if sk in f_sk_raw
+            }
     for k, v in primary.items():
         if k == "active_target_id":
             merged[k] = v
@@ -7484,6 +7493,8 @@ class PlaytesterBugOracle:
                             warp_min_range_m = mr
             elif meth_low in ("warptoobject", "warptolocation", "warptomember", "warptoagentinspace"):
                 target_id = target_id or cls._coerce_positive_int(args_tuple[0])
+                if not target_name and isinstance(args_tuple[0], str):
+                    target_name = args_tuple[0].strip()
                 if len(args_tuple) >= 2:
                     mr = cls._coerce_finite_float(args_tuple[1])
                     if mr is not None and mr >= 0.0:
@@ -7578,17 +7589,18 @@ class PlaytesterBugOracle:
 
         act = action if isinstance(action, dict) else {}
         act_type = str(act.get("type") or "").strip().lower() if act else ""
-        has_explicit_warp_str_dest = bool(
-            meth_low in ("cmdwarptostuff", "cmdwarptostuffautopilot", "warptoobject", "warptolocation", "warptomember", "warptoagentinspace")
-            and args_tuple
-            and target_id is None
-            and bool(target_name)
+        has_explicit_warp_dest_arg = bool(
+            (meth_low in ("cmdwarptostuff", "cmdwarptostuffautopilot") and len(args_tuple) >= 2)
+            or (
+                meth_low in ("warptoobject", "warptolocation", "warptomember", "warptoagentinspace")
+                and len(args_tuple) >= 1
+            )
         )
         if (
             canonical_key in ("WarpTooShort", "WarpDistanceTooClose", "WarpDestinationGone")
             and isinstance(flight_recorder, dict)
             and target_id is None
-            and not has_explicit_warp_str_dest
+            and not has_explicit_warp_dest_arg
         ):
             target_id = cls._coerce_positive_int(flight_recorder.get("warp_target_id"))
         if act:
@@ -7612,7 +7624,7 @@ class PlaytesterBugOracle:
                     d_act = _collect_id_list(act.get("drone_ids"))
                     if d_act:
                         launch_count = len(d_act)
-            if target_id is None and not has_explicit_warp_str_dest:
+            if target_id is None and not has_explicit_warp_dest_arg:
                 if canonical_key in ("WarpTooShort", "WarpDistanceTooClose", "WarpDestinationGone"):
                     target_id = cls._coerce_positive_int(
                         act.get("warp_target_id") or act.get("item_id") or act.get("target_id")
@@ -7941,7 +7953,7 @@ class PlaytesterBugOracle:
                     exact_known = False
                     break
                 uvol = cls._coerce_finite_float(mrec.get("unit_volume_m3"))
-                src_qty = cls._coerce_positive_int(mrec.get("quantity"))
+                src_qty = cls._coerce_nonneg_int(mrec.get("quantity"))
                 if uvol is None or uvol <= 0.0:
                     all_known = False
                     exact_known = False
@@ -10786,8 +10798,8 @@ class PlaytesterBugOracle:
             return False, None
 
         has_slot_cue = (
-            any(tok in reason_low for tok in ("no slots", "no free", "no available", "slots full", "nofreeslot"))
-            or bool(re.search(r"\bno\s+\w*\s*slot", reason_low))
+            any(tok in reason_low for tok in ("no slots", "slots full", "nofreeslot"))
+            or bool(re.search(r"\bno\s+(?:\w+\s+){0,2}slots?\b", reason_low))
         )
 
         client_rack = bay_rack or (item_rack if item_rack else None)
@@ -10947,7 +10959,7 @@ class PlaytesterBugOracle:
         if not isinstance(raw_q_items, list) or q_len is None:
             return False, None
         q_items = [qi for qi in raw_q_items if isinstance(qi, dict)]
-        queue_truncated = q_len > len(raw_q_items)
+        queue_truncated = q_len > len(q_items)
 
         req_sk = cls._extract_required_skills_mapping(raw_err, ui_state, ctx)
         tgt_pos = cls._coerce_nonneg_int((ctx.get("action") or {}).get("queue_position"))
