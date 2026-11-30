@@ -30,7 +30,8 @@ use std::path::{Path, PathBuf};
 /// Classification of an RPC in the client contract sweep (`G3` non-vacuity accounting, `#912`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RpcValidationClass {
-    /// Reply was non-vacuously validated across `paths_checked` structural/semantic paths.
+    /// Reply was non-vacuously validated (calling-function shape satisfied; downstream window
+    /// reads require expectations coverage) across `paths_checked` structural/semantic paths.
     Validated { paths_checked: usize },
     /// Reply succeeded, but returned an empty collection (so element paths `[]`/`[*]` were never
     /// exercised) or the client only discards/stores the return value without structural ops.
@@ -77,7 +78,7 @@ pub struct ContractSweepReport {
 impl ContractSweepReport {
     pub fn print_summary(&self) {
         println!(
-            "=== RPC CONTRACT REPORT (v={}, sha256={}..): validated={}, vacuous={}, domain_rejected={}, unimplemented={}, shape_violations={}, notify_violations={} ===",
+            "=== RPC CONTRACT REPORT (v={}, sha256={}..): validated (calling-function shape satisfied; downstream window reads require expectations coverage)={}, vacuous={}, domain_rejected={}, unimplemented={}, shape_violations={}, notify_violations={} ===",
             self.expectations_version,
             &self.expectations_sha256[..12.min(self.expectations_sha256.len())],
             self.validated.len(),
@@ -949,6 +950,77 @@ fn is_int_subscript_segment(seg: &str) -> bool {
         .is_some()
 }
 
+fn parse_int_subscript_op(op: &str) -> Option<isize> {
+    op.strip_prefix("subscript[")?
+        .strip_suffix(']')?
+        .parse::<isize>()
+        .ok()
+}
+
+fn can_be_int_subscripted(val: &PyRep) -> bool {
+    match val {
+        PyRep::Tuple(_)
+        | PyRep::List(_)
+        | PyRep::Rowset { .. }
+        | PyRep::TupleSet { .. }
+        | PyRep::DBRow { .. }
+        | PyRep::Dict(_)
+        | PyRep::IndexRowset { .. }
+        | PyRep::ObjectEx { .. }
+        | PyRep::String(_) => true,
+        PyRep::Object { type_name, args } => {
+            type_name.ends_with(".Row") || type_name == "Row" || can_be_int_subscripted(args)
+        }
+        PyRep::KeyVal(_)
+        | PyRep::Integer(_)
+        | PyRep::Bool(_)
+        | PyRep::Real(_)
+        | PyRep::Bytes(_)
+        | PyRep::Buffer(_)
+        | PyRep::Token(_)
+        | PyRep::Picked(_)
+        | PyRep::PySet(_)
+        | PyRep::Set(_)
+        | PyRep::SubStruct(_)
+        | PyRep::SubStream(_)
+        | PyRep::ChecksumedStream { .. }
+        | PyRep::None => false,
+    }
+}
+
+fn is_empty_int_subscript_collection(val: &PyRep) -> bool {
+    match val {
+        PyRep::Tuple(items) | PyRep::List(items) => items.is_empty(),
+        PyRep::Rowset { rows, .. } | PyRep::TupleSet { rows, .. } => rows.is_empty(),
+        PyRep::DBRow { columns, .. } => columns.is_empty(),
+        PyRep::Dict(entries) => entries.is_empty(),
+        PyRep::IndexRowset { items, .. } => items.is_empty(),
+        PyRep::ObjectEx { list, dict, .. } => {
+            if val.is_crowset() || !list.is_empty() {
+                list.is_empty()
+            } else {
+                dict.is_empty()
+            }
+        }
+        PyRep::String(s) => s.is_empty(),
+        PyRep::Object { type_name, args } => {
+            if type_name.ends_with(".Row") || type_name == "Row" {
+                if let PyRep::Tuple(parts) = args.as_ref() {
+                    if let Some(PyRep::List(vals)) = parts.get(1) {
+                        return vals.is_empty();
+                    }
+                } else if let Some(PyRep::List(vals)) = get_subscript_str(args, "line") {
+                    return vals.is_empty();
+                }
+                false
+            } else {
+                is_empty_int_subscript_collection(args)
+            }
+        }
+        _ => false,
+    }
+}
+
 /// Returns true when `path` is a `GetSubLocation` tuple-subscript child (`[][0]` / `[][1]`)
 /// of a polymorphic item/SubLocation union collection (`[]` / `[*]`) whose parent ops guard
 /// on `passed_to:type#0` / `isinstance:` and whose runtime parent elements are non-empty
@@ -1471,6 +1543,41 @@ pub fn validate_reply_shape_with_metrics(
                     outcome.violations.push(format!(
                         "{rpc_name}: path `{path}` requires key-indexed mapping (`contains[*]` + `subscript[*]`), got flat Rowset {val:?}"
                     ));
+                }
+            }
+
+            // 1c-bis. Validate integer subscript `subscript[<int>]` (#1456)
+            let is_polymorphic_sublocation = ops.iter().any(|o| {
+                *o == "passed_to:self.IsModuleOverloaded#0"
+                    || *o == "passed_to:type#0"
+                    || o.contains("IsSubLocation")
+            }) || is_polymorphic_scalar_sublocation_branch(
+                &root,
+                path,
+                &ops,
+                reply_shape,
+                preserve_cached,
+            );
+            if !has_isinstance_guard && !is_polymorphic_sublocation {
+                let has_truth_or_len_guard = ops
+                    .iter()
+                    .any(|o| matches!(*o, "truthy" | "len" | "compare>0"));
+                for op in &ops {
+                    if let Some(idx) = parse_int_subscript_op(op) {
+                        if !can_be_int_subscripted(&val) {
+                            outcome.violations.push(format!(
+                                "{rpc_name}: path `{path}` performs integer subscript `{op}`, but server returned non-indexable {val:?}"
+                            ));
+                        } else if get_subscript_int(&val, idx).is_none() {
+                            if is_empty_int_subscript_collection(&val) && has_truth_or_len_guard {
+                                outcome.had_unexercised_collection_elements = true;
+                            } else {
+                                outcome.violations.push(format!(
+                                    "{rpc_name}: path `{path}` performs integer subscript `{op}`, but subscript returned None for {val:?}"
+                                ));
+                            }
+                        }
+                    }
                 }
             }
 
@@ -3236,6 +3343,103 @@ mod tests {
         );
         assert!(subloc_outcome.violations.is_empty());
         assert!(!subloc_outcome.had_unexercised_collection_elements);
+    }
+
+    #[test]
+    fn char_mgr_get_public_info3_rejects_bare_keyval_and_accepts_rowset_gh1456() {
+        let shape = serde_json::json!({
+            "$": ["compareis_notnull", "subscript[0]", "truthy"],
+            "[0]": [
+                "attr:bloodlineID",
+                "attr:corporationID",
+                "attr:description",
+                "attr:militiaFactionID",
+                "attr:startDateTime",
+                "compareis_notnull",
+                "getattr[\"medal1GraphicID\"]"
+            ]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let bare_keyval = PyRep::keyval([
+            ("bloodlineID", PyRep::Integer(1)),
+            ("corporationID", PyRep::Integer(1_000_009)),
+            ("description", PyRep::String("bio".into())),
+            ("militiaFactionID", PyRep::None),
+            ("startDateTime", PyRep::Integer(133_000_000_000_000_000)),
+        ]);
+        let bad_outcome = validate_reply_shape_with_metrics(
+            None,
+            "charMgr.GetPublicInfo3",
+            &bare_keyval,
+            &shape,
+        );
+        assert!(
+            bad_outcome
+                .violations
+                .iter()
+                .any(|v| v.contains("non-indexable") && v.contains("subscript[0]")),
+            "bare KeyVal for charMgr.GetPublicInfo3 must fail with non-indexable subscript[0] violation, got {:?}",
+            bad_outcome.violations
+        );
+
+        let one_row_rowset = PyRep::rowset(
+            vec![
+                "bloodlineID",
+                "corporationID",
+                "description",
+                "militiaFactionID",
+                "startDateTime",
+            ],
+            vec![vec![
+                PyRep::Integer(1),
+                PyRep::Integer(1_000_009),
+                PyRep::String("bio".into()),
+                PyRep::None,
+                PyRep::Integer(133_000_000_000_000_000),
+            ]],
+        );
+        let ok_outcome = validate_reply_shape_with_metrics(
+            None,
+            "charMgr.GetPublicInfo3",
+            &one_row_rowset,
+            &shape,
+        );
+        assert!(
+            ok_outcome.violations.is_empty(),
+            "1-row Rowset for charMgr.GetPublicInfo3 must pass validation, got {:?}",
+            ok_outcome.violations
+        );
+        assert!(matches!(
+            ok_outcome.classification(),
+            RpcValidationClass::Validated { .. }
+        ));
+
+        let empty_rowset = PyRep::rowset(
+            vec![
+                "bloodlineID",
+                "corporationID",
+                "description",
+                "militiaFactionID",
+                "startDateTime",
+            ],
+            vec![],
+        );
+        let vacuous_outcome = validate_reply_shape_with_metrics(
+            None,
+            "charMgr.GetPublicInfo3",
+            &empty_rowset,
+            &shape,
+        );
+        assert!(
+            vacuous_outcome.violations.is_empty(),
+            "empty Rowset with truthy guard should be vacuous, not a hard violation: {:?}",
+            vacuous_outcome.violations
+        );
+        assert!(vacuous_outcome.had_unexercised_collection_elements);
+        assert_eq!(vacuous_outcome.classification(), RpcValidationClass::Vacuous);
     }
 
     #[test]

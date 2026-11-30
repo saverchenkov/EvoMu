@@ -141,6 +141,8 @@ pub fn format_player_statistics_rep(st: &PlayerProjectState) -> PyRep {
     let projects_map = PyRep::Dict(vec![
         (PyRep::String(st.project_id.clone()), proj.clone()),
         (PyRep::String(ACTIVE_PROJECT_ID.into()), proj.clone()),
+        // V24 `subcellularwindow.pyj::WindowHeader.get_player_statistics` indexes `projects[0]["score"]`.
+        (PyRep::Integer(0), proj.clone()),
     ]);
     PyRep::keyval([
         ("rank", PyRep::Integer(st.rank)),
