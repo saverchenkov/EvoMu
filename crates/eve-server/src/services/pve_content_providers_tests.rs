@@ -483,12 +483,17 @@ async fn pochven_reactivation_prunes_stale_hypnosian_ai_f06_and_dead_live_stop_c
     if let Some(mut stale) =
         crate::services::combat_crimewatch::extended_npcs_in_system(&ctx, pochven_sys)
             .into_iter()
-            .next()
+            .find(|n| n.archetype == "PochvenHypnosianSleeper")
     {
         stale.ball_id = stale_bid;
         stale.solar_system_id = pochven_sys;
-        stale.archetype = "PochvenHypnosianSleeper".to_string();
-        crate::services::combat_crimewatch::insert_extended_npc(&ctx, pochven_sys, stale);
+        crate::services::combat_crimewatch::sync_and_update_extended_npcs_no_db_write(
+            &ctx.db,
+            ctx.combat_ephemeral.as_ref(),
+            pochven_sys,
+            [stale],
+            &[],
+        );
     }
 
     let h2 = ctx.systems.get_or_spawn(pochven_sys);
