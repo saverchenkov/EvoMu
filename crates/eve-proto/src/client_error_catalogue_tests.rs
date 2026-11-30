@@ -1093,7 +1093,7 @@ fn negative_missing_and_incompatible_params_are_rejected_by_name() {
             "UE_LOC 2-tuple",
             UserErrorKey::CustomInfo,
             "info",
-            UserErrorArg::Label("UI/Messages/Test").into_pyrep(),
+            UserErrorArg::Label(UI_LABEL_GATE_CLOSED).into_pyrep(),
         ),
         (
             "UE_LOC 3-tuple",
@@ -1101,7 +1101,7 @@ fn negative_missing_and_incompatible_params_are_rejected_by_name() {
             "info",
             PyRep::Tuple(vec![
                 PyRep::Integer(101),
-                PyRep::String("UI/Messages/Test".into()),
+                PyRep::String(UI_LABEL_GATE_CLOSED.into()),
                 PyRep::Dict(vec![(PyRep::String("k".into()), PyRep::Integer(1))]),
             ]),
         ),
@@ -1190,7 +1190,7 @@ fn negative_missing_and_incompatible_params_are_rejected_by_name() {
     for kind_json in ["messageid", "location", "npcOrganization"] {
         let cat = synthetic_catalogue_for_kind(kind_json);
         let bad = match kind_json {
-            "messageid" => UserErrorArg::Label("UI/Messages/Test").into_pyrep(),
+            "messageid" => UserErrorArg::Label(UI_LABEL_GATE_CLOSED).into_pyrep(),
             _ => PyRep::Tuple(vec![PyRep::Integer(999), PyRep::Integer(123)]),
         };
         assert!(
@@ -1271,7 +1271,7 @@ fn negative_missing_and_incompatible_params_are_rejected_by_name() {
     generic_cat
         .validate_client_error(&ClientError::User {
             key: UserErrorKey::NotCloseEnoughToJump,
-            args: vec![("maxdist".into(), UserErrorArg::Label("UI/Generic").into_pyrep())],
+            args: vec![("maxdist".into(), UserErrorArg::Label(UI_LABEL_SHIP_TOO_LARGE).into_pyrep())],
         })
         .expect("generic must accept valid UE_LOC tuple");
 }
