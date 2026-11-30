@@ -1414,14 +1414,17 @@ impl NpcSpawnManager {
         self.remove_npc_and_record_cooldown_with_sde(&ctx.sde, sys_id, npc_ball_id, now_unix)
     }
 
-    pub(crate) fn apply_ai_step_cleanup_with_sde(
+    /// Removes dead/stale NPCs (`to_remove`) and removes any tracked NPC IDs among
+    /// `destroyed_target_ids`, returning index-keyed removals + Clone Soldier cooldowns without
+    /// moving caller-owned `Ball` payloads across the actor boundary (`BF-01`, `#1541`).
+    pub(crate) fn apply_ai_step_cleanup_ids_with_sde(
         &mut self,
         sde: &SdeRegistry,
         sys_id: u32,
         to_remove: Vec<i64>,
-        destroyed_balls: Vec<(i64, i64, Ball)>,
+        destroyed_target_ids: Vec<i64>,
         now_unix: u64,
-    ) -> AiCleanupActions {
+    ) -> AiActorCleanupResult {
         let mut clone_soldier_cooldowns = Vec::new();
         for dead_id in to_remove {
             if let Some((_dead_ent, cs_until)) =
@@ -1434,25 +1437,41 @@ impl NpcSpawnManager {
         }
 
         let mut destroyed_tracked_npcs = Vec::new();
-        let mut remaining_destructions = Vec::with_capacity(destroyed_balls.len());
-        for (attacker_npc_id, target_id, dead_ball) in destroyed_balls {
+        for (idx, target_id) in destroyed_target_ids.into_iter().enumerate() {
             if let Some((entity, cs_until)) =
                 self.remove_npc_and_record_cooldown_with_sde(sde, sys_id, target_id, now_unix)
             {
                 if let Some(until) = cs_until {
                     clone_soldier_cooldowns.push(until);
                 }
-                destroyed_tracked_npcs.push((attacker_npc_id, entity));
-            } else {
-                remaining_destructions.push((attacker_npc_id, target_id, dead_ball));
+                destroyed_tracked_npcs.push((idx, entity));
             }
         }
 
-        AiCleanupActions {
+        AiActorCleanupResult {
             clone_soldier_cooldowns,
             destroyed_tracked_npcs,
-            remaining_destructions,
         }
+    }
+
+    pub(crate) fn apply_ai_step_cleanup_with_sde(
+        &mut self,
+        sde: &SdeRegistry,
+        sys_id: u32,
+        to_remove: Vec<i64>,
+        destroyed_balls: Vec<(i64, i64, Ball)>,
+        now_unix: u64,
+    ) -> AiCleanupActions {
+        let destroyed_target_ids: Vec<i64> =
+            destroyed_balls.iter().map(|&(_, tid, _)| tid).collect();
+        let actor_res = self.apply_ai_step_cleanup_ids_with_sde(
+            sde,
+            sys_id,
+            to_remove,
+            destroyed_target_ids,
+            now_unix,
+        );
+        partition_ai_cleanup_actions(actor_res, destroyed_balls)
     }
 
     fn apply_ai_step_cleanup(
@@ -1632,10 +1651,67 @@ pub struct AiStepPlan {
     pub(crate) dmg_actions: Vec<AiDamageAction>,
 }
 
+#[derive(Debug)]
+pub struct AiActorCleanupResult {
+    pub(crate) clone_soldier_cooldowns: Vec<u64>,
+    pub(crate) destroyed_tracked_npcs: Vec<(usize, NpcCombatEntity)>,
+}
+
 pub struct AiCleanupActions {
     pub(crate) clone_soldier_cooldowns: Vec<u64>,
     pub(crate) destroyed_tracked_npcs: Vec<(i64, NpcCombatEntity)>,
     pub(crate) remaining_destructions: Vec<(i64, i64, Ball)>,
+}
+
+pub(crate) fn partition_ai_cleanup_actions(
+    actor_res: AiActorCleanupResult,
+    destroyed_balls: Vec<(i64, i64, Ball)>,
+) -> AiCleanupActions {
+    let mut tracked_by_idx: HashMap<usize, NpcCombatEntity> =
+        actor_res.destroyed_tracked_npcs.into_iter().collect();
+    let mut destroyed_tracked_npcs = Vec::with_capacity(tracked_by_idx.len());
+    let mut remaining_destructions =
+        Vec::with_capacity(destroyed_balls.len().saturating_sub(tracked_by_idx.len()));
+    for (idx, (attacker_npc_id, target_id, dead_ball)) in destroyed_balls.into_iter().enumerate() {
+        if let Some(entity) = tracked_by_idx.remove(&idx) {
+            destroyed_tracked_npcs.push((attacker_npc_id, entity));
+        } else {
+            remaining_destructions.push((attacker_npc_id, target_id, dead_ball));
+        }
+    }
+    AiCleanupActions {
+        clone_soldier_cooldowns: actor_res.clone_soldier_cooldowns,
+        destroyed_tracked_npcs,
+        remaining_destructions,
+    }
+}
+
+/// Applies actor-side NPC removal / respawn cooldowns on `sys_handle`, while keeping caller-owned
+/// `destroyed_balls` intact so non-tracked balls (or all destroyed balls if the actor closes or
+/// times out) always execute `finalize_ai_step_cleanup` -> `death_pipeline::on_ball_destroyed_sync` (`BF-01`, `#1541`).
+pub(crate) fn complete_ai_step_cleanup_sync(
+    ctx: &ServerContext,
+    sys_id: u32,
+    sys_handle: &crate::system_actor::SystemHandle,
+    to_remove: Vec<i64>,
+    destroyed_balls: Vec<(i64, i64, Ball)>,
+    now_unix: u64,
+) {
+    let destroyed_target_ids: Vec<i64> =
+        destroyed_balls.iter().map(|&(_, tid, _)| tid).collect();
+    let actions = match sys_handle.npc_spawns_apply_ai_cleanup_sync(
+        to_remove,
+        destroyed_target_ids,
+        now_unix,
+    ) {
+        Some(actor_res) => partition_ai_cleanup_actions(actor_res, destroyed_balls),
+        None => AiCleanupActions {
+            clone_soldier_cooldowns: Vec::new(),
+            destroyed_tracked_npcs: Vec::new(),
+            remaining_destructions: destroyed_balls,
+        },
+    };
+    finalize_ai_step_cleanup(ctx, sys_id, actions, now_unix);
 }
 
 pub(crate) fn finalize_clone_soldier_cooldown_and_npc_death(
@@ -1695,14 +1771,14 @@ pub(crate) fn step_system_npc_spawns_ai_sync(
         &ball_kinematics,
     );
     let now_unix = ctx.now_unix();
-    let Some(actions) = sys_handle.npc_spawns_apply_ai_cleanup_sync(
+    complete_ai_step_cleanup_sync(
+        ctx,
+        sys_id,
+        &sys_handle,
         plan.to_remove,
         destroyed_balls,
         now_unix,
-    ) else {
-        return;
-    };
-    finalize_ai_step_cleanup(ctx, sys_id, actions, now_unix);
+    );
 }
 
 /// Removes `npc_ball_id` from `sys_id`'s live actor-owned `NpcSpawnManager` (without waking Cold

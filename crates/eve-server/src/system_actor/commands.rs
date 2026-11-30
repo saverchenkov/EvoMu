@@ -1236,9 +1236,9 @@ pub enum SystemCommand {
     /// Removes dead/destroyed NPCs and records respawn cooldowns after AI step world effects (`G3r`, `#1541`).
     NpcSpawnsApplyAiCleanup {
         to_remove: Vec<i64>,
-        destroyed_balls: Vec<(i64, i64, Ball)>,
+        destroyed_target_ids: Vec<i64>,
         now_unix: u64,
-        reply: oneshot::Sender<crate::combat::npc_ai::AiCleanupActions>,
+        reply: oneshot::Sender<crate::combat::npc_ai::AiActorCleanupResult>,
     },
     /// Removes a tracked NPC by ball ID and records its respawn cooldown (`G3r`, `#1541`).
     NpcSpawnsRemoveAndCooldown {

@@ -3469,6 +3469,25 @@ impl SystemRegistry {
         }
     }
 
+    fn with_parked_npc_spawns_read<R>(
+        &self,
+        f: impl FnOnce(&HashMap<SolarSystemId, crate::combat::npc_ai::NpcSpawnManager>) -> R,
+    ) -> R {
+        if held_lock_ranks().iter().any(|&r| r >= RANK_LEAF) {
+            let guard = self
+                .parked_npc_spawns
+                .read_unranked()
+                .unwrap_or_else(|e| e.into_inner());
+            f(&guard)
+        } else {
+            let guard = self
+                .parked_npc_spawns
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            f(&guard)
+        }
+    }
+
     /// Returns `true` if `ball_id` is currently tracked as a belt/special NPC in `solar_system_id`,
     /// reading live system views and parked cold managers without waking Cold systems (`R3`).
     pub fn npc_spawn_entity_tracked(&self, solar_system_id: SolarSystemId, ball_id: i64) -> bool {
@@ -3488,11 +3507,11 @@ impl SystemRegistry {
             if live_covered {
                 return false;
             }
-            self.parked_npc_spawns
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&solar_system_id)
-                .is_some_and(|mgr| mgr.entities.contains_key(&ball_id))
+            self.with_parked_npc_spawns_read(|parked| {
+                parked
+                    .get(&solar_system_id)
+                    .is_some_and(|mgr| mgr.entities.contains_key(&ball_id))
+            })
         })
     }
 
@@ -3508,15 +3527,13 @@ impl SystemRegistry {
                     live_systems.insert(*sys_id);
                 }
             }
-            let parked = self
-                .parked_npc_spawns
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            for (&sys_id, mgr) in parked.iter() {
-                if !live_systems.contains(&sys_id) {
-                    ids.extend(mgr.entities.keys().copied());
+            self.with_parked_npc_spawns_read(|parked| {
+                for (&sys_id, mgr) in parked.iter() {
+                    if !live_systems.contains(&sys_id) {
+                        ids.extend(mgr.entities.keys().copied());
+                    }
                 }
-            }
+            });
             ids
         })
     }

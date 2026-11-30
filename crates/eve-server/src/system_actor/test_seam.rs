@@ -205,15 +205,7 @@ impl super::SystemRegistry {
             },
         );
         if let Err(err) = res {
-            if let Some(leftover) = cell.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                let mut guard = self
-                    .parked_npc_spawns
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner());
-                if !leftover.is_empty() || keep_if_empty_on_cold {
-                    guard.insert(solar_system_id, leftover);
-                }
-            } else if !std::thread::panicking() {
+            if !std::thread::panicking() {
                 panic!("npc_test_helpers failed putting manager for {solar_system_id}: {err}");
             }
         }

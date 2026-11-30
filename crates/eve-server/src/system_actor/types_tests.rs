@@ -1697,7 +1697,7 @@ fn system_command_all_variants_construct_and_match() {
         },
         SystemCommand::NpcSpawnsApplyAiCleanup {
             to_remove: Vec::new(),
-            destroyed_balls: Vec::new(),
+            destroyed_target_ids: Vec::new(),
             now_unix: 1,
             reply: oneshot::channel().0,
         },
@@ -2035,7 +2035,7 @@ fn system_command_may_mutate_system_view_classifies_reads_vs_writes() {
     .may_mutate_system_view());
     assert!(SystemCommand::NpcSpawnsApplyAiCleanup {
         to_remove: Vec::new(),
-        destroyed_balls: Vec::new(),
+        destroyed_target_ids: Vec::new(),
         now_unix: 1,
         reply: oneshot::channel().0,
     }

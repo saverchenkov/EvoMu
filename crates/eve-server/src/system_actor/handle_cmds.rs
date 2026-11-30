@@ -1301,23 +1301,23 @@ pub(in crate::system_actor) fn handle_sync_handle_command(
         }
         SystemCommand::NpcSpawnsApplyAiCleanup {
             to_remove,
-            destroyed_balls,
+            destroyed_target_ids,
             now_unix,
             reply,
         } => {
             let mut fallback_sde = None;
             let sde = actor_sde_or_empty(&exec_ctx.actor_st.sde_opt, &mut fallback_sde);
-            let actions = exec_ctx
+            let res = exec_ctx
                 .actor_st
                 .npc_spawns
-                .apply_ai_step_cleanup_with_sde(
+                .apply_ai_step_cleanup_ids_with_sde(
                     sde,
                     exec_ctx.solar_system_id,
                     to_remove,
-                    destroyed_balls,
+                    destroyed_target_ids,
                     now_unix,
                 );
-            defer_reply(exec_ctx.deferred_replies, reply, actions);
+            defer_reply(exec_ctx.deferred_replies, reply, res);
             None
         }
         SystemCommand::NpcSpawnsRemoveAndCooldown {
@@ -2513,19 +2513,21 @@ impl SystemHandle {
     pub(crate) fn npc_spawns_apply_ai_cleanup_sync(
         &self,
         to_remove: Vec<i64>,
-        destroyed_balls: Vec<(i64, i64, Ball)>,
+        destroyed_target_ids: Vec<i64>,
         now_unix: u64,
-    ) -> Option<crate::combat::npc_ai::AiCleanupActions> {
+    ) -> Option<crate::combat::npc_ai::AiActorCleanupResult> {
         ball_ops::dispatch_actor_sync_reply_recover_closed(
             self,
             "NpcSpawnsApplyAiCleanup",
             ACTOR_CMD_TIMEOUT,
-            (to_remove, destroyed_balls, now_unix),
-            |(to_remove, destroyed_balls, now_unix), reply| SystemCommand::NpcSpawnsApplyAiCleanup {
-                to_remove,
-                destroyed_balls,
-                now_unix,
-                reply,
+            (to_remove, destroyed_target_ids, now_unix),
+            |(to_remove, destroyed_target_ids, now_unix), reply| {
+                SystemCommand::NpcSpawnsApplyAiCleanup {
+                    to_remove,
+                    destroyed_target_ids,
+                    now_unix,
+                    reply,
+                }
             },
         )
         .into_result(self.solar_system_id)
