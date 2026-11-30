@@ -1433,7 +1433,8 @@ async fn handle_fit_ships_v24_item_container_personal_alsc_and_corp_acl() {
         assert!(logs.iter().any(|l| l.action == "ALSCActionTake" && l.actor_id == char_id));
     });
 
-    // 4. Corp container inside office denied without ROLE_CONTAINER_CAN_TAKE, allowed when granted.
+    // 4. Corp container inside office denied without roles or with only ROLE_CONTAINER_CAN_TAKE,
+    //    allowed when BOTH ROLE_HANGAR_CAN_TAKE[0] and ROLE_CONTAINER_CAN_TAKE[0] are held.
     let mut kw_corp = HashMap::new();
     kw_corp.insert("shipTypeID".into(), PyRep::Integer(ship_tid as i64));
     kw_corp.insert("fitInfo".into(), fit_info);
@@ -1444,12 +1445,8 @@ async fn handle_fit_ships_v24_item_container_personal_alsc_and_corp_acl() {
     let corp_denied = handle_fit_ships(&ctx, &mut session, &[], &kw_corp)
         .await
         .expect("handled")
-        .expect_err("corp container without container take role denied");
+        .expect_err("corp container without roles denied");
     assert_eq!(corp_denied.code, "CorpRoleDenied");
-    ctx.db.with_snapshot(|snap| {
-        assert!(!snap.items[&ship_b].singleton);
-        assert_eq!(snap.items[&corp_gun].quantity, 2);
-    });
 
     ctx.db.with_mut_snapshot(|snap| {
         snap.corporations
@@ -1458,10 +1455,27 @@ async fn handle_fit_ships_v24_item_container_personal_alsc_and_corp_acl() {
             .member_roles
             .insert(char_id, eve_db::corp_roles::ROLE_CONTAINER_CAN_TAKE[0]);
     });
+    let corp_container_only_denied = handle_fit_ships(&ctx, &mut session, &[], &kw_corp)
+        .await
+        .expect("handled")
+        .expect_err("corp container with ROLE_CONTAINER_CAN_TAKE only (no hangar take) must be denied");
+    assert_eq!(corp_container_only_denied.code, "CorpRoleDenied");
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.items[&ship_b].singleton);
+        assert_eq!(snap.items[&corp_gun].quantity, 2);
+    });
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.corporations.get_mut(&corp_id).expect("corp").member_roles.insert(
+            char_id,
+            eve_db::corp_roles::ROLE_HANGAR_CAN_TAKE[0]
+                | eve_db::corp_roles::ROLE_CONTAINER_CAN_TAKE[0],
+        );
+    });
     let corp_ok = handle_fit_ships(&ctx, &mut session, &[], &kw_corp)
         .await
         .expect("handled")
-        .expect("corp container with ROLE_CONTAINER_CAN_TAKE[0] succeeds");
+        .expect("corp container with hangar+container take roles succeeds");
     assert_eq!(corp_ok, PyRep::Tuple(vec![PyRep::List(vec![]), PyRep::None]));
     ctx.db.with_snapshot(|snap| {
         assert!(snap.items[&ship_b].singleton);
@@ -1773,5 +1787,769 @@ async fn handle_fit_ships_v24_kwargs_negative_bounds_mismatch_and_atomic_rollbac
         assert!(!snap.items.values().any(|i| i.location_id == courier_hull_id));
         assert_eq!(snap.items[&hang_guns_id].quantity, 1);
     });
+}
+
+#[tokio::test]
+async fn handle_fit_ships_v24_alsc_password_per_action_and_invbroker_add_cargo_flag() {
+    let V24MultiFitTestEnv {
+        ctx,
+        mut session,
+        char_id,
+        station_id,
+        ship_tid,
+        gun_tid,
+        ammo_tid,
+        alsc_tid,
+        cargo_cont_tid,
+        ..
+    } = build_v24_multifit_test_ctx();
+
+    let now_unix = ctx.now_unix();
+    let per_act_alsc = 96_201_100_i64;
+    let alsc_gun = 96_201_101_i64;
+    let cargo_cont = 96_201_102_i64;
+    let hangar_gun = 96_201_103_i64;
+    let hangar_ammo = 96_201_104_i64;
+    let pkg_hull = 96_201_105_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        for (item_id, type_id, loc, flag, qty, singleton) in [
+            (pkg_hull, ship_tid, station_id, InventoryFlag::Hangar, 1, false),
+            (per_act_alsc, alsc_tid, station_id, InventoryFlag::Hangar, 1, true),
+            (alsc_gun, gun_tid, per_act_alsc, InventoryFlag::Cargo, 1, false),
+            (cargo_cont, cargo_cont_tid, station_id, InventoryFlag::Hangar, 1, true),
+            (hangar_gun, gun_tid, station_id, InventoryFlag::Hangar, 1, false),
+            (hangar_ammo, ammo_tid, station_id, InventoryFlag::Hangar, 10, false),
+        ] {
+            snap.items.insert(
+                item_id,
+                InventoryItemRecord {
+                    item_id,
+                    type_id,
+                    owner_id: char_id,
+                    location_id: loc,
+                    flag,
+                    quantity: qty,
+                    singleton,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        crate::services::inventory_fitting::fitting_containers_ships_ops::set_container_password_snap(
+            snap,
+            per_act_alsc,
+            1,
+            "peract-pw",
+            now_unix,
+        )
+        .expect("set password");
+        crate::services::inventory_fitting::fitting_containers_ships_ops::set_container_config_snap(
+            snap,
+            per_act_alsc,
+            &crate::services::inventory_fitting::fitting_containers_ships::ContainerConfig {
+                lock_by_default: false,
+                password_per_action: true,
+                config_bitmask: 0,
+            },
+            now_unix,
+        )
+        .expect("set password_per_action");
+        // Previously unlocked container must still reject without password when password_per_action == true.
+        crate::services::inventory_fitting::fitting_containers_ships_ops::set_container_unlocked_snap(
+            snap,
+            per_act_alsc,
+            char_id,
+            true,
+            now_unix,
+        )
+        .expect("pre-unlock ALSC");
+    });
+
+    let fit_info = PyRep::KeyVal(
+        [(
+            "modulesByFlag".into(),
+            PyRep::Dict(vec![(PyRep::Integer(27), PyRep::Integer(gun_tid as i64))]),
+        )]
+        .into_iter()
+        .collect(),
+    );
+
+    // BF-1611-01: password_per_action=true rejects cached unlock with ALSCPasswordNeededToOpen.
+    let err_pw = handle_fit_ships(
+        &ctx,
+        &mut session,
+        &[],
+        &HashMap::from([
+            ("shipTypeID".into(), PyRep::Integer(ship_tid as i64)),
+            ("fitInfo".into(), fit_info.clone()),
+            ("itemLocationID".into(), PyRep::Integer(station_id)),
+            ("itemContainerID".into(), PyRep::Integer(per_act_alsc)),
+            ("numToFit".into(), PyRep::Integer(1)),
+        ]),
+    )
+    .await
+    .expect("handled")
+    .expect_err("password_per_action ALSC must reject FitShips even when pre-unlocked");
+    assert_eq!(err_pw.code, "ALSCPasswordNeededToOpen");
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.items[&pkg_hull].singleton);
+        assert_eq!(snap.items[&alsc_gun].location_id, per_act_alsc);
+    });
+
+    // BF-1611-02: Deposit gun & ammo via invbroker.Add (default InventoryFlag::Cargo = 5).
+    for moving_id in [hangar_gun, hangar_ammo] {
+        crate::services::inventory_fitting::handle_invbroker_add(
+            &ctx,
+            &mut session,
+            None,
+            &[PyRep::Integer(moving_id), PyRep::Integer(cargo_cont)],
+            &HashMap::new(),
+        )
+        .await
+        .expect("invbroker.Add handled")
+        .expect("invbroker.Add into container succeeds");
+    }
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(
+            snap.items[&hangar_gun].location_id,
+            cargo_cont,
+        );
+        assert_eq!(snap.items[&hangar_gun].flag, InventoryFlag::Cargo);
+        assert_eq!(snap.items[&hangar_ammo].location_id, cargo_cont);
+        assert_eq!(snap.items[&hangar_ammo].flag, InventoryFlag::Cargo);
+    });
+
+    let ok_cargo = handle_fit_ships(
+        &ctx,
+        &mut session,
+        &[],
+        &HashMap::from([
+            ("shipTypeID".into(), PyRep::Integer(ship_tid as i64)),
+            ("fitInfo".into(), fit_info),
+            ("itemLocationID".into(), PyRep::Integer(station_id)),
+            ("itemContainerID".into(), PyRep::Integer(cargo_cont)),
+            (
+                "cargoItemsByType".into(),
+                PyRep::Dict(vec![(PyRep::Integer(ammo_tid as i64), PyRep::Integer(6))]),
+            ),
+            ("numToFit".into(), PyRep::Integer(1)),
+        ]),
+    )
+    .await
+    .expect("handled")
+    .expect("FitShips must consume InventoryFlag::Cargo items stored via invbroker.Add");
+    assert_eq!(ok_cargo, PyRep::Tuple(vec![PyRep::List(vec![]), PyRep::None]));
+    ctx.db.with_snapshot(|snap| {
+        assert!(snap.items[&pkg_hull].singleton);
+        assert_eq!(
+            snap.items.get(&hangar_gun).map(|i| (i.location_id, i.flag)),
+            Some((pkg_hull, InventoryFlag::HiSlot0))
+        );
+        assert_eq!(snap.items.get(&hangar_ammo).map(|i| i.quantity), Some(4));
+        assert!(snap.items.values().any(|i| {
+            i.location_id == pkg_hull
+                && i.flag == InventoryFlag::Cargo
+                && i.type_id == ammo_tid
+                && i.quantity == 6
+        }));
+    });
+}
+
+#[tokio::test]
+async fn handle_fit_ships_v24_corp_deliveries_and_direct_sag_eve_db_rbac() {
+    let V24MultiFitTestEnv {
+        ctx,
+        mut session,
+        char_id,
+        station_id,
+        ship_tid,
+        gun_tid,
+        alsc_tid,
+        ..
+    } = build_v24_multifit_test_ctx();
+
+    let corp_id = 98_900_202_i64;
+    let deliv_cont = 96_201_201_i64;
+    let deliv_gun = 96_201_202_i64;
+    let sag_cont = 96_201_203_i64;
+    let sag_gun = 96_201_204_i64;
+    let hull_deliv = 96_201_205_i64;
+    let hull_sag = 96_201_206_i64;
+    let now_unix = ctx.now_unix();
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut corp = eve_db::CorporationRecord::new(corp_id, "Deliver Corp", "DELV", 96_999_200);
+        corp.hq_station_id = Some(station_id);
+        corp.members = std::collections::HashSet::from([char_id]);
+        corp.member_roles = HashMap::from([(char_id, eve_db::corp_roles::ROLE_TRADER)]);
+        snap.corporations.insert(corp_id, corp);
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = corp_id;
+        }
+        // Direct station-root CorpDeliveries & CorpSAG1 containers (no type_id=27 office):
+        // exercises actor=Some(char_id) directly through eve_db::validate_corp_take_access.
+        for (item_id, type_id, owner, loc, flag, qty, singleton) in [
+            (deliv_cont, alsc_tid, corp_id, station_id, InventoryFlag::CorpDeliveries, 1, true),
+            (deliv_gun, gun_tid, corp_id, deliv_cont, InventoryFlag::Cargo, 1, false),
+            (sag_cont, alsc_tid, corp_id, station_id, InventoryFlag::CorpSAG1, 1, true),
+            (sag_gun, gun_tid, corp_id, sag_cont, InventoryFlag::Cargo, 1, false),
+            (hull_deliv, ship_tid, char_id, station_id, InventoryFlag::Hangar, 1, false),
+            (hull_sag, ship_tid, char_id, station_id, InventoryFlag::Hangar, 1, false),
+        ] {
+            snap.items.insert(
+                item_id,
+                InventoryItemRecord {
+                    item_id,
+                    type_id,
+                    owner_id: owner,
+                    location_id: loc,
+                    flag,
+                    quantity: qty,
+                    singleton,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+    session.corporation_id = Some(corp_id);
+
+    let fit_info = PyRep::KeyVal(
+        [(
+            "modulesByFlag".into(),
+            PyRep::Dict(vec![(PyRep::Integer(27), PyRep::Integer(gun_tid as i64))]),
+        )]
+        .into_iter()
+        .collect(),
+    );
+
+    // (a) ROLE_TRADER alone lacks ROLE_DELIVERIES_HANGAR_CONTAINER_TAKE -> CorpRoleDenied.
+    let trader_only_err = handle_fit_ships(
+        &ctx,
+        &mut session,
+        &[PyRep::List(vec![PyRep::Integer(hull_deliv)])],
+        &HashMap::from([
+            ("fitInfo".into(), fit_info.clone()),
+            ("itemLocationID".into(), PyRep::Integer(station_id)),
+            ("itemContainerID".into(), PyRep::Integer(deliv_cont)),
+        ]),
+    )
+    .await
+    .expect("handled")
+    .expect_err("ROLE_TRADER-only must be denied on CorpDeliveries container");
+    assert_eq!(trader_only_err.code, "CorpRoleDenied");
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.items[&hull_deliv].singleton);
+        assert_eq!(snap.items[&deliv_gun].location_id, deliv_cont);
+    });
+
+    // Grant ROLE_DELIVERIES_HANGAR_CONTAINER_TAKE alongside ROLE_TRADER -> succeeds & transfers owner.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.corporations.get_mut(&corp_id).expect("corp").member_roles.insert(
+            char_id,
+            eve_db::corp_roles::ROLE_TRADER
+                | eve_db::corp_roles::ROLE_DELIVERIES_HANGAR_CONTAINER_TAKE,
+        );
+    });
+    let deliv_ok = handle_fit_ships(
+        &ctx,
+        &mut session,
+        &[PyRep::List(vec![PyRep::Integer(hull_deliv)])],
+        &HashMap::from([
+            ("fitInfo".into(), fit_info.clone()),
+            ("itemLocationID".into(), PyRep::Integer(station_id)),
+            ("itemContainerID".into(), PyRep::Integer(deliv_cont)),
+        ]),
+    )
+    .await
+    .expect("handled")
+    .expect("CorpDeliveries container with container take role succeeds");
+    assert_eq!(deliv_ok, PyRep::Tuple(vec![PyRep::List(vec![]), PyRep::None]));
+    ctx.db.with_snapshot(|snap| {
+        assert!(snap.items[&hull_deliv].singleton);
+        assert_eq!(snap.items[&deliv_gun].location_id, hull_deliv);
+        assert_eq!(snap.items[&deliv_gun].owner_id, char_id);
+    });
+
+    // (b) Direct CorpSAG1 container: ROLE_CONTAINER_CAN_TAKE[0]-only (no ROLE_HANGAR_CAN_TAKE[0]) -> CorpRoleDenied.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.corporations
+            .get_mut(&corp_id)
+            .expect("corp")
+            .member_roles
+            .insert(char_id, eve_db::corp_roles::ROLE_CONTAINER_CAN_TAKE[0]);
+    });
+    let cont_only_err = handle_fit_ships(
+        &ctx,
+        &mut session,
+        &[PyRep::List(vec![PyRep::Integer(hull_sag)])],
+        &HashMap::from([
+            ("fitInfo".into(), fit_info.clone()),
+            ("itemLocationID".into(), PyRep::Integer(station_id)),
+            ("itemContainerID".into(), PyRep::Integer(sag_cont)),
+        ]),
+    )
+    .await
+    .expect("handled")
+    .expect_err("ROLE_CONTAINER_CAN_TAKE-only without ROLE_HANGAR_CAN_TAKE denied");
+    assert_eq!(cont_only_err.code, "CorpRoleDenied");
+
+    // Unmatured pending role grant also fails closed under promoted-only enforcement.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.corporations.get_mut(&corp_id).expect("corp").member_roles.insert(char_id, 0);
+        snap.corp_governance
+            .entry(corp_id)
+            .or_default()
+            .pending_role_grants
+            .insert(
+                char_id,
+                (
+                    eve_db::corp_roles::ROLE_HANGAR_CAN_TAKE[0]
+                        | eve_db::corp_roles::ROLE_CONTAINER_CAN_TAKE[0],
+                    now_unix + 3_600,
+                ),
+            );
+    });
+    let pending_err = handle_fit_ships(
+        &ctx,
+        &mut session,
+        &[PyRep::List(vec![PyRep::Integer(hull_sag)])],
+        &HashMap::from([
+            ("fitInfo".into(), fit_info.clone()),
+            ("itemLocationID".into(), PyRep::Integer(station_id)),
+            ("itemContainerID".into(), PyRep::Integer(sag_cont)),
+        ]),
+    )
+    .await
+    .expect("handled")
+    .expect_err("unmatured pending roles must fail closed");
+    assert_eq!(pending_err.code, "CorpRoleDenied");
+    assert!(!ctx.db.with_snapshot(|snap| snap.items[&hull_sag].singleton));
+
+    // Matured promoted Hangar + Container Take roles succeed cleanly.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.corp_governance.entry(corp_id).or_default().pending_role_grants.clear();
+        snap.corporations.get_mut(&corp_id).expect("corp").member_roles.insert(
+            char_id,
+            eve_db::corp_roles::ROLE_HANGAR_CAN_TAKE[0]
+                | eve_db::corp_roles::ROLE_CONTAINER_CAN_TAKE[0],
+        );
+    });
+    let sag_ok = handle_fit_ships(
+        &ctx,
+        &mut session,
+        &[PyRep::List(vec![PyRep::Integer(hull_sag)])],
+        &HashMap::from([
+            ("fitInfo".into(), fit_info),
+            ("itemLocationID".into(), PyRep::Integer(station_id)),
+            ("itemContainerID".into(), PyRep::Integer(sag_cont)),
+        ]),
+    )
+    .await
+    .expect("handled")
+    .expect("matured hangar + container take roles succeed");
+    assert_eq!(sag_ok, PyRep::Tuple(vec![PyRep::List(vec![]), PyRep::None]));
+    ctx.db.with_snapshot(|snap| {
+        assert!(snap.items[&hull_sag].singleton);
+        assert_eq!(snap.items[&sag_gun].location_id, hull_sag);
+        assert_eq!(snap.items[&sag_gun].owner_id, char_id);
+    });
+}
+
+#[tokio::test]
+async fn handle_fit_ships_v24_personal_container_in_corp_office_and_upwell_hangar() {
+    let V24MultiFitTestEnv {
+        ctx,
+        mut session,
+        char_id,
+        station_id,
+        ship_tid,
+        gun_tid,
+        cargo_cont_tid,
+        ..
+    } = build_v24_multifit_test_ctx();
+
+    let corp_id = 98_900_303_i64;
+    let office_id = 96_201_300_i64;
+    let personal_office_cont = 96_201_301_i64;
+    let office_gun = 96_201_302_i64;
+    let office_hull = 96_201_303_i64;
+
+    let struct_id = 1_000_000_000_950_i64;
+    let personal_upwell_cont = 96_201_304_i64;
+    let upwell_gun = 96_201_305_i64;
+    let upwell_hull = 96_201_306_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut corp = eve_db::CorporationRecord::new(corp_id, "Office Corp", "OFFC", 96_999_300);
+        corp.hq_station_id = Some(station_id);
+        corp.members = std::collections::HashSet::from([char_id]);
+        // Wrong division first (CorpSAG1 take only, missing CorpSAG2/CorpSAG3).
+        corp.member_roles = HashMap::from([(char_id, eve_db::corp_roles::ROLE_HANGAR_CAN_TAKE[0])]);
+        snap.corporations.insert(corp_id, corp);
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = corp_id;
+        }
+        snap.structures.insert(
+            struct_id,
+            eve_db::UpwellStructureRecord {
+                structure_id: struct_id,
+                type_id: 35_832, // Astrahus
+                owner_corp_id: corp_id,
+                solar_system_id: 30_000_142,
+                name: "Corp Fit Citadel".into(),
+                position: [20_000.0, 0.0, 0.0],
+                state: "ShieldVulnerable".into(),
+                quantum_core_installed: true,
+                ..Default::default()
+            },
+        );
+        for (item_id, type_id, owner, loc, flag, qty, singleton) in [
+            (office_id, 27, corp_id, station_id, InventoryFlag::Hangar, 1, true),
+            (personal_office_cont, cargo_cont_tid, char_id, office_id, InventoryFlag::CorpSAG2, 1, true),
+            (office_gun, gun_tid, char_id, personal_office_cont, InventoryFlag::Cargo, 1, false),
+            (office_hull, ship_tid, char_id, station_id, InventoryFlag::Hangar, 1, false),
+            (personal_upwell_cont, cargo_cont_tid, char_id, struct_id, InventoryFlag::CorpSAG3, 1, true),
+            (upwell_gun, gun_tid, char_id, personal_upwell_cont, InventoryFlag::Cargo, 1, false),
+            (upwell_hull, ship_tid, char_id, struct_id, InventoryFlag::Hangar, 1, false),
+        ] {
+            snap.items.insert(
+                item_id,
+                InventoryItemRecord {
+                    item_id,
+                    type_id,
+                    owner_id: owner,
+                    location_id: loc,
+                    flag,
+                    quantity: qty,
+                    singleton,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+    session.corporation_id = Some(corp_id);
+
+    let fit_info = PyRep::KeyVal(
+        [(
+            "modulesByFlag".into(),
+            PyRep::Dict(vec![(PyRep::Integer(27), PyRep::Integer(gun_tid as i64))]),
+        )]
+        .into_iter()
+        .collect(),
+    );
+
+    // (a) NPC station corp office personal container in CorpSAG2:
+    //     non-Director lacking ROLE_HANGAR_CAN_TAKE[1] fails, then with ROLE_HANGAR_CAN_TAKE[1] succeeds.
+    let err_off = handle_fit_ships(
+        &ctx,
+        &mut session,
+        &[PyRep::List(vec![PyRep::Integer(office_hull)])],
+        &HashMap::from([
+            ("fitInfo".into(), fit_info.clone()),
+            ("itemLocationID".into(), PyRep::Integer(station_id)),
+            ("itemContainerID".into(), PyRep::Integer(personal_office_cont)),
+        ]),
+    )
+    .await
+    .expect("handled")
+    .expect_err("personal container in CorpSAG2 denied without ROLE_HANGAR_CAN_TAKE[1]");
+    assert_eq!(err_off.code, "CorpRoleDenied");
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.corporations
+            .get_mut(&corp_id)
+            .expect("corp")
+            .member_roles
+            .insert(char_id, eve_db::corp_roles::ROLE_HANGAR_CAN_TAKE[1]);
+    });
+    let ok_off = handle_fit_ships(
+        &ctx,
+        &mut session,
+        &[PyRep::List(vec![PyRep::Integer(office_hull)])],
+        &HashMap::from([
+            ("fitInfo".into(), fit_info.clone()),
+            ("itemLocationID".into(), PyRep::Integer(station_id)),
+            ("itemContainerID".into(), PyRep::Integer(personal_office_cont)),
+        ]),
+    )
+    .await
+    .expect("handled")
+    .expect("non-Director with ROLE_HANGAR_CAN_TAKE[1] uses personal container in corp office");
+    assert_eq!(ok_off, PyRep::Tuple(vec![PyRep::List(vec![]), PyRep::None]));
+    ctx.db.with_snapshot(|snap| {
+        assert!(snap.items[&office_hull].singleton);
+        assert_eq!(
+            snap.items.get(&office_gun).map(|i| (i.location_id, i.flag)),
+            Some((office_hull, InventoryFlag::HiSlot0))
+        );
+    });
+
+    // (b) Upwell structure corp hangar personal container in CorpSAG3 (no type_id=27 office):
+    session.station_id = None;
+    session.structure_id = Some(struct_id);
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.station_id = None;
+            ch.structure_id = Some(struct_id);
+        }
+    });
+
+    let err_upwell = handle_fit_ships(
+        &ctx,
+        &mut session,
+        &[PyRep::List(vec![PyRep::Integer(upwell_hull)])],
+        &HashMap::from([
+            ("fitInfo".into(), fit_info.clone()),
+            ("itemLocationID".into(), PyRep::Integer(struct_id)),
+            ("itemContainerID".into(), PyRep::Integer(personal_upwell_cont)),
+        ]),
+    )
+    .await
+    .expect("handled")
+    .expect_err("personal container in Upwell CorpSAG3 denied without ROLE_HANGAR_CAN_TAKE[2]");
+    assert_eq!(err_upwell.code, "CorpRoleDenied");
+
+    // Non-Director granted ROLE_HANGAR_CAN_TAKE[2] at base/other/global succeeds cleanly.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.corporations
+            .get_mut(&corp_id)
+            .expect("corp")
+            .member_roles
+            .insert(char_id, eve_db::corp_roles::ROLE_HANGAR_CAN_TAKE[2]);
+    });
+    let ok_upwell = handle_fit_ships(
+        &ctx,
+        &mut session,
+        &[PyRep::List(vec![PyRep::Integer(upwell_hull)])],
+        &HashMap::from([
+            ("fitInfo".into(), fit_info),
+            ("itemLocationID".into(), PyRep::Integer(struct_id)),
+            ("itemContainerID".into(), PyRep::Integer(personal_upwell_cont)),
+        ]),
+    )
+    .await
+    .expect("handled")
+    .expect("non-Director with ROLE_HANGAR_CAN_TAKE[2] uses personal container in Upwell corp hangar");
+    assert_eq!(ok_upwell, PyRep::Tuple(vec![PyRep::List(vec![]), PyRep::None]));
+    ctx.db.with_snapshot(|snap| {
+        assert!(snap.items[&upwell_hull].singleton);
+        assert_eq!(
+            snap.items.get(&upwell_gun).map(|i| (i.location_id, i.flag)),
+            Some((upwell_hull, InventoryFlag::HiSlot0))
+        );
+    });
+}
+
+#[tokio::test]
+async fn handle_fit_ships_v24_lazy_unpack_shortage_and_upwell_revoked_acl() {
+    let V24MultiFitTestEnv {
+        ctx,
+        mut session,
+        char_id,
+        station_id,
+        active_ship_id,
+        ship_tid,
+        gun_tid,
+        ..
+    } = build_v24_multifit_test_ctx();
+
+    let pkg_stack_3 = 96_201_400_i64;
+    let one_gun = 96_201_401_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            pkg_stack_3,
+            InventoryItemRecord {
+                item_id: pkg_stack_3,
+                type_id: ship_tid,
+                owner_id: char_id,
+                location_id: station_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 3,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            one_gun,
+            InventoryItemRecord {
+                item_id: one_gun,
+                type_id: gun_tid,
+                owner_id: char_id,
+                location_id: station_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+
+    let fit_info = PyRep::KeyVal(
+        [(
+            "modulesByFlag".into(),
+            PyRep::Dict(vec![(PyRep::Integer(27), PyRep::Integer(gun_tid as i64))]),
+        )]
+        .into_iter()
+        .collect(),
+    );
+
+    // (a) numToFit = 3 with modules for 1 ship stops after first failed ship and keeps remaining hull packaged.
+    let res = handle_fit_ships(
+        &ctx,
+        &mut session,
+        &[],
+        &HashMap::from([
+            ("shipTypeID".into(), PyRep::Integer(ship_tid as i64)),
+            ("fitInfo".into(), fit_info.clone()),
+            ("itemLocationID".into(), PyRep::Integer(station_id)),
+            ("name".into(), PyRep::String("Fleet Ship".into())),
+            ("numToFit".into(), PyRep::Integer(3)),
+        ]),
+    )
+    .await
+    .expect("handled")
+    .expect("partial multifit returns missing list and failedShipID");
+
+    let failed_ship_id = match &res {
+        PyRep::Tuple(parts) if parts.len() == 2 => {
+            assert_eq!(
+                parts[0],
+                PyRep::List(vec![PyRep::Tuple(vec![
+                    PyRep::Integer(gun_tid as i64),
+                    PyRep::Integer(1),
+                ])])
+            );
+            parts[1].as_i64().expect("failedShipID set on second ship")
+        }
+        other => panic!("expected 2-tuple, got {other:?}"),
+    };
+
+    ctx.db.with_snapshot(|snap| {
+        // Remaining 1 hull stays packaged in the stack (never unpacked).
+        let rem_pkg = snap.items.get(&pkg_stack_3).expect("remaining packaged stack");
+        assert!(!rem_pkg.singleton);
+        assert_eq!(rem_pkg.quantity, 1);
+
+        let assembled: Vec<i64> = snap
+            .items
+            .values()
+            .filter(|i| {
+                i.item_id != active_ship_id
+                    && i.item_id != pkg_stack_3
+                    && i.location_id == station_id
+                    && i.type_id == ship_tid
+                    && i.singleton
+            })
+            .map(|i| i.item_id)
+            .collect();
+        assert_eq!(assembled.len(), 2);
+        assert!(assembled.contains(&failed_ship_id));
+        let fitted_id = assembled.into_iter().find(|&id| id != failed_ship_id).unwrap();
+        assert_eq!(
+            snap.item_custom_names.get(&fitted_id).map(String::as_str),
+            Some("Fleet Ship")
+        );
+        assert_eq!(snap.item_custom_names.get(&failed_ship_id), None);
+        assert_eq!(
+            snap.items.get(&one_gun).map(|i| (i.location_id, i.flag)),
+            Some((fitted_id, InventoryFlag::HiSlot0))
+        );
+    });
+
+    // (b) Upwell revoked ACL blocks both quantity==1 auto-select and explicit target_ship_ids packaged assembly.
+    let struct_id = 1_000_000_000_960_i64;
+    let revoked_pkg_hull = 96_201_410_i64;
+    let struct_gun = 96_201_411_i64;
+    session.station_id = None;
+    session.structure_id = Some(struct_id);
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.station_id = None;
+            ch.structure_id = Some(struct_id);
+        }
+        snap.structures.insert(
+            struct_id,
+            eve_db::UpwellStructureRecord {
+                structure_id: struct_id,
+                type_id: 35_832,
+                owner_corp_id: 98_999_999,
+                solar_system_id: 30_000_142,
+                name: "Revoked Assembly Citadel".into(),
+                position: [30_000.0, 0.0, 0.0],
+                state: "ShieldVulnerable".into(),
+                quantum_core_installed: true,
+                ..Default::default()
+            },
+        );
+        snap.structure_docking_acl_denied
+            .entry(struct_id)
+            .or_default()
+            .insert(char_id);
+        snap.items.insert(
+            revoked_pkg_hull,
+            InventoryItemRecord {
+                item_id: revoked_pkg_hull,
+                type_id: ship_tid,
+                owner_id: char_id,
+                location_id: struct_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            struct_gun,
+            InventoryItemRecord {
+                item_id: struct_gun,
+                type_id: gun_tid,
+                owner_id: char_id,
+                location_id: struct_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+
+    let auto_acl_err = handle_fit_ships(
+        &ctx,
+        &mut session,
+        &[],
+        &HashMap::from([
+            ("shipTypeID".into(), PyRep::Integer(ship_tid as i64)),
+            ("fitInfo".into(), fit_info.clone()),
+            ("itemLocationID".into(), PyRep::Integer(struct_id)),
+            ("numToFit".into(), PyRep::Integer(1)),
+        ]),
+    )
+    .await
+    .expect("handled")
+    .expect_err("revoked Upwell ACL must reject quantity==1 packaged hull auto-select");
+    assert_eq!(auto_acl_err.code, "DestinationAccessDenied");
+    assert!(!ctx.db.with_snapshot(|snap| snap.items[&revoked_pkg_hull].singleton));
+
+    let explicit_acl_err = handle_fit_ships(
+        &ctx,
+        &mut session,
+        &[PyRep::List(vec![PyRep::Integer(revoked_pkg_hull)])],
+        &HashMap::from([
+            ("fitInfo".into(), fit_info),
+            ("itemLocationID".into(), PyRep::Integer(struct_id)),
+        ]),
+    )
+    .await
+    .expect("handled")
+    .expect_err("revoked Upwell ACL must reject explicit packaged hull assembly");
+    assert_eq!(explicit_acl_err.code, "DestinationAccessDenied");
+    assert!(!ctx.db.with_snapshot(|snap| snap.items[&revoked_pkg_hull].singleton));
 }
 
