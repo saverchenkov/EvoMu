@@ -6181,8 +6181,16 @@ def _collect_cached_structures_and_corp_state(sm, sess_dict, bp_structs):
         if corp_svc is not None and corp_id_i is not None:
             c_dict = _safe_own_dict(corp_svc) or {}
             c_row = c_dict.get("corporation") or c_dict.get("_corporation") or c_dict.get("corpInfo")
+            if c_row is not None:
+                row_cid = _coerce_optional_int(_extract_structure_field(c_row, "corporationID", "corpID", "corp_id"))
+                if row_cid is not None and row_cid != corp_id_i:
+                    c_row = None
             if c_row is None and isinstance(c_dict.get("corporationsByID"), dict):
-                c_row = c_dict["corporationsByID"].get(corp_id_i)
+                cand_row = c_dict["corporationsByID"].get(corp_id_i)
+                if cand_row is not None:
+                    cand_cid = _coerce_optional_int(_extract_structure_field(cand_row, "corporationID", "corpID", "corp_id"))
+                    if cand_cid is None or cand_cid == corp_id_i:
+                        c_row = cand_row
             if c_row is not None:
                 raw_cdate = _extract_structure_field(c_row, "createDate", "createDateTime", "createdUnix", "created_unix")
                 cdate_i = _coerce_optional_int(raw_cdate)

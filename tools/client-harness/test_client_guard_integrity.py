@@ -9028,8 +9028,15 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
             expected_key="QuantumCoreRequired",
         )
         self._assert_verified({"service": "repairSvc", "method": "RepairItemsInStructure", "error": "UserError('CannotRepairInStructureWithoutDeed', {'structureName': 'Hub'})"}, nocore_state, expected_key="QuantumCoreRequired")
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "marketProxy", "method": "PlaceBuyOrder", "args": "(1001000001002, 34, 10.0, 1)", "error": "UserError('StructureServiceUnavailable', {'serviceName': 'Market'})"},
+                "",
+                ui_state=nocore_state,
+            )
+        )
         self._assert_verified(
-            {"service": "marketProxy", "method": "PlaceBuyOrder", "args": "(1001000001002, 34, 10.0, 1)", "error": "UserError('StructureServiceUnavailable', {'serviceName': 'Market'})"},
+            {"service": "structureSettings", "method": "CharacterCheckService", "args": "(1001000001002, 4)", "error": "UserError('StructureServiceUnavailable', {'serviceName': 'Market'})"},
             nocore_state,
             expected_key="StructureServiceUnavailable",
         )
@@ -10081,14 +10088,56 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
                     ),
                     f"{svc}.{meth} falsely exempted {e_key}",
                 )
+        # Offline market/clone-bay modules emit service-specific errors rather than StructureServiceAccessDenied;
+        # CharacterCheckService verifies offline module, and online+ACL-denied PlaceBuyOrder/InstallCloneInStructure verify ACL denial
+        for svc, meth, args_s in (
+            ("marketProxy", "PlaceBuyOrder", "(1001000001010, 34, 10.0, 1)"),
+            ("jumpCloneSvc", "InstallCloneInStation", "()"),
+            ("jumpCloneSvc", "InstallCloneInStructure", "()"),
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": svc, "method": meth, "args": args_s, "error": "UserError('StructureServiceAccessDenied', {})"},
+                    "",
+                    ui_state=docked_no_modules,
+                )
+            )
         self._assert_verified(
-            {"service": "marketProxy", "method": "PlaceBuyOrder", "args": "(1001000001010, 34, 10.0, 1)", "error": "UserError('StructureServiceAccessDenied', {})"},
+            {"service": "structureSettings", "method": "CharacterCheckService", "args": "(1001000001010, 4)", "error": "UserError('StructureServiceAccessDenied', {})"},
             docked_no_modules,
             expected_key="StructureServiceAccessDenied",
         )
+        docked_online_acl_denied = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "structureid": 1001000001010, "shipid": 2002},
+            "structures_state": {
+                "current_structure_id": 1001000001010,
+                "solar_system_id": 30004759,
+                "dockable_structures_loaded": True,
+                "dockable_structure_ids": [1001000001010],
+                "structures_by_id": {
+                    "1001000001010": {
+                        "structure_id": 1001000001010,
+                        "type_id": 35832,
+                        "group_id": 1657,
+                        "solar_system_id": 30004759,
+                        "state": "ShieldVulnerable",
+                        "state_id": 110,
+                        "quantum_core_installed": True,
+                        "online_services": ["market", "cloning"],
+                        "acl_denied": True,
+                        "docking_allowed": True,
+                    }
+                },
+            },
+        }
         self._assert_verified(
-            {"service": "jumpCloneSvc", "method": "InstallCloneInStation", "args": "()", "error": "UserError('StructureServiceAccessDenied', {})"},
-            docked_no_modules,
+            {"service": "marketProxy", "method": "PlaceBuyOrder", "args": "(1001000001010, 34, 10.0, 1)", "error": "UserError('StructureServiceAccessDenied', {})"},
+            docked_online_acl_denied,
+            expected_key="StructureServiceAccessDenied",
+        )
+        self._assert_verified(
+            {"service": "jumpCloneSvc", "method": "InstallCloneInStructure", "args": "()", "error": "UserError('StructureServiceAccessDenied', {})"},
+            docked_online_acl_denied,
             expected_key="StructureServiceAccessDenied",
         )
 
@@ -10211,6 +10260,8 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
         healthy_id = 1001000001001
         unanchored_id = 1001000001099
         jita_id = 60003760
+        acl_online_id = 1001000001055
+        shield_uncored_id = 1001000001066
         structures = {
             str(nocore_id): {
                 "structure_id": nocore_id,
@@ -10234,6 +10285,29 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
                 "online_services": ["market", "fitting", "industry", "cloning"],
                 "docking_allowed": True,
             },
+            str(acl_online_id): {
+                "structure_id": acl_online_id,
+                "type_id": 35832,
+                "group_id": 1657,
+                "solar_system_id": 30004759,
+                "state": "ShieldVulnerable",
+                "state_id": 110,
+                "quantum_core_installed": True,
+                "online_services": ["market", "industry", "cloning"],
+                "acl_denied": True,
+                "docking_allowed": True,
+            },
+            str(shield_uncored_id): {
+                "structure_id": shield_uncored_id,
+                "type_id": 35832,
+                "group_id": 1657,
+                "solar_system_id": 30004759,
+                "state": "ShieldVulnerable",
+                "state_id": 110,
+                "quantum_core_installed": False,
+                "online_services": [],
+                "docking_allowed": True,
+            },
             str(unanchored_id): {
                 "structure_id": unanchored_id,
                 "type_id": 35832,
@@ -10247,6 +10321,14 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
         docked_nocore = {
             "session": {"charid": 42, "solarsystemid": 30004759, "structureid": nocore_id, "shipid": 2002},
             "structures_state": {"current_structure_id": nocore_id, "solar_system_id": 30004759, "structures_by_id": structures},
+        }
+        docked_acl_online = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "structureid": acl_online_id, "shipid": 2002},
+            "structures_state": {"current_structure_id": acl_online_id, "solar_system_id": 30004759, "structures_by_id": structures},
+        }
+        docked_shield_uncored = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "structureid": shield_uncored_id, "shipid": 2002},
+            "structures_state": {"current_structure_id": shield_uncored_id, "solar_system_id": 30004759, "structures_by_id": structures},
         }
         docked_jita = {
             "session": {"charid": 42, "solarsystemid": 30000142, "stationid": jita_id, "shipid": 2002},
@@ -10265,11 +10347,12 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
         }
 
         # industryManager CompleteJob/CompleteManyJobs/CancelJob fail closed everywhere;
-        # InstallJob fails closed in space and against explicit NPC station or healthy remote facilityID
+        # InstallJob in NoCore/offline/space/NPC fails closed; online+ACL-denied InstallJob verifies cleanly
         for svc, meth, args_s in (
             ("industryManager", "CompleteJob", "(9001,)"),
             ("industryManager", "CompleteManyJobs", "([9001],)"),
             ("industryManager", "CancelJob", "(9001,)"),
+            ("industryManager", "InstallJob", "({'blueprintTypeID': 687},)"),
             ("industryManager", "InstallJob", f"({{'facilityID': {jita_id}, 'blueprintTypeID': 687}},)"),
             ("industryManager", "InstallJob", f"(KeyVal(facilityID={jita_id}, blueprintTypeID=687),)"),
             ("industryManager", "InstallJob", f"(77701, 687, 1, 1, {jita_id})"),
@@ -10287,24 +10370,51 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
                     )
         self.assertFalse(
             self.oracle.is_expected_user_error(
-                {"service": "industryManager", "method": "InstallJob", "args": f"({{'facilityID': {nocore_id}}},)", "error": "UserError('StructureServiceUnavailable', {})"},
+                {"service": "industryManager", "method": "InstallJob", "args": f"({{'facilityID': {acl_online_id}}},)", "error": "UserError('StructureServiceUnavailable', {})"},
                 "",
                 ui_state=in_space_selected_nocore,
             )
         )
         self._assert_verified(
             {"service": "industryManager", "method": "InstallJob", "args": "({'blueprintTypeID': 687},)", "error": "UserError('StructureServiceUnavailable', {})"},
-            docked_nocore,
+            docked_acl_online,
             expected_key="StructureServiceUnavailable",
         )
         self._assert_verified(
-            {"service": "industryManager", "method": "InstallJob", "args": f"(77701, 687, 1, 1, {nocore_id})", "error": "UserError('StructureServiceUnavailable', {})"},
+            {"service": "industryManager", "method": "InstallJob", "args": f"(77701, 687, 1, 1, {acl_online_id})", "error": "UserError('StructureServiceAccessDenied', {})"},
             docked_jita,
-            expected_key="StructureServiceUnavailable",
+            expected_key="StructureServiceAccessDenied",
         )
 
-        # invbroker: 2-arg Add, invalid flags 1..3, MergeItemsIntoContainers, MultiAdd with explicit fitting flags (27/92/164),
-        # MultiAdd/Add flag=0 on non-modules or missing metadata, and Add charge (cat=8) into slot 27 fail closed
+        # SaveFitting, DestroyInstalledClone, InstallCloneInStation, and Reprocess fail closed under structure verifiers
+        for svc, meth, args_s in (
+            ("charFittingMgr", "SaveFitting", "({'name': 'fit'},)"),
+            ("corpFittingMgr", "SaveFitting", "({'name': 'fit'},)"),
+            ("jumpCloneSvc", "DestroyInstalledClone", "(1,)"),
+            ("jumpCloneSvc", "InstallCloneInStation", "()"),
+            ("reprocessingSvc", "Reprocess", "([777001],)"),
+        ):
+            for st_obj in (docked_nocore, docked_acl_online):
+                for e_key in ("QuantumCoreRequired", "CannotUseFittingInStructureWithoutDeed", "StructureNotOperational", "StructureServiceUnavailable", "StructureServiceAccessDenied"):
+                    self.assertFalse(
+                        self.oracle.is_expected_user_error(
+                            {"service": svc, "method": meth, "args": args_s, "error": f"UserError('{e_key}', {{}})"},
+                            "",
+                            ui_state=st_obj,
+                        ),
+                        f"{svc}.{meth} falsely exempted {e_key}",
+                    )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "repairSvc", "method": "RepairItemsInStructure", "args": "([777001],)", "error": "UserError('StructureServiceAccessDenied', {})"},
+                "",
+                ui_state=docked_acl_online,
+            )
+        )
+
+        # invbroker: 2-arg Add, invalid flags 1..3, MergeItemsIntoContainers, MultiAdd with explicit fitting flags,
+        # MultiAdd/Add flag=0 on non-modules or non-ship containers, Add(0) while controlling structure, and Add(164) in NoCore fail closed;
+        # Add(164) verifies QuantumCoreRequired ONLY in ShieldVulnerable+quantum_core_installed=False (excluding FittingDeed/NotOperational)
         mod_state = dict(docked_nocore)
         mod_state["inventory_state"] = {
             "item_metadata_by_id": {
@@ -10313,12 +10423,14 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
                 "777003": {"category_id": 8},
             }
         }
+        mod_shield_uncored = {**docked_shield_uncored, "inventory_state": mod_state["inventory_state"]}
         bad_inv_calls = (
             ("invbroker", "Add", "(777001, 2002)"),
             ("invbroker", "Add", "(777001, 2002, 0)"),  # missing item metadata in docked_nocore
             ("invbroker", "Add", "(777001, 2002, 1)"),
             ("invbroker", "Add", "(777001, 2002, 2)"),
             ("invbroker", "Add", "(777001, 2002, 3)"),
+            ("invbroker", "Add", "(777001, 2002, 164)"),  # NoCore rejects with StructureFittingLockedInState, not QuantumCoreRequired
             ("invbroker", "MergeItemsIntoContainers", "(777001, 2002)"),
             ("invbroker", "MergeItemsIntoContainers", "(777001, 2002, 27)"),
             ("invbroker", "MergeItemsIntoContainers", "(777001, 2002, 0)"),
@@ -10368,6 +10480,22 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
                 ui_state=mod_state,
             )
         )
+        # Structure-controlled flag=0 and non-ship container_id MultiAdd/Add(0) fail closed
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "Add", "args": "(777001, 2002, 0)", "error": "UserError('QuantumCoreRequired', {})"},
+                "",
+                ui_state={"session": {"charid": 42, "solarsystemid": 30004759, "shipid": nocore_id}, "inventory_state": mod_state["inventory_state"], "structures_state": {"structures_by_id": structures}},
+            )
+        )
+        for meth, args_s in (("MultiAdd", "([777001], 2002)"), ("MultiAdd", "([777001], 2002, 0)"), ("Add", "(777001, 2002, 0)")):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "invbroker", "method": meth, "args": args_s, "container_id": nocore_id, "error": "UserError('QuantumCoreRequired', {})"},
+                    "",
+                    ui_state=mod_state,
+                )
+            )
         for meth, args_s in (
             ("MultiAdd", "([777001], 2002)"),
             ("MultiAdd", "([777001, 777002], 2002, 0)"),
@@ -10378,17 +10506,37 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
                 mod_state,
                 expected_key="QuantumCoreRequired",
             )
-        for fit_flag, ue_key in ((0, "CannotUseFittingInStructureWithoutDeed"), (92, "CannotUseFittingInStructureWithoutDeed"), (164, "QuantumCoreRequired")):
+        for fit_flag in (0, 92):
             self._assert_verified(
-                {"service": "invbroker", "method": "Add", "args": f"(777001, 2002, {fit_flag})", "error": f"UserError('{ue_key}', {{}})"},
+                {"service": "invbroker", "method": "Add", "args": f"(777001, 2002, {fit_flag})", "error": "UserError('CannotUseFittingInStructureWithoutDeed', {})"},
                 mod_state,
                 expected_key="QuantumCoreRequired",
             )
+        self._assert_verified(
+            {"service": "invbroker", "method": "Add", "args": "(777001, 2002, 164)", "error": "UserError('QuantumCoreRequired', {})"},
+            mod_shield_uncored,
+            expected_key="QuantumCoreRequired",
+        )
+        self._assert_verified(
+            {"service": "invbroker", "method": "Add", "args": "(777001, 2002, 164)", "error": "UserError('StructureServiceUnavailable', {})"},
+            mod_shield_uncored,
+            expected_key="StructureServiceUnavailable",
+        )
+        for bad_164_err in ("CannotUseFittingInStructureWithoutDeed", "StructureNotOperational"):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "invbroker", "method": "Add", "args": "(777001, 2002, 164)", "error": f"UserError('{bad_164_err}', {{}})"},
+                    "",
+                    ui_state=mod_shield_uncored,
+                )
+            )
 
-        # Market order RPCs respect explicit stationID / fail closed on ModifyOrder & mismatched BuyMultipleItems/PlaceMultiSellOrder
+        # Market order RPCs respect explicit stationID, fail closed in NoCore/offline/ModifyOrder, and verify ACL denial when online
         for svc, meth, args_s in (
+            ("marketProxy", "PlaceBuyOrder", f"({nocore_id}, 34, 5.0, 10)"),
             ("marketProxy", "PlaceBuyOrder", f"({jita_id}, 34, 5.0, 10)"),
             ("marketProxy", "PlaceBuyOrder", f"({healthy_id}, 34, 5.0, 10)"),
+            ("marketProxy", "BuyMultipleItems", f"({nocore_id}, [(34, 1)])"),
             ("marketProxy", "BuyMultipleItems", f"({jita_id}, [(34, 1)])"),
             ("marketProxy", "BuyMultipleItems", f"({healthy_id}, [(34, 1)])"),
             ("marketProxy", "PlaceMultiSellOrder", f"([{{'stationID': {jita_id}, 'typeID': 34, 'itemID': 777001, 'price': 5.0, 'quantity': 1}}], False, 14)"),
@@ -10401,17 +10549,29 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
                         "",
                         ui_state=docked_nocore,
                     ),
-                    f"Docked remote market {svc}.{meth} {args_s} falsely exempted {e_key}",
+                    f"Docked remote/nocore market {svc}.{meth} {args_s} falsely exempted {e_key}",
+                )
+        for st_obj in (docked_nocore, in_space_selected_nocore):
+            for meth, args_s in (
+                ("PlaceBuyOrder", f"({nocore_id}, 34, 5.0, 10)"),
+                ("BuyMultipleItems", f"({nocore_id}, [(34, 1)])"),
+            ):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": "marketProxy", "method": meth, "args": args_s, "error": "UserError('StructureServiceUnavailable', {})"},
+                        "",
+                        ui_state=st_obj,
+                    )
                 )
         self._assert_verified(
-            {"service": "marketProxy", "method": "PlaceBuyOrder", "args": f"({nocore_id}, 34, 5.0, 10)", "error": "UserError('StructureServiceUnavailable', {})"},
+            {"service": "marketProxy", "method": "PlaceBuyOrder", "args": f"({acl_online_id}, 34, 5.0, 10)", "error": "UserError('StructureServiceUnavailable', {})"},
             in_space_selected_nocore,
             expected_key="StructureServiceUnavailable",
         )
         self._assert_verified(
-            {"service": "marketProxy", "method": "BuyMultipleItems", "args": f"({nocore_id}, [(34, 1)])", "error": "UserError('StructureServiceUnavailable', {})"},
+            {"service": "marketProxy", "method": "BuyMultipleItems", "args": f"({acl_online_id}, [(34, 1)])", "error": "UserError('StructureServiceAccessDenied', {})"},
             in_space_selected_nocore,
-            expected_key="StructureServiceUnavailable",
+            expected_key="StructureServiceAccessDenied",
         )
         self.assertFalse(
             self.oracle.is_expected_user_error(
@@ -10420,6 +10580,48 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
                 ui_state=in_space_selected_nocore,
             )
         )
+
+        # ship.Drop never enters CantDeployBlocked or DeploymentTooCloseTo*
+        drop_space_state = {
+            "session": {"charid": 42, "solarsystemid": 30000142, "shipid": 2002},
+            "space": {
+                "in_space": True,
+                "solar_system_id": 30000142,
+                "security_status": 0.9,
+                "deploy_blocked": True,
+                "deployment_min_distances": {"station_center_m": 100.0, "gate_center_m": 100.0, "structure_center_m": 100.0, "celestial_center_m": 100.0},
+            },
+            "inventory_state": {"item_metadata_by_id": {"70031": {"type_id": 33474, "group_id": 1246, "category_id": 22}}},
+        }
+        for e_key in ("CantDeployBlocked", "TooCloseToStructureOrStation", "DeploymentTooCloseToGate", "DeploymentTooCloseToStation", "DeploymentTooCloseToStructure", "DeploymentTooCloseToSameType", "DeploymentTooCloseToCelestial"):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "ship", "method": "Drop", "args": "(70031,)", "error": f"UserError('{e_key}', {{}})"},
+                    "",
+                    ui_state=drop_space_state,
+                ),
+                f"ship.Drop falsely exempted {e_key}",
+            )
+
+        # Cross-corp _merge_ui_state_snapshots never leaks prior young corp_state onto a new corp
+        old_corp_snap = {
+            "ts": 2000000.0,
+            "session": {"charid": 42, "corpid": 98000111, "solarsystemid": 30000144, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30000144},
+            "corp_state": {"corp_id": 98000111, "is_player_corp": True, "created_unix": 2000000 - 120, "corp_age_s": 120.0},
+        }
+        for new_corp_snap in (
+            {"ts": 2000005.0, "session": {"charid": 42, "corpid": 98000222, "solarsystemid": 30000144, "shipid": 2002}, "space": {"in_space": True, "solar_system_id": 30000144}},
+            {"ts": 2000005.0, "session": {"charid": 42, "corpid": 98000222, "solarsystemid": 30000144, "shipid": 2002}, "space": {"in_space": True, "solar_system_id": 30000144}, "corp_state": {"corp_id": None}},
+        ):
+            merged_switch = playtester._merge_ui_state_snapshots(new_corp_snap, old_corp_snap)
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "structureDeployment", "method": "Anchor", "error": "UserError('CorporationTooYoungToAnchor', {})"},
+                    "",
+                    ui_state=merged_switch,
+                )
+            )
 
         # AddToFuelBay: ONLY Unanchored (state_id=1) exempts StructureNotOperational; numeric state_id=100 (OnlineDeprecated) fails closed;
         # structureWeapons.* never uses victim args[0] OR non-structure docked shipid fallback
@@ -10530,9 +10732,11 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
         }
         for svc, meth, args_s in (
             ("marketProxy", "PlaceBuyOrder", "(1001000001088, 34, 5.0, 1)"),
+            ("industryManager", "InstallJob", "({'blueprintTypeID': 687},)"),
             ("reprocessingSvc", "Reprocess", "([777001],)"),
             ("repairSvc", "RepairItemsInStructure", "([777001],)"),
             ("jumpCloneSvc", "InstallCloneInStation", "()"),
+            ("jumpCloneSvc", "InstallCloneInStructure", "()"),
             ("structureControl", "TakeControl", "(1001000001088,)"),
         ):
             self.assertFalse(

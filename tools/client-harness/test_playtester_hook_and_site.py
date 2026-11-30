@@ -10421,6 +10421,25 @@ class TestHookTrack3dStructureAndDeployTelemetry(unittest.TestCase):
             snap_no_ego = hook._get_state_snapshot(fake_sm_no_ego)
         self.assertNotIn("anchor_min_distances", snap_no_ego["space"]["deployment_entity"])
 
+        # Mismatched corp.corporation row ID does not leak stale corp_age_s onto new corp_id
+        stale_corp_row = types.SimpleNamespace(corporationID=98000111, createDate=2000000 - 120)
+        matching_corp_row = types.SimpleNamespace(corporationID=2500001, createDate=2000000 - 900000)
+        fake_corp_mismatch = types.SimpleNamespace(
+            corporation=stale_corp_row,
+            corporationsByID={2500001: matching_corp_row},
+        )
+        _, cs_mismatch = hook._collect_cached_structures_and_corp_state(
+            types.SimpleNamespace(services={"corp": fake_corp_mismatch}), {"corpid": 2500001}, {}
+        )
+        self.assertEqual(cs_mismatch["corp_id"], 2500001)
+        self.assertEqual(cs_mismatch.get("created_unix"), 2000000 - 900000)
+        fake_corp_only_stale = types.SimpleNamespace(corporation=stale_corp_row)
+        _, cs_only_stale = hook._collect_cached_structures_and_corp_state(
+            types.SimpleNamespace(services={"corp": fake_corp_only_stale}), {"corpid": 2500001}, {}
+        )
+        self.assertNotIn("created_unix", cs_only_stale)
+        self.assertNotIn("corp_age_s", cs_only_stale)
+
 
 if __name__ == "__main__":
     unittest.main()

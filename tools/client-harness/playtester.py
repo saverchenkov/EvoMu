@@ -337,6 +337,19 @@ def _extract_snapshot_session_ids(snap: Any) -> Dict[str, Any]:
         _pick_int(sess.get("charid"), sess.get("char_id"), snap.get("charid"), snap.get("char_id")),
         force=sess_populated,
     )
+    corp_st = snap.get("corp_state") if isinstance(snap.get("corp_state"), dict) else {}
+    _record(
+        "corpid",
+        _pick_int(
+            sess.get("corpid"),
+            sess.get("corp_id"),
+            corp_st.get("corp_id"),
+            corp_st.get("corporation_id"),
+            snap.get("corpid"),
+            snap.get("corp_id"),
+        ),
+        force=sess_populated,
+    )
     _record(
         "shipid",
         _pick_int(
@@ -388,7 +401,7 @@ def _sessions_compatible_for_telemetry(primary: Any, fallback: Any) -> bool:
         return False
     p_ids = _extract_snapshot_session_ids(primary)
     f_ids = _extract_snapshot_session_ids(fallback)
-    for key in ("charid", "shipid", "ship_type_id", "stationid", "structureid", "solarsystemid", "solarsystemid2", "in_space"):
+    for key in ("charid", "corpid", "shipid", "ship_type_id", "stationid", "structureid", "solarsystemid", "solarsystemid2", "in_space"):
         if key in p_ids and key in f_ids and p_ids[key] != f_ids[key]:
             return False
     return True
@@ -478,6 +491,17 @@ def _merge_ui_state_snapshots(
         return merged_compat
 
     merged: Dict[str, Any] = dict(fallback)
+    p_sess_top = primary.get("session") if isinstance(primary.get("session"), dict) else {}
+    f_sess_top = fallback.get("session") if isinstance(fallback.get("session"), dict) else {}
+    p_sess_cid = p_sess_top.get("corpid") if p_sess_top.get("corpid") is not None else p_sess_top.get("corp_id")
+    if isinstance(merged.get("corp_state"), dict) and p_sess_cid is not None:
+        f_eff_cid = (
+            merged["corp_state"].get("corp_id")
+            if merged["corp_state"].get("corp_id") is not None
+            else (f_sess_top.get("corpid") if f_sess_top.get("corpid") is not None else f_sess_top.get("corp_id"))
+        )
+        if f_eff_cid is None or p_sess_cid != f_eff_cid:
+            merged.pop("corp_state", None)
     p_sk_raw = primary.get("skills_state")
     if not isinstance(p_sk_raw, dict) or not p_sk_raw:
         f_sk_raw = fallback.get("skills_state")
@@ -577,9 +601,17 @@ def _merge_ui_state_snapshots(
         if k == "corp_state" and isinstance(v, dict) and isinstance(fallback.get("corp_state"), dict):
             p_corp = dict(v)
             f_corp = fallback["corp_state"]
-            p_cid = p_corp.get("corp_id")
-            f_cid = f_corp.get("corp_id")
-            if p_cid is None or f_cid is None or p_cid == f_cid:
+            p_cid = (
+                p_corp.get("corp_id")
+                if p_corp.get("corp_id") is not None
+                else (p_sess_top.get("corpid") if p_sess_top.get("corpid") is not None else p_sess_top.get("corp_id"))
+            )
+            f_cid = (
+                f_corp.get("corp_id")
+                if f_corp.get("corp_id") is not None
+                else (f_sess_top.get("corpid") if f_sess_top.get("corpid") is not None else f_sess_top.get("corp_id"))
+            )
+            if p_cid is not None and f_cid is not None and p_cid == f_cid:
                 for ck in ("created_unix", "corp_age_s"):
                     if p_corp.get(ck) is None and f_corp.get(ck) is not None:
                         p_corp[ck] = f_corp[ck]
@@ -8037,20 +8069,18 @@ class PlaytesterBugOracle:
             elif meth_low in ("repairitemsinstructure", "repairitemsinstation", "repairitems", "repair") or ("repair" in svc_low and meth_low == ""):
                 structure_service = "repair"
             elif (
-                meth_low in ("tryfit", "fit", "fitdrone", "stripfitting", "savefitting", "fitmodules", "setmoduleonline", "onlinemodule", "takemoduleoffline", "loadammo")
+                meth_low in ("tryfit", "fit", "fitdrone", "stripfitting", "fitmodules", "setmoduleonline", "onlinemodule", "takemoduleoffline", "loadammo")
                 or (meth_low == "add" and cls._is_fitting_bay_flag(bay_flag))
                 or (meth_low == "multiadd" and bay_flag == 0)
                 or (svc_low in ("fitting", "shipfitting") and meth_low == "")
             ):
                 structure_service = "fitting"
-            elif meth_low in ("installcloneinstation", "installclone", "clonejump", "destroyinstalledclone") or (svc_low in ("jumpclonesvc", "clonejump") and meth_low == ""):
+            elif meth_low in ("installcloneinstructure", "installclone", "clonejump") or (svc_low in ("jumpclonesvc", "clonejump") and meth_low == ""):
                 structure_service = "cloning"
             elif meth_low in ("placeorder", "placecharorder", "placebuyorder", "placemultisellorder", "placeplexsellorder", "buymultipleitems") or (svc_low in ("marketquote", "marketproxy") and meth_low == ""):
                 structure_service = "market"
             elif meth_low == "installjob" or ("industry" in svc_low and meth_low == ""):
                 structure_service = "industry"
-            elif meth_low in ("reprocess", "reprocessitems") or ("reprocessing" in svc_low and meth_low == ""):
-                structure_service = "reprocessing"
             elif meth_low in ("rentoffice", "rentfactionoffice", "unrentoffice"):
                 structure_service = "offices"
             elif meth_low in ("cmdjumpthroughstructurestargate", "cmdjumpthroughbridge", "cmdjumpbridge") or (svc_low == "structurejumpbridgemgr" and meth_low == ""):
@@ -11405,6 +11435,7 @@ class PlaytesterBugOracle:
             "repair",
             "getstructureservices",
             "installcloneinstation",
+            "installcloneinstructure",
             "installclone",
             "clonejump",
             "destroyinstalledclone",
@@ -11440,7 +11471,6 @@ class PlaytesterBugOracle:
         "fit",
         "fitdrone",
         "stripfitting",
-        "savefitting",
         "fitmodules",
         "multiadd",
         "add",
@@ -11453,15 +11483,12 @@ class PlaytesterBugOracle:
         "placemultisellorder",
         "placeplexsellorder",
         "installjob",
-        "installcloneinstation",
+        "installcloneinstructure",
         "installclone",
         "clonejump",
-        "destroyinstalledclone",
         "rentoffice",
         "rentfactionoffice",
         "unrentoffice",
-        "reprocess",
-        "reprocessitems",
     ))
     _SPACE_OR_REMOTE_STRUCTURE_METHODS = frozenset((
         "takecontrol",
@@ -11479,7 +11506,6 @@ class PlaytesterBugOracle:
         "online_module",
         "repair",
         "market",
-        "reprocess",
         "cloning",
     ))
     _STRUCTURE_SERVICE_OP_ACTIONS = frozenset((
@@ -11489,7 +11515,6 @@ class PlaytesterBugOracle:
         "online_module",
         "repair",
         "market",
-        "reprocess",
         "industry",
         "cloning",
         "jump_bridge",
@@ -11522,7 +11547,6 @@ class PlaytesterBugOracle:
             "fit",
             "fitdrone",
             "stripfitting",
-            "savefitting",
             "fitmodules",
             "setmoduleonline",
             "onlinemodule",
@@ -11537,12 +11561,21 @@ class PlaytesterBugOracle:
             if cls._coerce_positive_int(i) is not None
         ]
         meta_map: Dict[Any, Any] = {}
+        sess_ship = None
         if isinstance(ui_state, dict):
+            sess_d = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+            sess_ship = cls._coerce_positive_int(sess_d.get("shipid"))
             inv_state = ui_state.get("inventory_state") if isinstance(ui_state.get("inventory_state"), dict) else {}
             if isinstance(inv_state.get("item_metadata_by_id"), dict):
                 meta_map.update(inv_state["item_metadata_by_id"])
             if isinstance(ui_state.get("item_metadata_by_id"), dict):
                 meta_map.update(ui_state["item_metadata_by_id"])
+
+        def _dest_is_owned_ship_or_unspecified() -> bool:
+            cid = cls._coerce_positive_int(ctx.get("container_id"))
+            if cid is not None and cid != sess_ship:
+                return False
+            return True
 
         def _all_fittable_modules() -> bool:
             if not item_ids or not meta_map:
@@ -11558,11 +11591,15 @@ class PlaytesterBugOracle:
         if meth_low == "multiadd":
             if bf is not None and bf != 0:
                 return False
+            if not _dest_is_owned_ship_or_unspecified():
+                return False
             return _all_fittable_modules()
         if meth_low == "add":
             if not cls._is_fitting_bay_flag(bf):
                 return False
             if bf == 0:
+                if not _dest_is_owned_ship_or_unspecified():
+                    return False
                 return _all_fittable_modules()
             if isinstance(bf, int) and 11 <= bf <= 34 and item_ids and meta_map:
                 for iid in item_ids:
@@ -11624,10 +11661,14 @@ class PlaytesterBugOracle:
             if ctx.get("has_explicit_target_loc") and ctx.get("target_id") != sid:
                 return False
             return True
-        if meth_low == "add" and cls._is_fitting_bay_flag(ctx.get("bay_flag")):
-            if docked_struct_id == sid:
-                return True
-            return cls._coerce_positive_int(sess.get("shipid")) == sid and sid >= 1_000_000_000_000
+        if meth_low == "add":
+            bf = ctx.get("bay_flag")
+            if isinstance(bf, int) and 164 <= bf <= 171:
+                if docked_struct_id == sid:
+                    return True
+                return cls._coerce_positive_int(sess.get("shipid")) == sid and sid >= 1_000_000_000_000
+            if cls._is_fitting_bay_flag(bf):
+                return docked_struct_id == sid
         if cls._is_docked_only_structure_op(ctx):
             return docked_struct_id == sid
         return True
@@ -11980,7 +12021,7 @@ class PlaytesterBugOracle:
         svc_low = str(ctx.get("service") or "").strip().lower()
         meth_low = str(ctx.get("method") or "").strip().lower()
         act_type = str((ctx.get("action") or {}).get("type") or "").strip().lower()
-        if meth_low and meth_low not in ("anchor", "anchorstructure", "deployitem", "deploy", "drop", "launchforcorporation"):
+        if meth_low and meth_low not in ("anchor", "anchorstructure", "deployitem", "deploy", "launchforcorporation"):
             return False, None
         _, type_id, group_id, category_id, disallow_hs, _, has_explicit_id = cls._resolve_deploy_item_info(ui_state, ctx)
         dep_entity = space.get("deployment_entity") if isinstance(space.get("deployment_entity"), dict) else {}
@@ -11999,8 +12040,8 @@ class PlaytesterBugOracle:
         )
         is_deploy_ctx = bool(
             (category_id in (22, 65))
-            or meth_low in ("anchor", "anchorstructure", "deployitem", "deploy", "drop", "launchforcorporation")
-            or act_type in ("anchor_structure", "deploy_item", "deploy", "drop")
+            or meth_low in ("anchor", "anchorstructure", "deployitem", "deploy", "launchforcorporation")
+            or act_type in ("anchor_structure", "deploy_item", "deploy")
             or (dep_entity.get("is_deploying") is True and (not has_explicit_id) and meth_low in ("", "anchor"))
         )
         if not is_deploy_ctx:
@@ -12275,15 +12316,15 @@ class PlaytesterBugOracle:
                     return False, None
         else:
             if (
-                (meth_low and meth_low not in ("anchor", "anchorstructure", "deployitem", "deploy", "drop", "launchforcorporation"))
+                (meth_low and meth_low not in ("anchor", "anchorstructure", "deployitem", "deploy", "launchforcorporation"))
                 or category_id not in (None, 22)
                 or group_id in cls._NON_MOBILE_STRUCTURE_DEPLOY_GROUPS
             ):
                 return False, None
             is_mobile_ctx = bool(
                 category_id == 22
-                or meth_low in ("anchorstructure", "deployitem", "deploy", "drop", "launchforcorporation")
-                or act_type in ("deploy_item", "deploy", "drop")
+                or meth_low in ("anchorstructure", "deployitem", "deploy", "launchforcorporation")
+                or act_type in ("deploy_item", "deploy")
             )
             if not is_mobile_ctx:
                 return False, None
@@ -12572,6 +12613,59 @@ class PlaytesterBugOracle:
     ) -> Tuple[bool, Optional[Dict[str, Any]]]:
         return cls._verify_deployment_proximity("DeploymentTooCloseToCelestial", raw_err, ui_state, ctx)
 
+    _QUANTUM_CORE_FITTING_METHODS = frozenset((
+        "tryfit",
+        "fit",
+        "fitdrone",
+        "stripfitting",
+        "fitmodules",
+        "setmoduleonline",
+        "onlinemodule",
+        "takemoduleoffline",
+        "loadammo",
+        "add",
+        "multiadd",
+    ))
+    _QUANTUM_CORE_REPAIR_METHODS = frozenset((
+        "repairitemsinstructure",
+        "repairitemsinstation",
+        "repairitems",
+        "repair",
+    ))
+    _QUANTUM_CORE_ALLOWED_METHODS = (
+        _QUANTUM_CORE_FITTING_METHODS | _QUANTUM_CORE_REPAIR_METHODS | frozenset(("activatestructureservice",))
+    )
+    _QUANTUM_CORE_ALLOWED_ACTIONS = frozenset((
+        "fit_module",
+        "online_module",
+        "repair",
+        "activate_structure_service",
+    ))
+    _NON_OPERATIONAL_ALLOWED_METHODS = (
+        _QUANTUM_CORE_FITTING_METHODS
+        | _QUANTUM_CORE_REPAIR_METHODS
+        | frozenset((
+            "activatestructureservice",
+            "takecontrol",
+            "boardstructure",
+            "rentoffice",
+            "rentfactionoffice",
+            "unrentoffice",
+            "cmdjumpthroughstructurestargate",
+            "cmdjumpthroughbridge",
+            "cmdjumpbridge",
+        ))
+    )
+    _NON_OPERATIONAL_ALLOWED_ACTIONS = frozenset((
+        "fit_module",
+        "online_module",
+        "repair",
+        "activate_structure_service",
+        "take_control",
+        "board_structure",
+        "jump_bridge",
+    ))
+
     @classmethod
     def _verify_quantum_core_required(
         cls,
@@ -12581,16 +12675,26 @@ class PlaytesterBugOracle:
         *,
         key: str = "QuantumCoreRequired",
     ) -> Tuple[bool, Optional[Dict[str, Any]]]:
-        """Exempt `QuantumCoreRequired` ONLY when target structure lacks an installed Quantum Core."""
+        """Exempt `QuantumCoreRequired` ONLY for core-gated fitting, repair, or service-activation RPCs."""
         if not isinstance(ui_state, dict):
             return False, None
         if not cls._is_structure_op_context(ctx, ui_state=ui_state):
             return False, None
-        svc_low = str(ctx.get("service") or "").strip().lower()
         meth_low = str(ctx.get("method") or "").strip().lower()
         act_type = str((ctx.get("action") or {}).get("type") or "").strip().lower()
+        if meth_low:
+            if meth_low not in cls._QUANTUM_CORE_ALLOWED_METHODS:
+                return False, None
+        elif act_type not in cls._QUANTUM_CORE_ALLOWED_ACTIONS:
+            return False, None
+        bay_flag = ctx.get("bay_flag")
+        is_struct_service_add = bool(
+            meth_low == "add" and isinstance(bay_flag, int) and 164 <= bay_flag <= 171
+        )
         req_svc = cls._normalize_structure_service_token(ctx.get("structure_service"))
         raw_ue_key = str(ctx.get("raw_ue_key") or "").strip().lower()
+        if is_struct_service_add and raw_ue_key == "cannotusefittinginstructurewithoutdeed":
+            return False, None
         if raw_ue_key == "cannotusefittinginstructurewithoutdeed":
             if not (
                 req_svc == "fitting"
@@ -12601,8 +12705,8 @@ class PlaytesterBugOracle:
         elif raw_ue_key == "cannotrepairinstructurewithoutdeed":
             if not (
                 req_svc == "repair"
-                or meth_low in ("repairitemsinstructure", "repairitemsinstation", "repairitems", "repair")
-                or ((not meth_low) and act_type in ("repair",))
+                or meth_low in cls._QUANTUM_CORE_REPAIR_METHODS
+                or ((not meth_low) and act_type == "repair")
             ):
                 return False, None
         sid, st, _ = cls._resolve_target_structure_record(ui_state, ctx)
@@ -12615,7 +12719,17 @@ class PlaytesterBugOracle:
         st_low, st_id = cls._extract_structure_state_pair(st)
         s_tid = cls._coerce_positive_int(st.get("type_id"))
         core_required = (s_tid not in cls._NON_CORED_STRUCTURE_TYPES) and (st.get("requires_quantum_core") is not False)
-        if st.get("quantum_core_installed") is False and core_required:
+        if is_struct_service_add:
+            if (
+                st_low == "shieldvulnerable"
+                and st_id in (None, 110)
+                and st.get("quantum_core_installed") is False
+                and core_required
+            ):
+                precond = "structure_quantum_core_missing"
+            else:
+                return False, None
+        elif st.get("quantum_core_installed") is False and core_required:
             precond = "structure_quantum_core_missing"
         elif st_low in ("nocore", "onlining") or st_id in (101, 102):
             precond = "structure_in_nocore_or_onlining_state"
@@ -12687,11 +12801,38 @@ class PlaytesterBugOracle:
         allow_dropoff: bool = True,
         allow_weapons: bool = True,
     ) -> Tuple[bool, Optional[Dict[str, Any]]]:
-        """Exempt `StructureNotOperational` ONLY when live structure state confirms non-operational/uncored state."""
+        """Exempt `StructureNotOperational` ONLY for operational-gated RPCs with confirmed non-operational state."""
         if not isinstance(ui_state, dict):
             return False, None
         if not cls._is_structure_op_context(
             ctx, allow_dropoff=allow_dropoff, allow_weapons=allow_weapons, ui_state=ui_state
+        ):
+            return False, None
+        svc_low = str(ctx.get("service") or "").strip().lower()
+        meth_low = str(ctx.get("method") or "").strip().lower()
+        act_type = str((ctx.get("action") or {}).get("type") or "").strip().lower()
+        if meth_low:
+            is_weapons_ctx = bool(
+                allow_weapons
+                and (
+                    meth_low == "addtofuelbay"
+                    or (svc_low == "structureweapons" and meth_low in ("locktarget", "cmdattack", "fire", "activateweapon", "attack"))
+                )
+            )
+            is_dropoff_ctx = bool(allow_dropoff and meth_low in ("dropoffitems", "cargodropoff"))
+            is_char_check_unavail = bool(key == "StructureServiceUnavailable" and meth_low == "charactercheckservice")
+            if not (
+                meth_low in cls._NON_OPERATIONAL_ALLOWED_METHODS
+                or is_weapons_ctx
+                or is_dropoff_ctx
+                or is_char_check_unavail
+            ):
+                return False, None
+            if meth_low == "add" and isinstance(ctx.get("bay_flag"), int) and 164 <= ctx.get("bay_flag") <= 171:
+                return False, None
+        elif not (
+            act_type in cls._NON_OPERATIONAL_ALLOWED_ACTIONS
+            or (allow_dropoff and act_type == "cargo_dropoff")
         ):
             return False, None
         sid, st, _ = cls._resolve_target_structure_record(ui_state, ctx)
@@ -12703,7 +12844,6 @@ class PlaytesterBugOracle:
         s_tid = cls._coerce_positive_int(st.get("type_id"))
         core_required = (s_tid not in cls._NON_CORED_STRUCTURE_TYPES) and (st.get("requires_quantum_core") is not False)
         pwr_low = str(st.get("power_state") or "").strip().lower()
-        meth_low = str(ctx.get("method") or "").strip().lower()
 
         if meth_low in ("dropoffitems", "cargodropoff"):
             if st_low in cls._CARGO_DROPOFF_NON_OP_STATES or st_id in cls._CARGO_DROPOFF_NON_OP_STATE_CODES:
@@ -12751,6 +12891,10 @@ class PlaytesterBugOracle:
             return False, None
         meth_low = str(ctx.get("method") or "").strip().lower()
         act_type = str((ctx.get("action") or {}).get("type") or "").strip().lower()
+        if meth_low in cls._QUANTUM_CORE_REPAIR_METHODS or ((not meth_low) and act_type == "repair"):
+            return False, None
+        if meth_low == "add" and isinstance(ctx.get("bay_flag"), int) and 164 <= ctx.get("bay_flag") <= 171:
+            return False, None
         raw_ue_key = str(ctx.get("raw_ue_key") or "").strip().lower()
         if raw_ue_key == "structuredockingdenied":
             if meth_low:
@@ -12764,6 +12908,8 @@ class PlaytesterBugOracle:
         if not cls._passes_structure_location_precondition(ui_state, ctx, sid):
             return False, None
         st_low, st_id = cls._extract_structure_state_pair(st)
+        s_tid = cls._coerce_positive_int(st.get("type_id"))
+        core_required = (s_tid not in cls._NON_CORED_STRUCTURE_TYPES) and (st.get("requires_quantum_core") is not False)
         upkeep = cls._coerce_positive_int(st.get("upkeep_state"))
         pwr_low = str(st.get("power_state") or "").strip().lower()
         req_svc = cls._normalize_structure_service_token(ctx.get("structure_service"))
@@ -12815,12 +12961,41 @@ class PlaytesterBugOracle:
                 for sa in (("cloning", "medical") if req_svc in ("cloning", "medical") else (req_svc,))
             )
         )
+        is_non_operational_st = bool(
+            st_low in cls._NON_OPERATIONAL_STRUCTURE_STATES
+            or st_id in cls._NON_OPERATIONAL_STRUCTURE_STATE_CODES
+            or st_low == "destroyed"
+            or st_id == 0
+            or pwr_low in ("notoperational", "not_operational")
+            or (st.get("quantum_core_installed") is False and core_required)
+        )
+        is_market_industry_cloning = bool(
+            meth_low in (
+                "placeorder",
+                "placecharorder",
+                "placebuyorder",
+                "placemultisellorder",
+                "placeplexsellorder",
+                "buymultipleitems",
+                "installjob",
+                "installcloneinstructure",
+                "installclone",
+                "clonejump",
+            )
+            or ((not meth_low) and act_type in ("market", "industry", "cloning"))
+        )
+        if is_market_industry_cloning:
+            # Market/Industry/Cloning return service-specific offline errors before ACL checks.
+            if is_non_operational_st or (online_svcs is not None and not svc_online):
+                return False, None
 
         if st.get("acl_denied") is True:
             precond = "structure_acl_denied"
+        elif meth_low == "charactercheckservice" and is_non_operational_st:
+            precond = "structure_not_operational_for_service_check"
         elif (
             (st_low == "destroyed" or st_id == 0)
-            and req_svc in ("docking", "industry", "jump_bridge")
+            and req_svc in ("docking", "jump_bridge")
             and meth_low not in ("takecontrol", "boardstructure")
         ):
             precond = "structure_destroyed"
@@ -12836,7 +13011,7 @@ class PlaytesterBugOracle:
             and not (st_low in cls._NON_DOCKABLE_STRUCTURE_STATES or st_id in cls._NON_DOCKABLE_STRUCTURE_STATE_CODES)
         ):
             precond = "structure_docking_acl_denied"
-        elif meth_low != "clonejump" and req_svc in cls._MODULE_BACKED_STRUCTURE_SERVICES and not svc_online:
+        elif meth_low == "charactercheckservice" and req_svc in cls._MODULE_BACKED_STRUCTURE_SERVICES and not svc_online:
             precond = "structure_service_not_online"
         elif (
             (not req_svc)
