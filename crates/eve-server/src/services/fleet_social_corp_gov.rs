@@ -1771,7 +1771,9 @@ pub(super) fn handle_corp_gov(
                                 item_lock_flag_update = Some(eve_db::InventoryFlag::Hangar);
                             } else {
                                 in_active_wrap?;
-                                if !matches!(it.flag as u16, 4 | 116..=122) {
+                                if it.flag != eve_db::InventoryFlag::Hangar
+                                    && !eve_db::is_corp_hangar_flag(it.flag)
+                                {
                                     return Err(BridgeRpcError {
                                         code: "ItemLocked".into(),
                                         message: format!("Item {win_param} must be in a corporation hangar to be locked"),

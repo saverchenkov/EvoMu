@@ -952,19 +952,6 @@ struct PlannedReprocessItem {
     tax_cents: IskCents,
 }
 
-fn is_corp_sag_flag(flag: InventoryFlag) -> bool {
-    matches!(
-        flag,
-        InventoryFlag::CorpSAG1
-            | InventoryFlag::CorpSAG2
-            | InventoryFlag::CorpSAG3
-            | InventoryFlag::CorpSAG4
-            | InventoryFlag::CorpSAG5
-            | InventoryFlag::CorpSAG6
-            | InventoryFlag::CorpSAG7
-    )
-}
-
 fn is_station_hangar_alias_flag(flag: InventoryFlag) -> bool {
     matches!(
         flag,
@@ -1161,15 +1148,13 @@ fn check_corp_division_deposit_access(
             eve_proto::UserErrorKey::NoOfficeAtStation,
         ));
     }
-    let flag_num = sag_flag as i64;
-    if !(116..=122).contains(&flag_num) {
+    let Some(div_idx) = eve_db::corp_division_from_flag(sag_flag) else {
         return Err(BridgeRpcError {
             code: "InvalidOutputLocation".into(),
-            message: format!("Flag {flag_num} is not a corporate hangar division"),
+            message: format!("Flag {} is not a corporate hangar division", sag_flag as i64),
             client_error: None,
         });
-    }
-    let div_idx = (flag_num - 116) as usize;
+    };
     let (is_ceo, role_mask) =
         crate::services::inventory_bound::get_effective_corp_roles_at_location_in_snap_at(
             snap,
@@ -1287,7 +1272,7 @@ fn resolve_station_or_office_dest(
         }
     };
 
-    if is_corp_sag_flag(requested_flag) {
+    if eve_db::is_corp_hangar_flag(requested_flag) {
         if parsed.explicit_out_owner == Some(char_id) {
             return Err(BridgeRpcError {
                 code: "InvalidOutputLocation".into(),
@@ -1528,7 +1513,7 @@ fn resolve_station_container_dest(
                     });
                 }
             } else {
-                if !is_corp_sag_flag(cur.flag) {
+                if !eve_db::is_corp_hangar_flag(cur.flag) {
                     return Err(BridgeRpcError {
                         code: "InvalidOutputLocation".into(),
                         message: format!(
@@ -1560,7 +1545,7 @@ fn resolve_station_container_dest(
             if !is_corp_cont
                 || parent.owner_id != caller_corp
                 || parent.location_id != station_id
-                || !is_corp_sag_flag(cur.flag)
+                || !eve_db::is_corp_hangar_flag(cur.flag)
             {
                 return Err(BridgeRpcError {
                     code: "InvalidOutputLocation".into(),
@@ -1602,7 +1587,7 @@ fn resolve_station_container_dest(
             });
         }
         let child_flag_ok = matches!(cur.flag, InventoryFlag::Hangar | InventoryFlag::Unlocked)
-            || (is_corp_cont && is_corp_sag_flag(cur.flag));
+            || (is_corp_cont && eve_db::is_corp_hangar_flag(cur.flag));
         if !child_flag_ok || hop == 7 {
             return Err(BridgeRpcError {
                 code: "InvalidOutputLocation".into(),
@@ -1656,7 +1641,7 @@ fn resolve_reprocess_output_dest(
     caller_corp: i64,
     now_unix: u64,
 ) -> Result<ResolvedReprocessDest, BridgeRpcError> {
-    let default_station_flag = if is_corp_sag_flag(source_item.flag) {
+    let default_station_flag = if eve_db::is_corp_hangar_flag(source_item.flag) {
         source_item.flag
     } else {
         InventoryFlag::Hangar
@@ -1976,7 +1961,7 @@ pub async fn handle(
                         );
                     let corp_ok = caller_corp > 0
                         && item.owner_id == caller_corp
-                        && is_corp_sag_flag(item.flag)
+                        && eve_db::is_corp_hangar_flag(item.flag)
                         && caller_can_take_corp_hangar_item_at(
                             snap,
                             char_id,

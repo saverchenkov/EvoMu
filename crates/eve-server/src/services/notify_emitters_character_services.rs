@@ -367,9 +367,9 @@ fn can_query_industry_monitor_div(
     if sub.owner_id == sub.char_id {
         return true;
     }
-    let div_bits = if (116..=122).contains(&sub.flag_id) {
-        let div_idx = (sub.flag_id as u16) - 116;
-        (1u64 << (13 + div_idx)) | (1u64 << (20 + div_idx))
+    let div_bits = if let Some(div_idx) = eve_db::corp_division_from_flag_id(sub.flag_id) {
+        eve_db::corp_roles::ROLE_HANGAR_CAN_TAKE[div_idx]
+            | eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY[div_idx]
     } else {
         0
     };

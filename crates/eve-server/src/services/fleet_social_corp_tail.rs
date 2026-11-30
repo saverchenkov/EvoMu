@@ -902,7 +902,13 @@ fn remove_member_to_bloodline_npc_in_snap(
                     && (office_to_station.contains_key(&it.location_id) || it.owner_id == corp_id)
                     && !snap.structures.contains_key(&it.item_id)
                     && !(snap.structures.contains_key(&it.location_id)
-                        && !matches!(it.flag as u16, 4 | 62 | 116..=122 | 173))
+                        && !matches!(
+                            it.flag,
+                            eve_db::InventoryFlag::Hangar
+                                | eve_db::InventoryFlag::CorpDeliveries
+                                | eve_db::InventoryFlag::Deliveries
+                        )
+                        && !eve_db::is_corp_hangar_flag(it.flag))
                     && it.flag != eve_db::InventoryFlag::Locked
                     && !snap.is_item_locked_in_contract_or_job(it.item_id)
             })
@@ -913,7 +919,7 @@ fn remove_member_to_bloodline_npc_in_snap(
                 if let Some(station_id) = station_opt {
                     it_mut.location_id = station_id;
                     it_mut.flag = eve_db::InventoryFlag::Deliveries;
-                } else if (116..=122).contains(&(it_mut.flag as u16))
+                } else if eve_db::is_corp_hangar_flag(it_mut.flag)
                     || it_mut.flag == eve_db::InventoryFlag::CorpDeliveries
                 {
                     it_mut.flag = eve_db::InventoryFlag::Deliveries;

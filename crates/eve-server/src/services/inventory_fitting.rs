@@ -368,7 +368,9 @@ pub(crate) async fn handle_invbroker_add(
                 return Some(Err(BridgeRpcError { code: "InvalidLocation".into(), message: "Add requires a target locationID, bound inventory, or active ship/station".into(), client_error: None }));
             };
             if let Some(rf) = raw_flag_opt {
-                if !matches!(rf, 0 | 4 | 5 | 11..=34 | 87 | 90 | 92..=94 | 116..=122 | 125..=151 | 155 | 158 | 164..=172 | 177 | 179..=182 | 185) {
+                if !matches!(rf, 0 | 4 | 5 | 11..=34 | 87 | 90 | 92..=94 | 125..=151 | 155 | 158 | 164..=172 | 177 | 179..=182 | 185)
+                    && !eve_db::is_corp_hangar_flag_id(rf)
+                {
                     return Some(Err(BridgeRpcError { code: "InvalidInventoryFlag".into(), message: format!("Invalid or restricted inventory flag {rf}"), client_error: None }));
                 }
                 // Fighter Bay (158) only accepts fighters (SDE category 87).
@@ -1025,7 +1027,13 @@ pub(crate) async fn handle_invbroker_add(
                     .get(&char_id)
                     .map(|c| (c.corporation_id, c.solar_system_id as i64, c.station_id.or(c.structure_id).unwrap_or(0), c.active_ship_id))
                     .unwrap_or((0, 0, 0, 0));
-                if item_id == new_loc || snap.is_structure_controller_saved_ship(item_id) || (active_ship_id > 0 && item_id == active_ship_id && (snap.items.contains_key(&new_loc) || (116..=122).contains(&flag_u16))) {
+                if item_id == new_loc
+                    || snap.is_structure_controller_saved_ship(item_id)
+                    || (active_ship_id > 0
+                        && item_id == active_ship_id
+                        && (snap.items.contains_key(&new_loc)
+                            || eve_db::is_corp_hangar_flag_id(i64::from(flag_u16))))
+                {
                     return Err(BridgeRpcError { code: "CannotMoveActiveShip".into(), message: format!("Cannot move item {item_id} into {new_loc}"), client_error: None });
                 }
                 super::inventory_bound::validate_movable_item_not_piloted_or_bare_space_in_snap(
@@ -1045,7 +1053,10 @@ pub(crate) async fn handle_invbroker_add(
                     }
                 }
                 let is_courier_cargo = snap.item_custom_names.get(&item_id).is_some_and(|s| s.starts_with("courier_cargo:"));
-                if is_courier_cargo && ((116..=122).contains(&flag_u16) || snap.items.get(&new_loc).is_some_and(|d| d.owner_id != char_id)) {
+                if is_courier_cargo
+                    && (eve_db::is_corp_hangar_flag_id(i64::from(flag_u16))
+                        || snap.items.get(&new_loc).is_some_and(|d| d.owner_id != char_id))
+                {
                     return Err(BridgeRpcError {
                         code: "CannotDeliverCourierCargo".into(),
                         message: "Courier cargo cannot be moved into corporation hangar divisions or foreign containers/ships".into(),
@@ -1753,7 +1764,7 @@ pub(crate) async fn handle_invbroker_add(
                     .unwrap_or(0);
                 let dst_corp_owner = if struct_fuel_owner > 0 {
                     struct_fuel_owner
-                } else if (116..=122).contains(&flag_u16) || flag_u16 == 180 || flag == InventoryFlag::StructureDeedBay {
+                } else if eve_db::is_corp_hangar_flag_id(i64::from(flag_u16)) || flag_u16 == 180 || flag == InventoryFlag::StructureDeedBay {
                     corp_id_for_owner
                 } else {
                     0
@@ -1803,7 +1814,7 @@ pub(crate) async fn handle_invbroker_add(
                     let split_owner = orig_source_snapshot.as_ref().map(|i| i.owner_id).unwrap_or(orig_item.owner_id);
                     let target_owner = if struct_fuel_owner > 0 {
                         struct_fuel_owner
-                    } else if (116..=122).contains(&flag_u16) || flag_u16 == 180 || flag == InventoryFlag::StructureDeedBay {
+                    } else if eve_db::is_corp_hangar_flag_id(i64::from(flag_u16)) || flag_u16 == 180 || flag == InventoryFlag::StructureDeedBay {
                         corp_id_for_owner
                     } else if let Some(ship_owner) = dest_ship_bay_owner {
                         ship_owner
@@ -1949,7 +1960,7 @@ pub(crate) async fn handle_invbroker_add(
                     } else if matches!(flag, InventoryFlag::Hangar | InventoryFlag::Cargo)
                         || dest_is_ship_hold
                         || src_ship_bay_owner.is_some()
-                        || (116..=122).contains(&old_flag_id)
+                        || eve_db::is_corp_hangar_flag_id(old_flag_id)
                         || matches!(old_flag_id, 62 | 133 | 173 | 187)
                     {
                         it.owner_id = char_id;
@@ -2163,7 +2174,7 @@ pub(crate) async fn handle_invbroker_add(
                         crate::services::quasar_cosmetics_live::strip_ship_cosmetics_for_ships(&ctx.db, &[updated.item_id]);
                     }
                     if dst_corp_owner > 0
-                        || (116..=122).contains(&flag_u16)
+                        || eve_db::is_corp_hangar_flag_id(i64::from(flag_u16))
                         || flag == InventoryFlag::CorpDeliveries
                         || updated.owner_id != old_owner_id && updated.owner_id != char_id
                     {

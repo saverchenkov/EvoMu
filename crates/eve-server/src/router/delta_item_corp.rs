@@ -290,9 +290,9 @@ pub(crate) fn has_corp_industry_monitor_access(
     if !online.is_character_online(sub.char_id, ch.user_id) {
         return false;
     }
-    let div_bits = if (116..=122).contains(&sub.flag_id) {
-        let div_idx = (sub.flag_id as u16) - 116;
-        (1u64 << (13 + div_idx)) | (1u64 << (20 + div_idx))
+    let div_bits = if let Some(div_idx) = eve_db::corp_division_from_flag_id(sub.flag_id) {
+        eve_db::corp_roles::ROLE_HANGAR_CAN_TAKE[div_idx]
+            | eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY[div_idx]
     } else {
         0
     };

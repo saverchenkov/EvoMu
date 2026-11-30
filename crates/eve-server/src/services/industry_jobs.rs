@@ -695,11 +695,9 @@ pub fn handle_industry_jobs(
                     {
                         return true;
                     }
-                    let flag_num = flag as u16;
-                    if !(116..=122).contains(&flag_num) {
+                    let Some(div_idx) = eve_db::corp_division_from_flag(flag) else {
                         return false;
-                    }
-                    let div_idx = usize::from(flag_num - 116);
+                    };
                     let req = if is_container {
                         eve_db::corp_roles::ROLE_CONTAINER_CAN_TAKE[div_idx]
                     } else {
@@ -729,7 +727,7 @@ pub fn handle_industry_jobs(
                         }
                         if it.location_id == station_id {
                             if use_corp && it.owner_id == job_owner_id {
-                                return (116..=122).contains(&(it.flag as u16))
+                                return eve_db::is_corp_hangar_flag(it.flag)
                                     && has_div_take_role(false, it.flag);
                             }
                             return it.owner_id == char_id && it.flag == InventoryFlag::Hangar;
@@ -744,7 +742,7 @@ pub fn handle_industry_jobs(
                                 && it.owner_id == job_owner_id
                                 && first_parent.owner_id == job_owner_id
                                 && !is_item_blocked(snap, first_parent)
-                                && (116..=122).contains(&(it.flag as u16))
+                                && eve_db::is_corp_hangar_flag(it.flag)
                                 && has_div_take_role(false, it.flag);
                         }
                         // Item inside a container: only Unlocked (64) or Hangar (4) is valid inside containers.
@@ -800,7 +798,7 @@ pub fn handle_industry_jobs(
                             if it.owner_id != job_owner_id && it.owner_id != char_id {
                                 return false;
                             }
-                            (116..=122).contains(&(root_cont.flag as u16))
+                            eve_db::is_corp_hangar_flag(root_cont.flag)
                                 && has_div_take_role(true, root_cont.flag)
                         } else {
                             root_cont.owner_id == char_id
@@ -815,7 +813,7 @@ pub fn handle_industry_jobs(
                         || (use_corp
                             && raw_input_container.filter(|&id| id != station_id).is_none()
                             && !matches!(ef, InventoryFlag::Hangar)
-                            && !(116..=122).contains(&(ef as u16)))
+                            && !eve_db::is_corp_hangar_flag(ef))
                     {
                         return Err(BridgeRpcError {
                             code: "CrpAccessDenied".into(),
@@ -826,37 +824,37 @@ pub fn handle_industry_jobs(
                             client_error: None,
                         });
                     }
-                    if use_corp
-                        && raw_input_container.filter(|&id| id != station_id).is_none()
-                        && (116..=122).contains(&(ef as u16))
-                        && !has_div_take_role(false, ef)
-                    {
-                        let div_num = (ef as u16).saturating_sub(115);
-                        return Err(BridgeRpcError {
-                            code: "CrpAccessDenied".into(),
-                            message: format!(
-                                "Missing corporation hangar division {div_num} Take role"
-                            ),
-                            client_error: None,
-                        });
+                    if use_corp && raw_input_container.filter(|&id| id != station_id).is_none() {
+                        if let Some(div_idx) = eve_db::corp_division_from_flag(ef) {
+                            if !has_div_take_role(false, ef) {
+                                let div_num = div_idx + 1;
+                                return Err(BridgeRpcError {
+                                    code: "CrpAccessDenied".into(),
+                                    message: format!(
+                                        "Missing corporation hangar division {div_num} Take role"
+                                    ),
+                                    client_error: None,
+                                });
+                            }
+                        }
                     }
                 }
                 if use_corp {
                     if let Some(cid) = raw_input_container.filter(|&id| id != station_id) {
                         if let Some(cont) = snap.items.get(&cid) {
-                            if cont.type_id != 27
-                                && cont.owner_id == job_owner_id
-                                && (116..=122).contains(&(cont.flag as u16))
-                                && !has_div_take_role(true, cont.flag)
-                            {
-                                let div_num = (cont.flag as u16).saturating_sub(115);
-                                return Err(BridgeRpcError {
-                                    code: "CrpAccessDenied".into(),
-                                    message: format!(
-                                        "Missing corporation container division {div_num} Take role"
-                                    ),
-                                    client_error: None,
-                                });
+                            if cont.type_id != 27 && cont.owner_id == job_owner_id {
+                                if let Some(div_idx) = eve_db::corp_division_from_flag(cont.flag) {
+                                    if !has_div_take_role(true, cont.flag) {
+                                        let div_num = div_idx + 1;
+                                        return Err(BridgeRpcError {
+                                            code: "CrpAccessDenied".into(),
+                                            message: format!(
+                                                "Missing corporation container division {div_num} Take role"
+                                            ),
+                                            client_error: None,
+                                        });
+                                    }
+                                }
                             }
                         }
                     }
@@ -1264,7 +1262,9 @@ pub fn handle_industry_jobs(
                     }
                     input_is_non_office_container = cont.type_id != 27;
                     if input_is_non_office_container && use_corp && cont.owner_id == job_owner_id && !has_div_take_role(true, cont.flag) {
-                        let div_num = (cont.flag as u16).saturating_sub(115);
+                        let div_num = eve_db::corp_division_from_flag(cont.flag)
+                            .map(|d| d + 1)
+                            .unwrap_or(0);
                         return Err(BridgeRpcError {
                             code: "CrpAccessDenied".into(),
                             message: format!("Missing corporation container division {div_num} Take role"),
@@ -1311,28 +1311,38 @@ pub fn handle_industry_jobs(
                         snap.items
                             .get(&cid)
                             .map(|c| c.flag)
-                            .filter(|f| (116..=122).contains(&(*f as u16)))
+                            .filter(|&f| eve_db::is_corp_hangar_flag(f))
                             .unwrap_or(InventoryFlag::CorpSAG1)
-                    } else if (116..=122).contains(&(bp_rec.flag as u16)) {
+                    } else if eve_db::is_corp_hangar_flag(bp_rec.flag) {
                         bp_rec.flag
                     } else {
-                        snap.items.values().find(|i| i.owner_id == job_owner_id && i.location_id == station_id && (116..=122).contains(&(i.flag as u16))).map(|i| i.flag).unwrap_or(InventoryFlag::CorpSAG1)
+                        snap.items
+                            .values()
+                            .find(|i| {
+                                i.owner_id == job_owner_id
+                                    && i.location_id == station_id
+                                    && eve_db::is_corp_hangar_flag(i.flag)
+                            })
+                            .map(|i| i.flag)
+                            .unwrap_or(InventoryFlag::CorpSAG1)
                     }
                 });
                 if use_corp
                     && !input_is_non_office_container
                     && explicit_input_flag.is_some()
-                    && (116..=122).contains(&(effective_input_flag as u16))
-                    && !has_div_take_role(false, effective_input_flag)
                 {
-                    let div_num = (effective_input_flag as u16).saturating_sub(115);
-                    return Err(BridgeRpcError {
-                        code: "CrpAccessDenied".into(),
-                        message: format!(
-                            "Missing corporation hangar division {div_num} Take role"
-                        ),
-                        client_error: None,
-                    });
+                    if let Some(div_idx) = eve_db::corp_division_from_flag(effective_input_flag) {
+                        if !has_div_take_role(false, effective_input_flag) {
+                            let div_num = div_idx + 1;
+                            return Err(BridgeRpcError {
+                                code: "CrpAccessDenied".into(),
+                                message: format!(
+                                    "Missing corporation hangar division {div_num} Take role"
+                                ),
+                                client_error: None,
+                            });
+                        }
+                    }
                 }
                 let mut consumed_materials: Vec<(TypeId, i64)> = Vec::new();
                 let mut consume_material = |snap: &mut eve_db::WorldStateSnapshot, mat_tid: TypeId, req_qty: i64, err_code: &str| -> Result<(), BridgeRpcError> {

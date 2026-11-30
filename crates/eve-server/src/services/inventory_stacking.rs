@@ -394,11 +394,11 @@ pub(crate) async fn handle_multi_add(
             );
             let new_owner = if dst_struct_corp > 0 {
                 dst_struct_corp
-            } else if (116..=122).contains(&flag_u16) && caller_corp_id > 0 {
+            } else if eve_db::is_corp_hangar_flag_id(i64::from(flag_u16)) && caller_corp_id > 0 {
                 caller_corp_id
             } else if let Some(ship_owner) = dest_ship_bay_owner {
                 ship_owner
-            } else if (116..=122).contains(&old_flag_u16)
+            } else if eve_db::is_corp_hangar_flag(old_flag)
                 || matches!(old_flag_u16, 62 | 133 | 173 | 187)
                 || matches!(flag, InventoryFlag::Hangar | InventoryFlag::Cargo)
                 || is_ship_hold
@@ -578,7 +578,7 @@ pub(crate) async fn handle_multi_add(
             .map(|r| r.item_id)
             .or_else(|| post_it.as_ref().map(|r| r.item_id))
             .unwrap_or(pre_item.item_id);
-        let transferred_to_corp = (116..=122).contains(&flag_u16)
+        let transferred_to_corp = eve_db::is_corp_hangar_flag_id(i64::from(flag_u16))
             || flag == InventoryFlag::CorpDeliveries
             || post_it.as_ref().is_some_and(|u| u.owner_id != pre_item.owner_id && u.owner_id != char_id)
             || fin_opt.as_ref().is_some_and(|u| u.owner_id != pre_item.owner_id && u.owner_id != char_id);
@@ -1546,7 +1546,7 @@ fn handle_list_impl(
     let mut corp_flags: Vec<i64> = Vec::new();
     if let Some(flags) = flags_filter {
         for &f in flags {
-            if (116..=122).contains(&f) && !corp_flags.contains(&f) {
+            if eve_db::is_corp_hangar_flag_id(f) && !corp_flags.contains(&f) {
                 corp_flags.push(f);
             }
         }
@@ -1557,8 +1557,10 @@ fn handle_list_impl(
         }).unwrap_or(0);
         let (is_ceo, roles) = get_effective_corp_roles_at_location(ctx, corp_id, char_id, Some(bound_loc_id));
         for flag_val in corp_flags {
-            let div_idx = (flag_val - 116) as u32;
-            let req_query_role = 1u64 << (20 + div_idx);
+            let Some(div_idx) = eve_db::corp_division_from_flag_id(flag_val) else {
+                continue;
+            };
+            let req_query_role = eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY[div_idx];
             if !is_ceo && !eve_db::corp_roles::has_role(roles, req_query_role) {
                 return Err(BridgeRpcError {
                     code: "CorpRoleDenied".into(),
@@ -1770,7 +1772,9 @@ fn handle_list_impl(
         } else {
             let mut out_rows = Vec::new();
             let mut seen_ids = HashSet::new();
-            let needs_snap_items = flags.iter().any(|f| matches!(f, 62 | 116..=122 | 187))
+            let needs_snap_items = flags
+                .iter()
+                .any(|&f| matches!(f, 62 | 187) || eve_db::is_corp_hangar_flag_id(f))
                 || (matches!(ship_list_access, ShipListAccess::Owner)
                     && flags.iter().any(|&f| matches!(f, 90 | 138 | 155)));
             if needs_snap_items {
@@ -1783,7 +1787,7 @@ fn handle_list_impl(
                         i.location_id == bound_loc_id && flags.contains(&(i.flag as i64))
                     }) {
                         let f = i.flag as u16;
-                        let corp_match = matches!(f, 116..=122) && i.owner_id == corp_id;
+                        let corp_match = eve_db::is_corp_hangar_flag(i.flag) && i.owner_id == corp_id;
                         let office_match = matches!(f, 62 | 187)
                             && (i.owner_id == char_id || (corp_id > 0 && i.owner_id == corp_id));
                         let owner_bay_match = matches!(ship_list_access, ShipListAccess::Owner)
@@ -1794,14 +1798,18 @@ fn handle_list_impl(
                     }
                 });
             }
-            if flags.iter().any(|f| !matches!(f, 62 | 116..=122 | 187)) {
+            if flags
+                .iter()
+                .any(|&f| !matches!(f, 62 | 187) && !eve_db::is_corp_hangar_flag_id(f))
+            {
                 for i in ctx
                     .db
                     .get_items_for_character(char_id)
                     .into_iter()
                     .filter(|i| {
                         i.location_id == bound_loc_id
-                            && !matches!(i.flag as i64, 62 | 116..=122 | 187)
+                            && !matches!(i.flag as i64, 62 | 187)
+                            && !eve_db::is_corp_hangar_flag(i.flag)
                             && flags.contains(&(i.flag as i64))
                     })
                 {
@@ -2113,7 +2121,8 @@ fn validate_multi_add_in_snap(
             || snap.is_structure_controller_saved_ship(item_id)
             || (ch.active_ship_id > 0
                 && item_id == ch.active_ship_id
-                && (snap.items.contains_key(&new_loc) || (116..=122).contains(&flag_u16)))
+                && (snap.items.contains_key(&new_loc)
+                    || eve_db::is_corp_hangar_flag_id(i64::from(flag_u16))))
         {
             return Err(BridgeRpcError {
                 code: "CannotMoveActiveShip".into(),
@@ -2177,7 +2186,7 @@ fn validate_multi_add_in_snap(
             .item_custom_names
             .get(&item_id)
             .is_some_and(|s| s.starts_with("courier_cargo:"));
-        if is_courier && ((116..=122).contains(&flag_u16) || foreign_dest) {
+        if is_courier && (eve_db::is_corp_hangar_flag_id(i64::from(flag_u16)) || foreign_dest) {
             return Err(BridgeRpcError {
                 code: "CannotDeliverCourierCargo".into(),
                 message: "Courier cargo cannot be moved into corporation hangar divisions or foreign containers/ships".into(),
