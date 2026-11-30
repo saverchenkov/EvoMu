@@ -10671,6 +10671,18 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
                     ui_state=chk_dock_fx,
                 )
             )
+        self._assert_verified(
+            {"service": "structureSettings", "method": "CharacterCheckService", "args": "(1001000005001, 1)", "error": "UserError('StructureDockingDenied', {})"},
+            shield_cored_acl_denied,
+            expected_key="StructureServiceAccessDenied",
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureSettings", "method": "CharacterCheckService", "args": "(1001000005001, 2)", "error": "UserError('StructureDockingDenied', {})"},
+                "",
+                ui_state=shield_cored_acl_denied,
+            )
+        )
 
         # Conflicting corp_state.corp_id vs session.corpid fails closed for CorporationTooYoungToAnchor
         self.assertFalse(
@@ -11188,6 +11200,29 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
                 mod_state,
                 expected_key="QuantumCoreRequired",
             )
+        for fit_flag in (0, 27, 92, 125):
+            for bad_cid in (nocore_id, 99999):
+                for bad_fit_err in (
+                    "QuantumCoreRequired",
+                    "CannotUseFittingInStructureWithoutDeed",
+                    "StructureNotOperational",
+                    "StructureServiceAccessDenied",
+                    "StructureServiceUnavailable",
+                ):
+                    self.assertFalse(
+                        self.oracle.is_expected_user_error(
+                            {"service": "invbroker", "method": "Add", "args": f"(777001, 2002, {fit_flag})", "container_id": bad_cid, "error": f"UserError('{bad_fit_err}', {{}})"},
+                            "",
+                            ui_state=mod_state,
+                        )
+                    )
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "invbroker", "method": "Add", "args": f"(777001, 2002, {fit_flag})", "container_id": acl_online_id, "error": "UserError('StructureServiceAccessDenied', {})"},
+                    "",
+                    ui_state={**docked_acl_online, "inventory_state": mod_state["inventory_state"]},
+                )
+            )
         for fit_flag in (0, 92):
             self._assert_verified(
                 {"service": "invbroker", "method": "Add", "args": f"(777001, 2002, {fit_flag})", "error": "UserError('CannotUseFittingInStructureWithoutDeed', {})"},
@@ -11195,15 +11230,41 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
                 expected_key="QuantumCoreRequired",
             )
         self._assert_verified(
-            {"service": "invbroker", "method": "Add", "args": "(777004, 2002, 164)", "error": "UserError('QuantumCoreRequired', {})"},
+            {"service": "invbroker", "method": "Add", "args": "(777004, 2002, 164)", "container_id": shield_uncored_id, "error": "UserError('QuantumCoreRequired', {})"},
             mod_shield_uncored,
             expected_key="QuantumCoreRequired",
         )
         self._assert_verified(
-            {"service": "invbroker", "method": "Add", "args": "(777004, 2002, 164)", "error": "UserError('StructureServiceUnavailable', {})"},
+            {"service": "invbroker", "method": "Add", "args": "(777004, 2002, 164)", "container_id": shield_uncored_id, "error": "UserError('StructureServiceUnavailable', {})"},
             mod_shield_uncored,
             expected_key="StructureServiceUnavailable",
         )
+        # Ship-bound container_id=2002, unindexed/non-service metadata, and explicit online=False fail closed on Add(..., 164)
+        mod_shield_uncored_bad_meta = {
+            **mod_shield_uncored,
+            "inventory_state": {
+                "item_metadata_by_id": {
+                    **mod_state["inventory_state"]["item_metadata_by_id"],
+                    "777005": {},
+                    "777006": {"category_id": 66, "group_id": 99999, "type_id": 99999},
+                }
+            },
+        }
+        for bad_164_call in (
+            {"service": "invbroker", "method": "Add", "args": "(777004, 2002, 164)", "container_id": 2002},
+            {"service": "invbroker", "method": "Add", "args": "(777099, 2002, 164)", "container_id": shield_uncored_id},
+            {"service": "invbroker", "method": "Add", "args": "(777005, 2002, 164)", "container_id": shield_uncored_id},
+            {"service": "invbroker", "method": "Add", "args": "(777006, 2002, 164)", "container_id": shield_uncored_id},
+            {"service": "invbroker", "method": "Add", "args": "(777004, 2002, 164)", "container_id": shield_uncored_id, "kwargs": {"online": False}},
+        ):
+            for bad_164_err in ("QuantumCoreRequired", "StructureServiceUnavailable"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {**bad_164_call, "error": f"UserError('{bad_164_err}', {{}})"},
+                        "",
+                        ui_state=mod_shield_uncored_bad_meta,
+                    )
+                )
         for bad_164_err in ("QuantumCoreRequired", "StructureServiceUnavailable", "CannotUseFittingInStructureWithoutDeed", "StructureNotOperational"):
             self.assertFalse(
                 self.oracle.is_expected_user_error(

@@ -7453,6 +7453,7 @@ class PlaytesterBugOracle:
 
         # Recover RPC call details from step flight_recorder when evaluating a traceback or action_error string.
         picked_raw_err = ""
+        picked_kwargs: Dict[str, Any] = {}
         need_rpc_meta = (not service or not method or raw_args is None)
         has_dict_vals = bool(cls._extract_user_error_dict(raw_err))
         if (need_rpc_meta or not has_dict_vals) and isinstance(flight_recorder, dict):
@@ -7494,6 +7495,8 @@ class PlaytesterBugOracle:
                     method = str(pick.get("method") or "").strip()
                 if raw_args is None:
                     raw_args = pick.get("args") if pick.get("args") is not None else pick.get("args_summary")
+                if isinstance(pick.get("kwargs"), dict):
+                    picked_kwargs = dict(pick.get("kwargs") or {})
                 picked_raw_err = str(pick.get("error") or "")
 
         args_tuple = cls._parse_rpc_args_tuple(raw_args)
@@ -7538,7 +7541,16 @@ class PlaytesterBugOracle:
             elif ctx_err.get("flag_id") is not None:
                 raw_flag_val = ctx_err.get("flag_id")
         raw_kw = ctx_err.get("kwargs") if isinstance(ctx_err, dict) else None
-        kw_dict = raw_kw if isinstance(raw_kw, dict) else {}
+        kw_dict = raw_kw if isinstance(raw_kw, dict) else picked_kwargs
+        explicit_online: Optional[bool] = None
+        for _on_src in (
+            kw_dict.get("online"),
+            ctx_err.get("online") if isinstance(ctx_err, dict) else None,
+            action.get("online") if isinstance(action, dict) else None,
+        ):
+            if isinstance(_on_src, bool):
+                explicit_online = _on_src
+                break
         if raw_flag_val is None and kw_dict.get("flag") is not None:
             raw_flag_val = kw_dict.get("flag")
         bay_flag: Optional[int] = cls._coerce_nonneg_int(raw_flag_val)
@@ -8070,7 +8082,7 @@ class PlaytesterBugOracle:
                 structure_service = "repair"
             elif (
                 meth_low in ("tryfit", "fit", "fitdrone", "stripfitting", "fitmodules")
-                or (meth_low == "add" and cls._is_fitting_bay_flag(bay_flag))
+                or (meth_low == "add" and cls._is_ship_fitting_bay_flag(bay_flag))
                 or (meth_low == "multiadd" and bay_flag == 0)
                 or (svc_low in ("fitting", "shipfitting") and meth_low == "")
             ):
@@ -8116,6 +8128,7 @@ class PlaytesterBugOracle:
             "structure_service": structure_service,
             "warp_min_range_m": warp_min_range_m,
             "warp_stuff_kind": warp_stuff_kind,
+            "explicit_online": explicit_online,
             "is_overload_rpc": is_overload_rpc,
             "is_module_context": is_module_context,
             "is_lock_call": is_lock_call,
@@ -11547,8 +11560,8 @@ class PlaytesterBugOracle:
     ))
 
     @classmethod
-    def _is_fitting_bay_flag(cls, bay_flag: Any) -> bool:
-        """Return True iff `bay_flag` is explicit `flagAutoFit` (`0`) or a ship/structure fitting slot."""
+    def _is_ship_fitting_bay_flag(cls, bay_flag: Any) -> bool:
+        """Return True iff `bay_flag` is `flagAutoFit` (`0`) or a ship fitting slot (`11..=34`, `92..=94`, `125..=132`)."""
         if isinstance(bay_flag, bool) or not isinstance(bay_flag, int):
             return False
         return (
@@ -11556,8 +11569,17 @@ class PlaytesterBugOracle:
             or (11 <= bay_flag <= 34)
             or (92 <= bay_flag <= 94)
             or (125 <= bay_flag <= 132)
-            or (164 <= bay_flag <= 171)
         )
+
+    @classmethod
+    def _is_structure_service_slot_flag(cls, bay_flag: Any) -> bool:
+        """Return True iff `bay_flag` is a structure service module slot (`164..=171`)."""
+        return (not isinstance(bay_flag, bool)) and isinstance(bay_flag, int) and (164 <= bay_flag <= 171)
+
+    @classmethod
+    def _is_fitting_bay_flag(cls, bay_flag: Any) -> bool:
+        """Return True iff `bay_flag` is a ship fitting bay/slot or structure service slot."""
+        return cls._is_ship_fitting_bay_flag(bay_flag) or cls._is_structure_service_slot_flag(bay_flag)
 
     @classmethod
     def _is_verified_fitting_rpc(
@@ -11565,7 +11587,7 @@ class PlaytesterBugOracle:
         ui_state: Optional[Dict[str, Any]],
         ctx: Dict[str, Any],
     ) -> bool:
-        """Return True iff fitting RPC uses valid ship/structure fitting slots and confirmed item categories."""
+        """Return True iff fitting RPC uses valid ship fitting slots, owned ship destination, and confirmed item categories."""
         meth_low = str(ctx.get("method") or "").strip().lower()
         if meth_low in (
             "tryfit",
@@ -11594,7 +11616,7 @@ class PlaytesterBugOracle:
 
         def _dest_is_owned_ship_or_unspecified() -> bool:
             cid = cls._coerce_positive_int(ctx.get("container_id"))
-            if cid is not None and cid != sess_ship:
+            if cid is not None and (cid != sess_ship or cid >= 1_000_000_000_000):
                 return False
             return True
 
@@ -11616,11 +11638,11 @@ class PlaytesterBugOracle:
                 return False
             return _all_fittable_modules()
         if meth_low == "add":
-            if not cls._is_fitting_bay_flag(bf):
+            if not cls._is_ship_fitting_bay_flag(bf):
+                return False
+            if not _dest_is_owned_ship_or_unspecified():
                 return False
             if bf == 0:
-                if not _dest_is_owned_ship_or_unspecified():
-                    return False
                 return _all_fittable_modules()
             if isinstance(bf, int) and 11 <= bf <= 34 and item_ids and meta_map:
                 for iid in item_ids:
@@ -11684,12 +11706,19 @@ class PlaytesterBugOracle:
             return True
         if meth_low == "add":
             bf = ctx.get("bay_flag")
-            if isinstance(bf, int) and 164 <= bf <= 171:
+            cid = cls._coerce_positive_int(ctx.get("container_id"))
+            sess_ship = cls._coerce_positive_int(sess.get("shipid"))
+            if cls._is_structure_service_slot_flag(bf):
+                if cid is not None and cid != sid:
+                    return False
                 if docked_struct_id == sid:
                     return True
-                return cls._coerce_positive_int(sess.get("shipid")) == sid and sid >= 1_000_000_000_000
-            if cls._is_fitting_bay_flag(bf):
-                return docked_struct_id == sid
+                return sess_ship == sid and sid >= 1_000_000_000_000
+            if cls._is_ship_fitting_bay_flag(bf):
+                if cid is not None and (cid != sess_ship or cid >= 1_000_000_000_000):
+                    return False
+                return docked_struct_id == sid and (sess_ship is None or sess_ship != sid)
+            return False
         if meth_low in ("setmoduleonline", "onlinemodule"):
             args_tuple = ctx.get("args_tuple") or ()
             arg0 = cls._coerce_positive_int(args_tuple[0]) if len(args_tuple) >= 2 else None
@@ -11819,6 +11848,8 @@ class PlaytesterBugOracle:
         if meth_low:
             if allow_structure_module_online and meth_low in ("setmoduleonline", "onlinemodule"):
                 return cls._is_verified_structure_service_module_online(ui_state, ctx)
+            if allow_structure_module_online and meth_low == "add" and cls._is_structure_service_slot_flag(ctx.get("bay_flag")):
+                return True
             if meth_low in ("multiadd", "add"):
                 return cls._is_verified_fitting_rpc(ui_state, ctx)
             if meth_low == "mergeitemsintocontainers":
@@ -12850,7 +12881,7 @@ class PlaytesterBugOracle:
             return False, None
         bay_flag = ctx.get("bay_flag")
         is_struct_service_add = bool(
-            meth_low == "add" and isinstance(bay_flag, int) and 164 <= bay_flag <= 171
+            meth_low == "add" and cls._is_structure_service_slot_flag(bay_flag)
         )
         req_svc = cls._normalize_structure_service_token(ctx.get("structure_service"))
         raw_ue_key = str(ctx.get("raw_ue_key") or "").strip().lower()
@@ -12860,26 +12891,32 @@ class PlaytesterBugOracle:
         ):
             return False, None
         if is_struct_service_add:
+            if ctx.get("explicit_online") is False:
+                return False, None
             svc_item_id = cls._coerce_positive_int(ctx.get("item_id")) or (
                 cls._coerce_positive_int(ctx["item_ids"][0]) if ctx.get("item_ids") else None
             )
-            if svc_item_id is not None:
-                inv_state = ui_state.get("inventory_state") if isinstance(ui_state.get("inventory_state"), dict) else {}
-                meta_map: Dict[Any, Any] = {}
-                if isinstance(inv_state.get("item_metadata_by_id"), dict):
-                    meta_map.update(inv_state["item_metadata_by_id"])
-                if isinstance(ui_state.get("item_metadata_by_id"), dict):
-                    meta_map.update(ui_state["item_metadata_by_id"])
-                s_rec = meta_map.get(str(svc_item_id))
-                if not isinstance(s_rec, dict):
-                    s_rec = meta_map.get(svc_item_id) if isinstance(meta_map.get(svc_item_id), dict) else None
-                if isinstance(s_rec, dict):
-                    s_rec_cat = cls._coerce_positive_int(s_rec.get("category_id"))
-                    s_rec_grp = cls._coerce_positive_int(s_rec.get("group_id"))
-                    if s_rec_cat is not None and s_rec_cat != 66:
-                        return False, None
-                    if s_rec_grp is not None and s_rec_grp not in cls._STRUCTURE_SERVICE_MODULE_GROUPS:
-                        return False, None
+            if svc_item_id is None:
+                return False, None
+            inv_state = ui_state.get("inventory_state") if isinstance(ui_state.get("inventory_state"), dict) else {}
+            meta_map: Dict[Any, Any] = {}
+            if isinstance(inv_state.get("item_metadata_by_id"), dict):
+                meta_map.update(inv_state["item_metadata_by_id"])
+            if isinstance(ui_state.get("item_metadata_by_id"), dict):
+                meta_map.update(ui_state["item_metadata_by_id"])
+            s_rec = meta_map.get(str(svc_item_id))
+            if not isinstance(s_rec, dict):
+                s_rec = meta_map.get(svc_item_id) if isinstance(meta_map.get(svc_item_id), dict) else None
+            if not isinstance(s_rec, dict):
+                return False, None
+            s_rec_cat = cls._coerce_positive_int(s_rec.get("category_id"))
+            s_rec_grp = cls._coerce_positive_int(s_rec.get("group_id"))
+            s_rec_tid = cls._coerce_positive_int(s_rec.get("type_id"))
+            if s_rec_cat != 66 or not (
+                s_rec_grp in cls._STRUCTURE_SERVICE_MODULE_GROUPS
+                or s_rec_tid in cls._STRUCTURE_SERVICE_MODULE_TYPES
+            ):
+                return False, None
         if raw_ue_key == "cannotusefittinginstructurewithoutdeed":
             if not (
                 req_svc == "fitting"
@@ -13221,11 +13258,23 @@ class PlaytesterBugOracle:
         ):
             return False, None
         raw_ue_key = str(ctx.get("raw_ue_key") or "").strip().lower()
+        req_svc = cls._normalize_structure_service_token(ctx.get("structure_service"))
+        if not req_svc and meth_low == "multiadd" and cls._is_verified_fitting_rpc(ui_state, ctx):
+            req_svc = "fitting"
+        if (
+            not req_svc
+            and raw_ue_key == "structuredockingdenied"
+            and ((not meth_low) or meth_low in ("dock", "cmddock"))
+        ):
+            req_svc = "docking"
         if raw_ue_key == "structuredockingdenied":
             if meth_low:
-                if meth_low not in ("dock", "cmddock"):
+                if not (
+                    allow_dock
+                    and (meth_low in ("dock", "cmddock") or (meth_low == "charactercheckservice" and req_svc == "docking"))
+                ):
                     return False, None
-            elif act_type not in ("dock", "space_command"):
+            elif not (allow_dock and act_type in ("dock", "space_command")):
                 return False, None
         sid, st, st_state = cls._resolve_target_structure_record(ui_state, ctx)
         if sid is None or not isinstance(st, dict):
@@ -13240,15 +13289,6 @@ class PlaytesterBugOracle:
         core_required = (s_tid not in cls._NON_CORED_STRUCTURE_TYPES) and (st.get("requires_quantum_core") is not False)
         upkeep = cls._coerce_positive_int(st.get("upkeep_state"))
         pwr_low = str(st.get("power_state") or "").strip().lower()
-        req_svc = cls._normalize_structure_service_token(ctx.get("structure_service"))
-        if not req_svc and meth_low == "multiadd" and cls._is_verified_fitting_rpc(ui_state, ctx):
-            req_svc = "fitting"
-        if (
-            not req_svc
-            and raw_ue_key == "structuredockingdenied"
-            and ((not meth_low) or meth_low in ("dock", "cmddock"))
-        ):
-            req_svc = "docking"
         if meth_low == "charactercheckservice" and (not req_svc or (req_svc == "docking" and not allow_dock)):
             return False, None
         denied_svcs = {
