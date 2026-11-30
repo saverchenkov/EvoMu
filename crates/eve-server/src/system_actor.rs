@@ -3484,6 +3484,11 @@ impl SystemRegistry {
         let mut views = Vec::new();
         for (&sys_id, slot) in slot_guard.iter() {
             if let Some(rx) = slot.probe_view_rx() {
+                #[cfg(test)]
+                {
+                    let cb = self.lifecycle_test_hooks.before_probe_view_borrow_hook.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    if let Some(cb) = cb { cb(sys_id); }
+                }
                 let view = Arc::clone(&*rx.borrow());
                 let is_live =
                     matches!(slot.probe_slot_access(), lifecycle_sm::ProbeSlotAccess::Live(_));
@@ -5354,6 +5359,8 @@ impl SystemRegistry {
         #[cfg(test)]
         let panic_on_command_countdown_for_test = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         #[cfg(test)]
+        let after_shutdown_view_clear_hook = Arc::clone(&self.lifecycle_test_hooks.after_shutdown_view_clear_hook);
+        #[cfg(test)]
         let panic_on_command_countdown_actor = panic_on_command_countdown_for_test.clone();
         #[cfg(test)]
         let panic_after_destruction_for_test = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -5481,6 +5488,8 @@ impl SystemRegistry {
             scanner_probe_seq_refs: ScannerProbeSeqRefs,
             pending_cold_probes: Arc<std::sync::Mutex<types::ColdProbeHandoffState>>,
             view_tx: Arc<tokio::sync::watch::Sender<Arc<SystemView>>>,
+            #[cfg(test)]
+            after_shutdown_view_clear_hook: Arc<RankedMutex<Option<Arc<dyn Fn(SolarSystemId) + Send + Sync>>, RANK_LEAF>>,
         }
 
         fn merge_adopted_cold_probes(
@@ -5615,6 +5624,11 @@ impl SystemRegistry {
                     view.active_moon_probes.clear();
                     view.moon_probe_epoch = 0;
                 });
+                #[cfg(test)]
+                {
+                    let cb = meta.after_shutdown_view_clear_hook.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    if let Some(cb) = cb { cb(meta.solar_system_id); }
+                }
                 meta.probes_flushed_gate.resolve(lifecycle_sm::GateResolution::SettledToCold);
             }
 
@@ -5734,6 +5748,8 @@ impl SystemRegistry {
                 scanner_probe_seq_refs: scanner_probe_seq_refs_for_meta,
                 pending_cold_probes: Arc::clone(&pending_cold_probes_actor),
                 view_tx: Arc::clone(&view_tx_actor),
+                #[cfg(test)]
+                after_shutdown_view_clear_hook,
             }),
         };
         let actor_rt_handle_actor = actor_rt_handle.clone();

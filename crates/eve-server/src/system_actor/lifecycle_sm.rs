@@ -89,6 +89,10 @@ pub(crate) struct LifecycleTestHooks {
         RankedMutex<Option<Arc<dyn Fn(SolarSystemId, u64) + Send + Sync>>, RANK_LEAF>,
     pub(in crate::system_actor) before_stop_finish_hook:
         RankedMutex<Option<Arc<dyn Fn(SolarSystemId, u64) + Send + Sync>>, RANK_LEAF>,
+    pub(in crate::system_actor) before_probe_view_borrow_hook:
+        RankedMutex<Option<Arc<dyn Fn(SolarSystemId) + Send + Sync>>, RANK_LEAF>,
+    pub(in crate::system_actor) after_shutdown_view_clear_hook:
+        Arc<RankedMutex<Option<Arc<dyn Fn(SolarSystemId) + Send + Sync>>, RANK_LEAF>>,
     pub(in crate::system_actor) force_publish_wouldblock: AtomicBool,
     pub(in crate::system_actor) gate_wait_timeout: RankedMutex<Option<Duration>, RANK_LEAF>,
 }
@@ -103,6 +107,8 @@ impl Default for LifecycleTestHooks {
             after_loading_apply_hook: RankedMutex::new(None),
             before_evict_commit_hook: RankedMutex::new(None),
             before_stop_finish_hook: RankedMutex::new(None),
+            before_probe_view_borrow_hook: RankedMutex::new(None),
+            after_shutdown_view_clear_hook: Arc::new(RankedMutex::new(None)),
             force_publish_wouldblock: AtomicBool::new(false),
             gate_wait_timeout: RankedMutex::new(None),
         }
@@ -2654,6 +2660,30 @@ impl SystemRegistry {
         *self
             .lifecycle_test_hooks
             .after_read_probe_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_probe_view_borrow_hook_for_test(
+        &self,
+        hook: Option<Arc<dyn Fn(SolarSystemId) + Send + Sync>>,
+    ) {
+        *self
+            .lifecycle_test_hooks
+            .before_probe_view_borrow_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_after_shutdown_view_clear_hook_for_test(
+        &self,
+        hook: Option<Arc<dyn Fn(SolarSystemId) + Send + Sync>>,
+    ) {
+        *self
+            .lifecycle_test_hooks
+            .after_shutdown_view_clear_hook
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = hook;
     }
