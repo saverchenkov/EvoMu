@@ -798,6 +798,7 @@ fn issue_1583_make_pub_req(
 
 #[tokio::test]
 async fn test_issue_1583_quasar_dispatch_scope_tx_poison_and_error_escalation() {
+    use eve_proto::quasar::QuasarMessage as _;
     let ctx = issue_1583_quasar_ctx();
     let char_id = 90_000_001_i64;
     let ch = ctx.db.get_character(char_id).expect("demo char");
@@ -832,7 +833,14 @@ async fn test_issue_1583_quasar_dispatch_scope_tx_poison_and_error_escalation() 
         )
         .await
         .expect("baseline publicGatewaySvc DepositRequest ok");
-    assert!(matches!(ok_rsp, eve_proto::PyRep::Bytes(_) | eve_proto::PyRep::Buffer(_)));
+    assert!(
+        matches!(
+            &ok_rsp,
+            eve_proto::PyRep::KeyVal(entries)
+                if entries.iter().any(|(k, v)| k == "status_code" && *v == eve_proto::PyRep::Integer(crate::quasar_gateway::STATUS_OK as i64))
+        ),
+        "expected baseline DepositRequest status_code 200, got: {ok_rsp:?}"
+    );
     let plex_after_ok = ctx
         .db
         .with_snapshot(|s| s.account_plex_vault.get(&ch.user_id).copied().unwrap_or(0));
@@ -896,7 +904,7 @@ async fn test_issue_1583_quasar_dispatch_scope_tx_poison_and_error_escalation() 
     );
     assert_eq!(
         poisoned_quasar_rsp.status_code,
-        crate::quasar_gateway::STATUS_BAD_REQUEST,
+        crate::quasar_gateway::STATUS_INTERNAL_ERROR,
         "poisoned DispatchScope must abort Quasar handler try_with_mut_snapshot: {:?}",
         poisoned_quasar_rsp.status_message
     );
@@ -912,10 +920,14 @@ async fn test_issue_1583_quasar_dispatch_scope_tx_poison_and_error_escalation() 
         )
         .await
         .expect("nested SendRequest returns Quasar error envelope while outer DispatchScope holds poison");
-    assert!(matches!(
-        nested_quasar_rep,
-        eve_proto::PyRep::Bytes(_) | eve_proto::PyRep::Buffer(_)
-    ));
+    assert!(
+        matches!(
+            &nested_quasar_rep,
+            eve_proto::PyRep::KeyVal(entries)
+                if entries.iter().any(|(k, v)| k == "status_code" && *v == eve_proto::PyRep::Integer(crate::quasar_gateway::STATUS_INTERNAL_ERROR as i64))
+        ),
+        "expected nested poisoned SendRequest status_code 500, got: {nested_quasar_rep:?}"
+    );
     assert_eq!(
         ctx.db
             .with_snapshot(|s| s.account_plex_vault.get(&ch.user_id).copied().unwrap_or(0)),
@@ -949,13 +961,11 @@ async fn test_issue_1583_quasar_dispatch_scope_tx_poison_and_error_escalation() 
         .with_snapshot(|s| s.quasar_state_blobs.get("quasar_gateway_meta").cloned());
     scoped_poison
         .quasar_gateway
-        .set_server_hijack_mode(true, Some(503), None);
+        .next_notice_seq
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let meta_panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         scoped_poison.quasar_gateway.sync_meta_to_db();
     }));
-    scoped_poison
-        .quasar_gateway
-        .set_server_hijack_mode(false, None, None);
     assert!(
         meta_panicked.is_err(),
         "poisoned scoped quasar_gateway.sync_meta_to_db must abort on check_tx_poisoned"
@@ -990,6 +1000,7 @@ async fn test_issue_1583_quasar_dispatch_scope_tx_poison_and_error_escalation() 
 
 #[tokio::test]
 async fn test_issue_1583_quasar_dispatch_scope_stages_macho_delta_and_ui_sinks() {
+    use eve_proto::quasar::QuasarMessage as _;
     let ctx = issue_1583_quasar_ctx();
     let char_id = 90_000_001_i64;
     let ch = ctx.db.get_character(char_id).expect("demo char");

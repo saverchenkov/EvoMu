@@ -56,6 +56,7 @@ pub struct ServerContext {
     pub systems: Arc<SystemRegistry>,
     pub living_world: Arc<LivingWorldDirector>,
     pub quasar_gateway: Arc<crate::quasar_gateway::PublicGatewayRouter>,
+    pub(crate) root_quasar_gateway: Option<Arc<crate::quasar_gateway::PublicGatewayRouter>>,
     pub cataloged_services: Arc<HashSet<String>>,
     pub quasar_domains: Arc<HashSet<String>>,
     pub rpc_registry: Arc<crate::router::rpc_registry::RpcRegistry>,
@@ -86,6 +87,7 @@ pub struct ServerContext {
     pub invention_roll_override: Arc<RankedRwLock<Option<f64>, RANK_LEAF>>,
     pub mechanic_rng: Arc<crate::rng::MechanicRng>, // seeded test RNG: shared with `systems`; OS CSPRNG unless seeded
     pub crimewatch: Arc<crate::combat::crimewatch::CrimeWatchLock>,
+    pub(crate) root_crimewatch: Option<Arc<crate::combat::crimewatch::CrimeWatchLock>>,
     pub(crate) combat_ephemeral: Arc<RankedRwLock<crate::services::combat_crimewatch::CombatRuntimeState, RANK_LEAF>>,
     pub(crate) active_fuel_reserves: Arc<crate::services::tactical_modules::ActiveFuelReserveTracker>,
     pub feature_flags: Arc<RwLock<crate::config::FeatureFlagsConfig>>,
@@ -229,6 +231,7 @@ impl ServerContextWeak {
             systems: self.systems.upgrade()?,
             living_world: self.living_world.upgrade()?,
             quasar_gateway: self.quasar_gateway.upgrade()?,
+            root_quasar_gateway: None,
             cataloged_services: self.cataloged_services.upgrade()?,
             quasar_domains: self.quasar_domains.upgrade()?,
             rpc_registry: self.rpc_registry.upgrade()?,
@@ -254,6 +257,7 @@ impl ServerContextWeak {
             invention_roll_override: self.invention_roll_override.upgrade()?,
             mechanic_rng: self.mechanic_rng.upgrade()?,
             crimewatch: self.crimewatch.upgrade()?,
+            root_crimewatch: None,
             combat_ephemeral: self.combat_ephemeral.upgrade()?,
             active_fuel_reserves: self.active_fuel_reserves.upgrade()?,
             feature_flags: self.feature_flags.upgrade()?,
@@ -434,13 +438,23 @@ impl ServerContext {
         scope: Arc<crate::router::cache_notifications::DispatchScope>,
     ) -> Self {
         let mut cloned = self.clone();
+        let root_quasar = self
+            .root_quasar_gateway
+            .as_ref()
+            .unwrap_or(&self.quasar_gateway);
+        let root_cw = self
+            .root_crimewatch
+            .as_ref()
+            .unwrap_or(&self.crimewatch);
+        cloned.root_quasar_gateway = Some(Arc::clone(root_quasar));
+        cloned.root_crimewatch = Some(Arc::clone(root_cw));
         let scoped_db = Arc::new(
             self.db
                 .with_dispatch_scope(scope as Arc<dyn eve_db::DispatchTxScope>),
         );
         cloned.db = Arc::clone(&scoped_db);
-        cloned.quasar_gateway = Arc::new(self.quasar_gateway.with_db(Arc::clone(&scoped_db)));
-        cloned.crimewatch = Arc::new(self.crimewatch.with_db(Arc::clone(&scoped_db)));
+        cloned.quasar_gateway = Arc::new(root_quasar.with_db(Arc::clone(&scoped_db)));
+        cloned.crimewatch = Arc::new(root_cw.with_db(Arc::clone(&scoped_db)));
         cloned
     }
 
@@ -466,7 +480,11 @@ impl ServerContext {
             clock: Arc::downgrade(&self.clock),
             systems: Arc::downgrade(&self.systems),
             living_world: Arc::downgrade(&self.living_world),
-            quasar_gateway: Arc::downgrade(&self.quasar_gateway),
+            quasar_gateway: Arc::downgrade(
+                self.root_quasar_gateway
+                    .as_ref()
+                    .unwrap_or(&self.quasar_gateway),
+            ),
             cataloged_services: Arc::downgrade(&self.cataloged_services),
             quasar_domains: Arc::downgrade(&self.quasar_domains),
             rpc_registry: Arc::downgrade(&self.rpc_registry),
@@ -491,7 +509,7 @@ impl ServerContext {
             active_moon_probes: Arc::downgrade(&self.active_moon_probes),
             invention_roll_override: Arc::downgrade(&self.invention_roll_override),
             mechanic_rng: Arc::downgrade(&self.mechanic_rng),
-            crimewatch: Arc::downgrade(&self.crimewatch),
+            crimewatch: Arc::downgrade(self.root_crimewatch.as_ref().unwrap_or(&self.crimewatch)),
             combat_ephemeral: Arc::downgrade(&self.combat_ephemeral),
             active_fuel_reserves: Arc::downgrade(&self.active_fuel_reserves),
             feature_flags: Arc::downgrade(&self.feature_flags),
@@ -643,6 +661,7 @@ impl ServerContext {
             systems,
             living_world: Arc::new(LivingWorldDirector::new()),
             quasar_gateway,
+            root_quasar_gateway: None,
             cataloged_services,
             quasar_domains,
             rpc_registry,
@@ -670,6 +689,7 @@ impl ServerContext {
             invention_roll_override,
             mechanic_rng,
             crimewatch,
+            root_crimewatch: None,
             combat_ephemeral,
             active_fuel_reserves,
             feature_flags: Arc::new(RwLock::new(crate::config::FeatureFlagsConfig::default())),
