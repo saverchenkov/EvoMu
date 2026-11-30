@@ -8038,7 +8038,8 @@ class PlaytesterBugOracle:
                 structure_service = "repair"
             elif (
                 meth_low in ("tryfit", "fit", "fitdrone", "stripfitting", "savefitting", "fitmodules", "setmoduleonline", "onlinemodule", "takemoduleoffline", "loadammo")
-                or (meth_low in ("multiadd", "add") and cls._is_fitting_bay_flag(bay_flag))
+                or (meth_low == "add" and cls._is_fitting_bay_flag(bay_flag))
+                or (meth_low == "multiadd" and bay_flag == 0)
                 or (svc_low in ("fitting", "shipfitting") and meth_low == "")
             ):
                 structure_service = "fitting"
@@ -11514,7 +11515,7 @@ class PlaytesterBugOracle:
         ui_state: Optional[Dict[str, Any]],
         ctx: Dict[str, Any],
     ) -> bool:
-        """Return True iff fitting RPC has an explicit fitting flag or confirmed fittable module/subsystem items."""
+        """Return True iff fitting RPC uses valid ship/structure fitting slots and confirmed item categories."""
         meth_low = str(ctx.get("method") or "").strip().lower()
         if meth_low in (
             "tryfit",
@@ -11530,33 +11531,44 @@ class PlaytesterBugOracle:
         ):
             return True
         bf = ctx.get("bay_flag")
-        if meth_low == "add":
-            return cls._is_fitting_bay_flag(bf)
-        if meth_low == "multiadd":
-            if bf is not None:
-                return cls._is_fitting_bay_flag(bf)
-            item_ids = [
-                cls._coerce_positive_int(i)
-                for i in (ctx.get("item_ids") or ())
-                if cls._coerce_positive_int(i) is not None
-            ]
-            if not item_ids or not isinstance(ui_state, dict):
-                return False
+        item_ids = [
+            cls._coerce_positive_int(i)
+            for i in (ctx.get("item_ids") or ())
+            if cls._coerce_positive_int(i) is not None
+        ]
+        meta_map: Dict[Any, Any] = {}
+        if isinstance(ui_state, dict):
             inv_state = ui_state.get("inventory_state") if isinstance(ui_state.get("inventory_state"), dict) else {}
-            meta_map: Dict[Any, Any] = {}
             if isinstance(inv_state.get("item_metadata_by_id"), dict):
                 meta_map.update(inv_state["item_metadata_by_id"])
             if isinstance(ui_state.get("item_metadata_by_id"), dict):
                 meta_map.update(ui_state["item_metadata_by_id"])
-            if not meta_map:
+
+        def _all_fittable_modules() -> bool:
+            if not item_ids or not meta_map:
                 return False
             for iid in item_ids:
                 rec = meta_map.get(str(iid)) or meta_map.get(iid)
                 if not isinstance(rec, dict):
                     return False
-                cat_id = cls._coerce_positive_int(rec.get("category_id"))
-                if cat_id not in (7, 32):
+                if cls._coerce_positive_int(rec.get("category_id")) not in (7, 32):
                     return False
+            return True
+
+        if meth_low == "multiadd":
+            if bf is not None and bf != 0:
+                return False
+            return _all_fittable_modules()
+        if meth_low == "add":
+            if not cls._is_fitting_bay_flag(bf):
+                return False
+            if bf == 0:
+                return _all_fittable_modules()
+            if isinstance(bf, int) and 11 <= bf <= 34 and item_ids and meta_map:
+                for iid in item_ids:
+                    rec = meta_map.get(str(iid)) or meta_map.get(iid)
+                    if isinstance(rec, dict) and cls._coerce_positive_int(rec.get("category_id")) == 8:
+                        return False
             return True
         return False
 
@@ -11583,10 +11595,13 @@ class PlaytesterBugOracle:
     ) -> bool:
         """Verify session dock / explicit target location matches `sid` per server RPC rules."""
         sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        svc_low = str(ctx.get("service") or "").strip().lower()
         meth_low = str(ctx.get("method") or "").strip().lower()
         docked_struct_id = cls._coerce_positive_int(sess.get("structureid"))
         docked_station_id = cls._coerce_positive_int(sess.get("stationid"))
         docked_any_id = docked_struct_id or docked_station_id
+        if svc_low == "structureweapons":
+            return cls._coerce_positive_int(sess.get("shipid")) == sid and sid >= 1_000_000_000_000
         if meth_low == "installjob":
             if docked_any_id is None:
                 return False
@@ -11825,8 +11840,6 @@ class PlaytesterBugOracle:
                         if cls._coerce_positive_int(b.get("item_id")) == cand_ship and cls._coerce_positive_int(b.get("category_id")) == 65:
                             sid = cand_ship
                             break
-            if sid is None:
-                sid = cls._coerce_positive_int(sess.get("structureid"))
             if sid is None:
                 return None, None, st_state
         elif ctx.get("has_explicit_target_loc"):
@@ -12632,7 +12645,7 @@ class PlaytesterBugOracle:
         if meth_low:
             if meth_low not in ("dock", "cmddock", "dropoffitems", "cargodropoff"):
                 return False, None
-        elif act_type not in ("", "dock", "cargo_dropoff"):
+        elif act_type not in ("dock", "cargo_dropoff"):
             return False, None
         sid, st, _ = cls._resolve_target_structure_record(ui_state, ctx)
         if sid is None or not isinstance(st, dict):
@@ -12698,7 +12711,7 @@ class PlaytesterBugOracle:
             else:
                 return False, None
         elif meth_low == "addtofuelbay":
-            if st_low == "unanchored" or st_id == 100:
+            if st_low == "unanchored" or st_id == 1:
                 precond = "structure_unanchored_for_fuel_bay"
             else:
                 return False, None
@@ -12805,7 +12818,11 @@ class PlaytesterBugOracle:
 
         if st.get("acl_denied") is True:
             precond = "structure_acl_denied"
-        elif st_low == "destroyed" or st_id == 0:
+        elif (
+            (st_low == "destroyed" or st_id == 0)
+            and req_svc in ("docking", "industry", "jump_bridge")
+            and meth_low not in ("takecontrol", "boardstructure")
+        ):
             precond = "structure_destroyed"
         elif req_svc == "repair" and (upkeep == 3 or pwr_low == "abandoned"):
             precond = "structure_abandoned_repair_denied"
