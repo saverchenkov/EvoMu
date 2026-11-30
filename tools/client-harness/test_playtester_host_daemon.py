@@ -2970,8 +2970,8 @@ class TestSpeedupOptimizations(unittest.TestCase):
                         "structures_by_id": {
                             "1001897528498": {
                                 "structure_id": 1001897528498,
-                                "state": "NoCore",
-                                "state_id": 101,
+                                "state": "ShieldVulnerable",
+                                "state_id": 110,
                                 "quantum_core_installed": False,
                             }
                         },
@@ -3039,8 +3039,8 @@ class TestSpeedupOptimizations(unittest.TestCase):
                         "structures_by_id": {
                             "1001897528498": {
                                 "structure_id": 1001897528498,
-                                "state": "NoCore",
-                                "state_id": 101,
+                                "state": "ShieldVulnerable",
+                                "state_id": 110,
                                 "quantum_core_installed": False,
                             }
                         },

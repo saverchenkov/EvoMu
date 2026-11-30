@@ -12844,8 +12844,18 @@ class PlaytesterBugOracle:
         st_low, st_id = cls._extract_structure_state_pair(st)
         if st_low == "destroyed" or st_id == 0:
             return False, None
-        if is_struct_svc_mod_online and (
-            st_low in ("unanchored", "anchorvulnerable", "anchoring") or st_id in (1, 2, 115)
+        if st_low in ("unanchored", "anchorvulnerable", "anchoring") or st_id in (1, 2, 115):
+            return False, None
+        is_repair_ctx = bool(
+            req_svc == "repair"
+            or meth_low in cls._QUANTUM_CORE_REPAIR_METHODS
+            or ((not meth_low) and act_type == "repair")
+        )
+        pwr_low = str(st.get("power_state") or "").strip().lower()
+        if is_repair_ctx and (
+            st_low in ("nocore", "onlining")
+            or st_id in (101, 102)
+            or pwr_low in ("notoperational", "not_operational")
         ):
             return False, None
         s_tid = cls._coerce_positive_int(st.get("type_id"))
@@ -13000,12 +13010,21 @@ class PlaytesterBugOracle:
             or ((not meth_low) and act_type == "jump_bridge")
         )
 
+        is_dropoff_ctx = bool(
+            meth_low in ("dropoffitems", "cargodropoff")
+            or ((not meth_low) and act_type == "cargo_dropoff")
+        )
+        is_control_ctx = bool(
+            meth_low in ("takecontrol", "boardstructure")
+            or ((not meth_low) and act_type in ("take_control", "board_structure"))
+        )
+
         if st_low == "destroyed" or st_id == 0:
             if is_repair_ctx or is_jump_bridge_ctx:
                 precond = "structure_state_not_operational"
             else:
                 return False, None
-        elif meth_low in ("dropoffitems", "cargodropoff"):
+        elif is_dropoff_ctx:
             if st_low in cls._CARGO_DROPOFF_NON_OP_STATES or st_id in cls._CARGO_DROPOFF_NON_OP_STATE_CODES:
                 precond = "structure_non_operational_for_cargo_dropoff"
             else:
@@ -13027,7 +13046,7 @@ class PlaytesterBugOracle:
                 precond = "structure_power_state_not_operational"
             else:
                 return False, None
-        elif meth_low in ("takecontrol", "boardstructure") and (st_low == "deployvulnerable" or st_id == 116):
+        elif is_control_ctx and (st_low == "deployvulnerable" or st_id == 116):
             precond = "structure_deploy_vulnerable_for_combat_control"
         elif st_low in cls._NON_OPERATIONAL_STRUCTURE_STATES or st_id in cls._NON_OPERATIONAL_STRUCTURE_STATE_CODES:
             precond = "structure_state_not_operational"
@@ -13201,6 +13220,22 @@ class PlaytesterBugOracle:
             )
         )
         if is_op_before_acl_ctx and is_non_operational_st:
+            return False, None
+
+        is_docking_ctx = bool(
+            meth_low != "charactercheckservice"
+            and (
+                req_svc == "docking"
+                or meth_low in ("dock", "cmddock")
+                or ((not meth_low) and act_type in ("dock", "space_command"))
+            )
+        )
+        if is_docking_ctx and (
+            not dockable_kind
+            or st_low in cls._NON_DOCKABLE_STRUCTURE_STATES
+            or st_id in cls._NON_DOCKABLE_STRUCTURE_STATE_CODES
+            or not same_system_ok
+        ):
             return False, None
 
         if st.get("acl_denied") is True:

@@ -9027,7 +9027,34 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
             nocore_state,
             expected_key="QuantumCoreRequired",
         )
-        self._assert_verified({"service": "repairSvc", "method": "RepairItemsInStructure", "error": "UserError('CannotRepairInStructureWithoutDeed', {'structureName': 'Hub'})"}, nocore_state, expected_key="QuantumCoreRequired")
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "repairSvc", "method": "RepairItemsInStructure", "error": "UserError('CannotRepairInStructureWithoutDeed', {'structureName': 'Hub'})"},
+                "",
+                ui_state=nocore_state,
+            )
+        )
+        shield_uncored_repair_state = {
+            "session": {"charid": 42, "structureid": 1001000001002},
+            "structures_state": {
+                "current_structure_id": 1001000001002,
+                "structures_by_id": {
+                    "1001000001002": {
+                        "structure_id": 1001000001002,
+                        "type_id": 35832,
+                        "group_id": 1657,
+                        "state": "ShieldVulnerable",
+                        "state_id": 110,
+                        "quantum_core_installed": False,
+                    }
+                },
+            },
+        }
+        self._assert_verified(
+            {"service": "repairSvc", "method": "RepairItemsInStructure", "error": "UserError('CannotRepairInStructureWithoutDeed', {'structureName': 'Hub'})"},
+            shield_uncored_repair_state,
+            expected_key="QuantumCoreRequired",
+        )
         self.assertFalse(
             self.oracle.is_expected_user_error(
                 {"service": "marketProxy", "method": "PlaceBuyOrder", "args": "(1001000001002, 34, 10.0, 1)", "error": "UserError('StructureServiceUnavailable', {'serviceName': 'Market'})"},
@@ -10239,6 +10266,113 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
             },
             expected_key="DeploymentTooCloseToGate",
         )
+
+        # Action-only cargo_dropoff & take_control/board_structure match server operational state boundaries
+        hull_reinf_state = _docked_state("HullReinforced", 113, quantum_core_installed=True)
+        deploy_vuln_state = _docked_state("DeployVulnerable", 116, quantum_core_installed=True)
+        space_state = {"session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002}, "space": {"in_space": True, "solar_system_id": 30004759}}
+        for bad_cd_fx in (nocore_state, onlining_state, anchor_vuln_state, shield_not_op_power, shield_uncored):
+            fx_cd = dict(space_state, structures_state=bad_cd_fx["structures_state"])
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "", "method": "", "error": "UserError('StructureNotOperational', {})"},
+                    "",
+                    ui_state=fx_cd,
+                    action={"type": "cargo_dropoff", "structure_id": 1001000005001},
+                )
+            )
+        for ok_cd_fx in (unanchored_state, anchoring_state, hull_reinf_state, deploy_vuln_state):
+            fx_cd = dict(space_state, structures_state=ok_cd_fx["structures_state"])
+            self._assert_verified(
+                {"service": "", "method": "", "error": "UserError('StructureNotOperational', {})"},
+                fx_cd,
+                action={"type": "cargo_dropoff", "structure_id": 1001000005001},
+                expected_key="StructureNotOperational",
+            )
+        for ctrl_act in ("take_control", "board_structure"):
+            self._assert_verified(
+                {"service": "", "method": "", "error": "UserError('StructureNotOperational', {})"},
+                dict(space_state, structures_state=deploy_vuln_state["structures_state"]),
+                action={"type": ctrl_act, "structure_id": 1001000005001},
+                expected_key="StructureNotOperational",
+            )
+
+        # QuantumCoreRequired rejects pre-operational (Unanchored/Anchoring/AnchorVulnerable) fitting/repair/ActivateStructureService and NoCore/Onlining repair
+        for pre_op_fx in (unanchored_state, anchoring_state, anchor_vuln_state):
+            for bad_qcr_call, bad_qcr_act in (
+                ({"service": "invbroker", "method": "Add", "args": "(70002, 2002, 27)", "error": "UserError('CannotUseFittingInStructureWithoutDeed', {})"}, None),
+                ({"service": "invbroker", "method": "MultiAdd", "args": "([70002], 2002, 0)", "error": "UserError('QuantumCoreRequired', {})"}, None),
+                ({"service": "", "method": "", "error": "UserError('QuantumCoreRequired', {})"}, {"type": "fit_module", "structure_id": 1001000005001}),
+                ({"service": "repairSvc", "method": "RepairItemsInStructure", "args": "([70001],)", "error": "UserError('CannotRepairInStructureWithoutDeed', {})"}, None),
+                ({"service": "", "method": "", "error": "UserError('QuantumCoreRequired', {})"}, {"type": "repair", "structure_id": 1001000005001}),
+                ({"service": "structureServices", "method": "ActivateStructureService", "args": "(1001000005001, 1)", "error": "UserError('StructureServiceUnavailable', {})"}, None),
+                ({"service": "", "method": "", "error": "UserError('QuantumCoreRequired', {})"}, {"type": "activate_structure_service", "structure_id": 1001000005001}),
+            ):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(bad_qcr_call, "", ui_state=pre_op_fx, action=bad_qcr_act)
+                )
+        for non_op_rep_fx in (nocore_state, onlining_state, shield_not_op_power):
+            for rep_err in ("QuantumCoreRequired", "CannotRepairInStructureWithoutDeed"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": "repairSvc", "method": "RepairItemsInStructure", "args": "([70001],)", "error": f"UserError('{rep_err}', {{}})"},
+                        "",
+                        ui_state=non_op_rep_fx,
+                    )
+                )
+        self._assert_verified(
+            {"service": "repairSvc", "method": "RepairItemsInStructure", "args": "([70001],)", "error": "UserError('CannotRepairInStructureWithoutDeed', {})"},
+            shield_uncored,
+            expected_key="QuantumCoreRequired",
+        )
+
+        # Dock/CmdDock ACL checks must respect system match, dockable structure kind, and dockable state before acl_denied/denied_services
+        def _dock_acl_fx(type_id, group_id, state_name, state_id, solar_system_id):
+            return {
+                "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                "space": {"in_space": True, "solar_system_id": 30004759},
+                "structures_state": {
+                    "solar_system_id": 30004759,
+                    "dockable_structures_loaded": True,
+                    "structures_by_id": {
+                        "1001000005200": {
+                            "structure_id": 1001000005200,
+                            "type_id": type_id,
+                            "group_id": group_id,
+                            "solar_system_id": solar_system_id,
+                            "state": state_name,
+                            "state_id": state_id,
+                            "acl_denied": True,
+                            "denied_services": ["docking"],
+                        }
+                    },
+                },
+            }
+
+        for bad_dock_fx in (
+            _dock_acl_fx(35832, 1657, "Unanchored", 1, 30004759),
+            _dock_acl_fx(35832, 1657, "Anchoring", 2, 30004759),
+            _dock_acl_fx(35832, 1657, "AnchorVulnerable", 115, 30004759),
+            _dock_acl_fx(35841, 2017, "ShieldVulnerable", 110, 30004759),
+            _dock_acl_fx(81080, 4736, "ShieldVulnerable", 110, 30004759),
+            _dock_acl_fx(2233, 1025, "ShieldVulnerable", 110, 30004759),
+            _dock_acl_fx(35832, 1657, "ShieldVulnerable", 110, 30000142),
+        ):
+            for dm in ("Dock", "CmdDock"):
+                for de in ("StructureDockingDenied", "StructureServiceAccessDenied"):
+                    self.assertFalse(
+                        self.oracle.is_expected_user_error(
+                            {"service": "structureDocking", "method": dm, "args": "(1001000005200,)", "error": f"UserError('{de}', {{}})"},
+                            "",
+                            ui_state=bad_dock_fx,
+                        )
+                    )
+        for ok_st, ok_id in (("ShieldVulnerable", 110), ("HullReinforced", 113)):
+            self._assert_verified(
+                {"service": "structureDocking", "method": "Dock", "args": "(1001000005200,)", "error": "UserError('StructureDockingDenied', {})"},
+                _dock_acl_fx(35832, 1657, ok_st, ok_id, 30004759),
+                expected_key="StructureServiceAccessDenied",
+            )
 
     def test_exact_method_allowlists_bay_flag_and_docked_session_guards(self):
         # (a) In-space dogmaIM.Activate/Deactivate/Overload firing at or selecting a NoCore/acl_denied Citadel fails closed
