@@ -9607,6 +9607,164 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
             )
         )
 
+    def test_r6_findings_dockable_category_service_gates_and_launch_for_corp(self):
+        # BF-1539-T3D-R6-01: Non-cat-65 nearby_balls (NPC station / Stargate) fail closed when dockable_structures_loaded=True
+        non_struct_ball_state = {
+            "session": {"charid": 42, "solarsystemid": 30000142, "shipid": 2002},
+            "space": {
+                "in_space": True,
+                "solar_system_id": 30000142,
+                "nearby_balls": [
+                    {"item_id": 60003760, "type_id": 57, "group_id": 15, "category_id": 3, "solar_system_id": 30000142},
+                    {"item_id": 50001, "type_id": 16, "group_id": 10, "category_id": 2, "solar_system_id": 30000142},
+                ],
+            },
+            "structures_state": {"solar_system_id": 30000142, "dockable_structures_loaded": True, "dockable_structure_ids": []},
+        }
+        for svc, meth, obj_id in (("stationSvc", "Dock", 60003760), ("beyonce", "CmdStargateJump", 50001)):
+            for e_key in ("StructureDockingDenied", "StructureServiceAccessDenied", "StructureServiceUnavailable"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": svc, "method": meth, "args": f"({obj_id},)", "error": f"UserError('{e_key}', {{}})"},
+                        "",
+                        ui_state=non_struct_ball_state,
+                    ),
+                    f"{svc}.{meth}({obj_id}) falsely exempted {e_key}",
+                )
+
+        # BF-1539-T3D-R6-02: Non-docking RPCs on undockable-ACL Citadel fail closed even with dockable_structures_loaded=True & selected_item
+        acl_citadel_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {
+                "in_space": True,
+                "solar_system_id": 30004759,
+                "selected_item": {"item_id": 1001000001095, "type_id": 35832, "group_id": 1657, "category_id": 65},
+            },
+            "structures_state": {
+                "solar_system_id": 30004759,
+                "dockable_structures_loaded": True,
+                "dockable_structure_ids": [],
+                "structures_by_id": {
+                    "1001000001095": {
+                        "structure_id": 1001000001095,
+                        "type_id": 35832,
+                        "group_id": 1657,
+                        "solar_system_id": 30004759,
+                        "state": "ShieldVulnerable",
+                        "online_services": ["market"],
+                        "quantum_core_installed": True,
+                    }
+                },
+            },
+        }
+        self._assert_verified(
+            {"service": "structureDocking", "method": "Dock", "args": "(1001000001095,)", "error": "UserError('StructureDockingDenied', {})"},
+            acl_citadel_state,
+            expected_key="StructureServiceAccessDenied",
+        )
+        for svc, meth, args_s in (
+            ("structureSettings", "SetStructureProfile", "(1001000001095, 4)"),
+            ("structureControl", "TakeControl", "(1001000001095,)"),
+            ("structureCargoDelivery", "DropOffItems", "([777001], 2002, 1001000001095)"),
+            ("beyonce", "LockTarget", "(1001000001095,)"),
+            ("beyonce", "CmdStop", "()"),
+        ):
+            for e_key in ("StructureServiceAccessDenied", "StructureServiceUnavailable"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": svc, "method": meth, "args": args_s, "error": f"UserError('{e_key}', {{}})"},
+                        "",
+                        ui_state=acl_citadel_state,
+                    ),
+                    f"{svc}.{meth} falsely exempted {e_key} on undockable-ACL citadel",
+                )
+
+        # BF-1539-T3D-R6-03: Dock/AddCore/LockTarget on NoCore Citadel and Jump/TakeControl/LockTarget/CmdStop on FLEX fail closed
+        r6_core_and_flex_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {
+                "in_space": True,
+                "solar_system_id": 30004759,
+                "selected_item": {"item_id": 1001000001097, "type_id": 35841, "group_id": 2017, "category_id": 65},
+            },
+            "structures_state": {
+                "solar_system_id": 30004759,
+                "structures_by_id": {
+                    "1001000001096": {"structure_id": 1001000001096, "type_id": 35832, "group_id": 1657, "solar_system_id": 30004759, "state": "NoCore", "state_id": 101, "quantum_core_installed": False},
+                    "1001000001097": {"structure_id": 1001000001097, "type_id": 35841, "group_id": 2017, "solar_system_id": 30004759, "state": "ShieldVulnerable", "quantum_core_installed": True},
+                },
+            },
+        }
+        for svc, meth in (("structureDocking", "Dock"), ("structureDeployment", "AddStructureQuantumCore"), ("beyonce", "LockTarget")):
+            for e_key in ("QuantumCoreRequired", "StructureNotOperational", "StructureServiceUnavailable"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": svc, "method": meth, "args": "(1001000001096,)", "error": f"UserError('{e_key}', {{}})"},
+                        "",
+                        ui_state=r6_core_and_flex_state,
+                    )
+                )
+        for svc, meth, args_s in (
+            ("structureJumpBridgeMgr", "CmdJumpThroughStructureStargate", "(1001000001097,)"),
+            ("structureControl", "TakeControl", "(1001000001097,)"),
+            ("beyonce", "LockTarget", "(1001000001097,)"),
+            ("beyonce", "CmdStop", "()"),
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": svc, "method": meth, "args": args_s, "error": "UserError('NotDockable', {})"},
+                    "",
+                    ui_state=r6_core_and_flex_state,
+                )
+            )
+
+        # BF-1539-T3D-R6-04: LaunchForCorporation extracts item_id properly & respects group_id=361 / cat-22 Jita / mobile proximity
+        launch_state = {
+            "session": {"charid": 42, "solarsystemid": 30000142, "shipid": 2002},
+            "space": {
+                "in_space": True,
+                "solar_system_id": 30000142,
+                "deployment_min_distances": {"gate_center_m": 30000.0},
+                "deployment_entity": {"is_deploying": True, "blocked": True},
+            },
+            "inventory_state": {
+                "item_metadata_by_id": {
+                    "70031": {"type_id": 33474, "group_id": 1246, "category_id": 22},
+                    "70035": {"type_id": 26888, "group_id": 361, "category_id": 22},
+                }
+            },
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "stationSvc", "method": "LaunchForCorporation", "args": "(70035,)", "error": "UserError('DeploymentTooCloseToGate', {})"},
+                "",
+                ui_state=launch_state,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "stationSvc", "method": "LaunchForCorporation", "args": "(70031,)", "error": "UserError('CantDeployBlocked', {})"},
+                "",
+                ui_state=launch_state,
+            )
+        )
+        self._assert_verified(
+            {"service": "stationSvc", "method": "LaunchForCorporation", "args": "([70031],)", "error": "UserError('DeploymentTooCloseToGate', {})"},
+            launch_state,
+            expected_key="DeploymentTooCloseToGate",
+        )
+
+        # R6 P2 checks: ego_radius_m fallback in _ball_center_distance_m + action-only anchor requirement on corp-age/Keepstar
+        self.assertEqual(self.oracle._ball_center_distance_m({"distance_m": 49500.0, "radius_m": 1000.0}, ego_radius_m=800.0), 51300.0)
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                "UserError('CorporationTooYoungToAnchor', {})",
+                "",
+                ui_state={"ts": 2000000.0, "session": {"charid": 42, "corpid": 98000123, "solarsystemid": 30000144, "shipid": 2002}, "space": {"in_space": True}, "corp_state": {"corp_id": 98000123, "created_unix": 2000000 - 3600}},
+                action={"type": "lock_target"},
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

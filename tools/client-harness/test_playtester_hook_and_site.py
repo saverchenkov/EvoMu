@@ -10331,6 +10331,7 @@ class TestHookTrack3dStructureAndDeployTelemetry(unittest.TestCase):
         none_dock_sid = 1001000009998
         nosys_ks_sid = 1001000009999
         equinox_skyhook_sid = 1001000009997
+        starbase_pos_sid = 1001000009996
         kv_cur = types.SimpleNamespace(structureID=ok_sys_sid, typeID=35832, groupID=1657, solarSystemID=30004759, powerState="NotOperational\u00e9", state="ShieldVulnerable", quantumCoreInstalled=True, services={10: 1}, onlineServiceTypeIDs=[35894])
         class _RaisingPropSvc(object):
             @property
@@ -10345,6 +10346,7 @@ class TestHookTrack3dStructureAndDeployTelemetry(unittest.TestCase):
                         ok_sys_sid: {"structureID": ok_sys_sid, "typeID": 35832, "groupID": 1657, "solarSystemID": 30004759, "state": "ShieldVulnerable"},
                         nosys_ks_sid: {"structureID": nosys_ks_sid, "typeID": 35834, "groupID": 1657, "rigSize": 4, "inSpace": True, "state": "ShieldVulnerable"},
                         equinox_skyhook_sid: {"structureID": equinox_skyhook_sid, "typeID": 81080, "solarSystemID": 30004759, "inSpace": True, "state": "ShieldVulnerable"},
+                        starbase_pos_sid: {"structureID": starbase_pos_sid, "typeID": 20060, "groupID": 365, "categoryID": 23, "solarSystemID": 30004759, "state": "ShieldVulnerable"},
                     },
                     dockableStructures={30004759: {ok_sys_sid: types.SimpleNamespace(structureID=ok_sys_sid), none_dock_sid: None}},
                 ),
@@ -10369,6 +10371,7 @@ class TestHookTrack3dStructureAndDeployTelemetry(unittest.TestCase):
         self.assertNotIn("docking_allowed", st_r3["structures_by_id"][str(flex_sid)])
         self.assertNotIn("docking_allowed", st_r3["structures_by_id"][str(other_sys_sid)])
         self.assertNotIn("docking_allowed", st_r3["structures_by_id"][str(equinox_skyhook_sid)])
+        self.assertNotIn("docking_allowed", st_r3["structures_by_id"][str(starbase_pos_sid)])
         self.assertNotIn(nosys_ks_sid, st_r3["xlarge_citadel_ids_in_system"])
         self.assertEqual(st_r3["structures_by_id"][str(ok_sys_sid)]["power_state"], "NotOperational\u00e9")
         # End-to-end hook -> oracle verification for R5-01 (service 6 medical on 35894) & R5-02 (Equinox Skyhook 81080) & P2 #1 (_read_godma_attr)

@@ -5767,7 +5767,9 @@ def _is_dockable_structure_kind(srec):
     scat = _coerce_optional_int(srec.get("category_id"))
     if stid in _NON_DOCKABLE_STRUCTURE_TYPES or sgrp in _FLEX_STRUCTURE_GROUPS:
         return False
-    if sgrp is not None and scat in (None, 65) and sgrp not in _DOCKABLE_STRUCTURE_GROUPS:
+    if scat is not None and scat != 65:
+        return False
+    if sgrp is not None and sgrp not in _DOCKABLE_STRUCTURE_GROUPS:
         return False
     return True
 

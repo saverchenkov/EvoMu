@@ -7611,12 +7611,13 @@ class PlaytesterBugOracle:
                 "deployitem",
                 "deploy",
                 "drop",
+                "launchforcorporation",
                 "activaterandomjumpfilament",
             ):
-                if meth_low == "drop":
+                if meth_low in ("drop", "launchforcorporation"):
                     d_ids = _collect_id_list(args_tuple[0])
                     if d_ids:
-                        item_ids.extend(d_ids)
+                        item_ids.extend(i for i in d_ids if i not in item_ids)
                         item_id = item_id or d_ids[0]
                 else:
                     cand_dep = cls._coerce_positive_int(args_tuple[0])
@@ -7624,7 +7625,7 @@ class PlaytesterBugOracle:
                         item_id = item_id or cand_dep
                         if cand_dep not in item_ids:
                             item_ids.append(cand_dep)
-                if meth_low in ("anchor", "anchorstructure", "deployitem", "deploy"):
+                if meth_low in ("anchor", "anchorstructure", "deployitem", "deploy", "launchforcorporation"):
                     if len(args_tuple) >= 4 and all(
                         cls._coerce_finite_float(args_tuple[idx]) is not None for idx in (1, 2, 3)
                     ):
@@ -11280,6 +11281,32 @@ class PlaytesterBugOracle:
         1276: 6000.0,
     }
     _NON_MOBILE_STRUCTURE_DEPLOY_GROUPS = frozenset((361, 1149, 4477, 4499, 4810))
+    _NO_STRUCTURE_FALLBACK_METHODS = frozenset(
+        ("cmdstop", "stop", "undock", "cmdsetshipfullspeed", "warptopoint")
+    )
+    _NON_OPERATIONAL_CHECK_EXCLUDED_METHODS = frozenset(
+        (
+            "dock",
+            "cmddock",
+            "undock",
+            "addstructurequantumcore",
+            "installquantumcore",
+            "locktarget",
+            "addtarget",
+            "cmdstop",
+            "stop",
+            "cmdorbit",
+            "cmdalignto",
+            "cmdfollowball",
+            "warptoobject",
+            "cmdwarptostuff",
+            "cmdwarptostuffautopilot",
+            "warptostuff",
+        )
+    )
+    _NON_OPERATIONAL_CHECK_EXCLUDED_ACTIONS = frozenset(
+        ("dock", "undock", "lock_target", "warp_to", "orbit", "align", "stop")
+    )
 
     @classmethod
     def _is_player_corp_id(cls, corp_id: Optional[int]) -> bool:
@@ -11290,13 +11317,15 @@ class PlaytesterBugOracle:
 
     @classmethod
     def _is_structure_dockable_kind(cls, st: Dict[str, Any]) -> bool:
-        """Return True unless the structure is FLEX or another non-dockable structure type/group."""
+        """Return True unless the structure is FLEX, non-Upwell category, or non-dockable structure type/group."""
         s_tid = cls._coerce_positive_int(st.get("type_id"))
         s_grp = cls._coerce_positive_int(st.get("group_id"))
         s_cat = cls._coerce_positive_int(st.get("category_id"))
         if s_tid in cls._NON_DOCKABLE_STRUCTURE_TYPES or s_grp in cls._FLEX_STRUCTURE_GROUPS:
             return False
-        if s_grp is not None and s_cat in (None, 65) and s_grp not in cls._DOCKABLE_STRUCTURE_GROUPS:
+        if s_cat is not None and s_cat != 65:
+            return False
+        if s_grp is not None and s_grp not in cls._DOCKABLE_STRUCTURE_GROUPS:
             return False
         return True
 
@@ -11433,6 +11462,7 @@ class PlaytesterBugOracle:
         st_state = ui_state.get("structures_state") if isinstance(ui_state.get("structures_state"), dict) else {}
         st_map = st_state.get("structures_by_id") if isinstance(st_state.get("structures_by_id"), dict) else {}
         act = ctx.get("action") or {}
+        meth_low = str(ctx.get("method") or "").strip().lower()
         balls = [b for b in (space.get("nearby_balls") or ()) if isinstance(b, dict)]
 
         sid = (
@@ -11442,7 +11472,8 @@ class PlaytesterBugOracle:
             or cls._coerce_positive_int(sess.get("structureid"))
             or cls._coerce_positive_int(st_state.get("current_structure_id"))
         )
-        if sid is None:
+        allow_space_fallback = meth_low not in cls._NO_STRUCTURE_FALLBACK_METHODS
+        if sid is None and allow_space_fallback:
             sel = space.get("selected_item") if isinstance(space.get("selected_item"), dict) else {}
             sel_id = cls._coerce_positive_int(sel.get("item_id") or space.get("active_target_id"))
             if sel_id is not None:
@@ -11459,7 +11490,7 @@ class PlaytesterBugOracle:
                             break
                 if is_struct_sel:
                     sid = sel_id
-        if sid is None and ctx.get("target_name"):
+        if sid is None and allow_space_fallback and ctx.get("target_name"):
             t_id, _, t_ball, _, _, _, _ = cls._resolve_space_target_ball(ui_state, ctx)
             if t_id is not None and isinstance(t_ball, dict) and (
                 cls._coerce_positive_int(t_ball.get("category_id")) == 65
@@ -11476,7 +11507,10 @@ class PlaytesterBugOracle:
         ball_rec: Optional[Dict[str, Any]] = None
         for b in balls:
             if cls._coerce_positive_int(b.get("item_id")) == sid:
-                ball_rec = b
+                b_cat = cls._coerce_positive_int(b.get("category_id"))
+                b_tid = cls._coerce_positive_int(b.get("type_id"))
+                if isinstance(raw_st, dict) or b_cat in (None, 65) or b_tid in (2233, 3962):
+                    ball_rec = b
                 break
 
         merged: Dict[str, Any] = {}
@@ -11578,7 +11612,7 @@ class PlaytesterBugOracle:
 
         is_deploy_ctx = bool(
             (category_id in (22, 65))
-            or meth_low in ("anchor", "anchorstructure", "deployitem", "deploy", "drop")
+            or meth_low in ("anchor", "anchorstructure", "deployitem", "deploy", "drop", "launchforcorporation")
             or act_type in ("anchor_structure", "deploy_item", "deploy", "drop")
             or (dep_entity.get("is_deploying") is True and not has_explicit_id)
         )
@@ -11635,7 +11669,8 @@ class PlaytesterBugOracle:
         if sess.get("stationid") or sess.get("structureid") or space.get("in_space") is not True:
             return False, None
         meth_low = str(ctx.get("method") or "").strip().lower()
-        if meth_low and meth_low != "anchor":
+        act_type = str((ctx.get("action") or {}).get("type") or "").strip().lower()
+        if not (meth_low == "anchor" or ((not meth_low) and act_type == "anchor_structure")):
             return False, None
 
         corp_state = ui_state.get("corp_state") if isinstance(ui_state.get("corp_state"), dict) else {}
@@ -11679,7 +11714,8 @@ class PlaytesterBugOracle:
         if sess.get("stationid") or sess.get("structureid") or space.get("in_space") is not True:
             return False, None
         meth_low = str(ctx.get("method") or "").strip().lower()
-        if meth_low and meth_low != "anchor":
+        act_type = str((ctx.get("action") or {}).get("type") or "").strip().lower()
+        if not (meth_low == "anchor" or ((not meth_low) and act_type == "anchor_structure")):
             return False, None
 
         _, type_id, group_id, _, _, rig_size, _ = cls._resolve_deploy_item_info(ui_state, ctx)
@@ -11773,7 +11809,7 @@ class PlaytesterBugOracle:
         }
 
     @classmethod
-    def _ball_center_distance_m(cls, ball: Dict[str, Any]) -> Optional[float]:
+    def _ball_center_distance_m(cls, ball: Dict[str, Any], ego_radius_m: float = 0.0) -> Optional[float]:
         """Return center-to-center distance_m for `ball` ONLY when center or radius is explicit."""
         c_m = cls._coerce_finite_float(ball.get("center_distance_m"))
         if c_m is not None and c_m >= 0.0:
@@ -11781,19 +11817,19 @@ class PlaytesterBugOracle:
         s_m = cls._coerce_finite_float(ball.get("distance_m"))
         r_m = cls._coerce_finite_float(ball.get("radius_m"))
         if s_m is not None and s_m >= 0.0 and r_m is not None and r_m >= 0.0:
-            return s_m + r_m
+            return s_m + r_m + max(0.0, ego_radius_m)
         return None
 
     @classmethod
-    def _ball_surface_distance_m(cls, ball: Dict[str, Any]) -> Optional[float]:
-        """Return surface distance_m for `ball` from `center_distance_m - radius_m` or `distance_m`."""
+    def _ball_surface_distance_m(cls, ball: Dict[str, Any], ego_radius_m: float = 0.0) -> Optional[float]:
+        """Return surface distance_m for `ball` from `center_distance_m - radius_m` or `distance_m + ego_radius_m`."""
         c_m = cls._coerce_finite_float(ball.get("center_distance_m"))
         r_m = cls._coerce_finite_float(ball.get("radius_m"))
         if c_m is not None and c_m >= 0.0 and r_m is not None and r_m >= 0.0:
             return max(0.0, c_m - r_m)
         s_m = cls._coerce_finite_float(ball.get("distance_m"))
         if s_m is not None and s_m >= 0.0:
-            return s_m
+            return s_m + max(0.0, ego_radius_m)
         return None
 
     @classmethod
@@ -11882,6 +11918,12 @@ class PlaytesterBugOracle:
             else:
                 offset_m = 5000.0 if ctx.get("has_explicit_deploy_coords") else 250.0
 
+        ego_r = (
+            max(0.0, cls._coerce_finite_float(space["ego"].get("radius_m")) or 0.0)
+            if isinstance(space.get("ego"), dict)
+            else 0.0
+        )
+
         def _dm_float(dkey: str) -> Optional[float]:
             if not isinstance(dist_map, dict):
                 return None
@@ -11948,19 +11990,19 @@ class PlaytesterBugOracle:
                         b_grp = cls._coerce_positive_int(b.get("group_id"))
                         b_tid = cls._coerce_positive_int(b.get("type_id"))
                         if b_cat == 3 or b_grp == 15:
-                            cd = cls._ball_center_distance_m(b)
+                            cd = cls._ball_center_distance_m(b, ego_radius_m=ego_r)
                             if cd is not None and (cd + offset_m) < 1000000.0:
                                 matched_precond, observed_m, limit_m = "anchor_too_close_to_station", cd, 1000000.0
                                 break
                         elif b_grp in (7, 8, 9, 10):
                             lim_c = gate_limit if b_grp == 10 else 1000000.0
-                            sd = cls._ball_surface_distance_m(b)
+                            sd = cls._ball_surface_distance_m(b, ego_radius_m=ego_r)
                             if sd is not None and (sd + offset_m) < lim_c:
                                 matched_precond = "anchor_too_close_to_gate" if b_grp == 10 else "anchor_too_close_to_celestial"
                                 observed_m, limit_m = sd, lim_c
                                 break
                         elif b_cat == 65:
-                            cd = cls._ball_center_distance_m(b)
+                            cd = cls._ball_center_distance_m(b, ego_radius_m=ego_r)
                             b_is_flex = (b_tid in cls._FLEX_STRUCTURE_TYPES) or (b_grp in cls._FLEX_STRUCTURE_GROUPS)
                             if deploy_is_flex is False:
                                 lim_s = 1000000.0
@@ -11986,7 +12028,7 @@ class PlaytesterBugOracle:
                     hit = (b_grp == 10) if key == "DeploymentTooCloseToGate" else (b_cat == 3 or b_grp == 15)
                     if not hit:
                         continue
-                    cd = cls._ball_center_distance_m(b)
+                    cd = cls._ball_center_distance_m(b, ego_radius_m=ego_r)
                     if cd is not None and (cd + offset_m) < req_m:
                         matched_precond = "deploy_too_close_to_gate" if key == "DeploymentTooCloseToGate" else "deploy_too_close_to_station"
                         observed_m, limit_m = cd, req_m
@@ -12019,7 +12061,7 @@ class PlaytesterBugOracle:
                     b_cat = cls._coerce_positive_int(b.get("category_id"))
                     b_grp = cls._coerce_positive_int(b.get("group_id"))
                     b_tid = cls._coerce_positive_int(b.get("type_id"))
-                    cd = cls._ball_center_distance_m(b)
+                    cd = cls._ball_center_distance_m(b, ego_radius_m=ego_r)
                     if cd is None:
                         continue
                     if b_cat == 22 and b_grp not in (None, 1246) and group_id == 1246 and (cd + offset_m) < 5000.0:
@@ -12055,7 +12097,7 @@ class PlaytesterBugOracle:
                 for b in scan_balls:
                     if cls._coerce_positive_int(b.get("group_id")) not in match_groups:
                         continue
-                    cd = cls._ball_center_distance_m(b)
+                    cd = cls._ball_center_distance_m(b, ego_radius_m=ego_r)
                     if cd is not None and (cd + offset_m) < req_m:
                         matched_precond, observed_m, limit_m = "deploy_too_close_to_same_type", cd, req_m
                         break
@@ -12070,7 +12112,7 @@ class PlaytesterBugOracle:
                 for b in scan_balls:
                     if cls._coerce_positive_int(b.get("group_id")) not in (6, 7, 8, 9):
                         continue
-                    cd = cls._ball_center_distance_m(b)
+                    cd = cls._ball_center_distance_m(b, ego_radius_m=ego_r)
                     if cd is not None and (cd + offset_m) < 5000.0:
                         matched_precond, observed_m, limit_m = "depot_too_close_to_celestial", cd, 5000.0
                         break
@@ -12154,6 +12196,13 @@ class PlaytesterBugOracle:
         """Exempt `QuantumCoreRequired` ONLY when target structure lacks an installed Quantum Core."""
         if not isinstance(ui_state, dict):
             return False, None
+        meth_low = str(ctx.get("method") or "").strip().lower()
+        act_type = str((ctx.get("action") or {}).get("type") or "").strip().lower()
+        if (
+            meth_low in cls._NON_OPERATIONAL_CHECK_EXCLUDED_METHODS
+            or ((not meth_low) and act_type in cls._NON_OPERATIONAL_CHECK_EXCLUDED_ACTIONS)
+        ):
+            return False, None
         sid, st, _ = cls._resolve_target_structure_record(ui_state, ctx)
         if sid is None or not isinstance(st, dict):
             return False, None
@@ -12184,8 +12233,15 @@ class PlaytesterBugOracle:
         ui_state: Optional[Dict[str, Any]],
         ctx: Dict[str, Any],
     ) -> Tuple[bool, Optional[Dict[str, Any]]]:
-        """Exempt `StructureNotDockable` ONLY for non-dockable structure state or non-dockable structure type."""
+        """Exempt `StructureNotDockable` ONLY for docking/cargo-dropoff on non-dockable structure state or type."""
         if not isinstance(ui_state, dict):
+            return False, None
+        meth_low = str(ctx.get("method") or "").strip().lower()
+        act_type = str((ctx.get("action") or {}).get("type") or "").strip().lower()
+        if meth_low:
+            if meth_low not in ("dock", "cmddock", "dropoffitems", "cargodropoff"):
+                return False, None
+        elif act_type not in ("", "dock", "cargo_dropoff"):
             return False, None
         sid, st, _ = cls._resolve_target_structure_record(ui_state, ctx)
         if sid is None or not isinstance(st, dict):
@@ -12194,7 +12250,6 @@ class PlaytesterBugOracle:
         s_tid = cls._coerce_positive_int(st.get("type_id"))
         s_grp = cls._coerce_positive_int(st.get("group_id"))
         s_cat = cls._coerce_positive_int(st.get("category_id"))
-        meth_low = str(ctx.get("method") or "").strip().lower()
 
         if meth_low in ("dropoffitems", "cargodropoff") and (s_tid in cls._FLEX_STRUCTURE_TYPES or s_grp in cls._FLEX_STRUCTURE_GROUPS):
             precond = "flex_structure_dropoff_not_dockable"
@@ -12228,6 +12283,13 @@ class PlaytesterBugOracle:
     ) -> Tuple[bool, Optional[Dict[str, Any]]]:
         """Exempt `StructureNotOperational` ONLY when live structure state confirms non-operational/uncored state."""
         if not isinstance(ui_state, dict):
+            return False, None
+        meth_low = str(ctx.get("method") or "").strip().lower()
+        act_type = str((ctx.get("action") or {}).get("type") or "").strip().lower()
+        if (
+            meth_low in cls._NON_OPERATIONAL_CHECK_EXCLUDED_METHODS
+            or ((not meth_low) and act_type in cls._NON_OPERATIONAL_CHECK_EXCLUDED_ACTIONS)
+        ):
             return False, None
         sid, st, _ = cls._resolve_target_structure_record(ui_state, ctx)
         if sid is None or not isinstance(st, dict):
@@ -12273,6 +12335,25 @@ class PlaytesterBugOracle:
     ) -> Tuple[bool, Optional[Dict[str, Any]]]:
         """Exempt `StructureServiceAccessDenied` ONLY when structure ACL/docking/module service state denies the request."""
         if not isinstance(ui_state, dict):
+            return False, None
+        meth_low = str(ctx.get("method") or "").strip().lower()
+        act_type = str((ctx.get("action") or {}).get("type") or "").strip().lower()
+        if (
+            meth_low in (
+                "locktarget",
+                "addtarget",
+                "cmdstop",
+                "stop",
+                "cmdorbit",
+                "cmdalignto",
+                "cmdfollowball",
+                "warptoobject",
+                "cmdwarptostuff",
+                "cmdwarptostuffautopilot",
+                "warptostuff",
+            )
+            or ((not meth_low) and act_type in ("lock_target", "warp_to", "orbit", "align", "stop"))
+        ):
             return False, None
         sid, st, st_state = cls._resolve_target_structure_record(ui_state, ctx)
         if sid is None or not isinstance(st, dict):
@@ -12344,6 +12425,8 @@ class PlaytesterBugOracle:
             precond = "structure_service_not_online"
         elif (
             (not req_svc)
+            and (not meth_low)
+            and act_type in ("", "dock", "space_command")
             and st.get("docking_allowed") is False
             and st_state.get("dockable_structures_loaded") is True
             and same_system_ok
