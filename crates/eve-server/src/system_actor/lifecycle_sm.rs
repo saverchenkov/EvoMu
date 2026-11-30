@@ -168,11 +168,10 @@ impl SystemLifecycleSlot {
 
     pub(in crate::system_actor) fn probe_view_rx(
         &self,
-    ) -> Option<(bool, &tokio::sync::watch::Receiver<Arc<SystemView>>)> {
-        let is_live = matches!(self.probe_slot_access(), ProbeSlotAccess::Live(_));
+    ) -> Option<&tokio::sync::watch::Receiver<Arc<SystemView>>> {
         match self {
-            Self::Live { handle, .. } => Some((is_live, &handle.view_rx)),
-            Self::Stopping { view_rx, .. } => Some((false, view_rx)),
+            Self::Live { handle, .. } => Some(&handle.view_rx),
+            Self::Stopping { view_rx, .. } => Some(view_rx),
             _ => None,
         }
     }

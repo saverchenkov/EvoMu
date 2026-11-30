@@ -3197,6 +3197,11 @@ async fn dead_live_flush_shutdown_probes_exposes_cold_probes_while_cmd_rx_open()
     let sim_thread = std::thread::spawn(move || { let _w = sim_lock.write().unwrap(); sim_hook.enter_and_wait(); });
     let sim_wait = Arc::clone(&sim_gate);
     tokio::task::spawn_blocking(move || sim_wait.wait_until_entered()).await.unwrap();
+    let stop_r = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (stop_rc, reg_r) = (Arc::clone(&stop_r), Arc::clone(reg));
+    let r_jh = std::thread::spawn(move || while !stop_rc.load(std::sync::atomic::Ordering::Relaxed) {
+        assert!(reg_r.get_scanner_probe(998_801).is_some() && reg_r.snapshot_all_moon_probes().iter().any(|p| p.probe_id == 998_802));
+    });
     let (s_tx, s_rx) = tokio::sync::oneshot::channel();
     h.cmd_tx.send(SystemCommand::ShutdownActor { reply: s_tx }).await.unwrap();
     for _ in 0..200 {
@@ -3204,6 +3209,8 @@ async fn dead_live_flush_shutdown_probes_exposes_cold_probes_while_cmd_rx_open()
         if v.active_scanner_probes.is_empty() && v.active_moon_probes.is_empty() { break; }
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
+    stop_r.store(true, std::sync::atomic::Ordering::Relaxed);
+    r_jh.join().unwrap();
     assert!(reg.read_systems_slot_map().get(&JITA_SYSTEM_ID).is_some_and(|s| matches!(s, super::lifecycle_sm::SystemLifecycleSlot::Live { .. })));
     assert!(!h.cmd_tx.is_closed() && h.actor_shutting_down.load(std::sync::atomic::Ordering::Acquire) && h.view().active_scanner_probes.is_empty());
     assert!(reg.get_scanner_probe(998_801).is_some());
@@ -3263,4 +3270,28 @@ async fn dead_live_flush_shutdown_probes_exposes_cold_probes_while_cmd_rx_open()
     let _ = a_rx.await; drop(h_a);
     assert!(!reg.stop_system(JITA_SYSTEM_ID).await);
     assert!(reg.get_scanner_probe(998_810).is_none() && (reg.get_scanner_probe(998_813).is_some() || reg.get_scanner_probe(998_814).is_some()));
+
+    // Unwind (Drop for ActorOwnedState) path: wake on owned runtime, seed scanner+moon, drop runtime.
+    let (u_tx, u_rx) = tokio::sync::oneshot::channel();
+    let reg_u = Arc::clone(reg);
+    std::thread::spawn(move || { let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap(); let h = rt.block_on(reg_u.wake_for_session_arrival_async(JITA_SYSTEM_ID, SessionArrivalWakeReason::Undock)).unwrap(); let _ = u_tx.send((rt, h)); });
+    let (rt_u, h_u) = u_rx.await.unwrap();
+    reg.mutate_scanner_probes_for_system_sync(JITA_SYSTEM_ID, |m| { m.insert(998_820, make_probe_for_lifecycle_test(998_820, JITA_SYSTEM_ID)); });
+    reg.push_moon_probe_for_system_sync(make_moon_for_lifecycle_test(998_821, JITA_SYSTEM_ID));
+    let (sd_u, vr_u) = (Arc::clone(&h_u.actor_shutting_down), h_u.view_rx.clone());
+    assert!(!sd_u.load(std::sync::atomic::Ordering::Acquire) && h_u.probes_flushed_gate.is_pending() && !vr_u.borrow().active_scanner_probes.is_empty() && !vr_u.borrow().active_moon_probes.is_empty());
+    let stop_u = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (stop_uc, reg_ur) = (Arc::clone(&stop_u), Arc::clone(reg));
+    let ru_jh = std::thread::spawn(move || while !stop_uc.load(std::sync::atomic::Ordering::Relaxed) {
+        if vr_u.borrow().active_scanner_probes.is_empty() || vr_u.borrow().active_moon_probes.is_empty() { assert!(sd_u.load(std::sync::atomic::Ordering::SeqCst)); }
+        assert!(reg_ur.get_scanner_probe(998_820).is_some() && reg_ur.snapshot_all_moon_probes().iter().any(|p| p.probe_id == 998_821));
+    });
+    tokio::task::spawn_blocking(move || std::thread::spawn(move || drop(rt_u)).join().unwrap()).await.unwrap();
+    stop_u.store(true, std::sync::atomic::Ordering::Relaxed);
+    ru_jh.join().unwrap();
+    assert!(h_u.actor_shutting_down.load(std::sync::atomic::Ordering::Acquire) && !h_u.probes_flushed_gate.is_pending() && h_u.view().active_scanner_probes.is_empty() && h_u.view().active_moon_probes.is_empty());
+    assert!(reg.get_scanner_probe(998_820).is_some() && reg.snapshot_all_moon_probes().iter().any(|p| p.probe_id == 998_821));
+    drop(h_u);
+    let _ = reg.stop_system(JITA_SYSTEM_ID).await;
+    assert!(reg.get_scanner_probe(998_820).is_some() && reg.snapshot_all_moon_probes().iter().any(|p| p.probe_id == 998_821));
 }

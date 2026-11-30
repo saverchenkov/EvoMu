@@ -3483,8 +3483,11 @@ impl SystemRegistry {
         let slot_guard = self.read_systems_slot_map();
         let mut views = Vec::new();
         for (&sys_id, slot) in slot_guard.iter() {
-            if let Some((is_live, rx)) = slot.probe_view_rx() {
-                views.push((sys_id, is_live, Arc::clone(&*rx.borrow())));
+            if let Some(rx) = slot.probe_view_rx() {
+                let view = Arc::clone(&*rx.borrow());
+                let is_live =
+                    matches!(slot.probe_slot_access(), lifecycle_sm::ProbeSlotAccess::Live(_));
+                views.push((sys_id, is_live, view));
             }
         }
         f(&views)
@@ -5547,6 +5550,7 @@ impl SystemRegistry {
                 let Some(meta) = self.shutdown_probes.take() else {
                     return;
                 };
+                meta.actor_shutting_down.store(true, std::sync::atomic::Ordering::SeqCst);
                 // Close the Cold -> Live handoff slot before checking `published_live` or touching Cold/view locks.
                 let prev_handoff = {
                     let mut guard = meta
@@ -5562,7 +5566,6 @@ impl SystemRegistry {
                         .iter()
                         .any(|&r| r >= eve_db::lock_rank::RANK_LEAF)
                 {
-                    meta.actor_shutting_down.store(true, std::sync::atomic::Ordering::SeqCst);
                     meta.probes_flushed_gate.resolve(lifecycle_sm::GateResolution::SettledToCold);
                     return;
                 }
@@ -5612,7 +5615,6 @@ impl SystemRegistry {
                     view.active_moon_probes.clear();
                     view.moon_probe_epoch = 0;
                 });
-                meta.actor_shutting_down.store(true, std::sync::atomic::Ordering::SeqCst);
                 meta.probes_flushed_gate.resolve(lifecycle_sm::GateResolution::SettledToCold);
             }
 
