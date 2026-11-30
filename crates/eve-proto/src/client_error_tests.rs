@@ -315,7 +315,7 @@ fn bound_ownership_and_auth_denied_encode_as_unmacho_destination() {
         let (decoded_key, decoded_dict) = decode_wrapped_user_error(&client_err.to_macho_error_body(6));
         assert_eq!(decoded_key, "UnMachoDestination");
         assert_ne!(decoded_key, "CustomInfo");
-        assert_eq!((decoded_dict[0].0.as_str(), decoded_dict[0].1.as_str()), (Some("info"), Some(format!("{code}: stale station ship moniker").as_str())));
+        assert_eq!((decoded_dict[0].0.as_str(), decoded_dict[0].1.as_str()), (Some("what"), Some(format!("{code}: stale station ship moniker").as_str())));
     }
 }
 
