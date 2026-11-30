@@ -229,9 +229,10 @@ impl CooldownPersistGate {
         cur
     }
 
-    pub(in crate::system_actor) fn overlay_key(&self, key: (i64, i64, u32), base_entry: Option<ModuleCooldownEntry>, solar_system_id: SolarSystemId, tidi_factor: f64, has_tidi_history: bool, db_now_unix_opt: Option<f64>) -> Option<ModuleCooldownEntry> {
+    pub(in crate::system_actor) fn overlay_key(&self, key: (i64, i64, u32), base_entry: Option<ModuleCooldownEntry>, solar_system_id: SolarSystemId, tidi_factor: f64, has_tidi_history: bool, db_opt: Option<&WorldRepository>) -> Option<ModuleCooldownEntry> {
         if !self.has_pending_transitions() { return base_entry; }
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let db_now_unix_opt = db_opt.map(|db| db.clock().now_unix_secs() as f64);
         Self::overlay_key_in_state(&guard, key, base_entry, solar_system_id, tidi_factor, has_tidi_history, db_now_unix_opt)
     }
 }
@@ -333,16 +334,18 @@ fn compute_recorded_cooldown_entry(
                 eff_hist,
             );
             if rem > 1e-6 {
+                // Evaluate incoming decay by wall clock (weighted by `eff_tidi` when TiDi/history
+                // applies) rather than `cur_sim_s`, which would yield `sim_elapsed == 0.0`.
                 let incoming_rem = remaining_cooldown_secs_with_tidi(
                     &ModuleCooldownEntry {
                         recorded_unix_f64: now_unix_f64,
                         delay_s,
-                        solar_system_id: Some(solar_system_id),
-                        recorded_sys_sim_s: cur_sim_s,
+                        solar_system_id: None,
+                        recorded_sys_sim_s: 0.0,
                     },
                     prune_now_unix_f64,
-                    Some(solar_system_id),
-                    cur_sim_s,
+                    None,
+                    0.0,
                     eff_tidi,
                     eff_hist,
                 );
@@ -927,15 +930,15 @@ fn commit_migrated_cooldown_map_with_gate(
         (db.clock().now_unix_secs() as f64, tf, hist)
     });
     for _ in 0..4 {
-        let eff_eval_now = clamp_prune_now_against_db(Some(db), eval_now);
         let gate = systems.cooldown_persist_gate(sys_id);
         let mut cg = gate.inner.lock().unwrap_or_else(|e| e.into_inner());
         match cg.phase {
             CooldownGatePhase::Cold => {
                 let mut cur_map = load_cold_system_module_cooldowns_from_db(db, sys_id);
+                let eff_eval_now = clamp_prune_now_against_db(Some(db), eval_now);
                 let mut changed = false;
                 if let Some((p_now, p_tidi, p_hist)) = prune_cfg {
-                    let eff_p_now = clamp_prune_now_against_db(Some(db), p_now);
+                    let eff_p_now = clamp_prune_now_against_db(Some(db), p_now).max(eff_eval_now);
                     let before = cur_map.len();
                     cur_map.retain(|_, e| remaining_cooldown_secs_with_tidi(e, eff_p_now, Some(sys_id), 0.0, p_tidi, p_hist) > 1e-6);
                     changed |= cur_map.len() != before;
@@ -975,6 +978,7 @@ fn commit_migrated_cooldown_map_with_gate(
                     cg.pending_transitions.push(PendingCooldownTransition::PruneExpired { now_unix_f64: eff_p_now, tidi_factor, has_tidi_history });
                     gate.mark_pending_transitions();
                 }
+                let eff_eval_now = clamp_prune_now_against_db(Some(db), eval_now);
                 for (&(ship_id, module_id, module_type_id), &entry) in &migrated {
                     let rem = remaining_cooldown_secs_with_tidi(&entry, eff_eval_now, Some(sys_id), 0.0, eval_tidi, eval_hist);
                     if rem <= 1e-6 { continue; }
@@ -998,6 +1002,7 @@ fn commit_migrated_cooldown_map_with_gate(
                     let eff_p_now = clamp_prune_now_against_db(Some(db), p_now);
                     if handle.prune_expired_module_cooldowns_sync(eff_p_now, p_tidi, p_hist, migrated.is_empty()).is_err() { std::thread::yield_now(); continue; }
                 }
+                let eff_eval_now = clamp_prune_now_against_db(Some(db), eval_now);
                 for (&(ship_id, module_id, module_type_id), &entry) in &migrated {
                     let rem = remaining_cooldown_secs_with_tidi(&entry, eff_eval_now, Some(sys_id), 0.0, eval_tidi, eval_hist);
                     if rem > 1e-6 && handle.record_module_cooldown_sync(ship_id, module_id, module_type_id, eff_eval_now, rem, eval_tidi, eval_hist).is_err() {
@@ -1680,8 +1685,7 @@ impl SystemRegistry {
         let Some(gate) = self.get_existing_cooldown_persist_gate(solar_system_id) else { return base_entry; };
         if !gate.has_pending_transitions() { return base_entry; }
         let (tidi, hist) = self.resolve_effective_tidi_mode(solar_system_id, true);
-        let db_now_opt = self.db.as_ref().map(|db| db.clock().now_unix_secs() as f64);
-        gate.overlay_key(key, base_entry, solar_system_id, tidi, hist, db_now_opt)
+        gate.overlay_key(key, base_entry, solar_system_id, tidi, hist, self.db.as_deref())
     }
 
     #[allow(clippy::too_many_arguments)]

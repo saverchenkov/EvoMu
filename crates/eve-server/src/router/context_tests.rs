@@ -2332,7 +2332,7 @@ async fn stale_sampled_cooldown_record_and_prune_do_not_wipe_clock_advanced_entr
     assert!(h.module_reactivation_cooldown(&(s1, m1, tid)).is_some_and(|e| e.delay_s >= 29.0));
 
     // 4. Cold-gate fallback with stale `t0` preserves `t0 + 1` rows, keeps exact re-record
-    // deadlines without +1s shift (`BF-1676-01`), and prunes `#1036` rows.
+    // deadlines without +1s shift, and prunes `#1036` rows.
     drop(h);
     assert!(ctx.systems.stop_system(sys_id).await);
     ctx.systems
@@ -2350,7 +2350,7 @@ async fn stale_sampled_cooldown_record_and_prune_do_not_wipe_clock_advanced_entr
     );
 
     // 5. Cold `t0 + 1` 30s cooldown must not be overwritten by shorter `t0` legacy
-    // `CLUSTER_SYSTEM_ID` row during `migrate_and_prune_module_cooldowns_in_db(..., t0)` (`BF-1676-02`).
+    // `CLUSTER_SYSTEM_ID` row during `migrate_and_prune_module_cooldowns_in_db(..., t0)`.
     write_cooldown_rows(
         &ctx.db,
         CLUSTER_SYSTEM_ID,
@@ -2379,7 +2379,7 @@ async fn stale_sampled_cooldown_record_and_prune_do_not_wipe_clock_advanced_entr
 
     // 6. Advancing `db.clock()` to `t0 + 20` and replaying an already-expired stale `Record`
     // `(t0, 15.0)` against active `m1` (`t0 + 1, 30.0`, deadline `t0 + 31`) must not resurrect or
-    // extend `m1`'s deadline beyond `t0 + 31` (`BF-1676-01`).
+    // extend `m1`'s deadline beyond `t0 + 31`.
     clock.advance_secs(19);
     let h_late = ctx.systems.get_or_spawn(sys_id);
     h_late
@@ -2392,6 +2392,79 @@ async fn stale_sampled_cooldown_record_and_prune_do_not_wipe_clock_advanced_entr
     assert!(
         ((live_m1_late.recorded_unix_f64 + live_m1_late.delay_s) - (t_clock + 30.0)).abs() < 1e-6,
         "expired stale Record must preserve m1 deadline t0 + 31 without resurrection, got {live_m1_late:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_sampled_tidi_cooldown_record_decays_without_resurrection() {
+    let (ctx, t0) = (test_ctx(), 1_800_000_000_u64);
+    let (t_stale, t_clock) = (t0 as f64, (t0 + 1) as f64);
+    let clock = Arc::new(VirtualServerClock::with_fixed_base(t0 + 1));
+    ctx.set_clock(clock.clone());
+    let (sys_tidi, s1, m_tidi, tid) = (30_000_144_u32, 100_999_751_i64, 100_999_752_i64, 11_370_u32);
+    seed_ships_and_mods(&ctx.db, sys_tidi, &[s1], &[(m_tidi, s1, tid)]);
+
+    let h_tidi = ctx.systems.get_or_spawn(sys_tidi);
+    let _ = h_tidi.set_tidi_factor_raw(0.5);
+    for _ in 0..20 {
+        let _ = h_tidi.step_manual(1.0).await.unwrap();
+    }
+    assert!((h_tidi.sim_elapsed_secs() - 10.0).abs() < 1e-6);
+
+    h_tidi
+        .record_module_cooldown(s1, m_tidi, tid, t_clock, 20.0, 0.5, true)
+        .await
+        .unwrap();
+    for _ in 0..20 {
+        let _ = h_tidi.step_manual(1.0).await.unwrap();
+    }
+    assert!((h_tidi.sim_elapsed_secs() - 20.0).abs() < 1e-6);
+
+    // 1. After a 1s clock advance (`t0 + 2`, `2s` after `t0`), stale `(t0, 12.0)` under `0.5x` TiDi
+    // decays by `2.0 * 0.5 = 1.0s` to `11.0s` (not `12.0s` undecayed from `cur_sim_s == cur_sim_s`).
+    clock.advance_secs(1);
+    h_tidi
+        .record_module_cooldown(s1, m_tidi, tid, t_stale, 12.0, 0.5, true)
+        .await
+        .unwrap();
+    let reanchored = h_tidi
+        .module_reactivation_cooldown(&(s1, m_tidi, tid))
+        .expect("m_tidi active after 1s skew re-anchor");
+    assert!(
+        (reanchored.recorded_unix_f64 - (t0 + 2) as f64).abs() < 1e-6
+            && (reanchored.delay_s - 11.0).abs() < 1e-6
+            && (reanchored.recorded_sys_sim_s - 20.0).abs() < 1e-6,
+        "stale TiDi Record must decay incoming delay by wall*tidi to 11.0s, got {reanchored:?}"
+    );
+
+    // 2. Advancing `db.clock()` to `t0 + 41` and replaying an already-expired stale `(t0, 15.0)`
+    // (`41 * 0.5 = 20.5 >= 15.0`) must keep `11.0s` without resurrecting to `15.0s` — both under
+    // active `0.5x` TiDi and after resetting TiDi to `1.0x` with sticky `has_tidi_history = true`.
+    clock.advance_secs(39);
+    h_tidi
+        .record_module_cooldown(s1, m_tidi, tid, t_stale, 15.0, 0.5, true)
+        .await
+        .unwrap();
+    let after_expired_tidi = h_tidi
+        .module_reactivation_cooldown(&(s1, m_tidi, tid))
+        .expect("m_tidi active at t0 + 41");
+    assert!(
+        (after_expired_tidi.recorded_unix_f64 - (t0 + 41) as f64).abs() < 1e-6
+            && (after_expired_tidi.delay_s - 11.0).abs() < 1e-6,
+        "expired stale TiDi Record must not extend past 11.0s, got {after_expired_tidi:?}"
+    );
+
+    let _ = h_tidi.set_tidi_factor_raw(1.0);
+    h_tidi
+        .record_module_cooldown(s1, m_tidi, tid, t_stale, 15.0, 1.0, true)
+        .await
+        .unwrap();
+    let after_post_tidi = h_tidi
+        .module_reactivation_cooldown(&(s1, m_tidi, tid))
+        .expect("m_tidi active in sticky post-TiDi mode");
+    assert!(
+        (after_post_tidi.delay_s - 11.0).abs() < 1e-6,
+        "expired stale post-TiDi Record must not resurrect to 15.0s, got {after_post_tidi:?}"
     );
 }
 
