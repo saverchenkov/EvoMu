@@ -10,6 +10,7 @@ use crate::services::station_structure::structure_upwell_ops::{
 };
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::is_structure_id;
 use std::collections::HashMap;
 
 /// Returns `true` when `ship_id` has an actual ball entry in `sys_id`'s `Ballpark` without
@@ -245,7 +246,7 @@ pub(crate) fn resolve_structure_repair_location(
     if let Some(sid) = session.structure_id {
         return Some(sid);
     }
-    if let Some(sta_id) = session.station_id.filter(|&s| s >= 1_000_000_000_000) {
+    if let Some(sta_id) = session.station_id.filter(|&s| is_structure_id(s)) {
         return Some(sta_id);
     }
     let (sys_id, ship_id) = (session.solar_system_id?, session.ship_id?);
@@ -295,7 +296,7 @@ fn resolve_structure_repair_tax_bps(
     let Some(sid) = repair_sid else {
         return Ok(0);
     };
-    if sid < 1_000_000_000_000 && !snap.structures.contains_key(&sid) {
+    if !is_structure_id(sid) && !snap.structures.contains_key(&sid) {
         return Ok(0);
     }
     let bps = crate::services::structure_profile_services::require_structure_service_access_in_snap(
@@ -321,7 +322,7 @@ pub fn handle_repair_get_quotes(
     let (_, char_id) = ServerContext::require_character(session)?;
     life::sync_all_structures(ctx);
     if let Some(station_id) = session.station_id.or(session.structure_id) {
-        if station_id < 1_000_000_000_000
+        if !is_structure_id(station_id)
             && !ctx.db.with_snapshot(|s| s.structures.contains_key(&station_id))
             && !crate::services::station_structure::npc_station_offers_service(&ctx.sde, station_id, 13)
         {
@@ -370,7 +371,7 @@ pub fn handle_repair_get_quotes(
     let live_ship_hp = sample_live_repair_ship_hp(ctx, session, &item_ids);
     let dict_entries = ctx.db.with_snapshot(|snap| -> Result<_, BridgeRpcError> {
         let tax_bps = resolve_structure_repair_tax_bps(ctx, snap, repair_sid, char_id, now)?;
-        let is_upwell = repair_sid.is_some_and(|s| s >= 1_000_000_000_000 || snap.structures.contains_key(&s));
+        let is_upwell = repair_sid.is_some_and(|s| is_structure_id(s) || snap.structures.contains_key(&s));
         let mut out = Vec::with_capacity(item_ids.len());
         for req_id in item_ids {
             let Some(root) = snap.items.get(&req_id) else {
@@ -500,7 +501,7 @@ pub async fn handle_repair_items_in_location(
             message: "RepairItemsInStation requires being docked in a station or structure".into(),
             client_error: None,
         })?;
-        if sid < 1_000_000_000_000
+        if !is_structure_id(sid)
             && !ctx.db.with_snapshot(|s| s.structures.contains_key(&sid))
             && !crate::services::station_structure::npc_station_offers_service(&ctx.sde, sid, 13)
         {
@@ -550,11 +551,11 @@ pub async fn handle_repair_items_in_location(
     let is_docked_at_loc = session.station_id == Some(loc_id) || session.structure_id == Some(loc_id);
     let active_ship = session.ship_id;
     let now_unix = ctx.now_unix();
-    let struct_loc = (loc_id >= 1_000_000_000_000).then_some(loc_id).or(repair_sid);
+    let struct_loc = is_structure_id(loc_id).then_some(loc_id).or(repair_sid);
     let live_ship_hp = sample_live_repair_ship_hp(ctx, session, &item_ids);
     let (repaired_ids, repaired_ship_heals, total_cost, new_bal) = ctx.db.try_with_mut_snapshot(|snap| {
         let tax_bps = resolve_structure_repair_tax_bps(ctx, snap, struct_loc, char_id, now_unix)?;
-        let is_upwell = struct_loc.is_some_and(|s| s >= 1_000_000_000_000 || snap.structures.contains_key(&s));
+        let is_upwell = struct_loc.is_some_and(|s| is_structure_id(s) || snap.structures.contains_key(&s));
         let mut target_ids = Vec::new();
         let mut ship_paid_by_id: HashMap<i64, ((f64, f64, f64), (f64, f64, f64))> = HashMap::new();
         let mut ship_heals: Vec<(i64, f64, f64, f64)> = Vec::new();

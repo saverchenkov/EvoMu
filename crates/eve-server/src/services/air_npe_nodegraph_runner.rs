@@ -36,6 +36,7 @@ use crate::services::operations_manager::{
 use eve_db::WorldStateSnapshot;
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::is_structure_id;
 use std::collections::BTreeMap;
 
 /// V24 client root AIR NPE node graph (`[AIR] 0.0 - Client Master`).
@@ -749,7 +750,7 @@ pub fn transition_character_into_npe_pocket(
                 ("constellationid", PyRep::Integer(i64::from(const_id))),
                 ("regionid", PyRep::Integer(i64::from(reg_id))),
             ]);
-            let change_key = if st_id >= 1_000_000_000_000 {
+            let change_key = if is_structure_id(st_id) {
                 "structureid"
             } else {
                 "stationid"

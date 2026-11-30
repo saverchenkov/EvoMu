@@ -20,6 +20,7 @@ use eve_proto::quasar::{
     AuthoritativeContext, DynamicQuasarMessage, DynamicValue, GoogleAny, GoogleTimestamp,
     QuasarDescriptorRegistry, WireField, WireMessage, WireValue, TYPE_GOOGLEAPIS_PREFIX,
 };
+use eve_sde::classification::{is_npc_station_id_range, is_solar_system_id_range};
 use eve_sde::{CategoryId, GroupId, SdeRegistry, TypeId};
 use std::sync::Arc;
 
@@ -40,9 +41,9 @@ fn caller_location_id(ctx: &AuthoritativeContext, db: &WorldRepository) -> u64 {
 
 fn asset_location_builder(loc_id: u64) -> pb::ProtoBuilder {
     let b = pb::message("eve.asset.AssetLocationIdentifier");
-    if (30_000_000..40_000_000).contains(&loc_id) {
+    if i64::try_from(loc_id).is_ok_and(is_solar_system_id_range) {
         b.set("solar_system.sequential", loc_id)
-    } else if (60_000_000..64_000_000).contains(&loc_id) {
+    } else if i64::try_from(loc_id).is_ok_and(is_npc_station_id_range) {
         b.set("station.sequential", loc_id)
     } else {
         b.set("structure.sequential", loc_id)

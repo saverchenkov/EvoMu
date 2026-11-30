@@ -13,6 +13,7 @@ use crate::router::{cache_notifications::NotificationTarget, ServerContext};
 use eve_db::{corp_roles, BookmarkFolderRecord, BookmarkRecord};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::STATION_ID_MIN;
 use std::collections::HashMap;
 
 #[path = "fleet_social_bookmarks_transfer.rs"]
@@ -183,7 +184,7 @@ pub(super) async fn handle_bookmarks(
             // Game mechanics: derive actual type_id and location_id from server-side state
             // rather than trusting raw client arguments, preventing type spoofing.
             let is_static_entity = explicit_entity_id.is_some_and(|ent_id| {
-                ent_id < 60_000_000
+                ent_id < STATION_ID_MIN
                     || ctx.sde.stations.contains_key(&ent_id)
                     || ctx.db.with_snapshot(|s| {
                         s.structures.contains_key(&ent_id)

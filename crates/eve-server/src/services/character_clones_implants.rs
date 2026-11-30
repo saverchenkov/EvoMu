@@ -8,6 +8,7 @@ use crate::router::ServerContext;
 use eve_db::{InventoryFlag, IskCents, JumpCloneRecord};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, DBRowDescriptor, DbColumnType, PyRep};
+use eve_sde::classification::is_station_id;
 use std::collections::HashMap;
 
 /// Canonical jump clone installation fee at NPC stations (`900,000 ISK` per `Jump_clones.md:20, 54`; `R23-P1-2`).
@@ -1522,6 +1523,7 @@ fn parse_py_bool_flag(rep: &PyRep) -> Option<bool> {
 }
 
 fn resolve_list_stations_location(
+    sde: &eve_sde::SdeRegistry,
     snap: &eve_db::WorldStateSnapshot,
     is_corp: bool,
     corp_id: i64,
@@ -1542,10 +1544,7 @@ fn resolve_list_stations_location(
             if v == raw_loc {
                 return k;
             }
-            if k == raw_loc
-                && ((60_000_000..=69_999_999).contains(&v)
-                    || snap.structures.contains_key(&v))
-            {
+            if k == raw_loc && (is_station_id(sde, v) || snap.structures.contains_key(&v)) {
                 return v;
             }
         }
@@ -1709,8 +1708,14 @@ pub(crate) fn handle_list_stations(
             {
                 continue;
             }
-            let loc_id = resolve_list_stations_location(snap, is_corp, owner_id, item.location_id);
-            let st_info = if (60_000_000..=69_999_999).contains(&loc_id) {
+            let loc_id = resolve_list_stations_location(
+                &ctx.sde,
+                snap,
+                is_corp,
+                owner_id,
+                item.location_id,
+            );
+            let st_info = if is_station_id(&ctx.sde, loc_id) {
                 ctx.sde
                     .stations
                     .get(&loc_id)
