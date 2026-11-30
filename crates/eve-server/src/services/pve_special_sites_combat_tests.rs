@@ -837,21 +837,17 @@ async fn seasonal_npcs_registered_in_rt_npc_entities_fight_back_and_despawn_clea
 
     let mut npc_ids = vec![site.boss_npc_ball_id];
     npc_ids.extend_from_slice(&site.escort_ball_ids);
-    crate::services::combat_crimewatch::with_combat_ephemeral(&ctx, |rt| {
-        for &nid in &npc_ids {
-            let ent = rt
-                .npc_entities
-                .get(&nid)
-                .expect("seasonal NPC must be registered in rt.npc_entities");
-            assert_eq!(ent.archetype, "Pirate");
-            assert_eq!(ent.bounty_isk, 0.0);
-            let dmg_sum = ent.damage_vector.em
-                + ent.damage_vector.thermal
-                + ent.damage_vector.kinetic
-                + ent.damage_vector.explosive;
-            assert!(dmg_sum > 0.0, "seasonal NPC {nid} must have weapon damage");
-        }
-    });
+    for &nid in &npc_ids {
+        let ent = crate::services::combat_crimewatch::get_extended_npc(&ctx, sys_id, nid)
+            .expect("seasonal NPC must be registered in extended_npcs");
+        assert_eq!(ent.archetype, "Pirate");
+        assert_eq!(ent.bounty_isk, 0.0);
+        let dmg_sum = ent.damage_vector.em
+            + ent.damage_vector.thermal
+            + ent.damage_vector.kinetic
+            + ent.damage_vector.explosive;
+        assert!(dmg_sum > 0.0, "seasonal NPC {nid} must have weapon damage");
+    }
 
     // Place a player ship within weapon range of the site and step NPC AI -> seasonal NPCs engage.
     let player_pos = DVec3::from_array(details.site_position) + DVec3::new(1_000.0, 0.0, 0.0);
@@ -870,14 +866,14 @@ async fn seasonal_npcs_registered_in_rt_npc_entities_fight_back_and_despawn_clea
     let _ = sys_handle.spawn_ball_with_combat(player_ball, player_cs).await;
     crate::services::combat_crimewatch::combat_npc_ai::step_extended_npc_ai(&ctx, sys_id).await;
 
-    let targeted = crate::services::combat_crimewatch::with_combat_ephemeral(&ctx, |rt| {
-        npc_ids
-            .iter()
-            .any(|nid| rt.npc_entities.get(nid).and_then(|e| e.target_id) == Some(ship_id))
+    let targeted = npc_ids.iter().any(|&nid| {
+        crate::services::combat_crimewatch::get_extended_npc(&ctx, sys_id, nid)
+            .and_then(|e| e.target_id)
+            == Some(ship_id)
     });
     assert!(
         targeted,
-        "seasonal NPCs in rt.npc_entities must acquire and target nearby pilots"
+        "seasonal NPCs in extended_npcs must acquire and target nearby pilots"
     );
     let ship_shield_after = sys_handle
         .get_combat_state(ship_id)
@@ -890,18 +886,16 @@ async fn seasonal_npcs_registered_in_rt_npc_entities_fight_back_and_despawn_clea
         "seasonal NPCs must actively shoot back and damage player ship ({ship_shield_after})"
     );
 
-    // Expiring the seasonal window removes NPCs from both ballpark and rt.npc_entities.
+    // Expiring the seasonal window removes NPCs from both ballpark and extended_npcs.
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_775_610_000)));
     let remaining = ensure_seasonal_event_sites_for_system(&ctx, sys_id).await;
     assert!(remaining.is_empty());
-    crate::services::combat_crimewatch::with_combat_ephemeral(&ctx, |rt| {
-        for &nid in &npc_ids {
-            assert!(
-                !rt.npc_entities.contains_key(&nid),
-                "expired seasonal NPC {nid} must be removed from rt.npc_entities"
-            );
-        }
-    });
+    for &nid in &npc_ids {
+        assert!(
+            !crate::services::combat_crimewatch::has_extended_npc(&ctx, sys_id, nid),
+            "expired seasonal NPC {nid} must be removed from extended_npcs"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1216,12 +1210,16 @@ async fn seasonal_24h_anomaly_expiry_prunes_stale_site_and_respawns_in_multiday_
             && sys_handle.get_ball_snapshot(details1.relay_ball_id).await.unwrap().is_none(),
         "stale boss and relay balls from 24h-expired site must be despawned"
     );
-    crate::services::combat_crimewatch::with_combat_ephemeral(&ctx, |rt| {
-        assert!(!rt.npc_entities.contains_key(&site1.boss_npc_ball_id));
-        for ebid in &site1.escort_ball_ids {
-            assert!(!rt.npc_entities.contains_key(ebid));
-        }
-    });
+    assert!(!crate::services::combat_crimewatch::has_extended_npc(
+        &ctx,
+        sys_id,
+        site1.boss_npc_ball_id
+    ));
+    for ebid in &site1.escort_ball_ids {
+        assert!(!crate::services::combat_crimewatch::has_extended_npc(
+            &ctx, sys_id, *ebid
+        ));
+    }
     let exp_cleared = crate::services::pve_exploration::read_pve_exploration_reg(&ctx, |reg| {
         reg.sites_by_system
             .get(&sys_id)
@@ -1291,7 +1289,7 @@ async fn seasonal_restart_rematerializes_relay_preserves_faction_and_live_ball_s
         "Winter Nexus seasonal site must not carry Crimson Harvest faction fallback"
     );
 
-    // R1482-R2-P1-3: both exploration entry & rt.npc_entities must be persisted atomically by ensure.
+    // R1482-R2-P1-3: both exploration entry & extended_npcs must be persisted atomically by ensure.
     ctx.db.with_snapshot(|snap| {
         assert!(
             snap.owner_notes
@@ -1303,13 +1301,14 @@ async fn seasonal_restart_rematerializes_relay_preserves_faction_and_live_ball_s
             "relay transient item must exist right after seasonal spawn"
         );
     });
-    let (initial_boss_fid, initial_escort_fid) =
-        crate::services::combat_crimewatch::with_combat_ephemeral(&ctx, |rt| {
-            (
-                rt.npc_entities[&site.boss_npc_ball_id].faction_id,
-                rt.npc_entities[&site.escort_ball_ids[1]].faction_id,
-            )
-        });
+    let (initial_boss_fid, initial_escort_fid) = (
+        crate::services::combat_crimewatch::get_extended_npc(&ctx, sys_id, site.boss_npc_ball_id)
+            .expect("initial boss entity")
+            .faction_id,
+        crate::services::combat_crimewatch::get_extended_npc(&ctx, sys_id, site.escort_ball_ids[1])
+            .expect("initial escort entity")
+            .faction_id,
+    );
 
     // Defeat one escort via live combat hook (`npc_death_hook` -> `on_special_site_npc_destroyed_core`
     // + `handle_npc_destroyed_in_space_with_ctx`) before simulated server restart.
@@ -1339,12 +1338,14 @@ async fn seasonal_restart_rematerializes_relay_preserves_faction_and_live_ball_s
     });
     let restarted = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&repo2));
     restarted.set_clock(Arc::new(VirtualServerClock::with_fixed_base(base_unix + 60)));
-    crate::services::combat_crimewatch::with_combat_ephemeral(&restarted, |rt| {
-        assert!(
-            !rt.npc_entities.contains_key(&site.escort_ball_ids[0]),
-            "defeated escort must be cleared from persisted combat runtime"
-        );
-    });
+    assert!(
+        !crate::services::combat_crimewatch::has_extended_npc(
+            &restarted,
+            sys_id,
+            site.escort_ball_ids[0]
+        ),
+        "defeated escort must be cleared from persisted combat runtime"
+    );
     restarted.db.with_snapshot(|snap| {
         assert!(
             snap.combat_crimewatch_state
@@ -1355,9 +1356,11 @@ async fn seasonal_restart_rematerializes_relay_preserves_faction_and_live_ball_s
     });
     // Wipe ephemeral NPC AI entries so ensure_seasonal_event_sites_for_system must rebuild both
     // the Ballpark-present boss (!in_ai && in_ballpark) and Ballpark-absent escort (!in_ai && !in_ballpark).
-    crate::services::combat_crimewatch::with_mut_combat_ephemeral(&restarted, |rt| {
-        rt.npc_entities.clear();
-    });
+    crate::services::combat_crimewatch::retain_extended_npcs_in_system(
+        &restarted,
+        sys_id,
+        |_, _| false,
+    );
     let sys_restarted = restarted.systems.get_or_spawn(sys_id);
 
     // Simulate an already-present Ballpark boss with moved coordinates and weakened shields (!in_ai).
@@ -1415,21 +1418,27 @@ async fn seasonal_restart_rematerializes_relay_preserves_faction_and_live_ball_s
             .is_some(),
         "surviving escort missing from Ballpark must be re-materialized"
     );
-    crate::services::combat_crimewatch::with_combat_ephemeral(&restarted, |rt| {
-        assert!(!rt.npc_entities.contains_key(&site.escort_ball_ids[0]));
-        let boss_ent = rt
-            .npc_entities
-            .get(&site.boss_npc_ball_id)
-            .expect("living seasonal boss must be re-registered in rt.npc_entities");
-        assert_eq!(boss_ent.faction_id, initial_boss_fid);
-        assert_eq!(boss_ent.spawn_group_id, details.faction_id);
-        let escort_ent = rt
-            .npc_entities
-            .get(&site.escort_ball_ids[1])
-            .expect("living seasonal escort must be re-registered in rt.npc_entities");
-        assert_eq!(escort_ent.faction_id, initial_escort_fid);
-        assert_eq!(escort_ent.spawn_group_id, details.faction_id);
-    });
+    assert!(!crate::services::combat_crimewatch::has_extended_npc(
+        &restarted,
+        sys_id,
+        site.escort_ball_ids[0]
+    ));
+    let boss_ent = crate::services::combat_crimewatch::get_extended_npc(
+        &restarted,
+        sys_id,
+        site.boss_npc_ball_id,
+    )
+    .expect("living seasonal boss must be re-registered in extended_npcs");
+    assert_eq!(boss_ent.faction_id, initial_boss_fid);
+    assert_eq!(boss_ent.spawn_group_id, details.faction_id);
+    let escort_ent = crate::services::combat_crimewatch::get_extended_npc(
+        &restarted,
+        sys_id,
+        site.escort_ball_ids[1],
+    )
+    .expect("living seasonal escort must be re-registered in extended_npcs");
+    assert_eq!(escort_ent.faction_id, initial_escort_fid);
+    assert_eq!(escort_ent.spawn_group_id, details.faction_id);
     // 4. Existing Ballpark boss ball retains live position and damaged shield HP.
     let (_, boss_after) = sys_restarted
         .get_ball_snapshot(site.boss_npc_ball_id)
@@ -1474,19 +1483,21 @@ async fn seasonal_restart_rematerializes_relay_preserves_faction_and_live_ball_s
     let restarted_nf =
         ServerContext::with_sde_and_repository(no_fid_sde, Arc::clone(&ctx_nf.db));
     restarted_nf.set_clock(Arc::new(VirtualServerClock::with_fixed_base(base_unix + 60)));
-    crate::services::combat_crimewatch::with_mut_combat_ephemeral(&restarted_nf, |rt| {
-        rt.npc_entities.clear();
-    });
+    crate::services::combat_crimewatch::retain_extended_npcs_in_system(
+        &restarted_nf,
+        sys_id,
+        |_, _| false,
+    );
     let nf_resumed = ensure_seasonal_event_sites_for_system(&restarted_nf, sys_id).await;
     assert_eq!(nf_resumed.len(), 1);
-    crate::services::combat_crimewatch::with_combat_ephemeral(&restarted_nf, |rt| {
-        let ent = rt
-            .npc_entities
-            .get(&nf_resumed[0].boss_npc_ball_id)
-            .expect("fallback NPC rematerialized");
-        assert_eq!(ent.faction_id, 500_019);
-        assert_eq!(ent.spawn_group_id, 500_019);
-    });
+    let ent = crate::services::combat_crimewatch::get_extended_npc(
+        &restarted_nf,
+        sys_id,
+        nf_resumed[0].boss_npc_ball_id,
+    )
+    .expect("fallback NPC rematerialized");
+    assert_eq!(ent.faction_id, 500_019);
+    assert_eq!(ent.spawn_group_id, 500_019);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1994,9 +2005,11 @@ async fn seasonal_expired_and_out_of_window_npc_kills_prune_without_rewards_or_c
             .bounty_credited_balls
             .contains(&site_1.boss_npc_ball_id));
     });
-    crate::services::combat_crimewatch::with_combat_ephemeral(&ctx, |rt| {
-        assert!(!rt.npc_entities.contains_key(&site_1.escort_ball_ids[0]));
-    });
+    assert!(!crate::services::combat_crimewatch::has_extended_npc(
+        &ctx,
+        sys_1,
+        site_1.escort_ball_ids[0]
+    ));
     let exp_pruned = crate::services::pve_exploration::read_pve_exploration_reg(&ctx, |reg| {
         !reg.sites_by_system
             .get(&sys_1)
@@ -2081,12 +2094,8 @@ async fn seasonal_concurrent_ensure_and_npc_destruction_never_resurrects_or_dupl
     // Simulate missing relay, missing escort ball, & missing AI before racing recovery against live kills.
     h2.try_remove_ball(details.relay_ball_id);
     h2.try_remove_ball(site.escort_ball_ids[0]);
-    crate::services::combat_crimewatch::with_mut_combat_runtime(&ctx, |rt| {
-        rt.npc_entities.remove(&site.boss_npc_ball_id);
-        for &ebid in &site.escort_ball_ids {
-            rt.npc_entities.remove(&ebid);
-        }
-    });
+    crate::services::combat_crimewatch::remove_extended_npc(&ctx, sys_2, site.boss_npc_ball_id);
+    crate::services::combat_crimewatch::remove_extended_npcs(&ctx, sys_2, &site.escort_ball_ids);
 
     let ctx_a = Arc::clone(&ctx);
     let ctx_b = Arc::clone(&ctx);
@@ -2136,14 +2145,12 @@ async fn seasonal_concurrent_ensure_and_npc_destruction_never_resurrects_or_dupl
             "ball {bid} must never resurrect after completion during concurrent ensure"
         );
     }
-    crate::services::combat_crimewatch::with_combat_ephemeral(&ctx, |rt| {
-        for &bid in &[boss_id, esc_0, esc_1] {
-            assert!(
-                !rt.npc_entities.contains_key(&bid),
-                "defeated seasonal NPC {bid} must never resurrect into rt.npc_entities"
-            );
-        }
-    });
+    for &bid in &[boss_id, esc_0, esc_1] {
+        assert!(
+            !crate::services::combat_crimewatch::has_extended_npc(&ctx, sys_2, bid),
+            "defeated seasonal NPC {bid} must never resurrect into extended_npcs"
+        );
+    }
     ctx.db.with_snapshot(|snap| {
         assert_eq!(snap.characters[&pilot].balance.0, site.reward_isk * 100);
         assert!(
@@ -2199,22 +2206,18 @@ async fn seasonal_npc_spawn_racing_step_extended_npc_ai_sync_preserves_ai_and_em
             "fresh spawned NPC {bid} must exist in Ballpark"
         );
     }
-    crate::services::combat_crimewatch::with_combat_ephemeral(&ctx, |rt| {
-        for &bid in &all_npcs {
-            assert!(
-                rt.npc_entities.contains_key(&bid),
-                "fresh spawned NPC {bid} must remain registered in rt.npc_entities after AI race"
-            );
-        }
-    });
+    for &bid in &all_npcs {
+        assert!(
+            crate::services::combat_crimewatch::has_extended_npc(&ctx, sys_id, bid),
+            "fresh spawned NPC {bid} must remain registered in extended_npcs after AI race"
+        );
+    }
 
     // 2. Recovery re-spawn deterministically interrupted mid-`spawn_ball_with_meta` by
     //    `step_extended_npc_ai_sync` hooks must still publish all living AI entities (`R1482-R4-P1-2`).
     let boss_bid = site.boss_npc_ball_id;
     sys_handle.try_remove_ball(boss_bid);
-    crate::services::combat_crimewatch::with_mut_combat_runtime(&ctx, |rt| {
-        rt.npc_entities.remove(&boss_bid);
-    });
+    crate::services::combat_crimewatch::remove_extended_npc(&ctx, sys_id, boss_bid);
     let ctx_after = Arc::clone(&ctx);
     crate::system_actor::set_spawn_ball_with_meta_after_send_hook_for_test(
         sys_id,
@@ -2266,19 +2269,15 @@ async fn seasonal_npc_spawn_racing_step_extended_npc_ai_sync_preserves_ai_and_em
             "recovered NPC {bid} must exist in Ballpark"
         );
     }
-    crate::services::combat_crimewatch::with_combat_ephemeral(&ctx, |rt| {
-        for &bid in &all_npcs {
-            let ent = rt
-                .npc_entities
-                .get(&bid)
-                .unwrap_or_else(|| panic!("recovered NPC {bid} evicted from rt.npc_entities"));
-            assert_eq!(
-                ent.target_id,
-                Some(ship_id),
-                "seasonal NPC {bid} must remain active and acquire pilot ship"
-            );
-        }
-    });
+    for &bid in &all_npcs {
+        let ent = crate::services::combat_crimewatch::get_extended_npc(&ctx, sys_id, bid)
+            .unwrap_or_else(|| panic!("recovered NPC {bid} evicted from extended_npcs"));
+        assert_eq!(
+            ent.target_id,
+            Some(ship_id),
+            "seasonal NPC {bid} must remain active and acquire pilot ship"
+        );
+    }
 
     // 3. Synthetic empty-loot completion with undocked ship_id == 0 must not spawn an empty
     //    overflow cargo container (`P2 #1`).

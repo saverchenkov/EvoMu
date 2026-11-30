@@ -399,14 +399,10 @@ pub(crate) fn expire_due_dungeon_loot_grace_sync(ctx: &ServerContext) -> usize {
                 }
             }
             if !done.npc_balls_to_remove.is_empty() {
-                crate::services::combat_crimewatch::with_mut_combat_runtime_with_locks(
-                    &ctx.db,
-                    &*ctx.combat_ephemeral,
-                    |rt| {
-                        for bid in &done.npc_balls_to_remove {
-                            rt.npc_entities.remove(bid);
-                        }
-                    },
+                crate::services::combat_crimewatch::remove_extended_npcs(
+                    ctx,
+                    sys_id,
+                    &done.npc_balls_to_remove,
                 );
             }
             finalize_completed_dungeon_effects_sync(

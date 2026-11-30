@@ -285,11 +285,7 @@ pub(crate) async fn handle_abyssal_gate_activation(
     for &npc_id in &curr_room_npcs {
         abyss_handle.try_remove_ball(npc_id);
     }
-    crate::services::combat_crimewatch::with_mut_combat_runtime(ctx, |rt| {
-        for &npc_id in &curr_room_npcs {
-            rt.npc_entities.remove(&npc_id);
-        }
-    });
+    crate::services::combat_crimewatch::remove_extended_npcs(ctx, abyss_sys, &curr_room_npcs);
     if keep_curr_room_entities {
         let _ = abyss_handle
             .emit_destiny_event(
@@ -596,11 +592,7 @@ pub(crate) async fn handle_abyssal_end_gate_activation(
     for &npc_id in &r3_npcs {
         abyss_handle.try_remove_ball(npc_id);
     }
-    crate::services::combat_crimewatch::with_mut_combat_runtime(ctx, |rt| {
-        for &npc_id in &r3_npcs {
-            rt.npc_entities.remove(&npc_id);
-        }
-    });
+    crate::services::combat_crimewatch::remove_extended_npcs(ctx, pocket_sys, &r3_npcs);
     if let Some(pid) = removed_pid {
         for r in 1..=3_i64 {
             let marker_id = 1_895_000_000 + pid * 10 + r;

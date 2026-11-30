@@ -1561,35 +1561,33 @@ pub(crate) fn seed_resource_sites_in_activation(
                         .collect()
                 })
                 .unwrap_or_default();
-            let mut persisted = super::combat_crimewatch::CombatRuntimeState::default();
-            persisted.sync_from_persisted(&snap.combat_crimewatch_state);
-            let ore_ids = persisted
-                .npc_entities
-                .values()
-                .filter(|n| {
-                    n.solar_system_id == sys_id
-                        && n.archetype == "PochvenHypnosianSleeper"
-                        && n.spawn_group_id != 0
-                        && n.spawn_group_id != 9006
-                })
-                .map(|n| n.ball_id)
-                .collect();
+            let ore_ids = super::combat_crimewatch::persisted_extended_npcs_in_system_in_snap(
+                snap, sys_id,
+            )
+            .into_iter()
+            .filter(|n| {
+                n.archetype == "PochvenHypnosianSleeper"
+                    && n.spawn_group_id != 0
+                    && n.spawn_group_id != 9006
+            })
+            .map(|n| n.ball_id)
+            .collect();
             (anoms, ore_ids)
         });
 
         let ore_hypnosians: Vec<super::combat_crimewatch::ExtendedNpcEntity> =
-            super::combat_crimewatch::with_combat_runtime_with_locks(db, combat_ephemeral, |rt| {
-                rt.npc_entities
-                    .values()
-                    .filter(|n| {
-                        n.solar_system_id == sys_id
-                            && n.archetype == "PochvenHypnosianSleeper"
-                            && n.spawn_group_id != 0
-                            && n.spawn_group_id != 9006
-                    })
-                    .cloned()
-                    .collect()
-            });
+            super::combat_crimewatch::extended_npcs_in_system_with_locks(
+                db,
+                combat_ephemeral,
+                sys_id,
+            )
+            .into_iter()
+            .filter(|n| {
+                n.archetype == "PochvenHypnosianSleeper"
+                    && n.spawn_group_id != 0
+                    && n.spawn_group_id != 9006
+            })
+            .collect();
 
         let mut existing_positions: Vec<DVec3> = Vec::new();
         let mut stale_ore_ids: Vec<i64> = Vec::new();
@@ -1609,14 +1607,11 @@ pub(crate) fn seed_resource_sites_in_activation(
             }
         }
         if !stale_ore_ids.is_empty() {
-            super::combat_crimewatch::with_mut_combat_runtime_with_locks(
+            super::combat_crimewatch::remove_extended_npcs_with_locks(
                 db,
                 combat_ephemeral,
-                |rt| {
-                    for bid in &stale_ore_ids {
-                        rt.npc_entities.remove(bid);
-                    }
-                },
+                sys_id,
+                &stale_ore_ids,
             );
         }
 
@@ -1850,13 +1845,11 @@ async fn spawn_pochven_ore_hypnosian_defenders_if_missing(ctx: &ServerContext, s
         return;
     };
     let existing_positions: Vec<DVec3> =
-        super::combat_crimewatch::with_combat_runtime(ctx, |rt| {
-            rt.npc_entities
-                .values()
-                .filter(|n| n.solar_system_id == sys_id && n.archetype == "PochvenHypnosianSleeper")
-                .filter_map(|n| sys_handle.get_ball_position_sync(n.ball_id))
-                .collect()
-        });
+        super::combat_crimewatch::extended_npcs_in_system(ctx, sys_id)
+            .into_iter()
+            .filter(|n| n.archetype == "PochvenHypnosianSleeper")
+            .filter_map(|n| sys_handle.get_ball_position_sync(n.ball_id))
+            .collect();
     let ore_centres: Vec<(u32, [f64; 3])> = ctx.db.with_snapshot(|snap| {
         snap.cosmic_anomalies
             .get(&sys_id)

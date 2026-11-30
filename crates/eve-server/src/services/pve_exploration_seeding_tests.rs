@@ -650,15 +650,12 @@ async fn restart_rehydration_syncs_combat_runtime_persists_dsg_and_rebuilds_ai_e
                 .collect()
         });
         assert!(!dsg_npcs.is_empty(), "DSG must persist NPC ball IDs");
-        crate::services::combat_crimewatch::with_combat_runtime_with_locks(
-            ctx1.db.as_ref(),
-            ctx1.combat_ephemeral.as_ref(),
-            |rt| {
-                for &bid in &dsg_npcs {
-                    assert!(rt.npc_entities.contains_key(&bid), "DSG NPC {bid} must register in combat runtime");
-                }
-            },
-        );
+        for &bid in &dsg_npcs {
+            assert!(
+                crate::services::combat_crimewatch::has_extended_npc(&ctx1, sys_id, bid),
+                "DSG NPC {bid} must register in combat runtime"
+            );
+        }
         let (fb_k, fb_wh) = (889_100_001_i64, 889_100_002_i64);
         with_pve_exploration_reg(&ctx1, |reg| {
             let sites = reg.sites_by_system.entry(sys_id).or_default();
@@ -680,20 +677,31 @@ async fn restart_rehydration_syncs_combat_runtime_persists_dsg_and_rebuilds_ai_e
 
     // Restart sharing persisted WorldRepository: DSG NPCs hydrate from DB; fallback WH NPC stays absent until wake.
     let ctx2 = ServerContext::with_sde_and_repository(sde, Arc::clone(&db));
-    {
-        let rt = ctx2.combat_ephemeral.read().unwrap();
-        for &bid in &dsg_npc_ids {
-            assert!(rt.npc_entities.contains_key(&bid), "persisted DSG NPC {bid} must survive restart");
-        }
-        assert!(!rt.npc_entities.contains_key(&fallback_k_npc_id) && !rt.npc_entities.contains_key(&fallback_wh_npc_id));
+    for &bid in &dsg_npc_ids {
+        assert!(
+            crate::services::combat_crimewatch::has_extended_npc(&ctx2, sys_id, bid),
+            "persisted DSG NPC {bid} must survive restart"
+        );
     }
+    assert!(
+        !crate::services::combat_crimewatch::has_extended_npc(&ctx2, sys_id, fallback_k_npc_id)
+            && !crate::services::combat_crimewatch::has_extended_npc(
+                &ctx2,
+                sys_id,
+                fallback_wh_npc_id
+            )
+    );
 
     ctx2.systems.arm_force_publish_wouldblock_for_test();
     assert!(
         ctx2.systems.wake_for_session_arrival_async(sys_id, crate::system_actor::SessionArrivalWakeReason::Jump).await.is_err(),
         "aborted wake must return Err"
     );
-    assert!(!ctx2.combat_ephemeral.read().unwrap().npc_entities.contains_key(&fallback_wh_npc_id));
+    assert!(!crate::services::combat_crimewatch::has_extended_npc(
+        &ctx2,
+        sys_id,
+        fallback_wh_npc_id
+    ));
 
     let (e_restart, c_restart) = (ctx2.db.state_epoch(), ctx2.db.tx_commit_count());
     let rehydrated = ctx2.systems
@@ -703,12 +711,22 @@ async fn restart_rehydration_syncs_combat_runtime_persists_dsg_and_rebuilds_ai_e
     {
         let rt = ctx2.combat_ephemeral.read().unwrap();
         assert!(rt.is_synced_with_db(ctx2.db.combat_state_epoch(), ctx2.db.combat_runtime_epoch()));
-        for &bid in &dsg_npc_ids {
-            assert!(rt.npc_entities.contains_key(&bid) && rehydrated.view().balls.contains_key(&bid));
-        }
-        assert!(!rt.npc_entities.contains_key(&fallback_k_npc_id), "non-WH fallback spawns passive ball without AI");
-        assert!(rt.npc_entities.contains_key(&fallback_wh_npc_id));
     }
+    for &bid in &dsg_npc_ids {
+        assert!(
+            crate::services::combat_crimewatch::has_extended_npc(&ctx2, sys_id, bid)
+                && rehydrated.view().balls.contains_key(&bid)
+        );
+    }
+    assert!(
+        !crate::services::combat_crimewatch::has_extended_npc(&ctx2, sys_id, fallback_k_npc_id),
+        "non-WH fallback spawns passive ball without AI"
+    );
+    assert!(crate::services::combat_crimewatch::has_extended_npc(
+        &ctx2,
+        sys_id,
+        fallback_wh_npc_id
+    ));
     assert!(rehydrated.view().balls.contains_key(&fallback_k_npc_id));
     assert!(rehydrated.view().balls.contains_key(&fallback_wh_npc_id));
 }

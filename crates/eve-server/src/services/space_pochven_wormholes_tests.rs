@@ -364,10 +364,11 @@ async fn pochven_wh_destroyed_guard_persists_across_stop_rewake_and_prunes_on_co
     assert!(on_pochven_wormhole_guard_destroyed_core(&ctx.db, &ctx.sde, cold_dest_sys, killed_gid));
     let _ = dest_handle.remove_ball(killed_gid).await;
     assert!(ctx.systems.stop_system(cold_dest_sys).await);
-    crate::services::combat_crimewatch::with_mut_combat_runtime(&ctx, |rt| {
-        rt.npc_entities.remove(&killed_gid);
-        rt.npc_entities.remove(&surviving_gid);
-    });
+    crate::services::combat_crimewatch::remove_extended_npcs(
+        &ctx,
+        cold_dest_sys,
+        &[killed_gid, surviving_gid],
+    );
 
     let rewoken = wake_jump(&ctx, cold_dest_sys).await;
     assert!(!has_ball(&rewoken, killed_gid).await, "destroyed guard must not respawn across stop/re-wake");

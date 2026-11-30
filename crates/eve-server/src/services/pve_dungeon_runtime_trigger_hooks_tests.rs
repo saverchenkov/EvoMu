@@ -10,7 +10,7 @@
 
 use crate::router::context::BoundObjectEntry;
 use crate::router::ServerContext;
-use crate::services::combat_crimewatch::with_combat_runtime;
+use crate::services::combat_crimewatch::has_extended_npc;
 use crate::services::pve_dungeon_content::{
     build_wiki_deadspace_rooms, install_wiki_pve_catalog_for_test, parse_and_validate_wiki_pve_json,
 };
@@ -732,7 +732,7 @@ async fn on_structure_destroyed_container_and_prop_via_death_paths() {
     });
     assert!(
         sys_h.view().contains_ball(spawned_npc_id)
-            && with_combat_runtime(&ctx, |rt| rt.npc_entities.contains_key(&spawned_npc_id))
+            && has_extended_npc(&ctx, sys_id, spawned_npc_id)
     );
 
     // 2. Missile/AOE path destroys destructible container + cleans child items.

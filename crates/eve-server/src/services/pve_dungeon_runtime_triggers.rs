@@ -14,7 +14,7 @@ use super::{
     record_room_actor, resolve_room_recipient, room_contains_pocket_pos, room_is_entered,
     POCKET_RADIUS_M,
 };
-use crate::services::combat_crimewatch::with_combat_runtime_with_locks;
+use crate::services::combat_crimewatch::get_extended_npc_with_locks;
 use eve_db::service_domains::pve_sites::{
     DungeonRuntimeInstance, DungeonRuntimeObject, DungeonRuntimeRoom, DungeonTriggerAction,
     DungeonTriggerKind,
@@ -1296,7 +1296,7 @@ pub(crate) async fn on_dungeon_npc_killed_impl(
     }
     let killed_ent_type_id = if missing_meta {
         deps.combat_ephemeral.and_then(|ce| {
-            with_combat_runtime_with_locks(deps.db, ce, |rt| rt.npc_entities.get(&npc_ball_id).map(|e| e.type_id))
+            get_extended_npc_with_locks(deps.db, ce, sys_id, npc_ball_id).map(|e| e.type_id)
         })
     } else {
         None

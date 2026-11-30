@@ -1035,13 +1035,16 @@ pub async fn on_special_site_npc_destroyed_core(
             let cw = snap.combat_crimewatch_state.as_inner_mut();
             cw.record_destroyed_item_id(npc_ball_id);
             cw.bounty_credited_balls.insert(npc_ball_id);
-            crate::services::combat_crimewatch::with_mut_combat_runtime_in_snap(snap, |rt| {
-                for &bid in &balls_to_remove {
-                    if bid != npc_ball_id {
-                        rt.npc_entities.remove(&bid);
-                    }
-                }
-            });
+            let to_remove: Vec<i64> = balls_to_remove
+                .iter()
+                .copied()
+                .filter(|&bid| bid != npc_ball_id)
+                .collect();
+            crate::services::combat_crimewatch::remove_extended_npcs_in_snap(
+                snap,
+                solar_system_id,
+                &to_remove,
+            );
             return Ok(Some(SeasonalKillOutcome::ExpiredCleanup { balls_to_remove }));
         }
 

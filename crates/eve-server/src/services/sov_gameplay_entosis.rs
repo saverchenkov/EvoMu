@@ -542,9 +542,12 @@ pub fn record_rat_kill_military_index(
         .unwrap_or_else(|e| e.into_inner())
         .get(&solar_system_id)
         .is_some_and(|mgr| mgr.entities.contains_key(&target_ball_id));
-    let in_combat_npc = crate::services::combat_crimewatch::with_combat_runtime(ctx, |rt| {
-        rt.npc_entities.contains_key(&target_ball_id)
-            || rt.destroyed_npc_cache.contains_key(&target_ball_id)
+    let in_combat_npc = crate::services::combat_crimewatch::has_extended_npc(
+        ctx,
+        solar_system_id,
+        target_ball_id,
+    ) || crate::services::combat_crimewatch::with_combat_runtime(ctx, |rt| {
+        rt.destroyed_npc_cache.contains_key(&target_ball_id)
     });
     let in_fw_or_convoy = ctx.living_world.get_convoy(target_ball_id).is_some()
         || ctx.db.with_snapshot(|snap| {
@@ -999,14 +1002,12 @@ pub async fn tick_sov_gameplay(ctx: &ServerContext, now_unix: u64) {
 
     for (sys_id, despawn_ids) in upg_despawns {
         let sys_handle_opt = ctx.systems.get_handle(sys_id);
-        for bid in despawn_ids {
+        for &bid in &despawn_ids {
             if let Some(ref sys_handle) = sys_handle_opt {
                 let _ = sys_handle.remove_ball(bid).await;
             }
-            crate::services::combat_crimewatch::with_mut_combat_runtime(ctx, |rt| {
-                rt.npc_entities.remove(&bid);
-            });
         }
+        crate::services::combat_crimewatch::remove_extended_npcs(ctx, sys_id, &despawn_ids);
     }
     for (sys_id, base_id, arch, ores, pos, unit_cnt, combat_nids) in upg_spawns {
         let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {

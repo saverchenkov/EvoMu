@@ -8,7 +8,7 @@
 
 use crate::router::ServerContext;
 use crate::services::combat_crimewatch::combat_npc_ai::spawn_specialized_npc_entity;
-use crate::services::combat_crimewatch::with_mut_combat_ephemeral;
+use crate::services::combat_crimewatch::{remove_extended_npc, remove_extended_npcs};
 use crate::services::fw_gameplay::{militia_lp_corp_id, record_insurgency_contribution};
 use crate::services::fw_services::{
     HQ_SYSTEM_AMO, HQ_SYSTEM_INTAKI, HQ_SYSTEM_MEHATOOR, HQ_SYSTEM_ONNAMON,
@@ -843,9 +843,7 @@ async fn ensure_mining_ambush_in_system(
                 if let Some(ref sys_handle) = sys_handle_opt {
                     let _ = sys_handle.remove_ball(amb.rorqual_ball_id).await;
                 }
-                with_mut_combat_ephemeral(ctx, |rt| {
-                    rt.npc_entities.remove(&amb.rorqual_ball_id);
-                });
+                remove_extended_npc(ctx, sys_id, amb.rorqual_ball_id);
                 ctx.db.with_mut_snapshot(|snap| {
                     let mut ops = load_ops_state(snap);
                     if let Some(a) = ops.mining_ambushes.get_mut(&sys_id) {
@@ -952,11 +950,7 @@ async fn remove_npc_balls(ctx: &ServerContext, sys_id: u32, ball_ids: &[i64]) {
     if ball_ids.is_empty() {
         return;
     }
-    with_mut_combat_ephemeral(ctx, |rt| {
-        for bid in ball_ids {
-            rt.npc_entities.remove(bid);
-        }
-    });
+    remove_extended_npcs(ctx, sys_id, ball_ids);
     if let Some(sys_handle) = ctx.systems.get_handle(sys_id) {
         for &bid in ball_ids {
             let _ = sys_handle.remove_ball(bid).await;
@@ -1019,9 +1013,7 @@ pub async fn cleanup_orphan_insurgency_complex_ops(ctx: &ServerContext, orphan_s
 use crate::services::insurgency_complex_ops_ext::collect_aligned_pilots_on_grid;
 
 async fn release_and_warp_off_rorqual(ctx: &ServerContext, sys_id: u32, rorqual_ball_id: i64) {
-    with_mut_combat_ephemeral(ctx, |rt| {
-        rt.npc_entities.remove(&rorqual_ball_id);
-    });
+    remove_extended_npc(ctx, sys_id, rorqual_ball_id);
     if let Some(sys_handle) = ctx.systems.get_handle(sys_id) {
         let _ = sys_handle.set_warp_scramble_strength(rorqual_ball_id, 0).await;
         if let Some(pos) = sys_handle.view().ball_position(rorqual_ball_id) {

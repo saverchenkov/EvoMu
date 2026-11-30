@@ -367,10 +367,11 @@ fn expire_and_prepare_seasonal_sites_in_locks(
         details_by_iid,
         ai_present,
     ) =
-        crate::services::combat_crimewatch::with_mut_combat_runtime_tx_locks(
+        crate::services::combat_crimewatch::with_mut_extended_npcs_tx_locks(
             db,
             combat_ephemeral,
-            |snap, rt| {
+            sys_id,
+            |snap, npcs| {
                 let active_season = active_season_in_snapshot(snap, now_ft);
                 let active_season_id = active_season.as_ref().map(|a| a.season_id);
 
@@ -458,7 +459,7 @@ fn expire_and_prepare_seasonal_sites_in_locks(
                     }
                 }
                 for bid in &exp_balls {
-                    rt.npc_entities.remove(bid);
+                    npcs.remove(*bid);
                 }
 
                 let active: Vec<_> = snap
@@ -513,14 +514,14 @@ fn expire_and_prepare_seasonal_sites_in_locks(
                             }
                         }
                         if d.boss_defeated {
-                            rt.npc_entities.remove(&site.boss_npc_ball_id);
-                        } else if rt.npc_entities.contains_key(&site.boss_npc_ball_id) {
+                            npcs.remove(site.boss_npc_ball_id);
+                        } else if npcs.contains(site.boss_npc_ball_id) {
                             ai_present.insert(site.boss_npc_ball_id);
                         }
                         for &ebid in &site.escort_ball_ids {
                             if d.defeated_escort_ball_ids.contains(&ebid) {
-                                rt.npc_entities.remove(&ebid);
-                            } else if rt.npc_entities.contains_key(&ebid) {
+                                npcs.remove(ebid);
+                            } else if npcs.contains(ebid) {
                                 ai_present.insert(ebid);
                             }
                         }
@@ -528,7 +529,7 @@ fn expire_and_prepare_seasonal_sites_in_locks(
                         for &bid in
                             std::iter::once(&site.boss_npc_ball_id).chain(site.escort_ball_ids.iter())
                         {
-                            if rt.npc_entities.contains_key(&bid) {
+                            if npcs.contains(bid) {
                                 ai_present.insert(bid);
                             }
                         }
@@ -771,10 +772,11 @@ where
     F: Fn(i64) -> bool,
 {
     let (now_ft, now_sec) = resolve_seasonal_clock(db, now_override);
-    crate::services::combat_crimewatch::with_mut_combat_runtime_tx_locks(
+    crate::services::combat_crimewatch::with_mut_extended_npcs_tx_locks(
         db,
         combat_ephemeral,
-        |snap, rt| {
+        sys_id,
+        |snap, npcs| {
             let active_season_id = active_season_in_snapshot(snap, now_ft).map(|s| s.season_id);
             let details_map = load_seasonal_site_details_map(snap);
             let sites = snap.pve_special_sites.seasonal_event_sites.get(&sys_id);
@@ -795,11 +797,11 @@ where
                         })
                     });
                 if !npc_alive {
-                    rt.npc_entities.remove(&npc_bid);
+                    npcs.remove(npc_bid);
                     stale.push(npc_bid);
                 } else if ballpark_has_ball(npc_bid) {
                     if let Some(entity) = entity_opt {
-                        rt.npc_entities.entry(npc_bid).or_insert(entity);
+                        npcs.insert_if_absent(entity);
                     }
                 }
             }
@@ -1175,9 +1177,12 @@ where
     if needs_sync {
         return true;
     }
-    let rt = combat_ephemeral.read().unwrap_or_else(|e| e.into_inner());
-    surviving_npcs.iter().any(|bid| !rt.npc_entities.contains_key(bid))
-        || defeated_npcs.iter().any(|bid| rt.npc_entities.contains_key(bid))
+    crate::services::combat_crimewatch::needs_extended_npc_sync_no_rehydrate(
+        combat_ephemeral,
+        sys_id,
+        &surviving_npcs,
+        &defeated_npcs,
+    )
 }
 
 fn sync_seasonal_event_sites_with_target(
@@ -1459,7 +1464,7 @@ async fn ensure_seasonal_event_sites_inner(
     }
 
     // Re-materialize only living, non-defeated NPCs and missing relay balls for uncompleted sites
-    // missing from `rt.npc_entities` or Ballpark, re-validating against live DB state before
+    // missing from `extended_npcs` or Ballpark, re-validating against live DB state before
     // writing AI/Ballpark state so killed NPCs never resurrect.
     if !prepared.active_sites.is_empty() {
         let mut candidate_positions: HashMap<i64, DVec3> = HashMap::new();

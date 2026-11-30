@@ -1475,11 +1475,7 @@ pub async fn tick_fw_gameplay(ctx: &ServerContext, now_unix: u64) {
                     );
                 }
             }
-            crate::services::combat_crimewatch::with_mut_combat_runtime(ctx, |rt| {
-                for &nid in &cleanup_npcs {
-                    rt.npc_entities.remove(&nid);
-                }
-            });
+            crate::services::combat_crimewatch::remove_extended_npcs(ctx, sys_id, &cleanup_npcs);
             for nid in cleanup_npcs {
                 let _ = sys_handle.remove_ball(nid).await;
             }

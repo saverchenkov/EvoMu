@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use crate::router::ServerContext;
-use crate::services::combat_crimewatch::{with_combat_ephemeral, with_mut_combat_ephemeral};
+use crate::services::combat_crimewatch::{extended_npcs_in_system, remove_extended_npc};
 use crate::services::pve_homefront_sites::{
     advance_next_raid_hauler, apply_homefront_direct_damage_in_space,
     despawn_homefront_balls_sync, ensure_contribution_fields, insert_scene_item_in_snap,
@@ -866,9 +866,7 @@ fn tick_single_homefront_instance_sync(ctx: &ServerContext, inst_id: i64, now: u
     }
     if let Some((sys_id, target_id, dmg)) = fx.werpost_attack {
         if apply_homefront_direct_damage_in_space(ctx, sys_id, target_id, dmg) {
-            with_mut_combat_ephemeral(ctx, |rt| {
-                rt.npc_entities.remove(&target_id);
-            });
+            remove_extended_npc(ctx, sys_id, target_id);
             let _ = ctx.db.try_with_mut_snapshot(|snap| -> Result<(), BridgeRpcError> {
                 if let Some(rec) = snap.dungeon_runtime.homefront_runtimes.get_mut(&inst_id) {
                     rec.spawned_ball_ids.retain(|&id| id != target_id);
@@ -925,13 +923,12 @@ fn tick_single_homefront_instance_sync(ctx: &ServerContext, inst_id: i64, now: u
     } = &pre.progress
     {
         if !wave_hostile_ball_ids.is_empty() {
-            let missing_ids: Vec<i64> = with_combat_ephemeral(ctx, |rt| {
-                wave_hostile_ball_ids
-                    .iter()
-                    .copied()
-                    .filter(|id| !rt.npc_entities.contains_key(id))
-                    .collect()
-            });
+            let live_npcs = extended_npcs_in_system(ctx, pre.solar_system_id);
+            let missing_ids: Vec<i64> = wave_hostile_ball_ids
+                .iter()
+                .copied()
+                .filter(|id| !live_npcs.iter().any(|e| e.ball_id == *id))
+                .collect();
             if !missing_ids.is_empty() {
                 if let Some(sys_h) = ctx.systems.get_handle(pre.solar_system_id) {
                     let view = sys_h.view();
