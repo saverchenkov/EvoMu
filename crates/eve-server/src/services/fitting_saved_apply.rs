@@ -7,6 +7,201 @@ use crate::router::{BoundObjectEntry, ServerContext};
 use eve_db::{InventoryFlag, SavedFittingRecord, TypeId};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, ClientError, PyRep, UserErrorKey};
+use eve_sde::classification::{cat_ids, is_station_id, is_structure_id};
+
+const MAX_BULK_FIT_SHIPS: usize = 30;
+const CORP_OFFICE_TYPE_ID: TypeId = 27;
+
+struct FitShipsKwargs {
+    ship_type_id: Option<u32>,
+    num_to_fit: Option<usize>,
+    fit_rigs: bool,
+    source_container_id: Option<i64>,
+    ship_name: Option<String>,
+    extra_cargo_totals: BTreeMap<TypeId, i64>,
+}
+
+fn validate_ship_type_in_sde(ctx: &ServerContext, rep: &PyRep) -> Result<u32, BridgeRpcError> {
+    let Some(tid) = rep
+        .as_i64()
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .filter(|tid| ctx.sde.types.get(tid).is_some_and(|t| t.category_id == cat_ids::SHIP))
+    else {
+        let msg = "FitShips requires a valid shipTypeID".to_string();
+        return Err(BridgeRpcError::with_client_error(
+            "InvalidFittingTarget",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
+    };
+    Ok(tid)
+}
+
+fn validate_custom_ship_name(rep: &PyRep) -> Result<Option<String>, BridgeRpcError> {
+    if matches!(rep, PyRep::None) {
+        return Ok(None);
+    }
+    let Some(raw) = rep.as_str() else {
+        let msg = "Expected string or None for name argument".to_string();
+        return Err(BridgeRpcError::with_client_error(
+            "InvalidArgument",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
+    };
+    let trimmed = raw.trim();
+    if trimmed.starts_with("courier_cargo:") {
+        let msg = "Courier cargo prefix is reserved".to_string();
+        return Err(BridgeRpcError::with_client_error(
+            "CustomNameNotAllowed",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
+    }
+    if trimmed.is_empty()
+        || trimmed.chars().count() > 32
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        let msg = "Ship custom name must be 1..=32 characters".to_string();
+        return Err(BridgeRpcError::with_client_error(
+            "InvalidLabel",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn parse_fit_ships_kwargs(
+    ctx: &ServerContext,
+    station_id: i64,
+    kwargs: &HashMap<String, PyRep>,
+) -> Result<FitShipsKwargs, BridgeRpcError> {
+    if let Some(loc_rep) = kwargs.get("itemLocationID").filter(|r| !matches!(r, PyRep::None)) {
+        let Some(loc_id) = loc_rep.as_i64().filter(|&v| v > 0) else {
+            let msg = "FitShips requires a valid itemLocationID".to_string();
+            return Err(BridgeRpcError::with_client_error(
+                "InvalidItemLocation",
+                msg.clone(),
+                ClientError::CustomInfo(msg),
+            ));
+        };
+        if loc_id != station_id {
+            let msg = format!(
+                "FitShips itemLocationID {loc_id} does not match docked station {station_id}"
+            );
+            return Err(BridgeRpcError::with_client_error(
+                "InvalidItemLocation",
+                msg.clone(),
+                ClientError::CustomInfo(msg),
+            ));
+        }
+    }
+
+    let ship_type_id = match kwargs.get("shipTypeID").filter(|r| !matches!(r, PyRep::None)) {
+        Some(rep) => Some(validate_ship_type_in_sde(ctx, rep)?),
+        None => None,
+    };
+
+    let num_to_fit = match kwargs.get("numToFit").filter(|r| !matches!(r, PyRep::None)) {
+        Some(rep) => {
+            let Some(count) = rep
+                .as_i64()
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|&n| (1..=MAX_BULK_FIT_SHIPS).contains(&n))
+            else {
+                let msg = format!("FitShips numToFit must be between 1 and {MAX_BULK_FIT_SHIPS}");
+                return Err(BridgeRpcError::with_client_error(
+                    "InvalidQuantity",
+                    msg.clone(),
+                    ClientError::CustomInfo(msg),
+                ));
+            };
+            Some(count)
+        }
+        None => None,
+    };
+
+    let fit_rigs = match kwargs.get("fitRigs") {
+        Some(rep) => parse_v24_fit_rigs_flag(rep)?,
+        None => true,
+    };
+
+    let source_container_id =
+        match kwargs.get("itemContainerID").filter(|r| !matches!(r, PyRep::None)) {
+            Some(rep) => {
+                let Some(cont_id) = rep.as_i64().filter(|&v| v > 0) else {
+                    let msg = "FitShips requires a valid itemContainerID".to_string();
+                    return Err(BridgeRpcError::with_client_error(
+                        "InvalidItemLocation",
+                        msg.clone(),
+                        ClientError::CustomInfo(msg),
+                    ));
+                };
+                Some(cont_id)
+            }
+            None => None,
+        };
+
+    let ship_name = match kwargs.get("name") {
+        Some(rep) => validate_custom_ship_name(rep)?,
+        None => None,
+    };
+
+    let mut extra_cargo_totals = BTreeMap::new();
+    if let Some(cargo_rep) = kwargs.get("cargoItemsByType") {
+        parse_v24_cargo_items_by_type(cargo_rep, &mut extra_cargo_totals)?;
+    }
+
+    Ok(FitShipsKwargs {
+        ship_type_id,
+        num_to_fit,
+        fit_rigs,
+        source_container_id,
+        ship_name,
+        extra_cargo_totals,
+    })
+}
+
+fn merge_cargo_totals_into_desired(
+    desired_items: &mut Vec<(TypeId, InventoryFlag, i32)>,
+    cargo_totals: &BTreeMap<TypeId, i64>,
+) -> Result<(), BridgeRpcError> {
+    for (&tid, &extra_qty_i64) in cargo_totals {
+        if extra_qty_i64 <= 0 {
+            continue;
+        }
+        if let Some((_, _, existing_qty)) = desired_items
+            .iter_mut()
+            .find(|(t, flag, _)| *t == tid && *flag == InventoryFlag::Cargo)
+        {
+            let combined = i64::from(*existing_qty)
+                .checked_add(extra_qty_i64)
+                .and_then(|v| i32::try_from(v).ok())
+                .ok_or_else(|| {
+                    let msg = format!("Cargo quantity overflow for typeID {tid}");
+                    BridgeRpcError::with_client_error(
+                        "InvalidQuantity",
+                        msg.clone(),
+                        ClientError::CustomInfo(msg),
+                    )
+                })?;
+            *existing_qty = combined;
+        } else {
+            let qty_i32 = i32::try_from(extra_qty_i64).map_err(|_| {
+                let msg = format!("Quantity {extra_qty_i64} exceeds i32 limit for typeID {tid}");
+                BridgeRpcError::with_client_error(
+                    "InvalidQuantity",
+                    msg.clone(),
+                    ClientError::CustomInfo(msg),
+                )
+            })?;
+            desired_items.push((tid, InventoryFlag::Cargo, qty_i32));
+        }
+    }
+    Ok(())
+}
 
 pub async fn handle_fit_ships(
     ctx: &ServerContext,
@@ -19,55 +214,145 @@ pub async fn handle_fit_ships(
         Err(e) => return Some(Err(e)),
     };
     let Some(station_id) = session.station_id.or(session.structure_id) else {
-        return Some(Err(BridgeRpcError {
-            code: "NotDocked".into(),
-            message: "Fitting from saved fitting requires being docked".into(),
-            client_error: None,
-        }));
+        let msg = "Fitting from saved fitting requires being docked".to_string();
+        return Some(Err(BridgeRpcError::with_client_error(
+            "NotDocked",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        )));
     };
-    if station_id < 1_000_000_000_000
+    if !is_structure_id(station_id)
         && !crate::services::station_structure::npc_station_offers_service(&ctx.sde, station_id, 17)
     {
-        return Some(Err(BridgeRpcError {
-            code: "StationServiceUnavailable".into(),
-            message: format!("Station {station_id} does not offer fitting facilities"),
-            client_error: None,
-        }));
+        let msg = format!("Station {station_id} does not offer fitting facilities");
+        return Some(Err(BridgeRpcError::with_client_error(
+            "StationServiceUnavailable",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        )));
     }
+
+    let parsed_kw = match parse_fit_ships_kwargs(ctx, station_id, kwargs) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+
+    let (pos_first, pos_second) = match args {
+        [first, second, ..] => (Some(first), Some(second)),
+        [first] => (Some(first), None),
+        [] => (None, None),
+    };
+    let first_is_ship_seq = matches!(pos_first, Some(PyRep::List(_) | PyRep::Tuple(_)));
     let mut target_ship_ids: Vec<i64> = Vec::new();
-    if let Some(PyRep::List(list) | PyRep::Tuple(list)) = args.first() {
+    if let Some(PyRep::List(list) | PyRep::Tuple(list)) = pos_first {
         if list.iter().all(|el| el.as_i64().is_some()) {
             target_ship_ids.extend(list.iter().filter_map(|el| el.as_i64()));
         }
     }
     if target_ship_ids.is_empty() {
-        if let Some(sid) = kwargs
-            .get("shipID")
-            .and_then(|v| v.as_i64())
-            .or(session.ship_id)
-        {
+        if let Some(ship_rep) = kwargs.get("shipID").filter(|r| !matches!(r, PyRep::None)) {
+            let Some(sid) = ship_rep.as_i64().filter(|&v| v > 0) else {
+                let msg = "FitShips shipID must be a positive integer".to_string();
+                return Some(Err(BridgeRpcError::with_client_error(
+                    "InvalidFittingTarget",
+                    msg.clone(),
+                    ClientError::CustomInfo(msg),
+                )));
+            };
             target_ship_ids.push(sid);
         }
     }
     target_ship_ids.sort_unstable();
     target_ship_ids.dedup();
-    let fitting_id_opt = if args.len() >= 2 && !target_ship_ids.is_empty() {
-        args.get(1).and_then(|a| a.as_i64())
+    if !target_ship_ids.is_empty() {
+        if let Some(limit) = parsed_kw.num_to_fit {
+            target_ship_ids.truncate(limit);
+        }
+    }
+
+    let auto_select_ship_type_and_limit = if target_ship_ids.is_empty() {
+        if let Some(ship_type_id) = parsed_kw.ship_type_id {
+            Some((ship_type_id, parsed_kw.num_to_fit.unwrap_or(1)))
+        } else if let Some(sid) = session.ship_id {
+            target_ship_ids.push(sid);
+            None
+        } else {
+            let msg = "FitShips requires a target ship or shipTypeID".to_string();
+            return Some(Err(BridgeRpcError::with_client_error(
+                "ShipNotFound",
+                msg.clone(),
+                ClientError::CustomInfo(msg),
+            )));
+        }
     } else {
-        args.first()
-            .and_then(|a| a.as_i64())
-            .or_else(|| kwargs.get("fittingID").and_then(|v| v.as_i64()))
+        None
+    };
+
+    let kw_fitting_id = match kwargs.get("fittingID").filter(|r| !matches!(r, PyRep::None)) {
+        Some(rep) => {
+            let Some(fid) = rep.as_i64() else {
+                let msg = "FitShips fittingID must be an integer".to_string();
+                return Some(Err(BridgeRpcError::with_client_error(
+                    "InvalidArgument",
+                    msg.clone(),
+                    ClientError::CustomInfo(msg),
+                )));
+            };
+            Some(fid)
+        }
+        None => None,
+    };
+    let fitting_id_opt = if first_is_ship_seq && pos_second.is_some() {
+        pos_second.and_then(|a| a.as_i64()).or(kw_fitting_id)
+    } else {
+        pos_first.and_then(|a| a.as_i64()).or(kw_fitting_id)
     };
 
     let mut desired_items: Vec<(TypeId, InventoryFlag, i32)> = Vec::new();
-    let mut expected_ship_type_id: Option<u32> = None;
-    if let Some(fid) = fitting_id_opt {
+    let mut expected_ship_type_id = parsed_kw.ship_type_id;
+    let mut merged_v24_cargo = false;
+
+    if let Some(fit_info_rep) = kwargs.get("fitInfo").filter(|r| !matches!(r, PyRep::None)) {
+        let is_kv_like = extract_keyval_entries(fit_info_rep).is_some_and(|kv| {
+            kv.is_empty() || V24_FIT_KV_KEYS.iter().any(|k| kv.contains_key(*k))
+        });
+        if is_kv_like {
+            let cargo_rep = kwargs.get("cargoItemsByType").unwrap_or(&PyRep::None);
+            desired_items = match build_v24_desired_items_for_fit_ships(
+                fit_info_rep,
+                cargo_rep,
+                parsed_kw.fit_rigs,
+            ) {
+                Ok(items) => items,
+                Err(e) => return Some(Err(e)),
+            };
+            merged_v24_cargo = true;
+        } else if let PyRep::List(entries) | PyRep::Tuple(entries) = fit_info_rep {
+            desired_items = match decode_legacy_fit_data_for_target(
+                ctx,
+                target_ship_ids.first().copied(),
+                expected_ship_type_id,
+                entries,
+            ) {
+                Ok(items) => items,
+                Err(e) => return Some(Err(e)),
+            };
+        } else {
+            let msg = "Expected KeyVal or item sequence for fitInfo".to_string();
+            return Some(Err(BridgeRpcError::with_client_error(
+                "InvalidArgument",
+                msg.clone(),
+                ClientError::CustomInfo(msg),
+            )));
+        }
+    } else if let Some(fid) = fitting_id_opt {
         let Some(saved) = ctx.db.with_snapshot(|s| s.saved_fittings.get(&fid).cloned()) else {
-            return Some(Err(BridgeRpcError {
-                code: "FittingNotFound".into(),
-                message: format!("Fitting {fid} not found"),
-                client_error: None,
-            }));
+            let msg = format!("Fitting {fid} not found");
+            return Some(Err(BridgeRpcError::with_client_error(
+                "FittingNotFound",
+                msg.clone(),
+                ClientError::CustomInfo(msg),
+            )));
         };
         let authorized = saved.owner_id == char_id
             || session
@@ -78,75 +363,83 @@ pub async fn handle_fit_ships(
                 .is_some_and(|aid| aid > 0 && saved.owner_id == aid)
             || crate::services::inventory_fitting::fitting_mgr_service::is_community_fitting_owner(saved.owner_id);
         if !authorized {
-            return Some(Err(BridgeRpcError {
-                code: "AccessDenied".into(),
-                message: format!("Not authorized to access fitting {fid}"),
-                client_error: None,
-            }));
+            let msg = format!("Not authorized to access fitting {fid}");
+            return Some(Err(BridgeRpcError::with_client_error(
+                "AccessDenied",
+                msg,
+                ClientError::user(UserErrorKey::AccessDenied),
+            )));
+        }
+        if saved.ship_type_id > 0 {
+            if let Some(kw_ship_type) = expected_ship_type_id {
+                if kw_ship_type != saved.ship_type_id {
+                    let msg = "ShipTypeMismatch".to_string();
+                    return Some(Err(BridgeRpcError::with_client_error(
+                        "UserError",
+                        msg.clone(),
+                        ClientError::CustomInfo(msg),
+                    )));
+                }
+            } else {
+                expected_ship_type_id = Some(saved.ship_type_id);
+            }
         }
         desired_items = saved.items;
-        if saved.ship_type_id > 0 {
-            expected_ship_type_id = Some(saved.ship_type_id);
+    } else {
+        if let Some(fit_kw) = kwargs.get("fitData").filter(|r| !matches!(r, PyRep::None)) {
+            if !matches!(fit_kw, PyRep::List(_) | PyRep::Tuple(_)) {
+                let msg = "Expected list or tuple for fitData".to_string();
+                return Some(Err(BridgeRpcError::with_client_error(
+                    "InvalidArgument",
+                    msg.clone(),
+                    ClientError::CustomInfo(msg),
+                )));
+            }
         }
-    }
-    if desired_items.is_empty() {
         let fit_data_arg = kwargs
             .get("fitData")
-            .or_else(|| args.get(1))
-            .or_else(|| args.first());
-        if let Some(PyRep::List(list) | PyRep::Tuple(list)) = fit_data_arg {
-            for el in list {
-                if let PyRep::Tuple(seq) | PyRep::List(seq) = el {
-                    if let (Some(tid), Some(flg)) = (
-                        seq.first().and_then(|v| v.as_i64()),
-                        seq.get(1).and_then(|v| v.as_i64()),
-                    ) {
-                        let Ok(u16_flg) = u16::try_from(flg) else {
-                            return Some(Err(BridgeRpcError {
-                                code: "InvalidFittingFlag".into(),
-                                message: format!("Invalid flag {flg}"),
-                                client_error: None,
-                            }));
-                        };
-                        let is_allowed_flag = matches!(
-                            u16_flg,
-                            5 | 87 | 11..=34 | 92..=94 | 125..=132 | 158 | 133..=151 | 177 | 179 | 181 | 182 | 185
-                        );
-                        if !is_allowed_flag {
-                            return Some(Err(BridgeRpcError {
-                                code: "InvalidFittingFlag".into(),
-                                message: format!("Flag {flg} is not a valid fitting destination"),
-                                client_error: None,
-                            }));
-                        }
-                        let qty_i64 = seq.get(2).and_then(|v| v.as_i64()).unwrap_or(1);
-                        let Ok(qty) = i32::try_from(qty_i64) else {
-                            return Some(Err(BridgeRpcError {
-                                code: "InvalidQuantity".into(),
-                                message: format!("Invalid quantity {qty_i64}"),
-                                client_error: None,
-                            }));
-                        };
-                        desired_items.push((
-                            tid as TypeId,
-                            InventoryFlag::from_u16(u16_flg),
-                            qty.max(1),
-                        ));
-                    }
-                }
-            }
+            .or(pos_second)
+            .or(pos_first);
+        if let Some(PyRep::List(entries) | PyRep::Tuple(entries)) = fit_data_arg {
+            desired_items = match decode_legacy_fit_data_for_target(
+                ctx,
+                target_ship_ids.first().copied(),
+                expected_ship_type_id,
+                entries,
+            ) {
+                Ok(items) => items,
+                Err(e) => return Some(Err(e)),
+            };
+        }
+    }
+
+    if !parsed_kw.fit_rigs {
+        desired_items.retain(|&(_, flag, _)| !(92..=99).contains(&(flag as u16)));
+    }
+    if !merged_v24_cargo && !parsed_kw.extra_cargo_totals.is_empty() {
+        if let Err(e) =
+            merge_cargo_totals_into_desired(&mut desired_items, &parsed_kw.extra_cargo_totals)
+        {
+            return Some(Err(e));
         }
     }
 
     let (_fitted_count, missing, _moved_items, failed_ship_id) =
-        match validate_and_apply_fitting_with_failed_ship(
+        match validate_and_apply_fitting_with_options(
             ctx,
             char_id,
             station_id,
             &target_ship_ids,
             expected_ship_type_id,
             &desired_items,
-            false,
+            FitApplyOptions {
+                emit_single_item_change: false,
+                preferred_items_by_type: None,
+                source_container_id: parsed_kw.source_container_id,
+                active_session_ship_id: session.ship_id,
+                auto_select_ship_type_and_limit,
+                ship_name: parsed_kw.ship_name.as_deref(),
+            },
         ) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
@@ -170,6 +463,10 @@ pub async fn handle_fit_ships(
 pub(crate) struct FitApplyOptions<'a> {
     pub emit_single_item_change: bool,
     pub preferred_items_by_type: Option<&'a HashMap<TypeId, Vec<i64>>>,
+    pub source_container_id: Option<i64>,
+    pub active_session_ship_id: Option<i64>,
+    pub auto_select_ship_type_and_limit: Option<(TypeId, usize)>,
+    pub ship_name: Option<&'a str>,
 }
 
 const V24_FIT_KV_KEYS: &[&str] = &[
@@ -306,54 +603,100 @@ fn parse_v24_items_to_fit(rep: &PyRep) -> Result<HashMap<TypeId, Vec<i64>>, Brid
     Ok(by_type)
 }
 
+fn accumulate_type_qty_entry(
+    tid_i64: i64,
+    qty_rep: &PyRep,
+    totals: &mut BTreeMap<TypeId, i64>,
+) -> Result<(), BridgeRpcError> {
+    let Some(tid) = u32::try_from(tid_i64).ok().filter(|&v| v > 0) else {
+        let msg = format!("Invalid typeID {tid_i64}");
+        return Err(BridgeRpcError::with_client_error(
+            "ItemNotFound",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
+    };
+    let Some(qty) = qty_rep.as_i64() else {
+        let msg = format!("Invalid quantity for typeID {tid}");
+        return Err(BridgeRpcError::with_client_error(
+            "InvalidQuantity",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
+    };
+    if qty < 0 {
+        let msg = format!("Invalid negative quantity {qty} for typeID {tid}");
+        return Err(BridgeRpcError::with_client_error(
+            "InvalidQuantity",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
+    }
+    if qty == 0 {
+        return Ok(());
+    }
+    let next = totals
+        .get(&tid)
+        .copied()
+        .unwrap_or(0)
+        .checked_add(qty)
+        .ok_or_else(|| {
+            let msg = format!("Quantity overflow for typeID {tid}");
+            BridgeRpcError::with_client_error(
+                "InvalidQuantity",
+                msg.clone(),
+                ClientError::CustomInfo(msg),
+            )
+        })?;
+    totals.insert(tid, next);
+    Ok(())
+}
+
 fn parse_v24_type_qty_dict(
     rep: &PyRep,
     totals: &mut BTreeMap<TypeId, i64>,
 ) -> Result<(), BridgeRpcError> {
     for (tid_i64, qty_rep) in extract_int_keyed_pairs(rep)? {
-        let Some(tid) = u32::try_from(tid_i64).ok().filter(|&v| v > 0) else {
-            let msg = format!("Invalid typeID {tid_i64}");
-            return Err(BridgeRpcError::with_client_error(
-                "ItemNotFound",
-                msg.clone(),
-                ClientError::CustomInfo(msg),
-            ));
-        };
-        let Some(qty) = qty_rep.as_i64() else {
-            let msg = format!("Invalid quantity for typeID {tid}");
-            return Err(BridgeRpcError::with_client_error(
-                "InvalidQuantity",
-                msg.clone(),
-                ClientError::CustomInfo(msg),
-            ));
-        };
-        if qty < 0 {
-            let msg = format!("Invalid negative quantity {qty} for typeID {tid}");
-            return Err(BridgeRpcError::with_client_error(
-                "InvalidQuantity",
-                msg.clone(),
-                ClientError::CustomInfo(msg),
-            ));
-        }
-        if qty == 0 {
-            continue;
-        }
-        let next = totals
-            .get(&tid)
-            .copied()
-            .unwrap_or(0)
-            .checked_add(qty)
-            .ok_or_else(|| {
-                let msg = format!("Quantity overflow for typeID {tid}");
-                BridgeRpcError::with_client_error(
-                    "InvalidQuantity",
-                    msg.clone(),
-                    ClientError::CustomInfo(msg),
-                )
-            })?;
-        totals.insert(tid, next);
+        accumulate_type_qty_entry(tid_i64, qty_rep, totals)?;
     }
     Ok(())
+}
+
+fn parse_v24_cargo_items_by_type(
+    rep: &PyRep,
+    totals: &mut BTreeMap<TypeId, i64>,
+) -> Result<(), BridgeRpcError> {
+    if let PyRep::List(entries) | PyRep::Tuple(entries) = rep {
+        for entry in entries {
+            let (PyRep::Tuple(pair) | PyRep::List(pair)) = entry else {
+                let msg = "Expected (typeID, qty) pairs in cargoItemsByType".to_string();
+                return Err(BridgeRpcError::with_client_error(
+                    "InvalidArgument",
+                    msg.clone(),
+                    ClientError::CustomInfo(msg),
+                ));
+            };
+            let [tid_rep, qty_rep] = pair.as_slice() else {
+                let msg = "Expected 2-element (typeID, qty) pairs in cargoItemsByType".to_string();
+                return Err(BridgeRpcError::with_client_error(
+                    "InvalidArgument",
+                    msg.clone(),
+                    ClientError::CustomInfo(msg),
+                ));
+            };
+            let Some(tid_i64) = tid_rep.as_i64() else {
+                let msg = "Expected integer typeID in cargoItemsByType".to_string();
+                return Err(BridgeRpcError::with_client_error(
+                    "InvalidArgument",
+                    msg.clone(),
+                    ClientError::CustomInfo(msg),
+                ));
+            };
+            accumulate_type_qty_entry(tid_i64, qty_rep, totals)?;
+        }
+        return Ok(());
+    }
+    parse_v24_type_qty_dict(rep, totals)
 }
 
 fn parse_v24_fit_rigs_flag(rep: &PyRep) -> Result<bool, BridgeRpcError> {
@@ -407,13 +750,19 @@ fn append_bay_deltas(
     Ok(())
 }
 
-fn build_v24_desired_items(
-    ctx: &ServerContext,
-    ship_id: i64,
+struct ParsedV24FitKeyVal {
+    modules_by_flag: Vec<(u16, InventoryFlag, TypeId)>,
+    cargo_totals: BTreeMap<TypeId, i64>,
+    drone_totals: BTreeMap<TypeId, i64>,
+    fighter_totals: BTreeMap<TypeId, i64>,
+}
+
+fn parse_v24_fit_keyval(
     fit_kv_rep: &PyRep,
     cargo_rep: &PyRep,
     fit_rigs: bool,
-) -> Result<Vec<(TypeId, InventoryFlag, i32)>, BridgeRpcError> {
+    allow_cargo_pairs: bool,
+) -> Result<ParsedV24FitKeyVal, BridgeRpcError> {
     let Some(kv_fields) = extract_keyval_entries(fit_kv_rep) else {
         let msg = "Expected KeyVal or Dict for fittingObjKeyVal".to_string();
         return Err(BridgeRpcError::with_client_error(
@@ -466,16 +815,16 @@ fn build_v24_desired_items(
     modules_by_flag.sort_by_key(|&(f, _, _)| f);
 
     let mut cargo_totals: BTreeMap<TypeId, i64> = BTreeMap::new();
-    for key in [
-        "chargesByType",
-        "iceByType",
-        "implantsByTypeID",
-    ] {
+    for key in ["chargesByType", "iceByType", "implantsByTypeID"] {
         if let Some(&sub_rep) = kv_fields.get(key) {
             parse_v24_type_qty_dict(sub_rep, &mut cargo_totals)?;
         }
     }
-    parse_v24_type_qty_dict(cargo_rep, &mut cargo_totals)?;
+    if allow_cargo_pairs {
+        parse_v24_cargo_items_by_type(cargo_rep, &mut cargo_totals)?;
+    } else {
+        parse_v24_type_qty_dict(cargo_rep, &mut cargo_totals)?;
+    }
 
     let mut drone_totals: BTreeMap<TypeId, i64> = BTreeMap::new();
     if let Some(&sub_rep) = kv_fields.get("dronesByType") {
@@ -487,11 +836,69 @@ fn build_v24_desired_items(
         parse_v24_type_qty_dict(sub_rep, &mut fighter_totals)?;
     }
 
+    Ok(ParsedV24FitKeyVal {
+        modules_by_flag,
+        cargo_totals,
+        drone_totals,
+        fighter_totals,
+    })
+}
+
+fn build_v24_desired_items_for_fit_ships(
+    fit_kv_rep: &PyRep,
+    cargo_rep: &PyRep,
+    fit_rigs: bool,
+) -> Result<Vec<(TypeId, InventoryFlag, i32)>, BridgeRpcError> {
+    let parsed = parse_v24_fit_keyval(fit_kv_rep, cargo_rep, fit_rigs, true)?;
+    let mut desired_items = Vec::with_capacity(
+        parsed.modules_by_flag.len()
+            + parsed.cargo_totals.len()
+            + parsed.drone_totals.len()
+            + parsed.fighter_totals.len(),
+    );
+    for &(_flag_u16, inv_flag, tid) in &parsed.modules_by_flag {
+        desired_items.push((tid, inv_flag, 1));
+    }
+    for (flag, totals) in [
+        (InventoryFlag::Cargo, &parsed.cargo_totals),
+        (InventoryFlag::DroneBay, &parsed.drone_totals),
+        (InventoryFlag::FighterBay, &parsed.fighter_totals),
+    ] {
+        for (&tid, &qty_i64) in totals {
+            if qty_i64 <= 0 {
+                continue;
+            }
+            let Ok(qty) = i32::try_from(qty_i64) else {
+                let msg = format!("Quantity {qty_i64} exceeds i32 limit for typeID {tid}");
+                return Err(BridgeRpcError::with_client_error(
+                    "InvalidQuantity",
+                    msg.clone(),
+                    ClientError::CustomInfo(msg),
+                ));
+            };
+            desired_items.push((tid, flag, qty));
+        }
+    }
+    Ok(desired_items)
+}
+
+fn build_v24_desired_items(
+    ctx: &ServerContext,
+    ship_id: i64,
+    fit_kv_rep: &PyRep,
+    cargo_rep: &PyRep,
+    fit_rigs: bool,
+) -> Result<Vec<(TypeId, InventoryFlag, i32)>, BridgeRpcError> {
+    let parsed = parse_v24_fit_keyval(fit_kv_rep, cargo_rep, fit_rigs, false)?;
+
     ctx.db.with_snapshot(|snap| {
         let mut desired_items = Vec::with_capacity(
-            modules_by_flag.len() + cargo_totals.len() + drone_totals.len() + fighter_totals.len(),
+            parsed.modules_by_flag.len()
+                + parsed.cargo_totals.len()
+                + parsed.drone_totals.len()
+                + parsed.fighter_totals.len(),
         );
-        for &(_flag_u16, inv_flag, tid) in &modules_by_flag {
+        for &(_flag_u16, inv_flag, tid) in &parsed.modules_by_flag {
             // V24 `Fitting.__init__` includes modules already fitted on `shipInv` in
             // `modulesByFlag`. Skip slots already fitted with the exact desired `typeID`
             // so partial fits succeed cleanly without double-counting limits.
@@ -505,9 +912,27 @@ fn build_v24_desired_items(
                 desired_items.push((tid, inv_flag, 1));
             }
         }
-        append_bay_deltas(snap, ship_id, InventoryFlag::Cargo, &cargo_totals, &mut desired_items)?;
-        append_bay_deltas(snap, ship_id, InventoryFlag::DroneBay, &drone_totals, &mut desired_items)?;
-        append_bay_deltas(snap, ship_id, InventoryFlag::FighterBay, &fighter_totals, &mut desired_items)?;
+        append_bay_deltas(
+            snap,
+            ship_id,
+            InventoryFlag::Cargo,
+            &parsed.cargo_totals,
+            &mut desired_items,
+        )?;
+        append_bay_deltas(
+            snap,
+            ship_id,
+            InventoryFlag::DroneBay,
+            &parsed.drone_totals,
+            &mut desired_items,
+        )?;
+        append_bay_deltas(
+            snap,
+            ship_id,
+            InventoryFlag::FighterBay,
+            &parsed.fighter_totals,
+            &mut desired_items,
+        )?;
         Ok(desired_items)
     })
 }
@@ -517,29 +942,46 @@ fn decode_legacy_fit_data(
     ship_id: i64,
     entries: &[PyRep],
 ) -> Result<Vec<(TypeId, InventoryFlag, i32)>, BridgeRpcError> {
+    decode_legacy_fit_data_for_target(ctx, Some(ship_id), None, entries)
+}
+
+fn decode_legacy_fit_data_for_target(
+    ctx: &ServerContext,
+    ship_id_opt: Option<i64>,
+    ship_type_override: Option<u32>,
+    entries: &[PyRep],
+) -> Result<Vec<(TypeId, InventoryFlag, i32)>, BridgeRpcError> {
     let (mut occupied_slots, low_cap, med_cap, hi_cap, rig_cap, sub_cap) =
         ctx.db.with_snapshot(|snap| {
             let mut occ = HashSet::<u16>::new();
-            let ship_type_id = snap.items.get(&ship_id).map(|s| s.type_id).unwrap_or(0);
-            for it in snap.items.values() {
-                if it.location_id == ship_id
-                    && matches!(it.flag as u16, 11..=34 | 92..=94 | 125..=132)
-                    && ctx.sde.types.get(&it.type_id).map(|t| t.category_id) != Some(8)
-                {
-                    occ.insert(it.flag as u16);
+            let resolved_ship_id = ship_id_opt.unwrap_or(0);
+            let ship_type_id = ship_id_opt
+                .and_then(|sid| snap.items.get(&sid).map(|s| s.type_id))
+                .or(ship_type_override)
+                .unwrap_or(0);
+            if resolved_ship_id > 0 {
+                for it in snap.items.values() {
+                    if it.location_id == resolved_ship_id
+                        && matches!(it.flag as u16, 11..=34 | 92..=94 | 125..=132)
+                        && ctx.sde.types.get(&it.type_id).map(|t| t.category_id) != Some(8)
+                    {
+                        occ.insert(it.flag as u16);
+                    }
                 }
             }
             let mut engine =
-                eve_dogma::ShipFittingEngine::from_sde(ship_id, ship_type_id, &ctx.sde);
-            for it in snap.items.values() {
-                if it.location_id == ship_id && matches!(it.flag as u16, 125..=132) {
-                    let _ = engine.fit_module_with_state(
-                        it.item_id,
-                        it.type_id,
-                        it.flag as u16,
-                        true,
-                        &ctx.sde,
-                    );
+                eve_dogma::ShipFittingEngine::from_sde(resolved_ship_id, ship_type_id, &ctx.sde);
+            if resolved_ship_id > 0 {
+                for it in snap.items.values() {
+                    if it.location_id == resolved_ship_id && matches!(it.flag as u16, 125..=132) {
+                        let _ = engine.fit_module_with_state(
+                            it.item_id,
+                            it.type_id,
+                            it.flag as u16,
+                            true,
+                            &ctx.sde,
+                        );
+                    }
                 }
             }
             let low = engine
@@ -727,7 +1169,7 @@ pub(crate) fn handle_invbroker_fit_fitting(
             ClientError::user(UserErrorKey::MustBeDocked),
         ));
     };
-    if station_id < 1_000_000_000_000
+    if !is_structure_id(station_id)
         && !crate::services::station_structure::npc_station_offers_service(
             &ctx.sde,
             station_id,
@@ -900,6 +1342,7 @@ pub(crate) fn handle_invbroker_fit_fitting(
             FitApplyOptions {
                 emit_single_item_change: true,
                 preferred_items_by_type: Some(pref),
+                ..Default::default()
             },
         )?
         .1
@@ -968,8 +1411,1075 @@ pub(crate) fn validate_and_apply_fitting_with_failed_ship(
         FitApplyOptions {
             emit_single_item_change,
             preferred_items_by_type: None,
+            ..Default::default()
         },
     )
+}
+
+fn has_corp_office_ancestor_in_snap(
+    sde: &eve_sde::SdeRegistry,
+    snap: &eve_db::WorldStateSnapshot,
+    corp_id: i64,
+    item_id: i64,
+) -> bool {
+    let Some(item) = snap.items.get(&item_id) else {
+        return false;
+    };
+    let mut cur_loc = item.location_id;
+    for _ in 0..8 {
+        if is_station_id(sde, cur_loc)
+            || is_structure_id(cur_loc)
+            || snap.structures.contains_key(&cur_loc)
+        {
+            break;
+        }
+        let Some(parent) = snap.items.get(&cur_loc) else {
+            break;
+        };
+        if parent.owner_id != corp_id {
+            break;
+        }
+        if parent.type_id == CORP_OFFICE_TYPE_ID {
+            return true;
+        }
+        cur_loc = parent.location_id;
+    }
+    false
+}
+
+fn validate_corp_take_at_root_in_snap(
+    snap: &eve_db::WorldStateSnapshot,
+    char_id: i64,
+    corp_id: i64,
+    root_loc: i64,
+    root_flag: InventoryFlag,
+    inside_container: bool,
+) -> Result<(), BridgeRpcError> {
+    if root_loc > 0 && !snap.has_structure_acl_access(root_loc, char_id) {
+        let msg = format!("Character {char_id} lacks structure ACL access at {root_loc}");
+        return Err(BridgeRpcError::with_client_error(
+            "DestinationAccessDenied",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
+    }
+    if !snap
+        .corporations
+        .get(&corp_id)
+        .is_some_and(|c| !eve_db::is_excluded_corp_member(c, char_id))
+    {
+        let msg = format!("Character {char_id} is not an active member of corporation {corp_id}");
+        return Err(BridgeRpcError::with_client_error(
+            "CorpRoleDenied",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
+    }
+    let (is_ceo, role_mask) = eve_db::corp_actor::effective_corp_roles_promoted_only(
+        snap,
+        corp_id,
+        char_id,
+        Some(root_loc),
+    );
+    if is_ceo || eve_db::corp_roles::has_role(role_mask, eve_db::corp_roles::ROLE_DIRECTOR) {
+        return Ok(());
+    }
+    if let Some(div_idx) = eve_db::corp_division_from_flag(root_flag) {
+        if !eve_db::corp_roles::has_role(
+            role_mask,
+            eve_db::corp_roles::ROLE_HANGAR_CAN_TAKE[div_idx],
+        ) {
+            let msg = format!(
+                "Character {char_id} lacks corporation hangar division {} take role",
+                div_idx + 1
+            );
+            return Err(BridgeRpcError::with_client_error(
+                "CorpRoleDenied",
+                msg.clone(),
+                ClientError::CustomInfo(msg),
+            ));
+        }
+        if inside_container
+            && !eve_db::corp_roles::has_role(
+                role_mask,
+                eve_db::corp_roles::ROLE_CONTAINER_CAN_TAKE[div_idx],
+            )
+        {
+            let msg = format!(
+                "Character {char_id} lacks corporation hangar division {} container take role",
+                div_idx + 1
+            );
+            return Err(BridgeRpcError::with_client_error(
+                "CorpRoleDenied",
+                msg.clone(),
+                ClientError::CustomInfo(msg),
+            ));
+        }
+        return Ok(());
+    }
+    if matches!(
+        root_flag,
+        InventoryFlag::Deliveries
+            | InventoryFlag::CorpDeliveries
+            | InventoryFlag::CapsuleerDeliveries
+    ) {
+        let deliveries_roles = eve_db::corp_roles::ROLE_DELIVERIES_HANGAR_TAKE
+            | eve_db::corp_roles::ROLE_FACTORY_MANAGER
+            | eve_db::corp_roles::ROLE_TRADER;
+        if (role_mask & deliveries_roles) == 0 {
+            let msg =
+                format!("Character {char_id} lacks role to take from corporation deliveries");
+            return Err(BridgeRpcError::with_client_error(
+                "CorpRoleDenied",
+                msg.clone(),
+                ClientError::CustomInfo(msg),
+            ));
+        }
+        if inside_container
+            && !eve_db::corp_roles::has_role(
+                role_mask,
+                eve_db::corp_roles::ROLE_DELIVERIES_HANGAR_CONTAINER_TAKE,
+            )
+        {
+            let msg = format!(
+                "Character {char_id} lacks corporation deliveries container take role"
+            );
+            return Err(BridgeRpcError::with_client_error(
+                "CorpRoleDenied",
+                msg.clone(),
+                ClientError::CustomInfo(msg),
+            ));
+        }
+        return Ok(());
+    }
+    let msg = format!(
+        "Director or CEO role required to take corporation item from flag {:?}",
+        root_flag
+    );
+    Err(BridgeRpcError::with_client_error(
+        "CorpRoleDenied",
+        msg.clone(),
+        ClientError::CustomInfo(msg),
+    ))
+}
+
+fn validate_corp_item_take_access_in_snap(
+    sde: &eve_sde::SdeRegistry,
+    snap: &eve_db::WorldStateSnapshot,
+    char_id: i64,
+    corp_id: i64,
+    item: &eve_db::InventoryItemRecord,
+    treat_target_as_container: bool,
+) -> Result<(), BridgeRpcError> {
+    crate::services::fitting_containers_ships::check_item_lock_impound_asset_safety_in_snap(
+        snap, item,
+    )?;
+    let (mut root_loc, mut root_flag) = (item.location_id, item.flag);
+    let mut inside_container = treat_target_as_container;
+    for _ in 0..8 {
+        if is_station_id(sde, root_loc)
+            || is_structure_id(root_loc)
+            || snap.structures.contains_key(&root_loc)
+        {
+            break;
+        }
+        let Some(parent) = snap.items.get(&root_loc) else {
+            break;
+        };
+        if parent.owner_id != corp_id {
+            break;
+        }
+        if parent.type_id == CORP_OFFICE_TYPE_ID {
+            // Stop at corp offices (type_id 27) after resolving station/structure location so
+            // root_flag preserves the CorpSAG division instead of the office's Hangar flag.
+            root_loc = parent.location_id;
+            break;
+        }
+        inside_container = true;
+        root_loc = parent.location_id;
+        root_flag = parent.flag;
+    }
+    validate_corp_take_at_root_in_snap(
+        snap,
+        char_id,
+        corp_id,
+        root_loc,
+        root_flag,
+        inside_container,
+    )
+}
+
+fn validate_source_container_in_snap(
+    ctx: &ServerContext,
+    snap: &eve_db::WorldStateSnapshot,
+    char_id: i64,
+    station_id: i64,
+    cont_id: i64,
+) -> Result<i64, BridgeRpcError> {
+    let Some(cont) = snap.items.get(&cont_id) else {
+        let msg = format!("Source container {cont_id} not found");
+        return Err(BridgeRpcError::with_client_error(
+            "ItemNotFound",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
+    };
+    let grp = ctx.sde.types.get(&cont.type_id).map(|t| t.group_id).unwrap_or(0);
+    if !cont.singleton
+        || !crate::services::fitting_containers_ships::is_container_group(grp, cont.type_id)
+    {
+        let msg = format!("Item {cont_id} is not an assembled container");
+        return Err(BridgeRpcError::with_client_error(
+            "NotAContainer",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
+    }
+    crate::services::fitting_containers_ships::check_item_lock_impound_asset_safety_in_snap(
+        snap, cont,
+    )?;
+    if snap.is_item_in_alsc_lock(cont_id) {
+        let msg = format!("Source container {cont_id} is locked in an ALSC");
+        return Err(BridgeRpcError::with_client_error(
+            "ALSCItemLocked",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
+    }
+    if !snap.has_structure_acl_access(station_id, char_id) {
+        let msg = format!("Character {char_id} lacks structure ACL access at {station_id}");
+        return Err(BridgeRpcError::with_client_error(
+            "DestinationAccessDenied",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
+    }
+    crate::services::fitting_containers_ships::validate_container_password_in_snap(
+        snap, cont_id, char_id, None, true,
+    )?;
+
+    let caller_corp = snap
+        .characters
+        .get(&char_id)
+        .map(|c| c.corporation_id)
+        .filter(|&cid| cid > 0)
+        .unwrap_or(0);
+    let valid_player_corp = caller_corp > 0
+        && !eve_db::is_npc_corporation(&ctx.sde, caller_corp)
+        && snap
+            .corporations
+            .get(&caller_corp)
+            .is_some_and(|c| !eve_db::is_excluded_corp_member(c, char_id));
+    let at_station_corp_office = valid_player_corp
+        && snap.items.get(&cont.location_id).is_some_and(|off| {
+            off.type_id == CORP_OFFICE_TYPE_ID
+                && off.owner_id == caller_corp
+                && off.location_id == station_id
+        });
+    let is_corp_sag_flag = eve_db::corp_division_from_flag(cont.flag).is_some();
+
+    if valid_player_corp && cont.owner_id == caller_corp {
+        if !(cont.location_id == station_id || at_station_corp_office) {
+            let msg = format!("Source container {cont_id} is not at station {station_id}");
+            return Err(BridgeRpcError::with_client_error(
+                "InvalidItemLocation",
+                msg.clone(),
+                ClientError::CustomInfo(msg),
+            ));
+        }
+        validate_corp_item_take_access_in_snap(&ctx.sde, snap, char_id, caller_corp, cont, true)?;
+        return Ok(caller_corp);
+    }
+
+    if cont.owner_id == char_id {
+        if cont.location_id == station_id && cont.flag == InventoryFlag::Hangar {
+            return Ok(char_id);
+        }
+        if valid_player_corp
+            && is_corp_sag_flag
+            && (at_station_corp_office || cont.location_id == station_id)
+        {
+            validate_corp_take_at_root_in_snap(
+                snap,
+                char_id,
+                caller_corp,
+                station_id,
+                cont.flag,
+                false,
+            )?;
+            return Ok(char_id);
+        }
+        let msg = format!("Source container {cont_id} is not in hangar at station {station_id}");
+        return Err(BridgeRpcError::with_client_error(
+            "InvalidItemLocation",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
+    }
+
+    if snap.corporations.contains_key(&cont.owner_id) {
+        let msg = format!(
+            "Character {char_id} cannot access container {cont_id} owned by corporation {}",
+            cont.owner_id
+        );
+        return Err(BridgeRpcError::with_client_error(
+            "CorpRoleDenied",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
+    }
+    Err(BridgeRpcError::from_user_key(
+        UserErrorKey::CantDoThatWithSomeoneElsesStuff,
+    ))
+}
+
+fn plan_auto_select_ships_in_snap(
+    snap: &eve_db::WorldStateSnapshot,
+    char_id: i64,
+    station_id: i64,
+    ship_type_id: u32,
+    max_ships: usize,
+    active_session_ship_id: Option<i64>,
+) -> Result<Vec<(i64, usize)>, BridgeRpcError> {
+    let ships_with_children: HashSet<i64> =
+        snap.items.values().map(|it| it.location_id).collect();
+    let mut candidates: Vec<(bool, i64, i32)> = snap
+        .items
+        .values()
+        .filter(|it| {
+            it.owner_id == char_id
+                && it.type_id == ship_type_id
+                && it.location_id == station_id
+                && matches!(it.flag, InventoryFlag::Hangar | InventoryFlag::ShipHangar)
+                && it.quantity > 0
+                && !snap.is_character_boarded_or_saved_ship(
+                    char_id,
+                    active_session_ship_id,
+                    it.item_id,
+                )
+                && crate::services::fitting_containers_ships::check_item_lock_impound_asset_safety_in_snap(snap, it).is_ok()
+                && !snap.is_item_in_alsc_lock(it.item_id)
+                && !it.is_blueprint_copy
+                && it.blueprint_runs_remaining.is_none()
+                && it.dynamic_attributes.is_empty()
+                && it.source_mutaplasmid_id.is_none()
+                && !snap
+                    .item_custom_names
+                    .get(&it.item_id)
+                    .is_some_and(|n| n.starts_with("courier_cargo:"))
+                && (!it.singleton || (it.quantity == 1 && !ships_with_children.contains(&it.item_id)))
+        })
+        .map(|it| (it.singleton, it.item_id, it.quantity))
+        .collect();
+    // Packaged ships (!singleton) take precedence over empty spare assembled hulls.
+    candidates.sort_by_key(|&(singleton, item_id, _)| (singleton, item_id));
+    let mut plan = Vec::new();
+    let mut remaining = max_ships;
+    for (_singleton, item_id, qty) in candidates {
+        if remaining == 0 {
+            break;
+        }
+        let take = remaining.min(qty as usize);
+        if take > 0 {
+            plan.push((item_id, take));
+            remaining -= take;
+        }
+    }
+    if plan.is_empty() {
+        let msg = format!("No eligible ships of type {ship_type_id} found at station {station_id}");
+        return Err(BridgeRpcError::with_client_error(
+            "ShipNotFound",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
+    }
+    Ok(plan)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_single_ship_target_in_snap(
+    ctx: &ServerContext,
+    snap: &eve_db::WorldStateSnapshot,
+    char_id: i64,
+    station_id: i64,
+    ship_id: i64,
+    expected_ship_type_id: Option<u32>,
+    desired_items: &[(TypeId, InventoryFlag, i32)],
+    allow_packaged_stack: bool,
+    rename_requested: bool,
+) -> Result<(), BridgeRpcError> {
+    let Some(sh) = snap.items.get(&ship_id) else {
+        let msg = format!("Target ship {ship_id} not found");
+        return Err(BridgeRpcError::with_client_error(
+            "ShipNotFound",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
+    };
+    let cat = ctx.sde.types.get(&sh.type_id).map(|t| t.category_id).unwrap_or(0);
+    if sh.owner_id != char_id || sh.location_id != station_id || cat != cat_ids::SHIP {
+        let msg = format!("Target {ship_id} must be an owned ship at station {station_id}");
+        return Err(BridgeRpcError::with_client_error(
+            "InvalidFittingTarget",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
+    }
+    if !sh.singleton && !snap.has_structure_acl_access(station_id, char_id) {
+        let msg = format!("Character {char_id} lacks structure ACL access at {station_id}");
+        return Err(BridgeRpcError::with_client_error(
+            "DestinationAccessDenied",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
+    }
+    if !allow_packaged_stack && sh.quantity != 1 {
+        let msg = format!("Target ship {ship_id} must have unit quantity (got {})", sh.quantity);
+        return Err(BridgeRpcError::with_client_error(
+            "InvalidFittingTarget",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
+    }
+    if sh.flag == InventoryFlag::Locked || snap.is_item_or_ancestor_locked_or_impounded(ship_id) {
+        let msg = format!("Target ship {ship_id} is locked in an active contract or container");
+        return Err(BridgeRpcError::with_client_error(
+            "ItemLocked",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
+    }
+    if rename_requested
+        && snap
+            .item_custom_names
+            .get(&ship_id)
+            .is_some_and(|n| n.starts_with("courier_cargo:"))
+    {
+        let msg = "Cannot rename courier mission cargo".to_string();
+        return Err(BridgeRpcError::with_client_error(
+            "CustomNameNotAllowed",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
+    }
+    if let Some(exp_type) = expected_ship_type_id {
+        if sh.type_id != exp_type {
+            let msg = "ShipTypeMismatch".to_string();
+            return Err(BridgeRpcError::with_client_error(
+                "UserError",
+                msg.clone(),
+                ClientError::CustomInfo(msg),
+            ));
+        }
+    }
+    let ship_type = ctx.sde.types.get(&sh.type_id);
+    let mut slot_preview_engine = eve_dogma::ShipFittingEngine::from_sde(ship_id, sh.type_id, &ctx.sde);
+    for it in snap.items.values() {
+        if it.location_id == ship_id && matches!(it.flag as u16, 125..=132) {
+            let _ = slot_preview_engine.fit_module_with_state(it.item_id, it.type_id, it.flag as u16, true, &ctx.sde);
+        }
+    }
+    for (idx, &(tid, flag, _)) in desired_items.iter().enumerate() {
+        let flag_u16 = flag as u16;
+        if matches!(flag_u16, 125..=132) {
+            let _ = slot_preview_engine.fit_module_with_state(
+                900_000_000 + idx as i64,
+                tid,
+                flag_u16,
+                true,
+                &ctx.sde,
+            );
+        }
+    }
+    let low_slots = slot_preview_engine
+        .ship
+        .get_attribute(eve_sde::attr_ids::LOW_SLOTS, &ctx.sde)
+        .max(0.0) as u16;
+    let med_slots = slot_preview_engine
+        .ship
+        .get_attribute(eve_sde::attr_ids::MED_SLOTS, &ctx.sde)
+        .max(0.0) as u16;
+    let hi_slots = slot_preview_engine
+        .ship
+        .get_attribute(eve_sde::attr_ids::HI_SLOTS, &ctx.sde)
+        .max(0.0) as u16;
+    let rig_slots = slot_preview_engine
+        .ship
+        .get_attribute(eve_sde::attr_ids::RIG_SLOTS, &ctx.sde)
+        .max(0.0) as u16;
+
+    let occupied_mod_slots: HashSet<InventoryFlag> = snap
+        .items
+        .values()
+        .filter(|i| {
+            i.location_id == ship_id
+                && matches!(i.flag as u16, 11..=34 | 92..=94 | 125..=132)
+                && ctx.sde.types.get(&i.type_id).map(|t| t.category_id) != Some(8)
+        })
+        .map(|i| i.flag)
+        .collect();
+    let occupied_charge_slots: HashSet<InventoryFlag> = snap
+        .items
+        .values()
+        .filter(|i| {
+            i.location_id == ship_id
+                && matches!(i.flag as u16, 11..=34)
+                && ctx.sde.types.get(&i.type_id).map(|t| t.category_id) == Some(8)
+        })
+        .map(|i| i.flag)
+        .collect();
+
+    let mut planned_mod_slots = HashSet::new();
+    let mut planned_charge_slots = HashSet::new();
+    for &(tid, flag, _) in desired_items {
+        let flag_u16 = flag as u16;
+        if matches!(flag_u16, 11..=34 | 92..=94 | 125..=132) {
+            let is_charge = ctx.sde.types.get(&tid).map(|t| t.category_id) == Some(8);
+            let dup = if is_charge {
+                occupied_charge_slots.contains(&flag) || !planned_charge_slots.insert(flag)
+            } else {
+                occupied_mod_slots.contains(&flag) || !planned_mod_slots.insert(flag)
+            };
+            if dup {
+                return Err(BridgeRpcError {
+                    code: "UserError".into(),
+                    message: "SlotAlreadyOccupied".into(),
+                    client_error: None,
+                });
+            }
+            if (11..=18).contains(&flag_u16) && flag_u16 - 11 >= low_slots {
+                return Err(BridgeRpcError {
+                    code: "UserError".into(),
+                    message: "SlotIndexExceedsHullSlots".into(),
+                    client_error: None,
+                });
+            }
+            if (19..=26).contains(&flag_u16) && flag_u16 - 19 >= med_slots {
+                return Err(BridgeRpcError {
+                    code: "UserError".into(),
+                    message: "SlotIndexExceedsHullSlots".into(),
+                    client_error: None,
+                });
+            }
+            if (27..=34).contains(&flag_u16) && flag_u16 - 27 >= hi_slots {
+                return Err(BridgeRpcError {
+                    code: "UserError".into(),
+                    message: "SlotIndexExceedsHullSlots".into(),
+                    client_error: None,
+                });
+            }
+            if (92..=94).contains(&flag_u16) && flag_u16 - 92 >= rig_slots {
+                return Err(BridgeRpcError {
+                    code: "UserError".into(),
+                    message: "SlotIndexExceedsHullSlots".into(),
+                    client_error: None,
+                });
+            }
+        }
+    }
+    // SDE slot effects and rig size validation
+    for &(tid, flag, req_qty) in desired_items {
+        if req_qty <= 0 {
+            return Err(BridgeRpcError {
+                code: "InvalidQuantity".into(),
+                message: "Fitting item quantity must be positive".into(),
+                client_error: None,
+            });
+        }
+        let flag_u16 = flag as u16;
+        if matches!(flag_u16, 11..=34 | 92..=94 | 125..=132) {
+            let Some(m_type) = ctx.sde.types.get(&tid) else {
+                return Err(BridgeRpcError {
+                    code: "ItemNotFound".into(),
+                    message: format!("Type {tid} not found in SDE"),
+                    client_error: None,
+                });
+            };
+            if !matches!(m_type.category_id, 7 | 8 | 32) || (m_type.category_id != 8 && req_qty != 1) {
+                return Err(BridgeRpcError {
+                    code: "ItemNotFittableModule".into(),
+                    message: format!("Type {tid} (qty {req_qty}) cannot be fitted to slot {flag_u16}"),
+                    client_error: None,
+                });
+            }
+            let req_eff = if m_type.category_id == 8 {
+                if !matches!(flag_u16, 11..=34) {
+                    return Err(BridgeRpcError {
+                        code: "UserError".into(),
+                        message: format!(
+                            "CannotLoadChargeInSlot: Slot {flag_u16} cannot hold charge {tid}"
+                        ),
+                        client_error: None,
+                    });
+                }
+                let fitted_mod_type = desired_items
+                    .iter()
+                    .find(|&&(mtid, mflag, _)| {
+                        mflag == flag
+                            && ctx
+                                .sde
+                                .types
+                                .get(&mtid)
+                                .is_some_and(|t| t.category_id != 8)
+                    })
+                    .and_then(|&(mtid, _, _)| ctx.sde.types.get(&mtid))
+                    .or_else(|| {
+                        snap.items
+                            .values()
+                            .find(|i| {
+                                i.location_id == ship_id
+                                    && i.flag == flag
+                                    && ctx
+                                        .sde
+                                        .types
+                                        .get(&i.type_id)
+                                        .is_some_and(|t| t.category_id != 8)
+                            })
+                            .and_then(|i| ctx.sde.types.get(&i.type_id))
+                    });
+                let Some(mod_type) = fitted_mod_type else {
+                    return Err(BridgeRpcError {
+                        code: "UserError".into(),
+                        message: format!(
+                            "NoModuleInSlot: No fitted module in slot {flag_u16} for charge {tid}"
+                        ),
+                        client_error: None,
+                    });
+                };
+                let allowed_groups: Vec<u32> = (604..=608)
+                    .filter_map(|attr| {
+                        mod_type.default_attributes.get(&attr).map(|&v| v as u32)
+                    })
+                    .filter(|&g| g > 0)
+                    .collect();
+                if !allowed_groups.is_empty() && !allowed_groups.contains(&m_type.group_id)
+                {
+                    return Err(BridgeRpcError {
+                        code: "UserError".into(),
+                        message: format!(
+                            "ChargeGroupMismatch: Charge group {} not compatible with module {}",
+                            m_type.group_id, mod_type.type_id
+                        ),
+                        client_error: None,
+                    });
+                }
+                if let Some(&req_size) = mod_type.default_attributes.get(&128) {
+                    if req_size > 0.0 {
+                        let charge_size =
+                            m_type.default_attributes.get(&128).copied().unwrap_or(0.0);
+                        if (charge_size - req_size).abs() > 0.01 {
+                            return Err(BridgeRpcError {
+                                code: "UserError".into(),
+                                message: format!(
+                                    "ChargeSizeMismatch: Charge size {charge_size} != module chargeSize {req_size}"
+                                ),
+                                client_error: None,
+                            });
+                        }
+                    }
+                }
+                let charge_vol = m_type.volume;
+                if mod_type.capacity <= 0.0
+                    || (charge_vol > 0.0
+                        && (req_qty as f64) * charge_vol > mod_type.capacity + 1e-6)
+                {
+                    return Err(BridgeRpcError {
+                        code: "UserError".into(),
+                        message: format!(
+                            "CapacityExceeded: Charge qty {req_qty} exceeds module {} capacity {}",
+                            mod_type.type_id, mod_type.capacity
+                        ),
+                        client_error: None,
+                    });
+                }
+                0
+            } else {
+                match flag_u16 {
+                    11..=18 => 11_u16, // loPower
+                    19..=26 => 13_u16, // medPower
+                    27..=34 => 12_u16, // hiPower
+                    92..=94 => 2663_u16, // rigSlot
+                    125..=132 => 3772_u16, // subSystem
+                    _ => 0,
+                }
+            };
+            if req_eff > 0 && !m_type.effect_ids.contains(&req_eff) {
+                return Err(BridgeRpcError {
+                    code: "UserError".into(),
+                    message: format!("SlotEffectMismatch: Type {tid} lacks required slot effect {req_eff} for slot {flag_u16}"),
+                    client_error: None,
+                });
+            }
+            if (matches!(flag_u16, 92..=94) || m_type.effect_ids.contains(&2663)) && m_type.default_attributes.contains_key(&eve_sde::attr_ids::RIG_SIZE) {
+                let hull_rig_size = ship_type
+                    .and_then(|t| t.default_attributes.get(&eve_sde::attr_ids::RIG_SIZE))
+                    .copied()
+                    .unwrap_or(0.0) as u32;
+                let mod_rig_size = m_type
+                    .default_attributes
+                    .get(&eve_sde::attr_ids::RIG_SIZE)
+                    .copied()
+                    .unwrap_or(0.0) as u32;
+                if mod_rig_size > 0 && hull_rig_size > 0 && mod_rig_size != hull_rig_size {
+                    return Err(BridgeRpcError {
+                        code: "UserError".into(),
+                        message: format!("RigSizeMismatch: module rigSize {mod_rig_size} != hull rigSize {hull_rig_size}"),
+                        client_error: None,
+                    });
+                }
+            }
+        }
+    }
+
+    // Rig calibration budget check
+    let hull_upgrade_cap = ship_type
+        .and_then(|t| t.default_attributes.get(&eve_sde::attr_ids::UPGRADE_CAPACITY))
+        .copied()
+        .unwrap_or(400.0);
+    let existing_cal: f64 = snap.items.values()
+        .filter(|i| i.location_id == ship_id && matches!(i.flag as u16, 92..=94))
+        .filter_map(|i| ctx.sde.types.get(&i.type_id))
+        .filter_map(|t| t.default_attributes.get(&eve_sde::attr_ids::UPGRADE_COST).copied())
+        .sum();
+    let new_cal: f64 = desired_items.iter()
+        .filter(|(_, flag, _)| matches!(*flag as u16, 92..=94))
+        .filter_map(|(tid, _, q)| {
+            ctx.sde.types.get(tid)
+                .and_then(|t| t.default_attributes.get(&eve_sde::attr_ids::UPGRADE_COST).copied())
+                .map(|c| c * (*q as f64))
+        })
+        .sum();
+    if existing_cal + new_cal > hull_upgrade_cap + 1e-4 {
+        return Err(BridgeRpcError {
+            code: "UserError".into(),
+            message: format!("UpgradeCapacityExceeded: total calibration cost {:.1} exceeds capacity {hull_upgrade_cap}", existing_cal + new_cal),
+            client_error: None,
+        });
+    }
+
+    // Hardpoints limits check (turrets 102, launchers 101)
+    let max_turrets = slot_preview_engine
+        .ship
+        .get_attribute(eve_sde::attr_ids::TURRET_SLOTS_LEFT, &ctx.sde)
+        .max(0.0) as usize;
+    let existing_turrets = snap.items.values()
+        .filter(|i| i.location_id == ship_id && matches!(i.flag as u16, 27..=34))
+        .filter(|i| ctx.sde.types.get(&i.type_id).is_some_and(|t| t.effect_ids.contains(&42)))
+        .count();
+    let new_turrets = desired_items.iter()
+        .filter(|(_, flag, _)| matches!(*flag as u16, 27..=34))
+        .filter(|(tid, _, _)| ctx.sde.types.get(tid).is_some_and(|t| t.effect_ids.contains(&42)))
+        .count();
+    if existing_turrets + new_turrets > max_turrets {
+        return Err(BridgeRpcError {
+            code: "UserError".into(),
+            message: format!("InsufficientTurretHardpoints: turret limit {max_turrets} exceeded"),
+            client_error: None,
+        });
+    }
+
+    let max_launchers = slot_preview_engine
+        .ship
+        .get_attribute(eve_sde::attr_ids::LAUNCHER_SLOTS_LEFT, &ctx.sde)
+        .max(0.0) as usize;
+    let existing_launchers = snap.items.values()
+        .filter(|i| i.location_id == ship_id && matches!(i.flag as u16, 27..=34))
+        .filter(|i| ctx.sde.types.get(&i.type_id).is_some_and(|t| t.effect_ids.contains(&40)))
+        .count();
+    let new_launchers = desired_items.iter()
+        .filter(|(_, flag, _)| matches!(*flag as u16, 27..=34))
+        .filter(|(tid, _, _)| ctx.sde.types.get(tid).is_some_and(|t| t.effect_ids.contains(&40)))
+        .count();
+    if existing_launchers + new_launchers > max_launchers {
+        return Err(BridgeRpcError {
+            code: "UserError".into(),
+            message: format!("InsufficientLauncherHardpoints: launcher limit {max_launchers} exceeded"),
+            client_error: None,
+        });
+    }
+
+    // maxGroupFitted (1544 / 1548) and maxTypeFitted (2431 or 1548->1544)
+    for &(tid, flag, _) in desired_items {
+        let flag_u16 = flag as u16;
+        if matches!(flag_u16, 11..=34 | 92..=94 | 125..=132) {
+            let Some(m_type) = ctx.sde.types.get(&tid) else { continue; };
+            let group_limit = m_type
+                .default_attributes
+                .get(&1548)
+                .or_else(|| m_type.default_attributes.get(&1544))
+                .copied();
+            if let Some(limit_f) = group_limit {
+                let limit = limit_f as usize;
+                let existing = snap.items.values()
+                    .filter(|i| i.location_id == ship_id && matches!(i.flag as u16, 11..=34 | 92..=94 | 125..=132))
+                    .filter(|i| ctx.sde.types.get(&i.type_id).is_some_and(|t| t.group_id == m_type.group_id))
+                    .count();
+                let planned = desired_items.iter()
+                    .filter(|(_t, f, _)| matches!(*f as u16, 11..=34 | 92..=94 | 125..=132))
+                    .filter(|(t, _, _)| ctx.sde.types.get(t).is_some_and(|ty| ty.group_id == m_type.group_id))
+                    .count();
+                if existing + planned > limit {
+                    return Err(BridgeRpcError {
+                        code: "UserError".into(),
+                        message: format!("MaxGroupFittedExceeded for group {}: limit {limit}", m_type.group_id),
+                        client_error: None,
+                    });
+                }
+            }
+            let type_limit = m_type
+                .default_attributes
+                .get(&2431)
+                .or_else(|| {
+                    if m_type.default_attributes.contains_key(&1548) {
+                        m_type.default_attributes.get(&1544)
+                    } else {
+                        None
+                    }
+                })
+                .copied();
+            if let Some(limit_f) = type_limit {
+                let limit = limit_f as usize;
+                let existing = snap.items.values()
+                    .filter(|i| i.location_id == ship_id && matches!(i.flag as u16, 11..=34 | 92..=94 | 125..=132) && i.type_id == tid)
+                    .count();
+                let planned = desired_items.iter()
+                    .filter(|(t, f, _)| matches!(*f as u16, 11..=34 | 92..=94 | 125..=132) && *t == tid)
+                    .count();
+                if existing + planned > limit {
+                    return Err(BridgeRpcError {
+                        code: "UserError".into(),
+                        message: format!("MaxTypeFittedExceeded for type {tid}: limit {limit}"),
+                        client_error: None,
+                    });
+                }
+            }
+        }
+    }
+
+    // Cargo capacity check (flag 5)
+    let ship_cargo_cap = ship_type.map(|t| t.capacity).unwrap_or(0.0);
+    let existing_cargo_vol: f64 = snap.items.values()
+        .filter(|i| i.location_id == ship_id && i.flag == eve_db::InventoryFlag::Cargo)
+        .map(|i| crate::services::inventory_fitting::fitting_containers_ships::effective_item_unit_volume(&ctx.sde, i) * (i.quantity as f64))
+        .sum();
+    let new_cargo_vol: f64 = desired_items.iter()
+        .filter(|(_, flag, _)| *flag == eve_db::InventoryFlag::Cargo)
+        .map(|(tid, _, qty)| {
+            let vol = ctx.sde.types.get(tid).map(|t| t.volume).unwrap_or(0.0);
+            vol * (*qty as f64)
+        })
+        .sum();
+    if (new_cargo_vol > 0.0 || existing_cargo_vol > 0.0) && (existing_cargo_vol + new_cargo_vol > ship_cargo_cap + 1e-4) {
+        return Err(BridgeRpcError {
+            code: "CapacityExceeded".into(),
+            message: format!("Cargo hold capacity {ship_cargo_cap} m³ exceeded: total cargo volume is {:.1} m³", existing_cargo_vol + new_cargo_vol),
+            client_error: None,
+        });
+    }
+
+    // Drone bay check (flag 87)
+    let ship_drone_cap = ship_type
+        .and_then(|t| t.default_attributes.get(&eve_sde::attr_ids::DRONE_CAPACITY))
+        .copied()
+        .unwrap_or(0.0);
+    let mut new_drone_vol: f64 = 0.0;
+    for &(tid, flag, req_qty) in desired_items {
+        if flag == eve_db::InventoryFlag::DroneBay {
+            let Some(d_type) = ctx.sde.types.get(&tid) else {
+                return Err(BridgeRpcError { code: "ItemNotFound".into(), message: format!("Type {tid} not found"), client_error: None });
+            };
+            if d_type.category_id != 18 {
+                return Err(BridgeRpcError {
+                    code: "ItemNotADrone".into(),
+                    message: format!("Type {tid} is category {}, not a drone (category 18)", d_type.category_id),
+                    client_error: None,
+                });
+            }
+            new_drone_vol += d_type.volume * (req_qty as f64);
+        }
+    }
+    let existing_drone_vol: f64 = snap.items.values()
+        .filter(|i| i.location_id == ship_id && i.flag == eve_db::InventoryFlag::DroneBay)
+        .map(|i| ctx.sde.types.get(&i.type_id).map(|t| t.volume).unwrap_or(0.0) * (i.quantity as f64))
+        .sum();
+    if (new_drone_vol > 0.0 || existing_drone_vol > 0.0) && (existing_drone_vol + new_drone_vol > ship_drone_cap + 1e-4) {
+        return Err(BridgeRpcError {
+            code: "CapacityExceeded".into(),
+            message: format!("Drone bay capacity {ship_drone_cap} m³ exceeded: total drone volume is {:.1} m³", existing_drone_vol + new_drone_vol),
+            client_error: None,
+        });
+    }
+
+    // Fighter bay check (flag 158)
+    let ship_fighter_cap = ship_type
+        .and_then(|t| t.default_attributes.get(&2055))
+        .copied()
+        .unwrap_or(0.0);
+    let mut new_fighter_vol: f64 = 0.0;
+    for &(tid, flag, req_qty) in desired_items {
+        if flag as u16 == 158 {
+            if ship_fighter_cap <= 0.0 {
+                return Err(BridgeRpcError {
+                    code: "ShipHasNoFighterBay".into(),
+                    message: "Ship has no fighter bay capacity".into(),
+                    client_error: None,
+                });
+            }
+            let Some(f_type) = ctx.sde.types.get(&tid) else {
+                return Err(BridgeRpcError { code: "ItemNotFound".into(), message: format!("Type {tid} not found"), client_error: None });
+            };
+            if f_type.category_id != 87 {
+                return Err(BridgeRpcError {
+                    code: "ItemNotAFighter".into(),
+                    message: format!("Type {tid} is category {}, not a fighter (category 87)", f_type.category_id),
+                    client_error: None,
+                });
+            }
+            new_fighter_vol += f_type.volume * (req_qty as f64);
+        }
+    }
+    if new_fighter_vol > 0.0 {
+        let existing_fighter_vol: f64 = snap.items.values()
+            .filter(|i| i.location_id == ship_id && i.flag as u16 == 158)
+            .map(|i| ctx.sde.types.get(&i.type_id).map(|t| t.volume).unwrap_or(0.0) * (i.quantity as f64))
+            .sum();
+        if existing_fighter_vol + new_fighter_vol > ship_fighter_cap + 1e-4 {
+            return Err(BridgeRpcError {
+                code: "CapacityExceeded".into(),
+                message: format!("Fighter bay capacity {ship_fighter_cap} m³ exceeded: total fighter volume is {:.1} m³", existing_fighter_vol + new_fighter_vol),
+                client_error: None,
+            });
+        }
+    }
+
+    for &(tid, flag, _) in desired_items {
+        let flag_u16 = flag as u16;
+        let is_specialized_hold = matches!(flag_u16, 133..=151 | 177 | 179 | 181 | 182 | 185);
+        if is_specialized_hold {
+            let Some(item_type) = ctx.sde.types.get(&tid) else {
+                return Err(BridgeRpcError {
+                    code: "ItemNotFound".into(),
+                    message: format!("Type {tid} not found"),
+                    client_error: None,
+                });
+            };
+            let allowed_in_hold = match flag_u16 {
+                133 => matches!(item_type.group_id, 423 | 497 | 1136),
+                134 | 151 => item_type.category_id == 25 || matches!(item_type.group_id, 711 | 4168),
+                135 => matches!(item_type.group_id, 711 | 4168),
+                136 => item_type.group_id == 18,
+                143 => item_type.category_id == 8,
+                148 => item_type.group_id == 1027,
+                149 => matches!(item_type.category_id, 42 | 43),
+                177 => matches!(item_type.group_id, 25 | 324 | 830 | 831 | 834 | 893 | 1283 | 1527 | 2001),
+                179 => matches!(item_type.group_id, 4168 | 25 | 324 | 830 | 831 | 834 | 893 | 1283 | 1527 | 2001),
+                181 => item_type.category_id == 25,
+                150 | 185 => matches!(item_type.category_id, 23 | 39 | 40 | 41 | 42 | 43 | 46 | 65 | 66 | 2143)
+                    || matches!(item_type.group_id, 423 | 1136 | 4729),
+                182 => if ship_type.map(|t| t.default_attributes.get(&5646).copied().unwrap_or(0.0) > 0.0).unwrap_or(false) {
+                    matches!(item_type.category_id, 23 | 39 | 40 | 41 | 42 | 43 | 46 | 65 | 66 | 2143)
+                        || matches!(item_type.group_id, 423 | 1136 | 4729)
+                } else {
+                    item_type.category_id == 25
+                },
+                _ => true,
+            };
+            if !allowed_in_hold {
+                return Err(BridgeRpcError {
+                    code: "InvalidItemTypeForHold".into(),
+                    message: format!("Type {tid} cannot be placed in specialized hold flag {flag_u16}"),
+                    client_error: None,
+                });
+            }
+        }
+    }
+    let mut checked_spec_flags: Vec<u16> = desired_items.iter().map(|(_, f, _)| *f as u16).filter(|&fl| matches!(fl, 133..=151 | 177 | 179 | 181 | 182 | 185)).collect();
+    checked_spec_flags.sort_unstable();
+    checked_spec_flags.dedup();
+    for flg in checked_spec_flags {
+        let hold_capacity = match flg {
+            133 => ship_type.and_then(|t| t.default_attributes.get(&1549).copied()).unwrap_or(0.0),
+            134 | 151 => ship_type.and_then(|t| t.default_attributes.get(&1556).copied().or_else(|| t.default_attributes.get(&1770).copied())).unwrap_or(0.0),
+            136 => ship_type.and_then(|t| t.default_attributes.get(&1558).copied()).unwrap_or(0.0),
+            135 => ship_type.and_then(|t| t.default_attributes.get(&1557).copied().or_else(|| t.default_attributes.get(&1556).copied())).unwrap_or(0.0),
+            177 | 179 => ship_type.and_then(|t| t.default_attributes.get(&3020).copied().or_else(|| t.default_attributes.get(&5325).copied())).unwrap_or(0.0),
+            181 => ship_type.and_then(|t| t.default_attributes.get(&3136).copied().or_else(|| t.default_attributes.get(&1556).copied())).unwrap_or(0.0),
+            150 | 185 => ship_type.and_then(|t| t.default_attributes.get(&5646).copied()).unwrap_or(0.0),
+            182 => ship_type.and_then(|t| t.default_attributes.get(&5646).copied().or_else(|| t.default_attributes.get(&3227).copied())).unwrap_or(0.0),
+            143 => ship_type.and_then(|t| t.default_attributes.get(&1573).copied()).unwrap_or(0.0),
+            148 => ship_type.and_then(|t| t.default_attributes.get(&1646).copied()).unwrap_or(5_000.0),
+            149 => ship_type.and_then(|t| t.default_attributes.get(&1653).copied()).unwrap_or(0.0),
+            _ => 0.0,
+        };
+        if hold_capacity <= 0.0 {
+            return Err(BridgeRpcError {
+                code: "CapacityExceeded".into(),
+                message: format!("Ship does not have specialized hold flag {flg}"),
+                client_error: None,
+            });
+        }
+        let existing_vol: f64 = snap.items.values()
+            .filter(|i| i.location_id == ship_id && i.flag as u16 == flg)
+            .map(|i| ctx.sde.types.get(&i.type_id).map(|t| t.volume).unwrap_or(0.0) * (i.quantity as f64))
+            .sum();
+        let new_vol: f64 = desired_items.iter()
+            .filter(|(_, f, _)| *f as u16 == flg)
+            .map(|(tid, _, qty)| ctx.sde.types.get(tid).map(|t| t.volume).unwrap_or(0.0) * (*qty as f64))
+            .sum();
+        if existing_vol + new_vol > hold_capacity + 1e-4 {
+            return Err(BridgeRpcError {
+                code: "CapacityExceeded".into(),
+                message: format!("Specialized hold flag {flg} capacity {hold_capacity} m³ exceeded: total {:.1} m³", existing_vol + new_vol),
+                client_error: None,
+            });
+        }
+    }
+    let mut seen_mod_slots = std::collections::HashSet::new();
+    let mut seen_charge_slots = std::collections::HashSet::new();
+    for &(tid, flag, req_qty) in desired_items {
+        if req_qty <= 0 {
+            return Err(BridgeRpcError {
+                code: "InvalidQuantity".into(),
+                message: "Fitting item quantity must be positive".into(),
+                client_error: None,
+            });
+        }
+        let flag_u16 = flag as u16;
+        let is_allowed_flag = matches!(
+            flag_u16,
+            5 | 87 | 11..=34 | 92..=94 | 125..=132 | 158 | 133..=151 | 177 | 179 | 181 | 182 | 185
+        );
+        if !is_allowed_flag {
+            return Err(BridgeRpcError {
+                code: "InvalidFittingFlag".into(),
+                message: format!("Flag {flag_u16} is not a valid fitting destination"),
+                client_error: None,
+            });
+        }
+        if matches!(flag_u16, 11..=34 | 92..=94 | 125..=132) {
+            let cat = ctx.sde.types.get(&tid).map(|t| t.category_id).unwrap_or(0);
+            if !matches!(cat, 7 | 8 | 32) || (cat != 8 && req_qty != 1) {
+                return Err(BridgeRpcError {
+                    code: "ItemNotFittableModule".into(),
+                    message: format!("Type {tid} (qty {req_qty}) cannot be fitted to slot {flag_u16}"),
+                    client_error: None,
+                });
+            }
+            let seen_ok = if cat == 8 {
+                seen_charge_slots.insert(flag_u16)
+            } else {
+                seen_mod_slots.insert(flag_u16)
+            };
+            if !seen_ok {
+                return Err(BridgeRpcError {
+                    code: "SlotAlreadyOccupied".into(),
+                    message: format!("Duplicate assignment to slot flag {flag_u16}"),
+                    client_error: None,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_and_apply_fitting_with_options(
@@ -982,7 +2492,8 @@ fn validate_and_apply_fitting_with_options(
     options: FitApplyOptions<'_>,
 ) -> Result<(i64, HashMap<TypeId, i64>, Vec<eve_db::InventoryItemRecord>, Option<i64>), BridgeRpcError> {
     let emit_single_item_change = options.emit_single_item_change;
-    let ship_check = ctx.db.with_snapshot(|snap| {
+    let rename_requested = options.ship_name.is_some();
+    let ship_check: Result<Vec<i64>, BridgeRpcError> = ctx.db.with_snapshot(|snap| {
         if let Some(pref_map) = options.preferred_items_by_type {
             for item_ids in pref_map.values() {
                 for &item_id in item_ids {
@@ -1001,651 +2512,54 @@ fn validate_and_apply_fitting_with_options(
         crate::services::structure_acl_defense_rules::validate_docked_ship_fitting_facility_in_snap(
             ctx, snap, station_id,
         )?;
-        for &ship_id in target_ship_ids {
-            let Some(sh) = snap.items.get(&ship_id) else {
-                return Err(BridgeRpcError {
-                    code: "ShipNotFound".into(),
-                    message: format!("Target ship {ship_id} not found"),
-                    client_error: None,
-                });
-            };
-            let cat = ctx.sde.types.get(&sh.type_id).map(|t| t.category_id).unwrap_or(0);
-            if sh.owner_id != char_id || sh.location_id != station_id || cat != 6 {
-                return Err(BridgeRpcError {
-                    code: "InvalidFittingTarget".into(),
-                    message: format!("Target {ship_id} must be an owned ship at station {station_id}"),
-                    client_error: None,
-                });
-            }
-            if sh.flag == InventoryFlag::Locked || snap.is_item_or_ancestor_locked_or_impounded(ship_id) {
-                return Err(BridgeRpcError {
-                    code: "ItemLocked".into(),
-                    message: format!("Target ship {ship_id} is locked in an active contract or container"),
-                    client_error: None,
-                });
-            }
-            if let Some(exp_type) = expected_ship_type_id {
-                if sh.type_id != exp_type {
-                    return Err(BridgeRpcError {
-                        code: "UserError".into(),
-                        message: "ShipTypeMismatch".into(),
-                        client_error: None,
-                    });
-                }
-            }
-            let ship_type = ctx.sde.types.get(&sh.type_id);
-            let mut slot_preview_engine = eve_dogma::ShipFittingEngine::from_sde(ship_id, sh.type_id, &ctx.sde);
-            for it in snap.items.values() {
-                if it.location_id == ship_id && matches!(it.flag as u16, 125..=132) {
-                    let _ = slot_preview_engine.fit_module_with_state(it.item_id, it.type_id, it.flag as u16, true, &ctx.sde);
-                }
-            }
-            for (idx, &(tid, flag, _)) in desired_items.iter().enumerate() {
-                let flag_u16 = flag as u16;
-                if matches!(flag_u16, 125..=132) {
-                    let _ = slot_preview_engine.fit_module_with_state(
-                        900_000_000 + idx as i64,
-                        tid,
-                        flag_u16,
-                        true,
-                        &ctx.sde,
-                    );
-                }
-            }
-            let low_slots = slot_preview_engine
-                .ship
-                .get_attribute(eve_sde::attr_ids::LOW_SLOTS, &ctx.sde)
-                .max(0.0) as u16;
-            let med_slots = slot_preview_engine
-                .ship
-                .get_attribute(eve_sde::attr_ids::MED_SLOTS, &ctx.sde)
-                .max(0.0) as u16;
-            let hi_slots = slot_preview_engine
-                .ship
-                .get_attribute(eve_sde::attr_ids::HI_SLOTS, &ctx.sde)
-                .max(0.0) as u16;
-            let rig_slots = slot_preview_engine
-                .ship
-                .get_attribute(eve_sde::attr_ids::RIG_SLOTS, &ctx.sde)
-                .max(0.0) as u16;
-
-            let occupied_mod_slots: HashSet<InventoryFlag> = snap
-                .items
-                .values()
-                .filter(|i| {
-                    i.location_id == ship_id
-                        && matches!(i.flag as u16, 11..=34 | 92..=94 | 125..=132)
-                        && ctx.sde.types.get(&i.type_id).map(|t| t.category_id) != Some(8)
-                })
-                .map(|i| i.flag)
-                .collect();
-            let occupied_charge_slots: HashSet<InventoryFlag> = snap
-                .items
-                .values()
-                .filter(|i| {
-                    i.location_id == ship_id
-                        && matches!(i.flag as u16, 11..=34)
-                        && ctx.sde.types.get(&i.type_id).map(|t| t.category_id) == Some(8)
-                })
-                .map(|i| i.flag)
-                .collect();
-
-            let mut planned_mod_slots = HashSet::new();
-            let mut planned_charge_slots = HashSet::new();
-            for &(tid, flag, _) in desired_items {
-                let flag_u16 = flag as u16;
-                if matches!(flag_u16, 11..=34 | 92..=94 | 125..=132) {
-                    let is_charge = ctx.sde.types.get(&tid).map(|t| t.category_id) == Some(8);
-                    let dup = if is_charge {
-                        occupied_charge_slots.contains(&flag) || !planned_charge_slots.insert(flag)
-                    } else {
-                        occupied_mod_slots.contains(&flag) || !planned_mod_slots.insert(flag)
-                    };
-                    if dup {
-                        return Err(BridgeRpcError {
-                            code: "UserError".into(),
-                            message: "SlotAlreadyOccupied".into(),
-                            client_error: None,
-                        });
-                    }
-                    if (11..=18).contains(&flag_u16) && flag_u16 - 11 >= low_slots {
-                        return Err(BridgeRpcError {
-                            code: "UserError".into(),
-                            message: "SlotIndexExceedsHullSlots".into(),
-                            client_error: None,
-                        });
-                    }
-                    if (19..=26).contains(&flag_u16) && flag_u16 - 19 >= med_slots {
-                        return Err(BridgeRpcError {
-                            code: "UserError".into(),
-                            message: "SlotIndexExceedsHullSlots".into(),
-                            client_error: None,
-                        });
-                    }
-                    if (27..=34).contains(&flag_u16) && flag_u16 - 27 >= hi_slots {
-                        return Err(BridgeRpcError {
-                            code: "UserError".into(),
-                            message: "SlotIndexExceedsHullSlots".into(),
-                            client_error: None,
-                        });
-                    }
-                    if (92..=94).contains(&flag_u16) && flag_u16 - 92 >= rig_slots {
-                        return Err(BridgeRpcError {
-                            code: "UserError".into(),
-                            message: "SlotIndexExceedsHullSlots".into(),
-                            client_error: None,
-                        });
-                    }
-                }
-            }
-            // SDE slot effects and rig size validation
-            for &(tid, flag, req_qty) in desired_items {
-                if req_qty <= 0 {
-                    return Err(BridgeRpcError {
-                        code: "InvalidQuantity".into(),
-                        message: "Fitting item quantity must be positive".into(),
-                        client_error: None,
-                    });
-                }
-                let flag_u16 = flag as u16;
-                if matches!(flag_u16, 11..=34 | 92..=94 | 125..=132) {
-                    let Some(m_type) = ctx.sde.types.get(&tid) else {
-                        return Err(BridgeRpcError {
-                            code: "ItemNotFound".into(),
-                            message: format!("Type {tid} not found in SDE"),
-                            client_error: None,
-                        });
-                    };
-                    if !matches!(m_type.category_id, 7 | 8 | 32) || (m_type.category_id != 8 && req_qty != 1) {
-                        return Err(BridgeRpcError {
-                            code: "ItemNotFittableModule".into(),
-                            message: format!("Type {tid} (qty {req_qty}) cannot be fitted to slot {flag_u16}"),
-                            client_error: None,
-                        });
-                    }
-                    let req_eff = if m_type.category_id == 8 {
-                        if !matches!(flag_u16, 11..=34) {
-                            return Err(BridgeRpcError {
-                                code: "UserError".into(),
-                                message: format!(
-                                    "CannotLoadChargeInSlot: Slot {flag_u16} cannot hold charge {tid}"
-                                ),
-                                client_error: None,
-                            });
-                        }
-                        let fitted_mod_type = desired_items
-                            .iter()
-                            .find(|&&(mtid, mflag, _)| {
-                                mflag == flag
-                                    && ctx
-                                        .sde
-                                        .types
-                                        .get(&mtid)
-                                        .is_some_and(|t| t.category_id != 8)
-                            })
-                            .and_then(|&(mtid, _, _)| ctx.sde.types.get(&mtid))
-                            .or_else(|| {
-                                snap.items
-                                    .values()
-                                    .find(|i| {
-                                        i.location_id == ship_id
-                                            && i.flag == flag
-                                            && ctx
-                                                .sde
-                                                .types
-                                                .get(&i.type_id)
-                                                .is_some_and(|t| t.category_id != 8)
-                                    })
-                                    .and_then(|i| ctx.sde.types.get(&i.type_id))
-                            });
-                        let Some(mod_type) = fitted_mod_type else {
-                            return Err(BridgeRpcError {
-                                code: "UserError".into(),
-                                message: format!(
-                                    "NoModuleInSlot: No fitted module in slot {flag_u16} for charge {tid}"
-                                ),
-                                client_error: None,
-                            });
-                        };
-                        let allowed_groups: Vec<u32> = (604..=608)
-                            .filter_map(|attr| {
-                                mod_type.default_attributes.get(&attr).map(|&v| v as u32)
-                            })
-                            .filter(|&g| g > 0)
-                            .collect();
-                        if !allowed_groups.is_empty() && !allowed_groups.contains(&m_type.group_id)
-                        {
-                            return Err(BridgeRpcError {
-                                code: "UserError".into(),
-                                message: format!(
-                                    "ChargeGroupMismatch: Charge group {} not compatible with module {}",
-                                    m_type.group_id, mod_type.type_id
-                                ),
-                                client_error: None,
-                            });
-                        }
-                        if let Some(&req_size) = mod_type.default_attributes.get(&128) {
-                            if req_size > 0.0 {
-                                let charge_size =
-                                    m_type.default_attributes.get(&128).copied().unwrap_or(0.0);
-                                if (charge_size - req_size).abs() > 0.01 {
-                                    return Err(BridgeRpcError {
-                                        code: "UserError".into(),
-                                        message: format!(
-                                            "ChargeSizeMismatch: Charge size {charge_size} != module chargeSize {req_size}"
-                                        ),
-                                        client_error: None,
-                                    });
-                                }
-                            }
-                        }
-                        let charge_vol = m_type.volume;
-                        if mod_type.capacity <= 0.0
-                            || (charge_vol > 0.0
-                                && (req_qty as f64) * charge_vol > mod_type.capacity + 1e-6)
-                        {
-                            return Err(BridgeRpcError {
-                                code: "UserError".into(),
-                                message: format!(
-                                    "CapacityExceeded: Charge qty {req_qty} exceeds module {} capacity {}",
-                                    mod_type.type_id, mod_type.capacity
-                                ),
-                                client_error: None,
-                            });
-                        }
-                        0
-                    } else {
-                        match flag_u16 {
-                            11..=18 => 11_u16, // loPower
-                            19..=26 => 13_u16, // medPower
-                            27..=34 => 12_u16, // hiPower
-                            92..=94 => 2663_u16, // rigSlot
-                            125..=132 => 3772_u16, // subSystem
-                            _ => 0,
-                        }
-                    };
-                    if req_eff > 0 && !m_type.effect_ids.contains(&req_eff) {
-                        return Err(BridgeRpcError {
-                            code: "UserError".into(),
-                            message: format!("SlotEffectMismatch: Type {tid} lacks required slot effect {req_eff} for slot {flag_u16}"),
-                            client_error: None,
-                        });
-                    }
-                    if (matches!(flag_u16, 92..=94) || m_type.effect_ids.contains(&2663)) && m_type.default_attributes.contains_key(&eve_sde::attr_ids::RIG_SIZE) {
-                        let hull_rig_size = ship_type
-                            .and_then(|t| t.default_attributes.get(&eve_sde::attr_ids::RIG_SIZE))
-                            .copied()
-                            .unwrap_or(0.0) as u32;
-                        let mod_rig_size = m_type
-                            .default_attributes
-                            .get(&eve_sde::attr_ids::RIG_SIZE)
-                            .copied()
-                            .unwrap_or(0.0) as u32;
-                        if mod_rig_size > 0 && hull_rig_size > 0 && mod_rig_size != hull_rig_size {
-                            return Err(BridgeRpcError {
-                                code: "UserError".into(),
-                                message: format!("RigSizeMismatch: module rigSize {mod_rig_size} != hull rigSize {hull_rig_size}"),
-                                client_error: None,
-                            });
-                        }
-                    }
-                }
-            }
-
-            // Rig calibration budget check
-            let hull_upgrade_cap = ship_type
-                .and_then(|t| t.default_attributes.get(&eve_sde::attr_ids::UPGRADE_CAPACITY))
-                .copied()
-                .unwrap_or(400.0);
-            let existing_cal: f64 = snap.items.values()
-                .filter(|i| i.location_id == ship_id && matches!(i.flag as u16, 92..=94))
-                .filter_map(|i| ctx.sde.types.get(&i.type_id))
-                .filter_map(|t| t.default_attributes.get(&eve_sde::attr_ids::UPGRADE_COST).copied())
-                .sum();
-            let new_cal: f64 = desired_items.iter()
-                .filter(|(_, flag, _)| matches!(*flag as u16, 92..=94))
-                .filter_map(|(tid, _, q)| {
-                    ctx.sde.types.get(tid)
-                        .and_then(|t| t.default_attributes.get(&eve_sde::attr_ids::UPGRADE_COST).copied())
-                        .map(|c| c * (*q as f64))
-                })
-                .sum();
-            if existing_cal + new_cal > hull_upgrade_cap + 1e-4 {
-                return Err(BridgeRpcError {
-                    code: "UserError".into(),
-                    message: format!("UpgradeCapacityExceeded: total calibration cost {:.1} exceeds capacity {hull_upgrade_cap}", existing_cal + new_cal),
-                    client_error: None,
-                });
-            }
-
-            // Hardpoints limits check (turrets 102, launchers 101)
-            let max_turrets = slot_preview_engine
-                .ship
-                .get_attribute(eve_sde::attr_ids::TURRET_SLOTS_LEFT, &ctx.sde)
-                .max(0.0) as usize;
-            let existing_turrets = snap.items.values()
-                .filter(|i| i.location_id == ship_id && matches!(i.flag as u16, 27..=34))
-                .filter(|i| ctx.sde.types.get(&i.type_id).is_some_and(|t| t.effect_ids.contains(&42)))
-                .count();
-            let new_turrets = desired_items.iter()
-                .filter(|(_, flag, _)| matches!(*flag as u16, 27..=34))
-                .filter(|(tid, _, _)| ctx.sde.types.get(tid).is_some_and(|t| t.effect_ids.contains(&42)))
-                .count();
-            if existing_turrets + new_turrets > max_turrets {
-                return Err(BridgeRpcError {
-                    code: "UserError".into(),
-                    message: format!("InsufficientTurretHardpoints: turret limit {max_turrets} exceeded"),
-                    client_error: None,
-                });
-            }
-
-            let max_launchers = slot_preview_engine
-                .ship
-                .get_attribute(eve_sde::attr_ids::LAUNCHER_SLOTS_LEFT, &ctx.sde)
-                .max(0.0) as usize;
-            let existing_launchers = snap.items.values()
-                .filter(|i| i.location_id == ship_id && matches!(i.flag as u16, 27..=34))
-                .filter(|i| ctx.sde.types.get(&i.type_id).is_some_and(|t| t.effect_ids.contains(&40)))
-                .count();
-            let new_launchers = desired_items.iter()
-                .filter(|(_, flag, _)| matches!(*flag as u16, 27..=34))
-                .filter(|(tid, _, _)| ctx.sde.types.get(tid).is_some_and(|t| t.effect_ids.contains(&40)))
-                .count();
-            if existing_launchers + new_launchers > max_launchers {
-                return Err(BridgeRpcError {
-                    code: "UserError".into(),
-                    message: format!("InsufficientLauncherHardpoints: launcher limit {max_launchers} exceeded"),
-                    client_error: None,
-                });
-            }
-
-            // maxGroupFitted (1544 / 1548) and maxTypeFitted (2431 or 1548->1544)
-            for &(tid, flag, _) in desired_items {
-                let flag_u16 = flag as u16;
-                if matches!(flag_u16, 11..=34 | 92..=94 | 125..=132) {
-                    let Some(m_type) = ctx.sde.types.get(&tid) else { continue; };
-                    let group_limit = m_type
-                        .default_attributes
-                        .get(&1548)
-                        .or_else(|| m_type.default_attributes.get(&1544))
-                        .copied();
-                    if let Some(limit_f) = group_limit {
-                        let limit = limit_f as usize;
-                        let existing = snap.items.values()
-                            .filter(|i| i.location_id == ship_id && matches!(i.flag as u16, 11..=34 | 92..=94 | 125..=132))
-                            .filter(|i| ctx.sde.types.get(&i.type_id).is_some_and(|t| t.group_id == m_type.group_id))
-                            .count();
-                        let planned = desired_items.iter()
-                            .filter(|(_t, f, _)| matches!(*f as u16, 11..=34 | 92..=94 | 125..=132))
-                            .filter(|(t, _, _)| ctx.sde.types.get(t).is_some_and(|ty| ty.group_id == m_type.group_id))
-                            .count();
-                        if existing + planned > limit {
-                            return Err(BridgeRpcError {
-                                code: "UserError".into(),
-                                message: format!("MaxGroupFittedExceeded for group {}: limit {limit}", m_type.group_id),
-                                client_error: None,
-                            });
-                        }
-                    }
-                    let type_limit = m_type
-                        .default_attributes
-                        .get(&2431)
-                        .or_else(|| {
-                            if m_type.default_attributes.contains_key(&1548) {
-                                m_type.default_attributes.get(&1544)
-                            } else {
-                                None
-                            }
-                        })
-                        .copied();
-                    if let Some(limit_f) = type_limit {
-                        let limit = limit_f as usize;
-                        let existing = snap.items.values()
-                            .filter(|i| i.location_id == ship_id && matches!(i.flag as u16, 11..=34 | 92..=94 | 125..=132) && i.type_id == tid)
-                            .count();
-                        let planned = desired_items.iter()
-                            .filter(|(t, f, _)| matches!(*f as u16, 11..=34 | 92..=94 | 125..=132) && *t == tid)
-                            .count();
-                        if existing + planned > limit {
-                            return Err(BridgeRpcError {
-                                code: "UserError".into(),
-                                message: format!("MaxTypeFittedExceeded for type {tid}: limit {limit}"),
-                                client_error: None,
-                            });
-                        }
-                    }
-                }
-            }
-
-            // Cargo capacity check (flag 5)
-            let ship_cargo_cap = ship_type.map(|t| t.capacity).unwrap_or(0.0);
-            let existing_cargo_vol: f64 = snap.items.values()
-                .filter(|i| i.location_id == ship_id && i.flag == eve_db::InventoryFlag::Cargo)
-                .map(|i| crate::services::inventory_fitting::fitting_containers_ships::effective_item_unit_volume(&ctx.sde, i) * (i.quantity as f64))
-                .sum();
-            let new_cargo_vol: f64 = desired_items.iter()
-                .filter(|(_, flag, _)| *flag == eve_db::InventoryFlag::Cargo)
-                .map(|(tid, _, qty)| {
-                    let vol = ctx.sde.types.get(tid).map(|t| t.volume).unwrap_or(0.0);
-                    vol * (*qty as f64)
-                })
-                .sum();
-            if (new_cargo_vol > 0.0 || existing_cargo_vol > 0.0) && (existing_cargo_vol + new_cargo_vol > ship_cargo_cap + 1e-4) {
-                return Err(BridgeRpcError {
-                    code: "CapacityExceeded".into(),
-                    message: format!("Cargo hold capacity {ship_cargo_cap} m³ exceeded: total cargo volume is {:.1} m³", existing_cargo_vol + new_cargo_vol),
-                    client_error: None,
-                });
-            }
-
-            // Drone bay check (flag 87)
-            let ship_drone_cap = ship_type
-                .and_then(|t| t.default_attributes.get(&eve_sde::attr_ids::DRONE_CAPACITY))
-                .copied()
-                .unwrap_or(0.0);
-            let mut new_drone_vol: f64 = 0.0;
-            for &(tid, flag, req_qty) in desired_items {
-                if flag == eve_db::InventoryFlag::DroneBay {
-                    let Some(d_type) = ctx.sde.types.get(&tid) else {
-                        return Err(BridgeRpcError { code: "ItemNotFound".into(), message: format!("Type {tid} not found"), client_error: None });
-                    };
-                    if d_type.category_id != 18 {
-                        return Err(BridgeRpcError {
-                            code: "ItemNotADrone".into(),
-                            message: format!("Type {tid} is category {}, not a drone (category 18)", d_type.category_id),
-                            client_error: None,
-                        });
-                    }
-                    new_drone_vol += d_type.volume * (req_qty as f64);
-                }
-            }
-            let existing_drone_vol: f64 = snap.items.values()
-                .filter(|i| i.location_id == ship_id && i.flag == eve_db::InventoryFlag::DroneBay)
-                .map(|i| ctx.sde.types.get(&i.type_id).map(|t| t.volume).unwrap_or(0.0) * (i.quantity as f64))
-                .sum();
-            if (new_drone_vol > 0.0 || existing_drone_vol > 0.0) && (existing_drone_vol + new_drone_vol > ship_drone_cap + 1e-4) {
-                return Err(BridgeRpcError {
-                    code: "CapacityExceeded".into(),
-                    message: format!("Drone bay capacity {ship_drone_cap} m³ exceeded: total drone volume is {:.1} m³", existing_drone_vol + new_drone_vol),
-                    client_error: None,
-                });
-            }
-
-            // Fighter bay check (flag 158)
-            let ship_fighter_cap = ship_type
-                .and_then(|t| t.default_attributes.get(&2055))
-                .copied()
-                .unwrap_or(0.0);
-            let mut new_fighter_vol: f64 = 0.0;
-            for &(tid, flag, req_qty) in desired_items {
-                if flag as u16 == 158 {
-                    if ship_fighter_cap <= 0.0 {
-                        return Err(BridgeRpcError {
-                            code: "ShipHasNoFighterBay".into(),
-                            message: "Ship has no fighter bay capacity".into(),
-                            client_error: None,
-                        });
-                    }
-                    let Some(f_type) = ctx.sde.types.get(&tid) else {
-                        return Err(BridgeRpcError { code: "ItemNotFound".into(), message: format!("Type {tid} not found"), client_error: None });
-                    };
-                    if f_type.category_id != 87 {
-                        return Err(BridgeRpcError {
-                            code: "ItemNotAFighter".into(),
-                            message: format!("Type {tid} is category {}, not a fighter (category 87)", f_type.category_id),
-                            client_error: None,
-                        });
-                    }
-                    new_fighter_vol += f_type.volume * (req_qty as f64);
-                }
-            }
-            if new_fighter_vol > 0.0 {
-                let existing_fighter_vol: f64 = snap.items.values()
-                    .filter(|i| i.location_id == ship_id && i.flag as u16 == 158)
-                    .map(|i| ctx.sde.types.get(&i.type_id).map(|t| t.volume).unwrap_or(0.0) * (i.quantity as f64))
-                    .sum();
-                if existing_fighter_vol + new_fighter_vol > ship_fighter_cap + 1e-4 {
-                    return Err(BridgeRpcError {
-                        code: "CapacityExceeded".into(),
-                        message: format!("Fighter bay capacity {ship_fighter_cap} m³ exceeded: total fighter volume is {:.1} m³", existing_fighter_vol + new_fighter_vol),
-                        client_error: None,
-                    });
-                }
-            }
-
-            for &(tid, flag, _) in desired_items {
-                let flag_u16 = flag as u16;
-                let is_specialized_hold = matches!(flag_u16, 133..=151 | 177 | 179 | 181 | 182 | 185);
-                if is_specialized_hold {
-                    let Some(item_type) = ctx.sde.types.get(&tid) else {
-                        return Err(BridgeRpcError {
-                            code: "ItemNotFound".into(),
-                            message: format!("Type {tid} not found"),
-                            client_error: None,
-                        });
-                    };
-                    let allowed_in_hold = match flag_u16 {
-                        133 => matches!(item_type.group_id, 423 | 497 | 1136),
-                        134 | 151 => item_type.category_id == 25 || matches!(item_type.group_id, 711 | 4168),
-                        135 => matches!(item_type.group_id, 711 | 4168),
-                        136 => item_type.group_id == 18,
-                        143 => item_type.category_id == 8,
-                        148 => item_type.group_id == 1027,
-                        149 => matches!(item_type.category_id, 42 | 43),
-                        177 => matches!(item_type.group_id, 25 | 324 | 830 | 831 | 834 | 893 | 1283 | 1527 | 2001),
-                        179 => matches!(item_type.group_id, 4168 | 25 | 324 | 830 | 831 | 834 | 893 | 1283 | 1527 | 2001),
-                        181 => item_type.category_id == 25,
-                        150 | 185 => matches!(item_type.category_id, 23 | 39 | 40 | 41 | 42 | 43 | 46 | 65 | 66 | 2143)
-                            || matches!(item_type.group_id, 423 | 1136 | 4729),
-                        182 => if ship_type.map(|t| t.default_attributes.get(&5646).copied().unwrap_or(0.0) > 0.0).unwrap_or(false) {
-                            matches!(item_type.category_id, 23 | 39 | 40 | 41 | 42 | 43 | 46 | 65 | 66 | 2143)
-                                || matches!(item_type.group_id, 423 | 1136 | 4729)
-                        } else {
-                            item_type.category_id == 25
-                        },
-                        _ => true,
-                    };
-                    if !allowed_in_hold {
-                        return Err(BridgeRpcError {
-                            code: "InvalidItemTypeForHold".into(),
-                            message: format!("Type {tid} cannot be placed in specialized hold flag {flag_u16}"),
-                            client_error: None,
-                        });
-                    }
-                }
-            }
-            let mut checked_spec_flags: Vec<u16> = desired_items.iter().map(|(_, f, _)| *f as u16).filter(|&fl| matches!(fl, 133..=151 | 177 | 179 | 181 | 182 | 185)).collect();
-            checked_spec_flags.sort_unstable();
-            checked_spec_flags.dedup();
-            for flg in checked_spec_flags {
-                let hold_capacity = match flg {
-                    133 => ship_type.and_then(|t| t.default_attributes.get(&1549).copied()).unwrap_or(0.0),
-                    134 | 151 => ship_type.and_then(|t| t.default_attributes.get(&1556).copied().or_else(|| t.default_attributes.get(&1770).copied())).unwrap_or(0.0),
-                    136 => ship_type.and_then(|t| t.default_attributes.get(&1558).copied()).unwrap_or(0.0),
-                    135 => ship_type.and_then(|t| t.default_attributes.get(&1557).copied().or_else(|| t.default_attributes.get(&1556).copied())).unwrap_or(0.0),
-                    177 | 179 => ship_type.and_then(|t| t.default_attributes.get(&3020).copied().or_else(|| t.default_attributes.get(&5325).copied())).unwrap_or(0.0),
-                    181 => ship_type.and_then(|t| t.default_attributes.get(&3136).copied().or_else(|| t.default_attributes.get(&1556).copied())).unwrap_or(0.0),
-                    150 | 185 => ship_type.and_then(|t| t.default_attributes.get(&5646).copied()).unwrap_or(0.0),
-                    182 => ship_type.and_then(|t| t.default_attributes.get(&5646).copied().or_else(|| t.default_attributes.get(&3227).copied())).unwrap_or(0.0),
-                    143 => ship_type.and_then(|t| t.default_attributes.get(&1573).copied()).unwrap_or(0.0),
-                    148 => ship_type.and_then(|t| t.default_attributes.get(&1646).copied()).unwrap_or(5_000.0),
-                    149 => ship_type.and_then(|t| t.default_attributes.get(&1653).copied()).unwrap_or(0.0),
-                    _ => 0.0,
-                };
-                if hold_capacity <= 0.0 {
-                    return Err(BridgeRpcError {
-                        code: "CapacityExceeded".into(),
-                        message: format!("Ship does not have specialized hold flag {flg}"),
-                        client_error: None,
-                    });
-                }
-                let existing_vol: f64 = snap.items.values()
-                    .filter(|i| i.location_id == ship_id && i.flag as u16 == flg)
-                    .map(|i| ctx.sde.types.get(&i.type_id).map(|t| t.volume).unwrap_or(0.0) * (i.quantity as f64))
-                    .sum();
-                let new_vol: f64 = desired_items.iter()
-                    .filter(|(_, f, _)| *f as u16 == flg)
-                    .map(|(tid, _, qty)| ctx.sde.types.get(tid).map(|t| t.volume).unwrap_or(0.0) * (*qty as f64))
-                    .sum();
-                if existing_vol + new_vol > hold_capacity + 1e-4 {
-                    return Err(BridgeRpcError {
-                        code: "CapacityExceeded".into(),
-                        message: format!("Specialized hold flag {flg} capacity {hold_capacity} m³ exceeded: total {:.1} m³", existing_vol + new_vol),
-                        client_error: None,
-                    });
-                }
-            }
+        if let Some(cont_id) = options.source_container_id {
+            validate_source_container_in_snap(ctx, snap, char_id, station_id, cont_id)?;
         }
-        let mut seen_mod_slots = std::collections::HashSet::new();
-        let mut seen_charge_slots = std::collections::HashSet::new();
-        for &(tid, flag, req_qty) in desired_items {
-            if req_qty <= 0 {
-                return Err(BridgeRpcError {
-                    code: "InvalidQuantity".into(),
-                    message: "Fitting item quantity must be positive".into(),
-                    client_error: None,
-                });
+        if !target_ship_ids.is_empty() {
+            for &ship_id in target_ship_ids {
+                validate_single_ship_target_in_snap(
+                    ctx,
+                    snap,
+                    char_id,
+                    station_id,
+                    ship_id,
+                    expected_ship_type_id,
+                    desired_items,
+                    false,
+                    rename_requested,
+                )?;
             }
-            let flag_u16 = flag as u16;
-            let is_allowed_flag = matches!(
-                flag_u16,
-                5 | 87 | 11..=34 | 92..=94 | 125..=132 | 158 | 133..=151 | 177 | 179 | 181 | 182 | 185
-            );
-            if !is_allowed_flag {
-                return Err(BridgeRpcError {
-                    code: "InvalidFittingFlag".into(),
-                    message: format!("Flag {flag_u16} is not a valid fitting destination"),
-                    client_error: None,
-                });
-            }
-            if matches!(flag_u16, 11..=34 | 92..=94 | 125..=132) {
-                let cat = ctx.sde.types.get(&tid).map(|t| t.category_id).unwrap_or(0);
-                if !matches!(cat, 7 | 8 | 32) || (cat != 8 && req_qty != 1) {
-                    return Err(BridgeRpcError {
-                        code: "ItemNotFittableModule".into(),
-                        message: format!("Type {tid} (qty {req_qty}) cannot be fitted to slot {flag_u16}"),
-                        client_error: None,
-                    });
-                }
-                let seen_ok = if cat == 8 {
-                    seen_charge_slots.insert(flag_u16)
-                } else {
-                    seen_mod_slots.insert(flag_u16)
-                };
-                if !seen_ok {
-                    return Err(BridgeRpcError {
-                        code: "SlotAlreadyOccupied".into(),
-                        message: format!("Duplicate assignment to slot flag {flag_u16}"),
-                        client_error: None,
-                    });
-                }
-            }
+            return Ok(target_ship_ids.to_vec());
         }
-        Ok(())
+        if let Some((auto_tid, max_ships)) = options.auto_select_ship_type_and_limit {
+            let plan = plan_auto_select_ships_in_snap(
+                snap,
+                char_id,
+                station_id,
+                auto_tid,
+                max_ships,
+                options.active_session_ship_id,
+            )?;
+            let mut planned_cand_ids = Vec::with_capacity(plan.len());
+            for &(cand_id, _) in &plan {
+                validate_single_ship_target_in_snap(
+                    ctx,
+                    snap,
+                    char_id,
+                    station_id,
+                    cand_id,
+                    expected_ship_type_id,
+                    desired_items,
+                    true,
+                    rename_requested,
+                )?;
+                planned_cand_ids.push(cand_id);
+            }
+            return Ok(planned_cand_ids);
+        }
+        Ok(Vec::new())
     });
-    if let Err(e) = ship_check {
-        return Err(e);
-    }
+    let preview_ship_ids = ship_check?;
 
     let mut sorted_desired = desired_items.to_vec();
     sorted_desired.sort_by_key(|&(tid, flag, _)| {
@@ -1663,13 +2577,9 @@ fn validate_and_apply_fitting_with_options(
         }
     });
 
-    let mut fitted_count = 0_i64;
-    let mut missing: HashMap<TypeId, i64> = HashMap::new();
-    let mut moved_items: Vec<eve_db::InventoryItemRecord> = Vec::new();
-    let mut fitted_online_states: HashMap<i64, bool> = HashMap::new();
-    let mut failed_ship_id: Option<i64> = None;
     let char_skills = ctx.character_skill_levels(char_id);
-    let before_attrs_by_ship: HashMap<i64, std::collections::BTreeMap<u16, f64>> = target_ship_ids
+    let now_unix = ctx.now_unix_secs();
+    let before_attrs_by_ship: HashMap<i64, std::collections::BTreeMap<u16, f64>> = preview_ship_ids
         .iter()
         .filter_map(|&sid| {
             crate::services::notify_emitters_skills_trade_godma::snapshot_ship_fitting_attrs_for_ship(
@@ -1678,25 +2588,174 @@ fn validate_and_apply_fitting_with_options(
             .map(|attrs| (sid, attrs))
         })
         .collect();
-    ctx.db.with_mut_snapshot(|snap| {
-        for &ship_id in target_ship_ids {
+
+    let (
+        resolved_ship_ids,
+        fitted_count,
+        missing,
+        moved_items,
+        fitted_online_states,
+        failed_ship_id,
+        renamed_ship_ids,
+    ) = ctx.db.try_with_mut_snapshot(|snap| -> Result<_, BridgeRpcError> {
+        let mut fitted_count = 0_i64;
+        let mut missing: HashMap<TypeId, i64> = HashMap::new();
+        let mut moved_items: Vec<eve_db::InventoryItemRecord> = Vec::new();
+        let mut fitted_online_states: HashMap<i64, bool> = HashMap::new();
+        let mut failed_ship_id: Option<i64> = None;
+        let mut renamed_ship_ids: Vec<i64> = Vec::new();
+
+        let cont_owner_opt = if let Some(cont_id) = options.source_container_id {
+            Some(validate_source_container_in_snap(
+                ctx, snap, char_id, station_id, cont_id,
+            )?)
+        } else {
+            None
+        };
+
+        enum ShipWorkItem {
+            Explicit(i64),
+            AutoSelect(i64),
+        }
+        let mut work_items: Vec<ShipWorkItem> = Vec::new();
+        if !target_ship_ids.is_empty() {
+            for &ship_id in target_ship_ids {
+                validate_single_ship_target_in_snap(
+                    ctx,
+                    snap,
+                    char_id,
+                    station_id,
+                    ship_id,
+                    expected_ship_type_id,
+                    desired_items,
+                    false,
+                    rename_requested,
+                )?;
+                work_items.push(ShipWorkItem::Explicit(ship_id));
+            }
+        } else if let Some((auto_tid, max_ships)) = options.auto_select_ship_type_and_limit {
+            let plan = plan_auto_select_ships_in_snap(
+                snap,
+                char_id,
+                station_id,
+                auto_tid,
+                max_ships,
+                options.active_session_ship_id,
+            )?;
+            for (cand_id, take_count) in plan {
+                validate_single_ship_target_in_snap(
+                    ctx,
+                    snap,
+                    char_id,
+                    station_id,
+                    cand_id,
+                    expected_ship_type_id,
+                    desired_items,
+                    true,
+                    rename_requested,
+                )?;
+                for _ in 0..take_count {
+                    work_items.push(ShipWorkItem::AutoSelect(cand_id));
+                }
+            }
+        }
+
+        let mut resolved_ship_ids: Vec<i64> = Vec::new();
+        for work_item in work_items {
+            let ship_id = match work_item {
+                ShipWorkItem::Explicit(ship_id) => {
+                    if let Some(sh) = snap.get_any_item_mut(ship_id) {
+                        if !sh.singleton {
+                            sh.singleton = true;
+                            sh.version += 1;
+                        }
+                    }
+                    ship_id
+                }
+                ShipWorkItem::AutoSelect(cand_id) => {
+                    let Some(current) = snap.items.get(&cand_id).cloned() else {
+                        let msg = format!("Target ship {cand_id} not found");
+                        return Err(BridgeRpcError::with_client_error(
+                            "ShipNotFound",
+                            msg.clone(),
+                            ClientError::CustomInfo(msg),
+                        ));
+                    };
+                    if !current.singleton && current.quantity > 1 {
+                        snap.consume_exact_item_quantity(
+                            cand_id,
+                            1,
+                            eve_db::ConsumeExactOptions::for_owner_exact(
+                                Some(char_id),
+                                current.owner_id,
+                                eve_db::ItemClassPolicy::StackableCommodity,
+                            ),
+                        )
+                        .map_err(|e| {
+                            let msg = e.to_string();
+                            BridgeRpcError::with_client_error(
+                                "ItemLocked",
+                                msg.clone(),
+                                ClientError::CustomInfo(msg),
+                            )
+                        })?;
+                        let minted = snap
+                            .mint_inventory_item_in_snap(eve_db::MintItemSpec {
+                                type_id: current.type_id,
+                                owner_id: current.owner_id,
+                                location_id: station_id,
+                                flag: current.flag,
+                                quantity: 1,
+                                singleton: true,
+                                is_blueprint_copy: false,
+                                blueprint_runs_remaining: None,
+                                merge_existing_stack: false,
+                            })
+                            .map_err(|e| {
+                                let msg = e.to_string();
+                                BridgeRpcError::with_client_error(
+                                    "ShipNotFound",
+                                    msg.clone(),
+                                    ClientError::CustomInfo(msg),
+                                )
+                            })?;
+                        minted.item_id
+                    } else {
+                        if let Some(orig) = snap.get_any_item_mut(cand_id) {
+                            if !orig.singleton {
+                                orig.singleton = true;
+                                orig.version += 1;
+                            }
+                        }
+                        cand_id
+                    }
+                }
+            };
+            resolved_ship_ids.push(ship_id);
             let ship_type_id = snap.items.get(&ship_id).map(|s| s.type_id).unwrap_or(0);
-            let mut engine = eve_dogma::ShipFittingEngine::from_sde(ship_id, ship_type_id, &ctx.sde)
-                .with_character_skills(char_skills.clone());
+            let mut engine =
+                eve_dogma::ShipFittingEngine::from_sde(ship_id, ship_type_id, &ctx.sde)
+                    .with_character_skills(char_skills.clone());
             for it in snap.items.values() {
                 if it.location_id == ship_id
                     && matches!(it.flag as u16, 11..=34 | 92..=94 | 125..=132)
                     && ctx.sde.types.get(&it.type_id).map(|t| t.category_id) != Some(8)
                 {
-                    let is_on = snap.module_online_states.get(&it.item_id).copied().unwrap_or(true);
-                    let _ = engine.fit_module_with_state(it.item_id, it.type_id, it.flag as u16, is_on, &ctx.sde);
+                    let is_on = snap
+                        .module_online_states
+                        .get(&it.item_id)
+                        .copied()
+                        .unwrap_or(true);
+                    let _ = engine.fit_module_with_state(
+                        it.item_id,
+                        it.type_id,
+                        it.flag as u16,
+                        is_on,
+                        &ctx.sde,
+                    );
                 }
             }
 
-            if let Some(sh) = snap.items.get_mut(&ship_id) {
-                sh.singleton = true;
-                sh.version += 1;
-            }
             let mut ship_fitted = false;
             let mut ship_failed = false;
             for &(tid, flag, req_qty) in &sorted_desired {
@@ -1712,55 +2771,122 @@ fn validate_and_apply_fitting_with_options(
                 {
                     continue;
                 }
-                let stack_opts = eve_db::ConsumeExactOptions::for_owner_exact(
-                    Some(char_id),
-                    char_id,
-                    eve_db::ItemClassPolicy::StackableCommodity,
-                );
-                let whole_singleton_opts = eve_db::ConsumeExactOptions {
-                    reject_blueprint_copy: true,
-                    ..eve_db::ConsumeExactOptions::for_owner_exact(
-                        Some(char_id),
-                        char_id,
-                        eve_db::ItemClassPolicy::ExactBlueprintOrSingleton,
+                let make_stack_opts = |actor: Option<i64>, expected_owner: i64| {
+                    eve_db::ConsumeExactOptions::for_owner_exact(
+                        actor,
+                        expected_owner,
+                        eve_db::ItemClassPolicy::StackableCommodity,
                     )
+                };
+                let make_whole_opts = |actor: Option<i64>, expected_owner: i64| {
+                    eve_db::ConsumeExactOptions {
+                        reject_blueprint_copy: true,
+                        ..eve_db::ConsumeExactOptions::for_owner_exact(
+                            actor,
+                            expected_owner,
+                            eve_db::ItemClassPolicy::ExactBlueprintOrSingleton,
+                        )
+                    }
                 };
                 let is_valid_fit_stack =
                     |snap_ref: &eve_db::WorldStateSnapshot, it: &eve_db::InventoryItemRecord| -> bool {
+                        if it.owner_id != char_id
+                            && (!snap_ref.corporations.contains_key(&it.owner_id)
+                                || validate_corp_item_take_access_in_snap(
+                                    &ctx.sde,
+                                    snap_ref,
+                                    char_id,
+                                    it.owner_id,
+                                    it,
+                                    false,
+                                )
+                                .is_err())
+                        {
+                            return false;
+                        }
+                        // Note: `eve_db::resolve_corp_root_location` walks into `type_id == 27`
+                        // office items and overwrites `CorpSAG1..7` with `Hangar`; for non-office
+                        // containers (`CorpDeliveries` and direct/Upwell `CorpSAG`), passing
+                        // `Some(char_id)` delegates directly to `eve_db::validate_corp_take_access`.
+                        let actor = if it.owner_id == char_id
+                            || !has_corp_office_ancestor_in_snap(
+                                &ctx.sde,
+                                snap_ref,
+                                it.owner_id,
+                                it.item_id,
+                            )
+                        {
+                            Some(char_id)
+                        } else {
+                            None
+                        };
                         if it.singleton {
                             it.quantity == 1
                                 && snap_ref
-                                    .validate_item_for_consumption(it, &whole_singleton_opts)
+                                    .validate_item_for_consumption(
+                                        it,
+                                        &make_whole_opts(actor, it.owner_id),
+                                    )
                                     .is_ok()
                         } else {
                             snap_ref
-                                .validate_item_for_consumption(it, &stack_opts)
+                                .validate_item_for_consumption(
+                                    it,
+                                    &make_stack_opts(actor, it.owner_id),
+                                )
                                 .is_ok()
                         }
                     };
                 let preferred_ids = options
                     .preferred_items_by_type
                     .and_then(|map| map.get(&tid));
-                let mut matching_stacks: Vec<(i64, i32)> = snap
+                let mut matching_stacks: Vec<(i64, i32, i64)> = snap
                     .items
                     .values()
                     .filter(|i| {
-                        i.owner_id == char_id
-                            && i.location_id == station_id
-                            && i.flag == InventoryFlag::Hangar
-                            && i.type_id == tid
-                            && i.type_id != 60
-                            && i.quantity > 0
-                            && !snap.is_item_in_alsc_lock(i.item_id)
-                            && is_valid_fit_stack(snap, i)
+                        if i.type_id != tid
+                            || i.type_id == 60
+                            || i.quantity <= 0
+                            || snap.is_item_in_alsc_lock(i.item_id)
+                        {
+                            return false;
+                        }
+                        if let Some(cont_id) = options.source_container_id {
+                            let cont_owner = cont_owner_opt.unwrap_or(char_id);
+                            let owner_ok = if i.owner_id == char_id {
+                                true
+                            } else if cont_owner != char_id && i.owner_id == cont_owner {
+                                validate_corp_item_take_access_in_snap(
+                                    &ctx.sde, snap, char_id, cont_owner, i, false,
+                                )
+                                .is_ok()
+                            } else {
+                                false
+                            };
+                            owner_ok
+                                && i.location_id == cont_id
+                                && matches!(
+                                    i.flag,
+                                    InventoryFlag::None
+                                        | InventoryFlag::Hangar
+                                        | InventoryFlag::Cargo
+                                        | InventoryFlag::Unlocked
+                                )
+                                && is_valid_fit_stack(snap, i)
+                        } else {
+                            i.owner_id == char_id
+                                && i.location_id == station_id
+                                && i.flag == InventoryFlag::Hangar
+                                && is_valid_fit_stack(snap, i)
+                        }
                     })
-                    .map(|i| (i.item_id, i.quantity))
+                    .map(|i| (i.item_id, i.quantity, i.owner_id))
                     .collect();
-                matching_stacks.sort_by_key(|&(item_id, _)| {
+                matching_stacks.sort_by_key(|&(item_id, _, _)| {
                     let is_preferred = preferred_ids.is_some_and(|ids| ids.contains(&item_id));
                     (!is_preferred, item_id)
                 });
-                let total_avail: i64 = matching_stacks.iter().map(|(_, q)| *q as i64).sum();
+                let total_avail: i64 = matching_stacks.iter().map(|&(_, q, _)| q as i64).sum();
                 if total_avail == 0 {
                     *missing.entry(tid).or_insert(0) += req_qty as i64;
                     ship_failed = true;
@@ -1781,11 +2907,30 @@ fn validate_and_apply_fitting_with_options(
                     true
                 };
                 let mut to_consume = req_qty;
-                for (cid, avail) in matching_stacks {
+                for (cid, avail, src_owner) in matching_stacks {
                     if to_consume <= 0 {
                         break;
                     }
                     let take = avail.min(to_consume);
+                    if src_owner != char_id {
+                        let Some(src_rec) = snap.items.get(&cid) else {
+                            continue;
+                        };
+                        if validate_corp_item_take_access_in_snap(
+                            &ctx.sde, snap, char_id, src_owner, src_rec, false,
+                        )
+                        .is_err()
+                        {
+                            continue;
+                        }
+                    }
+                    let actor = if src_owner == char_id
+                        || !has_corp_office_ancestor_in_snap(&ctx.sde, snap, src_owner, cid)
+                    {
+                        Some(char_id)
+                    } else {
+                        None
+                    };
                     if take == avail && (!is_mod || take == 1) {
                         if !snap
                             .items
@@ -1797,9 +2942,9 @@ fn validate_and_apply_fitting_with_options(
                         if let Ok(mut moved) = snap.transfer_inventory_item(
                             cid,
                             eve_db::TransferItemSpec::move_whole(
+                                actor,
+                                Some(src_owner),
                                 Some(char_id),
-                                Some(char_id),
-                                None,
                                 ship_id,
                                 flag,
                             ),
@@ -1807,6 +2952,21 @@ fn validate_and_apply_fitting_with_options(
                             moved.singleton = is_mod || take == 1;
                             if let Some(it) = snap.items.get_mut(&cid) {
                                 it.singleton = moved.singleton;
+                            }
+                            if let Some(cont_id) = options.source_container_id {
+                                crate::services::fitting_containers_ships::record_inv_move_logs_in_snap(
+                                    &ctx.sde,
+                                    snap,
+                                    char_id,
+                                    cid,
+                                    cid,
+                                    tid,
+                                    take,
+                                    cont_id,
+                                    ship_id,
+                                    true,
+                                    now_unix,
+                                )?;
                             }
                             moved_items.push(moved);
                             ship_fitted = true;
@@ -1821,7 +2981,11 @@ fn validate_and_apply_fitting_with_options(
                         }
                     } else {
                         if snap
-                            .consume_exact_item_quantity(cid, take, stack_opts.clone())
+                            .consume_exact_item_quantity(
+                                cid,
+                                take,
+                                make_stack_opts(actor, src_owner),
+                            )
                             .is_err()
                         {
                             continue;
@@ -1840,6 +3004,21 @@ fn validate_and_apply_fitting_with_options(
                             ..Default::default()
                         };
                         snap.items.insert(split_id, new_item.clone());
+                        if let Some(cont_id) = options.source_container_id {
+                            crate::services::fitting_containers_ships::record_inv_move_logs_in_snap(
+                                &ctx.sde,
+                                snap,
+                                char_id,
+                                split_id,
+                                cid,
+                                tid,
+                                take,
+                                cont_id,
+                                ship_id,
+                                true,
+                                now_unix,
+                            )?;
+                        }
                         moved_items.push(new_item);
                         ship_fitted = true;
                         if is_mod {
@@ -1860,13 +3039,49 @@ fn validate_and_apply_fitting_with_options(
             if ship_fitted {
                 fitted_count += 1;
             }
-            if ship_failed && failed_ship_id.is_none() {
-                failed_ship_id = Some(ship_id);
+            if ship_failed {
+                if failed_ship_id.is_none() {
+                    failed_ship_id = Some(ship_id);
+                }
+                break;
+            }
+            if let Some(label) = options.ship_name {
+                if ship_fitted || sorted_desired.is_empty() {
+                    if snap
+                        .item_custom_names
+                        .get(&ship_id)
+                        .is_some_and(|n| n.starts_with("courier_cargo:"))
+                    {
+                        let msg = "Cannot rename courier mission cargo".to_string();
+                        return Err(BridgeRpcError::with_client_error(
+                            "CustomNameNotAllowed",
+                            msg.clone(),
+                            ClientError::CustomInfo(msg),
+                        ));
+                    }
+                    snap.item_custom_names.insert(ship_id, label.to_string());
+                    renamed_ship_ids.push(ship_id);
+                }
             }
         }
-    });
 
-    for &ship_id in target_ship_ids {
+        Ok((
+            resolved_ship_ids,
+            fitted_count,
+            missing,
+            moved_items,
+            fitted_online_states,
+            failed_ship_id,
+            renamed_ship_ids,
+        ))
+    })?;
+
+    if let Some(label) = options.ship_name {
+        for &ship_id in &renamed_ship_ids {
+            ctx.esi_state.set_custom_item_name(ship_id, label);
+        }
+    }
+    for &ship_id in &resolved_ship_ids {
         ctx.invalidate_ship_fitting(ship_id);
     }
     let mut fit_by_ship: HashMap<i64, Option<eve_dogma::ShipFittingEngine>> = HashMap::new();
@@ -1891,7 +3106,7 @@ fn validate_and_apply_fitting_with_options(
         }
     }
     if fitted_count > 0 {
-        for &ship_id in target_ship_ids {
+        for &ship_id in &resolved_ship_ids {
             crate::services::notify_emitters_skills_trade_godma::emit_ship_fitting_attr_changes_for_ship(
                 ctx,
                 char_id,
