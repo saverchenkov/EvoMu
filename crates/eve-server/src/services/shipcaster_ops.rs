@@ -24,6 +24,7 @@ use crate::services::cluster_macho_misc_services::{
 use eve_destiny::{Ball, MovementMode, SlimItemMeta};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::{is_low_sec_system, is_solar_system_id};
 use glam::DVec3;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -211,7 +212,7 @@ pub async fn deploy_fw_beacon_constructor(
         .get(&sys_id)
         .ok_or_else(|| rpc_err("InvalidSolarSystem", "Unknown solar system"))?;
     let rounded_sec = (sys_info.security_status * 10.0).round() / 10.0;
-    if sys_id >= 31_000_000 || sys_id == 30_100_000 || rounded_sec <= 0.0 || rounded_sec >= 0.45 {
+    if !is_low_sec_system(&ctx.sde, sys_id) || rounded_sec <= 0.0 || rounded_sec >= 0.45 {
         return Err(rpc_err(
             "InvalidBeaconDeploymentSystem",
             "Shipcaster Beacon Constructors can only be deployed in low-security Faction Warfare systems",
@@ -819,7 +820,7 @@ pub async fn handle(
                     .find(|l| l.solar_system_id == sys_id)
                     .cloned()
                 {
-                    if (30_000_000..40_000_000).contains(&target_arg)
+                    if is_solar_system_id(&ctx.sde, target_arg)
                         && target_arg as u32 != l.staging_system_id
                     {
                         return Some(Err(rpc_err(

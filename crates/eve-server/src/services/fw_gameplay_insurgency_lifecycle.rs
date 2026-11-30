@@ -19,6 +19,7 @@ use crate::services::insurgency_services::{
 use eve_db::lock_rank::AnyRwLock;
 use eve_destiny::{Ball, MovementMode};
 use eve_proto::BridgeRpcError;
+use eve_sde::classification::{classify_system, SystemClass};
 use glam::DVec3;
 use std::collections::HashMap;
 
@@ -700,7 +701,12 @@ pub async fn tick_insurgency_campaigns(ctx: &ServerContext, now_unix: u64) {
                             .sde
                             .solar_systems
                             .get(s)
-                            .is_some_and(|sys| sys.security_status > 0.0 && sys.security_status <= 0.8 && sys.solar_system_id < 31_000_000)
+                            .is_some_and(|sys| {
+                                matches!(
+                                    classify_system(&ctx.sde, sys.solar_system_id),
+                                    SystemClass::HighSec | SystemClass::LowSec
+                                ) && sys.security_status <= 0.8
+                            })
                 })
                 .collect();
             adj.sort_by_key(|s| (if snap.fw_system_occupations.contains_key(s) { 0u8 } else { 1u8 }, *s));

@@ -17,6 +17,9 @@ use eve_proto::pb;
 #[cfg(test)]
 use eve_proto::quasar::GoogleAny;
 use eve_proto::quasar::{DynamicValue, QuasarDescriptorRegistry, WireMessage};
+use eve_sde::classification::{
+    classify_system, is_unknown_space_system_id_range, SystemClass,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
@@ -956,7 +959,9 @@ enum CareerObjectiveMatch {
 }
 
 fn event_sec_band(ev: &CareerGameplayEvent<'_>) -> Option<CareerSecBand> {
-    if ev.is_wormhole == Some(true) || ev.solar_system_id.is_some_and(|id| id >= 31_000_000) {
+    if ev.is_wormhole == Some(true)
+        || ev.solar_system_id.is_some_and(is_unknown_space_system_id_range)
+    {
         return Some(CareerSecBand::Wormhole);
     }
     let sec = ev.security_status?;
@@ -1155,17 +1160,19 @@ pub(crate) fn solar_system_career_event<'a>(
     sys_id: u32,
 ) -> CareerGameplayEvent<'a> {
     let sys_opt = sde.solar_systems.get(&sys_id);
-    let is_wh = sys_id >= 31_000_000
-        || sys_opt.is_some_and(|s| {
-            s.wormhole_class_id
-                .or_else(|| {
-                    sde.constellations
-                        .get(&s.constellation_id)
-                        .and_then(|c| c.wormhole_class_id)
-                })
-                .or_else(|| sde.regions.get(&s.region_id).and_then(|r| r.wormhole_class_id))
-                .is_some()
-        });
+    let is_wh = matches!(
+        classify_system(sde, sys_id),
+        SystemClass::Wormhole(_) | SystemClass::Abyssal | SystemClass::Void
+    ) || sys_opt.is_some_and(|s| {
+        s.wormhole_class_id
+            .or_else(|| {
+                sde.constellations
+                    .get(&s.constellation_id)
+                    .and_then(|c| c.wormhole_class_id)
+            })
+            .or_else(|| sde.regions.get(&s.region_id).and_then(|r| r.wormhole_class_id))
+            .is_some()
+    });
     CareerGameplayEvent {
         activity_kind,
         solar_system_id: Some(sys_id),
@@ -2508,4 +2515,56 @@ pub(crate) fn record_combat_site_completion_in_system(
 
 #[cfg(test)] #[path = "quasar_career_goals_tests.rs"]
 mod quasar_career_goals_tests;
+
+#[cfg(test)]
+mod location_classification_regression_tests {
+    use super::*;
+
+    fn real_v24_sde() -> eve_sde::SdeRegistry {
+        let def = eve_sde::SdeRegistry::default_db_path();
+        if def.exists() {
+            return eve_sde::SdeRegistry::open(&def).expect("open default V24 evomu_sde.sqlite");
+        }
+        let mut dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for _ in 0..6 {
+            let candidate = dir.join("data/evomu_sde.sqlite");
+            if candidate.exists() {
+                return eve_sde::SdeRegistry::open(&candidate).expect("open V24 evomu_sde.sqlite");
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+        panic!("data/evomu_sde.sqlite not found");
+    }
+
+    #[test]
+    fn career_event_wormhole_flag_and_sec_band_preserve_v24_semantics() {
+        let sde = real_v24_sde();
+        // K-space Jita has wormhole_class_id = Some(7) in V24 SDE (preserved bug); Zarzakh has None.
+        assert_eq!(solar_system_career_event(&sde, "travel", 30_000_142).is_wormhole, Some(true));
+        assert_eq!(solar_system_career_event(&sde, "travel", 30_000_021).is_wormhole, Some(true)); // Pochven (wh=25)
+        assert_eq!(solar_system_career_event(&sde, "travel", 30_100_000).is_wormhole, Some(false)); // Zarzakh (wh=None)
+        assert_eq!(solar_system_career_event(&sde, "travel", 31_000_001).is_wormhole, Some(true)); // Wormhole
+        assert_eq!(solar_system_career_event(&sde, "travel", 32_000_001).is_wormhole, Some(true)); // Abyssal
+        assert_eq!(solar_system_career_event(&sde, "travel", 34_000_001).is_wormhole, Some(true)); // Void V-001
+        assert_eq!(solar_system_career_event(&sde, "travel", 36_000_001).is_wormhole, Some(true)); // Void GPMS-01
+
+        assert!(matches!(
+            event_sec_band(&CareerGameplayEvent {
+                solar_system_id: Some(31_000_001),
+                ..Default::default()
+            }),
+            Some(CareerSecBand::Wormhole)
+        ));
+        assert!(matches!(
+            event_sec_band(&CareerGameplayEvent {
+                solar_system_id: Some(30_100_000),
+                security_status: Some(-1.0),
+                ..Default::default()
+            }),
+            Some(CareerSecBand::NullSec)
+        ));
+    }
+}
 
