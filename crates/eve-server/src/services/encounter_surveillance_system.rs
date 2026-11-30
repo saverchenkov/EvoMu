@@ -424,7 +424,18 @@ pub async fn handle_ess_link(
 
     let now_unix = ctx.now_unix();
 
-    let (payout, link_started_only, unlocked_until_new, new_bal_f64, reserve_terminated) = ctx.db.try_with_mut_snapshot(|snap| {
+    enum AttemptLinkTxOutcome {
+        ExpiredReserveLinkSevered,
+        DeferredError(BridgeRpcError),
+        LinkedOrPaid {
+            payout: f64,
+            link_started_only: bool,
+            unlocked_until_new: Option<u64>,
+            reserve_terminated: bool,
+        },
+    }
+
+    let tx_outcome = ctx.db.try_with_mut_snapshot(|snap| -> Result<AttemptLinkTxOutcome, BridgeRpcError> {
         let is_reserve = method == "AttemptLinkToReserveBank";
         let mut unlocked_until_new: Option<u64> = None;
         let unlocked_until = snap
@@ -434,17 +445,36 @@ pub async fn handle_ess_link(
             .copied()
             .unwrap_or(0);
         let mut pulse_st = crate::services::space_destiny::get_ess_reserve_pulses(snap, sys_id);
-        let eff_unlocked_until = pulse_st.unlocked_until_unix.max(unlocked_until);
-        let is_unlocked = eff_unlocked_until > now_unix
-            || (pulse_st.unlocked_until_unix == 0 && pulse_st.pulses_remaining > 0);
+        let mut eff_unlocked_until = pulse_st.unlocked_until_unix.max(unlocked_until);
+        // Reserve Bank stays unlocked strictly while `eff_unlocked_until > now_unix`; never allow
+        // stale `pulses_remaining > 0` with `unlocked_until_unix == 0` to keep it permanently open.
+        let mut is_unlocked = eff_unlocked_until > now_unix;
+        let mut cleared_stale_unlock = false;
         if is_reserve {
             if let Some(other) = pulse_st.reserve_linked_character_id {
                 if other != char_id {
-                    return Err(BridgeRpcError {
-                        code: "EssReserveAlreadyLinked".into(),
-                        message: format!("ESS Reserve Bank in system {sys_id} is already linked by character {other}"),
-                        client_error: None,
-                    });
+                    if eff_unlocked_until > 0 && now_unix >= eff_unlocked_until {
+                        pulse_st.reserve_linked_character_id = None;
+                        pulse_st.reserve_link_started_tick = None;
+                        pulse_st.link_started_unix = None;
+                        pulse_st.unlocked_until_unix = 0;
+                        pulse_st.pulses_remaining = 0;
+                        pulse_st.pulses_total = 0;
+                        pulse_st.last_pulse_sec = None;
+                        crate::services::space_destiny::set_ess_reserve_pulses(snap, sys_id, &pulse_st);
+                        snap.combat_crimewatch_state
+                            .ess_reserve_unlocked_until
+                            .remove(&sys_id);
+                        eff_unlocked_until = 0;
+                        is_unlocked = false;
+                        cleared_stale_unlock = true;
+                    } else {
+                        return Err(BridgeRpcError {
+                            code: "EssReserveAlreadyLinked".into(),
+                            message: format!("ESS Reserve Bank in system {sys_id} is already linked by character {other}"),
+                            client_error: None,
+                        });
+                    }
                 }
             }
         } else if let Some(st) = snap.system_states.get(&sys_id) {
@@ -465,6 +495,20 @@ pub async fn handle_ess_link(
                 .get(&sys_id)
                 .is_some_and(|st| st.ess_linked_character_id == Some(char_id))
         };
+        if is_reserve && already_linked && (eff_unlocked_until == 0 || now_unix >= eff_unlocked_until) {
+            pulse_st.reserve_linked_character_id = None;
+            pulse_st.reserve_link_started_tick = None;
+            pulse_st.link_started_unix = None;
+            pulse_st.unlocked_until_unix = 0;
+            pulse_st.pulses_remaining = 0;
+            pulse_st.pulses_total = 0;
+            pulse_st.last_pulse_sec = None;
+            crate::services::space_destiny::set_ess_reserve_pulses(snap, sys_id, &pulse_st);
+            snap.combat_crimewatch_state
+                .ess_reserve_unlocked_until
+                .remove(&sys_id);
+            return Ok(AttemptLinkTxOutcome::ExpiredReserveLinkSevered);
+        }
         if is_reserve && !already_linked {
             if is_unlocked {
                 if pulse_st.pulses_total == 0 && pulse_st.last_pulse_sec.is_none() {
@@ -483,14 +527,38 @@ pub async fn handle_ess_link(
                     });
                 }
             } else {
-                let (key_id, _key_type_id, dur_mins) = select_valid_ess_reserve_key_in_cargo(
+                if pulse_st.unlocked_until_unix > 0
+                    || pulse_st.pulses_remaining > 0
+                    || pulse_st.pulses_total > 0
+                    || pulse_st.last_pulse_sec.is_some()
+                    || unlocked_until > 0
+                {
+                    pulse_st.unlocked_until_unix = 0;
+                    pulse_st.pulses_remaining = 0;
+                    pulse_st.pulses_total = 0;
+                    pulse_st.last_pulse_sec = None;
+                    crate::services::space_destiny::set_ess_reserve_pulses(snap, sys_id, &pulse_st);
+                    snap.combat_crimewatch_state
+                        .ess_reserve_unlocked_until
+                        .remove(&sys_id);
+                    cleared_stale_unlock = true;
+                }
+                let (key_id, _key_type_id, dur_mins) = match select_valid_ess_reserve_key_in_cargo(
                     &ctx.sde,
                     snap,
                     char_id,
                     ship_id,
                     sys_id,
                     None,
-                )?;
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if cleared_stale_unlock {
+                            return Ok(AttemptLinkTxOutcome::DeferredError(e));
+                        }
+                        return Err(e);
+                    }
+                };
                 if let Some(key_owner) = snap.items.get(&key_id).map(|i| i.owner_id) {
                     let mut opts = eve_db::ConsumeExactOptions::for_owner_exact(
                         Some(char_id),
@@ -539,6 +607,9 @@ pub async fn handle_ess_link(
 
         if !already_linked {
             if is_reserve {
+                // Record the initial link tick so manual Pulse #1 completes after the 5-tick link
+                // warmup, while background `tick_ess_reserve_bank_links` and subsequent manual
+                // pulses enforce the 60-second cadence via `last_pulse_sec`.
                 pulse_st.reserve_linked_character_id = Some(char_id);
                 pulse_st.reserve_link_started_tick = Some(current_tick);
                 pulse_st.link_started_unix = Some(now_unix);
@@ -547,7 +618,12 @@ pub async fn handle_ess_link(
                 st.ess_linked_character_id = Some(char_id);
                 st.ess_link_started_tick = Some(current_tick);
             }
-            return Ok((0.0, true, unlocked_until_new, None, false));
+            return Ok(AttemptLinkTxOutcome::LinkedOrPaid {
+                payout: 0.0,
+                link_started_only: true,
+                unlocked_until_new,
+                reserve_terminated: false,
+            });
         }
         let start_tick = if is_reserve {
             pulse_st.reserve_link_started_tick.unwrap_or(current_tick)
@@ -595,6 +671,8 @@ pub async fn handle_ess_link(
                 pulse_st.link_started_unix = None;
                 if pulse_st.pulses_remaining == 0 {
                     pulse_st.unlocked_until_unix = 0;
+                    pulse_st.pulses_total = 0;
+                    pulse_st.last_pulse_sec = None;
                     snap.combat_crimewatch_state
                         .ess_reserve_unlocked_until
                         .remove(&sys_id);
@@ -612,11 +690,9 @@ pub async fn handle_ess_link(
             b
         };
 
-        let mut bal_wire = None;
         if let Some(ch) = snap.characters.get_mut(&char_id) {
             ch.balance = ch.balance.checked_add(bank).unwrap_or(ch.balance);
             let bal_after = ch.balance;
-            bal_wire = Some(bal_after.to_wire_f64());
             let (entry_type, desc) = if is_reserve {
                 (
                     "ESSReserveBankPayout",
@@ -628,7 +704,8 @@ pub async fn handle_ess_link(
                     format!("ESS Main Bank hack payout in system {sys_id}"),
                 )
             };
-            snap.append_journal(char_id, entry_type, bank, bal_after, desc);
+            let j_id = snap.append_journal(char_id, entry_type, bank, bal_after, desc);
+            snap.wallet_journal_timestamps.insert(j_id, now_unix);
         }
         if bank.0 > 0 {
             let list = if is_reserve {
@@ -644,8 +721,37 @@ pub async fn handle_ess_link(
             };
             list.push((char_id, bank.to_wire_f64(), now_unix));
         }
-        Ok((bank.to_wire_f64(), false, unlocked_until_new, bal_wire, reserve_terminated))
+        Ok(AttemptLinkTxOutcome::LinkedOrPaid {
+            payout: bank.to_wire_f64(),
+            link_started_only: false,
+            unlocked_until_new,
+            reserve_terminated,
+        })
     })?;
+
+    let (payout, link_started_only, unlocked_until_new, reserve_terminated) = match tx_outcome {
+        AttemptLinkTxOutcome::ExpiredReserveLinkSevered => {
+            super::notify_emitters_combat_ess_progression::emit_reserve_bank_player_link_disconnected(
+                ctx,
+                char_id,
+                sys_id,
+                0,
+            );
+            let msg = format!("ESS Reserve Bank unlock window in system {sys_id} has expired");
+            return Err(BridgeRpcError::with_client_error(
+                "EssReserveWindowExpired",
+                msg.clone(),
+                eve_proto::ClientError::CustomInfo(msg),
+            ));
+        }
+        AttemptLinkTxOutcome::DeferredError(err) => return Err(err),
+        AttemptLinkTxOutcome::LinkedOrPaid {
+            payout,
+            link_started_only,
+            unlocked_until_new,
+            reserve_terminated,
+        } => (payout, link_started_only, unlocked_until_new, reserve_terminated),
+    };
 
     if unlocked_until_new.is_some() {
         if let Some(sde_sys) = ctx.sde.solar_systems.get(&sys_id) {
@@ -701,7 +807,6 @@ pub async fn handle_ess_link(
     emit_crimewatch_timer_notifications(ctx, char_id, now_unix);
 
     if payout > 0.0 {
-        let _ = new_bal_f64;
         let now_u = ctx.now_unix();
         let (post_main_cents, post_reserve_cents) = ctx.db.with_snapshot(|snap| {
             snap.system_states

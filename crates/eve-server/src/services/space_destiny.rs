@@ -483,6 +483,19 @@ pub async fn handle(
                 crate::services::pve_ess_reserve_banks::ensure_ess_reserve_bank_not_already_unlocked(
                     snap, sys_id, now_unix, rt_until,
                 )?;
+                let reserve_bal_cents = snap
+                    .system_states
+                    .get(&sys_id)
+                    .map(|s| s.ess_reserve_bank.0)
+                    .unwrap_or(0);
+                if reserve_bal_cents <= 0 {
+                    let msg = format!("ESS Reserve Bank in system {sys_id} is empty");
+                    return Err(BridgeRpcError::with_client_error(
+                        "EssBankEmpty",
+                        msg.clone(),
+                        eve_proto::ClientError::CustomInfo(msg),
+                    ));
+                }
                 let (key_item_id, key_type_id, duration_mins) =
                     crate::services::encounter_surveillance_system::select_valid_ess_reserve_key_in_cargo(
                         &ctx.sde, snap, char_id, ship_id, sys_id, key_item_id_arg,
