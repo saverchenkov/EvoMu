@@ -8,6 +8,9 @@ use eve_destiny::{Ball, MovementMode};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_sde::attr_ids;
+use eve_sde::classification::{
+    classify_system, is_abyssal_system, is_station_id, is_structure_id, SystemClass,
+};
 use glam::DVec3;
 use std::collections::HashMap;
 
@@ -23,6 +26,17 @@ pub mod structure_lifecycle;
 pub mod structure_ansiblex_navigation;
 #[path = "structure_lifecycle_rpc.rs"]
 pub mod structure_lifecycle_rpc;
+
+fn is_mobile_cyno_inhibitor_restricted_space(sde: &eve_sde::SdeRegistry, sys_id: u32) -> bool {
+    matches!(
+        classify_system(sde, sys_id),
+        SystemClass::HighSec
+            | SystemClass::Wormhole(_)
+            | SystemClass::Abyssal
+            | SystemClass::Void
+            | SystemClass::Zarzakh
+    ) || !sde.solar_systems.contains_key(&sys_id)
+}
 
 /// Restores shield and capacitor to maximum on dock while preserving armor, hull, and module damage (`#1082`).
 pub(crate) fn docked_combat_state_recharging_shield_and_cap(
@@ -142,7 +156,11 @@ pub async fn handle(
             };
             let first_arg = args.first().and_then(|a| a.as_i64());
             let (sys_id, is_station_lookup) = match first_arg {
-                Some(id) if id >= 60_000_000 => {
+                Some(id)
+                    if is_station_id(&ctx.sde, id)
+                        || is_structure_id(id)
+                        || ctx.db.with_snapshot(|snap| snap.structures.contains_key(&id)) =>
+                {
                     let st = ctx.sde.stations.get(&id).map(|s| s.solar_system_id).or_else(|| {
                         ctx.db.with_snapshot(|snap| snap.structures.get(&id).map(|s| s.solar_system_id))
                     });
@@ -417,7 +435,7 @@ pub async fn handle(
             };
             let is_structure =
                 ctx.db.with_snapshot(|snap| snap.structures.contains_key(&station_id))
-                    || station_id >= 1_000_000_000_000;
+                    || is_structure_id(station_id);
             crate::services::space_navigation_advanced::deactivate_ship_modules_on_leave_space(
                 ctx,
                 char_id,
@@ -797,7 +815,7 @@ pub async fn handle(
                 }));
             };
             let is_structure = service == "structureDocking"
-                || dock_id >= 1_000_000_000_000
+                || is_structure_id(dock_id)
                 || ctx.db.with_snapshot(|snap| snap.structures.contains_key(&dock_id));
 
             let Some(handle) = ctx.systems.get_handle(sys_id) else {
@@ -1222,7 +1240,7 @@ pub async fn handle(
                 }));
             }
             let is_mobile = crate::services::mobile_deployables::is_mobile_structure(&ctx.sde, item.type_id);
-            if (32_000_000..=32_999_999).contains(&sys_id)
+            if is_abyssal_system(&ctx.sde, sys_id)
                 && (is_mobile || matches!(item_type.category_id, 22 | 65) || item_type.group_id == 1246)
             {
                 return Some(Err(BridgeRpcError {
@@ -1286,7 +1304,7 @@ pub async fn handle(
             let corr5 = crate::services::insurgency_services::insurgency_system_corruption_stage(ctx, sys_id) >= 5;
             if item_type.group_id == crate::services::mobile_deployables::GROUP_MOBILE_CYNO_INHIBITOR
                 && !crate::services::mobile_deployables::is_starter_or_career_system(&ctx.sde, sys_id)
-                && (sys_sec >= 0.45 || sys_id >= 31_000_000 || sys_id == 30_100_000)
+                && is_mobile_cyno_inhibitor_restricted_space(&ctx.sde, sys_id)
             {
                 return Some(Err(BridgeRpcError {
                     code: "CantAnchorInHighSecOrWormhole".into(),
@@ -1365,7 +1383,7 @@ pub async fn handle(
             };
 
             let is_mobile = crate::services::mobile_deployables::is_mobile_structure(&ctx.sde, item.type_id);
-            if (32_000_000..=32_999_999).contains(&sys_id)
+            if is_abyssal_system(&ctx.sde, sys_id)
                 && (is_mobile || matches!(item_type.category_id, 22 | 65) || item_type.group_id == 1246)
             {
                 return Some(Err(BridgeRpcError {
@@ -1712,5 +1730,43 @@ pub(crate) const RPCS: &[RpcEntry] = &[
 
 #[cfg(test)] #[path = "station_structure_tests.rs"]
 mod station_structure_tests;
+
+#[cfg(test)]
+mod location_classification_regression_tests {
+    use super::*;
+
+    fn real_v24_sde() -> eve_sde::SdeRegistry {
+        let def = eve_sde::SdeRegistry::default_db_path();
+        if def.exists() {
+            return eve_sde::SdeRegistry::open(&def).expect("open default V24 evomu_sde.sqlite");
+        }
+        let mut dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for _ in 0..6 {
+            let candidate = dir.join("data/evomu_sde.sqlite");
+            if candidate.exists() {
+                return eve_sde::SdeRegistry::open(&candidate).expect("open V24 evomu_sde.sqlite");
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+        panic!("data/evomu_sde.sqlite not found");
+    }
+
+    #[test]
+    fn mobile_cyno_inhibitor_restricted_space_preserves_v24_semantics() {
+        let sde = real_v24_sde();
+        assert!(is_mobile_cyno_inhibitor_restricted_space(&sde, 30_000_142)); // HighSec
+        assert!(!is_mobile_cyno_inhibitor_restricted_space(&sde, 30_002_086)); // LowSec
+        assert!(!is_mobile_cyno_inhibitor_restricted_space(&sde, 30_004_759)); // NullSec
+        assert!(!is_mobile_cyno_inhibitor_restricted_space(&sde, 30_000_021)); // Pochven (preserved)
+        assert!(!is_mobile_cyno_inhibitor_restricted_space(&sde, 30_000_420)); // Special UUA-F4
+        assert!(is_mobile_cyno_inhibitor_restricted_space(&sde, 30_100_000)); // Zarzakh
+        assert!(is_mobile_cyno_inhibitor_restricted_space(&sde, 31_000_001)); // Wormhole
+        assert!(is_mobile_cyno_inhibitor_restricted_space(&sde, 32_000_001)); // Abyssal
+        assert!(is_mobile_cyno_inhibitor_restricted_space(&sde, 34_000_001)); // Void V-001
+        assert!(is_mobile_cyno_inhibitor_restricted_space(&sde, 36_000_001)); // Void GPMS-01
+    }
+}
 
 

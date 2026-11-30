@@ -6,6 +6,9 @@ use crate::router::{BoundObjectEntry, ServerContext};
 use eve_destiny::{Ball, MovementMode};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::{
+    classify_system, is_abyssal_system, is_null_sec_system, is_wormhole_system, SystemClass,
+};
 use eve_sde::SolarSystemId;
 use glam::DVec3;
 use std::collections::HashMap;
@@ -13,6 +16,39 @@ use std::collections::HashMap;
 use super::{execute_cosmic_wormhole_jump, AU_IN_METERS};
 
 const BEYONCE_SVC: &str = "beyonce";
+
+fn is_disallowed_pochven_entry_origin(sde: &eve_sde::SdeRegistry, old_sys: u32) -> bool {
+    matches!(
+        classify_system(sde, old_sys),
+        SystemClass::Pochven
+            | SystemClass::Zarzakh
+            | SystemClass::Wormhole(_)
+            | SystemClass::Abyssal
+            | SystemClass::Void
+    )
+}
+
+fn is_disallowed_needlejack_origin(sde: &eve_sde::SdeRegistry, old_sys: u32) -> bool {
+    matches!(
+        classify_system(sde, old_sys),
+        SystemClass::Pochven | SystemClass::Zarzakh | SystemClass::Abyssal
+    )
+}
+
+fn is_needlejack_nullsec_destination(
+    sde: &eve_sde::SdeRegistry,
+    old_sys: u32,
+    sid: u32,
+    sys: &eve_sde::SolarSystem,
+) -> bool {
+    sid != old_sys
+        && is_null_sec_system(sde, sid)
+        && sys.security_status < 0.0
+        && !matches!(
+            sys.region_id,
+            10_000_070 | 10_000_004 | 10_000_017 | 10_000_019 | 10_001_000
+        )
+}
 
 async fn wake_jump_destination_system(
     ctx: &ServerContext,
@@ -650,7 +686,7 @@ async fn handle_random_jump_filament(
         if is_exit && old_reg != 10_000_070 {
             return Err(BridgeRpcError::user_error("PochvenExitFilamentRequiresPochvenOrigin"));
         }
-        if !is_exit && (old_reg == 10_000_070 || old_sys == 30_100_000 || old_sys >= 31_000_000) {
+        if !is_exit && is_disallowed_pochven_entry_origin(&ctx.sde, old_sys) {
             return Err(BridgeRpcError::user_error("PochvenEntryFilamentDisallowedOrigin"));
         }
         crate::services::space_destiny::space_pochven_wormholes::resolve_pochven_filament_candidates(
@@ -660,16 +696,15 @@ async fn handle_random_jump_filament(
             char_id,
         )?
     } else {
-        if old_reg == 10_000_070
-            || old_sys == 30_100_000
-            || (32_000_000..=32_999_999).contains(&old_sys)
-        {
+        if is_disallowed_needlejack_origin(&ctx.sde, old_sys) {
             return Err(BridgeRpcError::user_error("NeedlejackDisallowedOrigin"));
         }
-        ctx.sde.solar_systems.iter().filter(|(&sid, s)| {
-            sid != old_sys && s.security_status < 0.0 && sid < 31_000_000
-                && !matches!(s.region_id, 10000070 | 10000004 | 10000017 | 10000019 | 10001000)
-        }).map(|(&sid, _)| sid).collect()
+        ctx.sde
+            .solar_systems
+            .iter()
+            .filter(|(&sid, s)| is_needlejack_nullsec_destination(&ctx.sde, old_sys, sid, s))
+            .map(|(&sid, _)| sid)
+            .collect()
     };
     if candidate_systems.is_empty() {
         return Err(BridgeRpcError { code: "NoNullsecSystemInSde".into(), message: "No destination solar system found in SDE".into(), client_error: None });
@@ -1102,8 +1137,8 @@ async fn handle_cmd_jump_to_structure_beacon(
             allow_bubbled: false,
         },
     )?;
-    if (32_000_000..=32_999_999).contains(&cur_sys_id)
-        || (32_000_000..=32_999_999).contains(&target_sys_id)
+    if is_abyssal_system(&ctx.sde, cur_sys_id)
+        || is_abyssal_system(&ctx.sde, target_sys_id)
     {
         return Err(BridgeRpcError { code: "JumpDriveForbiddenInAbyssalSpace".into(), message: "Jump drive and cynosural beacon operations are prohibited in Abyssal Deadspace".into(), client_error: None });
     }
@@ -1286,13 +1321,13 @@ async fn validate_pharolux_beacon_target(
         .db
         .with_snapshot(|snap| validate_structure_cyno_beacon(snap, char_id, target_struct_id, target_sys_hint))?;
     let target_sys_id = target_struct.solar_system_id;
-    if (31_000_000..32_000_000).contains(&cur_sys_id)
-        || (31_000_000..32_000_000).contains(&target_sys_id)
+    if is_wormhole_system(&ctx.sde, cur_sys_id)
+        || is_wormhole_system(&ctx.sde, target_sys_id)
     {
         return Err(BridgeRpcError { code: "JumpDriveForbiddenInWormholeSpace".into(), message: "Jump drive and cynosural beacon operations are prohibited in wormhole space".into(), client_error: None });
     }
-    if (32_000_000..=32_999_999).contains(&cur_sys_id)
-        || (32_000_000..=32_999_999).contains(&target_sys_id)
+    if is_abyssal_system(&ctx.sde, cur_sys_id)
+        || is_abyssal_system(&ctx.sde, target_sys_id)
     {
         return Err(BridgeRpcError { code: "JumpDriveForbiddenInAbyssalSpace".into(), message: "Jump drive and cynosural beacon operations are prohibited in Abyssal Deadspace".into(), client_error: None });
     }
@@ -1372,7 +1407,10 @@ async fn handle_cone_scan(
             client_error: None,
         }));
     };
-    if sys_id == 30_100_000 || (32_000_000..=32_999_999).contains(&sys_id) {
+    if matches!(
+        classify_system(&ctx.sde, sys_id),
+        SystemClass::Zarzakh | SystemClass::Abyssal
+    ) {
         return Some(Err(BridgeRpcError::from_user_key(eve_proto::UserErrorKey::CannotDscanInThisSystem)));
     }
     if session.ship_id.is_none() {
@@ -1659,10 +1697,10 @@ async fn handle_cmd_beacon_jump_fleet(ctx: &ServerContext, session: &mut Session
     if !same_fleet {
         return Err(BridgeRpcError { code: "FleetNotInFleet".into(), message: format!("Target character {target_char_id} is not in caller's fleet"), client_error: None });
     }
-    if (31_000_000..32_000_000).contains(&cur_sys_id) || (31_000_000..32_000_000).contains(&target_sys_id) {
+    if is_wormhole_system(&ctx.sde, cur_sys_id) || is_wormhole_system(&ctx.sde, target_sys_id) {
         return Err(BridgeRpcError { code: "JumpDriveForbiddenInWormholeSpace".into(), message: "Jump drive operations are prohibited in wormhole space".into(), client_error: None });
     }
-    if (32_000_000..=32_999_999).contains(&cur_sys_id) || (32_000_000..=32_999_999).contains(&target_sys_id) {
+    if is_abyssal_system(&ctx.sde, cur_sys_id) || is_abyssal_system(&ctx.sde, target_sys_id) {
         return Err(BridgeRpcError { code: "JumpDriveForbiddenInAbyssalSpace".into(), message: "Jump drive operations are prohibited in Abyssal Deadspace".into(), client_error: None });
     }
     if cur_sys_id == 30_100_000 || target_sys_id == 30_100_000 {
@@ -1885,4 +1923,56 @@ mod space_cyno_filaments_tests;
 #[cfg(test)]
 #[path = "space_cyno_filaments_edges_tests.rs"]
 mod space_cyno_filaments_edges_tests;
+
+#[cfg(test)]
+mod location_classification_regression_tests {
+    use super::*;
+
+    fn real_v24_sde() -> eve_sde::SdeRegistry {
+        let def = eve_sde::SdeRegistry::default_db_path();
+        if def.exists() {
+            return eve_sde::SdeRegistry::open(&def).expect("open default V24 evomu_sde.sqlite");
+        }
+        let mut dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for _ in 0..6 {
+            let candidate = dir.join("data/evomu_sde.sqlite");
+            if candidate.exists() {
+                return eve_sde::SdeRegistry::open(&candidate).expect("open V24 evomu_sde.sqlite");
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+        panic!("data/evomu_sde.sqlite not found");
+    }
+
+    #[test]
+    fn filament_origin_and_needlejack_filters_preserve_exact_v24_semantics() {
+        let sde = real_v24_sde();
+        assert!(is_disallowed_pochven_entry_origin(&sde, 30_000_021)); // Pochven
+        assert!(is_disallowed_pochven_entry_origin(&sde, 30_100_000)); // Zarzakh
+        assert!(!is_disallowed_pochven_entry_origin(&sde, 30_000_420)); // Special UUA-F4
+        assert!(is_disallowed_pochven_entry_origin(&sde, 31_000_001)); // Wormhole
+        assert!(is_disallowed_pochven_entry_origin(&sde, 32_000_001)); // Abyssal
+        assert!(is_disallowed_pochven_entry_origin(&sde, 34_000_001)); // Void V-001
+        assert!(is_disallowed_pochven_entry_origin(&sde, 36_000_001)); // Void GPMS-01
+
+        assert!(is_disallowed_needlejack_origin(&sde, 30_000_021)); // Pochven
+        assert!(is_disallowed_needlejack_origin(&sde, 30_100_000)); // Zarzakh
+        assert!(!is_disallowed_needlejack_origin(&sde, 31_000_001)); // Wormhole
+        assert!(is_disallowed_needlejack_origin(&sde, 32_000_001)); // Abyssal
+        assert!(!is_disallowed_needlejack_origin(&sde, 34_000_001)); // Void V-001
+        assert!(!is_disallowed_needlejack_origin(&sde, 36_000_001)); // Void GPMS-01
+
+        let sys_ok = sde.solar_systems.get(&30_004_759).expect("1DQ1-A");
+        assert!(is_needlejack_nullsec_destination(&sde, 30_000_142, 30_004_759, sys_ok));
+        for blocked_sid in [30_000_021, 30_100_000, 30_000_420, 31_000_001, 32_000_001, 34_000_001, 36_000_001] {
+            let sys = sde.solar_systems.get(&blocked_sid).expect("v24 sys");
+            assert!(
+                !is_needlejack_nullsec_destination(&sde, 30_000_142, blocked_sid, sys),
+                "system {blocked_sid} must not be needlejack destination"
+            );
+        }
+    }
+}
 

@@ -13,6 +13,7 @@ pub use crate::services::mining_advanced::mining_compression::{
     resolve_reprocessable_materials_for_portions, structure_has_online_reprocessing_service,
 };
 use eve_db::{InventoryFlag, InventoryItemRecord, IskCents};
+use eve_sde::classification::{is_structure_id, is_wormhole_system};
 use eve_sde::TypeId;
 use eve_destiny::{Ball, MovementMode};
 use eve_machonet::SessionState;
@@ -811,8 +812,7 @@ pub(crate) async fn handle_mine(
                 .get(&sys_id)
                 .map(|s| s.security_status)
                 .unwrap_or(0.5);
-            let is_wh_or_lowsec =
-                (31_000_000..=31_002_605).contains(&sys_id) || sys_sec < 0.45;
+            let is_wh_or_lowsec = is_wormhole_system(&ctx.sde, sys_id) || sys_sec < 0.45;
             if is_wh_or_lowsec {
                 let gas_pos = ast_pos_opt.unwrap_or(DVec3::ZERO);
                 let existing_balls = handle.list_balls().await.unwrap_or_default();
@@ -1911,7 +1911,7 @@ pub async fn handle(
             let now_unix = ctx.now_unix();
             let char_skills = ctx.character_skill_levels(char_id);
             let res = ctx.db.try_with_mut_snapshot(|snap| {
-                if station_id >= 1_000_000_000_000 {
+                if is_structure_id(station_id) {
                     crate::services::structure_profile_services::require_structure_service_access_in_snap(
                         Some(ctx),
                         snap,
@@ -2240,7 +2240,7 @@ pub async fn handle(
                         } else {
                             IskCents(0)
                         };
-                        if station_id >= 1_000_000_000_000 {
+                        if is_structure_id(station_id) {
                             if let Some(owner_corp_id) =
                                 snap.structures.get(&station_id).map(|s| s.owner_corp_id)
                             {
@@ -2330,7 +2330,7 @@ pub async fn handle(
                     client_error: None,
                 }));
             };
-            if station_id < 1_000_000_000_000
+            if !is_structure_id(station_id)
                 && !crate::services::station_structure::npc_station_offers_service(&ctx.sde, station_id, 5)
             {
                 return Some(Err(BridgeRpcError {
@@ -2340,7 +2340,7 @@ pub async fn handle(
                 }));
             }
             let now_unix = ctx.now_unix();
-            if station_id >= 1_000_000_000_000 {
+            if is_structure_id(station_id) {
                 let acl_err = ctx.db.with_snapshot(|snap| -> Result<(), BridgeRpcError> {
                     if !crate::services::station_structure::structure_upwell_ops::evaluate_character_structure_access_in_snap_at(
                         snap, station_id, char_id, Some(now_unix),
@@ -2379,7 +2379,7 @@ pub async fn handle(
                 let (mut base, _, tax) = dummy_type
                     .map(|t| compute_reprocessing_rates_for_item_at(&ctx.sde, snap, char_id, station_id, t, Some(now_unix)))
                     .unwrap_or((0.50, 0.50, 0.0));
-                if station_id >= 1_000_000_000_000 {
+                if is_structure_id(station_id) {
                     base = compute_structure_rigged_base_yield(&ctx.sde, snap, station_id, None);
                 }
                 (base, tax)

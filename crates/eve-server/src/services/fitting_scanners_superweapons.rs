@@ -136,7 +136,7 @@ pub(crate) fn unlock_hacking_container_state_in_snap(
         crate::services::pve_dungeon_runtime::is_active_dungeon_object_in_snap(snap, target_id);
     if let Some(cont) = snap.items.get_mut(&target_id) {
         if !locked_by_job
-            && (30_000_000..=39_999_999).contains(&cont.location_id)
+            && eve_sde::classification::is_solar_system_id_range(cont.location_id)
             && cont.flag == InventoryFlag::Locked
         {
             cont.flag = if in_active_dungeon {
@@ -370,7 +370,7 @@ fn resolve_ship_system_handle_sync(
                     .and_then(|i| u32::try_from(i.location_id).ok())
                     .filter(|s| {
                         ctx.sde.solar_systems.contains_key(s)
-                            || (32_000_000..=32_999_999).contains(s)
+                            || eve_sde::classification::is_abyssal_system(&ctx.sde, *s)
                     })
             })
         })
@@ -475,7 +475,10 @@ pub(crate) fn apply_active_dbuffs_and_system_effects_to_ship_attrs_excluding(
             .and_then(|i| {
                 u32::try_from(i.location_id)
                     .ok()
-                    .filter(|s| ctx.sde.solar_systems.contains_key(s) || (32_000_000..=32_999_999).contains(s))
+                    .filter(|s| {
+                        ctx.sde.solar_systems.contains_key(s)
+                            || eve_sde::classification::is_abyssal_system(&ctx.sde, *s)
+                    })
             })
             .or_else(|| {
                 let owner_id = snap.items.get(&ship_id).map(|i| i.owner_id)?;
@@ -489,7 +492,7 @@ pub(crate) fn apply_active_dbuffs_and_system_effects_to_ship_attrs_excluding(
             })
     });
     if let Some(sys_id) = sys_id_opt {
-        let in_abyssal_sys = (32_000_000..=32_999_999).contains(&sys_id);
+        let in_abyssal_sys = eve_sde::classification::is_abyssal_system(&ctx.sde, sys_id);
         let pocket_weather = crate::services::pve_special_sites_abyssal::read_abyssal_state(ctx, |st| {
             st.pockets
                 .values()
@@ -1113,7 +1116,7 @@ fn handle_system_wide_effects(
             let sys_id = args
                 .first()
                 .and_then(|a| a.as_i64())
-                .filter(|&s| s >= 30_000_000 && s <= 39_999_999)
+                .filter(|&s| eve_sde::classification::is_solar_system_id(&ctx.sde, s))
                 .map(|s| s as u32)
                 .or(session.solar_system_id)
                 .unwrap_or(31_000_001);
@@ -1132,7 +1135,7 @@ fn handle_system_wide_effects(
                 let reset_sys = args
                     .first()
                     .and_then(|a| a.as_i64())
-                    .filter(|&s| s >= 30_000_000)
+                    .filter(|&s| eve_sde::classification::is_solar_system_id(&ctx.sde, s))
                     .map(|s| s as u32)
                     .unwrap_or(sys_id);
                 let _prev = ctx.systems.clear_system_wide_effect(reset_sys);
@@ -1172,7 +1175,9 @@ fn handle_system_wide_effects(
                 let req_tid_opt = if args.len() >= 2 {
                     args.get(1).and_then(|a| a.as_i64())
                 } else {
-                    args.first().and_then(|a| a.as_i64()).filter(|&t| t < 30_000_000)
+                    args.first()
+                        .and_then(|a| a.as_i64())
+                        .filter(|&t| t < i64::from(eve_sde::classification::SOLAR_SYSTEM_ID_MIN))
                 }
                 .filter(|&t| t > 0)
                 .map(|t| t as u32)
@@ -1230,7 +1235,7 @@ fn handle_system_wide_effects(
                 .and_then(|a| a.as_i64())
                 .filter(|&id| {
                     id > 0
-                        && id < 30_000_000
+                        && id < i64::from(eve_sde::classification::SOLAR_SYSTEM_ID_MIN)
                         && (id == ship_id
                             || ctx
                                 .db
