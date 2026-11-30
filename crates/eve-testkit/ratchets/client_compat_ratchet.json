@@ -7,14 +7,12 @@
     "destiny_rewrites": {},
     "production_lines": {},
     "sequencer_set_state_rewrites": {},
-    "transport_conditionals": {
-      "crates/eve-server/src/router/dispatch.rs": 1
-    },
+    "transport_conditionals": {},
     "direct_layer_test_calls": {},
     "service_caller_trace_comparisons": {},
     "service_caller_trace_params": {}
   },
-  "max_transport_differing_replies": 8,
+  "max_transport_differing_replies": 0,
   "known_rules": [],
   "allowed_service_caller_trace_files": [],
   "allowed_it_dispatch_rpc_files": [

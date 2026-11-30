@@ -732,6 +732,38 @@ fn seed_comprehensive_world(ctx: &ServerContext) {
             },
         );
     });
+
+    let now = ctx.now_unix();
+    eve_server::services::account_services::with_store(ctx, |_snap, store| {
+        let pet_id = store.alloc_id();
+        let msg_id = store.alloc_message_id();
+        store.petitions.insert(
+            pet_id,
+            eve_server::services::petitioner_ops::PetitionEntry {
+                petition_id: pet_id,
+                petitioner_cid: CHAR_ID,
+                subject: "Contract test petition".into(),
+                description: "Initial issue".into(),
+                category_id: 1,
+                queue_id: 1,
+                status: "claimed".into(),
+                claimed_by: Some(OTHER_CHAR_ID),
+                escalated: false,
+                unread: true,
+                last_unread_message_id: msg_id,
+                rating: None,
+                response_time_rating: None,
+                helpfulness_rating: None,
+                attitude_rating: None,
+                rating_comment: String::new(),
+                messages: vec![
+                    (CHAR_ID, "Initial issue".into(), now),
+                    (OTHER_CHAR_ID, "GM reply".into(), now + 1),
+                ],
+                logs: vec![("Created".into(), CHAR_ID, now)],
+            },
+        );
+    });
 }
 
 fn unwrap_envelope(rep: &PyRep, preserve_cached_obj: bool) -> PyRep {
@@ -1379,6 +1411,12 @@ fn arg_from_expr(expr: &str, service: &str, method: &str, idx: usize) -> Option<
     }
     if e.contains("agentid") {
         return Some(PyRep::Integer(AGENT_ID));
+    }
+    if e.contains("dungeonid") {
+        return Some(PyRep::Integer(262));
+    }
+    if e.contains("archetypeid") {
+        return Some(PyRep::Integer(20));
     }
     if e.contains("folderid") || e.contains("subfolderid") {
         return Some(PyRep::Integer(FOLDER_ID));
@@ -3607,6 +3645,172 @@ fn canonicalize_c2_ephemeral_beyonce_bound(
     PyRep::KeyVal(normalized)
 }
 
+fn parse_c2_gwdev_jwt(rep: &PyRep) -> Option<(Value, Value)> {
+    let PyRep::String(tok) = rep else {
+        return None;
+    };
+    let mut parts = tok.split('.');
+    let header_b64 = parts.next()?;
+    let payload_b64 = parts.next()?;
+    let sig_b64 = parts.next()?;
+    if parts.next().is_some()
+        || header_b64.is_empty()
+        || payload_b64.is_empty()
+        || sig_b64.is_empty()
+    {
+        return None;
+    }
+    if eve_db::accounts::base64url_decode_no_pad(sig_b64).is_err() {
+        return None;
+    }
+    let header_bytes = eve_db::accounts::base64url_decode_no_pad(header_b64).ok()?;
+    let payload_bytes = eve_db::accounts::base64url_decode_no_pad(payload_b64).ok()?;
+    let header_val: Value = serde_json::from_slice(&header_bytes).ok()?;
+    let header_obj = header_val.as_object()?;
+    if header_obj.get("alg").and_then(|v| v.as_str()) != Some("HS256")
+        || header_obj.get("typ").and_then(|v| v.as_str()) != Some("JWT")
+    {
+        return None;
+    }
+    let mut payload_val: Value = serde_json::from_slice(&payload_bytes).ok()?;
+    let payload_obj = payload_val.as_object_mut()?;
+    let jti = payload_obj.get("jti").and_then(|v| v.as_str())?;
+    if !jti.starts_with("gwdev-") {
+        return None;
+    }
+    payload_obj.insert(
+        "jti".to_string(),
+        Value::String("__canonical_gwdev_jti__".to_string()),
+    );
+    Some((header_val, payload_val))
+}
+
+fn canonicalize_c2_gwdev_jwt_pair(raw_rep: &PyRep, wire_rep: &PyRep) -> (PyRep, PyRep) {
+    if let (Some((r_hdr, r_claims)), Some((w_hdr, w_claims))) =
+        (parse_c2_gwdev_jwt(raw_rep), parse_c2_gwdev_jwt(wire_rep))
+    {
+        if r_hdr == w_hdr && r_claims == w_claims {
+            let sentinel = PyRep::String("__canonical_gwdev_jwt__".to_string());
+            return (sentinel.clone(), sentinel);
+        }
+    }
+    (raw_rep.clone(), wire_rep.clone())
+}
+
+fn is_valid_c2_xmpp_auth_token(rep: &PyRep) -> Option<usize> {
+    let PyRep::String(tok) = rep else {
+        return None;
+    };
+    if tok.len() == 64 && tok.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        Some(tok.len())
+    } else {
+        None
+    }
+}
+
+fn canonicalize_c2_xmpp_token_pair(raw_rep: &PyRep, wire_rep: &PyRep) -> (PyRep, PyRep) {
+    if let (Some(r_len), Some(w_len)) = (
+        is_valid_c2_xmpp_auth_token(raw_rep),
+        is_valid_c2_xmpp_auth_token(wire_rep),
+    ) {
+        if r_len == w_len {
+            let sentinel = PyRep::String(format!("__canonical_xmpp_auth_token_{r_len}__"));
+            return (sentinel.clone(), sentinel);
+        }
+    }
+    (raw_rep.clone(), wire_rep.clone())
+}
+
+fn canonicalize_c2_layer_damage_pair(raw_rep: &PyRep, wire_rep: &PyRep) -> (PyRep, PyRep) {
+    const MAX_WALLCLOCK_SKEW_TICKS: i128 = 600_000_000; // 60 seconds in Win32 FILETIME ticks
+    let (PyRep::Dict(r_entries), PyRep::Dict(w_entries)) = (raw_rep, wire_rep) else {
+        return (raw_rep.clone(), wire_rep.clone());
+    };
+    if r_entries.len() != w_entries.len() {
+        return (raw_rep.clone(), wire_rep.clone());
+    }
+    let sentinel = PyRep::String("__canonical_sim_ft__".to_string());
+    let mut r_norm = Vec::with_capacity(r_entries.len());
+    let mut w_norm = Vec::with_capacity(w_entries.len());
+    for ((rk, rv), (wk, wv)) in r_entries.iter().zip(w_entries.iter()) {
+        if rk != wk || !matches!(rk, PyRep::Integer(_)) {
+            return (raw_rep.clone(), wire_rep.clone());
+        }
+        let (PyRep::KeyVal(rmap), PyRep::KeyVal(wmap)) = (rv, wv) else {
+            return (raw_rep.clone(), wire_rep.clone());
+        };
+        if rmap.len() != wmap.len() {
+            return (raw_rep.clone(), wire_rep.clone());
+        }
+        for (k, r_val) in rmap {
+            if k != "shieldInfo" && wmap.get(k) != Some(r_val) {
+                return (raw_rep.clone(), wire_rep.clone());
+            }
+        }
+        let (Some(PyRep::Tuple(rtup)), Some(PyRep::Tuple(wtup))) =
+            (rmap.get("shieldInfo"), wmap.get("shieldInfo"))
+        else {
+            return (raw_rep.clone(), wire_rep.clone());
+        };
+        if rtup.len() != 3 || wtup.len() != 3 || rtup[0] != wtup[0] || rtup[1] != wtup[1] {
+            return (raw_rep.clone(), wire_rep.clone());
+        }
+        let (PyRep::Integer(r_ft), PyRep::Integer(w_ft)) = (&rtup[2], &wtup[2]) else {
+            return (raw_rep.clone(), wire_rep.clone());
+        };
+        if *r_ft <= 0
+            || *w_ft <= 0
+            || (i128::from(*r_ft) - i128::from(*w_ft)).abs() > MAX_WALLCLOCK_SKEW_TICKS
+        {
+            return (raw_rep.clone(), wire_rep.clone());
+        }
+        let mut r_entry_map = rmap.clone();
+        let mut w_entry_map = wmap.clone();
+        r_entry_map.insert(
+            "shieldInfo".to_string(),
+            PyRep::Tuple(vec![rtup[0].clone(), rtup[1].clone(), sentinel.clone()]),
+        );
+        w_entry_map.insert(
+            "shieldInfo".to_string(),
+            PyRep::Tuple(vec![wtup[0].clone(), wtup[1].clone(), sentinel.clone()]),
+        );
+        r_norm.push((rk.clone(), PyRep::KeyVal(r_entry_map)));
+        w_norm.push((wk.clone(), PyRep::KeyVal(w_entry_map)));
+    }
+    (PyRep::Dict(r_norm), PyRep::Dict(w_norm))
+}
+
+fn canonicalize_c2_nonbound_reply_pair(
+    raw_b: &PyRep,
+    wire_b: &PyRep,
+    rpc_key: &str,
+) -> (PyRep, PyRep) {
+    match rpc_key {
+        "userSvc.GetUserToken" => canonicalize_c2_gwdev_jwt_pair(raw_b, wire_b),
+        "chatAuthenticationService.GetAuthenticationToken" => {
+            canonicalize_c2_xmpp_token_pair(raw_b, wire_b)
+        }
+        "dogmaIM.GetLayerDamageValuesByItems" => {
+            canonicalize_c2_layer_damage_pair(raw_b, wire_b)
+        }
+        _ => (raw_b.clone(), wire_b.clone()),
+    }
+}
+
+fn canonicalize_c2_reply_pair(
+    ctx_raw: &ServerContext,
+    sess_raw: &SessionState,
+    raw_rep: &PyRep,
+    ctx_wire: &ServerContext,
+    sess_wire: &SessionState,
+    wire_rep: &PyRep,
+    rpc_key: &str,
+) -> (PyRep, PyRep) {
+    let raw_b = canonicalize_c2_ephemeral_beyonce_bound(ctx_raw, sess_raw, raw_rep);
+    let wire_b = canonicalize_c2_ephemeral_beyonce_bound(ctx_wire, sess_wire, wire_rep);
+    canonicalize_c2_nonbound_reply_pair(&raw_b, &wire_b, rpc_key)
+}
+
 /// `[C-2 / #926, C-9 / #1189]` Enforces the falling `raw_dispatch_ratchet.json` baseline on
 /// `tests/it/` and ratchets catalog RPC divergence (`differing_replies`) between legacy
 /// `caller_trace = None` and `ClientHarness` down toward `0`.
@@ -3651,7 +3855,7 @@ async fn test_c2_raw_dispatch_ratchet_and_none_vs_wire_harness_diff_count() {
     sess_raw.drain_notifications();
     ctx_raw.drain_notifications_for_char(CHAR_ID);
 
-    let mut harness = common::new_wire_harness(&ctx_wire, 77_102)
+    let mut harness = common::new_wire_harness(&ctx_wire, 77_101)
         .with_mode(ContractValidationMode::ReportOnly);
     harness
         .call_ok(
@@ -3838,15 +4042,14 @@ async fn test_c2_raw_dispatch_ratchet_and_none_vs_wire_harness_diff_count() {
                     (Ok(raw_rep), Ok(wire_rep)) => {
                         both_ok_rpcs.insert(sig.rpc_key.clone());
                         resolved_rpcs.insert(sig.rpc_key.clone());
-                        let raw_cmp = canonicalize_c2_ephemeral_beyonce_bound(
+                        let (raw_cmp, wire_cmp) = canonicalize_c2_reply_pair(
                             &ctx_raw,
                             &sess_raw,
                             raw_rep,
-                        );
-                        let wire_cmp = canonicalize_c2_ephemeral_beyonce_bound(
                             &ctx_wire,
                             &harness.transport().inner.session,
                             wire_rep,
+                            &sig.rpc_key,
                         );
                         if raw_cmp != wire_cmp {
                             *differing_by_service
@@ -4210,4 +4413,153 @@ async fn test_restore_session_profile_and_c2_beyonce_canonicalization() {
 
     cleanup_isolated_bug_queue_dir(&ctx_a);
     cleanup_isolated_bug_queue_dir(&ctx_b);
+}
+
+#[test]
+fn test_c2_token_and_layer_damage_canonicalizers_reject_shape_and_claim_diffs() {
+    use eve_db::accounts::base64url_encode_no_pad;
+
+    let make_jwt = |header: Value, payload: Value, sig_bytes: &[u8]| -> PyRep {
+        let h = base64url_encode_no_pad(&serde_json::to_vec(&header).unwrap());
+        let p = base64url_encode_no_pad(&serde_json::to_vec(&payload).unwrap());
+        let s = base64url_encode_no_pad(sig_bytes);
+        PyRep::String(format!("{h}.{p}.{s}"))
+    };
+
+    let hdr_hs256 = serde_json::json!({"alg": "HS256", "typ": "JWT"});
+    let base_claims = |jti: &str| {
+        serde_json::json!({
+            "iss": "https://login.eveonline.com",
+            "sub": "CHARACTER:EVE:90000001",
+            "aud": "evomu-gateway",
+            "exp": 1_800_086_400_u64,
+            "iat": 1_800_000_000_u64,
+            "tenant": "tranquility",
+            "jti": jti
+        })
+    };
+
+    let jwt_a = make_jwt(hdr_hs256.clone(), base_claims("gwdev-1-1-instA-1"), b"sigA");
+    let jwt_b = make_jwt(hdr_hs256.clone(), base_claims("gwdev-1-1-instB-7"), b"sigB");
+    let (norm_a, norm_b) = canonicalize_c2_gwdev_jwt_pair(&jwt_a, &jwt_b);
+    assert_eq!(norm_a, norm_b, "identical JWT claims with distinct gwdev jti/sig must match");
+
+    // Negative JWT cases: changed claims, wrong header, non-gwdev jti, malformed segments
+    for bad_jwt in [
+        make_jwt(
+            hdr_hs256.clone(),
+            serde_json::json!({
+                "iss": "https://login.eveonline.com",
+                "sub": "CHARACTER:EVE:90000002",
+                "aud": "evomu-gateway",
+                "exp": 1_800_086_400_u64,
+                "iat": 1_800_000_000_u64,
+                "tenant": "tranquility",
+                "jti": "gwdev-1-1-instB-7"
+            }),
+            b"sigB",
+        ),
+        make_jwt(
+            hdr_hs256.clone(),
+            serde_json::json!({
+                "iss": "https://login.eveonline.com",
+                "sub": "CHARACTER:EVE:90000001",
+                "exp": 1_800_086_400_u64,
+                "iat": 1_800_000_000_u64,
+                "tenant": "tranquility",
+                "jti": "gwdev-1-1-instB-7"
+            }),
+            b"sigB",
+        ),
+        make_jwt(
+            serde_json::json!({"alg": "HS512", "typ": "JWT"}),
+            base_claims("gwdev-1-1-instB-7"),
+            b"sigB",
+        ),
+        make_jwt(hdr_hs256.clone(), base_claims("nongw-1-1-instB-7"), b"sigB"),
+        PyRep::String("not.a.valid!sig".into()),
+        PyRep::String("only.two".into()),
+        PyRep::Integer(42),
+    ] {
+        let (ra, rb) = canonicalize_c2_gwdev_jwt_pair(&jwt_a, &bad_jwt);
+        assert_ne!(ra, rb, "mismatched or malformed JWT must remain unequal: {bad_jwt:?}");
+    }
+
+    // XMPP auth token canonicalizer
+    let xmpp_a = PyRep::String("0123456789abcdef".repeat(4));
+    let xmpp_b = PyRep::String("fedcba9876543210".repeat(4));
+    let (xa, xb) = canonicalize_c2_xmpp_token_pair(&xmpp_a, &xmpp_b);
+    assert_eq!(xa, xb, "valid 64-char lowercase hex XMPP tokens must match");
+
+    for bad_xmpp in [
+        PyRep::String(String::new()),
+        PyRep::String("0123456789abcdef".repeat(2)),
+        PyRep::String("0123456789ABCDEF".repeat(4)),
+        PyRep::String(format!("{}z", "0".repeat(63))),
+        PyRep::Integer(1),
+    ] {
+        let (ra, rb) = canonicalize_c2_xmpp_token_pair(&xmpp_a, &bad_xmpp);
+        assert_ne!(ra, rb, "invalid/mismatched XMPP token must remain unequal: {bad_xmpp:?}");
+    }
+
+    // Layer damage sim_ft canonicalizer
+    let mk_dmg = |item_id: i64, ratio: f64, tau: f64, sim_ft: i64, armor: f64, hull: f64| {
+        PyRep::Dict(vec![(
+            PyRep::Integer(item_id),
+            PyRep::keyval([
+                (
+                    "shieldInfo",
+                    PyRep::Tuple(vec![
+                        PyRep::Real(ratio),
+                        PyRep::Real(tau),
+                        PyRep::Integer(sim_ft),
+                    ]),
+                ),
+                ("armorDamage", PyRep::Real(armor)),
+                ("hullDamage", PyRep::Real(hull)),
+            ]),
+        )])
+    };
+    let dmg_base = mk_dmg(100_000_001, 1.0, 20_000.0, 134_000_000_000_000_000, 0.0, 0.0);
+    let dmg_near = mk_dmg(
+        100_000_001,
+        1.0,
+        20_000.0,
+        134_000_000_000_000_000 + 600_000_000,
+        0.0,
+        0.0,
+    );
+    let (da, db) = canonicalize_c2_layer_damage_pair(&dmg_base, &dmg_near);
+    assert_eq!(da, db, "sim_ft within 60s FILETIME window with identical damage values must match");
+
+    for bad_dmg in [
+        mk_dmg(
+            100_000_001,
+            1.0,
+            20_000.0,
+            134_000_000_000_000_000 + 600_000_001,
+            0.0,
+            0.0,
+        ),
+        mk_dmg(100_000_001, 1.0, 20_000.0, 0, 0.0, 0.0),
+        mk_dmg(100_000_001, 1.0, 20_000.0, -100, 0.0, 0.0),
+        mk_dmg(100_000_001, 0.9, 20_000.0, 134_000_000_000_000_000, 0.0, 0.0),
+        mk_dmg(100_000_001, 1.0, 25_000.0, 134_000_000_000_000_000, 0.0, 0.0),
+        mk_dmg(100_000_001, 1.0, 20_000.0, 134_000_000_000_000_000, 10.0, 0.0),
+        mk_dmg(100_000_001, 1.0, 20_000.0, 134_000_000_000_000_000, 0.0, 5.0),
+        mk_dmg(100_000_002, 1.0, 20_000.0, 134_000_000_000_000_000, 0.0, 0.0),
+        PyRep::Dict(vec![(
+            PyRep::Integer(100_000_001),
+            PyRep::keyval([("armorDamage", PyRep::Real(0.0)), ("hullDamage", PyRep::Real(0.0))]),
+        )]),
+    ] {
+        let (ra, rb) = canonicalize_c2_layer_damage_pair(&dmg_base, &bad_dmg);
+        assert_ne!(ra, rb, "mismatched layer damage or excessive clock skew must remain unequal: {bad_dmg:?}");
+    }
+
+    // Unrelated RPC keys must never invoke these narrow canonicalizers.
+    for (a, b) in [(&jwt_a, &jwt_b), (&xmpp_a, &xmpp_b), (&dmg_base, &dmg_near)] {
+        let (ra, rb) = canonicalize_c2_nonbound_reply_pair(a, b, "otherSvc.OtherMethod");
+        assert_ne!(ra, rb, "unrelated rpc_key must not canonicalize ephemeral reply pairs");
+    }
 }

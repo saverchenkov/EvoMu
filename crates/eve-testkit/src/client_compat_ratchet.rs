@@ -224,6 +224,7 @@ fn is_zero_required_compat_counter(key: &str) -> bool {
             | "destiny_rewrites"
             | "production_lines"
             | "sequencer_set_state_rewrites"
+            | "transport_conditionals"
             | "direct_layer_test_calls"
             | "service_caller_trace_comparisons"
             | "service_caller_trace_params"
