@@ -2396,6 +2396,96 @@ async fn stale_sampled_cooldown_record_and_prune_do_not_wipe_clock_advanced_entr
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_sampled_read_and_cross_system_purge_preserve_clock_advanced_cooldowns() {
+    use crate::system_actor::load_cold_system_module_cooldowns_from_db;
+
+    let (ctx, t0) = (test_ctx(), 1_800_000_000_u64);
+    let (t_stale, t_clock, t_future) = (t0 as f64, (t0 + 1) as f64, (t0 + 3_600) as f64);
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(t0 + 1)));
+    let (sys_a, sys_b, sys_tidi) = (30_000_142_u32, 30_002_187_u32, 30_000_144_u32);
+    let (s1, m1, m_tidi, m_other, m_cold, m_future, tid) = (
+        100_999_801_i64,
+        100_999_802_i64,
+        100_999_803_i64,
+        100_999_804_i64,
+        100_999_805_i64,
+        100_999_806_i64,
+        11_370_u32,
+    );
+    seed_ships_and_mods(
+        &ctx.db,
+        sys_a,
+        &[s1],
+        &[
+            (m1, s1, tid),
+            (m_tidi, s1, tid),
+            (m_other, s1, tid),
+            (m_cold, s1, tid),
+            (m_future, s1, tid),
+        ],
+    );
+
+    let h_a = ctx.systems.get_or_spawn(sys_a);
+    let h_b = ctx.systems.get_or_spawn(sys_b);
+    let h_tidi = ctx.systems.get_or_spawn(sys_tidi);
+    let _ = h_tidi.set_tidi_factor_raw(0.5);
+
+    h_a.record_module_cooldown(s1, m1, tid, t_clock, 30.0, 1.0, false)
+        .await
+        .unwrap();
+    h_tidi
+        .record_module_cooldown(s1, m_tidi, tid, t_clock, 30.0, 0.5, true)
+        .await
+        .unwrap();
+    h_b.record_module_cooldown(s1, m_other, tid, t_clock, 30.0, 1.0, false)
+        .await
+        .unwrap();
+
+    // 1. Stale `t0` read through `resolve_best_active_cooldown` and `resolve_active_reactivation_cooldown`
+    // clamps against `ctx.now_unix_secs()` (`t0 + 1`) for both 1x and TiDi entries.
+    let (_, _, rem_1x, _, _, eff_1x) = ctx
+        .resolve_best_active_cooldown(s1, m1, tid, t_stale)
+        .expect("t0 + 1 1x entry must not be hidden by stale t0 read");
+    assert!((eff_1x - t_clock).abs() < 1e-6 && rem_1x >= 29.0);
+    assert!(ctx
+        .resolve_active_reactivation_cooldown(s1, m1)
+        .is_some_and(|u| (u - (t_clock + 30.0)).abs() < 1e-6));
+
+    let (_, _, rem_tidi, _, _, eff_tidi) = ctx
+        .resolve_best_active_cooldown(s1, m_tidi, tid, t_stale)
+        .expect("t0 + 1 TiDi entry must not be hidden by stale t0 read");
+    assert!((eff_tidi - t_clock).abs() < 1e-6 && rem_tidi >= 29.0);
+    assert!(ctx
+        .resolve_active_reactivation_cooldown(s1, m_tidi)
+        .is_some_and(|u| u >= t_clock + 59.0));
+
+    // 2. Stale `t0` cross-system purge clamps against `ctx.now_unix_secs()` (`t0 + 1`) across both
+    // live actors and cold SQLite rows without zeroing `other_max`.
+    let (live_other_max, live_eff_now) =
+        ctx.collect_and_purge_other_systems_cooldown(sys_a, s1, m_other, tid, t_stale, true);
+    assert!((live_eff_now - t_clock).abs() < 1e-6 && live_other_max >= 29.0);
+    assert!(h_b.module_reactivation_cooldown(&(s1, m_other, tid)).is_none());
+
+    drop(h_b);
+    assert!(ctx.systems.stop_system(sys_b).await);
+    ctx.systems
+        .seed_cold_system_module_cooldown_in_db(&ctx.db, sys_b, (s1, m_cold, tid), cd_entry(t_clock, 25.0, sys_b));
+    let (cold_other_max, cold_eff_now) =
+        ctx.collect_and_purge_other_systems_cooldown(sys_a, s1, m_cold, tid, t_stale, true);
+    assert!((cold_eff_now - t_clock).abs() < 1e-6 && cold_other_max >= 24.0);
+    assert!(!load_cold_system_module_cooldowns_from_db(&ctx.db, sys_b).contains_key(&(s1, m_cold, tid)));
+
+    // 3. `#1036` future-clock-stale entry (`t0 + 3600 > db.clock()`) still returns `None` / `0.0`.
+    ctx.systems
+        .seed_cold_system_module_cooldown_in_db(&ctx.db, sys_b, (s1, m_future, tid), cd_entry(t_future, 10.0, sys_b));
+    assert!(ctx.resolve_best_active_cooldown(s1, m_future, tid, t_stale).is_none());
+    assert!(ctx.resolve_active_reactivation_cooldown(s1, m_future).is_none());
+    let (future_other_max, future_eff_now) =
+        ctx.collect_and_purge_other_systems_cooldown(sys_a, s1, m_future, tid, t_stale, true);
+    assert!((future_eff_now - t_clock).abs() < 1e-6 && future_other_max == 0.0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hydrate_server_runtime_preserves_seq_zero_tidi_progress_and_dilated_cooldown() {
     let (ctx, t0, tid) = (test_ctx(), 1_800_000_000_u64, 11_370_u32);
     let (sys1, sys2, s1, s2, m1, m2) = (30_000_142_u32, 30_002_187_u32, 100_999_301_i64, 100_999_302_i64, 100_999_401_i64, 100_999_402_i64);
