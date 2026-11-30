@@ -291,7 +291,8 @@ async fn get_system_scan_mgr_reveal_thresholds_and_anomaly_filtering() {
                 warp_end_ft: None,
             })
             .collect();
-        probe_test_helpers::set_active_probes_for_char(&ctx, char_id, probes);
+        probe_test_helpers::clear_probes(&ctx);
+        probe_test_helpers::seed_probes(&ctx, probes);
     };
 
     // Band 1: SIG-000 (< 0.25): 1 probe -> 40*0.20 / 42 = 0.1904 -> Unknown group, Unidentified Signature, x = None
