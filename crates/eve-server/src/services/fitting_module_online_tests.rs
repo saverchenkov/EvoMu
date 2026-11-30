@@ -461,7 +461,7 @@ async fn eco_91_mandatory_db_fitted_checks_block_stale_fit_cargo_stacked_charge_
 
     // Commit-time revalidation inside `commit_dogma_take_module_offline`: moving the module to Cargo
     // between prepare and commit must abort cleanly without mutating DB state.
-    ctx.store_ship_fitting(ship_id, poisoned_fit);
+    ctx.store_ship_fitting(ship_id, poisoned_fit.clone());
     let prepared = prepare_dogma_take_module_offline(&ctx, &sess, char_id, ship_id, valid_mod_id)
         .await
         .expect("prepare valid module");
@@ -478,10 +478,25 @@ async fn eco_91_mandatory_db_fitted_checks_block_stale_fit_cargo_stacked_charge_
         assert!(snap.module_active_charges.contains_key(&valid_mod_id));
     });
 
-    // Restoring fitted slot lets prepare+commit succeed and clears online, active, and charge states.
+    // Restoring fitted slot lets prepare+commit succeed and clears online, active, and charge states
+    // without touching any non-fitted, other-ship, stacked, charge, or absent IDs in cached fit or DB.
+    let poisoned_ids = [
+        cargo_mod_id,
+        hangar_mod_id,
+        other_ship_mod_id,
+        stacked_mod_id,
+        charge_in_slot_id,
+        absent_mod_id,
+    ];
     ctx.db.with_mut_snapshot(|snap| {
         snap.items.get_mut(&valid_mod_id).unwrap().flag = InventoryFlag::MedSlot1;
+        for &bad_mod in &poisoned_ids {
+            snap.module_online_states.insert(bad_mod, true);
+            snap.module_active_states.insert(bad_mod);
+            snap.module_active_charges.insert(bad_mod, 996_800);
+        }
     });
+    ctx.store_ship_fitting(ship_id, poisoned_fit.clone());
     handle_dogma_take_module_offline(&ctx, &mut sess, &[PyRep::Integer(ship_id), PyRep::Integer(valid_mod_id)])
         .await
         .expect("restored fitted module must offline cleanly");
@@ -489,5 +504,57 @@ async fn eco_91_mandatory_db_fitted_checks_block_stale_fit_cargo_stacked_charge_
         assert_eq!(snap.module_online_states.get(&valid_mod_id), Some(&false));
         assert!(!snap.module_active_states.contains(&valid_mod_id));
         assert!(!snap.module_active_charges.contains_key(&valid_mod_id));
+        for &bad_mod in &poisoned_ids {
+            assert_eq!(
+                snap.module_online_states.get(&bad_mod),
+                Some(&true),
+                "offlining {valid_mod_id} must preserve module_online_states for {bad_mod}"
+            );
+            assert!(
+                snap.module_active_states.contains(&bad_mod),
+                "offlining {valid_mod_id} must preserve module_active_states for {bad_mod}"
+            );
+            assert_eq!(
+                snap.module_active_charges.get(&bad_mod),
+                Some(&996_800),
+                "offlining {valid_mod_id} must preserve module_active_charges for {bad_mod}"
+            );
+        }
+    });
+
+    // Direct commit-time check: even if `offline_mod_ids` carries unvalidated IDs, commit skips them.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.module_online_states.insert(valid_mod_id, true);
+        snap.module_active_states.insert(valid_mod_id);
+        snap.module_active_charges.insert(valid_mod_id, 996_800);
+    });
+    ctx.store_ship_fitting(ship_id, poisoned_fit);
+    let mut forged_prepared = prepare_dogma_take_module_offline(&ctx, &sess, char_id, ship_id, valid_mod_id)
+        .await
+        .expect("prepare valid module for commit-time secondary filter check");
+    forged_prepared.offline_mod_ids.extend(poisoned_ids);
+    commit_dogma_take_module_offline(&ctx, &sess, char_id, ship_id, valid_mod_id, forged_prepared)
+        .await
+        .expect("commit with valid primary module must succeed while skipping invalid secondary IDs");
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.module_online_states.get(&valid_mod_id), Some(&false));
+        assert!(!snap.module_active_states.contains(&valid_mod_id));
+        assert!(!snap.module_active_charges.contains_key(&valid_mod_id));
+        for &bad_mod in &poisoned_ids {
+            assert_eq!(
+                snap.module_online_states.get(&bad_mod),
+                Some(&true),
+                "commit secondary validation must preserve module_online_states for {bad_mod}"
+            );
+            assert!(
+                snap.module_active_states.contains(&bad_mod),
+                "commit secondary validation must preserve module_active_states for {bad_mod}"
+            );
+            assert_eq!(
+                snap.module_active_charges.get(&bad_mod),
+                Some(&996_800),
+                "commit secondary validation must preserve module_active_charges for {bad_mod}"
+            );
+        }
     });
 }

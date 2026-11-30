@@ -33,7 +33,7 @@ fn shared_demo_snapshot() -> eve_db::WorldStateSnapshot {
 
 const P1: i64 = 90_000_001;
 const P2: i64 = 90_000_002;
-const CORP_ID: i64 = 1_000_009;
+const CORP_ID: i64 = 98_000_009;
 const JITA_SYSTEM_ID: u32 = 30_000_142;
 const JITA_STATION_ID: i64 = 60_003_760;
 const LOWSEC_SYS_ID: u32 = 30_000_012; // Asabona (Low-Sec 0.32 with moons)

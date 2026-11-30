@@ -32,16 +32,16 @@ fn ship_ownership_err(message: String) -> BridgeRpcError {
 fn not_active_ship_err(message: String) -> BridgeRpcError {
     BridgeRpcError::with_client_error(
         "NotActiveShip",
-        message,
-        ClientError::user(UserErrorKey::CantShipNotPresent),
+        message.clone(),
+        ClientError::CustomInfo(message),
     )
 }
 
 fn invalid_location_err(message: String) -> BridgeRpcError {
     BridgeRpcError::with_client_error(
         "InvalidLocation",
-        message,
-        ClientError::user(UserErrorKey::CantShipNotPresent),
+        message.clone(),
+        ClientError::CustomInfo(message),
     )
 }
 
@@ -155,6 +155,28 @@ fn is_ship_fitted_module_slot(flag: InventoryFlag) -> bool {
     matches!(flag as u16, 11..=34 | 92..=99 | 125..=132)
 }
 
+fn is_valid_fitted_ship_module_in_snap<'a>(
+    snap: &'a WorldStateSnapshot,
+    ctx: &ServerContext,
+    char_id: i64,
+    ship_id: i64,
+    module_id: i64,
+) -> Option<&'a InventoryItemRecord> {
+    let mod_it = snap.items.get(&module_id)?;
+    let mod_cat = ctx
+        .sde
+        .types
+        .get(&mod_it.type_id)
+        .map(|t| t.category_id)
+        .unwrap_or(0);
+    (mod_it.owner_id == char_id
+        && mod_it.location_id == ship_id
+        && mod_it.quantity == 1
+        && is_ship_fitted_module_slot(mod_it.flag)
+        && matches!(mod_cat, 7 | 32))
+    .then_some(mod_it)
+}
+
 fn validate_ship_module_online_offline_in_snap(
     snap: &WorldStateSnapshot,
     ctx: &ServerContext,
@@ -236,38 +258,17 @@ fn validate_ship_module_online_offline_in_snap(
         )));
     }
 
-    let mod_opt = snap.items.get(&module_id);
-    let Some(mod_it) = mod_opt else {
+    let Some(mod_it) = is_valid_fitted_ship_module_in_snap(snap, ctx, char_id, ship_id, module_id)
+    else {
         return Err(module_not_fitted_err(
             ctx,
             char_id,
             ship_id,
             module_id,
-            None,
+            snap.items.get(&module_id),
             format!("Module {module_id} is not fitted on ship {ship_id}"),
         ));
     };
-    let mod_cat = ctx
-        .sde
-        .types
-        .get(&mod_it.type_id)
-        .map(|t| t.category_id)
-        .unwrap_or(0);
-    if mod_it.owner_id != char_id
-        || mod_it.location_id != ship_id
-        || mod_it.quantity != 1
-        || !is_ship_fitted_module_slot(mod_it.flag)
-        || !matches!(mod_cat, 7 | 32)
-    {
-        return Err(module_not_fitted_err(
-            ctx,
-            char_id,
-            ship_id,
-            module_id,
-            mod_opt,
-            format!("Module {module_id} is not fitted on ship {ship_id}"),
-        ));
-    }
 
     Ok(ValidatedShipModule {
         mod_type_id: mod_it.type_id,
@@ -324,6 +325,12 @@ pub(crate) async fn prepare_dogma_take_module_offline(
             )
         })
         .map(|m| m.type_id);
+    let previously_not_offline: std::collections::HashSet<i64> = fit
+        .modules
+        .values()
+        .filter(|m| m.item_id != module_id && m.state != eve_dogma::ModuleState::Offline)
+        .map(|m| m.item_id)
+        .collect();
     if let Err(e) = fit.take_module_offline(module_id, &ctx.sde) {
         let eff_mod_type_id = if mod_type_id > 0 {
             mod_type_id
@@ -347,7 +354,11 @@ pub(crate) async fn prepare_dogma_take_module_offline(
     let offline_mod_ids = fit
         .modules
         .values()
-        .filter(|m| m.state == eve_dogma::ModuleState::Offline)
+        .filter(|m| {
+            m.item_id != module_id
+                && previously_not_offline.contains(&m.item_id)
+                && m.state == eve_dogma::ModuleState::Offline
+        })
         .map(|m| m.item_id)
         .collect();
 
@@ -379,9 +390,8 @@ pub(crate) async fn commit_dogma_take_module_offline(
         offline_mod_ids,
     } = prepared;
 
-    let committed = ctx
-        .db
-        .try_with_mut_snapshot(|snap| -> Result<ValidatedShipModule, BridgeRpcError> {
+    let (committed, committed_offline_ids) = ctx.db.try_with_mut_snapshot(
+        |snap| -> Result<(ValidatedShipModule, Vec<i64>), BridgeRpcError> {
             let v = validate_ship_module_online_offline_in_snap(
                 snap, ctx, session, char_id, ship_id, module_id,
             )?;
@@ -393,13 +403,23 @@ pub(crate) async fn commit_dogma_take_module_offline(
             snap.module_online_states.insert(module_id, false);
             snap.clear_module_active_state(module_id);
             ServerContext::clear_persisted_module_overload(snap, ship_id, module_id);
+            let mut committed_offline_ids = Vec::new();
             for &mid in &offline_mod_ids {
+                if mid == module_id
+                    || committed_offline_ids.contains(&mid)
+                    || is_valid_fitted_ship_module_in_snap(snap, ctx, char_id, ship_id, mid)
+                        .is_none()
+                {
+                    continue;
+                }
                 snap.module_online_states.insert(mid, false);
                 snap.clear_module_active_state(mid);
                 ServerContext::clear_persisted_module_overload(snap, ship_id, mid);
+                committed_offline_ids.push(mid);
             }
-            Ok(v)
-        })?;
+            Ok((v, committed_offline_ids))
+        },
+    )?;
     if let Some(m_tid) = was_active_type {
         let mod_state = fit.build_effective_module_state(module_id, m_tid, false, &ctx.sde);
         let react_delay_ms = mod_state.get_attribute(669, &ctx.sde);
@@ -408,11 +428,7 @@ pub(crate) async fn commit_dogma_take_module_offline(
         }
     }
     let mut cleanup_mods = vec![module_id];
-    for &mid in &offline_mod_ids {
-        if mid != module_id {
-            cleanup_mods.push(mid);
-        }
-    }
+    cleanup_mods.extend(committed_offline_ids.iter().copied());
     let eff_sys_id = session
         .solar_system_id
         .or((committed.solar_system_id > 0).then_some(committed.solar_system_id));
@@ -473,10 +489,8 @@ pub(crate) async fn commit_dogma_take_module_offline(
                 ctx.record_module_reactivation_delay(ship_id, module_id, rem_delay);
             }
         }
-        for &mid in &offline_mod_ids {
-            if mid != module_id {
-                let _ = sys.remove_module_cycle(ship_id, mid).await;
-            }
+        for &mid in &committed_offline_ids {
+            let _ = sys.remove_module_cycle(ship_id, mid).await;
         }
         for tid in affected_ewar {
             let tp_mult = ctx.effective_target_painter_multiplier(tid);

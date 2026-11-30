@@ -345,7 +345,7 @@ pub(crate) async fn handle_set_password(
                 &ctx.sde,
                 char_id,
                 Some(item.location_id),
-                ctx.now_unix(),
+                now_unix,
             );
             if !actor.is_player_corp_member() || actor.corp_id != item.owner_id {
                 return Err(BridgeRpcError {

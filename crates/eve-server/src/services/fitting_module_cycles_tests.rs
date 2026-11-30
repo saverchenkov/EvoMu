@@ -915,6 +915,12 @@ async fn guards_warp_gate_cloak_fallback_weapon_and_module_cycles_error_paths() 
     );
 
     // Activate("online") while docked (and nanite repair check)
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().station_id = Some(60_003_760);
+        let sh = snap.items.get_mut(&ship_id).unwrap();
+        sh.location_id = 60_003_760;
+        sh.flag = InventoryFlag::Hangar;
+    });
     let mut docked = sess.clone();
     docked.station_id = Some(60_003_760);
     assert!(
@@ -931,6 +937,12 @@ async fn guards_warp_gate_cloak_fallback_weapon_and_module_cycles_error_paths() 
         .unwrap()
         .is_ok()
     );
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().station_id = None;
+        let sh = snap.items.get_mut(&ship_id).unwrap();
+        sh.location_id = i64::from(sys_id);
+        sh.flag = InventoryFlag::None;
+    });
 
     // Weapon bank burned sibling prevents activating master module
     ctx.db.with_mut_snapshot(|snap| {
@@ -3702,6 +3714,12 @@ async fn activate_online_cloak_targetless_weapon_and_deadspace_mwd_guards_zero_m
     let kw = HashMap::new();
 
     // 1. Docked "online" brings offline module online and stays idempotent when already online.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().station_id = Some(60_003_760);
+        let sh = snap.items.get_mut(&ship_id).unwrap();
+        sh.location_id = 60_003_760;
+        sh.flag = InventoryFlag::Hangar;
+    });
     let mut docked_sess = SessionState {
         user_id: Some(char_id as u64),
         character_id: Some(char_id),
@@ -3737,6 +3755,12 @@ async fn activate_online_cloak_targetless_weapon_and_deadspace_mwd_guards_zero_m
     .unwrap()
     .expect("docked online on already-online module must succeed");
     assert_eq!(on_docked_again.dict_get("online"), Some(&PyRep::Bool(true)));
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().station_id = None;
+        let sh = snap.items.get_mut(&ship_id).unwrap();
+        sh.location_id = i64::from(sys_id);
+        sh.flag = InventoryFlag::None;
+    });
 
     // 2. Actively cloaked in space: both offline and already-online "online" calls reject with 0 mutation.
     let mut cs = sys.get_combat_state(ship_id).await.unwrap().unwrap();

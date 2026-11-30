@@ -388,12 +388,24 @@ async fn activate_auth_offline_burnout_nanite_reactivation_and_overload_edges() 
     );
 
     // 4. Online effect on fitted module returns online state KeyVal
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().station_id = Some(60_003_760);
+        let sh = snap.items.get_mut(&ship_id).unwrap();
+        sh.location_id = 60_003_760;
+        sh.flag = InventoryFlag::Hangar;
+    });
     sess.station_id = Some(60_003_760);
     let online_res = handle_module_cycles(&ctx, &mut sess, None, "dogmaIM", "Activate", &[PyRep::Integer(gun_id), PyRep::String("online".into())], &kw)
         .await
         .unwrap()
         .unwrap();
     sess.station_id = None;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().station_id = None;
+        let sh = snap.items.get_mut(&ship_id).unwrap();
+        sh.location_id = i64::from(sys_id);
+        sh.flag = InventoryFlag::None;
+    });
     assert_eq!(online_res.dict_get("online"), Some(&PyRep::Bool(true)));
     assert_eq!(online_res.dict_get("moduleID"), Some(&PyRep::Integer(gun_id)));
 
