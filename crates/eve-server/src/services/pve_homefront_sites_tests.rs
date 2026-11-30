@@ -2530,7 +2530,7 @@ mod multi_role_unit_tests {
         let sys_id: SolarSystemId = 30_000_142;
         let entered_id = 991_201_i64;
         let outsider_id = 991_202_i64;
-        let entered_sess = seed_hf_pilot(&ctx, 7921, entered_id, 891_201, 621, sys_id, &[]).await;
+        let entered_sess = seed_hf_pilot(&ctx, 7921, entered_id, 891_201, 16_236, sys_id, &[]).await;
         let outsider_sess =
             seed_hf_pilot(&ctx, 7922, outsider_id, 891_202, 16_236, sys_id, &[25_861, 22_175]).await;
         let sys_h = ctx.systems.get_or_spawn(sys_id);
@@ -2693,8 +2693,8 @@ mod multi_role_unit_tests {
     async fn homefront_pocket_spawn_atomic_claim_and_non_destructive_writeback() {
         let ctx = fresh_homefront_ctx();
         let sys_id: SolarSystemId = 30_000_142;
-        let sess1 = seed_hf_pilot(&ctx, 7931, 991_301, 891_301, 621, sys_id, &[]).await;
-        let sess2 = seed_hf_pilot(&ctx, 7932, 991_302, 891_302, 621, sys_id, &[]).await;
+        let sess1 = seed_hf_pilot(&ctx, 7931, 991_301, 891_301, 16_236, sys_id, &[]).await;
+        let sess2 = seed_hf_pilot(&ctx, 7932, 991_302, 891_302, 16_236, sys_id, &[]).await;
         let sys_h = ctx.systems.get_or_spawn(sys_id);
 
         let traf = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_705).expect("spawn TrafficStop");
@@ -2779,7 +2779,7 @@ mod multi_role_unit_tests {
     async fn homefront_grace_timer_despawn_and_reseed_regression() {
         let ctx = fresh_homefront_ctx();
         let sys_id: SolarSystemId = 30_000_142;
-        let pilot = seed_hf_pilot(&ctx, 7941, 991_401, 891_401, 621, sys_id, &[]).await;
+        let pilot = seed_hf_pilot(&ctx, 7941, 991_401, 891_401, 16_236, sys_id, &[]).await;
         let sys_h = ctx.systems.get_or_spawn(sys_id);
 
         ctx.db.with_mut_snapshot(|snap| {
