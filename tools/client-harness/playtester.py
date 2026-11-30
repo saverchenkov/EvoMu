@@ -7745,7 +7745,10 @@ class PlaytesterBugOracle:
             ):
                 if meth_low in ("charactercheckservice", "characterhasservice", "charactergetservice"):
                     if len(args_tuple) == 1:
-                        if not structure_service:
+                        cand_arg0 = cls._coerce_positive_int(args_tuple[0])
+                        if cand_arg0 is not None and cand_arg0 >= 1_000_000_000_000:
+                            target_id = target_id or cand_arg0
+                        elif not structure_service:
                             structure_service = cls._normalize_structure_service_token(args_tuple[0])
                     elif len(args_tuple) >= 3 and (cls._coerce_positive_int(args_tuple[1]) or 0) >= 1_000_000_000_000:
                         target_id = target_id or cls._coerce_positive_int(args_tuple[1])
@@ -11364,6 +11367,9 @@ class PlaytesterBugOracle:
     _DOCKABLE_STRUCTURE_TYPES = frozenset(
         (35825, 35826, 35827, 35832, 35833, 35834, 35835, 35836, 40340, 47512, 47513, 47514, 47515, 47516, 78260, 79172)
     )
+    _MARKET_CAPABLE_STRUCTURE_TYPES = frozenset(
+        (35826, 35827, 35833, 35834, 35836, 40340, 47512, 47513, 47514, 47515, 47516)
+    )
     _NON_DOCKABLE_STRUCTURE_TYPES = frozenset(
         (35840, 35841, 37534, 81826, 2233, 3962, 4318, 46363, 46364, 32226, 32458, 81080, 85230)
     )
@@ -11517,6 +11523,21 @@ class PlaytesterBugOracle:
     ))
     _STRUCTURE_SERVICE_MODULE_GROUPS = frozenset((
         1321, 1322, 1323, 1324, 1325, 1326, 1415, 1416, 1887,
+    ))
+    _SPACE_ONLY_STRUCTURE_METHODS = frozenset((
+        "dock",
+        "cmddock",
+        "dropoffitems",
+        "cargodropoff",
+        "cmdjumpthroughstructurestargate",
+        "cmdjumpthroughbridge",
+        "cmdjumpbridge",
+    ))
+    _SPACE_ONLY_STRUCTURE_ACTIONS = frozenset((
+        "dock",
+        "space_command",
+        "cargo_dropoff",
+        "jump_bridge",
     ))
     _STRUCTURE_SERVICE_MODULE_TYPES = frozenset((
         35877, 35878, 35881, 35886, 35888, 35889, 35890, 35891, 35892, 35894, 35899,
@@ -11686,9 +11707,47 @@ class PlaytesterBugOracle:
             if is_struct_mod_call:
                 return docked_struct_id == sid or sess_ship == sid
             return False
+        if cls._is_space_only_structure_op(ctx):
+            space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
+            return bool((not docked_any_id) and space.get("in_space") is True)
         if cls._is_docked_only_structure_op(ctx):
             return docked_struct_id == sid
         return True
+
+    @classmethod
+    def _is_space_only_structure_op(cls, ctx: Dict[str, Any]) -> bool:
+        """Return True iff the RPC/action requires being undocked in space."""
+        meth_low = str(ctx.get("method") or "").strip().lower()
+        act_type = str((ctx.get("action") or {}).get("type") or "").strip().lower()
+        if meth_low:
+            return meth_low in cls._SPACE_ONLY_STRUCTURE_METHODS
+        return act_type in cls._SPACE_ONLY_STRUCTURE_ACTIONS
+
+    @classmethod
+    def _is_structure_in_same_system(
+        cls,
+        ui_state: Dict[str, Any],
+        st_state: Dict[str, Any],
+        st: Dict[str, Any],
+        sid: int,
+    ) -> bool:
+        """Return True iff client telemetry confirms `st` sits in the pilot's current solar system."""
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
+        cur_sys = cls._coerce_positive_int(
+            sess.get("solarsystemid") or space.get("solar_system_id") or st_state.get("solar_system_id")
+        )
+        st_sys = cls._coerce_positive_int(st.get("solar_system_id"))
+        return bool(
+            cur_sys is not None
+            and (
+                st_sys == cur_sys
+                or (
+                    st_sys is None
+                    and (sid == cls._coerce_positive_int(sess.get("structureid")) or st.get("on_grid_ball") is True)
+                )
+            )
+        )
 
     @classmethod
     def _is_verified_structure_service_module_online(
@@ -11813,12 +11872,12 @@ class PlaytesterBugOracle:
         if raw_val is None or isinstance(raw_val, bool):
             return ""
         if isinstance(raw_val, int):
-            return cls._V24_SERVICE_ID_TO_NAME.get(raw_val, str(raw_val))
+            return cls._V24_SERVICE_ID_TO_NAME.get(raw_val, "")
         s_low = str(raw_val).strip().lower()
         if not s_low:
             return ""
         if s_low.isdigit():
-            return cls._V24_SERVICE_ID_TO_NAME.get(int(s_low), s_low)
+            return cls._V24_SERVICE_ID_TO_NAME.get(int(s_low), "")
         if s_low in ("jump_clone", "jumpclone", "cloningbay"):
             return "cloning"
         if (
@@ -12199,7 +12258,11 @@ class PlaytesterBugOracle:
             return False, None
 
         corp_state = ui_state.get("corp_state") if isinstance(ui_state.get("corp_state"), dict) else {}
-        corp_id = cls._coerce_positive_int(corp_state.get("corp_id") or sess.get("corpid"))
+        state_corp_id = cls._coerce_positive_int(corp_state.get("corp_id"))
+        sess_corp_id = cls._coerce_positive_int(sess.get("corpid"))
+        if state_corp_id is not None and sess_corp_id is not None and state_corp_id != sess_corp_id:
+            return False, None
+        corp_id = state_corp_id or sess_corp_id
         if not cls._is_player_corp_id(corp_id):
             return False, None
 
@@ -12796,6 +12859,27 @@ class PlaytesterBugOracle:
             "cannotrepairinstructurewithoutdeed",
         ):
             return False, None
+        if is_struct_service_add:
+            svc_item_id = cls._coerce_positive_int(ctx.get("item_id")) or (
+                cls._coerce_positive_int(ctx["item_ids"][0]) if ctx.get("item_ids") else None
+            )
+            if svc_item_id is not None:
+                inv_state = ui_state.get("inventory_state") if isinstance(ui_state.get("inventory_state"), dict) else {}
+                meta_map: Dict[Any, Any] = {}
+                if isinstance(inv_state.get("item_metadata_by_id"), dict):
+                    meta_map.update(inv_state["item_metadata_by_id"])
+                if isinstance(ui_state.get("item_metadata_by_id"), dict):
+                    meta_map.update(ui_state["item_metadata_by_id"])
+                s_rec = meta_map.get(str(svc_item_id))
+                if not isinstance(s_rec, dict):
+                    s_rec = meta_map.get(svc_item_id) if isinstance(meta_map.get(svc_item_id), dict) else None
+                if isinstance(s_rec, dict):
+                    s_rec_cat = cls._coerce_positive_int(s_rec.get("category_id"))
+                    s_rec_grp = cls._coerce_positive_int(s_rec.get("group_id"))
+                    if s_rec_cat is not None and s_rec_cat != 66:
+                        return False, None
+                    if s_rec_grp is not None and s_rec_grp not in cls._STRUCTURE_SERVICE_MODULE_GROUPS:
+                        return False, None
         if raw_ue_key == "cannotusefittinginstructurewithoutdeed":
             if not (
                 req_svc == "fitting"
@@ -12903,6 +12987,10 @@ class PlaytesterBugOracle:
         """Exempt `StructureNotDockable` ONLY for docking/cargo-dropoff on non-dockable structure state or type."""
         if not isinstance(ui_state, dict):
             return False, None
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
+        if sess.get("stationid") or sess.get("structureid") or space.get("in_space") is not True:
+            return False, None
         meth_low = str(ctx.get("method") or "").strip().lower()
         act_type = str((ctx.get("action") or {}).get("type") or "").strip().lower()
         if meth_low:
@@ -12910,8 +12998,10 @@ class PlaytesterBugOracle:
                 return False, None
         elif act_type not in ("dock", "cargo_dropoff"):
             return False, None
-        sid, st, _ = cls._resolve_target_structure_record(ui_state, ctx)
+        sid, st, st_state = cls._resolve_target_structure_record(ui_state, ctx)
         if sid is None or not isinstance(st, dict):
+            return False, None
+        if not cls._is_structure_in_same_system(ui_state, st_state, st, sid):
             return False, None
         st_low, st_id = cls._extract_structure_state_pair(st)
         if st_low == "destroyed" or st_id == 0:
@@ -12995,13 +13085,14 @@ class PlaytesterBugOracle:
             or (allow_dropoff and act_type == "cargo_dropoff")
         ):
             return False, None
-        sid, st, _ = cls._resolve_target_structure_record(ui_state, ctx)
+        sid, st, st_state = cls._resolve_target_structure_record(ui_state, ctx)
         if sid is None or not isinstance(st, dict):
             return False, None
         if not cls._passes_structure_location_precondition(ui_state, ctx, sid):
             return False, None
         st_low, st_id = cls._extract_structure_state_pair(st)
         s_tid = cls._coerce_positive_int(st.get("type_id"))
+        s_grp = cls._coerce_positive_int(st.get("group_id"))
         core_required = (s_tid not in cls._NON_CORED_STRUCTURE_TYPES) and (st.get("requires_quantum_core") is not False)
         pwr_low = str(st.get("power_state") or "").strip().lower()
 
@@ -13033,7 +13124,11 @@ class PlaytesterBugOracle:
             else:
                 return False, None
         elif is_dropoff_ctx:
-            if st_low in cls._CARGO_DROPOFF_NON_OP_STATES or st_id in cls._CARGO_DROPOFF_NON_OP_STATE_CODES:
+            if (
+                cls._is_structure_in_same_system(ui_state, st_state, st, sid)
+                and not (s_tid in cls._FLEX_STRUCTURE_TYPES or s_grp in cls._FLEX_STRUCTURE_GROUPS)
+                and (st_low in cls._CARGO_DROPOFF_NON_OP_STATES or st_id in cls._CARGO_DROPOFF_NON_OP_STATE_CODES)
+            ):
                 precond = "structure_non_operational_for_cargo_dropoff"
             else:
                 return False, None
@@ -13154,6 +13249,8 @@ class PlaytesterBugOracle:
             and ((not meth_low) or meth_low in ("dock", "cmddock"))
         ):
             req_svc = "docking"
+        if meth_low == "charactercheckservice" and (not req_svc or (req_svc == "docking" and not allow_dock)):
+            return False, None
         denied_svcs = {
             ns
             for ns in (cls._normalize_structure_service_token(s) for s in (st.get("denied_services") or ()))
@@ -13169,22 +13266,7 @@ class PlaytesterBugOracle:
             else None
         )
 
-        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
-        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
-        cur_sys = cls._coerce_positive_int(
-            sess.get("solarsystemid") or space.get("solar_system_id") or st_state.get("solar_system_id")
-        )
-        st_sys = cls._coerce_positive_int(st.get("solar_system_id"))
-        same_system_ok = (
-            cur_sys is not None
-            and (
-                st_sys == cur_sys
-                or (
-                    st_sys is None
-                    and (sid == cls._coerce_positive_int(sess.get("structureid")) or st.get("on_grid_ball") is True)
-                )
-            )
-        )
+        same_system_ok = cls._is_structure_in_same_system(ui_state, st_state, st, sid)
         dockable_kind = cls._is_structure_dockable_kind(st)
         svc_online = (
             True
@@ -13225,8 +13307,24 @@ class PlaytesterBugOracle:
             # Market/Industry return service-specific offline errors before ACL checks.
             if (
                 is_non_operational_st
-                or (online_svcs is not None and not svc_online)
-                or (is_market_only and (st_low in ("hullreinforced", "hullreinforce") or st_id == 113))
+                or online_svcs is None
+                or not svc_online
+                or (
+                    is_market_only
+                    and (
+                        s_tid not in cls._MARKET_CAPABLE_STRUCTURE_TYPES
+                        or st_low in ("hullreinforced", "hullreinforce")
+                        or st_id == 113
+                    )
+                )
+                or (
+                    not is_market_only
+                    and (
+                        not dockable_kind
+                        or s_tid in cls._FLEX_STRUCTURE_TYPES
+                        or s_grp in cls._FLEX_STRUCTURE_GROUPS
+                    )
+                )
             ):
                 return False, None
 

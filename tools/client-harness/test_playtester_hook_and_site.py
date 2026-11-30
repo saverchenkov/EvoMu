@@ -10388,16 +10388,28 @@ class TestHookTrack3dStructureAndDeployTelemetry(unittest.TestCase):
             )
         self.assertFalse(
             _playtester.PlaytesterBugOracle.is_expected_user_error(
-                {"service": "structureDocking", "method": "Dock", "args": f"({equinox_skyhook_sid},)", "error": "UserError('StructureDockingDenied', {})"},
+                {"service": "structureDocking", "method": "Dock", "args": f"({equinox_skyhook_sid},)", "error": "UserError('NotDockable', {})"},
                 "",
                 ui_state=snap_r3,
+            )
+        )
+        snap_r3_space = {
+            **snap_r3,
+            "session": {**snap_r3["session"], "structureid": None},
+            "space": {**snap_r3["space"], "in_space": True},
+        }
+        self.assertFalse(
+            _playtester.PlaytesterBugOracle.is_expected_user_error(
+                {"service": "structureDocking", "method": "Dock", "args": f"({equinox_skyhook_sid},)", "error": "UserError('StructureDockingDenied', {})"},
+                "",
+                ui_state=snap_r3_space,
             )
         )
         self.assertTrue(
             _playtester.PlaytesterBugOracle.is_expected_user_error(
                 {"service": "structureDocking", "method": "Dock", "args": f"({equinox_skyhook_sid},)", "error": "UserError('NotDockable', {})"},
                 "",
-                ui_state=snap_r3,
+                ui_state=snap_r3_space,
             )
         )
         class _FakeDLoc(object):
