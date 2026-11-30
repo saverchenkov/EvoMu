@@ -752,9 +752,21 @@ mod multi_role_edge_tests {
                     location_id: depot_id,
                     flag: InventoryFlag::Cargo,
                     quantity: 1,
+                    singleton: true,
                     ..Default::default()
                 },
             );
+            if let Some(rec) = snap.dungeon_runtime.homefront_runtimes.get_mut(&raid.instance_id) {
+                if let HomefrontProgressRecord::Raid {
+                    dropped_crate_item_ids,
+                    cargo_dropped,
+                    ..
+                } = &mut rec.progress
+                {
+                    dropped_crate_item_ids.push(9_700_001);
+                    *cargo_dropped = (*cargo_dropped).max(1);
+                }
+            }
         });
         on_homefront_inventory_event(&ctx, 970_002, Some(sys_id), depot_id, loot_tid).await;
         assert!(matches!(
@@ -929,17 +941,47 @@ mod multi_role_edge_tests {
                 (aid_p, met_r, dread_d, sig_rel, sig_a0, sal_w0, rift_a0, traf_s0)
             });
 
-        // Unentered pilot (970_099) must be rejected by EVERY Homefront live hook
-        on_homefront_combat_damage_event_sync(&ctx, Some(970_099), 870_099, sig_relay, 5_000.0);
-        on_homefront_ore_mined(&ctx, 970_099, 870_099, sys_id, met_rock, 77_524, 500, 0, 4_500).await;
-        assert!(!on_homefront_structure_hacked(&ctx, 970_099, sys_id, sig_arr0).await);
+        // Spawn a separate disposable EmergencyAid site so unentered protectee destruction does not close `aid` before step 4a.
+        let aid_unentered = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_238)
+            .expect("spawn disposable EmergencyAid");
+        sys_h
+            .set_ball_position(
+                870_003,
+                aid_unentered.site_position + DVec3::new(300.0, 0.0, 0.0),
+            )
+            .await;
+        activate_homefront_acceleration_gate(&ctx, &anchor_sess, aid_unentered.instance_id)
+            .await
+            .expect("anchor enter disposable EmergencyAid");
+        let aid_unentered_protectee = ctx.db.with_snapshot(|snap| {
+            match &snap.dungeon_runtime.homefront_runtimes[&aid_unentered.instance_id].progress {
+                HomefrontProgressRecord::EmergencyAid { protectee_ball_id, .. } => {
+                    *protectee_ball_id
+                }
+                _ => unreachable!(),
+            }
+        });
+
+        // Gate/salvage/hack entry guards stay strict (`GateNotEntered`), while unentered pilots
+        // still advance live pocket objective state without receiving payout contributions.
         assert_eq!(
             validate_homefront_salvage_attempt(&ctx, 970_099, sys_id, sal_wreck0, 30.0, 0.0, 0.0)
                 .unwrap_err()
                 .code,
             "GateNotEntered"
         );
-        assert!(!on_homefront_wreck_salvaged(&ctx, 970_099, sys_id, sal_wreck0).await);
+        assert_eq!(
+            crate::services::pve_homefront_sites::is_homefront_hackable_structure(
+                &ctx, 970_099, sys_id, sig_arr0
+            )
+            .unwrap_err()
+            .code,
+            "GateNotEntered"
+        );
+        on_homefront_combat_damage_event_sync(&ctx, Some(970_099), 870_099, sig_relay, 5_000.0);
+        on_homefront_ore_mined(&ctx, 970_099, 870_099, sys_id, met_rock, 77_524, 500, 0, 4_500).await;
+        assert!(on_homefront_structure_hacked(&ctx, 970_099, sys_id, sig_arr0).await);
+        assert!(on_homefront_wreck_salvaged(&ctx, 970_099, sys_id, sal_wreck0).await);
         on_homefront_cargo_scanned(&ctx, 970_099, sys_id, traf_smuggler0, &[(81_383, 1)]).await;
         on_homefront_item_moved(&ctx, 970_099, depot_id, loot_tid, 1).await;
         on_homefront_cap_warfare_event_sync(&ctx, 970_099, Some(sys_id), dread_id, 1_000.0, true);
@@ -951,16 +993,27 @@ mod multi_role_edge_tests {
                 &ctx.db,
                 &ctx.sde,
                 sys_id,
-                aid_protectee,
+                aid_unentered_protectee,
                 Some(970_099),
             )
             .await
-            .is_none(),
-            "unentered killer must not fail EmergencyAid"
+            .is_some(),
+            "unentered killer destroying protectee must transition EmergencyAid failure cleanly"
         );
+        assert!(get_homefront_runtime_state(&ctx, aid_unentered.instance_id).unwrap().failed);
         ctx.db.with_snapshot(|snap| {
             let hr = &snap.dungeon_runtime.homefront_runtimes;
-            for sid in [aid.instance_id, met.instance_id, dread.instance_id, sig.instance_id, sal.instance_id, rift.instance_id, traf.instance_id, raid.instance_id] {
+            for sid in [
+                aid.instance_id,
+                aid_unentered.instance_id,
+                met.instance_id,
+                dread.instance_id,
+                sig.instance_id,
+                sal.instance_id,
+                rift.instance_id,
+                traf.instance_id,
+                raid.instance_id,
+            ] {
                 assert!(
                     !hr[&sid].contributions.contains_key(&970_099),
                     "outsider must have 0 contributions on instance {sid}"
@@ -969,23 +1022,36 @@ mod multi_role_edge_tests {
         });
         assert!(matches!(
             get_homefront_runtime_state(&ctx, met.instance_id).unwrap().progress,
-            HomefrontArchetypeProgress::MetaliminalMeteoroid { ore_mined_by_fleet: 0, .. }
+            HomefrontArchetypeProgress::MetaliminalMeteoroid { ore_mined_by_fleet: 500, .. }
         ));
         assert!(matches!(
             get_homefront_runtime_state(&ctx, sig.instance_id).unwrap().progress,
-            HomefrontArchetypeProgress::SuspiciousSignal { arrays_hacked: [false, false, false], .. }
+            HomefrontArchetypeProgress::SuspiciousSignal { arrays_hacked: [true, false, false], .. }
         ));
         assert!(matches!(
             get_homefront_runtime_state(&ctx, sal.instance_id).unwrap().progress,
-            HomefrontArchetypeProgress::SalvageResearch { wrecks_salvaged: 0, .. }
+            HomefrontArchetypeProgress::SalvageResearch { wrecks_salvaged: 1, .. }
         ));
         assert!(matches!(
             get_homefront_runtime_state(&ctx, dread.instance_id).unwrap().progress,
-            HomefrontArchetypeProgress::DreadAssault { capacitor_gj, .. } if capacitor_gj == 0.0
+            HomefrontArchetypeProgress::DreadAssault { capacitor_gj, .. } if (capacitor_gj - 1_000.0).abs() < 1e-6
         ));
         assert!(matches!(
             get_homefront_runtime_state(&ctx, rift.instance_id).unwrap().progress,
-            HomefrontArchetypeProgress::StabilizeRift { arrays_cap_pct, .. } if (arrays_cap_pct[0] - 1.0).abs() < 1e-6
+            HomefrontArchetypeProgress::StabilizeRift { arrays_cap_pct, .. } if arrays_cap_pct[0] < 1.0
+        ));
+        ctx.db.with_snapshot(|snap| {
+            let hr = &snap.dungeon_runtime.homefront_runtimes;
+            assert!(matches!(
+                &hr[&traf.instance_id].progress,
+                HomefrontProgressRecord::TrafficStop { scanned_hauler_ball_ids, .. }
+                    if scanned_hauler_ball_ids.contains(&traf_smuggler0)
+            ));
+        });
+        // Unregistered crate `9_700_004` still fails provenance check in Raid depot:
+        assert!(matches!(
+            get_homefront_runtime_state(&ctx, raid.instance_id).unwrap().progress,
+            HomefrontArchetypeProgress::Raid { cargo_delivered: 0, .. }
         ));
 
         // 4. Live dogmaIM.Activate + sys_h.step_manual + execute_pending_cycle_actions cycle rollover
@@ -1434,7 +1500,7 @@ mod multi_role_edge_tests {
         ));
         assert_eq!(st_zero.contributions[&char_entered].cargo_delivered, 0);
 
-        // Entered-owned crate deposited via item_moved reconciles cleanly and does not double-count on repeat calls.
+        // Entered-owned site crate deposited via item_moved reconciles cleanly and does not double-count on repeat calls.
         ctx.db.with_mut_snapshot(|snap| {
             snap.items.insert(
                 9_710_002,
@@ -1445,9 +1511,21 @@ mod multi_role_edge_tests {
                     location_id: depot_id,
                     flag: InventoryFlag::Cargo,
                     quantity: 1,
+                    singleton: true,
                     ..Default::default()
                 },
             );
+            if let Some(rec) = snap.dungeon_runtime.homefront_runtimes.get_mut(&raid.instance_id) {
+                if let HomefrontProgressRecord::Raid {
+                    dropped_crate_item_ids,
+                    cargo_dropped,
+                    ..
+                } = &mut rec.progress
+                {
+                    dropped_crate_item_ids.push(9_710_002);
+                    *cargo_dropped = (*cargo_dropped).max(1);
+                }
+            }
         });
         on_homefront_item_moved_sync(&ctx, char_entered, depot_id, loot_tid, 1);
         on_homefront_item_moved_sync(&ctx, char_entered, depot_id, loot_tid, 5);
@@ -1789,9 +1867,21 @@ mod multi_role_edge_tests {
                     location_id: depot_id,
                     flag: InventoryFlag::Cargo,
                     quantity: 1,
+                    singleton: true,
                     ..Default::default()
                 },
             );
+            if let Some(rec) = snap.dungeon_runtime.homefront_runtimes.get_mut(&raid.instance_id) {
+                if let HomefrontProgressRecord::Raid {
+                    dropped_crate_item_ids,
+                    cargo_dropped,
+                    ..
+                } = &mut rec.progress
+                {
+                    dropped_crate_item_ids.push(9_710_101);
+                    *cargo_dropped = (*cargo_dropped).max(1);
+                }
+            }
         });
         on_homefront_item_moved_sync(&ctx, char_a, depot_id, loot_tid, 1);
 
@@ -1806,9 +1896,21 @@ mod multi_role_edge_tests {
                     location_id: depot_id,
                     flag: InventoryFlag::Cargo,
                     quantity: 1,
+                    singleton: true,
                     ..Default::default()
                 },
             );
+            if let Some(rec) = snap.dungeon_runtime.homefront_runtimes.get_mut(&raid.instance_id) {
+                if let HomefrontProgressRecord::Raid {
+                    dropped_crate_item_ids,
+                    cargo_dropped,
+                    ..
+                } = &mut rec.progress
+                {
+                    dropped_crate_item_ids.push(9_710_102);
+                    *cargo_dropped = (*cargo_dropped).max(2);
+                }
+            }
         });
         on_homefront_item_moved_sync(&ctx, char_b, depot_id, loot_tid, 1);
 
