@@ -1928,11 +1928,16 @@ impl SystemRegistry {
                     .pending_cold_probes
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if let crate::system_actor::types::ColdProbeHandoffState::Open(slot) = &mut *handoff {
+                if matches!(
+                    *handoff,
+                    crate::system_actor::types::ColdProbeHandoffState::AwaitingPublish
+                ) {
                     let has_probes = !adopted.scanner.is_empty()
                         || !adopted.moon.is_empty()
                         || !adopted.scan_contexts.is_empty();
-                    *slot = Some(adopted.clone());
+                    *handoff = crate::system_actor::types::ColdProbeHandoffState::PendingAdoption(
+                        adopted.clone(),
+                    );
                     if has_probes {
                         let view = Arc::make_mut(v);
                         if !adopted.scanner.is_empty() {
@@ -2741,6 +2746,16 @@ impl SystemRegistry {
         &self,
         solar_system_id: SolarSystemId,
     ) {
+        self.publish_closed_handle_with_mode_for_probe_test(solar_system_id, false)
+            .await;
+    }
+
+    #[cfg(test)]
+    pub(in crate::system_actor) async fn publish_closed_handle_with_mode_for_probe_test(
+        &self,
+        solar_system_id: SolarSystemId,
+        mark_published_live: bool,
+    ) {
         let rt_handle = tokio::runtime::Handle::current();
         let generation = self.allocate_lifecycle_generation();
         let gate = Arc::new(LifecycleGate::new_loading());
@@ -2789,6 +2804,19 @@ impl SystemRegistry {
         let staged_claims = std::mem::take(&mut prepared.staged_claims);
         let staged_cbs = std::mem::take(&mut prepared.staged_post_commit_callbacks);
         let (handle, _) = self.spawn_prepared_system_actor(&rt_handle, prepared);
+        if mark_published_live {
+            let _ = handle.step_manual(0.1).await;
+            assert!(
+                matches!(
+                    *handle.pending_cold_probes.lock().unwrap_or_else(|e| e.into_inner()),
+                    crate::system_actor::types::ColdProbeHandoffState::AwaitingPublish
+                ),
+                "actor step before publish must preserve AwaitingPublish"
+            );
+            handle
+                .published_live
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
         let (tx, rx) = tokio::sync::oneshot::channel();
         let _ = handle.cmd_tx.send(SystemCommand::ShutdownActor { reply: tx }).await;
         let _ = rx.await;

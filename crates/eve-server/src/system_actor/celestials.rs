@@ -119,7 +119,7 @@ pub(in crate::system_actor) fn send_view_preserving_atomic_tidi(
         next.tidi_factor = clamp_tidi_factor_bits(tidi_factor_bits);
         if let Some(handoff) = pending_cold_probes {
             let guard = handoff.lock().unwrap_or_else(|e| e.into_inner());
-            if let super::types::ColdProbeHandoffState::Open(Some(ref pending)) = *guard {
+            if let super::types::ColdProbeHandoffState::PendingAdoption(ref pending) = *guard {
                 for (&pid, probe) in &pending.scanner {
                     next.active_scanner_probes
                         .entry(pid)

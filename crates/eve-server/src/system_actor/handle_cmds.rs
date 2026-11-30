@@ -2376,7 +2376,7 @@ pub(in crate::system_actor) fn set_scanner_probes_max_flight_time_in_map(
 ) -> bool {
     let mut updated = false;
     for p in probes.values_mut() {
-        if p.owner_char_id == char_id {
+        if p.probe_id > 0 && p.owner_char_id == char_id {
             p.max_flight_time_s = secs;
             updated = true;
         }
@@ -2391,7 +2391,8 @@ pub(in crate::system_actor) fn claim_overdue_scanner_probes_in_map(
 ) -> Vec<crate::router::ActiveScannerProbe> {
     let mut claimed = Vec::new();
     for p in probes.values_mut() {
-        if p.owner_char_id == char_id
+        if p.probe_id > 0
+            && p.owner_char_id == char_id
             && p.state >= 0
             && now_unix
                 >= p.launched_at_unix

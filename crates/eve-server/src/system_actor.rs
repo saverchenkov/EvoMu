@@ -3676,7 +3676,8 @@ impl SystemRegistry {
                 if *is_live || !view.active_scanner_probes.is_empty() {
                     skip_cold.insert(*sys_id);
                     for probe in view.active_scanner_probes.values() {
-                        if probe.owner_char_id == char_id && probe.state >= 0 {
+                        if probe.probe_id > 0 && probe.owner_char_id == char_id && probe.state >= 0
+                        {
                             out.push(probe.clone());
                         }
                     }
@@ -3686,7 +3687,10 @@ impl SystemRegistry {
                 for (&sys_id, sys_map) in cold {
                     if !skip_cold.contains(&sys_id) {
                         for probe in sys_map.values() {
-                            if probe.owner_char_id == char_id && probe.state >= 0 {
+                            if probe.probe_id > 0
+                                && probe.owner_char_id == char_id
+                                && probe.state >= 0
+                            {
                                 out.push(probe.clone());
                             }
                         }
@@ -3729,7 +3733,8 @@ impl SystemRegistry {
         ship_id: Option<i64>,
     ) -> bool {
         let matches = |p: &crate::router::ActiveScannerProbe| {
-            p.owner_char_id == char_id || ship_id.is_some_and(|sid| p.ship_id == sid)
+            p.probe_id > 0
+                && (p.owner_char_id == char_id || ship_id.is_some_and(|sid| p.ship_id == sid))
         };
         self.with_probe_slot_views(|views| {
             let mut skip_cold = HashSet::with_capacity(views.len());
@@ -3777,7 +3782,7 @@ impl SystemRegistry {
                     if view
                         .active_scanner_probes
                         .values()
-                        .any(|p| p.owner_char_id == char_id && p.state >= 0)
+                        .any(|p| p.probe_id > 0 && p.owner_char_id == char_id && p.state >= 0)
                     {
                         return true;
                     }
@@ -3789,7 +3794,7 @@ impl SystemRegistry {
                     .any(|(_, sys_map)| {
                         sys_map
                             .values()
-                            .any(|p| p.owner_char_id == char_id && p.state >= 0)
+                            .any(|p| p.probe_id > 0 && p.owner_char_id == char_id && p.state >= 0)
                     })
             })
         })
@@ -3804,7 +3809,7 @@ impl SystemRegistry {
                 if *is_live || !view.active_scanner_probes.is_empty() {
                     skip_cold.insert(*sys_id);
                     for p in view.active_scanner_probes.values() {
-                        if p.warp_end_ft.is_some_and(|end_ft| now_ft >= end_ft) {
+                        if p.probe_id > 0 && p.warp_end_ft.is_some_and(|end_ft| now_ft >= end_ft) {
                             owners.insert(p.owner_char_id);
                         }
                     }
@@ -3814,7 +3819,9 @@ impl SystemRegistry {
                 for (&sys_id, sys_map) in cold {
                     if !skip_cold.contains(&sys_id) {
                         for p in sys_map.values() {
-                            if p.warp_end_ft.is_some_and(|end_ft| now_ft >= end_ft) {
+                            if p.probe_id > 0
+                                && p.warp_end_ft.is_some_and(|end_ft| now_ft >= end_ft)
+                            {
                                 owners.insert(p.owner_char_id);
                             }
                         }
@@ -4056,7 +4063,10 @@ impl SystemRegistry {
             &mut taken,
             |taken, _, handle| {
                 match handle.try_mutate_scanner_probes_fn_sync(|probes| {
-                    probes.drain().map(|(_, p)| p).collect::<Vec<_>>()
+                    probes
+                        .drain()
+                        .filter_map(|(_, p)| (p.probe_id > 0).then_some(p))
+                        .collect::<Vec<_>>()
                 }) {
                     handle_cmds::ActorProbeDispatch::Done(list) => {
                         taken.extend(list);
@@ -4084,7 +4094,7 @@ impl SystemRegistry {
                     .collect();
                 for sys_id in cold_keys {
                     if let Some(sys_map) = cold.remove(&sys_id) {
-                        taken.extend(sys_map.into_values());
+                        taken.extend(sys_map.into_values().filter(|p| p.probe_id > 0));
                     }
                 }
             },
@@ -4119,7 +4129,8 @@ impl SystemRegistry {
     /// Returns distinct owner character IDs with overdue live or Cold scanner probes (`#1541`).
     pub fn overdue_scanner_probe_owners(&self, now_unix: u64) -> Vec<i64> {
         let is_overdue = |p: &crate::router::ActiveScannerProbe| {
-            p.state >= 0
+            p.probe_id > 0
+                && p.state >= 0
                 && now_unix
                     >= p.launched_at_unix
                         .saturating_add(p.max_flight_time_s.max(0.0) as u64)
@@ -4280,7 +4291,11 @@ impl SystemRegistry {
         self.mutate_scanner_probes_for_system_sync(sys_id, move |probes| {
             let mut changed = false;
             for p in probes.values_mut() {
-                if p.owner_char_id == char_id && p.solar_system_id == sys_id && p.state > 0 {
+                if p.probe_id > 0
+                    && p.owner_char_id == char_id
+                    && p.solar_system_id == sys_id
+                    && p.state > 0
+                {
                     p.state = 0;
                     changed = true;
                 }
@@ -5573,9 +5588,14 @@ impl SystemRegistry {
         ) {
             let adopted_opt = {
                 let mut guard = handoff.lock().unwrap_or_else(|e| e.into_inner());
-                match &mut *guard {
-                    types::ColdProbeHandoffState::Open(slot) => slot.take(),
-                    types::ColdProbeHandoffState::Closed => None,
+                match std::mem::replace(&mut *guard, types::ColdProbeHandoffState::Adopted) {
+                    types::ColdProbeHandoffState::PendingAdoption(adopted) => Some(adopted),
+                    other @ (types::ColdProbeHandoffState::AwaitingPublish
+                    | types::ColdProbeHandoffState::Adopted
+                    | types::ColdProbeHandoffState::Closed) => {
+                        *guard = other;
+                        None
+                    }
                 }
             };
             if let Some(adopted) = adopted_opt {
@@ -5606,13 +5626,14 @@ impl SystemRegistry {
                 };
                 if meta.solar_system_id == 0
                     || !meta.published_live.load(std::sync::atomic::Ordering::Acquire)
+                    || matches!(prev_handoff, types::ColdProbeHandoffState::AwaitingPublish)
                     || held_lock_ranks()
                         .iter()
                         .any(|&r| r >= eve_db::lock_rank::RANK_LEAF)
                 {
                     return;
                 }
-                if let types::ColdProbeHandoffState::Open(Some(adopted)) = prev_handoff {
+                if let types::ColdProbeHandoffState::PendingAdoption(adopted) = prev_handoff {
                     merge_adopted_cold_probes(&mut self.actor_state, adopted);
                 }
                 self.actor_state.active_probe_scan_contexts.clear();

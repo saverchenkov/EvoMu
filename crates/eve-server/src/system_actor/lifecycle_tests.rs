@@ -2292,13 +2292,13 @@ async fn g3q_r2_p1_01_pending_cold_probes_atomic_publish_view_guard_and_closed_r
     let dummy = dummy_system_handle(JITA_SYSTEM_ID);
     {
         let mut handoff = dummy.pending_cold_probes.lock().unwrap();
-        *handoff = super::types::ColdProbeHandoffState::Open(Some(super::types::AdoptedColdProbes {
+        *handoff = super::types::ColdProbeHandoffState::PendingAdoption(super::types::AdoptedColdProbes {
             scanner: HashMap::from([(998_004, make_probe_for_lifecycle_test(998_004, JITA_SYSTEM_ID))]),
             moon: vec![make_moon_for_lifecycle_test(998_005, JITA_SYSTEM_ID)],
             scan_contexts: HashMap::new(),
             scanner_epoch: 0,
             moon_epoch: 0,
-        }));
+        });
     }
     super::celestials::send_view_preserving_atomic_tidi(
         &dummy.view_tx,
@@ -2937,5 +2937,29 @@ async fn g3q_r4_p1_03_04_stopping_gate_waited_cold_epoch_handoff_and_empty_shutd
     assert!(
         !reg.cold_scanner_probes.read().unwrap().contains_key(&SYS_B),
         "empty flush_shutdown_probes at >= replace_epoch must remove Cold entry instead of resurrecting 998_403"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g3q_r6_p1_01_awaiting_publish_exit_after_published_live_preserves_cold_probes() {
+    let reg = new_test_registry_with_db(Arc::new(eve_db::WorldRepository::new_empty()));
+    reg.mutate_scanner_probes_for_system_sync(JITA_SYSTEM_ID, |m| {
+        m.insert(998_501, make_probe_for_lifecycle_test(998_501, JITA_SYSTEM_ID));
+    });
+    reg.cold_moon_probes
+        .write()
+        .unwrap()
+        .insert(JITA_SYSTEM_ID, vec![make_moon_for_lifecycle_test(998_502, JITA_SYSTEM_ID)]);
+
+    reg.publish_closed_handle_with_mode_for_probe_test(JITA_SYSTEM_ID, true)
+        .await;
+
+    assert!(
+        reg.cold_scanner_probes.read().unwrap().get(&JITA_SYSTEM_ID).is_some_and(|m| m.contains_key(&998_501)),
+        "AwaitingPublish exit after published_live=true must preserve Cold scanner probes"
+    );
+    assert!(
+        reg.cold_moon_probes.read().unwrap().get(&JITA_SYSTEM_ID).is_some_and(|v| v.iter().any(|p| p.probe_id == 998_502)),
+        "AwaitingPublish exit after published_live=true must preserve Cold moon probes"
     );
 }

@@ -4074,3 +4074,84 @@ async fn g3q_r4_p1_02_aborted_commit_skips_late_insert_and_rollback_returns_exac
         .unwrap();
     assert_eq!(removed_again, 0, "second rollback / post-recovery must return 0");
 }
+
+#[tokio::test]
+async fn g3q_r6_p0_01_negative_reservations_ignored_by_expiry_recovery_and_count_toward_cap() {
+    let (ctx, mut sess) = make_scan_ctx_and_session();
+    let char_id = 90_000_001;
+    let ship_id = 100_000_001;
+    let sys_id = 30_000_142;
+    let _live = ctx.systems.get_or_spawn(sys_id);
+    let now_unix = ctx.now_unix();
+    let res_ids = ctx
+        .systems
+        .reserve_scanner_probe_slots_for_system_sync(
+            sys_id,
+            char_id,
+            ship_id,
+            710_881,
+            30_013,
+            8,
+            8,
+            Arc::clone(&ctx.next_probe_res_id),
+        )
+        .expect("reserve 8 slots");
+    assert_eq!(res_ids.len(), 8);
+    assert!(res_ids.iter().all(|&id| id < 0));
+
+    // Read helpers and overdue-owner scan must ignore negative reservation IDs.
+    assert!(ctx.systems.overdue_scanner_probe_owners(now_unix).is_empty());
+    assert!(ctx.systems.active_scanner_probes_for_char(char_id).is_empty());
+    assert!(!ctx.systems.has_active_tracked_probes_for_char(char_id));
+    assert!(!ctx.systems.has_scanner_probes_for_char_or_ship(char_id, Some(ship_id)));
+
+    // Overdue sweeps (per-char & cluster) must not claim reservations or mint cargo probes.
+    let (ret1, lost1) = expire_overdue_probes_for_char(&ctx, char_id, now_unix).await;
+    expire_all_overdue_probes(&ctx, now_unix).await;
+    assert!(ret1.is_empty() && lost1.is_empty());
+
+    // Bulk RecoverProbes and SetActivityState(0) must leave negative reservations untouched & mint 0 cargo probes.
+    let kw = HashMap::new();
+    let rec = handle_scan_and_wormhole_extras(&ctx, &mut sess, None, "scanMgr", "RecoverProbes", &[], &kw)
+        .await
+        .expect("RecoverProbes handled")
+        .expect("RecoverProbes ok");
+    assert_eq!(rec, PyRep::List(vec![]));
+    let set0 = handle_scan_and_wormhole_extras(&ctx, &mut sess, None, "scanMgr", "SetActivityState", &[PyRep::Integer(0)], &kw)
+        .await
+        .expect("SetActivityState handled")
+        .expect("SetActivityState ok");
+    assert_eq!(set0, PyRep::None);
+
+    let cargo_probes: i32 = ctx.db.with_snapshot(|s| {
+        s.items
+            .values()
+            .filter(|i| i.owner_id == char_id && i.location_id == ship_id && i.flag == InventoryFlag::Cargo && i.type_id == 30_013)
+            .map(|i| i.quantity)
+            .sum()
+    });
+    assert_eq!(cargo_probes, 0, "negative reservations must never mint cargo probes");
+    let snap = ctx.systems.snapshot_all_scanner_probes();
+    assert_eq!(snap.len(), 8);
+    assert!(snap.values().all(|p| p.probe_id < 0 && p.state == PROBE_STATE_IDLE));
+
+    // Pending reservations still count toward the 8-probe cap.
+    let err = ctx
+        .systems
+        .reserve_scanner_probe_slots_for_system_sync(
+            sys_id,
+            char_id,
+            ship_id,
+            710_881,
+            30_013,
+            1,
+            8,
+            Arc::clone(&ctx.next_probe_res_id),
+        )
+        .expect_err("8 negative reservations must enforce 8-probe cap");
+    assert_eq!(err.0, "MaxProbesLaunched");
+
+    // Downtime drain clears reservations from map without returning negative IDs for persistence/cargo.
+    assert!(ctx.systems.take_all_scanner_probes_sync().is_empty());
+    assert!(ctx.systems.snapshot_all_scanner_probes().is_empty());
+}

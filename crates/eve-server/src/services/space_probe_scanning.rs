@@ -986,7 +986,7 @@ fn apply_set_activity_state_updates(
         for &pid in &target_pids {
             let valid_target = map
                 .get(&pid)
-                .is_some_and(|p| matches_scope(p) && p.state >= 0);
+                .is_some_and(|p| p.probe_id > 0 && matches_scope(p) && p.state >= 0);
             if !valid_target {
                 return Err(SetActivityStateMutationError::ProbeNotFound(pid));
             }
@@ -1034,14 +1034,18 @@ fn apply_set_activity_state_updates(
             let remaining_slots = MAX_ACTIVE_SCANNER_PROBES.saturating_sub(existing_active);
             let mut inactive_ids: Vec<i64> = map
                 .values()
-                .filter(|p| matches_scope(p) && p.state == PROBE_STATE_INACTIVE)
+                .filter(|p| p.probe_id > 0 && matches_scope(p) && p.state == PROBE_STATE_INACTIVE)
                 .map(|p| p.probe_id)
                 .collect();
             inactive_ids.sort_unstable();
             inactive_ids.truncate(remaining_slots);
 
             for p in map.values_mut() {
-                if matches_scope(p) && p.state > PROBE_STATE_INACTIVE && p.state != st {
+                if p.probe_id > 0
+                    && matches_scope(p)
+                    && p.state > PROBE_STATE_INACTIVE
+                    && p.state != st
+                {
                     p.state = st;
                     changed.push((p.probe_id, st));
                 }
@@ -1055,7 +1059,7 @@ fn apply_set_activity_state_updates(
             changed.sort_unstable_by_key(|&(pid, _)| pid);
         } else {
             for p in map.values_mut() {
-                if !matches_scope(p) || p.state < 0 {
+                if p.probe_id <= 0 || !matches_scope(p) || p.state < 0 {
                     continue;
                 }
                 if p.state != st {
@@ -1480,7 +1484,8 @@ fn stage_probe_scan_updates(
             }
             let probe_opt = match probe_map.get(&pid) {
                 Some(probe) => {
-                    if probe.owner_char_id != char_id
+                    if probe.probe_id <= 0
+                        || probe.owner_char_id != char_id
                         || probe.solar_system_id != sys_id
                         || probe.state <= 0
                     {
@@ -1562,7 +1567,12 @@ fn stage_probe_scan_updates(
     } else if let Some(PyRep::List(list)) = args.first() {
         let mut owner_probe_ids: Vec<i64> = probe_map
             .values()
-            .filter(|p| p.owner_char_id == char_id && p.solar_system_id == sys_id && p.state > 0)
+            .filter(|p| {
+                p.probe_id > 0
+                    && p.owner_char_id == char_id
+                    && p.solar_system_id == sys_id
+                    && p.state > 0
+            })
             .map(|p| p.probe_id)
             .collect();
         owner_probe_ids.sort_unstable();
@@ -1684,9 +1694,12 @@ async fn handle_request_scans(
         .map(|v| v.clamp(1, 8) as i32);
     let sys_id = caller_sys;
     if let Some(err) = ctx.systems.read_scanner_probes_for_system_with(sys_id, |probe_map| {
-        let has_active_before = probe_map
-            .values()
-            .any(|p| p.owner_char_id == char_id && p.solar_system_id == sys_id && p.state > 0);
+        let has_active_before = probe_map.values().any(|p| {
+            p.probe_id > 0
+                && p.owner_char_id == char_id
+                && p.solar_system_id == sys_id
+                && p.state > 0
+        });
         if !has_active_before {
             return Some(no_active_probes_err());
         }
@@ -1705,9 +1718,12 @@ async fn handle_request_scans(
         let _ = expire_overdue_probes_for_char(ctx, char_id, now_unix).await;
     }
     let has_active_in_sys = ctx.systems.read_scanner_probes_for_system_with(sys_id, |probe_map| {
-        probe_map
-            .values()
-            .any(|p| p.owner_char_id == char_id && p.solar_system_id == sys_id && p.state > 0)
+        probe_map.values().any(|p| {
+            p.probe_id > 0
+                && p.owner_char_id == char_id
+                && p.solar_system_id == sys_id
+                && p.state > 0
+        })
     });
     if !has_active_in_sys {
         return Some(Err(no_active_probes_err()));
@@ -1730,7 +1746,11 @@ async fn handle_request_scans(
             };
             if let Some(step) = apply_bulk_step {
                 for p in probe_map.values_mut() {
-                    if p.owner_char_id == char_id && p.solar_system_id == sys_id && p.state > 0 {
+                    if p.probe_id > 0
+                        && p.owner_char_id == char_id
+                        && p.solar_system_id == sys_id
+                        && p.state > 0
+                    {
                         let base_au = probe_base_scan_range_au(&sde_for_stage, p.probe_type_id);
                         p.range_step = step;
                         p.scan_range_m = base_au * AU_IN_METERS * 2.0_f64.powi(step - 1);
@@ -1756,7 +1776,12 @@ async fn handle_request_scans(
                 .collect();
             let first_ship = probe_map
                 .values()
-                .find(|p| p.owner_char_id == char_id && p.solar_system_id == sys_id && p.state > 0)
+                .find(|p| {
+                    p.probe_id > 0
+                        && p.owner_char_id == char_id
+                        && p.solar_system_id == sys_id
+                        && p.state > 0
+                })
                 .map(|p| p.ship_id);
             Some((moved, probe_types, first_ship))
         }) {
@@ -1862,7 +1887,12 @@ async fn handle_request_scans(
             }
             probe_map
                 .values()
-                .filter(|p| p.owner_char_id == char_id && p.solar_system_id == sys_id && p.state > 0)
+                .filter(|p| {
+                    p.probe_id > 0
+                        && p.owner_char_id == char_id
+                        && p.solar_system_id == sys_id
+                        && p.state > 0
+                })
                 .cloned()
                 .collect()
         }) {
@@ -1873,7 +1903,12 @@ async fn handle_request_scans(
         ctx.systems.read_scanner_probes_for_system_with(sys_id, |probe_map| {
             probe_map
                 .values()
-                .filter(|p| p.owner_char_id == char_id && p.solar_system_id == sys_id && p.state > 0)
+                .filter(|p| {
+                    p.probe_id > 0
+                        && p.owner_char_id == char_id
+                        && p.solar_system_id == sys_id
+                        && p.state > 0
+                })
                 .cloned()
                 .collect()
         })
@@ -2512,7 +2547,8 @@ async fn handle_recover_probes(
             let mut ids: Vec<i64> = map
                 .values()
                 .filter(|p| {
-                    p.owner_char_id == char_id
+                    p.probe_id > 0
+                        && p.owner_char_id == char_id
                         && p.solar_system_id == sys_id
                         && p.state > 0
                         && (target_ids.is_empty() || target_ids.contains(&p.probe_id))
@@ -2801,9 +2837,11 @@ async fn handle_reconnect_probes(
         let mut candidate_ids: Vec<i64> = map
             .values()
             .filter(|p| {
-                p.owner_char_id == char_id
+                p.probe_id > 0
+                    && p.owner_char_id == char_id
                     && p.solar_system_id == sys_id
-                    && (p.state == PROBE_STATE_INACTIVE || (ship_id != 0 && p.ship_id != ship_id && p.state > 0))
+                    && (p.state == PROBE_STATE_INACTIVE
+                        || (ship_id != 0 && p.ship_id != ship_id && p.state > 0))
             })
             .map(|p| p.probe_id)
             .collect();
@@ -2962,7 +3000,8 @@ async fn handle_destroy_probe(
             let ids: Vec<i64> = map
                 .values()
                 .filter(|p| {
-                    p.owner_char_id == char_id
+                    p.probe_id > 0
+                        && p.owner_char_id == char_id
                         && p.solar_system_id == sys_id
                         && p.state >= 0
                         && (target_pid.is_none() || target_pid == Some(p.probe_id))
@@ -3257,7 +3296,7 @@ fn process_due_probe_arrivals(ctx: &ServerContext, now_ft: i64) -> bool {
             let mut sys_due_arrivals = Vec::new();
             let mut sys_cleared_any_warp_end = false;
             for p in probe_map.values_mut() {
-                if !p.warp_end_ft.is_some_and(|end_ft| now_ft >= end_ft) {
+                if p.probe_id <= 0 || !p.warp_end_ft.is_some_and(|end_ft| now_ft >= end_ft) {
                     continue;
                 }
                 p.warp_end_ft = None;

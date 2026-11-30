@@ -867,16 +867,13 @@ pub(in crate::system_actor) struct AdoptedColdProbes {
     pub moon_epoch: u64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(in crate::system_actor) enum ColdProbeHandoffState {
-    Open(Option<AdoptedColdProbes>),
+    #[default]
+    AwaitingPublish,
+    PendingAdoption(AdoptedColdProbes),
+    Adopted,
     Closed,
-}
-
-impl Default for ColdProbeHandoffState {
-    fn default() -> Self {
-        Self::Open(None)
-    }
 }
 
 #[derive(Default)]
