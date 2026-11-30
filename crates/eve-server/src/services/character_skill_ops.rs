@@ -6,6 +6,7 @@ use crate::router::{NotificationTarget, ServerContext};
 use eve_db::SkillHistoryEntry;
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::is_non_void_solar_system_id_range;
 use std::collections::HashMap;
 
 fn is_obsolete_skill(sde: &eve_sde::SdeRegistry, sk_id: u32) -> bool {
@@ -752,6 +753,10 @@ fn strip_ship_fitting(
     ]))
 }
 
+fn is_non_void_container_space_location(container_loc_id: i64) -> bool {
+    is_non_void_solar_system_id_range(container_loc_id)
+}
+
 /// Post-hook after `inventory_fitting::handle` for `feat:inventory.jetcan-capacity-and-despawn`.
 pub async fn verify_in_space_container_proximity(
     ctx: &ServerContext,
@@ -759,7 +764,7 @@ pub async fn verify_in_space_container_proximity(
     container_loc_id: i64,
     container_id: i64,
 ) -> Result<(), BridgeRpcError> {
-    if !(30_000_000..=33_000_000).contains(&container_loc_id) {
+    if !is_non_void_container_space_location(container_loc_id) {
         return Ok(());
     }
     let sys_id = container_loc_id as u32;
@@ -921,5 +926,24 @@ pub(crate) const RPCS: &[RpcEntry] = &[
 #[path = "character_skill_ops_cov_unit_tests.rs"]
 #[cfg(test)]
 mod character_skill_ops_cov_unit_tests;
+
+#[cfg(test)]
+mod location_classification_regression_tests {
+    use super::*;
+
+    #[test]
+    fn non_void_container_space_location_excludes_void_systems() {
+        assert!(is_non_void_container_space_location(30_000_021)); // Pochven
+        assert!(is_non_void_container_space_location(30_100_000)); // Zarzakh
+        assert!(is_non_void_container_space_location(31_000_001)); // Wormhole
+        assert!(is_non_void_container_space_location(32_000_001)); // Abyssal
+        assert!(is_non_void_container_space_location(32_999_999)); // Upper 32M bound
+        assert!(!is_non_void_container_space_location(33_000_000)); // Non-void upper exclusive bound
+        assert!(!is_non_void_container_space_location(33_000_001)); // 33M range (regression pin)
+        assert!(!is_non_void_container_space_location(34_000_001)); // Void V-001
+        assert!(!is_non_void_container_space_location(36_000_001)); // Void GPMS-01
+        assert!(!is_non_void_container_space_location(60_003_760)); // Station
+    }
+}
 
 

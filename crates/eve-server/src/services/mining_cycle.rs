@@ -18,6 +18,7 @@ use std::collections::HashMap;
 
 use eve_db::InventoryFlag;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::is_structure_id;
 use eve_sde::{InvType, SdeRegistry};
 use glam::DVec3;
 
@@ -1301,7 +1302,7 @@ pub fn compute_reprocessing_rates_for_item_at(
             || inv_type.group_id == 465
             || inv_type.group_id == 4932
             || raw_reproc_skill.is_some_and(|sid| sid > 0));
-    let station_base_yield = if station_id >= 1_000_000_000_000 {
+    let station_base_yield = if is_structure_id(station_id) {
         if is_ore_or_ice {
             crate::services::space_entity_mining::compute_structure_rigged_base_yield(
                 sde,
@@ -1342,7 +1343,7 @@ pub fn compute_reprocessing_rates_for_item_at(
     } else {
         (station_base_yield * (1.0 + 0.02 * (scrap_lvl.min(5) as f64))).clamp(0.0, 0.55)
     };
-    let station_tax_rate = if station_id >= 1_000_000_000_000 {
+    let station_tax_rate = if is_structure_id(station_id) {
         let ext = crate::services::station_structure::structure_upwell_ops::load_ext_state(snap);
         let acl_bps = crate::services::structure_profile_services::check_service_domain_acl_and_tax(
             snap,

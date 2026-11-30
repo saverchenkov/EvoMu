@@ -20,6 +20,7 @@ use eve_proto::quasar::{
     AuthoritativeContext, DynamicQuasarMessage, DynamicValue, GoogleAny, GoogleTimestamp,
     QuasarDescriptorRegistry, WireField, WireMessage, WireValue, TYPE_GOOGLEAPIS_PREFIX,
 };
+use eve_sde::classification::{is_npc_station_id_range, is_solar_system_id_range};
 use eve_sde::{CategoryId, GroupId, SdeRegistry, TypeId};
 use std::sync::Arc;
 
@@ -38,14 +39,29 @@ fn caller_location_id(ctx: &AuthoritativeContext, db: &WorldRepository) -> u64 {
         .unwrap_or(0) as u64
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AssetLocationKind {
+    SolarSystem,
+    Station,
+    Structure,
+}
+
+fn classify_asset_location(loc_id: u64) -> AssetLocationKind {
+    if i64::try_from(loc_id).is_ok_and(is_solar_system_id_range) {
+        AssetLocationKind::SolarSystem
+    } else if i64::try_from(loc_id).is_ok_and(is_npc_station_id_range) {
+        AssetLocationKind::Station
+    } else {
+        AssetLocationKind::Structure
+    }
+}
+
 fn asset_location_builder(loc_id: u64) -> pb::ProtoBuilder {
     let b = pb::message("eve.asset.AssetLocationIdentifier");
-    if (30_000_000..40_000_000).contains(&loc_id) {
-        b.set("solar_system.sequential", loc_id)
-    } else if (60_000_000..64_000_000).contains(&loc_id) {
-        b.set("station.sequential", loc_id)
-    } else {
-        b.set("structure.sequential", loc_id)
+    match classify_asset_location(loc_id) {
+        AssetLocationKind::SolarSystem => b.set("solar_system.sequential", loc_id),
+        AssetLocationKind::Station => b.set("station.sequential", loc_id),
+        AssetLocationKind::Structure => b.set("structure.sequential", loc_id),
     }
 }
 
@@ -597,4 +613,23 @@ pub fn register_inventory_asset_handlers(
 #[cfg(test)]
 #[path = "quasar_inventory_asset_tests.rs"]
 mod quasar_inventory_asset_tests;
+
+#[cfg(test)]
+mod location_classification_regression_tests {
+    use super::*;
+
+    #[test]
+    fn asset_location_classification_preserves_npc_station_and_solar_system_bounds() {
+        assert_eq!(classify_asset_location(30_000_021), AssetLocationKind::SolarSystem); // Pochven
+        assert_eq!(classify_asset_location(30_100_000), AssetLocationKind::SolarSystem); // Zarzakh
+        assert_eq!(classify_asset_location(31_000_001), AssetLocationKind::SolarSystem); // Wormhole
+        assert_eq!(classify_asset_location(32_000_001), AssetLocationKind::SolarSystem); // Abyssal
+        assert_eq!(classify_asset_location(34_000_001), AssetLocationKind::SolarSystem); // Void V-001
+        assert_eq!(classify_asset_location(36_000_001), AssetLocationKind::SolarSystem); // Void GPMS-01
+        assert_eq!(classify_asset_location(60_003_760), AssetLocationKind::Station);     // NPC station
+        assert_eq!(classify_asset_location(63_999_999), AssetLocationKind::Station);     // NPC station upper bound
+        assert_eq!(classify_asset_location(64_000_000), AssetLocationKind::Structure);   // Outpost excluded from 60M..64M
+        assert_eq!(classify_asset_location(1_000_000_000_001), AssetLocationKind::Structure);
+    }
+}
 

@@ -18,6 +18,7 @@ use eve_dogma::ShipFittingEngine;
 use eve_machonet::SessionState;
 use eve_proto::dbrow::{DBRowDescriptor, DbColumnType};
 use eve_proto::{BridgeRpcError, ItemQty, PyRep};
+use eve_sde::classification::{classify_system, is_high_sec_system, SystemClass};
 use eve_sde::{InvType, SdeRegistry, TypeId};
 use std::collections::HashMap;
 
@@ -1434,7 +1435,7 @@ pub(crate) fn inspect_metenox_drill(
     }
     let st_sys_id = st.solar_system_id;
     let sec = sde.solar_systems.get(&st_sys_id).map(|s| s.security_status).unwrap_or(0.0);
-    if sec >= 0.45 && st_sys_id < 31_000_000 {
+    if is_high_sec_system(sde, st_sys_id) {
         return Err(BridgeRpcError {
             code: "InvalidSystemSecurity".into(),
             message: format!(
@@ -1481,6 +1482,28 @@ pub fn compute_structure_reprocessing_base_yield(sde: &SdeRegistry, st_type_id: 
     ((service_base * (1.0 + bonus_pct / 100.0)) * 100_000.0).round() / 100_000.0
 }
 
+fn reprocessing_rig_sec_attr_id(sde: &SdeRegistry, solar_system_id: u32) -> u16 {
+    if matches!(
+        classify_system(sde, solar_system_id),
+        SystemClass::Wormhole(_) | SystemClass::Abyssal | SystemClass::Void
+    ) {
+        2357
+    } else {
+        let sec = sde
+            .solar_systems
+            .get(&solar_system_id)
+            .map(|s| crate::services::mining_sites::displayed_security(s.security_status))
+            .unwrap_or(1.0);
+        if sec <= 0.0 {
+            2357
+        } else if sec < 0.5 {
+            2356
+        } else {
+            2355
+        }
+    }
+}
+
 pub fn compute_structure_rigged_base_yield(
     sde: &SdeRegistry,
     snap: &WorldStateSnapshot,
@@ -1491,12 +1514,7 @@ pub fn compute_structure_rigged_base_yield(
     let unrigged = compute_structure_reprocessing_base_yield(sde, st.type_id);
     let hull_mult = unrigged / 0.50;
     let st_rig_size = sde.types.get(&st.type_id).and_then(|t| t.default_attributes.get(&1547).copied()).unwrap_or(2.0);
-    let sec_attr_id: u16 = if st.solar_system_id >= 31_000_000 {
-        2357
-    } else {
-        let sec = sde.solar_systems.get(&st.solar_system_id).map(|s| crate::services::mining_sites::displayed_security(s.security_status)).unwrap_or(1.0);
-        if sec <= 0.0 { 2357 } else if sec < 0.5 { 2356 } else { 2355 }
-    };
+    let sec_attr_id: u16 = reprocessing_rig_sec_attr_id(sde, st.solar_system_id);
     let mut best_rig_yield: Option<f64> = None;
     for it in snap.items.values() {
         if it.location_id != structure_id || !matches!(it.flag, InventoryFlag::RigSlot0 | InventoryFlag::RigSlot1 | InventoryFlag::RigSlot2) { continue; }
@@ -1531,5 +1549,44 @@ pub use crate::services::space_mining_harvest::{
 #[cfg(test)]
 #[path = "mining_compression_tests.rs"]
 mod mining_compression_tests;
+
+#[cfg(test)]
+mod location_classification_regression_tests {
+    use super::*;
+
+    fn real_v24_sde() -> SdeRegistry {
+        if let Some(sde) = crate::with_default_sde_db_path(|def| {
+            def.exists()
+                .then(|| SdeRegistry::open(def).expect("open default V24 evomu_sde.sqlite"))
+        }) {
+            return sde;
+        }
+        let mut dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for _ in 0..6 {
+            let candidate = dir.join("data/evomu_sde.sqlite");
+            if candidate.exists() {
+                return SdeRegistry::open(&candidate).expect("open V24 evomu_sde.sqlite");
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+        panic!("data/evomu_sde.sqlite not found");
+    }
+
+    #[test]
+    fn reprocessing_rig_sec_attr_preserves_v24_system_bands() {
+        let sde = real_v24_sde();
+        assert_eq!(reprocessing_rig_sec_attr_id(&sde, 30_000_142), 2355); // HighSec
+        assert_eq!(reprocessing_rig_sec_attr_id(&sde, 30_002_086), 2356); // LowSec
+        assert_eq!(reprocessing_rig_sec_attr_id(&sde, 30_004_759), 2357); // NullSec
+        assert_eq!(reprocessing_rig_sec_attr_id(&sde, 30_000_021), 2357); // Pochven
+        assert_eq!(reprocessing_rig_sec_attr_id(&sde, 30_100_000), 2357); // Zarzakh
+        assert_eq!(reprocessing_rig_sec_attr_id(&sde, 31_000_001), 2357); // Wormhole
+        assert_eq!(reprocessing_rig_sec_attr_id(&sde, 32_000_001), 2357); // Abyssal
+        assert_eq!(reprocessing_rig_sec_attr_id(&sde, 34_000_001), 2357); // Void V-001
+        assert_eq!(reprocessing_rig_sec_attr_id(&sde, 36_000_001), 2357); // Void GPMS-01 (sec=1.0)
+    }
+}
 
 

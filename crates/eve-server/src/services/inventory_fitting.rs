@@ -11,6 +11,7 @@ use crate::services::notify_emitters_skills_trade_godma::{
 use eve_db::{InventoryFlag, IskCents, SavedFittingRecord};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, DBRowDescriptor, PyRep};
+use eve_sde::classification::{is_station_id, is_structure_id};
 use eve_sde::{attr_ids, AttributeId, TypeId};
 use glam::DVec3;
 use std::collections::HashMap;
@@ -1338,9 +1339,9 @@ pub(crate) async fn handle_invbroker_add(
                     } else {
                         false
                     }
-                } else if (60_000_000..=69_999_999).contains(&new_loc) {
+                } else if is_station_id(&ctx.sde, new_loc) {
                     ch_dock == new_loc
-                } else if new_loc >= 1_000_000_000_000 || snap.structures.contains_key(&new_loc) {
+                } else if is_structure_id(new_loc) || snap.structures.contains_key(&new_loc) {
                     let is_core_item = ctx.sde.types.get(&moving.type_id).is_some_and(|t| t.group_id == 4086 || t.category_id == 66);
                     let is_deed_flag = flag_u16 == 180 || flag == InventoryFlag::StructureDeedBay || ((matches!(flag_u16, 172) || flag == InventoryFlag::StructureFuel) && is_core_item);
                     let is_fuel_flag = matches!(flag_u16, 133)

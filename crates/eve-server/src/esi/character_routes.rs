@@ -11,6 +11,9 @@ use crate::router::ServerContext;
 use crate::services::character_skills::effective_character_attributes;
 use crate::services::jump_clone_names::skill_queue_entry_duration_with_attrs;
 use eve_db::{InventoryFlag, SavedFittingRecord, SsoTokenClaims};
+use eve_sde::classification::{
+    is_non_void_solar_system_id_range, is_npc_station_id_range,
+};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -50,7 +53,7 @@ fn resolve_item_coordinates(
         }
     }
     // Items docked inside a station or structure hangar always have (0.0, 0.0, 0.0) in ESI /assets/locations
-    if (60_000_000..64_000_000).contains(&root.location_id) {
+    if is_npc_station_id_range(root.location_id) {
         return [0.0, 0.0, 0.0];
     }
     if snap.structures.contains_key(&root.location_id) && root.flag != InventoryFlag::None {
@@ -62,7 +65,7 @@ fn resolve_item_coordinates(
     if let Some(&pos) = snap.item_positions.get(&root.item_id) {
         return pos;
     }
-    if (30_000_000..33_000_000).contains(&root.location_id) {
+    if is_non_void_solar_system_id_range(root.location_id) {
         let solar_system_id = root.location_id as u32;
         if let Some(pos) = ctx
             .systems
@@ -106,9 +109,9 @@ fn build_owner_assets(
         .into_iter()
         .filter_map(|item| {
             let flag_str = asset_location_flag_str(item.flag)?;
-            let loc_type = if (60_000_000..64_000_000).contains(&item.location_id) {
+            let loc_type = if is_npc_station_id_range(item.location_id) {
                 "station"
-            } else if (30_000_000..33_000_000).contains(&item.location_id) {
+            } else if is_non_void_solar_system_id_range(item.location_id) {
                 "solar_system"
             } else if snap.items.contains_key(&item.location_id) {
                 "item"
@@ -489,7 +492,7 @@ pub fn dispatch_character_routes(
                 let mut jump_clones = Vec::new();
                 if let Some(clones) = snap.jump_clones.get(&char_id) {
                     for jc in clones {
-                        let loc_type = if (60_000_000..64_000_000).contains(&jc.location_id) {
+                        let loc_type = if is_npc_station_id_range(jc.location_id) {
                             "station"
                         } else {
                             "structure"
@@ -503,7 +506,7 @@ pub fn dispatch_character_routes(
                         }));
                     }
                 }
-                let home_loc_type = if (60_000_000..64_000_000).contains(&ch.home_station_id) {
+                let home_loc_type = if is_npc_station_id_range(ch.home_station_id) {
                     "station"
                 } else {
                     "structure"
@@ -1204,4 +1207,54 @@ mod character_routes_unit_tests;
 #[cfg(test)]
 #[path = "character_routes_edges_tests.rs"]
 mod character_routes_edges_tests;
+
+#[cfg(test)]
+mod location_classification_regression_tests {
+    use super::*;
+
+    #[test]
+    fn build_owner_assets_preserves_narrow_npc_station_and_non_void_system_ranges() {
+        let char_id = 90_000_777;
+        let mut snap = eve_db::WorldStateSnapshot::default();
+        let cases = [
+            (771_001, 60_003_760, "station"),      // Jita IV - Moon 4 Caldari Navy NPC station
+            (771_002, 64_000_001, "other"),        // Conquerable outpost range excluded from 60M..64M
+            (771_003, 30_000_021, "solar_system"), // Pochven (Kuharah)
+            (771_004, 30_100_000, "solar_system"), // Zarzakh
+            (771_005, 31_000_001, "solar_system"), // Wormhole (Sentinel MZ)
+            (771_006, 32_000_001, "solar_system"), // Abyssal (AD001)
+            (771_007, 34_000_001, "other"),        // Void (V-001) preserved as non-solar_system
+            (771_008, 36_000_001, "other"),        // Void (GPMS-01) preserved as non-solar_system
+        ];
+        for (item_id, location_id, _) in cases {
+            snap.items.insert(
+                item_id,
+                eve_db::InventoryItemRecord {
+                    item_id,
+                    type_id: 587,
+                    owner_id: char_id,
+                    location_id,
+                    flag: InventoryFlag::Hangar,
+                    quantity: 1,
+                    singleton: true,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let res = build_owner_assets(&snap, char_id, 1);
+        assert_eq!(res.status_code, 200);
+        let rows = res.body.as_ref().and_then(|v| v.as_array()).expect("assets array");
+        for (item_id, _, expected_loc_type) in cases {
+            let row = rows
+                .iter()
+                .find(|r| r["item_id"] == item_id)
+                .expect("asset row present");
+            assert_eq!(
+                row["location_type"], expected_loc_type,
+                "unexpected location_type for item {item_id}"
+            );
+        }
+    }
+}
 

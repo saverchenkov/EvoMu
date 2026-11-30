@@ -17,7 +17,7 @@ fn resolve_fighter_ship_system_id(
     if session.ship_id == Some(ship_id) || session.structure_id == Some(ship_id) {
         if let Some(sys) = session
             .solar_system_id
-            .filter(|&s| (30_000_000..40_000_000).contains(&s))
+            .filter(|&s| eve_sde::classification::is_solar_system_id(&ctx.sde, i64::from(s)))
         {
             return sys;
         }
@@ -321,7 +321,7 @@ pub async fn handle_fighters(
             flushed_sys = Some(sys_id);
         } else if let Some(sys_id) = session
             .solar_system_id
-            .filter(|&s| (30_000_000..40_000_000).contains(&s))
+            .filter(|&s| eve_sde::classification::is_solar_system_id(&ctx.sde, i64::from(s)))
         {
             ctx.systems.flush_system_fighter_checkpoint_async(sys_id).await;
             flushed_sys = Some(sys_id);

@@ -17,6 +17,7 @@ use crate::services::station_structure::structure_upwell_ops;
 use eve_db::{InventoryFlag, IskCents, WorldStateSnapshot};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::is_structure_id;
 
 /// Pochven region ID (10000070).
 pub const POCHVEN_REGION_ID: u32 = 10_000_070;
@@ -184,7 +185,7 @@ pub fn handle_clone_jump(
         }));
     }
 
-    let departure_has_clone_bay = if departure_loc_id >= 1_000_000_000_000 {
+    let departure_has_clone_bay = if is_structure_id(departure_loc_id) {
         ctx.db
             .with_snapshot(|snap| structure_has_online_clone_bay(snap, departure_loc_id))
     } else {
@@ -263,7 +264,7 @@ pub fn handle_clone_jump(
         let same_station = dest_loc_id == departure_loc_id;
         let same_location_swap = same_station && departure_has_clone_bay;
         let same_structure_swap =
-            same_station && dest_loc_id >= 1_000_000_000_000 && departure_has_clone_bay;
+            same_station && is_structure_id(dest_loc_id) && departure_has_clone_bay;
         if !departure_has_clone_bay {
             return Err(BridgeRpcError {
                 code: "StationHasNoCloneBay".into(),
@@ -305,7 +306,7 @@ pub fn handle_clone_jump(
 
         // Resolve departure solar_system_id and region_id
         let mut dep_custom_acl_fee: Option<IskCents> = None;
-        let (dep_sys_id, dep_reg_id) = if departure_loc_id >= 1_000_000_000_000 {
+        let (dep_sys_id, dep_reg_id) = if is_structure_id(departure_loc_id) {
             let st = snap.structures.get(&departure_loc_id).ok_or_else(|| BridgeRpcError {
                 code: "DepartureStructureNotFound".into(),
                 message: format!("Departure structure {departure_loc_id} not found"),
@@ -340,7 +341,7 @@ pub fn handle_clone_jump(
 
         // Resolve destination solar_system_id, constellation_id, and region_id
         let mut ship_clone_spawn_pos: Option<[f64; 3]> = None;
-        let (dest_sys_id, dest_const_id, dest_reg_id) = if dest_loc_id >= 1_000_000_000_000 {
+        let (dest_sys_id, dest_const_id, dest_reg_id) = if is_structure_id(dest_loc_id) {
             let Some(st) = snap.structures.get(&dest_loc_id) else {
                 return Err(BridgeRpcError {
                     code: "CloneDestinationNotFound".into(),
@@ -566,7 +567,7 @@ pub fn handle_clone_jump(
         // Leaving current body behind at an NPC station costs 900,000 ISK, debited and journaled.
         // At an Upwell structure the owner sets the fee per standing, minimum 1 ISK (in-structure swap is free).
         if !same_structure_swap {
-            let leave_behind_fee = if departure_loc_id >= 1_000_000_000_000 {
+            let leave_behind_fee = if is_structure_id(departure_loc_id) {
                 if let Some(acl_fee) = dep_custom_acl_fee {
                     acl_fee
                 } else {
@@ -601,14 +602,14 @@ pub fn handle_clone_jump(
                     "CloneJumpFee",
                     IskCents(-leave_behind_fee.0),
                     balance_after,
-                    if departure_loc_id >= 1_000_000_000_000 {
+                    if is_structure_id(departure_loc_id) {
                         format!("Clone jump leave-behind fee at structure {departure_loc_id}")
                     } else {
                         "Clone jump leave-behind body fee at NPC station".into()
                     },
                 );
             }
-            if departure_loc_id >= 1_000_000_000_000 {
+            if is_structure_id(departure_loc_id) {
                 if let Some(owner_corp_id) = snap.structures.get(&departure_loc_id).map(|st| st.owner_corp_id) {
                     crate::services::station_structure::structure_upwell_ops::credit_structure_owner_corp_div1(
                         snap, owner_corp_id, leave_behind_fee, 10, "CloneJumpFee", char_id,
@@ -676,7 +677,7 @@ pub fn handle_clone_jump(
 
         let target_loc = if ship_clone_spawn_pos.is_some() {
             crate::router::TransitionLocation::Space { solar_system_id: dest_sys_id }
-        } else if dest_loc_id >= 1_000_000_000_000 {
+        } else if is_structure_id(dest_loc_id) {
             crate::router::TransitionLocation::Structure { solar_system_id: Some(dest_sys_id), structure_id: dest_loc_id }
         } else {
             crate::router::TransitionLocation::Station { solar_system_id: Some(dest_sys_id), station_id: dest_loc_id }
@@ -799,7 +800,7 @@ pub fn handle_clone_jump(
             let clone_dock = if ship_clone_spawn_pos.is_some() {
                 None
             } else {
-                Some((dest_loc_id, dest_loc_id >= 1_000_000_000_000))
+                Some((dest_loc_id, is_structure_id(dest_loc_id)))
             };
             let timer_reason = if dest_loc_id == departure_loc_id {
                 "clone_swap"

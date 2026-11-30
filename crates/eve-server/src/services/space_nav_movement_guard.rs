@@ -20,6 +20,7 @@ use crate::router::ServerContext;
 use crate::services::space_warp_jump::SOLAR_SYSTEM_ZARZAKH;
 use eve_destiny::{Ball, CombatState, MovementMode};
 use eve_proto::BridgeRpcError;
+use eve_sde::classification::{is_abyssal_system, is_wormhole_system};
 
 /// Category of acceleration gate for `MovementIntent::AccelerationGate`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,7 +224,7 @@ fn validate_system_movement_locks(
         | MovementIntent::BookmarkWarp { sys_id }
         | MovementIntent::AgencyWarp { sys_id }
         | MovementIntent::VectorWarp { sys_id } => {
-            if (32_000_000..=32_999_999).contains(&sys_id) {
+            if is_abyssal_system(&ctx.sde, sys_id) {
                 return Err(BridgeRpcError {
                     code: "CannotWarpInAbyssalSpace".into(),
                     message: "Warp navigation is disabled inside Abyssal Deadspace".into(),
@@ -251,8 +252,8 @@ fn validate_system_movement_locks(
         | MovementIntent::ConduitJump {
             from_sys, to_sys, ..
         } => {
-            if (31_000_000..32_000_000).contains(&from_sys)
-                || (31_000_000..32_000_000).contains(&to_sys)
+            if is_wormhole_system(&ctx.sde, from_sys)
+                || is_wormhole_system(&ctx.sde, to_sys)
             {
                 return Err(BridgeRpcError {
                     code: "JumpDriveForbiddenInWormholeSpace".into(),
@@ -437,7 +438,7 @@ pub(crate) fn resolve_active_fitting_cloak_read_only(
     sys_id: u32,
     ship_id: i64,
 ) -> Option<bool> {
-    if (32_000_000..=32_999_999).contains(&sys_id) {
+    if is_abyssal_system(&ctx.sde, sys_id) {
         return None;
     }
     fitted_cloak_modules_read_only(ctx, char_id, ship_id)

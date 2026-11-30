@@ -64,7 +64,7 @@ pub(super) fn handle_insure_ship(
             "Insuring a ship requires being docked at an NPC station",
         ));
     };
-    if station_id >= 1_000_000_000_000
+    if eve_sde::classification::is_structure_id(station_id)
         || !crate::services::station_structure::npc_station_offers_service(&ctx.sde, station_id, 21)
     {
         return Err(BridgeRpcError {
@@ -335,7 +335,7 @@ pub(super) fn handle_repair_all(
     };
     life::sync_all_structures(ctx);
     let now_unix = ctx.now_unix();
-    let is_upwell = dock_id >= 1_000_000_000_000
+    let is_upwell = eve_sde::classification::is_structure_id(dock_id)
         || ctx.db.with_snapshot(|s| s.structures.contains_key(&dock_id));
     if !is_upwell
         && !crate::services::station_structure::npc_station_offers_service(&ctx.sde, dock_id, 13)

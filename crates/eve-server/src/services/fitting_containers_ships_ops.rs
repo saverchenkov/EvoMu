@@ -515,7 +515,7 @@ pub(crate) async fn handle_ext_tail(
                 .first()
                 .and_then(|a| a.as_i64())
                 .or_else(|| bound_entry.map(|b| b.object_id))
-                .filter(|&id| id >= 60_000_000);
+                .filter(|&id| id >= eve_sde::classification::STATION_ID_MIN);
             let items = ctx.db.get_items_for_character(char_id);
             let rows: Vec<Vec<PyRep>> = items
                 .iter()
@@ -1630,7 +1630,7 @@ pub(crate) fn verify_ship_proximity_in_snap(
         }
         return Ok(true);
     }
-    if (30_000_000..=39_999_999).contains(&ship.location_id) {
+    if eve_sde::classification::is_solar_system_id(&ctx.sde, ship.location_id) {
         let sys_id = session.solar_system_id.unwrap_or(0);
         if sys_id == 0 || ship.location_id != sys_id as i64 {
             let msg = if is_host_ship {
@@ -1792,4 +1792,104 @@ mod fitting_containers_ships_ops_cov_unit_tests;
 #[cfg(test)]
 #[path = "fitting_containers_ships_ops_edges_tests.rs"]
 mod fitting_containers_ships_ops_edges_tests;
+
+#[cfg(test)]
+mod location_classification_regression_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    fn extract_crowset_item_ids(rep: &PyRep) -> BTreeSet<i64> {
+        let PyRep::ObjectEx { list, .. } = rep else {
+            panic!("expected CRowset PyRep::ObjectEx, got {rep:?}");
+        };
+        list.iter()
+            .map(|row| match row {
+                PyRep::DBRow { columns, .. } => columns
+                    .iter()
+                    .find_map(|(k, v)| (k == "itemID").then(|| v.as_i64()).flatten())
+                    .expect("itemID column in DBRow"),
+                other => panic!("expected PyRep::DBRow, got {other:?}"),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn list_station_items_preserves_non_1t_structure_and_container_filter() {
+        let ctx = ServerContext::with_sde_and_repository(
+            Arc::new(eve_sde::SdeRegistry::with_canonical_seed()),
+            Arc::new(eve_db::WorldRepository::with_demo_seed()),
+        );
+        let char_id = 90_000_555i64;
+        let non_1t_structure_id = 97_200_301i64;
+        let other_station_id = 60_003_760i64;
+        let direct_item_id = 97_200_310i64;
+        let container_id = 97_200_311i64;
+        let nested_item_id = 97_200_312i64;
+        let leaked_station_item_id = 97_200_313i64;
+
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.structures.insert(
+                non_1t_structure_id,
+                eve_db::UpwellStructureRecord {
+                    structure_id: non_1t_structure_id,
+                    type_id: 35832,
+                    owner_corp_id: 1_000_009,
+                    solar_system_id: 30_000_142,
+                    name: "Non-1T Test Structure".into(),
+                    state: "ShieldVulnerable".into(),
+                    ..Default::default()
+                },
+            );
+            for (item_id, loc_id) in [
+                (direct_item_id, non_1t_structure_id),
+                (container_id, non_1t_structure_id),
+                (nested_item_id, container_id),
+                (leaked_station_item_id, other_station_id),
+            ] {
+                snap.items.insert(
+                    item_id,
+                    eve_db::InventoryItemRecord {
+                        item_id,
+                        type_id: 587,
+                        owner_id: char_id,
+                        location_id: loc_id,
+                        flag: InventoryFlag::Hangar,
+                        quantity: 1,
+                        singleton: true,
+                        ..Default::default()
+                    },
+                );
+            }
+        });
+
+        let mut sess = SessionState::new(97_555);
+        sess.user_id = Some(1);
+        sess.character_id = Some(char_id);
+        sess.corporation_id = Some(1_000_009);
+        let kw = HashMap::new();
+
+        for method in ["ListIncludingContainers", "ListStationItems"] {
+            let rep = handle_ext_tail(
+                &ctx,
+                &mut sess,
+                None,
+                "invbroker",
+                method,
+                &[PyRep::Integer(non_1t_structure_id)],
+                &kw,
+            )
+            .await
+            .expect("handled")
+            .expect("ok");
+            let got = extract_crowset_item_ids(&rep);
+            assert_eq!(
+                got,
+                BTreeSet::from([direct_item_id, container_id, nested_item_id]),
+                "{method} must filter strictly to non-1T structure {non_1t_structure_id} without leaking {other_station_id}"
+            );
+            assert!(!got.contains(&leaked_station_item_id));
+        }
+    }
+}
 

@@ -9,7 +9,9 @@ use crate::services::inventory_fitting::{
 use eve_db::InventoryFlag;
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, DBRowDescriptor, PyRep};
-use eve_sde::classification::{is_player_corporation, is_station_id, is_structure_id};
+use eve_sde::classification::{
+    is_player_corporation, is_solar_system_id, is_station_id, is_structure_id,
+};
 use std::collections::{HashMap, HashSet};
 
 #[path = "inventory_stacking_ops.rs"]
@@ -1649,7 +1651,7 @@ fn handle_list_impl(
                 }
             }
             if is_unit && is_auth {
-                if (30_000_000..=39_999_999).contains(&it.location_id) && !session.has_gm_role() {
+                if is_solar_system_id(&ctx.sde, it.location_id) && !session.has_gm_role() {
                     let sys_id = session.solar_system_id.unwrap_or(0);
                     if session.station_id.is_some()
                         || session.structure_id.is_some()

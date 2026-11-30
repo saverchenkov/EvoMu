@@ -22,7 +22,9 @@ use eve_db::{
 use eve_destiny::{Ball, MovementMode};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, ItemQty, PyRep};
-use eve_sde::classification::{classify_owner, OwnerKind};
+use eve_sde::classification::{
+    classify_owner, classify_system, is_high_sec_system, OwnerKind, SystemClass,
+};
 use eve_sde::{SdeRegistry, TypeId};
 use glam::DVec3;
 use std::collections::HashMap;
@@ -59,6 +61,16 @@ pub(crate) fn structure_has_online_moon_drill(snap: &eve_db::WorldStateSnapshot,
     })
 }
 
+fn moon_ores_restricted_to_r4(sde: &eve_sde::SdeRegistry, solar_system_id: u32) -> bool {
+    matches!(
+        classify_system(sde, solar_system_id),
+        SystemClass::HighSec
+            | SystemClass::Wormhole(_)
+            | SystemClass::Abyssal
+            | SystemClass::Void
+    )
+}
+
 /// Deterministically derives a 3-ore moon composition from SDE moon ore groups (`1884`, `1920..=1923`)
 /// keyed by `solar_system_id` security band and the SDE `moon_id`.
 pub(crate) fn derive_moon_ores_from_sde(sde: &eve_sde::SdeRegistry, solar_system_id: u32, moon_id: i64) -> Vec<(TypeId, f64)> {
@@ -67,8 +79,7 @@ pub(crate) fn derive_moon_ores_from_sde(sde: &eve_sde::SdeRegistry, solar_system
     if is_shattered || is_pochven || solar_system_id == 30_100_000 {
         return Vec::new();
     }
-    let sec = sde.solar_systems.get(&solar_system_id).map(|s| s.security_status).unwrap_or(0.0);
-    let restrict_to_r4 = sec >= 0.45 || solar_system_id >= 31_000_000;
+    let restrict_to_r4 = moon_ores_restricted_to_r4(sde, solar_system_id);
     let is_base_moon_ore = |t: &eve_sde::InvType| -> bool {
         t.published && !["Compressed", "Brimful", "Bountiful", "Shining", "Glistening", "Glowing", "Twinkling", "Shimmering", "Resplendent", "Sparkling", "Dazzling", "Lavish"].iter().any(|p| t.name.contains(p))
     };
@@ -1450,13 +1461,7 @@ pub fn tick_all_metenox_moon_drills(ctx: &ServerContext, prev_unix: u64, now_uni
             {
                 return false;
             }
-            let sec = ctx
-                .sde
-                .solar_systems
-                .get(&st.solar_system_id)
-                .map(|sys| sys.security_status)
-                .unwrap_or(0.0);
-            if sec >= 0.45 && st.solar_system_id < 31_000_000 {
+            if is_high_sec_system(&ctx.sde, st.solar_system_id) {
                 return false;
             }
             if resolve_structure_moon_id(&ctx.sde, st.solar_system_id, st.position).is_none() {
@@ -1495,13 +1500,7 @@ pub fn tick_all_metenox_moon_drills(ctx: &ServerContext, prev_unix: u64, now_uni
     }
 
     for (structure_id, st_sys_id, st_owner_corp, st_pos) in metenox_ids {
-        let sec = ctx
-            .sde
-            .solar_systems
-            .get(&st_sys_id)
-            .map(|s| s.security_status)
-            .unwrap_or(0.0);
-        if sec >= 0.45 && st_sys_id < 31_000_000 {
+        if is_high_sec_system(&ctx.sde, st_sys_id) {
             continue;
         }
         let Some(moon_id) = resolve_structure_moon_id(&ctx.sde, st_sys_id, st_pos) else {
@@ -1751,4 +1750,47 @@ mod mining_advanced_tests;
 #[cfg(test)]
 #[path = "mining_advanced_edges2_tests.rs"]
 mod mining_advanced_edges2_tests;
+
+#[cfg(test)]
+mod location_classification_regression_tests {
+    use super::*;
+
+    fn real_v24_sde() -> eve_sde::SdeRegistry {
+        if let Some(sde) = crate::with_default_sde_db_path(|def| {
+            def.exists()
+                .then(|| eve_sde::SdeRegistry::open(def).expect("open default V24 evomu_sde.sqlite"))
+        }) {
+            return sde;
+        }
+        let mut dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for _ in 0..6 {
+            let candidate = dir.join("data/evomu_sde.sqlite");
+            if candidate.exists() {
+                return eve_sde::SdeRegistry::open(&candidate).expect("open V24 evomu_sde.sqlite");
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+        panic!("data/evomu_sde.sqlite not found");
+    }
+
+    #[test]
+    fn moon_ore_and_metenox_highsec_filters_preserve_v24_semantics() {
+        let sde = real_v24_sde();
+        assert!(moon_ores_restricted_to_r4(&sde, 30_000_142));  // HighSec
+        assert!(!moon_ores_restricted_to_r4(&sde, 30_002_086)); // LowSec
+        assert!(!moon_ores_restricted_to_r4(&sde, 30_004_759)); // NullSec
+        assert!(!moon_ores_restricted_to_r4(&sde, 30_000_420)); // Special UUA-F4
+        assert!(moon_ores_restricted_to_r4(&sde, 31_000_001));  // Wormhole
+        assert!(moon_ores_restricted_to_r4(&sde, 32_000_001));  // Abyssal
+        assert!(moon_ores_restricted_to_r4(&sde, 34_000_001));  // Void V-001
+        assert!(moon_ores_restricted_to_r4(&sde, 36_000_001));  // Void GPMS-01
+
+        assert!(is_high_sec_system(&sde, 30_000_142));
+        assert!(!is_high_sec_system(&sde, 30_000_021)); // Pochven
+        assert!(!is_high_sec_system(&sde, 30_100_000)); // Zarzakh
+        assert!(!is_high_sec_system(&sde, 36_000_001)); // Void GPMS-01 (sec=1.0)
+    }
+}
 

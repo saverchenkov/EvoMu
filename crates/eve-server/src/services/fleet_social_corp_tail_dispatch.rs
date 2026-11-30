@@ -6,6 +6,12 @@ use crate::router::{cache_notifications::NotificationTarget, ServerContext};
 use eve_db::corp_roles;
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::{is_solar_system_id, is_station_id, is_void_system};
+
+fn is_non_void_corp_asset_system(sde: &eve_sde::SdeRegistry, location_id: i64) -> bool {
+    is_solar_system_id(sde, location_id)
+        && !u32::try_from(location_id).is_ok_and(|sid| is_void_system(sde, sid))
+}
 
 fn corp_tail_err(code: &'static str, message: impl Into<String>) -> BridgeRpcError {
     BridgeRpcError {
@@ -579,7 +585,7 @@ pub fn handle_corp_gov_tail(
                             if v == raw_loc {
                                 return k;
                             }
-                            if k == raw_loc && (60_000_000..65_000_000).contains(&v) {
+                            if k == raw_loc && is_station_id(&ctx.sde, v) {
                                 return v;
                             }
                         }
@@ -643,7 +649,10 @@ pub fn handle_corp_gov_tail(
                             .get(&station_loc)
                             .map(|st| st.solar_system_id as i64)
                             .or_else(|| snap.structures.get(&station_loc).map(|st| st.solar_system_id as i64))
-                            .or_else(|| (30_000_000..=33_000_000).contains(&station_loc).then_some(station_loc))
+                            .or_else(|| {
+                                is_non_void_corp_asset_system(&ctx.sde, station_loc)
+                                    .then_some(station_loc)
+                            })
                             .unwrap_or(0);
                         vec![
                             PyRep::Integer(i.item_id),
@@ -1119,4 +1128,40 @@ pub(crate) const RPCS: &[RpcEntry] = &[
 
 #[cfg(test)] #[path = "fleet_social_corp_tail_dispatch_tests.rs"]
 mod fleet_social_corp_tail_dispatch_tests;
+
+#[cfg(test)]
+mod location_classification_regression_tests {
+    use super::*;
+
+    fn real_v24_sde() -> eve_sde::SdeRegistry {
+        if let Some(sde) = crate::with_default_sde_db_path(|def| {
+            def.exists()
+                .then(|| eve_sde::SdeRegistry::open(def).expect("open default V24 evomu_sde.sqlite"))
+        }) {
+            return sde;
+        }
+        let mut dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for _ in 0..6 {
+            let candidate = dir.join("data/evomu_sde.sqlite");
+            if candidate.exists() {
+                return eve_sde::SdeRegistry::open(&candidate).expect("open V24 evomu_sde.sqlite");
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+        panic!("data/evomu_sde.sqlite not found");
+    }
+
+    #[test]
+    fn non_void_corp_asset_system_excludes_void_v24_systems() {
+        let sde = real_v24_sde();
+        assert!(is_non_void_corp_asset_system(&sde, 30_000_021)); // Pochven
+        assert!(is_non_void_corp_asset_system(&sde, 30_100_000)); // Zarzakh
+        assert!(is_non_void_corp_asset_system(&sde, 31_000_001)); // Wormhole
+        assert!(is_non_void_corp_asset_system(&sde, 32_000_001)); // Abyssal
+        assert!(!is_non_void_corp_asset_system(&sde, 34_000_001)); // Void V-001
+        assert!(!is_non_void_corp_asset_system(&sde, 36_000_001)); // Void GPMS-01
+    }
+}
 

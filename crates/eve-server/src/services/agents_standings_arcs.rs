@@ -20,9 +20,18 @@ use crate::router::{NotificationTarget, ServerContext};
 use eve_db::{IskCents, StandingTransactionRecord};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
-use eve_sde::classification::{classify_owner, OwnerKind};
+use eve_sde::classification::{
+    classify_owner, classify_system, is_abyssal_system, is_wormhole_system, OwnerKind, SystemClass,
+};
 use eve_sde::TypeId;
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+fn is_locator_unknown_space_system(sde: &eve_sde::SdeRegistry, sys_id: u32) -> bool {
+    matches!(
+        classify_system(sde, sys_id),
+        SystemClass::Wormhole(_) | SystemClass::Abyssal | SystemClass::Void
+    )
+}
 
 const SKILL_SOCIAL: TypeId = 3355;
 const SKILL_DIPLOMACY: TypeId = 3357;
@@ -1645,7 +1654,7 @@ pub fn resolve_npc_kill_standing_loss_spec(
     solar_system_id: u32,
 ) -> Option<(i64, f64)> {
     // Abyssal Deadspace pockets do not modify faction standings.
-    if (32_000_000..=32_999_999).contains(&solar_system_id) {
+    if is_abyssal_system(sde, solar_system_id) {
         return None;
     }
     let sde_type = sde.types.get(&npc_type_id)?;
@@ -1660,7 +1669,7 @@ pub fn resolve_npc_kill_standing_loss_spec(
         .get(&sde_type.group_id)
         .map(|g| g.name.as_str())
         .unwrap_or("");
-    if (31_000_000..=31_999_999).contains(&solar_system_id)
+    if is_wormhole_system(sde, solar_system_id)
         && is_sleeper_npc_entity(sde_type, group_name)
     {
         return None;
@@ -2234,7 +2243,7 @@ pub fn handle_special_dialogue_action(
                 let Some(target_ch) = snap.characters.get(&target_char_id).cloned() else {
                     return Err(BridgeRpcError { code: "TargetCharacterNotFound".into(), message: format!("Target character {target_char_id} not found"), client_error: None });
                 };
-                if target_ch.solar_system_id >= 31_000_000 {
+                if is_locator_unknown_space_system(&ctx.sde, target_ch.solar_system_id) {
                     return Err(BridgeRpcError {
                         code: "LocatorTargetInUnknownSpace".into(),
                         message: format!("Locator agents cannot locate targets in wormhole or abyssal space (system {})", target_ch.solar_system_id),
@@ -3017,4 +3026,42 @@ mod agents_standings_arcs_edges_tests;
 #[cfg(test)]
 #[path = "agents_standings_arcs_unit_tests.rs"]
 mod agents_standings_arcs_unit_tests;
+
+#[cfg(test)]
+mod location_classification_regression_tests {
+    use super::*;
+
+    fn real_v24_sde() -> eve_sde::SdeRegistry {
+        if let Some(sde) = crate::with_default_sde_db_path(|def| {
+            def.exists()
+                .then(|| eve_sde::SdeRegistry::open(def).expect("open default V24 evomu_sde.sqlite"))
+        }) {
+            return sde;
+        }
+        let mut dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for _ in 0..6 {
+            let candidate = dir.join("data/evomu_sde.sqlite");
+            if candidate.exists() {
+                return eve_sde::SdeRegistry::open(&candidate).expect("open V24 evomu_sde.sqlite");
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+        panic!("data/evomu_sde.sqlite not found");
+    }
+
+    #[test]
+    fn locator_unknown_space_preserves_v24_system_boundaries() {
+        let sde = real_v24_sde();
+        assert!(!is_locator_unknown_space_system(&sde, 30_000_142)); // HighSec
+        assert!(!is_locator_unknown_space_system(&sde, 30_000_021)); // Pochven
+        assert!(!is_locator_unknown_space_system(&sde, 30_100_000)); // Zarzakh
+        assert!(!is_locator_unknown_space_system(&sde, 30_000_420)); // Special UUA-F4
+        assert!(is_locator_unknown_space_system(&sde, 31_000_001));  // Wormhole
+        assert!(is_locator_unknown_space_system(&sde, 32_000_001));  // Abyssal
+        assert!(is_locator_unknown_space_system(&sde, 34_000_001));  // Void V-001
+        assert!(is_locator_unknown_space_system(&sde, 36_000_001));  // Void GPMS-01
+    }
+}
 

@@ -22,7 +22,10 @@ use crate::router::{BoundObjectEntry, ServerContext};
 use eve_db::InventoryFlag;
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, DBRowDescriptor, PyRep};
-use eve_sde::classification::{is_player_corporation, is_station_id, is_structure_id};
+use eve_sde::classification::{
+    is_player_corporation, is_solar_system_id, is_solar_system_id_range, is_station_id,
+    is_structure_id,
+};
 use std::collections::HashMap;
 
 /// `inventorycommon/const.pyj: containerGlobal` — global / asset-safety station container.
@@ -40,7 +43,7 @@ const CONTAINER_CAPSULEER_DELIVERIES: i64 = 10_015;
 const ERR_NOT_BOUND: &str = "InvalidBoundObject";
 
 pub(crate) fn is_locked_space_container_item(it: &eve_db::InventoryItemRecord) -> bool {
-    it.flag == InventoryFlag::Locked && (30_000_000..=39_999_999).contains(&it.location_id)
+    it.flag == InventoryFlag::Locked && is_solar_system_id_range(it.location_id)
 }
 
 pub(crate) fn locked_space_container_err(item_id: i64) -> BridgeRpcError {
@@ -1370,7 +1373,7 @@ pub(crate) fn validate_movable_item_not_piloted_or_bare_space_in_snap(
             client_error: None,
         });
     }
-    if (30_000_000..=39_999_999).contains(&item.location_id)
+    if is_solar_system_id_range(item.location_id)
         && !snap.structures.contains_key(&item.location_id)
     {
         let _ = flag_u16;
@@ -1611,7 +1614,7 @@ pub(crate) fn recheck_invbroker_add_auth_in_snap(
                 } else {
                     0
                 };
-                let is_auth_space_storage = (30_000_000..=39_999_999).contains(&src_cont.location_id)
+                let is_auth_space_storage = is_solar_system_id(&ctx.sde, src_cont.location_id)
                     && snap
                         .combat_crimewatch_state
                         .authorized_shipping_storage
@@ -1769,7 +1772,7 @@ pub(crate) fn recheck_invbroker_add_auth_in_snap(
                     });
                 }
             }
-            let in_space_container = (30_000_000..=39_999_999).contains(&dest.location_id);
+            let in_space_container = is_solar_system_id(&ctx.sde, dest.location_id);
             let dest_owner_ok = session.has_gm_role()
                 || dest.owner_id == char_id
                 || dest.owner_id == 0

@@ -16,6 +16,7 @@ use eve_proto::pb;
 #[cfg(test)]
 use eve_proto::quasar::GoogleAny;
 use eve_proto::quasar::{DynamicQuasarMessage, DynamicValue, GoogleTimestamp};
+use eve_sde::classification::{classify_system, SystemClass};
 use eve_sde::SdeRegistry;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -124,12 +125,29 @@ fn extract_tag_list(msg: &DynamicQuasarMessage, field_num: u32) -> Vec<String> {
     }
 }
 
-fn system_matches_tag(sid: u32, info: &eve_sde::SolarSystem, tag: &str) -> bool {
+fn system_matches_tag(
+    sde: &SdeRegistry,
+    sid: u32,
+    info: &eve_sde::SolarSystem,
+    tag: &str,
+) -> bool {
     match tag {
         "highsec" => info.security_status >= 0.45,
         "lowsec" => (0.05..0.45).contains(&info.security_status),
-        "nullsec" => info.security_status < 0.05 && sid < 31_000_000,
-        "wormhole" => sid >= 31_000_000,
+        "nullsec" => {
+            let class = classify_system(sde, sid);
+            matches!(
+                class,
+                SystemClass::NullSec
+                    | SystemClass::Pochven
+                    | SystemClass::Zarzakh
+                    | SystemClass::Special
+            ) || (class == SystemClass::LowSec && info.security_status < 0.05)
+        }
+        "wormhole" => matches!(
+            classify_system(sde, sid),
+            SystemClass::Wormhole(_) | SystemClass::Abyssal | SystemClass::Void
+        ),
         other => {
             if let Some(rest) = other.strip_prefix("region:") {
                 rest.parse::<u32>().is_ok_and(|id| id == info.region_id)
@@ -281,23 +299,23 @@ fn register_orchestrator_handlers(
                         continue;
                     };
                     for t in &all_tags {
-                        if system_matches_tag(sid, info, t) {
+                        if system_matches_tag(&sde_dry, sid, info, t) {
                             let locs = tag_locations.entry(t.clone()).or_default();
                             if locs.len() < 10 {
                                 locs.push((sid, info.constellation_id));
                             }
                         }
                     }
-                    let ok_inc_all = inc_all.iter().all(|t| system_matches_tag(sid, info, t));
+                    let ok_inc_all = inc_all.iter().all(|t| system_matches_tag(&sde_dry, sid, info, t));
                     let ok_inc_any = inc_any.is_empty()
-                        || inc_any.iter().any(|t| system_matches_tag(sid, info, t));
+                        || inc_any.iter().any(|t| system_matches_tag(&sde_dry, sid, info, t));
                     let ok_exc_all = exc_all.is_empty()
-                        || !exc_all.iter().all(|t| system_matches_tag(sid, info, t));
-                    let ok_exc_any = !exc_any.iter().any(|t| system_matches_tag(sid, info, t));
+                        || !exc_all.iter().all(|t| system_matches_tag(&sde_dry, sid, info, t));
+                    let ok_exc_any = !exc_any.iter().any(|t| system_matches_tag(&sde_dry, sid, info, t));
                     if ok_inc_all && ok_inc_any && ok_exc_all && ok_exc_any && matched_locations.len() < 10 {
                         let matched_tags: Vec<String> = all_tags
                             .iter()
-                            .filter(|t| system_matches_tag(sid, info, t))
+                            .filter(|t| system_matches_tag(&sde_dry, sid, info, t))
                             .cloned()
                             .collect();
                         matched_locations.push((sid, info.constellation_id, matched_tags));
@@ -821,4 +839,49 @@ fn register_commerce_admin_handlers(
 
 #[cfg(test)] #[path = "quasar_corp_structure_services_tests.rs"]
 mod quasar_corp_structure_services_tests;
+
+#[cfg(test)]
+mod location_classification_regression_tests {
+    use super::*;
+
+    fn real_v24_sde() -> SdeRegistry {
+        if let Some(sde) = crate::with_default_sde_db_path(|def| {
+            def.exists()
+                .then(|| SdeRegistry::open(def).expect("open default V24 evomu_sde.sqlite"))
+        }) {
+            return sde;
+        }
+        let mut dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for _ in 0..6 {
+            let candidate = dir.join("data/evomu_sde.sqlite");
+            if candidate.exists() {
+                return SdeRegistry::open(&candidate).expect("open V24 evomu_sde.sqlite");
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+        panic!("data/evomu_sde.sqlite not found");
+    }
+
+    #[test]
+    fn system_matches_tag_preserves_exact_v24_tag_boundaries() {
+        let sde = real_v24_sde();
+        let sys = |id: u32| sde.solar_systems.get(&id).expect("v24 system");
+
+        assert!(system_matches_tag(&sde, 30_004_759, sys(30_004_759), "nullsec")); // NullSec
+        assert!(system_matches_tag(&sde, 30_002_420, sys(30_002_420), "nullsec")); // Egbinger LowSec < 0.05
+        assert!(system_matches_tag(&sde, 30_000_021, sys(30_000_021), "nullsec")); // Pochven (preserved)
+        assert!(system_matches_tag(&sde, 30_100_000, sys(30_100_000), "nullsec")); // Zarzakh (preserved)
+        assert!(system_matches_tag(&sde, 30_000_420, sys(30_000_420), "nullsec")); // Special UUA-F4 (preserved)
+        assert!(!system_matches_tag(&sde, 31_000_001, sys(31_000_001), "nullsec")); // Wormhole
+
+        assert!(system_matches_tag(&sde, 31_000_001, sys(31_000_001), "wormhole")); // Wormhole
+        assert!(system_matches_tag(&sde, 32_000_001, sys(32_000_001), "wormhole")); // Abyssal (preserved)
+        assert!(system_matches_tag(&sde, 34_000_001, sys(34_000_001), "wormhole")); // Void V-001 (preserved)
+        assert!(system_matches_tag(&sde, 36_000_001, sys(36_000_001), "wormhole")); // Void GPMS-01 (preserved)
+        assert!(!system_matches_tag(&sde, 30_000_021, sys(30_000_021), "wormhole")); // Pochven
+        assert!(!system_matches_tag(&sde, 30_100_000, sys(30_100_000), "wormhole")); // Zarzakh
+    }
+}
 

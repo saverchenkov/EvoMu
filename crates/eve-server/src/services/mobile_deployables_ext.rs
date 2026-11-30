@@ -24,6 +24,9 @@ use eve_destiny::MovementMode;
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_sde::{attr_ids, SdeRegistry};
+use eve_sde::classification::{
+    classify_system, is_pochven_system, is_wormhole_system, is_zarzakh_system, SystemClass,
+};
 use glam::DVec3;
 
 pub const GROUP_MOBILE_SIPHON: u32 = 1247;
@@ -124,16 +127,11 @@ pub fn caller_fleet_id(session: &SessionState, snap: &eve_db::WorldStateSnapshot
     })
 }
 
-fn is_wormhole_system(sys_id: u32) -> bool {
-    (31_000_000..32_000_000).contains(&sys_id)
-}
-
-fn is_pochven_system(sde: &SdeRegistry, sys_id: u32) -> bool {
-    sde.solar_systems.get(&sys_id).map(|s| s.region_id) == Some(10_000_070)
-}
-
-fn is_abyssal_or_special_system(sys_id: u32) -> bool {
-    sys_id >= 32_000_000
+fn is_abyssal_or_void_system(sde: &eve_sde::SdeRegistry, sys_id: u32) -> bool {
+    matches!(
+        classify_system(sde, sys_id),
+        SystemClass::Abyssal | SystemClass::Void
+    )
 }
 
 fn is_siphon_target_pos_group(group_id: u32) -> bool {
@@ -169,13 +167,13 @@ pub fn validate_ext_deployment_restrictions(
                     "Deploying a Mobile Cynosural Beacon requires active fleet membership",
                 ));
             }
-            if sys_id == 30_100_000 {
+            if is_zarzakh_system(&ctx.sde, sys_id) {
                 return Err(err(
                     "CynoDisallowedInZarzakh",
                     "Mobile Cynosural Beacons cannot be deployed in Zarzakh",
                 ));
             }
-            if is_wormhole_system(sys_id) {
+            if is_wormhole_system(&ctx.sde, sys_id) {
                 return Err(err(
                     "CantAnchorInWormhole",
                     "Mobile Cynosural Beacons cannot be deployed in wormhole space",
@@ -187,7 +185,7 @@ pub fn validate_ext_deployment_restrictions(
                     "Region-wide Triglavian cyno jammer prevents deploying cynosural beacons in Pochven",
                 ));
             }
-            if is_abyssal_or_special_system(sys_id) {
+            if is_abyssal_or_void_system(&ctx.sde, sys_id) {
                 return Err(err(
                     "CantAnchorInAbyssal",
                     "Mobile Cynosural Beacons cannot be deployed in Abyssal space",
@@ -233,13 +231,13 @@ pub fn validate_ext_deployment_restrictions(
             }
         }
         GROUP_MOBILE_OBSERVATORY => {
-            if sys_id == 30_100_000 {
+            if is_zarzakh_system(&ctx.sde, sys_id) {
                 return Err(err(
                     "CantAnchorInZarzakh",
                     "Mobile Observatories cannot be deployed in Zarzakh",
                 ));
             }
-            if is_wormhole_system(sys_id) {
+            if is_wormhole_system(&ctx.sde, sys_id) {
                 return Err(err(
                     "CannotDeployInWormhole",
                     "Mobile Observatories cannot be deployed in wormhole space",
@@ -251,7 +249,7 @@ pub fn validate_ext_deployment_restrictions(
                     "Mobile Observatories cannot be deployed in Pochven",
                 ));
             }
-            if is_abyssal_or_special_system(sys_id) {
+            if is_abyssal_or_void_system(&ctx.sde, sys_id) {
                 return Err(err(
                     "CannotDeployInAbyssalSpace",
                     "Mobile Observatories cannot be deployed in Abyssal space",
@@ -279,7 +277,7 @@ pub fn validate_ext_deployment_restrictions(
             }
         }
         GROUP_MOBILE_SCAN_INHIBITOR => {
-            if sys_id == 30_100_000 || is_abyssal_or_special_system(sys_id) {
+            if is_zarzakh_system(&ctx.sde, sys_id) || is_abyssal_or_void_system(&ctx.sde, sys_id) {
                 return Err(err(
                     "RestrictionsInEffect",
                     "Mobile Scan Inhibitors cannot be deployed in Zarzakh or Abyssal space",
@@ -337,7 +335,7 @@ pub fn validate_ext_deployment_restrictions(
             })?;
         }
         GROUP_MOBILE_MICRO_JUMP_UNIT => {
-            if is_abyssal_or_special_system(sys_id) {
+            if is_abyssal_or_void_system(&ctx.sde, sys_id) {
                 return Err(err(
                     "RestrictionsInEffect",
                     "Mobile Micro Jump Units cannot be deployed in Abyssal space",
@@ -363,7 +361,10 @@ pub fn validate_ext_deployment_restrictions(
             })?;
         }
         GROUP_MOBILE_SIPHON => {
-            if sys_id == 30_100_000 || is_pochven_system(&ctx.sde, sys_id) || is_abyssal_or_special_system(sys_id) {
+            if is_zarzakh_system(&ctx.sde, sys_id)
+                || is_pochven_system(&ctx.sde, sys_id)
+                || is_abyssal_or_void_system(&ctx.sde, sys_id)
+            {
                 return Err(err(
                     "RestrictionsInEffect",
                     "Mobile Siphon Units cannot be deployed in Pochven, Zarzakh, or Abyssal space",
@@ -1554,4 +1555,53 @@ pub async fn sync_system_deployables(ctx: &ServerContext, solar_system_id: u32) 
 #[cfg(test)]
 #[path = "mobile_deployables_ext_edges_tests.rs"]
 mod mobile_deployables_ext_edges_tests;
+
+#[cfg(test)]
+mod location_classification_regression_tests {
+    use super::*;
+
+    fn real_v24_sde() -> eve_sde::SdeRegistry {
+        if let Some(sde) = crate::with_default_sde_db_path(|def| {
+            def.exists()
+                .then(|| eve_sde::SdeRegistry::open(def).expect("open default V24 evomu_sde.sqlite"))
+        }) {
+            return sde;
+        }
+        let mut dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for _ in 0..6 {
+            let candidate = dir.join("data/evomu_sde.sqlite");
+            if candidate.exists() {
+                return eve_sde::SdeRegistry::open(&candidate).expect("open V24 evomu_sde.sqlite");
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+        panic!("data/evomu_sde.sqlite not found");
+    }
+
+    #[test]
+    fn mobile_deployable_system_restrictions_preserve_exact_v24_classifications() {
+        let sde = real_v24_sde();
+        // Pochven (30_000_021), Zarzakh (30_100_000), Special UUA-F4 (30_000_420),
+        // Wormhole (31_000_001), Abyssal (32_000_001), Void (34_000_001, 36_000_001).
+        assert!(is_pochven_system(&sde, 30_000_021));
+        assert!(!is_pochven_system(&sde, 30_100_000));
+
+        assert!(is_zarzakh_system(&sde, 30_100_000));
+        assert!(!is_zarzakh_system(&sde, 30_000_021));
+
+        assert!(is_wormhole_system(&sde, 31_000_001));
+        assert!(!is_wormhole_system(&sde, 32_000_001));
+        assert!(!is_wormhole_system(&sde, 34_000_001));
+
+        assert!(!is_abyssal_or_void_system(&sde, 30_000_021)); // Pochven
+        assert!(!is_abyssal_or_void_system(&sde, 30_100_000)); // Zarzakh
+        assert!(!is_abyssal_or_void_system(&sde, 30_000_420)); // Special UUA-F4
+        assert!(!is_abyssal_or_void_system(&sde, 31_000_001)); // Wormhole
+        assert!(is_abyssal_or_void_system(&sde, 32_000_001)); // Abyssal
+        assert!(is_abyssal_or_void_system(&sde, 34_000_001)); // Void V-001
+        assert!(is_abyssal_or_void_system(&sde, 36_000_001)); // Void GPMS-01
+    }
+}
 

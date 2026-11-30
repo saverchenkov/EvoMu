@@ -20,6 +20,7 @@ use crate::router::notify_registry::{
 use crate::router::ServerContext;
 use eve_db::{InventoryFlag, InventoryItemRecord, KillmailRecord, UpwellStructureRecord, WorldStateSnapshot};
 use eve_proto::BridgeRpcError;
+use eve_sde::classification::{classify_system, is_structure_id, SystemClass};
 use std::collections::{HashMap, HashSet};
 
 // ---- SDE dogma attribute IDs (sde_dogma_attributes) ----
@@ -198,17 +199,17 @@ pub fn structure_profile(ctx: &ServerContext, type_id: u32) -> Option<StructureP
     })
 }
 
+fn space_class_from_sde(sde: &eve_sde::SdeRegistry, sys_id: u32) -> SpaceClass {
+    match classify_system(sde, sys_id) {
+        SystemClass::Wormhole(_) | SystemClass::Abyssal | SystemClass::Void => SpaceClass::Wormhole,
+        SystemClass::HighSec => SpaceClass::HighSec,
+        _ => SpaceClass::LowNullSec,
+    }
+}
+
 /// Security band as used by the reinforcement tables (J-space IDs start at 31,000,000).
 pub fn space_class(ctx: &ServerContext, sys_id: u32) -> SpaceClass {
-    if sys_id >= 31_000_000 {
-        return SpaceClass::Wormhole;
-    }
-    let sec = ctx.sde.solar_systems.get(&sys_id).map(|s| s.security_status).unwrap_or(0.0);
-    if sec >= 0.45 {
-        SpaceClass::HighSec
-    } else {
-        SpaceClass::LowNullSec
-    }
+    space_class_from_sde(&ctx.sde, sys_id)
 }
 
 /// Fuel block groups accepted by service modules (SDE `serviceModuleFuelConsumptionGroup`).
@@ -1338,7 +1339,7 @@ pub fn prepare_home_station_respawn(ctx: &ServerContext, char_id: i64) {
     sync_all_structures(ctx);
     ctx.db.with_mut_snapshot(|snap| {
         let Some(home_id) = snap.characters.get(&char_id).map(|c| c.home_station_id) else { return };
-        if home_id >= 1_000_000_000_000 && validate_home_station_structure(ctx, snap, char_id, home_id).is_err() {
+        if is_structure_id(home_id) && validate_home_station_structure(ctx, snap, char_id, home_id).is_err() {
             if let Some(ch) = snap.characters.get_mut(&char_id) {
                 ch.home_station_id = 0;
             }
@@ -2356,3 +2357,42 @@ mod structure_lifecycle_tests;
 #[cfg(test)]
 #[path = "structure_lifecycle_edges_tests.rs"]
 mod structure_lifecycle_edges_tests;
+
+#[cfg(test)]
+mod location_classification_regression_tests {
+    use super::*;
+
+    fn real_v24_sde() -> eve_sde::SdeRegistry {
+        if let Some(sde) = crate::with_default_sde_db_path(|def| {
+            def.exists()
+                .then(|| eve_sde::SdeRegistry::open(def).expect("open default V24 evomu_sde.sqlite"))
+        }) {
+            return sde;
+        }
+        let mut dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for _ in 0..6 {
+            let candidate = dir.join("data/evomu_sde.sqlite");
+            if candidate.exists() {
+                return eve_sde::SdeRegistry::open(&candidate).expect("open V24 evomu_sde.sqlite");
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+        panic!("data/evomu_sde.sqlite not found");
+    }
+
+    #[test]
+    fn space_class_preserves_v24_reinforcement_system_bands() {
+        let sde = real_v24_sde();
+        assert!(matches!(space_class_from_sde(&sde, 30_000_142), SpaceClass::HighSec));
+        assert!(matches!(space_class_from_sde(&sde, 30_002_086), SpaceClass::LowNullSec));
+        assert!(matches!(space_class_from_sde(&sde, 30_004_759), SpaceClass::LowNullSec));
+        assert!(matches!(space_class_from_sde(&sde, 30_000_021), SpaceClass::LowNullSec)); // Pochven
+        assert!(matches!(space_class_from_sde(&sde, 30_100_000), SpaceClass::LowNullSec)); // Zarzakh
+        assert!(matches!(space_class_from_sde(&sde, 31_000_001), SpaceClass::Wormhole));
+        assert!(matches!(space_class_from_sde(&sde, 32_000_001), SpaceClass::Wormhole)); // Abyssal (preserved)
+        assert!(matches!(space_class_from_sde(&sde, 34_000_001), SpaceClass::Wormhole)); // Void V-001 (preserved)
+        assert!(matches!(space_class_from_sde(&sde, 36_000_001), SpaceClass::Wormhole)); // Void GPMS-01 (sec=1.0, preserved)
+    }
+}

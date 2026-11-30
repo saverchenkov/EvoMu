@@ -8,6 +8,9 @@ use eve_destiny::{Ball, MovementMode};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_sde::attr_ids;
+use eve_sde::classification::{
+    classify_system, is_abyssal_system, is_station_id, is_structure_id, SystemClass,
+};
 use glam::DVec3;
 use std::collections::HashMap;
 
@@ -23,6 +26,17 @@ pub mod structure_lifecycle;
 pub mod structure_ansiblex_navigation;
 #[path = "structure_lifecycle_rpc.rs"]
 pub mod structure_lifecycle_rpc;
+
+fn is_mobile_cyno_inhibitor_restricted_space(sde: &eve_sde::SdeRegistry, sys_id: u32) -> bool {
+    matches!(
+        classify_system(sde, sys_id),
+        SystemClass::HighSec
+            | SystemClass::Wormhole(_)
+            | SystemClass::Abyssal
+            | SystemClass::Void
+            | SystemClass::Zarzakh
+    ) || !sde.solar_systems.contains_key(&sys_id)
+}
 
 /// Restores shield and capacitor to maximum on dock while preserving armor, hull, and module damage (`#1082`).
 pub(crate) fn docked_combat_state_recharging_shield_and_cap(
@@ -142,7 +156,11 @@ pub async fn handle(
             };
             let first_arg = args.first().and_then(|a| a.as_i64());
             let (sys_id, is_station_lookup) = match first_arg {
-                Some(id) if id >= 60_000_000 => {
+                Some(id)
+                    if is_station_id(&ctx.sde, id)
+                        || id >= eve_sde::classification::STATION_ID_MIN
+                        || ctx.db.with_snapshot(|snap| snap.structures.contains_key(&id)) =>
+                {
                     let st = ctx.sde.stations.get(&id).map(|s| s.solar_system_id).or_else(|| {
                         ctx.db.with_snapshot(|snap| snap.structures.get(&id).map(|s| s.solar_system_id))
                     });
@@ -157,7 +175,16 @@ pub async fn handle(
                         }
                     }
                 }
-                Some(id) if id > 0 => (id as u32, false),
+                Some(id) if id > 0 => match u32::try_from(id) {
+                    Ok(sys_id) => (sys_id, false),
+                    Err(_) => {
+                        return Some(Err(BridgeRpcError {
+                            code: "SolarSystemNotFound".into(),
+                            message: format!("Solar system {id} not found"),
+                            client_error: None,
+                        }));
+                    }
+                },
                 _ => match session.solar_system_id {
                     Some(s) => (s, false),
                     None => {
@@ -417,7 +444,7 @@ pub async fn handle(
             };
             let is_structure =
                 ctx.db.with_snapshot(|snap| snap.structures.contains_key(&station_id))
-                    || station_id >= 1_000_000_000_000;
+                    || is_structure_id(station_id);
             crate::services::space_navigation_advanced::deactivate_ship_modules_on_leave_space(
                 ctx,
                 char_id,
@@ -797,7 +824,7 @@ pub async fn handle(
                 }));
             };
             let is_structure = service == "structureDocking"
-                || dock_id >= 1_000_000_000_000
+                || is_structure_id(dock_id)
                 || ctx.db.with_snapshot(|snap| snap.structures.contains_key(&dock_id));
 
             let Some(handle) = ctx.systems.get_handle(sys_id) else {
@@ -1222,7 +1249,7 @@ pub async fn handle(
                 }));
             }
             let is_mobile = crate::services::mobile_deployables::is_mobile_structure(&ctx.sde, item.type_id);
-            if (32_000_000..=32_999_999).contains(&sys_id)
+            if is_abyssal_system(&ctx.sde, sys_id)
                 && (is_mobile || matches!(item_type.category_id, 22 | 65) || item_type.group_id == 1246)
             {
                 return Some(Err(BridgeRpcError {
@@ -1286,7 +1313,7 @@ pub async fn handle(
             let corr5 = crate::services::insurgency_services::insurgency_system_corruption_stage(ctx, sys_id) >= 5;
             if item_type.group_id == crate::services::mobile_deployables::GROUP_MOBILE_CYNO_INHIBITOR
                 && !crate::services::mobile_deployables::is_starter_or_career_system(&ctx.sde, sys_id)
-                && (sys_sec >= 0.45 || sys_id >= 31_000_000 || sys_id == 30_100_000)
+                && is_mobile_cyno_inhibitor_restricted_space(&ctx.sde, sys_id)
             {
                 return Some(Err(BridgeRpcError {
                     code: "CantAnchorInHighSecOrWormhole".into(),
@@ -1365,7 +1392,7 @@ pub async fn handle(
             };
 
             let is_mobile = crate::services::mobile_deployables::is_mobile_structure(&ctx.sde, item.type_id);
-            if (32_000_000..=32_999_999).contains(&sys_id)
+            if is_abyssal_system(&ctx.sde, sys_id)
                 && (is_mobile || matches!(item_type.category_id, 22 | 65) || item_type.group_id == 1246)
             {
                 return Some(Err(BridgeRpcError {
@@ -1712,5 +1739,92 @@ pub(crate) const RPCS: &[RpcEntry] = &[
 
 #[cfg(test)] #[path = "station_structure_tests.rs"]
 mod station_structure_tests;
+
+#[cfg(test)]
+mod location_classification_regression_tests {
+    use super::*;
+
+    fn real_v24_sde() -> eve_sde::SdeRegistry {
+        if let Some(sde) = crate::with_default_sde_db_path(|def| {
+            def.exists()
+                .then(|| eve_sde::SdeRegistry::open(def).expect("open default V24 evomu_sde.sqlite"))
+        }) {
+            return sde;
+        }
+        let mut dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for _ in 0..6 {
+            let candidate = dir.join("data/evomu_sde.sqlite");
+            if candidate.exists() {
+                return eve_sde::SdeRegistry::open(&candidate).expect("open V24 evomu_sde.sqlite");
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+        panic!("data/evomu_sde.sqlite not found");
+    }
+
+    #[test]
+    fn mobile_cyno_inhibitor_restricted_space_preserves_v24_semantics() {
+        let sde = real_v24_sde();
+        assert!(is_mobile_cyno_inhibitor_restricted_space(&sde, 30_000_142)); // HighSec
+        assert!(!is_mobile_cyno_inhibitor_restricted_space(&sde, 30_002_086)); // LowSec
+        assert!(!is_mobile_cyno_inhibitor_restricted_space(&sde, 30_004_759)); // NullSec
+        assert!(!is_mobile_cyno_inhibitor_restricted_space(&sde, 30_000_021)); // Pochven (preserved)
+        assert!(!is_mobile_cyno_inhibitor_restricted_space(&sde, 30_000_420)); // Special UUA-F4
+        assert!(is_mobile_cyno_inhibitor_restricted_space(&sde, 30_100_000)); // Zarzakh
+        assert!(is_mobile_cyno_inhibitor_restricted_space(&sde, 31_000_001)); // Wormhole
+        assert!(is_mobile_cyno_inhibitor_restricted_space(&sde, 32_000_001)); // Abyssal
+        assert!(is_mobile_cyno_inhibitor_restricted_space(&sde, 34_000_001)); // Void V-001
+        assert!(is_mobile_cyno_inhibitor_restricted_space(&sde, 36_000_001)); // Void GPMS-01
+    }
+
+    #[tokio::test]
+    async fn get_solar_system_rejects_client_u32_wrap_and_70m_ids_as_station_not_found() {
+        let ctx = ServerContext::new();
+        let mut session = SessionState::new(1);
+        session.user_id = Some(910_601_u64);
+        let kw = HashMap::new();
+
+        let wrapped_jita = (1i64 << 32) + 30_000_142;
+        assert_eq!(wrapped_jita, 4_324_967_438);
+        for service in ["stationSvc", "station"] {
+            for bad_id in [4_324_967_438_i64, 70_000_001_i64] {
+                let err = handle(
+                    &ctx,
+                    &mut session,
+                    service,
+                    "GetSolarSystem",
+                    &[PyRep::Integer(bad_id)],
+                    &kw,
+                )
+                .await
+                .expect("GetSolarSystem handled")
+                .expect_err("70M..1T and wrapped u32 IDs must return StationNotFound");
+                assert_eq!(err.code, "StationNotFound", "service={service} bad_id={bad_id}");
+            }
+        }
+
+        let jita = handle(
+            &ctx,
+            &mut session,
+            "stationSvc",
+            "GetSolarSystem",
+            &[PyRep::Integer(30_000_142)],
+            &kw,
+        )
+        .await
+        .expect("GetSolarSystem handled")
+        .expect("Jita solarSystemID must resolve");
+        let PyRep::KeyVal(kv) = jita else {
+            panic!("expected KeyVal for Jita");
+        };
+        assert_eq!(kv.get("solarSystemID"), Some(&PyRep::Integer(30_000_142)));
+        assert_eq!(
+            kv.get("solarSystemName"),
+            Some(&PyRep::String("Jita".into()))
+        );
+    }
+}
 
 

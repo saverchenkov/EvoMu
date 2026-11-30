@@ -14,6 +14,7 @@ use crate::system_actor::post_unlock::{
 use eve_db::{WorldRepository, WorldStateSnapshot};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::is_abyssal_system_id_range;
 use eve_sde::{SolarSystemId, TypeId};
 use glam::DVec3;
 use std::collections::{HashMap, HashSet};
@@ -501,7 +502,7 @@ pub(crate) fn on_abyssal_room_npc_destroyed_in_ballpark_collecting(
     npc_ball_id: i64,
     post_unlock: &mut PostUnlockOps,
 ) -> bool {
-    if !(32_000_000..=32_999_999).contains(&solar_system_id) {
+    if !is_abyssal_system_id_range(solar_system_id) {
         return false;
     }
     let now_sec = db.clock().now_unix_secs();
@@ -570,7 +571,7 @@ pub async fn on_abyssal_room_npc_destroyed_core(
     solar_system_id: SolarSystemId,
     npc_ball_id: i64,
 ) -> bool {
-    if !(32_000_000..=32_999_999).contains(&solar_system_id) {
+    if !is_abyssal_system_id_range(solar_system_id) {
         return false;
     }
     let now_sec = db.clock().now_unix_secs();

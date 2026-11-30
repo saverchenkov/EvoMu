@@ -5,6 +5,35 @@
 use crate::router::ServerContext;
 use eve_db::InventoryFlag;
 use eve_proto::BridgeRpcError;
+use eve_sde::classification::{
+    classify_system, is_solar_system_id, is_unknown_space_system_id_range, SystemClass,
+};
+
+fn structure_rig_security_bands(sde: &eve_sde::SdeRegistry, solar_system_id: u32) -> (bool, bool) {
+    let class = classify_system(sde, solar_system_id);
+    let is_hs = class.is_high_sec()
+        || (!sde.solar_systems.contains_key(&solar_system_id)
+            && !is_unknown_space_system_id_range(solar_system_id));
+    let is_ls = class.is_low_sec();
+    (is_hs, is_ls)
+}
+
+fn allows_supercapital_construction_system(sde: &eve_sde::SdeRegistry, sys_id: u32) -> bool {
+    sde.solar_systems.contains_key(&sys_id)
+        && matches!(
+            classify_system(sde, sys_id),
+            SystemClass::NullSec
+                | SystemClass::Pochven
+                | SystemClass::Zarzakh
+                | SystemClass::Special
+        )
+}
+
+fn forbids_capital_construction_highsec(sde: &eve_sde::SdeRegistry, sys_id: u32) -> bool {
+    classify_system(sde, sys_id).is_high_sec()
+        || (!sde.solar_systems.contains_key(&sys_id)
+            && !is_unknown_space_system_id_range(sys_id))
+}
 
 /// Resolves the output product `TypeId` produced by `bp` under `activity_id` (`1..=11`).
 pub fn resolve_blueprint_activity_product(
@@ -86,14 +115,7 @@ pub fn resolve_structure_rig_bonuses_for_job(
     activity_id: Option<u8>,
     product_type_id: Option<eve_sde::TypeId>,
 ) -> StructureRigBonuses {
-    let sec = ctx
-        .sde
-        .solar_systems
-        .get(&solar_system_id)
-        .map(|s| s.security_status)
-        .unwrap_or(1.0);
-    let is_hs = sec >= 0.45 && solar_system_id < 31_000_000;
-    let is_ls = sec > 0.0 && sec < 0.45 && solar_system_id < 31_000_000;
+    let (is_hs, is_ls) = structure_rig_security_bands(&ctx.sde, solar_system_id);
     let default_sec_mult = if is_hs {
         1.0
     } else if is_ls {
@@ -409,7 +431,7 @@ pub fn resolve_facility_modifiers_and_system_for_job(
     }
     if let Some(it) = snap.items.get(&facility_id) {
         if matches!(it.type_id, 35825 | 35826 | 35827 | 35835 | 35836 | 47512..=47516) {
-            let sys_id = if (30_000_000..40_000_000).contains(&it.location_id) {
+            let sys_id = if is_solar_system_id(&ctx.sde, it.location_id) {
                 it.location_id as u32
             } else {
                 snap.structures
@@ -1095,7 +1117,7 @@ pub fn validate_capital_construction_restrictions(
         .map(|s| s.security_status)
         .unwrap_or(1.0);
     if matches!(prod_grp, 659 | 30) {
-        if fac_sec > 0.0 || fac_sys_id >= 31_000_000 {
+        if !allows_supercapital_construction_system(&ctx.sde, fac_sys_id) {
             return Err(BridgeRpcError {
                 code: "SupercapitalRequiresSovereignNullSec".into(),
                 message: format!(
@@ -1152,7 +1174,7 @@ pub fn validate_capital_construction_restrictions(
         if ctx.sde.solar_systems.get(&fac_sys_id).map(|s| s.region_id) == Some(10_000_070) {
             return Err(BridgeRpcError::user_error("CapitalConstructionForbiddenInPochven"));
         }
-        if fac_sec >= 0.45 && fac_sys_id < 31_000_000 {
+        if forbids_capital_construction_highsec(&ctx.sde, fac_sys_id) {
             return Err(BridgeRpcError {
                 code: "CapitalConstructionForbiddenInHighSec".into(),
                 message: format!(
@@ -1204,5 +1226,63 @@ pub fn compute_activity_ptv_multiplier(activity_id: u8, start_step: usize, runs:
 #[cfg(test)]
 #[path = "industry_rigs_tests.rs"]
 mod industry_rigs_tests;
+
+#[cfg(test)]
+mod location_classification_regression_tests {
+    use super::*;
+
+    fn real_v24_sde() -> eve_sde::SdeRegistry {
+        if let Some(sde) = crate::with_default_sde_db_path(|def| {
+            def.exists().then(|| {
+                eve_sde::SdeRegistry::open(def).expect("open default V24 evomu_sde.sqlite")
+            })
+        }) {
+            return sde;
+        }
+        let mut dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for _ in 0..6 {
+            let candidate = dir.join("data/evomu_sde.sqlite");
+            if candidate.exists() {
+                return eve_sde::SdeRegistry::open(&candidate).expect("open V24 evomu_sde.sqlite");
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+        panic!("data/evomu_sde.sqlite not found");
+    }
+
+    #[test]
+    fn rig_security_and_capital_construction_rules_preserve_v24_semantics() {
+        let sde = real_v24_sde();
+        assert_eq!(structure_rig_security_bands(&sde, 30_000_142), (true, false));  // HighSec
+        assert_eq!(structure_rig_security_bands(&sde, 30_002_086), (false, true));  // LowSec
+        assert_eq!(structure_rig_security_bands(&sde, 30_004_759), (false, false)); // NullSec
+        assert_eq!(structure_rig_security_bands(&sde, 30_000_021), (false, false)); // Pochven
+        assert_eq!(structure_rig_security_bands(&sde, 30_100_000), (false, false)); // Zarzakh
+        assert_eq!(structure_rig_security_bands(&sde, 31_000_001), (false, false)); // Wormhole
+        assert_eq!(structure_rig_security_bands(&sde, 32_000_001), (false, false)); // Abyssal
+        assert_eq!(structure_rig_security_bands(&sde, 34_000_001), (false, false)); // Void V-001
+        assert_eq!(structure_rig_security_bands(&sde, 36_000_001), (false, false)); // Void GPMS-01
+
+        assert!(!allows_supercapital_construction_system(&sde, 30_000_142));
+        assert!(allows_supercapital_construction_system(&sde, 30_004_759));
+        assert!(allows_supercapital_construction_system(&sde, 30_000_021)); // Pochven (preserved)
+        assert!(allows_supercapital_construction_system(&sde, 30_100_000)); // Zarzakh (preserved)
+        assert!(allows_supercapital_construction_system(&sde, 30_000_420)); // Special (preserved)
+        assert!(!allows_supercapital_construction_system(&sde, 31_000_001));
+        assert!(!allows_supercapital_construction_system(&sde, 32_000_001));
+        assert!(!allows_supercapital_construction_system(&sde, 34_000_001));
+        assert!(!allows_supercapital_construction_system(&sde, 36_000_001));
+
+        assert!(forbids_capital_construction_highsec(&sde, 30_000_142));
+        assert!(!forbids_capital_construction_highsec(&sde, 30_002_086));
+        assert!(!forbids_capital_construction_highsec(&sde, 30_000_021));
+        assert!(!forbids_capital_construction_highsec(&sde, 30_100_000));
+        assert!(!forbids_capital_construction_highsec(&sde, 31_000_001));
+        assert!(!forbids_capital_construction_highsec(&sde, 32_000_001));
+        assert!(!forbids_capital_construction_highsec(&sde, 36_000_001)); // Void GPMS-01
+    }
+}
 
 

@@ -4,6 +4,7 @@
 use eve_db::InventoryFlag;
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::{classify_system, SystemClass};
 use crate::router::ServerContext;
 use super::structure_upwell_ops::load_ext_state;
 
@@ -61,9 +62,10 @@ pub const ANSIBLEX_MAX_RANGE_LY: f64 = 5.0;
 pub(crate) fn is_sovereign_nullsec_for_ansiblex(sde: &eve_sde::SdeRegistry, sys_id: u32) -> bool {
     sde.solar_systems.get(&sys_id).is_some_and(|s| {
         s.security_status <= 0.0
-            && sys_id >= 30_000_000
-            && sys_id < 31_000_000
-            && sys_id != 30_100_000
+            && matches!(
+                classify_system(sde, sys_id),
+                SystemClass::NullSec | SystemClass::Pochven | SystemClass::Special
+            )
             && sde.regions.get(&s.region_id).is_some_and(|r| r.faction_id.is_none())
             && sde.constellations.get(&s.constellation_id).is_some_and(|c| c.faction_id.is_none())
     })
@@ -499,4 +501,43 @@ mod structure_ansiblex_navigation_tests;
 #[cfg(test)]
 #[path = "structure_ansiblex_navigation_edges_tests.rs"]
 mod structure_ansiblex_navigation_edges_tests;
+
+#[cfg(test)]
+mod location_classification_regression_tests {
+    use super::*;
+
+    fn real_v24_sde() -> eve_sde::SdeRegistry {
+        if let Some(sde) = crate::with_default_sde_db_path(|def| {
+            def.exists()
+                .then(|| eve_sde::SdeRegistry::open(def).expect("open default V24 evomu_sde.sqlite"))
+        }) {
+            return sde;
+        }
+        let mut dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for _ in 0..6 {
+            let candidate = dir.join("data/evomu_sde.sqlite");
+            if candidate.exists() {
+                return eve_sde::SdeRegistry::open(&candidate).expect("open V24 evomu_sde.sqlite");
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+        panic!("data/evomu_sde.sqlite not found");
+    }
+
+    #[test]
+    fn ansiblex_sovereign_nullsec_preserves_v24_system_semantics() {
+        let sde = real_v24_sde();
+        assert!(is_sovereign_nullsec_for_ansiblex(&sde, 30_004_759));  // 1DQ1-A (sov NullSec)
+        assert!(is_sovereign_nullsec_for_ansiblex(&sde, 30_000_420));  // Special UUA-F4 (preserved: region/const faction_id=None, sec <= 0)
+        assert!(!is_sovereign_nullsec_for_ansiblex(&sde, 30_000_142)); // HighSec
+        assert!(!is_sovereign_nullsec_for_ansiblex(&sde, 30_000_021)); // Pochven (faction_id=500026)
+        assert!(!is_sovereign_nullsec_for_ansiblex(&sde, 30_100_000)); // Zarzakh
+        assert!(!is_sovereign_nullsec_for_ansiblex(&sde, 31_000_001)); // Wormhole
+        assert!(!is_sovereign_nullsec_for_ansiblex(&sde, 32_000_001)); // Abyssal
+        assert!(!is_sovereign_nullsec_for_ansiblex(&sde, 34_000_001)); // Void V-001
+        assert!(!is_sovereign_nullsec_for_ansiblex(&sde, 36_000_001)); // Void GPMS-01
+    }
+}
 

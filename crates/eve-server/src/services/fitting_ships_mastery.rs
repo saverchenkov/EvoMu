@@ -1992,7 +1992,11 @@ pub(crate) async fn handle_ships_mastery_and_fitting_ext(
                     }
                     (None, None) => _bound_entry
                         .map(|b| b.object_id)
-                        .filter(|&id| id >= 60_000_000),
+                        .filter(|&id| {
+                            eve_sde::classification::is_station_id(&ctx.sde, id)
+                                || eve_sde::classification::is_structure_id(id)
+                                || snap.structures.contains_key(&id)
+                        }),
                 };
                 let current_sys = if char_sys > 0 { char_sys } else { session.solar_system_id.map(|s| s as i64).unwrap_or(0) };
                 let mut trashed: Vec<eve_db::InventoryItemRecord> = Vec::with_capacity(item_ids.len());
@@ -2010,7 +2014,7 @@ pub(crate) async fn handle_ships_mastery_and_fitting_ext(
                     if item_id == active_ship_id || snap.is_character_boarded_or_saved_ship(char_id, session.ship_id, item_id) {
                         return Err(BridgeRpcError { code: "DeleteFailed".into(), message: format!("Cannot trash active ship {item_id}"), client_error: None });
                     }
-                    if (30_000_000..=50_000_000).contains(&item.location_id)
+                    if eve_sde::classification::is_solar_system_id(&ctx.sde, item.location_id)
                         && ctx.sde.types.get(&item.type_id).is_some_and(|t| matches!(t.category_id, 6 | 65))
                     {
                         return Err(BridgeRpcError { code: "DeleteFailed".into(), message: format!("Cannot trash in-space ship or structure {item_id}"), client_error: None });
@@ -2115,7 +2119,7 @@ pub(crate) async fn handle_ships_mastery_and_fitting_ext(
                     snap.item_custom_names.remove(&item_id);
                     snap.item_positions.remove(&item_id);
                     snap.sp6_lifecycle.space_object_meta.remove(&item_id);
-                    if (30_000_000..=50_000_000).contains(&old_location_id) {
+                    if eve_sde::classification::is_solar_system_id(&ctx.sde, old_location_id) {
                         balls_to_remove.push((old_location_id as u32, item_id));
                     }
                     removed_items.push(removed);
@@ -2126,7 +2130,8 @@ pub(crate) async fn handle_ships_mastery_and_fitting_ext(
                         .items
                         .get(&old_location_id)
                         .is_some_and(|p| {
-                            p.type_id == 23 && (30_000_000..=50_000_000).contains(&p.location_id)
+                            p.type_id == 23
+                                && eve_sde::classification::is_solar_system_id(&ctx.sde, p.location_id)
                         })
                         && !crate::services::pve_dungeon_runtime_hooks::is_owned_dungeon_object_any_sys_in_snap(
                             snap,

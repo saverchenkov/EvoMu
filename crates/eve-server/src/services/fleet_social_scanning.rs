@@ -6,6 +6,7 @@ use eve_db::CosmicSignatureRecord;
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_destiny::MovementMode;
+use eve_sde::classification::{classify_system, is_solar_system_id, SystemClass};
 use glam::DVec3;
 use std::collections::HashMap;
 
@@ -772,7 +773,10 @@ pub(crate) async fn handle_scanning_and_wormholes(
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            if sys_id == 30_100_000 || (32_000_000..=32_999_999).contains(&sys_id) {
+            if matches!(
+                classify_system(&ctx.sde, sys_id),
+                SystemClass::Zarzakh | SystemClass::Abyssal
+            ) {
                 return Some(Err(BridgeRpcError::from_user_key(eve_proto::UserErrorKey::CannotDscanInThisSystem)));
             }
             if session.ship_id.is_none() {
@@ -1226,7 +1230,7 @@ pub(crate) async fn handle_scanning_and_wormholes(
 
             let Some(target_sys) = arg_int_opt.filter(|&id| {
                 u32::try_from(id).ok().is_some_and(|sys| {
-                    (30_000_000..=39_999_999).contains(&sys)
+                    is_solar_system_id(&ctx.sde, id)
                         && (ctx.sde.solar_systems.is_empty()
                             || ctx.sde.solar_systems.contains_key(&sys))
                 })

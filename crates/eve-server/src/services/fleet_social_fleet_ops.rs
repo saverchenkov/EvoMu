@@ -6,6 +6,7 @@ use eve_db::{FleetMemberRecord, FleetRole};
 use eve_destiny::MovementMode;
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::is_abyssal_system;
 use glam::DVec3;
 use std::collections::HashMap;
 
@@ -1395,7 +1396,7 @@ pub(crate) async fn handle_fleet_warp(
         .unwrap_or(formation_spacing.max(10_000.0))
         .clamp(0.0, 100_000.0);
 
-    if (32_000_000..=32_999_999).contains(&sys_id) {
+    if is_abyssal_system(&ctx.sde, sys_id) {
         return Some(Err(BridgeRpcError {
             code: "CannotWarpInAbyssalSpace".into(),
             message: "Bookmarks and warp navigation are disabled inside Abyssal Deadspace".into(),

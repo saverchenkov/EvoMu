@@ -8,6 +8,10 @@ use crate::services::space_destiny::{wormhole_item_id_for_signature, AU_IN_METER
 use eve_db::types::CosmicSignatureRecord;
 use eve_destiny::{Ball, MovementMode};
 use eve_proto::BridgeRpcError;
+use eve_sde::classification::{
+    classify_system, is_pochven_system, is_unknown_space_system_id_range, is_wormhole_system,
+    is_wormhole_system_id_range, SystemClass,
+};
 use eve_sde::SolarSystemId;
 use glam::DVec3;
 use std::collections::HashMap;
@@ -244,7 +248,7 @@ fn compute_single_system_profile(
                 let c = ((sys_id - 31_002_505) % 6) as u8 + 1;
                 (c, false, true, "None")
             }
-            31_000_007..32_000_000 => {
+            _ if is_wormhole_system_id_range(sys_id) && sys_id > 31_000_006 => {
                 let c = ((sys_id - 31_000_001) % 6) as u8 + 1;
                 (c, false, false, "None")
             }
@@ -487,6 +491,35 @@ pub fn small_ship_wormhole_type_for_target_class(target_class: i32) -> u32 {
     }
 }
 
+fn matches_wormhole_target_class(
+    sde: &eve_sde::SdeRegistry,
+    source_sys_id: SolarSystemId,
+    s: &eve_sde::SolarSystem,
+    target_class: i32,
+) -> bool {
+    s.solar_system_id != source_sys_id
+        && match target_class {
+            7 => classify_system(sde, s.solar_system_id) == SystemClass::HighSec,
+            8 => classify_system(sde, s.solar_system_id) == SystemClass::LowSec,
+            9 => {
+                classify_system(sde, s.solar_system_id) == SystemClass::NullSec
+                    && !matches!(
+                        s.region_id,
+                        10_000_004 | 10_000_017 | 10_000_019 | 10_001_000
+                    )
+            }
+            12 => s.solar_system_id == 31_000_005 || s.wormhole_class_id == Some(12),
+            25 => is_pochven_system(sde, s.solar_system_id),
+            c => {
+                (is_unknown_space_system_id_range(s.solar_system_id)
+                    && s.wormhole_class_id == Some(c))
+                    || u8::try_from(c).ok().is_some_and(|cu| {
+                        matches!(classify_system(sde, s.solar_system_id), SystemClass::Wormhole(wh) if wh == cu)
+                    })
+            }
+        }
+}
+
 pub fn pick_destination_system_for_target_class_excluding(
     sde: &eve_sde::SdeRegistry,
     source_sys_id: SolarSystemId,
@@ -495,34 +528,7 @@ pub fn pick_destination_system_for_target_class_excluding(
     exclude_sys_id: Option<SolarSystemId>,
 ) -> SolarSystemId {
     let matches_class = |s: &eve_sde::SolarSystem| -> bool {
-        s.solar_system_id != source_sys_id
-            && match target_class {
-                7 => {
-                    s.solar_system_id < 31_000_000
-                        && s.solar_system_id != 30_100_000
-                        && s.region_id != 10_000_070
-                        && s.security_status >= 0.45
-                }
-                8 => {
-                    s.solar_system_id < 31_000_000
-                        && s.solar_system_id != 30_100_000
-                        && s.region_id != 10_000_070
-                        && s.security_status > 0.0
-                        && s.security_status < 0.45
-                }
-                9 => {
-                    s.solar_system_id < 31_000_000
-                        && s.solar_system_id != 30_100_000
-                        && !matches!(
-                            s.region_id,
-                            10_000_070 | 10_000_004 | 10_000_017 | 10_000_019 | 10_001_000
-                        )
-                        && s.security_status <= 0.0
-                }
-                12 => s.solar_system_id == 31_000_005 || s.wormhole_class_id == Some(12),
-                25 => s.region_id == 10_000_070,
-                c => s.solar_system_id >= 31_000_000 && s.wormhole_class_id == Some(c),
-            }
+        matches_wormhole_target_class(sde, source_sys_id, s, target_class)
     };
     let mut candidates: Vec<SolarSystemId> = sde
         .solar_systems
@@ -543,7 +549,11 @@ pub fn pick_destination_system_for_target_class_excluding(
         if source_sys_id > 0 {
             source_sys_id
         } else {
-            sde.solar_systems.keys().copied().find(|&id| id < 31_000_000).unwrap_or(0)
+            sde.solar_systems
+                .keys()
+                .copied()
+                .find(|&id| !is_unknown_space_system_id_range(id))
+                .unwrap_or(0)
         }
     } else {
         let mix = (source_sys_id as usize)
@@ -938,7 +948,7 @@ pub(crate) fn static_wormhole_template(
         return out;
     }
 
-    if (31_000_000..=31_002_605).contains(&sys_id) {
+    if is_wormhole_system(&ctx.sde, sys_id) {
         // DERIVED: per-constellation statics (`WST`, `WST2`, `WSK`) and probabilistic wandering connections
         let mut out = Vec::new();
         let slot_positions: [[f64; 3]; 3] = [
@@ -1395,4 +1405,77 @@ mod wormhole_lifecycle_ops_tests;
 #[cfg(test)]
 #[path = "wormhole_lifecycle_ops_edges_tests.rs"]
 mod wormhole_lifecycle_ops_edges_tests;
+
+#[cfg(test)]
+mod location_classification_regression_tests {
+    use super::*;
+
+    fn real_v24_sde() -> eve_sde::SdeRegistry {
+        if let Some(sde) = crate::with_default_sde_db_path(|def| {
+            def.exists().then(|| {
+                eve_sde::SdeRegistry::open(def).expect("open default V24 evomu_sde.sqlite")
+            })
+        }) {
+            return sde;
+        }
+        let mut dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for _ in 0..6 {
+            let candidate = dir.join("data/evomu_sde.sqlite");
+            if candidate.exists() {
+                return eve_sde::SdeRegistry::open(&candidate).expect("open V24 evomu_sde.sqlite");
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+        panic!("data/evomu_sde.sqlite not found");
+    }
+
+    #[test]
+    fn wormhole_target_class_matching_preserves_exact_v24_boundaries() {
+        let sde = real_v24_sde();
+        let src = 30_000_142;
+        let get = |id: u32| sde.solar_systems.get(&id).expect("v24 system");
+
+        // HighSec (class 7): admits Maurasi, excludes GPMS-01 (Void), Pochven, Zarzakh, WH, Abyssal.
+        assert!(matches_wormhole_target_class(&sde, src, get(30_000_140), 7));
+        assert!(!matches_wormhole_target_class(&sde, src, get(36_000_001), 7));
+        assert!(!matches_wormhole_target_class(&sde, src, get(30_000_021), 7));
+        assert!(!matches_wormhole_target_class(&sde, src, get(30_100_000), 7));
+
+        // NullSec (class 9): admits 1DQ1-A, excludes Pochven, Zarzakh, UUA-F4, WH, Abyssal, Void, and A821-A/J7HZ-F across all V24 SDE rows.
+        assert!(matches_wormhole_target_class(&sde, src, get(30_004_759), 9));
+        assert!(!matches_wormhole_target_class(&sde, src, get(30_000_021), 9));
+        assert!(!matches_wormhole_target_class(&sde, src, get(30_100_000), 9));
+        assert!(!matches_wormhole_target_class(&sde, src, get(30_000_420), 9));
+        assert!(!matches_wormhole_target_class(&sde, src, get(31_000_001), 9));
+        assert!(!matches_wormhole_target_class(&sde, src, get(32_000_001), 9));
+        assert!(!matches_wormhole_target_class(&sde, src, get(34_000_001), 9));
+        for sys in sde.solar_systems.values() {
+            if matches!(
+                sys.region_id,
+                10_000_070 | 10_000_004 | 10_000_017 | 10_000_019 | 10_001_000
+            ) {
+                assert!(
+                    !matches_wormhole_target_class(&sde, src, sys, 9),
+                    "excluded region {} system {} must not match NullSec class 9",
+                    sys.region_id,
+                    sys.solar_system_id
+                );
+            }
+        }
+        for synthetic_reg in [10_000_004_u32, 10_001_000_u32] {
+            let mut syn_sys = get(30_004_759).clone();
+            syn_sys.region_id = synthetic_reg;
+            assert!(!matches_wormhole_target_class(&sde, src, &syn_sys, 9));
+        }
+
+        // Pochven (class 25) and Wormhole (class 14 Sentinel MZ, class 3).
+        assert!(matches_wormhole_target_class(&sde, src, get(30_000_021), 25));
+        assert!(matches_wormhole_target_class(&sde, src, get(31_000_001), 14));
+        assert!(!matches_wormhole_target_class(&sde, src, get(32_000_001), 14));
+        assert!(!matches_wormhole_target_class(&sde, src, get(34_000_001), 14));
+        assert!(matches_wormhole_target_class(&sde, src, get(32_000_001), 19));
+    }
+}
 

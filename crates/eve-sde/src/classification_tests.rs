@@ -1,13 +1,17 @@
 use crate::classification::{
     cat_ids, classify_location, classify_npc_group, classify_npc_type, classify_owner,
-    classify_slot_flag, classify_system, is_abyssal_system, is_alliance, is_attackable_npc_group,
-    is_attackable_npc_type, is_character, is_cloak_group, is_cloak_type, is_container_group,
-    is_faction, is_fitted_slot_flag_id, is_high_sec_system, is_kspace_system, is_low_sec_system,
-    is_mining_module_group, is_mining_module_type, is_npc_corp_id_range, is_npc_corporation,
-    is_null_sec_system, is_player_corp_id_range, is_player_corporation, is_pochven_system,
-    is_solar_system_id, is_station_id, is_structure_id,
-    is_void_system, is_weapon_group, is_weapon_type, is_wormhole_system, is_zarzakh_system,
+    classify_slot_flag, classify_system, is_abyssal_system, is_abyssal_system_id_range,
+    is_alliance, is_attackable_npc_group, is_attackable_npc_type, is_character, is_cloak_group,
+    is_cloak_type, is_container_group, is_faction, is_fitted_slot_flag_id, is_high_sec_system,
+    is_kspace_system, is_low_sec_system, is_mining_module_group, is_mining_module_type,
+    is_non_void_solar_system_id_range, is_npc_corp_id_range, is_npc_corporation,
+    is_npc_station_id_range, is_null_sec_system, is_player_corp_id_range, is_player_corporation,
+    is_pochven_system, is_solar_system_id, is_solar_system_id_range, is_station_id,
+    is_structure_id, is_unknown_space_system_id_range, is_void_system, is_weapon_group,
+    is_weapon_type, is_wormhole_system, is_wormhole_system_id_range, is_zarzakh_system,
     LocationKind, NpcKind, OwnerKind, SdeGroupSets, SlotKind, SystemClass,
+    ABYSSAL_SYSTEM_ID_RANGE, POCHVEN_REGION_ID, SOLAR_SYSTEM_ID_MIN, STATION_ID_MIN,
+    ZARZAKH_SYSTEM_ID,
 };
 use crate::{
     AgentInfo, CategoryId, ConstellationInfo, DogmaEffectType, FactionInfo, GroupId, GroupInfo,
@@ -269,6 +273,63 @@ fn range_only_corp_helpers_cover_exact_boundaries() {
     assert!(is_player_corp_id_range(98_999_999));
     assert!(!is_player_corp_id_range(99_000_000));
     assert!(!is_player_corp_id_range(2_100_000_001));
+}
+
+#[test]
+fn range_only_location_and_system_helpers_cover_exact_boundaries() {
+    assert_eq!(POCHVEN_REGION_ID, 10_000_070);
+    assert_eq!(SOLAR_SYSTEM_ID_MIN, 30_000_000);
+    assert_eq!(ZARZAKH_SYSTEM_ID, 30_100_000);
+    assert_eq!(STATION_ID_MIN, 60_000_000);
+    assert_eq!(ABYSSAL_SYSTEM_ID_RANGE, 32_000_000..=32_999_999);
+
+    assert!(!is_npc_station_id_range(-1));
+    assert!(!is_npc_station_id_range(0));
+    assert!(!is_npc_station_id_range(59_999_999));
+    assert!(is_npc_station_id_range(60_000_000));
+    assert!(is_npc_station_id_range(60_003_760));
+    assert!(is_npc_station_id_range(63_999_999));
+    assert!(!is_npc_station_id_range(64_000_000));
+    assert!(!is_npc_station_id_range(69_999_999));
+    assert!(!is_npc_station_id_range(1_000_000_000_000));
+
+    assert!(!is_solar_system_id_range(-1));
+    assert!(!is_solar_system_id_range(0));
+    assert!(!is_solar_system_id_range(29_999_999));
+    assert!(is_solar_system_id_range(30_000_000));
+    assert!(is_solar_system_id_range(30_000_142));
+    assert!(is_solar_system_id_range(34_000_001));
+    assert!(is_solar_system_id_range(39_999_999));
+    assert!(!is_solar_system_id_range(40_000_000));
+
+    assert!(!is_non_void_solar_system_id_range(-1));
+    assert!(!is_non_void_solar_system_id_range(29_999_999));
+    assert!(is_non_void_solar_system_id_range(30_000_000));
+    assert!(is_non_void_solar_system_id_range(31_000_001));
+    assert!(is_non_void_solar_system_id_range(32_999_999));
+    assert!(!is_non_void_solar_system_id_range(33_000_000));
+    assert!(!is_non_void_solar_system_id_range(34_000_001));
+
+    assert!(!is_wormhole_system_id_range(30_999_999));
+    assert!(is_wormhole_system_id_range(31_000_000));
+    assert!(is_wormhole_system_id_range(31_000_001));
+    assert!(is_wormhole_system_id_range(31_999_999));
+    assert!(!is_wormhole_system_id_range(32_000_000));
+
+    assert!(!is_abyssal_system_id_range(31_999_999));
+    assert!(is_abyssal_system_id_range(32_000_000));
+    assert!(is_abyssal_system_id_range(32_000_001));
+    assert!(is_abyssal_system_id_range(32_999_999));
+    assert!(!is_abyssal_system_id_range(33_000_000));
+    assert!(!is_abyssal_system_id_range(34_000_001));
+
+    assert!(!is_unknown_space_system_id_range(0));
+    assert!(!is_unknown_space_system_id_range(30_100_000));
+    assert!(!is_unknown_space_system_id_range(30_999_999));
+    assert!(is_unknown_space_system_id_range(31_000_000));
+    assert!(is_unknown_space_system_id_range(31_000_001));
+    assert!(is_unknown_space_system_id_range(32_000_001));
+    assert!(is_unknown_space_system_id_range(34_000_001));
 }
 
 #[test]

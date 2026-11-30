@@ -153,13 +153,13 @@ pub(super) async fn bridge_to_fleet_beacon(
     let cyno_char = rpc.req_positive_i64(0, "cynoCharID")?;
     let target_sys = rpc.opt_u32(1, "targetSystemID")?.unwrap_or(0);
     let beacon_id = rpc.opt_i64(2, "beaconID")?.unwrap_or(0);
-    if (31_000_000..32_000_000).contains(&target_sys) {
+    if eve_sde::classification::is_wormhole_system(&ctx.sde, target_sys) {
         return Err(err(
             "JumpDriveForbiddenInWormholeSpace",
             format!("Jump drives cannot target wormhole system {target_sys}"),
         ));
     }
-    if (32_000_000..=32_999_999).contains(&target_sys) {
+    if eve_sde::classification::is_abyssal_system(&ctx.sde, target_sys) {
         return Err(err(
             "JumpDriveForbiddenInAbyssalSpace",
             format!("Jump drives cannot target Abyssal Deadspace system {target_sys}"),
@@ -213,13 +213,13 @@ pub(crate) async fn bridge_to_resolved_beacon(
             format!("Jump portals cannot target high-security system {}", beacon.solar_system_id),
         ));
     }
-    if (31_000_000..32_000_000).contains(&beacon.solar_system_id) {
+    if eve_sde::classification::is_wormhole_system(&ctx.sde, beacon.solar_system_id) {
         return Err(err(
             "JumpDriveForbiddenInWormholeSpace",
             format!("Jump drives cannot target wormhole system {}", beacon.solar_system_id),
         ));
     }
-    if (32_000_000..=32_999_999).contains(&beacon.solar_system_id) {
+    if eve_sde::classification::is_abyssal_system(&ctx.sde, beacon.solar_system_id) {
         return Err(err(
             "JumpDriveForbiddenInAbyssalSpace",
             format!("Jump portals cannot target Abyssal Deadspace system {}", beacon.solar_system_id),
@@ -501,13 +501,13 @@ pub(super) async fn group_jump_to_fleet_beacon(
     let cyno_char = rpc.req_positive_i64(0, "cynoCharID")?;
     let target_sys = rpc.opt_u32(1, "targetSystemID")?.unwrap_or(0);
     let beacon_id = rpc.opt_i64(2, "beaconID")?.unwrap_or(0);
-    if (31_000_000..32_000_000).contains(&target_sys) {
+    if eve_sde::classification::is_wormhole_system(&ctx.sde, target_sys) {
         return Err(err(
             "JumpDriveForbiddenInWormholeSpace",
             format!("Jump drives cannot target wormhole system {target_sys}"),
         ));
     }
-    if (32_000_000..=32_999_999).contains(&target_sys) {
+    if eve_sde::classification::is_abyssal_system(&ctx.sde, target_sys) {
         return Err(err(
             "JumpDriveForbiddenInAbyssalSpace",
             format!("Jump drives cannot target Abyssal Deadspace system {target_sys}"),
@@ -581,13 +581,13 @@ pub(crate) async fn group_jump_to_resolved_beacon(
             format!("Conduit jumps cannot target high-security system {}", beacon.solar_system_id),
         ));
     }
-    if (31_000_000..32_000_000).contains(&beacon.solar_system_id) {
+    if eve_sde::classification::is_wormhole_system(&ctx.sde, beacon.solar_system_id) {
         return Err(err(
             "JumpDriveForbiddenInWormholeSpace",
             format!("Jump drives cannot target wormhole system {}", beacon.solar_system_id),
         ));
     }
-    if (32_000_000..=32_999_999).contains(&beacon.solar_system_id) {
+    if eve_sde::classification::is_abyssal_system(&ctx.sde, beacon.solar_system_id) {
         return Err(err(
             "JumpDriveForbiddenInAbyssalSpace",
             format!("Conduit jumps cannot target Abyssal Deadspace system {}", beacon.solar_system_id),
@@ -1049,13 +1049,13 @@ pub(super) async fn jump_through_fleet(
             }
         }
     };
-    if (31_000_000..32_000_000).contains(&beacon.solar_system_id) {
+    if eve_sde::classification::is_wormhole_system(&ctx.sde, beacon.solar_system_id) {
         return Err(err(
             "JumpDriveForbiddenInWormholeSpace",
             format!("Jump drives cannot target wormhole system {}", beacon.solar_system_id),
         ));
     }
-    if (32_000_000..=32_999_999).contains(&beacon.solar_system_id) {
+    if eve_sde::classification::is_abyssal_system(&ctx.sde, beacon.solar_system_id) {
         return Err(err(
             "JumpDriveForbiddenInAbyssalSpace",
             format!("Jump portals cannot target Abyssal Deadspace system {}", beacon.solar_system_id),

@@ -1961,7 +1961,8 @@ async fn w4_mutant_killers_boundaries_structure_piloting_ranks_mass_and_tackle()
     let mut sde = (*base_ctx.sde).clone();
 
     // Custom systems: sec 0.45 (highsec boundary), 0.44 (lowsec boundary), region 10_000_070 (Pochven)
-    let tpl_sys = sde.solar_systems.values().next().cloned().expect("solar system");
+    let mut tpl_sys = sde.solar_systems.get(&30_000_142).cloned().expect("Jita");
+    tpl_sys.wormhole_class_id = None;
     let sys_hs_edge = 30_999_001_u32;
     let sys_ls_edge = 30_999_002_u32;
     let sys_pochven = 30_999_003_u32;

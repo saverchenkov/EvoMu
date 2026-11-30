@@ -8,7 +8,19 @@ use crate::services::fw_services::{
 };
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::{classify_system, SystemClass};
 use std::collections::HashMap;
+
+fn is_dbs_ess_eligible_system(sde: &eve_sde::SdeRegistry, sys_id: u32) -> bool {
+    sde.solar_systems.contains_key(&sys_id)
+        && matches!(
+            classify_system(sde, sys_id),
+            SystemClass::NullSec
+                | SystemClass::Pochven
+                | SystemClass::Zarzakh
+                | SystemClass::Special
+        )
+}
 
 fn build_warzone_occupation_state(
     _ctx: &ServerContext,
@@ -228,13 +240,7 @@ pub async fn handle(
             let map = ctx.db.with_snapshot(|snap| {
                 let mut entries = Vec::new();
                 for (&sys_id, st) in &snap.system_states {
-                    let sec = ctx
-                        .sde
-                        .solar_systems
-                        .get(&sys_id)
-                        .map(|s| s.security_status)
-                        .unwrap_or(1.0);
-                    if sec <= 0.0 && sys_id < 31_000_000 {
+                    if is_dbs_ess_eligible_system(&ctx.sde, sys_id) {
                         entries.push((
                             PyRep::Integer(i64::from(sys_id)),
                             PyRep::Real(st.dbs_multiplier),
@@ -243,13 +249,7 @@ pub async fn handle(
                 }
                 if entries.is_empty() {
                     if let Some(sys_id) = session.solar_system_id {
-                        let sec = ctx
-                            .sde
-                            .solar_systems
-                            .get(&sys_id)
-                            .map(|s| s.security_status)
-                            .unwrap_or(1.0);
-                        if sec <= 0.0 && sys_id < 31_000_000 {
+                        if is_dbs_ess_eligible_system(&ctx.sde, sys_id) {
                             entries.push((PyRep::Integer(i64::from(sys_id)), PyRep::Real(1.35)));
                         }
                     }
@@ -272,13 +272,7 @@ pub async fn handle(
             let entries = ctx.db.with_snapshot(|snap| {
                 let mut dict = Vec::new();
                 for (&sys_id, st) in &snap.system_states {
-                    let sec = ctx
-                        .sde
-                        .solar_systems
-                        .get(&sys_id)
-                        .map(|s| s.security_status)
-                        .unwrap_or(1.0);
-                    if sec <= 0.0 && sys_id < 31_000_000 {
+                    if is_dbs_ess_eligible_system(&ctx.sde, sys_id) {
                         let pulse_st = crate::services::space_destiny::get_ess_reserve_pulses(snap, sys_id);
                         let unlocked_until = pulse_st.unlocked_until_unix.max(
                             snap.combat_crimewatch_state
@@ -890,4 +884,44 @@ pub(crate) async fn spawn_command_nodes_for_hub(ctx: &ServerContext, hub_id: i64
 
 #[cfg(test)] #[path = "sov_warzone_dynamic_tests.rs"] mod sov_warzone_dynamic_tests;
 #[cfg(test)] #[path = "sov_warzone_dynamic_edges2_tests.rs"] mod sov_warzone_dynamic_edges2_tests;
+
+#[cfg(test)]
+mod location_classification_regression_tests {
+    use super::*;
+
+    fn real_v24_sde() -> eve_sde::SdeRegistry {
+        if let Some(sde) = crate::with_default_sde_db_path(|def| {
+            def.exists()
+                .then(|| eve_sde::SdeRegistry::open(def).expect("open default V24 evomu_sde.sqlite"))
+        }) {
+            return sde;
+        }
+        let mut dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for _ in 0..6 {
+            let candidate = dir.join("data/evomu_sde.sqlite");
+            if candidate.exists() {
+                return eve_sde::SdeRegistry::open(&candidate).expect("open V24 evomu_sde.sqlite");
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+        panic!("data/evomu_sde.sqlite not found");
+    }
+
+    #[test]
+    fn dbs_ess_eligibility_preserves_legacy_v24_system_set() {
+        let sde = real_v24_sde();
+        assert!(!is_dbs_ess_eligible_system(&sde, 30_000_142)); // HighSec
+        assert!(!is_dbs_ess_eligible_system(&sde, 30_002_086)); // LowSec
+        assert!(is_dbs_ess_eligible_system(&sde, 30_004_759));  // NullSec
+        assert!(is_dbs_ess_eligible_system(&sde, 30_000_021));  // Pochven (preserved)
+        assert!(is_dbs_ess_eligible_system(&sde, 30_100_000));  // Zarzakh (preserved)
+        assert!(is_dbs_ess_eligible_system(&sde, 30_000_420));  // Special UUA-F4 (preserved)
+        assert!(!is_dbs_ess_eligible_system(&sde, 31_000_001)); // Wormhole
+        assert!(!is_dbs_ess_eligible_system(&sde, 32_000_001)); // Abyssal
+        assert!(!is_dbs_ess_eligible_system(&sde, 34_000_001)); // Void V-001
+        assert!(!is_dbs_ess_eligible_system(&sde, 36_000_001)); // Void GPMS-01
+    }
+}
 

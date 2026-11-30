@@ -21,6 +21,7 @@ pub use eve_db::LpRewardLogEntry;
 use eve_db::{InventoryFlag, IskCents};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::is_structure_id;
 use eve_sde::TypeId;
 use std::collections::HashMap;
 
@@ -155,7 +156,7 @@ fn corp_lp_flag_take_authorized(is_ceo: bool, roles: u64, flag: InventoryFlag) -
 /// (`60_015_187`) additionally hosts the Angel Cartel (`1_000_138`, `1_000_436`) and Guristas
 /// (`1_000_127`, `1_000_437`) pirate insurgency LP stores.
 pub fn station_hosted_lp_corps(sde: &eve_sde::SdeRegistry, delivery_loc_id: i64) -> Vec<i64> {
-    if delivery_loc_id >= 1_000_000_000_000
+    if is_structure_id(delivery_loc_id)
         || !crate::services::station_structure::npc_station_offers_service(sde, delivery_loc_id, 25)
     {
         return Vec::new();
@@ -1091,7 +1092,7 @@ pub fn handle(
                 Err(e) => return Some(Err(e)),
             };
             if let Some(dock_id) = session.station_id.or(session.structure_id) {
-                if dock_id < 1_000_000_000_000
+                if !is_structure_id(dock_id)
                     && !crate::services::station_structure::npc_station_offers_service(&ctx.sde, dock_id, 25)
                 {
                     return Some(Err(BridgeRpcError {

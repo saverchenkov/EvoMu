@@ -28,6 +28,9 @@ use crate::services::pve_dungeon_editor::{
 };
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::{
+    classify_system, is_wormhole_system, SystemClass, SOLAR_SYSTEM_ID_MIN,
+};
 use eve_sde::{SdeRegistry, SolarSystemId, TypeId};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -111,6 +114,13 @@ pub fn eligible_ice_belts(sde: &SdeRegistry, displayed_sec: f64) -> Vec<(u32, f6
     out
 }
 
+fn is_excluded_ice_belt_space(sde: &SdeRegistry, sys_id: SolarSystemId) -> bool {
+    matches!(
+        classify_system(sde, sys_id),
+        SystemClass::Wormhole(_) | SystemClass::Abyssal | SystemClass::Void
+    )
+}
+
 /// Picks the ice-belt dungeon for `sys_id` when `sys_id` is a designated ice system with a regional
 /// SDE ice-belt layout (`resolve_regional_ice_belt`).
 ///
@@ -118,7 +128,9 @@ pub fn eligible_ice_belts(sde: &SdeRegistry, displayed_sec: f64) -> Vec<(u32, f6
 /// `tick_ice_belt_respawn_sync`) expose an ice belt; non-designated systems (including Jita) and
 /// wormhole/abyssal/unbacked systems receive none.
 pub fn ice_belt_dungeon_for_system(ctx: &ServerContext, sys_id: SolarSystemId) -> Option<u32> {
-    if sys_id >= 31_000_000 || !crate::services::mining_sites::is_designated_ice_system(sys_id) {
+    if is_excluded_ice_belt_space(&ctx.sde, sys_id)
+        || !crate::services::mining_sites::is_designated_ice_system(sys_id)
+    {
         return None;
     }
     let Ok(site) = crate::services::mining_sites::resolve_regional_ice_belt(&ctx.sde, sys_id)?
@@ -412,8 +424,7 @@ fn is_wormhole_mining_system(
     sys: &eve_sde::SolarSystem,
 ) -> (bool, Option<u8>) {
     let wh_class_opt = system_wormhole_class_opt(sde, sys);
-    let is_wh = (31_000_000..32_000_000).contains(&sys_id)
-        || wh_class_opt.is_some_and(|c| matches!(c, 1..=6 | 12..=18));
+    let is_wh = is_wormhole_system(sde, sys_id);
     (is_wh, wh_class_opt)
 }
 
@@ -1263,7 +1274,7 @@ pub async fn handle(
             } else {
                 args.first()
                     .and_then(|a| a.as_i64())
-                    .filter(|&id| id > 0 && id < 30_000_000)
+                    .filter(|&id| id > 0 && id < i64::from(SOLAR_SYSTEM_ID_MIN))
             };
             let sys_opt =
                 crate::services::operations_manager::resolve_operation_spawnpoint_solar_system(
@@ -1926,3 +1937,47 @@ pub(crate) const RPCS: &[RpcEntry] = &[
 #[cfg(test)]
 #[path = "pve_dungeon_cache_tests.rs"]
 mod pve_dungeon_cache_tests;
+
+#[cfg(test)]
+mod location_classification_regression_tests {
+    use super::*;
+
+    fn real_v24_sde() -> SdeRegistry {
+        if let Some(sde) = crate::with_default_sde_db_path(|def| {
+            def.exists()
+                .then(|| SdeRegistry::open(def).expect("open default V24 evomu_sde.sqlite"))
+        }) {
+            return sde;
+        }
+        let mut dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for _ in 0..6 {
+            let candidate = dir.join("data/evomu_sde.sqlite");
+            if candidate.exists() {
+                return SdeRegistry::open(&candidate).expect("open V24 evomu_sde.sqlite");
+            }
+            if !dir.pop() {
+                break;
+            }
+        }
+        panic!("data/evomu_sde.sqlite not found");
+    }
+
+    #[test]
+    fn ice_belt_space_exclusion_and_wh_mining_preserve_v24_boundaries() {
+        let sde = real_v24_sde();
+        assert!(!is_excluded_ice_belt_space(&sde, 30_000_142)); // HighSec
+        assert!(!is_excluded_ice_belt_space(&sde, 30_000_021)); // Pochven (< 31M)
+        assert!(!is_excluded_ice_belt_space(&sde, 30_100_000)); // Zarzakh (< 31M)
+        assert!(!is_excluded_ice_belt_space(&sde, 30_000_420)); // Special (< 31M)
+        assert!(is_excluded_ice_belt_space(&sde, 31_000_001));  // Wormhole
+        assert!(is_excluded_ice_belt_space(&sde, 32_000_001));  // Abyssal
+        assert!(is_excluded_ice_belt_space(&sde, 34_000_001));  // Void V-001
+        assert!(is_excluded_ice_belt_space(&sde, 36_000_001));  // Void GPMS-01
+
+        let get = |id: u32| sde.solar_systems.get(&id).expect("v24 system");
+        assert!(is_wormhole_mining_system(&sde, 31_000_001, get(31_000_001)).0);
+        assert!(!is_wormhole_mining_system(&sde, 30_000_021, get(30_000_021)).0);
+        assert!(!is_wormhole_mining_system(&sde, 32_000_001, get(32_000_001)).0);
+        assert!(!is_wormhole_mining_system(&sde, 34_000_001, get(34_000_001)).0);
+    }
+}
