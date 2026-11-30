@@ -2192,8 +2192,9 @@ def run_tests(root, sdir, timeout, attest_dir=None, base="main", full_workspace=
         _release_cargo_test_slot(slot_fh)
     santa_banner = out.count("This application has been blocked from executing")
     sigkill_hits = len(re.findall(r"signal: 9, SIGKILL", out))
-    # Santa kills binaries at exec before tests start; SIGKILL after `Running unittests`/`Running tests/` is macOS OOM.
-    santa = santa_banner if (santa_banner > 0 or _TESTS_STARTED_RE.search(out)) else sigkill_hits
+    # Santa kills binaries at exec before tests start (`rc != 0`); passing runs (`rc == 0`) or SIGKILL after
+    # `Running unittests`/`Running tests/` (macOS OOM) are not Santa exec blocks.
+    santa = santa_banner if (santa_banner > 0 or rc == 0 or _TESTS_STARTED_RE.search(out)) else sigkill_hits
     passed, failed = _parse_test_counts(out)
     killed = rc < 0
     is_infra = bool(infra_error and failed == 0 and not non_test_failure and not killed)

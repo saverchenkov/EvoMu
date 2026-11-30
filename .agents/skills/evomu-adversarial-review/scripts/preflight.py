@@ -495,14 +495,14 @@ def increment_size(root):
     return files, lines
 
 
-def lint_increment_size(root, claims_path=None):
+def lint_increment_size(root, claims_path=None, size=None):
     """Report-only increment-size check (PROC-12, amended 2026-11-30: size cap removed for all tracks).
 
     Computes unmerged diff size against trunk (`origin/main` or `main`), gracefully accepts/ignores
     legacy `EVOMU_ALLOW_LARGE_INCREMENT` env vars and `increment-size:` claims directives, and
     never emits a blocking violation.
     """
-    _ = increment_size(root)
+    _ = increment_size(root) if size is None else size
     _ = os.environ.get("EVOMU_ALLOW_LARGE_INCREMENT")
     if claims_path and os.path.exists(claims_path):
         try:
@@ -553,7 +553,7 @@ def lint_merge_conflicts_and_docs(root, added):
     return out
 
 
-def run_early_gate(root, base, added, claims_path, early_only=False):
+def run_early_gate(root, base, added, claims_path, early_only=False, inc_size=None):
     violations = []
 
     # 0. Merge conflict markers and contradictory S-10 doc counts
@@ -622,7 +622,7 @@ def run_early_gate(root, base, added, claims_path, early_only=False):
     violations += lint_new_test_files(root, base)
 
     # 2d'. Unmerged diff size vs trunk (PROC-12: report-only as of 2026-11-30; never blocks)
-    violations += lint_increment_size(root, claims_path)
+    violations += lint_increment_size(root, claims_path, size=inc_size)
 
     # 2e. Client RPC & notification contract suite integrity check
     contract_test_rel = "crates/eve-server/tests/it/rpc_client_contracts.rs"
@@ -715,10 +715,10 @@ def main():
     # Early Sanity Gate: detect P0 violations in < 1 second BEFORE running 30+ minutes of cargo test
     base = find_base(root)
     added = collect_added_lines(root, base)
-    rpc_block, hard_all, all_viol, have_client, early_violations = run_early_gate(
-        root, base, added, a.claims, early_only=a.early_only
-    )
     inc_size = increment_size(root)
+    rpc_block, hard_all, all_viol, have_client, early_violations = run_early_gate(
+        root, base, added, a.claims, early_only=a.early_only, inc_size=inc_size
+    )
     inc_report = format_increment_size_report(inc_size)
     if inc_size is not None:
         safe_print("[preflight] increment size (info only): %d files / %d changed lines" % inc_size)

@@ -3175,6 +3175,22 @@ fn t() {
             self.assertEqual(v_oom, "ERROR")
             self.assertEqual(so_oom["blocking_findings"], [])
 
+            # 6b. Passing Python unittest mentioning `signal: 9, SIGKILL` in test logs must NOT count as santa_blocks
+            py_cmd = [[sys.executable, "-m", "unittest", "discover", "-s", ".agents/skills/evomu-adversarial-review/tests"]]
+            py_out = (
+                "[review] mocked output (signal: 9, SIGKILL) inside unit test\n"
+                "----------------------------------------------------------------------\n"
+                "Ran 40 tests in 1.000s\n\nOK\n"
+            )
+            with mock.patch.object(run_review, "derive_affected_test_commands", return_value=py_cmd), \
+                 mock.patch.object(run_review, "_acquire_cargo_test_slot", return_value=None), \
+                 mock.patch.object(run_review, "_release_cargo_test_slot"), \
+                 mock.patch.object(run_review, "sh", return_value=(0, py_out)):
+                _, tm_py = run_review.run_tests(tmp, sdir, 60, base="HEAD")
+            self.assertEqual(tm_py["exit"], 0)
+            self.assertEqual(tm_py["passed"], 40)
+            self.assertEqual(tm_py["santa_blocks"], 0)
+
         # 7. Process-group termination on timeout in `sh()`
         rc_to, out_to = run_review.sh([sys.executable, "-c", "import time; time.sleep(5)"], REPO_ROOT, timeout=0.2)
         self.assertEqual(rc_to, 124)
