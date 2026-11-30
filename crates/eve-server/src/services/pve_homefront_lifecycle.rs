@@ -7,12 +7,17 @@ use crate::services::pve_content_providers::{
     build_default_slim_meta_from_sde, ActivationBallSink,
 };
 use crate::services::pve_homefront_sites::{
+    allocate_next_homefront_instance_id_in_snap, build_runtime_record_in_snap,
+    is_highsec_empire_system, next_available_homefront_slot_idx_in_snap,
     resolve_runtime_record_in_snap, select_homefront_site_records, HOMEFRONT_ACCEL_GATE_TYPE_ID,
     HOMEFRONT_BEACON_TYPE_ID,
 };
 use crate::services::pve_special_sites::PveSpecialSitesRegistry;
+use crate::services::pve_special_sites_ops::{
+    resolve_homefront_archetype_blueprint, resolve_sde_homefront_templates_for_system,
+};
 use crate::system_actor::{SystemHandle, SystemRegistry};
-use eve_db::{HomefrontRuntimeRecord, WorldRepository, WorldStateSnapshot};
+use eve_db::{HomefrontRuntimeRecord, HomefrontSiteRecord, WorldRepository, WorldStateSnapshot};
 use eve_destiny::{Ball, CombatState, MovementMode};
 use eve_sde::{SdeRegistry, SolarSystemId};
 use glam::DVec3;
@@ -43,6 +48,130 @@ pub(crate) fn seed_homefront_records_for_system_in_reg(
     }
     let records = select_homefront_site_records(sde, sys_id);
     reg.homefront_sites.insert(sys_id, records);
+}
+
+/// Reseeds replacement Homefront sites in `sys_id` up to `target_count` using monotonically
+/// allocated `snap.dungeon_runtime.next_instance_id` after completed/failed site cleanup.
+pub(crate) fn reseed_homefront_sites_for_system_in_snap(
+    snap: &mut WorldStateSnapshot,
+    sde: &SdeRegistry,
+    sys_id: SolarSystemId,
+    target_count: usize,
+) -> Vec<HomefrontRuntimeRecord> {
+    if !is_highsec_empire_system(sde, sys_id) {
+        return Vec::new();
+    }
+    let templates = resolve_sde_homefront_templates_for_system(sde, sys_id);
+    if templates.is_empty() {
+        return Vec::new();
+    }
+
+    // Materialize surviving unmaterialized siblings before slot indices shift.
+    let sibling_ids: Vec<i64> = snap
+        .pve_special_sites
+        .homefront_sites
+        .get(&sys_id)
+        .map(|list| {
+            list.iter()
+                .filter(|s| {
+                    !s.completed
+                        && !snap
+                            .dungeon_runtime
+                            .homefront_runtimes
+                            .contains_key(&s.instance_id)
+                })
+                .map(|s| s.instance_id)
+                .collect()
+        })
+        .unwrap_or_default();
+    for sib_id in sibling_ids {
+        let _ = resolve_runtime_record_in_snap(snap, sde, sib_id);
+    }
+
+    let active_in_sites: Vec<i64> = snap
+        .pve_special_sites
+        .homefront_sites
+        .get(&sys_id)
+        .map(|list| {
+            list.iter()
+                .filter(|s| {
+                    !s.completed
+                        && snap
+                            .dungeon_runtime
+                            .homefront_runtimes
+                            .get(&s.instance_id)
+                            .is_none_or(|rt| !rt.completed && !rt.failed)
+                })
+                .map(|s| s.instance_id)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut existing_dungeons: Vec<u32> = snap
+        .pve_special_sites
+        .homefront_sites
+        .get(&sys_id)
+        .map(|list| {
+            list.iter()
+                .filter(|s| active_in_sites.contains(&s.instance_id))
+                .map(|s| s.dungeon_id)
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut active_count = active_in_sites.len();
+    for rt in snap.dungeon_runtime.homefront_runtimes.values() {
+        if rt.solar_system_id == sys_id
+            && !rt.completed
+            && !rt.failed
+            && !active_in_sites.contains(&rt.instance_id)
+        {
+            active_count += 1;
+            existing_dungeons.push(rt.blueprint.dungeon_id);
+        }
+    }
+
+    let mut seeded = Vec::new();
+    while active_count < target_count {
+        let slot_idx = next_available_homefront_slot_idx_in_snap(snap, sys_id);
+        let instance_id = allocate_next_homefront_instance_id_in_snap(snap);
+        let base_idx = ((sys_id as usize).wrapping_add(instance_id.unsigned_abs() as usize))
+            % templates.len();
+        let chosen = (0..templates.len())
+            .map(|off| &templates[(base_idx + off) % templates.len()])
+            .find(|t| !existing_dungeons.contains(&t.dungeon_id))
+            .unwrap_or(&templates[base_idx]);
+        let bp = resolve_homefront_archetype_blueprint(
+            sde,
+            chosen.dungeon_id,
+            &chosen.dungeon_name,
+            sys_id,
+            chosen.difficulty,
+        );
+        let site_rec = HomefrontSiteRecord {
+            instance_id,
+            dungeon_id: chosen.dungeon_id,
+            dungeon_name: chosen.dungeon_name.clone(),
+            solar_system_id: sys_id,
+            optimal_fleet_size: bp.optimal_fleet_size,
+            base_pilot_isk: bp.base_pilot_isk,
+            completed: false,
+            reward_paid_isk: 0,
+            boss_npc_ball_id: 1_897_700_000 + instance_id,
+            boss_type_id: bp.dispatch_commander_type_id,
+        };
+        snap.pve_special_sites
+            .homefront_sites
+            .entry(sys_id)
+            .or_default()
+            .push(site_rec.clone());
+        let rt_rec = build_runtime_record_in_snap(snap, sde, &site_rec, slot_idx);
+        snap.dungeon_runtime
+            .homefront_runtimes
+            .insert(instance_id, rt_rec.clone());
+        existing_dungeons.push(chosen.dungeon_id);
+        seeded.push(rt_rec);
+        active_count += 1;
+    }
+    seeded
 }
 
 fn outer_entry_tethered_combat_state() -> CombatState {
