@@ -2961,7 +2961,7 @@ class TestSpeedupOptimizations(unittest.TestCase):
                 "MultiAdd",
                 "UserError('CustomInfo', {'info': 'QuantumCoreRequired: Ship fitting service is disabled at structure 1001897528498 until its Quantum Core is online'})",
                 "Miner I fits into high power slot",
-                "",
+                "([777001], 2002, 27)",
                 {
                     "session": {"charid": 90000001, "structureid": 1001897528498},
                     "structures_state": {

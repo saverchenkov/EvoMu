@@ -9012,7 +9012,7 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
                 },
             },
         }
-        self._assert_verified({"service": "dogmaIM", "method": "MultiAdd", "error": "UserError('CannotUseFittingInStructureWithoutDeed', {'structureName': 'Hub'})"}, nocore_state, expected_key="QuantumCoreRequired")
+        self._assert_verified({"service": "dogmaIM", "method": "MultiAdd", "args": "([777001], 2002, 27)", "error": "UserError('CannotUseFittingInStructureWithoutDeed', {'structureName': 'Hub'})"}, nocore_state, expected_key="QuantumCoreRequired")
         self._assert_verified({"service": "repairSvc", "method": "RepairItemsInStructure", "error": "UserError('CannotRepairInStructureWithoutDeed', {'structureName': 'Hub'})"}, nocore_state, expected_key="QuantumCoreRequired")
         self._assert_verified({"service": "marketQuote", "method": "PlaceOrder", "error": "UserError('StructureServiceUnavailable', {'serviceName': 'Market'})"}, nocore_state, expected_key="StructureServiceUnavailable")
         self._assert_verified(
@@ -10181,6 +10181,269 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
                 },
             )
         )
+
+    def test_r9_findings_industry_invbroker_market_fuel_weapons_and_p2(self):
+        """Regression tests for BF-1539-T3D-R9-01..04 and R9 P2 hardenings."""
+        nocore_id = 1001000001002
+        healthy_id = 1001000001001
+        unanchored_id = 1001000001099
+        jita_id = 60003760
+        structures = {
+            str(nocore_id): {
+                "structure_id": nocore_id,
+                "type_id": 35832,
+                "group_id": 1657,
+                "solar_system_id": 30004759,
+                "state": "NoCore",
+                "state_id": 101,
+                "quantum_core_installed": False,
+                "online_services": [],
+                "docking_allowed": True,
+            },
+            str(healthy_id): {
+                "structure_id": healthy_id,
+                "type_id": 35832,
+                "group_id": 1657,
+                "solar_system_id": 30004759,
+                "state": "ShieldVulnerable",
+                "state_id": 110,
+                "quantum_core_installed": True,
+                "online_services": ["market", "fitting", "industry", "cloning"],
+                "docking_allowed": True,
+            },
+            str(unanchored_id): {
+                "structure_id": unanchored_id,
+                "type_id": 35832,
+                "group_id": 1657,
+                "solar_system_id": 30004759,
+                "state": "Unanchored",
+                "state_id": 100,
+                "quantum_core_installed": False,
+            },
+        }
+        docked_nocore = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "structureid": nocore_id, "shipid": 2002},
+            "structures_state": {"current_structure_id": nocore_id, "solar_system_id": 30004759, "structures_by_id": structures},
+        }
+        docked_jita = {
+            "session": {"charid": 42, "solarsystemid": 30000142, "stationid": jita_id, "shipid": 2002},
+            "structures_state": {"solar_system_id": 30004759, "structures_by_id": structures},
+        }
+        in_space_selected_nocore = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {
+                "in_space": True,
+                "solar_system_id": 30004759,
+                "selected_item": {"item_id": nocore_id, "type_id": 35832, "category_id": 65},
+                "active_target_id": nocore_id,
+                "nearby_balls": [{"item_id": nocore_id, "type_id": 35832, "category_id": 65, "distance_m": 15000.0}],
+            },
+            "structures_state": {"solar_system_id": 30004759, "structures_by_id": structures},
+        }
+
+        # BF-1539-T3D-R9-01: industryManager CompleteJob/CompleteManyJobs/CancelJob fail closed everywhere;
+        # InstallJob fails closed in space and against explicit NPC station or healthy remote facilityID
+        for svc, meth, args_s in (
+            ("industryManager", "CompleteJob", "(9001,)"),
+            ("industryManager", "CompleteManyJobs", "([9001],)"),
+            ("industryManager", "CancelJob", "(9001,)"),
+            ("industryManager", "InstallJob", f"({{'facilityID': {jita_id}, 'blueprintTypeID': 687}},)"),
+            ("industryManager", "InstallJob", f"(KeyVal(facilityID={jita_id}, blueprintTypeID=687),)"),
+            ("industryManager", "InstallJob", f"(77701, 687, 1, 1, {jita_id})"),
+            ("industryManager", "InstallJob", f"({{'facilityID': {healthy_id}, 'blueprintTypeID': 687}},)"),
+        ):
+            for state_label, st_obj in (("docked_nocore", docked_nocore), ("in_space", in_space_selected_nocore)):
+                for e_key in ("QuantumCoreRequired", "StructureNotOperational", "StructureServiceUnavailable", "StructureServiceAccessDenied"):
+                    self.assertFalse(
+                        self.oracle.is_expected_user_error(
+                            {"service": svc, "method": meth, "args": args_s, "error": f"UserError('{e_key}', {{}})"},
+                            "",
+                            ui_state=st_obj,
+                        ),
+                        f"{svc}.{meth} {args_s} in {state_label} falsely exempted {e_key}",
+                    )
+        # InstallJob in space even pointing to NoCore Citadel fails closed (NotDocked)
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "industryManager", "method": "InstallJob", "args": f"({{'facilityID': {nocore_id}}},)", "error": "UserError('StructureServiceUnavailable', {})"},
+                "",
+                ui_state=in_space_selected_nocore,
+            )
+        )
+        # Valid InstallJob docked at NoCore OR docked in Jita remotely targeting NoCore verifies cleanly
+        self._assert_verified(
+            {"service": "industryManager", "method": "InstallJob", "args": "({'blueprintTypeID': 687},)", "error": "UserError('StructureServiceUnavailable', {})"},
+            docked_nocore,
+            expected_key="StructureServiceUnavailable",
+        )
+        self._assert_verified(
+            {"service": "industryManager", "method": "InstallJob", "args": f"(77701, 687, 1, 1, {nocore_id})", "error": "UserError('StructureServiceUnavailable', {})"},
+            docked_jita,
+            expected_key="StructureServiceUnavailable",
+        )
+
+        # BF-1539-T3D-R9-02: invbroker Add 2-arg, invalid flags 1..3, MergeItemsIntoContainers, 2-arg MultiAdd non-modules fail closed;
+        # auto-fit 0, rig 92, service 164, and 2-arg MultiAdd of confirmed category 7/32 modules verify cleanly
+        bad_inv_calls = (
+            ("invbroker", "Add", "(777001, 2002)"),
+            ("invbroker", "Add", "(777001, 2002, 1)"),
+            ("invbroker", "Add", "(777001, 2002, 2)"),
+            ("invbroker", "Add", "(777001, 2002, 3)"),
+            ("invbroker", "MergeItemsIntoContainers", "(777001, 2002)"),
+            ("invbroker", "MergeItemsIntoContainers", "(777001, 2002, 27)"),
+            ("invbroker", "MergeItemsIntoContainers", "(777001, 2002, 0)"),
+            ("invbroker", "MultiAdd", "([777001], 2002)"),
+        )
+        for svc, meth, args_s in bad_inv_calls:
+            for e_key in ("QuantumCoreRequired", "CannotUseFittingInStructureWithoutDeed", "StructureNotOperational", "StructureServiceUnavailable", "StructureServiceAccessDenied"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": svc, "method": meth, "args": args_s, "error": f"UserError('{e_key}', {{}})"},
+                        "",
+                        ui_state=docked_nocore,
+                    ),
+                    f"{svc}.{meth} {args_s} falsely exempted {e_key} without fitting confirmation",
+                )
+        for non_mod_cat in (4, 6, 8, 18):
+            non_mod_state = dict(docked_nocore)
+            non_mod_state["inventory_state"] = {"item_metadata_by_id": {"777001": {"category_id": non_mod_cat}}}
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "invbroker", "method": "MultiAdd", "args": "([777001], 2002)", "error": "UserError('QuantumCoreRequired', {})"},
+                    "",
+                    ui_state=non_mod_state,
+                )
+            )
+        mod_state = dict(docked_nocore)
+        mod_state["inventory_state"] = {"item_metadata_by_id": {"777001": {"category_id": 7}}}
+        self._assert_verified(
+            {"service": "invbroker", "method": "MultiAdd", "args": "([777001], 2002)", "error": "UserError('QuantumCoreRequired', {})"},
+            mod_state,
+            expected_key="QuantumCoreRequired",
+        )
+        for fit_flag, ue_key in ((0, "CannotUseFittingInStructureWithoutDeed"), (92, "CannotUseFittingInStructureWithoutDeed"), (164, "QuantumCoreRequired")):
+            self._assert_verified(
+                {"service": "invbroker", "method": "Add", "args": f"(777001, 2002, {fit_flag})", "error": f"UserError('{ue_key}', {{}})"},
+                docked_nocore,
+                expected_key="QuantumCoreRequired",
+            )
+
+        # BF-1539-T3D-R9-03: Market order RPCs respect explicit stationID / fail closed on ModifyOrder & mismatched BuyMultipleItems/PlaceMultiSellOrder
+        for svc, meth, args_s in (
+            ("marketProxy", "PlaceBuyOrder", f"({jita_id}, 34, 5.0, 10)"),
+            ("marketProxy", "PlaceBuyOrder", f"({healthy_id}, 34, 5.0, 10)"),
+            ("marketProxy", "PlaceOrder", f"({jita_id}, 34, 5.0, 10)"),
+            ("marketProxy", "PlaceCharOrder", f"({jita_id}, 34, 5.0, 10)"),
+            ("marketProxy", "BuyMultipleItems", f"({jita_id}, [(34, 1)])"),
+            ("marketProxy", "BuyMultipleItems", f"({healthy_id}, [(34, 1)])"),
+            ("marketProxy", "PlaceMultiSellOrder", f"([{{'stationID': {jita_id}, 'typeID': 34, 'itemID': 777001, 'price': 5.0, 'quantity': 1}}], False, 14)"),
+            ("marketProxy", "ModifyOrder", "(9001, 10.0)"),
+        ):
+            for e_key in ("QuantumCoreRequired", "StructureNotOperational", "StructureServiceUnavailable", "StructureServiceAccessDenied"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": svc, "method": meth, "args": args_s, "error": f"UserError('{e_key}', {{}})"},
+                        "",
+                        ui_state=docked_nocore,
+                    ),
+                    f"Docked remote market {svc}.{meth} {args_s} falsely exempted {e_key}",
+                )
+        # In space: explicit Upwell PlaceBuyOrder / BuyMultipleItems verify; explicit NPC or omitted stationID fails closed
+        self._assert_verified(
+            {"service": "marketProxy", "method": "PlaceBuyOrder", "args": f"({nocore_id}, 34, 5.0, 10)", "error": "UserError('StructureServiceUnavailable', {})"},
+            in_space_selected_nocore,
+            expected_key="StructureServiceUnavailable",
+        )
+        self._assert_verified(
+            {"service": "marketProxy", "method": "BuyMultipleItems", "args": f"({nocore_id}, [(34, 1)])", "error": "UserError('StructureServiceUnavailable', {})"},
+            in_space_selected_nocore,
+            expected_key="StructureServiceUnavailable",
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "marketProxy", "method": "PlaceBuyOrder", "args": f"({jita_id}, 34, 5.0, 10)", "error": "UserError('StructureServiceUnavailable', {})"},
+                "",
+                ui_state=in_space_selected_nocore,
+            )
+        )
+
+        # BF-1539-T3D-R9-04: AddToFuelBay only Unanchored (100) for StructureNotOperational, never NoCore & never StructureServiceUnavailable;
+        # structureWeapons.LockTarget never confuses victim args[0] with piloted structure; CmdAttack allows NotOperational only when piloting NoCore structure
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structure", "method": "AddToFuelBay", "args": f"({nocore_id}, 4247, 100)", "error": "UserError('StructureNotOperational', {})"},
+                "",
+                ui_state=docked_nocore,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structure", "method": "AddToFuelBay", "args": f"({unanchored_id}, 4247, 100)", "error": "UserError('StructureServiceUnavailable', {})"},
+                "",
+                ui_state=in_space_selected_nocore,
+            )
+        )
+        self._assert_verified(
+            {"service": "structure", "method": "AddToFuelBay", "args": f"({unanchored_id}, 4247, 100)", "error": "UserError('StructureNotOperational', {})"},
+            in_space_selected_nocore,
+            expected_key="StructureNotOperational",
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureWeapons", "method": "LockTarget", "args": f"({nocore_id},)", "error": "UserError('StructureNotOperational', {})"},
+                "",
+                ui_state={"session": {"charid": 42, "solarsystemid": 30004759, "shipid": healthy_id}, "space": {"in_space": True, "solar_system_id": 30004759}, "structures_state": {"structures_by_id": structures}},
+            )
+        )
+        pilot_nocore_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": nocore_id},
+            "space": {"in_space": True, "solar_system_id": 30004759},
+            "structures_state": {"structures_by_id": structures},
+        }
+        self._assert_verified(
+            {"service": "structureWeapons", "method": "CmdAttack", "args": "(99001,)", "error": "UserError('StructureNotOperational', {})"},
+            pilot_nocore_state,
+            expected_key="StructureNotOperational",
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureWeapons", "method": "CmdAttack", "args": "(99001,)", "error": "UserError('StructureServiceUnavailable', {})"},
+                "",
+                ui_state=pilot_nocore_state,
+            )
+        )
+
+        # R9 P2 checks: Keepstar unindexed ID fails closed; CloneJump not-online clone bay fails closed on ACL denial; empty method+action fails closed
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDeployment", "method": "Anchor", "args": "(35834,)", "error": "UserError('KeepstarPerSystemLimit', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                    "space": {"in_space": True, "solar_system_id": 30004759},
+                    "structures_state": {"solar_system_id": 30004759, "xlarge_citadel_ids_in_system": [1009999999999], "structures_by_id": {}},
+                },
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "jumpCloneSvc", "method": "CloneJump", "args": "(1,)", "error": "UserError('StructureServiceAccessDenied', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "solarsystemid": 30004759, "structureid": healthy_id},
+                    "structures_state": {"solar_system_id": 30004759, "structures_by_id": {str(healthy_id): {**structures[str(healthy_id)], "online_services": []}}},
+                },
+            )
+        )
+        for e_key in ("StructureNotOperational", "StructureServiceAccessDenied", "StructureServiceUnavailable"):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"error": f"UserError('{e_key}', {{}})"},
+                    "",
+                    ui_state=docked_nocore,
+                    action={},
+                )
+            )
 
 
 if __name__ == "__main__":
