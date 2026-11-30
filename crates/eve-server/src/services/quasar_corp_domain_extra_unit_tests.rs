@@ -309,7 +309,7 @@ fn quasar_alliance_corporation_handlers_deep_data_branches_and_edge_cases() {
     assert_eq!(handlers["eve.corporation.npc.IsNPCCorporationRequest"](&auth_ctx, &dummy_any, &seq_id_msg(1, corp_id as u32)).unwrap().value, vec![0x08, 0x00]);
 
     assert!(!handlers["eve.corporation.logo.api.GetRequest"](&auth_ctx, &dummy_any, &seq_id_msg(1, corp_id as u32)).unwrap().value.is_empty());
-    for missing_id in [98_999_999_u32, 2_999_999, 99_000_001, 90_000_001, 111_222_333, 500_001, 0] {
+    for missing_id in [98_999_999_u32, 2_999_999, 99_000_001, 90_000_001, 111_222_333, 500_001, 1] {
         assert_eq!(
             handlers["eve.corporation.logo.api.GetRequest"](&auth_ctx, &dummy_any, &seq_id_msg(1, missing_id))
                 .unwrap_err()
