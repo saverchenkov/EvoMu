@@ -7,6 +7,7 @@ use crate::router::notify_registry::{
     push_typed_session_notification, OnDroneSettingChanged, OnDroneStateChange,
 };
 use eve_destiny::{Ball, MovementMode};
+use eve_sde::classification::is_player_corporation;
 
 impl DroneSpaceState {
     fn evaluated_drone_attribute(&self, ctx: &ServerContext, attr_id: u16) -> Option<f64> {
@@ -263,7 +264,7 @@ fn validate_tractor_ownership_and_range_readonly(
     let same_corp_or_fleet = ctx.db.with_snapshot(|snap| {
         let c1 = snap.characters.get(&char_id).map(|c| c.corporation_id);
         let c2 = snap.characters.get(&wreck_owner).map(|c| c.corporation_id);
-        let same_corp = c1.is_some() && c1 == c2 && c1.unwrap_or(0) > 2_000_000;
+        let same_corp = c1 == c2 && c1.is_some_and(|cid| is_player_corporation(&ctx.sde, cid));
         let same_fleet = snap
             .fleets
             .values()

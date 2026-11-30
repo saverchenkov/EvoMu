@@ -7,6 +7,7 @@ use crate::router::ServerContext;
 pub use eve_db::PersistedSovState as SovRuntimeState;
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::{is_npc_corporation, is_player_corporation};
 use std::collections::HashMap;
 
 /// SDE Type ID for Orbital Skyhook.
@@ -858,9 +859,7 @@ pub async fn handle(
                     .unwrap_or(0);
                 let corp_record = snap.corporations.get(&corp_id);
                 if corp_id <= 0
-                    || (corp_record.is_none()
-                        && ((1_000_000..2_000_000).contains(&corp_id)
-                            || ctx.sde.npc_corporations.contains_key(&corp_id)))
+                    || (corp_record.is_none() && is_npc_corporation(&ctx.sde, corp_id))
                 {
                     return Err(crate::services::account_services::err(
                         "CorpRoleDenied",
@@ -1240,7 +1239,7 @@ pub fn handle_contract_delete_notif(
         let effective_caller_corp = resolve_contract_caller_corp(snap, char_id, session_corp_id);
         let owner_id = if for_corp { effective_caller_corp } else { char_id };
         if for_corp {
-            if effective_caller_corp < 98_000_000 {
+            if !is_player_corporation(&ctx.sde, effective_caller_corp) {
                 return Err(BridgeRpcError {
                     code: "CrpAccessDenied".into(),
                     message: "Corporation contract notifications require a player corporation".into(),

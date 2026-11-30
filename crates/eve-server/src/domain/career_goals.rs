@@ -5,6 +5,7 @@
 use crate::domain::DomainError;
 use crate::services::quasar_career_goals::{CareerGoalManager, CareerMilestoneDef};
 use eve_db::{IskCents, NpeProgressRecord, WorldStateSnapshot};
+use eve_sde::classification::is_player_corp_id_range;
 use eve_sde::SdeRegistry;
 
 /// Credits ISK, free skill points, and optional EverMarks + wallet journal atomically via
@@ -60,8 +61,8 @@ pub fn credit_character_reward_in_snap(
         (next_bal, ch.free_skill_points, ch.corporation_id)
     };
     // Per AIR Daily Goals wiki semantics, EverMarks earned by a pilot are also mirrored
-    // to their corporation only when in a player corporation (>= 98_000_000), never an NPC corp.
-    if evermarks > 0 && char_corp >= 98_000_000 {
+    // to their corporation only when in a player corporation, never an NPC corp.
+    if evermarks > 0 && is_player_corp_id_range(char_corp) {
         let corp_em = snap.corp_lp_balances.entry((char_corp, 1_000_419)).or_insert(0);
         *corp_em = corp_em.saturating_add(evermarks);
     }

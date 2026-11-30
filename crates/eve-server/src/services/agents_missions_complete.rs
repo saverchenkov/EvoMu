@@ -24,6 +24,7 @@ use eve_db::{
 };
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::is_player_corporation;
 use std::collections::HashMap;
 
 pub(super) async fn handle_mission_complete_action(
@@ -282,7 +283,7 @@ pub(super) async fn handle_mission_complete_action(
             if credited_lp > 0 {
                 let lp_entry = ch.loyalty_points.entry(corp_id).or_insert(0);
                 *lp_entry = lp_entry.saturating_add(credited_lp);
-                if corp_id == crate::services::lp_store_catalog::PARAGON_CORP_ID && ch.corporation_id >= 98_000_000 {
+                if corp_id == crate::services::lp_store_catalog::PARAGON_CORP_ID && is_player_corporation(&ctx.sde, ch.corporation_id) {
                     let c_lp = snap.corp_lp_balances.entry((ch.corporation_id, corp_id)).or_insert(0);
                     *c_lp = c_lp.saturating_add(credited_lp);
                 }

@@ -12,6 +12,7 @@ use eve_proto::quasar::{
     GoogleAny, GoogleTimestamp, QuasarError, QuasarMessage, WireMessage,
 };
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::{classify_owner, OwnerKind};
 use std::collections::HashMap;
 
 pub const SERVICE_GATEWAY_MGR_NAME: &str = SERVICE_GATEWAY_MGR_NAME_STR;
@@ -152,7 +153,7 @@ impl PublicGatewayRouter {
             let db_corp = snap.characters.get(&cid).map(|c| c.corporation_id);
             let active_corp = match (db_corp, session.corporation_id) {
                 (Some(dc), Some(sc)) if sc != dc => {
-                    if (1_000_000..2_000_000).contains(&dc)
+                    if classify_owner(&self.sde, dc) == OwnerKind::NpcCorporation
                         && snap
                             .corporations
                             .get(&sc)

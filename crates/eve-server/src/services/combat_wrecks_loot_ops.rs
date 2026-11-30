@@ -6,6 +6,7 @@ use crate::services::combat_crimewatch::{char_safety_level_in_snap, SafetyLevel}
 use eve_db::{InventoryFlag, InventoryItemRecord};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::{is_npc_corp_id_range, is_player_corporation};
 
 pub(super) async fn handle_loot_all(
     ctx: &ServerContext,
@@ -249,7 +250,7 @@ pub(super) async fn handle_loot_all(
         let is_abandoned = wreck_owner_is_criminal || live_wreck.owner_id == 0 || is_abandoned_rt;
         let c1 = snap.characters.get(&char_id).map(|c| c.corporation_id);
         let c2 = snap.characters.get(&live_wreck.owner_id).map(|c| c.corporation_id);
-        let same_corp = c1.is_some() && c1 == c2 && c1.unwrap_or(0) > 2_000_000;
+        let same_corp = c1 == c2 && c1.is_some_and(|cid| is_player_corporation(&ctx.sde, cid));
         let same_fleet = snap
             .fleets
             .values()
@@ -441,7 +442,6 @@ pub(crate) fn authorize_killmail_read(
     if char_id > 0 && (victim_char_id == char_id || attackers.iter().any(|&(c, _, _)| c == char_id)) {
         return Ok(());
     }
-    let is_npc_corp = |cid: i64| (1_000_000..2_000_000).contains(&cid);
     let caller_corp = session
         .corporation_id
         .filter(|&c| c > 0)
@@ -460,7 +460,7 @@ pub(crate) fn authorize_killmail_read(
         .map(|&(ac, acorp, _)| resolve_corp(ac, acorp))
         .collect();
     if caller_corp > 0
-        && !is_npc_corp(caller_corp)
+        && !is_npc_corp_id_range(caller_corp)
         && (caller_corp == vic_corp || att_corps.contains(&caller_corp))
     {
         return Ok(());
@@ -490,7 +490,7 @@ pub(crate) fn authorize_killmail_read(
             return Ok(());
         }
     }
-    if caller_corp > 0 && !is_npc_corp(caller_corp) {
+    if caller_corp > 0 && !is_npc_corp_id_range(caller_corp) {
         let att_parties: Vec<(i64, Option<i64>)> = attackers
             .iter()
             .zip(att_corps.iter())

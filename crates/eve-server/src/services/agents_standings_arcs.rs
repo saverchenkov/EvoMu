@@ -20,6 +20,7 @@ use crate::router::{NotificationTarget, ServerContext};
 use eve_db::{IskCents, StandingTransactionRecord};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::{classify_owner, OwnerKind};
 use eve_sde::TypeId;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -1215,17 +1216,10 @@ pub(crate) fn is_valid_standing_owner_id(
     if id <= 0 {
         return false;
     }
-    (500_000..=599_999).contains(&id)
-        || (1_000_000..=1_999_999).contains(&id)
-        || (3_000_000..=3_999_999).contains(&id)
-        || (90_000_000..=99_999_999).contains(&id)
-        || (2_100_000_000..=2_129_999_999).contains(&id)
+    classify_owner(&ctx.sde, id) != OwnerKind::Unknown
         || snap.characters.contains_key(&id)
         || snap.corporations.contains_key(&id)
         || snap.alliances.contains_key(&id)
-        || u32::try_from(id).ok().is_some_and(|fid| ctx.sde.factions.contains_key(&fid))
-        || ctx.sde.npc_corporations.contains_key(&id)
-        || ctx.sde.agents.contains_key(&id)
 }
 
 /// Applies a primary faction standing percentage change (`fac_pct`, positive for gain or
