@@ -1439,6 +1439,7 @@ impl SdeRegistry {
             skins: skins.into(),
             graphics: SharedMap::new(),
             derived_caches: SdeDerivedCaches::default(),
+            group_sets_cache: OnceLock::new(),
         };
 
         if let Ok(ind_acts) = registry.load_industry_activities() {

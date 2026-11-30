@@ -1063,7 +1063,7 @@ pub mod arc_serde {
 }
 
 /// Thread-safe, read-only in-memory registry of V24.01 Static Data Export records.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct SdeRegistry {
     #[serde(default)]
     pub db_path: Option<PathBuf>,
@@ -1199,6 +1199,94 @@ pub struct SdeRegistry {
     pub graphics: SharedMap<u32, GraphicIdInfo>,
     #[serde(skip)]
     pub(crate) derived_caches: SdeDerivedCaches,
+    #[serde(skip)]
+    pub(crate) group_sets_cache: OnceLock<classification::SdeGroupSets>,
+}
+
+impl Clone for SdeRegistry {
+    fn clone(&self) -> Self {
+        Self {
+            db_path: self.db_path.clone(),
+            resources: self.resources.clone(),
+            categories: self.categories.clone(),
+            groups: self.groups.clone(),
+            types: self.types.clone(),
+            type_isis_groups: self.type_isis_groups.clone(),
+            variations_by_parent: self.variations_by_parent.clone(),
+            attributes: self.attributes.clone(),
+            effects: self.effects.clone(),
+            races: self.races.clone(),
+            bloodlines: self.bloodlines.clone(),
+            ancestries: self.ancestries.clone(),
+            schools: self.schools.clone(),
+            school_starting_stations: self.school_starting_stations.clone(),
+            school_career_agents: self.school_career_agents.clone(),
+            regions: self.regions.clone(),
+            constellations: self.constellations.clone(),
+            solar_systems: self.solar_systems.clone(),
+            solar_system_factions: self.solar_system_factions.clone(),
+            solar_system_security_classes: self.solar_system_security_classes.clone(),
+            stations: self.stations.clone(),
+            jumps: self.jumps.clone(),
+            stargate_meta: self.stargate_meta.clone(),
+            celestial_count: self.celestial_count,
+            celestials_by_system: self.celestials_by_system.clone(),
+            celestial_system_by_id: self.celestial_system_by_id.clone(),
+            stars: self.stars.clone(),
+            factions: self.factions.clone(),
+            npc_factions: self.npc_factions.clone(),
+            npc_corporations: self.npc_corporations.clone(),
+            agents: self.agents.clone(),
+            market_groups: self.market_groups.clone(),
+            planet_schematics: self.planet_schematics.clone(),
+            wormhole_types: self.wormhole_types.clone(),
+            npc_spawn_groups: self.npc_spawn_groups.clone(),
+            clone_grades: self.clone_grades.clone(),
+            blueprints: self.blueprints.clone(),
+            dbuff_collections: self.dbuff_collections.clone(),
+            fighter_abilities: self.fighter_abilities.clone(),
+            fighter_abilities_by_type: self.fighter_abilities_by_type.clone(),
+            wrecks: self.wrecks.clone(),
+            wrecks_by_group_and_race: self.wrecks_by_group_and_race.clone(),
+            wreck_group_race_by_wreck_type: self.wreck_group_race_by_wreck_type.clone(),
+            salvage_pools: self.salvage_pools.clone(),
+            compressible_types: self.compressible_types.clone(),
+            type_lists: self.type_lists.clone(),
+            dungeon_asteroids: self.dungeon_asteroids.clone(),
+            dungeon_gas_types: self.dungeon_gas_types.clone(),
+            asteroid_counts_by_belt: self.asteroid_counts_by_belt.clone(),
+            asteroid_types_by_system: self.asteroid_types_by_system.clone(),
+            industry_activities: self.industry_activities.clone(),
+            industry_modifier_sources: self.industry_modifier_sources.clone(),
+            industry_target_filters: self.industry_target_filters.clone(),
+            industry_assembly_lines: self.industry_assembly_lines.clone(),
+            industry_installation_types: self.industry_installation_types.clone(),
+            type_materials: self.type_materials.clone(),
+            randomized_type_materials: self.randomized_type_materials.clone(),
+            dynamic_item_attributes: self.dynamic_item_attributes.clone(),
+            space_components_by_type: self.space_components_by_type.clone(),
+            missions: self.missions.clone(),
+            dungeons: self.dungeons.clone(),
+            epic_arcs: self.epic_arcs.clone(),
+            node_graphs: self.node_graphs.clone(),
+            career_goals: self.career_goals.clone(),
+            achievements_static: self.achievements_static.clone(),
+            achievement_events_static: self.achievement_events_static.clone(),
+            achievement_category_labels: self.achievement_category_labels.clone(),
+            career_paths_static: self.career_paths_static.clone(),
+            career_goal_definitions: self.career_goal_definitions.clone(),
+            contribution_methods: self.contribution_methods.clone(),
+            daily_goal_catalog: self.daily_goal_catalog.clone(),
+            station_operations: self.station_operations.clone(),
+            station_services: self.station_services.clone(),
+            skin_licenses: self.skin_licenses.clone(),
+            skin_materials: self.skin_materials.clone(),
+            skins: self.skins.clone(),
+            graphics: self.graphics.clone(),
+            derived_caches: self.derived_caches.clone(),
+            group_sets_cache: OnceLock::new(),
+        }
+    }
 }
 
 type DerivedExtSlot = Arc<Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>>;
@@ -1262,6 +1350,12 @@ pub(crate) struct RawCloneSkillCap {
 }
 
 impl SdeRegistry {
+    /// Returns SDE-derived category/group classification sets cached on this registry (`#1544`).
+    pub fn group_sets(&self) -> &classification::SdeGroupSets {
+        self.group_sets_cache
+            .get_or_init(|| classification::SdeGroupSets::from_sde(self))
+    }
+
     /// Returns a per-registry cached value of type `T`, lazily computing it once with `init`.
     ///
     /// Downstream callers should pass a private wrapper newtype `T` so independent caches never
@@ -1894,6 +1988,7 @@ pub mod sqlite_loader;
 pub mod sqlite_loader_skins;
 pub mod sqlite_queries;
 pub mod belt_ores;
+pub mod classification;
 pub mod shared_map;
 pub mod static_domain_loaders;
 pub use cfsd_domain_loaders::*;
@@ -2326,6 +2421,7 @@ mod tests {
 #[cfg(test)] mod sde_lib_extra_tests;
 #[cfg(test)] mod sde_deep_extra_unit_tests;
 #[cfg(test)] mod sde_cov_unit_tests;
+#[cfg(test)] mod classification_tests;
 #[cfg(test)]
 mod cfsd_and_fsd_reader_edge_tests;
 
