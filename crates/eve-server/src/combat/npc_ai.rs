@@ -2500,7 +2500,7 @@ pub mod npc_test_helpers {
         ctx: &ServerContext,
         mut pred: impl FnMut(&ExtendedNpcEntity) -> bool,
     ) -> bool {
-        all_extended_npcs(ctx).into_iter().any(|n| pred(n))
+        all_extended_npcs(ctx).into_iter().any(|n| pred(&n))
     }
 
     /// Returns `true` if any tracked [`ExtendedNpcEntity`] in `solar_system_id` matches `pred`.
@@ -2511,7 +2511,7 @@ pub mod npc_test_helpers {
     ) -> bool {
         extended_npcs_in_system(ctx, solar_system_id)
             .into_iter()
-            .any(|n| pred(n))
+            .any(|n| pred(&n))
     }
 
     /// Inserts or replaces the [`NpcSpawnManager`] for `solar_system_id`.

@@ -21,6 +21,8 @@
 #![forbid(unsafe_code)]
 
 use crate::router::ServerContext;
+#[cfg(test)]
+use crate::services::combat_crimewatch::with_combat_runtime;
 use crate::services::combat_crimewatch::{extended_npcs_in_system, with_mut_combat_runtime};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
