@@ -11,6 +11,7 @@
 use crate::router::ServerContext;
 use crate::services::combat_crimewatch::combat_npc_ai::spawn_specialized_npc_entity;
 use crate::services::combat_crimewatch::{
+    insert_extended_npcs_with_locks, remove_extended_npc, remove_extended_npc_with_locks,
     with_combat_runtime, with_mut_combat_runtime, with_mut_combat_runtime_tx_locks,
     with_mut_combat_runtime_with_locks, CombatRuntimeState, EncounterWaveDirector, ExtendedNpcEntity,
 };
@@ -389,10 +390,8 @@ async fn handle_npc_destroyed_in_space_inner(
                 new_balls.push(ball_id);
             }
 
+            insert_extended_npcs_with_locks(db, combat_ephemeral, solar_system_id, new_entities);
             with_mut_combat_runtime_with_locks(db, combat_ephemeral, |rt| {
-                for entity in new_entities {
-                    rt.npc_entities.insert(entity.ball_id, entity);
-                }
                 if let Some(enc) = rt.encounter_waves.get_mut(&enc_id) {
                     enc.trigger_ball_id = new_balls.first().copied().unwrap_or(0);
                     enc.active_wave_ball_ids.extend(new_balls);
@@ -401,9 +400,9 @@ async fn handle_npc_destroyed_in_space_inner(
         }
     }
 
-    // 2. Remove from npc_entities, cache metadata for wreck/loot creation, and award bounty once
+    // 2. Remove from extended_npcs, cache metadata for wreck/loot creation, and award bounty once
     let npc_opt =
-        with_mut_combat_runtime_with_locks(db, combat_ephemeral, |rt| rt.npc_entities.remove(&killed_ball_id));
+        remove_extended_npc_with_locks(db, combat_ephemeral, solar_system_id, killed_ball_id);
     if let Some(npc) = npc_opt {
         let now = db.now_unix_secs();
         let s_stage = db.with_snapshot(|snap| {
@@ -916,10 +915,8 @@ pub async fn populate_npc_wreck_on_turret_kill(
     killer_char_id: i64,
     dropped_entries: &mut Vec<eve_db::KillmailItemEntry>,
 ) -> String {
-    let npc_opt = with_mut_combat_runtime(ctx, |rt| {
-        rt.npc_entities
-            .remove(&npc_ball_id)
-            .or_else(|| rt.destroyed_npc_cache.remove(&npc_ball_id))
+    let npc_opt = remove_extended_npc(ctx, solar_system_id, npc_ball_id).or_else(|| {
+        with_mut_combat_runtime(ctx, |rt| rt.destroyed_npc_cache.remove(&npc_ball_id))
     });
     let respawn_at = ctx.now_unix().saturating_add(1_200);
     let mut spawn_faction_id = None;

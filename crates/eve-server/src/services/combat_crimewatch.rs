@@ -1388,7 +1388,17 @@ pub fn remove_extended_npc(
     solar_system_id: u32,
     ball_id: i64,
 ) -> Option<ExtendedNpcEntity> {
-    with_mut_combat_runtime(ctx, |rt| {
+    remove_extended_npc_with_locks(&ctx.db, &*ctx.combat_ephemeral, solar_system_id, ball_id)
+}
+
+/// Lock-explicit counterpart to [`remove_extended_npc`] for callers operating outside `&ServerContext`.
+pub(crate) fn remove_extended_npc_with_locks(
+    db: &eve_db::WorldRepository,
+    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<CombatRuntimeState>,
+    solar_system_id: u32,
+    ball_id: i64,
+) -> Option<ExtendedNpcEntity> {
+    with_mut_combat_runtime_with_locks(db, combat_ephemeral, |rt| {
         if rt
             .npc_entities
             .get(&ball_id)
@@ -1514,6 +1524,106 @@ pub fn retain_extended_npcs_in_system(
             }
             keep(bid, npc)
         });
+    });
+}
+
+/// Mutates all [`ExtendedNpcEntity`] records belonging to `solar_system_id` in place.
+pub fn mutate_extended_npcs_in_system(
+    ctx: &ServerContext,
+    solar_system_id: u32,
+    mut f: impl FnMut(&mut ExtendedNpcEntity),
+) {
+    with_mut_combat_runtime(ctx, |rt| {
+        for npc in rt.npc_entities.values_mut() {
+            if npc.solar_system_id == solar_system_id {
+                f(npc);
+            }
+        }
+    });
+}
+
+/// Applies end-of-AI-step removals and updates for `solar_system_id` (`#1541`), preserving
+/// concurrent removals by overwriting `nid` only when still present in `solar_system_id`.
+pub fn commit_extended_npc_ai_step(
+    ctx: &ServerContext,
+    solar_system_id: u32,
+    removed_ids: &[i64],
+    updated: impl IntoIterator<Item = (i64, ExtendedNpcEntity)>,
+) {
+    let mut iter = updated.into_iter().peekable();
+    if removed_ids.is_empty() && iter.peek().is_none() {
+        return;
+    }
+    with_mut_combat_runtime(ctx, |rt| {
+        for dead_id in removed_ids {
+            if rt
+                .npc_entities
+                .get(dead_id)
+                .is_some_and(|e| e.solar_system_id == solar_system_id)
+            {
+                rt.npc_entities.remove(dead_id);
+            }
+        }
+        for (nid, npc) in iter {
+            let npc = scope_extended_npc_to_system(npc, solar_system_id);
+            if rt
+                .npc_entities
+                .get(&nid)
+                .is_some_and(|e| e.solar_system_id == solar_system_id)
+            {
+                rt.npc_entities.insert(nid, npc);
+            }
+        }
+    });
+}
+
+/// Cluster-wide snapshot of all [`ExtendedNpcEntity`] records (for cross-system telemetry/ticks).
+pub fn all_extended_npcs(ctx: &ServerContext) -> Vec<ExtendedNpcEntity> {
+    with_combat_runtime(ctx, |rt| rt.npc_entities.values().cloned().collect())
+}
+
+/// Cluster-wide list of all tracked [`ExtendedNpcEntity`] ball IDs.
+pub fn extended_npc_ball_ids(ctx: &ServerContext) -> Vec<i64> {
+    with_combat_runtime(ctx, |rt| rt.npc_entities.keys().copied().collect())
+}
+
+/// Total number of tracked [`ExtendedNpcEntity`] records across all solar systems.
+pub fn extended_npc_count(ctx: &ServerContext) -> usize {
+    with_combat_runtime(ctx, |rt| rt.npc_entities.len())
+}
+
+/// Returns a cloned [`ExtendedNpcEntity`] for `ball_id` across any solar system (when `solar_system_id` is unavailable).
+pub fn get_extended_npc_any_system(ctx: &ServerContext, ball_id: i64) -> Option<ExtendedNpcEntity> {
+    with_combat_runtime(ctx, |rt| rt.npc_entities.get(&ball_id).cloned())
+}
+
+/// Returns `true` when an [`ExtendedNpcEntity`] exists for `ball_id` in any solar system.
+pub fn has_extended_npc_any_system(ctx: &ServerContext, ball_id: i64) -> bool {
+    with_combat_runtime(ctx, |rt| rt.npc_entities.contains_key(&ball_id))
+}
+
+/// Removes and returns the [`ExtendedNpcEntity`] for `ball_id` across any solar system, if present.
+pub fn remove_extended_npc_any_system(
+    ctx: &ServerContext,
+    ball_id: i64,
+) -> Option<ExtendedNpcEntity> {
+    with_mut_combat_runtime(ctx, |rt| rt.npc_entities.remove(&ball_id))
+}
+
+/// Mutates the [`ExtendedNpcEntity`] for `ball_id` across any solar system in place if present.
+pub fn mutate_extended_npc_any_system<R>(
+    ctx: &ServerContext,
+    ball_id: i64,
+    f: impl FnOnce(&mut ExtendedNpcEntity) -> R,
+) -> Option<R> {
+    with_mut_combat_runtime(ctx, |rt| rt.npc_entities.get_mut(&ball_id).map(f))
+}
+
+/// Clears all tracked [`ExtendedNpcEntity`] records across all solar systems (test/testkit only).
+#[cfg(any(test, feature = "testkit"))]
+pub fn clear_all_extended_npcs(ctx: &ServerContext) {
+    with_mut_combat_runtime(ctx, |rt| {
+        rt.npc_entities.clear();
     });
 }
 
@@ -2647,6 +2757,103 @@ mod extended_npc_facade_tests {
         assert!(!snap_after.contains(&301));
         assert!(snap_after.contains(&304));
         assert!(has_extended_npc(&ctx, sys_b, 302));
+    }
+
+    #[test]
+    fn extended_npc_facade_locks_batch_ai_step_and_any_system_helpers() {
+        let (ctx, _session, _char_id, _ship_id, sys_a) = make_fighter_ctx_and_session();
+        let sys_b = sys_a + 1;
+
+        insert_extended_npc(&ctx, sys_a, sample_npc(401, sys_a, 18_001));
+        insert_extended_npc(&ctx, sys_a, sample_npc(402, sys_a, 18_002));
+        insert_extended_npc(&ctx, sys_a, sample_npc(403, sys_a, 18_003));
+        insert_extended_npc(&ctx, sys_b, sample_npc(501, sys_b, 18_004));
+
+        assert_eq!(extended_npc_count(&ctx), 4);
+        let all_ids = extended_npc_ball_ids(&ctx);
+        assert_eq!(all_ids.len(), 4);
+        assert!(all_ids.contains(&401) && all_ids.contains(&501));
+        assert_eq!(all_extended_npcs(&ctx).len(), 4);
+
+        // `remove_extended_npc_with_locks` enforces system scoping.
+        assert_eq!(
+            remove_extended_npc_with_locks(&ctx.db, ctx.combat_ephemeral.as_ref(), sys_b, 401),
+            None
+        );
+        assert!(has_extended_npc(&ctx, sys_a, 401));
+        let removed_401 =
+            remove_extended_npc_with_locks(&ctx.db, ctx.combat_ephemeral.as_ref(), sys_a, 401)
+                .expect("removed 401 in sys_a");
+        assert_eq!(removed_401.ball_id, 401);
+        assert!(!has_extended_npc(&ctx, sys_a, 401));
+
+        // `mutate_extended_npcs_in_system` touches only `sys_a`, leaving `sys_b` unchanged.
+        mutate_extended_npcs_in_system(&ctx, sys_a, |npc| {
+            npc.bounty_isk += 500.0;
+        });
+        assert_eq!(get_extended_npc(&ctx, sys_a, 402).unwrap().bounty_isk, 1_500.0);
+        assert_eq!(get_extended_npc(&ctx, sys_b, 501).unwrap().bounty_isk, 1_000.0);
+
+        // `commit_extended_npc_ai_step`: removes 402 in sys_a (ignoring cross-sys 501),
+        // updates 403 in sys_a, and skips missing/removed/cross-sys entries without re-inserting.
+        let mut updated_403 = get_extended_npc(&ctx, sys_a, 403).unwrap();
+        updated_403.target_id = Some(888_001);
+        let mut updated_402 = sample_npc(402, sys_a, 18_002);
+        updated_402.target_id = Some(888_002);
+        let mut updated_501 = get_extended_npc(&ctx, sys_b, 501).unwrap();
+        updated_501.target_id = Some(888_003);
+        let mut absent_404 = sample_npc(404, sys_a, 18_005);
+        absent_404.target_id = Some(888_004);
+
+        commit_extended_npc_ai_step(
+            &ctx,
+            sys_a,
+            &[402, 501],
+            [
+                (403, updated_403),
+                (402, updated_402),
+                (501, updated_501),
+                (404, absent_404),
+            ],
+        );
+        assert!(!has_extended_npc(&ctx, sys_a, 402));
+        assert!(!has_extended_npc(&ctx, sys_a, 404));
+        assert_eq!(
+            get_extended_npc(&ctx, sys_a, 403).and_then(|e| e.target_id),
+            Some(888_001)
+        );
+        assert_eq!(
+            get_extended_npc(&ctx, sys_b, 501).and_then(|e| e.target_id),
+            None
+        );
+
+        // Any-system helpers.
+        assert!(has_extended_npc_any_system(&ctx, 501));
+        assert!(!has_extended_npc_any_system(&ctx, 999_999));
+        assert_eq!(
+            get_extended_npc_any_system(&ctx, 501).map(|e| e.solar_system_id),
+            Some(sys_b)
+        );
+        assert_eq!(
+            mutate_extended_npc_any_system(&ctx, 501, |npc| {
+                npc.ecm_jammed = true;
+                npc.type_id
+            }),
+            Some(18_004)
+        );
+        assert_eq!(
+            mutate_extended_npc_any_system(&ctx, 999_999, |npc| npc.type_id),
+            None
+        );
+        assert!(get_extended_npc_any_system(&ctx, 501).unwrap().ecm_jammed);
+        let removed_501 = remove_extended_npc_any_system(&ctx, 501).expect("removed 501");
+        assert_eq!(removed_501.ball_id, 501);
+        assert!(!has_extended_npc_any_system(&ctx, 501));
+
+        clear_all_extended_npcs(&ctx);
+        assert_eq!(extended_npc_count(&ctx), 0);
+        assert!(all_extended_npcs(&ctx).is_empty());
+        assert!(extended_npc_ball_ids(&ctx).is_empty());
     }
 }
 

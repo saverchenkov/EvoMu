@@ -4149,9 +4149,11 @@ async fn cold_system_ticks_cleanups_and_tourney_return_do_not_spawn() {
     )
     .await;
     assert!(ctx.systems.get_handle(wh_step_sys).is_none());
-    assert!(crate::services::combat_crimewatch::with_combat_runtime(&ctx, |rt| {
-        !rt.npc_entities.contains_key(&wh_orphan_bid)
-    }));
+    assert!(!crate::services::combat_crimewatch::has_extended_npc(
+        &ctx,
+        wh_step_sys,
+        wh_orphan_bid
+    ));
 
     // 8. pve_incursion_sites::process_incursion_site_completion_and_payout_core fails closed without DB mutation
     let inc_boss_bid: i64 = 956_400;
@@ -4294,26 +4296,28 @@ async fn cold_system_ticks_cleanups_and_tourney_return_do_not_spawn() {
                 next_wave_pending: false,
             },
         );
-        let mut trig_npc = crate::services::combat_crimewatch::combat_npc_ai::combat_npc_ai_tests::make_test_npc_entity(
-            enc_trigger_bid,
-            10_001,
-            enc_sys,
-            "Pirate",
-        );
-        trig_npc.target_id = Some(p_red);
-        rt.npc_entities.insert(enc_trigger_bid, trig_npc);
-
-        let mut drifter_npc = crate::services::combat_crimewatch::combat_npc_ai::combat_npc_ai_tests::make_test_npc_entity(
-            drifter_bid,
-            10_001,
-            enc_sys,
-            "Drifter",
-        );
-        drifter_npc.target_id = Some(p_red);
-        drifter_npc.sleeper_wh_class = 5;
-        drifter_npc.custom_cargo_loot = Some((30_001, 2));
-        rt.npc_entities.insert(drifter_bid, drifter_npc);
     });
+    let mut trig_npc = crate::services::combat_crimewatch::combat_npc_ai::combat_npc_ai_tests::make_test_npc_entity(
+        enc_trigger_bid,
+        10_001,
+        enc_sys,
+        "Pirate",
+    );
+    trig_npc.target_id = Some(p_red);
+    let mut drifter_npc = crate::services::combat_crimewatch::combat_npc_ai::combat_npc_ai_tests::make_test_npc_entity(
+        drifter_bid,
+        10_001,
+        enc_sys,
+        "Drifter",
+    );
+    drifter_npc.target_id = Some(p_red);
+    drifter_npc.sleeper_wh_class = 5;
+    drifter_npc.custom_cargo_loot = Some((30_001, 2));
+    crate::services::combat_crimewatch::insert_extended_npcs(
+        &ctx,
+        enc_sys,
+        [trig_npc, drifter_npc],
+    );
     assert!(ctx.systems.get_handle(enc_sys).is_none());
     crate::services::combat_crimewatch::combat_npc_encounters::handle_npc_destroyed_in_space_with_ctx(
         &ctx,
@@ -4330,9 +4334,17 @@ async fn cold_system_ticks_cleanups_and_tourney_return_do_not_spawn() {
     )
     .await;
     assert!(ctx.systems.get_handle(enc_sys).is_none());
+    assert!(!crate::services::combat_crimewatch::has_extended_npc(
+        &ctx,
+        enc_sys,
+        enc_trigger_bid
+    ));
+    assert!(!crate::services::combat_crimewatch::has_extended_npc(
+        &ctx,
+        enc_sys,
+        drifter_bid
+    ));
     crate::services::combat_crimewatch::with_combat_runtime(&ctx, |rt| {
-        assert!(!rt.npc_entities.contains_key(&enc_trigger_bid));
-        assert!(!rt.npc_entities.contains_key(&drifter_bid));
         assert!(rt.destroyed_npc_cache.contains_key(&enc_trigger_bid));
         assert!(rt.destroyed_npc_cache.contains_key(&drifter_bid));
     });

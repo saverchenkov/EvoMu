@@ -580,11 +580,11 @@ async fn handle_soak_parsed(
         npc_ids.push(ball_id);
     }
     crate::combat::npc_ai_weapons_loot::clear_extended_npc_weapon_runtime(ctx, sys_id, &npc_ids);
-    with_mut_combat_runtime(ctx, |rt| {
-        for (ball_id, entity) in built {
-            rt.npc_entities.insert(ball_id, entity);
-        }
-    });
+    crate::services::combat_crimewatch::insert_extended_npcs(
+        ctx,
+        sys_id,
+        built.into_iter().map(|(_, entity)| entity),
+    );
 
     for &npc_id in &npc_ids {
         let _ = sys_handle

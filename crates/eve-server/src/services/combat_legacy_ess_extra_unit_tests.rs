@@ -488,14 +488,14 @@ async fn nullsec_ess_bounty_split_killright_clear_lowsec_pvp_pod_and_ess_link() 
     // 1. Null-sec NPC kill splits bounty into ESS Main & Reserve banks on 20m flush
     use crate::services::combat_crimewatch::combat_npc_ai::combat_npc_ai_tests::make_test_npc_entity;
     use crate::services::combat_crimewatch::combat_npc_encounters::flush_npc_bounty_tick;
-    use crate::services::combat_crimewatch::with_mut_combat_runtime;
+    use crate::services::combat_crimewatch::insert_extended_npc;
 
     session.solar_system_id = Some(null_sys);
-    with_mut_combat_runtime(&ctx, |rt| {
+    {
         let mut ent = make_test_npc_entity(920_001, 10_001, null_sys, "Pirate");
         ent.bounty_isk = 1_000_000.0;
-        rt.npc_entities.insert(920_001, ent);
-    });
+        insert_extended_npc(&ctx, null_sys, ent);
+    }
     ctx.db.with_mut_snapshot(|snap| {
         if let Some(ch) = snap.characters.get_mut(&char_id) {
             ch.solar_system_id = null_sys;

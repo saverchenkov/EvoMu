@@ -175,10 +175,8 @@ pub(crate) async fn try_apply_drone_ecm_jam(
     for tl in taunt_locks {
         let _ = sys_handle.add_target_lock(target_id, tl).await;
     }
-    with_mut_combat_runtime(ctx, |rt| {
-        if let Some(npc) = rt.npc_entities.get_mut(&target_id) {
-            npc.ecm_jammed = true;
-        }
+    mutate_extended_npc(ctx, sys_handle.solar_system_id, target_id, |npc| {
+        npc.ecm_jammed = true;
     });
     true
 }

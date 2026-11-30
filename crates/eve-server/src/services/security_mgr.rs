@@ -21,7 +21,9 @@
 #![forbid(unsafe_code)]
 
 use crate::router::ServerContext;
-use crate::services::combat_crimewatch::{with_combat_runtime, with_mut_combat_runtime};
+#[cfg(test)]
+use crate::services::combat_crimewatch::with_combat_runtime;
+use crate::services::combat_crimewatch::{extended_npcs_in_system, with_mut_combat_runtime};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use glam::DVec3;
@@ -312,13 +314,11 @@ pub fn insurgency_suppression_web_scram_range_multiplier(ctx: &ServerContext, ch
 
 /// Returns true if `sys_id` currently has at least one live Counter-Insurgency Sentry Gun (`type_id = 79507`) ball in space.
 pub fn has_active_counter_insurgency_sentries(ctx: &ServerContext, sys_id: u32) -> bool {
-    let bids: Vec<i64> = with_combat_runtime(ctx, |rt| {
-        rt.npc_entities
-            .values()
-            .filter(|n| n.solar_system_id == sys_id && n.type_id == 79_507)
-            .map(|n| n.ball_id)
-            .collect()
-    });
+    let bids: Vec<i64> = extended_npcs_in_system(ctx, sys_id)
+        .into_iter()
+        .filter(|n| n.type_id == 79_507)
+        .map(|n| n.ball_id)
+        .collect();
     if bids.is_empty() {
         return false;
     }

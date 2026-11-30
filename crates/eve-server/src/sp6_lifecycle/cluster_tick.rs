@@ -2503,13 +2503,13 @@ async fn tick_background_cluster_with_step_inner(ctx: &ServerContext, explicit_s
             cs_alive_set,
             mordu_alive_set,
             officer_alive_set,
-        ) = crate::services::combat_crimewatch::with_combat_runtime(ctx, |rt| {
+        ) = {
             let mut navy_present = std::collections::HashSet::new();
             let mut drifter_present = std::collections::HashSet::new();
             let mut cs_alive = std::collections::HashSet::new();
             let mut mordu_alive = std::collections::HashSet::new();
             let mut officer_alive = std::collections::HashSet::new();
-            for n in rt.npc_entities.values() {
+            for n in crate::services::combat_crimewatch::all_extended_npcs(ctx) {
                 if !active_sys_set.contains(&n.solar_system_id) {
                     continue;
                 }
@@ -2537,7 +2537,7 @@ async fn tick_background_cluster_with_step_inner(ctx: &ServerContext, explicit_s
                 mordu_alive,
                 officer_alive,
             )
-        });
+        };
         let mut navy_plans = Vec::new();
         for &(sys_id, ref handle) in &active_handles {
             if handle.is_hibernated()
@@ -2649,11 +2649,18 @@ async fn tick_background_cluster_with_step_inner(ctx: &ServerContext, explicit_s
                 }
             }
             if !built_specialized.is_empty() {
-                crate::services::combat_crimewatch::with_mut_combat_ephemeral(ctx, |rt| {
-                    for (ball_id, entity) in built_specialized {
-                        rt.npc_entities.insert(ball_id, entity);
-                    }
-                });
+                let mut by_sys: std::collections::BTreeMap<
+                    u32,
+                    Vec<crate::services::combat_crimewatch::ExtendedNpcEntity>,
+                > = std::collections::BTreeMap::new();
+                for (_ball_id, entity) in built_specialized {
+                    by_sys.entry(entity.solar_system_id).or_default().push(entity);
+                }
+                for (sys_id, entities) in by_sys {
+                    crate::services::combat_crimewatch::insert_extended_npcs(
+                        ctx, sys_id, entities,
+                    );
+                }
             }
         }
     }

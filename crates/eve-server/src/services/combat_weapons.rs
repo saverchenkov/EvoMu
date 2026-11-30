@@ -1016,12 +1016,17 @@ async fn resolve_direct_weapon_target(
         let all_balls = sys_handle.list_balls().await.unwrap_or_default();
         sys_handle.ensure_active_drones_hydrated().await;
         let sys_view = sys_handle.view();
+        let ext_npc_ids: std::collections::HashSet<i64> =
+            extended_npcs_in_system(ctx, sys_handle.solar_system_id)
+                .into_iter()
+                .map(|n| n.ball_id)
+                .collect();
         let nearest = all_balls
             .into_iter()
             .filter(|b| {
                 b.id != ship_id
                     && (sys_view.active_drones_in_space.contains_key(&b.id)
-                        || with_combat_runtime(ctx, |rt| rt.npc_entities.contains_key(&b.id))
+                        || ext_npc_ids.contains(&b.id)
                         || ctx.sde.types.get(&b.type_id).is_some_and(|t| {
                             matches!(t.category_id, 6 | 11 | 18 | 65)
                         }))

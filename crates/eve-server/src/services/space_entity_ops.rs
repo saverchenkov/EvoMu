@@ -17,7 +17,7 @@ use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 
 use crate::router::{BoundObjectEntry, ServerContext};
-use crate::services::combat_crimewatch::{with_combat_runtime, with_mut_combat_runtime};
+use crate::services::combat_crimewatch::{extended_npcs_in_system, with_mut_combat_runtime};
 use crate::services::inventory_fitting::fitting_containers_ships::{self, rpc_err};
 
 fn fleet_of(snap: &eve_db::WorldStateSnapshot, char_id: i64) -> Option<i64> {
@@ -1241,15 +1241,9 @@ fn handle_get_behavior_tree_manager(
         .or_else(|| ctx.db.with_snapshot(|s| s.characters.get(&char_id).map(|c| c.solar_system_id)))
         .unwrap_or(0);
 
-    let (active_trees, archetypes) = with_combat_runtime(ctx, |rt| {
-        let matching: Vec<&crate::services::combat_crimewatch::ExtendedNpcEntity> = rt
-            .npc_entities
-            .values()
-            .filter(|e| e.solar_system_id == sys_id)
-            .collect();
-        let archs: BTreeSet<String> = matching.iter().map(|e| e.archetype.clone()).collect();
-        (matching.len(), archs)
-    });
+    let matching = extended_npcs_in_system(ctx, sys_id);
+    let active_trees = matching.len();
+    let archetypes: BTreeSet<String> = matching.into_iter().map(|e| e.archetype).collect();
 
     let arch_reps: Vec<PyRep> = archetypes.into_iter().map(PyRep::String).collect();
     Ok(PyRep::keyval([
@@ -1274,28 +1268,24 @@ async fn handle_get_debug_enemy_clusters(
         .or_else(|| ctx.db.with_snapshot(|s| s.characters.get(&char_id).map(|c| c.solar_system_id)))
         .unwrap_or(0);
 
-    let clusters_data = with_combat_runtime(ctx, |rt| {
-        let mut grouped: HashMap<u32, Vec<&crate::services::combat_crimewatch::ExtendedNpcEntity>> =
-            HashMap::new();
-        for entity in rt.npc_entities.values() {
-            if entity.solar_system_id == sys_id {
-                grouped.entry(entity.spawn_group_id).or_default().push(entity);
-            }
-        }
-        let mut clusters = Vec::new();
-        for (gid, members) in grouped {
-            let member_ids: Vec<PyRep> = members.iter().map(|m| PyRep::Integer(m.ball_id)).collect();
-            let threat: f64 = members.iter().map(|m| m.bounty_isk).sum();
-            let arch = members.first().map(|m| m.archetype.as_str()).unwrap_or("Standard");
-            clusters.push(PyRep::keyval([
-                ("clusterID", PyRep::Integer(gid as i64)),
-                ("entityIDs", PyRep::List(member_ids)),
-                ("archetype", PyRep::String(arch.into())),
-                ("threatScore", PyRep::Real(threat)),
-            ]));
-        }
-        clusters
-    });
+    let npcs_in_sys = extended_npcs_in_system(ctx, sys_id);
+    let mut grouped: HashMap<u32, Vec<crate::services::combat_crimewatch::ExtendedNpcEntity>> =
+        HashMap::new();
+    for entity in npcs_in_sys {
+        grouped.entry(entity.spawn_group_id).or_default().push(entity);
+    }
+    let mut clusters_data = Vec::new();
+    for (gid, members) in grouped {
+        let member_ids: Vec<PyRep> = members.iter().map(|m| PyRep::Integer(m.ball_id)).collect();
+        let threat: f64 = members.iter().map(|m| m.bounty_isk).sum();
+        let arch = members.first().map(|m| m.archetype.as_str()).unwrap_or("Standard");
+        clusters_data.push(PyRep::keyval([
+            ("clusterID", PyRep::Integer(gid as i64)),
+            ("entityIDs", PyRep::List(member_ids)),
+            ("archetype", PyRep::String(arch.into())),
+            ("threatScore", PyRep::Real(threat)),
+        ]));
+    }
 
     Ok(PyRep::List(clusters_data))
 }

@@ -1270,20 +1270,19 @@ async fn pocket_spawned_mission_npcs_preserve_sde_ewar_reps_and_uses_synthetic_f
     assert_eq!(slim1.dict_get("ownerID"), Some(&PyRep::Integer(500_002)));
     assert_eq!(slim1.dict_get("corpID"), Some(&PyRep::Integer(expected_corp)));
 
-    let e0 = crate::services::combat_crimewatch::with_combat_runtime(&ctx, |rt| {
-        let e0 = rt.npc_entities[&bids[0]].clone();
-        assert_eq!(e0.type_id, 34_155);
-        assert!(e0.web_speed_factor < 0.0, "expected SDE web factor, got {}", e0.web_speed_factor);
-        assert!(e0.scram_strength >= 2.0, "expected SDE scram strength, got {}", e0.scram_strength);
-        assert!(e0.scram_range >= 10_000.0, "expected SDE scram range, got {}", e0.scram_range);
+    let e0 = crate::services::combat_crimewatch::get_extended_npc(&ctx, sys_id, bids[0])
+        .expect("extended npc 0");
+    assert_eq!(e0.type_id, 34_155);
+    assert!(e0.web_speed_factor < 0.0, "expected SDE web factor, got {}", e0.web_speed_factor);
+    assert!(e0.scram_strength >= 2.0, "expected SDE scram strength, got {}", e0.scram_strength);
+    assert!(e0.scram_range >= 10_000.0, "expected SDE scram range, got {}", e0.scram_range);
 
-        let e1 = &rt.npc_entities[&bids[1]];
-        assert_eq!(e1.type_id, 34_154);
-        assert!(e1.remote_shield_rep >= 100.0, "expected SDE remote shield rep, got {}", e1.remote_shield_rep);
-        assert!(e1.remote_rep_range >= 20_000.0, "expected SDE remote rep range, got {}", e1.remote_rep_range);
-        assert!(e1.bounty_isk >= 10_000.0);
-        e0
-    });
+    let e1 = crate::services::combat_crimewatch::get_extended_npc(&ctx, sys_id, bids[1])
+        .expect("extended npc 1");
+    assert_eq!(e1.type_id, 34_154);
+    assert!(e1.remote_shield_rep >= 100.0, "expected SDE remote shield rep, got {}", e1.remote_shield_rep);
+    assert!(e1.remote_rep_range >= 20_000.0, "expected SDE remote rep range, got {}", e1.remote_rep_range);
+    assert!(e1.bounty_isk >= 10_000.0);
     let wrt0 = crate::combat::npc_ai_weapons_loot::take_or_init_extended_npc_weapon_runtime(
         &ctx, sys_id, &e0,
     );

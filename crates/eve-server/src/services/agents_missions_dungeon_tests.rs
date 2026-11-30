@@ -6,7 +6,7 @@
 use super::*;
 use crate::router::{BoundObjectEntry, ServerContext};
 use crate::services::agents_missions::{handle_with_bound, on_mission_npc_destroyed_core};
-use crate::services::combat_crimewatch::{with_combat_runtime, with_mut_combat_runtime};
+use crate::services::combat_crimewatch::{get_extended_npc, has_extended_npc, remove_extended_npcs};
 use crate::services::mission_fixture::{self, MissionFixture};
 use crate::services::pve_dungeon_content::{
     install_wiki_pve_catalog_for_test, parse_and_validate_wiki_pve_json,
@@ -150,14 +150,12 @@ async fn mission_pocket_entry_creates_linked_dungeon_runtime_with_exact_npc_coun
         assert!((pos.distance(origin) - 4_500.0).abs() <= 5.0);
     }
 
-    with_combat_runtime(&ctx, |rt| {
-        let e0 = &rt.npc_entities[&spawned_bids[0]];
-        let e1 = &rt.npc_entities[&spawned_bids[1]];
-        assert_eq!(e0.type_id, 34_155);
-        assert_eq!(e1.type_id, 34_154);
-        assert!(e0.bounty_isk >= 10_000.0);
-        assert!(e1.bounty_isk >= 10_000.0);
-    });
+    let e0 = get_extended_npc(&ctx, sys_id, spawned_bids[0]).expect("e0");
+    let e1 = get_extended_npc(&ctx, sys_id, spawned_bids[1]).expect("e1");
+    assert_eq!(e0.type_id, 34_155);
+    assert_eq!(e1.type_id, 34_154);
+    assert!(e0.bounty_isk >= 10_000.0);
+    assert!(e1.bounty_isk >= 10_000.0);
 }
 
 #[tokio::test]
@@ -235,9 +233,7 @@ async fn mission_partial_kill_progress_persists_across_downtime_and_never_resets
     assert_eq!(reset_count, 1, "only the uncompleted partial mission resets");
 
     assert!(sys_handle.get_ball_position_sync(survivor_bid).is_none());
-    with_combat_runtime(&ctx, |rt| {
-        assert!(!rt.npc_entities.contains_key(&survivor_bid));
-    });
+    assert!(!has_extended_npc(&ctx, sys_id, survivor_bid));
 
     ctx.db.with_snapshot(|snap| {
         let mp = mission_fixture::get(snap, char_id, mid_partial).unwrap();
@@ -329,11 +325,7 @@ async fn mission_restart_reconciles_surviving_npcs_without_regenerating_ids_or_r
     for &bid in &first_bids {
         sys_handle.try_remove_ball(bid);
     }
-    with_mut_combat_runtime(&ctx, |rt| {
-        for &bid in &first_bids {
-            rt.npc_entities.remove(&bid);
-        }
-    });
+    remove_extended_npcs(&ctx, sys_id, &first_bids);
 
     let reconciled = materialize_or_reconcile_mission_dungeon(
         &ctx,
@@ -359,7 +351,7 @@ async fn mission_restart_reconciles_surviving_npcs_without_regenerating_ids_or_r
     assert!(sys_handle.get_ball_position_sync(killed_id).is_none());
     for &bid in &survivors {
         assert!(sys_handle.get_ball_position_sync(bid).is_some());
-        assert!(with_combat_runtime(&ctx, |rt| rt.npc_entities.contains_key(&bid)));
+        assert!(has_extended_npc(&ctx, sys_id, bid));
     }
 }
 
@@ -641,7 +633,7 @@ async fn terminal_mission_decline_quit_and_expiry_despawn_linked_dungeon_balls_a
     });
     for &bid in &quit_bids {
         assert!(sys_handle.get_ball_position_sync(bid).is_none());
-        assert!(with_combat_runtime(&ctx, |rt| !rt.npc_entities.contains_key(&bid)));
+        assert!(!has_extended_npc(&ctx, sys_id, bid));
     }
 
     // 2. Journal expiry of an accepted mission cleans up linked dungeon runtime, balls, and npc_entities.
@@ -697,7 +689,7 @@ async fn terminal_mission_decline_quit_and_expiry_despawn_linked_dungeon_balls_a
     });
     for &bid in &exp_bids {
         assert!(sys_handle.get_ball_position_sync(bid).is_none());
-        assert!(with_combat_runtime(&ctx, |rt| !rt.npc_entities.contains_key(&bid)));
+        assert!(!has_extended_npc(&ctx, sys_id, bid));
     }
 
     // 3. Declining an offered mission archives it and tears down any linked dungeon runtime instance.

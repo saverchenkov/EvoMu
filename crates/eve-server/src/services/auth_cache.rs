@@ -1375,9 +1375,7 @@ async fn handle_slash_spawn_npc(
     .await
     .map_err(crate::services::domain_err_to_rpc)?;
     crate::combat::npc_ai_weapons_loot::clear_extended_npc_weapon_runtime(ctx, sys_id, &[npc_id]);
-    crate::services::combat_crimewatch::with_mut_combat_runtime(ctx, |rt| {
-        rt.npc_entities.insert(npc_id, entity);
-    });
+    crate::services::combat_crimewatch::insert_extended_npc(ctx, sys_id, entity);
 
     Ok(PyRep::keyval([
         ("command", PyRep::String(cmd.to_string())),
