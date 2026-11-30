@@ -2073,7 +2073,7 @@ impl BridgeRpcError {
             matches!(service.trim(), "slash" | "publicQaToolsServer") && method == "SlashCmd";
 
         if let Some(ref typed) = self.client_error {
-            let is_typed_slash = matches!(
+            let preserve_on_slash_rpc = matches!(
                 typed.as_ref(),
                 ClientError::User {
                     key: UserErrorKey::SlashError,
@@ -2081,9 +2081,11 @@ impl BridgeRpcError {
                 } | ClientError::Rejected {
                     key: UserErrorKey::SlashError,
                     ..
-                }
+                } | ClientError::Internal(_)
+                    | ClientError::Unimplemented { .. }
+                    | ClientError::SessionMismatch(_)
             );
-            if !is_slash_rpc || is_typed_slash {
+            if !is_slash_rpc || preserve_on_slash_rpc {
                 return ClientErrorMapping {
                     client_error: (**typed).clone(),
                     used_unmapped_custom_info_fallback: false,

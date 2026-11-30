@@ -260,82 +260,179 @@ impl V24ClientErrorCatalogue {
     }
 }
 
+fn is_finite_number(value: &PyRep) -> bool {
+    matches!(value, PyRep::Integer(_)) || matches!(value, PyRep::Real(v) if v.is_finite())
+}
+
+fn is_plain_scalar(value: &PyRep) -> bool {
+    matches!(value, PyRep::String(_) | PyRep::Bytes(_)) || is_finite_number(value)
+}
+
+fn is_non_empty_int_seq(value: &PyRep) -> bool {
+    matches!(
+        value,
+        PyRep::List(items) | PyRep::Tuple(items)
+            if !items.is_empty() && items.iter().all(|item| matches!(item, PyRep::Integer(_)))
+    )
+}
+
+/// Validates `const.UE_*` formatting tuples consumed by V24's `cfg.__prepdict` / `cfg.FormatConvert`.
+fn validate_v24_ue_format_tuple(items: &[PyRep]) -> Result<(), String> {
+    match items {
+        [PyRep::Integer(tag), arg] => match *tag {
+            // UE_OWNERID, UE_LOCID, UE_TYPEID, UE_TYPEID2, UE_BPTYPEID, UE_GROUPID, UE_GROUPID2,
+            // UE_CATID, UE_CATID2, UE_DGMATTR, UE_DGMFX, UE_DATETIME, UE_DATE, UE_TIME,
+            // UE_TIMESHRT, UE_OWNERIDNICK, UE_MESSAGEID
+            2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 14 | 15 | 16 | 17 | 25 | 102 => {
+                if matches!(arg, PyRep::Integer(_)) {
+                    Ok(())
+                } else {
+                    Err(format!("expected Integer arg for UE_* tag {tag}, got {arg:?}"))
+                }
+            }
+            // UE_AMT, UE_AMT2, UE_AMT3, UE_DIST, UE_ISK, UE_AUR
+            18 | 19 | 20 | 21 | 28 | 30 => {
+                if is_finite_number(arg) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "expected Integer or finite Real arg for UE_* numeric tag {tag}, got {arg:?}"
+                    ))
+                }
+            }
+            // UE_LOC (2-tuple form)
+            101 => {
+                if matches!(arg, PyRep::String(_) | PyRep::Bytes(_)) {
+                    Ok(())
+                } else {
+                    Err(format!("expected String or Bytes label for UE_LOC (101), got {arg:?}"))
+                }
+            }
+            // UE_TYPEIDL
+            29 => {
+                if is_non_empty_int_seq(arg) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "expected non-empty Integer List/Tuple for UE_TYPEIDL (29), got {arg:?}"
+                    ))
+                }
+            }
+            // UE_LIST
+            103 => {
+                if matches!(
+                    arg,
+                    PyRep::List(elems) | PyRep::Tuple(elems)
+                        if !elems.is_empty() && !elems.iter().any(|e| matches!(e, PyRep::None))
+                ) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "expected non-empty non-None List/Tuple for UE_LIST (103), got {arg:?}"
+                    ))
+                }
+            }
+            // UE_MSGARGS (2-tuple container)
+            22 => {
+                if matches!(
+                    arg,
+                    PyRep::Tuple(pair)
+                        if pair.len() == 2
+                            && matches!(pair[0], PyRep::String(_) | PyRep::Bytes(_))
+                            && matches!(pair[1], PyRep::Dict(_))
+                ) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "expected (String|Bytes, Dict) 2-tuple for UE_MSGARGS (22), got {arg:?}"
+                    ))
+                }
+            }
+            unknown => Err(format!("unknown V24 UE_* format tag {unknown}")),
+        },
+        [PyRep::Integer(tag), a1, a2] => match *tag {
+            // UE_DGMTYPEFX
+            13 => {
+                if matches!(a1, PyRep::Integer(_)) && matches!(a2, PyRep::Integer(_)) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "expected (Integer, Integer) for UE_DGMTYPEFX (13), got ({a1:?}, {a2:?})"
+                    ))
+                }
+            }
+            // UE_TYPEIDANDQUANTITY
+            24 => {
+                if matches!(a1, PyRep::Integer(_)) && is_finite_number(a2) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "expected (Integer, Integer|finite Real) for UE_TYPEIDANDQUANTITY (24), got ({a1:?}, {a2:?})"
+                    ))
+                }
+            }
+            // UE_LOC (3-tuple form with localization kwargs dict)
+            101 => {
+                if matches!(a1, PyRep::String(_) | PyRep::Bytes(_)) && matches!(a2, PyRep::Dict(_))
+                {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "expected (String|Bytes, Dict) for UE_LOC (101), got ({a1:?}, {a2:?})"
+                    ))
+                }
+            }
+            unknown => Err(format!("unknown 3-tuple V24 UE_* format tag {unknown}")),
+        },
+        other => Err(format!("invalid V24 UE_* tuple shape: {other:?}")),
+    }
+}
+
 fn validate_param_wire_value(kind: V24ParamKind, value: &PyRep) -> Result<(), String> {
     if matches!(value, PyRep::None) {
         return Err("required parameter value must not be PyRep::None".to_owned());
     }
 
     match kind {
-        V24ParamKind::Numeric => match value {
-            PyRep::Integer(_) => Ok(()),
-            PyRep::Real(v) if v.is_finite() => Ok(()),
-            PyRep::Real(_) => Err("numeric parameter must be finite".to_owned()),
-            other => Err(format!("expected Integer or finite Real for numeric, got {other:?}")),
-        },
-        V24ParamKind::Item => match value {
-            PyRep::Integer(_) => Ok(()),
-            PyRep::Tuple(items)
-                if items.len() == 2
-                    && matches!(items[0], PyRep::Integer(4))
-                    && matches!(items[1], PyRep::Integer(_)) =>
-            {
+        V24ParamKind::Numeric
+        | V24ParamKind::DateTime
+        | V24ParamKind::FormattedTime
+        | V24ParamKind::TimeInterval => {
+            if is_finite_number(value) {
                 Ok(())
-            }
-            other => Err(format!(
-                "expected Integer or (4, typeID) tuple for item, got {other:?}"
-            )),
-        },
-        V24ParamKind::Character | V24ParamKind::Location | V24ParamKind::NpcOrganization => {
-            match value {
-                PyRep::Integer(_) => Ok(()),
-                PyRep::Tuple(items)
-                    if items.len() == 2
-                        && matches!(items[0], PyRep::Integer(_))
-                        && matches!(items[1], PyRep::Integer(_)) =>
-                {
-                    Ok(())
-                }
-                other => Err(format!(
-                    "expected Integer or (tag, id) tuple for {kind:?}, got {other:?}"
-                )),
+            } else {
+                Err(format!(
+                    "expected Integer or finite Real for {kind:?}, got {value:?}"
+                ))
             }
         }
-        V24ParamKind::MessageId => match value {
+        V24ParamKind::Item
+        | V24ParamKind::Character
+        | V24ParamKind::Location
+        | V24ParamKind::NpcOrganization
+        | V24ParamKind::MessageId => match value {
             PyRep::Integer(_) => Ok(()),
-            PyRep::Tuple(items)
-                if items.len() == 2
-                    && matches!(items[0], PyRep::Integer(101))
-                    && matches!(items[1], PyRep::String(_) | PyRep::Bytes(_)) =>
-            {
-                Ok(())
-            }
-            other => Err(format!(
-                "expected Integer or (101, label) tuple for messageid, got {other:?}"
-            )),
+            other => Err(format!("expected bare Integer ID for {kind:?}, got {other:?}")),
         },
-        V24ParamKind::DateTime | V24ParamKind::FormattedTime | V24ParamKind::TimeInterval => {
-            match value {
-                PyRep::Integer(_) => Ok(()),
-                PyRep::Real(v) if v.is_finite() => Ok(()),
-                PyRep::Tuple(items) if !items.is_empty() => Ok(()),
-                other => Err(format!(
-                    "expected Integer, finite Real, or Tuple for {kind:?}, got {other:?}"
-                )),
+        V24ParamKind::CharacterList => {
+            if matches!(value, PyRep::Integer(_)) || is_non_empty_int_seq(value) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "expected Integer or non-empty Integer List/Tuple for characterlist, got {value:?}"
+                ))
             }
         }
-        V24ParamKind::CharacterList => match value {
-            PyRep::List(_) | PyRep::Tuple(_) | PyRep::Integer(_) => Ok(()),
-            other => Err(format!(
-                "expected List, Tuple, or Integer for characterlist, got {other:?}"
-            )),
-        },
         V24ParamKind::Plain | V24ParamKind::Generic => match value {
-            PyRep::String(_) | PyRep::Bytes(_) | PyRep::Integer(_) => Ok(()),
-            PyRep::Real(v) if v.is_finite() => Ok(()),
-            PyRep::Tuple(items) if !items.is_empty() => Ok(()),
-            PyRep::List(items) if !items.is_empty() => Ok(()),
+            other if is_plain_scalar(other) => Ok(()),
+            PyRep::List(items)
+                if !items.is_empty() && items.iter().all(is_plain_scalar) =>
+            {
+                Ok(())
+            }
+            PyRep::Tuple(items) => validate_v24_ue_format_tuple(items),
             other => Err(format!(
-                "expected String, Bytes, Integer, finite Real, or non-empty Tuple/List for {kind:?}, got {other:?}"
+                "expected String, Bytes, Integer, finite Real, scalar List, or valid UE_* Tuple for {kind:?}, got {other:?}"
             )),
         },
     }

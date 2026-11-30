@@ -127,30 +127,13 @@ fn v24_catalogue_covers_all_4233_dialogs_and_all_124_user_error_keys() {
         ]
     );
 
-    for key in [
-        UserErrorKey::CustomInfo,
-        UserErrorKey::CustomNotify,
-        UserErrorKey::CustomError,
-        UserErrorKey::CustomQuestion,
-        UserErrorKey::UnMachoDestination,
-        UserErrorKey::SlashError,
-        UserErrorKey::ModuleFitFailed,
-        UserErrorKey::NotEnoughCargoSpace,
-        UserErrorKey::NotEnoughChargeSpace,
-        UserErrorKey::NoSpaceForThat,
-        UserErrorKey::NotEnoughCargoSpaceFor1Unit,
-        UserErrorKey::TargetTooFar,
-        UserErrorKey::NotCloseEnoughToJump,
-        UserErrorKey::MarketExceededOrderCount,
-        UserErrorKey::NotEnoughEnergy,
-        UserErrorKey::JumpNotEnoughCap,
-        UserErrorKey::InvalidTargetForModule,
-        UserErrorKey::InvalidTargetGroup,
-        UserErrorKey::CannotUseFittingInStructureWithoutDeed,
-        UserErrorKey::CannotRepairInStructureWithoutDeed,
-        UserErrorKey::StructureDockingDenied,
-        UserErrorKey::StructureServiceUnavailable,
-    ] {
+    let mut checked = 0usize;
+    for key in UserErrorKey::ALL
+        .iter()
+        .copied()
+        .filter(|k| !k.default_args().is_empty())
+    {
+        checked += 1;
         let def = ClientError::User {
             key,
             args: key.default_args(),
@@ -168,6 +151,10 @@ fn v24_catalogue_covers_all_4233_dialogs_and_all_124_user_error_keys() {
                 panic!("default_args_with_message for {key:?} failed V24 validation: {e:?}")
             });
     }
+    assert!(
+        checked >= 33,
+        "expected >= 33 UserErrorKey variants with non-empty default_args, checked {checked}"
+    );
 }
 
 #[test]
@@ -1025,6 +1012,268 @@ fn negative_missing_and_incompatible_params_are_rejected_by_name() {
         dup_extra_err[0].contains("duplicate parameter 'extra'"),
         "{dup_extra_err:?}"
     );
+
+    // Typed localization kinds (`Item`, `Character`, `Location`, `NpcOrganization`, `MessageId`)
+    // must require bare `PyRep::Integer` IDs and reject formatted tuples.
+    let tuple_item = ClientError::User {
+        key: UserErrorKey::CantDockWhileModuleActive,
+        args: vec![("moduleType".into(), UserErrorArg::TypeId(587).into_pyrep())],
+    };
+    let tuple_item_err = catalogue
+        .validate_client_error(&tuple_item)
+        .expect_err("(4, typeID) tuple must be rejected for V24ParamKind::Item");
+    assert!(tuple_item_err[0].contains("moduleType"), "{tuple_item_err:?}");
+
+    let tuple_character = ClientError::User {
+        key: UserErrorKey::InsureShipFailedSingleContract,
+        args: vec![(
+            "ownerName".into(),
+            PyRep::Tuple(vec![PyRep::Integer(999), PyRep::Integer(123)]),
+        )],
+    };
+    let tuple_char_err = catalogue
+        .validate_client_error(&tuple_character)
+        .expect_err("untagged (999, 123) tuple must be rejected for V24ParamKind::Character");
+    assert!(tuple_char_err[0].contains("ownerName"), "{tuple_char_err:?}");
+    catalogue
+        .validate_client_error(&ClientError::User {
+            key: UserErrorKey::InsureShipFailedSingleContract,
+            args: vec![("ownerName".into(), PyRep::Integer(90_000_001))],
+        })
+        .expect("bare integer charID must satisfy V24ParamKind::Character");
+
+    // Plain/Generic must reject arbitrary tuples/unknown UE tags while accepting valid UE_* tuples.
+    for (desc, bad_val) in [
+        ("1-tuple None", PyRep::Tuple(vec![PyRep::None])),
+        (
+            "unknown tag 999",
+            PyRep::Tuple(vec![PyRep::Integer(999), PyRep::String("bad".into())]),
+        ),
+        (
+            "UE_TYPEID with string",
+            PyRep::Tuple(vec![PyRep::Integer(4), PyRep::String("not_int".into())]),
+        ),
+        (
+            "UE_LOC with integer",
+            PyRep::Tuple(vec![PyRep::Integer(101), PyRep::Integer(42)]),
+        ),
+        ("empty list", PyRep::List(vec![])),
+        ("list with None", PyRep::List(vec![PyRep::None])),
+        (
+            "UE_TYPEIDANDQUANTITY with NaN",
+            PyRep::Tuple(vec![
+                PyRep::Integer(24),
+                PyRep::Integer(587),
+                PyRep::Real(f64::NAN),
+            ]),
+        ),
+        (
+            "UE_MSGARGS malformed inner pair",
+            PyRep::Tuple(vec![PyRep::Integer(22), PyRep::String("not_pair".into())]),
+        ),
+    ] {
+        let err = catalogue
+            .validate_client_error(&ClientError::User {
+                key: UserErrorKey::CustomInfo,
+                args: vec![("info".into(), bad_val)],
+            })
+            .err()
+            .unwrap_or_else(|| panic!("expected rejection for {desc}"));
+        assert!(err[0].contains("info"), "{desc}: {err:?}");
+    }
+
+    for (desc, key, arg_name, good_val) in [
+        (
+            "NoCharges UE_TYPEID (4, 587)",
+            UserErrorKey::NoCharges,
+            "launcher",
+            UserErrorArg::TypeId(587).into_pyrep(),
+        ),
+        (
+            "UE_LOC 2-tuple",
+            UserErrorKey::CustomInfo,
+            "info",
+            UserErrorArg::Label("UI/Messages/Test").into_pyrep(),
+        ),
+        (
+            "UE_LOC 3-tuple",
+            UserErrorKey::CustomInfo,
+            "info",
+            PyRep::Tuple(vec![
+                PyRep::Integer(101),
+                PyRep::String("UI/Messages/Test".into()),
+                PyRep::Dict(vec![(PyRep::String("k".into()), PyRep::Integer(1))]),
+            ]),
+        ),
+        (
+            "UE_TYPEIDANDQUANTITY (24, 587, 10)",
+            UserErrorKey::CustomInfo,
+            "info",
+            PyRep::Tuple(vec![
+                PyRep::Integer(24),
+                PyRep::Integer(587),
+                PyRep::Integer(10),
+            ]),
+        ),
+        (
+            "UE_LIST (103, [Rifter, Merlin])",
+            UserErrorKey::CustomInfo,
+            "info",
+            PyRep::Tuple(vec![
+                PyRep::Integer(103),
+                PyRep::List(vec![
+                    PyRep::String("Rifter".into()),
+                    PyRep::String("Merlin".into()),
+                ]),
+            ]),
+        ),
+        (
+            "UE_TYPEIDL (29, [587, 588])",
+            UserErrorKey::CustomInfo,
+            "info",
+            PyRep::Tuple(vec![
+                PyRep::Integer(29),
+                PyRep::Tuple(vec![PyRep::Integer(587), PyRep::Integer(588)]),
+            ]),
+        ),
+        (
+            "UE_MSGARGS (22, (label, dict))",
+            UserErrorKey::CustomInfo,
+            "info",
+            PyRep::Tuple(vec![
+                PyRep::Integer(22),
+                PyRep::Tuple(vec![
+                    PyRep::String("UI/Messages/Args".into()),
+                    PyRep::Dict(vec![]),
+                ]),
+            ]),
+        ),
+        (
+            "UE_DGMTYPEFX (13, 587, 10)",
+            UserErrorKey::CustomInfo,
+            "info",
+            PyRep::Tuple(vec![
+                PyRep::Integer(13),
+                PyRep::Integer(587),
+                PyRep::Integer(10),
+            ]),
+        ),
+        (
+            "UE_DIST (21, 1500.0)",
+            UserErrorKey::CustomInfo,
+            "info",
+            PyRep::Tuple(vec![PyRep::Integer(21), PyRep::Real(1_500.0)]),
+        ),
+        (
+            "non-empty scalar list",
+            UserErrorKey::CustomInfo,
+            "info",
+            PyRep::List(vec![PyRep::String("alpha".into()), PyRep::Integer(7)]),
+        ),
+    ] {
+        catalogue
+            .validate_client_error(&ClientError::User {
+                key,
+                args: vec![(arg_name.into(), good_val)],
+            })
+            .unwrap_or_else(|e| panic!("valid UE payload {desc} failed validation: {e:?}"));
+    }
+
+    // Synthetic single-entry V24 catalogue checks covering kinds not used by current 124 UserErrorKey variants.
+    let synthetic_catalogue_for_kind = |kind_json: &str| {
+        let json = format!(
+            r#"{{"version":1,"source":"synthetic","dialog_count":1,"dialogs":{{"NotCloseEnoughToJump":{{"dialog_id":1329,"dialog_type":3,"body_id":1,"title_id":2,"params":[{{"name":"maxdist","kind":"{kind_json}"}}]}}}}}}"#
+        );
+        V24ClientErrorCatalogue::from_json_str(&json).expect("parse synthetic catalogue")
+    };
+
+    for kind_json in ["messageid", "location", "npcOrganization"] {
+        let cat = synthetic_catalogue_for_kind(kind_json);
+        let bad = match kind_json {
+            "messageid" => UserErrorArg::Label("UI/Messages/Test").into_pyrep(),
+            _ => PyRep::Tuple(vec![PyRep::Integer(999), PyRep::Integer(123)]),
+        };
+        assert!(
+            cat.validate_client_error(&ClientError::User {
+                key: UserErrorKey::NotCloseEnoughToJump,
+                args: vec![("maxdist".into(), bad)],
+            })
+            .is_err(),
+            "{kind_json} must reject formatted/untagged tuple"
+        );
+        cat.validate_client_error(&ClientError::User {
+            key: UserErrorKey::NotCloseEnoughToJump,
+            args: vec![("maxdist".into(), PyRep::Integer(30_000_142))],
+        })
+        .unwrap_or_else(|e| panic!("{kind_json} must accept bare Integer ID: {e:?}"));
+    }
+
+    for kind_json in ["datetime", "formattedtime", "timeinterval"] {
+        let cat = synthetic_catalogue_for_kind(kind_json);
+        assert!(
+            cat.validate_client_error(&ClientError::User {
+                key: UserErrorKey::NotCloseEnoughToJump,
+                args: vec![("maxdist".into(), PyRep::Tuple(vec![PyRep::None]))],
+            })
+            .is_err(),
+            "{kind_json} must reject arbitrary Tuple"
+        );
+        cat.validate_client_error(&ClientError::User {
+            key: UserErrorKey::NotCloseEnoughToJump,
+            args: vec![("maxdist".into(), PyRep::Integer(133_000_000))],
+        })
+        .unwrap_or_else(|e| panic!("{kind_json} must accept Integer: {e:?}"));
+    }
+
+    let charlist_cat = synthetic_catalogue_for_kind("characterlist");
+    for bad_list in [
+        PyRep::List(vec![]),
+        PyRep::Tuple(vec![]),
+        PyRep::List(vec![PyRep::None]),
+        PyRep::List(vec![PyRep::String("9001".into())]),
+    ] {
+        assert!(
+            charlist_cat
+                .validate_client_error(&ClientError::User {
+                    key: UserErrorKey::NotCloseEnoughToJump,
+                    args: vec![("maxdist".into(), bad_list)],
+                })
+                .is_err(),
+            "characterlist must reject empty or non-integer container"
+        );
+    }
+    for good_list in [
+        PyRep::Integer(90_001),
+        PyRep::List(vec![PyRep::Integer(90_001), PyRep::Integer(90_002)]),
+        PyRep::Tuple(vec![PyRep::Integer(90_001)]),
+    ] {
+        charlist_cat
+            .validate_client_error(&ClientError::User {
+                key: UserErrorKey::NotCloseEnoughToJump,
+                args: vec![("maxdist".into(), good_list)],
+            })
+            .expect("characterlist must accept Integer or non-empty Integer List/Tuple");
+    }
+
+    let generic_cat = synthetic_catalogue_for_kind("generic");
+    assert!(
+        generic_cat
+            .validate_client_error(&ClientError::User {
+                key: UserErrorKey::NotCloseEnoughToJump,
+                args: vec![(
+                    "maxdist".into(),
+                    PyRep::Tuple(vec![PyRep::Integer(999), PyRep::String("bad".into())]),
+                )],
+            })
+            .is_err(),
+        "generic must reject unknown UE_* tuple"
+    );
+    generic_cat
+        .validate_client_error(&ClientError::User {
+            key: UserErrorKey::NotCloseEnoughToJump,
+            args: vec![("maxdist".into(), UserErrorArg::Label("UI/Generic").into_pyrep())],
+        })
+        .expect("generic must accept valid UE_LOC tuple");
 }
 
 #[test]
@@ -1083,4 +1332,57 @@ fn rpc_fault_round_trips_convert_without_unmapped_custom_info_fallback() {
             method: "InsureShip".into(),
         }
     );
+}
+
+#[test]
+fn rpc_fault_internal_session_and_unimplemented_preserved_on_slash_cmd() {
+    for service in ["slash", "publicQaToolsServer"] {
+        for &kind in InternalFaultKind::ALL {
+            let rpc = BridgeRpcError::from_rpc_fault(RpcFault::internal(kind, "slash fault"));
+            let mapped = rpc.to_client_error_mapped(service, "SlashCmd");
+            assert!(!mapped.used_unmapped_custom_info_fallback);
+            assert_eq!(
+                mapped.client_error,
+                ClientError::Internal(format!("{}: slash fault", kind.as_code())),
+                "{service}.SlashCmd downgraded InternalFaultKind::{kind:?}: {:?}",
+                mapped.client_error
+            );
+        }
+
+        let mapped_session =
+            BridgeRpcError::from_rpc_fault(RpcFault::session_mismatch("stale moniker"))
+                .to_client_error_mapped(service, "SlashCmd");
+        assert!(!mapped_session.used_unmapped_custom_info_fallback);
+        assert_eq!(
+            mapped_session.client_error,
+            ClientError::SessionMismatch("stale moniker".into())
+        );
+
+        let mapped_unimpl =
+            BridgeRpcError::from_rpc_fault(RpcFault::unimplemented(service, "SlashCmd"))
+                .to_client_error_mapped(service, "SlashCmd");
+        assert!(!mapped_unimpl.used_unmapped_custom_info_fallback);
+        assert_eq!(
+            mapped_unimpl.client_error,
+            ClientError::Unimplemented {
+                service: service.into(),
+                method: "SlashCmd".into(),
+            }
+        );
+
+        // Non-SlashError typed User/Rejected faults continue mapping to SlashError on SlashCmd.
+        let slash_denied = BridgeRpcError::insufficient_role(1, 0, "slash.SlashCmd", "GM required")
+            .to_client_error_mapped(service, "SlashCmd");
+        assert!(
+            matches!(
+                slash_denied.client_error,
+                ClientError::User {
+                    key: UserErrorKey::SlashError,
+                    ..
+                }
+            ),
+            "expected SlashError for insufficient_role on {service}.SlashCmd, got {:?}",
+            slash_denied.client_error
+        );
+    }
 }
