@@ -1414,6 +1414,197 @@ pub(crate) fn validate_and_apply_fitting_with_failed_ship(
     )
 }
 
+fn has_corp_office_ancestor_in_snap(
+    snap: &eve_db::WorldStateSnapshot,
+    corp_id: i64,
+    item_id: i64,
+) -> bool {
+    let Some(item) = snap.items.get(&item_id) else {
+        return false;
+    };
+    let mut cur_loc = item.location_id;
+    for _ in 0..8 {
+        if (60_000_000..=69_999_999).contains(&cur_loc)
+            || snap.structures.contains_key(&cur_loc)
+            || cur_loc >= 1_000_000_000_000
+        {
+            break;
+        }
+        let Some(parent) = snap.items.get(&cur_loc) else {
+            break;
+        };
+        if parent.owner_id != corp_id {
+            break;
+        }
+        if parent.type_id == 27 {
+            return true;
+        }
+        cur_loc = parent.location_id;
+    }
+    false
+}
+
+fn validate_corp_take_at_root_in_snap(
+    snap: &eve_db::WorldStateSnapshot,
+    char_id: i64,
+    corp_id: i64,
+    root_loc: i64,
+    root_flag: InventoryFlag,
+    inside_container: bool,
+) -> Result<(), BridgeRpcError> {
+    if root_loc > 0 && !snap.has_structure_acl_access(root_loc, char_id) {
+        let msg = format!("Character {char_id} lacks structure ACL access at {root_loc}");
+        return Err(BridgeRpcError::with_client_error(
+            "DestinationAccessDenied",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
+    }
+    if !snap
+        .corporations
+        .get(&corp_id)
+        .is_some_and(|c| !eve_db::is_excluded_corp_member(c, char_id))
+    {
+        let msg = format!("Character {char_id} is not an active member of corporation {corp_id}");
+        return Err(BridgeRpcError::with_client_error(
+            "CorpRoleDenied",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
+    }
+    let (is_ceo, role_mask) = eve_db::corp_actor::effective_corp_roles_promoted_only(
+        snap,
+        corp_id,
+        char_id,
+        Some(root_loc),
+    );
+    if is_ceo || eve_db::corp_roles::has_role(role_mask, eve_db::corp_roles::ROLE_DIRECTOR) {
+        return Ok(());
+    }
+    if let Some(div_idx) = eve_db::corp_division_from_flag(root_flag) {
+        if !eve_db::corp_roles::has_role(
+            role_mask,
+            eve_db::corp_roles::ROLE_HANGAR_CAN_TAKE[div_idx],
+        ) {
+            let msg = format!(
+                "Character {char_id} lacks corporation hangar division {} take role",
+                div_idx + 1
+            );
+            return Err(BridgeRpcError::with_client_error(
+                "CorpRoleDenied",
+                msg.clone(),
+                ClientError::CustomInfo(msg),
+            ));
+        }
+        if inside_container
+            && !eve_db::corp_roles::has_role(
+                role_mask,
+                eve_db::corp_roles::ROLE_CONTAINER_CAN_TAKE[div_idx],
+            )
+        {
+            let msg = format!(
+                "Character {char_id} lacks corporation hangar division {} container take role",
+                div_idx + 1
+            );
+            return Err(BridgeRpcError::with_client_error(
+                "CorpRoleDenied",
+                msg.clone(),
+                ClientError::CustomInfo(msg),
+            ));
+        }
+        return Ok(());
+    }
+    if matches!(
+        root_flag,
+        InventoryFlag::Deliveries
+            | InventoryFlag::CorpDeliveries
+            | InventoryFlag::CapsuleerDeliveries
+    ) {
+        let deliveries_roles = eve_db::corp_roles::ROLE_DELIVERIES_HANGAR_TAKE
+            | eve_db::corp_roles::ROLE_FACTORY_MANAGER
+            | eve_db::corp_roles::ROLE_TRADER;
+        if (role_mask & deliveries_roles) == 0 {
+            let msg =
+                format!("Character {char_id} lacks role to take from corporation deliveries");
+            return Err(BridgeRpcError::with_client_error(
+                "CorpRoleDenied",
+                msg.clone(),
+                ClientError::CustomInfo(msg),
+            ));
+        }
+        if inside_container
+            && !eve_db::corp_roles::has_role(
+                role_mask,
+                eve_db::corp_roles::ROLE_DELIVERIES_HANGAR_CONTAINER_TAKE,
+            )
+        {
+            let msg = format!(
+                "Character {char_id} lacks corporation deliveries container take role"
+            );
+            return Err(BridgeRpcError::with_client_error(
+                "CorpRoleDenied",
+                msg.clone(),
+                ClientError::CustomInfo(msg),
+            ));
+        }
+        return Ok(());
+    }
+    let msg = format!(
+        "Director or CEO role required to take corporation item from flag {:?}",
+        root_flag
+    );
+    Err(BridgeRpcError::with_client_error(
+        "CorpRoleDenied",
+        msg.clone(),
+        ClientError::CustomInfo(msg),
+    ))
+}
+
+fn validate_corp_item_take_access_in_snap(
+    snap: &eve_db::WorldStateSnapshot,
+    char_id: i64,
+    corp_id: i64,
+    item: &eve_db::InventoryItemRecord,
+    treat_target_as_container: bool,
+) -> Result<(), BridgeRpcError> {
+    crate::services::fitting_containers_ships::check_item_lock_impound_asset_safety_in_snap(
+        snap, item,
+    )?;
+    let (mut root_loc, mut root_flag) = (item.location_id, item.flag);
+    let mut inside_container = treat_target_as_container;
+    for _ in 0..8 {
+        if (60_000_000..=69_999_999).contains(&root_loc)
+            || snap.structures.contains_key(&root_loc)
+            || root_loc >= 1_000_000_000_000
+        {
+            break;
+        }
+        let Some(parent) = snap.items.get(&root_loc) else {
+            break;
+        };
+        if parent.owner_id != corp_id {
+            break;
+        }
+        if parent.type_id == 27 {
+            // Stop at corp offices (type_id 27) after resolving station/structure location so
+            // root_flag preserves the CorpSAG division instead of the office's Hangar flag.
+            root_loc = parent.location_id;
+            break;
+        }
+        inside_container = true;
+        root_loc = parent.location_id;
+        root_flag = parent.flag;
+    }
+    validate_corp_take_at_root_in_snap(
+        snap,
+        char_id,
+        corp_id,
+        root_loc,
+        root_flag,
+        inside_container,
+    )
+}
+
 fn validate_source_container_in_snap(
     ctx: &ServerContext,
     snap: &eve_db::WorldStateSnapshot,
@@ -1460,7 +1651,7 @@ fn validate_source_container_in_snap(
         ));
     }
     crate::services::fitting_containers_ships::validate_container_password_in_snap(
-        snap, cont_id, char_id, None, false,
+        snap, cont_id, char_id, None, true,
     )?;
 
     let caller_corp = snap
@@ -1471,15 +1662,15 @@ fn validate_source_container_in_snap(
         .unwrap_or(0);
     let valid_player_corp = caller_corp > 0
         && !eve_db::is_npc_corporation(&ctx.sde, caller_corp)
-        && !snap
+        && snap
             .corporations
             .get(&caller_corp)
-            .is_some_and(|c| eve_db::is_excluded_corp_member(c, char_id));
+            .is_some_and(|c| !eve_db::is_excluded_corp_member(c, char_id));
     let at_station_corp_office = valid_player_corp
         && snap.items.get(&cont.location_id).is_some_and(|off| {
             off.type_id == 27 && off.owner_id == caller_corp && off.location_id == station_id
         });
-    let is_corp_sag_flag = matches!(cont.flag as u16, 116..=122);
+    let is_corp_sag_flag = eve_db::corp_division_from_flag(cont.flag).is_some();
 
     if valid_player_corp && cont.owner_id == caller_corp {
         if !(cont.location_id == station_id || at_station_corp_office) {
@@ -1490,24 +1681,7 @@ fn validate_source_container_in_snap(
                 ClientError::CustomInfo(msg),
             ));
         }
-        let probe = eve_db::InventoryItemRecord {
-            item_id: i64::MIN,
-            type_id: cont.type_id,
-            owner_id: caller_corp,
-            location_id: cont_id,
-            flag: InventoryFlag::None,
-            quantity: 1,
-            singleton: false,
-            version: 1,
-            ..Default::default()
-        };
-        crate::services::inventory_bound::validate_corp_source_item_take_access_in_snap(
-            ctx,
-            snap,
-            char_id,
-            caller_corp,
-            &probe,
-        )?;
+        validate_corp_item_take_access_in_snap(snap, char_id, caller_corp, cont, true)?;
         return Ok(caller_corp);
     }
 
@@ -1515,24 +1689,17 @@ fn validate_source_container_in_snap(
         if cont.location_id == station_id && cont.flag == InventoryFlag::Hangar {
             return Ok(char_id);
         }
-        if at_station_corp_office && is_corp_sag_flag {
-            let probe = eve_db::InventoryItemRecord {
-                item_id: i64::MIN,
-                type_id: cont.type_id,
-                owner_id: caller_corp,
-                location_id: cont_id,
-                flag: InventoryFlag::None,
-                quantity: 1,
-                singleton: false,
-                version: 1,
-                ..Default::default()
-            };
-            crate::services::inventory_bound::validate_corp_source_item_take_access_in_snap(
-                ctx,
+        if valid_player_corp
+            && is_corp_sag_flag
+            && (at_station_corp_office || cont.location_id == station_id)
+        {
+            validate_corp_take_at_root_in_snap(
                 snap,
                 char_id,
                 caller_corp,
-                &probe,
+                station_id,
+                cont.flag,
+                false,
             )?;
             return Ok(char_id);
         }
@@ -1648,6 +1815,14 @@ fn validate_single_ship_target_in_snap(
         let msg = format!("Target {ship_id} must be an owned ship at station {station_id}");
         return Err(BridgeRpcError::with_client_error(
             "InvalidFittingTarget",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
+    }
+    if !sh.singleton && !snap.has_structure_acl_access(station_id, char_id) {
+        let msg = format!("Character {char_id} lacks structure ACL access at {station_id}");
+        return Err(BridgeRpcError::with_client_error(
+            "DestinationAccessDenied",
             msg.clone(),
             ClientError::CustomInfo(msg),
         ));
@@ -2432,7 +2607,11 @@ fn validate_and_apply_fitting_with_options(
             None
         };
 
-        let mut resolved_ship_ids: Vec<i64> = Vec::new();
+        enum ShipWorkItem {
+            Explicit(i64),
+            AutoSelect(i64),
+        }
+        let mut work_items: Vec<ShipWorkItem> = Vec::new();
         if !target_ship_ids.is_empty() {
             for &ship_id in target_ship_ids {
                 validate_single_ship_target_in_snap(
@@ -2446,11 +2625,7 @@ fn validate_and_apply_fitting_with_options(
                     false,
                     rename_requested,
                 )?;
-                if let Some(sh) = snap.items.get_mut(&ship_id) {
-                    sh.singleton = true;
-                    sh.version += 1;
-                }
-                resolved_ship_ids.push(ship_id);
+                work_items.push(ShipWorkItem::Explicit(ship_id));
             }
         } else if let Some((auto_tid, max_ships)) = options.auto_select_ship_type_and_limit {
             let plan = plan_auto_select_ships_in_snap(
@@ -2474,6 +2649,24 @@ fn validate_and_apply_fitting_with_options(
                     rename_requested,
                 )?;
                 for _ in 0..take_count {
+                    work_items.push(ShipWorkItem::AutoSelect(cand_id));
+                }
+            }
+        }
+
+        let mut resolved_ship_ids: Vec<i64> = Vec::new();
+        for work_item in work_items {
+            let ship_id = match work_item {
+                ShipWorkItem::Explicit(ship_id) => {
+                    if let Some(sh) = snap.get_any_item_mut(ship_id) {
+                        if !sh.singleton {
+                            sh.singleton = true;
+                            sh.version += 1;
+                        }
+                    }
+                    ship_id
+                }
+                ShipWorkItem::AutoSelect(cand_id) => {
                     let Some(current) = snap.items.get(&cand_id).cloned() else {
                         let msg = format!("Target ship {cand_id} not found");
                         return Err(BridgeRpcError::with_client_error(
@@ -2520,7 +2713,7 @@ fn validate_and_apply_fitting_with_options(
                                     ClientError::CustomInfo(msg),
                                 )
                             })?;
-                        resolved_ship_ids.push(minted.item_id);
+                        minted.item_id
                     } else {
                         if let Some(orig) = snap.get_any_item_mut(cand_id) {
                             if !orig.singleton {
@@ -2528,13 +2721,11 @@ fn validate_and_apply_fitting_with_options(
                                 orig.version += 1;
                             }
                         }
-                        resolved_ship_ids.push(cand_id);
+                        cand_id
                     }
                 }
-            }
-        }
-
-        for &ship_id in &resolved_ship_ids {
+            };
+            resolved_ship_ids.push(ship_id);
             let ship_type_id = snap.items.get(&ship_id).map(|s| s.type_id).unwrap_or(0);
             let mut engine =
                 eve_dogma::ShipFittingEngine::from_sde(ship_id, ship_type_id, &ctx.sde)
@@ -2593,7 +2784,26 @@ fn validate_and_apply_fitting_with_options(
                 };
                 let is_valid_fit_stack =
                     |snap_ref: &eve_db::WorldStateSnapshot, it: &eve_db::InventoryItemRecord| -> bool {
-                        let actor = if it.owner_id == char_id {
+                        if it.owner_id != char_id
+                            && (!snap_ref.corporations.contains_key(&it.owner_id)
+                                || validate_corp_item_take_access_in_snap(
+                                    snap_ref,
+                                    char_id,
+                                    it.owner_id,
+                                    it,
+                                    false,
+                                )
+                                .is_err())
+                        {
+                            return false;
+                        }
+                        // Note: `eve_db::resolve_corp_root_location` walks into `type_id == 27`
+                        // office items and overwrites `CorpSAG1..7` with `Hangar`; for non-office
+                        // containers (`CorpDeliveries` and direct/Upwell `CorpSAG`), passing
+                        // `Some(char_id)` delegates directly to `eve_db::validate_corp_take_access`.
+                        let actor = if it.owner_id == char_id
+                            || !has_corp_office_ancestor_in_snap(snap_ref, it.owner_id, it.item_id)
+                        {
                             Some(char_id)
                         } else {
                             None
@@ -2634,8 +2844,8 @@ fn validate_and_apply_fitting_with_options(
                             let owner_ok = if i.owner_id == char_id {
                                 true
                             } else if cont_owner != char_id && i.owner_id == cont_owner {
-                                crate::services::inventory_bound::validate_corp_source_item_take_access_in_snap(
-                                    ctx, snap, char_id, cont_owner, i,
+                                validate_corp_item_take_access_in_snap(
+                                    snap, char_id, cont_owner, i, false,
                                 )
                                 .is_ok()
                             } else {
@@ -2647,6 +2857,7 @@ fn validate_and_apply_fitting_with_options(
                                     i.flag,
                                     InventoryFlag::None
                                         | InventoryFlag::Hangar
+                                        | InventoryFlag::Cargo
                                         | InventoryFlag::Unlocked
                                 )
                                 && is_valid_fit_stack(snap, i)
@@ -2689,7 +2900,21 @@ fn validate_and_apply_fitting_with_options(
                         break;
                     }
                     let take = avail.min(to_consume);
-                    let actor = if src_owner == char_id {
+                    if src_owner != char_id {
+                        let Some(src_rec) = snap.items.get(&cid) else {
+                            continue;
+                        };
+                        if validate_corp_item_take_access_in_snap(
+                            snap, char_id, src_owner, src_rec, false,
+                        )
+                        .is_err()
+                        {
+                            continue;
+                        }
+                    }
+                    let actor = if src_owner == char_id
+                        || !has_corp_office_ancestor_in_snap(snap, src_owner, cid)
+                    {
                         Some(char_id)
                     } else {
                         None
@@ -2802,11 +3027,14 @@ fn validate_and_apply_fitting_with_options(
             if ship_fitted {
                 fitted_count += 1;
             }
-            if ship_failed && failed_ship_id.is_none() {
-                failed_ship_id = Some(ship_id);
+            if ship_failed {
+                if failed_ship_id.is_none() {
+                    failed_ship_id = Some(ship_id);
+                }
+                break;
             }
             if let Some(label) = options.ship_name {
-                if !ship_failed && (ship_fitted || sorted_desired.is_empty()) {
+                if ship_fitted || sorted_desired.is_empty() {
                     if snap
                         .item_custom_names
                         .get(&ship_id)
