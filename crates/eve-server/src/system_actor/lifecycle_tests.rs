@@ -3633,7 +3633,7 @@ fn g3r_no_cold_wake_for_npc_paths() {
         before_summary.npc_entities_live + 1
     );
     // 4. Entosis military-index kill check sees parked entity without waking Cold system.
-    crate::services::sov_gameplay_entosis::record_rat_kill_military_index(
+    crate::services::sov_gameplay::sov_gameplay_entosis::record_rat_kill_military_index(
         &ctx,
         cold_sys,
         npc_ball_id,
@@ -3674,7 +3674,7 @@ async fn g3r_read_your_writes_npc_spawn_entity_ids_view() {
         ])
         .await
     );
-    let v_after_commit = h.view().npc_spawn_entity_ids;
+    let v_after_commit = h.view().npc_spawn_entity_ids.clone();
     assert_eq!(v_after_commit.len(), 4);
     for id in [e1, e2, e3, e4] {
         assert!(v_after_commit.contains(&id), "view must reflect committed entity {id} immediately");

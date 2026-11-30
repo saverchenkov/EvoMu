@@ -2026,7 +2026,7 @@ fn system_command_may_mutate_system_view_classifies_reads_vs_writes() {
     .may_mutate_system_view());
     assert!(!SystemCommand::NpcSpawnsPlanAiStep {
         npc_ids: HashSet::new(),
-        ball_kinematics: HashMap::new(),
+        ball_kinematics: std::collections::HashMap::new(),
         player_targets: Vec::new(),
         current_tick: 1,
         dt: 1.0,

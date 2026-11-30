@@ -299,7 +299,7 @@ pub async fn despawn_entities_in_ballpark(
             .cloned()
             .or_else(|| ctx.systems.get_handle(sys_id))
         {
-            let tracked = live_handle.view().npc_spawn_entity_ids;
+            let tracked = live_handle.view().npc_spawn_entity_ids.clone();
             let to_remove: Vec<i64> = valid_ids
                 .iter()
                 .copied()

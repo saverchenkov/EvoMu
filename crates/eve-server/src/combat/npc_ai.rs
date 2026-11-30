@@ -1556,7 +1556,7 @@ pub(crate) struct DestroyedNpcOutcome {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct AiBallKinematics {
+pub struct AiBallKinematics {
     pub(crate) position: DVec3,
     pub(crate) radius: f64,
     pub(crate) target_sig_radius: f64,
@@ -1626,13 +1626,13 @@ pub struct NpcAiWorldEffectsOutput {
     pub damaged_target_ids: Vec<i64>,
 }
 
-pub(crate) struct AiStepPlan {
+pub struct AiStepPlan {
     pub(crate) to_remove: Vec<i64>,
     pub(crate) mode_updates: Vec<ModeUpdate>,
     pub(crate) dmg_actions: Vec<AiDamageAction>,
 }
 
-pub(crate) struct AiCleanupActions {
+pub struct AiCleanupActions {
     pub(crate) clone_soldier_cooldowns: Vec<u64>,
     pub(crate) destroyed_tracked_npcs: Vec<(i64, NpcCombatEntity)>,
     pub(crate) remaining_destructions: Vec<(i64, i64, Ball)>,
@@ -1669,7 +1669,7 @@ pub(crate) fn step_system_npc_spawns_ai_sync(
     let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
         return;
     };
-    let npc_ids_arc = sys_handle.view().npc_spawn_entity_ids;
+    let npc_ids_arc = sys_handle.view().npc_spawn_entity_ids.clone();
     if npc_ids_arc.is_empty() {
         return;
     }

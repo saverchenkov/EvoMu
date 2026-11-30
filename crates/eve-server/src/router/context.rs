@@ -850,7 +850,7 @@ impl ServerContext {
                 crate::services::inventory_fitting::execute_pending_cycle_actions(&ctx, sys_id).await;
                 if !destroyed_balls.is_empty() {
                     if let Some(handle) = ctx.systems.get_handle(sys_id) {
-                        let tracked_ids = handle.view().npc_spawn_entity_ids;
+                        let tracked_ids = handle.view().npc_spawn_entity_ids.clone();
                         if !tracked_ids.is_empty() {
                             let now_unix = ctx.now_unix();
                             for (tid, killer_opt) in destroyed_balls {
