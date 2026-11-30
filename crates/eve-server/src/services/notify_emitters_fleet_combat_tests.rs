@@ -1368,10 +1368,11 @@ async fn set_password_ignores_forged_session_corp_and_enforces_db_membership_and
     // 2. Unmatured 24h pending role grant + HQ-scoped role at wrong station fail with CorpRoleRequired.
     let now_unix = ctx.now_unix();
     ctx.db.with_mut_snapshot(|snap| {
-        let mut gov = eve_db::CorpGovernanceRecord::default();
-        gov.pending_role_grants
+        snap.corp_governance
+            .entry(db_corp_id)
+            .or_default()
+            .pending_role_grants
             .insert(char_id, (eve_db::corp_roles::ROLE_DIRECTOR, now_unix + 86_400));
-        snap.corp_governance.insert(db_corp_id, gov);
         snap.corp_role_assignments.insert(
             (db_corp_id, char_id),
             eve_db::CorpMemberRoleAssignment {

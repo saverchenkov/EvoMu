@@ -750,6 +750,13 @@ async fn dogma_online_cargo_docked_burnout_zero_type_tp_ewar_and_lockdown_text_m
     // 3. Stale session location vs DB character location rejects InvalidLocation;
     //    synced structure dock permits burned module, undocked space rejects ModuleBurnedOut,
     //    and DB-fitted damage `39.0 < 40.0 - 1e-6` succeeds AND emits OnGodmaShipEffect.
+    let mut burned_fit = eve_dogma::ShipFittingEngine::from_sde(ship_id, 587, &ctx.sde);
+    burned_fit.set_character_skills(std::collections::HashMap::from([(3454, 3)]));
+    burned_fit.modules.insert(
+        mod_burned,
+        make_mod(mod_burned, 440, InventoryFlag::MedSlot0 as u16, eve_dogma::ModuleState::Offline),
+    );
+    ctx.store_ship_fitting(ship_id, burned_fit.clone());
     ctx.db.with_mut_snapshot(|snap| {
         let ch = snap.characters.get_mut(&char_id).unwrap();
         ch.station_id = None;
@@ -784,7 +791,7 @@ async fn dogma_online_cargo_docked_burnout_zero_type_tp_ewar_and_lockdown_text_m
         snap.module_online_states.insert(mod_burned, false);
     });
     sess.structure_id = None;
-    ctx.invalidate_ship_fitting(ship_id);
+    ctx.store_ship_fitting(ship_id, burned_fit);
     assert_eq!(
         handle_dogma_set_module_online(&ctx, &mut sess, &[PyRep::Integer(ship_id), PyRep::Integer(mod_burned)])
             .await

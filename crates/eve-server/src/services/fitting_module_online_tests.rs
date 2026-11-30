@@ -29,7 +29,7 @@ fn setup_test_ctx() -> (ServerContext, i64, u32, i64, i64) {
     mod_t.default_attributes.clear();
     mod_t.default_attributes.insert(attr_ids::CPU, 5.0);
     mod_t.default_attributes.insert(attr_ids::POWER, 5.0);
-    mod_t.effect_ids = vec![16];
+    mod_t.effect_ids = vec![13, 16];
     sde.types.insert(996_440, mod_t);
 
     let mut charge_t = sde.types.get(&440).expect("seed module 440").clone();

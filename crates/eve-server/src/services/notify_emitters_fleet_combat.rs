@@ -340,21 +340,20 @@ pub(crate) async fn handle_set_password(
             client_error: None,
         })?;
         if item.owner_id != char_id {
-            let Some(actor) = eve_db::CorpActor::resolve_at(
+            let actor = eve_db::CorpActor::resolve_at(
                 snap,
                 &ctx.sde,
                 char_id,
                 Some(item.location_id),
                 ctx.now_unix(),
-            )
-            .ok()
-            .filter(|actor| actor.corp_id == item.owner_id) else {
+            );
+            if !actor.is_player_corp_member() || actor.corp_id != item.owner_id {
                 return Err(BridgeRpcError {
                     code: "ItemNotFound".into(),
                     message: format!("Secure container {container_id} not found or not owned"),
                     client_error: None,
                 });
-            };
+            }
             actor
                 .require_any_role(
                     eve_db::corp_roles::ROLE_DIRECTOR | eve_db::corp_roles::ROLE_EQUIPMENT_CONFIG,

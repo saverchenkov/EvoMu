@@ -658,8 +658,7 @@ pub use crate::services::fitting_module_online::{
     handle_dogma_set_module_online, handle_dogma_take_module_offline,
 };
 pub(crate) use crate::services::fitting_module_online::{
-    PreparedTakeModuleOffline, commit_dogma_take_module_offline,
-    prepare_dogma_take_module_offline,
+    commit_dogma_take_module_offline, prepare_dogma_take_module_offline,
 };
 
 /// Emits `OnGodmaEffectInfo` for a module activation event.
