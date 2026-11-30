@@ -6,7 +6,7 @@ import os
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-LEDGER = '/Users/sergeya/ai/EvoMu-supervisor/.agents/skills/evomu-adversarial-review/references/parity/ledger.json'
+LEDGER = os.path.normpath(os.path.join(HERE, '..', '..', 'references', 'parity', 'ledger.json'))
 
 
 def main():

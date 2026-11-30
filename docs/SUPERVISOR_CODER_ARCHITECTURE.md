@@ -77,7 +77,7 @@ To prevent context contamination, lock contention, and accidental invalidation o
 1. **Single-Agent Invariant:** Exactly one agent writes to a given worktree at any time (concurrent writes corrupt git index state). Reviews run in a temporary snapshot worktree of the reviewed commit, overlaid with `main`'s current `.agents/`, so the coder keeps working while a review runs.
 2. **Local SDE:** `data/evomu_sde.sqlite` is client-derived and never committed (raw or compressed). Build it with `tools/sde-import` from your own V24.01 client install, or copy it from another machine you control. Worktrees share the canonical SDE path:
    ```bash
-   export EVOMU_SDE_PATH=/Users/sergeya/ai/EvoMu/data/evomu_sde.sqlite
+   export EVOMU_SDE_PATH="$(cd "$(git rev-parse --git-common-dir)/.." && pwd)/data/evomu_sde.sqlite"
    ```
 3. **Consolidated Test Binary Invariant:** All integration tests across all worktrees **must** reside under `crates/eve-server/tests/it/*.rs` and be registered in `crates/eve-server/tests/it/main.rs`. Creating standalone test binaries directly under `crates/eve-server/tests/` violates the `NEW_STANDALONE_TEST_BINARY` gate and adds 5–10s of linker overhead per binary.
 

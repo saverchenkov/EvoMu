@@ -1524,8 +1524,14 @@ _RUNTIME_SIGKILL_RE = re.compile(
     re.I | re.M,
 )
 
-DEFAULT_HOURLY_CI_STATE_PATH = (
-    "/Users/sergeya/.gemini/antigravity/brain/3d6533b5-943c-48df-8b5c-4ccec1132b65/scratch/hourly_test_suite_state.json"
+DEFAULT_HOURLY_CI_STATE_PATH = os.path.join(
+    os.path.expanduser("~"),
+    ".gemini",
+    "antigravity",
+    "brain",
+    "3d6533b5-943c-48df-8b5c-4ccec1132b65",
+    "scratch",
+    "hourly_test_suite_state.json",
 )
 
 
