@@ -317,8 +317,9 @@ fn compute_recorded_cooldown_entry(
     let eff_tidi = if sys_tidi < 0.999_999 { sys_tidi } else { rec_tidi };
     let eff_hist = sys_hist || rec_hist || eff_tidi < 0.999_999;
     // Preserve entries that survived `#1036` pruning against `db.clock()` when a stale caller or
-    // queued transition sampled `now_unix_f64` just before a 1s boundary tick (#1676).
-    let (recorded_unix_f64, prev_rem) = match prev {
+    // queued transition sampled `now_unix_f64` just before a clock tick, evaluating incoming
+    // `delay_s` at `prune_now_unix_f64` so re-anchoring never extends or resurrects (#1676).
+    let (recorded_unix_f64, prev_rem, incoming_delay) = match prev {
         Some(e)
             if e.recorded_unix_f64 > now_unix_f64
                 && e.recorded_unix_f64 <= prune_now_unix_f64 + 1e-6 =>
@@ -332,9 +333,22 @@ fn compute_recorded_cooldown_entry(
                 eff_hist,
             );
             if rem > 1e-6 {
-                (prune_now_unix_f64, rem)
+                let incoming_rem = remaining_cooldown_secs_with_tidi(
+                    &ModuleCooldownEntry {
+                        recorded_unix_f64: now_unix_f64,
+                        delay_s,
+                        solar_system_id: Some(solar_system_id),
+                        recorded_sys_sim_s: cur_sim_s,
+                    },
+                    prune_now_unix_f64,
+                    Some(solar_system_id),
+                    cur_sim_s,
+                    eff_tidi,
+                    eff_hist,
+                );
+                (prune_now_unix_f64, rem, incoming_rem)
             } else {
-                (now_unix_f64, 0.0)
+                (now_unix_f64, 0.0, delay_s)
             }
         }
         Some(e) => (
@@ -347,13 +361,14 @@ fn compute_recorded_cooldown_entry(
                 eff_tidi,
                 eff_hist,
             ),
+            delay_s,
         ),
-        None => (now_unix_f64, 0.0),
+        None => (now_unix_f64, 0.0, delay_s),
     };
     (
         ModuleCooldownEntry {
             recorded_unix_f64,
-            delay_s: prev_rem.max(delay_s),
+            delay_s: prev_rem.max(incoming_delay),
             solar_system_id: Some(solar_system_id),
             recorded_sys_sim_s: cur_sim_s,
         },
@@ -912,6 +927,7 @@ fn commit_migrated_cooldown_map_with_gate(
         (db.clock().now_unix_secs() as f64, tf, hist)
     });
     for _ in 0..4 {
+        let eff_eval_now = clamp_prune_now_against_db(Some(db), eval_now);
         let gate = systems.cooldown_persist_gate(sys_id);
         let mut cg = gate.inner.lock().unwrap_or_else(|e| e.into_inner());
         match cg.phase {
@@ -932,9 +948,9 @@ fn commit_migrated_cooldown_map_with_gate(
                 }
                 for (&k, &entry) in &migrated {
                     let norm = ModuleCooldownEntry { solar_system_id: entry.solar_system_id.or(Some(sys_id)), ..entry };
-                    let inc_rem = remaining_cooldown_secs_with_tidi(&norm, eval_now, Some(sys_id), 0.0, eval_tidi, eval_hist);
+                    let inc_rem = remaining_cooldown_secs_with_tidi(&norm, eff_eval_now, Some(sys_id), 0.0, eval_tidi, eval_hist);
                     if inc_rem <= 1e-6 { continue; }
-                    let cur_rem = cur_map.get(&k).map(|cur| remaining_cooldown_secs_with_tidi(cur, eval_now, Some(sys_id), 0.0, eval_tidi, eval_hist));
+                    let cur_rem = cur_map.get(&k).map(|cur| remaining_cooldown_secs_with_tidi(cur, eff_eval_now, Some(sys_id), 0.0, eval_tidi, eval_hist));
                     if cur_rem.is_none_or(|rem| inc_rem > rem + 1e-6) {
                         cur_map.insert(k, norm);
                         changed = true;
@@ -954,16 +970,17 @@ fn commit_migrated_cooldown_map_with_gate(
             }
             CooldownGatePhase::Loading | CooldownGatePhase::Stopping => {
                 if let Some((now_unix_f64, tidi_factor, has_tidi_history)) = prune_cfg {
+                    let eff_p_now = clamp_prune_now_against_db(Some(db), now_unix_f64);
                     if tidi_factor < 0.999_999 || has_tidi_history { gate.mark_tidi_history(); }
-                    cg.pending_transitions.push(PendingCooldownTransition::PruneExpired { now_unix_f64, tidi_factor, has_tidi_history });
+                    cg.pending_transitions.push(PendingCooldownTransition::PruneExpired { now_unix_f64: eff_p_now, tidi_factor, has_tidi_history });
                     gate.mark_pending_transitions();
                 }
                 for (&(ship_id, module_id, module_type_id), &entry) in &migrated {
-                    let rem = remaining_cooldown_secs_with_tidi(&entry, eval_now, Some(sys_id), 0.0, eval_tidi, eval_hist);
+                    let rem = remaining_cooldown_secs_with_tidi(&entry, eff_eval_now, Some(sys_id), 0.0, eval_tidi, eval_hist);
                     if rem <= 1e-6 { continue; }
                     if eval_tidi < 0.999_999 || eval_hist { gate.mark_tidi_history(); }
                     cg.pending_transitions.push(PendingCooldownTransition::Record {
-                        ship_id, module_id, module_type_id, now_unix_f64: eval_now, delay_s: rem, tidi_factor: eval_tidi, has_tidi_history: eval_hist,
+                        ship_id, module_id, module_type_id, now_unix_f64: eff_eval_now, delay_s: rem, tidi_factor: eval_tidi, has_tidi_history: eval_hist,
                     });
                     gate.mark_pending_transitions();
                 }
@@ -978,12 +995,13 @@ fn commit_migrated_cooldown_map_with_gate(
                     continue;
                 };
                 if let Some((p_now, p_tidi, p_hist)) = prune_cfg {
-                    if handle.prune_expired_module_cooldowns_sync(p_now, p_tidi, p_hist, migrated.is_empty()).is_err() { std::thread::yield_now(); continue; }
+                    let eff_p_now = clamp_prune_now_against_db(Some(db), p_now);
+                    if handle.prune_expired_module_cooldowns_sync(eff_p_now, p_tidi, p_hist, migrated.is_empty()).is_err() { std::thread::yield_now(); continue; }
                 }
                 for (&(ship_id, module_id, module_type_id), &entry) in &migrated {
-                    let rem = remaining_cooldown_secs_with_tidi(&entry, eval_now, Some(sys_id), 0.0, eval_tidi, eval_hist);
-                    if rem > 1e-6 && handle.record_module_cooldown_sync(ship_id, module_id, module_type_id, eval_now, rem, eval_tidi, eval_hist).is_err() {
-                        systems.record_cold_system_module_cooldown_in_db(db, sys_id, ship_id, module_id, module_type_id, eval_now, rem, eval_tidi, eval_hist);
+                    let rem = remaining_cooldown_secs_with_tidi(&entry, eff_eval_now, Some(sys_id), 0.0, eval_tidi, eval_hist);
+                    if rem > 1e-6 && handle.record_module_cooldown_sync(ship_id, module_id, module_type_id, eff_eval_now, rem, eval_tidi, eval_hist).is_err() {
+                        systems.record_cold_system_module_cooldown_in_db(db, sys_id, ship_id, module_id, module_type_id, eff_eval_now, rem, eval_tidi, eval_hist);
                     }
                 }
                 break;
@@ -997,6 +1015,7 @@ fn commit_migrated_cooldown_map_with_gate(
 /// serialized per system through [`CooldownPersistGate`] (`#1541`).
 pub(crate) fn migrate_and_prune_module_cooldowns_in_db(systems: &SystemRegistry, db: &WorldRepository, now_unix_f64: f64) {
     if !can_write_sqlite_safely() { return; }
+    let now_unix_f64 = clamp_prune_now_against_db(Some(db), now_unix_f64);
     let Ok(all_rows) = db.with_sqlite_conn(|conn| {
         ensure_system_checkpoint_schema(conn)?;
         load_all_checkpoints_for_kind::<((i64, i64, u32), ModuleCooldownEntry)>(conn, KIND_MODULE_COOLDOWNS)
@@ -1071,6 +1090,7 @@ pub(crate) fn import_legacy_monolith_module_cooldowns_in_db(
     legacy_entries: Vec<((i64, i64, u32), ModuleCooldownEntry)>,
 ) {
     if legacy_entries.is_empty() || !can_write_sqlite_safely() { return; }
+    let now_unix_f64 = clamp_prune_now_against_db(Some(db), now_unix_f64);
     let mut staged = Vec::with_capacity(legacy_entries.len());
     db.with_snapshot(|snap| {
         for (key @ (ship_id, _, _), entry) in legacy_entries {

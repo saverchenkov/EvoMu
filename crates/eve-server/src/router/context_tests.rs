@@ -2201,12 +2201,15 @@ async fn dead_live_cooldown_reads_records_and_removals_succeed_before_stop_or_wa
 async fn stale_sampled_cooldown_record_and_prune_do_not_wipe_clock_advanced_entries() {
     use crate::system_actor::{
         apply_pending_transitions_to_actor_state, load_cold_system_module_cooldowns_from_db,
+        migrate_and_prune_module_cooldowns_in_db, ModuleCooldownEntry as ActorCooldownEntry,
         PendingCooldownTransition,
     };
+    use eve_db::sqlite_store::system_checkpoint::CLUSTER_SYSTEM_ID;
 
     let (ctx, t0) = (test_ctx(), 1_800_000_000_u64);
     let (t_stale, t_clock, t_future) = (t0 as f64, (t0 + 1) as f64, (t0 + 3_600) as f64);
-    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(t0 + 1)));
+    let clock = Arc::new(VirtualServerClock::with_fixed_base(t0 + 1));
+    ctx.set_clock(clock.clone());
     let (sys_id, s1, m1, m_same, m2, m3, m_future, tid) = (
         30_000_142_u32,
         100_999_701_i64,
@@ -2328,7 +2331,8 @@ async fn stale_sampled_cooldown_record_and_prune_do_not_wipe_clock_advanced_entr
     assert!(h.module_reactivation_cooldown(&(s1, m_future, tid)).is_none());
     assert!(h.module_reactivation_cooldown(&(s1, m1, tid)).is_some_and(|e| e.delay_s >= 29.0));
 
-    // 4. Cold-gate fallback with stale `t0` also preserves `t0 + 1` rows and prunes `#1036` rows.
+    // 4. Cold-gate fallback with stale `t0` preserves `t0 + 1` rows, keeps exact re-record
+    // deadlines without +1s shift (`BF-1676-01`), and prunes `#1036` rows.
     drop(h);
     assert!(ctx.systems.stop_system(sys_id).await);
     ctx.systems
@@ -2338,6 +2342,57 @@ async fn stale_sampled_cooldown_record_and_prune_do_not_wipe_clock_advanced_entr
     let cold_final = load_cold_system_module_cooldowns_from_db(&ctx.db, sys_id);
     assert!(cold_final.contains_key(&(s1, m1, tid)) && cold_final.contains_key(&(s1, m_same, tid)));
     assert!(!cold_final.contains_key(&(s1, m_future, tid)));
+    let cold_m2 = cold_final.get(&(s1, m2, tid)).copied().expect("m2 preserved in cold DB");
+    assert!(
+        (cold_m2.recorded_unix_f64 - t_clock).abs() < 1e-6
+            && ((cold_m2.recorded_unix_f64 + cold_m2.delay_s) - (t_stale + 25.0)).abs() < 1e-6,
+        "stale same-deadline re-record must preserve exact deadline t0 + 25, got {cold_m2:?}"
+    );
+
+    // 5. Cold `t0 + 1` 30s cooldown must not be overwritten by shorter `t0` legacy
+    // `CLUSTER_SYSTEM_ID` row during `migrate_and_prune_module_cooldowns_in_db(..., t0)` (`BF-1676-02`).
+    write_cooldown_rows(
+        &ctx.db,
+        CLUSTER_SYSTEM_ID,
+        &[(
+            (s1, m1, tid),
+            ActorCooldownEntry {
+                recorded_unix_f64: t_stale,
+                delay_s: 10.0,
+                solar_system_id: None,
+                recorded_sys_sim_s: 0.0,
+            },
+        )],
+        t0,
+    );
+    migrate_and_prune_module_cooldowns_in_db(&ctx.systems, &ctx.db, t_stale);
+    assert!(load_cold_system_module_cooldowns_from_db(&ctx.db, CLUSTER_SYSTEM_ID).is_empty());
+    let cold_m1_after_mig = load_cold_system_module_cooldowns_from_db(&ctx.db, sys_id)
+        .get(&(s1, m1, tid))
+        .copied()
+        .expect("m1 survives shorter legacy cluster migration");
+    assert!(
+        (cold_m1_after_mig.recorded_unix_f64 - t_clock).abs() < 1e-6
+            && cold_m1_after_mig.delay_s >= 29.0,
+        "shorter legacy row must not overwrite t0 + 1 30s cooldown, got {cold_m1_after_mig:?}"
+    );
+
+    // 6. Advancing `db.clock()` to `t0 + 20` and replaying an already-expired stale `Record`
+    // `(t0, 15.0)` against active `m1` (`t0 + 1, 30.0`, deadline `t0 + 31`) must not resurrect or
+    // extend `m1`'s deadline beyond `t0 + 31` (`BF-1676-01`).
+    clock.advance_secs(19);
+    let h_late = ctx.systems.get_or_spawn(sys_id);
+    h_late
+        .record_module_cooldown(s1, m1, tid, t_stale, 15.0, 1.0, false)
+        .await
+        .unwrap();
+    let live_m1_late = h_late
+        .module_reactivation_cooldown(&(s1, m1, tid))
+        .expect("m1 stays active at t0 + 20");
+    assert!(
+        ((live_m1_late.recorded_unix_f64 + live_m1_late.delay_s) - (t_clock + 30.0)).abs() < 1e-6,
+        "expired stale Record must preserve m1 deadline t0 + 31 without resurrection, got {live_m1_late:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
