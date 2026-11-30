@@ -605,32 +605,66 @@ async fn issue_553_market_acl_hides_denied_upwell_orders() {
     assert_eq!(count_get_orders(rpc(&ctx, &mut s2, "marketProxy", "GetOrders", &[PyRep::Integer(34)]).await.unwrap()), vec![npc_order]);
 }
 
+async fn wire_call(
+    ctx: &ServerContext,
+    sess: &mut SessionState,
+    service: &str,
+    bound_id: Option<u64>,
+    method: &str,
+    args: &[PyRep],
+) -> Result<PyRep, eve_testkit::client_harness::ClientErrorResponse> {
+    let mut harness = crate::common::borrow_wire_harness(ctx, sess);
+    harness.transport_mut().preserve_char_notifications = true;
+    harness
+        .call(service, bound_id, method, args, &HashMap::new())
+        .await
+}
+
 #[tokio::test]
 async fn issue_1647_corp_hangar_stack_all_and_multimerge_rbac_and_notifications() {
     let ctx = ServerContext::new();
     crate::common::pin_clock(&ctx);
     let mut s1 = SessionState::new(1);
     let mut s2 = SessionState::new(2);
-    login_char(&ctx, &mut s1, "demo", "demo-secret", P1).await;
-    login_char(&ctx, &mut s2, "other", "other-secret", P2).await;
+    crate::common::login_pilot(&ctx, &mut s1, "demo", "demo-secret").await;
+    wire_call(
+        &ctx,
+        &mut s1,
+        "charUnboundMgr",
+        None,
+        "SelectCharacterID",
+        &[PyRep::Integer(P1)],
+    )
+    .await
+    .expect("SelectCharacterID P1");
+    crate::common::login_pilot(&ctx, &mut s2, "other", "other-secret").await;
+    wire_call(
+        &ctx,
+        &mut s2,
+        "charUnboundMgr",
+        None,
+        "SelectCharacterID",
+        &[PyRep::Integer(P2)],
+    )
+    .await
+    .expect("SelectCharacterID P2");
 
     let corp_id = 98_647_101_i64;
-    let kw = HashMap::new();
-    let station_bound_p2_npc = ctx.bind_object(&s2, "invbroker", JITA_44).expect("bind station for NPC pilot");
+    let station_bound_p2_npc = ctx
+        .bind_object(&s2, "invbroker", JITA_44)
+        .expect("bind station for NPC pilot");
 
     // 1. NPC-corp non-member calling StackAll on CorpSAG2 is rejected with CorpRoleDenied.
-    let npc_stack_err = ctx
-        .dispatch_rpc(
-            &mut s2,
-            "invbroker",
-            Some(station_bound_p2_npc),
-            "StackAll",
-            &[PyRep::Integer(InventoryFlag::CorpSAG2 as i64)],
-            &kw,
-            None,
-        )
-        .await
-        .expect_err("NPC corp member must not run StackAll on CorpSAG2");
+    let npc_stack_err = wire_call(
+        &ctx,
+        &mut s2,
+        "invbroker",
+        Some(station_bound_p2_npc),
+        "StackAll",
+        &[PyRep::Integer(InventoryFlag::CorpSAG2 as i64)],
+    )
+    .await
+    .expect_err("NPC corp member must not run StackAll on CorpSAG2");
     assert_eq!(npc_stack_err.code, "CorpRoleDenied");
 
     // Seed corporation with P1 as CEO and P2 as view-only in Div 2 + Take in Div 1 (wrong division).
@@ -724,36 +758,32 @@ async fn issue_1647_corp_hangar_stack_all_and_multimerge_rbac_and_notifications(
     assert!(!drained_p2.iter().any(|n| n.event == "OnItemChange"));
 
     // 2. View-only / wrong-division member rejected with CorpRoleDenied on StackAll & MultiMerge.
-    let denied_stack = ctx
-        .dispatch_rpc(
-            &mut s2,
-            "invbroker",
-            Some(station_bound_p2),
-            "StackAll",
-            &[PyRep::Integer(InventoryFlag::CorpSAG2 as i64)],
-            &kw,
-            None,
-        )
-        .await
-        .expect_err("view-only / wrong-div member must be denied StackAll on CorpSAG2");
+    let denied_stack = wire_call(
+        &ctx,
+        &mut s2,
+        "invbroker",
+        Some(station_bound_p2),
+        "StackAll",
+        &[PyRep::Integer(InventoryFlag::CorpSAG2 as i64)],
+    )
+    .await
+    .expect_err("view-only / wrong-div member must be denied StackAll on CorpSAG2");
     assert_eq!(denied_stack.code, "CorpRoleDenied");
 
-    let denied_merge = ctx
-        .dispatch_rpc(
-            &mut s2,
-            "invbroker",
-            Some(station_bound_p2),
-            "MultiMerge",
-            &[PyRep::List(vec![PyRep::Tuple(vec![
-                PyRep::Integer(sag2_b),
-                PyRep::Integer(sag2_a),
-                PyRep::None,
-            ])])],
-            &kw,
-            None,
-        )
-        .await
-        .expect_err("view-only / wrong-div member must be denied MultiMerge on CorpSAG2");
+    let denied_merge = wire_call(
+        &ctx,
+        &mut s2,
+        "invbroker",
+        Some(station_bound_p2),
+        "MultiMerge",
+        &[PyRep::List(vec![PyRep::Tuple(vec![
+            PyRep::Integer(sag2_b),
+            PyRep::Integer(sag2_a),
+            PyRep::None,
+        ])])],
+    )
+    .await
+    .expect_err("view-only / wrong-div member must be denied MultiMerge on CorpSAG2");
     assert_eq!(denied_merge.code, "CorpRoleDenied");
     assert!(ctx.drain_notifications_for_char(P2).is_empty());
 
@@ -776,40 +806,36 @@ async fn issue_1647_corp_hangar_stack_all_and_multimerge_rbac_and_notifications(
     });
 
     // Mixing personal and corp owners in MultiMerge MUST fail with StackFailed.
-    let mix_err = ctx
-        .dispatch_rpc(
-            &mut s2,
-            "invbroker",
-            Some(station_bound_p2),
-            "MultiMerge",
-            &[PyRep::List(vec![PyRep::Tuple(vec![
-                PyRep::Integer(pers_a),
-                PyRep::Integer(sag2_a),
-                PyRep::None,
-            ])])],
-            &kw,
-            None,
-        )
-        .await
-        .expect_err("MultiMerge mixing personal and corp items must fail");
+    let mix_err = wire_call(
+        &ctx,
+        &mut s2,
+        "invbroker",
+        Some(station_bound_p2),
+        "MultiMerge",
+        &[PyRep::List(vec![PyRep::Tuple(vec![
+            PyRep::Integer(pers_a),
+            PyRep::Integer(sag2_a),
+            PyRep::None,
+        ])])],
+    )
+    .await
+    .expect_err("MultiMerge mixing personal and corp items must fail");
     assert_eq!(mix_err.code, "StackFailed");
 
-    let mm_ok = ctx
-        .dispatch_rpc(
-            &mut s2,
-            "invbroker",
-            Some(station_bound_p2),
-            "MultiMerge",
-            &[PyRep::List(vec![PyRep::Tuple(vec![
-                PyRep::Integer(sag2_b),
-                PyRep::Integer(sag2_a),
-                PyRep::Integer(15),
-            ])])],
-            &kw,
-            None,
-        )
-        .await
-        .expect("authorized partial corp MultiMerge succeeds");
+    let mm_ok = wire_call(
+        &ctx,
+        &mut s2,
+        "invbroker",
+        Some(station_bound_p2),
+        "MultiMerge",
+        &[PyRep::List(vec![PyRep::Tuple(vec![
+            PyRep::Integer(sag2_b),
+            PyRep::Integer(sag2_a),
+            PyRep::Integer(15),
+        ])])],
+    )
+    .await
+    .expect("authorized partial corp MultiMerge succeeds");
     assert_eq!(mm_ok.dict_get("quantity"), Some(&PyRep::Integer(115)));
 
     let mm_notifs_p1 = ctx.drain_notifications_for_char(P1);
@@ -823,18 +849,16 @@ async fn issue_1647_corp_hangar_stack_all_and_multimerge_rbac_and_notifications(
         "member must receive corpid OnItemChange on corp MultiMerge: {mm_notifs_p2:?}"
     );
 
-    let sa_ok = ctx
-        .dispatch_rpc(
-            &mut s2,
-            "invbroker",
-            Some(station_bound_p2),
-            "StackAll",
-            &[PyRep::Integer(InventoryFlag::CorpSAG2 as i64)],
-            &kw,
-            None,
-        )
-        .await
-        .expect("authorized corp StackAll in CorpSAG2 succeeds");
+    let sa_ok = wire_call(
+        &ctx,
+        &mut s2,
+        "invbroker",
+        Some(station_bound_p2),
+        "StackAll",
+        &[PyRep::Integer(InventoryFlag::CorpSAG2 as i64)],
+    )
+    .await
+    .expect("authorized corp StackAll in CorpSAG2 succeeds");
     assert_eq!(sa_ok.dict_get("mergedCount"), Some(&PyRep::Integer(2)));
 
     ctx.db.with_snapshot(|snap| {
@@ -877,18 +901,16 @@ async fn issue_1647_corp_hangar_stack_all_and_multimerge_rbac_and_notifications(
     }
 
     // 4. Corp container in CorpSAG2: denied without ROLE_CONTAINER_CAN_TAKE[1], then succeeds with it.
-    let cont_denied = ctx
-        .dispatch_rpc(
-            &mut s2,
-            "invbroker",
-            Some(cont_bound_p2),
-            "StackAll",
-            &[PyRep::Integer(InventoryFlag::Cargo as i64)],
-            &kw,
-            None,
-        )
-        .await
-        .expect_err("corp container StackAll must require ROLE_CONTAINER_CAN_TAKE[1]");
+    let cont_denied = wire_call(
+        &ctx,
+        &mut s2,
+        "invbroker",
+        Some(cont_bound_p2),
+        "StackAll",
+        &[PyRep::Integer(InventoryFlag::Cargo as i64)],
+    )
+    .await
+    .expect_err("corp container StackAll must require ROLE_CONTAINER_CAN_TAKE[1]");
     assert_eq!(cont_denied.code, "CorpRoleDenied");
 
     ctx.db.with_mut_snapshot(|snap| {
@@ -897,18 +919,16 @@ async fn issue_1647_corp_hangar_stack_all_and_multimerge_rbac_and_notifications(
             .unwrap()
             .roles_at_hq |= corp_roles::ROLE_CONTAINER_CAN_TAKE[1];
     });
-    let cont_ok = ctx
-        .dispatch_rpc(
-            &mut s2,
-            "invbroker",
-            Some(cont_bound_p2),
-            "StackAll",
-            &[PyRep::Integer(InventoryFlag::Cargo as i64)],
-            &kw,
-            None,
-        )
-        .await
-        .expect("corp container StackAll succeeds with Hangar Take 2 + Container Take 2");
+    let cont_ok = wire_call(
+        &ctx,
+        &mut s2,
+        "invbroker",
+        Some(cont_bound_p2),
+        "StackAll",
+        &[PyRep::Integer(InventoryFlag::Cargo as i64)],
+    )
+    .await
+    .expect("corp container StackAll succeeds with Hangar Take 2 + Container Take 2");
     assert_eq!(cont_ok.dict_get("mergedCount"), Some(&PyRep::Integer(1)));
     ctx.db.with_snapshot(|snap| {
         assert_eq!(snap.items[&cont_a].quantity, 75);
@@ -920,17 +940,15 @@ async fn issue_1647_corp_hangar_stack_all_and_multimerge_rbac_and_notifications(
     ctx.db.with_mut_snapshot(|snap| {
         snap.corporations.get_mut(&corp_id).unwrap().members.remove(&P2);
     });
-    let non_mem_err = ctx
-        .dispatch_rpc(
-            &mut s2,
-            "invbroker",
-            Some(station_bound_p2),
-            "StackAll",
-            &[PyRep::Integer(InventoryFlag::CorpSAG2 as i64)],
-            &kw,
-            None,
-        )
-        .await
-        .expect_err("removed member must be denied StackAll on CorpSAG2");
+    let non_mem_err = wire_call(
+        &ctx,
+        &mut s2,
+        "invbroker",
+        Some(station_bound_p2),
+        "StackAll",
+        &[PyRep::Integer(InventoryFlag::CorpSAG2 as i64)],
+    )
+    .await
+    .expect_err("removed member must be denied StackAll on CorpSAG2");
     assert_eq!(non_mem_err.code, "CorpRoleDenied");
 }
