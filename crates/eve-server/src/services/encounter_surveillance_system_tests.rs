@@ -930,6 +930,50 @@ async fn test_reserve_bank_expiry_blocks_keyless_link_and_already_linked_payout(
         )
         .is_ok());
     });
+
+    // 4. Severing another pilot's expired link emits OnReserveBankPlayerLinkDisconnected to that pilot.
+    let other_char = char_id + 90_001_i64;
+    ctx.db
+        .provision_gm_account("ess_other_disconnect", "pw", other_char, "EssOtherDisconnect");
+    let other_uid = ctx.db.with_snapshot(|s| s.characters[&other_char].user_id);
+    ctx.db.with_mut_snapshot(|snap| {
+        crate::services::space_destiny::set_ess_reserve_pulses(
+            snap,
+            null_sys_id,
+            &crate::services::space_destiny::EssReservePulseState {
+                pulses_total: 15,
+                pulses_remaining: 4,
+                last_pulse_sec: None,
+                reserve_linked_character_id: Some(other_char),
+                reserve_link_started_tick: Some(0),
+                link_started_unix: Some(exp_now.saturating_sub(300)),
+                unlocked_until_unix: exp_now.saturating_sub(5),
+            },
+        );
+        snap.combat_crimewatch_state
+            .ess_reserve_unlocked_until
+            .insert(null_sys_id, exp_now.saturating_sub(5));
+    });
+    ctx.db
+        .acquire_online_lock(other_uid, 94_099, Some(other_char), true, ctx.now_unix())
+        .expect("register online session for OnReserveBankPlayerLinkDisconnected");
+    let _ = ctx.drain_notifications_for_char(other_char);
+    let takeover_err = handle_ess_link(
+        &ctx,
+        &sess,
+        "AttemptLinkToReserveBank",
+        &[PyRep::Integer(ess_ball_id)],
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(takeover_err.code, "MissingEssReserveSecurityKey");
+    let other_notifs = ctx.drain_notifications_for_char(other_char);
+    assert!(
+        other_notifs
+            .iter()
+            .any(|n| n.event == "OnReserveBankPlayerLinkDisconnected"),
+        "severing expired link of another pilot must emit OnReserveBankPlayerLinkDisconnected: {other_notifs:?}"
+    );
 }
 
 #[cfg(test)]

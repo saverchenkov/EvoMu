@@ -1129,6 +1129,7 @@ async fn test_incursion_participant_tracking_credits_contributors_and_excludes_b
         }
     }
     let fin = final_res.expect("completion result");
+    assert_eq!(fin.fleet_size, 1, "only on-grid escort contributor is eligible");
     assert!(fin.isk_per_pilot > 0);
     assert!(fin.concord_lp_per_pilot > 0);
     ctx.db.with_snapshot(|snap| {
@@ -1136,6 +1137,12 @@ async fn test_incursion_participant_tracking_credits_contributors_and_excludes_b
             snap.characters[&escort_killer].balance > IskCents::from_isk(1_000_000),
             "on-grid escort contributor must receive payout"
         );
+        assert_eq!(
+            snap.characters[&boss_killer].balance,
+            IskCents::from_isk(1_000_000),
+            "off-grid (> 500 km) contributor must receive 0 ISK"
+        );
+        assert!(snap.characters[&boss_killer].loyalty_points.is_empty());
         assert_eq!(
             snap.characters[&bystander].balance,
             IskCents::from_isk(1_000_000),
@@ -1150,8 +1157,8 @@ async fn test_incursion_participant_tracking_credits_contributors_and_excludes_b
         );
     });
 
-    // 2. If all contributors warped off-grid (still undocked in-system) when final kill settles,
-    //    contributor still receives payout instead of 0 ISK / 0 LP while bystander gets 0.
+    // 2. If all contributors warped off-grid (> 500 km) when final kill settles, the site
+    //    advances/respawns cleanly with 0 ISK / 0 LP payout instead of paying off-grid pilots.
     let vg_site_2 = with_pve_special_reg(&ctx, |reg| {
         reg.incursions[&cid]
             .sites
@@ -1205,13 +1212,354 @@ async fn test_incursion_participant_tracking_credits_contributors_and_excludes_b
     let offgrid_fin = on_incursion_boss_destroyed(&ctx, sys_id, last_esc_2, None)
         .await
         .expect("last escort completes site")
-        .expect("off-grid contributor fallback pays out");
-    assert!(offgrid_fin.isk_per_pilot > 0);
+        .expect("site advances cleanly with zero off-grid payout");
+    assert_eq!(offgrid_fin.fleet_size, 0);
+    assert_eq!(offgrid_fin.isk_per_pilot, 0);
+    assert_eq!(offgrid_fin.concord_lp_per_pilot, 0);
     ctx.db.with_snapshot(|snap| {
-        assert!(snap.characters[&solo_contributor].balance > IskCents::from_isk(1_000_000));
+        assert_eq!(
+            snap.characters[&solo_contributor].balance,
+            IskCents::from_isk(1_000_000),
+            "off-grid contributor must receive 0 ISK"
+        );
+        assert!(snap.characters[&solo_contributor].loyalty_points.is_empty());
         assert_eq!(
             snap.characters[&solo_bystander].balance,
             IskCents::from_isk(1_000_000)
         );
+        assert!(snap.characters[&solo_bystander].loyalty_points.is_empty());
+        assert!(
+            !snap
+                .pve_special_sites
+                .incursion_site_participants
+                .contains_key(&vg_site_2.site_id)
+        );
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_incursion_stale_participants_cleared_across_mothership_end_regen_and_respawn() {
+    use crate::services::pve_incursion_lifecycle::{
+        advance_incursion_lifecycles, INCURSION_WITHDRAWAL_DURATION_SEC,
+    };
+
+    let ctx = build_test_ctx();
+    let cid = eligible_incursion_constellations(&ctx)[0].0;
+    let now_sec = ctx.now_unix();
+    let ms_site = with_pve_special_reg(&ctx, |reg| {
+        reg.initialized = true;
+        reg.sim_clock_sec = now_sec;
+        seed_incursion_for_constellation(&ctx, reg, cid);
+        let inc = reg.incursions.get_mut(&cid).unwrap();
+        inc.influence = 0.05;
+        inc.mothership_spawned = true;
+        inc.mothership_defeated = false;
+        let meta = reg.incursion_lifecycle.get_mut(&cid).unwrap();
+        meta.last_site_completed_sec = now_sec;
+        meta.last_regen_sec = now_sec;
+        let ms = inc
+            .sites
+            .iter()
+            .find(|s| s.tier == "Mothership")
+            .unwrap()
+            .clone();
+        reg.incursion_site_participants
+            .insert(ms.site_id.clone(), vec![92_940_001]);
+        ms
+    });
+
+    // 1. Influence regeneration above 0.10 despawns/resets the Mothership and clears its participants.
+    ctx.db.clock().advance_secs(4 * 3600);
+    with_pve_special_reg(&ctx, |_| {});
+    advance_incursion_lifecycles(&ctx);
+    with_pve_special_reg(&ctx, |reg| {
+        let inc = &reg.incursions[&cid];
+        assert!(inc.influence > 0.10);
+        assert!(!inc.mothership_spawned);
+        assert_eq!(inc.state, "Established");
+        assert!(
+            !reg.incursion_site_participants.contains_key(&ms_site.site_id),
+            "Mothership reset on influence regen must clear stale participants"
+        );
+    });
+
+    // 2. Mothership defeat must clear stale participants across ALL sites in `inc.sites`.
+    let (all_site_ids, ms_sys, ms_site_id, ms_pos) = with_pve_special_reg(&ctx, |reg| {
+        let inc = reg.incursions.get_mut(&cid).unwrap();
+        inc.influence = 0.0;
+        inc.mothership_spawned = true;
+        inc.mothership_defeated = false;
+        let ids: Vec<String> = inc.sites.iter().map(|s| s.site_id.clone()).collect();
+        let ms = inc
+            .sites
+            .iter_mut()
+            .find(|s| s.tier == "Mothership")
+            .unwrap();
+        ms.boss_destroyed = true;
+        for esc in &mut ms.escort_spawns {
+            esc.destroyed = true;
+        }
+        let ms_sys = ms.solar_system_id;
+        let ms_site_id = ms.site_id.clone();
+        let ms_pos = DVec3::from_array(ms.position);
+        reg.incursion_site_waves
+            .get_mut(&ms_site_id)
+            .unwrap()
+            .current_wave = 3;
+        for sid in &ids {
+            reg.incursion_site_participants
+                .insert(sid.clone(), vec![92_940_002]);
+        }
+        (ids, ms_sys, ms_site_id, ms_pos)
+    });
+    let _ms_handle = ctx.systems.get_or_spawn(ms_sys);
+    let ms_pilot = 92_940_003_i64;
+    let ms_fleet = 9_777_i64;
+    let _ms_ship = insert_in_space_pilot(&ctx, ms_pilot, ms_sys, Some(ms_fleet), ms_pos, 0.0);
+    let ms_res = process_incursion_site_completion_and_payout(
+        &ctx,
+        Some(ms_pilot),
+        Some(ms_fleet),
+        ms_sys,
+        &ms_site_id,
+        None,
+    )
+    .await
+    .expect("Mothership completion succeeds");
+    assert!(ms_res.isk_per_pilot > 0);
+    with_pve_special_reg(&ctx, |reg| {
+        assert_eq!(reg.incursions[&cid].state, "Withdrawing");
+        for sid in &all_site_ids {
+            assert!(
+                !reg.incursion_site_participants.contains_key(sid),
+                "Mothership defeat must clear participants for site {sid}"
+            );
+        }
+        // 3. Re-seed stale participants during withdrawal, then advance past withdrawal timer -> Ended.
+        for sid in &all_site_ids {
+            reg.incursion_site_participants
+                .insert(sid.clone(), vec![92_940_004]);
+        }
+    });
+
+    ctx.db
+        .clock()
+        .advance_secs(INCURSION_WITHDRAWAL_DURATION_SEC + 60);
+    with_pve_special_reg(&ctx, |_| {});
+    advance_incursion_lifecycles(&ctx);
+    with_pve_special_reg(&ctx, |reg| {
+        assert_eq!(reg.incursions[&cid].state, "Ended");
+        for sid in &all_site_ids {
+            assert!(
+                !reg.incursion_site_participants.contains_key(sid),
+                "Incursion Withdrawing -> Ended transition must clear participants for site {sid}"
+            );
+        }
+
+        // 4. Constellation respawn via `seed_incursion_for_constellation` must wipe old and new site participants.
+        for sid in &all_site_ids {
+            reg.incursion_site_participants
+                .insert(sid.clone(), vec![92_940_005]);
+        }
+        seed_incursion_for_constellation(&ctx, reg, cid);
+        for sid in &all_site_ids {
+            assert!(!reg.incursion_site_participants.contains_key(sid));
+        }
+        for s in &reg.incursions[&cid].sites {
+            assert!(
+                !reg.incursion_site_participants.contains_key(&s.site_id),
+                "Constellation respawn must clear participants for newly seeded site {}",
+                s.site_id
+            );
+        }
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_incursion_cross_fleet_escort_kill_cannot_hijack_or_overstack_winning_fleet() {
+    let ctx = build_test_ctx();
+    let cid = eligible_incursion_constellations(&ctx)[0].0;
+    let vg_site = with_pve_special_reg(&ctx, |reg| {
+        reg.initialized = true;
+        seed_incursion_for_constellation(&ctx, reg, cid);
+        reg.incursions[&cid]
+            .sites
+            .iter()
+            .find(|s| s.tier == "Vanguard")
+            .unwrap()
+            .clone()
+    });
+    let sys_id = vg_site.solar_system_id;
+    let site_pos = DVec3::from_array(vg_site.position);
+    let max_opt = vg_site.max_optimal_pilots;
+    let base_isk = vg_site.base_isk;
+    let base_lp = vg_site.base_concord_lp;
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+
+    let win_fleet_id = 10_001_i64;
+    let rival_fleet_id = 20_002_i64;
+    let win_pilots: Vec<i64> = (0..max_opt).map(|i| 92_940_200 + i as i64).collect();
+    let rival_pilots: Vec<i64> = (0..4).map(|i| 92_940_100 + i as i64).collect();
+    for &pid in &win_pilots {
+        insert_in_space_pilot(&ctx, pid, sys_id, Some(win_fleet_id), site_pos, 0.0);
+    }
+    for &pid in &rival_pilots {
+        insert_in_space_pilot(&ctx, pid, sys_id, Some(rival_fleet_id), site_pos, 0.0);
+    }
+
+    // Rival fleet `F2` kills Wave-1 escorts (3) and 1 Wave-2 escort so 4 rival pilots enter
+    // `incursion_site_participants` (enough for full 4-pilot overstack griefing if admitted).
+    for (idx, esc) in vg_site.escort_spawns.iter().enumerate() {
+        let _ = sys_handle.remove_ball(esc.npc_ball_id).await;
+        assert!(
+            on_incursion_boss_destroyed(&ctx, sys_id, esc.npc_ball_id, Some(rival_pilots[idx]))
+                .await
+                .is_none()
+        );
+    }
+    let w2_escorts = with_pve_special_reg(&ctx, |reg| {
+        assert_eq!(reg.incursion_site_waves[&vg_site.site_id].current_wave, 2);
+        reg.incursions[&cid]
+            .sites
+            .iter()
+            .find(|s| s.site_id == vg_site.site_id)
+            .unwrap()
+            .escort_spawns
+            .clone()
+    });
+    for (idx, esc) in w2_escorts.iter().enumerate() {
+        let _ = sys_handle.remove_ball(esc.npc_ball_id).await;
+        let killer = if idx == 0 {
+            rival_pilots[3]
+        } else {
+            win_pilots[0]
+        };
+        assert!(
+            on_incursion_boss_destroyed(&ctx, sys_id, esc.npc_ball_id, Some(killer))
+                .await
+                .is_none()
+        );
+    }
+
+    // Wave 3: winning fleet `F1` kills boss (`site.killer_fleet_id = Some(win_fleet_id)`).
+    let w3_site = with_pve_special_reg(&ctx, |reg| {
+        assert_eq!(reg.incursion_site_waves[&vg_site.site_id].current_wave, 3);
+        let participants = &reg.incursion_site_participants[&vg_site.site_id];
+        for rpid in &rival_pilots {
+            assert!(participants.contains(rpid));
+        }
+        reg.incursions[&cid]
+            .sites
+            .iter()
+            .find(|s| s.site_id == vg_site.site_id)
+            .unwrap()
+            .clone()
+    });
+    let _ = sys_handle.remove_ball(w3_site.boss_npc_ball_id).await;
+    assert_eq!(
+        on_incursion_boss_destroyed(&ctx, sys_id, w3_site.boss_npc_ball_id, Some(win_pilots[0]))
+            .await
+            .expect("Wave-3 boss kill stops while escorts remain")
+            .unwrap_err()
+            .code,
+        "IncursionSiteNpcsRemaining"
+    );
+    let w3_len = w3_site.escort_spawns.len();
+    for esc in &w3_site.escort_spawns[..w3_len - 1] {
+        let _ = sys_handle.remove_ball(esc.npc_ball_id).await;
+        assert!(
+            on_incursion_boss_destroyed(&ctx, sys_id, esc.npc_ball_id, Some(win_pilots[0]))
+                .await
+                .is_none()
+        );
+    }
+
+    // Temporarily mark final escort destroyed to verify rival `F2` cannot bypass
+    // `KillerAttributionMismatch` via `incursion_site_participants` or `caller_fleet_id = None`.
+    let last_esc = w3_site.escort_spawns.last().unwrap().npc_ball_id;
+    with_pve_special_reg(&ctx, |reg| {
+        let s = reg
+            .incursions
+            .get_mut(&cid)
+            .unwrap()
+            .sites
+            .iter_mut()
+            .find(|s| s.site_id == vg_site.site_id)
+            .unwrap();
+        assert_eq!(s.killer_fleet_id, Some(win_fleet_id));
+        s.escort_spawns.last_mut().unwrap().destroyed = true;
+    });
+    assert_eq!(
+        process_incursion_site_completion_and_payout(
+            &ctx,
+            Some(rival_pilots[0]),
+            Some(rival_fleet_id),
+            sys_id,
+            &vg_site.site_id,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "KillerAttributionMismatch"
+    );
+    assert_eq!(
+        process_incursion_site_completion_and_payout(
+            &ctx,
+            Some(rival_pilots[0]),
+            None,
+            sys_id,
+            &vg_site.site_id,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "KillerAttributionMismatch"
+    );
+
+    // Restore final escort and settle site via winning fleet `F1` kill.
+    with_pve_special_reg(&ctx, |reg| {
+        let s = reg
+            .incursions
+            .get_mut(&cid)
+            .unwrap()
+            .sites
+            .iter_mut()
+            .find(|s| s.site_id == vg_site.site_id)
+            .unwrap();
+        s.escort_spawns.last_mut().unwrap().destroyed = false;
+    });
+    let _ = sys_handle.remove_ball(last_esc).await;
+    let fin = on_incursion_boss_destroyed(&ctx, sys_id, last_esc, Some(win_pilots[0]))
+        .await
+        .expect("final escort completes site")
+        .expect("winning fleet completion succeeds");
+    assert_eq!(
+        fin.fleet_size, max_opt,
+        "rival fleet killers must not inflate winning fleet_size"
+    );
+    assert_eq!(
+        fin.isk_per_pilot, base_isk,
+        "rival Wave-1/Wave-2 kills must not trigger 4-pilot overstack griefing"
+    );
+    assert_eq!(fin.concord_lp_per_pilot, base_lp);
+
+    ctx.db.with_snapshot(|snap| {
+        for &pid in &win_pilots {
+            assert_eq!(
+                snap.characters[&pid].balance,
+                IskCents::from_isk(1_000_000 + base_isk)
+            );
+            assert!(!snap.characters[&pid].loyalty_points.is_empty());
+        }
+        for &rpid in &rival_pilots {
+            assert_eq!(
+                snap.characters[&rpid].balance,
+                IskCents::from_isk(1_000_000),
+                "rival fleet killer {rpid} must receive 0 ISK"
+            );
+            assert!(snap.characters[&rpid].loyalty_points.is_empty());
+        }
     });
 }
