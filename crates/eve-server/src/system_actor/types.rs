@@ -861,6 +861,15 @@ pub(crate) struct SystemActorState {
     pub external_active_modules: std::collections::HashSet<(BallId, ItemId)>,
     /// Active repeating mining-module cycles for ships in this solar system (`MN-04`, `#1541`).
     pub mining_cycles: HashMap<i64, crate::services::mining_cycle::ActiveMiningCycle>,
+    /// Live scanner probes launched in this solar system (`#1541`).
+    pub active_scanner_probes: HashMap<i64, crate::router::ActiveScannerProbe>,
+    /// Ephemeral (`crash-lost`) per-character probe scan contexts in this solar system (`#1541`).
+    pub(crate) active_probe_scan_contexts: HashMap<
+        i64,
+        Vec<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>,
+    >,
+    /// Live moon survey probes launched in this solar system (`#1541`).
+    pub active_moon_probes: Vec<crate::router::ActiveMoonSurveyProbe>,
     pub protection_registry: HashMap<BallId, ActorShipProtection>,
     pub pending_anchoring_disruptors: Vec<PendingAnchoringDisruptor>,
     pub active_nanite_repairs: Vec<ActiveNaniteRepair>,

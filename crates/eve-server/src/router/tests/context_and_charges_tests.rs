@@ -550,24 +550,22 @@ async fn context_advance_secs_expires_jetcans_extractions_moon_probes_and_skill_
         );
     });
 
-    if let Ok(mut probes) = ctx.active_moon_probes.write() {
-        probes.push(crate::router::ActiveMoonSurveyProbe {
-            probe_id: 900_700_010,
-            probe_type_id: 30_488,
-            owner_char_id: 90_000_001,
-            solar_system_id: sys_id,
-            hit_moon_id: Some(moon_id),
-            arrival_unix_secs: now + 15,
-        });
-        probes.push(crate::router::ActiveMoonSurveyProbe {
-            probe_id: 900_700_011,
-            probe_type_id: 30_488,
-            owner_char_id: 90_000_001,
-            solar_system_id: sys_id,
-            hit_moon_id: None,
-            arrival_unix_secs: now + 15,
-        });
-    }
+    crate::probe_test_helpers::seed_moon_probe(&ctx, crate::router::ActiveMoonSurveyProbe {
+        probe_id: 900_700_010,
+        probe_type_id: 30_488,
+        owner_char_id: 90_000_001,
+        solar_system_id: sys_id,
+        hit_moon_id: Some(moon_id),
+        arrival_unix_secs: now + 15,
+    });
+    crate::probe_test_helpers::seed_moon_probe(&ctx, crate::router::ActiveMoonSurveyProbe {
+        probe_id: 900_700_011,
+        probe_type_id: 30_488,
+        owner_char_id: 90_000_001,
+        solar_system_id: sys_id,
+        hit_moon_id: None,
+        arrival_unix_secs: now + 15,
+    });
 
     ctx.advance_secs(20);
     ctx.db.with_snapshot(|snap| {
@@ -575,11 +573,7 @@ async fn context_advance_secs_expires_jetcans_extractions_moon_probes_and_skill_
         assert_eq!(snap.moon_extractions[&ext_id].status, "Decayed");
         assert!(snap.paused_skill_queues.contains(&90_000_001));
     });
-    assert!(ctx
-        .active_moon_probes
-        .read()
-        .unwrap()
-        .is_empty());
+    assert!(crate::probe_test_helpers::moon_probes_snapshot(&ctx).is_empty());
 
     // Verify from_config & seed_demo_world_fixtures helpers
     let prod = ServerContext::new_production();

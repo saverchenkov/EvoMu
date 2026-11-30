@@ -419,48 +419,21 @@ pub async fn activate_scan_probe_launcher(
     let ship_pos = sys.get_ball_snapshot(ship_id).await.ok().flatten().map(|(_, b)| b.position).unwrap_or(DVec3::ZERO);
 
     let requested_count = kwargs.get("probeCount").and_then(|v| v.as_i64()).unwrap_or(loaded_qty as i64) as i32;
-    let reservation_ids: Vec<i64> = {
-        let mut probes = ctx.active_scanner_probes.write().unwrap_or_else(|e| e.into_inner());
-        let existing_active_count = probes
-            .values()
-            .filter(|p| p.owner_char_id == char_id && p.solar_system_id == sys_id && p.state > 0)
-            .count();
-        if existing_active_count >= 8 {
-            return Err(BridgeRpcError {
-                code: "MaxProbesLaunched".into(),
-                message: "Maximum of 8 active scanner probes already in space".into(),
-                client_error: None,
-            });
-        }
-        let max_can_launch = (8 - existing_active_count) as i32;
-        let to_reserve = requested_count.clamp(1, max_can_launch).min(loaded_qty);
-        let mut res_ids = Vec::with_capacity(to_reserve as usize);
-        for _ in 0..to_reserve {
-            let rid = ctx.next_probe_reservation_id();
-            probes.insert(
-                rid,
-                crate::router::ActiveScannerProbe {
-                    probe_id: rid,
-                    probe_type_id,
-                    owner_char_id: char_id,
-                    ship_id,
-                    launcher_module_id: module_id,
-                    solar_system_id: sys_id,
-                    position: [0.0; 3],
-                    destination: [0.0; 3],
-                    range_step: 4,
-                    scan_range_m: 0.0,
-                    base_sensor_strength: 0.0,
-                    max_flight_time_s: 0.0,
-                    launched_at_unix: 0,
-                    state: PROBE_STATE_IDLE,
-                    warp_end_ft: None,
-                },
-            );
-            res_ids.push(rid);
-        }
-        res_ids
-    };
+    let reservation_ids: Vec<i64> = sys
+        .reserve_scanner_probe_slots_sync(
+            char_id,
+            ship_id,
+            module_id,
+            probe_type_id,
+            requested_count,
+            loaded_qty,
+            Arc::clone(&ctx.next_probe_res_id),
+        )
+        .map_err(|(code, message)| BridgeRpcError {
+            code,
+            message,
+            client_error: None,
+        })?;
 
     let db_res = ctx.db.try_with_mut_snapshot(|snap| {
         if let Some(ch) = snap.characters.get(&char_id) {
@@ -511,10 +484,7 @@ pub async fn activate_scan_probe_launcher(
     let (allocated_probe_ids, remaining_in_launcher, to_launch, pre_charge_item) = match db_res {
         Ok(v) => v,
         Err(e) => {
-            let mut probes = ctx.active_scanner_probes.write().unwrap_or_else(|e| e.into_inner());
-            for rid in &reservation_ids {
-                probes.remove(rid);
-            }
+            sys.release_scanner_probe_reservations_sync(reservation_ids);
             return Err(e);
         }
     };
@@ -574,35 +544,29 @@ pub async fn activate_scan_probe_launcher(
     ];
 
     let mut spawned_probes: Vec<crate::router::ActiveScannerProbe> = Vec::with_capacity(allocated_probe_ids.len());
-    {
-        let mut probes = ctx.active_scanner_probes.write().unwrap_or_else(|e| e.into_inner());
-        for rid in &reservation_ids {
-            probes.remove(rid);
-        }
-        for (idx, &probe_id) in allocated_probe_ids.iter().enumerate() {
-            let off = formation_offsets[idx % formation_offsets.len()];
-            let pos = DVec3::new(ship_pos.x + off[0], ship_pos.y + off[1], ship_pos.z + off[2]);
-            let probe = crate::router::ActiveScannerProbe {
-                probe_id,
-                probe_type_id,
-                owner_char_id: char_id,
-                ship_id,
-                launcher_module_id: module_id,
-                solar_system_id: sys_id,
-                position: pos.to_array(),
-                destination: pos.to_array(),
-                range_step,
-                scan_range_m,
-                base_sensor_strength,
-                max_flight_time_s,
-                launched_at_unix: now_unix,
-                state: PROBE_STATE_IDLE,
-                warp_end_ft: None,
-            };
-            spawned_probes.push(probe.clone());
-            probes.insert(probe_id, probe);
-        }
+    for (idx, &probe_id) in allocated_probe_ids.iter().enumerate() {
+        let off = formation_offsets[idx % formation_offsets.len()];
+        let pos = DVec3::new(ship_pos.x + off[0], ship_pos.y + off[1], ship_pos.z + off[2]);
+        let probe = crate::router::ActiveScannerProbe {
+            probe_id,
+            probe_type_id,
+            owner_char_id: char_id,
+            ship_id,
+            launcher_module_id: module_id,
+            solar_system_id: sys_id,
+            position: pos.to_array(),
+            destination: pos.to_array(),
+            range_step,
+            scan_range_m,
+            base_sensor_strength,
+            max_flight_time_s,
+            launched_at_unix: now_unix,
+            state: PROBE_STATE_IDLE,
+            warp_end_ft: None,
+        };
+        spawned_probes.push(probe);
     }
+    sys.commit_scanner_probe_launch_sync(reservation_ids, spawned_probes.clone());
     sync_scanner_probes_to_db(ctx);
 
     for p in &spawned_probes {
@@ -850,16 +814,9 @@ fn handle_qa_override_probe_expiry(
             }
         },
     };
-    let mut updated_any = false;
-    {
-        let mut map = ctx.active_scanner_probes.write().unwrap_or_else(|e| e.into_inner());
-        for p in map.values_mut() {
-            if p.owner_char_id == char_id {
-                p.max_flight_time_s = secs;
-                updated_any = true;
-            }
-        }
-    }
+    let updated_any = ctx
+        .systems
+        .set_scanner_probes_max_flight_time_all_sync(char_id, secs);
     if updated_any {
         sync_scanner_probes_to_db(ctx);
     }
@@ -1169,9 +1126,33 @@ fn handle_set_activity_state(
         return Some(Err(e));
     }
 
-    let mutation_res = {
-        let mut map = ctx.active_scanner_probes.write().unwrap_or_else(|e| e.into_inner());
-        apply_set_activity_state_updates(&mut map, char_id, sys_id, &per_probe_states, bulk_state)
+    let mutation_res = if sys_id == 0 {
+        let states = per_probe_states.clone();
+        let results = ctx
+            .systems
+            .mutate_scanner_probes_across_systems_sync(move |_, map| {
+                apply_set_activity_state_updates(map, char_id, sys_id, &states, bulk_state)
+            });
+        let mut merged_changed = Vec::new();
+        let mut err_res: Option<SetActivityStateMutationError> = None;
+        for (_, r) in results {
+            match r {
+                Ok(v) => merged_changed.extend(v),
+                Err(e) => {
+                    err_res = Some(e);
+                    break;
+                }
+            }
+        }
+        match err_res {
+            Some(e) => Err(e),
+            None => Ok(merged_changed),
+        }
+    } else {
+        let states = per_probe_states.clone();
+        ctx.systems.mutate_scanner_probes_for_system_sync(sys_id, move |map| {
+            apply_set_activity_state_updates(map, char_id, sys_id, &states, bulk_state)
+        })
     };
     let changed = match mutation_res {
         Ok(c) => c,
@@ -1425,7 +1406,7 @@ type StagedProbeScanUpdate = (i64, Option<[f64; 3]>, Option<(i32, f64)>);
 
 /// Validates and stages `scanMgr.RequestScans` probe updates without mutating `probe_map`.
 fn stage_probe_scan_updates(
-    ctx: &ServerContext,
+    sde: &eve_sde::SdeRegistry,
     char_id: i64,
     sys_id: SolarSystemId,
     args: &[PyRep],
@@ -1456,7 +1437,7 @@ fn stage_probe_scan_updates(
                 None => None,
             };
             let base_au = probe_opt
-                .map(|p| probe_base_scan_range_au(&ctx.sde, p.probe_type_id))
+                .map(|p| probe_base_scan_range_au(sde, p.probe_type_id))
                 .unwrap_or(0.25);
             let find_in_v = |key: &str| -> Option<&PyRep> {
                 match v {
@@ -1546,7 +1527,7 @@ fn stage_probe_scan_updates(
             };
             if let Some(&pid) = owner_probe_ids.get(idx) {
                 if let Some(probe) = probe_map.get(&pid) {
-                    let base_au = probe_base_scan_range_au(&ctx.sde, probe.probe_type_id);
+                    let base_au = probe_base_scan_range_au(sde, probe.probe_type_id);
                     let range_opt =
                         step_opt.map(|step| (step, base_au * AU_IN_METERS * 2.0_f64.powi(step - 1)));
                     staged_updates.push((pid, Some([x, y, z]), range_opt));
@@ -1591,12 +1572,7 @@ async fn handle_request_scans(
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
-    let has_any_tracked_probes = ctx
-        .active_scanner_probes
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .values()
-        .any(|p| p.owner_char_id == char_id && p.state >= 0);
+    let has_any_tracked_probes = ctx.systems.has_active_tracked_probes_for_char(char_id);
     if !has_any_tracked_probes && session.ship_id.is_none() {
         let msg = "Session has no active ship";
         return Some(Err(BridgeRpcError::with_client_error(
@@ -1652,86 +1628,102 @@ async fn handle_request_scans(
         .or(raw_range_step_kw)
         .map(|v| v.clamp(1, 8) as i32);
     let sys_id = caller_sys;
-    {
-        let probe_map = ctx.active_scanner_probes.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(err) = ctx.systems.read_scanner_probes_for_system_with(sys_id, |probe_map| {
         let has_active_before = probe_map
             .values()
             .any(|p| p.owner_char_id == char_id && p.solar_system_id == sys_id && p.state > 0);
         if !has_active_before {
-            return Some(Err(no_active_probes_err()));
+            return Some(no_active_probes_err());
         }
-        if stage_probe_scan_updates(ctx, char_id, sys_id, args, override_range_step, &probe_map).is_none() {
-            return Some(Err(invalid_probe_coords_err()));
+        if stage_probe_scan_updates(&ctx.sde, char_id, sys_id, args, override_range_step, probe_map)
+            .is_none()
+        {
+            return Some(invalid_probe_coords_err());
         }
+        None
+    }) {
+        return Some(Err(err));
     }
 
     let now_unix = ctx.now_unix();
     if has_any_tracked_probes {
         let _ = expire_overdue_probes_for_char(ctx, char_id, now_unix).await;
     }
-    let has_active_in_sys = ctx
-        .active_scanner_probes
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .values()
-        .any(|p| p.owner_char_id == char_id && p.solar_system_id == sys_id && p.state > 0);
+    let has_active_in_sys = ctx.systems.read_scanner_probes_for_system_with(sys_id, |probe_map| {
+        probe_map
+            .values()
+            .any(|p| p.owner_char_id == char_id && p.solar_system_id == sys_id && p.state > 0)
+    });
     if !has_active_in_sys {
         return Some(Err(no_active_probes_err()));
     }
 
-    let mut moved_balls: Vec<(i64, DVec3)> = Vec::new();
-    {
-        let mut probe_map = ctx.active_scanner_probes.write().unwrap_or_else(|e| e.into_inner());
-        let Some((staged_updates, apply_bulk_step)) =
-            stage_probe_scan_updates(ctx, char_id, sys_id, args, override_range_step, &probe_map)
-        else {
-            return Some(Err(invalid_probe_coords_err()));
-        };
-        if let Some(step) = apply_bulk_step {
-            for p in probe_map.values_mut() {
-                if p.owner_char_id == char_id && p.solar_system_id == sys_id && p.state > 0 {
-                    let base_au = probe_base_scan_range_au(&ctx.sde, p.probe_type_id);
-                    p.range_step = step;
-                    p.scan_range_m = base_au * AU_IN_METERS * 2.0_f64.powi(step - 1);
+    let sde_for_stage = Arc::clone(&ctx.sde);
+    let args_owned = args.to_vec();
+    let Some((moved_balls, probe_types_by_id, fallback_ship_id)) =
+        ctx.systems.mutate_scanner_probes_for_system_sync(sys_id, move |probe_map| {
+            let Some((staged_updates, apply_bulk_step)) = stage_probe_scan_updates(
+                &sde_for_stage,
+                char_id,
+                sys_id,
+                &args_owned,
+                override_range_step,
+                probe_map,
+            ) else {
+                return None;
+            };
+            if let Some(step) = apply_bulk_step {
+                for p in probe_map.values_mut() {
+                    if p.owner_char_id == char_id && p.solar_system_id == sys_id && p.state > 0 {
+                        let base_au = probe_base_scan_range_au(&sde_for_stage, p.probe_type_id);
+                        p.range_step = step;
+                        p.scan_range_m = base_au * AU_IN_METERS * 2.0_f64.powi(step - 1);
+                    }
                 }
             }
-        }
-        for (pid, dest_opt, range_opt) in staged_updates {
-            if let Some(probe) = probe_map.get_mut(&pid) {
-                if let Some(dest) = dest_opt {
-                    probe.destination = dest;
-                    moved_balls.push((pid, DVec3::from_array(dest)));
-                }
-                if let Some((step, scan_range_m)) = range_opt {
-                    probe.range_step = step;
-                    probe.scan_range_m = scan_range_m;
+            let mut moved = Vec::new();
+            for (pid, dest_opt, range_opt) in staged_updates {
+                if let Some(probe) = probe_map.get_mut(&pid) {
+                    if let Some(dest) = dest_opt {
+                        probe.destination = dest;
+                        moved.push((pid, DVec3::from_array(dest)));
+                    }
+                    if let Some((step, scan_range_m)) = range_opt {
+                        probe.range_step = step;
+                        probe.scan_range_m = scan_range_m;
+                    }
                 }
             }
-        }
-    }
+            let probe_types: HashMap<i64, u32> = probe_map
+                .values()
+                .map(|p| (p.probe_id, p.probe_type_id))
+                .collect();
+            let first_ship = probe_map
+                .values()
+                .find(|p| p.owner_char_id == char_id && p.solar_system_id == sys_id && p.state > 0)
+                .map(|p| p.ship_id);
+            Some((moved, probe_types, first_ship))
+        })
+    else {
+        return Some(Err(invalid_probe_coords_err()));
+    };
     let sys_handle_opt = ctx.systems.get_handle(sys_id);
 
-    let scan_ship_id_for_move = session.ship_id.or_else(|| {
-        ctx.active_scanner_probes
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .find(|p| p.owner_char_id == char_id && p.solar_system_id == sys_id && p.state > 0)
-            .map(|p| p.ship_id)
-    });
+    let scan_ship_id_for_move = session.ship_id.or(fallback_ship_id);
     let move_fit_opt = scan_ship_id_for_move
         .filter(|&sid| sid > 0)
         .and_then(|sid| ctx.get_or_rebuild_ship_fitting(char_id, sid).ok());
 
     let (warp_ft, wall_warp_ft) = (ctx.now_system_sim_filetime(Some(sys_id)), ctx.now_blueos_filetime_ticks());
     let mut max_warp_ms: i64 = 0;
+    let mut pending_warp_updates: Vec<(i64, i64, i32)> = Vec::new();
     if let Some(ref sys_handle) = sys_handle_opt {
         for (pid, new_pos) in moved_balls {
             if let Ok(Some((_, b))) = sys_handle.get_ball_snapshot(pid).await {
                 let old_pos = b.position;
                 let dist = (old_pos - new_pos).length();
                 if dist > 1.0 {
-                    let p_tid = ctx.active_scanner_probes.read().unwrap_or_else(|e| e.into_inner()).get(&pid).map(|p| p.probe_type_id).unwrap_or(30_013);
+                    let p_tid = probe_types_by_id.get(&pid).copied().unwrap_or(30_013);
                     let p_sde = ctx.sde.types.get(&p_tid);
                     let p_dogma = evaluate_probe_dogma_state(move_fit_opt.as_ref(), pid, p_tid, &ctx.sde);
                     let warp_au: f64 = p_dogma
@@ -1769,10 +1761,7 @@ async fn handle_request_scans(
                                 probe_state: PROBE_STATE_MOVING as i64,
                             },
                         );
-                        {
-                            let mut probe_map = ctx.active_scanner_probes.write().unwrap_or_else(|e| e.into_inner());
-                            if let Some(p) = probe_map.get_mut(&pid) { p.warp_end_ft = Some(p_end_ft); p.state = PROBE_STATE_MOVING; }
-                        }
+                        pending_warp_updates.push((pid, p_end_ft, PROBE_STATE_MOVING));
                     } else {
                         let accel_ms = 50.0 * (dist / 1_000.0).max(1.0).ln();
                         let cruise_ms = (dist / (warp_au * AU_IN_METERS)) * 1000.0;
@@ -1799,24 +1788,36 @@ async fn handle_request_scans(
                                 duration: warp_ms,
                             },
                         );
-                        {
-                            let mut probe_map = ctx.active_scanner_probes.write().unwrap_or_else(|e| e.into_inner());
-                            if let Some(p) = probe_map.get_mut(&pid) { p.warp_end_ft = Some(p_end_ft); p.state = PROBE_STATE_WARPING; }
-                        }
+                        pending_warp_updates.push((pid, p_end_ft, PROBE_STATE_WARPING));
                     }
                 }
             }
         }
     }
 
-    let active_probes: Vec<crate::router::ActiveScannerProbe> = ctx
-        .active_scanner_probes
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .values()
-        .filter(|p| p.owner_char_id == char_id && p.solar_system_id == sys_id && p.state > 0)
-        .cloned()
-        .collect();
+    let active_probes: Vec<crate::router::ActiveScannerProbe> = if !pending_warp_updates.is_empty() {
+        ctx.systems.mutate_scanner_probes_for_system_sync(sys_id, move |probe_map| {
+            for (pid, p_end_ft, p_state) in pending_warp_updates {
+                if let Some(p) = probe_map.get_mut(&pid) {
+                    p.warp_end_ft = Some(p_end_ft);
+                    p.state = p_state;
+                }
+            }
+            probe_map
+                .values()
+                .filter(|p| p.owner_char_id == char_id && p.solar_system_id == sys_id && p.state > 0)
+                .cloned()
+                .collect()
+        })
+    } else {
+        ctx.systems.read_scanner_probes_for_system_with(sys_id, |probe_map| {
+            probe_map
+                .values()
+                .filter(|p| p.owner_char_id == char_id && p.solar_system_id == sys_id && p.state > 0)
+                .cloned()
+                .collect()
+        })
+    };
     if active_probes.is_empty() {
         return Some(Err(BridgeRpcError { code: "NoActiveProbes".into(), message: "No active scanner probes in space".into(), client_error: None }));
     }
@@ -2294,10 +2295,14 @@ async fn handle_request_scans(
     });
     let scan_end_ft = wall_warp_ft + (max_warp_ms + scan_ms) * 10_000;
     if max_warp_ms == 0 {
-        {
-            let mut pm = ctx.active_scanner_probes.write().unwrap_or_else(|e| e.into_inner());
-            for p in &active_probes { if let Some(mp) = pm.get_mut(&p.probe_id) { mp.state = PROBE_STATE_SCANNING; } }
-        }
+        let scan_ids: Vec<i64> = active_probes.iter().map(|p| p.probe_id).collect();
+        ctx.systems.mutate_scanner_probes_for_system_sync(sys_id, move |pm| {
+            for pid in scan_ids {
+                if let Some(mp) = pm.get_mut(&pid) {
+                    mp.state = PROBE_STATE_SCANNING;
+                }
+            }
+        });
         for p in &active_probes {
             let _ = ctx.emit_typed(
                 crate::router::NotificationTarget::Character(char_id),
@@ -2394,21 +2399,27 @@ async fn handle_recover_probes(
             }
             if list.is_empty() {
                 explicit_empty_list = true;
-            } else {
-                let map = ctx.active_scanner_probes.read().unwrap_or_else(|e| e.into_inner());
-                for &pid in &target_probe_ids {
-                    if let Some(p) = map.get(&pid) {
-                        if p.owner_char_id != char_id || p.solar_system_id != sys_id || p.state <= 0
-                        {
-                            let msg = format!("Scanner probe {pid} not found");
-                            return Some(Err(BridgeRpcError::with_client_error(
-                                "ProbeNotFound",
-                                msg.clone(),
-                                eve_proto::ClientError::CustomInfo(msg),
-                            )));
+            } else if let Some(not_found_pid) =
+                ctx.systems.read_scanner_probes_for_system_with(sys_id, |map| {
+                    for &pid in &target_probe_ids {
+                        if let Some(p) = map.get(&pid) {
+                            if p.owner_char_id != char_id
+                                || p.solar_system_id != sys_id
+                                || p.state <= 0
+                            {
+                                return Some(pid);
+                            }
                         }
                     }
-                }
+                    None
+                })
+            {
+                let msg = format!("Scanner probe {not_found_pid} not found");
+                return Some(Err(BridgeRpcError::with_client_error(
+                    "ProbeNotFound",
+                    msg.clone(),
+                    eve_proto::ClientError::CustomInfo(msg),
+                )));
             }
         }
         Some(other) => {
@@ -2420,11 +2431,10 @@ async fn handle_recover_probes(
                     eve_proto::ClientError::CustomInfo(msg.into()),
                 )));
             };
-            let found_owned = {
-                let map = ctx.active_scanner_probes.read().unwrap_or_else(|e| e.into_inner());
+            let found_owned = ctx.systems.read_scanner_probes_for_system_with(sys_id, |map| {
                 map.get(&pid)
                     .is_some_and(|p| p.owner_char_id == char_id && p.solar_system_id == sys_id && p.state > 0)
-            };
+            });
             if !found_owned {
                 let msg = format!("Scanner probe {pid} not found");
                 return Some(Err(BridgeRpcError::with_client_error(
@@ -2445,14 +2455,22 @@ async fn handle_recover_probes(
     let candidate_probes: Vec<crate::router::ActiveScannerProbe> = if explicit_empty_list {
         Vec::new()
     } else {
-        let mut map = ctx.active_scanner_probes.write().unwrap_or_else(|e| e.into_inner());
-        let mut ids: Vec<i64> = map.values()
-            .filter(|p| p.owner_char_id == char_id && p.solar_system_id == sys_id && p.state > 0 && (target_probe_ids.is_empty() || target_probe_ids.contains(&p.probe_id)))
-            .map(|p| p.probe_id)
-            .collect();
-        // Sort probe IDs before removal so recovery order, notifications, and clip/cargo placement are deterministic across HashMap bucket layouts.
-        ids.sort_unstable();
-        ids.into_iter().filter_map(|id| map.remove(&id)).collect()
+        let target_ids = target_probe_ids.clone();
+        ctx.systems.mutate_scanner_probes_for_system_sync(sys_id, move |map| {
+            let mut ids: Vec<i64> = map
+                .values()
+                .filter(|p| {
+                    p.owner_char_id == char_id
+                        && p.solar_system_id == sys_id
+                        && p.state > 0
+                        && (target_ids.is_empty() || target_ids.contains(&p.probe_id))
+                })
+                .map(|p| p.probe_id)
+                .collect();
+            // Sort probe IDs before removal so recovery order, notifications, and clip/cargo placement are deterministic across HashMap bucket layouts.
+            ids.sort_unstable();
+            ids.into_iter().filter_map(|id| map.remove(&id)).collect()
+        })
     };
 
     let ship_id_opt = session.ship_id.or_else(|| candidate_probes.first().map(|p| p.ship_id));
@@ -2587,10 +2605,8 @@ async fn handle_recover_probes(
     }
 
     if !unrecovered_probes.is_empty() {
-        let mut map = ctx.active_scanner_probes.write().unwrap_or_else(|e| e.into_inner());
-        for p in unrecovered_probes {
-            map.insert(p.probe_id, p);
-        }
+        ctx.systems
+            .reinsert_scanner_probes_by_system_sync(unrecovered_probes);
     }
     if !recovered_probes.is_empty() {
         let recovered_ids: Vec<i64> = recovered_probes.iter().map(|p| p.probe_id).collect();
@@ -2715,9 +2731,7 @@ async fn handle_reconnect_probes(
     let now_unix = ctx.now_unix();
     let (auto_returned, expired_lost) = expire_overdue_probes_for_char(ctx, char_id, now_unix).await;
     let ship_id = session.ship_id.unwrap_or(0);
-    let mut reconnected_probes = Vec::new();
-    {
-        let mut map = ctx.active_scanner_probes.write().unwrap_or_else(|e| e.into_inner());
+    let reconnected_probes = ctx.systems.mutate_scanner_probes_for_system_sync(sys_id, move |map| {
         let existing_active = map
             .values()
             .filter(|p| {
@@ -2740,17 +2754,18 @@ async fn handle_reconnect_probes(
             .collect();
         candidate_ids.sort_unstable();
         candidate_ids.truncate(remaining_slots);
-        reconnected_probes.reserve(candidate_ids.len());
+        let mut reconnected = Vec::with_capacity(candidate_ids.len());
         for pid in candidate_ids {
             if let Some(p) = map.get_mut(&pid) {
                 p.state = PROBE_STATE_IDLE;
                 // Clear any stale in-flight warp timer so reconnected probes remain idle until next scan.
                 p.warp_end_ft = None;
                 if ship_id != 0 { p.ship_id = ship_id; }
-                reconnected_probes.push(p.clone());
+                reconnected.push(p.clone());
             }
         }
-    }
+        reconnected
+    });
     if !reconnected_probes.is_empty() {
         sync_scanner_probes_to_db(ctx);
     }
@@ -2838,8 +2853,7 @@ async fn handle_destroy_probe(
             RejectNotFound,
             NotInTracker,
         }
-        let check = {
-            let map = ctx.active_scanner_probes.read().unwrap_or_else(|e| e.into_inner());
+        let check = ctx.systems.read_scanner_probes_for_system_with(sys_id, |map| {
             match map.get(&pid) {
                 Some(p) if p.owner_char_id == char_id && p.solar_system_id == sys_id => {
                     if p.state >= 0 {
@@ -2851,7 +2865,7 @@ async fn handle_destroy_probe(
                 Some(_) => ProbeTargetCheck::RejectNotFound,
                 None => ProbeTargetCheck::NotInTracker,
             }
-        };
+        });
         match check {
             ProbeTargetCheck::OwnedDestroyable | ProbeTargetCheck::OwnedCargoSentinel => {}
             ProbeTargetCheck::RejectNotFound => {
@@ -2886,20 +2900,21 @@ async fn handle_destroy_probe(
             }
         }
     }
-    let destroyed_probes: Vec<crate::router::ActiveScannerProbe> = {
-        let mut map = ctx.active_scanner_probes.write().unwrap_or_else(|e| e.into_inner());
-        let ids: Vec<i64> = map
-            .values()
-            .filter(|p| {
-                p.owner_char_id == char_id
-                    && p.solar_system_id == sys_id
-                    && p.state >= 0
-                    && (target_pid.is_none() || target_pid == Some(p.probe_id))
-            })
-            .map(|p| p.probe_id)
-            .collect();
-        ids.into_iter().filter_map(|id| map.remove(&id)).collect()
-    };
+    let destroyed_probes: Vec<crate::router::ActiveScannerProbe> = ctx
+        .systems
+        .mutate_scanner_probes_for_system_sync(sys_id, move |map| {
+            let ids: Vec<i64> = map
+                .values()
+                .filter(|p| {
+                    p.owner_char_id == char_id
+                        && p.solar_system_id == sys_id
+                        && p.state >= 0
+                        && (target_pid.is_none() || target_pid == Some(p.probe_id))
+                })
+                .map(|p| p.probe_id)
+                .collect();
+            ids.into_iter().filter_map(|id| map.remove(&id)).collect()
+        });
     if !destroyed_probes.is_empty() {
         let sys_handle_opt = ctx.systems.get_handle(sys_id);
         for p in &destroyed_probes {
@@ -2914,12 +2929,10 @@ async fn handle_destroy_probe(
         let destroyed_ids: Vec<i64> = destroyed_probes.iter().map(|p| p.probe_id).collect();
         prune_probe_ids_from_pending_scans(ctx, char_id, &destroyed_ids);
         sync_scanner_probes_to_db(ctx);
-        let any_left = ctx
-            .active_scanner_probes
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .any(|p| p.owner_char_id == char_id && p.solar_system_id == sys_id && p.state >= 0);
+        let any_left = ctx.systems.read_scanner_probes_for_system_with(sys_id, |map| {
+            map.values()
+                .any(|p| p.owner_char_id == char_id && p.solar_system_id == sys_id && p.state >= 0)
+        });
         if !any_left {
             let _ = ctx.emit_typed(
                 crate::router::NotificationTarget::Character(char_id),
@@ -2937,24 +2950,24 @@ async fn handle_destroy_probe(
 /// Emits `OnProbeWarpEnd`, `OnProbeStateChanged`, and `OnSystemScanStopped` as probe timers elapse.
 #[derive(Clone, Debug)]
 pub(crate) struct ActiveProbeScanContext {
-    probe_ids: Vec<i64>,
-    sys_id: u32,
-    ship_id: i64,
-    system_epoch: u64,
-    online_session_id: Option<u64>,
-    rpc_session_id: u64,
+    pub(crate) probe_ids: Vec<i64>,
+    pub(crate) sys_id: u32,
+    pub(crate) ship_id: i64,
+    pub(crate) system_epoch: u64,
+    pub(crate) online_session_id: Option<u64>,
+    pub(crate) rpc_session_id: u64,
 }
 
 #[derive(Clone, Debug)]
-struct CharSpaceSessionState {
-    in_space: bool,
-    solar_system_id: u32,
-    active_ship_id: i64,
-    system_epoch: u64,
-    online_session_id: Option<u64>,
+pub(crate) struct CharSpaceSessionState {
+    pub(crate) in_space: bool,
+    pub(crate) solar_system_id: u32,
+    pub(crate) active_ship_id: i64,
+    pub(crate) system_epoch: u64,
+    pub(crate) online_session_id: Option<u64>,
 }
 
-fn char_space_session_state(
+pub(crate) fn char_space_session_state(
     snap: &eve_db::WorldStateSnapshot,
     char_id: i64,
 ) -> Option<CharSpaceSessionState> {
@@ -2973,7 +2986,7 @@ fn char_space_session_state(
     })
 }
 
-fn is_scan_context_valid_for_state(
+pub(crate) fn is_scan_context_valid_for_state(
     scan_ctx: &ActiveProbeScanContext,
     st: Option<&CharSpaceSessionState>,
 ) -> bool {
@@ -3008,12 +3021,8 @@ fn record_active_probe_scan_context(
     char_id: i64,
     scan_ctx: ActiveProbeScanContext,
 ) {
-    ctx.active_probe_scan_contexts
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .entry(char_id)
-        .or_default()
-        .push(scan_ctx);
+    ctx.systems
+        .push_probe_scan_context_for_system_sync(scan_ctx.sys_id, char_id, scan_ctx);
 }
 
 fn take_matching_scan_context(
@@ -3021,40 +3030,17 @@ fn take_matching_scan_context(
     char_id: i64,
     p_ids: &[i64],
 ) -> Option<ActiveProbeScanContext> {
-    let mut guard = ctx.active_probe_scan_contexts.write().unwrap_or_else(|e| e.into_inner());
-    let list = guard.get_mut(&char_id)?;
-    let idx = list.iter().position(|sc| sc.probe_ids == p_ids).or_else(|| {
-        if p_ids.is_empty() {
-            None
-        } else {
-            list.iter()
-                .position(|sc| p_ids.iter().all(|pid| sc.probe_ids.contains(pid)))
-        }
-    })?;
-    let removed = list.remove(idx);
-    if list.is_empty() {
-        guard.remove(&char_id);
-    }
-    Some(removed)
+    ctx.systems
+        .take_matching_probe_scan_context_sync(char_id, p_ids)
 }
 
 fn prune_probe_ids_from_pending_scans(ctx: &ServerContext, char_id: i64, removed_ids: &[i64]) {
     if removed_ids.is_empty() {
         return;
     }
+    ctx.systems
+        .prune_probe_ids_from_scan_contexts_sync(char_id, removed_ids);
     let removed_set: HashSet<i64> = removed_ids.iter().copied().collect();
-    {
-        let mut guard = ctx.active_probe_scan_contexts.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(list) = guard.get_mut(&char_id) {
-            for sc in list.iter_mut() {
-                sc.probe_ids.retain(|id| !removed_set.contains(id));
-            }
-            list.retain(|sc| !sc.probe_ids.is_empty());
-            if list.is_empty() {
-                guard.remove(&char_id);
-            }
-        }
-    }
     ctx.db.with_mut_snapshot(|snap| {
         let scans = &mut snap.fleet_and_social_ops.pending_probe_scans;
         for (cid, p_ids, scan_probe_ids, _rows, idle_probes, _end_ft) in scans.iter_mut() {
@@ -3088,33 +3074,29 @@ fn prune_stale_pending_scans_for_char(
             .iter()
             .any(|(cid, ..)| *cid == char_id)
     });
-    let has_ctx_scans = ctx.active_probe_scan_contexts.read().unwrap_or_else(|e| e.into_inner()).contains_key(&char_id);
+    let has_ctx_scans = !ctx
+        .systems
+        .snapshot_probe_scan_contexts_for_chars(&HashSet::from([char_id]))
+        .is_empty();
     if !has_db_scans && !has_ctx_scans {
         return;
     }
 
-    let live_probe_ids: HashSet<i64> = ctx.active_scanner_probes.read().unwrap_or_else(|e| e.into_inner())
-        .values().filter(|p| p.owner_char_id == char_id && is_probe_live_for_space_state(p, cur_state.as_ref())).map(|p| p.probe_id).collect();
+    let live_probe_ids: HashSet<i64> = ctx
+        .systems
+        .active_scanner_probes_for_char(char_id)
+        .into_iter()
+        .filter(|p| is_probe_live_for_space_state(p, cur_state.as_ref()))
+        .map(|p| p.probe_id)
+        .collect();
 
-    let mut valid_scan_probe_sets: Vec<Vec<i64>> = Vec::new();
-    {
-        let mut guard = ctx.active_probe_scan_contexts.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(list) = guard.get_mut(&char_id) {
-            list.retain(|sc| {
-                let overlaps_cleared = clear_overlapping_ids
-                    .is_some_and(|ids| sc.probe_ids.iter().any(|pid| ids.contains(pid)));
-                let has_live_probe = sc.probe_ids.iter().any(|pid| live_probe_ids.contains(pid));
-                !overlaps_cleared
-                    && has_live_probe
-                    && sc.rpc_session_id == session_id
-                    && is_scan_context_valid_for_state(sc, cur_state.as_ref())
-            });
-            valid_scan_probe_sets = list.iter().map(|sc| sc.probe_ids.clone()).collect();
-            if list.is_empty() {
-                guard.remove(&char_id);
-            }
-        }
-    }
+    let (_, valid_scan_probe_sets) = ctx.systems.reconcile_probe_scan_contexts_sync(
+        char_id,
+        session_id,
+        clear_overlapping_ids,
+        &live_probe_ids,
+        cur_state.as_ref(),
+    );
 
     let mut pruned_probe_ids: HashSet<i64> = HashSet::new();
     if has_db_scans {
@@ -3141,26 +3123,35 @@ fn prune_stale_pending_scans_for_char(
     }
 
     if !pruned_probe_ids.is_empty() {
+        let mut pids_by_sys: HashMap<SolarSystemId, Vec<i64>> = HashMap::new();
+        for pid in pruned_probe_ids {
+            if let Some(p) = ctx.systems.get_scanner_probe(pid) {
+                pids_by_sys.entry(p.solar_system_id).or_default().push(pid);
+            }
+        }
         let mut changed = false;
-        {
-            let mut probe_map = ctx.active_scanner_probes.write().unwrap_or_else(|e| e.into_inner());
-            for pid in pruned_probe_ids {
-                if let Some(p) = probe_map.get_mut(&pid) {
-                    if p.owner_char_id == char_id {
-                        if p.warp_end_ft.take().is_some() {
-                            changed = true;
-                        }
-                        if matches!(
-                            p.state,
-                            PROBE_STATE_SCANNING | PROBE_STATE_WARPING | PROBE_STATE_MOVING
-                        ) {
-                            p.position = p.destination;
-                            p.state = PROBE_STATE_IDLE;
-                            changed = true;
+        for (probe_sys_id, sys_pids) in pids_by_sys {
+            changed |= ctx.systems.mutate_scanner_probes_for_system_sync(probe_sys_id, move |probe_map| {
+                let mut sys_changed = false;
+                for pid in sys_pids {
+                    if let Some(p) = probe_map.get_mut(&pid) {
+                        if p.owner_char_id == char_id {
+                            if p.warp_end_ft.take().is_some() {
+                                sys_changed = true;
+                            }
+                            if matches!(
+                                p.state,
+                                PROBE_STATE_SCANNING | PROBE_STATE_WARPING | PROBE_STATE_MOVING
+                            ) {
+                                p.position = p.destination;
+                                p.state = PROBE_STATE_IDLE;
+                                sys_changed = true;
+                            }
                         }
                     }
                 }
-            }
+                sys_changed
+            });
         }
         if changed {
             sync_scanner_probes_to_db(ctx);
@@ -3186,8 +3177,7 @@ fn is_probe_live_for_space_state(
 /// Transitions due warping/moving probes whose owner is still in space in the same session,
 /// while silently clearing stale `warp_end_ft` timers for detached/inactive probes.
 fn process_due_probe_arrivals(ctx: &ServerContext, now_ft: i64) -> bool {
-    let arrival_char_ids: HashSet<i64> = ctx.active_scanner_probes.read().unwrap_or_else(|e| e.into_inner())
-        .values().filter(|p| p.warp_end_ft.is_some_and(|end_ft| now_ft >= end_ft)).map(|p| p.owner_char_id).collect();
+    let arrival_char_ids = ctx.systems.scanner_probe_owners_with_due_arrival(now_ft);
     if arrival_char_ids.is_empty() {
         return false;
     }
@@ -3198,49 +3188,56 @@ fn process_due_probe_arrivals(ctx: &ServerContext, now_ft: i64) -> bool {
             .filter_map(|&cid| char_space_session_state(snap, cid).map(|st| (cid, st)))
             .collect()
     });
-    let scan_ctxs_by_char: HashMap<i64, Vec<ActiveProbeScanContext>> = {
-        let guard = ctx.active_probe_scan_contexts.read().unwrap_or_else(|e| e.into_inner());
-        arrival_char_ids.iter().filter_map(|&cid| guard.get(&cid).map(|list| (cid, list.clone()))).collect()
-    };
+    let scan_ctxs_by_char = ctx
+        .systems
+        .snapshot_probe_scan_contexts_for_chars(&arrival_char_ids);
 
-    let mut due_arrivals = Vec::new();
-    let mut cleared_any_warp_end = false;
-    {
-        let mut probe_map = ctx.active_scanner_probes.write().unwrap_or_else(|e| e.into_inner());
-        for p in probe_map.values_mut() {
-            if !p.warp_end_ft.is_some_and(|end_ft| now_ft >= end_ft) {
-                continue;
-            }
-            p.warp_end_ft = None;
-            cleared_any_warp_end = true;
-            let st_opt = char_states.get(&p.owner_char_id);
-            let in_active_space = is_probe_live_for_space_state(p, st_opt);
-            let ctx_allows = match scan_ctxs_by_char.get(&p.owner_char_id) {
-                Some(ctxs) => {
-                    let matching: Vec<&ActiveProbeScanContext> = ctxs
-                        .iter()
-                        .filter(|sc| sc.probe_ids.contains(&p.probe_id))
-                        .collect();
-                    matching.is_empty()
-                        || matching
-                            .into_iter()
-                            .any(|sc| is_scan_context_valid_for_state(sc, st_opt))
+    let per_sys_outcomes = ctx
+        .systems
+        .mutate_scanner_probes_across_systems_sync(move |_, probe_map| {
+            let mut sys_due_arrivals = Vec::new();
+            let mut sys_cleared_any_warp_end = false;
+            for p in probe_map.values_mut() {
+                if !p.warp_end_ft.is_some_and(|end_ft| now_ft >= end_ft) {
+                    continue;
                 }
-                None => true,
-            };
-            if in_active_space && ctx_allows {
-                let was_warping = p.state == PROBE_STATE_WARPING;
-                p.position = p.destination;
-                p.state = PROBE_STATE_SCANNING;
-                due_arrivals.push((
-                    p.owner_char_id,
-                    p.solar_system_id,
-                    p.probe_id,
-                    p.destination,
-                    was_warping,
-                ));
+                p.warp_end_ft = None;
+                sys_cleared_any_warp_end = true;
+                let st_opt = char_states.get(&p.owner_char_id);
+                let in_active_space = is_probe_live_for_space_state(p, st_opt);
+                let ctx_allows = match scan_ctxs_by_char.get(&p.owner_char_id) {
+                    Some(ctxs) => {
+                        let matching: Vec<&ActiveProbeScanContext> = ctxs
+                            .iter()
+                            .filter(|sc| sc.probe_ids.contains(&p.probe_id))
+                            .collect();
+                        matching.is_empty()
+                            || matching
+                                .into_iter()
+                                .any(|sc| is_scan_context_valid_for_state(sc, st_opt))
+                    }
+                    None => true,
+                };
+                if in_active_space && ctx_allows {
+                    let was_warping = p.state == PROBE_STATE_WARPING;
+                    p.position = p.destination;
+                    p.state = PROBE_STATE_SCANNING;
+                    sys_due_arrivals.push((
+                        p.owner_char_id,
+                        p.solar_system_id,
+                        p.probe_id,
+                        p.destination,
+                        was_warping,
+                    ));
+                }
             }
-        }
+            (sys_cleared_any_warp_end, sys_due_arrivals)
+        });
+    let mut cleared_any_warp_end = false;
+    let mut due_arrivals = Vec::new();
+    for (_, (sys_cleared, sys_arrivals)) in per_sys_outcomes {
+        cleared_any_warp_end |= sys_cleared;
+        due_arrivals.extend(sys_arrivals);
     }
 
     for (char_id, sys_id, pid, dest, was_warping) in due_arrivals {
@@ -3331,28 +3328,46 @@ fn process_due_probe_scans(ctx: &ServerContext, now_ft: i64) -> bool {
             .as_ref()
             .is_some_and(|sc| is_scan_context_valid_for_state(sc, st_opt));
 
-        let mut live_p_ids = Vec::new();
-        {
-            let mut probe_map = ctx.active_scanner_probes.write().unwrap_or_else(|e| e.into_inner());
-            for &pid in &p_ids {
-                if let Some(p) = probe_map.get_mut(&pid) {
-                    let probe_still_live = session_valid
-                        && p.owner_char_id == char_id
-                        && is_probe_live_for_space_state(p, st_opt);
-                    if probe_still_live {
-                        live_p_ids.push(pid);
-                    }
-                    p.warp_end_ft = None;
-                    p.position = p.destination;
-                    if matches!(
-                        p.state,
-                        PROBE_STATE_SCANNING | PROBE_STATE_WARPING | PROBE_STATE_MOVING
-                    ) {
-                        p.state = PROBE_STATE_IDLE;
-                    }
-                }
+        let mut p_ids_by_sys: HashMap<SolarSystemId, Vec<i64>> = HashMap::new();
+        for &pid in &p_ids {
+            if let Some(p) = ctx.systems.get_scanner_probe(pid) {
+                p_ids_by_sys.entry(p.solar_system_id).or_default().push(pid);
             }
         }
+        let mut live_set_acc: HashSet<i64> = HashSet::new();
+        for (probe_sys_id, sys_p_ids) in p_ids_by_sys {
+            let st_cloned = st_opt.cloned();
+            let sys_live = ctx
+                .systems
+                .mutate_scanner_probes_for_system_sync(probe_sys_id, move |probe_map| {
+                    let mut live = Vec::new();
+                    for pid in sys_p_ids {
+                        if let Some(p) = probe_map.get_mut(&pid) {
+                            let probe_still_live = session_valid
+                                && p.owner_char_id == char_id
+                                && is_probe_live_for_space_state(p, st_cloned.as_ref());
+                            if probe_still_live {
+                                live.push(pid);
+                            }
+                            p.warp_end_ft = None;
+                            p.position = p.destination;
+                            if matches!(
+                                p.state,
+                                PROBE_STATE_SCANNING | PROBE_STATE_WARPING | PROBE_STATE_MOVING
+                            ) {
+                                p.state = PROBE_STATE_IDLE;
+                            }
+                        }
+                    }
+                    live
+                });
+            live_set_acc.extend(sys_live);
+        }
+        let live_p_ids: Vec<i64> = p_ids
+            .iter()
+            .copied()
+            .filter(|pid| live_set_acc.contains(pid))
+            .collect();
 
         if live_p_ids.is_empty() {
             continue;
@@ -3415,25 +3430,24 @@ pub fn tick_probe_warp_end(ctx: &ServerContext) {
 }
 
 /// Persists non-expired tracked scanner probes (`state >= 0`) to `Sp6PersistedState`.
-/// Locks `db` before `active_scanner_probes.read()` to prevent stale out-of-order overwrites.
+/// Snapshots actor/Cold probe state outside `db` locks to preserve `systems (10) -> db (40)` rank order.
 pub(crate) fn sync_scanner_probes_to_db(ctx: &ServerContext) {
+    let live_map = ctx.systems.snapshot_all_scanner_probes();
     let probes_differ = ctx.db.with_snapshot(|snap| {
-        let map = ctx.active_scanner_probes.read().unwrap_or_else(|e| e.into_inner());
         let persisted = &snap.sp6_lifecycle.active_scanner_probes;
-        let live_count = map.values().filter(|p| p.state >= 0).count();
+        let live_count = live_map.values().filter(|p| p.state >= 0).count();
         persisted.len() != live_count
-            || map
+            || live_map
                 .iter()
                 .filter(|(_, p)| p.state >= 0)
                 .any(|(id, p)| persisted.get(id) != Some(p))
     });
     if probes_differ {
+        let live_map = ctx.systems.snapshot_all_scanner_probes();
         crate::sp6_lifecycle::with_mut_sp6_state(&ctx.db, |st| {
-            let map = ctx.active_scanner_probes.read().unwrap_or_else(|e| e.into_inner());
-            st.active_scanner_probes = map
-                .iter()
+            st.active_scanner_probes = live_map
+                .into_iter()
                 .filter(|(_, p)| p.state >= 0)
-                .map(|(&id, p)| (id, p.clone()))
                 .collect();
         });
         ctx.persist_server_runtime_to_db();

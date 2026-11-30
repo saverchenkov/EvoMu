@@ -430,17 +430,14 @@ fn test_issue_874_rehydrate_preserves_live_runtime_maps_on_checkpoint_sql_error(
     let ctx = crate::router::ServerContext::from_sqlite(&db_path).expect("from_sqlite");
 
     // Seed live runtime state across checkpointed and crash-lost maps.
-    ctx.active_moon_probes
-        .write()
-        .unwrap()
-        .push(crate::router::ActiveMoonSurveyProbe {
-            probe_id: 874,
-            probe_type_id: 22_778,
-            owner_char_id: 90_000_001,
-            solar_system_id: 30_000_142,
-            hit_moon_id: None,
-            arrival_unix_secs: 1_800_000_060,
-        });
+    crate::probe_test_helpers::seed_moon_probe(&ctx, crate::router::ActiveMoonSurveyProbe {
+        probe_id: 874,
+        probe_type_id: 22_778,
+        owner_char_id: 90_000_001,
+        solar_system_id: 30_000_142,
+        hit_moon_id: None,
+        arrival_unix_secs: 1_800_000_060,
+    });
     assert!(ctx.mark_signature_scanned(90_000_001, 30_000_142, 874));
     ctx.systems.set_persisted_system_sim_time_s(30_000_142, 123.5);
     crate::router::session_transition::seed_session_change_timer(
@@ -465,9 +462,7 @@ fn test_issue_874_rehydrate_preserves_live_runtime_maps_on_checkpoint_sql_error(
     ctx.rehydrate_runtime_from_db();
 
     assert!(
-        ctx.active_moon_probes
-            .read()
-            .unwrap()
+        crate::probe_test_helpers::moon_probes_snapshot(&ctx)
             .iter()
             .any(|p| p.probe_id == 874 && p.solar_system_id == 30_000_142),
         "checkpoint read error must not wipe active_moon_probes (#874)"

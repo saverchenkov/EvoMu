@@ -862,7 +862,11 @@ async fn batch10_expedition_signatures_signal_tracker_and_probes() {
     assert!(!has_notif(&drain_all(&ctx, &mut sess, PILOT_A), "OnProbeWarpEnd"));
 
     // Positive: RequestScans with new probe coordinates repositions probe and emits OnProbeWarpEnd(probeID)
-    let first_probe_id = ctx.active_scanner_probes.read().unwrap().keys().min().copied().expect("launched probe");
+    let first_probe_id = eve_server::probe_test_helpers::probes_snapshot(&ctx)
+        .keys()
+        .min()
+        .copied()
+        .expect("launched probe");
     rpc(
         &ctx,
         &mut sess,

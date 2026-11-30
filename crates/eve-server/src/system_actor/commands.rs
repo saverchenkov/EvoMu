@@ -1143,6 +1143,59 @@ pub enum SystemCommand {
     ClearMiningCycles {
         reply: oneshot::Sender<()>,
     },
+    /// Mutates actor-owned `active_scanner_probes` atomically (`#1541`).
+    MutateScannerProbes {
+        op: ScannerProbeMutOp,
+        reply: oneshot::Sender<()>,
+    },
+    /// Records an ephemeral per-character probe scan context on this live system actor (`#1541`).
+    PushProbeScanContext {
+        char_id: i64,
+        scan_ctx: crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext,
+        reply: oneshot::Sender<()>,
+    },
+    /// Removes and returns the first matching ephemeral probe scan context for `char_id` (`#1541`).
+    TakeMatchingProbeScanContext {
+        char_id: i64,
+        probe_ids: Vec<i64>,
+        reply: oneshot::Sender<
+            Option<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>,
+        >,
+    },
+    /// Prunes recovered or destroyed probe IDs from pending scan contexts for `char_id` (`#1541`).
+    PruneProbeIdsFromScanContexts {
+        char_id: i64,
+        removed_ids: Vec<i64>,
+        reply: oneshot::Sender<()>,
+    },
+    /// Reconciles ephemeral probe scan contexts for `char_id` against session/live-probe state (`#1541`).
+    ReconcileProbeScanContexts {
+        char_id: i64,
+        session_id: u64,
+        clear_overlapping_ids: Option<HashSet<i64>>,
+        live_probe_ids: HashSet<i64>,
+        cur_state: Option<crate::services::space_destiny::space_probe_scanning::CharSpaceSessionState>,
+        reply: oneshot::Sender<(bool, Vec<Vec<i64>>)>,
+    },
+    /// Clears all ephemeral probe scan contexts on this live system actor (`#1541`).
+    ClearProbeScanContexts {
+        reply: oneshot::Sender<()>,
+    },
+    /// Enqueues a launched moon survey probe onto this system actor (`#1541`).
+    PushMoonProbe {
+        probe: crate::router::ActiveMoonSurveyProbe,
+        reply: oneshot::Sender<()>,
+    },
+    /// Drains all moon survey probes whose `arrival_unix_secs <= now_unix` (`#1541`).
+    DrainArrivedMoonProbes {
+        now_unix: u64,
+        reply: oneshot::Sender<Vec<crate::router::ActiveMoonSurveyProbe>>,
+    },
+    /// Replaces this system's moon survey probes (rehydration / checkpoint restore, `#1541`).
+    ReplaceMoonProbes {
+        probes: Vec<crate::router::ActiveMoonSurveyProbe>,
+        reply: oneshot::Sender<()>,
+    },
     /// Test-only exclusive access to actor `Ballpark` and `SystemActorState` through the mailbox (`#1342`).
     #[cfg(any(test, feature = "testkit"))]
     TestAccess {
@@ -1224,6 +1277,22 @@ impl TestAccessOp {
 
     pub(crate) fn run(self, ballpark: &mut Ballpark, actor_st: &mut SystemActorState) {
         (self.0)(ballpark, actor_st);
+    }
+}
+
+pub struct ScannerProbeMutOp(
+    pub(crate) Box<dyn FnOnce(&mut HashMap<i64, crate::router::ActiveScannerProbe>) + Send>,
+);
+
+impl ScannerProbeMutOp {
+    pub(crate) fn new(
+        op: impl FnOnce(&mut HashMap<i64, crate::router::ActiveScannerProbe>) + Send + 'static,
+    ) -> Self {
+        Self(Box::new(op))
+    }
+
+    pub(crate) fn run(self, probes: &mut HashMap<i64, crate::router::ActiveScannerProbe>) {
+        (self.0)(probes);
     }
 }
 
@@ -1552,6 +1621,15 @@ impl SystemCommand {
             UpsertMiningCycle,
             RemoveMiningCycle,
             ClearMiningCycles,
+            MutateScannerProbes,
+            PushProbeScanContext,
+            TakeMatchingProbeScanContext,
+            PruneProbeIdsFromScanContexts,
+            ReconcileProbeScanContexts,
+            ClearProbeScanContexts,
+            PushMoonProbe,
+            DrainArrivedMoonProbes,
+            ReplaceMoonProbes,
         )
     }
 }

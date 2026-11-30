@@ -81,9 +81,6 @@ pub struct ServerContext {
     pub ship_fittings: Arc<RankedRwLock<HashMap<i64, ShipFittingEngine>, RANK_LEAF>>,
     pub ship_fit_revs: Arc<RankedRwLock<HashMap<i64, eve_dogma::FitRev>, RANK_LEAF>>,
     pub brain_versions: Arc<RankedRwLock<HashMap<i64, i64>, RANK_LEAF>>,
-    pub active_scanner_probes: Arc<RankedRwLock<HashMap<i64, ActiveScannerProbe>, RANK_LEAF>>,
-    pub(crate) active_probe_scan_contexts: Arc<RankedRwLock<HashMap<i64, Vec<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>>, RANK_LEAF>>,
-    pub active_moon_probes: Arc<RankedRwLock<Vec<ActiveMoonSurveyProbe>, RANK_LEAF>>,
     pub invention_roll_override: Arc<RankedRwLock<Option<f64>, RANK_LEAF>>,
     pub mechanic_rng: Arc<crate::rng::MechanicRng>, // seeded test RNG: shared with `systems`; OS CSPRNG unless seeded
     pub crimewatch: Arc<crate::combat::crimewatch::CrimeWatchLock>,
@@ -176,9 +173,6 @@ pub(crate) struct ServerContextWeak {
     ship_fittings: std::sync::Weak<RankedRwLock<HashMap<i64, ShipFittingEngine>, RANK_LEAF>>,
     ship_fit_revs: std::sync::Weak<RankedRwLock<HashMap<i64, eve_dogma::FitRev>, RANK_LEAF>>,
     brain_versions: std::sync::Weak<RankedRwLock<HashMap<i64, i64>, RANK_LEAF>>,
-    active_scanner_probes: std::sync::Weak<RankedRwLock<HashMap<i64, ActiveScannerProbe>, RANK_LEAF>>,
-    active_probe_scan_contexts: std::sync::Weak<RankedRwLock<HashMap<i64, Vec<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>>, RANK_LEAF>>,
-    active_moon_probes: std::sync::Weak<RankedRwLock<Vec<ActiveMoonSurveyProbe>, RANK_LEAF>>,
     invention_roll_override: std::sync::Weak<RankedRwLock<Option<f64>, RANK_LEAF>>,
     mechanic_rng: std::sync::Weak<crate::rng::MechanicRng>,
     crimewatch: std::sync::Weak<crate::combat::crimewatch::CrimeWatchLock>,
@@ -251,9 +245,6 @@ impl ServerContextWeak {
             ship_fittings: self.ship_fittings.upgrade()?,
             ship_fit_revs: self.ship_fit_revs.upgrade()?,
             brain_versions: self.brain_versions.upgrade()?,
-            active_scanner_probes: self.active_scanner_probes.upgrade()?,
-            active_probe_scan_contexts: self.active_probe_scan_contexts.upgrade()?,
-            active_moon_probes: self.active_moon_probes.upgrade()?,
             invention_roll_override: self.invention_roll_override.upgrade()?,
             mechanic_rng: self.mechanic_rng.upgrade()?,
             crimewatch: self.crimewatch.upgrade()?,
@@ -504,9 +495,6 @@ impl ServerContext {
             ship_fittings: Arc::downgrade(&self.ship_fittings),
             ship_fit_revs: Arc::downgrade(&self.ship_fit_revs),
             brain_versions: Arc::downgrade(&self.brain_versions),
-            active_scanner_probes: Arc::downgrade(&self.active_scanner_probes),
-            active_probe_scan_contexts: Arc::downgrade(&self.active_probe_scan_contexts),
-            active_moon_probes: Arc::downgrade(&self.active_moon_probes),
             invention_roll_override: Arc::downgrade(&self.invention_roll_override),
             mechanic_rng: Arc::downgrade(&self.mechanic_rng),
             crimewatch: Arc::downgrade(self.root_crimewatch.as_ref().unwrap_or(&self.crimewatch)),
@@ -650,6 +638,7 @@ impl ServerContext {
                 })
                 .collect()
         });
+        systems.replace_all_scanner_probes_sync(persisted_probes);
         let esi_port = Arc::clone(&quasar_gateway.esi_port);
         let cyno_portal_state =
             crate::services::inventory_fitting::fitting_cyno_portal::init_cyno_portal_slot(&db);
@@ -683,9 +672,6 @@ impl ServerContext {
             ship_fittings,
             ship_fit_revs,
             brain_versions: Arc::new(RankedRwLock::new(HashMap::new())),
-            active_scanner_probes: Arc::new(RankedRwLock::new(persisted_probes)),
-            active_probe_scan_contexts: Arc::new(RankedRwLock::new(HashMap::new())),
-            active_moon_probes: Arc::new(RankedRwLock::new(Vec::new())),
             invention_roll_override,
             mechanic_rng,
             crimewatch,
@@ -1856,28 +1842,10 @@ impl ServerContext {
     }
 
     fn process_arrived_moon_survey_probes(&self, now: u64) {
-        let has_arrived = self
-            .active_moon_probes
-            .read()
-            .is_ok_and(|probes| probes.iter().any(|p| now >= p.arrival_unix_secs));
-        if !has_arrived {
+        let arrived_moon_probes = self.systems.drain_all_arrived_moon_probes_sync(now);
+        if arrived_moon_probes.is_empty() {
             return;
         }
-        let arrived_moon_probes: Vec<ActiveMoonSurveyProbe> =
-            if let Ok(mut probes) = self.active_moon_probes.write() {
-                let mut arrived = Vec::new();
-                probes.retain(|p| {
-                    if now >= p.arrival_unix_secs {
-                        arrived.push(p.clone());
-                        false
-                    } else {
-                        true
-                    }
-                });
-                arrived
-            } else {
-                Vec::new()
-            };
 
         for p in arrived_moon_probes {
             let stay_in_space = self.db.with_snapshot(|snap| {
@@ -2785,11 +2753,9 @@ impl ServerContext {
                 self.now_unix_secs(),
             );
         let mut active_probes: Vec<(i64, u32)> = self
-            .active_scanner_probes
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .filter(|p| p.owner_char_id == char_id && p.state >= 0)
+            .systems
+            .active_scanner_probes_for_char(char_id)
+            .into_iter()
             .map(|p| (p.probe_id, p.probe_type_id))
             .collect();
         active_probes.sort_by_key(|&(id, _)| id);

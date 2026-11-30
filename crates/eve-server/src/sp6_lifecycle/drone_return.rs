@@ -1064,15 +1064,9 @@ fn abandon_drones_and_fighters_with_handle(
 ) {
     abandon_drones_on_warp_with_handle(ctx, char_id, ship_id, sys_id, sys_handle_opt.as_ref());
 
-    let mut probes_changed = false;
-    if let Ok(mut probes) = ctx.active_scanner_probes.write() {
-        for p in probes.values_mut() {
-            if p.owner_char_id == char_id && p.solar_system_id == sys_id && p.state > 0 {
-                p.state = 0;
-                probes_changed = true;
-            }
-        }
-    }
+    let probes_changed = ctx
+        .systems
+        .disconnect_char_probes_in_system_sync(sys_id, char_id);
     if probes_changed {
         crate::services::space_probe_scanning::sync_scanner_probes_to_db(ctx);
     }

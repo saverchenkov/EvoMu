@@ -263,16 +263,14 @@ async fn router_session_guards_and_context_state_clocks_and_skill_queues() {
             start_sp: 0.0, end_sp: 1_500.0, started_at_unix: None, duration_seconds: 120.0,
         }]);
     });
-    if let Ok(mut mp) = ctx.active_moon_probes.write() {
-        mp.push(ActiveMoonSurveyProbe {
-            probe_id: 920_020, probe_type_id: 30488, owner_char_id: char_id,
-            solar_system_id: sys_id, hit_moon_id: some_moon_id, arrival_unix_secs: ctx.now_unix() + 10,
-        });
-        mp.push(ActiveMoonSurveyProbe {
-            probe_id: 920_021, probe_type_id: 30488, owner_char_id: char_id,
-            solar_system_id: sys_id, hit_moon_id: Some(999_999_999), arrival_unix_secs: ctx.now_unix() + 10,
-        });
-    }
+    crate::probe_test_helpers::seed_moon_probe(&ctx, ActiveMoonSurveyProbe {
+        probe_id: 920_020, probe_type_id: 30488, owner_char_id: char_id,
+        solar_system_id: sys_id, hit_moon_id: some_moon_id, arrival_unix_secs: ctx.now_unix() + 10,
+    });
+    crate::probe_test_helpers::seed_moon_probe(&ctx, ActiveMoonSurveyProbe {
+        probe_id: 920_021, probe_type_id: 30488, owner_char_id: char_id,
+        solar_system_id: sys_id, hit_moon_id: Some(999_999_999), arrival_unix_secs: ctx.now_unix() + 10,
+    });
     ctx.advance_secs(120);
     ctx.db.with_snapshot(|snap| {
         assert!(!snap.items.contains_key(&920_001));

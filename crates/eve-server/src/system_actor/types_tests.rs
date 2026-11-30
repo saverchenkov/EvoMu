@@ -3,7 +3,7 @@
 use super::{
     ActiveModuleCycle, ActiveNaniteRepair, AsteroidState, ClusterNodeRegistry,
     MiningExtractionResult, PendingAnchoringDisruptor, PendingCycleAction, SystemActorState,
-    SystemCommand, TestAccessOp, TickBroadcast, DEFAULT_NODE_LOAD_TIDI_THRESHOLD,
+    ScannerProbeMutOp, SystemCommand, TestAccessOp, TickBroadcast, DEFAULT_NODE_LOAD_TIDI_THRESHOLD,
 };
 use glam::DVec3;
 use tokio::sync::oneshot;
@@ -618,6 +618,15 @@ fn system_command_all_variants_construct_and_match() {
             SystemCommand::UpsertMiningCycle { .. } => "UpsertMiningCycle",
             SystemCommand::RemoveMiningCycle { .. } => "RemoveMiningCycle",
             SystemCommand::ClearMiningCycles { .. } => "ClearMiningCycles",
+            SystemCommand::MutateScannerProbes { .. } => "MutateScannerProbes",
+            SystemCommand::PushProbeScanContext { .. } => "PushProbeScanContext",
+            SystemCommand::TakeMatchingProbeScanContext { .. } => "TakeMatchingProbeScanContext",
+            SystemCommand::PruneProbeIdsFromScanContexts { .. } => "PruneProbeIdsFromScanContexts",
+            SystemCommand::ReconcileProbeScanContexts { .. } => "ReconcileProbeScanContexts",
+            SystemCommand::ClearProbeScanContexts { .. } => "ClearProbeScanContexts",
+            SystemCommand::PushMoonProbe { .. } => "PushMoonProbe",
+            SystemCommand::DrainArrivedMoonProbes { .. } => "DrainArrivedMoonProbes",
+            SystemCommand::ReplaceMoonProbes { .. } => "ReplaceMoonProbes",
             #[cfg(any(test, feature = "testkit"))]
             SystemCommand::TestAccess { .. } => "TestAccess",
         }
@@ -1588,6 +1597,62 @@ fn system_command_all_variants_construct_and_match() {
         SystemCommand::ClearMiningCycles {
             reply: oneshot::channel().0,
         },
+        SystemCommand::MutateScannerProbes {
+            op: ScannerProbeMutOp::new(|_| {}),
+            reply: oneshot::channel().0,
+        },
+        SystemCommand::PushProbeScanContext {
+            char_id: 1,
+            scan_ctx: crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext {
+                probe_ids: Vec::new(),
+                sys_id: 30_000_142,
+                ship_id: 1,
+                system_epoch: 1,
+                online_session_id: None,
+                rpc_session_id: 1,
+            },
+            reply: oneshot::channel().0,
+        },
+        SystemCommand::TakeMatchingProbeScanContext {
+            char_id: 1,
+            probe_ids: Vec::new(),
+            reply: oneshot::channel().0,
+        },
+        SystemCommand::PruneProbeIdsFromScanContexts {
+            char_id: 1,
+            removed_ids: Vec::new(),
+            reply: oneshot::channel().0,
+        },
+        SystemCommand::ReconcileProbeScanContexts {
+            char_id: 1,
+            session_id: 1,
+            clear_overlapping_ids: None,
+            live_probe_ids: HashSet::new(),
+            cur_state: None,
+            reply: oneshot::channel().0,
+        },
+        SystemCommand::ClearProbeScanContexts {
+            reply: oneshot::channel().0,
+        },
+        SystemCommand::PushMoonProbe {
+            probe: crate::router::ActiveMoonSurveyProbe {
+                probe_id: 1,
+                probe_type_id: 17938,
+                owner_char_id: 1,
+                solar_system_id: 30_000_142,
+                hit_moon_id: None,
+                arrival_unix_secs: 1,
+            },
+            reply: oneshot::channel().0,
+        },
+        SystemCommand::DrainArrivedMoonProbes {
+            now_unix: 1,
+            reply: oneshot::channel().0,
+        },
+        SystemCommand::ReplaceMoonProbes {
+            probes: Vec::new(),
+            reply: oneshot::channel().0,
+        },
         #[cfg(any(test, feature = "testkit"))]
         SystemCommand::TestAccess {
             op: TestAccessOp::new(|_, _| {}),
@@ -1597,9 +1662,9 @@ fn system_command_all_variants_construct_and_match() {
     ];
     let tags: Vec<&'static str> = cmds.into_iter().map(tag_of).collect();
     if cfg!(any(test, feature = "testkit")) {
-        assert_eq!(tags.len(), 204);
+        assert_eq!(tags.len(), 213);
     } else {
-        assert_eq!(tags.len(), 203);
+        assert_eq!(tags.len(), 212);
     }
     assert_eq!(tags[0], "SpawnBall");
     assert_eq!(tags[69], "FlushPeerObserverUpdates");
@@ -1663,8 +1728,17 @@ fn system_command_all_variants_construct_and_match() {
     assert_eq!(tags[200], "UpsertMiningCycle");
     assert_eq!(tags[201], "RemoveMiningCycle");
     assert_eq!(tags[202], "ClearMiningCycles");
+    assert_eq!(tags[203], "MutateScannerProbes");
+    assert_eq!(tags[204], "PushProbeScanContext");
+    assert_eq!(tags[205], "TakeMatchingProbeScanContext");
+    assert_eq!(tags[206], "PruneProbeIdsFromScanContexts");
+    assert_eq!(tags[207], "ReconcileProbeScanContexts");
+    assert_eq!(tags[208], "ClearProbeScanContexts");
+    assert_eq!(tags[209], "PushMoonProbe");
+    assert_eq!(tags[210], "DrainArrivedMoonProbes");
+    assert_eq!(tags[211], "ReplaceMoonProbes");
     #[cfg(any(test, feature = "testkit"))]
-    assert_eq!(tags[203], "TestAccess");
+    assert_eq!(tags[212], "TestAccess");
 }
 
 #[test]
@@ -1787,6 +1861,71 @@ fn system_command_may_mutate_system_view_classifies_reads_vs_writes() {
     }
     .may_mutate_system_view());
     assert!(SystemCommand::ClearMiningCycles {
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::MutateScannerProbes {
+        op: ScannerProbeMutOp::new(|_| {}),
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::PushProbeScanContext {
+        char_id: 1,
+        scan_ctx: crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext {
+            probe_ids: Vec::new(),
+            sys_id: 30_000_142,
+            ship_id: 1,
+            system_epoch: 1,
+            online_session_id: None,
+            rpc_session_id: 1,
+        },
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::TakeMatchingProbeScanContext {
+        char_id: 1,
+        probe_ids: Vec::new(),
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::PruneProbeIdsFromScanContexts {
+        char_id: 1,
+        removed_ids: Vec::new(),
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::ReconcileProbeScanContexts {
+        char_id: 1,
+        session_id: 1,
+        clear_overlapping_ids: None,
+        live_probe_ids: HashSet::new(),
+        cur_state: None,
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::ClearProbeScanContexts {
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::PushMoonProbe {
+        probe: crate::router::ActiveMoonSurveyProbe {
+            probe_id: 1,
+            probe_type_id: 17938,
+            owner_char_id: 1,
+            solar_system_id: 30_000_142,
+            hit_moon_id: None,
+            arrival_unix_secs: 1,
+        },
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::DrainArrivedMoonProbes {
+        now_unix: 1,
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::ReplaceMoonProbes {
+        probes: Vec::new(),
         reply: oneshot::channel().0,
     }
     .may_mutate_system_view());

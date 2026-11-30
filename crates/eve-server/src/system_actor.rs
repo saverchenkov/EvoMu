@@ -477,6 +477,13 @@ pub struct SystemRegistry {
     hydrated_wh_ore_anomalies: RankedMutex<std::collections::HashSet<(SolarSystemId, String)>, RANK_LEAF>,
     /// Durable per-solar-system simulation time snapshots (`KIND_SYSTEM_SIM_TIME`, `#1541`).
     pub(crate) persisted_system_sim_times_s: Arc<RankedRwLock<HashMap<SolarSystemId, f64>, RANK_LEAF>>,
+    /// Scanner probes parked for currently-Cold (or non-live) solar systems (`#1541`, `#1542`).
+    pub(crate) cold_scanner_probes: Arc<
+        RankedRwLock<HashMap<SolarSystemId, HashMap<i64, crate::router::ActiveScannerProbe>>, RANK_LEAF>,
+    >,
+    /// Moon survey probes parked for currently-Cold (or non-live) solar systems (`#1541`, `#1542`).
+    pub(crate) cold_moon_probes:
+        Arc<RankedRwLock<HashMap<SolarSystemId, Vec<crate::router::ActiveMoonSurveyProbe>>, RANK_LEAF>>,
     pending_notifications_opt: Option<Arc<RankedRwLock<HashMap<i64, Vec<crate::router::PendingMachoNotification>>, RANK_LEAF>>>,
     notify_tx_opt: Option<broadcast::Sender<(i64, crate::router::PendingMachoNotification)>>,
     pub cluster_nodes: Arc<RankedRwLock<ClusterNodeRegistry, RANK_SERVICE_STATE>>,
@@ -2420,6 +2427,8 @@ impl SystemRegistry {
             special_site_spawned_balls: Arc::new(RankedMutex::new(HashMap::new())),
             hydrated_wh_ore_anomalies: RankedMutex::new(std::collections::HashSet::new()),
             persisted_system_sim_times_s: Arc::new(RankedRwLock::new(HashMap::new())),
+            cold_scanner_probes: Arc::new(RankedRwLock::new(HashMap::new())),
+            cold_moon_probes: Arc::new(RankedRwLock::new(HashMap::new())),
             pending_notifications_opt: None,
             notify_tx_opt: None,
             cluster_nodes: Arc::new(RankedRwLock::new(ClusterNodeRegistry::default())),
@@ -2871,6 +2880,778 @@ impl SystemRegistry {
                 handle.clear_mining_cycles_sync();
             }
         }
+    }
+
+    fn read_cold_scanner_probes_with<R>(
+        &self,
+        f: impl FnOnce(&HashMap<SolarSystemId, HashMap<i64, crate::router::ActiveScannerProbe>>) -> R,
+    ) -> R {
+        if held_lock_ranks().iter().any(|&r| r >= RANK_LEAF) {
+            let guard = self
+                .cold_scanner_probes
+                .read_unranked()
+                .unwrap_or_else(|e| e.into_inner());
+            f(&guard)
+        } else {
+            let guard = self
+                .cold_scanner_probes
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            f(&guard)
+        }
+    }
+
+    fn read_cold_moon_probes_with<R>(
+        &self,
+        f: impl FnOnce(&HashMap<SolarSystemId, Vec<crate::router::ActiveMoonSurveyProbe>>) -> R,
+    ) -> R {
+        if held_lock_ranks().iter().any(|&r| r >= RANK_LEAF) {
+            let guard = self
+                .cold_moon_probes
+                .read_unranked()
+                .unwrap_or_else(|e| e.into_inner());
+            f(&guard)
+        } else {
+            let guard = self
+                .cold_moon_probes
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            f(&guard)
+        }
+    }
+
+    fn mutate_cold_scanner_probes_for_system<R>(
+        &self,
+        solar_system_id: SolarSystemId,
+        f: impl FnOnce(&mut HashMap<i64, crate::router::ActiveScannerProbe>) -> R,
+    ) -> R {
+        let mut guard = self
+            .cold_scanner_probes
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut map = guard.remove(&solar_system_id).unwrap_or_default();
+        let res = f(&mut map);
+        if !map.is_empty() {
+            guard.insert(solar_system_id, map);
+        }
+        res
+    }
+
+    /// Snapshots all live and Cold scanner probes across systems without waking any Cold system (`#1541`).
+    pub fn snapshot_all_scanner_probes(&self) -> HashMap<i64, crate::router::ActiveScannerProbe> {
+        let handles = self.active_system_handles();
+        let mut out = HashMap::new();
+        let mut live_sys_ids = HashSet::with_capacity(handles.len());
+        for (sys_id, handle) in handles {
+            live_sys_ids.insert(sys_id);
+            let view = handle.view();
+            for (&pid, probe) in &view.active_scanner_probes {
+                out.insert(pid, probe.clone());
+            }
+        }
+        self.read_cold_scanner_probes_with(|cold| {
+            for (&sys_id, sys_map) in cold {
+                if !live_sys_ids.contains(&sys_id) {
+                    for (&pid, probe) in sys_map {
+                        out.insert(pid, probe.clone());
+                    }
+                }
+            }
+        });
+        out
+    }
+
+    /// Returns all active (`state >= 0`) scanner probes owned by `char_id` without waking Cold systems (`#1541`).
+    pub fn active_scanner_probes_for_char(
+        &self,
+        char_id: i64,
+    ) -> Vec<crate::router::ActiveScannerProbe> {
+        let handles = self.active_system_handles();
+        let mut out = Vec::new();
+        let mut live_sys_ids = HashSet::with_capacity(handles.len());
+        for (sys_id, handle) in handles {
+            live_sys_ids.insert(sys_id);
+            let view = handle.view();
+            for probe in view.active_scanner_probes.values() {
+                if probe.owner_char_id == char_id && probe.state >= 0 {
+                    out.push(probe.clone());
+                }
+            }
+        }
+        self.read_cold_scanner_probes_with(|cold| {
+            for (&sys_id, sys_map) in cold {
+                if !live_sys_ids.contains(&sys_id) {
+                    for probe in sys_map.values() {
+                        if probe.owner_char_id == char_id && probe.state >= 0 {
+                            out.push(probe.clone());
+                        }
+                    }
+                }
+            }
+        });
+        out
+    }
+
+    /// Returns a cloned scanner probe by `probe_id` across live and Cold systems without waking Cold systems (`#1541`).
+    pub fn get_scanner_probe(&self, probe_id: i64) -> Option<crate::router::ActiveScannerProbe> {
+        let handles = self.active_system_handles();
+        let mut live_sys_ids = HashSet::with_capacity(handles.len());
+        for (sys_id, handle) in handles {
+            live_sys_ids.insert(sys_id);
+            if let Some(probe) = handle.view().active_scanner_probes.get(&probe_id) {
+                return Some(probe.clone());
+            }
+        }
+        self.read_cold_scanner_probes_with(|cold| {
+            for (&sys_id, sys_map) in cold {
+                if !live_sys_ids.contains(&sys_id) {
+                    if let Some(probe) = sys_map.get(&probe_id) {
+                        return Some(probe.clone());
+                    }
+                }
+            }
+            None
+        })
+    }
+
+    /// Returns `true` if any live or Cold scanner probe belongs to `char_id` or `ship_id` (`#1541`).
+    pub fn has_scanner_probes_for_char_or_ship(
+        &self,
+        char_id: i64,
+        ship_id: Option<i64>,
+    ) -> bool {
+        let matches = |p: &crate::router::ActiveScannerProbe| {
+            p.owner_char_id == char_id || ship_id.is_some_and(|sid| p.ship_id == sid)
+        };
+        let handles = self.active_system_handles();
+        let mut live_sys_ids = HashSet::with_capacity(handles.len());
+        for (sys_id, handle) in handles {
+            live_sys_ids.insert(sys_id);
+            if handle.view().active_scanner_probes.values().any(matches) {
+                return true;
+            }
+        }
+        self.read_cold_scanner_probes_with(|cold| {
+            cold.iter()
+                .filter(|(sys_id, _)| !live_sys_ids.contains(sys_id))
+                .any(|(_, sys_map)| sys_map.values().any(matches))
+        })
+    }
+
+    /// Reads the scanner probe map for `solar_system_id` from live `SystemView` or Cold map without waking Cold systems (`#1541`).
+    pub fn read_scanner_probes_for_system_with<R>(
+        &self,
+        solar_system_id: SolarSystemId,
+        f: impl FnOnce(&HashMap<i64, crate::router::ActiveScannerProbe>) -> R,
+    ) -> R {
+        if let Some(handle) = self.get_handle(solar_system_id) {
+            let view = handle.view();
+            return f(&view.active_scanner_probes);
+        }
+        let empty = HashMap::new();
+        self.read_cold_scanner_probes_with(|cold| f(cold.get(&solar_system_id).unwrap_or(&empty)))
+    }
+
+    /// Returns `true` if `char_id` has any non-expired (`state >= 0`) tracked scanner probe across live or Cold systems (`#1541`).
+    pub fn has_active_tracked_probes_for_char(&self, char_id: i64) -> bool {
+        let handles = self.active_system_handles();
+        let mut live_sys_ids = HashSet::with_capacity(handles.len());
+        for (sys_id, handle) in handles {
+            live_sys_ids.insert(sys_id);
+            if handle
+                .view()
+                .active_scanner_probes
+                .values()
+                .any(|p| p.owner_char_id == char_id && p.state >= 0)
+            {
+                return true;
+            }
+        }
+        self.read_cold_scanner_probes_with(|cold| {
+            cold.iter()
+                .filter(|(sys_id, _)| !live_sys_ids.contains(sys_id))
+                .any(|(_, sys_map)| {
+                    sys_map
+                        .values()
+                        .any(|p| p.owner_char_id == char_id && p.state >= 0)
+                })
+        })
+    }
+
+    /// Returns distinct owner character IDs for probes whose `warp_end_ft <= now_ft` (`#1541`).
+    pub fn scanner_probe_owners_with_due_arrival(&self, now_ft: i64) -> HashSet<i64> {
+        let handles = self.active_system_handles();
+        let mut owners = HashSet::new();
+        let mut live_sys_ids = HashSet::with_capacity(handles.len());
+        for (sys_id, handle) in handles {
+            live_sys_ids.insert(sys_id);
+            for p in handle.view().active_scanner_probes.values() {
+                if p.warp_end_ft.is_some_and(|end_ft| now_ft >= end_ft) {
+                    owners.insert(p.owner_char_id);
+                }
+            }
+        }
+        self.read_cold_scanner_probes_with(|cold| {
+            for (&sys_id, sys_map) in cold {
+                if !live_sys_ids.contains(&sys_id) {
+                    for p in sys_map.values() {
+                        if p.warp_end_ft.is_some_and(|end_ft| now_ft >= end_ft) {
+                            owners.insert(p.owner_char_id);
+                        }
+                    }
+                }
+            }
+        });
+        owners
+    }
+
+    /// Atomically mutates scanner probes for `solar_system_id`, routing to a live actor or Cold map (`#1541`).
+    pub fn mutate_scanner_probes_for_system_sync<R: Send + 'static>(
+        &self,
+        solar_system_id: SolarSystemId,
+        f: impl FnOnce(&mut HashMap<i64, crate::router::ActiveScannerProbe>) -> R + Send + 'static,
+    ) -> R {
+        let slot_fn = Arc::new(std::sync::Mutex::new(Some(f)));
+        let slot_fn_cb = Arc::clone(&slot_fn);
+        if let Some(h) = self.get_handle(solar_system_id) {
+            if let Some(res) = h.mutate_scanner_probes_sync(move |probes| {
+                let func = slot_fn_cb
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .expect("probe mutator invoked once");
+                func(probes)
+            }) {
+                return res;
+            }
+        }
+        let func = slot_fn
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .expect("probe mutator invoked once");
+        self.mutate_cold_scanner_probes_for_system(solar_system_id, func)
+    }
+
+    /// Mutates scanner probes across all live systems and non-live Cold maps without waking Cold systems (`#1541`).
+    pub fn mutate_scanner_probes_across_systems_sync<T: Send + 'static>(
+        &self,
+        f: impl Fn(Option<SolarSystemId>, &mut HashMap<i64, crate::router::ActiveScannerProbe>) -> T
+            + Send
+            + Sync
+            + Clone
+            + 'static,
+    ) -> Vec<(SolarSystemId, T)> {
+        let handles = self.active_system_handles();
+        let mut results = Vec::new();
+        let mut live_sys_ids = HashSet::with_capacity(handles.len());
+        for (sys_id, handle) in handles {
+            live_sys_ids.insert(sys_id);
+            let f_live = f.clone();
+            if let Some(res) = handle.mutate_scanner_probes_sync(move |probes| f_live(Some(sys_id), probes)) {
+                results.push((sys_id, res));
+            } else {
+                live_sys_ids.remove(&sys_id);
+            }
+        }
+        let mut cold = self
+            .cold_scanner_probes
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut cold_sys_ids: Vec<SolarSystemId> = cold
+            .keys()
+            .copied()
+            .filter(|id| !live_sys_ids.contains(id))
+            .collect();
+        cold_sys_ids.sort_unstable();
+        for sys_id in cold_sys_ids {
+            if let Some(mut sys_map) = cold.remove(&sys_id) {
+                let res = f(Some(sys_id), &mut sys_map);
+                if !sys_map.is_empty() {
+                    cold.insert(sys_id, sys_map);
+                }
+                results.push((sys_id, res));
+            }
+        }
+        results
+    }
+
+    /// Atomically reserves up to 8 launch slots in `solar_system_id` without waking Cold systems (`#1541`).
+    pub fn reserve_scanner_probe_slots_for_system_sync(
+        &self,
+        solar_system_id: SolarSystemId,
+        char_id: i64,
+        ship_id: i64,
+        launcher_module_id: i64,
+        probe_type_id: u32,
+        requested_count: i32,
+        loaded_qty: i32,
+        next_probe_res_id: Arc<std::sync::atomic::AtomicI64>,
+    ) -> Result<Vec<i64>, (String, String)> {
+        if let Some(h) = self.get_handle(solar_system_id) {
+            return h.reserve_scanner_probe_slots_sync(
+                char_id,
+                ship_id,
+                launcher_module_id,
+                probe_type_id,
+                requested_count,
+                loaded_qty,
+                next_probe_res_id,
+            );
+        }
+        self.mutate_cold_scanner_probes_for_system(solar_system_id, |probes| {
+            handle_cmds::reserve_scanner_probe_slots_in_map(
+                probes,
+                char_id,
+                ship_id,
+                launcher_module_id,
+                probe_type_id,
+                solar_system_id,
+                requested_count,
+                loaded_qty,
+                &next_probe_res_id,
+            )
+        })
+    }
+
+    /// Commits launched probes and drops reservation IDs for `solar_system_id` (`#1541`).
+    pub fn commit_scanner_probe_launch_for_system_sync(
+        &self,
+        solar_system_id: SolarSystemId,
+        rollback_res_ids: Vec<i64>,
+        new_probes: Vec<crate::router::ActiveScannerProbe>,
+    ) {
+        if let Some(h) = self.get_handle(solar_system_id) {
+            h.commit_scanner_probe_launch_sync(rollback_res_ids, new_probes);
+            return;
+        }
+        self.mutate_cold_scanner_probes_for_system(solar_system_id, |probes| {
+            handle_cmds::commit_scanner_probe_launch_in_map(probes, &rollback_res_ids, new_probes);
+        });
+    }
+
+    /// Rolls back scanner probe slot reservations for `solar_system_id` (`#1541`).
+    pub fn release_scanner_probe_reservations_for_system_sync(
+        &self,
+        solar_system_id: SolarSystemId,
+        rollback_res_ids: Vec<i64>,
+    ) {
+        if let Some(h) = self.get_handle(solar_system_id) {
+            h.release_scanner_probe_reservations_sync(rollback_res_ids);
+            return;
+        }
+        self.mutate_cold_scanner_probes_for_system(solar_system_id, |probes| {
+            handle_cmds::commit_scanner_probe_launch_in_map(probes, &rollback_res_ids, Vec::new());
+        });
+    }
+
+    /// Replaces all scanner probes across live actors and Cold maps without waking Cold systems (`#1541`).
+    pub fn replace_all_scanner_probes_sync(
+        &self,
+        probes: HashMap<i64, crate::router::ActiveScannerProbe>,
+    ) {
+        let mut by_sys: HashMap<SolarSystemId, HashMap<i64, crate::router::ActiveScannerProbe>> =
+            HashMap::new();
+        for (pid, probe) in probes {
+            by_sys.entry(probe.solar_system_id).or_default().insert(pid, probe);
+        }
+        let handles = self.active_system_handles();
+        let mut live_sys_ids = HashSet::with_capacity(handles.len());
+        for (sys_id, handle) in handles {
+            live_sys_ids.insert(sys_id);
+            let replacement = by_sys.remove(&sys_id).unwrap_or_default();
+            handle.replace_scanner_probes_sync(replacement);
+        }
+        let mut cold = self
+            .cold_scanner_probes
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        cold.retain(|sys_id, _| live_sys_ids.contains(sys_id));
+        for (sys_id, sys_map) in by_sys {
+            if !sys_map.is_empty() {
+                cold.insert(sys_id, sys_map);
+            }
+        }
+    }
+
+    /// Removes and returns every live and Cold scanner probe without waking Cold systems (`#1541`).
+    pub fn take_all_scanner_probes_sync(&self) -> Vec<crate::router::ActiveScannerProbe> {
+        let handles = self.active_system_handles();
+        let mut taken = Vec::new();
+        let mut live_sys_ids = HashSet::with_capacity(handles.len());
+        for (sys_id, handle) in handles {
+            live_sys_ids.insert(sys_id);
+            taken.extend(handle.take_all_scanner_probes_sync());
+        }
+        let mut cold = self
+            .cold_scanner_probes
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let cold_keys: Vec<SolarSystemId> = cold
+            .keys()
+            .copied()
+            .filter(|sys_id| !live_sys_ids.contains(sys_id))
+            .collect();
+        for sys_id in cold_keys {
+            if let Some(sys_map) = cold.remove(&sys_id) {
+                taken.extend(sys_map.into_values());
+            }
+        }
+        taken
+    }
+
+    /// Reinserts scanner probes into their respective live actors or Cold maps without waking Cold systems (`#1541`).
+    pub fn reinsert_scanner_probes_by_system_sync(
+        &self,
+        probes: Vec<crate::router::ActiveScannerProbe>,
+    ) {
+        let mut by_sys: HashMap<SolarSystemId, Vec<crate::router::ActiveScannerProbe>> =
+            HashMap::new();
+        for probe in probes {
+            by_sys.entry(probe.solar_system_id).or_default().push(probe);
+        }
+        for (sys_id, batch) in by_sys {
+            self.mutate_scanner_probes_for_system_sync(sys_id, move |map| {
+                for probe in batch {
+                    map.insert(probe.probe_id, probe);
+                }
+            });
+        }
+    }
+
+    /// Clears all live and Cold scanner probes without waking Cold systems (`#1541`).
+    pub fn clear_all_scanner_probes_sync(&self) {
+        let _ = self.take_all_scanner_probes_sync();
+    }
+
+    /// Returns distinct owner character IDs with overdue live or Cold scanner probes (`#1541`).
+    pub fn overdue_scanner_probe_owners(&self, now_unix: u64) -> Vec<i64> {
+        let is_overdue = |p: &crate::router::ActiveScannerProbe| {
+            p.state >= 0
+                && now_unix
+                    >= p.launched_at_unix
+                        .saturating_add(p.max_flight_time_s.max(0.0) as u64)
+        };
+        let handles = self.active_system_handles();
+        let mut owners = HashSet::new();
+        let mut live_sys_ids = HashSet::with_capacity(handles.len());
+        for (sys_id, handle) in handles {
+            live_sys_ids.insert(sys_id);
+            for probe in handle.view().active_scanner_probes.values() {
+                if is_overdue(probe) {
+                    owners.insert(probe.owner_char_id);
+                }
+            }
+        }
+        self.read_cold_scanner_probes_with(|cold| {
+            for (&sys_id, sys_map) in cold {
+                if !live_sys_ids.contains(&sys_id) {
+                    for probe in sys_map.values() {
+                        if is_overdue(probe) {
+                            owners.insert(probe.owner_char_id);
+                        }
+                    }
+                }
+            }
+        });
+        let mut out: Vec<i64> = owners.into_iter().collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Atomically claims overdue scanner probes (`state = -1`) for `char_id` across live and Cold systems (`#1541`).
+    pub fn claim_overdue_scanner_probes_for_char_sync(
+        &self,
+        char_id: i64,
+        now_unix: u64,
+    ) -> Vec<crate::router::ActiveScannerProbe> {
+        let handles = self.active_system_handles();
+        let mut claimed = Vec::new();
+        let mut live_sys_ids = HashSet::with_capacity(handles.len());
+        for (sys_id, handle) in handles {
+            live_sys_ids.insert(sys_id);
+            claimed.extend(handle.claim_overdue_scanner_probes_for_char_sync(char_id, now_unix));
+        }
+        let mut cold = self
+            .cold_scanner_probes
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        for (&sys_id, sys_map) in cold.iter_mut() {
+            if !live_sys_ids.contains(&sys_id) {
+                claimed.extend(handle_cmds::claim_overdue_scanner_probes_in_map(
+                    sys_map, char_id, now_unix,
+                ));
+            }
+        }
+        claimed
+    }
+
+    /// Marks scanner probes in `lost_ids` as lost (`state = -2`) across live and Cold systems (`#1541`).
+    pub fn mark_lost_scanner_probes_sync(&self, lost_ids: &[i64]) {
+        if lost_ids.is_empty() {
+            return;
+        }
+        let handles = self.active_system_handles();
+        let mut live_sys_ids = HashSet::with_capacity(handles.len());
+        for (sys_id, handle) in handles {
+            live_sys_ids.insert(sys_id);
+            handle.mark_lost_scanner_probes_sync(lost_ids.to_vec());
+        }
+        let mut cold = self
+            .cold_scanner_probes
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        for (&sys_id, sys_map) in cold.iter_mut() {
+            if !live_sys_ids.contains(&sys_id) {
+                handle_cmds::mark_lost_scanner_probes_in_map(sys_map, lost_ids);
+            }
+        }
+    }
+
+    /// Sets `max_flight_time_s` for all probes owned by `char_id` across live and Cold systems (`#1541`).
+    pub fn set_scanner_probes_max_flight_time_all_sync(&self, char_id: i64, secs: f64) -> bool {
+        let handles = self.active_system_handles();
+        let mut updated = false;
+        let mut live_sys_ids = HashSet::with_capacity(handles.len());
+        for (sys_id, handle) in handles {
+            live_sys_ids.insert(sys_id);
+            updated |= handle.set_scanner_probes_max_flight_time_sync(char_id, secs);
+        }
+        let mut cold = self
+            .cold_scanner_probes
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        for (&sys_id, sys_map) in cold.iter_mut() {
+            if !live_sys_ids.contains(&sys_id) {
+                updated |= handle_cmds::set_scanner_probes_max_flight_time_in_map(
+                    sys_map, char_id, secs,
+                );
+            }
+        }
+        updated
+    }
+
+    /// Disconnects (`state = 0`) all active probes of `char_id` in `sys_id` without waking Cold systems (`#1541`).
+    pub fn disconnect_char_probes_in_system_sync(
+        &self,
+        sys_id: SolarSystemId,
+        char_id: i64,
+    ) -> bool {
+        self.mutate_scanner_probes_for_system_sync(sys_id, move |probes| {
+            let mut changed = false;
+            for p in probes.values_mut() {
+                if p.owner_char_id == char_id && p.solar_system_id == sys_id && p.state > 0 {
+                    p.state = 0;
+                    changed = true;
+                }
+            }
+            changed
+        })
+    }
+
+    /// Pushes an ephemeral probe scan context onto a live system actor (`#1541`).
+    pub(crate) fn push_probe_scan_context_for_system_sync(
+        &self,
+        sys_id: SolarSystemId,
+        char_id: i64,
+        scan_ctx: crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext,
+    ) {
+        if let Some(handle) = self.get_handle(sys_id) {
+            handle.push_probe_scan_context_sync(char_id, scan_ctx);
+        }
+    }
+
+    /// Takes the first matching ephemeral scan context for `char_id` across live systems (`#1541`).
+    pub(crate) fn take_matching_probe_scan_context_sync(
+        &self,
+        char_id: i64,
+        p_ids: &[i64],
+    ) -> Option<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext> {
+        for (_, handle) in self.active_system_handles() {
+            if let Some(matched) =
+                handle.take_matching_probe_scan_context_sync(char_id, p_ids.to_vec())
+            {
+                return Some(matched);
+            }
+        }
+        None
+    }
+
+    /// Prunes `removed_ids` from ephemeral scan contexts for `char_id` across live systems (`#1541`).
+    pub fn prune_probe_ids_from_scan_contexts_sync(&self, char_id: i64, removed_ids: &[i64]) {
+        if removed_ids.is_empty() {
+            return;
+        }
+        for (_, handle) in self.active_system_handles() {
+            handle.prune_probe_ids_from_scan_contexts_sync(char_id, removed_ids.to_vec());
+        }
+    }
+
+    /// Reconciles ephemeral scan contexts for `char_id` across live systems (`#1541`).
+    pub(crate) fn reconcile_probe_scan_contexts_sync(
+        &self,
+        char_id: i64,
+        session_id: u64,
+        clear_overlapping_ids: Option<&HashSet<i64>>,
+        live_probe_ids: &HashSet<i64>,
+        cur_state: Option<&crate::services::space_destiny::space_probe_scanning::CharSpaceSessionState>,
+    ) -> (bool, Vec<Vec<i64>>) {
+        let mut any_had_ctx = false;
+        let mut valid_scan_probe_sets = Vec::new();
+        for (_, handle) in self.active_system_handles() {
+            let (had_ctx, sets) = handle.reconcile_probe_scan_contexts_sync(
+                char_id,
+                session_id,
+                clear_overlapping_ids.cloned(),
+                live_probe_ids.clone(),
+                cur_state.cloned(),
+            );
+            any_had_ctx |= had_ctx;
+            valid_scan_probe_sets.extend(sets);
+        }
+        (any_had_ctx, valid_scan_probe_sets)
+    }
+
+    /// Clears all ephemeral probe scan contexts across live system actors (`#1541`).
+    pub fn clear_all_probe_scan_contexts_sync(&self) {
+        for (_, handle) in self.active_system_handles() {
+            handle.clear_probe_scan_contexts_sync();
+        }
+    }
+
+    /// Snapshots ephemeral probe scan contexts for `char_ids` from live `SystemView`s (`#1541`).
+    pub(crate) fn snapshot_probe_scan_contexts_for_chars(
+        &self,
+        char_ids: &HashSet<i64>,
+    ) -> HashMap<i64, Vec<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>>
+    {
+        let mut out: HashMap<
+            i64,
+            Vec<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>,
+        > = HashMap::new();
+        for (_, handle) in self.active_system_handles() {
+            let view = handle.view();
+            for &cid in char_ids {
+                if let Some(list) = view.active_probe_scan_contexts.get(&cid) {
+                    out.entry(cid).or_default().extend(list.iter().cloned());
+                }
+            }
+        }
+        out
+    }
+
+    /// Snapshots all live and Cold moon survey probes without waking Cold systems (`#1541`).
+    pub fn snapshot_all_moon_probes(&self) -> Vec<crate::router::ActiveMoonSurveyProbe> {
+        let handles = self.active_system_handles();
+        let mut out = Vec::new();
+        let mut live_sys_ids = HashSet::with_capacity(handles.len());
+        for (sys_id, handle) in handles {
+            live_sys_ids.insert(sys_id);
+            out.extend(handle.view().active_moon_probes.iter().cloned());
+        }
+        self.read_cold_moon_probes_with(|cold| {
+            for (&sys_id, probes) in cold {
+                if !live_sys_ids.contains(&sys_id) {
+                    out.extend(probes.iter().cloned());
+                }
+            }
+        });
+        out
+    }
+
+    /// Returns `true` if any live or Cold moon survey probe belongs to `char_id` (`#1541`).
+    pub fn has_moon_probes_for_char(&self, char_id: i64) -> bool {
+        let handles = self.active_system_handles();
+        let mut live_sys_ids = HashSet::with_capacity(handles.len());
+        for (sys_id, handle) in handles {
+            live_sys_ids.insert(sys_id);
+            if handle
+                .view()
+                .active_moon_probes
+                .iter()
+                .any(|p| p.owner_char_id == char_id)
+            {
+                return true;
+            }
+        }
+        self.read_cold_moon_probes_with(|cold| {
+            cold.iter()
+                .filter(|(sys_id, _)| !live_sys_ids.contains(sys_id))
+                .any(|(_, probes)| probes.iter().any(|p| p.owner_char_id == char_id))
+        })
+    }
+
+    /// Appends a moon survey probe to its live system actor or Cold map (`#1541`).
+    pub fn push_moon_probe_for_system_sync(&self, probe: crate::router::ActiveMoonSurveyProbe) {
+        let sys_id = probe.solar_system_id;
+        if let Some(handle) = self.get_handle(sys_id) {
+            handle.push_moon_probe_sync(probe);
+            return;
+        }
+        self.cold_moon_probes
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(sys_id)
+            .or_default()
+            .push(probe);
+    }
+
+    /// Replaces all moon survey probes across live actors and Cold maps without waking Cold systems (`#1541`).
+    pub fn replace_all_moon_probes_sync(&self, probes: Vec<crate::router::ActiveMoonSurveyProbe>) {
+        let mut by_sys: HashMap<SolarSystemId, Vec<crate::router::ActiveMoonSurveyProbe>> =
+            HashMap::new();
+        for probe in probes {
+            by_sys.entry(probe.solar_system_id).or_default().push(probe);
+        }
+        let handles = self.active_system_handles();
+        let mut live_sys_ids = HashSet::with_capacity(handles.len());
+        for (sys_id, handle) in handles {
+            live_sys_ids.insert(sys_id);
+            handle.replace_moon_probes_sync(by_sys.remove(&sys_id).unwrap_or_default());
+        }
+        let mut cold = self
+            .cold_moon_probes
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        cold.retain(|sys_id, _| live_sys_ids.contains(sys_id));
+        for (sys_id, sys_probes) in by_sys {
+            if !sys_probes.is_empty() {
+                cold.insert(sys_id, sys_probes);
+            }
+        }
+    }
+
+    /// Drains arrived (`arrival_unix_secs <= now_unix`) moon survey probes across live and Cold systems (`#1541`).
+    pub fn drain_all_arrived_moon_probes_sync(
+        &self,
+        now_unix: u64,
+    ) -> Vec<crate::router::ActiveMoonSurveyProbe> {
+        let handles = self.active_system_handles();
+        let mut arrived = Vec::new();
+        let mut live_sys_ids = HashSet::with_capacity(handles.len());
+        for (sys_id, handle) in handles {
+            live_sys_ids.insert(sys_id);
+            arrived.extend(handle.drain_arrived_moon_probes_sync(now_unix));
+        }
+        let mut cold = self
+            .cold_moon_probes
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut empty_keys = Vec::new();
+        for (&sys_id, sys_probes) in cold.iter_mut() {
+            if !live_sys_ids.contains(&sys_id) {
+                arrived.extend(handle_cmds::drain_arrived_moon_probes_in_vec(
+                    sys_probes, now_unix,
+                ));
+                if sys_probes.is_empty() {
+                    empty_keys.push(sys_id);
+                }
+            }
+        }
+        for sys_id in empty_keys {
+            cold.remove(&sys_id);
+        }
+        arrived
     }
 
     pub fn set_npc_death_hook(&self, hook: NpcDeathHook) {
@@ -3490,11 +4271,31 @@ impl SystemRegistry {
             committed_warp_balls, warp_stopped_at, active_module_ships, hibernated,
             hibernated_since_unix, idle_ticks, dynamic_ball_count, pending_destroyed_balls,
             broadcast_seq_gate_actor, tidi_factor_bits, view_tx, view_rx,
-            ballpark, actor_state,
+            ballpark, mut actor_state,
             fighters_needs_sqlite_hydration, fighters_dirty_stamp,
             initial_post_unlock_ops, staged_claims: _,
             staged_post_commit_callbacks: _,
         } = prepared;
+        let cold_scanner = self
+            .cold_scanner_probes
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&solar_system_id)
+            .unwrap_or_default();
+        let cold_moon = self
+            .cold_moon_probes
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&solar_system_id)
+            .unwrap_or_default();
+        if !cold_scanner.is_empty() || !cold_moon.is_empty() {
+            actor_state.active_scanner_probes = cold_scanner;
+            actor_state.active_moon_probes = cold_moon;
+            view_tx.send_modify(|v| {
+                v.active_scanner_probes = actor_state.active_scanner_probes.clone();
+                v.active_moon_probes = actor_state.active_moon_probes.clone();
+            });
+        }
         let (ct_driver, actor_rt_handle, ct_sentinel) = match rt_handle.runtime_flavor() {
             tokio::runtime::RuntimeFlavor::CurrentThread => {
                 let driver = self.get_or_init_ct_driver();
@@ -3545,6 +4346,8 @@ impl SystemRegistry {
         let published_live = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let published_live_actor = Arc::clone(&published_live);
         let persisted_sim_times_actor = Arc::clone(&self.persisted_system_sim_times_s);
+        let cold_scanner_probes_actor = Arc::clone(&self.cold_scanner_probes);
+        let cold_moon_probes_actor = Arc::clone(&self.cold_moon_probes);
         let cluster_nodes_actor = Arc::clone(&self.cluster_nodes);
         let cooldown_persist_gate_for_handle = Arc::clone(&cooldown_persist_gate_actor);
         let ball_positions_actor = ball_positions.clone();
@@ -3672,13 +4475,62 @@ impl SystemRegistry {
             cluster_nodes_actor: Arc<RankedRwLock<ClusterNodeRegistry, RANK_SERVICE_STATE>>,
         }
 
+        struct ActorShutdownProbesMeta {
+            solar_system_id: SolarSystemId,
+            cold_scanner_probes: Arc<
+                RankedRwLock<
+                    HashMap<SolarSystemId, HashMap<i64, crate::router::ActiveScannerProbe>>,
+                    RANK_LEAF,
+                >,
+            >,
+            cold_moon_probes: Arc<
+                RankedRwLock<
+                    HashMap<SolarSystemId, Vec<crate::router::ActiveMoonSurveyProbe>>,
+                    RANK_LEAF,
+                >,
+            >,
+        }
+
         struct ActorOwnedState {
             ballpark: Ballpark,
             actor_state: SystemActorState,
             shutdown_cooldown: Option<ActorShutdownCooldownMeta>,
+            shutdown_probes: Option<ActorShutdownProbesMeta>,
         }
 
         impl ActorOwnedState {
+            fn flush_shutdown_probes(&mut self) {
+                let Some(meta) = self.shutdown_probes.take() else {
+                    return;
+                };
+                if meta.solar_system_id == 0
+                    || held_lock_ranks()
+                        .iter()
+                        .any(|&r| r >= eve_db::lock_rank::RANK_LEAF)
+                {
+                    return;
+                }
+                self.actor_state.active_probe_scan_contexts.clear();
+                let scanner = std::mem::take(&mut self.actor_state.active_scanner_probes);
+                if !scanner.is_empty() {
+                    meta.cold_scanner_probes
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .entry(meta.solar_system_id)
+                        .or_default()
+                        .extend(scanner);
+                }
+                let moon = std::mem::take(&mut self.actor_state.active_moon_probes);
+                if !moon.is_empty() {
+                    meta.cold_moon_probes
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .entry(meta.solar_system_id)
+                        .or_default()
+                        .extend(moon);
+                }
+            }
+
             fn flush_shutdown_cooldowns(&mut self) {
                 let Some(meta) = self.shutdown_cooldown.take() else {
                     return;
@@ -3713,6 +4565,7 @@ impl SystemRegistry {
 
         impl Drop for ActorOwnedState {
             fn drop(&mut self) {
+                self.flush_shutdown_probes();
                 self.flush_shutdown_cooldowns();
             }
         }
@@ -3778,6 +4631,11 @@ impl SystemRegistry {
                 tidi_factor_bits_actor: Arc::clone(&tidi_factor_bits_actor),
                 cooldown_persist_gate_actor: Arc::clone(&cooldown_persist_gate_actor),
                 cluster_nodes_actor,
+            }),
+            shutdown_probes: Some(ActorShutdownProbesMeta {
+                solar_system_id,
+                cold_scanner_probes: cold_scanner_probes_actor,
+                cold_moon_probes: cold_moon_probes_actor,
             }),
         };
         let actor_rt_handle_actor = actor_rt_handle.clone();
@@ -4055,6 +4913,7 @@ impl SystemRegistry {
                 }
             })
             .await;
+            owned_state.flush_shutdown_probes();
             owned_state.flush_shutdown_cooldowns();
             let leftover_post_unlock_actions = {
                 let mut actions = post_unlock_actions_actor.lock().unwrap_or_else(|e| e.into_inner());

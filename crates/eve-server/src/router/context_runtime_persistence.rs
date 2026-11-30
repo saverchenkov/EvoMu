@@ -422,11 +422,7 @@ impl PersistedServerRuntimeState {
         let fleet_extras_runtime = PersistedFleetExtrasPayload::from_ctx(ctx);
         let social_extras_runtime = PersistedSocialExtrasRuntimePayload::from_ctx(ctx);
 
-        let active_moon_probes = ctx
-            .active_moon_probes
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let active_moon_probes = ctx.systems.snapshot_all_moon_probes();
 
         Self {
             active_moon_probes,
@@ -461,9 +457,7 @@ impl PersistedServerRuntimeState {
     fn apply_to_ctx(self, ctx: &ServerContext, can_write_db: bool) {
         // Legacy monolith migration keeps ONLY declared checkpointed kinds; crash-lost kinds
         // (`module_cycles`, `target_locks`, `active_warps`) are intentionally dropped.
-        *ctx.active_moon_probes
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = self.active_moon_probes;
+        ctx.systems.replace_all_moon_probes_sync(self.active_moon_probes);
         merge_legacy_scan_state_into_db(
             &ctx.db,
             self.scanned_signatures,
@@ -518,6 +512,7 @@ impl PersistedServerRuntimeState {
 
 fn clear_crash_lost_runtime_maps(ctx: &ServerContext) {
     ctx.systems.clear_all_mining_cycles_sync();
+    ctx.systems.clear_all_probe_scan_contexts_sync();
     ctx.systems.clear_all_ewar_state_sync();
     ctx.systems.clear_all_tactical_runtime_sync();
     ctx.systems.clear_all_external_active_modules();
@@ -533,11 +528,7 @@ fn clear_crash_lost_runtime_maps(ctx: &ServerContext) {
 }
 
 fn collect_checkpoint_batch_from_ctx(ctx: &ServerContext) -> Vec<(&'static str, Vec<(u32, String, String)>)> {
-    let moon_probes_raw = ctx
-        .active_moon_probes
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let moon_probes_raw = ctx.systems.snapshot_all_moon_probes();
     let sim_times_raw = ctx.systems.snapshot_system_sim_times_s();
     let fleet_extras = PersistedFleetExtrasPayload::from_ctx(ctx);
     let social_extras = PersistedSocialExtrasRuntimePayload::from_ctx(ctx);
@@ -658,9 +649,8 @@ fn load_checkpoints_into_ctx(ctx: &ServerContext, can_write_db: bool) -> Checkpo
         Err(err) => return CheckpointLoadOutcome::Error(err),
     };
 
-    *ctx.active_moon_probes
-        .write()
-        .unwrap_or_else(|e| e.into_inner()) = moon_probes.into_iter().map(|(_, _, v)| v).collect();
+    ctx.systems
+        .replace_all_moon_probes_sync(moon_probes.into_iter().map(|(_, _, v)| v).collect());
     if !sigs.is_empty() || !prog.is_empty() {
         merge_legacy_scan_state_into_db(
             &ctx.db,
@@ -815,10 +805,7 @@ impl ServerContext {
             .notification_records
             .write()
             .unwrap_or_else(|e| e.into_inner()) = notifications;
-        *self
-            .active_scanner_probes
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = persisted_probes;
+        self.systems.replace_all_scanner_probes_sync(persisted_probes);
 
         let state = blob_opt
             .and_then(|s| from_checked_domain_json::<PersistedServerRuntimeState>(&s).ok())
@@ -903,32 +890,26 @@ impl ServerContext {
             return;
         }
         // Keep `sp6_lifecycle.active_scanner_probes` synchronized even when callers invoke
-        // `persist_server_runtime_to_db`/`sync_runtime_to_db` directly without `sync_scanner_probes_to_db`,
-        // preserving the `db` -> `active_scanner_probes` lock order.
+        // `persist_server_runtime_to_db`/`sync_runtime_to_db` directly without `sync_scanner_probes_to_db`.
+        // Snapshot actor/Cold probe state BEFORE acquiring `self.db` to avoid `db (40) -> systems (10)` rank inversion.
+        let live_probes = self.systems.snapshot_all_scanner_probes();
         let probes_differ = self.db.with_snapshot(|snap| {
-            let map = self
-                .active_scanner_probes
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
             let persisted = &snap.sp6_lifecycle.active_scanner_probes;
-            let live_count = map.values().filter(|p| p.state >= 0).count();
+            let live_count = live_probes.values().filter(|p| p.state >= 0).count();
             if persisted.len() != live_count {
                 return true;
             }
-            map.iter()
+            live_probes
+                .iter()
                 .filter(|(_, p)| p.state >= 0)
                 .any(|(id, p)| persisted.get(id) != Some(p))
         });
         if probes_differ {
+            let live_probes = self.systems.snapshot_all_scanner_probes();
             crate::sp6_lifecycle::with_mut_sp6_state(&self.db, |st| {
-                let map = self
-                    .active_scanner_probes
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner());
-                st.active_scanner_probes = map
-                    .iter()
+                st.active_scanner_probes = live_probes
+                    .into_iter()
                     .filter(|(_, p)| p.state >= 0)
-                    .map(|(&id, p)| (id, p.clone()))
                     .collect();
             });
         }
@@ -1093,17 +1074,14 @@ mod tests {
 
         // 1. Re-entrancy guard: calling `persist_server_runtime_to_db` while holding `with_mut_snapshot`
         //    must return immediately without deadlocking or writing `system_checkpoint`.
-        ctx.active_moon_probes
-            .write()
-            .unwrap()
-            .push(ActiveMoonSurveyProbe {
-                probe_id: 1,
-                probe_type_id: 22_778,
-                owner_char_id: 90_000_001,
-                solar_system_id: 30_000_142,
-                hit_moon_id: None,
-                arrival_unix_secs: 1_000,
-            });
+        ctx.systems.push_moon_probe_for_system_sync(ActiveMoonSurveyProbe {
+            probe_id: 1,
+            probe_type_id: 22_778,
+            owner_char_id: 90_000_001,
+            solar_system_id: 30_000_142,
+            hit_moon_id: None,
+            arrival_unix_secs: 1_000,
+        });
         assert!(!PersistedServerRuntimeState::from_ctx(&ctx).is_empty());
 
         ctx.db.with_mut_snapshot(|snap| {
@@ -1133,7 +1111,7 @@ mod tests {
         assert!(has_rows);
 
         // 3. Clearing all checkpointed runtime fields removes their `system_checkpoint` rows.
-        ctx.active_moon_probes.write().unwrap().clear();
+        ctx.systems.replace_all_moon_probes_sync(Vec::new());
         assert!(PersistedServerRuntimeState::from_ctx(&ctx).is_empty());
         ctx.persist_server_runtime_to_db();
         let has_rows_after_clear = ctx
@@ -1257,7 +1235,7 @@ mod tests {
         ctx.hydrate_server_runtime_from_db();
 
         {
-            let probes = ctx.active_scanner_probes.read().unwrap();
+            let probes = ctx.systems.snapshot_all_scanner_probes();
             assert_eq!(probes.len(), 1);
             assert_eq!(probes[&501].state, 0);
             assert_eq!(probes[&501].warp_end_ft, None);
@@ -1379,17 +1357,14 @@ mod tests {
     async fn system_checkpoint_persists_checkpointed_kinds_by_system_and_drops_crash_lost_kinds() {
         let ctx = test_ctx();
         let h_jita = ctx.systems.get_or_spawn(30_000_142);
-        ctx.active_moon_probes
-            .write()
-            .unwrap()
-            .push(ActiveMoonSurveyProbe {
-                probe_id: 777,
-                probe_type_id: 22_778,
-                owner_char_id: 90_000_001,
-                solar_system_id: 30_000_142,
-                hit_moon_id: None,
-                arrival_unix_secs: 1_000,
-            });
+        ctx.systems.push_moon_probe_for_system_sync(ActiveMoonSurveyProbe {
+            probe_id: 777,
+            probe_type_id: 22_778,
+            owner_char_id: 90_000_001,
+            solar_system_id: 30_000_142,
+            hit_moon_id: None,
+            arrival_unix_secs: 1_000,
+        });
         ctx.seed_ewar_source_for_test(Some(30_000_142), 500_001, 600_001);
 
         ctx.persist_server_runtime_to_db();
@@ -1405,12 +1380,11 @@ mod tests {
         assert_eq!(moon_rows[0].0, 30_000_142);
 
         // Rehydrating restores checkpointed kinds and leaves crash-lost maps cleared.
-        ctx.active_moon_probes.write().unwrap().clear();
+        ctx.systems.replace_all_moon_probes_sync(Vec::new());
         ctx.hydrate_server_runtime_from_db();
         assert!(ctx
-            .active_moon_probes
-            .read()
-            .unwrap()
+            .systems
+            .snapshot_all_moon_probes()
             .iter()
             .any(|p| p.probe_id == 777 && p.solar_system_id == 30_000_142));
         assert!(h_jita.ewar_state_snapshot().projected_ewar_sources.is_empty());

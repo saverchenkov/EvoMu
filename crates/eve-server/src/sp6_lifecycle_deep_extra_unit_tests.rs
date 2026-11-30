@@ -475,17 +475,17 @@ async fn deep_safe_logoff_disconnect_reconnect_and_drones_paths() {
             warp_end_ft: Some(0),
         },
     );
-    ctx.active_moon_probes
-        .write()
-        .unwrap()
-        .push(ActiveMoonSurveyProbe {
+    probe_test_helpers::seed_moon_probe(
+        &ctx,
+        ActiveMoonSurveyProbe {
             probe_id: 710_101,
             probe_type_id: 47562,
             owner_char_id: char_id,
             solar_system_id: sys_id,
             hit_moon_id: Some(40_009_082),
             arrival_unix_secs: ctx.now_unix() + 60,
-        });
+        },
+    );
 
     let mut space_sess = SessionState::new(2);
     space_sess.user_id = Some(1);
@@ -530,7 +530,7 @@ async fn deep_safe_logoff_disconnect_reconnect_and_drones_paths() {
     // Clean drones & probes -> start safe logoff -> abort safe logoff
     drone_test_helpers::clear_active_drones(&ctx);
     probe_test_helpers::clear_probes(&ctx);
-    ctx.active_moon_probes.write().unwrap().clear();
+    probe_test_helpers::clear_moon_probes(&ctx);
     let started = handle_safe_logoff(&ctx, &mut space_sess)
         .await
         .expect("start safe logoff");

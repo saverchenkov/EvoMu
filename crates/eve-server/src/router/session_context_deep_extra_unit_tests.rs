@@ -446,16 +446,14 @@ async fn context_advance_secs_and_skill_queues_omega_lapse_alpha_caps_and_partia
         });
     });
 
-    if let Ok(mut mp) = ctx.active_moon_probes.write() {
-        mp.push(ActiveMoonSurveyProbe {
-            probe_id: 930_020, probe_type_id: 30_488, owner_char_id: char_omega_lapsing,
-            solar_system_id: sys_id, hit_moon_id: moon_id, arrival_unix_secs: base + 5,
-        });
-        mp.push(ActiveMoonSurveyProbe {
-            probe_id: 930_021, probe_type_id: 30_488, owner_char_id: char_omega_lapsing,
-            solar_system_id: sys_id, hit_moon_id: Some(999_999_999), arrival_unix_secs: base + 5,
-        });
-    }
+    crate::probe_test_helpers::seed_moon_probe(&ctx, ActiveMoonSurveyProbe {
+        probe_id: 930_020, probe_type_id: 30_488, owner_char_id: char_omega_lapsing,
+        solar_system_id: sys_id, hit_moon_id: moon_id, arrival_unix_secs: base + 5,
+    });
+    crate::probe_test_helpers::seed_moon_probe(&ctx, ActiveMoonSurveyProbe {
+        probe_id: 930_021, probe_type_id: 30_488, owner_char_id: char_omega_lapsing,
+        solar_system_id: sys_id, hit_moon_id: Some(999_999_999), arrival_unix_secs: base + 5,
+    });
 
     // Advance 3600s: crosses Omega lapse (60s), jetcan despawn (3600s), moon decay, probes, and partial skill leveling
     ctx.advance_secs(3_600);
@@ -469,7 +467,7 @@ async fn context_advance_secs_and_skill_queues_omega_lapse_alpha_caps_and_partia
         assert!(snap.characters[&char_partial].skill_points >= lvl1_sp);
         assert!(!snap.skill_history.get(&char_partial).cloned().unwrap_or_default().is_empty());
     });
-    assert!(ctx.active_moon_probes.read().unwrap().is_empty());
+    assert!(crate::probe_test_helpers::moon_probes_snapshot(&ctx).is_empty());
 }
 
 #[tokio::test]
@@ -775,7 +773,7 @@ async fn skill_queue_alpha_caps_expired_jetcans_moon_decay_and_auto_offline() {
             c.solar_system_id = 30_100_000; // Zarzakh -> empty moon composition
         }
     });
-    ctx.active_moon_probes.write().unwrap().push(crate::router::ActiveMoonSurveyProbe {
+    crate::probe_test_helpers::seed_moon_probe(&ctx, crate::router::ActiveMoonSurveyProbe {
         probe_id: 955_020,
         probe_type_id: 30488,
         owner_char_id: char_id,

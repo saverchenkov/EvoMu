@@ -1506,13 +1506,10 @@ pub fn safe_logoff_blocking_space_conditions(
         conds.push("SAFE_LOGOFF_DRONES_IN_SPACE");
     }
 
-    let has_probes = ctx.active_scanner_probes.read().is_ok_and(|sp| {
-        sp.values()
-            .any(|p| p.owner_char_id == char_id || p.ship_id == ship_id)
-    }) || ctx
-        .active_moon_probes
-        .read()
-        .is_ok_and(|mp| mp.iter().any(|p| p.owner_char_id == char_id));
+    let has_probes = ctx
+        .systems
+        .has_scanner_probes_for_char_or_ship(char_id, Some(ship_id))
+        || ctx.systems.has_moon_probes_for_char(char_id);
     if has_probes {
         conds.push("SAFE_LOGOFF_PROBES_IN_SPACE");
     }

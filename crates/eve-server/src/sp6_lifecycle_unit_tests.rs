@@ -395,14 +395,17 @@ async fn safe_logoff_disconnect_reconnect_and_drone_lifecycle_work_end_to_end() 
             warp_end_ft: Some(0),
         },
     );
-    ctx.active_moon_probes.write().unwrap().push(ActiveMoonSurveyProbe {
-        probe_id: 991_002,
-        probe_type_id: 47562,
-        owner_char_id: char_id,
-        solar_system_id: sys_id,
-        hit_moon_id: Some(40_009_082),
-        arrival_unix_secs: now + 60,
-    });
+    probe_test_helpers::seed_moon_probe(
+        &ctx,
+        ActiveMoonSurveyProbe {
+            probe_id: 991_002,
+            probe_type_id: 47562,
+            owner_char_id: char_id,
+            solar_system_id: sys_id,
+            hit_moon_id: Some(40_009_082),
+            arrival_unix_secs: now + 60,
+        },
+    );
     let conds = safe_logoff_blocking_space_conditions(&ctx, char_id, ship_id, sys_id);
     assert!(conds.contains(&"SAFE_LOGOFF_PROBES_IN_SPACE"));
     let failed_res = handle_safe_logoff(&ctx, &mut sess).await.unwrap();
@@ -414,7 +417,7 @@ async fn safe_logoff_disconnect_reconnect_and_drone_lifecycle_work_end_to_end() 
 
     // Clean up blocking state and verify safe logoff succeeds + abort works
     probe_test_helpers::clear_probes(&ctx);
-    ctx.active_moon_probes.write().unwrap().clear();
+    probe_test_helpers::clear_moon_probes(&ctx);
     assert!(abort_self_destruct_countdown(&ctx, ship_id));
     assert!(!abort_self_destruct_countdown(&ctx, ship_id));
 
