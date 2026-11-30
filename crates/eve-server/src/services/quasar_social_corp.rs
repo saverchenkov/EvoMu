@@ -16,6 +16,7 @@ use crate::quasar_gateway::{
 };
 use eve_db::WorldRepository;
 use eve_proto::pb;
+use eve_sde::classification::is_npc_corp_id_range;
 use eve_proto::quasar::{
     AuthoritativeContext, DynamicValue, GoogleAny, WireField, WireMessage, WireValue,
     TYPE_GOOGLEAPIS_PREFIX,
@@ -281,7 +282,7 @@ fn resolve_corp_id(ctx: &AuthoritativeContext, db: Option<&Arc<WorldRepository>>
             let db_corp = s.characters.get(&(cid as i64)).map(|c| c.corporation_id as u32);
             match (db_corp, ctx_corp) {
                 (Some(dc), Some(cc)) if cc != dc => {
-                    if (1_000_000..2_000_000).contains(&dc)
+                    if is_npc_corp_id_range(i64::from(dc))
                         && s.corporations
                             .get(&(cc as i64))
                             .is_some_and(|c| c.ceo_id == cid as i64 || c.members.contains(&(cid as i64)))

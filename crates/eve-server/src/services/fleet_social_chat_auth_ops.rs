@@ -6,6 +6,7 @@ use crate::router::ServerContext;
 use eve_db::{corp_roles, ChatChannelRecord, FleetRole, IskCents, WorldStateSnapshot};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::is_npc_corp_id_range;
 use std::collections::{HashMap, HashSet};
 
 pub(super) const CORP_ROLE_CHAT_MANAGER: u64 = 1 << 38;
@@ -78,7 +79,7 @@ fn has_corp_chat_operator_rights(
     char_id: i64,
     corp_id: i64,
 ) -> bool {
-    if (1_000_000..=1_999_999).contains(&corp_id) {
+    if is_npc_corp_id_range(corp_id) {
         return false;
     }
     let ch_in_corp = snap

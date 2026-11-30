@@ -5,6 +5,7 @@
 use crate::quasar_gateway::{require_admin_role, STATUS_FORBIDDEN};
 use eve_db::{corp_roles, WorldRepository, WorldStateSnapshot};
 use eve_proto::quasar::{AuthoritativeContext, DynamicQuasarMessage};
+use eve_sde::classification::is_npc_corp_id_range;
 
 pub(super) fn live_caller_corp_in_snap(
     ctx: &AuthoritativeContext,
@@ -13,7 +14,7 @@ pub(super) fn live_caller_corp_in_snap(
 ) -> Option<i64> {
     let ctx_corp = ctx.effective_corporation_id().map(i64::from);
     match snap.characters.get(&cid) {
-        Some(ch) if (1_000_000..2_000_000).contains(&ch.corporation_id) => {
+        Some(ch) if is_npc_corp_id_range(ch.corporation_id) => {
             if let Some(cc) = ctx_corp.filter(|&cc| cc != ch.corporation_id && cc > 0) {
                 if snap
                     .corporations

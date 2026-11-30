@@ -7,6 +7,7 @@ use crate::router::{cache_notifications::NotificationTarget, ServerContext};
 use eve_db::{corp_roles, ChatChannelRecord};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::is_player_corporation;
 use std::collections::HashSet;
 
 use super::fleet_social_corps::{
@@ -783,7 +784,7 @@ fn remove_member_to_bloodline_npc_in_snap(
     if let Some(corp_mut) = snap.corporations.get_mut(&corp_id) {
         corp_mut.members.remove(&tid);
         corp_mut.member_roles.remove(&tid);
-        if corp_id >= 2_000_000 && corp_mut.members.is_empty() {
+        if is_player_corporation(&ctx.sde, corp_id) && corp_mut.members.is_empty() {
             closed = true;
         }
     }
@@ -1140,7 +1141,7 @@ pub(crate) fn handle_kick_out_members(
             }
         }
         let solo_ceo_closing =
-            corp_id >= 2_000_000 && corp.members.len() == 1 && target_ids.contains(&corp.ceo_id);
+            is_player_corporation(&ctx.sde, corp_id) && corp.members.len() == 1 && target_ids.contains(&corp.ceo_id);
         let has_active_war = snap.wars.values().any(|w| {
             w.active
                 && (w.aggressor_corp_id == corp_id

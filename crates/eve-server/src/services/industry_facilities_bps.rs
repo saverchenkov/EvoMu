@@ -11,6 +11,7 @@
 use crate::router::ServerContext;
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::{is_player_corporation, is_station_id};
 use eve_sde::TypeId;
 use std::collections::HashMap;
 
@@ -901,7 +902,7 @@ fn resolve_bp_facility_loc(
             cur = p.location_id;
             continue;
         }
-        if (60_000_000..64_000_000).contains(&cur) {
+        if is_station_id(&ctx.sde, cur) {
             return (Some(cur), loc_type_id, ctx.sde.location_solar_system(cur).map(|s| s as i64));
         }
         break;
@@ -1685,7 +1686,7 @@ pub fn handle_industry_facilities_bps(
                             client_error: None,
                         });
                     }
-                    let is_player_corp = owner_corp_id >= 98_000_000
+                    let is_player_corp = is_player_corporation(&ctx.sde, owner_corp_id)
                         || snap
                             .corporations
                             .get(&owner_corp_id)

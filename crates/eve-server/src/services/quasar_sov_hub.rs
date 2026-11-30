@@ -29,6 +29,7 @@ use eve_proto::quasar::{
     WireMessage, WireValue, TYPE_GOOGLEAPIS_PREFIX,
 };
 use eve_proto::ItemQty;
+use eve_sde::classification::is_npc_corp_id_range;
 use eve_sde::SdeRegistry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
@@ -121,7 +122,7 @@ pub(crate) fn caller(ctx: &AuthoritativeContext, snap: &WorldStateSnapshot) -> R
     let ch = snap.characters.get(&cid);
     let ctx_corp = ctx.effective_corporation_id().map(i64::from).filter(|c| *c > 0);
     let corp = match ch.map(|c| c.corporation_id) {
-        Some(dc) if (1_000_000..2_000_000).contains(&dc) => ctx_corp
+        Some(dc) if is_npc_corp_id_range(dc) => ctx_corp
             .filter(|&cc| {
                 cc != dc
                     && snap

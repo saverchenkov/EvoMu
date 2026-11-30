@@ -11,6 +11,8 @@ use crate::services::station_structure::{
 use eve_db::WorldStateSnapshot;
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::{is_npc_corporation, is_player_corporation};
+use eve_sde::SdeRegistry;
 use std::collections::HashMap;
 
 fn err(code: &str, message: impl Into<String>) -> BridgeRpcError {
@@ -21,19 +23,20 @@ fn err(code: &str, message: impl Into<String>) -> BridgeRpcError {
     }
 }
 
-fn is_player_corp_owner(snap: &WorldStateSnapshot, id: i64) -> bool {
-    (98_000_000..99_000_000).contains(&id)
-        || (id >= 98_000_000 && snap.corporations.contains_key(&id))
+fn is_player_corp_owner(sde: &SdeRegistry, snap: &WorldStateSnapshot, id: i64) -> bool {
+    is_player_corporation(sde, id)
+        || (!is_npc_corporation(sde, id) && snap.corporations.contains_key(&id))
 }
 
 fn resolve_orbital_corp_owner(
+    sde: &SdeRegistry,
     snap: &WorldStateSnapshot,
     st_owner_corp_id: i64,
     item_owner_id: i64,
 ) -> Option<i64> {
-    (st_owner_corp_id >= 98_000_000)
+    is_player_corporation(sde, st_owner_corp_id)
         .then_some(st_owner_corp_id)
-        .or_else(|| is_player_corp_owner(snap, item_owner_id).then_some(item_owner_id))
+        .or_else(|| is_player_corp_owner(sde, snap, item_owner_id).then_some(item_owner_id))
 }
 
 pub fn handle_upgrade_gantry(
@@ -88,7 +91,7 @@ pub fn handle_upgrade_gantry(
                 client_error: None,
             });
         }
-        let is_player_corp = is_player_corp_owner(snap, char_corp);
+        let is_player_corp = is_player_corp_owner(&ctx.sde, snap, char_corp);
         let req_roles = eve_db::corp_roles::ROLE_DIRECTOR | eve_db::corp_roles::ROLE_STATION_MANAGER;
         let (is_ceo, roles) =
             snap.effective_corp_roles_at_db(char_corp, char_id, None, ctx.now_unix());
@@ -126,13 +129,15 @@ pub fn handle_upgrade_gantry(
                 message: format!("Orbital {orbital_id} is not an anchored structure in space"),
                 client_error: None,
             })?;
-            let corp_owner = resolve_orbital_corp_owner(snap, st.owner_corp_id, it.owner_id);
+            let corp_owner =
+                resolve_orbital_corp_owner(&ctx.sde, snap, st.owner_corp_id, it.owner_id);
             let ownership_ok = match corp_owner {
                 Some(owner_corp) => {
                     char_corp == owner_corp
                         && st.owner_corp_id == char_corp
                         && snap.corporations.contains_key(&owner_corp)
-                        && (!is_player_corp_owner(snap, it.owner_id) || it.owner_id == char_corp)
+                        && (!is_player_corp_owner(&ctx.sde, snap, it.owner_id)
+                            || it.owner_id == char_corp)
                 }
                 None => {
                     st.owner_corp_id == char_corp
@@ -252,7 +257,7 @@ pub fn handle_upgrade_gantry(
         }
         if let Some(it) = snap.items.get_mut(&orbital_id) {
             it.type_id = target_tid;
-            if char_corp >= 98_000_000 {
+            if is_player_corporation(&ctx.sde, char_corp) {
                 it.owner_id = char_corp;
             }
             it.version += 1;
@@ -359,7 +364,7 @@ pub fn handle_anchor_orbital(
             .map(|c| c.corporation_id)
             .or(session.corporation_id)
             .unwrap_or(0);
-        if corp_id < 98_000_000 || !snap.corporations.contains_key(&corp_id) {
+        if !is_player_corporation(&ctx.sde, corp_id) || !snap.corporations.contains_key(&corp_id) {
             return Err(BridgeRpcError {
                 code: "CrpAccessDenied".into(),
                 message: format!("Character {char_id} is in NPC corporation {corp_id}; only player corporations may anchor orbitals"),
@@ -693,8 +698,10 @@ pub fn handle_unanchor_orbital(
             }
 
             let st_pos = glam::DVec3::from_array(st.position);
-            let st_corp_owner = (st.owner_corp_id >= 98_000_000).then_some(st.owner_corp_id);
-            let corp_owner = resolve_orbital_corp_owner(snap, st.owner_corp_id, it_snapshot.owner_id);
+            let st_corp_owner =
+                is_player_corporation(&ctx.sde, st.owner_corp_id).then_some(st.owner_corp_id);
+            let corp_owner =
+                resolve_orbital_corp_owner(&ctx.sde, snap, st.owner_corp_id, it_snapshot.owner_id);
             let planet_opt = st
                 .name
                 .strip_prefix("Orbital:")

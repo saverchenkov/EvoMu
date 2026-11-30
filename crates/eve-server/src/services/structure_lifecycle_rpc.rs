@@ -12,6 +12,7 @@ use crate::router::ServerContext;
 use eve_db::{InventoryFlag, UpwellStructureRecord};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::{is_player_corporation, is_structure_id};
 use glam::DVec3;
 
 fn err(code: &str, message: impl Into<String>) -> BridgeRpcError {
@@ -223,7 +224,7 @@ pub async fn handle_anchor(ctx: &ServerContext, session: &mut SessionState, args
             return Err(err("PalatineKeepstarLimitReached", "Only one Upwell Palatine Keepstar (type 40340) can exist in the universe"));
         }
         let corp_id = snap.characters.get(&char_id).map(|c| c.corporation_id).or(session.corporation_id).unwrap_or(0);
-        if corp_id < 98_000_000 || !snap.corporations.contains_key(&corp_id) {
+        if !is_player_corporation(&ctx.sde, corp_id) || !snap.corporations.contains_key(&corp_id) {
             return Err(err("NpcCorpCannotAnchorStructure", format!("Character {char_id} is in NPC corporation {corp_id}; only player corporations may anchor Upwell structures")));
         }
         if !has_structure_manager_role(snap, session, char_id, corp_id) {
@@ -456,7 +457,7 @@ pub fn validate_upwell_structure_attack_precheck(
     target_ball_id: i64,
     now_unix: u64,
 ) -> Result<bool, BridgeRpcError> {
-    if target_ball_id < 1_000_000_000_000
+    if !is_structure_id(target_ball_id)
         && ctx.db.with_snapshot(|snap| !snap.structures.contains_key(&target_ball_id))
     {
         return Ok(false);

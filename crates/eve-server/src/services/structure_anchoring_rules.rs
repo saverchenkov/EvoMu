@@ -10,6 +10,7 @@ use super::station_structure::structure_lifecycle::{
 use crate::router::ServerContext;
 use eve_db::WorldStateSnapshot;
 use eve_proto::BridgeRpcError;
+use eve_sde::classification::is_player_corporation;
 use glam::DVec3;
 
 /// Major Empire trade hub solar systems where capsuleer structure anchoring is banned (`Anchoring_structures.md`).
@@ -278,7 +279,7 @@ pub fn validate_and_resolve_anchor(
     explicit_pos: Option<DVec3>,
     now_unix: u64,
 ) -> Result<(DVec3, u64), BridgeRpcError> {
-    if corp_id >= 98_000_000 {
+    if is_player_corporation(&ctx.sde, corp_id) {
         let corp_created_unix = snap
             .corp_governance
             .get(&corp_id)
