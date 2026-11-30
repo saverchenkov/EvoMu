@@ -674,7 +674,7 @@ fn resolve_gm_planet_picks_min_system_deterministically_and_fails_closed_without
 
         let resolved = ctx
             .db
-            .with_snapshot(|snap| resolve_gm_planet_and_resource(&ctx, snap, &gm, char_id, None, Some(2268)))
+            .with_snapshot(|snap| resolve_gm_planet_and_resource_fault(&ctx, snap, &gm, char_id, None, Some(2268)))
             .expect("deterministic min system + explicit resource");
         assert_eq!(resolved, (40_050_001, 30_000_100, 2268));
 

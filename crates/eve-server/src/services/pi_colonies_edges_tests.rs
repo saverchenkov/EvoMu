@@ -5,6 +5,7 @@
 use super::*;
 use crate::router::{BoundObjectEntry, ServerContext};
 use crate::services::account_services::account_services_tests::{auth_session, test_ctx};
+use crate::services::industry_pi::resolve_sde_planet_p0_extraction;
 use eve_db::clock::{ServerClock, VirtualServerClock};
 use eve_db::{
     AccountRecord, CharacterRecord, InventoryFlag, InventoryItemRecord, IskCents,
