@@ -158,7 +158,7 @@ pub async fn handle(
             let (sys_id, is_station_lookup) = match first_arg {
                 Some(id)
                     if is_station_id(&ctx.sde, id)
-                        || is_structure_id(id)
+                        || id >= eve_sde::classification::STATION_ID_MIN
                         || ctx.db.with_snapshot(|snap| snap.structures.contains_key(&id)) =>
                 {
                     let st = ctx.sde.stations.get(&id).map(|s| s.solar_system_id).or_else(|| {
@@ -175,7 +175,16 @@ pub async fn handle(
                         }
                     }
                 }
-                Some(id) if id > 0 => (id as u32, false),
+                Some(id) if id > 0 => match u32::try_from(id) {
+                    Ok(sys_id) => (sys_id, false),
+                    Err(_) => {
+                        return Some(Err(BridgeRpcError {
+                            code: "SolarSystemNotFound".into(),
+                            message: format!("Solar system {id} not found"),
+                            client_error: None,
+                        }));
+                    }
+                },
                 _ => match session.solar_system_id {
                     Some(s) => (s, false),
                     None => {
@@ -1768,6 +1777,53 @@ mod location_classification_regression_tests {
         assert!(is_mobile_cyno_inhibitor_restricted_space(&sde, 32_000_001)); // Abyssal
         assert!(is_mobile_cyno_inhibitor_restricted_space(&sde, 34_000_001)); // Void V-001
         assert!(is_mobile_cyno_inhibitor_restricted_space(&sde, 36_000_001)); // Void GPMS-01
+    }
+
+    #[tokio::test]
+    async fn get_solar_system_rejects_client_u32_wrap_and_70m_ids_as_station_not_found() {
+        let ctx = ServerContext::new();
+        let mut session = SessionState::new(1);
+        session.user_id = Some(910_601_u64);
+        let kw = HashMap::new();
+
+        let wrapped_jita = (1i64 << 32) + 30_000_142;
+        assert_eq!(wrapped_jita, 4_324_967_438);
+        for service in ["stationSvc", "station"] {
+            for bad_id in [4_324_967_438_i64, 70_000_001_i64] {
+                let err = handle(
+                    &ctx,
+                    &mut session,
+                    service,
+                    "GetSolarSystem",
+                    &[PyRep::Integer(bad_id)],
+                    &kw,
+                )
+                .await
+                .expect("GetSolarSystem handled")
+                .expect_err("70M..1T and wrapped u32 IDs must return StationNotFound");
+                assert_eq!(err.code, "StationNotFound", "service={service} bad_id={bad_id}");
+            }
+        }
+
+        let jita = handle(
+            &ctx,
+            &mut session,
+            "stationSvc",
+            "GetSolarSystem",
+            &[PyRep::Integer(30_000_142)],
+            &kw,
+        )
+        .await
+        .expect("GetSolarSystem handled")
+        .expect("Jita solarSystemID must resolve");
+        let PyRep::KeyVal(kv) = jita else {
+            panic!("expected KeyVal for Jita");
+        };
+        assert_eq!(kv.get("solarSystemID"), Some(&PyRep::Integer(30_000_142)));
+        assert_eq!(
+            kv.get("solarSystemName"),
+            Some(&PyRep::String("Jita".into()))
+        );
     }
 }
 
