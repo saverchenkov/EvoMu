@@ -2079,6 +2079,7 @@ async fn current_thread_actor_decloak_spawns_cross_system_purge_without_45s_dead
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dead_live_stop_wake_race_flushes_and_allows_rehydrate() {
     let ctx = Arc::new(test_ctx());
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let (sys_id, s1, m1, m2, tid, now) = (30_000_142_u32, 100_998_101_i64, 100_998_102_i64, 100_998_103_i64, 11_370_u32, ctx.now_unix_secs() as f64);
     ctx.db.with_mut_snapshot(|s| { s.items.insert(s1, singleton_item(s1, 587, 90_000_001, sys_id as i64, InventoryFlag::None)); });
     let spawn_dead = |ctx: Arc<ServerContext>, mid: i64, delay: f64| std::thread::spawn(move || {
@@ -2159,6 +2160,7 @@ async fn multi_thread_post_unlock_worker_deactivation_hook_with_none_char_record
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dead_live_cooldown_reads_records_and_removals_succeed_before_stop_or_wake() {
     let ctx = Arc::new(test_ctx());
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
     let (sys_id, s1, s2, m1, m2, m_c, tid, now) = (30_000_142_u32, 100_999_101_i64, 100_999_102_i64, 100_999_201_i64, 100_999_202_i64, 100_999_203_i64, 11_370_u32, ctx.now_unix_secs() as f64);
     seed_ships_and_mods(&ctx.db, sys_id, &[s1, s2], &[(m1, s1, tid), (m2, s1, tid), (m_c, s2, tid)]);
     let spawn_dead = |c: Arc<ServerContext>| std::thread::spawn(move || {
@@ -2193,6 +2195,367 @@ async fn dead_live_cooldown_reads_records_and_removals_succeed_before_stop_or_wa
     ctx.clear_ship_reactivation_delays(s1);
     assert!(!ctx.is_module_in_reactivation_delay(s1, m1) && ctx.is_module_in_reactivation_delay(s2, m_c));
     assert_eq!(crate::system_actor::load_cold_system_module_cooldowns_from_db(&ctx.db, sys_id).keys().copied().collect::<Vec<_>>(), vec![(s2, m_c, tid)]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_sampled_cooldown_record_and_prune_do_not_wipe_clock_advanced_entries() {
+    use crate::system_actor::{
+        apply_pending_transitions_to_actor_state, load_cold_system_module_cooldowns_from_db,
+        migrate_and_prune_module_cooldowns_in_db, ModuleCooldownEntry as ActorCooldownEntry,
+        PendingCooldownTransition,
+    };
+    use eve_db::sqlite_store::system_checkpoint::CLUSTER_SYSTEM_ID;
+
+    let (ctx, t0) = (test_ctx(), 1_800_000_000_u64);
+    let (t_stale, t_clock, t_future) = (t0 as f64, (t0 + 1) as f64, (t0 + 3_600) as f64);
+    let clock = Arc::new(VirtualServerClock::with_fixed_base(t0 + 1));
+    ctx.set_clock(clock.clone());
+    let (sys_id, s1, m1, m_same, m2, m3, m_future, tid) = (
+        30_000_142_u32,
+        100_999_701_i64,
+        100_999_702_i64,
+        100_999_703_i64,
+        100_999_704_i64,
+        100_999_705_i64,
+        100_999_706_i64,
+        11_370_u32,
+    );
+    seed_ships_and_mods(
+        &ctx.db,
+        sys_id,
+        &[s1],
+        &[
+            (m1, s1, tid),
+            (m_same, s1, tid),
+            (m2, s1, tid),
+            (m3, s1, tid),
+            (m_future, s1, tid),
+        ],
+    );
+
+    let h = ctx.systems.get_or_spawn(sys_id);
+    h.record_module_cooldown(s1, m1, tid, t_clock, 30.0, 1.0, false)
+        .await
+        .unwrap();
+    h.record_module_cooldown(s1, m_same, tid, t_clock, 30.0, 1.0, false)
+        .await
+        .unwrap();
+
+    // 1. Stale `t0` record on another module (`m2`) and shorter stale record on `m_same` must
+    // preserve `m1` and `m_same`'s >=29s cooldown without false `#1036` pruning.
+    h.record_module_cooldown(s1, m2, tid, t_stale, 25.0, 1.0, false)
+        .await
+        .unwrap();
+    let view_m1 = h
+        .module_reactivation_cooldown(&(s1, m1, tid))
+        .expect("m1 must survive stale-clock record of m2 in actor view");
+    assert!(view_m1.delay_s >= 29.0);
+    let cold_after_m2 = load_cold_system_module_cooldowns_from_db(&ctx.db, sys_id);
+    assert!(cold_after_m2.contains_key(&(s1, m1, tid)) && cold_after_m2.contains_key(&(s1, m2, tid)));
+
+    h.record_module_cooldown(s1, m_same, tid, t_stale, 10.0, 1.0, false)
+        .await
+        .unwrap();
+    let live_same = h
+        .module_reactivation_cooldown(&(s1, m_same, tid))
+        .expect("m_same must survive stale-clock shorter re-record");
+    assert!((live_same.recorded_unix_f64 - t_clock).abs() < 1e-6);
+    assert!(
+        ServerContext::remaining_cooldown_secs_with_tidi(
+            &live_same,
+            t_clock,
+            Some(sys_id),
+            h.sim_elapsed_secs(),
+            1.0,
+            false,
+        ) >= 29.0
+    );
+    let cold_same = load_cold_system_module_cooldowns_from_db(&ctx.db, sys_id)
+        .get(&(s1, m_same, tid))
+        .copied()
+        .expect("m_same persisted to SQLite");
+    assert!(cold_same.delay_s >= 29.0 && (cold_same.recorded_unix_f64 - t_clock).abs() < 1e-6);
+
+    // 2. Queued/replayed `PendingCooldownTransition::PruneExpired { now_unix_f64: t0 }` and live
+    // `prune_expired_module_cooldowns_sync(t0, ...)` preserve `t0 + 1` entries.
+    assert!(!h
+        .prune_expired_module_cooldowns_sync(t_stale, 1.0, false, false)
+        .unwrap());
+    let applied = h
+        .test_with_actor_state_mut_async(move |st| {
+            apply_pending_transitions_to_actor_state(
+                sys_id,
+                st,
+                1.0,
+                false,
+                vec![PendingCooldownTransition::PruneExpired {
+                    now_unix_f64: t_stale,
+                    tidi_factor: 1.0,
+                    has_tidi_history: false,
+                }],
+            )
+        })
+        .await;
+    assert!(applied);
+    assert!(h.module_reactivation_cooldown(&(s1, m1, tid)).is_some_and(|e| e.delay_s >= 29.0));
+    assert!(h.module_reactivation_cooldown(&(s1, m_same, tid)).is_some_and(|e| e.delay_s >= 29.0));
+
+    // 3. Genuinely `#1036` future-clock-stale entry (`t0 + 3600 > db.clock()`) is still pruned on
+    // both `record_module_cooldown` and `PendingCooldownTransition::PruneExpired`, while `m1` lives.
+    h.seed_module_cooldown_entry_sync((s1, m_future, tid), cd_entry(t_future, 10.0, sys_id))
+        .unwrap();
+    h.record_module_cooldown(s1, m3, tid, t_stale, 20.0, 1.0, false)
+        .await
+        .unwrap();
+    assert!(h.module_reactivation_cooldown(&(s1, m_future, tid)).is_none());
+    assert!(h.module_reactivation_cooldown(&(s1, m1, tid)).is_some_and(|e| e.delay_s >= 29.0));
+    assert!(!load_cold_system_module_cooldowns_from_db(&ctx.db, sys_id).contains_key(&(s1, m_future, tid)));
+
+    h.seed_module_cooldown_entry_sync((s1, m_future, tid), cd_entry(t_future, 10.0, sys_id))
+        .unwrap();
+    assert!(h
+        .test_with_actor_state_mut_async(move |st| {
+            apply_pending_transitions_to_actor_state(
+                sys_id,
+                st,
+                1.0,
+                false,
+                vec![PendingCooldownTransition::PruneExpired {
+                    now_unix_f64: t_stale,
+                    tidi_factor: 1.0,
+                    has_tidi_history: false,
+                }],
+            )
+        })
+        .await);
+    assert!(h.module_reactivation_cooldown(&(s1, m_future, tid)).is_none());
+    assert!(h.module_reactivation_cooldown(&(s1, m1, tid)).is_some_and(|e| e.delay_s >= 29.0));
+
+    // 4. Cold-gate fallback with stale `t0` preserves `t0 + 1` rows, keeps exact re-record
+    // deadlines without +1s shift, and prunes `#1036` rows.
+    drop(h);
+    assert!(ctx.systems.stop_system(sys_id).await);
+    ctx.systems
+        .seed_cold_system_module_cooldown_in_db(&ctx.db, sys_id, (s1, m_future, tid), cd_entry(t_future, 10.0, sys_id));
+    ctx.systems
+        .record_cold_system_module_cooldown_in_db(&ctx.db, sys_id, s1, m2, tid, t_stale, 25.0, 1.0, false);
+    let cold_final = load_cold_system_module_cooldowns_from_db(&ctx.db, sys_id);
+    assert!(cold_final.contains_key(&(s1, m1, tid)) && cold_final.contains_key(&(s1, m_same, tid)));
+    assert!(!cold_final.contains_key(&(s1, m_future, tid)));
+    let cold_m2 = cold_final.get(&(s1, m2, tid)).copied().expect("m2 preserved in cold DB");
+    assert!(
+        (cold_m2.recorded_unix_f64 - t_clock).abs() < 1e-6
+            && ((cold_m2.recorded_unix_f64 + cold_m2.delay_s) - (t_stale + 25.0)).abs() < 1e-6,
+        "stale same-deadline re-record must preserve exact deadline t0 + 25, got {cold_m2:?}"
+    );
+
+    // 5. Cold `t0 + 1` 30s cooldown must not be overwritten by shorter `t0` legacy
+    // `CLUSTER_SYSTEM_ID` row during `migrate_and_prune_module_cooldowns_in_db(..., t0)`.
+    write_cooldown_rows(
+        &ctx.db,
+        CLUSTER_SYSTEM_ID,
+        &[(
+            (s1, m1, tid),
+            ActorCooldownEntry {
+                recorded_unix_f64: t_stale,
+                delay_s: 10.0,
+                solar_system_id: None,
+                recorded_sys_sim_s: 0.0,
+            },
+        )],
+        t0,
+    );
+    migrate_and_prune_module_cooldowns_in_db(&ctx.systems, &ctx.db, t_stale);
+    assert!(load_cold_system_module_cooldowns_from_db(&ctx.db, CLUSTER_SYSTEM_ID).is_empty());
+    let cold_m1_after_mig = load_cold_system_module_cooldowns_from_db(&ctx.db, sys_id)
+        .get(&(s1, m1, tid))
+        .copied()
+        .expect("m1 survives shorter legacy cluster migration");
+    assert!(
+        (cold_m1_after_mig.recorded_unix_f64 - t_clock).abs() < 1e-6
+            && cold_m1_after_mig.delay_s >= 29.0,
+        "shorter legacy row must not overwrite t0 + 1 30s cooldown, got {cold_m1_after_mig:?}"
+    );
+
+    // 6. Advancing `db.clock()` to `t0 + 20` and replaying an already-expired stale `Record`
+    // `(t0, 15.0)` against active `m1` (`t0 + 1, 30.0`, deadline `t0 + 31`) must not resurrect or
+    // extend `m1`'s deadline beyond `t0 + 31`.
+    clock.advance_secs(19);
+    let h_late = ctx.systems.get_or_spawn(sys_id);
+    h_late
+        .record_module_cooldown(s1, m1, tid, t_stale, 15.0, 1.0, false)
+        .await
+        .unwrap();
+    let live_m1_late = h_late
+        .module_reactivation_cooldown(&(s1, m1, tid))
+        .expect("m1 stays active at t0 + 20");
+    assert!(
+        ((live_m1_late.recorded_unix_f64 + live_m1_late.delay_s) - (t_clock + 30.0)).abs() < 1e-6,
+        "expired stale Record must preserve m1 deadline t0 + 31 without resurrection, got {live_m1_late:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_sampled_tidi_cooldown_record_decays_without_resurrection() {
+    let (ctx, t0) = (test_ctx(), 1_800_000_000_u64);
+    let (t_stale, t_clock) = (t0 as f64, (t0 + 1) as f64);
+    let clock = Arc::new(VirtualServerClock::with_fixed_base(t0 + 1));
+    ctx.set_clock(clock.clone());
+    let (sys_tidi, s1, m_tidi, tid) = (30_000_144_u32, 100_999_751_i64, 100_999_752_i64, 11_370_u32);
+    seed_ships_and_mods(&ctx.db, sys_tidi, &[s1], &[(m_tidi, s1, tid)]);
+
+    let h_tidi = ctx.systems.get_or_spawn(sys_tidi);
+    let _ = h_tidi.set_tidi_factor_raw(0.5);
+    for _ in 0..20 {
+        let _ = h_tidi.step_manual(1.0).await.unwrap();
+    }
+    assert!((h_tidi.sim_elapsed_secs() - 10.0).abs() < 1e-6);
+
+    h_tidi
+        .record_module_cooldown(s1, m_tidi, tid, t_clock, 20.0, 0.5, true)
+        .await
+        .unwrap();
+    for _ in 0..20 {
+        let _ = h_tidi.step_manual(1.0).await.unwrap();
+    }
+    assert!((h_tidi.sim_elapsed_secs() - 20.0).abs() < 1e-6);
+
+    // 1. After a 1s clock advance (`t0 + 2`, `2s` after `t0`), stale `(t0, 12.0)` under `0.5x` TiDi
+    // decays by `2.0 * 0.5 = 1.0s` to `11.0s` (not `12.0s` undecayed from `cur_sim_s == cur_sim_s`).
+    clock.advance_secs(1);
+    h_tidi
+        .record_module_cooldown(s1, m_tidi, tid, t_stale, 12.0, 0.5, true)
+        .await
+        .unwrap();
+    let reanchored = h_tidi
+        .module_reactivation_cooldown(&(s1, m_tidi, tid))
+        .expect("m_tidi active after 1s skew re-anchor");
+    assert!(
+        (reanchored.recorded_unix_f64 - (t0 + 2) as f64).abs() < 1e-6
+            && (reanchored.delay_s - 11.0).abs() < 1e-6
+            && (reanchored.recorded_sys_sim_s - 20.0).abs() < 1e-6,
+        "stale TiDi Record must decay incoming delay by wall*tidi to 11.0s, got {reanchored:?}"
+    );
+
+    // 2. Advancing `db.clock()` to `t0 + 41` and replaying an already-expired stale `(t0, 15.0)`
+    // (`41 * 0.5 = 20.5 >= 15.0`) must keep `11.0s` without resurrecting to `15.0s` — both under
+    // active `0.5x` TiDi and after resetting TiDi to `1.0x` with sticky `has_tidi_history = true`.
+    clock.advance_secs(39);
+    h_tidi
+        .record_module_cooldown(s1, m_tidi, tid, t_stale, 15.0, 0.5, true)
+        .await
+        .unwrap();
+    let after_expired_tidi = h_tidi
+        .module_reactivation_cooldown(&(s1, m_tidi, tid))
+        .expect("m_tidi active at t0 + 41");
+    assert!(
+        (after_expired_tidi.recorded_unix_f64 - (t0 + 41) as f64).abs() < 1e-6
+            && (after_expired_tidi.delay_s - 11.0).abs() < 1e-6,
+        "expired stale TiDi Record must not extend past 11.0s, got {after_expired_tidi:?}"
+    );
+
+    let _ = h_tidi.set_tidi_factor_raw(1.0);
+    h_tidi
+        .record_module_cooldown(s1, m_tidi, tid, t_stale, 15.0, 1.0, true)
+        .await
+        .unwrap();
+    let after_post_tidi = h_tidi
+        .module_reactivation_cooldown(&(s1, m_tidi, tid))
+        .expect("m_tidi active in sticky post-TiDi mode");
+    assert!(
+        (after_post_tidi.delay_s - 11.0).abs() < 1e-6,
+        "expired stale post-TiDi Record must not resurrect to 15.0s, got {after_post_tidi:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_sampled_read_and_cross_system_purge_preserve_clock_advanced_cooldowns() {
+    use crate::system_actor::load_cold_system_module_cooldowns_from_db;
+
+    let (ctx, t0) = (test_ctx(), 1_800_000_000_u64);
+    let (t_stale, t_clock, t_future) = (t0 as f64, (t0 + 1) as f64, (t0 + 3_600) as f64);
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(t0 + 1)));
+    let (sys_a, sys_b, sys_tidi) = (30_000_142_u32, 30_002_187_u32, 30_000_144_u32);
+    let (s1, m1, m_tidi, m_other, m_cold, m_future, tid) = (
+        100_999_801_i64,
+        100_999_802_i64,
+        100_999_803_i64,
+        100_999_804_i64,
+        100_999_805_i64,
+        100_999_806_i64,
+        11_370_u32,
+    );
+    seed_ships_and_mods(
+        &ctx.db,
+        sys_a,
+        &[s1],
+        &[
+            (m1, s1, tid),
+            (m_tidi, s1, tid),
+            (m_other, s1, tid),
+            (m_cold, s1, tid),
+            (m_future, s1, tid),
+        ],
+    );
+
+    let h_a = ctx.systems.get_or_spawn(sys_a);
+    let h_b = ctx.systems.get_or_spawn(sys_b);
+    let h_tidi = ctx.systems.get_or_spawn(sys_tidi);
+    let _ = h_tidi.set_tidi_factor_raw(0.5);
+
+    h_a.record_module_cooldown(s1, m1, tid, t_clock, 30.0, 1.0, false)
+        .await
+        .unwrap();
+    h_tidi
+        .record_module_cooldown(s1, m_tidi, tid, t_clock, 30.0, 0.5, true)
+        .await
+        .unwrap();
+    h_b.record_module_cooldown(s1, m_other, tid, t_clock, 30.0, 1.0, false)
+        .await
+        .unwrap();
+
+    // 1. Stale `t0` read through `resolve_best_active_cooldown` and `resolve_active_reactivation_cooldown`
+    // clamps against `ctx.now_unix_secs()` (`t0 + 1`) for both 1x and TiDi entries.
+    let (_, _, rem_1x, _, _, eff_1x) = ctx
+        .resolve_best_active_cooldown(s1, m1, tid, t_stale)
+        .expect("t0 + 1 1x entry must not be hidden by stale t0 read");
+    assert!((eff_1x - t_clock).abs() < 1e-6 && rem_1x >= 29.0);
+    assert!(ctx
+        .resolve_active_reactivation_cooldown(s1, m1)
+        .is_some_and(|u| (u - (t_clock + 30.0)).abs() < 1e-6));
+
+    let (_, _, rem_tidi, _, _, eff_tidi) = ctx
+        .resolve_best_active_cooldown(s1, m_tidi, tid, t_stale)
+        .expect("t0 + 1 TiDi entry must not be hidden by stale t0 read");
+    assert!((eff_tidi - t_clock).abs() < 1e-6 && rem_tidi >= 29.0);
+    assert!(ctx
+        .resolve_active_reactivation_cooldown(s1, m_tidi)
+        .is_some_and(|u| u >= t_clock + 59.0));
+
+    // 2. Stale `t0` cross-system purge clamps against `ctx.now_unix_secs()` (`t0 + 1`) across both
+    // live actors and cold SQLite rows without zeroing `other_max`.
+    let (live_other_max, live_eff_now) =
+        ctx.collect_and_purge_other_systems_cooldown(sys_a, s1, m_other, tid, t_stale, true);
+    assert!((live_eff_now - t_clock).abs() < 1e-6 && live_other_max >= 29.0);
+    assert!(h_b.module_reactivation_cooldown(&(s1, m_other, tid)).is_none());
+
+    drop(h_b);
+    assert!(ctx.systems.stop_system(sys_b).await);
+    ctx.systems
+        .seed_cold_system_module_cooldown_in_db(&ctx.db, sys_b, (s1, m_cold, tid), cd_entry(t_clock, 25.0, sys_b));
+    let (cold_other_max, cold_eff_now) =
+        ctx.collect_and_purge_other_systems_cooldown(sys_a, s1, m_cold, tid, t_stale, true);
+    assert!((cold_eff_now - t_clock).abs() < 1e-6 && cold_other_max >= 24.0);
+    assert!(!load_cold_system_module_cooldowns_from_db(&ctx.db, sys_b).contains_key(&(s1, m_cold, tid)));
+
+    // 3. `#1036` future-clock-stale entry (`t0 + 3600 > db.clock()`) still returns `None` / `0.0`.
+    ctx.systems
+        .seed_cold_system_module_cooldown_in_db(&ctx.db, sys_b, (s1, m_future, tid), cd_entry(t_future, 10.0, sys_b));
+    assert!(ctx.resolve_best_active_cooldown(s1, m_future, tid, t_stale).is_none());
+    assert!(ctx.resolve_active_reactivation_cooldown(s1, m_future).is_none());
+    let (future_other_max, future_eff_now) =
+        ctx.collect_and_purge_other_systems_cooldown(sys_a, s1, m_future, tid, t_stale, true);
+    assert!((future_eff_now - t_clock).abs() < 1e-6 && future_other_max == 0.0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
