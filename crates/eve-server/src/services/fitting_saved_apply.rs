@@ -50,21 +50,23 @@ fn validate_custom_ship_name(rep: &PyRep) -> Result<Option<String>, BridgeRpcErr
     };
     let trimmed = raw.trim();
     if trimmed.starts_with("courier_cargo:") {
-        return Err(BridgeRpcError {
-            code: "CustomNameNotAllowed".into(),
-            message: "Courier cargo prefix is reserved".into(),
-            client_error: None,
-        });
+        let msg = "Courier cargo prefix is reserved".to_string();
+        return Err(BridgeRpcError::with_client_error(
+            "CustomNameNotAllowed",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
     }
     if trimmed.is_empty()
         || trimmed.chars().count() > 32
         || trimmed.chars().any(|c| c.is_control())
     {
-        return Err(BridgeRpcError {
-            code: "InvalidLabel".into(),
-            message: "Ship custom name must be 1..=32 characters".into(),
-            client_error: None,
-        });
+        let msg = "Ship custom name must be 1..=32 characters".to_string();
+        return Err(BridgeRpcError::with_client_error(
+            "InvalidLabel",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
     }
     Ok(Some(trimmed.to_string()))
 }
@@ -210,20 +212,22 @@ pub async fn handle_fit_ships(
         Err(e) => return Some(Err(e)),
     };
     let Some(station_id) = session.station_id.or(session.structure_id) else {
-        return Some(Err(BridgeRpcError {
-            code: "NotDocked".into(),
-            message: "Fitting from saved fitting requires being docked".into(),
-            client_error: None,
-        }));
+        let msg = "Fitting from saved fitting requires being docked".to_string();
+        return Some(Err(BridgeRpcError::with_client_error(
+            "NotDocked",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        )));
     };
     if station_id < 1_000_000_000_000
         && !crate::services::station_structure::npc_station_offers_service(&ctx.sde, station_id, 17)
     {
-        return Some(Err(BridgeRpcError {
-            code: "StationServiceUnavailable".into(),
-            message: format!("Station {station_id} does not offer fitting facilities"),
-            client_error: None,
-        }));
+        let msg = format!("Station {station_id} does not offer fitting facilities");
+        return Some(Err(BridgeRpcError::with_client_error(
+            "StationServiceUnavailable",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        )));
     }
 
     let parsed_kw = match parse_fit_ships_kwargs(ctx, station_id, kwargs) {
@@ -231,9 +235,14 @@ pub async fn handle_fit_ships(
         Err(e) => return Some(Err(e)),
     };
 
-    let first_is_ship_seq = matches!(args.first(), Some(PyRep::List(_) | PyRep::Tuple(_)));
+    let (pos_first, pos_second) = match args {
+        [first, second, ..] => (Some(first), Some(second)),
+        [first] => (Some(first), None),
+        [] => (None, None),
+    };
+    let first_is_ship_seq = matches!(pos_first, Some(PyRep::List(_) | PyRep::Tuple(_)));
     let mut target_ship_ids: Vec<i64> = Vec::new();
-    if let Some(PyRep::List(list) | PyRep::Tuple(list)) = args.first() {
+    if let Some(PyRep::List(list) | PyRep::Tuple(list)) = pos_first {
         if list.iter().all(|el| el.as_i64().is_some()) {
             target_ship_ids.extend(list.iter().filter_map(|el| el.as_i64()));
         }
@@ -241,11 +250,12 @@ pub async fn handle_fit_ships(
     if target_ship_ids.is_empty() {
         if let Some(ship_rep) = kwargs.get("shipID").filter(|r| !matches!(r, PyRep::None)) {
             let Some(sid) = ship_rep.as_i64().filter(|&v| v > 0) else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidFittingTarget".into(),
-                    message: "FitShips shipID must be a positive integer".into(),
-                    client_error: None,
-                }));
+                let msg = "FitShips shipID must be a positive integer".to_string();
+                return Some(Err(BridgeRpcError::with_client_error(
+                    "InvalidFittingTarget",
+                    msg.clone(),
+                    ClientError::CustomInfo(msg),
+                )));
             };
             target_ship_ids.push(sid);
         }
@@ -265,11 +275,12 @@ pub async fn handle_fit_ships(
             target_ship_ids.push(sid);
             None
         } else {
-            return Some(Err(BridgeRpcError {
-                code: "ShipNotFound".into(),
-                message: "FitShips requires a target ship or shipTypeID".into(),
-                client_error: None,
-            }));
+            let msg = "FitShips requires a target ship or shipTypeID".to_string();
+            return Some(Err(BridgeRpcError::with_client_error(
+                "ShipNotFound",
+                msg.clone(),
+                ClientError::CustomInfo(msg),
+            )));
         }
     } else {
         None
@@ -289,10 +300,10 @@ pub async fn handle_fit_ships(
         }
         None => None,
     };
-    let fitting_id_opt = if first_is_ship_seq && args.len() >= 2 {
-        args.get(1).and_then(|a| a.as_i64()).or(kw_fitting_id)
+    let fitting_id_opt = if first_is_ship_seq && pos_second.is_some() {
+        pos_second.and_then(|a| a.as_i64()).or(kw_fitting_id)
     } else {
-        args.first().and_then(|a| a.as_i64()).or(kw_fitting_id)
+        pos_first.and_then(|a| a.as_i64()).or(kw_fitting_id)
     };
 
     let mut desired_items: Vec<(TypeId, InventoryFlag, i32)> = Vec::new();
@@ -334,11 +345,12 @@ pub async fn handle_fit_ships(
         }
     } else if let Some(fid) = fitting_id_opt {
         let Some(saved) = ctx.db.with_snapshot(|s| s.saved_fittings.get(&fid).cloned()) else {
-            return Some(Err(BridgeRpcError {
-                code: "FittingNotFound".into(),
-                message: format!("Fitting {fid} not found"),
-                client_error: None,
-            }));
+            let msg = format!("Fitting {fid} not found");
+            return Some(Err(BridgeRpcError::with_client_error(
+                "FittingNotFound",
+                msg.clone(),
+                ClientError::CustomInfo(msg),
+            )));
         };
         let authorized = saved.owner_id == char_id
             || session
@@ -349,20 +361,22 @@ pub async fn handle_fit_ships(
                 .is_some_and(|aid| aid > 0 && saved.owner_id == aid)
             || crate::services::inventory_fitting::fitting_mgr_service::is_community_fitting_owner(saved.owner_id);
         if !authorized {
-            return Some(Err(BridgeRpcError {
-                code: "AccessDenied".into(),
-                message: format!("Not authorized to access fitting {fid}"),
-                client_error: None,
-            }));
+            let msg = format!("Not authorized to access fitting {fid}");
+            return Some(Err(BridgeRpcError::with_client_error(
+                "AccessDenied",
+                msg,
+                ClientError::user(UserErrorKey::AccessDenied),
+            )));
         }
         if saved.ship_type_id > 0 {
             if let Some(kw_ship_type) = expected_ship_type_id {
                 if kw_ship_type != saved.ship_type_id {
-                    return Some(Err(BridgeRpcError {
-                        code: "UserError".into(),
-                        message: "ShipTypeMismatch".into(),
-                        client_error: None,
-                    }));
+                    let msg = "ShipTypeMismatch".to_string();
+                    return Some(Err(BridgeRpcError::with_client_error(
+                        "UserError",
+                        msg.clone(),
+                        ClientError::CustomInfo(msg),
+                    )));
                 }
             } else {
                 expected_ship_type_id = Some(saved.ship_type_id);
@@ -382,8 +396,8 @@ pub async fn handle_fit_ships(
         }
         let fit_data_arg = kwargs
             .get("fitData")
-            .or_else(|| args.get(1))
-            .or_else(|| args.first());
+            .or(pos_second)
+            .or(pos_first);
         if let Some(PyRep::List(entries) | PyRep::Tuple(entries)) = fit_data_arg {
             desired_items = match decode_legacy_fit_data_for_target(
                 ctx,
@@ -1408,38 +1422,42 @@ fn validate_source_container_in_snap(
     cont_id: i64,
 ) -> Result<i64, BridgeRpcError> {
     let Some(cont) = snap.items.get(&cont_id) else {
-        return Err(BridgeRpcError {
-            code: "ItemNotFound".into(),
-            message: format!("Source container {cont_id} not found"),
-            client_error: None,
-        });
+        let msg = format!("Source container {cont_id} not found");
+        return Err(BridgeRpcError::with_client_error(
+            "ItemNotFound",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
     };
     let grp = ctx.sde.types.get(&cont.type_id).map(|t| t.group_id).unwrap_or(0);
     if !cont.singleton
         || !crate::services::fitting_containers_ships::is_container_group(grp, cont.type_id)
     {
-        return Err(BridgeRpcError {
-            code: "NotAContainer".into(),
-            message: format!("Item {cont_id} is not an assembled container"),
-            client_error: None,
-        });
+        let msg = format!("Item {cont_id} is not an assembled container");
+        return Err(BridgeRpcError::with_client_error(
+            "NotAContainer",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
     }
     crate::services::fitting_containers_ships::check_item_lock_impound_asset_safety_in_snap(
         snap, cont,
     )?;
     if snap.is_item_in_alsc_lock(cont_id) {
-        return Err(BridgeRpcError {
-            code: "ALSCItemLocked".into(),
-            message: format!("Source container {cont_id} is locked in an ALSC"),
-            client_error: None,
-        });
+        let msg = format!("Source container {cont_id} is locked in an ALSC");
+        return Err(BridgeRpcError::with_client_error(
+            "ALSCItemLocked",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
     }
     if !snap.has_structure_acl_access(station_id, char_id) {
-        return Err(BridgeRpcError {
-            code: "DestinationAccessDenied".into(),
-            message: format!("Character {char_id} lacks structure ACL access at {station_id}"),
-            client_error: None,
-        });
+        let msg = format!("Character {char_id} lacks structure ACL access at {station_id}");
+        return Err(BridgeRpcError::with_client_error(
+            "DestinationAccessDenied",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
     }
     crate::services::fitting_containers_ships::validate_container_password_in_snap(
         snap, cont_id, char_id, None, false,
@@ -1465,11 +1483,12 @@ fn validate_source_container_in_snap(
 
     if valid_player_corp && cont.owner_id == caller_corp {
         if !(cont.location_id == station_id || at_station_corp_office) {
-            return Err(BridgeRpcError {
-                code: "InvalidItemLocation".into(),
-                message: format!("Source container {cont_id} is not at station {station_id}"),
-                client_error: None,
-            });
+            let msg = format!("Source container {cont_id} is not at station {station_id}");
+            return Err(BridgeRpcError::with_client_error(
+                "InvalidItemLocation",
+                msg.clone(),
+                ClientError::CustomInfo(msg),
+            ));
         }
         let probe = eve_db::InventoryItemRecord {
             item_id: i64::MIN,
@@ -1517,22 +1536,24 @@ fn validate_source_container_in_snap(
             )?;
             return Ok(char_id);
         }
-        return Err(BridgeRpcError {
-            code: "InvalidItemLocation".into(),
-            message: format!("Source container {cont_id} is not in hangar at station {station_id}"),
-            client_error: None,
-        });
+        let msg = format!("Source container {cont_id} is not in hangar at station {station_id}");
+        return Err(BridgeRpcError::with_client_error(
+            "InvalidItemLocation",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
     }
 
     if snap.corporations.contains_key(&cont.owner_id) {
-        return Err(BridgeRpcError {
-            code: "CorpRoleDenied".into(),
-            message: format!(
-                "Character {char_id} cannot access container {cont_id} owned by corporation {}",
-                cont.owner_id
-            ),
-            client_error: None,
-        });
+        let msg = format!(
+            "Character {char_id} cannot access container {cont_id} owned by corporation {}",
+            cont.owner_id
+        );
+        return Err(BridgeRpcError::with_client_error(
+            "CorpRoleDenied",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
     }
     Err(BridgeRpcError::from_user_key(
         UserErrorKey::CantDoThatWithSomeoneElsesStuff,
@@ -1592,13 +1613,12 @@ fn plan_auto_select_ships_in_snap(
         }
     }
     if plan.is_empty() {
-        return Err(BridgeRpcError {
-            code: "ShipNotFound".into(),
-            message: format!(
-                "No eligible ships of type {ship_type_id} found at station {station_id}"
-            ),
-            client_error: None,
-        });
+        let msg = format!("No eligible ships of type {ship_type_id} found at station {station_id}");
+        return Err(BridgeRpcError::with_client_error(
+            "ShipNotFound",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
     }
     Ok(plan)
 }
@@ -1616,33 +1636,37 @@ fn validate_single_ship_target_in_snap(
     rename_requested: bool,
 ) -> Result<(), BridgeRpcError> {
     let Some(sh) = snap.items.get(&ship_id) else {
-        return Err(BridgeRpcError {
-            code: "ShipNotFound".into(),
-            message: format!("Target ship {ship_id} not found"),
-            client_error: None,
-        });
+        let msg = format!("Target ship {ship_id} not found");
+        return Err(BridgeRpcError::with_client_error(
+            "ShipNotFound",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
     };
     let cat = ctx.sde.types.get(&sh.type_id).map(|t| t.category_id).unwrap_or(0);
     if sh.owner_id != char_id || sh.location_id != station_id || cat != 6 {
-        return Err(BridgeRpcError {
-            code: "InvalidFittingTarget".into(),
-            message: format!("Target {ship_id} must be an owned ship at station {station_id}"),
-            client_error: None,
-        });
+        let msg = format!("Target {ship_id} must be an owned ship at station {station_id}");
+        return Err(BridgeRpcError::with_client_error(
+            "InvalidFittingTarget",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
     }
     if !allow_packaged_stack && sh.quantity != 1 {
-        return Err(BridgeRpcError {
-            code: "InvalidFittingTarget".into(),
-            message: format!("Target ship {ship_id} must have unit quantity (got {})", sh.quantity),
-            client_error: None,
-        });
+        let msg = format!("Target ship {ship_id} must have unit quantity (got {})", sh.quantity);
+        return Err(BridgeRpcError::with_client_error(
+            "InvalidFittingTarget",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
     }
     if sh.flag == InventoryFlag::Locked || snap.is_item_or_ancestor_locked_or_impounded(ship_id) {
-        return Err(BridgeRpcError {
-            code: "ItemLocked".into(),
-            message: format!("Target ship {ship_id} is locked in an active contract or container"),
-            client_error: None,
-        });
+        let msg = format!("Target ship {ship_id} is locked in an active contract or container");
+        return Err(BridgeRpcError::with_client_error(
+            "ItemLocked",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
     }
     if rename_requested
         && snap
@@ -1650,19 +1674,21 @@ fn validate_single_ship_target_in_snap(
             .get(&ship_id)
             .is_some_and(|n| n.starts_with("courier_cargo:"))
     {
-        return Err(BridgeRpcError {
-            code: "CustomNameNotAllowed".into(),
-            message: "Cannot rename courier mission cargo".into(),
-            client_error: None,
-        });
+        let msg = "Cannot rename courier mission cargo".to_string();
+        return Err(BridgeRpcError::with_client_error(
+            "CustomNameNotAllowed",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
     }
     if let Some(exp_type) = expected_ship_type_id {
         if sh.type_id != exp_type {
-            return Err(BridgeRpcError {
-                code: "UserError".into(),
-                message: "ShipTypeMismatch".into(),
-                client_error: None,
-            });
+            let msg = "ShipTypeMismatch".to_string();
+            return Err(BridgeRpcError::with_client_error(
+                "UserError",
+                msg.clone(),
+                ClientError::CustomInfo(msg),
+            ));
         }
     }
     let ship_type = ctx.sde.types.get(&sh.type_id);
@@ -2449,36 +2475,54 @@ fn validate_and_apply_fitting_with_options(
                 )?;
                 for _ in 0..take_count {
                     let Some(current) = snap.items.get(&cand_id).cloned() else {
-                        return Err(BridgeRpcError {
-                            code: "ShipNotFound".into(),
-                            message: format!("Target ship {cand_id} not found"),
-                            client_error: None,
-                        });
+                        let msg = format!("Target ship {cand_id} not found");
+                        return Err(BridgeRpcError::with_client_error(
+                            "ShipNotFound",
+                            msg.clone(),
+                            ClientError::CustomInfo(msg),
+                        ));
                     };
                     if !current.singleton && current.quantity > 1 {
-                        if let Some(orig) = snap.items.get_mut(&cand_id) {
-                            orig.quantity -= 1;
-                            orig.version += 1;
-                        }
-                        snap.next_entity_id += 1;
-                        let new_ship_id = snap.next_entity_id;
-                        snap.items.insert(
-                            new_ship_id,
-                            eve_db::InventoryItemRecord {
-                                item_id: new_ship_id,
+                        snap.consume_exact_item_quantity(
+                            cand_id,
+                            1,
+                            eve_db::ConsumeExactOptions::for_owner_exact(
+                                Some(char_id),
+                                current.owner_id,
+                                eve_db::ItemClassPolicy::StackableCommodity,
+                            ),
+                        )
+                        .map_err(|e| {
+                            let msg = e.to_string();
+                            BridgeRpcError::with_client_error(
+                                "ItemLocked",
+                                msg.clone(),
+                                ClientError::CustomInfo(msg),
+                            )
+                        })?;
+                        let minted = snap
+                            .mint_inventory_item_in_snap(eve_db::MintItemSpec {
                                 type_id: current.type_id,
                                 owner_id: current.owner_id,
                                 location_id: station_id,
                                 flag: current.flag,
                                 quantity: 1,
                                 singleton: true,
-                                version: 1,
-                                ..Default::default()
-                            },
-                        );
-                        resolved_ship_ids.push(new_ship_id);
+                                is_blueprint_copy: false,
+                                blueprint_runs_remaining: None,
+                                merge_existing_stack: false,
+                            })
+                            .map_err(|e| {
+                                let msg = e.to_string();
+                                BridgeRpcError::with_client_error(
+                                    "ShipNotFound",
+                                    msg.clone(),
+                                    ClientError::CustomInfo(msg),
+                                )
+                            })?;
+                        resolved_ship_ids.push(minted.item_id);
                     } else {
-                        if let Some(orig) = snap.items.get_mut(&cand_id) {
+                        if let Some(orig) = snap.get_any_item_mut(cand_id) {
                             if !orig.singleton {
                                 orig.singleton = true;
                                 orig.version += 1;
@@ -2768,11 +2812,12 @@ fn validate_and_apply_fitting_with_options(
                         .get(&ship_id)
                         .is_some_and(|n| n.starts_with("courier_cargo:"))
                     {
-                        return Err(BridgeRpcError {
-                            code: "CustomNameNotAllowed".into(),
-                            message: "Cannot rename courier mission cargo".into(),
-                            client_error: None,
-                        });
+                        let msg = "Cannot rename courier mission cargo".to_string();
+                        return Err(BridgeRpcError::with_client_error(
+                            "CustomNameNotAllowed",
+                            msg.clone(),
+                            ClientError::CustomInfo(msg),
+                        ));
                     }
                     snap.item_custom_names.insert(ship_id, label.to_string());
                     renamed_ship_ids.push(ship_id);
