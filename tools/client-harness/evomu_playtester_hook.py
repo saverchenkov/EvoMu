@@ -5752,7 +5752,10 @@ _V24_SERVICE_MODULE_TYPE_NAMES = {
 }
 _XLARGE_CITADEL_TYPES = frozenset((35834, 40340))
 _DOCKABLE_STRUCTURE_GROUPS = frozenset((1657, 1404, 1406, 4644))
-_NON_DOCKABLE_STRUCTURE_TYPES = frozenset((35840, 35841, 37534, 81826, 2233, 3962, 46363, 46364, 32226, 32458, 81080, 85230))
+_DOCKABLE_STRUCTURE_TYPES = frozenset(
+    (35825, 35826, 35827, 35832, 35833, 35834, 35835, 35836, 40340, 47512, 47513, 47514, 47515, 47516, 78260, 79172)
+)
+_NON_DOCKABLE_STRUCTURE_TYPES = frozenset((35840, 35841, 37534, 81826, 2233, 3962, 4318, 46363, 46364, 32226, 32458, 81080, 85230))
 
 
 def _is_player_corp_id(corp_id):
@@ -5769,9 +5772,9 @@ def _is_dockable_structure_kind(srec):
         return False
     if scat is not None and scat != 65:
         return False
-    if sgrp is not None and sgrp not in _DOCKABLE_STRUCTURE_GROUPS:
-        return False
-    return True
+    if sgrp is not None:
+        return sgrp in _DOCKABLE_STRUCTURE_GROUPS
+    return stid in _DOCKABLE_STRUCTURE_TYPES
 
 
 def _normalize_v24_service_token(tok):
@@ -6263,6 +6266,7 @@ def _get_state_snapshot(sm):
         ballpark_ready = False
         all_ball_ids = []
         dep_dists = {}
+        anchor_offset = None
         anchor_origin = None
         anchor_dists = {}
         dep_entity_info = None
@@ -6288,11 +6292,11 @@ def _get_state_snapshot(sm):
                         ay = _coerce_finite_float(pos_v[1])
                         az = _coerce_finite_float(pos_v[2])
                         if ax is not None and ay is not None and az is not None:
-                            anchor_origin = (ax, ay, az)
+                            anchor_offset = (ax, ay, az)
                             break
         except Exception:
             dep_entity_info = None
-            anchor_origin = None
+            anchor_offset = None
         try:
             michelle = getattr(sm, "services", {}).get("michelle")
             bp = michelle.GetBallpark() if michelle is not None else None
@@ -6317,6 +6321,12 @@ def _get_state_snapshot(sm):
                         pass
                 ego_xyz_r = _extract_ball_xyz_radius(ego_ball)
                 ego_xyz = ego_xyz_r[:3] if ego_xyz_r is not None else None
+                if anchor_offset is not None and ego_xyz is not None:
+                    anchor_origin = (
+                        ego_xyz[0] + anchor_offset[0],
+                        ego_xyz[1] + anchor_offset[1],
+                        ego_xyz[2] + anchor_offset[2],
+                    )
                 slims = getattr(bp, "slimItems", {}) or {}
                 char_id_i = _coerce_optional_int(sess_dict.get("charid"))
                 active_drones_count = 0

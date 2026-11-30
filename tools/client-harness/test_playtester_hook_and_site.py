@@ -10130,15 +10130,16 @@ class TestHookTrack3dStructureAndDeployTelemetry(unittest.TestCase):
             structureid=None,
             mutating=0,
         )
-        ego_ball = types.SimpleNamespace(x=0.0, y=0.0, z=0.0, radius=100.0)
+        ox, oy, oz = 1.0e11, 2.0e10, -3.0e11
+        ego_ball = types.SimpleNamespace(x=ox, y=oy, z=oz, radius=100.0)
         balls = {
             2002: ego_ball,
-            50001: types.SimpleNamespace(x=40000.0, y=0.0, z=0.0, radius=5000.0),      # gate
-            60003760: types.SimpleNamespace(x=120000.0, y=0.0, z=0.0, radius=15000.0), # station
-            1001001: types.SimpleNamespace(x=200000.0, y=0.0, z=0.0, radius=2000.0),   # FLEX structure
-            1001002: types.SimpleNamespace(x=4000.0, y=0.0, z=0.0, radius=1000.0),     # Refinery structure
-            400001: types.SimpleNamespace(x=600000.0, y=0.0, z=0.0, radius=500000.0),  # planet
-            700099: types.SimpleNamespace(x=3000.0, y=0.0, z=0.0, radius=50.0),        # MTU
+            50001: types.SimpleNamespace(x=ox + 40000.0, y=oy, z=oz, radius=5000.0),      # gate
+            60003760: types.SimpleNamespace(x=ox + 120000.0, y=oy, z=oz, radius=15000.0), # station
+            1001001: types.SimpleNamespace(x=ox + 200000.0, y=oy, z=oz, radius=2000.0),   # FLEX structure
+            1001002: types.SimpleNamespace(x=ox + 4000.0, y=oy, z=oz, radius=1000.0),     # Refinery structure
+            400001: types.SimpleNamespace(x=ox + 600000.0, y=oy, z=oz, radius=500000.0),  # planet
+            700099: types.SimpleNamespace(x=ox + 3000.0, y=oy, z=oz, radius=50.0),        # MTU
         }
         slims = {
             2002: types.SimpleNamespace(itemID=2002, typeID=587, groupID=25, categoryID=6),
@@ -10402,6 +10403,22 @@ class TestHookTrack3dStructureAndDeployTelemetry(unittest.TestCase):
             def GetAttributeValue(self, iid, aid):
                 return 1 if aid == 5701 else None
         self.assertEqual(hook._read_godma_attr(object(), object(), _FakeDLoc(), 99, None, 5701), 1.0)
+        # BF-1539-T3D-R7-04 hook check: untyped/InterBus/unknown records are non-dockable; if ego_ball is None, anchor_min_distances is omitted
+        self.assertFalse(hook._is_dockable_structure_kind({"type_id": 4318}))
+        self.assertFalse(hook._is_dockable_structure_kind({}))
+        self.assertTrue(hook._is_dockable_structure_kind({"type_id": 79172}))
+        balls_no_ego = dict(balls)
+        balls_no_ego.pop(2002, None)
+        fake_michelle_no_ego = types.SimpleNamespace(GetBallpark=lambda: types.SimpleNamespace(balls=balls_no_ego, slimItems=slims, solarsystemID=30000144, GetBall=lambda bid: balls_no_ego.get(bid)))
+        fake_sm_no_ego = types.SimpleNamespace(services={"michelle": fake_michelle_no_ego, "structureDeployment": fake_sd_deploy, "structureDirectory": fake_struct_dir, "corp": fake_corp_svc, "invCache": fake_inv_cache, "godma": fake_godma})
+        with mock.patch.dict(builtins.__dict__, {"session": fake_sess, "sm": fake_sm_no_ego, "cfg": fake_cfg}), \
+             mock.patch.dict(sys.modules, {"blue": fake_blue}), \
+             mock.patch.object(hook, "_ensure_windowed_mode"), \
+             mock.patch.object(hook, "_install_flight_recorder_hooks"), \
+             mock.patch.object(hook, "_install_warp_telemetry"), \
+             mock.patch.object(hook, "_inspect_uicore_tree", return_value={"open_windows": [], "modals": []}):
+            snap_no_ego = hook._get_state_snapshot(fake_sm_no_ego)
+        self.assertNotIn("anchor_min_distances", snap_no_ego["space"]["deployment_entity"])
 
 
 if __name__ == "__main__":

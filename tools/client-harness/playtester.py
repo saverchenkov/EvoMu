@@ -7932,7 +7932,7 @@ class PlaytesterBugOracle:
 
         structure_service = cls._normalize_structure_service_token(structure_service)
         if not structure_service:
-            if meth_low in ("dock", "cmddock") or "docking" in svc_low:
+            if meth_low in ("dock", "cmddock") or ("docking" in svc_low and meth_low == ""):
                 structure_service = "docking"
             elif "repair" in svc_low or "repair" in meth_low:
                 structure_service = "repair"
@@ -11222,8 +11222,11 @@ class PlaytesterBugOracle:
     _FLEX_STRUCTURE_GROUPS = frozenset((1408, 2016, 2017, 4744))
     _REFINERY_STRUCTURE_TYPES = frozenset((35835, 35836, 81826))
     _DOCKABLE_STRUCTURE_GROUPS = frozenset((1657, 1404, 1406, 4644))
+    _DOCKABLE_STRUCTURE_TYPES = frozenset(
+        (35825, 35826, 35827, 35832, 35833, 35834, 35835, 35836, 40340, 47512, 47513, 47514, 47515, 47516, 78260, 79172)
+    )
     _NON_DOCKABLE_STRUCTURE_TYPES = frozenset(
-        (35840, 35841, 37534, 81826, 2233, 3962, 46363, 46364, 32226, 32458, 81080, 85230)
+        (35840, 35841, 37534, 81826, 2233, 3962, 4318, 46363, 46364, 32226, 32458, 81080, 85230)
     )
     _NON_CORED_STRUCTURE_TYPES = frozenset(
         (2233, 3962, 32226, 32458, 46363, 46364, 78260, 79172, 81080, 85230)
@@ -11284,29 +11287,132 @@ class PlaytesterBugOracle:
     _NO_STRUCTURE_FALLBACK_METHODS = frozenset(
         ("cmdstop", "stop", "undock", "cmdsetshipfullspeed", "warptopoint")
     )
-    _NON_OPERATIONAL_CHECK_EXCLUDED_METHODS = frozenset(
-        (
-            "dock",
-            "cmddock",
-            "undock",
-            "addstructurequantumcore",
-            "installquantumcore",
-            "locktarget",
-            "addtarget",
-            "cmdstop",
-            "stop",
-            "cmdorbit",
-            "cmdalignto",
-            "cmdfollowball",
-            "warptoobject",
-            "cmdwarptostuff",
-            "cmdwarptostuffautopilot",
-            "warptostuff",
-        )
-    )
-    _NON_OPERATIONAL_CHECK_EXCLUDED_ACTIONS = frozenset(
-        ("dock", "undock", "lock_target", "warp_to", "orbit", "align", "stop")
-    )
+    _STRUCTURE_SERVICE_OP_SERVICES = frozenset((
+        "dogmaim",
+        "fitting",
+        "shipfitting",
+        "repairsvc",
+        "marketquote",
+        "marketproxy",
+        "jumpclonesvc",
+        "clonejump",
+        "structurecontrol",
+        "structurejumpbridgemgr",
+        "indymanager",
+        "industryfacility",
+        "reprocessingsvc",
+        "corpstationmgr",
+    ))
+    _STRUCTURE_SERVICE_OP_METHODS = frozenset((
+        "takecontrol",
+        "boardstructure",
+        "relinquishcontrol",
+        "setmoduleonline",
+        "onlinemodule",
+        "takemoduleoffline",
+        "activatestructureservice",
+        "charactercheckservice",
+        "characterhasservice",
+        "charactergetservice",
+        "multiadd",
+        "tryfit",
+        "fit",
+        "fitdrone",
+        "stripfitting",
+        "savefitting",
+        "loadammo",
+        "repairitemsinstructure",
+        "placeorder",
+        "modifyorder",
+        "cancelorder",
+        "installclone",
+        "clonejump",
+        "rentoffice",
+        "rentfactionoffice",
+        "cmdjumpthroughstructurestargate",
+        "cmdjumpthroughbridge",
+        "cmdjumpbridge",
+    ))
+    _STRUCTURE_SERVICE_OP_ACTIONS = frozenset((
+        "",
+        "take_control",
+        "board_structure",
+        "fit_module",
+        "online_module",
+        "repair",
+        "market",
+        "reprocess",
+        "industry",
+        "cloning",
+        "jump_bridge",
+        "activate_structure_service",
+    ))
+    _STRUCTURE_OP_DENIED_METHODS = frozenset((
+        "undock",
+        "setstructureprofile",
+        "unanchor",
+        "renamestructure",
+        "addstructurequantumcore",
+        "installquantumcore",
+        "locktarget",
+        "addtarget",
+        "cmdstop",
+        "stop",
+        "cmdorbit",
+        "cmdalignto",
+        "cmdfollowball",
+        "cmdapproach",
+        "cmdkeepatrange",
+        "warptoobject",
+        "cmdwarptostuff",
+        "cmdwarptostuffautopilot",
+        "warptostuff",
+        "getcashbalance",
+        "saveskillqueue",
+        "sendmail",
+        "list",
+    ))
+
+    @classmethod
+    def _is_structure_op_context(
+        cls,
+        ctx: Dict[str, Any],
+        *,
+        allow_dock: bool = False,
+        allow_dropoff: bool = False,
+        allow_weapons: bool = False,
+    ) -> bool:
+        """Return True iff RPC method or action belongs to a structure operation that checks core/op/service ACL."""
+        svc_low = str(ctx.get("service") or "").strip().lower()
+        meth_low = str(ctx.get("method") or "").strip().lower()
+        act_type = str((ctx.get("action") or {}).get("type") or "").strip().lower()
+        if meth_low in cls._STRUCTURE_OP_DENIED_METHODS:
+            return False
+        if meth_low:
+            if allow_dock and meth_low in ("dock", "cmddock"):
+                return True
+            if allow_dropoff and meth_low in ("dropoffitems", "cargodropoff"):
+                return True
+            if meth_low in cls._STRUCTURE_SERVICE_OP_METHODS:
+                return True
+            if allow_weapons and (svc_low == "structureweapons" or meth_low == "addtofuelbay"):
+                return True
+            if (
+                svc_low in cls._STRUCTURE_SERVICE_OP_SERVICES
+                or "repair" in meth_low
+                or "repair" in svc_low
+                or "industry" in svc_low
+                or "reprocessing" in svc_low
+            ):
+                return True
+            return False
+        if act_type in ("undock", "lock_target", "warp_to", "orbit", "align", "stop", "approach", "keep_at_range"):
+            return False
+        if allow_dock and act_type in ("dock", "space_command"):
+            return True
+        if allow_dropoff and act_type == "cargo_dropoff":
+            return True
+        return act_type in cls._STRUCTURE_SERVICE_OP_ACTIONS
 
     @classmethod
     def _is_player_corp_id(cls, corp_id: Optional[int]) -> bool:
@@ -11317,7 +11423,7 @@ class PlaytesterBugOracle:
 
     @classmethod
     def _is_structure_dockable_kind(cls, st: Dict[str, Any]) -> bool:
-        """Return True unless the structure is FLEX, non-Upwell category, or non-dockable structure type/group."""
+        """Return True iff positive Upwell/Pirate-FOB structure group or type confirms a dockable hull."""
         s_tid = cls._coerce_positive_int(st.get("type_id"))
         s_grp = cls._coerce_positive_int(st.get("group_id"))
         s_cat = cls._coerce_positive_int(st.get("category_id"))
@@ -11325,9 +11431,9 @@ class PlaytesterBugOracle:
             return False
         if s_cat is not None and s_cat != 65:
             return False
-        if s_grp is not None and s_grp not in cls._DOCKABLE_STRUCTURE_GROUPS:
-            return False
-        return True
+        if s_grp is not None:
+            return s_grp in cls._DOCKABLE_STRUCTURE_GROUPS
+        return s_tid in cls._DOCKABLE_STRUCTURE_TYPES
 
     @classmethod
     def _normalize_structure_service_token(cls, raw_val: Any) -> str:
@@ -11509,7 +11615,7 @@ class PlaytesterBugOracle:
             if cls._coerce_positive_int(b.get("item_id")) == sid:
                 b_cat = cls._coerce_positive_int(b.get("category_id"))
                 b_tid = cls._coerce_positive_int(b.get("type_id"))
-                if isinstance(raw_st, dict) or b_cat in (None, 65) or b_tid in (2233, 3962):
+                if isinstance(raw_st, dict) or b_cat == 65 or b_tid in (2233, 3962):
                     ball_rec = b
                 break
 
@@ -11619,11 +11725,11 @@ class PlaytesterBugOracle:
         if not is_deploy_ctx:
             return False, None
 
-        is_upwell_deploy = (category_id != 22) and (svc_low != "posmgr") and bool(
+        is_upwell_deploy = (category_id in (None, 65)) and (svc_low != "posmgr") and bool(
             (category_id == 65)
             or meth_low == "anchor"
             or act_type == "anchor_structure"
-            or (dep_entity.get("is_deploying") is True and dep_matches_type and category_id != 22)
+            or (dep_entity.get("is_deploying") is True and dep_matches_type)
         )
 
         precond = ""
@@ -11887,7 +11993,7 @@ class PlaytesterBugOracle:
                     return False, None
         else:
             if (
-                (meth_low and meth_low not in ("anchorstructure", "deployitem", "deploy", "drop", "launchforcorporation"))
+                (meth_low and meth_low not in ("anchor", "anchorstructure", "deployitem", "deploy", "drop", "launchforcorporation"))
                 or category_id not in (None, 22)
                 or group_id in cls._NON_MOBILE_STRUCTURE_DEPLOY_GROUPS
             ):
@@ -11950,7 +12056,7 @@ class PlaytesterBugOracle:
                         b_cat = cls._coerce_positive_int(b.get("category_id"))
                         b_grp = cls._coerce_positive_int(b.get("group_id"))
                         if b_cat in (3, 65) or b_grp in (10, 15):
-                            cd = cls._ball_center_distance_m(b)
+                            cd = cls._ball_center_distance_m(b, ego_radius_m=ego_r)
                             if cd is not None and cd < 1000000.0:
                                 matched_precond, observed_m, limit_m = "filament_too_close_to_object", cd, 1000000.0
                                 break
@@ -12196,13 +12302,29 @@ class PlaytesterBugOracle:
         """Exempt `QuantumCoreRequired` ONLY when target structure lacks an installed Quantum Core."""
         if not isinstance(ui_state, dict):
             return False, None
+        if not cls._is_structure_op_context(ctx):
+            return False, None
+        svc_low = str(ctx.get("service") or "").strip().lower()
         meth_low = str(ctx.get("method") or "").strip().lower()
         act_type = str((ctx.get("action") or {}).get("type") or "").strip().lower()
-        if (
-            meth_low in cls._NON_OPERATIONAL_CHECK_EXCLUDED_METHODS
-            or ((not meth_low) and act_type in cls._NON_OPERATIONAL_CHECK_EXCLUDED_ACTIONS)
-        ):
-            return False, None
+        req_svc = cls._normalize_structure_service_token(ctx.get("structure_service"))
+        raw_ue_key = str(ctx.get("raw_ue_key") or "").strip().lower()
+        if raw_ue_key == "cannotusefittinginstructurewithoutdeed":
+            if not (
+                req_svc == "fitting"
+                or svc_low in ("dogmaim", "fitting", "shipfitting")
+                or meth_low in ("multiadd", "tryfit", "fit", "fitdrone", "stripfitting", "savefitting", "setmoduleonline", "onlinemodule", "takemoduleoffline", "loadammo")
+                or ((not meth_low) and act_type in ("", "fit_module", "online_module"))
+            ):
+                return False, None
+        elif raw_ue_key == "cannotrepairinstructurewithoutdeed":
+            if not (
+                req_svc == "repair"
+                or "repair" in svc_low
+                or "repair" in meth_low
+                or ((not meth_low) and act_type in ("", "repair"))
+            ):
+                return False, None
         sid, st, _ = cls._resolve_target_structure_record(ui_state, ctx)
         if sid is None or not isinstance(st, dict):
             return False, None
@@ -12284,12 +12406,7 @@ class PlaytesterBugOracle:
         """Exempt `StructureNotOperational` ONLY when live structure state confirms non-operational/uncored state."""
         if not isinstance(ui_state, dict):
             return False, None
-        meth_low = str(ctx.get("method") or "").strip().lower()
-        act_type = str((ctx.get("action") or {}).get("type") or "").strip().lower()
-        if (
-            meth_low in cls._NON_OPERATIONAL_CHECK_EXCLUDED_METHODS
-            or ((not meth_low) and act_type in cls._NON_OPERATIONAL_CHECK_EXCLUDED_ACTIONS)
-        ):
+        if not cls._is_structure_op_context(ctx, allow_dropoff=True, allow_weapons=True):
             return False, None
         sid, st, _ = cls._resolve_target_structure_record(ui_state, ctx)
         if sid is None or not isinstance(st, dict):
@@ -12336,25 +12453,17 @@ class PlaytesterBugOracle:
         """Exempt `StructureServiceAccessDenied` ONLY when structure ACL/docking/module service state denies the request."""
         if not isinstance(ui_state, dict):
             return False, None
+        if not cls._is_structure_op_context(ctx, allow_dock=True):
+            return False, None
         meth_low = str(ctx.get("method") or "").strip().lower()
         act_type = str((ctx.get("action") or {}).get("type") or "").strip().lower()
-        if (
-            meth_low in (
-                "locktarget",
-                "addtarget",
-                "cmdstop",
-                "stop",
-                "cmdorbit",
-                "cmdalignto",
-                "cmdfollowball",
-                "warptoobject",
-                "cmdwarptostuff",
-                "cmdwarptostuffautopilot",
-                "warptostuff",
-            )
-            or ((not meth_low) and act_type in ("lock_target", "warp_to", "orbit", "align", "stop"))
-        ):
-            return False, None
+        raw_ue_key = str(ctx.get("raw_ue_key") or "").strip().lower()
+        if raw_ue_key == "structuredockingdenied":
+            if meth_low:
+                if meth_low not in ("dock", "cmddock"):
+                    return False, None
+            elif act_type not in ("", "dock", "space_command"):
+                return False, None
         sid, st, st_state = cls._resolve_target_structure_record(ui_state, ctx)
         if sid is None or not isinstance(st, dict):
             return False, None
@@ -12362,7 +12471,11 @@ class PlaytesterBugOracle:
         upkeep = cls._coerce_positive_int(st.get("upkeep_state"))
         pwr_low = str(st.get("power_state") or "").strip().lower()
         req_svc = cls._normalize_structure_service_token(ctx.get("structure_service"))
-        if not req_svc and str(ctx.get("raw_ue_key") or "").strip().lower() == "structuredockingdenied":
+        if (
+            not req_svc
+            and raw_ue_key == "structuredockingdenied"
+            and ((not meth_low) or meth_low in ("dock", "cmddock"))
+        ):
             req_svc = "docking"
         denied_svcs = {
             ns
