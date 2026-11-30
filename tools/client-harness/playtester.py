@@ -7897,10 +7897,6 @@ class PlaytesterBugOracle:
                 )
             if deploy_group_id is None:
                 deploy_group_id = cls._coerce_positive_int(act.get("deploy_group_id") or act.get("group_id"))
-            if not structure_service:
-                structure_service = cls._normalize_structure_service_token(
-                    act.get("service") if act.get("service") is not None else act.get("structure_service")
-                )
             if launch_count is None:
                 act_lcnt = cls._coerce_positive_int(act.get("launch_count"))
                 if act_lcnt is not None:
@@ -8086,6 +8082,10 @@ class PlaytesterBugOracle:
                 structure_service = "offices"
             elif meth_low in ("cmdjumpthroughstructurestargate", "cmdjumpthroughbridge", "cmdjumpbridge") or (svc_low == "structurejumpbridgemgr" and meth_low == ""):
                 structure_service = "jump_bridge"
+        if not structure_service and isinstance(act, dict):
+            structure_service = cls._normalize_structure_service_token(
+                act.get("service") if act.get("service") is not None else act.get("structure_service")
+            )
 
         return {
             "service": service,
@@ -12846,6 +12846,8 @@ class PlaytesterBugOracle:
             return False, None
         if st_low in ("unanchored", "anchorvulnerable", "anchoring") or st_id in (1, 2, 115):
             return False, None
+        if is_struct_svc_mod_online and (st_low == "onlining" or st_id == 102):
+            return False, None
         is_repair_ctx = bool(
             req_svc == "repair"
             or meth_low in cls._QUANTUM_CORE_REPAIR_METHODS
@@ -12872,7 +12874,13 @@ class PlaytesterBugOracle:
                 return False, None
         elif st.get("quantum_core_installed") is False and core_required:
             precond = "structure_quantum_core_missing"
-        elif st_low in ("nocore", "onlining") or st_id in (101, 102):
+        elif (
+            core_required
+            and (
+                (st_low == "nocore" or st_id == 101)
+                or ((not is_struct_svc_mod_online) and (st_low == "onlining" or st_id == 102))
+            )
+        ):
             precond = "structure_in_nocore_or_onlining_state"
         else:
             return False, None
@@ -13133,6 +13141,7 @@ class PlaytesterBugOracle:
         if (st_low == "destroyed" or st_id == 0) and meth_low != "charactercheckservice":
             return False, None
         s_tid = cls._coerce_positive_int(st.get("type_id"))
+        s_grp = cls._coerce_positive_int(st.get("group_id"))
         core_required = (s_tid not in cls._NON_CORED_STRUCTURE_TYPES) and (st.get("requires_quantum_core") is not False)
         upkeep = cls._coerce_positive_int(st.get("upkeep_state"))
         pwr_low = str(st.get("power_state") or "").strip().lower()
@@ -13185,15 +13194,18 @@ class PlaytesterBugOracle:
                 for sa in (("cloning", "medical") if req_svc in ("cloning", "medical") else (req_svc,))
             )
         )
-        is_non_operational_st = bool(
+        is_state_or_power_non_op = bool(
             st_low in cls._NON_OPERATIONAL_STRUCTURE_STATES
             or st_id in cls._NON_OPERATIONAL_STRUCTURE_STATE_CODES
             or st_low == "destroyed"
             or st_id == 0
             or pwr_low in ("notoperational", "not_operational")
+        )
+        is_non_operational_st = bool(
+            is_state_or_power_non_op
             or (st.get("quantum_core_installed") is False and core_required)
         )
-        is_market_industry = bool(
+        is_market_only = bool(
             meth_low in (
                 "placeorder",
                 "placecharorder",
@@ -13201,25 +13213,49 @@ class PlaytesterBugOracle:
                 "placemultisellorder",
                 "placeplexsellorder",
                 "buymultipleitems",
-                "installjob",
             )
-            or ((not meth_low) and act_type in ("market", "industry"))
+            or ((not meth_low) and act_type == "market")
+        )
+        is_market_industry = bool(
+            is_market_only
+            or meth_low == "installjob"
+            or ((not meth_low) and act_type == "industry")
         )
         if is_market_industry:
             # Market/Industry return service-specific offline errors before ACL checks.
-            if is_non_operational_st or (online_svcs is not None and not svc_online):
+            if (
+                is_non_operational_st
+                or (online_svcs is not None and not svc_online)
+                or (is_market_only and (st_low in ("hullreinforced", "hullreinforce") or st_id == 113))
+            ):
                 return False, None
 
+        is_offices_op = bool(
+            meth_low in ("rentoffice", "rentfactionoffice")
+            or ((not meth_low) and act_type == "rent_office")
+            or (meth_low != "charactercheckservice" and req_svc == "offices")
+        )
         is_op_before_acl_ctx = bool(
             meth_low != "charactercheckservice"
             and (
                 meth_low in cls._QUANTUM_CORE_FITTING_METHODS
-                or meth_low in ("rentoffice", "rentfactionoffice")
-                or ((not meth_low) and act_type in ("fit_module", "rent_office"))
+                or is_offices_op
+                or ((not meth_low) and act_type == "fit_module")
                 or req_svc in ("fitting", "offices")
             )
         )
-        if is_op_before_acl_ctx and is_non_operational_st:
+        if is_op_before_acl_ctx and (
+            is_non_operational_st
+            or (
+                is_offices_op
+                and (
+                    st_low == "deployvulnerable"
+                    or st_id == 116
+                    or s_tid in cls._FLEX_STRUCTURE_TYPES
+                    or s_grp in cls._FLEX_STRUCTURE_GROUPS
+                )
+            )
+        ):
             return False, None
 
         is_docking_ctx = bool(
@@ -13240,9 +13276,13 @@ class PlaytesterBugOracle:
 
         if st.get("acl_denied") is True:
             precond = "structure_acl_denied"
-        elif meth_low == "charactercheckservice" and is_non_operational_st:
+        elif meth_low == "charactercheckservice" and (
+            is_state_or_power_non_op
+            or (req_svc == "docking" and not dockable_kind)
+            or (req_svc != "docking" and is_non_operational_st)
+        ):
             precond = "structure_not_operational_for_service_check"
-        elif req_svc == "repair" and (upkeep == 3 or pwr_low == "abandoned"):
+        elif meth_low == "charactercheckservice" and req_svc == "repair" and (upkeep == 3 or pwr_low == "abandoned"):
             precond = "structure_abandoned_repair_denied"
         elif req_svc and req_svc in denied_svcs:
             precond = "structure_service_explicitly_denied"

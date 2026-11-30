@@ -10374,6 +10374,171 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
                 expected_key="StructureServiceAccessDenied",
             )
 
+        # Non-cored structures (78260, 79172, 32458, or requires_quantum_core=False) & Onlining SetModuleOnline fail closed for QuantumCoreRequired
+        for nc_tid, nc_grp in ((79172, 4644), (32458, 4736), (35832, 1657)):
+            for nc_state, nc_id in (("NoCore", 101), ("Onlining", 102), ("ShieldVulnerable", 110)):
+                nc_entry = {
+                    "structure_id": 1001000005300,
+                    "type_id": nc_tid,
+                    "group_id": nc_grp,
+                    "solar_system_id": 30004759,
+                    "state": nc_state,
+                    "state_id": nc_id,
+                }
+                if nc_tid == 35832:
+                    nc_entry["requires_quantum_core"] = False
+                if nc_state == "ShieldVulnerable":
+                    nc_entry["quantum_core_installed"] = False
+                nc_docked = {
+                    "session": {"charid": 42, "solarsystemid": 30004759, "structureid": 1001000005300, "shipid": 2002},
+                    "inventory_state": {
+                        "item_metadata_by_id": {
+                            "70002": {"type_id": 2488, "category_id": 7},
+                            "80002": {"type_id": 35894, "group_id": 1321, "category_id": 66, "flag": 164},
+                        }
+                    },
+                    "structures_state": {"current_structure_id": 1001000005300, "structures_by_id": {"1001000005300": nc_entry}},
+                }
+                for nc_call in (
+                    {"service": "invbroker", "method": "MultiAdd", "args": "([70002], 2002, 0)", "error": "UserError('CannotUseFittingInStructureWithoutDeed', {})"},
+                    {"service": "structureServices", "method": "ActivateStructureService", "args": "(1001000005300, 1)", "error": "UserError('StructureServiceUnavailable', {})"},
+                    {"service": "dogmaIM", "method": "SetModuleOnline", "args": "(1001000005300, 80002)", "error": "UserError('StructureServiceUnavailable', {})"},
+                ):
+                    self.assertFalse(self.oracle.is_expected_user_error(nc_call, "", ui_state=nc_docked))
+        onlining_wire_fx = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 1001000005001},
+            "space": {"in_space": True, "solar_system_id": 30004759},
+            "inventory_state": {"item_metadata_by_id": {"80002": {"type_id": 35894, "group_id": 1321, "category_id": 66, "flag": 164}}},
+            "structures_state": {
+                "solar_system_id": 30004759,
+                "structures_by_id": {
+                    "1001000005001": {
+                        "structure_id": 1001000005001,
+                        "type_id": 35832,
+                        "group_id": 1657,
+                        "solar_system_id": 30004759,
+                        "state": "Onlining",
+                        "state_id": 102,
+                    }
+                },
+            },
+        }
+        for online_err in ("StructureServiceUnavailable", "QuantumCoreRequired"):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "dogmaIM", "method": "SetModuleOnline", "args": "(1001000005001, 80002)", "error": f"UserError('{online_err}', {{}})"},
+                    "",
+                    ui_state=onlining_wire_fx,
+                )
+            )
+        onlining_wire_fx["structures_state"]["structures_by_id"]["1001000005001"]["state"] = "NoCore"
+        onlining_wire_fx["structures_state"]["structures_by_id"]["1001000005001"]["state_id"] = 101
+        self._assert_verified(
+            {"service": "dogmaIM", "method": "SetModuleOnline", "args": "(1001000005001, 80002)", "error": "UserError('StructureServiceUnavailable', {})"},
+            onlining_wire_fx,
+            expected_key="StructureServiceUnavailable",
+        )
+
+        # Concrete RPCs ignore action['service'], CharacterCheckService(sid, 1) ignores core on ShieldVulnerable, and Market HullReinforced / Offices DeployVulnerable+FLEX fail closed
+        abandoned_citadel_fx = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "structureid": 1001000005400, "shipid": 2002},
+            "inventory_state": {"item_metadata_by_id": {"70002": {"type_id": 2488, "category_id": 7}}},
+            "structures_state": {
+                "current_structure_id": 1001000005400,
+                "solar_system_id": 30004759,
+                "dockable_structures_loaded": True,
+                "dockable_structure_ids": [1001000005400],
+                "structures_by_id": {
+                    "1001000005400": {
+                        "structure_id": 1001000005400,
+                        "type_id": 35832,
+                        "group_id": 1657,
+                        "solar_system_id": 30004759,
+                        "state": "ShieldVulnerable",
+                        "state_id": 110,
+                        "quantum_core_installed": True,
+                        "upkeep_state": 3,
+                        "power_state": "abandoned",
+                        "acl_denied": False,
+                        "docking_allowed": True,
+                    }
+                },
+            },
+        }
+        for poisoned_act in ({"service": "repair"}, {"structure_service": "repair"}, {"service": "docking"}):
+            for concrete_call in (
+                {"service": "officeManager", "method": "RentOffice", "args": "(1001000005400,)", "error": "UserError('StructureServiceAccessDenied', {})"},
+                {"service": "officeManager", "method": "RentOffice", "args": "(1001000005400,)", "error": "UserError('StructureServiceUnavailable', {})"},
+                {"service": "invbroker", "method": "Add", "args": "(70002, 2002, 27)", "error": "UserError('StructureServiceAccessDenied', {})"},
+                {"service": "marketProxy", "method": "PlaceBuyOrder", "args": "(1001000005400, 34, 10.0, 1)", "error": "UserError('StructureServiceAccessDenied', {})"},
+                {"service": "industryProxy", "method": "InstallJob", "args": "(1001000005400,)", "error": "UserError('StructureServiceAccessDenied', {})"},
+            ):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(concrete_call, "", ui_state=abandoned_citadel_fx, action=poisoned_act)
+                )
+        self._assert_verified(
+            {"service": "structureSettings", "method": "CharacterCheckService", "args": "(1001000005400, 8)", "error": "UserError('StructureServiceUnavailable', {})"},
+            abandoned_citadel_fx,
+            expected_key="StructureServiceUnavailable",
+        )
+        for dock_chk_err in ("StructureServiceAccessDenied", "StructureServiceUnavailable"):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "structureSettings", "method": "CharacterCheckService", "args": "(1001000005001, 1)", "error": f"UserError('{dock_chk_err}', {{}})"},
+                    "",
+                    ui_state=shield_uncored,
+                )
+            )
+        self._assert_verified(
+            {"service": "structureSettings", "method": "CharacterCheckService", "args": "(1001000005001, 4)", "error": "UserError('StructureServiceUnavailable', {})"},
+            shield_uncored,
+            expected_key="StructureServiceUnavailable",
+        )
+        self._assert_verified(
+            {"service": "structureSettings", "method": "CharacterCheckService", "args": "(1001000005001, 1)", "error": "UserError('StructureServiceAccessDenied', {})"},
+            nocore_state,
+            expected_key="StructureServiceAccessDenied",
+        )
+        hull_reinf_acl = _docked_state("HullReinforced", 113, quantum_core_installed=True, acl_denied=True)
+        deploy_vuln_acl = _docked_state("DeployVulnerable", 116, quantum_core_installed=True, acl_denied=True)
+        for bad_mkt_err in ("StructureServiceAccessDenied", "StructureServiceUnavailable"):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "marketProxy", "method": "PlaceBuyOrder", "args": "(1001000005001, 34, 10.0, 1)", "error": f"UserError('{bad_mkt_err}', {{}})"},
+                    "",
+                    ui_state=hull_reinf_acl,
+                )
+            )
+        flex_acl_fx = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "structureid": 1001000005500, "shipid": 2002},
+            "structures_state": {
+                "current_structure_id": 1001000005500,
+                "structures_by_id": {
+                    "1001000005500": {
+                        "structure_id": 1001000005500,
+                        "type_id": 35841,
+                        "group_id": 2017,
+                        "solar_system_id": 30004759,
+                        "state": "ShieldVulnerable",
+                        "state_id": 110,
+                        "quantum_core_installed": True,
+                        "acl_denied": True,
+                        "denied_services": ["offices"],
+                    }
+                },
+            },
+        }
+        for bad_off_fx, off_sid in ((deploy_vuln_acl, 1001000005001), (flex_acl_fx, 1001000005500)):
+            for bad_off_meth in ("RentOffice", "RentFactionOffice"):
+                for bad_off_err in ("StructureServiceAccessDenied", "StructureServiceUnavailable"):
+                    self.assertFalse(
+                        self.oracle.is_expected_user_error(
+                            {"service": "officeManager", "method": bad_off_meth, "args": f"({off_sid},)", "error": f"UserError('{bad_off_err}', {{}})"},
+                            "",
+                            ui_state=bad_off_fx,
+                        )
+                    )
+
     def test_exact_method_allowlists_bay_flag_and_docked_session_guards(self):
         # (a) In-space dogmaIM.Activate/Deactivate/Overload firing at or selecting a NoCore/acl_denied Citadel fails closed
         in_space_nocore_citadel = {
