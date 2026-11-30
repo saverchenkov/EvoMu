@@ -152,7 +152,11 @@ impl SystemLifecycleSlot {
         &self,
     ) -> Option<(bool, &tokio::sync::watch::Receiver<Arc<SystemView>>)> {
         match self {
-            Self::Live { handle, .. } => Some((!handle.cmd_tx.is_closed(), &handle.view_rx)),
+            Self::Live { handle, .. } => Some((
+                !handle.cmd_tx.is_closed()
+                    && !handle.actor_shutting_down.load(std::sync::atomic::Ordering::Acquire),
+                &handle.view_rx,
+            )),
             Self::Stopping { view_rx, .. } => Some((false, view_rx)),
             _ => None,
         }
@@ -1935,12 +1939,17 @@ impl SystemRegistry {
                 ) {
                     let has_probes = !adopted.scanner.is_empty()
                         || !adopted.moon.is_empty()
-                        || !adopted.scan_contexts.is_empty();
+                        || !adopted.scan_contexts.is_empty()
+                        || adopted.scanner_epoch > 0
+                        || adopted.moon_epoch > 0;
                     *handoff = crate::system_actor::types::ColdProbeHandoffState::PendingAdoption(
                         adopted.clone(),
                     );
                     if has_probes {
                         let view = Arc::make_mut(v);
+                        view.scanner_probe_epoch =
+                            view.scanner_probe_epoch.max(adopted.scanner_epoch);
+                        view.moon_probe_epoch = view.moon_probe_epoch.max(adopted.moon_epoch);
                         if !adopted.scanner.is_empty() {
                             view.active_scanner_probes = adopted.scanner.clone();
                         }

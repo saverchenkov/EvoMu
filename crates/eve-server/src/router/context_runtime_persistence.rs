@@ -889,7 +889,7 @@ impl ServerContext {
         if self.db.is_write_locked_by_current_thread() {
             return;
         }
-        // Keep `sp6_lifecycle.active_scanner_probes` synchronized cleanly via shared sequence-guarded helper (`G3Q-R6-P1-03`).
+        // Keep `sp6_lifecycle.active_scanner_probes` synchronized cleanly via shared sequence-guarded helper.
         let _ = crate::services::space_probe_scanning::sync_scanner_probes_into_sp6_state(self);
 
         let batch = collect_checkpoint_batch_from_ctx(self);

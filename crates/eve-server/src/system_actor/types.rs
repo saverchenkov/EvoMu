@@ -884,7 +884,7 @@ pub(crate) struct SystemActorState {
     pub mining_cycles: HashMap<i64, crate::services::mining_cycle::ActiveMiningCycle>,
     /// Live scanner probes launched in this solar system (`#1541`).
     pub active_scanner_probes: HashMap<i64, crate::router::ActiveScannerProbe>,
-    /// Monotonic bulk-replacement epoch applied to `active_scanner_probes` (`#1541`, `G3Q-R2-P1-03`).
+    /// Monotonic bulk-replacement epoch applied to `active_scanner_probes` (`#1541`).
     pub scanner_probe_epoch: u64,
     /// Ephemeral (`crash-lost`) per-character probe scan contexts in this solar system (`#1541`).
     pub(crate) active_probe_scan_contexts: HashMap<
@@ -893,9 +893,9 @@ pub(crate) struct SystemActorState {
     >,
     /// Live moon survey probes launched in this solar system (`#1541`).
     pub active_moon_probes: Vec<crate::router::ActiveMoonSurveyProbe>,
-    /// Monotonic bulk-replacement epoch applied to `active_moon_probes` (`#1541`, `G3Q-R2-P1-03`).
+    /// Monotonic bulk-replacement epoch applied to `active_moon_probes` (`#1541`).
     pub moon_probe_epoch: u64,
-    /// Shared Cold -> Live handoff slot read inside `view_tx.send_modify` (`G3Q-R2-P1-01`).
+    /// Shared Cold -> Live handoff slot read inside `view_tx.send_modify` (`#1541`).
     pub(in crate::system_actor) pending_cold_probes: Option<Arc<std::sync::Mutex<ColdProbeHandoffState>>>,
     pub protection_registry: HashMap<BallId, ActorShipProtection>,
     pub pending_anchoring_disruptors: Vec<PendingAnchoringDisruptor>,

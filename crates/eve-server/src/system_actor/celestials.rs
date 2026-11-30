@@ -120,6 +120,8 @@ pub(in crate::system_actor) fn send_view_preserving_atomic_tidi(
         if let Some(handoff) = pending_cold_probes {
             let guard = handoff.lock().unwrap_or_else(|e| e.into_inner());
             if let super::types::ColdProbeHandoffState::PendingAdoption(ref pending) = *guard {
+                next.scanner_probe_epoch = next.scanner_probe_epoch.max(pending.scanner_epoch);
+                next.moon_probe_epoch = next.moon_probe_epoch.max(pending.moon_epoch);
                 for (&pid, probe) in &pending.scanner {
                     next.active_scanner_probes
                         .entry(pid)

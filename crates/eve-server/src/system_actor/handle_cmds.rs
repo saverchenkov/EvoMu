@@ -1209,12 +1209,12 @@ pub(in crate::system_actor) fn handle_sync_handle_command(
             None
         }
         SystemCommand::ReplaceMoonProbes { probes, epoch, reply, .. } => {
-            apply_replace_moon_probes_in_state(exec_ctx.actor_st, probes, epoch);
+            let _ = apply_replace_moon_probes_in_state(exec_ctx.actor_st, probes, epoch);
             defer_reply(exec_ctx.deferred_replies, reply, ());
             None
         }
         SystemCommand::ReplaceScannerProbes { probes, epoch, reply, .. } => {
-            apply_replace_scanner_probes_in_state(exec_ctx.actor_st, probes, epoch);
+            let _ = apply_replace_scanner_probes_in_state(exec_ctx.actor_st, probes, epoch);
             defer_reply(exec_ctx.deferred_replies, reply, ());
             None
         }
@@ -2279,12 +2279,15 @@ pub(in crate::system_actor) fn apply_replace_scanner_probes_in_state(
     actor_st: &mut SystemActorState,
     probes: HashMap<i64, crate::router::ActiveScannerProbe>,
     epoch: u64,
-) {
+) -> bool {
     if epoch == 0 || epoch > actor_st.scanner_probe_epoch {
         actor_st.active_scanner_probes = probes;
         if epoch > 0 {
             actor_st.scanner_probe_epoch = epoch;
         }
+        true
+    } else {
+        false
     }
 }
 
@@ -2292,12 +2295,15 @@ pub(in crate::system_actor) fn apply_replace_moon_probes_in_state(
     actor_st: &mut SystemActorState,
     probes: Vec<crate::router::ActiveMoonSurveyProbe>,
     epoch: u64,
-) {
+) -> bool {
     if epoch == 0 || epoch > actor_st.moon_probe_epoch {
         actor_st.active_moon_probes = probes;
         if epoch > 0 {
             actor_st.moon_probe_epoch = epoch;
         }
+        true
+    } else {
+        false
     }
 }
 

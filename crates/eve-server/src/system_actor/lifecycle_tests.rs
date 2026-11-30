@@ -2421,7 +2421,8 @@ async fn g3q_r2_p1_03_stale_stopping_flush_epoch_guard_and_closed_fire_and_forge
 
     // Part B: Stale Stopping flush_shutdown_probes with older epoch does NOT resurrect probes over replace_all_*.
     let db = Arc::new(eve_db::WorldRepository::new_empty());
-    let reg = new_test_registry_with_db(Arc::clone(&db));
+    let ctx = crate::router::ServerContext::with_repository(Arc::clone(&db));
+    let reg = &ctx.systems;
     let live_h = reg
         .wake_for_session_arrival(JITA_SYSTEM_ID, SessionArrivalWakeReason::Undock)
         .expect("wake live handle");
@@ -2449,9 +2450,10 @@ async fn g3q_r2_p1_03_stale_stopping_flush_epoch_guard_and_closed_fire_and_forge
     tokio::task::spawn_blocking(move || wait_stop.wait_until_entered())
         .await
         .unwrap();
+    let stop_cmd_tx = live_h.cmd_tx.clone();
     drop(live_h);
 
-    let reg_stop = Arc::clone(&reg);
+    let reg_stop = Arc::clone(reg);
     let stop_task = tokio::spawn(async move { reg_stop.stop_system(JITA_SYSTEM_ID).await });
     for _ in 0..100 {
         if reg.system_lifecycle_state(JITA_SYSTEM_ID) == SystemLifecycleState::Stopping {
@@ -2464,7 +2466,7 @@ async fn g3q_r2_p1_03_stale_stopping_flush_epoch_guard_and_closed_fire_and_forge
         SystemLifecycleState::Stopping
     );
 
-    // Replace probes under DB write lock while actor is Stopping (epoch bumps 0 -> 1, Cold receives replacement).
+    // Locked non-empty replace -> readers & DB sync see replacement immediately while Stopping.
     db.with_mut_snapshot(|_| {
         reg.replace_all_scanner_probes_sync(HashMap::from([(
             998_099,
@@ -2472,8 +2474,27 @@ async fn g3q_r2_p1_03_stale_stopping_flush_epoch_guard_and_closed_fire_and_forge
         )]));
         reg.replace_all_moon_probes_sync(vec![make_moon_for_lifecycle_test(998_100, JITA_SYSTEM_ID)]);
     });
+    assert!(reg.get_scanner_probe(998_021).is_none() && reg.get_scanner_probe(998_099).is_some());
+    assert!(reg.snapshot_all_moon_probes().iter().any(|p| p.probe_id == 998_100) && !reg.snapshot_all_moon_probes().iter().any(|p| p.probe_id == 998_022));
+    crate::services::space_probe_scanning::sync_scanner_probes_to_db(&ctx);
+    assert!(ctx.db.with_snapshot(|s| s.sp6_lifecycle.active_scanner_probes.contains_key(&998_099) && !s.sp6_lifecycle.active_scanner_probes.contains_key(&998_021)));
+    // Locked empty wipe -> readers & DB sync see empty immediately while Stopping, and older shutdown cmd is ignored.
+    db.with_mut_snapshot(|_| {
+        reg.replace_all_scanner_probes_sync(HashMap::new());
+        reg.replace_all_moon_probes_sync(Vec::new());
+    });
+    assert!(reg.get_scanner_probe(998_099).is_none() && reg.snapshot_all_moon_probes().is_empty());
+    crate::services::space_probe_scanning::sync_scanner_probes_to_db(&ctx);
+    assert!(ctx.db.with_snapshot(|s| s.sp6_lifecycle.active_scanner_probes.is_empty()));
+    let (st_tx, st_rx) = tokio::sync::oneshot::channel();
+    stop_cmd_tx.try_send(SystemCommand::ReplaceScannerProbes { probes: HashMap::from([(998_021, make_probe_for_lifecycle_test(998_021, JITA_SYSTEM_ID))]), epoch: 1, recover_on_late_shutdown: false, reply: st_tx }).unwrap();
+    db.with_mut_snapshot(|_| {
+        reg.replace_all_scanner_probes_sync(HashMap::from([(998_099, make_probe_for_lifecycle_test(998_099, JITA_SYSTEM_ID))]));
+        reg.replace_all_moon_probes_sync(vec![make_moon_for_lifecycle_test(998_100, JITA_SYSTEM_ID)]);
+    });
 
     stop_block.release();
+    st_rx.await.unwrap();
     assert!(stop_task.await.unwrap());
 
     assert!(
@@ -3153,4 +3174,45 @@ async fn g3q_r9_p1_stopping_view_republish_midpass_epoch_and_recovery_guards() {
     assert_eq!((fb_seq, fb_q), (0, false));
     drop(h_g2); assert!(reg.stop_system(JITA_SYSTEM_ID).await);
     drop(h_b); assert!(reg.stop_system(SYS_B).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dead_live_flush_shutdown_probes_exposes_cold_probes_while_cmd_rx_open() {
+    let db = Arc::new(eve_db::WorldRepository::new_empty());
+    let ctx = crate::router::ServerContext::with_repository(Arc::clone(&db));
+    let reg = &ctx.systems;
+    let h = reg.wake_for_session_arrival_async(JITA_SYSTEM_ID, SessionArrivalWakeReason::Undock).await.unwrap();
+    reg.mutate_scanner_probes_for_system_sync(JITA_SYSTEM_ID, |m| {
+        m.insert(998_801, make_probe_for_lifecycle_test(998_801, JITA_SYSTEM_ID));
+    });
+    reg.push_moon_probe_for_system_sync(make_moon_for_lifecycle_test(998_802, JITA_SYSTEM_ID));
+    h.sim_elapsed_secs_bits.store(1.0_f64.to_bits(), std::sync::atomic::Ordering::SeqCst);
+    let sim_gate = TestGate::new();
+    struct GateRelease(Arc<TestGate>);
+    impl Drop for GateRelease { fn drop(&mut self) { self.0.release(); } }
+    let _sim_rel = GateRelease(Arc::clone(&sim_gate));
+    let sim_hook = Arc::clone(&sim_gate);
+    let sim_lock = Arc::clone(&reg.persisted_system_sim_times_s);
+    let sim_thread = std::thread::spawn(move || { let _w = sim_lock.write().unwrap(); sim_hook.enter_and_wait(); });
+    let sim_wait = Arc::clone(&sim_gate);
+    tokio::task::spawn_blocking(move || sim_wait.wait_until_entered()).await.unwrap();
+    let (s_tx, s_rx) = tokio::sync::oneshot::channel();
+    h.cmd_tx.send(SystemCommand::ShutdownActor { reply: s_tx }).await.unwrap();
+    for _ in 0..200 {
+        let v = h.view();
+        if v.active_scanner_probes.is_empty() && v.active_moon_probes.is_empty() { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(reg.read_systems_slot_map().get(&JITA_SYSTEM_ID).is_some_and(|s| matches!(s, super::lifecycle_sm::SystemLifecycleSlot::Live { .. })));
+    assert!(!h.cmd_tx.is_closed() && h.actor_shutting_down.load(std::sync::atomic::Ordering::Acquire) && h.view().active_scanner_probes.is_empty());
+    assert!(reg.get_scanner_probe(998_801).is_some());
+    assert!(reg.snapshot_all_moon_probes().iter().any(|p| p.probe_id == 998_802));
+    let (_, q, snap) = reg.snapshot_all_scanner_probes_with_seq();
+    assert!(q && snap.contains_key(&998_801));
+    assert!(crate::services::space_probe_scanning::sync_scanner_probes_into_sp6_state(&ctx));
+    assert!(ctx.db.with_snapshot(|s| s.sp6_lifecycle.active_scanner_probes.contains_key(&998_801)));
+    drop(_sim_rel); sim_thread.join().unwrap();
+    let _ = s_rx.await; drop(h);
+    assert!(!reg.stop_system(JITA_SYSTEM_ID).await);
+    assert!(reg.get_scanner_probe(998_801).is_some() && reg.snapshot_all_moon_probes().iter().any(|p| p.probe_id == 998_802));
 }
