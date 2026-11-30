@@ -188,7 +188,7 @@ impl WorldRepository {
                 return Ok(Arc::clone(existing));
             }
         }
-        let active_sqlite_path = self.sqlite_path.as_ref().filter(|p| p.exists());
+        let active_sqlite_path = self.inner.sqlite_path.as_ref().filter(|p| p.exists());
         self.try_with_sqlite_conn(|primary| {
             let _ = primary.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA synchronous = NORMAL;");
             if active_sqlite_path.is_some() {
@@ -215,7 +215,7 @@ impl WorldRepository {
             )
             .map_err(|e| e.to_string())?;
             sqlite_store::apply_migrations(&c)?;
-            if let Ok(rt) = self.auth_runtime.try_read() {
+            if let Ok(rt) = self.inner.auth_runtime.try_read() {
                 let _ = sqlite_store::save_jwt_secret(&c, &rt.jwt_signing_secret);
                 let _ = sqlite_store::replace_auth_runtime_in_sqlite(&mut c, &rt);
             }
@@ -296,7 +296,7 @@ impl WorldRepository {
             .auth_repo_runtime_slot()
             .gateway_jwt_counter
             .fetch_add(1, Ordering::Relaxed);
-        let jti = format!("gwdev-{now_unix}-{user_id}-{}-{seq}", self.instance_id);
+        let jti = format!("gwdev-{now_unix}-{user_id}-{}-{seq}", self.inner.instance_id);
         let mut payload = serde_json::Map::new();
         payload.insert("iss".to_string(), Value::String("https://login.eveonline.com".into()));
         payload.insert("sub".to_string(), Value::String(sub));
@@ -313,7 +313,7 @@ impl WorldRepository {
         let header_b64 = base64url_encode_no_pad(&header_bytes);
         let payload_b64 = base64url_encode_no_pad(&payload_bytes);
         let signing_input = format!("{header_b64}.{payload_b64}");
-        let rt = self.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
+        let rt = self.inner.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
         let sig = hmac_sha256(&rt.jwt_signing_secret, signing_input.as_bytes());
         let sig_b64 = base64url_encode_no_pad(&sig);
         Ok(format!("{signing_input}.{sig_b64}"))
@@ -484,7 +484,7 @@ impl WorldRepository {
             acc.check_active_restriction(now_unix)?;
             drop(guard);
 
-            let rt = self.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
+            let rt = self.inner.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
             let expected_sig = hmac_sha256(&rt.jwt_signing_secret, signing_input.as_bytes());
             let expected_sig_b64 = base64url_encode_no_pad(&expected_sig);
             if !constant_time_eq(sig_b64.as_bytes(), expected_sig_b64.as_bytes()) {
@@ -644,7 +644,7 @@ impl WorldRepository {
             (uid, cid_opt)
         };
 
-        let rt = self.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
+        let rt = self.inner.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
         if let Some(jti) = jti_opt {
             if rt.revoked_jtis.contains(jti) {
                 return Err(DbError::InvalidCredentials);
@@ -678,7 +678,7 @@ impl WorldRepository {
 
     /// Returns a deterministic key identifier (`kid`) for the deployment's SSO JWT signing secret (`ESI-1`).
     pub fn jwt_key_id(&self) -> String {
-        let rt = self.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
+        let rt = self.inner.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
         let digest = sha256_bytes(&rt.jwt_signing_secret);
         base64url_encode_no_pad(&digest[..12])
     }
@@ -712,7 +712,7 @@ impl WorldRepository {
             let _ch = self.select_character_for_user(acc.user_id, character_id)?;
         }
         let code = format!("evomu_pkce_{}", Self::generate_random_salt_hex());
-        let mut rt = self.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
+        let mut rt = self.inner.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
         rt.pkce_codes.insert(
             code.clone(),
             PkceAuthCode {
@@ -742,7 +742,7 @@ impl WorldRepository {
         revoke_old_token_hash: Option<&str>,
     ) -> Result<SsoTokenBundle, DbError> {
         let (jwt_secret, last_auth_now_unix) = {
-            let rt = self.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
+            let rt = self.inner.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
             (rt.jwt_signing_secret, rt.last_auth_now_unix.max(now_unix))
         };
         let header_b64 = base64url_encode_no_pad(br#"{"alg":"HS256","typ":"JWT"}"#);
@@ -810,7 +810,7 @@ impl WorldRepository {
         })
         .map_err(DbError::PersistenceFailure)?;
 
-        let mut rt = self.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
+        let mut rt = self.inner.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
         if let Some(old_hash) = revoke_old_token_hash {
             let Some(old_rec) = rt.refresh_tokens.get_mut(old_hash) else {
                 return Err(DbError::InvalidCredentials);
@@ -864,7 +864,7 @@ impl WorldRepository {
         now_unix: u64,
     ) -> Result<SsoTokenBundle, DbError> {
         let pkce = {
-            let mut rt = self.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
+            let mut rt = self.inner.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
             rt.pkce_codes
                 .remove(code)
                 .ok_or(DbError::InvalidCredentials)?
@@ -922,7 +922,7 @@ impl WorldRepository {
     ) -> Result<SsoTokenBundle, DbError> {
         let token_hash = sqlite_store::refresh_token_digest(refresh_token);
         let rec = {
-            let rt = self.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
+            let rt = self.inner.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
             let r = rt
                 .refresh_tokens
                 .get(&token_hash)
@@ -1020,7 +1020,7 @@ impl WorldRepository {
         }
         let signing_input = format!("{header_b64}.{payload_b64}");
         let claims: SsoTokenClaims = {
-            let rt = self.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
+            let rt = self.inner.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
             let expected_sig = hmac_sha256(&rt.jwt_signing_secret, signing_input.as_bytes());
             let expected_sig_b64 = base64url_encode_no_pad(&expected_sig);
             if !constant_time_eq(sig_b64.as_bytes(), expected_sig_b64.as_bytes()) {
@@ -1092,7 +1092,7 @@ impl WorldRepository {
     pub fn try_revoke_sso_refresh_token(&self, token: &str) -> Result<bool, DbError> {
         let token_hash = sqlite_store::refresh_token_digest(token);
         let (found_refresh, jti_to_revoke, last_auth_now_unix) = {
-            let rt = self.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
+            let rt = self.inner.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
             if let Some(rec) = rt.refresh_tokens.get(&token_hash) {
                 let jti_opt = (!rec.last_access_token_jti.is_empty()).then(|| {
                     (
@@ -1116,7 +1116,7 @@ impl WorldRepository {
             })
             .map_err(DbError::PersistenceFailure)?;
 
-            let mut rt = self.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
+            let mut rt = self.inner.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
             if let Some(rec) = rt.refresh_tokens.get_mut(&token_hash) {
                 rec.revoked = true;
             }
@@ -1146,7 +1146,7 @@ impl WorldRepository {
                         })
                         .map_err(DbError::PersistenceFailure)?;
 
-                        let mut rt = self.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
+                        let mut rt = self.inner.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
                         rt.revoked_jtis.insert(parsed.jti.clone());
                         if parsed.exp > 0 {
                             rt.revoked_jti_expiries.insert(parsed.jti.clone(), parsed.exp);

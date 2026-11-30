@@ -350,7 +350,7 @@ fn test_durable_snapshot_persistence_and_domain_mutations() {
     let checkpoint_tmp_dir = prod_snap_path.with_extension("json.tmp");
     let _ = std::fs::remove_file(&checkpoint_tmp_dir);
     std::fs::create_dir_all(&checkpoint_tmp_dir).unwrap();
-    prod1.pending_wal_records.store(
+    prod1.inner.pending_wal_records.store(
         WAL_CHECKPOINT_INTERVAL - 1,
         std::sync::atomic::Ordering::SeqCst,
     );
@@ -858,7 +858,7 @@ fn test_d4_argon2id_bans_online_lock_and_oauth2_pkce_sso() {
     let none_header = base64url_encode_no_pad(br#"{"alg":"none","typ":"JWT"}"#);
     let none_input = format!("{none_header}.{forged_payload}");
     let none_sig = base64url_encode_no_pad(&hmac_sha256(
-        &repo.auth_runtime.read().unwrap().jwt_signing_secret,
+        &repo.inner.auth_runtime.read().unwrap().jwt_signing_secret,
         none_input.as_bytes(),
     ));
     let none_jwt = format!("{none_input}.{none_sig}");

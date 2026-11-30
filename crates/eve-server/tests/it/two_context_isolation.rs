@@ -830,8 +830,8 @@ async fn two_server_contexts_isolate_bound_ids_and_random_instance_ids() {
     assert!(left.db.instance_id() > 0);
     assert!(right.db.instance_id() > 0);
     assert_ne!(left.db.instance_id(), right.db.instance_id());
-    assert_ne!(left.instance_id as usize, Arc::as_ptr(&left.db) as usize);
-    assert_ne!(right.instance_id as usize, Arc::as_ptr(&right.db) as usize);
+    assert_ne!(left.instance_id as usize, left.db.identity_ptr());
+    assert_ne!(right.instance_id as usize, right.db.identity_ptr());
 
     const CHAR_ID: i64 = 90_000_001;
     const JITA_STATION_ID: i64 = 60_003_760;

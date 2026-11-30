@@ -25,8 +25,8 @@
       "description": "Process-global monotonic ID/sequence counters whose values reach game state or wire messages (#1583 Group C)."
     },
     "D_ambient_scopes": {
-      "zero_required": false,
-      "max_count": 3,
+      "zero_required": true,
+      "max_count": 0,
       "rationale_required": false,
       "description": "Thread-local or task-local ambient scopes altering behaviour or carrying dispatch results (#1583 Group D)."
     },
@@ -316,14 +316,6 @@
     },
     {
       "crate_name": "eve-server",
-      "rel_file": "router/cache_notifications.rs",
-      "symbol": "DISPATCH_STAGED_NOTIFICATIONS",
-      "kind": "task_local",
-      "group": "D_ambient_scopes",
-      "max_count": 1
-    },
-    {
-      "crate_name": "eve-server",
       "rel_file": "router/context.rs",
       "symbol": "CATALOGED_SERVICES",
       "kind": "static_sync",
@@ -348,22 +340,6 @@
       "group": "G_process_wide_allowlist",
       "max_count": 1,
       "rationale": "Diagnostic task-local call ID attached to slow-RPC structured log lines within dispatch."
-    },
-    {
-      "crate_name": "eve-server",
-      "rel_file": "router/dispatch.rs",
-      "symbol": "DISPATCH_TX_ERROR",
-      "kind": "task_local",
-      "group": "D_ambient_scopes",
-      "max_count": 1
-    },
-    {
-      "crate_name": "eve-server",
-      "rel_file": "router/dispatch_active_char.rs",
-      "symbol": "DISPATCH_ACTIVE_CHAR_ID",
-      "kind": "task_local",
-      "group": "D_ambient_scopes",
-      "max_count": 1
     },
     {
       "crate_name": "eve-server",

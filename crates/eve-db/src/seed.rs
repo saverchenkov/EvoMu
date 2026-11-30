@@ -618,7 +618,7 @@ impl WorldRepository {
                     repo.save_snapshot_to_file(p)
                         .expect("Failed to initialize persisted WorldRepository snapshot");
                 }
-                repo.snapshot_path = snapshot_path;
+                repo.set_snapshot_path_on_init(snapshot_path);
             }
             return repo;
         }

@@ -346,28 +346,30 @@ async fn ships_mastery_leave_ship_corvette_mastery_killmarks_repair_simulation_t
         .acquire_online_lock(1, session.session_id.max(1), Some(char_id), true, ctx.now_unix())
         .expect("register online session for CreateNewbieShip notif");
     let _ = ctx.drain_notifications_for_char(char_id);
-    let board_corv = crate::router::cache_notifications::with_staged_dispatch_notifications(
-        &*ctx.pending_notifications,
-        &ctx.notify_tx,
-        async {
-            let out = handle_ships_mastery_and_fitting_ext(
-                &ctx,
-                &mut session,
-                None,
-                "dogmaIM",
-                "CreateNewbieShip",
-                &[PyRep::Integer(rifter2_id), PyRep::Integer(station_id)],
-                &HashMap::new(),
-            )
-            .await;
-            crate::router::cache_notifications::flush_staged_dispatch_notifications(
-                &*ctx.pending_notifications,
-                &ctx.notify_tx,
-            );
-            out
-        },
-    )
-    .await
+    let board_corv = {
+        let scope = std::sync::Arc::new(crate::router::cache_notifications::DispatchScope::new(
+            None,
+            &*ctx.pending_notifications,
+            &ctx.notify_tx,
+        ));
+        let scoped = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope));
+        let out = handle_ships_mastery_and_fitting_ext(
+            &scoped,
+            &mut session,
+            None,
+            "dogmaIM",
+            "CreateNewbieShip",
+            &[PyRep::Integer(rifter2_id), PyRep::Integer(station_id)],
+            &HashMap::new(),
+        )
+        .await;
+        crate::router::cache_notifications::flush_staged_dispatch_notifications(
+            Some(scope.as_ref()),
+            &*scoped.pending_notifications,
+            &scoped.notify_tx,
+        );
+        out
+    }
     .expect("handled")
     .expect("CreateNewbieShip from non-capsule ship must succeed");
     let new_corv_id = board_corv.dict_get("shipID").and_then(PyRep::as_i64).unwrap();
@@ -1457,28 +1459,30 @@ async fn v24_create_newbie_ship_boards_existing_station_corvette_and_emits_typed
 
     // 1. Live V24 2-arg CreateNewbieShip(shipID, stationID) while docked in non-capsule ship
     //    must board the deterministic existing racial corvette in Hangar without spawning duplicates (#1411).
-    let res = crate::router::cache_notifications::with_staged_dispatch_notifications(
-        &*ctx.pending_notifications,
-        &ctx.notify_tx,
-        async {
-            let out = handle_ships_mastery_and_fitting_ext(
-                &ctx,
-                &mut sess,
-                None,
-                "dogmaIM",
-                "CreateNewbieShip",
-                &[PyRep::Integer(freighter_id), PyRep::Integer(station_id)],
-                &kw,
-            )
-            .await;
-            crate::router::cache_notifications::flush_staged_dispatch_notifications(
-                &*ctx.pending_notifications,
-                &ctx.notify_tx,
-            );
-            out
-        },
-    )
-    .await
+    let res = {
+        let scope = std::sync::Arc::new(crate::router::cache_notifications::DispatchScope::new(
+            None,
+            &*ctx.pending_notifications,
+            &ctx.notify_tx,
+        ));
+        let scoped = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope));
+        let out = handle_ships_mastery_and_fitting_ext(
+            &scoped,
+            &mut sess,
+            None,
+            "dogmaIM",
+            "CreateNewbieShip",
+            &[PyRep::Integer(freighter_id), PyRep::Integer(station_id)],
+            &kw,
+        )
+        .await;
+        crate::router::cache_notifications::flush_staged_dispatch_notifications(
+            Some(scope.as_ref()),
+            &*scoped.pending_notifications,
+            &scoped.notify_tx,
+        );
+        out
+    }
     .expect("CreateNewbieShip handled")
     .expect("CreateNewbieShip must board existing Hangar corvette");
 

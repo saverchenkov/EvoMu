@@ -12,7 +12,7 @@ fn tx_fault_plan_restores_before_and_drops_effects_without_poison() {
 
     let effect_count = Arc::new(AtomicUsize::new(0));
     let effect_hook = Arc::clone(&effect_count);
-    repo.register_post_commit_listener(Arc::new(move |_snap, _ch, eff| {
+    repo.register_post_commit_listener(Arc::new(move |_snap, _ch, eff, _scope| {
         effect_hook.fetch_add(eff.notifications.len(), Ordering::SeqCst);
     }));
 

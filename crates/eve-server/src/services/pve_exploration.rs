@@ -202,7 +202,7 @@ pub struct SpewedLootCan {
 #[derive(Default, Serialize, Deserialize)]
 pub struct PveExplorationRegistry {
     #[serde(skip)]
-    pub db_weak: std::sync::Weak<eve_db::WorldRepository>,
+    pub db_weak: eve_db::WeakWorldRepository,
     #[serde(skip)]
     pub current_now_sec: u64,
     pub seeded_systems: BTreeMap<SolarSystemId, bool>,
@@ -254,7 +254,7 @@ pub type HackingSiteRegistry = PveExplorationRegistry;
 pub const PVE_EXPLORATION_NOTE_ID: i64 = -8_200_000_000_000;
 
 pub fn db_pve_key(db: &std::sync::Arc<eve_db::WorldRepository>) -> usize {
-    std::sync::Arc::as_ptr(db) as usize
+    db.identity_ptr()
 }
 
 pub fn ctx_pve_key(ctx: &ServerContext) -> usize {
@@ -273,7 +273,7 @@ fn parse_pve_exploration_reg_from_note(
         },
         None => (PveExplorationRegistry::default(), String::new()),
     };
-    reg.db_weak = std::sync::Arc::downgrade(db);
+    reg.db_weak = db.downgrade();
     reg.current_now_sec = now_unix;
     (reg, orig_json)
 }

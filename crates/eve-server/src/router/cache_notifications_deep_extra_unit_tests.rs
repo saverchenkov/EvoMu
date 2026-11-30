@@ -731,6 +731,7 @@ fn mutants_cov_notification_seq_flag_module_fx_tombstone_and_target_edges() {
         ServerContext::build_macho_notification_packet(1, Some(1), "Dummy", "charid", vec![]);
     for i in 0..MAX_PENDING_NOTIFICATIONS_PER_CHAR {
         push_pending_notification_capped(
+            None,
             &mut queue,
             PendingMachoNotification::new(
                 (i + 1) as u64,
@@ -747,6 +748,7 @@ fn mutants_cov_notification_seq_flag_module_fx_tombstone_and_target_edges() {
     assert_eq!(queue.len(), MAX_PENDING_NOTIFICATIONS_PER_CHAR);
     assert_eq!(queue[0].event, "Ev0");
     push_pending_notification_capped(
+        None,
         &mut queue,
         PendingMachoNotification::new(
             (MAX_PENDING_NOTIFICATIONS_PER_CHAR + 1) as u64,
@@ -1553,8 +1555,8 @@ fn dbless_zero_seq_notifications_receive_monotonic_ids_on_enqueue_and_survive_re
     let n1 = PendingMachoNotification::new(0, char_id, "EvFirst", "charid", vec![], pkt1, raw1, 100);
     let n2 = assemble_pending_notification(0, char_id, Some(1), "EvSecond", "charid", vec![], 200);
 
-    push_or_stage_pending_notification(Some(&pend), Some(&tx), n1, None);
-    push_or_stage_pending_notification(Some(&pend), Some(&tx), n2, None);
+    push_or_stage_pending_notification(None, Some(&pend), Some(&tx), n1, None);
+    push_or_stage_pending_notification(None, Some(&pend), Some(&tx), n2, None);
 
     let drained = pend
         .write()

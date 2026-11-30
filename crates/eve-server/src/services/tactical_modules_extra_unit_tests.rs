@@ -1276,7 +1276,7 @@ async fn activate_tsb_persists_atomically_across_restart_without_checkpoints_and
         let observed_commits: Arc<std::sync::Mutex<Vec<(bool, Option<u64>)>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let obs_clone = Arc::clone(&observed_commits);
-        let listener_id = db.register_post_commit_listener(Arc::new(move |snap, _cs, _eff| {
+        let listener_id = db.register_post_commit_listener(Arc::new(move |snap, _cs, _eff, _scope| {
             obs_clone.lock().unwrap().push((
                 snap.module_active_states.contains(&mod_id),
                 snap.combat_crimewatch_state.tsb_self_penalty_until.get(&ship_id).copied(),

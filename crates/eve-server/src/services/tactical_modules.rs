@@ -264,7 +264,7 @@ pub fn is_clone_vat_bay_active_required(ctx: &ServerContext, ship_id: i64) -> bo
 }
 
 fn db_key_of(ctx: &ServerContext) -> usize { db_ptr_key(&ctx.db) }
-pub(crate) fn db_ptr_key(db: &Arc<eve_db::WorldRepository>) -> usize { Arc::as_ptr(db) as usize }
+pub(crate) fn db_ptr_key(db: &Arc<eve_db::WorldRepository>) -> usize { db.identity_ptr() }
 
 /// Returns the latest Unix expiry timestamp of any active navigation-locking effect or link on `ship_id`.
 pub fn ship_navigation_lock_expiry_unix(ctx: &ServerContext, ship_id: i64) -> u64 {

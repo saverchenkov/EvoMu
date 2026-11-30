@@ -2320,8 +2320,8 @@ fn server_context_scopes_bound_and_fighter_counters_and_random_instance_ids() {
     assert!(left.db.instance_id() > 0);
     assert!(right.db.instance_id() > 0);
     assert_ne!(left.db.instance_id(), right.db.instance_id());
-    assert_ne!(left.instance_id as usize, Arc::as_ptr(&left.db) as usize);
-    assert_ne!(right.instance_id as usize, Arc::as_ptr(&right.db) as usize);
+    assert_ne!(left.instance_id as usize, left.db.identity_ptr());
+    assert_ne!(right.instance_id as usize, right.db.identity_ptr());
 
     let left_clone = left.clone();
     let left_upgraded = left.downgrade().upgrade().expect("live ServerContext upgrade");
@@ -2363,4 +2363,66 @@ fn server_context_isolates_transport_session_and_notification_seq_counters() {
     assert_eq!(right.next_notification_seq_id(), 1);
     assert_eq!(right.db.next_notification_seq_id(), 2);
     assert_eq!(left.next_notification_seq_id(), 5);
+}
+
+#[test]
+fn scoped_server_context_preserves_weak_db_lifetimes_and_identity_ptr() {
+    let ctx = test_ctx();
+    let scope = Arc::new(crate::router::cache_notifications::DispatchScope::new(
+        Some(90_000_001),
+        &*ctx.pending_notifications,
+        &ctx.notify_tx,
+    ));
+    let scoped = ctx.with_dispatch_scope(scope);
+
+    assert!(ctx.dispatch_scope().is_none());
+    assert!(scoped.dispatch_scope().is_some());
+    assert_ne!(
+        Arc::as_ptr(&scoped.db) as usize,
+        Arc::as_ptr(&ctx.db) as usize,
+        "scoped WorldRepository handle uses its own Arc wrapper"
+    );
+    assert_eq!(scoped.db.identity_ptr(), ctx.db.identity_ptr());
+    assert_eq!(
+        crate::services::pve_exploration::db_pve_key(&scoped.db),
+        crate::services::pve_exploration::db_pve_key(&ctx.db)
+    );
+    assert_eq!(
+        crate::services::tactical_modules::db_ptr_key(&scoped.db),
+        crate::services::tactical_modules::db_ptr_key(&ctx.db)
+    );
+
+    let weak_ctx_from_scoped = scoped.downgrade();
+    let weak_pve_db = crate::services::pve_exploration::with_pve_exploration_reg_db(
+        &scoped.db,
+        scoped.now_unix(),
+        |reg| reg.db_weak.clone(),
+    );
+    drop(scoped);
+
+    let upgraded_ctx = weak_ctx_from_scoped
+        .upgrade()
+        .expect("ServerContextWeak taken from scoped ServerContext must survive while root ctx lives");
+    assert!(
+        upgraded_ctx.dispatch_scope().is_none(),
+        "upgraded ServerContextWeak must return unscoped handle without retaining RPC DispatchScope"
+    );
+    assert_eq!(upgraded_ctx.db.identity_ptr(), ctx.db.identity_ptr());
+    let upgraded_pve_db = weak_pve_db
+        .upgrade()
+        .expect("PveExplorationRegistry::db_weak taken from scoped WorldRepository must survive while root ctx lives");
+    assert!(upgraded_pve_db.dispatch_scope().is_none());
+    assert_eq!(upgraded_pve_db.identity_ptr(), ctx.db.identity_ptr());
+    drop(upgraded_ctx);
+    drop(upgraded_pve_db);
+    drop(ctx);
+
+    assert!(
+        weak_ctx_from_scoped.upgrade().is_none(),
+        "ServerContextWeak must expire once root ServerContext and shared repos drop"
+    );
+    assert!(
+        weak_pve_db.upgrade().is_none(),
+        "WeakWorldRepository must expire once root WorldRepository drops"
+    );
 }

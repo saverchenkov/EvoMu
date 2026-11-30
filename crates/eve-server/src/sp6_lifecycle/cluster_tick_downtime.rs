@@ -478,6 +478,7 @@ fn finalize_safe_logoff_sessions_inner<F>(
     // the player's `macho_listener` observes `OnSafeLogoffActivated` in `pending_notifications`
     // and `notify_tx` before clearing `session.character_id = None` (#1360, #1386).
     crate::router::cache_notifications::flush_staged_dispatch_notifications(
+        ctx.dispatch_scope(),
         &*ctx.pending_notifications,
         &ctx.notify_tx,
     );

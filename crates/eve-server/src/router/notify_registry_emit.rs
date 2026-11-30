@@ -3,7 +3,8 @@
 #![forbid(unsafe_code)]
 
 use crate::router::cache_notifications::{
-    push_or_stage_pending_notification, PendingMachoNotification,
+    dispatch_scope_from_db, push_or_stage_pending_notification, DispatchScope,
+    PendingMachoNotification,
 };
 #[cfg(any(test, feature = "testkit"))]
 use crate::router::notify_registry::assert_registered_entry_shape;
@@ -32,6 +33,7 @@ pub fn emit_typed_char_core<N: TypedNotification>(
     }
     let now_ft = db.clock().now_blueos_filetime_ticks();
     build_and_push_typed_notification(
+        dispatch_scope_from_db(db),
         db.next_notification_seq_id(),
         pending_notifications,
         notify_tx,
@@ -64,6 +66,7 @@ pub fn emit_typed_char_with_db<N: TypedNotification>(
 /// using the standard router [`push_pending_notification_capped`] queue bound.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_typed_target_to_char_with_id_type<N: TypedNotification>(
+    scope: Option<&DispatchScope>,
     seq_id: u64,
     pending_notifications: Option<&dyn AnyRwLock<HashMap<i64, Vec<PendingMachoNotification>>>>,
     notify_tx: Option<&broadcast::Sender<(i64, PendingMachoNotification)>>,
@@ -74,6 +77,7 @@ pub fn emit_typed_target_to_char_with_id_type<N: TypedNotification>(
     notif: N,
 ) {
     build_and_push_typed_notification(
+        scope,
         seq_id,
         pending_notifications,
         notify_tx,
@@ -90,6 +94,7 @@ pub fn emit_typed_target_to_char_with_id_type<N: TypedNotification>(
 /// with an explicit FIFO queue bound (used by lifecycle hooks retaining a 512-entry bound).
 #[allow(clippy::too_many_arguments)]
 pub fn emit_typed_target_to_char_capped<N: TypedNotification>(
+    scope: Option<&DispatchScope>,
     seq_id: u64,
     pending_notifications: Option<&dyn AnyRwLock<HashMap<i64, Vec<PendingMachoNotification>>>>,
     notify_tx: Option<&broadcast::Sender<(i64, PendingMachoNotification)>>,
@@ -101,6 +106,7 @@ pub fn emit_typed_target_to_char_capped<N: TypedNotification>(
     notif: N,
 ) {
     build_and_push_typed_notification(
+        scope,
         seq_id,
         pending_notifications,
         notify_tx,
@@ -153,6 +159,7 @@ pub fn emit_typed_to_fleet_members_core<N: TypedNotification>(
             scene_scope,
         };
         push_or_stage_pending_notification(
+            dispatch_scope_from_db(db),
             pending_notifications,
             notify_tx,
             pending,
@@ -215,6 +222,7 @@ pub fn emit_typed_to_solar_system_in_space_core<N: TypedNotification>(
             ),
         };
         push_or_stage_pending_notification(
+            dispatch_scope_from_db(db),
             Some(pending_notifications),
             Some(notify_tx),
             pending,
@@ -376,6 +384,7 @@ pub fn build_pending_registered_notification(
 #[track_caller]
 #[allow(clippy::too_many_arguments)]
 fn build_and_push_typed_notification<N: TypedNotification>(
+    scope: Option<&DispatchScope>,
     seq_id: u64,
     pending_notifications: Option<&dyn AnyRwLock<HashMap<i64, Vec<PendingMachoNotification>>>>,
     notify_tx: Option<&broadcast::Sender<(i64, PendingMachoNotification)>>,
@@ -398,6 +407,7 @@ fn build_and_push_typed_notification<N: TypedNotification>(
         notif,
     );
     push_or_stage_pending_notification(
+        scope,
         pending_notifications,
         notify_tx,
         pending,

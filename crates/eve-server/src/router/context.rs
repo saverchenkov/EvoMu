@@ -56,6 +56,7 @@ pub struct ServerContext {
     pub systems: Arc<SystemRegistry>,
     pub living_world: Arc<LivingWorldDirector>,
     pub quasar_gateway: Arc<crate::quasar_gateway::PublicGatewayRouter>,
+    pub(crate) root_quasar_gateway: Option<Arc<crate::quasar_gateway::PublicGatewayRouter>>,
     pub cataloged_services: Arc<HashSet<String>>,
     pub quasar_domains: Arc<HashSet<String>>,
     pub rpc_registry: Arc<crate::router::rpc_registry::RpcRegistry>,
@@ -86,6 +87,7 @@ pub struct ServerContext {
     pub invention_roll_override: Arc<RankedRwLock<Option<f64>, RANK_LEAF>>,
     pub mechanic_rng: Arc<crate::rng::MechanicRng>, // seeded test RNG: shared with `systems`; OS CSPRNG unless seeded
     pub crimewatch: Arc<crate::combat::crimewatch::CrimeWatchLock>,
+    pub(crate) root_crimewatch: Option<Arc<crate::combat::crimewatch::CrimeWatchLock>>,
     pub(crate) combat_ephemeral: Arc<RankedRwLock<crate::services::combat_crimewatch::CombatRuntimeState, RANK_LEAF>>,
     pub(crate) active_fuel_reserves: Arc<crate::services::tactical_modules::ActiveFuelReserveTracker>,
     pub feature_flags: Arc<RwLock<crate::config::FeatureFlagsConfig>>,
@@ -145,7 +147,7 @@ pub struct ServerContext {
 pub(crate) struct ServerContextWeak {
     instance_id: u64,
     sde: std::sync::Weak<SdeRegistry>,
-    db: std::sync::Weak<WorldRepository>,
+    db: eve_db::WeakWorldRepository,
     clock: std::sync::Weak<RankedRwLock<Arc<dyn eve_db::ServerClock>, RANK_CLOCK>>,
     systems: std::sync::Weak<SystemRegistry>,
     living_world: std::sync::Weak<LivingWorldDirector>,
@@ -229,6 +231,7 @@ impl ServerContextWeak {
             systems: self.systems.upgrade()?,
             living_world: self.living_world.upgrade()?,
             quasar_gateway: self.quasar_gateway.upgrade()?,
+            root_quasar_gateway: None,
             cataloged_services: self.cataloged_services.upgrade()?,
             quasar_domains: self.quasar_domains.upgrade()?,
             rpc_registry: self.rpc_registry.upgrade()?,
@@ -254,6 +257,7 @@ impl ServerContextWeak {
             invention_roll_override: self.invention_roll_override.upgrade()?,
             mechanic_rng: self.mechanic_rng.upgrade()?,
             crimewatch: self.crimewatch.upgrade()?,
+            root_crimewatch: None,
             combat_ephemeral: self.combat_ephemeral.upgrade()?,
             active_fuel_reserves: self.active_fuel_reserves.upgrade()?,
             feature_flags: self.feature_flags.upgrade()?,
@@ -427,17 +431,60 @@ impl ServerContext {
         self.db.next_notification_seq_id()
     }
 
+    /// Returns a cloned [`ServerContext`] handle bound to an explicit per-RPC [`DispatchScope`]
+    /// (`#1583`).
+    pub fn with_dispatch_scope(
+        &self,
+        scope: Arc<crate::router::cache_notifications::DispatchScope>,
+    ) -> Self {
+        let mut cloned = self.clone();
+        let root_quasar = self
+            .root_quasar_gateway
+            .as_ref()
+            .unwrap_or(&self.quasar_gateway);
+        let root_cw = self
+            .root_crimewatch
+            .as_ref()
+            .unwrap_or(&self.crimewatch);
+        cloned.root_quasar_gateway = Some(Arc::clone(root_quasar));
+        cloned.root_crimewatch = Some(Arc::clone(root_cw));
+        let scoped_db = Arc::new(
+            self.db
+                .with_dispatch_scope(scope as Arc<dyn eve_db::DispatchTxScope>),
+        );
+        cloned.db = Arc::clone(&scoped_db);
+        cloned.quasar_gateway = Arc::new(root_quasar.with_db(Arc::clone(&scoped_db)));
+        cloned.crimewatch = Arc::new(root_cw.with_db(Arc::clone(&scoped_db)));
+        cloned
+    }
+
+    /// Returns the active per-RPC [`DispatchScope`] bound to this [`ServerContext`], if any.
+    pub fn dispatch_scope(&self) -> Option<&crate::router::cache_notifications::DispatchScope> {
+        crate::router::cache_notifications::dispatch_scope_from_db(&self.db)
+    }
+
+    /// Updates the active character ID inside the bound [`DispatchScope`], if one is active.
+    pub fn set_active_dispatch_char(&self, char_id: Option<i64>) {
+        if let Some(scope) = self.dispatch_scope() {
+            scope.set_active_char_id(char_id);
+        }
+    }
+
     /// Creates a non-owning weak handle referencing all shared runtime state on this `ServerContext`
     /// (`RFC-1 E-4`, `#839`, `#919`).
     pub(crate) fn downgrade(&self) -> ServerContextWeak {
         ServerContextWeak {
             instance_id: self.instance_id,
             sde: Arc::downgrade(&self.sde),
-            db: Arc::downgrade(&self.db),
+            db: self.db.downgrade(),
             clock: Arc::downgrade(&self.clock),
             systems: Arc::downgrade(&self.systems),
             living_world: Arc::downgrade(&self.living_world),
-            quasar_gateway: Arc::downgrade(&self.quasar_gateway),
+            quasar_gateway: Arc::downgrade(
+                self.root_quasar_gateway
+                    .as_ref()
+                    .unwrap_or(&self.quasar_gateway),
+            ),
             cataloged_services: Arc::downgrade(&self.cataloged_services),
             quasar_domains: Arc::downgrade(&self.quasar_domains),
             rpc_registry: Arc::downgrade(&self.rpc_registry),
@@ -462,7 +509,7 @@ impl ServerContext {
             active_moon_probes: Arc::downgrade(&self.active_moon_probes),
             invention_roll_override: Arc::downgrade(&self.invention_roll_override),
             mechanic_rng: Arc::downgrade(&self.mechanic_rng),
-            crimewatch: Arc::downgrade(&self.crimewatch),
+            crimewatch: Arc::downgrade(self.root_crimewatch.as_ref().unwrap_or(&self.crimewatch)),
             combat_ephemeral: Arc::downgrade(&self.combat_ephemeral),
             active_fuel_reserves: Arc::downgrade(&self.active_fuel_reserves),
             feature_flags: Arc::downgrade(&self.feature_flags),
@@ -535,7 +582,7 @@ impl ServerContext {
         let (notify_tx, _) = tokio::sync::broadcast::channel(256);
         let instance_id = loop {
             let id = eve_db::generate_non_zero_u64_id();
-            if id as usize != Arc::as_ptr(&db) as usize {
+            if id as usize != db.identity_ptr() {
                 break id;
             }
         };
@@ -614,6 +661,7 @@ impl ServerContext {
             systems,
             living_world: Arc::new(LivingWorldDirector::new()),
             quasar_gateway,
+            root_quasar_gateway: None,
             cataloged_services,
             quasar_domains,
             rpc_registry,
@@ -641,6 +689,7 @@ impl ServerContext {
             invention_roll_override,
             mechanic_rng,
             crimewatch,
+            root_crimewatch: None,
             combat_ephemeral,
             active_fuel_reserves,
             feature_flags: Arc::new(RwLock::new(crate::config::FeatureFlagsConfig::default())),
@@ -872,12 +921,23 @@ impl ServerContext {
         crate::services::quasar_cosmetics_live::install_macho_notify_sink(&ctx);
         {
             let ctx_weak = ctx.downgrade();
+            let ctx_weak_legacy = ctx_weak.clone();
+            let db_sink: crate::quasar_gateway::UiViewActivatedDbSink =
+                Arc::new(move |db, session, view_name| {
+                    if let Some(ctx) = ctx_weak.upgrade() {
+                        ctx.handle_quasar_ui_view_activated_with_db(db, session, view_name);
+                    }
+                });
             let sink: crate::quasar_gateway::UiViewActivatedSink =
                 Arc::new(move |session, view_name| {
-                    if let Some(ctx) = ctx_weak.upgrade() {
+                    if let Some(ctx) = ctx_weak_legacy.upgrade() {
                         ctx.handle_quasar_ui_view_activated(session, view_name);
                     }
                 });
+            *ctx.quasar_gateway
+                .ui_view_activated_db_sink
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = Some(db_sink);
             *ctx.quasar_gateway
                 .ui_view_activated_sink
                 .write()
@@ -886,7 +946,6 @@ impl ServerContext {
         super::startup_seeds::run_startup_global_seeds(&ctx);
         ctx.install_tx_post_commit_listener();
         ctx.wire_module_deactivation_hook();
-        crate::router::dispatch::ensure_dispatch_tx_hooks_installed(&ctx.db);
         ctx
     }
 
@@ -1483,6 +1542,15 @@ impl ServerContext {
         session: &eve_machonet::SessionState,
         view_unique_name: &str,
     ) {
+        self.handle_quasar_ui_view_activated_with_db(&self.db, session, view_unique_name);
+    }
+
+    pub fn handle_quasar_ui_view_activated_with_db(
+        &self,
+        db: &eve_db::WorldRepository,
+        session: &eve_machonet::SessionState,
+        view_unique_name: &str,
+    ) {
         let clears_ballpark = matches!(
             view_unique_name.trim().to_ascii_lowercase().as_str(),
             "hangar" | "station" | "charsel" | "charactercreation" | "login" | "dockpanelview"
@@ -1493,7 +1561,7 @@ impl ServerContext {
         let Some(uid) = session.user_id else {
             return;
         };
-        let Some(os) = self.db.get_online_session(uid) else {
+        let Some(os) = db.get_online_session(uid) else {
             return;
         };
         let Some(cid) = os.character_id else {
@@ -1502,7 +1570,7 @@ impl ServerContext {
         if session.character_id != Some(cid) {
             return;
         }
-        let docked_in_structure = self.db.with_snapshot(|s| {
+        let docked_in_structure = db.with_snapshot(|s| {
             s.characters.get(&cid).is_some_and(|c| {
                 c.user_id == uid && c.station_id.is_none() && c.structure_id.is_some()
             })

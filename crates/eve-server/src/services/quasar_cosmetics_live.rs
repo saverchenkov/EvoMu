@@ -335,13 +335,14 @@ pub fn enabled_cosmetics_dict_from_snapshot(snap: &WorldStateSnapshot, ship_id: 
 /// Wires `ServerContext`'s MachoNet notification queue into `PublicGatewayRouter` so Quasar
 /// cosmetic handlers can broadcast `OnShipCosmeticChanged` and `OnShipCosmeticsChanged`.
 pub fn install_macho_notify_sink(ctx: &crate::router::ServerContext) {
-    let db_w = Arc::downgrade(&ctx.db);
+    let db_w = ctx.db.downgrade();
     let pend_w = Arc::downgrade(&ctx.pending_notifications);
     let ntx = ctx.notify_tx.clone();
     let db_sink: MachoNotifyDbSink = Arc::new(move |db, target, event, id_type, args| {
         let Some(pend) = pend_w.upgrade() else {
             return;
         };
+        let scope = crate::router::cache_notifications::dispatch_scope_from_db(db);
         let recipients: Vec<(i64, Option<u64>)> = db.with_snapshot(|snap| {
             let mut out = Vec::new();
             let is_online = |cid: i64, uid: u64| {
@@ -369,7 +370,7 @@ pub fn install_macho_notify_sink(ctx: &crate::router::ServerContext) {
             out
         });
         let now_ft = (db.clock().now_unix_secs() as i64 + 11_644_473_600) * 10_000_000;
-        let mut queues = pend.write().unwrap_or_else(|e| e.into_inner());
+        let mut unstaged = Vec::new();
         for (cid, uid) in recipients {
             let Some(notif) = crate::router::notify_registry::build_pending_registered_notification(
                 db.next_notification_seq_id(),
@@ -382,12 +383,26 @@ pub fn install_macho_notify_sink(ctx: &crate::router::ServerContext) {
             ) else {
                 continue;
             };
-            let q = queues.entry(cid).or_default();
-            if q.len() >= 512 {
-                q.remove(0);
+            if !crate::router::cache_notifications::try_stage_dispatch_notification(
+                scope,
+                Some(&*pend),
+                Some(&ntx),
+                &notif,
+                Some(512),
+            ) {
+                unstaged.push((cid, notif));
             }
-            q.push(notif.clone());
-            let _ = ntx.send((cid, notif));
+        }
+        if !unstaged.is_empty() {
+            let mut queues = pend.write().unwrap_or_else(|e| e.into_inner());
+            for (cid, notif) in unstaged {
+                let q = queues.entry(cid).or_default();
+                if q.len() >= 512 {
+                    q.remove(0);
+                }
+                q.push(notif.clone());
+                let _ = ntx.send((cid, notif));
+            }
         }
     });
     let db_sink_legacy = Arc::clone(&db_sink);

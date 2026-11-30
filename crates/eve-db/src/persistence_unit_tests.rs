@@ -291,14 +291,14 @@ fn snapshot_wal_fault_injection_torn_tail_and_checkpoint_compaction() {
             snap.next_entity_id = 200_000_000 + i as i64;
         });
     }
-    assert_eq!(repo.pending_wal_records.load(Ordering::SeqCst), 0);
+    assert_eq!(repo.inner.pending_wal_records.load(Ordering::SeqCst), 0);
     assert!(!wal_path.exists());
 
     // Append one more WAL delta, then append a torn trailing line and reload
     repo.with_mut_snapshot(|snap| {
         snap.next_entity_id = 200_009_999;
     });
-    assert_eq!(repo.pending_wal_records.load(Ordering::SeqCst), 1);
+    assert_eq!(repo.inner.pending_wal_records.load(Ordering::SeqCst), 1);
     {
         use std::io::Write as _;
         let mut f = std::fs::OpenOptions::new()
@@ -333,7 +333,7 @@ fn snapshot_wal_fault_injection_torn_tail_and_checkpoint_compaction() {
 
     // Clean WAL and test save_to_sqlite
     let _ = std::fs::remove_file(&wal_path);
-    repo.pending_wal_records.store(0, Ordering::SeqCst);
+    repo.inner.pending_wal_records.store(0, Ordering::SeqCst);
     repo.save_to_sqlite(&sqlite_out).expect("save_to_sqlite");
     let sql_repo =
         WorldRepository::new_empty_with_snapshot_path(Some(sqlite_out.clone())).expect("open sqlite");
@@ -397,7 +397,7 @@ fn noop_mut_snapshot_skips_wal_and_skill_tick_emits_incremental_delta() {
         !wal_path.exists(),
         "no-op mut snapshot calls must not create or append to .json.wal"
     );
-    assert_eq!(repo.pending_wal_records.load(Ordering::SeqCst), 0);
+    assert_eq!(repo.inner.pending_wal_records.load(Ordering::SeqCst), 0);
     assert_eq!(repo.with_snapshot(|s| s.wal_seq), seq_before);
     assert_eq!(repo.state_epoch(), epoch_before);
 
@@ -449,7 +449,7 @@ fn persistence_auth_prune_wal_skip_and_missing_snapshot_fallback() {
     {
         let repo = WorldRepository::open_sqlite(&db_path).expect("open_sqlite");
         {
-            let mut rt = repo.auth_runtime.write().unwrap();
+            let mut rt = repo.inner.auth_runtime.write().unwrap();
             rt.revoked_jtis.insert("jti-exp-1".into());
             rt.revoked_jti_expiries.insert("jti-exp-1".into(), 100);
             rt.revoked_jtis.insert("jti-keep-1".into());
@@ -485,7 +485,7 @@ fn persistence_auth_prune_wal_skip_and_missing_snapshot_fallback() {
         }
         let pruned = repo.prune_expired_auth_runtime(1_000);
         assert!(pruned >= 2);
-        let rt = repo.auth_runtime.read().unwrap();
+        let rt = repo.inner.auth_runtime.read().unwrap();
         assert!(rt.revoked_jtis.contains("jti-keep-1"));
         assert!(!rt.revoked_jtis.contains("jti-exp-1"));
         assert!(rt.refresh_tokens.contains_key("tok-keep"));
@@ -768,8 +768,8 @@ fn w5a_p2_0c_closure_panic_catch_unwind_rolls_back_snapshot_and_bumps_counter() 
     assert_eq!(repo.state_epoch(), st_before);
     assert_eq!(repo.with_snapshot(|s| s.next_entity_id), orig_next_id);
     assert_eq!(repo.with_snapshot(|s| s.characters[&cid].balance), orig_bal);
-    assert!(!repo.published.is_poisoned(), "published RwLock must not be poisoned");
-    assert!(!repo.writer.is_poisoned(), "writer Mutex must not be poisoned");
+    assert!(!repo.inner.published.is_poisoned(), "published RwLock must not be poisoned");
+    assert!(!repo.inner.writer.is_poisoned(), "writer Mutex must not be poisoned");
 }
 
 #[test]
@@ -949,55 +949,98 @@ fn w5a_p2_0e_fail_closed_loader_quarantine_unreadable_finite_floats_and_serde_de
 
 #[test]
 fn issue_874_tx_error_hooks_poison_short_circuit_and_next_entity_id_monotonicity() {
-    thread_local! {
-        static RECORDED_TX_ERRORS: std::cell::RefCell<Vec<String>> =
-            const { std::cell::RefCell::new(Vec::new()) };
-        static POISON_MSG: std::cell::RefCell<Option<String>> =
-            const { std::cell::RefCell::new(None) };
+    #[derive(Default)]
+    struct TestDispatchTxScope {
+        tag: &'static str,
+        recorded_tx_errors: std::sync::Mutex<Vec<String>>,
+        poison_msg: std::sync::Mutex<Option<String>>,
     }
-    fn test_record_hook(err: &TxError) {
-        RECORDED_TX_ERRORS.with(|v| v.borrow_mut().push(err.to_string()));
+    impl crate::DispatchTxScope for TestDispatchTxScope {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn check_tx_poisoned(&self) -> Option<String> {
+            self.poison_msg.lock().unwrap().clone()
+        }
+        fn record_tx_error(&self, err: &TxError) {
+            self.recorded_tx_errors.lock().unwrap().push(err.to_string());
+        }
     }
-    fn test_poison_hook() -> Option<String> {
-        POISON_MSG.with(|m| m.borrow().clone())
-    }
-    fn ignored_record_hook(_err: &TxError) {
-        RECORDED_TX_ERRORS.with(|v| v.borrow_mut().push("unexpected overwrite".into()));
-    }
-    fn ignored_poison_hook() -> Option<String> {
-        Some("unexpected poison overwrite".into())
-    }
-
-    RECORDED_TX_ERRORS.with(|v| v.borrow_mut().clear());
-    POISON_MSG.with(|m| *m.borrow_mut() = None);
 
     let dir = std::env::temp_dir();
     let db_path = dir.join(format!("evomu_issue_874_hooks_{}.sqlite", std::process::id()));
     let _ = std::fs::remove_file(&db_path);
     let repo = WorldRepository::open_sqlite(&db_path).expect("open_sqlite");
     let repo_other = WorldRepository::new_empty();
-    assert!(!repo.has_tx_error_hook());
-    assert!(!repo.has_tx_poison_check_hook());
-    repo.install_tx_hooks_if_unset(test_record_hook, test_poison_hook);
-    repo.install_tx_hooks_if_unset(ignored_record_hook, ignored_poison_hook);
-    assert!(repo.has_tx_error_hook());
-    assert!(repo.has_tx_poison_check_hook());
-    assert!(!repo_other.has_tx_error_hook());
-    assert!(!repo_other.has_tx_poison_check_hook());
+    let scope = std::sync::Arc::new(TestDispatchTxScope {
+        tag: "rpc_a",
+        ..Default::default()
+    });
+    let scope_b = std::sync::Arc::new(TestDispatchTxScope {
+        tag: "rpc_b",
+        ..Default::default()
+    });
+    assert!(repo.dispatch_scope().is_none());
+    assert!(repo_other.dispatch_scope().is_none());
+
+    let seen_listener_tags: std::sync::Arc<std::sync::Mutex<Vec<Option<&'static str>>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_listener_tags_c = std::sync::Arc::clone(&seen_listener_tags);
+    repo.register_post_commit_listener(std::sync::Arc::new(move |_snap, _ch, _eff, tx_scope| {
+        let tag = tx_scope
+            .and_then(|s| s.as_any().downcast_ref::<TestDispatchTxScope>())
+            .map(|s| s.tag);
+        seen_listener_tags_c.lock().unwrap().push(tag);
+    }));
+
+    let scoped = repo.with_dispatch_scope(std::sync::Arc::clone(&scope) as _);
+    assert!(repo.dispatch_scope().is_none());
+    assert!(scoped.dispatch_scope().is_some());
+    assert_eq!(scoped.identity_ptr(), repo.identity_ptr());
+
+    // WeakWorldRepository downgrades `inner` (not the scoped handle) and upgrades unscoped.
+    let weak = scoped.downgrade();
+    drop(scoped);
+    let upgraded = weak.upgrade().expect("weak ref survives while root repo lives");
+    assert!(upgraded.dispatch_scope().is_none());
+    assert_eq!(upgraded.identity_ptr(), repo.identity_ptr());
+    drop(upgraded);
+
+    let scoped = repo.with_dispatch_scope(std::sync::Arc::clone(&scope) as _);
+    let scoped_b = repo.with_dispatch_scope(std::sync::Arc::clone(&scope_b) as _);
+
+    // PostCommitListener receives explicit Some(scope) vs None without ambient task_locals.
+    let _: () = scoped
+        .tx("scoped_listener_tx", |ctx| {
+            ctx.snap.char_notes.insert((90_000_001, 100), "scoped".into());
+            Ok::<_, DbError>(())
+        })
+        .unwrap();
+    let _: () = repo
+        .tx("unscoped_listener_tx", |ctx| {
+            ctx.snap.char_notes.insert((90_000_001, 101), "unscoped".into());
+            Ok::<_, DbError>(())
+        })
+        .unwrap();
+    assert_eq!(
+        *seen_listener_tags.lock().unwrap(),
+        vec![Some("rpc_a"), None]
+    );
 
     // 1. User business errors inside `try_with_mut_snapshot` must NOT trigger `record_tx_error`.
-    let user_err: Result<(), String> = repo.try_with_mut_snapshot(|snap| {
+    let user_err: Result<(), String> = scoped.try_with_mut_snapshot(|snap| {
         snap.char_notes.insert((90_000_001, 2), "rolled back user err".into());
         Err("business validation rejected".to_string())
     });
     assert_eq!(user_err.unwrap_err(), "business validation rejected");
     assert!(
-        RECORDED_TX_ERRORS.with(|v| v.borrow().is_empty()),
+        scope.recorded_tx_errors.lock().unwrap().is_empty(),
         "user closure errors must not record a TxError poison (#874)"
     );
     assert!(!repo.with_snapshot(|s| s.char_notes.contains_key(&(90_000_001, 2))));
 
-    // 2. Persist failure inside `try_with_mut_snapshot` triggers `record_tx_error` and never reuses allocated entity IDs.
+    // 2. Persist failure inside `try_with_mut_snapshot` triggers `record_tx_error` only on `scope`
+    //    and never reuses allocated entity IDs.
     let pre_fail_id = repo.with_snapshot(|s| s.next_entity_id);
     repo.with_sqlite_conn(|conn| {
         conn.execute_batch(
@@ -1006,7 +1049,7 @@ fn issue_874_tx_error_hooks_poison_short_circuit_and_next_entity_id_monotonicity
         .unwrap();
     });
     let mut allocated_during_fail = 0i64;
-    let persist_err: Result<(), String> = repo.try_with_mut_snapshot(|snap| {
+    let persist_err: Result<(), String> = scoped.try_with_mut_snapshot(|snap| {
         snap.next_entity_id += 1;
         allocated_during_fail = snap.next_entity_id;
         snap.char_notes.insert((90_000_001, 3), "must rollback".into());
@@ -1014,25 +1057,26 @@ fn issue_874_tx_error_hooks_poison_short_circuit_and_next_entity_id_monotonicity
     });
     assert!(persist_err.is_err());
     assert_eq!(
-        RECORDED_TX_ERRORS.with(|v| v.borrow().len()),
+        scope.recorded_tx_errors.lock().unwrap().len(),
         1,
-        "persist failure in try_with_mut_snapshot must notify tx error hook (#874)"
+        "persist failure in try_with_mut_snapshot must notify dispatch scope (#874)"
     );
+    assert!(scope_b.recorded_tx_errors.lock().unwrap().is_empty());
     assert!(!repo.with_snapshot(|s| s.char_notes.contains_key(&(90_000_001, 3))));
-    let post_fail_id = repo.entity_ids.current();
+    let post_fail_id = repo.inner.entity_ids.current();
     assert!(
         post_fail_id >= allocated_during_fail && post_fail_id > pre_fail_id,
         "entity ID allocator must never reuse IDs from rolled-back try_with_mut_snapshot (pre={pre_fail_id}, alloc={allocated_during_fail}, post={post_fail_id})"
     );
 
-    // 3. When poison hook returns `Some(...)`, subsequent writes abort before running their closure
-    //    on `repo`, while `repo_other` (no hooks installed) continues committing cleanly.
+    // 3. When poison check returns `Some(...)` for `scope`, subsequent writes abort before running
+    //    their closure on `scoped`, while `scoped_b`, unscoped `repo`, and `repo_other` commit cleanly.
     repo.with_sqlite_conn(|conn| {
         conn.execute_batch("DROP TRIGGER abort_notes_ins;").unwrap();
     });
-    POISON_MSG.with(|m| *m.borrow_mut() = Some("abort_note_persist".into()));
+    *scope.poison_msg.lock().unwrap() = Some("abort_note_persist".into());
     let mut closure_ran = false;
-    let poisoned_res: Result<(), String> = repo.try_with_mut_snapshot(|snap| {
+    let poisoned_res: Result<(), String> = scoped.try_with_mut_snapshot(|snap| {
         closure_ran = true;
         snap.char_notes.insert((90_000_001, 4), "must not run".into());
         Ok(())
@@ -1040,22 +1084,34 @@ fn issue_874_tx_error_hooks_poison_short_circuit_and_next_entity_id_monotonicity
     assert!(!closure_ran, "poisoned tx must short-circuit before running closure");
     assert!(poisoned_res.unwrap_err().contains("abort_note_persist"));
     assert!(!repo.with_snapshot(|s| s.char_notes.contains_key(&(90_000_001, 4))));
+    scoped_b
+        .try_with_mut_snapshot(|snap| -> Result<(), String> {
+            snap.char_notes.insert((90_000_001, 6), "other scope unaffected".into());
+            Ok(())
+        })
+        .expect("sibling dispatch scope on same repo must not inherit poison");
+    assert_eq!(
+        repo.with_snapshot(|s| s.char_notes.get(&(90_000_001, 6)).cloned()),
+        Some("other scope unaffected".to_string())
+    );
     repo_other
         .try_with_mut_snapshot(|snap| -> Result<(), String> {
             snap.char_notes.insert((90_000_001, 5), "other repo unaffected".into());
             Ok(())
         })
-        .expect("repo_other must not inherit repo's poison hook");
+        .expect("repo_other must not inherit scoped poison");
     assert_eq!(
         repo_other.with_snapshot(|s| s.char_notes.get(&(90_000_001, 5)).cloned()),
         Some("other repo unaffected".to_string())
     );
-    repo.set_tx_error_hook(None);
-    repo.set_tx_poison_check_hook(None);
-    assert!(!repo.has_tx_error_hook());
-    assert!(!repo.has_tx_poison_check_hook());
 
+    drop(scoped_b);
+    drop(scoped);
     drop(repo);
+    assert!(
+        weak.upgrade().is_none(),
+        "WeakWorldRepository must return None after all strong refs drop"
+    );
     let _ = std::fs::remove_file(&db_path);
 }
 

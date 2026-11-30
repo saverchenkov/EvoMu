@@ -225,7 +225,7 @@ fn verify_quasar_bearer_jwt_full_sso_vs_reassigned_or_nonpositive_character() {
     let repo = WorldRepository::with_demo_seed();
     let secret = [0x77u8; 32];
     repo.set_jwt_signing_secret(&secret).unwrap();
-    let signing_key = repo.auth_runtime.read().unwrap().jwt_signing_secret;
+    let signing_key = repo.inner.auth_runtime.read().unwrap().jwt_signing_secret;
 
     let alice_uid = repo.provision_player_account("alice_sso", "pw-alice");
     let bob_uid = repo.provision_player_account("bob_sso", "pw-bob");
@@ -311,7 +311,7 @@ fn verify_quasar_bearer_jwt_full_sso_vs_reassigned_or_nonpositive_character() {
 fn verify_quasar_bearer_jwt_malformed_segments_headers_temporal_and_sub_cross_claims() {
     let repo = WorldRepository::with_demo_seed();
     repo.set_jwt_signing_secret(&[0x33u8; 32]).unwrap();
-    let secret = repo.auth_runtime.read().unwrap().jwt_signing_secret;
+    let secret = repo.inner.auth_runtime.read().unwrap().jwt_signing_secret;
 
     let alice_uid = repo.provision_player_account("alice_edge", "pw-alice");
     let bob_uid = repo.provision_player_account("bob_edge", "pw-bob");
@@ -433,7 +433,7 @@ fn verify_quasar_bearer_jwt_malformed_segments_headers_temporal_and_sub_cross_cl
     assert!(repo.verify_quasar_bearer_jwt(&minimal_ok, now).is_ok());
 
     // Revoked `jti` fails while unrevoked `jti` succeeds.
-    repo.auth_runtime
+    repo.inner.auth_runtime
         .write()
         .unwrap()
         .revoked_jtis

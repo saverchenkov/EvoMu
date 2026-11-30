@@ -826,50 +826,51 @@ async fn finalize_safe_logoff_flushes_staged_dispatch_notifications_before_chars
     let mut notify_rx = ctx.notify_tx.subscribe();
     let _ = ctx.drain_notifications_for_char(char_id);
 
-    // Run inside `with_staged_dispatch_notifications` (matching `timeControl.AdvanceClock`
+    // Run inside an explicit `DispatchScope` (matching `timeControl.AdvanceClock`
     // inside `dispatch_rpc`) and assert that `OnSafeLogoffActivated` is ALREADY visible in
-    // `pending_notifications` and `notify_tx` BEFORE the staged dispatch scope exits.
-    crate::router::cache_notifications::with_staged_dispatch_notifications(
-        &*ctx.pending_notifications,
-        &ctx.notify_tx,
-        async {
-            super::finalize_safe_logoff_sessions_with_hook(&ctx, char_id, |emit_activation| {
-                assert!(emit_activation, "expected online character activation hook");
-                crate::router::notify_registry::emit_typed_char_with_db(
-                    &ctx.db,
-                    Some(&*ctx.pending_notifications),
-                    Some(&ctx.notify_tx),
-                    char_id,
-                    crate::router::notify_registry::OnSafeLogoffActivated,
-                );
-            });
-
-            // Still inside the enclosing staged dispatch scope (before outer flush runs):
-            let (code, reason) = live_rx
-                .try_recv()
-                .expect("SafeLogoffCharsel must be delivered to live closer");
-            assert_eq!(code, "SafeLogoffCharsel");
-            assert_eq!(reason, char_id.to_string());
-
-            let queued = ctx.drain_notifications_for_char(char_id);
-            assert!(
-                queued.iter().any(|n| n.event == "OnSafeLogoffActivated"),
-                "OnSafeLogoffActivated must be flushed into pending_notifications before SafeLogoffCharsel: {queued:?}"
+    // `pending_notifications` and `notify_tx` BEFORE the outer staged dispatch scope exits.
+    {
+        let scope = std::sync::Arc::new(crate::router::cache_notifications::DispatchScope::new(
+            None,
+            &*ctx.pending_notifications,
+            &ctx.notify_tx,
+        ));
+        let scoped = ctx.with_dispatch_scope(scope);
+        super::finalize_safe_logoff_sessions_with_hook(&scoped, char_id, |emit_activation| {
+            assert!(emit_activation, "expected online character activation hook");
+            crate::router::notify_registry::emit_typed_char_with_db(
+                &scoped.db,
+                Some(&*scoped.pending_notifications),
+                Some(&scoped.notify_tx),
+                char_id,
+                crate::router::notify_registry::OnSafeLogoffActivated,
             );
+        });
 
-            let mut saw_tx_activated = false;
-            while let Ok((target_cid, notif)) = notify_rx.try_recv() {
-                if target_cid == char_id && notif.event == "OnSafeLogoffActivated" {
-                    saw_tx_activated = true;
-                }
+        // Still inside the enclosing staged dispatch scope (before outer flush runs):
+        let (code, reason) = live_rx
+            .try_recv()
+            .expect("SafeLogoffCharsel must be delivered to live closer");
+        assert_eq!(code, "SafeLogoffCharsel");
+        assert_eq!(reason, char_id.to_string());
+
+        let queued = ctx.drain_notifications_for_char(char_id);
+        assert!(
+            queued.iter().any(|n| n.event == "OnSafeLogoffActivated"),
+            "OnSafeLogoffActivated must be flushed into pending_notifications before SafeLogoffCharsel: {queued:?}"
+        );
+
+        let mut saw_tx_activated = false;
+        while let Ok((target_cid, notif)) = notify_rx.try_recv() {
+            if target_cid == char_id && notif.event == "OnSafeLogoffActivated" {
+                saw_tx_activated = true;
             }
-            assert!(
-                saw_tx_activated,
-                "OnSafeLogoffActivated must be broadcast on notify_tx before SafeLogoffCharsel"
-            );
-        },
-    )
-    .await;
+        }
+        assert!(
+            saw_tx_activated,
+            "OnSafeLogoffActivated must be broadcast on notify_tx before SafeLogoffCharsel"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

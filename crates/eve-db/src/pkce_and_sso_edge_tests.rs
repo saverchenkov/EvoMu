@@ -198,7 +198,7 @@ fn test_pkce_full_lifecycle_and_edge_branches() {
     // If kicked_at >= parsed.iat, token is rejected.
     // If kicked_at < parsed.iat (kicked in the past before token was issued), token is accepted.
     repo.kick_user(uid, "test_gm_kick", now + 300);
-    let rt = repo.auth_runtime.read().unwrap();
+    let rt = repo.inner.auth_runtime.read().unwrap();
     let kicked_at = rt.kicked_users[&uid].0;
     drop(rt);
 
@@ -210,7 +210,7 @@ fn test_pkce_full_lifecycle_and_edge_branches() {
 
     // Fresh token issued strictly AFTER kick succeeds
     let unkicked_now = kicked_at + 100;
-    repo.auth_runtime
+    repo.inner.auth_runtime
         .write()
         .unwrap()
         .kicked_users

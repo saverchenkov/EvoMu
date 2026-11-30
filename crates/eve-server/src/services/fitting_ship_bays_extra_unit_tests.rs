@@ -1636,26 +1636,28 @@ async fn board_stored_ship_on_item_change_gates_in_space_vs_docked() {
         ..Default::default()
     };
     let _ = ctx.drain_notifications_for_char(char_id);
-    crate::router::cache_notifications::with_staged_dispatch_notifications(
-        &*ctx.pending_notifications,
-        &ctx.notify_tx,
-        async {
-            let res = board_stored_ship(
-                &ctx,
-                &mut sess,
-                &[PyRep::Integer(st_host), PyRep::Integer(st_stored)],
-                &kw,
-            )
-            .await
-            .expect("station docked BoardStoredShip ok");
-            assert_eq!(res.dict_get("shipID").and_then(PyRep::as_i64), Some(st_stored));
-            crate::router::cache_notifications::flush_staged_dispatch_notifications(
-                &*ctx.pending_notifications,
-                &ctx.notify_tx,
-            );
-        },
-    )
-    .await;
+    {
+        let scope = std::sync::Arc::new(crate::router::cache_notifications::DispatchScope::new(
+            None,
+            &*ctx.pending_notifications,
+            &ctx.notify_tx,
+        ));
+        let scoped = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope));
+        let res = board_stored_ship(
+            &scoped,
+            &mut sess,
+            &[PyRep::Integer(st_host), PyRep::Integer(st_stored)],
+            &kw,
+        )
+        .await
+        .expect("station docked BoardStoredShip ok");
+        assert_eq!(res.dict_get("shipID").and_then(PyRep::as_i64), Some(st_stored));
+        crate::router::cache_notifications::flush_staged_dispatch_notifications(
+            Some(scope.as_ref()),
+            &*scoped.pending_notifications,
+            &scoped.notify_tx,
+        );
+    }
     let st_notifs = ctx.drain_notifications_for_char(char_id);
     assert!(
         st_notifs.iter().any(|n| {
@@ -1695,26 +1697,28 @@ async fn board_stored_ship_on_item_change_gates_in_space_vs_docked() {
     sess.ship_id = Some(sr_cap);
     crate::router::session_transition::clear_all_session_change_timers(&ctx);
     let _ = ctx.drain_notifications_for_char(char_id);
-    crate::router::cache_notifications::with_staged_dispatch_notifications(
-        &*ctx.pending_notifications,
-        &ctx.notify_tx,
-        async {
-            let res = board_stored_ship(
-                &ctx,
-                &mut sess,
-                &[PyRep::Integer(sr_host), PyRep::Integer(sr_stored)],
-                &kw,
-            )
-            .await
-            .expect("structure docked BoardStoredShip ok");
-            assert_eq!(res.dict_get("shipID").and_then(PyRep::as_i64), Some(sr_stored));
-            crate::router::cache_notifications::flush_staged_dispatch_notifications(
-                &*ctx.pending_notifications,
-                &ctx.notify_tx,
-            );
-        },
-    )
-    .await;
+    {
+        let scope = std::sync::Arc::new(crate::router::cache_notifications::DispatchScope::new(
+            None,
+            &*ctx.pending_notifications,
+            &ctx.notify_tx,
+        ));
+        let scoped = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope));
+        let res = board_stored_ship(
+            &scoped,
+            &mut sess,
+            &[PyRep::Integer(sr_host), PyRep::Integer(sr_stored)],
+            &kw,
+        )
+        .await
+        .expect("structure docked BoardStoredShip ok");
+        assert_eq!(res.dict_get("shipID").and_then(PyRep::as_i64), Some(sr_stored));
+        crate::router::cache_notifications::flush_staged_dispatch_notifications(
+            Some(scope.as_ref()),
+            &*scoped.pending_notifications,
+            &scoped.notify_tx,
+        );
+    }
     let sr_notifs = ctx.drain_notifications_for_char(char_id);
     assert!(
         sr_notifs.iter().any(|n| {
@@ -1756,26 +1760,28 @@ async fn board_stored_ship_on_item_change_gates_in_space_vs_docked() {
     sess.ship_id = Some(sp_cap);
     crate::router::session_transition::clear_all_session_change_timers(&ctx);
     let _ = ctx.drain_notifications_for_char(char_id);
-    crate::router::cache_notifications::with_staged_dispatch_notifications(
-        &*ctx.pending_notifications,
-        &ctx.notify_tx,
-        async {
-            let res = board_stored_ship(
-                &ctx,
-                &mut sess,
-                &[PyRep::Integer(sp_host), PyRep::Integer(sp_stored)],
-                &kw,
-            )
-            .await
-            .expect("in-space BoardStoredShip ok");
-            assert_eq!(res.dict_get("shipID").and_then(PyRep::as_i64), Some(sp_stored));
-            crate::router::cache_notifications::flush_staged_dispatch_notifications(
-                &*ctx.pending_notifications,
-                &ctx.notify_tx,
-            );
-        },
-    )
-    .await;
+    {
+        let scope = std::sync::Arc::new(crate::router::cache_notifications::DispatchScope::new(
+            None,
+            &*ctx.pending_notifications,
+            &ctx.notify_tx,
+        ));
+        let scoped = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope));
+        let res = board_stored_ship(
+            &scoped,
+            &mut sess,
+            &[PyRep::Integer(sp_host), PyRep::Integer(sp_stored)],
+            &kw,
+        )
+        .await
+        .expect("in-space BoardStoredShip ok");
+        assert_eq!(res.dict_get("shipID").and_then(PyRep::as_i64), Some(sp_stored));
+        crate::router::cache_notifications::flush_staged_dispatch_notifications(
+            Some(scope.as_ref()),
+            &*scoped.pending_notifications,
+            &scoped.notify_tx,
+        );
+    }
     assert_eq!(sess.ship_id, Some(sp_stored));
     assert!(ctx.db.with_snapshot(|s| !s.items.contains_key(&sp_cap)));
     let sp_notifs = ctx.drain_notifications_for_char(char_id);

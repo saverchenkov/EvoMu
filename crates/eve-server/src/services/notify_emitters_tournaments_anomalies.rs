@@ -635,6 +635,7 @@ pub fn emit_incursion_completion_combat_notifications(
 
     for (target_char_id, target_user_id) in chars {
         emit_typed_target_to_char_with_id_type(
+            crate::router::cache_notifications::dispatch_scope_from_db(db),
             db.next_notification_seq_id(),
             pending_notifications,
             notify_tx,
@@ -650,6 +651,7 @@ pub fn emit_incursion_completion_combat_notifications(
 
         if result.incursion_ended {
             emit_typed_target_to_char_with_id_type(
+                crate::router::cache_notifications::dispatch_scope_from_db(db),
                 db.next_notification_seq_id(),
                 pending_notifications,
                 notify_tx,
@@ -1071,6 +1073,7 @@ fn push_expedition_sys_notif<N: TypedNotification + Clone>(
     for cid in recipients {
         let uid_opt = db.with_snapshot(|s| s.characters.get(&cid).map(|c| c.user_id));
         emit_typed_target_to_char_capped(
+            crate::router::cache_notifications::dispatch_scope_from_db(db),
             db.next_notification_seq_id(),
             Some(pending_notifications),
             Some(notify_tx),

@@ -183,77 +183,6 @@ fn format_pyrep_summary(rep: &PyRep) -> String {
     }
 }
 
-tokio::task_local! {
-    static DISPATCH_TX_ERROR: std::cell::RefCell<Option<(String, String)>>;
-}
-
-fn dispatch_record_tx_error(err: &eve_db::TxError) {
-    let (code, msg) = match err {
-        eve_db::TxError::NonFinite { .. } | eve_db::TxError::RowLimit { .. } => {
-            ("ValidationError".to_string(), err.to_string())
-        }
-        eve_db::TxError::Persist(_) | eve_db::TxError::Panicked { .. } => {
-            ("PersistenceFailure".to_string(), err.to_string())
-        }
-    };
-    let _ = DISPATCH_TX_ERROR.try_with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.is_none() {
-            *slot = Some((code, msg));
-        }
-    });
-}
-
-fn dispatch_check_tx_poison() -> Option<String> {
-    DISPATCH_TX_ERROR
-        .try_with(|cell| cell.borrow().as_ref().map(|(_, msg)| msg.clone()))
-        .ok()
-        .flatten()
-}
-
-pub(crate) fn ensure_dispatch_tx_hooks_installed(db: &eve_db::WorldRepository) {
-    db.install_tx_hooks_if_unset(dispatch_record_tx_error, dispatch_check_tx_poison);
-}
-
-async fn maybe_with_dispatch_tx_error<F, R>(outer: bool, fut: F) -> R
-where
-    F: std::future::Future<Output = R>,
-{
-    let fut = Box::pin(fut);
-    if outer {
-        DISPATCH_TX_ERROR
-            .scope(std::cell::RefCell::new(None), fut)
-            .await
-    } else {
-        fut.await
-    }
-}
-
-async fn maybe_with_staged_dispatch_notifications<F, R>(
-    outer: bool,
-    pend: &dyn eve_db::lock_rank::AnyRwLock<
-        HashMap<i64, Vec<crate::router::cache_notifications::PendingMachoNotification>>,
-    >,
-    notify_tx: &tokio::sync::broadcast::Sender<(
-        i64,
-        crate::router::cache_notifications::PendingMachoNotification,
-    )>,
-    fut: F,
-) -> R
-where
-    F: std::future::Future<Output = R>,
-{
-    let fut = Box::pin(fut);
-    if outer {
-        crate::router::cache_notifications::with_staged_dispatch_notifications(
-            pend, notify_tx, fut,
-        )
-        .await
-    } else {
-        fut.await
-    }
-}
-
 impl ServerContext {
     fn parse_macho_bind_piggyback(
         arg: Option<&PyRep>,
@@ -326,13 +255,9 @@ impl ServerContext {
         caller_trace: Option<&str>,
         options: DispatchOptions,
     ) -> Result<PyRep, BridgeRpcError> {
-        debug_assert!(
-            self.db.has_tx_error_hook() && self.db.has_tx_poison_check_hook(),
-            "ServerContext::with_sde_repository_and_descriptors must install dispatch tx hooks"
-        );
-
-        let is_outer_tx_scope = DISPATCH_TX_ERROR.try_with(|_| ()).is_err();
-        if is_outer_tx_scope {
+        let existing_scope = self.dispatch_scope();
+        let is_outer_scope = existing_scope.is_none();
+        if is_outer_scope {
             if let Err(rate_err) =
                 self.enforce_session_rpc_rate_budget(session, service, bound_id, method)
             {
@@ -386,187 +311,195 @@ impl ServerContext {
         let initial_active_char_id = session.character_id;
         let pre_dispatch_user_id = session.user_id;
         let pre_dispatch_was_docked = session.station_id.is_some() || session.structure_id.is_some();
-        let is_outer_notify_scope =
-            !crate::router::cache_notifications::has_staged_dispatch_notifications_scope();
-        let start_time = std::time::Instant::now();
-        let (mut res, tx_poisoned) = maybe_with_dispatch_tx_error(
-            is_outer_tx_scope,
-            maybe_with_staged_dispatch_notifications(
-                is_outer_notify_scope,
-                &*self.pending_notifications,
-                &self.notify_tx,
-                crate::router::cache_notifications::with_active_dispatch_char(
+        let keepalive = if existing_scope.is_none() {
+            let scope = std::sync::Arc::new(
+                crate::router::cache_notifications::DispatchScope::new(
                     initial_active_char_id,
-                    Box::pin(async {
-                        let mut res = match CatchUnwindFuture(dispatch_rpc_inner_boxed(
-                            self,
-                            session,
-                            service,
-                            bound_id,
-                            method,
-                            args,
-                            kwargs,
-                            caller_trace,
-                            options,
-                        ))
-                        .await
-                        {
-                            Ok(r) => r,
-                            Err(panic_payload) => {
-                                let panic_msg = format_panic_payload(panic_payload.as_ref());
-                                warn!(
-                                    session_id = session.session_id,
-                                    service,
-                                    method,
-                                    panic_msg = %panic_msg,
-                                    "Caught panic in RPC handler; converting to ErrorResponse (ORD-2)"
-                                );
-                                Err(BridgeRpcError {
-                                    code: "InternalError".into(),
-                                    message: format!(
-                                        "RPC handler panicked in {service}.{method}: {panic_msg}"
-                                    ),
-                                    client_error: None,
-                                })
-                            }
-                        };
+                    &*self.pending_notifications,
+                    &self.notify_tx,
+                ),
+            );
+            let scoped = self.with_dispatch_scope(std::sync::Arc::clone(&scope));
+            Some((scope, scoped))
+        } else {
+            None
+        };
+        let (active_ctx, active_scope): (
+            &ServerContext,
+            &crate::router::cache_notifications::DispatchScope,
+        ) = if let Some(outer_scope) = existing_scope {
+            if outer_scope.active_char_id().is_none() && initial_active_char_id.is_some() {
+                outer_scope.set_active_char_id(initial_active_char_id);
+            }
+            (self, outer_scope)
+        } else {
+            let (s, c) = keepalive.as_ref().expect("keepalive");
+            (c, s.as_ref())
+        };
+        let start_time = std::time::Instant::now();
+        let (mut res, tx_poisoned) = Box::pin(async {
+            let mut res = match CatchUnwindFuture(dispatch_rpc_inner_boxed(
+                active_ctx,
+                session,
+                service,
+                bound_id,
+                method,
+                args,
+                kwargs,
+                caller_trace,
+                options,
+            ))
+            .await
+            {
+                Ok(r) => r,
+                Err(panic_payload) => {
+                    let panic_msg = format_panic_payload(panic_payload.as_ref());
+                    warn!(
+                        session_id = session.session_id,
+                        service,
+                        method,
+                        panic_msg = %panic_msg,
+                        "Caught panic in RPC handler; converting to ErrorResponse (ORD-2)"
+                    );
+                    Err(BridgeRpcError {
+                        code: "InternalError".into(),
+                        message: format!(
+                            "RPC handler panicked in {service}.{method}: {panic_msg}"
+                        ),
+                        client_error: None,
+                    })
+                }
+            };
 
-                        if res.is_ok()
-                            && dispatch_check_tx_poison().is_none()
-                            && matches!(
-                                service,
-                                "stationSvc" | "ship" | "structureDocking" | "beyonce"
-                            )
+            if res.is_ok()
+                && eve_db::DispatchTxScope::check_tx_poisoned(active_scope).is_none()
+                && matches!(
+                    service,
+                    "stationSvc" | "ship" | "structureDocking" | "beyonce"
+                )
+            {
+                if let Some(cid) = session.character_id {
+                    let guest_row = || {
+                        active_ctx.db.with_snapshot(|snap| {
+                            let c = snap.characters.get(&cid);
+                            PyRep::Tuple(vec![
+                                PyRep::Integer(cid),
+                                c.map(|c| PyRep::Integer(c.corporation_id))
+                                    .unwrap_or(PyRep::None),
+                                c.and_then(|c| c.alliance_id)
+                                    .map(PyRep::Integer)
+                                    .unwrap_or(PyRep::None),
+                                c.and_then(|c| c.war_faction_id)
+                                    .map(PyRep::Integer)
+                                    .unwrap_or(PyRep::None),
+                            ])
+                        })
+                    };
+                    if method == "Undock" {
+                        if let Some(st_id) =
+                            prev_station_id.filter(|_| session.station_id.is_none())
                         {
-                            if let Some(cid) = session.character_id {
-                                let guest_row = || {
-                                    self.db.with_snapshot(|snap| {
-                                        let c = snap.characters.get(&cid);
-                                        PyRep::Tuple(vec![
-                                            PyRep::Integer(cid),
-                                            c.map(|c| PyRep::Integer(c.corporation_id))
-                                                .unwrap_or(PyRep::None),
-                                            c.and_then(|c| c.alliance_id)
-                                                .map(PyRep::Integer)
-                                                .unwrap_or(PyRep::None),
-                                            c.and_then(|c| c.war_faction_id)
-                                                .map(PyRep::Integer)
-                                                .unwrap_or(PyRep::None),
-                                        ])
-                                    })
-                                };
-                                if method == "Undock" {
-                                    if let Some(st_id) =
-                                        prev_station_id.filter(|_| session.station_id.is_none())
-                                    {
-                                        let row = guest_row();
-                                        for (peer_cid, _) in self.resolve_notification_recipients(
-                                            &crate::router::NotificationTarget::Station(st_id),
-                                        ) {
-                                            if peer_cid != cid {
-                                                self.notify(
-                                                    crate::router::NotificationTarget::Character(
-                                                        peer_cid,
-                                                    ),
-                                                    "OnCharNoLongerInStation",
-                                                    "charid",
-                                                    vec![row.clone()],
-                                                );
-                                            }
-                                        }
-                                    }
-                                } else if matches!(method, "Dock" | "CmdDock") {
-                                    if let Some(st_id) =
-                                        session.station_id.filter(|_| prev_station_id.is_none())
-                                    {
-                                        let row = guest_row();
-                                        for (peer_cid, _) in self.resolve_notification_recipients(
-                                            &crate::router::NotificationTarget::Station(st_id),
-                                        ) {
-                                            if peer_cid != cid {
-                                                self.notify(
-                                                    crate::router::NotificationTarget::Character(
-                                                        peer_cid,
-                                                    ),
-                                                    "OnCharNowInStation",
-                                                    "charid",
-                                                    vec![row.clone()],
-                                                );
-                                            }
-                                        }
-                                    }
-                                    crate::services::fleet_social::execute_pending_auto_kicks_for_docked_char(
-                                        self, session, cid,
+                            let row = guest_row();
+                            for (peer_cid, _) in active_ctx.resolve_notification_recipients(
+                                &crate::router::NotificationTarget::Station(st_id),
+                            ) {
+                                if peer_cid != cid {
+                                    active_ctx.notify(
+                                        crate::router::NotificationTarget::Character(peer_cid),
+                                        "OnCharNoLongerInStation",
+                                        "charid",
+                                        vec![row.clone()],
                                     );
                                 }
                             }
-                        } else if res.is_ok()
-                            && dispatch_check_tx_poison().is_none()
-                            && matches!(method, "Dock" | "CmdDock")
-                        {
-                            if let Some(cid) = session.character_id {
-                                crate::services::fleet_social::execute_pending_auto_kicks_for_docked_char(
-                                    self, session, cid,
-                                );
-                            }
                         }
-
-                        let mut tx_poisoned = false;
-                        if is_outer_tx_scope {
-                            if let Some((code, msg)) = DISPATCH_TX_ERROR
-                                .try_with(|cell| cell.borrow_mut().take())
-                                .ok()
-                                .flatten()
-                            {
-                                tx_poisoned = true;
-                                let preserve_existing_err = matches!(
-                                    &res,
-                                    Err(e) if matches!(
-                                        e.code.as_str(),
-                                        "PersistenceFailure"
-                                            | "DatabasePersistenceError"
-                                            | "ValidationError"
-                                    )
-                                );
-                                if !preserve_existing_err {
-                                    res = Err(BridgeRpcError {
-                                        code,
-                                        message: msg,
-                                        client_error: None,
-                                    });
+                    } else if matches!(method, "Dock" | "CmdDock") {
+                        if let Some(st_id) =
+                            session.station_id.filter(|_| prev_station_id.is_none())
+                        {
+                            let row = guest_row();
+                            for (peer_cid, _) in active_ctx.resolve_notification_recipients(
+                                &crate::router::NotificationTarget::Station(st_id),
+                            ) {
+                                if peer_cid != cid {
+                                    active_ctx.notify(
+                                        crate::router::NotificationTarget::Character(peer_cid),
+                                        "OnCharNowInStation",
+                                        "charid",
+                                        vec![row.clone()],
+                                    );
                                 }
                             }
                         }
-                        if matches!(
-                            &res,
-                            Err(e) if matches!(
-                                e.code.as_str(),
-                                "PersistenceFailure"
-                                    | "DatabasePersistenceError"
-                                    | "ValidationError"
-                                    | "InternalError"
-                            )
-                        ) {
-                            tx_poisoned = true;
-                        }
+                        crate::services::fleet_social::execute_pending_auto_kicks_for_docked_char(
+                            active_ctx, session, cid,
+                        );
+                    }
+                }
+            } else if res.is_ok()
+                && eve_db::DispatchTxScope::check_tx_poisoned(active_scope).is_none()
+                && matches!(method, "Dock" | "CmdDock")
+            {
+                if let Some(cid) = session.character_id {
+                    crate::services::fleet_social::execute_pending_auto_kicks_for_docked_char(
+                        active_ctx, session, cid,
+                    );
+                }
+            }
 
-                        if tx_poisoned {
-                            session.notifications.truncate(pre_session_notif_len);
-                        } else if is_outer_notify_scope {
-                            crate::router::cache_notifications::set_active_dispatch_char(
-                                session.character_id,
-                            );
-                            crate::router::cache_notifications::flush_staged_dispatch_notifications(
-                                &*self.pending_notifications,
-                                &self.notify_tx,
-                            );
-                        }
+            let mut tx_poisoned = false;
+            if is_outer_scope {
+                if let Some((code, msg)) = active_scope.take_tx_error() {
+                    tx_poisoned = true;
+                    let preserve_existing_err = matches!(
+                        &res,
+                        Err(e) if matches!(
+                            e.code.as_str(),
+                            "PersistenceFailure"
+                                | "DatabasePersistenceError"
+                                | "ValidationError"
+                        )
+                    );
+                    if !preserve_existing_err {
+                        res = Err(BridgeRpcError {
+                            code,
+                            message: msg,
+                            client_error: None,
+                        });
+                    }
+                }
+            } else if eve_db::DispatchTxScope::check_tx_poisoned(active_scope).is_some() {
+                tx_poisoned = true;
+            }
+            if matches!(
+                &res,
+                Err(e) if matches!(
+                    e.code.as_str(),
+                    "PersistenceFailure"
+                        | "DatabasePersistenceError"
+                        | "ValidationError"
+                        | "InternalError"
+                )
+            ) {
+                tx_poisoned = true;
+            }
 
-                        (res, tx_poisoned)
-                    }),
-                ),
-            ),
-        )
+            if tx_poisoned {
+                if is_outer_scope {
+                    active_scope.discard_staged_notifications();
+                }
+                session.notifications.truncate(pre_session_notif_len);
+            } else if is_outer_scope {
+                active_scope.set_active_char_id(session.character_id);
+                crate::router::cache_notifications::flush_staged_dispatch_notifications(
+                    Some(active_scope),
+                    &*active_ctx.pending_notifications,
+                    &active_ctx.notify_tx,
+                );
+            }
+
+            (res, tx_poisoned)
+        })
         .await;
         let duration = start_time.elapsed();
         let resolved_service =
@@ -586,7 +519,7 @@ impl ServerContext {
             }
             _ => false,
         };
-        if is_outer_tx_scope && !tx_poisoned && res.is_ok() && genuine_bootstrap_transition {
+        if is_outer_scope && !tx_poisoned && res.is_ok() && genuine_bootstrap_transition {
             self.grant_session_bootstrap_burst(session.session_id);
         }
         let track_individual =

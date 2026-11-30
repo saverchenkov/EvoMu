@@ -22,12 +22,11 @@ use crate::services::tactical_modules::tactical_test_helpers::begin_active_fuel_
 
 use super::cache_notifications::{
     assemble_pending_notification, enqueue_or_stage_pending_batch,
-    flush_staged_dispatch_notifications, with_staged_dispatch_notifications,
-    PendingMachoNotification, MAX_PENDING_NOTIFICATIONS_PER_CHAR,
+    flush_staged_dispatch_notifications, DispatchScope, PendingMachoNotification,
+    MAX_PENDING_NOTIFICATIONS_PER_CHAR,
 };
 use super::delta_item_recipients::{resolve_item_holder, ItemHolderKind};
 use super::delta_item_switch::{is_character_scene_or_ship_transition, ItemBeforeAfter};
-use super::dispatch_active_char::with_active_dispatch_char;
 use super::ServerContext;
 
 pub(super) fn test_ctx() -> ServerContext {
@@ -138,45 +137,52 @@ async fn step3a_outside_rpc_ownerless_and_same_commit_ownerless_container_emit_z
     // must send the acting pilot nothing.
     let new_box_id = 995_932_020_i64;
     let new_loot_id = 995_932_021_i64;
-    with_active_dispatch_char(Some(pilot_id), async {
-        with_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx, async {
-            ctx.db
-                .tx("same_commit_ownerless_box", |tx| -> Result<(), eve_db::TxError> {
-                    tx.snap.items.insert(
-                        new_box_id,
-                        InventoryItemRecord {
-                            item_id: new_box_id,
-                            type_id: 23,
-                            owner_id: 0,
-                            location_id: i64::from(sys_id),
-                            flag: InventoryFlag::Hangar,
-                            quantity: 1,
-                            singleton: true,
-                            version: 1,
-                            ..Default::default()
-                        },
-                    );
-                    tx.snap.items.insert(
-                        new_loot_id,
-                        InventoryItemRecord {
-                            item_id: new_loot_id,
-                            type_id: 34,
-                            owner_id: 0,
-                            location_id: new_box_id,
-                            flag: InventoryFlag::Cargo,
-                            quantity: 25,
-                            version: 1,
-                            ..Default::default()
-                        },
-                    );
-                    Ok(())
-                })
-                .expect("same commit ownerless box");
-            flush_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx);
-        })
-        .await;
-    })
-    .await;
+    {
+        let scope = std::sync::Arc::new(DispatchScope::new(
+            Some(pilot_id),
+            &*ctx.pending_notifications,
+            &ctx.notify_tx,
+        ));
+        let scoped = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope));
+        scoped
+            .db
+            .tx("same_commit_ownerless_box", |tx| -> Result<(), eve_db::TxError> {
+                tx.snap.items.insert(
+                    new_box_id,
+                    InventoryItemRecord {
+                        item_id: new_box_id,
+                        type_id: 23,
+                        owner_id: 0,
+                        location_id: i64::from(sys_id),
+                        flag: InventoryFlag::Hangar,
+                        quantity: 1,
+                        singleton: true,
+                        version: 1,
+                        ..Default::default()
+                    },
+                );
+                tx.snap.items.insert(
+                    new_loot_id,
+                    InventoryItemRecord {
+                        item_id: new_loot_id,
+                        type_id: 34,
+                        owner_id: 0,
+                        location_id: new_box_id,
+                        flag: InventoryFlag::Cargo,
+                        quantity: 25,
+                        version: 1,
+                        ..Default::default()
+                    },
+                );
+                Ok(())
+            })
+            .expect("same commit ownerless box");
+        flush_staged_dispatch_notifications(
+            Some(scope.as_ref()),
+            &*scoped.pending_notifications,
+            &scoped.notify_tx,
+        );
+    }
 
     let pilot_notifs = ctx.drain_notifications_for_char(pilot_id);
     assert!(
@@ -411,38 +417,45 @@ async fn step3b1_acting_pilot_skips_destroyed_ship_holder_and_keeps_live_ship_an
 
     // 1. Ship destruction commit: `victim_ship` is deleted alongside destroying `victim_mod` and
     //    moving `victim_cargo` into a new `wreck_id` -> killer must receive 0 `OnItemChange`.
-    with_active_dispatch_char(Some(killer_id), async {
-        with_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx, async {
-            ctx.db
-                .tx("destroy_victim_ship", |tx| -> Result<(), eve_db::TxError> {
-                    tx.snap.items.remove(&victim_mod);
-                    tx.snap.items.insert(
-                        wreck_id,
-                        InventoryItemRecord {
-                            item_id: wreck_id,
-                            type_id: 23,
-                            owner_id: victim_id,
-                            location_id: i64::from(sys_id),
-                            flag: InventoryFlag::None,
-                            quantity: 1,
-                            singleton: true,
-                            version: 1,
-                            ..Default::default()
-                        },
-                    );
-                    if let Some(cargo) = tx.snap.items.get_mut(&victim_cargo) {
-                        cargo.location_id = wreck_id;
-                        cargo.version += 1;
-                    }
-                    tx.snap.items.remove(&victim_ship);
-                    Ok(())
-                })
-                .expect("destroy victim ship commit");
-            flush_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx);
-        })
-        .await;
-    })
-    .await;
+    {
+        let scope = std::sync::Arc::new(DispatchScope::new(
+            Some(killer_id),
+            &*ctx.pending_notifications,
+            &ctx.notify_tx,
+        ));
+        let scoped = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope));
+        scoped
+            .db
+            .tx("destroy_victim_ship", |tx| -> Result<(), eve_db::TxError> {
+                tx.snap.items.remove(&victim_mod);
+                tx.snap.items.insert(
+                    wreck_id,
+                    InventoryItemRecord {
+                        item_id: wreck_id,
+                        type_id: 23,
+                        owner_id: victim_id,
+                        location_id: i64::from(sys_id),
+                        flag: InventoryFlag::None,
+                        quantity: 1,
+                        singleton: true,
+                        version: 1,
+                        ..Default::default()
+                    },
+                );
+                if let Some(cargo) = tx.snap.items.get_mut(&victim_cargo) {
+                    cargo.location_id = wreck_id;
+                    cargo.version += 1;
+                }
+                tx.snap.items.remove(&victim_ship);
+                Ok(())
+            })
+            .expect("destroy victim ship commit");
+        flush_staged_dispatch_notifications(
+            Some(scope.as_ref()),
+            &*scoped.pending_notifications,
+            &scoped.notify_tx,
+        );
+    }
 
     let killer_kill_notifs: Vec<_> = ctx
         .drain_notifications_for_char(killer_id)
@@ -464,26 +477,33 @@ async fn step3b1_acting_pilot_skips_destroyed_ship_holder_and_keeps_live_ship_an
     );
 
     // 2. Live non-owned ship bay + live space container mutations still emit RULE_HOLDER_ACTING_PILOT to actor.
-    with_active_dispatch_char(Some(killer_id), async {
-        with_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx, async {
-            ctx.db
-                .tx("live_holder_ops", |tx| -> Result<(), eve_db::TxError> {
-                    if let Some(it) = tx.snap.items.get_mut(&live_bay_item) {
-                        it.quantity = 30;
-                        it.version += 1;
-                    }
-                    if let Some(it) = tx.snap.items.get_mut(&live_box_item) {
-                        it.quantity = 15;
-                        it.version += 1;
-                    }
-                    Ok(())
-                })
-                .expect("live holder commit");
-            flush_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx);
-        })
-        .await;
-    })
-    .await;
+    {
+        let scope = std::sync::Arc::new(DispatchScope::new(
+            Some(killer_id),
+            &*ctx.pending_notifications,
+            &ctx.notify_tx,
+        ));
+        let scoped = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope));
+        scoped
+            .db
+            .tx("live_holder_ops", |tx| -> Result<(), eve_db::TxError> {
+                if let Some(it) = tx.snap.items.get_mut(&live_bay_item) {
+                    it.quantity = 30;
+                    it.version += 1;
+                }
+                if let Some(it) = tx.snap.items.get_mut(&live_box_item) {
+                    it.quantity = 15;
+                    it.version += 1;
+                }
+                Ok(())
+            })
+            .expect("live holder commit");
+        flush_staged_dispatch_notifications(
+            Some(scope.as_ref()),
+            &*scoped.pending_notifications,
+            &scoped.notify_tx,
+        );
+    }
 
     let killer_live_ids: Vec<i64> = ctx
         .drain_notifications_for_char(killer_id)
@@ -544,20 +564,27 @@ async fn step3b1_destroyed_space_holder_drops_leak_when_deleted_and_notifies_whe
 
     // 1. Destroying a foreign space container/deployable AND deleting its enclosed contents
     //    (`ItemHolderKind::Space`, `after_opt.is_none()`) must emit zero `OnItemChange` to actor.
-    with_active_dispatch_char(Some(acting_pilot), async {
-        with_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx, async {
-            ctx.db
-                .tx("destroy_space_box", |tx| -> Result<(), eve_db::TxError> {
-                    tx.snap.items.remove(&doomed_box_loot);
-                    tx.snap.items.remove(&doomed_box);
-                    Ok(())
-                })
-                .expect("destroy space box commit");
-            flush_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx);
-        })
-        .await;
-    })
-    .await;
+    {
+        let scope = std::sync::Arc::new(DispatchScope::new(
+            Some(acting_pilot),
+            &*ctx.pending_notifications,
+            &ctx.notify_tx,
+        ));
+        let scoped = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope));
+        scoped
+            .db
+            .tx("destroy_space_box", |tx| -> Result<(), eve_db::TxError> {
+                tx.snap.items.remove(&doomed_box_loot);
+                tx.snap.items.remove(&doomed_box);
+                Ok(())
+            })
+            .expect("destroy space box commit");
+        flush_staged_dispatch_notifications(
+            Some(scope.as_ref()),
+            &*scoped.pending_notifications,
+            &scoped.notify_tx,
+        );
+    }
 
     let actor_destroy_notifs: Vec<_> = ctx
         .drain_notifications_for_char(acting_pilot)
@@ -586,37 +613,44 @@ async fn step3b1_destroyed_space_holder_drops_leak_when_deleted_and_notifies_whe
 
     // 2. Relocating surviving loot out of a deleted space wreck into a newly created jetcan
     //    (`ItemHolderKind::Space`, `after_opt.is_some()`) notifies the salvager via `RULE_HOLDER_ACTING_PILOT`.
-    with_active_dispatch_char(Some(acting_pilot), async {
-        with_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx, async {
-            ctx.db
-                .tx("salvage_relocate_loot", |tx| -> Result<(), eve_db::TxError> {
-                    tx.snap.items.insert(
-                        spawned_can,
-                        InventoryItemRecord {
-                            item_id: spawned_can,
-                            type_id: 23,
-                            owner_id: owner_pilot,
-                            location_id: i64::from(sys_id),
-                            flag: InventoryFlag::None,
-                            quantity: 1,
-                            singleton: true,
-                            version: 1,
-                            ..Default::default()
-                        },
-                    );
-                    if let Some(loot) = tx.snap.items.get_mut(&salvage_loot) {
-                        loot.location_id = spawned_can;
-                        loot.version += 1;
-                    }
-                    tx.snap.items.remove(&salvage_wreck);
-                    Ok(())
-                })
-                .expect("salvage relocate commit");
-            flush_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx);
-        })
-        .await;
-    })
-    .await;
+    {
+        let scope = std::sync::Arc::new(DispatchScope::new(
+            Some(acting_pilot),
+            &*ctx.pending_notifications,
+            &ctx.notify_tx,
+        ));
+        let scoped = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope));
+        scoped
+            .db
+            .tx("salvage_relocate_loot", |tx| -> Result<(), eve_db::TxError> {
+                tx.snap.items.insert(
+                    spawned_can,
+                    InventoryItemRecord {
+                        item_id: spawned_can,
+                        type_id: 23,
+                        owner_id: owner_pilot,
+                        location_id: i64::from(sys_id),
+                        flag: InventoryFlag::None,
+                        quantity: 1,
+                        singleton: true,
+                        version: 1,
+                        ..Default::default()
+                    },
+                );
+                if let Some(loot) = tx.snap.items.get_mut(&salvage_loot) {
+                    loot.location_id = spawned_can;
+                    loot.version += 1;
+                }
+                tx.snap.items.remove(&salvage_wreck);
+                Ok(())
+            })
+            .expect("salvage relocate commit");
+        flush_staged_dispatch_notifications(
+            Some(scope.as_ref()),
+            &*scoped.pending_notifications,
+            &scoped.notify_tx,
+        );
+    }
 
     let actor_salvage_ids: Vec<i64> = ctx
         .drain_notifications_for_char(acting_pilot)
@@ -641,10 +675,18 @@ fn mk_item(item_id: i64, type_id: u32, owner_id: i64, location_id: i64, flag: In
 }
 
 async fn run_dispatch_tx<F: FnOnce(&mut eve_db::WorldTx<'_>) -> Result<(), eve_db::TxError>>(ctx: &ServerContext, label: &'static str, f: F) {
-    with_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx, async {
-        ctx.db.tx(label, f).expect(label);
-        flush_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx);
-    }).await;
+    let scope = std::sync::Arc::new(DispatchScope::new(
+        None,
+        &*ctx.pending_notifications,
+        &ctx.notify_tx,
+    ));
+    let scoped = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope));
+    scoped.db.tx(label, f).expect(label);
+    flush_staged_dispatch_notifications(
+        Some(scope.as_ref()),
+        &*scoped.pending_notifications,
+        &scoped.notify_tx,
+    );
 }
 
 async fn run_dispatch_2tx<F1, F2>(ctx: &ServerContext, l1: &'static str, f1: F1, l2: &'static str, f2: F2)
@@ -652,11 +694,19 @@ where
     F1: FnOnce(&mut eve_db::WorldTx<'_>) -> Result<(), eve_db::TxError>,
     F2: FnOnce(&mut eve_db::WorldTx<'_>) -> Result<(), eve_db::TxError>,
 {
-    with_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx, async {
-        ctx.db.tx(l1, f1).expect(l1);
-        ctx.db.tx(l2, f2).expect(l2);
-        flush_staged_dispatch_notifications(&*ctx.pending_notifications, &ctx.notify_tx);
-    }).await;
+    let scope = std::sync::Arc::new(DispatchScope::new(
+        None,
+        &*ctx.pending_notifications,
+        &ctx.notify_tx,
+    ));
+    let scoped = ctx.with_dispatch_scope(std::sync::Arc::clone(&scope));
+    scoped.db.tx(l1, f1).expect(l1);
+    scoped.db.tx(l2, f2).expect(l2);
+    flush_staged_dispatch_notifications(
+        Some(scope.as_ref()),
+        &*scoped.pending_notifications,
+        &scoped.notify_tx,
+    );
 }
 
 fn item_change_notifs(notifs: &[PendingMachoNotification]) -> Vec<&PendingMachoNotification> {
@@ -883,7 +933,7 @@ async fn commit_industry_materials_causal_order_queue_cap_and_singleton_bpo() {
     // 4. 20k batch cap retains exact trailing MAX_PENDING_NOTIFICATIONS_PER_CHAR entries.
     let batch: Vec<_> = (0..20_000_i64)
         .map(|i| assemble_pending_notification(ctx.next_notification_seq_id(), pilot_id, Some(1), "OnItemChange", "charid", vec![PyRep::Integer(i)], i)).collect();
-    enqueue_or_stage_pending_batch(&*ctx.pending_notifications, &ctx.notify_tx, &batch);
+    enqueue_or_stage_pending_batch(None, &*ctx.pending_notifications, &ctx.notify_tx, &batch);
     let queued = ctx.drain_notifications_for_char(pilot_id);
     assert_eq!(queued.len(), MAX_PENDING_NOTIFICATIONS_PER_CHAR);
     assert_eq!((queued[0].args.clone(), queued[MAX_PENDING_NOTIFICATIONS_PER_CHAR - 1].args.clone()), (vec![PyRep::Integer(20_000 - MAX_PENDING_NOTIFICATIONS_PER_CHAR as i64)], vec![PyRep::Integer(19_999)]));

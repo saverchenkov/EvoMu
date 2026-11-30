@@ -1010,8 +1010,9 @@ async fn step3a_outside_rpc_and_same_commit_ownerless_container_emit_zero_to_pil
     // 2. Inside RPC: same commit creates ownerless space container and contents -> sends acting pilot nothing.
     let new_can = 1_936_000_010_i64;
     let new_loot = 1_936_000_011_i64;
-    run_staged_dispatch_commit(&ctx, PILOT_1, || {
-        ctx.db
+    run_staged_dispatch_commit(&ctx, PILOT_1, |scoped_ctx| {
+        scoped_ctx
+            .db
             .tx("it_rpc_create_ownerless_can", |tx| -> Result<(), eve_db::TxError> {
                 tx.snap.items.insert(
                     new_can,

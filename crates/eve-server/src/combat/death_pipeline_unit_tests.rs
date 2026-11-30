@@ -1819,7 +1819,7 @@ async fn piloted_pod_death_respawns_atomically_in_single_transaction_and_rolls_b
 
     let commits = Arc::new(std::sync::Mutex::new(Vec::<CommitSnapshot>::new()));
     let commits_cb = Arc::clone(&commits);
-    ctx.db.register_post_commit_listener(Arc::new(move |snap, _ch, _eff| {
+    ctx.db.register_post_commit_listener(Arc::new(move |snap, _ch, _eff, _scope| {
         let ch = &snap.characters[&victim];
         let corpse_exists = snap.items.values().any(|i| i.type_id == 25 && i.owner_id == victim);
         commits_cb.lock().unwrap().push(CommitSnapshot {
@@ -1905,7 +1905,7 @@ async fn piloted_pod_death_respawns_atomically_in_single_transaction_and_rolls_b
     //    rolls back corpse creation, pod deletion, and implant removal cleanly and emits 0 post-commit callbacks.
     let rb_commits = Arc::new(std::sync::Mutex::new(Vec::<CommitSnapshot>::new()));
     let rb_commits_cb = Arc::clone(&rb_commits);
-    rb_ctx.db.register_post_commit_listener(Arc::new(move |snap, _ch, _eff| {
+    rb_ctx.db.register_post_commit_listener(Arc::new(move |snap, _ch, _eff, _scope| {
         if let Some(ch) = snap.characters.get(&victim) {
             rb_commits_cb.lock().unwrap().push(CommitSnapshot {
                 pod_exists: snap.items.contains_key(&rb_pod),

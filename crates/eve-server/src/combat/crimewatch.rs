@@ -93,12 +93,14 @@ pub struct CrimeWatchDirector {
 
 /// Durable read/write lock wrapper around [`CrimeWatchDirector`] backed directly by [`eve_db::WorldRepository`] (`D-6`).
 pub struct CrimeWatchLock {
-    lock: eve_db::lock_rank::RankedRwLock<(), { eve_db::lock_rank::RANK_CRIMEWATCH }>,
+    lock: std::sync::Arc<eve_db::lock_rank::RankedRwLock<(), { eve_db::lock_rank::RANK_CRIMEWATCH }>>,
     db: std::sync::Arc<eve_db::WorldRepository>,
-    concord_reports:
+    concord_reports: std::sync::Arc<
         eve_db::lock_rank::RankedMutex<Vec<ConcordExecutionReport>, { eve_db::lock_rank::RANK_LEAF }>,
-    pending_concord_despawns:
+    >,
+    pending_concord_despawns: std::sync::Arc<
         eve_db::lock_rank::RankedMutex<Vec<(u32, i64, u64)>, { eve_db::lock_rank::RANK_LEAF }>,
+    >,
 }
 
 pub struct CrimeWatchReadGuard<'a> {
@@ -203,10 +205,21 @@ fn apply_director_to_snapshot(
 impl CrimeWatchLock {
     pub fn new(db: std::sync::Arc<eve_db::WorldRepository>) -> Self {
         Self {
-            lock: eve_db::lock_rank::RankedRwLock::new(()),
+            lock: std::sync::Arc::new(eve_db::lock_rank::RankedRwLock::new(())),
             db,
-            concord_reports: eve_db::lock_rank::RankedMutex::new(Vec::new()),
-            pending_concord_despawns: eve_db::lock_rank::RankedMutex::new(Vec::new()),
+            concord_reports: std::sync::Arc::new(eve_db::lock_rank::RankedMutex::new(Vec::new())),
+            pending_concord_despawns: std::sync::Arc::new(eve_db::lock_rank::RankedMutex::new(
+                Vec::new(),
+            )),
+        }
+    }
+
+    pub fn with_db(&self, db: std::sync::Arc<eve_db::WorldRepository>) -> Self {
+        Self {
+            lock: std::sync::Arc::clone(&self.lock),
+            db,
+            concord_reports: std::sync::Arc::clone(&self.concord_reports),
+            pending_concord_despawns: std::sync::Arc::clone(&self.pending_concord_despawns),
         }
     }
 
@@ -325,7 +338,7 @@ impl CrimeWatchLock {
         Ok(CrimeWatchWriteGuard {
             _guard: guard,
             db: &self.db,
-            pending_despawns_lock: &self.pending_concord_despawns,
+            pending_despawns_lock: &*self.pending_concord_despawns,
             orig_stages,
             orig_pending_despawns: pending_despawns,
             mutated: false,

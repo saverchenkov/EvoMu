@@ -2174,6 +2174,7 @@ fn enqueue_target_lost_typed<N: TypedNotification>(
         notif,
     );
     crate::router::cache_notifications::push_or_stage_pending_notification(
+        None,
         Some(pending),
         notify_tx_opt,
         pending_notif,

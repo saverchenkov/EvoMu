@@ -162,6 +162,7 @@ pub(crate) fn online_non_transitioned_owner<'a>(
 /// `OnBlueprintsUpdated` notification specs for one committed transaction.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_switched_char_same_scene_item_specs(
+    scope: Option<&super::cache_notifications::DispatchScope>,
     in_dispatch: bool,
     prior_transitioned_chars: &HashSet<i64>,
     explicit_acting_char_id: Option<i64>,
@@ -192,7 +193,7 @@ pub(crate) fn collect_switched_char_same_scene_item_specs(
     let mut corp_recipients_cache: HashMap<i64, Vec<&CharacterRecord>> = HashMap::new();
     let acting_char_id = explicit_acting_char_id.or_else(|| {
         in_dispatch
-            .then(super::dispatch_active_char::active_dispatch_char)
+            .then(|| super::dispatch_active_char::active_dispatch_char(scope))
             .flatten()
     });
 

@@ -706,8 +706,20 @@ impl Effects {
     }
 }
 
+/// Explicit per-RPC transaction scope carried on [`crate::WorldRepository`] (`#1583`).
+pub trait DispatchTxScope: Send + Sync + 'static {
+    /// Downcasts this trait object to `&DispatchScope` inside `eve-server` listeners.
+    fn as_any(&self) -> &dyn std::any::Any;
+    /// Returns the poisoning error message if an earlier write in this dispatch scope failed.
+    fn check_tx_poisoned(&self) -> Option<String>;
+    /// Records an infrastructure/WAL/validation [`TxError`] into this dispatch scope.
+    fn record_tx_error(&self, err: &TxError);
+}
+
 /// Listener notified inside the writer critical section after SQLite `COMMIT` and snapshot publish.
-pub type PostCommitListener = Arc<dyn Fn(&WorldStateSnapshot, &ChangeSet, &Effects) + Send + Sync>;
+pub type PostCommitListener = Arc<
+    dyn Fn(&WorldStateSnapshot, &ChangeSet, &Effects, Option<&dyn DispatchTxScope>) + Send + Sync,
+>;
 
 /// External entity ID allocator with a block-persisted high-water mark (`P-9`, `RFC-2 §3.2`).
 ///
@@ -1706,7 +1718,7 @@ mod tests {
         let before = repo.read_state();
         let notifications_seen = Arc::new(AtomicUsize::new(0));
         let notifications_hook = Arc::clone(&notifications_seen);
-        repo.register_post_commit_listener(Arc::new(move |_snap, _ch, eff| {
+        repo.register_post_commit_listener(Arc::new(move |_snap, _ch, eff, _scope| {
             notifications_hook.fetch_add(eff.notifications.len(), AtomicOrdering::SeqCst);
         }));
 
@@ -1843,7 +1855,7 @@ mod tests {
         let repo = WorldRepository::with_demo_seed();
         let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let events_listener = Arc::clone(&events);
-        repo.register_post_commit_listener(Arc::new(move |_snap, ch, eff| {
+        repo.register_post_commit_listener(Arc::new(move |_snap, ch, eff, _scope| {
             let mut guard = events_listener.lock().unwrap();
             for n in &eff.notifications {
                 guard.push(format!("seq={}:{}", ch.seq, n.event));
