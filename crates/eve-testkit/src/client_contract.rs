@@ -966,8 +966,13 @@ fn can_be_int_subscripted(val: &PyRep) -> bool {
         | PyRep::DBRow { .. }
         | PyRep::Dict(_)
         | PyRep::IndexRowset { .. }
-        | PyRep::ObjectEx { .. }
         | PyRep::String(_) => true,
+        PyRep::ObjectEx { list, dict, .. } => {
+            val.is_crowset()
+                || val.is_cindexed_rowset()
+                || !list.is_empty()
+                || !dict.is_empty()
+        }
         PyRep::Object { type_name, args } => {
             type_name.ends_with(".Row") || type_name == "Row" || can_be_int_subscripted(args)
         }
@@ -996,10 +1001,12 @@ fn is_empty_int_subscript_collection(val: &PyRep) -> bool {
         PyRep::Dict(entries) => entries.is_empty(),
         PyRep::IndexRowset { items, .. } => items.is_empty(),
         PyRep::ObjectEx { list, dict, .. } => {
-            if val.is_crowset() || !list.is_empty() {
+            if val.is_crowset() {
                 list.is_empty()
-            } else {
+            } else if val.is_cindexed_rowset() {
                 dict.is_empty()
+            } else {
+                list.is_empty() && dict.is_empty()
             }
         }
         PyRep::String(s) => s.is_empty(),
@@ -3440,6 +3447,63 @@ mod tests {
         );
         assert!(vacuous_outcome.had_unexercised_collection_elements);
         assert_eq!(vacuous_outcome.classification(), RpcValidationClass::Vacuous);
+    }
+
+    #[test]
+    fn bare_object_ex_subscript_is_hard_violation_not_vacuous_gh1456() {
+        let shape = serde_json::json!({
+            "$": ["subscript[0]", "truthy"]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let bare_object_ex = PyRep::ObjectEx {
+            is_type_2: false,
+            header: Box::new(PyRep::Token("util.SomeObject".into())),
+            list: vec![],
+            dict: vec![],
+        };
+        let bad_outcome = validate_reply_shape_with_metrics(
+            None,
+            "someSvc.GetObj",
+            &bare_object_ex,
+            &shape,
+        );
+        assert!(
+            bad_outcome
+                .violations
+                .iter()
+                .any(|v| v.contains("non-indexable") && v.contains("subscript[0]")),
+            "bare non-rowset ObjectEx without list/dict items must fail with non-indexable violation, got {:?}",
+            bad_outcome.violations
+        );
+        assert!(
+            !bad_outcome.had_unexercised_collection_elements,
+            "bare ObjectEx must not be classified vacuous"
+        );
+
+        let empty_crowset = PyRep::ObjectEx {
+            is_type_2: true,
+            header: Box::new(PyRep::Tuple(vec![PyRep::Tuple(vec![PyRep::Token(
+                "dbutil.CRowset".into(),
+            )])])),
+            list: vec![],
+            dict: vec![],
+        };
+        let crowset_outcome = validate_reply_shape_with_metrics(
+            None,
+            "someSvc.GetRows",
+            &empty_crowset,
+            &shape,
+        );
+        assert!(
+            crowset_outcome.violations.is_empty(),
+            "empty CRowset with truthy guard should be vacuous, got {:?}",
+            crowset_outcome.violations
+        );
+        assert!(crowset_outcome.had_unexercised_collection_elements);
+        assert_eq!(crowset_outcome.classification(), RpcValidationClass::Vacuous);
     }
 
     #[test]
