@@ -116,7 +116,7 @@ pub fn recover_scanner_probes_on_downtime(ctx: &ServerContext) -> (usize, usize)
         ctx.db.with_mut_snapshot(|snap| {
             let mut rec = Vec::new();
             let mut unrec = Vec::new();
-            let add_stack = |items: &mut eve_db::CowMap<i64, eve_db::InventoryItemRecord>,
+            let add_stack = |items: &mut eve_db::IndexedItemTable,
                              next_id: &mut i64,
                              owner_id: i64,
                              ship_id: i64,

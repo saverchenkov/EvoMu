@@ -1060,7 +1060,7 @@ async fn commit_bpc_tombstone_effects_suppression_and_generalized_char_shadow_co
     run_dispatch_tx(&ctx, "bp_and_strip_explicit_tx_effects", |tx| {
         let bp = tx.snap.items.get_mut(&locked_id).expect("bp");
         bp.blueprint_runs_remaining = Some(4);
-        let row = super::delta_projection::build_inv_item_dbrow(bp, &ctx.sde, "");
+        let row = super::delta_projection::build_inv_item_dbrow(&*bp, &ctx.sde, "");
         tx.effects.notify_character(pilot_id, "OnItemsChanged", "charid", vec![PyRep::List(vec![row]), PyRep::Dict(vec![]), PyRep::None]);
         tx.effects.notify_character(pilot_id, "OnBlueprintsUpdated", "ownerID", vec![PyRep::Integer(pilot_id)]);
         Ok(())
