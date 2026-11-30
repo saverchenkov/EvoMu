@@ -275,7 +275,7 @@ fn gh1082_targeting_and_module_activation_user_error_keys_have_v24_dialog_ids() 
 
 #[test]
 fn warp_too_short_and_destination_gone_decode_as_v24_notify_errors() {
-    assert_eq!(UserErrorKey::ALL.len(), 170);
+    assert_eq!(UserErrorKey::ALL.len(), 180);
     for (key, wire_name, dialog_id) in [(UserErrorKey::WarpTooShort, "WarpTooShort", 3435), (UserErrorKey::WarpDestinationGone, "WarpDestinationGone", 1679)] {
         assert_eq!((key.as_str(), UserErrorKey::from_code(wire_name), key.v24_dialog_id(), key.v24_dialog_type(), key.presentation()), (wire_name, Some(key), Some(dialog_id), Some(3), UserErrorPresentation::Notify));
         assert!(key.default_args().is_empty());

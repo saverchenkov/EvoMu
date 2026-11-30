@@ -45,7 +45,7 @@ fn v24_catalogue_covers_all_4233_dialogs_and_all_user_error_keys() {
     let catalogue = V24ClientErrorCatalogue::load_embedded().expect("load embedded V24 catalogue");
     assert_eq!(catalogue.version, 1);
     assert_eq!(catalogue.dialog_count(), 4_233);
-    assert_eq!(UserErrorKey::ALL.len(), 170);
+    assert_eq!(UserErrorKey::ALL.len(), 180);
 
     for &key in UserErrorKey::ALL {
         catalogue
@@ -1486,5 +1486,89 @@ fn pi_and_industry_user_error_keys_match_v24_catalogue_and_reject_missing_params
     assert!(
         time_errs.iter().any(|e| e.contains("remainingTime")),
         "{time_errs:?}"
+    );
+}
+
+#[test]
+fn market_user_error_keys_match_v24_catalogue_and_reject_missing_params() {
+    let catalogue = V24ClientErrorCatalogue::load_embedded().expect("load embedded V24 catalogue");
+
+    let valid_samples = [
+        ClientError::user(UserErrorKey::MarketNotAccessibleInSpace),
+        ClientError::user(UserErrorKey::MarketUnavailableToYou),
+        ClientError::user(UserErrorKey::MktAsksMustSpecifyItems),
+        ClientError::user_with_args(
+            UserErrorKey::MktInvalidMarketType,
+            [("item", UserErrorArg::Int(34))],
+        ),
+        ClientError::user(UserErrorKey::MktInvalidRegion),
+        ClientError::user(UserErrorKey::MktNonExistingOrder),
+        ClientError::user_with_args(
+            UserErrorKey::MktNotEnoughCash,
+            [
+                ("cashAmount", UserErrorArg::IskCents(IskCents(1_000_00))),
+                ("tax", UserErrorArg::IskCents(IskCents(50_00))),
+                ("balance", UserErrorArg::IskCents(IskCents(200_00))),
+            ],
+        ),
+        ClientError::user(UserErrorKey::MktNotOwner),
+        ClientError::user(UserErrorKey::MktOrderDidNotMatch),
+        ClientError::user_with_args(
+            UserErrorKey::RepackageBeforeSelling,
+            [("item", UserErrorArg::Int(587))],
+        ),
+        ClientError::user_with_args(
+            UserErrorKey::NotEnoughMoney,
+            [
+                ("balance", UserErrorArg::IskCents(IskCents(100_00))),
+                ("amount", UserErrorArg::IskCents(IskCents(500_00))),
+            ],
+        ),
+        ClientError::user_with_args(
+            UserErrorKey::MarketExceededOrderCount,
+            [
+                ("curCnt", UserErrorArg::Int(17)),
+                ("maxCnt", UserErrorArg::Int(17)),
+            ],
+        ),
+    ];
+
+    for err in &valid_samples {
+        catalogue
+            .validate_client_error(err)
+            .unwrap_or_else(|e| panic!("market sample {err:?} failed V24 validation: {e:?}"));
+        let mapped = BridgeRpcError::from_rpc_fault(RpcFault::client(err.clone()))
+            .to_client_error_mapped("marketProxy", "PlaceMultiSellOrder");
+        assert!(!mapped.used_unmapped_custom_info_fallback);
+        assert_eq!(&mapped.client_error, err);
+    }
+
+    let missing_repackage = catalogue
+        .validate_client_error(&ClientError::user(UserErrorKey::RepackageBeforeSelling))
+        .expect_err("RepackageBeforeSelling without item must fail");
+    assert!(
+        missing_repackage.iter().any(|e| e.contains("item")),
+        "{missing_repackage:?}"
+    );
+
+    let missing_cash = catalogue
+        .validate_client_error(&ClientError::user(UserErrorKey::MktNotEnoughCash))
+        .expect_err("MktNotEnoughCash without params must fail");
+    assert!(
+        missing_cash.iter().any(|e| e.contains("cashAmount"))
+            && missing_cash.iter().any(|e| e.contains("tax"))
+            && missing_cash.iter().any(|e| e.contains("balance")),
+        "{missing_cash:?}"
+    );
+
+    let bad_item_kind = catalogue
+        .validate_client_error(&ClientError::user_with_args(
+            UserErrorKey::MktInvalidMarketType,
+            [("item", UserErrorArg::Str("Tritanium".into()))],
+        ))
+        .expect_err("non-integer item arg must fail V24ParamKind::Item validation");
+    assert!(
+        bad_item_kind.iter().any(|e| e.contains("item")),
+        "{bad_item_kind:?}"
     );
 }
