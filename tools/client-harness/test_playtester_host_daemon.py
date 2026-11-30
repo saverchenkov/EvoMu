@@ -3305,9 +3305,17 @@ class TestSpeedupOptimizations(unittest.TestCase):
                 '  File "eve/client/script/ui/shared/inventory/invWindow.py", line 812, in _MoveItems\n'
                 "UserError: User error, msg=NotEnoughCargoSpace, dict={'space': 5.0}\n"
             )
-            low_cargo_state = {"inventory_state": {"cargo_capacity_m3": 100.0, "cargo_used_m3": 99.0, "cargo_free_m3": 1.0}}
+            low_cargo_state = {"inventory_state": {"cargo_capacity_m3": 100.0, "cargo_used_m3": 100.0, "cargo_free_m3": 0.0}}
             self.assertFalse(oracle._is_unhandled_tasklet_traceback("Unhandled exception in invWindow._MoveItems", inv_move_tb, ui_state=low_cargo_state))
             self.assertTrue(oracle.is_ignorable_client_traceback("Unhandled exception in invWindow._MoveItems", inv_move_tb, ui_state=low_cargo_state))
+            # Uncorroborated server dvals without local item/action volume metadata fails closed when free_m3 > 0.1
+            self.assertTrue(
+                oracle._is_unhandled_tasklet_traceback(
+                    "Unhandled exception in invWindow._MoveItems",
+                    inv_move_tb,
+                    ui_state={"inventory_state": {"cargo_capacity_m3": 100.0, "cargo_used_m3": 99.0, "cargo_free_m3": 1.0}},
+                )
+            )
             self.assertTrue(oracle._is_unhandled_tasklet_traceback("Unhandled exception in invWindow._MoveItems", inv_move_tb))
 
             inv_move_crash_tb = (

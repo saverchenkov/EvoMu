@@ -5230,6 +5230,7 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
         ("med_slots", "medSlots", 13),
         ("low_slots", "lowSlots", 12),
         ("rig_slots", "rigSlots", 1137),
+        ("subsystem_slots", "maxSubSystems", 1367),
         ("turret_slots_left", "turretSlotsLeft", 102),
         ("launcher_slots_left", "launcherSlotsLeft", 101),
     ):
@@ -6189,12 +6190,15 @@ def _get_state_snapshot(sm):
             explicit_cargo_items = []
             unified_cargo_seen = False
             unified_cargo_items = []
+            active_ship_full_scanned = False
             hangar_seen = False
             hangar_items = []
             hangar_containers = set()
             station_hangar_seen = False
             station_items_seen = False
-            deliveries_seen = False
+            station_deliveries_seen = False
+            upwell_deliveries_173_seen = False
+            upwell_deliveries_187_seen = False
             deliveries_items = []
             docked_extra_by_loc = {}
             full_scanned_locs = set()
@@ -6279,6 +6283,8 @@ def _get_state_snapshot(sm):
                             [it for it in item_vals if _item_flag_id(it) in (None, flag_k)]
                         )
                     elif flag_k is None:
+                        if listed_flags is None or None in listed_flags:
+                            active_ship_full_scanned = True
                         if listed_flags is None or None in listed_flags or 5 in listed_flags:
                             unified_cargo_seen = True
                             for it in item_vals:
@@ -6310,8 +6316,12 @@ def _get_state_snapshot(sm):
                         continue
                     station_id_now = _coerce_optional_int(getattr(sess_live, "stationid", None))
                     structure_id_now = _coerce_optional_int(getattr(sess_live, "structureid", None))
-                    if (station_id_now and flag_k == 62) or (structure_id_now and flag_k in (173, 187)):
-                        deliveries_seen = True
+                    if station_id_now and flag_k == 62:
+                        station_deliveries_seen = True
+                    elif structure_id_now and flag_k == 173:
+                        upwell_deliveries_173_seen = True
+                    elif structure_id_now and flag_k == 187:
+                        upwell_deliveries_187_seen = True
                     for it in item_vals:
                         if _item_flag_id(it) in (None, flag_k):
                             deliveries_items.append(it)
@@ -6651,11 +6661,16 @@ def _get_state_snapshot(sm):
             if hangar_seen:
                 deliv_list = _dedup_inv_items(deliveries_items)
                 station_id_chk = _coerce_optional_int(getattr(sess_live, "stationid", None))
+                structure_id_chk = _coerce_optional_int(getattr(sess_live, "structureid", None))
                 if not station_hangar_seen:
                     docked_has_unscanned = True
-                if station_id_chk and not station_items_seen:
-                    docked_has_unscanned = True
-                if not deliveries_seen:
+                if station_id_chk:
+                    if not station_items_seen or not station_deliveries_seen:
+                        docked_has_unscanned = True
+                elif structure_id_chk:
+                    if not (upwell_deliveries_173_seen and upwell_deliveries_187_seen):
+                        docked_has_unscanned = True
+                else:
                     docked_has_unscanned = True
                 corpid_i = _coerce_optional_int(getattr(sess_live, "corpid", None))
                 if corpid_i is None or corpid_i >= 2000000:
@@ -6715,15 +6730,15 @@ def _get_state_snapshot(sm):
                 if mreqs:
                     ment["required_skills"] = mreqs
                 item_meta[str(miid)] = ment
-            if item_meta or hangar_seen or active_cargo_seen:
+            if item_meta or hangar_seen or active_cargo_seen or active_ship_full_scanned:
                 inventory_state["item_metadata_truncated"] = bool(len(all_meta_items) > 120)
                 inventory_state["item_metadata_by_id"] = item_meta
                 inventory_state["active_ship_inventory_complete"] = bool(
-                    active_cargo_seen and (not ship_has_unscanned) and (len(all_meta_items) <= 120)
+                    active_ship_full_scanned and (not ship_has_unscanned) and (len(all_meta_items) <= 120)
                 )
             if hangar_seen:
                 inventory_state["station_inventory_complete"] = bool(
-                    active_cargo_seen
+                    active_ship_full_scanned
                     and (not ship_has_unscanned)
                     and (not docked_has_unscanned)
                     and (len(all_meta_items) <= 120)

@@ -502,7 +502,6 @@ def _merge_ui_state_snapshots(
                 "hangar_ship_type_ids",
                 "hangar_ship_group_ids",
                 "hangar_has_corvette",
-                "station_inventory_complete",
             )
             p_has_hangar = bool(p_inv.get("hangar_containers_seen"))
             f_has_hangar = bool(f_inv.get("hangar_containers_seen"))
@@ -521,14 +520,14 @@ def _merge_ui_state_snapshots(
                     p_inv["item_metadata_truncated"] = bool(p_inv.get("item_metadata_truncated")) or bool(
                         f_inv.get("item_metadata_truncated")
                     )
+                if p_inv.get("station_inventory_complete") is True:
+                    p_inv["station_inventory_complete"] = False
             else:
                 if p_meta is None and f_meta is not None:
                     p_inv["item_metadata_by_id"] = dict(f_meta)
                 if p_inv.get("item_metadata_truncated") is None and f_inv.get("item_metadata_truncated") is not None:
                     p_inv["item_metadata_truncated"] = f_inv["item_metadata_truncated"]
                 for hk in hangar_keys:
-                    if hk == "station_inventory_complete":
-                        continue
                     if p_inv.get(hk) is None and f_inv.get(hk) is not None:
                         p_inv[hk] = f_inv[hk]
             if bool(p_inv.get("item_metadata_truncated")):
@@ -7902,21 +7901,50 @@ class PlaytesterBugOracle:
             return False, None
 
         dvals = ctx["dict_vals"]
+        target_iids: List[int] = [i for i in (ctx.get("item_ids") or ()) if cls._coerce_positive_int(i) is not None]
+        if ctx.get("item_id") is not None and ctx["item_id"] not in target_iids:
+            target_iids.insert(0, ctx["item_id"])
+        imeta = inv_state.get("item_metadata_by_id") if isinstance(inv_state.get("item_metadata_by_id"), dict) else {}
         local_req_vol: Optional[float] = None
-        if ctx.get("item_id") is not None:
-            imeta = inv_state.get("item_metadata_by_id") if isinstance(inv_state.get("item_metadata_by_id"), dict) else {}
-            mrec = imeta.get(str(ctx["item_id"])) if isinstance(imeta.get(str(ctx["item_id"])), dict) else None
-            if mrec is not None:
+        local_max_vol: Optional[float] = None
+        if target_iids:
+            explicit_qty = cls._coerce_positive_int(
+                ctx.get("move_quantity") or dvals.get("qty") or dvals.get("quantity")
+            )
+            all_known = True
+            exact_known = True
+            tot_max = 0.0
+            tot_req = 0.0
+            for iid in target_iids:
+                mrec = imeta.get(str(iid)) if isinstance(imeta.get(str(iid)), dict) else None
+                if mrec is None:
+                    all_known = False
+                    exact_known = False
+                    break
                 uvol = cls._coerce_finite_float(mrec.get("unit_volume_m3"))
-                explicit_qty = cls._coerce_positive_int(
-                    ctx.get("move_quantity") or dvals.get("qty") or dvals.get("quantity")
-                )
                 src_qty = cls._coerce_positive_int(mrec.get("quantity"))
-                if uvol is not None and uvol > 0.0:
-                    if explicit_qty is not None:
-                        local_req_vol = uvol * float(explicit_qty)
-                    elif src_qty == 1:
-                        local_req_vol = uvol
+                if uvol is None or uvol <= 0.0:
+                    all_known = False
+                    exact_known = False
+                    break
+                if len(target_iids) == 1 and explicit_qty is not None:
+                    v_item = uvol * float(explicit_qty)
+                    tot_max += v_item
+                    tot_req += v_item
+                elif src_qty is not None and src_qty >= 1:
+                    tot_max += uvol * float(src_qty)
+                    if src_qty == 1:
+                        tot_req += uvol
+                    else:
+                        exact_known = False
+                else:
+                    all_known = False
+                    exact_known = False
+                    break
+            if all_known and tot_max > 0.0:
+                local_max_vol = tot_max
+            if exact_known and tot_req > 0.0:
+                local_req_vol = tot_req
 
         act_v = cls._coerce_finite_float((ctx["action"] or {}).get("volume_m3"))
         if act_v is not None and act_v <= 0.0:
@@ -7927,10 +7955,15 @@ class PlaytesterBugOracle:
             if cand_v is not None and cand_v > 0.0:
                 dvals_vol = cand_v
                 break
+        if local_max_vol is not None:
+            if local_max_vol <= free_m3 + 1e-6:
+                return False, None
+            if dvals_vol is not None and dvals_vol > local_max_vol + max(1.0, 0.1 * local_max_vol):
+                return False, None
         if local_req_vol is not None and dvals_vol is not None:
             if dvals_vol > local_req_vol + max(1.0, 0.1 * local_req_vol):
                 return False, None
-        req_vol = local_req_vol if local_req_vol is not None else (act_v if act_v is not None else dvals_vol)
+        req_vol = local_req_vol if local_req_vol is not None else act_v
 
         rep_avail = None
         for ak in ("available", "free", "volumeavailable"):
@@ -9611,7 +9644,6 @@ class PlaytesterBugOracle:
     ) -> Dict[str, int]:
         """Collect `{str(skill_type_id): required_level}` strictly from local client telemetry (never server error payloads)."""
         reqs: Dict[str, int] = {}
-        dvals = ctx["dict_vals"]
 
         def _absorb_req_dict(src: Any) -> None:
             if not isinstance(src, dict):
@@ -9636,16 +9668,17 @@ class PlaytesterBugOracle:
             _absorb_req_dict(matched_mod.get("required_skills"))
 
         skills_state = ui_state.get("skills_state") if isinstance(ui_state.get("skills_state"), dict) else {}
+        act = ctx.get("action") or {}
         cand_tids: List[int] = []
-        if ctx.get("skill_type_id") is not None:
-            cand_tids.append(ctx["skill_type_id"])
-        mod_tid = cls._coerce_positive_int((matched_mod or {}).get("type_id"))
-        if mod_tid is not None and mod_tid not in cand_tids:
-            cand_tids.append(mod_tid)
-        for dk in ("skilltypeid", "typeid", "moduletypeid"):
-            tv = cls._coerce_positive_int(dvals.get(dk))
-            if tv is not None and tv not in cand_tids:
-                cand_tids.append(tv)
+        for sk_c in (
+            ctx.get("skill_type_id"),
+            (matched_mod or {}).get("type_id"),
+            act.get("skill_type_id"),
+            act.get("type_id"),
+        ):
+            tid_v = cls._coerce_positive_int(sk_c)
+            if tid_v is not None and tid_v not in cand_tids:
+                cand_tids.append(tid_v)
         for iid in cand_iids:
             mrec = imeta.get(str(iid))
             if isinstance(mrec, dict):
@@ -9658,7 +9691,7 @@ class PlaytesterBugOracle:
                     _absorb_req_dict(map_src.get(str(tid)))
 
         _absorb_req_dict(ui_state.get("fitting_item_required_skills"))
-        _absorb_req_dict((ctx.get("action") or {}).get("required_skills"))
+        _absorb_req_dict(act.get("required_skills"))
         return reqs
 
     @classmethod
@@ -9752,11 +9785,29 @@ class PlaytesterBugOracle:
         if req_id is None:
             return False, None
 
-        own_locs = {x for x in (char_id, ship_id, station_id, structure_id, 10004) if x is not None}
+        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
+        solarsystem_id = cls._coerce_positive_int(sess.get("solarsystemid"))
+        in_space = space.get("in_space") is True or (station_id is None and structure_id is None)
+        sys_loc = solarsystem_id if in_space else None
+        own_locs = {
+            x
+            for x in (
+                char_id,
+                ship_id,
+                station_id,
+                structure_id,
+                sys_loc,
+                10002,
+                10004,
+                10012,
+                10014,
+                10015,
+            )
+            if x is not None
+        }
         if req_id in own_locs:
             return False, None
 
-        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
         inv_state = ui_state.get("inventory_state") if isinstance(ui_state.get("inventory_state"), dict) else {}
         inacc = inv_state.get("inaccessible_container_ids")
         if isinstance(inacc, list) and req_id in {cls._coerce_positive_int(x) for x in inacc}:
@@ -9796,21 +9847,22 @@ class PlaytesterBugOracle:
                 precond = "container_absent_from_grid"
             else:
                 dist_m = cls._coerce_finite_float(matched_ball.get("distance_m"))
-                b_owner = cls._coerce_positive_int(matched_ball.get("owner_id"))
                 b_cat = cls._coerce_positive_int(matched_ball.get("category_id"))
-                b_grp = cls._coerce_positive_int(matched_ball.get("group_id"))
-                if matched_ball.get("acl_denied") is True:
+                if b_cat == 6:
+                    max_access_dist_m: Optional[float] = 3000.0
+                elif b_cat in (22, 23, 40, 46, 65):
+                    max_access_dist_m = 5000.0
+                elif b_cat == 2:
+                    max_access_dist_m = cls._MAX_PERIMETER_DISTANCE_M
+                else:
+                    max_access_dist_m = None
+
+                if matched_ball.get("acl_denied") is True or matched_ball.get("password_locked") is True:
                     precond = "container_acl_denied"
-                elif dist_m is not None and dist_m > cls._MAX_PERIMETER_DISTANCE_M:
-                    precond = "container_outside_2500m"
-                elif (
-                    b_owner is not None
-                    and char_id is not None
-                    and b_owner != char_id
-                    and b_grp in (340, 448)
-                    and b_cat != 6
-                ):
-                    precond = "foreign_container"
+                elif dist_m is not None and max_access_dist_m is not None and dist_m > max_access_dist_m:
+                    precond = "container_outside_access_range"
+                elif dist_m is not None and max_access_dist_m is None and dist_m > 5000.0:
+                    precond = "container_outside_access_range"
                 else:
                     return False, None
             return True, {
@@ -9965,16 +10017,10 @@ class PlaytesterBugOracle:
         active_ship_id = cls._coerce_positive_int(sess.get("shipid"))
         if active_ship_id is None:
             return False, None
-        dvals = ctx["dict_vals"]
         cand_ids = set(ctx.get("item_ids") or ())
-        for v in (ctx.get("item_id"), dvals.get("itemid")):
-            iv = cls._coerce_positive_int(v)
-            if iv is not None:
-                cand_ids.add(iv)
-        if not cand_ids:
-            s_iv = cls._coerce_positive_int(dvals.get("shipid"))
-            if s_iv is not None:
-                cand_ids.add(s_iv)
+        iv = cls._coerce_positive_int(ctx.get("item_id"))
+        if iv is not None:
+            cand_ids.add(iv)
         if active_ship_id not in cand_ids:
             return False, None
         return True, {
@@ -10366,7 +10412,6 @@ class PlaytesterBugOracle:
         if sess.get("stationid") or sess.get("structureid") or space.get("in_space") is not True:
             return False, None
         ship_state = ui_state.get("ship_state") if isinstance(ui_state.get("ship_state"), dict) else {}
-        skills_state = ui_state.get("skills_state") if isinstance(ui_state.get("skills_state"), dict) else {}
 
         active_raw = space.get("active_drones_count") if space.get("active_drones_count") is not None else ship_state.get("active_drones_count")
         active_cnt = cls._coerce_nonneg_int(active_raw)
@@ -10417,10 +10462,11 @@ class PlaytesterBugOracle:
         """Exempt `IncompatibleAmmo` ONLY when module metadata & charge metadata confirm incompatibility."""
         if not isinstance(ui_state, dict):
             return False, None
+        act = ctx.get("action") or {}
         mods, is_spec = cls._find_matching_ship_modules(
             ui_state,
             module_id=ctx.get("module_id"),
-            type_id=cls._coerce_positive_int(ctx["dict_vals"].get("module")),
+            type_id=cls._coerce_positive_int(act.get("module_type_id")),
             target_hint=ctx.get("module_hint") or "",
         )
         if not mods:
@@ -10431,18 +10477,14 @@ class PlaytesterBugOracle:
         if mod.get("takes_charge") is False:
             return True, {"key": "IncompatibleAmmo", "mechanism": "precondition_verified", "precondition": "module_takes_no_charges", "verified": True, "detail": raw_err[:240]}
 
-        dvals = ctx["dict_vals"]
         inv_state = ui_state.get("inventory_state") if isinstance(ui_state.get("inventory_state"), dict) else {}
         imeta = inv_state.get("item_metadata_by_id") if isinstance(inv_state.get("item_metadata_by_id"), dict) else {}
-        act = ctx.get("action") or {}
         charge_meta = None
-        for ciid in (ctx.get("item_id"), dvals.get("chargeid"), act.get("charge_item_id")):
+        for ciid in (ctx.get("item_id"), act.get("charge_item_id")):
             if ciid is not None and isinstance(imeta.get(str(ciid)), dict):
                 charge_meta = imeta[str(ciid)]
                 break
-        req_ctid = cls._coerce_positive_int(
-            ctx.get("charge_type_id") or dvals.get("chargetypeid") or act.get("charge_type_id")
-        )
+        req_ctid = cls._coerce_positive_int(ctx.get("charge_type_id") or act.get("charge_type_id"))
         if charge_meta is None and req_ctid is not None:
             by_type = ui_state.get("charge_metadata_by_type") if isinstance(ui_state.get("charge_metadata_by_type"), dict) else {}
             if isinstance(by_type.get(str(req_ctid)), dict):
@@ -10453,9 +10495,9 @@ class PlaytesterBugOracle:
                         charge_meta = m_rec
                         break
 
-        c_cat = cls._coerce_positive_int((charge_meta or {}).get("category_id") or dvals.get("charge_category_id") or act.get("charge_category_id"))
-        c_grp = cls._coerce_positive_int((charge_meta or {}).get("group_id") or dvals.get("charge_group_id") or act.get("charge_group_id"))
-        c_size = cls._coerce_positive_int((charge_meta or {}).get("charge_size") or dvals.get("charge_size") or act.get("charge_size"))
+        c_cat = cls._coerce_positive_int((charge_meta or {}).get("category_id") or act.get("charge_category_id"))
+        c_grp = cls._coerce_positive_int((charge_meta or {}).get("group_id") or act.get("charge_group_id"))
+        c_size = cls._coerce_positive_int((charge_meta or {}).get("charge_size") or act.get("charge_size"))
         c_vol = cls._coerce_finite_float((charge_meta or {}).get("unit_volume_m3") or act.get("charge_volume_m3"))
 
         if c_cat is not None and c_cat != 8:
@@ -10492,18 +10534,13 @@ class PlaytesterBugOracle:
             if isinstance(m, dict) and (moving_iid is None or cls._coerce_positive_int(m.get("item_id")) != moving_iid)
         ]
 
-        dvals = ctx["dict_vals"]
         act = ctx.get("action") or {}
         inv_state = ui_state.get("inventory_state") if isinstance(ui_state.get("inventory_state"), dict) else {}
         imeta = inv_state.get("item_metadata_by_id") if isinstance(inv_state.get("item_metadata_by_id"), dict) else {}
         mrec = imeta.get(str(moving_iid)) if (moving_iid is not None and isinstance(imeta.get(str(moving_iid)), dict)) else {}
 
-        tgt_gid = cls._coerce_positive_int(mrec.get("group_id") or dvals.get("groupid") or act.get("group_id"))
-        tgt_tid = cls._coerce_positive_int(mrec.get("type_id") or dvals.get("typeid") or act.get("type_id"))
-        if tgt_gid is None:
-            m_g = re.search(r"\bgroup\s+(\d+)\b", raw_err or "", flags=re.IGNORECASE)
-            if m_g:
-                tgt_gid = int(m_g.group(1))
+        tgt_gid = cls._coerce_positive_int(mrec.get("group_id") or act.get("group_id"))
+        tgt_tid = cls._coerce_positive_int(mrec.get("type_id") or act.get("type_id"))
 
         if tgt_gid is not None:
             same_g = [m for m in mods if cls._coerce_positive_int(m.get("group_id")) == tgt_gid]
@@ -10660,6 +10697,8 @@ class PlaytesterBugOracle:
                     return "low"
                 if 92 <= fid <= 99:
                     return "rig"
+                if 125 <= fid <= 132:
+                    return "sub"
             sname = str(m.get("slot_name") or "").lower()
             if "high" in sname:
                 return "hi"
@@ -10667,6 +10706,10 @@ class PlaytesterBugOracle:
                 return "med"
             if "low" in sname:
                 return "low"
+            if "rig" in sname:
+                return "rig"
+            if "sub" in sname:
+                return "sub"
             return ""
 
         rack_caps = {
@@ -10674,43 +10717,52 @@ class PlaytesterBugOracle:
             "med": ship_state.get("med_slots"),
             "low": ship_state.get("low_slots"),
             "rig": ship_state.get("rig_slots"),
+            "sub": ship_state.get("subsystem_slots"),
         }
-        rack_counts = {"hi": 0, "med": 0, "low": 0, "rig": 0}
+        rack_counts = {"hi": 0, "med": 0, "low": 0, "rig": 0, "sub": 0}
         for m in mods:
             rk = _mod_rack(m)
             if rk:
                 rack_counts[rk] += 1
 
-        req_rack = None
-        for rname in ("hi", "med", "low", "rig"):
-            if re.search(rf"\b{rname}\w*\s+slot", reason_low):
-                req_rack = rname
-                break
-        if req_rack is None and ctx.get("bay_flag") is not None:
+        bay_rack = None
+        if ctx.get("bay_flag") is not None:
             bf = int(ctx["bay_flag"])
             if 27 <= bf <= 34:
-                req_rack = "hi"
+                bay_rack = "hi"
             elif 19 <= bf <= 26:
-                req_rack = "med"
+                bay_rack = "med"
             elif 11 <= bf <= 18:
-                req_rack = "low"
+                bay_rack = "low"
             elif 92 <= bf <= 99:
-                req_rack = "rig"
+                bay_rack = "rig"
+            elif 125 <= bf <= 132:
+                bay_rack = "sub"
+
+        item_rack = str((ctx.get("action") or {}).get("item_rack") or "").strip().lower()
+        if item_rack not in rack_counts:
+            item_rack = ""
+
+        err_rack = None
+        for rname in ("hi", "med", "low", "rig", "sub"):
+            if re.search(rf"\b{rname}\w*\s+slot", reason_low):
+                err_rack = rname
+                break
+
+        if "invalid slot" in reason_low and bay_rack is not None and item_rack and bay_rack != item_rack:
+            if err_rack is None or err_rack == bay_rack or err_rack == item_rack:
+                return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": "incompatible_slot_rack", "verified": True, "detail": raw_err[:240]}
+            return False, None
+
+        client_rack = bay_rack or (item_rack if item_rack else None)
+        if client_rack is not None and err_rack is not None and err_rack != client_rack:
+            return False, None
+        req_rack = client_rack if client_rack is not None else err_rack
 
         if req_rack is not None:
             cap_v = cls._coerce_nonneg_int(rack_caps.get(req_rack))
             if cap_v is not None and (cap_v == 0 or rack_counts[req_rack] >= cap_v):
                 return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": f"{req_rack}_slots_full", "verified": True, "detail": raw_err[:240]}
-            item_rack = str((ctx.get("action") or {}).get("item_rack") or "").strip().lower()
-            if "invalid slot" in reason_low and item_rack in rack_counts and item_rack != req_rack:
-                return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": "incompatible_slot_rack", "verified": True, "detail": raw_err[:240]}
-            return False, None
-
-        item_rack = str((ctx.get("action") or {}).get("item_rack") or "").strip().lower()
-        if item_rack in rack_caps:
-            cap_i = cls._coerce_nonneg_int(rack_caps.get(item_rack))
-            if cap_i is not None and (cap_i == 0 or rack_counts[item_rack] >= cap_i):
-                return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": f"{item_rack}_slots_full", "verified": True, "detail": raw_err[:240]}
             return False, None
 
         if "invalid slot" in reason_low:
@@ -10722,14 +10774,13 @@ class PlaytesterBugOracle:
         )
         if not has_slot_cue:
             return False, None
-        core_caps = {rk: cls._coerce_nonneg_int(rack_caps.get(rk)) for rk in ("hi", "med", "low")}
+        req_racks = ["hi", "med", "low", "rig"]
+        ship_grp = cls._coerce_positive_int(ship_state.get("ship_group_id"))
+        if ship_grp == 963 or ship_state.get("subsystem_slots") is not None:
+            req_racks.append("sub")
+        core_caps = {rk: cls._coerce_nonneg_int(rack_caps.get(rk)) for rk in req_racks}
         if any(cv is None for cv in core_caps.values()):
             return False, None
-        if rack_caps.get("rig") is not None:
-            rig_cap = cls._coerce_nonneg_int(rack_caps.get("rig"))
-            if rig_cap is None:
-                return False, None
-            core_caps["rig"] = rig_cap
         capable_racks = [(rk, cv) for rk, cv in core_caps.items() if cv is not None and cv > 0]
         if capable_racks and all(rack_counts[rk] >= cv for rk, cv in capable_racks):
             return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": "all_populated_racks_full", "verified": True, "detail": raw_err[:240]}
@@ -10851,8 +10902,6 @@ class PlaytesterBugOracle:
             prop_dicts = [{"type_id": t, "level": lv} for (t, lv) in proposed_q]
             explicit_sk_tid = cls._coerce_positive_int(
                 ctx.get("skill_type_id")
-                or ctx["dict_vals"].get("skilltypeid")
-                or ctx["dict_vals"].get("typeid")
                 or (ctx.get("action") or {}).get("skill_type_id")
             )
             err_req_map = (
@@ -10882,16 +10931,6 @@ class PlaytesterBugOracle:
                 if _prereq_missing_before(req_sk, q_items[:pos_idx]):
                     return True, {"key": "QueueCannotPlaceSkillBeforeRequirements", "mechanism": "precondition_verified", "precondition": "skill_placed_before_prerequisite", "verified": True, "detail": raw_err[:240]}
                 return False, None
-
-        if queue_truncated:
-            return False, None
-        for idx, qi in enumerate(q_items):
-            tid_i = cls._coerce_positive_int(qi.get("type_id"))
-            if tid_i is None:
-                continue
-            parsed_r = _reqs_for_tid(tid_i)
-            if parsed_r and _prereq_missing_before(parsed_r, q_items[:idx]):
-                return True, {"key": "QueueCannotPlaceSkillBeforeRequirements", "mechanism": "precondition_verified", "precondition": "queue_order_violates_prerequisite", "verified": True, "skill_type_id": tid_i, "detail": raw_err[:240]}
         return False, None
 
     @classmethod
@@ -10923,21 +10962,18 @@ class PlaytesterBugOracle:
         if not known_ids:
             return False, None
 
-        dvals = ctx["dict_vals"]
         inv_state = ui_state.get("inventory_state") if isinstance(ui_state.get("inventory_state"), dict) else {}
         imeta = inv_state.get("item_metadata_by_id") if isinstance(inv_state.get("item_metadata_by_id"), dict) else {}
-        skill_tid = cls._coerce_positive_int(
-            ctx.get("skill_type_id") or dvals.get("skilltypeid") or dvals.get("typeid") or dvals.get("skill")
-        )
-        if skill_tid is None:
-            act = ctx.get("action") or {}
-            skill_tid = cls._coerce_positive_int(act.get("skill_type_id") or act.get("type_id"))
+        act = ctx.get("action") or {}
+        skill_tid = cls._coerce_positive_int(ctx.get("skill_type_id"))
         if skill_tid is None:
             for iid in list(ctx.get("item_ids") or ()) + ([ctx["item_id"]] if ctx.get("item_id") is not None else []):
                 mrec = imeta.get(str(iid))
                 if isinstance(mrec, dict) and cls._coerce_positive_int(mrec.get("type_id")) is not None:
                     skill_tid = cls._coerce_positive_int(mrec.get("type_id"))
                     break
+        if skill_tid is None:
+            skill_tid = cls._coerce_positive_int(act.get("skill_type_id") or act.get("type_id"))
         if skill_tid is None or skill_tid not in known_ids:
             return False, None
         return True, {
