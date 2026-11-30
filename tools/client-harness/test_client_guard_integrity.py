@@ -9983,6 +9983,205 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
             expected_key="DeploymentTooCloseToGate",
         )
 
+    def test_r8_findings_exact_method_allowlists_bay_flag_and_docked_requirement(self):
+        # (a) In-space dogmaIM.Activate/Deactivate/Overload firing at or selecting a NoCore/acl_denied Citadel fails closed
+        in_space_nocore_citadel = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {
+                "in_space": True,
+                "solar_system_id": 30004759,
+                "selected_item": {"item_id": 1001000001002, "type_id": 35832, "group_id": 1657, "category_id": 65},
+            },
+            "structures_state": {
+                "solar_system_id": 30004759,
+                "structures_by_id": {
+                    "1001000001002": {
+                        "structure_id": 1001000001002,
+                        "type_id": 35832,
+                        "group_id": 1657,
+                        "solar_system_id": 30004759,
+                        "state": "NoCore",
+                        "state_id": 101,
+                        "quantum_core_installed": False,
+                        "acl_denied": True,
+                    }
+                },
+            },
+        }
+        for meth, args_s in (
+            ("Activate", "(88001, 'targetAttack', 1001000001002)"),
+            ("Deactivate", "(88001,)"),
+            ("Overload", "(88001,)"),
+        ):
+            for e_key in ("QuantumCoreRequired", "CannotUseFittingInStructureWithoutDeed", "StructureNotOperational", "StructureServiceUnavailable", "StructureServiceAccessDenied"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": "dogmaIM", "method": meth, "args": args_s, "error": f"UserError('{e_key}', {{}})"},
+                        "",
+                        ui_state=in_space_nocore_citadel,
+                    ),
+                    f"dogmaIM.{meth} falsely exempted {e_key}",
+                )
+
+        # (b) Docked read-only marketProxy / jumpCloneSvc queries with online_services=[] fail closed, while mutating order/clone RPCs verify
+        docked_no_modules = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "structureid": 1001000001010, "shipid": 2002},
+            "structures_state": {
+                "current_structure_id": 1001000001010,
+                "solar_system_id": 30004759,
+                "dockable_structures_loaded": True,
+                "dockable_structure_ids": [1001000001010],
+                "structures_by_id": {
+                    "1001000001010": {
+                        "structure_id": 1001000001010,
+                        "type_id": 35832,
+                        "group_id": 1657,
+                        "solar_system_id": 30004759,
+                        "state": "ShieldVulnerable",
+                        "state_id": 110,
+                        "quantum_core_installed": True,
+                        "online_services": [],
+                        "docking_allowed": True,
+                    }
+                },
+            },
+        }
+        for svc, meth, args_s in (
+            ("marketProxy", "GetOrders", "(34,)"),
+            ("marketProxy", "GetRegionBest", "()"),
+            ("marketProxy", "GetCharOrders", "()"),
+            ("marketProxy", "GetMarketGroups", "()"),
+            ("marketProxy", "GetNewPriceHistory", "(34,)"),
+            ("jumpCloneSvc", "GetCloneState", "()"),
+        ):
+            for e_key in ("StructureServiceAccessDenied", "StructureServiceUnavailable"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": svc, "method": meth, "args": args_s, "error": f"UserError('{e_key}', {{}})"},
+                        "",
+                        ui_state=docked_no_modules,
+                    ),
+                    f"{svc}.{meth} falsely exempted {e_key}",
+                )
+        self._assert_verified(
+            {"service": "marketProxy", "method": "PlaceBuyOrder", "args": "(1001000001010, 34, 10.0, 1)", "error": "UserError('StructureServiceAccessDenied', {})"},
+            docked_no_modules,
+            expected_key="StructureServiceAccessDenied",
+        )
+        self._assert_verified(
+            {"service": "jumpCloneSvc", "method": "InstallCloneInStation", "args": "()", "error": "UserError('StructureServiceAccessDenied', {})"},
+            docked_no_modules,
+            expected_key="StructureServiceAccessDenied",
+        )
+
+        # (c) CharacterHasService / CharacterGetService / RelinquishControl / GetJumpBridgesWithMyAccess / GetNearbyJumpBridges fail closed
+        docked_nocore = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "structureid": 1001000001002, "shipid": 2002},
+            "structures_state": {
+                "current_structure_id": 1001000001002,
+                "solar_system_id": 30004759,
+                "structures_by_id": {
+                    "1001000001002": {
+                        "structure_id": 1001000001002,
+                        "type_id": 35832,
+                        "group_id": 1657,
+                        "solar_system_id": 30004759,
+                        "state": "NoCore",
+                        "state_id": 101,
+                        "quantum_core_installed": False,
+                        "acl_denied": True,
+                    }
+                },
+            },
+        }
+        for svc, meth, args_s in (
+            ("structureSettings", "CharacterHasService", "(1001000001002, 4)"),
+            ("structureSettings", "CharacterGetService", "(1001000001002, 4)"),
+            ("structureControl", "RelinquishControl", "(1001000001002,)"),
+            ("structureControl", "ReleaseControl", "(1001000001002,)"),
+            ("structureControl", "EjectFromStructure", "(1001000001002,)"),
+            ("structureJumpBridgeMgr", "GetJumpBridgesWithMyAccess", "()"),
+            ("structureJumpBridgeMgr", "GetNearbyJumpBridges", "()"),
+        ):
+            for e_key in ("QuantumCoreRequired", "StructureNotOperational", "StructureServiceUnavailable", "StructureServiceAccessDenied"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": svc, "method": meth, "args": args_s, "error": f"UserError('{e_key}', {{}})"},
+                        "",
+                        ui_state=docked_nocore,
+                    ),
+                    f"{svc}.{meth} falsely exempted {e_key}",
+                )
+
+        # (d) Non-fitting invbroker.MultiAdd (Cargo=5, Hangar=4) fails closed in NoCore; fitting slot 27 & auto-fit 0 verify QuantumCoreRequired
+        for non_fit_flag in (4, 5):
+            for e_key in ("QuantumCoreRequired", "CannotUseFittingInStructureWithoutDeed", "StructureNotOperational", "StructureServiceUnavailable"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": "invbroker", "method": "MultiAdd", "args": f"([777001], 2002, {non_fit_flag})", "error": f"UserError('{e_key}', {{}})"},
+                        "",
+                        ui_state=docked_nocore,
+                    ),
+                    f"MultiAdd flag={non_fit_flag} falsely exempted {e_key}",
+                )
+        for fit_flag in (0, 27):
+            self._assert_verified(
+                {"service": "invbroker", "method": "MultiAdd", "args": f"([777001], 2002, {fit_flag})", "error": "UserError('CannotUseFittingInStructureWithoutDeed', {})"},
+                docked_nocore,
+                expected_key="QuantumCoreRequired",
+            )
+
+        # (e) Docked-only ops in space against selected_item NoCore Citadel fail closed
+        for svc, meth, args_s, e_key in (
+            ("dogmaIM", "TryFit", "([777001],)", "CannotUseFittingInStructureWithoutDeed"),
+            ("repairSvc", "RepairItemsInStructure", "([777001],)", "CannotRepairInStructureWithoutDeed"),
+            ("marketQuote", "PlaceOrder", "(1001000001002, 34)", "QuantumCoreRequired"),
+            ("jumpCloneSvc", "CloneJump", "(1,)", "QuantumCoreRequired"),
+            ("corpStationMgr", "RentOffice", "(10,)", "StructureNotOperational"),
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": svc, "method": meth, "args": args_s, "error": f"UserError('{e_key}', {{}})"},
+                    "",
+                    ui_state=in_space_nocore_citadel,
+                ),
+                f"In-space {svc}.{meth} falsely exempted {e_key}",
+            )
+
+        # R8 P2 #2 & #3 checks: StructureServiceUnavailable does not exempt Dock/DropOffItems, and empty-args Drop/LaunchForCorporation fails closed on stale deployment_entity in Jita
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDocking", "method": "Dock", "args": "(1001000001004,)", "error": "UserError('StructureServiceUnavailable', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                    "space": {"in_space": True},
+                    "structures_state": {"dockable_structures_loaded": True, "dockable_structure_ids": [], "structures_by_id": {"1001000001004": {"structure_id": 1001000001004, "type_id": 35832, "group_id": 1657, "solar_system_id": 30004759, "state": "ShieldVulnerable"}}},
+                },
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureCargoDelivery", "method": "DropOffItems", "args": "([777001], 2002, 1001000001012)", "error": "UserError('StructureServiceUnavailable', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                    "space": {"in_space": True},
+                    "structures_state": {"structures_by_id": {"1001000001012": {"structure_id": 1001000001012, "type_id": 35832, "group_id": 1657, "solar_system_id": 30004759, "state": "DeployVulnerable", "state_id": 116, "quantum_core_installed": True}}},
+                },
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "stationSvc", "method": "LaunchForCorporation", "args": "()", "error": "UserError('CantDeployBlocked', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "solarsystemid": 30000142, "shipid": 2002},
+                    "space": {"in_space": True, "solar_system_id": 30000142, "security_status": 0.9, "deployment_entity": {"is_deploying": True, "blocked": True}},
+                },
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

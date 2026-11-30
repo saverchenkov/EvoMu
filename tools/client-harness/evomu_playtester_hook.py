@@ -6321,6 +6321,8 @@ def _get_state_snapshot(sm):
                         pass
                 ego_xyz_r = _extract_ball_xyz_radius(ego_ball)
                 ego_xyz = ego_xyz_r[:3] if ego_xyz_r is not None else None
+                if ego_xyz_r is not None and isinstance(space_info.get("ego"), dict):
+                    space_info["ego"]["radius_m"] = round(ego_xyz_r[3], 1)
                 if anchor_offset is not None and ego_xyz is not None:
                     anchor_origin = (
                         ego_xyz[0] + anchor_offset[0],

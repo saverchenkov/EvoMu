@@ -7934,19 +7934,25 @@ class PlaytesterBugOracle:
         if not structure_service:
             if meth_low in ("dock", "cmddock") or ("docking" in svc_low and meth_low == ""):
                 structure_service = "docking"
-            elif "repair" in svc_low or "repair" in meth_low:
+            elif meth_low in ("repairitemsinstructure", "repairitemsinstation", "repairitems", "repair") or ("repair" in svc_low and meth_low == ""):
                 structure_service = "repair"
-            elif svc_low in ("dogmaim", "fitting") or meth_low in ("multiadd", "tryfit", "fit", "setmoduleonline"):
+            elif (
+                meth_low in ("tryfit", "fit", "fitdrone", "stripfitting", "savefitting", "fitmodules", "setmoduleonline", "onlinemodule", "takemoduleoffline", "loadammo")
+                or (meth_low in ("multiadd", "add", "mergeitemsintocontainers") and cls._is_fitting_bay_flag(bay_flag))
+                or (svc_low in ("fitting", "shipfitting") and meth_low == "")
+            ):
                 structure_service = "fitting"
-            elif svc_low in ("jumpclonesvc", "clonejump"):
+            elif meth_low in ("installcloneinstation", "installclone", "clonejump", "destroyinstalledclone") or (svc_low in ("jumpclonesvc", "clonejump") and meth_low == ""):
                 structure_service = "cloning"
-            elif svc_low in ("marketquote", "marketproxy"):
+            elif meth_low in ("placeorder", "placecharorder", "placebuyorder", "placemultisellorder", "placeplexsellorder", "modifyorder", "buymultipleitems") or (svc_low in ("marketquote", "marketproxy") and meth_low == ""):
                 structure_service = "market"
-            elif "industry" in svc_low:
+            elif meth_low in ("installjob", "completejob", "completemanyjobs", "canceljob") or ("industry" in svc_low and meth_low == ""):
                 structure_service = "industry"
-            elif "reprocessing" in svc_low:
+            elif meth_low in ("reprocess", "reprocessitems") or ("reprocessing" in svc_low and meth_low == ""):
                 structure_service = "reprocessing"
-            elif svc_low == "structurejumpbridgemgr" or meth_low in ("cmdjumpthroughstructurestargate", "cmdjumpthroughbridge", "cmdjumpbridge"):
+            elif meth_low in ("rentoffice", "rentfactionoffice", "unrentoffice"):
+                structure_service = "offices"
+            elif meth_low in ("cmdjumpthroughstructurestargate", "cmdjumpthroughbridge", "cmdjumpbridge") or (svc_low == "structurejumpbridgemgr" and meth_low == ""):
                 structure_service = "jump_bridge"
 
         return {
@@ -11287,51 +11293,61 @@ class PlaytesterBugOracle:
     _NO_STRUCTURE_FALLBACK_METHODS = frozenset(
         ("cmdstop", "stop", "undock", "cmdsetshipfullspeed", "warptopoint")
     )
-    _STRUCTURE_SERVICE_OP_SERVICES = frozenset((
-        "dogmaim",
-        "fitting",
-        "shipfitting",
-        "repairsvc",
-        "marketquote",
-        "marketproxy",
-        "jumpclonesvc",
-        "clonejump",
-        "structurecontrol",
-        "structurejumpbridgemgr",
-        "indymanager",
-        "industryfacility",
-        "reprocessingsvc",
-        "corpstationmgr",
-    ))
-    _STRUCTURE_SERVICE_OP_METHODS = frozenset((
-        "takecontrol",
-        "boardstructure",
-        "relinquishcontrol",
+    _DOCKED_ONLY_STRUCTURE_METHODS = frozenset((
         "setmoduleonline",
         "onlinemodule",
         "takemoduleoffline",
-        "activatestructureservice",
-        "charactercheckservice",
-        "characterhasservice",
-        "charactergetservice",
-        "multiadd",
+        "loadammo",
         "tryfit",
         "fit",
         "fitdrone",
         "stripfitting",
         "savefitting",
-        "loadammo",
+        "fitmodules",
+        "multiadd",
+        "add",
+        "mergeitemsintocontainers",
         "repairitemsinstructure",
+        "repairitemsinstation",
+        "repairitems",
+        "repair",
         "placeorder",
+        "placecharorder",
+        "placebuyorder",
+        "placemultisellorder",
+        "placeplexsellorder",
         "modifyorder",
-        "cancelorder",
+        "buymultipleitems",
+        "installcloneinstation",
         "installclone",
         "clonejump",
+        "destroyinstalledclone",
         "rentoffice",
         "rentfactionoffice",
+        "unrentoffice",
+        "reprocess",
+        "reprocessitems",
+    ))
+    _SPACE_OR_REMOTE_STRUCTURE_METHODS = frozenset((
+        "takecontrol",
+        "boardstructure",
+        "activatestructureservice",
+        "charactercheckservice",
+        "installjob",
+        "completejob",
+        "completemanyjobs",
+        "canceljob",
         "cmdjumpthroughstructurestargate",
         "cmdjumpthroughbridge",
         "cmdjumpbridge",
+    ))
+    _DOCKED_ONLY_STRUCTURE_ACTIONS = frozenset((
+        "fit_module",
+        "online_module",
+        "repair",
+        "market",
+        "reprocess",
+        "cloning",
     ))
     _STRUCTURE_SERVICE_OP_ACTIONS = frozenset((
         "",
@@ -11347,31 +11363,27 @@ class PlaytesterBugOracle:
         "jump_bridge",
         "activate_structure_service",
     ))
-    _STRUCTURE_OP_DENIED_METHODS = frozenset((
-        "undock",
-        "setstructureprofile",
-        "unanchor",
-        "renamestructure",
-        "addstructurequantumcore",
-        "installquantumcore",
-        "locktarget",
-        "addtarget",
-        "cmdstop",
-        "stop",
-        "cmdorbit",
-        "cmdalignto",
-        "cmdfollowball",
-        "cmdapproach",
-        "cmdkeepatrange",
-        "warptoobject",
-        "cmdwarptostuff",
-        "cmdwarptostuffautopilot",
-        "warptostuff",
-        "getcashbalance",
-        "saveskillqueue",
-        "sendmail",
-        "list",
-    ))
+
+    @classmethod
+    def _is_fitting_bay_flag(cls, bay_flag: Any) -> bool:
+        """Return True iff `bay_flag` is auto-fit (`None`/`0`) or a ship fitting slot (`11..34 | 125..132`)."""
+        if bay_flag is None:
+            return True
+        if isinstance(bay_flag, bool) or not isinstance(bay_flag, int):
+            return False
+        return bay_flag == 0 or (11 <= bay_flag <= 34) or (125 <= bay_flag <= 132)
+
+    @classmethod
+    def _is_docked_only_structure_op(cls, ctx: Dict[str, Any]) -> bool:
+        """Return True iff the RPC/action is a docked facility check requiring `session.structureid == sid`."""
+        meth_low = str(ctx.get("method") or "").strip().lower()
+        act_type = str((ctx.get("action") or {}).get("type") or "").strip().lower()
+        raw_ue_key = str(ctx.get("raw_ue_key") or "").strip().lower()
+        if raw_ue_key in ("cannotusefittinginstructurewithoutdeed", "cannotrepairinstructurewithoutdeed"):
+            return True
+        if meth_low:
+            return meth_low in cls._DOCKED_ONLY_STRUCTURE_METHODS
+        return act_type in cls._DOCKED_ONLY_STRUCTURE_ACTIONS
 
     @classmethod
     def _is_structure_op_context(
@@ -11382,27 +11394,22 @@ class PlaytesterBugOracle:
         allow_dropoff: bool = False,
         allow_weapons: bool = False,
     ) -> bool:
-        """Return True iff RPC method or action belongs to a structure operation that checks core/op/service ACL."""
+        """Return True iff RPC method or action belongs to an explicit allowlisted facility/ACL-gated operation."""
         svc_low = str(ctx.get("service") or "").strip().lower()
         meth_low = str(ctx.get("method") or "").strip().lower()
         act_type = str((ctx.get("action") or {}).get("type") or "").strip().lower()
-        if meth_low in cls._STRUCTURE_OP_DENIED_METHODS:
-            return False
         if meth_low:
+            if meth_low in ("multiadd", "add", "mergeitemsintocontainers"):
+                return cls._is_fitting_bay_flag(ctx.get("bay_flag"))
             if allow_dock and meth_low in ("dock", "cmddock"):
                 return True
             if allow_dropoff and meth_low in ("dropoffitems", "cargodropoff"):
                 return True
-            if meth_low in cls._STRUCTURE_SERVICE_OP_METHODS:
+            if meth_low in cls._DOCKED_ONLY_STRUCTURE_METHODS or meth_low in cls._SPACE_OR_REMOTE_STRUCTURE_METHODS:
                 return True
-            if allow_weapons and (svc_low == "structureweapons" or meth_low == "addtofuelbay"):
-                return True
-            if (
-                svc_low in cls._STRUCTURE_SERVICE_OP_SERVICES
-                or "repair" in meth_low
-                or "repair" in svc_low
-                or "industry" in svc_low
-                or "reprocessing" in svc_low
+            if allow_weapons and (
+                meth_low == "addtofuelbay"
+                or (svc_low == "structureweapons" and meth_low in ("locktarget", "cmdattack", "fire", "activateweapon", "attack"))
             ):
                 return True
             return False
@@ -11716,11 +11723,16 @@ class PlaytesterBugOracle:
         cur_sys = cls._coerce_positive_int(space.get("solar_system_id") or sess.get("solarsystemid"))
         sec_v = cls._coerce_finite_float(space.get("security_status"))
 
+        allow_upwell_dep_entity = (
+            dep_entity.get("is_deploying") is True
+            and dep_matches_type
+            and meth_low in ("", "anchor")
+        )
         is_deploy_ctx = bool(
             (category_id in (22, 65))
             or meth_low in ("anchor", "anchorstructure", "deployitem", "deploy", "drop", "launchforcorporation")
             or act_type in ("anchor_structure", "deploy_item", "deploy", "drop")
-            or (dep_entity.get("is_deploying") is True and not has_explicit_id)
+            or (dep_entity.get("is_deploying") is True and (not has_explicit_id) and meth_low in ("", "anchor"))
         )
         if not is_deploy_ctx:
             return False, None
@@ -11729,17 +11741,16 @@ class PlaytesterBugOracle:
             (category_id == 65)
             or meth_low == "anchor"
             or act_type == "anchor_structure"
-            or (dep_entity.get("is_deploying") is True and dep_matches_type)
+            or allow_upwell_dep_entity
         )
 
         precond = ""
         if space.get("deploy_blocked") is True:
             precond = "system_deployment_blocked"
         elif (
-            category_id != 22
+            category_id in (None, 65)
             and svc_low != "posmgr"
-            and dep_entity.get("is_deploying") is True
-            and dep_matches_type
+            and allow_upwell_dep_entity
             and (dep_entity.get("blocked") is True or dep_entity.get("has_conflict") is True)
         ):
             precond = "client_deployment_entity_blocked"
@@ -12312,21 +12323,23 @@ class PlaytesterBugOracle:
         if raw_ue_key == "cannotusefittinginstructurewithoutdeed":
             if not (
                 req_svc == "fitting"
-                or svc_low in ("dogmaim", "fitting", "shipfitting")
-                or meth_low in ("multiadd", "tryfit", "fit", "fitdrone", "stripfitting", "savefitting", "setmoduleonline", "onlinemodule", "takemoduleoffline", "loadammo")
+                or meth_low in ("tryfit", "fit", "fitdrone", "stripfitting", "savefitting", "fitmodules", "setmoduleonline", "onlinemodule", "takemoduleoffline", "loadammo")
+                or (meth_low in ("multiadd", "add", "mergeitemsintocontainers") and cls._is_fitting_bay_flag(ctx.get("bay_flag")))
                 or ((not meth_low) and act_type in ("", "fit_module", "online_module"))
             ):
                 return False, None
         elif raw_ue_key == "cannotrepairinstructurewithoutdeed":
             if not (
                 req_svc == "repair"
-                or "repair" in svc_low
-                or "repair" in meth_low
+                or meth_low in ("repairitemsinstructure", "repairitemsinstation", "repairitems", "repair")
                 or ((not meth_low) and act_type in ("", "repair"))
             ):
                 return False, None
         sid, st, _ = cls._resolve_target_structure_record(ui_state, ctx)
         if sid is None or not isinstance(st, dict):
+            return False, None
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        if cls._is_docked_only_structure_op(ctx) and cls._coerce_positive_int(sess.get("structureid")) != sid:
             return False, None
         if st.get("quantum_core_installed") is True:
             return False, None
@@ -12402,14 +12415,18 @@ class PlaytesterBugOracle:
         ctx: Dict[str, Any],
         *,
         key: str = "StructureNotOperational",
+        allow_dropoff: bool = True,
     ) -> Tuple[bool, Optional[Dict[str, Any]]]:
         """Exempt `StructureNotOperational` ONLY when live structure state confirms non-operational/uncored state."""
         if not isinstance(ui_state, dict):
             return False, None
-        if not cls._is_structure_op_context(ctx, allow_dropoff=True, allow_weapons=True):
+        if not cls._is_structure_op_context(ctx, allow_dropoff=allow_dropoff, allow_weapons=True):
             return False, None
         sid, st, _ = cls._resolve_target_structure_record(ui_state, ctx)
         if sid is None or not isinstance(st, dict):
+            return False, None
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        if cls._is_docked_only_structure_op(ctx) and cls._coerce_positive_int(sess.get("structureid")) != sid:
             return False, None
         st_low, st_id = cls._extract_structure_state_pair(st)
         s_tid = cls._coerce_positive_int(st.get("type_id"))
@@ -12449,11 +12466,12 @@ class PlaytesterBugOracle:
         ctx: Dict[str, Any],
         *,
         key: str = "StructureServiceAccessDenied",
+        allow_dock: bool = True,
     ) -> Tuple[bool, Optional[Dict[str, Any]]]:
         """Exempt `StructureServiceAccessDenied` ONLY when structure ACL/docking/module service state denies the request."""
         if not isinstance(ui_state, dict):
             return False, None
-        if not cls._is_structure_op_context(ctx, allow_dock=True):
+        if not cls._is_structure_op_context(ctx, allow_dock=allow_dock):
             return False, None
         meth_low = str(ctx.get("method") or "").strip().lower()
         act_type = str((ctx.get("action") or {}).get("type") or "").strip().lower()
@@ -12466,6 +12484,9 @@ class PlaytesterBugOracle:
                 return False, None
         sid, st, st_state = cls._resolve_target_structure_record(ui_state, ctx)
         if sid is None or not isinstance(st, dict):
+            return False, None
+        sess_acc = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        if cls._is_docked_only_structure_op(ctx) and cls._coerce_positive_int(sess_acc.get("structureid")) != sid:
             return False, None
         st_low, st_id = cls._extract_structure_state_pair(st)
         upkeep = cls._coerce_positive_int(st.get("upkeep_state"))
@@ -12570,8 +12591,8 @@ class PlaytesterBugOracle:
         """Exempt V24 `StructureServiceUnavailable` ONLY when core, operational state, or ACL denies the service."""
         for verifier_fn in (
             lambda e, u, c: cls._verify_quantum_core_required(e, u, c, key="StructureServiceUnavailable"),
-            lambda e, u, c: cls._verify_structure_not_operational(e, u, c, key="StructureServiceUnavailable"),
-            lambda e, u, c: cls._verify_structure_service_access_denied(e, u, c, key="StructureServiceUnavailable"),
+            lambda e, u, c: cls._verify_structure_not_operational(e, u, c, key="StructureServiceUnavailable", allow_dropoff=False),
+            lambda e, u, c: cls._verify_structure_service_access_denied(e, u, c, key="StructureServiceUnavailable", allow_dock=False),
         ):
             ok, det = verifier_fn(raw_err, ui_state, ctx)
             if ok:

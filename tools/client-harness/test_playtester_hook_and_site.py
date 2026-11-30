@@ -10241,6 +10241,7 @@ class TestHookTrack3dStructureAndDeployTelemetry(unittest.TestCase):
         self.assertEqual(sp["solar_system_id"], 30000144)
         self.assertAlmostEqual(sp["security_status"], 0.902, places=3)
         self.assertEqual(sp["region_id"], 10000002)
+        self.assertEqual(sp["ego"]["radius_m"], 100.0)
         dmin = sp["deployment_min_distances"]
         self.assertEqual(dmin["gate_center_m"], 40000.0)
         self.assertEqual(dmin["gate_surface_m"], 35000.0)
