@@ -420,6 +420,10 @@ def _is_unpopulated_telemetry_subdict(key: str, primary_sub: Dict[str, Any], fal
         p_populated = any(val is not None and val != [] and val != {} for val in primary_sub.values())
         f_populated = any(val is not None and val != [] and val != {} for val in fallback_sub.values())
         return (not p_populated) and f_populated
+    if key == "timers_state":
+        p_populated = any(val is not None for val in primary_sub.values())
+        f_populated = any(val is not None for val in fallback_sub.values())
+        return (not p_populated) and f_populated
     if key == "ship_state":
         p_ship = primary_sub.get("ship_id")
         f_ship = fallback_sub.get("ship_id")
@@ -6692,31 +6696,18 @@ class PlaytesterBugOracle:
         "couriernotatdestinationstation",
         "industryslotsfull",
         "inventorynotaccessible",
-        "fleetcannotdoinstation",
         "targetnotfound",
         "targetingfailed",
-        "notenoughcpu",
-        "notenoughpower",
-        "notenoughcapacitortoonline",
-        "moduleoffline",
-        "moduleisreloading",
         "agentnotcolocated",
         "notenoughdronebayspace",
         "nodronemanagementabilitiesleft",
         "insufficientfuel",
         "cannot fire doomsday at own ship",
-        "cantactivateinwarp",
         "incompatibleammo",
         "cantfittomany",
         "shipoutofboardingrange",
         "lancefiringlockactive",
-        "weaponstimeractive",
         "notenoughspecialbayspace",
-        "modulealreadyactive",
-        "moduleinreactivationdelay",
-        "cantdockwhilemoduleactive",
-        "cantmovewhilemoduleactive",
-        "warpscrambled",
         "dockingrequestdenied",
         "skillalreadyknown",
         "alreadyhaveshipinstation",
@@ -6724,8 +6715,6 @@ class PlaytesterBugOracle:
         "cannotplaceactiveshipinanotherhangar",
         "fittingvalidationfailed",
         "fittinghasskillprerequisites",
-        "cannotunfitinspace",
-        "cannotfitinspace",
         "cannotrefitwithweaponstimer",
         "tooclosetostructureorstation",
         "deploymenttooclosetogate",
@@ -6733,9 +6722,6 @@ class PlaytesterBugOracle:
         "deploymenttooclosetostructure",
         "deploymenttooclosetosametype",
         "deploymenttooclosetocelestial",
-        "warpdistancetooclose",
-        "outsidedockingperimeter",
-        "sessionchangetimeractive",
         "structurenotoperational",
         "structurenotdockable",
         "structureserviceaccessdenied",
@@ -6745,10 +6731,8 @@ class PlaytesterBugOracle:
         "commands: [",
         "unknownslashcommand",
         "invalidslashargument",
-        "cannotloadnotenoughcharges",
         "invalidtarget",
         "warpdestinationgone",
-        "notcloseenoughtojump",
         "windowblockedfromopening",
     )
 
@@ -7077,10 +7061,44 @@ class PlaytesterBugOracle:
         "jumpnotenoughcap": "NotEnoughCapacitor",
         "warptooshort": "WarpTooShort",
         "warpdistancetooshort": "WarpTooShort",
+        "warpdistancetooclose": "WarpTooShort",
         "shipinwarp": "ShipInWarp",
         "shipalreadyinwarp": "ShipInWarp",
+        "cantactivateinwarp": "CantActivateInWarp",
+        "deniedactivateinwarp": "CantActivateInWarp",
+        "notenoughcpu": "NotEnoughCpu",
+        "onlinerequirescpu": "NotEnoughCpu",
+        "notenoughpower": "NotEnoughPower",
+        "notenoughcapacitortoonline": "NotEnoughCapacitorToOnline",
+        "moduleoffline": "ModuleOffline",
+        "modulenotonline": "ModuleOffline",
+        "moduleisreloading": "ModuleIsReloading",
+        "modulealreadyactive": "ModuleAlreadyActive",
+        "effectalreadyactive2": "ModuleAlreadyActive",
+        "effectalreadyactive": "ModuleAlreadyActive",
+        "modulealreadycycling": "ModuleAlreadyActive",
+        "moduleinreactivationdelay": "ModuleInReactivationDelay",
+        "modulereactivationdelayed": "ModuleInReactivationDelay",
+        "modulereactivationdelayed2": "ModuleInReactivationDelay",
+        "modulereactivationdelay": "ModuleInReactivationDelay",
+        "cannotunfitinspace": "CannotUnfitInSpace",
+        "cannotfitinspace": "CannotFitInSpace",
+        "cannotloadnotenoughcharges": "CannotLoadNotEnoughCharges",
+        "fleetcannotdoinstation": "FleetCannotDoInStation",
+        "weaponstimeractive": "WeaponsTimerActive",
+        "cantdockafteraggression": "WeaponsTimerActive",
+        "cantjumpafteraggression": "WeaponsTimerActive",
+        "cantdockwhilemoduleactive": "CantDockWhileModuleActive",
+        "cantmovewhilemoduleactive": "CantMoveWhileModuleActive",
+        "warpscrambled": "WarpScrambled",
+        "shipwarpscrambled": "WarpScrambled",
+        "sessionchangetimeractive": "SessionChangeTimerActive",
+        "notcloseenoughtojump": "NotCloseEnoughToJump",
+        "outsidedockingperimeter": "OutsideDockingPerimeter",
+        "dockingapproach": "OutsideDockingPerimeter",
     }
     _MIN_WARP_DISTANCE_M = 150000.0
+    _MAX_PERIMETER_DISTANCE_M = 2500.0
     _TRANSIENT_STATE_CHECKED_KEYS = frozenset(
         {
             "NotEnoughCargoSpace",
@@ -7090,11 +7108,38 @@ class PlaytesterBugOracle:
             "NotEnoughCapacitor",
             "WarpTooShort",
             "ShipInWarp",
+            "CantActivateInWarp",
+            "NotEnoughCpu",
+            "NotEnoughPower",
+            "NotEnoughCapacitorToOnline",
+            "ModuleOffline",
+            "ModuleIsReloading",
+            "ModuleAlreadyActive",
+            "ModuleInReactivationDelay",
+            "CannotUnfitInSpace",
+            "CannotFitInSpace",
+            "CannotLoadNotEnoughCharges",
+            "FleetCannotDoInStation",
+            "WeaponsTimerActive",
+            "CantDockWhileModuleActive",
+            "CantMoveWhileModuleActive",
+            "WarpScrambled",
+            "SessionChangeTimerActive",
+            "NotCloseEnoughToJump",
+            "OutsideDockingPerimeter",
         }
     )
     _RE_BARE_USER_ERROR_KEY = re.compile(r"\bUserError\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\b")
     _RE_CUSTOM_INFO_LEADING_IDENT = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\b")
     _RE_CAP_NEED_GJ = re.compile(r"\bneed(?:s|ed)?\s+([0-9]+(?:\.[0-9]+)?)\s*GJ\b", re.IGNORECASE)
+    _RE_CPU_NEED_TF = re.compile(
+        r"(?:\bneed(?:s|ed)?\s+|\brequires?\s+|:\s*)([0-9]+(?:\.[0-9]+)?)\s*(?:tf|teraflops|cpu)\b",
+        re.IGNORECASE,
+    )
+    _RE_POWER_NEED_MW = re.compile(
+        r"(?:\bneed(?:s|ed)?\s+|\brequires?\s+|:\s*)([0-9]+(?:\.[0-9]+)?)\s*(?:mw|megawatts|powergrid|power)\b",
+        re.IGNORECASE,
+    )
 
     @staticmethod
     def _coerce_finite_float(val: Any) -> Optional[float]:
@@ -7289,8 +7334,22 @@ class PlaytesterBugOracle:
                     mr = cls._coerce_finite_float(args_tuple[1])
                     if mr is not None and mr >= 0.0:
                         warp_min_range_m = mr
-            elif svc_low in ("dogmaim", "moniker", "bound_object") or svc_low.startswith("n="):
-                if meth_low in ("overload", "stopoverload", "overloadrack", "stopoverloadrack", "loadammo"):
+            elif svc_low in ("dogmaim", "moniker", "bound_object", "superweaponmgr") or svc_low.startswith("n="):
+                if meth_low in (
+                    "overload",
+                    "stopoverload",
+                    "overloadrack",
+                    "stopoverloadrack",
+                    "loadammo",
+                    "setmoduleonline",
+                    "onlinemodule",
+                    "takemoduleoffline",
+                    "deactivate",
+                    "activateeffect",
+                    "loadchargestomodule",
+                    "reload",
+                    "activateslashmodule",
+                ):
                     module_id = module_id or cls._coerce_positive_int(args_tuple[0])
                 elif meth_low in ("addtarget", "locktarget"):
                     target_id = target_id or cls._coerce_positive_int(args_tuple[0])
@@ -7298,7 +7357,7 @@ class PlaytesterBugOracle:
                     module_id = module_id or cls._coerce_positive_int(args_tuple[0])
                     if len(args_tuple) >= 3:
                         target_id = target_id or cls._coerce_positive_int(args_tuple[2])
-            elif meth_low in ("cmdfleettagtarget", "cmdfollowball", "cmdorbit", "cmdalignto"):
+            elif meth_low in ("dock", "cmddock", "cmdstargatejump", "cmdjumpthroughbridge", "cmdjumpbridge", "cmdfleettagtarget", "cmdfollowball", "cmdorbit", "cmdalignto"):
                 target_id = target_id or cls._coerce_positive_int(args_tuple[0])
 
         act = action if isinstance(action, dict) else {}
@@ -7318,6 +7377,9 @@ class PlaytesterBugOracle:
                     "approach",
                     "orbit",
                     "keep_at_range",
+                    "dock",
+                    "jump_gate",
+                    "stargate_jump",
                 ):
                     target_id = cls._coerce_positive_int(act.get("item_id"))
             act_target = str(act.get("target") or "").strip()
@@ -7334,7 +7396,37 @@ class PlaytesterBugOracle:
                     and cleaned_warp_tgt.lower() not in ("warp_to", "align_to", "approach", "orbit")
                 ):
                     target_name = cleaned_warp_tgt
-            if canonical_key in ("NoAmmoLoaded", "NotEnoughCapacitor", "TargetTooFar"):
+            if canonical_key in ("NotCloseEnoughToJump", "OutsideDockingPerimeter") and act_type in (
+                "dock",
+                "jump_gate",
+                "stargate_jump",
+                "space_command",
+                "approach",
+                "",
+            ):
+                if act_target:
+                    tgt_int = cls._coerce_positive_int(act_target)
+                    if tgt_int is not None and target_id is None:
+                        target_id = tgt_int
+                    elif not target_name:
+                        cleaned_nav_tgt = re.sub(
+                            r"^(?:dock|jump_gate|stargate_jump|approach)\s+", "", act_target, flags=re.IGNORECASE
+                        ).strip()
+                        if cleaned_nav_tgt and cleaned_nav_tgt.lower() not in ("dock", "jump_gate", "stargate_jump", "approach"):
+                            target_name = cleaned_nav_tgt
+            if canonical_key in (
+                "NoAmmoLoaded",
+                "NotEnoughCapacitor",
+                "TargetTooFar",
+                "NotEnoughCpu",
+                "NotEnoughPower",
+                "NotEnoughCapacitorToOnline",
+                "ModuleOffline",
+                "ModuleIsReloading",
+                "ModuleAlreadyActive",
+                "ModuleInReactivationDelay",
+                "CannotLoadNotEnoughCharges",
+            ):
                 if act_target:
                     m_mb = re.match(r"^(?:.*/)?ModuleButton_(\d+)$", act_target)
                     if module_id is None and m_mb and int(m_mb.group(1)) >= 50_000_000:
@@ -7364,7 +7456,21 @@ class PlaytesterBugOracle:
         if not dict_vals and picked_raw_err:
             dict_vals = cls._extract_user_error_dict(picked_raw_err)
         is_explicit_module_rpc = bool(
-            meth_low in ("activate", "activateeffect", "overload", "stopoverload", "overloadrack", "stopoverloadrack", "loadammo")
+            meth_low in (
+                "activate",
+                "activateeffect",
+                "activateslashmodule",
+                "overload",
+                "stopoverload",
+                "overloadrack",
+                "stopoverloadrack",
+                "loadammo",
+                "loadchargestomodule",
+                "reload",
+                "setmoduleonline",
+                "onlinemodule",
+                "takemoduleoffline",
+            )
         )
         is_explicit_lock_rpc = bool(meth_low in ("addtarget", "locktarget"))
         is_lock_call = bool(
@@ -8050,11 +8156,12 @@ class PlaytesterBugOracle:
             fx = {str(x) for x in (ego.get("fx_activations") or ())}
             has_cache = bool(ego.get("has_warp_dest_cache"))
             sig_warp = bool(ego.get("signal_in_warp"))
+            ego_in_warp = bool(ego.get("in_warp"))
             in_warp = (
                 (mode_int == 3)
                 or ("effects.Warping" in fx)
                 or has_cache
-                or (sig_warp and mode_int in (None, -1, 3))
+                or ((sig_warp or ego_in_warp) and mode_int in (None, -1, 3))
             )
             if not in_warp:
                 return False, None
@@ -8075,6 +8182,959 @@ class PlaytesterBugOracle:
         }
 
     @classmethod
+    def _extract_type_or_item_id(cls, val: Any) -> Optional[int]:
+        """Extract positive int from `(4, typeID)` ref tuples or scalar IDs."""
+        if isinstance(val, (list, tuple)) and len(val) >= 2:
+            return cls._coerce_positive_int(val[1])
+        return cls._coerce_positive_int(val)
+
+    @classmethod
+    def _resolve_module_scope_from_ctx(
+        cls,
+        ui_state: Dict[str, Any],
+        ctx: Dict[str, Any],
+        *,
+        extra_hint: str = "",
+    ) -> Tuple[List[Dict[str, Any]], bool, Optional[int], Optional[int]]:
+        """Resolve `(mods, is_specific, matched_mod_id, matched_type_id)` for a module UserError."""
+        dvals = ctx["dict_vals"]
+        mod_id = cls._coerce_positive_int(ctx.get("module_id"))
+        mod_type: Optional[int] = None
+
+        ship_state = ui_state.get("ship_state") if isinstance(ui_state.get("ship_state"), dict) else ui_state
+        raw_mods = ship_state.get("modules")
+        if not isinstance(raw_mods, list):
+            raw_mods = ui_state.get("modules") if isinstance(ui_state.get("modules"), list) else ui_state.get("ship_modules")
+        ship_mods = [m for m in raw_mods if isinstance(m, dict)] if isinstance(raw_mods, list) else []
+        ship_type_id = cls._coerce_positive_int(ship_state.get("ship_type_id") or ui_state.get("ship_type_id"))
+
+        for tk in ("moduletype", "typeid"):
+            cand_t = cls._extract_type_or_item_id(dvals.get(tk))
+            if cand_t is not None:
+                mod_type = cand_t
+                break
+
+        raw_mod_val = None
+        for mk in ("module", "moduleid", "itemid"):
+            if mk in dvals:
+                raw_mod_val = cls._extract_type_or_item_id(dvals.get(mk))
+                if raw_mod_val is not None:
+                    break
+
+        if raw_mod_val is not None and (ship_type_id is None or raw_mod_val != ship_type_id):
+            if any(cls._coerce_positive_int(m.get("item_id")) == raw_mod_val for m in ship_mods):
+                if mod_id is None:
+                    mod_id = raw_mod_val
+            elif mod_type is None:
+                mod_type = raw_mod_val
+
+        hint = str(ctx.get("module_hint") or extra_hint or "").strip()
+        if not hint:
+            raw_mname = dvals.get("modulename")
+            if isinstance(raw_mname, (list, tuple)) and len(raw_mname) >= 2:
+                if mod_type is None:
+                    mod_type = cls._coerce_positive_int(raw_mname[1])
+            elif raw_mname is not None:
+                hint = str(raw_mname).strip()
+
+        mods, is_specific = cls._find_matching_ship_modules(
+            ui_state,
+            module_id=mod_id,
+            type_id=mod_type,
+            target_hint=hint,
+        )
+        return mods, is_specific, mod_id, mod_type
+
+    @classmethod
+    def _verify_fitting_resource_shortfall(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+        *,
+        key: str,
+        precondition: str,
+        output_key: str,
+        load_key: str,
+        mod_need_key: str,
+        dict_req_keys: Tuple[str, ...],
+        dict_avail_keys: Tuple[str, ...],
+        regex_need: Any,
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Fail-closed verifier shared by `NotEnoughCpu` and `NotEnoughPower`."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        ship_state = ui_state.get("ship_state") if isinstance(ui_state.get("ship_state"), dict) else ui_state
+        output = cls._coerce_finite_float(ship_state.get(output_key))
+        load = cls._coerce_finite_float(ship_state.get(load_key))
+        if output is None or load is None or output < 0.0 or load < 0.0:
+            return False, None
+        free = output - load
+
+        dvals = ctx["dict_vals"]
+        rep_need: Optional[float] = None
+        for rk in dict_req_keys:
+            cand = cls._coerce_finite_float(dvals.get(rk))
+            if cand is not None and cand > 0.0:
+                rep_need = cand
+                break
+        if rep_need is None:
+            m_re = regex_need.search(raw_err or "")
+            if m_re:
+                cand_re = cls._coerce_finite_float(m_re.group(1))
+                if cand_re is not None and cand_re > 0.0:
+                    rep_need = cand_re
+
+        rep_avail: Optional[float] = None
+        for ak in dict_avail_keys:
+            cand_a = cls._coerce_finite_float(dvals.get(ak))
+            if cand_a is not None:
+                rep_avail = cand_a
+                break
+        if rep_avail is not None:
+            cmp_free = max(0.0, free) if rep_avail >= 0.0 else free
+            if abs(cmp_free - rep_avail) > max(2.0, 0.25 * max(abs(cmp_free), abs(rep_avail), 1.0)):
+                return False, None
+
+        mod_need: Optional[float] = None
+        has_mod_hint = bool(
+            ctx.get("module_id")
+            or ctx.get("module_hint")
+            or dvals.get("module")
+            or dvals.get("moduleid")
+            or dvals.get("moduletype")
+        )
+        if has_mod_hint:
+            mods, is_specific, _, _ = cls._resolve_module_scope_from_ctx(ui_state, ctx)
+            needs = [cls._coerce_finite_float(m.get(mod_need_key)) for m in mods]
+            if mods and all(n is not None and n > 0.0 for n in needs):
+                if is_specific or len({round(n, 3) for n in needs if n is not None}) == 1:
+                    mod_need = needs[0]
+
+        if mod_need is not None and rep_need is not None:
+            if abs(mod_need - rep_need) > max(1.0, 0.25 * max(mod_need, rep_need)):
+                return False, None
+
+        required = mod_need if mod_need is not None else rep_need
+        if required is not None:
+            if required <= 0.0 or free + 1e-6 >= required:
+                return False, None
+        elif free > 0.1:
+            return False, None
+
+        return True, {
+            "key": key,
+            "mechanism": "precondition_verified",
+            "precondition": precondition,
+            "verified": True,
+            "output": round(output, 3),
+            "load": round(load, 3),
+            "free": round(free, 3),
+            "required": round(required, 3) if required is not None else None,
+            "detail": raw_err[:240],
+        }
+
+    @classmethod
+    def _verify_not_enough_cpu(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `NotEnoughCpu` ONLY when live `cpu_output - cpu_load` is below needed CPU."""
+        return cls._verify_fitting_resource_shortfall(
+            raw_err,
+            ui_state,
+            ctx,
+            key="NotEnoughCpu",
+            precondition="insufficient_cpu",
+            output_key="cpu_output",
+            load_key="cpu_load",
+            mod_need_key="cpu",
+            dict_req_keys=("modulecpu", "need", "required", "cpu"),
+            dict_avail_keys=("cpuleft", "available", "free"),
+            regex_need=cls._RE_CPU_NEED_TF,
+        )
+
+    @classmethod
+    def _verify_not_enough_power(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `NotEnoughPower` ONLY when live `power_output - power_load` is below needed PG."""
+        return cls._verify_fitting_resource_shortfall(
+            raw_err,
+            ui_state,
+            ctx,
+            key="NotEnoughPower",
+            precondition="insufficient_powergrid",
+            output_key="power_output",
+            load_key="power_load",
+            mod_need_key="power",
+            dict_req_keys=("modulepower", "need", "required", "power"),
+            dict_avail_keys=("powerleft", "available", "free"),
+            regex_need=cls._RE_POWER_NEED_MW,
+        )
+
+    @classmethod
+    def _verify_not_enough_capacitor_to_online(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `NotEnoughCapacitorToOnline` ONLY in space when ship cap < 75%."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
+        if sess.get("stationid") or sess.get("structureid") or space.get("in_space") is not True:
+            return False, None
+
+        ship_state = ui_state.get("ship_state") if isinstance(ui_state.get("ship_state"), dict) else ui_state
+        cap_gj = cls._coerce_finite_float(ship_state.get("capacitor_gj"))
+        max_cap_gj = cls._coerce_finite_float(ship_state.get("max_capacitor_gj"))
+        cap_pct = cls._coerce_finite_float(ship_state.get("capacitor_pct"))
+        if cap_gj is not None and max_cap_gj is not None and max_cap_gj > 0.0:
+            computed_pct = max(0.0, (cap_gj / max_cap_gj) * 100.0)
+            if cap_pct is not None and abs(computed_pct - cap_pct) > 10.0:
+                return False, None
+            pct = computed_pct
+        elif cap_pct is not None:
+            pct = cap_pct
+        else:
+            return False, None
+
+        if pct >= 75.0 - 1e-6:
+            return False, None
+
+        return True, {
+            "key": "NotEnoughCapacitorToOnline",
+            "mechanism": "precondition_verified",
+            "precondition": "in_space_capacitor_below_75_pct",
+            "verified": True,
+            "capacitor_pct": round(pct, 2),
+            "threshold_pct": 75.0,
+            "detail": raw_err[:240],
+        }
+
+    @classmethod
+    def _verify_module_boolean_state(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+        *,
+        key: str,
+        field: str,
+        expected_val: bool,
+        precondition: str,
+        require_in_space: bool = False,
+        only_charge_modules_if_unscoped: bool = False,
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Fail-closed verifier for module boolean telemetry (`online`, `is_reloading`, `is_active`, `in_reactivation_delay`)."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
+        if require_in_space and (
+            sess.get("stationid") or sess.get("structureid") or space.get("in_space") is not True
+        ):
+            return False, None
+
+        mods, is_specific, mod_id, mod_type = cls._resolve_module_scope_from_ctx(ui_state, ctx)
+        if not mods:
+            return False, None
+
+        candidates = mods
+        if (not is_specific) and only_charge_modules_if_unscoped:
+            charge_mods = [m for m in mods if m.get("takes_charge") is True]
+            if charge_mods:
+                candidates = charge_mods
+
+        vals = [m.get(field) for m in candidates]
+        if not all(isinstance(v, bool) and (v is expected_val) for v in vals):
+            return False, None
+
+        return True, {
+            "key": key,
+            "mechanism": "precondition_verified",
+            "precondition": precondition,
+            "verified": True,
+            "module_id": mod_id,
+            "module_type_id": mod_type,
+            "matched_count": len(candidates),
+            "is_specific": is_specific,
+            "detail": raw_err[:240],
+        }
+
+    @classmethod
+    def _verify_module_offline(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `ModuleOffline` / `ModuleNotOnline` ONLY when matched module(s) confirm `online is False`."""
+        return cls._verify_module_boolean_state(
+            raw_err,
+            ui_state,
+            ctx,
+            key="ModuleOffline",
+            field="online",
+            expected_val=False,
+            precondition="module_is_offline",
+        )
+
+    @classmethod
+    def _verify_module_is_reloading(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `ModuleIsReloading` ONLY when matched module(s) confirm `is_reloading is True`."""
+        return cls._verify_module_boolean_state(
+            raw_err,
+            ui_state,
+            ctx,
+            key="ModuleIsReloading",
+            field="is_reloading",
+            expected_val=True,
+            precondition="module_is_reloading",
+            only_charge_modules_if_unscoped=True,
+        )
+
+    @classmethod
+    def _verify_module_already_active(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `ModuleAlreadyActive` ONLY in space when matched module(s) confirm `is_active is True`."""
+        return cls._verify_module_boolean_state(
+            raw_err,
+            ui_state,
+            ctx,
+            key="ModuleAlreadyActive",
+            field="is_active",
+            expected_val=True,
+            precondition="module_is_already_active",
+            require_in_space=True,
+        )
+
+    @classmethod
+    def _verify_module_in_reactivation_delay(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `ModuleInReactivationDelay` ONLY in space when matched module(s) confirm `in_reactivation_delay is True`."""
+        return cls._verify_module_boolean_state(
+            raw_err,
+            ui_state,
+            ctx,
+            key="ModuleInReactivationDelay",
+            field="in_reactivation_delay",
+            expected_val=True,
+            precondition="module_in_reactivation_delay",
+            require_in_space=True,
+        )
+
+    @classmethod
+    def _verify_fitting_service_unavailable_in_space(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+        *,
+        key: str,
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `CannotUnfitInSpace` / `CannotFitInSpace` ONLY in space when no fitting service is in range."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
+        if sess.get("stationid") or sess.get("structureid") or space.get("in_space") is not True:
+            return False, None
+
+        raw_nearby = space.get("nearby_balls")
+        raw_overview = space.get("overview_entries")
+        if not isinstance(raw_nearby, list) and not isinstance(raw_overview, list):
+            return False, None
+
+        entries: List[Dict[str, Any]] = []
+        for bucket in (raw_nearby, raw_overview):
+            if isinstance(bucket, list):
+                for b in bucket:
+                    if isinstance(b, dict):
+                        entries.append(b)
+
+        for b in entries:
+            if b.get("is_hostile") is True:
+                continue
+            gid = cls._coerce_positive_int(b.get("group_id"))
+            tid = cls._coerce_positive_int(b.get("type_id"))
+            dist_m = cls._coerce_finite_float(b.get("distance_m"))
+            if dist_m is None or dist_m < 0.0:
+                continue
+            if gid == 1246 and dist_m <= 2500.0 + 1e-6:
+                if b.get("anchored") is not False and b.get("reinforced") is not True:
+                    return False, None
+            if (b.get("has_fitting_service") is True or tid == 33472 or gid in (30, 547, 659, 883, 941)) and dist_m <= 3000.0 + 1e-6:
+                return False, None
+
+        return True, {
+            "key": key,
+            "mechanism": "precondition_verified",
+            "precondition": "in_space_without_fitting_service",
+            "verified": True,
+            "nearby_ball_count": len(entries),
+            "detail": raw_err[:240],
+        }
+
+    @classmethod
+    def _verify_cannot_unfit_in_space(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `CannotUnfitInSpace` ONLY in space outside Mobile Depot / SMA range."""
+        return cls._verify_fitting_service_unavailable_in_space(raw_err, ui_state, ctx, key="CannotUnfitInSpace")
+
+    @classmethod
+    def _verify_cannot_fit_in_space(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `CannotFitInSpace` ONLY in space outside Mobile Depot / SMA range."""
+        return cls._verify_fitting_service_unavailable_in_space(raw_err, ui_state, ctx, key="CannotFitInSpace")
+
+    @staticmethod
+    def _lookup_type_qty(qty_map: Dict[Any, Any], type_id: int) -> int:
+        for k in (type_id, str(type_id)):
+            if k in qty_map:
+                try:
+                    return max(0, int(qty_map[k]))
+                except (TypeError, ValueError):
+                    return 0
+        return 0
+
+    @classmethod
+    def _verify_cannot_load_not_enough_charges(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `CannotLoadNotEnoughCharges` ONLY when cargo/hangar lacks matching charges."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        inv_state = ui_state.get("inventory_state") if isinstance(ui_state.get("inventory_state"), dict) else ui_state
+        cargo_map = inv_state.get("cargo_item_quantities")
+        if not isinstance(cargo_map, dict):
+            return False, None
+
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
+        is_docked = bool(
+            cls._coerce_positive_int(sess.get("stationid"))
+            or cls._coerce_positive_int(sess.get("structureid"))
+            or space.get("in_space") is False
+        )
+        hangar_map = inv_state.get("hangar_item_quantities")
+
+        dvals = ctx["dict_vals"]
+        charge_tid: Optional[int] = None
+        for ck in ("charge", "chargetype", "chargetypeid", "itemtype", "typeid"):
+            cand = cls._extract_type_or_item_id(dvals.get(ck))
+            if cand is not None:
+                charge_tid = cand
+                break
+
+        mods, is_specific, mod_id, _ = cls._resolve_module_scope_from_ctx(ui_state, ctx)
+        mod_charge_need: Optional[int] = None
+        if mods and (is_specific or len(mods) == 1):
+            if any(m.get("takes_charge") is False for m in mods):
+                return False, None
+            if charge_tid is None:
+                ctids = {
+                    cls._coerce_positive_int(m.get("charge_type_id"))
+                    for m in mods
+                    if cls._coerce_positive_int(m.get("charge_type_id")) is not None
+                }
+                if len(ctids) == 1:
+                    charge_tid = next(iter(ctids))
+            cap_val = cls._coerce_positive_int(mods[0].get("charge_capacity"))
+            cur_val = mods[0].get("charge_quantity")
+            if cap_val is not None and isinstance(cur_val, (int, float)) and not isinstance(cur_val, bool):
+                gap = cap_val - int(cur_val)
+                if gap > 0:
+                    mod_charge_need = gap
+
+        rep_need: Optional[int] = None
+        for nk in ("need", "required", "missing", "quantity"):
+            cand_n = cls._coerce_positive_int(dvals.get(nk))
+            if cand_n is not None:
+                rep_need = cand_n
+                break
+
+        needed_qty = rep_need if rep_need is not None else mod_charge_need
+        if charge_tid is not None:
+            avail = cls._lookup_type_qty(cargo_map, charge_tid)
+            if is_docked and isinstance(hangar_map, dict):
+                avail += cls._lookup_type_qty(hangar_map, charge_tid)
+        else:
+            if is_docked and not isinstance(hangar_map, dict):
+                return False, None
+            total_cargo = sum(max(0, int(v)) for v in cargo_map.values() if isinstance(v, (int, float)) and not isinstance(v, bool))
+            total_hangar = (
+                sum(max(0, int(v)) for v in hangar_map.values() if isinstance(v, (int, float)) and not isinstance(v, bool))
+                if (is_docked and isinstance(hangar_map, dict))
+                else 0
+            )
+            avail = total_cargo + total_hangar
+            if avail > 0:
+                return False, None
+
+        for ak in ("got", "available", "have"):
+            if ak in dvals:
+                try:
+                    rep_got = int(dvals[ak])
+                    if rep_got != avail:
+                        return False, None
+                except (TypeError, ValueError):
+                    pass
+
+        if needed_qty is not None and needed_qty > 0:
+            if avail >= needed_qty:
+                return False, None
+        elif avail > 0:
+            return False, None
+
+        return True, {
+            "key": "CannotLoadNotEnoughCharges",
+            "mechanism": "precondition_verified",
+            "precondition": "insufficient_charges_in_cargo",
+            "verified": True,
+            "module_id": mod_id,
+            "charge_type_id": charge_tid,
+            "available_qty": avail,
+            "needed_qty": needed_qty,
+            "detail": raw_err[:240],
+        }
+
+    @classmethod
+    def _verify_fleet_cannot_do_in_station(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `FleetCannotDoInStation` ONLY when live session confirms character is docked."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
+        station_id = cls._coerce_positive_int(sess.get("stationid"))
+        structure_id = cls._coerce_positive_int(sess.get("structureid"))
+        if (station_id is None and structure_id is None) or space.get("in_space") is True:
+            return False, None
+        return True, {
+            "key": "FleetCannotDoInStation",
+            "mechanism": "precondition_verified",
+            "precondition": "character_docked_in_station",
+            "verified": True,
+            "station_id": station_id,
+            "structure_id": structure_id,
+            "detail": raw_err[:240],
+        }
+
+    @classmethod
+    def _verify_cant_activate_in_warp(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `CantActivateInWarp` ONLY when ship is in space and actively warping (`mode == 3`, NOT aligning `mode == 1`)."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
+        if sess.get("stationid") or sess.get("structureid") or space.get("in_space") is not True:
+            return False, None
+
+        ego = space.get("ego") if isinstance(space.get("ego"), dict) else None
+        wt = ui_state.get("warp_telemetry") if isinstance(ui_state.get("warp_telemetry"), dict) else None
+        mode_int: Optional[int] = None
+        if ego is not None and ego:
+            mode_val = ego.get("mode")
+            if mode_val is not None and not isinstance(mode_val, bool):
+                try:
+                    mode_int = int(mode_val)
+                except (TypeError, ValueError):
+                    mode_int = None
+            if mode_int is not None and mode_int not in (-1, 3):
+                return False, None
+            fx = {str(x) for x in (ego.get("fx_activations") or ())}
+            has_cache = bool(ego.get("has_warp_dest_cache"))
+            sig_warp = bool(ego.get("signal_in_warp"))
+            ego_in_warp = bool(ego.get("in_warp"))
+            in_warp = (mode_int == 3) or ("effects.Warping" in fx) or has_cache or sig_warp or ego_in_warp
+            if not in_warp:
+                return False, None
+        elif wt is not None and "in_warp" in wt:
+            if not bool(wt.get("in_warp")):
+                return False, None
+        else:
+            return False, None
+
+        return True, {
+            "key": "CantActivateInWarp",
+            "mechanism": "precondition_verified",
+            "precondition": "ship_movement_in_warp",
+            "verified": True,
+            "mode": mode_int,
+            "detail": raw_err[:240],
+        }
+
+    @classmethod
+    def _verify_weapons_timer_active(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `WeaponsTimerActive` / `CantDockAfterAggression` ONLY in space with active crimewatch weapons timer."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
+        if sess.get("stationid") or sess.get("structureid") or space.get("in_space") is False:
+            return False, None
+
+        timers = ui_state.get("timers_state") if isinstance(ui_state.get("timers_state"), dict) else ui_state
+        wt_active = timers.get("weapons_timer_active")
+        wt_state = str(timers.get("weapons_timer_state") or "").strip()
+        wt_state_low = wt_state.lower()
+        if wt_active is not True:
+            return False, None
+        if wt_state_low and ("idle" in wt_state_low or wt_state_low in ("none", "inactive", "expired")):
+            return False, None
+
+        return True, {
+            "key": "WeaponsTimerActive",
+            "mechanism": "precondition_verified",
+            "precondition": "crimewatch_weapons_timer_active",
+            "verified": True,
+            "weapons_timer_state": wt_state or None,
+            "detail": raw_err[:240],
+        }
+
+    @classmethod
+    def _verify_active_blocking_module(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+        *,
+        key: str,
+        precondition: str,
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `CantDockWhileModuleActive` / `CantMoveWhileModuleActive` ONLY in space with an active module."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
+        if sess.get("stationid") or sess.get("structureid") or space.get("in_space") is not True:
+            return False, None
+
+        ship_state = ui_state.get("ship_state") if isinstance(ui_state.get("ship_state"), dict) else ui_state
+        raw_mods = ship_state.get("modules")
+        if not isinstance(raw_mods, list):
+            raw_mods = ui_state.get("modules") if isinstance(ui_state.get("modules"), list) else None
+        if not isinstance(raw_mods, list):
+            return False, None
+        mods = [m for m in raw_mods if isinstance(m, dict)]
+
+        dvals = ctx["dict_vals"]
+        req_type_id = cls._extract_type_or_item_id(dvals.get("moduletype") or dvals.get("typeid"))
+        if req_type_id is not None:
+            active_mods = [
+                m
+                for m in mods
+                if cls._coerce_positive_int(m.get("type_id")) == req_type_id
+                and m.get("is_active") is True
+            ]
+        else:
+            active_mods = [m for m in mods if m.get("is_active") is True]
+
+        if not active_mods:
+            return False, None
+
+        return True, {
+            "key": key,
+            "mechanism": "precondition_verified",
+            "precondition": precondition,
+            "verified": True,
+            "module_type_id": req_type_id,
+            "active_module_count": len(active_mods),
+            "detail": raw_err[:240],
+        }
+
+    @classmethod
+    def _verify_cant_dock_while_module_active(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `CantDockWhileModuleActive` ONLY in space with an active fitted blocking module."""
+        return cls._verify_active_blocking_module(
+            raw_err,
+            ui_state,
+            ctx,
+            key="CantDockWhileModuleActive",
+            precondition="active_module_blocks_dock",
+        )
+
+    @classmethod
+    def _verify_cant_move_while_module_active(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `CantMoveWhileModuleActive` ONLY in space with an active fitted immobilizing module."""
+        return cls._verify_active_blocking_module(
+            raw_err,
+            ui_state,
+            ctx,
+            key="CantMoveWhileModuleActive",
+            precondition="active_module_blocks_move",
+        )
+
+    @classmethod
+    def _verify_warp_scrambled(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `WarpScrambled` ONLY in space when ship dogma confirms `warpScrambleStatus > 0`."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
+        if sess.get("stationid") or sess.get("structureid") or space.get("in_space") is not True:
+            return False, None
+
+        ship_state = ui_state.get("ship_state") if isinstance(ui_state.get("ship_state"), dict) else ui_state
+        wss = cls._coerce_finite_float(ship_state.get("warp_scramble_status"))
+        ego = space.get("ego") if isinstance(space.get("ego"), dict) else {}
+        ego_ws = ego.get("warp_scrambled") if "warp_scrambled" in ego else None
+
+        if wss is not None and wss <= 0.0:
+            return False, None
+        if ego_ws is False:
+            return False, None
+        if not ((wss is not None and wss > 0.0) or (ego_ws is True)):
+            return False, None
+
+        return True, {
+            "key": "WarpScrambled",
+            "mechanism": "precondition_verified",
+            "precondition": "warp_scramble_status_positive",
+            "verified": True,
+            "warp_scramble_status": wss,
+            "detail": raw_err[:240],
+        }
+
+    @classmethod
+    def _verify_session_change_timer_active(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `SessionChangeTimerActive` ONLY when `timers_state.session_change_timer_active is True`."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        timers = ui_state.get("timers_state") if isinstance(ui_state.get("timers_state"), dict) else {}
+        if timers.get("session_change_timer_active") is not True:
+            return False, None
+        rem_s = cls._coerce_finite_float(timers.get("session_change_remaining_s"))
+        if rem_s is not None and rem_s <= 0.0:
+            return False, None
+        return True, {
+            "key": "SessionChangeTimerActive",
+            "mechanism": "precondition_verified",
+            "precondition": "session_change_timer_active",
+            "verified": True,
+            "session_change_remaining_s": round(rem_s, 2) if rem_s is not None else None,
+            "detail": raw_err[:240],
+        }
+
+    @classmethod
+    def _verify_warp_distance_too_close(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `WarpDistanceTooClose` ONLY when target effective distance < 150,000 m."""
+        ok, meta = cls._verify_warp_too_short(raw_err, ui_state, ctx)
+        if not ok or meta is None:
+            return False, None
+        updated = dict(meta)
+        updated["key"] = "WarpDistanceTooClose"
+        return True, updated
+
+    @classmethod
+    def _verify_space_perimeter_shortfall(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+        *,
+        key: str,
+        precondition: str,
+        target_name_keys: Tuple[str, ...],
+        unique_ball_pred: Any,
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Fail-closed 2,500 m surface-perimeter verifier for `NotCloseEnoughToJump` & `OutsideDockingPerimeter`."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
+        if sess.get("stationid") or sess.get("structureid") or space.get("in_space") is not True:
+            return False, None
+
+        ego = space.get("ego") if isinstance(space.get("ego"), dict) else {}
+        mode_val = ego.get("mode")
+        if mode_val is not None and not isinstance(mode_val, bool):
+            try:
+                if int(mode_val) == 3:
+                    return False, None
+            except (TypeError, ValueError):
+                pass
+
+        dvals = ctx["dict_vals"]
+        target_id = ctx["target_id"]
+        if target_id is None:
+            for idk in ("stargateid", "stationid", "structureid", "targetid"):
+                target_id = cls._coerce_positive_int(dvals.get(idk))
+                if target_id is not None:
+                    break
+
+        target_name = ""
+        for nk in target_name_keys:
+            cand_n = str(dvals.get(nk) or "").strip()
+            if cand_n:
+                target_name = cand_n
+                break
+        if not target_name:
+            target_name = str(ctx.get("target_name") or "").strip()
+
+        resolved_dist = cls._resolve_space_ball_distance_m(
+            ui_state,
+            target_id=target_id,
+            target_name=target_name,
+        )
+        if resolved_dist is None and target_id is None and not target_name:
+            # Strict fallback ONLY when there is a single unambiguous matching gate/station in space;
+            # never blindly substitute overview `selected_item`.
+            matches: Dict[int, float] = {}
+            unkeyed: List[float] = []
+            for bucket in (space.get("nearby_balls"), space.get("overview_entries")):
+                if not isinstance(bucket, list):
+                    continue
+                for b in bucket:
+                    if not isinstance(b, dict) or not unique_ball_pred(cls, b):
+                        continue
+                    d_m = cls._coerce_finite_float(b.get("distance_m"))
+                    if d_m is None or d_m < 0.0:
+                        continue
+                    bid = cls._coerce_positive_int(b.get("item_id"))
+                    if bid is not None:
+                        matches[bid] = d_m
+                    else:
+                        unkeyed.append(d_m)
+            if len(matches) == 1:
+                resolved_dist = next(iter(matches.items()))
+            elif not matches and len(unkeyed) == 1:
+                resolved_dist = (None, unkeyed[0])
+
+        if resolved_dist is None:
+            return False, None
+        resolved_tid, target_dist_m = resolved_dist
+
+        max_dist_m = cls._coerce_finite_float(dvals.get("maxdist"))
+        if max_dist_m is None or max_dist_m <= 0.0:
+            max_dist_m = cls._MAX_PERIMETER_DISTANCE_M
+
+        if target_dist_m <= max_dist_m:
+            return False, None
+
+        return True, {
+            "key": key,
+            "mechanism": "precondition_verified",
+            "precondition": precondition,
+            "verified": True,
+            "target_id": resolved_tid,
+            "distance_m": round(target_dist_m, 1),
+            "max_perimeter_m": round(max_dist_m, 1),
+            "detail": raw_err[:240],
+        }
+
+    @classmethod
+    def _verify_not_close_enough_to_jump(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `NotCloseEnoughToJump` ONLY when target gate surface distance > 2,500 m."""
+        return cls._verify_space_perimeter_shortfall(
+            raw_err,
+            ui_state,
+            ctx,
+            key="NotCloseEnoughToJump",
+            precondition="outside_stargate_jump_perimeter",
+            target_name_keys=("stargate", "targetname"),
+            unique_ball_pred=lambda c, b: c._coerce_positive_int(b.get("group_id")) == 10,
+        )
+
+    @classmethod
+    def _verify_outside_docking_perimeter(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `OutsideDockingPerimeter` / `DockingApproach` ONLY when target station/structure surface distance > 2,500 m."""
+        return cls._verify_space_perimeter_shortfall(
+            raw_err,
+            ui_state,
+            ctx,
+            key="OutsideDockingPerimeter",
+            precondition="outside_docking_perimeter",
+            target_name_keys=("station", "targetname"),
+            unique_ball_pred=lambda c, b: (
+                c._coerce_positive_int(b.get("category_id")) in (3, 65)
+                or c._coerce_positive_int(b.get("group_id")) == 15
+            ),
+        )
+
+    @classmethod
     def _verify_state_checked_user_error(
         cls,
         canonical_key: str,
@@ -8086,7 +9146,7 @@ class PlaytesterBugOracle:
         action: Optional[Dict[str, Any]] = None,
         flight_recorder: Optional[Dict[str, Any]] = None,
     ) -> Tuple[bool, Optional[Dict[str, Any]]]:
-        """Dispatch one of the 7 state-checked UserError keys against live client state."""
+        """Dispatch the state-checked UserError keys against live client state."""
         ctx = cls._extract_rpc_and_action_context(
             err_obj,
             canonical_key,
@@ -8103,6 +9163,27 @@ class PlaytesterBugOracle:
             "NotEnoughCapacitor": cls._verify_not_enough_capacitor,
             "WarpTooShort": cls._verify_warp_too_short,
             "ShipInWarp": cls._verify_ship_in_warp,
+            "NotEnoughCpu": cls._verify_not_enough_cpu,
+            "NotEnoughCPU": cls._verify_not_enough_cpu,
+            "NotEnoughPower": cls._verify_not_enough_power,
+            "NotEnoughCapacitorToOnline": cls._verify_not_enough_capacitor_to_online,
+            "ModuleOffline": cls._verify_module_offline,
+            "ModuleIsReloading": cls._verify_module_is_reloading,
+            "ModuleAlreadyActive": cls._verify_module_already_active,
+            "ModuleInReactivationDelay": cls._verify_module_in_reactivation_delay,
+            "CannotUnfitInSpace": cls._verify_cannot_unfit_in_space,
+            "CannotFitInSpace": cls._verify_cannot_fit_in_space,
+            "CannotLoadNotEnoughCharges": cls._verify_cannot_load_not_enough_charges,
+            "FleetCannotDoInStation": cls._verify_fleet_cannot_do_in_station,
+            "CantActivateInWarp": cls._verify_cant_activate_in_warp,
+            "WeaponsTimerActive": cls._verify_weapons_timer_active,
+            "CantDockWhileModuleActive": cls._verify_cant_dock_while_module_active,
+            "CantMoveWhileModuleActive": cls._verify_cant_move_while_module_active,
+            "WarpScrambled": cls._verify_warp_scrambled,
+            "SessionChangeTimerActive": cls._verify_session_change_timer_active,
+            "WarpDistanceTooClose": cls._verify_warp_distance_too_close,
+            "NotCloseEnoughToJump": cls._verify_not_close_enough_to_jump,
+            "OutsideDockingPerimeter": cls._verify_outside_docking_perimeter,
         }
         fn = verifiers.get(canonical_key)
         if fn is None:
@@ -8246,6 +9327,21 @@ class PlaytesterBugOracle:
                 "targetnotlocked",
                 "targettoofar",
                 "targetoutofrange",
+                "moduleoffline",
+                "modulenotonline",
+                "moduleisreloading",
+                "modulealreadyactive",
+                "effectalreadyactive2",
+                "effectalreadyactive",
+                "modulealreadycycling",
+                "moduleinreactivationdelay",
+                "modulereactivationdelayed",
+                "modulereactivationdelayed2",
+                "cantactivateinwarp",
+                "deniedactivateinwarp",
+                "notenoughcpu",
+                "notenoughpower",
+                "notenoughcapacitortoonline",
             ),
             lambda ue_low, sub_low, txt, cls: (
                 "modulebutton.onstatechange" in txt and "activateeffect" in txt

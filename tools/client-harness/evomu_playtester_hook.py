@@ -5079,6 +5079,11 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
         "max_capacitor_gj": None,
         "capacitor_pct": None,
         "max_target_range_m": None,
+        "cpu_output": None,
+        "cpu_load": None,
+        "power_output": None,
+        "power_load": None,
+        "warp_scramble_status": None,
         "modules": [],
     }
     if not has_world_session or not ship_id or sm is None:
@@ -5104,6 +5109,11 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
     cap_gj = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "charge", 18)
     max_cap_gj = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "capacitorCapacity", 482)
     max_tgt_range = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "maxTargetRange", 76)
+    cpu_out = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "cpuOutput", 48)
+    cpu_load = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "cpuLoad", 49)
+    pg_out = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "powerOutput", 11)
+    pg_load = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "powerLoad", 15)
+    warp_scram = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "warpScrambleStatus", 104)
 
     cap_pct = None
     if cap_gj is not None and max_cap_gj is not None and max_cap_gj > 0.0:
@@ -5130,6 +5140,16 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
         ship_state["capacitor_pct"] = cap_pct
     if max_tgt_range is not None and max_tgt_range > 0.0:
         ship_state["max_target_range_m"] = round(max_tgt_range, 1)
+    if cpu_out is not None and cpu_out >= 0.0:
+        ship_state["cpu_output"] = round(cpu_out, 3)
+    if cpu_load is not None and cpu_load >= 0.0:
+        ship_state["cpu_load"] = round(cpu_load, 3)
+    if pg_out is not None and pg_out >= 0.0:
+        ship_state["power_output"] = round(pg_out, 3)
+    if pg_load is not None and pg_load >= 0.0:
+        ship_state["power_load"] = round(pg_load, 3)
+    if warp_scram is not None:
+        ship_state["warp_scramble_status"] = round(warp_scram, 3)
 
     hud_buttons_by_id = {}
     hud_slot_by_id = {}
@@ -5199,14 +5219,119 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
         if flag_id is None:
             flag_id = _coerce_optional_int(getattr(mod, "flag", None))
 
-        online_val = getattr(btn, "online", None) if btn is not None else None
+        online_val = None
+        ctrl = getattr(btn, "controller", None) if btn is not None else None
+        if btn is not None:
+            try:
+                online_val = getattr(btn, "online", None)
+            except Exception:
+                online_val = None
+        if online_val is None and ctrl is not None and hasattr(ctrl, "IsOnline"):
+            try:
+                online_val = bool(ctrl.IsOnline())
+            except Exception:
+                online_val = None
         if online_val is None:
-            online_val = getattr(mod, "isOnline", None)
+            try:
+                online_val = getattr(mod, "isOnline", None)
+            except Exception:
+                online_val = None
         if online_val is None and hasattr(mod, "IsOnline"):
             try:
                 online_val = mod.IsOnline()
             except Exception:
                 online_val = None
+        if online_val is None and dogma_loc is not None and hasattr(dogma_loc, "IsOnline"):
+            try:
+                online_val = bool(dogma_loc.IsOnline(iid))
+            except Exception:
+                online_val = None
+        active_effects = None
+        try:
+            active_effects = getattr(mod, "activeEffects", None)
+        except Exception:
+            active_effects = None
+        if online_val is None and isinstance(active_effects, dict):
+            online_val = bool(16 in active_effects or "online" in active_effects)
+
+        is_active_val = None
+        for act_src in (ctrl, btn, mod):
+            if act_src is None or is_active_val is not None:
+                continue
+            fn_act = getattr(act_src, "IsActive", None)
+            if callable(fn_act):
+                try:
+                    is_active_val = bool(fn_act())
+                except Exception:
+                    is_active_val = None
+        if is_active_val is None and btn is not None:
+            try:
+                if getattr(btn, "ramp_active", None) is not None:
+                    is_active_val = bool(getattr(btn, "ramp_active", False))
+            except Exception:
+                pass
+        if is_active_val is None and isinstance(active_effects, dict):
+            non_online_active = False
+            for ek, ev in list(active_effects.items()):
+                if ek in (16, "online"):
+                    continue
+                try:
+                    if isinstance(ev, dict):
+                        if ev.get("isActive", True):
+                            non_online_active = True
+                            break
+                    elif getattr(ev, "isActive", True):
+                        non_online_active = True
+                        break
+                except Exception:
+                    continue
+            is_active_val = bool(non_online_active)
+        if online_val is False and is_active_val is None:
+            is_active_val = False
+
+        is_reloading_val = None
+        for rel_src in (ctrl, btn, mod):
+            if rel_src is None or is_reloading_val is not None:
+                continue
+            for rel_meth in ("IsModuleReloading", "IsReloading"):
+                fn_rel = getattr(rel_src, rel_meth, None)
+                if callable(fn_rel):
+                    try:
+                        is_reloading_val = bool(fn_rel())
+                        break
+                    except Exception:
+                        is_reloading_val = None
+        if is_reloading_val is None and dogma_loc is not None and hasattr(dogma_loc, "IsModuleReloading"):
+            try:
+                is_reloading_val = bool(dogma_loc.IsModuleReloading(iid))
+            except Exception:
+                is_reloading_val = None
+        if is_reloading_val is None:
+            for rel_src, rel_attr in ((btn, "reloading"), (mod, "isReloading")):
+                if rel_src is not None:
+                    try:
+                        rv = getattr(rel_src, rel_attr, None)
+                        if rv is not None:
+                            is_reloading_val = bool(rv)
+                            break
+                    except Exception:
+                        pass
+
+        in_react_val = None
+        for r_src in (btn, ctrl, mod):
+            if r_src is None or in_react_val is not None:
+                continue
+            try:
+                rv = getattr(r_src, "inReactivationDelay", None)
+                if rv is not None:
+                    in_react_val = bool(rv)
+                    break
+                rt = getattr(r_src, "reactivationTimer", None) or getattr(r_src, "reactivation_timer", None)
+                if rt is not None:
+                    in_react_val = bool(rt)
+                    break
+            except Exception:
+                pass
 
         subloc = None
         if state_mgr is not None and flag_id is not None and hasattr(state_mgr, "GetSublocation"):
@@ -5239,6 +5364,8 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
                     charge_qty = 1
 
         cap_need = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "capacitorNeed", 6)
+        mod_cpu = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "cpu", 50)
+        mod_power = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "power", 30)
         opt_range = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "maxRange", 54)
         falloff_eff = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "falloffEffectiveness", 2044)
         falloff_base = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "falloff", 158)
@@ -5295,6 +5422,18 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
         }
         if cap_need is not None:
             mod_entry["capacitor_need_gj"] = round(max(0.0, cap_need), 3)
+        if mod_cpu is not None and mod_cpu >= 0.0:
+            mod_entry["cpu"] = round(mod_cpu, 3)
+        if mod_power is not None and mod_power >= 0.0:
+            mod_entry["power"] = round(mod_power, 3)
+        if charge_cap is not None and charge_cap > 0.0:
+            mod_entry["charge_capacity"] = round(charge_cap, 3)
+        if is_active_val is not None:
+            mod_entry["is_active"] = bool(is_active_val)
+        if is_reloading_val is not None:
+            mod_entry["is_reloading"] = bool(is_reloading_val)
+        if in_react_val is not None:
+            mod_entry["in_reactivation_delay"] = bool(in_react_val)
         if opt_range is not None and opt_range > 0.0:
             mod_entry["optimal_range_m"] = round(opt_range, 1)
         if falloff_m is not None and falloff_m > 0.0:
@@ -5419,9 +5558,10 @@ def _get_state_snapshot(sm):
                 nearby.sort(key=lambda x: x["distance_m"])
                 stargates = [b for b in nearby if int(b.get("group_id") or 0) == 10][:10]
                 stations = [b for b in nearby if int(b.get("category_id") or 0) in (3, 65)][:8]
-                keep_ids = set(b["item_id"] for b in stargates) | set(b["item_id"] for b in stations)
+                depots = [b for b in nearby if int(b.get("group_id") or 0) == 1246][:4]
+                keep_ids = set(b["item_id"] for b in stargates) | set(b["item_id"] for b in stations) | set(b["item_id"] for b in depots)
                 others = [b for b in nearby if b["item_id"] not in keep_ids][:22]
-                preserved = stargates + stations + others
+                preserved = stargates + stations + depots + others
                 preserved.sort(key=lambda x: x["distance_m"])
                 nearby = preserved
         except Exception:
@@ -5735,15 +5875,30 @@ def _get_state_snapshot(sm):
                     deduped.append(it)
                 return deduped
 
+            def _aggregate_item_quantities(raw_list):
+                qty_map = {}
+                for it in raw_list:
+                    try:
+                        tid = it.get("typeID") if isinstance(it, dict) else getattr(it, "typeID", None)
+                        if tid is None or isinstance(tid, bool):
+                            continue
+                        tk = str(int(tid))
+                        qty_map[tk] = qty_map.get(tk, 0) + _item_qty(it)
+                    except Exception:
+                        continue
+                return qty_map
+
             cargo_list = []
             if explicit_cargo_seen:
                 cargo_list = _dedup_inv_items(explicit_cargo_items)
                 inventory_state["cargo_item_count"] = len(cargo_list)
                 inventory_state["cargo_total_quantity"] = sum(_item_qty(it) for it in cargo_list)
+                inventory_state["cargo_item_quantities"] = _aggregate_item_quantities(cargo_list)
             elif unified_cargo_seen:
                 cargo_list = _dedup_inv_items(unified_cargo_items)
                 inventory_state["cargo_item_count"] = len(cargo_list)
                 inventory_state["cargo_total_quantity"] = sum(_item_qty(it) for it in cargo_list)
+                inventory_state["cargo_item_quantities"] = _aggregate_item_quantities(cargo_list)
 
             # Collect ship cargo m3 strictly from locally cached, session-safe state (never trigger live invbroker RPCs).
             if ship_id_i is not None and not isinstance(ship_id_i, bool) and not bool(getattr(sess_live, "mutating", False)):
@@ -5862,6 +6017,7 @@ def _get_state_snapshot(sm):
                 inventory_state["ship_hangar_count"] = len(ship_list)
                 inventory_state["ship_hangar_total_quantity"] = sum(_item_qty(it) for it in ship_list)
                 inventory_state["hangar_containers_seen"] = sorted(hangar_containers)
+                inventory_state["hangar_item_quantities"] = _aggregate_item_quantities(non_ship_list)
     except Exception:
         pass
 
@@ -5999,8 +6155,94 @@ def _get_state_snapshot(sm):
             "max_capacitor_gj": None,
             "capacitor_pct": None,
             "max_target_range_m": None,
+            "cpu_output": None,
+            "cpu_load": None,
+            "power_output": None,
+            "power_load": None,
+            "warp_scramble_status": None,
             "modules": [],
         }
+
+    timers_state = {
+        "session_change_timer_active": None,
+        "session_change_remaining_s": None,
+        "weapons_timer_active": None,
+        "weapons_timer_state": None,
+    }
+    try:
+        now_sim_t = None
+        try:
+            import blue as _timer_blue
+            if hasattr(_timer_blue, "os") and hasattr(_timer_blue.os, "GetSimTime"):
+                now_sim_t = int(_timer_blue.os.GetSimTime())
+        except Exception:
+            now_sim_t = None
+        if sess is not None:
+            mut_v = bool(getattr(sess, "mutating", 0))
+            chg_v = bool(getattr(sess, "changing", None))
+            nsc_v = getattr(sess, "nextSessionChange", None)
+            nsc_rem = None
+            nsc_active = None
+            if mut_v or chg_v:
+                nsc_active = True
+            elif nsc_v is not None and not isinstance(nsc_v, bool):
+                try:
+                    nsc_int = int(nsc_v)
+                    if nsc_int <= 0:
+                        nsc_active = False
+                        nsc_rem = 0.0
+                    elif now_sim_t is not None:
+                        if nsc_int > now_sim_t:
+                            nsc_active = True
+                            nsc_rem = round((nsc_int - now_sim_t) / 10000000.0, 2)
+                        else:
+                            nsc_active = False
+                            nsc_rem = 0.0
+                except Exception:
+                    pass
+            else:
+                nsc_active = False
+                nsc_rem = 0.0
+            if nsc_active is not None:
+                timers_state["session_change_timer_active"] = bool(nsc_active)
+            if nsc_rem is not None:
+                timers_state["session_change_remaining_s"] = nsc_rem
+    except Exception:
+        pass
+    try:
+        cw_svc = (getattr(sm, "services", {}) or {}).get("crimewatchSvc") if sm is not None else None
+        if cw_svc is not None:
+            wpn_act = None
+            wpn_state_val = None
+            if hasattr(cw_svc, "HaveWeaponsTimer"):
+                try:
+                    wpn_act = bool(cw_svc.HaveWeaponsTimer())
+                except Exception:
+                    wpn_act = None
+            if hasattr(cw_svc, "GetWeaponsTimers"):
+                try:
+                    wt_res = cw_svc.GetWeaponsTimers()
+                    if isinstance(wt_res, (tuple, list)) and len(wt_res) >= 1:
+                        wpn_state_val = wt_res[0]
+                        if wpn_act is None:
+                            idle_v = getattr(cw_svc, "weaponsTimerStateIdle", 0)
+                            wpn_act = bool(wpn_state_val is not None and wpn_state_val != idle_v)
+                except Exception:
+                    pass
+            if wpn_state_val is None:
+                wpn_state_val = getattr(cw_svc, "weaponsTimerState", None)
+            if wpn_act is None and wpn_state_val is not None:
+                idle_v = getattr(cw_svc, "weaponsTimerStateIdle", 0)
+                wpn_act = bool(wpn_state_val != idle_v)
+            if wpn_act is not None:
+                timers_state["weapons_timer_active"] = bool(wpn_act)
+            if wpn_state_val is not None:
+                try:
+                    timers_state["weapons_timer_state"] = int(wpn_state_val)
+                except Exception:
+                    timers_state["weapons_timer_state"] = _safe_str(wpn_state_val, 32)
+    except Exception:
+        pass
 
     return {
         "ts": round(time.time(), 3),
@@ -6017,6 +6259,7 @@ def _get_state_snapshot(sm):
         "wallet_state": wallet_state,
         "inventory_state": inventory_state,
         "ship_state": ship_state,
+        "timers_state": timers_state,
         "clone_state": clone_state,
         "market_state": market_state,
         "bookmarks_state": bookmarks_state,

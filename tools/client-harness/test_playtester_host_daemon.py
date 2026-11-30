@@ -251,8 +251,12 @@ class TestBugOracleSlashErrors(unittest.TestCase):
             ),
             (
                 "UserError('CustomInfo', {'info': 'NotEnoughCapacitorToOnline: Requires 75% capacitor'})",
-                {},
-                False,
+                {
+                    "session": {"solarsystemid": 30000142, "shipid": 1001},
+                    "space": {"in_space": True},
+                    "ship_state": {"capacitor_gj": 50.0, "max_capacitor_gj": 100.0},
+                },
+                True,
             ),
             (
                 "UserError('CustomInfo', {'info': 'ShipAlreadyInWarp: Cannot initiate or redirect warp while already in warp'})",
@@ -361,8 +365,43 @@ class TestBugOracleSlashErrors(unittest.TestCase):
                     "macho_exceptions": [dock_err],
                 },
             }
+            confirming_dock_state = {
+                "session": {"solarsystemid": 30000142, "shipid": 1001},
+                "space": {
+                    "in_space": True,
+                    "nearby_balls": [
+                        {
+                            "item_id": 60000394,
+                            "category_id": 3,
+                            "name": "Jita IV - Moon 4",
+                            "distance_m": 4200.0,
+                        }
+                    ],
+                },
+            }
             queued = oracle.evaluate_step(
                 step_num=1,
+                git_head="deadbeef",
+                decision=decision,
+                exec_res=exec_res,
+                ui_snapshot=confirming_dock_state,
+                screenshot_path=shot,
+                burst_paths=[],
+                traceback_log=tb,
+                server_log=srv,
+                step_dir=sdir,
+            )
+            self.assertEqual(queued, [])
+            self.assertTrue(
+                playtester.PlaytesterBugOracle.is_expected_user_error(
+                    dock_err, ui_state=confirming_dock_state
+                )
+            )
+            self.assertFalse(
+                playtester.PlaytesterBugOracle.is_expected_user_error(dock_err, ui_state={})
+            )
+            queued_missing = oracle.evaluate_step(
+                step_num=2,
                 git_head="deadbeef",
                 decision=decision,
                 exec_res=exec_res,
@@ -373,8 +412,7 @@ class TestBugOracleSlashErrors(unittest.TestCase):
                 server_log=srv,
                 step_dir=sdir,
             )
-            self.assertEqual(queued, [])
-            self.assertTrue(playtester.PlaytesterBugOracle.is_expected_user_error(dock_err))
+            self.assertEqual(len(queued_missing), 1)
             self.assertFalse(
                 playtester.PlaytesterBugOracle.is_expected_user_error(
                     {"service": "dogmaIM", "method": "Activate", "error": "RuntimeError('boom')"}
@@ -2373,7 +2411,6 @@ class TestSpeedupOptimizations(unittest.TestCase):
         for msg in (
             "UserError('CustomInfo', {'info': 'ShipOutOfBoardingRange: Target ship 1 is 5503.2 m away'})",
             "UserError('CustomInfo', {'info': 'LanceFiringLockActive: Cannot warp while lock active'})",
-            "UserError('CustomInfo', {'info': 'ModuleInReactivationDelay: Module 1 is in reactivation delay'})",
             "UserError('CustomInfo', {'info': 'IncompatibleAmmo: Charge EMP S is incompatible with weapon Light Ion Blaster I'})",
             "UserError('FittingHasSkillPrerequisites', {})",
         ):
@@ -2381,6 +2418,21 @@ class TestSpeedupOptimizations(unittest.TestCase):
                 playtester.PlaytesterBugOracle.is_expected_user_error({"error": msg}, ""),
                 f"Expected benign marker match for {msg}",
             )
+        # ModuleInReactivationDelay requires confirming module delay telemetry (#1539 Track 3b)
+        react_msg = "UserError('CustomInfo', {'info': 'ModuleInReactivationDelay: Module 1 is in reactivation delay'})"
+        self.assertFalse(
+            playtester.PlaytesterBugOracle.is_expected_user_error({"error": react_msg}, "", ui_state=None)
+        )
+        self.assertTrue(
+            playtester.PlaytesterBugOracle.is_expected_user_error(
+                {"error": react_msg},
+                "",
+                ui_state={
+                    "space": {"in_space": True},
+                    "ship_state": {"modules": [{"item_id": 101, "in_reactivation_delay": True}]},
+                },
+            )
+        )
         # TargetNotLocked requires confirming unlocked state and fails closed without state (#1539 Track 3)
         self.assertFalse(
             playtester.PlaytesterBugOracle.is_expected_user_error(
@@ -2398,7 +2450,8 @@ class TestSpeedupOptimizations(unittest.TestCase):
     def test_benign_user_error_markers_target_too_far_warp_gone_and_window_blocked(self):
         oracle = playtester.PlaytesterBugOracle
         self.assertNotIn("targettoofar", oracle.BENIGN_USER_ERROR_MARKERS)
-        for marker in ("warpdestinationgone", "notcloseenoughtojump", "windowblockedfromopening"):
+        self.assertNotIn("notcloseenoughtojump", oracle.BENIGN_USER_ERROR_MARKERS)
+        for marker in ("warpdestinationgone", "windowblockedfromopening"):
             self.assertIn(marker, oracle.BENIGN_USER_ERROR_MARKERS)
 
         cases = (
@@ -2410,7 +2463,12 @@ class TestSpeedupOptimizations(unittest.TestCase):
                     "  File \"eve/client/script/ui/services/autoPilot.py\", line 412, in StargateJump\n"
                     "UserError: User error, msg=NotCloseEnoughToJump, dict={'maxdist': 2500}\n"
                 ),
-                None,
+                {
+                    "space": {
+                        "in_space": True,
+                        "nearby_balls": [{"item_id": 50000012, "group_id": 10, "name": "Jita Gate", "distance_m": 4100.0}],
+                    }
+                },
             ),
             (
                 "TargetTooFar",
@@ -2456,6 +2514,8 @@ class TestSpeedupOptimizations(unittest.TestCase):
                 oracle.is_ignorable_client_traceback(headline, trace, ui_state=state),
                 f"Expected is_ignorable_client_traceback=True for {label}",
             )
+        self.assertFalse(oracle.is_expected_user_error(cases[0][1], "", ui_state=None))
+        self.assertFalse(oracle.is_ignorable_client_traceback(cases[0][2], cases[0][3], ui_state=None))
         self.assertFalse(oracle.is_expected_user_error(cases[1][1], "", ui_state=None))
         self.assertFalse(oracle.is_ignorable_client_traceback(cases[1][2], cases[1][3], ui_state=None))
 
@@ -2673,24 +2733,17 @@ class TestSpeedupOptimizations(unittest.TestCase):
             self.assertEqual(payload["kind"], "destiny_stale_stamp")
 
     def test_benign_user_error_markers_include_cannot_unfit_in_space(self):
-        self.assertTrue(
-            playtester.PlaytesterBugOracle.is_expected_user_error(
-                "UserError('CustomInfo', {'info': 'CannotUnfitInSpace: Unfitting modules requires being docked'})"
-            )
-        )
-        self.assertTrue(
-            playtester.PlaytesterBugOracle.is_expected_user_error(
-                "UserError('CustomInfo', {'info': 'CannotFitInSpace: Fitting requires station or depot'})"
-            )
-        )
+        in_space_no_depot = {"space": {"in_space": True, "nearby_balls": []}}
+        session_timer_state = {"timers_state": {"session_change_timer_active": True, "session_change_remaining_s": 8.0}}
+        unfit_msg = "UserError('CustomInfo', {'info': 'CannotUnfitInSpace: Unfitting modules requires being docked'})"
+        fit_msg = "UserError('CustomInfo', {'info': 'CannotFitInSpace: Fitting requires station or depot'})"
+        sess_msg = "UserError('CustomInfo', {'info': 'SessionChangeTimerActive: Session change timer is active'})"
+        for msg, state in ((unfit_msg, in_space_no_depot), (fit_msg, in_space_no_depot), (sess_msg, session_timer_state)):
+            self.assertFalse(playtester.PlaytesterBugOracle.is_expected_user_error(msg, ui_state=None))
+            self.assertTrue(playtester.PlaytesterBugOracle.is_expected_user_error(msg, ui_state=state))
         self.assertTrue(
             playtester.PlaytesterBugOracle.is_expected_user_error(
                 "UserError('CustomInfo', {'info': 'TooCloseToStructureOrStation: Anchoring position violates minimum clearance'})"
-            )
-        )
-        self.assertTrue(
-            playtester.PlaytesterBugOracle.is_expected_user_error(
-                "UserError('CustomInfo', {'info': 'SessionChangeTimerActive: Session change timer is active'})"
             )
         )
         self.assertTrue(
@@ -3036,10 +3089,18 @@ class TestSpeedupOptimizations(unittest.TestCase):
                 '  File "eve/client/script/dogma/clientDogmaLocation.py", line 1193, in LoadChargesToModule\n'
                 'UserError: User error, msg=CannotLoadNotEnoughCharges, dict=None\n'
             )
+            self.assertTrue(
+                oracle._is_unhandled_tasklet_traceback(
+                    "UserError: User error, msg=CannotLoadNotEnoughCharges, dict=None",
+                    benign_tb,
+                    ui_state=None,
+                )
+            )
             self.assertFalse(
                 oracle._is_unhandled_tasklet_traceback(
                     "UserError: User error, msg=CannotLoadNotEnoughCharges, dict=None",
                     benign_tb,
+                    ui_state={"inventory_state": {"cargo_item_quantities": {}}},
                 )
             )
             item_not_found_tb = benign_tb.replace("CannotLoadNotEnoughCharges", "ItemNotFound")
