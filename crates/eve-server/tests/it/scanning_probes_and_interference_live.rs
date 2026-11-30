@@ -108,10 +108,9 @@ async fn test_live_probe_launch_warp_scan_and_state_transitions() {
     let scan_mgr_bound = ok(&ctx, &mut p, "scanMgr", "GetSystemScanMgr", &[]).await;
     let scan_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_mgr_bound)
         .expect("scanMgr.GetSystemScanMgr bound id");
-    let full_rep = ctx
-        .dispatch_rpc(&mut p.sess, "scanMgr", Some(scan_bid), "GetFullState", &[], &HashMap::new(), None)
-        .await
-        .expect("scanMgr.GetFullState");
+    let full_rep = crate::common::borrow_wire_harness(&ctx, &mut p.sess)
+        .call_ok("scanMgr", Some(scan_bid), "GetFullState", &[], &HashMap::new())
+        .await;
     let PyRep::Tuple(full_parts) = full_rep else {
         panic!("expected 4-tuple from scanMgr.GetFullState");
     };

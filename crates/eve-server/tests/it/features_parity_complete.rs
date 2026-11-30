@@ -2353,24 +2353,14 @@ async fn test_wormhole_lifetime_decay_stages_and_info_buckets() {
         })
         .await;
 
-    let scan_bound = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "scanMgr",
-            None,
-            "GetSystemScanMgr",
-            &[PyRep::Integer(i64::from(sys_id))],
-            &kw,
-            None,
-        )
-        .await
-        .expect("scanMgr.GetSystemScanMgr");
+    let scan_bound = crate::common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok("scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(i64::from(sys_id))], &kw)
+        .await;
     let scan_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_bound)
         .expect("scanMgr.GetSystemScanMgr bound id");
-    let full_rep = ctx
-        .dispatch_rpc(&mut sess, "scanMgr", Some(scan_bid), "GetFullState", &[], &kw, None)
-        .await
-        .expect("scanMgr.GetFullState");
+    let full_rep = crate::common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok("scanMgr", Some(scan_bid), "GetFullState", &[], &kw)
+        .await;
     let PyRep::Tuple(full_parts) = full_rep else {
         panic!("expected 4-tuple from scanMgr.GetFullState");
     };

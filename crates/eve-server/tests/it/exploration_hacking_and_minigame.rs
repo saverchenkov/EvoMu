@@ -1069,9 +1069,13 @@ async fn test_wormhole_decay_stages_propulsion_mass_collapse_and_static_respawn(
         sig.max_jump_mass_kg = 300_000_000.0;
         (sig.signature_id.clone(), sig.position)
     });
-    let scan_initial_rep = ctx.dispatch_rpc(&mut sess, "scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(wh_sys_id as i64)], &kw, None).await.unwrap();
+    let scan_initial_rep = crate::common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok("scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(wh_sys_id as i64)], &kw)
+        .await;
     let scan_init_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_initial_rep).expect("scanMgr bound id");
-    let full_init = ctx.dispatch_rpc(&mut sess, "scanMgr", Some(scan_init_bid), "GetFullState", &[], &kw, None).await.expect("scanMgr.GetFullState");
+    let full_init = crate::common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok("scanMgr", Some(scan_init_bid), "GetFullState", &[], &kw)
+        .await;
     let PyRep::Tuple(init_parts) = full_init else { panic!("expected 4-tuple from GetFullState") };
     let PyRep::Dict(sigs_init) = &init_parts[1] else { panic!("expected signatures Dict in GetFullState") };
     assert!(sigs_init.iter().any(|(k, _)| k.as_str() == Some(static_sig_id.as_str())));

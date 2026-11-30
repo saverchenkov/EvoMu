@@ -1171,24 +1171,14 @@ async fn test_so7_wormhole_lifetime_mass_exhaustion_and_jump() {
     let jita_wh_handle = ctx.systems.get_or_spawn(30_000_142);
     let wh_item_id = eve_server::services::space_destiny::wormhole_item_id_for_signature(30_000_142, &wh_sig_id);
 
-    let scan_destab_bound = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "scanMgr",
-            None,
-            "GetSystemScanMgr",
-            &[PyRep::Integer(30_000_142)],
-            &kw,
-            None,
-        )
-        .await
-        .expect("GetSystemScanMgr destab");
+    let scan_destab_bound = crate::common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok("scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(30_000_142)], &kw)
+        .await;
     let scan_destab_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_destab_bound)
         .expect("GetSystemScanMgr destab bound id");
-    let full_destab = ctx
-        .dispatch_rpc(&mut sess, "scanMgr", Some(scan_destab_bid), "GetFullState", &[], &kw, None)
-        .await
-        .expect("GetFullState destab");
+    let full_destab = crate::common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok("scanMgr", Some(scan_destab_bid), "GetFullState", &[], &kw)
+        .await;
     let PyRep::Tuple(full_destab_parts) = full_destab else { panic!("expected 4-tuple from GetFullState") };
     let PyRep::Dict(sigs_destab) = &full_destab_parts[1] else { panic!("expected signatures Dict") };
     assert!(sigs_destab.iter().any(|(k, _)| k.as_str() == Some(wh_sig_id.as_str())));
@@ -1220,24 +1210,14 @@ async fn test_so7_wormhole_lifetime_mass_exhaustion_and_jump() {
         })
         .unwrap();
 
-    let scan_crit_bound = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "scanMgr",
-            None,
-            "GetSystemScanMgr",
-            &[PyRep::Integer(30_000_142)],
-            &kw,
-            None,
-        )
-        .await
-        .expect("GetSystemScanMgr crit");
+    let scan_crit_bound = crate::common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok("scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(30_000_142)], &kw)
+        .await;
     let scan_crit_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_crit_bound)
         .expect("GetSystemScanMgr crit bound id");
-    let full_crit = ctx
-        .dispatch_rpc(&mut sess, "scanMgr", Some(scan_crit_bid), "GetFullState", &[], &kw, None)
-        .await
-        .expect("GetFullState crit");
+    let full_crit = crate::common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok("scanMgr", Some(scan_crit_bid), "GetFullState", &[], &kw)
+        .await;
     let PyRep::Tuple(full_crit_parts) = full_crit else { panic!("expected 4-tuple from GetFullState") };
     let PyRep::Dict(sigs_crit) = &full_crit_parts[1] else { panic!("expected signatures Dict") };
     assert!(sigs_crit.iter().any(|(k, _)| k.as_str() == Some(wh_sig_id.as_str())));
@@ -1270,24 +1250,14 @@ async fn test_so7_wormhole_lifetime_mass_exhaustion_and_jump() {
         })
         .unwrap();
 
-    let scan_eol_bound = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "scanMgr",
-            None,
-            "GetSystemScanMgr",
-            &[PyRep::Integer(30_000_142)],
-            &kw,
-            None,
-        )
-        .await
-        .expect("GetSystemScanMgr EOL");
+    let scan_eol_bound = crate::common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok("scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(30_000_142)], &kw)
+        .await;
     let scan_eol_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_eol_bound)
         .expect("GetSystemScanMgr EOL bound id");
-    let full_eol = ctx
-        .dispatch_rpc(&mut sess, "scanMgr", Some(scan_eol_bid), "GetFullState", &[], &kw, None)
-        .await
-        .expect("GetFullState EOL");
+    let full_eol = crate::common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok("scanMgr", Some(scan_eol_bid), "GetFullState", &[], &kw)
+        .await;
     let PyRep::Tuple(full_eol_parts) = full_eol else { panic!("expected 4-tuple from GetFullState") };
     let PyRep::Dict(sigs_eol) = &full_eol_parts[1] else { panic!("expected signatures Dict") };
     assert!(sigs_eol.iter().any(|(k, _)| k.as_str() == Some(wh_sig_id.as_str())));

@@ -406,15 +406,13 @@ async fn test_wormhole_statics_decay_stages_respawn_and_k162_materialization() {
             s.signal_strength = 1.0;
         }
     });
-    let scan_early_bound = ctx
-        .dispatch_rpc(&mut sess, "scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(decay_sys as i64)], &kw, None)
-        .await
-        .expect("GetSystemScanMgr early");
+    let scan_early_bound = crate::common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok("scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(decay_sys as i64)], &kw)
+        .await;
     let early_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_early_bound).expect("early scanMgr bound id");
-    let full_early = ctx
-        .dispatch_rpc(&mut sess, "scanMgr", Some(early_bid), "GetFullState", &[], &kw, None)
-        .await
-        .expect("GetFullState early");
+    let full_early = crate::common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok("scanMgr", Some(early_bid), "GetFullState", &[], &kw)
+        .await;
     let PyRep::Tuple(early_parts) = full_early else { panic!("expected 4-tuple from GetFullState") };
     let PyRep::Dict(early_sigs) = &early_parts[1] else { panic!("expected signatures Dict in GetFullState") };
     for sid in ["WST-DEC-48H", "WND-DEC-36H", "WND-DEC-24H", "WND-DEC-16H"] {
@@ -474,15 +472,13 @@ async fn test_wormhole_statics_decay_stages_respawn_and_k162_materialization() {
         ctx.systems.get_or_spawn(decay_dest).get_ball_snapshot(k16_exit_id).await.unwrap().is_some(),
         "Destination exit wormhole ball must spawn when remaining lifetime drops below 15h"
     );
-    let scan_eol_bound = ctx
-        .dispatch_rpc(&mut sess, "scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(decay_sys as i64)], &kw, None)
-        .await
-        .expect("GetSystemScanMgr eol");
+    let scan_eol_bound = crate::common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok("scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(decay_sys as i64)], &kw)
+        .await;
     let eol_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_eol_bound).expect("eol scanMgr bound id");
-    let full_eol = ctx
-        .dispatch_rpc(&mut sess, "scanMgr", Some(eol_bid), "GetFullState", &[], &kw, None)
-        .await
-        .expect("GetFullState eol");
+    let full_eol = crate::common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok("scanMgr", Some(eol_bid), "GetFullState", &[], &kw)
+        .await;
     let PyRep::Tuple(eol_parts) = full_eol else { panic!("expected 4-tuple from GetFullState") };
     let PyRep::Dict(eol_sigs) = &eol_parts[1] else { panic!("expected signatures Dict in GetFullState") };
     assert!(eol_sigs.iter().any(|(k, _)| k.as_str() == Some("WND-DEC-16H")));

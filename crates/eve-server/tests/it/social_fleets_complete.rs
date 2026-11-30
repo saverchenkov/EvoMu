@@ -745,13 +745,13 @@ async fn test_so6_wormholes_polarization_lifetime_mass_and_thera() {
             s.signal_strength = 1.0;
         }
     });
-    let thera_scan_bound = ctx.dispatch_rpc(&mut sess, "scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(31_000_005)], &kw, None).await.expect("GetSystemScanMgr in Thera");
+    let thera_scan_bound = crate::common::borrow_wire_harness(&ctx, &mut sess).call_ok("scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(31_000_005)], &kw).await;
     let thera_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&thera_scan_bound).expect("Thera scanMgr bound id");
-    let thera_full = ctx.dispatch_rpc(&mut sess, "scanMgr", Some(thera_bid), "GetFullState", &[], &kw, None).await.expect("GetFullState in Thera");
+    let thera_full = crate::common::borrow_wire_harness(&ctx, &mut sess).call_ok("scanMgr", Some(thera_bid), "GetFullState", &[], &kw).await;
     let PyRep::Tuple(thera_parts) = thera_full else { panic!("expected 4-tuple from GetFullState in Thera") };
     let PyRep::Dict(thera_sigs_dict) = &thera_parts[1] else { panic!("expected signatures Dict in Thera GetFullState") };
     assert!(thera_sigs_dict.len() >= 3, "Thera must expose >=3 signatures in GetFullState (got {})", thera_sigs_dict.len());
-    let thera_sig_rows = ctx.dispatch_rpc(&mut sess, "scanMgr", None, "GetSignatures", &[], &kw, None).await.expect("GetSignatures in Thera");
+    let thera_sig_rows = crate::common::borrow_wire_harness(&ctx, &mut sess).call_ok("scanMgr", None, "GetSignatures", &[], &kw).await;
     let PyRep::Rowset { rows: thera_rows, .. } = thera_sig_rows else { panic!("expected Rowset from GetSignatures in Thera") };
     let thera_wh_count = thera_rows.iter().filter(|r| r.get(1) == Some(&PyRep::String("Wormhole".into())) && r.get(2).and_then(PyRep::as_str).is_some_and(|t| t != "Unidentified Signature")).count();
     assert!(thera_wh_count >= 3, "Thera must have multiple static wormhole connections (got {thera_wh_count})");
@@ -765,9 +765,9 @@ async fn test_so6_wormholes_polarization_lifetime_mass_and_thera() {
         snap.characters.get_mut(&90_000_001).unwrap().solar_system_id = 31_002_585;
     });
     sess.solar_system_id = Some(31_002_585);
-    let shat_scan_bound = ctx.dispatch_rpc(&mut sess, "scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(31_002_585)], &kw, None).await.unwrap();
+    let shat_scan_bound = crate::common::borrow_wire_harness(&ctx, &mut sess).call_ok("scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(31_002_585)], &kw).await;
     let shat_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&shat_scan_bound).expect("Shattered scanMgr bound id");
-    let shat_full = ctx.dispatch_rpc(&mut sess, "scanMgr", Some(shat_bid), "GetFullState", &[], &kw, None).await.expect("GetFullState in Shattered");
+    let shat_full = crate::common::borrow_wire_harness(&ctx, &mut sess).call_ok("scanMgr", Some(shat_bid), "GetFullState", &[], &kw).await;
     assert!(matches!(shat_full, PyRep::Tuple(parts) if parts.len() == 4));
     let (_, _, is_shattered, _) = eve_server::services::wormhole_lifecycle_ops::system_wormhole_profile_sde(&ctx.sde, 31_002_585);
     assert!(is_shattered);
@@ -867,9 +867,9 @@ async fn test_so6_wormholes_polarization_lifetime_mass_and_thera() {
             }
         }
     });
-    let c5_scan_bound = ctx.dispatch_rpc(&mut sess, "scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(31_001_886)], &kw, None).await.unwrap();
+    let c5_scan_bound = crate::common::borrow_wire_harness(&ctx, &mut sess).call_ok("scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(31_001_886)], &kw).await;
     let c5_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&c5_scan_bound).expect("C5 scanMgr bound id");
-    let c5_full = ctx.dispatch_rpc(&mut sess, "scanMgr", Some(c5_bid), "GetFullState", &[], &kw, None).await.expect("C5 GetFullState");
+    let c5_full = crate::common::borrow_wire_harness(&ctx, &mut sess).call_ok("scanMgr", Some(c5_bid), "GetFullState", &[], &kw).await;
     let PyRep::Tuple(c5_parts) = c5_full else { panic!("expected 4-tuple from GetFullState") };
     let PyRep::Dict(c5_sigs) = &c5_parts[1] else { panic!("expected signatures Dict in C5 GetFullState") };
     assert!(c5_sigs.iter().any(|(k, _)| k.as_str().is_some_and(|id| id.starts_with("WST-"))));
@@ -890,9 +890,9 @@ async fn test_so6_wormholes_polarization_lifetime_mass_and_thera() {
         snap.characters.get_mut(&90_000_001).unwrap().solar_system_id = 30_000_142;
     });
     sess.solar_system_id = Some(30_000_142);
-    let jita_scan_eol_bound = ctx.dispatch_rpc(&mut sess, "scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(30_000_142)], &kw, None).await.unwrap();
+    let jita_scan_eol_bound = crate::common::borrow_wire_harness(&ctx, &mut sess).call_ok("scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(30_000_142)], &kw).await;
     let jita_eol_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&jita_scan_eol_bound).expect("Jita EOL scanMgr bound id");
-    let jita_full_eol = ctx.dispatch_rpc(&mut sess, "scanMgr", Some(jita_eol_bid), "GetFullState", &[], &kw, None).await.expect("Jita EOL GetFullState");
+    let jita_full_eol = crate::common::borrow_wire_harness(&ctx, &mut sess).call_ok("scanMgr", Some(jita_eol_bid), "GetFullState", &[], &kw).await;
     let PyRep::Tuple(jita_eol_parts) = jita_full_eol else { panic!("expected 4-tuple from GetFullState") };
     let PyRep::Dict(jita_sigs_eol) = &jita_eol_parts[1] else { panic!("expected signatures Dict in Jita GetFullState") };
     assert!(jita_sigs_eol.iter().any(|(k, _)| k.as_str() == Some(replacement_sig_id.as_str())), "Replacement wormhole visible in GetFullState");

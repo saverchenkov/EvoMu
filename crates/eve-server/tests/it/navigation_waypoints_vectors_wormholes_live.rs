@@ -380,10 +380,9 @@ async fn test_navigation_wormhole_statics_live() {
         .expect("scanMgr.GetSystemScanMgr");
     let scan_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_rep_bound)
         .expect("scanMgr.GetSystemScanMgr bound id");
-    let full_rep = ctx
-        .dispatch_rpc(&mut p.sess, "scanMgr", Some(scan_bid), "GetFullState", &[], &HashMap::new(), None)
-        .await
-        .expect("scanMgr.GetFullState");
+    let full_rep = crate::common::borrow_wire_harness(&ctx, &mut p.sess)
+        .call_ok("scanMgr", Some(scan_bid), "GetFullState", &[], &HashMap::new())
+        .await;
     let PyRep::Tuple(full_parts) = full_rep else { panic!("expected 4-tuple from GetFullState") };
     let PyRep::Dict(sigs) = &full_parts[1] else { panic!("expected signatures Dict in GetFullState") };
 
@@ -398,24 +397,14 @@ async fn test_navigation_wormhole_statics_live() {
 
     // 3. Static replacement wormhole respawns automatically on collapse
     ctx.advance_secs(86_401); // Advance past 24h lifetime to expire the static
-    let post_collapse_bound = ctx
-        .dispatch_rpc(
-            &mut p.sess,
-            "scanMgr",
-            None,
-            "GetSystemScanMgr",
-            &[PyRep::Integer(c2_sys as i64)],
-            &HashMap::new(),
-            None,
-        )
-        .await
-        .expect("scanMgr.GetSystemScanMgr after collapse");
+    let post_collapse_bound = crate::common::borrow_wire_harness(&ctx, &mut p.sess)
+        .call_ok("scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(c2_sys as i64)], &HashMap::new())
+        .await;
     let post_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&post_collapse_bound)
         .expect("post collapse scanMgr bound id");
-    let post_full_rep = ctx
-        .dispatch_rpc(&mut p.sess, "scanMgr", Some(post_bid), "GetFullState", &[], &HashMap::new(), None)
-        .await
-        .expect("scanMgr.GetFullState after collapse");
+    let post_full_rep = crate::common::borrow_wire_harness(&ctx, &mut p.sess)
+        .call_ok("scanMgr", Some(post_bid), "GetFullState", &[], &HashMap::new())
+        .await;
     let PyRep::Tuple(post_parts) = post_full_rep else { panic!("expected 4-tuple from GetFullState") };
     let PyRep::Dict(post_sigs) = &post_parts[1] else { panic!("expected post signatures Dict in GetFullState") };
 
@@ -566,10 +555,9 @@ async fn test_navigation_wormhole_info_buckets_live() {
         .expect("scanMgr.GetSystemScanMgr");
     let init_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&initial_scan_bound)
         .expect("initial scanMgr bound id");
-    let init_full = ctx
-        .dispatch_rpc(&mut p.sess, "scanMgr", Some(init_bid), "GetFullState", &[], &HashMap::new(), None)
-        .await
-        .expect("initial scanMgr.GetFullState");
+    let init_full = crate::common::borrow_wire_harness(&ctx, &mut p.sess)
+        .call_ok("scanMgr", Some(init_bid), "GetFullState", &[], &HashMap::new())
+        .await;
     let PyRep::Tuple(init_parts) = init_full else { panic!("expected 4-tuple from GetFullState") };
     let PyRep::Dict(sigs) = &init_parts[1] else { panic!("expected signatures Dict in GetFullState") };
 
@@ -581,24 +569,14 @@ async fn test_navigation_wormhole_info_buckets_live() {
     // Record probe scan resolution for this pilot to reveal full show-info buckets
     ctx.record_character_scan_progress(char_id, c3_sys, &wh_sig_id, 1.0);
 
-    let resolved_scan_bound = ctx
-        .dispatch_rpc(
-            &mut p.sess,
-            "scanMgr",
-            None,
-            "GetSystemScanMgr",
-            &[PyRep::Integer(c3_sys as i64)],
-            &HashMap::new(),
-            None,
-        )
-        .await
-        .expect("resolved scanMgr.GetSystemScanMgr");
+    let resolved_scan_bound = crate::common::borrow_wire_harness(&ctx, &mut p.sess)
+        .call_ok("scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(c3_sys as i64)], &HashMap::new())
+        .await;
     let resolved_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&resolved_scan_bound)
         .expect("resolved scanMgr bound id");
-    let resolved_full = ctx
-        .dispatch_rpc(&mut p.sess, "scanMgr", Some(resolved_bid), "GetFullState", &[], &HashMap::new(), None)
-        .await
-        .expect("resolved scanMgr.GetFullState");
+    let resolved_full = crate::common::borrow_wire_harness(&ctx, &mut p.sess)
+        .call_ok("scanMgr", Some(resolved_bid), "GetFullState", &[], &HashMap::new())
+        .await;
     let PyRep::Tuple(res_parts) = resolved_full else { panic!("expected 4-tuple from GetFullState") };
     let PyRep::Dict(resolved_sigs) = &res_parts[1] else { panic!("expected resolved signatures Dict") };
     let resolved_kv = resolved_sigs
@@ -608,10 +586,9 @@ async fn test_navigation_wormhole_info_buckets_live() {
         .expect("resolved wormhole signature in GetFullState");
     assert_eq!(resolved_kv.dict_get("deviation"), Some(&PyRep::Real(0.0)));
 
-    let sig_rows = ctx
-        .dispatch_rpc(&mut p.sess, "scanMgr", None, "GetSignatures", &[], &HashMap::new(), None)
-        .await
-        .expect("scanMgr.GetSignatures");
+    let sig_rows = crate::common::borrow_wire_harness(&ctx, &mut p.sess)
+        .call_ok("scanMgr", None, "GetSignatures", &[], &HashMap::new())
+        .await;
     let PyRep::Rowset { rows, .. } = sig_rows else { panic!("expected Rowset from GetSignatures") };
     let wh_row = rows
         .iter()
