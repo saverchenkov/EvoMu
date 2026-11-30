@@ -9383,11 +9383,14 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
                 },
             },
         }
-        self._assert_verified(
-            {"service": "structureJumpBridgeMgr", "method": "CmdJumpThroughStructureStargate", "args": "(1001000001051,)", "error": "UserError('StructureServiceAccessDenied', {})"},
-            jb_acl_state,
-            expected_key="StructureServiceAccessDenied",
-        )
+        for jb_acl_err in ("StructureServiceAccessDenied", "StructureServiceUnavailable"):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "structureJumpBridgeMgr", "method": "CmdJumpThroughStructureStargate", "args": "(1001000001051,)", "error": f"UserError('{jb_acl_err}', {{}})"},
+                    "",
+                    ui_state=jb_acl_state,
+                )
+            )
         self._assert_verified(
             {"service": "structureJumpBridgeMgr", "method": "CmdJumpThroughStructureStargate", "args": "(1001000001053,)", "error": "UserError('StructureNotOperational', {})"},
             jb_acl_state,
@@ -10029,6 +10032,7 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
             }
 
         shield_uncored = _docked_state("ShieldVulnerable", 110, quantum_core_installed=False)
+        shield_cored_acl_denied = _docked_state("ShieldVulnerable", 110, quantum_core_installed=True, acl_denied=True)
         nocore_state = _docked_state("NoCore", 101, quantum_core_installed=False, acl_denied=True)
         onlining_state = _docked_state("Onlining", 102, quantum_core_installed=False)
         anchoring_state = _docked_state("Anchoring", 2, quantum_core_installed=False, acl_denied=True)
@@ -10037,25 +10041,47 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
         destroyed_state = _docked_state("Destroyed", 0, quantum_core_installed=False, acl_denied=True)
         shield_not_op_power = _docked_state("ShieldVulnerable", 110, quantum_core_installed=True, power_state="not_operational")
 
-        # StructureServiceUnavailable rejects ship fitting, repair, control, offices, and jump-bridge across states
-        for state_fx in (shield_uncored, nocore_state, anchoring_state):
+        # StructureServiceUnavailable rejects ship fitting, repair, control, offices, clone-bay, and jump-bridge across states
+        for state_fx in (shield_uncored, shield_cored_acl_denied, nocore_state, anchoring_state):
             for call in (
                 {"service": "repairSvc", "method": "RepairItemsInStructure", "args": "([70001],)", "error": "UserError('StructureServiceUnavailable', {})"},
                 {"service": "invbroker", "method": "Add", "args": "(70002, 2002, 27)", "error": "UserError('StructureServiceUnavailable', {})"},
                 {"service": "invbroker", "method": "MultiAdd", "args": "([70002], 2002, 27)", "error": "UserError('StructureServiceUnavailable', {})"},
                 {"service": "dogmaIM", "method": "SetModuleOnline", "args": "(2002, 80001)", "error": "UserError('StructureServiceUnavailable', {})"},
                 {"service": "structureControl", "method": "TakeControl", "args": "(1001000005001,)", "error": "UserError('StructureServiceUnavailable', {})"},
+                {"service": "structureControl", "method": "BoardStructure", "args": "(1001000005001,)", "error": "UserError('StructureServiceUnavailable', {})"},
                 {"service": "officeManager", "method": "RentOffice", "args": "(1001000005001,)", "error": "UserError('StructureServiceUnavailable', {})"},
-                {"service": "structureJumpBridge", "method": "CmdJumpThroughStructureStargate", "args": "(1001000005001,)", "error": "UserError('StructureServiceUnavailable', {})"},
+                {"service": "structureJumpBridgeMgr", "method": "CmdJumpThroughStructureStargate", "args": "(1001000005001,)", "error": "UserError('StructureServiceUnavailable', {})"},
+                {"service": "jumpCloneSvc", "method": "InstallCloneInStructure", "args": "()", "error": "UserError('StructureServiceUnavailable', {})"},
+                {"service": "jumpCloneSvc", "method": "CloneJump", "args": "(1,)", "error": "UserError('StructureServiceUnavailable', {})"},
             ):
-                if state_fx is shield_uncored and call["method"] in ("TakeControl", "RentOffice", "CmdJumpThroughStructureStargate"):
+                if state_fx is shield_cored_acl_denied and call["method"] in ("Add", "RentOffice"):
                     continue
                 self.assertFalse(
                     self.oracle.is_expected_user_error(call, "", ui_state=state_fx),
                     f"StructureServiceUnavailable should fail closed for {call['method']} in state {state_fx['structures_state']['structures_by_id']['1001000005001']['state']}",
                 )
 
-        # Positive StructureServiceUnavailable paths: service slot Add, ActivateStructureService, controlled structure SetModuleOnline, CharacterCheckService
+        # Positive StructureServiceUnavailable / ACL paths vs non-ACL server CustomInfo RPCs
+        for svc_call in (
+            {"service": "officeManager", "method": "RentOffice", "args": "(1001000005001,)", "error": "UserError('StructureServiceUnavailable', {})"},
+            {"service": "officeManager", "method": "RentOffice", "args": "(1001000005001,)", "error": "UserError('StructureServiceAccessDenied', {})"},
+            {"service": "invbroker", "method": "Add", "args": "(70002, 2002, 27)", "error": "UserError('StructureServiceUnavailable', {})"},
+            {"service": "invbroker", "method": "Add", "args": "(70002, 2002, 27)", "error": "UserError('StructureServiceAccessDenied', {})"},
+            {"service": "marketProxy", "method": "PlaceBuyOrder", "args": "(1001000005001, 34, 10.0, 1)", "error": "UserError('StructureServiceUnavailable', {})"},
+            {"service": "industryProxy", "method": "InstallJob", "args": "(1001000005001,)", "error": "UserError('StructureServiceUnavailable', {})"},
+        ):
+            self._assert_verified(svc_call, shield_cored_acl_denied)
+        for non_acl_call in (
+            {"service": "structureControl", "method": "TakeControl", "args": "(1001000005001,)", "error": "UserError('StructureServiceAccessDenied', {})"},
+            {"service": "structureControl", "method": "BoardStructure", "args": "(1001000005001,)", "error": "UserError('StructureServiceAccessDenied', {})"},
+            {"service": "structureJumpBridgeMgr", "method": "CmdJumpThroughStructureStargate", "args": "(1001000005001,)", "error": "UserError('StructureServiceAccessDenied', {})"},
+            {"service": "jumpCloneSvc", "method": "InstallCloneInStructure", "args": "()", "error": "UserError('StructureServiceAccessDenied', {})"},
+            {"service": "jumpCloneSvc", "method": "InstallClone", "args": "()", "error": "UserError('StructureServiceAccessDenied', {})"},
+            {"service": "jumpCloneSvc", "method": "CloneJump", "args": "(1,)", "error": "UserError('StructureServiceAccessDenied', {})"},
+        ):
+            self.assertFalse(self.oracle.is_expected_user_error(non_acl_call, "", ui_state=shield_cored_acl_denied))
+
         self._assert_verified(
             {"service": "invbroker", "method": "Add", "args": "(70003, 1001000005001, 164)", "error": "UserError('StructureServiceUnavailable', {})"},
             shield_uncored,
@@ -10070,6 +10096,12 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
         controlled_uncored = {
             "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 1001000005001},
             "space": {"in_space": True, "solar_system_id": 30004759},
+            "inventory_state": {
+                "item_metadata_by_id": {
+                    "80002": {"type_id": 35894, "group_id": 1321, "category_id": 66, "flag": 164},
+                    "80003": {"type_id": 35921, "group_id": 1327, "category_id": 66, "flag": 27},
+                }
+            },
             "structures_state": shield_uncored["structures_state"],
         }
         self._assert_verified(
@@ -10077,6 +10109,61 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
             controlled_uncored,
             expected_key="StructureServiceUnavailable",
         )
+        # Weapon-slot / unindexed structure SetModuleOnline, docked-ship SetModuleOnline, TakeModuleOffline, and LoadAmmo fail closed
+        for bad_mod_call in (
+            {"service": "dogmaIM", "method": "SetModuleOnline", "args": "(1001000005001, 80003)", "error": "UserError('StructureServiceUnavailable', {})"},
+            {"service": "dogmaIM", "method": "SetModuleOnline", "args": "(1001000005001, 80003)", "error": "UserError('QuantumCoreRequired', {})"},
+            {"service": "dogmaIM", "method": "SetModuleOnline", "args": "(1001000005001, 89999)", "error": "UserError('StructureServiceUnavailable', {})"},
+            {"service": "dogmaIM", "method": "TakeModuleOffline", "args": "(1001000005001, 80002)", "error": "UserError('QuantumCoreRequired', {})"},
+            {"service": "dogmaIM", "method": "TakeModuleOffline", "args": "(1001000005001, 80002)", "error": "UserError('StructureServiceUnavailable', {})"},
+        ):
+            self.assertFalse(self.oracle.is_expected_user_error(bad_mod_call, "", ui_state=controlled_uncored))
+        for bad_ship_mod_err in (
+            "QuantumCoreRequired",
+            "CannotUseFittingInStructureWithoutDeed",
+            "StructureNotOperational",
+            "StructureServiceAccessDenied",
+            "StructureServiceUnavailable",
+        ):
+            for bad_ship_fx in (nocore_state, anchoring_state, shield_cored_acl_denied):
+                for bad_meth, bad_args in (
+                    ("SetModuleOnline", "(2002, 80001)"),
+                    ("TakeModuleOffline", "(2002, 80001)"),
+                    ("LoadAmmo", "(2002, [80001], [90001])"),
+                ):
+                    self.assertFalse(
+                        self.oracle.is_expected_user_error(
+                            {"service": "dogmaIM", "method": bad_meth, "args": bad_args, "error": f"UserError('{bad_ship_mod_err}', {{}})"},
+                            "",
+                            ui_state=bad_ship_fx,
+                        )
+                    )
+        # DropOffItems / CargoDropoff NotDockable fails closed on Unanchored, Anchoring, AnchorVulnerable Citadels and Customs Offices (2233)
+        customs_office_fx = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30004759},
+            "structures_state": {
+                "solar_system_id": 30004759,
+                "structures_by_id": {"1001000005099": {"structure_id": 1001000005099, "type_id": 2233, "solar_system_id": 30004759, "state": "ShieldVulnerable", "state_id": 110}},
+            },
+        }
+        for bad_dropoff_fx, sid_d in (
+            (unanchored_state, 1001000005001),
+            (anchoring_state, 1001000005001),
+            (anchor_vuln_state, 1001000005001),
+            (customs_office_fx, 1001000005099),
+        ):
+            for dm, da in (
+                ("DropOffItems", f"([777001], 2002, {sid_d})"),
+                ("CargoDropoff", f"({sid_d}, [777001])"),
+            ):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": "structureCargoDelivery", "method": dm, "args": da, "error": "UserError('NotDockable', {})"},
+                        "",
+                        ui_state=bad_dropoff_fx,
+                    )
+                )
         for st_fx in (nocore_state, anchoring_state, destroyed_state):
             self._assert_verified(
                 {"service": "structureServices", "method": "CharacterCheckService", "args": "(1001000005001, 'cloning')", "error": "UserError('StructureServiceUnavailable', {})"},
@@ -10234,7 +10321,7 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
                     f"{svc}.{meth} falsely exempted {e_key}",
                 )
         # Offline market/clone-bay modules emit service-specific errors rather than StructureServiceAccessDenied;
-        # CharacterCheckService verifies offline module, and online+ACL-denied PlaceBuyOrder/InstallCloneInStructure verify ACL denial
+        # CharacterCheckService verifies offline module, online+ACL-denied PlaceBuyOrder verifies ACL denial, and InstallCloneInStructure fails closed
         for svc, meth, args_s in (
             ("marketProxy", "PlaceBuyOrder", "(1001000001010, 34, 10.0, 1)"),
             ("jumpCloneSvc", "InstallCloneInStation", "()"),
@@ -10280,11 +10367,14 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
             docked_online_acl_denied,
             expected_key="StructureServiceAccessDenied",
         )
-        self._assert_verified(
-            {"service": "jumpCloneSvc", "method": "InstallCloneInStructure", "args": "()", "error": "UserError('StructureServiceAccessDenied', {})"},
-            docked_online_acl_denied,
-            expected_key="StructureServiceAccessDenied",
-        )
+        for clone_acl_err in ("StructureServiceAccessDenied", "StructureServiceUnavailable"):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "jumpCloneSvc", "method": "InstallCloneInStructure", "args": "()", "error": f"UserError('{clone_acl_err}', {{}})"},
+                    "",
+                    ui_state=docked_online_acl_denied,
+                )
+            )
 
         # (c) CharacterHasService / CharacterGetService / RelinquishControl / GetJumpBridgesWithMyAccess / GetNearbyJumpBridges fail closed
         docked_nocore = {
