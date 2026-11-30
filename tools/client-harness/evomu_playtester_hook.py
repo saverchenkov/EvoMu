@@ -5270,6 +5270,12 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
                     is_active_val = bool(getattr(btn, "ramp_active", False))
             except Exception:
                 pass
+        _now_react = None
+        try:
+            import blue as _react_blue
+            _now_react = int(_react_blue.os.GetSimTime())
+        except Exception:
+            _now_react = None
         if is_active_val is None and isinstance(active_effects, dict):
             _passive_fx = set([11, 12, 13, 16, 40, 42, "online", "lopower", "hipower", "medpower", "launcherfitted", "turretfitted"])
             non_online_active = False
@@ -5285,6 +5291,28 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
                         if ev is True:
                             non_online_active = True
                             break
+                    elif isinstance(ev, (list, tuple)):
+                        if not ev:
+                            continue
+                        if len(ev) >= 7:
+                            ev_eid = ev[6]
+                            try:
+                                ev_eid_norm = str(ev_eid).strip().lower()
+                            except Exception:
+                                ev_eid_norm = None
+                            if ev_eid in _passive_fx or ev_eid_norm in _passive_fx:
+                                continue
+                        if len(ev) >= 9 and _now_react is not None:
+                            try:
+                                start_ft = int(ev[7])
+                                dur_ms = float(ev[8] or 0.0)
+                                rep_v = ev[9] if len(ev) >= 10 else 1
+                                if (not rep_v) and start_ft >= 1e15 and dur_ms > 0.0 and (start_ft + int(dur_ms * 10000.0)) <= _now_react:
+                                    continue
+                            except Exception:
+                                pass
+                        non_online_active = True
+                        break
                     elif isinstance(ev, dict):
                         if ev.get("isActive") is True or ev.get("active") is True:
                             non_online_active = True
@@ -5328,11 +5356,6 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
                         pass
 
         in_react_val = None
-        _now_react = None
-        try:
-            _now_react = int(blue.os.GetSimTime())
-        except Exception:
-            _now_react = None
         for r_src in (btn, ctrl, mod):
             if r_src is None or in_react_val is not None:
                 continue
@@ -5341,9 +5364,11 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
                 if isinstance(rv, bool):
                     in_react_val = rv
                     break
-                rt = getattr(r_src, "reactivationTimer", None) or getattr(r_src, "reactivation_timer", None)
+                rt = getattr(r_src, "reactivationTimer", None)
+                if rt is None:
+                    rt = getattr(r_src, "reactivation_timer", None)
                 if rt is not None:
-                    if isinstance(rt, (int, float)) and not isinstance(rt, bool):
+                    if isinstance(rt, _PY_INT_TYPES + (float,)) and not isinstance(rt, bool):
                         if rt >= 1e15:
                             if _now_react is not None:
                                 in_react_val = bool(int(rt) > _now_react)
@@ -5434,8 +5459,15 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
                 max_range_m = round(m_vel * (m_delay / 1000.0), 1)
 
         mod_name = _module_button_display_name(btn) if btn is not None else _safe_str(getattr(mod, "typeName", "") or "", 128)
-        disallow_dock_val = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "disallowDocking")
-        siege_warp_val = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "siegeModeWarpStatus")
+        if (not mod_name) and type_id is not None:
+            try:
+                import evetypes as _evetypes
+                if hasattr(_evetypes, "GetName"):
+                    mod_name = _safe_str(_evetypes.GetName(int(type_id)) or "", 128)
+            except Exception:
+                pass
+        disallow_dock_val = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "disallowDocking", 2354)
+        siege_warp_val = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "siegeModeWarpStatus", 852)
         mod_entry = {
             "item_id": iid,
             "type_id": type_id,
@@ -5449,12 +5481,13 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
             "charge_type_id": charge_type_id,
             "charge_quantity": charge_qty,
         }
-        if disallow_dock_val is not None or siege_warp_val is not None:
+        if siege_warp_val is not None:
+            mod_entry["blocks_move"] = bool(siege_warp_val != 0.0)
+        if disallow_dock_val is not None or (siege_warp_val is not None and siege_warp_val != 0.0):
             mod_entry["blocks_dock"] = bool(
                 (disallow_dock_val is not None and disallow_dock_val != 0.0)
                 or (siege_warp_val is not None and siege_warp_val != 0.0)
             )
-            mod_entry["blocks_move"] = bool(siege_warp_val is not None and siege_warp_val != 0.0)
         if cap_need is not None:
             mod_entry["capacitor_need_gj"] = round(max(0.0, cap_need), 3)
         if mod_cpu is not None and mod_cpu >= 0.0:
@@ -5605,14 +5638,17 @@ def _get_state_snapshot(sm):
                 stargates = [b for b in nearby if int(b.get("group_id") or 0) == 10][:10]
                 stations = [b for b in nearby if int(b.get("category_id") or 0) in (3, 65)][:8]
                 depots = [b for b in nearby if int(b.get("group_id") or 0) == 1246][:4]
-                keep_ids = set(b["item_id"] for b in stargates) | set(b["item_id"] for b in stations) | set(b["item_id"] for b in depots)
-                others = [b for b in nearby if b["item_id"] not in keep_ids][:22]
-                preserved = stargates + stations + depots + others
+                priority = stargates + stations + depots
+                priority.sort(key=lambda x: x["distance_m"])
+                keep_ids = set(b["item_id"] for b in priority)
+                rem_slots = max(0, 38 - len(priority))
+                others = [b for b in nearby if b["item_id"] not in keep_ids][:rem_slots]
+                preserved = priority + others
                 preserved.sort(key=lambda x: x["distance_m"])
                 nearby = preserved
         except Exception:
             pass
-        space_info["nearby_balls"] = nearby[:38]
+        space_info["nearby_balls"] = nearby
         selected_id = None
         active_target_id = None
         try:

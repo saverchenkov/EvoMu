@@ -4768,7 +4768,6 @@ class TestTrack3bStateCheckedUserErrorVerifiers(unittest.TestCase):
         with mock.patch.dict(builtins.__dict__, {"session": sess, "sm": fake_sm}, clear=False), \
              mock.patch.dict(sys.modules, {"blue": fake_blue, "uthread": None}, clear=False), \
              mock.patch.object(hook, "__builtin__", types.SimpleNamespace(session=sess, sm=fake_sm)), \
-             mock.patch.object(hook, "blue", fake_blue, create=True), \
              mock.patch.object(hook, "_get_uicore", return_value=None):
             snap = hook._get_state_snapshot(fake_sm)
 
@@ -5042,7 +5041,6 @@ class TestTrack3bStateCheckedUserErrorVerifiers(unittest.TestCase):
         with mock.patch.dict(builtins.__dict__, {"session": sess_p, "sm": fake_sm_p}, clear=False), \
              mock.patch.dict(sys.modules, {"blue": fake_blue_p, "uthread": None}, clear=False), \
              mock.patch.object(hook, "__builtin__", types.SimpleNamespace(session=sess_p, sm=fake_sm_p)), \
-             mock.patch.object(hook, "blue", fake_blue_p, create=True), \
              mock.patch.object(hook, "_get_uicore", return_value=None):
             snap_p = hook._get_state_snapshot(fake_sm_p)
         mods_by_id = {m["item_id"]: m for m in snap_p["ship_state"]["modules"]}
@@ -5057,15 +5055,128 @@ class TestTrack3bStateCheckedUserErrorVerifiers(unittest.TestCase):
         self.assertIs(snap_p["timers_state"]["weapons_timer_active"], False)
         self.assertEqual(snap_p["timers_state"]["weapons_timer_state"], 100)
 
-        # BF-T3B-08: WarpDistanceTooClose dispatches actively with its own key
+        # BF-T3B-08 & BF-T3B-R2-02: WarpDistanceTooClose dispatches actively and extracts warp_target_id, action["distance"], and space_command target names
         ok_wd, det_wd = self.oracle.classify_expected_user_error(
             "UserError('WarpDistanceTooClose', {})",
             "",
-            ui_state={"space": {"in_space": True, "nearby_balls": [{"item_id": 40009076, "distance_m": 80000.0}]}},
-            action={"type": "warp_to", "item_id": 40009076},
+            ui_state={"space": {"in_space": True, "nearby_balls": [{"item_id": 40009076, "name": "Jita IV - Moon 4", "distance_m": 152000.0}]}},
+            action={"type": "space_command", "target": "warp_to Jita IV - Moon 4", "distance": 10000.0},
+            flight_recorder={"warp_target_id": 40009076},
         )
         self.assertTrue(ok_wd)
         self.assertEqual((det_wd or {}).get("key"), "WarpDistanceTooClose")
+        self.assertAlmostEqual((det_wd or {}).get("effective_distance_m"), 142000.0, places=1)
+        # Same target with distance=0 (effective 152km >= 150km) MUST fail closed!
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                "UserError('WarpDistanceTooClose', {})",
+                "",
+                ui_state={"space": {"in_space": True, "nearby_balls": [{"item_id": 40009076, "distance_m": 152000.0}]}},
+                action={"type": "click_widget", "item_id": 40009076},
+                flight_recorder={"warp_target_id": 40009076},
+            )
+        )
+
+    def test_bf_t3b_r2_01_03_04_05_hook_live_formats_and_verifiers(self):
+        import builtins
+        import sys
+        import types
+        from unittest import mock
+        from test_playtester_hook_and_site import _load_hook_with_py2_stubs
+
+        hook = _load_hook_with_py2_stubs()
+        now_ft = 134000000100000000
+
+        # BF-T3B-R2-01 (zero timer, tuple reactivation timer) + R2-03 (10-element V24 activeEffects list) + R2-04 (independent disallowDocking / siegeModeWarpStatus + evetypes.GetName fallback)
+        mod_list_active = types.SimpleNamespace(
+            itemID=9101,
+            typeID=21096,
+            flagID=27,
+            locationID=1001,
+            categoryID=7,
+            activeEffects={
+                16: [9101, 42, 1001, None, None, [], 16, now_ft - 50000000, 1000.0, 1000],
+                10: [9101, 42, 1001, None, None, [], 10, now_ft - 20000000, 10000.0, 1000],
+            },
+            reactivationTimer=(now_ft - 10000000, 5000.0),
+        )
+        mod_react_zero = types.SimpleNamespace(
+            itemID=9102,
+            typeID=434,
+            flagID=28,
+            locationID=1001,
+            categoryID=7,
+            activeEffects={
+                11: [9102, 42, 1001, None, None, [], 11, now_ft, 0.0, 0],
+                10: [9102, 42, 1001, None, None, [], 10, now_ft - 90000000, 1000.0, 0],
+            },
+            reactivationTimer=0,
+        )
+        ship_r2 = types.SimpleNamespace(itemID=1001, typeID=587, capacity=100.0, charge=100.0, modules=[mod_list_active, mod_react_zero])
+
+        class R2StateMgr(object):
+            invItems = {1001: ship_r2, 9101: mod_list_active, 9102: mod_react_zero}
+            def GetSublocation(self, _s, _f): return None
+            def GetItem(self, k, *_a): return self.invItems.get(k)
+            def GetAttribute(self, k, a):
+                if k == 9101 and a == "disallowDocking":
+                    return 1.0
+                if k == 9102 and a == "siegeModeWarpStatus":
+                    return 0.0
+                return None
+            def GetTypeAttribute2(self, _t, _a): return None
+
+        sm_r2 = R2StateMgr()
+        fake_blue = types.SimpleNamespace(os=types.SimpleNamespace(GetSimTime=lambda: now_ft))
+        fake_evetypes = types.SimpleNamespace(GetName=lambda tid: "Cynosural Field Generator I" if tid == 21096 else "1MN Afterburner II")
+        fake_sm = types.SimpleNamespace(
+            services={"godma": types.SimpleNamespace(stateManager=sm_r2, GetItem=sm_r2.GetItem, GetStateManager=lambda: sm_r2)},
+            GetService=lambda n: fake_sm.services.get(n),
+        )
+        sess_r2 = types.SimpleNamespace(clientID=0, userid=1, charid=42, shipid=1001, stationid=None, structureid=None, solarsystemid=30000142, solarsystemid2=30000142)
+        with mock.patch.dict(builtins.__dict__, {"session": sess_r2, "sm": fake_sm}, clear=False), \
+             mock.patch.dict(sys.modules, {"blue": fake_blue, "evetypes": fake_evetypes, "uthread": None}, clear=False), \
+             mock.patch.object(hook, "__builtin__", types.SimpleNamespace(session=sess_r2, sm=fake_sm)), \
+             mock.patch.object(hook, "_get_uicore", return_value=None):
+            snap_r2 = hook._get_state_snapshot(fake_sm)
+
+        mods_r2 = {m["item_id"]: m for m in snap_r2["ship_state"]["modules"]}
+        m1 = mods_r2[9101]
+        self.assertIs(m1["is_active"], True)
+        self.assertIs(m1["in_reactivation_delay"], True)
+        self.assertEqual(m1["name"], "Cynosural Field Generator I")
+        self.assertIs(m1["blocks_dock"], True)
+        self.assertNotIn("blocks_move", m1)
+        m2 = mods_r2[9102]
+        self.assertIs(m2["is_active"], False)
+        self.assertIs(m2["in_reactivation_delay"], False)
+        self.assertIs(m2["blocks_move"], False)
+        self.assertNotIn("blocks_dock", m2)
+
+        # Cyno without siegeModeWarpStatus attribute still passes CantMoveWhileModuleActive via evetypes name fallback!
+        self.assertTrue(
+            self.oracle.is_expected_user_error(
+                "UserError('CantMoveWhileModuleActive', {})",
+                "",
+                ui_state={"space": {"in_space": True}, "ship_state": snap_r2["ship_state"]},
+            )
+        )
+        # BF-T3B-R2-04: Unnamed non-blocking module MUST fail closed even when moduleType is supplied!
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                "UserError('CantDockWhileModuleActive', {'moduleType': (4, 434)})",
+                "",
+                ui_state={"space": {"in_space": True}, "ship_state": {"modules": [{"item_id": 701, "type_id": 434, "is_active": True}]}},
+            )
+        )
+        # BF-T3B-R2-05: Missing session/space location state MUST fail closed for CannotLoadNotEnoughCharges!
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                "UserError('CannotLoadNotEnoughCharges', {'chargeTypeID': 218})",
+                "",
+                ui_state={"inventory_state": {"cargo_item_quantities": {}}},
+            )
+        )
 
 
 if __name__ == "__main__":

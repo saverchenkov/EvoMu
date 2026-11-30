@@ -7177,7 +7177,7 @@ class PlaytesterBugOracle:
         ue_key: Optional[str],
         raw_err: str,
     ) -> Optional[str]:
-        """Map exact V24/server UserError keys (including CustomInfo subkeys) to one of the 7 verified keys."""
+        """Map exact V24/server UserError keys (including CustomInfo subkeys) to one of the state-checked canonical UserError keys."""
         candidates: List[str] = []
         if ue_key:
             key_low = str(ue_key).strip().lower()
@@ -7320,7 +7320,7 @@ class PlaytesterBugOracle:
         module_id: Optional[int] = cls._coerce_positive_int(ctx_err.get("module_id") if ctx_err else None)
         target_id: Optional[int] = cls._coerce_positive_int(
             (
-                (ctx_err.get("warp_target_id") if canonical_key == "WarpTooShort" else None)
+                (ctx_err.get("warp_target_id") if canonical_key in ("WarpTooShort", "WarpDistanceTooClose") else None)
                 or ctx_err.get("target_id")
             )
             if ctx_err
@@ -7373,11 +7373,11 @@ class PlaytesterBugOracle:
 
         act = action if isinstance(action, dict) else {}
         act_type = str(act.get("type") or "").strip().lower() if act else ""
-        if canonical_key == "WarpTooShort" and isinstance(flight_recorder, dict) and target_id is None:
+        if canonical_key in ("WarpTooShort", "WarpDistanceTooClose") and isinstance(flight_recorder, dict) and target_id is None:
             target_id = cls._coerce_positive_int(flight_recorder.get("warp_target_id"))
         if act:
             if target_id is None:
-                if canonical_key == "WarpTooShort":
+                if canonical_key in ("WarpTooShort", "WarpDistanceTooClose"):
                     target_id = cls._coerce_positive_int(act.get("warp_target_id") or act.get("item_id"))
                 elif act_type in (
                     "warp_to",
@@ -7394,7 +7394,7 @@ class PlaytesterBugOracle:
                 ):
                     target_id = cls._coerce_positive_int(act.get("item_id"))
             act_target = str(act.get("target") or "").strip()
-            if canonical_key == "WarpTooShort" and act_type in ("warp_to", "space_command", "click_widget", ""):
+            if canonical_key in ("WarpTooShort", "WarpDistanceTooClose") and act_type in ("warp_to", "space_command", "click_widget", ""):
                 act_dist = cls._coerce_finite_float(act.get("distance"))
                 if act_dist is not None and act_dist >= 0.0 and warp_min_range_m == 0.0:
                     warp_min_range_m = act_dist
@@ -8711,11 +8711,15 @@ class PlaytesterBugOracle:
 
         sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
         space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
-        is_docked = bool(
-            cls._coerce_positive_int(sess.get("stationid"))
-            or cls._coerce_positive_int(sess.get("structureid"))
-            or space.get("in_space") is False
-        )
+        station_id = cls._coerce_positive_int(sess.get("stationid"))
+        structure_id = cls._coerce_positive_int(sess.get("structureid"))
+        in_space_flag = space.get("in_space")
+        if station_id is not None or structure_id is not None or in_space_flag is False:
+            is_docked = True
+        elif in_space_flag is True and not sess.get("stationid") and not sess.get("structureid"):
+            is_docked = False
+        else:
+            return False, None
         hangar_map = inv_state.get("hangar_item_quantities")
         if is_docked and not isinstance(hangar_map, dict):
             return False, None
@@ -8900,7 +8904,7 @@ class PlaytesterBugOracle:
     )
 
     @classmethod
-    def _is_blocking_module(cls, m: Dict[str, Any], *, block_field: str, require_explicit: bool) -> bool:
+    def _is_blocking_module(cls, m: Dict[str, Any], *, block_field: str) -> bool:
         if m.get("is_active") is not True:
             return False
         explicit_flag = m.get(block_field)
@@ -8913,7 +8917,7 @@ class PlaytesterBugOracle:
         mname = str(m.get("name") or "").strip().lower()
         if mname:
             return any(tok in mname for tok in cls._BLOCKING_MODULE_NAME_MARKERS)
-        return not require_explicit
+        return False
 
     @classmethod
     def _verify_active_blocking_module(
@@ -8963,13 +8967,13 @@ class PlaytesterBugOracle:
                 m
                 for m in mods
                 if cls._coerce_positive_int(m.get("type_id")) == req_type_id
-                and cls._is_blocking_module(m, block_field=block_field, require_explicit=False)
+                and cls._is_blocking_module(m, block_field=block_field)
             ]
         else:
             active_mods = [
                 m
                 for m in mods
-                if cls._is_blocking_module(m, block_field=block_field, require_explicit=True)
+                if cls._is_blocking_module(m, block_field=block_field)
             ]
 
         if not active_mods:

@@ -3096,11 +3096,18 @@ class TestSpeedupOptimizations(unittest.TestCase):
                     ui_state=None,
                 )
             )
-            self.assertFalse(
+            self.assertTrue(
                 oracle._is_unhandled_tasklet_traceback(
                     "UserError: User error, msg=CannotLoadNotEnoughCharges, dict=None",
                     benign_tb,
                     ui_state={"inventory_state": {"cargo_item_quantities": {}}},
+                )
+            )
+            self.assertFalse(
+                oracle._is_unhandled_tasklet_traceback(
+                    "UserError: User error, msg=CannotLoadNotEnoughCharges, dict=None",
+                    benign_tb,
+                    ui_state={"space": {"in_space": True}, "inventory_state": {"cargo_item_quantities": {}}},
                 )
             )
             item_not_found_tb = benign_tb.replace("CannotLoadNotEnoughCharges", "ItemNotFound")
