@@ -503,7 +503,10 @@ fn matches_wormhole_target_class(
             8 => classify_system(sde, s.solar_system_id) == SystemClass::LowSec,
             9 => {
                 classify_system(sde, s.solar_system_id) == SystemClass::NullSec
-                    && !matches!(s.region_id, 10_000_017 | 10_000_019)
+                    && !matches!(
+                        s.region_id,
+                        10_000_004 | 10_000_017 | 10_000_019 | 10_001_000
+                    )
             }
             12 => s.solar_system_id == 31_000_005 || s.wormhole_class_id == Some(12),
             25 => is_pochven_system(sde, s.solar_system_id),
@@ -1440,7 +1443,7 @@ mod location_classification_regression_tests {
         assert!(!matches_wormhole_target_class(&sde, src, get(30_000_021), 7));
         assert!(!matches_wormhole_target_class(&sde, src, get(30_100_000), 7));
 
-        // NullSec (class 9): admits 1DQ1-A, excludes Pochven, Zarzakh, Special UUA-F4, WH, Abyssal, Void, A821-A/J7HZ-F.
+        // NullSec (class 9): admits 1DQ1-A, excludes Pochven, Zarzakh, UUA-F4, WH, Abyssal, Void, and A821-A/J7HZ-F across all V24 SDE rows.
         assert!(matches_wormhole_target_class(&sde, src, get(30_004_759), 9));
         assert!(!matches_wormhole_target_class(&sde, src, get(30_000_021), 9));
         assert!(!matches_wormhole_target_class(&sde, src, get(30_100_000), 9));
@@ -1448,6 +1451,24 @@ mod location_classification_regression_tests {
         assert!(!matches_wormhole_target_class(&sde, src, get(31_000_001), 9));
         assert!(!matches_wormhole_target_class(&sde, src, get(32_000_001), 9));
         assert!(!matches_wormhole_target_class(&sde, src, get(34_000_001), 9));
+        for sys in sde.solar_systems.values() {
+            if matches!(
+                sys.region_id,
+                10_000_070 | 10_000_004 | 10_000_017 | 10_000_019 | 10_001_000
+            ) {
+                assert!(
+                    !matches_wormhole_target_class(&sde, src, sys, 9),
+                    "excluded region {} system {} must not match NullSec class 9",
+                    sys.region_id,
+                    sys.solar_system_id
+                );
+            }
+        }
+        for synthetic_reg in [10_000_004_u32, 10_001_000_u32] {
+            let mut syn_sys = get(30_004_759).clone();
+            syn_sys.region_id = synthetic_reg;
+            assert!(!matches_wormhole_target_class(&sde, src, &syn_sys, 9));
+        }
 
         // Pochven (class 25) and Wormhole (class 14 Sentinel MZ, class 3).
         assert!(matches_wormhole_target_class(&sde, src, get(30_000_021), 25));
