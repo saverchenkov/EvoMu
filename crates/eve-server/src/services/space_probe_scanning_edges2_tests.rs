@@ -1320,18 +1320,55 @@ async fn combat_probe_destination_scanning_launch_offset_and_sov_ore_exclusion_g
     .await
     .expect("handled")
     .expect("GetSystemScanMgr ok");
-    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_mgr).is_some());
-    let scan_summary = crate::services::space_probe_scanning::get_system_scan_summary_for_test(&ctx, char_id, sys_id).await;
-    let PyRep::List(mgr_sigs) = scan_summary.dict_get("signatures").unwrap() else {
-        panic!("expected signatures list");
+    let scan_mgr_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_mgr).expect("GetSystemScanMgr bound id");
+    let scan_bound = ctx.verify_bound_object(&sess, scan_mgr_bid).expect("verified scanMgr bound object");
+    let full = handle_scan_and_wormhole_extras(
+        &ctx,
+        &mut sess,
+        Some(&scan_bound),
+        "scanMgr",
+        "GetFullState",
+        &[],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("GetFullState ok");
+    let PyRep::Tuple(parts) = full else {
+        panic!("expected 4-tuple from GetFullState");
     };
-    let mgr_sig_ids: Vec<&str> = mgr_sigs
+    let PyRep::Dict(full_sigs) = &parts[1] else {
+        panic!("expected signatures Dict in GetFullState");
+    };
+    let full_sig_ids: Vec<&str> = full_sigs
         .iter()
-        .filter_map(|s| s.dict_get("id").and_then(|v| v.as_str()))
+        .filter_map(|(k, _)| k.as_str())
         .collect();
-    assert!(mgr_sig_ids.contains(&"SIG-REAL-1"));
-    assert!(!mgr_sig_ids.contains(&"SOV-ORE-1"), "GetSystemScanMgr must exclude SovOre");
-    assert!(!mgr_sig_ids.contains(&"ANOM-COLL-1"), "GetSystemScanMgr must exclude anomaly-colliding sigs");
+    assert!(full_sig_ids.contains(&"SIG-REAL-1"));
+    assert!(!full_sig_ids.contains(&"SOV-ORE-1"), "GetFullState must exclude SovOre");
+    assert!(!full_sig_ids.contains(&"ANOM-COLL-1"), "GetFullState must exclude anomaly-colliding sigs");
+
+    let sigs_rowset = crate::services::fleet_social::handle(
+        &ctx,
+        &mut sess,
+        "scanMgr",
+        "GetSignatures",
+        &[],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("GetSignatures ok");
+    let PyRep::Rowset { rows: sig_rows, .. } = sigs_rowset else {
+        panic!("expected Rowset from GetSignatures");
+    };
+    let row_sig_ids: Vec<&str> = sig_rows
+        .iter()
+        .filter_map(|r| r.first().and_then(|v| v.as_str()))
+        .collect();
+    assert!(row_sig_ids.contains(&"SIG-REAL-1"));
+    assert!(!row_sig_ids.contains(&"SOV-ORE-1"), "GetSignatures must exclude SovOre");
+    assert!(!row_sig_ids.contains(&"ANOM-COLL-1"), "GetSignatures must exclude anomaly-colliding sigs");
 
     // 2. Launch 8 combat probes and verify spawn offset >= 2000m (no ProbesTooCloseToRecover)
     let launch_rep = activate_scan_probe_launcher(

@@ -106,15 +106,20 @@ async fn test_live_probe_launch_warp_scan_and_state_transitions() {
 
     // Seed cosmic signatures in HIGHSEC via GetSystemScanMgr
     let scan_mgr_bound = ok(&ctx, &mut p, "scanMgr", "GetSystemScanMgr", &[]).await;
-    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_mgr_bound).is_some());
-    let scan_mgr = eve_server::services::space_probe_scanning::get_system_scan_summary_for_test(
-        &ctx,
-        p.sess.character_id.unwrap_or(92_400_001),
-        HIGHSEC,
-    )
-    .await;
+    let scan_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_mgr_bound)
+        .expect("scanMgr.GetSystemScanMgr bound id");
+    let full_rep = ctx
+        .dispatch_rpc(&mut p.sess, "scanMgr", Some(scan_bid), "GetFullState", &[], &HashMap::new(), None)
+        .await
+        .expect("scanMgr.GetFullState");
+    let PyRep::Tuple(full_parts) = full_rep else {
+        panic!("expected 4-tuple from scanMgr.GetFullState");
+    };
+    let PyRep::Dict(sigs_dict) = &full_parts[1] else {
+        panic!("expected signatures Dict in scanMgr.GetFullState");
+    };
     assert!(
-        matches!(scan_mgr.dict_get("signatures"), Some(PyRep::List(l)) if !l.is_empty()),
+        !sigs_dict.is_empty(),
         "System must have cosmic signatures for scan results"
     );
 

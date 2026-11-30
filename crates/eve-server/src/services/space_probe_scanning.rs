@@ -8,8 +8,6 @@ use crate::services::space_destiny::{
     compute_wormhole_stages_with_sde, derive_wormhole_buckets, ensure_system_signatures_and_anomalies,
     pochven_wormhole_ball_position, wormhole_item_id_for_signature, AU_IN_METERS,
 };
-#[cfg(any(test, feature = "testkit"))]
-use crate::services::wormhole_lifecycle_ops::system_wormhole_profile_sde;
 use eve_db::types::{CosmicAnomalyRecord, CosmicSignatureRecord, InventoryFlag};
 use eve_destiny::{Ball, MovementMode};
 use eve_machonet::SessionState;
@@ -1326,99 +1324,6 @@ async fn handle_get_system_scan_mgr(
         Err(e) => return Some(Err(e)),
     };
     Some(Ok(ctx.bound_object_wire_rep(bound_id)))
-}
-
-#[cfg(any(test, feature = "testkit"))]
-pub async fn get_system_scan_summary_for_test(
-    ctx: &ServerContext,
-    char_id: i64,
-    sys_id: SolarSystemId,
-) -> PyRep {
-    let now_unix = ctx.now_unix();
-    let (sigs, anomalies) =
-        load_system_signatures_and_anomalies_readonly(ctx, sys_id, now_unix).await;
-    let (wh_class, is_thera, is_shattered, env_effect) =
-        system_wormhole_profile_sde(&ctx.sde, sys_id);
-
-    let anom_ids: std::collections::HashSet<&str> =
-        anomalies.iter().map(|a| a.anomaly_id.as_str()).collect();
-    let sig_items: Vec<PyRep> = sigs
-        .into_iter()
-        .filter(|s| {
-            !s.collapsed
-                && !crate::services::fleet_social::fleet_social_scanning::is_anomaly_colliding_signature(
-                    s,
-                    &anom_ids,
-                )
-                && (s.lifetime_seconds == 0
-                    || now_unix < s.created_unix.saturating_add(s.lifetime_seconds))
-        })
-        .map(|s| {
-            let eff_strength = ctx.effective_signature_signal_strength(char_id, sys_id, &s);
-            let resolved = eff_strength >= 1.0;
-            let show_group = eff_strength >= 0.25;
-            let show_name = eff_strength >= 0.75;
-            let wh_item_id = wormhole_item_id_for_signature(sys_id, &s.signature_id);
-            let mut kv = vec![
-                ("id", PyRep::String(s.signature_id.clone())),
-                ("signatureID", PyRep::String(s.signature_id.clone())),
-                ("itemID", PyRep::Integer(wh_item_id)),
-                ("targetID", PyRep::Integer(wh_item_id)),
-                ("group", PyRep::String(if show_group { s.sig_group.clone() } else { "Unknown".into() })),
-                ("groupName", if show_group { PyRep::String(s.sig_group.clone()) } else { PyRep::None }),
-                ("type", PyRep::String(if show_name { s.type_name.clone() } else { "Unidentified Signature".into() })),
-                ("siteName", if show_name { PyRep::String(s.type_name.clone()) } else { PyRep::None }),
-                ("signalStrength", PyRep::Real(eff_strength)),
-                ("warpable", PyRep::Bool(resolved)),
-                ("resolved", PyRep::Bool(resolved)),
-                ("x", if resolved { PyRep::Real(s.position[0]) } else { PyRep::None }),
-                ("y", if resolved { PyRep::Real(s.position[1]) } else { PyRep::None }),
-                ("z", if resolved { PyRep::Real(s.position[2]) } else { PyRep::None }),
-                ("destinationSystemID", if resolved { s.destination_system_id.map(|d| PyRep::Integer(d as i64)).unwrap_or(PyRep::None) } else { PyRep::None }),
-            ];
-            if show_name {
-                let (diff_level, req_min_strength) = signature_difficulty_level_and_min_strength(&ctx.sde, sys_id, &s);
-                kv.extend([
-                    ("difficultyLevel", PyRep::Integer(diff_level as i64)),
-                    ("requiredProbeStrength", PyRep::Real(req_min_strength)),
-                ]);
-            }
-            if resolved {
-                let (mass_stage, wh_size, life_stage, wh_age, is_collapsed) = compute_wormhole_stages_with_sde(&s, now_unix, Some(&ctx.sde));
-                let buckets = derive_wormhole_buckets(&s, now_unix, &ctx.sde);
-                kv.extend([
-                    ("typeID", s.wormhole_type_id.map(|t| PyRep::Integer(t as i64)).unwrap_or(PyRep::None)),
-                    ("massStage", PyRep::String(mass_stage.into())),
-                    ("wormholeSize", PyRep::Real(wh_size)),
-                    ("lifetimeStage", PyRep::String(life_stage.into())),
-                    ("wormholeAge", PyRep::Integer(wh_age)),
-                    ("lifetimeDescription", PyRep::String(buckets.lifetime_description.into())),
-                    ("massStabilityDescription", PyRep::String(buckets.mass_stability_description.into())),
-                    ("destinationClass", PyRep::String(buckets.destination_class.into())),
-                    ("maxShipSize", PyRep::String(buckets.max_ship_size.into())),
-                    ("lifetimeBucket", PyRep::String(buckets.lifetime_bucket.into())),
-                    ("massStabilityBucket", PyRep::String(buckets.mass_stability_bucket.into())),
-                    ("remainingMassKg", PyRep::Real(s.remaining_mass_kg)),
-                    ("maxJumpMassKg", PyRep::Real(s.max_jump_mass_kg)),
-                    ("collapsed", PyRep::Bool(is_collapsed)),
-                ]);
-            }
-            PyRep::keyval(kv)
-        })
-        .collect();
-
-    let anom_items = format_anomalies(anomalies, now_unix);
-    PyRep::keyval([
-        ("solarSystemID", PyRep::Integer(sys_id as i64)),
-        ("wormholeClass", PyRep::Integer(wh_class as i64)),
-        ("isThera", PyRep::Bool(is_thera)),
-        ("isShattered", PyRep::Bool(is_shattered)),
-        ("delayedLocal", PyRep::Bool(wh_class > 0)),
-        ("allowsCapitalShips", PyRep::Bool(wh_class == 0 || (wh_class >= 5 && !is_shattered))),
-        ("environmentalEffect", PyRep::String(env_effect.into())),
-        ("signatures", PyRep::List(sig_items)),
-        ("anomalies", PyRep::List(anom_items)),
-    ])
 }
 
 async fn handle_get_anomalies(

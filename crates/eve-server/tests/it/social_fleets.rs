@@ -1168,6 +1168,9 @@ async fn test_so7_wormhole_lifetime_mass_exhaustion_and_jump() {
         })
         .unwrap();
 
+    let jita_wh_handle = ctx.systems.get_or_spawn(30_000_142);
+    let wh_item_id = eve_server::services::space_destiny::wormhole_item_id_for_signature(30_000_142, &wh_sig_id);
+
     let scan_destab_bound = ctx
         .dispatch_rpc(
             &mut sess,
@@ -1180,21 +1183,28 @@ async fn test_so7_wormhole_lifetime_mass_exhaustion_and_jump() {
         )
         .await
         .expect("GetSystemScanMgr destab");
-    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_destab_bound).is_some());
-    let scan_destab = eve_server::services::space_probe_scanning::get_system_scan_summary_for_test(
-        &ctx,
-        sess.character_id.unwrap_or(90_000_001),
-        30_000_142,
-    )
-    .await;
-    let sig_destab = scan_destab
-        .dict_get("signatures")
-        .and_then(|s| match s {
-            PyRep::List(l) => l.iter().find(|item| item.dict_get("signatureID") == Some(&PyRep::String(wh_sig_id.clone()))),
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(sig_destab.dict_get("massStage"), Some(&PyRep::String("Destabilized".into())));
+    let scan_destab_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_destab_bound)
+        .expect("GetSystemScanMgr destab bound id");
+    let full_destab = ctx
+        .dispatch_rpc(&mut sess, "scanMgr", Some(scan_destab_bid), "GetFullState", &[], &kw, None)
+        .await
+        .expect("GetFullState destab");
+    let PyRep::Tuple(full_destab_parts) = full_destab else { panic!("expected 4-tuple from GetFullState") };
+    let PyRep::Dict(sigs_destab) = &full_destab_parts[1] else { panic!("expected signatures Dict") };
+    assert!(sigs_destab.iter().any(|(k, _)| k.as_str() == Some(wh_sig_id.as_str())));
+    let wh_destab_rec = ctx.db.with_snapshot(|snap| {
+        snap.cosmic_signatures[&30_000_142]
+            .iter()
+            .find(|s| s.signature_id == wh_sig_id)
+            .cloned()
+            .unwrap()
+    });
+    let (mass_stage_destab, wh_size_destab, _, _, _) =
+        eve_server::services::space_destiny::compute_wormhole_stages_with_sde(&wh_destab_rec, ctx.now_unix(), Some(&ctx.sde));
+    assert_eq!(mass_stage_destab, "Destabilized");
+    if let Some(slim) = jita_wh_handle.get_ball_slim_item(wh_item_id).await.unwrap() {
+        assert_eq!(slim.dict_get("wormholeSize"), Some(&PyRep::Real(wh_size_destab)));
+    }
 
     ctx.db
         .try_with_mut_snapshot(|snap| {
@@ -1222,21 +1232,28 @@ async fn test_so7_wormhole_lifetime_mass_exhaustion_and_jump() {
         )
         .await
         .expect("GetSystemScanMgr crit");
-    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_crit_bound).is_some());
-    let scan_crit = eve_server::services::space_probe_scanning::get_system_scan_summary_for_test(
-        &ctx,
-        sess.character_id.unwrap_or(90_000_001),
-        30_000_142,
-    )
-    .await;
-    let sig_crit = scan_crit
-        .dict_get("signatures")
-        .and_then(|s| match s {
-            PyRep::List(l) => l.iter().find(|item| item.dict_get("signatureID") == Some(&PyRep::String(wh_sig_id.clone()))),
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(sig_crit.dict_get("massStage"), Some(&PyRep::String("Critical".into())));
+    let scan_crit_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_crit_bound)
+        .expect("GetSystemScanMgr crit bound id");
+    let full_crit = ctx
+        .dispatch_rpc(&mut sess, "scanMgr", Some(scan_crit_bid), "GetFullState", &[], &kw, None)
+        .await
+        .expect("GetFullState crit");
+    let PyRep::Tuple(full_crit_parts) = full_crit else { panic!("expected 4-tuple from GetFullState") };
+    let PyRep::Dict(sigs_crit) = &full_crit_parts[1] else { panic!("expected signatures Dict") };
+    assert!(sigs_crit.iter().any(|(k, _)| k.as_str() == Some(wh_sig_id.as_str())));
+    let wh_crit_rec = ctx.db.with_snapshot(|snap| {
+        snap.cosmic_signatures[&30_000_142]
+            .iter()
+            .find(|s| s.signature_id == wh_sig_id)
+            .cloned()
+            .unwrap()
+    });
+    let (mass_stage_crit, wh_size_crit, _, _, _) =
+        eve_server::services::space_destiny::compute_wormhole_stages_with_sde(&wh_crit_rec, ctx.now_unix(), Some(&ctx.sde));
+    assert_eq!(mass_stage_crit, "Critical");
+    if let Some(slim) = jita_wh_handle.get_ball_slim_item(wh_item_id).await.unwrap() {
+        assert_eq!(slim.dict_get("wormholeSize"), Some(&PyRep::Real(wh_size_crit)));
+    }
 
     // 3. Lifetime stage tracking: EOL (remaining < 25%) and Expired
     ctx.db
@@ -1265,22 +1282,27 @@ async fn test_so7_wormhole_lifetime_mass_exhaustion_and_jump() {
         )
         .await
         .expect("GetSystemScanMgr EOL");
-    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_eol_bound).is_some());
-    let scan_eol = eve_server::services::space_probe_scanning::get_system_scan_summary_for_test(
-        &ctx,
-        sess.character_id.unwrap_or(90_000_001),
-        30_000_142,
-    )
-    .await;
-    if let Some(sig_eol) = scan_eol
-        .dict_get("signatures")
-        .and_then(|s| match s {
-            PyRep::List(l) => l.iter().find(|item| item.dict_get("signatureID") == Some(&PyRep::String(wh_sig_id.clone()))),
-            _ => None,
-        })
-    {
-        let life_stage = sig_eol.dict_get("lifetimeStage").unwrap().as_str().unwrap();
-        assert_eq!(life_stage, "ReachingEndOfLifetime");
+    let scan_eol_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_eol_bound)
+        .expect("GetSystemScanMgr EOL bound id");
+    let full_eol = ctx
+        .dispatch_rpc(&mut sess, "scanMgr", Some(scan_eol_bid), "GetFullState", &[], &kw, None)
+        .await
+        .expect("GetFullState EOL");
+    let PyRep::Tuple(full_eol_parts) = full_eol else { panic!("expected 4-tuple from GetFullState") };
+    let PyRep::Dict(sigs_eol) = &full_eol_parts[1] else { panic!("expected signatures Dict") };
+    assert!(sigs_eol.iter().any(|(k, _)| k.as_str() == Some(wh_sig_id.as_str())));
+    let wh_eol_rec = ctx.db.with_snapshot(|snap| {
+        snap.cosmic_signatures[&30_000_142]
+            .iter()
+            .find(|s| s.signature_id == wh_sig_id)
+            .cloned()
+            .unwrap()
+    });
+    let (_, _, life_stage, wh_age_eol, _) =
+        eve_server::services::space_destiny::compute_wormhole_stages_with_sde(&wh_eol_rec, ctx.now_unix(), Some(&ctx.sde));
+    assert_eq!(life_stage, "ReachingEndOfLifetime");
+    if let Some(slim) = jita_wh_handle.get_ball_slim_item(wh_item_id).await.unwrap() {
+        assert_eq!(slim.dict_get("wormholeAge"), Some(&PyRep::Integer(i64::from(wh_age_eol))));
     }
 
     // 4. Wormhole Jump Mechanics

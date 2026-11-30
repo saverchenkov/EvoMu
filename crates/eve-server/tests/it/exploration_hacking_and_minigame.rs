@@ -1070,11 +1070,15 @@ async fn test_wormhole_decay_stages_propulsion_mass_collapse_and_static_respawn(
         (sig.signature_id.clone(), sig.position)
     });
     let scan_initial_rep = ctx.dispatch_rpc(&mut sess, "scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(wh_sys_id as i64)], &kw, None).await.unwrap();
-    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_initial_rep).is_some());
-    let scan_initial = eve_server::services::space_probe_scanning::get_system_scan_summary_for_test(&ctx, char_id, wh_sys_id).await;
-    let PyRep::List(sigs_init) = scan_initial.dict_get("signatures").unwrap() else { panic!() };
-    let s_init = sigs_init.iter().find(|s| s.dict_get("signatureID").and_then(|v| v.as_str()) == Some(&static_sig_id)).unwrap();
-    assert_eq!(s_init.dict_get("massStabilityDescription").and_then(|v| v.as_str()), Some("This wormhole has not yet had its stability significantly disrupted by ships passing through it."));
+    let scan_init_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_initial_rep).expect("scanMgr bound id");
+    let full_init = ctx.dispatch_rpc(&mut sess, "scanMgr", Some(scan_init_bid), "GetFullState", &[], &kw, None).await.expect("scanMgr.GetFullState");
+    let PyRep::Tuple(init_parts) = full_init else { panic!("expected 4-tuple from GetFullState") };
+    let PyRep::Dict(sigs_init) = &init_parts[1] else { panic!("expected signatures Dict in GetFullState") };
+    assert!(sigs_init.iter().any(|(k, _)| k.as_str() == Some(static_sig_id.as_str())));
+    let sig_init = ctx.db.with_snapshot(|snap| {
+        snap.cosmic_signatures.get(&wh_sys_id).and_then(|v| v.iter().find(|s| s.signature_id == static_sig_id).cloned()).expect("static signature record")
+    });
+    assert_eq!(eve_server::services::space_destiny::derive_wormhole_buckets(&sig_init, ctx.now_unix(), &ctx.sde).mass_stability_description, "This wormhole has not yet had its stability significantly disrupted by ships passing through it.");
 
     // Mass reduction with active propulsion module (50MN MWD I = +50,000,000 kg), destabilization stages, and collapse
     let wh_item_id = wormhole_item_id_for_signature(wh_sys_id, &static_sig_id);

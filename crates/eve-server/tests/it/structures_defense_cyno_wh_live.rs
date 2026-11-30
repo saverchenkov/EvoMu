@@ -623,11 +623,16 @@ async fn test_wormholes_lifetime_decay_stages_and_despawn_live() {
         let init_scan_bound = rpc(&ctx, &mut p.sess, "scanMgr", "GetSystemScanMgr", &[])
             .await
             .expect("scanMgr.GetSystemScanMgr");
-        assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&init_scan_bound).is_some());
-        let init_scan = eve_server::services::space_probe_scanning::get_system_scan_summary_for_test(&ctx, char_id, sys_id).await;
-        let PyRep::List(init_sigs) = init_scan.dict_get("signatures").cloned().unwrap() else { panic!("signatures list"); };
-        for s in &init_sigs {
-            if let Some(sig_id) = s.dict_get("signatureID").and_then(PyRep::as_str) {
+        let init_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&init_scan_bound)
+            .expect("scanMgr.GetSystemScanMgr bound id");
+        let init_full = ctx
+            .dispatch_rpc(&mut p.sess, "scanMgr", Some(init_bid), "GetFullState", &[], &std::collections::HashMap::new(), None)
+            .await
+            .expect("scanMgr.GetFullState");
+        let PyRep::Tuple(init_parts) = init_full else { panic!("expected 4-tuple from GetFullState") };
+        let PyRep::Dict(init_sigs) = &init_parts[1] else { panic!("signatures Dict"); };
+        for (k, _) in init_sigs {
+            if let Some(sig_id) = k.as_str() {
                 ctx.record_character_scan_progress(char_id, sys_id, sig_id, 1.0);
             }
         }
@@ -635,15 +640,21 @@ async fn test_wormholes_lifetime_decay_stages_and_despawn_live() {
             .await
             .expect("resolved scanMgr.GetSystemScanMgr");
         assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&resolved_init_bound).is_some());
-        let resolved_init = eve_server::services::space_probe_scanning::get_system_scan_summary_for_test(&ctx, char_id, sys_id).await;
-        let PyRep::List(resolved_list) = resolved_init.dict_get("signatures").cloned().unwrap() else { panic!("signatures list"); };
-        for s in &resolved_list {
-            if s.dict_get("group").and_then(PyRep::as_str) == Some("Wormhole") {
-                if let (Some(sid), Some(dest)) = (
-                    s.dict_get("signatureID").and_then(PyRep::as_str),
-                    s.dict_get("destinationSystemID").and_then(PyRep::as_i64),
-                ) {
-                    wh_sigs.push((sys_id, sid.to_string(), dest as u32));
+        let resolved_rows = rpc(&ctx, &mut p.sess, "scanMgr", "GetSignatures", &[])
+            .await
+            .expect("resolved scanMgr.GetSignatures");
+        let PyRep::Rowset { rows: resolved_list, .. } = resolved_rows else { panic!("signatures Rowset"); };
+        for row in &resolved_list {
+            if row.get(1).and_then(PyRep::as_str) == Some("Wormhole") {
+                if let Some(sid) = row.first().and_then(PyRep::as_str) {
+                    let dest = ctx.db.with_snapshot(|snap| {
+                        snap.cosmic_signatures
+                            .get(&sys_id)
+                            .and_then(|v| v.iter().find(|s| s.signature_id == sid).and_then(|s| s.destination_system_id))
+                    });
+                    if let Some(dest) = dest {
+                        wh_sigs.push((sys_id, sid.to_string(), dest));
+                    }
                 }
             }
         }
@@ -672,34 +683,53 @@ async fn test_wormholes_lifetime_decay_stages_and_despawn_live() {
             let scan_bound = rpc(&ctx, &mut p.sess, "scanMgr", "GetSystemScanMgr", &[])
                 .await
                 .expect("scanMgr.GetSystemScanMgr");
-            assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_bound).is_some());
-            let scan = eve_server::services::space_probe_scanning::get_system_scan_summary_for_test(
-                &ctx,
-                p.sess.character_id.unwrap_or(0),
-                sys_id,
-            )
-            .await;
-            let PyRep::List(rows) = scan.dict_get("signatures").cloned().unwrap() else { panic!("signatures list"); };
-            for row in &rows {
-                let Some(sig_id) = row.dict_get("signatureID").and_then(PyRep::as_str) else { continue };
+            let scan_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_bound)
+                .expect("scanMgr.GetSystemScanMgr bound id");
+            let full_rep = ctx
+                .dispatch_rpc(&mut p.sess, "scanMgr", Some(scan_bid), "GetFullState", &[], &std::collections::HashMap::new(), None)
+                .await
+                .expect("scanMgr.GetFullState");
+            let PyRep::Tuple(full_parts) = full_rep else { panic!("expected 4-tuple from GetFullState") };
+            let PyRep::Dict(rows) = &full_parts[1] else { panic!("signatures Dict"); };
+            for (k, _) in rows {
+                let Some(sig_id) = k.as_str() else { continue };
                 if !wh_sigs.iter().any(|(s, id, _)| *s == sys_id && id == sig_id) { continue; }
-                let bucket = row.dict_get("lifetimeBucket").and_then(PyRep::as_str).unwrap_or("");
-                let desc = row.dict_get("lifetimeDescription").and_then(PyRep::as_str).unwrap_or("");
-                let stage = row.dict_get("lifetimeStage").and_then(PyRep::as_str).unwrap_or("");
-                match bucket {
+                let sig_rec = ctx.db.with_snapshot(|snap| {
+                    snap.cosmic_signatures
+                        .get(&sys_id)
+                        .and_then(|v| v.iter().find(|s| s.signature_id == sig_id).cloned())
+                });
+                let Some(sig_rec) = sig_rec else { continue };
+                let buckets = eve_server::services::space_destiny::derive_wormhole_buckets(&sig_rec, ctx.now_unix(), &ctx.sde);
+                let (_, _, stage, wh_age, _) = eve_server::services::space_destiny::compute_wormhole_stages_with_sde(&sig_rec, ctx.now_unix(), Some(&ctx.sde));
+                let ent_id = wormhole_item_id_for_signature(sys_id, sig_id);
+                let slim = ctx.systems.get_or_spawn(sys_id).get_ball_slim_item(ent_id).await.unwrap();
+                match buckets.lifetime_bucket {
                     "<1 day" => {
                         assert_eq!(stage, "BeginningToDecay");
-                        assert_eq!(desc, "This wormhole is beginning to decay, and probably won't last another day");
+                        assert_eq!(buckets.lifetime_description, "This wormhole is beginning to decay, and probably won't last another day");
+                        assert_eq!(wh_age, 1);
+                        if let Some(slim) = slim {
+                            assert_eq!(slim.dict_get("wormholeAge"), Some(&PyRep::Integer(1)));
+                        }
                         saw_lt_1d = true;
                     }
                     "<4h" => {
                         assert_eq!(stage, "ReachingEndOfLifetime");
-                        assert_eq!(desc, "This wormhole is reaching the end of its natural lifetime and is likely to collapse very soon");
+                        assert_eq!(buckets.lifetime_description, "This wormhole is reaching the end of its natural lifetime and is likely to collapse very soon");
+                        assert_eq!(wh_age, 2);
+                        if let Some(slim) = slim {
+                            assert_eq!(slim.dict_get("wormholeAge"), Some(&PyRep::Integer(2)));
+                        }
                         saw_lt_4h = true;
                     }
                     "<1h" => {
                         assert_eq!(stage, "ReachingEndOfLifetime");
-                        assert_eq!(desc, "This wormhole is reaching the end of its natural lifetime and is likely to collapse very soon");
+                        assert_eq!(buckets.lifetime_description, "This wormhole is reaching the end of its natural lifetime and is likely to collapse very soon");
+                        assert_eq!(wh_age, 2);
+                        if let Some(slim) = slim {
+                            assert_eq!(slim.dict_get("wormholeAge"), Some(&PyRep::Integer(2)));
+                        }
                         saw_lt_1h = true;
                     }
                     _ => {}

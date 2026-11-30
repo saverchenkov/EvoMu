@@ -570,10 +570,13 @@ async fn recover_probes_clip_vs_cargo_get_system_scan_mgr_tiers_and_launch_forma
     assert_eq!(dict_get(&launch_rep, "formationName").and_then(|v| v.as_str()), Some("Spread"));
 
     let mgr_rep = handle_scan_and_wormhole_extras(&ctx, &mut session, None, "scanMgr", "GetSystemScanMgr", &[], &kw).await.unwrap().unwrap();
-    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&mgr_rep).is_some());
-    let summary = crate::services::space_probe_scanning::get_system_scan_summary_for_test(&ctx, char_id, sys_id).await;
-    assert!(dict_get(&summary, "signatures").is_some());
-    assert!(handle_scan_and_wormhole_extras(&ctx, &mut session, None, "scanMgr", "GetFullState", &[], &kw).await.is_some());
+    let mgr_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&mgr_rep).expect("GetSystemScanMgr bound id");
+    let bound = ctx.verify_bound_object(&session, mgr_bid).expect("verified bound object");
+    let full = handle_scan_and_wormhole_extras(&ctx, &mut session, Some(&bound), "scanMgr", "GetFullState", &[], &kw).await.unwrap().unwrap();
+    let PyRep::Tuple(parts) = full else { panic!("expected 4-tuple from GetFullState") };
+    let PyRep::Dict(sig_dict) = &parts[1] else { panic!("expected signatures Dict in GetFullState") };
+    assert!(sig_dict.iter().any(|(k, _)| k.as_str() == Some("LOW-1")));
+    assert!(sig_dict.iter().any(|(k, _)| k.as_str() == Some("MID-2")));
     assert!(fleet_social::handle(&ctx, &mut session, "scanMgr", "SignalTrackerRegister", &[], &kw).await.is_some());
     assert!(fleet_social::handle(&ctx, &mut session, "scanMgr", "GetSignatures", &[], &kw).await.is_some());
 

@@ -2365,29 +2365,32 @@ async fn test_wormhole_lifetime_decay_stages_and_info_buckets() {
         )
         .await
         .expect("scanMgr.GetSystemScanMgr");
-    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_bound).is_some());
-    let scan_rep = eve_server::services::space_probe_scanning::get_system_scan_summary_for_test(&ctx, char_id, sys_id).await;
-    let sig_kv = scan_rep
-        .dict_get("signatures")
-        .and_then(|s| match s {
-            PyRep::List(l) => l
-                .iter()
-                .find(|item| item.dict_get("signatureID") == Some(&PyRep::String(wh_sig_id.clone()))),
-            _ => None,
-        })
-        .expect("WH-SDE-LIVE in GetSystemScanMgr");
-    assert_eq!(
-        sig_kv.dict_get("maxShipSize"),
-        Some(&PyRep::String("Large".into()))
+    let scan_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_bound)
+        .expect("scanMgr.GetSystemScanMgr bound id");
+    let full_rep = ctx
+        .dispatch_rpc(&mut sess, "scanMgr", Some(scan_bid), "GetFullState", &[], &kw, None)
+        .await
+        .expect("scanMgr.GetFullState");
+    let PyRep::Tuple(full_parts) = full_rep else {
+        panic!("expected 4-tuple from scanMgr.GetFullState");
+    };
+    let PyRep::Dict(sigs_dict) = &full_parts[1] else {
+        panic!("expected signatures Dict in scanMgr.GetFullState");
+    };
+    assert!(
+        sigs_dict.iter().any(|(k, _)| k.as_str() == Some(wh_sig_id.as_str())),
+        "WH-SDE-LIVE in scanMgr.GetFullState"
     );
-    assert_eq!(
-        sig_kv.dict_get("lifetimeBucket"),
-        Some(&PyRep::String("<4h".into()))
-    );
-    assert_eq!(
-        sig_kv.dict_get("massStabilityBucket"),
-        Some(&PyRep::String("<50%".into()))
-    );
+    let sig_rec = ctx.db.with_snapshot(|snap| {
+        snap.cosmic_signatures
+            .get(&sys_id)
+            .and_then(|v| v.iter().find(|s| s.signature_id == wh_sig_id).cloned())
+            .expect("WH-SDE-LIVE signature record")
+    });
+    let buckets = derive_wormhole_buckets(&sig_rec, ctx.now_unix(), &ctx.sde);
+    assert_eq!(buckets.max_ship_size, "Large");
+    assert_eq!(buckets.lifetime_bucket, "<4h");
+    assert_eq!(buckets.mass_stability_bucket, "<50%");
 
     let jump_rep = ctx
         .dispatch_rpc(
