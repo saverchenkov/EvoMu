@@ -402,7 +402,7 @@ impl LayerRatchet {
         let cleaned = if is_test { strip_rust_comments_and_literals(raw) } else { clean_non_test_source(raw) };
         let tokens = tokenize_rust(&cleaned);
         let mut targets = Vec::new();
-        self.scan_tokens(&tokens, rel_unix.starts_with("services/"), index, |target_layer| {
+        self.scan_tokens(&tokens, rel_unix.starts_with("services/"), rel_unix == "lib.rs", index, |target_layer| {
             let target_rank = rank_map.get(target_layer.as_str()).copied().unwrap_or(0);
             targets.push((target_layer, target_rank));
         });
@@ -469,9 +469,16 @@ impl LayerRatchet {
         last_layer
     }
 
-    fn resolve_path(&self, segments: &[&str], in_services: bool, in_use: bool, index: &ScanIndex) -> Option<String> {
+    fn resolve_path(
+        &self,
+        segments: &[&str],
+        in_services: bool,
+        is_crate_root: bool,
+        in_use: bool,
+        index: &ScanIndex,
+    ) -> Option<String> {
         let &first = segments.first()?;
-        if first == "crate" {
+        if first == "crate" || first == "eve_server" {
             let &top = segments.get(1)?;
             if top == "services" {
                 if segments.len() == 2 {
@@ -483,6 +490,14 @@ impl LayerRatchet {
                 return Some(self.top_level.get(top).cloned().unwrap_or_else(|| self.service_default.clone()));
             }
             return None;
+        }
+        if first == "services" && segments.len() >= 2 {
+            return Some(self.resolve_service_segments(&segments[1..], index).unwrap_or_else(|| self.services_mod_layer()));
+        }
+        if is_crate_root && first != "services" && (segments.len() >= 2 || in_use) {
+            if self.top_level.contains_key(first) || index.known_top_modules.contains(first) {
+                return Some(self.top_level.get(first).cloned().unwrap_or_else(|| self.service_default.clone()));
+            }
         }
         if in_services {
             if first == "super" || first == "self" {
@@ -496,7 +511,7 @@ impl LayerRatchet {
         None
     }
 
-    fn scan_tokens<'a, F>(&self, tokens: &[Token<'a>], in_services: bool, index: &ScanIndex, mut on_ref: F)
+    fn scan_tokens<'a, F>(&self, tokens: &[Token<'a>], in_services: bool, is_crate_root: bool, index: &ScanIndex, mut on_ref: F)
     where
         F: FnMut(String),
     {
@@ -510,7 +525,7 @@ impl LayerRatchet {
                     if let Some(end_pos) = parse_use_tree(tokens, j, &mut prefix, &mut leaves, 0) {
                         if tokens.get(end_pos) == Some(&Token::Semi) {
                             for leaf in leaves {
-                                if let Some(layer) = self.resolve_path(&leaf, in_services, true, index) {
+                                if let Some(layer) = self.resolve_path(&leaf, in_services, is_crate_root, true, index) {
                                     on_ref(layer);
                                 }
                             }
@@ -531,7 +546,7 @@ impl LayerRatchet {
                         }
                     }
                     if segs.len() >= 2 {
-                        if let Some(layer) = self.resolve_path(&segs, in_services, false, index) {
+                        if let Some(layer) = self.resolve_path(&segs, in_services, is_crate_root, false, index) {
                             on_ref(layer);
                         }
                         i = j;
@@ -588,6 +603,9 @@ where
 
 fn direct_service_file_stem(rel_unix: &str) -> Option<&str> {
     let rest = rel_unix.strip_prefix("services/")?;
+    if let Some(stem) = rest.strip_suffix("/mod.rs") {
+        return (!stem.is_empty() && !stem.contains('/')).then_some(stem);
+    }
     (!rest.contains('/') && rest != "mod.rs").then(|| rest.strip_suffix(".rs")).flatten()
 }
 

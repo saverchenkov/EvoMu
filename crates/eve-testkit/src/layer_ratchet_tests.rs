@@ -53,8 +53,9 @@ fn synthetic_ratchet(enforce: bool) -> LayerRatchet {
         enforce,
         layers: layers.into_iter().map(str::to_string).collect(),
         top_level: pairs(&[
-            ("router", "runtime"), ("system_actor", "runtime"), ("services/mod.rs", "runtime"),
-            ("domain", "foundation"), ("world_seeder", "foundation"), ("combat", "space"), ("esi", "esi"),
+            ("lib", "runtime"), ("main", "runtime"), ("router", "runtime"), ("system_actor", "runtime"),
+            ("services/mod.rs", "runtime"), ("domain", "foundation"), ("world_seeder", "foundation"),
+            ("combat", "space"), ("esi", "esi"),
         ]),
         service_exact: pairs(&[("account_services", "foundation"), ("map_service", "foundation")]),
         service_prefix: pairs(&[
@@ -336,4 +337,47 @@ fn enforce_flag_controls_budget_enforcement_and_schema_validation() {
     // 5. JSON deserialization rejects unknown fields
     let bad_json = r#"{"version":1,"enforce":false,"layers":["runtime","meta"],"top_level":{},"service_exact":{},"service_prefix":{},"service_default":"meta","unexpected":1}"#;
     assert!(serde_json::from_str::<LayerRatchet>(bad_json).is_err());
+}
+
+#[test]
+fn main_eve_server_paths_and_bare_services_or_root_reexports_and_service_mod_dirs() {
+    let tmp = TempDirGuard::new("f01_f02_subdir");
+    write_rel(
+        tmp.path(),
+        "main.rs",
+        "use eve_server::domain::Init;\npub fn boot() {\n    eve_server::combat::tick();\n    eve_server::services::pve_ops::run();\n    eve_server::services::domain_err_to_rpc();\n}\n",
+    );
+    write_rel(tmp.path(), "main_unit_tests.rs", "pub fn t() { eve_server::esi::emit(); }\n");
+    write_rel(
+        tmp.path(),
+        "lib.rs",
+        "pub use services::inventory_fitting::{dna_to_fit, fit_to_dna};\npub use combat::CombatState;\npub use domain;\npub(crate) use eve_testkit::guard;\n",
+    );
+    write_rel(
+        tmp.path(),
+        "router/dispatch.rs",
+        "use crate::services;\npub fn go() { services::pve_ops::run(); services::domain_err_to_rpc(); }\n",
+    );
+    write_rel(tmp.path(), "domain.rs", "pub struct Init;\n");
+    write_rel(tmp.path(), "combat.rs", "pub struct CombatState;\npub fn tick() {}\n");
+    write_rel(tmp.path(), "esi.rs", "pub fn emit() {}\n");
+    write_rel(tmp.path(), "services/mod.rs", "pub mod inventory_fitting;\npub mod pve_ops;\npub fn domain_err_to_rpc() {}\n");
+    write_rel(tmp.path(), "services/inventory_fitting.rs", "pub fn dna_to_fit() {}\npub fn fit_to_dna() {}\n");
+    write_rel(tmp.path(), "services/pve_ops/mod.rs", "pub fn run() {}\n");
+
+    let report = synthetic_ratchet(false).scan(tmp.path()).expect("scan F-01/F-02/subdir");
+    // main.rs -> domain(1), combat(1), services/pve_ops/mod.rs(1); services/mod.rs is same-layer runtime
+    assert_eq!(report.production.per_file_wrong_direction.get("main.rs"), Some(&3));
+    // lib.rs -> services::inventory_fitting::{a,b}(2 economy) + combat(1 space) + domain(1 foundation)
+    assert_eq!(report.production.per_file_wrong_direction.get("lib.rs"), Some(&4));
+    // router/dispatch.rs -> services::pve_ops::run(1 pve); services::domain_err_to_rpc is same-layer runtime
+    assert_eq!(report.production.per_file_wrong_direction.get("router/dispatch.rs"), Some(&1));
+    assert_eq!(report.production.count_pair("runtime", "foundation"), 2);
+    assert_eq!(report.production.count_pair("runtime", "space"), 2);
+    assert_eq!(report.production.count_pair("runtime", "economy"), 2);
+    assert_eq!(report.production.count_pair("runtime", "pve"), 2);
+    assert_eq!(report.production.wrong_direction_total, 8);
+    // main_unit_tests.rs -> eve_server::esi::emit(1)
+    assert_eq!(report.test.count_pair("runtime", "esi"), 1);
+    assert_eq!(report.test.wrong_direction_total, 1);
 }
