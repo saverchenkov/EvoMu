@@ -48,6 +48,7 @@ pub mod fast_checkout_and_activity;
 pub mod fighter_test_helpers;
 pub mod fitting_saved_apply;
 pub mod fitting_cycles_overheat;
+pub mod fitting_module_online;
 pub mod fleet_social;
 pub mod fw_enlistment;
 pub mod fw_gameplay;

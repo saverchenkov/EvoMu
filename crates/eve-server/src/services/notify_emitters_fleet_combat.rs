@@ -330,7 +330,6 @@ pub(crate) async fn handle_set_password(
         None
     };
 
-    let corp_id = session.corporation_id.unwrap_or(0);
     let now_unix = ctx.now_unix_secs();
     let pw_type_str = if which == 2 { "config" } else { "general" };
 
@@ -341,26 +340,30 @@ pub(crate) async fn handle_set_password(
             client_error: None,
         })?;
         if item.owner_id != char_id {
-            if corp_id == 0 || item.owner_id != corp_id {
+            let Some(actor) = eve_db::CorpActor::resolve_at(
+                snap,
+                &ctx.sde,
+                char_id,
+                Some(item.location_id),
+                ctx.now_unix(),
+            )
+            .ok()
+            .filter(|actor| actor.corp_id == item.owner_id) else {
                 return Err(BridgeRpcError {
                     code: "ItemNotFound".into(),
                     message: format!("Secure container {container_id} not found or not owned"),
                     client_error: None,
                 });
-            }
-            let (is_ceo, eff_role) = snap.effective_corp_roles_at_db(
-                corp_id,
-                char_id,
-                Some(item.location_id),
-                ctx.now_unix(),
-            );
-            if !is_ceo && (eff_role & (eve_db::corp_roles::ROLE_DIRECTOR | eve_db::corp_roles::ROLE_EQUIPMENT_CONFIG)) == 0 {
-                return Err(BridgeRpcError {
+            };
+            actor
+                .require_any_role(
+                    eve_db::corp_roles::ROLE_DIRECTOR | eve_db::corp_roles::ROLE_EQUIPMENT_CONFIG,
+                )
+                .map_err(|_| BridgeRpcError {
                     code: "CorpRoleRequired".into(),
                     message: "Corporation role required to configure corp container password".into(),
                     client_error: None,
-                });
-            }
+                })?;
         }
         let item_tid = item.type_id;
         let grp_id = ctx.sde.types.get(&item_tid).map(|t| t.group_id).unwrap_or(0);

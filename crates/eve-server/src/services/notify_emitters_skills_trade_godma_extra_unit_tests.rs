@@ -309,17 +309,36 @@ async fn dogma_set_module_online_and_offline_burnout_capacitor_and_reactivation_
     let (ctx, char_id) = make_ctx(1_775_400_000);
     let sys_id = 30_000_142_u32;
     let ship_id = 100_000_001_i64; // Seeded Rifter owned by char_id
-    let mod_id = 100_000_002_i64;  // Seeded module fitted on 100_000_001
+    let mod_id = 100_000_999_i64;  // Fitted module on 100_000_001
 
     ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.solar_system_id = sys_id;
+            ch.active_ship_id = ship_id;
+        }
         if let Some(sh) = snap.items.get_mut(&ship_id) {
             sh.location_id = sys_id as i64;
             sh.flag = InventoryFlag::None;
         }
-        if let Some(m_rec) = snap.items.get_mut(&mod_id) {
-            m_rec.dynamic_attributes.insert(attr_ids::HP_STRUCT, 40.0);
-            m_rec.dynamic_attributes.insert(attr_ids::DAMAGE, 40.0); // Burned out!
-        }
+        let mut dyn_attrs = std::collections::HashMap::new();
+        dyn_attrs.insert(attr_ids::HP_STRUCT, 40.0);
+        dyn_attrs.insert(attr_ids::DAMAGE, 40.0); // Burned out!
+        snap.items.insert(
+            mod_id,
+            InventoryItemRecord {
+                item_id: mod_id,
+                type_id: 440,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::MedSlot0,
+                quantity: 1,
+                singleton: true,
+                dynamic_attributes: dyn_attrs,
+                ..Default::default()
+            },
+        );
         snap.module_online_states.insert(mod_id, false);
     });
     ctx.invalidate_ship_fitting(ship_id);
@@ -684,51 +703,71 @@ async fn dogma_online_cargo_docked_burnout_zero_type_tp_ewar_and_lockdown_text_m
     sess.solar_system_id = Some(sys_id);
     sess.station_id = Some(station_id);
 
-    // 1. Module on other ship OR in Cargo (`was_fitted_in_db` must be false) -> succeeds when present in fit
+    // 1. Module on other ship OR in Cargo (`was_fitted_in_db` false) -> rejected even when present in stale fit (#1500)
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.station_id = Some(station_id);
+            ch.structure_id = None;
+        }
+        if let Some(sh) = snap.items.get_mut(&ship_id) {
+            sh.location_id = station_id;
+            sh.flag = InventoryFlag::Hangar;
+        }
+    });
     ctx.store_ship_fitting(ship_id, fit.clone());
     assert_eq!(
         handle_dogma_set_module_online(&ctx, &mut sess, &[PyRep::Integer(ship_id), PyRep::Integer(mod_other_loc)])
             .await
-            .unwrap()
-            .dict_get("online"),
-        Some(&PyRep::Bool(true))
+            .unwrap_err()
+            .code,
+        "FittingValidationFailed"
     );
     ctx.store_ship_fitting(ship_id, fit.clone());
     assert_eq!(
         handle_dogma_set_module_online(&ctx, &mut sess, &[PyRep::Integer(ship_id), PyRep::Integer(mod_cargo)])
             .await
-            .unwrap()
-            .dict_get("online"),
-        Some(&PyRep::Bool(true))
+            .unwrap_err()
+            .code,
+        "FittingValidationFailed"
     );
 
-    // 2. Ghost module absent from snap.items (`eff_tid == 0`) emits NO OnGodmaShipEffect;
-    //    real module (`eff_tid > 0`) DOES emit OnGodmaShipEffect
+    // 2. Ghost module absent from snap.items is rejected with FittingValidationFailed and emits NO OnGodmaShipEffect
     let _ = ctx.drain_notifications_for_char(char_id);
-    ctx.store_ship_fitting(ship_id, fit.clone());
-    assert!(
+    ctx.store_ship_fitting(ship_id, fit);
+    assert_eq!(
         handle_dogma_set_module_online(&ctx, &mut sess, &[PyRep::Integer(ship_id), PyRep::Integer(mod_ghost)])
             .await
-            .is_ok()
+            .unwrap_err()
+            .code,
+        "FittingValidationFailed"
     );
     let ghost_notifs = ctx.drain_notifications_for_char(char_id);
     assert!(
         !ghost_notifs.iter().any(|n| n.event == "OnGodmaShipEffect"),
-        "eff_tid == 0 must not emit OnGodmaShipEffect: {ghost_notifs:?}"
+        "absent module must not emit OnGodmaShipEffect: {ghost_notifs:?}"
     );
 
-    // 3. Stale docked session (`session.station_id = Some(station_id)` passes early guard) + stale cached fit
-    //    vs DB character state:
-    //    (a) ch.station_id = None, ch.structure_id = Some(st_id) -> ch_docked = true -> burned module succeeds
-    //    (b) ch.station_id = None, ch.structure_id = None -> ch_docked = false -> burned (`40 == 40`) fails ModuleBurnedOut,
-    //        while damage `39.0 < 40.0 - 1e-6` succeeds AND emits OnGodmaShipEffect
-    let mut burned_stale_fit = eve_dogma::ShipFittingEngine::from_sde(ship_id, 587, &ctx.sde);
-    burned_stale_fit.set_character_skills(std::collections::HashMap::from([(3454, 3)]));
-    burned_stale_fit.modules.insert(
-        mod_burned,
-        make_mod(mod_burned, 440, InventoryFlag::MedSlot0 as u16, eve_dogma::ModuleState::Offline),
+    // 3. Stale session location vs DB character location rejects InvalidLocation;
+    //    synced structure dock permits burned module, undocked space rejects ModuleBurnedOut,
+    //    and DB-fitted damage `39.0 < 40.0 - 1e-6` succeeds AND emits OnGodmaShipEffect.
+    ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&char_id).unwrap();
+        ch.station_id = None;
+        ch.structure_id = Some(st_id);
+        if let Some(sh) = snap.items.get_mut(&ship_id) {
+            sh.location_id = st_id;
+            sh.flag = InventoryFlag::Hangar;
+        }
+    });
+    assert_eq!(
+        handle_dogma_set_module_online(&ctx, &mut sess, &[PyRep::Integer(ship_id), PyRep::Integer(mod_burned)])
+            .await
+            .unwrap_err()
+            .code,
+        "InvalidLocation"
     );
-    ctx.store_ship_fitting(ship_id, burned_stale_fit.clone());
+    sess.station_id = None;
+    sess.structure_id = Some(st_id);
     assert!(
         handle_dogma_set_module_online(&ctx, &mut sess, &[PyRep::Integer(ship_id), PyRep::Integer(mod_burned)])
             .await
@@ -738,9 +777,14 @@ async fn dogma_online_cargo_docked_burnout_zero_type_tp_ewar_and_lockdown_text_m
         let ch = snap.characters.get_mut(&char_id).unwrap();
         ch.station_id = None;
         ch.structure_id = None;
+        if let Some(sh) = snap.items.get_mut(&ship_id) {
+            sh.location_id = sys_id as i64;
+            sh.flag = InventoryFlag::None;
+        }
         snap.module_online_states.insert(mod_burned, false);
     });
-    ctx.store_ship_fitting(ship_id, burned_stale_fit);
+    sess.structure_id = None;
+    ctx.invalidate_ship_fitting(ship_id);
     assert_eq!(
         handle_dogma_set_module_online(&ctx, &mut sess, &[PyRep::Integer(ship_id), PyRep::Integer(mod_burned)])
             .await
