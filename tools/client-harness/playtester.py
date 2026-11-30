@@ -12209,7 +12209,7 @@ class PlaytesterBugOracle:
         svc_low = str(ctx.get("service") or "").strip().lower()
         meth_low = str(ctx.get("method") or "").strip().lower()
         act_type = str((ctx.get("action") or {}).get("type") or "").strip().lower()
-        if meth_low and meth_low not in ("anchor", "anchorstructure", "deployitem", "deploy", "launchforcorporation"):
+        if meth_low or svc_low:
             return False, None
         _, type_id, group_id, category_id, disallow_hs, _, has_explicit_id = cls._resolve_deploy_item_info(ui_state, ctx)
         dep_entity = space.get("deployment_entity") if isinstance(space.get("deployment_entity"), dict) else {}
@@ -12221,23 +12221,20 @@ class PlaytesterBugOracle:
         cur_sys = cls._coerce_positive_int(space.get("solar_system_id") or sess.get("solarsystemid"))
         sec_v = cls._coerce_finite_float(space.get("security_status"))
 
-        allow_upwell_dep_entity = (
+        allow_upwell_dep_entity = bool(
             dep_entity.get("is_deploying") is True
             and dep_matches_type
-            and meth_low in ("", "anchor")
         )
         is_deploy_ctx = bool(
             (category_id in (22, 65))
-            or meth_low in ("anchor", "anchorstructure", "deployitem", "deploy", "launchforcorporation")
             or act_type in ("anchor_structure", "deploy_item", "deploy")
-            or (dep_entity.get("is_deploying") is True and (not has_explicit_id) and meth_low in ("", "anchor"))
+            or (dep_entity.get("is_deploying") is True and (not has_explicit_id))
         )
         if not is_deploy_ctx:
             return False, None
 
-        is_upwell_deploy = (category_id in (None, 65)) and (svc_low != "posmgr") and bool(
+        is_upwell_deploy = (category_id in (None, 65)) and bool(
             (category_id == 65)
-            or meth_low == "anchor"
             or act_type == "anchor_structure"
             or allow_upwell_dep_entity
         )
@@ -12247,7 +12244,6 @@ class PlaytesterBugOracle:
             precond = "system_deployment_blocked"
         elif (
             category_id in (None, 65)
-            and svc_low != "posmgr"
             and allow_upwell_dep_entity
             and (dep_entity.get("blocked") is True or dep_entity.get("has_conflict") is True)
         ):
@@ -12891,7 +12887,7 @@ class PlaytesterBugOracle:
         ):
             return False, None
         if is_struct_service_add:
-            if ctx.get("explicit_online") is False:
+            if ctx.get("explicit_online") is not True:
                 return False, None
             svc_item_id = cls._coerce_positive_int(ctx.get("item_id")) or (
                 cls._coerce_positive_int(ctx["item_ids"][0]) if ctx.get("item_ids") else None
@@ -13045,7 +13041,6 @@ class PlaytesterBugOracle:
             return False, None
         s_tid = cls._coerce_positive_int(st.get("type_id"))
         s_grp = cls._coerce_positive_int(st.get("group_id"))
-        s_cat = cls._coerce_positive_int(st.get("category_id"))
 
         is_dropoff = bool(
             meth_low in ("dropoffitems", "cargodropoff")
@@ -13056,14 +13051,11 @@ class PlaytesterBugOracle:
                 precond = "flex_structure_dropoff_not_dockable"
             else:
                 return False, None
-        elif st_low in cls._NON_DOCKABLE_STRUCTURE_STATES or st_id in cls._NON_DOCKABLE_STRUCTURE_STATE_CODES:
-            precond = "structure_state_not_dockable"
-        elif (
-            s_tid in cls._NON_DOCKABLE_STRUCTURE_TYPES
-            or s_grp in cls._FLEX_STRUCTURE_GROUPS
-            or (s_cat == 65 and s_grp is not None and s_grp not in cls._DOCKABLE_STRUCTURE_GROUPS)
+        elif cls._is_structure_dockable_kind(st) and (
+            st_low in cls._NON_DOCKABLE_STRUCTURE_STATES
+            or st_id in cls._NON_DOCKABLE_STRUCTURE_STATE_CODES
         ):
-            precond = "structure_type_not_dockable"
+            precond = "structure_state_not_dockable"
         else:
             return False, None
         return True, {
@@ -13155,6 +13147,7 @@ class PlaytesterBugOracle:
             or ((not meth_low) and act_type in ("take_control", "board_structure"))
         )
 
+        state_missing_or_unknown = (not st_low) and (st_id is None)
         if st_low == "destroyed" or st_id == 0:
             if is_repair_ctx or is_jump_bridge_ctx:
                 precond = "structure_state_not_operational"
@@ -13182,7 +13175,7 @@ class PlaytesterBugOracle:
         elif is_repair_ctx:
             if st_low in cls._NON_OPERATIONAL_STRUCTURE_STATES or st_id in cls._NON_OPERATIONAL_STRUCTURE_STATE_CODES:
                 precond = "structure_state_not_operational"
-            elif pwr_low in ("notoperational", "not_operational"):
+            elif state_missing_or_unknown and pwr_low in ("notoperational", "not_operational"):
                 precond = "structure_power_state_not_operational"
             else:
                 return False, None
@@ -13192,7 +13185,7 @@ class PlaytesterBugOracle:
             precond = "structure_state_not_operational"
         elif st.get("quantum_core_installed") is False and core_required:
             precond = "structure_quantum_core_not_installed"
-        elif pwr_low in ("notoperational", "not_operational"):
+        elif state_missing_or_unknown and pwr_low in ("notoperational", "not_operational"):
             precond = "structure_power_state_not_operational"
         else:
             return False, None

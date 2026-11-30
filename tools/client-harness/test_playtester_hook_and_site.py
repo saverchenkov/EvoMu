@@ -1175,6 +1175,112 @@ class TestHookDockAndFlightRecorderAndEncoding(unittest.TestCase):
             )
             self.assertEqual(len(gpcs.calls), 4)
 
+    def test_flight_recorder_captures_macho_kwargs_across_all_wrappers(self):
+        import types
+
+        hook = _load_hook_with_py2_stubs()
+        carbon_mod = types.ModuleType("carbon")
+        carbon_common = types.ModuleType("carbon.common")
+        carbon_script = types.ModuleType("carbon.common.script")
+        carbon_net = types.ModuleType("carbon.common.script.net")
+        sc_gpcs_mod = types.ModuleType("carbon.common.script.net.ServiceCallGPCS")
+        mon_mod = types.ModuleType("carbon.common.script.net.moniker")
+        oc_mod = types.ModuleType("carbon.common.script.net.ObjectCallGPCS")
+
+        class FakeCoreServiceCall(object):
+            def RemoteServiceCallWithoutTheStars(self, sess, nodeID, service, method, args=(), keywords=None):
+                if method == "Add" and (keywords or {}).get("online") is True:
+                    raise RuntimeError("UserError('QuantumCoreRequired', {})")
+                return "core:" + str(method)
+
+        class FakeBoundObjectCallWrapper(object):
+            def __init__(self, oid, pid, method, fail=False):
+                self.objectID = oid
+                self.persistantObjectID = pid
+                self.method = method
+                self._fail = fail
+
+            def __call__(self, *args, **kwargs):
+                if self._fail:
+                    raise RuntimeError("UserError('StructureServiceUnavailable', {})")
+                return "bound:" + str(self.method)
+
+        class FakeMoniker(object):
+            def __init__(self, svc_name):
+                self._Moniker__serviceName = svc_name
+
+            def Bind(self):
+                return object()
+
+            def MonikeredCall(self, call, *args, **kwargs):
+                meth = call[0]
+                if len(call) > 2 and isinstance(call[2], dict) and call[2].get("online") is True:
+                    raise RuntimeError("UserError('QuantumCoreRequired', {})")
+                return "mon:" + str(meth)
+
+        class FakeRemoteSvcInner(object):
+            def Add(self, *args, **kwargs):
+                if kwargs.get("online") is True:
+                    raise RuntimeError("UserError('StructureServiceUnavailable', {})")
+                return "remote:ok"
+
+        def raw_remote(name):
+            return FakeRemoteSvcInner()
+
+        sc_gpcs_mod.CoreServiceCall = FakeCoreServiceCall
+        mon_mod.Moniker = FakeMoniker
+        oc_mod.MachoObjectCallWrapper = FakeBoundObjectCallWrapper
+        carbon_net.ServiceCallGPCS = sc_gpcs_mod
+        carbon_net.moniker = mon_mod
+        carbon_net.ObjectCallGPCS = oc_mod
+        fake_mods = {
+            "carbon": carbon_mod,
+            "carbon.common": carbon_common,
+            "carbon.common.script": carbon_script,
+            "carbon.common.script.net": carbon_net,
+            "carbon.common.script.net.ServiceCallGPCS": sc_gpcs_mod,
+            "carbon.common.script.net.moniker": mon_mod,
+            "carbon.common.script.net.ObjectCallGPCS": oc_mod,
+        }
+        fake_sm = types.SimpleNamespace(RemoteSvc=raw_remote, ProxySvc=raw_remote)
+
+        with mock.patch.dict(sys.modules, fake_mods), \
+             mock.patch.object(hook, "_HOOKED_REMOTESVC", False), \
+             mock.patch.object(hook, "_HOOK_RELOAD_GEN", 1), \
+             mock.patch.object(hook, "_FLIGHT_RECORDER", []), \
+             mock.patch.object(hook, "_BOUND_OID_SERVICE_MAP", {"N=888444:10030": "invbroker"}), \
+             mock.patch.object(hook, "_MACHO_CALL_TASKLET_DEPTH", {}):
+            hook._install_flight_recorder_hooks(fake_sm)
+
+            r_svc = fake_sm.RemoteSvc("invbroker")
+            self.assertEqual(r_svc.Add(70003, 1001, 164, online=False), "remote:ok")
+            with self.assertRaises(RuntimeError):
+                r_svc.Add(70003, 1001, 164, online=True)
+
+            mon = FakeMoniker("invbroker")
+            self.assertEqual(mon.MonikeredCall(("Add", (70003, 1001, 164), {"online": False})), "mon:Add")
+            with self.assertRaises(RuntimeError):
+                mon.MonikeredCall(("Add", (70003, 1001, 164), {"online": True}))
+
+            bound_ok = FakeBoundObjectCallWrapper("N=888444:10030", None, "Add", fail=False)
+            bound_err = FakeBoundObjectCallWrapper("N=888444:10030", None, "Add", fail=True)
+            self.assertEqual(bound_ok(70003, 1001, 164, online=False), "bound:Add")
+            with self.assertRaises(RuntimeError):
+                bound_err(70003, 1001, 164, online=True)
+
+            core = FakeCoreServiceCall()
+            self.assertEqual(core.RemoteServiceCallWithoutTheStars(None, None, "invbroker", "Add", (70003, 1001, 164), {"online": False}), "core:Add")
+            with self.assertRaises(RuntimeError):
+                core.RemoteServiceCallWithoutTheStars(None, None, "invbroker", "Add", (70003, 1001, 164), {"online": True})
+
+            recs = list(hook._FLIGHT_RECORDER)
+            self.assertEqual(len(recs), 8)
+            for idx, rec in enumerate(recs):
+                self.assertEqual(rec["service"], "invbroker")
+                self.assertEqual(rec["method"], "Add")
+                self.assertEqual(rec.get("kwargs"), {"online": bool(idx % 2)})
+                self.assertEqual(rec["status"], "ERR" if (idx % 2) else "OK")
+
     def test_bound_object_calls_resolve_canonical_service_names_safely(self):
         import types
 
@@ -10405,7 +10511,7 @@ class TestHookTrack3dStructureAndDeployTelemetry(unittest.TestCase):
                 ui_state=snap_r3_space,
             )
         )
-        self.assertTrue(
+        self.assertFalse(
             _playtester.PlaytesterBugOracle.is_expected_user_error(
                 {"service": "structureDocking", "method": "Dock", "args": f"({equinox_skyhook_sid},)", "error": "UserError('NotDockable', {})"},
                 "",

@@ -296,7 +296,31 @@ def _resolve_bound_service_name(self_wrap, pid, oid):
     return ""
 
 
-def _record_flight(kind, service, method, args_summary, status, duration_ms, error=""):
+def _sanitize_flight_kwargs(raw_kw):
+    if not isinstance(raw_kw, dict) or not raw_kw:
+        return None
+    out = {}
+    for k, v in raw_kw.items():
+        if len(out) >= 16:
+            break
+        ks = _coerce_text(k, 48)
+        if not ks:
+            continue
+        if isinstance(v, bool):
+            out[ks] = v
+        elif v is None:
+            out[ks] = None
+        elif isinstance(v, _PY_INT_TYPES):
+            out[ks] = int(v)
+        elif isinstance(v, float):
+            if v == v and abs(v) != float("inf"):
+                out[ks] = v
+        elif isinstance(v, _TEXT_TYPES):
+            out[ks] = _coerce_text(v, 96)
+    return out or None
+
+
+def _record_flight(kind, service, method, args_summary, status, duration_ms, error="", kwargs=None):
     global _FLIGHT_SEQ
     try:
         if _HYGIENE_FLIGHT_SUPPRESS_DEPTH.get(_get_macho_tasklet_id(), 0) > 0:
@@ -315,6 +339,9 @@ def _record_flight(kind, service, method, args_summary, status, duration_ms, err
         "duration_ms": round(float(duration_ms), 2),
         "error": _utf8_trunc(error, 240) if error else "",
     }
+    san_kw = _sanitize_flight_kwargs(kwargs)
+    if san_kw:
+        entry["kwargs"] = san_kw
     _FLIGHT_RECORDER.append(entry)
     if len(_FLIGHT_RECORDER) > 150:
         del _FLIGHT_RECORDER[:-120]
@@ -723,11 +750,11 @@ def _install_flight_recorder_hooks(sm):
                         res = self._fn(*args, **kwargs)
                         _record_bound_service_bindings(res, self._svc)
                         dur_ms = (time.time() - t0) * 1000.0
-                        _record_flight("macho", self._svc, self._meth, repr(args)[:140], "OK", dur_ms)
+                        _record_flight("macho", self._svc, self._meth, repr(args)[:140], "OK", dur_ms, kwargs=kwargs)
                         return res
                     except Exception as exc:
                         dur_ms = (time.time() - t0) * 1000.0
-                        _record_flight("macho", self._svc, self._meth, repr(args)[:140], "ERR", dur_ms, repr(exc))
+                        _record_flight("macho", self._svc, self._meth, repr(args)[:140], "ERR", dur_ms, repr(exc), kwargs=kwargs)
                         raise
                     finally:
                         rem = _MACHO_CALL_TASKLET_DEPTH.get(tid, 1) - 1
@@ -788,6 +815,11 @@ def _install_flight_recorder_hooks(sm):
                 svc_n = _get_moniker_service_name(self_mon)
                 meth_n = str(call[0]) if isinstance(call, (tuple, list)) and len(call) > 0 else str(call)
                 call_args = call[1] if isinstance(call, (tuple, list)) and len(call) > 1 else args
+                call_kw = {}
+                if isinstance(kwargs, dict) and kwargs:
+                    call_kw.update(kwargs)
+                if isinstance(call, (tuple, list)) and len(call) > 2 and isinstance(call[2], dict):
+                    call_kw.update(call[2])
                 tid = _get_macho_tasklet_id()
                 _MACHO_CALL_TASKLET_DEPTH[tid] = _MACHO_CALL_TASKLET_DEPTH.get(tid, 0) + 1
                 t0 = time.time()
@@ -796,11 +828,11 @@ def _install_flight_recorder_hooks(sm):
                     _record_bound_service_bindings(res, svc_n)
                     _record_bound_service_bindings(self_mon, svc_n)
                     dur_ms = (time.time() - t0) * 1000.0
-                    _record_flight("macho", svc_n, meth_n, repr(call_args)[:140], "OK", dur_ms)
+                    _record_flight("macho", svc_n, meth_n, repr(call_args)[:140], "OK", dur_ms, kwargs=call_kw)
                     return res
                 except Exception as exc:
                     dur_ms = (time.time() - t0) * 1000.0
-                    _record_flight("macho", svc_n, meth_n, repr(call_args)[:140], "ERR", dur_ms, repr(exc))
+                    _record_flight("macho", svc_n, meth_n, repr(call_args)[:140], "ERR", dur_ms, repr(exc), kwargs=call_kw)
                     raise
                 finally:
                     rem = _MACHO_CALL_TASKLET_DEPTH.get(tid, 1) - 1
@@ -847,17 +879,18 @@ def _install_flight_recorder_hooks(sm):
                 resolved_svc = _resolve_bound_service_name(self_wrap, pid, oid)
                 svc_n = resolved_svc or _safe_str(pid if pid is not None else (oid if oid is not None else "bound_object"), 48)
                 meth_n = _safe_str(_safe_own_attr(self_wrap, "method") or "", 48)
+                call_kw = kwargs if isinstance(kwargs, dict) and kwargs else _safe_own_attr(self_wrap, "kwargs")
                 _MACHO_CALL_TASKLET_DEPTH[tid] = _MACHO_CALL_TASKLET_DEPTH.get(tid, 0) + 1
                 t0 = time.time()
                 try:
                     res = raw_orig_oc_call(self_wrap, *args, **kwargs)
                     _record_bound_service_bindings(res, svc_n)
                     dur_ms = (time.time() - t0) * 1000.0
-                    _record_flight("macho", svc_n, meth_n, repr(args)[:140], "OK", dur_ms)
+                    _record_flight("macho", svc_n, meth_n, repr(args)[:140], "OK", dur_ms, kwargs=call_kw)
                     return res
                 except Exception as exc:
                     dur_ms = (time.time() - t0) * 1000.0
-                    _record_flight("macho", svc_n, meth_n, repr(args)[:140], "ERR", dur_ms, repr(exc))
+                    _record_flight("macho", svc_n, meth_n, repr(args)[:140], "ERR", dur_ms, repr(exc), kwargs=call_kw)
                     raise
                 finally:
                     rem = _MACHO_CALL_TASKLET_DEPTH.get(tid, 1) - 1
@@ -890,6 +923,15 @@ def _install_flight_recorder_hooks(sm):
                 if _MACHO_CALL_TASKLET_DEPTH.get(tid, 0) > 0:
                     return raw_orig_rsc(self_sc, sess, nodeID, service, method, *rest, **kw)
                 call_args = rest[0] if len(rest) > 0 else kw.get("args", ())
+                call_kw = None
+                if len(rest) > 1 and isinstance(rest[1], dict):
+                    call_kw = rest[1]
+                elif isinstance(kw.get("kwargs"), dict):
+                    call_kw = kw.get("kwargs")
+                elif isinstance(kw.get("keywords"), dict):
+                    call_kw = kw.get("keywords")
+                elif kw:
+                    call_kw = dict((k, v) for (k, v) in kw.items() if k not in ("args", "kwargs", "keywords"))
                 svc_n = _safe_str(service, 48) or (str(service)[:48] if service is not None else "")
                 meth_n = _safe_str(method, 48) or (str(method)[:48] if method is not None else "")
                 _MACHO_CALL_TASKLET_DEPTH[tid] = _MACHO_CALL_TASKLET_DEPTH.get(tid, 0) + 1
@@ -898,11 +940,11 @@ def _install_flight_recorder_hooks(sm):
                     res = raw_orig_rsc(self_sc, sess, nodeID, service, method, *rest, **kw)
                     _record_bound_service_bindings(res, svc_n)
                     dur_ms = (time.time() - t0) * 1000.0
-                    _record_flight("macho", svc_n, meth_n, repr(call_args)[:140], "OK", dur_ms)
+                    _record_flight("macho", svc_n, meth_n, repr(call_args)[:140], "OK", dur_ms, kwargs=call_kw)
                     return res
                 except Exception as exc:
                     dur_ms = (time.time() - t0) * 1000.0
-                    _record_flight("macho", svc_n, meth_n, repr(call_args)[:140], "ERR", dur_ms, repr(exc))
+                    _record_flight("macho", svc_n, meth_n, repr(call_args)[:140], "ERR", dur_ms, repr(exc), kwargs=call_kw)
                     raise
                 finally:
                     rem = _MACHO_CALL_TASKLET_DEPTH.get(tid, 1) - 1

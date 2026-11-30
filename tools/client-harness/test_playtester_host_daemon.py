@@ -2991,6 +2991,8 @@ class TestSpeedupOptimizations(unittest.TestCase):
                         "structures_by_id": {
                             "1001897542825": {
                                 "structure_id": 1001897542825,
+                                "type_id": 35832,
+                                "group_id": 1657,
                                 "solar_system_id": 30000144,
                                 "state": "Anchoring",
                                 "state_id": 2,
@@ -3020,6 +3022,8 @@ class TestSpeedupOptimizations(unittest.TestCase):
                         "structures_by_id": {
                             "1001897542826": {
                                 "structure_id": 1001897542826,
+                                "type_id": 35832,
+                                "group_id": 1657,
                                 "solar_system_id": 30000144,
                                 "state": "AnchorVulnerable",
                                 "state_id": 115,
