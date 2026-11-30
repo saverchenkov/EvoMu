@@ -37,7 +37,7 @@ fn checked_order_total(order_price: IskCents, quantity_i32: i32) -> Result<IskCe
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resolve_multi_sell_entry_source(
+pub(crate) fn resolve_multi_sell_entry_source(
     ctx: &ServerContext,
     snap: &eve_db::WorldStateSnapshot,
     ext: &crate::services::station_structure::structure_upwell_ops::StructureExtendedState,
@@ -73,22 +73,13 @@ fn resolve_multi_sell_entry_source(
         sim_item_qty.get(&i.item_id).copied().unwrap_or(i.quantity)
     };
 
-    if raw_item_id == 0
-        && !use_corp
-        && type_id == crate::services::market_contracts::PLEX_TYPE_ID
-        && *sim_vault_plex >= quantity_i32 as i64
-    {
-        *sim_vault_plex -= quantity_i32 as i64;
-        return Ok(None);
-    }
-
     let item_id = if raw_item_id > 0 {
         raw_item_id
     } else {
         let found_id = snap
             .items
             .values()
-            .find(|i| {
+            .filter(|i| {
                 i.type_id == type_id
                     && effective_qty(i) >= quantity_i32
                     && !i.singleton
@@ -98,8 +89,24 @@ fn resolve_multi_sell_entry_source(
                         other.item_id != i.item_id && other.location_id == i.item_id && other.quantity > 0
                     })
             })
+            // Prefer station-hangar stacks deterministically before ship cargo when both exist.
+            .min_by_key(|i| {
+                (
+                    !(i.location_id == station_id && i.flag == InventoryFlag::Hangar),
+                    i.item_id,
+                )
+            })
             .map(|i| i.item_id);
         let Some(fid) = found_id else {
+            // Fall back to personal PLEX Vault only when no matching sellable hangar/cargo
+            // PLEX stack covers the order (matching `PlacePlexSellOrder` hangar-first priority).
+            if !use_corp
+                && type_id == crate::services::market_contracts::PLEX_TYPE_ID
+                && *sim_vault_plex >= quantity_i32 as i64
+            {
+                *sim_vault_plex -= quantity_i32 as i64;
+                return Ok(None);
+            }
             if let Some(pool_map) = sim_expired_pool.as_deref_mut() {
                 let target_owner = if use_corp { caller_corp_id } else { char_id };
                 let target_flag = if use_corp { InventoryFlag::Deliveries } else { InventoryFlag::Hangar };
@@ -803,6 +810,7 @@ pub fn handle_orders_escrow(
                 let mut matched_buyers: Vec<(i64, i64)> = Vec::new();
                 let mut consumed_item_ids: Vec<i64> = Vec::new();
                 let mut career_fills: Vec<(i64, i64, u32, IskCents)> = Vec::new();
+                let mut vault_plex_txs: Vec<(u64, u64, i64, i64)> = Vec::new();
 
                 let mut live_vault_unused = snap.plex_vault_balance(char_id);
                 let mut empty_sim = HashMap::new();
@@ -844,7 +852,20 @@ pub fn handle_orders_escrow(
                             }
                         }
                     } else {
-                        let _ = snap.adjust_plex_vault(char_id, -(quantity_i32 as i64));
+                        let tx = crate::services::quasar_payment_store::deduct_plex_vault_and_log(
+                            snap,
+                            char_id,
+                            quantity_i32 as i64,
+                            "Market PLEX Sell Order",
+                            now_unix,
+                        )
+                        .ok_or_else(|| {
+                            crate::services::market_contracts::insufficient_plex_balance_error(
+                                snap.plex_vault_balance(char_id),
+                                quantity_i32 as i64,
+                            )
+                        })?;
+                        vault_plex_txs.push(tx);
                     }
 
                     // Match against resting bid orders in region whose range reaches station_id
@@ -1252,11 +1273,21 @@ pub fn handle_orders_escrow(
                     }
                 }
 
-                Ok((order_ids, order_owner_id, total_broker_fee, total_sales_tax, all_filled_immediately, matched_buyers, consumed_item_ids, career_fills))
+                Ok((order_ids, order_owner_id, total_broker_fee, total_sales_tax, all_filled_immediately, matched_buyers, consumed_item_ids, career_fills, vault_plex_txs))
             });
 
             match res {
-                Ok((order_ids, order_owner_id, total_broker, total_tax, all_filled_immediately, matched_buyers, consumed_item_ids, career_fills)) => {
+                Ok((order_ids, order_owner_id, total_broker, total_tax, all_filled_immediately, matched_buyers, consumed_item_ids, career_fills, vault_plex_txs)) => {
+                    for (user_id, tx_id, delta, balance_after) in vault_plex_txs {
+                        crate::services::quasar_payment_store::publish_plex_balance_changed_notice(
+                            &ctx.quasar_gateway,
+                            user_id,
+                            tx_id,
+                            delta,
+                            balance_after,
+                            now_unix,
+                        );
+                    }
                     for (b_id, s_id, tid, gross) in career_fills {
                         crate::services::quasar_career_goals::record_market_fill_career_goals(
                             ctx, b_id, s_id, tid, gross,

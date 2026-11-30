@@ -90,6 +90,54 @@ pub fn emit_balance_changed_notice(
     }
 }
 
+/// Encodes and immediately publishes `eve_public.plex.vault.api.BalanceChangedNotice` to
+/// connected Quasar subscribers for `user_id` (`NoticeScope::User`).
+pub fn publish_plex_balance_changed_notice(
+    gateway: &PublicGatewayRouter,
+    user_id: u64,
+    tx_id: u64,
+    amount: i64,
+    balance_after: i64,
+    now_unix: u64,
+) {
+    match try_encode_plex_balance_changed_notice(tx_id, amount, balance_after, now_unix) {
+        Ok(notice) => {
+            let _ = gateway.publish_notice_isolated(
+                NoticeScope::User(user_id as i32),
+                "quasar_payment_store.plex_balance_changed_notice",
+                notice,
+                now_unix,
+            );
+        }
+        Err(e) => tracing::warn!("failed to encode BalanceChangedNotice for user {user_id}: {e}"),
+    }
+}
+
+/// Atomically deducts `quantity` PLEX from `char_id`'s PLEX Vault and appends a `plex_tx_logs`
+/// entry, returning `(user_id, tx_id, -quantity, balance_after)` on success or `None` on
+/// non-positive quantity or insufficient vault balance.
+pub(crate) fn deduct_plex_vault_and_log(
+    snap: &mut WorldStateSnapshot,
+    char_id: i64,
+    quantity: i64,
+    description: &str,
+    now_unix: u64,
+) -> Option<(u64, u64, i64, i64)> {
+    if quantity <= 0 {
+        return None;
+    }
+    let rem_plex = snap.adjust_plex_vault(char_id, -quantity)?;
+    snap.next_entity_id += 1;
+    let tx_id = snap.next_entity_id as u64;
+    let user_id = snap
+        .characters
+        .get(&char_id)
+        .map(|c| c.user_id)
+        .unwrap_or(char_id as u64);
+    record_plex_transaction(snap, tx_id, user_id, -quantity, rem_plex, description, now_unix);
+    Some((user_id, tx_id, -quantity, rem_plex))
+}
+
 pub fn cancel_user_payment_schedule(
     db: &WorldRepository,
     router_notices: &RwLock<Vec<(NoticeScope, GoogleAny)>>,

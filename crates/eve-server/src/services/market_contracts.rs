@@ -462,28 +462,32 @@ fn validate_modify_order_preconditions(
     })
 }
 
+fn plex_hangar_consume_options(char_id: i64, station_id: i64) -> eve_db::ConsumeExactOptions {
+    let mut opts = eve_db::ConsumeExactOptions::for_character_stack(char_id);
+    opts.required_location_id = Some(station_id);
+    opts.required_flag = Some(InventoryFlag::Hangar);
+    opts
+}
+
 fn find_sellable_plex_hangar_stack(
     snap: &eve_db::WorldStateSnapshot,
     char_id: i64,
     station_id: i64,
     qty_i32: i32,
 ) -> Option<i64> {
+    let opts = plex_hangar_consume_options(char_id, station_id);
     snap.items
         .values()
-        .find(|i| {
-            i.owner_id == char_id
-                && i.location_id == station_id
-                && i.flag == InventoryFlag::Hangar
-                && i.type_id == PLEX_TYPE_ID
+        .filter(|i| {
+            i.type_id == PLEX_TYPE_ID
                 && i.quantity >= qty_i32
-                && !i.singleton
-                && i.flag != InventoryFlag::Locked
-                && !snap.is_item_locked_in_contract_or_job(i.item_id)
+                && snap.validate_item_for_consumption(i, &opts).is_ok()
         })
+        .min_by_key(|i| i.item_id)
         .map(|i| i.item_id)
 }
 
-fn insufficient_plex_balance_error(vault_plex: i64, quantity: i64) -> BridgeRpcError {
+pub(crate) fn insufficient_plex_balance_error(vault_plex: i64, quantity: i64) -> BridgeRpcError {
     BridgeRpcError {
         code: "InsufficientPlexBalance".into(),
         message: format!(
@@ -500,13 +504,18 @@ fn resolve_plex_sell_source_checked(
     quantity: i64,
     qty_i32: i32,
 ) -> Result<Option<i64>, BridgeRpcError> {
+    // Prefer a matching sellable station-hangar PLEX stack before falling back to PLEX Vault:
+    // V24 "Sell PLEX for ISK" withdraws PLEX into `InventoryFlag::Hangar` via
+    // `invbroker.WithdrawPlexFromVault` first, so checking Vault beforehand would double-deduct
+    // Vault and orphan the withdrawn hangar stack whenever remaining Vault >= sell quantity.
+    if let Some(hid) = find_sellable_plex_hangar_stack(snap, char_id, station_id, qty_i32) {
+        return Ok(Some(hid));
+    }
     let vault_plex = snap.plex_vault_balance(char_id);
     if vault_plex >= quantity {
         return Ok(None);
     }
-    find_sellable_plex_hangar_stack(snap, char_id, station_id, qty_i32)
-        .map(Some)
-        .ok_or_else(|| insufficient_plex_balance_error(vault_plex, quantity))
+    Err(insufficient_plex_balance_error(vault_plex, quantity))
 }
 
 pub(crate) fn pending_expired_personal_plex_sell_refund(
@@ -1305,20 +1314,31 @@ pub fn handle(
                         .unwrap_or_else(|| compute_broker_fee_rate(broker_lvl, 0.0, 0.0));
                     let broker_ppm = (broker_rate * 1_000_000.0).round() as i128;
 
-                    // Consume PLEX from character's PLEX Vault (`plex_balance`) or station hangar item (`44992`)
+                    // Consume a matching sellable station-hangar PLEX stack (`44992`) first (commit-time
+                    // projection emits `OnItemChange` automatically for partial update or deletion);
+                    // fall back to PLEX Vault only when no hangar stack covers the order, recording a
+                    // `plex_tx_logs` entry and emitting `BalanceChangedNotice` on commit.
                     let vault_plex = snap.plex_vault_balance(char_id);
-                    match resolve_plex_sell_source_checked(snap, station_id, char_id, quantity, qty_i32)? {
-                        None => {
-                            let _ = snap.adjust_plex_vault(char_id, -quantity);
-                        }
+                    let vault_tx_opt = match resolve_plex_sell_source_checked(
+                        snap, station_id, char_id, quantity, qty_i32,
+                    )? {
                         Some(hid) => {
-                            let mut opts = eve_db::ConsumeExactOptions::for_character_stack(char_id);
-                            opts.required_location_id = Some(station_id);
-                            opts.required_flag = Some(InventoryFlag::Hangar);
+                            let opts = plex_hangar_consume_options(char_id, station_id);
                             snap.consume_exact_item_quantity(hid, qty_i32, opts)
                                 .map_err(|_| insufficient_plex_balance_error(vault_plex, quantity))?;
+                            None
                         }
-                    }
+                        None => Some(
+                            crate::services::quasar_payment_store::deduct_plex_vault_and_log(
+                                snap,
+                                char_id,
+                                quantity,
+                                "Market PLEX Sell Order",
+                                now_unix,
+                            )
+                            .ok_or_else(|| insufficient_plex_balance_error(vault_plex, quantity))?,
+                        ),
+                    };
 
                     // Match globally against any resting PLEX buy orders across all regions
                     let mut candidate_bids: Vec<(i64, i64)> = snap.market_orders.values().filter(|o| {
@@ -1467,7 +1487,7 @@ pub fn handle(
                     let rem_vault = snap.plex_vault_balance(char_id);
 
                     if rem_qty == 0 {
-                        return Ok((first_matched_oid.unwrap_or(0), true, IskCents(0), total_tax, rem_vault, career_fills));
+                        return Ok((first_matched_oid.unwrap_or(0), true, IskCents(0), total_tax, rem_vault, career_fills, vault_tx_opt));
                     }
                     if duration_days == 0 {
                         return Err(rpc_err("ImmediateOrderUnfilled", "Immediate PLEX sell order could not be completely filled"));
@@ -1517,11 +1537,21 @@ pub fn handle(
                     save_market_order_meta(snap, new_oid, MarketOrderMeta {
                         range: 32767, duration: duration_days, issue_unix: now_unix, order_state: None, account_key: None, final_vol_remaining: None, closed_unix: None,
                     });
-                    Ok((new_oid, false, broker_fee, total_tax, rem_vault, career_fills))
+                    Ok((new_oid, false, broker_fee, total_tax, rem_vault, career_fills, vault_tx_opt))
                 });
 
                 return match res {
-                    Ok((oid, filled_imm, broker_fee, sales_tax, rem_vault, career_fills)) => {
+                    Ok((oid, filled_imm, broker_fee, sales_tax, rem_vault, career_fills, vault_tx_opt)) => {
+                        if let Some((user_id, tx_id, delta, balance_after)) = vault_tx_opt {
+                            crate::services::quasar_payment_store::publish_plex_balance_changed_notice(
+                                &ctx.quasar_gateway,
+                                user_id,
+                                tx_id,
+                                delta,
+                                balance_after,
+                                now_unix,
+                            );
+                        }
                         for (b_id, s_id, tid, gross) in career_fills {
                             crate::services::quasar_career_goals::record_market_fill_career_goals(
                                 ctx, b_id, s_id, tid, gross,

@@ -640,3 +640,442 @@ fn sweep_expired_order_notifications_and_handle_edge_mutants() {
         PyRep::None
     );
 }
+
+fn decode_balance_changed_notice_cents(
+    notice: &eve_proto::quasar::EvePublicNotice,
+) -> (i64, i64) {
+    use eve_proto::quasar::{decode_zigzag64, WireMessage};
+
+    let payload = notice.payload.as_ref().expect("BalanceChangedNotice payload");
+    assert!(
+        payload.type_url.ends_with("BalanceChangedNotice"),
+        "expected BalanceChangedNotice, got {}",
+        payload.type_url
+    );
+    let notice_wm = WireMessage::decode(&payload.value).expect("decode BalanceChangedNotice");
+    let attr_bytes = notice_wm
+        .fields
+        .iter()
+        .find(|f| f.field_number == 2)
+        .and_then(|f| f.value.as_bytes())
+        .expect("BalanceChangedNotice.attributes");
+    let attr_wm = WireMessage::decode(attr_bytes).expect("decode Attributes");
+    let amt_bytes = attr_wm
+        .fields
+        .iter()
+        .find(|f| f.field_number == 2)
+        .and_then(|f| f.value.as_bytes())
+        .expect("Attributes.amount_transferred");
+    let amt_wm = WireMessage::decode(amt_bytes).expect("decode amount_transferred");
+    let amt_cents = decode_zigzag64(amt_wm.fields[0].value.as_varint().expect("amount_cents"));
+    let bal_bytes = attr_wm
+        .fields
+        .iter()
+        .find(|f| f.field_number == 3)
+        .and_then(|f| f.value.as_bytes())
+        .expect("Attributes.resulting_balance");
+    let bal_wm = WireMessage::decode(bal_bytes).expect("decode resulting_balance");
+    let bal_cents = decode_zigzag64(bal_wm.fields[0].value.as_varint().expect("balance_cents"));
+    (amt_cents, bal_cents)
+}
+
+fn parse_item_change_notifications(
+    notifs: &[crate::router::cache_notifications::PendingMachoNotification],
+) -> Vec<(i64, u32, i64, i64, i64, Vec<(i64, i64)>)> {
+    notifs
+        .iter()
+        .filter(|n| n.event == "OnItemChange")
+        .filter_map(|n| {
+            let row = n.args.first()?;
+            let iid = row.dbrow_get("itemID")?.as_i64()?;
+            let tid = row.dbrow_get("typeID")?.as_i64()? as u32;
+            let loc = row.dbrow_get("locationID")?.as_i64()?;
+            let flag = row.dbrow_get("flagID")?.as_i64()?;
+            let qty = row.dbrow_get("quantity")?.as_i64()?;
+            let PyRep::Dict(entries) = n.args.get(1)? else {
+                return None;
+            };
+            let cols = entries
+                .iter()
+                .filter_map(|(k, v)| Some((k.as_i64()?, v.as_i64()?)))
+                .collect();
+            Some((iid, tid, loc, flag, qty, cols))
+        })
+        .collect()
+}
+
+#[test]
+fn issue_1630_place_plex_sell_order_prefers_hangar_over_vault_and_emits_item_change() {
+    let ctx = test_ctx();
+    let char_id = 90_000_001_i64;
+    let buyer_id = 90_000_002_i64;
+    let corp_id = ctx.db.with_snapshot(|s| s.characters[&char_id].corporation_id);
+    let mut sess = jita_session(char_id, corp_id);
+    let kw = HashMap::new();
+    let now = ctx.now_unix();
+
+    let uid = ctx.db.with_mut_snapshot(|s| {
+        s.market_orders.clear();
+        s.items.retain(|_, i| i.type_id != PLEX_TYPE_ID);
+        s.quasar_commerce.plex_tx_logs.clear();
+
+        let cur = s.plex_vault_balance(char_id);
+        let _ = s.adjust_plex_vault(char_id, 50_000 - cur);
+        if let Some(ch) = s.characters.get_mut(&char_id) {
+            ch.balance = IskCents::from_isk(1_000_000_000);
+        }
+
+        let mut buyer = s.characters[&char_id].clone();
+        buyer.character_id = buyer_id;
+        buyer.user_id = 2;
+        buyer.balance = IskCents::from_isk(500_000_000);
+        s.characters.insert(buyer_id, buyer);
+
+        s.market_orders.insert(
+            961_001,
+            MarketOrderRecord {
+                order_id: 961_001,
+                owner_id: buyer_id,
+                station_id: JITA_STATION_ID,
+                region_id: THE_FORGE_REGION_ID,
+                type_id: PLEX_TYPE_ID,
+                is_bid: true,
+                price: IskCents::from_isk(4_700_000),
+                vol_entered: 100,
+                vol_remaining: 100,
+                min_volume: 1,
+                is_npc: false,
+                escrow: IskCents::from_isk(470_000_000),
+            },
+        );
+        save_market_order_meta(
+            s,
+            961_001,
+            MarketOrderMeta {
+                range: 32_767,
+                duration: 90,
+                issue_unix: now,
+                order_state: None,
+                account_key: None,
+                final_vol_remaining: None,
+                closed_unix: None,
+            },
+        );
+
+        s.characters[&char_id].user_id
+    });
+    ctx.db
+        .acquire_online_lock(uid, sess.session_id, Some(char_id), true, now)
+        .expect("online lock");
+    let mut notice_rx = ctx.quasar_gateway.subscribe_session(&sess, vec![], now);
+
+    // 1. Live V24 reproduction: WithdrawPlexFromVault(100, Jita, 'VaultToMarket', 4) -> PlacePlexSellOrder(100)
+    //    while remaining Vault (49_900) >= sell quantity (100).
+    crate::services::wallet_ledger::handle(
+        &ctx,
+        &mut sess,
+        "invbroker",
+        "WithdrawPlexFromVault",
+        &[
+            PyRep::Integer(100),
+            PyRep::Integer(JITA_STATION_ID),
+            PyRep::String("VaultToMarket".into()),
+            PyRep::Integer(4),
+        ],
+        &kw,
+    )
+    .unwrap()
+    .expect("WithdrawPlexFromVault 100");
+    let hid_full = ctx.db.with_snapshot(|s| {
+        assert_eq!(s.plex_vault_balance(char_id), 49_900);
+        assert_eq!(s.quasar_commerce.plex_tx_logs.len(), 1);
+        s.items
+            .values()
+            .find(|i| {
+                i.owner_id == char_id
+                    && i.location_id == JITA_STATION_ID
+                    && i.flag == InventoryFlag::Hangar
+                    && i.type_id == PLEX_TYPE_ID
+            })
+            .expect("withdrawn hangar PLEX stack")
+            .item_id
+    });
+    let _ = ctx.drain_notifications_for_char(char_id);
+
+    let full_res = handle(
+        &ctx,
+        &mut sess,
+        "marketProxy",
+        "PlacePlexSellOrder",
+        &[PyRep::Real(4_700_000.0), PyRep::Integer(100), PyRep::Integer(90)],
+        &kw,
+    )
+    .unwrap()
+    .expect("PlacePlexSellOrder consuming full hangar stack");
+    assert_eq!(full_res.dict_get("filledImmediately"), Some(&PyRep::Bool(true)));
+    assert_eq!(
+        full_res.dict_get("plexRemainingVault"),
+        Some(&PyRep::Integer(49_900))
+    );
+    ctx.db.with_snapshot(|s| {
+        assert_eq!(
+            s.plex_vault_balance(char_id),
+            49_900,
+            "Vault must NOT be double-deducted when hangar PLEX covers the order"
+        );
+        assert!(
+            !s.items.contains_key(&hid_full),
+            "Withdrawn hangar PLEX stack must be consumed (no orphaned stack)"
+        );
+        assert_eq!(
+            s.quasar_commerce.plex_tx_logs.len(),
+            1,
+            "Hangar sale must not log an extra Vault debit"
+        );
+    });
+    assert!(
+        notice_rx.try_recv().is_err(),
+        "Hangar PLEX sale must not emit BalanceChangedNotice"
+    );
+    let full_item_notifs = parse_item_change_notifications(&ctx.drain_notifications_for_char(char_id));
+    assert_eq!(full_item_notifs.len(), 1, "expected 1 OnItemChange tombstone: {full_item_notifs:?}");
+    assert_eq!(full_item_notifs[0].0, hid_full);
+    assert_eq!(full_item_notifs[0].1, PLEX_TYPE_ID);
+    assert_eq!(full_item_notifs[0].2, 6, "full consume must emit locJunkyard=6 tombstone");
+    assert_eq!(full_item_notifs[0].3, 0);
+    assert_eq!(full_item_notifs[0].4, 0);
+    assert!(full_item_notifs[0].5.contains(&(3, JITA_STATION_ID)));
+    assert!(full_item_notifs[0].5.contains(&(4, InventoryFlag::Hangar as i64)));
+    assert!(full_item_notifs[0].5.contains(&(9, 100)));
+
+    // 2. Partial hangar consumption: Withdraw 150 -> PlacePlexSellOrder(50) leaves 100 in hangar,
+    //    Vault stays 49_750, and OnItemChange reports ixStackSize(9) = 150.
+    crate::services::wallet_ledger::handle(
+        &ctx,
+        &mut sess,
+        "invbroker",
+        "WithdrawPlexFromVault",
+        &[
+            PyRep::Integer(150),
+            PyRep::Integer(JITA_STATION_ID),
+            PyRep::String("VaultToMarket".into()),
+            PyRep::Integer(4),
+        ],
+        &kw,
+    )
+    .unwrap()
+    .expect("WithdrawPlexFromVault 150");
+    let hid_part = ctx.db.with_snapshot(|s| {
+        assert_eq!(s.plex_vault_balance(char_id), 49_750);
+        s.items
+            .values()
+            .find(|i| {
+                i.owner_id == char_id
+                    && i.location_id == JITA_STATION_ID
+                    && i.flag == InventoryFlag::Hangar
+                    && i.type_id == PLEX_TYPE_ID
+            })
+            .expect("partial hangar PLEX stack")
+            .item_id
+    });
+    let _ = ctx.drain_notifications_for_char(char_id);
+
+    let part_res = handle(
+        &ctx,
+        &mut sess,
+        "marketProxy",
+        "PlacePlexSellOrder",
+        &[PyRep::Real(4_800_000.0), PyRep::Integer(50), PyRep::Integer(90)],
+        &kw,
+    )
+    .unwrap()
+    .expect("PlacePlexSellOrder partial hangar consume");
+    assert_eq!(part_res.dict_get("filledImmediately"), Some(&PyRep::Bool(false)));
+    assert_eq!(
+        part_res.dict_get("plexRemainingVault"),
+        Some(&PyRep::Integer(49_750))
+    );
+    ctx.db.with_snapshot(|s| {
+        assert_eq!(s.plex_vault_balance(char_id), 49_750);
+        assert_eq!(s.items[&hid_part].quantity, 100);
+        assert_eq!(s.quasar_commerce.plex_tx_logs.len(), 2);
+    });
+    assert!(notice_rx.try_recv().is_err());
+    let part_item_notifs = parse_item_change_notifications(&ctx.drain_notifications_for_char(char_id));
+    assert_eq!(part_item_notifs.len(), 1, "expected 1 partial OnItemChange: {part_item_notifs:?}");
+    assert_eq!(part_item_notifs[0].0, hid_part);
+    assert_eq!(part_item_notifs[0].2, JITA_STATION_ID);
+    assert_eq!(part_item_notifs[0].3, InventoryFlag::Hangar as i64);
+    assert_eq!(part_item_notifs[0].4, 100);
+    assert_eq!(part_item_notifs[0].5, vec![(9, 150)]);
+
+    // 3. Negative rollback: duration=0 ImmediateOrderUnfilled must roll back hangar consumption with zero OnItemChange.
+    let imm_err = handle(
+        &ctx,
+        &mut sess,
+        "marketProxy",
+        "PlacePlexSellOrder",
+        &[PyRep::Real(4_800_000.0), PyRep::Integer(40), PyRep::Integer(0)],
+        &kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(imm_err.code, "ImmediateOrderUnfilled");
+    ctx.db.with_snapshot(|s| {
+        assert_eq!(s.items[&hid_part].quantity, 100);
+        assert_eq!(s.plex_vault_balance(char_id), 49_750);
+    });
+    assert!(parse_item_change_notifications(&ctx.drain_notifications_for_char(char_id)).is_empty());
+
+    // 4. Negative: locked hangar PLEX stack is not sellable when Vault < quantity.
+    ctx.db.with_mut_snapshot(|s| {
+        let cur = s.plex_vault_balance(char_id);
+        let _ = s.adjust_plex_vault(char_id, -cur);
+        s.items.get_mut(&hid_part).unwrap().flag = InventoryFlag::Locked;
+    });
+    let locked_err = handle(
+        &ctx,
+        &mut sess,
+        "marketProxy",
+        "PlacePlexSellOrder",
+        &[PyRep::Real(4_800_000.0), PyRep::Integer(40), PyRep::Integer(90)],
+        &kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(locked_err.code, "InsufficientPlexBalance");
+    ctx.db.with_snapshot(|s| {
+        assert_eq!(s.items[&hid_part].quantity, 100);
+    });
+    assert!(parse_item_change_notifications(&ctx.drain_notifications_for_char(char_id)).is_empty());
+}
+
+#[test]
+fn issue_1630_place_plex_sell_order_falls_back_to_vault_with_tx_log_and_balance_notice() {
+    let ctx = test_ctx();
+    let char_id = 90_000_001_i64;
+    let corp_id = ctx.db.with_snapshot(|s| s.characters[&char_id].corporation_id);
+    let mut sess = jita_session(char_id, corp_id);
+    let kw = HashMap::new();
+    let now = ctx.now_unix();
+
+    let uid = ctx.db.with_mut_snapshot(|s| {
+        s.market_orders.clear();
+        s.items.retain(|_, i| i.type_id != PLEX_TYPE_ID);
+        s.quasar_commerce.plex_tx_logs.clear();
+        let cur = s.plex_vault_balance(char_id);
+        let _ = s.adjust_plex_vault(char_id, 500 - cur);
+        if let Some(ch) = s.characters.get_mut(&char_id) {
+            ch.balance = IskCents::from_isk(1_000_000_000);
+        }
+        s.characters[&char_id].user_id
+    });
+    ctx.db
+        .acquire_online_lock(uid, sess.session_id, Some(char_id), true, now)
+        .expect("online lock");
+    let mut notice_rx = ctx.quasar_gateway.subscribe_session(&sess, vec![], now);
+    let _ = ctx.drain_notifications_for_char(char_id);
+
+    // 1. 0 hangar PLEX -> deducts 100 from Vault, logs plex_tx_logs, publishes BalanceChangedNotice.
+    let res_direct = handle(
+        &ctx,
+        &mut sess,
+        "marketProxy",
+        "PlacePlexSellOrder",
+        &[PyRep::Real(5_000_000.0), PyRep::Integer(100), PyRep::Integer(90)],
+        &kw,
+    )
+    .unwrap()
+    .expect("direct Vault PlacePlexSellOrder");
+    assert_eq!(res_direct.dict_get("plexRemainingVault"), Some(&PyRep::Integer(400)));
+    ctx.db.with_snapshot(|s| {
+        assert_eq!(s.plex_vault_balance(char_id), 400);
+        assert_eq!(s.quasar_commerce.plex_tx_logs.len(), 1);
+        let log = &s.quasar_commerce.plex_tx_logs[0];
+        assert_eq!(log.user_id, uid);
+        assert_eq!(log.amount, -100);
+        assert_eq!(log.balance_after, 400);
+        assert_eq!(log.description, "Market PLEX Sell Order");
+    });
+    let n1 = notice_rx.try_recv().expect("BalanceChangedNotice published for direct Vault sell");
+    assert_eq!(decode_balance_changed_notice_cents(&n1), (-10_000, 40_000));
+    assert!(parse_item_change_notifications(&ctx.drain_notifications_for_char(char_id)).is_empty());
+
+    // 2. Undersized (40) + locked (100) hangar stacks are skipped -> falls back to Vault (400 -> 300).
+    let (small_id, locked_id) = (961_501_i64, 961_502_i64);
+    ctx.db.with_mut_snapshot(|s| {
+        s.items.insert(
+            small_id,
+            InventoryItemRecord {
+                item_id: small_id,
+                type_id: PLEX_TYPE_ID,
+                owner_id: char_id,
+                location_id: JITA_STATION_ID,
+                flag: InventoryFlag::Hangar,
+                quantity: 40,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        s.items.insert(
+            locked_id,
+            InventoryItemRecord {
+                item_id: locked_id,
+                type_id: PLEX_TYPE_ID,
+                owner_id: char_id,
+                location_id: JITA_STATION_ID,
+                flag: InventoryFlag::Locked,
+                quantity: 100,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+    let _ = ctx.drain_notifications_for_char(char_id);
+
+    let res_fallback = handle(
+        &ctx,
+        &mut sess,
+        "marketProxy",
+        "PlacePlexSellOrder",
+        &[PyRep::Real(5_000_000.0), PyRep::Integer(100), PyRep::Integer(90)],
+        &kw,
+    )
+    .unwrap()
+    .expect("Vault fallback when hangar lacks sellable >= qty stack");
+    assert_eq!(res_fallback.dict_get("plexRemainingVault"), Some(&PyRep::Integer(300)));
+    ctx.db.with_snapshot(|s| {
+        assert_eq!(s.items[&small_id].quantity, 40);
+        assert_eq!(s.items[&locked_id].quantity, 100);
+        assert_eq!(s.plex_vault_balance(char_id), 300);
+        assert_eq!(s.quasar_commerce.plex_tx_logs.len(), 2);
+        assert_eq!(s.quasar_commerce.plex_tx_logs[1].amount, -100);
+        assert_eq!(s.quasar_commerce.plex_tx_logs[1].balance_after, 300);
+    });
+    let n2 = notice_rx.try_recv().expect("BalanceChangedNotice on Vault fallback");
+    assert_eq!(decode_balance_changed_notice_cents(&n2), (-10_000, 30_000));
+    assert!(parse_item_change_notifications(&ctx.drain_notifications_for_char(char_id)).is_empty());
+
+    // 3. Negative rollback: InsufficientFunds for broker fee must not debit Vault, log tx, or publish notice.
+    ctx.db.with_mut_snapshot(|s| {
+        s.characters.get_mut(&char_id).unwrap().balance = IskCents(0);
+    });
+    let fee_err = handle(
+        &ctx,
+        &mut sess,
+        "marketProxy",
+        "PlacePlexSellOrder",
+        &[PyRep::Real(5_000_000.0), PyRep::Integer(50), PyRep::Integer(90)],
+        &kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(fee_err.code, "InsufficientFunds");
+    ctx.db.with_snapshot(|s| {
+        assert_eq!(s.plex_vault_balance(char_id), 300);
+        assert_eq!(s.quasar_commerce.plex_tx_logs.len(), 2);
+    });
+    assert!(notice_rx.try_recv().is_err());
+}
