@@ -5019,20 +5019,21 @@ def _coerce_finite_float(val):
 
 def _read_godma_attr(obj, state_mgr, dogma_loc, item_id, attr_name, attr_id=None):
     """Safely read a dogma attribute from a godma item, stateManager, or clientDogmaLocation."""
-    if obj is not None:
-        try:
-            val = _coerce_finite_float(getattr(obj, attr_name, None))
-        except Exception:
-            val = None
-        if val is not None:
-            return val
-    if state_mgr is not None and item_id is not None and hasattr(state_mgr, "GetAttribute"):
-        try:
-            val = _coerce_finite_float(state_mgr.GetAttribute(item_id, attr_name))
+    if attr_name:
+        if obj is not None:
+            try:
+                val = _coerce_finite_float(getattr(obj, attr_name, None))
+            except Exception:
+                val = None
             if val is not None:
                 return val
-        except Exception:
-            pass
+        if state_mgr is not None and item_id is not None and hasattr(state_mgr, "GetAttribute"):
+            try:
+                val = _coerce_finite_float(state_mgr.GetAttribute(item_id, attr_name))
+                if val is not None:
+                    return val
+            except Exception:
+                pass
     if dogma_loc is not None and item_id is not None and attr_id is not None:
         for meth_n in ("GetAccurateAttributeValue", "GetAttributeValue"):
             fn = getattr(dogma_loc, meth_n, None)
@@ -5751,7 +5752,7 @@ _V24_SERVICE_MODULE_TYPE_NAMES = {
 }
 _XLARGE_CITADEL_TYPES = frozenset((35834, 40340))
 _DOCKABLE_STRUCTURE_GROUPS = frozenset((1657, 1404, 1406, 4644))
-_NON_DOCKABLE_STRUCTURE_TYPES = frozenset((35840, 35841, 37534, 81826, 2233, 3962, 46363, 46364, 32226))
+_NON_DOCKABLE_STRUCTURE_TYPES = frozenset((35840, 35841, 37534, 81826, 2233, 3962, 46363, 46364, 32226, 32458, 81080, 85230))
 
 
 def _is_player_corp_id(corp_id):
@@ -5928,8 +5929,20 @@ def _normalize_structure_record(raw_rec, fallback_sid=None):
     if tid is not None and tid > 0:
         out["type_id"] = tid
     gid = _coerce_optional_int(_extract_structure_field(raw_rec, "groupID", "group_id"))
+    cat_id = _coerce_optional_int(_extract_structure_field(raw_rec, "categoryID", "category_id"))
+    if tid is not None and tid > 0 and (gid is None or gid <= 0 or cat_id is None or cat_id <= 0):
+        try:
+            import evetypes as _st_evetypes
+            if (gid is None or gid <= 0) and hasattr(_st_evetypes, "GetGroupID"):
+                gid = _coerce_optional_int(_st_evetypes.GetGroupID(tid))
+            if (cat_id is None or cat_id <= 0) and hasattr(_st_evetypes, "GetCategoryID"):
+                cat_id = _coerce_optional_int(_st_evetypes.GetCategoryID(tid))
+        except Exception:
+            _clear_py2_exc()
     if gid is not None and gid > 0:
         out["group_id"] = gid
+    if cat_id is not None and cat_id > 0:
+        out["category_id"] = cat_id
     oid = _coerce_optional_int(_extract_structure_field(raw_rec, "ownerID", "owner_id", "corpID", "corp_id"))
     if oid is not None and oid > 0:
         out["owner_id"] = oid
@@ -5986,6 +5999,9 @@ def _normalize_structure_record(raw_rec, fallback_sid=None):
             if mname:
                 online_svc_set.add(mname)
     if online_svc_set is not None:
+        if "cloning" in online_svc_set or "medical" in online_svc_set:
+            online_svc_set.add("cloning")
+            online_svc_set.add("medical")
         out["online_services"] = sorted(online_svc_set)
     rig_raw = _coerce_optional_int(_extract_structure_field(raw_rec, "rigSize", "rig_size"))
     if rig_raw is not None and rig_raw > 0:
@@ -6114,7 +6130,7 @@ def _collect_cached_structures_and_corp_state(sm, sess_dict, bp_structs):
             if "docking_allowed" not in srec and srec.get("structure_id") is not None:
                 st_sys = _coerce_optional_int(srec.get("solar_system_id"))
                 same_sys_ok = (st_sys == cur_sys_i) or (
-                    st_sys is None and (srec.get("structure_id") == cur_sid or srec.get("in_space") is True)
+                    st_sys is None and (srec.get("structure_id") == cur_sid or srec.get("on_grid_ball") is True)
                 )
                 if same_sys_ok and _is_dockable_structure_kind(srec):
                     srec["docking_allowed"] = bool(srec["structure_id"] in dockable_set)
@@ -6130,7 +6146,7 @@ def _collect_cached_structures_and_corp_state(sm, sess_dict, bp_structs):
         is_xl = (stid in _XLARGE_CITADEL_TYPES) or (sgrp == 1657 and srig == 4)
         same_sys_xl = cur_sys_i is not None and (
             st_sys == cur_sys_i
-            or (st_sys is None and (srec.get("structure_id") == cur_sid or srec.get("in_space") is True))
+            or (st_sys is None and (srec.get("structure_id") == cur_sid or srec.get("on_grid_ball") is True))
         )
         if (
             is_xl
@@ -6378,13 +6394,13 @@ def _get_state_snapshot(sm):
                         dy_c = b_xyz_r[1] - ego_xyz[1]
                         dz_c = b_xyz_r[2] - ego_xyz[2]
                         ball_entry["center_distance_m"] = round(math.sqrt(dx_c * dx_c + dy_c * dy_c + dz_c * dz_c), 1)
-                        if b_xyz_r[3] > 0.0:
-                            ball_entry["radius_m"] = round(b_xyz_r[3], 1)
+                        ball_entry["radius_m"] = round(b_xyz_r[3], 1)
                     if b_cat == 65 or b_tid in (2233, 3962):
                         s_norm = _normalize_structure_record(slim, fallback_sid=bid_int)
                         if s_norm is not None:
                             s_norm["solar_system_id"] = int(sess_dict["solarsystemid"])
                             s_norm["in_space"] = True
+                            s_norm["on_grid_ball"] = True
                             if "state" in s_norm:
                                 ball_entry["state"] = s_norm["state"]
                             if "state_id" in s_norm:

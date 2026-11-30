@@ -10324,13 +10324,14 @@ class TestHookTrack3dStructureAndDeployTelemetry(unittest.TestCase):
             self.assertNotIn("docking_allowed", cur_rec)
             self.assertEqual(cur_rec["online_services"], ["market"])
 
-        # BF-1539-T3D-R3-01, R3-04 & R4-03: KeyVal dockableStructures/currentStructure never stamps FLEX/off-system/None, off-system/no-sys Keepstar stays excluded from xlarge_citadel_ids_in_system, and non-ASCII/raising services never crash
+        # BF-1539-T3D-R3-01..R5-02 + P2: KeyVal dockableStructures/currentStructure never stamps FLEX/off-system/None/Equinox, inSpace=True without solarSystemID stays out of xlarge_citadel_ids_in_system, service 10/35894 emits medical+cloning end-to-end, _read_godma_attr handles None attr_name, and non-ASCII/raising services never crash
         flex_sid = 1001000007777
         other_sys_sid = 1001000008888
         ok_sys_sid = 1001000006666
         none_dock_sid = 1001000009998
         nosys_ks_sid = 1001000009999
-        kv_cur = types.SimpleNamespace(structureID=ok_sys_sid, typeID=35832, groupID=1657, solarSystemID=30004759, powerState="NotOperational\u00e9", state="NoCore", services={5: 1})
+        equinox_skyhook_sid = 1001000009997
+        kv_cur = types.SimpleNamespace(structureID=ok_sys_sid, typeID=35832, groupID=1657, solarSystemID=30004759, powerState="NotOperational\u00e9", state="ShieldVulnerable", quantumCoreInstalled=True, services={10: 1}, onlineServiceTypeIDs=[35894])
         class _RaisingPropSvc(object):
             @property
             def corporation(self):
@@ -10342,7 +10343,8 @@ class TestHookTrack3dStructureAndDeployTelemetry(unittest.TestCase):
                         flex_sid: {"structureID": flex_sid, "typeID": 35841, "groupID": 2017, "solarSystemID": 30004759, "state": "ShieldVulnerable"},
                         other_sys_sid: {"structureID": other_sys_sid, "typeID": 35832, "groupID": 1657, "solarSystemID": 30000144, "state": "ShieldVulnerable"},
                         ok_sys_sid: {"structureID": ok_sys_sid, "typeID": 35832, "groupID": 1657, "solarSystemID": 30004759, "state": "ShieldVulnerable"},
-                        nosys_ks_sid: {"structureID": nosys_ks_sid, "typeID": 35834, "groupID": 1657, "rigSize": 4, "state": "ShieldVulnerable"},
+                        nosys_ks_sid: {"structureID": nosys_ks_sid, "typeID": 35834, "groupID": 1657, "rigSize": 4, "inSpace": True, "state": "ShieldVulnerable"},
+                        equinox_skyhook_sid: {"structureID": equinox_skyhook_sid, "typeID": 81080, "solarSystemID": 30004759, "inSpace": True, "state": "ShieldVulnerable"},
                     },
                     dockableStructures={30004759: {ok_sys_sid: types.SimpleNamespace(structureID=ok_sys_sid), none_dock_sid: None}},
                 ),
@@ -10363,10 +10365,40 @@ class TestHookTrack3dStructureAndDeployTelemetry(unittest.TestCase):
         self.assertTrue(st_r3["dockable_structures_loaded"])
         self.assertEqual(st_r3["dockable_structure_ids"], [ok_sys_sid])
         self.assertTrue(st_r3["structures_by_id"][str(ok_sys_sid)]["docking_allowed"])
+        self.assertEqual(st_r3["structures_by_id"][str(ok_sys_sid)]["online_services"], ["cloning", "medical"])
         self.assertNotIn("docking_allowed", st_r3["structures_by_id"][str(flex_sid)])
         self.assertNotIn("docking_allowed", st_r3["structures_by_id"][str(other_sys_sid)])
+        self.assertNotIn("docking_allowed", st_r3["structures_by_id"][str(equinox_skyhook_sid)])
         self.assertNotIn(nosys_ks_sid, st_r3["xlarge_citadel_ids_in_system"])
         self.assertEqual(st_r3["structures_by_id"][str(ok_sys_sid)]["power_state"], "NotOperational\u00e9")
+        # End-to-end hook -> oracle verification for R5-01 (service 6 medical on 35894) & R5-02 (Equinox Skyhook 81080) & P2 #1 (_read_godma_attr)
+        import playtester as _playtester
+        for med_err in ("StructureServiceAccessDenied", "StructureServiceUnavailable"):
+            self.assertFalse(
+                _playtester.PlaytesterBugOracle.is_expected_user_error(
+                    {"service": "structureSettings", "method": "CharacterCheckService", "args": f"({ok_sys_sid}, 6)", "error": f"UserError('{med_err}', {{}})"},
+                    "",
+                    ui_state=snap_r3,
+                )
+            )
+        self.assertFalse(
+            _playtester.PlaytesterBugOracle.is_expected_user_error(
+                {"service": "structureDocking", "method": "Dock", "args": f"({equinox_skyhook_sid},)", "error": "UserError('StructureDockingDenied', {})"},
+                "",
+                ui_state=snap_r3,
+            )
+        )
+        self.assertTrue(
+            _playtester.PlaytesterBugOracle.is_expected_user_error(
+                {"service": "structureDocking", "method": "Dock", "args": f"({equinox_skyhook_sid},)", "error": "UserError('NotDockable', {})"},
+                "",
+                ui_state=snap_r3,
+            )
+        )
+        class _FakeDLoc(object):
+            def GetAttributeValue(self, iid, aid):
+                return 1 if aid == 5701 else None
+        self.assertEqual(hook._read_godma_attr(object(), object(), _FakeDLoc(), 99, None, 5701), 1.0)
 
 
 if __name__ == "__main__":

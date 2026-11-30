@@ -11222,9 +11222,11 @@ class PlaytesterBugOracle:
     _REFINERY_STRUCTURE_TYPES = frozenset((35835, 35836, 81826))
     _DOCKABLE_STRUCTURE_GROUPS = frozenset((1657, 1404, 1406, 4644))
     _NON_DOCKABLE_STRUCTURE_TYPES = frozenset(
-        (35840, 35841, 37534, 81826, 2233, 3962, 46363, 46364, 32226)
+        (35840, 35841, 37534, 81826, 2233, 3962, 46363, 46364, 32226, 32458, 81080, 85230)
     )
-    _NON_CORED_STRUCTURE_TYPES = frozenset((2233, 3962, 32458, 81080))
+    _NON_CORED_STRUCTURE_TYPES = frozenset(
+        (2233, 3962, 32226, 32458, 46363, 46364, 78260, 79172, 81080, 85230)
+    )
     _DESTROYED_STRUCTURE_STATE_CODES = frozenset((0,))
     _NON_DOCKABLE_STRUCTURE_STATES = frozenset(
         ("unanchored", "anchorvulnerable", "anchoring", "destroyed")
@@ -11480,6 +11482,7 @@ class PlaytesterBugOracle:
         merged: Dict[str, Any] = {}
         if isinstance(ball_rec, dict):
             merged["in_space"] = True
+            merged["on_grid_ball"] = True
             for bk in (
                 "type_id",
                 "group_id",
@@ -11519,7 +11522,7 @@ class PlaytesterBugOracle:
                     st_sys_m == cur_sys_m
                     or (
                         st_sys_m is None
-                        and (sid == cls._coerce_positive_int(sess.get("structureid")) or merged.get("in_space") is True or ball_rec is not None)
+                        and (sid == cls._coerce_positive_int(sess.get("structureid")) or merged.get("on_grid_ball") is True or ball_rec is not None)
                     )
                 )
             )
@@ -11558,10 +11561,12 @@ class PlaytesterBugOracle:
         if sess.get("stationid") or sess.get("structureid") or space.get("in_space") is not True:
             return False, None
 
-        _, type_id, group_id, category_id, disallow_hs, _, has_explicit_id = cls._resolve_deploy_item_info(ui_state, ctx)
         svc_low = str(ctx.get("service") or "").strip().lower()
         meth_low = str(ctx.get("method") or "").strip().lower()
         act_type = str((ctx.get("action") or {}).get("type") or "").strip().lower()
+        if meth_low and meth_low not in ("anchor", "anchorstructure", "deployitem", "deploy", "drop", "launchforcorporation"):
+            return False, None
+        _, type_id, group_id, category_id, disallow_hs, _, has_explicit_id = cls._resolve_deploy_item_info(ui_state, ctx)
         dep_entity = space.get("deployment_entity") if isinstance(space.get("deployment_entity"), dict) else {}
         dep_tid = cls._coerce_positive_int(dep_entity.get("type_id"))
         dep_matches_type = bool(
@@ -11629,6 +11634,9 @@ class PlaytesterBugOracle:
         space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
         if sess.get("stationid") or sess.get("structureid") or space.get("in_space") is not True:
             return False, None
+        meth_low = str(ctx.get("method") or "").strip().lower()
+        if meth_low and meth_low != "anchor":
+            return False, None
 
         corp_state = ui_state.get("corp_state") if isinstance(ui_state.get("corp_state"), dict) else {}
         corp_id = cls._coerce_positive_int(corp_state.get("corp_id") or sess.get("corpid"))
@@ -11669,6 +11677,9 @@ class PlaytesterBugOracle:
         sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
         space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
         if sess.get("stationid") or sess.get("structureid") or space.get("in_space") is not True:
+            return False, None
+        meth_low = str(ctx.get("method") or "").strip().lower()
+        if meth_low and meth_low != "anchor":
             return False, None
 
         _, type_id, group_id, _, _, rig_size, _ = cls._resolve_deploy_item_info(ui_state, ctx)
@@ -11719,7 +11730,7 @@ class PlaytesterBugOracle:
                 sid_rec = cls._coerce_positive_int(rec.get("structure_id") or rec.get("item_id"))
                 r_sys = cls._coerce_positive_int(rec.get("solar_system_id"))
                 same_sys_rec = (r_sys == cur_sys) or (
-                    r_sys is None and (rec.get("in_space") is True or (sid_rec is not None and sid_rec in ball_ids))
+                    r_sys is None and (rec.get("on_grid_ball") is True or (sid_rec is not None and sid_rec in ball_ids))
                 )
                 if not same_sys_rec:
                     continue
@@ -11743,7 +11754,7 @@ class PlaytesterBugOracle:
                         continue
                     x_sys = cls._coerce_positive_int(xrec.get("solar_system_id"))
                     same_sys_x = (x_sys == cur_sys) or (
-                        x_sys is None and (xrec.get("in_space") is True or xi in ball_ids)
+                        x_sys is None and (xrec.get("on_grid_ball") is True or xi in ball_ids)
                     )
                     if not same_sys_x:
                         continue
@@ -11828,7 +11839,7 @@ class PlaytesterBugOracle:
                 ):
                     return False, None
             else:
-                if category_id not in (None, 65) or svc_low == "posmgr":
+                if (meth_low and meth_low != "anchor") or category_id not in (None, 65) or svc_low == "posmgr":
                     return False, None
                 is_upwell_ctx = bool(
                     category_id == 65
@@ -11839,7 +11850,11 @@ class PlaytesterBugOracle:
                 if not is_upwell_ctx:
                     return False, None
         else:
-            if category_id not in (None, 22) or group_id in cls._NON_MOBILE_STRUCTURE_DEPLOY_GROUPS:
+            if (
+                (meth_low and meth_low not in ("anchorstructure", "deployitem", "deploy", "drop", "launchforcorporation"))
+                or category_id not in (None, 22)
+                or group_id in cls._NON_MOBILE_STRUCTURE_DEPLOY_GROUPS
+            ):
                 return False, None
             is_mobile_ctx = bool(
                 category_id == 22
@@ -12295,11 +12310,19 @@ class PlaytesterBugOracle:
                 st_sys == cur_sys
                 or (
                     st_sys is None
-                    and (sid == cls._coerce_positive_int(sess.get("structureid")) or st.get("in_space") is True)
+                    and (sid == cls._coerce_positive_int(sess.get("structureid")) or st.get("on_grid_ball") is True)
                 )
             )
         )
         dockable_kind = cls._is_structure_dockable_kind(st)
+        svc_online = (
+            True
+            if online_svcs is None
+            else any(
+                sa in online_svcs
+                for sa in (("cloning", "medical") if req_svc in ("cloning", "medical") else (req_svc,))
+            )
+        )
 
         if st.get("acl_denied") is True:
             precond = "structure_acl_denied"
@@ -12317,11 +12340,7 @@ class PlaytesterBugOracle:
             and not (st_low in cls._NON_DOCKABLE_STRUCTURE_STATES or st_id in cls._NON_DOCKABLE_STRUCTURE_STATE_CODES)
         ):
             precond = "structure_docking_acl_denied"
-        elif (
-            req_svc in cls._MODULE_BACKED_STRUCTURE_SERVICES
-            and online_svcs is not None
-            and req_svc not in online_svcs
-        ):
+        elif req_svc in cls._MODULE_BACKED_STRUCTURE_SERVICES and not svc_online:
             precond = "structure_service_not_online"
         elif (
             (not req_svc)

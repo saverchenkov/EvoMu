@@ -9477,6 +9477,136 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
             )
         )
 
+    def test_r5_findings_medical_equinox_and_non_deploy_rpcs(self):
+        # BF-1539-T3D-R5-01: Wire Standup Cloning Center I (services={10:1} -> online_services=['cloning']) ALSO satisfies SERVICE_MEDICAL (6)
+        cloning_wire_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759},
+            "structures_state": {
+                "structures_by_id": {
+                    "1001000001090": {
+                        "structure_id": 1001000001090,
+                        "type_id": 35832,
+                        "group_id": 1657,
+                        "solar_system_id": 30004759,
+                        "state": "ShieldVulnerable",
+                        "online_services": ["cloning"],
+                        "quantum_core_installed": True,
+                    }
+                }
+            },
+        }
+        for err_key in ("StructureServiceAccessDenied", "StructureServiceUnavailable"):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "structureSettings", "method": "CharacterCheckService", "args": "(1001000001090, 6)", "error": f"UserError('{err_key}', {{}})"},
+                    "",
+                    ui_state=cloning_wire_state,
+                )
+            )
+
+        # BF-1539-T3D-R5-02: Non-dockable Equinox types (32458/81080/85230) omitting group_id never synthesize docking_allowed=False; verify NotDockable & skip core requirement
+        for idx, tid in enumerate((32458, 81080, 85230)):
+            sid = 1001000002000 + idx
+            eq_state = {
+                "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                "space": {"in_space": True, "solar_system_id": 30004759},
+                "structures_state": {
+                    "solar_system_id": 30004759,
+                    "dockable_structures_loaded": True,
+                    "dockable_structure_ids": [],
+                    "structures_by_id": {
+                        str(sid): {"structure_id": sid, "type_id": tid, "solar_system_id": 30004759, "state": "ShieldVulnerable", "quantum_core_installed": False}
+                    },
+                },
+            }
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "structureDocking", "method": "Dock", "args": f"({sid},)", "error": "UserError('StructureDockingDenied', {})"},
+                    "",
+                    ui_state=eq_state,
+                )
+            )
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "structureControl", "method": "TakeControl", "args": f"({sid},)", "error": "UserError('QuantumCoreRequired', {})"},
+                    "",
+                    ui_state=eq_state,
+                )
+            )
+            self._assert_verified(
+                {"service": "structureDocking", "method": "Dock", "args": f"({sid},)", "error": "UserError('NotDockable', {})"},
+                eq_state,
+                expected_key="StructureNotDockable",
+            )
+
+        # BF-1539-T3D-R5-03: LockTarget (without action.item_id), CmdStop, and invbroker.Add/MultiAdd fail closed even when deployment_entity/category_id look deployable
+        non_deploy_state = {
+            "ts": 2000000.0,
+            "session": {"charid": 42, "corpid": 98000123, "solarsystemid": 30000142, "shipid": 2002},
+            "corp_state": {"corp_id": 98000123, "is_player_corp": True, "created_unix": 2000000 - 3600},
+            "space": {
+                "in_space": True,
+                "solar_system_id": 30000142,
+                "security_status": 0.9,
+                "deployment_min_distances": {"station_center_m": 10000.0, "gate_center_m": 10000.0},
+                "deployment_entity": {"is_deploying": True, "blocked": True, "type_id": 35834, "anchor_min_distances": {"station_center_m": 100000.0}},
+            },
+            "structures_state": {
+                "solar_system_id": 30000142,
+                "structures_by_id": {"1001000001001": {"structure_id": 1001000001001, "type_id": 35834, "group_id": 1657, "rig_size": 4, "solar_system_id": 30000142, "state": "ShieldVulnerable"}},
+            },
+            "inventory_state": {
+                "item_metadata_by_id": {
+                    "70001": {"type_id": 35834, "group_id": 1657, "category_id": 65, "rig_size": 4, "disallow_in_highsec": True},
+                    "70031": {"type_id": 33474, "group_id": 1246, "category_id": 22},
+                }
+            },
+        }
+        non_deploy_calls = (
+            ("beyonce", "LockTarget", "(50001,)", ("CantDeployBlocked", "TooCloseToStructureOrStation", "CorporationTooYoungToAnchor", "KeepstarPerSystemLimit")),
+            ("beyonce", "CmdStop", "()", ("CantDeployBlocked", "TooCloseToStructureOrStation", "CorporationTooYoungToAnchor", "KeepstarPerSystemLimit")),
+            ("invbroker", "Add", "(70001, 2002, 5)", ("CantDeployBlocked", "TooCloseToStructureOrStation", "CorporationTooYoungToAnchor", "KeepstarPerSystemLimit")),
+            ("invbroker", "MultiAdd", "([70031], 2002, 5)", ("CantDeployBlocked", "DeploymentTooCloseToGate")),
+        )
+        for svc, meth, args_s, errs in non_deploy_calls:
+            for e_key in errs:
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": svc, "method": meth, "args": args_s, "error": f"UserError('{e_key}', {{}})"},
+                        "",
+                        ui_state=non_deploy_state,
+                    ),
+                    f"{svc}.{meth} falsely exempted {e_key}",
+                )
+
+        # P2 #2: Wire inSpace=True without solar_system_id or on_grid_ball/nearby_balls never acts as same-system proof
+        wire_in_space_nosys = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30004759},
+            "structures_state": {
+                "solar_system_id": 30004759,
+                "dockable_structures_loaded": True,
+                "dockable_structure_ids": [],
+                "structures_by_id": {
+                    "1001000003001": {"structure_id": 1001000003001, "type_id": 35834, "group_id": 1657, "rig_size": 4, "in_space": True, "docking_allowed": False, "state": "ShieldVulnerable"}
+                },
+            },
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDocking", "method": "Dock", "args": "(1001000003001,)", "error": "UserError('StructureDockingDenied', {})"},
+                "",
+                ui_state=wire_in_space_nosys,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDeployment", "method": "Anchor", "args": "(35834,)", "error": "UserError('KeepstarPerSystemLimit', {})"},
+                "",
+                ui_state=wire_in_space_nosys,
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
