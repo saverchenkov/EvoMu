@@ -974,11 +974,27 @@ async fn handle_fit_ships_v24_dofitmanyships_kwargs_multifit_stack_and_rename() 
             assert_eq!(cargo_ammo, 15);
         }
 
-        // Remaining hangar ammo reduced 50 -> 20; drones moved completely; guns/rigs consumed.
+        // Remaining hangar ammo reduced 50 -> 20; drones, guns, and rigs moved off the hangar floor.
         assert_eq!(snap.items.get(&ammo_id).map(|i| i.quantity), Some(20));
-        assert!(!snap.items.contains_key(&drones_id));
-        assert!(!snap.items.contains_key(&guns_id));
-        assert!(!snap.items.contains_key(&rigs_id));
+        assert!(!snap.items.values().any(|i| {
+            i.location_id == station_id
+                && (i.type_id == gun_tid || i.type_id == rig_tid || i.type_id == drone_tid)
+        }));
+        assert!(snap.items.get(&drones_id).is_some_and(|i| {
+            fitted_hulls.contains(&i.location_id)
+                && i.flag == InventoryFlag::DroneBay
+                && i.quantity == 2
+        }));
+        assert!(snap.items.get(&guns_id).is_some_and(|i| {
+            fitted_hulls.contains(&i.location_id)
+                && i.flag == InventoryFlag::HiSlot0
+                && i.singleton
+        }));
+        assert!(snap.items.get(&rigs_id).is_some_and(|i| {
+            fitted_hulls.contains(&i.location_id)
+                && i.flag == InventoryFlag::RigSlot0
+                && i.singleton
+        }));
     });
 }
 
@@ -1195,7 +1211,7 @@ async fn handle_fit_ships_v24_item_container_personal_alsc_and_corp_acl() {
                 ..Default::default()
             },
         );
-        crate::services::fitting_containers_ships_ops::set_container_password_snap(
+        crate::services::inventory_fitting::fitting_containers_ships_ops::set_container_password_snap(
             snap,
             personal_alsc,
             1,
@@ -1284,16 +1300,10 @@ async fn handle_fit_ships_v24_item_container_personal_alsc_and_corp_acl() {
             },
         );
 
-        let corp = eve_db::CorporationRecord {
-            corporation_id: corp_id,
-            name: "Fit Corp".into(),
-            ticker: "FITC".into(),
-            ceo_id: 96_999_001,
-            hq_station_id: Some(station_id),
-            members: std::collections::HashSet::from([char_id]),
-            member_roles: HashMap::from([(char_id, 0)]),
-            ..Default::default()
-        };
+        let mut corp = eve_db::CorporationRecord::new(corp_id, "Fit Corp", "FITC", 96_999_001);
+        corp.hq_station_id = Some(station_id);
+        corp.members = std::collections::HashSet::from([char_id]);
+        corp.member_roles = HashMap::from([(char_id, 0)]);
         snap.corporations.insert(corp_id, corp);
         if let Some(ch) = snap.characters.get_mut(&char_id) {
             ch.corporation_id = corp_id;
@@ -1391,7 +1401,7 @@ async fn handle_fit_ships_v24_item_container_personal_alsc_and_corp_acl() {
 
     // 3. Unlock personal ALSC -> pulls gun & splits ammo from ALSC, logs ALSCActionTake, ignores Hangar gun.
     ctx.db.with_mut_snapshot(|snap| {
-        crate::services::fitting_containers_ships_ops::set_container_unlocked_snap(
+        crate::services::inventory_fitting::fitting_containers_ships_ops::set_container_unlocked_snap(
             snap,
             personal_alsc,
             char_id,
@@ -1419,7 +1429,7 @@ async fn handle_fit_ships_v24_item_container_personal_alsc_and_corp_acl() {
             Some((station_id, InventoryFlag::Hangar))
         );
         let logs =
-            crate::services::fitting_containers_ships_ops::container_alsc_logs_snap(snap, personal_alsc);
+            crate::services::inventory_fitting::fitting_containers_ships_ops::container_alsc_logs_snap(snap, personal_alsc);
         assert!(logs.iter().any(|l| l.action == "ALSCActionTake" && l.actor_id == char_id));
     });
 
