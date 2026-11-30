@@ -217,7 +217,7 @@ pub struct NpcCombatEntity {
 }
 
 /// System-level NPC spawner and AI director.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct NpcSpawnManager {
     pub entities: HashMap<i64, NpcCombatEntity>,
     /// Tracks cleared spawn groups and their respawn cooldown timestamp: `(system_id, spawn_group_id) -> respawn_after_unix`.
@@ -229,6 +229,71 @@ pub struct NpcSpawnManager {
     belt_slot_respawn_timers: HashMap<(u32, u8, u32), u64>,
     /// Per-entity SDE combat profile & sub-tick weapon cooldown state (`#1396`).
     runtime: HashMap<i64, NpcRuntimeCombatState>,
+}
+
+impl NpcSpawnManager {
+    /// Returns `true` when all five internal tracking/cooldown maps are empty (`#1541`).
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entities.is_empty()
+            && self.respawn_timers.is_empty()
+            && self.clone_soldier_respawn_timers.is_empty()
+            && self.belt_slot_respawn_timers.is_empty()
+            && self.runtime.is_empty()
+    }
+
+    /// Merges any entries from `other` that are missing in `self` (taking the later cooldown timestamp).
+    pub(crate) fn merge_from(&mut self, other: NpcSpawnManager) {
+        for (id, entity) in other.entities {
+            self.entities.entry(id).or_insert(entity);
+        }
+        for (k, until) in other.respawn_timers {
+            self.respawn_timers
+                .entry(k)
+                .and_modify(|cur| *cur = (*cur).max(until))
+                .or_insert(until);
+        }
+        for (sys_id, until) in other.clone_soldier_respawn_timers {
+            self.clone_soldier_respawn_timers
+                .entry(sys_id)
+                .and_modify(|cur| *cur = (*cur).max(until))
+                .or_insert(until);
+        }
+        for (k, until) in other.belt_slot_respawn_timers {
+            self.belt_slot_respawn_timers
+                .entry(k)
+                .and_modify(|cur| *cur = (*cur).max(until))
+                .or_insert(until);
+        }
+        for (id, rt) in other.runtime {
+            self.runtime.entry(id).or_insert(rt);
+        }
+    }
+
+    /// Removes `ball_id` from both `entities` and `runtime`, returning the entity if tracked.
+    pub(crate) fn remove_tracked_entity(&mut self, ball_id: i64) -> Option<NpcCombatEntity> {
+        self.runtime.remove(&ball_id);
+        self.entities.remove(&ball_id)
+    }
+
+    /// Removes `npc_ball_id` and records a group respawn timer if its `spawn_group_id` is now empty.
+    /// Returns `None` if untracked, or `Some(faction_id.filter(|&f| f > 0))` when removed (`#1541`).
+    pub(crate) fn remove_entity_and_maybe_set_group_respawn(
+        &mut self,
+        sys_id: u32,
+        npc_ball_id: i64,
+        respawn_at: u64,
+    ) -> Option<Option<u32>> {
+        let removed = self.remove_tracked_entity(npc_ball_id)?;
+        let group_empty = !self
+            .entities
+            .values()
+            .any(|e| e.spawn_group_id == removed.spawn_group_id);
+        if group_empty {
+            self.respawn_timers
+                .insert((sys_id, removed.spawn_group_id), respawn_at);
+        }
+        Some((removed.faction_id > 0).then_some(removed.faction_id))
+    }
 }
 
 #[cfg(test)]
@@ -408,7 +473,12 @@ impl NpcSpawnManager {
         spawned_ball_ids
     }
 
-    fn insert_spawned_entity(&mut self, sde: &SdeRegistry, ball_id: i64, entity: NpcCombatEntity) {
+    pub(crate) fn insert_spawned_entity(
+        &mut self,
+        sde: &SdeRegistry,
+        ball_id: i64,
+        entity: NpcCombatEntity,
+    ) {
         let profile = resolve_npc_combat_profile(
             sde,
             entity.type_id,
@@ -439,10 +509,34 @@ impl NpcSpawnManager {
         mordu_alive: bool,
         officer_alive: bool,
     ) -> (Vec<(u32, eve_sde::NpcSpawnGroupInfo, DVec3)>, Vec<(u32, &'static str, u32, DVec3)>) {
-        let now_unix = ctx.now_unix();
+        self.plan_belt_rats_for_system_core(
+            &ctx.sde,
+            &ctx.mechanic_rng,
+            ctx.now_unix(),
+            sys_id,
+            drifter_alive,
+            rt_until_opt,
+            cs_alive,
+            mordu_alive,
+            officer_alive,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_belt_rats_for_system_core(
+        &mut self,
+        sde: &SdeRegistry,
+        mechanic_rng: &crate::rng::MechanicRng,
+        now_unix: u64,
+        sys_id: u32,
+        drifter_alive: bool,
+        rt_until_opt: Option<u64>,
+        cs_alive: bool,
+        mordu_alive: bool,
+        officer_alive: bool,
+    ) -> (Vec<(u32, eve_sde::NpcSpawnGroupInfo, DVec3)>, Vec<(u32, &'static str, u32, DVec3)>) {
         let min_type_in_group = |gid: u32, fallback: u32| {
-            ctx.sde
-                .types
+            sde.types
                 .values()
                 .filter(|t| t.group_id == gid)
                 .map(|t| t.type_id)
@@ -458,8 +552,7 @@ impl NpcSpawnManager {
             if !drifter_alive && !on_cd {
                 self.respawn_timers
                     .insert((sys_id, 500_024), now_unix.saturating_add(600));
-                let anchor_pos = ctx
-                    .sde
+                let anchor_pos = sde
                     .celestials_in_system(sys_id)
                     .first()
                     .map(|c| c.position + DVec3::new(15_000.0, 0.0, 0.0))
@@ -478,18 +571,17 @@ impl NpcSpawnManager {
             return (Vec::new(), Vec::new());
         }
 
-        let (belt_positions, gate_pos) = Self::belt_and_gate_anchors(&ctx.sde, sys_id);
+        let (belt_positions, gate_pos) = Self::belt_and_gate_anchors(sde, sys_id);
         if belt_positions.is_empty() {
             return (Vec::new(), Vec::new());
         }
 
-        let sys_sec = ctx
-            .sde
+        let sys_sec = sde
             .solar_systems
             .get(&sys_id)
             .map(|s| s.security_status as f64)
             .unwrap_or(0.5);
-        let reg_faction = regional_pirate_faction_id(ctx, sys_id);
+        let reg_faction = regional_pirate_faction_id_for_sde(sde, sys_id);
 
         let max_ship_class: u32 = if sys_sec >= 0.45 {
             2 // High-sec: Frigate
@@ -536,7 +628,7 @@ impl NpcSpawnManager {
             _ => "Guristas",
         };
         let filter_groups = |pred: &dyn Fn(&eve_sde::NpcSpawnGroupInfo) -> bool| -> Vec<u32> {
-            ctx.sde.npc_spawn_groups.iter().filter(|(_, g)| pred(g)).map(|(&gid, _)| gid).collect()
+            sde.npc_spawn_groups.iter().filter(|(_, g)| pred(g)).map(|(&gid, _)| gid).collect()
         };
         let mut candidate_groups = filter_groups(&|g| {
             is_eligible_belt_group(g)
@@ -557,10 +649,10 @@ impl NpcSpawnManager {
             });
         }
         if candidate_groups.is_empty() {
-            candidate_groups = ctx.sde.npc_spawn_groups.keys().copied().collect();
+            candidate_groups = sde.npc_spawn_groups.keys().copied().collect();
         }
         candidate_groups.sort_by_key(|&gid| {
-            ctx.sde.npc_spawn_groups.get(&gid).map_or(
+            sde.npc_spawn_groups.get(&gid).map_or(
                 (true, true, u32::MAX, u8::MAX, gid),
                 |g| (is_non_standard_belt_group(g), !g.group_name.starts_with("Asteroid "), g.ship_class, hull_rank(g), gid),
             )
@@ -571,14 +663,14 @@ impl NpcSpawnManager {
         };
         let cap_belt_squad = |sg: &eve_sde::NpcSpawnGroupInfo, limit: usize| -> eve_sde::NpcSpawnGroupInfo {
             let mut trimmed = sg.clone();
-            let is_cs = |tid: u32| ctx.sde.types.get(&tid).is_some_and(|x| x.name.contains("Clone Soldier"));
+            let is_cs = |tid: u32| sde.types.get(&tid).is_some_and(|x| x.name.contains("Clone Soldier"));
             // Strip Clone Soldier types before sorting/truncating so they never spawn as ordinary belt rats.
             if trimmed.npc_type_ids.iter().any(|&tid| !is_cs(tid)) {
                 trimmed.npc_type_ids.retain(|&tid| !is_cs(tid));
             }
             if trimmed.npc_type_ids.len() > limit {
                 trimmed.npc_type_ids.sort_by_key(|&tid| {
-                    let bounty = ctx.sde.types.get(&tid)
+                    let bounty = sde.types.get(&tid)
                         .and_then(|x| x.default_attributes.get(&eve_sde::attr_ids::ENTITY_KILL_BOUNTY).copied())
                         .unwrap_or(f64::MAX);
                     (bounty.max(0.0) as u64, tid)
@@ -602,7 +694,7 @@ impl NpcSpawnManager {
                 if belt_alive || self.is_belt_slot_on_cooldown(sys_id, idx as u8, group_id, now_unix) {
                     continue;
                 }
-                if let Some(sg) = ctx.sde.npc_spawn_groups.get(&group_id) {
+                if let Some(sg) = sde.npc_spawn_groups.get(&group_id) {
                     planned_groups.push((group_id, cap_belt_squad(sg, squad_limit(sg)), belt_pos));
                 }
             }
@@ -616,7 +708,7 @@ impl NpcSpawnManager {
                     let gate_group_id = candidate_groups[gate_idx];
                     let gate_alive = self.entities.values().any(|e| e.spawn_pos.distance(gate_pos) < 25_000.0);
                     if !gate_alive && !self.is_belt_slot_on_cooldown(sys_id, 3, gate_group_id, now_unix) {
-                        if let Some(sg) = ctx.sde.npc_spawn_groups.get(&gate_group_id) {
+                        if let Some(sg) = sde.npc_spawn_groups.get(&gate_group_id) {
                             planned_groups.push((gate_group_id, cap_belt_squad(sg, 1), gate_pos));
                         }
                     }
@@ -643,7 +735,7 @@ impl NpcSpawnManager {
                 || cs_alive;
             if !on_cooldown {
                 if let Some(cs_type_id) =
-                    clone_soldier_type_for_security_and_faction(&ctx.sde, sys_sec, reg_faction)
+                    clone_soldier_type_for_security_and_faction(sde, sys_sec, reg_faction)
                 {
                     special_specs.push((
                         cs_type_id,
@@ -663,7 +755,7 @@ impl NpcSpawnManager {
             if !mordu_cd {
                 self.respawn_timers
                     .insert((sys_id, 500_018), now_unix.saturating_add(300));
-                if ctx.mechanic_rng.roll(0.25) {
+                if mechanic_rng.roll(0.25) {
                     let mordu_grp: u32 = if sys_sec >= 0.30 {
                         1285 // Frigate Operative (Garmur)
                     } else if sys_sec >= 0.15 {
@@ -671,8 +763,7 @@ impl NpcSpawnManager {
                     } else {
                         1287 // Battleship Commander (Barghest)
                     };
-                    if let Some(mordu_tid) = ctx
-                        .sde
+                    if let Some(mordu_tid) = sde
                         .types
                         .values()
                         .filter(|t| t.group_id == mordu_grp)
@@ -705,7 +796,7 @@ impl NpcSpawnManager {
             } else {
                 0.20
             };
-            if ctx.mechanic_rng.roll(cmd_prob) {
+            if mechanic_rng.roll(cmd_prob) {
                 let cmd_grp: u32 = match (reg_faction, sys_sec >= 0.45, sys_sec >= 0.05) {
                     (500_011, true, _) => 789,
                     (500_011, false, true) => 790,
@@ -723,8 +814,7 @@ impl NpcSpawnManager {
                     (_, false, true) => 798,
                     (_, false, false) => 850,
                 };
-                let mut cmd_tids: Vec<u32> = ctx
-                    .sde
+                let mut cmd_tids: Vec<u32> = sde
                     .types
                     .values()
                     .filter(|t| t.group_id == cmd_grp)
@@ -732,7 +822,7 @@ impl NpcSpawnManager {
                     .collect();
                 cmd_tids.sort_unstable();
                 if !cmd_tids.is_empty() {
-                    let pick = (ctx.mechanic_rng.try_next_u64().unwrap_or(0) as usize) % cmd_tids.len();
+                    let pick = (mechanic_rng.try_next_u64().unwrap_or(0) as usize) % cmd_tids.len();
                     special_specs.push((
                         cmd_tids[pick],
                         "Officer",
@@ -753,7 +843,7 @@ impl NpcSpawnManager {
             if !off_cd {
                 self.respawn_timers
                     .insert((sys_id, 900_099), now_unix.saturating_add(600));
-                if ctx.mechanic_rng.roll(0.10) {
+                if mechanic_rng.roll(0.10) {
                     let off_grp: u32 = match reg_faction {
                         500_011 => 553, // Angel Officer
                         500_012 => 559, // Blood Raiders Officer
@@ -761,8 +851,7 @@ impl NpcSpawnManager {
                         500_020 => 574, // Serpentis Officer
                         _ => 564,       // Guristas Officer
                     };
-                    let mut off_tids: Vec<u32> = ctx
-                        .sde
+                    let mut off_tids: Vec<u32> = sde
                         .types
                         .values()
                         .filter(|t| t.group_id == off_grp)
@@ -771,7 +860,7 @@ impl NpcSpawnManager {
                     off_tids.sort_unstable();
                     if !off_tids.is_empty() {
                         let pick =
-                            (ctx.mechanic_rng.try_next_u64().unwrap_or(0) as usize) % off_tids.len();
+                            (mechanic_rng.try_next_u64().unwrap_or(0) as usize) % off_tids.len();
                         special_specs.push((
                             off_tids[pick],
                             "Officer",
@@ -997,7 +1086,7 @@ impl NpcSpawnManager {
         finalize_ai_step_cleanup(ctx, sys_id, actions, now_unix);
     }
 
-    fn plan_ai_step_for_ids(
+    pub(crate) fn plan_ai_step_for_ids(
         &mut self,
         tracked_ids: Option<&HashSet<i64>>,
         sde: &SdeRegistry,
@@ -1286,9 +1375,9 @@ impl NpcSpawnManager {
             .map(|(slot, _)| slot)
     }
 
-    fn remove_npc_and_record_cooldown(
+    pub(crate) fn remove_npc_and_record_cooldown_with_sde(
         &mut self,
-        ctx: &ServerContext,
+        sde: &SdeRegistry,
         sys_id: u32,
         npc_ball_id: i64,
         now_unix: u64,
@@ -1296,15 +1385,15 @@ impl NpcSpawnManager {
         self.runtime.remove(&npc_ball_id);
         let entity = self.entities.remove(&npc_ball_id)?;
         let until = now_unix.saturating_add(1_200);
-        let clone_soldier_until = if crate::services::combat_crimewatch::combat_npc_ai::derive_npc_archetype(
-            ctx,
+        let clone_soldier_until = if crate::services::combat_crimewatch::combat_npc_ai::derive_npc_archetype_from_sde(
+            sde,
             entity.type_id,
         ) == "CloneSoldier"
         {
             self.clone_soldier_respawn_timers.insert(sys_id, until);
             Some(until)
         } else {
-            if let Some(slot) = Self::belt_rat_location_slot(&ctx.sde, sys_id, entity.spawn_pos) {
+            if let Some(slot) = Self::belt_rat_location_slot(sde, sys_id, entity.spawn_pos) {
                 self.belt_slot_respawn_timers
                     .insert((sys_id, slot, entity.spawn_group_id), until);
             }
@@ -1315,9 +1404,19 @@ impl NpcSpawnManager {
         Some((entity, clone_soldier_until))
     }
 
-    fn apply_ai_step_cleanup(
+    fn remove_npc_and_record_cooldown(
         &mut self,
         ctx: &ServerContext,
+        sys_id: u32,
+        npc_ball_id: i64,
+        now_unix: u64,
+    ) -> Option<(NpcCombatEntity, Option<u64>)> {
+        self.remove_npc_and_record_cooldown_with_sde(&ctx.sde, sys_id, npc_ball_id, now_unix)
+    }
+
+    pub(crate) fn apply_ai_step_cleanup_with_sde(
+        &mut self,
+        sde: &SdeRegistry,
         sys_id: u32,
         to_remove: Vec<i64>,
         destroyed_balls: Vec<(i64, i64, Ball)>,
@@ -1326,7 +1425,7 @@ impl NpcSpawnManager {
         let mut clone_soldier_cooldowns = Vec::new();
         for dead_id in to_remove {
             if let Some((_dead_ent, cs_until)) =
-                self.remove_npc_and_record_cooldown(ctx, sys_id, dead_id, now_unix)
+                self.remove_npc_and_record_cooldown_with_sde(sde, sys_id, dead_id, now_unix)
             {
                 if let Some(until) = cs_until {
                     clone_soldier_cooldowns.push(until);
@@ -1338,7 +1437,7 @@ impl NpcSpawnManager {
         let mut remaining_destructions = Vec::with_capacity(destroyed_balls.len());
         for (attacker_npc_id, target_id, dead_ball) in destroyed_balls {
             if let Some((entity, cs_until)) =
-                self.remove_npc_and_record_cooldown(ctx, sys_id, target_id, now_unix)
+                self.remove_npc_and_record_cooldown_with_sde(sde, sys_id, target_id, now_unix)
             {
                 if let Some(until) = cs_until {
                     clone_soldier_cooldowns.push(until);
@@ -1354,6 +1453,17 @@ impl NpcSpawnManager {
             destroyed_tracked_npcs,
             remaining_destructions,
         }
+    }
+
+    fn apply_ai_step_cleanup(
+        &mut self,
+        ctx: &ServerContext,
+        sys_id: u32,
+        to_remove: Vec<i64>,
+        destroyed_balls: Vec<(i64, i64, Ball)>,
+        now_unix: u64,
+    ) -> AiCleanupActions {
+        self.apply_ai_step_cleanup_with_sde(&ctx.sde, sys_id, to_remove, destroyed_balls, now_unix)
     }
 
     pub async fn step_ai(
@@ -1383,15 +1493,15 @@ impl NpcSpawnManager {
                 "NPC ball {npc_ball_id} not tracked by spawn manager"
             ));
         };
-        if let Some(until) = cs_until {
-            ctx.db.with_mut_snapshot(|snap| {
-                snap.combat_crimewatch_state
-                    .as_inner_mut()
-                    .clone_soldier_cooldown_until
-                    .insert(sys_id, until);
-            });
-        }
-        finalize_destroyed_npc_side_effects(ctx, sys_id, &entity, killer_char_id, now_unix, opts)
+        finalize_clone_soldier_cooldown_and_npc_death(
+            ctx,
+            sys_id,
+            &entity,
+            cs_until,
+            killer_char_id,
+            now_unix,
+            opts,
+        )
     }
 
     /// Handles death of an NPC and returns full wreck/killmail/bounty outcome details (`#1193`).
@@ -1446,10 +1556,10 @@ pub(crate) struct DestroyedNpcOutcome {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct AiBallKinematics {
-    position: DVec3,
-    radius: f64,
-    target_sig_radius: f64,
+pub(crate) struct AiBallKinematics {
+    pub(crate) position: DVec3,
+    pub(crate) radius: f64,
+    pub(crate) target_sig_radius: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -1516,16 +1626,36 @@ pub struct NpcAiWorldEffectsOutput {
     pub damaged_target_ids: Vec<i64>,
 }
 
-struct AiStepPlan {
-    to_remove: Vec<i64>,
-    mode_updates: Vec<ModeUpdate>,
-    dmg_actions: Vec<AiDamageAction>,
+pub(crate) struct AiStepPlan {
+    pub(crate) to_remove: Vec<i64>,
+    pub(crate) mode_updates: Vec<ModeUpdate>,
+    pub(crate) dmg_actions: Vec<AiDamageAction>,
 }
 
-struct AiCleanupActions {
-    clone_soldier_cooldowns: Vec<u64>,
-    destroyed_tracked_npcs: Vec<(i64, NpcCombatEntity)>,
-    remaining_destructions: Vec<(i64, i64, Ball)>,
+pub(crate) struct AiCleanupActions {
+    pub(crate) clone_soldier_cooldowns: Vec<u64>,
+    pub(crate) destroyed_tracked_npcs: Vec<(i64, NpcCombatEntity)>,
+    pub(crate) remaining_destructions: Vec<(i64, i64, Ball)>,
+}
+
+pub(crate) fn finalize_clone_soldier_cooldown_and_npc_death(
+    ctx: &ServerContext,
+    sys_id: u32,
+    entity: &NpcCombatEntity,
+    cs_until: Option<u64>,
+    killer_char_id: i64,
+    now_unix: u64,
+    opts: NpcDestroyedOptions,
+) -> Result<DestroyedNpcOutcome, String> {
+    if let Some(until) = cs_until {
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.combat_crimewatch_state
+                .as_inner_mut()
+                .clone_soldier_cooldown_until
+                .insert(sys_id, until);
+        });
+    }
+    finalize_destroyed_npc_side_effects(ctx, sys_id, entity, killer_char_id, now_unix, opts)
 }
 
 /// Steps the system's `ServerContext::npc_spawns` AI without holding `RANK_NPC_SPAWNS` across

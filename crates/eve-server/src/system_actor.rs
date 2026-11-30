@@ -539,6 +539,9 @@ pub struct SystemRegistry {
             RANK_LEAF,
         >,
     >,
+    /// Non-empty [`crate::combat::npc_ai::NpcSpawnManager`] state parked across Cold periods (`G3r`, `#1541`).
+    pub(crate) parked_npc_spawns:
+        Arc<RankedRwLock<HashMap<SolarSystemId, crate::combat::npc_ai::NpcSpawnManager>, RANK_LEAF>>,
     /// Monotonic bulk-replacement epoch for scanner probes (`#1541`).
     pub(in crate::system_actor) scanner_probe_replace_epoch: Arc<std::sync::atomic::AtomicU64>,
     /// Committed Cold map epoch for scanner probes (`#1541`).
@@ -2777,6 +2780,7 @@ impl SystemRegistry {
             cold_scanner_probes: Arc::new(RankedRwLock::new(ColdProbeStore::default())),
             cold_moon_probes: Arc::new(RankedRwLock::new(ColdProbeStore::default())),
             cold_probe_scan_contexts: Arc::new(RankedRwLock::new(HashMap::new())),
+            parked_npc_spawns: Arc::new(RankedRwLock::new(HashMap::new())),
             scanner_probe_replace_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             cold_scanner_probe_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             moon_probe_replace_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -3424,7 +3428,7 @@ impl SystemRegistry {
                 }
             }
         }
-        if !scan_contexts.is_empty() {
+            if !scan_contexts.is_empty() {
             let mut guard = self
                 .cold_probe_scan_contexts
                 .write()
@@ -3434,6 +3438,87 @@ impl SystemRegistry {
                 entry.entry(cid).or_default().extend(ctxs);
             }
         }
+    }
+
+    pub(in crate::system_actor) fn drain_parked_npc_spawns_for_publish(
+        &self,
+        solar_system_id: SolarSystemId,
+    ) -> Option<crate::combat::npc_ai::NpcSpawnManager> {
+        self.parked_npc_spawns
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&solar_system_id)
+    }
+
+    pub(in crate::system_actor) fn restore_parked_npc_spawns_after_closed_publish(
+        &self,
+        solar_system_id: SolarSystemId,
+        npc_spawns: Option<crate::combat::npc_ai::NpcSpawnManager>,
+    ) {
+        if let Some(mgr) = npc_spawns.filter(|m| !m.is_empty()) {
+            let mut guard = self
+                .parked_npc_spawns
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            match guard.get_mut(&solar_system_id) {
+                Some(existing) => existing.merge_from(mgr),
+                None => {
+                    guard.insert(solar_system_id, mgr);
+                }
+            }
+        }
+    }
+
+    /// Returns `true` if `ball_id` is currently tracked as a belt/special NPC in `solar_system_id`,
+    /// reading live system views and parked cold managers without waking Cold systems (`R3`).
+    pub fn npc_spawn_entity_tracked(&self, solar_system_id: SolarSystemId, ball_id: i64) -> bool {
+        self.with_probe_slot_views(|views| {
+            let mut live_covered = false;
+            for (sys_id, is_live, view) in views {
+                if *sys_id != solar_system_id {
+                    continue;
+                }
+                if view.npc_spawn_entity_ids.contains(&ball_id) {
+                    return true;
+                }
+                if *is_live {
+                    live_covered = true;
+                }
+            }
+            if live_covered {
+                return false;
+            }
+            self.parked_npc_spawns
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&solar_system_id)
+                .is_some_and(|mgr| mgr.entities.contains_key(&ball_id))
+        })
+    }
+
+    /// Returns all currently tracked belt/special NPC ball IDs across live views and parked cold
+    /// managers without waking Cold systems (`R3`).
+    pub fn all_npc_spawn_entity_ids(&self) -> HashSet<i64> {
+        self.with_probe_slot_views(|views| {
+            let mut ids = HashSet::new();
+            let mut live_systems = HashSet::new();
+            for (sys_id, is_live, view) in views {
+                ids.extend(view.npc_spawn_entity_ids.iter().copied());
+                if *is_live {
+                    live_systems.insert(*sys_id);
+                }
+            }
+            let parked = self
+                .parked_npc_spawns
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            for (&sys_id, mgr) in parked.iter() {
+                if !live_systems.contains(&sys_id) {
+                    ids.extend(mgr.entities.keys().copied());
+                }
+            }
+            ids
+        })
     }
 
     fn collect_live_probe_targets_and_stopping_gates(
@@ -3667,7 +3752,7 @@ impl SystemRegistry {
         );
     }
 
-    fn execute_on_probe_system<P, R>(
+    pub(in crate::system_actor) fn execute_on_probe_system<P, R>(
         &self,
         solar_system_id: SolarSystemId,
         mut payload: P,
@@ -5307,6 +5392,7 @@ impl SystemRegistry {
         let cold_scanner_probes_actor = Arc::clone(&self.cold_scanner_probes);
         let cold_moon_probes_actor = Arc::clone(&self.cold_moon_probes);
         let cold_probe_scan_contexts_actor = Arc::clone(&self.cold_probe_scan_contexts);
+        let parked_npc_spawns_actor = Arc::clone(&self.parked_npc_spawns);
         let scanner_probe_replace_epoch_actor = Arc::clone(&self.scanner_probe_replace_epoch);
         let cold_scanner_probe_epoch_actor = Arc::clone(&self.cold_scanner_probe_epoch);
         let moon_probe_replace_epoch_actor = Arc::clone(&self.moon_probe_replace_epoch);
@@ -5481,6 +5567,9 @@ impl SystemRegistry {
                     RANK_LEAF,
                 >,
             >,
+            parked_npc_spawns: Arc<
+                RankedRwLock<HashMap<SolarSystemId, crate::combat::npc_ai::NpcSpawnManager>, RANK_LEAF>,
+            >,
             scanner_probe_replace_epoch: Arc<std::sync::atomic::AtomicU64>,
             cold_scanner_probe_epoch: Arc<std::sync::atomic::AtomicU64>,
             moon_probe_replace_epoch: Arc<std::sync::atomic::AtomicU64>,
@@ -5522,6 +5611,14 @@ impl SystemRegistry {
                 actor_state.scanner_probe_epoch.max(adopted.scanner_epoch);
             actor_state.moon_probe_epoch =
                 actor_state.moon_probe_epoch.max(adopted.moon_epoch);
+            if let Some(adopted_npcs) = adopted.npc_spawns {
+                if !actor_state.npc_spawns_initialized {
+                    actor_state.npc_spawns = adopted_npcs;
+                    actor_state.npc_spawns_initialized = true;
+                } else {
+                    actor_state.npc_spawns.merge_from(adopted_npcs);
+                }
+            }
         }
 
         fn adopt_pending_cold_probes(
@@ -5568,6 +5665,16 @@ impl SystemRegistry {
                         .unwrap_or_else(|e| e.into_inner());
                     std::mem::replace(&mut *guard, types::ColdProbeHandoffState::Closed)
                 };
+                // Early-return drop cases (skipping both Cold probe parking and `parked_npc_spawns`
+                // writeback):
+                // 1. `solar_system_id == 0`: synthetic test/dummy handle with no registry slot.
+                // 2. `!published_live`: actor exited before `publish_loading_slot` marked it Live;
+                //    any drained cold state remains owned by `publish_loading_slot`.
+                // 3. `prev_handoff == AwaitingPublish`: actor closed `pending_cold_probes` before
+                //    `publish_loading_slot` acquired it, so either cold state was never drained
+                //    or `publish_loading_slot` observes the closed state and restores it directly.
+                // 4. `held_lock_ranks >= RANK_LEAF`: unwinding while already holding a leaf-rank
+                //    lock; skip acquiring `RANK_LEAF` maps so lock-rank inversion cannot occur.
                 if meta.solar_system_id == 0
                     || !meta.published_live.load(std::sync::atomic::Ordering::Acquire)
                     || matches!(prev_handoff, types::ColdProbeHandoffState::AwaitingPublish)
@@ -5581,6 +5688,19 @@ impl SystemRegistry {
                 let _probe_seq_guard = meta.scanner_probe_seq_refs.enter();
                 if let types::ColdProbeHandoffState::PendingAdoption(adopted) = prev_handoff {
                     merge_adopted_cold_probes(&mut self.actor_state, adopted);
+                }
+                let npc_spawns = std::mem::take(&mut self.actor_state.npc_spawns);
+                self.actor_state.npc_spawns_initialized = false;
+                {
+                    let mut guard = meta
+                        .parked_npc_spawns
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if npc_spawns.is_empty() {
+                        guard.remove(&meta.solar_system_id);
+                    } else {
+                        guard.insert(meta.solar_system_id, npc_spawns);
+                    }
                 }
                 self.actor_state.active_probe_scan_contexts.clear();
                 let mut scanner = std::mem::take(&mut self.actor_state.active_scanner_probes);
@@ -5623,6 +5743,7 @@ impl SystemRegistry {
                     view.active_probe_scan_contexts.clear();
                     view.active_moon_probes.clear();
                     view.moon_probe_epoch = 0;
+                    view.npc_spawn_entity_ids = Arc::default();
                 });
                 #[cfg(test)]
                 {
@@ -5741,6 +5862,7 @@ impl SystemRegistry {
                 cold_scanner_probes: cold_scanner_probes_actor,
                 cold_moon_probes: cold_moon_probes_actor,
                 cold_probe_scan_contexts: cold_probe_scan_contexts_actor,
+                parked_npc_spawns: parked_npc_spawns_actor,
                 scanner_probe_replace_epoch: Arc::clone(&scanner_probe_replace_epoch_actor),
                 cold_scanner_probe_epoch: cold_scanner_probe_epoch_actor,
                 moon_probe_replace_epoch: Arc::clone(&moon_probe_replace_epoch_actor),

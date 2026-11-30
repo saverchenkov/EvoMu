@@ -1946,13 +1946,22 @@ impl SystemRegistry {
             let _probe_seq_guard = self.enter_scanner_probe_mutation_guard();
             let (cold_scanner, cold_moon, cold_scan_contexts, scanner_epoch, moon_epoch) =
                 self.drain_cold_probes_for_publish(solar_system_id);
-            let adopted = crate::system_actor::types::AdoptedColdProbes {
+            let parked_npc_spawns = self.drain_parked_npc_spawns_for_publish(solar_system_id);
+            let npc_spawn_entity_ids = Arc::new(
+                parked_npc_spawns
+                    .as_ref()
+                    .map(|mgr| mgr.entities.keys().copied().collect())
+                    .unwrap_or_default(),
+            );
+            let mut adopted_opt = Some(crate::system_actor::types::AdoptedColdProbes {
                 scanner: cold_scanner,
                 moon: cold_moon,
                 scan_contexts: cold_scan_contexts,
                 scanner_epoch,
                 moon_epoch,
-            };
+                npc_spawns: parked_npc_spawns,
+                npc_spawn_entity_ids,
+            });
             let mut adopted_ok = false;
             handle_arc.view_tx.send_modify(|v| {
                 let mut handoff = handle_arc
@@ -1963,14 +1972,13 @@ impl SystemRegistry {
                     *handoff,
                     crate::system_actor::types::ColdProbeHandoffState::AwaitingPublish
                 ) {
+                    let adopted = adopted_opt.take().expect("adopted cold state");
                     let has_probes = !adopted.scanner.is_empty()
                         || !adopted.moon.is_empty()
                         || !adopted.scan_contexts.is_empty()
                         || adopted.scanner_epoch > 0
-                        || adopted.moon_epoch > 0;
-                    *handoff = crate::system_actor::types::ColdProbeHandoffState::PendingAdoption(
-                        adopted.clone(),
-                    );
+                        || adopted.moon_epoch > 0
+                        || !adopted.npc_spawn_entity_ids.is_empty();
                     if has_probes {
                         let view = Arc::make_mut(v);
                         view.scanner_probe_epoch =
@@ -1985,11 +1993,18 @@ impl SystemRegistry {
                         if !adopted.scan_contexts.is_empty() {
                             view.active_probe_scan_contexts = adopted.scan_contexts.clone();
                         }
+                        if !adopted.npc_spawn_entity_ids.is_empty() {
+                            view.npc_spawn_entity_ids = Arc::clone(&adopted.npc_spawn_entity_ids);
+                        }
                     }
+                    *handoff = crate::system_actor::types::ColdProbeHandoffState::PendingAdoption(
+                        adopted,
+                    );
                     adopted_ok = true;
                 }
             });
             if !adopted_ok {
+                let adopted = adopted_opt.expect("adopted cold state on closed publish");
                 self.restore_cold_probes_after_closed_publish(
                     solar_system_id,
                     adopted.scanner,
@@ -1997,6 +2012,10 @@ impl SystemRegistry {
                     adopted.scan_contexts,
                     adopted.scanner_epoch,
                     adopted.moon_epoch,
+                );
+                self.restore_parked_npc_spawns_after_closed_publish(
+                    solar_system_id,
+                    adopted.npc_spawns,
                 );
             }
             let published_handle = (*handle_arc).clone();

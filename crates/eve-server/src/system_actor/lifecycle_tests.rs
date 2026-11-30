@@ -2299,6 +2299,8 @@ async fn g3q_r2_p1_01_pending_cold_probes_atomic_publish_view_guard_and_closed_r
             scan_contexts: HashMap::new(),
             scanner_epoch: 0,
             moon_epoch: 0,
+            npc_spawns: None,
+            npc_spawn_entity_ids: Arc::default(),
         });
     }
     super::celestials::send_view_preserving_atomic_tidi(

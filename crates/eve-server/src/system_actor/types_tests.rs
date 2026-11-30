@@ -630,6 +630,15 @@ fn system_command_all_variants_construct_and_match() {
             SystemCommand::PushMoonProbe { .. } => "PushMoonProbe",
             SystemCommand::DrainArrivedMoonProbes { .. } => "DrainArrivedMoonProbes",
             SystemCommand::ReplaceMoonProbes { .. } => "ReplaceMoonProbes",
+            SystemCommand::NpcSpawnsPlanBeltRats { .. } => "NpcSpawnsPlanBeltRats",
+            SystemCommand::NpcSpawnsCommitEntities { .. } => "NpcSpawnsCommitEntities",
+            SystemCommand::NpcSpawnsPlanAiStep { .. } => "NpcSpawnsPlanAiStep",
+            SystemCommand::NpcSpawnsApplyAiCleanup { .. } => "NpcSpawnsApplyAiCleanup",
+            SystemCommand::NpcSpawnsRemoveAndCooldown { .. } => "NpcSpawnsRemoveAndCooldown",
+            SystemCommand::NpcSpawnsRemoveWithGroupRespawn { .. } => {
+                "NpcSpawnsRemoveWithGroupRespawn"
+            }
+            SystemCommand::NpcSpawnsRemoveEntities { .. } => "NpcSpawnsRemoveEntities",
             #[cfg(any(test, feature = "testkit"))]
             SystemCommand::TestAccess { .. } => "TestAccess",
         }
@@ -1664,6 +1673,48 @@ fn system_command_all_variants_construct_and_match() {
             recover_on_late_shutdown: false,
             reply: oneshot::channel().0,
         },
+        SystemCommand::NpcSpawnsPlanBeltRats {
+            now_unix: 1,
+            skip_if_hibernated_no_due_timer: false,
+            drifter_alive: false,
+            rt_until_opt: None,
+            cs_alive: false,
+            mordu_alive: false,
+            officer_alive: false,
+            reply: oneshot::channel().0,
+        },
+        SystemCommand::NpcSpawnsCommitEntities {
+            entities: Vec::new(),
+            reply: oneshot::channel().0,
+        },
+        SystemCommand::NpcSpawnsPlanAiStep {
+            npc_ids: HashSet::new(),
+            ball_kinematics: HashMap::new(),
+            player_targets: Vec::new(),
+            current_tick: 1,
+            dt: 1.0,
+            reply: oneshot::channel().0,
+        },
+        SystemCommand::NpcSpawnsApplyAiCleanup {
+            to_remove: Vec::new(),
+            destroyed_balls: Vec::new(),
+            now_unix: 1,
+            reply: oneshot::channel().0,
+        },
+        SystemCommand::NpcSpawnsRemoveAndCooldown {
+            npc_ball_id: 1,
+            now_unix: 1,
+            reply: oneshot::channel().0,
+        },
+        SystemCommand::NpcSpawnsRemoveWithGroupRespawn {
+            npc_ball_id: 1,
+            respawn_at: 1,
+            reply: oneshot::channel().0,
+        },
+        SystemCommand::NpcSpawnsRemoveEntities {
+            entity_ids: Vec::new(),
+            reply: oneshot::channel().0,
+        },
         #[cfg(any(test, feature = "testkit"))]
         SystemCommand::TestAccess {
             op: TestAccessOp::new(|_, _| {}),
@@ -1673,9 +1724,9 @@ fn system_command_all_variants_construct_and_match() {
     ];
     let tags: Vec<&'static str> = cmds.into_iter().map(tag_of).collect();
     if cfg!(any(test, feature = "testkit")) {
-        assert_eq!(tags.len(), 214);
+        assert_eq!(tags.len(), 221);
     } else {
-        assert_eq!(tags.len(), 213);
+        assert_eq!(tags.len(), 220);
     }
     assert_eq!(tags[0], "SpawnBall");
     assert_eq!(tags[69], "FlushPeerObserverUpdates");
@@ -1749,8 +1800,15 @@ fn system_command_all_variants_construct_and_match() {
     assert_eq!(tags[210], "DrainArrivedMoonProbes");
     assert_eq!(tags[211], "ReplaceMoonProbes");
     assert_eq!(tags[212], "ReplaceScannerProbes");
+    assert_eq!(tags[213], "NpcSpawnsPlanBeltRats");
+    assert_eq!(tags[214], "NpcSpawnsCommitEntities");
+    assert_eq!(tags[215], "NpcSpawnsPlanAiStep");
+    assert_eq!(tags[216], "NpcSpawnsApplyAiCleanup");
+    assert_eq!(tags[217], "NpcSpawnsRemoveAndCooldown");
+    assert_eq!(tags[218], "NpcSpawnsRemoveWithGroupRespawn");
+    assert_eq!(tags[219], "NpcSpawnsRemoveEntities");
     #[cfg(any(test, feature = "testkit"))]
-    assert_eq!(tags[213], "TestAccess");
+    assert_eq!(tags[220], "TestAccess");
 }
 
 #[test]
@@ -1947,6 +2005,55 @@ fn system_command_may_mutate_system_view_classifies_reads_vs_writes() {
         probes: std::collections::HashMap::new(),
         epoch: 0,
         recover_on_late_shutdown: false,
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(!SystemCommand::NpcSpawnsPlanBeltRats {
+        now_unix: 1,
+        skip_if_hibernated_no_due_timer: false,
+        drifter_alive: false,
+        rt_until_opt: None,
+        cs_alive: false,
+        mordu_alive: false,
+        officer_alive: false,
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::NpcSpawnsCommitEntities {
+        entities: Vec::new(),
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(!SystemCommand::NpcSpawnsPlanAiStep {
+        npc_ids: HashSet::new(),
+        ball_kinematics: HashMap::new(),
+        player_targets: Vec::new(),
+        current_tick: 1,
+        dt: 1.0,
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::NpcSpawnsApplyAiCleanup {
+        to_remove: Vec::new(),
+        destroyed_balls: Vec::new(),
+        now_unix: 1,
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::NpcSpawnsRemoveAndCooldown {
+        npc_ball_id: 1,
+        now_unix: 1,
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::NpcSpawnsRemoveWithGroupRespawn {
+        npc_ball_id: 1,
+        respawn_at: 1,
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::NpcSpawnsRemoveEntities {
+        entity_ids: Vec::new(),
         reply: oneshot::channel().0,
     }
     .may_mutate_system_view());
