@@ -2,6 +2,7 @@
 
 pub use crate::cow::*;
 pub use crate::durable_domain_types::*;
+use crate::indexed_tables::{IndexedCharacterTable, IndexedItemTable, ItemMut};
 use crate::types::*;
 use eve_sde::{SolarSystemId, TypeId};
 use serde::{Deserialize, Serialize};
@@ -640,12 +641,12 @@ pub struct WorldStateSnapshot {
     #[serde(skip, default)]
     pub sessions: CowCell<HashMap<u64, OnlineSessionRecord>>,
     pub accounts: CowCell<HashMap<String, AccountRecord>>,
-    pub characters: CowMap<i64, CharacterRecord>,
+    pub characters: IndexedCharacterTable,
     pub skills: CowMap<i64, HashMap<TypeId, TrainedSkillRecord>>,
     pub skill_queues: CowMap<i64, Vec<SkillQueueEntry>>,
     pub jump_clones: CowCell<HashMap<i64, Vec<JumpCloneRecord>>>,
     pub active_implants: CowCell<HashMap<i64, Vec<TypeId>>>,
-    pub items: CowMap<i64, InventoryItemRecord>,
+    pub items: IndexedItemTable,
     #[serde(skip, default)] pub transient_items: CowMap<i64, InventoryItemRecord>,
     #[serde(skip, default)] pub transient_item_attributes: HashMap<i64, HashMap<AttributeId, f64>>,
     pub saved_fittings: CowCell<HashMap<i64, SavedFittingRecord>>,
@@ -1139,6 +1140,35 @@ mod cow_cell_tuple3_map_serde {
     {
         let entries: Vec<((K1, K2, K3), V)> = Vec::deserialize(deserializer)?;
         Ok(CowCell::new(entries.into_iter().collect()))
+    }
+}
+
+/// Drop-guarded mutable handle returned by [`WorldStateSnapshot::get_any_item_mut`] (`#1543`).
+#[derive(Debug)]
+pub enum AnyItemMut<'a> {
+    Persistent(ItemMut<'a>),
+    Transient(&'a mut InventoryItemRecord),
+}
+
+impl std::ops::Deref for AnyItemMut<'_> {
+    type Target = InventoryItemRecord;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Persistent(item) => item,
+            Self::Transient(item) => item,
+        }
+    }
+}
+
+impl std::ops::DerefMut for AnyItemMut<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Persistent(item) => item,
+            Self::Transient(item) => item,
+        }
     }
 }
 
@@ -2242,11 +2272,13 @@ impl WorldStateSnapshot {
 
     /// Mutably looks up an item across persistent `items` and non-persisted `transient_items` (`#1087`).
     #[inline]
-    pub fn get_any_item_mut(&mut self, item_id: i64) -> Option<&mut InventoryItemRecord> {
+    pub fn get_any_item_mut(&mut self, item_id: i64) -> Option<AnyItemMut<'_>> {
         if self.items.contains_key(&item_id) {
-            self.items.get_mut(&item_id)
+            self.items.get_mut(&item_id).map(AnyItemMut::Persistent)
         } else {
-            self.transient_items.get_mut(&item_id)
+            self.transient_items
+                .get_mut(&item_id)
+                .map(AnyItemMut::Transient)
         }
     }
 
@@ -2366,11 +2398,10 @@ impl WorldStateSnapshot {
     /// Intended for the death/loot pipeline when surviving NPC or scene items become persistent drops.
     /// Returns `None` if `item_id` was not present in `self.transient_items` (or if already in `self.items`,
     /// returns `self.items.get_mut(&item_id)`).
-    pub fn materialize_transient_item(&mut self, item_id: i64) -> Option<&mut InventoryItemRecord> {
+    pub fn materialize_transient_item(&mut self, item_id: i64) -> Option<ItemMut<'_>> {
         if let Some(mut item) = self.transient_items.remove(&item_id) {
             item.version = item.version.saturating_add(1);
             self.items.insert(item_id, item);
-            return self.items.get_mut(&item_id);
         }
         self.items.get_mut(&item_id)
     }
