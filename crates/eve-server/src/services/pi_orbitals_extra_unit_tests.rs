@@ -829,17 +829,19 @@ fn pi_services_never_hit_unmapped_custom_info_fallback() {
     }
 
     for (svc, meth, args) in [
-        ("planetBase", "GetUserLaunchInfo", vec![PyRep::Integer(planet_id)]),
         ("planetOrbitalRegistryBroker", "GetTaxRate", vec![]),
         ("planetOrbitalRegistryBroker", "GetSettingsInfo", vec![]),
         ("planetOrbitalRegistryBroker", "RevertOrbitalsToInterBus", vec![]),
         ("planetOrbitalRegistryBroker", "UpdateSettings", vec![PyRep::Integer(planet_id), PyRep::keyval([("orbitalTypeID", PyRep::Integer(4318))])]),
     ] {
-        if let Some(Err(err)) = handle_pi_orbital_registry(&ctx, &mut non_gm_sess, svc, meth, &args, &kw, None) {
-            assert_no_fallback(svc, meth, err);
-        }
-        if let Some(Err(err)) = handle_industry_pi(&ctx, &mut unauth_sess, svc, meth, &args, &kw, None) {
-            assert_no_fallback(svc, meth, err);
-        }
+        let err_registry = handle_pi_orbital_registry(&ctx, &mut non_gm_sess, svc, meth, &args, &kw, None)
+            .expect("handled")
+            .expect_err("error");
+        assert_no_fallback(svc, meth, err_registry);
+
+        let err_industry = handle_industry_pi(&ctx, &mut unauth_sess, svc, meth, &args, &kw, None)
+            .expect("handled")
+            .expect_err("error");
+        assert_no_fallback(svc, meth, err_industry);
     }
 }

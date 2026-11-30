@@ -41,7 +41,7 @@ fn assert_wire_user_error_has_params(err: &ClientError, expected_params: &[&str]
 }
 
 #[test]
-fn v24_catalogue_covers_all_4233_dialogs_and_all_124_user_error_keys() {
+fn v24_catalogue_covers_all_4233_dialogs_and_all_user_error_keys() {
     let catalogue = V24ClientErrorCatalogue::load_embedded().expect("load embedded V24 catalogue");
     assert_eq!(catalogue.version, 1);
     assert_eq!(catalogue.dialog_count(), 4_233);

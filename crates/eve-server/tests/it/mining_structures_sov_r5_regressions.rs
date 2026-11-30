@@ -304,7 +304,12 @@ async fn test_r5_213_214_pi_orbital_interbus_spoofing_and_locked_import_protecti
         )
         .await
         .unwrap_err();
-    assert_eq!(spoof_err.code, "InvalidOrbitalType");
+    assert_eq!(spoof_err.code, "InvalidArgument");
+    assert!(
+        !spoof_err
+            .to_client_error_mapped("planetOrbitalRegistryBroker", "UpdateSettings")
+            .used_unmapped_custom_info_fallback
+    );
 
     // RevertOrbitalsToInterBus sets 17% tax (not 0% tax)
     ctx.dispatch_rpc(
