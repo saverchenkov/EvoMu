@@ -139,9 +139,7 @@ fn label_mask_bit_boundaries_contact_notif_merge_exclusions_and_calendar_tombsto
     if !ctx.sde.agents.contains_key(&499_999) {
         assert!(record_contact_notification_entry(&ctx, sender, 499_999, 5.0, "below_500k".into()).unwrap());
     }
-    if !ctx.sde.agents.contains_key(&2_000_000) {
-        assert!(record_contact_notification_entry(&ctx, sender, 2_000_000, 5.0, "at_2m".into()).unwrap());
-    }
+    assert!(!record_contact_notification_entry(&ctx, sender, 2_000_000, 5.0, "at_2m".into()).unwrap());
     if !ctx.sde.agents.contains_key(&97_999_999) {
         assert!(record_contact_notification_entry(&ctx, sender, 97_999_999, 5.0, "below_98m".into()).unwrap());
     }

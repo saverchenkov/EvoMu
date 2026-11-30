@@ -50,7 +50,7 @@ fn infer_contact_type_boundaries_and_legacy_operation_matching_edges() {
         assert_eq!(infer_contact_type(&ctx, snap, 100_000_000), "character");
         assert_eq!(infer_contact_type(&ctx, snap, sde_npc_corp_id), "corporation");
         assert_eq!(infer_contact_type(&ctx, snap, 1_000_000), "corporation");
-        assert_eq!(infer_contact_type(&ctx, snap, 2_000_000), "character");
+        assert_eq!(infer_contact_type(&ctx, snap, 2_000_000), "corporation");
         assert_eq!(infer_contact_type(&ctx, snap, 98_000_000), "corporation");
     });
 
