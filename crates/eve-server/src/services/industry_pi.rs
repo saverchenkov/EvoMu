@@ -1380,7 +1380,7 @@ pub(crate) fn handle_industry_job_queries(
                                 .filter(|&o| o > 0)
                         })
                         .unwrap_or_else(|| {
-                            if (116..=122).contains(&flg_id) {
+                            if eve_db::is_corp_hangar_flag_id(flg_id) {
                                 char_corp
                             } else {
                                 char_id
@@ -1419,9 +1419,9 @@ pub(crate) fn handle_industry_job_queries(
                 };
 
                 if owner_id != char_id && !session.has_gm_role() {
-                    let div_bits = if (116..=122).contains(&flag_id) {
-                        let div_idx = (flag_id as u16) - 116;
-                        (1u64 << (13 + div_idx)) | (1u64 << (20 + div_idx))
+                    let div_bits = if let Some(div_idx) = eve_db::corp_division_from_flag_id(flag_id) {
+                        eve_db::corp_roles::ROLE_HANGAR_CAN_TAKE[div_idx]
+                            | eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY[div_idx]
                     } else {
                         0
                     };

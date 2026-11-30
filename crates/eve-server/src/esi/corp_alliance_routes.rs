@@ -238,7 +238,7 @@ pub fn dispatch_corp_alliance_route(
                             .unwrap_or(0.0)
                             .round()
                             .clamp(0.0, 20.0) as i64;
-                        let eff_loc_id = if matches!(item.flag as u16, 116..=122) {
+                        let eff_loc_id = if eve_db::is_corp_hangar_flag(item.flag) {
                             crate::services::industry_pi::industry_rigs::resolve_corp_office_at_facility(
                                 snap,
                                 true,

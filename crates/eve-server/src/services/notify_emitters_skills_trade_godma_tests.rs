@@ -1204,9 +1204,17 @@ async fn set_module_online_and_take_module_offline_enforce_active_space_cloak_ze
         snap.module_active_states.remove(&cloak_mod_id);
     });
 
-    // 3. Docked session allows SetModuleOnline / TakeModuleOffline cleanly even if hull had cloaked state.
+    // 3. Docked session (matching DB character & ship dock) allows SetModuleOnline / TakeModuleOffline cleanly even if hull had cloaked state.
     let mut docked_sess = space_sess.clone();
     docked_sess.station_id = Some(60_003_760);
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.station_id = Some(60_003_760);
+        }
+        if let Some(sh) = snap.items.get_mut(&ship_id) {
+            sh.location_id = 60_003_760;
+        }
+    });
     let docked_on = handle_dogma_set_module_online(
         &ctx,
         &mut docked_sess,
@@ -1225,6 +1233,14 @@ async fn set_module_online_and_take_module_offline_enforce_active_space_cloak_ze
     assert_eq!(docked_off.dict_get("online"), Some(&PyRep::Bool(false)));
 
     // 4. Gate-cloaked in space (gate_cloak_remaining_ticks > 0) allows SetModuleOnline / TakeModuleOffline.
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.station_id = None;
+        }
+        if let Some(sh) = snap.items.get_mut(&ship_id) {
+            sh.location_id = i64::from(sys_id);
+        }
+    });
     let mut gate_cs = sys.get_combat_state(ship_id).await.unwrap().unwrap();
     gate_cs.is_cloaked = true;
     gate_cs.gate_cloak_remaining_ticks = 20;

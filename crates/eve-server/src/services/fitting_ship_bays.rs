@@ -113,10 +113,9 @@ pub(crate) async fn board_stored_ship(
                     return Err(err("InvalidLocation", format!("Docked host ship {host_id} must be in Hangar")));
                 }
             } else if corp_id != 0 && host_owner == corp_id {
-                let flag_u16 = host_flag.map(|f| f as u16).unwrap_or(0);
-                if !(116..=122).contains(&flag_u16) {
+                let Some(div_idx) = host_flag.and_then(eve_db::corp_division_from_flag) else {
                     return Err(err("InvalidLocation", format!("Corporation docked host ship {host_id} must be in CorpSAG1..7")));
-                }
+                };
                 let now_unix = ctx.now_unix();
                 ctx.db.with_snapshot(|snap| {
                     let (is_ceo, eff) = snap.effective_corp_roles_at_db(
@@ -126,11 +125,11 @@ pub(crate) async fn board_stored_ship(
                         now_unix,
                     );
                     let is_dir_or_ceo = is_ceo || eve_db::corp_roles::has_role(eff, eve_db::corp_roles::ROLE_DIRECTOR);
-                    let div_take_role = 1u64 << (13 + (flag_u16 - 116) as u32);
+                    let div_take_role = eve_db::corp_roles::ROLE_HANGAR_CAN_TAKE[div_idx];
                     if !is_dir_or_ceo && !eve_db::corp_roles::has_role(eff, div_take_role) {
                         return Err(err(
                             "CorpRoleDenied",
-                            format!("Character {char_id} lacks corporation hangar division {} take role for host ship {host_id}", flag_u16 - 115),
+                            format!("Character {char_id} lacks corporation hangar division {} take role for host ship {host_id}", div_idx + 1),
                         ));
                     }
                     Ok(())

@@ -1333,6 +1333,8 @@ pub(crate) fn handle_corps(
             let raw_div_id = args.first().and_then(|a| a.as_i64()).unwrap_or(1);
             let div_id = match raw_div_id {
                 1..=7 => raw_div_id as u8,
+                // #1646 Track 2: route V24 client flag IDs (`115..=121`) via
+                // `eve_db::corp_division_from_flag_id` once `CorpSAG1..=CorpSAG7` flips to `115..=121`.
                 115..=121 => (raw_div_id - 114) as u8,
                 1000..=1006 => (raw_div_id - 999) as u8,
                 _ => raw_div_id as u8,

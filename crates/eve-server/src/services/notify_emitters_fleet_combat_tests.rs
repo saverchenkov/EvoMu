@@ -186,9 +186,18 @@ async fn handle_set_password_validates_container_ownership_passwords_and_alsc_co
     let freight_id = 777_002_i64;
     let remote_id = 777_003_i64;
     let corp_cont_id = 777_004_i64;
-    let corp_id = 1_000_009_i64;
+    let corp_id = 98_000_009_i64;
 
     ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = corp_id;
+        }
+        let mut corp = snap.corporations.values().next().unwrap().clone();
+        corp.corporation_id = corp_id;
+        corp.ceo_id = 90_000_999;
+        corp.members.insert(char_id);
+        corp.member_roles.clear();
+        snap.corporations.insert(corp_id, corp);
         snap.items
             .insert(alsc_id, make_item(alsc_id, 17366, char_id, station_id));
         snap.items
@@ -689,6 +698,9 @@ async fn handle_set_password_covers_binding_inspace_corp_logs_and_clear_paths() 
     let corp_id = 98_000_001_i64;
 
     ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = corp_id;
+        }
         snap.items
             .insert(space_near_id, make_item(space_near_id, 3465, char_id, i64::from(sys_id)));
         snap.items
@@ -1146,9 +1158,13 @@ async fn handle_set_password_corp_ownership_zero_corp_and_role_bitmask_mutants()
     let other_corp_cont_id = 888_904_i64;
 
     ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = 0;
+        }
         let mut base_corp = snap.corporations.values().next().unwrap().clone();
         base_corp.corporation_id = test_corp_id;
         base_corp.ceo_id = 90_000_999; // NOT char_id
+        base_corp.members.insert(char_id);
         base_corp.member_roles.clear();
         snap.corporations.insert(test_corp_id, base_corp);
 
@@ -1168,8 +1184,7 @@ async fn handle_set_password_corp_ownership_zero_corp_and_role_bitmask_mutants()
     sess.station_id = Some(station_id);
     sess.solar_system_id = Some(30_000_142);
 
-    // 1. corporation_id == None (corp_id == 0) trying to access item with owner_id == 0 -> ItemNotFound
-    //    (kills `corp_id == 0 || item.owner_id != corp_id` -> `&&`)
+    // 1. DB corporation_id == 0 trying to access item with owner_id == 0 -> ItemNotFound
     sess.corporation_id = None;
     assert_eq!(
         handle_set_password(
@@ -1186,8 +1201,12 @@ async fn handle_set_password_corp_ownership_zero_corp_and_role_bitmask_mutants()
         "ItemNotFound"
     );
 
-    // 2. Non-zero corp_id accessing personal container (owner_id == char_id) without corp roles -> Ok
-    //    (kills `if item.owner_id != char_id` -> `==`)
+    // 2. Non-zero DB corp_id accessing personal container (owner_id == char_id) without corp roles -> Ok
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = test_corp_id;
+        }
+    });
     sess.corporation_id = Some(test_corp_id);
     sess.corp_role = 0;
     let p_ok = handle_set_password(
@@ -1270,4 +1289,173 @@ async fn handle_set_password_corp_ownership_zero_corp_and_role_bitmask_mutants()
     )
     .await
     .expect("DB ROLE_DIRECTOR grants access even when session.corp_role is 0");
+}
+
+#[tokio::test]
+async fn set_password_ignores_forged_session_corp_and_enforces_db_membership_and_roles() {
+    let (ctx, char_id) = make_online_ctx();
+    let station_id = 60_003_760_i64;
+    let other_station_id = 60_003_761_i64;
+    let db_corp_id = 98_778_001_i64;
+    let forged_corp_id = 98_778_002_i64;
+    let npc_corp_id = 1_000_170_i64;
+    let db_corp_cont_id = 889_101_i64;
+    let forged_corp_cont_id = 889_102_i64;
+    let npc_corp_cont_id = 889_103_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let base_corp = snap.corporations.values().next().unwrap().clone();
+        let mut db_corp = base_corp.clone();
+        db_corp.corporation_id = db_corp_id;
+        db_corp.ceo_id = 90_000_999;
+        db_corp.hq_station_id = Some(other_station_id);
+        db_corp.members.insert(char_id);
+        db_corp.member_roles.clear();
+        snap.corporations.insert(db_corp_id, db_corp);
+
+        let mut forged_corp = base_corp;
+        forged_corp.corporation_id = forged_corp_id;
+        forged_corp.ceo_id = 90_000_998;
+        forged_corp.members.clear();
+        forged_corp.member_roles.clear();
+        // Even if stale role data lingered in forged_corp, character is not in forged_corp in DB.
+        forged_corp
+            .member_roles
+            .insert(char_id, eve_db::corp_roles::ROLE_DIRECTOR);
+        snap.corporations.insert(forged_corp_id, forged_corp);
+
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = db_corp_id;
+            ch.station_id = Some(station_id);
+        }
+
+        for (cid, owner) in [
+            (db_corp_cont_id, db_corp_id),
+            (forged_corp_cont_id, forged_corp_id),
+            (npc_corp_cont_id, npc_corp_id),
+        ] {
+            let mut item = make_item(cid, 17366, owner, station_id);
+            item.flag = InventoryFlag::CorpSAG1;
+            snap.items.insert(cid, item);
+        }
+    });
+
+    // 1. Forged/stale session.corporation_id + session.corp_role cannot access forged_corp's container.
+    let mut sess = SessionState::new(611);
+    sess.user_id = Some(1);
+    sess.character_id = Some(char_id);
+    sess.station_id = Some(station_id);
+    sess.solar_system_id = Some(30_000_142);
+    sess.corporation_id = Some(forged_corp_id);
+    sess.corp_role = eve_db::corp_roles::ROLE_DIRECTOR | eve_db::corp_roles::ROLE_EQUIPMENT_CONFIG;
+
+    let mut cfg_kw = HashMap::new();
+    cfg_kw.insert("configBitmask".into(), PyRep::Integer(1));
+    for (method, kwargs) in [("SetPassword", &HashMap::new()), ("ALSCConfigSet", &cfg_kw)] {
+        let err = handle_set_password(
+            &ctx,
+            &sess,
+            None,
+            method,
+            &[PyRep::Integer(forged_corp_cont_id), PyRep::String("forged-pw".into())],
+            kwargs,
+        )
+        .await
+        .expect_err("forged session.corporation_id must not authorize corp container");
+        assert_eq!(err.code, "ItemNotFound");
+    }
+
+    // 2. Unmatured 24h pending role grant + HQ-scoped role at wrong station fail with CorpRoleRequired.
+    let now_unix = ctx.now_unix();
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.corp_governance
+            .entry(db_corp_id)
+            .or_default()
+            .pending_role_grants
+            .insert(char_id, (eve_db::corp_roles::ROLE_DIRECTOR, now_unix + 86_400));
+        snap.corp_role_assignments.insert(
+            (db_corp_id, char_id),
+            eve_db::CorpMemberRoleAssignment {
+                roles_at_hq: eve_db::corp_roles::ROLE_EQUIPMENT_CONFIG,
+                ..Default::default()
+            },
+        );
+    });
+    let pending_err = handle_set_password(
+        &ctx,
+        &sess,
+        None,
+        "ALSCConfigSet",
+        &[PyRep::Integer(db_corp_cont_id), PyRep::String("pending-pw".into())],
+        &cfg_kw,
+    )
+    .await
+    .expect_err("unmatured pending role & wrong-station HQ role must not authorize");
+    assert_eq!(pending_err.code, "CorpRoleRequired");
+
+    // 3. Authoritative DB corp membership + location-valid DB ROLE_EQUIPMENT_CONFIG succeeds
+    //    even when session.corporation_id is None and session.corp_role is 0.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.corp_role_assignments.insert(
+            (db_corp_id, char_id),
+            eve_db::CorpMemberRoleAssignment {
+                roles_at_other: eve_db::corp_roles::ROLE_EQUIPMENT_CONFIG,
+                ..Default::default()
+            },
+        );
+    });
+    sess.corporation_id = None;
+    sess.corp_role = 0;
+    handle_set_password(
+        &ctx,
+        &sess,
+        None,
+        "ALSCConfigSet",
+        &[PyRep::Integer(db_corp_cont_id), PyRep::String("db-auth-pw".into())],
+        &cfg_kw,
+    )
+    .await
+    .expect("DB corp + location-scoped ROLE_EQUIPMENT_CONFIG must authorize regardless of stale session");
+
+    // 4. Stale session.corporation_id after character is removed from corp.members or moved to NPC corp fails.
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(corp) = snap.corporations.get_mut(&db_corp_id) {
+            corp.members.remove(&char_id);
+        }
+    });
+    sess.corporation_id = Some(db_corp_id);
+    sess.corp_role = eve_db::corp_roles::ROLE_DIRECTOR;
+    let excluded_err = handle_set_password(
+        &ctx,
+        &sess,
+        None,
+        "SetPassword",
+        &[
+            PyRep::Integer(db_corp_cont_id),
+            PyRep::String("new-pw".into()),
+            PyRep::String("db-auth-pw".into()),
+        ],
+        &HashMap::new(),
+    )
+    .await
+    .expect_err("excluded member with stale session.corporation_id must fail");
+    assert_eq!(excluded_err.code, "ItemNotFound");
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = npc_corp_id;
+        }
+    });
+    sess.corporation_id = Some(npc_corp_id);
+    let npc_err = handle_set_password(
+        &ctx,
+        &sess,
+        None,
+        "SetPassword",
+        &[PyRep::Integer(npc_corp_cont_id), PyRep::String("npc-pw".into())],
+        &HashMap::new(),
+    )
+    .await
+    .expect_err("NPC corp container cannot be modified via session.corporation_id");
+    assert_eq!(npc_err.code, "ItemNotFound");
 }

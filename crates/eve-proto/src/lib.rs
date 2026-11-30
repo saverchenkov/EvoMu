@@ -10,11 +10,13 @@
 #![forbid(unsafe_code)]
 
 pub mod client_error;
+pub mod client_error_catalogue;
 pub mod dbrow;
 pub mod marshal;
 pub mod pb;
 pub mod quasar;
 pub mod quasar_wire;
+pub mod rpc_fault;
 
 pub use client_error::{
     round_user_error_real_6dp, ClientError, ClientErrorMapping, IntoUserErrorArg, IskCents,
@@ -23,6 +25,10 @@ pub use client_error::{
     UI_LABEL_SHIP_TOO_LARGE, V24_PROGRAMMATIC_USER_ERROR_KEYS, V24_USER_ERROR_LABELS,
     WARP_PHASE_REJECTION_TABLE,
 };
+pub use client_error_catalogue::{
+    V24ClientErrorCatalogue, V24DialogParamSpec, V24ParamKind, V24ParamSpec,
+};
+pub use rpc_fault::{InternalFaultKind, RpcFault};
 
 pub use dbrow::{
     dbtype_bit_width, decode_rle, encode_rle, extract_dbrow_col_defs,
@@ -2042,4 +2048,6 @@ mod tests;
 #[cfg(test)] mod proto_cov_unit_tests;
 #[cfg(test)]
 mod marshal_dbrow_and_quasar_edge_tests;
+#[cfg(test)]
+mod client_error_catalogue_tests;
 

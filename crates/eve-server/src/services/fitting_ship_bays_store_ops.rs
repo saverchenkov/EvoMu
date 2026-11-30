@@ -247,13 +247,12 @@ pub(super) async fn handle_store_vessel(
                     ));
                 }
                 if is_corp {
-                    let flag_u16 = item.flag as u16;
-                    if !(116..=122).contains(&flag_u16) {
+                    let Some(div_idx) = eve_db::corp_division_from_flag(item.flag) else {
                         return Err(err(
                             "InvalidLocation",
                             format!("Corporation-owned {label} must be in CorpSAG1..7"),
                         ));
-                    }
+                    };
                     let (is_ceo, effective_roles) = snap.effective_corp_roles_at_db(
                         caller_corp,
                         char_id,
@@ -265,7 +264,7 @@ pub(super) async fn handle_store_vessel(
                             effective_roles,
                             eve_db::corp_roles::ROLE_DIRECTOR,
                         );
-                    let div_take_role = 1u64 << (13 + (flag_u16 - 116) as u32);
+                    let div_take_role = eve_db::corp_roles::ROLE_HANGAR_CAN_TAKE[div_idx];
                     if !is_dir_or_ceo
                         && !eve_db::corp_roles::has_role(effective_roles, div_take_role)
                     {
@@ -273,7 +272,7 @@ pub(super) async fn handle_store_vessel(
                             "CorpRoleDenied",
                             format!(
                                 "Character {char_id} lacks corporation hangar division {} take role for {label}",
-                                flag_u16 - 115
+                                div_idx + 1
                             ),
                         ));
                     }

@@ -518,7 +518,7 @@ fn deposit_plex_inner(
             if item.flag != InventoryFlag::Hangar {
                 return Err(rpc_err("ItemNotFound", "PLEX item is not in your hangar at this location"));
             }
-        } else if corp_id > 0 && item.owner_id == corp_id && (116..=122).contains(&(item.flag as i64)) {
+        } else if corp_id > 0 && item.owner_id == corp_id && eve_db::is_corp_hangar_flag(item.flag) {
             crate::services::inventory_bound::validate_corp_source_item_take_access_in_snap(
                 ctx, snap, char_id, corp_id, &item,
             )?;

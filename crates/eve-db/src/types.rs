@@ -287,6 +287,96 @@ impl InventoryFlag {
     pub fn is_service_slot(&self) -> bool {
         matches!(self as &Self, Self::ServiceSlot0 | Self::ServiceSlot1 | Self::ServiceSlot2 | Self::ServiceSlot3 | Self::ServiceSlot4 | Self::ServiceSlot5 | Self::ServiceSlot6 | Self::ServiceSlot7)
     }
+
+    /// Converts `self` to a 0-based corporation hangar division index (`0..=6`),
+    /// returning `None` for non-corp-hangar flags.
+    pub const fn corp_division(self) -> Option<usize> {
+        corp_division_from_flag(self)
+    }
+
+    /// Converts a 0-based corporation hangar division index (`0..=6`) to its `InventoryFlag`.
+    pub const fn from_corp_division(div_idx: usize) -> Option<Self> {
+        corp_flag_from_division(div_idx)
+    }
+
+    /// Returns `true` iff `self` is one of `CorpSAG1..=CorpSAG7`.
+    pub const fn is_corp_hangar(self) -> bool {
+        is_corp_hangar_flag(self)
+    }
+}
+
+/// First corporation hangar division flag (`CorpSAG1`).
+/// Track 1 preserves `116` (zero behavior change); Track 2 flips atomically to V24 `115` (#1646).
+pub const CORP_HANGAR_FIRST_FLAG: u16 = InventoryFlag::CorpSAG1 as u16;
+/// Last corporation hangar division flag (`CorpSAG7`).
+pub const CORP_HANGAR_LAST_FLAG: u16 = InventoryFlag::CorpSAG7 as u16;
+/// Number of corporation hangar divisions (`CorpSAG1..=CorpSAG7`).
+pub const CORP_HANGAR_DIVISION_COUNT: usize = 7;
+
+/// All 7 corporation hangar division flags in 0-based division order (`0..7`).
+pub const CORP_HANGAR_FLAGS: [InventoryFlag; CORP_HANGAR_DIVISION_COUNT] = [
+    InventoryFlag::CorpSAG1,
+    InventoryFlag::CorpSAG2,
+    InventoryFlag::CorpSAG3,
+    InventoryFlag::CorpSAG4,
+    InventoryFlag::CorpSAG5,
+    InventoryFlag::CorpSAG6,
+    InventoryFlag::CorpSAG7,
+];
+
+/// Converts an `InventoryFlag` to a 0-based corporation hangar division index (`0..=6`),
+/// returning `None` for non-corp-hangar flags.
+pub const fn corp_division_from_flag(flag: InventoryFlag) -> Option<usize> {
+    match flag {
+        InventoryFlag::CorpSAG1 => Some(0),
+        InventoryFlag::CorpSAG2 => Some(1),
+        InventoryFlag::CorpSAG3 => Some(2),
+        InventoryFlag::CorpSAG4 => Some(3),
+        InventoryFlag::CorpSAG5 => Some(4),
+        InventoryFlag::CorpSAG6 => Some(5),
+        InventoryFlag::CorpSAG7 => Some(6),
+        _ => None,
+    }
+}
+
+/// Converts a raw numeric flag ID (`i64` / `u16`) to a 0-based corporation hangar division index (`0..=6`).
+pub const fn corp_division_from_flag_id(flag_id: i64) -> Option<usize> {
+    const F0: i64 = InventoryFlag::CorpSAG1 as i64;
+    const F1: i64 = InventoryFlag::CorpSAG2 as i64;
+    const F2: i64 = InventoryFlag::CorpSAG3 as i64;
+    const F3: i64 = InventoryFlag::CorpSAG4 as i64;
+    const F4: i64 = InventoryFlag::CorpSAG5 as i64;
+    const F5: i64 = InventoryFlag::CorpSAG6 as i64;
+    const F6: i64 = InventoryFlag::CorpSAG7 as i64;
+    match flag_id {
+        F0 => Some(0),
+        F1 => Some(1),
+        F2 => Some(2),
+        F3 => Some(3),
+        F4 => Some(4),
+        F5 => Some(5),
+        F6 => Some(6),
+        _ => None,
+    }
+}
+
+/// Converts a 0-based corporation hangar division index (`0..=6`) to its `InventoryFlag`.
+pub const fn corp_flag_from_division(div_idx: usize) -> Option<InventoryFlag> {
+    if div_idx < CORP_HANGAR_FLAGS.len() {
+        Some(CORP_HANGAR_FLAGS[div_idx])
+    } else {
+        None
+    }
+}
+
+/// Returns `true` iff `flag` is one of `CorpSAG1..=CorpSAG7`.
+pub const fn is_corp_hangar_flag(flag: InventoryFlag) -> bool {
+    corp_division_from_flag(flag).is_some()
+}
+
+/// Returns `true` iff raw numeric `flag_id` is one of `CorpSAG1..=CorpSAG7`.
+pub const fn is_corp_hangar_flag_id(flag_id: i64) -> bool {
+    corp_division_from_flag_id(flag_id).is_some()
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1514,4 +1604,57 @@ pub struct AsteroidRecord {
 
 pub use crate::snapshot_ext::*;
 #[cfg(test)] #[path = "types_unit_tests.rs"] mod types_unit_tests;
+
+#[cfg(test)]
+mod corp_flag_unit_tests {
+    use super::*;
+
+    #[test]
+    fn corp_division_flag_roundtrip_and_boundaries() {
+        assert_eq!(CORP_HANGAR_DIVISION_COUNT, 7);
+        assert_eq!(CORP_HANGAR_FLAGS.len(), CORP_HANGAR_DIVISION_COUNT);
+        assert_eq!(CORP_HANGAR_FIRST_FLAG, InventoryFlag::CorpSAG1 as u16);
+        assert_eq!(CORP_HANGAR_LAST_FLAG, InventoryFlag::CorpSAG7 as u16);
+        assert_eq!(CORP_HANGAR_FIRST_FLAG, 116);
+        assert_eq!(CORP_HANGAR_LAST_FLAG, 122);
+
+        for (i, &expected_flag) in CORP_HANGAR_FLAGS.iter().enumerate() {
+            assert_eq!(corp_flag_from_division(i), Some(expected_flag));
+            assert_eq!(InventoryFlag::from_corp_division(i), Some(expected_flag));
+            assert_eq!(corp_division_from_flag(expected_flag), Some(i));
+            assert_eq!(expected_flag.corp_division(), Some(i));
+            assert_eq!(corp_division_from_flag_id(expected_flag as i64), Some(i));
+            assert!(is_corp_hangar_flag(expected_flag));
+            assert!(expected_flag.is_corp_hangar());
+            assert!(is_corp_hangar_flag_id(expected_flag as i64));
+        }
+
+        // Out-of-range divisions
+        assert_eq!(corp_flag_from_division(7), None);
+        assert_eq!(corp_flag_from_division(usize::MAX), None);
+        assert_eq!(InventoryFlag::from_corp_division(7), None);
+
+        // Non-corp-hangar enum variants
+        for non_corp in [
+            InventoryFlag::None,
+            InventoryFlag::Hangar,
+            InventoryFlag::Cargo,
+            InventoryFlag::CorpDeliveries,
+            InventoryFlag::Locked,
+            InventoryFlag::Deliveries,
+        ] {
+            assert_eq!(corp_division_from_flag(non_corp), None);
+            assert!(!is_corp_hangar_flag(non_corp));
+            assert!(!non_corp.is_corp_hangar());
+            assert_eq!(corp_division_from_flag_id(non_corp as i64), None);
+            assert!(!is_corp_hangar_flag_id(non_corp as i64));
+        }
+
+        // Out-of-range numeric IDs (including Track 2 boundary 115, upper bound 123, negatives, u16 wrap)
+        for bad_id in [0_i64, -1, 115, 123, i64::MIN, i64::MAX, (1_i64 << 16) + 116] {
+            assert_eq!(corp_division_from_flag_id(bad_id), None);
+            assert!(!is_corp_hangar_flag_id(bad_id));
+        }
+    }
+}
 

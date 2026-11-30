@@ -1295,11 +1295,14 @@ impl UserErrorKey {
             }
             Self::CustomInfo => vec![("info".into(), PyRep::ascii_bytes(self.as_str()))],
             Self::UnMachoDestination => {
-                vec![("info".into(), PyRep::ascii_bytes(self.as_str()))]
+                vec![("what".into(), PyRep::ascii_bytes(self.as_str()))]
             }
             Self::CustomNotify => vec![("notify".into(), PyRep::ascii_bytes(self.as_str()))],
             Self::CustomError => vec![("error".into(), PyRep::ascii_bytes(self.as_str()))],
-            Self::CustomQuestion => vec![("question".into(), PyRep::ascii_bytes(self.as_str()))],
+            Self::CustomQuestion => vec![
+                ("header".into(), PyRep::ascii_bytes(self.as_str())),
+                ("question".into(), PyRep::ascii_bytes(self.as_str())),
+            ],
             Self::NotCloseEnoughToJump => vec![("maxdist".into(), PyRep::Integer(2_500))],
             Self::InvalidTargetGroup => vec![("groupName".into(), PyRep::ascii_bytes(""))],
             Self::CannotUseFittingInStructureWithoutDeed
@@ -1334,12 +1337,14 @@ impl UserErrorKey {
     /// Default dictionary arguments when converting a single-string [`BridgeRpcError`] into [`ClientError::User`].
     pub fn default_args_with_message(&self, message: &str) -> Vec<(String, PyRep)> {
         match self {
-            Self::CustomInfo | Self::UnMachoDestination => {
-                vec![("info".into(), PyRep::ascii_bytes(message))]
-            }
+            Self::CustomInfo => vec![("info".into(), PyRep::ascii_bytes(message))],
+            Self::UnMachoDestination => vec![("what".into(), PyRep::ascii_bytes(message))],
             Self::CustomNotify => vec![("notify".into(), PyRep::ascii_bytes(message))],
             Self::CustomError => vec![("error".into(), PyRep::ascii_bytes(message))],
-            Self::CustomQuestion => vec![("question".into(), PyRep::ascii_bytes(message))],
+            Self::CustomQuestion => vec![
+                ("header".into(), PyRep::ascii_bytes(self.as_str())),
+                ("question".into(), PyRep::ascii_bytes(message)),
+            ],
             Self::SlashError => vec![("reason".into(), PyRep::ascii_bytes(message))],
             Self::ModuleFitFailed => vec![
                 ("moduleName".into(), PyRep::ascii_bytes("Module")),
@@ -1382,7 +1387,7 @@ pub enum ClientError {
     Unimplemented { service: String, method: String },
     /// Internal / runtime exception (`exceptions.RuntimeError(msg)`).
     Internal(String),
-    /// Session or bound-object mismatch (`eveexceptions.UserError('UnMachoDestination', {'info': msg})`).
+    /// Session or bound-object mismatch (`eveexceptions.UserError('UnMachoDestination', {'what': msg})`).
     SessionMismatch(String),
 }
 
@@ -1647,7 +1652,7 @@ impl ClientError {
             Self::SessionMismatch(msg) => encode_wrapped_user_error(
                 original_command,
                 UserErrorKey::UnMachoDestination.as_str(),
-                vec![(PyRep::ascii_bytes("info"), text_to_wire_pyrep(msg))],
+                vec![(PyRep::ascii_bytes("what"), text_to_wire_pyrep(msg))],
             ),
         }
     }
@@ -1795,7 +1800,7 @@ impl BridgeRpcError {
                 } else if args.len() == 1
                     && matches!(
                         args[0].0.as_str(),
-                        "info" | "notify" | "error" | "reason" | "question"
+                        "info" | "notify" | "error" | "reason" | "question" | "what"
                     )
                 {
                     args[0].1.as_str().unwrap_or(&code_str).to_string()
@@ -2068,7 +2073,7 @@ impl BridgeRpcError {
             matches!(service.trim(), "slash" | "publicQaToolsServer") && method == "SlashCmd";
 
         if let Some(ref typed) = self.client_error {
-            let is_typed_slash = matches!(
+            let preserve_on_slash_rpc = matches!(
                 typed.as_ref(),
                 ClientError::User {
                     key: UserErrorKey::SlashError,
@@ -2076,9 +2081,11 @@ impl BridgeRpcError {
                 } | ClientError::Rejected {
                     key: UserErrorKey::SlashError,
                     ..
-                }
+                } | ClientError::Internal(_)
+                    | ClientError::Unimplemented { .. }
+                    | ClientError::SessionMismatch(_)
             );
-            if !is_slash_rpc || is_typed_slash {
+            if !is_slash_rpc || preserve_on_slash_rpc {
                 return ClientErrorMapping {
                     client_error: (**typed).clone(),
                     used_unmapped_custom_info_fallback: false,

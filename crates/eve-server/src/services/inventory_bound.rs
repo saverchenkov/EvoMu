@@ -1145,9 +1145,7 @@ pub(crate) fn validate_corp_source_item_take_access_in_snap(
         return Ok(());
     }
 
-    let flag_num = root_flag as i64;
-    if (116..=122).contains(&flag_num) {
-        let div_idx = (flag_num - 116) as usize;
+    if let Some(div_idx) = eve_db::corp_division_from_flag(root_flag) {
         let div_take_role = if inside_corp_container {
             eve_db::corp_roles::ROLE_CONTAINER_CAN_TAKE[div_idx]
         } else {
@@ -1345,7 +1343,7 @@ pub(crate) fn validate_movable_item_not_piloted_or_bare_space_in_snap(
     flag_u16: u16,
 ) -> Result<(), BridgeRpcError> {
     let is_caller_own_same_dock_ship_noop = !snap.items.contains_key(&dest_loc)
-        && !(116..=122).contains(&flag_u16)
+        && !eve_db::is_corp_hangar_flag_id(i64::from(flag_u16))
         && dest_loc > 0
         && item.location_id == dest_loc
         && snap
@@ -1604,7 +1602,7 @@ pub(crate) fn recheck_invbroker_add_auth_in_snap(
                     && snap.corporations.contains_key(&src_cont.owner_id)
                 {
                     src_cont.owner_id
-                } else if (116..=122).contains(&(src_cont.flag as i64))
+                } else if eve_db::is_corp_hangar_flag(src_cont.flag)
                     && live_corp_id > 0
                     && orig_item.owner_id == live_corp_id
                 {
@@ -1636,14 +1634,9 @@ pub(crate) fn recheck_invbroker_add_auth_in_snap(
                         Some(src_cont.location_id),
                         ctx.now_unix(),
                     );
-                    let src_cont_flag = src_cont.flag as i64;
-                    let div_idx = if (116..=122).contains(&src_cont_flag) {
-                        (src_cont_flag - 116) as usize
-                    } else {
-                        0
-                    };
+                    let div_idx = eve_db::corp_division_from_flag(src_cont.flag).unwrap_or(0);
                     let req_container_take_role =
-                        eve_db::corp_roles::ROLE_CONTAINER_CAN_TAKE[div_idx.min(6)];
+                        eve_db::corp_roles::ROLE_CONTAINER_CAN_TAKE[div_idx];
                     if !is_ceo
                         && (roles & (eve_db::corp_roles::ROLE_DIRECTOR | req_container_take_role)) == 0
                     {

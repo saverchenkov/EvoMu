@@ -211,9 +211,7 @@ fn check_item_repair_ownership_and_role(
     } else {
         snap.items.get(&it.location_id).map(|p| p.flag).unwrap_or(it.flag)
     };
-    let f = eff_flag as i64;
-    if (116..=122).contains(&f) {
-        let div_idx = ((f - 116) as usize).min(6);
+    if let Some(div_idx) = eve_db::corp_division_from_flag(eff_flag) {
         let req_mask = eve_db::corp_roles::ROLE_HANGAR_CAN_TAKE[div_idx]
             | eve_db::corp_roles::ROLE_CONTAINER_CAN_TAKE[div_idx];
         if (roles & req_mask) != 0 {

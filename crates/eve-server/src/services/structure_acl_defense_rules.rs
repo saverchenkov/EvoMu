@@ -1338,7 +1338,7 @@ pub fn finalize_fuel_bay_move_in_snap(
             }
         }
         if !to_fuel {
-            let new_owner = if (116..=122).contains(&(new_flag as u16)) && caller_corp > 0 {
+            let new_owner = if eve_db::is_corp_hangar_flag(new_flag) && caller_corp > 0 {
                 caller_corp
             } else {
                 char_id

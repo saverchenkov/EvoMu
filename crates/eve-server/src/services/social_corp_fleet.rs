@@ -1214,8 +1214,8 @@ pub async fn handle(
                         if !has_trader {
                             return Err(BridgeRpcError { code: "CorpRoleDenied".into(), message: "Delivering corporation-owned items requires Trader, Accountant, or Director role".into(), client_error: None });
                         }
-                        if (116..=122).contains(&flag_u16) {
-                            let req_take_role = 1u64 << (13 + (flag_u16 - 116));
+                        if let Some(div_idx) = eve_db::corp_division_from_flag(item.flag) {
+                            let req_take_role = corp_roles::ROLE_HANGAR_CAN_TAKE[div_idx];
                             if !is_ceo
                                 && !corp_roles::has_role(caller_roles, corp_roles::ROLE_DIRECTOR)
                                 && !corp_roles::has_role(caller_roles, corp_roles::ROLE_ACCOUNTANT)
@@ -1236,7 +1236,13 @@ pub async fn handle(
                                 personal_deliveries.push((item.type_id, item.quantity));
                             }
                             item.owner_id = corp_id;
-                            let out_flag = match target_id_or_div { 1..=7 => 115 + target_id_or_div, 116..=122 => target_id_or_div, _ => InventoryFlag::Deliveries as i64 };
+                            let out_flag = match target_id_or_div {
+                                1..=7 => eve_db::corp_flag_from_division((target_id_or_div - 1) as usize)
+                                    .map(|f| f as i64)
+                                    .unwrap_or(InventoryFlag::Deliveries as i64),
+                                _ if eve_db::is_corp_hangar_flag_id(target_id_or_div) => target_id_or_div,
+                                _ => InventoryFlag::Deliveries as i64,
+                            };
                             item.flag = InventoryFlag::from_u16(out_flag as u16);
                             item.version += 1;
                             last_res = (item.owner_id, out_flag);

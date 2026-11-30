@@ -26,7 +26,7 @@ fn item_to_packed_cells(ctx: &ServerContext, i: &eve_db::InventoryItemRecord) ->
     ]
 }
 
-/// Intercepts `invbroker.List` and `invbroker.Add` when operating on corporation hangar divisions (`116..=122`)
+/// Intercepts `invbroker.List` and `invbroker.Add` when operating on corporation hangar divisions (`CorpSAG1..=CorpSAG7`)
 /// to enforce 24h-delayed division query/take roles (`feat:corporation.hangar-divisions`), `corpFittingMgr` role gates,
 /// `corporationSvc` employment records, and fleet Command Burst scope (`feat:fleet.fleet-boost-scope`).
 pub async fn handle_corp_hangar_invbroker(
@@ -56,7 +56,7 @@ pub async fn handle_corp_hangar_invbroker(
             .first()
             .and_then(|a| a.as_i64())
             .or_else(|| kwargs.get("flag").and_then(|v| v.as_i64()))
-            .filter(|&f| (116..=122).contains(&f))?;
+            .filter(|&f| eve_db::is_corp_hangar_flag_id(f))?;
         let (_, char_id) = match ServerContext::require_character(session) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
@@ -99,8 +99,8 @@ pub async fn handle_corp_hangar_invbroker(
             char_id,
             Some(bound_loc_id),
         );
-        let div_idx = (list_flag_filter - 116) as u32;
-        let req_query_role = 1u64 << (20 + div_idx);
+        let div_idx = eve_db::corp_division_from_flag_id(list_flag_filter)?;
+        let req_query_role = eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY[div_idx];
         if !is_ceo && !eve_db::corp_roles::has_role(roles, req_query_role) {
             return Some(Err(BridgeRpcError {
                 code: "CorpRoleDenied".into(),
@@ -136,23 +136,21 @@ pub async fn handle_corp_hangar_invbroker(
             .unwrap_or(0);
         let src_flag_opt = ctx.db.with_snapshot(|snap| {
             snap.items.get(&item_id).and_then(|it| {
-                let fv = it.flag as i64;
-                if it.owner_id == corp_id && (116..=122).contains(&fv) {
-                    Some((fv, it.location_id))
+                if it.owner_id == corp_id {
+                    eve_db::corp_division_from_flag(it.flag).map(|div_idx| (div_idx, it.location_id))
                 } else {
                     None
                 }
             })
         });
-        if let Some((flag_val, src_loc)) = src_flag_opt {
+        if let Some((div_idx, src_loc)) = src_flag_opt {
             let (is_ceo, roles) = super::inventory_fitting::get_effective_corp_roles_at_location(
                 ctx,
                 corp_id,
                 char_id,
                 Some(src_loc),
             );
-            let div_idx = (flag_val - 116) as u32;
-            let req_take_role = 1u64 << (13 + div_idx);
+            let req_take_role = eve_db::corp_roles::ROLE_HANGAR_CAN_TAKE[div_idx];
             if !is_ceo && !eve_db::corp_roles::has_role(roles, req_take_role) {
                 return Some(Err(BridgeRpcError {
                     code: "CorpRoleDenied".into(),
