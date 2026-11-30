@@ -131,8 +131,12 @@ async fn test_batch5_station_damage_crimewatch_shutdown_scanners() {
         },
         None,
     );
-    let PyRep::Tuple(ref dw_parts) = destiny_wire else {
+    let PyRep::Tuple(ref dw_outer) = destiny_wire else {
         panic!("expected Destiny wire tuple");
+    };
+    assert_eq!(dw_outer[0], PyRep::Integer(1));
+    let PyRep::Tuple(ref dw_parts) = dw_outer[1] else {
+        panic!("expected Destiny action tuple");
     };
     assert_eq!(dw_parts[0], PyRep::String("OnDamageStateChange".into()));
     let PyRep::Tuple(ref ev_dmg) = dw_parts[1] else {

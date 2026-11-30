@@ -7268,13 +7268,13 @@ async fn arch_933_t7kd_on_session_changed_wakeup_never_emits_standalone_notifica
     // 1. Tick drain with OnSessionChanged queued when session matches DB: no standalone Notification
     //    and no empty SessionChangeNotification, while regular notifications pass through.
     ctx.notify(
-        NotificationTarget::Character(char_id),
+        crate::router::NotificationTarget::Character(char_id),
         "OnSessionChanged",
         "charid",
         vec![],
     );
     ctx.notify(
-        NotificationTarget::Character(char_id),
+        crate::router::NotificationTarget::Character(char_id),
         "OnSkillQueueChanged",
         "charid",
         vec![],
@@ -7313,7 +7313,7 @@ async fn arch_933_t7kd_on_session_changed_wakeup_never_emits_standalone_notifica
     assert!(
         pkts_noop.iter().all(|raw| {
             MachoPacket::from_pyrep(raw)
-                .is_ok_and(|p| p.packet_type != MachoPacketType::SessionChangeNotification)
+                .is_some_and(|p| p.packet_type != MachoPacketType::SessionChangeNotification)
         }),
         "no SessionChangeNotification packet expected when session did not change"
     );
@@ -7325,7 +7325,7 @@ async fn arch_933_t7kd_on_session_changed_wakeup_never_emits_standalone_notifica
         }
     });
     ctx.notify(
-        NotificationTarget::Character(char_id),
+        crate::router::NotificationTarget::Character(char_id),
         "OnSessionChanged",
         "charid",
         vec![],
@@ -7355,14 +7355,14 @@ async fn arch_933_t7kd_on_session_changed_wakeup_never_emits_standalone_notifica
     assert!(
         pkts_chg.iter().any(|raw| {
             MachoPacket::from_pyrep(raw)
-                .is_ok_and(|p| p.packet_type == MachoPacketType::SessionChangeNotification)
+                .is_some_and(|p| p.packet_type == MachoPacketType::SessionChangeNotification)
         }),
         "expected wire SessionChangeNotification packet"
     );
 
     // 3. Post-RPC drain with OnSessionChanged queued in both char queue and session.notifications.
     ctx.notify(
-        NotificationTarget::Character(char_id),
+        crate::router::NotificationTarget::Character(char_id),
         "OnSessionChanged",
         "charid",
         vec![],

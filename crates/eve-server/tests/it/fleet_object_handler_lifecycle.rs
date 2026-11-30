@@ -453,7 +453,7 @@ async fn test_fleet_object_and_manager_lifecycle() {
     .await
     .expect("dogmaIM.Activate real weapon damage against watched Pilot 1");
 
-    let notifs = ctx.drain_notifications_for_char(PILOT2);
+    let mut notifs = ctx.drain_notifications_for_char(PILOT2);
     assert!(
         !notifs.iter().any(|n| n.event == "OnDamageStateChange"),
         "Watcher Pilot 2 must not receive standalone MachoNet OnDamageStateChange"

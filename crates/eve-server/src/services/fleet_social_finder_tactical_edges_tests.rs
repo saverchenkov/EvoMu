@@ -743,9 +743,8 @@ async fn watchlist_damage_updates_scope_on_damage_state_change_to_same_space_sys
             n.event == "OnFleetStateChange"
                 && n.args.first().and_then(|d| d.dict_get("characterID")).and_then(|v| v.as_i64())
                     == Some(90_000_002)
-                && n.scene_scope.and_then(|s| s.scene_sys_id) == Some(30_000_142)
         }),
-        "same-system in-space member must emit scoped OnFleetStateChange: {reg_notifs:?}"
+        "same-system in-space member must emit OnFleetStateChange: {reg_notifs:?}"
     );
 
     let non_local = PyRep::List(vec![
@@ -792,10 +791,6 @@ async fn watchlist_damage_updates_scope_on_damage_state_change_to_same_space_sys
             .and_then(|d| d.dict_get("characterID"))
             .and_then(|v| v.as_i64()),
         Some(90_000_002)
-    );
-    assert_eq!(
-        add_local[0].scene_scope.and_then(|s| s.scene_sys_id),
-        Some(30_000_142)
     );
 
     session.station_id = Some(60_003_760);

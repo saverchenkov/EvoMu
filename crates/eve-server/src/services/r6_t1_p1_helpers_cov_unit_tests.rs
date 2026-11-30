@@ -1049,6 +1049,7 @@ async fn step_active_breacher_dots_total_hp_damage_ratios_and_zero_gates_pin_mut
         .await
         .unwrap();
     let _ = ctx.drain_notifications_for_char(attacker_id);
+    let _ = sys_handle.drain_observer_updates(t_layered).await;
     step_active_breacher_dots(&ctx, &sys_handle, sys_id, 1.0).await;
 
     let cs_layered = sys_handle.get_combat_state(t_layered).await.unwrap().unwrap();
@@ -1081,6 +1082,7 @@ async fn step_active_breacher_dots_total_hp_damage_ratios_and_zero_gates_pin_mut
 
         let (s, a, h) = obs_evs
             .iter()
+            .rev()
             .find_map(|e| match e {
                 eve_destiny::DestinyEvent::OnDamageStateChange {
                     ball_id: bid,

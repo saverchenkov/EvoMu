@@ -650,8 +650,12 @@ async fn test_c1_c2_turret_tracking_missiles_and_damage_pipeline() {
     let PyRep::Tuple(outer) = wire else {
         panic!("expected Destiny wire tuple");
     };
-    assert_eq!(outer[0], PyRep::String("OnDamageStateChange".into()));
-    let PyRep::Tuple(args) = &outer[1] else {
+    assert_eq!(outer[0], PyRep::Integer(10));
+    let PyRep::Tuple(action) = &outer[1] else {
+        panic!("expected Destiny action tuple");
+    };
+    assert_eq!(action[0], PyRep::String("OnDamageStateChange".into()));
+    let PyRep::Tuple(args) = &action[1] else {
         panic!("expected Destiny OnDamageStateChange args tuple");
     };
     assert_eq!(args[0], PyRep::Integer(target_ball_id));
