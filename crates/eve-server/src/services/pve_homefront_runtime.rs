@@ -7,15 +7,15 @@ use crate::router::ServerContext;
 use crate::services::combat_crimewatch::{extended_npcs_in_system, remove_extended_npc};
 use crate::services::pve_homefront_sites::{
     advance_next_raid_hauler, apply_homefront_direct_damage_in_space,
-    cleanup_homefront_raid_crates_in_snap, collect_homefront_all_balls_for_despawn,
-    count_valid_raid_depot_crates_in_snap, despawn_homefront_balls_sync,
-    effective_homefront_despawn_at_sec, ensure_contribution_fields, insert_scene_item_in_snap,
-    mark_homefront_failed_and_cleanup_in_snap, raid_hauler_ball, register_homefront_npc_entity,
-    resolve_runtime_record_in_snap, runtime_record_objective_complete,
-    set_homefront_relay_tethered, spawn_aar_basileus_in_space, spawn_aar_cache_in_space,
-    spawn_ball_sync_with_claim, spawn_homefront_outer_entry_sync, spawn_next_aar_wave_in_space,
-    spawn_or_reconcile_pocket_entities_with_handle, try_settle_completed_homefront_live,
-    HOMEFRONT_TRAFFIC_CONTRABAND_TYPE_ID, HOMEFRONT_TRAFFIC_TIMER_SECS,
+    collect_and_cleanup_homefront_balls_in_snap, count_valid_raid_depot_crates_in_snap,
+    despawn_homefront_balls_sync, effective_homefront_despawn_at_sec, ensure_contribution_fields,
+    insert_scene_item_in_snap, mark_homefront_failed_and_cleanup_in_snap, raid_hauler_ball,
+    register_homefront_npc_entity, resolve_runtime_record_in_snap,
+    runtime_record_objective_complete, set_homefront_relay_tethered, spawn_aar_basileus_in_space,
+    spawn_aar_cache_in_space, spawn_ball_sync_with_claim, spawn_homefront_outer_entry_sync,
+    spawn_next_aar_wave_in_space, spawn_or_reconcile_pocket_entities_with_handle,
+    try_settle_completed_homefront_live, HOMEFRONT_TRAFFIC_CONTRABAND_TYPE_ID,
+    HOMEFRONT_TRAFFIC_TIMER_SECS,
 };
 use crate::system_actor::{SystemHandle, SystemView};
 use eve_db::{
@@ -314,17 +314,7 @@ fn cleanup_expired_homefront_sites_sync(
 
             let mut despawn_ops = Vec::with_capacity(expired_ids.len());
             for (sys_id, inst_id) in expired_ids {
-                let mut balls = snap
-                    .dungeon_runtime
-                    .homefront_runtimes
-                    .get(&inst_id)
-                    .map(collect_homefront_all_balls_for_despawn)
-                    .unwrap_or_default();
-                for bid in cleanup_homefront_raid_crates_in_snap(snap, inst_id) {
-                    if !balls.contains(&bid) {
-                        balls.push(bid);
-                    }
-                }
+                let balls = collect_and_cleanup_homefront_balls_in_snap(snap, inst_id);
                 snap.dungeon_runtime.homefront_runtimes.remove(&inst_id);
                 if let Some(list) = snap.pve_special_sites.homefront_sites.get_mut(&sys_id) {
                     list.retain(|s| s.instance_id != inst_id);

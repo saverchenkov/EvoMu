@@ -1089,12 +1089,49 @@ pub(super) fn cleanup_homefront_raid_crates_in_snap(
         if !depot_has_other_items {
             snap.remove_system_cleanup_item(depot_id);
             snap.sp6_lifecycle.space_object_meta.remove(&depot_id);
-        }
-        if !removed_balls.contains(&depot_id) {
-            removed_balls.push(depot_id);
+            if !removed_balls.contains(&depot_id) {
+                removed_balls.push(depot_id);
+            }
         }
     }
     removed_balls
+}
+
+pub(super) fn collect_and_cleanup_homefront_balls_in_snap(
+    snap: &mut WorldStateSnapshot,
+    instance_id: i64,
+) -> Vec<i64> {
+    let mut balls = snap
+        .dungeon_runtime
+        .homefront_runtimes
+        .get(&instance_id)
+        .map(collect_homefront_all_balls_for_despawn)
+        .unwrap_or_default();
+    for bid in cleanup_homefront_raid_crates_in_snap(snap, instance_id) {
+        if !balls.contains(&bid) {
+            balls.push(bid);
+        }
+    }
+    // Keep the Raid depot ball in SystemActor if non-site items retained it in snap.items.
+    if let Some(depot_id) = snap
+        .dungeon_runtime
+        .homefront_runtimes
+        .get(&instance_id)
+        .and_then(|rec| match &rec.progress {
+            HomefrontProgressRecord::Raid {
+                delivery_depot_ball_id,
+                ..
+            } if *delivery_depot_ball_id > 0
+                && snap.items.contains_key(delivery_depot_ball_id) =>
+            {
+                Some(*delivery_depot_ball_id)
+            }
+            _ => None,
+        })
+    {
+        balls.retain(|&id| id != depot_id);
+    }
+    balls
 }
 
 pub(super) fn mark_homefront_failed_and_cleanup_in_snap(
@@ -1103,19 +1140,12 @@ pub(super) fn mark_homefront_failed_and_cleanup_in_snap(
     now: u64,
     reason: impl Into<String>,
 ) -> Vec<i64> {
-    let mut balls = Vec::new();
     if let Some(rec) = snap.dungeon_runtime.homefront_runtimes.get_mut(&instance_id) {
         rec.failed = true;
         rec.failure_reason = Some(reason.into());
         mark_homefront_finished_grace_in_snap(rec, now);
-        balls = collect_homefront_all_balls_for_despawn(rec);
     }
-    for bid in cleanup_homefront_raid_crates_in_snap(snap, instance_id) {
-        if !balls.contains(&bid) {
-            balls.push(bid);
-        }
-    }
-    balls
+    collect_and_cleanup_homefront_balls_in_snap(snap, instance_id)
 }
 
 /// Counts only site-originated Raid crate items inside `delivery_depot_ball_id` (`dropped_crate_item_ids`),
@@ -1143,14 +1173,14 @@ pub(super) fn count_valid_raid_depot_crates_in_snap(
     for it in snap.items.values() {
         if it.location_id == *delivery_depot_ball_id
             && it.type_id == loot_tid
-            && it.quantity > 0
+            && it.singleton
+            && it.quantity == 1
             && dropped_crate_item_ids.contains(&it.item_id)
         {
             total += 1;
             if rec.entered_pilots.contains_key(&it.owner_id) {
-                let qty = u32::try_from(it.quantity).unwrap_or(0);
                 let entry = per_owner.entry(it.owner_id).or_insert(0);
-                *entry = entry.saturating_add(qty);
+                *entry = entry.saturating_add(1);
             }
         }
     }
@@ -1732,11 +1762,18 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_handle(
     if reconcile_only && !pre.pocket_spawned {
         return;
     }
-    let view = sys_h.view();
-    let view_sim_elapsed = view.sim_elapsed_secs;
-    if pre.pocket_spawned
-        && super::pve_homefront_runtime::pocket_anchor_balls_present_in_view(&pre, &view)
-    {
+    let (view_sim_elapsed, anchors_present) = {
+        let initial_view = sys_h.view();
+        (
+            initial_view.sim_elapsed_secs,
+            pre.pocket_spawned
+                && super::pve_homefront_runtime::pocket_anchor_balls_present_in_view(
+                    &pre,
+                    &initial_view,
+                ),
+        )
+    };
+    if anchors_present {
         return;
     }
 
@@ -1755,6 +1792,10 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_handle(
                         return Ok(None);
                     }
                     let was_spawned = live.pocket_spawned;
+                    // Concurrent cold-pocket callers lose the atomic claim and must not double-spawn.
+                    if !pre.pocket_spawned && was_spawned {
+                        return Ok(None);
+                    }
                     if !was_spawned {
                         live.pocket_spawned = true;
                         if live.last_sim_elapsed_secs.is_none() {
@@ -1848,6 +1889,7 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_handle(
         claimed
     };
 
+    let view = sys_h.view();
     let sys_id = rec.solar_system_id;
     let pos = DVec3::from_array(rec.pocket_position);
     let bp = record_to_bp(&rec.blueprint);
@@ -2980,12 +3022,7 @@ pub async fn activate_homefront_acceleration_gate(
                     mark_homefront_finished_grace_in_snap(rec, now);
                     let sys_id = rec.solar_system_id;
                     let err = failed_site_err(rec);
-                    let mut balls = collect_homefront_all_balls_for_despawn(rec);
-                    for bid in cleanup_homefront_raid_crates_in_snap(snap, instance_id) {
-                        if !balls.contains(&bid) {
-                            balls.push(bid);
-                        }
-                    }
+                    let balls = collect_and_cleanup_homefront_balls_in_snap(snap, instance_id);
                     return Ok(GateSnapshotResult::Rejected {
                         err,
                         despawn: Some((sys_id, balls)),
@@ -3136,6 +3173,17 @@ fn peek_instance_sim_elapsed_secs(ctx: &ServerContext, instance_id: i64) -> Opti
         .map(|h| h.view().sim_elapsed_secs)
 }
 
+struct HomefrontPilotActionFailure {
+    err: BridgeRpcError,
+    despawn: Option<(SolarSystemId, Vec<i64>)>,
+}
+
+impl From<BridgeRpcError> for HomefrontPilotActionFailure {
+    fn from(err: BridgeRpcError) -> Self {
+        Self { err, despawn: None }
+    }
+}
+
 fn verify_active_pilot_and_timeout_in_snap<'a>(
     snap: &'a mut WorldStateSnapshot,
     sde: &SdeRegistry,
@@ -3143,15 +3191,16 @@ fn verify_active_pilot_and_timeout_in_snap<'a>(
     instance_id: i64,
     now: u64,
     cur_sim_opt: Option<f64>,
-) -> Result<&'a mut HomefrontRuntimeRecord, Result<HomefrontRuntimeState, BridgeRpcError>> {
+) -> Result<&'a mut HomefrontRuntimeRecord, HomefrontPilotActionFailure> {
     let site_done = resolve_site_record_completed_in_snap(snap, instance_id);
     if resolve_runtime_record_in_snap(snap, sde, instance_id).is_none() {
-        return Err(Err(hf_err(
+        return Err(hf_err(
             "HomefrontSiteNotFound",
             format!("Unknown Homefront site instance {instance_id}"),
-        )));
+        )
+        .into());
     }
-    let timeout_reason_opt = {
+    let timeout_opt = {
         let rec = snap
             .dungeon_runtime
             .homefront_runtimes
@@ -3160,43 +3209,94 @@ fn verify_active_pilot_and_timeout_in_snap<'a>(
         if rec.completed || site_done {
             rec.completed = true;
             mark_homefront_finished_grace_in_snap(rec, now);
-            return Err(Err(hf_err(
+            return Err(hf_err(
                 "SiteAlreadyCompleted",
                 format!("Homefront operation {instance_id} is already completed"),
-            )));
+            )
+            .into());
         }
         if rec.failed {
             mark_homefront_finished_grace_in_snap(rec, now);
-            return Err(Err(failed_site_err(rec)));
+            return Err(failed_site_err(rec).into());
         }
         if !rec.started || !rec.entered_pilots.contains_key(&char_id) {
-            return Err(Err(hf_err(
+            return Err(hf_err(
                 "GateNotEntered",
                 "Pilot must pass the Homefront acceleration gate first",
-            )));
+            )
+            .into());
         }
         let eff_sim = super::pve_homefront_runtime::effective_elapsed_sim_secs(rec, cur_sim_opt);
         if rec.blueprint.time_limit_secs > 0
             && (eff_sim + 1e-9) >= rec.blueprint.time_limit_secs as f64
         {
             rec.elapsed_sim_secs = rec.blueprint.time_limit_secs as f64;
-            Some(format!(
-                "Homefront {} exceeded {}-second operation timer",
-                rec.blueprint.dungeon_name, rec.blueprint.time_limit_secs
+            Some((
+                rec.solar_system_id,
+                format!(
+                    "Homefront {} exceeded {}-second operation timer",
+                    rec.blueprint.dungeon_name, rec.blueprint.time_limit_secs
+                ),
             ))
         } else {
             None
         }
     };
-    if let Some(reason) = timeout_reason_opt {
-        let _ = mark_homefront_failed_and_cleanup_in_snap(snap, instance_id, now, reason.clone());
-        return Err(Err(hf_err("OperationTimedOut", reason)));
+    if let Some((sys_id, reason)) = timeout_opt {
+        let balls =
+            mark_homefront_failed_and_cleanup_in_snap(snap, instance_id, now, reason.clone());
+        return Err(HomefrontPilotActionFailure {
+            err: hf_err("OperationTimedOut", reason),
+            despawn: Some((sys_id, balls)),
+        });
     }
     Ok(snap
         .dungeon_runtime
         .homefront_runtimes
         .get_mut(&instance_id)
         .expect("resolved above"))
+}
+
+fn with_verified_active_pilot_with_despawn<F>(
+    ctx: &ServerContext,
+    session: &SessionState,
+    instance_id: i64,
+    f: F,
+) -> Result<HomefrontRuntimeState, BridgeRpcError>
+where
+    F: FnOnce(
+        &mut WorldStateSnapshot,
+        i64,
+        u64,
+    ) -> Result<HomefrontRuntimeState, HomefrontPilotActionFailure>,
+{
+    let (_, char_id) = ServerContext::require_character(session)?;
+    let now = ctx.now_unix();
+    let cur_sim_opt = peek_instance_sim_elapsed_secs(ctx, instance_id);
+    let res = ctx.db.try_with_mut_snapshot(
+        |snap| -> Result<Result<HomefrontRuntimeState, HomefrontPilotActionFailure>, BridgeRpcError> {
+            match verify_active_pilot_and_timeout_in_snap(
+                snap,
+                &ctx.sde,
+                char_id,
+                instance_id,
+                now,
+                cur_sim_opt,
+            ) {
+                Ok(_) => Ok(f(snap, char_id, now)),
+                Err(failure) => Ok(Err(failure)),
+            }
+        },
+    )?;
+    match res {
+        Ok(state) => Ok(state),
+        Err(failure) => {
+            if let Some((sys_id, balls)) = failure.despawn {
+                despawn_homefront_balls_sync(ctx, sys_id, instance_id, &balls);
+            }
+            Err(failure.err)
+        }
+    }
 }
 
 fn with_verified_active_pilot<F>(
@@ -3208,25 +3308,9 @@ fn with_verified_active_pilot<F>(
 where
     F: FnOnce(&mut WorldStateSnapshot, i64, u64) -> Result<HomefrontRuntimeState, BridgeRpcError>,
 {
-    let (_, char_id) = ServerContext::require_character(session)?;
-    let now = ctx.now_unix();
-    let cur_sim_opt = peek_instance_sim_elapsed_secs(ctx, instance_id);
-    let res = ctx.db.try_with_mut_snapshot(
-        |snap| -> Result<Result<HomefrontRuntimeState, BridgeRpcError>, BridgeRpcError> {
-            match verify_active_pilot_and_timeout_in_snap(
-                snap,
-                &ctx.sde,
-                char_id,
-                instance_id,
-                now,
-                cur_sim_opt,
-            ) {
-                Ok(_) => Ok(f(snap, char_id, now)),
-                Err(inner_err) => Ok(inner_err),
-            }
-        },
-    )?;
-    res
+    with_verified_active_pilot_with_despawn(ctx, session, instance_id, |snap, char_id, now| {
+        f(snap, char_id, now).map_err(HomefrontPilotActionFailure::from)
+    })
 }
 
 pub(super) fn ensure_contribution_fields<'a>(
@@ -3582,14 +3666,18 @@ pub fn emergency_aid_advance_defense(
 ) -> Result<HomefrontRuntimeState, BridgeRpcError> {
     validate_finite_non_negative("repair_hp", repair_hp)?;
     validate_finite_non_negative("incoming_hostile_damage", incoming_hostile_damage)?;
-    with_verified_active_pilot(ctx, session, instance_id, |snap, char_id, now| {
+    with_verified_active_pilot_with_despawn(ctx, session, instance_id, |snap, char_id, now| {
         let mut defense_failed = false;
+        let sys_id;
         {
             let rec = snap
                 .dungeon_runtime
                 .homefront_runtimes
                 .get_mut(&instance_id)
-                .ok_or_else(|| hf_err("HomefrontSiteNotFound", "Site missing"))?;
+                .ok_or_else(|| {
+                    HomefrontPilotActionFailure::from(hf_err("HomefrontSiteNotFound", "Site missing"))
+                })?;
+            sys_id = rec.solar_system_id;
             match &mut rec.progress {
                 HomefrontProgressRecord::EmergencyAid {
                     protectee_hp,
@@ -3616,7 +3704,8 @@ pub fn emergency_aid_advance_defense(
                     return Err(hf_err(
                         "InvalidArchetypeAction",
                         "Protectee defense applies only to Emergency Aid operations",
-                    ));
+                    )
+                    .into());
                 }
             }
             if !defense_failed {
@@ -3626,16 +3715,19 @@ pub fn emergency_aid_advance_defense(
                 return Ok(record_to_runtime_state(rec));
             }
         }
-        let _ = mark_homefront_failed_and_cleanup_in_snap(
+        let balls = mark_homefront_failed_and_cleanup_in_snap(
             snap,
             instance_id,
             now,
             "Emergency Aid allied vessel was destroyed",
         );
-        Err(hf_err(
-            "OperationFailed",
-            "Emergency Aid allied vessel was destroyed",
-        ))
+        Err(HomefrontPilotActionFailure {
+            err: hf_err(
+                "OperationFailed",
+                "Emergency Aid allied vessel was destroyed",
+            ),
+            despawn: Some((sys_id, balls)),
+        })
     })
 }
 
@@ -3838,14 +3930,14 @@ pub async fn abyssal_clear_wave(
     let mut respawn_bubble = false;
     let mut sys_id_out = 0;
     let mut site_pos_out = DVec3::ZERO;
-    let (state, emitted_wave_payouts) = ctx.db.try_with_mut_snapshot(
+    let aar_res = ctx.db.try_with_mut_snapshot(
         |snap| -> Result<
             Result<
                 (
                     HomefrontRuntimeState,
                     Option<Vec<(HomefrontPilotPayout, IskCents, Option<(i64, i64, i64)>)>>,
                 ),
-                BridgeRpcError,
+                HomefrontPilotActionFailure,
             >,
             BridgeRpcError,
         > {
@@ -3860,8 +3952,7 @@ pub async fn abyssal_clear_wave(
                     cur_sim_opt,
                 ) {
                     Ok(rec) => rec,
-                    Err(Ok(timed_out_state)) => return Ok(Ok((timed_out_state, None))),
-                    Err(Err(e)) => return Ok(Err(e)),
+                    Err(failure) => return Ok(Err(failure)),
                 };
                 if !matches!(
                     rec.progress,
@@ -3870,7 +3961,8 @@ pub async fn abyssal_clear_wave(
                     return Ok(Err(hf_err(
                         "InvalidArchetypeAction",
                         "Abyssal wave progression applies only to Abyssal Artifact Recovery",
-                    )));
+                    )
+                    .into()));
                 }
                 sys_id_out = rec.solar_system_id;
                 site_pos_out = DVec3::from_array(rec.pocket_position);
@@ -3924,15 +4016,26 @@ pub async fn abyssal_clear_wave(
             }
             let emitted = cleared_wave_opt
                 .and_then(|wave_num| pay_aar_wave_in_snap(snap, instance_id, wave_num));
-            let state_out = snap
+            let Some(state_out) = snap
                 .dungeon_runtime
                 .homefront_runtimes
                 .get(&instance_id)
                 .map(record_to_runtime_state)
-                .ok_or_else(|| hf_err("HomefrontSiteNotFound", "Site missing"))?;
+            else {
+                return Ok(Err(hf_err("HomefrontSiteNotFound", "Site missing").into()));
+            };
             Ok(Ok((state_out, emitted)))
         },
-    )??;
+    )?;
+    let (state, emitted_wave_payouts) = match aar_res {
+        Ok(ok) => ok,
+        Err(failure) => {
+            if let Some((despawn_sys_id, balls)) = failure.despawn {
+                despawn_homefront_balls_sync(ctx, despawn_sys_id, instance_id, &balls);
+            }
+            return Err(failure.err);
+        }
+    };
 
     if let Some(emitted) = emitted_wave_payouts {
         emit_payout_notifications(ctx, &emitted);
@@ -4187,14 +4290,18 @@ pub fn traffic_stop_scan_and_intercept(
     damage_dealt: f64,
 ) -> Result<HomefrontRuntimeState, BridgeRpcError> {
     validate_finite_non_negative("damage_dealt", damage_dealt)?;
-    with_verified_active_pilot(ctx, session, instance_id, |snap, char_id, now| {
+    with_verified_active_pilot_with_despawn(ctx, session, instance_id, |snap, char_id, now| {
         let mut collateral_failed = false;
+        let sys_id;
         {
             let rec = snap
                 .dungeon_runtime
                 .homefront_runtimes
                 .get_mut(&instance_id)
-                .ok_or_else(|| hf_err("HomefrontSiteNotFound", "Site missing"))?;
+                .ok_or_else(|| {
+                    HomefrontPilotActionFailure::from(hf_err("HomefrontSiteNotFound", "Site missing"))
+                })?;
+            sys_id = rec.solar_system_id;
             let drained = match &mut rec.progress {
                 HomefrontProgressRecord::TrafficStop {
                     active_hauler_ball_ids,
@@ -4225,7 +4332,8 @@ pub fn traffic_stop_scan_and_intercept(
                     return Err(hf_err(
                         "InvalidArchetypeAction",
                         "Convoy interception applies only to Traffic Stop operations",
-                    ));
+                    )
+                    .into());
                 }
             };
             if !collateral_failed {
@@ -4238,16 +4346,19 @@ pub fn traffic_stop_scan_and_intercept(
                 return Ok(record_to_runtime_state(rec));
             }
         }
-        let _ = mark_homefront_failed_and_cleanup_in_snap(
+        let balls = mark_homefront_failed_and_cleanup_in_snap(
             snap,
             instance_id,
             now,
             "Traffic Stop failed due to excessive civilian collateral damage",
         );
-        Err(hf_err(
-            "OperationFailed",
-            "Traffic Stop failed: >= 3 civilian haulers harmed",
-        ))
+        Err(HomefrontPilotActionFailure {
+            err: hf_err(
+                "OperationFailed",
+                "Traffic Stop failed: >= 3 civilian haulers harmed",
+            ),
+            despawn: Some((sys_id, balls)),
+        })
     })
 }
 
@@ -4433,36 +4544,41 @@ fn settle_homefront_completion_atomic_db(
                 opt_fleet,
                 &contributors,
             );
-            if summary.eligible_pilot_count == 0 {
+            if summary.eligible_pilot_count == 0 && require_pilot_entered.is_some() {
                 return Ok(Err(hf_err(
                     "NoEligibleContributors",
                     "No pilot met the minimum contribution threshold for Homefront payout",
                 )));
             }
 
-            let rec = snap
-                .dungeon_runtime
-                .homefront_runtimes
-                .get_mut(&instance_id)
-                .ok_or_else(|| {
-                    hf_err(
-                        "HomefrontSiteNotFound",
-                        format!("Unknown Homefront site instance {instance_id}"),
-                    )
-                })?;
+            let (sys_id, dname, issuer_corp, unpaid_num, unpaid_den) = {
+                let rec = snap
+                    .dungeon_runtime
+                    .homefront_runtimes
+                    .get_mut(&instance_id)
+                    .ok_or_else(|| {
+                        hf_err(
+                            "HomefrontSiteNotFound",
+                            format!("Unknown Homefront site instance {instance_id}"),
+                        )
+                    })?;
 
-            // Abyssal Artifact Recovery pays exclusively per wave cleared live via `pay_aar_wave_in_snap`.
-            let (unpaid_num, unpaid_den) = match &rec.progress {
-                HomefrontProgressRecord::AbyssalArtifactRecovery { .. } => (0, 1),
-                _ => (1, 1),
+                // Abyssal Artifact Recovery pays exclusively per wave cleared live via `pay_aar_wave_in_snap`.
+                let (unpaid_num, unpaid_den) = match &rec.progress {
+                    HomefrontProgressRecord::AbyssalArtifactRecovery { .. } => (0, 1),
+                    _ => (1, 1),
+                };
+
+                rec.completed = true;
+                mark_homefront_finished_grace_in_snap(rec, now);
+                (
+                    rec.solar_system_id,
+                    rec.blueprint.dungeon_name.clone(),
+                    i64::from(rec.blueprint.sovereign_faction_id),
+                    unpaid_num,
+                    unpaid_den,
+                )
             };
-
-            rec.completed = true;
-            mark_homefront_finished_grace_in_snap(rec, now);
-            let sys_id = rec.solar_system_id;
-            let mut balls = collect_homefront_all_balls_for_despawn(rec);
-            let dname = rec.blueprint.dungeon_name.clone();
-            let issuer_corp = i64::from(rec.blueprint.sovereign_faction_id);
             let rep_per_pilot = summary
                 .payouts
                 .iter()
@@ -4479,11 +4595,7 @@ fn settle_homefront_completion_atomic_db(
 
             let emitted =
                 credit_payouts_in_snap(snap, &dname, issuer_corp, &summary, unpaid_num, unpaid_den);
-            for bid in cleanup_homefront_raid_crates_in_snap(snap, instance_id) {
-                if !balls.contains(&bid) {
-                    balls.push(bid);
-                }
-            }
+            let balls = collect_and_cleanup_homefront_balls_in_snap(snap, instance_id);
             Ok(Ok((summary, sys_id, balls, emitted)))
         },
     )??;
@@ -4796,27 +4908,6 @@ pub async fn on_homefront_warp_landed(
     }
 
     let pre = ctx.db.with_snapshot(|snap| {
-        if let Some(list) = snap.pve_special_sites.homefront_sites.get(&sys_id) {
-            for (slot_idx, site_rec) in list.iter().enumerate() {
-                if site_rec.completed {
-                    continue;
-                }
-                let expected = DVec3::new(((slot_idx as f64) + 1.0) * 1.2e10, 0.0, 4.0e9);
-                if dest_pos.distance(expected) <= HOMEFRONT_WARP_ARRIVAL_RADIUS_M {
-                    if let Some(rt) = snap
-                        .dungeon_runtime
-                        .homefront_runtimes
-                        .get(&site_rec.instance_id)
-                    {
-                        if !rt.completed && !rt.failed {
-                            return WarpLandMatch::Ready(rt.clone());
-                        }
-                        continue;
-                    }
-                    return WarpLandMatch::NeedMaterialize(site_rec.instance_id);
-                }
-            }
-        }
         for rt in snap.dungeon_runtime.homefront_runtimes.values() {
             if rt.solar_system_id == sys_id
                 && !rt.completed
@@ -4825,6 +4916,22 @@ pub async fn on_homefront_warp_landed(
                     <= HOMEFRONT_WARP_ARRIVAL_RADIUS_M
             {
                 return WarpLandMatch::Ready(rt.clone());
+            }
+        }
+        if let Some(list) = snap.pve_special_sites.homefront_sites.get(&sys_id) {
+            for (slot_idx, site_rec) in list.iter().enumerate() {
+                if site_rec.completed
+                    || snap
+                        .dungeon_runtime
+                        .homefront_runtimes
+                        .contains_key(&site_rec.instance_id)
+                {
+                    continue;
+                }
+                let expected = DVec3::new(((slot_idx as f64) + 1.0) * 1.2e10, 0.0, 4.0e9);
+                if dest_pos.distance(expected) <= HOMEFRONT_WARP_ARRIVAL_RADIUS_M {
+                    return WarpLandMatch::NeedMaterialize(site_rec.instance_id);
+                }
             }
         }
         WarpLandMatch::None
