@@ -38,6 +38,15 @@ fn probe_rpc_err(code: &str, message: impl Into<String>) -> BridgeRpcError {
     )
 }
 
+fn probe_system_unavailable_err(message: impl Into<String>) -> BridgeRpcError {
+    let msg = message.into();
+    BridgeRpcError::with_client_error(
+        "SystemUnavailable",
+        msg.clone(),
+        eve_proto::ClientError::CustomInfo(msg),
+    )
+}
+
 fn resolve_probe_space_context(
     ctx: &ServerContext,
     session: &SessionState,
@@ -1136,7 +1145,7 @@ fn handle_set_activity_state(
         apply_set_activity_state_updates(map, char_id, sys_id, &states, bulk_state)
     }) {
         Ok(res) => res,
-        Err(err) => return Some(Err(probe_rpc_err("SystemUnavailable", err))),
+        Err(err) => return Some(Err(probe_system_unavailable_err(err))),
     };
     let changed = match mutation_res {
         Ok(c) => c,
@@ -1691,7 +1700,7 @@ async fn handle_request_scans(
         }) {
         Ok(Some(res)) => res,
         Ok(None) => return Some(Err(invalid_probe_coords_err())),
-        Err(err) => return Some(Err(probe_rpc_err("SystemUnavailable", err))),
+        Err(err) => return Some(Err(probe_system_unavailable_err(err))),
     };
     let sys_handle_opt = ctx.systems.get_handle(sys_id);
 
@@ -1796,7 +1805,7 @@ async fn handle_request_scans(
                 .collect()
         }) {
             Ok(v) => v,
-            Err(err) => return Some(Err(probe_rpc_err("SystemUnavailable", err))),
+            Err(err) => return Some(Err(probe_system_unavailable_err(err))),
         }
     } else {
         ctx.systems.read_scanner_probes_for_system_with(sys_id, |probe_map| {
@@ -2451,7 +2460,7 @@ async fn handle_recover_probes(
             ids.into_iter().filter_map(|id| map.remove(&id)).collect()
         }) {
             Ok(v) => v,
-            Err(err) => return Some(Err(probe_rpc_err("SystemUnavailable", err))),
+            Err(err) => return Some(Err(probe_system_unavailable_err(err))),
         }
     };
 
@@ -2749,7 +2758,7 @@ async fn handle_reconnect_probes(
         reconnected
     }) {
         Ok(v) => v,
-        Err(err) => return Some(Err(probe_rpc_err("SystemUnavailable", err))),
+        Err(err) => return Some(Err(probe_system_unavailable_err(err))),
     };
     if !reconnected_probes.is_empty() {
         sync_scanner_probes_to_db(ctx);
@@ -2899,7 +2908,7 @@ async fn handle_destroy_probe(
             ids.into_iter().filter_map(|id| map.remove(&id)).collect()
         }) {
         Ok(v) => v,
-        Err(err) => return Some(Err(probe_rpc_err("SystemUnavailable", err))),
+        Err(err) => return Some(Err(probe_system_unavailable_err(err))),
     };
     if !destroyed_probes.is_empty() {
         let sys_handle_opt = ctx.systems.get_handle(sys_id);
