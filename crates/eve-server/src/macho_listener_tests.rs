@@ -7417,3 +7417,586 @@ async fn arch_933_t7kd_on_session_changed_wakeup_never_emits_standalone_notifica
         "post-RPC out_frames must never contain standalone Notification(\"OnSessionChanged\")"
     );
 }
+
+fn arch_933_parse_sess_change_lookup(payload: &PyRep, key: &str) -> Option<PyRep> {
+    let PyRep::Tuple(outer) = payload else { return None };
+    let PyRep::Tuple(inner) = outer.get(1)? else { return None };
+    let PyRep::Dict(entries) = inner.get(1)? else { return None };
+    entries
+        .iter()
+        .find(|(ek, _)| ek.as_str() == Some(key))
+        .map(|(_, v)| v.clone())
+}
+
+async fn arch_933_read_wire_rep(stream: &mut TcpStream) -> PyRep {
+    tokio::time::timeout(std::time::Duration::from_secs(10), read_framed_pyrep(stream))
+        .await
+        .expect("wire read timeout")
+        .expect("wire io")
+        .expect("unexpected EOF")
+}
+
+#[tokio::test]
+async fn arch_933_t7kd_late_on_session_changed_defers_death_respawn_to_full_docking_teardown() {
+    use crate::outbound_sequencer::{DestinyStream, OutFrame, SessionWireState};
+
+    // Part A: In-process verification with sys_handle paused mid-RPC (between :1666 and :2439).
+    let ctx = Arc::new(ServerContext::new());
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
+    let sys_id = 30_000_142_u32;
+    let station_id = 60_003_760_i64;
+    let char_id = 90_000_001_i64;
+    let ship_id = 100_000_001_i64;
+    let session_id = 933_705_u64;
+    let client_id = 1_000_000_000_000_u64 + session_id;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = sys_id;
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.active_ship_id = ship_id;
+        }
+        if let Some(ship) = snap.items.get_mut(&ship_id) {
+            ship.location_id = i64::from(sys_id);
+        }
+    });
+    ctx.db
+        .acquire_online_lock(1, session_id, Some(char_id), true, ctx.now_unix_secs())
+        .expect("acquire_online_lock");
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    sys_handle
+        .spawn_ball_with_combat(
+            eve_destiny::Ball {
+                id: ship_id,
+                type_id: 587,
+                position: eve_destiny::DVec3::new(100_000.0, 0.0, 0.0),
+                velocity: eve_destiny::DVec3::ZERO,
+                max_velocity: 350.0,
+                inertia: 2.0,
+                mass: 1_100_000.0,
+                radius: 40.0,
+                speed_fraction: 0.0,
+                mode: eve_destiny::MovementMode::Stop,
+            },
+            ctx.build_ship_combat_state(char_id, ship_id, 587),
+        )
+        .await
+        .expect("spawn in-space ship");
+
+    let mut session = SessionState::new(session_id);
+    session.user_id = Some(1);
+    session.character_id = Some(char_id);
+    session.live_notify_listener = true;
+    ctx.sync_session(&mut session);
+    assert_eq!(session.station_id, None);
+    ctx.mark_space_ballpark_bootstrapped(session_id, char_id, sys_id);
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let _ = session.drain_notifications();
+
+    let mut sys_rx = sys_handle.subscribe();
+    let mut subscribed_sys_id = Some(sys_id);
+    let mut wire_state = SessionWireState::new(session_id, client_id);
+    let ep = wire_state.enter_space(Some(sys_id));
+    assert!(matches!(
+        wire_state.accept_destiny_batch_with_reason(crate::outbound_sequencer::DestinyBatch::new(
+            ep,
+            10,
+            true,
+            PyRep::List(vec![PyRep::Tuple(vec![
+                PyRep::Integer(10),
+                PyRep::Tuple(vec![
+                    PyRep::String("SetState".into()),
+                    PyRep::Tuple(vec![PyRep::keyval([("ego", PyRep::Integer(ship_id))])]),
+                ]),
+            ])]),
+        )),
+        crate::outbound_sequencer::AcceptDestinyOutcome::Accepted(_)
+    ));
+    assert!(wire_state.in_space);
+    let mut deferred_ship_id = None;
+
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let sys_pause = sys_handle.clone();
+    let pause_thread = std::thread::spawn(move || {
+        sys_pause.test_with_ballpark(move |_| {
+            let _ = held_tx.send(());
+            let _ = release_rx.recv();
+        });
+    });
+    held_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("SystemActor paused");
+
+    let ctx_rpc = Arc::clone(&ctx);
+    let rpc_task = tokio::spawn(async move {
+        let req_source = MachoAddress::Client {
+            client_id,
+            call_id: 101,
+            service: None,
+        };
+        let beyonce_dest = MachoAddress::Node {
+            node_id: MACHO_PROXY_NODE_ID,
+            service: Some("beyonce".into()),
+            call_id: 0,
+        };
+        let kw = HashMap::new();
+        let rpc_out = {
+            let mut wire_refs = CallReqWireRefs {
+                client_id,
+                sys_rx: &mut sys_rx,
+                subscribed_sys_id: &mut subscribed_sys_id,
+                wire_state: &mut wire_state,
+                deferred_ship_id: &mut deferred_ship_id,
+            };
+            execute_call_req_wire(
+                &ctx_rpc,
+                &mut session,
+                &mut wire_refs,
+                &req_source,
+                &beyonce_dest,
+                "beyonce",
+                None,
+                "GetFormations",
+                &[],
+                &kw,
+            )
+            .await
+        };
+        (session, sys_rx, subscribed_sys_id, wire_state, deferred_ship_id, rpc_out)
+    });
+
+    // Allow execute_call_req_wire to pass :1666 sync and suspend at :2213 drain_observer_updates.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.station_id = Some(station_id);
+        }
+        if let Some(ship) = snap.items.get_mut(&ship_id) {
+            ship.location_id = station_id;
+        }
+    });
+    ctx.notify(
+        crate::router::NotificationTarget::Character(char_id),
+        "OnSessionChanged",
+        "charid",
+        vec![],
+    );
+    release_tx.send(()).unwrap();
+    pause_thread.join().unwrap();
+
+    let (mut session, mut sys_rx, mut subscribed_sys_id, mut wire_state, mut deferred_ship_id, rpc_out) =
+        rpc_task.await.expect("rpc_task join");
+    assert!(rpc_out.rpc_result.is_ok(), "GetFormations must succeed");
+    assert_eq!(
+        session.station_id, None,
+        "late OnSessionChanged in post-RPC drain must NOT mutate session after :1666"
+    );
+    assert!(
+        wire_state.in_space,
+        "wire_state.in_space must stay true while docking SessionChangeNotification is deferred"
+    );
+    assert!(
+        !rpc_out
+            .out_frames
+            .iter()
+            .any(|f| matches!(f, OutFrame::SessionChange { .. })
+                || matches!(f, OutFrame::Notification { event, .. } if event == "OnSessionChanged")),
+        "mid-RPC late OnSessionChanged must not emit SessionChange or standalone Notification: {:?}",
+        rpc_out.out_frames
+    );
+
+    // Next sync (simulating notify_rx / tick pipeline) performs full docking teardown before/with SessionChange.
+    let _ = sys_handle.event_tx.send(crate::system_actor::TickBroadcast {
+        solar_system_id: sys_id,
+        tick: 11,
+        broadcast_seq: 99,
+        events: vec![eve_destiny::DestinyEvent::GotoDirection {
+            ball_id: ship_id,
+            direction: [1.0, 0.0, 0.0],
+        }],
+        observer_events: std::collections::BTreeMap::new(),
+        observer_updates_pyrep: std::collections::BTreeMap::new(),
+    });
+    let (dock_frames, _) = {
+        let mut wire_refs = CallReqWireRefs {
+            client_id,
+            sys_rx: &mut sys_rx,
+            subscribed_sys_id: &mut subscribed_sys_id,
+            wire_state: &mut wire_state,
+            deferred_ship_id: &mut deferred_ship_id,
+        };
+        drain_pending_tick_frames_for_wire_session(&ctx, &mut session, &mut wire_refs)
+    };
+    assert_eq!(session.station_id, Some(station_id));
+    assert!(!wire_state.in_space, "full sync must clear wire_state.in_space");
+    assert!(subscribed_sys_id.is_none(), "full sync must detach subscribed_sys_id");
+    assert!(matches!(wire_state.destiny, DestinyStream::Detached));
+    let sc_idx = dock_frames
+        .iter()
+        .position(|f| matches!(f, OutFrame::SessionChange { .. }))
+        .expect("docking teardown must emit OutFrame::SessionChange");
+    assert!(
+        !dock_frames[sc_idx + 1..]
+            .iter()
+            .any(|f| matches!(f, OutFrame::DoDestinyUpdate { .. })),
+        "no space DoDestinyUpdate allowed after docking SessionChangeNotification: {dock_frames:?}"
+    );
+    assert!(
+        !dock_frames
+            .iter()
+            .any(|f| matches!(f, OutFrame::Notification { event, .. } if event == "OnSessionChanged")),
+        "standalone OnSessionChanged notification forbidden: {dock_frames:?}"
+    );
+
+    // Part B: Live TCP handle_macho_client with concurrent DeathRespawn mid-RPC.
+    let tcp_ctx = Arc::new(ServerContext::new());
+    tcp_ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
+    let addr = spawn_macho_test_server(Arc::clone(&tcp_ctx)).await;
+    let (mut s, tcp_cid, tcp_uid) = connect_and_authenticate(addr, "demo", "demo-secret").await;
+    write_framed_pyrep(
+        &mut s,
+        &make_call_req(
+            tcp_cid,
+            tcp_uid,
+            1,
+            "charUnboundMgr",
+            None,
+            "SelectCharacterID",
+            vec![PyRep::Integer(char_id)],
+        )
+        .to_pyrep(),
+    )
+    .await
+    .unwrap();
+    loop {
+        let pkt = MachoPacket::from_pyrep(&arch_933_read_wire_rep(&mut s).await).unwrap();
+        if pkt.packet_type == MachoPacketType::CallRsp {
+            break;
+        }
+    }
+    write_framed_pyrep(
+        &mut s,
+        &make_call_req(tcp_cid, tcp_uid, 2, "stationSvc", None, "Undock", Vec::new()).to_pyrep(),
+    )
+    .await
+    .unwrap();
+    loop {
+        let pkt = MachoPacket::from_pyrep(&arch_933_read_wire_rep(&mut s).await).unwrap();
+        if pkt.packet_type == MachoPacketType::CallRsp {
+            break;
+        }
+    }
+    write_framed_pyrep(
+        &mut s,
+        &make_call_req(
+            tcp_cid,
+            tcp_uid,
+            3,
+            "beyonce",
+            None,
+            "MachoBindObject",
+            vec![PyRep::Integer(i64::from(sys_id)), PyRep::None],
+        )
+        .to_pyrep(),
+    )
+    .await
+    .unwrap();
+    loop {
+        let pkt = MachoPacket::from_pyrep(&arch_933_read_wire_rep(&mut s).await).unwrap();
+        if pkt.packet_type == MachoPacketType::CallRsp {
+            break;
+        }
+    }
+
+    let tcp_sys = tcp_ctx.systems.get_or_spawn(sys_id);
+    let (tcp_held_tx, tcp_held_rx) = std::sync::mpsc::channel();
+    let (tcp_rel_tx, tcp_rel_rx) = std::sync::mpsc::channel();
+    let tcp_sys_pause = tcp_sys.clone();
+    let tcp_pause_thread = std::thread::spawn(move || {
+        tcp_sys_pause.test_with_ballpark(move |_| {
+            let _ = tcp_held_tx.send(());
+            let _ = tcp_rel_rx.recv();
+        });
+    });
+    tcp_held_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("TCP SystemActor paused");
+
+    write_framed_pyrep(
+        &mut s,
+        &make_call_req(tcp_cid, tcp_uid, 4, "beyonce", None, "GetFormations", Vec::new()).to_pyrep(),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    tcp_ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.station_id = Some(station_id);
+        }
+        if let Some(ship) = snap.items.get_mut(&ship_id) {
+            ship.location_id = station_id;
+        }
+    });
+    tcp_ctx.notify(
+        crate::router::NotificationTarget::Character(char_id),
+        "OnSessionChanged",
+        "charid",
+        vec![],
+    );
+    tcp_rel_tx.send(()).unwrap();
+    tcp_pause_thread.join().unwrap();
+
+    let mut wire_packets = Vec::new();
+    let mut got_formations_rsp = false;
+    let mut got_dock_sc = false;
+    while !got_formations_rsp || !got_dock_sc {
+        let pkt = MachoPacket::from_pyrep(&arch_933_read_wire_rep(&mut s).await).unwrap();
+        if pkt.packet_type == MachoPacketType::CallRsp {
+            got_formations_rsp = true;
+        } else if pkt.packet_type == MachoPacketType::SessionChangeNotification {
+            if let Some(PyRep::Tuple(pair)) = arch_933_parse_sess_change_lookup(&pkt.payload, "stationid") {
+                if pair.get(1) == Some(&PyRep::Integer(station_id)) {
+                    got_dock_sc = true;
+                }
+            }
+        }
+        wire_packets.push(pkt);
+    }
+
+    // Step actor with a dynamic ball + follow-up RPC after docking SessionChangeNotification: zero DoDestinyUpdate may leak!
+    tcp_sys
+        .spawn_ball(eve_destiny::Ball {
+            id: 933_705_001,
+            type_id: 1230,
+            position: eve_destiny::DVec3::new(1_000.0, 0.0, 0.0),
+            velocity: eve_destiny::DVec3::ZERO,
+            max_velocity: 0.0,
+            inertia: 1.0,
+            mass: 1.0e6,
+            radius: 100.0,
+            speed_fraction: 0.0,
+            mode: eve_destiny::MovementMode::Stop,
+        })
+        .await
+        .unwrap();
+    let _ = tcp_sys.step_manual(1.0).await.unwrap();
+    write_framed_pyrep(
+        &mut s,
+        &make_call_req(
+            tcp_cid,
+            tcp_uid,
+            5,
+            "account",
+            None,
+            "GetCashBalance",
+            vec![PyRep::Integer(0)],
+        )
+        .to_pyrep(),
+    )
+    .await
+    .unwrap();
+    loop {
+        let pkt = MachoPacket::from_pyrep(&arch_933_read_wire_rep(&mut s).await).unwrap();
+        let done = pkt.packet_type == MachoPacketType::CallRsp;
+        wire_packets.push(pkt);
+        if done {
+            break;
+        }
+    }
+
+    assert!(
+        !wire_packets.iter().any(|pkt| {
+            pkt.packet_type == MachoPacketType::Notification
+                && matches!(&pkt.destination, MachoAddress::Broadcast { broadcast_id, .. } if broadcast_id == "OnSessionChanged")
+        }),
+        "wire stream must never emit standalone Notification(\"OnSessionChanged\")"
+    );
+    let dock_sc_pos = wire_packets
+        .iter()
+        .position(|pkt| {
+            pkt.packet_type == MachoPacketType::SessionChangeNotification
+                && arch_933_parse_sess_change_lookup(&pkt.payload, "stationid")
+                    == Some(PyRep::Tuple(vec![PyRep::None, PyRep::Integer(station_id)]))
+        })
+        .expect("docking SessionChangeNotification must appear on TCP wire");
+    assert!(
+        !wire_packets[dock_sc_pos + 1..].iter().any(|pkt| {
+            pkt.packet_type == MachoPacketType::Notification
+                && matches!(&pkt.destination, MachoAddress::Broadcast { broadcast_id, .. } if broadcast_id == "DoDestinyUpdate")
+        }),
+        "no space DoDestinyUpdate may appear on TCP wire after docking SessionChangeNotification (#1010/#1190)"
+    );
+}
+
+#[tokio::test]
+async fn arch_933_t7kd_late_on_session_changed_defers_eject_to_pod_ship_swap_ordering() {
+    fn extract_destiny_action_names(pkt: &MachoPacket) -> Vec<String> {
+        let mut names = Vec::new();
+        let PyRep::Tuple(outer) = &pkt.payload else { return names };
+        let Some(PyRep::Tuple(t0)) = outer.first() else { return names };
+        let Some(PyRep::SubStream(ss)) = t0.get(1) else { return names };
+        let PyRep::Tuple(s_outer) = ss.as_ref() else { return names };
+        let Some(PyRep::Tuple(s_mid)) = s_outer.get(1) else { return names };
+        let Some(PyRep::Tuple(s_args)) = s_mid.get(1) else { return names };
+        let Some(PyRep::List(entries)) = s_args.first() else { return names };
+        for entry in entries {
+            if let Some((_, action, _)) = crate::sequencer_invariants::parse_destiny_entry(entry) {
+                names.push(action.to_string());
+            }
+        }
+        names
+    }
+
+    let ctx = Arc::new(ServerContext::new());
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(1_800_000_000)));
+    let sys_id = 30_000_142_u32;
+    let char_id = 90_000_001_i64;
+    let old_ship_id = 100_000_001_i64;
+    let capsule_id = 100_000_970_i64;
+    let addr = spawn_macho_test_server(Arc::clone(&ctx)).await;
+    let (mut s, client_id, user_id) = connect_and_authenticate(addr, "demo", "demo-secret").await;
+
+    for (cid, svc, method, args) in [
+        (1_u64, "charUnboundMgr", "SelectCharacterID", vec![PyRep::Integer(char_id)]),
+        (2_u64, "stationSvc", "Undock", Vec::new()),
+        (3_u64, "beyonce", "MachoBindObject", vec![PyRep::Integer(i64::from(sys_id)), PyRep::None]),
+    ] {
+        write_framed_pyrep(&mut s, &make_call_req(client_id, user_id, cid, svc, None, method, args).to_pyrep())
+            .await
+            .unwrap();
+        loop {
+            let pkt = MachoPacket::from_pyrep(&arch_933_read_wire_rep(&mut s).await).unwrap();
+            if pkt.packet_type == MachoPacketType::CallRsp {
+                break;
+            }
+        }
+    }
+
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let old_pos = sys_handle
+        .get_ball_snapshot(old_ship_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .1
+        .position;
+    let capsule_ball = eve_destiny::Ball {
+        id: capsule_id,
+        type_id: 670,
+        position: old_pos + eve_destiny::DVec3::new(120.0, 0.0, 0.0),
+        velocity: eve_destiny::DVec3::ZERO,
+        max_velocity: 180.0,
+        inertia: 0.6,
+        mass: 500_000.0,
+        radius: 15.0,
+        speed_fraction: 0.0,
+        mode: eve_destiny::MovementMode::Stop,
+    };
+
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (rel_tx, rel_rx) = std::sync::mpsc::channel();
+    let sys_pause = sys_handle.clone();
+    let pause_thread = std::thread::spawn(move || {
+        sys_pause.test_with_ballpark_mut(move |bp| {
+            let _ = held_tx.send(());
+            let _ = rel_rx.recv();
+            bp.add_ball(capsule_ball);
+            let _ = bp.remove_ball(old_ship_id);
+            bp.queue_in_space_ship_handoff(old_ship_id, capsule_id, &[capsule_id]);
+        });
+    });
+    held_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("SystemActor paused");
+
+    write_framed_pyrep(
+        &mut s,
+        &make_call_req(client_id, user_id, 4, "beyonce", None, "GetFormations", Vec::new()).to_pyrep(),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.active_ship_id = capsule_id;
+        }
+        snap.items.insert(
+            capsule_id,
+            eve_db::InventoryItemRecord {
+                item_id: capsule_id,
+                type_id: 670,
+                owner_id: char_id,
+                location_id: i64::from(sys_id),
+                flag: eve_db::InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+    ctx.notify(
+        crate::router::NotificationTarget::Character(char_id),
+        "OnSessionChanged",
+        "charid",
+        vec![],
+    );
+    rel_tx.send(()).unwrap();
+    pause_thread.join().unwrap();
+
+    let mut wire_packets = Vec::new();
+    let mut got_formations_rsp = false;
+    let mut got_ship_sc = false;
+    while !got_formations_rsp || !got_ship_sc {
+        let pkt = MachoPacket::from_pyrep(&arch_933_read_wire_rep(&mut s).await).unwrap();
+        if pkt.packet_type == MachoPacketType::CallRsp {
+            got_formations_rsp = true;
+        } else if pkt.packet_type == MachoPacketType::SessionChangeNotification {
+            if let Some(PyRep::Tuple(pair)) = arch_933_parse_sess_change_lookup(&pkt.payload, "shipid") {
+                if pair.get(1) == Some(&PyRep::Integer(capsule_id)) {
+                    got_ship_sc = true;
+                }
+            }
+        }
+        wire_packets.push(pkt);
+    }
+
+    assert!(
+        !wire_packets.iter().any(|pkt| {
+            pkt.packet_type == MachoPacketType::Notification
+                && matches!(&pkt.destination, MachoAddress::Broadcast { broadcast_id, .. } if broadcast_id == "OnSessionChanged")
+        }),
+        "wire stream must never emit standalone Notification(\"OnSessionChanged\")"
+    );
+    let rsp_pos = wire_packets
+        .iter()
+        .position(|pkt| pkt.packet_type == MachoPacketType::CallRsp)
+        .expect("CallRsp(GetFormations) must arrive");
+    let ship_sc_pos = wire_packets
+        .iter()
+        .position(|pkt| {
+            pkt.packet_type == MachoPacketType::SessionChangeNotification
+                && arch_933_parse_sess_change_lookup(&pkt.payload, "shipid")
+                    == Some(PyRep::Tuple(vec![PyRep::Integer(old_ship_id), PyRep::Integer(capsule_id)]))
+        })
+        .expect("pod SessionChangeNotification(shipid) must arrive");
+    assert!(
+        rsp_pos < ship_sc_pos,
+        "deferred pod SessionChangeNotification must execute after GetFormations CallRsp via notify_rx, not mid-RPC"
+    );
+    let post_rsp_actions: Vec<String> = wire_packets[rsp_pos + 1..ship_sc_pos]
+        .iter()
+        .filter(|pkt| {
+            pkt.packet_type == MachoPacketType::Notification
+                && matches!(&pkt.destination, MachoAddress::Broadcast { broadcast_id, .. } if broadcast_id == "DoDestinyUpdate")
+        })
+        .flat_map(extract_destiny_action_names)
+        .collect();
+    assert!(
+        post_rsp_actions.iter().any(|a| a == "RemoveBall" || a == "RemoveBalls")
+            && post_rsp_actions.iter().any(|a| a == "AddBalls2" || a == "SetState"),
+        "sync_in_space_ship_swap_destiny must emit RemoveBall+AddBalls2/SetState strictly before SessionChangeNotification(shipid) (#970): {post_rsp_actions:?}"
+    );
+}

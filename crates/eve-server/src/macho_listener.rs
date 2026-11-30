@@ -2452,22 +2452,6 @@ async fn execute_call_req_wire_inner(
         Vec::with_capacity(pre_rpc_notifs.len() + session.notifications.len());
     for notif in pre_rpc_notifs {
         if notif.event == "OnSessionChanged" {
-            if session_change_frame.is_none() {
-                let (frame_opt, flush_opt) = sync_session_change_wakeup_frame(
-                    ctx,
-                    wire.client_id,
-                    wire.deferred_ship_id,
-                    session,
-                    is_dock_hangar_flush,
-                    bootstrap_elapsed_ms,
-                );
-                if let Some(frame) = frame_opt {
-                    session_change_frame = Some(frame);
-                }
-                if deferred_flush_frame.is_none() {
-                    deferred_flush_frame = flush_opt;
-                }
-            }
             continue;
         }
         typed_notifications.push(build_typed_notification(
@@ -2479,22 +2463,6 @@ async fn execute_call_req_wire_inner(
     }
     for (event, args) in session.drain_notifications() {
         if event == "OnSessionChanged" {
-            if session_change_frame.is_none() {
-                let (frame_opt, flush_opt) = sync_session_change_wakeup_frame(
-                    ctx,
-                    wire.client_id,
-                    wire.deferred_ship_id,
-                    session,
-                    is_dock_hangar_flush,
-                    bootstrap_elapsed_ms,
-                );
-                if let Some(frame) = frame_opt {
-                    session_change_frame = Some(frame);
-                }
-                if deferred_flush_frame.is_none() {
-                    deferred_flush_frame = flush_opt;
-                }
-            }
             continue;
         }
         typed_notifications.push(build_typed_notification(event, None, args, None));
@@ -4846,28 +4814,6 @@ fn resolve_deferred_session_change_frame_with_elapsed(
     (sess_frame, deferred_flush_frame)
 }
 
-fn sync_session_change_wakeup_frame(
-    ctx: &ServerContext,
-    client_id: u64,
-    deferred_ship_id: &mut Option<PendingDeferredShipId>,
-    session: &mut SessionState,
-    is_dock_hangar_flush: bool,
-    elapsed_since_request_ms: Option<u64>,
-) -> (Option<PyRep>, Option<PyRep>) {
-    let notif_prev = session.clone();
-    ctx.sync_session(session);
-    ctx.sync_transition_grace_on_session_change(&notif_prev, session);
-    resolve_deferred_session_change_frame_with_elapsed(
-        ctx,
-        client_id,
-        &notif_prev,
-        session,
-        deferred_ship_id,
-        is_dock_hangar_flush,
-        elapsed_since_request_ms,
-    )
-}
-
 fn flush_deferred_ship_id_slot(
     ctx: &ServerContext,
     session: &SessionState,
@@ -4934,7 +4880,6 @@ pub(crate) fn drain_pending_tick_frames_for_wire_session(
         wire.deferred_ship_id,
         false,
     );
-    let mut sess_change_sent = session_change_frame.is_some();
     if let Some(frame) = session_change_frame {
         out_frames.push(crate::outbound_sequencer::OutFrame::SessionChange { frame });
     }
@@ -5055,20 +5000,6 @@ pub(crate) fn drain_pending_tick_frames_for_wire_session(
     }
     for (event, id_type, args, scene_scope) in notifs {
         if event == "OnSessionChanged" {
-            if !sess_change_sent {
-                let (frame_opt, _) = sync_session_change_wakeup_frame(
-                    ctx,
-                    wire.client_id,
-                    wire.deferred_ship_id,
-                    session,
-                    false,
-                    None,
-                );
-                if let Some(frame) = frame_opt {
-                    out_frames.push(crate::outbound_sequencer::OutFrame::SessionChange { frame });
-                    sess_change_sent = true;
-                }
-            }
             continue;
         }
         let tn = build_typed_notification(event, id_type.as_deref(), args, scene_scope);
