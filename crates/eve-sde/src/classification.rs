@@ -147,6 +147,25 @@ impl OwnerKind {
     }
 }
 
+/// Returns `true` when `id` falls within CCP's static NPC corporation ID range
+/// (`1_000_000..2_000_000`).
+///
+/// Prefer [`is_npc_corporation`] or [`classify_owner`] whenever an [`SdeRegistry`] is available so
+/// custom `sde.npc_corporations` entries are honored; use this helper only in genuinely SDE-less
+/// validation contexts.
+pub const fn is_npc_corp_id_range(id: i64) -> bool {
+    matches!(id, 1_000_000..=1_999_999)
+}
+
+/// Returns `true` when `id` falls within CCP's player corporation ID ranges
+/// (`2_000_000..3_000_000` or `98_000_000..99_000_000`).
+///
+/// Prefer [`is_player_corporation`] or [`classify_owner`] whenever an [`SdeRegistry`] is
+/// available; use this helper only in genuinely SDE-less validation contexts.
+pub const fn is_player_corp_id_range(id: i64) -> bool {
+    matches!(id, 2_000_000..=2_999_999 | 98_000_000..=98_999_999)
+}
+
 /// Classifies an owner ID against SDE tables (`factions`, `npc_factions`, `npc_corporations`,
 /// `agents`) and canonical CCP ID ranges.
 ///
@@ -166,7 +185,7 @@ pub fn classify_owner(sde: &SdeRegistry, owner_id: i64) -> OwnerKind {
         }
     }
 
-    if sde.npc_corporations.contains_key(&owner_id) || (1_000_000..2_000_000).contains(&owner_id) {
+    if sde.npc_corporations.contains_key(&owner_id) || is_npc_corp_id_range(owner_id) {
         return OwnerKind::NpcCorporation;
     }
 
@@ -180,7 +199,7 @@ pub fn classify_owner(sde: &SdeRegistry, owner_id: i64) -> OwnerKind {
         return OwnerKind::Character;
     }
 
-    if (98_000_000..99_000_000).contains(&owner_id) || (2_000_000..3_000_000).contains(&owner_id) {
+    if is_player_corp_id_range(owner_id) {
         return OwnerKind::PlayerCorporation;
     }
 
@@ -198,7 +217,7 @@ pub fn classify_owner(sde: &SdeRegistry, owner_id: i64) -> OwnerKind {
 /// treating sentinel non-positive IDs (`<= 0`) as non-player corporations.
 pub fn is_npc_corporation(sde: &SdeRegistry, corp_id: i64) -> bool {
     corp_id <= 0
-        || (1_000_000..2_000_000).contains(&corp_id)
+        || is_npc_corp_id_range(corp_id)
         || sde.npc_corporations.contains_key(&corp_id)
 }
 
