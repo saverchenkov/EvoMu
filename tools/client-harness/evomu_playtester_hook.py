@@ -5750,6 +5750,25 @@ _V24_SERVICE_MODULE_TYPE_NAMES = {
     35913: "jump_bridge",
 }
 _XLARGE_CITADEL_TYPES = frozenset((35834, 40340))
+_DOCKABLE_STRUCTURE_GROUPS = frozenset((1657, 1404, 1406, 4644))
+_NON_DOCKABLE_STRUCTURE_TYPES = frozenset((35840, 35841, 37534, 81826, 2233, 3962, 46363, 46364, 32226))
+
+
+def _is_player_corp_id(corp_id):
+    return corp_id is not None and (
+        (2000000 <= corp_id <= 2999999) or (98000000 <= corp_id <= 98999999)
+    )
+
+
+def _is_dockable_structure_kind(srec):
+    stid = _coerce_optional_int(srec.get("type_id"))
+    sgrp = _coerce_optional_int(srec.get("group_id"))
+    scat = _coerce_optional_int(srec.get("category_id"))
+    if stid in _NON_DOCKABLE_STRUCTURE_TYPES or sgrp in _FLEX_STRUCTURE_GROUPS:
+        return False
+    if sgrp is not None and scat in (None, 65) and sgrp not in _DOCKABLE_STRUCTURE_GROUPS:
+        return False
+    return True
 
 
 def _normalize_v24_service_token(tok):
@@ -5934,8 +5953,10 @@ def _normalize_structure_record(raw_rec, fallback_sid=None):
     if upkeep_raw is not None:
         out["upkeep_state"] = upkeep_raw
     pwr_raw = _extract_structure_field(raw_rec, "powerState", "power_state")
-    if isinstance(pwr_raw, _TEXT_TYPES) and str(pwr_raw).strip():
-        out["power_state"] = _safe_str(pwr_raw, 32).strip()
+    if isinstance(pwr_raw, _TEXT_TYPES):
+        pwr_str = _safe_str(pwr_raw, 32).strip()
+        if pwr_str:
+            out["power_state"] = pwr_str
     qc_raw = _extract_structure_field(raw_rec, "quantumCoreInstalled", "quantum_core_installed")
     if isinstance(qc_raw, bool):
         out["quantum_core_installed"] = qc_raw
@@ -6016,80 +6037,95 @@ def _collect_cached_structures_and_corp_state(sm, sess_dict, bp_structs):
 
     sd_svc = svcs.get("structureDirectory")
     dockable_set = None
+    cur_sys_i = _coerce_optional_int(sess_dict.get("solarsystemid") or sess_dict.get("solarsystemid2"))
     if sd_svc is not None:
         sd_dict = _safe_own_dict(sd_svc) or {}
         for attr_name in ("structures", "_structures", "structuresByID", "_structuresByID", "myStructures", "corpStructures", "characterStructures"):
-            cand = sd_dict.get(attr_name)
-            if cand is None:
-                cand = _safe_own_slot_attr(sd_svc, attr_name, None)
-            if isinstance(cand, dict):
-                for sk, srec in list(cand.items())[:64]:
-                    norm = _normalize_structure_record(srec, fallback_sid=sk)
-                    if norm is not None:
-                        _merge_st_rec(norm)
-        cur_sys = _coerce_optional_int(sess_dict.get("solarsystemid") or sess_dict.get("solarsystemid2"))
+            try:
+                cand = sd_dict.get(attr_name)
+                if cand is None:
+                    cand = _safe_own_slot_attr(sd_svc, attr_name, None)
+                if isinstance(cand, dict):
+                    for sk, srec in list(cand.items())[:64]:
+                        norm = _normalize_structure_record(srec, fallback_sid=sk)
+                        if norm is not None:
+                            _merge_st_rec(norm)
+            except Exception:
+                _clear_py2_exc()
         for d_attr in ("dockableStructures", "_dockableStructures", "myDockableStructures"):
-            dcand = sd_dict.get(d_attr)
-            if dcand is None:
-                dcand = _safe_own_slot_attr(sd_svc, d_attr, None)
-            if isinstance(dcand, dict):
-                if not dcand:
-                    dcand = None
-                elif cur_sys is not None and cur_sys in dcand:
-                    dcand = dcand.get(cur_sys)
-                elif cur_sys is not None and str(cur_sys) in dcand:
-                    dcand = dcand.get(str(cur_sys))
-                else:
-                    has_seq_vals = any(isinstance(v, (list, tuple, set, frozenset)) for v in dcand.values())
-                    key_ints = [_coerce_optional_int(k) for k in dcand.keys()]
-                    looks_like_sys_keys = any(ki is not None and 30000000 <= ki < 40000000 for ki in key_ints)
-                    looks_like_struct_keys = bool(key_ints) and all(ki is not None and ki >= 1000000000000 for ki in key_ints)
-                    if has_seq_vals or looks_like_sys_keys or (not looks_like_struct_keys):
-                        dcand = None
-            if dcand is not None and isinstance(dcand, (list, tuple, set, frozenset, dict)):
-                dockable_set = set()
+            try:
+                dcand = sd_dict.get(d_attr)
+                if dcand is None:
+                    dcand = _safe_own_slot_attr(sd_svc, d_attr, None)
                 if isinstance(dcand, dict):
-                    for dk, dv in dcand.items():
-                        d_i = _coerce_optional_int(dk)
-                        if d_i is not None and d_i > 0 and (dv is True or dv == 1 or isinstance(dv, dict) or dv is None):
-                            dockable_set.add(d_i)
-                else:
-                    for did in dcand:
-                        d_i = _coerce_optional_int(did)
-                        if d_i is not None and d_i > 0:
-                            dockable_set.add(d_i)
-                break
+                    if not dcand:
+                        dcand = None
+                    elif cur_sys_i is not None and cur_sys_i in dcand:
+                        dcand = dcand.get(cur_sys_i)
+                    elif cur_sys_i is not None and str(cur_sys_i) in dcand:
+                        dcand = dcand.get(str(cur_sys_i))
+                    else:
+                        has_seq_vals = any(isinstance(v, (list, tuple, set, frozenset)) for v in dcand.values())
+                        key_ints = [_coerce_optional_int(k) for k in dcand.keys()]
+                        looks_like_sys_keys = any(ki is not None and 30000000 <= ki < 40000000 for ki in key_ints)
+                        looks_like_struct_keys = bool(key_ints) and all(ki is not None and ki >= 1000000000000 for ki in key_ints)
+                        if has_seq_vals or looks_like_sys_keys or (not looks_like_struct_keys):
+                            dcand = None
+                if dcand is not None and isinstance(dcand, (list, tuple, set, frozenset, dict)):
+                    dockable_set = set()
+                    if isinstance(dcand, dict):
+                        for dk, dv in dcand.items():
+                            d_i = _coerce_optional_int(dk)
+                            if d_i is not None and d_i > 0 and dv is not False and dv != 0:
+                                dockable_set.add(d_i)
+                    else:
+                        for did in dcand:
+                            d_i = _coerce_optional_int(did)
+                            if d_i is not None and d_i > 0:
+                                dockable_set.add(d_i)
+                    break
+            except Exception:
+                _clear_py2_exc()
 
     if cur_sid is not None and cur_sid > 0:
         for svc_name in ("structureServices", "structureControl", "structureDocking", "station"):
-            st_svc = svcs.get(svc_name)
-            if st_svc is None:
-                continue
-            st_d = _safe_own_dict(st_svc) or {}
-            cand_raw = st_d.get("currentStructure") or st_d.get("structureInfo") or st_d.get("_currentStructure")
-            if isinstance(cand_raw, dict) and cur_sid in cand_raw and isinstance(cand_raw.get(cur_sid), dict):
-                cand_raw = cand_raw.get(cur_sid)
-            if cand_raw is not None:
-                norm_c = _normalize_structure_record(cand_raw, fallback_sid=cur_sid)
-                if norm_c is not None:
-                    _merge_st_rec(norm_c, force_include=True)
-            qc_s = st_d.get("quantumCoreInstalled") if "quantumCoreInstalled" in st_d else st_d.get("quantum_core_installed")
-            if isinstance(qc_s, bool):
-                _merge_st_rec({"structure_id": cur_sid, "quantum_core_installed": qc_s}, force_include=True)
+            try:
+                st_svc = svcs.get(svc_name)
+                if st_svc is None:
+                    continue
+                st_d = _safe_own_dict(st_svc) or {}
+                cand_raw = st_d.get("currentStructure") or st_d.get("structureInfo") or st_d.get("_currentStructure")
+                if isinstance(cand_raw, dict) and cur_sid in cand_raw:
+                    sub_rec = cand_raw.get(cur_sid)
+                    if sub_rec is not None and not isinstance(sub_rec, (bool,) + _PY_INT_TYPES):
+                        cand_raw = sub_rec
+                if cand_raw is not None:
+                    norm_c = _normalize_structure_record(cand_raw, fallback_sid=cur_sid)
+                    if norm_c is not None:
+                        _merge_st_rec(norm_c, force_include=True)
+                qc_s = st_d.get("quantumCoreInstalled") if "quantumCoreInstalled" in st_d else st_d.get("quantum_core_installed")
+                if isinstance(qc_s, bool):
+                    _merge_st_rec({"structure_id": cur_sid, "quantum_core_installed": qc_s}, force_include=True)
+            except Exception:
+                _clear_py2_exc()
 
-    if dockable_set is not None:
+    if dockable_set is not None and cur_sys_i is not None:
         for sid_s, srec in structures_by_id.items():
             if "docking_allowed" not in srec and srec.get("structure_id") is not None:
-                srec["docking_allowed"] = bool(srec["structure_id"] in dockable_set)
+                st_sys = _coerce_optional_int(srec.get("solar_system_id"))
+                same_sys_ok = (st_sys == cur_sys_i) or (
+                    st_sys is None and (srec.get("structure_id") == cur_sid or srec.get("in_space") is True)
+                )
+                if same_sys_ok and _is_dockable_structure_kind(srec):
+                    srec["docking_allowed"] = bool(srec["structure_id"] in dockable_set)
 
-    cur_sys_i = _coerce_optional_int(sess_dict.get("solarsystemid") or sess_dict.get("solarsystemid2"))
     xlarge_ids = []
     for srec in structures_by_id.values():
         stid = _coerce_optional_int(srec.get("type_id"))
         sgrp = _coerce_optional_int(srec.get("group_id"))
         srig = _coerce_optional_int(srec.get("rig_size"))
         st_sys = _coerce_optional_int(srec.get("solar_system_id"))
-        st_state = str(srec.get("state") or "").strip().lower()
+        st_state = _safe_str(srec.get("state") or "", 48).strip().lower()
         st_sid = _coerce_optional_int(srec.get("state_id"))
         is_xl = (stid in _XLARGE_CITADEL_TYPES) or (sgrp == 1657 and srig == 4)
         if (
@@ -6113,25 +6149,28 @@ def _collect_cached_structures_and_corp_state(sm, sess_dict, bp_structs):
     corp_id_i = _coerce_optional_int(sess_dict.get("corpid"))
     corp_state = {
         "corp_id": corp_id_i,
-        "is_player_corp": bool(corp_id_i is not None and corp_id_i >= 98000000),
+        "is_player_corp": _is_player_corp_id(corp_id_i),
     }
-    corp_svc = svcs.get("corp") or svcs.get("corpRegistry")
-    if corp_svc is not None and corp_id_i is not None:
-        c_dict = _safe_own_dict(corp_svc) or {}
-        c_row = c_dict.get("corporation") or c_dict.get("_corporation") or c_dict.get("corpInfo")
-        if c_row is None and isinstance(c_dict.get("corporationsByID"), dict):
-            c_row = c_dict["corporationsByID"].get(corp_id_i)
-        if c_row is not None:
-            raw_cdate = _extract_structure_field(c_row, "createDate", "createDateTime", "createdUnix", "created_unix")
-            cdate_i = _coerce_optional_int(raw_cdate)
-            if cdate_i is not None and cdate_i > 0:
-                if cdate_i >= 10000000000:
-                    cdate_unix = (cdate_i // 10000000) - 11644473600
-                else:
-                    cdate_unix = cdate_i
-                if cdate_unix > 0:
-                    corp_state["created_unix"] = int(cdate_unix)
-                    corp_state["corp_age_s"] = round(max(0.0, time.time() - float(cdate_unix)), 1)
+    try:
+        corp_svc = svcs.get("corp") or svcs.get("corpRegistry")
+        if corp_svc is not None and corp_id_i is not None:
+            c_dict = _safe_own_dict(corp_svc) or {}
+            c_row = c_dict.get("corporation") or c_dict.get("_corporation") or c_dict.get("corpInfo")
+            if c_row is None and isinstance(c_dict.get("corporationsByID"), dict):
+                c_row = c_dict["corporationsByID"].get(corp_id_i)
+            if c_row is not None:
+                raw_cdate = _extract_structure_field(c_row, "createDate", "createDateTime", "createdUnix", "created_unix")
+                cdate_i = _coerce_optional_int(raw_cdate)
+                if cdate_i is not None and cdate_i > 0:
+                    if cdate_i >= 10000000000:
+                        cdate_unix = (cdate_i // 10000000) - 11644473600
+                    else:
+                        cdate_unix = cdate_i
+                    if cdate_unix > 0:
+                        corp_state["created_unix"] = int(cdate_unix)
+                        corp_state["corp_age_s"] = round(max(0.0, time.time() - float(cdate_unix)), 1)
+    except Exception:
+        _clear_py2_exc()
     return structures_state, corp_state
 
 
@@ -7562,7 +7601,23 @@ def _get_state_snapshot(sm):
     except Exception:
         pass
 
-    structures_state, corp_state = _collect_cached_structures_and_corp_state(sm, sess_dict, bp_structures)
+    try:
+        structures_state, corp_state = _collect_cached_structures_and_corp_state(sm, sess_dict, bp_structures)
+    except Exception:
+        _clear_py2_exc()
+        fallback_cid = _coerce_optional_int(sess_dict.get("corpid"))
+        structures_state = {
+            "current_structure_id": _coerce_optional_int(sess_dict.get("structureid")),
+            "solar_system_id": _coerce_optional_int(sess_dict.get("solarsystemid") or sess_dict.get("solarsystemid2")),
+            "dockable_structures_loaded": False,
+            "dockable_structure_ids": [],
+            "structures_by_id": dict(bp_structures or {}),
+            "xlarge_citadel_ids_in_system": [],
+        }
+        corp_state = {
+            "corp_id": fallback_cid,
+            "is_player_corp": _is_player_corp_id(fallback_cid),
+        }
 
     return {
         "ts": round(time.time(), 3),

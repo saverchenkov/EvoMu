@@ -10324,6 +10324,46 @@ class TestHookTrack3dStructureAndDeployTelemetry(unittest.TestCase):
             self.assertNotIn("docking_allowed", cur_rec)
             self.assertEqual(cur_rec["online_services"], ["market"])
 
+        # BF-1539-T3D-R3-01 & R3-04: KeyVal dockableStructures/currentStructure never stamps FLEX/off-system non-dockable, and non-ASCII/raising services never crash
+        flex_sid = 1001000007777
+        other_sys_sid = 1001000008888
+        ok_sys_sid = 1001000006666
+        kv_cur = types.SimpleNamespace(structureID=ok_sys_sid, typeID=35832, groupID=1657, solarSystemID=30004759, powerState="NotOperational\u00e9", state="NoCore", services={5: 1})
+        class _RaisingPropSvc(object):
+            @property
+            def corporation(self):
+                raise RuntimeError("boom_corp_proxy")
+        fake_sm_r3 = types.SimpleNamespace(
+            services={
+                "structureDirectory": types.SimpleNamespace(
+                    structures={
+                        flex_sid: {"structureID": flex_sid, "typeID": 35841, "groupID": 2017, "solarSystemID": 30004759, "state": "ShieldVulnerable"},
+                        other_sys_sid: {"structureID": other_sys_sid, "typeID": 35832, "groupID": 1657, "solarSystemID": 30000144, "state": "ShieldVulnerable"},
+                        ok_sys_sid: {"structureID": ok_sys_sid, "typeID": 35832, "groupID": 1657, "solarSystemID": 30004759, "state": "ShieldVulnerable"},
+                    },
+                    dockableStructures={30004759: {ok_sys_sid: types.SimpleNamespace(structureID=ok_sys_sid)}},
+                ),
+                "structureServices": types.SimpleNamespace(currentStructure={ok_sys_sid: kv_cur}),
+                "corp": _RaisingPropSvc(),
+            }
+        )
+        sess_r3 = types.SimpleNamespace(charid=90000001, corpid=2500001, solarsystemid=30004759, structureid=ok_sys_sid, shipid=2002, stationid=None, mutating=0)
+        with mock.patch.dict(builtins.__dict__, {"session": sess_r3, "sm": fake_sm_r3, "cfg": fake_cfg}), \
+             mock.patch.dict(sys.modules, {"blue": fake_blue}), \
+             mock.patch.object(hook, "_ensure_windowed_mode"), \
+             mock.patch.object(hook, "_install_flight_recorder_hooks"), \
+             mock.patch.object(hook, "_install_warp_telemetry"), \
+             mock.patch.object(hook, "_inspect_uicore_tree", return_value={"open_windows": [], "modals": []}):
+            snap_r3 = hook._get_state_snapshot(fake_sm_r3)
+        self.assertTrue(snap_r3["corp_state"]["is_player_corp"])
+        st_r3 = snap_r3["structures_state"]
+        self.assertTrue(st_r3["dockable_structures_loaded"])
+        self.assertEqual(st_r3["dockable_structure_ids"], [ok_sys_sid])
+        self.assertTrue(st_r3["structures_by_id"][str(ok_sys_sid)]["docking_allowed"])
+        self.assertNotIn("docking_allowed", st_r3["structures_by_id"][str(flex_sid)])
+        self.assertNotIn("docking_allowed", st_r3["structures_by_id"][str(other_sys_sid)])
+        self.assertEqual(st_r3["structures_by_id"][str(ok_sys_sid)]["power_state"], "NotOperational\u00e9")
+
 
 if __name__ == "__main__":
     unittest.main()

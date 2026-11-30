@@ -9198,6 +9198,21 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
         self._assert_verified({"service": "structureDocking", "method": "Dock", "args": "(1001000001003,)", "error": "UserError('NotDockable', {})"}, flex_state, expected_key="StructureNotDockable")
         acl_dock_state = {
             "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30004759},
+            "structures_state": {
+                "dockable_structures_loaded": True,
+                "dockable_structure_ids": [],
+                "structures_by_id": {"1001000001004": {"structure_id": 1001000001004, "type_id": 35832, "group_id": 1657, "solar_system_id": 30004759, "state": "ShieldVulnerable"}},
+            },
+        }
+        self._assert_verified({"service": "structureDocking", "method": "Dock", "args": "(1001000001004,)", "error": "UserError('StructureDockingDenied', {'structureName': 'Priv'})"}, acl_dock_state, expected_key="StructureServiceAccessDenied")
+        # NotDockable does NOT exempt merely because ACL docking_allowed is False
+        self.assertFalse(
+            self.oracle.is_expected_user_error({"service": "structureDocking", "method": "Dock", "args": "(1001000001004,)", "error": "UserError('NotDockable', {})"}, "", ui_state=acl_dock_state)
+        )
+        # Missing solar_system_id without on-grid/in-space evidence fails closed rather than synthesizing docking_allowed=False
+        unknown_sys_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
             "space": {"in_space": True},
             "structures_state": {
                 "dockable_structures_loaded": True,
@@ -9205,10 +9220,8 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
                 "structures_by_id": {"1001000001004": {"structure_id": 1001000001004, "type_id": 35832, "group_id": 1657, "state": "ShieldVulnerable"}},
             },
         }
-        self._assert_verified({"service": "structureDocking", "method": "Dock", "args": "(1001000001004,)", "error": "UserError('StructureDockingDenied', {'structureName': 'Priv'})"}, acl_dock_state, expected_key="StructureServiceAccessDenied")
-        # NotDockable does NOT exempt merely because ACL docking_allowed is False
         self.assertFalse(
-            self.oracle.is_expected_user_error({"service": "structureDocking", "method": "Dock", "args": "(1001000001004,)", "error": "UserError('NotDockable', {})"}, "", ui_state=acl_dock_state)
+            self.oracle.is_expected_user_error({"service": "structureDocking", "method": "Dock", "args": "(1001000001004,)", "error": "UserError('StructureDockingDenied', {'structureName': 'Priv'})"}, "", ui_state=unknown_sys_state)
         )
 
     def test_merge_ui_state_preserves_pre_confirm_deployment_entity_and_corp_age(self):
@@ -9229,6 +9242,112 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
             {"service": "structureDeployment", "method": "Anchor", "error": "UserError('TooCloseToStructureOrStation', {})"},
             merged,
             expected_key="TooCloseToStructureOrStation",
+        )
+
+    def test_r3_blocking_findings_and_player_corp_edges(self):
+        # BF-1539-T3D-R3-01: FLEX & off-system structures fail closed on StructureServiceAccessDenied / Dock even when omitted from dockable_structure_ids
+        r3_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30004759},
+            "structures_state": {
+                "solar_system_id": 30004759,
+                "dockable_structures_loaded": True,
+                "dockable_structure_ids": [1001000001050],
+                "structures_by_id": {
+                    "1001000001051": {"structure_id": 1001000001051, "type_id": 35841, "group_id": 2017, "solar_system_id": 30004759, "state": "ShieldVulnerable"},
+                    "1001000001052": {"structure_id": 1001000001052, "type_id": 35832, "group_id": 1657, "solar_system_id": 30000144, "state": "ShieldVulnerable", "docking_allowed": False},
+                },
+            },
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error({"service": "structureJumpBridgeMgr", "method": "CmdJumpThroughStructureStargate", "args": "(1001000001051,)", "error": "UserError('StructureServiceAccessDenied', {})"}, "", ui_state=r3_state)
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error({"service": "structureDocking", "method": "Dock", "args": "(1001000001051,)", "error": "UserError('StructureDockingDenied', {})"}, "", ui_state=r3_state)
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error({"service": "structureDocking", "method": "Dock", "args": "(1001000001052,)", "error": "UserError('StructureDockingDenied', {})"}, "", ui_state=r3_state)
+        )
+
+        # BF-1539-T3D-R3-02: Untyped stale deployment_entity (omitting type_id) NEVER satisfies dep_matches_type for explicit item/type
+        untyped_ent = {"is_deploying": True, "has_conflict": True, "anchor_min_distances": {"station_center_m": 100000.0}}
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDeployment", "method": "Anchor", "args": "(35832,)", "error": "UserError('TooCloseToStructureOrStation', {})"},
+                "",
+                ui_state={"session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002}, "space": {"in_space": True, "deployment_min_distances": {"station_center_m": 2000000.0}, "deployment_entity": untyped_ent}},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "stationSvc", "method": "DeployItem", "args": "(70031,)", "error": "UserError('CantDeployBlocked', {'typeID': 33474})"},
+                "",
+                ui_state={"session": {"charid": 42, "solarsystemid": 30000142, "shipid": 2002}, "space": {"in_space": True, "solar_system_id": 30000142, "deployment_entity": untyped_ent}, "inventory_state": {"item_metadata_by_id": {"70031": {"type_id": 33474, "group_id": 1246, "category_id": 22}}}},
+            )
+        )
+
+        # BF-1539-T3D-R3-03: Non-deploy RPCs, Mobile Warp Disruptor (361), cat-22 on TooCloseToStructureOrStation, and Keepstar 840km fallback fail closed
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "beyonce", "method": "LockTarget", "args": "(50001,)", "error": "UserError('DeploymentTooCloseToGate', {})"},
+                "",
+                ui_state={"session": {"charid": 42, "solarsystemid": 30000144, "shipid": 2002}, "space": {"in_space": True, "deployment_min_distances": {"gate_center_m": 5000.0}}},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "stationSvc", "method": "DeployItem", "args": "(70035,)", "error": "UserError('DeploymentTooCloseToGate', {})"},
+                "",
+                ui_state={"session": {"charid": 42, "solarsystemid": 30000144, "shipid": 2002}, "space": {"in_space": True, "deployment_min_distances": {"gate_center_m": 5000.0}}, "inventory_state": {"item_metadata_by_id": {"70035": {"type_id": 26888, "group_id": 361, "category_id": 22}}}},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "stationSvc", "method": "DeployItem", "args": "(70031,)", "error": "UserError('TooCloseToStructureOrStation', {})"},
+                "",
+                ui_state={"session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002}, "space": {"in_space": True, "deployment_min_distances": {"station_center_m": 5000.0}}, "inventory_state": {"item_metadata_by_id": {"70031": {"type_id": 33474, "group_id": 1246, "category_id": 22}}}},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDeployment", "method": "Anchor", "args": "(35834,)", "error": "UserError('TooCloseToStructureOrStation', {})"},
+                "",
+                ui_state={"session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002}, "space": {"in_space": True, "deployment_min_distances": {"station_center_m": 840000.0}}},
+            )
+        )
+
+        # BF-1539-T3D-R3-05: SetStructureProfile(struct_id, 4) NEVER interprets profileID=4 as reprocessing service
+        mkt_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "structures_state": {"structures_by_id": {"1001000001060": {"structure_id": 1001000001060, "type_id": 35832, "group_id": 1657, "solar_system_id": 30004759, "state": "ShieldVulnerable", "online_services": ["market"], "quantum_core_installed": True}}},
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureSettings", "method": "SetStructureProfile", "args": "(1001000001060, 4)", "error": "UserError('StructureServiceAccessDenied', {})"},
+                "",
+                ui_state=mkt_state,
+            )
+        )
+
+        # P2 checks: player corp range 2_000_000..=2_999_999 vs 99_000_000, and ts - created_unix beats stale corp_age_s
+        self._assert_verified(
+            {"service": "structureDeployment", "method": "Anchor", "error": "UserError('CorporationTooYoungToAnchor', {})"},
+            {"ts": 2000000.0, "session": {"charid": 42, "corpid": 2500001, "solarsystemid": 30000144, "shipid": 2002}, "space": {"in_space": True}, "corp_state": {"corp_id": 2500001, "created_unix": 2000000 - 3600}},
+            expected_key="CorporationTooYoungToAnchor",
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDeployment", "method": "Anchor", "error": "UserError('CorporationTooYoungToAnchor', {})"},
+                "",
+                ui_state={"ts": 2000000.0, "session": {"charid": 42, "corpid": 99000001, "solarsystemid": 30000144, "shipid": 2002}, "space": {"in_space": True}, "corp_state": {"corp_id": 99000001, "corp_age_s": 100.0}},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDeployment", "method": "Anchor", "error": "UserError('CorporationTooYoungToAnchor', {})"},
+                "",
+                ui_state={"ts": 2000000.0, "session": {"charid": 42, "corpid": 98000123, "solarsystemid": 30000144, "shipid": 2002}, "space": {"in_space": True}, "corp_state": {"corp_id": 98000123, "created_unix": 2000000 - 700000, "corp_age_s": 100.0}},
+            )
         )
 
 

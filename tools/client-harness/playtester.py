@@ -7688,7 +7688,7 @@ class PlaytesterBugOracle:
                         target_id = target_id or cls._coerce_positive_int(args_tuple[0])
                 elif meth_low != "repairitemsinstructure":
                     target_id = target_id or cls._coerce_positive_int(args_tuple[0])
-                    if len(args_tuple) >= 2 and not structure_service:
+                    if meth_low == "activatestructureservice" and len(args_tuple) >= 2 and not structure_service:
                         norm_arg_svc = cls._normalize_structure_service_token(args_tuple[1])
                         if norm_arg_svc:
                             structure_service = norm_arg_svc
@@ -11274,6 +11274,26 @@ class PlaytesterBugOracle:
         1275: 100000.0,
         1276: 6000.0,
     }
+    _NON_MOBILE_STRUCTURE_DEPLOY_GROUPS = frozenset((361, 1149, 4477, 4499, 4810))
+
+    @classmethod
+    def _is_player_corp_id(cls, corp_id: Optional[int]) -> bool:
+        """Return True iff `corp_id` matches `eve_sde::classification::is_player_corporation`."""
+        return corp_id is not None and (
+            (2_000_000 <= corp_id <= 2_999_999) or (98_000_000 <= corp_id <= 98_999_999)
+        )
+
+    @classmethod
+    def _is_structure_dockable_kind(cls, st: Dict[str, Any]) -> bool:
+        """Return True unless the structure is FLEX or another non-dockable structure type/group."""
+        s_tid = cls._coerce_positive_int(st.get("type_id"))
+        s_grp = cls._coerce_positive_int(st.get("group_id"))
+        s_cat = cls._coerce_positive_int(st.get("category_id"))
+        if s_tid in cls._NON_DOCKABLE_STRUCTURE_TYPES or s_grp in cls._FLEX_STRUCTURE_GROUPS:
+            return False
+        if s_grp is not None and s_cat in (None, 65) and s_grp not in cls._DOCKABLE_STRUCTURE_GROUPS:
+            return False
+        return True
 
     @classmethod
     def _normalize_structure_service_token(cls, raw_val: Any) -> str:
@@ -11485,12 +11505,27 @@ class PlaytesterBugOracle:
                     merged[sk] = sv
 
         if "docking_allowed" not in merged and st_state.get("dockable_structures_loaded") is True:
-            dock_ids = {
-                cls._coerce_positive_int(x)
-                for x in (st_state.get("dockable_structure_ids") or ())
-                if cls._coerce_positive_int(x) is not None
-            }
-            merged["docking_allowed"] = bool(sid in dock_ids)
+            cur_sys_m = cls._coerce_positive_int(
+                sess.get("solarsystemid") or space.get("solar_system_id") or st_state.get("solar_system_id")
+            )
+            st_sys_m = cls._coerce_positive_int(merged.get("solar_system_id"))
+            same_sys_ok = (
+                cur_sys_m is not None
+                and (
+                    st_sys_m == cur_sys_m
+                    or (
+                        st_sys_m is None
+                        and (sid == cls._coerce_positive_int(sess.get("structureid")) or merged.get("in_space") is True or ball_rec is not None)
+                    )
+                )
+            )
+            if same_sys_ok and cls._is_structure_dockable_kind(merged):
+                dock_ids = {
+                    cls._coerce_positive_int(x)
+                    for x in (st_state.get("dockable_structure_ids") or ())
+                    if cls._coerce_positive_int(x) is not None
+                }
+                merged["docking_allowed"] = bool(sid in dock_ids)
 
         if not merged:
             return sid, None, st_state
@@ -11525,7 +11560,8 @@ class PlaytesterBugOracle:
         dep_entity = space.get("deployment_entity") if isinstance(space.get("deployment_entity"), dict) else {}
         dep_tid = cls._coerce_positive_int(dep_entity.get("type_id"))
         dep_matches_type = bool(
-            (dep_tid == type_id) if (has_explicit_id and dep_tid is not None) else (type_id is None or dep_tid is None or dep_tid == type_id)
+            (not has_explicit_id)
+            or (type_id is not None and dep_tid is not None and dep_tid == type_id)
         )
         cur_sys = cls._coerce_positive_int(space.get("solar_system_id") or sess.get("solarsystemid"))
         sec_v = cls._coerce_finite_float(space.get("security_status"))
@@ -11549,8 +11585,11 @@ class PlaytesterBugOracle:
         precond = ""
         if space.get("deploy_blocked") is True:
             precond = "system_deployment_blocked"
-        elif dep_entity.get("is_deploying") is True and dep_matches_type and (
-            dep_entity.get("blocked") is True or dep_entity.get("has_conflict") is True
+        elif (
+            category_id != 22
+            and dep_entity.get("is_deploying") is True
+            and dep_matches_type
+            and (dep_entity.get("blocked") is True or dep_entity.get("has_conflict") is True)
         ):
             precond = "client_deployment_entity_blocked"
         elif cur_sys in cls._CANT_DEPLOY_BLOCKED_SYSTEMS and is_upwell_deploy:
@@ -11587,16 +11626,17 @@ class PlaytesterBugOracle:
 
         corp_state = ui_state.get("corp_state") if isinstance(ui_state.get("corp_state"), dict) else {}
         corp_id = cls._coerce_positive_int(corp_state.get("corp_id") or sess.get("corpid"))
-        if corp_id is None or corp_id < 98_000_000:
+        if not cls._is_player_corp_id(corp_id):
             return False, None
 
-        corp_age_s = cls._coerce_finite_float(corp_state.get("corp_age_s"))
-        if corp_age_s is None:
-            created_unix = cls._coerce_positive_int(corp_state.get("created_unix"))
-            snap_ts = cls._coerce_finite_float(ui_state.get("ts"))
-            if created_unix is not None:
-                ref_ts = snap_ts if snap_ts is not None else time.time()
-                corp_age_s = ref_ts - float(created_unix)
+        created_unix = cls._coerce_positive_int(corp_state.get("created_unix"))
+        snap_ts = cls._coerce_finite_float(ui_state.get("ts"))
+        if created_unix is not None and snap_ts is not None:
+            corp_age_s: Optional[float] = snap_ts - float(created_unix)
+        else:
+            corp_age_s = cls._coerce_finite_float(corp_state.get("corp_age_s"))
+            if corp_age_s is None and created_unix is not None:
+                corp_age_s = time.time() - float(created_unix)
         if corp_age_s is None or corp_age_s < 0.0 or corp_age_s >= cls._CORP_MIN_ANCHOR_AGE_S:
             return False, None
 
@@ -11726,8 +11766,9 @@ class PlaytesterBugOracle:
         if sess.get("stationid") or sess.get("structureid") or space.get("in_space") is not True:
             return False, None
 
-        _, type_id, group_id, _, _, _, has_explicit_id = cls._resolve_deploy_item_info(ui_state, ctx)
+        _, type_id, group_id, category_id, _, _, has_explicit_id = cls._resolve_deploy_item_info(ui_state, ctx)
         meth_low = str(ctx.get("method") or "").strip().lower()
+        act_type = str((ctx.get("action") or {}).get("type") or "").strip().lower()
         dep_entity = space.get("deployment_entity") if isinstance(space.get("deployment_entity"), dict) else {}
         dep_tid = cls._coerce_positive_int(dep_entity.get("type_id"))
         raw_anchor_dists = (
@@ -11740,8 +11781,38 @@ class PlaytesterBugOracle:
 
         is_filament = bool(meth_low == "activaterandomjumpfilament" or group_id in (4041, 4087))
         dep_matches_type = bool(
-            (dep_tid == type_id) if (has_explicit_id and dep_tid is not None) else (type_id is None or dep_tid is None or dep_tid == type_id)
+            (not has_explicit_id)
+            or (type_id is not None and dep_tid is not None and dep_tid == type_id)
         )
+        if key == "TooCloseToStructureOrStation":
+            if is_filament:
+                if not (
+                    meth_low == "activaterandomjumpfilament"
+                    or (group_id in (4041, 4087) and meth_low in ("", "activaterandomjumpfilament", "activate"))
+                ):
+                    return False, None
+            else:
+                if category_id not in (None, 65):
+                    return False, None
+                is_upwell_ctx = bool(
+                    category_id == 65
+                    or meth_low in ("anchor", "anchorstructure")
+                    or act_type == "anchor_structure"
+                    or (dep_entity.get("is_deploying") is True and dep_matches_type)
+                )
+                if not is_upwell_ctx:
+                    return False, None
+        else:
+            if category_id not in (None, 22) or group_id in cls._NON_MOBILE_STRUCTURE_DEPLOY_GROUPS:
+                return False, None
+            is_mobile_ctx = bool(
+                category_id == 22
+                or meth_low in ("deployitem", "deploy", "drop", "launchforcorporation")
+                or act_type in ("deploy_item", "deploy", "drop")
+            )
+            if not is_mobile_ctx:
+                return False, None
+
         use_anchor_dists = bool(
             key == "TooCloseToStructureOrStation"
             and (not is_filament)
@@ -11756,7 +11827,7 @@ class PlaytesterBugOracle:
             dist_map = ship_dists
             scan_balls = balls
             if key == "TooCloseToStructureOrStation":
-                offset_m = 0.0 if is_filament else 150000.0
+                offset_m = 0.0 if is_filament else 180000.0
             else:
                 offset_m = 5000.0 if ctx.get("has_explicit_deploy_coords") else 250.0
 
@@ -12172,6 +12243,15 @@ class PlaytesterBugOracle:
             else None
         )
 
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
+        cur_sys = cls._coerce_positive_int(
+            sess.get("solarsystemid") or space.get("solar_system_id") or st_state.get("solar_system_id")
+        )
+        st_sys = cls._coerce_positive_int(st.get("solar_system_id"))
+        same_system_ok = (cur_sys is None or st_sys is None or st_sys == cur_sys)
+        dockable_kind = cls._is_structure_dockable_kind(st)
+
         if st.get("acl_denied") is True:
             precond = "structure_acl_denied"
         elif st_low == "destroyed" or st_id == 0:
@@ -12180,8 +12260,12 @@ class PlaytesterBugOracle:
             precond = "structure_abandoned_repair_denied"
         elif req_svc and req_svc in denied_svcs:
             precond = "structure_service_explicitly_denied"
-        elif req_svc == "docking" and st.get("docking_allowed") is False and not (
-            st_low in cls._NON_DOCKABLE_STRUCTURE_STATES or st_id in cls._NON_DOCKABLE_STRUCTURE_STATE_CODES
+        elif (
+            req_svc == "docking"
+            and st.get("docking_allowed") is False
+            and same_system_ok
+            and dockable_kind
+            and not (st_low in cls._NON_DOCKABLE_STRUCTURE_STATES or st_id in cls._NON_DOCKABLE_STRUCTURE_STATE_CODES)
         ):
             precond = "structure_docking_acl_denied"
         elif (
@@ -12190,8 +12274,13 @@ class PlaytesterBugOracle:
             and req_svc not in online_svcs
         ):
             precond = "structure_service_not_online"
-        elif (not req_svc) and st.get("docking_allowed") is False and st_state.get("dockable_structures_loaded") is True and not (
-            st_low in cls._NON_DOCKABLE_STRUCTURE_STATES or st_id in cls._NON_DOCKABLE_STRUCTURE_STATE_CODES
+        elif (
+            (not req_svc)
+            and st.get("docking_allowed") is False
+            and st_state.get("dockable_structures_loaded") is True
+            and same_system_ok
+            and dockable_kind
+            and not (st_low in cls._NON_DOCKABLE_STRUCTURE_STATES or st_id in cls._NON_DOCKABLE_STRUCTURE_STATE_CODES)
         ):
             precond = "structure_docking_acl_denied"
         else:
