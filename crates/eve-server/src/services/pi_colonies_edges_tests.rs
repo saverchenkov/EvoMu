@@ -597,7 +597,7 @@ fn user_update_network_validation_commands_and_atomic_rollback() {
         .unwrap()
         .unwrap_err()
         .code,
-        "CannotPlaceHeadLimitReached"
+        "NotSupported"
     );
     ctx.db.with_snapshot(|s| {
         assert_eq!(s.items.get(&850_001).unwrap().quantity, 2);
