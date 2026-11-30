@@ -1096,3 +1096,93 @@ fn issue_1630_place_plex_sell_order_falls_back_to_vault_with_tx_log_and_balance_
     });
     assert!(drain_balance_changed_notices(&mut notice_rx).is_empty());
 }
+
+#[test]
+fn issue_1630_undocked_place_plex_sell_order_ignores_jita_hangar_and_uses_vault() {
+    let ctx = test_ctx();
+    let char_id = 90_000_001_i64;
+    let corp_id = ctx.db.with_snapshot(|s| s.characters[&char_id].corporation_id);
+    let mut sess = jita_session(char_id, corp_id);
+    sess.station_id = None;
+    sess.structure_id = None;
+    let kw = HashMap::new();
+    let now = ctx.now_unix();
+
+    let jita_hangar_plex_id = 961_601_i64;
+    let uid = ctx.db.with_mut_snapshot(|s| {
+        s.market_orders.clear();
+        s.items.retain(|_, i| i.type_id != PLEX_TYPE_ID);
+        s.quasar_commerce.plex_tx_logs.clear();
+        let cur = s.plex_vault_balance(char_id);
+        let _ = s.adjust_plex_vault(char_id, 150 - cur);
+        if let Some(ch) = s.characters.get_mut(&char_id) {
+            ch.balance = IskCents::from_isk(1_000_000_000);
+        }
+        s.items.insert(
+            jita_hangar_plex_id,
+            InventoryItemRecord {
+                item_id: jita_hangar_plex_id,
+                type_id: PLEX_TYPE_ID,
+                owner_id: char_id,
+                location_id: JITA_STATION_ID,
+                flag: InventoryFlag::Hangar,
+                quantity: 500,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        s.characters[&char_id].user_id
+    });
+    ctx.db
+        .acquire_online_lock(uid, sess.session_id, Some(char_id), true, now)
+        .expect("online lock");
+    let mut notice_rx = ctx.quasar_gateway.subscribe_session(&sess, vec![], now);
+    let _ = ctx.drain_notifications_for_char(char_id);
+
+    // 1. Undocked session with both 500 Jita hangar PLEX and 150 Vault PLEX consumes strictly from Vault.
+    let res = handle(
+        &ctx,
+        &mut sess,
+        "marketProxy",
+        "PlacePlexSellOrder",
+        &[PyRep::Real(5_000_000.0), PyRep::Integer(100), PyRep::Integer(90)],
+        &kw,
+    )
+    .unwrap()
+    .expect("undocked PlacePlexSellOrder consumes from Vault");
+    assert_eq!(res.dict_get("plexRemainingVault"), Some(&PyRep::Integer(50)));
+    ctx.db.with_snapshot(|s| {
+        assert_eq!(s.items[&jita_hangar_plex_id].quantity, 500);
+        assert_eq!(s.plex_vault_balance(char_id), 50);
+        assert_eq!(s.quasar_commerce.plex_tx_logs.len(), 1);
+        let log = &s.quasar_commerce.plex_tx_logs[0];
+        assert_eq!(log.amount, -100);
+        assert_eq!(log.balance_after, 50);
+        assert_eq!(log.description, "Market PLEX Sell Order");
+    });
+    let notices = drain_balance_changed_notices(&mut notice_rx);
+    assert_eq!(notices.len(), 1, "expected 1 BalanceChangedNotice on undocked Vault sell");
+    assert_eq!(decode_balance_changed_notice_cents(&notices[0]), (-10_000, 5_000));
+    assert!(parse_item_change_notifications(&ctx.drain_notifications_for_char(char_id)).is_empty());
+
+    // 2. Remaining Vault (50) < 100 must reject with InsufficientPlexBalance despite 500 in Jita hangar.
+    let err = handle(
+        &ctx,
+        &mut sess,
+        "marketProxy",
+        "PlacePlexSellOrder",
+        &[PyRep::Real(5_000_000.0), PyRep::Integer(100), PyRep::Integer(90)],
+        &kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(err.code, "InsufficientPlexBalance");
+    ctx.db.with_snapshot(|s| {
+        assert_eq!(s.items[&jita_hangar_plex_id].quantity, 500);
+        assert_eq!(s.plex_vault_balance(char_id), 50);
+        assert_eq!(s.quasar_commerce.plex_tx_logs.len(), 1);
+    });
+    assert!(drain_balance_changed_notices(&mut notice_rx).is_empty());
+    assert!(parse_item_change_notifications(&ctx.drain_notifications_for_char(char_id)).is_empty());
+}

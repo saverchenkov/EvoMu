@@ -499,17 +499,20 @@ pub(crate) fn insufficient_plex_balance_error(vault_plex: i64, quantity: i64) ->
 
 fn resolve_plex_sell_source_checked(
     snap: &eve_db::WorldStateSnapshot,
-    station_id: i64,
+    docked_station_id: Option<i64>,
     char_id: i64,
     quantity: i64,
     qty_i32: i32,
-) -> Result<Option<i64>, BridgeRpcError> {
-    // Prefer a matching sellable station-hangar PLEX stack before falling back to PLEX Vault:
-    // V24 "Sell PLEX for ISK" withdraws PLEX into `InventoryFlag::Hangar` via
-    // `invbroker.WithdrawPlexFromVault` first, so checking Vault beforehand would double-deduct
-    // Vault and orphan the withdrawn hangar stack whenever remaining Vault >= sell quantity.
-    if let Some(hid) = find_sellable_plex_hangar_stack(snap, char_id, station_id, qty_i32) {
-        return Ok(Some(hid));
+) -> Result<Option<(i64, i64)>, BridgeRpcError> {
+    // Only docked callers may sell from a station/structure hangar PLEX stack: undocked callers
+    // must resolve strictly from global PLEX Vault so the `JITA_STATION_ID` fallback never allows
+    // remote consumption of Jita 4-4 hangar PLEX. When docked, prefer a matching sellable
+    // station-hangar PLEX stack before falling back to PLEX Vault (V24 "Sell PLEX for ISK"
+    // withdraws into `InventoryFlag::Hangar` first).
+    if let Some(docked_id) = docked_station_id {
+        if let Some(hid) = find_sellable_plex_hangar_stack(snap, char_id, docked_id, qty_i32) {
+            return Ok(Some((hid, docked_id)));
+        }
     }
     let vault_plex = snap.plex_vault_balance(char_id);
     if vault_plex >= quantity {
@@ -543,6 +546,7 @@ fn validate_plex_sell_preconditions(
     ctx: &ServerContext,
     snap: &eve_db::WorldStateSnapshot,
     station_id: i64,
+    docked_station_id: Option<i64>,
     char_id: i64,
     quantity: i64,
     qty_i32: i32,
@@ -551,7 +555,9 @@ fn validate_plex_sell_preconditions(
     let _ = crate::services::structure_profile_services::check_upwell_market_access_and_rate(
         ctx, snap, station_id, char_id, now_unix, "MarketHubOffline",
     )?;
-    if resolve_plex_sell_source_checked(snap, station_id, char_id, quantity, qty_i32).is_err() {
+    if resolve_plex_sell_source_checked(snap, docked_station_id, char_id, quantity, qty_i32)
+        .is_err()
+    {
         let vault_plex = snap.plex_vault_balance(char_id);
         let pending_refund = pending_expired_personal_plex_sell_refund(snap, char_id, now_unix);
         if vault_plex.saturating_add(pending_refund) < quantity {
@@ -1248,7 +1254,8 @@ pub fn handle(
                     Ok(v) => v,
                     Err(e) => return Some(Err(e)),
                 };
-                let station_id = session.station_id.or(session.structure_id).unwrap_or(JITA_STATION_ID);
+                let docked_station_id = session.station_id.or(session.structure_id).filter(|&id| id > 0);
+                let station_id = docked_station_id.unwrap_or(JITA_STATION_ID);
                 let region_id = session.region_id.unwrap_or(THE_FORGE_REGION_ID);
                 let rpc = RpcArgs::new(args, _kwargs);
                 let (price_isk, quantity, duration_days) = match args.first() {
@@ -1294,7 +1301,14 @@ pub fn handle(
                 let now_unix = ctx.now_unix();
                 if let Err(e) = ctx.db.with_snapshot(|snap| {
                     validate_plex_sell_preconditions(
-                        ctx, snap, station_id, char_id, quantity, qty_i32, now_unix,
+                        ctx,
+                        snap,
+                        station_id,
+                        docked_station_id,
+                        char_id,
+                        quantity,
+                        qty_i32,
+                        now_unix,
                     )
                 }) {
                     return Some(Err(e));
@@ -1314,16 +1328,17 @@ pub fn handle(
                         .unwrap_or_else(|| compute_broker_fee_rate(broker_lvl, 0.0, 0.0));
                     let broker_ppm = (broker_rate * 1_000_000.0).round() as i128;
 
-                    // Consume a matching sellable station-hangar PLEX stack (`44992`) first (commit-time
-                    // projection emits `OnItemChange` automatically for partial update or deletion);
-                    // fall back to PLEX Vault only when no hangar stack covers the order, recording a
-                    // `plex_tx_logs` entry and emitting `BalanceChangedNotice` on commit.
+                    // When docked, consume a matching sellable station-hangar PLEX stack (`44992`)
+                    // first (commit-time projection emits `OnItemChange` automatically for partial
+                    // update or deletion); when undocked or when no docked hangar stack covers the
+                    // order, fall back strictly to PLEX Vault, recording a `plex_tx_logs` entry and
+                    // emitting `BalanceChangedNotice` on commit.
                     let vault_plex = snap.plex_vault_balance(char_id);
                     let vault_tx_opt = match resolve_plex_sell_source_checked(
-                        snap, station_id, char_id, quantity, qty_i32,
+                        snap, docked_station_id, char_id, quantity, qty_i32,
                     )? {
-                        Some(hid) => {
-                            let opts = plex_hangar_consume_options(char_id, station_id);
+                        Some((hid, docked_id)) => {
+                            let opts = plex_hangar_consume_options(char_id, docked_id);
                             snap.consume_exact_item_quantity(hid, qty_i32, opts)
                                 .map_err(|_| insufficient_plex_balance_error(vault_plex, quantity))?;
                             None
