@@ -252,12 +252,9 @@ def extract_brace_expressions(template: str) -> list[str]:
     return expressions
 
 
-def parse_placeholder_expr(expr: str) -> tuple[str, str] | None:
-    """Parses a single `{...}` expression into `(param_name, kind)`."""
+def _parse_selector(expr: str) -> tuple[str, str, str]:
+    """Parses `[kind]` and LHS variable name from a single `{...}` expression, returning `(param_name, kind, rhs)`."""
     stripped = expr.strip()
-    if not stripped:
-        return None
-
     kind = "plain"
     if stripped.startswith("["):
         end_bracket = stripped.find("]")
@@ -266,8 +263,12 @@ def parse_placeholder_expr(expr: str) -> tuple[str, str] | None:
         kind = stripped[1:end_bracket].strip()
         stripped = stripped[end_bracket + 1 :].strip()
 
-    # Strip EVE pluralization / conditional branches (`-> "singular", "plural"`).
-    head = stripped.split("->", 1)[0].strip()
+    if "->" in stripped:
+        head, rhs = stripped.split("->", 1)
+        head = head.strip()
+    else:
+        head, rhs = stripped, ""
+
     # Strip formatting modifiers / kwargs (`, decimalPlaces=2`, `, useGrouping`, `, linkify`, etc.).
     var_part = head.split(",", 1)[0].strip()
     # Strip leading dots from known FSD typos like `{[numeric].expectedCost}`.
@@ -277,7 +278,27 @@ def parse_placeholder_expr(expr: str) -> tuple[str, str] | None:
     if not param_name or not PARAM_IDENT_RE.match(param_name):
         raise ValueError(f"Invalid placeholder parameter name {param_name!r} in {{{expr}}}")
 
+    return param_name, kind, rhs
+
+
+def parse_placeholder_expr(expr: str) -> tuple[str, str] | None:
+    """Parses the LHS selector of a `{...}` expression into `(param_name, kind)`."""
+    if not expr.strip():
+        return None
+    param_name, kind, _ = _parse_selector(expr)
     return param_name, kind
+
+
+def parse_placeholder_exprs(expr: str) -> list[tuple[str, str]]:
+    """Parses a `{...}` expression and recursively extracts nested placeholders inside `->` branches."""
+    if not expr.strip():
+        return []
+    param_name, kind, rhs = _parse_selector(expr)
+    results: list[tuple[str, str]] = [(param_name, kind)]
+    if rhs:
+        for nested_expr in extract_brace_expressions(rhs):
+            results.extend(parse_placeholder_exprs(nested_expr))
+    return results
 
 
 def parse_template_params(*templates: str | None) -> list[dict[str, str]]:
@@ -289,16 +310,13 @@ def parse_template_params(*templates: str | None) -> list[dict[str, str]]:
         if not tmpl:
             continue
         for expr in extract_brace_expressions(tmpl):
-            parsed = parse_placeholder_expr(expr)
-            if parsed is None:
-                continue
-            name, kind = parsed
-            if name not in kinds:
-                ordered.append(name)
-                kinds[name] = kind
-            elif kinds[name] == "plain" and kind != "plain":
-                # Prefer an explicit typed tag if another occurrence in title/body specifies one.
-                kinds[name] = kind
+            for name, kind in parse_placeholder_exprs(expr):
+                if name not in kinds:
+                    ordered.append(name)
+                    kinds[name] = kind
+                elif kinds[name] == "plain" and kind != "plain":
+                    # Prefer an explicit typed tag if another occurrence in title/body specifies one.
+                    kinds[name] = kind
 
     return [{"name": name, "kind": kinds[name]} for name in ordered]
 
@@ -396,14 +414,14 @@ def main(argv: list[str] | None = None) -> int:
         parsed = json.loads(existing)
         print(
             f"OK: {out_path} matches SharedCache byte-for-byte "
-            f"({parsed['dialog_count']} dialogs, {len(existing)} bytes)"
+            f"({parsed['dialog_count']} dialogs, {len(existing.encode('utf-8'))} bytes)"
         )
         return 0
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(generated, encoding="utf-8")
     parsed = json.loads(generated)
-    print(f"Wrote {out_path} ({parsed['dialog_count']} dialogs, {len(generated)} bytes)")
+    print(f"Wrote {out_path} ({parsed['dialog_count']} dialogs, {len(generated.encode('utf-8'))} bytes)")
     return 0
 
 

@@ -146,7 +146,21 @@ class GenerateClientErrorCatalogueTests(unittest.TestCase):
             ),
             [
                 {"name": "count", "kind": "numeric"},
+                {"name": "sub", "kind": "plain"},
                 {"name": "expectedCost", "kind": "numeric"},
+            ],
+        )
+        self.assertEqual(
+            gen.parse_template_params(
+                None,
+                '{[numeric]outer -> "one {sub} in {[item]shipTypeID.name} ({[numeric]inner -> \"a {deep}\", \"b {[character]sub}\"})", "none"}',
+            ),
+            [
+                {"name": "outer", "kind": "numeric"},
+                {"name": "sub", "kind": "character"},
+                {"name": "shipTypeID", "kind": "item"},
+                {"name": "inner", "kind": "numeric"},
+                {"name": "deep", "kind": "plain"},
             ],
         )
         self.assertEqual(

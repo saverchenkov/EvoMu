@@ -970,6 +970,61 @@ fn negative_missing_and_incompatible_params_are_rejected_by_name() {
         .expect_err("string shipTypeID must be rejected for item param");
     assert_eq!(item_err.len(), 1);
     assert!(item_err[0].contains("shipTypeID"), "{item_err:?}");
+
+    // Duplicate argument keys must be rejected, and effective wire value follows last-write-wins.
+    let dup_trailing_none = ClientError::User {
+        key: UserErrorKey::NotCloseEnoughToJump,
+        args: vec![
+            ("maxdist".into(), PyRep::Integer(2_500)),
+            ("maxdist".into(), PyRep::None),
+        ],
+    };
+    let dup_none_err = catalogue
+        .validate_client_error(&dup_trailing_none)
+        .expect_err("duplicate maxdist with trailing None must be rejected");
+    assert_eq!(dup_none_err.len(), 2, "{dup_none_err:?}");
+    assert!(
+        dup_none_err
+            .iter()
+            .any(|v| v.contains("duplicate parameter 'maxdist'"))
+            && dup_none_err
+                .iter()
+                .any(|v| v.contains("incompatible wire value") && v.contains("PyRep::None")),
+        "{dup_none_err:?}"
+    );
+
+    let dup_both_valid = ClientError::User {
+        key: UserErrorKey::NotCloseEnoughToJump,
+        args: vec![
+            ("maxdist".into(), PyRep::Integer(2_500)),
+            ("maxdist".into(), PyRep::Integer(5_000)),
+        ],
+    };
+    let dup_valid_err = catalogue
+        .validate_client_error(&dup_both_valid)
+        .expect_err("duplicate valid maxdist entries must still be rejected");
+    assert_eq!(dup_valid_err.len(), 1, "{dup_valid_err:?}");
+    assert!(
+        dup_valid_err[0].contains("duplicate parameter 'maxdist'"),
+        "{dup_valid_err:?}"
+    );
+
+    let dup_extra_key = ClientError::User {
+        key: UserErrorKey::NotCloseEnoughToJump,
+        args: vec![
+            ("maxdist".into(), PyRep::Integer(2_500)),
+            ("extra".into(), PyRep::Integer(1)),
+            ("extra".into(), PyRep::Integer(2)),
+        ],
+    };
+    let dup_extra_err = catalogue
+        .validate_client_error(&dup_extra_key)
+        .expect_err("duplicate extra parameter key must be rejected");
+    assert_eq!(dup_extra_err.len(), 1, "{dup_extra_err:?}");
+    assert!(
+        dup_extra_err[0].contains("duplicate parameter 'extra'"),
+        "{dup_extra_err:?}"
+    );
 }
 
 #[test]

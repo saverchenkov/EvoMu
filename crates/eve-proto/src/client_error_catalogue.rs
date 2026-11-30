@@ -11,7 +11,7 @@ use crate::{
     ClientError, PyRep, UserErrorKey, UserErrorPresentation, V24_PROGRAMMATIC_USER_ERROR_KEYS,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 const EMBEDDED_V24_CATALOGUE_JSON: &str = include_str!("../data/v24_client_error_catalogue.json");
 
@@ -219,12 +219,27 @@ impl V24ClientErrorCatalogue {
             violations.push(err);
         }
 
+        let mut seen_keys: HashSet<&str> = HashSet::with_capacity(args.len());
+        let mut reported_duplicates: HashSet<&str> = HashSet::new();
+        for (arg_key, _) in args {
+            if !seen_keys.insert(arg_key.as_str())
+                && reported_duplicates.insert(arg_key.as_str())
+            {
+                violations.push(format!(
+                    "UserError '{}' has duplicate parameter '{}'",
+                    key.as_str(),
+                    arg_key
+                ));
+            }
+        }
+
         let Some(spec) = self.lookup(key.as_str()) else {
             return;
         };
 
         for param in &spec.params {
-            match args.iter().find(|(k, _)| k == &param.name) {
+            // Match EVE V24 Python dict semantics where duplicate keys resolve last-write-wins.
+            match args.iter().rev().find(|(k, _)| k == &param.name) {
                 None => violations.push(format!(
                     "UserError '{}' missing required parameter '{}' (kind: {:?})",
                     key.as_str(),
