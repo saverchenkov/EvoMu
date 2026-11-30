@@ -2512,7 +2512,20 @@ fn write_non_live_cold_probes<V>(
             cold.by_system.insert(sys_id, sys_probes);
         }
     }
-    cold.system_epochs.retain(|_, ep| *ep > replace_epoch);
+    let prev_global = cold_epoch_atomic.load(std::sync::atomic::Ordering::Acquire);
+    cold.system_epochs.retain(|sys_id, ep| {
+        *ep > replace_epoch
+            || dispatched_live.contains_key(sys_id)
+            || sys_guard.get(sys_id).and_then(|s| s.live_handle()).is_some()
+    });
+    if !held_lock_ranks().is_empty() {
+        for &sys_id in dispatched_live.keys() {
+            let prev_eff = cold.system_epochs.get(&sys_id).copied().unwrap_or(prev_global);
+            if prev_eff < replace_epoch {
+                cold.system_epochs.insert(sys_id, prev_eff.min(replace_epoch.saturating_sub(1)));
+            }
+        }
+    }
     cold_epoch_atomic.store(replace_epoch, std::sync::atomic::Ordering::Release);
 }
 
@@ -2522,6 +2535,7 @@ fn recover_closed_probe_replace_cmd<V: Send + 'static>(
     systems_weak: std::sync::Weak<RankedRwLock<HashMap<SolarSystemId, lifecycle_sm::SystemLifecycleSlot>, RANK_SYSTEM_REGISTRY>>,
     cold_map: Arc<RankedRwLock<ColdProbeStore<V>, RANK_LEAF>>,
     replace_epoch: Arc<std::sync::atomic::AtomicU64>,
+    cold_epoch_atomic: Arc<std::sync::atomic::AtomicU64>,
     seq_refs: Option<ScannerProbeSeqRefs>,
     mut probes: V,
     cmd_epoch: u64,
@@ -2533,6 +2547,7 @@ fn recover_closed_probe_replace_cmd<V: Send + 'static>(
         SolarSystemId,
         std::sync::Weak<RankedRwLock<HashMap<SolarSystemId, lifecycle_sm::SystemLifecycleSlot>, RANK_SYSTEM_REGISTRY>>,
         Arc<RankedRwLock<ColdProbeStore<V>, RANK_LEAF>>,
+        Arc<std::sync::atomic::AtomicU64>,
         Arc<std::sync::atomic::AtomicU64>,
         Option<ScannerProbeSeqRefs>,
         u8,
@@ -2575,6 +2590,7 @@ fn recover_closed_probe_replace_cmd<V: Send + 'static>(
                         systems_weak,
                         cold_map,
                         replace_epoch,
+                        cold_epoch_atomic,
                         seq_refs,
                         hops_left - 1,
                     );
@@ -2632,7 +2648,7 @@ fn recover_closed_probe_replace_cmd<V: Send + 'static>(
                 }
                 if let Ok(rt) = tokio::runtime::Handle::try_current() {
                     let on_settled = make_recovery(
-                        sys_id, systems_weak, cold_map, replace_epoch, seq_refs, hops_left - 1,
+                        sys_id, systems_weak, cold_map, replace_epoch, cold_epoch_atomic, seq_refs, hops_left - 1,
                     );
                     rt.spawn(async move {
                         let _ = pending_gate.wait_async_with_timeout(sys_id, std::time::Duration::from_secs(5)).await;
@@ -2650,10 +2666,9 @@ fn recover_closed_probe_replace_cmd<V: Send + 'static>(
         }
         let _seq_guard = seq_refs.as_ref().map(ScannerProbeSeqRefs::enter);
         let mut cold = cold_map.write().unwrap_or_else(|e| e.into_inner());
-        let sys_ep = cold.system_epochs.get(&sys_id).copied().unwrap_or(0);
-        if replace_epoch.load(std::sync::atomic::Ordering::Acquire) == cmd_epoch
-            && cmd_epoch >= sys_ep
-        {
+        let sys_ep = cold.system_epochs.get(&sys_id).copied()
+            .unwrap_or_else(|| cold_epoch_atomic.load(std::sync::atomic::Ordering::Acquire));
+        if replace_epoch.load(std::sync::atomic::Ordering::Acquire) == cmd_epoch && cmd_epoch > sys_ep {
             cold.system_epochs.insert(sys_id, cmd_epoch);
             if is_empty_fn(&probes) {
                 cold.by_system.remove(&sys_id);
@@ -2670,11 +2685,7 @@ fn make_scanner_probe_replace_cmd(
     epoch: u64,
 ) -> SystemCommand {
     let (reply, _) = tokio::sync::oneshot::channel();
-    SystemCommand::ReplaceScannerProbes {
-        probes,
-        epoch,
-        reply,
-    }
+    SystemCommand::ReplaceScannerProbes { probes, epoch, recover_on_late_shutdown: true, reply }
 }
 
 fn extract_scanner_probe_replace_cmd(
@@ -2691,15 +2702,17 @@ fn make_scanner_probe_replace_recovery(
     systems_weak: std::sync::Weak<RankedRwLock<HashMap<SolarSystemId, lifecycle_sm::SystemLifecycleSlot>, RANK_SYSTEM_REGISTRY>>,
     cold_scanner_probes: Arc<RankedRwLock<ColdProbeStore<HashMap<i64, crate::router::ActiveScannerProbe>>, RANK_LEAF>>,
     replace_epoch: Arc<std::sync::atomic::AtomicU64>,
+    cold_epoch_atomic: Arc<std::sync::atomic::AtomicU64>,
     seq_refs: Option<ScannerProbeSeqRefs>,
     hops_left: u8,
 ) -> Box<dyn FnOnce(SystemCommand) + Send + 'static> {
     Box::new(move |cmd| {
         if let SystemCommand::ReplaceScannerProbes { probes, epoch, .. } = cmd {
             recover_closed_probe_replace_cmd(
-                sys_id, systems_weak, cold_scanner_probes, replace_epoch, seq_refs, probes,
-                epoch, hops_left, HashMap::is_empty, make_scanner_probe_replace_cmd,
-                extract_scanner_probe_replace_cmd, make_scanner_probe_replace_recovery,
+                sys_id, systems_weak, cold_scanner_probes, replace_epoch, cold_epoch_atomic,
+                seq_refs, probes, epoch, hops_left, HashMap::is_empty,
+                make_scanner_probe_replace_cmd, extract_scanner_probe_replace_cmd,
+                make_scanner_probe_replace_recovery,
             );
         }
     })
@@ -2707,7 +2720,7 @@ fn make_scanner_probe_replace_recovery(
 
 fn make_moon_probe_replace_cmd(probes: Vec<crate::router::ActiveMoonSurveyProbe>, epoch: u64) -> SystemCommand {
     let (reply, _) = tokio::sync::oneshot::channel();
-    SystemCommand::ReplaceMoonProbes { probes, epoch, reply }
+    SystemCommand::ReplaceMoonProbes { probes, epoch, recover_on_late_shutdown: true, reply }
 }
 
 fn extract_moon_probe_replace_cmd(cmd: SystemCommand) -> Option<Vec<crate::router::ActiveMoonSurveyProbe>> {
@@ -2719,15 +2732,17 @@ fn make_moon_probe_replace_recovery(
     systems_weak: std::sync::Weak<RankedRwLock<HashMap<SolarSystemId, lifecycle_sm::SystemLifecycleSlot>, RANK_SYSTEM_REGISTRY>>,
     cold_moon_probes: Arc<RankedRwLock<ColdProbeStore<Vec<crate::router::ActiveMoonSurveyProbe>>, RANK_LEAF>>,
     replace_epoch: Arc<std::sync::atomic::AtomicU64>,
+    cold_epoch_atomic: Arc<std::sync::atomic::AtomicU64>,
     seq_refs: Option<ScannerProbeSeqRefs>,
     hops_left: u8,
 ) -> Box<dyn FnOnce(SystemCommand) + Send + 'static> {
     Box::new(move |cmd| {
         if let SystemCommand::ReplaceMoonProbes { probes, epoch, .. } = cmd {
             recover_closed_probe_replace_cmd(
-                sys_id, systems_weak, cold_moon_probes, replace_epoch, seq_refs, probes,
-                epoch, hops_left, Vec::is_empty, make_moon_probe_replace_cmd,
-                extract_moon_probe_replace_cmd, make_moon_probe_replace_recovery,
+                sys_id, systems_weak, cold_moon_probes, replace_epoch, cold_epoch_atomic,
+                seq_refs, probes, epoch, hops_left, Vec::is_empty,
+                make_moon_probe_replace_cmd, extract_moon_probe_replace_cmd,
+                make_moon_probe_replace_recovery,
             );
         }
     })
@@ -3313,14 +3328,14 @@ impl SystemRegistry {
     ) {
         let (scanner, scanner_epoch) = {
             let mut guard = self.cold_scanner_probes.write().unwrap_or_else(|e| e.into_inner());
-            let ep = guard.system_epochs.get(&solar_system_id).copied().unwrap_or(0)
-                .max(self.cold_scanner_probe_epoch.load(std::sync::atomic::Ordering::Acquire));
+            let ep = guard.system_epochs.get(&solar_system_id).copied()
+                .unwrap_or_else(|| self.cold_scanner_probe_epoch.load(std::sync::atomic::Ordering::Acquire));
             (guard.by_system.remove(&solar_system_id).unwrap_or_default(), ep)
         };
         let (moon, moon_epoch) = {
             let mut guard = self.cold_moon_probes.write().unwrap_or_else(|e| e.into_inner());
-            let ep = guard.system_epochs.get(&solar_system_id).copied().unwrap_or(0)
-                .max(self.cold_moon_probe_epoch.load(std::sync::atomic::Ordering::Acquire));
+            let ep = guard.system_epochs.get(&solar_system_id).copied()
+                .unwrap_or_else(|| self.cold_moon_probe_epoch.load(std::sync::atomic::Ordering::Acquire));
             (guard.by_system.remove(&solar_system_id).unwrap_or_default(), ep)
         };
         let scan_contexts = self
@@ -3347,8 +3362,8 @@ impl SystemRegistry {
         scanner.retain(|&pid, _| pid > 0);
         if !scanner.is_empty() {
             self.write_cold_scanner_probes_with(|guard| {
-                let cur = guard.system_epochs.get(&solar_system_id).copied().unwrap_or(0)
-                    .max(self.cold_scanner_probe_epoch.load(std::sync::atomic::Ordering::Acquire));
+                let cur = guard.system_epochs.get(&solar_system_id).copied()
+                    .unwrap_or_else(|| self.cold_scanner_probe_epoch.load(std::sync::atomic::Ordering::Acquire));
                 if scanner_epoch == cur {
                     guard.system_epochs.insert(solar_system_id, scanner_epoch);
                     guard.by_system.entry(solar_system_id).or_default().extend(scanner);
@@ -3357,8 +3372,8 @@ impl SystemRegistry {
         }
         if !moon.is_empty() {
             let mut guard = self.cold_moon_probes.write().unwrap_or_else(|e| e.into_inner());
-            let cur = guard.system_epochs.get(&solar_system_id).copied().unwrap_or(0)
-                .max(self.cold_moon_probe_epoch.load(std::sync::atomic::Ordering::Acquire));
+            let cur = guard.system_epochs.get(&solar_system_id).copied()
+                .unwrap_or_else(|| self.cold_moon_probe_epoch.load(std::sync::atomic::Ordering::Acquire));
             if moon_epoch == cur {
                 guard.system_epochs.insert(solar_system_id, moon_epoch);
                 let entry = guard.by_system.entry(solar_system_id).or_default();
@@ -3393,15 +3408,12 @@ impl SystemRegistry {
         for (&sys_id, slot) in sys_guard.iter() {
             match slot {
                 lifecycle_sm::SystemLifecycleSlot::Live { generation, handle } => {
-                    if !handle.cmd_tx.is_closed() && visited_live.get(&sys_id) != Some(generation)
-                    {
+                    if !handle.cmd_tx.is_closed() && !visited_live.contains_key(&sys_id) {
                         targets.push((sys_id, *generation, (**handle).clone()));
                     }
                 }
-                lifecycle_sm::SystemLifecycleSlot::Stopping {
-                    generation, gate, ..
-                } => {
-                    if visited_live.get(&sys_id) != Some(generation) && gate.is_pending() {
+                lifecycle_sm::SystemLifecycleSlot::Stopping { gate, .. } => {
+                    if !visited_live.contains_key(&sys_id) && gate.is_pending() {
                         stopping_gates.push((sys_id, Arc::clone(gate)));
                     }
                 }
@@ -3533,6 +3545,7 @@ impl SystemRegistry {
             >,
             Arc<RankedRwLock<ColdProbeStore<V>, RANK_LEAF>>,
             Arc<std::sync::atomic::AtomicU64>,
+            Arc<std::sync::atomic::AtomicU64>,
             Option<ScannerProbeSeqRefs>,
             u8,
         ) -> Box<dyn FnOnce(SystemCommand) + Send + 'static>,
@@ -3580,6 +3593,7 @@ impl SystemRegistry {
                     Arc::downgrade(&self.systems),
                     Arc::clone(cold_lock),
                     Arc::clone(epoch_atomic),
+                    Arc::clone(cold_epoch_atomic),
                     seq_refs.clone(),
                     8,
                 );
@@ -3678,10 +3692,10 @@ impl SystemRegistry {
         })
     }
 
-    /// Snapshots all scanner probes alongside a lock-free writer sequence number (`#1541`, `G3Q-R6-P1-03`).
+    /// Snapshots all scanner probes alongside a lock-free writer sequence number (`#1541`).
     pub fn snapshot_all_scanner_probes_with_seq(&self) -> (u64, bool, HashMap<i64, crate::router::ActiveScannerProbe>) {
         use std::sync::atomic::Ordering::SeqCst;
-        for attempt in 0..64 {
+        for attempt in 0..128 {
             let in_before = self.scanner_probe_writers_in_flight.load(SeqCst);
             let s1 = self.scanner_probe_mutation_seq.load(SeqCst);
             let probes = self.snapshot_all_scanner_probes();
@@ -3690,9 +3704,13 @@ impl SystemRegistry {
             if in_before == 0 && in_after == 0 && s1 == s2 {
                 return (s1, true, probes);
             }
-            if attempt % 4 == 3 { std::thread::yield_now(); }
+            if attempt < 64 {
+                if attempt % 4 == 3 { std::thread::yield_now(); }
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
         }
-        (self.scanner_probe_mutation_seq.load(SeqCst), false, self.snapshot_all_scanner_probes())
+        (0, false, self.snapshot_all_scanner_probes())
     }
 
     /// Returns all active (`state >= 0`) scanner probes owned by `char_id` without waking Cold systems (`#1541`).
@@ -5410,7 +5428,9 @@ impl SystemRegistry {
         let cold_moon_probes_actor = Arc::clone(&self.cold_moon_probes);
         let cold_probe_scan_contexts_actor = Arc::clone(&self.cold_probe_scan_contexts);
         let scanner_probe_replace_epoch_actor = Arc::clone(&self.scanner_probe_replace_epoch);
+        let cold_scanner_probe_epoch_actor = Arc::clone(&self.cold_scanner_probe_epoch);
         let moon_probe_replace_epoch_actor = Arc::clone(&self.moon_probe_replace_epoch);
+        let cold_moon_probe_epoch_actor = Arc::clone(&self.cold_moon_probe_epoch);
         let scanner_probe_seq_refs_actor = self.scanner_probe_seq_refs();
         let scanner_probe_seq_refs_for_meta = scanner_probe_seq_refs_actor.clone();
         let scanner_probe_seq_refs_shutdown = scanner_probe_seq_refs_actor.clone();
@@ -5418,7 +5438,9 @@ impl SystemRegistry {
         let cold_scanner_probes_shutdown = Arc::clone(&self.cold_scanner_probes);
         let cold_moon_probes_shutdown = Arc::clone(&self.cold_moon_probes);
         let scanner_probe_replace_epoch_shutdown = Arc::clone(&self.scanner_probe_replace_epoch);
+        let cold_scanner_probe_epoch_shutdown = Arc::clone(&self.cold_scanner_probe_epoch);
         let moon_probe_replace_epoch_shutdown = Arc::clone(&self.moon_probe_replace_epoch);
+        let cold_moon_probe_epoch_shutdown = Arc::clone(&self.cold_moon_probe_epoch);
         let pending_cold_probes =
             Arc::new(std::sync::Mutex::new(types::ColdProbeHandoffState::default()));
         let pending_cold_probes_actor = Arc::clone(&pending_cold_probes);
@@ -5576,7 +5598,9 @@ impl SystemRegistry {
                 >,
             >,
             scanner_probe_replace_epoch: Arc<std::sync::atomic::AtomicU64>,
+            cold_scanner_probe_epoch: Arc<std::sync::atomic::AtomicU64>,
             moon_probe_replace_epoch: Arc<std::sync::atomic::AtomicU64>,
+            cold_moon_probe_epoch: Arc<std::sync::atomic::AtomicU64>,
             scanner_probe_seq_refs: ScannerProbeSeqRefs,
             pending_cold_probes: Arc<std::sync::Mutex<types::ColdProbeHandoffState>>,
             view_tx: Arc<tokio::sync::watch::Sender<Arc<SystemView>>>,
@@ -5679,7 +5703,8 @@ impl SystemRegistry {
                     let mut guard = meta.cold_scanner_probes.write().unwrap_or_else(|e| e.into_inner());
                     let actor_ep = self.actor_state.scanner_probe_epoch;
                     let replace_ep = meta.scanner_probe_replace_epoch.load(std::sync::atomic::Ordering::Acquire);
-                    let sys_ep = guard.system_epochs.get(&meta.solar_system_id).copied().unwrap_or(0);
+                    let sys_ep = guard.system_epochs.get(&meta.solar_system_id).copied()
+                        .unwrap_or_else(|| meta.cold_scanner_probe_epoch.load(std::sync::atomic::Ordering::Acquire));
                     if actor_ep >= replace_ep && actor_ep >= sys_ep {
                         guard.system_epochs.insert(meta.solar_system_id, actor_ep);
                         if scanner.is_empty() { guard.by_system.remove(&meta.solar_system_id); }
@@ -5691,7 +5716,8 @@ impl SystemRegistry {
                     let mut guard = meta.cold_moon_probes.write().unwrap_or_else(|e| e.into_inner());
                     let actor_ep = self.actor_state.moon_probe_epoch;
                     let replace_ep = meta.moon_probe_replace_epoch.load(std::sync::atomic::Ordering::Acquire);
-                    let sys_ep = guard.system_epochs.get(&meta.solar_system_id).copied().unwrap_or(0);
+                    let sys_ep = guard.system_epochs.get(&meta.solar_system_id).copied()
+                        .unwrap_or_else(|| meta.cold_moon_probe_epoch.load(std::sync::atomic::Ordering::Acquire));
                     if actor_ep >= replace_ep && actor_ep >= sys_ep {
                         guard.system_epochs.insert(meta.solar_system_id, actor_ep);
                         if moon.is_empty() { guard.by_system.remove(&meta.solar_system_id); }
@@ -5819,7 +5845,9 @@ impl SystemRegistry {
                 cold_moon_probes: cold_moon_probes_actor,
                 cold_probe_scan_contexts: cold_probe_scan_contexts_actor,
                 scanner_probe_replace_epoch: scanner_probe_replace_epoch_actor,
+                cold_scanner_probe_epoch: cold_scanner_probe_epoch_actor,
                 moon_probe_replace_epoch: moon_probe_replace_epoch_actor,
+                cold_moon_probe_epoch: cold_moon_probe_epoch_actor,
                 scanner_probe_seq_refs: scanner_probe_seq_refs_for_meta,
                 pending_cold_probes: Arc::clone(&pending_cold_probes_actor),
                 view_tx: Arc::clone(&view_tx_actor),
@@ -5986,15 +6014,21 @@ impl SystemRegistry {
             }
             actor_shutting_down_actor.store(true, std::sync::atomic::Ordering::SeqCst);
             let apply_shutdown_probe_cmd = |cmd: SystemCommand, owned: &mut ActorOwnedState| match cmd {
-                SystemCommand::ReplaceScannerProbes { probes, epoch, reply } => {
+                SystemCommand::ReplaceScannerProbes { probes, epoch, reply, .. } => {
                     let _probe_seq_guard = scanner_probe_seq_refs_actor.enter();
                     adopt_pending_cold_probes(&mut owned.actor_state, &pending_cold_probes_actor, &scanner_probe_seq_refs_actor);
                     handle_cmds::apply_replace_scanner_probes_in_state(&mut owned.actor_state, probes, epoch);
+                    view_tx_actor.send_modify(|v| {
+                        Arc::make_mut(v).active_scanner_probes = owned.actor_state.active_scanner_probes.clone();
+                    });
                     let _ = reply.send(());
                 }
-                SystemCommand::ReplaceMoonProbes { probes, epoch, reply } => {
+                SystemCommand::ReplaceMoonProbes { probes, epoch, reply, .. } => {
                     adopt_pending_cold_probes(&mut owned.actor_state, &pending_cold_probes_actor, &scanner_probe_seq_refs_actor);
                     handle_cmds::apply_replace_moon_probes_in_state(&mut owned.actor_state, probes, epoch);
+                    view_tx_actor.send_modify(|v| {
+                        Arc::make_mut(v).active_moon_probes = owned.actor_state.active_moon_probes.clone();
+                    });
                     let _ = reply.send(());
                 }
                 _ => {}
@@ -6147,22 +6181,24 @@ impl SystemRegistry {
             cmd_rx.close();
             while let Ok(late_cmd) = cmd_rx.try_recv() {
                 match late_cmd {
-                    cmd @ SystemCommand::ReplaceScannerProbes { .. } => {
+                    cmd @ SystemCommand::ReplaceScannerProbes { recover_on_late_shutdown: true, .. } => {
                         make_scanner_probe_replace_recovery(
                             solar_system_id,
                             systems_weak_actor.clone(),
                             Arc::clone(&cold_scanner_probes_shutdown),
                             Arc::clone(&scanner_probe_replace_epoch_shutdown),
+                            Arc::clone(&cold_scanner_probe_epoch_shutdown),
                             Some(scanner_probe_seq_refs_shutdown.clone()),
                             8,
                         )(cmd);
                     }
-                    cmd @ SystemCommand::ReplaceMoonProbes { .. } => {
+                    cmd @ SystemCommand::ReplaceMoonProbes { recover_on_late_shutdown: true, .. } => {
                         make_moon_probe_replace_recovery(
                             solar_system_id,
                             systems_weak_actor.clone(),
                             Arc::clone(&cold_moon_probes_shutdown),
                             Arc::clone(&moon_probe_replace_epoch_shutdown),
+                            Arc::clone(&cold_moon_probe_epoch_shutdown),
                             None,
                             8,
                         )(cmd);

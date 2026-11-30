@@ -1152,6 +1152,7 @@ pub enum SystemCommand {
     ReplaceScannerProbes {
         probes: HashMap<i64, crate::router::ActiveScannerProbe>,
         epoch: u64,
+        recover_on_late_shutdown: bool,
         reply: oneshot::Sender<()>,
     },
     /// Records an ephemeral per-character probe scan context on this live system actor (`#1541`).
@@ -1201,6 +1202,7 @@ pub enum SystemCommand {
     ReplaceMoonProbes {
         probes: Vec<crate::router::ActiveMoonSurveyProbe>,
         epoch: u64,
+        recover_on_late_shutdown: bool,
         reply: oneshot::Sender<()>,
     },
     /// Test-only exclusive access to actor `Ballpark` and `SystemActorState` through the mailbox (`#1342`).

@@ -2145,7 +2145,7 @@ impl SystemHandle {
         &self,
         label: &'static str,
         payload: P,
-        make_cmd: impl FnOnce(P, oneshot::Sender<()>) -> SystemCommand,
+        make_cmd: impl FnOnce(P, bool, oneshot::Sender<()>) -> SystemCommand,
         on_closed: Option<Box<dyn FnOnce(SystemCommand) + Send + 'static>>,
     ) -> bool {
         let held = eve_db::lock_rank::held_lock_ranks();
@@ -2156,13 +2156,13 @@ impl SystemHandle {
                     label,
                     ACTOR_CMD_TIMEOUT,
                     payload,
-                    make_cmd,
+                    |p, tx| make_cmd(p, false, tx),
                 ),
                 super::ball_ops::ActorSyncDispatch::Done(())
             );
         }
         let (reply_tx, _reply_rx) = oneshot::channel();
-        let cmd = make_cmd(payload, reply_tx);
+        let cmd = make_cmd(payload, on_closed.is_some(), reply_tx);
         self.try_send_fire_and_forget_while_locked(label, cmd, &held, on_closed)
             .is_ok()
     }
@@ -2177,7 +2177,7 @@ impl SystemHandle {
         self.send_unit_cmd_sync_or_fire_and_forget_with_closed_recovery(
             label,
             payload,
-            make_cmd,
+            |p, _, tx| make_cmd(p, tx),
             None,
         )
     }

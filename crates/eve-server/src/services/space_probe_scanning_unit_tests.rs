@@ -4196,4 +4196,9 @@ async fn g3q_r6_p0_01_negative_reservations_ignored_by_expiry_recovery_and_count
     sync_scanner_probes_to_db(&ctx);
     assert_eq!(apply_scanner_probe_snapshot_to_sp6_state(&ctx, empty_seq, true, empty_map), (false, false));
     assert!(ctx.db.with_snapshot(|s| s.sp6_lifecycle.active_scanner_probes.contains_key(&990_202)));
+
+    let persisted_seq = ctx.systems.last_persisted_scanner_probe_seq.load(std::sync::atomic::Ordering::Acquire);
+    assert_eq!(apply_scanner_probe_snapshot_to_sp6_state(&ctx, persisted_seq + 10, false, HashMap::new()), (false, false));
+    assert_eq!(ctx.systems.last_persisted_scanner_probe_seq.load(std::sync::atomic::Ordering::Acquire), persisted_seq);
+    assert!(ctx.db.with_snapshot(|s| s.sp6_lifecycle.active_scanner_probes.contains_key(&990_202)));
 }

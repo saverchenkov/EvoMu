@@ -1655,11 +1655,13 @@ fn system_command_all_variants_construct_and_match() {
         SystemCommand::ReplaceMoonProbes {
             probes: Vec::new(),
             epoch: 0,
+            recover_on_late_shutdown: false,
             reply: oneshot::channel().0,
         },
         SystemCommand::ReplaceScannerProbes {
             probes: std::collections::HashMap::new(),
             epoch: 0,
+            recover_on_late_shutdown: false,
             reply: oneshot::channel().0,
         },
         #[cfg(any(test, feature = "testkit"))]
@@ -1937,12 +1939,14 @@ fn system_command_may_mutate_system_view_classifies_reads_vs_writes() {
     assert!(SystemCommand::ReplaceMoonProbes {
         probes: Vec::new(),
         epoch: 0,
+        recover_on_late_shutdown: false,
         reply: oneshot::channel().0,
     }
     .may_mutate_system_view());
     assert!(SystemCommand::ReplaceScannerProbes {
         probes: std::collections::HashMap::new(),
         epoch: 0,
+        recover_on_late_shutdown: false,
         reply: oneshot::channel().0,
     }
     .may_mutate_system_view());
