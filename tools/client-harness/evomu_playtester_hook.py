@@ -4981,7 +4981,10 @@ def _coerce_finite_float(val):
 def _read_godma_attr(obj, state_mgr, dogma_loc, item_id, attr_name, attr_id=None):
     """Safely read a dogma attribute from a godma item, stateManager, or clientDogmaLocation."""
     if obj is not None:
-        val = _coerce_finite_float(getattr(obj, attr_name, None))
+        try:
+            val = _coerce_finite_float(getattr(obj, attr_name, None))
+        except Exception:
+            val = None
         if val is not None:
             return val
     if state_mgr is not None and item_id is not None and hasattr(state_mgr, "GetAttribute"):
@@ -5986,7 +5989,18 @@ def _get_state_snapshot(sm):
         "height": int(getattr(desktop, "height", 800) or 800),
     }
 
-    ship_state = _collect_ship_dogma_state(sm, sess_dict, has_world_session)
+    try:
+        ship_state = _collect_ship_dogma_state(sm, sess_dict, has_world_session)
+    except Exception:
+        ship_state = {
+            "ship_id": _coerce_optional_int(sess_dict.get("shipid")) if isinstance(sess_dict, dict) else None,
+            "ship_type_id": None,
+            "capacitor_gj": None,
+            "max_capacitor_gj": None,
+            "capacitor_pct": None,
+            "max_target_range_m": None,
+            "modules": [],
+        }
 
     return {
         "ts": round(time.time(), 3),

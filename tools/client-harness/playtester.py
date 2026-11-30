@@ -308,9 +308,9 @@ class _SimTimeTracker:
         }
 
 
-def _extract_snapshot_session_ids(snap: Any) -> Dict[str, Optional[int]]:
+def _extract_snapshot_session_ids(snap: Any) -> Dict[str, Any]:
     """Extract comparable session, ship, and location identifiers from a UI snapshot."""
-    ids: Dict[str, Optional[int]] = {}
+    ids: Dict[str, Any] = {}
     if not isinstance(snap, dict):
         return ids
     sess = snap.get("session") if isinstance(snap.get("session"), dict) else {}
@@ -328,14 +328,14 @@ def _extract_snapshot_session_ids(snap: Any) -> Dict[str, Optional[int]]:
                 continue
         return None
 
-    def _record(key: str, val: Optional[int], present_in_sess: bool) -> None:
-        if (sess_populated and present_in_sess) or val is not None:
+    def _record(key: str, val: Optional[int], force: bool = False) -> None:
+        if force or val is not None:
             ids[key] = val
 
     _record(
         "charid",
         _pick_int(sess.get("charid"), sess.get("char_id"), snap.get("charid"), snap.get("char_id")),
-        "charid" in sess or "char_id" in sess,
+        force=sess_populated,
     )
     _record(
         "shipid",
@@ -347,7 +347,7 @@ def _extract_snapshot_session_ids(snap: Any) -> Dict[str, Optional[int]]:
             snap.get("ship_id"),
             snap.get("shipid"),
         ),
-        "shipid" in sess or "ship_id" in sess,
+        force=sess_populated,
     )
     ship_type_val = _pick_int(ship.get("ship_type_id"), snap.get("ship_type_id"))
     if ship_type_val is not None:
@@ -355,26 +355,30 @@ def _extract_snapshot_session_ids(snap: Any) -> Dict[str, Optional[int]]:
     _record(
         "stationid",
         _pick_int(sess.get("stationid"), sess.get("station_id"), snap.get("stationid"), snap.get("station_id")),
-        "stationid" in sess or "station_id" in sess,
+        force=sess_populated,
     )
     _record(
         "structureid",
         _pick_int(sess.get("structureid"), sess.get("structure_id"), snap.get("structureid"), snap.get("structure_id")),
-        "structureid" in sess or "structure_id" in sess,
+        force=sess_populated,
     )
     _record(
         "solarsystemid",
         _pick_int(
             sess.get("solarsystemid"),
             sess.get("solar_system_id"),
-            sess.get("solarsystemid2"),
             space.get("solarsystemid"),
             space.get("solar_system_id"),
             snap.get("solarsystemid"),
             snap.get("solar_system_id"),
         ),
-        "solarsystemid" in sess or "solar_system_id" in sess or "solarsystemid2" in sess,
+        force=sess_populated,
     )
+    sol2_val = _pick_int(sess.get("solarsystemid2"))
+    if sol2_val is not None:
+        ids["solarsystemid2"] = sol2_val
+    if "in_space" in space and space.get("in_space") is not None:
+        ids["in_space"] = bool(space.get("in_space"))
     return ids
 
 
@@ -384,7 +388,7 @@ def _sessions_compatible_for_telemetry(primary: Any, fallback: Any) -> bool:
         return False
     p_ids = _extract_snapshot_session_ids(primary)
     f_ids = _extract_snapshot_session_ids(fallback)
-    for key in ("charid", "shipid", "ship_type_id", "stationid", "structureid", "solarsystemid"):
+    for key in ("charid", "shipid", "ship_type_id", "stationid", "structureid", "solarsystemid", "solarsystemid2", "in_space"):
         if key in p_ids and key in f_ids and p_ids[key] != f_ids[key]:
             return False
     return True
@@ -413,16 +417,6 @@ def _is_unpopulated_telemetry_subdict(key: str, primary_sub: Dict[str, Any], fal
     if not isinstance(primary_sub, dict) or not isinstance(fallback_sub, dict):
         return False
     if key == "inventory_state":
-        p_cargo = any(
-            primary_sub.get(ck) is not None
-            for ck in ("cargo_capacity_m3", "cargo_used_m3", "cargo_free_m3", "cargo_item_count")
-        )
-        f_cargo = any(
-            fallback_sub.get(ck) is not None
-            for ck in ("cargo_capacity_m3", "cargo_used_m3", "cargo_free_m3", "cargo_item_count")
-        )
-        if (not p_cargo) and f_cargo:
-            return True
         p_populated = any(val is not None and val != [] and val != {} for val in primary_sub.values())
         f_populated = any(val is not None and val != [] and val != {} for val in fallback_sub.values())
         return (not p_populated) and f_populated
@@ -480,6 +474,18 @@ def _merge_ui_state_snapshots(
             continue
         if isinstance(v, dict) and _is_unpopulated_telemetry_subdict(k, v, fallback.get(k)):
             continue
+        if k == "inventory_state" and isinstance(v, dict) and isinstance(fallback.get("inventory_state"), dict):
+            p_inv = dict(v)
+            f_inv = fallback["inventory_state"]
+            cargo_keys = ("cargo_capacity_m3", "cargo_used_m3", "cargo_free_m3", "cargo_item_count")
+            p_cargo = any(p_inv.get(ck) is not None for ck in cargo_keys)
+            f_cargo = any(f_inv.get(ck) is not None for ck in cargo_keys)
+            if (not p_cargo) and f_cargo:
+                for ck in cargo_keys + ("cargo_items",):
+                    if p_inv.get(ck) is None and f_inv.get(ck) is not None:
+                        p_inv[ck] = f_inv[ck]
+            merged[k] = p_inv
+            continue
         if k == "skills_state":
             p_has_levels = (
                 isinstance(v, dict)
@@ -495,6 +501,15 @@ def _merge_ui_state_snapshots(
             if f_has_levels and not p_has_levels:
                 continue
         merged[k] = v
+    if "active_target_id" in primary and isinstance(merged.get("space"), dict):
+        p_space = primary.get("space")
+        if not (isinstance(p_space, dict) and bool(p_space)):
+            merged_space = dict(merged["space"])
+            if primary.get("active_target_id") is None:
+                merged_space.pop("active_target_id", None)
+            else:
+                merged_space["active_target_id"] = primary.get("active_target_id")
+            merged["space"] = merged_space
     return merged
 
 
@@ -7324,7 +7339,22 @@ class PlaytesterBugOracle:
                     m_mb = re.match(r"^(?:.*/)?ModuleButton_(\d+)$", act_target)
                     if module_id is None and m_mb and int(m_mb.group(1)) >= 50_000_000:
                         module_id = int(m_mb.group(1))
-                    if not module_hint and act_type in ("activate_module", "click_widget"):
+                    is_module_widget_target = bool(
+                        m_mb
+                        or re.match(
+                            r"^(?:.*/)?inFlight(?:High|Medium|Low)Slot\d+(?:/.*)?$",
+                            act_target,
+                            flags=re.IGNORECASE,
+                        )
+                        or (
+                            "shipui/" in act_target.lower()
+                            and any(tok in act_target.lower() for tok in ("modulebutton", "slot", "module"))
+                        )
+                    )
+                    if not module_hint and (
+                        act_type == "activate_module"
+                        or (act_type == "click_widget" and is_module_widget_target)
+                    ):
                         module_hint = act_target
                 act_space_name = str(act.get("target_name") or "").strip()
                 if act_space_name and not target_name:
@@ -7492,6 +7522,7 @@ class PlaytesterBugOracle:
             ]
             if by_slot:
                 return by_slot, bool(len(by_slot) == 1)
+            return [], True
 
         return mods, False
 
@@ -7857,6 +7888,13 @@ class PlaytesterBugOracle:
             if abs(cap_gj - rep_got) > max(5.0, 0.25 * max(cap_gj, rep_got, 1.0)):
                 return False, None
 
+        ship_state = ui_state.get("ship_state") if isinstance(ui_state.get("ship_state"), dict) else ui_state
+        has_explicit_modules_list = (
+            isinstance(ship_state.get("modules"), list)
+            or isinstance(ui_state.get("modules"), list)
+            or isinstance(ui_state.get("ship_modules"), list)
+        )
+
         mod_need: Optional[float] = None
         mods: List[Dict[str, Any]] = []
         is_specific = False
@@ -7869,8 +7907,15 @@ class PlaytesterBugOracle:
             )
             mod_needs_opt = [cls._coerce_finite_float(m.get("capacitor_need_gj")) for m in mods]
             if is_specific:
-                if mods and all(n is not None for n in mod_needs_opt) and len({round(n, 3) for n in mod_needs_opt if n is not None}) == 1:
-                    mod_need = mod_needs_opt[0]
+                if (
+                    not mods
+                    or not all(n is not None for n in mod_needs_opt)
+                    or len({round(n, 3) for n in mod_needs_opt if n is not None}) != 1
+                ):
+                    return False, None
+                mod_need = mod_needs_opt[0]
+            elif not mods and has_explicit_modules_list:
+                return False, None
             elif mods and all(n is not None for n in mod_needs_opt):
                 if len({round(n, 3) for n in mod_needs_opt if n is not None}) == 1:
                     mod_need = mod_needs_opt[0]
@@ -7915,7 +7960,8 @@ class PlaytesterBugOracle:
                     if cap_gj + 1e-6 >= rep_need:
                         return False, None
                 else:
-                    if cap_gj + 1e-6 >= min(pos_needs):
+                    min_known_need = min(known_needs)
+                    if min_known_need <= 0.0 or cap_gj + 1e-6 >= min_known_need:
                         return False, None
 
         required_gj = mod_need if mod_need is not None else rep_need
