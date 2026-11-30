@@ -116,8 +116,12 @@ pub mod cat_ids {
     ];
 }
 
-const POCHVEN_REGION_ID: u32 = 10_000_070;
-const ZARZAKH_SYSTEM_ID: SolarSystemId = 30_100_000;
+pub const POCHVEN_REGION_ID: u32 = 10_000_070;
+pub const SOLAR_SYSTEM_ID_MIN: SolarSystemId = 30_000_000;
+pub const ZARZAKH_SYSTEM_ID: SolarSystemId = 30_100_000;
+pub const ABYSSAL_SYSTEM_ID_RANGE: std::ops::RangeInclusive<SolarSystemId> =
+    32_000_000..=32_999_999;
+pub const STATION_ID_MIN: i64 = 60_000_000;
 const HIGHSEC_MIN_SECURITY: f64 = 0.45;
 const STRUCTURE_ID_MIN: i64 = 1_000_000_000_000;
 
@@ -269,6 +273,55 @@ pub fn classify_location(sde: &SdeRegistry, location_id: i64) -> LocationKind {
     LocationKind::OtherItem
 }
 
+/// Returns `true` when `location_id` falls within CCP's static NPC station ID range
+/// (`60_000_000..64_000_000`), strictly excluding conquerable outpost IDs (`64_000_000..70_000_000`).
+///
+/// Prefer [`is_station_id`] whenever an [`SdeRegistry`] is available and conquerable outposts or
+/// custom SDE stations should be accepted; use this helper when preserving the narrower NPC-station
+/// bound or in genuinely SDE-less validation contexts.
+pub const fn is_npc_station_id_range(location_id: i64) -> bool {
+    matches!(location_id, 60_000_000..=63_999_999)
+}
+
+/// Returns `true` when `location_id` falls within CCP's solar system ID range
+/// (`30_000_000..40_000_000`).
+///
+/// Prefer [`is_solar_system_id`] whenever an [`SdeRegistry`] is available; use this helper only in
+/// genuinely SDE-less validation contexts.
+pub const fn is_solar_system_id_range(location_id: i64) -> bool {
+    matches!(location_id, 30_000_000..=39_999_999)
+}
+
+/// Returns `true` when `location_id` falls within CCP's known, wormhole, or abyssal solar system
+/// ranges (`30_000_000..33_000_000`), excluding Void/Sentinel systems (`>= 33_000_000`).
+pub const fn is_non_void_solar_system_id_range(location_id: i64) -> bool {
+    matches!(location_id, 30_000_000..=32_999_999)
+}
+
+/// Returns `true` when `solar_system_id` falls within CCP's J-space wormhole system ID range
+/// (`31_000_000..32_000_000`).
+///
+/// Prefer [`is_wormhole_system`] or [`classify_system`] whenever an [`SdeRegistry`] is available;
+/// use this helper only in genuinely SDE-less validation contexts.
+pub const fn is_wormhole_system_id_range(solar_system_id: SolarSystemId) -> bool {
+    matches!(solar_system_id, 31_000_000..=31_999_999)
+}
+
+/// Returns `true` when `solar_system_id` falls within CCP's Abyssal Deadspace system ID range
+/// (`32_000_000..33_000_000`).
+///
+/// Prefer [`is_abyssal_system`] or [`classify_system`] whenever an [`SdeRegistry`] is available;
+/// use this helper only in genuinely SDE-less validation contexts.
+pub const fn is_abyssal_system_id_range(solar_system_id: SolarSystemId) -> bool {
+    matches!(solar_system_id, 32_000_000..=32_999_999)
+}
+
+/// Returns `true` when `solar_system_id` is in CCP's non-K-space / unknown-space ID block
+/// (`>= 31_000_000`, covering J-space wormholes, Abyssal Deadspace, and Void systems).
+pub const fn is_unknown_space_system_id_range(solar_system_id: SolarSystemId) -> bool {
+    solar_system_id >= 31_000_000
+}
+
 /// Returns `true` if `location_id` is an NPC station or conquerable outpost (`60_000_000..70_000_000`
 /// or present in `sde.stations`).
 pub fn is_station_id(sde: &SdeRegistry, location_id: i64) -> bool {
@@ -289,7 +342,7 @@ pub fn is_solar_system_id(sde: &SdeRegistry, location_id: i64) -> bool {
     let Ok(system_id) = u32::try_from(location_id) else {
         return false;
     };
-    sde.solar_systems.contains_key(&system_id) || (30_000_000..40_000_000).contains(&system_id)
+    sde.solar_systems.contains_key(&system_id) || is_solar_system_id_range(location_id)
 }
 
 /// Spatial region and security classification of a solar system.
@@ -384,14 +437,14 @@ pub fn classify_system(sde: &SdeRegistry, solar_system_id: SolarSystemId) -> Sys
             return SystemClass::Pochven;
         }
         if matches!(effective_wh, Some(19..=23))
-            || (32_000_000..33_000_000).contains(&solar_system_id)
+            || is_abyssal_system_id_range(solar_system_id)
         {
             return SystemClass::Abyssal;
         }
         if let Some(wh @ (1..=6 | 12..=18)) = effective_wh {
             return SystemClass::Wormhole(wh as u8);
         }
-        if (31_000_000..32_000_000).contains(&solar_system_id) {
+        if is_wormhole_system_id_range(solar_system_id) {
             let class_num = effective_wh
                 .and_then(|v| u8::try_from(v).ok())
                 .filter(|&v| v > 0)
@@ -410,10 +463,10 @@ pub fn classify_system(sde: &SdeRegistry, solar_system_id: SolarSystemId) -> Sys
         return SystemClass::NullSec;
     }
 
-    if (32_000_000..33_000_000).contains(&solar_system_id) {
+    if is_abyssal_system_id_range(solar_system_id) {
         return SystemClass::Abyssal;
     }
-    if (31_000_000..32_000_000).contains(&solar_system_id) {
+    if is_wormhole_system_id_range(solar_system_id) {
         return SystemClass::Wormhole(1);
     }
     if (30_000_000..31_000_000).contains(&solar_system_id) {
