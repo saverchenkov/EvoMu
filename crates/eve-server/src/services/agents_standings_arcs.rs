@@ -2642,8 +2642,9 @@ pub(crate) fn handle_mission_tracker_list(
     args: &[PyRep],
 ) -> Option<Result<PyRep, BridgeRpcError>> {
     let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+    let arg0_i64 = args.first().and_then(|a| a.as_i64());
     if method == "GetMissionInfoItems" {
-        let Some(agent_id) = args.first().and_then(|a| a.as_i64()).filter(|&id| id > 0) else {
+        let Some(agent_id) = arg0_i64.filter(|&id| id > 0) else {
             return Some(Ok(PyRep::List(Vec::new())));
         };
         let items = ctx.db.with_snapshot(|snap| {
@@ -2660,7 +2661,7 @@ pub(crate) fn handle_mission_tracker_list(
         });
         return Some(Ok(PyRep::List(items)));
     }
-    let filter_mid = args.first().and_then(|a| a.as_i64()).and_then(|v| u32::try_from(v).ok());
+    let filter_mid = arg0_i64.and_then(|v| u32::try_from(v).ok());
     let items = ctx.db.with_snapshot(|snap| {
         let mut list: Vec<PyRep> = snap
             .missions
