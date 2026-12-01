@@ -4589,7 +4589,7 @@ pub fn normalize_macho_notification_with_sde(event: &str) {
             self.assertEqual(so6["blocking_findings"], [])
 
             # 7. External Stage 3 report (--external-test-report): direct validator AND end-to-end main()
-            def _write_ext(fname, test_lines, passed, failed=0, extra_meta=None, cmd_prefix=""):
+            def _write_ext(fname, test_lines, passed, failed=0, extra_meta=None, cmd_prefix="", top_infra_error=False):
                 raw = (
                     cmd_prefix
                     + "".join(test_lines)
@@ -4617,7 +4617,7 @@ pub fn normalize_macho_notification_with_sde(event: &str) {
                         "expected_sha": head_sha,
                         "verified_sha": head_sha,
                         "base_sha": base_sha,
-                        "infra_error": False,
+                        "infra_error": top_infra_error,
                         "stage2": {"no_default_features_rc": 0, "workspace_tests_check_rc": 0},
                         "affected_tests": [raw, meta],
                     }),
@@ -4648,15 +4648,22 @@ pub fn normalize_macho_notification_with_sde(event: &str) {
             self.assertIn(lib_canary, str(cm_lib.exception))
             self.assertIn("merge origin/main and re-run Stage 3", str(cm_lib.exception))
 
-            ext_meta_missing = _write_ext(
-                "ext_meta_missing.json",
-                ["test %s ... ok\n" % c for c in all_canaries],
-                passed=len(all_canaries),
-                extra_meta={"missing_canaries": [it_canary]},
-            )
-            with self.assertRaises(ValueError) as cm_meta:
-                run_review._load_and_validate_external_test_report(ext_meta_missing, head_sha, base_sha)
-            self.assertIn("merge origin/main and re-run Stage 3", str(cm_meta.exception))
+            for tag, top_ie, meta_ie in (
+                ("meta-only", False, False),
+                ("meta-infra-error", False, True),
+                ("top-and-meta-infra-error", True, True),
+            ):
+                ext_meta_missing = _write_ext(
+                    "ext_meta_missing_%s.json" % tag,
+                    ["test %s ... ok\n" % c for c in all_canaries],
+                    passed=len(all_canaries),
+                    extra_meta={"infra_error": meta_ie, "missing_canaries": [it_canary]},
+                    top_infra_error=top_ie,
+                )
+                with self.assertRaises(ValueError, msg="Expected missing_canaries error for %s" % tag) as cm_meta:
+                    run_review._load_and_validate_external_test_report(ext_meta_missing, head_sha, base_sha)
+                self.assertIn(it_canary, str(cm_meta.exception))
+                self.assertIn("merge origin/main and re-run Stage 3", str(cm_meta.exception))
 
             # 7b. End-to-end main() on Rust diff with 1 missing canary -> exit 3 BEFORE LLM, 0 reviews recorded
             ext_e2e_missing = _write_ext(
@@ -4733,13 +4740,29 @@ pub fn normalize_macho_notification_with_sde(event: &str) {
 
             # 8. Shared predicate agreement (`_sentinel_canaries_required_for_paths`) between
             #    `derive_affected_test_commands` and `main()` (`--external-test-report`) across 3 required
-            #    diff categories (.rs under crates/, non-.rs under crates/, Cargo.lock-only) + non-Rust control.
-            for case_label, rel_path, content, expect_canaries in (
-                ("crates-rs", "crates/eve-server/src/services/demo_pred.rs", "pub fn g() -> i32 { 7 }\n", True),
-                ("crates-non-rs-json", "crates/eve-testkit/ratchets/layer_ratchet.json", "{}\n", True),
-                ("crates-non-rs-md", "crates/README.md", "# Crates\n", True),
-                ("cargo-lock-only", "Cargo.lock", "# lock v2\n", True),
-                ("non-rust-docs", "docs/notes_only.md", "# Notes\n", False),
+            #    diff categories (.rs under crates/, non-.rs under crates/, Cargo.lock-only) plus
+            #    `client-bridge/`-only and non-Rust fallback diffs with realistic `eve-server` banners.
+            for case_label, rel_path, content, expect_canaries, extra_prefix in (
+                ("crates-rs", "crates/eve-server/src/services/demo_pred.rs", "pub fn g() -> i32 { 7 }\n", True, ""),
+                ("crates-non-rs-json", "crates/eve-testkit/ratchets/layer_ratchet.json", "{}\n", True, ""),
+                ("crates-non-rs-md", "crates/README.md", "# Crates\n", True, ""),
+                ("cargo-lock-only", "Cargo.lock", "# lock v2\n", True, ""),
+                (
+                    "client-bridge-only",
+                    "client-bridge/evomu_bridge.py",
+                    "# bridge update\n",
+                    False,
+                    "$ cargo test -j 4 -p eve-server --test it rpc_dispatch_and_client_harness_e2e\n"
+                    "     Running tests/it/main.rs (target/debug/deps/it-abc123)\n",
+                ),
+                (
+                    "non-rust-docs",
+                    "docs/notes_only.md",
+                    "# Notes\n",
+                    False,
+                    "$ cargo test -j 4 -p eve-server --lib config::tests\n"
+                    "     Running unittests src/lib.rs (target/debug/deps/eve_server-abc123)\n",
+                ),
             ):
                 branch_name = "feat/pred-%s" % case_label
                 subprocess.run(["git", "checkout", "-q", "-B", branch_name, base_sha], cwd=repo, check=True)
@@ -4763,9 +4786,10 @@ pub fn normalize_macho_notification_with_sde(event: &str) {
                     "derive_affected_test_commands canary expectation mismatch for %s" % case_label,
                 )
 
-                # Build an external report with 1 missing canary (or Python-only output for non-Rust)
-                # and verify `main()` agrees identically with `derive_affected_test_commands`.
-                def _write_case_ext(fname, lines, passed_n):
+                # Build an external report with 1 missing canary (or realistic non-sentinel output
+                # for `client-bridge/` and non-Rust fallback diffs) and verify `main()` agrees
+                # identically with `derive_affected_test_commands`.
+                def _write_case_ext(fname, lines, passed_n, prefix=""):
                     p = os.path.join(tmp, fname)
                     _write(
                         p,
@@ -4778,7 +4802,9 @@ pub fn normalize_macho_notification_with_sde(event: &str) {
                             "infra_error": False,
                             "stage2": {"no_default_features_rc": 0, "workspace_tests_check_rc": 0},
                             "affected_tests": [
-                                "".join(lines) + ("test result: ok. %d passed; 0 failed; 0 ignored; 0 measured\n" % passed_n),
+                                prefix
+                                + "".join(lines)
+                                + ("test result: ok. %d passed; 0 failed; 0 ignored; 0 measured\n" % passed_n),
                                 {
                                     "exit": 0,
                                     "santa_blocks": 0,
@@ -4797,13 +4823,19 @@ pub fn normalize_macho_notification_with_sde(event: &str) {
 
                 rep_missing = _write_case_ext(
                     "ext_%s_missing.json" % case_label,
-                    ["test %s ... ok\n" % c for c in all_canaries if c != lib_canary],
-                    len(all_canaries) - 1,
+                    (
+                        ["test %s ... ok\n" % c for c in all_canaries if c != lib_canary]
+                        if expect_canaries
+                        else ["test rpc_dispatch_and_client_harness_e2e::test_ok ... ok\n"]
+                    ),
+                    (len(all_canaries) - 1) if expect_canaries else 1,
+                    prefix=extra_prefix,
                 )
                 rep_full = _write_case_ext(
                     "ext_%s_full.json" % case_label,
                     ["test %s ... ok\n" % c for c in all_canaries],
                     len(all_canaries),
+                    prefix=extra_prefix,
                 )
                 for rep_p, want_rc in (
                     (rep_missing, 3 if expect_canaries else 0),

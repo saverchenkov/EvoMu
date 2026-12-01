@@ -1725,6 +1725,18 @@ def _load_and_validate_external_test_report(path, review_commit_full, base_commi
             % (base_sha, base_commit_full)
         )
 
+    affected = report.get("affected_tests")
+    if isinstance(affected, list) and len(affected) == 2 and isinstance(affected[1], dict):
+        meta_missing_canaries = affected[1].get("missing_canaries")
+        if meta_missing_canaries:
+            if not isinstance(meta_missing_canaries, list) or not all(isinstance(c, str) for c in meta_missing_canaries):
+                raise ValueError("external test report affected_tests[1].missing_canaries must be a list of strings")
+            raise ValueError(
+                "external test report recorded missing always-on sentinel canary(ies) (%s); "
+                "merge origin/main and re-run Stage 3"
+                % _format_missing_canaries_detail(meta_missing_canaries)
+            )
+
     if report.get("infra_error") is not False:
         raise ValueError(
             "external test report recorded infra_error=%r (external infra error is NOT a review FAIL; "
@@ -1741,7 +1753,6 @@ def _load_and_validate_external_test_report(path, review_commit_full, base_commi
                 "external test report stage2.%s=%r (must be integer 0)" % (rc_key, rc_val)
             )
 
-    affected = report.get("affected_tests")
     if not isinstance(affected, list) or len(affected) != 2:
         raise ValueError("external test report `affected_tests` must be a 2-element list [raw_text, meta]")
     raw_text, meta = affected
@@ -1783,15 +1794,6 @@ def _load_and_validate_external_test_report(path, review_commit_full, base_commi
         )
     if failed_cnt == 0 and re.search(r"^(?:test \S+ \.\.\. FAILED|(?:FAIL|ERROR): \S+)", raw_text, re.M):
         raise ValueError("external test report raw_text contains anchored FAILED/ERROR lines while meta.failed=0")
-    meta_missing_canaries = meta.get("missing_canaries")
-    if meta_missing_canaries:
-        if not isinstance(meta_missing_canaries, list) or not all(isinstance(c, str) for c in meta_missing_canaries):
-            raise ValueError("external test report affected_tests[1].missing_canaries must be a list of strings")
-        raise ValueError(
-            "external test report recorded missing always-on sentinel canary(ies) (%s); "
-            "merge origin/main and re-run Stage 3"
-            % _format_missing_canaries_detail(meta_missing_canaries)
-        )
     req_canaries = _expected_sentinel_canaries_for_external_report(raw_text, expected_canaries=expected_canaries)
     missing_canaries = _find_missing_sentinel_canaries(raw_text, req_canaries)
     if missing_canaries:
@@ -3696,13 +3698,17 @@ def main():
         ).stdout.strip()
         ext_expected_canaries = None
         if head and base_full:
-            _, ext_diff_out = sh(
+            ext_diff_rc, ext_diff_out = sh(
                 ["git", "diff", "--name-only", "%s...%s" % (base_full, head)],
                 root,
             )
-            ext_changed_paths = [ln.strip() for ln in ext_diff_out.splitlines() if ln.strip()]
-            if _sentinel_canaries_required_for_paths(ext_changed_paths):
-                ext_expected_canaries = list(SENTINEL_IT_CANARY_TESTS) + list(SENTINEL_LIB_CANARY_TESTS)
+            if ext_diff_rc == 0:
+                ext_changed_paths = [ln.strip() for ln in ext_diff_out.splitlines() if ln.strip()]
+                ext_expected_canaries = (
+                    list(SENTINEL_IT_CANARY_TESTS) + list(SENTINEL_LIB_CANARY_TESTS)
+                    if _sentinel_canaries_required_for_paths(ext_changed_paths)
+                    else []
+                )
         try:
             external_report = _load_and_validate_external_test_report(
                 os.path.abspath(a.external_test_report),
