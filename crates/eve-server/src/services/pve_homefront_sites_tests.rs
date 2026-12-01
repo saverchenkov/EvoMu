@@ -3393,4 +3393,306 @@ mod multi_role_unit_tests {
             "all 11 Homefront hot-path hooks must perform 0 DB write TXs on non-matching targets"
         );
     }
+
+    #[tokio::test]
+    async fn homefront_raid_depot_unentered_withdrawal_preserves_entered_pilot_credit() {
+        let ctx = fresh_homefront_ctx();
+        let sys_id: SolarSystemId = 30_000_142;
+        let entered_id = 991_601_i64;
+        let entered_ship = 891_601_i64;
+        let outsider_id = 991_602_i64;
+        let outsider_ship = 891_602_i64;
+        let entered_sess = seed_hf_pilot(&ctx, 7961, entered_id, entered_ship, 649, sys_id, &[]).await;
+        let _outsider_sess =
+            seed_hf_pilot(&ctx, 7962, outsider_id, outsider_ship, 649, sys_id, &[]).await;
+        let sys_h = ctx.systems.get_or_spawn(sys_id);
+
+        let raid = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_347).expect("spawn Raid");
+        enter_hf_gate_at_site(&ctx, &entered_sess, raid.instance_id)
+            .await
+            .expect("entered pilot joins Raid");
+
+        // Drop 2 valid Raid crates using outsider kills so `entered_id` starts with 0 damage credit.
+        for _ in 0..2 {
+            let hid = ctx.db.with_snapshot(|snap| {
+                match &snap.dungeon_runtime.homefront_runtimes[&raid.instance_id].progress {
+                    HomefrontProgressRecord::Raid {
+                        active_hauler_ball_id: Some(h),
+                        ..
+                    } => *h,
+                    other => panic!("expected active hauler, got {other:?}"),
+                }
+            });
+            sys_h.set_warp_scramble_strength(hid, 3).await.unwrap();
+            let _ = on_homefront_entity_destroyed_core(
+                &ctx.systems,
+                &ctx.db,
+                &ctx.sde,
+                sys_id,
+                hid,
+                Some(outsider_id),
+            )
+            .await
+            .expect("tackled hauler kill drops Raid crate");
+        }
+
+        let (depot_id, crate_1, crate_2, loot_tid) = ctx.db.with_snapshot(|snap| {
+            let rec = &snap.dungeon_runtime.homefront_runtimes[&raid.instance_id];
+            match &rec.progress {
+                HomefrontProgressRecord::Raid {
+                    delivery_depot_ball_id,
+                    dropped_crate_item_ids,
+                    ..
+                } => (
+                    *delivery_depot_ball_id,
+                    dropped_crate_item_ids[0],
+                    dropped_crate_item_ids[1],
+                    rec.blueprint
+                        .loot_commodity_type_id
+                        .unwrap_or(HOMEFRONT_RAID_CRATE_TYPE_ID),
+                ),
+                _ => unreachable!(),
+            }
+        });
+
+        // Entered pilot A delivers C1 -> cargo_delivered == 1, contributions[A].cargo_delivered == 1.
+        ctx.db.with_mut_snapshot(|snap| {
+            if let Some(it) = snap.items.get_mut(&crate_1) {
+                it.location_id = depot_id;
+                it.owner_id = entered_id;
+            }
+        });
+        on_homefront_item_moved_sync(&ctx, entered_id, depot_id, loot_tid, 1);
+        let st_1 = get_homefront_runtime_state(&ctx, raid.instance_id).unwrap();
+        assert!(matches!(
+            st_1.progress,
+            HomefrontArchetypeProgress::Raid {
+                cargo_delivered: 1,
+                ..
+            }
+        ));
+        assert_eq!(st_1.contributions[&entered_id].cargo_delivered, 1);
+        assert!(st_1.contributions[&entered_id].qualifies());
+
+        // Unentered pilot B delivers C2 -> cargo_delivered == 2, contributions[B] absent.
+        ctx.db.with_mut_snapshot(|snap| {
+            if let Some(it) = snap.items.get_mut(&crate_2) {
+                it.location_id = depot_id;
+                it.owner_id = outsider_id;
+            }
+        });
+        on_homefront_item_moved_sync(&ctx, outsider_id, depot_id, loot_tid, 1);
+        let st_2 = get_homefront_runtime_state(&ctx, raid.instance_id).unwrap();
+        assert!(matches!(
+            st_2.progress,
+            HomefrontArchetypeProgress::Raid {
+                cargo_delivered: 2,
+                ..
+            }
+        ));
+        assert_eq!(st_2.contributions[&entered_id].cargo_delivered, 1);
+        assert!(!st_2.contributions.contains_key(&outsider_id));
+
+        // Entered pilot A withdraws B's crate C2 while A's crate C1 stays inside `depot_id`.
+        ctx.db.with_mut_snapshot(|snap| {
+            if let Some(it) = snap.items.get_mut(&crate_2) {
+                it.location_id = entered_ship;
+                it.owner_id = entered_id;
+            }
+        });
+        on_homefront_inventory_event_sync(&ctx, entered_id, Some(sys_id), depot_id, loot_tid);
+
+        let st_after = get_homefront_runtime_state(&ctx, raid.instance_id).unwrap();
+        assert!(matches!(
+            st_after.progress,
+            HomefrontArchetypeProgress::Raid {
+                cargo_delivered: 1,
+                ..
+            }
+        ));
+        assert_eq!(st_after.contributions[&entered_id].cargo_delivered, 1);
+        assert!(st_after.contributions[&entered_id].qualifies());
+        assert!(!st_after.contributions.contains_key(&outsider_id));
+    }
+
+    #[tokio::test]
+    async fn homefront_partial_mid_spawn_recovery_tracks_live_boss_and_escorts() {
+        let ctx = fresh_homefront_ctx();
+        let sys_id: SolarSystemId = 30_000_142;
+        let sys_h = ctx.systems.get_or_spawn(sys_id);
+        let baseline_balls: std::collections::BTreeSet<i64> =
+            sys_h.view().balls.keys().copied().collect();
+
+        let pilot_id = 991_701_i64;
+        let ship_id = 891_701_i64;
+        let pilot = seed_hf_pilot(&ctx, 7971, pilot_id, ship_id, 621, sys_id, &[]).await;
+
+        let raid = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_347).expect("spawn Raid");
+        let (
+            boss_id,
+            boss_tid,
+            boss_pos,
+            escorts,
+            freighter_id,
+            depot_id,
+            outer_beacon_id,
+            outer_gate_id,
+        ) = ctx.db.with_snapshot(|snap| {
+            let rec = &snap.dungeon_runtime.homefront_runtimes[&raid.instance_id];
+            let pos = DVec3::from_array(rec.pocket_position);
+            let base_obj = 1_897_800_000 + raid.instance_id.saturating_mul(100);
+            let escorts: Vec<(i64, TypeId, DVec3)> = rec
+                .blueprint
+                .escort_wave_type_ids
+                .iter()
+                .enumerate()
+                .map(|(idx, &tid)| {
+                    (
+                        base_obj + 20 + (idx as i64),
+                        tid,
+                        pos + DVec3::new(3_000.0 + (idx as f64) * 1_500.0, -2_000.0, 0.0),
+                    )
+                })
+                .collect();
+            let (fid, did) = match &rec.progress {
+                HomefrontProgressRecord::Raid {
+                    freighter_ball_id,
+                    delivery_depot_ball_id,
+                    ..
+                } => (*freighter_ball_id, *delivery_depot_ball_id),
+                _ => unreachable!(),
+            };
+            (
+                rec.dispatch_boss_ball_id,
+                rec.blueprint.dispatch_commander_type_id,
+                pos + DVec3::new(0.0, 0.0, 2_500.0),
+                escorts,
+                fid,
+                did,
+                rec.outer_beacon_ball_id,
+                rec.outer_gate_ball_id,
+            )
+        });
+        assert!(!escorts.is_empty(), "Raid blueprint must seed at least one escort");
+        let (esc0_id, esc0_tid, esc0_pos) = escorts[0];
+
+        // Simulate partial mid-initial-spawn abort: `boss_id` and `escorts[0]` are already live in
+        // `SystemActor`, while `pocket_spawned == true`, `pocket_spawn_in_flight == false`, and
+        // `spawned_ball_ids` was never populated.
+        sys_h
+            .spawn_ball(Ball {
+                id: boss_id,
+                type_id: boss_tid,
+                position: boss_pos,
+                velocity: DVec3::ZERO,
+                max_velocity: 260.0,
+                inertia: 0.6,
+                mass: 12_000_000.0,
+                radius: 180.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            })
+            .await
+            .unwrap();
+        sys_h
+            .spawn_ball(Ball {
+                id: esc0_id,
+                type_id: esc0_tid,
+                position: esc0_pos,
+                velocity: DVec3::ZERO,
+                max_velocity: 260.0,
+                inertia: 0.5,
+                mass: 2_000_000.0,
+                radius: 120.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            })
+            .await
+            .unwrap();
+        ctx.db.with_mut_snapshot(|snap| {
+            let rec = snap
+                .dungeon_runtime
+                .homefront_runtimes
+                .get_mut(&raid.instance_id)
+                .unwrap();
+            rec.pocket_spawned = true;
+            rec.pocket_spawn_in_flight = false;
+            rec.spawned_ball_ids.clear();
+        });
+
+        crate::services::pve_homefront_runtime::reconcile_homefront_pocket_after_restart_sync(
+            &ctx,
+            &sys_h,
+            raid.instance_id,
+        );
+        let _ = sys_h.get_ball_snapshot(depot_id).await;
+
+        let recovered = get_homefront_runtime_record(&ctx, raid.instance_id).unwrap();
+        assert!(recovered.pocket_spawned);
+        assert!(!recovered.pocket_spawn_in_flight);
+        assert!(
+            recovered.spawned_ball_ids.contains(&boss_id),
+            "partial recovery must retain already-live dispatch boss {boss_id}"
+        );
+        for &(eid, _, _) in &escorts {
+            assert!(
+                recovered.spawned_ball_ids.contains(&eid),
+                "partial recovery must retain escort {eid} in spawned_ball_ids"
+            );
+            assert!(sys_h.view().balls.contains_key(&eid));
+        }
+        let unique_spawned: std::collections::BTreeSet<i64> =
+            recovered.spawned_ball_ids.iter().copied().collect();
+        assert_eq!(unique_spawned.len(), recovered.spawned_ball_ids.len());
+
+        // Admit pilot and verify combat damage/kill on pre-existing `escorts[0]` credits payout eligibility.
+        enter_hf_gate_at_site(&ctx, &pilot, raid.instance_id)
+            .await
+            .expect("pilot enters recovered Raid");
+        on_homefront_combat_damage_event_sync(&ctx, Some(pilot_id), ship_id, esc0_id, 500.0);
+        let mid_rec = get_homefront_runtime_record(&ctx, raid.instance_id).unwrap();
+        assert!((mid_rec.contributions[&pilot_id].damage_dealt - 500.0).abs() < 1e-6);
+
+        let killed = on_homefront_entity_destroyed_core(
+            &ctx.systems,
+            &ctx.db,
+            &ctx.sde,
+            sys_id,
+            esc0_id,
+            Some(pilot_id),
+        )
+        .await;
+        assert!(killed.is_some());
+        let post_kill = get_homefront_runtime_state(&ctx, raid.instance_id).unwrap();
+        assert!(post_kill.contributions[&pilot_id].damage_dealt >= 1_000.0);
+        assert!(post_kill.contributions[&pilot_id].qualifies());
+
+        // Expire site timer -> failure despawns `boss_id`, all escorts, and all anchors cleanly.
+        let time_limit = recovered.blueprint.time_limit_secs;
+        sys_h.step_manual((time_limit as f64) + 5.0).await.unwrap();
+        tick_homefront_operations_sync(&ctx);
+        let _ = sys_h.get_ball_snapshot(boss_id).await;
+
+        let failed_rec = get_homefront_runtime_record(&ctx, raid.instance_id).unwrap();
+        assert!(failed_rec.failed);
+        let after_balls: std::collections::BTreeSet<i64> =
+            sys_h.view().balls.keys().copied().collect();
+        assert!(!after_balls.contains(&boss_id));
+        for &(eid, _, _) in &escorts {
+            assert!(!after_balls.contains(&eid), "escort {eid} must despawn on site failure");
+        }
+        for &bid in &recovered.spawned_ball_ids {
+            assert!(
+                !after_balls.contains(&bid),
+                "recovered spawned ball {bid} must despawn on site failure"
+            );
+        }
+        assert!(!after_balls.contains(&outer_beacon_id));
+        assert!(!after_balls.contains(&outer_gate_id));
+        assert!(!after_balls.contains(&freighter_id));
+        assert!(!after_balls.contains(&depot_id));
+        let mut expected_remaining = baseline_balls;
+        expected_remaining.insert(ship_id);
+        assert_eq!(after_balls, expected_remaining);
+    }
 }
