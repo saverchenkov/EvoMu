@@ -10,10 +10,65 @@
 
 use crate::router::ServerContext;
 use eve_machonet::SessionState;
-use eve_proto::{BridgeRpcError, PyRep};
+use eve_proto::{BridgeRpcError, ClientError, InternalFaultKind, PyRep, RpcFault, UserErrorKey};
 use eve_sde::classification::{is_player_corporation, is_station_id};
 use eve_sde::TypeId;
 use std::collections::HashMap;
+
+pub(crate) struct IndustryTxFault(pub(crate) RpcFault);
+
+impl eve_db::FromWalError for IndustryTxFault {
+    fn from_wal_error(err: String) -> Self {
+        Self(RpcFault::internal(
+            InternalFaultKind::Database,
+            format!("PersistenceFailure: {err}"),
+        ))
+    }
+}
+
+impl From<RpcFault> for IndustryTxFault {
+    #[inline]
+    fn from(fault: RpcFault) -> Self {
+        Self(fault)
+    }
+}
+
+pub(crate) fn try_industry_mut_snapshot<T>(
+    db: &eve_db::WorldRepository,
+    f: impl FnOnce(&mut eve_db::WorldStateSnapshot) -> Result<T, RpcFault>,
+) -> Result<T, RpcFault> {
+    db.try_with_mut_snapshot(|snap| f(snap).map_err(IndustryTxFault))
+        .map_err(|e| e.0)
+}
+
+pub(crate) fn require_industry_character(session: &SessionState) -> Result<(u64, i64), RpcFault> {
+    let uid = session.user_id.ok_or_else(|| {
+        RpcFault::session_mismatch("Unauthorized: authentication required before calling this service")
+    })?;
+    let cid = session.character_id.ok_or_else(|| {
+        RpcFault::session_mismatch(
+            "CharacterNotSelected: character selection required before calling this service",
+        )
+    })?;
+    Ok((uid, cid))
+}
+
+pub(crate) fn industry_arg_fault(err: BridgeRpcError) -> RpcFault {
+    RpcFault::internal(InternalFaultKind::InvalidArgument, err.message)
+}
+
+pub(crate) fn industry_acl_fault(err: BridgeRpcError) -> RpcFault {
+    if let Some(ce) = err.client_error {
+        return RpcFault::Client(*ce);
+    }
+    match err.code.as_str() {
+        "StructureNotFound" => RpcFault::internal(InternalFaultKind::NotFound, err.message),
+        "StructureServiceAccessDenied" | "CorpRoleDenied" => {
+            RpcFault::internal(InternalFaultKind::PermissionDenied, err.message)
+        }
+        _ => RpcFault::internal(InternalFaultKind::InvalidState, err.message),
+    }
+}
 
 pub const ATTR_BLUEPRINT_ME: u16 = 1112;
 pub const ATTR_BLUEPRINT_TE: u16 = 1113;
@@ -310,12 +365,36 @@ pub fn compute_industry_job_costs_with_step(
     facility_id: i64,
     is_alpha_clone: bool,
 ) -> Result<IndustryJobCostMeta, BridgeRpcError> {
+    compute_industry_job_costs_with_step_fault(
+        ctx,
+        snap,
+        char_id,
+        bp_type_id,
+        activity_id,
+        start_step,
+        runs,
+        facility_id,
+        is_alpha_clone,
+    )
+    .map_err(RpcFault::into_bridge_rpc_error)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_industry_job_costs_with_step_fault(
+    ctx: &ServerContext,
+    snap: &eve_db::WorldStateSnapshot,
+    char_id: Option<i64>,
+    bp_type_id: TypeId,
+    activity_id: u8,
+    start_step: usize,
+    runs: u32,
+    facility_id: i64,
+    is_alpha_clone: bool,
+) -> Result<IndustryJobCostMeta, RpcFault> {
     let Some(bp) = ctx.sde.blueprints.get(&bp_type_id) else {
-        return Err(BridgeRpcError {
-            code: "UnknownBlueprint".into(),
-            message: format!("Blueprint type {bp_type_id} not found in SDE"),
-            client_error: None,
-        });
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::IndustryBlueprintNotFound,
+        )));
     };
     let eiv_per_run = compute_blueprint_eiv_per_run_with_snap(ctx, Some(snap), bp, activity_id);
     let total_eiv = eiv_per_run * crate::services::industry_pi::compute_activity_ptv_multiplier(activity_id, start_step, runs);
@@ -343,7 +422,8 @@ pub fn compute_industry_job_costs_with_step(
                 cid,
                 activity_id,
                 ctx.now_unix(),
-            )?
+            )
+            .map_err(industry_acl_fault)?
         } else {
             None
         }
@@ -955,24 +1035,35 @@ pub fn handle_industry_facilities_bps(
     args: &[PyRep],
     kwargs: &HashMap<String, PyRep>,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
+    handle_industry_facilities_bps_fault(ctx, session, service, method, args, kwargs)
+        .map(|res| res.map_err(RpcFault::into_bridge_rpc_error))
+}
+
+pub(crate) fn handle_industry_facilities_bps_fault(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    service: &str,
+    method: &str,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Option<Result<PyRep, RpcFault>> {
     match (service, method) {
         ("blueprintManager", "GetBlueprintData")
         | ("blueprintManager", "GetBlueprintDataByOwner") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_industry_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
             if method == "GetBlueprintDataByOwner" {
                 let owner_id = args.first().and_then(|a| a.as_i64()).or_else(|| kwargs.get("ownerID").and_then(|v| v.as_i64())).unwrap_or(char_id);
                 let facility_filter = args.get(1).and_then(|a| a.as_i64()).or_else(|| kwargs.get("facilityID").and_then(|v| v.as_i64())).filter(|&id| id > 0);
-                let res = ctx.db.with_snapshot(|snap| -> Result<PyRep, BridgeRpcError> {
+                let res = ctx.db.with_snapshot(|snap| -> Result<PyRep, RpcFault> {
                     if owner_id != char_id && !session.has_gm_role()
                         && !caller_has_corp_blueprint_access(ctx, snap, session, char_id, owner_id, facility_filter)
                     {
-                        return Err(crate::services::account_services::err(
-                            "OwnerAccessDenied",
-                            format!("Character {char_id} is not authorized to query blueprints for owner {owner_id}"),
-                        ));
+                        return Err(RpcFault::client(ClientError::user(
+                            UserErrorKey::IndustryBlueprintAccessDenied,
+                        )));
                     }
                     let mut active_jobs: HashMap<i64, i64> = HashMap::new();
                     for j in snap.industry_jobs.values() {
@@ -1050,13 +1141,12 @@ pub fn handle_industry_facilities_bps(
                 return Some(res);
             }
             let Some(raw_id) = args.first().and_then(|a| a.as_i64()) else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidBlueprintTypeID".into(),
-                    message: "GetBlueprintData requires a blueprint typeID or itemID".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "GetBlueprintData requires a blueprint typeID or itemID",
+                )));
             };
-            let (bp_type_id, bp_item_opt) = match ctx.db.with_snapshot(|snap| -> Result<(TypeId, Option<eve_db::InventoryItemRecord>), BridgeRpcError> {
+            let (bp_type_id, bp_item_opt) = match ctx.db.with_snapshot(|snap| -> Result<(TypeId, Option<eve_db::InventoryItemRecord>), RpcFault> {
                 if let Some(it) = snap.items.get(&raw_id) {
                     if ctx.sde.blueprints.contains_key(&it.type_id) {
                         let caller_corp_id = snap.characters.get(&char_id).map(|c| c.corporation_id).or(session.corporation_id).unwrap_or(0);
@@ -1099,11 +1189,9 @@ pub fn handle_industry_facilities_bps(
                                     || (caller_alliance_id > 0 && c.assignee_id == caller_alliance_id))
                         });
                         if !is_owned && !in_visible_contract {
-                            return Err(BridgeRpcError {
-                                code: "CrpAccessDenied".into(),
-                                message: format!("Access denied to blueprint item {raw_id}"),
-                                client_error: None,
-                            });
+                            return Err(RpcFault::client(ClientError::user(
+                                UserErrorKey::IndustryBlueprintAccessDenied,
+                            )));
                         }
                         return Ok((it.type_id, Some(it.clone())));
                     }
@@ -1114,11 +1202,9 @@ pub fn handle_industry_facilities_bps(
                 Err(e) => return Some(Err(e)),
             };
             let Some(bp) = ctx.sde.blueprints.get(&bp_type_id) else {
-                return Some(Err(BridgeRpcError {
-                    code: "UnknownBlueprint".into(),
-                    message: format!("Blueprint type {bp_type_id} not found in SDE"),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::client(ClientError::user(
+                    UserErrorKey::IndustryBlueprintNotFound,
+                ))));
             };
             let facility_id = resolve_caller_facility_id(
                 ctx,
@@ -1161,10 +1247,19 @@ pub fn handle_industry_facilities_bps(
                 .unwrap_or(if is_copy { 1 } else { -1 });
             let qty_code = if is_copy { -2_i64 } else { -1_i64 };
             let (cost_meta, loc_type_id, solar_system_id, active_job_id) =
-                match ctx.db.with_snapshot(|snap| -> Result<_, BridgeRpcError> {
-                    let cost_meta =
-                        compute_industry_job_costs(ctx, snap, bp_type_id, act_id, 1, facility_id)
-                            .unwrap_or_default();
+                match ctx.db.with_snapshot(|snap| -> Result<_, RpcFault> {
+                    let cost_meta = compute_industry_job_costs_with_step_fault(
+                        ctx,
+                        snap,
+                        None,
+                        bp_type_id,
+                        act_id,
+                        0,
+                        1,
+                        facility_id,
+                        false,
+                    )
+                    .unwrap_or_default();
                     let (_, raw_loc_type_id, resolved_sys) =
                         resolve_bp_facility_loc(ctx, snap, facility_id);
                     let loc_type_id = if raw_loc_type_id > 0 { raw_loc_type_id } else { 1529 };
@@ -1183,9 +1278,10 @@ pub fn handle_industry_facilities_bps(
                                 .filter(|&sid| sid > 0)
                         })
                         .ok_or_else(|| {
-                            BridgeRpcError::custom_info(format!(
-                                "Cannot resolve solar system for blueprint {raw_id}"
-                            ))
+                            RpcFault::internal(
+                                InternalFaultKind::NotFound,
+                                format!("Cannot resolve solar system for blueprint {raw_id}"),
+                            )
                         })?;
                     let active_job_id = snap
                         .industry_jobs
@@ -1246,7 +1342,7 @@ pub fn handle_industry_facilities_bps(
         }
 
         ("blueprintManager", "GetLimits") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_industry_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -1279,7 +1375,7 @@ pub fn handle_industry_facilities_bps(
 
         ("facilityManager", "GetFacilities")
         | ("facilityManager", "GetFacilitiesByID") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_industry_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -1353,7 +1449,7 @@ pub fn handle_industry_facilities_bps(
         }
 
         ("facilityManager", "GetFacilityLocations") => {
-            let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+            let (_, char_id) = match require_industry_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
             if let Some(PyRep::List(ids) | PyRep::Tuple(ids)) = args.first() {
                 let explicit_ids: Vec<i64> = ids.iter().filter_map(|v| v.as_i64()).collect();
                 let locs = ctx.db.with_snapshot(|snap| {
@@ -1382,16 +1478,14 @@ pub fn handle_industry_facilities_bps(
             }
             let fid = resolve_caller_facility_id(ctx, session, char_id, args.first().and_then(|a| a.as_i64()));
             let owner_filter = args.get(1).and_then(|a| a.as_i64());
-            let locs = match ctx.db.with_snapshot(|snap| -> Result<Vec<PyRep>, BridgeRpcError> {
+            let locs = match ctx.db.with_snapshot(|snap| -> Result<Vec<PyRep>, RpcFault> {
                 let sys_id = snap.structures.get(&fid).map(|s| s.solar_system_id)
                     .or_else(|| ctx.sde.stations.get(&fid).map(|st| st.solar_system_id as u32))
                     .or(session.solar_system_id)
                     .or_else(|| snap.characters.get(&char_id).map(|c| c.solar_system_id))
-                    .ok_or_else(|| BridgeRpcError {
-                        code: "FacilityLocationNotFound".into(),
-                        message: format!("Could not resolve solar system for facility {fid}"),
-                        client_error: None,
-                    })?;
+                    .ok_or_else(|| RpcFault::client(ClientError::user(
+                        UserErrorKey::IndustryFacilityNotFound,
+                    )))?;
                 let type_id = snap.structures.get(&fid).map(|s| s.type_id as i64)
                     .or_else(|| ctx.sde.stations.get(&fid).map(|st| st.station_type_id as i64))
                     .unwrap_or(1529);
@@ -1462,25 +1556,25 @@ pub fn handle_industry_facilities_bps(
         }
 
         ("facilityManager", "GetFacility") => {
-            let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+            let (_, char_id) = match require_industry_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
             let facility_id = resolve_caller_facility_id(ctx, session, char_id, args.first().and_then(|a| a.as_i64()));
             let res = ctx.db.with_snapshot(|snap| {
-                build_facility_pyrep(ctx, snap, facility_id).ok_or_else(|| BridgeRpcError {
-                    code: "FacilityNotFound".into(),
-                    message: format!("Industry facility {facility_id} not found"),
-                    client_error: None,
+                build_facility_pyrep(ctx, snap, facility_id).ok_or_else(|| {
+                    RpcFault::client(ClientError::user(UserErrorKey::IndustryFacilityNotFound))
                 })
             });
             Some(res)
         }
 
         ("facilityManager", "GetFacilityTaxes") => {
-            let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+            let (_, char_id) = match require_industry_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
             let facility_id = resolve_caller_facility_id(ctx, session, char_id, args.first().and_then(|a| a.as_i64()));
             let now = ctx.now_unix();
             let res = ctx.db.with_snapshot(|snap| {
                 if resolve_facility_modifiers_and_system(ctx, snap, facility_id).is_none() {
-                    return Err(BridgeRpcError { code: "FacilityNotFound".into(), message: format!("Industry facility {facility_id} not found"), client_error: None });
+                    return Err(RpcFault::client(ClientError::user(
+                        UserErrorKey::IndustryFacilityNotFound,
+                    )));
                 }
                 let mut taxes = load_facility_taxes_with_sde(Some(&ctx.sde), snap, facility_id);
                 if snap.structures.contains_key(&facility_id) {
@@ -1513,16 +1607,15 @@ pub fn handle_industry_facilities_bps(
         }
 
         ("facilityManager", "SetFacilityTaxes") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_industry_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
             let Some(facility_id) = args.first().and_then(|a| a.as_i64()) else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidFacilityID".into(),
-                    message: "SetFacilityTaxes requires an explicit integer facilityID".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "SetFacilityTaxes requires an explicit integer facilityID",
+                )));
             };
             let tax_arg = if args.len() >= 3 {
                 args.get(2)
@@ -1530,13 +1623,12 @@ pub fn handle_industry_facilities_bps(
                 args.get(1)
             };
             let mut updates: Vec<(u8, f64)> = Vec::new();
-            let normalize_rate = |raw: f64| -> Result<f64, BridgeRpcError> {
+            let normalize_rate = |raw: f64| -> Result<f64, RpcFault> {
                 if !raw.is_finite() || raw < 0.0 {
-                    return Err(BridgeRpcError {
-                        code: "InvalidFacilityTaxRate".into(),
-                        message: format!("Facility tax rate {raw} must be non-negative and finite"),
-                        client_error: None,
-                    });
+                    return Err(RpcFault::internal(
+                        InternalFaultKind::InvalidArgument,
+                        format!("Facility tax rate {raw} must be non-negative and finite"),
+                    ));
                 }
                 let rate = if raw > 1.0 && raw <= 100.0 {
                     raw / 100.0
@@ -1546,11 +1638,10 @@ pub fn handle_industry_facilities_bps(
                     raw
                 };
                 if rate > 1.0 {
-                    return Err(BridgeRpcError {
-                        code: "InvalidFacilityTaxRate".into(),
-                        message: format!("Facility tax rate {rate} exceeds 100%"),
-                        client_error: None,
-                    });
+                    return Err(RpcFault::internal(
+                        InternalFaultKind::InvalidArgument,
+                        format!("Facility tax rate {rate} exceeds 100%"),
+                    ));
                 }
                 Ok(rate)
             };
@@ -1607,37 +1698,30 @@ pub fn handle_industry_facilities_bps(
                     }
                 }
                 _ => {
-                    return Some(Err(BridgeRpcError {
-                        code: "InvalidFacilityTaxRate".into(),
-                        message: "SetFacilityTaxes requires a taxRateValues dict/KeyVal or float"
-                            .into(),
-                        client_error: None,
-                    }));
+                    return Some(Err(RpcFault::internal(
+                        InternalFaultKind::InvalidArgument,
+                        "SetFacilityTaxes requires a taxRateValues dict/KeyVal or float",
+                    )));
                 }
             }
             if updates.is_empty() {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidFacilityTaxRate".into(),
-                    message: "SetFacilityTaxes requires at least one valid activity tax rate"
-                        .into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "SetFacilityTaxes requires at least one valid activity tax rate",
+                )));
             }
             if updates.iter().any(|&(act, rate)| act != 0 && rate > 0.10) {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidFacilityTaxRate".into(),
-                    message: "Structure industry facility tax rate cannot exceed 10%".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "Structure industry facility tax rate cannot exceed 10%",
+                )));
             }
 
-            let res = ctx.db.try_with_mut_snapshot(|snap| {
+            let res = try_industry_mut_snapshot(&ctx.db, |snap| {
                 let Some(fac) = resolve_facility_modifiers_and_system(ctx, snap, facility_id) else {
-                    return Err(BridgeRpcError {
-                        code: "FacilityNotFound".into(),
-                        message: format!("Industry facility {facility_id} not found"),
-                        client_error: None,
-                    });
+                    return Err(RpcFault::client(ClientError::user(
+                        UserErrorKey::IndustryFacilityNotFound,
+                    )));
                 };
                 let sys_id = fac.solar_system_id;
                 let owner_id = snap
@@ -1669,22 +1753,14 @@ pub fn handle_industry_facilities_bps(
                     // unowned/NPC-corp facilities must never be mutable by non-GM players
                     // regardless of seeded CorporationRecord entries or session roles.
                     let Some(owner_corp_id) = owner_id else {
-                        return Err(BridgeRpcError {
-                            code: "FacilityPermissionDenied".into(),
-                            message: format!(
-                                "Character {char_id} cannot modify taxes on NPC or unowned facility {facility_id}"
-                            ),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user(
+                            UserErrorKey::IndustryFacilityAccessDenied,
+                        )));
                     };
                     if eve_db::is_npc_corporation(&ctx.sde, owner_corp_id) {
-                        return Err(BridgeRpcError {
-                            code: "FacilityPermissionDenied".into(),
-                            message: format!(
-                                "Facility {facility_id} is owned by an NPC or invalid corporation (owner {owner_corp_id})"
-                            ),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user(
+                            UserErrorKey::IndustryFacilityAccessDenied,
+                        )));
                     }
                     let is_player_corp = is_player_corporation(&ctx.sde, owner_corp_id)
                         || snap
@@ -1692,13 +1768,9 @@ pub fn handle_industry_facilities_bps(
                             .get(&owner_corp_id)
                             .is_some_and(|c| c.ceo_id != 0 || !c.members.is_empty());
                     if !is_player_corp {
-                        return Err(BridgeRpcError {
-                            code: "FacilityPermissionDenied".into(),
-                            message: format!(
-                                "Facility {facility_id} is not owned by a player corporation (owner {owner_corp_id})"
-                            ),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user(
+                            UserErrorKey::IndustryFacilityAccessDenied,
+                        )));
                     }
                     let char_corp = snap
                         .characters
@@ -1707,34 +1779,23 @@ pub fn handle_industry_facilities_bps(
                         .or(session.corporation_id)
                         .unwrap_or(0);
                     if owner_corp_id != char_corp {
-                        return Err(BridgeRpcError {
-                            code: "FacilityPermissionDenied".into(),
-                            message: format!(
-                                "Character {char_id} (corp {char_corp}) does not own structure {facility_id} (owner {owner_corp_id})"
-                            ),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user(
+                            UserErrorKey::IndustryFacilityAccessDenied,
+                        )));
                     }
                     let Some(corp) = snap.corporations.get(&owner_corp_id) else {
-                        return Err(BridgeRpcError {
-                            code: "CorpRoleDenied".into(),
-                            message: format!(
-                                "Corporation {owner_corp_id} is not registered"
-                            ),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::internal(
+                            InternalFaultKind::NotFound,
+                            format!("Corporation {owner_corp_id} is not registered"),
+                        ));
                     };
                     if corp.ceo_id != char_id
                         && !corp.members.is_empty()
                         && !corp.members.contains(&char_id)
                     {
-                        return Err(BridgeRpcError {
-                            code: "CorpRoleDenied".into(),
-                            message: format!(
-                                "Character {char_id} is not a member of corporation {owner_corp_id}"
-                            ),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user(
+                            UserErrorKey::IndustryFacilityAccessDenied,
+                        )));
                     }
                     let req_roles = eve_db::corp_roles::ROLE_DIRECTOR
                         | eve_db::corp_roles::ROLE_STATION_MANAGER;
@@ -1745,13 +1806,9 @@ pub fn handle_industry_facilities_bps(
                         ctx.now_unix(),
                     );
                     if !is_ceo && (eff_roles & req_roles) == 0 {
-                        return Err(BridgeRpcError {
-                            code: "InsufficientCorpRoles".into(),
-                            message:
-                                "Setting facility taxes requires Director or Station Manager role"
-                                    .into(),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user(
+                            UserErrorKey::InsufficientRoles,
+                        )));
                     }
                 }
                 let mut taxes = load_facility_taxes_with_sde(Some(&ctx.sde), snap, facility_id);
@@ -1790,7 +1847,7 @@ pub fn handle_industry_facilities_bps(
         }
 
         ("facilityManager", "GetMaxActivityModifiers") => {
-            let _ = match ServerContext::require_character(session) {
+            let _ = match require_industry_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -1840,7 +1897,7 @@ pub fn handle_industry_facilities_bps(
 
         // System Cost Index & 28d Job Volume (`feat:industry.cost-index`)
         ("map", "GetIndustryCostModifier") => {
-            let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+            let (_, char_id) = match require_industry_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
             let req_sys = args.first().and_then(|a| a.as_i64()).map(|v| v as u32).or(session.solar_system_id);
             let res = ctx.db.with_snapshot(|snap| {
                 let sys_id = req_sys.or_else(|| snap.characters.get(&char_id).map(|c| c.solar_system_id)).unwrap_or(0);
@@ -1859,7 +1916,7 @@ pub fn handle_industry_facilities_bps(
         }
 
         ("map", "GetIndustryJobsOverLast24Hours") => {
-            let _ = match ServerContext::require_character(session) {
+            let _ = match require_industry_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
