@@ -277,8 +277,8 @@ fn place_multi_sell_order_damaged_ship_and_container_auto_discovery_errors() {
 
     // 2. Courier cargo item (35), container with contents (3293), and item inside container (37)
     for (item_id, tid, qty, expected) in [
-        (wrapped_id, 35, 10, "MktAsksMustSpecifyItems"),
-        (0, 35, 10, "MktAsksMustSpecifyItems"),
+        (wrapped_id, 35, 10, "ItemLocked"),
+        (0, 35, 10, "ItemLocked"),
         (box_id, 3293, 1, "InvalidState"),
         (0, 3293, 1, "InvalidState"),
         (in_box_id, 37, 5, "InvalidState"),
@@ -640,6 +640,10 @@ fn issue_1630_resolve_multi_sell_entry_source_and_place_multi_sell_prefer_hangar
     )
     .unwrap_err();
     assert_eq!(over_err.code, "InvalidState");
+    ctx.db.with_snapshot(|s| {
+        assert_eq!(s.plex_vault_balance(char_id), 450);
+        assert_eq!(s.quasar_commerce.plex_tx_logs.len(), 1);
+    });
     assert!(notice_rx.try_recv().is_err());
 }
 
@@ -696,8 +700,11 @@ fn retired_market_multisell_custom_info_fallbacks_emit_typed_user_errors() {
                 ("price", PyRep::Real(10.0)),
                 ("quantity", PyRep::Integer(5)),
             ]),
-            UserErrorKey::MktAsksMustSpecifyItems,
-            ClientError::user(UserErrorKey::MktAsksMustSpecifyItems),
+            UserErrorKey::ItemLocked,
+            ClientError::user_with_args(
+                UserErrorKey::ItemLocked,
+                [("item", UserErrorArg::Str(format!("Courier package {courier_item_id}")))],
+            ),
         ),
         (
             PyRep::keyval([
@@ -706,8 +713,11 @@ fn retired_market_multisell_custom_info_fallbacks_emit_typed_user_errors() {
                 ("price", PyRep::Real(10.0)),
                 ("quantity", PyRep::Integer(5)),
             ]),
-            UserErrorKey::MktAsksMustSpecifyItems,
-            ClientError::user(UserErrorKey::MktAsksMustSpecifyItems),
+            UserErrorKey::ItemLocked,
+            ClientError::user_with_args(
+                UserErrorKey::ItemLocked,
+                [("item", UserErrorArg::Str(format!("Courier package {courier_item_id}")))],
+            ),
         ),
     ] {
         let err = call_escrow(&ctx, &mut sess, "PlaceMultiSellOrder", &[PyRep::List(vec![entry])])

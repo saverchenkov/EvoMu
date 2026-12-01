@@ -127,8 +127,8 @@ fn place_multi_sell_order_validation_item_discovery_and_fee_guards() {
     });
 
     for (entry, expected_code) in [
-        (sell_kv(JITA_STATION_ID, 34, 0, 10.0, 5), "MktAsksMustSpecifyItems"),
-        (sell_kv(JITA_STATION_ID, 34, courier_id, 10.0, 5), "MktAsksMustSpecifyItems"),
+        (sell_kv(JITA_STATION_ID, 34, 0, 10.0, 5), "ItemLocked"),
+        (sell_kv(JITA_STATION_ID, 34, courier_id, 10.0, 5), "ItemLocked"),
         (sell_kv(JITA_STATION_ID, 35, 0, 10.0, 1), "InvalidState"),
         (sell_kv(JITA_STATION_ID, 35, ship_with_child_id, 10.0, 1), "InvalidState"),
         (sell_kv(JITA_STATION_ID, 36, 0, 10.0, 5), "InvalidState"),

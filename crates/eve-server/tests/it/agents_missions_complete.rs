@@ -542,7 +542,7 @@ async fn test_courier_mission_accept_quit_reclaims_cargo_regression() {
     ]);
     let sell_err = rpc_call(&ctx, &mut sess, "marketProxy", "PlaceMultiSellOrder", &[PyRep::List(vec![sell_entry])])
         .await.expect_err("Market sell on courier cargo must fail");
-    assert_eq!(sell_err.code, "MktAsksMustSpecifyItems");
+    assert_eq!(sell_err.code, "ItemLocked");
 
     // Attempt to place courier cargo into contract -> must fail with ItemCannotBeContracted (RV-MINT-CONTRACT-01)
     let contract_args = vec![
