@@ -12196,12 +12196,21 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
             )
         )
 
-        # Item nested inside Asset Safety wrap (type_id=60)
+        # Empty RPC context must fail closed
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"error": "UserError('ItemCannotBeContracted', {})", "args": "(1, 0, 0, 1440, 1, 60003760, 60003760, 1000.0, 0.0, 0.0, 't', 'd', [(91001, 1)], [], [], False)"},
+                "",
+                ui_state=courier_fx,
+            )
+        )
+
+        # Direct Asset Safety wrap (type_id=60) cannot be contracted; direct child inside wrap returns ItemInsideContainer (must fail closed)
         err_wrap = {
             "service": "contractProxy",
             "method": "CreateContract",
-            "args": "(1, 0, 0, 1440, 1, 60003760, 60003760, 1000.0, 0.0, 0.0, 't', 'd', [91002], [], [], False)",
-            "error": "UserError('CustomInfo', {'info': 'ItemCannotBeContracted: Item 91002 is sealed inside an Asset Safety wrap'})",
+            "args": "(1, 0, 0, 1440, 1, 60003760, 60003760, 1000.0, 0.0, 0.0, 't', 'd', [91000], [], [], False)",
+            "error": "UserError('CustomInfo', {'info': 'ItemCannotBeContracted: Item 91000 is an Asset Safety wrap'})",
         }
         wrap_fx = {
             "inventory_state": {
@@ -12213,6 +12222,13 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
         }
         det_w = self._assert_verified(err_wrap, wrap_fx, expected_key="ItemCannotBeContracted")
         self.assertEqual(det_w.get("precondition"), "asset_safety_wrap_non_contractable")
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {**err_wrap, "args": "(1, 0, 0, 1440, 1, 60003760, 60003760, 1000.0, 0.0, 0.0, 't', 'd', [91002], [], [], False)"},
+                "",
+                ui_state=wrap_fx,
+            )
+        )
         self.assertFalse(
             self.oracle.is_expected_user_error(
                 err_wrap,
@@ -12350,11 +12366,42 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
         }
         self.assertFalse(self.oracle.is_expected_user_error(cour_turnin_err, "", ui_state=cour_dest_fx))
 
+        # Docked same-system space agent: offer actions (1, 2, 8) and R&D StartResearch (12) fail closed; R&D BuyDatacores (14) requires station match
+        docked_same_sys_fx = {
+            "session": {"charid": 42, "solarsystemid2": 30000142, "stationid": 60003760},
+            "agents_state": sp_ag_fx["agents_state"],
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "agentMgr", "method": "DoAction", "args": "(2, 3020099)", "error": "UserError('AgentNotCoLocated', {})"},
+                "",
+                ui_state=docked_same_sys_fx,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "agentMgr", "method": "DoAction", "args": "(12, 3020099)", "error": "UserError('AgentNotCoLocated', {})"},
+                "",
+                ui_state=docked_same_sys_fx,
+            )
+        )
+        self._assert_verified(
+            {"service": "agentMgr", "method": "DoAction", "args": "(14, 3020099)", "error": "UserError('AgentNotCoLocated', {})"},
+            docked_same_sys_fx,
+            expected_key="AgentNotCoLocated",
+        )
+
     def test_insufficient_fuel_module_and_jump_and_unscanned_fuel_bay_fail_closed(self):
         dd_err = {
-            "service": "dogmaIM",
-            "method": "Activate",
-            "args": "(9101, 0)",
+            "service": "superWeaponMgr",
+            "method": "ActivateSinglePointTargetedModule",
+            "args": "(9101, 2003)",
+            "error": "UserError('CustomInfo', {'info': 'InsufficientFuel: Insufficient superweapon fuel (type 16274): need 500, have 200'})",
+        }
+        slash_dd_err = {
+            "service": "superWeaponMgr",
+            "method": "ActivateSlashModule",
+            "args": "(9101, (1.0, 0.0, 0.0))",
             "error": "UserError('CustomInfo', {'info': 'InsufficientFuel: Insufficient superweapon fuel (type 16274): need 500, have 200'})",
         }
         low_fuel_fx = {
@@ -12371,6 +12418,7 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
             },
         }
         self._assert_verified(dd_err, low_fuel_fx, expected_key="InsufficientFuel")
+        self._assert_verified(slash_dd_err, low_fuel_fx, expected_key="InsufficientFuel")
 
         # Unscanned fuel bay on a ship with a fuel bay OR missing special_fuel_bay_capacity_m3 fails closed!
         unscanned_fb_fx = {
@@ -12418,6 +12466,30 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
         )
         self.assertFalse(self.oracle.is_expected_user_error(triage_err, "", ui_state={**triage_fx, "skills_state": {"trained_skill_levels": {}}}))
 
+        # Non-strict group-515 module (Industrial Core) only triggers InsufficientFuel when 0 < avail < need (avail == 0 fails closed!)
+        ind_core_err = {
+            "service": "dogmaIM",
+            "method": "Activate",
+            "args": "(9202, 0)",
+            "error": "UserError('CustomInfo', {'info': 'InsufficientFuel: Insufficient fuel (type 16274): need 500, have 100'})",
+        }
+        ind_core_fx = {
+            "skills_state": {"trained_skill_levels": {"22043": 5}},
+            "ship_state": {
+                "special_fuel_bay_capacity_m3": 0.0,
+                "modules": [{"item_id": 9202, "type_id": 28583, "group_id": 515, "name": "Industrial Core I", "fuel_type_id": 16274, "fuel_quantity": 500}],
+            },
+            "inventory_state": {"cargo_seen": True, "cargo_item_quantities": {"16274": 100}},
+        }
+        self._assert_verified(ind_core_err, ind_core_fx, expected_key="InsufficientFuel")
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {**ind_core_err, "error": "UserError('CustomInfo', {'info': 'InsufficientFuel: need 500, have 0'})"},
+                "",
+                ui_state={**ind_core_fx, "inventory_state": {"cargo_seen": True, "cargo_item_quantities": {"16274": 0}}},
+            )
+        )
+
         # Jump drive insufficient fuel computed independently from coordinates + JFC skill (2.0 LY * 500 * 0.8 = 800)
         jmp_err = {
             "service": "structureCynoBeaconMgr",
@@ -12436,6 +12508,21 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
             "inventory_state": {"cargo_seen": True, "cargo_item_quantities": {}, "fuel_bay_seen": True, "fuel_bay_item_quantities": {"16274": 300}},
         }
         self._assert_verified(jmp_err, jmp_fx, expected_key="InsufficientFuel")
+        # Only space_nav_travel InsufficientFuel RPCs verify as jump fuel; no base rate (dogma-modified jump_fuel_per_ly only) fails closed!
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {**jmp_err, "service": "beyonce", "method": "CmdJumpToFleetModuleBeacon", "args": "(99, 2002, 30000144)"},
+                "",
+                ui_state=jmp_fx,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                jmp_err,
+                "",
+                ui_state={**jmp_fx, "ship_state": {"can_jump": True, "jump_fuel_type_id": 16274, "jump_fuel_per_ly": 400.0, "special_fuel_bay_capacity_m3": 4000.0}},
+            )
+        )
         # Server overcharge bug (claims need=2000 vs independent 800) fails closed!
         self.assertFalse(
             self.oracle.is_expected_user_error(
@@ -12458,7 +12545,7 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
         # Unrelated service/method fails closed
         self.assertFalse(self.oracle.is_expected_user_error({**b_err, "service": "beyonce", "method": "WarpTo"}, "", ui_state=far_fx))
 
-        # Bay host center distance > 2500m in space, and docked wrong-station host
+        # Bay host center distance > 2500m in space, and docked wrong-station host (missing or same-station host fails closed!)
         bay_err = {"service": "ship", "method": "BoardStoredShip", "args": "(8001, 8002)", "error": "UserError('ShipOutOfBoardingRange', {})"}
         bay_sp_fx = {
             "session": {"charid": 42, "solarsystemid": 30000142, "shipid": 2002},
@@ -12467,23 +12554,55 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
         self._assert_verified(bay_err, bay_sp_fx, expected_key="ShipOutOfBoardingRange")
         bay_dock_fx = {
             "session": {"charid": 42, "stationid": 60003760},
-            "inventory_state": {"station_inventory_complete": True, "item_metadata_by_id": {}},
+            "inventory_state": {"station_inventory_complete": True, "item_metadata_by_id": {"8001": {"type_id": 28606, "location_id": 60008494}}},
         }
         self._assert_verified(bay_err, bay_dock_fx, expected_key="ShipOutOfBoardingRange")
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                bay_err,
+                "",
+                ui_state={"session": {"charid": 42, "stationid": 60003760}, "inventory_state": {"station_inventory_complete": True, "item_metadata_by_id": {}}},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                bay_err,
+                "",
+                ui_state={"session": {"charid": 42, "stationid": 60003760}, "inventory_state": {"station_inventory_complete": True, "item_metadata_by_id": {"8001": {"type_id": 28606, "location_id": 60003760}}}},
+            )
+        )
 
     def test_slash_errors_and_window_blocked_verifiers(self):
         gm_fx = {
             "session": {"charid": 42, "role": 0x6162004000000000},
-            "slash_state": {"commands_loaded": True, "remote_commands": ["advancetime", "giveisk", "heal", "help", "moveme", "structure", "whoami"]},
+            "slash_state": {"commands_loaded": True, "remote_commands": ["advancetime", "getattr", "giveisk", "heal", "help", "moveme", "spawn", "structure", "whoami"]},
+        }
+        qa_only_fx = {
+            "session": {"charid": 42, "role": 0x0010000000000000},
+            "slash_state": {"commands_loaded": True, "remote_commands": ["getattr", "location", "moveme", "online", "survey", "translocate", "whoami"]},
         }
         player_fx = {"session": {"charid": 42, "role": 0x6000000000000000}}
         no_role_fx = {"session": {"charid": 42}, "slash_state": gm_fx["slash_state"]}
 
-        # SlashCommandList: empty for player, non-empty list for GM; empty GM list or player leak fails closed
+        # SlashCommandList: requires explicit RPC context + slashcmd; empty for player, non-empty list for GM
         self._assert_verified(
             {"service": "slash", "method": "SlashCmd", "args": "('/',)", "error": "UserError('SlashError', {'reason': 'Commands: []'})"},
             player_fx,
             expected_key="SlashCommandList",
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"error": "UserError('SlashError', {'reason': 'Commands: []'})"},
+                "",
+                ui_state=player_fx,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "slash", "method": "FetchRemoteCommandList", "args": "()", "error": "UserError('SlashError', {'reason': 'Commands: []'})"},
+                "",
+                ui_state=player_fx,
+            )
         )
         self.assertFalse(
             self.oracle.is_expected_user_error(
@@ -12505,7 +12624,7 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
             expected_key="SlashCommandList",
         )
 
-        # UnknownSlashCommand: unregistered head + exact-case mismatch PASS; known cmd, player, missing role, or unloaded registry FAIL CLOSED
+        # UnknownSlashCommand: GM role required for unregistered heads; QA-only lacks ROLE_GM_MASK so fails closed!
         self._assert_verified(
             {"service": "slash", "method": "SlashCmd", "args": "('/unknowncmd',)", "error": "UserError('SlashError', {'reason': \"UnknownSlashCommand: Unknown '/unknowncmd'\"})"},
             gm_fx,
@@ -12515,6 +12634,13 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
             {"service": "slash", "method": "SlashCmd", "args": "('/WHOAMI',)", "error": "UserError('SlashError', {'reason': \"UnknownSlashCommand: Unknown '/WHOAMI'\"})"},
             gm_fx,
             expected_key="UnknownSlashCommand",
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "slash", "method": "SlashCmd", "args": "('/unknowncmd',)", "error": "UserError('SlashError', {'reason': \"UnknownSlashCommand: Unknown '/unknowncmd'\"})"},
+                "",
+                ui_state=qa_only_fx,
+            )
         )
         self.assertFalse(
             self.oracle.is_expected_user_error(
@@ -12545,7 +12671,7 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
             )
         )
 
-        # InvalidSlashArgument: invalid syntax PASSES; valid server forms & unmodeled fallbacks FAIL CLOSED
+        # InvalidSlashArgument: enforces per-command min_role, server /getattr + 2-arg /spawn semantics, and quote-aware tokenization
         self._assert_verified(
             {"service": "slash", "method": "SlashCmd", "args": "('/giveisk me nope',)", "error": "UserError('SlashError', {'reason': 'InvalidSlashArgument: bad amount'})"},
             gm_fx,
@@ -12556,6 +12682,29 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
             gm_fx,
             expected_key="InvalidSlashArgument",
         )
+        self._assert_verified(
+            {"service": "slash", "method": "SlashCmd", "args": "('/setattr \"my ship\" 48 100.0',)", "error": "UserError('SlashError', {'reason': \"InvalidSlashArgument: Invalid item_id 'my ship' for /setattr\"})"},
+            gm_fx,
+            expected_key="InvalidSlashArgument",
+        )
+        self._assert_verified(
+            {"service": "slash", "method": "SlashCmd", "args": "('/getattr myship not_u16',)", "error": "UserError('SlashError', {'reason': 'InvalidSlashArgument: Usage'})"},
+            qa_only_fx,
+            expected_key="InvalidSlashArgument",
+        )
+        self._assert_verified(
+            {"service": "slash", "method": "SlashCmd", "args": "('/spawn 587 500',)", "error": "UserError('SlashError', {'reason': 'InvalidSlashArgument: Quantity for /spawn must be between 1 and 100'})"},
+            gm_fx,
+            expected_key="InvalidSlashArgument",
+        )
+        # QA-only invoking ROLE_GM_MASK /giveisk MUST fail closed (requires InsufficientRole, never InvalidSlashArgument)
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "slash", "method": "SlashCmd", "args": "('/giveisk me nope',)", "error": "UserError('SlashError', {'reason': 'InvalidSlashArgument: bad'})"},
+                "",
+                ui_state=qa_only_fx,
+            )
+        )
         for valid_cmd in (
             "/giveisk me 1000",
             "/kill me",
@@ -12565,6 +12714,10 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
             "/tr noblock 30000142 me",
             "/load myship 34 10",
             "/setattr myship 48 100.0",
+            "/setattr \"me\" 48 100.0",
+            "/getattr shipname 48",
+            "/getattr \"my ship\" 48",
+            "/spawn 90000002 0",
             "/whoami",
             "/soak logi 5",
         ):
@@ -12754,6 +12907,24 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
         self.assertIsNone(unloaded_ind["manufacturing_max"])
         self.assertIsNone(unloaded_ind["research_max"])
         self.assertIsNone(unloaded_ind["reactions_max"])
+
+        # Unhydrated attr 1549 on ship_item + missing static type omits special_fuel_bay_capacity_m3 (never defaults to 0.0!)
+        unhydrated_ship = _Obj(itemID=ship_id, typeID=24550, locationID=30000142, flagID=0, categoryID=6)
+        unhydrated_sm = _Obj(
+            RemoteSvc=rpc_bomb,
+            services={
+                "godma": _Obj(stateManager=_Obj(invItems={ship_id: unhydrated_ship}, GetType=lambda tid: None)),
+                "invCache": _Obj(inventories=fake_invs, GetInventoryFromId=get_inv_mock),
+            },
+        )
+        with mock.patch.object(hook.__builtin__, "session", fake_sess, create=True), \
+             mock.patch.object(hook, "_has_live_world_session", return_value=True), \
+             mock.patch.object(hook, "_get_uicore", return_value=fake_uc), \
+             mock.patch.object(hook, "_ensure_windowed_mode"), \
+             mock.patch.object(hook, "_install_flight_recorder_hooks"), \
+             mock.patch.object(hook, "_install_warp_telemetry"):
+            unhydrated_snap = hook._get_state_snapshot(unhydrated_sm)
+        self.assertNotIn("special_fuel_bay_capacity_m3", unhydrated_snap["ship_state"])
 
 
 if __name__ == "__main__":

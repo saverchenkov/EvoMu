@@ -8043,9 +8043,11 @@ class PlaytesterBugOracle:
                     "stopoverloadrack",
                     "deactivate",
                     "activateeffect",
+                    "cmdactivate",
                     "loadchargestomodule",
                     "reload",
                     "activateslashmodule",
+                    "activatesinglepointtargetedmodule",
                 ):
                     module_id = module_id or cls._coerce_positive_int(args_tuple[0])
                     if meth_low == "loadchargestomodule" and len(args_tuple) >= 2:
@@ -13843,16 +13845,20 @@ class PlaytesterBugOracle:
                 return True, det
         return False, None
 
-    _ROLE_ANY_REMOTE_SLASH = (
-        0x0000000200000000  # ROLE_SPAWN
-        | 0x0000004000000000  # ROLE_GMS
-        | 0x0002000000000000  # ROLE_WORLDMOD
-        | 0x0010000000000000  # ROLE_QA
-        | 0x0020000000000000  # ROLE_GMH
-        | 0x0040000000000000  # ROLE_GML
-        | 0x0100000000000000  # ROLE_ADMIN
-        | 0x0400000000000000  # ROLE_ROLEADMIN
-    )
+    _ROLE_SPAWN = 0x0000000200000000
+    _ROLE_GMS = 0x0000004000000000
+    _ROLE_WORLDMOD = 0x0002000000000000
+    _ROLE_QA = 0x0010000000000000
+    _ROLE_GMH = 0x0020000000000000
+    _ROLE_GML = 0x0040000000000000
+    _ROLE_ADMIN = 0x0100000000000000
+    _ROLE_ROLEADMIN = 0x0400000000000000
+    _ROLE_GM_MASK = _ROLE_GML | _ROLE_GMH | _ROLE_GMS | _ROLE_ADMIN | _ROLE_WORLDMOD
+    _ROLE_QA_GM = _ROLE_QA | _ROLE_GM_MASK
+    _ROLE_SPAWN_GM = _ROLE_SPAWN | _ROLE_GM_MASK
+    _ROLE_HIGH_GM = _ROLE_GMH | _ROLE_GMS | _ROLE_ADMIN | _ROLE_ROLEADMIN
+    _ROLE_STRUCTURE_GM = _ROLE_ADMIN | _ROLE_GMH | _ROLE_GML
+    _ROLE_ANY_REMOTE_SLASH = _ROLE_QA | _ROLE_SPAWN | _ROLE_ROLEADMIN | _ROLE_GM_MASK
     _SLASH_CASE_INSENSITIVE_CMDS = frozenset(
         {
             "achievements",
@@ -13879,6 +13885,145 @@ class PlaytesterBugOracle:
             "upwelltimer",
         }
     )
+    _SLASH_COMMAND_MIN_ROLES: Dict[str, int] = {
+        "achievements": _ROLE_GM_MASK,
+        "advancetime": _ROLE_GM_MASK,
+        "autotidi": _ROLE_GM_MASK,
+        "backintime": _ROLE_GM_MASK,
+        "ban": _ROLE_GM_MASK,
+        "campaign": _ROLE_GM_MASK,
+        "chatban": _ROLE_GM_MASK,
+        "chatunban": _ROLE_GM_MASK,
+        "cleartimers": _ROLE_GM_MASK,
+        "completeindustry": _ROLE_GM_MASK,
+        "completeskills": _ROLE_GM_MASK,
+        "contact": _ROLE_GM_MASK,
+        "createccpevent": _ROLE_HIGH_GM,
+        "createitem": _ROLE_GM_MASK,
+        "deadwarp": _ROLE_GM_MASK,
+        "despawn": _ROLE_SPAWN_GM,
+        "downtime": _ROLE_GM_MASK,
+        "energy": _ROLE_GM_MASK,
+        "fastcheckout": _ROLE_GM_MASK,
+        "fastforward": _ROLE_GM_MASK,
+        "ff": _ROLE_GM_MASK,
+        "finishjobs": _ROLE_GM_MASK,
+        "finishskills": _ROLE_GM_MASK,
+        "finishstructure": _ROLE_GM_MASK,
+        "fit": _ROLE_GM_MASK,
+        "fwcapture": _ROLE_GM_MASK,
+        "getattr": _ROLE_QA_GM,
+        "giveisk": _ROLE_GM_MASK,
+        "giveitem": _ROLE_GM_MASK,
+        "giveskill": _ROLE_GM_MASK,
+        "heal": _ROLE_GM_MASK,
+        "help": _ROLE_GM_MASK,
+        "industrytimer": _ROLE_GM_MASK,
+        "kick": _ROLE_GM_MASK,
+        "kill": _ROLE_GM_MASK,
+        "load": _ROLE_GM_MASK,
+        "location": _ROLE_QA_GM,
+        "moveme": _ROLE_QA_GM,
+        "online": _ROLE_QA_GM,
+        "operation": _ROLE_GM_MASK,
+        "pd": _ROLE_GM_MASK,
+        "reinforce": _ROLE_GM_MASK,
+        "role": _ROLE_HIGH_GM,
+        "season": _ROLE_GM_MASK,
+        "secstatus": _ROLE_GM_MASK,
+        "session": _ROLE_GM_MASK,
+        "setattr": _ROLE_GM_MASK,
+        "setomega": _ROLE_GM_MASK,
+        "setskill": _ROLE_GM_MASK,
+        "setunderage": _ROLE_GM_MASK,
+        "shutdown": _ROLE_GM_MASK,
+        "soak": _ROLE_GM_MASK,
+        "spawn": _ROLE_SPAWN_GM,
+        "spawnanomaly": _ROLE_GM_MASK,
+        "spawnnpc": _ROLE_SPAWN_GM,
+        "spawnwreck": _ROLE_GM_MASK,
+        "standing": _ROLE_GM_MASK,
+        "structure": _ROLE_STRUCTURE_GM,
+        "structuretimer": _ROLE_GM_MASK,
+        "survey": _ROLE_QA_GM,
+        "suspend": _ROLE_GM_MASK,
+        "sysjunkclear": _ROLE_GM_MASK,
+        "teleport": _ROLE_GM_MASK,
+        "tidi": _ROLE_GM_MASK,
+        "tr": _ROLE_GM_MASK,
+        "trainskills": _ROLE_GM_MASK,
+        "translocate": _ROLE_QA_GM,
+        "unban": _ROLE_GM_MASK,
+        "unspawn": _ROLE_SPAWN_GM,
+        "unsuspend": _ROLE_GM_MASK,
+        "upwelltimer": _ROLE_GM_MASK,
+        "whoami": _ROLE_QA_GM,
+    }
+    _CONTRACT_CONTAINER_GROUP_IDS = frozenset({12, 340, 448, 649, 1246, 1247, 4137})
+
+    @staticmethod
+    def _parse_slash_tokens(rest: str) -> List[str]:
+        """Tokenize slash command arguments identically to `character_gm_helpers::parse_slash_tokens`."""
+        tokens: List[str] = []
+        cur: List[str] = []
+        quote: Optional[str] = None
+        in_token = False
+        for ch in rest:
+            if quote is not None:
+                if ch == quote:
+                    quote = None
+                else:
+                    cur.append(ch)
+            elif ch in ('"', "'"):
+                quote = ch
+                in_token = True
+            elif ch.isspace():
+                if in_token:
+                    tokens.append("".join(cur))
+                    cur = []
+                    in_token = False
+            else:
+                cur.append(ch)
+                in_token = True
+        if in_token:
+            tokens.append("".join(cur))
+        return tokens
+
+    @classmethod
+    def _parse_slash_invocation(cls, cmd: str) -> Optional[Tuple[str, bool, List[str]]]:
+        """Parse leading `'/'` command into `(raw_head, had_whitespace_after_head, tokens)`."""
+        trimmed = str(cmd or "").strip()
+        if not trimmed.startswith("/"):
+            return None
+        without_slash = trimmed[1:]
+        split_idx = len(without_slash)
+        for i, ch in enumerate(without_slash):
+            if ch.isspace():
+                split_idx = i
+                break
+        head_raw = without_slash[:split_idx]
+        after_head = without_slash[split_idx:]
+        had_ws = bool(after_head and after_head[0].isspace())
+        return head_raw, had_ws, cls._parse_slash_tokens(after_head.strip())
+
+    @classmethod
+    def _required_slash_role(cls, slash_cmd: str) -> int:
+        """Compute exact required role mask matching `slash_registry::required_slash_role`."""
+        trimmed = str(slash_cmd or "").strip()
+        if trimmed == "/":
+            return cls._ROLE_ANY_REMOTE_SLASH
+        inv = cls._parse_slash_invocation(trimmed)
+        if inv is None:
+            return cls._ROLE_GM_MASK
+        head_raw, _, _ = inv
+        if not head_raw:
+            return cls._ROLE_ANY_REMOTE_SLASH
+        if head_raw in cls._SLASH_COMMAND_MIN_ROLES:
+            return cls._SLASH_COMMAND_MIN_ROLES[head_raw]
+        icase_role = cls._SLASH_COMMAND_MIN_ROLES.get(head_raw.lower())
+        if icase_role is not None and (icase_role & cls._ROLE_GM_MASK) != cls._ROLE_GM_MASK:
+            return icase_role
+        return cls._ROLE_GM_MASK
     _UI_BLOCKING_VIEWS = frozenset(
         {
             "login",
@@ -13916,27 +14061,11 @@ class PlaytesterBugOracle:
     _METERS_PER_LY = 9460730472580800.0
     _SDE_SOLAR_COORDS_CACHE: Optional[Dict[int, Tuple[float, float, float]]] = None
     _SDE_JUMP_CONSUMPTION_CACHE: Dict[int, Optional[float]] = {}
-    _JUMP_FUEL_RPCS = frozenset(
-        {
-            "jumptocyno",
-            "jumptobeacon",
-            "jumptofleetmember",
-            "cynojump",
-            "bridgetosolarsystem",
-            "jumpdrive",
-            "beaconjump",
-            "cmdjumptostructurebeacon",
-            "cmdbridgetostructurebeacon",
-            "cmdgroupjumptostructurebeacon",
-            "cmdbeaconjumpfleet",
-            "cmdjumptofleetmodulebeacon",
-            "cmdjumptofleetdeployablebeacon",
-            "cmdbridgetofleetmodulebeacon",
-            "cmdbridgetofleetdeployablebeacon",
-            "cmdgroupjumptofleetmodulebeacon",
-            "cmdgroupjumptofleetdeployablebeacon",
-        }
-    )
+    _JUMP_FUEL_RPC_SERVICES: Dict[str, str] = {
+        "cmdjumptostructurebeacon": "structurecynobeaconmgr",
+        "cmdbeaconjumpfleet": "beyonce",
+    }
+    _JUMP_FUEL_RPCS = frozenset(_JUMP_FUEL_RPC_SERVICES.keys())
 
     @classmethod
     def _sde_solar_system_coords_ly(cls, sys_id: Optional[int]) -> Optional[Tuple[float, float, float]]:
@@ -14132,9 +14261,7 @@ class PlaytesterBugOracle:
             return False, None
         svc_low = str(ctx.get("service") or "").strip().lower()
         meth_low = str(ctx.get("method") or "").strip().lower()
-        if svc_low and svc_low not in ("contractproxy", "contracts"):
-            return False, None
-        if meth_low and meth_low != "createcontract":
+        if svc_low not in ("contractproxy", "contracts") or meth_low != "createcontract":
             return False, None
 
         inv_state = ui_state.get("inventory_state") if isinstance(ui_state.get("inventory_state"), dict) else {}
@@ -14156,6 +14283,26 @@ class PlaytesterBugOracle:
         if not candidate_ids:
             return False, None
 
+        def _is_wrap_or_container_meta(meta_obj: Any) -> bool:
+            if not isinstance(meta_obj, dict):
+                return False
+            tid_v = cls._coerce_positive_int(meta_obj.get("type_id"))
+            grp_v = cls._coerce_positive_int(meta_obj.get("group_id"))
+            return (
+                tid_v in (23, 60)
+                or meta_obj.get("is_asset_safety_wrap") is True
+                or (grp_v is not None and grp_v in cls._CONTRACT_CONTAINER_GROUP_IDS)
+            )
+
+        def _direct_parent_is_wrap_or_container(iid: int) -> bool:
+            m_obj = imeta.get(str(iid))
+            if not isinstance(m_obj, dict):
+                return False
+            pid = cls._coerce_positive_int(m_obj.get("location_id"))
+            if pid is None:
+                return False
+            return _is_wrap_or_container_meta(imeta.get(str(pid)))
+
         children_by_parent: Dict[int, List[int]] = {}
         for k_str, meta_val in imeta.items():
             c_k = cls._coerce_positive_int(k_str)
@@ -14174,19 +14321,6 @@ class PlaytesterBugOracle:
             expanded_ids.append(cur_id)
             queue.extend(children_by_parent.get(cur_id, ()))
 
-        def _ancestor_is_safety_wrap(iid: int) -> bool:
-            cur_pid = cls._coerce_positive_int((imeta.get(str(iid)) or {}).get("location_id"))
-            visited: set = set()
-            while cur_pid is not None and cur_pid not in visited:
-                visited.add(cur_pid)
-                pm = imeta.get(str(cur_pid))
-                if not isinstance(pm, dict):
-                    break
-                if cls._coerce_positive_int(pm.get("type_id")) == 60 or pm.get("is_asset_safety_wrap") is True:
-                    return True
-                cur_pid = cls._coerce_positive_int(pm.get("location_id"))
-            return False
-
         courier_match_id: Optional[int] = None
         safety_match_id: Optional[int] = None
         for chk_id in expanded_ids:
@@ -14196,12 +14330,14 @@ class PlaytesterBugOracle:
             cname = str(meta.get("custom_name") or meta.get("name") or "").strip().lower()
             if meta.get("is_courier_cargo") is True or cname.startswith("courier_cargo:"):
                 courier_match_id = courier_match_id or chk_id
-            if (
-                cls._coerce_positive_int(meta.get("type_id")) == 60
-                or meta.get("is_asset_safety_wrap") is True
-                or meta.get("in_asset_safety_wrap") is True
-                or _ancestor_is_safety_wrap(chk_id)
-            ):
+            is_direct_cand = chk_id in candidate_ids
+            if is_direct_cand and _direct_parent_is_wrap_or_container(chk_id):
+                # `contracts_service.rs:977-979` emits `ItemInsideContainer` before `is_item_in_asset_safety_wrap`
+                # when a directly contracted item's parent is a wrap (`60`) or container.
+                continue
+            if cls._coerce_positive_int(meta.get("type_id")) == 60 or meta.get("is_asset_safety_wrap") is True:
+                safety_match_id = safety_match_id or chk_id
+            elif meta.get("in_asset_safety_wrap") is True and not _direct_parent_is_wrap_or_container(chk_id):
                 safety_match_id = safety_match_id or chk_id
 
         err_low = str(raw_err or "").lower()
@@ -14409,7 +14545,13 @@ class PlaytesterBugOracle:
                 return False, None
             precond = "agent_in_different_station"
         else:
-            if eff_action_id in (12, 14):
+            if eff_action_id in (1, 2, 8):
+                return False, None
+            if eff_action_id == 14:
+                if cur_station == ag_station:
+                    return False, None
+                precond = "agent_in_different_station"
+            elif eff_action_id == 12:
                 if cur_station is None:
                     precond = "agent_in_different_station"
                 else:
@@ -14512,8 +14654,9 @@ class PlaytesterBugOracle:
         trained = sk_state.get("trained_skill_levels") if isinstance(sk_state.get("trained_skill_levels"), dict) else None
         has_loaded_skills = isinstance(trained, dict) and len(trained) > 0
 
-        is_jump_fuel = meth_low in cls._JUMP_FUEL_RPCS or (
-            not meth_low and not svc_low and "jump requires" in err_low
+        is_jump_fuel = (
+            bool(meth_low)
+            and svc_low == cls._JUMP_FUEL_RPC_SERVICES.get(meth_low)
         )
         if is_jump_fuel:
             if ship_state.get("can_jump") is not True:
@@ -14545,8 +14688,6 @@ class PlaytesterBugOracle:
             raw_per_ly = cls._coerce_finite_float(ship_state.get("jump_fuel_per_ly_base"))
             if raw_per_ly is None or raw_per_ly <= 0.0:
                 raw_per_ly = cls._sde_jump_consumption_amount(ship_tid)
-            if raw_per_ly is None or raw_per_ly <= 0.0:
-                raw_per_ly = cls._coerce_finite_float(ship_state.get("jump_fuel_per_ly"))
             if raw_per_ly is None or raw_per_ly <= 0.0:
                 return False, None
 
@@ -14599,10 +14740,14 @@ class PlaytesterBugOracle:
                 "detail": raw_err[:240],
             }
 
-        if svc_low and svc_low not in ("dogmaim", "ship", "bound_object", "moniker"):
-            return False, None
-        if meth_low and meth_low not in ("activate", "activateeffect", "cmdactivate"):
-            return False, None
+        if svc_low == "superweaponmgr":
+            if meth_low not in ("activatesinglepointtargetedmodule", "activateslashmodule"):
+                return False, None
+        elif svc_low or meth_low:
+            if svc_low not in ("dogmaim", "ship", "bound_object", "moniker"):
+                return False, None
+            if meth_low not in ("activate", "activateeffect", "cmdactivate"):
+                return False, None
 
         mods, is_specific = cls._find_matching_ship_modules(
             ui_state,
@@ -14627,6 +14772,22 @@ class PlaytesterBugOracle:
             return False, None
         if rep_tid is not None and rep_tid != fuel_tid:
             return False, None
+
+        def _is_non_strict_tactical_mod(m: Dict[str, Any]) -> bool:
+            m_type = cls._coerce_positive_int(m.get("type_id"))
+            m_grp = cls._coerce_positive_int(m.get("group_id"))
+            m_name_low = str(m.get("name") or "").lower()
+            is_siege = m_type in (20280, 4292) or "siege" in m_name_low
+            is_triage = m_type in (27951, 4294) or "triage" in m_name_low
+            is_phenom = m_grp == 1815 or "phenomena generator" in m_name_low
+            if is_siege or is_triage or is_phenom:
+                return False
+            return (
+                m_grp == 515
+                or m_type in (33400, 28583, 58945)
+                or "bastion" in m_name_low
+                or "industrial core" in m_name_low
+            )
 
         def _effective_mod_fuel_need(m: Dict[str, Any]) -> Optional[int]:
             base_q = cls._coerce_positive_int(m.get("fuel_quantity"))
@@ -14660,6 +14821,8 @@ class PlaytesterBugOracle:
             return False, None
         avail_qty = _avail_for_type(fuel_tid)
         if rep_have is not None and rep_have != avail_qty:
+            return False, None
+        if avail_qty == 0 and any(_is_non_strict_tactical_mod(m) for m in fuel_mods):
             return False, None
         if avail_qty >= need_qty:
             return False, None
@@ -14724,7 +14887,8 @@ class PlaytesterBugOracle:
             if target_id == cur_dock:
                 return False, None
             h_meta = imeta.get(str(target_id))
-            if isinstance(h_meta, dict) and cls._coerce_positive_int(h_meta.get("location_id")) == cur_dock:
+            h_loc = cls._coerce_positive_int(h_meta.get("location_id")) if isinstance(h_meta, dict) else None
+            if h_loc is None or h_loc == cur_dock:
                 return False, None
             return True, {
                 "key": "ShipOutOfBoardingRange",
@@ -14791,15 +14955,11 @@ class PlaytesterBugOracle:
 
         svc_low = str(ctx.get("service") or "").strip().lower()
         meth_low = str(ctx.get("method") or "").strip().lower()
-        if svc_low and svc_low not in ("slash", "publicqatoolsserver"):
-            return False, None
-        if meth_low and meth_low not in ("slashcmd", "fetchremotecommandlist"):
+        if svc_low not in ("slash", "publicqatoolsserver") or meth_low != "slashcmd":
             return False, None
 
         slash_cmd = str(ctx.get("slash_command") or "").strip()
-        if meth_low == "slashcmd" and slash_cmd != "/":
-            return False, None
-        if slash_cmd and slash_cmd != "/":
+        if slash_cmd != "/":
             return False, None
 
         reason_val = ctx["dict_vals"].get("reason")
@@ -14851,24 +15011,27 @@ class PlaytesterBugOracle:
         sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
         if cls._coerce_positive_int(sess.get("charid")) is None:
             return False, None
-        role_val = cls._coerce_nonneg_int(sess.get("role"))
-        if role_val is None or (role_val & cls._ROLE_ANY_REMOTE_SLASH) == 0:
-            return False, None
 
         svc_low = str(ctx.get("service") or "").strip().lower()
         meth_low = str(ctx.get("method") or "").strip().lower()
-        if svc_low and svc_low not in ("slash", "publicqatoolsserver", "slash_gm"):
+        if svc_low not in ("slash", "publicqatoolsserver", "slash_gm"):
             return False, None
-        if meth_low and meth_low not in ("slashcmd", "run_gm_slash"):
+        if meth_low not in ("slashcmd", "run_gm_slash"):
             return False, None
 
         slash_cmd = str(ctx.get("slash_command") or "").strip()
         if not slash_cmd or not slash_cmd.startswith("/") or slash_cmd == "/":
             return False, None
-        raw_head = slash_cmd[1:].split(None, 1)[0].strip()
-        if not raw_head:
+        inv = cls._parse_slash_invocation(slash_cmd)
+        if inv is None or not inv[0]:
             return False, None
+        raw_head, _, _ = inv
         head_low = raw_head.lower()
+
+        role_val = cls._coerce_nonneg_int(sess.get("role"))
+        req_role = cls._required_slash_role(slash_cmd)
+        if role_val is None or (role_val & req_role) == 0:
+            return False, None
 
         reason_val = ctx["dict_vals"].get("reason")
         if str(ctx.get("raw_ue_key") or "").lower() == "slasherror" and not isinstance(reason_val, str):
@@ -14904,7 +15067,14 @@ class PlaytesterBugOracle:
         }
 
     @classmethod
-    def _classify_slash_args_invalidity(cls, cmd_head_low: str, tokens: List[str]) -> Optional[bool]:
+    def _classify_slash_args_invalidity(
+        cls,
+        cmd_head_low: str,
+        tokens: List[str],
+        *,
+        had_ws: bool = True,
+        caller_cid: Optional[int] = None,
+    ) -> Optional[bool]:
         """Return `True` if args violate command grammar, `False` if valid syntax, `None` if unknown."""
         def _is_pos_int(tok: str) -> bool:
             v = cls._coerce_positive_int(tok)
@@ -14914,13 +15084,26 @@ class PlaytesterBugOracle:
             v = cls._coerce_nonneg_int(tok)
             return v is not None and str(v) == tok.lstrip("+")
 
-        def _is_signed_int(tok: str) -> bool:
+        def _is_i64_any(tok: str) -> bool:
             t = tok.strip()
             if not t:
                 return False
-            if t[0] in ("+", "-"):
-                return len(t) > 1 and t[1:].isdigit()
-            return t.isdigit()
+            try:
+                if t[0] in ("+", "-"):
+                    if len(t) <= 1 or not t[1:].isdigit():
+                        return False
+                elif not t.isdigit():
+                    return False
+                val = int(t)
+            except ValueError:
+                return False
+            return -(1 << 63) <= val <= (1 << 63) - 1
+
+        def _is_i64_nonneg(tok: str) -> bool:
+            return _is_i64_any(tok) and int(tok) >= 0
+
+        def _is_u32_int(tok: str) -> bool:
+            return _is_nonneg_int(tok) and int(tok) <= 0xFFFFFFFF
 
         def _is_u16_int(tok: str) -> bool:
             if not _is_nonneg_int(tok):
@@ -14993,15 +15176,29 @@ class PlaytesterBugOracle:
             return True
         if cmd_head_low == "spawn":
             if len(tokens) == 1:
-                return _is_self_ship_alias(tokens[0]) or (not _is_nonneg_int(tokens[0]))
+                return _is_self_ship_alias(tokens[0]) or (not _is_u32_int(tokens[0]))
             if len(tokens) == 2:
                 if _is_self_ship_alias(tokens[0]):
-                    return not _is_nonneg_int(tokens[1])
-                return not (_is_nonneg_int(tokens[0]) and _is_pos_int(tokens[1]))
+                    return not _is_u32_int(tokens[1])
+                if not (_is_i64_nonneg(tokens[0]) and _is_i64_any(tokens[1])):
+                    return True
+                v0 = int(tokens[0])
+                v1 = int(tokens[1])
+                if v1 < 0:
+                    return True
+                if v1 == 0:
+                    return True if v0 == 0 else None
+                if 1 <= v1 <= 100:
+                    return False
+                if caller_cid is not None and v0 == caller_cid:
+                    return v1 > 0xFFFFFFFF
+                if v0 == 0 or (0 < v0 < 90_000_000):
+                    return True
+                return None
             if len(tokens) == 3:
                 q_val = cls._coerce_positive_int(tokens[2]) if _is_pos_int(tokens[2]) else None
                 tgt_ok = _is_self_ship_alias(tokens[0]) or _is_pos_int(tokens[0])
-                return not (tgt_ok and _is_nonneg_int(tokens[1]) and q_val is not None and 1 <= q_val <= 100)
+                return not (tgt_ok and _is_u32_int(tokens[1]) and q_val is not None and 1 <= q_val <= 100)
             return True
         if cmd_head_low == "kill":
             return not (len(tokens) == 1 and (_is_self_ship_alias(tokens[0]) or _is_pos_int(tokens[0])))
@@ -15012,14 +15209,13 @@ class PlaytesterBugOracle:
                 return False
             return not (len(tokens) == 1 and (_is_self_ship_alias(tokens[0]) or _is_pos_int(tokens[0])))
         if cmd_head_low == "getattr":
-            if len(tokens) < 2:
-                return True
-            t_ok = _is_self_ship_alias(tokens[0]) or _is_signed_int(tokens[0])
-            return not (t_ok and _is_u16_int(tokens[1]))
+            if not had_ws:
+                return False
+            return len(tokens) < 2 or (not _is_u16_int(tokens[1]))
         if cmd_head_low == "setattr":
             if len(tokens) != 3:
                 return True
-            t_ok = _is_self_ship_alias(tokens[0]) or _is_signed_int(tokens[0])
+            t_ok = _is_self_ship_alias(tokens[0]) or _is_i64_any(tokens[0])
             return not (t_ok and _is_u16_int(tokens[1]) and cls._coerce_finite_float(tokens[2]) is not None)
         return None
 
@@ -15034,33 +15230,41 @@ class PlaytesterBugOracle:
         if not isinstance(ui_state, dict):
             return False, None
         sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
-        if cls._coerce_positive_int(sess.get("charid")) is None:
-            return False, None
-        role_val = cls._coerce_nonneg_int(sess.get("role"))
-        if role_val is None or (role_val & cls._ROLE_ANY_REMOTE_SLASH) == 0:
+        char_id = cls._coerce_positive_int(sess.get("charid"))
+        if char_id is None:
             return False, None
 
         svc_low = str(ctx.get("service") or "").strip().lower()
         meth_low = str(ctx.get("method") or "").strip().lower()
-        if svc_low and svc_low not in ("slash", "publicqatoolsserver", "slash_gm"):
+        if svc_low not in ("slash", "publicqatoolsserver", "slash_gm"):
             return False, None
-        if meth_low and meth_low not in ("slashcmd", "run_gm_slash"):
+        if meth_low not in ("slashcmd", "run_gm_slash"):
             return False, None
 
         slash_cmd = str(ctx.get("slash_command") or "").strip()
         if not slash_cmd or not slash_cmd.startswith("/") or slash_cmd == "/":
             return False, None
-        parts = slash_cmd[1:].split()
-        if not parts:
+        inv = cls._parse_slash_invocation(slash_cmd)
+        if inv is None or not inv[0]:
             return False, None
-        cmd_head_low = parts[0].strip().lower()
-        arg_tokens = parts[1:]
+        raw_head, had_ws, arg_tokens = inv
+        cmd_head_low = raw_head.lower()
+
+        role_val = cls._coerce_nonneg_int(sess.get("role"))
+        req_role = cls._required_slash_role(slash_cmd)
+        if role_val is None or (role_val & req_role) == 0:
+            return False, None
 
         reason_val = ctx["dict_vals"].get("reason")
         if str(ctx.get("raw_ue_key") or "").lower() == "slasherror" and not isinstance(reason_val, str):
             return False, None
 
-        invalidity = cls._classify_slash_args_invalidity(cmd_head_low, arg_tokens)
+        invalidity = cls._classify_slash_args_invalidity(
+            cmd_head_low,
+            arg_tokens,
+            had_ws=had_ws,
+            caller_cid=char_id,
+        )
         if invalidity is not True:
             return False, None
 
