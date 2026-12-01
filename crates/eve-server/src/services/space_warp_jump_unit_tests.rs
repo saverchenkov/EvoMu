@@ -7996,3 +7996,431 @@ async fn stargate_jump_records_session_arrival_jump_wake_reason_and_rolls_back_o
     assert!(old_h.get_ball_snapshot(ship_fail_id).await.unwrap().is_some());
     assert!(ctx_fail.systems.get_handle(gate.to_solar_system_id).is_none());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cmd_stargate_jump_on_item_change_parity_with_delta_projection() {
+    use crate::router::delta_projection::{DefaultDeltaProjection, DeltaProjectionInput};
+    use eve_db::ChangeSet;
+    use std::collections::BTreeSet;
+
+    let ctx = test_ctx();
+    let jita_sys = 30_000_142_u32;
+    let perim_sys = 30_000_144_u32;
+    let gate = ctx
+        .sde
+        .jumps
+        .values()
+        .find(|j| j.from_solar_system_id == jita_sys && j.to_solar_system_id == perim_sys)
+        .cloned()
+        .expect("Jita -> Perimeter stargate must exist in SDE");
+
+    let char_id = 90_000_001_i64;
+    let ship_id = 895_951_i64;
+    let cargo_id = 895_952_i64;
+    spawn_ship_in_space(&ctx, char_id, ship_id, 587, gate.from_solar_system_id, gate.position);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            cargo_id,
+            InventoryItemRecord {
+                item_id: cargo_id,
+                type_id: 34,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::Cargo,
+                quantity: 10,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+    });
+
+    let mut sess = SessionState::new(70_951);
+    mark_char_online(&ctx, &mut sess, char_id);
+    sess.character_id = Some(char_id);
+    sess.ship_id = Some(ship_id);
+    sess.solar_system_id = Some(gate.from_solar_system_id);
+    let beyonce_id = ctx
+        .bind_object(&sess, "beyonce", i64::from(gate.from_solar_system_id))
+        .expect("bind beyonce");
+    let _drained_setup = ctx.drain_notifications_for_char(char_id);
+
+    let before_snap = ctx.db.with_snapshot(|s| s.clone());
+    let kw = HashMap::new();
+    let args = [PyRep::Integer(gate.stargate_id)];
+    let jump_reply = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "beyonce",
+            Some(beyonce_id),
+            "CmdStargateJump",
+            &args,
+            &kw,
+            None,
+        )
+        .await
+        .expect("beyonce.CmdStargateJump must succeed");
+    assert_ne!(jump_reply, PyRep::None);
+
+    let after_snap = ctx.db.with_snapshot(|s| s.clone());
+    assert_eq!(sess.solar_system_id, Some(perim_sys));
+    assert_eq!(after_snap.characters[&char_id].solar_system_id, perim_sys);
+    assert_eq!(after_snap.characters[&char_id].station_id, None);
+    assert_eq!(after_snap.items[&ship_id].location_id, i64::from(perim_sys));
+    assert_eq!(after_snap.items[&cargo_id].location_id, ship_id);
+
+    // Live CmdStargateJump suppresses active-ship OnItemChange on the scene transition; V24
+    // `invCache`/`godma` invalidate and re-prime via `ProcessSessionChange` + `dogmaLM.GetAllInfo`.
+    let live_notifs = ctx.drain_notifications_for_char(char_id);
+    let live_item_notifs: Vec<_> = live_notifs
+        .iter()
+        .filter(|n| n.event == "OnItemChange" || n.event == "OnBlueprintsUpdated")
+        .collect();
+    assert!(
+        live_item_notifs.is_empty(),
+        "CmdStargateJump must not emit active-ship OnItemChange (#931, #1619), got: {live_item_notifs:?}"
+    );
+
+    // DefaultDeltaProjection over the exact pre/post jump snapshot must match live behavior with
+    // 0 `projected_only` OnItemChange / OnBlueprintsUpdated notifications (#1619).
+    let changes = ChangeSet::diff(1, &before_snap, &after_snap);
+    let proj_input = DeltaProjectionInput::new(
+        Some(&before_snap),
+        &after_snap,
+        &changes,
+        &ctx.sde,
+        ctx.now_unix(),
+    );
+    let projected_items_only: Vec<_> = DefaultDeltaProjection::items_only()
+        .project_to_vec(&proj_input)
+        .into_iter()
+        .filter(|n| n.event == "OnItemChange" || n.event == "OnBlueprintsUpdated")
+        .collect();
+    assert!(
+        projected_items_only.is_empty(),
+        "DefaultDeltaProjection::items_only must emit 0 OnItemChange on CmdStargateJump (0 projected_only), got: {projected_items_only:?}"
+    );
+
+    let projected_default: Vec<_> = DefaultDeltaProjection::new()
+        .project_to_vec(&proj_input)
+        .into_iter()
+        .filter(|n| n.event == "OnItemChange" || n.event == "OnBlueprintsUpdated")
+        .collect();
+    assert!(
+        projected_default.is_empty(),
+        "DefaultDeltaProjection::new must emit 0 OnItemChange on CmdStargateJump, got: {projected_default:?}"
+    );
+
+    let online_chars: BTreeSet<i64> = [char_id].into_iter().collect();
+    let resolved =
+        DefaultDeltaProjection::items_only().project_and_resolve(&proj_input, &online_chars);
+    assert!(
+        resolved.is_empty(),
+        "project_and_resolve must emit 0 item notifications for jumping character, got: {resolved:?}"
+    );
+}
+
+#[test]
+fn delta_projection_suppresses_scene_transitions_and_preserves_non_transition_targets() {
+    use crate::router::delta_projection::{
+        DefaultDeltaProjection, DeltaProjectionInput, ProjectedTarget,
+    };
+    use eve_db::{ChangeSet, CorporationRecord};
+    use std::collections::BTreeSet;
+
+    let ctx = test_ctx();
+    let char_a = 90_000_001_i64;
+    let char_b = 90_000_002_i64;
+    let corp_id = 98_000_991_i64;
+    let jita_sys = 30_000_142_u32;
+    let perim_sys = 30_000_144_u32;
+    let station_id = 60_003_760_i64;
+    let ship_a_id = 895_961_i64;
+    let ship_b_id = 895_962_i64;
+    let personal_bp_id = 895_963_i64;
+    let corp_item_id = 895_964_i64;
+    let corp_bp_id = 895_965_i64;
+    let xfer_item_id = 895_966_i64;
+    let static_cargo_id = 895_967_i64;
+    let bp_type_id = *ctx
+        .sde
+        .blueprints
+        .keys()
+        .next()
+        .expect("SDE must contain at least one blueprint type");
+
+    let base_snap = {
+        let mut snap = ctx.db.with_snapshot(|s| s.clone());
+        let mut ch_b = snap.characters[&char_a].clone();
+        ch_b.character_id = char_b;
+        ch_b.name = "Stationary Pilot".into();
+        ch_b.corporation_id = corp_id;
+        ch_b.solar_system_id = jita_sys;
+        ch_b.station_id = Some(station_id);
+        ch_b.structure_id = None;
+        snap.characters.insert(char_b, ch_b);
+
+        if let Some(ch_a) = snap.characters.get_mut(&char_a) {
+            ch_a.corporation_id = corp_id;
+            ch_a.active_ship_id = ship_a_id;
+            ch_a.solar_system_id = jita_sys;
+            ch_a.station_id = None;
+            ch_a.structure_id = None;
+        }
+
+        let mut corp = CorporationRecord::new(corp_id, "Gate Parity Corp", "GPC", char_a);
+        corp.members.insert(char_a);
+        corp.members.insert(char_b);
+        snap.corporations.insert(corp_id, corp);
+
+        snap.items.insert(
+            ship_a_id,
+            InventoryItemRecord {
+                item_id: ship_a_id,
+                type_id: 587,
+                owner_id: char_a,
+                location_id: i64::from(jita_sys),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            ship_b_id,
+            InventoryItemRecord {
+                item_id: ship_b_id,
+                type_id: 587,
+                owner_id: char_a,
+                location_id: station_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            personal_bp_id,
+            InventoryItemRecord {
+                item_id: personal_bp_id,
+                type_id: bp_type_id,
+                owner_id: char_a,
+                location_id: station_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            corp_item_id,
+            InventoryItemRecord {
+                item_id: corp_item_id,
+                type_id: 34,
+                owner_id: corp_id,
+                location_id: station_id,
+                flag: InventoryFlag::CorpSAG1,
+                quantity: 100,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            corp_bp_id,
+            InventoryItemRecord {
+                item_id: corp_bp_id,
+                type_id: bp_type_id,
+                owner_id: corp_id,
+                location_id: station_id,
+                flag: InventoryFlag::CorpSAG1,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            xfer_item_id,
+            InventoryItemRecord {
+                item_id: xfer_item_id,
+                type_id: 34,
+                owner_id: char_a,
+                location_id: station_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 50,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            static_cargo_id,
+            InventoryItemRecord {
+                item_id: static_cargo_id,
+                type_id: 34,
+                owner_id: char_b,
+                location_id: station_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 25,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+        snap
+    };
+
+    let now_unix = ctx.now_unix();
+    let online_both: BTreeSet<i64> = [char_a, char_b].into_iter().collect();
+
+    // 1. Dock, Undock, and in-space active ship switches suppress active-ship OnItemChange.
+    let mut docked_snap = base_snap.clone();
+    {
+        let ch = docked_snap.characters.get_mut(&char_a).unwrap();
+        ch.station_id = Some(station_id);
+        let ship = docked_snap.items.get_mut(&ship_a_id).unwrap();
+        ship.location_id = station_id;
+        ship.flag = InventoryFlag::Hangar;
+        ship.version += 1;
+    }
+    let dock_changes = ChangeSet::diff(1, &base_snap, &docked_snap);
+    let dock_input =
+        DeltaProjectionInput::new(Some(&base_snap), &docked_snap, &dock_changes, &ctx.sde, now_unix);
+    assert!(
+        DefaultDeltaProjection::items_only()
+            .project_to_vec(&dock_input)
+            .is_empty(),
+        "Dock transition must emit 0 projected OnItemChange"
+    );
+
+    let mut undocked_snap = docked_snap.clone();
+    {
+        let ch = undocked_snap.characters.get_mut(&char_a).unwrap();
+        ch.station_id = None;
+        let ship = undocked_snap.items.get_mut(&ship_a_id).unwrap();
+        ship.location_id = i64::from(jita_sys);
+        ship.flag = InventoryFlag::None;
+        ship.version += 1;
+    }
+    let undock_changes = ChangeSet::diff(2, &docked_snap, &undocked_snap);
+    let undock_input = DeltaProjectionInput::new(
+        Some(&docked_snap),
+        &undocked_snap,
+        &undock_changes,
+        &ctx.sde,
+        now_unix,
+    );
+    assert!(
+        DefaultDeltaProjection::items_only()
+            .project_to_vec(&undock_input)
+            .is_empty(),
+        "Undock transition must emit 0 projected OnItemChange"
+    );
+
+    let mut ship_switch_snap = base_snap.clone();
+    {
+        ship_switch_snap
+            .characters
+            .get_mut(&char_a)
+            .unwrap()
+            .active_ship_id = ship_b_id;
+        let ship_b = ship_switch_snap.items.get_mut(&ship_b_id).unwrap();
+        ship_b.location_id = i64::from(jita_sys);
+        ship_b.flag = InventoryFlag::None;
+        ship_b.version += 1;
+    }
+    let switch_changes = ChangeSet::diff(3, &base_snap, &ship_switch_snap);
+    let switch_input = DeltaProjectionInput::new(
+        Some(&base_snap),
+        &ship_switch_snap,
+        &switch_changes,
+        &ctx.sde,
+        now_unix,
+    );
+    assert!(
+        DefaultDeltaProjection::items_only()
+            .project_to_vec(&switch_input)
+            .is_empty(),
+        "In-space active_ship_id switch must emit 0 projected OnItemChange"
+    );
+
+    // 2. Stargate jump (`solar_system -> solar_system`) suppresses jumping `char_a`'s item and BP
+    //    notifications, preserves `OnItemChange` for stationary cross-owner recipient `char_b`,
+    //    and in `project_and_resolve` filters jumping `char_a` out of corp-target delivery.
+    let mut jump_combo_snap = base_snap.clone();
+    {
+        let ch = jump_combo_snap.characters.get_mut(&char_a).unwrap();
+        ch.solar_system_id = perim_sys;
+        let ship = jump_combo_snap.items.get_mut(&ship_a_id).unwrap();
+        ship.location_id = i64::from(perim_sys);
+        ship.version += 1;
+
+        let pbp = jump_combo_snap.items.get_mut(&personal_bp_id).unwrap();
+        pbp.blueprint_runs_remaining = Some(9);
+        pbp.version += 1;
+
+        let xfer = jump_combo_snap.items.get_mut(&xfer_item_id).unwrap();
+        xfer.owner_id = char_b;
+        xfer.version += 1;
+
+        let ci = jump_combo_snap.items.get_mut(&corp_item_id).unwrap();
+        ci.quantity = 120;
+        ci.version += 1;
+
+        let cbp = jump_combo_snap.items.get_mut(&corp_bp_id).unwrap();
+        cbp.blueprint_runs_remaining = Some(7);
+        cbp.version += 1;
+    }
+    let combo_changes = ChangeSet::diff(4, &base_snap, &jump_combo_snap);
+    let combo_input = DeltaProjectionInput::new(
+        Some(&base_snap),
+        &jump_combo_snap,
+        &combo_changes,
+        &ctx.sde,
+        now_unix,
+    );
+    let combo_projected = DefaultDeltaProjection::items_only().project_to_vec(&combo_input);
+    assert!(
+        !combo_projected
+            .iter()
+            .any(|n| n.target == ProjectedTarget::Character(char_a)),
+        "Transitioning char_a must receive 0 Character-scoped item/BP projections: {combo_projected:?}"
+    );
+    assert!(
+        combo_projected
+            .iter()
+            .any(|n| n.event == "OnItemChange" && n.target == ProjectedTarget::Character(char_b)),
+        "Stationary cross-owner recipient char_b must still receive OnItemChange: {combo_projected:?}"
+    );
+    let combo_resolved =
+        DefaultDeltaProjection::items_only().project_and_resolve(&combo_input, &online_both);
+    assert!(
+        !combo_resolved.iter().any(|r| r.recipient_char_id == char_a),
+        "project_and_resolve must suppress item/BP deltas for jumping char_a: {combo_resolved:?}"
+    );
+    assert!(
+        combo_resolved
+            .iter()
+            .any(|r| r.recipient_char_id == char_b && r.event == "OnItemChange")
+            && combo_resolved
+                .iter()
+                .any(|r| r.recipient_char_id == char_b && r.event == "OnBlueprintsUpdated"),
+        "Stationary corp member char_b must still receive OnItemChange and OnBlueprintsUpdated: {combo_resolved:?}"
+    );
+
+    // 3. Control: non-transition item delta still projects `OnItemChange` normally.
+    let mut static_move_snap = base_snap.clone();
+    {
+        let cargo = static_move_snap.items.get_mut(&static_cargo_id).unwrap();
+        cargo.quantity = 30;
+        cargo.version += 1;
+    }
+    let static_changes = ChangeSet::diff(5, &base_snap, &static_move_snap);
+    let static_input = DeltaProjectionInput::new(
+        Some(&base_snap),
+        &static_move_snap,
+        &static_changes,
+        &ctx.sde,
+        now_unix,
+    );
+    let static_projected = DefaultDeltaProjection::items_only().project_to_vec(&static_input);
+    assert_eq!(static_projected.len(), 1);
+    assert_eq!(static_projected[0].event, "OnItemChange");
+    assert_eq!(static_projected[0].target, ProjectedTarget::Character(char_b));
+}

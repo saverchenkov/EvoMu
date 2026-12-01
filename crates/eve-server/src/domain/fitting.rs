@@ -12,6 +12,7 @@ use crate::domain::DomainError;
 use crate::router::ServerContext;
 use eve_db::{InventoryFlag, InventoryItemRecord, WorldStateSnapshot};
 use eve_dogma::ShipFittingEngine;
+use eve_sde::classification::{classify_slot_flag, SlotKind};
 use eve_sde::{InvType, SdeRegistry};
 use std::collections::HashSet;
 
@@ -56,15 +57,44 @@ pub struct MintAndFitOutcome {
     pub ship_category_id: u32,
 }
 
-/// Returns `true` for low/med/high/rig/subsystem/service fitting slot flags (`11..=34 | 92..=94 |
-/// 125..=132 | 164..=171`).
+const SERVICE_SLOT_FLAGS: [InventoryFlag; 8] = [
+    InventoryFlag::ServiceSlot0,
+    InventoryFlag::ServiceSlot1,
+    InventoryFlag::ServiceSlot2,
+    InventoryFlag::ServiceSlot3,
+    InventoryFlag::ServiceSlot4,
+    InventoryFlag::ServiceSlot5,
+    InventoryFlag::ServiceSlot6,
+    InventoryFlag::ServiceSlot7,
+];
+
+/// Returns `true` for low/med/high/rig/subsystem/service fitting rack slot flags.
 pub fn is_fitting_slot_flag(flag: InventoryFlag) -> bool {
-    matches!(flag as u16, 11..=34 | 92..=94 | 125..=132 | 164..=171)
+    classify_slot_flag(flag as u16).is_rack_slot()
 }
 
-/// Returns `true` for ship-hull module/subsystem fitting slot flags (`11..=34 | 92..=94 | 125..=132`).
+/// Returns `true` for ship-hull module/rig/subsystem fitting slot flags.
 pub fn is_ship_fitting_slot_flag(flag: InventoryFlag) -> bool {
-    matches!(flag as u16, 11..=34 | 92..=94 | 125..=132)
+    matches!(
+        classify_slot_flag(flag as u16),
+        SlotKind::Low | SlotKind::Med | SlotKind::High | SlotKind::Rig | SlotKind::Subsystem
+    )
+}
+
+/// Returns `true` for structure module/rig/service fitting slot flags.
+pub fn is_structure_fitting_slot_flag(flag: InventoryFlag) -> bool {
+    matches!(
+        classify_slot_flag(flag as u16),
+        SlotKind::Low | SlotKind::Med | SlotKind::High | SlotKind::Rig | SlotKind::Service
+    )
+}
+
+/// Returns `true` for ship low/med/high module or subsystem slot flags (excluding rigs and services).
+pub fn is_ship_module_or_subsystem_slot_flag(flag: InventoryFlag) -> bool {
+    matches!(
+        classify_slot_flag(flag as u16),
+        SlotKind::Low | SlotKind::Med | SlotKind::High | SlotKind::Subsystem
+    )
 }
 
 /// Returns ordered candidate fitting slot flags inferred from `mod_type` dogma slot effects
@@ -124,7 +154,7 @@ pub fn candidate_fitting_flags_for_type(mod_type: &InvType) -> Vec<InventoryFlag
             ]
         }
     } else if effects.contains(&6306) {
-        (164_u16..=171).map(InventoryFlag::from_u16).collect()
+        SERVICE_SLOT_FLAGS.to_vec()
     } else {
         Vec::new()
     }
@@ -191,7 +221,7 @@ pub fn validate_and_select_fit_slot(
     }
     if ship_cat_id == 6 && mod_type.category_id == 8 {
         return match explicit_flag {
-            Some(ef) if matches!(ef as u16, 11..=34) => Ok(ef),
+            Some(ef) if eve_dogma::is_toggleable_module_slot_flag(ef as u16) => Ok(ef),
             _ => Err(fit_slot_validation_error(format!(
                 "Charge type {type_id} ({}) requires an explicit module slot or Cargo flag",
                 mod_type.name
@@ -207,12 +237,12 @@ pub fn validate_and_select_fit_slot(
         }
         if let Some(ef) = explicit_flag {
             let raw = ef as u16;
-            let slot_matches = match raw {
-                11..=18 => effects.contains(&11),
-                19..=26 => effects.contains(&13),
-                27..=34 => effects.contains(&12),
-                92..=94 => effects.contains(&2663),
-                125..=132 => mod_type.category_id == 32 || effects.contains(&3772),
+            let slot_matches = match classify_slot_flag(raw) {
+                SlotKind::Low => effects.contains(&11),
+                SlotKind::Med => effects.contains(&13),
+                SlotKind::High => effects.contains(&12),
+                SlotKind::Rig => effects.contains(&2663),
+                SlotKind::Subsystem => mod_type.category_id == 32 || effects.contains(&3772),
                 _ => false,
             };
             if !slot_matches {
@@ -255,7 +285,7 @@ pub fn validate_and_select_fit_slot(
     }
     if ship_cat_id == 65 && mod_type.category_id == 66 && has_structure_slot_effect {
         if let Some(ef) = explicit_flag {
-            if !matches!(ef as u16, 11..=34 | 92..=94 | 164..=171) {
+            if !is_structure_fitting_slot_flag(ef) {
                 return Err(fit_slot_validation_error(format!(
                     "Structure module type {type_id} is incompatible with slot flag {}",
                     ef as u16
@@ -264,10 +294,11 @@ pub fn validate_and_select_fit_slot(
             return Ok(ef);
         }
         if effects.contains(&6306) {
-            return Ok((164_u16..=171)
-                .map(InventoryFlag::from_u16)
+            return Ok(SERVICE_SLOT_FLAGS
+                .iter()
+                .copied()
                 .find(|f| !occupied_flags.contains(f))
-                .unwrap_or_else(|| InventoryFlag::from_u16(164)));
+                .unwrap_or(InventoryFlag::ServiceSlot0));
         }
         return Ok(candidate_flags
             .iter()
@@ -468,6 +499,14 @@ mod tests {
 
         assert!(is_ship_fitting_slot_flag(InventoryFlag::SubSystemSlot4));
         assert!(!is_ship_fitting_slot_flag(InventoryFlag::ServiceSlot0));
+        assert!(is_structure_fitting_slot_flag(InventoryFlag::LoSlot0));
+        assert!(is_structure_fitting_slot_flag(InventoryFlag::RigSlot2));
+        assert!(is_structure_fitting_slot_flag(InventoryFlag::ServiceSlot7));
+        assert!(!is_structure_fitting_slot_flag(InventoryFlag::SubSystemSlot0));
+        assert!(is_ship_module_or_subsystem_slot_flag(InventoryFlag::HiSlot0));
+        assert!(is_ship_module_or_subsystem_slot_flag(InventoryFlag::SubSystemSlot4));
+        assert!(!is_ship_module_or_subsystem_slot_flag(InventoryFlag::RigSlot0));
+        assert!(!is_ship_module_or_subsystem_slot_flag(InventoryFlag::ServiceSlot0));
 
         let ctx = test_ctx();
         assert_eq!(

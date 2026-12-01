@@ -19,7 +19,6 @@ use crate::services::combat_crimewatch::{
     char_drone_settings, char_safety_level, char_safety_level_in_snap, flush_combat_runtime_to_db,
     set_char_drone_settings, set_char_safety_level, with_combat_ephemeral,
     with_mut_combat_ephemeral, CombatRuntimeState, DroneBehaviorSettings, SafetyLevel,
-    SelfDestructCountdown,
 };
 use crate::services::fighter_test_helpers;
 use crate::services::mining_cycle::{ActiveMiningCycle, MiningKind};
@@ -255,17 +254,20 @@ async fn sqlite_restart_preserves_server_context_combat_and_quasar_runtime_state
             cw.tsb_self_penalty_until.insert(ship_id, 1_700_000_300);
             cw.record_destroyed_item_id(888_777_666);
         });
-        with_mut_combat_ephemeral(&ctx, |st| {
-            st.self_destruct_countdowns.insert(
+        ctx.db.with_mut_snapshot(|snap| {
+            let st = snap.sp6_lifecycle.as_inner_mut();
+            st.self_destructs.insert(
                 ship_id,
-                SelfDestructCountdown {
+                eve_db::SelfDestructPersistedEntry {
                     ship_id,
                     char_id: cid,
                     solar_system_id: sys_id,
                     started_unix: 1_700_000_000,
                     detonate_at_unix: 1_700_000_120,
+                    sim_remaining_secs: Some(72.5),
                 },
             );
+            st.self_destruct_generations.insert(ship_id, 3);
         });
         flush_combat_runtime_to_db(&ctx);
         set_char_safety_level(&ctx, cid, SafetyLevel::Red);
@@ -458,12 +460,17 @@ async fn sqlite_restart_preserves_server_context_combat_and_quasar_runtime_state
             );
             assert!(cw.is_recently_destroyed_item_id(888_777_666));
         });
-        with_combat_ephemeral(&ctx2, |st| {
+        db2.with_snapshot(|snap| {
+            let sd = snap
+                .sp6_lifecycle
+                .self_destructs
+                .get(&ship_id)
+                .expect("running self-destruct countdown survives save and reload");
+            assert_eq!(sd.detonate_at_unix, 1_700_000_120);
+            assert_eq!(sd.sim_remaining_secs, Some(72.5));
             assert_eq!(
-                st.self_destruct_countdowns
-                    .get(&ship_id)
-                    .map(|s| s.detonate_at_unix),
-                Some(1_700_000_120)
+                snap.sp6_lifecycle.self_destruct_generations.get(&ship_id).copied(),
+                Some(3)
             );
         });
         assert_eq!(
@@ -835,18 +842,20 @@ fn combat_runtime_rehydrates_on_mut_snapshot_without_clobbering_unflushed_npcs()
     // Simulate an unflushed RAM-only extended runtime mutation alongside an unrelated
     // `with_mut_snapshot` update (e.g., `next_entity_id`), then a direct snapshot mutation
     // updating `bounty_hunter_claimed` (as occurs during whole-snapshot reload / clone).
-    let gen_key = i64::from(sys_id);
     ctx.combat_ephemeral
         .write()
         .unwrap()
-        .self_destruct_generations
-        .insert(gen_key, 250);
+        .npc_scrambled_ships
+        .insert(sys_id, std::collections::HashSet::from([250]));
 
     db.with_mut_snapshot(|snap| {
         snap.next_entity_id += 1;
     });
     with_combat_ephemeral(&ctx, |st| {
-        assert_eq!(st.self_destruct_generations.get(&gen_key), Some(&250));
+        assert_eq!(
+            st.npc_scrambled_ships.get(&sys_id).cloned(),
+            Some(std::collections::HashSet::from([250]))
+        );
     });
 
     db.with_mut_snapshot(|snap| {
@@ -862,10 +871,14 @@ fn combat_runtime_rehydrates_on_mut_snapshot_without_clobbering_unflushed_npcs()
     );
     with_combat_ephemeral(&ctx, |st| {
         // Core snapshot sync must not clobber unflushed RAM extended state when `extended_runtime_json` is unchanged.
-        assert_eq!(st.self_destruct_generations.get(&gen_key), Some(&250));
+        assert_eq!(
+            st.npc_scrambled_ships.get(&sys_id).cloned(),
+            Some(std::collections::HashSet::from([250]))
+        );
     });
     with_mut_combat_ephemeral(&ctx, |st| {
-        st.self_destruct_generations.insert(gen_key, 300);
+        st.npc_scrambled_ships
+            .insert(sys_id, std::collections::HashSet::from([300]));
     });
     flush_combat_runtime_to_db(&ctx);
     db.with_snapshot(|snap| {
@@ -893,14 +906,19 @@ fn combat_runtime_rehydrates_on_mut_snapshot_without_clobbering_unflushed_npcs()
 
     // When `extended_runtime_json` itself changes in `with_mut_snapshot`, full rehydration runs.
     let mut replacement = CombatRuntimeState::default();
-    replacement.self_destruct_generations.insert(gen_key, 750);
+    replacement
+        .npc_scrambled_ships
+        .insert(sys_id, std::collections::HashSet::from([750]));
     let replacement_persisted = replacement.to_persisted();
     db.with_mut_snapshot(|snap| {
         snap.combat_crimewatch_state.extended_runtime_json =
             replacement_persisted.extended_runtime_json.clone();
     });
     with_combat_ephemeral(&ctx, |st| {
-        assert_eq!(st.self_destruct_generations.get(&gen_key), Some(&750));
+        assert_eq!(
+            st.npc_scrambled_ships.get(&sys_id).cloned(),
+            Some(std::collections::HashSet::from([750]))
+        );
     });
 }
 

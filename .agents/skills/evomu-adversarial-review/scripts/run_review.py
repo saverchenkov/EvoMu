@@ -1834,6 +1834,56 @@ def _partition_red_main_failures(observed_failing_names, known_failed_tests):
     return new_failures, preexisting
 
 
+def _extract_subtracted_red_main_tests(test_meta):
+    """Return mechanically verified subtracted known-red-main test names ONLY when
+    `red_main_subtracted` is True and `new_failures` is empty."""
+    if isinstance(test_meta, str):
+        try:
+            test_meta = json.loads(test_meta)
+        except Exception:  # noqa: BLE001
+            return ()
+    if not isinstance(test_meta, dict):
+        return ()
+    if test_meta.get("red_main_subtracted") is not True:
+        return ()
+    if test_meta.get("new_failures"):
+        return ()
+    tests = test_meta.get("preexisting_red_main_tests") or ()
+    if not isinstance(tests, (list, tuple)):
+        return ()
+    return tuple(str(t).strip() for t in tests if str(t).strip())
+
+
+def _preview_subtracted_red_main(root, base, head, text, tm, unclosed_rows=(), final_run=False, state_path=None):
+    """Read-only preview of whether all failures in `text`/`tm` qualify for guarded
+    known-red-main subtraction. Returns `(p0_issue, preexisting_tests)` or `None`."""
+    if (
+        final_run
+        or unclosed_rows
+        or not isinstance(tm, dict)
+        or tm.get("killed")
+        or tm.get("santa_blocks", 0) != 0
+        or tm.get("non_test_failure")
+        or tm.get("infra_error")
+    ):
+        return None
+    failed_count = int(tm.get("failed", 0) or 0)
+    if failed_count <= 0:
+        return None
+    raw_failing = re.findall(r"^test (\S+) \.\.\. FAILED", text or "", re.M)
+    raw_failing += re.findall(r"^(?:FAIL|ERROR): (\S+)", text or "", re.M)
+    failing_names = list(dict.fromkeys(raw_failing))
+    if len(raw_failing) < failed_count or not failing_names:
+        return None
+    red_main = _load_eligible_red_main_state(root, base, head, state_path=state_path)
+    if not red_main:
+        return None
+    new_failures, preexisting_red_main = _partition_red_main_failures(failing_names, red_main["failed_tests"])
+    if not new_failures and preexisting_red_main:
+        return red_main["p0_issue"], tuple(preexisting_red_main)
+    return None
+
+
 def _evaluate_post_review_test_gate(
     root, base, head, ctx, text, tm, verdict, so, unclosed_rows=(), final_run=False, state_path=None
 ):
@@ -2441,9 +2491,10 @@ def code_patch_id(root, commit):
 
 
 _TEST_REGRESSION_RE = re.compile(
-    r"\b(?:flaky|flake|flakiness|now\s+fails?|breaks?\s+existing\s+test|"
+    r"(?:\b(?:flaky|flake|flakiness|now\s+fails?|breaks?\s+existing\s+test|"
+    r"failing\s+tests?|"
     r"existing\s+tests?\b[^.\n]{0,60}\b(?:fail|fails|failing|flaky|broke|broken)|"
-    r"tests?\s+(?:is|are)\s+(?:now\s+)?(?:flaky|failing))\b",
+    r"tests?\s+(?:is|are)\s+(?:now\s+)?(?:flaky|failing))\b|\.\.\.\s+FAILED\b)",
     re.I,
 )
 _EVIDENCE_PATH_RE = re.compile(r"([A-Za-z0-9_./\-]+\.(?:rs|py|md|toml|json|sql|sh|proto|txt))\b")
@@ -2452,6 +2503,116 @@ _EVIDENCE_PATH_RE = re.compile(r"([A-Za-z0-9_./\-]+\.(?:rs|py|md|toml|json|sql|s
 def _is_test_regression_finding(finding):
     blob = " ".join(str(finding.get(k, "") or "") for k in ("title", "evidence", "fix"))
     return bool(_TEST_REGRESSION_RE.search(blob))
+
+
+_FAILED_TEST_LINE_RE = re.compile(
+    r"(?:^|[\s`\"'(])(?:test\s+)?([A-Za-z0-9_]+(?:::[A-Za-z0-9_]+)*)\s+\.\.\.\s+FAILED\b"
+)
+_PY_FAILED_TEST_RE = re.compile(
+    r"(?:^|[\s`\"'(])(?:FAIL|ERROR):\s+([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*)"
+)
+_QUALIFIED_LOWER_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_:])([a-z][A-Za-z0-9_]*(?:::[A-Za-z0-9_]+)+)(?![A-Za-z0-9_:])"
+)
+_BACKTICK_TEST_FN_RE = re.compile(r"`(test_[A-Za-z0-9_]+)`")
+_NAMED_TEST_LIST_RE = re.compile(
+    r"\b(?:flaky|failing|failed|broken|existing|pre-existing)\s+tests?\s+"
+    r"(`?[A-Za-z0-9_]+(?:::[A-Za-z0-9_]+)*`?(?:\s*(?:,|and|&)\s*`?[A-Za-z0-9_]+(?:::[A-Za-z0-9_]+)*`?)*)",
+    re.I,
+)
+_TEST_LIST_STOPWORDS = frozenset({
+    "in", "on", "of", "at", "for", "due", "to", "from", "when", "while", "with", "is", "are",
+    "was", "were", "now", "has", "have", "still", "also", "only", "that", "this", "the", "a",
+    "an", "by", "as", "because", "after", "before", "during", "under", "into", "suite", "case",
+    "cases", "failure", "failures", "regression", "regressions", "run", "runs", "gate", "output",
+    "clock", "harness", "file", "line", "and", "or", "not", "no", "all", "but", "it", "they",
+})
+
+
+def _matches_subtracted_test_token(candidate, subtracted):
+    """True iff `candidate` matches a mechanically subtracted known-red-main test by full name,
+    `::`/`.`-bounded suffix, or exact leaf test name."""
+    cand = str(candidate or "").strip().strip("`\"'.,;:()[]{}")
+    if not cand:
+        return False
+    if _matches_known_red_main(cand, subtracted):
+        return True
+    if "::" not in cand and "." not in cand:
+        for t in subtracted:
+            leaf = t.rsplit("::", 1)[-1] if "::" in t else t.rsplit(".", 1)[-1]
+            if cand == leaf:
+                return True
+    elif "." in cand and "::" not in cand:
+        for t in subtracted:
+            if cand == t or ("." in t and t.endswith("." + cand)):
+                return True
+    return False
+
+
+def _finding_matches_only_subtracted_red_main(finding, subtracted_red_main_tests):
+    """Return True ONLY when `subtracted_red_main_tests` is non-empty, `finding` explicitly cites
+    at least one mechanically subtracted known-red-main test (full path, `::`-suffix, or exact leaf
+    token), AND does NOT cite any non-subtracted test failure."""
+    subtracted = tuple(str(t).strip() for t in (subtracted_red_main_tests or ()) if str(t).strip())
+    if not subtracted:
+        return False
+    title = str(finding.get("title", "") or "")
+    evidence = str(finding.get("evidence", "") or "")
+    fix = str(finding.get("fix", "") or "")
+    blob = " ".join((title, evidence, fix))
+
+    # 1. Positive match: at least one subtracted test (full path, :: suffix, or exact leaf) must appear.
+    allowed_tokens = set()
+    for t in subtracted:
+        allowed_tokens.add(t)
+        if "::" in t:
+            parts = t.split("::")
+            for i in range(1, len(parts)):
+                allowed_tokens.add("::".join(parts[i:]))
+        elif "." in t:
+            parts = t.split(".")
+            for i in range(1, len(parts)):
+                allowed_tokens.add(".".join(parts[i:]))
+    if not any(
+        re.search(r"(?<![A-Za-z0-9_])" + re.escape(tok) + r"(?![A-Za-z0-9_])", blob)
+        for tok in allowed_tokens
+    ):
+        return False
+
+    # 2. Negative guard: every explicitly cited test failure / test name across title, evidence,
+    #    and fix must be accounted for in `subtracted` (never exempt a finding that also cites an
+    #    un-subtracted test failure).
+    check_text = "\n".join((title, evidence, fix))
+    cited_tests = []
+    cited_tests.extend(_FAILED_TEST_LINE_RE.findall(check_text))
+    cited_tests.extend(_PY_FAILED_TEST_RE.findall(check_text))
+    cited_tests.extend(_BACKTICK_TEST_FN_RE.findall(check_text))
+    for qpath in _QUALIFIED_LOWER_PATH_RE.findall(check_text):
+        segs = qpath.split("::")
+        leaf = segs[-1]
+        if (
+            leaf.startswith("test_")
+            or leaf.endswith("_test")
+            or any(s == "tests" or s.endswith("_tests") for s in segs[:-1])
+        ):
+            cited_tests.append(qpath)
+    for m in _NAMED_TEST_LIST_RE.finditer(check_text):
+        raw_list = m.group(1)
+        for part in re.split(r"\s*(?:,|&|\band\b)\s*", raw_list):
+            tok = part.strip().strip("`")
+            if tok and tok.lower() not in _TEST_LIST_STOPWORDS:
+                cited_tests.append(tok)
+    for m in re.finditer(
+        r"`([a-z][A-Za-z0-9_]*(?:::[A-Za-z0-9_]+)*)`\s+(?:is\s+|are\s+)?(?:now\s+)?(?:flaky|failing|failed|fails|broken|panics|panicking)\b",
+        check_text,
+        re.I,
+    ):
+        cited_tests.append(m.group(1))
+
+    for cand in cited_tests:
+        if not _matches_subtracted_test_token(cand, subtracted):
+            return False
+    return True
 
 
 def _finding_touches_changed_files(finding, changed_files):
@@ -2473,14 +2634,15 @@ def _finding_touches_changed_files(finding, changed_files):
     return False
 
 
-def _enforce_verdict_rubric(verdict, so, changed_files=()):
+def _enforce_verdict_rubric(verdict, so, changed_files=(), subtracted_red_main_tests=()):
     """Mechanically enforce PROC-01 verdict rules:
     - Any P0 finding -> FAIL
     - Any FALSE claim -> FAIL
     - Any P1 finding in the branch's own diff (`scope == "own_diff"`, or unspecified scope citing changed
       files / no file) -> FAIL
     - Any finding reporting a flaky/failing existing test (`scope == "existing_test_regression"` or
-      test-regression text) -> FAIL
+      test-regression text) -> FAIL, except a `scope == "pre_existing"` P1 whose test failure citations
+      refer exclusively to mechanically subtracted known-red-main tests (`subtracted_red_main_tests`)
     - PASS_WITH_ISSUES is permitted ONLY for strictly pre-existing P1s outside the branch's own changes."""
     if verdict not in ("PASS", "PASS_WITH_ISSUES"):
         return verdict, []
@@ -2495,7 +2657,11 @@ def _enforce_verdict_rubric(verdict, so, changed_files=()):
         if sev == "P0":
             reasons.append("P0 finding %s" % fid)
         elif sev == "P1":
-            if scope == "existing_test_regression" or _is_test_regression_finding(f):
+            if scope == "existing_test_regression":
+                reasons.append("flaky/failing existing-test finding %s" % fid)
+            elif _is_test_regression_finding(f):
+                if scope == "pre_existing" and _finding_matches_only_subtracted_red_main(f, subtracted_red_main_tests):
+                    continue
                 reasons.append("flaky/failing existing-test finding %s" % fid)
             elif scope == "own_diff":
                 reasons.append("own-diff P1 %s" % fid)
@@ -2685,7 +2851,9 @@ def code_review_verdict(r):
     if r.get("verdict") != "FAIL" or not r.get("report"):
         return None
     try:
-        so = json.load(open(os.path.join(os.path.dirname(r["report"]), "result.json"))).get("structured", {})
+        with open(os.path.join(os.path.dirname(r["report"]), "result.json"), encoding="utf-8") as fh:
+            res_data = json.load(fh)
+        so = res_data.get("structured", {})
     except Exception:  # noqa: BLE001
         return None
     if so.get("verdict") not in CARRY_VERDICTS:
@@ -2695,7 +2863,11 @@ def code_review_verdict(r):
         if not str(f.get("id", "")).startswith("ORCHESTRATOR-")
     ]
     check_so = dict(so, blocking_findings=non_orch)
-    enforced, _ = _enforce_verdict_rubric(so["verdict"], check_so, changed_files=())
+    tsum = (res_data.get("meta") or {}).get("test_summary") or r.get("test_summary")
+    subtracted = _extract_subtracted_red_main_tests(tsum)
+    enforced, _ = _enforce_verdict_rubric(
+        so["verdict"], check_so, changed_files=(), subtracted_red_main_tests=subtracted
+    )
     if enforced not in CARRY_VERDICTS:
         return None
     return enforced
@@ -2770,7 +2942,7 @@ def py2_check(root):
     return "python2 not installed; static check:\n" + ("\n".join(probs) or "no obvious Py3-only constructs")
 
 
-def build_prompt(ctx_dir, has_claims, mode="claims"):
+def build_prompt(ctx_dir, has_claims, mode="claims", subtracted_red_main=None):
     brief = open(GAP_BRIEF if mode == "gap-audit" else BRIEF).read()
     lines = [brief, "\n\n---\n## This run\n",
              "- Context directory (read these first): `%s` (includes `base_freshness.txt`, `increment_size.txt`, `tests.txt`, `diff.patch`)\n" % ctx_dir,
@@ -2791,8 +2963,20 @@ def build_prompt(ctx_dir, has_claims, mode="claims"):
         "code (`scope: \"own_diff\"`), or ANY finding that an existing test is now flaky/failing "
         "(`scope: \"existing_test_regression\"`). Return `PASS_WITH_ISSUES` ONLY for strictly pre-existing P1 issues "
         "outside this branch's own changes (`scope: \"pre_existing\"`). The orchestrator mechanically promotes "
-        "own-diff P1s and existing-test regressions to `FAIL`. Note: `increment_size.txt` is strictly informational "
-        "(there is no file/line cap); never fail a review or raise a finding on diff size.\n",
+        "own-diff P1s and existing-test regressions to `FAIL`. If `tests.txt` includes a pre-existing known-red-main "
+        "test failure that the orchestrator mechanically subtracts (tracked in an open red-main issue, 0 new failures), "
+        "it is already accounted for: do NOT return `FAIL` or `scope: \"existing_test_regression\"` for that subtracted "
+        "test (omit it from `blocking_findings` or mark it `scope: \"pre_existing\"`). Note: `increment_size.txt` is "
+        "strictly informational (there is no file/line cap); never fail a review or raise a finding on diff size.\n"]
+    if mode == "claims" and subtracted_red_main:
+        p0_num, red_tests = subtracted_red_main
+        lines.append(
+            "- KNOWN-RED-MAIN SUBTRACTION ACTIVE (#%d): the orchestrator has mechanically verified that the sole "
+            "failing test(s) in `tests.txt` (%s) are pre-existing known-red-main failures tracked in #%d (0 new "
+            "failures); they are already subtracted — do NOT fail the review or mark them `existing_test_regression`.\n"
+            % (p0_num, ", ".join("`%s`" % t for t in red_tests), p0_num)
+        )
+    lines += [
         "- IMPORTANT (headless mode): any message that contains text without a tool call ends your session. "
         "Work silently: call tools back-to-back with no narration, and emit text only once, as the final JSON.\n",
         "- IMPORTANT: shell/terminal commands are auto-denied in this headless session, and a denied command "
@@ -3395,6 +3579,7 @@ def main():
     test_meta = {"executed": False, "note": "skipped by --skip-tests"}
     pre_test_done_rows = set()
     diff_parity_rows = set()
+    preview_red_main = None
     if a.skip_tests:
         write(os.path.join(ctx, "tests.txt"), "ORCHESTRATOR SUMMARY: tests skipped by --skip-tests (NOT executed)\n")
         parity, parity_md = run_parity(root, sdir, ctx, assume_tests_pass=False)
@@ -3414,6 +3599,18 @@ def main():
                 pre_test_done_rows = set()
         parity, parity_md = run_parity(root, sdir, ctx, assume_tests_pass=False)
         diff_parity_rows = _collect_diff_parity_rows(root, base)
+        ext_real_rows = {}
+        try:
+            with open(os.path.join(ctx, "parity.json"), encoding="utf-8") as fh:
+                ext_real_rows = json.load(fh).get("rows", {})
+        except Exception:  # noqa: BLE001
+            pass
+        ext_unclosed = _compute_unclosed_rows(
+            pre_test_done_rows, ext_real_rows, diff_parity_rows, scoped=bool(ext_meta.get("scoped", True))
+        )
+        preview_red_main = _preview_subtracted_red_main(
+            root, base, head, ext_text, ext_meta, unclosed_rows=ext_unclosed, final_run=False
+        )
         print(
             "[review] ingested external test report (host=%s, verified_sha=%s, base_sha=%s, exit=%d, passed=%d, failed=%d); "
             "parity (executed): %s%% closed (%s/%s rows); %d diff-tagged row(s)"
@@ -3673,7 +3870,12 @@ def main():
                   "continue; new ledger rows land in auditor_rows.json when it finishes, and its report goes "
                   "to .evomu-reviews/latest_gap_audit.md." % os.path.join(run_dir, "gap_background.log"))
             continue
-        prompt = build_prompt(ctx, has_claims, mode)
+        prompt = build_prompt(
+            ctx,
+            has_claims,
+            mode,
+            subtracted_red_main=preview_red_main if mode == "claims" else None,
+        )
         write(os.path.join(run_dir, "%sprompt.md" % prefix), prompt)
         cmd, actual_launcher = reviewer_cmd(prompt, GAP_SCHEMA if mode == "gap-audit" else SCHEMA)
         printable = [c if c != prompt else "<prompt: %s>" % os.path.join(run_dir, "%sprompt.md" % prefix) for c in cmd]
@@ -3713,8 +3915,7 @@ def main():
             verdict, so, conv, model_used = launch_reviewer(cmd, root, sdir, run_dir, tree_before, ts, valid, prefix,
                                                             check_tree=None if test_run is not None else True,
                                                             chain=FINAL_CHAIN if final_run else None)
-            if mode == "claims" and verdict in ("PASS", "PASS_WITH_ISSUES"):
-                verdict, _rubric_reasons = _enforce_verdict_rubric(verdict, so, changed_files=changed_files)
+        subtracted_red_main_tests = ()
         if test_run is not None:
             if verdict not in ("PASS", "PASS_WITH_ISSUES"):
                 print("[review] code review returned %s; waiting for the test run so this report covers both..."
@@ -3759,6 +3960,7 @@ def main():
             verdict, text, tm_eval = _evaluate_post_review_test_gate(
                 root, base, head, ctx, text, tm, verdict, so, unclosed_rows=unclosed_rows, final_run=final_run
             )
+            subtracted_red_main_tests = _extract_subtracted_red_main_tests(tm_eval)
             if text != orig_text:
                 write(os.path.join(ctx, "tests.txt"), text)
             if tm_eval != tm:
@@ -3781,6 +3983,7 @@ def main():
             verdict, eval_text, tm_eval = _evaluate_post_review_test_gate(
                 root, base, head, ctx, ext_text, ext_meta, verdict, so, unclosed_rows=unclosed_rows, final_run=False
             )
+            subtracted_red_main_tests = _extract_subtracted_red_main_tests(tm_eval)
             if eval_text != orig_text:
                 write(os.path.join(ctx, "tests.txt"), eval_text)
             if tm_eval != ext_meta:
@@ -3795,6 +3998,13 @@ def main():
                 write(os.path.join(ctx, "run_meta.json"), json.dumps({
                     "ts": ts, "head": head, "base": base, "tree": tree_before, "test_meta": test_meta,
                     "parity": parity, "base_freshness": freshness, "model": a.model, "effort": a.effort}))
+        if not carry and mode == "claims" and verdict in ("PASS", "PASS_WITH_ISSUES"):
+            verdict, _rubric_reasons = _enforce_verdict_rubric(
+                verdict,
+                so,
+                changed_files=changed_files,
+                subtracted_red_main_tests=subtracted_red_main_tests,
+            )
         if mode == "gap-audit" and verdict in GAP_EXIT:
             added = apply_gap_audit(so, ts)
             so["summary"] = ("[%d new ledger rows appended to auditor_rows.json] " % added) + so.get("summary", "")

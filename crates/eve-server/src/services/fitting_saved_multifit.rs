@@ -395,10 +395,12 @@ pub(crate) async fn handle_ships_and_services(
                 let active_ship_colocated = current_ship
                     .map(|sid| snap.is_ship_colocated_with_character(char_id, sid, current_dock))
                     .unwrap_or(false);
-                let is_fitted_slot = matches!(
-                    target_item.flag as u16,
-                    11..=34 | 87 | 92..=94 | 125..=132 | 158
-                );
+                let is_fitted_slot =
+                    crate::domain::fitting::is_ship_fitting_slot_flag(target_item.flag)
+                        || matches!(
+                            target_item.flag,
+                            InventoryFlag::DroneBay | InventoryFlag::FighterBay
+                        );
                 if is_fitted_slot {
                     return Err(BridgeRpcError {
                         code: "CannotMutateFittedItem".into(),
@@ -723,7 +725,9 @@ pub(crate) async fn handle_ships_and_services(
                             format!("Item {item_id} must be owned by character {char_id} at station {station_id}"),
                         ));
                     }
-                    if matches!(item.flag as u16, 11..=34 | 92..=94 | 125..=132 | 158) {
+                    if crate::domain::fitting::is_ship_fitting_slot_flag(item.flag)
+                        || item.flag == InventoryFlag::FighterBay
+                    {
                         return Err(BridgeRpcError {
                             code: "CanNotUnassembleInThisItemLoc".into(),
                             message: format!("Cannot repackage item {item_id} while it is fitted in slot {:?}", item.flag),
@@ -946,7 +950,9 @@ pub(crate) async fn handle_ships_and_services(
                         ),
                     ));
                 }
-                if matches!(item.flag as u16, 11..=34 | 92..=94 | 125..=132 | 158) {
+                if crate::domain::fitting::is_ship_fitting_slot_flag(item.flag)
+                    || item.flag == InventoryFlag::FighterBay
+                {
                     return Err(BridgeRpcError {
                         code: "CanNotUnassembleInThisItemLoc".into(),
                         message: format!(

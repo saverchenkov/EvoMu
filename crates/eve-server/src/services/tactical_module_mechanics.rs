@@ -14,6 +14,7 @@ use eve_db::{InventoryFlag, InventoryItemRecord, WorldRepository, WorldStateSnap
 use eve_destiny::{Ball, BallId, Ballpark, CombatState, MovementMode, SlimItemMeta};
 use eve_dogma::{FittedModule, ShipFittingEngine};
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::{classify_slot_flag, SlotKind};
 use eve_sde::{attr_ids, InvType, SdeRegistry};
 use glam::DVec3;
 use std::collections::HashMap;
@@ -79,7 +80,7 @@ pub fn validate_module_fitting_constraints(
             .filter(|i| {
                 i.location_id == ship_id
                     && i.item_id != item_id
-                    && matches!(i.flag as u16, 11..=34 | 92..=94 | 125..=132)
+                    && crate::domain::fitting::is_ship_fitting_slot_flag(i.flag)
                     && ctx
                         .sde
                         .types
@@ -756,7 +757,7 @@ pub(crate) fn ship_free_cargo_m3_in_snap(
     }
     for it in snap.items.values().filter(|i| i.location_id == ship_id) {
         let flag_u16 = it.flag as u16;
-        if matches!(flag_u16, 11..=34 | 92..=94 | 125..=132)
+        if crate::domain::fitting::is_ship_fitting_slot_flag(it.flag)
             && sde.types.get(&it.type_id).is_some_and(|t| matches!(t.category_id, 7 | 32))
         {
             let online = snap.module_online_states.get(&it.item_id).copied().unwrap_or(true);
@@ -885,7 +886,7 @@ pub fn evaluate_ship_thermodynamics(
         let mut online_hi_mid_low = 0usize;
         for it in snap.items.values().filter(|i| i.location_id == ship_id) {
             let flag_u16 = it.flag as u16;
-            if !matches!(flag_u16, 11..=34 | 92..=94 | 125..=132) {
+            if !crate::domain::fitting::is_ship_fitting_slot_flag(it.flag) {
                 continue;
             }
             if !sde
@@ -897,7 +898,7 @@ pub fn evaluate_ship_thermodynamics(
             }
             let online = snap.module_online_states.get(&it.item_id).copied().unwrap_or(true);
             let _ = fit.fit_module_with_state(it.item_id, it.type_id, flag_u16, online, sde);
-            if online && (11..=34).contains(&flag_u16) {
+            if online && eve_dogma::is_toggleable_module_slot_flag(flag_u16) {
                 online_hi_mid_low += 1;
             }
         }
@@ -1282,7 +1283,7 @@ pub(crate) fn apply_overheat_rack_and_damage_on_cycle_collecting(
             .get(&cycle.module_id)
             .map(|i| i.flag as u16)
             .unwrap_or(0);
-        if eff_dmg <= 0.0 || !(11..=34).contains(&active_flag) {
+        if eff_dmg <= 0.0 || !eve_dogma::is_toggleable_module_slot_flag(active_flag) {
             return (eff_dmg, active_flag, Vec::new());
         }
         let mut mods: Vec<(i64, u16, f64, f64)> = snap
@@ -1296,12 +1297,10 @@ pub(crate) fn apply_overheat_rack_and_damage_on_cycle_collecting(
                         .map(|t| t.category_id == 7)
                         .unwrap_or(true)
                     && snap.module_online_states.get(&i.item_id).copied().unwrap_or(true)
-                    && match (r_idx, i.flag as u16) {
-                        (0, 27..=34) => true,
-                        (1, 19..=26) => true,
-                        (2, 11..=18) => true,
-                        _ => false,
-                    }
+                    && matches!(
+                        (r_idx, classify_slot_flag(i.flag as u16)),
+                        (0, SlotKind::High) | (1, SlotKind::Med) | (2, SlotKind::Low)
+                    )
             })
             .map(|i| {
                 let default_hp = sde_opt
@@ -1327,7 +1326,7 @@ pub(crate) fn apply_overheat_rack_and_damage_on_cycle_collecting(
         (eff_dmg, active_flag, mods)
     });
 
-    if eff_dmg <= 0.0 || !(11..=34).contains(&active_flag) || rack_mods.is_empty() {
+    if eff_dmg <= 0.0 || !eve_dogma::is_toggleable_module_slot_flag(active_flag) || rack_mods.is_empty() {
         return;
     }
 
