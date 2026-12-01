@@ -503,9 +503,11 @@ SENTINEL_IT_FILTERS = (
 )
 SENTINEL_LIB_FILTER = "macho_listener"
 
-# Always-on surgical historical canaries (user decision 2026-11-20, mined from 49 historical P0 CI breaks):
-# 12 single tests folded into the already-running `eve-server --test it` and `eve-server --lib` binaries
-# (zero extra binary links or SDE loads; excludes slow/flaky tests).
+# Always-on surgical historical canaries (user decision 2026-11-20, mined from 49 historical P0 CI breaks,
+# plus fast host-portable workspace source scanners):
+# 13 single tests folded into the already-running `eve-server --test it` and `eve-server --lib` binaries
+# (zero extra binary links or SDE loads; excludes slow/flaky/tooling-dependent tests such as
+# `system::test_phase_t_t3_*` and `system::test_phase_t_t5_*`).
 SENTINEL_IT_CANARY_TESTS = (
     "features_structure_modules_rpcs::test_b22_overheat_rack_heat_and_damage_propagation",
     "features_daily_challenges::ess_grid_warp_and_module_restrictions::test_b36_ess_grid_warp_and_module_restrictions",
@@ -516,6 +518,7 @@ SENTINEL_IT_CANARY_TESTS = (
     "world_space_exploration::world_features_ext_b::test_corp_member_audit_reinforce_default_and_fleet_handover_formations",
     "combat_npc_crimewatch::test_c3_wrecks_loot_50pct_ownership_killmails_esi_hash_pod_corpse_and_self_destruct",
     "modules_grappler_hull_energizer_and_spool::test_modules_grappler_ehe_mutadaptive_repairer_and_entropic_disintegrator",
+    "system::test_phase_0_s8_transactional_snapshot_mutation_and_no_early_return_err",
 )
 SENTINEL_LIB_CANARY_TESTS = (
     "router::dispatch::dispatch_unit_tests::dispatch_rpc_bind_edges_wal_rollback_and_sov_respawn_triggered",
@@ -941,7 +944,7 @@ def _matches_t6_proto_quasar_file(rel):
 def derive_affected_test_commands(root, base, cargo, head="HEAD"):
     """Derive targeted `cargo test -j 4` (and Python `unittest`) commands covering:
     1. Always-on wire/bootstrap sentinels (`rpc_client_contracts`, `login_space_bootstrap_sequence`,
-       `client_harness`, `--lib macho_listener`) plus 12 always-on surgical historical canaries
+       `client_harness`, `--lib macho_listener`) plus 13 always-on surgical historical/scanner canaries
        (`SENTINEL_IT_CANARY_TESTS`, `SENTINEL_LIB_CANARY_TESTS`) whenever Rust crate files change.
     2. Reverse-import / RPC-service (including core services with `df > 45`, TT-03) / `On*`-notification
        / symbol affected `tests/it/*.rs` (never truncating directly modified `tests/it/*.rs` or `--lib`
