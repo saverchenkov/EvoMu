@@ -1978,7 +1978,6 @@ fn is_structure_bay_or_slot_flag(flag: eve_db::InventoryFlag) -> bool {
             | eve_db::InventoryFlag::SpecializedFuelBay
             | eve_db::InventoryFlag::SpecializedAmmoHold
             | eve_db::InventoryFlag::StructureDeedBay
-            | eve_db::InventoryFlag::QuantumCoreRoom
     ) || (159..=163).contains(&(flag as u16))
 }
 
