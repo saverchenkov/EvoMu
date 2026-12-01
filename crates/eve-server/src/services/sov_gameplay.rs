@@ -2063,7 +2063,7 @@ mod r3_charge_policy_tests {
             .await
             .unwrap_err()
             .code,
-            "StructureDestroyed"
+            "InvalidState"
         );
         ctx.db.with_snapshot(|snap| {
             assert_eq!(snap.structures[&den_id].shield_hp, 5_000.0);
@@ -2097,7 +2097,7 @@ mod r3_charge_policy_tests {
             dispatch_special_structure_attack(
                 &ctx, char_id, dead_den_id, TYPE_MERCENARY_DEN, false, 1_000.0, 81, &[one_round_id],
             ).await.unwrap_err().code,
-            "StructureDestroyed"
+            "InvalidState"
         );
         ctx.db.with_snapshot(|snap| {
             assert_eq!(snap.items[&one_round_id].quantity, 1);

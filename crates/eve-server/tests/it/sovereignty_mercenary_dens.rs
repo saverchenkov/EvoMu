@@ -1888,10 +1888,10 @@ async fn test_sov_anchoring_item_locks_and_posmgr_mercenary_den_guards() {
         );
     });
 
-    // 1. Sov Hub anchoring rejects contract-locked, non-cargo, and unowned items (both by item_id and by type_id).
+    // 1. Sov Hub anchoring rejects contract-locked (`sov_gameplay`), non-cargo & unowned (`structure_lifecycle_rpc`), and missing items (both by item_id and by type_id).
     assert_eq!(rpc_call(&ctx, &mut s_dir, "structureDeployment", "Anchor", &[PyRep::Integer(989_001)]).await.unwrap_err().code, "ItemLocked");
-    assert_eq!(rpc_call(&ctx, &mut s_dir, "structureDeployment", "Anchor", &[PyRep::Integer(989_002)]).await.unwrap_err().code, "InvalidState");
-    assert_eq!(rpc_call(&ctx, &mut s_dir, "structureDeployment", "Anchor", &[PyRep::Integer(989_003)]).await.unwrap_err().code, "OwnershipOrLocationViolation");
+    assert_eq!(rpc_call(&ctx, &mut s_dir, "structureDeployment", "Anchor", &[PyRep::Integer(989_002)]).await.unwrap_err().code, "ItemNotInCargo");
+    assert_eq!(rpc_call(&ctx, &mut s_dir, "structureDeployment", "Anchor", &[PyRep::Integer(989_003)]).await.unwrap_err().code, "ItemOwnershipViolation");
     assert_eq!(rpc_call(&ctx, &mut s_dir, "structureDeployment", "Anchor", &[PyRep::Integer(TYPE_SOVEREIGNTY_HUB as i64)]).await.unwrap_err().code, "NotFound");
 
     // 2. Seed Sov Hub + claim sovereignty; Skyhook anchoring rejects contract-locked, non-cargo, and unowned items.
@@ -1919,8 +1919,8 @@ async fn test_sov_anchoring_item_locks_and_posmgr_mercenary_den_guards() {
     let ice_pos = cels.iter().find(|c| c.celestial_id == ice_planet).unwrap().position;
     place_ship_ball(&ctx, null_sys, PILOT, PILOT_SHIP, 19_722, ice_pos).await;
     assert_eq!(rpc_call(&ctx, &mut s_dir, "structureDeployment", "Anchor", &[PyRep::Integer(989_011), PyRep::Integer(ice_planet)]).await.unwrap_err().code, "ItemLocked");
-    assert_eq!(rpc_call(&ctx, &mut s_dir, "structureDeployment", "Anchor", &[PyRep::Integer(989_012), PyRep::Integer(ice_planet)]).await.unwrap_err().code, "InvalidState");
-    assert_eq!(rpc_call(&ctx, &mut s_dir, "structureDeployment", "Anchor", &[PyRep::Integer(989_013), PyRep::Integer(ice_planet)]).await.unwrap_err().code, "OwnershipOrLocationViolation");
+    assert_eq!(rpc_call(&ctx, &mut s_dir, "structureDeployment", "Anchor", &[PyRep::Integer(989_012), PyRep::Integer(ice_planet)]).await.unwrap_err().code, "ItemNotInCargo");
+    assert_eq!(rpc_call(&ctx, &mut s_dir, "structureDeployment", "Anchor", &[PyRep::Integer(989_013), PyRep::Integer(ice_planet)]).await.unwrap_err().code, "ItemOwnershipViolation");
     assert_eq!(rpc_call(&ctx, &mut s_dir, "structureDeployment", "Anchor", &[PyRep::Integer(TYPE_ORBITAL_SKYHOOK as i64), PyRep::Integer(ice_planet)]).await.unwrap_err().code, "NotFound");
 
     // 3. `posMgr.AnchorStructure` for Mercenary Den (`85230`):

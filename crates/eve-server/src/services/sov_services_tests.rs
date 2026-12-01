@@ -2042,13 +2042,13 @@ async fn destroy_skyhooks_v24_list_selective_cross_system_and_map_sov_filtering(
     sess.corp_role = corp_roles::ROLE_DIRECTOR;
     let kw = HashMap::new();
 
-    // 1. V24 signature rejects missing args, scalar solarSystemID, empty list, non-positive IDs, and atomic rival mix.
+    // 1. V24 signature rejects missing args, scalar solarSystemID, empty list, non-positive IDs (`InvalidArgument`),
+    //    non-Skyhook structure ID (`NotFound`), and atomic rival mix (`CantConfigureCorpStationMgrRoleLacking`).
     for bad_args in [
         vec![],
         vec![PyRep::Integer(i64::from(sys_a))],
         vec![PyRep::List(Vec::new())],
         vec![PyRep::List(vec![PyRep::Integer(0)])],
-        vec![PyRep::List(vec![PyRep::Integer(hub_a)])],
     ] {
         assert_eq!(
             handle(&ctx, &mut sess, "sovMgr", "DestroySkyhooks", &bad_args, &kw)
@@ -2059,6 +2059,21 @@ async fn destroy_skyhooks_v24_list_selective_cross_system_and_map_sov_filtering(
             "InvalidArgument"
         );
     }
+    assert_eq!(
+        handle(
+            &ctx,
+            &mut sess,
+            "sovMgr",
+            "DestroySkyhooks",
+            &[PyRep::List(vec![PyRep::Integer(hub_a)])],
+            &kw,
+        )
+        .await
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "NotFound"
+    );
     assert_eq!(
         handle(
             &ctx,

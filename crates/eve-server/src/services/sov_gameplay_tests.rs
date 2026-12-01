@@ -963,9 +963,9 @@ async fn sov_gameplay_mercden_repairs_dispatch_and_partial_extract_cov() {
         snap.sov_runtime.mercenary_den_tax_pct.insert(sky_id, 50);
     });
 
-    // Out of range repair (> 50km -> TargetOutOfRange)
+    // Out of range repair (> 50km -> TargetTooFar)
     let err_oor = apply_mercenary_den_shield_repair(&ctx, sys_id, ship_id, den_id, 500.0).await.unwrap_err();
-    assert_eq!(err_oor.code, "TargetOutOfRange");
+    assert_eq!(err_oor.code, "TargetTooFar");
 
     // Move den ball in range (< 50km)
     let _ = sys_handle.remove_ball(den_id).await;
