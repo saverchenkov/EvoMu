@@ -611,6 +611,16 @@ async fn g3s2b_sentry_gun_aggression_atomic_transitions_prevent_resurrection_and
         },
     );
 
+    let view_before = sys_handle.view();
+    let cs_before = view_before
+        .combat_state(ship_id)
+        .expect("ship combat state before sentry step");
+    let hp_before = (
+        cs_before.shield_hp,
+        cs_before.armor_hp,
+        cs_before.structure_hp,
+    );
+
     let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
     let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
     let ctx_step = ctx.clone();
@@ -640,8 +650,25 @@ async fn g3s2b_sentry_gun_aggression_atomic_transitions_prevent_resurrection_and
     );
 
     resume_tx.send(()).unwrap();
-    let (post_engaged, _) = step_task.await.unwrap();
+    let (post_engaged, applied) = step_task.await.unwrap();
     assert!(!post_engaged, "deactivated sentry must stay passive");
+    assert_eq!(
+        applied, 0.0,
+        "deactivated sentry must deal zero volley damage"
+    );
+    let view_after = sys_handle.view();
+    let cs_after = view_after
+        .combat_state(ship_id)
+        .expect("ship combat state after sentry step");
+    let hp_after = (
+        cs_after.shield_hp,
+        cs_after.armor_hp,
+        cs_after.structure_hp,
+    );
+    assert_eq!(
+        hp_after, hp_before,
+        "deactivated sentry must leave ship shield/armor/hull HP untouched"
+    );
     let st_after = get_sentry_gun_aggression(&ctx, sys_id, ship_id).expect("entry preserved");
     assert!(
         !st_after.active_on_grid,

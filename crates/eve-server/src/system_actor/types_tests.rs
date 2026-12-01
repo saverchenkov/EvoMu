@@ -1735,9 +1735,9 @@ fn system_command_all_variants_construct_and_match() {
             offender_char_id: 1,
             offender_ship_id: 2,
             sentry_origin: DVec3::ZERO,
+            max_range_m: 500_000.0,
             new_sec_loss_act: true,
-            on_grid: true,
-            applied_damage: 10.0,
+            volley_damage: eve_destiny::DamageVector::new(10.0, 0.0, 0.0, 0.0),
             reply: oneshot::channel().0,
         },
         SystemCommand::DeactivateSentryGunAggression {
@@ -2147,9 +2147,9 @@ fn system_command_may_mutate_system_view_classifies_reads_vs_writes() {
         offender_char_id: 1,
         offender_ship_id: 2,
         sentry_origin: DVec3::ZERO,
+        max_range_m: 500_000.0,
         new_sec_loss_act: true,
-        on_grid: true,
-        applied_damage: 10.0,
+        volley_damage: eve_destiny::DamageVector::new(10.0, 0.0, 0.0, 0.0),
         reply: oneshot::channel().0,
     }
     .may_mutate_system_view());

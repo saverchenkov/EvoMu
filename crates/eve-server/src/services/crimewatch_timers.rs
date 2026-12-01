@@ -672,51 +672,20 @@ pub(super) async fn step_sentry_gun_grid_aggression_with_hook(
     let Some(sys_handle) = ctx.systems.get_handle(solar_system_id) else {
         return (false, 0.0);
     };
-    let Some((_, ship_ball)) = sys_handle
-        .get_ball_snapshot(offender_ship_id)
-        .await
-        .ok()
-        .flatten()
-    else {
-        return (false, 0.0);
-    };
-
-    let dist = ship_ball.position.distance(sentry_origin);
-    let on_grid = dist <= 500_000.0; // 500 km sentry optimal range
-
-    let view_engaged = sys_handle
-        .view()
-        .sentry_gun_aggression
-        .get(&offender_ship_id)
-        .is_some_and(|s| s.active_on_grid);
-
-    let will_fire = on_grid && (new_sec_loss_act || view_engaged);
-
-    let mut applied = 0.0;
-    if will_fire {
-        let sentry_dmg = DamageVector::new(88.0, 88.0, 88.0, 88.0);
-        if let Ok(Some((dmg, _, _))) = sys_handle.apply_damage(offender_ship_id, sentry_dmg).await {
-            applied = dmg;
-        }
-    }
 
     before_write_hook();
-    let Some(post_engaged) = sys_handle
+    sys_handle
         .apply_sentry_gun_aggression_step(
             solar_system_id,
             offender_char_id,
             offender_ship_id,
             sentry_origin,
+            500_000.0,
             new_sec_loss_act,
-            on_grid,
-            applied,
+            DamageVector::new(88.0, 88.0, 88.0, 88.0),
         )
         .await
-    else {
-        return (false, applied);
-    };
-
-    (post_engaged, applied)
+        .unwrap_or((false, 0.0))
 }
 
 /// Client `logConst` security-status transaction event type IDs (`appLogConst.pyj`).

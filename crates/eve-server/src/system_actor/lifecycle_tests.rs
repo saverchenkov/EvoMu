@@ -4126,18 +4126,43 @@ async fn g3s2b_view_reflects_every_sentry_soak_and_deadwarp_write_before_return(
 
     // 1. Sentry gun aggression ops + TestAccessOp mutate immediately reflect in h.view().
     let origin = glam::DVec3::new(10.0, 20.0, 30.0);
-    assert_eq!(
-        h.apply_sentry_gun_aggression_step(sys_id, 90_000_001, 1001, origin, true, true, 42.5)
-            .await,
-        Some(true)
-    );
+    h.spawn_ball_with_combat_sync(
+        eve_destiny::Ball {
+            id: 1001,
+            type_id: 587,
+            position: origin,
+            velocity: glam::DVec3::ZERO,
+            max_velocity: 350.0,
+            inertia: 2.0,
+            mass: 1_000_000.0,
+            radius: 40.0,
+            speed_fraction: 0.0,
+            mode: eve_destiny::MovementMode::Stop,
+        },
+        eve_destiny::CombatState::new(),
+    )
+    .expect("spawn sentry offender ship ball");
+    let (post_active, applied) = h
+        .apply_sentry_gun_aggression_step(
+            sys_id,
+            90_000_001,
+            1001,
+            origin,
+            500_000.0,
+            true,
+            eve_destiny::DamageVector::new(25.0, 25.0, 25.0, 25.0),
+        )
+        .await
+        .expect("apply_sentry_gun_aggression_step on live actor");
+    assert!(post_active);
+    assert!(applied > 0.0);
     let view_s1 = h.view();
     let s1 = view_s1
         .sentry_gun_aggression
         .get(&1001)
         .expect("sentry entry in view immediately after apply_sentry_gun_aggression_step");
     assert!(s1.active_on_grid);
-    assert_eq!(s1.total_sentry_damage_dealt, 42.5);
+    assert!((s1.total_sentry_damage_dealt - applied).abs() < 1e-9);
     assert_eq!(s1.sentry_origin, origin);
 
     assert!(h.deactivate_sentry_gun_aggression_sync(Some(vec![1001])));
@@ -4370,9 +4395,9 @@ async fn g3s2b_stopped_actor_and_cold_system_return_none_or_false_without_spawni
             90_000_001,
             1001,
             glam::DVec3::ZERO,
+            500_000.0,
             true,
-            true,
-            10.0,
+            eve_destiny::DamageVector::new(10.0, 0.0, 0.0, 0.0),
         )
         .await
         .is_none());

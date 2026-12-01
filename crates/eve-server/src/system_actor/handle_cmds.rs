@@ -12,7 +12,7 @@ use super::{
     TickBroadcast, TryRepairCombatOutcome, WarpStateMutOp,
 };
 use eve_db::lock_rank::{held_lock_ranks, AnyRwLock, RankedRwLock, RANK_LEAF};
-use eve_destiny::{Ball, BallId, Ballpark, CombatState, DestinyEvent, MovementMode, SlimItemMeta};
+use eve_destiny::{Ball, BallId, Ballpark, CombatState, DamageVector, DestinyEvent, MovementMode, SlimItemMeta};
 use eve_sde::SolarSystemId;
 use glam::DVec3;
 use std::collections::{HashMap, HashSet};
@@ -1370,11 +1370,29 @@ pub(in crate::system_actor) fn handle_sync_handle_command(
             offender_char_id,
             offender_ship_id,
             sentry_origin,
+            max_range_m,
             new_sec_loss_act,
-            on_grid,
-            applied_damage,
+            volley_damage,
             reply,
         } => {
+            let Some(ship_ball) = exec_ctx.ballpark.balls.get(&offender_ship_id) else {
+                defer_reply(exec_ctx.deferred_replies, reply, (false, 0.0, false));
+                return None;
+            };
+            let on_grid = ship_ball.position.distance(sentry_origin) <= max_range_m;
+            let cur_active = exec_ctx
+                .actor_st
+                .sentry_gun_aggression
+                .get(&offender_ship_id)
+                .is_some_and(|s| s.active_on_grid);
+            let will_fire = on_grid && (new_sec_loss_act || cur_active);
+            let (applied, destroyed) = if will_fire {
+                cycles_tackle::apply_ball_damage_in_actor(exec_ctx, offender_ship_id, volley_damage)
+                    .map(|(dmg, dead, _)| (dmg, dead))
+                    .unwrap_or((0.0, false))
+            } else {
+                (0.0, false)
+            };
             let post_active = if new_sec_loss_act && on_grid {
                 let entry = exec_ctx
                     .actor_st
@@ -1391,7 +1409,7 @@ pub(in crate::system_actor) fn handle_sync_handle_command(
                 entry.offender_char_id = offender_char_id;
                 entry.sentry_origin = sentry_origin;
                 entry.active_on_grid = true;
-                entry.total_sentry_damage_dealt += applied_damage;
+                entry.total_sentry_damage_dealt += applied;
                 true
             } else if new_sec_loss_act {
                 if let Some(entry) = exec_ctx
@@ -1413,13 +1431,13 @@ pub(in crate::system_actor) fn handle_sync_handle_command(
                     entry.active_on_grid = false;
                 } else if entry.active_on_grid {
                     entry.sentry_origin = sentry_origin;
-                    entry.total_sentry_damage_dealt += applied_damage;
+                    entry.total_sentry_damage_dealt += applied;
                 }
                 entry.active_on_grid
             } else {
                 false
             };
-            defer_reply(exec_ctx.deferred_replies, reply, post_active);
+            defer_barrier_cmd_reply(exec_ctx, reply, (post_active, applied, destroyed));
             None
         }
         SystemCommand::DeactivateSentryGunAggression { ship_ids, reply } => {
@@ -2765,8 +2783,9 @@ impl SystemHandle {
         .is_ok()
     }
 
-    /// Atomically applies a sentry-gun grid aggression transition inside this actor, returning
-    /// `Some(active_on_grid)` on success or `None` if stopped/closed.
+    /// Atomically evaluates sentry range, applies volley damage, and updates sentry aggression
+    /// inside this actor, returning `Some((active_on_grid, applied_damage))` on success or `None`
+    /// if stopped/closed. Invokes `on_ball_destroyed_by_damage` outside the actor when destroyed.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn apply_sentry_gun_aggression_step(
         &self,
@@ -2774,11 +2793,11 @@ impl SystemHandle {
         offender_char_id: i64,
         offender_ship_id: i64,
         sentry_origin: DVec3,
+        max_range_m: f64,
         new_sec_loss_act: bool,
-        on_grid: bool,
-        applied_damage: f64,
-    ) -> Option<bool> {
-        ball_ops::call_actor_reply_with_deadline(
+        volley_damage: DamageVector,
+    ) -> Option<(bool, f64)> {
+        let (post_active, applied, destroyed) = ball_ops::call_actor_reply_with_deadline(
             self,
             "ApplySentryGunAggressionStep",
             ACTOR_CMD_TIMEOUT,
@@ -2787,14 +2806,30 @@ impl SystemHandle {
                 offender_char_id,
                 offender_ship_id,
                 sentry_origin,
+                max_range_m,
                 new_sec_loss_act,
-                on_grid,
-                applied_damage,
+                volley_damage,
                 reply,
             },
         )
         .await
-        .ok()
+        .ok()?;
+        if destroyed {
+            let hook = self
+                .npc_death_hook
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(fut) = super::on_ball_destroyed_by_damage(
+                self.solar_system_id,
+                offender_ship_id,
+                None,
+                hook.as_ref(),
+            ) {
+                let _ = fut.await;
+            }
+        }
+        Some((post_active, applied))
     }
 
     /// Clears `active_on_grid` on sentry-gun aggression entries for `ship_ids` (or all ships if `None`)

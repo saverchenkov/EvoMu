@@ -1258,16 +1258,16 @@ pub enum SystemCommand {
         entity_ids: Vec<i64>,
         reply: oneshot::Sender<()>,
     },
-    /// Atomically applies a sentry-gun grid aggression evaluation for `offender_ship_id` (`G3s-2b`, `#1541`).
+    /// Atomically evaluates range, damage, and sentry-gun grid aggression transition for `offender_ship_id` (`G3s-2b`, `#1541`).
     ApplySentryGunAggressionStep {
         solar_system_id: u32,
         offender_char_id: i64,
         offender_ship_id: i64,
         sentry_origin: DVec3,
+        max_range_m: f64,
         new_sec_loss_act: bool,
-        on_grid: bool,
-        applied_damage: f64,
-        reply: oneshot::Sender<bool>,
+        volley_damage: DamageVector,
+        reply: oneshot::Sender<(bool, f64, bool)>,
     },
     /// Clears `active_on_grid` on sentry-gun aggression entries for `ship_ids` (or all ships if `None`) (`G3s-2b`, `#1541`).
     DeactivateSentryGunAggression {
