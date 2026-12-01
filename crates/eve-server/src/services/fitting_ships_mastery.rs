@@ -1621,10 +1621,15 @@ pub(crate) async fn handle_ships_mastery_and_fitting_ext(
                 if is_ship {
                     crate::sp6_lifecycle::enter_space_in_snap(snap, item_id, sys_id);
                 }
-                Ok(moved_qty)
+                let custom_name = snap
+                    .item_custom_names
+                    .get(&item_id)
+                    .filter(|n| !n.is_empty())
+                    .cloned();
+                Ok((moved_qty, custom_name))
             });
-            let moved_qty = match res {
-                Ok(q) => q,
+            let (moved_qty, custom_name) = match res {
+                Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
             let t_sde = ctx.sde.types.get(&type_id);
@@ -1662,7 +1667,9 @@ pub(crate) async fn handle_ships_mastery_and_fitting_ext(
                         corp_id: session.corporation_id.unwrap_or(-1),
                         alliance_id: session.alliance_id.unwrap_or(-1),
                         security_status: 0.0,
-                        is_cloaked: false, ..Default::default()
+                        is_cloaked: false,
+                        name: custom_name.or_else(|| t_sde.map(|t| t.name.clone()).filter(|n| !n.is_empty())),
+                        ..Default::default()
                     },
                 )
                 .await;

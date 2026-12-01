@@ -634,8 +634,9 @@ fn emit_structure_left_space_and_spawn_drops(
                 if it.location_id != i64::from(st.solar_system_id) {
                     continue;
                 }
-                let rad = ctx.sde.types.get(&it.type_id).map(|t| t.radius.max(10.0)).unwrap_or(25.0);
-                let mass = ctx.sde.types.get(&it.type_id).map(|t| t.mass.max(1.0)).unwrap_or(1_000.0);
+                let it_sde = ctx.sde.types.get(&it.type_id);
+                let rad = it_sde.map(|t| t.radius.max(10.0)).unwrap_or(25.0);
+                let mass = it_sde.map(|t| t.mass.max(1.0)).unwrap_or(1_000.0);
                 handle.try_spawn_ball_with_meta(
                     eve_destiny::Ball {
                         id: iid, type_id: it.type_id, position: pos, velocity: glam::DVec3::ZERO,
@@ -645,9 +646,11 @@ fn emit_structure_left_space_and_spawn_drops(
                     ctx.build_type_combat_state(it.type_id),
                     eve_destiny::SlimItemMeta {
                         owner_id: it.owner_id, char_id: None, corp_id: st.owner_corp_id, alliance_id,
-                        group_id: ctx.sde.types.get(&it.type_id).map(|t| t.group_id).unwrap_or(186),
-                        category_id: ctx.sde.types.get(&it.type_id).map(|t| t.category_id).unwrap_or(65),
-                        security_status: 0.0, is_cloaked: false, ..Default::default()
+                        group_id: it_sde.map(|t| t.group_id).unwrap_or(186),
+                        category_id: it_sde.map(|t| t.category_id).unwrap_or(65),
+                        security_status: 0.0, is_cloaked: false,
+                        name: it_sde.map(|t| t.name.clone()).filter(|n| !n.is_empty()),
+                        ..Default::default()
                     },
                 );
             }
@@ -1153,6 +1156,11 @@ fn evacuate_structure_on_leave_space(
                 let corp_ally = alliance_id
                     .or_else(|| snap.corporations.get(&corp_id).and_then(|c| c.alliance_id))
                     .unwrap_or(0);
+                let custom_name = snap
+                    .item_custom_names
+                    .get(&ship_id)
+                    .filter(|n| !n.is_empty())
+                    .cloned();
                 handle.try_spawn_ball_with_meta(
                     eve_destiny::Ball {
                         id: ship_id,
@@ -1178,6 +1186,8 @@ fn evacuate_structure_on_leave_space(
                         security_status: sec_status,
                         is_cloaked: false,
                         skin_id,
+                        name: custom_name
+                            .or_else(|| sde_t.map(|t| t.name.clone()).filter(|n| !n.is_empty())),
                         ..Default::default()
                     },
                 );

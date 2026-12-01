@@ -562,6 +562,7 @@ pub(super) async fn handle_store_vessel(
                     alliance_id: session.alliance_id.unwrap_or(-1),
                     security_status: 0.0,
                     is_cloaked: false,
+                    name: cap_t.map(|t| t.name.clone()).filter(|n| !n.is_empty()),
                     ..Default::default()
                 },
             )

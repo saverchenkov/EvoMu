@@ -782,6 +782,7 @@ pub fn handle_clone_jump(
                                 alliance_id: ch_alliance_id,
                                 security_status: ch_sec_status,
                                 is_cloaked: false,
+                                name: cap_sde.map(|t| t.name.clone()).filter(|n| !n.is_empty()),
                                 ..Default::default()
                             },
                         );

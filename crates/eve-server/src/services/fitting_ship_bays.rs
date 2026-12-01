@@ -647,7 +647,9 @@ pub(crate) async fn ship_jettison(
             eve_destiny::SlimItemMeta {
                 group_id: 12, category_id: 2, owner_id: char_id, char_id: None,
                 corp_id: session.corporation_id.unwrap_or(-1), alliance_id: session.alliance_id.unwrap_or(-1),
-                security_status: 0.0, is_cloaked: false, ..Default::default()
+                security_status: 0.0, is_cloaked: false,
+                name: ctx.sde.types.get(&23).map(|t| t.name.clone()).filter(|n| !n.is_empty()),
+                ..Default::default()
             },
         ).await;
     }
@@ -890,7 +892,9 @@ pub(crate) async fn ship_drop(
                         corp_id: session.corporation_id.unwrap_or(-1),
                         alliance_id: session.alliance_id.unwrap_or(-1),
                         security_status: 0.0,
-                        is_cloaked: false, ..Default::default()
+                        is_cloaked: false,
+                        name: t.map(|t| t.name.clone()).filter(|n| !n.is_empty()),
+                        ..Default::default()
                     },
                 )
                 .await;
