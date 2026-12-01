@@ -7,12 +7,14 @@ use crate::router::ServerContext;
 use crate::services::combat_crimewatch::{extended_npcs_in_system, remove_extended_npc};
 use crate::services::pve_homefront_sites::{
     advance_next_raid_hauler, apply_homefront_direct_damage_in_space,
-    despawn_homefront_balls_sync, ensure_contribution_fields, insert_scene_item_in_snap,
-    raid_hauler_ball, register_homefront_npc_entity, runtime_record_objective_complete,
-    set_homefront_relay_tethered, spawn_aar_basileus_in_space, spawn_aar_cache_in_space,
-    spawn_ball_sync_with_claim, spawn_next_aar_wave_in_space,
-    spawn_or_reconcile_pocket_entities_with_handle, try_settle_completed_homefront_live,
-    HOMEFRONT_RAID_CRATE_TYPE_ID, HOMEFRONT_TRAFFIC_CONTRABAND_TYPE_ID,
+    collect_and_cleanup_homefront_balls_in_snap, count_valid_raid_depot_crates_in_snap,
+    despawn_homefront_balls_sync, effective_homefront_despawn_at_sec, ensure_contribution_fields,
+    insert_scene_item_in_snap, mark_homefront_failed_and_cleanup_in_snap, raid_hauler_ball,
+    register_homefront_npc_entity, resolve_runtime_record_in_snap,
+    runtime_record_objective_complete, set_homefront_relay_tethered, spawn_aar_basileus_in_space,
+    spawn_aar_cache_in_space, spawn_ball_sync_with_claim, spawn_homefront_outer_entry_sync,
+    spawn_next_aar_wave_in_space, spawn_or_reconcile_pocket_entities_with_handle,
+    try_settle_completed_homefront_live, HOMEFRONT_TRAFFIC_CONTRABAND_TYPE_ID,
     HOMEFRONT_TRAFFIC_TIMER_SECS,
 };
 use crate::system_actor::{SystemHandle, SystemView};
@@ -23,7 +25,7 @@ use eve_destiny::{Ball, CombatState, MovementMode};
 use eve_proto::BridgeRpcError;
 use eve_sde::{SolarSystemId, TypeId};
 use glam::DVec3;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Returns `true` when `item_id` belongs to an active (non-completed, non-failed) Homefront
 /// operation's space containers/wrecks/objectives so downtime and jetcan decay sweeps do not
@@ -121,6 +123,9 @@ pub(super) fn pocket_anchor_balls_present_in_view(
     rec: &HomefrontRuntimeRecord,
     view: &SystemView,
 ) -> bool {
+    if rec.spawned_ball_ids.is_empty() {
+        return false;
+    }
     if !view.balls.contains_key(&rec.outer_beacon_ball_id)
         || !view.balls.contains_key(&rec.outer_gate_ball_id)
     {
@@ -226,13 +231,10 @@ pub fn tick_homefront_operations_sync(ctx: &ServerContext) {
             .map(|r| r.instance_id)
             .collect()
     });
-    if active_ids.is_empty() {
-        return;
-    }
-
     for inst_id in active_ids {
         tick_single_homefront_instance_sync(ctx, inst_id, now);
     }
+    cleanup_expired_homefront_sites_sync(ctx, None, now);
 }
 
 /// Synchronous 1 Hz per-system Homefront tick called from `combat_npc_ai::step_extended_npc_ai_sync`.
@@ -246,12 +248,102 @@ pub fn tick_homefront_operations_for_system_sync(ctx: &ServerContext, sys_id: So
             .map(|r| r.instance_id)
             .collect()
     });
-    if active_ids.is_empty() {
+    for inst_id in active_ids {
+        tick_single_homefront_instance_sync(ctx, inst_id, now);
+    }
+    cleanup_expired_homefront_sites_sync(ctx, Some(sys_id), now);
+}
+
+fn cleanup_expired_homefront_sites_sync(
+    ctx: &ServerContext,
+    target_sys: Option<SolarSystemId>,
+    now: u64,
+) {
+    let has_expired = ctx.db.with_snapshot(|snap| {
+        snap.dungeon_runtime.homefront_runtimes.values().any(|r| {
+            target_sys.is_none_or(|sid| r.solar_system_id == sid)
+                && (r.completed || r.failed)
+                && now >= effective_homefront_despawn_at_sec(r)
+        })
+    });
+    if !has_expired {
         return;
     }
 
-    for inst_id in active_ids {
-        tick_single_homefront_instance_sync(ctx, inst_id, now);
+    let cleanup_res = ctx.db.try_with_mut_snapshot(
+        |snap| -> Result<(Vec<(SolarSystemId, i64, Vec<i64>)>, Vec<HomefrontRuntimeRecord>), BridgeRpcError> {
+            let expired_ids: Vec<(SolarSystemId, i64)> = snap
+                .dungeon_runtime
+                .homefront_runtimes
+                .values()
+                .filter(|r| {
+                    target_sys.is_none_or(|sid| r.solar_system_id == sid)
+                        && (r.completed || r.failed)
+                        && now >= effective_homefront_despawn_at_sec(r)
+                })
+                .map(|r| (r.solar_system_id, r.instance_id))
+                .collect();
+            if expired_ids.is_empty() {
+                return Ok((Vec::new(), Vec::new()));
+            }
+
+            let affected_systems: BTreeSet<SolarSystemId> =
+                expired_ids.iter().map(|&(sid, _)| sid).collect();
+            let expired_set: BTreeSet<i64> = expired_ids.iter().map(|&(_, id)| id).collect();
+
+            // Freeze any unmaterialized siblings in affected systems before removing finished slots.
+            for &sys_id in &affected_systems {
+                let sibling_ids: Vec<i64> = snap
+                    .pve_special_sites
+                    .homefront_sites
+                    .get(&sys_id)
+                    .map(|list| {
+                        list.iter()
+                            .filter(|s| {
+                                !expired_set.contains(&s.instance_id)
+                                    && !snap
+                                        .dungeon_runtime
+                                        .homefront_runtimes
+                                        .contains_key(&s.instance_id)
+                            })
+                            .map(|s| s.instance_id)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for sib_id in sibling_ids {
+                    let _ = resolve_runtime_record_in_snap(snap, &ctx.sde, sib_id);
+                }
+            }
+
+            let mut despawn_ops = Vec::with_capacity(expired_ids.len());
+            for (sys_id, inst_id) in expired_ids {
+                let balls = collect_and_cleanup_homefront_balls_in_snap(snap, inst_id);
+                snap.dungeon_runtime.homefront_runtimes.remove(&inst_id);
+                if let Some(list) = snap.pve_special_sites.homefront_sites.get_mut(&sys_id) {
+                    list.retain(|s| s.instance_id != inst_id);
+                }
+                despawn_ops.push((sys_id, inst_id, balls));
+            }
+
+            let mut reseeded = Vec::new();
+            for sys_id in affected_systems {
+                reseeded.extend(
+                    crate::services::pve_homefront_lifecycle::reseed_homefront_sites_for_system_in_snap(
+                        snap, &ctx.sde, sys_id, 2,
+                    ),
+                );
+            }
+            Ok((despawn_ops, reseeded))
+        },
+    );
+
+    if let Ok((despawn_ops, reseeded)) = cleanup_res {
+        for (sys_id, inst_id, balls) in despawn_ops {
+            despawn_homefront_balls_sync(ctx, sys_id, inst_id, &balls);
+        }
+        for rec in reseeded {
+            spawn_homefront_outer_entry_sync(ctx, &rec);
+        }
     }
 }
 
@@ -368,39 +460,12 @@ fn tick_single_homefront_instance_sync(ctx: &ServerContext, inst_id: i64, now: u
             .dungeon_runtime
             .homefront_runtimes
             .get(&inst_id)
-            .and_then(|rec| match &rec.progress {
-                HomefrontProgressRecord::Raid {
-                    delivery_depot_ball_id,
-                    ..
-                } => {
-                    let loot_tid = rec
-                        .blueprint
-                        .loot_commodity_type_id
-                        .unwrap_or(HOMEFRONT_RAID_CRATE_TYPE_ID);
-                    let mut total: i64 = 0;
-                    let mut per_owner: BTreeMap<i64, u32> = BTreeMap::new();
-                    for it in snap.items.values() {
-                        if it.location_id == *delivery_depot_ball_id
-                            && it.type_id == loot_tid
-                            && it.quantity > 0
-                            && rec.entered_pilots.contains_key(&it.owner_id)
-                        {
-                            let qty = u32::try_from(it.quantity).unwrap_or(0);
-                            total += i64::from(it.quantity);
-                            *per_owner.entry(it.owner_id).or_insert(0) += qty;
-                        }
-                    }
-                    Some((
-                        u8::try_from(total.max(0)).unwrap_or(u8::MAX),
-                        per_owner,
-                    ))
-                }
-                _ => None,
-            })
+            .and_then(|rec| count_valid_raid_depot_crates_in_snap(snap, rec))
             .unwrap_or_else(|| (0, BTreeMap::new()));
         let mut traffic_replacement_req: Option<(SolarSystemId, DVec3, u32, u8)> = None;
         let mut traffic_failed = false;
         let mut traffic_escaped_balls: Vec<i64> = Vec::new();
+        let mut fail_reason: Option<String> = None;
         let (sys_id, hostile_faction_id) = {
             let next_entity_id = &mut snap.next_entity_id;
             let Some(rec) = snap.dungeon_runtime.homefront_runtimes.get_mut(&inst_id) else {
@@ -410,94 +475,81 @@ fn tick_single_homefront_instance_sync(ctx: &ServerContext, inst_id: i64, now: u
                 return Ok(fx);
             }
 
+            let sys_id = rec.solar_system_id;
+            let hostile_faction_id = rec.blueprint.hostile_faction_id;
             let prev_last_tick_sec = rec.last_tick_sec.max(rec.started_at_sec);
             let (_dt_sim, dt) = advance_homefront_sim_clock(rec, cur_sim_opt, now);
             rec.last_tick_sec = now;
 
             if is_homefront_sim_timer_expired(rec) {
-                rec.failed = true;
-                rec.failure_reason = Some(format!(
+                fail_reason = Some(format!(
                     "Homefront {} exceeded {}-second operation timer",
                     rec.blueprint.dungeon_name, rec.blueprint.time_limit_secs
                 ));
-                fx.despawn_fail = Some((rec.solar_system_id, rec.spawned_ball_ids.clone()));
-                return Ok(fx);
-            }
-
-            if let HomefrontProgressRecord::Raid {
-                cargo_delivered,
-                required_deliveries,
-                ..
-            } = &mut rec.progress
-            {
-                if raid_depot_count > *cargo_delivered {
-                    let mut rem = u32::from(raid_depot_count - *cargo_delivered);
-                    *cargo_delivered = raid_depot_count;
-                    for (&pid, &owned_qty) in &raid_per_owner {
-                        if rem == 0 {
-                            break;
+            } else {
+                if let HomefrontProgressRecord::Raid {
+                    cargo_delivered,
+                    required_deliveries,
+                    ..
+                } = &mut rec.progress
+                {
+                    if raid_depot_count > *cargo_delivered {
+                        let mut rem = u32::from(raid_depot_count - *cargo_delivered);
+                        *cargo_delivered = raid_depot_count;
+                        for (&pid, &owned_qty) in &raid_per_owner {
+                            if rem == 0 {
+                                break;
+                            }
+                            let already =
+                                rec.contributions.get(&pid).map_or(0, |c| c.cargo_delivered);
+                            let credit = owned_qty.saturating_sub(already).min(rem);
+                            if credit > 0 {
+                                ensure_contribution_fields(
+                                    &mut rec.contributions,
+                                    &mut rec.next_entry_sequence,
+                                    pid,
+                                )
+                                .cargo_delivered += credit;
+                                rem -= credit;
+                            }
                         }
-                        let already = rec.contributions.get(&pid).map_or(0, |c| c.cargo_delivered);
-                        let credit = owned_qty.saturating_sub(already).min(rem);
-                        if credit > 0 {
-                            ensure_contribution_fields(
-                                &mut rec.contributions,
-                                &mut rec.next_entry_sequence,
-                                pid,
-                            )
-                            .cargo_delivered += credit;
-                            rem -= credit;
+                        if *cargo_delivered >= *required_deliveries {
+                            fx.settle_complete = true;
                         }
-                    }
-                    if rem > 0 {
-                        if let Some((&fallback_pid, _)) = raid_per_owner.iter().next() {
-                            ensure_contribution_fields(
-                                &mut rec.contributions,
-                                &mut rec.next_entry_sequence,
-                                fallback_pid,
-                            )
-                            .cargo_delivered += rem;
-                        }
-                    }
-                    if *cargo_delivered >= *required_deliveries {
-                        fx.settle_complete = true;
                     }
                 }
-            }
 
-            // Keep Raid hauler escape deadline invariant under TiDi, cold ticks, and server restarts.
-            if let HomefrontProgressRecord::Raid {
-                active_hauler_ball_id: Some(_),
-                active_hauler_escape_at_sec,
-                ..
-            } = &mut rec.progress
-            {
-                if *active_hauler_escape_at_sec > 0 {
-                    let remaining_before = (*active_hauler_escape_at_sec)
-                        .saturating_sub(prev_last_tick_sec)
-                        .min(90);
-                    if dt >= remaining_before {
-                        *active_hauler_escape_at_sec = now;
-                    } else {
-                        *active_hauler_escape_at_sec =
-                            now.saturating_add(remaining_before - dt);
+                // Keep Raid hauler escape deadline invariant under TiDi, cold ticks, and server restarts.
+                if let HomefrontProgressRecord::Raid {
+                    active_hauler_ball_id: Some(_),
+                    active_hauler_escape_at_sec,
+                    ..
+                } = &mut rec.progress
+                {
+                    if *active_hauler_escape_at_sec > 0 {
+                        let remaining_before = (*active_hauler_escape_at_sec)
+                            .saturating_sub(prev_last_tick_sec)
+                            .min(90);
+                        if dt >= remaining_before {
+                            *active_hauler_escape_at_sec = now;
+                        } else {
+                            *active_hauler_escape_at_sec =
+                                now.saturating_add(remaining_before - dt);
+                        }
                     }
                 }
-            }
 
-            if dt == 0 {
-                return Ok(fx);
-            }
+                if dt == 0 {
+                    return Ok(fx);
+                }
 
-            let sys_id = rec.solar_system_id;
-            let pocket_pos = DVec3::from_array(rec.pocket_position);
-            let hostile_faction_id = rec.blueprint.hostile_faction_id;
-            let hauler_tid = rec
-                .blueprint
-                .objective_structure_type_id
-                .unwrap_or(77_192);
+                let pocket_pos = DVec3::from_array(rec.pocket_position);
+                let hauler_tid = rec
+                    .blueprint
+                    .objective_structure_type_id
+                    .unwrap_or(77_192);
 
-            match &mut rec.progress {
+                match &mut rec.progress {
                 HomefrontProgressRecord::Raid {
                     haulers_spawned,
                     haulers_destroyed,
@@ -548,18 +600,15 @@ fn tick_single_homefront_instance_sync(ctx: &ServerContext, inst_id: i64, now: u
                         *protectee_hp = lhp;
                     }
                     if *protectee_hp <= 0.0 {
-                        rec.failed = true;
-                        rec.failure_reason =
-                            Some("Emergency Aid allied vessel was destroyed".into());
-                        fx.despawn_fail = Some((sys_id, rec.spawned_ball_ids.clone()));
-                        return Ok(fx);
-                    }
-                    *survival_elapsed_secs =
-                        survival_elapsed_secs.saturating_add(dt).min(*required_survival_secs);
-                    *waves_repelled =
-                        (*waves_repelled).max((*survival_elapsed_secs / 200).min(3) as u8);
-                    if *survival_elapsed_secs >= *required_survival_secs {
-                        fx.settle_complete = true;
+                        fail_reason = Some("Emergency Aid allied vessel was destroyed".into());
+                    } else {
+                        *survival_elapsed_secs =
+                            survival_elapsed_secs.saturating_add(dt).min(*required_survival_secs);
+                        *waves_repelled =
+                            (*waves_repelled).max((*survival_elapsed_secs / 200).min(3) as u8);
+                        if *survival_elapsed_secs >= *required_survival_secs {
+                            fx.settle_complete = true;
+                        }
                     }
                 }
                 HomefrontProgressRecord::DreadAssault {
@@ -632,13 +681,10 @@ fn tick_single_homefront_instance_sync(ctx: &ServerContext, inst_id: i64, now: u
                     } else if *mutanite_units_remaining > 0 {
                         if dt >= *wave_time_remaining_secs {
                             *wave_time_remaining_secs = 0;
-                            rec.failed = true;
-                            rec.failure_reason = Some(format!(
+                            fail_reason = Some(format!(
                                 "Abyssal Artifact Recovery wave {} timed out with {} Mutanite unmined",
                                 *current_wave, *mutanite_units_remaining
                             ));
-                            fx.despawn_fail = Some((sys_id, rec.spawned_ball_ids.clone()));
-                            return Ok(fx);
                         } else {
                             *wave_time_remaining_secs -= dt;
                         }
@@ -735,27 +781,32 @@ fn tick_single_homefront_instance_sync(ctx: &ServerContext, inst_id: i64, now: u
                 }
                 _ => {}
             }
+            } // ends `if is_homefront_sim_timer_expired(rec) ... else {`
 
-            if !traffic_escaped_balls.is_empty() {
-                rec.spawned_ball_ids
-                    .retain(|id| !traffic_escaped_balls.contains(id));
-                fx.despawn_escaped_balls = Some((sys_id, traffic_escaped_balls));
-            }
-            if traffic_failed {
-                rec.failed = true;
-                rec.failure_reason = Some("Traffic Stop objectives failed".into());
-                fx.despawn_escaped_balls = None;
-                fx.despawn_fail = Some((sys_id, rec.spawned_ball_ids.clone()));
-                return Ok(fx);
-            }
-            if matches!(rec.progress, HomefrontProgressRecord::TrafficStop { .. })
-                && runtime_record_objective_complete(rec)
-            {
-                fx.settle_complete = true;
+            if fail_reason.is_none() {
+                if !traffic_escaped_balls.is_empty() {
+                    rec.spawned_ball_ids
+                        .retain(|id| !traffic_escaped_balls.contains(id));
+                    fx.despawn_escaped_balls = Some((sys_id, traffic_escaped_balls));
+                }
+                if traffic_failed {
+                    fail_reason = Some("Traffic Stop objectives failed".into());
+                } else if matches!(rec.progress, HomefrontProgressRecord::TrafficStop { .. })
+                    && runtime_record_objective_complete(rec)
+                {
+                    fx.settle_complete = true;
+                }
             }
             let _ = rec;
             (sys_id, hostile_faction_id)
         };
+
+        if let Some(reason) = fail_reason {
+            let balls = mark_homefront_failed_and_cleanup_in_snap(snap, inst_id, now, reason);
+            fx.despawn_escaped_balls = None;
+            fx.despawn_fail = Some((sys_id, balls));
+            return Ok(fx);
+        }
 
         if let Some((rep_sys, rep_pos, rep_faction, rep_count)) = traffic_replacement_req {
             let mut rep_allocs = Vec::with_capacity(usize::from(rep_count));

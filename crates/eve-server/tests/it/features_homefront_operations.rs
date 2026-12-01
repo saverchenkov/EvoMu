@@ -1854,10 +1854,23 @@ mod homefront_operations_it {
         position_ship_at(&ctx, jita, ship_b, depot_pos + DVec3::new(600.0, 0.0, 0.0)).await;
 
         let crate_tid = 77_473_u32;
-        seed_item(&ctx, 743_350_001, crate_tid, cid_a, ship_a, InventoryFlag::Cargo, 1, false);
-        seed_item(&ctx, 743_350_002, crate_tid, cid_a, ship_a, InventoryFlag::Cargo, 1, false);
-        seed_item(&ctx, 743_350_003, crate_tid, cid_b, ship_b, InventoryFlag::Cargo, 1, false);
-        seed_item(&ctx, 743_350_004, crate_tid, cid_b, ship_b, InventoryFlag::Cargo, 1, false);
+        seed_item(&ctx, 743_350_001, crate_tid, cid_a, ship_a, InventoryFlag::Cargo, 1, true);
+        seed_item(&ctx, 743_350_002, crate_tid, cid_a, ship_a, InventoryFlag::Cargo, 1, true);
+        seed_item(&ctx, 743_350_003, crate_tid, cid_b, ship_b, InventoryFlag::Cargo, 1, true);
+        seed_item(&ctx, 743_350_004, crate_tid, cid_b, ship_b, InventoryFlag::Cargo, 1, true);
+        ctx.db.with_mut_snapshot(|snap| {
+            if let Some(rec) = snap.dungeon_runtime.homefront_runtimes.get_mut(&raid.instance_id) {
+                if let eve_db::HomefrontProgressRecord::Raid {
+                    dropped_crate_item_ids,
+                    cargo_dropped,
+                    ..
+                } = &mut rec.progress
+                {
+                    dropped_crate_item_ids.extend([743_350_001, 743_350_002, 743_350_003, 743_350_004]);
+                    *cargo_dropped = 4;
+                }
+            }
+        });
 
         let depot_bound_a = ctx.bind_object(&sess_a, "invbroker", delivery_depot_id).unwrap();
         let depot_bound_b = ctx.bind_object(&sess_b, "invbroker", delivery_depot_id).unwrap();
@@ -1939,8 +1952,8 @@ mod homefront_operations_it {
         let after_withdraw = get_homefront_runtime_state(&ctx, raid.instance_id).unwrap();
         assert_eq!(after_withdraw.contributions[&cid_b].cargo_delivered, 0);
 
-        // Pilot B deposits all remaining crates in ship_b cargo via `invbroker.MultiAdd`
-        // (withdrawn `deposited_b_id` auto-merged with `743_350_004` into quantity 2) reaching 4/4 -> settles and pays BOTH A & B!
+        // Pilot B deposits all remaining singleton crates in ship_b cargo via `invbroker.MultiAdd`
+        // reaching 4/4 -> settles and pays BOTH A & B!
         let ship_b_crate_ids: Vec<PyRep> = ctx.db.with_snapshot(|snap| {
             let mut total_qty = 0_i32;
             let mut ids = Vec::new();

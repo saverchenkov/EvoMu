@@ -1181,6 +1181,8 @@ pub enum HomefrontProgressRecord {
         delivery_depot_ball_id: i64,
         #[serde(default)]
         dropped_crate_ball_ids: Vec<i64>,
+        #[serde(default)]
+        dropped_crate_item_ids: Vec<i64>,
         cargo_dropped: u8,
         cargo_delivered: u8,
         required_deliveries: u8,
@@ -1301,6 +1303,7 @@ impl Default for HomefrontProgressRecord {
             freighter_ball_id: 0,
             delivery_depot_ball_id: 0,
             dropped_crate_ball_ids: Vec::new(),
+            dropped_crate_item_ids: Vec::new(),
             cargo_dropped: 0,
             cargo_delivered: 0,
             required_deliveries: 4,
@@ -1338,6 +1341,11 @@ pub struct HomefrontRuntimeRecord {
     pub last_sim_elapsed_secs: Option<f64>,
     #[serde(default)]
     pub sim_clock_initialized: bool,
+    #[serde(default)]
+    pub despawn_at_sec: u64,
+    /// Non-persisted in-flight lease preventing concurrent pocket spawn/reconciliation races.
+    #[serde(skip)]
+    pub pocket_spawn_in_flight: bool,
 }
 
 impl HomefrontRuntimeRecord {
