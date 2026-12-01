@@ -1296,26 +1296,24 @@ fn apply_step_siphons_in_snap(
                 continue;
             }
             let mut rem_steal = rate.saturating_mul(cycles as i64);
-            let mut stack_ids: Vec<i64> = target_locs
-                .iter()
-                .flat_map(|&loc_id| {
-                    let pos_owner_opt = snap.items.get(&loc_id).map(|pos| pos.owner_id);
-                    snap.items
-                        .items_in_location(loc_id)
-                        .filter(move |i| {
-                            pos_owner_opt == Some(i.owner_id)
-                                && matches!(i.flag, InventoryFlag::Cargo | InventoryFlag::None)
-                                && i.quantity > 0
-                                && !snap.is_item_locked_in_contract_or_job(i.item_id)
-                                && sde.types.get(&i.type_id).is_some_and(|t| match kind {
-                                    0 => matches!(t.group_id, 427 | 1884 | 1920..=1923),
-                                    1 => matches!(t.group_id, 428 | 429),
-                                    _ => t.group_id == 974,
-                                })
+            let mut stack_ids: Vec<i64> = Vec::new();
+            for &loc_id in &target_locs {
+                let pos_owner_opt = snap.items.get(&loc_id).map(|pos| pos.owner_id);
+                for i in snap.items.items_in_location(loc_id) {
+                    if pos_owner_opt == Some(i.owner_id)
+                        && matches!(i.flag, InventoryFlag::Cargo | InventoryFlag::None)
+                        && i.quantity > 0
+                        && !snap.is_item_locked_in_contract_or_job(i.item_id)
+                        && sde.types.get(&i.type_id).is_some_and(|t| match kind {
+                            0 => matches!(t.group_id, 427 | 1884 | 1920..=1923),
+                            1 => matches!(t.group_id, 428 | 429),
+                            _ => t.group_id == 974,
                         })
-                        .map(|i| i.item_id)
-                })
-                .collect();
+                    {
+                        stack_ids.push(i.item_id);
+                    }
+                }
+            }
             stack_ids.sort_unstable();
 
             for sid in stack_ids {
