@@ -2495,7 +2495,7 @@ async fn handle_recover_probes(
         ctx.db.with_mut_snapshot(|snap| {
             let (mut rec, mut unrec) = (Vec::new(), Vec::new());
             let mut touched_pre: HashMap<i64, Option<eve_db::InventoryItemRecord>> = HashMap::new();
-            let mut add_stack = |items: &mut eve_db::CowMap<i64, eve_db::InventoryItemRecord>, next_id: &mut i64, ship_id: i64, flag: InventoryFlag, p_type_id: u32, qty: i32, exclude_id: i64| {
+            let mut add_stack = |items: &mut eve_db::IndexedItemTable, next_id: &mut i64, ship_id: i64, flag: InventoryFlag, p_type_id: u32, qty: i32, exclude_id: i64| {
                 let existing_id = items
                     .values()
                     .find(|i| i.owner_id == char_id && i.location_id == ship_id && i.flag == flag && i.item_id != exclude_id && i.type_id == p_type_id)

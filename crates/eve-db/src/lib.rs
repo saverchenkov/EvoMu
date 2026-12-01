@@ -18,6 +18,7 @@ pub mod durable_domain_types;
 pub use durable_domain_types as d6_types;
 pub mod fw_seed;
 pub mod gateway_tokens;
+pub mod indexed_tables;
 pub mod inventory;
 pub mod ledger;
 pub mod lock_rank;
@@ -68,6 +69,7 @@ pub use cow::{
     CowDiffItem, CowDiffIter, CowIdVec, CowIdVecIter, CowInlineDiffItem, CowInlineDiffIter,
     CowLpLogs, CowMap, CowMapInline, CowVecDiff, HasEntityId, IMBL_ORD_CHUNK_SIZE,
 };
+pub use indexed_tables::{IndexedCharacterTable, IndexedItemTable};
 pub use missions::*;
 pub use fw_seed::DEFAULT_FW_WARZONE_SYSTEMS;
 pub use gateway_tokens::QuasarVerifiedToken;

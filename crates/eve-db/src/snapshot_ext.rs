@@ -2,6 +2,7 @@
 
 pub use crate::cow::*;
 pub use crate::durable_domain_types::*;
+use crate::indexed_tables::{IndexedCharacterTable, IndexedItemTable};
 use crate::types::*;
 use eve_sde::{SolarSystemId, TypeId};
 use serde::{Deserialize, Serialize};
@@ -640,12 +641,12 @@ pub struct WorldStateSnapshot {
     #[serde(skip, default)]
     pub sessions: CowCell<HashMap<u64, OnlineSessionRecord>>,
     pub accounts: CowCell<HashMap<String, AccountRecord>>,
-    pub characters: CowMap<i64, CharacterRecord>,
+    pub characters: IndexedCharacterTable,
     pub skills: CowMap<i64, HashMap<TypeId, TrainedSkillRecord>>,
     pub skill_queues: CowMap<i64, Vec<SkillQueueEntry>>,
     pub jump_clones: CowCell<HashMap<i64, Vec<JumpCloneRecord>>>,
     pub active_implants: CowCell<HashMap<i64, Vec<TypeId>>>,
-    pub items: CowMap<i64, InventoryItemRecord>,
+    pub items: IndexedItemTable,
     #[serde(skip, default)] pub transient_items: CowMap<i64, InventoryItemRecord>,
     #[serde(skip, default)] pub transient_item_attributes: HashMap<i64, HashMap<AttributeId, f64>>,
     pub saved_fittings: CowCell<HashMap<i64, SavedFittingRecord>>,
@@ -2238,6 +2239,29 @@ impl WorldStateSnapshot {
         self.items
             .get(&item_id)
             .or_else(|| self.transient_items.get(&item_id))
+    }
+
+    /// Settles any pending single-row secondary-index re-index on `items` and `characters`
+    /// and ensures both indexes are materialized before cloning or publishing a snapshot (`D7`).
+    #[inline]
+    pub(crate) fn settle_secondary_indexes(&mut self) {
+        self.items.settle_and_ensure_index();
+        self.characters.settle_and_ensure_index();
+        debug_assert!(self.items.is_settled_with_index());
+        debug_assert!(self.characters.is_settled_with_index());
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    #[inline]
+    pub(crate) fn assert_secondary_indexes_settled(&self) {
+        debug_assert!(
+            self.items.is_settled_with_index(),
+            "published/before WorldStateSnapshot has pending or unindexed items"
+        );
+        debug_assert!(
+            self.characters.is_settled_with_index(),
+            "published/before WorldStateSnapshot has pending or unindexed characters"
+        );
     }
 
     /// Mutably looks up an item across persistent `items` and non-persisted `transient_items` (`#1087`).

@@ -665,7 +665,7 @@ impl Default for WorldRepository {
 
 impl WorldRepository {
     pub(crate) fn from_parts(
-        working: WorldStateSnapshot,
+        mut working: WorldStateSnapshot,
         conn: rusqlite::Connection,
         entity_block: i64,
         sqlite_path: Option<std::path::PathBuf>,
@@ -675,6 +675,7 @@ impl WorldRepository {
         let initial_seq = working.wal_seq;
         let entity_ids = std::sync::Arc::new(EntityIdAllocator::new(floor, entity_block));
         entity_ids.replace_referenced_ids(working.collect_referenced_entity_ids());
+        working.settle_secondary_indexes();
         let published = std::sync::Arc::new(working.clone());
         Self {
             inner: std::sync::Arc::new(WorldRepositoryInner {
@@ -1249,12 +1250,12 @@ impl WorldRepository {
             wal_seq: 0,
             markets_seeded: false,
             accounts: CowCell::new(HashMap::new()),
-            characters: CowMap::new(),
+            characters: crate::indexed_tables::IndexedCharacterTable::new(),
             skills: CowMap::new(),
             skill_queues: CowMap::new(),
             jump_clones: CowCell::new(HashMap::new()),
             active_implants: CowCell::new(HashMap::new()),
-            items: CowMap::new(),
+            items: crate::indexed_tables::IndexedItemTable::new(),
             saved_fittings: CowCell::new(HashMap::new()),
             market_orders,
             wallet_journal: CowIdVec::new(),
@@ -1541,6 +1542,7 @@ impl WorldRepository {
             .entity_ids
             .replace_referenced_ids(snap.collect_referenced_entity_ids());
         writer.seq = snap.wal_seq;
+        snap.settle_secondary_indexes();
         writer.working = snap;
         *self.inner.published.write().unwrap_or_else(|e| e.into_inner()) =
             std::sync::Arc::new(writer.working.clone());
@@ -1555,7 +1557,12 @@ impl WorldRepository {
         if !self.is_write_locked_by_current_thread() {
             crate::lock_rank::assert_locks_below(RANK_WORLD_INNER);
         }
-        std::sync::Arc::clone(&self.inner.published.read().unwrap_or_else(|e| e.into_inner()))
+        let snap = std::sync::Arc::clone(
+            &self.inner.published.read().unwrap_or_else(|e| e.into_inner()),
+        );
+        #[cfg(any(test, debug_assertions))]
+        snap.assert_secondary_indexes_settled();
+        snap
     }
 
     #[track_caller]
@@ -1563,11 +1570,17 @@ impl WorldRepository {
         if !self.is_write_locked_by_current_thread() {
             crate::lock_rank::assert_locks_below(RANK_WORLD_INNER);
         }
-        self.inner
+        let snap = self
+            .inner
             .published
             .try_read()
             .ok()
-            .map(|g| std::sync::Arc::clone(&g))
+            .map(|g| std::sync::Arc::clone(&g));
+        #[cfg(any(test, debug_assertions))]
+        if let Some(ref s) = snap {
+            s.assert_secondary_indexes_settled();
+        }
+        snap
     }
 
     #[track_caller]
@@ -1605,6 +1618,7 @@ impl WorldRepository {
 
         writer.working.next_entity_id =
             writer.working.next_entity_id.max(self.inner.entity_ids.current());
+        writer.working.settle_secondary_indexes();
         let before = writer.working.clone();
         let pre_alloc_snap_id = writer.working.next_entity_id;
 
@@ -1799,6 +1813,7 @@ impl WorldRepository {
                 Ok(()) => {
                     if did_mutate {
                         writer.seq = changes.seq;
+                        writer.working.settle_secondary_indexes();
                         *self.inner.published.write().unwrap_or_else(|e| e.into_inner()) =
                             std::sync::Arc::new(writer.working.clone());
                         self.inner
@@ -1818,6 +1833,7 @@ impl WorldRepository {
                                 .commit_counter_sync(&writer.conn, writer.working.next_entity_id);
                         }
                     } else if ephemeral_changed {
+                        writer.working.settle_secondary_indexes();
                         *self.inner.published.write().unwrap_or_else(|e| e.into_inner()) =
                             std::sync::Arc::new(writer.working.clone());
                     }
@@ -1836,6 +1852,7 @@ impl WorldRepository {
                 }
             }
         } else if ephemeral_changed {
+            writer.working.settle_secondary_indexes();
             *self.inner.published.write().unwrap_or_else(|e| e.into_inner()) =
                 std::sync::Arc::new(writer.working.clone());
         }
@@ -1949,6 +1966,7 @@ impl WorldRepository {
     {
         let mut writer = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
         let out = f(&mut writer.working);
+        writer.working.settle_secondary_indexes();
         *self.inner.published.write().unwrap_or_else(|e| e.into_inner()) =
             std::sync::Arc::new(writer.working.clone());
         out
@@ -2043,9 +2061,10 @@ impl WorldRepository {
         let mut writer = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
         sqlite_store::replace_sqlite_from_snapshot(&mut writer.conn, &saved.snapshot)?;
         writer.working = saved.snapshot.clone();
+        writer.working.settle_secondary_indexes();
         writer.seq = saved.snapshot.wal_seq;
         *self.inner.published.write().unwrap_or_else(|e| e.into_inner()) =
-            std::sync::Arc::new(saved.snapshot.clone());
+            std::sync::Arc::new(writer.working.clone());
         self.inner
             .tx_commit_count
             .store(saved.tx_commit_count, std::sync::atomic::Ordering::SeqCst);
