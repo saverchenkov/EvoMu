@@ -31,12 +31,16 @@ use crate::services::quasar_sov_mercden::{
     TYPE_MERCENARY_DEN_MANAGEMENT,
 };
 use crate::services::sov_services::{
-    emit_sov_structures_updated, TYPE_ORBITAL_SKYHOOK, TYPE_SOVEREIGNTY_HUB,
+    emit_sov_structures_updated, require_sov_character, sov_fault_into_bridge_rpc_error,
+    try_sov_mut_snapshot, TYPE_ORBITAL_SKYHOOK, TYPE_SOVEREIGNTY_HUB,
 };
 use eve_db::{InventoryFlag, InventoryItemRecord, PersistedMercenaryDen, UpwellStructureRecord};
 use eve_destiny::{Ball, MovementMode};
 use eve_machonet::SessionState;
-use eve_proto::{BridgeRpcError, ItemQty, PyRep};
+use eve_proto::{
+    BridgeRpcError, ClientError, InternalFaultKind, ItemQty, PyRep, RejectionFacts, RpcFault,
+    UserErrorArg, UserErrorKey,
+};
 use glam::DVec3;
 use std::sync::{Arc, RwLock};
 
@@ -113,15 +117,16 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-pub(crate) fn ship_free_cargo_m3(
+pub(crate) fn ship_free_cargo_m3_fault(
     ctx: &ServerContext,
     snap: &eve_db::WorldStateSnapshot,
     ship_id: i64,
-) -> Result<f64, BridgeRpcError> {
-    let ship_item = snap.items.get(&ship_id).ok_or_else(|| BridgeRpcError {
-        code: "ShipNotFound".into(),
-        message: format!("Active ship {ship_id} not found in inventory"),
-        client_error: None,
+) -> Result<f64, RpcFault> {
+    let ship_item = snap.items.get(&ship_id).ok_or_else(|| {
+        RpcFault::internal(
+            InternalFaultKind::NotFound,
+            format!("Active ship {ship_id} not found in inventory"),
+        )
     })?;
     let cap = ship_item
         .dynamic_attributes
@@ -130,15 +135,11 @@ pub(crate) fn ship_free_cargo_m3(
         .or_else(|| ctx.sde.types.get(&ship_item.type_id).map(|t| t.capacity))
         .unwrap_or(0.0);
     if cap <= 0.0 {
-        return Err(eve_proto::BridgeRpcError::with_client_error(
-            "NotEnoughCargoSpace",
-            format!("Active ship {ship_id} has no cargo hold capacity"),
-            eve_proto::ClientError::hold_capacity_error(
-                eve_proto::UserErrorKey::NotEnoughCargoSpace,
-                0.0,
-                0.0,
-            ),
-        ));
+        return Err(RpcFault::client(ClientError::hold_capacity_error(
+            UserErrorKey::NotEnoughCargoSpace,
+            0.0,
+            0.0,
+        )));
     }
     let used: f64 = snap
         .items
@@ -150,6 +151,14 @@ pub(crate) fn ship_free_cargo_m3(
         })
         .sum();
     Ok((cap - used).max(0.0))
+}
+
+pub(crate) fn ship_free_cargo_m3(
+    ctx: &ServerContext,
+    snap: &eve_db::WorldStateSnapshot,
+    ship_id: i64,
+) -> Result<f64, BridgeRpcError> {
+    ship_free_cargo_m3_fault(ctx, snap, ship_id).map_err(sov_fault_into_bridge_rpc_error)
 }
 
 // =========================================================================
@@ -175,25 +184,33 @@ pub async fn handle_anchor_mercenary_den_rpc(
     session: &mut SessionState,
     args: &[PyRep],
 ) -> Result<PyRep, BridgeRpcError> {
-    let (_, char_id) = ServerContext::require_character(session)?;
+    handle_anchor_mercenary_den_rpc_fault(ctx, session, args)
+        .await
+        .map_err(sov_fault_into_bridge_rpc_error)
+}
+
+async fn handle_anchor_mercenary_den_rpc_fault(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    args: &[PyRep],
+) -> Result<PyRep, RpcFault> {
+    let (_, char_id) = require_sov_character(session)?;
     if session.station_id.is_some() || session.structure_id.is_some() {
-        return Err(BridgeRpcError::ship_not_in_space(
-            session.ship_id.unwrap_or(0),
-            Some(char_id),
-            session.solar_system_id,
-            "anchor_mercenary_den",
-            "Cannot anchor a Mercenary Den while docked",
-        ));
+        return Err(RpcFault::client(ClientError::rejected(
+            UserErrorKey::CantShipNotPresent,
+            RejectionFacts::ShipNotInSpace {
+                ship_id: session.ship_id.unwrap_or(0),
+                char_id: Some(char_id),
+                solar_system_id: session.solar_system_id,
+                action: "anchor_mercenary_den".into(),
+            },
+        )));
     }
-    let sys_id = session.solar_system_id.ok_or_else(|| BridgeRpcError {
-        code: "NoSolarSystem".into(),
-        message: "No active solar system".into(),
-        client_error: None,
+    let sys_id = session.solar_system_id.ok_or_else(|| {
+        RpcFault::session_mismatch("No active solar system")
     })?;
-    let ship_id = session.ship_id.filter(|&id| id > 0).ok_or_else(|| BridgeRpcError {
-        code: "NoActiveShip".into(),
-        message: "Active ship required in space".into(),
-        client_error: None,
+    let ship_id = session.ship_id.filter(|&id| id > 0).ok_or_else(|| {
+        RpcFault::session_mismatch("Active ship required in space")
     })?;
     let sys_handle_opt = ctx.systems.get_handle(sys_id);
     let ship_ball_opt = match sys_handle_opt {
@@ -201,13 +218,15 @@ pub async fn handle_anchor_mercenary_den_rpc(
         None => None,
     };
     let (Some(sys_handle), Some((_, ship_ball))) = (sys_handle_opt, ship_ball_opt) else {
-        return Err(BridgeRpcError::ship_not_in_space(
-            ship_id,
-            Some(char_id),
-            Some(sys_id),
-            "anchor_mercenary_den",
-            format!("Ship {ship_id} is not present in space"),
-        ));
+        return Err(RpcFault::client(ClientError::rejected(
+            UserErrorKey::CantShipNotPresent,
+            RejectionFacts::ShipNotInSpace {
+                ship_id,
+                char_id: Some(char_id),
+                solar_system_id: Some(sys_id),
+                action: "anchor_mercenary_den".into(),
+            },
+        )));
     };
 
     let first_arg = args.first().and_then(|a| a.as_i64()).unwrap_or(0);
@@ -243,11 +262,10 @@ pub async fn handle_anchor_mercenary_den_rpc(
     };
     if !is_claimable_nullsec_system(&ctx.sde, sys_id) {
         emit_invalid("SovereigntyNullsecRequired");
-        return Err(BridgeRpcError {
-            code: "SovereigntyNullsecRequired".into(),
-            message: "Mercenary Dens can only be anchored in claimable sovereign nullsec".into(),
-            client_error: None,
-        });
+        return Err(RpcFault::client(ClientError::user_with_args(
+            UserErrorKey::CantAnchor,
+            [("type", UserErrorArg::Int(i64::from(TYPE_MERCENARY_DEN)))],
+        )));
     }
 
     // Support both V24 `structureDeployment.Anchor` 10-arg calls (`itemID, x, z, yaw, profileID,
@@ -298,11 +316,13 @@ pub async fn handle_anchor_mercenary_den_rpc(
     });
     if candidates.is_empty() {
         emit_invalid("SkyhookNotFound");
-        return Err(BridgeRpcError {
-            code: "SkyhookNotFound".into(),
-            message: "No active Orbital Skyhook found in this solar system".into(),
-            client_error: None,
-        });
+        return Err(RpcFault::client(ClientError::user_with_args(
+            UserErrorKey::MercenaryDenDeploymentFailedRequiresNearbySkyhook,
+            [
+                ("minDistance", UserErrorArg::Real(MERC_DEN_MAX_SKYHOOK_DIST_M)),
+                ("typeID", UserErrorArg::Int(i64::from(TYPE_MERCENARY_DEN))),
+            ],
+        )));
     }
 
     let mut chosen: Option<(i64, DVec3, Option<i64>, f64)> = None;
@@ -325,33 +345,30 @@ pub async fn handle_anchor_mercenary_den_rpc(
         .unwrap_or(0.0);
     if dist_m > MERC_DEN_MAX_SKYHOOK_DIST_M || deploy_dist_m > MERC_DEN_MAX_SKYHOOK_DIST_M {
         emit_invalid("MercenaryDenTooFarFromSkyhook");
-        return Err(BridgeRpcError {
-            code: "MercenaryDenTooFarFromSkyhook".into(),
-            message: format!(
-                "Ship or deployment position is {:.0} m from Orbital Skyhook {skyhook_id} (maximum {MERC_DEN_MAX_SKYHOOK_DIST_M:.0} m)",
-                dist_m.max(deploy_dist_m)
-            ),
-            client_error: None,
-        });
+        return Err(RpcFault::client(ClientError::user_with_args(
+            UserErrorKey::MercenaryDenDeploymentFailedRequiresNearbySkyhook,
+            [
+                ("minDistance", UserErrorArg::Real(MERC_DEN_MAX_SKYHOOK_DIST_M)),
+                ("typeID", UserErrorArg::Int(i64::from(TYPE_MERCENARY_DEN))),
+            ],
+        )));
     }
 
     let planet_id = match (skyhook_planet_opt, explicit_planet_id) {
         (Some(sp), Some(ep)) if sp != ep => {
             emit_invalid("DenPlanetMismatch");
-            return Err(BridgeRpcError {
-                code: "DenPlanetMismatch".into(),
-                message: format!("Planet {ep} does not match Skyhook {skyhook_id} planet {sp}"),
-                client_error: None,
-            });
+            return Err(RpcFault::internal(
+                InternalFaultKind::InvalidArgument,
+                format!("Planet {ep} does not match Skyhook {skyhook_id} planet {sp}"),
+            ));
         }
         (Some(sp), _) => sp,
         (None, Some(ep)) => ep,
         (None, None) => {
-            return Err(BridgeRpcError {
-                code: "SkyhookPlanetUnknown".into(),
-                message: format!("Orbital Skyhook {skyhook_id} has no bound planet"),
-                client_error: None,
-            });
+            return Err(RpcFault::internal(
+                InternalFaultKind::InvalidState,
+                format!("Orbital Skyhook {skyhook_id} has no bound planet"),
+            ));
         }
     };
     let is_temperate = ctx
@@ -361,11 +378,10 @@ pub async fn handle_anchor_mercenary_den_rpc(
         .any(|c| c.celestial_id == planet_id && c.type_id == 11);
     if !is_temperate {
         emit_invalid("PlanetNotTemperate");
-        return Err(BridgeRpcError {
-            code: "PlanetNotTemperate".into(),
-            message: format!("Planet {planet_id} is not a Temperate planet (type 11)"),
-            client_error: None,
-        });
+        return Err(RpcFault::client(ClientError::user_with_args(
+            UserErrorKey::MercenaryDenDeploymentFailedMustBeTemperatePlanet,
+            [("typeID", UserErrorArg::Int(i64::from(TYPE_MERCENARY_DEN)))],
+        )));
     }
 
     let now = ctx.now_unix();
@@ -375,18 +391,17 @@ pub async fn handle_anchor_mercenary_den_rpc(
         .unwrap_or_else(|| DVec3::new(sh_pos.x + 2_500.0, sh_pos.y, sh_pos.z));
     let den_name = custom_name.unwrap_or_else(|| format!("Mercenary Den ({char_id})"));
 
-    let den_id_res = ctx.db.try_with_mut_snapshot(|snap| {
+    let den_id_res = try_sov_mut_snapshot(&ctx.db, |snap| {
         if snap
             .system_states
             .get(&sys_id)
             .and_then(|s| s.sov_alliance_id)
             .is_none()
         {
-            return Err(BridgeRpcError {
-                code: "SovereigntyNotClaimed".into(),
-                message: format!("System {sys_id} does not have claimed sovereignty"),
-                client_error: None,
-            });
+            return Err(RpcFault::internal(
+                InternalFaultKind::InvalidState,
+                format!("System {sys_id} does not have claimed sovereignty"),
+            ));
         }
         let skill_lvl = snap
             .skills
@@ -402,13 +417,24 @@ pub async fn handle_anchor_mercenary_den_rpc(
             .filter(|d| d.owner_char_id == char_id)
             .count() as u64;
         if skill_lvl == 0 || owned >= skill_lvl {
-            return Err(BridgeRpcError {
-                code: "MercenaryDenCapExceeded".into(),
-                message: format!(
-                    "Character {char_id} owns {owned} Mercenary Dens (Mercenary Den Management cap: {skill_lvl})"
-                ),
-                client_error: None,
-            });
+            if skill_lvl >= MERCENARY_DEN_ABSOLUTE_MAX {
+                return Err(RpcFault::client(ClientError::user_with_args(
+                    UserErrorKey::MercenaryDenDeploymentFailedMaximumDensReached,
+                    [("typeID", UserErrorArg::Int(i64::from(TYPE_MERCENARY_DEN)))],
+                )));
+            }
+            let req_level = (skill_lvl + 1).min(MERCENARY_DEN_ABSOLUTE_MAX);
+            return Err(RpcFault::client(ClientError::user_with_args(
+                UserErrorKey::MercenaryDenDeploymentFailedSkillLimits,
+                [
+                    ("typeID", UserErrorArg::Int(i64::from(TYPE_MERCENARY_DEN))),
+                    (
+                        "skillTypeID",
+                        UserErrorArg::Int(i64::from(TYPE_MERCENARY_DEN_MANAGEMENT)),
+                    ),
+                    ("level", UserErrorArg::Int(req_level as i64)),
+                ],
+            )));
         }
         if snap
             .sov_runtime
@@ -416,26 +442,41 @@ pub async fn handle_anchor_mercenary_den_rpc(
             .values()
             .any(|d| d.skyhook_id == skyhook_id)
         {
-            return Err(BridgeRpcError {
-                code: "MercenaryDenAlreadyAnchoredOnSkyhook".into(),
-                message: format!("Orbital Skyhook {skyhook_id} already hosts a Mercenary Den"),
-                client_error: None,
-            });
+            return Err(RpcFault::client(ClientError::user_with_args(
+                UserErrorKey::MercenaryDenDeploymentFailedSkyhookAlreadyOccupied,
+                [("typeID", UserErrorArg::Int(i64::from(TYPE_MERCENARY_DEN)))],
+            )));
         }
         let item_id = if first_arg > 0 && first_arg != i64::from(TYPE_MERCENARY_DEN) {
-            let it = snap.items.get(&first_arg).filter(|i| i.type_id == TYPE_MERCENARY_DEN && i.quantity >= 1).ok_or_else(|| BridgeRpcError {
-                code: "MissingMercenaryDenItem".into(),
-                message: format!("Mercenary Den item {first_arg} not found"),
-                client_error: None,
+            let it = snap.items.get(&first_arg).filter(|i| i.type_id == TYPE_MERCENARY_DEN && i.quantity >= 1).ok_or_else(|| {
+                RpcFault::internal(
+                    InternalFaultKind::NotFound,
+                    format!("Mercenary Den item {first_arg} not found"),
+                )
             })?;
             if it.owner_id != char_id {
-                return Err(BridgeRpcError { code: "ItemOwnershipViolation".into(), message: format!("Character {char_id} does not own Mercenary Den item {first_arg}"), client_error: None });
+                return Err(RpcFault::client(ClientError::rejected(
+                    UserErrorKey::CantDoThatWithSomeoneElsesStuff,
+                    RejectionFacts::OwnershipOrLocationViolation {
+                        item_id: first_arg,
+                        owner_id: Some(it.owner_id),
+                        location_id: Some(it.location_id),
+                        required_owner_id: Some(char_id),
+                        required_location_id: Some(ship_id),
+                    },
+                )));
             }
             if it.location_id != ship_id || it.flag != InventoryFlag::Cargo {
-                return Err(BridgeRpcError { code: "ItemNotInCargo".into(), message: format!("Mercenary Den item {first_arg} must be in active ship cargo"), client_error: None });
+                return Err(RpcFault::internal(
+                    InternalFaultKind::InvalidState,
+                    format!("Mercenary Den item {first_arg} must be in active ship cargo"),
+                ));
             }
             if snap.is_item_or_ancestor_locked_or_impounded(first_arg) {
-                return Err(BridgeRpcError { code: "ItemLockedInContractOrJob".into(), message: format!("Mercenary Den item {first_arg} is locked in an open contract or industry job"), client_error: None });
+                return Err(RpcFault::client(ClientError::user_with_args(
+                    UserErrorKey::ItemLocked,
+                    [("item", UserErrorArg::Str(format!("Mercenary Den item {first_arg}")))],
+                )));
             }
             first_arg
         } else {
@@ -463,10 +504,11 @@ pub async fn handle_anchor_mercenary_den_rpc(
                 })
                 .map(|i| i.item_id)
                 .min()
-                .ok_or_else(|| BridgeRpcError {
-                    code: "MissingMercenaryDenItem".into(),
-                    message: "Ship cargo does not contain an unlocked Mercenary Den (85230)".into(),
-                    client_error: None,
+                .ok_or_else(|| {
+                    RpcFault::internal(
+                        InternalFaultKind::NotFound,
+                        "Ship cargo does not contain an unlocked Mercenary Den (85230)",
+                    )
                 })?
         };
         snap.consume_exact_item_quantity(
@@ -478,11 +520,7 @@ pub async fn handle_anchor_mercenary_den_rpc(
                 eve_db::ItemClassPolicy::ExactAssembledItem,
             ),
         )
-        .map_err(|e| BridgeRpcError {
-            code: "InventoryError".into(),
-            message: e.to_string(),
-            client_error: None,
-        })?;
+        .map_err(|e| RpcFault::internal(InternalFaultKind::InvalidState, e.to_string()))?;
 
         snap.next_entity_id += 1;
         let den_id = snap.next_entity_id;
@@ -536,11 +574,24 @@ pub async fn handle_anchor_mercenary_den_rpc(
     let den_id = match den_id_res {
         Ok(id) => id,
         Err(err) => {
-            if matches!(
-                err.code.as_str(),
-                "SovereigntyNotClaimed" | "MercenaryDenAlreadyAnchoredOnSkyhook" | "MercenaryDenCapExceeded"
-            ) {
-                emit_invalid(&err.code);
+            match &err {
+                RpcFault::Client(ce) => match ce.as_user_error().map(|(k, _)| k) {
+                    Some(
+                        UserErrorKey::MercenaryDenDeploymentFailedSkillLimits
+                        | UserErrorKey::MercenaryDenDeploymentFailedMaximumDensReached,
+                    ) => emit_invalid("MercenaryDenCapExceeded"),
+                    Some(UserErrorKey::MercenaryDenDeploymentFailedSkyhookAlreadyOccupied) => {
+                        emit_invalid("MercenaryDenAlreadyAnchoredOnSkyhook")
+                    }
+                    _ => {}
+                },
+                RpcFault::Internal {
+                    kind: InternalFaultKind::InvalidState,
+                    detail,
+                } if detail.contains("claimed sovereignty") => {
+                    emit_invalid("SovereigntyNotClaimed");
+                }
+                _ => {}
             }
             return Err(err);
         }
@@ -584,6 +635,33 @@ pub async fn handle_anchor_mercenary_den_rpc(
 /// Live `beyonce.CallComponentFromClient` handler for `comp_name == "mercenaryDen"`.
 pub async fn handle_mercden_component_call(
     ctx: &ServerContext,
+    session: &SessionState,
+    sys_id: u32,
+    char_id: i64,
+    ship_id: i64,
+    den_id: i64,
+    comp_name: &str,
+    comp_method: &str,
+    args: &[PyRep],
+) -> Result<PyRep, BridgeRpcError> {
+    handle_mercden_component_call_fault(
+        ctx,
+        session,
+        sys_id,
+        char_id,
+        ship_id,
+        den_id,
+        comp_name,
+        comp_method,
+        args,
+    )
+    .await
+    .map_err(sov_fault_into_bridge_rpc_error)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_mercden_component_call_fault(
+    ctx: &ServerContext,
     _session: &SessionState,
     sys_id: u32,
     char_id: i64,
@@ -592,16 +670,15 @@ pub async fn handle_mercden_component_call(
     comp_name: &str,
     comp_method: &str,
     _args: &[PyRep],
-) -> Result<PyRep, BridgeRpcError> {
+) -> Result<PyRep, RpcFault> {
     if !matches!(
         comp_method,
         "extract_infomorphs_to_ship" | "ExtractInfomorphsToShip" | "extract_infomorphs"
     ) {
-        return Err(BridgeRpcError {
-            code: "UnsupportedComponentCall".into(),
-            message: format!("Unsupported Mercenary Den component method {comp_name}.{comp_method}"),
-            client_error: None,
-        });
+        return Err(RpcFault::internal(
+            InternalFaultKind::NotSupported,
+            format!("Unsupported Mercenary Den component method {comp_name}.{comp_method}"),
+        ));
     }
     let sys_handle_opt = ctx.systems.get_handle(sys_id);
     let ship_ball_opt = match sys_handle_opt {
@@ -609,28 +686,29 @@ pub async fn handle_mercden_component_call(
         None => None,
     };
     let (Some(sys_handle), Some((_, ship_ball))) = (sys_handle_opt, ship_ball_opt) else {
-        return Err(BridgeRpcError::ship_not_in_space(
-            ship_id,
-            Some(char_id),
-            Some(sys_id),
-            "mercden_component_call",
-            format!("Ship {ship_id} is not in space in system {sys_id}"),
-        ));
+        return Err(RpcFault::client(ClientError::rejected(
+            UserErrorKey::CantShipNotPresent,
+            RejectionFacts::ShipNotInSpace {
+                ship_id,
+                char_id: Some(char_id),
+                solar_system_id: Some(sys_id),
+                action: "mercden_component_call".into(),
+            },
+        )));
     };
     let den_pos = ctx
         .db
         .with_snapshot(|s| s.structures.get(&den_id).map(|st| (st.solar_system_id, st.position)))
-        .ok_or_else(|| BridgeRpcError {
-            code: "MercenaryDenNotFound".into(),
-            message: format!("Mercenary Den {den_id} not found"),
-            client_error: None,
+        .ok_or_else(|| {
+            RpcFault::internal(
+                InternalFaultKind::NotFound,
+                format!("Mercenary Den {den_id} not found"),
+            )
         })?;
     if den_pos.0 != sys_id {
-        return Err(BridgeRpcError {
-            code: "MercenaryDenNotInSystem".into(),
-            message: format!("Mercenary Den {den_id} is not in system {sys_id}"),
-            client_error: None,
-        });
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::MercenaryDenMustBeInShipInSolarsystem,
+        )));
     }
     let live_den_pos = sys_handle
         .get_ball_snapshot(den_id)
@@ -641,16 +719,19 @@ pub async fn handle_mercden_component_call(
         .unwrap_or_else(|| DVec3::from_array(den_pos.1));
     let dist = (ship_ball.position.distance(live_den_pos) - ship_ball.radius - 150.0).max(0.0);
     if dist > MERC_DEN_MAX_SKYHOOK_DIST_M {
-        return Err(BridgeRpcError {
-            code: "MercenaryDenOutOfRange".into(),
-            message: format!("Ship is {dist:.0} m from Mercenary Den {den_id} (max 10,000 m)"),
-            client_error: None,
-        });
+        let target_name = crate::services::inventory_fitting::resolve_target_display_name(ctx, den_id);
+        return Err(RpcFault::client(ClientError::user_with_args(
+            UserErrorKey::TargetNotWithinRangeGeneric,
+            [
+                ("targetName", UserErrorArg::Str(target_name)),
+                ("desiredRange", UserErrorArg::Real(MERC_DEN_MAX_SKYHOOK_DIST_M)),
+            ],
+        )));
     }
 
     let now = ctx.now_unix();
     let pending: PendingNotices = Arc::new(RwLock::new(Vec::new()));
-    let (owner_share, tax_share) = ctx.db.try_with_mut_snapshot(|snap| {
+    let (owner_share, tax_share) = try_sov_mut_snapshot(&ctx.db, |snap| {
         let reinf = snap
             .sov_runtime
             .mercenary_den_reinforcement
@@ -662,26 +743,32 @@ pub async fn handle_mercden_component_call(
             .mercenary_dens
             .get(&den_id)
             .cloned()
-            .ok_or_else(|| BridgeRpcError {
-                code: "MercenaryDenNotFound".into(),
-                message: format!("Mercenary Den {den_id} not found"),
-                client_error: None,
+            .ok_or_else(|| {
+                RpcFault::internal(
+                    InternalFaultKind::NotFound,
+                    format!("Mercenary Den {den_id} not found"),
+                )
             })?;
         if den_check.owner_char_id != char_id {
-            return Err(BridgeRpcError {
-                code: "NotMercenaryDenOwner".into(),
-                message: "Only the owning character may extract Infomorph Decryption Keys".into(),
-                client_error: None,
-            });
+            return Err(RpcFault::client(ClientError::user(
+                UserErrorKey::MercenaryDenUnknown,
+            )));
         }
-        if !den_check.enabled || reinf.2 < 50 || now < reinf.0 {
-            return Err(BridgeRpcError {
-                code: "MercenaryDenReinforced".into(),
-                message: "Mercenary Den is reinforced and inaccessible until shields reach >= 50%".into(),
-                client_error: None,
-            });
+        if !den_check.enabled || now < reinf.0 {
+            return Err(RpcFault::client(ClientError::user(
+                UserErrorKey::MercenaryDenExtractionDeniedReinforced,
+            )));
         }
-        let free_m3 = ship_free_cargo_m3(ctx, snap, ship_id)?;
+        if reinf.2 < 50 {
+            return Err(RpcFault::client(ClientError::user_with_args(
+                UserErrorKey::MercenaryDenExtractionWithoutShieldHp,
+                [
+                    ("minShieldHpPercent", UserErrorArg::Int(50)),
+                    ("currentShieldHpPercent", UserErrorArg::Int(i64::from(reinf.2))),
+                ],
+            )));
+        }
+        let free_m3 = ship_free_cargo_m3_fault(ctx, snap, ship_id)?;
         let unit_vol = ctx
             .sde
             .types
@@ -694,11 +781,10 @@ pub async fn handle_mercden_component_call(
         let den_mut = snap.sov_runtime.mercenary_dens.get(&den_id).expect("checked");
         let total = den_mut.infomorphs;
         if total == 0 {
-            return Err(BridgeRpcError {
-                code: "NoInfomorphsAvailable".into(),
-                message: "Mercenary Den currently holds 0 Infomorph Decryption Keys".into(),
-                client_error: None,
-            });
+            return Err(RpcFault::internal(
+                InternalFaultKind::InvalidState,
+                "Mercenary Den currently holds 0 Infomorph Decryption Keys",
+            ));
         }
         let skyhook_id = den_mut.skyhook_id;
         let tax_pct = u32::from(
@@ -712,15 +798,11 @@ pub async fn handle_mercden_component_call(
         let full_tax_qty = (total.saturating_mul(tax_pct)) / 100;
         let full_owner_qty = total.saturating_sub(full_tax_qty);
         if full_owner_qty > 0 && max_owner_units == 0 {
-            return Err(eve_proto::BridgeRpcError::with_client_error(
-                "NotEnoughCargoSpace",
-                "Active ship does not have enough free cargo capacity to extract Infomorph Decryption Keys",
-                eve_proto::ClientError::hold_capacity_error(
-                    eve_proto::UserErrorKey::NotEnoughCargoSpace,
-                    unit_vol,
-                    free_m3.max(0.0),
-                ),
-            ));
+            return Err(RpcFault::client(ClientError::hold_capacity_error(
+                UserErrorKey::NotEnoughCargoSpace,
+                unit_vol,
+                free_m3.max(0.0),
+            )));
         }
         let extracted_total = if max_owner_units >= full_owner_qty || tax_pct >= 100 {
             total
@@ -729,15 +811,11 @@ pub async fn handle_mercden_component_call(
             u32::try_from(scaled.min(u64::from(total))).unwrap_or(total)
         };
         if extracted_total == 0 {
-            return Err(eve_proto::BridgeRpcError::with_client_error(
-                "NotEnoughCargoSpace",
-                "Active ship does not have enough free cargo capacity to extract Infomorph Decryption Keys",
-                eve_proto::ClientError::hold_capacity_error(
-                    eve_proto::UserErrorKey::NotEnoughCargoSpace,
-                    unit_vol,
-                    free_m3.max(0.0),
-                ),
-            ));
+            return Err(RpcFault::client(ClientError::hold_capacity_error(
+                UserErrorKey::NotEnoughCargoSpace,
+                unit_vol,
+                free_m3.max(0.0),
+            )));
         }
         let den_mut = snap.sov_runtime.mercenary_dens.get_mut(&den_id).expect("checked");
         den_mut.infomorphs = total.saturating_sub(extracted_total);
@@ -895,6 +973,16 @@ pub async fn apply_mercenary_den_weapon_damage(
     den_id: i64,
     damage: f64,
 ) -> Result<PyRep, BridgeRpcError> {
+    apply_mercenary_den_weapon_damage_fault(ctx, den_id, damage)
+        .await
+        .map_err(sov_fault_into_bridge_rpc_error)
+}
+
+pub(crate) async fn apply_mercenary_den_weapon_damage_fault(
+    ctx: &ServerContext,
+    den_id: i64,
+    damage: f64,
+) -> Result<PyRep, RpcFault> {
     let now = ctx.now_unix();
     let pending: PendingNotices = Arc::new(RwLock::new(Vec::new()));
     enum Outcome {
@@ -905,7 +993,7 @@ pub async fn apply_mercenary_den_weapon_damage(
         .sde
         .resolve_wreck_type_id(TYPE_MERCENARY_DEN, None)
         .unwrap_or(86_175);
-    let outcome = ctx.db.try_with_mut_snapshot(|snap| {
+    let outcome = try_sov_mut_snapshot(&ctx.db, |snap| {
         let (mut reinf_until, mut vuln_end, _) = snap
             .sov_runtime
             .mercenary_den_reinforcement
@@ -913,11 +1001,10 @@ pub async fn apply_mercenary_den_weapon_damage(
             .copied()
             .unwrap_or((0, 0, 100));
         if reinf_until > 0 && now < reinf_until {
-            return Err(BridgeRpcError {
-                code: "MercenaryDenReinforced".into(),
-                message: format!("Mercenary Den {den_id} is reinforced until {reinf_until}"),
-                client_error: None,
-            });
+            return Err(RpcFault::client(ClientError::user_with_args(
+                UserErrorKey::SovStructureReinforcedCantPerformOperation,
+                [("structure", UserErrorArg::Str("Mercenary Den".into()))],
+            )));
         }
         let Some((sys_id, pos_arr, is_destroyed)) = snap.structures.get(&den_id).map(|st| {
             (
@@ -926,18 +1013,16 @@ pub async fn apply_mercenary_den_weapon_damage(
                 st.state.eq_ignore_ascii_case("destroyed"),
             )
         }) else {
-            return Err(BridgeRpcError {
-                code: "MercenaryDenNotFound".into(),
-                message: format!("Mercenary Den {den_id} not found"),
-                client_error: None,
-            });
+            return Err(RpcFault::internal(
+                InternalFaultKind::NotFound,
+                format!("Mercenary Den {den_id} not found"),
+            ));
         };
         if is_destroyed {
-            return Err(BridgeRpcError {
-                code: "StructureDestroyed".into(),
-                message: format!("Mercenary Den {den_id} is already destroyed"),
-                client_error: None,
-            });
+            return Err(RpcFault::internal(
+                InternalFaultKind::InvalidState,
+                format!("Mercenary Den {den_id} is already destroyed"),
+            ));
         }
         if vuln_end > 0 && now >= vuln_end {
             reinf_until = 0;
@@ -1132,36 +1217,48 @@ pub async fn apply_mercenary_den_shield_repair(
     den_id: i64,
     repair_hp: f64,
 ) -> Result<(u8, bool), BridgeRpcError> {
+    apply_mercenary_den_shield_repair_fault(ctx, sys_id, ship_id, den_id, repair_hp)
+        .await
+        .map_err(sov_fault_into_bridge_rpc_error)
+}
+
+async fn apply_mercenary_den_shield_repair_fault(
+    ctx: &ServerContext,
+    sys_id: u32,
+    ship_id: i64,
+    den_id: i64,
+    repair_hp: f64,
+) -> Result<(u8, bool), RpcFault> {
     let sys_handle_opt = ctx.systems.get_handle(sys_id);
     let ship_ball_opt = match sys_handle_opt {
         Some(ref sys_handle) => sys_handle.get_ball_snapshot(ship_id).await.ok().flatten(),
         None => None,
     };
     let (Some(sys_handle), Some((_, ship_ball))) = (sys_handle_opt, ship_ball_opt) else {
-        return Err(BridgeRpcError::ship_not_in_space(
-            ship_id,
-            None,
-            Some(sys_id),
-            "mercenary_den_shield_repair",
-            "Ship must be in space to repair Mercenary Den shields",
-        ));
+        return Err(RpcFault::client(ClientError::rejected(
+            UserErrorKey::CantShipNotPresent,
+            RejectionFacts::ShipNotInSpace {
+                ship_id,
+                char_id: None,
+                solar_system_id: Some(sys_id),
+                action: "mercenary_den_shield_repair".into(),
+            },
+        )));
     };
     let den_pos_opt = ctx
         .db
         .with_snapshot(|s| s.structures.get(&den_id).map(|st| (st.solar_system_id, st.position)));
     let Some((den_sys, pos_arr)) = den_pos_opt else {
-        return Err(BridgeRpcError {
-            code: "MercenaryDenNotFound".into(),
-            message: format!("Mercenary Den {den_id} not found"),
-            client_error: None,
-        });
+        return Err(RpcFault::internal(
+            InternalFaultKind::NotFound,
+            format!("Mercenary Den {den_id} not found"),
+        ));
     };
     if den_sys != sys_id {
-        return Err(BridgeRpcError {
-            code: "TargetNotInSystem".into(),
-            message: "Mercenary Den is not in the same solar system".into(),
-            client_error: None,
-        });
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidState,
+            "Mercenary Den is not in the same solar system",
+        ));
     }
     let den_pos = sys_handle
         .get_ball_snapshot(den_id)
@@ -1172,17 +1269,16 @@ pub async fn apply_mercenary_den_shield_repair(
         .unwrap_or_else(|| DVec3::from_array(pos_arr));
     let den_dist = ship_ball.position.distance(den_pos);
     if den_dist > 50_000.0 {
-        return Err(eve_proto::BridgeRpcError::target_out_of_range(
+        return Err(RpcFault::client(ClientError::target_too_far(
             crate::services::inventory_fitting::resolve_target_display_name(ctx, den_id),
             ship_ball.type_id as i64,
             den_dist,
-            "Mercenary Den is outside Remote Shield Booster range",
-        ));
+        )));
     }
 
     let now = ctx.now_unix();
     let pending: PendingNotices = Arc::new(RwLock::new(Vec::new()));
-    let res = ctx.db.try_with_mut_snapshot(|snap| {
+    let res = try_sov_mut_snapshot(&ctx.db, |snap| {
         let (mut reinf_until, mut vuln_end, _) = snap
             .sov_runtime
             .mercenary_den_reinforcement
@@ -1190,28 +1286,25 @@ pub async fn apply_mercenary_den_shield_repair(
             .copied()
             .unwrap_or((0, 0, 100));
         if reinf_until > 0 && now < reinf_until {
-            return Err(BridgeRpcError {
-                code: "MercenaryDenStillInReinforcement".into(),
-                message: format!("Mercenary Den {den_id} cannot be repaired while reinforced until {reinf_until}"),
-                client_error: None,
-            });
+            return Err(RpcFault::client(ClientError::user_with_args(
+                UserErrorKey::SovStructureReinforcedCantPerformOperation,
+                [("structure", UserErrorArg::Str("Mercenary Den".into()))],
+            )));
         }
         let is_destroyed = match snap.structures.get(&den_id) {
             Some(st) => st.state.eq_ignore_ascii_case("destroyed"),
             None => {
-                return Err(BridgeRpcError {
-                    code: "MercenaryDenNotFound".into(),
-                    message: format!("Mercenary Den {den_id} not found"),
-                    client_error: None,
-                });
+                return Err(RpcFault::internal(
+                    InternalFaultKind::NotFound,
+                    format!("Mercenary Den {den_id} not found"),
+                ));
             }
         };
         if is_destroyed {
-            return Err(BridgeRpcError {
-                code: "StructureDestroyed".into(),
-                message: format!("Mercenary Den {den_id} is already destroyed"),
-                client_error: None,
-            });
+            return Err(RpcFault::internal(
+                InternalFaultKind::InvalidState,
+                format!("Mercenary Den {den_id} is already destroyed"),
+            ));
         }
         let was_enabled = snap
             .sov_runtime
@@ -1275,25 +1368,22 @@ pub async fn apply_mercenary_den_shield_repair(
 
 /// Dispatches high-slot weapon damage to Mercenary Dens, Skyhooks, or FW/Insurgency structures,
 /// consuming weapon ammo charges and stamping `last_damage_tick`.
-pub async fn dispatch_special_structure_attack(
+fn consume_special_structure_attack_charges_fault(
     ctx: &ServerContext,
     char_id: i64,
     structure_id: i64,
     st_type_id: u32,
     is_fw_ins: bool,
-    volley_dmg: f64,
-    tick: u64,
     charges: &[i64],
-) -> Result<PyRep, BridgeRpcError> {
+) -> Result<(Vec<(eve_db::InventoryItemRecord, i32)>, Vec<(i64, String)>), RpcFault> {
     if st_type_id != TYPE_MERCENARY_DEN
         && st_type_id != crate::services::sov_services::TYPE_ORBITAL_SKYHOOK
         && !is_fw_ins
     {
-        return Err(BridgeRpcError {
-            code: "InvalidSpecialStructure".into(),
-            message: format!("Structure {structure_id} is not a special target"),
-            client_error: None,
-        });
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            format!("Structure {structure_id} is not a special target"),
+        ));
     }
     let charge_opts = eve_db::ConsumeExactOptions {
         reject_fitted: false,
@@ -1306,33 +1396,52 @@ pub async fn dispatch_special_structure_attack(
     let mut charge_counts: std::collections::BTreeMap<i64, i32> = std::collections::BTreeMap::new();
     for &cid in charges {
         let entry = charge_counts.entry(cid).or_insert(0);
-        *entry = entry.checked_add(1).ok_or_else(|| {
-            BridgeRpcError::no_charges_loaded(0, format!("Charge {cid} count overflow"))
-        })?;
+        *entry = entry
+            .checked_add(1)
+            .ok_or_else(|| RpcFault::client(ClientError::no_charges(0)))?;
     }
-    let (consumed_backups, consumed_cnames): (Vec<(eve_db::InventoryItemRecord, i32)>, Vec<(i64, String)>) =
-        if !charge_counts.is_empty() {
-            ctx.db.try_with_mut_snapshot(|snap| {
-                let mut backups = Vec::with_capacity(charge_counts.len());
-                let mut cnames = Vec::new();
-                for (&cid, &needed) in &charge_counts {
-                    let pre_rec = snap
-                        .items
-                        .get(&cid)
-                        .cloned()
-                        .ok_or_else(|| BridgeRpcError::from_user_key(eve_proto::UserErrorKey::ItemNotFound))?;
-                    if let Some(pre_cname) = snap.item_custom_names.get(&cid).cloned() {
-                        cnames.push((cid, pre_cname));
-                    }
-                    snap.consume_exact_item_quantity(cid, needed, charge_opts.clone())
-                        .map_err(|e| BridgeRpcError::no_charges_loaded(0, e.to_string()))?;
-                    backups.push((pre_rec, needed));
-                }
-                Ok::<_, BridgeRpcError>((backups, cnames))
-            })?
-        } else {
-            (Vec::new(), Vec::new())
-        };
+    if charge_counts.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    try_sov_mut_snapshot(&ctx.db, |snap| {
+        let mut backups = Vec::with_capacity(charge_counts.len());
+        let mut cnames = Vec::new();
+        for (&cid, &needed) in &charge_counts {
+            let pre_rec = snap
+                .items
+                .get(&cid)
+                .cloned()
+                .ok_or_else(|| RpcFault::client(ClientError::no_charges(0)))?;
+            if let Some(pre_cname) = snap.item_custom_names.get(&cid).cloned() {
+                cnames.push((cid, pre_cname));
+            }
+            snap.consume_exact_item_quantity(cid, needed, charge_opts.clone())
+                .map_err(|_| RpcFault::client(ClientError::no_charges(0)))?;
+            backups.push((pre_rec, needed));
+        }
+        Ok((backups, cnames))
+    })
+}
+
+pub async fn dispatch_special_structure_attack(
+    ctx: &ServerContext,
+    char_id: i64,
+    structure_id: i64,
+    st_type_id: u32,
+    is_fw_ins: bool,
+    volley_dmg: f64,
+    tick: u64,
+    charges: &[i64],
+) -> Result<PyRep, BridgeRpcError> {
+    let (consumed_backups, consumed_cnames) = consume_special_structure_attack_charges_fault(
+        ctx,
+        char_id,
+        structure_id,
+        st_type_id,
+        is_fw_ins,
+        charges,
+    )
+    .map_err(sov_fault_into_bridge_rpc_error)?;
     let dmg_res = if st_type_id == TYPE_MERCENARY_DEN {
         apply_mercenary_den_weapon_damage(ctx, structure_id, volley_dmg).await
     } else if st_type_id == crate::services::sov_services::TYPE_ORBITAL_SKYHOOK {
@@ -1366,12 +1475,13 @@ pub async fn dispatch_special_structure_attack(
             return Err(e);
         }
     };
-    ctx.db.try_with_mut_snapshot(|snap| {
+    try_sov_mut_snapshot(&ctx.db, |snap| {
         if let Some(s) = snap.structures.get_mut(&structure_id) {
             s.last_damage_tick = tick;
         }
-        Ok::<(), BridgeRpcError>(())
-    })?;
+        Ok(())
+    })
+    .map_err(sov_fault_into_bridge_rpc_error)?;
     Ok(rep)
 }
 
@@ -1411,13 +1521,22 @@ pub async fn handle_confirm_skyhook_sov_management(
     session: &SessionState,
     args: &[PyRep],
 ) -> Result<PyRep, BridgeRpcError> {
-    let (_, char_id) = ServerContext::require_character(session)?;
+    handle_confirm_skyhook_sov_management_fault(ctx, session, args)
+        .await
+        .map_err(sov_fault_into_bridge_rpc_error)
+}
+
+pub(crate) async fn handle_confirm_skyhook_sov_management_fault(
+    ctx: &ServerContext,
+    session: &SessionState,
+    args: &[PyRep],
+) -> Result<PyRep, RpcFault> {
+    let (_, char_id) = require_sov_character(session)?;
     let Some(skyhook_id) = args.first().and_then(|a| a.as_i64()) else {
-        return Err(BridgeRpcError {
-            code: "InvalidArguments".into(),
-            message: "ConfirmSkyhookSovManagement requires skyhookID".into(),
-            client_error: None,
-        });
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            "ConfirmSkyhookSovManagement requires skyhookID",
+        ));
     };
     let tax_pct = args
         .get(1)
@@ -1451,11 +1570,9 @@ pub async fn handle_confirm_skyhook_sov_management(
     });
 
     if !is_authorized {
-        return Err(BridgeRpcError {
-            code: "CorpRoleDenied".into(),
-            message: "Only owner corporation directors or sovereign alliance directors may configure Skyhook management and tax".into(),
-            client_error: None,
-        });
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::CantConfigureCorpStationMgrRoleLacking,
+        )));
     }
 
     ctx.db.with_mut_snapshot(|snap| {
@@ -1477,6 +1594,27 @@ pub fn try_handle_sov_hub_data_hack(
     base_coherence: f64,
     base_strength: f64,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
+    try_handle_sov_hub_data_hack_fault(
+        ctx,
+        char_id,
+        target_id,
+        module_id,
+        mod_type,
+        base_coherence,
+        base_strength,
+    )
+    .map(|res| res.map_err(sov_fault_into_bridge_rpc_error))
+}
+
+fn try_handle_sov_hub_data_hack_fault(
+    ctx: &ServerContext,
+    char_id: i64,
+    target_id: i64,
+    module_id: i64,
+    mod_type: &eve_sde::InvType,
+    base_coherence: f64,
+    base_strength: f64,
+) -> Option<Result<PyRep, RpcFault>> {
     let sov_hub_opt = ctx.db.with_snapshot(|snap| {
         let st = snap.structures.get(&target_id)?;
         if st.type_id != crate::services::sov_services::TYPE_SOVEREIGNTY_HUB {
@@ -1493,34 +1631,30 @@ pub fn try_handle_sov_hub_data_hack(
     });
     let (_hub_sys, is_friendly, is_destroyed) = sov_hub_opt?;
     if mod_type.name.contains("Relic") || matches!(mod_type.type_id, 22177 | 22178) {
-        return Some(Err(BridgeRpcError {
-            code: "DataAnalyzerRequired".into(),
-            message: "Hacking a Sovereignty Hub requires a Data Analyzer".into(),
-            client_error: None,
-        }));
+        return Some(Err(RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            "Hacking a Sovereignty Hub requires a Data Analyzer",
+        )));
     }
     if is_destroyed {
-        return Some(Err(BridgeRpcError {
-            code: "TargetDestroyed".into(),
-            message: "Cannot hack destroyed Sovereignty Hub".into(),
-            client_error: None,
-        }));
+        return Some(Err(RpcFault::internal(
+            InternalFaultKind::InvalidState,
+            "Cannot hack destroyed Sovereignty Hub",
+        )));
     }
     if is_friendly {
-        return Some(Err(BridgeRpcError {
-            code: "CannotHackFriendlySovHub".into(),
-            message: "Cannot hack your own corporation or alliance Sovereignty Hub".into(),
-            client_error: None,
-        }));
+        return Some(Err(RpcFault::internal(
+            InternalFaultKind::PermissionDenied,
+            "Cannot hack your own corporation or alliance Sovereignty Hub",
+        )));
     }
     let skills = ctx.character_skill_levels(char_id);
     let hack_lvl = skills.get(&3405).copied().unwrap_or(0).max(skills.get(&3408).copied().unwrap_or(0));
     if hack_lvl == 0 {
-        return Some(Err(BridgeRpcError {
-            code: "HackingSkillRequired".into(),
-            message: "Hacking (3405) or Archaeology (3408) skill required to operate analyzer".into(),
-            client_error: None,
-        }));
+        return Some(Err(RpcFault::internal(
+            InternalFaultKind::PermissionDenied,
+            "Hacking (3405) or Archaeology (3408) skill required to operate analyzer",
+        )));
     }
     let coherence = base_coherence + 10.0 * (hack_lvl as f64);
     let strength = base_strength + 2.0 * (hack_lvl as f64);
@@ -1586,65 +1720,119 @@ pub async fn handle_anchor_sov_hub_rpc(
     session: &mut SessionState,
     args: &[PyRep],
 ) -> Result<PyRep, BridgeRpcError> {
-    let (_, char_id) = ServerContext::require_character(session)?;
+    handle_anchor_sov_hub_rpc_fault(ctx, session, args)
+        .await
+        .map_err(sov_fault_into_bridge_rpc_error)
+}
+
+async fn handle_anchor_sov_hub_rpc_fault(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    args: &[PyRep],
+) -> Result<PyRep, RpcFault> {
+    let (_, char_id) = require_sov_character(session)?;
     if session.station_id.is_some() || session.structure_id.is_some() {
-        return Err(BridgeRpcError { code: "ShipDocked".into(), message: "Cannot anchor a Sovereignty Hub while docked".into(), client_error: None });
+        return Err(RpcFault::client(ClientError::rejected(
+            UserErrorKey::CantShipNotPresent,
+            RejectionFacts::ShipNotInSpace {
+                ship_id: session.ship_id.unwrap_or(0),
+                char_id: Some(char_id),
+                solar_system_id: session.solar_system_id,
+                action: "anchor_sov_hub".into(),
+            },
+        )));
     }
-    let sys_id = session.solar_system_id.ok_or_else(|| BridgeRpcError { code: "NoSolarSystem".into(), message: "Session has no active solarSystemID".into(), client_error: None })?;
+    let sys_id = session
+        .solar_system_id
+        .ok_or_else(|| RpcFault::session_mismatch("Session has no active solarSystemID"))?;
     let ship_id = session.ship_id.unwrap_or_else(|| ctx.db.with_snapshot(|s| s.characters.get(&char_id).map(|c| c.active_ship_id).unwrap_or(0)));
     if !is_claimable_nullsec_system(&ctx.sde, sys_id) {
-        return Err(BridgeRpcError { code: "CannotAnchorSovHubOutsideNullSec".into(), message: format!("Sovereignty Hub can only be anchored in claimable null-security space (system {sys_id})"), client_error: None });
+        return Err(RpcFault::client(ClientError::user_with_args(
+            UserErrorKey::CantAnchor,
+            [("type", UserErrorArg::Int(i64::from(TYPE_SOVEREIGNTY_HUB)))],
+        )));
     }
     let sys_handle_opt = ctx.systems.get_handle(sys_id);
     let ship_ball_opt = match sys_handle_opt {
         Some(ref sys_handle) => sys_handle
             .get_ball_snapshot(ship_id)
             .await
-            .map_err(|e| BridgeRpcError {
-                code: "DestinyQueryFailed".into(),
-                message: e,
-                client_error: None,
-            })?,
+            .map_err(|e| RpcFault::internal(InternalFaultKind::ActorUnavailable, e))?,
         None => None,
     };
     let (Some(sys_handle), Some((_, ship_ball))) = (sys_handle_opt, ship_ball_opt) else {
-        return Err(BridgeRpcError::ship_not_in_space(
-            ship_id,
-            Some(char_id),
-            Some(sys_id),
-            "anchor_sov_hub",
-            format!("Active ship {ship_id} is not spawned in space"),
-        ));
+        return Err(RpcFault::client(ClientError::rejected(
+            UserErrorKey::CantShipNotPresent,
+            RejectionFacts::ShipNotInSpace {
+                ship_id,
+                char_id: Some(char_id),
+                solar_system_id: Some(sys_id),
+                action: "anchor_sov_hub".into(),
+            },
+        )));
     };
     let name = args.iter().filter_map(|a| a.as_str()).map(str::trim).filter(|s| !s.is_empty()).next_back().unwrap_or("Sovereignty Hub").to_string();
     let first_arg = args.first().and_then(|a| a.as_i64()).unwrap_or(0);
     let now = ctx.now_unix();
-    let hub_id = ctx.db.try_with_mut_snapshot(|snap| {
+    let hub_id = try_sov_mut_snapshot(&ctx.db, |snap| {
         let corp_id = snap.characters.get(&char_id).map(|c| c.corporation_id).or(session.corporation_id).unwrap_or(0);
         let ally_id = snap.corporations.get(&corp_id).and_then(|c| c.alliance_id).or(session.alliance_id)
-            .ok_or_else(|| BridgeRpcError { code: "AllianceRequired".into(), message: "Anchoring a Sovereignty Hub requires membership in an alliance".into(), client_error: None })?;
+            .ok_or_else(|| {
+                RpcFault::client(ClientError::user_with_args(
+                    UserErrorKey::CannotLaunchRequiresAlliance,
+                    [("deployTypeID", UserErrorArg::Int(i64::from(TYPE_SOVEREIGNTY_HUB)))],
+                ))
+            })?;
         let (is_ceo, roles) =
             snap.effective_corp_roles_at_db(corp_id, char_id, None, now);
         if !is_ceo && (roles & (eve_db::corp_roles::ROLE_DIRECTOR | eve_db::corp_roles::ROLE_STATION_MANAGER)) == 0 {
-            return Err(BridgeRpcError { code: "CorpRoleDenied".into(), message: "Anchoring a Sovereignty Hub requires Director or Station Manager role".into(), client_error: None });
+            return Err(RpcFault::client(ClientError::user_with_args(
+                UserErrorKey::CantAnchorGantryInsufficientRoles,
+                [("typeName", UserErrorArg::Str("Sovereignty Hub".into()))],
+            )));
         }
         if snap.system_states.get(&sys_id).and_then(|s| s.sov_alliance_id).is_some_and(|aid| aid != ally_id) {
-            return Err(BridgeRpcError { code: "SovereigntyHeldByAnotherAlliance".into(), message: format!("System {sys_id} is currently claimed by another alliance"), client_error: None });
+            return Err(RpcFault::client(ClientError::user_with_args(
+                UserErrorKey::CantAnchorStructureRequiresSovereignty,
+                [("typeID", UserErrorArg::Int(i64::from(TYPE_SOVEREIGNTY_HUB)))],
+            )));
         }
         if snap.structures.values().any(|s| s.solar_system_id == sys_id && s.type_id == TYPE_SOVEREIGNTY_HUB && !s.state.eq_ignore_ascii_case("destroyed")) {
-            return Err(BridgeRpcError { code: "SovHubAlreadyPresent".into(), message: format!("System {sys_id} already has an active Sovereignty Hub"), client_error: None });
+            return Err(RpcFault::client(ClientError::user(
+                UserErrorKey::CantAnchorInfrastructureHubAnotherHubPresent,
+            )));
         }
         let item_id = if first_arg > 0 && first_arg != i64::from(TYPE_SOVEREIGNTY_HUB) {
             let it = snap.items.get(&first_arg).filter(|i| i.type_id == TYPE_SOVEREIGNTY_HUB && i.quantity >= 1)
-                .ok_or_else(|| BridgeRpcError { code: "MissingStructureItem".into(), message: format!("Sovereignty Hub item {first_arg} not found"), client_error: None })?;
+                .ok_or_else(|| {
+                    RpcFault::internal(
+                        InternalFaultKind::NotFound,
+                        format!("Sovereignty Hub item {first_arg} not found"),
+                    )
+                })?;
             if it.owner_id != char_id && it.owner_id != corp_id {
-                return Err(BridgeRpcError { code: "ItemOwnershipViolation".into(), message: format!("Character {char_id} does not own Sovereignty Hub item {first_arg}"), client_error: None });
+                return Err(RpcFault::client(ClientError::rejected(
+                    UserErrorKey::CantDoThatWithSomeoneElsesStuff,
+                    RejectionFacts::OwnershipOrLocationViolation {
+                        item_id: first_arg,
+                        owner_id: Some(it.owner_id),
+                        location_id: Some(it.location_id),
+                        required_owner_id: Some(char_id),
+                        required_location_id: Some(ship_id),
+                    },
+                )));
             }
             if it.location_id != ship_id || it.flag != InventoryFlag::Cargo {
-                return Err(BridgeRpcError { code: "ItemNotInCargo".into(), message: format!("Sovereignty Hub item {first_arg} must be in active ship cargo"), client_error: None });
+                return Err(RpcFault::internal(
+                    InternalFaultKind::InvalidState,
+                    format!("Sovereignty Hub item {first_arg} must be in active ship cargo"),
+                ));
             }
             if snap.is_item_or_ancestor_locked_or_impounded(first_arg) {
-                return Err(BridgeRpcError { code: "ItemLockedInContractOrJob".into(), message: format!("Sovereignty Hub item {first_arg} is locked in an open contract or industry job"), client_error: None });
+                return Err(RpcFault::client(ClientError::user_with_args(
+                    UserErrorKey::ItemLocked,
+                    [("item", UserErrorArg::Str(format!("Sovereignty Hub item {first_arg}")))],
+                )));
             }
             first_arg
         } else {
@@ -1670,7 +1858,12 @@ pub async fn handle_anchor_sov_hub_rpc(
                             .is_ok()
                 })
                 .map(|i| i.item_id).min()
-                .ok_or_else(|| BridgeRpcError { code: "MissingStructureItem".into(), message: "Unlocked Sovereignty Hub item not found in active ship cargo".into(), client_error: None })?
+                .ok_or_else(|| {
+                    RpcFault::internal(
+                        InternalFaultKind::NotFound,
+                        "Unlocked Sovereignty Hub item not found in active ship cargo",
+                    )
+                })?
         };
         if let Some(hub_owner) = snap.items.get(&item_id).map(|i| i.owner_id) {
             let mut opts = eve_db::ConsumeExactOptions::for_owner_exact(
@@ -1679,10 +1872,11 @@ pub async fn handle_anchor_sov_hub_rpc(
                 eve_db::ItemClassPolicy::ExactAssembledItem,
             );
             opts.active_ship_id = Some(ship_id);
-            snap.consume_exact_item_quantity(item_id, 1, opts).map_err(|e| BridgeRpcError {
-                code: "ItemLockedInContractOrJob".into(),
-                message: e.to_string(),
-                client_error: None,
+            snap.consume_exact_item_quantity(item_id, 1, opts).map_err(|_| {
+                RpcFault::client(ClientError::user_with_args(
+                    UserErrorKey::ItemLocked,
+                    [("item", UserErrorArg::Str(format!("Sovereignty Hub item {item_id}")))],
+                ))
             })?;
         }
         snap.next_entity_id += 1;

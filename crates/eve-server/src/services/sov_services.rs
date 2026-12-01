@@ -6,9 +6,122 @@ use crate::router::NotificationTarget;
 use crate::router::ServerContext;
 pub use eve_db::PersistedSovState as SovRuntimeState;
 use eve_machonet::SessionState;
-use eve_proto::{BridgeRpcError, PyRep};
+use eve_proto::{
+    BridgeRpcError, ClientError, InternalFaultKind, PyRep, RejectionFacts, RpcFault, UserErrorArg,
+    UserErrorKey,
+};
 use eve_sde::classification::{is_npc_corporation, is_player_corporation};
 use std::collections::HashMap;
+
+#[derive(Debug)]
+struct SovTxFault(RpcFault);
+
+impl eve_db::FromWalError for SovTxFault {
+    fn from_wal_error(err: String) -> Self {
+        Self(RpcFault::internal(
+            InternalFaultKind::Database,
+            format!("PersistenceFailure: {err}"),
+        ))
+    }
+}
+
+impl From<RpcFault> for SovTxFault {
+    #[inline]
+    fn from(fault: RpcFault) -> Self {
+        Self(fault)
+    }
+}
+
+pub(crate) fn try_sov_mut_snapshot<T>(
+    db: &eve_db::WorldRepository,
+    f: impl FnOnce(&mut eve_db::WorldStateSnapshot) -> Result<T, RpcFault>,
+) -> Result<T, RpcFault> {
+    db.try_with_mut_snapshot(|snap| f(snap).map_err(SovTxFault))
+        .map_err(|e| e.0)
+}
+
+pub(crate) fn require_sov_character(
+    session: &SessionState,
+) -> Result<(u64, i64), RpcFault> {
+    let uid = session.user_id.ok_or_else(|| {
+        RpcFault::session_mismatch("Unauthorized: authentication required before calling this service")
+    })?;
+    let cid = session.character_id.ok_or_else(|| {
+        RpcFault::session_mismatch(
+            "CharacterNotSelected: character selection required before calling this service",
+        )
+    })?;
+    Ok((uid, cid))
+}
+
+pub(crate) fn require_sov_auth(session: &SessionState) -> Result<u64, RpcFault> {
+    session.user_id.ok_or_else(|| {
+        RpcFault::session_mismatch("Unauthorized: authentication required before calling this service")
+    })
+}
+
+pub(crate) fn sov_fault_into_bridge_rpc_error(fault: RpcFault) -> BridgeRpcError {
+    match fault {
+        RpcFault::Client(ref ce) => {
+            if let Some(facts) = ce.rejection_facts() {
+                match facts {
+                    RejectionFacts::ShipNotInSpace {
+                        ship_id,
+                        char_id,
+                        solar_system_id,
+                        action,
+                    } => {
+                        return BridgeRpcError::ship_not_in_space(
+                            *ship_id,
+                            *char_id,
+                            *solar_system_id,
+                            action.clone(),
+                            format!("Ship {ship_id} is not in space ({action})"),
+                        );
+                    }
+                    RejectionFacts::InsufficientRole {
+                        required_role_mask,
+                        actual_role_mask,
+                        action,
+                    } if *required_role_mask == eve_machonet::service_roles::ROLE_GM_MASK => {
+                        return BridgeRpcError::insufficient_role_with_code(
+                            "GMRoleRequired",
+                            *required_role_mask,
+                            *actual_role_mask,
+                            action.clone(),
+                            format!("{action} requires GM role"),
+                        );
+                    }
+                    RejectionFacts::OwnershipOrLocationViolation {
+                        item_id,
+                        owner_id,
+                        location_id,
+                        required_owner_id,
+                        required_location_id,
+                    } => {
+                        return BridgeRpcError::ownership_or_location_violation(
+                            *item_id,
+                            *owner_id,
+                            *location_id,
+                            *required_owner_id,
+                            *required_location_id,
+                            format!("Ownership or location violation on item {item_id}"),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            if matches!(
+                ce.as_user_error().map(|(k, _)| k),
+                Some(UserErrorKey::NoCharges)
+            ) {
+                return BridgeRpcError::no_charges_loaded(0, "No charges loaded");
+            }
+            fault.into_bridge_rpc_error()
+        }
+        other => other.into_bridge_rpc_error(),
+    }
+}
 
 /// SDE Type ID for Orbital Skyhook.
 pub const TYPE_ORBITAL_SKYHOOK: u32 = 81080;
@@ -167,11 +280,12 @@ fn caller_can_attach_fuel_access_group(
         || grp.members.get(&0).copied().is_some_and(is_acl_role_allowed)
 }
 
-fn parse_skyhook_ids_arg(args: &[PyRep]) -> Result<Vec<i64>, BridgeRpcError> {
-    let invalid = || BridgeRpcError {
-        code: "InvalidArguments".into(),
-        message: "DestroySkyhooks requires a non-empty collection of positive skyhookIDs".into(),
-        client_error: None,
+fn parse_skyhook_ids_arg(args: &[PyRep]) -> Result<Vec<i64>, RpcFault> {
+    let invalid = || {
+        RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            "DestroySkyhooks requires a non-empty collection of positive skyhookIDs",
+        )
     };
     if args.len() != 1 {
         return Err(invalid());
@@ -411,29 +525,27 @@ pub fn is_hub_hacked(ctx: &ServerContext, hub_id: i64) -> bool {
 }
 
 /// Claims sovereignty in `sys_id` for `alliance_id` with `hub_id`.
-pub fn claim_system_sovereignty(
+pub(crate) fn claim_system_sovereignty_fault(
     ctx: &ServerContext,
     sys_id: u32,
     alliance_id: i64,
     corp_id: i64,
     hub_id: i64,
-) -> Result<(), BridgeRpcError> {
+) -> Result<(), RpcFault> {
     let now = ctx.now_unix();
-    ctx.db.try_with_mut_snapshot(|snap| {
+    try_sov_mut_snapshot(&ctx.db, |snap| {
         let Some(st) = snap.system_states.get_mut(&sys_id) else {
-            return Err(BridgeRpcError {
-                code: "SystemNotFound".into(),
-                message: format!("System {sys_id} not initialized"),
-                client_error: None,
-            });
+            return Err(RpcFault::internal(
+                InternalFaultKind::NotFound,
+                format!("System {sys_id} not initialized"),
+            ));
         };
         if let Some(existing) = st.sov_alliance_id {
             if existing != alliance_id {
-                return Err(BridgeRpcError {
-                    code: "SovereigntyHeldByAnotherAlliance".into(),
-                    message: format!("System {sys_id} sovereignty is held by alliance {existing}"),
-                    client_error: None,
-                });
+                return Err(RpcFault::client(ClientError::user_with_args(
+                    UserErrorKey::CantAnchorStructureRequiresSovereignty,
+                    [("typeID", UserErrorArg::Int(i64::from(TYPE_SOVEREIGNTY_HUB)))],
+                )));
             }
         }
         st.solar_system_id = sys_id;
@@ -479,6 +591,18 @@ pub fn claim_system_sovereignty(
     Ok(())
 }
 
+/// Claims sovereignty in `sys_id` for `alliance_id` with `hub_id`.
+pub fn claim_system_sovereignty(
+    ctx: &ServerContext,
+    sys_id: u32,
+    alliance_id: i64,
+    corp_id: i64,
+    hub_id: i64,
+) -> Result<(), BridgeRpcError> {
+    claim_system_sovereignty_fault(ctx, sys_id, alliance_id, corp_id, hub_id)
+        .map_err(sov_fault_into_bridge_rpc_error)
+}
+
 /// Claims sovereignty in `sys_id` and yields to allow destiny event emission.
 pub async fn claim_system_sovereignty_async(
     ctx: &ServerContext,
@@ -487,7 +611,8 @@ pub async fn claim_system_sovereignty_async(
     corp_id: i64,
     hub_id: i64,
 ) -> Result<(), BridgeRpcError> {
-    claim_system_sovereignty(ctx, sys_id, alliance_id, corp_id, hub_id)?;
+    claim_system_sovereignty_fault(ctx, sys_id, alliance_id, corp_id, hub_id)
+        .map_err(sov_fault_into_bridge_rpc_error)?;
     tokio::task::yield_now().await;
     Ok(())
 }
@@ -525,11 +650,27 @@ pub async fn handle(
     service: &str,
     method: &str,
     args: &[PyRep],
-    _kwargs: &HashMap<String, PyRep>,
+    kwargs: &HashMap<String, PyRep>,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
+    if (service, method) == ("warpVectorMgr", "UseVector") {
+        return Some(handle_use_warp_vector(ctx, session, args).await);
+    }
+    handle_fault(ctx, session, service, method, args, kwargs)
+        .await
+        .map(|res| res.map_err(sov_fault_into_bridge_rpc_error))
+}
+
+pub(crate) async fn handle_fault(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    service: &str,
+    method: &str,
+    args: &[PyRep],
+    _kwargs: &HashMap<String, PyRep>,
+) -> Option<Result<PyRep, RpcFault>> {
     match (service, method) {
         ("sovMgr", "SetSovHubFuelAccessGroup") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_sov_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -539,12 +680,10 @@ pub async fn handle(
                 Some(v) => match v.as_i64() {
                     Some(id) if id >= 0 => id,
                     _ => {
-                        return Some(Err(BridgeRpcError {
-                            code: "InvalidArguments".into(),
-                            message: "fuelAccessGroupID must be a non-negative integer or None"
-                                .into(),
-                            client_error: None,
-                        }));
+                        return Some(Err(RpcFault::internal(
+                            InternalFaultKind::InvalidArgument,
+                            "fuelAccessGroupID must be a non-negative integer or None",
+                        )));
                     }
                 },
             };
@@ -552,11 +691,10 @@ pub async fn handle(
             let now_unix = ctx.now_unix();
             let validated = ctx.db.with_snapshot(|snap| {
                 let Some(hub_id) = resolve_sov_hub_id(snap, arg0, session.solar_system_id) else {
-                    return Err(BridgeRpcError {
-                        code: "InvalidArguments".into(),
-                        message: "SetSovHubFuelAccessGroup requires hubID or solarSystemID".into(),
-                        client_error: None,
-                    });
+                    return Err(RpcFault::internal(
+                        InternalFaultKind::InvalidArgument,
+                        "SetSovHubFuelAccessGroup requires hubID or solarSystemID",
+                    ));
                 };
                 if !session_is_sov_hub_owner_manager(
                     snap,
@@ -564,20 +702,16 @@ pub async fn handle(
                     char_id,
                     now_unix,
                 ) {
-                    return Err(BridgeRpcError {
-                        code: "CorpRoleDenied".into(),
-                        message: "Only owner corporation directors or station managers may set hub fuel access group".into(),
-                        client_error: None,
-                    });
+                    return Err(RpcFault::client(ClientError::user(
+                        UserErrorKey::CantConfigureCorpStationMgrRoleLacking,
+                    )));
                 }
                 if access_group_id > 0 {
                     let ext = crate::services::station_structure::structure_upwell_ops::load_ext_state(snap);
                     let Some(grp) = ext.owner_groups.get(&access_group_id) else {
-                        return Err(BridgeRpcError {
-                            code: "AccessGroupNotFound".into(),
-                            message: format!("Fuel access group {access_group_id} not found"),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user(
+                            UserErrorKey::GroupNotFound,
+                        )));
                     };
                     let (char_corp, char_alliance) = caller_corp_and_alliance(snap, char_id);
                     if !caller_can_attach_fuel_access_group(
@@ -586,11 +720,9 @@ pub async fn handle(
                         char_alliance.unwrap_or(0),
                         grp,
                     ) {
-                        return Err(BridgeRpcError {
-                            code: "AccessGroupAccessDenied".into(),
-                            message: "Caller does not have access to attach this fuel access group".into(),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user(
+                            UserErrorKey::AccessDenied,
+                        )));
                     }
                 }
                 Ok(hub_id)
@@ -607,7 +739,7 @@ pub async fn handle(
         }
 
         ("sovMgr", "GetSovHubFuelAccessGroup") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_sov_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -615,11 +747,10 @@ pub async fn handle(
             let now_unix = ctx.now_unix();
             let resolved = ctx.db.with_snapshot(|snap| {
                 let Some(hub_id) = resolve_sov_hub_id(snap, arg0, session.solar_system_id) else {
-                    return Err(BridgeRpcError {
-                        code: "InvalidArguments".into(),
-                        message: "GetSovHubFuelAccessGroup requires hubID or solarSystemID".into(),
-                        client_error: None,
-                    });
+                    return Err(RpcFault::internal(
+                        InternalFaultKind::InvalidArgument,
+                        "GetSovHubFuelAccessGroup requires hubID or solarSystemID",
+                    ));
                 };
                 if !session_can_access_sov_hub_fuel(
                     snap,
@@ -632,11 +763,9 @@ pub async fn handle(
                     char_id,
                     now_unix,
                 ) {
-                    return Err(BridgeRpcError {
-                        code: "CorpRoleDenied".into(),
-                        message: "Only authorized hub fuel ACL members or owner corporation managers may read hub fuel access group".into(),
-                        client_error: None,
-                    });
+                    return Err(RpcFault::client(ClientError::user(
+                        UserErrorKey::AccessDenied,
+                    )));
                 }
                 Ok(hub_id)
             });
@@ -649,7 +778,7 @@ pub async fn handle(
         }
 
         ("sovMgr", "IsOnLocalSovHubFuelAccessGroup") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_sov_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -665,11 +794,11 @@ pub async fn handle(
         }
 
         ("sovMgr", "ConfirmSkyhookSovManagement") => {
-            Some(crate::services::sov_gameplay::handle_confirm_skyhook_sov_management(ctx, session, args).await)
+            Some(crate::services::sov_gameplay::handle_confirm_skyhook_sov_management_fault(ctx, session, args).await)
         }
 
         ("sovMgr", "DestroySkyhooks") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_sov_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -698,17 +827,15 @@ pub async fn handle(
                 }
             });
             if !is_corp_director {
-                return Some(Err(BridgeRpcError {
-                    code: "CorpRoleDenied".into(),
-                    message: "Only owner corporation directors or station managers may destroy skyhooks".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::client(ClientError::user(
+                    UserErrorKey::CantConfigureCorpStationMgrRoleLacking,
+                ))));
             }
 
             let now_unix = ctx.now_unix();
             let pending: super::quasar_sov_hub::PendingNotices =
                 std::sync::Arc::new(std::sync::RwLock::new(Vec::new()));
-            let destroy_res = ctx.db.try_with_mut_snapshot(|snap| {
+            let destroy_res = try_sov_mut_snapshot(&ctx.db, |snap| {
                 let char_corp = snap.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
                 let mut by_system: std::collections::BTreeMap<u32, Vec<i64>> =
                     std::collections::BTreeMap::new();
@@ -717,29 +844,23 @@ pub async fn handle(
                         s.type_id == TYPE_ORBITAL_SKYHOOK
                             && !s.state.eq_ignore_ascii_case("destroyed")
                     }) else {
-                        return Err(BridgeRpcError {
-                            code: "InvalidArguments".into(),
-                            message: format!("Structure {sid} is not a live Orbital Skyhook"),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::internal(
+                            InternalFaultKind::NotFound,
+                            format!("Structure {sid} is not a live Orbital Skyhook"),
+                        ));
                     };
                     if s.owner_corp_id != char_corp {
-                        return Err(BridgeRpcError {
-                            code: "CorpRoleDenied".into(),
-                            message: format!(
-                                "Cannot destroy Skyhook {sid} owned by another corporation"
-                            ),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user(
+                            UserErrorKey::CantConfigureCorpStationMgrRoleLacking,
+                        )));
                     }
                     if snap.sov_runtime.skyhook_silo_links.contains_key(&sid) {
-                        return Err(BridgeRpcError {
-                            code: "ActiveReagentHeist".into(),
-                            message: format!(
+                        return Err(RpcFault::internal(
+                            InternalFaultKind::InvalidState,
+                            format!(
                                 "Cannot destroy Skyhook {sid} while a reagent siphon link is active"
                             ),
-                            client_error: None,
-                        });
+                        ));
                     }
                     let damaged_hp = s.shield_hp < crate::services::sov_gameplay::SKYHOOK_BASE_SHIELD_HP
                         || s.armor_hp < crate::services::sov_gameplay::SKYHOOK_BASE_ARMOR_HP
@@ -756,14 +877,10 @@ pub async fn handle(
                     ) || s.reinforced_until_unix > now_unix
                         || damaged_hp
                     {
-                        return Err(BridgeRpcError {
-                            code: "StructureReinforcedOrDamaged".into(),
-                            message: format!(
-                                "Cannot destroy Skyhook {sid} while reinforced or damaged (state={})",
-                                s.state
-                            ),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user_with_args(
+                            UserErrorKey::SovStructureReinforcedCantPerformOperation,
+                            [("structure", UserErrorArg::Str("Orbital Skyhook".into()))],
+                        )));
                     }
                     by_system.entry(s.solar_system_id).or_default().push(sid);
                 }
@@ -773,7 +890,7 @@ pub async fn handle(
                     let (skyhook_ids, removed_dens, removed_mto_balls) =
                         super::quasar_sov_workforce::with_system_hub_network_reconcile::<
                             _,
-                            BridgeRpcError,
+                            RpcFault,
                         >(
                             snap,
                             &ctx.sde,
@@ -798,7 +915,7 @@ pub async fn handle(
                         )?;
                     per_system.push((sys_id, skyhook_ids, removed_dens, removed_mto_balls));
                 }
-                Ok::<_, BridgeRpcError>(per_system)
+                Ok(per_system)
             });
             let per_system = match destroy_res {
                 Ok(v) => v,
@@ -845,12 +962,12 @@ pub async fn handle(
         }
 
         ("colonyResourcesMgr", "GetMyCorporationSkyhooks") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_sov_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
             let now_unix = ctx.now_unix();
-            let skyhooks = ctx.db.with_snapshot(|snap| -> Result<Vec<PyRep>, BridgeRpcError> {
+            let skyhooks = ctx.db.with_snapshot(|snap| -> Result<Vec<PyRep>, RpcFault> {
                 let corp_id = snap
                     .characters
                     .get(&char_id)
@@ -861,10 +978,9 @@ pub async fn handle(
                 if corp_id <= 0
                     || (corp_record.is_none() && is_npc_corporation(&ctx.sde, corp_id))
                 {
-                    return Err(crate::services::account_services::err(
-                        "CorpRoleDenied",
-                        "NPC corporations cannot manage Skyhooks",
-                    ));
+                    return Err(RpcFault::client(ClientError::user(
+                        UserErrorKey::NotAvailableForNpcCorp,
+                    )));
                 }
                 if !session.has_gm_role() {
                     if let Some(corp) = corp_record {
@@ -872,10 +988,15 @@ pub async fn handle(
                             && !corp.members.is_empty()
                             && !corp.members.contains(&char_id)
                         {
-                            return Err(crate::services::account_services::err(
-                                "CorpRoleDenied",
-                                format!("Character {char_id} is not a member of corporation {corp_id}"),
-                            ));
+                            return Err(RpcFault::client(ClientError::user_with_args(
+                                UserErrorKey::CrpAccessDenied,
+                                [(
+                                    "reason",
+                                    UserErrorArg::Str(format!(
+                                        "Character {char_id} is not a member of corporation {corp_id}"
+                                    )),
+                                )],
+                            )));
                         }
                         let (is_ceo, eff_roles) = snap.effective_corp_roles_at_db(
                             corp_id,
@@ -890,16 +1011,14 @@ pub async fn handle(
                                 eve_db::corp_roles::ROLE_STATION_MANAGER,
                             )
                         {
-                            return Err(crate::services::account_services::err(
-                                "CorpRoleDenied",
-                                "Viewing corporation Skyhooks requires Station Manager or Director role",
-                            ));
+                            return Err(RpcFault::client(ClientError::user(
+                                UserErrorKey::CannotAccessCorpStructureListLackingRoles,
+                            )));
                         }
                     } else {
-                        return Err(crate::services::account_services::err(
-                            "CorpRoleDenied",
-                            "Viewing corporation Skyhooks requires Station Manager or Director role",
-                        ));
+                        return Err(RpcFault::client(ClientError::user(
+                            UserErrorKey::CannotAccessCorpStructureListLackingRoles,
+                        )));
                     }
                 }
                 Ok(snap
@@ -987,7 +1106,7 @@ pub async fn handle(
         }
 
         ("devIndexManager", "GetDevelopmentIndicesForSystem") => {
-            let _ = match ServerContext::require_auth(session) {
+            let _ = match require_sov_auth(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -1000,11 +1119,10 @@ pub async fn handle(
                 .ok()
                 .filter(|id| ctx.sde.solar_systems.contains_key(id))
             else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidSolarSystem".into(),
-                    message: format!("Solar system {raw_sys} does not exist"),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::NotFound,
+                    format!("Solar system {raw_sys} does not exist"),
+                )));
             };
             let res = ctx.db.with_snapshot(|snap| {
                 let st = snap.system_states.get(&sys_id);
@@ -1039,10 +1157,6 @@ pub async fn handle(
             Some(Ok(res))
         }
 
-        ("warpVectorMgr", "UseVector") => {
-            Some(handle_use_warp_vector(ctx, session, args).await)
-        }
-
         ("map", "GetCurrentSovData") => {
             let filter_loc_id = match args.first() {
                 None | Some(PyRep::None) => None,
@@ -1050,11 +1164,10 @@ pub async fn handle(
                     Some(0) => None,
                     Some(id) if id > 0 => Some(u32::try_from(id).ok()),
                     _ => {
-                        return Some(Err(BridgeRpcError {
-                            code: "InvalidArguments".into(),
-                            message: "map.GetCurrentSovData locationID must be a positive integer or None".into(),
-                            client_error: None,
-                        }));
+                        return Some(Err(RpcFault::internal(
+                            InternalFaultKind::InvalidArgument,
+                            "map.GetCurrentSovData locationID must be a positive integer or None",
+                        )));
                     }
                 },
             };
@@ -1117,11 +1230,9 @@ pub async fn handle(
 
         ("beyonce", "GetCynoJammerState") => {
             let Some(sys_id) = session.solar_system_id else {
-                return Some(Err(BridgeRpcError {
-                    code: "NoSolarSystem".into(),
-                    message: "Session has no active solar system".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::session_mismatch(
+                    "Session has no active solar system",
+                )));
             };
             Some(Ok(
                 crate::services::inventory_fitting::fitting_cyno_portal::cyno_jammer_state_ticks(ctx, sys_id)
@@ -1159,21 +1270,30 @@ pub fn handle_reset_last_clone_jump_time(
     ctx: &ServerContext,
     session: &SessionState,
 ) -> Result<PyRep, BridgeRpcError> {
+    handle_reset_last_clone_jump_time_fault(ctx, session).map_err(sov_fault_into_bridge_rpc_error)
+}
+
+fn handle_reset_last_clone_jump_time_fault(
+    ctx: &ServerContext,
+    session: &SessionState,
+) -> Result<PyRep, RpcFault> {
     if !session.has_gm_role() {
-        return Err(BridgeRpcError::insufficient_role_with_code(
-            "GMRoleRequired",
-            eve_machonet::service_roles::ROLE_GM_MASK,
-            session.role,
-            "jumpCloneSvc.ResetLastCloneJumpTime",
-            "jumpCloneSvc.ResetLastCloneJumpTime requires GM role",
-        ));
+        return Err(RpcFault::client(ClientError::rejected(
+            UserErrorKey::InsufficientRoles,
+            RejectionFacts::InsufficientRole {
+                required_role_mask: eve_machonet::service_roles::ROLE_GM_MASK,
+                actual_role_mask: session.role,
+                action: "jumpCloneSvc.ResetLastCloneJumpTime".into(),
+            },
+        )));
     }
-    let (_, char_id) = ServerContext::require_character(session)?;
-    ctx.db.try_with_mut_snapshot(|snap| {
-        let ch = snap.characters.get_mut(&char_id).ok_or_else(|| BridgeRpcError {
-            code: "CharacterNotFound".into(),
-            message: format!("Character {char_id} not found"),
-            client_error: None,
+    let (_, char_id) = require_sov_character(session)?;
+    try_sov_mut_snapshot(&ctx.db, |snap| {
+        let ch = snap.characters.get_mut(&char_id).ok_or_else(|| {
+            RpcFault::internal(
+                InternalFaultKind::NotFound,
+                format!("Character {char_id} not found"),
+            )
         })?;
         ch.last_clone_jump_unix = 0;
         ch.version += 1;
@@ -1220,31 +1340,47 @@ pub fn handle_contract_delete_notif(
     method: &str,
     args: &[PyRep],
 ) -> Result<PyRep, BridgeRpcError> {
-    let (_, char_id) = ServerContext::require_character(session)?;
+    handle_contract_delete_notif_fault(ctx, session, method, args)
+        .map_err(sov_fault_into_bridge_rpc_error)
+}
+
+fn handle_contract_delete_notif_fault(
+    ctx: &ServerContext,
+    session: &SessionState,
+    method: &str,
+    args: &[PyRep],
+) -> Result<PyRep, RpcFault> {
+    let (_, char_id) = require_sov_character(session)?;
     let cid = args
         .first()
         .and_then(|a| a.as_i64())
         .filter(|&v| v > 0)
-        .ok_or_else(|| BridgeRpcError {
-            code: "InvalidArgument".into(),
-            message: format!("contractProxy.{method} requires a positive contractID"),
-            client_error: None,
+        .ok_or_else(|| {
+            RpcFault::internal(
+                InternalFaultKind::InvalidArgument,
+                format!("contractProxy.{method} requires a positive contractID"),
+            )
         })?;
     let for_corp = args
         .get(1)
         .is_some_and(|v| v.as_bool() == Some(true) || v.as_i64().unwrap_or(0) != 0);
     let session_corp_id = session.corporation_id;
     let now_unix = ctx.now_unix();
-    let changed = ctx.db.try_with_mut_snapshot(|snap| {
+    let changed = try_sov_mut_snapshot(&ctx.db, |snap| {
         let effective_caller_corp = resolve_contract_caller_corp(snap, char_id, session_corp_id);
         let owner_id = if for_corp { effective_caller_corp } else { char_id };
         if for_corp {
             if !is_player_corporation(&ctx.sde, effective_caller_corp) {
-                return Err(BridgeRpcError {
-                    code: "CrpAccessDenied".into(),
-                    message: "Corporation contract notifications require a player corporation".into(),
-                    client_error: None,
-                });
+                return Err(RpcFault::client(ClientError::user_with_args(
+                    UserErrorKey::CrpAccessDenied,
+                    [(
+                        "reason",
+                        UserErrorArg::Str(
+                            "Corporation contract notifications require a player corporation"
+                                .into(),
+                        ),
+                    )],
+                )));
             }
             if !crate::services::contracts_service::has_corp_contract_role(
                 snap,
@@ -1252,19 +1388,22 @@ pub fn handle_contract_delete_notif(
                 effective_caller_corp,
                 now_unix,
             ) {
-                return Err(BridgeRpcError {
-                    code: "CrpAccessDenied".into(),
-                    message: "Deleting corporation contract notifications requires Contract Manager or Director role".into(),
-                    client_error: None,
-                });
+                return Err(RpcFault::client(ClientError::user_with_args(
+                    UserErrorKey::CrpAccessDenied,
+                    [(
+                        "reason",
+                        UserErrorArg::Str(
+                            "Deleting corporation contract notifications requires Contract Manager or Director role"
+                                .into(),
+                        ),
+                    )],
+                )));
             }
         }
         let Some(c) = snap.contracts.get(&cid).cloned() else {
-            return Err(BridgeRpcError {
-                code: "ContractNotFound".into(),
-                message: format!("Contract {cid} does not exist"),
-                client_error: None,
-            });
+            return Err(RpcFault::client(ClientError::user(
+                UserErrorKey::ConContractNotFound,
+            )));
         };
         let is_related = c.issuer_id == owner_id
             || c.issuer_corp_id == owner_id
@@ -1273,11 +1412,9 @@ pub fn handle_contract_delete_notif(
             || c.current_bidder_id == Some(owner_id)
             || c.bid_history.iter().any(|&(b, _, _)| b == owner_id || b == char_id);
         if !is_related {
-            return Err(BridgeRpcError {
-                code: "ContractAccessDenied".into(),
-                message: format!("Owner {owner_id} is not associated with contract {cid}"),
-                client_error: None,
-            });
+            return Err(RpcFault::client(ClientError::user(
+                UserErrorKey::ConContractNotFound,
+            )));
         }
         if c.status == "Outstanding" && c.expiration_unix > 0 && c.expiration_unix <= now_unix {
             let _ = snap.resolve_expired_contract(cid, now_unix);
@@ -1309,7 +1446,16 @@ pub fn handle_contract_delete_multiple(
     session: &SessionState,
     args: &[PyRep],
 ) -> Result<PyRep, BridgeRpcError> {
-    let (_, char_id) = ServerContext::require_character(session)?;
+    handle_contract_delete_multiple_fault(ctx, session, args)
+        .map_err(sov_fault_into_bridge_rpc_error)
+}
+
+fn handle_contract_delete_multiple_fault(
+    ctx: &ServerContext,
+    session: &SessionState,
+    args: &[PyRep],
+) -> Result<PyRep, RpcFault> {
+    let (_, char_id) = require_sov_character(session)?;
     let cids: Vec<i64> = match args.first() {
         Some(PyRep::List(list) | PyRep::Tuple(list)) => {
             list.iter().filter_map(|v| v.as_i64()).collect()
@@ -1318,15 +1464,14 @@ pub fn handle_contract_delete_multiple(
         _ => Vec::new(),
     };
     if cids.is_empty() {
-        return Err(BridgeRpcError {
-            code: "InvalidArgument".into(),
-            message: "contractProxy.DeleteMultipleContracts requires a non-empty list of contractIDs".into(),
-            client_error: None,
-        });
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            "contractProxy.DeleteMultipleContracts requires a non-empty list of contractIDs",
+        ));
     }
     let session_corp_id = session.corporation_id;
     let now_unix = ctx.now_unix();
-    let (deleted, failed, transferred_ids) = ctx.db.try_with_mut_snapshot(|snap| {
+    let (deleted, failed, transferred_ids) = try_sov_mut_snapshot(&ctx.db, |snap| {
         let effective_caller_corp = resolve_contract_caller_corp(snap, char_id, session_corp_id);
         let corp_mgr = crate::services::contracts_service::has_corp_contract_role(
             snap,
@@ -1400,7 +1545,7 @@ pub fn handle_contract_delete_multiple(
                 fail.push(PyRep::Integer(cid));
             }
         }
-        Ok::<_, BridgeRpcError>((del, fail, transferred_ids))
+        Ok::<_, RpcFault>((del, fail, transferred_ids))
     })?;
     if !transferred_ids.is_empty() {
         crate::services::quasar_cosmetics_live::strip_ship_cosmetics_for_ships(&ctx.db, &transferred_ids);
@@ -1415,16 +1560,26 @@ pub fn handle_contract_get_items_in_dockable(
     session: &SessionState,
     args: &[PyRep],
 ) -> Result<PyRep, BridgeRpcError> {
-    let (_, char_id) = ServerContext::require_character(session)?;
+    handle_contract_get_items_in_dockable_fault(ctx, session, args)
+        .map_err(sov_fault_into_bridge_rpc_error)
+}
+
+fn handle_contract_get_items_in_dockable_fault(
+    ctx: &ServerContext,
+    session: &SessionState,
+    args: &[PyRep],
+) -> Result<PyRep, RpcFault> {
+    let (_, char_id) = require_sov_character(session)?;
     let loc_id = args
         .first()
         .and_then(|a| a.as_i64())
         .or_else(|| session.station_id.or(session.structure_id))
         .filter(|&id| id > 0)
-        .ok_or_else(|| BridgeRpcError {
-            code: "InvalidArgument".into(),
-            message: "contractProxy.GetItemsInDockableLocation requires a valid dockable locationID".into(),
-            client_error: None,
+        .ok_or_else(|| {
+            RpcFault::internal(
+                InternalFaultKind::InvalidArgument,
+                "contractProxy.GetItemsInDockableLocation requires a valid dockable locationID",
+            )
         })?;
     let for_corp = args
         .get(1)
