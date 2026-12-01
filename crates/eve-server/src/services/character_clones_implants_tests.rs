@@ -1719,6 +1719,126 @@ fn list_stations_blocks_docked_scoped_escalation_and_covers_titles_pending_deliv
     );
 }
 
+#[test]
+fn indexed_paperdoll_and_list_stations_zero_full_walks() {
+    let mut ctx = test_ctx();
+    let apparel_tid = 99_902_u32;
+    clone_type_with(&mut ctx.sde, 34, apparel_tid, 1085, 30);
+
+    let station_id = 60_003_760_i64;
+    let other_station_id = 60_003_761_i64;
+    let (user_id, char_id, other_cid, stacked_apparel_id, worn_old_id) =
+        ctx.db.with_mut_snapshot(|snap| {
+            let mut ch_iter = snap.characters.values().cloned();
+            let ch = ch_iter.next().expect("demo char");
+            let cid = ch.character_id;
+            let uid = ch.user_id;
+            let other = ch_iter.next().map(|c| c.character_id).unwrap_or(90_000_999);
+            if let Some(ch_mut) = snap.characters.get_mut(&cid) {
+                ch_mut.station_id = Some(station_id);
+            }
+            let stacked = put_item(
+                snap,
+                apparel_tid,
+                cid,
+                station_id,
+                InventoryFlag::Hangar,
+                2,
+                false,
+            );
+            let worn_old = put_item(
+                snap,
+                apparel_tid,
+                cid,
+                cid,
+                InventoryFlag::Wardrobe,
+                1,
+                true,
+            );
+            put_item(
+                snap,
+                34,
+                cid,
+                other_station_id,
+                InventoryFlag::Hangar,
+                10,
+                false,
+            );
+            for _ in 0..24 {
+                put_item(
+                    snap,
+                    34,
+                    other,
+                    other_station_id,
+                    InventoryFlag::Hangar,
+                    5,
+                    false,
+                );
+            }
+            snap.cluster_and_runtime.resculpt_pending.insert(cid);
+            snap.reset_full_table_walk_counts();
+            (uid, cid, other, stacked, worn_old)
+        });
+
+    let mut sess = make_session(user_id, char_id, 1_000_009, Some(station_id), None);
+    let kw = HashMap::new();
+
+    ctx.db.with_snapshot(|snap| {
+        let kv = paperdoll_data_keyval(&ctx, snap, char_id).expect("paperdoll_data_keyval");
+        assert_eq!(
+            kv_get(&kv, "characterID").and_then(PyRep::as_i64),
+            Some(char_id)
+        );
+        assert_ne!(other_cid, char_id);
+        assert_eq!(snap.full_table_walk_counts(), (0, 0));
+    });
+
+    let my_doll = handle_clones_and_sheet(&ctx, &mut sess, "paperDollServer", "GetMyPaperDollData", &[], &kw)
+        .expect("handled")
+        .expect("GetMyPaperDollData ok");
+    assert_eq!(
+        kv_get(&my_doll, "characterID").and_then(PyRep::as_i64),
+        Some(char_id)
+    );
+
+    let list_rep = handle_list_stations(&ctx, &sess, &[], &kw).expect("ListStations ok");
+    let PyRep::Rowset { rows, .. } = list_rep else {
+        panic!("expected rowset from ListStations");
+    };
+    assert!(!rows.is_empty());
+    assert_eq!(ctx.db.with_snapshot(|s| s.full_table_walk_counts()), (0, 0));
+
+    // Equip 1 unit from stacked hangar apparel (range(..).next_back() split ID) and unequip worn_old_id
+    let doll_payload = PyRep::keyval([
+        ("hairDarkness", PyRep::Real(0.5)),
+        ("apparel", PyRep::List(vec![PyRep::Integer(stacked_apparel_id)])),
+    ]);
+    let upd = handle_clones_and_sheet(
+        &ctx,
+        &mut sess,
+        "paperDollServer",
+        "UpdateExistingCharacterFull",
+        &[doll_payload],
+        &kw,
+    )
+    .expect("handled")
+    .expect("UpdateExistingCharacterFull ok");
+    assert_eq!(kv_get(&upd, "updated").and_then(PyRep::as_bool), Some(true));
+
+    let (item_walks, _) = ctx.db.with_snapshot(|s| s.full_table_walk_counts());
+    assert_eq!(
+        item_walks, 0,
+        "UpdateExistingCharacterFull must incur zero full item-table walks"
+    );
+
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.items.get(&stacked_apparel_id).map(|i| i.quantity), Some(1));
+        let old_worn = snap.items.get(&worn_old_id).expect("unequipped old item");
+        assert_eq!(old_worn.location_id, station_id);
+        assert_eq!(old_worn.flag, InventoryFlag::Hangar);
+    });
+}
+
 #[cfg(test)]
 #[path = "character_clones_implants_extra_unit_tests.rs"]
 mod character_clones_implants_extra_unit_tests;

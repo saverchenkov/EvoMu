@@ -556,6 +556,67 @@ fn check_delete_preconditions(
     Ok((ch_rec.solar_system_id, ch_rec.active_ship_id))
 }
 
+/// Returns `true` if `item_id` or an ancestor container up to 8 hops is in `direct_escrow`.
+fn is_id_in_direct_escrow_chain(
+    snap: &eve_db::WorldStateSnapshot,
+    direct_escrow: &std::collections::HashSet<i64>,
+    item_id: i64,
+) -> bool {
+    if direct_escrow.is_empty() {
+        return false;
+    }
+    let mut visited = [0_i64; 9];
+    let mut len = 0usize;
+    let mut cur_id = item_id;
+    for _ in 0..=8 {
+        if direct_escrow.contains(&cur_id) {
+            return true;
+        }
+        visited[len] = cur_id;
+        len += 1;
+        let Some(item) = snap.items.get(&cur_id) else {
+            break;
+        };
+        let next_id = item.location_id;
+        if next_id <= 0
+            || visited[..len].contains(&next_id)
+            || snap.structures.contains_key(&next_id)
+        {
+            break;
+        }
+        cur_id = next_id;
+    }
+    false
+}
+
+/// Returns `true` if `item` or any ancestor up to 16 hops is locked or contract/job-escrowed.
+fn is_item_or_ancestor_locked_for_biomass(
+    snap: &eve_db::WorldStateSnapshot,
+    direct_escrow: &std::collections::HashSet<i64>,
+    item: &eve_db::InventoryItemRecord,
+) -> bool {
+    if item.flag == eve_db::InventoryFlag::Locked
+        || is_id_in_direct_escrow_chain(snap, direct_escrow, item.item_id)
+    {
+        return true;
+    }
+    let mut cur = item.location_id;
+    let mut steps = 0;
+    while steps < 16 {
+        let Some(parent) = snap.items.get(&cur) else {
+            break;
+        };
+        if parent.flag == eve_db::InventoryFlag::Locked
+            || is_id_in_direct_escrow_chain(snap, direct_escrow, parent.item_id)
+        {
+            return true;
+        }
+        cur = parent.location_id;
+        steps += 1;
+    }
+    false
+}
+
 fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user_id: u64, args: &[PyRep]) -> Result<PyRep, BridgeRpcError> {
     let char_id = owned_char_arg(ctx, user_id, args, "DeleteCharacter")?;
     let doomheim = doomheim_corp_id(ctx)
@@ -791,8 +852,8 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
         // Ensure character's capsule (type 670) is materialized so asset rules include the capsule.
         let has_capsule = snap
             .items
-            .values()
-            .any(|i| i.owner_id == char_id && i.type_id == 670);
+            .items_owned_by(char_id)
+            .any(|i| i.type_id == 670);
         if !has_capsule {
             snap.next_entity_id += 1;
             let cap_id = snap.next_entity_id;
@@ -833,18 +894,17 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
 
         let ephemeral_char_items: Vec<i64> = snap
             .items
-            .values()
+            .items_owned_by(char_id)
             .filter(|i| {
-                i.owner_id == char_id
-                    && (matches!(
-                        i.flag,
-                        eve_db::InventoryFlag::Implant
-                            | eve_db::InventoryFlag::Booster
-                            | eve_db::InventoryFlag::Skill
-                    ) || (i.location_id == char_id
-                        && i.type_id != 670
-                        && i.flag != eve_db::InventoryFlag::Capsule)
-                        || i.type_id == 3468)
+                matches!(
+                    i.flag,
+                    eve_db::InventoryFlag::Implant
+                        | eve_db::InventoryFlag::Booster
+                        | eve_db::InventoryFlag::Skill
+                ) || (i.location_id == char_id
+                    && i.type_id != 670
+                    && i.flag != eve_db::InventoryFlag::Capsule)
+                    || i.type_id == 3468
             })
             .map(|i| i.item_id)
             .collect();
@@ -852,36 +912,13 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
             snap.items.remove(&iid);
         }
 
+        let direct_escrow = snap.direct_escrow_locked_item_ids(None);
         let mut locked_contract_items: std::collections::HashSet<i64> = snap
             .items
-            .values()
-            .filter(|i| {
-                i.flag == eve_db::InventoryFlag::Locked
-                    || snap.is_item_locked_in_contract_or_job(i.item_id)
-            })
+            .items_owned_by(char_id)
+            .filter(|i| is_item_or_ancestor_locked_for_biomass(snap, &direct_escrow, i))
             .map(|i| i.item_id)
             .collect();
-        let child_locked: Vec<i64> = snap
-            .items
-            .values()
-            .filter(|i| {
-                let mut cur = i.location_id;
-                let mut steps = 0;
-                while steps < 16 {
-                    if locked_contract_items.contains(&cur) {
-                        return true;
-                    }
-                    let Some(parent) = snap.items.get(&cur) else {
-                        break;
-                    };
-                    cur = parent.location_id;
-                    steps += 1;
-                }
-                false
-            })
-            .map(|i| i.item_id)
-            .collect();
-        locked_contract_items.extend(child_locked);
 
         let mut struct_ext =
             crate::services::station_structure::structure_upwell_ops::load_ext_state(snap);
@@ -905,8 +942,8 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
         if is_player_corp {
             let mut office_stations: Vec<i64> = snap
                 .items
-                .values()
-                .filter(|i| i.owner_id == old_corp_id && i.type_id == 27)
+                .items_owned_by(old_corp_id)
+                .filter(|i| i.type_id == 27)
                 .map(|i| i.location_id)
                 .collect();
             office_stations.sort_unstable();
@@ -915,8 +952,14 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
                 for wid in &char_wrap_ids {
                     struct_ext.asset_safety_wraps.remove(wid);
                 }
-                snap.items
-                    .retain(|id, i| i.owner_id != char_id || locked_contract_items.contains(id));
+                let remove_ids: Vec<i64> = snap
+                    .items
+                    .ids_owned_by(char_id)
+                    .filter(|id| !locked_contract_items.contains(id))
+                    .collect();
+                for iid in remove_ids {
+                    snap.remove_system_cleanup_item(iid);
+                }
             } else {
                 for wid in &char_wrap_ids {
                     if let Some(w) = struct_ext.asset_safety_wraps.get_mut(wid) {
@@ -924,14 +967,17 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
                         w.is_corp = true;
                     }
                 }
-                let owned_ids: std::collections::HashSet<i64> = snap
+                let owned_vec: Vec<i64> = snap
                     .items
-                    .values()
-                    .filter(|i| i.owner_id == char_id && !locked_contract_items.contains(&i.item_id))
-                    .map(|i| i.item_id)
+                    .ids_owned_by(char_id)
+                    .filter(|id| !locked_contract_items.contains(id))
                     .collect();
+                let owned_ids: std::collections::HashSet<i64> = owned_vec.iter().copied().collect();
                 let mut transferred_ids = Vec::new();
-                for item in snap.items.values_mut() {
+                for iid in owned_vec {
+                    let Some(item) = snap.get_any_item_mut(iid) else {
+                        continue;
+                    };
                     if item.owner_id == char_id && !locked_contract_items.contains(&item.item_id) {
                         if item.owner_id != old_corp_id {
                             transferred_ids.push(item.item_id);
@@ -1035,8 +1081,14 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
                     &struct_ext,
                 );
             }
-            snap.items
-                .retain(|id, i| i.owner_id != char_id || locked_contract_items.contains(id));
+            let remove_ids: Vec<i64> = snap
+                .items
+                .ids_owned_by(char_id)
+                .filter(|id| !locked_contract_items.contains(id))
+                .collect();
+            for iid in remove_ids {
+                snap.remove_system_cleanup_item(iid);
+            }
         }
 
         if let Some(ch) = snap.characters.get_mut(&char_id) {

@@ -1621,3 +1621,174 @@ async fn invbroker_list_stations_delegates_type_id_upwell_kwargs_and_corp_rbac()
     assert_eq!(npc_err.code, "CorporationNotFound");
 }
 
+#[tokio::test]
+async fn indexed_ops_clear_charges_asset_worth_and_item_locking_zero_full_walks() {
+    let char_id = 90_000_001_i64;
+    let other_char = 90_000_999_i64;
+    let corp_id = 1_000_009_i64;
+    let station_id = 60_003_760_i64;
+    let ship_id = 97_290_100_i64;
+    let (ctx, mut sess) = test_ctx_and_session(char_id, ship_id);
+    let mod_id = 97_290_101_i64;
+    let charge_id = 97_290_102_i64;
+    let cargo_id = 97_290_103_i64;
+    let corp_locked_id = 97_290_104_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            mod_id,
+            InventoryItemRecord {
+                item_id: mod_id,
+                type_id: 2873,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            charge_id,
+            InventoryItemRecord {
+                item_id: charge_id,
+                type_id: 192,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 10,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            cargo_id,
+            InventoryItemRecord {
+                item_id: cargo_id,
+                type_id: 34,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::Cargo,
+                quantity: 10,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            corp_locked_id,
+            InventoryItemRecord {
+                item_id: corp_locked_id,
+                type_id: 34,
+                owner_id: corp_id,
+                location_id: station_id,
+                flag: InventoryFlag::Locked,
+                quantity: 5,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        for offset in 0..64_i64 {
+            let uid = 97_291_000_i64 + offset;
+            snap.items.insert(
+                uid,
+                InventoryItemRecord {
+                    item_id: uid,
+                    type_id: 34,
+                    owner_id: other_char,
+                    location_id: 60_003_761,
+                    flag: InventoryFlag::Hangar,
+                    quantity: 1,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        snap.reset_full_table_walk_counts();
+    });
+
+    let kw = HashMap::new();
+    let (c_ids, mod_ids) = ctx.db.with_snapshot(|snap| {
+        validate_clear_charges_in_snap(&ctx, snap, char_id, ship_id, &HashMap::new())
+            .expect("validate_clear_charges_in_snap ok")
+    });
+    assert_eq!(c_ids, vec![charge_id]);
+    assert_eq!(mod_ids, vec![mod_id]);
+
+    let worth_rep = handle_ext_tail(
+        &ctx,
+        &mut sess,
+        None,
+        "invbroker",
+        "GetAssetWorth",
+        &[],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("GetAssetWorth ok");
+    assert!(matches!(worth_rep, PyRep::Tuple(ref v) if v.len() == 2));
+
+    let locs_rep = handle_ext_tail(
+        &ctx,
+        &mut sess,
+        None,
+        "itemLocking",
+        "GetLockedItemLocations",
+        &[],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("GetLockedItemLocations ok");
+    let PyRep::List(locs) = locs_rep else {
+        panic!("expected list of locked locations");
+    };
+    assert!(locs.iter().any(|r| r.as_i64() == Some(station_id)));
+
+    let by_loc_rep = handle_ext_tail(
+        &ctx,
+        &mut sess,
+        None,
+        "itemLocking",
+        "GetItemsByLocation",
+        &[PyRep::Integer(station_id)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("GetItemsByLocation(station) ok");
+    let PyRep::Dict(by_loc_entries) = by_loc_rep else {
+        panic!("expected dict from GetItemsByLocation");
+    };
+    assert!(by_loc_entries
+        .iter()
+        .any(|(k, _)| k.as_i64() == Some(corp_locked_id)));
+
+    let all_locked_rep = handle_ext_tail(
+        &ctx,
+        &mut sess,
+        None,
+        "itemLocking",
+        "GetItemsByLocation",
+        &[],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("GetItemsByLocation(all) ok");
+    let PyRep::Dict(all_entries) = all_locked_rep else {
+        panic!("expected dict from GetItemsByLocation(all)");
+    };
+    assert!(all_entries
+        .iter()
+        .any(|(k, _)| k.as_i64() == Some(corp_locked_id)));
+
+    let walks = ctx.db.with_snapshot(|snap| snap.full_table_walk_counts());
+    assert_eq!(walks, (0, 0), "indexed ops must incur zero full-table walks");
+}
+
+

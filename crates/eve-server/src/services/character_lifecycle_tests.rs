@@ -1151,3 +1151,293 @@ async fn delete_character_removes_ship_via_system_actor_and_aborts_when_actor_cl
         assert!(load_store(snap).delete_prepared_unix.contains_key(&sac_cid2));
     });
 }
+
+#[test]
+fn indexed_biomass_lock_chain_and_delete_character_zero_item_walks() {
+    let ctx = test_ctx();
+    let uid = 1_u64;
+    let keeper_cid = 90_000_001_i64;
+    let sac_transfer_cid = 90_889_001_i64;
+    let sac_destroy_cid = 90_889_002_i64;
+    let other_cid = 90_889_099_i64;
+    let corp_with_office = 98_889_001_i64;
+    let corp_no_office = 98_889_002_i64;
+    let station_office = 60_003_760_i64;
+    let station_other = 60_003_761_i64;
+
+    let locked_root = 919_001_i64;
+    let locked_mid = 919_002_i64;
+    let locked_leaf = 919_003_i64;
+    let contract_box = 919_004_i64;
+    let contract_leaf = 919_005_i64;
+    let office_asset = 919_006_i64;
+    let off_office_asset = 919_007_i64;
+    let destroy_unlocked = 919_008_i64;
+    let destroy_locked = 919_009_i64;
+    let unrelated_item = 919_099_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let base_ch = snap
+            .characters
+            .get(&keeper_cid)
+            .cloned()
+            .expect("seed keeper character");
+        for (cid, label, corp_id) in [
+            (sac_transfer_cid, "BioTransfer", corp_with_office),
+            (sac_destroy_cid, "BioDestroy", corp_no_office),
+            (other_cid, "BioObserver", 1_000_009_i64),
+        ] {
+            let mut ch = base_ch.clone();
+            ch.character_id = cid;
+            ch.user_id = if cid == other_cid { 999 } else { uid };
+            ch.name = label.into();
+            ch.corporation_id = corp_id;
+            ch.station_id = Some(station_office);
+            ch.structure_id = None;
+            ch.home_station_id = station_office;
+            ch.active_ship_id = 0;
+            snap.characters.insert(cid, ch);
+        }
+
+        let mut c1 = CorporationRecord::default();
+        c1.corporation_id = corp_with_office;
+        c1.name = "OfficeCorp".into();
+        c1.ceo_id = keeper_cid;
+        c1.members = HashSet::from([keeper_cid, sac_transfer_cid]);
+        snap.corporations.insert(corp_with_office, c1);
+
+        let mut c2 = CorporationRecord::default();
+        c2.corporation_id = corp_no_office;
+        c2.name = "NoOfficeCorp".into();
+        c2.ceo_id = keeper_cid;
+        c2.members = HashSet::from([keeper_cid, sac_destroy_cid]);
+        snap.corporations.insert(corp_no_office, c2);
+
+        snap.items.insert(
+            919_000,
+            InventoryItemRecord {
+                item_id: 919_000,
+                type_id: 27,
+                owner_id: corp_with_office,
+                location_id: station_office,
+                flag: InventoryFlag::CorpSAG1,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            locked_root,
+            InventoryItemRecord {
+                item_id: locked_root,
+                type_id: 23,
+                owner_id: other_cid,
+                location_id: station_office,
+                flag: InventoryFlag::Locked,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            locked_mid,
+            InventoryItemRecord {
+                item_id: locked_mid,
+                type_id: 23,
+                owner_id: sac_transfer_cid,
+                location_id: locked_root,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            locked_leaf,
+            InventoryItemRecord {
+                item_id: locked_leaf,
+                type_id: 34,
+                owner_id: sac_transfer_cid,
+                location_id: locked_mid,
+                flag: InventoryFlag::Hangar,
+                quantity: 10,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            contract_box,
+            InventoryItemRecord {
+                item_id: contract_box,
+                type_id: 23,
+                owner_id: sac_transfer_cid,
+                location_id: station_office,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            contract_leaf,
+            InventoryItemRecord {
+                item_id: contract_leaf,
+                type_id: 34,
+                owner_id: sac_transfer_cid,
+                location_id: contract_box,
+                flag: InventoryFlag::Hangar,
+                quantity: 5,
+                ..Default::default()
+            },
+        );
+        snap.contracts.insert(
+            919_500,
+            ContractRecord {
+                contract_id: 919_500,
+                issuer_id: other_cid,
+                status: "Outstanding".into(),
+                item_ids: vec![contract_box],
+                start_station_id: station_office,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            office_asset,
+            InventoryItemRecord {
+                item_id: office_asset,
+                type_id: 34,
+                owner_id: sac_transfer_cid,
+                location_id: station_office,
+                flag: InventoryFlag::Hangar,
+                quantity: 25,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            off_office_asset,
+            InventoryItemRecord {
+                item_id: off_office_asset,
+                type_id: 34,
+                owner_id: sac_transfer_cid,
+                location_id: station_other,
+                flag: InventoryFlag::Hangar,
+                quantity: 15,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            destroy_unlocked,
+            InventoryItemRecord {
+                item_id: destroy_unlocked,
+                type_id: 34,
+                owner_id: sac_destroy_cid,
+                location_id: station_office,
+                flag: InventoryFlag::Hangar,
+                quantity: 40,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            destroy_locked,
+            InventoryItemRecord {
+                item_id: destroy_locked,
+                type_id: 34,
+                owner_id: sac_destroy_cid,
+                location_id: station_office,
+                flag: InventoryFlag::Locked,
+                quantity: 3,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            unrelated_item,
+            InventoryItemRecord {
+                item_id: unrelated_item,
+                type_id: 34,
+                owner_id: other_cid,
+                location_id: station_other,
+                flag: InventoryFlag::Hangar,
+                quantity: 99,
+                ..Default::default()
+            },
+        );
+        snap.reset_full_table_walk_counts();
+    });
+
+    ctx.db.with_snapshot(|snap| {
+        let escrow = snap.direct_escrow_locked_item_ids(None);
+        assert!(is_item_or_ancestor_locked_for_biomass(
+            snap,
+            &escrow,
+            snap.items.get(&locked_leaf).expect("locked_leaf"),
+        ));
+        assert!(is_item_or_ancestor_locked_for_biomass(
+            snap,
+            &escrow,
+            snap.items.get(&contract_leaf).expect("contract_leaf"),
+        ));
+        assert!(!is_item_or_ancestor_locked_for_biomass(
+            snap,
+            &escrow,
+            snap.items.get(&office_asset).expect("office_asset"),
+        ));
+        assert_eq!(snap.full_table_walk_counts(), (0, 0));
+    });
+
+    let mut sess = auth_session(uid, keeper_cid, corp_with_office, 30_000_142);
+    let kw = HashMap::new();
+    for target in [sac_transfer_cid, sac_destroy_cid] {
+        let prep = handle(
+            &ctx,
+            &mut sess,
+            "charUnboundMgr",
+            "PrepareCharacterForDelete",
+            &[PyRep::Integer(target)],
+            &kw,
+        )
+        .expect("handled")
+        .expect("prepare ok");
+        assert!(prep.as_i64().is_some());
+    }
+    ctx.advance_secs(BIOMASS_DELAY_SECS + 1);
+
+    ctx.db.with_snapshot(|snap| snap.reset_full_table_walk_counts());
+    let rep1 = handle(
+        &ctx,
+        &mut sess,
+        "charUnboundMgr",
+        "DeleteCharacter",
+        &[PyRep::Integer(sac_transfer_cid)],
+        &kw,
+    )
+    .expect("handled")
+    .expect("DeleteCharacter transfer ok");
+    assert_eq!(rep1.dict_get("deleted"), Some(&PyRep::Bool(true)));
+
+    let rep2 = handle(
+        &ctx,
+        &mut sess,
+        "charUnboundMgr",
+        "DeleteCharacter",
+        &[PyRep::Integer(sac_destroy_cid)],
+        &kw,
+    )
+    .expect("handled")
+    .expect("DeleteCharacter destroy ok");
+    assert_eq!(rep2.dict_get("deleted"), Some(&PyRep::Bool(true)));
+
+    let (item_walks, _) = ctx.db.with_snapshot(|snap| snap.full_table_walk_counts());
+    assert_eq!(item_walks, 0, "DeleteCharacter must incur zero full item-table walks");
+
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.items.get(&office_asset).unwrap().owner_id, corp_with_office);
+        assert_eq!(snap.items.get(&office_asset).unwrap().flag, InventoryFlag::CorpSAG1);
+        assert_eq!(snap.items.get(&off_office_asset).unwrap().owner_id, corp_with_office);
+        assert_eq!(snap.items.get(&off_office_asset).unwrap().flag, InventoryFlag::Impounded);
+        assert_eq!(snap.items.get(&locked_leaf).unwrap().owner_id, sac_transfer_cid);
+        assert_eq!(snap.items.get(&contract_leaf).unwrap().owner_id, sac_transfer_cid);
+        assert!(!snap.items.contains_key(&destroy_unlocked));
+        assert!(snap.items.contains_key(&destroy_locked));
+        assert_eq!(snap.items.get(&unrelated_item).unwrap().owner_id, other_cid);
+    });
+}
+

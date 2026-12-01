@@ -930,3 +930,221 @@ async fn break_plastic_wrap_corp_courier_emits_on_item_change() {
     assert_eq!(item_changes[0].1.location_id, station_id);
     assert_eq!(item_changes[0].1.flag_id, InventoryFlag::CorpDeliveries as i64);
 }
+
+#[tokio::test]
+async fn indexed_container_bay_validation_and_break_plastic_wrap_zero_item_walks() {
+    let mut ctx = make_ctx();
+    {
+        let reg = Arc::make_mut(&mut ctx.sde);
+        let mut carrier = reg.types.get(&587).expect("rifter").clone();
+        carrier.type_id = 995_101;
+        carrier.group_id = 547;
+        carrier.category_id = 6;
+        carrier.name = "IndexedTestCarrier".into();
+        carrier.default_attributes.insert(908, 1_000_000.0);
+        carrier.default_attributes.insert(912, 10_000.0);
+        reg.types.insert(995_101, carrier);
+    }
+
+    let char_id = 90_000_001_i64;
+    let corp_id = 1_000_009_i64;
+    let station_id = 60_003_760_i64;
+    let sys_id = 30_000_142_u32;
+    let carrier_id = 96_700_001_i64;
+    let stored_ship_id = 96_700_002_i64;
+    let stored_cargo_id = 96_700_003_i64;
+    let fh_item_id = 96_700_004_i64;
+    let cont_id = 96_700_005_i64;
+    let cont_child_id = 96_700_006_i64;
+    let wrap_id = 96_700_010_i64;
+    let wrap_child1 = 96_700_011_i64;
+    let wrap_child2 = 96_700_012_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.station_id = Some(station_id);
+            ch.structure_id = None;
+            ch.solar_system_id = sys_id;
+            ch.active_ship_id = carrier_id;
+        }
+        snap.items.insert(
+            carrier_id,
+            InventoryItemRecord {
+                item_id: carrier_id,
+                type_id: 995_101,
+                owner_id: char_id,
+                location_id: station_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            stored_ship_id,
+            InventoryItemRecord {
+                item_id: stored_ship_id,
+                type_id: 587,
+                owner_id: char_id,
+                location_id: carrier_id,
+                flag: InventoryFlag::ShipHangar,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            stored_cargo_id,
+            InventoryItemRecord {
+                item_id: stored_cargo_id,
+                type_id: 34,
+                owner_id: char_id,
+                location_id: stored_ship_id,
+                flag: InventoryFlag::Cargo,
+                quantity: 10,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            fh_item_id,
+            InventoryItemRecord {
+                item_id: fh_item_id,
+                type_id: 34,
+                owner_id: char_id,
+                location_id: carrier_id,
+                flag: InventoryFlag::FleetHangar,
+                quantity: 50,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            cont_id,
+            InventoryItemRecord {
+                item_id: cont_id,
+                type_id: 23,
+                owner_id: char_id,
+                location_id: station_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                dynamic_attributes: HashMap::from([(eve_sde::attr_ids::CAPACITY, 500.0)]),
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            cont_child_id,
+            InventoryItemRecord {
+                item_id: cont_child_id,
+                type_id: 34,
+                owner_id: char_id,
+                location_id: cont_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 100,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            wrap_id,
+            InventoryItemRecord {
+                item_id: wrap_id,
+                type_id: 3468,
+                owner_id: char_id,
+                location_id: station_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        for wid in [wrap_child1, wrap_child2] {
+            snap.items.insert(
+                wid,
+                InventoryItemRecord {
+                    item_id: wid,
+                    type_id: 34,
+                    owner_id: char_id,
+                    location_id: wrap_id,
+                    flag: InventoryFlag::Hangar,
+                    quantity: 25,
+                    ..Default::default()
+                },
+            );
+        }
+        snap.reset_full_table_walk_counts();
+    });
+
+    ctx.db.with_snapshot(|snap| {
+        let dest_carrier = snap.items.get(&carrier_id).expect("carrier");
+        let ship_with_cargo = snap.items.get(&stored_ship_id).expect("stored_ship");
+        let sma_err = validate_ship_bay_item_rules_in_snap(
+            &ctx,
+            snap,
+            stored_ship_id,
+            ship_with_cargo,
+            dest_carrier,
+            90,
+        )
+        .expect_err("non-charge cargo in SMA rejected");
+        assert_eq!(sma_err.code, "ShipHasNonChargeCargo");
+
+        validate_ship_bay_batch_capacity_in_snap(
+            &ctx,
+            snap,
+            dest_carrier,
+            carrier_id,
+            90,
+            &[],
+            100.0,
+            false,
+        )
+        .expect("SMA batch capacity ok");
+        validate_ship_bay_batch_capacity_in_snap(
+            &ctx,
+            snap,
+            dest_carrier,
+            carrier_id,
+            155,
+            &[],
+            100.0,
+            false,
+        )
+        .expect("FleetHangar batch capacity ok");
+
+        let cont_rec = snap.items.get(&cont_id).expect("cont");
+        let cont_type = ctx.sde.types.get(&cont_rec.type_id).expect("cont type");
+        validate_container_capacity_in_snap(
+            &ctx.sde,
+            snap,
+            cont_rec,
+            cont_type,
+            cont_id,
+            &[],
+            10.0,
+        )
+        .expect("container capacity ok");
+
+        assert_eq!(snap.full_table_walk_counts(), (0, 0));
+    });
+
+    let sess = make_session(char_id, corp_id, Some(station_id), sys_id, carrier_id);
+    let rep = handle_break_plastic_wrap(&ctx, &sess, None, &[PyRep::Integer(wrap_id)])
+        .expect("handled")
+        .expect("personal BreakPlasticWrap succeeds");
+    assert_eq!(rep, PyRep::None);
+
+    let (item_walks, _) = ctx.db.with_snapshot(|snap| snap.full_table_walk_counts());
+    assert_eq!(
+        item_walks, 0,
+        "BreakPlasticWrap must incur zero full item-table walks"
+    );
+
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.items.contains_key(&wrap_id));
+        for wid in [wrap_child1, wrap_child2] {
+            let child = snap.items.get(&wid).expect("unwrapped child");
+            assert_eq!(child.location_id, station_id);
+            assert_eq!(child.flag, InventoryFlag::Hangar);
+        }
+    });
+}
+
