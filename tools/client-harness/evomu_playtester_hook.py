@@ -5341,6 +5341,9 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
     if j_fuel_amt is not None and j_fuel_amt > 0.0:
         ship_state["jump_fuel_per_ly"] = round(j_fuel_amt, 3)
     if st_obj is not None:
+        j_range = _read_godma_attr(st_obj, state_mgr, None, None, "jumpDriveRange", 867)
+        if j_range is not None and j_range > 0.0:
+            ship_state["jump_drive_range_ly"] = round(j_range, 4)
         j_base = _read_godma_attr(st_obj, state_mgr, None, None, "jumpDriveConsumptionAmount", 868)
         if j_base is not None and j_base > 0.0:
             ship_state["jump_fuel_per_ly_base"] = round(j_base, 3)

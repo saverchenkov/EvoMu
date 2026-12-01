@@ -12318,6 +12318,60 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
             courier_fx,
             expected_key="ItemCannotBeContracted",
         )
+        # F-02: ItemInsideContainer precedence aborts descendant traversal & subsequent candidates whenever candidate is inside container/wrap
+        nested_wrap_ship_fx = {
+            "inventory_state": {
+                "item_metadata_by_id": {
+                    "91000": {"type_id": 60, "location_id": 60003760, "is_asset_safety_wrap": True},
+                    "91002": {"type_id": 587, "location_id": 91000},
+                    "91003": {"type_id": 34, "location_id": 91002, "in_asset_safety_wrap": True},
+                }
+            }
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {**err_wrap, "args": "(1, 0, 0, 1440, 1, 60003760, 60003760, 1000.0, 0.0, 0.0, 't', 'd', [91002], [], [], False)"},
+                "",
+                ui_state=nested_wrap_ship_fx,
+            )
+        )
+        nested_cont_ship_courier_fx = {
+            "inventory_state": {
+                "item_metadata_by_id": {
+                    "91000": {"type_id": 23, "group_id": 12, "location_id": 60003760},
+                    "91002": {"type_id": 587, "location_id": 91000},
+                    "91003": {"type_id": 34, "location_id": 91002, "custom_name": "courier_cargo:42:7701"},
+                }
+            }
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {**err_courier, "args": "(1, 0, 0, 1440, 1, 60003760, 60003760, 1000.0, 0.0, 0.0, 't', 'd', [91002], [], [], False)"},
+                "",
+                ui_state=nested_cont_ship_courier_fx,
+            )
+        )
+        # Multi-item [item_in_container, wrap] hits ItemInsideContainer on 91002 BEFORE reaching wrap 91000
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {**err_wrap, "args": "(1, 0, 0, 1440, 1, 60003760, 60003760, 1000.0, 0.0, 0.0, 't', 'd', [91002, 91000], [], [], False)"},
+                "",
+                ui_state=wrap_fx,
+            )
+        )
+        # Conversely, direct candidate `courier_cargo:` inside container fires courier ItemCannotBeContracted (contracts_service.rs:968) BEFORE ItemInsideContainer (977)
+        self._assert_verified(
+            err_courier,
+            {
+                "inventory_state": {
+                    "item_metadata_by_id": {
+                        "91005": {"type_id": 23, "group_id": 12, "location_id": 60003760},
+                        "91001": {"type_id": 34, "location_id": 91005, "custom_name": "courier_cargo:42:7701"},
+                    }
+                }
+            },
+            expected_key="ItemCannotBeContracted",
+        )
 
     def test_industry_slots_full_bucket_and_skill_consistency(self):
         mfg_err = {
@@ -12339,6 +12393,12 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
             },
         }
         self._assert_verified(mfg_err, full_fx, expected_key="IndustrySlotsFull")
+        # Integer skill keys in trained_skill_levels must behave identically to string keys
+        int_key_fx = {
+            "skills_state": {"trained_skill_levels": {3387: 1, 24625: 0, 3406: 0, 24624: 0}},
+            "industry_state": full_fx["industry_state"],
+        }
+        self._assert_verified(mfg_err, int_key_fx, expected_key="IndustrySlotsFull")
 
         # Under cap, empty skills {}, unknown activityID=99, loaded=False, or research activity=4 fails closed
         under_cap_fx = {
@@ -12472,6 +12532,27 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
             docked_same_sys_fx,
             expected_key="AgentNotCoLocated",
         )
+        # F-01: omitted or unparseable station_id in agents_by_id MUST fail closed (never treated as space agent while docked!)
+        for bad_ag_rec in (
+            {"agent_id": 3020034, "solar_system_id": 30000142},
+            {"agent_id": 3020034, "solar_system_id": 30000142, "station_id": "unknown"},
+        ):
+            bad_ag_fx = {
+                "session": {"charid": 42, "solarsystemid2": 30000142, "stationid": 60003760},
+                "agents_state": {
+                    "agents_by_id": {"3020034": bad_ag_rec},
+                    "missions_by_id": {"7702": {"mission_id": 7702, "agent_id": 3020034, "is_courier": False}},
+                },
+            }
+            for act_i in (3, 6, 14):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": "agentMgr", "method": "DoAction", "args": f"({act_i}, 3020034)", "error": "UserError('AgentNotCoLocated', {})"},
+                        "",
+                        ui_state=bad_ag_fx,
+                    ),
+                    f"Expected fail-closed for action {act_i} with {bad_ag_rec}",
+                )
 
     def test_insufficient_fuel_module_and_jump_and_unscanned_fuel_bay_fail_closed(self):
         dd_err = {
@@ -12548,6 +12629,59 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
         )
         self.assertFalse(self.oracle.is_expected_user_error(triage_err, "", ui_state={**triage_fx, "skills_state": {"trained_skill_levels": {}}}))
 
+        # Triage ignores low dogma fuel_quantity (uses skill formula 75); Siege uses 250 - 25*lvl (125 at lvl 5)
+        self._assert_verified(
+            {
+                "service": "dogmaIM",
+                "method": "Activate",
+                "args": "(9201, 0)",
+                "error": "UserError('CustomInfo', {'info': 'InsufficientFuel: need 75, have 50'})",
+            },
+            {
+                **triage_fx,
+                "ship_state": {
+                    "special_fuel_bay_capacity_m3": 0.0,
+                    "modules": [{"item_id": 9201, "type_id": 27951, "group_id": 515, "name": "Triage Module II", "fuel_type_id": 16275, "fuel_quantity": 25}],
+                },
+            },
+            expected_key="InsufficientFuel",
+        )
+        # Entosis Link scans all ship holds (including special_bays); Stront in Fleet Hangar (155) or incomplete ship inventory fails closed
+        entosis_err = {
+            "service": "dogmaIM",
+            "method": "Activate",
+            "args": "(9203, 0)",
+            "error": "UserError('CustomInfo', {'info': 'InsufficientFuel: need 1, have 0'})",
+        }
+        entosis_fx = {
+            "skills_state": {"trained_skill_levels": {"3387": 1}},
+            "ship_state": {
+                "special_fuel_bay_capacity_m3": 0.0,
+                "modules": [{"item_id": 9203, "type_id": 34593, "name": "Entosis Link I", "fuel_type_id": 16275, "fuel_quantity": 1}],
+            },
+            "inventory_state": {
+                "cargo_seen": True,
+                "cargo_item_quantities": {},
+                "active_ship_inventory_complete": True,
+                "special_bays": {"155": {"flag_id": 155, "item_quantities": {}}},
+            },
+        }
+        self._assert_verified(entosis_err, entosis_fx, expected_key="InsufficientFuel")
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                entosis_err,
+                "",
+                ui_state={**entosis_fx, "inventory_state": {**entosis_fx["inventory_state"], "special_bays": {"155": {"flag_id": 155, "item_quantities": {"16275": 5}}}}},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                entosis_err,
+                "",
+                ui_state={**entosis_fx, "inventory_state": {"cargo_seen": True, "cargo_item_quantities": {}, "active_ship_inventory_complete": False}},
+            )
+        )
+
         # Non-strict group-515 module (Industrial Core) only triggers InsufficientFuel when 0 < avail < need (avail == 0 fails closed!)
         ind_core_err = {
             "service": "dogmaIM",
@@ -12572,28 +12706,81 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
             )
         )
 
-        # Jump drive insufficient fuel computed independently from coordinates + JFC skill (2.0 LY * 500 * 0.8 = 800)
+        # Jump drive insufficient fuel computed independently from coordinates + JFC (21610) + JDC range (21611): 2.0 LY * 500 * 0.8 = 800
         jmp_err = {
             "service": "structureCynoBeaconMgr",
             "method": "CmdJumpToStructureBeacon",
-            "args": "(30000144, 900001)",
+            "args": "(30002813, 900001)",
             "error": "UserError('CustomInfo', {'info': 'InsufficientFuel: Jump requires 800 units of type 16274, only 300 available'})",
         }
         jmp_fx = {
             "session": {"charid": 42, "solarsystemid": 30000142},
             "space": {
                 "in_space": True,
-                "solar_system_coords_ly": {"30000142": [0.0, 0.0, 0.0], "30000144": [2.0, 0.0, 0.0]},
+                "solar_system_coords_ly": {"30000142": [0.0, 0.0, 0.0], "30002813": [2.0, 0.0, 0.0]},
+                "solar_system_meta": {
+                    "30000142": {"region_id": 10000002, "security_status": 0.9459},
+                    "30002813": {"region_id": 10000033, "security_status": 0.2826},
+                },
             },
-            "skills_state": {"trained_skill_levels": {"21610": 2}},
-            "ship_state": {"can_jump": True, "jump_fuel_type_id": 16274, "jump_fuel_per_ly_base": 500.0, "special_fuel_bay_capacity_m3": 4000.0},
+            "skills_state": {"trained_skill_levels": {"21610": 2, "21611": 2}},
+            "ship_state": {"can_jump": True, "jump_fuel_type_id": 16274, "jump_fuel_per_ly_base": 500.0, "jump_drive_range_ly": 5.0, "special_fuel_bay_capacity_m3": 4000.0},
             "inventory_state": {"cargo_seen": True, "cargo_item_quantities": {}, "fuel_bay_seen": True, "fuel_bay_item_quantities": {"16274": 300}},
         }
         self._assert_verified(jmp_err, jmp_fx, expected_key="InsufficientFuel")
+        # F-03: 1-arg CmdJumpToStructureBeacon(structureID) resolves target system from structures_state["structures_by_id"] (NOT "by_id")
+        jmp_1arg_err = {
+            "service": "structureCynoBeaconMgr",
+            "method": "CmdJumpToStructureBeacon",
+            "args": "(900001,)",
+            "error": "UserError('CustomInfo', {'info': 'InsufficientFuel: Jump requires 800 units of type 16274, only 300 available'})",
+        }
+        jmp_1arg_fx = {
+            **jmp_fx,
+            "structures_state": {"structures_by_id": {"900001": {"structure_id": 900001, "solar_system_id": 30002813}}},
+        }
+        self._assert_verified(jmp_1arg_err, jmp_1arg_fx, expected_key="InsufficientFuel")
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                jmp_1arg_err,
+                "",
+                ui_state={**jmp_fx, "structures_state": {"by_id": {"900001": {"structure_id": 900001, "solar_system_id": 30002813}}}},
+            )
+        )
+        # F-03: out-of-range jump (> max_range = 7.0 LY) and forbidden space targets (high-sec Perimeter, WH, Abyssal, Zarzakh, Pochven) MUST fail closed
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {**jmp_err, "error": "UserError('CustomInfo', {'info': 'InsufficientFuel: Jump requires 10000 units of type 16274, only 300 available'})"},
+                "",
+                ui_state={**jmp_fx, "space": {**jmp_fx["space"], "solar_system_coords_ly": {"30000142": [0.0, 0.0, 0.0], "30002813": [25.0, 0.0, 0.0]}}},
+            )
+        )
+        for bad_tgt, bad_meta in (
+            (30000144, {"region_id": 10000002, "security_status": 0.949}),
+            (31000001, {"region_id": 11000001, "security_status": -1.0, "wormhole_class_id": 1}),
+            (32000001, {"region_id": 12000001, "security_status": -1.0, "wormhole_class_id": 19}),
+            (30100000, {"region_id": 10001000, "security_status": -1.0}),
+            (30000021, {"region_id": 10000070, "security_status": -1.0, "wormhole_class_id": 25}),
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {**jmp_err, "args": f"({bad_tgt}, 900001)"},
+                    "",
+                    ui_state={
+                        **jmp_fx,
+                        "space": {
+                            "in_space": True,
+                            "solar_system_coords_ly": {"30000142": [0.0, 0.0, 0.0], str(bad_tgt): [2.0, 0.0, 0.0]},
+                            "solar_system_meta": {"30000142": {"region_id": 10000002, "security_status": 0.9459}, str(bad_tgt): bad_meta},
+                        },
+                    },
+                ),
+                f"Expected fail-closed for forbidden jump target {bad_tgt}",
+            )
         # Only space_nav_travel InsufficientFuel RPCs verify as jump fuel; no base rate (dogma-modified jump_fuel_per_ly only) fails closed!
         self.assertFalse(
             self.oracle.is_expected_user_error(
-                {**jmp_err, "service": "beyonce", "method": "CmdJumpToFleetModuleBeacon", "args": "(99, 2002, 30000144)"},
+                {**jmp_err, "service": "beyonce", "method": "CmdJumpToFleetModuleBeacon", "args": "(99, 2002, 30002813)"},
                 "",
                 ui_state=jmp_fx,
             )
@@ -12602,7 +12789,7 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
             self.oracle.is_expected_user_error(
                 jmp_err,
                 "",
-                ui_state={**jmp_fx, "ship_state": {"can_jump": True, "jump_fuel_type_id": 16274, "jump_fuel_per_ly": 400.0, "special_fuel_bay_capacity_m3": 4000.0}},
+                ui_state={**jmp_fx, "ship_state": {"can_jump": True, "jump_fuel_type_id": 16274, "jump_fuel_per_ly": 400.0, "jump_drive_range_ly": 5.0, "special_fuel_bay_capacity_m3": 4000.0}},
             )
         )
         # Server overcharge bug (claims need=2000 vs independent 800) fails closed!
@@ -12921,6 +13108,13 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
             )
         self.assertFalse(
             self.oracle.is_expected_user_error(
+                {"service": "slash", "method": "run_gm_slash", "args": "('/giveisk me nope',)", "error": "UserError('SlashError', {'reason': 'InvalidSlashArgument: bad'})"},
+                "",
+                ui_state=gm_fx,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
                 {"service": "slash", "method": "SlashCmd", "args": "('/giveisk me nope',)", "error": "UserError('SlashError', {'reason': 'InvalidSlashArgument: bad'})"},
                 "",
                 ui_state=no_role_fx,
@@ -13032,7 +13226,7 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
         fake_sm = _Obj(
             RemoteSvc=rpc_bomb,
             services={
-                "godma": _Obj(stateManager=_Obj(invItems={ship_id: ship_obj, 9101: dd_mod}, GetType=lambda tid: _Obj(jumpDriveConsumptionAmount=1000.0) if tid == 24550 else None)),
+                "godma": _Obj(stateManager=_Obj(invItems={ship_id: ship_obj, 9101: dd_mod}, GetType=lambda tid: _Obj(jumpDriveRange=5.0, jumpDriveConsumptionAmount=1000.0) if tid == 24550 else None)),
                 "invCache": _Obj(inventories=fake_invs, GetInventoryFromId=get_inv_mock),
                 "skills": _Obj(GetSkills=lambda: {"3387": _Obj(trainedSkillLevel=1, trainedSkillPoints=1000.0)}),
                 "industrySvc": _Obj(jobs=[
@@ -13082,6 +13276,7 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
         self.assertIs(snap["ship_state"]["can_jump"], True)
         self.assertEqual(snap["ship_state"]["jump_fuel_type_id"], 16274)
         self.assertEqual(snap["ship_state"]["jump_fuel_per_ly_base"], 1000.0)
+        self.assertEqual(snap["ship_state"]["jump_drive_range_ly"], 5.0)
         self.assertEqual(snap["ship_state"]["modules"][0]["fuel_type_id"], 16274)
         self.assertEqual(snap["ship_state"]["modules"][0]["fuel_quantity"], 500)
         self.assertIs(snap["inventory_state"]["fuel_bay_seen"], True)
