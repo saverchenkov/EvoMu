@@ -169,7 +169,15 @@ class TestSchemasPromptsAndMemory(unittest.TestCase):
 
 
 class TestBugOracleSlashErrors(unittest.TestCase):
-    def _eval_slash_error(self, err_str: str, expected_text: str = "Execute slash command", log_excs=None):
+    def _eval_slash_error(
+        self,
+        err_str: str,
+        expected_text: str = "Execute slash command",
+        log_excs=None,
+        *,
+        args_str: str = "('/badcmd',)",
+        ui_snapshot=None,
+    ):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             qdir = root / "queue"
@@ -198,7 +206,7 @@ class TestBugOracleSlashErrors(unittest.TestCase):
                 "flight_recorder": {
                     "log_exceptions": log_excs or [],
                     "quasar_errors": [],
-                    "macho_exceptions": [{"service": "slash", "method": "SlashCmd", "error": err_str}],
+                    "macho_exceptions": [{"service": "slash", "method": "SlashCmd", "args": args_str, "error": err_str}],
                 },
             }
             return oracle.evaluate_step(
@@ -206,7 +214,7 @@ class TestBugOracleSlashErrors(unittest.TestCase):
                 git_head="deadbeef",
                 decision=decision,
                 exec_res=exec_res,
-                ui_snapshot={},
+                ui_snapshot=ui_snapshot if ui_snapshot is not None else {},
                 screenshot_path=shot,
                 burst_paths=[],
                 traceback_log=tb,
@@ -215,17 +223,56 @@ class TestBugOracleSlashErrors(unittest.TestCase):
             )
 
     def test_benign_slash_errors_with_reason_not_queued(self):
+        gm_slash_snap = {
+            "session": {"charid": 90000001, "role": 0x6162004000000000},
+            "slash_state": {"commands_loaded": True, "remote_commands": ["advancetime", "giveisk", "heal", "help"]},
+        }
         self.assertEqual(
             self._eval_slash_error(
-                "UserError('SlashError', {'reason': \"UnknownSlashCommand: Unknown or unsupported slash command '/help'\"})"
+                "UserError('SlashError', {'reason': \"UnknownSlashCommand: Unknown or unsupported slash command '/nonexistent_cmd'\"})",
+                args_str="('/nonexistent_cmd',)",
+                ui_snapshot=gm_slash_snap,
             ),
             [],
         )
         self.assertEqual(
             self._eval_slash_error(
-                "UserError('SlashError', {'reason': 'Commands: [\"heal\", \"giveisk\"]'})"
+                "UserError('SlashError', {'reason': 'Commands: [\"heal\", \"giveisk\"]'})",
+                args_str="('/',)",
+                ui_snapshot=gm_slash_snap,
             ),
             [],
+        )
+        # Missing state / known-command UnknownSlashCommand / role=0 leak fail closed
+        self.assertGreaterEqual(
+            len(
+                self._eval_slash_error(
+                    "UserError('SlashError', {'reason': \"UnknownSlashCommand: Unknown or unsupported slash command '/heal'\"})",
+                    args_str="('/heal',)",
+                    ui_snapshot=gm_slash_snap,
+                )
+            ),
+            1,
+        )
+        self.assertGreaterEqual(
+            len(
+                self._eval_slash_error(
+                    "UserError('SlashError', {'reason': 'Commands: [\"heal\", \"giveisk\"]'})",
+                    args_str="('/',)",
+                    ui_snapshot={"session": {"charid": 90000001, "role": 0x6000000000000000}},
+                )
+            ),
+            1,
+        )
+        self.assertGreaterEqual(
+            len(
+                self._eval_slash_error(
+                    "UserError('SlashError', {'reason': 'Commands: [\"heal\"]'})",
+                    args_str="('/',)",
+                    ui_snapshot={},
+                )
+            ),
+            1,
         )
 
     def test_slash_error_without_reason_still_queued_even_on_negative_test(self):
@@ -2409,10 +2456,16 @@ class TestSpeedupOptimizations(unittest.TestCase):
 
     def test_benign_user_error_markers_for_boarding_lance_cooldown(self):
         oracle = playtester.PlaytesterBugOracle
+        board_err = {"service": "ship", "method": "Board", "args": "(1,)", "error": "UserError('CustomInfo', {'info': 'ShipOutOfBoardingRange: Target ship 1 is 5503.2 m away'})"}
+        self.assertFalse(oracle.is_expected_user_error(board_err, "", ui_state=None))
         self.assertTrue(
             oracle.is_expected_user_error(
-                {"error": "UserError('CustomInfo', {'info': 'ShipOutOfBoardingRange: Target ship 1 is 5503.2 m away'})"},
+                board_err,
                 "",
+                ui_state={
+                    "session": {"charid": 90000001, "solarsystemid": 30000142, "shipid": 2002},
+                    "space": {"in_space": True, "nearby_balls": [{"item_id": 1, "distance_m": 5503.2}]},
+                },
             )
         )
         # LanceFiringLockActive requires confirming lock telemetry and fails closed without state (#1539 Track 3c)
@@ -2485,7 +2538,7 @@ class TestSpeedupOptimizations(unittest.TestCase):
         self.assertNotIn("targettoofar", oracle.BENIGN_USER_ERROR_MARKERS)
         self.assertNotIn("notcloseenoughtojump", oracle.BENIGN_USER_ERROR_MARKERS)
         self.assertNotIn("warpdestinationgone", oracle.BENIGN_USER_ERROR_MARKERS)
-        self.assertIn("windowblockedfromopening", oracle.BENIGN_USER_ERROR_MARKERS)
+        self.assertNotIn("windowblockedfromopening", oracle.BENIGN_USER_ERROR_MARKERS)
 
         cases = (
             (
@@ -2548,13 +2601,14 @@ class TestSpeedupOptimizations(unittest.TestCase):
                     "  File \"carbonui/control/window.py\", line 410, in Open\n"
                     "UserError: User error, msg=WindowBlockedFromOpening, dict={'window_name': u'Inventory'}\n"
                 ),
-                None,
+                {"is_loading": True, "ui": {"blocked_window_names": ["Inventory"]}},
                 None,
             ),
         )
         for item in cases:
             label, err_obj, headline, trace, state = item[:5]
             act = item[5] if len(item) > 5 else None
+            self.assertFalse(oracle.is_expected_user_error(err_obj, "", ui_state=None, action=act), f"Fail-closed {label}")
             self.assertTrue(
                 oracle.is_expected_user_error(err_obj, "", ui_state=state, action=act),
                 f"Expected is_expected_user_error=True for {label}",
@@ -2563,7 +2617,7 @@ class TestSpeedupOptimizations(unittest.TestCase):
                 oracle.is_ignorable_client_traceback(headline, trace, ui_state=state, action=act),
                 f"Expected is_ignorable_client_traceback=True for {label}",
             )
-        for idx_sc in (0, 1, 2):
+        for idx_sc in (0, 1, 2, 3):
             act_sc = cases[idx_sc][5] if len(cases[idx_sc]) > 5 else None
             self.assertFalse(oracle.is_expected_user_error(cases[idx_sc][1], "", ui_state=None, action=act_sc))
             self.assertFalse(oracle.is_ignorable_client_traceback(cases[idx_sc][2], cases[idx_sc][3], ui_state=None, action=act_sc))
@@ -3465,8 +3519,22 @@ class TestSpeedupOptimizations(unittest.TestCase):
 
             # GH #1230 / #1231: ModuleButton.OnStateChange -> ActivateEffect tasklet UserError(InsufficientFuel / NotEnoughCapacitor)
             low_cap_state = {"ship_state": {"capacitor_gj": 5000.0, "max_capacitor_gj": 50000.0}}
+            low_fuel_state = {
+                "session": {"charid": 42},
+                "space": {"in_space": True},
+                "ship_state": {
+                    "special_fuel_bay_capacity_m3": 5000.0,
+                    "modules": [{"item_id": 9101, "type_id": 24550, "group_id": 588, "fuel_type_id": 16274, "fuel_quantity": 50000}],
+                },
+                "inventory_state": {
+                    "cargo_seen": True,
+                    "cargo_item_quantities": {},
+                    "fuel_bay_seen": True,
+                    "fuel_bay_item_quantities": {"16274": 30000},
+                },
+            }
             for msg_marker, cap_st in (
-                ("InsufficientFuel: Insufficient superweapon fuel (type 16274): need 50000, have 30000", None),
+                ("InsufficientFuel: Insufficient superweapon fuel (type 16274): need 50000, have 30000", low_fuel_state),
                 ("NotEnoughCapacitor: Insufficient capacitor for Doomsday: need 35000.0 GJ", low_cap_state),
             ):
                 doomsday_tb = (
@@ -7229,6 +7297,7 @@ class TestMachoClientUserErrorDedup(unittest.TestCase):
         )
 
         tasklet_confirming_state = {
+            "is_loading": True,
             "locked_targets": [],
             "space": {"in_space": True, "ego": {"in_warp": True, "mode": 3, "ball_mode": 3}},
         }
@@ -7239,9 +7308,10 @@ class TestMachoClientUserErrorDedup(unittest.TestCase):
         ):
             self.assertFalse(oracle_cls._is_unhandled_tasklet_traceback(hl, tb, ui_state=tasklet_confirming_state), label)
             self.assertTrue(oracle_cls.is_ignorable_client_traceback(hl, tb, ui_state=tasklet_confirming_state), label)
-        # Missing/contradicting state fails closed for state-checked TargetNotLocked and ShipInWarp
+        # Missing/contradicting state fails closed for TargetNotLocked, ShipInWarp, and WindowBlockedFromOpening
         self.assertTrue(oracle_cls._is_unhandled_tasklet_traceback("UserError: TargetNotLocked", target_not_locked_tb))
         self.assertTrue(oracle_cls._is_unhandled_tasklet_traceback("UserError: ShipInWarp", radial_stop_ship_warp_tb))
+        self.assertTrue(oracle_cls._is_unhandled_tasklet_traceback("UserError: WindowBlockedFromOpening", window_blocked_tb))
 
         # Regression guard: autopilot tasklet ShipInWarp must remain unhandled/non-ignorable even when in warp.
         self.assertTrue(
@@ -7291,6 +7361,7 @@ class TestMachoClientUserErrorDedup(unittest.TestCase):
                 ],
             }
             untrained_snap = {
+                "is_loading": True,
                 "skills_state": {"total_trained_skills": 1, "trained_skill_levels": {"3300": 4}},
                 "locked_targets": [],
                 "space": {"in_space": True, "ego": {"in_warp": True, "mode": 3, "ball_mode": 3}},
@@ -7315,7 +7386,7 @@ class TestMachoClientUserErrorDedup(unittest.TestCase):
             )
             self.assertEqual(
                 oracle._exemption_tracker.summary()["precondition_verified_user_error_exemptions"],
-                3,
+                4,
             )
 
             # Empty moduleName on ModuleFitFailed must still file protocol_error (#1568/#1569 guard).
@@ -7694,9 +7765,15 @@ class TestMachoClientUserErrorDedup(unittest.TestCase):
             "  <pre>packages/carbonui/control/window.py(4164) Open</pre>\n"
             "UserError: User error, msg=WindowBlockedFromOpening, dict={}\n"
         )
-        self.assertFalse(
+        window_blocked_ui = {"is_loading": True}
+        self.assertTrue(
             oracle_cls._is_unhandled_tasklet_traceback(
                 "UserError: User error, msg=WindowBlockedFromOpening", window_pre_tb
+            )
+        )
+        self.assertFalse(
+            oracle_cls._is_unhandled_tasklet_traceback(
+                "UserError: User error, msg=WindowBlockedFromOpening", window_pre_tb, ui_state=window_blocked_ui
             )
         )
         self.assertFalse(
@@ -7718,13 +7795,13 @@ class TestMachoClientUserErrorDedup(unittest.TestCase):
         )
         self.assertTrue(
             oracle_cls._is_unhandled_tasklet_traceback(
-                "UserError: User error, msg=WindowBlockedFromOpening", split_window_frames_tb
+                "UserError: User error, msg=WindowBlockedFromOpening", split_window_frames_tb, ui_state=window_blocked_ui
             )
         )
         win_backslash_tb = window_pre_tb.replace("carbonui/control/window.py", "carbonui\\control\\window.py")
         self.assertFalse(
             oracle_cls._is_unhandled_tasklet_traceback(
-                "UserError: User error, msg=WindowBlockedFromOpening", win_backslash_tb
+                "UserError: User error, msg=WindowBlockedFromOpening", win_backslash_tb, ui_state=window_blocked_ui
             )
         )
 
@@ -7830,7 +7907,8 @@ class TestMachoClientUserErrorDedup(unittest.TestCase):
             oracle = playtester.PlaytesterBugOracle(root, qdir, runner.memory, sync_github=False)
 
             untrained_ui_state = {
-                "skills_state": {"total_trained_skills": 1, "trained_skill_levels": {"3300": 4}}
+                "is_loading": True,
+                "skills_state": {"total_trained_skills": 1, "trained_skill_levels": {"3300": 4}},
             }
             mff_err = (
                 "UserError('ModuleFitFailed', {'reason': 'Missing required skill 3412 level 1 "
@@ -7845,6 +7923,7 @@ class TestMachoClientUserErrorDedup(unittest.TestCase):
                 '  File "packages/carbonui/control/window.py", line 4164, in Open\n'
                 "UserError: User error, msg=WindowBlockedFromOpening, dict={'window_name': u'Active ship'}\n"
             )
+            slash_sde_err = "UserError('SlashError', {'reason': 'Type 99999999 not found in SDE'})"
             exec_res = {
                 "action_ok": True,
                 "flight_recorder": {
@@ -7854,7 +7933,13 @@ class TestMachoClientUserErrorDedup(unittest.TestCase):
                             "method": "MultiAdd",
                             "seq": 42,
                             "error": mff_err,
-                        }
+                        },
+                        {
+                            "service": "slash",
+                            "method": "SlashCmd",
+                            "seq": 43,
+                            "error": slash_sde_err,
+                        },
                     ],
                     "log_exceptions": [
                         {
@@ -7869,7 +7954,7 @@ class TestMachoClientUserErrorDedup(unittest.TestCase):
             added, _ = runner._record_step_user_error_exemptions(
                 1, exec_res, expected_text="", ui_state=untrained_ui_state
             )
-            self.assertEqual(len(added), 2)
+            self.assertEqual(len(added), 3)
             # Re-recording or feeding oracle.evaluate_step / harvester on same seq=42 must not double-count.
             queued = oracle.evaluate_step(
                 step_num=1,
@@ -7913,27 +7998,27 @@ class TestMachoClientUserErrorDedup(unittest.TestCase):
             )
             runner._write_run_summary(step_num=1, final=True)
 
-            self.assertEqual(exec_res["user_error_exemption_count"], 2)
+            self.assertEqual(exec_res["user_error_exemption_count"], 3)
             self.assertEqual(
                 exec_res["user_error_exemptions_by_key"],
-                {"ModuleFitFailed": 1, "WindowBlockedFromOpening": 1},
+                {"ModuleFitFailed": 1, "SlashError": 1, "WindowBlockedFromOpening": 1},
             )
             run_sum = json.loads((run_dir / "run_summary.json").read_text(encoding="utf-8"))
-            self.assertEqual(run_sum["user_error_exemptions_count"], 2)
+            self.assertEqual(run_sum["user_error_exemptions_count"], 3)
             self.assertEqual(
                 run_sum["user_error_exemptions_by_key"],
-                {"ModuleFitFailed": 1, "WindowBlockedFromOpening": 1},
+                {"ModuleFitFailed": 1, "SlashError": 1, "WindowBlockedFromOpening": 1},
             )
-            self.assertEqual(run_sum["precondition_verified_user_error_exemptions"], 1)
+            self.assertEqual(run_sum["precondition_verified_user_error_exemptions"], 2)
             self.assertEqual(run_sum["unverified_user_error_exemptions"], 1)
-            self.assertEqual(len(run_sum["recent_user_error_exemptions"]), 2)
+            self.assertEqual(len(run_sum["recent_user_error_exemptions"]), 3)
 
             mem_disk = json.loads((mem_dir / "memory.json").read_text(encoding="utf-8"))
-            self.assertEqual(mem_disk["recent_actions"][-1]["user_error_exemption_count"], 2)
-            self.assertEqual(mem_disk["last_run_summary"]["user_error_exemptions_count"], 2)
+            self.assertEqual(mem_disk["recent_actions"][-1]["user_error_exemption_count"], 3)
+            self.assertEqual(mem_disk["last_run_summary"]["user_error_exemptions_count"], 3)
             self.assertEqual(
                 mem_disk["last_run_summary"]["precondition_verified_user_error_exemptions"],
-                1,
+                2,
             )
 
             # Standalone macho_calls ERR (not mirrored in macho_exceptions) is also collected, while
@@ -8016,7 +8101,8 @@ class TestMachoClientUserErrorDedup(unittest.TestCase):
 
     def test_scenario_checks_log_scan_and_runner_user_error_exemptions(self):
         untrained_ui_state = {
-            "skills_state": {"total_trained_skills": 1, "trained_skill_levels": {"3300": 4}}
+            "is_loading": True,
+            "skills_state": {"total_trained_skills": 1, "trained_skill_levels": {"3300": 4}},
         }
         trained_ui_state = {
             "skills_state": {"total_trained_skills": 2, "trained_skill_levels": {"3300": 4, "3412": 2}}
@@ -8108,14 +8194,15 @@ class TestMachoClientUserErrorDedup(unittest.TestCase):
             )
             tb_log.write_text(mff_tb + "\n" + window_tb + "\nEXCEPTION END\n", encoding="utf-8")
 
-            # Without live skills_state -> MFF traceback fails closed.
+            # Without live skills_state/blocking state -> both tracebacks fail closed.
             errs_no_ui = playtester.scan_scenario_logs_for_errors(
                 srv_log, [cli_log], traceback_log_path=tb_log, ui_state={}, step_num=1
             )
-            self.assertEqual(len(errs_no_ui), 1)
+            self.assertEqual(len(errs_no_ui), 2)
             self.assertIn("ModuleFitFailed", errs_no_ui[0])
+            self.assertIn("WindowBlockedFromOpening", errs_no_ui[1])
 
-            # With live untrained skills_state -> clean + both exemptions recorded.
+            # With live untrained skills_state + UI loading block -> clean + both verified exemptions recorded.
             scan_ex = []
             errs_ok = playtester.scan_scenario_logs_for_errors(
                 srv_log,
@@ -8130,7 +8217,7 @@ class TestMachoClientUserErrorDedup(unittest.TestCase):
                 {h["key"] for h in scan_ex},
                 {"ModuleFitFailed", "WindowBlockedFromOpening"},
             )
-            self.assertEqual(sum(1 for h in scan_ex if h["verified"]), 1)
+            self.assertEqual(sum(1 for h in scan_ex if h["verified"]), 2)
 
             # 3. ScenarioRunner end-to-end rollup & empty-post_state tail skill preservation.
             scen_path = root / "scen.json"
@@ -8220,8 +8307,8 @@ class TestMachoClientUserErrorDedup(unittest.TestCase):
                 result["user_error_exemptions_by_key"],
                 {"ModuleFitFailed": 2, "WindowBlockedFromOpening": 1},
             )
-            self.assertEqual(result["precondition_verified_user_error_exemptions"], 2)
-            self.assertEqual(result["unverified_user_error_exemptions"], 1)
+            self.assertEqual(result["precondition_verified_user_error_exemptions"], 3)
+            self.assertEqual(result["unverified_user_error_exemptions"], 0)
             j_entry = result["journeys"]["t_scen_exemption_rollup"]
             self.assertTrue(j_entry["passed"])
             self.assertEqual(j_entry["user_error_exemptions_count"], 3)

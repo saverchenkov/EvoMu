@@ -2342,15 +2342,37 @@ def _find_directional_scanner_surface(uicore=None, include_minimized=False):
 def _inspect_uicore_tree():
     uicore = _get_uicore()
     if uicore is None:
-        return {"open_windows": [], "modals": [], "context_menu": [], "clickable_widgets": [], "recent_modal_messages": []}
+        return {"open_windows": [], "modals": [], "context_menu": [], "clickable_widgets": [], "recent_modal_messages": [], "blocked_window_names": []}
 
     open_windows = []
     modals = []
     context_menu = []
     clickables = []
+    blocked_window_names = []
+    seen_blocked_names = set()
+
+    def _add_blocked_name(raw_bw):
+        if raw_bw is None or isinstance(raw_bw, bool):
+            return
+        if isinstance(raw_bw, tuple) and raw_bw:
+            raw_bw = raw_bw[0]
+        bw_str = _strip_tags(_safe_str(raw_bw, 64)).strip()
+        if bw_str and bw_str.lower() not in seen_blocked_names:
+            seen_blocked_names.add(bw_str.lower())
+            blocked_window_names.append(bw_str)
 
     try:
         reg = getattr(uicore, "registry", None)
+        if reg is not None:
+            for b_attr in ("blockedWindowIDs", "_blockedWindowIDs", "blockedWindows", "_blockedWindows", "blockOpenWindowIDs"):
+                raw_b = _safe_own_attr(reg, b_attr)
+                if isinstance(raw_b, dict):
+                    for bk, bv in list(raw_b.items())[:40]:
+                        if bv:
+                            _add_blocked_name(bk)
+                elif isinstance(raw_b, (list, tuple, set, frozenset)):
+                    for bitem in list(raw_b)[:40]:
+                        _add_blocked_name(bitem)
         wins = list(reg.GetWindows() or []) if (reg is not None and hasattr(reg, "GetWindows")) else []
         layers_root = getattr(uicore, "layer", None)
         if layers_root is not None:
@@ -2448,6 +2470,8 @@ def _inspect_uicore_tree():
                 info["quick_filter"] = w_filter_q
             if w_filters:
                 info["active_filters"] = w_filters
+            if _safe_own_attr(w, "isBlockedFromOpening") is True or _safe_own_attr(w, "_blockedFromOpening") is True:
+                _add_blocked_name(wname or wcap or cls_name)
             open_windows.append(info)
             if is_modal:
                 modals.append(info)
@@ -2679,6 +2703,7 @@ def _inspect_uicore_tree():
         "context_menu": context_menu[:30],
         "clickable_widgets": clickables[:140],
         "recent_modal_messages": list(_RECENT_MODALS[-10:]),
+        "blocked_window_names": blocked_window_names[:20],
     }
 
 
@@ -5290,6 +5315,38 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
     upg_load = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "upgradeLoad", 1152)
     if upg_load is not None and upg_load >= 0.0:
         ship_state["upgrade_load"] = round(upg_load, 3)
+    st_obj = None
+    if ship_type_id is not None and state_mgr is not None and hasattr(state_mgr, "GetType"):
+        sup_jtype = _push_hygiene_flight_suppress()
+        try:
+            st_obj = state_mgr.GetType(int(ship_type_id))
+        except Exception:
+            st_obj = None
+        finally:
+            _pop_hygiene_flight_suppress(sup_jtype)
+    fuel_bay_cap = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "specialFuelBayCapacity", 1549)
+    if fuel_bay_cap is not None and fuel_bay_cap >= 0.0:
+        ship_state["special_fuel_bay_capacity_m3"] = round(fuel_bay_cap, 3)
+    elif st_obj is not None:
+        static_fb_cap = _read_godma_attr(st_obj, state_mgr, None, None, "specialFuelBayCapacity", 1549)
+        if static_fb_cap is not None and static_fb_cap >= 0.0:
+            ship_state["special_fuel_bay_capacity_m3"] = round(static_fb_cap, 3)
+    can_jump_v = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "canJump", 861)
+    if can_jump_v is not None:
+        ship_state["can_jump"] = bool(can_jump_v > 0.0)
+    j_fuel_tid = _coerce_godma_int(_read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "jumpDriveConsumptionType", 866))
+    if j_fuel_tid is not None and j_fuel_tid > 0:
+        ship_state["jump_fuel_type_id"] = j_fuel_tid
+    j_fuel_amt = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "jumpDriveConsumptionAmount", 868)
+    if j_fuel_amt is not None and j_fuel_amt > 0.0:
+        ship_state["jump_fuel_per_ly"] = round(j_fuel_amt, 3)
+    if st_obj is not None:
+        j_range = _read_godma_attr(st_obj, state_mgr, None, None, "jumpDriveRange", 867)
+        if j_range is not None and j_range > 0.0:
+            ship_state["jump_drive_range_ly"] = round(j_range, 4)
+        j_base = _read_godma_attr(st_obj, state_mgr, None, None, "jumpDriveConsumptionAmount", 868)
+        if j_base is not None and j_base > 0.0:
+            ship_state["jump_fuel_per_ly_base"] = round(j_base, 3)
 
     cap_pct = None
     if cap_gj is not None and max_cap_gj is not None and max_cap_gj > 0.0:
@@ -5665,6 +5722,12 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
         mod_req_skills = _read_required_skills_for_source(mod, state_mgr, dogma_loc, iid, type_id=type_id)
         disallow_dock_val = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "disallowDocking", 2354)
         siege_warp_val = _read_godma_attr(mod, state_mgr, dogma_loc, iid, "siegeModeWarpStatus", 852)
+        fuel_tid_v = _coerce_godma_int(_read_godma_attr(mod, state_mgr, dogma_loc, iid, "consumptionType", 713))
+        fuel_qty_v = _coerce_godma_int(_read_godma_attr(mod, state_mgr, dogma_loc, iid, "consumptionQuantity", 714))
+        if fuel_tid_v is None and type_id in (34593, 34595):
+            fuel_tid_v = 16275
+            if fuel_qty_v is None:
+                fuel_qty_v = 1
         mod_entry = {
             "item_id": iid,
             "type_id": type_id,
@@ -5728,6 +5791,10 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
             mod_entry["falloff_m"] = round(falloff_m, 1)
         if max_range_m is not None:
             mod_entry["max_range_m"] = max_range_m
+        if fuel_tid_v is not None and fuel_tid_v > 0:
+            mod_entry["fuel_type_id"] = fuel_tid_v
+        if fuel_qty_v is not None and fuel_qty_v > 0:
+            mod_entry["fuel_quantity"] = fuel_qty_v
         modules_out.append(mod_entry)
 
     ship_state["modules"] = modules_out
@@ -6249,6 +6316,409 @@ def _collect_cached_structures_and_corp_state(sm, sess_dict, bp_structs):
     return structures_state, corp_state
 
 
+def _safe_cfg_lookup_value(cfg_obj, attr_name, key_id):
+    try:
+        sub = _safe_own_attr(cfg_obj, attr_name)
+        if sub is None:
+            return None
+        if isinstance(sub, dict):
+            return sub.get(key_id) if key_id in sub else sub.get(str(key_id))
+        for inner_attr in ("data", "_data", "byID", "_byID", "cache", "_cache"):
+            inner = _safe_own_attr(sub, inner_attr)
+            if isinstance(inner, dict):
+                if key_id in inner:
+                    return inner[key_id]
+                if str(key_id) in inner:
+                    return inner[str(key_id)]
+        if "Mock" not in type(sub).__name__:
+            fn_get = _get_static_bound_method(sub, "GetIfExists")
+            if callable(fn_get):
+                return fn_get(key_id)
+    except Exception:
+        _clear_py2_exc()
+    return None
+
+
+def _extract_cached_records_from_obj(src, attr_names):
+    out = []
+    if src is None:
+        return out
+    for attr_name in attr_names:
+        cand = _safe_own_attr(src, attr_name)
+        if cand is None:
+            continue
+        if isinstance(cand, dict):
+            for k, v in list(cand.items())[:200]:
+                out.append((k, v))
+        elif isinstance(cand, (list, tuple, set, frozenset)):
+            for v in list(cand)[:200]:
+                out.append((None, v))
+    return out
+
+
+def _collect_cached_industry_state(sm, sess_dict, has_world_session, skills_state):
+    skills_map = (skills_state or {}).get("trained_skill_levels") if isinstance(skills_state, dict) else None
+    has_skills = isinstance(skills_map, dict) and len(skills_map) > 0
+    def _sk(sid):
+        if not has_skills:
+            return None
+        try:
+            return int(skills_map.get(str(sid), 0) or 0)
+        except Exception:
+            return 0
+    mfg_max = (1 + _sk(3387) + _sk(24625)) if has_skills else None
+    sci_max = (1 + _sk(3406) + _sk(24624)) if has_skills else None
+    react_max = (1 + _sk(45748) + _sk(45749)) if has_skills else None
+    ind_state = {
+        "jobs_loaded": False,
+        "manufacturing_used": None,
+        "manufacturing_max": mfg_max,
+        "research_used": None,
+        "research_max": sci_max,
+        "reactions_used": None,
+        "reactions_max": react_max,
+    }
+    if not has_world_session or sm is None:
+        return ind_state
+    svcs = getattr(sm, "services", {}) if sm is not None else {}
+    if not isinstance(svcs, dict):
+        return ind_state
+    char_id = _coerce_optional_int(sess_dict.get("charid")) if isinstance(sess_dict, dict) else None
+    for svc_name in ("industrySvc", "industry", "industryManager", "facilitySvc"):
+        svc = svcs.get(svc_name)
+        if svc is None:
+            continue
+        try:
+            jc_raw = _safe_own_attr(svc, "jobCounts") or _safe_own_attr(svc, "_jobCounts")
+            if isinstance(jc_raw, dict) or jc_raw is not None:
+                m_u = _coerce_optional_int(_extract_structure_field(jc_raw, "manufacturingUsed", "manufacturing_used"))
+                m_m = _coerce_optional_int(_extract_structure_field(jc_raw, "manufacturingMax", "manufacturing_max"))
+                r_u = _coerce_optional_int(_extract_structure_field(jc_raw, "researchUsed", "research_used"))
+                r_m = _coerce_optional_int(_extract_structure_field(jc_raw, "researchMax", "research_max"))
+                x_u = _coerce_optional_int(_extract_structure_field(jc_raw, "reactionsUsed", "reactions_used"))
+                x_m = _coerce_optional_int(_extract_structure_field(jc_raw, "reactionsMax", "reactions_max"))
+                if m_u is not None and r_u is not None and x_u is not None:
+                    ind_state["jobs_loaded"] = True
+                    ind_state["manufacturing_used"] = max(0, m_u)
+                    ind_state["research_used"] = max(0, r_u)
+                    ind_state["reactions_used"] = max(0, x_u)
+                    if m_m is not None and m_m > 0:
+                        ind_state["manufacturing_max"] = m_m
+                    if r_m is not None and r_m > 0:
+                        ind_state["research_max"] = r_m
+                    if x_m is not None and x_m > 0:
+                        ind_state["reactions_max"] = x_m
+                    return ind_state
+            raw_jobs = _extract_cached_records_from_obj(
+                svc, ("jobs", "_jobs", "cachedJobs", "_cachedJobs", "myJobs", "_myJobs", "characterJobs", "_characterJobs", "jobCache", "_jobCache")
+            )
+            has_job_attr = False
+            for attr_chk in ("jobs", "_jobs", "cachedJobs", "_cachedJobs", "myJobs", "_myJobs", "characterJobs", "_characterJobs", "jobCache", "_jobCache"):
+                v_chk = _safe_own_attr(svc, attr_chk)
+                if isinstance(v_chk, (dict, list, tuple, set, frozenset)):
+                    has_job_attr = True
+                    break
+            if raw_jobs or has_job_attr:
+                mfg_u = 0
+                sci_u = 0
+                react_u = 0
+                seen_jids = set()
+                for jkey, jrec in raw_jobs:
+                    if jrec is None or isinstance(jrec, (bool,) + _PY_INT_TYPES + _TEXT_TYPES):
+                        continue
+                    jid = _coerce_optional_int(_extract_structure_field(jrec, "jobID", "job_id")) or _coerce_optional_int(jkey)
+                    if jid is not None:
+                        if jid in seen_jids:
+                            continue
+                        seen_jids.add(jid)
+                    inst_id = _coerce_optional_int(_extract_structure_field(jrec, "installerID", "installer_id"))
+                    if char_id is None or inst_id != char_id:
+                        continue
+                    st_raw = _extract_structure_field(jrec, "status", "statusID")
+                    is_active_job = False
+                    if isinstance(st_raw, _PY_INT_TYPES) and not isinstance(st_raw, bool):
+                        is_active_job = int(st_raw) in (1, 2, 3)
+                    elif isinstance(st_raw, _TEXT_TYPES):
+                        is_active_job = _safe_str(st_raw, 32).strip().lower() in ("active", "paused", "ready")
+                    if not is_active_job:
+                        continue
+                    act_id = _coerce_optional_int(_extract_structure_field(jrec, "activityID", "activity_id"))
+                    if act_id == 1:
+                        mfg_u += 1
+                    elif act_id == 9:
+                        react_u += 1
+                    elif act_id in (3, 4, 5, 8):
+                        sci_u += 1
+                ind_state["jobs_loaded"] = True
+                ind_state["manufacturing_used"] = mfg_u
+                ind_state["research_used"] = sci_u
+                ind_state["reactions_used"] = react_u
+                return ind_state
+        except Exception:
+            _clear_py2_exc()
+    return ind_state
+
+
+def _normalize_contract_record(raw_rec, fallback_cid=None):
+    if raw_rec is None or isinstance(raw_rec, (bool,) + _PY_INT_TYPES + _TEXT_TYPES):
+        return None
+    cid = _coerce_optional_int(_extract_structure_field(raw_rec, "contractID", "contract_id")) or _coerce_optional_int(fallback_cid)
+    if cid is None or cid <= 0:
+        return None
+    out = {"contract_id": cid}
+    ctype_raw = _extract_structure_field(raw_rec, "type", "contractType", "contract_type")
+    if isinstance(ctype_raw, _PY_INT_TYPES) and not isinstance(ctype_raw, bool):
+        ctype_map = {1: "ItemExchange", 2: "Auction", 3: "Courier", 4: "Loan"}
+        if int(ctype_raw) in ctype_map:
+            out["contract_type"] = ctype_map[int(ctype_raw)]
+    elif isinstance(ctype_raw, _TEXT_TYPES):
+        ct_s = _safe_str(ctype_raw, 32).strip()
+        if ct_s:
+            out["contract_type"] = ct_s
+    st_raw = _extract_structure_field(raw_rec, "status", "statusID")
+    if isinstance(st_raw, _PY_INT_TYPES) and not isinstance(st_raw, bool):
+        st_map = {0: "Outstanding", 1: "InProgress", 2: "FinishedIssuer", 3: "FinishedContractor", 4: "Completed", 5: "Cancelled", 6: "Rejected", 7: "Failed", 8: "Deleted"}
+        if int(st_raw) in st_map:
+            out["status"] = st_map[int(st_raw)]
+    elif isinstance(st_raw, _TEXT_TYPES):
+        st_s = _safe_str(st_raw, 32).strip()
+        if st_s:
+            out["status"] = st_s
+    s_st = _coerce_optional_int(_extract_structure_field(raw_rec, "startStationID", "start_station_id"))
+    if s_st is not None and s_st > 0:
+        out["start_station_id"] = s_st
+    e_st = _coerce_optional_int(_extract_structure_field(raw_rec, "endStationID", "end_station_id", "destinationID"))
+    if e_st is not None and e_st > 0:
+        out["end_station_id"] = e_st
+    acc_id = _coerce_optional_int(_extract_structure_field(raw_rec, "acceptorID", "acceptor_id"))
+    if acc_id is not None and acc_id > 0:
+        out["acceptor_id"] = acc_id
+    for_corp_raw = _extract_structure_field(raw_rec, "forCorp", "for_corp")
+    if isinstance(for_corp_raw, (bool,) + _PY_INT_TYPES):
+        out["for_corp"] = bool(int(for_corp_raw))
+    return out
+
+
+def _collect_cached_contracts_state(sm, sess_dict, has_world_session):
+    contracts_by_id = {}
+    if not has_world_session or sm is None:
+        return {"contracts_by_id": contracts_by_id}
+    svcs = getattr(sm, "services", {}) if sm is not None else {}
+    if not isinstance(svcs, dict):
+        svcs = {}
+
+    def _add_contract(raw_c, fallback_cid=None):
+        norm = _normalize_contract_record(raw_c, fallback_cid=fallback_cid)
+        if norm is not None and len(contracts_by_id) < 120:
+            k = str(norm["contract_id"])
+            cur = contracts_by_id.get(k)
+            if cur is None:
+                contracts_by_id[k] = norm
+            else:
+                for rk, rv in norm.items():
+                    if rv is not None:
+                        cur[rk] = rv
+
+    for svc_name in ("contracts", "contractProxy"):
+        svc = svcs.get(svc_name)
+        if svc is None:
+            continue
+        try:
+            for ckey, crec in _extract_cached_records_from_obj(
+                svc, ("contracts", "_contracts", "contractsByID", "_contractsByID", "contractInfo", "myContracts", "_myContracts", "cachedContracts", "_cachedContracts")
+            ):
+                _add_contract(crec, fallback_cid=ckey)
+        except Exception:
+            _clear_py2_exc()
+    try:
+        uc = _get_uicore()
+        reg = getattr(uc, "registry", None) if uc is not None else None
+        wins = list(reg.GetWindows() or []) if (reg is not None and hasattr(reg, "GetWindows")) else []
+        for w in wins:
+            if getattr(w, "destroyed", False):
+                continue
+            for c_attr in ("contract", "contractInfo"):
+                c_obj = _safe_own_attr(w, c_attr)
+                if c_obj is not None:
+                    inner_c = _safe_own_attr(c_obj, "contract") or c_obj
+                    _add_contract(inner_c, fallback_cid=_safe_own_attr(w, "contractID"))
+    except Exception:
+        _clear_py2_exc()
+    return {"contracts_by_id": contracts_by_id}
+
+
+def _collect_cached_agents_state(sm, sess_dict, has_world_session):
+    agents_by_id = {}
+    missions_by_id = {}
+    if not has_world_session or sm is None:
+        return {"agents_by_id": agents_by_id, "missions_by_id": missions_by_id}
+    svcs = getattr(sm, "services", {}) if sm is not None else {}
+    if not isinstance(svcs, dict):
+        svcs = {}
+
+    def _add_agent(raw_a, fallback_aid=None):
+        if raw_a is None or isinstance(raw_a, (bool,) + _PY_INT_TYPES + _TEXT_TYPES):
+            return
+        aid = _coerce_optional_int(_extract_structure_field(raw_a, "agentID", "agent_id")) or _coerce_optional_int(fallback_aid)
+        if aid is None or aid <= 0:
+            return
+        sys_v = _coerce_optional_int(_extract_structure_field(raw_a, "solarSystemID", "solar_system_id", "solarsystemID"))
+        ag_own = raw_a if isinstance(raw_a, dict) else (_safe_own_dict(raw_a) or {})
+        _st_missing = object()
+        raw_st_v = _st_missing
+        for _st_k in ("stationID", "station_id"):
+            if _st_k in ag_own:
+                raw_st_v = ag_own[_st_k]
+                break
+        if raw_st_v is _st_missing and not isinstance(raw_a, dict):
+            for _st_k in ("stationID", "station_id"):
+                _slot_st = _safe_own_slot_attr(raw_a, _st_k, _st_missing)
+                if _slot_st is not _st_missing:
+                    raw_st_v = _slot_st
+                    break
+        has_explicit_null_st = (raw_st_v is None)
+        has_bad_st = (raw_st_v is not _st_missing and raw_st_v is not None)
+        st_v = None if (raw_st_v is _st_missing or raw_st_v is None) else _coerce_optional_int(raw_st_v)
+        ag_type_v = _coerce_optional_int(_extract_structure_field(raw_a, "agentTypeID", "agent_type_id"))
+        raw_loc_v = _extract_structure_field(raw_a, "isLocator", "is_locator")
+        rec = {"agent_id": aid}
+        if sys_v is not None and sys_v > 0:
+            rec["solar_system_id"] = sys_v
+        if st_v is not None and st_v > 0:
+            rec["station_id"] = st_v
+            has_bad_st = False
+        elif has_explicit_null_st:
+            rec["station_id"] = None
+            has_bad_st = False
+        if ag_type_v is not None and ag_type_v > 0:
+            rec["agent_type_id"] = ag_type_v
+        if isinstance(raw_loc_v, bool):
+            rec["is_locator"] = raw_loc_v
+        elif isinstance(raw_loc_v, _PY_INT_TYPES):
+            rec["is_locator"] = bool(int(raw_loc_v))
+        elif isinstance(raw_loc_v, _TEXT_TYPES):
+            loc_s = _safe_str(raw_loc_v, 16).strip().lower()
+            if loc_s in ("1", "true", "yes"):
+                rec["is_locator"] = True
+            elif loc_s in ("0", "false", "no"):
+                rec["is_locator"] = False
+        if len(agents_by_id) < 200 or str(aid) in agents_by_id:
+            cur = agents_by_id.get(str(aid))
+            if cur is None:
+                agents_by_id[str(aid)] = rec
+            else:
+                for rk, rv in rec.items():
+                    if rk == "station_id":
+                        if rv is not None:
+                            cur[rk] = rv
+                        elif "station_id" not in cur:
+                            cur[rk] = None
+                    elif rv is not None:
+                        cur[rk] = rv
+                if has_bad_st and "station_id" in cur and cur.get("station_id") is None:
+                    cur.pop("station_id", None)
+
+    def _add_mission(raw_m, fallback_mid=None, fallback_aid=None):
+        if raw_m is None or isinstance(raw_m, (bool,) + _PY_INT_TYPES + _TEXT_TYPES):
+            return
+        mid = _coerce_optional_int(_extract_structure_field(raw_m, "missionID", "mission_id", "contentID", "templateID")) or _coerce_optional_int(fallback_mid)
+        aid = _coerce_optional_int(_extract_structure_field(raw_m, "agentID", "agent_id")) or _coerce_optional_int(fallback_aid)
+        dest_st = _coerce_optional_int(_extract_structure_field(raw_m, "destStationID", "dest_station_id", "destinationStationID", "destination_station_id", "dropoffStationID", "endStationID"))
+        mtype_raw = _extract_structure_field(raw_m, "missionType", "mission_type", "kind")
+        is_cour = _safe_own_attr(raw_m, "is_courier") if not isinstance(raw_m, dict) else raw_m.get("is_courier")
+        if is_cour is None and mtype_raw is not None:
+            is_cour = ("courier" in _safe_str(mtype_raw, 48).lower())
+        if mid is None and aid is None:
+            return
+        key = str(mid if mid is not None else ("agent:%d" % aid))
+        rec = {}
+        if mid is not None:
+            rec["mission_id"] = mid
+        if aid is not None:
+            rec["agent_id"] = aid
+        if dest_st is not None and dest_st > 0:
+            rec["dest_station_id"] = dest_st
+        if is_cour is not None:
+            rec["is_courier"] = bool(is_cour)
+        if len(missions_by_id) < 80 or key in missions_by_id:
+            cur = missions_by_id.get(key)
+            if cur is None:
+                missions_by_id[key] = rec
+            else:
+                cur.update(rec)
+
+    for svc_name in ("agents", "agentMgr", "journal"):
+        svc = svcs.get(svc_name)
+        if svc is None:
+            continue
+        try:
+            for ak, av in _extract_cached_records_from_obj(
+                svc, ("agents", "_agents", "agentsByID", "_agentsByID", "agentCache", "_agentCache", "allAgents", "_allAgents", "agentDict")
+            ):
+                _add_agent(av, fallback_aid=ak)
+            for mk, mv in _extract_cached_records_from_obj(
+                svc, ("missions", "_missions", "agentMissions", "_agentMissions", "journalMissions", "cachedMissions")
+            ):
+                _add_mission(mv, fallback_mid=mk)
+        except Exception:
+            _clear_py2_exc()
+    try:
+        cfg_obj = getattr(__builtin__, "cfg", None)
+        ag_table = _safe_own_attr(cfg_obj, "agents") if cfg_obj is not None else None
+        if isinstance(ag_table, dict):
+            for ak, av in list(ag_table.items())[:200]:
+                _add_agent(av, fallback_aid=ak)
+        elif ag_table is not None:
+            for inner_attr in ("data", "_data", "byID", "_byID", "cache", "_cache"):
+                inner = _safe_own_attr(ag_table, inner_attr)
+                if isinstance(inner, dict):
+                    for ak, av in list(inner.items())[:200]:
+                        _add_agent(av, fallback_aid=ak)
+    except Exception:
+        _clear_py2_exc()
+    try:
+        uc = _get_uicore()
+        reg = getattr(uc, "registry", None) if uc is not None else None
+        wins = list(reg.GetWindows() or []) if (reg is not None and hasattr(reg, "GetWindows")) else []
+        for w in wins:
+            if getattr(w, "destroyed", False):
+                continue
+            w_aid = _coerce_optional_int(_safe_own_attr(w, "agentID"))
+            w_ag = _safe_own_attr(w, "agent") or _safe_own_attr(w, "agentInfo")
+            if w_ag is not None:
+                _add_agent(w_ag, fallback_aid=w_aid)
+            w_mid = _coerce_optional_int(_safe_own_attr(w, "missionID") or _safe_own_attr(w, "contentID"))
+            w_m = _safe_own_attr(w, "mission") or _safe_own_attr(w, "missionInfo")
+            if w_m is not None:
+                _add_mission(w_m, fallback_mid=w_mid, fallback_aid=w_aid)
+            elif w_mid is not None or _safe_own_attr(w, "destStationID") is not None:
+                _add_mission(w, fallback_mid=w_mid, fallback_aid=w_aid)
+    except Exception:
+        _clear_py2_exc()
+    return {"agents_by_id": agents_by_id, "missions_by_id": missions_by_id}
+
+
+def _collect_cached_slash_state(sm):
+    if sm is None:
+        return {"commands_loaded": False, "remote_commands": []}
+    svcs = getattr(sm, "services", {})
+    if not isinstance(svcs, dict):
+        return {"commands_loaded": False, "remote_commands": []}
+    slash_svc = svcs.get("slash")
+    if slash_svc is None:
+        return {"commands_loaded": False, "remote_commands": []}
+    try:
+        cmds = _safe_own_attr(slash_svc, "remoteCommandList")
+        if isinstance(cmds, (list, tuple, set, frozenset)):
+            cleaned = sorted(
+                set(_safe_str(c, 64).strip().lstrip("/").lower() for c in cmds if c is not None and _safe_str(c, 64).strip())
+            )[:200]
+            return {"commands_loaded": True, "remote_commands": cleaned}
+    except Exception:
+        _clear_py2_exc()
+    return {"commands_loaded": False, "remote_commands": []}
+
+
 def _get_state_snapshot(sm):
     global _LAST_OBSERVED_SEQ
     _ensure_windowed_mode(sm)
@@ -6257,7 +6727,7 @@ def _get_state_snapshot(sm):
     sess = getattr(__builtin__, "session", None)
     sess_dict = {}
     if sess is not None:
-        for k in ("userid", "charid", "corpid", "allianceid", "solarsystemid", "solarsystemid2", "constellationid", "regionid", "stationid", "structureid", "shipid", "mutating"):
+        for k in ("userid", "charid", "corpid", "allianceid", "solarsystemid", "solarsystemid2", "constellationid", "regionid", "stationid", "structureid", "shipid", "mutating", "role"):
             v = getattr(sess, k, None)
             if v is not None:
                 try:
@@ -6674,7 +7144,7 @@ def _get_state_snapshot(sm):
     except Exception:
         pass
     try:
-        sk_svc = sm.GetService("skills") if has_char else getattr(sm, "services", {}).get("skills")
+        sk_svc = getattr(sm, "services", {}).get("skills") or (sm.GetService("skills") if (has_char and hasattr(sm, "GetService")) else None)
         if sk_svc is not None and hasattr(sk_svc, "GetSkills"):
             smap = sk_svc.GetSkills() or {}
             skills_state["total_trained_skills"] = len(smap)
@@ -6967,6 +7437,7 @@ def _get_state_snapshot(sm):
                 return qty_map
 
             cargo_list = []
+            inventory_state["cargo_seen"] = bool(explicit_cargo_seen or unified_cargo_seen)
             if explicit_cargo_seen:
                 cargo_list = _dedup_inv_items(explicit_cargo_items)
                 inventory_state["cargo_item_count"] = len(cargo_list)
@@ -7176,24 +7647,37 @@ def _get_state_snapshot(sm):
                         inventory_state["drone_bay_used_m3"] = round(d_used, 3)
                         inventory_state["drone_bay_free_m3"] = round(max(0.0, d_cap - d_used), 3)
 
+                    fuel_bay_seen = (133 in ship_bay_explicit_items) or (133 in ship_bay_unified_items)
+                    inventory_state["fuel_bay_seen"] = bool(fuel_bay_seen)
+                    if fuel_bay_seen:
+                        fb_raw = ship_bay_explicit_items.get(133) if (133 in ship_bay_explicit_items) else ship_bay_unified_items.get(133)
+                        fb_list = _dedup_inv_items(fb_raw or [])
+                        inventory_state["fuel_bay_item_quantities"] = _aggregate_item_quantities(fb_list)
+
                     special_bays_out = {}
                     seen_sb_flags = sorted((set(ship_bay_explicit_items.keys()) | set(ship_bay_unified_items.keys())) - set([87]))
                     for sb_flag in seen_sb_flags:
                         sb_raw = ship_bay_explicit_items.get(sb_flag) if sb_flag in ship_bay_explicit_items else ship_bay_unified_items.get(sb_flag)
                         sb_list = _dedup_inv_items(sb_raw or [])
-                        sb_attr = (
-                            ("shipMaintenanceBayCapacity", 908) if sb_flag == 90 else (("fleetHangarCapacity", 912) if sb_flag == 155 else (None, None))
-                        )
+                        if sb_flag == 90:
+                            sb_attr = ("shipMaintenanceBayCapacity", 908)
+                        elif sb_flag == 155:
+                            sb_attr = ("fleetHangarCapacity", 912)
+                        elif sb_flag == 133:
+                            sb_attr = ("specialFuelBayCapacity", 1549)
+                        else:
+                            sb_attr = (None, None)
                         sb_cap, sb_used = _collect_cached_bay_capacity(sb_flag, sb_list, sb_attr[0], sb_attr[1])
+                        sb_ent = {
+                            "flag_id": int(sb_flag),
+                            "item_count": len(sb_list),
+                            "item_quantities": _aggregate_item_quantities(sb_list),
+                        }
                         if sb_cap is not None and sb_used is not None and sb_cap >= 0.0 and sb_used >= 0.0:
-                            special_bays_out[str(sb_flag)] = {
-                                "flag_id": int(sb_flag),
-                                "capacity_m3": round(sb_cap, 3),
-                                "used_m3": round(sb_used, 3),
-                                "free_m3": round(max(0.0, sb_cap - sb_used), 3),
-                                "item_count": len(sb_list),
-                                "item_quantities": _aggregate_item_quantities(sb_list),
-                            }
+                            sb_ent["capacity_m3"] = round(sb_cap, 3)
+                            sb_ent["used_m3"] = round(sb_used, 3)
+                            sb_ent["free_m3"] = round(max(0.0, sb_cap - sb_used), 3)
+                        special_bays_out[str(sb_flag)] = sb_ent
                     if special_bays_out:
                         inventory_state["special_bays"] = special_bays_out
                 except Exception:
@@ -7242,7 +7726,7 @@ def _get_state_snapshot(sm):
                     ) or ((_coerce_optional_int(chk_it.get("quantity") if isinstance(chk_it, dict) else getattr(chk_it, "quantity", None)) or 0) < 0)
                     needs_sub = bool(
                         chk_cat == 2
-                        or chk_tid == 27
+                        or chk_tid in (27, 60)
                         or (include_non_active_ships and chk_cat == 6 and chk_iid != ship_id_i and chk_sing)
                     )
                     if not needs_sub or chk_iid is None:
@@ -7301,6 +7785,7 @@ def _get_state_snapshot(sm):
                 raw_meta_items.extend(docked_sub_items)
             all_meta_items = _dedup_inv_items(raw_meta_items)
             item_meta = {}
+            cfg_obj_im = getattr(__builtin__, "cfg", None)
             g_svc_im = getattr(sm, "services", {}).get("godma")
             g_mgr_im = getattr(g_svc_im, "stateManager", None) if g_svc_im is not None else None
             cdi_im = getattr(sm, "services", {}).get("clientDogmaIM")
@@ -7324,6 +7809,18 @@ def _get_state_snapshot(sm):
                     "flag_id": _item_flag_id(m_it),
                     "quantity": _item_qty(m_it),
                 }
+                mloc = _coerce_optional_int(m_it.get("locationID") if isinstance(m_it, dict) else getattr(m_it, "locationID", None))
+                if mloc is not None and mloc > 0:
+                    ment["location_id"] = mloc
+                cname_val = _extract_structure_field(m_it, "customName", "itemName", "name")
+                if not cname_val:
+                    evl_rec = _safe_cfg_lookup_value(cfg_obj_im, "evelocations", miid)
+                    if evl_rec is not None:
+                        cname_val = _extract_structure_field(evl_rec, "locationName", "name")
+                if isinstance(cname_val, _TEXT_TYPES) and _safe_str(cname_val, 128).strip():
+                    ment["custom_name"] = _safe_str(cname_val, 128).strip()
+                if mtid == 60:
+                    ment["is_asset_safety_wrap"] = True
                 muv = _resolve_cached_item_unit_vol(m_it)
                 if muv is not None:
                     ment["unit_volume_m3"] = round(muv, 4)
@@ -7406,6 +7903,22 @@ def _get_state_snapshot(sm):
                     if rsz_v is not None and rsz_v > 0.0:
                         ment["rig_size"] = int(rsz_v)
                 item_meta[str(miid)] = ment
+            wrap_ids = set(
+                int(k)
+                for k, v in item_meta.items()
+                if v.get("is_asset_safety_wrap") is True or v.get("type_id") == 60
+            )
+            if wrap_ids:
+                for mk, mv in item_meta.items():
+                    cur_pid = _coerce_optional_int(mv.get("location_id"))
+                    seen_p = set()
+                    while cur_pid is not None and cur_pid not in seen_p:
+                        if cur_pid in wrap_ids:
+                            mv["in_asset_safety_wrap"] = True
+                            break
+                        seen_p.add(cur_pid)
+                        p_ent = item_meta.get(str(cur_pid))
+                        cur_pid = _coerce_optional_int(p_ent.get("location_id")) if isinstance(p_ent, dict) else None
             if item_meta or hangar_seen or active_cargo_seen or active_ship_full_scanned:
                 inventory_state["item_metadata_truncated"] = bool(len(all_meta_items) > 120)
                 inventory_state["item_metadata_by_id"] = item_meta
@@ -7703,6 +8216,11 @@ def _get_state_snapshot(sm):
             "is_player_corp": _is_player_corp_id(fallback_cid),
         }
 
+    industry_state = _collect_cached_industry_state(sm, sess_dict, has_world_session, skills_state)
+    contracts_state = _collect_cached_contracts_state(sm, sess_dict, has_world_session)
+    agents_state = _collect_cached_agents_state(sm, sess_dict, has_world_session)
+    slash_state = _collect_cached_slash_state(sm)
+
     return {
         "ts": round(time.time(), 3),
         "client_build": client_build,
@@ -7725,6 +8243,10 @@ def _get_state_snapshot(sm):
         "autopilot_state": autopilot_state,
         "structures_state": structures_state,
         "corp_state": corp_state,
+        "industry_state": industry_state,
+        "contracts_state": contracts_state,
+        "agents_state": agents_state,
+        "slash_state": slash_state,
         "locked_targets": locked_targets,
         "active_target_id": space_info.get("active_target_id"),
         "space": space_info,
