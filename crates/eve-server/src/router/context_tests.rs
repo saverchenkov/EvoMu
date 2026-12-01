@@ -2752,10 +2752,6 @@ fn scoped_server_context_preserves_weak_db_lifetimes_and_identity_ptr() {
         crate::services::pve_exploration::db_pve_key(&scoped.db),
         crate::services::pve_exploration::db_pve_key(&ctx.db)
     );
-    assert_eq!(
-        crate::services::tactical_modules::db_ptr_key(&scoped.db),
-        crate::services::tactical_modules::db_ptr_key(&ctx.db)
-    );
 
     let weak_ctx_from_scoped = scoped.downgrade();
     let weak_pve_db = crate::services::pve_exploration::with_pve_exploration_reg_db(

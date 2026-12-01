@@ -5765,5 +5765,133 @@ async fn cold_system_module_activate_and_overload_fail_closed_without_waking() {
     );
 }
 
+#[test]
+fn indexed_module_cycle_charge_and_pilot_lookups_avoid_full_table_walks() {
+    let turret_tid = 992_053_u32;
+    let crystal_tid = 992_083_u32;
+    let launcher_tid = 992_507_u32;
+    let std_missile_tid = 992_384_u32;
+    let fof_missile_tid = 992_394_u32;
+    let ctx = test_ctx_with_custom(|sde| {
+        sde.types.insert(
+            turret_tid,
+            custom_inv_type(sde, turret_tid, 53, 7, 5.0, 0.0, "Test Pulse Laser", &[(604, 83.0)]),
+        );
+        sde.types.insert(
+            crystal_tid,
+            custom_inv_type(sde, crystal_tid, 83, 8, 1.0, 0.0, "Test Multifreq", &[]),
+        );
+        sde.types.insert(
+            launcher_tid,
+            custom_inv_type(
+                sde,
+                launcher_tid,
+                507,
+                7,
+                5.0,
+                0.0,
+                "Test Missile Launcher",
+                &[(604, 384.0), (605, 394.0)],
+            ),
+        );
+        sde.types.insert(
+            std_missile_tid,
+            custom_inv_type(sde, std_missile_tid, 384, 8, 0.1, 0.0, "Test Light Missile", &[]),
+        );
+        sde.types.insert(
+            fof_missile_tid,
+            custom_inv_type(sde, fof_missile_tid, 394, 8, 0.1, 0.0, "Test FoF Missile", &[]),
+        );
+    });
+
+    let sys_id = 30_000_142_u32;
+    let char_id = 919_001_i64;
+    let ship_id = 919_101_i64;
+    let turret_id = 919_201_i64;
+    let crystal_low_id = 919_202_i64;
+    let crystal_high_id = 919_203_i64;
+    let std_launcher_id = 919_204_i64;
+    let std_missile_id = 919_205_i64;
+    let fof_launcher_id = 919_206_i64;
+    let fof_missile_id = 919_207_i64;
+    let cargo_fof_id = 919_208_i64;
+
+    ensure_char(&ctx, char_id, 1_000_009, sys_id, ship_id);
+    ctx.db.with_mut_snapshot(|snap| {
+        for &(item_id, type_id, location_id, flag, quantity, singleton) in &[
+            (ship_id, 587, i64::from(sys_id), InventoryFlag::None, 1, true),
+            (turret_id, turret_tid, ship_id, InventoryFlag::HiSlot0, 1, true),
+            (crystal_high_id, crystal_tid, ship_id, InventoryFlag::HiSlot0, 1, true),
+            (crystal_low_id, crystal_tid, ship_id, InventoryFlag::HiSlot0, 1, true),
+            (std_launcher_id, launcher_tid, ship_id, InventoryFlag::HiSlot1, 1, true),
+            (std_missile_id, std_missile_tid, ship_id, InventoryFlag::HiSlot1, 5, false),
+            (fof_launcher_id, launcher_tid, ship_id, InventoryFlag::HiSlot2, 1, true),
+            (fof_missile_id, fof_missile_tid, ship_id, InventoryFlag::HiSlot2, 5, false),
+            (cargo_fof_id, fof_missile_tid, ship_id, InventoryFlag::Cargo, 5, false),
+        ] {
+            snap.items.insert(
+                item_id,
+                InventoryItemRecord {
+                    item_id,
+                    type_id,
+                    owner_id: char_id,
+                    location_id,
+                    flag,
+                    quantity,
+                    singleton,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+
+    let std_mod = eve_dogma::FittedModule {
+        item_id: std_launcher_id,
+        type_id: launcher_tid,
+        flag_id: InventoryFlag::HiSlot1 as u16,
+        state: eve_dogma::ModuleState::Online,
+        damage_hp: 0.0,
+        max_hp: 40.0,
+        charge_type_id: None,
+        charge_quantity: 0,
+        dynamic_attribute_overrides: HashMap::new(),
+    };
+    let fof_mod = eve_dogma::FittedModule {
+        item_id: fof_launcher_id,
+        type_id: launcher_tid,
+        flag_id: InventoryFlag::HiSlot2 as u16,
+        state: eve_dogma::ModuleState::Online,
+        damage_hp: 0.0,
+        max_hp: 40.0,
+        charge_type_id: None,
+        charge_quantity: 0,
+        dynamic_attribute_overrides: HashMap::new(),
+    };
+    let mod_type = ctx.sde.types.get(&turret_tid).expect("custom turret type");
+
+    ctx.db.with_snapshot(|s| s.reset_full_table_walk_counts());
+
+    assert!(activation_requires_explicit_target(&ctx, ship_id, &std_mod, 507, true));
+    assert!(!activation_requires_explicit_target(&ctx, ship_id, &fof_mod, 507, true));
+    ctx.db.with_snapshot(|snap| {
+        let found = find_valid_slot_loaded_charge(&ctx, snap, mod_type, ship_id, char_id, turret_id)
+            .map(|i| i.item_id);
+        assert_eq!(found, Some(crystal_low_id));
+        assert_eq!(
+            snap.characters
+                .character_by_active_ship(ship_id)
+                .map(|c| c.character_id),
+            Some(char_id)
+        );
+    });
+
+    assert_eq!(
+        ctx.db.with_snapshot(|s| s.full_table_walk_counts()),
+        (0, 0),
+        "converted fitting_module_cycles indexed lookups must perform zero full-table walks"
+    );
+}
+
 
 

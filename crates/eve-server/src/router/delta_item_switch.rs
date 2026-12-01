@@ -172,7 +172,6 @@ pub(crate) fn collect_switched_char_same_scene_item_specs(
     sde: &SdeRegistry,
     suppressed_effects: &TxItemEffectKeys,
     active_fuel_reserves: &crate::services::tactical_modules::ActiveFuelReserveTracker,
-    db_key: usize,
 ) -> SwitchedCommitBatch {
     if changes.items.is_empty() {
         return SwitchedCommitBatch::default();
@@ -206,7 +205,7 @@ pub(crate) fn collect_switched_char_same_scene_item_specs(
 
         // Leave Cargo fuel items held under an active rollback reserve untouched here so silent
         // actor-validation rollbacks emit zero notifications and deferred diffs stay authoritative (#1486).
-        if active_fuel_reserves.is_item_reserved(db_key, change.key) {
+        if active_fuel_reserves.is_item_reserved(change.key) {
             continue;
         }
 

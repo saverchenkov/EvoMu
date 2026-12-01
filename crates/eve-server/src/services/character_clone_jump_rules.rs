@@ -1041,7 +1041,6 @@ pub async fn activate_clone_vat_bay(
         prev_active_by_ship: Option<(i64, u64)>,
     }
 
-    let db_key = crate::services::tactical_modules::db_ptr_key(&ctx.db);
     let (reserved, fuel_guard) = ctx.db.try_with_mut_snapshot(
         |s| -> Result<
             (
@@ -1074,7 +1073,7 @@ pub async fn activate_clone_vat_bay(
             save_clone_vat_bay_state(s, &st);
             let fuel_guard = ctx
                 .active_fuel_reserves
-                .begin_reserve(db_key, consumed_items.iter().map(|(pre, _)| pre.item_id));
+                .begin_reserve(consumed_items.iter().map(|(pre, _)| pre.item_id));
             Ok((
                 ReservedCloneVatBayDb {
                     consumed_items,

@@ -4941,3 +4941,204 @@ async fn self_destruct_clears_on_ship_delete_trade_and_char_delete_and_due_scan_
     });
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sp6_indexed_ship_fit_cleanup_and_overrun_rebase_avoid_full_table_walks() {
+    let ctx = ServerContext::with_repository(Arc::new(eve_db::WorldRepository::with_demo_seed()));
+    ctx.set_clock(Arc::new(eve_db::VirtualServerClock::with_fixed_base(
+        1_800_000_000,
+    )));
+    let sys_id = 30_000_142_u32;
+    let char_id = 90_000_001_i64;
+    let expired_wreck_id = 99_800_001_i64;
+    let expired_child_id = 99_800_002_i64;
+    let kept_wreck_id = 99_800_003_i64;
+    let kept_child_id = 99_800_004_i64;
+    let expired_booster_id = 99_800_005_i64;
+    let active_booster_id = 99_800_006_i64;
+    let fitted_mod_id = 99_800_007_i64;
+    let loaded_charge_id = 99_800_008_i64;
+    let now = ctx.now_unix();
+
+    let (ship_id, user_id) = ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&char_id).unwrap();
+        ch.solar_system_id = sys_id;
+        ch.station_id = None;
+        ch.structure_id = None;
+        let sh_id = ch.active_ship_id;
+        let uid = ch.user_id;
+        if let Some(sh) = snap.items.get_mut(&sh_id) {
+            sh.location_id = i64::from(sys_id);
+            sh.flag = InventoryFlag::None;
+        }
+        snap.items.insert(
+            expired_booster_id,
+            InventoryItemRecord {
+                item_id: expired_booster_id,
+                type_id: 15479,
+                owner_id: char_id,
+                location_id: char_id,
+                flag: InventoryFlag::Booster,
+                quantity: 1,
+                singleton: true,
+                dynamic_attributes: HashMap::from([(
+                    crate::services::implant_plugging::DYN_ATTR_BOOSTER_EXPIRY_UNIX,
+                    (now - 10) as f64,
+                )]),
+                ..Default::default()
+            },
+        );
+        (sh_id, uid)
+    });
+
+    // Baseline with only an expired Standard Exile Booster: expiry guard ignores it.
+    let (base_cs, base_max_vel, base_inertia, _base_mass, _base_warp) =
+        ctx.db.with_snapshot(|snap| {
+            build_bonused_ship_state_from_snap(
+                snap,
+                snap.sp6_lifecycle.as_inner(),
+                &ctx.sde,
+                now,
+                Some(char_id),
+                ship_id,
+                587,
+                1_000_000.0,
+                400.0,
+                3.0,
+                5.0,
+            )
+        });
+
+    ctx.db.with_mut_snapshot(|snap| {
+        for &(item_id, type_id, owner_id, location_id, flag, quantity, singleton) in &[
+            (expired_wreck_id, 26557_u32, char_id, i64::from(sys_id), InventoryFlag::None, 1, true),
+            (expired_child_id, 34_u32, char_id, expired_wreck_id, InventoryFlag::Cargo, 100, false),
+            (kept_wreck_id, 26557_u32, char_id, i64::from(sys_id), InventoryFlag::None, 1, true),
+            (kept_child_id, 34_u32, char_id, kept_wreck_id, InventoryFlag::Cargo, 50, false),
+            (fitted_mod_id, 2605_u32, char_id, ship_id, InventoryFlag::LoSlot0, 1, true),
+            (loaded_charge_id, 178_u32, char_id, ship_id, InventoryFlag::HiSlot0, 10, false),
+        ] {
+            snap.items.insert(
+                item_id,
+                InventoryItemRecord {
+                    item_id,
+                    type_id,
+                    owner_id,
+                    location_id,
+                    flag,
+                    quantity,
+                    singleton,
+                    ..Default::default()
+                },
+            );
+        }
+        snap.items.insert(
+            active_booster_id,
+            InventoryItemRecord {
+                item_id: active_booster_id,
+                type_id: 15479,
+                owner_id: char_id,
+                location_id: char_id,
+                flag: InventoryFlag::Booster,
+                quantity: 1,
+                singleton: true,
+                dynamic_attributes: HashMap::from([(
+                    crate::services::implant_plugging::DYN_ATTR_BOOSTER_EXPIRY_UNIX,
+                    (now + 600) as f64,
+                )]),
+                ..Default::default()
+            },
+        );
+    });
+    ctx.db
+        .acquire_online_lock(user_id, 50_001, Some(char_id), true, now)
+        .expect("acquire online lock for demo character");
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let handle = ctx.systems.get_or_spawn(sys_id);
+
+    ctx.db.with_snapshot(|s| s.reset_full_table_walk_counts());
+
+    ctx.db.with_snapshot(|snap| {
+        let (cs, max_vel, inertia, _mass, _warp) = build_bonused_ship_state_from_snap(
+            snap,
+            snap.sp6_lifecycle.as_inner(),
+            &ctx.sde,
+            now,
+            Some(char_id),
+            ship_id,
+            587,
+            1_000_000.0,
+            400.0,
+            3.0,
+            5.0,
+        );
+        assert!(
+            cs.max_armor_hp < base_cs.max_armor_hp,
+            "active Standard Exile Booster (15479) must reduce max_armor_hp ({} vs base {})",
+            cs.max_armor_hp,
+            base_cs.max_armor_hp
+        );
+        assert!(
+            cs.max_structure_hp < base_cs.max_structure_hp,
+            "fitted Nanofiber Internal Structure II (2605) must reduce max_structure_hp ({} vs base {})",
+            cs.max_structure_hp,
+            base_cs.max_structure_hp
+        );
+        assert!(
+            max_vel > base_max_vel,
+            "fitted Nanofiber Internal Structure II (2605) must raise max_vel ({max_vel} vs base {base_max_vel})"
+        );
+        assert!(
+            inertia < base_inertia,
+            "fitted Nanofiber Internal Structure II (2605) must lower inertia ({inertia} vs base {base_inertia})"
+        );
+        assert_eq!(
+            snap.characters
+                .character_by_active_ship(ship_id)
+                .map(|c| c.character_id),
+            Some(char_id)
+        );
+    });
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.remove_system_cleanup_item(expired_wreck_id);
+        remove_direct_children_of_expired_items(snap, [expired_wreck_id]);
+        assert!(!snap.items.contains_key(&expired_child_id));
+        assert!(snap.items.contains_key(&kept_child_id));
+    });
+    assert_eq!(
+        ctx.db.with_snapshot(|s| s.full_table_walk_counts()),
+        (0, 0),
+        "ship fit build and expired-item child cleanup must perform zero full-table walks"
+    );
+
+    ctx.db.with_snapshot(|s| s.reset_full_table_walk_counts());
+    reconcile_physics_overrun_sim_clock(&ctx, &[(sys_id, handle)], 5);
+
+    let rebase_notes = ctx.drain_notifications_for_char(char_id);
+    let rebase = rebase_notes
+        .iter()
+        .find(|n| n.event == "DoSimClockRebase")
+        .expect("online in-space pilot must receive DoSimClockRebase");
+    let times = match rebase.args.first() {
+        Some(eve_proto::PyRep::Tuple(items)) | Some(eve_proto::PyRep::List(items)) => items,
+        other => panic!("expected DoSimClockRebase tuple arg, got {other:?}"),
+    };
+    let old_ft = times[0].as_i64().expect("old_ft integer");
+    let new_ft = times[1].as_i64().expect("new_ft integer");
+    assert_eq!(old_ft - new_ft, 5 * FILETIME_TICKS_PER_SEC);
+    assert!(
+        ctx.systems
+            .cluster_nodes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .sim_clock_anchoring
+            .contains_key(&sys_id),
+        "reconcile_physics_overrun_sim_clock must record sim_clock_anchoring for sys_id"
+    );
+
+    assert_eq!(
+        ctx.db.with_snapshot(|s| s.full_table_walk_counts()),
+        (0, 0),
+        "reconcile_physics_overrun_sim_clock must perform zero full-table walks"
+    );
+}
+

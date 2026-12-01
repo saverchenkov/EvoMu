@@ -126,13 +126,12 @@ pub fn resolve_structure_rig_bonuses_for_job(
 
     let fitted_rigs: Vec<&eve_db::InventoryItemRecord> = snap
         .items
-        .values()
+        .items_in_location(facility_id)
         .filter(|it| {
-            it.location_id == facility_id
-                && matches!(
-                    it.flag,
-                    InventoryFlag::RigSlot0 | InventoryFlag::RigSlot1 | InventoryFlag::RigSlot2
-                )
+            matches!(
+                it.flag,
+                InventoryFlag::RigSlot0 | InventoryFlag::RigSlot1 | InventoryFlag::RigSlot2
+            )
         })
         .collect();
     if fitted_rigs.is_empty() {
@@ -440,8 +439,8 @@ pub fn resolve_facility_modifiers_and_system_for_job(
                     .map(|s| s.solar_system_id)
                     .or_else(|| ctx.sde.location_solar_system(it.location_id))
                     .or_else(|| snap.characters.get(&it.owner_id).map(|c| c.solar_system_id))
-                    .or_else(|| snap.characters.values().find(|c| c.corporation_id == it.owner_id).map(|c| c.solar_system_id))
-                    .or_else(|| snap.characters.values().next().map(|c| c.solar_system_id))
+                    .or_else(|| snap.characters.characters_by_corporation(it.owner_id).next().map(|c| c.solar_system_id))
+                    .or_else(|| snap.characters.range(..).next().map(|(_, c)| c.solar_system_id))
                     .unwrap_or(0)
             };
             let region_id = ctx
@@ -968,10 +967,8 @@ pub fn resolve_corp_office_at_facility(
         .filter(|id| snap.items.contains_key(id))
         .or_else(|| {
             snap.items
-                .values()
-                .find(|i| {
-                    i.owner_id == job_owner_id && i.location_id == station_id && i.type_id == 27
-                })
+                .items_owned_by(job_owner_id)
+                .find(|i| i.location_id == station_id && i.type_id == 27)
                 .map(|i| i.item_id)
         })
 }
@@ -1116,6 +1113,10 @@ pub fn validate_capital_construction_restrictions(
         .get(&fac_sys_id)
         .map(|s| s.security_status)
         .unwrap_or(1.0);
+    let is_mod_online = |i: &eve_db::InventoryItemRecord| -> bool {
+        snap.module_online_states.get(&i.item_id).copied().unwrap_or(true)
+            && i.dynamic_attributes.get(&2).copied().unwrap_or(1.0) > 0.0
+    };
     if matches!(prod_grp, 659 | 30) {
         if !allows_supercapital_construction_system(&ctx.sde, fac_sys_id) {
             return Err(BridgeRpcError {
@@ -1131,18 +1132,18 @@ pub fn validate_capital_construction_restrictions(
             .get(&fac_sys_id)
             .and_then(|s| s.sov_alliance_id)
             .is_some();
-        let is_mod_online = |i: &eve_db::InventoryItemRecord| -> bool {
-            snap.module_online_states.get(&i.item_id).copied().unwrap_or(true)
-                && i.dynamic_attributes.get(&2).copied().unwrap_or(1.0) > 0.0
+        let upgrade_matches = |i: &eve_db::InventoryItemRecord| {
+            matches!(i.type_id, 81623 | 2009) && is_mod_online(i)
         };
-        let has_supercap_upgrade = snap.items.values().any(|i| {
-            matches!(i.type_id, 81623 | 2009)
-                && is_mod_online(i)
-                && (i.location_id == fac_sys_id as i64
-                    || snap.structures.get(&i.location_id).is_some_and(|st| {
-                        st.solar_system_id == fac_sys_id && st.state != "Destroyed"
-                    }))
-        });
+        let has_supercap_upgrade = snap
+            .items
+            .items_in_location(fac_sys_id as i64)
+            .any(upgrade_matches)
+            || snap
+                .structures
+                .iter()
+                .filter(|(_, st)| st.solar_system_id == fac_sys_id && st.state != "Destroyed")
+                .any(|(&sid, _)| snap.items.items_in_location(sid).any(upgrade_matches));
         if !has_sov || !has_supercap_upgrade {
             return Err(BridgeRpcError {
                 code: "SupercapitalRequiresSovereignNullSec".into(),
@@ -1153,9 +1154,8 @@ pub fn validate_capital_construction_restrictions(
             });
         }
         let has_supercap_shipyard = fac_type_id == 35827
-            && snap.items.values().any(|i| {
-                i.location_id == station_id
-                    && (164..=171).contains(&(i.flag as u16))
+            && snap.items.items_in_location(station_id).any(|i| {
+                (164..=171).contains(&(i.flag as u16))
                     && service_accepts_ship(i.type_id, i.type_id == 35877)
                     && is_mod_online(i)
             });
@@ -1184,12 +1184,10 @@ pub fn validate_capital_construction_restrictions(
             });
         }
         let has_cap_shipyard = matches!(fac_type_id, 35826 | 35827 | 35833 | 35834)
-            && snap.items.values().any(|i| {
-                i.location_id == station_id
-                    && (164..=171).contains(&(i.flag as u16))
+            && snap.items.items_in_location(station_id).any(|i| {
+                (164..=171).contains(&(i.flag as u16))
                     && service_accepts_ship(i.type_id, matches!(i.type_id, 35881 | 35877))
-                    && snap.module_online_states.get(&i.item_id).copied().unwrap_or(true)
-                    && i.dynamic_attributes.get(&2).copied().unwrap_or(1.0) > 0.0
+                    && is_mod_online(i)
             });
         if !has_cap_shipyard {
             return Err(BridgeRpcError {

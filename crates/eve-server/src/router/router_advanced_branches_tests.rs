@@ -432,7 +432,7 @@ async fn runtime_persistence_ewar_intern_blobs_notifications_probes_and_tactical
     use crate::router::context::ActiveScannerProbe;
     use crate::router::context_runtime_persistence::SERVER_RUNTIME_STATE_BLOB_KEY;
     use crate::services::tactical_modules::tactical_test_helpers::{
-        ctx_db_keys_differ, get_lance_caster_lock_until_for_scope,
+        get_lance_caster_lock_until_for_scope,
         get_lance_victim_debuff_until_for_scope, get_tsb_self_penalty_until,
         has_active_entosis_link, has_any_entosis_target_cycles, insert_active_entosis_link,
         set_entosis_target_cycles, set_lance_caster_lock_until_for_scope,
@@ -544,7 +544,7 @@ async fn runtime_persistence_ewar_intern_blobs_notifications_probes_and_tactical
     let db2 = Arc::new(WorldRepository::with_demo_seed());
     let ctx2 = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db2));
     assert_ne!(ctx1.instance_id, ctx2.instance_id);
-    assert!(ctx_db_keys_differ(&ctx1, &ctx2));
+    assert_ne!(ctx1.db.identity_ptr(), ctx2.db.identity_ptr());
     assert!(!has_active_entosis_link(&ctx2, ship_a));
     assert!(!has_any_entosis_target_cycles(&ctx2));
     insert_active_entosis_link(
