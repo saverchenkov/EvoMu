@@ -11,7 +11,7 @@
 use crate::router::ServerContext;
 use crate::services::combat_crimewatch::{
     with_combat_runtime, with_mut_combat_runtime, AssistLogEntry, ContainerLifetimeEntry,
-    SelfDestructCountdown,
+    SelfDestructCountdown, SentryAggressionState,
 };
 use super::{GmDeadwarpState, GmLogiSoakState};
 
@@ -136,26 +136,121 @@ pub fn self_destruct_count(ctx: &ServerContext) -> usize {
     with_combat_runtime(ctx, |rt| rt.self_destruct_countdowns.len())
 }
 
-/// Inserts or replaces the `/soak logi` state for `sys_id`.
+/// Inserts or replaces the `/soak logi` state for live solar system `sys_id`.
+/// Panics without spawning if `sys_id` has no live system actor.
 pub fn seed_gm_logi_soak(ctx: &ServerContext, sys_id: u32, state: GmLogiSoakState) {
-    with_mut_combat_runtime(ctx, |rt| {
-        rt.gm_logi_soaks.insert(sys_id, state);
-    });
+    let Some(handle) = ctx.systems.get_handle(sys_id) else {
+        panic!("seed_gm_logi_soak: solar system {sys_id} actor is not live");
+    };
+    handle
+        .try_test_with_actor_state_mut(move |st| {
+            st.gm_logi_soak = Some(state);
+        })
+        .unwrap_or_else(|| panic!("seed_gm_logi_soak: solar system {sys_id} actor stopped"));
 }
 
-/// Returns a cloned snapshot of the `/soak logi` state for `sys_id`, if present.
+/// Returns a cloned snapshot of the `/soak logi` state for `sys_id`, if present on a live actor.
 pub fn get_gm_logi_soak(ctx: &ServerContext, sys_id: u32) -> Option<GmLogiSoakState> {
-    with_combat_runtime(ctx, |rt| rt.gm_logi_soaks.get(&sys_id).cloned())
+    ctx.systems
+        .get_handle(sys_id)
+        .and_then(|handle| handle.try_test_with_actor_state(|st| st.gm_logi_soak.clone()))
+        .flatten()
 }
 
-/// Inserts or replaces the `/deadwarp` state for `ship_id`.
+/// Inserts or replaces the `/deadwarp` state for `ship_id` on its live owning system actor.
+/// Panics without spawning if `state.solar_system_id` has no live system actor.
 pub fn seed_gm_deadwarp(ctx: &ServerContext, ship_id: i64, state: GmDeadwarpState) {
-    with_mut_combat_runtime(ctx, |rt| {
-        rt.gm_deadwarps.insert(ship_id, state);
-    });
+    let sys_id = state.solar_system_id;
+    let Some(handle) = ctx.systems.get_handle(sys_id) else {
+        panic!("seed_gm_deadwarp: solar system {sys_id} actor is not live");
+    };
+    handle
+        .try_test_with_actor_state_mut(move |st| {
+            st.gm_deadwarps.insert(ship_id, state);
+        })
+        .unwrap_or_else(|| panic!("seed_gm_deadwarp: solar system {sys_id} actor stopped"));
 }
 
-/// Returns a cloned snapshot of the `/deadwarp` state for `ship_id`, if present.
+/// Returns a cloned snapshot of the `/deadwarp` state for `ship_id` across live systems, if present.
 pub fn get_gm_deadwarp(ctx: &ServerContext, ship_id: i64) -> Option<GmDeadwarpState> {
-    with_combat_runtime(ctx, |rt| rt.gm_deadwarps.get(&ship_id).cloned())
+    for (_sys_id, handle) in ctx.systems.active_system_handles() {
+        if let Some(Some(dw)) =
+            handle.try_test_with_actor_state(move |st| st.gm_deadwarps.get(&ship_id).cloned())
+        {
+            return Some(dw);
+        }
+    }
+    None
+}
+
+/// Inserts or replaces the sentry gun aggression state for `ship_id` on live `sys_id`.
+/// Panics without spawning if `sys_id` has no live system actor.
+pub fn seed_sentry_gun_aggression(
+    ctx: &ServerContext,
+    sys_id: u32,
+    ship_id: i64,
+    state: SentryAggressionState,
+) {
+    let Some(handle) = ctx.systems.get_handle(sys_id) else {
+        panic!("seed_sentry_gun_aggression: solar system {sys_id} actor is not live");
+    };
+    handle
+        .try_test_with_actor_state_mut(move |st| {
+            st.sentry_gun_aggression.insert(ship_id, state);
+        })
+        .unwrap_or_else(|| {
+            panic!("seed_sentry_gun_aggression: solar system {sys_id} actor stopped")
+        });
+}
+
+/// Returns a cloned snapshot of sentry gun aggression for `(sys_id, ship_id)`, if present on a live actor.
+pub fn get_sentry_gun_aggression(
+    ctx: &ServerContext,
+    sys_id: u32,
+    ship_id: i64,
+) -> Option<SentryAggressionState> {
+    ctx.systems
+        .get_handle(sys_id)
+        .and_then(|handle| {
+            handle.try_test_with_actor_state(move |st| {
+                st.sentry_gun_aggression.get(&ship_id).cloned()
+            })
+        })
+        .flatten()
+}
+
+/// Mutates sentry gun aggression for `(sys_id, ship_id)` in place on a live actor if present,
+/// returning `true` when the actor was live, the entry existed, and `f` ran.
+pub fn mutate_sentry_gun_aggression(
+    ctx: &ServerContext,
+    sys_id: u32,
+    ship_id: i64,
+    f: impl FnOnce(&mut SentryAggressionState) + Send + 'static,
+) -> bool {
+    let Some(handle) = ctx.systems.get_handle(sys_id) else {
+        return false;
+    };
+    handle
+        .try_test_with_actor_state_mut(move |st| {
+            if let Some(entry) = st.sentry_gun_aggression.get_mut(&ship_id) {
+                f(entry);
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false)
+}
+
+/// Returns total active sentry gun aggression entries across all live system actors.
+pub fn sentry_gun_aggression_count(ctx: &ServerContext) -> usize {
+    ctx.systems
+        .active_system_handles()
+        .into_iter()
+        .map(|(_sys_id, handle)| {
+            handle
+                .try_test_with_actor_state(|st| st.sentry_gun_aggression.len())
+                .unwrap_or(0)
+        })
+        .sum()
 }

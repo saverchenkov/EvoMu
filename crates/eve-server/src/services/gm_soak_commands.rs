@@ -5,7 +5,6 @@
 use crate::rng::MechanicRng;
 use crate::router::slash_registry::{SlashBoxFuture, SlashInvocation};
 use crate::router::{NotificationTarget, ServerContext};
-use crate::services::combat_crimewatch::{with_combat_runtime, with_mut_combat_runtime};
 use crate::services::inventory_fitting::fitting_scanners_superweapons::ActiveDbuffEntry;
 use crate::services::mobile_deployables::{
     read_deployable_state_snap, write_deployable_state_snap, GROUP_MOBILE_CYNO_BEACON,
@@ -47,8 +46,8 @@ const SOAK_LOGI_COMMAND_BURST_DBUFFS: [(u32, f64); 4] = [
     (14, -15.0), // Armor Burst: Rapid Repair
 ];
 
-/// Active `/soak logi` encounter state tracked per solar system in `CombatRuntimeState`.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+/// Active `/soak logi` encounter state tracked per live solar system in `SystemActorState`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GmLogiSoakState {
     pub solar_system_id: u32,
     pub target_char_id: i64,
@@ -83,8 +82,8 @@ impl DeadwarpPhase {
     }
 }
 
-/// Active `/deadwarp` state tracked per ship ID in `CombatRuntimeState`.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+/// Active `/deadwarp` state tracked per ship ID in the owning live `SystemActorState`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct GmDeadwarpState {
     pub char_id: i64,
     pub solar_system_id: u32,
@@ -363,8 +362,9 @@ async fn stop_logi_soak_in_system(
     ctx: &ServerContext,
     solar_system_id: u32,
 ) -> Option<GmLogiSoakState> {
-    let prev = with_mut_combat_runtime(ctx, |rt| rt.gm_logi_soaks.remove(&solar_system_id))?;
-    let sys_handle_opt = ctx.systems.get_handle(solar_system_id);
+    let sys_handle = ctx.systems.get_handle(solar_system_id)?;
+    let prev = sys_handle.take_gm_logi_soak().await?;
+    let sys_handle_opt = Some(sys_handle);
     if let Some(ref sys_handle) = sys_handle_opt {
         if prev.cycle_count > 0 && !prev.npc_ids.is_empty() {
             let mod_type_ids = logi_soak_fx_module_type_ids(&ctx.sde);
@@ -464,7 +464,10 @@ async fn handle_soak_parsed(
         crate::router::slash_registry::SoakSlashArgs::Logi(
             crate::router::slash_registry::SoakLogiAction::Status,
         ) => {
-            let state = with_combat_runtime(ctx, |rt| rt.gm_logi_soaks.get(&caller_sys).cloned());
+            let state = ctx
+                .systems
+                .get_handle(caller_sys)
+                .and_then(|h| (*h.view().gm_logi_soak).clone());
             return Ok(logi_soak_status_pyrep(cmd, caller_sys, state.as_ref(), None));
         }
         crate::router::slash_registry::SoakSlashArgs::Logi(
@@ -615,9 +618,21 @@ async fn handle_soak_parsed(
         total_armor_repaired: 0.0,
     };
 
-    with_mut_combat_runtime(ctx, |rt| {
-        rt.gm_logi_soaks.insert(sys_id, soak_state.clone());
-    });
+    if !sys_handle.set_gm_logi_soak(soak_state.clone()).await {
+        let _ = crate::domain::combat_ops::despawn_entities_in_ballpark(
+            ctx,
+            Some(&sys_handle),
+            &soak_state.npc_ids,
+            false,
+            false,
+            Some(sys_id),
+        )
+        .await;
+        return Err(err(
+            "SystemStopping",
+            format!("Solar system {sys_id} actor stopped before /soak logi started"),
+        ));
+    }
 
     Ok(logi_soak_status_pyrep(cmd, sys_id, Some(&soak_state), None))
 }
@@ -691,34 +706,50 @@ async fn handle_deadwarp_parsed(
 
     match parsed {
         crate::router::slash_registry::DeadwarpSlashArgs::Status => {
-            let st = with_combat_runtime(ctx, |rt| {
-                rt.gm_deadwarps
-                    .get(&caller_ship)
-                    .cloned()
-                    .or_else(|| rt.gm_deadwarps.values().find(|d| d.char_id == cid).cloned())
-            });
+            let found = ctx
+                .systems
+                .find_live_gm_deadwarp_for_ship_or_char(caller_ship, cid);
+            let st = found.as_ref().map(|(_, s)| s);
             return Ok(deadwarp_status_pyrep(
                 cmd,
-                st.as_ref().map_or(caller_ship, |s| s.ship_id),
-                st.as_ref().map_or(caller_sys, |s| s.solar_system_id),
-                st.as_ref(),
+                found.as_ref().map_or(caller_ship, |(_, s)| s.ship_id),
+                found.as_ref().map_or(caller_sys, |(sid, s)| {
+                    if s.solar_system_id > 0 {
+                        s.solar_system_id
+                    } else {
+                        *sid
+                    }
+                }),
+                st,
                 None,
             ));
         }
         crate::router::slash_registry::DeadwarpSlashArgs::Stop => {
-            let removed = with_mut_combat_runtime(ctx, |rt| {
-                rt.gm_deadwarps.remove(&caller_ship).or_else(|| {
-                    let key = rt
-                        .gm_deadwarps
-                        .values()
-                        .find(|d| d.char_id == cid)
-                        .map(|d| d.ship_id);
-                    key.and_then(|k| rt.gm_deadwarps.remove(&k))
-                })
-            });
+            let found = ctx
+                .systems
+                .find_live_gm_deadwarp_for_ship_or_char(caller_ship, cid);
+            let removed = if let Some((found_sys, found_st)) = found {
+                if let Some(found_handle) = ctx.systems.get_handle(found_sys) {
+                    found_handle
+                        .remove_gm_deadwarp(found_st.ship_id, Some(cid))
+                        .await
+                        .map(|st| (found_sys, st))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let (target_sys, target_ship) = removed
                 .as_ref()
-                .map(|s| (s.solar_system_id, s.ship_id))
+                .map(|(found_sys, s)| {
+                    let sys = if s.solar_system_id > 0 {
+                        s.solar_system_id
+                    } else {
+                        *found_sys
+                    };
+                    (sys, s.ship_id)
+                })
                 .unwrap_or((caller_sys, caller_ship));
             if target_sys > 0 && target_ship > 0 {
                 if let Some(sys_handle) = ctx.systems.get_handle(target_sys) {
@@ -797,9 +828,13 @@ async fn handle_deadwarp_parsed(
         started_unix: ctx.now_unix(),
         reached_anchor_unix: None,
     };
-    with_mut_combat_runtime(ctx, |rt| {
-        rt.gm_deadwarps.insert(ship_id, state.clone());
-    });
+    if !sys_handle.insert_gm_deadwarp(ship_id, state.clone()).await {
+        crate::services::space_destiny::clear_warp_tracking(&sys_handle, ship_id);
+        return Err(err(
+            "SystemStopping",
+            format!("Solar system {sys_id} actor stopped before /deadwarp started"),
+        ));
+    }
 
     Ok(deadwarp_status_pyrep(cmd, ship_id, sys_id, Some(&state), None))
 }
@@ -1656,31 +1691,30 @@ pub(crate) fn dispatch_backintime_slash(
 }
 
 fn step_deadwarps_for_system(ctx: &ServerContext, solar_system_id: u32) {
-    let entries: Vec<GmDeadwarpState> = with_combat_runtime(ctx, |rt| {
-        rt.gm_deadwarps
-            .values()
-            .filter(|d| d.solar_system_id == solar_system_id)
-            .cloned()
-            .collect()
-    });
-    if entries.is_empty() {
-        return;
-    }
+    step_deadwarps_for_system_with_hook(ctx, solar_system_id, || {});
+}
 
+fn step_deadwarps_for_system_with_hook(
+    ctx: &ServerContext,
+    solar_system_id: u32,
+    before_write_hook: impl FnOnce(),
+) {
     let Some(sys_handle) = ctx.systems.get_handle(solar_system_id) else {
         return;
     };
+    let view = sys_handle.view();
+    if view.gm_deadwarps.is_empty() {
+        return;
+    }
+    let entries: Vec<GmDeadwarpState> = view.gm_deadwarps.values().cloned().collect();
     let now_unix = ctx.now_unix();
-    let ball_snaps: HashMap<i64, (DVec3, bool)> = {
-        let view = sys_handle.view();
-        entries
-            .iter()
-            .filter_map(|st| {
-                view.ball(st.ship_id)
-                    .map(|b| (st.ship_id, (b.position, matches!(b.mode, MovementMode::Warp { .. }))))
-            })
-            .collect()
-    };
+    let ball_snaps: HashMap<i64, (DVec3, bool)> = entries
+        .iter()
+        .filter_map(|st| {
+            view.ball(st.ship_id)
+                .map(|b| (st.ship_id, (b.position, matches!(b.mode, MovementMode::Warp { .. }))))
+        })
+        .collect();
 
     let mut to_remove: Vec<i64> = Vec::new();
     let mut to_delay: Vec<(i64, u64)> = Vec::new();
@@ -1746,38 +1780,30 @@ fn step_deadwarps_for_system(ctx: &ServerContext, solar_system_id: u32) {
         crate::services::space_destiny::clear_warp_tracking(&sys_handle, ship_id);
     }
 
+    before_write_hook();
     if !to_remove.is_empty() || !to_delay.is_empty() || !returned_ok.is_empty() {
-        with_mut_combat_runtime(ctx, |rt| {
-            for (ship_id, ts) in to_delay {
-                if let Some(st) = rt.gm_deadwarps.get_mut(&ship_id) {
-                    st.phase = DeadwarpPhase::AtAnchorDelay;
-                    st.reached_anchor_unix = Some(ts);
-                }
-            }
-            for ship_id in returned_ok {
-                if let Some(st) = rt.gm_deadwarps.get_mut(&ship_id) {
-                    st.phase = DeadwarpPhase::Returning;
-                }
-            }
-            for ship_id in to_remove {
-                rt.gm_deadwarps.remove(&ship_id);
-            }
-        });
+        let _ = sys_handle.apply_gm_deadwarp_step_sync(to_delay, returned_ok, to_remove);
     }
 }
 
 fn step_logi_soak_for_system(ctx: &ServerContext, solar_system_id: u32) {
-    let Some(mut soak) = with_combat_runtime(ctx, |rt| rt.gm_logi_soaks.get(&solar_system_id).cloned())
-    else {
+    step_logi_soak_for_system_with_hook(ctx, solar_system_id, || {});
+}
+
+fn step_logi_soak_for_system_with_hook(
+    ctx: &ServerContext,
+    solar_system_id: u32,
+    before_write_hook: impl FnOnce(),
+) {
+    let Some(sys_handle) = ctx.systems.get_handle(solar_system_id) else {
         return;
     };
-
-    let Some(sys_handle) = ctx.systems.get_handle(solar_system_id) else {
+    let view = sys_handle.view();
+    let Some(mut soak) = (*view.gm_logi_soak).clone() else {
         return;
     };
     let now_unix = ctx.now_unix();
     let (bp_tick, target_pos_opt, target_in_warp, live_npcs) = {
-        let view = sys_handle.view();
         let target_info = view
             .ball(soak.target_ship_id)
             .map(|b| (b.position, matches!(b.mode, MovementMode::Warp { .. })));
@@ -1796,20 +1822,22 @@ fn step_logi_soak_for_system(ctx: &ServerContext, solar_system_id: u32) {
 
     let live_ids: Vec<i64> = live_npcs.iter().map(|&(nid, _, _)| nid).collect();
     if live_ids.is_empty() {
-        remove_soak_dbuffs_and_notify(ctx, solar_system_id, soak.target_char_id, soak.target_ship_id);
-        with_mut_combat_runtime(ctx, |rt| {
-            rt.gm_logi_soaks.remove(&solar_system_id);
-        });
+        before_write_hook();
+        if let Some(prev) = sys_handle.take_gm_logi_soak_sync() {
+            remove_soak_dbuffs_and_notify(
+                ctx,
+                solar_system_id,
+                prev.target_char_id,
+                prev.target_ship_id,
+            );
+        }
         return;
     }
 
     let Some(target_pos) = target_pos_opt else {
         if live_ids.len() != soak.npc_ids.len() {
-            with_mut_combat_runtime(ctx, |rt| {
-                if let Some(st) = rt.gm_logi_soaks.get_mut(&solar_system_id) {
-                    st.npc_ids = live_ids;
-                }
-            });
+            before_write_hook();
+            let _ = sys_handle.update_gm_logi_soak_npc_ids_sync(live_ids);
         }
         return;
     };
@@ -1822,11 +1850,8 @@ fn step_logi_soak_for_system(ctx: &ServerContext, solar_system_id: u32) {
         || bp_tick >= soak.last_cycle_tick.saturating_add(soak.cycle_interval_ticks);
     if !due {
         if live_ids.len() != soak.npc_ids.len() {
-            with_mut_combat_runtime(ctx, |rt| {
-                if let Some(st) = rt.gm_logi_soaks.get_mut(&solar_system_id) {
-                    st.npc_ids = live_ids;
-                }
-            });
+            before_write_hook();
+            let _ = sys_handle.update_gm_logi_soak_npc_ids_sync(live_ids);
         }
         return;
     }
@@ -1877,8 +1902,22 @@ fn step_logi_soak_for_system(ctx: &ServerContext, solar_system_id: u32) {
         }
     };
 
+    let target_char_id = soak.target_char_id;
+    let target_ship_id = soak.target_ship_id;
+    soak.npc_ids = live_ids;
+    soak.cycle_count = soak.cycle_count.saturating_add(1);
+    soak.last_cycle_tick = bp_tick;
+    soak.last_cycle_unix = now_unix;
+    soak.total_shield_repaired += actual_shield_repaired;
+    soak.total_armor_repaired += actual_armor_repaired;
+
+    before_write_hook();
+    if !sys_handle.apply_gm_logi_soak_step_sync(soak) {
+        return;
+    }
+
     ctx.scanners_superweapons.with_ship_dbuffs_mut(|dbuffs| {
-        let list = dbuffs.entry(soak.target_ship_id).or_default();
+        let list = dbuffs.entry(target_ship_id).or_default();
         list.retain(|e| {
             e.source_module_id != GM_LOGI_SOAK_DBUFF_SOURCE_ID && e.expires_at_unix > now_unix
         });
@@ -1892,42 +1931,31 @@ fn step_logi_soak_for_system(ctx: &ServerContext, solar_system_id: u32) {
         }
     });
 
-    ctx.invalidate_ship_fitting(soak.target_ship_id);
-    ctx.push_fit_projection(soak.target_char_id, soak.target_ship_id);
+    ctx.invalidate_ship_fitting(target_ship_id);
+    ctx.push_fit_projection(target_char_id, target_ship_id);
     ctx.emit_typed(
-        NotificationTarget::Character(soak.target_char_id),
+        NotificationTarget::Character(target_char_id),
         crate::router::notify_registry::OnDbuffUpdated {
-            ship_id: soak.target_ship_id,
+            ship_id: target_ship_id,
         },
     );
-
-    soak.npc_ids = live_ids;
-    soak.cycle_count = soak.cycle_count.saturating_add(1);
-    soak.last_cycle_tick = bp_tick;
-    soak.last_cycle_unix = now_unix;
-    soak.total_shield_repaired += actual_shield_repaired;
-    soak.total_armor_repaired += actual_armor_repaired;
-
-    with_mut_combat_runtime(ctx, |rt| {
-        rt.gm_logi_soaks.insert(solar_system_id, soak);
-    });
 }
 
 /// Steps active `/soak logi` and `/deadwarp` automation for `solar_system_id` once per simulation tick (`#1088`).
 pub fn step_gm_soak_and_deadwarp_for_system(ctx: &ServerContext, solar_system_id: u32) {
-    let has_work = {
-        let guard = ctx.combat_ephemeral.read().unwrap_or_else(|e| e.into_inner());
-        guard.gm_logi_soaks.contains_key(&solar_system_id)
-            || guard
-                .gm_deadwarps
-                .values()
-                .any(|d| d.solar_system_id == solar_system_id)
+    let Some(sys_handle) = ctx.systems.get_handle(solar_system_id) else {
+        return;
     };
-    if !has_work {
+    let view = sys_handle.view();
+    if view.gm_logi_soak.is_none() && view.gm_deadwarps.is_empty() {
         return;
     }
-    step_deadwarps_for_system(ctx, solar_system_id);
-    step_logi_soak_for_system(ctx, solar_system_id);
+    if !view.gm_deadwarps.is_empty() {
+        step_deadwarps_for_system(ctx, solar_system_id);
+    }
+    if view.gm_logi_soak.is_some() {
+        step_logi_soak_for_system(ctx, solar_system_id);
+    }
 }
 
 #[cfg(any(test, feature = "testkit"))]

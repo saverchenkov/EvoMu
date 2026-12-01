@@ -982,6 +982,13 @@ pub(crate) struct SystemActorState {
     pub(crate) npc_spawns: crate::combat::npc_ai::NpcSpawnManager,
     /// Tracks whether `npc_spawns` has been adopted or explicitly initialized by a test helper.
     pub(crate) npc_spawns_initialized: bool,
+    /// Ephemeral gate/station sentry-gun grid aggression state keyed by offender ship ID (`G3s-2b`, `#1541`).
+    pub(crate) sentry_gun_aggression:
+        HashMap<i64, crate::services::combat_crimewatch::SentryAggressionState>,
+    /// Ephemeral active `/soak logi` encounter state in this solar system (`G3s-2b`, `#1541`).
+    pub(crate) gm_logi_soak: Option<crate::services::gm_soak_commands::GmLogiSoakState>,
+    /// Ephemeral active `/deadwarp` round-trip states keyed by ship ID in this solar system (`G3s-2b`, `#1541`).
+    pub(crate) gm_deadwarps: HashMap<i64, crate::services::gm_soak_commands::GmDeadwarpState>,
 }
 
 #[derive(Debug, Clone, Copy)]

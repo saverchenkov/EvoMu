@@ -663,12 +663,11 @@ pub async fn step_sentry_gun_grid_aggression(
     let dist = ship_ball.position.distance(sentry_origin);
     let on_grid = dist <= 500_000.0; // 500 km sentry optimal range
 
-    let mut engaged = with_combat_runtime(ctx, |rt| {
-        rt.sentry_gun_aggression
-            .get(&(solar_system_id, offender_ship_id))
-            .map(|s| s.active_on_grid)
-            .unwrap_or(false)
-    });
+    let mut engaged = sys_handle
+        .view()
+        .sentry_gun_aggression
+        .get(&offender_ship_id)
+        .is_some_and(|s| s.active_on_grid);
 
     if new_sec_loss_act && on_grid {
         engaged = true;
@@ -684,22 +683,19 @@ pub async fn step_sentry_gun_grid_aggression(
         }
     }
 
-    with_mut_combat_runtime(ctx, |rt| {
-        let entry = rt
-            .sentry_gun_aggression
-            .entry((solar_system_id, offender_ship_id))
-            .or_insert(SentryAggressionState {
-                solar_system_id,
-                offender_char_id,
-                offender_ship_id,
-                sentry_origin,
-                active_on_grid: engaged,
-                total_sentry_damage_dealt: 0.0,
-            });
-        entry.active_on_grid = engaged;
-        entry.sentry_origin = sentry_origin;
-        entry.total_sentry_damage_dealt += applied;
-    });
+    if !sys_handle
+        .apply_sentry_gun_aggression_step(
+            solar_system_id,
+            offender_char_id,
+            offender_ship_id,
+            sentry_origin,
+            engaged,
+            applied,
+        )
+        .await
+    {
+        return (false, applied);
+    }
 
     (engaged, applied)
 }

@@ -98,6 +98,10 @@ pub struct SystemView {
     pub weapon_effects_needs_sqlite_hydration: bool,
     pub(crate) weapon_effects_coord: Option<Arc<super::WeaponEffectsFlushCoord>>,
     pub npc_spawn_entity_ids: Arc<HashSet<i64>>,
+    pub sentry_gun_aggression:
+        Arc<HashMap<i64, crate::services::combat_crimewatch::SentryAggressionState>>,
+    pub gm_logi_soak: Arc<Option<crate::services::gm_soak_commands::GmLogiSoakState>>,
+    pub gm_deadwarps: Arc<HashMap<i64, crate::services::gm_soak_commands::GmDeadwarpState>>,
 }
 
 impl Default for SystemView {
@@ -162,6 +166,9 @@ impl Default for SystemView {
             weapon_effects_needs_sqlite_hydration: false,
             weapon_effects_coord: None,
             npc_spawn_entity_ids: Arc::default(),
+            sentry_gun_aggression: Arc::default(),
+            gm_logi_soak: Arc::default(),
+            gm_deadwarps: Arc::default(),
         }
     }
 }
@@ -209,6 +216,10 @@ struct ViewActorSnapshot {
     weapon_effects_needs_sqlite_hydration: bool,
     weapon_effects_coord: Option<Arc<super::WeaponEffectsFlushCoord>>,
     npc_spawn_entity_ids: Arc<HashSet<i64>>,
+    sentry_gun_aggression:
+        Arc<HashMap<i64, crate::services::combat_crimewatch::SentryAggressionState>>,
+    gm_logi_soak: Arc<Option<crate::services::gm_soak_commands::GmLogiSoakState>>,
+    gm_deadwarps: Arc<HashMap<i64, crate::services::gm_soak_commands::GmDeadwarpState>>,
 }
 
 impl SystemView {
@@ -323,6 +334,9 @@ impl SystemView {
                 weapon_effects_needs_sqlite_hydration: st.weapon_effects_needs_sqlite_hydration,
                 weapon_effects_coord: Some(Arc::clone(&st.weapon_effects_coord)),
                 npc_spawn_entity_ids: Arc::new(st.npc_spawns.entities.keys().copied().collect()),
+                sentry_gun_aggression: Arc::new(st.sentry_gun_aggression.clone()),
+                gm_logi_soak: Arc::new(st.gm_logi_soak.clone()),
+                gm_deadwarps: Arc::new(st.gm_deadwarps.clone()),
             }
         } else if let Some(prev) = previous {
             ViewActorSnapshot {
@@ -366,6 +380,9 @@ impl SystemView {
                 weapon_effects_needs_sqlite_hydration: prev.weapon_effects_needs_sqlite_hydration,
                 weapon_effects_coord: prev.weapon_effects_coord.clone(),
                 npc_spawn_entity_ids: Arc::clone(&prev.npc_spawn_entity_ids),
+                sentry_gun_aggression: Arc::clone(&prev.sentry_gun_aggression),
+                gm_logi_soak: Arc::clone(&prev.gm_logi_soak),
+                gm_deadwarps: Arc::clone(&prev.gm_deadwarps),
             }
         } else {
             ViewActorSnapshot::default()
@@ -439,6 +456,9 @@ impl SystemView {
             weapon_effects_needs_sqlite_hydration: actor.weapon_effects_needs_sqlite_hydration,
             weapon_effects_coord: actor.weapon_effects_coord,
             npc_spawn_entity_ids: actor.npc_spawn_entity_ids,
+            sentry_gun_aggression: actor.sentry_gun_aggression,
+            gm_logi_soak: actor.gm_logi_soak,
+            gm_deadwarps: actor.gm_deadwarps,
         }
     }
 

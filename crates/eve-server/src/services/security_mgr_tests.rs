@@ -1,6 +1,9 @@
 use super::*;
 use crate::combat::npc_ai::npc_test_helpers::seed_npc_entity;
 use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::make_fighter_ctx_and_session;
+use crate::services::gm_soak_commands::combat_ephemeral_test_helpers::{
+    get_sentry_gun_aggression, seed_sentry_gun_aggression,
+};
 use eve_db::{PersistedInsurgencyCampaign, SystemDynamicState};
 
 #[test]
@@ -256,53 +259,72 @@ fn test_insurgency_suppression_stage_and_lp_web_scram_boundaries() {
     assert_eq!(insurgency_suppression_web_scram_range_multiplier(&ctx, char_id, sys_id), 1.0);
 }
 
-#[test]
-fn test_sync_corruption_security_status_change_transitions_and_guards() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_sync_corruption_security_status_change_transitions_and_guards() {
     let (ctx, _session, char_id, ship_id, sys_id) = make_fighter_ctx_and_session();
     let other_sys = 30_000_144_u32;
 
+    ctx.systems
+        .wake_for_gm_command_async(sys_id, "test_setup")
+        .await
+        .expect("wake sys_id");
+    ctx.systems
+        .wake_for_gm_command_async(other_sys, "test_setup")
+        .await
+        .expect("wake other_sys");
+
     // Seed sentry_gun_aggression in both sys_id and other_sys
-    with_mut_combat_runtime(&ctx, |rt| {
-        rt.sentry_gun_aggression.insert(
-            (sys_id, 1),
-            crate::services::combat_crimewatch::SentryAggressionState {
-                solar_system_id: sys_id,
-                offender_char_id: char_id,
-                offender_ship_id: ship_id,
-                sentry_origin: DVec3::ZERO,
-                active_on_grid: true,
-                total_sentry_damage_dealt: 0.0,
-            },
-        );
-        rt.sentry_gun_aggression.insert(
-            (other_sys, 2),
-            crate::services::combat_crimewatch::SentryAggressionState {
-                solar_system_id: other_sys,
-                offender_char_id: char_id,
-                offender_ship_id: ship_id,
-                sentry_origin: DVec3::ZERO,
-                active_on_grid: true,
-                total_sentry_damage_dealt: 0.0,
-            },
-        );
-    });
+    seed_sentry_gun_aggression(
+        &ctx,
+        sys_id,
+        1,
+        crate::services::combat_crimewatch::SentryAggressionState {
+            solar_system_id: sys_id,
+            offender_char_id: char_id,
+            offender_ship_id: ship_id,
+            sentry_origin: DVec3::ZERO,
+            active_on_grid: true,
+            total_sentry_damage_dealt: 0.0,
+        },
+    );
+    seed_sentry_gun_aggression(
+        &ctx,
+        other_sys,
+        2,
+        crate::services::combat_crimewatch::SentryAggressionState {
+            solar_system_id: other_sys,
+            offender_char_id: char_id,
+            offender_ship_id: ship_id,
+            sentry_origin: DVec3::ZERO,
+            active_on_grid: true,
+            total_sentry_damage_dealt: 0.0,
+        },
+    );
 
     let _ = ctx.db.acquire_online_lock(1, 1, Some(char_id), true, ctx.now_unix());
 
     // No transition (2 -> 4 or 5 -> 5) -> no-op, leaves sentries active and emits no notification
     let _ = ctx.drain_notifications_for_char(char_id);
     sync_corruption_security_status_change(&ctx, sys_id, 2, 4);
-    with_combat_runtime(&ctx, |rt| {
-        assert!(rt.sentry_gun_aggression[&(sys_id, 1)].active_on_grid);
-    });
+    assert!(
+        get_sentry_gun_aggression(&ctx, sys_id, 1)
+            .expect("sys_id sentry aggression seeded")
+            .active_on_grid
+    );
     assert!(ctx.drain_notifications_for_char(char_id).is_empty());
 
     // Enter Stage 5 lawless -> disables sentries only in sys_id and emits OnSecurityModified(0.0)
     sync_corruption_security_status_change(&ctx, sys_id, 4, 5);
-    with_combat_runtime(&ctx, |rt| {
-        assert!(!rt.sentry_gun_aggression[&(sys_id, 1)].active_on_grid);
-        assert!(rt.sentry_gun_aggression[&(other_sys, 2)].active_on_grid);
-    });
+    assert!(
+        !get_sentry_gun_aggression(&ctx, sys_id, 1)
+            .expect("sys_id sentry aggression seeded")
+            .active_on_grid
+    );
+    assert!(
+        get_sentry_gun_aggression(&ctx, other_sys, 2)
+            .expect("other_sys sentry aggression seeded")
+            .active_on_grid
+    );
     let enter_notifs = ctx.drain_notifications_for_char(char_id);
     assert!(enter_notifs.iter().any(|n| n.event == "OnSecurityModified"));
 

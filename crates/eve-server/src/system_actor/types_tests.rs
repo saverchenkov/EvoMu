@@ -639,6 +639,15 @@ fn system_command_all_variants_construct_and_match() {
                 "NpcSpawnsRemoveWithGroupRespawn"
             }
             SystemCommand::NpcSpawnsRemoveEntities { .. } => "NpcSpawnsRemoveEntities",
+            SystemCommand::ApplySentryGunAggressionStep { .. } => "ApplySentryGunAggressionStep",
+            SystemCommand::DeactivateSentryGunAggression { .. } => "DeactivateSentryGunAggression",
+            SystemCommand::SetGmLogiSoak { .. } => "SetGmLogiSoak",
+            SystemCommand::TakeGmLogiSoak { .. } => "TakeGmLogiSoak",
+            SystemCommand::UpdateGmLogiSoakNpcIds { .. } => "UpdateGmLogiSoakNpcIds",
+            SystemCommand::ApplyGmLogiSoakStep { .. } => "ApplyGmLogiSoakStep",
+            SystemCommand::InsertGmDeadwarp { .. } => "InsertGmDeadwarp",
+            SystemCommand::RemoveGmDeadwarp { .. } => "RemoveGmDeadwarp",
+            SystemCommand::ApplyGmDeadwarpStep { .. } => "ApplyGmDeadwarpStep",
             #[cfg(any(test, feature = "testkit"))]
             SystemCommand::TestAccess { .. } => "TestAccess",
         }
@@ -1715,6 +1724,88 @@ fn system_command_all_variants_construct_and_match() {
             entity_ids: Vec::new(),
             reply: oneshot::channel().0,
         },
+        SystemCommand::ApplySentryGunAggressionStep {
+            solar_system_id: 30_000_142,
+            offender_char_id: 1,
+            offender_ship_id: 2,
+            sentry_origin: DVec3::ZERO,
+            engaged: true,
+            applied_damage: 10.0,
+            reply: oneshot::channel().0,
+        },
+        SystemCommand::DeactivateSentryGunAggression {
+            ship_ids: None,
+            reply: oneshot::channel().0,
+        },
+        SystemCommand::SetGmLogiSoak {
+            state: Box::new(crate::services::gm_soak_commands::GmLogiSoakState {
+                solar_system_id: 30_000_142,
+                target_char_id: 1,
+                target_ship_id: 2,
+                npc_type_id: 29_768,
+                npc_ids: Vec::new(),
+                seed: 1,
+                cycle_count: 0,
+                cycle_interval_ticks: 2,
+                last_cycle_tick: 0,
+                started_unix: 1,
+                last_cycle_unix: 0,
+                total_shield_repaired: 0.0,
+                total_armor_repaired: 0.0,
+            }),
+            reply: oneshot::channel().0,
+        },
+        SystemCommand::TakeGmLogiSoak {
+            reply: oneshot::channel().0,
+        },
+        SystemCommand::UpdateGmLogiSoakNpcIds {
+            npc_ids: Vec::new(),
+            reply: oneshot::channel().0,
+        },
+        SystemCommand::ApplyGmLogiSoakStep {
+            next_state: Box::new(crate::services::gm_soak_commands::GmLogiSoakState {
+                solar_system_id: 30_000_142,
+                target_char_id: 1,
+                target_ship_id: 2,
+                npc_type_id: 29_768,
+                npc_ids: Vec::new(),
+                seed: 1,
+                cycle_count: 1,
+                cycle_interval_ticks: 2,
+                last_cycle_tick: 2,
+                started_unix: 1,
+                last_cycle_unix: 2,
+                total_shield_repaired: 100.0,
+                total_armor_repaired: 100.0,
+            }),
+            reply: oneshot::channel().0,
+        },
+        SystemCommand::InsertGmDeadwarp {
+            ship_id: 2,
+            state: Box::new(crate::services::gm_soak_commands::GmDeadwarpState {
+                char_id: 1,
+                solar_system_id: 30_000_142,
+                ship_id: 2,
+                origin_pos: [0.0; 3],
+                anchor_pos: [100.0, 0.0, 0.0],
+                warp_speed_au_s: 3.0,
+                phase: crate::services::gm_soak_commands::DeadwarpPhase::Outbound,
+                started_unix: 1,
+                reached_anchor_unix: None,
+            }),
+            reply: oneshot::channel().0,
+        },
+        SystemCommand::RemoveGmDeadwarp {
+            ship_id: 2,
+            char_id: Some(1),
+            reply: oneshot::channel().0,
+        },
+        SystemCommand::ApplyGmDeadwarpStep {
+            to_delay: Vec::new(),
+            returned_ok: Vec::new(),
+            to_remove: Vec::new(),
+            reply: oneshot::channel().0,
+        },
         #[cfg(any(test, feature = "testkit"))]
         SystemCommand::TestAccess {
             op: TestAccessOp::new(|_, _| {}),
@@ -1724,9 +1815,9 @@ fn system_command_all_variants_construct_and_match() {
     ];
     let tags: Vec<&'static str> = cmds.into_iter().map(tag_of).collect();
     if cfg!(any(test, feature = "testkit")) {
-        assert_eq!(tags.len(), 221);
+        assert_eq!(tags.len(), 230);
     } else {
-        assert_eq!(tags.len(), 220);
+        assert_eq!(tags.len(), 229);
     }
     assert_eq!(tags[0], "SpawnBall");
     assert_eq!(tags[69], "FlushPeerObserverUpdates");
@@ -1807,8 +1898,17 @@ fn system_command_all_variants_construct_and_match() {
     assert_eq!(tags[217], "NpcSpawnsRemoveAndCooldown");
     assert_eq!(tags[218], "NpcSpawnsRemoveWithGroupRespawn");
     assert_eq!(tags[219], "NpcSpawnsRemoveEntities");
+    assert_eq!(tags[220], "ApplySentryGunAggressionStep");
+    assert_eq!(tags[221], "DeactivateSentryGunAggression");
+    assert_eq!(tags[222], "SetGmLogiSoak");
+    assert_eq!(tags[223], "TakeGmLogiSoak");
+    assert_eq!(tags[224], "UpdateGmLogiSoakNpcIds");
+    assert_eq!(tags[225], "ApplyGmLogiSoakStep");
+    assert_eq!(tags[226], "InsertGmDeadwarp");
+    assert_eq!(tags[227], "RemoveGmDeadwarp");
+    assert_eq!(tags[228], "ApplyGmDeadwarpStep");
     #[cfg(any(test, feature = "testkit"))]
-    assert_eq!(tags[220], "TestAccess");
+    assert_eq!(tags[229], "TestAccess");
 }
 
 #[test]
@@ -2054,6 +2154,97 @@ fn system_command_may_mutate_system_view_classifies_reads_vs_writes() {
     .may_mutate_system_view());
     assert!(SystemCommand::NpcSpawnsRemoveEntities {
         entity_ids: Vec::new(),
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::ApplySentryGunAggressionStep {
+        solar_system_id: 30_000_142,
+        offender_char_id: 1,
+        offender_ship_id: 2,
+        sentry_origin: DVec3::ZERO,
+        engaged: true,
+        applied_damage: 10.0,
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::DeactivateSentryGunAggression {
+        ship_ids: None,
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::SetGmLogiSoak {
+        state: Box::new(crate::services::gm_soak_commands::GmLogiSoakState {
+            solar_system_id: 30_000_142,
+            target_char_id: 1,
+            target_ship_id: 2,
+            npc_type_id: 29_768,
+            npc_ids: Vec::new(),
+            seed: 1,
+            cycle_count: 0,
+            cycle_interval_ticks: 2,
+            last_cycle_tick: 0,
+            started_unix: 1,
+            last_cycle_unix: 0,
+            total_shield_repaired: 0.0,
+            total_armor_repaired: 0.0,
+        }),
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::TakeGmLogiSoak {
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::UpdateGmLogiSoakNpcIds {
+        npc_ids: Vec::new(),
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::ApplyGmLogiSoakStep {
+        next_state: Box::new(crate::services::gm_soak_commands::GmLogiSoakState {
+            solar_system_id: 30_000_142,
+            target_char_id: 1,
+            target_ship_id: 2,
+            npc_type_id: 29_768,
+            npc_ids: Vec::new(),
+            seed: 1,
+            cycle_count: 1,
+            cycle_interval_ticks: 2,
+            last_cycle_tick: 2,
+            started_unix: 1,
+            last_cycle_unix: 2,
+            total_shield_repaired: 100.0,
+            total_armor_repaired: 100.0,
+        }),
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::InsertGmDeadwarp {
+        ship_id: 2,
+        state: Box::new(crate::services::gm_soak_commands::GmDeadwarpState {
+            char_id: 1,
+            solar_system_id: 30_000_142,
+            ship_id: 2,
+            origin_pos: [0.0; 3],
+            anchor_pos: [100.0, 0.0, 0.0],
+            warp_speed_au_s: 3.0,
+            phase: crate::services::gm_soak_commands::DeadwarpPhase::Outbound,
+            started_unix: 1,
+            reached_anchor_unix: None,
+        }),
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::RemoveGmDeadwarp {
+        ship_id: 2,
+        char_id: Some(1),
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::ApplyGmDeadwarpStep {
+        to_delay: Vec::new(),
+        returned_ok: Vec::new(),
+        to_remove: Vec::new(),
         reply: oneshot::channel().0,
     }
     .may_mutate_system_view());

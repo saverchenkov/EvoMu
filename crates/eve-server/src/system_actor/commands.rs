@@ -1257,6 +1257,59 @@ pub enum SystemCommand {
         entity_ids: Vec<i64>,
         reply: oneshot::Sender<()>,
     },
+    /// Applies a sentry-gun grid aggression evaluation result for `offender_ship_id` (`G3s-2b`, `#1541`).
+    ApplySentryGunAggressionStep {
+        solar_system_id: u32,
+        offender_char_id: i64,
+        offender_ship_id: i64,
+        sentry_origin: DVec3,
+        engaged: bool,
+        applied_damage: f64,
+        reply: oneshot::Sender<bool>,
+    },
+    /// Clears `active_on_grid` on sentry-gun aggression entries for `ship_ids` (or all ships if `None`) (`G3s-2b`, `#1541`).
+    DeactivateSentryGunAggression {
+        ship_ids: Option<Vec<i64>>,
+        reply: oneshot::Sender<bool>,
+    },
+    /// Sets or replaces the `/soak logi` state for this solar system (`G3s-2b`, `#1541`).
+    SetGmLogiSoak {
+        state: Box<crate::services::gm_soak_commands::GmLogiSoakState>,
+        reply: oneshot::Sender<bool>,
+    },
+    /// Removes and returns the `/soak logi` state for this solar system, if active (`G3s-2b`, `#1541`).
+    TakeGmLogiSoak {
+        reply: oneshot::Sender<Option<crate::services::gm_soak_commands::GmLogiSoakState>>,
+    },
+    /// Updates live `npc_ids` on an existing `/soak logi` entry without resurrecting a stopped soak (`G3s-2b`, `#1541`).
+    UpdateGmLogiSoakNpcIds {
+        npc_ids: Vec<i64>,
+        reply: oneshot::Sender<bool>,
+    },
+    /// Applies a `/soak logi` cycle update only if a matching active soak still exists (`G3s-2b`, `#1541`).
+    ApplyGmLogiSoakStep {
+        next_state: Box<crate::services::gm_soak_commands::GmLogiSoakState>,
+        reply: oneshot::Sender<bool>,
+    },
+    /// Inserts or replaces a `/deadwarp` state for `ship_id` in this system (`G3s-2b`, `#1541`).
+    InsertGmDeadwarp {
+        ship_id: i64,
+        state: Box<crate::services::gm_soak_commands::GmDeadwarpState>,
+        reply: oneshot::Sender<bool>,
+    },
+    /// Removes a `/deadwarp` entry matching `ship_id` first or `char_id` if provided (`G3s-2b`, `#1541`).
+    RemoveGmDeadwarp {
+        ship_id: i64,
+        char_id: Option<i64>,
+        reply: oneshot::Sender<Option<crate::services::gm_soak_commands::GmDeadwarpState>>,
+    },
+    /// Applies `/deadwarp` phase transitions and completions only to entries still present (`G3s-2b`, `#1541`).
+    ApplyGmDeadwarpStep {
+        to_delay: Vec<(i64, u64)>,
+        returned_ok: Vec<i64>,
+        to_remove: Vec<i64>,
+        reply: oneshot::Sender<bool>,
+    },
     /// Test-only exclusive access to actor `Ballpark` and `SystemActorState` through the mailbox (`#1342`).
     #[cfg(any(test, feature = "testkit"))]
     TestAccess {
@@ -1702,6 +1755,15 @@ impl SystemCommand {
             NpcSpawnsRemoveAndCooldown,
             NpcSpawnsRemoveWithGroupRespawn,
             NpcSpawnsRemoveEntities,
+            ApplySentryGunAggressionStep,
+            DeactivateSentryGunAggression,
+            SetGmLogiSoak,
+            TakeGmLogiSoak,
+            UpdateGmLogiSoakNpcIds,
+            ApplyGmLogiSoakStep,
+            InsertGmDeadwarp,
+            RemoveGmDeadwarp,
+            ApplyGmDeadwarpStep,
         )
     }
 }
