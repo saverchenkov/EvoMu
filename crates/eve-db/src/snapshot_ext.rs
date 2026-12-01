@@ -2264,6 +2264,35 @@ impl WorldStateSnapshot {
         );
     }
 
+    /// Returns `(item_walks, character_walks)` accumulated on the per-instance counters of
+    /// [`Self::items`] and [`Self::characters`] (`#1543`).
+    #[cfg(any(test, feature = "testkit"))]
+    #[inline]
+    pub fn full_table_walk_counts(&self) -> (u64, u64) {
+        (
+            self.items.full_table_walk_count(),
+            self.characters.full_table_walk_count(),
+        )
+    }
+
+    /// Resets the per-instance full-table-walk counters on [`Self::items`] and [`Self::characters`]
+    /// to `0` (`#1543`).
+    #[cfg(any(test, feature = "testkit"))]
+    #[inline]
+    pub fn reset_full_table_walk_counts(&self) {
+        self.items.reset_full_table_walk_count();
+        self.characters.reset_full_table_walk_count();
+    }
+
+    /// Detaches [`Self::items`] and [`Self::characters`] onto fresh zeroed walk counters so
+    /// subsequent walks on this snapshot and its clones are isolated from earlier snapshots (`#1543`).
+    #[cfg(any(test, feature = "testkit"))]
+    #[inline]
+    pub fn detach_full_table_walk_counters(&mut self) {
+        self.items.detach_full_table_walk_counter();
+        self.characters.detach_full_table_walk_counter();
+    }
+
     /// Mutably looks up an item across persistent `items` and non-persisted `transient_items` (`#1087`).
     #[inline]
     pub fn get_any_item_mut(&mut self, item_id: i64) -> Option<&mut InventoryItemRecord> {

@@ -2297,3 +2297,397 @@ fn snapshot_clone_sharing_non_indexed_mutation_get_any_item_mut_and_json_roundtr
         vec![90_001]
     );
 }
+
+#[test]
+fn full_table_walk_counter_zero_on_indexed_queries_point_ops_debug_eq_and_serde() {
+    let station = 60_003_760_i64;
+    let ship = 100_001_i64;
+    let owner = 90_001_i64;
+    let corp = 98_001_i64;
+
+    let mut items = IndexedItemTable::with_capacity(8);
+    items.insert(ship, make_item(ship, ship, owner, station, InventoryFlag::Hangar, 1));
+    items.insert_arc(
+        100_002,
+        Arc::new(make_item(
+            100_002,
+            100_002,
+            owner,
+            ship,
+            InventoryFlag::Cargo,
+            5,
+        )),
+    );
+    items
+        .entry(100_003)
+        .and_modify(|r| r.quantity += 1)
+        .or_insert(make_item(
+            100_003,
+            100_003,
+            owner,
+            ship,
+            InventoryFlag::HiSlot0,
+            1,
+        ));
+    items.extend([(
+        100_004,
+        make_item(100_004, 100_004, owner, station, InventoryFlag::Hangar, 2),
+    )]);
+    if let Some(r) = items.get_mut(&100_004) {
+        r.location_id = ship;
+    }
+    assert_eq!(items.remove(&100_003).map(|r| r.item_id), Some(100_003));
+    items.insert(
+        100_005,
+        make_item(100_005, 100_005, owner, station, InventoryFlag::Hangar, 1),
+    );
+    assert!(items.remove_entry(&100_005).is_some());
+    items.settle_and_ensure_index();
+    items.rebuild_indexes();
+
+    // Point lookups, range, diff, indexed queries, Debug, PartialEq, Clone, serde round-trip.
+    assert_eq!(items.len(), 3);
+    assert!(!items.is_empty());
+    assert!(items.contains_key(&ship));
+    assert!(items.get(&ship).is_some());
+    assert!(items.get_arc(&ship).is_some());
+    assert!(items.get_key_value(&ship).is_some());
+    assert_eq!(items[&ship].item_id, ship);
+    assert_eq!(items.range(ship..=100_004).count(), 3);
+    assert_eq!(items.as_cow_map().len(), 3);
+
+    assert_eq!(items.ids_in_location(station).collect::<Vec<_>>(), vec![ship]);
+    assert_eq!(items.items_in_location(station).count(), 1);
+    assert_eq!(
+        items
+            .ids_in_location_with_flag(ship, InventoryFlag::Cargo)
+            .collect::<Vec<_>>(),
+        vec![100_002]
+    );
+    assert_eq!(
+        items
+            .items_in_location_with_flag(ship, InventoryFlag::Cargo)
+            .count(),
+        1
+    );
+    assert_eq!(items.ids_owned_by(owner).count(), 3);
+    assert_eq!(items.items_owned_by(owner).count(), 3);
+    assert_eq!(items.descendant_ids(station), vec![ship, 100_002, 100_004]);
+    assert_eq!(items.descendants(station).len(), 3);
+
+    let cloned_items = items.clone();
+    assert!(items.ptr_eq(&cloned_items));
+    assert!(items.row_ptr_eq(&cloned_items, &ship));
+    assert_eq!(items.diff(&cloned_items).count(), 0);
+    assert_eq!(items, cloned_items);
+    let debug_items = format!("{items:?}");
+    assert!(debug_items.contains(&ship.to_string()));
+    let items_json = serde_json::to_string(&items).expect("serialize items");
+    let items_de: IndexedItemTable =
+        serde_json::from_str(&items_json).expect("deserialize items");
+    assert_eq!(items_de, items);
+    assert_eq!(items.full_table_walk_count(), 0);
+    assert_eq!(cloned_items.full_table_walk_count(), 0);
+    assert_eq!(items_de.full_table_walk_count(), 0);
+
+    // Constructors from std maps / CowMap also start at 0 walks.
+    let from_cow: IndexedItemTable = items.as_cow_map().clone().into();
+    let mut btree = BTreeMap::new();
+    btree.insert(ship, items[&ship].clone());
+    let from_btree: IndexedItemTable = btree.into();
+    let mut hmap = std::collections::HashMap::new();
+    hmap.insert(ship, items[&ship].clone());
+    let from_hash: IndexedItemTable = hmap.into();
+    assert_eq!(from_cow.full_table_walk_count(), 0);
+    assert_eq!(from_btree.full_table_walk_count(), 0);
+    assert_eq!(from_hash.full_table_walk_count(), 0);
+
+    // Lazy rebuild (after dropping index via values_mut) must record 0 walks once counter is reset.
+    let _ = items.values_mut().count();
+    assert!(!items.is_indexes_materialized());
+    items.reset_full_table_walk_count();
+    assert_eq!(items.items_in_location(station).count(), 1);
+    assert!(items.is_indexes_materialized());
+    assert_eq!(items.full_table_walk_count(), 0);
+    let _ = items.values_mut().count();
+    items.reset_full_table_walk_count();
+    let rebuilt_via_clone = items.clone();
+    assert_eq!(items.full_table_walk_count(), 0);
+    assert_eq!(rebuilt_via_clone.full_table_walk_count(), 0);
+    items.clear();
+    assert_eq!(items.full_table_walk_count(), 0);
+
+    // Character table mirror.
+    let mut chars = IndexedCharacterTable::new();
+    chars.insert(owner, make_char(owner, owner, ship, corp));
+    chars.insert_arc(
+        90_002,
+        Arc::new(make_char(90_002, 90_002, 0, corp)),
+    );
+    chars.entry(90_003).and_modify(|c| c.active_ship_id = 0).or_insert(make_char(
+        90_003, 90_003, 100_009, corp,
+    ));
+    assert!(chars.remove(&90_003).is_some());
+    chars.rebuild_indexes();
+    assert_eq!(chars.ids_by_active_ship(ship).collect::<Vec<_>>(), vec![owner]);
+    assert_eq!(chars.characters_by_active_ship(ship).count(), 1);
+    assert_eq!(
+        chars.character_by_active_ship(ship).map(|c| c.character_id),
+        Some(owner)
+    );
+    assert_eq!(
+        chars.ids_by_corporation(corp).collect::<Vec<_>>(),
+        vec![owner, 90_002]
+    );
+    assert_eq!(chars.characters_by_corporation(corp).count(), 2);
+    assert_eq!(chars.range(owner..=90_002).count(), 2);
+    let cloned_chars = chars.clone();
+    assert_eq!(chars, cloned_chars);
+    let debug_chars = format!("{chars:?}");
+    assert!(debug_chars.contains(&owner.to_string()));
+    let chars_json = serde_json::to_string(&chars).expect("serialize chars");
+    let chars_de: IndexedCharacterTable =
+        serde_json::from_str(&chars_json).expect("deserialize chars");
+    assert_eq!(chars_de, chars);
+    assert_eq!(chars.full_table_walk_count(), 0);
+    assert_eq!(chars_de.full_table_walk_count(), 0);
+    let _ = chars.iter_mut().count();
+    chars.reset_full_table_walk_count();
+    assert_eq!(chars.characters_by_corporation(corp).count(), 2);
+    assert_eq!(chars.full_table_walk_count(), 0);
+    chars.clear();
+    assert_eq!(chars.full_table_walk_count(), 0);
+}
+
+#[test]
+fn full_table_walk_counter_increments_exactly_once_per_full_walk_method() {
+    let mut items = IndexedItemTable::new();
+    items.insert(1, make_item(1, 1, 90_001, 60_003_760, InventoryFlag::Hangar, 1));
+    items.insert(2, make_item(2, 2, 90_001, 60_003_760, InventoryFlag::Cargo, 2));
+    assert_eq!(items.full_table_walk_count(), 0);
+
+    assert_eq!(items.iter().count(), 2);
+    assert_eq!(items.full_table_walk_count(), 1);
+
+    assert_eq!(items.keys().count(), 2);
+    assert_eq!(items.full_table_walk_count(), 2);
+
+    assert_eq!(items.values().count(), 2);
+    assert_eq!(items.full_table_walk_count(), 3);
+
+    assert_eq!(items.iter_mut().count(), 2);
+    assert_eq!(items.full_table_walk_count(), 4);
+
+    assert_eq!(items.values_mut().count(), 2);
+    assert_eq!(items.full_table_walk_count(), 5);
+
+    items.retain(|_, _| true);
+    assert_eq!(items.full_table_walk_count(), 6);
+
+    let mut ref_count = 0usize;
+    for _ in &items {
+        ref_count += 1;
+    }
+    assert_eq!(ref_count, 2);
+    assert_eq!(
+        items.full_table_walk_count(),
+        7,
+        "IntoIterator for &IndexedItemTable must not double-count"
+    );
+
+    let mut mut_ref_count = 0usize;
+    for _ in &mut items {
+        mut_ref_count += 1;
+    }
+    assert_eq!(mut_ref_count, 2);
+    assert_eq!(
+        items.full_table_walk_count(),
+        8,
+        "IntoIterator for &mut IndexedItemTable must not double-count"
+    );
+
+    let items_observer = items.clone();
+    assert_eq!(items_observer.full_table_walk_count(), 8);
+    assert_eq!(items.into_iter().count(), 2);
+    assert_eq!(items_observer.full_table_walk_count(), 9);
+
+    let mut chars = IndexedCharacterTable::new();
+    chars.insert(90_001, make_char(90_001, 90_001, 100_001, 98_001));
+    chars.insert(90_002, make_char(90_002, 90_002, 100_002, 98_001));
+    assert_eq!(chars.full_table_walk_count(), 0);
+
+    assert_eq!(chars.iter().count(), 2);
+    assert_eq!(chars.full_table_walk_count(), 1);
+
+    assert_eq!(chars.keys().count(), 2);
+    assert_eq!(chars.full_table_walk_count(), 2);
+
+    assert_eq!(chars.values().count(), 2);
+    assert_eq!(chars.full_table_walk_count(), 3);
+
+    assert_eq!(chars.iter_mut().count(), 2);
+    assert_eq!(chars.full_table_walk_count(), 4);
+
+    assert_eq!(chars.values_mut().count(), 2);
+    assert_eq!(chars.full_table_walk_count(), 5);
+
+    chars.retain(|_, _| true);
+    assert_eq!(chars.full_table_walk_count(), 6);
+
+    let mut c_ref_count = 0usize;
+    for _ in &chars {
+        c_ref_count += 1;
+    }
+    assert_eq!(c_ref_count, 2);
+    assert_eq!(
+        chars.full_table_walk_count(),
+        7,
+        "IntoIterator for &IndexedCharacterTable must not double-count"
+    );
+
+    let mut c_mut_ref_count = 0usize;
+    for _ in &mut chars {
+        c_mut_ref_count += 1;
+    }
+    assert_eq!(c_mut_ref_count, 2);
+    assert_eq!(
+        chars.full_table_walk_count(),
+        8,
+        "IntoIterator for &mut IndexedCharacterTable must not double-count"
+    );
+
+    let chars_observer = chars.clone();
+    assert_eq!(chars_observer.full_table_walk_count(), 8);
+    assert_eq!(chars.into_iter().count(), 2);
+    assert_eq!(chars_observer.full_table_walk_count(), 9);
+}
+
+#[test]
+fn full_table_walk_counter_clone_sharing_reset_and_detach() {
+    let mut items_a = IndexedItemTable::new();
+    items_a.insert(1, make_item(1, 1, 90_001, 60_003_760, InventoryFlag::Hangar, 1));
+    let items_b = items_a.clone();
+    assert_eq!(items_a.values().count(), 1);
+    assert_eq!(items_a.full_table_walk_count(), 1);
+    assert_eq!(items_b.full_table_walk_count(), 1);
+
+    assert_eq!(items_b.keys().count(), 1);
+    assert_eq!(items_a.full_table_walk_count(), 2);
+    assert_eq!(items_b.full_table_walk_count(), 2);
+
+    items_b.reset_full_table_walk_count();
+    assert_eq!(items_a.full_table_walk_count(), 0);
+    assert_eq!(items_b.full_table_walk_count(), 0);
+
+    assert_eq!(items_a.iter().count(), 1);
+    assert_eq!(items_b.full_table_walk_count(), 1);
+
+    let mut items_c = items_a.clone();
+    items_c.detach_full_table_walk_counter();
+    assert_eq!(items_c.full_table_walk_count(), 0);
+    assert_eq!(items_a.full_table_walk_count(), 1);
+    assert_eq!(items_b.full_table_walk_count(), 1);
+
+    assert_eq!(items_c.values().count(), 1);
+    assert_eq!(items_c.keys().count(), 1);
+    let items_d = items_c.clone();
+    assert_eq!(items_d.iter().count(), 1);
+    assert_eq!(items_c.full_table_walk_count(), 3);
+    assert_eq!(items_d.full_table_walk_count(), 3);
+    assert_eq!(items_a.full_table_walk_count(), 1);
+    assert_eq!(items_b.full_table_walk_count(), 1);
+
+    let mut chars_a = IndexedCharacterTable::new();
+    chars_a.insert(90_001, make_char(90_001, 90_001, 100_001, 98_001));
+    let chars_b = chars_a.clone();
+    assert_eq!(chars_a.values().count(), 1);
+    assert_eq!(chars_b.full_table_walk_count(), 1);
+    chars_b.reset_full_table_walk_count();
+    assert_eq!(chars_a.full_table_walk_count(), 0);
+    assert_eq!(chars_a.keys().count(), 1);
+
+    let mut chars_c = chars_a.clone();
+    chars_c.detach_full_table_walk_counter();
+    assert_eq!(chars_c.full_table_walk_count(), 0);
+    assert_eq!(chars_a.full_table_walk_count(), 1);
+    assert_eq!(chars_c.iter().count(), 1);
+    assert_eq!(chars_c.full_table_walk_count(), 1);
+    assert_eq!(chars_a.full_table_walk_count(), 1);
+}
+
+#[test]
+fn world_state_snapshot_and_repo_full_table_walk_counter_helpers() {
+    let mut snap = WorldStateSnapshot::default();
+    snap.items.insert(
+        10,
+        make_item(10, 10, 90_001, 60_003_760, InventoryFlag::Hangar, 1),
+    );
+    snap.characters
+        .insert(90_001, make_char(90_001, 90_001, 10, 98_001));
+    assert_eq!(snap.full_table_walk_counts(), (0, 0));
+
+    assert_eq!(snap.items.values().count(), 1);
+    assert_eq!(snap.items.keys().count(), 1);
+    assert_eq!(snap.characters.values().count(), 1);
+    assert_eq!(snap.full_table_walk_counts(), (2, 1));
+
+    let mut detached = snap.clone();
+    assert_eq!(detached.full_table_walk_counts(), (2, 1));
+    detached.detach_full_table_walk_counters();
+    assert_eq!(detached.full_table_walk_counts(), (0, 0));
+    assert_eq!(snap.full_table_walk_counts(), (2, 1));
+
+    assert_eq!(detached.characters.iter().count(), 1);
+    assert_eq!(detached.full_table_walk_counts(), (0, 1));
+    assert_eq!(snap.full_table_walk_counts(), (2, 1));
+
+    snap.reset_full_table_walk_counts();
+    assert_eq!(snap.full_table_walk_counts(), (0, 0));
+    assert_eq!(detached.full_table_walk_counts(), (0, 1));
+
+    let repo = WorldRepository::new_empty();
+    repo.tx("seed_walk_counter_test", |wtx| -> Result<(), TxError> {
+        wtx.snap.items.insert(
+            50,
+            make_item(50, 50, 90_050, 60_003_760, InventoryFlag::Hangar, 1),
+        );
+        wtx.snap
+            .characters
+            .insert(90_050, make_char(90_050, 90_050, 50, 98_001));
+        Ok(())
+    })
+    .expect("seed_walk_counter_test");
+
+    let initial = repo.read_state();
+    initial.reset_full_table_walk_counts();
+    assert_eq!(initial.full_table_walk_counts(), (0, 0));
+
+    // Indexed queries through read_state() record 0 walks.
+    assert_eq!(initial.items.items_in_location(60_003_760).count(), 1);
+    assert_eq!(
+        initial
+            .characters
+            .character_by_active_ship(50)
+            .map(|c| c.character_id),
+        Some(90_050)
+    );
+    assert_eq!(repo.read_state().full_table_walk_counts(), (0, 0));
+
+    // Full walks inside a transaction accumulate onto published clones cleanly.
+    repo.tx("walk_inside_tx", |wtx| -> Result<(), TxError> {
+        assert_eq!(wtx.snap.items.values().count(), 1);
+        assert_eq!(wtx.snap.characters.iter().count(), 1);
+        Ok(())
+    })
+    .expect("walk_inside_tx");
+    assert_eq!(repo.read_state().full_table_walk_counts(), (1, 1));
+
+    repo.read_state().reset_full_table_walk_counts();
+    repo.tx("indexed_inside_tx", |wtx| -> Result<(), TxError> {
+        assert_eq!(wtx.snap.items.items_in_location(60_003_760).count(), 1);
+        assert_eq!(wtx.snap.characters.characters_by_active_ship(50).count(), 1);
+        Ok(())
+    })
+    .expect("indexed_inside_tx");
+    assert_eq!(repo.read_state().full_table_walk_counts(), (0, 0));
+}

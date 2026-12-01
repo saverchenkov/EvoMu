@@ -12,6 +12,7 @@ pub mod client_compat_ratchet;
 pub mod client_contract;
 pub mod client_harness;
 pub mod destiny_invariants;
+pub mod full_table_walk_ratchet;
 pub mod layer_ratchet;
 pub mod legal_fixture;
 pub mod notify_ratchet;
