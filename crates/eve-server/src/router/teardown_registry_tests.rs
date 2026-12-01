@@ -658,9 +658,6 @@ async fn departing_space_hooks_cloak_concord_and_self_destruct_run_via_registry(
     .expect("dock succeeds");
 
     assert!(!crate::sp6_lifecycle::with_sp6_state(&ctx.db, |st| st.self_destructs.contains_key(&ship_a)));
-    assert!(!crate::services::combat_crimewatch::with_combat_runtime(&ctx, |rt| {
-        rt.self_destruct_countdowns.contains_key(&ship_a)
-    }));
     assert!(!ctx.db.with_snapshot(|snap| {
         snap.combat_crimewatch_state
             .authorized_shipping_storage

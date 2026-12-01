@@ -110,6 +110,7 @@ fn runtime_domain_states_sp6_and_rollback_reload() {
                 solar_system_id: 30000142,
                 started_unix: 1000,
                 detonate_at_unix: 1120,
+                sim_remaining_secs: None,
             },
         );
         snap.sp6_lifecycle.disconnected_ships.insert(

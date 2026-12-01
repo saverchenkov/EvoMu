@@ -845,8 +845,9 @@ async fn self_destruct_rpc_cancel_concurrent_with_lifecycle_has_zero_post_cancel
             Some(&PyRep::Bool(true))
         );
 
-        let expected_generation =
-            with_combat_runtime(&ctx, |rt| rt.self_destruct_generation(ship_id));
+        let expected_generation = ctx.db.with_snapshot(|snap| {
+            crate::services::combat_crimewatch::self_destruct_generation_in_snap(snap, ship_id)
+        });
         ctx.clock().advance_secs(120);
         let t_due = ctx.now_unix();
         let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(4));

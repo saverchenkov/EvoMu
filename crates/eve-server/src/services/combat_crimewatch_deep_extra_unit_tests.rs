@@ -665,7 +665,8 @@ async fn safety_level_sec_status_transactions_get_client_states_and_nested_runti
             .clone_soldier_cooldown_until
             .insert(sys_id, 999);
         with_mut_combat_runtime_in_snap(snap, |rt| {
-            rt.self_destruct_generations.insert(i64::from(sys_id), 999);
+            rt.npc_scrambled_ships
+                .insert(sys_id, std::collections::HashSet::from([999]));
         });
     });
     assert_eq!(char_disapproval_flag_until(&ctx, char_id), Some(100));
@@ -674,8 +675,8 @@ async fn safety_level_sec_status_transactions_get_client_states_and_nested_runti
         999
     );
     assert_eq!(
-        with_combat_runtime(&ctx, |rt| rt.self_destruct_generations[&i64::from(sys_id)]),
-        999
+        with_combat_runtime(&ctx, |rt| rt.npc_scrambled_ships[&sys_id].clone()),
+        std::collections::HashSet::from([999])
     );
 }
 

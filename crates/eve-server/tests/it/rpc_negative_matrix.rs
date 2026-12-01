@@ -1180,6 +1180,8 @@ fn capture_combat_runtime_b(fix: &MatrixFixture) -> CombatRuntimeBSig {
         disapproval_flag,
         sec_txs_len,
         authorized_storage_b,
+        self_destruct_ships,
+        self_destruct_gens,
     ) = fix.ctx.db.with_snapshot(|snap| {
         let cw = &snap.combat_crimewatch_state;
         let detailed_killmail_ids = cw
@@ -1217,6 +1219,24 @@ fn capture_combat_runtime_b(fix: &MatrixFixture) -> CombatRuntimeBSig {
                 })
             })
             .collect();
+        let self_destruct_ships: BTreeMap<i64, (u64, u64)> = b_ships
+            .iter()
+            .filter_map(|&sid| {
+                snap.sp6_lifecycle
+                    .self_destructs
+                    .get(&sid)
+                    .map(|sd| (sid, (sd.started_unix, sd.detonate_at_unix)))
+            })
+            .collect();
+        let self_destruct_gens: BTreeMap<i64, u64> = b_ships
+            .iter()
+            .filter_map(|&sid| {
+                snap.sp6_lifecycle
+                    .self_destruct_generations
+                    .get(&sid)
+                    .map(|&g| (sid, g))
+            })
+            .collect();
         (
             detailed_killmail_ids,
             bounty_pools,
@@ -1233,6 +1253,8 @@ fn capture_combat_runtime_b(fix: &MatrixFixture) -> CombatRuntimeBSig {
             cw.authorized_shipping_storage
                 .iter()
                 .any(|&(cid, oid)| cid == CHAR_B_ID || oid == CORP_B_ID),
+            self_destruct_ships,
+            self_destruct_gens,
         )
     });
     let drone_miners_count = fix
@@ -1259,18 +1281,8 @@ fn capture_combat_runtime_b(fix: &MatrixFixture) -> CombatRuntimeBSig {
         detailed_killmail_ids,
         bounty_pools,
         bounty_claims,
-        self_destruct_ships: b_ships
-            .iter()
-            .filter_map(|&sid| {
-                rt.self_destruct_countdowns
-                    .get(&sid)
-                    .map(|sd| (sid, (sd.started_unix, sd.detonate_at_unix)))
-            })
-            .collect(),
-        self_destruct_gens: b_ships
-            .iter()
-            .filter_map(|&sid| rt.self_destruct_generations.get(&sid).map(|&g| (sid, g)))
-            .collect(),
+        self_destruct_ships,
+        self_destruct_gens,
         drones_count,
         drone_miners_count,
         behavior_debug_b: b_ships.iter().any(|s| rt.behavior_debugging_active.contains(s))
@@ -5707,6 +5719,8 @@ fn esi_target_b_mutated(fix: &MatrixFixture, base: &EsiRuntimeSig, cur: &EsiRunt
         || b_entity_ids.iter().any(|id| {
             sb_sp6_lifecycle.disconnected_ships.get(id) != sc_sp6_lifecycle.disconnected_ships.get(id)
                 || sb_sp6_lifecycle.self_destructs.get(id) != sc_sp6_lifecycle.self_destructs.get(id)
+                || sb_sp6_lifecycle.self_destruct_generations.get(id)
+                    != sc_sp6_lifecycle.self_destruct_generations.get(id)
                 || sb_sp6_lifecycle.ship_combat_hp.get(id) != sc_sp6_lifecycle.ship_combat_hp.get(id)
                 || sb_sp6_lifecycle.space_object_meta.get(id)
                     != sc_sp6_lifecycle.space_object_meta.get(id)
