@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 use crate::router::ServerContext;
+use crate::services::npc_runtime_store;
 use crate::services::pve_incursion_sites::make_site_npc_ball;
 use crate::services::pve_special_sites::{
     build_special_site_npc_combat_state, deposit_loot_into_ship_or_container_in_snapshot,
@@ -1035,16 +1036,6 @@ pub async fn on_special_site_npc_destroyed_core(
             let cw = snap.combat_crimewatch_state.as_inner_mut();
             cw.record_destroyed_item_id(npc_ball_id);
             cw.bounty_credited_balls.insert(npc_ball_id);
-            let to_remove: Vec<i64> = balls_to_remove
-                .iter()
-                .copied()
-                .filter(|&bid| bid != npc_ball_id)
-                .collect();
-            crate::services::combat_crimewatch::remove_extended_npcs_in_snap(
-                snap,
-                solar_system_id,
-                &to_remove,
-            );
             return Ok(Some(SeasonalKillOutcome::ExpiredCleanup { balls_to_remove }));
         }
 
@@ -1258,6 +1249,16 @@ pub async fn on_special_site_npc_destroyed_core(
 
     match seasonal_tx {
         Ok(Some(SeasonalKillOutcome::ExpiredCleanup { balls_to_remove })) => {
+            let to_remove: Vec<i64> = balls_to_remove
+                .iter()
+                .copied()
+                .filter(|&bid| bid != npc_ball_id)
+                .collect();
+            if !to_remove.is_empty() {
+                npc_runtime_store::mutate(&_systems.npc_runtime_lock(), |rt| {
+                    let _ = rt.remove_npc_entities_in_system(solar_system_id, to_remove);
+                });
+            }
             if let Some(sys_handle) = _systems.get_handle(solar_system_id) {
                 for bid in balls_to_remove {
                     sys_handle.try_remove_ball(bid);

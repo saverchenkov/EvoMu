@@ -12,7 +12,7 @@ use eve_destiny::{Ball, DVec3, DestinyEvent, MovementMode, SlimItemMeta};
 use eve_machonet::service_roles::ROLE_LOGIN;
 use eve_proto::PyRep;
 use eve_server::router::ServerContext;
-use eve_server::services::gm_soak_commands::combat_ephemeral_test_helpers::get_gm_deadwarp;
+use eve_server::services::npc_runtime_test_helpers::get_gm_deadwarp;
 use eve_server::services::mobile_deployables::{write_deployable_state_snap, GROUP_MOBILE_DEPOT};
 use eve_server::services::space_destiny::record_session_change_timer;
 use eve_server::sp6_lifecycle::{

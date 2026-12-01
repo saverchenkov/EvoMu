@@ -24,7 +24,7 @@ use eve_server::router::ServerContext;
 use eve_server::services::combat_crimewatch::{
     record_killmail_assist_action, step_combat_system, ActiveBreacherDot, SafetyLevel,
 };
-use eve_server::services::gm_soak_commands::combat_ephemeral_test_helpers::mutate_self_destruct;
+use eve_server::services::npc_runtime_test_helpers::mutate_self_destruct;
 use glam::DVec3;
 use std::collections::HashMap;
 

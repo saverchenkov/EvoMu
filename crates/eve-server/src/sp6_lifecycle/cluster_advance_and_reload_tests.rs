@@ -1,7 +1,7 @@
 //! Semantic unit tests split from `downtime_cleanup_tests`.
 
 use super::*;
-use crate::services::gm_soak_commands::combat_ephemeral_test_helpers::seed_self_destruct;
+use crate::services::npc_runtime_test_helpers::seed_self_destruct;
 use crate::sp6_lifecycle::with_sp6_state;
 use eve_db::{InventoryFlag, InventoryItemRecord};
 use eve_destiny::{Ball, MovementMode};

@@ -4,7 +4,7 @@ use super::*;
 use crate::formulas::compute_insurance_quote;
 use crate::router::ServerContext;
 use crate::services::combat_crimewatch::AssistLogEntry;
-use crate::services::gm_soak_commands::combat_ephemeral_test_helpers::{
+use crate::services::npc_runtime_test_helpers::{
     contains_self_destruct, seed_assist_log, seed_self_destruct,
 };
 use eve_db::{

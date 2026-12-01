@@ -579,6 +579,10 @@ async fn special_site_edge_cases_no_killer_edencom_overflow_and_seasonal_expiry(
     });
     let after_expiry = ensure_seasonal_event_sites_for_system(&ctx, sys_id).await;
     assert!(after_expiry.is_empty());
+    assert!(!crate::services::combat_crimewatch::has_extended_npc(&ctx, sys_id, s1[0].boss_npc_ball_id));
+    for &eid in &s1[0].escort_ball_ids {
+        assert!(!crate::services::combat_crimewatch::has_extended_npc(&ctx, sys_id, eid));
+    }
     let anom_key = format!("dng-{}-{}", s1[0].dungeon_id, s1[0].instance_id);
     assert!(ctx.db.with_snapshot(|snap| {
         !snap
@@ -2008,7 +2012,26 @@ async fn seasonal_expired_and_out_of_window_npc_kills_prune_without_rewards_or_c
     assert!(!crate::services::combat_crimewatch::has_extended_npc(
         &ctx,
         sys_1,
-        site_1.escort_ball_ids[0]
+        site_1.boss_npc_ball_id
+    ));
+    for &eid in &site_1.escort_ball_ids {
+        assert!(!crate::services::combat_crimewatch::has_extended_npc(&ctx, sys_1, eid));
+    }
+    assert!(crate::services::combat_crimewatch::has_extended_npc(
+        &ctx,
+        sys_2,
+        site_2.boss_npc_ball_id
+    ));
+    // T8 rollback guard: fallible world closure returning Err must not touch NPC store.
+    let err_res: Result<(), String> = ctx.db.try_with_mut_snapshot(|snap| {
+        snap.pve_special_sites.seasonal_event_sites.remove(&sys_2);
+        Err("abort seasonal cleanup".into())
+    });
+    assert!(err_res.is_err());
+    assert!(crate::services::combat_crimewatch::has_extended_npc(
+        &ctx,
+        sys_2,
+        site_2.boss_npc_ball_id
     ));
     let exp_pruned = crate::services::pve_exploration::read_pve_exploration_reg(&ctx, |reg| {
         !reg.sites_by_system

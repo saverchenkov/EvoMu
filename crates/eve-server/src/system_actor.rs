@@ -579,6 +579,7 @@ pub struct SystemRegistry {
     pub system_wide_effects: RankedRwLock<view::SystemWideEffectsState, RANK_LEAF>,
     pub(crate) drone_rt_state: drones::RegistryDroneRuntimeState,
     pub(crate) weapon_effects_rt_state: weapon_effects::RegistryWeaponEffectsState,
+    npc_runtime: Arc<RankedRwLock<crate::services::npc_runtime_store::NpcRuntimeState, RANK_LEAF>>,
     runtime_handle: RankedRwLock<Option<tokio::runtime::Handle>, RANK_LEAF>,
     ct_actor_driver: std::sync::Mutex<Option<Arc<CtActorDriver>>>,
 }
@@ -2805,9 +2806,17 @@ impl SystemRegistry {
             system_wide_effects: RankedRwLock::new(view::SystemWideEffectsState::default()),
             drone_rt_state: drones::RegistryDroneRuntimeState::default(),
             weapon_effects_rt_state: Default::default(),
+            npc_runtime: Arc::new(RankedRwLock::new(Default::default())),
             runtime_handle: RankedRwLock::new(None),
             ct_actor_driver: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Returns the shared lock guarding the single-copy NPC runtime store (`#1541`).
+    pub fn npc_runtime_lock(
+        &self,
+    ) -> Arc<RankedRwLock<crate::services::npc_runtime_store::NpcRuntimeState, RANK_LEAF>> {
+        Arc::clone(&self.npc_runtime)
     }
 
     fn get_or_init_ct_driver(&self) -> Arc<CtActorDriver> {

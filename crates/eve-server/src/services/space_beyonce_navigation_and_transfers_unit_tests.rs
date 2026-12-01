@@ -6,7 +6,7 @@
 use super::super::*;
 use super::*;
 use crate::services::combat_crimewatch::{ContainerLifetimeEntry, DroneSpaceState};
-use crate::services::gm_soak_commands::combat_ephemeral_test_helpers::seed_container_lifetime;
+use crate::services::npc_runtime_test_helpers::seed_container_lifetime;
 use eve_db::types::{FleetMemberRecord, FleetRecord, FleetRole};
 use eve_db::{
     corp_roles, BookmarkRecord, CorporationRecord, InventoryFlag, InventoryItemRecord,

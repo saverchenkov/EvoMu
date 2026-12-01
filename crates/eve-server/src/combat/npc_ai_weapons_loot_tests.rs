@@ -289,6 +289,114 @@ fn npc_extended_weapon_runtime_is_context_scoped_and_pruned() {
     assert_eq!(rt_a_fresh.turret_cooldown_s, 0.0);
 }
 
+#[test]
+fn weapon_runtime_is_pruned_synchronously_across_all_npc_removal_and_reload_paths() {
+    let ctx = test_ctx();
+    let sys_a = 30_000_142_u32;
+    let sys_b = 30_000_144_u32;
+
+    let seed_npc_with_wrt = |bid: i64, sid: u32| {
+        let (_b, _cs, mut ent) = crate::services::wormhole_pve_seeding::build_specialized_npc_components(
+            &ctx, sid, bid, 52_645, "Triglavian", 500_026, DVec3::ZERO,
+        );
+        ent.ball_id = bid;
+        ent.solar_system_id = sid;
+        crate::services::combat_crimewatch::insert_extended_npc(&ctx, sid, ent.clone());
+        let mut wrt = take_or_init_extended_npc_weapon_runtime(&ctx, sid, &ent);
+        wrt.turret_cooldown_s = 3.0;
+        store_extended_npc_weapon_runtime(&ctx, sid, bid, wrt);
+        ent
+    };
+
+    let b_keep = 9_920_999_i64;
+    let _ = seed_npc_with_wrt(b_keep, sys_b);
+
+    let has_wrt = |sid: u32, bid: i64| {
+        with_extended_npc_weapon_runtime(&ctx, |wrt| wrt.contains_key(&(sid, bid)))
+    };
+
+    // 1. remove_extended_npc
+    let _ = seed_npc_with_wrt(9_920_001, sys_a);
+    assert!(crate::services::combat_crimewatch::remove_extended_npc(&ctx, sys_a, 9_920_001).is_some());
+    assert!(!has_wrt(sys_a, 9_920_001));
+    assert!(has_wrt(sys_b, b_keep));
+
+    // 2. remove_extended_npcs
+    let _ = seed_npc_with_wrt(9_920_002, sys_a);
+    crate::services::combat_crimewatch::remove_extended_npcs(&ctx, sys_a, &[9_920_002]);
+    assert!(!has_wrt(sys_a, 9_920_002));
+    assert!(has_wrt(sys_b, b_keep));
+
+    // 3. retain_extended_npcs_in_system
+    let _ = seed_npc_with_wrt(9_920_003, sys_a);
+    let _ = seed_npc_with_wrt(9_920_004, sys_a);
+    crate::services::combat_crimewatch::retain_extended_npcs_in_system(&ctx, sys_a, |bid, _| bid == 9_920_004);
+    assert!(!has_wrt(sys_a, 9_920_003));
+    assert!(has_wrt(sys_a, 9_920_004));
+    assert!(has_wrt(sys_b, b_keep));
+
+    // 4. commit_extended_npc_ai_step
+    crate::services::combat_crimewatch::commit_extended_npc_ai_step(
+        &ctx,
+        sys_a,
+        [9_920_004],
+        std::iter::empty(),
+    );
+    assert!(!has_wrt(sys_a, 9_920_004));
+    assert!(has_wrt(sys_b, b_keep));
+
+    // 5. apply_extended_npc_updates_in_system
+    let _ = seed_npc_with_wrt(9_920_005, sys_a);
+    crate::services::combat_crimewatch::apply_extended_npc_updates_in_system(
+        &ctx.systems.npc_runtime_lock(),
+        sys_a,
+        [],
+        &[9_920_005],
+    );
+    assert!(!has_wrt(sys_a, 9_920_005));
+    assert!(has_wrt(sys_b, b_keep));
+
+    // 6. remove_extended_npc_any_system
+    let _ = seed_npc_with_wrt(9_920_006, sys_a);
+    assert!(crate::services::combat_crimewatch::remove_extended_npc_any_system(&ctx, 9_920_006).is_some());
+    assert!(!has_wrt(sys_a, 9_920_006));
+    assert!(has_wrt(sys_b, b_keep));
+
+    // 7. SystemExtendedNpcsTx::remove via with_mut_system_extended_npcs
+    let _ = seed_npc_with_wrt(9_920_007, sys_a);
+    crate::services::combat_crimewatch::with_mut_system_extended_npcs(
+        &ctx.db,
+        &ctx.systems.npc_runtime_lock(),
+        sys_a,
+        |_snap, tx| {
+            tx.remove(9_920_007);
+        },
+    );
+    assert!(!has_wrt(sys_a, 9_920_007));
+    assert!(has_wrt(sys_b, b_keep));
+
+    // 8. finalize_system_weapon_runtime_step prunes orphans in sys_a without touching sys_b
+    let (_b, _cs, orphan_ent) = crate::services::wormhole_pve_seeding::build_specialized_npc_components(
+        &ctx, sys_a, 9_920_008, 52_645, "Triglavian", 500_026, DVec3::ZERO,
+    );
+    let orphan_wrt = take_or_init_extended_npc_weapon_runtime(&ctx, sys_a, &orphan_ent);
+    store_extended_npc_weapon_runtime(&ctx, sys_a, 9_920_008, orphan_wrt);
+    finalize_system_weapon_runtime_step(&ctx, sys_a, &[9_920_008], &std::collections::HashSet::new());
+    assert!(!has_wrt(sys_a, 9_920_008));
+    assert!(has_wrt(sys_b, b_keep));
+
+    // 9. checkpoint reload clears unsaved weapon runtime even if b_keep entity survived checkpoint
+    ctx.sync_runtime_to_db();
+    ctx.rehydrate_runtime_from_db();
+    assert!(!has_wrt(sys_b, b_keep));
+
+    // 10. clear_all_extended_npcs clears all entities and all weapon runtime
+    let _ = seed_npc_with_wrt(9_920_009, sys_a);
+    let _ = seed_npc_with_wrt(9_920_010, sys_b);
+    crate::services::combat_crimewatch::clear_all_extended_npcs(&ctx);
+    assert!(with_extended_npc_weapon_runtime(&ctx, |wrt| wrt.is_empty()));
+}
+
 #[tokio::test]
 async fn npc_edencom_vorton_secondary_arc_reaches_beyond_optimal_and_skips_protected_targets() {
     let ctx = test_ctx();

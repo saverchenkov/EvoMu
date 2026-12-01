@@ -4776,7 +4776,7 @@ async fn self_destruct_clears_on_ship_delete_trade_and_char_delete_and_due_scan_
         );
     }
     assert_eq!(
-        crate::services::gm_soak_commands::combat_ephemeral_test_helpers::self_destruct_count(&ctx),
+        crate::services::npc_runtime_test_helpers::self_destruct_count(&ctx),
         4
     );
 
@@ -4868,7 +4868,7 @@ async fn self_destruct_clears_on_ship_delete_trade_and_char_delete_and_due_scan_
         Some(true)
     );
     assert!(
-        !crate::services::gm_soak_commands::combat_ephemeral_test_helpers::contains_self_destruct(
+        !crate::services::npc_runtime_test_helpers::contains_self_destruct(
             &ctx,
             ship_traded
         )
@@ -4887,7 +4887,7 @@ async fn self_destruct_clears_on_ship_delete_trade_and_char_delete_and_due_scan_
         assert_eq!(transferred, vec![ship_escrowed]);
     });
     assert!(
-        !crate::services::gm_soak_commands::combat_ephemeral_test_helpers::contains_self_destruct(
+        !crate::services::npc_runtime_test_helpers::contains_self_destruct(
             &ctx,
             ship_escrowed
         )
@@ -4915,7 +4915,7 @@ async fn self_destruct_clears_on_ship_delete_trade_and_char_delete_and_due_scan_
         Some(&eve_proto::PyRep::Bool(true))
     );
     assert!(
-        !crate::services::gm_soak_commands::combat_ephemeral_test_helpers::contains_self_destruct(
+        !crate::services::npc_runtime_test_helpers::contains_self_destruct(
             &ctx,
             ship_char_del
         )
@@ -4930,7 +4930,7 @@ async fn self_destruct_clears_on_ship_delete_trade_and_char_delete_and_due_scan_
     on_advance_secs(&ctx, ctx.now_unix(), 1);
 
     assert_eq!(
-        crate::services::gm_soak_commands::combat_ephemeral_test_helpers::self_destruct_count(&ctx),
+        crate::services::npc_runtime_test_helpers::self_destruct_count(&ctx),
         0
     );
     ctx.db.with_snapshot(|snap| {

@@ -9,7 +9,7 @@ use crate::services::combat_crimewatch::combat_wrecks_killmails::*;
 use crate::services::combat_crimewatch::{
     DetailedKillmail, KillmailAttackerEntry, KillmailItemEntry, SELF_DESTRUCT_COUNTDOWN_SECS,
 };
-use crate::services::gm_soak_commands::combat_ephemeral_test_helpers::{
+use crate::services::npc_runtime_test_helpers::{
     assist_log_for_ship, get_container_lifetime,
 };
 use crate::services::inventory_fitting::set_container_password_snap;

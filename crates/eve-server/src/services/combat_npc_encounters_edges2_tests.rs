@@ -5,7 +5,8 @@ use crate::combat::npc_ai::npc_test_helpers::{
     handle_npc_destroyed_in_space_for_ctx, remove_npc_entity, seed_npc_entity,
 };
 use crate::router::ServerContext;
-use crate::services::combat_crimewatch::{ExtendedNpcEntity, with_mut_combat_runtime};
+use crate::services::combat_crimewatch::ExtendedNpcEntity;
+use crate::services::npc_runtime_store;
 use eve_db::{CorporationRecord, InventoryFlag, InventoryItemRecord, IskCents};
 use eve_destiny::DamageVector;
 use eve_sde::SdeRegistry;
@@ -204,7 +205,7 @@ async fn bounty_tick_tax_branches_overdue_guard_and_wreck_fallbacks() {
             },
         );
     });
-    with_mut_combat_runtime(&ctx, |rt| {
+    npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
         let mut ent = make_ext_npc(cached_ball, 30_000_142, 0.0, "Hauler");
         ent.custom_cargo_loot = Some((34, 25));
         rt.destroyed_npc_cache.insert(cached_ball, ent);
@@ -223,7 +224,7 @@ async fn bounty_tick_tax_branches_overdue_guard_and_wreck_fallbacks() {
     .await;
     assert!(dropped.is_empty());
 
-    with_mut_combat_runtime(&ctx, |rt| {
+    npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
         let mut ent = make_ext_npc(cached_ball, 30_000_142, 0.0, "Hauler");
         ent.custom_cargo_loot = Some((34, 25));
         rt.destroyed_npc_cache.insert(cached_ball, ent);

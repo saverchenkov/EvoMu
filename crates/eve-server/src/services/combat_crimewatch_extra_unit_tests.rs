@@ -20,11 +20,13 @@ async fn defaults_ephemeral_accessors_and_signature_radius_shield_recharge_edges
 
     let (mut ctx, _session, char_id, ship_id, sys_id) = make_fighter_ctx_and_session();
 
-    with_mut_combat_ephemeral(&ctx, |rt| {
+    crate::services::npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
         rt.npc_scrambled_ships.insert(sys_id, std::collections::HashSet::from([123_456]));
     });
     assert_eq!(
-        with_combat_ephemeral(&ctx, |rt| rt.npc_scrambled_ships.get(&sys_id).cloned()),
+        crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
+            rt.npc_scrambled_ships.get(&sys_id).cloned()
+        }),
         Some(std::collections::HashSet::from([123_456]))
     );
 
@@ -1012,444 +1014,9 @@ async fn bounty_20pct_cap_aggression_mgr_kill_right_docked_and_grid_8000km_bound
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn has_extended_runtime_state_fields_epoch_sync_and_sig_radius_mutants() {
-    use eve_destiny::DamageVector;
+async fn dispatch_combat_rpc_forwarding_and_sig_radius_mutants() {
     use eve_sde::attr_ids;
-
-    // 1. `has_extended_runtime_state` (via `to_persisted().extended_runtime_json`) for ALL remaining extended fields individually + empty baseline
-    let mut rt = CombatRuntimeState::default();
-    assert!(rt.to_persisted().extended_runtime_json.is_empty());
-
-    macro_rules! check_ext_field {
-        ($insert:expr, $clear:expr) => {{
-            $insert(&mut rt);
-            let p = rt.to_persisted();
-            assert!(!p.extended_runtime_json.is_empty());
-            $clear(&mut rt);
-            assert!(rt.to_persisted().extended_runtime_json.is_empty());
-        }};
-    }
-
-    let dmg = DamageVector::default();
-    let mut legacy_rt = CombatRuntimeState::default();
-    let legacy_json = serde_json::json!({
-        "entropic_spools": [[[1, 2], crate::system_actor::EntropicSpoolState {
-            target_id: 2, solar_system_id: 30_000_142, attacker_char_id: 1, attacker_ship_id: 10,
-            module_id: 11, module_type_id: 47269, charge_item_id: None, base_damage: dmg,
-            cap_need: 10.0, duration_s: 4.0, cycles: 1, elapsed_in_cycle: 0.0,
-            per_cycle_bonus: 0.1, max_bonus: 1.5, current_multiplier: 1.1,
-        }]],
-        "in_flight_missiles": {"1": InFlightMissileState {
-            missile_ball_id: 1, solar_system_id: 30_000_142, attacker_char_id: 1, attacker_ship_id: 10,
-            launcher_module_id: 11, launcher_type_id: 2404, missile_type_id: 209, target_ball_id: 2,
-            max_velocity: 1000.0, flight_time_s: 5.0, remaining_flight_s: 4.0, hp: 50.0, max_hp: 50.0,
-            base_damage: dmg, explosion_radius: 40.0, explosion_velocity: 100.0, drf: 0.6, is_fof: false,
-            is_breacher_pod: false, breacher_dot_duration_s: 0.0, breacher_flat_cap: 0.0,
-            breacher_pct_cap: 0.0, destroyed: false, expired: false, impacted: false, applied_damage: 0.0,
-        }},
-        "active_breacher_dots": {"1": ActiveBreacherDot {
-            target_ball_id: 1, solar_system_id: 30_000_142, source_char_id: 2, source_ship_id: 3,
-            weapon_type_id: 4, charge_type_id: 5, flat_cap_dps: 100.0, pct_cap_fraction: 0.01,
-            remaining_s: 10.0, tick_damage: 10.0,
-        }},
-        "crimewatch_timer_states": {"1": [10, 0, 0, 0, 0]},
-        "crimewatch_timer_triggered_at": {"1": [10, 0, 0, 0, 0]},
-        "npc_sec_gain_intervals": [[[1, 2], [100, 0.5]]],
-        "aggression_assist_log": {"1": [AssistLogEntry {
-            attacker_char_id: 2,
-            corporation_id: 3,
-            alliance_id: None,
-            ship_type_id: 587,
-            weapon_type_id: 482,
-            damage_done: 50.0,
-            is_ewar: false,
-            last_action_unix: 100,
-        }]},
-        "clone_soldier_cooldown_until": {"30000142": 500},
-        "bounty_credited_balls": [1],
-        "ci_sentry_deployed_systems": [30000142],
-        "container_lifetimes": {
-            "1": ContainerLifetimeEntry {
-                item_id: 1,
-                solar_system_id: 30_000_142,
-                type_id: 23,
-                owner_id: 2,
-                created_unix: 10,
-                lifetime_secs: 3600,
-                is_abandoned: false,
-            }
-        },
-        "authorized_shipping_storage": [[1, 2]],
-        "sentry_gun_aggression": [[[30_000_142_u32, 1_i64], SentryAggressionState {
-            solar_system_id: 30_000_142,
-            offender_char_id: 1,
-            offender_ship_id: 2,
-            sentry_origin: DVec3::ZERO,
-            active_on_grid: true,
-            total_sentry_damage_dealt: 10.0,
-        }]],
-        "self_destruct_countdowns": {
-            "1": {
-                "ship_id": 1,
-                "char_id": 2,
-                "solar_system_id": 30000142,
-                "started_unix": 10,
-                "detonate_at_unix": 130
-            }
-        },
-        "self_destruct_generations": {"1": 7},
-        "self_destruct_sim_remaining_secs": {"1": 95.5}
-    }).to_string();
-    let mut legacy_persisted = eve_db::PersistedCombatCrimewatchState::default();
-    legacy_persisted.extended_runtime_json = legacy_json;
-    legacy_rt.sync_from_persisted(&legacy_persisted);
-    let repersisted = legacy_rt.to_persisted();
-    assert!(repersisted.extended_runtime_json.is_empty());
-    legacy_rt.behavior_debugging_active.insert(1);
-    let repersisted_with_ext = legacy_rt.to_persisted();
-    assert!(!repersisted_with_ext.extended_runtime_json.contains("aggression_assist_log"));
-    assert!(!repersisted_with_ext.extended_runtime_json.contains("clone_soldier_cooldown_until"));
-    assert!(!repersisted_with_ext.extended_runtime_json.contains("bounty_credited_balls"));
-    assert!(!repersisted_with_ext.extended_runtime_json.contains("ci_sentry_deployed_systems"));
-    assert!(!repersisted_with_ext.extended_runtime_json.contains("container_lifetimes"));
-    assert!(!repersisted_with_ext.extended_runtime_json.contains("authorized_shipping_storage"));
-    assert!(!repersisted_with_ext.extended_runtime_json.contains("sentry_gun_aggression"));
-    assert!(!repersisted_with_ext.extended_runtime_json.contains("self_destruct_countdowns"));
-    assert!(!repersisted_with_ext.extended_runtime_json.contains("self_destruct_generations"));
-    assert!(!repersisted_with_ext.extended_runtime_json.contains("self_destruct_sim_remaining_secs"));
-    // `#1541` G3s-2b: `sentry_gun_aggression` moved to live `SystemActorState`, is never written to
-    // disk, and any pre-change JSON entries decode cleanly and are dropped on load / reload.
-    {
-        use crate::services::gm_soak_commands::combat_ephemeral_test_helpers::{
-            get_sentry_gun_aggression, seed_sentry_gun_aggression, sentry_gun_aggression_count,
-        };
-        let (sentry_ctx, _sentry_sess, _c, _s, sentry_sys) = make_fighter_ctx_and_session();
-        sentry_ctx
-            .systems
-            .wake_for_gm_command_async(sentry_sys, "test_g3s2b_persistence")
-            .await
-            .expect("wake sentry test system");
-        seed_sentry_gun_aggression(
-            &sentry_ctx,
-            sentry_sys,
-            991,
-            SentryAggressionState {
-                solar_system_id: sentry_sys,
-                offender_char_id: 1,
-                offender_ship_id: 991,
-                sentry_origin: DVec3::ZERO,
-                active_on_grid: true,
-                total_sentry_damage_dealt: 10.0,
-            },
-        );
-        let empty_json = with_combat_runtime(&sentry_ctx, |r| r.to_persisted().extended_runtime_json);
-        assert!(empty_json.is_empty());
-        with_mut_combat_runtime(&sentry_ctx, |r| {
-            r.behavior_debugging_active.insert(1);
-        });
-        let encoded_with_ext =
-            with_combat_runtime(&sentry_ctx, |r| r.to_persisted().extended_runtime_json);
-        assert!(!encoded_with_ext.contains("sentry_gun_aggression"));
-        flush_combat_runtime_to_db(&sentry_ctx);
-        let persisted_after_flush = sentry_ctx
-            .db
-            .with_snapshot(|snap| snap.combat_crimewatch_state.extended_runtime_json.clone());
-        assert!(!persisted_after_flush.contains("sentry_gun_aggression"));
-
-        // Pre-change JSON with `sentry_gun_aggression` decodes cleanly across `sync_combat_runtime_from_db`
-        // and simulated save/reload restart leaves live sentry aggression empty.
-        let legacy_sentry_json = serde_json::json!({
-            "behavior_debugging_active": [2],
-            "sentry_gun_aggression": [[[sentry_sys, 991_i64], SentryAggressionState {
-                solar_system_id: sentry_sys,
-                offender_char_id: 1,
-                offender_ship_id: 991,
-                sentry_origin: DVec3::ZERO,
-                active_on_grid: true,
-                total_sentry_damage_dealt: 25.0,
-            }]]
-        })
-        .to_string();
-        sentry_ctx.db.with_mut_snapshot(|snap| {
-            snap.combat_crimewatch_state
-                .as_inner_mut()
-                .extended_runtime_json = legacy_sentry_json;
-        });
-        assert!(sentry_ctx.systems.stop_system(sentry_sys).await);
-        sync_combat_runtime_from_db(&sentry_ctx);
-        sentry_ctx
-            .systems
-            .wake_for_gm_command_async(sentry_sys, "test_g3s2b_reload")
-            .await
-            .expect("re-wake sentry test system");
-        assert!(get_sentry_gun_aggression(&sentry_ctx, sentry_sys, 991).is_none());
-        assert_eq!(sentry_gun_aggression_count(&sentry_ctx), 0);
-        let re_encoded = with_combat_runtime(&sentry_ctx, |r| r.to_persisted().extended_runtime_json);
-        assert!(!re_encoded.contains("sentry_gun_aggression"));
-
-        // Exercise 3-way persistence merge when both DB and RAM mutate extended_runtime_json from a
-        // common base containing legacy `sentry_gun_aggression`: merged JSON must omit it.
-        sentry_ctx.db.with_mut_snapshot(|snap| {
-            snap.combat_crimewatch_state
-                .as_inner_mut()
-                .extended_runtime_json = serde_json::json!({
-                    "behavior_debugging_active": [111],
-                    "sentry_gun_aggression": [[[sentry_sys, 991_i64], SentryAggressionState {
-                        solar_system_id: sentry_sys,
-                        offender_char_id: 1,
-                        offender_ship_id: 991,
-                        sentry_origin: DVec3::ZERO,
-                        active_on_grid: true,
-                        total_sentry_damage_dealt: 5.0,
-                    }]]
-                })
-                .to_string();
-        });
-        sync_combat_runtime_from_db(&sentry_ctx);
-        sentry_ctx.db.with_mut_snapshot(|snap| {
-            snap.combat_crimewatch_state
-                .as_inner_mut()
-                .extended_runtime_json = serde_json::json!({
-                    "behavior_debugging_active": [111, 222],
-                    "sentry_gun_aggression": [[[sentry_sys, 992_i64], SentryAggressionState {
-                        solar_system_id: sentry_sys,
-                        offender_char_id: 1,
-                        offender_ship_id: 992,
-                        sentry_origin: DVec3::ZERO,
-                        active_on_grid: true,
-                        total_sentry_damage_dealt: 6.0,
-                    }]]
-                })
-                .to_string();
-        });
-        with_mut_combat_runtime(&sentry_ctx, |r| {
-            r.behavior_debugging_active.insert(333);
-        });
-        flush_combat_runtime_to_db(&sentry_ctx);
-        let merged_json = sentry_ctx
-            .db
-            .with_snapshot(|snap| snap.combat_crimewatch_state.extended_runtime_json.clone());
-        assert!(!merged_json.contains("sentry_gun_aggression"));
-        assert!(merged_json.contains("222"));
-        assert!(merged_json.contains("333"));
-    }
-    let npc_st = ExtendedNpcEntity {
-        ball_id: 1,
-        type_id: 10_000,
-        faction_id: 500_001,
-        archetype: "rat".into(),
-        solar_system_id: 30_000_142,
-        spawn_group_id: 1,
-        target_id: None,
-        aggression_threat: HashMap::new(),
-        threat_table: HashMap::new(),
-        bounty_isk: 1_000.0,
-        optimal_range: 10_000.0,
-        orbit_range: 5_000.0,
-        damage_vector: dmg,
-        entropic_cycles: 0,
-        drifter_overshield_hp: 0.0,
-        drifter_doomsday_fired: false,
-        web_speed_factor: 1.0,
-        web_range: 0.0,
-        scram_strength: 0.0,
-        scram_range: 0.0,
-        neut_amount: 0.0,
-        ecm_jammed: false,
-        remote_shield_rep: 0.0,
-        remote_armor_rep: 0.0,
-        remote_rep_range: 0.0,
-        tag_drop_type_id: None,
-        spawn_position: DVec3::ZERO,
-        sleeper_wh_class: 0,
-        custom_cargo_loot: None,
-    };
-    check_ext_field!(
-        |r: &mut CombatRuntimeState| {
-            r.npc_entities.insert(1, npc_st.clone());
-        },
-        |r: &mut CombatRuntimeState| r.npc_entities.clear()
-    );
-    check_ext_field!(
-        |r: &mut CombatRuntimeState| {
-            r.encounter_waves.insert(
-                1,
-                EncounterWaveDirector {
-                    encounter_id: 1,
-                    solar_system_id: 30_000_142,
-                    current_wave: 1,
-                    max_waves: 2,
-                    trigger_ball_id: 10,
-                    npc_type_id: 10_000,
-                    active_wave_ball_ids: vec![],
-                    completed: false,
-                    wave_npc_types: vec![],
-                    origin_position: DVec3::ZERO,
-                    next_wave_pending: false,
-                },
-            );
-        },
-        |r: &mut CombatRuntimeState| r.encounter_waves.clear()
-    );
-    check_ext_field!(
-        |r: &mut CombatRuntimeState| {
-            r.behavior_debugging_active.insert(1);
-        },
-        |r: &mut CombatRuntimeState| r.behavior_debugging_active.clear()
-    );
-    check_ext_field!(
-        |r: &mut CombatRuntimeState| {
-            r.destroyed_npc_cache.insert(1, npc_st.clone());
-        },
-        |r: &mut CombatRuntimeState| r.destroyed_npc_cache.clear()
-    );
-    check_ext_field!(
-        |r: &mut CombatRuntimeState| {
-            r.npc_scrambled_ships.entry(30_000_142).or_default().insert(1);
-        },
-        |r: &mut CombatRuntimeState| r.npc_scrambled_ships.clear()
-    );
-
-    // 2. `ext_runtime_hash`, `rehydrate_from_persisted_epochs`, and DB-owned B1 no-clobber checks
-    let mut rt_ext = CombatRuntimeState::default();
-    rt_ext
-        .npc_scrambled_ships
-        .insert(30_000_142, std::collections::HashSet::from([777]));
-    let p_ext = rt_ext.to_persisted();
-    let p_empty = CombatRuntimeState::default().to_persisted();
-    let h1 = CombatRuntimeState::ext_runtime_hash(&p_ext);
-    let h2 = CombatRuntimeState::ext_runtime_hash(&p_empty);
-    assert!(h1 != 0 && h1 != 1 && h2 != 1 && h1 != h2);
-
-    // `rehydrate_from_persisted_epochs`: triggers ext sync on initial load (synced_db_epoch==0),
-    // when force_full==true, or when ext_hash changes; skips ext sync when ext_hash matches.
-    let mut rt_rehyd = CombatRuntimeState::default();
-    rt_rehyd
-        .npc_scrambled_ships
-        .insert(99, std::collections::HashSet::from([100]));
-    rt_rehyd.synced_db_epoch = 0;
-    rt_rehyd.synced_ext_hash = h2;
-    rt_rehyd.rehydrate_from_persisted_epochs(&p_empty, 3, false);
-    assert!(rt_rehyd.npc_scrambled_ships.is_empty());
-
-    // When db_epoch > 0 and ext_hash matches -> ext NOT overwritten; force_full=true or ext_hash differs -> ext synced
-    rt_rehyd
-        .npc_scrambled_ships
-        .insert(99, std::collections::HashSet::from([100]));
-    rt_rehyd.rehydrate_from_persisted_epochs(&p_empty, 4, false);
-    assert!(rt_rehyd.npc_scrambled_ships.contains_key(&99));
-    rt_rehyd.rehydrate_from_persisted_epochs(&p_empty, 4, true);
-    assert!(rt_rehyd.npc_scrambled_ships.is_empty());
-    rt_rehyd.rehydrate_from_persisted_epochs(&p_ext, 5, false);
-    assert_eq!(
-        rt_rehyd.npc_scrambled_ships.get(&30_000_142),
-        Some(&std::collections::HashSet::from([777]))
-    );
-    assert!(!rt_rehyd.npc_scrambled_ships.contains_key(&99));
-
-    // `to_persisted_preserving` preserves DB-owned bounty ticks, destroyed IDs, and migrated G3s-1
-    // fields untouched, and `PersistedCombatExtendedPayload` never emits them into `extended_runtime_json`.
-    let mut db_owned = eve_db::PersistedCombatCrimewatchState::default();
-    db_owned.pending_bounty_ticks.insert((30_000_142, 11), 111.0);
-    db_owned.bounty_tick_next_flush_unix.insert((30_000_142, 11), 222);
-    db_owned.pending_bounty_tick_started_unix.insert((30_000_142, 11), 333);
-    db_owned.record_destroyed_item_id(1_897_080_352);
-    db_owned.aggression_assist_log.insert(
-        501,
-        vec![AssistLogEntry {
-            attacker_char_id: 2,
-            corporation_id: 3,
-            alliance_id: None,
-            ship_type_id: 587,
-            weapon_type_id: 482,
-            damage_done: 42.0,
-            is_ewar: false,
-            last_action_unix: 100,
-        }],
-    );
-    db_owned.clone_soldier_cooldown_until.insert(30_000_142, 444);
-    db_owned.bounty_credited_balls.insert(700_111);
-    db_owned.ci_sentry_deployed_systems.insert(30_000_142);
-    db_owned.container_lifetimes.insert(
-        900_001,
-        ContainerLifetimeEntry {
-            item_id: 900_001,
-            solar_system_id: 30_000_142,
-            type_id: 23,
-            owner_id: 2,
-            created_unix: 10,
-            lifetime_secs: 3600,
-            is_abandoned: false,
-        },
-    );
-    db_owned.authorized_shipping_storage.insert((900_002, 2));
-    let preserved = rt_ext.to_persisted_preserving(&db_owned);
-    assert_eq!(preserved.pending_bounty_ticks.get(&(30_000_142, 11)), Some(&111.0));
-    assert_eq!(preserved.bounty_tick_next_flush_unix.get(&(30_000_142, 11)), Some(&222));
-    assert_eq!(
-        preserved.pending_bounty_tick_started_unix.get(&(30_000_142, 11)),
-        Some(&333)
-    );
-    assert!(preserved.is_recently_destroyed_item_id(1_897_080_352));
-    assert_eq!(preserved.aggression_assist_log.get(&501).map(Vec::len), Some(1));
-    assert_eq!(preserved.clone_soldier_cooldown_until.get(&30_000_142), Some(&444));
-    assert!(preserved.bounty_credited_balls.contains(&700_111));
-    assert!(preserved.ci_sentry_deployed_systems.contains(&30_000_142));
-    assert_eq!(
-        preserved.container_lifetimes.get(&900_001).map(|e| e.lifetime_secs),
-        Some(3600)
-    );
-    assert!(preserved.authorized_shipping_storage.contains(&(900_002, 2)));
-    assert!(!preserved.extended_runtime_json.contains("pending_bounty_ticks"));
-    assert!(!preserved.extended_runtime_json.contains("bounty_tick_next_flush_unix"));
-    assert!(!preserved.extended_runtime_json.contains("pending_bounty_tick_started_unix"));
-    assert!(!preserved.extended_runtime_json.contains("recently_destroyed_item_ids"));
-    assert!(!preserved.extended_runtime_json.contains("aggression_assist_log"));
-    assert!(!preserved.extended_runtime_json.contains("clone_soldier_cooldown_until"));
-    assert!(!preserved.extended_runtime_json.contains("bounty_credited_balls"));
-    assert!(!preserved.extended_runtime_json.contains("ci_sentry_deployed_systems"));
-    assert!(!preserved.extended_runtime_json.contains("container_lifetimes"));
-    assert!(!preserved.extended_runtime_json.contains("authorized_shipping_storage"));
-    assert!(!preserved.extended_runtime_json.contains("sentry_gun_aggression"));
-
-    // 3. `sync_combat_runtime_from_db`, `flush_combat_runtime_to_db`, `with_mut_combat_runtime`, and `dispatch_combat_rpc`
     let (mut ctx, mut session, char_id, ship_id, sys_id) = make_fighter_ctx_and_session();
-    with_mut_combat_runtime(&ctx, |r| {
-        r.npc_scrambled_ships
-            .insert(30_000_144, std::collections::HashSet::from([250]));
-    });
-    assert_eq!(
-        with_combat_runtime(&ctx, |r| r.npc_scrambled_ships.get(&30_000_144).cloned()),
-        Some(std::collections::HashSet::from([250]))
-    );
-    // Explicit `&mut WorldStateSnapshot` runtime mutation inside `with_mut_snapshot` survives subsequent reads
-    ctx.db.with_mut_snapshot(|snap| {
-        with_mut_combat_runtime_in_snap(snap, |r| {
-            r.npc_scrambled_ships
-                .insert(30_000_145, std::collections::HashSet::from([550]));
-        });
-        snap.combat_crimewatch_state.disapproval_flags.insert(char_id, 44_444);
-        snap.combat_crimewatch_state.npc_timers.insert(char_id, 55_555);
-        snap.combat_crimewatch_state
-            .modified_system_securities
-            .insert(30_000_145, 0.55);
-    });
-    assert_eq!(char_disapproval_flag_until(&ctx, char_id), Some(44_444));
-    assert_eq!(
-        with_combat_runtime(&ctx, |r| r.npc_scrambled_ships.get(&30_000_145).cloned()),
-        Some(std::collections::HashSet::from([550]))
-    );
-    flush_combat_runtime_to_db(&ctx);
-    ctx.db.with_snapshot(|snap| {
-        assert_eq!(snap.combat_crimewatch_state.disapproval_flags.get(&char_id), Some(&44_444));
-        assert_eq!(snap.combat_crimewatch_state.npc_timers.get(&char_id), Some(&55_555));
-        assert_eq!(
-            snap.combat_crimewatch_state
-                .modified_system_securities
-                .get(&30_000_145),
-            Some(&0.55)
-        );
-    });
 
     // dispatch_combat_rpc notification forwarding: pre_seq filter (`seq_id > pre_seq`) & `!live_notify_listener`
     let _ = ctx.db.acquire_online_lock(
@@ -1663,7 +1230,7 @@ async fn has_extended_runtime_state_fields_epoch_sync_and_sig_radius_mutants() {
 }
 
 #[test]
-fn in_snap_combat_mutations_survive_subsequent_reads_and_roll_back_cleanly_on_abort() {
+fn world_and_npc_runtime_mutations_commit_and_aborted_tx_leaves_store_unchanged() {
     let (ctx, _session, char_id, _ship_id, _sys_id) = make_fighter_ctx_and_session();
     let victim_id = char_id + 1;
     ctx.db.with_mut_snapshot(|snap| {
@@ -1673,7 +1240,6 @@ fn in_snap_combat_mutations_survive_subsequent_reads_and_roll_back_cleanly_on_ab
         snap.characters.insert(victim_id, victim);
         snap.combat_crimewatch_state.player_bounty_pool.insert(victim_id, 500_000.0);
     });
-    // Sync baseline before testing in-tx mutations
     assert_eq!(
         ctx.db.with_snapshot(|snap| snap
             .combat_crimewatch_state
@@ -1683,23 +1249,24 @@ fn in_snap_combat_mutations_survive_subsequent_reads_and_roll_back_cleanly_on_ab
         Some(500_000.0)
     );
 
-    // 1. Committed `with_mut_snapshot` mutations survive subsequent DB reads
+    // 1. Combined `with_mut_world_and_npc_runtime` commits both world DB and NPC runtime store atomically.
     let kr_commit = 880_001i64;
-    let commit_res = ctx.db.try_with_mut_snapshot(|snap| -> Result<f64, String> {
-        with_mut_combat_runtime_in_snap(snap, |rt| {
+    let claimed = crate::services::npc_runtime_store::with_mut_world_and_npc_runtime(
+        &ctx.db,
+        &ctx.systems.npc_runtime_lock(),
+        |snap, rt| {
             rt.npc_scrambled_ships
                 .insert(30_000_199, std::collections::HashSet::from([330]));
-        });
-        snap.combat_crimewatch_state
-            .modified_system_securities
-            .insert(30_000_199, 0.33);
-        create_kill_right_in_snap(snap, kr_commit, char_id, victim_id, 0.0, 9_999_999);
-        let (claimed, _) = claim_player_bounty_on_kill_in_snap(snap, &ctx.sde, char_id, victim_id, 587);
-        Ok(claimed)
-    });
-    let claimed = commit_res.expect("commit succeeds");
+            snap.combat_crimewatch_state
+                .modified_system_securities
+                .insert(30_000_199, 0.33);
+            create_kill_right_in_snap(snap, kr_commit, char_id, victim_id, 0.0, 9_999_999);
+            let (claimed, _) = claim_player_bounty_on_kill_in_snap(snap, &ctx.sde, char_id, victim_id, 587);
+            claimed
+        },
+    );
     assert!(claimed > 0.0);
-    with_combat_runtime(&ctx, |rt| {
+    crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
         assert_eq!(
             rt.npc_scrambled_ships.get(&30_000_199).cloned(),
             Some(std::collections::HashSet::from([330]))
@@ -1713,17 +1280,11 @@ fn in_snap_combat_mutations_survive_subsequent_reads_and_roll_back_cleanly_on_ab
         assert_eq!(cw.bounty_hunter_claimed.get(&char_id).copied(), Some(claimed));
     });
 
-    // 2. Aborted `try_with_mut_snapshot` (`Err`) rolls back DB and leaves runtime reads untouched
+    // 2. Aborted `try_with_mut_snapshot` (`Err`) rolls back DB and skips post-commit NPC runtime mutation (R4b/S-8).
     let pool_before = ctx
         .db
         .with_snapshot(|snap| snap.combat_crimewatch_state.player_bounty_pool[&victim_id]);
-    let abort_err = ctx.db.try_with_mut_snapshot(|snap| -> Result<(), String> {
-        with_mut_combat_runtime_in_snap(snap, |rt| {
-            rt.npc_scrambled_ships
-                .insert(30_000_199, std::collections::HashSet::from([990]));
-            rt.npc_scrambled_ships
-                .insert(30_000_200, std::collections::HashSet::from([110]));
-        });
+    let abort_err = ctx.db.try_with_mut_snapshot(|snap| -> Result<Vec<u32>, String> {
         snap.combat_crimewatch_state
             .modified_system_securities
             .insert(30_000_199, 0.99);
@@ -1735,8 +1296,16 @@ fn in_snap_combat_mutations_survive_subsequent_reads_and_roll_back_cleanly_on_ab
         let _ = gm_admin_bounty_reimburse_in_snap(snap, victim_id);
         Err("simulated tx abort".to_string())
     });
-    assert_eq!(abort_err, Err("simulated tx abort".to_string()));
-    with_combat_runtime(&ctx, |rt| {
+    if let Ok(systems) = abort_err {
+        crate::services::npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
+            for sid in systems {
+                rt.npc_scrambled_ships.insert(sid, std::collections::HashSet::from([990]));
+            }
+        });
+    } else {
+        assert_eq!(abort_err, Err("simulated tx abort".to_string()));
+    }
+    crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
         assert_eq!(
             rt.npc_scrambled_ships.get(&30_000_199).cloned(),
             Some(std::collections::HashSet::from([330]))
@@ -1752,437 +1321,21 @@ fn in_snap_combat_mutations_survive_subsequent_reads_and_roll_back_cleanly_on_ab
         assert!((cw.player_bounty_pool[&victim_id] - pool_before).abs() < 1e-6);
     });
 
-    // 3. Panic inside `with_mut_snapshot` / `with_mut_combat_runtime` rolls back both DB and runtime
+    // 3. Panic inside `with_mut_snapshot` rolls back DB and leaves NPC runtime untouched.
     let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        with_mut_combat_runtime(&ctx, |rt| {
-            rt.npc_scrambled_ships
-                .insert(30_000_201, std::collections::HashSet::from([500]));
-            panic!("simulated runtime closure panic");
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.combat_crimewatch_state
+                .modified_system_securities
+                .insert(30_000_201, 0.77);
+            panic!("simulated db tx panic");
         });
     }));
     assert!(panic_res.is_err());
-    with_combat_runtime(&ctx, |rt| {
+    ctx.db.with_snapshot(|s| {
+        assert!(!s.combat_crimewatch_state.modified_system_securities.contains_key(&30_000_201));
+    });
+    crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
         assert!(!rt.npc_scrambled_ships.contains_key(&30_000_201));
     });
 }
-
-#[test]
-fn rehydrate_and_flush_reject_stale_snapshot_when_combat_state_epoch_advances_concurrently() {
-    let (ctx, _session, char_id, _ship_id, sys_id) = make_fighter_ctx_and_session();
-    let victim_id = char_id + 2;
-
-    ctx.db.with_mut_snapshot(|snap| {
-        snap.combat_crimewatch_state
-            .disapproval_flags
-            .insert(victim_id, 100_000);
-        with_mut_combat_runtime_in_snap(snap, |rt| {
-            rt.npc_scrambled_ships
-                .insert(sys_id, std::collections::HashSet::from([100_000]));
-        });
-    });
-    assert_eq!(
-        with_combat_runtime(&ctx, |rt| rt.npc_scrambled_ships.get(&sys_id).cloned()),
-        Some(std::collections::HashSet::from([100_000]))
-    );
-    let epoch_e1 = ctx.db.combat_state_epoch();
-
-    // Force mismatch so rehydrate takes a snapshot; between snapshot read and lock write, simulate concurrent writer S2/E2.
-    {
-        let mut guard = ctx.combat_ephemeral.write().unwrap();
-        guard.synced_db_epoch = epoch_e1.wrapping_sub(1);
-    }
-    let mut injected = false;
-    rehydrate_combat_runtime_with_hook(&ctx, true, || {
-        if !injected {
-            injected = true;
-            ctx.db.with_mut_snapshot(|snap| {
-                snap.combat_crimewatch_state
-                    .disapproval_flags
-                    .insert(victim_id, 999_000);
-                with_mut_combat_runtime_in_snap(snap, |rt| {
-                    rt.npc_scrambled_ships
-                        .insert(sys_id, std::collections::HashSet::from([999_000]));
-                });
-            });
-        }
-    });
-    assert!(injected);
-    let epoch_e2 = ctx.db.combat_state_epoch();
-    assert_ne!(epoch_e2, epoch_e1);
-    {
-        let guard = ctx.combat_ephemeral.read().unwrap();
-        assert_eq!(guard.synced_db_epoch, epoch_e2);
-        assert_eq!(
-            guard.npc_scrambled_ships.get(&sys_id).cloned(),
-            Some(std::collections::HashSet::from([999_000]))
-        );
-    }
-    assert_eq!(char_disapproval_flag_until(&ctx, victim_id), Some(999_000));
-
-    // Flush path 1: concurrent DB commit between snapshot check and epoch stamp refuses stale stamp & rehydrates.
-    let mut flush_injected = false;
-    flush_combat_runtime_to_db_with_hooks(
-        &ctx,
-        || {},
-        || {
-            if !flush_injected {
-                flush_injected = true;
-                ctx.db.with_mut_snapshot(|snap| {
-                    snap.combat_crimewatch_state
-                        .disapproval_flags
-                        .insert(victim_id, 1_500_000);
-                    with_mut_combat_runtime_in_snap(snap, |rt| {
-                        rt.npc_scrambled_ships
-                            .insert(sys_id, std::collections::HashSet::from([1_500_000]));
-                    });
-                });
-            }
-        },
-    );
-    assert!(flush_injected);
-    let epoch_e3 = ctx.db.combat_state_epoch();
-    assert_ne!(epoch_e3, epoch_e2);
-    {
-        let guard = ctx.combat_ephemeral.read().unwrap();
-        assert_eq!(guard.synced_db_epoch, epoch_e3);
-        assert_eq!(
-            guard.npc_scrambled_ships.get(&sys_id).cloned(),
-            Some(std::collections::HashSet::from([1_500_000]))
-        );
-    }
-    assert_eq!(
-        ctx.db.with_snapshot(|s| s.combat_crimewatch_state.disapproval_flags.get(&victim_id).copied()),
-        Some(1_500_000)
-    );
-
-    // Flush path 2: concurrent DB commit inside the already_matches read loop forces retry & preserves newer DB state.
-    let mut read_injected = false;
-    flush_combat_runtime_to_db_with_hooks(
-        &ctx,
-        || {
-            if !read_injected {
-                read_injected = true;
-                ctx.db.with_mut_snapshot(|snap| {
-                    snap.combat_crimewatch_state
-                        .disapproval_flags
-                        .insert(victim_id, 2_250_000);
-                    with_mut_combat_runtime_in_snap(snap, |rt| {
-                        rt.npc_scrambled_ships
-                            .insert(sys_id, std::collections::HashSet::from([2_250_000]));
-                    });
-                });
-            }
-        },
-        || {},
-    );
-    assert!(read_injected);
-    let epoch_e4 = ctx.db.combat_state_epoch();
-    assert_ne!(epoch_e4, epoch_e3);
-    assert_eq!(
-        ctx.db.with_snapshot(|s| s.combat_crimewatch_state.disapproval_flags.get(&victim_id).copied()),
-        Some(2_250_000)
-    );
-    {
-        let guard = ctx.combat_ephemeral.read().unwrap();
-        assert_eq!(guard.synced_db_epoch, epoch_e4);
-        assert_eq!(
-            guard.npc_scrambled_ships.get(&sys_id).cloned(),
-            Some(std::collections::HashSet::from([2_250_000]))
-        );
-    }
-}
-
-#[test]
-fn flush_merges_dirty_extended_state_with_prior_in_snap_commit_without_clobbering_db() {
-    let (ctx, _session, char_id, ship_id, sys_a) = make_fighter_ctx_and_session();
-    let sys_b = sys_a + 1;
-    let victim_id = char_id + 10;
-    let victim_concurrent = char_id + 11;
-
-    // Establish baseline synced runtime state.
-    with_combat_runtime(&ctx, |_| {});
-
-    // 1. Prior `_in_snap` commit modifies DB-owned (`player_bounty_pool`, `safety_levels`, `drone_settings`, `npc_timers`,
-    // `crimewatch_timer_states`, `crimewatch_timer_triggered_at`, `npc_sec_gain_intervals`, `disapproval_flags`,
-    // `sec_status_transactions`, `modified_system_securities[&sys_a]`, `clone_soldier_cooldown_until[&sys_a]`,
-    // `bounty_credited_balls`, `aggression_assist_log`) and extended (`npc_scrambled_ships[&sys_a]`)
-    // directly in DB without touching `combat_ephemeral`.
-    ctx.db.with_mut_snapshot(|snap| {
-        set_char_safety_level_in_snap(snap, victim_id, SafetyLevel::Yellow);
-        let cw = snap.combat_crimewatch_state.as_inner_mut();
-        cw.drone_settings.insert(victim_id, (false, true));
-        cw.npc_timers.insert(victim_id, 1_700_000_500);
-        cw.disapproval_flags.insert(victim_id, 500_000);
-        cw.sec_status_transactions.insert(
-            victim_id,
-            vec![SecStatusTransaction {
-                timestamp_unix: 1_700_000_100,
-                old_sec: 1.0,
-                new_sec: 0.9,
-                delta: -0.1,
-                reason: "Illegal Ship Aggression".into(),
-                solar_system_id: sys_a,
-                event_type_id: 379,
-                other_owner_id: Some(char_id),
-                other_type_id: None,
-            }],
-        );
-        cw.crimewatch_timer_states
-            .insert(victim_id, (101, 201, 401, 300, 500));
-        cw.crimewatch_timer_triggered_at
-            .insert(victim_id, [1_700_000_000, 0, 0, 0, 0]);
-        cw.npc_sec_gain_intervals
-            .insert((victim_id, 5), (1_700_000_100, 125_000.0));
-        cw.player_bounty_pool.insert(victim_id, 500_000.0);
-        cw.modified_system_securities.insert(sys_a, 0.4);
-        cw.pending_bounty_ticks.insert((sys_a, victim_id), 125_000.0);
-        cw.bounty_tick_next_flush_unix
-            .insert((sys_a, victim_id), 1_700_001_200);
-        cw.pending_bounty_tick_started_unix
-            .insert((sys_a, victim_id), 1_700_000_000);
-        cw.record_destroyed_item_id(998_877);
-        cw.clone_soldier_cooldown_until.insert(sys_a, 400);
-        cw.bounty_credited_balls.insert(700_333);
-        cw.aggression_assist_log.insert(
-            ship_id,
-            vec![AssistLogEntry {
-                attacker_char_id: char_id,
-                corporation_id: 98_000_001,
-                alliance_id: None,
-                ship_type_id: 587,
-                weapon_type_id: 482,
-                damage_done: 75.0,
-                is_ewar: false,
-                last_action_unix: 1_700_000_200,
-            }],
-        );
-        with_mut_combat_runtime_in_snap(snap, |rt| {
-            rt.npc_scrambled_ships
-                .insert(sys_a, std::collections::HashSet::from([400]));
-        });
-    });
-
-    // 2. Dirty extended runtime edits arrive in `combat_ephemeral` (same map disjoint key `sys_b`,
-    // plus another extended field `behavior_debugging_active`).
-    {
-        let mut guard = ctx.combat_ephemeral.write().unwrap();
-        guard
-            .npc_scrambled_ships
-            .insert(sys_b, std::collections::HashSet::from([250]));
-        guard.behavior_debugging_active.insert(ship_id);
-    }
-
-    // 3. Concurrent `_in_snap` commit firing during flush (no read-to-write TOCTOU window!).
-    let mut hook_injected = false;
-    flush_combat_runtime_to_db_with_hooks(
-        &ctx,
-        || {
-            if !hook_injected {
-                hook_injected = true;
-                ctx.db.with_mut_snapshot(|snap| {
-                    set_char_safety_level_in_snap(snap, victim_concurrent, SafetyLevel::Red);
-                    let cw = snap.combat_crimewatch_state.as_inner_mut();
-                    cw.player_bounty_pool
-                        .insert(victim_concurrent, 900_000.0);
-                    cw.disapproval_flags
-                        .insert(victim_concurrent, 900_000);
-                    cw.ci_sentry_deployed_systems.insert(sys_a);
-                    with_mut_combat_runtime_in_snap(snap, |rt| {
-                        rt.behavior_debugging_active.insert(i64::from(sys_a));
-                    });
-                });
-            }
-        },
-        || {},
-    );
-    assert!(hook_injected);
-
-    // 4. Both RAM and persisted DB must retain ALL prior + concurrent `_in_snap` DB fields AND dirty RAM edits.
-    assert_eq!(char_safety_level(&ctx, victim_id), Some(SafetyLevel::Yellow));
-    assert_eq!(
-        char_safety_level(&ctx, victim_concurrent),
-        Some(SafetyLevel::Red)
-    );
-    assert_eq!(char_disapproval_flag_until(&ctx, victim_id), Some(500_000));
-    assert_eq!(
-        char_disapproval_flag_until(&ctx, victim_concurrent),
-        Some(900_000)
-    );
-    with_combat_runtime(&ctx, |rt| {
-        assert_eq!(
-            rt.npc_scrambled_ships.get(&sys_a).cloned(),
-            Some(std::collections::HashSet::from([400]))
-        );
-        assert_eq!(
-            rt.npc_scrambled_ships.get(&sys_b).cloned(),
-            Some(std::collections::HashSet::from([250]))
-        );
-        assert!(rt.behavior_debugging_active.contains(&i64::from(sys_a)));
-        assert!(rt.behavior_debugging_active.contains(&ship_id));
-    });
-    let persisted = ctx
-        .db
-        .with_snapshot(|s| s.combat_crimewatch_state.as_inner().clone());
-    assert_eq!(persisted.drone_settings.get(&victim_id).copied(), Some((false, true)));
-    assert_eq!(persisted.npc_timers.get(&victim_id).copied(), Some(1_700_000_500));
-    assert_eq!(
-        persisted.crimewatch_timer_states.get(&victim_id).copied(),
-        Some((101, 201, 401, 300, 500))
-    );
-    assert_eq!(
-        persisted.crimewatch_timer_triggered_at.get(&victim_id).copied(),
-        Some([1_700_000_000, 0, 0, 0, 0])
-    );
-    assert_eq!(
-        persisted.npc_sec_gain_intervals.get(&(victim_id, 5)).copied(),
-        Some((1_700_000_100, 125_000.0))
-    );
-    assert_eq!(
-        persisted.player_bounty_pool.get(&victim_id).copied(),
-        Some(500_000.0)
-    );
-    assert_eq!(
-        persisted.player_bounty_pool.get(&victim_concurrent).copied(),
-        Some(900_000.0)
-    );
-    assert_eq!(
-        persisted.disapproval_flags.get(&victim_id).copied(),
-        Some(500_000)
-    );
-    assert_eq!(
-        persisted.disapproval_flags.get(&victim_concurrent).copied(),
-        Some(900_000)
-    );
-    assert_eq!(
-        persisted.sec_status_transactions.get(&victim_id).map(Vec::len),
-        Some(1)
-    );
-    assert_eq!(persisted.modified_system_securities.get(&sys_a).copied(), Some(0.4));
-    assert_eq!(
-        persisted.pending_bounty_ticks.get(&(sys_a, victim_id)).copied(),
-        Some(125_000.0)
-    );
-    assert_eq!(
-        persisted
-            .bounty_tick_next_flush_unix
-            .get(&(sys_a, victim_id))
-            .copied(),
-        Some(1_700_001_200)
-    );
-    assert_eq!(
-        persisted
-            .pending_bounty_tick_started_unix
-            .get(&(sys_a, victim_id))
-            .copied(),
-        Some(1_700_000_000)
-    );
-    assert!(persisted.is_recently_destroyed_item_id(998_877));
-    assert_eq!(
-        persisted.clone_soldier_cooldown_until.get(&sys_a).copied(),
-        Some(400)
-    );
-    assert!(persisted.bounty_credited_balls.contains(&700_333));
-    assert_eq!(
-        persisted
-            .aggression_assist_log
-            .get(&ship_id)
-            .map(Vec::len),
-        Some(1)
-    );
-    assert!(persisted.ci_sentry_deployed_systems.contains(&sys_a));
-    assert!(!persisted.extended_runtime_json.contains("pending_bounty_ticks"));
-    assert!(!persisted.extended_runtime_json.contains("recently_destroyed_item_ids"));
-    assert!(!persisted.extended_runtime_json.contains("aggression_assist_log"));
-    assert!(!persisted.extended_runtime_json.contains("clone_soldier_cooldown_until"));
-    assert!(!persisted.extended_runtime_json.contains("bounty_credited_balls"));
-    assert!(!persisted.extended_runtime_json.contains("ci_sentry_deployed_systems"));
-    assert!(!persisted.extended_runtime_json.contains("self_destruct_countdowns"));
-    assert!(!persisted.extended_runtime_json.contains("self_destruct_generations"));
-    assert!(!persisted.extended_runtime_json.contains("self_destruct_sim_remaining_secs"));
-    let mut decoded = CombatRuntimeState::default();
-    decoded.sync_from_persisted(&persisted);
-    assert_eq!(
-        decoded.npc_scrambled_ships.get(&sys_a).cloned(),
-        Some(std::collections::HashSet::from([400]))
-    );
-    assert_eq!(
-        decoded.npc_scrambled_ships.get(&sys_b).cloned(),
-        Some(std::collections::HashSet::from([250]))
-    );
-    assert!(decoded.behavior_debugging_active.contains(&i64::from(sys_a)));
-    assert!(decoded.behavior_debugging_active.contains(&ship_id));
-}
-
-#[test]
-fn crimewatch_states_epoch_bump_preserves_unpersisted_core_mutation_in_combat_ephemeral() {
-    let (ctx, _session, char_id, _ship_id, sys_id) = make_fighter_ctx_and_session();
-    let victim_id = char_id + 20;
-    let unpersisted_sys = sys_id + 57;
-
-    with_combat_runtime(&ctx, |_| {});
-    let cw_ep0 = ctx.db.combat_state_epoch();
-    let rt_ep0 = ctx.db.combat_runtime_epoch();
-
-    // Unpersisted mutation in RAM (`npc_scrambled_ships`).
-    {
-        let mut guard = ctx.combat_ephemeral.write().unwrap();
-        guard
-            .npc_scrambled_ships
-            .insert(unpersisted_sys, std::collections::HashSet::from([777_000]));
-    }
-
-    // Unrelated commits to `crimewatch_states` and `crimewatch_aggressions` bump `combat_state_epoch`,
-    // while `combat_runtime_epoch` stays unchanged.
-    ctx.db.with_mut_snapshot(|snap| {
-        snap.crimewatch_states.insert(
-            char_id,
-            eve_db::PersistedCrimeWatchState {
-                character_id: char_id,
-                weapon_timer_until_unix: 12_345,
-                ..Default::default()
-            },
-        );
-        snap.crimewatch_aggressions.insert(
-            (char_id, victim_id),
-            eve_db::PersistedAggressionRecord {
-                aggressor_char_id: char_id,
-                victim_char_id: victim_id,
-                system_id: 30_000_142,
-                started_unix: 10_000,
-                expires_unix: 12_345,
-                is_legal: true,
-                is_pod: false,
-            },
-        );
-    });
-    assert!(ctx.db.combat_state_epoch() > cw_ep0);
-    assert_eq!(ctx.db.combat_runtime_epoch(), rt_ep0);
-
-    // Reading via `with_combat_runtime` or flushing must NOT drop the unpersisted edits.
-    with_combat_runtime(&ctx, |rt| {
-        assert_eq!(
-            rt.npc_scrambled_ships.get(&unpersisted_sys).cloned(),
-            Some(std::collections::HashSet::from([777_000]))
-        );
-    });
-    rehydrate_combat_runtime_with_hook(&ctx, false, || {});
-    flush_combat_runtime_to_db(&ctx);
-
-    with_combat_runtime(&ctx, |rt| {
-        assert_eq!(
-            rt.npc_scrambled_ships.get(&unpersisted_sys).cloned(),
-            Some(std::collections::HashSet::from([777_000]))
-        );
-    });
-    let mut restored = CombatRuntimeState::default();
-    ctx.db.with_snapshot(|s| {
-        restored.sync_from_persisted(&s.combat_crimewatch_state);
-    });
-    assert_eq!(
-        restored.npc_scrambled_ships.get(&unpersisted_sys).cloned(),
-        Some(std::collections::HashSet::from([777_000]))
-    );
-}
-
-
 

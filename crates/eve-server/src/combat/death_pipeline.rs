@@ -4,6 +4,7 @@
 
 use crate::router::notify_registry::{BallparkScene, OnDroneControlLost, OnDroneStateChange};
 use crate::router::{NotificationTarget, ServerContext};
+use crate::services::npc_runtime_store;
 use eve_db::{InventoryFlag, InventoryItemRecord, KillmailRecord};
 use eve_destiny::{Ball, MovementMode, SlimItemMeta};
 use glam::DVec3;
@@ -1733,23 +1734,22 @@ pub fn on_ball_destroyed_sync(
     }
 
     // 2. Extended NPC entity
-    let removed_ext_npc = if crate::services::combat_crimewatch::with_combat_runtime(ctx, |rt| {
-        rt.npc_entities.contains_key(&ball_id)
-    }) {
-        crate::services::combat_crimewatch::with_mut_combat_runtime_tx_locks(
-            &ctx.db,
-            &*ctx.combat_ephemeral,
-            |snap, rt| {
-                let removed = rt.npc_entities.remove(&ball_id);
-                if removed.is_some() {
-                    snap.combat_crimewatch_state.record_destroyed_item_id(ball_id);
-                }
-                removed
-            },
-        )
-    } else {
-        None
-    };
+    let removed_ext_npc =
+        if crate::services::combat_crimewatch::has_extended_npc_any_system(ctx, ball_id) {
+            npc_runtime_store::with_mut_world_and_npc_runtime(
+                &ctx.db,
+                &ctx.systems.npc_runtime_lock(),
+                |snap, rt| {
+                    let removed = rt.remove_npc_entity(ball_id);
+                    if removed.is_some() {
+                        snap.combat_crimewatch_state.record_destroyed_item_id(ball_id);
+                    }
+                    removed
+                },
+            )
+        } else {
+            None
+        };
     crate::combat::npc_ai_weapons_loot::clear_extended_npc_weapon_runtime(ctx, sys_id, &[ball_id]);
     if let Some(ref ext_npc) = removed_ext_npc {
         if ext_npc.solar_system_id != sys_id {
@@ -1815,9 +1815,7 @@ pub fn on_ball_destroyed_sync(
         let now_unix = ctx.now_unix();
         let direct_player_killer = resolved_killer_opt.filter(|&k| {
             k >= 90_000_000
-                && !crate::services::combat_crimewatch::with_combat_runtime(ctx, |rt| {
-                    rt.npc_entities.contains_key(&k)
-                })
+                && !crate::services::combat_crimewatch::has_extended_npc_any_system(ctx, k)
         });
         let final_blow_id = direct_player_killer.unwrap_or_else(|| {
             ctx.db

@@ -1,7 +1,7 @@
 //! Daily downtime wreck/mission maintenance (`feat:lifecycle.wreck-downtime`, `feat:lifecycle.mission-downtime-respawn`).
 
 use crate::router::ServerContext;
-use crate::services::combat_crimewatch::with_mut_combat_runtime;
+use crate::services::npc_runtime_store;
 use glam::DVec3;
 
 /// Daily downtime maintenance: purges stale NPC wrecks (`feat:lifecycle.wreck-downtime`)
@@ -67,12 +67,12 @@ pub fn cleanup_npc_wrecks_and_reset_missions_on_downtime(ctx: &ServerContext) ->
 
     let wrecks_removed_count = removed_wreck_balls.len();
     if !removed_wreck_balls.is_empty() || !removed_mission_npcs.is_empty() {
-        with_mut_combat_runtime(ctx, |rt| {
+        npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
             for &(_, wid) in &removed_wreck_balls {
-                rt.npc_entities.remove(&wid);
+                rt.remove_npc_entity(wid);
             }
             for &(_, bid) in &removed_mission_npcs {
-                rt.npc_entities.remove(&bid);
+                rt.remove_npc_entity(bid);
             }
         });
     }

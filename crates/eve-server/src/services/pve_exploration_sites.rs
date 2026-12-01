@@ -15,8 +15,9 @@ use eve_sde::{InvType, SdeRegistry};
 use crate::router::ServerContext;
 use crate::services::combat_crimewatch::{
     insert_extended_npcs, insert_extended_npcs_with_locks, remove_extended_npcs_with_locks,
-    CombatRuntimeState, ExtendedNpcEntity,
+    ExtendedNpcEntity,
 };
+use crate::services::npc_runtime_store::NpcRuntimeLock;
 use crate::services::pve_exploration::{
     drop_site_loot_into_space, drop_site_loot_into_space_core,
     expire_and_prune_site_in_reg, finalize_expired_site_prune_core, find_site_by_canonical_id,
@@ -453,7 +454,7 @@ pub(crate) struct PreparedSleeperWavePlan {
 }
 
 /// Allocates and builds one Sleeper wave (plus wave-1 sentry tower) inside an open
-/// `WorldStateSnapshot` transaction without touching `Ballpark` or `CombatRuntimeState`.
+/// `WorldStateSnapshot` transaction without touching `Ballpark` or `NpcRuntimeState`.
 pub(crate) fn plan_sleeper_wave_in_snap(
     sde: &SdeRegistry,
     snap: &mut eve_db::WorldStateSnapshot,
@@ -506,8 +507,7 @@ pub(crate) fn plan_sleeper_wave_in_snap(
 /// Materializes prepared Sleeper wave balls into `target` and registers combat entities (`BF-06`).
 pub(crate) fn spawn_prepared_sleeper_waves_in_activation(
     target: &mut super::pve_content_providers::ActivationBallSink<'_, '_>,
-    db: &Arc<WorldRepository>,
-    combat_ephemeral: &dyn AnyRwLock<CombatRuntimeState>,
+    npc_runtime: &NpcRuntimeLock,
     waves: Vec<PreparedSleeperWavePlan>,
 ) {
     if waves.is_empty() {
@@ -525,7 +525,7 @@ pub(crate) fn spawn_prepared_sleeper_waves_in_activation(
         all_entities.extend(plan.entities);
     }
     if !all_entities.is_empty() {
-        insert_extended_npcs_with_locks(db, combat_ephemeral, target.solar_system_id(), all_entities);
+        insert_extended_npcs_with_locks(npc_runtime, target.solar_system_id(), all_entities);
     }
 }
 
@@ -564,7 +564,7 @@ pub async fn spawn_sleeper_wave_core(
     systems: &Arc<SystemRegistry>,
     db: &Arc<WorldRepository>,
     sde: &Arc<SdeRegistry>,
-    combat_ephemeral: &dyn AnyRwLock<CombatRuntimeState>,
+    npc_runtime: &NpcRuntimeLock,
     solar_system_id: SolarSystemId,
     wh_class: u8,
     wave: u8,
@@ -588,14 +588,14 @@ pub async fn spawn_sleeper_wave_core(
         ball_ids.push(bid);
     }
     if !entities.is_empty() {
-        insert_extended_npcs_with_locks(db, combat_ephemeral, solar_system_id, entities);
+        insert_extended_npcs_with_locks(npc_runtime, solar_system_id, entities);
     }
     if wave == 1 {
         let sentry_bid = crate::services::wormhole_pve_escalations::spawn_sleeper_sentry_tower_for_class(
             systems,
             db,
             sde,
-            combat_ephemeral,
+            npc_runtime,
             solar_system_id,
             wh_class,
             center,
@@ -616,7 +616,7 @@ pub async fn spawn_sleeper_wave_in_system(
     wave: u8,
     center: DVec3,
 ) -> Vec<i64> {
-    spawn_sleeper_wave_core(&ctx.systems, &ctx.db, &ctx.sde, &ctx.combat_ephemeral, solar_system_id, wh_class, wave, center).await
+    spawn_sleeper_wave_core(&ctx.systems, &ctx.db, &ctx.sde, &ctx.systems.npc_runtime_lock(), solar_system_id, wh_class, wave, center).await
 }
 
 /// Drops a Sleeper wreck holding SDE Blue Loot when a Sleeper is destroyed by in-space damage
@@ -820,8 +820,7 @@ fn claim_wave_transition_in_reg(
 
 async fn cleanup_unclaimed_wave_balls(
     systems: &Arc<SystemRegistry>,
-    db: &Arc<WorldRepository>,
-    combat_ephemeral: &dyn AnyRwLock<CombatRuntimeState>,
+    npc_runtime: &NpcRuntimeLock,
     solar_system_id: SolarSystemId,
     balls: &[i64],
     remove_from_combat_rt: bool,
@@ -835,7 +834,7 @@ async fn cleanup_unclaimed_wave_balls(
         }
     }
     if remove_from_combat_rt {
-        remove_extended_npcs_with_locks(db, combat_ephemeral, solar_system_id, balls);
+        remove_extended_npcs_with_locks(npc_runtime, solar_system_id, balls);
     }
 }
 
@@ -854,7 +853,7 @@ pub async fn handle_pve_site_npc_destruction_core(
     db: &Arc<WorldRepository>,
     sde: &Arc<SdeRegistry>,
     rng: &Arc<crate::rng::MechanicRng>,
-    combat_ephemeral: &dyn AnyRwLock<CombatRuntimeState>,
+    npc_runtime: &NpcRuntimeLock,
     solar_system_id: SolarSystemId,
     npc_ball_id: i64,
     killer_char_id: i64,
@@ -865,7 +864,7 @@ pub async fn handle_pve_site_npc_destruction_core(
         db,
         sde,
         rng,
-        combat_ephemeral,
+        npc_runtime,
         solar_system_id,
         npc_ball_id,
         killer_char_id,
@@ -879,7 +878,7 @@ async fn handle_pve_site_npc_destruction_core_inner(
     db: &Arc<WorldRepository>,
     sde: &Arc<SdeRegistry>,
     rng: &Arc<crate::rng::MechanicRng>,
-    combat_ephemeral: &dyn AnyRwLock<CombatRuntimeState>,
+    npc_runtime: &NpcRuntimeLock,
     solar_system_id: SolarSystemId,
     npc_ball_id: i64,
     killer_char_id: i64,
@@ -1048,7 +1047,7 @@ async fn handle_pve_site_npc_destruction_core_inner(
         if was_wave_trigger && current_wave < total_waves {
             let next_wave = current_wave + 1;
             let new_ids = Box::pin(spawn_sleeper_wave_core(
-                systems, db, sde, combat_ephemeral, solar_system_id, wh, next_wave, DVec3::from_array(pos),
+                systems, db, sde, npc_runtime, solar_system_id, wh, next_wave, DVec3::from_array(pos),
             )).await;
             let claimed = claim_wave_transition_in_reg(
                 db,
@@ -1061,7 +1060,7 @@ async fn handle_pve_site_npc_destruction_core_inner(
             );
             if !claimed {
                 Box::pin(cleanup_unclaimed_wave_balls(
-                    systems, db, combat_ephemeral, solar_system_id, &new_ids, true,
+                    systems, npc_runtime, solar_system_id, &new_ids, true,
                 )).await;
             }
             drop(spawn_guard);
@@ -1083,7 +1082,7 @@ async fn handle_pve_site_npc_destruction_core_inner(
         if let Some(wh) = sleeper_class {
             let next_wave = current_wave + 1;
             let spawned_ids = Box::pin(spawn_sleeper_wave_core(
-                systems, db, sde, combat_ephemeral, solar_system_id, wh, next_wave, DVec3::from_array(pos),
+                systems, db, sde, npc_runtime, solar_system_id, wh, next_wave, DVec3::from_array(pos),
             )).await;
             let claimed = claim_wave_transition_in_reg(
                 db,
@@ -1096,7 +1095,7 @@ async fn handle_pve_site_npc_destruction_core_inner(
             );
             if !claimed {
                 Box::pin(cleanup_unclaimed_wave_balls(
-                    systems, db, combat_ephemeral, solar_system_id, &spawned_ids, true,
+                    systems, npc_runtime, solar_system_id, &spawned_ids, true,
                 )).await;
             }
             drop(spawn_guard);
@@ -1195,7 +1194,7 @@ async fn handle_pve_site_npc_destruction_core_inner(
                 && matches!(site_category.as_str(), "WormholeCombat" | "Data" | "Relic")
             {
                 let _ = Box::pin(crate::services::wormhole_pve_escalations::spawn_decloaked_transmission_relay_core(
-                    systems, db, sde, combat_ephemeral, solar_system_id, &site_id, pos,
+                    systems, db, sde, npc_runtime, solar_system_id, &site_id, pos,
                 )).await;
             }
         } else if site_category == "CombatAnomaly" || site_category == "CombatSignature" {
@@ -1385,13 +1384,12 @@ pub async fn handle_pve_site_npc_destruction(
         &ctx.db,
         &ctx.sde,
         &ctx.mechanic_rng,
-        &ctx.combat_ephemeral,
+        &ctx.systems.npc_runtime_lock(),
         solar_system_id,
         npc_ball_id,
         killer_char_id,
         false,
     ).await;
-    crate::services::combat_crimewatch::flush_combat_runtime_to_db(ctx);
 
     if let Some(ref sid) = cleared_site_id {
         let now = ctx.now_unix();
@@ -1852,12 +1850,11 @@ where
                     &ctx.systems,
                     &ctx.db,
                     &ctx.sde,
-                    &ctx.combat_ephemeral,
+                    &ctx.systems.npc_runtime_lock(),
                     solar_system_id,
                     &canonical_site_id,
                     pos,
                 ).await;
-                crate::services::combat_crimewatch::flush_combat_runtime_to_db(ctx);
             }
         }
 

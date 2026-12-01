@@ -986,16 +986,16 @@ fn transition_grace_store_lock_order_matches_world_snapshot_under_concurrency() 
     sess.character_id = Some(char_id);
     sess.solar_system_id = Some(jita_sys);
 
-    // 1. Direct lock-rank check: holding WorldRepository::inner (40), combat_ephemeral (60),
+    // 1. Direct lock-rank check: holding WorldRepository::inner (40), npc_runtime (60),
     //    or bound_objects (60) while reading `transition_grace_store` must not violate rank order.
     {
         let _guard = ReconnectHoldGuard::acquire(&ctx, char_id, sid);
         ctx.db.with_mut_snapshot(|_| {
             assert_eq!(ctx.reconnect_hold_session(char_id), Some(sid));
         });
-        crate::services::combat_crimewatch::with_mut_combat_runtime_tx_locks(
+        crate::services::npc_runtime_store::with_mut_world_and_npc_runtime(
             &ctx.db,
-            &*ctx.combat_ephemeral,
+            &ctx.systems.npc_runtime_lock(),
             |_snap, _rt| {
                 assert_eq!(ctx.reconnect_hold_session(char_id), Some(sid));
             },
@@ -1006,7 +1006,7 @@ fn transition_grace_store_lock_order_matches_world_snapshot_under_concurrency() 
 
     // 2. Two-thread AB-BA stress test:
     //    Thread A replicates `cluster_tick` / `disconnect_hold`: WorldRepository::inner (plus
-    //    `combat_ephemeral`) -> `reconnect_hold_session`.
+    //    `npc_runtime`) -> `reconnect_hold_session`.
     //    Thread B replicates transition grace recording on non-station/Upwell/system bindings
     //    that hit `departed_location_kind_for_entry` -> `WorldRepository::inner`.
     let barrier = Arc::new(std::sync::Barrier::new(2));
@@ -1020,9 +1020,9 @@ fn transition_grace_store_lock_order_matches_world_snapshot_under_concurrency() 
                 ctx_a.db.with_mut_snapshot(|_| {
                     let _ = ctx_a.reconnect_hold_session(char_id);
                 });
-                crate::services::combat_crimewatch::with_mut_combat_runtime_tx_locks(
+                crate::services::npc_runtime_store::with_mut_world_and_npc_runtime(
                     &ctx_a.db,
-                    &*ctx_a.combat_ephemeral,
+                    &ctx_a.systems.npc_runtime_lock(),
                     |_snap, _rt| {
                         let _ = ctx_a.reconnect_hold_session(char_id);
                     },

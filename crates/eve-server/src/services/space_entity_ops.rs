@@ -17,7 +17,8 @@ use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 
 use crate::router::{BoundObjectEntry, ServerContext};
-use crate::services::combat_crimewatch::{extended_npcs_in_system, with_mut_combat_runtime};
+use crate::services::combat_crimewatch::extended_npcs_in_system;
+use crate::services::npc_runtime_store;
 use crate::services::inventory_fitting::fitting_containers_ships::{self, rpc_err};
 
 fn fleet_of(snap: &eve_db::WorldStateSnapshot, char_id: i64) -> Option<i64> {
@@ -1171,7 +1172,7 @@ fn handle_enable_behavior_debugging(
         .or_else(|| kwargs.get("entityID").and_then(|v| v.as_i64()))
         .unwrap_or(char_id);
 
-    with_mut_combat_runtime(ctx, |rt| {
+    npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
         rt.behavior_debugging_active.insert(entity_id);
     });
 
@@ -1209,7 +1210,7 @@ fn handle_disable_behavior_debugging(
         .or_else(|| kwargs.get("entityID").and_then(|v| v.as_i64()))
         .unwrap_or(char_id);
 
-    let active_remaining = with_mut_combat_runtime(ctx, |rt| {
+    let active_remaining = npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
         rt.behavior_debugging_active.remove(&entity_id);
         !rt.behavior_debugging_active.is_empty()
     });

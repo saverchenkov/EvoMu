@@ -6,6 +6,7 @@
 
 use crate::router::ServerContext;
 use crate::services::combat_crimewatch::ExtendedNpcEntity;
+use crate::services::npc_runtime_store::NpcRuntimeLock;
 use crate::services::pve_incursion_sites::make_site_npc_ball;
 use crate::services::pve_special_sites::SeasonalEventSiteRecord;
 use crate::services::pve_special_sites_combat::{
@@ -351,9 +352,7 @@ fn make_seasonal_exploration_site(
 
 fn expire_and_prepare_seasonal_sites_in_locks(
     db: &WorldRepository,
-    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<
-        crate::services::combat_crimewatch::CombatRuntimeState,
-    >,
+    npc_runtime: &NpcRuntimeLock,
     sys_id: SolarSystemId,
     now_ft: i64,
     now_sec: u64,
@@ -367,9 +366,9 @@ fn expire_and_prepare_seasonal_sites_in_locks(
         details_by_iid,
         ai_present,
     ) =
-        crate::services::combat_crimewatch::with_mut_extended_npcs_tx_locks(
+        crate::services::combat_crimewatch::with_mut_system_extended_npcs(
             db,
-            combat_ephemeral,
+            npc_runtime,
             sys_id,
             |snap, npcs| {
                 let active_season = active_season_in_snapshot(snap, now_ft);
@@ -759,9 +758,7 @@ fn filter_surviving_seasonal_spawns(
 
 fn reconcile_post_spawn_seasonal_balls_with_locks<F>(
     db: &WorldRepository,
-    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<
-        crate::services::combat_crimewatch::CombatRuntimeState,
-    >,
+    npc_runtime: &NpcRuntimeLock,
     sys_id: SolarSystemId,
     now_override: Option<(i64, u64)>,
     ballpark_has_ball: F,
@@ -772,9 +769,9 @@ where
     F: Fn(i64) -> bool,
 {
     let (now_ft, now_sec) = resolve_seasonal_clock(db, now_override);
-    crate::services::combat_crimewatch::with_mut_extended_npcs_tx_locks(
+    crate::services::combat_crimewatch::with_mut_system_extended_npcs(
         db,
-        combat_ephemeral,
+        npc_runtime,
         sys_id,
         |snap, npcs| {
             let active_season_id = active_season_in_snapshot(snap, now_ft).map(|s| s.season_id);
@@ -847,7 +844,7 @@ async fn reconcile_post_spawn_seasonal_balls(
     let view = sys_handle.view();
     let (stale_balls, valid_sites) = reconcile_post_spawn_seasonal_balls_with_locks(
         &ctx.db,
-        &*ctx.combat_ephemeral,
+        &ctx.systems.npc_runtime_lock(),
         sys_id,
         None,
         |bid| view.balls.contains_key(&bid),
@@ -1090,9 +1087,7 @@ fn should_auto_reserve_seasonal_site(
 
 fn seasonal_system_needs_sync_ro<F>(
     db: &WorldRepository,
-    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<
-        crate::services::combat_crimewatch::CombatRuntimeState,
-    >,
+    npc_runtime: &NpcRuntimeLock,
     sys_id: SolarSystemId,
     now_ft: i64,
     now_sec: u64,
@@ -1177,8 +1172,8 @@ where
     if needs_sync {
         return true;
     }
-    crate::services::combat_crimewatch::needs_extended_npc_sync_no_rehydrate(
-        combat_ephemeral,
+    crate::services::combat_crimewatch::extended_npc_state_differs(
+        npc_runtime,
         sys_id,
         &surviving_npcs,
         &defeated_npcs,
@@ -1188,9 +1183,7 @@ where
 fn sync_seasonal_event_sites_with_target(
     sde: &eve_sde::SdeRegistry,
     db: &WorldRepository,
-    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<
-        crate::services::combat_crimewatch::CombatRuntimeState,
-    >,
+    npc_runtime: &NpcRuntimeLock,
     mut target: SeasonalBallTarget<'_, '_>,
     sys_id: SolarSystemId,
     now_ft: i64,
@@ -1199,7 +1192,7 @@ fn sync_seasonal_event_sites_with_target(
     let allow_reserve = sde.solar_systems.contains_key(&sys_id);
     if !seasonal_system_needs_sync_ro(
         db,
-        combat_ephemeral,
+        npc_runtime,
         sys_id,
         now_ft,
         now_sec,
@@ -1209,7 +1202,7 @@ fn sync_seasonal_event_sites_with_target(
         return;
     }
     let prepared = expire_and_prepare_seasonal_sites_in_locks(
-        db, combat_ephemeral, sys_id, now_ft, now_sec,
+        db, npc_runtime, sys_id, now_ft, now_sec,
     );
     for bid in prepared
         .expired_balls
@@ -1266,7 +1259,7 @@ fn sync_seasonal_event_sites_with_target(
     if !npc_checks.is_empty() || !spawned_relays.is_empty() {
         let (stale_balls, _) = reconcile_post_spawn_seasonal_balls_with_locks(
             db,
-            combat_ephemeral,
+            npc_runtime,
             sys_id,
             Some((now_ft, now_sec)),
             |bid| target.has_ball(bid),
@@ -1284,9 +1277,7 @@ pub(crate) fn sync_seasonal_event_sites_in_seed_ctx(
     seed_ctx: &mut crate::system_actor::SystemContentSeedContext<'_>,
     sde: &eve_sde::SdeRegistry,
     db: &WorldRepository,
-    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<
-        crate::services::combat_crimewatch::CombatRuntimeState,
-    >,
+    npc_runtime: &NpcRuntimeLock,
 ) {
     if !seed_ctx.db_read_safe || !sde.solar_systems.contains_key(&seed_ctx.solar_system_id) {
         return;
@@ -1297,7 +1288,7 @@ pub(crate) fn sync_seasonal_event_sites_in_seed_ctx(
     sync_seasonal_event_sites_with_target(
         sde,
         db,
-        combat_ephemeral,
+        npc_runtime,
         SeasonalBallTarget::SeedCtx(seed_ctx),
         sys_id,
         now_ft,
@@ -1308,9 +1299,7 @@ pub(crate) fn sync_seasonal_event_sites_in_seed_ctx(
 /// Expires stale or out-of-window seasonal event sites for `sys_id` synchronously (`#1542`).
 pub(crate) fn expire_seasonal_event_sites_for_system_sync(
     db: &WorldRepository,
-    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<
-        crate::services::combat_crimewatch::CombatRuntimeState,
-    >,
+    npc_runtime: &NpcRuntimeLock,
     handle_opt: Option<&crate::system_actor::SystemHandle>,
     sys_id: SolarSystemId,
     now_sec: u64,
@@ -1338,7 +1327,7 @@ pub(crate) fn expire_seasonal_event_sites_for_system_sync(
         return;
     }
     let prepared = expire_and_prepare_seasonal_sites_in_locks(
-        db, combat_ephemeral, sys_id, now_ft, now_sec,
+        db, npc_runtime, sys_id, now_ft, now_sec,
     );
     if let Some(handle) = handle_opt {
         for bid in prepared
@@ -1355,9 +1344,7 @@ pub(crate) fn expire_seasonal_event_sites_for_system_sync(
 pub(crate) fn tick_seasonal_event_sites_for_system_sync(
     sde: &eve_sde::SdeRegistry,
     db: &WorldRepository,
-    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<
-        crate::services::combat_crimewatch::CombatRuntimeState,
-    >,
+    npc_runtime: &NpcRuntimeLock,
     handle: &crate::system_actor::SystemHandle,
     sys_id: SolarSystemId,
     now_sec: u64,
@@ -1377,7 +1364,7 @@ pub(crate) fn tick_seasonal_event_sites_for_system_sync(
     sync_seasonal_event_sites_with_target(
         sde,
         db,
-        combat_ephemeral,
+        npc_runtime,
         SeasonalBallTarget::LiveHandle(handle),
         sys_id,
         now_ft,
@@ -1450,7 +1437,7 @@ async fn ensure_seasonal_event_sites_inner(
     };
 
     let prepared = expire_and_prepare_seasonal_sites_in_locks(
-        &ctx.db, &*ctx.combat_ephemeral, sys_id, now_ft, now_sec,
+        &ctx.db, &ctx.systems.npc_runtime_lock(), sys_id, now_ft, now_sec,
     );
 
     if !prepared.expired_balls.is_empty() || !prepared.expired_relay_balls.is_empty() {

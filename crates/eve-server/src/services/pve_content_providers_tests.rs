@@ -179,7 +179,7 @@ fn bare_registry_starts_empty_and_server_context_registers_t2a_providers_in_orde
         &ctx.systems,
         Arc::clone(&ctx.sde),
         Arc::clone(&ctx.db),
-        Arc::clone(&ctx.combat_ephemeral),
+        ctx.systems.npc_runtime_lock(),
         Arc::clone(&ctx.mechanic_rng),
     )
     .expect("idempotent default provider registration");
@@ -407,6 +407,14 @@ async fn live_tick_seasonal_rehydration_publishes_view_and_registers_ai_f01() {
     for &ebid in &escort_bids {
         assert!(crate::services::combat_crimewatch::has_extended_npc(&ctx, jita, ebid));
     }
+    ctx.db.with_snapshot(|snap| {
+        assert!(snap.pve_special_sites.sim_clock_sec >= t0 + 60);
+        assert!(snap
+            .pve_special_sites
+            .seasonal_event_sites
+            .get(&jita)
+            .is_some_and(|l| l.iter().any(|s| s.boss_npc_ball_id == boss_bid)));
+    });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -487,13 +495,8 @@ async fn pochven_reactivation_prunes_stale_hypnosian_ai_f06_and_dead_live_stop_c
     {
         stale.ball_id = stale_bid;
         stale.solar_system_id = pochven_sys;
-        crate::services::combat_crimewatch::sync_and_update_extended_npcs_no_db_write(
-            &ctx.db,
-            ctx.combat_ephemeral.as_ref(),
-            pochven_sys,
-            [stale],
-            &[],
-        );
+        stale.spawn_position = glam::DVec3::new(999_999.0, 0.0, 0.0);
+        crate::services::combat_crimewatch::insert_extended_npc(&ctx, pochven_sys, stale);
     }
 
     let h2 = ctx.systems.get_or_spawn(pochven_sys);
@@ -597,6 +600,7 @@ async fn bf03_cold_pochven_mining_seed_stays_cold_and_spawns_single_hypnosian_wa
     assert!(ore_site_count > 0);
     let h = ctx.systems.get_or_spawn(pochven_sys);
     let poch_npcs = crate::services::combat_crimewatch::extended_npcs_in_system(&ctx, pochven_sys);
+    let initial_npc_count = poch_npcs.len();
     let ore_hyp: Vec<i64> = poch_npcs
         .iter()
         .filter(|n| {
@@ -613,6 +617,32 @@ async fn bf03_cold_pochven_mining_seed_stays_cold_and_spawns_single_hypnosian_wa
         .map(|n| n.ball_id)
     {
         assert!(h.view().balls.contains_key(&bid));
+    }
+
+    // T7: Consecutive activations of the same Pochven mining system leave NPC entity counts and IDs unchanged.
+    for _ in 0..2 {
+        assert!(ctx.systems.stop_system(pochven_sys).await);
+        let h_re = ctx.systems.get_or_spawn(pochven_sys);
+        let after_npcs = crate::services::combat_crimewatch::extended_npcs_in_system(&ctx, pochven_sys);
+        assert_eq!(
+            after_npcs.len(),
+            initial_npc_count,
+            "consecutive Pochven mining activation must preserve exact NPC count"
+        );
+        let after_ore_hyp: Vec<i64> = after_npcs
+            .iter()
+            .filter(|n| {
+                n.archetype == "PochvenHypnosianSleeper"
+                    && n.spawn_group_id != 9006
+                    && n.spawn_group_id != 0
+            })
+            .map(|n| n.ball_id)
+            .collect();
+        assert_eq!(after_ore_hyp.len(), ore_hyp.len());
+        for bid in &ore_hyp {
+            assert!(after_ore_hyp.contains(bid), "ore Hypnosian {bid} must remain tracked");
+            assert!(h_re.view().balls.contains_key(bid), "ore Hypnosian ball {bid} must re-spawn");
+        }
     }
 }
 
@@ -1757,12 +1787,20 @@ async fn exploration_pochven_activation_seeds_hypnosian_sleepers_and_hive_withou
         assert!(balls.contains_key(bid), "Pochven Hypnosian ball {bid} missing");
     }
 
-    assert!(ctx.systems.stop_system(pochven_sys).await);
-    let ep_re = db_ep(&ctx);
-    let h2 = ctx.systems.wake_for_session_arrival_async(pochven_sys, SessionArrivalWakeReason::LoginInSpace).await.expect("re-wake Pochven");
-    assert_eq!(db_ep(&ctx), ep_re, "Pochven re-wake must perform 0 DB writes");
-    for bid in &hive_ids {
-        assert!(h2.view().balls.contains_key(bid), "Hive Hypnosian {bid} must rehydrate");
+    for _ in 0..2 {
+        assert!(ctx.systems.stop_system(pochven_sys).await);
+        let ep_re = db_ep(&ctx);
+        let h2 = ctx.systems.wake_for_session_arrival_async(pochven_sys, SessionArrivalWakeReason::LoginInSpace).await.expect("re-wake Pochven");
+        assert_eq!(db_ep(&ctx), ep_re, "Pochven re-wake must perform 0 DB writes");
+        let after_npcs = crate::services::combat_crimewatch::extended_npcs_in_system(&ctx, pochven_sys);
+        assert_eq!(
+            after_npcs.len(),
+            celestial_ids.len() + hive_ids.len(),
+            "T7: consecutive Pochven exploration activations must keep NPC entity count unchanged"
+        );
+        for bid in celestial_ids.iter().chain(hive_ids.iter()) {
+            assert!(h2.view().balls.contains_key(bid), "Pochven Hypnosian {bid} must rehydrate");
+        }
     }
 }
 

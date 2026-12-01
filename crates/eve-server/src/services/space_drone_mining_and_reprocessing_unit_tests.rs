@@ -5,7 +5,6 @@
 
 use super::super::*;
 use super::*;
-use crate::services::combat_crimewatch::with_combat_runtime;
 use crate::services::space_entity_mining::handle;
 use eve_db::types::TrainedSkillRecord;
 use eve_db::{

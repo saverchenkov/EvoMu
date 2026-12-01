@@ -12,15 +12,14 @@ use crate::router::ServerContext;
 use crate::services::combat_crimewatch::combat_npc_ai::spawn_specialized_npc_entity;
 use crate::services::combat_crimewatch::{
     insert_extended_npcs_with_locks, remove_extended_npc, remove_extended_npc_with_locks,
-    with_combat_runtime, with_mut_combat_runtime, with_mut_combat_runtime_tx_locks,
-    with_mut_combat_runtime_with_locks, CombatRuntimeState, EncounterWaveDirector, ExtendedNpcEntity,
+    EncounterWaveDirector, ExtendedNpcEntity,
 };
+use crate::services::npc_runtime_store::{self, NpcRuntimeLock};
 use crate::system_actor::SystemRegistry;
 use eve_db::WorldRepository;
 use eve_proto::ItemQty;
 use eve_sde::{SdeRegistry, SolarSystemId};
 use glam::DVec3;
-use eve_db::lock_rank::AnyRwLock;
 use std::sync::Arc;
 
 /// Definition of a single wave in an NPC encounter site.
@@ -103,7 +102,7 @@ pub async fn create_custom_encounter_site(
     let trigger_ball_id = wave1_balls.first().copied().unwrap_or(0);
     let npc_type_id = wave1_types.first().copied().unwrap_or(0);
 
-    with_mut_combat_runtime(ctx, |rt| {
+    npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
         rt.encounter_waves.insert(
             encounter_id,
             EncounterWaveDirector {
@@ -136,31 +135,32 @@ pub async fn step_encounter_wave_on_kill(
     if ctx.systems.get_handle(solar_system_id).is_none() {
         return;
     }
-    let triggered_info: Option<(u32, u32, Vec<u32>, DVec3)> = with_mut_combat_runtime(ctx, |rt| {
-        let mut spawn_req = None;
-        for enc in rt.encounter_waves.values_mut() {
-            if enc.solar_system_id == solar_system_id && !enc.completed {
-                enc.active_wave_ball_ids.retain(|&id| id != killed_ball_id);
-                let is_trigger = killed_ball_id == enc.trigger_ball_id;
+    let triggered_info: Option<(u32, u32, Vec<u32>, DVec3)> =
+        npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
+            let mut spawn_req = None;
+            for enc in rt.encounter_waves.values_mut() {
+                if enc.solar_system_id == solar_system_id && !enc.completed {
+                    enc.active_wave_ball_ids.retain(|&id| id != killed_ball_id);
+                    let is_trigger = killed_ball_id == enc.trigger_ball_id;
 
-                if is_trigger || enc.active_wave_ball_ids.is_empty() {
-                    if enc.current_wave < enc.max_waves {
-                        enc.current_wave += 1;
-                        let next_idx = (enc.current_wave - 1) as usize;
-                        let next_types = enc
-                            .wave_npc_types
-                            .get(next_idx)
-                            .cloned()
-                            .unwrap_or_else(|| vec![enc.npc_type_id, enc.npc_type_id]);
-                        spawn_req = Some((enc.encounter_id, enc.current_wave, next_types, enc.origin_position));
-                    } else if enc.active_wave_ball_ids.is_empty() {
-                        enc.completed = true;
+                    if is_trigger || enc.active_wave_ball_ids.is_empty() {
+                        if enc.current_wave < enc.max_waves {
+                            enc.current_wave += 1;
+                            let next_idx = (enc.current_wave - 1) as usize;
+                            let next_types = enc
+                                .wave_npc_types
+                                .get(next_idx)
+                                .cloned()
+                                .unwrap_or_else(|| vec![enc.npc_type_id, enc.npc_type_id]);
+                            spawn_req = Some((enc.encounter_id, enc.current_wave, next_types, enc.origin_position));
+                        } else if enc.active_wave_ball_ids.is_empty() {
+                            enc.completed = true;
+                        }
                     }
                 }
             }
-        }
-        spawn_req
-    });
+            spawn_req
+        });
 
     if let Some((enc_id, _wave_num, next_types, base_pos)) = triggered_info {
         let mut new_balls = Vec::new();
@@ -177,7 +177,7 @@ pub async fn step_encounter_wave_on_kill(
             .await;
             new_balls.push(nb);
         }
-        with_mut_combat_runtime(ctx, |rt| {
+        npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
             if let Some(enc) = rt.encounter_waves.get_mut(&enc_id) {
                 enc.trigger_ball_id = new_balls.first().copied().unwrap_or(0);
                 enc.active_wave_ball_ids.extend(new_balls);
@@ -199,7 +199,7 @@ pub async fn handle_npc_destroyed_in_space_with_ctx(
         &ctx.systems,
         &ctx.db,
         &ctx.sde,
-        &*ctx.combat_ephemeral,
+        &ctx.systems.npc_runtime_lock(),
         Some(ctx),
         solar_system_id,
         killed_ball_id,
@@ -213,7 +213,7 @@ pub async fn handle_npc_destroyed_in_space(
     systems: &Arc<SystemRegistry>,
     db: &Arc<WorldRepository>,
     sde: &Arc<SdeRegistry>,
-    combat_ephemeral: &dyn AnyRwLock<CombatRuntimeState>,
+    npc_runtime: &NpcRuntimeLock,
     solar_system_id: SolarSystemId,
     killed_ball_id: i64,
     killer_char_id: Option<i64>,
@@ -222,7 +222,7 @@ pub async fn handle_npc_destroyed_in_space(
         systems,
         db,
         sde,
-        combat_ephemeral,
+        npc_runtime,
         None,
         solar_system_id,
         killed_ball_id,
@@ -236,7 +236,7 @@ async fn handle_npc_destroyed_in_space_inner(
     systems: &Arc<SystemRegistry>,
     db: &Arc<WorldRepository>,
     sde: &Arc<SdeRegistry>,
-    combat_ephemeral: &dyn AnyRwLock<CombatRuntimeState>,
+    npc_runtime: &NpcRuntimeLock,
     notify_ctx: Option<&ServerContext>,
     solar_system_id: SolarSystemId,
     killed_ball_id: i64,
@@ -259,7 +259,7 @@ async fn handle_npc_destroyed_in_space_inner(
     // cold systems never increment `current_wave` without spawning wave NPC balls.
     if let Some(handle) = systems.get_handle(solar_system_id) {
         let triggered_info: Option<(u32, u32, Vec<u32>, DVec3)> =
-            with_mut_combat_runtime_with_locks(db, combat_ephemeral, |rt| {
+            npc_runtime_store::mutate(npc_runtime, |rt| {
                 let mut spawn_req = None;
                 for enc in rt.encounter_waves.values_mut() {
                     if enc.solar_system_id == solar_system_id && !enc.completed {
@@ -390,8 +390,8 @@ async fn handle_npc_destroyed_in_space_inner(
                 new_balls.push(ball_id);
             }
 
-            insert_extended_npcs_with_locks(db, combat_ephemeral, solar_system_id, new_entities);
-            with_mut_combat_runtime_with_locks(db, combat_ephemeral, |rt| {
+            insert_extended_npcs_with_locks(npc_runtime, solar_system_id, new_entities);
+            npc_runtime_store::mutate(npc_runtime, |rt| {
                 if let Some(enc) = rt.encounter_waves.get_mut(&enc_id) {
                     enc.trigger_ball_id = new_balls.first().copied().unwrap_or(0);
                     enc.active_wave_ball_ids.extend(new_balls);
@@ -402,7 +402,7 @@ async fn handle_npc_destroyed_in_space_inner(
 
     // 2. Remove from extended_npcs, cache metadata for wreck/loot creation, and award bounty once
     let npc_opt =
-        remove_extended_npc_with_locks(db, combat_ephemeral, solar_system_id, killed_ball_id);
+        remove_extended_npc_with_locks(npc_runtime, solar_system_id, killed_ball_id);
     if let Some(npc) = npc_opt {
         let now = db.now_unix_secs();
         let s_stage = db.with_snapshot(|snap| {
@@ -422,9 +422,9 @@ async fn handle_npc_destroyed_in_space_inner(
             && eff_bounty > 0.0
             && killer > 0;
         if should_credit_bounty {
-            // Acquire db snapshot BEFORE combat_ephemeral to match lock hierarchy and persist
+            // Acquire db snapshot BEFORE npc_runtime to match lock hierarchy and persist
             // pending bounty ticks atomically even when killer sec status is already >= 5.0.
-            with_mut_combat_runtime_tx_locks(db, combat_ephemeral, |snap, rt| {
+            npc_runtime_store::with_mut_world_and_npc_runtime(db, npc_runtime, |snap, rt| {
                 let credited = snap
                     .combat_crimewatch_state
                     .as_inner_mut()
@@ -473,7 +473,7 @@ async fn handle_npc_destroyed_in_space_inner(
                 rt.destroyed_npc_cache.insert(killed_ball_id, npc);
             });
         } else {
-            with_mut_combat_runtime_with_locks(db, combat_ephemeral, |rt| {
+            npc_runtime_store::mutate(npc_runtime, |rt| {
                 rt.destroyed_npc_cache.insert(killed_ball_id, npc);
             });
         }
@@ -916,7 +916,9 @@ pub async fn populate_npc_wreck_on_turret_kill(
     dropped_entries: &mut Vec<eve_db::KillmailItemEntry>,
 ) -> String {
     let npc_opt = remove_extended_npc(ctx, solar_system_id, npc_ball_id).or_else(|| {
-        with_mut_combat_runtime(ctx, |rt| rt.destroyed_npc_cache.remove(&npc_ball_id))
+        npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
+            rt.destroyed_npc_cache.remove(&npc_ball_id)
+        })
     });
     let respawn_at = ctx.now_unix().saturating_add(1_200);
     let spawn_faction_id = if let Some(handle) = ctx.systems.get_handle(solar_system_id) {
@@ -1087,7 +1089,8 @@ pub async fn populate_npc_wreck_on_turret_kill(
 
 /// Spawns space wrecks and specialized loot for NPCs destroyed by `ActiveModuleCycle` weapon ticks.
 pub async fn finalize_cycle_destroyed_npcs(ctx: &ServerContext, solar_system_id: SolarSystemId) {
-    let has_pending = with_combat_runtime(ctx, |rt| {
+    let lock = ctx.systems.npc_runtime_lock();
+    let has_pending = npc_runtime_store::read(&lock, |rt| {
         rt.destroyed_npc_cache
             .values()
             .any(|n| n.solar_system_id == solar_system_id)
@@ -1095,7 +1098,7 @@ pub async fn finalize_cycle_destroyed_npcs(ctx: &ServerContext, solar_system_id:
     if !has_pending {
         return;
     }
-    let pending: Vec<ExtendedNpcEntity> = with_mut_combat_runtime(ctx, |rt| {
+    let pending: Vec<ExtendedNpcEntity> = npc_runtime_store::mutate(&lock, |rt| {
         let ids: Vec<i64> = rt
             .destroyed_npc_cache
             .iter()
@@ -1115,7 +1118,7 @@ pub async fn finalize_cycle_destroyed_npcs(ctx: &ServerContext, solar_system_id:
     };
     let now_unix = ctx.now_unix();
     for npc in pending {
-        with_mut_combat_runtime(ctx, |rt| {
+        npc_runtime_store::mutate(&lock, |rt| {
             rt.destroyed_npc_cache.insert(npc.ball_id, npc.clone());
         });
         let killer_char_id = npc

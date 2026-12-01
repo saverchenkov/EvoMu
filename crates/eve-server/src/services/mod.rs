@@ -32,6 +32,9 @@ pub mod cluster_macho_misc_services;
 pub mod combat_crimewatch;
 pub mod combat_npc_encounters;
 pub mod combat_npc_police;
+pub mod npc_runtime_store;
+#[cfg(any(test, feature = "testkit"))]
+pub mod npc_runtime_test_helpers;
 pub use combat_crimewatch::combat_weapons;
 pub use combat_crimewatch::combat_weapons_spool;
 pub mod config_service;

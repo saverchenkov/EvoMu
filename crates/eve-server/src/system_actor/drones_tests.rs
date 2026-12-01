@@ -227,7 +227,6 @@ async fn legacy_extended_runtime_json_fallback_is_one_way_and_system_scoped() {
     assert!(ctx.systems.get_handle(perim_sys).is_none(), "upfront legacy migration must not wake cold {perim_sys}");
     let sys_jita = ctx.systems.get_or_spawn(jita_sys);
     assert!(sys_jita.active_drone(880_101).is_some() && sys_jita.active_drone(880_102).is_none());
-    crate::services::combat_crimewatch::flush_combat_runtime_to_db(&ctx);
     assert!(db.with_snapshot(|s| !s.combat_crimewatch_state.extended_runtime_json.contains("active_drones_in_space")));
     assert!(ctx.systems.stop_system(jita_sys).await);
     let persisted = db.with_sqlite_conn(|c| eve_db::sqlite_store::system_checkpoint::load_system_checkpoints::<DroneSpaceState>(c, jita_sys, eve_db::sqlite_store::system_checkpoint::KIND_ACTIVE_DRONES)).expect("load migrated jita checkpoint");

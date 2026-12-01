@@ -1268,7 +1268,7 @@ fn capture_combat_runtime_b(fix: &MatrixFixture) -> CombatRuntimeBSig {
         d.owner_char_id == CHAR_B_ID || b_ships.contains(&d.parent_ship_id)
     })
     .len();
-    eve_server::services::combat_crimewatch::with_combat_runtime(&fix.ctx, |rt| CombatRuntimeBSig {
+    eve_server::services::npc_runtime_store::read(&fix.ctx.systems.npc_runtime_lock(), |rt| CombatRuntimeBSig {
         duel_challenges,
         corp_aggression,
         disapproval_flag,
@@ -1762,7 +1762,6 @@ async fn restore_world_state(
 ) {
     if db_dirty {
         fix.ctx.db.restore(&base.db).expect("restore DB snapshot");
-        eve_server::services::combat_crimewatch::sync_combat_runtime_from_db(&fix.ctx);
     }
     eve_server::services::fleet_social::hydrate_social_state_from_db(&fix.ctx);
     restore_esi_runtime(&fix.ctx.esi_state, &base.esi);

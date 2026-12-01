@@ -20,7 +20,7 @@ use eve_server::services::combat_crimewatch::{
     apply_damage_to_drone_in_space, compute_drone_control_range, create_encounter_wave_site,
     destroy_specialized_npc_and_queue_bounty, dispatch_combat_rpc, flush_npc_bounty_tick,
     spawn_specialized_npc_entity, step_drone_auto_aggression_and_assist, step_extended_npc_ai,
-    step_sentry_gun_grid_aggression, with_combat_runtime,
+    step_sentry_gun_grid_aggression,
 };
 use glam::DVec3;
 use std::collections::HashMap;
@@ -1335,7 +1335,10 @@ async fn test_c4_bounty_tick_dbs_ess_split_encounter_waves_and_sentry_guns() {
     let (_w1, b1, _l1) =
         destroy_specialized_npc_and_queue_bounty(&ctx, nullsec_sys_id, wave1_balls[0], char_id).await;
     assert!(b1 > 0.0);
-    let current_wave = with_combat_runtime(&ctx, |rt| rt.encounter_waves[&500].current_wave);
+    let current_wave = eve_server::services::npc_runtime_store::read(
+        &ctx.systems.npc_runtime_lock(),
+        |rt| rt.encounter_waves[&500].current_wave,
+    );
     assert_eq!(current_wave, 2, "Killing trigger NPC must spawn Wave 2");
 
     // Flush the 20-minute batched bounty tick (`flush_npc_bounty_tick`) with 10% corp tax

@@ -890,7 +890,7 @@ fn handle_item_get_info(
                     snap.combat_crimewatch_state
                         .is_recently_destroyed_item_id(raw_id)
                 })
-                || crate::services::combat_crimewatch::with_combat_runtime(ctx, |rt| {
+                || crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
                     rt.destroyed_npc_cache.contains_key(&raw_id)
                 }));
         if is_destroyed_entity {

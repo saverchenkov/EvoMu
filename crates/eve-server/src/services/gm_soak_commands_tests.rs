@@ -1,6 +1,6 @@
 //! Unit tests for `gm_soak_commands` (`#1088`).
 
-use super::combat_ephemeral_test_helpers::{
+use super::super::npc_runtime_test_helpers::{
     get_gm_deadwarp, get_gm_logi_soak, seed_gm_deadwarp, seed_gm_logi_soak,
 };
 use super::*;

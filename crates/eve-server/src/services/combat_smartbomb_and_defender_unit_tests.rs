@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::make_fighter_item;
-use crate::services::gm_soak_commands::combat_ephemeral_test_helpers::{
+use crate::services::npc_runtime_test_helpers::{
     seed_assist_log, seed_self_destruct,
 };
 use eve_db::InventoryFlag;

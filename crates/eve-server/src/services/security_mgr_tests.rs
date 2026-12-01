@@ -1,7 +1,7 @@
 use super::*;
 use crate::combat::npc_ai::npc_test_helpers::seed_npc_entity;
 use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::make_fighter_ctx_and_session;
-use crate::services::gm_soak_commands::combat_ephemeral_test_helpers::{
+use crate::services::npc_runtime_test_helpers::{
     get_sentry_gun_aggression, seed_sentry_gun_aggression,
 };
 use eve_db::{PersistedInsurgencyCampaign, SystemDynamicState};

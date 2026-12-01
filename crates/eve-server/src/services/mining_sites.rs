@@ -1453,9 +1453,7 @@ pub(crate) fn seed_resource_sites_in_activation(
     target: &mut super::pve_content_providers::ActivationBallSink<'_, '_>,
     sde: &SdeRegistry,
     db: &eve_db::WorldRepository,
-    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<
-        crate::services::combat_crimewatch::CombatRuntimeState,
-    >,
+    npc_runtime: &crate::services::npc_runtime_store::NpcRuntimeLock,
     _mechanic_rng: &crate::rng::MechanicRng,
 ) {
     if !target.db_read_safe() || !sde.solar_systems.contains_key(&target.solar_system_id()) {
@@ -1538,12 +1536,8 @@ pub(crate) fn seed_resource_sites_in_activation(
         .get(&sys_id)
         .is_some_and(|s| s.region_id == 10_000_070);
     if is_pochven {
-        let (pochven_anoms, persisted_ore_ids): (
-            Vec<(u32, [f64; 3])>,
-            std::collections::HashSet<i64>,
-        ) = db.with_snapshot(|snap| {
-            let anoms = snap
-                .cosmic_anomalies
+        let pochven_anoms: Vec<(u32, [f64; 3])> = db.with_snapshot(|snap| {
+            snap.cosmic_anomalies
                 .get(&sys_id)
                 .map(|list| {
                     list.iter()
@@ -1560,25 +1554,12 @@ pub(crate) fn seed_resource_sites_in_activation(
                         })
                         .collect()
                 })
-                .unwrap_or_default();
-            let ore_ids = super::combat_crimewatch::persisted_extended_npcs_in_system_in_snap(
-                snap, sys_id,
-            )
-            .into_iter()
-            .filter(|n| {
-                n.archetype == "PochvenHypnosianSleeper"
-                    && n.spawn_group_id != 0
-                    && n.spawn_group_id != 9006
-            })
-            .map(|n| n.ball_id)
-            .collect();
-            (anoms, ore_ids)
+                .unwrap_or_default()
         });
 
         let ore_hypnosians: Vec<super::combat_crimewatch::ExtendedNpcEntity> =
             super::combat_crimewatch::extended_npcs_in_system_with_locks(
-                db,
-                combat_ephemeral,
+                npc_runtime,
                 sys_id,
             )
             .into_iter()
@@ -1592,11 +1573,10 @@ pub(crate) fn seed_resource_sites_in_activation(
         let mut existing_positions: Vec<DVec3> = Vec::new();
         let mut stale_ore_ids: Vec<i64> = Vec::new();
         for ent in &ore_hypnosians {
-            let matches_active_ore = persisted_ore_ids.contains(&ent.ball_id)
-                && pochven_anoms.iter().any(|&(did, pos)| {
-                    ent.spawn_group_id == did
-                        && ent.spawn_position.distance(DVec3::from_array(pos)) <= 30_000.0
-                });
+            let matches_active_ore = pochven_anoms.iter().any(|&(did, pos)| {
+                ent.spawn_group_id == did
+                    && ent.spawn_position.distance(DVec3::from_array(pos)) <= 30_000.0
+            });
             if matches_active_ore {
                 spawn_npc_entity_ball_in_sink(target, sde, ent);
                 if target.has_ball(ent.ball_id) {
@@ -1608,8 +1588,7 @@ pub(crate) fn seed_resource_sites_in_activation(
         }
         if !stale_ore_ids.is_empty() {
             super::combat_crimewatch::remove_extended_npcs_with_locks(
-                db,
-                combat_ephemeral,
+                npc_runtime,
                 sys_id,
                 &stale_ore_ids,
             );
@@ -1629,7 +1608,7 @@ pub(crate) fn seed_resource_sites_in_activation(
                     target,
                     sde,
                     db,
-                    combat_ephemeral,
+                    npc_runtime,
                     &specs,
                 );
             }
@@ -1658,9 +1637,7 @@ pub(crate) fn seed_unseeded_resource_sites_for_live_system_sync(
     target: &mut super::pve_content_providers::ActivationBallSink<'_, '_>,
     sde: &SdeRegistry,
     db: &eve_db::WorldRepository,
-    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<
-        crate::services::combat_crimewatch::CombatRuntimeState,
-    >,
+    npc_runtime: &crate::services::npc_runtime_store::NpcRuntimeLock,
     mechanic_rng: &crate::rng::MechanicRng,
 ) {
     if !target.db_read_safe() || !sde.solar_systems.contains_key(&target.solar_system_id()) {
@@ -1731,7 +1708,7 @@ pub(crate) fn seed_unseeded_resource_sites_for_live_system_sync(
                         target,
                         sde,
                         db,
-                        combat_ephemeral,
+                        npc_runtime,
                         &specs,
                     );
                 }

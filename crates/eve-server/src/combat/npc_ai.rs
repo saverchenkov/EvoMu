@@ -1735,7 +1735,7 @@ pub(crate) fn finalize_clone_soldier_cooldown_and_npc_death(
 }
 
 /// Steps the system's actor-owned `NpcSpawnManager` AI without blocking the actor loop across
-/// `ballpark`, `db`, `combat_ephemeral`, or `death_pipeline` (`cmd_sender` / `try_send_fit_projection`).
+/// `ballpark`, `db`, `npc_runtime`, or `death_pipeline` (`cmd_sender` / `try_send_fit_projection`).
 pub(crate) fn step_system_npc_spawns_ai_sync(
     ctx: &ServerContext,
     sys_id: u32,
@@ -2608,7 +2608,8 @@ pub mod npc_test_helpers {
     //!
     //! Compiled under `#[cfg(any(test, feature = "testkit"))]` so both unit tests (`--lib`) and
     //! integration tests (`--test it`) access NPC runtime state without reaching directly into
-    //! `SystemActorState::npc_spawns` (`SystemRegistry::parked_npc_spawns` when Cold) or `CombatRuntimeState`.
+    //! `SystemActorState::npc_spawns` (`SystemRegistry::parked_npc_spawns` when Cold) or
+    //! `SystemRegistry::npc_runtime`.
 
     use super::NpcSpawnManager;
     use crate::router::ServerContext;
@@ -2616,9 +2617,9 @@ pub mod npc_test_helpers {
         all_extended_npcs, clear_all_extended_npcs, extended_npc_ball_ids, extended_npc_count,
         extended_npcs_in_system, get_extended_npc_any_system, has_extended_npc_any_system,
         insert_extended_npc, mutate_extended_npc_any_system, remove_extended_npc_any_system,
-        retain_extended_npcs_in_system, with_combat_ephemeral, with_mut_combat_ephemeral,
-        ExtendedNpcEntity,
+        retain_extended_npcs_in_system, ExtendedNpcEntity,
     };
+    use crate::services::npc_runtime_store;
     use crate::services::pve_expeditions::EscalatingPathEntry;
     use eve_sde::{SdeRegistry, SolarSystemId};
     use glam::DVec3;
@@ -2814,7 +2815,7 @@ pub mod npc_test_helpers {
 
     /// Marks `npc_ball_id` as active in runtime NPC behavior debugging.
     pub fn enable_behavior_debugging(ctx: &ServerContext, npc_ball_id: i64) {
-        with_mut_combat_ephemeral(ctx, |rt| {
+        npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
             rt.behavior_debugging_active.insert(npc_ball_id);
         });
     }
@@ -2825,14 +2826,16 @@ pub mod npc_test_helpers {
         ball_id: i64,
         entity: ExtendedNpcEntity,
     ) {
-        with_mut_combat_ephemeral(ctx, |rt| {
+        npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
             rt.destroyed_npc_cache.insert(ball_id, entity);
         });
     }
 
     /// Returns `true` if `ball_id` is currently present in `destroyed_npc_cache`.
     pub fn has_destroyed_npc_cached(ctx: &ServerContext, ball_id: i64) -> bool {
-        with_combat_ephemeral(ctx, |rt| rt.destroyed_npc_cache.contains_key(&ball_id))
+        npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
+            rt.destroyed_npc_cache.contains_key(&ball_id)
+        })
     }
 
     /// Replaces the set of NPC-scrambled ship ball IDs tracked for `solar_system_id`.
@@ -2841,7 +2844,7 @@ pub mod npc_test_helpers {
         solar_system_id: u32,
         ships: impl IntoIterator<Item = i64>,
     ) {
-        with_mut_combat_ephemeral(ctx, |rt| {
+        npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
             rt.npc_scrambled_ships
                 .insert(solar_system_id, ships.into_iter().collect());
         });
@@ -2853,7 +2856,7 @@ pub mod npc_test_helpers {
         solar_system_id: u32,
         ship_id: i64,
     ) -> bool {
-        with_combat_ephemeral(ctx, |rt| {
+        npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
             rt.npc_scrambled_ships
                 .get(&solar_system_id)
                 .is_some_and(|s| s.contains(&ship_id))
@@ -2865,7 +2868,7 @@ pub mod npc_test_helpers {
         ctx: &ServerContext,
         solar_system_id: u32,
     ) -> bool {
-        with_combat_ephemeral(ctx, |rt| {
+        npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
             rt.npc_scrambled_ships.contains_key(&solar_system_id)
         })
     }
@@ -2918,7 +2921,7 @@ pub mod npc_test_helpers {
             &ctx.systems,
             &ctx.db,
             &ctx.sde,
-            &*ctx.combat_ephemeral,
+            &ctx.systems.npc_runtime_lock(),
             solar_system_id,
             killed_ball_id,
             killer_char_id,
@@ -2943,7 +2946,7 @@ pub mod npc_test_helpers {
             &ctx.db,
             &ctx.sde,
             &ctx.mechanic_rng,
-            &*ctx.combat_ephemeral,
+            &ctx.systems.npc_runtime_lock(),
             solar_system_id,
             npc_ball_id,
             killer_char_id,
@@ -2966,7 +2969,7 @@ pub mod npc_test_helpers {
             &ctx.systems,
             &ctx.db,
             sde,
-            &*state_ctx.combat_ephemeral,
+            &state_ctx.systems.npc_runtime_lock(),
             solar_system_id,
             wh_class,
             wave,
@@ -3007,7 +3010,7 @@ pub mod npc_test_helpers {
             &ctx.systems,
             &ctx.db,
             sde,
-            &*ctx.combat_ephemeral,
+            &ctx.systems.npc_runtime_lock(),
             solar_system_id,
             wh_class,
             center,
@@ -3027,7 +3030,7 @@ pub mod npc_test_helpers {
             &ctx.systems,
             &ctx.db,
             &ctx.sde,
-            &*ctx.combat_ephemeral,
+            &ctx.systems.npc_runtime_lock(),
             solar_system_id,
             site_id,
             pos,

@@ -1173,7 +1173,7 @@ async fn combat_weapons_auto_target_fof_destruction_upwell_and_salvager_edges() 
 async fn combat_weapons_ewar_victim_resolution_lowsec_pod_and_sentry_aggression() {
     use crate::rng::TEST_MODE_DEFAULT_SEED;
     use crate::services::combat_crimewatch::{set_char_safety_level, SafetyLevel};
-    use crate::services::gm_soak_commands::combat_ephemeral_test_helpers::get_sentry_gun_aggression;
+    use crate::services::npc_runtime_test_helpers::get_sentry_gun_aggression;
 
     let (mut ctx, mut session, char_id, ship_id, sys_id) = make_fighter_ctx_and_session();
     ctx = ctx.with_seeded_rng(TEST_MODE_DEFAULT_SEED);

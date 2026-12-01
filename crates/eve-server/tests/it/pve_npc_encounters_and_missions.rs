@@ -23,7 +23,7 @@ use eve_server::router::ServerContext;
 use eve_server::services::combat_crimewatch::{
     create_custom_encounter_site,
     destroy_specialized_npc_and_queue_bounty, is_outlaw_ship_docking_refused,
-    spawn_specialized_npc_entity, step_extended_npc_ai_sync, with_combat_runtime,
+    spawn_specialized_npc_entity, step_extended_npc_ai_sync,
 };
 use glam::DVec3;
 use std::collections::HashMap;
@@ -544,7 +544,7 @@ async fn test_encounter_site_destruction_trigger_and_wave_progression() {
     assert_eq!(wave1_balls.len(), 2);
     let trigger_ball_1 = wave1_balls[0];
 
-    with_combat_runtime(&ctx, |rt| {
+    eve_server::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
         let enc = rt.encounter_waves.get(&encounter_id).expect("Encounter director");
         assert_eq!(enc.current_wave, 1);
         assert_eq!(enc.trigger_ball_id, trigger_ball_1);
@@ -563,12 +563,13 @@ async fn test_encounter_site_destruction_trigger_and_wave_progression() {
 
     // Hull reduced to 0; handle_npc_destroyed_in_space runs via npc_death_hook
     // Verify Wave 2 spawned with authentic types [2379, 2381]
-    let (wave2_balls, trigger_ball_2) = with_combat_runtime(&ctx, |rt| {
-        let enc = rt.encounter_waves.get(&encounter_id).expect("Encounter director");
-        assert_eq!(enc.current_wave, 2, "Wave 2 must be triggered upon trigger NPC destruction");
-        assert!(!enc.completed);
-        (enc.active_wave_ball_ids.clone(), enc.trigger_ball_id)
-    });
+    let (wave2_balls, trigger_ball_2) =
+        eve_server::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
+            let enc = rt.encounter_waves.get(&encounter_id).expect("Encounter director");
+            assert_eq!(enc.current_wave, 2, "Wave 2 must be triggered upon trigger NPC destruction");
+            assert!(!enc.completed);
+            (enc.active_wave_ball_ids.clone(), enc.trigger_ball_id)
+        });
 
     assert!(!wave2_balls.is_empty(), "Wave 2 NPCs must be spawned in space");
     assert_ne!(trigger_ball_2, trigger_ball_1);
@@ -620,7 +621,7 @@ async fn test_encounter_site_destruction_trigger_and_wave_progression() {
     }
 
     // Site completed!
-    with_combat_runtime(&ctx, |rt| {
+    eve_server::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
         let enc = rt.encounter_waves.get(&encounter_id).expect("Encounter director");
         assert!(enc.completed, "Site must be marked completed when final wave is eliminated");
     });
