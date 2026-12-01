@@ -4154,6 +4154,13 @@ async fn issue_1631_compound_simulated_ship_and_structure_inventory_round_trip()
     assert!(idor_rows.is_empty(), "foreign ship cargo must never appear in simulated stub");
 
     // 3. Undocked in solar system simulating Confessor (34317).
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.solar_system_id = sys_id;
+        }
+    });
     let mut space_sess = SessionState {
         session_id: 16_311,
         user_id: Some(char_id as u64),
@@ -4203,6 +4210,13 @@ async fn issue_1631_compound_simulated_ship_and_structure_inventory_round_trip()
 
     // 4. Docked in Upwell structure simulating Astrahus (35832, category 65) via both
     //    structure-bound and solar-system-bound `invbroker` monikers.
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.station_id = None;
+            ch.structure_id = Some(struct_id);
+            ch.solar_system_id = sys_id;
+        }
+    });
     let mut struct_sess = SessionState {
         session_id: 16_312,
         user_id: Some(char_id as u64),
@@ -4545,6 +4559,13 @@ async fn issue_1631_compound_inventory_id_security_location_and_negative_guards(
     );
 
     // Space-to-dock transition invalidates undocked simulated stub, and system jump invalidates verify.
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.solar_system_id = sys_id;
+        }
+    });
     let mut space_sess = SessionState {
         session_id: 16_324,
         user_id: Some(char_id as u64),
