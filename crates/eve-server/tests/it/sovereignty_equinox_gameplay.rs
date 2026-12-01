@@ -1188,10 +1188,16 @@ async fn test_skyhook_anchoring_linear_maturity_and_live_silo_ship_link_theft() 
     assert_eq!(final_insec, 0);
     assert!(final_sec > exp_lava_sec12);
     assert_reagent_sim_notice(theft_notices, final_sec, 0);
+    let can_id = ctx.db.with_snapshot(|s| {
+        s.items
+            .values()
+            .find(|i| i.type_id == 23 && i.owner_id == thief_cid && i.location_id == i64::from(sys_id))
+            .map(|i| i.item_id)
+    }).expect("Cargo Container 23 item created by skyhook theft");
     let balls = ctx.systems.get_or_spawn(sys_id).list_balls().await.unwrap();
-    let can_ball = balls.iter().find(|b| b.type_id == 23).expect("Cargo Container 23 spawned in space");
+    assert!(balls.iter().any(|b| b.id == can_id && b.type_id == 23), "Cargo Container 23 spawned in space");
     let stolen_qty: i32 = ctx.db.with_snapshot(|s| {
-        s.items.values().filter(|i| i.location_id == can_ball.id && i.type_id == TYPE_MAGMATIC_GAS).map(|i| i.quantity).sum()
+        s.items.values().filter(|i| i.location_id == can_id && i.type_id == TYPE_MAGMATIC_GAS).map(|i| i.quantity).sum()
     });
     assert!(stolen_qty > 0);
     assert_eq!(final_sec + stolen_qty as u64, 10 * lava_hourly);

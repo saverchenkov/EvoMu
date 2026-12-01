@@ -637,10 +637,16 @@ async fn test_skyhook_reagent_maturity_split_and_theft() {
         "secure bay retains matured reagents ({before_theft_sec} <= {after_theft_sec} < {total_before})"
     );
 
+    let can_id = ctx.db.with_snapshot(|s| {
+        s.items
+            .values()
+            .find(|i| i.type_id == 23 && i.owner_id == thief_cid && i.location_id == i64::from(sys_id))
+            .map(|i| i.item_id)
+    }).expect("Cargo Container 23 item created by skyhook theft");
     let balls = ctx.systems.get_or_spawn(sys_id).list_balls().await.unwrap();
-    let can_ball = balls.iter().find(|b| b.type_id == 23).expect("Cargo Container 23 spawned in space");
+    assert!(balls.iter().any(|b| b.id == can_id && b.type_id == 23), "Cargo Container 23 spawned in space");
     let stolen_qty: i32 = ctx.db.with_snapshot(|s| {
-        s.items.values().filter(|i| i.location_id == can_ball.id && i.type_id == TYPE_MAGMATIC_GAS).map(|i| i.quantity).sum()
+        s.items.values().filter(|i| i.location_id == can_id && i.type_id == TYPE_MAGMATIC_GAS).map(|i| i.quantity).sum()
     });
     assert_eq!(stolen_qty, (total_before - after_theft_sec) as i32);
 

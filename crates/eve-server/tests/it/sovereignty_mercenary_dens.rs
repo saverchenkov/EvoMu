@@ -1560,7 +1560,14 @@ async fn test_sov_power_workforce_fuel_upgrades_reagents_and_sites_parity() {
     let npc_balls: Vec<_> = balls.iter().filter(|b| b.type_id == 37_453).cloned().collect();
     // Major Threat Detection Array I: 3 wiki combat sites (Haven/Sanctum band) x 3 NPCs each, plus 1 ore site.
     assert_eq!(npc_balls.len(), 9);
-    let kinds: Vec<String> = ctx.db.with_snapshot(|s| s.cosmic_anomalies[&null_sys].iter().map(|a| a.anomaly_type.clone()).collect());
+    let sov_prefix = format!("SOV-{hub_a}-");
+    let kinds: Vec<String> = ctx.db.with_snapshot(|s| {
+        s.cosmic_anomalies[&null_sys]
+            .iter()
+            .filter(|a| a.anomaly_id.starts_with(&sov_prefix))
+            .map(|a| a.anomaly_type.clone())
+            .collect()
+    });
     assert_eq!((kinds.iter().filter(|k| *k == "Combat").count(), kinds.iter().filter(|k| *k == "Ore").count()), (3, 1));
 
     // Kill every spawned upgrade-site NPC rat via live subcap blaster fire -> credits Military Index, marks site cleared, and blocks instant respawn!
@@ -1591,7 +1598,7 @@ async fn test_sov_power_workforce_fuel_upgrades_reagents_and_sites_parity() {
         }
     }
     assert_eq!(ctx.db.with_snapshot(|s| s.sov_runtime.sov_npc_kills.get(&null_sys).copied().unwrap_or(0)), npc_balls.len() as u64, "last_shot={last_shot:?}");
-    assert!(ctx.db.with_snapshot(|s| s.cosmic_anomalies[&null_sys].iter().any(|a| a.anomaly_type == "Combat" && a.cleared)));
+    assert!(ctx.db.with_snapshot(|s| s.cosmic_anomalies[&null_sys].iter().any(|a| a.anomaly_id.starts_with(&sov_prefix) && a.anomaly_type == "Combat" && a.cleared)));
     eve_server::sp6_lifecycle::tick_background_cluster(&ctx).await;
     assert!(!ctx.systems.get_or_spawn(null_sys).list_balls().await.unwrap().iter().any(|b| b.type_id == 37_453), "cleared Threat Detection site must not immediately respawn");
     assert_eq!(matches!(ore_ball.type_id, 18..=22 | 1_223..=1_232), true);
