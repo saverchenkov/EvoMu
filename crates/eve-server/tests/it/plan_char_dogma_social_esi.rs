@@ -8,7 +8,7 @@ use crate::common;
 use eve_db::{InventoryFlag, InventoryItemRecord, KillmailRecord, TrainedSkillRecord};
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
-use eve_server::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
 use eve_server::router::ServerContext;
 use serde_json::json;
 use std::collections::HashMap;

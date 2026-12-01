@@ -556,7 +556,7 @@ async fn test_online_status_service_queries() {
         .unwrap()
         .entry(90_000_001)
         .or_default()
-        .push(eve_server::esi::runtime_state::EsiContactEntry {
+        .push(eve_esi::esi::runtime_state::EsiContactEntry {
             contact_id: 90_000_002,
             contact_type: "character".into(),
             standing: 5.0,

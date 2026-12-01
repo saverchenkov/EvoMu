@@ -19,7 +19,7 @@ use crate::esi_live_e2e_support::{
 use eve_db::WorldRepository;
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
-use eve_server::esi::{EsiRouter, OpenApiSpec};
+use eve_esi::esi::{EsiRouter, OpenApiSpec};
 use eve_server::router::ServerContext;
 use eve_server::world_seeder::seed_full_market_catalog;
 use glam::DVec3;

@@ -1,13 +1,67 @@
-//! Per-`ServerContext` runtime state for ESI endpoints whose mutable metadata extends beyond
-//! the compact `WorldStateSnapshot` tables (mail read/label/tombstone state, contact lists and
-//! labels, calendar responses, fleet MOTD/wing/squad/member hierarchy, and remote client UI events).
+//! Shared ESI runtime state moved down into `eve-server` (`#1679` Step B).
+//!
+//! Because `ServerContext::esi_state` is held directly on `ServerContext` (in the lower
+//! `runtime` layer) and accessed by both `eve-server` services (`character_contacts`,
+//! `fleet_social_persistence`, `fleet_social_mail`, `character_gm_tools`) and `eve-esi`
+//! route handlers, the shared data types live below `eve-esi` and are re-exported by
+//! `eve_esi::esi::runtime_state`.
 
 #![forbid(unsafe_code)]
 
 use eve_db::lock_rank::{RankedRwLock, RANK_LEAF};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+
+#[derive(Debug, Clone)]
+pub struct ErrorLimitWindow {
+    pub window_start_unix: u64,
+    pub errors_used: u32,
+}
+
+#[derive(Debug)]
+pub struct EsiRouterSharedState {
+    pub started_at_unix: AtomicU64,
+    pub error_windows: RwLock<HashMap<String, ErrorLimitWindow>>,
+    pub request_seq: AtomicU64,
+}
+
+impl Default for EsiRouterSharedState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EsiRouterSharedState {
+    pub fn new() -> Self {
+        Self {
+            started_at_unix: AtomicU64::new(u64::MAX),
+            error_windows: RwLock::new(HashMap::new()),
+            request_seq: AtomicU64::new(1),
+        }
+    }
+
+    pub fn with_started_at(started_at_unix: u64) -> Self {
+        Self {
+            started_at_unix: AtomicU64::new(started_at_unix),
+            error_windows: RwLock::new(HashMap::new()),
+            request_seq: AtomicU64::new(1),
+        }
+    }
+
+    pub fn get_or_init_started_at(&self, now: u64) -> u64 {
+        match self.started_at_unix.compare_exchange(
+            u64::MAX,
+            now,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => now,
+            Err(existing) => existing,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct EsiMailLabel {
@@ -68,12 +122,8 @@ pub struct EsiRuntimeState {
     pub deleted_mails: RankedRwLock<HashSet<(i64, i64)>, RANK_LEAF>,
     pub mail_meta: RankedRwLock<HashMap<(i64, i64), EsiMailMeta>, RANK_LEAF>,
     pub mail_labels: RankedRwLock<HashMap<i64, Vec<EsiMailLabel>>, RANK_LEAF>,
-    /// Legacy empty map retained only for integration test `.clear()` compatibility;
-    /// mailing lists are persisted canonically in `WorldStateSnapshot::mailing_lists`.
     pub mail_lists: RankedRwLock<HashMap<i64, Vec<(i64, String)>>, RANK_LEAF>,
     pub char_contacts: RankedRwLock<HashMap<i64, Vec<EsiContactEntry>>, RANK_LEAF>,
-    /// Legacy empty maps retained only for integration test `.clear()` compatibility;
-    /// contact labels and corp/alliance contacts live canonically in `WorldStateSnapshot`.
     pub char_contact_labels: RankedRwLock<HashMap<i64, Vec<(i64, String)>>, RANK_LEAF>,
     pub corp_contacts: RankedRwLock<HashMap<i64, Vec<EsiContactEntry>>, RANK_LEAF>,
     pub corp_contact_labels: RankedRwLock<HashMap<i64, Vec<(i64, String)>>, RANK_LEAF>,
@@ -91,7 +141,7 @@ pub struct EsiRuntimeState {
     pub war_allies: RankedRwLock<HashMap<i64, Vec<Value>>, RANK_LEAF>,
     pub custom_item_names: RankedRwLock<HashMap<i64, String>, RANK_LEAF>,
     pub next_custom_id: AtomicI64,
-    pub sso_router_state: std::sync::Arc<super::router::EsiRouterSharedState>,
+    pub sso_router_state: Arc<EsiRouterSharedState>,
 }
 
 impl Default for EsiRuntimeState {
@@ -125,7 +175,7 @@ impl EsiRuntimeState {
             war_allies: RankedRwLock::new(HashMap::new()),
             custom_item_names: RankedRwLock::new(HashMap::new()),
             next_custom_id: AtomicI64::new(16),
-            sso_router_state: std::sync::Arc::new(super::router::EsiRouterSharedState::new()),
+            sso_router_state: Arc::new(EsiRouterSharedState::new()),
         }
     }
 
@@ -210,12 +260,3 @@ impl EsiRuntimeState {
             .cloned()
     }
 }
-
-#[cfg(test)]
-#[path = "runtime_state_unit_tests.rs"]
-mod runtime_state_unit_tests;
-
-#[cfg(test)]
-#[path = "runtime_state_edges_tests.rs"]
-mod runtime_state_edges_tests;
-

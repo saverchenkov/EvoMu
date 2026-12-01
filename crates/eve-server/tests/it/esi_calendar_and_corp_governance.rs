@@ -8,7 +8,7 @@ use eve_db::{corp_roles, WorldRepository};
 use eve_machonet::service_roles::ROLE_GMH;
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
-use eve_server::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
 use eve_server::router::ServerContext;
 use eve_server::services::station_structure::structure_lifecycle as life;
 use eve_server::services::structure_acl_defense_rules as rules;
@@ -608,7 +608,7 @@ async fn test_esi_corp_structures_live_anchoring_services_fuel_and_profiles() {
     let burn_per_hr = (ctx.sde.types[&clone_svc_type].default_attributes[&life::ATTR_SERVICE_FUEL_PER_HOUR]
         * rules::service_module_fuel_multiplier(&ctx, fort_type, clone_svc_type))
     .round() as u64;
-    let exp_fuel_ts = eve_server::esi::sample_routes::format_iso8601_utc(fuel_tick_anchor + (u64::from(8_000 - online_cost) / burn_per_hr) * 3_600);
+    let exp_fuel_ts = eve_esi::esi::sample_routes::format_iso8601_utc(fuel_tick_anchor + (u64::from(8_000 - online_cost) / burn_per_hr) * 3_600);
 
     let s_svc = &get_json(&router, spec, &format!("/v4/corporations/{corp_id}/structures/"), Some(&ceo_tok), 200)[0];
     assert_eq!(s_svc["profile_id"], json!(prof1_id), "pending profile must wait 300s before applying");
@@ -635,5 +635,5 @@ async fn test_esi_corp_structures_live_anchoring_services_fuel_and_profiles() {
     let req_st = EsiHttpRequest::new("GET", format!("/v4/corporations/{corp_id}/structures/?page=1")).with_bearer_token(&ceo_tok);
     let (st_val, st_hdrs) = send_esi(&router, spec, &req_st, 200);
     assert_eq!(st_hdrs.get("x-pages").map(String::as_str), Some("1"));
-    assert_eq!(st_val[0]["unanchors_at"], json!(eve_server::esi::sample_routes::format_iso8601_utc(ctx.now_unix() + 7 * 86_400)));
+    assert_eq!(st_val[0]["unanchors_at"], json!(eve_esi::esi::sample_routes::format_iso8601_utc(ctx.now_unix() + 7 * 86_400)));
 }

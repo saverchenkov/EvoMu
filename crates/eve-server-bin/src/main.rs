@@ -96,6 +96,7 @@ async fn run_server(boot_start: std::time::Instant) -> Result<()> {
         )
         .map_err(|e| anyhow::anyhow!(e))?,
     );
+    eve_esi::register_sso_esi_delegate(&ctx);
     ctx.db.set_host_wiki_pve_catalog_autoload(true);
     let _ = eve_server::services::pve_dungeon_content::get_active_wiki_pve_catalog(&ctx);
     eve_server::starter_characters::provision_starter_characters(&ctx, &cfg).await;

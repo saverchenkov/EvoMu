@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::esi::{EsiHttpRequest, EsiRouter};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter};
 use crate::quasar_gateway::{NoticeScope, STATUS_FORBIDDEN, STATUS_OK};
 use crate::quasar_grpc::{frame_grpc_message, handle_quasar_grpc_connection};
 use crate::router::ServerContext;

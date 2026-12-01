@@ -9,7 +9,7 @@ use eve_db::{
     JumpCloneRecord, KillmailRecord, SkillQueueEntry, SystemDynamicState, UpwellStructureRecord,
     WarRecord,
 };
-use eve_server::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
 use eve_server::router::ServerContext;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -483,7 +483,7 @@ async fn test_esi3_universe_status_meta_dogma_killmails_insurance_fw() {
     assert_eq!(effect_16["effect_id"], json!(16));
 
     // 12. /v1/killmails/{killmail_id}/{killmail_hash}/
-    let valid_hash = eve_server::esi::sample_routes::compute_killmail_hash(
+    let valid_hash = eve_esi::esi::sample_routes::compute_killmail_hash(
         killmail_id,
         90_000_002,
         char_id,

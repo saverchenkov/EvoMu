@@ -105,7 +105,7 @@ async fn test_b22_corp_governance_shares_dividends_ceo_divisions_autokick() {
     }
     let mut esi_params = HashMap::new();
     esi_params.insert("corporation_id".to_string(), corp_id.to_string());
-    let esi_divs = eve_server::esi::sample_routes::dispatch_operation(
+    let esi_divs = eve_esi::esi::sample_routes::dispatch_operation(
         &ctx,
         ctx.now_unix(),
         "GET",
@@ -488,18 +488,18 @@ async fn test_b22_corp_projects_and_npc_corp_rules() {
     });
 
     // Verify live ESI `GET /v1/corporations/{corp_id}/projects/` reads unified Quasar projects & contributors
-    let router = eve_server::esi::EsiRouter::new(std::sync::Arc::clone(&ctx));
-    let spec = eve_server::esi::OpenApiSpec::pinned();
+    let router = eve_esi::esi::EsiRouter::new(std::sync::Arc::clone(&ctx));
+    let spec = eve_esi::esi::OpenApiSpec::pinned();
     let code_noscope = ctx.db.authorize_pkce("demo", "demo-secret", PILOT_1, "b22-esi", "https://localhost/cb", vec![], "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "S256", now_unix).unwrap();
     let tok_noscope = ctx.db.exchange_pkce_code(&code_noscope, "b22-esi", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", now_unix).unwrap().access_token;
-    assert_eq!(router.handle_request(&eve_server::esi::EsiHttpRequest::new("GET", format!("/v1/corporations/{corp_id}/projects/")).with_bearer_token(&tok_noscope)).status_code, 403);
+    assert_eq!(router.handle_request(&eve_esi::esi::EsiHttpRequest::new("GET", format!("/v1/corporations/{corp_id}/projects/")).with_bearer_token(&tok_noscope)).status_code, 403);
     let code_ok = ctx.db.authorize_pkce("demo", "demo-secret", PILOT_1, "b22-esi", "https://localhost/cb", vec!["esi-corporations.read_projects.v1".into()], "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "S256", now_unix).unwrap();
     let tok_ok = ctx.db.exchange_pkce_code(&code_ok, "b22-esi", "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", now_unix).unwrap().access_token;
-    let esi_resp = router.handle_request(&eve_server::esi::EsiHttpRequest::new("GET", format!("/v1/corporations/{corp_id}/projects/")).with_bearer_token(&tok_ok));
+    let esi_resp = router.handle_request(&eve_esi::esi::EsiHttpRequest::new("GET", format!("/v1/corporations/{corp_id}/projects/")).with_bearer_token(&tok_ok));
     assert_eq!(esi_resp.status_code, 200);
     spec.validate_response("GET", &format!("/v1/corporations/{corp_id}/projects/"), esi_resp.status_code, &esi_resp.headers, &esi_resp.body).expect("OpenAPI projects schema");
     let etag = esi_resp.header("etag").expect("ETag header").to_string();
-    assert_eq!(router.handle_request(&eve_server::esi::EsiHttpRequest::new("GET", format!("/v1/corporations/{corp_id}/projects/")).with_bearer_token(&tok_ok).with_header("If-None-Match", &etag)).status_code, 304);
+    assert_eq!(router.handle_request(&eve_esi::esi::EsiHttpRequest::new("GET", format!("/v1/corporations/{corp_id}/projects/")).with_bearer_token(&tok_ok).with_header("If-None-Match", &etag)).status_code, 304);
     let esi_json: serde_json::Value = serde_json::from_slice(&esi_resp.body).unwrap();
     let mine_entry = esi_json.as_array().unwrap().iter().find(|p| p["project_id"] == pid_mine).expect("Mine Veldspar in ESI projects");
     assert_eq!(mine_entry["current_quantity"], 10);

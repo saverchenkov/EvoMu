@@ -96,7 +96,7 @@ impl LogRingBuffer {
 fn format_log_line(e: &LogRingEntry) -> String {
     let secs = e.timestamp_millis / 1000;
     let millis = e.timestamp_millis % 1000;
-    let (y, m, d, hh, mm, ss) = crate::esi::sample_routes::civil_from_unix(secs);
+    let (y, m, d, hh, mm, ss) = crate::esi_spike_shims::civil_from_unix(secs);
     format!(
         "{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{millis:03}Z {:<5} [{}] {}",
         e.level, e.target, e.message

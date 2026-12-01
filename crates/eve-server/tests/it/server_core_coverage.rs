@@ -15,7 +15,7 @@ use eve_db::{
     WarLifecycleMeta, WarRecord, WorldRepository,
 };
 use eve_sde::SdeRegistry;
-use eve_server::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
 use eve_server::router::ServerContext;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};

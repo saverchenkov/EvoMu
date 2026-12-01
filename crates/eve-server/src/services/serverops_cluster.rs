@@ -1738,7 +1738,7 @@ pub fn execute_daily_maintenance_jobs(ctx: &ServerContext) -> HashMap<String, i6
 
         // 3. 28d Industry System Cost Indices Recompute
         let sci_rows =
-            crate::esi::economy_industry_routes::compute_industry_system_cost_indices(&ctx.sde, snap, now);
+            crate::esi_spike_shims::compute_industry_system_cost_indices(&ctx.sde, snap, now);
         let active_sci_count = sci_rows
             .iter()
             .filter(|v| {
@@ -1746,8 +1746,8 @@ pub fn execute_daily_maintenance_jobs(ctx: &ServerContext) -> HashMap<String, i6
                     arr.iter().any(|e| {
                         let ci = e["cost_index"]
                             .as_f64()
-                            .unwrap_or(crate::esi::economy_industry_routes::BASELINE_SYSTEM_COST_INDEX);
-                        (ci - crate::esi::economy_industry_routes::BASELINE_SYSTEM_COST_INDEX).abs() > 1e-9
+                            .unwrap_or(crate::esi_spike_shims::BASELINE_SYSTEM_COST_INDEX);
+                        (ci - crate::esi_spike_shims::BASELINE_SYSTEM_COST_INDEX).abs() > 1e-9
                     })
                 })
             })

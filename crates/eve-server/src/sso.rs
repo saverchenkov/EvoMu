@@ -10,7 +10,6 @@
 
 #![forbid(unsafe_code)]
 
-use crate::esi::{EsiHttpRequest, EsiRouter};
 use crate::router::ServerContext;
 use anyhow::Result;
 use eve_db::{DbError, SsoTokenClaims};
@@ -606,51 +605,19 @@ fn delegate_to_esi_router(
     headers: &HashMap<String, String>,
     body: &[u8],
 ) -> HttpResponse {
-    let Some(shared_ctx) = arc_ctx else {
-        return HttpResponse::json(
-            404,
-            "Not Found",
-            json!({
-                "error": "not_found",
-                "error_description": format!("Unknown SSO/ESI endpoint: {method} {target}")
-            }),
-        );
-    };
-    let router = EsiRouter::for_sso(shared_ctx);
-
-    let mut esi_req = EsiHttpRequest::new(method, target).with_body(body.to_vec());
-    for (k, v) in headers {
-        esi_req = esi_req.with_header(k.clone(), v.clone());
-    }
-    let esi_resp = router.handle_request(&esi_req);
-    let status_text = match esi_resp.status_code {
-        200 => "OK",
-        201 => "Created",
-        204 => "No Content",
-        304 => "Not Modified",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        420 => "Error Limited",
-        422 => "Unprocessable Entity",
-        500 => "Internal Server Error",
-        _ => "OK",
-    };
-    let mut out_headers = Vec::new();
-    for (k, v) in &esi_resp.headers {
-        if !k.eq_ignore_ascii_case("content-type") && !k.eq_ignore_ascii_case("content-length") {
-            out_headers.push((k.clone(), v.clone()));
+    if let Some(shared_ctx) = arc_ctx {
+        if let Some(handler) = shared_ctx.esi_http_delegate.get() {
+            return handler(shared_ctx, method, target, headers, body);
         }
     }
-    HttpResponse {
-        status_code: esi_resp.status_code,
-        status_text,
-        content_type: "application/json; charset=utf-8",
-        headers: out_headers,
-        body: esi_resp.body,
-    }
+    HttpResponse::json(
+        404,
+        "Not Found",
+        json!({
+            "error": "not_found",
+            "error_description": format!("Unknown SSO/ESI endpoint: {method} {target}")
+        }),
+    )
 }
 
 fn handle_oauth_authorize(

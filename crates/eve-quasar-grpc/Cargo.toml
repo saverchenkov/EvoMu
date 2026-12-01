@@ -29,6 +29,7 @@ testkit = ["eve-server/testkit", "eve-db/testkit", "eve-proto/testkit", "dep:eve
 
 [dev-dependencies]
 eve-db = { path = "../eve-db", features = ["demo-seed", "testkit"] }
+eve-esi = { path = "../eve-esi", features = ["demo-seed", "testkit"] }
 eve-proto = { path = "../eve-proto", features = ["testkit"] }
 eve-server = { path = "../eve-server", features = ["demo-seed", "testkit"] }
 eve-testkit = { path = "../eve-testkit" }

@@ -142,7 +142,7 @@ pub(super) async fn tick_entosis_captures(ctx: &ServerContext, now_unix: u64) {
     if entries.is_empty() {
         return;
     }
-    let sov_types = crate::esi::sov_fw_routes::sov_structure_type_ids(&ctx.sde);
+    let sov_types = crate::esi_spike_shims::sov_structure_type_ids(&ctx.sde);
 
     for (target_id, (mut char_id, mut alliance_id, mut ship_id, mut accrued_secs, last_ts)) in entries {
         let meta = ctx.db.with_snapshot(|snap| {

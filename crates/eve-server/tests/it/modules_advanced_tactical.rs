@@ -1193,7 +1193,7 @@ use eve_db::{InventoryFlag, UpwellStructureRecord};
 use eve_destiny::{Ball, DestinyEvent, DVec3, MovementMode, WarpPhase};
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
-use eve_server::esi::{EsiHttpRequest, EsiRouter};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter};
 use std::collections::HashMap;
 use std::sync::Arc;
 

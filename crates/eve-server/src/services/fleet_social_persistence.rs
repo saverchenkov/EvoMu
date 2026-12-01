@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::esi::runtime_state::{EsiContactEntry, EsiMailLabel, EsiRuntimeState};
+use crate::esi_runtime_state::{EsiContactEntry, EsiMailLabel, EsiRuntimeState};
 use crate::router::ServerContext;
 use eve_db::IskCents;
 use eve_proto::{BridgeRpcError, PyRep};
@@ -11,46 +11,46 @@ use eve_sde::classification::{classify_owner, OwnerKind};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct MailingListState {
-    pub(crate) list_id: i64,
-    pub(crate) name: String,
-    pub(crate) owner_id: i64,
-    pub(crate) default_access: i64,
-    pub(crate) default_role: i64,
-    pub(crate) cost: i64,
-    pub(crate) members: HashMap<i64, i64>,
-    pub(crate) entity_access: HashMap<i64, i64>,
-    pub(crate) welcome_mail: Option<(String, String)>,
-    pub(crate) mail_ids: HashSet<i64>,
+pub struct MailingListState {
+    pub list_id: i64,
+    pub name: String,
+    pub owner_id: i64,
+    pub default_access: i64,
+    pub default_role: i64,
+    pub cost: i64,
+    pub members: HashMap<i64, i64>,
+    pub entity_access: HashMap<i64, i64>,
+    pub welcome_mail: Option<(String, String)>,
+    pub mail_ids: HashSet<i64>,
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct CalendarEventState {
-    pub(crate) event_id: i64,
-    pub(crate) owner_id: i64,
-    pub(crate) creator_id: i64,
-    pub(crate) event_date_time: i64,
-    pub(crate) duration: i64,
-    pub(crate) importance: i64,
-    pub(crate) title: String,
-    pub(crate) description: String,
-    pub(crate) _scope: String,
-    pub(crate) responses: HashMap<i64, i64>,
-    pub(crate) is_deleted: bool,
+pub struct CalendarEventState {
+    pub event_id: i64,
+    pub owner_id: i64,
+    pub creator_id: i64,
+    pub event_date_time: i64,
+    pub duration: i64,
+    pub importance: i64,
+    pub title: String,
+    pub description: String,
+    pub _scope: String,
+    pub responses: HashMap<i64, i64>,
+    pub is_deleted: bool,
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct SocialExtrasState {
+pub struct SocialExtrasState {
     pub(crate) next_id: i64,
     pub(crate) mailing_lists_seeded: bool,
     pub(crate) cspa_charges: HashMap<i64, IskCents>,
     pub(crate) trashed_mails: HashSet<(i64, i64)>,
-    pub(crate) mailing_lists: HashMap<i64, MailingListState>,
-    pub(crate) mail_headers_meta: HashMap<i64, crate::services::mail_notify::MailHeaderMeta>,
+    pub mailing_lists: HashMap<i64, MailingListState>,
+    pub mail_headers_meta: HashMap<i64, crate::services::mail_notify::MailHeaderMeta>,
     pub(crate) contacts: HashMap<i64, HashMap<i64, (f64, bool, u64)>>,
-    pub(crate) blocked: HashMap<i64, HashSet<i64>>,
+    pub blocked: HashMap<i64, HashSet<i64>>,
     pub(crate) char_notes: HashMap<(i64, i64), String>,
-    pub(crate) calendar_events: HashMap<i64, CalendarEventState>,
+    pub calendar_events: HashMap<i64, CalendarEventState>,
     pub(crate) muted_in_channel: HashMap<(String, i64), (u64, String)>,
     pub(crate) blocked_in_channel: HashMap<String, HashSet<i64>>,
     pub(crate) delayed_local_speakers: HashMap<String, HashSet<i64>>,
@@ -232,7 +232,7 @@ pub fn record_contact_notification_entry(
     let send_date_unix = ctx.now_unix();
     if let Ok(mut notif_map) = ctx.esi_state.contact_notifications.write() {
         let list = notif_map.entry(target_contact_id).or_default();
-        list.push(crate::esi::runtime_state::EsiContactNotification {
+        list.push(crate::esi_runtime_state::EsiContactNotification {
             notification_id: nid,
             sender_character_id: sender_char_id,
             send_date_unix,
@@ -297,13 +297,13 @@ pub fn load_contact_notifications_for_char(
     ctx: &ServerContext,
     snap: &eve_db::WorldStateSnapshot,
     char_id: i64,
-) -> Vec<crate::esi::runtime_state::EsiContactNotification> {
-    let mut by_id: HashMap<i64, crate::esi::runtime_state::EsiContactNotification> = HashMap::new();
+) -> Vec<crate::esi_runtime_state::EsiContactNotification> {
+    let mut by_id: HashMap<i64, crate::esi_runtime_state::EsiContactNotification> = HashMap::new();
     if let Some(persisted) = snap.char_contact_notifications.get(&char_id) {
         for n in persisted {
             by_id.insert(
                 n.notification_id,
-                crate::esi::runtime_state::EsiContactNotification {
+                crate::esi_runtime_state::EsiContactNotification {
                     notification_id: n.notification_id,
                     sender_character_id: n.sender_character_id,
                     send_date_unix: n.send_date_unix,
@@ -456,7 +456,7 @@ pub(crate) fn sync_calendar_events_to_db(ctx: &ServerContext) {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct CalendarEventResponseMeta {
+pub struct CalendarEventResponseMeta {
     pub owner_id: i64,
     pub event_date_time: i64,
     pub duration: i64,
@@ -464,7 +464,7 @@ pub(crate) struct CalendarEventResponseMeta {
     pub importance: i64,
 }
 
-pub(crate) fn update_calendar_response_from_esi(
+pub fn update_calendar_response_from_esi(
     ctx: &ServerContext,
     char_id: i64,
     event_id: i64,
@@ -648,7 +648,7 @@ pub fn hydrate_social_state_from_db(ctx: &ServerContext) {
                     ctx.esi_state
                         .next_custom_id
                         .fetch_max(n.notification_id + 1, std::sync::atomic::Ordering::Relaxed);
-                    converted.push(crate::esi::runtime_state::EsiContactNotification {
+                    converted.push(crate::esi_runtime_state::EsiContactNotification {
                         notification_id: n.notification_id,
                         sender_character_id: n.sender_character_id,
                         send_date_unix: n.send_date_unix,

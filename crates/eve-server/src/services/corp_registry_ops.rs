@@ -528,7 +528,7 @@ pub fn handle(
                     };
                     const HANGAR_DIV_MASK: u64 = eve_db::corp_roles::CORP_DELAYED_DIVISION_ROLE_MASK;
                     let dec = |m: u64| -> Vec<String> {
-                        crate::esi::corp_governance_routes::decode_corp_roles(m).into_iter().map(String::from).collect()
+                        crate::domain::corp_governance::decode_corp_roles(m).into_iter().map(String::from).collect()
                     };
                     let split_hangar = |old_m: u64, prev_p: u64, new_m: u64, touched: bool| -> (u64, u64, u64) {
                         let (held, desired) = (old_m & HANGAR_DIV_MASK, new_m & HANGAR_DIV_MASK);

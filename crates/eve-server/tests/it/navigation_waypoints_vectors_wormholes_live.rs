@@ -11,7 +11,7 @@
 
 use eve_destiny::MovementMode;
 use eve_proto::PyRep;
-use eve_server::esi::{EsiHttpRequest, EsiRouter};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter};
 use eve_server::router::ServerContext;
 use eve_server::services::space_destiny::derive_wormhole_buckets_raw;
 use eve_server::services::wormhole_lifecycle_ops::wspace_static_specs_for_system;

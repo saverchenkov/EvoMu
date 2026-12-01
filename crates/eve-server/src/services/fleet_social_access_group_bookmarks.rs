@@ -420,7 +420,7 @@ pub(crate) fn emit_shared_folder_updated_to_authorized_viewers(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum AccessLevel {
+pub enum AccessLevel {
     None = 0,
     View = 1,
     Use = 2,
@@ -428,7 +428,7 @@ pub(crate) enum AccessLevel {
     Admin = 4,
 }
 
-pub(crate) fn folder_access_level(
+pub fn folder_access_level(
     snap: &eve_db::WorldStateSnapshot,
     session: &SessionState,
     char_id: i64,

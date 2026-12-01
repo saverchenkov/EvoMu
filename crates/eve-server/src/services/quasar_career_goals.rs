@@ -2048,7 +2048,7 @@ pub(crate) fn record_career_sub_kind_gateway(
 }
 
 /// Emits a sub-kind-qualified AIR Career Program gameplay event for `char_id`.
-pub(crate) fn record_career_sub_kind(
+pub fn record_career_sub_kind(
     ctx: &crate::router::ServerContext,
     char_id: i64,
     activity_kind: &str,

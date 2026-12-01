@@ -328,7 +328,7 @@ pub fn calculate_route_with_waypoints(
         return Ok(vec![origin_sys]);
     }
 
-    let base_adj = crate::esi::universe_routes::cached_base_jump_adjacency(ctx);
+    let base_adj = crate::esi_spike_shims::cached_base_jump_adjacency(ctx);
     let mut full_route = vec![origin_sys];
     let mut current_sys = origin_sys;
 

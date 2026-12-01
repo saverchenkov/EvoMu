@@ -4,7 +4,7 @@
 //! `check_mail_recipient_blocks`).
 
 use super::*;
-use crate::esi::runtime_state::EsiContactEntry;
+use crate::esi_runtime_state::EsiContactEntry;
 use crate::router::ServerContext;
 use eve_db::{InventoryFlag, InventoryItemRecord, WorldRepository};
 use eve_machonet::SessionState;

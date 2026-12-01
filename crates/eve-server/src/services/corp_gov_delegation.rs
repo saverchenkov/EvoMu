@@ -305,7 +305,7 @@ pub(crate) fn handle_get_shares_by_shareholder(
 pub(crate) fn encode_corp_roles(names: &[String]) -> u64 {
     let mut mask = 0u64;
     for name in names {
-        for &(bit, client_name, esi_name) in crate::esi::corp_governance_routes::CORP_ROLE_DEFINITIONS
+        for &(bit, client_name, esi_name) in crate::domain::corp_governance::CORP_ROLE_DEFINITIONS
         {
             if name == esi_name || name == client_name {
                 mask |= bit;

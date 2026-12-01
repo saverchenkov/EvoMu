@@ -9,7 +9,7 @@ use eve_machonet::{service_roles, SessionState};
 use eve_proto::quasar::{encode_bytes_field, encode_string_field, encode_varint_field, EvePublicRequest, EvePublicResponse, GoogleAny, GoogleTimestamp, TYPE_GOOGLEAPIS_PREFIX};
 use eve_proto::quasar_wire::{decode_fields, ProtoWireValue};
 use eve_proto::PyRep;
-use eve_server::esi::{EsiHttpRequest, EsiRouter};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter};
 use eve_server::quasar_gateway::{STATUS_FORBIDDEN, STATUS_OK};
 use eve_server::router::ServerContext;
 use eve_server::world_seeder::seed_full_market_catalog;

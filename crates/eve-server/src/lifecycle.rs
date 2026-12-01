@@ -91,13 +91,13 @@ pub fn set_last_tick_lateness_ms(lateness_ms: i64) {
 
 /// Formats `unix_secs` as an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
 pub fn format_utc_iso8601(unix_secs: u64) -> String {
-    crate::esi::sample_routes::format_iso8601_utc(unix_secs)
+    crate::esi_spike_shims::format_iso8601_utc(unix_secs)
 }
 
 /// Formats the hourly archive filename (`lifecycle-YYYYMMDD-HH.jsonl`) for `hour_bucket = unix_secs / 3600`.
 pub fn hourly_archive_filename(hour_bucket: u64) -> String {
     let unix_secs = hour_bucket.saturating_mul(3600);
-    let (year, month, day, hh, _mm, _ss) = crate::esi::sample_routes::civil_from_unix(unix_secs);
+    let (year, month, day, hh, _mm, _ss) = crate::esi_spike_shims::civil_from_unix(unix_secs);
     format!("lifecycle-{year:04}{month:02}{day:02}-{hh:02}.jsonl")
 }
 

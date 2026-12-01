@@ -690,7 +690,7 @@ use eve_db::base64url_encode_no_pad;
 use eve_machonet::SessionState;
 use eve_proto::quasar::{sha256_bytes, EvePublicRequest, GoogleAny, GoogleTimestamp, QuasarMessage};
 use eve_proto::PyRep;
-use eve_server::esi::{EsiHttpRequest, EsiRouter};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter};
 use eve_server::router::ServerContext;
 use glam::DVec3;
 use std::collections::HashMap;

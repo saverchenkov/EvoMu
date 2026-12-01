@@ -512,8 +512,8 @@ pub(crate) fn handle_mail_and_calendar(
                 Err(e) => return Some(Err(e)),
             };
             if let Ok(mut map) = ctx.esi_state.mail_labels.write() {
-                let esi_list = map.entry(char_id).or_insert_with(crate::esi::runtime_state::EsiRuntimeState::default_mail_labels);
-                esi_list.push(crate::esi::runtime_state::EsiMailLabel { label_id: lid, name: name.to_string(), color: color.to_string() });
+                let esi_list = map.entry(char_id).or_insert_with(crate::esi_runtime_state::EsiRuntimeState::default_mail_labels);
+                esi_list.push(crate::esi_runtime_state::EsiMailLabel { label_id: lid, name: name.to_string(), color: color.to_string() });
             }
             Some(Ok(PyRep::Integer(lid)))
         }

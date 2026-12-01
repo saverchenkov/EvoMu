@@ -592,7 +592,7 @@ use eve_machonet::handshake::*;
 use eve_machonet::{SessionState, VersionExchange};
 use eve_proto::quasar::{EvePublicRequest, EvePublicResponse, GoogleAny, GoogleTimestamp, QuasarMessage};
 use eve_proto::{BridgeRpcError, PyRep};
-use eve_server::esi::{EsiHttpRequest, EsiRouter};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter};
 use eve_server::router::ServerContext;
 use glam::DVec3;
 use serde_json::Value;
@@ -2781,8 +2781,8 @@ use eve_db::corp_roles::{
 use eve_db::{AllianceRecord, CorporationRecord, IskCents, TrainedSkillRecord};
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
-use eve_server::esi::router::EsiRouter;
-use eve_server::esi::{EsiHttpRequest, OpenApiSpec};
+use eve_esi::esi::router::EsiRouter;
+use eve_esi::esi::{EsiHttpRequest, OpenApiSpec};
 use eve_server::router::ServerContext;
 use eve_server::services::sov_services::claim_system_sovereignty;
 use serde_json::{json, Value};
@@ -3345,8 +3345,8 @@ use eve_destiny::{Ball, MovementMode};
 use eve_machonet::SessionState;
 use eve_proto::quasar::{encode_bytes_field, encode_string_field, encode_varint_field};
 use eve_proto::PyRep;
-use eve_server::esi::router::EsiRouter;
-use eve_server::esi::{EsiHttpRequest, OpenApiSpec};
+use eve_esi::esi::router::EsiRouter;
+use eve_esi::esi::{EsiHttpRequest, OpenApiSpec};
 use eve_server::quasar_gateway::{STATUS_OK, STATUS_UNAUTHORIZED};
 use eve_server::router::ServerContext;
 use eve_server::services::quasar_payment_store_types::{
@@ -4450,8 +4450,8 @@ use eve_proto::quasar::{
     EvePublicResponse, GoogleAny, GoogleTimestamp, QuasarMessage, TYPE_GOOGLEAPIS_PREFIX,
 };
 use eve_proto::PyRep;
-use eve_server::esi::router::EsiRouter;
-use eve_server::esi::{EsiHttpRequest, OpenApiSpec};
+use eve_esi::esi::router::EsiRouter;
+use eve_esi::esi::{EsiHttpRequest, OpenApiSpec};
 use eve_server::router::ServerContext;
 use eve_server::services::mission_fixture;
 use glam::DVec3;
@@ -5157,7 +5157,7 @@ use eve_proto::quasar::{
 };
 use eve_proto::PyRep;
 use eve_sde::SdeRegistry;
-use eve_server::esi::{EsiHttpRequest, EsiRouter};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter};
 use eve_server::quasar_gateway::STATUS_OK;
 use eve_server::router::ServerContext;
 use glam::DVec3;

@@ -681,7 +681,7 @@ fn station_direct_trade_rejects_offline_duplicate_and_blocked_and_cleans_bounds(
     // 2. Contact blocklist rejects InitiateTrade when partner blocked initiator
     ctx.esi_state.char_contacts.write().unwrap().insert(
         char_b,
-        vec![crate::esi::runtime_state::EsiContactEntry {
+        vec![crate::esi_runtime_state::EsiContactEntry {
             contact_id: char_a,
             standing: -10.0,
             contact_type: "character".into(),

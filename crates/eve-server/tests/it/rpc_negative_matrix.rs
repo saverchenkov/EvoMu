@@ -22,7 +22,7 @@ use eve_destiny::{Ball, BallId, CombatState, TargetLock, WarpBubbleMgr};
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
 use eve_sde::{SdeRegistry, SolarSystemId};
-use eve_server::esi::runtime_state::{
+use eve_esi::esi::runtime_state::{
     EsiCalendarEvent, EsiContactEntry, EsiContactNotification, EsiCorpHistoryEntry, EsiMailLabel,
     EsiMailMeta, EsiRuntimeState,
 };

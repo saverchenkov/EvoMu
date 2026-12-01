@@ -1184,7 +1184,7 @@ fn social_extras_leaf_lock_order_and_poison_recovery_across_chat_ops() {
     // Invite: ESI contact blocked with standing 0.0 rejects, standing 5.0 overrides block & waives CSPA
     ctx.esi_state.char_contacts.write().unwrap().insert(
         90_000_002,
-        vec![crate::esi::runtime_state::EsiContactEntry {
+        vec![crate::esi_runtime_state::EsiContactEntry {
             contact_id: 90_000_001,
             contact_type: "character".into(),
             standing: 0.0,

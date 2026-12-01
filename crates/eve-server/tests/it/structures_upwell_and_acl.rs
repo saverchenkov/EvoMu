@@ -5009,7 +5009,7 @@ use crate::esi_routes::issue_token_with_scopes;
 use eve_db::{InventoryFlag, InventoryItemRecord, UpwellStructureRecord};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
-use eve_server::esi::{EsiHttpRequest, EsiRouter};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter};
 use eve_server::router::ServerContext;
 use eve_server::services::station_structure::structure_lifecycle as life;
 use eve_server::services::station_structure::structure_upwell_ops::{load_ext_state, save_ext_state};

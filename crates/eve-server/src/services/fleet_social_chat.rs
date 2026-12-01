@@ -21,7 +21,7 @@ use fleet_social_chat_auth_ops::{
     validate_channel_join_auth,
 };
 
-pub(crate) use super::fleet_social_persistence::{
+pub use super::fleet_social_persistence::{
     CalendarEventState, SocialExtrasState,
 };
 

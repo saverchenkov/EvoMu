@@ -1169,7 +1169,7 @@ pub fn register_handlers(
 }
 
 /// Deterministic `(major, minor, patch)` version tuple for MapTags `Universe` FlatBuffer bundles.
-pub(crate) fn maptags_cdn_version(sde: &SdeRegistry) -> (u32, u32, u32) {
+pub fn maptags_cdn_version(sde: &SdeRegistry) -> (u32, u32, u32) {
     let v_major = eve_machonet::V24_VERSION_NUMBER.trunc() as u32;
     let v_minor = (eve_machonet::V24_VERSION_NUMBER.fract() * 100.0).round() as u32;
     (v_major, v_minor, sde.solar_systems.len() as u32)
@@ -1182,7 +1182,7 @@ pub(crate) fn maptags_cdn_version(sde: &SdeRegistry) -> (u32, u32, u32) {
 /// - `Universe`: `0 -> Regions ([Region])`, `1 -> Constellations ([Constellation])`, `2 -> Systems ([System])`
 /// - `Region` / `Constellation` / `System`: `0 -> ContainerId (uint64)`, `1 -> Tags ([string])`
 /// Container IDs are sorted ascending so serialized bytes and IEEE CRC32 are deterministic.
-pub(crate) fn encode_universe_maptags_flatbuffer(sde: &SdeRegistry) -> Vec<u8> {
+pub fn encode_universe_maptags_flatbuffer(sde: &SdeRegistry) -> Vec<u8> {
     use super::quasar_achievements_flatbuffer::FlatBufferWriter;
 
     let mut region_ids: Vec<u64> = sde.regions.keys().map(|&id| u64::from(id)).collect();

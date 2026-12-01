@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::esi::runtime_state::EsiContactEntry;
+use crate::esi_runtime_state::EsiContactEntry;
 use crate::router::{NotificationTarget, ServerContext};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};

@@ -13,7 +13,7 @@ use eve_db::{
 };
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
-use eve_server::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
 use eve_server::router::ServerContext;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -478,7 +478,7 @@ async fn test_esi6_industry_jobs_fields_and_completion() {
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let spec = OpenApiSpec::pinned();
-    let fmt = eve_server::esi::sample_routes::format_iso8601_utc;
+    let fmt = eve_esi::esi::sample_routes::format_iso8601_utc;
 
     let char_id = 90_000_001_i64;
     let corp_id = 98_000_621_i64;
@@ -672,7 +672,7 @@ use eve_db::{
 };
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
-use eve_server::esi::{EsiRouter, OpenApiSpec};
+use eve_esi::esi::{EsiRouter, OpenApiSpec};
 use eve_server::router::ServerContext;
 use eve_server::services::station_structure::structure_upwell_ops::{
     load_ext_state, save_ext_state, StructureAccessProfile,
@@ -1201,7 +1201,7 @@ use eve_db::{
 };
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
-use eve_server::esi::{EsiRouter, OpenApiSpec};
+use eve_esi::esi::{EsiRouter, OpenApiSpec};
 use eve_server::router::ServerContext;
 use serde_json::json;
 use std::sync::Arc;
@@ -1721,7 +1721,7 @@ use eve_db::{
 use eve_destiny::{Ball, MovementMode};
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
-use eve_server::esi::{EsiRouter, OpenApiSpec};
+use eve_esi::esi::{EsiRouter, OpenApiSpec};
 use eve_server::router::ServerContext;
 use glam::DVec3;
 use serde_json::json;
@@ -2265,7 +2265,7 @@ use eve_db::{
 };
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
-use eve_server::esi::{EsiRouter, OpenApiSpec};
+use eve_esi::esi::{EsiRouter, OpenApiSpec};
 use eve_server::router::ServerContext;
 use serde_json::json;
 use std::sync::Arc;
@@ -2452,7 +2452,7 @@ pub(crate) mod esi_market_groups_sde_descriptions {
         corp_roles, CorporationRecord, InventoryFlag, IskCents, UpwellStructureRecord,
     };
     use eve_proto::PyRep;
-    use eve_server::esi::{EsiRouter, OpenApiSpec};
+    use eve_esi::esi::{EsiRouter, OpenApiSpec};
     use eve_server::services::station_structure::structure_upwell_ops::{
         load_ext_state, save_ext_state, StructureAccessProfile,
     };
@@ -2948,7 +2948,7 @@ pub(crate) mod esi6_contracts_character_corporation_public {
         InventoryFlag, IskCents, TrainedSkillRecord,
     };
     use eve_proto::PyRep;
-    use eve_server::esi::{EsiRouter, OpenApiSpec};
+    use eve_esi::esi::{EsiRouter, OpenApiSpec};
     use serde_json::json;
     use std::sync::Arc;
 
@@ -3474,7 +3474,7 @@ pub(crate) mod esi6_industry_mining_routes {
     };
     use eve_destiny::{Ball, MovementMode};
     use eve_proto::PyRep;
-    use eve_server::esi::{EsiRouter, OpenApiSpec};
+    use eve_esi::esi::{EsiRouter, OpenApiSpec};
     use glam::DVec3;
     use serde_json::json;
     use std::sync::Arc;
@@ -4008,8 +4008,8 @@ pub(crate) mod esi_corp_role_gated_mining {
     use eve_db::{CorporationRecord, InventoryFlag, InventoryItemRecord, IskCents};
     use eve_destiny::{Ball, MovementMode};
     use eve_proto::PyRep;
-    use eve_server::esi::sample_routes::is_operation_implemented;
-    use eve_server::esi::{EsiHttpRequest, EsiRouter};
+    use eve_esi::esi::sample_routes::is_operation_implemented;
+    use eve_esi::esi::{EsiHttpRequest, EsiRouter};
     use glam::DVec3;
     use serde_json::{json, Value};
     use std::collections::{HashMap, HashSet};
@@ -4671,7 +4671,7 @@ pub(crate) mod esi_corp_mining_customs_offices {
     };
     use eve_machonet::SessionState;
     use eve_proto::PyRep;
-    use eve_server::esi::{send_raw_esi_request, EsiHttpRequest, EsiServer, OpenApiSpec};
+    use eve_esi::esi::{send_raw_esi_request, EsiHttpRequest, EsiServer, OpenApiSpec};
     use eve_server::router::ServerContext;
     use glam::DVec3;
     use serde_json::Value;
@@ -5370,7 +5370,7 @@ pub(crate) mod esi_fw_stats_systems_leaderboards {
 
     use eve_machonet::SessionState;
     use eve_proto::PyRep;
-    use eve_server::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
+    use eve_esi::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
     use eve_server::router::ServerContext;
     use eve_server::services::combat_crimewatch::process_ship_destruction_with_aggression;
     use eve_server::services::pve_incursion_sites::on_incursion_boss_destroyed;
@@ -6016,7 +6016,7 @@ pub(crate) mod esi_char_public_contracts_live {
     };
     use eve_machonet::SessionState;
     use eve_proto::PyRep;
-    use eve_server::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
+    use eve_esi::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
     use eve_server::router::ServerContext;
     use eve_server::services::industry_pi::industry_facilities_bps::save_facility_taxes;
     use std::collections::HashMap;
@@ -6694,7 +6694,7 @@ pub(crate) mod esi_char_contract_party_isolation {
     };
     use eve_machonet::SessionState;
     use eve_proto::PyRep;
-    use eve_server::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
+    use eve_esi::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
     use eve_server::router::ServerContext;
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -7345,8 +7345,8 @@ pub(crate) mod esi_calendar_rpc_http_persistence {
     };
     use eve_db::{AllianceRecord, CorporationRecord, IskCents, TrainedSkillRecord};
     use eve_proto::PyRep;
-    use eve_server::esi::router::EsiRouter;
-    use eve_server::esi::{EsiHttpRequest, OpenApiSpec};
+    use eve_esi::esi::router::EsiRouter;
+    use eve_esi::esi::{EsiHttpRequest, OpenApiSpec};
     use eve_server::services::sov_services::claim_system_sovereignty;
     use serde_json::{json, Value};
     use std::collections::HashSet;
@@ -7886,8 +7886,8 @@ pub(crate) mod esi_corp_blueprints_structures_live {
     use eve_machonet::SessionState;
     use eve_proto::quasar::{encode_bytes_field, encode_string_field, encode_varint_field, WireMessage};
     use eve_proto::PyRep;
-    use eve_server::esi::router::EsiRouter;
-    use eve_server::esi::{EsiHttpRequest, OpenApiSpec};
+    use eve_esi::esi::router::EsiRouter;
+    use eve_esi::esi::{EsiHttpRequest, OpenApiSpec};
     use eve_server::quasar_gateway::{STATUS_OK, STATUS_UNAUTHORIZED};
     use eve_server::services::quasar_payment_store_types::{
         save_store_catalog, PaymentTokenRecord, StoreCatalog, StoreCategory,

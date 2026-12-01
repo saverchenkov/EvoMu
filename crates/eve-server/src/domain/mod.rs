@@ -18,8 +18,6 @@ pub mod transitions;
 pub mod wars;
 
 #[cfg(test)]
-mod parity_tests;
-#[cfg(test)]
 mod domain_unit_tests;
 #[cfg(test)]
 mod corp_governance_tests;

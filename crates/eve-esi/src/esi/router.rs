@@ -9,59 +9,12 @@ use crate::esi::{
 use crate::router::ServerContext;
 use serde_json::json;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 const MAX_ERROR_LIMIT_CLIENTS: usize = 4096;
 
-#[derive(Debug, Clone)]
-struct ErrorLimitWindow {
-    window_start_unix: u64,
-    errors_used: u32,
-}
-
-#[derive(Debug)]
-pub struct EsiRouterSharedState {
-    started_at_unix: AtomicU64,
-    error_windows: RwLock<HashMap<String, ErrorLimitWindow>>,
-    request_seq: AtomicU64,
-}
-
-impl Default for EsiRouterSharedState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl EsiRouterSharedState {
-    pub fn new() -> Self {
-        Self {
-            started_at_unix: AtomicU64::new(u64::MAX),
-            error_windows: RwLock::new(HashMap::new()),
-            request_seq: AtomicU64::new(1),
-        }
-    }
-
-    fn with_started_at(started_at_unix: u64) -> Self {
-        Self {
-            started_at_unix: AtomicU64::new(started_at_unix),
-            error_windows: RwLock::new(HashMap::new()),
-            request_seq: AtomicU64::new(1),
-        }
-    }
-
-    fn get_or_init_started_at(&self, now: u64) -> u64 {
-        match self.started_at_unix.compare_exchange(
-            u64::MAX,
-            now,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => now,
-            Err(existing) => existing,
-        }
-    }
-}
+pub use crate::esi_runtime_state::{ErrorLimitWindow, EsiRouterSharedState};
 
 pub struct EsiRouter {
     pub ctx: Arc<ServerContext>,

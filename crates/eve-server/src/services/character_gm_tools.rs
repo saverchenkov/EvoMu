@@ -1796,7 +1796,7 @@ pub(crate) fn dispatch_contact_slash(
         if let Some(entry) = list.iter_mut().find(|e| e.contact_id == target_id) {
             entry.standing = standing;
         } else {
-            list.push(crate::esi::runtime_state::EsiContactEntry {
+            list.push(crate::esi_runtime_state::EsiContactEntry {
                 contact_id: target_id, contact_type: contact_type.into(), standing, is_watched: false, is_blocked: false, label_ids: Vec::new(),
             });
         }

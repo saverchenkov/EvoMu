@@ -1284,7 +1284,7 @@ fn parse_semver_wire(raw: &[u8], field_num: u32) -> Option<[u32; 3]> {
 /// - `Title` (5 slots): `0 -> Id (UUID string)`, `1 -> Name (string)`,
 ///   `2 -> InternalName (string)`, `3 -> Visibility (uint8: 0 = AlwaysVisible)`,
 ///   `4 -> ReleaseDateUnixMs (int64, omitted when immediately released)`.
-pub(crate) fn encode_title_definitions_flatbuffer(defs: &[TitleDefinitionRecord]) -> Vec<u8> {
+pub fn encode_title_definitions_flatbuffer(defs: &[TitleDefinitionRecord]) -> Vec<u8> {
     use super::quasar_achievements_flatbuffer::{uuid_bytes_to_hyphenated_string, FlatBufferWriter};
 
     let mut w = FlatBufferWriter::with_capacity(256 + defs.len() * 128);

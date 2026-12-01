@@ -15,7 +15,7 @@ use eve_db::{
 use eve_destiny::{Ball, DamageVector, MovementMode};
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
-use eve_server::esi::{EsiHttpRequest, EsiRouter};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter};
 use eve_server::router::ServerContext;
 use eve_server::services::pve_special_sites::{ensure_special_sites_spawned, with_pve_special_reg};
 use eve_server::services::sov_gameplay::{
@@ -237,7 +237,7 @@ async fn test_esi_sovereignty_campaigns_reflect_live_command_node_events() {
     let arr = active.as_array().expect("campaigns array");
     assert_eq!(arr.len(), 2);
 
-    let fmt = eve_server::esi::sample_routes::format_iso8601_utc;
+    let fmt = eve_esi::esi::sample_routes::format_iso8601_utc;
     let c0 = &arr[0];
     assert_eq!(c0["campaign_id"], json!(ihub_id));
     assert_eq!(c0["structure_id"], json!(ihub_id));
@@ -308,7 +308,7 @@ async fn test_esi_incursions_wars_and_single_killmail_reflect_live_state() {
     crate::common::pin_clock(&ctx);
     let router = EsiRouter::new(Arc::clone(&ctx));
     let now = ctx.now_unix();
-    let fmt = eve_server::esi::sample_routes::format_iso8601_utc;
+    let fmt = eve_esi::esi::sample_routes::format_iso8601_utc;
 
     // 1. Incursions (`GET /v1/incursions/`) driven by live `ensure_special_sites_spawned` and site boss combat
     let sansha_fid = ctx.sde.factions.values().find(|f| f.name.contains("Sansha")).expect("Sansha faction in SDE").faction_id as i64;

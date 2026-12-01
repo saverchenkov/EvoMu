@@ -56,7 +56,7 @@ pub(super) fn member_keyval(m: &FleetMemberRecord) -> PyRep {
 }
 
 /// Fleet options as `FleetSvc.Clear` initialises them: `KeyVal(isFreeMove, isRegistered, autoJoinSquadID)`.
-pub(crate) fn options_keyval(free_move: bool, registered: bool, auto_join: Option<i64>) -> PyRep {
+pub fn options_keyval(free_move: bool, registered: bool, auto_join: Option<i64>) -> PyRep {
     PyRep::keyval([
         ("isFreeMove", PyRep::Bool(free_move)),
         ("isRegistered", PyRep::Bool(registered)),
@@ -108,7 +108,7 @@ pub(crate) fn emit_leave(ctx: &ServerContext, fleet_id: i64, char_id: i64) {
 /// `FleetSvc.OnFleetMemberChanged(charID, fleetID, oldWingID, oldSquadID, oldRole, oldJob,
 /// oldMemberOptOuts, newWingID, newSquadID, newRole, newJob, newMemberOptOuts, isOnlyMember)`.
 /// The client never reads `isOnlyMember`; DERIVED: sent as "this member is the fleet's only member".
-pub(crate) fn emit_member_changed(
+pub fn emit_member_changed(
     ctx: &ServerContext,
     fleet_id: i64,
     old: &FleetMemberRecord,
@@ -136,7 +136,7 @@ pub(crate) fn emit_member_changed(
 }
 
 /// `FleetSvc.OnFleetOptionsChanged(oldOptions, options)` to the whole fleet.
-pub(crate) fn emit_options_changed(ctx: &ServerContext, fleet_id: i64, old: PyRep, new: PyRep) {
+pub fn emit_options_changed(ctx: &ServerContext, fleet_id: i64, old: PyRep, new: PyRep) {
     ctx.emit_typed(
         NotificationTarget::Fleet(fleet_id),
         OnFleetOptionsChanged {
@@ -148,7 +148,7 @@ pub(crate) fn emit_options_changed(ctx: &ServerContext, fleet_id: i64, old: PyRe
 
 /// `FleetSvc.OnFleetMotdChanged(motd, reloadMotd)`; `reloadMotd` makes the client push the text into
 /// the fleet chat window (`SetMotd`).
-pub(crate) fn emit_motd(ctx: &ServerContext, target: NotificationTarget, motd: &str, reload: bool) {
+pub fn emit_motd(ctx: &ServerContext, target: NotificationTarget, motd: &str, reload: bool) {
     let notif = OnFleetMotdChanged {
         motd: motd.to_string(),
         reload_motd: reload,
@@ -217,7 +217,7 @@ pub fn remove_character_from_fleet(
 
 /// Persists fleet join/watchlist DB state and emits notifications after
 /// [`crate::domain::fleets::remove_character_from_fleet_domain`].
-pub(crate) fn emit_fleet_member_removed(
+pub fn emit_fleet_member_removed(
     ctx: &ServerContext,
     outcome: &crate::domain::fleets::RemoveFleetMemberOutcome,
 ) {
@@ -260,7 +260,7 @@ pub(crate) fn emit_fleet_member_removed(
     }
 }
 
-pub(crate) fn emit_fleet_session_cleared(
+pub fn emit_fleet_session_cleared(
     ctx: &ServerContext,
     fleet_id: i64,
     target_id: i64,

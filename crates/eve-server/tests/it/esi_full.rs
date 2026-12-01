@@ -14,7 +14,7 @@ use eve_db::{
     IndustryJobRecord, InventoryItemRecord, IskCents, MailRecord, PlanetaryColonyRecord,
     WalletJournalEntry,
 };
-use eve_server::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
 use eve_server::router::ServerContext;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -806,7 +806,7 @@ use eve_db::{
 };
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
-use eve_server::esi::{send_raw_esi_request, EsiHttpRequest, EsiServer, OpenApiSpec};
+use eve_esi::esi::{send_raw_esi_request, EsiHttpRequest, EsiServer, OpenApiSpec};
 use eve_server::router::ServerContext;
 use glam::DVec3;
 use serde_json::Value;
@@ -1485,7 +1485,7 @@ use std::sync::Arc;
 
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
-use eve_server::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
 use eve_server::router::ServerContext;
 use eve_server::services::combat_crimewatch::process_ship_destruction_with_aggression;
 use eve_server::services::pve_incursion_sites::on_incursion_boss_destroyed;
@@ -2125,7 +2125,7 @@ use eve_db::{
 };
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
-use eve_server::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
 use eve_server::router::ServerContext;
 use eve_server::services::industry_pi::industry_facilities_bps::save_facility_taxes;
 use std::collections::HashMap;
@@ -2819,7 +2819,7 @@ use eve_db::{
 };
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
-use eve_server::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter, OpenApiSpec};
 use eve_server::router::ServerContext;
 use std::collections::HashMap;
 use std::sync::Arc;

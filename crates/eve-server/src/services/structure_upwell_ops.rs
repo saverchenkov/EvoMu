@@ -454,7 +454,7 @@ fn handle_update_reinforce_times(ctx: &ServerContext, session: &mut SessionState
         let hacked_chars: Vec<i64> = ext.hacked_reinforce_reveals.get(&structure_id).cloned().unwrap_or_default().into_iter().collect();
         save_ext_state(snap, &ext);
         if st.type_id == crate::services::sov_services::TYPE_SOVEREIGNTY_HUB
-            || crate::esi::sov_fw_routes::sov_structure_type_ids(&ctx.sde).contains(&st.type_id)
+            || crate::esi_spike_shims::sov_structure_type_ids(&ctx.sde).contains(&st.type_id)
         {
             let _ = crate::services::sov_gameplay::apply_adm_scaled_vulnerability_window_in_snap(snap, structure_id, hour as u32);
         }

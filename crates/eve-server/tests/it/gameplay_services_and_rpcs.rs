@@ -2420,7 +2420,7 @@ async fn test_rpc_utility_services_batch_complete() {
         .unwrap()
         .entry(PILOT1)
         .or_default()
-        .push(eve_server::esi::runtime_state::EsiContactEntry {
+        .push(eve_esi::esi::runtime_state::EsiContactEntry {
             contact_id: PILOT2,
             contact_type: "character".into(),
             standing: 5.0,
@@ -3061,7 +3061,7 @@ async fn test_parity_agent_plausible_missions_and_cache_rowset() {
     assert_eq!(columns, vec!["roleID", "roleName"]);
     assert_eq!(
         rows.len(),
-        eve_server::esi::corp_governance_routes::CORP_ROLE_DEFINITIONS.len()
+        eve_esi::esi::corp_governance_routes::CORP_ROLE_DEFINITIONS.len()
     );
     assert!(rows.iter().any(|r| r.get(1).and_then(|v| v.as_str()) == Some("Director")));
 

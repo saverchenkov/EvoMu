@@ -18,7 +18,7 @@ use crate::esi_live_e2e_support::{
     assert_etag_304, cleanup_sqlite_files, esi_call, issue_token, reload_repo, temp_db_path,
 };
 use eve_proto::PyRep;
-use eve_server::esi::{EsiRouter, OpenApiSpec};
+use eve_esi::esi::{EsiRouter, OpenApiSpec};
 use eve_server::router::ServerContext;
 use eve_server::world_seeder::seed_full_market_catalog;
 use serde_json::json;

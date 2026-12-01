@@ -1359,7 +1359,7 @@ pub(super) fn handle_corp_gov(
                     }
                 }
                 let dec = |m: u64| -> Vec<String> {
-                    crate::esi::corp_governance_routes::decode_corp_roles(m).into_iter().map(String::from).collect()
+                    crate::domain::corp_governance::decode_corp_roles(m).into_iter().map(String::from).collect()
                 };
                 let titles = snap.corp_titles.entry(corp_id).or_default();
                 titles.retain(|t| t.title_id != title_id);

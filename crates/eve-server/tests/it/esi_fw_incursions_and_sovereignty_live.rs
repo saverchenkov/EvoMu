@@ -12,7 +12,7 @@ use crate::esi_fw_sov_incursions_live::{
 };
 use eve_db::InventoryFlag;
 use eve_proto::PyRep;
-use eve_server::esi::{EsiHttpRequest, EsiRouter};
+use eve_esi::esi::{EsiHttpRequest, EsiRouter};
 use eve_server::router::ServerContext;
 use eve_server::services::pve_special_sites::with_pve_special_reg;
 use eve_server::services::sov_gameplay::{

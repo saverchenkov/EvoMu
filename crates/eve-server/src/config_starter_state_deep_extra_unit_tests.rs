@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use crate::config::{PlayerAccountConfig, ServerConfig, StarterCharacterConfig};
-use crate::esi::runtime_state::{EsiMailMeta, EsiRuntimeState};
+use crate::esi_runtime_state::{EsiMailMeta, EsiRuntimeState};
 use crate::flight_recorder::FlightRecorder;
 use crate::log_ring_buffer::{LogRingBuffer, LogRingLayer};
 use crate::router::context::BoundObjectEntry;
