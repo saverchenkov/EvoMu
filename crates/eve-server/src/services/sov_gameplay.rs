@@ -153,6 +153,7 @@ pub(crate) fn ship_free_cargo_m3_fault(
     Ok((cap - used).max(0.0))
 }
 
+#[cfg(test)]
 pub(crate) fn ship_free_cargo_m3(
     ctx: &ServerContext,
     snap: &eve_db::WorldStateSnapshot,

@@ -1125,8 +1125,10 @@ async fn handle_skyhook_component_call_fault(
     };
     let dist = (ship_ball.position.distance(skyhook_pos) - ship_ball.radius - 500.0).max(0.0);
     if dist > SKYHOOK_SILO_LINK_RANGE_M {
-        let target_name =
-            crate::services::fitting_dogma_im::resolve_target_display_name(ctx, skyhook_id);
+        let target_name = crate::services::inventory_fitting::fitting_dogma_im::resolve_target_display_name(
+            ctx,
+            skyhook_id,
+        );
         return Err(RpcFault::client(ClientError::user_with_args(
             UserErrorKey::TargetNotWithinRangeGeneric,
             [

@@ -335,8 +335,10 @@ async fn precheck_entosis_activation_fault(
         .unwrap_or(fallback_pos);
     let dist = ship_ball.position.distance(target_pos);
     if dist > ENTOSIS_MAX_RANGE_M {
-        let target_name =
-            crate::services::fitting_dogma_im::resolve_target_display_name(ctx, target_id);
+        let target_name = crate::services::inventory_fitting::fitting_dogma_im::resolve_target_display_name(
+            ctx,
+            target_id,
+        );
         return Err(RpcFault::client(ClientError::user_with_args(
             UserErrorKey::TargetNotWithinRangeGeneric,
             [
