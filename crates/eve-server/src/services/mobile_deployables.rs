@@ -247,8 +247,8 @@ pub fn check_mobile_deployment_restrictions(
 
         // Distance from another MTU (>= 5 km)
         if group_id == GROUP_MOBILE_TRACTOR {
-            for it in snap.items.values() {
-                if it.item_id != item_id && it.location_id == sys_id as i64 {
+            for it in snap.items.items_in_location(sys_id as i64) {
+                if it.item_id != item_id {
                     let it_grp = ctx.sde.types.get(&it.type_id).map(|t| t.group_id).unwrap_or(0);
                     if it_grp == GROUP_MOBILE_TRACTOR {
                         if let Some(pos_arr) = snap.item_positions.get(&it.item_id) {
@@ -287,8 +287,8 @@ pub fn check_mobile_deployment_restrictions(
                 }
             }
             let dep_state = read_deployable_state_snap(snap);
-            for it in snap.items.values() {
-                if it.item_id != item_id && it.location_id == sys_id as i64 {
+            for it in snap.items.items_in_location(sys_id as i64) {
+                if it.item_id != item_id {
                     let (it_grp, it_cat) = ctx.sde.types.get(&it.type_id).map(|t| (t.group_id, t.category_id)).unwrap_or((0, 0));
                     if it_grp == GROUP_MOBILE_DEPOT {
                         if let Some(pos_arr) = snap.item_positions.get(&it.item_id) {
@@ -325,8 +325,8 @@ pub fn check_mobile_deployment_restrictions(
 
         // Distance from another Mobile Cynosural Inhibitor (>= 200 km so 100 km inhibition spheres do not overlap)
         if group_id == GROUP_MOBILE_CYNO_INHIBITOR {
-            for it in snap.items.values() {
-                if it.item_id != item_id && it.location_id == sys_id as i64 {
+            for it in snap.items.items_in_location(sys_id as i64) {
+                if it.item_id != item_id {
                     let it_grp = ctx.sde.types.get(&it.type_id).map(|t| t.group_id).unwrap_or(0);
                     if it_grp == GROUP_MOBILE_CYNO_INHIBITOR {
                         if let Some(pos_arr) = snap.item_positions.get(&it.item_id) {
@@ -524,11 +524,10 @@ fn destroy_deployable_with_loot_drop_in_snap(
     now_unix: u64,
 ) -> Option<i64> {
     let mut spawned_can_id = None;
-    let hold_items: Vec<(i64, i32)> = snap
+    let hold_items: Vec<i64> = snap
         .items
-        .values()
-        .filter(|i| i.location_id == ball_id && i.quantity > 0)
-        .map(|i| (i.item_id, i.quantity))
+        .ids_in_location(ball_id)
+        .filter(|id| snap.items.get(id).is_some_and(|i| i.quantity > 0))
         .collect();
     if !hold_items.is_empty() {
         snap.next_entity_id += 1;
@@ -551,7 +550,7 @@ fn destroy_deployable_with_loot_drop_in_snap(
         crate::sp6_lifecycle::record_wreck_or_container_meta_in_snap(snap, can_id, now_unix, false);
         spawned_can_id = Some(can_id);
 
-        for (iid, _) in hold_items {
+        for iid in hold_items {
             let roll = ((now_unix ^ (iid as u64)).wrapping_mul(6364136223846793005) >> 32) as f64
                 / 4294967296.0;
             if roll < 0.50 {
@@ -590,12 +589,7 @@ pub(crate) fn apply_mobile_deployable_in_snap(
                 }
             });
             for &eid in expired_ids {
-                let child_ids: Vec<i64> = snap
-                    .items
-                    .values()
-                    .filter(|i| i.location_id == eid)
-                    .map(|i| i.item_id)
-                    .collect();
+                let child_ids: Vec<i64> = snap.items.ids_in_location(eid).collect();
                 for cid in child_ids {
                     snap.items.remove(&cid);
                 }
@@ -672,8 +666,8 @@ pub(crate) fn apply_mobile_deployable_in_snap(
                 }
                 let mut current_vol: f64 = snap
                     .items
-                    .values()
-                    .filter(|c| c.location_id == *mtu_item_id && c.quantity > 0)
+                    .items_in_location(*mtu_item_id)
+                    .filter(|c| c.quantity > 0)
                     .map(|c| {
                         let u_vol = crate::services::inventory_fitting::fitting_containers_ships::effective_item_unit_volume(sde, c);
                         u_vol * (c.quantity.max(1) as f64)
@@ -682,9 +676,8 @@ pub(crate) fn apply_mobile_deployable_in_snap(
 
                 let child_ids: Vec<i64> = snap
                     .items
-                    .values()
-                    .filter(|c| c.location_id == *target_id && c.quantity > 0)
-                    .map(|c| c.item_id)
+                    .ids_in_location(*target_id)
+                    .filter(|id| snap.items.get(id).is_some_and(|c| c.quantity > 0))
                     .collect();
 
                 for cid in child_ids {
@@ -1006,15 +999,18 @@ pub(crate) fn step_mobile_deployables_in_actor_collecting(
                 return MtuScan::Skip;
             }
 
-            let mut current_mtu_vol = 0.0;
-            let mut raw_targets: Vec<(i64, DVec3)> = Vec::new();
-            for it in snap.items.values() {
-                if it.location_id == mtu.item_id && it.quantity > 0 {
+            let current_mtu_vol: f64 = snap
+                .items
+                .items_in_location(mtu.item_id)
+                .filter(|it| it.quantity > 0)
+                .map(|it| {
                     let u_vol = crate::services::inventory_fitting::fitting_containers_ships::effective_item_unit_volume(sde, it);
-                    current_mtu_vol += u_vol * (it.quantity.max(1) as f64);
-                    continue;
-                }
-                if it.location_id != solar_system_id as i64 || it.item_id == mtu.item_id || it.owner_id != mtu.owner_id {
+                    u_vol * (it.quantity.max(1) as f64)
+                })
+                .sum();
+            let mut raw_targets: Vec<(i64, DVec3)> = Vec::new();
+            for it in snap.items.items_in_location(solar_system_id as i64) {
+                if it.item_id == mtu.item_id || it.owner_id != mtu.owner_id {
                     continue;
                 }
                 if crate::services::pve_dungeon_runtime_hooks::is_owned_dungeon_object_in_snap(snap, solar_system_id, it.item_id) {
@@ -1044,8 +1040,8 @@ pub(crate) fn step_mobile_deployables_in_actor_collecting(
                 }
                 let mut has_any = false;
                 let mut can_loot_any = false;
-                for c in snap.items.values() {
-                    if c.location_id == tid && c.quantity > 0 {
+                for c in snap.items.items_in_location(tid) {
+                    if c.quantity > 0 {
                         has_any = true;
                         if dist <= loot_radius {
                             let u_vol = crate::services::inventory_fitting::fitting_containers_ships::effective_item_unit_volume(sde, c);
@@ -1383,10 +1379,9 @@ pub async fn handle_activate_micro_jump_unit(
     }
     let dyn_mass_add: f64 = ctx.db.with_snapshot(|snap| {
         snap.items
-            .values()
+            .items_in_location(ship_id)
             .filter(|i| {
-                i.location_id == ship_id
-                    && matches!(i.flag as u16, 11..=34 | 92..=99 | 125..=132)
+                matches!(i.flag as u16, 11..=34 | 92..=99 | 125..=132)
                     && snap.module_online_states.get(&i.item_id).copied().unwrap_or(true)
             })
             .filter_map(|i| {

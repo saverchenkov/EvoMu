@@ -436,11 +436,15 @@ fn handle_office_manager(
         "HasCorpImpoundedItems" => {
             let station_id = resolve_office_station_id(ctx, args, bound_entry, default_station_id);
             let has_impounded = ctx.db.with_snapshot(|snap| {
-                snap.items.values().any(|it| {
-                    it.owner_id == corp_id
-                        && it.flag == eve_db::InventoryFlag::Impounded
-                        && (station_id <= 0 || it.location_id == station_id)
-                })
+                if station_id > 0 {
+                    snap.items
+                        .items_in_location_with_flag(station_id, eve_db::InventoryFlag::Impounded)
+                        .any(|it| it.owner_id == corp_id)
+                } else {
+                    snap.items
+                        .items_owned_by(corp_id)
+                        .any(|it| it.flag == eve_db::InventoryFlag::Impounded)
+                }
             });
             Some(Ok(PyRep::Bool(has_impounded)))
         }
@@ -451,8 +455,8 @@ fn handle_office_manager(
             let quote_res = ctx.db.with_snapshot(|snap| {
                 let occupied = snap
                     .items
-                    .values()
-                    .filter(|i| i.location_id == station_id && i.type_id == 27)
+                    .items_in_location(station_id)
+                    .filter(|i| i.type_id == 27)
                     .count();
                 office_rental_quote_for_caller_in_snap(
                     Some(ctx),
@@ -555,8 +559,8 @@ fn handle_office_manager(
                     }
                     let occupied = snap
                         .items
-                        .values()
-                        .filter(|i| i.location_id == station_id && i.type_id == 27)
+                        .items_in_location(station_id)
+                        .filter(|i| i.type_id == 27)
                         .count();
                     if occupied >= NPC_STATION_OFFICE_CAP {
                         return Err(BridgeRpcError {
@@ -569,7 +573,10 @@ fn handle_office_manager(
                     }
                     fallback_office_fee_isk(snap, station_id) * (1.0 + (occupied as f64) * 0.5)
                 };
-                let already_rented = snap.items.values().any(|i| i.owner_id == corp_id && i.location_id == station_id && i.type_id == 27);
+                let already_rented = snap
+                    .items
+                    .items_owned_by(corp_id)
+                    .any(|i| i.location_id == station_id && i.type_id == 27);
                 if already_rented {
                     return Err(BridgeRpcError {
                         code: "OfficeAlreadyRented".into(),
@@ -641,7 +648,13 @@ fn handle_office_manager(
                     });
                 }
 
-                let office_id = snap.items.keys().max().copied().unwrap_or(920_000_000).max(920_000_000) + 1;
+                let office_id = snap
+                    .items
+                    .range(920_000_000..)
+                    .next_back()
+                    .map(|(&id, _)| id)
+                    .unwrap_or(920_000_000)
+                    + 1;
                 let office_item = eve_db::InventoryItemRecord {
                     item_id: office_id,
                     type_id: 27,
@@ -720,13 +733,15 @@ fn handle_office_manager(
             let station_id = resolve_office_station_id(ctx, args, bound_entry, default_station_id);
 
             let found = ctx.db.with_snapshot(|snap| {
-                snap.items.values().find_map(|i| {
-                    if i.owner_id == corp_id && i.location_id == station_id && i.type_id == 27 {
-                        Some(i.item_id)
-                    } else {
-                        None
-                    }
-                })
+                snap.items
+                    .items_owned_by(corp_id)
+                    .find_map(|i| {
+                        if i.location_id == station_id && i.type_id == 27 {
+                            Some(i.item_id)
+                        } else {
+                            None
+                        }
+                    })
             });
 
             match found {
@@ -747,8 +762,8 @@ fn handle_office_manager(
         "GetMyCorporationsOffices" => {
             let rows = ctx.db.with_snapshot(|snap| {
                 snap.items
-                    .values()
-                    .filter(|i| i.owner_id == corp_id && i.type_id == 27)
+                    .items_owned_by(corp_id)
+                    .filter(|i| i.type_id == 27)
                     .map(|i| {
                         vec![
                             PyRep::Integer(i.item_id),
@@ -770,8 +785,8 @@ fn handle_office_manager(
 
             let corp_ids: BTreeSet<i64> = ctx.db.with_snapshot(|snap| {
                 snap.items
-                    .values()
-                    .filter(|i| i.location_id == station_id && i.type_id == 27 && i.owner_id > 0)
+                    .items_in_location(station_id)
+                    .filter(|i| i.type_id == 27 && i.owner_id > 0)
                     .map(|i| i.owner_id)
                     .collect()
             });
@@ -802,8 +817,8 @@ fn handle_office_manager(
                 } else {
                     let occupied = snap
                         .items
-                        .values()
-                        .filter(|i| i.location_id == station_id && i.type_id == 27)
+                        .items_in_location(station_id)
+                        .filter(|i| i.type_id == 27)
                         .count();
                     (NPC_STATION_OFFICE_CAP as i64 - occupied as i64).max(0)
                 }
@@ -838,11 +853,12 @@ fn handle_office_manager(
             let res = ctx.db.try_with_mut_snapshot(|snap| {
                 let office_to_remove: Vec<i64> = snap
                     .items
-                    .values()
-                    .filter(|i| {
-                        i.owner_id == corp_id && i.location_id == station_id && i.type_id == 27
+                    .ids_owned_by(corp_id)
+                    .filter(|id| {
+                        snap.items
+                            .get(id)
+                            .is_some_and(|i| i.location_id == station_id && i.type_id == 27)
                     })
-                    .map(|i| i.item_id)
                     .collect();
 
                 if office_to_remove.is_empty() {
@@ -861,20 +877,22 @@ fn handle_office_manager(
                 }
 
                 // Impound all corporation division hangars at this station to Deliveries (flag 173)
-                for item in snap.items.values_mut() {
-                    if item.owner_id == corp_id
-                        && item.location_id == station_id
-                        && matches!(
-                            item.flag,
-                            InventoryFlag::CorpSAG1
-                                | InventoryFlag::CorpSAG2
-                                | InventoryFlag::CorpSAG3
-                                | InventoryFlag::CorpSAG4
-                                | InventoryFlag::CorpSAG5
-                                | InventoryFlag::CorpSAG6
-                                | InventoryFlag::CorpSAG7
-                        )
-                    {
+                const CORP_SAG_FLAGS: [InventoryFlag; 7] = [
+                    InventoryFlag::CorpSAG1,
+                    InventoryFlag::CorpSAG2,
+                    InventoryFlag::CorpSAG3,
+                    InventoryFlag::CorpSAG4,
+                    InventoryFlag::CorpSAG5,
+                    InventoryFlag::CorpSAG6,
+                    InventoryFlag::CorpSAG7,
+                ];
+                let impound_ids: Vec<i64> = CORP_SAG_FLAGS
+                    .iter()
+                    .flat_map(|&flag| snap.items.ids_in_location_with_flag(station_id, flag))
+                    .filter(|id| snap.items.get(id).is_some_and(|item| item.owner_id == corp_id))
+                    .collect();
+                for iid in impound_ids {
+                    if let Some(item) = snap.get_any_item_mut(iid) {
                         item.flag = InventoryFlag::Deliveries;
                         item.version += 1;
                     }

@@ -316,8 +316,8 @@ pub fn validate_ext_deployment_restrictions(
                         }
                     }
                 }
-                for it in snap.items.values() {
-                    if it.item_id != item_id && it.location_id == sys_id as i64 {
+                for it in snap.items.items_in_location(sys_id as i64) {
+                    if it.item_id != item_id {
                         let grp = ctx.sde.types.get(&it.type_id).map(|t| t.group_id).unwrap_or(0);
                         if grp == GROUP_MOBILE_SCAN_INHIBITOR {
                             if let Some(p) = snap.item_positions.get(&it.item_id) {
@@ -342,8 +342,8 @@ pub fn validate_ext_deployment_restrictions(
                 ));
             }
             ctx.db.with_snapshot(|snap| {
-                for it in snap.items.values() {
-                    if it.item_id != item_id && it.location_id == sys_id as i64 {
+                for it in snap.items.items_in_location(sys_id as i64) {
+                    if it.item_id != item_id {
                         let grp = ctx.sde.types.get(&it.type_id).map(|t| t.group_id).unwrap_or(0);
                         if grp == GROUP_MOBILE_MICRO_JUMP_UNIT {
                             if let Some(p) = snap.item_positions.get(&it.item_id) {
@@ -383,13 +383,11 @@ pub fn validate_ext_deployment_restrictions(
                 ));
             }
             let has_target = ctx.db.with_snapshot(|snap| {
-                snap.items.values().any(|it| {
-                    it.location_id == sys_id as i64
-                        && ctx
-                            .sde
-                            .types
-                            .get(&it.type_id)
-                            .is_some_and(|t| is_siphon_target_pos_group(t.group_id))
+                snap.items.items_in_location(sys_id as i64).any(|it| {
+                    ctx.sde
+                        .types
+                        .get(&it.type_id)
+                        .is_some_and(|t| is_siphon_target_pos_group(t.group_id))
                         && snap
                             .item_positions
                             .get(&it.item_id)
@@ -542,10 +540,9 @@ pub async fn handle_mmju_activate(
         let tid = snap.items.get(&ship_id).map(|i| i.type_id).unwrap_or(ship_ball.type_id);
         let plate_add: f64 = snap
             .items
-            .values()
+            .items_in_location(ship_id)
             .filter(|i| {
-                i.location_id == ship_id
-                    && matches!(i.flag as u16, 11..=34 | 92..=99 | 125..=132)
+                matches!(i.flag as u16, 11..=34 | 92..=99 | 125..=132)
                     && snap.module_online_states.get(&i.item_id).copied().unwrap_or(true)
             })
             .filter_map(|i| {
@@ -876,9 +873,8 @@ fn step_mmju_spools_in_actor_collecting(
                 .skyhook_silo_links
                 .values()
                 .any(|&(_, sid, until, _)| sid == entry.ship_id && now_unix < until);
-            let immobilizer_active = snap.items.values().any(|it| {
-                it.location_id == entry.ship_id
-                    && matches!(it.flag as u16, 11..=34 | 125..=132)
+            let immobilizer_active = snap.items.items_in_location(entry.ship_id).any(|it| {
+                matches!(it.flag as u16, 11..=34 | 125..=132)
                     && snap.module_active_states.contains(&it.item_id)
                     && sde.types.get(&it.type_id).is_some_and(|t| {
                         let attr_nz = |aid: Option<u16>| {
@@ -1074,17 +1070,13 @@ fn step_observatories_in_actor_collecting(
         let (pilot_opt, fallback_cloak_mod) = db.with_snapshot(|snap| {
             let pilot = snap
                 .characters
-                .values()
-                .find(|c| c.active_ship_id == sid)
+                .character_by_active_ship(sid)
                 .map(|c| c.character_id)
                 .or_else(|| snap.items.get(&sid).map(|i| i.owner_id));
             let fb = if need_fallback {
                 snap.items
-                    .values()
-                    .find(|i| {
-                        i.location_id == sid
-                            && sde.types.get(&i.type_id).is_some_and(|t| t.group_id == 330)
-                    })
+                    .items_in_location(sid)
+                    .find(|i| sde.types.get(&i.type_id).is_some_and(|t| t.group_id == 330))
                     .map(|i| (i.item_id, i.type_id))
             } else {
                 None
@@ -1276,10 +1268,9 @@ fn apply_step_siphons_in_snap(
 
         let mut target_locs: Vec<i64> = snap
             .items
-            .values()
+            .items_in_location(solar_system_id as i64)
             .filter(|it| {
-                it.location_id == solar_system_id as i64
-                    && sde.types.get(&it.type_id).is_some_and(|t| is_siphon_target_pos_group(t.group_id))
+                sde.types.get(&it.type_id).is_some_and(|t| is_siphon_target_pos_group(t.group_id))
                     && snap
                         .item_positions
                         .get(&it.item_id)
@@ -1295,8 +1286,8 @@ fn apply_step_siphons_in_snap(
 
         let mut used_m3: f64 = snap
             .items
-            .values()
-            .filter(|i| i.location_id == unit.item_id && i.quantity > 0)
+            .items_in_location(unit.item_id)
+            .filter(|i| i.quantity > 0)
             .map(|i| sde.types.get(&i.type_id).map(|t| t.volume).unwrap_or(0.01) * (i.quantity as f64))
             .sum();
 
@@ -1305,22 +1296,25 @@ fn apply_step_siphons_in_snap(
                 continue;
             }
             let mut rem_steal = rate.saturating_mul(cycles as i64);
-            let mut stack_ids: Vec<i64> = snap
-                .items
-                .values()
-                .filter(|i| {
-                    target_locs.contains(&i.location_id)
-                        && snap.items.get(&i.location_id).is_some_and(|pos| i.owner_id == pos.owner_id)
-                        && matches!(i.flag, InventoryFlag::Cargo | InventoryFlag::None)
-                        && i.quantity > 0
-                        && !snap.is_item_locked_in_contract_or_job(i.item_id)
-                        && sde.types.get(&i.type_id).is_some_and(|t| match kind {
-                            0 => matches!(t.group_id, 427 | 1884 | 1920..=1923),
-                            1 => matches!(t.group_id, 428 | 429),
-                            _ => t.group_id == 974,
+            let mut stack_ids: Vec<i64> = target_locs
+                .iter()
+                .flat_map(|&loc_id| {
+                    let pos_owner_opt = snap.items.get(&loc_id).map(|pos| pos.owner_id);
+                    snap.items
+                        .items_in_location(loc_id)
+                        .filter(move |i| {
+                            pos_owner_opt == Some(i.owner_id)
+                                && matches!(i.flag, InventoryFlag::Cargo | InventoryFlag::None)
+                                && i.quantity > 0
+                                && !snap.is_item_locked_in_contract_or_job(i.item_id)
+                                && sde.types.get(&i.type_id).is_some_and(|t| match kind {
+                                    0 => matches!(t.group_id, 427 | 1884 | 1920..=1923),
+                                    1 => matches!(t.group_id, 428 | 429),
+                                    _ => t.group_id == 974,
+                                })
                         })
+                        .map(|i| i.item_id)
                 })
-                .map(|i| i.item_id)
                 .collect();
             stack_ids.sort_unstable();
 
@@ -1359,8 +1353,8 @@ fn apply_step_siphons_in_snap(
 
                 let existing_dest = snap
                     .items
-                    .values()
-                    .find(|i| i.location_id == unit.item_id && i.type_id == mat_tid && !i.singleton)
+                    .items_in_location(unit.item_id)
+                    .find(|i| i.type_id == mat_tid && !i.singleton)
                     .map(|i| i.item_id);
                 if let Some(did) = existing_dest {
                     if let Some(dst) = snap.items.get_mut(&did) {
