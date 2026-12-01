@@ -1243,7 +1243,10 @@ fn should_invalidate_simulated_stub_entry_on_transition(
     active_dock_id: Option<i64>,
     reason: &str,
 ) -> bool {
-    if matches!(reason, "set_account_key" | "login") {
+    if matches!(
+        reason,
+        "set_account_key" | "login" | "corp_change" | "fleet_change"
+    ) {
         return false;
     }
     if is_space_jump_transition_reason(reason)
@@ -1325,7 +1328,10 @@ pub(crate) fn prune_simulated_ship_stubs_for_transition(
     active_dock_id: Option<i64>,
     reason: &str,
 ) {
-    if matches!(reason, "set_account_key" | "login") {
+    if matches!(
+        reason,
+        "set_account_key" | "login" | "corp_change" | "fleet_change"
+    ) {
         return;
     }
     let reg = simulated_ship_stub_registry(ctx);
