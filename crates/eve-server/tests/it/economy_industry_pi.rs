@@ -552,7 +552,7 @@ async fn test_industry_blueprint_data_facilities_jobs() {
     )
     .await
     .unwrap_err();
-    assert_eq!(neg_tax_err.code, "InvalidFacilityTaxRate");
+    assert_eq!(neg_tax_err.code, "InvalidArgument");
 
     rpc(
         &ctx,
@@ -584,7 +584,7 @@ async fn test_industry_blueprint_data_facilities_jobs() {
     )
     .await
     .unwrap_err();
-    assert_eq!(remote_err.code, "FacilityOutOfRemoteRange");
+    assert_eq!(remote_err.code, "RamRangeLimitationJumpsNoSkill");
 
     ctx.db.with_mut_snapshot(|snap| {
         snap.skills.entry(90_000_001).or_default().remove(&3380);
@@ -604,7 +604,7 @@ async fn test_industry_blueprint_data_facilities_jobs() {
     )
     .await
     .unwrap_err();
-    assert_eq!(skill_err.code, "MissingIndustrySkills");
+    assert_eq!(skill_err.code, "RamNeedSkillForJob");
     ctx.db.with_mut_snapshot(|snap| {
         snap.skills.entry(90_000_001).or_default().insert(
             3380,
@@ -636,7 +636,7 @@ async fn test_industry_blueprint_data_facilities_jobs() {
     )
     .await
     .unwrap_err();
-    assert_eq!(dur_cap_err.code, "InvalidIndustryJobParameters");
+    assert_eq!(dur_cap_err.code, "RamProductionTimeExceedsLimits");
 
     let mat_err = rpc(
         &ctx,
@@ -653,7 +653,7 @@ async fn test_industry_blueprint_data_facilities_jobs() {
     )
     .await
     .unwrap_err();
-    assert_eq!(mat_err.code, "InsufficientManufacturingMaterials");
+    assert_eq!(mat_err.code, "RamNeedMoreForJob");
 
     let s1_bal_before_job = ctx.db.get_character(90_000_001).unwrap().balance;
     ctx.db.with_mut_snapshot(|snap| {
@@ -674,7 +674,7 @@ async fn test_industry_blueprint_data_facilities_jobs() {
     )
     .await
     .unwrap_err();
-    assert_eq!(wallet_err.code, "InsufficientFunds");
+    assert_eq!(wallet_err.code, "NotEnoughMoney");
     ctx.db.with_mut_snapshot(|snap| {
         snap.characters.get_mut(&90_000_001).unwrap().balance = s1_bal_before_job;
     });
@@ -785,7 +785,7 @@ async fn test_industry_blueprint_data_facilities_jobs() {
     )
     .await
     .unwrap_err();
-    assert_eq!(slot_err.code, "IndustrySlotsFull");
+    assert_eq!(slot_err.code, "MaxFactorySlotUsageReached");
 
     let counts_rep = rpc(&ctx, &mut s1, "industryManager", "GetJobCounts", &[PyRep::Integer(90_000_001)])
         .await

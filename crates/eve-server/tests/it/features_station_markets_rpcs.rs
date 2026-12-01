@@ -1396,7 +1396,7 @@ async fn test_industry_container_division_and_reactor_gates() {
         ("blueprintItemID", PyRep::Integer(931_000_001)), ("facilityID", PyRep::Integer(JITA_STATION)),
         ("activityID", PyRep::Integer(1)), ("runs", PyRep::Integer(1)), ("inputContainerID", PyRep::Integer(931_000_002)),
     ])]).await.expect_err("remote inputContainerID must fail");
-    assert_eq!(remote_err.code, "InvalidInputContainer");
+    assert_eq!(remote_err.code, "InvalidArgument");
 
     let div_err = rpc(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::keyval([
         ("blueprintItemID", PyRep::Integer(931_000_003)), ("facilityID", PyRep::Integer(JITA_STATION)),
@@ -1424,7 +1424,7 @@ async fn test_industry_container_division_and_reactor_gates() {
         ("blueprintItemID", PyRep::Integer(931_000_012)), ("facilityID", PyRep::Integer(931_000_010)),
         ("activityID", PyRep::Integer(9)), ("runs", PyRep::Integer(1)),
     ])]).await.expect_err("35891 Standup Research Lab I must be rejected for composite reaction");
-    assert_eq!(react_err.code, "CompositeReactorRequired");
+    assert_eq!(react_err.code, "CantAddStructureLimitedToReactionGroup");
 }
 
 }

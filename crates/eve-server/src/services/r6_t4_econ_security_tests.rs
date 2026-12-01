@@ -433,7 +433,7 @@ fn test_409_invention_install_job_enforces_exact_sde_datacores_and_input_contain
     let err = crate::services::industry_pi::industry_jobs::handle_industry_jobs(
         &ctx, &mut sess, "industryManager", "InstallJob", std::slice::from_ref(&job_req), &kw,
     ).unwrap().unwrap_err();
-    assert_eq!(err.code, "InsufficientInventionDatacores");
+    assert_eq!(err.code, "RamNeedMoreForJob");
 
     // Put exact SDE datacores in wrong_cont_id: must still fail when inputLocationID is cont_id
     ctx.db.with_mut_snapshot(|s| {
@@ -444,7 +444,7 @@ fn test_409_invention_install_job_enforces_exact_sde_datacores_and_input_contain
     let err_wrong_loc = crate::services::industry_pi::industry_jobs::handle_industry_jobs(
         &ctx, &mut sess, "industryManager", "InstallJob", std::slice::from_ref(&job_req), &kw,
     ).unwrap().unwrap_err();
-    assert_eq!(err_wrong_loc.code, "InsufficientInventionDatacores");
+    assert_eq!(err_wrong_loc.code, "RamNeedMoreForJob");
 
     // Move exact SDE datacores into requested inputLocationID cont_id: succeeds & consumes exact materials
     ctx.db.with_mut_snapshot(|s| {

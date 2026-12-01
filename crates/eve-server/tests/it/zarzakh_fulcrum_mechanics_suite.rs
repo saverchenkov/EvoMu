@@ -446,7 +446,8 @@ async fn test_pochven_mechanics_and_restrictions() {
         &[job_dict],
         &kw, None,
     ).await.expect_err("Capital manufacturing forbidden in Pochven");
-    assert_eq!(cap_mfg_err.code, "CapitalConstructionForbiddenInPochven");
+    assert_eq!(cap_mfg_err.code, "PermissionDenied");
+    assert!(cap_mfg_err.message.contains("Pochven"), "unexpected error: {cap_mfg_err:?}");
     sess.station_id = None;
     ctx.db.with_mut_snapshot(|s| {
         s.characters.get_mut(&char_id).unwrap().station_id = None;

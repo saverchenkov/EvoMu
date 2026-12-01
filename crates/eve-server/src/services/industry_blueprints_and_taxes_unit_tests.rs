@@ -94,7 +94,7 @@ fn blueprint_data_corp_permissions_contract_visibility_and_nested_container_reso
         &kw,
     )
     .unwrap_err();
-    assert_eq!(err_corp.code, "OwnerAccessDenied");
+    assert_eq!(err_corp.code, "IndustryBlueprintAccessDenied");
 
     // 2. Stale session.corp_role without DB role still fails with OwnerAccessDenied
     sess.corp_role = corp_roles::ROLE_FACTORY_MANAGER;
@@ -109,7 +109,7 @@ fn blueprint_data_corp_permissions_contract_visibility_and_nested_container_reso
         )
         .unwrap_err()
         .code,
-        "OwnerAccessDenied"
+        "IndustryBlueprintAccessDenied"
     );
 
     // Grant DB ROLE_FACTORY_MANAGER and reset session.corp_role = 0 -> 1-arg call returns canonical (bps, bpCounts) 2-tuple with BPC resolved to st_id facility
@@ -149,7 +149,7 @@ fn blueprint_data_corp_permissions_contract_visibility_and_nested_container_reso
         call_ind_bps(&ctx, &mut sess, "blueprintManager", "GetBlueprintData", &[], &kw)
             .unwrap_err()
             .code,
-        "InvalidBlueprintTypeID"
+        "InvalidArgument"
     );
     assert_eq!(
         call_ind_bps(
@@ -162,7 +162,7 @@ fn blueprint_data_corp_permissions_contract_visibility_and_nested_container_reso
         )
         .unwrap_err()
         .code,
-        "CrpAccessDenied"
+        "IndustryBlueprintAccessDenied"
     );
 
     // Put other_bp_id in a Public contract -> GetBlueprintData succeeds!
@@ -302,7 +302,7 @@ fn facility_manager_limits_locations_and_set_facility_taxes_dict_keyval_and_role
         )
         .unwrap_err()
         .code,
-        "FacilityNotFound"
+        "IndustryFacilityNotFound"
     );
     assert_eq!(
         call_ind_bps(
@@ -315,7 +315,7 @@ fn facility_manager_limits_locations_and_set_facility_taxes_dict_keyval_and_role
         )
         .unwrap_err()
         .code,
-        "FacilityNotFound"
+        "IndustryFacilityNotFound"
     );
 
     // SetFacilityTaxes permission & input validation branches
@@ -323,7 +323,7 @@ fn facility_manager_limits_locations_and_set_facility_taxes_dict_keyval_and_role
         call_ind_bps(&ctx, &mut sess, "facilityManager", "SetFacilityTaxes", &[], &kw)
             .unwrap_err()
             .code,
-        "InvalidFacilityID"
+        "InvalidArgument"
     );
     assert_eq!(
         call_ind_bps(
@@ -336,7 +336,7 @@ fn facility_manager_limits_locations_and_set_facility_taxes_dict_keyval_and_role
         )
         .unwrap_err()
         .code,
-        "InvalidFacilityTaxRate"
+        "InvalidArgument"
     );
 
     // Member of owning corp without Director or Station Manager role -> InsufficientCorpRoles
@@ -351,7 +351,7 @@ fn facility_manager_limits_locations_and_set_facility_taxes_dict_keyval_and_role
         )
         .unwrap_err()
         .code,
-        "InsufficientCorpRoles"
+        "InsufficientRoles"
     );
 
     // Character in another corp -> FacilityPermissionDenied
@@ -368,7 +368,7 @@ fn facility_manager_limits_locations_and_set_facility_taxes_dict_keyval_and_role
         )
         .unwrap_err()
         .code,
-        "FacilityPermissionDenied"
+        "IndustryFacilityAccessDenied"
     );
 
     // Stale session.corp_role without DB member_roles must still fail with InsufficientCorpRoles
@@ -384,7 +384,7 @@ fn facility_manager_limits_locations_and_set_facility_taxes_dict_keyval_and_role
         )
         .unwrap_err()
         .code,
-        "InsufficientCorpRoles"
+        "InsufficientRoles"
     );
 
     // Grant ROLE_STATION_MANAGER in DB and verify KeyVal and Dict tax updates succeed even with session.corp_role == 0
@@ -538,7 +538,7 @@ fn set_facility_taxes_denies_npc_stations_and_npc_corp_structures_without_gm_rol
         )
         .unwrap_err()
         .code,
-        "FacilityPermissionDenied"
+        "IndustryFacilityAccessDenied"
     );
     let jita_taxes = call_ind_bps(
         &ctx,
@@ -564,7 +564,7 @@ fn set_facility_taxes_denies_npc_stations_and_npc_corp_structures_without_gm_rol
             )
             .unwrap_err()
             .code,
-            "FacilityPermissionDenied",
+            "IndustryFacilityAccessDenied",
             "expected FacilityPermissionDenied for facility {fac_id}"
         );
     }

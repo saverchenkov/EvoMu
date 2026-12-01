@@ -324,7 +324,7 @@ async fn issue_551_corp_industry_rbac_flags_containers_and_locks() {
             ("useCorp", PyRep::Bool(true)),
             ("inputContainerID", PyRep::Integer(alsc_lock_cont)),
         ])]).await.unwrap_err().code,
-        "BlueprintNotAvailable"
+        "IndustryBlueprintNotFound"
     );
     let ok = rpc(&ctx, &mut s2, "industryManager", "InstallJob", &[PyRep::keyval([
         ("blueprintItemID", PyRep::Integer(bp_cont)),

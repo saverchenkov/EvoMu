@@ -171,7 +171,7 @@ fn sci_eiv_and_job_cost_computations_cover_alpha_fulcrum_and_fw_tiers() {
             compute_industry_job_costs(&ctx, snap, 999_999_999, 1, 1, st_id)
                 .unwrap_err()
                 .code,
-            "UnknownBlueprint"
+            "IndustryBlueprintNotFound"
         );
 
         let omega_cost =
@@ -329,7 +329,7 @@ fn blueprint_and_facility_manager_rpcs_work_end_to_end() {
         .unwrap()
         .unwrap_err()
         .code,
-        "OwnerAccessDenied"
+        "IndustryBlueprintAccessDenied"
     );
 
     // Facility queries & SetFacilityTaxes
@@ -387,7 +387,7 @@ fn blueprint_and_facility_manager_rpcs_work_end_to_end() {
         .unwrap()
         .unwrap_err()
         .code,
-        "InvalidFacilityTaxRate"
+        "InvalidArgument"
     );
 
     let taxes_rep = handle_industry_facilities_bps(
@@ -609,7 +609,7 @@ fn facility_manager_c9_typed_replies_and_wire_passthrough() {
     )
     .expect("handled")
     .expect_err("missing facility should return FacilityNotFound");
-    assert_eq!(missing_err.code, "FacilityNotFound");
+    assert_eq!(missing_err.code, "IndustryFacilityNotFound");
 
     let expected_st_type = ctx
         .sde
@@ -898,7 +898,7 @@ fn get_blueprint_data_fails_closed_and_owner_omits_when_solar_system_unresolvabl
     )
     .expect("handled")
     .expect_err("unresolvable item GetBlueprintData must fail closed");
-    assert_eq!(by_item_err.code, "CustomInfo");
+    assert_eq!(by_item_err.code, "NotFound");
     assert!(by_item_err.message.contains("Cannot resolve solar system"));
 
     let by_type_err = handle_industry_facilities_bps(
@@ -911,7 +911,7 @@ fn get_blueprint_data_fails_closed_and_owner_omits_when_solar_system_unresolvabl
     )
     .expect("handled")
     .expect_err("unresolvable type GetBlueprintData must fail closed");
-    assert_eq!(by_type_err.code, "CustomInfo");
+    assert_eq!(by_type_err.code, "NotFound");
     assert!(by_type_err.message.contains("Cannot resolve solar system"));
 }
 
@@ -1015,7 +1015,7 @@ fn get_blueprint_data_enforces_corp_bp_roles_and_rejects_npc_corp() {
         )
         .unwrap()
         .expect_err("member without CORP_BP_ROLES or foreign pilot must be denied");
-        assert_eq!(err.code, "CrpAccessDenied");
+        assert_eq!(err.code, "IndustryBlueprintAccessDenied");
     }
 
     let mut npc_sess = char_session(plain_id, st_id);
@@ -1030,7 +1030,7 @@ fn get_blueprint_data_enforces_corp_bp_roles_and_rejects_npc_corp() {
     )
     .unwrap()
     .expect_err("NPC corp blueprint must not be exposed as corp-owned");
-    assert_eq!(npc_err.code, "CrpAccessDenied");
+    assert_eq!(npc_err.code, "IndustryBlueprintAccessDenied");
 }
 
 #[test]
@@ -1128,7 +1128,7 @@ fn corp_blueprints_and_taxes_use_db_first_corp_and_enforce_corp_members() {
         .unwrap()
         .unwrap_err()
         .code,
-        "CrpAccessDenied"
+        "IndustryBlueprintAccessDenied"
     );
     assert_eq!(
         handle_industry_facilities_bps(
@@ -1142,7 +1142,7 @@ fn corp_blueprints_and_taxes_use_db_first_corp_and_enforce_corp_members() {
         .unwrap()
         .unwrap_err()
         .code,
-        "OwnerAccessDenied"
+        "IndustryBlueprintAccessDenied"
     );
 
     // Character omitted from non-empty corp.members is denied blueprint & structure tax operations even with DB/session roles.
@@ -1161,7 +1161,7 @@ fn corp_blueprints_and_taxes_use_db_first_corp_and_enforce_corp_members() {
         .unwrap()
         .unwrap_err()
         .code,
-        "CrpAccessDenied"
+        "IndustryBlueprintAccessDenied"
     );
     assert_eq!(
         handle_industry_facilities_bps(
@@ -1175,7 +1175,7 @@ fn corp_blueprints_and_taxes_use_db_first_corp_and_enforce_corp_members() {
         .unwrap()
         .unwrap_err()
         .code,
-        "OwnerAccessDenied"
+        "IndustryBlueprintAccessDenied"
     );
     assert_eq!(
         handle_industry_facilities_bps(
@@ -1189,7 +1189,7 @@ fn corp_blueprints_and_taxes_use_db_first_corp_and_enforce_corp_members() {
         .unwrap()
         .unwrap_err()
         .code,
-        "CorpRoleDenied"
+        "IndustryFacilityAccessDenied"
     );
 }
 
@@ -1320,7 +1320,7 @@ fn industry_facilities_bps_db_first_roles_and_corp_facility_locations() {
         .unwrap()
         .unwrap_err()
         .code,
-        "InsufficientCorpRoles"
+        "InsufficientRoles"
     );
     assert_eq!(
         handle_industry_facilities_bps(
@@ -1334,7 +1334,7 @@ fn industry_facilities_bps_db_first_roles_and_corp_facility_locations() {
         .unwrap()
         .unwrap_err()
         .code,
-        "CrpAccessDenied"
+        "IndustryBlueprintAccessDenied"
     );
 
     // 2. DB division take role grants only that division's corp facility location (flagID 116) even with session.corp_role == 0.
@@ -1388,7 +1388,7 @@ fn industry_facilities_bps_db_first_roles_and_corp_facility_locations() {
         .unwrap()
         .unwrap_err()
         .code,
-        "CorpRoleDenied"
+        "NotFound"
     );
     assert_eq!(
         handle_industry_facilities_bps(
@@ -1402,7 +1402,7 @@ fn industry_facilities_bps_db_first_roles_and_corp_facility_locations() {
         .unwrap()
         .unwrap_err()
         .code,
-        "OwnerAccessDenied"
+        "IndustryBlueprintAccessDenied"
     );
 
     // 4. NPC corp (even if CorporationRecord is seeded with CEO/director roles) emits zero corp facility locations
@@ -1459,7 +1459,7 @@ fn industry_facilities_bps_db_first_roles_and_corp_facility_locations() {
         .unwrap()
         .unwrap_err()
         .code,
-        "OwnerAccessDenied"
+        "IndustryBlueprintAccessDenied"
     );
 }
 
@@ -1524,7 +1524,7 @@ fn set_facility_taxes_rejects_seeded_npc_corp_with_ceo_and_director() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(err.code, "FacilityPermissionDenied");
+    assert_eq!(err.code, "IndustryFacilityAccessDenied");
     ctx.db.with_snapshot(|snap| {
         assert!(!snap.owner_notes.contains_key(&facility_tax_note_id(npc_struct_id)));
     });
@@ -1714,6 +1714,262 @@ fn get_facility_locations_allows_exact_corp_hangar_divisions_one_through_seven()
             "{label} must retain access to all 7 corp hangar divisions"
         );
     }
+}
+
+#[test]
+fn facility_manager_and_blueprint_manager_rejections_populate_typed_client_errors() {
+    let ctx = test_ctx();
+    let kw = HashMap::new();
+    let catalogue =
+        eve_proto::V24ClientErrorCatalogue::load_embedded().expect("load embedded V24 catalogue");
+    let st_id = 60_003_760_i64;
+    let char_id = 2_900_950_i64;
+    let other_id = 2_900_951_i64;
+    let corp_id = 98_900_950_i64;
+    let struct_id = 1_090_950_001_i64;
+    let other_bp_id = 9_900_950_001_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.insert(
+            char_id,
+            eve_db::CharacterRecord {
+                character_id: char_id,
+                name: "Tax Tester".into(),
+                corporation_id: corp_id,
+                solar_system_id: 30_000_142,
+                station_id: Some(st_id),
+                ..Default::default()
+            },
+        );
+        snap.corporations.insert(corp_id, {
+            let mut corp = CorporationRecord::default();
+            corp.corporation_id = corp_id;
+            corp.name = "Facility Ops".into();
+            corp.ticker = "FOPS".into();
+            corp.ceo_id = other_id;
+            corp.members = std::collections::HashSet::from([other_id, char_id]);
+            corp
+        });
+        snap.structures.insert(
+            struct_id,
+            UpwellStructureRecord {
+                structure_id: struct_id,
+                type_id: 35825,
+                owner_corp_id: corp_id,
+                solar_system_id: 30_000_142,
+                name: "Test Raitaru".into(),
+                position: [100_000.0, 0.0, 0.0],
+                state: "ShieldVulnerable".into(),
+                quantum_core_installed: true,
+                fuel_blocks: 100,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            other_bp_id,
+            InventoryItemRecord {
+                item_id: other_bp_id,
+                type_id: 688,
+                owner_id: other_id,
+                location_id: st_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+    });
+
+    let mut sess = char_session(char_id, st_id);
+    sess.corporation_id = Some(corp_id);
+
+    let assert_typed_no_fallback =
+        |err: eve_proto::BridgeRpcError,
+         svc: &str,
+         method: &str,
+         expected_key: Option<eve_proto::UserErrorKey>| {
+            assert!(
+                err.client_error.is_some(),
+                "{svc}.{method} must populate client_error: {err:?}"
+            );
+            let mapped = err.to_client_error_mapped(svc, method);
+            assert!(
+                !mapped.used_unmapped_custom_info_fallback,
+                "{svc}.{method} hit unmapped CustomInfo fallback: {mapped:?}"
+            );
+            if let Some(key) = expected_key {
+                assert_eq!(mapped.client_error, eve_proto::ClientError::user(key));
+                catalogue
+                    .validate_client_error(&mapped.client_error)
+                    .unwrap_or_else(|v| panic!("{svc}.{method} failed V24 validation: {v:?}"));
+            } else {
+                assert!(
+                    matches!(mapped.client_error, eve_proto::ClientError::Internal(_)),
+                    "{svc}.{method} expected ClientError::Internal, got {:?}",
+                    mapped.client_error
+                );
+            }
+        };
+
+    // facilityManager reachable rejections
+    let fac_missing = handle_industry_facilities_bps(
+        &ctx,
+        &mut sess,
+        "facilityManager",
+        "GetFacility",
+        &[PyRep::Integer(999_999_999)],
+        &kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_typed_no_fallback(
+        fac_missing,
+        "facilityManager",
+        "GetFacility",
+        Some(eve_proto::UserErrorKey::IndustryFacilityNotFound),
+    );
+
+    let tax_missing = handle_industry_facilities_bps(
+        &ctx,
+        &mut sess,
+        "facilityManager",
+        "GetFacilityTaxes",
+        &[PyRep::Integer(999_999_999)],
+        &kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_typed_no_fallback(
+        tax_missing,
+        "facilityManager",
+        "GetFacilityTaxes",
+        Some(eve_proto::UserErrorKey::IndustryFacilityNotFound),
+    );
+
+    let bad_fac_id = handle_industry_facilities_bps(
+        &ctx,
+        &mut sess,
+        "facilityManager",
+        "SetFacilityTaxes",
+        &[PyRep::String("bad".into()), PyRep::Real(0.05)],
+        &kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(bad_fac_id.code, "InvalidArgument");
+    assert_typed_no_fallback(bad_fac_id, "facilityManager", "SetFacilityTaxes", None);
+
+    let bad_tax = handle_industry_facilities_bps(
+        &ctx,
+        &mut sess,
+        "facilityManager",
+        "SetFacilityTaxes",
+        &[PyRep::Integer(struct_id), PyRep::Real(0.25)],
+        &kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(bad_tax.code, "InvalidArgument");
+    assert_typed_no_fallback(bad_tax, "facilityManager", "SetFacilityTaxes", None);
+
+    let npc_deny = handle_industry_facilities_bps(
+        &ctx,
+        &mut sess,
+        "facilityManager",
+        "SetFacilityTaxes",
+        &[PyRep::Integer(st_id), PyRep::Real(0.05)],
+        &kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_typed_no_fallback(
+        npc_deny,
+        "facilityManager",
+        "SetFacilityTaxes",
+        Some(eve_proto::UserErrorKey::IndustryFacilityAccessDenied),
+    );
+
+    let missing_role = handle_industry_facilities_bps(
+        &ctx,
+        &mut sess,
+        "facilityManager",
+        "SetFacilityTaxes",
+        &[PyRep::Integer(struct_id), PyRep::Real(0.05)],
+        &kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_typed_no_fallback(
+        missing_role,
+        "facilityManager",
+        "SetFacilityTaxes",
+        Some(eve_proto::UserErrorKey::InsufficientRoles),
+    );
+
+    // blueprintManager reachable rejections
+    let bad_bp_arg = handle_industry_facilities_bps(
+        &ctx,
+        &mut sess,
+        "blueprintManager",
+        "GetBlueprintData",
+        &[],
+        &kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(bad_bp_arg.code, "InvalidArgument");
+    assert_typed_no_fallback(bad_bp_arg, "blueprintManager", "GetBlueprintData", None);
+
+    let unknown_bp = handle_industry_facilities_bps(
+        &ctx,
+        &mut sess,
+        "blueprintManager",
+        "GetBlueprintData",
+        &[PyRep::Integer(34)],
+        &kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_typed_no_fallback(
+        unknown_bp,
+        "blueprintManager",
+        "GetBlueprintData",
+        Some(eve_proto::UserErrorKey::IndustryBlueprintNotFound),
+    );
+
+    let unowned_bp = handle_industry_facilities_bps(
+        &ctx,
+        &mut sess,
+        "blueprintManager",
+        "GetBlueprintData",
+        &[PyRep::Integer(other_bp_id)],
+        &kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_typed_no_fallback(
+        unowned_bp,
+        "blueprintManager",
+        "GetBlueprintData",
+        Some(eve_proto::UserErrorKey::IndustryBlueprintAccessDenied),
+    );
+
+    let by_owner_denied = handle_industry_facilities_bps(
+        &ctx,
+        &mut sess,
+        "blueprintManager",
+        "GetBlueprintDataByOwner",
+        &[PyRep::Integer(other_id)],
+        &kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_typed_no_fallback(
+        by_owner_denied,
+        "blueprintManager",
+        "GetBlueprintDataByOwner",
+        Some(eve_proto::UserErrorKey::IndustryBlueprintAccessDenied),
+    );
 }
 
 #[cfg(test)]

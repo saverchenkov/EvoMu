@@ -90,7 +90,7 @@ async fn test_live_exponential_me_research_durations_costs_and_material_reductio
     let cp = install(&ctx, &mut s1, bpo_for_copy, JITA_STATION, 5, 1, &[]).await.expect("copy job");
     let bpc_id = int(&complete(&ctx, &mut s1, &cp).await, "createdBpcItemID");
     let err_bpc = install(&ctx, &mut s1, bpc_id, JITA_STATION, 4, 1, &[]).await.expect_err("BPC ME research must fail");
-    assert_eq!(err_bpc.code, "CannotResearchOrCopyBPC");
+    assert_eq!(err_bpc.code, "RamCannotResearchABlueprintCopy");
 
     // Wiki research level table: 105, 250, 595, 1414, 3360, 8000, 19000, 45255, 107700, 256000 (x base/105).
     const LVL_SECS: [u64; 10] = [105, 250, 595, 1_414, 3_360, 8_000, 19_000, 45_255, 107_700, 256_000];
@@ -111,7 +111,8 @@ async fn test_live_exponential_me_research_durations_costs_and_material_reductio
     assert!(durations[9] > durations[0] * 1_500);
     assert!(scc_fees[9] > scc_fees[0] * 1_500.0, "research EIV fee scales with the level time multiplier");
     let err_11 = install(&ctx, &mut s1, bpo_10, JITA_STATION, 4, 1, &[]).await.expect_err("ME > 10 must fail");
-    assert_eq!(err_11.code, "MaxMaterialEfficiencyReached");
+    assert_eq!(err_11.code, "InvalidState");
+    assert!(err_11.message.contains("Material Efficiency"), "unexpected error: {err_11:?}");
 
     // Raitaru with Research Lab: multi-level ME 0->5 is faster than the NPC 0->5 sum; research SCI rises.
     let mut cargo = upwell_cargo(&ctx, RAITARU, &[RESEARCH_LAB, MFG_PLANT]);
@@ -227,11 +228,13 @@ async fn test_live_capital_and_jump_freighter_construction_matrix() {
         move_item(&ctx, &mut s1, bp, hs_raitaru, 4).await;
     }
     let jf_err = install(&ctx, &mut s1, jf_bpc, hs_raitaru, 1, 1, &[]).await.expect_err("JF without hull/components");
-    assert_eq!(jf_err.code, "InsufficientManufacturingMaterials", "JF passes the capital gate in High-Sec and only lacks materials");
+    assert_eq!(jf_err.code, "RamNeedMoreForJob", "JF passes the capital gate in High-Sec and only lacks materials");
     let err_hs_cap = install(&ctx, &mut s1, dread_bpo, hs_raitaru, 1, 1, &[]).await.expect_err("Dreadnought in High-Sec Upwell must fail");
-    assert_eq!(err_hs_cap.code, "CapitalConstructionForbiddenInHighSec");
+    assert_eq!(err_hs_cap.code, "PermissionDenied");
+    assert!(err_hs_cap.message.contains("High-Sec"), "unexpected error: {err_hs_cap:?}");
     let err_hs_super = install(&ctx, &mut s1, titan_bpo, hs_raitaru, 1, 1, &[]).await.expect_err("Titan in High-Sec must fail");
-    assert_eq!(err_hs_super.code, "SupercapitalRequiresSovereignNullSec");
+    assert_eq!(err_hs_super.code, "PermissionDenied");
+    assert!(err_hs_super.message.contains("sovereign"), "unexpected error: {err_hs_super:?}");
     for bp in [dread_bpo, titan_bpo] {
         move_item(&ctx, &mut s1, bp, freighter, 5).await;
     }
@@ -242,7 +245,7 @@ async fn test_live_capital_and_jump_freighter_construction_matrix() {
         move_item(&ctx, &mut s1, bp, ls_azbel, 4).await;
     }
     let err_no_cap_mod = install(&ctx, &mut s1, dread_bpo, ls_azbel, 1, 1, &[]).await.expect_err("Dreadnought without 35881 must fail");
-    assert_eq!(err_no_cap_mod.code, "FacilityNotCapitalCapable");
+    assert_eq!(err_no_cap_mod.code, "RamBadEndProductForActivity");
     let cap_item = items_at(&ctx, PILOT_1, freighter, CAP_SHIPYARD)[0].0;
     let fit = rpc(&ctx, &mut s1, "invbroker", "Add", &[PyRep::Integer(cap_item), PyRep::Integer(ls_azbel), PyRep::Integer(165)])
         .await
@@ -250,14 +253,15 @@ async fn test_live_capital_and_jump_freighter_construction_matrix() {
     assert_eq!(fit.dict_get("online").and_then(|v| v.as_bool()), Some(true));
     let cap_mod_id = int(&fit, "itemID");
     let gate_ok = install(&ctx, &mut s1, dread_bpo, ls_azbel, 1, 1, &[]).await.expect_err("no capital components hauled");
-    assert_eq!(gate_ok.code, "InsufficientManufacturingMaterials", "online 35881 clears the capital gate in Low-Sec Azbel");
+    assert_eq!(gate_ok.code, "RamNeedMoreForJob", "online 35881 clears the capital gate in Low-Sec Azbel");
     rpc(&ctx, &mut s1, "dogmaIM", "TakeModuleOffline", &[PyRep::Integer(ls_azbel), PyRep::Integer(cap_mod_id)])
         .await
         .expect("Offline 35881");
     let err_off_cap = install(&ctx, &mut s1, dread_bpo, ls_azbel, 1, 1, &[]).await.expect_err("Offline 35881 must block capital job");
-    assert_eq!(err_off_cap.code, "FacilityNotCapitalCapable");
+    assert_eq!(err_off_cap.code, "RamBadEndProductForActivity");
     let err_ls_super = install(&ctx, &mut s1, titan_bpo, ls_azbel, 1, 1, &[]).await.expect_err("Titan in Low-Sec must fail");
-    assert_eq!(err_ls_super.code, "SupercapitalRequiresSovereignNullSec");
+    assert_eq!(err_ls_super.code, "PermissionDenied");
+    assert!(err_ls_super.message.contains("sovereign"), "unexpected error: {err_ls_super:?}");
 }
 
 #[tokio::test]
@@ -318,8 +322,8 @@ async fn test_p0_1176_bp_37030_multirun_overflow_rejected_and_unlocked() {
     });
 
     for (runs, expected_codes) in [
-        (27_i64, &["InsufficientManufacturingMaterials"][..]),
-        (135_i64, &["InvalidIndustryJobParameters", "InsufficientManufacturingMaterials"][..]),
+        (27_i64, &["RamNeedMoreForJob"][..]),
+        (135_i64, &["RamProductionTimeExceedsLimits", "RamNeedMoreForJob"][..]),
     ] {
         let err = install(&ctx, &mut s1, bp_item_id, JITA_STATION, 1, runs, &[])
             .await

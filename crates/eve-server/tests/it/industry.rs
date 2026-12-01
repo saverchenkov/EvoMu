@@ -815,6 +815,6 @@ async fn test_blueprint_manager_get_blueprint_data_by_owner_market_research_copy
             )
             .await
             .expect_err("Unauthorized ownerID must be rejected");
-        assert_eq!(err.code, "OwnerAccessDenied");
+        assert_eq!(err.code, "IndustryBlueprintAccessDenied");
     }
 }

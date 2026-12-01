@@ -16,23 +16,44 @@ use crate::formulas::{
 use crate::router::ServerContext;
 use crate::services::industry_pi::{
     ATTR_BLUEPRINT_ME, ATTR_BLUEPRINT_TE,
-    emit_industry_job, handle_industry_job_queries,
+    emit_industry_job, handle_industry_job_queries_fault,
+    industry_acl_fault, industry_arg_fault,
     is_fulcrum_pirate_ship_bonus_applicable, is_station_container_type,
     is_structure_industry_service_online_for_bp, is_valid_industry_output_flag,
-    resolve_blueprint_activity_product, resolve_decryptor_modifiers,
-    resolve_facility_modifiers_and_system, resolve_facility_modifiers_and_system_for_job,
-    resolve_structure_rig_bonuses_for_job, save_job_cost_meta,
-    solar_system_jump_distance, sync_industry_job_pause_states,
-    validate_capital_construction_restrictions,
+    require_industry_character, resolve_blueprint_activity_product,
+    resolve_decryptor_modifiers_fault, resolve_facility_modifiers_and_system,
+    resolve_facility_modifiers_and_system_for_job, resolve_structure_rig_bonuses_for_job,
+    save_job_cost_meta, solar_system_jump_distance, sync_industry_job_pause_states,
+    try_industry_mut_snapshot, validate_capital_construction_restrictions,
 };
 use eve_db::{IndustryJobRecord, InventoryFlag, InventoryItemRecord, IskCents};
 use eve_machonet::SessionState;
-use eve_proto::{BridgeRpcError, ItemQty, PyRep};
+use eve_proto::{
+    BridgeRpcError, ClientError, InternalFaultKind, ItemQty, PyRep, RpcFault, UserErrorArg,
+    UserErrorKey,
+};
 use eve_sde::TypeId;
 use std::collections::HashMap;
 
 #[path = "industry_jobs_lifecycle.rs"]
 pub(crate) mod industry_jobs_lifecycle;
+
+fn capital_restriction_fault(err: BridgeRpcError) -> RpcFault {
+    if let Some(ce) = err.client_error {
+        return RpcFault::Client(*ce);
+    }
+    match err.code.as_str() {
+        "FacilityNotCapitalCapable" | "SupercapitalRequiresSotiyoSupercapitalShipyard" => {
+            RpcFault::client(ClientError::user(UserErrorKey::RamBadEndProductForActivity))
+        }
+        "CapitalConstructionForbiddenInHighSec"
+        | "CapitalConstructionForbiddenInPochven"
+        | "SupercapitalRequiresSovereignNullSec" => {
+            RpcFault::internal(InternalFaultKind::PermissionDenied, err.message)
+        }
+        _ => RpcFault::internal(InternalFaultKind::InvalidState, err.message),
+    }
+}
 
 /// Maximum multi-run manufacturing/reaction job duration enforced by V24 `IndustryWnd` (30 days).
 pub(super) const MAX_PRODUCTION_JOB_DURATION_SEC: u64 = 30 * 86_400;
@@ -66,14 +87,14 @@ fn bounded_f64_to_pos_u64(val: f64) -> u64 {
 }
 
 /// Computes checked `i64` material consumption for manufacturing/reactions, rejecting overflow or non-positive totals.
-fn checked_industry_material_qty(
+fn checked_industry_material_qty_fault(
     runs: u32,
     base_qty: u64,
     me_level: u8,
     eff_mat_bonus_pct: f64,
     rig_mat_bonus: f64,
     type_id: TypeId,
-) -> Result<i64, BridgeRpcError> {
+) -> Result<i64, RpcFault> {
     let req_u64 = try_compute_manufacturing_material_qty(
         runs,
         base_qty,
@@ -81,27 +102,28 @@ fn checked_industry_material_qty(
         eff_mat_bonus_pct,
         rig_mat_bonus,
     )
-    .ok_or_else(|| BridgeRpcError {
-        code: "InvalidIndustryJobParameters".into(),
-        message: format!("Material requirement overflow for type {type_id} over {runs} runs"),
-        client_error: None,
+    .ok_or_else(|| {
+        RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            format!("Material requirement overflow for type {type_id} over {runs} runs"),
+        )
     })?;
     ItemQty::try_from_u64(req_u64)
         .map(ItemQty::as_i64)
-        .map_err(|e| e.into_rpc_error("InvalidIndustryJobParameters"))
+        .map_err(|e| RpcFault::internal(InternalFaultKind::InvalidArgument, e.to_string()))
 }
 
 /// Validates checked `i64` production output quantity for manufacturing (`1`) or reactions (`9`).
-pub(super) fn checked_production_output_qty(
+pub(super) fn checked_production_output_qty_fault(
     bp: &eve_sde::BlueprintInfo,
     activity_id: u8,
     runs: u32,
-) -> Result<i64, BridgeRpcError> {
+) -> Result<i64, RpcFault> {
     let per_run = blueprint_activity_product_qty_per_run(bp, activity_id);
     ItemQty::try_from_u32(runs)
         .and_then(|r| r.checked_mul_u64(per_run))
         .map(ItemQty::as_i64)
-        .map_err(|e| e.into_rpc_error("InvalidIndustryJobParameters"))
+        .map_err(|e| RpcFault::internal(InternalFaultKind::InvalidArgument, e.to_string()))
 }
 
 pub fn handle_industry_jobs(
@@ -112,21 +134,31 @@ pub fn handle_industry_jobs(
     args: &[PyRep],
     kwargs: &HashMap<String, PyRep>,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
-    if let Some(res) = handle_industry_job_queries(ctx, session, service, method, args, kwargs) {
+    handle_industry_jobs_fault(ctx, session, service, method, args, kwargs)
+        .map(|res| res.map_err(RpcFault::into_bridge_rpc_error))
+}
+
+pub(crate) fn handle_industry_jobs_fault(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    service: &str,
+    method: &str,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Option<Result<PyRep, RpcFault>> {
+    if let Some(res) = handle_industry_job_queries_fault(ctx, session, service, method, args, kwargs) {
         return Some(res);
     }
     match (service, method) {
         ("industryManager", "InstallJob") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_industry_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
             let Some(docked_id) = session.station_id.or(session.structure_id) else {
-                return Some(Err(BridgeRpcError {
-                    code: "NotDocked".into(),
-                    message: "Installing an industry job requires being docked".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::client(ClientError::user(
+                    UserErrorKey::MustBeDocked,
+                ))));
             };
 
             let mut explicit_bp_item_id: Option<i64> = None;
@@ -186,23 +218,23 @@ pub fn handle_industry_jobs(
                 }
                 _ if args.len() >= 4 => {
                     let rpc = crate::router::RpcArgs::positional(args);
-                    explicit_bp_item_id = match rpc.opt_positive_i64(0, "blueprintItemID") {
+                    explicit_bp_item_id = match rpc.opt_positive_i64(0, "blueprintItemID").map_err(industry_arg_fault) {
                         Ok(v) => v,
                         Err(e) => return Some(Err(e)),
                     };
-                    explicit_facility_id = match rpc.opt_positive_i64(4, "facilityID") {
+                    explicit_facility_id = match rpc.opt_positive_i64(4, "facilityID").map_err(industry_arg_fault) {
                         Ok(v) => v,
                         Err(e) => return Some(Err(e)),
                     };
-                    let btid = match rpc.opt_i64(1, "blueprintTypeID") {
+                    let btid = match rpc.opt_i64(1, "blueprintTypeID").map_err(industry_arg_fault) {
                         Ok(v) => v,
                         Err(e) => return Some(Err(e)),
                     };
-                    let act = match rpc.opt_i64(2, "activityID") {
+                    let act = match rpc.opt_i64(2, "activityID").map_err(industry_arg_fault) {
                         Ok(v) => v.unwrap_or(1),
                         Err(e) => return Some(Err(e)),
                     };
-                    let runs = match rpc.opt_i64(3, "runs") {
+                    let runs = match rpc.opt_i64(3, "runs").map_err(industry_arg_fault) {
                         Ok(v) => v.unwrap_or(1),
                         Err(e) => return Some(Err(e)),
                     };
@@ -210,15 +242,15 @@ pub fn handle_industry_jobs(
                 }
                 _ => {
                     let rpc = crate::router::RpcArgs::positional(args);
-                    let btid = match rpc.opt_i64(0, "blueprintTypeID") {
+                    let btid = match rpc.opt_i64(0, "blueprintTypeID").map_err(industry_arg_fault) {
                         Ok(v) => v,
                         Err(e) => return Some(Err(e)),
                     };
-                    let act = match rpc.opt_i64(1, "activityID") {
+                    let act = match rpc.opt_i64(1, "activityID").map_err(industry_arg_fault) {
                         Ok(v) => v.unwrap_or(1),
                         Err(e) => return Some(Err(e)),
                     };
-                    let runs = match rpc.opt_i64(2, "runs") {
+                    let runs = match rpc.opt_i64(2, "runs").map_err(industry_arg_fault) {
                         Ok(v) => v.unwrap_or(1),
                         Err(e) => return Some(Err(e)),
                     };
@@ -233,43 +265,37 @@ pub fn handle_industry_jobs(
                 })
             });
             let Some(raw_bp_tid) = resolved_bp_type_id else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidIndustryJobParameters".into(),
-                    message: "InstallJob requires an explicit blueprint typeID or blueprintItemID".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "InstallJob requires an explicit blueprint typeID or blueprintItemID",
+                )));
             };
             let (Ok(bp_type_id), Ok(activity_id)) =
                 (TypeId::try_from(raw_bp_tid), u8::try_from(raw_activity_id))
             else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidIndustryJobParameters".into(),
-                    message: "Invalid blueprint typeID or activityID".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "Invalid blueprint typeID or activityID",
+                )));
             };
 
             if !(1..=1_000).contains(&runs_raw) || !matches!(activity_id, 1 | 3 | 4 | 5 | 8 | 9) {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidIndustryJobParameters".into(),
-                    message: "Runs must be in 1..=1000 and activityID in {1, 3, 4, 5, 8, 9}".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "Runs must be in 1..=1000 and activityID in {1, 3, 4, 5, 8, 9}",
+                )));
             }
             let (Ok(runs), Ok(runs_i32)) = (u32::try_from(runs_raw), i32::try_from(runs_raw)) else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidIndustryJobParameters".into(),
-                    message: "Runs must fit within representable bounds".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "Runs must fit within representable bounds",
+                )));
             };
 
             let Some(bp) = ctx.sde.blueprints.get(&bp_type_id) else {
-                return Some(Err(BridgeRpcError {
-                    code: "UnknownBlueprint".into(),
-                    message: format!("Blueprint type {bp_type_id} not found in SDE"),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::client(ClientError::user(
+                    UserErrorKey::IndustryBlueprintNotFound,
+                ))));
             };
             // V24.01 `IndustryWnd` (`JobData.dump()`) serializes `licensedRuns` on all jobs
             // regardless of activity; ignore it outside copying (activityID 5).
@@ -277,39 +303,35 @@ pub fn handle_industry_jobs(
                 let parsed = match raw_licensed_runs {
                     Some(raw) => {
                         let Some(val) = raw.as_i64().filter(|&n| n >= 1) else {
-                            return Some(Err(BridgeRpcError {
-                                code: "InvalidIndustryJobParameters".into(),
-                                message: "licensedRuns must be a positive integer".into(),
-                                client_error: None,
-                            }));
+                            return Some(Err(RpcFault::internal(
+                                InternalFaultKind::InvalidArgument,
+                                "licensedRuns must be a positive integer",
+                            )));
                         };
                         let (Ok(u_val), Ok(_)) = (u32::try_from(val), i32::try_from(val)) else {
-                            return Some(Err(BridgeRpcError {
-                                code: "MaxRunsPerCopyExceeded".into(),
-                                message: "Requested licensedRuns exceeds maximum allowed copy runs".into(),
-                                client_error: None,
-                            }));
+                            return Some(Err(RpcFault::internal(
+                                InternalFaultKind::InvalidArgument,
+                                "Requested licensedRuns exceeds maximum allowed copy runs",
+                            )));
                         };
                         u_val
                     }
                     None => runs,
                 };
                 if bp.max_production_limit > 0 && parsed > bp.max_production_limit {
-                    return Some(Err(BridgeRpcError {
-                        code: "MaxRunsPerCopyExceeded".into(),
-                        message: format!(
+                    return Some(Err(RpcFault::internal(
+                        InternalFaultKind::InvalidArgument,
+                        format!(
                             "Requested {parsed} copy runs exceeds blueprint maxProductionLimit {}",
                             bp.max_production_limit
                         ),
-                        client_error: None,
-                    }));
+                    )));
                 }
                 if bp.max_production_limit == 0 && parsed > 1_000 {
-                    return Some(Err(BridgeRpcError {
-                        code: "MaxRunsPerCopyExceeded".into(),
-                        message: "Requested copy runs exceeds maximum limit 1000".into(),
-                        client_error: None,
-                    }));
+                    return Some(Err(RpcFault::internal(
+                        InternalFaultKind::InvalidArgument,
+                        "Requested copy runs exceeds maximum limit 1000",
+                    )));
                 }
                 parsed
             } else {
@@ -317,11 +339,10 @@ pub fn handle_industry_jobs(
             };
             let total_copy_runs: u32 = if activity_id == 5 {
                 let Some(total) = runs.checked_mul(copy_licensed_runs).filter(|&t| t <= 500_000) else {
-                    return Some(Err(BridgeRpcError {
-                        code: "InvalidIndustryJobParameters".into(),
-                        message: "Total copy runs (runs * licensedRuns) exceeds maximum allowed cap".into(),
-                        client_error: None,
-                    }));
+                    return Some(Err(RpcFault::internal(
+                        InternalFaultKind::InvalidArgument,
+                        "Total copy runs (runs * licensedRuns) exceeds maximum allowed cap",
+                    )));
                 };
                 total
             } else {
@@ -340,11 +361,9 @@ pub fn handle_industry_jobs(
                         .unwrap_or(0);
                     let Some(fac) = resolve_facility_modifiers_and_system(ctx, snap, station_id)
                     else {
-                        return Err(BridgeRpcError {
-                            code: "FacilityNotFound".into(),
-                            message: format!("Industry facility {station_id} not found"),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user(
+                            UserErrorKey::IndustryFacilityNotFound,
+                        )));
                     };
                     let f_sys = fac.solar_system_id;
                     if f_sys == current_sys {
@@ -364,13 +383,28 @@ pub fn handle_industry_jobs(
                         .unwrap_or(0);
                     let max_jumps = u32::from(remote_lvl) * 5;
                     if jump_dist > max_jumps {
-                        return Err(BridgeRpcError {
-                            code: "FacilityOutOfRemoteRange".into(),
-                            message: format!(
-                                "Facility {station_id} in system {f_sys} is {jump_dist} jumps away (max {max_jumps})"
-                            ),
-                            client_error: None,
-                        });
+                        if remote_lvl == 0 {
+                            if activity_id == 9 {
+                                return Err(RpcFault::client(ClientError::user_with_args(
+                                    UserErrorKey::RamNeedSkillForJob,
+                                    [
+                                        ("skillLevel", UserErrorArg::Int(1)),
+                                        ("skillID", UserErrorArg::Int(i64::from(remote_skill_id))),
+                                    ],
+                                )));
+                            }
+                            return Err(RpcFault::client(ClientError::user_with_args(
+                                UserErrorKey::RamRangeLimitationJumpsNoSkill,
+                                [("jumps", UserErrorArg::Int(i64::from(jump_dist)))],
+                            )));
+                        }
+                        return Err(RpcFault::client(ClientError::user_with_args(
+                            UserErrorKey::RamRangeLimitationJumps,
+                            [
+                                ("num", UserErrorArg::Int(i64::from(jump_dist))),
+                                ("maxjumps", UserErrorArg::Int(i64::from(max_jumps))),
+                            ],
+                        )));
                     }
                     Ok(())
                 });
@@ -381,7 +415,7 @@ pub fn handle_industry_jobs(
 
             let now_unix = ctx.now_unix();
 
-            let res = ctx.db.try_with_mut_snapshot(|snap| {
+            let res = try_industry_mut_snapshot(&ctx.db, |snap| {
                 sync_industry_job_pause_states(snap, now_unix);
                 let is_alpha_clone = snap
                     .characters
@@ -406,13 +440,12 @@ pub fn handle_industry_jobs(
                     });
                 if activity_id == 9 {
                     if !matches!(fac_type_id, 35835 | 35836) {
-                        return Err(BridgeRpcError {
-                            code: "FacilityDoesNotSupportReactions".into(),
-                            message: format!(
+                        return Err(RpcFault::internal(
+                            InternalFaultKind::InvalidState,
+                            format!(
                                 "Facility {station_id} (type {fac_type_id}) does not support Reactions (requires Athanor 35835 or Tatara 35836)"
                             ),
-                            client_error: None,
-                        });
+                        ));
                     }
                     let fac_sec = ctx
                         .sde
@@ -421,13 +454,12 @@ pub fn handle_industry_jobs(
                         .map(|s| s.security_status)
                         .unwrap_or(1.0);
                     if fac_sec >= 0.45 {
-                        return Err(BridgeRpcError {
-                            code: "ReactionsForbiddenInHighSec".into(),
-                            message: format!(
+                        return Err(RpcFault::internal(
+                            InternalFaultKind::PermissionDenied,
+                            format!(
                                 "Reactions cannot be run in high-sec (system {fac_sys_id} sec {fac_sec:.2} >= 0.45)"
                             ),
-                            client_error: None,
-                        });
+                        ));
                     }
                     let react_prod_tid = bp.activities.get("reaction").or_else(|| bp.activities.get("9"))
                         .and_then(|a| a.products.first()).map(|p| p.type_id).unwrap_or(bp.product_type_id);
@@ -437,22 +469,31 @@ pub fn handle_industry_jobs(
                                 && snap.module_online_states.get(&i.item_id).copied().unwrap_or(true) && i.dynamic_attributes.get(&2).copied().unwrap_or(1.0) > 0.0
                         });
                         if !has_composite {
-                            return Err(BridgeRpcError {
-                                code: "CompositeReactorRequired".into(),
-                                message: format!("Unrefined Mineral reaction formula {bp_type_id} requires an online Standup Composite Reactor I (45537) at facility {station_id}"),
-                                client_error: None,
-                            });
+                            return Err(RpcFault::client(ClientError::user(
+                                UserErrorKey::CantAddStructureLimitedToReactionGroup,
+                            )));
                         }
                     }
                 }
                 if !is_structure_industry_service_online_for_bp(&ctx.sde, snap, station_id, activity_id, bp_type_id) {
-                    return Err(BridgeRpcError {
-                        code: "FacilityServiceOffline".into(),
-                        message: format!(
-                            "Facility {station_id} industry/reaction service is offline or out of fuel"
-                        ),
-                        client_error: None,
-                    });
+                    let service_name = match activity_id {
+                        9 => "reactions",
+                        3..=5 | 8 => "research",
+                        _ => "manufacturing",
+                    };
+                    let structure_name = snap
+                        .structures
+                        .get(&station_id)
+                        .map(|s| s.name.clone())
+                        .or_else(|| ctx.sde.stations.get(&station_id).map(|st| st.name.clone()))
+                        .unwrap_or_else(|| format!("Facility {station_id}"));
+                    return Err(RpcFault::client(ClientError::user_with_args(
+                        UserErrorKey::StructureServiceUnavailable,
+                        [
+                            ("serviceName", UserErrorArg::Str(service_name.into())),
+                            ("structureName", UserErrorArg::Str(structure_name)),
+                        ],
+                    )));
                 }
                 if snap.structures.contains_key(&station_id) {
                     let _ = crate::services::structure_profile_services::check_industry_activity_acl_and_tax(
@@ -461,7 +502,8 @@ pub fn handle_industry_jobs(
                         char_id,
                         activity_id,
                         now_unix,
-                    )?;
+                    )
+                    .map_err(industry_acl_fault)?;
                 }
                 let char_corp_id = snap
                     .characters
@@ -486,22 +528,20 @@ pub fn handle_industry_jobs(
                     }
                     let expected_owner = if use_corp { char_corp_id } else { char_id };
                     if oid != expected_owner || expected_owner <= 0 {
-                        return Err(BridgeRpcError {
-                            code: "OwnerAccessDenied".into(),
-                            message: format!(
+                        return Err(RpcFault::internal(
+                            InternalFaultKind::PermissionDenied,
+                            format!(
                                 "Cannot install industry job for owner {oid} (caller {char_id}, corp {char_corp_id})"
                             ),
-                            client_error: None,
-                        });
+                        ));
                     }
                 }
                 let (job_owner_id, is_corp_ceo, eff_corp_roles) = if use_corp {
                     if char_corp_id <= 0 {
-                        return Err(BridgeRpcError {
-                            code: "OwnerAccessDenied".into(),
-                            message: "Character does not belong to a corporation".into(),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::internal(
+                            InternalFaultKind::PermissionDenied,
+                            "Character does not belong to a corporation",
+                        ));
                     }
                     let (is_ceo, eff_roles) =
                         crate::services::inventory_bound::get_effective_corp_roles_at_location_in_snap_at(
@@ -518,13 +558,16 @@ pub fn handle_industry_jobs(
                     let has_factory_role =
                         session.has_gm_role() || is_ceo || (eff_roles & FACTORY_ROLES) != 0;
                     if !has_factory_role {
-                        return Err(BridgeRpcError {
-                            code: "CrpAccessDenied".into(),
-                            message:
-                                "Installing a corporation industry job requires Factory Manager or Director role"
-                                    .into(),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user_with_args(
+                            UserErrorKey::CrpAccessDenied,
+                            [(
+                                "reason",
+                                UserErrorArg::Str(
+                                    "Installing a corporation industry job requires Factory Manager or Director role"
+                                        .into(),
+                                ),
+                            )],
+                        )));
                     }
                     (char_corp_id, is_ceo, eff_roles)
                 } else {
@@ -534,11 +577,10 @@ pub fn handle_industry_jobs(
                     if let Some((w_owner, acc_key)) = raw_account {
                         if w_owner == char_id {
                             if acc_key != 1000 {
-                                return Err(BridgeRpcError {
-                                    code: "InvalidIndustryJobParameters".into(),
-                                    message: format!("Invalid personal wallet account key {acc_key}"),
-                                    client_error: None,
-                                });
+                                return Err(RpcFault::internal(
+                                    InternalFaultKind::InvalidArgument,
+                                    format!("Invalid personal wallet account key {acc_key}"),
+                                ));
                             }
                             (false, 1, 1000, false, 0u64)
                         } else if char_corp_id > 0 && w_owner == char_corp_id {
@@ -547,18 +589,16 @@ pub fn handle_industry_jobs(
                                 .and_then(|d| u8::try_from(d).ok())
                                 .filter(|&d| (1..=7).contains(&d))
                             else {
-                                return Err(BridgeRpcError {
-                                    code: "InvalidIndustryJobParameters".into(),
-                                    message: format!("Invalid corporation wallet account key {acc_key}"),
-                                    client_error: None,
-                                });
+                                return Err(RpcFault::internal(
+                                    InternalFaultKind::InvalidArgument,
+                                    format!("Invalid corporation wallet account key {acc_key}"),
+                                ));
                             };
                             if !snap.corporations.contains_key(&char_corp_id) {
-                                return Err(BridgeRpcError {
-                                    code: "OwnerAccessDenied".into(),
-                                    message: format!("Corporation wallet {w_owner} is not accessible"),
-                                    client_error: None,
-                                });
+                                return Err(RpcFault::internal(
+                                    InternalFaultKind::PermissionDenied,
+                                    format!("Corporation wallet {w_owner} is not accessible"),
+                                ));
                             }
                             let (w_ceo, w_roles) = if use_corp {
                                 (is_corp_ceo, eff_corp_roles)
@@ -573,13 +613,12 @@ pub fn handle_industry_jobs(
                             };
                             (true, div_id, i32::try_from(acc_key).unwrap_or(1000), w_ceo, w_roles)
                         } else {
-                            return Err(BridgeRpcError {
-                                code: "OwnerAccessDenied".into(),
-                                message: format!(
+                            return Err(RpcFault::internal(
+                                InternalFaultKind::PermissionDenied,
+                                format!(
                                     "Cannot pay industry job fees from wallet owner {w_owner}"
                                 ),
-                                client_error: None,
-                            });
+                            ));
                         }
                     } else {
                         (
@@ -621,7 +660,8 @@ pub fn handle_industry_jobs(
                     fac_sys_id,
                     fac_type_id,
                     station_id,
-                )?;
+                )
+                .map_err(capital_restriction_fault)?;
 
                 let char_skills = snap.skills.get(&char_id);
                 let skill_lvl = |sid: TypeId| -> u8 {
@@ -659,13 +699,30 @@ pub fn handle_industry_jobs(
                     })
                     .count();
                 if active_slots_used >= max_slots {
-                    return Err(BridgeRpcError {
-                        code: "IndustrySlotsFull".into(),
-                        message: format!(
-                            "Character {char_id} has used all {active_slots_used}/{max_slots} slots for activity {activity_id}"
-                        ),
-                        client_error: None,
-                    });
+                    let cur_i64 = i64::try_from(active_slots_used).unwrap_or(i64::MAX);
+                    let max_i64 = i64::try_from(max_slots).unwrap_or(i64::MAX);
+                    return match activity_id {
+                        1 => Err(RpcFault::client(ClientError::user_with_args(
+                            UserErrorKey::MaxFactorySlotUsageReached,
+                            [
+                                ("current", UserErrorArg::Int(cur_i64)),
+                                ("max", UserErrorArg::Int(max_i64)),
+                            ],
+                        ))),
+                        3..=5 | 8 => Err(RpcFault::client(ClientError::user_with_args(
+                            UserErrorKey::MaxResearchFacilitySlotUsageReached,
+                            [
+                                ("current", UserErrorArg::Int(cur_i64)),
+                                ("max", UserErrorArg::Int(max_i64)),
+                            ],
+                        ))),
+                        _ => Err(RpcFault::internal(
+                            InternalFaultKind::InvalidState,
+                            format!(
+                                "Character {char_id} has used all {active_slots_used}/{max_slots} slots for activity {activity_id}"
+                            ),
+                        )),
+                    };
                 }
 
                 let ext =
@@ -815,26 +872,27 @@ pub fn handle_industry_jobs(
                             && !matches!(ef, InventoryFlag::Hangar)
                             && !eve_db::is_corp_hangar_flag(ef))
                     {
-                        return Err(BridgeRpcError {
-                            code: "CrpAccessDenied".into(),
-                            message: format!(
+                        return Err(RpcFault::internal(
+                            InternalFaultKind::InvalidArgument,
+                            format!(
                                 "Input flag {} cannot be used as an industry material source",
                                 ef as u16
                             ),
-                            client_error: None,
-                        });
+                        ));
                     }
                     if use_corp && raw_input_container.filter(|&id| id != station_id).is_none() {
                         if let Some(div_idx) = eve_db::corp_division_from_flag(ef) {
                             if !has_div_take_role(false, ef) {
                                 let div_num = div_idx + 1;
-                                return Err(BridgeRpcError {
-                                    code: "CrpAccessDenied".into(),
-                                    message: format!(
-                                        "Missing corporation hangar division {div_num} Take role"
-                                    ),
-                                    client_error: None,
-                                });
+                                return Err(RpcFault::client(ClientError::user_with_args(
+                                    UserErrorKey::CrpAccessDenied,
+                                    [(
+                                        "reason",
+                                        UserErrorArg::Str(format!(
+                                            "Missing corporation hangar division {div_num} Take role"
+                                        )),
+                                    )],
+                                )));
                             }
                         }
                     }
@@ -846,13 +904,15 @@ pub fn handle_industry_jobs(
                                 if let Some(div_idx) = eve_db::corp_division_from_flag(cont.flag) {
                                     if !has_div_take_role(true, cont.flag) {
                                         let div_num = div_idx + 1;
-                                        return Err(BridgeRpcError {
-                                            code: "CrpAccessDenied".into(),
-                                            message: format!(
-                                                "Missing corporation container division {div_num} Take role"
-                                            ),
-                                            client_error: None,
-                                        });
+                                        return Err(RpcFault::client(ClientError::user_with_args(
+                                            UserErrorKey::CrpAccessDenied,
+                                            [(
+                                                "reason",
+                                                UserErrorArg::Str(format!(
+                                                    "Missing corporation container division {div_num} Take role"
+                                                )),
+                                            )],
+                                        )));
                                     }
                                 }
                             }
@@ -875,57 +935,55 @@ pub fn handle_industry_jobs(
                     .collect();
                 matching_bps.sort_by_key(|i| (raw_input_container.is_some_and(|cid| i.location_id != cid), i.item_id));
                 if matching_bps.is_empty() {
-                    return Err(BridgeRpcError {
-                        code: "BlueprintNotAvailable".into(),
-                        message: format!("No unlocked blueprint {bp_type_id} at facility {station_id}"),
-                        client_error: None,
-                    });
+                    return Err(RpcFault::client(ClientError::user(
+                        UserErrorKey::IndustryBlueprintNotFound,
+                    )));
                 }
 
                 let bp_rec = match activity_id {
                     3 | 4 | 5 => matching_bps
                         .into_iter()
                         .find(|i| !i.is_blueprint_copy)
-                        .ok_or_else(|| BridgeRpcError {
-                            code: "CannotResearchOrCopyBPC".into(),
-                            message: "ME/TE research and copying require a BPO".into(),
-                            client_error: None,
+                        .ok_or_else(|| {
+                            RpcFault::client(ClientError::user(if activity_id == 5 {
+                                UserErrorKey::RamCannotCopyABlueprintCopy
+                            } else {
+                                UserErrorKey::RamCannotResearchABlueprintCopy
+                            }))
                         })?,
                     8 if is_ancient_relic => matching_bps
                         .into_iter()
                         .find(|i| i.quantity >= runs_i32)
-                        .ok_or_else(|| BridgeRpcError {
-                            code: "InsufficientBlueprintRuns".into(),
-                            message: format!("No ancient relic stack with {runs} units available"),
-                            client_error: None,
+                        .ok_or_else(|| {
+                            RpcFault::client(ClientError::user(
+                                UserErrorKey::RamTooManyProductionRuns,
+                            ))
                         })?,
                     8 => {
                         let any_valid_bpc = matching_bps
                             .iter()
                             .any(|i| i.is_blueprint_copy && i.blueprint_runs_remaining.unwrap_or(0) >= 1);
                         if !any_valid_bpc {
-                            return Err(BridgeRpcError {
-                                code: "InventionRequiresBPC".into(),
-                                message: "T2 Invention requires a BPC with at least 1 remaining run".into(),
-                                client_error: None,
-                            });
+                            return Err(RpcFault::client(ClientError::user(
+                                UserErrorKey::RamCannotInventABlueprintOriginal,
+                            )));
                         }
                         matching_bps
                             .into_iter()
                             .find(|i| i.is_blueprint_copy && i.blueprint_runs_remaining.unwrap_or(0) >= runs_i32)
-                            .ok_or_else(|| BridgeRpcError {
-                                code: "InsufficientBlueprintRuns".into(),
-                                message: format!("No BPC with {runs} remaining runs available for invention"),
-                                client_error: None,
+                            .ok_or_else(|| {
+                                RpcFault::client(ClientError::user(
+                                    UserErrorKey::RamTooManyProductionRuns,
+                                ))
                             })?
                     }
                     _ => matching_bps
                         .into_iter()
                         .find(|i| !i.is_blueprint_copy || i.blueprint_runs_remaining.unwrap_or(0) >= runs_i32)
-                        .ok_or_else(|| BridgeRpcError {
-                            code: "InsufficientBlueprintRuns".into(),
-                            message: format!("No BPO or BPC with {runs} remaining runs available"),
-                            client_error: None,
+                        .ok_or_else(|| {
+                            RpcFault::client(ClientError::user(
+                                UserErrorKey::RamTooManyProductionRuns,
+                            ))
                         })?,
                 };
                 let mut bp_iid = bp_rec.item_id;
@@ -950,7 +1008,7 @@ pub fn handle_industry_jobs(
 
                 let (dec_prob_mult, dec_me_mod, dec_te_mod, dec_runs_mod) =
                     if let Some(dtid) = decryptor_type_id {
-                        resolve_decryptor_modifiers(ctx, dtid)?
+                        resolve_decryptor_modifiers_fault(ctx, dtid)?
                     } else {
                         (1.0, 0.0, 0.0, 0)
                     };
@@ -965,7 +1023,12 @@ pub fn handle_industry_jobs(
                         Some(p) => {
                             let inv_runs = ItemQty::try_from_u64(p.quantity.max(1))
                                 .and_then(ItemQty::try_into_stack_i32)
-                                .map_err(|e| e.into_rpc_error("InvalidIndustryJobParameters"))?;
+                                .map_err(|e| {
+                                    RpcFault::internal(
+                                        InternalFaultKind::InvalidArgument,
+                                        e.to_string(),
+                                    )
+                                })?;
                             (p.type_id, inv_runs)
                         }
                         None => (11372, 1),
@@ -988,18 +1051,16 @@ pub fn handle_industry_jobs(
                 let invented_te = (4.0 + dec_te_mod).clamp(0.0, 20.0);
 
                 if activity_id == 3 && (te_level >= 20 || u32::from(te_level) + 2 * runs > 20) {
-                    return Err(BridgeRpcError {
-                        code: "MaxTimeEfficiencyReached".into(),
-                        message: "Blueprint Time Efficiency cannot exceed 20%".into(),
-                        client_error: None,
-                    });
+                    return Err(RpcFault::internal(
+                        InternalFaultKind::InvalidState,
+                        "Blueprint Time Efficiency cannot exceed 20%",
+                    ));
                 }
                 if activity_id == 4 && (me_level >= 10 || u32::from(me_level) + runs > 10) {
-                    return Err(BridgeRpcError {
-                        code: "MaxMaterialEfficiencyReached".into(),
-                        message: "Blueprint Material Efficiency cannot exceed 10%".into(),
-                        client_error: None,
-                    });
+                    return Err(RpcFault::internal(
+                        InternalFaultKind::InvalidState,
+                        "Blueprint Material Efficiency cannot exceed 10%",
+                    ));
                 }
 
                 let adv_ind_mult = 1.0 - 0.03 * f64::from(adv_industry_lvl.min(5));
@@ -1017,12 +1078,13 @@ pub fn handle_industry_jobs(
                         adv_industry_lvl,
                         eff_time_bonus_pct,
                     )
-                    .ok_or_else(|| BridgeRpcError {
-                        code: "InvalidIndustryJobParameters".into(),
-                        message: format!(
-                            "Industry job duration overflow for blueprint {bp_type_id} over {runs} runs"
-                        ),
-                        client_error: None,
+                    .ok_or_else(|| {
+                        RpcFault::internal(
+                            InternalFaultKind::InvalidArgument,
+                            format!(
+                                "Industry job duration overflow for blueprint {bp_type_id} over {runs} runs"
+                            ),
+                        )
                     })?,
                     3 | 4 => {
                         const LVL_SECS: [u64; 10] = [105, 250, 595, 1_414, 3_360, 8_000, 19_000, 45_255, 107_700, 256_000];
@@ -1050,20 +1112,20 @@ pub fn handle_industry_jobs(
                         let react_skill_factor = (1.0 - 0.04 * f64::from(reactions_lvl.min(5))).max(0.20);
                         let per_run_raw = (base_react_sec as f64) * react_skill_factor * eff_time_mod;
                         if !per_run_raw.is_finite() || per_run_raw < 0.0 {
-                            return Err(BridgeRpcError {
-                                code: "InvalidIndustryJobParameters".into(),
-                                message: format!("Invalid reaction duration for blueprint {bp_type_id}"),
-                                client_error: None,
-                            });
+                            return Err(RpcFault::internal(
+                                InternalFaultKind::InvalidArgument,
+                                format!("Invalid reaction duration for blueprint {bp_type_id}"),
+                            ));
                         }
                         bounded_f64_to_pos_u64(per_run_raw.round())
                             .checked_mul(u64::from(runs))
-                            .ok_or_else(|| BridgeRpcError {
-                                code: "InvalidIndustryJobParameters".into(),
-                                message: format!(
-                                    "Reaction job duration overflow for blueprint {bp_type_id} over {runs} runs"
-                                ),
-                                client_error: None,
+                            .ok_or_else(|| {
+                                RpcFault::internal(
+                                    InternalFaultKind::InvalidArgument,
+                                    format!(
+                                        "Reaction job duration overflow for blueprint {bp_type_id} over {runs} runs"
+                                    ),
+                                )
                             })?
                     }
                     _ => 600,
@@ -1074,22 +1136,25 @@ pub fn handle_industry_jobs(
                     && runs > 1
                     && duration_sec > MAX_PRODUCTION_JOB_DURATION_SEC
                 {
-                    return Err(BridgeRpcError {
-                        code: "InvalidIndustryJobParameters".into(),
-                        message: format!(
-                            "Industry job duration {duration_sec}s for {runs} runs exceeds 30-day limit ({MAX_PRODUCTION_JOB_DURATION_SEC}s)"
-                        ),
-                        client_error: None,
-                    });
+                    return Err(RpcFault::client(ClientError::user_with_args(
+                        UserErrorKey::RamProductionTimeExceedsLimits,
+                        [
+                            ("productionTime", UserErrorArg::Str(format!("{duration_sec}s"))),
+                            (
+                                "limit",
+                                UserErrorArg::Str(format!("{MAX_PRODUCTION_JOB_DURATION_SEC}s")),
+                            ),
+                        ],
+                    )));
                 }
                 if matches!(activity_id, 1 | 9) {
-                    checked_production_output_qty(bp, activity_id, runs)?;
+                    checked_production_output_qty_fault(bp, activity_id, runs)?;
                 }
                 let checked_mfg_mats: Vec<(TypeId, i64)> = if activity_id == 1 {
                     bp.materials
                         .iter()
                         .map(|mat| {
-                            checked_industry_material_qty(
+                            checked_industry_material_qty_fault(
                                 runs,
                                 mat.quantity,
                                 me_level,
@@ -1115,13 +1180,14 @@ pub fn handle_industry_jobs(
                                         .max(1)
                                         .checked_mul(u64::from(runs))
                                         .and_then(|v| i64::try_from(v).ok())
-                                        .ok_or_else(|| BridgeRpcError {
-                                            code: "InvalidIndustryJobParameters".into(),
-                                            message: format!(
-                                                "Invention material overflow for type {} over {runs} runs",
-                                                m.type_id
-                                            ),
-                                            client_error: None,
+                                        .ok_or_else(|| {
+                                            RpcFault::internal(
+                                                InternalFaultKind::InvalidArgument,
+                                                format!(
+                                                    "Invention material overflow for type {} over {runs} runs",
+                                                    m.type_id
+                                                ),
+                                            )
                                         })
                                         .map(|q| (m.type_id, q))
                                 })
@@ -1140,7 +1206,7 @@ pub fn handle_industry_jobs(
                             a.materials
                                 .iter()
                                 .map(|m| {
-                                    checked_industry_material_qty(
+                                    checked_industry_material_qty_fault(
                                         runs,
                                         m.quantity,
                                         0,
@@ -1182,7 +1248,7 @@ pub fn handle_industry_jobs(
                     0
                 };
                 let cost_runs = if activity_id == 5 { total_copy_runs } else { runs };
-                let mut cost_meta = super::industry_facilities_bps::compute_industry_job_costs_with_step(
+                let mut cost_meta = super::industry_facilities_bps::compute_industry_job_costs_with_step_fault(
                     ctx,
                     snap,
                     Some(char_id),
@@ -1214,13 +1280,15 @@ pub fn handle_industry_jobs(
                         && !eve_db::corp_roles::has_role(wallet_eff_roles, eve_db::corp_roles::ROLE_DIRECTOR)
                         && !eve_db::corp_roles::has_role(wallet_eff_roles, eve_db::corp_roles::ROLE_ACCOUNT_CAN_TAKE[div_idx])
                     {
-                        return Err(BridgeRpcError {
-                            code: "CrpAccessDenied".into(),
-                            message: format!(
-                                "Paying corporation industry job fees requires Director or Division {wallet_corp_div} Account Take role"
-                            ),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user_with_args(
+                            UserErrorKey::CrpAccessDenied,
+                            [(
+                                "reason",
+                                UserErrorArg::Str(format!(
+                                    "Paying corporation industry job fees requires Director or Division {wallet_corp_div} Account Take role"
+                                )),
+                            )],
+                        )));
                     }
                     let corp_bal = snap
                         .corporations
@@ -1228,19 +1296,23 @@ pub fn handle_industry_jobs(
                         .map(|c| c.division_balance(wallet_corp_div))
                         .unwrap_or(IskCents(0));
                     if corp_bal < total_debit_cents {
-                        return Err(BridgeRpcError {
-                            code: "InsufficientFunds".into(),
-                            message: format!("Insufficient corporation funds ({total_debit_isk:.2} ISK)"),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user_with_args(
+                            UserErrorKey::NotEnoughMoney,
+                            [
+                                ("balance", UserErrorArg::IskCents(corp_bal)),
+                                ("amount", UserErrorArg::IskCents(total_debit_cents)),
+                            ],
+                        )));
                     }
                 } else if let Some(ch) = snap.characters.get(&char_id) {
                     if ch.balance < total_debit_cents {
-                        return Err(BridgeRpcError {
-                            code: "InsufficientFunds".into(),
-                            message: format!("Insufficient funds ({total_debit_isk:.2} ISK required)"),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user_with_args(
+                            UserErrorKey::NotEnoughMoney,
+                            [
+                                ("balance", UserErrorArg::IskCents(ch.balance)),
+                                ("amount", UserErrorArg::IskCents(total_debit_cents)),
+                            ],
+                        )));
                     }
                 }
 
@@ -1248,7 +1320,10 @@ pub fn handle_industry_jobs(
                 let mut input_is_non_office_container = false;
                 if let Some(cid) = input_container_id {
                     let Some(cont) = snap.items.get(&cid) else {
-                        return Err(BridgeRpcError { code: "InvalidInputContainer".into(), message: format!("Input container {cid} does not exist"), client_error: None });
+                        return Err(RpcFault::internal(
+                            InternalFaultKind::NotFound,
+                            format!("Input container {cid} does not exist"),
+                        ));
                     };
                     let pw_locked = crate::services::inventory_fitting::fitting_containers_ships::container_password_snap(snap, cid, 1).is_some()
                         && !crate::services::inventory_fitting::fitting_containers_ships::is_container_unlocked_snap(snap, cid, char_id);
@@ -1258,24 +1333,36 @@ pub fn handle_industry_jobs(
                         || (cont.owner_id != char_id && !(use_corp && cont.owner_id == job_owner_id))
                         || !crate::services::industry_pi::is_industry_loc_at_facility(snap, cont.location_id, station_id, docked_id, char_id, use_corp, job_owner_id)
                     {
-                        return Err(BridgeRpcError { code: "InvalidInputContainer".into(), message: format!("Input container {cid} is inaccessible or not at facility {station_id}"), client_error: None });
+                        return Err(RpcFault::internal(
+                            InternalFaultKind::InvalidArgument,
+                            format!(
+                                "Input container {cid} is inaccessible or not at facility {station_id}"
+                            ),
+                        ));
                     }
                     input_is_non_office_container = cont.type_id != 27;
                     if input_is_non_office_container && use_corp && cont.owner_id == job_owner_id && !has_div_take_role(true, cont.flag) {
                         let div_num = eve_db::corp_division_from_flag(cont.flag)
                             .map(|d| d + 1)
                             .unwrap_or(0);
-                        return Err(BridgeRpcError {
-                            code: "CrpAccessDenied".into(),
-                            message: format!("Missing corporation container division {div_num} Take role"),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user_with_args(
+                            UserErrorKey::CrpAccessDenied,
+                            [(
+                                "reason",
+                                UserErrorArg::Str(format!(
+                                    "Missing corporation container division {div_num} Take role"
+                                )),
+                            )],
+                        )));
                     }
                 }
                 let mut is_out_item_container = false;
                 if let Some(oid) = raw_output_location.filter(|&id| id != station_id) {
                     let Some(out_cont) = snap.items.get(&oid) else {
-                        return Err(BridgeRpcError { code: "InvalidOutputLocation".into(), message: format!("Output location {oid} does not exist"), client_error: None });
+                        return Err(RpcFault::internal(
+                            InternalFaultKind::NotFound,
+                            format!("Output location {oid} does not exist"),
+                        ));
                     };
                     let is_allowed_cont = out_cont.type_id == 27
                         || (out_cont.singleton
@@ -1288,20 +1375,24 @@ pub fn handle_industry_jobs(
                         || (out_cont.owner_id != char_id && !(use_corp && out_cont.owner_id == job_owner_id))
                         || !crate::services::industry_pi::is_industry_loc_at_facility(snap, out_cont.location_id, station_id, docked_id, char_id, use_corp, job_owner_id)
                     {
-                        return Err(BridgeRpcError { code: "InvalidOutputLocation".into(), message: format!("Output location {oid} is not an accessible container or office at facility {station_id}"), client_error: None });
+                        return Err(RpcFault::internal(
+                            InternalFaultKind::InvalidArgument,
+                            format!(
+                                "Output location {oid} is not an accessible container or office at facility {station_id}"
+                            ),
+                        ));
                     }
                     is_out_item_container = out_cont.type_id != 27;
                 }
                 if let Some(of) = explicit_output_flag {
                     if !is_valid_industry_output_flag(of, is_out_item_container, use_corp) {
-                        return Err(BridgeRpcError {
-                            code: "InvalidOutputLocation".into(),
-                            message: format!(
+                        return Err(RpcFault::internal(
+                            InternalFaultKind::InvalidArgument,
+                            format!(
                                 "Output flag {} is not valid for industry delivery",
                                 of as u16
                             ),
-                            client_error: None,
-                        });
+                        ));
                     }
                 }
                 let effective_input_flag = explicit_input_flag.unwrap_or_else(|| {
@@ -1334,20 +1425,23 @@ pub fn handle_industry_jobs(
                     if let Some(div_idx) = eve_db::corp_division_from_flag(effective_input_flag) {
                         if !has_div_take_role(false, effective_input_flag) {
                             let div_num = div_idx + 1;
-                            return Err(BridgeRpcError {
-                                code: "CrpAccessDenied".into(),
-                                message: format!(
-                                    "Missing corporation hangar division {div_num} Take role"
-                                ),
-                                client_error: None,
-                            });
+                            return Err(RpcFault::client(ClientError::user_with_args(
+                                UserErrorKey::CrpAccessDenied,
+                                [(
+                                    "reason",
+                                    UserErrorArg::Str(format!(
+                                        "Missing corporation hangar division {div_num} Take role"
+                                    )),
+                                )],
+                            )));
                         }
                     }
                 }
                 let mut consumed_materials: Vec<(TypeId, i64)> = Vec::new();
-                let mut consume_material = |snap: &mut eve_db::WorldStateSnapshot, mat_tid: TypeId, req_qty: i64, err_code: &str| -> Result<(), BridgeRpcError> {
-                    let req_item_qty = ItemQty::try_from_i64(req_qty)
-                        .map_err(|e| e.into_rpc_error("InvalidIndustryJobParameters"))?;
+                let mut consume_material = |snap: &mut eve_db::WorldStateSnapshot, mat_tid: TypeId, req_qty: i64| -> Result<(), RpcFault> {
+                    let req_item_qty = ItemQty::try_from_i64(req_qty).map_err(|e| {
+                        RpcFault::internal(InternalFaultKind::InvalidArgument, e.to_string())
+                    })?;
                     let mut matching_stacks: Vec<(bool, i64, i32)> = snap.items.values().filter(|i| {
                         let loc_ok = input_container_id.map_or(i.location_id == station_id || i.location_id == bp_rec.location_id, |cid| i.location_id == cid);
                         let flag_ok = explicit_input_flag.map_or(true, |ef| input_is_non_office_container || i.flag == ef);
@@ -1359,7 +1453,10 @@ pub fn handle_industry_jobs(
                         .try_fold(0_i64, |acc, &(_, _, q)| acc.checked_add(i64::from(q)))
                         .unwrap_or(i64::MAX);
                     if total_avail < req_item_qty.as_i64() {
-                        return Err(BridgeRpcError { code: err_code.into(), message: format!("Missing {req_item_qty}x material type {mat_tid} at {station_id}"), client_error: None });
+                        return Err(RpcFault::client(ClientError::user_with_args(
+                            UserErrorKey::RamNeedMoreForJob,
+                            [("item", UserErrorArg::Int(i64::from(mat_tid)))],
+                        )));
                     }
                     let mut rem = req_item_qty.as_i64();
                     for (_, mid, _) in matching_stacks {
@@ -1375,30 +1472,30 @@ pub fn handle_industry_jobs(
                         }
                         let take = ItemQty::try_from_i64(take_i64)
                             .and_then(ItemQty::try_into_stack_i32)
-                            .map_err(|e| e.into_rpc_error("InvalidIndustryJobParameters"))?;
+                            .map_err(|e| {
+                                RpcFault::internal(InternalFaultKind::InvalidArgument, e.to_string())
+                            })?;
                         let mut mat_opts = eve_db::ConsumeExactOptions::for_character_stack(char_id);
                         mat_opts.expected_owner_id = m_owner;
                         // Corp hangar division roles were already verified by `has_corp_div_take` (which respects `session.corp_role`).
                         mat_opts.actor_char_id = if m_owner == char_id { Some(char_id) } else { None };
-                        snap.consume_exact_item_quantity(mid, take, mat_opts).map_err(|e| BridgeRpcError {
-                            code: err_code.into(),
-                            message: e.to_string(),
-                            client_error: None,
+                        snap.consume_exact_item_quantity(mid, take, mat_opts).map_err(|e| {
+                            RpcFault::internal(InternalFaultKind::InvalidState, e.to_string())
                         })?;
                         rem -= i64::from(take);
                     }
                     if rem > 0 {
-                        return Err(BridgeRpcError {
-                            code: err_code.into(),
-                            message: format!("Missing {rem}x remaining material type {mat_tid} at {station_id}"),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user_with_args(
+                            UserErrorKey::RamNeedMoreForJob,
+                            [("item", UserErrorArg::Int(i64::from(mat_tid)))],
+                        )));
                     }
                     if let Some(entry) = consumed_materials.iter_mut().find(|(t, _)| *t == mat_tid) {
-                        entry.1 = entry.1.checked_add(req_qty).ok_or_else(|| BridgeRpcError {
-                            code: "InvalidIndustryJobParameters".into(),
-                            message: format!("Consumed material sum overflow for type {mat_tid}"),
-                            client_error: None,
+                        entry.1 = entry.1.checked_add(req_qty).ok_or_else(|| {
+                            RpcFault::internal(
+                                InternalFaultKind::InvalidArgument,
+                                format!("Consumed material sum overflow for type {mat_tid}"),
+                            )
                         })?;
                     } else {
                         consumed_materials.push((mat_tid, req_qty));
@@ -1408,60 +1505,83 @@ pub fn handle_industry_jobs(
 
                 if activity_id == 1 {
                     if industry_lvl < 1 {
-                        return Err(BridgeRpcError {
-                            code: "MissingIndustrySkills".into(),
-                            message: "Manufacturing requires Industry (3380) >= level 1".into(),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user_with_args(
+                            UserErrorKey::RamNeedSkillForJob,
+                            [
+                                ("skillLevel", UserErrorArg::Int(1)),
+                                ("skillID", UserErrorArg::Int(3380)),
+                            ],
+                        )));
                     }
                     for (mat_tid, req_qty) in checked_mfg_mats {
-                        consume_material(snap, mat_tid, req_qty, "InsufficientManufacturingMaterials")?;
+                        consume_material(snap, mat_tid, req_qty)?;
                     }
                 } else if activity_id == 8 {
                     if bp.invention_base_probability <= 0.0 {
-                        return Err(BridgeRpcError {
-                            code: "BlueprintNotInventable".into(),
-                            message: format!("Blueprint/Relic {bp_type_id} does not support invention"),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::internal(
+                            InternalFaultKind::InvalidArgument,
+                            format!("Blueprint/Relic {bp_type_id} does not support invention"),
+                        ));
                     }
                     if sci1_lvl < 1 || sci2_lvl < 1 || enc_lvl < 1 {
-                        return Err(BridgeRpcError {
-                            code: "MissingInventionSkills".into(),
-                            message: "Invention requires science and encryption skills >= level 1".into(),
-                            client_error: None,
-                        });
+                        let missing_skill_id = bp
+                            .activities
+                            .get("invention")
+                            .or_else(|| bp.activities.get("8"))
+                            .and_then(|a| {
+                                a.skills
+                                    .iter()
+                                    .find(|s| skill_lvl(s.type_id) < s.level.max(1))
+                                    .map(|s| s.type_id)
+                            })
+                            .unwrap_or_else(|| {
+                                if sci1_lvl < 1 {
+                                    11448
+                                } else if sci2_lvl < 1 {
+                                    11452
+                                } else {
+                                    21791
+                                }
+                            });
+                        return Err(RpcFault::client(ClientError::user_with_args(
+                            UserErrorKey::RamNeedSkillForJob,
+                            [
+                                ("skillLevel", UserErrorArg::Int(1)),
+                                ("skillID", UserErrorArg::Int(i64::from(missing_skill_id))),
+                            ],
+                        )));
                     }
                     let req_dc = i64::from(runs);
                     if !checked_inv_mats.is_empty() {
                         for (dc_type, q) in checked_inv_mats {
-                            consume_material(snap, dc_type, q, "InsufficientInventionDatacores")?;
+                            consume_material(snap, dc_type, q)?;
                         }
                     } else {
                         for dc_type in [20424_u32, 20172_u32] {
-                            consume_material(snap, dc_type, req_dc, "InsufficientInventionDatacores")?;
+                            consume_material(snap, dc_type, req_dc)?;
                         }
                     }
                     if let Some(dtid) = decryptor_type_id {
-                        consume_material(snap, dtid, req_dc, "InsufficientDecryptors")?;
+                        consume_material(snap, dtid, req_dc)?;
                     }
                 } else if activity_id == 9 {
                     if reactions_lvl < 1 {
-                        return Err(BridgeRpcError {
-                            code: "MissingReactionSkills".into(),
-                            message: "Reactions require Reactions skill (45746) >= level 1".into(),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user_with_args(
+                            UserErrorKey::RamNeedSkillForJob,
+                            [
+                                ("skillLevel", UserErrorArg::Int(1)),
+                                ("skillID", UserErrorArg::Int(45746)),
+                            ],
+                        )));
                     }
                     if checked_react_mats.is_empty() {
-                        return Err(BridgeRpcError {
-                            code: "BlueprintNotReactionFormula".into(),
-                            message: format!("Type {bp_type_id} has no SDE reaction activity materials"),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::internal(
+                            InternalFaultKind::InvalidArgument,
+                            format!("Type {bp_type_id} has no SDE reaction activity materials"),
+                        ));
                     }
                     for (mtid, req_qty) in checked_react_mats {
-                        consume_material(snap, mtid, req_qty, "InsufficientReactionMaterials")?;
+                        consume_material(snap, mtid, req_qty)?;
                     }
                 }
                 cost_meta.consumed_materials = consumed_materials;
@@ -1688,7 +1808,7 @@ pub fn handle_industry_jobs(
         ("industryManager", "CancelJob")
         | ("industryManager", "CompleteJob")
         | ("industryManager", "CompleteManyJobs") => {
-            industry_jobs_lifecycle::handle_cancel_or_complete_industry_job(
+            industry_jobs_lifecycle::handle_cancel_or_complete_industry_job_fault(
                 ctx, session, service, method, args,
             )
         }
@@ -1729,18 +1849,27 @@ mod qty_tests {
         bp.activities.clear();
         bp.product_quantity = 3_000;
 
-        let zero_err = checked_production_output_qty(&bp, 1, 0).unwrap_err();
-        assert_eq!(zero_err.code, "InvalidIndustryJobParameters");
+        let zero_err = checked_production_output_qty_fault(&bp, 1, 0)
+            .unwrap_err()
+            .into_bridge_rpc_error();
+        assert_eq!(zero_err.code, "InvalidArgument");
+        assert!(!zero_err.to_client_error_mapped("industryManager", "InstallJob").used_unmapped_custom_info_fallback);
 
-        let large_ok = checked_production_output_qty(&bp, 1, 1_000_000).unwrap();
+        let large_ok = checked_production_output_qty_fault(&bp, 1, 1_000_000).unwrap();
         assert_eq!(large_ok, 3_000_000_000);
 
         bp.product_quantity = u32::MAX;
-        let overflow_err = checked_production_output_qty(&bp, 1, u32::MAX).unwrap_err();
-        assert_eq!(overflow_err.code, "InvalidIndustryJobParameters");
+        let overflow_err = checked_production_output_qty_fault(&bp, 1, u32::MAX)
+            .unwrap_err()
+            .into_bridge_rpc_error();
+        assert_eq!(overflow_err.code, "InvalidArgument");
+        assert!(!overflow_err.to_client_error_mapped("industryManager", "InstallJob").used_unmapped_custom_info_fallback);
 
-        let mat_zero_err = checked_industry_material_qty(0, 10, 0, 0.0, 0.0, 34).unwrap_err();
-        assert_eq!(mat_zero_err.code, "InvalidIndustryJobParameters");
+        let mat_zero_err = checked_industry_material_qty_fault(0, 10, 0, 0.0, 0.0, 34)
+            .unwrap_err()
+            .into_bridge_rpc_error();
+        assert_eq!(mat_zero_err.code, "InvalidArgument");
+        assert!(!mat_zero_err.to_client_error_mapped("industryManager", "InstallJob").used_unmapped_custom_info_fallback);
 
         assert_eq!(bounded_f64_to_pos_u64(f64::NAN), 1);
         assert_eq!(bounded_f64_to_pos_u64(-10.0), 1);

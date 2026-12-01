@@ -230,7 +230,8 @@ async fn test_industry_capital_construction_restrictions() {
         ("blueprintID", PyRep::Integer(dread_bpo)), ("facilityID", PyRep::Integer(JITA_STATION_ID)),
         ("activityID", PyRep::Integer(1)), ("runs", PyRep::Integer(1)),
     ])]).await.expect_err("Dreadnought in High-Sec must fail");
-    assert_eq!(hs_err.code, "CapitalConstructionForbiddenInHighSec");
+    assert_eq!(hs_err.code, "PermissionDenied");
+    assert!(hs_err.message.contains("High-Sec"), "unexpected error: {hs_err:?}");
 
     let jf_bp = ctx.sde.blueprints.values().find(|b| ctx.sde.types.get(&b.product_type_id).is_some_and(|t| t.group_id == 902)).map(|b| b.blueprint_type_id).unwrap();
     let jf_bpo = ctx.db.with_mut_snapshot(|snap| seed_item(snap, jf_bp, p, JITA_STATION_ID, InventoryFlag::Hangar, 1, true, false, None));
@@ -260,7 +261,7 @@ async fn test_industry_capital_construction_restrictions() {
         ("blueprintID", PyRep::Integer(dread_bpo_2)), ("facilityID", PyRep::Integer(azbel_id)),
         ("activityID", PyRep::Integer(1)), ("runs", PyRep::Integer(1)),
     ])]).await.expect_err("Azbel without Capital Shipyard");
-    assert_eq!(no_yard_err.code, "FacilityNotCapitalCapable");
+    assert_eq!(no_yard_err.code, "RamBadEndProductForActivity");
 
     ctx.db.with_mut_snapshot(|snap| { seed_item(snap, 35881, corp, azbel_id, InventoryFlag::ServiceSlot0, 1, true, false, None); });
     let cap_ok = rpc(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::keyval([
@@ -276,7 +277,8 @@ async fn test_industry_capital_construction_restrictions() {
         ("blueprintID", PyRep::Integer(titan_bpo)), ("facilityID", PyRep::Integer(azbel_id)),
         ("activityID", PyRep::Integer(1)), ("runs", PyRep::Integer(1)),
     ])]).await.expect_err("Supercapital in Low-Sec Azbel");
-    assert_eq!(low_super_err.code, "SupercapitalRequiresSovereignNullSec");
+    assert_eq!(low_super_err.code, "PermissionDenied");
+    assert!(low_super_err.message.contains("sovereign"), "unexpected error: {low_super_err:?}");
 
     let null_sys: u32 = 30_000_208;
     let sotiyo_id: i64 = 1_000_712_006;
@@ -297,7 +299,8 @@ async fn test_industry_capital_construction_restrictions() {
         ("blueprintID", PyRep::Integer(titan_bpo_2)), ("facilityID", PyRep::Integer(sotiyo_id)),
         ("activityID", PyRep::Integer(1)), ("runs", PyRep::Integer(1)),
     ])]).await.expect_err("Supercapital without Sov upgrade");
-    assert_eq!(no_up_err.code, "SupercapitalRequiresSovereignNullSec");
+    assert_eq!(no_up_err.code, "PermissionDenied");
+    assert!(no_up_err.message.contains("sovereignty"), "unexpected error: {no_up_err:?}");
 
     ctx.db.with_mut_snapshot(|snap| {
         seed_item(snap, 81623, corp, null_sys as i64, InventoryFlag::None, 1, true, false, None);
@@ -426,9 +429,9 @@ async fn test_lifecycle_industry_pause_and_many_jobs() {
     });
 
     let c_err = rpc(&ctx, &mut sess, "industryManager", "CancelJob", &[PyRep::Integer(corp_jid)]).await.expect_err("Ex-member cancel corp job");
-    assert_eq!(c_err.code, "JobOwnershipViolation");
+    assert_eq!(c_err.code, "IndustryJobAccessDenied");
     let d_err = rpc(&ctx, &mut sess, "industryManager", "CompleteJob", &[PyRep::Integer(corp_jid)]).await.expect_err("Ex-member deliver corp job");
-    assert_eq!(d_err.code, "JobOwnershipViolation");
+    assert_eq!(d_err.code, "IndustryJobAccessDenied");
 }
 
 #[tokio::test]
@@ -537,7 +540,7 @@ async fn run_industry_jobs_suite() -> (usize, f64, f64, i64, &'static str) {
     ])]).await.unwrap();
     let t3_job_id = t3_job.dict_get("jobID").and_then(|v| v.as_i64()).unwrap();
     let early_err = rpc(&ctx, &mut sess, "industryManager", "CompleteJob", &[PyRep::Integer(t3_job_id)]).await.unwrap_err();
-    assert_eq!(early_err.code, "JobNotYetComplete");
+    assert_eq!(early_err.code, "IndustryJobNotReady");
 
     ctx.advance_secs(86_400);
     ctx.set_invention_roll_override(Some(0.05));
@@ -548,13 +551,14 @@ async fn run_industry_jobs_suite() -> (usize, f64, f64, i64, &'static str) {
         ("blueprintID", PyRep::Integer(bpo_id)), ("blueprintTypeID", PyRep::Integer(RIFTER_BP_TYPE_ID as i64)),
         ("facilityID", PyRep::Integer(ls_tatara_id)), ("activityID", PyRep::Integer(4)), ("runs", PyRep::Integer(1)),
     ])]).await.unwrap_err();
-    assert_eq!(remote_err.code, "FacilityOutOfRemoteRange");
+    assert_eq!(remote_err.code, "RamRangeLimitationJumpsNoSkill");
 
     let hs_react_err = rpc(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::keyval([
         ("blueprintID", PyRep::Integer(0)), ("blueprintTypeID", PyRep::Integer(reaction_bp_type_id as i64)),
         ("facilityID", PyRep::Integer(hs_athanor_id)), ("activityID", PyRep::Integer(9)), ("runs", PyRep::Integer(1)),
     ])]).await.unwrap_err();
-    assert_eq!(hs_react_err.code, "ReactionsForbiddenInHighSec");
+    assert_eq!(hs_react_err.code, "PermissionDenied");
+    assert!(hs_react_err.message.contains("high-sec"), "unexpected error: {hs_react_err:?}");
 
     ctx.db.with_mut_snapshot(|snap| { if let Some(ch) = snap.characters.get_mut(&char_id) { ch.solar_system_id = ls_sys_id; ch.station_id = None; ch.structure_id = Some(ls_tatara_id); } });
     sess.solar_system_id = Some(ls_sys_id); sess.station_id = None; sess.structure_id = Some(ls_tatara_id);
@@ -1311,7 +1315,7 @@ async fn test_p0_issues_18_and_19_industry_auth_and_pi_simulation() {
         )
         .await
         .expect_err("Foreign ownerID must be rejected");
-    assert_eq!(spoof_err.code, "OwnerAccessDenied");
+    assert_eq!(spoof_err.code, "PermissionDenied");
 
     // Issue #18: Zero-role corp member cannot install corp job or set facility taxes
     let no_role_job_err = ctx
@@ -1347,7 +1351,7 @@ async fn test_p0_issues_18_and_19_industry_auth_and_pi_simulation() {
         )
         .await
         .expect_err("Zero-role member cannot set facility taxes");
-    assert_eq!(no_role_tax_err.code, "InsufficientCorpRoles");
+    assert_eq!(no_role_tax_err.code, "InsufficientRoles");
 
     // Grant Factory Manager & Station Manager -> job install and tax update succeed, and CorpSAG3 flag is restored on cancel
     ctx.db.with_mut_snapshot(|snap| {

@@ -276,7 +276,8 @@ async fn test_pochven_capital_and_cyno_restrictions() {
             .await
             .expect_err("Capital manufacturing in Pochven must be refused")
     };
-    assert_eq!(ind_err.code, "CapitalConstructionForbiddenInPochven");
+    assert_eq!(ind_err.code, "PermissionDenied");
+    assert!(ind_err.message.contains("Pochven"), "unexpected error: {ind_err:?}");
     ctx.db.with_mut_snapshot(|snap| {
         eve_testkit::legal_fixture::ensure_legal_test_pilot_in_snap(
             snap,
@@ -1240,7 +1241,8 @@ async fn test_capital_construction_restrictions_and_insurance_contract_lifecycle
             .await
             .expect_err("Capital ship manufacturing in high-sec NPC station must be refused")
     };
-    assert_eq!(cap_err.code, "CapitalConstructionForbiddenInHighSec");
+    assert_eq!(cap_err.code, "PermissionDenied");
+    assert!(cap_err.message.contains("High-Sec"), "unexpected error: {cap_err:?}");
 
     // 1b. Supercapital manufacturing in low-sec NPC station is refused
     let super_bp_id = 104_000_303i64;
@@ -1286,7 +1288,11 @@ async fn test_capital_construction_restrictions_and_insurance_contract_lifecycle
             .await
             .expect_err("Supercapital manufacturing in low-sec NPC station must be refused")
     };
-    assert_eq!(super_err.code, "SupercapitalRequiresSovereignNullSec");
+    assert_eq!(super_err.code, "PermissionDenied");
+    assert!(
+        super_err.message.contains("sovereign") || super_err.message.contains("sovereignty"),
+        "unexpected error: {super_err:?}"
+    );
 
     // 2. Insurance contract via real InsureShip RPC: 12-week expiry -> 40% fallback + EVE-mail, and CONCORD criminal voiding
     let cost_isk = 1.0_f64; // Platinum fraction (1.0)

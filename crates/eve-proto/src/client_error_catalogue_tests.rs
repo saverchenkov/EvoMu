@@ -45,7 +45,7 @@ fn v24_catalogue_covers_all_4233_dialogs_and_all_user_error_keys() {
     let catalogue = V24ClientErrorCatalogue::load_embedded().expect("load embedded V24 catalogue");
     assert_eq!(catalogue.version, 1);
     assert_eq!(catalogue.dialog_count(), 4_233);
-    assert_eq!(UserErrorKey::ALL.len(), 179);
+    assert_eq!(UserErrorKey::ALL.len(), 198);
 
     for &key in UserErrorKey::ALL {
         catalogue
@@ -1569,5 +1569,109 @@ fn market_user_error_keys_match_v24_catalogue_and_reject_missing_params() {
     assert!(
         bad_item_kind.iter().any(|e| e.contains("item")),
         "{bad_item_kind:?}"
+    );
+}
+
+#[test]
+fn industry_user_error_keys_match_v24_catalogue_and_reject_missing_params() {
+    let catalogue = V24ClientErrorCatalogue::load_embedded().expect("load embedded V24 catalogue");
+
+    let valid_samples = [
+        ClientError::user(UserErrorKey::IndustryBlueprintAccessDenied),
+        ClientError::user(UserErrorKey::IndustryBlueprintNotFound),
+        ClientError::user(UserErrorKey::IndustryFacilityAccessDenied),
+        ClientError::user(UserErrorKey::IndustryJobAlreadyCompleted),
+        ClientError::user(UserErrorKey::IndustryJobNotReady),
+        ClientError::user(UserErrorKey::IndustryJobPaused),
+        ClientError::user(UserErrorKey::CantAddStructureLimitedToReactionGroup),
+        ClientError::user(UserErrorKey::RamBadEndProductForActivity),
+        ClientError::user(UserErrorKey::RamCannotCopyABlueprintCopy),
+        ClientError::user(UserErrorKey::RamCannotInventABlueprintOriginal),
+        ClientError::user(UserErrorKey::RamCannotResearchABlueprintCopy),
+        ClientError::user(UserErrorKey::RamTooManyProductionRuns),
+        ClientError::user_with_args(
+            UserErrorKey::RamNeedMoreForJob,
+            [("item", UserErrorArg::Int(34))],
+        ),
+        ClientError::user_with_args(
+            UserErrorKey::RamNeedSkillForJob,
+            [
+                ("skillLevel", UserErrorArg::Int(1)),
+                ("skillID", UserErrorArg::Int(3380)),
+            ],
+        ),
+        ClientError::user_with_args(
+            UserErrorKey::RamProductionTimeExceedsLimits,
+            [
+                ("productionTime", UserErrorArg::Str("31d".into())),
+                ("limit", UserErrorArg::Str("30d".into())),
+            ],
+        ),
+        ClientError::user_with_args(
+            UserErrorKey::RamRangeLimitationJumps,
+            [
+                ("num", UserErrorArg::Int(7)),
+                ("maxjumps", UserErrorArg::Int(5)),
+            ],
+        ),
+        ClientError::user_with_args(
+            UserErrorKey::RamRangeLimitationJumpsNoSkill,
+            [("jumps", UserErrorArg::Int(3))],
+        ),
+        ClientError::user_with_args(
+            UserErrorKey::MaxFactorySlotUsageReached,
+            [
+                ("current", UserErrorArg::Int(1)),
+                ("max", UserErrorArg::Int(1)),
+            ],
+        ),
+        ClientError::user_with_args(
+            UserErrorKey::MaxResearchFacilitySlotUsageReached,
+            [
+                ("current", UserErrorArg::Int(1)),
+                ("max", UserErrorArg::Int(1)),
+            ],
+        ),
+    ];
+
+    for err in &valid_samples {
+        catalogue
+            .validate_client_error(err)
+            .unwrap_or_else(|e| panic!("industry sample {err:?} failed V24 validation: {e:?}"));
+        let mapped = BridgeRpcError::from_rpc_fault(RpcFault::client(err.clone()))
+            .to_client_error_mapped("industryManager", "InstallJob");
+        assert!(!mapped.used_unmapped_custom_info_fallback);
+        assert_eq!(&mapped.client_error, err);
+    }
+
+    let missing_need_more = catalogue
+        .validate_client_error(&ClientError::user(UserErrorKey::RamNeedMoreForJob))
+        .expect_err("RamNeedMoreForJob without item must fail");
+    assert!(
+        missing_need_more.iter().any(|e| e.contains("item")),
+        "{missing_need_more:?}"
+    );
+
+    let missing_need_skill = catalogue
+        .validate_client_error(&ClientError::user(UserErrorKey::RamNeedSkillForJob))
+        .expect_err("RamNeedSkillForJob without skillLevel/skillID must fail");
+    assert!(
+        missing_need_skill.iter().any(|e| e.contains("skillLevel"))
+            && missing_need_skill.iter().any(|e| e.contains("skillID")),
+        "{missing_need_skill:?}"
+    );
+
+    let bad_skill_id_kind = catalogue
+        .validate_client_error(&ClientError::user_with_args(
+            UserErrorKey::RamNeedSkillForJob,
+            [
+                ("skillLevel", UserErrorArg::Int(1)),
+                ("skillID", UserErrorArg::Str("Industry".into())),
+            ],
+        ))
+        .expect_err("non-integer skillID must fail V24ParamKind::Item validation");
+    assert!(
+        bad_skill_id_kind.iter().any(|e| e.contains("skillID")),
+        "{bad_skill_id_kind:?}"
     );
 }

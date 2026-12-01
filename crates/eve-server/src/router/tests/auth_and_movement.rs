@@ -315,7 +315,13 @@ async fn test_authentication_and_ownership_enforcement() {
             None,
         )
         .await;
-    assert_eq!(too_early.unwrap_err().code, "JobNotYetComplete");
+    let too_early_err = too_early.unwrap_err();
+    assert_eq!(too_early_err.code, "IndustryJobNotReady");
+    assert!(
+        !too_early_err
+            .to_client_error_mapped("industryManager", "CompleteJob")
+            .used_unmapped_custom_info_fallback
+    );
     ctx.advance_virtual_clock(65_000);
     ctx.set_invention_roll_override(Some(0.95));
     let inv_failed = ctx

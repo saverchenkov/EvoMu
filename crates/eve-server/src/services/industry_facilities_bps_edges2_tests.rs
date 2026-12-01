@@ -297,7 +297,7 @@ fn tax_note_job_cost_meta_eiv_and_cost_index_edges() {
             false,
         )
         .unwrap_err();
-        assert_eq!(err.code, "UnknownBlueprint");
+        assert_eq!(err.code, "IndustryBlueprintNotFound");
     });
 }
 
@@ -454,7 +454,7 @@ fn blueprint_data_by_owner_limits_and_locations_edges() {
             .unwrap()
             .unwrap_err()
             .code,
-        "InvalidBlueprintTypeID"
+        "InvalidArgument"
     );
     assert_eq!(
         handle_industry_facilities_bps(
@@ -468,7 +468,7 @@ fn blueprint_data_by_owner_limits_and_locations_edges() {
         .unwrap()
         .unwrap_err()
         .code,
-        "UnknownBlueprint"
+        "IndustryBlueprintNotFound"
     );
     assert_eq!(
         handle_industry_facilities_bps(
@@ -482,7 +482,7 @@ fn blueprint_data_by_owner_limits_and_locations_edges() {
         .unwrap()
         .unwrap_err()
         .code,
-        "CrpAccessDenied"
+        "IndustryBlueprintAccessDenied"
     );
 
     // GetBlueprintData via contract access -> ME = 4, TE = 8, EIV metadata
@@ -513,7 +513,7 @@ fn blueprint_data_by_owner_limits_and_locations_edges() {
         .unwrap()
         .unwrap_err()
         .code,
-        "OwnerAccessDenied"
+        "IndustryBlueprintAccessDenied"
     );
     assert_eq!(
         handle_industry_facilities_bps(
@@ -527,7 +527,7 @@ fn blueprint_data_by_owner_limits_and_locations_edges() {
         .unwrap()
         .unwrap_err()
         .code,
-        "OwnerAccessDenied"
+        "IndustryBlueprintAccessDenied"
     );
 
     // GetBlueprintDataByOwner with facilityID filter returns (blueprints, facility_counts)
@@ -641,7 +641,7 @@ fn facility_taxes_permissions_formats_and_activity_modifiers_edges() {
         .unwrap()
         .unwrap_err()
         .code,
-        "FacilityNotFound"
+        "IndustryFacilityNotFound"
     );
     assert_eq!(
         handle_industry_facilities_bps(
@@ -655,7 +655,7 @@ fn facility_taxes_permissions_formats_and_activity_modifiers_edges() {
         .unwrap()
         .unwrap_err()
         .code,
-        "FacilityNotFound"
+        "IndustryFacilityNotFound"
     );
 
     // GetFacilitiesByID filters unknown IDs
@@ -676,12 +676,12 @@ fn facility_taxes_permissions_formats_and_activity_modifiers_edges() {
 
     // SetFacilityTaxes validation error paths
     for (args, expected_code) in [
-        (vec![PyRep::String("bad".into()), PyRep::Real(0.05)], "InvalidFacilityID"),
-        (vec![PyRep::Integer(0), PyRep::Real(0.05)], "FacilityNotFound"),
-        (vec![PyRep::Integer(struct_id), PyRep::Real(-0.01)], "InvalidFacilityTaxRate"),
-        (vec![PyRep::Integer(struct_id), PyRep::Real(f64::NAN)], "InvalidFacilityTaxRate"),
-        (vec![PyRep::Integer(struct_id), PyRep::List(vec![])], "InvalidFacilityTaxRate"),
-        (vec![PyRep::Integer(777_666_555), PyRep::Real(0.05)], "FacilityNotFound"),
+        (vec![PyRep::String("bad".into()), PyRep::Real(0.05)], "InvalidArgument"),
+        (vec![PyRep::Integer(0), PyRep::Real(0.05)], "IndustryFacilityNotFound"),
+        (vec![PyRep::Integer(struct_id), PyRep::Real(-0.01)], "InvalidArgument"),
+        (vec![PyRep::Integer(struct_id), PyRep::Real(f64::NAN)], "InvalidArgument"),
+        (vec![PyRep::Integer(struct_id), PyRep::List(vec![])], "InvalidArgument"),
+        (vec![PyRep::Integer(777_666_555), PyRep::Real(0.05)], "IndustryFacilityNotFound"),
     ] {
         let err = handle_industry_facilities_bps(
             &ctx,
@@ -710,7 +710,7 @@ fn facility_taxes_permissions_formats_and_activity_modifiers_edges() {
         .unwrap()
         .unwrap_err()
         .code,
-        "FacilityPermissionDenied"
+        "IndustryFacilityAccessDenied"
     );
 
     // Member without role -> InsufficientCorpRoles
@@ -732,7 +732,7 @@ fn facility_taxes_permissions_formats_and_activity_modifiers_edges() {
         .unwrap()
         .unwrap_err()
         .code,
-        "InsufficientCorpRoles"
+        "InsufficientRoles"
     );
 
     // PPM normalization (25_000.0 -> 0.025) & 3-arg form
@@ -789,7 +789,7 @@ fn facility_taxes_permissions_formats_and_activity_modifiers_edges() {
         .unwrap()
         .unwrap_err()
         .code,
-        "InvalidFacilityTaxRate"
+        "InvalidArgument"
     );
 
     // GetMaxActivityModifiers & GetIndustryCostModifier & GetIndustryJobsOverLast24Hours
