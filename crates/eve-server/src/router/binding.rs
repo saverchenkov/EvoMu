@@ -1028,7 +1028,7 @@ impl ServerContext {
         if matches!(reason, "login" | "logout") {
             self.clear_brain_primed_for_char(char_id);
         }
-        if matches!(reason, "set_account_key" | "login") {
+        if crate::router::binding_transition_policy::is_non_invalidating_transition_reason(reason) {
             return Vec::new();
         }
         let removed = {
@@ -1095,7 +1095,7 @@ impl ServerContext {
         active_dock_id: Option<i64>,
         reason: &str,
     ) {
-        if matches!(reason, "set_account_key" | "login") {
+        if crate::router::binding_transition_policy::is_non_invalidating_transition_reason(reason) {
             let _ = self.collect_invalidated_bound_objects_for_session_transition(
                 char_id,
                 system_id,

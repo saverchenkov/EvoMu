@@ -1215,91 +1215,33 @@ fn register_or_reuse_simulated_ship_stub(
     )))
 }
 
-fn is_space_jump_transition_reason(reason: &str) -> bool {
-    matches!(
-        reason,
-        "stargate_jump"
-            | "wormhole_jump"
-            | "jump_drive"
-            | "cyno_jump"
-            | "filamentJump"
-            | "filament_jump"
-            | "abyssal_entry"
-            | "abyssal_exit"
-            | "void_entry"
-            | "void_exit"
-            | "pvp_arena_entry"
-            | "pvp_arena_exit"
-            | "jump_bridge"
-            | "shipcaster"
-            | "tourney_teleport"
-    )
-}
-
-fn should_invalidate_simulated_stub_entry_on_transition(
-    entry_is_docked: bool,
-    entry_bound_location_id: i64,
-    system_id: u32,
-    active_dock_id: Option<i64>,
-    reason: &str,
-) -> bool {
-    if matches!(
-        reason,
-        "set_account_key" | "login" | "corp_change" | "fleet_change"
-    ) {
-        return false;
-    }
-    if is_space_jump_transition_reason(reason)
-        || matches!(
-            reason,
-            "logout"
-                | "clone_jump"
-                | "podding"
-                | "self_destruct_clone"
-                | "ship_loss"
-                | "clone_swap"
-                | "teleport"
-                | "slash_teleport"
-                | "death_respawn"
-                | "respawn"
-                | "moveme"
-        )
-    {
-        return true;
-    }
-    let target_docked = active_dock_id.is_some();
-    let target_loc = active_dock_id.unwrap_or_else(|| i64::from(system_id));
-    entry_is_docked != target_docked || entry_bound_location_id != target_loc
-}
-
-/// Returns `true` when an active simulated stub (`GH #1631`) owned by `(session_id, char_id)`
-/// remains valid across transition `(system_id, active_dock_id, reason)`.
-pub(crate) fn is_simulated_stub_valid_across_transition(
+/// Returns `(is_docked, bound_location_id)` for an active simulated stub owned by
+/// `(session_id, char_id)`, or `None` if absent or shadowed by a world entity (`GH #1631`).
+pub(crate) fn simulated_ship_stub_residency(
     ctx: &ServerContext,
     session_id: u64,
     char_id: i64,
     item_id: i64,
-    system_id: u32,
-    active_dock_id: Option<i64>,
-    reason: &str,
-) -> bool {
-    let target_docked = active_dock_id.is_some();
-    let target_loc = active_dock_id.unwrap_or_else(|| i64::from(system_id));
-    !should_invalidate_simulated_stub_entry_on_transition(
-        target_docked,
-        target_loc,
-        system_id,
-        active_dock_id,
-        reason,
-    ) && resolve_simulated_ship_stub_type_id_for_session_location(
-        ctx,
-        session_id,
-        char_id,
-        item_id,
-        target_docked,
-        target_loc,
-    )
-    .is_some()
+) -> Option<(bool, i64)> {
+    if !is_simulated_ship_stub_id(item_id) {
+        return None;
+    }
+    let residency_opt = {
+        let reg = simulated_ship_stub_registry(ctx);
+        let guard = reg.state.read().unwrap_or_else(|e| e.into_inner());
+        guard.sessions.get(&session_id).and_then(|bucket| {
+            bucket
+                .iter()
+                .rev()
+                .find(|e| e.stub_id == item_id && e.char_id == char_id)
+                .map(|e| (e.is_docked, e.bound_location_id))
+        })
+    };
+    // Snapshot guard runs only after dropping `reg.state` to avoid nested lock orders.
+    residency_opt.filter(|_| {
+        ctx.db
+            .with_snapshot(|snap| is_stub_id_free_in_world_snap(snap, item_id))
+    })
 }
 
 /// Removes all simulated fitting inventory stubs owned by `session_id` (called on disconnect /
@@ -1328,17 +1270,16 @@ pub(crate) fn prune_simulated_ship_stubs_for_transition(
     active_dock_id: Option<i64>,
     reason: &str,
 ) {
-    if matches!(
-        reason,
-        "set_account_key" | "login" | "corp_change" | "fleet_change"
-    ) {
+    if crate::router::binding_transition_policy::classify_invbroker_transition(reason)
+        == crate::router::binding_transition_policy::InvbrokerTransitionDecision::KeepAlways
+    {
         return;
     }
     let reg = simulated_ship_stub_registry(ctx);
     let mut guard = reg.state.write().unwrap_or_else(|e| e.into_inner());
     guard.prune_where(|e| {
         e.char_id == char_id
-            && should_invalidate_simulated_stub_entry_on_transition(
+            && crate::router::binding_transition_policy::should_invalidate_simulated_stub_on_transition(
                 e.is_docked,
                 e.bound_location_id,
                 system_id,
@@ -1363,7 +1304,8 @@ pub(crate) fn prune_simulated_ship_stubs_for_entries(
 }
 
 /// Resolves a simulated stub hull `type_id` pinned to `(session_id, char_id, is_docked, bound_location_id)`
-/// for transition-invalidation checks (`GH #1631`).
+/// for transition-invalidation test assertions (`GH #1631`).
+#[cfg(test)]
 pub(crate) fn resolve_simulated_ship_stub_type_id_for_session_location(
     ctx: &ServerContext,
     session_id: u64,
