@@ -584,8 +584,8 @@ pub fn apply_tactical_module_ship_attributes(ctx: &ServerContext, ship_id: i64, 
         };
         let mut act = Vec::new();
         let mut onl = Vec::new();
-        for item in snap.items.values() {
-            if item.location_id == ship_id && matches!(item.flag as u16, 11..=34 | 92..=94) {
+        for item in snap.items.items_in_location(ship_id) {
+            if matches!(item.flag as u16, 11..=34 | 92..=94) {
                 if snap.module_online_states.get(&item.item_id).copied().unwrap_or(true) {
                     onl.push(item.type_id);
                     if snap.module_active_states.contains(&item.item_id) {
@@ -746,7 +746,11 @@ pub fn apply_projected_rtc_to_module_attrs(ctx: &ServerContext, ship_id: i64, mo
         return;
     }
     let active_mod_tids: Vec<u32> = ctx.db.with_snapshot(|snap| {
-        snap.items.values().filter(|i| i.location_id == ship_id && snap.module_active_states.contains(&i.item_id)).map(|i| i.type_id).collect()
+        snap.items
+            .items_in_location(ship_id)
+            .filter(|i| snap.module_active_states.contains(&i.item_id))
+            .map(|i| i.type_id)
+            .collect()
     });
     let assist_mult = if active_mod_tids.contains(&33400) {
         0.05
@@ -961,8 +965,8 @@ pub async fn prepare_ship_for_wormhole_jump(
 
     let blocking_mod = ctx.db.with_snapshot(|snap| {
         let mut blocking = None;
-        for item in snap.items.values() {
-            if item.location_id == ship_id && snap.module_active_states.contains(&item.item_id) {
+        for item in snap.items.items_in_location(ship_id) {
+            if snap.module_active_states.contains(&item.item_id) {
                 if matches!(item.type_id, 33400 | 20280 | 4292 | 27951 | 4294 | 28583 | 42890 | 58945 | 58950 | 62590 | 62591 | 34593 | 34595) {
                     blocking = Some(item.type_id);
                     break;
@@ -1011,10 +1015,9 @@ pub async fn handle_entosis_link_activation(
         };
         let stront_id = snap
             .items
-            .values()
+            .items_in_location(ship_id)
             .filter(|i| {
-                i.location_id == ship_id
-                    && i.type_id == 16275
+                i.type_id == 16275
                     && i.quantity >= 1
                     && snap.validate_item_for_consumption(i, &stront_opts).is_ok()
             })
@@ -1184,7 +1187,11 @@ pub async fn activate_command_burst(
         let s_tid = snap.items.get(&ship_id).map(|s| s.type_id).unwrap_or(0);
         let s_grp = ctx.sde.types.get(&s_tid).map(|t| t.group_id).unwrap_or(0);
         let (mut act_bursts, mut rig_bonus, mut ind_core) = (0usize, 0usize, None);
-        for item in snap.items.values().filter(|i| i.location_id == ship_id && snap.module_online_states.get(&i.item_id).copied().unwrap_or(true)) {
+        for item in snap
+            .items
+            .items_in_location(ship_id)
+            .filter(|i| snap.module_online_states.get(&i.item_id).copied().unwrap_or(true))
+        {
             if let Some(t) = ctx.sde.types.get(&item.type_id) {
                 if t.effect_ids.contains(&6766) { rig_bonus += t.default_attributes.get(&2542).copied().unwrap_or(1.0).round() as usize; }
                 if snap.module_active_states.contains(&item.item_id) {
@@ -1229,22 +1236,34 @@ pub async fn activate_command_burst(
         };
         // Prefer an exact match with `charge_tid_opt`, falling back to any compatible burst charge
         // physically loaded in the module's slot if `charge_tid_opt` held a stale cached type ID.
-        if let Some(found) = snap
-            .items
-            .values()
-            .filter(|i| is_slot_burst_charge(i) && charge_tid_opt.is_none_or(|req| i.type_id == req))
-            .min_by_key(|i| i.item_id)
-            .or_else(|| snap.items.values().filter(|i| is_slot_burst_charge(i)).min_by_key(|i| i.item_id))
-        {
-            (Some(found.type_id), Some(found.item_id))
+        if let Some(mf) = mod_flag {
+            if let Some(found) = snap
+                .items
+                .items_in_location_with_flag(ship_id, mf)
+                .filter(|i| is_slot_burst_charge(i) && charge_tid_opt.is_none_or(|req| i.type_id == req))
+                .min_by_key(|i| i.item_id)
+                .or_else(|| {
+                    snap.items
+                        .items_in_location_with_flag(ship_id, mf)
+                        .filter(|i| is_slot_burst_charge(i))
+                        .min_by_key(|i| i.item_id)
+                })
+            {
+                (Some(found.type_id), Some(found.item_id))
+            } else {
+                (None, None)
+            }
         } else {
             (None, None)
         }
     });
     let Some(c_tid) = charge_tid else {
         let has_wrong_group_in_slot = ctx.db.with_snapshot(|snap| {
-            let mod_flag = snap.items.get(&module_id).map(|i| i.flag);
-            snap.items.values().any(|i| i.location_id == ship_id && i.item_id != module_id && Some(i.flag) == mod_flag && i.quantity > 0)
+            snap.items.get(&module_id).map(|i| i.flag).is_some_and(|mf| {
+                snap.items
+                    .items_in_location_with_flag(ship_id, mf)
+                    .any(|i| i.item_id != module_id && i.quantity > 0)
+            })
         });
         if has_wrong_group_in_slot {
             return Err(BridgeRpcError { code: "InvalidChargeGroup".into(), message: format!("Loaded charge is incompatible with {}", mod_type.name), client_error: None });
