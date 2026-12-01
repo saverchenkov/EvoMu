@@ -106,23 +106,33 @@ async fn test_mission_tracker_and_standing_mgr_rpcs() {
         other => panic!("expected List from GetAllMissionObjectives, got {other:?}"),
     }
 
-    // 2. missionTrackerMgr.GetMissionInfoItems: queries filtered mission items
+    // 2. missionTrackerMgr.GetMissionInfoItems: queries V24 objective tuple/list by agentID
     let info_items = rpc(
         &ctx,
         &mut sess,
         "missionTrackerMgr",
         "GetMissionInfoItems",
-        &[PyRep::Integer(mission_id as i64)],
+        &[PyRep::Integer(3_010_001)],
     )
     .await
     .expect("GetMissionInfoItems");
-    match info_items {
-        PyRep::List(items) => {
-            assert_eq!(items.len(), 1);
-            assert_eq!(field(&items[0], "missionID").as_i64(), Some(mission_id as i64));
-        }
-        other => panic!("expected List from GetMissionInfoItems, got {other:?}"),
-    }
+    assert_eq!(
+        info_items,
+        PyRep::List(vec![
+            PyRep::String("AllObjectivesComplete".into()),
+            PyRep::String("3010001".into()),
+        ])
+    );
+    let unmatched_info = rpc(
+        &ctx,
+        &mut sess,
+        "missionTrackerMgr",
+        "GetMissionInfoItems",
+        &[PyRep::Integer(99_999_999)],
+    )
+    .await
+    .expect("GetMissionInfoItems unmatched agent");
+    assert_eq!(unmatched_info, PyRep::List(Vec::new()));
 
     // 3. missionTrackerMgr.IsInActiveDungeonID: returns boolean whether in active mission system
     let in_dungeon = rpc(&ctx, &mut sess, "missionTrackerMgr", "IsInActiveDungeonID", &[])
@@ -254,10 +264,22 @@ async fn test_plan_e5_mission_complete_tracker_standings_and_reward_payouts() {
     let PyRep::List(obj_list) = tracked else { panic!("expected List") };
     assert!(obj_list.iter().any(|o| o.dict_get("missionID").and_then(|v| v.as_i64()) == Some(13_493)));
 
-    let info_items = rpc(&ctx, &mut sess, "missionTrackerMgr", "GetMissionInfoItems", &[])
-        .await
-        .expect("GetMissionInfoItems");
-    assert!(matches!(info_items, PyRep::Dict(_) | PyRep::List(_)));
+    let info_items = rpc(
+        &ctx,
+        &mut sess,
+        "missionTrackerMgr",
+        "GetMissionInfoItems",
+        &[PyRep::Integer(agent.agent_id)],
+    )
+    .await
+    .expect("GetMissionInfoItems");
+    let PyRep::List(ref active_items) = info_items else {
+        panic!("expected List from GetMissionInfoItems, got {info_items:?}");
+    };
+    assert!(
+        !active_items.is_empty() && matches!(active_items.first(), Some(PyRep::String(_))),
+        "active mission GetMissionInfoItems must return non-empty string list, got {active_items:?}"
+    );
 
     let bal_before = ctx.db.with_snapshot(|s| s.characters[&PILOT_1].balance.raw_cents());
     let lp_before = ctx.db.with_snapshot(|s| s.characters[&PILOT_1].loyalty_points.get(&agent.corporation_id).copied().unwrap_or(0));
@@ -265,6 +287,16 @@ async fn test_plan_e5_mission_complete_tracker_standings_and_reward_payouts() {
     let done = rpc(&ctx, &mut sess, "agentMgr", "DoAction", &[PyRep::Integer(6), PyRep::Integer(agent.agent_id), PyRep::Integer(13_493)])
         .await
         .expect("Complete 13_493");
+    let post_complete_info = rpc(
+        &ctx,
+        &mut sess,
+        "missionTrackerMgr",
+        "GetMissionInfoItems",
+        &[PyRep::Integer(agent.agent_id)],
+    )
+    .await
+    .expect("GetMissionInfoItems after completion");
+    assert_eq!(post_complete_info, PyRep::List(Vec::new()));
     // 15,000 * 1.10 = 16,500 ISK; 16,000 * 1.10 = 17,600 bonus; 19 * (1.6288 - true_sec) * 1.50 LP
     let exp_lp = (19.0 * (1.6288 - true_sec).max(0.01) * 1.50).round() as i64;
     let done_info = eve_server::services::agents_missions::agent_action_info(&done);

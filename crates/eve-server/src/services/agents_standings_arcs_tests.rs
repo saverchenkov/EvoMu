@@ -1931,6 +1931,815 @@ async fn get_messages_for_epic_arc_missions_emits_identical_v24_cached_envelope_
     assert!(!shape_outcome.had_unexercised_collection_elements);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mission_tracker_get_mission_info_items_matches_v24_agent_shapes() {
+    use eve_testkit::client_contract::{
+        validate_reply_shape_with_metrics, validate_rpc_reply_for_call, ClientContractRatchet,
+    };
+
+    let mut ctx = make_test_context();
+    let char_id = 90_000_001_i64;
+    let kw = HashMap::new();
+    ctx.db
+        .acquire_online_lock(1, 78_411, Some(char_id), true, 1_750_000_000)
+        .unwrap();
+
+    let enc_agent = 3_018_921_i64;
+    let courier_agent = 3_018_922_i64;
+    let trade_agent = 3_018_923_i64;
+    let mining_agent = 3_018_924_i64;
+    let offered_agent = 3_018_925_i64;
+    let completed_agent = 3_018_926_i64;
+    let heraldry_agent = 3_018_927_i64;
+    let mining_mid = 990_004_u32;
+    let heraldry_mid = 990_007_u32;
+    let active_ship_id = 100_000_001_i64;
+
+    let mut sde = (*ctx.sde).clone();
+    sde.missions.insert(
+        mining_mid,
+        eve_sde::MissionTemplate {
+            mission_id: mining_mid,
+            title: "Mining Mission Test".into(),
+            is_courier: false,
+            lp_alpha: 0,
+            lp_omega: 0,
+            has_standing_rewards: false,
+            content_template: Some(
+                "agent.missionTemplatizedContent_BasicMiningMission".into(),
+            ),
+            dungeon_id: None,
+        },
+    );
+    sde.missions.insert(
+        heraldry_mid,
+        eve_sde::MissionTemplate {
+            mission_id: heraldry_mid,
+            title: "Heraldry Mission Test".into(),
+            is_courier: false,
+            lp_alpha: 0,
+            lp_omega: 0,
+            has_standing_rewards: false,
+            content_template: Some(
+                "agent.missionTemplatizedContent_HeraldryMission".into(),
+            ),
+            dungeon_id: None,
+        },
+    );
+    for aid in [
+        enc_agent,
+        courier_agent,
+        trade_agent,
+        mining_agent,
+        offered_agent,
+        completed_agent,
+        heraldry_agent,
+    ] {
+        sde.agents
+            .entry(aid)
+            .and_modify(|a| {
+                a.station_id = Some(60_003_760);
+                a.solar_system_id = Some(30_000_142);
+            })
+            .or_insert_with(|| AgentInfo {
+                agent_id: aid,
+                name: format!("Test Agent {aid}"),
+                corporation_id: 1_000_130,
+                station_id: Some(60_003_760),
+                solar_system_id: Some(30_000_142),
+                level: 1,
+                division_id: 22,
+                agent_type_id: 2,
+                is_locator: false,
+                research_skills: Vec::new(),
+            });
+    }
+    ctx.sde = Arc::new(sde);
+
+    let courier_item_id = ctx.db.with_mut_snapshot(|snap| {
+        // Clear demo-seeded delivery items (34 Tritanium, 1230 Veldspar) and any packaged 587 hulls
+        // while preserving the seeded active assembled Rifter (100_000_001, singleton: true).
+        snap.items.retain(|_, it| {
+            !(it.owner_id == char_id
+                && (matches!(it.type_id, 34 | 38 | 1230) || (it.type_id == 587 && !it.singleton)))
+        });
+        let courier_item_id = snap.alloc_entity_id();
+        mission_fixture::insert(
+            snap,
+            MissionFixture::accepted(char_id, 990_001, enc_agent, 30_000_144)
+                .npcs_remaining(3),
+        );
+        mission_fixture::insert(
+            snap,
+            MissionFixture::accepted(char_id, 990_002, courier_agent, 30_000_142)
+                .origin_station_id(Some(60_003_760))
+                .required_delivery_type_id(Some(34))
+                .required_delivery_qty(50)
+                .destination_station_id(Some(60_003_761))
+                .granted_courier_item_id(Some(courier_item_id))
+                .granted_courier_qty(50),
+        );
+        mission_fixture::insert(
+            snap,
+            MissionFixture::accepted(char_id, 990_003, trade_agent, 30_000_142)
+                .origin_station_id(Some(60_003_760))
+                .required_delivery_type_id(Some(38))
+                .required_delivery_qty(20),
+        );
+        mission_fixture::insert_with_sde(
+            snap,
+            &ctx.sde,
+            MissionFixture::accepted(char_id, mining_mid, mining_agent, 30_000_142)
+                .origin_station_id(Some(60_003_760))
+                .required_delivery_type_id(Some(1230))
+                .required_delivery_qty(500),
+        );
+        mission_fixture::insert(
+            snap,
+            MissionFixture::offered(char_id, 990_005, offered_agent, 30_000_142),
+        );
+        mission_fixture::insert(
+            snap,
+            MissionFixture::new(
+                char_id,
+                990_006,
+                completed_agent,
+                30_000_142,
+                eve_db::MissionState::Completed.as_str(),
+            ),
+        );
+        mission_fixture::insert_with_sde(
+            snap,
+            &ctx.sde,
+            MissionFixture::accepted(char_id, heraldry_mid, heraldry_agent, 30_000_142)
+                .origin_station_id(Some(60_003_760))
+                .required_delivery_type_id(Some(587))
+                .required_delivery_qty(1),
+        );
+        courier_item_id
+    });
+
+    let mut sess = char_session(char_id, 98_000_001);
+    sess.session_id = 78_411;
+
+    // 1. Encounter mission in another system -> ["TravelTo", solar_system_id]
+    let enc_travel = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "missionTrackerMgr",
+            None,
+            "GetMissionInfoItems",
+            &[PyRep::Integer(enc_agent)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetMissionInfoItems encounter travel");
+    assert_eq!(
+        enc_travel,
+        PyRep::List(vec![
+            PyRep::String("TravelTo".into()),
+            PyRep::String("30000144".into()),
+        ])
+    );
+
+    // Same system with remaining NPCs -> ["DestroyAll"]
+    ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&char_id).expect("demo character");
+        ch.solar_system_id = 30_000_144;
+        ch.station_id = None;
+        ch.structure_id = None;
+    });
+    sess.solar_system_id = Some(30_000_144);
+    sess.station_id = None;
+    let enc_destroy = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "missionTrackerMgr",
+            None,
+            "GetMissionInfoItems",
+            &[PyRep::Integer(enc_agent)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetMissionInfoItems encounter destroy");
+    assert_eq!(
+        enc_destroy,
+        PyRep::List(vec![PyRep::String("DestroyAll".into())])
+    );
+
+    // Encounter objectives complete -> ["AllObjectivesComplete", agent_id]
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::edit(snap, char_id, 990_001, |m| m.npcs_remaining = 0);
+    });
+    let enc_done = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "missionTrackerMgr",
+            None,
+            "GetMissionInfoItems",
+            &[PyRep::Integer(enc_agent)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetMissionInfoItems encounter complete");
+    assert_eq!(
+        enc_done,
+        PyRep::List(vec![
+            PyRep::String("AllObjectivesComplete".into()),
+            PyRep::String(enc_agent.to_string()),
+        ])
+    );
+
+    // 2. Courier: untagged origin item -> tagged left in origin -> in ship cargo (origin vs dest) -> dest hangar
+    ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&char_id).expect("demo character");
+        ch.solar_system_id = 30_000_142;
+        ch.station_id = Some(60_003_760);
+        ch.structure_id = None;
+    });
+    sess.solar_system_id = Some(30_000_142);
+    sess.station_id = Some(60_003_760);
+
+    // 2a. Untagged Tritanium in origin hangar must NOT satisfy courier mission.
+    let untagged_trit_id = ctx.db.with_mut_snapshot(|snap| {
+        let item_id = snap.alloc_entity_id();
+        snap.items.insert(
+            item_id,
+            InventoryItemRecord {
+                item_id,
+                type_id: 34,
+                owner_id: char_id,
+                location_id: 60_003_760,
+                flag: InventoryFlag::Hangar,
+                quantity: 50,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        item_id
+    });
+    let courier_untagged_missing = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "missionTrackerMgr",
+            None,
+            "GetMissionInfoItems",
+            &[PyRep::Integer(courier_agent)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetMissionInfoItems courier untagged missing");
+    assert_eq!(
+        courier_untagged_missing,
+        PyRep::List(vec![
+            PyRep::String("TransportItemsMissing".into()),
+            PyRep::String("34".into()),
+            PyRep::String("50".into()),
+        ])
+    );
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(it) = snap.items.get_mut(&untagged_trit_id) {
+            it.location_id = active_ship_id;
+            it.flag = InventoryFlag::Cargo;
+        }
+    });
+    let courier_untagged_cargo_missing = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "missionTrackerMgr",
+            None,
+            "GetMissionInfoItems",
+            &[PyRep::Integer(courier_agent)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetMissionInfoItems courier untagged in cargo missing");
+    assert_eq!(courier_untagged_cargo_missing, courier_untagged_missing);
+
+    // 2b. Tagged courier cargo left at origin hangar stays Missing at origin AND if pilot docks at destination empty-handed.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.remove(&untagged_trit_id);
+        snap.items.insert(
+            courier_item_id,
+            InventoryItemRecord {
+                item_id: courier_item_id,
+                type_id: 34,
+                owner_id: char_id,
+                location_id: 60_003_760,
+                flag: InventoryFlag::Hangar,
+                quantity: 50,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.item_custom_names
+            .insert(courier_item_id, format!("courier_cargo:{char_id}:990002"));
+    });
+    let courier_origin_missing = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "missionTrackerMgr",
+            None,
+            "GetMissionInfoItems",
+            &[PyRep::Integer(courier_agent)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetMissionInfoItems courier origin hangar missing");
+    assert_eq!(
+        courier_origin_missing,
+        PyRep::List(vec![
+            PyRep::String("TransportItemsMissing".into()),
+            PyRep::String("34".into()),
+            PyRep::String("50".into()),
+        ])
+    );
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&char_id).expect("demo character");
+        ch.station_id = Some(60_003_761);
+        ch.structure_id = None;
+    });
+    sess.station_id = Some(60_003_761);
+    let courier_dest_empty_missing = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "missionTrackerMgr",
+            None,
+            "GetMissionInfoItems",
+            &[PyRep::Integer(courier_agent)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetMissionInfoItems courier left at origin missing at dest");
+    assert_eq!(
+        courier_dest_empty_missing,
+        PyRep::List(vec![
+            PyRep::String("TransportItemsMissing".into()),
+            PyRep::String("34".into()),
+            PyRep::String("50".into()),
+        ])
+    );
+
+    // 2c. Tagged courier cargo loaded into active ship Cargo at origin -> TransportItemsPresent.
+    ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&char_id).expect("demo character");
+        ch.station_id = Some(60_003_760);
+        ch.structure_id = None;
+        if let Some(it) = snap.items.get_mut(&courier_item_id) {
+            it.location_id = active_ship_id;
+            it.flag = InventoryFlag::Cargo;
+        }
+    });
+    sess.station_id = Some(60_003_760);
+    let courier_present = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "missionTrackerMgr",
+            None,
+            "GetMissionInfoItems",
+            &[PyRep::Integer(courier_agent)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetMissionInfoItems courier present");
+    assert_eq!(
+        courier_present,
+        PyRep::List(vec![
+            PyRep::String("TransportItemsPresent".into()),
+            PyRep::String("34".into()),
+            PyRep::String("60003761".into()),
+            PyRep::String("50".into()),
+        ])
+    );
+
+    // 2d. Dock at destination with tagged cargo in Cargo, and also moved to destination Hangar -> AllObjectivesComplete.
+    ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&char_id).expect("demo character");
+        ch.station_id = Some(60_003_761);
+        ch.structure_id = None;
+    });
+    sess.station_id = Some(60_003_761);
+    let courier_done = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "missionTrackerMgr",
+            None,
+            "GetMissionInfoItems",
+            &[PyRep::Integer(courier_agent)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetMissionInfoItems courier complete in cargo");
+    assert_eq!(
+        courier_done,
+        PyRep::List(vec![
+            PyRep::String("AllObjectivesComplete".into()),
+            PyRep::String(courier_agent.to_string()),
+        ])
+    );
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(it) = snap.items.get_mut(&courier_item_id) {
+            it.location_id = 60_003_761;
+            it.flag = InventoryFlag::Hangar;
+        }
+    });
+    let courier_hangar_done = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "missionTrackerMgr",
+            None,
+            "GetMissionInfoItems",
+            &[PyRep::Integer(courier_agent)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetMissionInfoItems courier complete in dest hangar");
+    assert_eq!(
+        courier_hangar_done,
+        PyRep::List(vec![
+            PyRep::String("AllObjectivesComplete".into()),
+            PyRep::String(courier_agent.to_string()),
+        ])
+    );
+
+    // Dock back at agent station 60_003_760 for Trade, Mining, and Heraldry checks.
+    ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&char_id).expect("demo character");
+        ch.station_id = Some(60_003_760);
+        ch.structure_id = None;
+    });
+    sess.station_id = Some(60_003_760);
+
+    // 3. Trade: missing -> wrong station stays missing -> contract-locked stays missing -> unlocked at agent station complete
+    let trade_missing = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "missionTrackerMgr",
+            None,
+            "GetMissionInfoItems",
+            &[PyRep::Integer(trade_agent)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetMissionInfoItems trade missing");
+    assert_eq!(
+        trade_missing,
+        PyRep::List(vec![
+            PyRep::String("MissionFetch".into()),
+            PyRep::String("38".into()),
+            PyRep::String("20".into()),
+        ])
+    );
+
+    let wrong_trade_id = ctx.db.with_mut_snapshot(|snap| {
+        let id = snap.alloc_entity_id();
+        snap.items.insert(
+            id,
+            InventoryItemRecord {
+                item_id: id,
+                type_id: 38,
+                owner_id: char_id,
+                location_id: 60_003_761,
+                flag: InventoryFlag::Hangar,
+                quantity: 20,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        id
+    });
+    let trade_wrong_station = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "missionTrackerMgr",
+            None,
+            "GetMissionInfoItems",
+            &[PyRep::Integer(trade_agent)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetMissionInfoItems trade wrong station");
+    assert_eq!(trade_wrong_station, trade_missing);
+
+    let trade_item_id = ctx.db.with_mut_snapshot(|snap| {
+        snap.items.remove(&wrong_trade_id);
+        let id = snap.alloc_entity_id();
+        snap.items.insert(
+            id,
+            InventoryItemRecord {
+                item_id: id,
+                type_id: 38,
+                owner_id: char_id,
+                location_id: 60_003_760,
+                flag: InventoryFlag::Hangar,
+                quantity: 20,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.contracts.insert(
+            990_801,
+            eve_db::ContractRecord {
+                contract_id: 990_801,
+                status: "Outstanding".to_string(),
+                item_ids: vec![id],
+                ..Default::default()
+            },
+        );
+        id
+    });
+    let trade_locked = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "missionTrackerMgr",
+            None,
+            "GetMissionInfoItems",
+            &[PyRep::Integer(trade_agent)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetMissionInfoItems trade locked");
+    assert_eq!(trade_locked, trade_missing);
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let _ = trade_item_id;
+        snap.contracts.remove(&990_801);
+    });
+    let trade_done = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "missionTrackerMgr",
+            None,
+            "GetMissionInfoItems",
+            &[PyRep::Integer(trade_agent)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetMissionInfoItems trade complete");
+    assert_eq!(
+        trade_done,
+        PyRep::List(vec![
+            PyRep::String("AllObjectivesComplete".into()),
+            PyRep::String(trade_agent.to_string()),
+        ])
+    );
+
+    // 4. Mining: missing -> wrong station stays missing -> SpecializedOreHold on active ship completes
+    let mining_missing = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "missionTrackerMgr",
+            None,
+            "GetMissionInfoItems",
+            &[PyRep::Integer(mining_agent)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetMissionInfoItems mining missing");
+    assert_eq!(
+        mining_missing,
+        PyRep::List(vec![
+            PyRep::String("MissionFetchMine".into()),
+            PyRep::String("1230".into()),
+            PyRep::String("500".into()),
+        ])
+    );
+
+    let wrong_ore_id = ctx.db.with_mut_snapshot(|snap| {
+        let id = snap.alloc_entity_id();
+        snap.items.insert(
+            id,
+            InventoryItemRecord {
+                item_id: id,
+                type_id: 1230,
+                owner_id: char_id,
+                location_id: 60_003_761,
+                flag: InventoryFlag::Hangar,
+                quantity: 500,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        id
+    });
+    let mining_wrong_station = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "missionTrackerMgr",
+            None,
+            "GetMissionInfoItems",
+            &[PyRep::Integer(mining_agent)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetMissionInfoItems mining wrong station");
+    assert_eq!(mining_wrong_station, mining_missing);
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.remove(&wrong_ore_id);
+        let id = snap.alloc_entity_id();
+        snap.items.insert(
+            id,
+            InventoryItemRecord {
+                item_id: id,
+                type_id: 1230,
+                owner_id: char_id,
+                location_id: active_ship_id,
+                flag: InventoryFlag::SpecializedOreHold,
+                quantity: 500,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+    let mining_done = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "missionTrackerMgr",
+            None,
+            "GetMissionInfoItems",
+            &[PyRep::Integer(mining_agent)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetMissionInfoItems mining complete");
+    assert_eq!(
+        mining_done,
+        PyRep::List(vec![
+            PyRep::String("AllObjectivesComplete".into()),
+            PyRep::String(mining_agent.to_string()),
+        ])
+    );
+
+    // 5. Heraldry: assembled/singleton ship in hangar/active ship stays MissionFetch -> packaged ship completes
+    ctx.db.with_mut_snapshot(|snap| {
+        let assembled_id = snap.alloc_entity_id();
+        snap.items.insert(
+            assembled_id,
+            InventoryItemRecord {
+                item_id: assembled_id,
+                type_id: 587,
+                owner_id: char_id,
+                location_id: 60_003_760,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+    let heraldry_missing = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "missionTrackerMgr",
+            None,
+            "GetMissionInfoItems",
+            &[PyRep::Integer(heraldry_agent)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetMissionInfoItems heraldry assembled hull rejected");
+    assert_eq!(
+        heraldry_missing,
+        PyRep::List(vec![
+            PyRep::String("MissionFetch".into()),
+            PyRep::String("587".into()),
+            PyRep::String("1".into()),
+        ])
+    );
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let packaged_id = snap.alloc_entity_id();
+        snap.items.insert(
+            packaged_id,
+            InventoryItemRecord {
+                item_id: packaged_id,
+                type_id: 587,
+                owner_id: char_id,
+                location_id: 60_003_760,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+    let heraldry_done = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "missionTrackerMgr",
+            None,
+            "GetMissionInfoItems",
+            &[PyRep::Integer(heraldry_agent)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetMissionInfoItems heraldry packaged complete");
+    assert_eq!(
+        heraldry_done,
+        PyRep::List(vec![
+            PyRep::String("AllObjectivesComplete".into()),
+            PyRep::String(heraldry_agent.to_string()),
+        ])
+    );
+
+    // 6. Offered, already-turned-in Completed, unmatched agent, and missing args -> []
+    for query in [
+        vec![PyRep::Integer(offered_agent)],
+        vec![PyRep::Integer(completed_agent)],
+        vec![PyRep::Integer(9_999_999)],
+        vec![],
+    ] {
+        let rep = ctx
+            .dispatch_rpc(
+                &mut sess,
+                "missionTrackerMgr",
+                None,
+                "GetMissionInfoItems",
+                &query,
+                &kw,
+                None,
+            )
+            .await
+            .expect("GetMissionInfoItems empty case");
+        assert_eq!(rep, PyRep::List(Vec::new()), "query {query:?} must return []");
+    }
+
+    // 7. Contract validator check against client_expectations.json
+    let contracts = ClientContractRatchet::load_default_cached();
+    let shape = contracts.expectations["rpc"]["missionTrackerMgr.GetMissionInfoItems"]["reply_shape"]
+        .as_object()
+        .expect("missionTrackerMgr.GetMissionInfoItems reply_shape");
+    for rep in [
+        &enc_travel,
+        &enc_destroy,
+        &enc_done,
+        &courier_untagged_missing,
+        &courier_origin_missing,
+        &courier_dest_empty_missing,
+        &courier_present,
+        &courier_done,
+        &courier_hangar_done,
+        &trade_missing,
+        &trade_wrong_station,
+        &trade_locked,
+        &trade_done,
+        &mining_missing,
+        &mining_wrong_station,
+        &mining_done,
+        &heraldry_missing,
+        &heraldry_done,
+    ] {
+        let arg = [PyRep::Integer(enc_agent)];
+        let outcome = validate_rpc_reply_for_call(
+            None,
+            &contracts.expectations,
+            "missionTrackerMgr",
+            "GetMissionInfoItems",
+            &arg,
+            rep,
+        );
+        assert!(outcome.violations.is_empty(), "violations for {rep:?}: {:#?}", outcome.violations);
+        let direct = validate_reply_shape_with_metrics(
+            None,
+            "missionTrackerMgr.GetMissionInfoItems",
+            rep,
+            shape,
+        );
+        assert!(direct.violations.is_empty(), "direct violations for {rep:?}: {:#?}", direct.violations);
+        assert!(direct.paths_checked > 0);
+        assert!(!direct.had_unexercised_collection_elements);
+    }
+}
+
 #[cfg(test)]
 #[path = "agents_standings_arcs_extra_unit_tests.rs"]
 mod agents_standings_arcs_extra_unit_tests;
