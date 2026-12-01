@@ -3576,9 +3576,9 @@ mod multi_role_unit_tests {
         assert!(!escorts.is_empty(), "Raid blueprint must seed at least one escort");
         let (esc0_id, esc0_tid, esc0_pos) = escorts[0];
 
-        // Simulate partial mid-initial-spawn abort: `boss_id` and `escorts[0]` are already live in
-        // `SystemActor`, while `pocket_spawned == true`, `pocket_spawn_in_flight == false`, and
-        // `spawned_ball_ids` was never populated.
+        // Simulate partial mid-initial-spawn abort: `boss_id`, `escorts[0]`, and `escorts[1]` (when
+        // present) are already live in `SystemActor`, while `pocket_spawned == true`,
+        // `pocket_spawn_in_flight == false`, and `spawned_ball_ids` was never populated.
         sys_h
             .spawn_ball(Ball {
                 id: boss_id,
@@ -3609,6 +3609,23 @@ mod multi_role_unit_tests {
             })
             .await
             .unwrap();
+        if let Some(&(esc1_id, esc1_tid, esc1_pos)) = escorts.get(1) {
+            sys_h
+                .spawn_ball(Ball {
+                    id: esc1_id,
+                    type_id: esc1_tid,
+                    position: esc1_pos,
+                    velocity: DVec3::ZERO,
+                    max_velocity: 260.0,
+                    inertia: 0.5,
+                    mass: 2_000_000.0,
+                    radius: 120.0,
+                    speed_fraction: 0.0,
+                    mode: MovementMode::Stop,
+                })
+                .await
+                .unwrap();
+        }
         ctx.db.with_mut_snapshot(|snap| {
             let rec = snap
                 .dungeon_runtime
@@ -3645,7 +3662,8 @@ mod multi_role_unit_tests {
             recovered.spawned_ball_ids.iter().copied().collect();
         assert_eq!(unique_spawned.len(), recovered.spawned_ball_ids.len());
 
-        // Admit pilot and verify combat damage/kill on pre-existing `escorts[0]` credits payout eligibility.
+        // Admit pilot, keep pre-existing `escorts[0]` alive across combat damage, and simulate real
+        // kill ordering (DB destruction hook + SystemActor ball removal) on `escorts[1]`.
         enter_hf_gate_at_site(&ctx, &pilot, raid.instance_id)
             .await
             .expect("pilot enters recovered Raid");
@@ -3653,21 +3671,32 @@ mod multi_role_unit_tests {
         let mid_rec = get_homefront_runtime_record(&ctx, raid.instance_id).unwrap();
         assert!((mid_rec.contributions[&pilot_id].damage_dealt - 500.0).abs() < 1e-6);
 
-        let killed = on_homefront_entity_destroyed_core(
-            &ctx.systems,
-            &ctx.db,
-            &ctx.sde,
-            sys_id,
-            esc0_id,
-            Some(pilot_id),
-        )
-        .await;
-        assert!(killed.is_some());
+        if let Some(&(esc1_id, _, _)) = escorts.get(1) {
+            let killed = on_homefront_entity_destroyed_core(
+                &ctx.systems,
+                &ctx.db,
+                &ctx.sde,
+                sys_id,
+                esc1_id,
+                Some(pilot_id),
+            )
+            .await;
+            assert!(killed.is_some());
+            sys_h.try_remove_ball(esc1_id);
+            let _ = sys_h.get_ball_snapshot(esc1_id).await;
+        } else {
+            on_homefront_combat_damage_event_sync(&ctx, Some(pilot_id), ship_id, esc0_id, 500.0);
+        }
         let post_kill = get_homefront_runtime_state(&ctx, raid.instance_id).unwrap();
         assert!(post_kill.contributions[&pilot_id].damage_dealt >= 1_000.0);
         assert!(post_kill.contributions[&pilot_id].qualifies());
+        assert!(
+            sys_h.view().balls.contains_key(&esc0_id),
+            "pre-existing live esc0 {esc0_id} must still be in SystemActor before site failure"
+        );
 
-        // Expire site timer -> failure despawns `boss_id`, all escorts, and all anchors cleanly.
+        // Expire site timer -> failure despawns `boss_id`, pre-existing live `escorts[0]`, all
+        // remaining escorts, and all anchors cleanly.
         let time_limit = recovered.blueprint.time_limit_secs;
         sys_h.step_manual((time_limit as f64) + 5.0).await.unwrap();
         tick_homefront_operations_sync(&ctx);
