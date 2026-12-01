@@ -1534,6 +1534,123 @@ DEFAULT_HOURLY_CI_STATE_PATH = os.path.join(
     "hourly_test_suite_state.json",
 )
 
+DEFAULT_EXTERNAL_TEST_HOST = "Linux build host"
+_FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+# Descriptive external build-host label only: disallows paths (/ \ : ~), FQDNs/IPs (.), user@host (@), and control chars.
+_EXTERNAL_HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _-]{0,63}$")
+
+
+def _sanitize_external_host_label(raw_host):
+    """Validate and return a safe descriptive external host label (never a path, FQDN, IP, or user@host)."""
+    if raw_host is None or raw_host == "":
+        return DEFAULT_EXTERNAL_TEST_HOST
+    if not isinstance(raw_host, str):
+        raise ValueError("external test report `host` must be a string (got %s)" % type(raw_host).__name__)
+    label = raw_host.strip()
+    if not label:
+        return DEFAULT_EXTERNAL_TEST_HOST
+    if not _EXTERNAL_HOST_LABEL_RE.match(label):
+        raise ValueError(
+            "external test report `host` label %r is invalid (must be a plain descriptive label without paths, "
+            "dots/hostnames, `@`, or control characters; e.g. %r)" % (label, DEFAULT_EXTERNAL_TEST_HOST)
+        )
+    return label
+
+
+def _load_and_validate_external_test_report(path, review_commit_full, base_commit_full):
+    """Load and mechanically verify an external Stage 3 test-gate JSON report.
+
+    Raises ValueError on any schema, SHA, Stage 2, infra-error, compile-error, or host-label violation.
+    Callers MUST exit 3 (INVALID / ERROR) and NEVER silently fall back to local tests or record FAIL.
+    """
+    if not path or not os.path.isfile(path):
+        raise ValueError("external test report not found: %s" % path)
+    if not review_commit_full or not _FULL_SHA_RE.match(review_commit_full):
+        raise ValueError("could not resolve full 40-char review commit SHA (got %r)" % (review_commit_full,))
+    if not base_commit_full or not _FULL_SHA_RE.match(base_commit_full):
+        raise ValueError("could not resolve full 40-char base commit SHA (got %r)" % (base_commit_full,))
+    try:
+        with open(path, encoding="utf-8") as fh:
+            report = json.load(fh)
+    except (OSError, ValueError) as exc:
+        raise ValueError("failed to read/parse external test report JSON %s: %s" % (path, exc))
+    if not isinstance(report, dict):
+        raise ValueError("external test report root must be a JSON object")
+
+    host = _sanitize_external_host_label(report.get("host"))
+
+    verified_sha = report.get("verified_sha")
+    if not isinstance(verified_sha, str) or not _FULL_SHA_RE.match(verified_sha) or verified_sha != review_commit_full:
+        raise ValueError(
+            "external test report verified_sha mismatch: report=%r != review_commit=%s"
+            % (verified_sha, review_commit_full)
+        )
+    expected_sha = report.get("expected_sha")
+    if expected_sha is not None:
+        if not isinstance(expected_sha, str) or not _FULL_SHA_RE.match(expected_sha) or expected_sha != review_commit_full:
+            raise ValueError(
+                "external test report expected_sha mismatch: report=%r != review_commit=%s"
+                % (expected_sha, review_commit_full)
+            )
+    base_sha = report.get("base_sha")
+    if not isinstance(base_sha, str) or not _FULL_SHA_RE.match(base_sha) or base_sha != base_commit_full:
+        raise ValueError(
+            "external test report base_sha mismatch: report=%r != base_commit=%s"
+            % (base_sha, base_commit_full)
+        )
+
+    if report.get("infra_error") is not False:
+        raise ValueError(
+            "external test report recorded infra_error=%r (external infra error is NOT a review FAIL; "
+            "retry remote test gate or run locally)" % (report.get("infra_error"),)
+        )
+
+    stage2 = report.get("stage2")
+    if not isinstance(stage2, dict):
+        raise ValueError("external test report missing `stage2` object")
+    for rc_key in ("no_default_features_rc", "workspace_tests_check_rc"):
+        rc_val = stage2.get(rc_key)
+        if type(rc_val) is not int or rc_val != 0:
+            raise ValueError(
+                "external test report stage2.%s=%r (must be integer 0)" % (rc_key, rc_val)
+            )
+
+    affected = report.get("affected_tests")
+    if not isinstance(affected, list) or len(affected) != 2:
+        raise ValueError("external test report `affected_tests` must be a 2-element list [raw_text, meta]")
+    raw_text, meta = affected
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        raise ValueError("external test report `affected_tests[0]` (raw test output) must be a non-empty string")
+    if not isinstance(meta, dict):
+        raise ValueError("external test report `affected_tests[1]` (test metadata) must be a JSON object")
+
+    if meta.get("infra_error") or meta.get("killed"):
+        raise ValueError(
+            "external test report test metadata recorded infra_error=%r killed=%r (external infra error is NOT a "
+            "review FAIL; retry remote test gate or run locally)" % (meta.get("infra_error"), meta.get("killed"))
+        )
+    if meta.get("compile_error"):
+        raise ValueError("external test report recorded compile_error=True; cannot ingest as valid executed report")
+    for int_key in ("exit", "passed", "failed"):
+        iv = meta.get(int_key)
+        if type(iv) is not int:
+            raise ValueError("external test report affected_tests[1].%s must be an integer (got %r)" % (int_key, iv))
+
+    header = "[external-test-gate host=%s verified_sha=%s base_sha=%s]\n" % (host, verified_sha, base_sha)
+    ingested_text = header + raw_text
+    ingested_meta = dict(meta)
+    ingested_meta.setdefault("santa_blocks", 0)
+    ingested_meta.setdefault("killed", False)
+    ingested_meta.setdefault("compile_error", False)
+    ingested_meta.setdefault("infra_error", False)
+    ingested_meta.setdefault("scoped", True)
+    ingested_meta["executed"] = True
+    ingested_meta["pending"] = False
+    ingested_meta["external_host"] = host
+    ingested_meta["verified_sha"] = verified_sha
+    ingested_meta["base_sha"] = base_sha
+    return ingested_text, ingested_meta, host
+
 
 def _detect_runtime_sigkill_oom(out, rc, failed=0):
     """Return a concise detail string when tests already started executing and got SIGKILLed (macOS OOM) with 0 failures."""
@@ -2666,6 +2783,8 @@ def render_report(meta, so, parity_md=""):
     for k in ["verdict", "mode", "timestamp", "model", "effort", "head", "base", "tree", "tests_executed",
               "test_summary", "commits_behind_trunk", "merge_conflict", "parity_percent", "conversation_id"]:
         out.append("| %s | `%s` |" % (k, meta.get(k)))
+    if meta.get("external_host"):
+        out.append("| external_host | `%s` |" % meta.get("external_host"))
     out += ["", "## Summary", so.get("summary", "")]
     if meta.get("mode") == "gap-audit":
         out += ["", "## New ledger rows (%d)" % len(so.get("new_rows", []))]
@@ -2928,6 +3047,8 @@ def background_gap_audit(a, root, sdir):
             "tests_executed": (meta0.get("test_meta") or {}).get("executed"),
             "test_summary": json.dumps(meta0.get("test_meta")), "parity_percent": parity.get("percent_closed"),
             "parity_complete": parity.get("complete"), "conversation_id": conv, "background": True}
+    if (meta0.get("test_meta") or {}).get("external_host"):
+        meta["external_host"] = meta0["test_meta"]["external_host"]
     report = render_report(meta, so, parity_md)
     rpath = os.path.join(run_dir, "gap_report.md")
     write(rpath, report)
@@ -2962,6 +3083,9 @@ def snapshot_review(a, root):
                          text=True).stdout.strip()
     if not sha:
         print("[review] unknown commit: %s" % a.commit)
+        return 3
+    if a.external_test_report and not os.path.isfile(os.path.abspath(a.external_test_report)):
+        print("[review] INVALID/ERROR: external test report not found: %s" % a.external_test_report, flush=True)
         return 3
     if a.mode == "claims":
         if a.claims_file:
@@ -3022,14 +3146,16 @@ def snapshot_review(a, root):
             if skip:
                 skip = False
                 continue
-            if x in ("--commit", "--claims-file"):
+            if x in ("--commit", "--claims-file", "--external-test-report"):
                 skip = True
                 continue
-            if x.startswith("--commit=") or x.startswith("--claims-file="):
+            if x.startswith(("--commit=", "--claims-file=", "--external-test-report=")):
                 continue
             argv.append(x)
         if a.claims_file:
             argv += ["--claims-file", os.path.abspath(a.claims_file)]
+        if a.external_test_report:
+            argv += ["--external-test-report", os.path.abspath(a.external_test_report)]
         argv += ["--in-place", "--from-snapshot"]
         if not a.no_auto_audit and not a.foreground_audit:
             argv += ["--foreground-audit"]  # the snapshot is deleted afterwards, so no detached audits from it
@@ -3093,6 +3219,9 @@ def main():
                     help="agy --print-timeout (0s = wait for completion)")
     ap.add_argument("--test-timeout", type=int, default=int(os.environ.get("EVOMU_TEST_TIMEOUT", "7200")))
     ap.add_argument("--skip-tests", action="store_true", help="Do not run cargo test (recorded in report)")
+    ap.add_argument("--external-test-report",
+                    help="Path to a SHA-verified JSON test report from an external build host "
+                         "(mutually exclusive with --skip-tests and --final)")
     ap.add_argument("--no-auto-audit", action="store_true", help="Do not chain a due gap audit after claims")
     ap.add_argument("--foreground-audit", action="store_true",
                     help="Run a chained gap audit in the foreground instead of detaching it")
@@ -3110,6 +3239,9 @@ def main():
                          "from a --final review satisfies final_gate.py. Use once per milestone tree, not for "
                          "routine reviews." % " > ".join(FINAL_CHAIN))
     a = ap.parse_args()
+    if a.external_test_report and (a.skip_tests or a.final):
+        print("[review] INVALID/ERROR: --external-test-report is mutually exclusive with --skip-tests and --final", flush=True)
+        return 3
     if a.final and a.mode != "claims":
         ap.error("--final applies to claims reviews only")
     if a.model != AUTO_MODE and os.environ.get("EVOMU_REVIEW_ALLOW_MODEL_OVERRIDE") != "1":
@@ -3127,7 +3259,7 @@ def main():
     state = rl.load_state(root)
     if a.reuse_context:
         return background_gap_audit(a, root, sdir)
-    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True).stdout.strip()
+    head = subprocess.run(["git", "rev-parse", "--verify", "HEAD^{commit}"], cwd=root, capture_output=True, text=True).stdout.strip()
     if a.mode == "claims":
         if a.claims_file:
             stale_head_viols = rl.check_claims_head_sha(root, os.path.abspath(a.claims_file), target_commit=head or "HEAD")
@@ -3144,13 +3276,25 @@ def main():
             for cat, vmsg, fpath, lno in ratchet_behind_viols:
                 print("[review] FAST-FAIL [%s] %s (%s:%s)" % (cat, vmsg, fpath, lno), flush=True)
             return EXIT["FAIL"]
+    base = pick_base(root, state, a.base)
+    external_report = None
+    if a.external_test_report:
+        base_full = subprocess.run(
+            ["git", "rev-parse", "--verify", base + "^{commit}"], cwd=root, capture_output=True, text=True
+        ).stdout.strip()
+        try:
+            external_report = _load_and_validate_external_test_report(
+                os.path.abspath(a.external_test_report), head, base_full
+            )
+        except ValueError as exc:
+            print("[review] INVALID/ERROR: %s" % exc, flush=True)
+            return 3
     ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     run_dir = os.path.join(sdir, ts)
     ctx = os.path.join(run_dir, "context")
     os.makedirs(ctx, exist_ok=True)
 
     tree_before = rl.worktree_fingerprint(root)
-    base = pick_base(root, state, a.base)
     print("[review] mode=%s repo=%s head=%s base=%s tree=%s" % (a.mode, root, head[:9], base[:9], tree_before[:12]))
 
     write(os.path.join(ctx, "git_log.txt"), sh(["git", "log", "--oneline", "-n", "30"], root)[1])
@@ -3224,6 +3368,39 @@ def main():
     if a.skip_tests:
         write(os.path.join(ctx, "tests.txt"), "ORCHESTRATOR SUMMARY: tests skipped by --skip-tests (NOT executed)\n")
         parity, parity_md = run_parity(root, sdir, ctx, assume_tests_pass=False)
+    elif external_report is not None:
+        ext_text, ext_meta, ext_host = external_report
+        write(os.path.join(ctx, "tests.txt"), ext_text)
+        test_meta = dict(ext_meta)
+        if not ext_meta.get("scoped", True):
+            run_parity(root, sdir, ctx, assume_tests_pass=True, out_name="parity_static.json", md_name="parity_static.md")
+            try:
+                with open(os.path.join(ctx, "parity_static.json"), encoding="utf-8") as fh:
+                    pre_test_done_rows = {
+                        rid for rid, rinfo in json.load(fh)["rows"].items()
+                        if rinfo.get("status") == "DONE"
+                    }
+            except Exception:  # noqa: BLE001
+                pre_test_done_rows = set()
+        parity, parity_md = run_parity(root, sdir, ctx, assume_tests_pass=False)
+        diff_parity_rows = _collect_diff_parity_rows(root, base)
+        print(
+            "[review] ingested external test report (host=%s, verified_sha=%s, base_sha=%s, exit=%d, passed=%d, failed=%d); "
+            "parity (executed): %s%% closed (%s/%s rows); %d diff-tagged row(s)"
+            % (
+                ext_host,
+                ext_meta["verified_sha"][:9],
+                ext_meta["base_sha"][:9],
+                test_meta["exit"],
+                test_meta["passed"],
+                test_meta["failed"],
+                parity.get("percent_closed"),
+                parity.get("closed_rows"),
+                parity.get("total_rows"),
+                len(diff_parity_rows),
+            ),
+            flush=True,
+        )
     elif a.mode == "claims":
         # TT-02 / PROC-03: NEVER fabricate synthetic `test <fn> ... ok` lines or fake workspace pass counts.
         # Tests run concurrently alongside the LLM code review; write an honest PENDING notice into `tests.txt`,
@@ -3338,6 +3515,8 @@ def main():
                 "merge_conflict": bool(freshness.get("merge_conflict")), "conversation_id": conv}
         if mode == "claims":
             meta.update(extra_meta)  # patch_id always; carried_from / carried_from_head on a carried-over review
+        if external_report is not None:
+            meta["external_host"] = external_report[2]
         if a.final and mode == "claims":
             meta["final"] = True  # reviewed through FINAL_CHAIN; the only kind of PASS final_gate.py accepts
         report = render_report(meta, so, parity_md)
@@ -3389,7 +3568,7 @@ def main():
     # `cargo check -j 4 --workspace --tests` under the shared target dir & cargo slot guard BEFORE launching
     # LLM reviewers, so uncompiled commits fail fast as `DOES_NOT_COMPILE` without burning LLM slots or 6x retries.
     compile_prechecked = False
-    if a.mode == "claims" and not a.dry_run and not a.skip_tests and _diff_touches_rust(changed_files):
+    if a.mode == "claims" and not a.dry_run and not a.skip_tests and external_report is None and _diff_touches_rust(changed_files):
         print("[review] Step 0 compile precheck (Rust/Cargo diff detected): cargo check -j 4 --workspace --tests ...", flush=True)
         t0_compile = time.time()
         pre_ok, pre_text, pre_tm = run_compile_precheck(root, sdir, a.test_timeout)
@@ -3479,7 +3658,7 @@ def main():
             carry, extra_meta["patch_id"] = (None, "") if a.final else find_carry_review(root, head)
             if os.environ.get("EVOMU_REVIEW_NO_CARRY") == "1":
                 carry = None
-            if not a.skip_tests:
+            if not a.skip_tests and external_report is None:
                 print("[review] starting %s tests now, alongside the code review..." % (
                     "full workspace" if final_run else "affected"
                 ), flush=True)
@@ -3495,7 +3674,7 @@ def main():
                               carried_from_report=carry.get("report"))
             verdict, so, conv, model_used = carry["code_verdict"], carried_structured(carry), carry.get("conversation_id"), \
                 carry.get("model")
-            if test_run is None:
+            if test_run is None and external_report is None:
                 # A carried verdict rests entirely on the test run; without one there is nothing to record.
                 print("[review] --skip-tests with a carried-over review: nothing was checked; not recording.")
                 return 3
@@ -3554,6 +3733,35 @@ def main():
                 write(os.path.join(ctx, "tests.txt"), text)
             if tm_eval != tm:
                 test_meta = dict(tm_eval, executed=(tm_eval["passed"] + tm_eval["failed"]) > 0 and not tm_eval.get("killed"))
+                write(os.path.join(ctx, "run_meta.json"), json.dumps({
+                    "ts": ts, "head": head, "base": base, "tree": tree_before, "test_meta": test_meta,
+                    "parity": parity, "base_freshness": freshness, "model": a.model, "effort": a.effort}))
+        elif mode == "claims" and external_report is not None:
+            ext_text, ext_meta, ext_host = external_report
+            real_rows = {}
+            try:
+                with open(os.path.join(ctx, "parity.json"), encoding="utf-8") as fh:
+                    real_rows = json.load(fh).get("rows", {})
+            except Exception:  # noqa: BLE001
+                pass
+            unclosed_rows = _compute_unclosed_rows(
+                pre_test_done_rows, real_rows, diff_parity_rows, scoped=bool(ext_meta.get("scoped", True))
+            )
+            orig_text = ext_text
+            verdict, eval_text, tm_eval = _evaluate_post_review_test_gate(
+                root, base, head, ctx, ext_text, ext_meta, verdict, so, unclosed_rows=unclosed_rows, final_run=False
+            )
+            if eval_text != orig_text:
+                write(os.path.join(ctx, "tests.txt"), eval_text)
+            if tm_eval != ext_meta:
+                test_meta = dict(
+                    tm_eval,
+                    executed=True,
+                    pending=False,
+                    external_host=ext_host,
+                    verified_sha=ext_meta["verified_sha"],
+                    base_sha=ext_meta["base_sha"],
+                )
                 write(os.path.join(ctx, "run_meta.json"), json.dumps({
                     "ts": ts, "head": head, "base": base, "tree": tree_before, "test_meta": test_meta,
                     "parity": parity, "base_freshness": freshness, "model": a.model, "effort": a.effort}))

@@ -3363,6 +3363,300 @@ pub fn normalize_macho_notification_with_sde(event: &str) {
         live_cc = ratchet_checks.scan_client_compat_per_file(REPO_ROOT)
         self.assertEqual(live_cc["counters"], {k: {} for k in ratchet_checks.CLIENT_COMPAT_COUNTER_KEYS})
 
+    def test_external_test_report_stage3_ingestion_and_guards(self):
+        import review_lib as rl  # noqa: E402
+
+        def _git(cwd, *args):
+            p = subprocess.run(["git"] + list(args), cwd=cwd, capture_output=True, text=True, check=True)
+            return p.stdout.strip()
+
+        def _make_report(verified_sha, base_sha, **overrides):
+            doc = {
+                "host": "Linux build host",
+                "branch": "feat/demo",
+                "expected_sha": verified_sha,
+                "verified_sha": verified_sha,
+                "base_sha": base_sha,
+                "infra_error": False,
+                "stage2": {"no_default_features_rc": 0, "workspace_tests_check_rc": 0, "wall_sec": 120.5},
+                "affected_tests": [
+                    "ORCHESTRATOR SUMMARY: exit=0 santa_blocks=0 passed=917 failed=0 scoped=true executed=yes (scoped)\n"
+                    "test services::demo::test_ok ... ok\n"
+                    "test result: ok. 917 passed; 0 failed; 0 ignored; 0 measured\n",
+                    {
+                        "exit": 0,
+                        "santa_blocks": 0,
+                        "passed": 917,
+                        "failed": 0,
+                        "killed": False,
+                        "scoped": True,
+                        "compile_error": False,
+                        "infra_error": False,
+                        "non_test_failure": False,
+                    },
+                ],
+            }
+            doc.update(overrides)
+            return doc
+
+        # 1. Host label sanitization & validation
+        self.assertEqual(run_review._sanitize_external_host_label(None), "Linux build host")
+        self.assertEqual(run_review._sanitize_external_host_label(""), "Linux build host")
+        self.assertEqual(run_review._sanitize_external_host_label("Linux build host"), "Linux build host")
+        self.assertEqual(run_review._sanitize_external_host_label("remote-linux-worker-1"), "remote-linux-worker-1")
+        for bad_host in (
+            "/tmp/build/repo",
+            "~/code/repo",
+            "box.corp.example.com",
+            "10.0.0.1",
+            "dev@builder",
+            "Linux build host\nFAKE",
+            "host:22",
+            123,
+        ):
+            with self.assertRaises(ValueError, msg="Expected bad host %r to fail validation" % (bad_host,)):
+                run_review._sanitize_external_host_label(bad_host)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = os.path.join(tmp, "repo")
+            os.makedirs(repo)
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "user.email", "test@evomu.local")
+            _git(repo, "config", "user.name", "Test")
+            _write(os.path.join(repo, "crates/eve-server/src/services/demo.rs"), "pub fn demo() -> i32 { 1 }\n")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "initial")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "update-ref", "refs/remotes/origin/main", base_sha)
+
+            _git(repo, "checkout", "-b", "feat/demo", base_sha)
+            _write(os.path.join(repo, "crates/eve-server/src/services/demo.rs"), "pub fn demo() -> i32 { 2 }\n")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "feat: update demo")
+            head_sha = _git(repo, "rev-parse", "HEAD")
+            wrong_sha = ("0" if head_sha[0] != "0" else "1") + head_sha[1:]
+
+            # 2. Direct validator checks for every mechanical invariant
+            rpath = os.path.join(tmp, "report.json")
+            _write(rpath, json.dumps(_make_report(head_sha, base_sha)))
+            txt, meta, host = run_review._load_and_validate_external_test_report(rpath, head_sha, base_sha)
+            self.assertEqual(host, "Linux build host")
+            self.assertTrue(txt.startswith("[external-test-gate host=Linux build host verified_sha=%s base_sha=%s]\n" % (head_sha, base_sha)))
+            self.assertTrue(meta["executed"])
+            self.assertFalse(meta["pending"])
+            self.assertEqual(meta["external_host"], "Linux build host")
+            self.assertEqual(meta["verified_sha"], head_sha)
+            self.assertEqual(meta["base_sha"], base_sha)
+
+            bad_cases = [
+                ("verified_sha mismatch", _make_report(wrong_sha, base_sha, expected_sha=head_sha)),
+                ("expected_sha mismatch", _make_report(head_sha, base_sha, expected_sha=wrong_sha)),
+                ("base_sha mismatch", _make_report(head_sha, wrong_sha)),
+                ("top-level infra_error=True", _make_report(head_sha, base_sha, infra_error=True)),
+                ("top-level infra_error missing", {k: v for k, v in _make_report(head_sha, base_sha).items() if k != "infra_error"}),
+                ("stage2 no_default_features_rc!=0", _make_report(head_sha, base_sha, stage2={"no_default_features_rc": 1, "workspace_tests_check_rc": 0})),
+                ("stage2 workspace_tests_check_rc!=0", _make_report(head_sha, base_sha, stage2={"no_default_features_rc": 0, "workspace_tests_check_rc": 101})),
+                ("stage2 bool False trap", _make_report(head_sha, base_sha, stage2={"no_default_features_rc": False, "workspace_tests_check_rc": 0})),
+                ("meta infra_error=True", _make_report(head_sha, base_sha, affected_tests=["out", {"exit": 101, "passed": 0, "failed": 0, "infra_error": True}])),
+                ("meta killed=True", _make_report(head_sha, base_sha, affected_tests=["out", {"exit": -9, "passed": 0, "failed": 0, "killed": True}])),
+                ("meta compile_error=True", _make_report(head_sha, base_sha, affected_tests=["out", {"exit": 101, "passed": 0, "failed": 0, "compile_error": True}])),
+                ("empty raw_text", _make_report(head_sha, base_sha, affected_tests=["   ", {"exit": 0, "passed": 1, "failed": 0}])),
+                ("bad affected_tests shape", _make_report(head_sha, base_sha, affected_tests=["only_one"])),
+                ("bad host FQDN", _make_report(head_sha, base_sha, host="worker.corp.example.com")),
+            ]
+            for label, payload in bad_cases:
+                _write(rpath, json.dumps(payload))
+                with self.assertRaises(ValueError, msg="Expected %s to raise ValueError" % label):
+                    run_review._load_and_validate_external_test_report(rpath, head_sha, base_sha)
+
+            # 3. CLI mutual exclusion with --skip-tests and --final -> exit 3 (INVALID / ERROR)
+            run_review_py = os.path.join(SCRIPTS_DIR, "run_review.py")
+            _write(rpath, json.dumps(_make_report(head_sha, base_sha)))
+            for extra in ("--skip-tests", "--final"):
+                proc = subprocess.run(
+                    [sys.executable, run_review_py, "--in-place", "--external-test-report", rpath, extra],
+                    cwd=repo,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc.returncode, 3, "Expected exit 3 for %s: %s" % (extra, proc.stdout + proc.stderr))
+
+            # 4. End-to-end run_review.main() helper in temp repo (0 local Cargo, mocked LLM reviewer & parity)
+            def _run_main(report_doc, llm_verdict="PASS", red_state_path="", argv_extra=()):
+                _write(rpath, json.dumps(report_doc))
+                seen = {"tests_txt_before_llm": None, "parity_calls": [], "local_compile": 0, "local_testrun": 0}
+
+                def fake_parity(r, sd, ctx_dir, assume_tests_pass=False, out_name="parity.json", md_name="parity.md"):
+                    seen["parity_calls"].append((assume_tests_pass, out_name))
+                    pdoc = {"summary": {"percent_closed": 99.0, "closed_rows": 10, "total_rows": 10, "complete": False}, "rows": {}}
+                    _write(os.path.join(ctx_dir, out_name), json.dumps(pdoc))
+                    _write(os.path.join(ctx_dir, md_name), "# Parity\n")
+                    return pdoc["summary"], "# Parity\n"
+
+                def fake_launch(cmd, r, sd, run_dir, tb, ts, valid, prefix, check_tree=True, chain=None):
+                    tpath = os.path.join(run_dir, "context", "tests.txt")
+                    if os.path.isfile(tpath):
+                        with open(tpath, encoding="utf-8") as fh:
+                            seen["tests_txt_before_llm"] = fh.read()
+                    so = {
+                        "verdict": llm_verdict,
+                        "summary": "Reviewer saw executed external tests.",
+                        "blocking_findings": [],
+                        "claims_assessment": [],
+                        "open_findings_status": [],
+                        "report_markdown": "# Review\n",
+                    }
+                    return llm_verdict, so, "conv-ext-1", "gemini-pro-next"
+
+                def fail_compile(*_args, **_kwargs):
+                    seen["local_compile"] += 1
+                    raise AssertionError("Step 0 local cargo check must NOT run with --external-test-report")
+
+                def fail_testrun(*_args, **_kwargs):
+                    seen["local_testrun"] += 1
+                    raise AssertionError("Local TestRun must NOT start with --external-test-report")
+
+                env_patch = {"EVOMU_REVIEW_NO_CARRY": "1"}
+                if red_state_path is not None:
+                    env_patch["EVOMU_HOURLY_CI_STATE_PATH"] = red_state_path
+                argv = ["run_review.py", "--in-place", "--no-auto-audit", "--base", "origin/main", "--external-test-report", rpath] + list(argv_extra)
+                old_cwd = os.getcwd()
+                try:
+                    os.chdir(repo)
+                    with mock.patch.object(sys, "argv", argv), \
+                         mock.patch.dict(os.environ, env_patch), \
+                         mock.patch.object(run_review, "run_parity", side_effect=fake_parity), \
+                         mock.patch.object(run_review, "launch_reviewer", side_effect=fake_launch), \
+                         mock.patch.object(run_review, "run_compile_precheck", side_effect=fail_compile), \
+                         mock.patch.object(run_review, "TestRun", side_effect=fail_testrun), \
+                         mock.patch.object(rl, "archive_review"):
+                        rc = run_review.main()
+                finally:
+                    os.chdir(old_cwd)
+                return rc, seen
+
+            # 4a. Rejected reports -> exit 3 (never FAIL=2, zero local cargo, zero LLM calls, zero reviews recorded)
+            for reject_doc in (
+                _make_report(wrong_sha, base_sha, expected_sha=head_sha),
+                _make_report(head_sha, wrong_sha),
+                _make_report(head_sha, base_sha, infra_error=True),
+                _make_report(head_sha, base_sha, stage2={"no_default_features_rc": 1, "workspace_tests_check_rc": 0}),
+            ):
+                rc_rej, seen_rej = _run_main(reject_doc)
+                self.assertEqual(rc_rej, 3)
+                self.assertIsNone(seen_rej["tests_txt_before_llm"])
+                self.assertEqual(seen_rej["local_compile"], 0)
+                self.assertEqual(seen_rej["local_testrun"], 0)
+            self.assertEqual(rl.load_state(repo).get("reviews", []), [])
+
+            # 4b. Clean valid ingestion -> PASS (exit 0), tests.txt populated BEFORE LLM, assume_tests_pass=False up front, 0 local cargo
+            rc_ok, seen_ok = _run_main(_make_report(head_sha, base_sha))
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(seen_ok["local_compile"], 0)
+            self.assertEqual(seen_ok["local_testrun"], 0)
+            self.assertEqual(seen_ok["parity_calls"], [(False, "parity.json")])
+            self.assertIsNotNone(seen_ok["tests_txt_before_llm"])
+            self.assertTrue(
+                seen_ok["tests_txt_before_llm"].startswith(
+                    "[external-test-gate host=Linux build host verified_sha=%s base_sha=%s]\n" % (head_sha, base_sha)
+                )
+            )
+            st_ok = rl.load_state(repo)["reviews"][-1]
+            self.assertEqual(st_ok["verdict"], "PASS")
+            self.assertTrue(st_ok["tests_executed"])
+            self.assertEqual(st_ok["external_host"], "Linux build host")
+            tsum_ok = json.loads(st_ok["test_summary"])
+            self.assertEqual(tsum_ok["external_host"], "Linux build host")
+            self.assertEqual(tsum_ok["verified_sha"], head_sha)
+            with open(st_ok["report"], encoding="utf-8") as fh:
+                self.assertIn("| external_host | `Linux build host` |", fh.read())
+
+            # 4c. Known-red subtraction on external report -> stays PASS (exit 0) when all failures match hourly_test_suite_state.json
+            red_path = os.path.join(tmp, "hourly_test_suite_state.json")
+            _write(
+                red_path,
+                json.dumps({
+                    "status": "FAIL",
+                    "main_sha": base_sha,
+                    "p0_issue": {"number": 1668},
+                    "failed_tests": [
+                        "services::known_red::test_one",
+                        "services::known_red::test_two",
+                    ],
+                }),
+            )
+            known_red_doc = _make_report(
+                head_sha,
+                base_sha,
+                affected_tests=[
+                    "ORCHESTRATOR SUMMARY: exit=101 santa_blocks=0 passed=917 failed=2 scoped=true executed=yes (scoped)\n"
+                    "test services::known_red::test_one ... FAILED\n"
+                    "test services::known_red::test_two ... FAILED\n"
+                    "test result: FAILED. 917 passed; 2 failed; 0 ignored; 0 measured\n",
+                    {
+                        "exit": 101,
+                        "santa_blocks": 0,
+                        "passed": 917,
+                        "failed": 2,
+                        "killed": False,
+                        "scoped": True,
+                        "compile_error": False,
+                        "infra_error": False,
+                        "non_test_failure": False,
+                    },
+                ],
+            )
+            rc_kr, _ = _run_main(known_red_doc, red_state_path=red_path)
+            self.assertEqual(rc_kr, 0)
+            st_kr = rl.load_state(repo)["reviews"][-1]
+            self.assertEqual(st_kr["verdict"], "PASS")
+            self.assertEqual(st_kr["external_host"], "Linux build host")
+            tsum_kr = json.loads(st_kr["test_summary"])
+            self.assertTrue(tsum_kr.get("red_main_subtracted"))
+            self.assertEqual(tsum_kr.get("preexisting_red_main_issue"), 1668)
+
+            # 4d. New failure NOT in known-red -> downgrades PASS -> FAIL (exit 2)
+            new_fail_doc = _make_report(
+                head_sha,
+                base_sha,
+                affected_tests=[
+                    "ORCHESTRATOR SUMMARY: exit=101 santa_blocks=0 passed=917 failed=3 scoped=true executed=yes (scoped)\n"
+                    "test services::known_red::test_one ... FAILED\n"
+                    "test services::known_red::test_two ... FAILED\n"
+                    "test services::new_reg::test_broken ... FAILED\n"
+                    "test result: FAILED. 917 passed; 3 failed; 0 ignored; 0 measured\n",
+                    {
+                        "exit": 101,
+                        "santa_blocks": 0,
+                        "passed": 917,
+                        "failed": 3,
+                        "killed": False,
+                        "scoped": True,
+                        "compile_error": False,
+                        "infra_error": False,
+                        "non_test_failure": False,
+                    },
+                ],
+            )
+            rc_nf, _ = _run_main(new_fail_doc, red_state_path=red_path)
+            self.assertEqual(rc_nf, run_review.EXIT["FAIL"])
+            st_nf = rl.load_state(repo)["reviews"][-1]
+            self.assertEqual(st_nf["verdict"], "FAIL")
+            with open(os.path.join(os.path.dirname(st_nf["report"]), "result.json"), encoding="utf-8") as fh:
+                res_nf = json.load(fh)
+            self.assertTrue(
+                any(f.get("id") == "ORCHESTRATOR-POST-REVIEW-TEST-FAIL" for f in res_nf["structured"]["blocking_findings"])
+            )
+            self.assertIn("services::new_reg::test_broken", json.loads(res_nf["meta"]["test_summary"]).get("new_failures", []))
+
+        # 5. Docs alignment check
+        with open(os.path.join(SKILL_DIR, "references", "reviewer_brief.md"), encoding="utf-8") as fh:
+            brief_txt = fh.read()
+        with open(os.path.join(SKILL_DIR, "SKILL.md"), encoding="utf-8") as fh:
+            skill_txt = fh.read()
+        self.assertIn("[external-test-gate host=", brief_txt)
+        self.assertIn("--external-test-report", skill_txt)
+
 
 if __name__ == "__main__":
     unittest.main()
