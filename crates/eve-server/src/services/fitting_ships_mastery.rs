@@ -69,11 +69,9 @@ fn find_boardable_corvette_in_hangar(
     preferred_type_id: Option<eve_sde::TypeId>,
 ) -> Option<eve_db::InventoryItemRecord> {
     snap.items
-        .values()
+        .items_in_location_with_flag(station_id, InventoryFlag::Hangar)
         .filter(|i| {
             i.owner_id == char_id
-                && i.location_id == station_id
-                && i.flag == InventoryFlag::Hangar
                 && i.singleton
                 && i.item_id != active_ship_id
                 && ctx
@@ -270,9 +268,8 @@ async fn handle_dogma_create_newbie_ship(
                 racial_corvette_type_id,
             )
         } else {
-            let has_corvette_in_station = snap.items.values().any(|i| {
+            let has_corvette_in_station = snap.items.items_in_location(station_id).any(|i| {
                 i.owner_id == char_id
-                    && i.location_id == station_id
                     && i.singleton
                     && ctx
                         .sde
@@ -687,11 +684,20 @@ pub(crate) async fn handle_ships_mastery_and_fitting_ext(
                         InventoryFlag::None
                     };
                 }
-                let existing = snap.items.values().find(|it| {
-                    it.type_id == 670 && it.owner_id == char_id && it.location_id == loc_id
-                    && it.flag == if dock_opt.is_some() { InventoryFlag::Hangar } else { InventoryFlag::None }
-                    && !snap.characters.values().any(|c| c.active_ship_id == it.item_id)
-                }).map(|it| it.item_id);
+                let pod_flag = if dock_opt.is_some() {
+                    InventoryFlag::Hangar
+                } else {
+                    InventoryFlag::None
+                };
+                let existing = snap
+                    .items
+                    .items_in_location_with_flag(loc_id, pod_flag)
+                    .find(|it| {
+                        it.type_id == 670
+                            && it.owner_id == char_id
+                            && snap.characters.character_by_active_ship(it.item_id).is_none()
+                    })
+                    .map(|it| it.item_id);
                 
                 let capsule_id = if let Some(cid) = existing {
                     cid
@@ -1114,9 +1120,8 @@ pub(crate) async fn handle_ships_mastery_and_fitting_ext(
                     || ship.flag == InventoryFlag::Locked
                     || snap.is_item_locked_in_contract_or_job(target_ship_id)
                     || (!in_docked_hangar
-                        && snap.characters.values().any(|c| {
+                        && snap.characters.characters_by_active_ship(target_ship_id).any(|c| {
                             c.character_id != char_id
-                                && c.active_ship_id == target_ship_id
                                 && c.station_id.is_none()
                                 && c.structure_id.is_none()
                         }))
@@ -1140,12 +1145,7 @@ pub(crate) async fn handle_ships_mastery_and_fitting_ext(
                 let mut was_capsule = false;
                 if let Some(prev) = session.ship_id.filter(|&p| p != target_ship_id) {
                     if snap.items.get(&prev).is_some_and(|it| it.type_id == 670) {
-                        let child_ids: Vec<i64> = snap
-                            .items
-                            .values()
-                            .filter(|it| it.location_id == prev)
-                            .map(|it| it.item_id)
-                            .collect();
+                        let child_ids: Vec<i64> = snap.items.ids_in_location(prev).collect();
                         for cid in child_ids {
                             if snap.items.remove(&cid).is_some() {
                                 snap.item_positions.remove(&cid);
@@ -1874,8 +1874,14 @@ pub(crate) async fn handle_ships_mastery_and_fitting_ext(
                 .unwrap_or(0.0);
             let dyn_dmg: f64 = ctx.db.with_snapshot(|snap| {
                 snap.items
-                    .values()
-                    .filter(|i| i.owner_id == char_id && (i.item_id == ship_id || i.location_id == ship_id))
+                    .get(&ship_id)
+                    .into_iter()
+                    .chain(
+                        snap.items
+                            .items_in_location(ship_id)
+                            .filter(|i| i.item_id != ship_id),
+                    )
+                    .filter(|i| i.owner_id == char_id)
                     .map(|i| {
                         if ctx.sde.get_type_category(i.type_id) == Some(6) {
                             let unified = crate::sp6_lifecycle::read_unified_ship_damage_state(
@@ -2110,7 +2116,7 @@ pub(crate) async fn handle_ships_mastery_and_fitting_ext(
                             return Err(BridgeRpcError { code: "DeleteFailed".into(), message: format!("Item {item_id} at {} is not accessible while undocked in system {current_sys}", item.location_id), client_error: None });
                         }
                     }
-                    if snap.items.values().any(|child| child.location_id == item_id) {
+                    if snap.items.ids_in_location(item_id).next().is_some() {
                         return Err(BridgeRpcError { code: "DeleteFailed".into(), message: format!("Cannot trash non-empty container or fitted ship {item_id}"), client_error: None });
                     }
                     trashed.push(item.clone());
@@ -2144,10 +2150,7 @@ pub(crate) async fn handle_ships_mastery_and_fitting_ext(
                             snap,
                             old_location_id,
                         )
-                        && !snap
-                            .items
-                            .values()
-                            .any(|child| child.location_id == old_location_id);
+                        && snap.items.ids_in_location(old_location_id).next().is_none();
                     if is_empty_jetcan {
                         if let Some(jetcan) = snap.items.remove(&old_location_id) {
                             snap.item_custom_names.remove(&old_location_id);
